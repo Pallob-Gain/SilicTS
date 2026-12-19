@@ -228,6 +228,11 @@ export function renderReport(report) {
 		for (const [suite, counts] of Object.entries(report.accounting))
 			lines.push('- ' + suite + ' — ' + counts.join(' + '));
 	}
+	if (report.ng4) {
+		const { elapsedUs, batches } = report.ng4;
+		lines.push('', '## NG4 async soak', '', 'The suspended stream reset cleanly. The replacement completed ' +
+			batches + ' batches of 16,384 ready awaits and a timer over ' + elapsedUs / 1e6 + ' seconds.');
+	}
 	if (report.ng3) {
 		lines.push('', '## NG3 control trials', '', 'Times run from the first writer timestamp to the owner observation in test mode.',
 			'', '| Control word | Startup instructions | Mode | PSRAM traffic | Samples | p50 µs | p99 µs | Max µs |',

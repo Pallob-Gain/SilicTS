@@ -241,6 +241,70 @@ class BoardCaptureTests(unittest.TestCase):
         with self.assertRaises(kit.CaptureError):
             capture(Port([fault]), JOB)
 
+    def test_ng4_smart_hub_actions_follow_profile_replies(self):
+        job = dict(pages=True, durationSec=10, profileIntervalMs=1000, timeoutSec=20)
+        for bad in (dict(pages=1), dict(tabs=[1, 2, 0]), dict(profileIntervalMs=0)):
+            with self.assertRaises(kit.CaptureError):
+                kit.Session({**job, **bad})
+        session = kit.Session(job)
+        sent = []
+        for second in range(1, 5):
+            session.tick(second, sent.append)
+            session.feed(b'Physical memory bytes: test\n', second)
+            session.tick(second, sent.append)
+        self.assertEqual(sent, [message for i in (62, 111, 67, 165)
+                                for message in ('profile', f'click {i}', 'snapshot')])
+
+    def test_ng4_resets_one_suspended_generation_and_times_only_the_replacement(self):
+        job = {'timeoutSec': 660, 'ng4': True, 'port': BOARD['port'], 'identity': BOARD, 'output': 'soak.bin'}
+        for bad in ({'timeoutSec': 5}, {'ng4': 1}, {'script': []}, {'profileIntervalMs': 500},
+                    {'final': 'OK'}, {'accounting': True}, {'ng3': 'psram'}):
+            with self.assertRaises(kit.CaptureError):
+                kit.Session({**job, **bad})
+        mounted = b'console.log: NG4 mounted\r\n'
+        pending = b'console.log: NG4 pending\r\n'
+        active = b'console.log: NG4 active\r\n'
+        finished = b'console.log: NG4 finished 121 601000000\r\n'
+
+        def begin():
+            session = kit.Session(job)
+            commands = []
+            session.feed(mounted, 1)
+            session.feed(pending, 4)
+            session.tick(4, commands.append)
+            self.assertEqual(commands, ['snapshot'])
+            first = frame(b'suspended')
+            session.feed(first[:3], 4)
+            session.tick(4, commands.append)
+            session.feed(first[3:], 4)
+            session.tick(4, commands.append)
+            session.feed(mounted, 5)
+            session.tick(5, commands.append)
+            self.assertEqual(commands, ['snapshot', 'reset', 'snapshot'])
+            session.feed(frame(b'fresh'), 5)
+            session.feed(pending, 8)
+            session.feed(active, 11)
+            return session, commands
+
+        session, commands = begin()
+        for n in range(1, 121):
+            now = 11 + 5 * n
+            session.tick(now, commands.append)
+            session.feed(b'console.log: NG4 progress %d %d\r\n' % (n, 5000000 * n), now)
+        session.feed(finished, 612)
+        session.tick(612, commands.append)
+        self.assertFalse(session.complete)
+        session.feed(frame(b'complete'), 612)
+        session.validate()
+        self.assertEqual(commands, ['snapshot', 'reset', 'snapshot', 'snapshot'])
+        for line in (finished, mounted, b'rst:0x8\n', b'task_wdt', frame(b'extra')):
+            with self.assertRaises(kit.CaptureError):
+                begin()[0].feed(line, 12)
+        with self.assertRaisesRegex(kit.CaptureError, 'stalled'):
+            begin()[0].tick(24, commands.append)
+        with self.assertRaisesRegex(kit.CaptureError, 'timed out'):
+            begin()[0].validate()
+
     def test_script_and_periodic_profile(self):
         job = {'timeoutSec': 3, 'durationSec': .8, 'profileIntervalMs': 400,
                'script': [{'at': 'ready', 'send': 'click 7', 'repeat': 2, 'intervalMs': 150}]}

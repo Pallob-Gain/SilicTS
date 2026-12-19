@@ -10,6 +10,15 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
+### NG4 ready awaits (2026-12-18)
+
+The first discarded await, repeated scalar checkpoints and sparse frame
+reloads have changed. Run the focused ordering, accounting and suspension
+checks. Compare against the NG3 image with the board kit, including the
+alternating control, placement trial and opt-in NG4 soak. Record the four
+cycle gates separately from first-round timings. Retain the current waiter
+selection below 10% of active handoff time.
+
 ### NG3 implementation and verification (2026-12-18)
 
 Stay on `dev_pending`. The [change log](changes.md#ng3-checkpoint-on-dev_pending-2026-12-18)

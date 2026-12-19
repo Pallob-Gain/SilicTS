@@ -2578,7 +2578,7 @@ pub unsafe extern "C" fn uvm_aot_await(ctx: *mut Context, a: u32, b: u32, c: u32
     }
 }
 
-#[cold]
+// First and alternating sites are common even when nothing suspends.
 #[inline(never)]
 fn await_general(m: &mut Machine<'_>, a: u32, b: u32, c: u32) -> i32 {
     m.perform::<42>(a as usize, b as usize, c as usize)

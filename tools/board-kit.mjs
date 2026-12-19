@@ -12,6 +12,7 @@ import { allowed, buildImage, checkImage, createFolder, existing, key, output, o
 import { analyzeControl, controlJob } from './board-kit-controls.mjs';
 import { accountingJobs, analyzeCounts } from './board-kit-counts.mjs';
 import { analyzeNg3, ng3Jobs } from './board-kit-ng3.mjs';
+import { analyzeNg4, ng4Job } from './board-kit-ng4.mjs';
 import { analyzeProfile, diagnosticJob, workloadMemory } from './board-kit-profile.mjs';
 import { uploadFirmware } from './upload-firmware.mjs';
 import { withHostLock } from './host-lock.mjs';
@@ -39,7 +40,8 @@ export function plan(config) {
 	}
 	for (const suite of suites) {
 		const { name, source, final, rounds, timeoutSec } = suite;
-		requireKit(source !== ownershipSource && !source.startsWith('examples/benchmark/ng3-'), 'Use standalone controls outside paired suites');
+		requireKit(source !== ownershipSource && !source.startsWith('examples/benchmark/ng3-') &&
+			source !== 'examples/benchmark/ng4-soak.ts', 'Use standalone controls outside paired suites');
 		requireKit(!names.has(key(name)) && source.startsWith('examples/benchmark/') &&
 			/^BENCH [0-9]+ [a-zA-Z0-9_-]+$/.test(final) && rounds?.[0] === 2 &&
 			Number.isSafeInteger(rounds[1]) && rounds[1] >= 26 && Number(final.split(' ')[1]) > rounds[1] &&
@@ -66,23 +68,32 @@ export function plan(config) {
 			/^examples\/(timers|widgets|smart-hub)\/main\.ts$/.test(source), 'Invalid workload');
 		if (spec.tabs) requireKit(source === 'examples/widgets/main.ts' && profileIntervalMs > 0 &&
 			!spec.script?.length, 'Tab verification needs a profiled Widgets workload');
+		if (spec.pages) requireKit(source === 'examples/smart-hub/main.ts' && profileIntervalMs > 0 &&
+			!spec.script?.length && target === 'ES3C28P', 'Page verification needs a profiled ES3C28P Smart Hub workload');
 		return { name, capture: { durationSec, timeoutSec: durationSec + 60, script: spec.script ?? [], profileIntervalMs,
-			...(spec.tabs ? { tabs: [1, 2, 0] } : {}) },
+			...(spec.tabs ? { tabs: [1, 2, 0] } : spec.pages ? { pages: true } : {}) },
 			images: ['control', 'candidate'].map(role => add('work-' + name + '-' + role, source, config.commits[role],
 				{ testMode: true, profile: !!profileIntervalMs, external: !!spec.external })) };
 	});
 	const probes = [...(config.diagnostics ?? []).map(diagnosticJob),
 		...(config.controls ?? []).flatMap(entry => entry === 'ng3' ? ng3Jobs() :
-			entry === 'counts' ? accountingJobs() : controlJob(entry))];
+			entry === 'ng4' ? ng4Job() : entry === 'counts' ? accountingJobs() : controlJob(entry))];
 	for (const job of probes) {
-		if (job.entry === 'ownership' || job.ng3 || job.accounting) requireKit(target === 'ES3C28P', 'Control trials require ES3C28P');
+		if (job.entry === 'ownership' || job.ng3 || job.ng4 || job.accounting) requireKit(target === 'ES3C28P', 'Control trials require ES3C28P');
 		add(job.name, 'examples/benchmark/' + job.entry + '.ts', config.commits.candidate, { profile: !job.standalone,
-			...(job.ng3 ? { testMode: true } : {}), ...(job.accounting ? { testMode: true, accounting: true } : {}) });
+			...(job.ng3 || job.ng4 ? { testMode: true } : {}), ...(job.accounting ? { testMode: true, accounting: true } : {}) });
 	}
 	return { images, batches, restore, workloads, probes };
 }
 
-function checkTabs(bytes, expected) {
+function checkNavigation(bytes, capture) {
+	if (capture?.pages) {
+		const pages = decodeOutput(bytes).map(frame => frame.faulted || frame.disposed ? null :
+			frame.states?.find(state => state.name === 'page')?.value);
+		requireKit(isDeepStrictEqual(pages, [1, 0, 2, 0]), 'Unexpected Smart Hub page selection');
+	}
+	if (!capture?.tabs) return;
+	const expected = capture.tabs;
 	const frames = decodeOutput(bytes);
 	requireKit(isDeepStrictEqual(frames.map(frame => frame.faulted || frame.disposed ? null :
 		frame.widgets?.find(widget => widget.id === 1 && widget.kind === 'TabView')?.value), expected),
@@ -183,14 +194,14 @@ export function analyze(config, dir) {
 		const pair = selectedImages(work, work.capture).map(({ name, id }) => {
 			const { bytes, record } = verifiedRun(dir, id, images.get(name));
 			requireKit(seal.images[name].binary === record.binary, 'Workload capture belongs to another image');
-			if (work.capture.tabs) checkTabs(bytes, work.capture.tabs);
+			checkNavigation(bytes, work.capture);
 			return work.capture.profileIntervalMs ? workloadMemory(bytes) : undefined;
 		});
 		if (work.capture.profileIntervalMs)
 			report.workloadMemory[work.name] = { control: pair[0], candidate: pair[1] };
 	}
 	report.controls = {};
-	for (const { name, id, entry, standalone, ng3, accounting } of probes) {
+	for (const { name, id, entry, standalone, ng3, ng4, accounting } of probes) {
 		const { bytes, record } = verifiedRun(dir, id, images.get(name));
 		const image = seal.images[name];
 		requireKit(image.binary === record.binary && image.spec.profile === !standalone && image.spec.source === images.get(name).source,
@@ -201,6 +212,9 @@ export function analyze(config, dir) {
 		} else if (ng3) {
 			requireKit(isDeepStrictEqual(image.spec, images.get(name)), 'Wrong NG3 test image');
 			(report.ng3 ??= {})[ng3] = analyzeNg3(bytes, ng3);
+		} else if (ng4) {
+			requireKit(isDeepStrictEqual(image.spec, images.get(name)), 'Wrong NG4 test image');
+			report.ng4 = analyzeNg4(bytes);
 		} else if (standalone) report.controls[entry] = analyzeControl(bytes, entry);
 		else report.diagnostics[entry] = analyzeProfile(bytes, entry);
 	}
@@ -348,9 +362,10 @@ async function runSession(config, base, session) {
 				await touch(() => flash(job.name));
 				try {
 					const { bytes, file } = record(job, attempt);
-					if (job.capture?.tabs) checkTabs(bytes, job.capture.tabs);
+					checkNavigation(bytes, job.capture);
 					const result = job.accounting ? analyzeCounts(bytes, job.entry) :
 						job.ng3 ? analyzeNg3(bytes, job.ng3) :
+						job.ng4 ? analyzeNg4(bytes) :
 						job.standalone ? analyzeControl(bytes, job.entry) :
 						job.entry ? analyzeProfile(bytes, job.entry) : suite && parseCapture(bytes, suite);
 					writeJson(join(folder, job.id + '.json'), { name: job.name, commit: images.get(job.name).commit,
@@ -358,7 +373,8 @@ async function runSession(config, base, session) {
 					if (job === ownership) ownershipCapture = bytes;
 					return result;
 				} catch (error) {
-					if (attempt === 2) throw error;
+					// A watchdog failure must never be hidden by repeating the soak.
+					if (job.ng4 || attempt === 2) throw error;
 					await delay(1000);
 				}
 			}

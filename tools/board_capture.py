@@ -165,10 +165,57 @@ class ControlTrials:
         return False
 
 
+class AsyncSoak:
+    """Reset only while the NG4 stream is suspended on its first timer."""
+    def __init__(self, job):
+        require(job['ng4'] is True and job.get('timeoutSec') == 660 and
+                set(job) <= {'timeoutSec', 'ng4', 'port', 'identity', 'output', 'events'})
+        self.state = 'boot'
+        self.last = 0
+        self.start = None
+
+    def tick(self, now, send):
+        require(now - self.last <= 12, 'NG4 stream stalled')
+        if self.state == 'reset':
+            send('reset')
+            self.state = 'remount'
+        elif self.state in ('before', 'after', 'end'):
+            send('snapshot')
+            self.state += '-frame'
+
+    def frame(self):
+        next_state = {'before-frame': 'reset', 'after-frame': 'pending', 'end-frame': 'done'}
+        require(self.state in next_state, 'unexpected NG4 snapshot')
+        self.state = next_state[self.state]
+
+    def line(self, line, now):
+        if b'NG4 ' not in line:
+            return
+        if self.state == 'boot' and line == b'console.log: NG4 mounted':
+            self.state = 'initial'
+        elif self.state in ('boot', 'initial') and line == b'console.log: NG4 pending':
+            self.state = 'before'
+        elif self.state == 'remount' and line == b'console.log: NG4 mounted':
+            self.state = 'after'
+        elif self.state == 'pending' and line == b'console.log: NG4 pending':
+            self.state = 'begin'
+        elif self.state == 'begin' and line == b'console.log: NG4 active':
+            self.state = 'running'
+            self.start = now
+        else:
+            row = re.fullmatch(rb'console\.log: NG4 (progress|finished) [1-9]\d* [1-9]\d*', line)
+            require(self.state == 'running' and row, 'unexpected NG4 marker')
+            if row[1] == b'finished':
+                require(now - self.start >= 600, 'short NG4 soak')
+                self.state = 'end'
+        self.last = now
+
+
 class Session:
     def __init__(self, job):
         self.timeout = positive(job.get('timeoutSec'))
-        require(sum(key in job for key in ('final', 'confirm', 'durationSec', 'ng3')) == 1)
+        require(sum(key in job for key in ('final', 'confirm', 'durationSec', 'ng3', 'ng4')) == 1)
+        self.ng4 = AsyncSoak(job) if 'ng4' in job else None
         self.ng3 = ControlTrials(job) if 'ng3' in job else None
         self.final = marker(job['final']) if 'final' in job else None
         self.accounting = job.get('accounting', False)
@@ -188,7 +235,12 @@ class Session:
         if self.tabs:
             require(self.tabs == [1, 2, 0] and all(type(i) is int for i in self.tabs)
                     and self.waiting_for_profile, 'invalid tab sequence')
-        self.next_tab = False
+        self.navigation = [f'input 1 {tab}' for tab in self.tabs]
+        if 'pages' in job:
+            require(job['pages'] is True and self.waiting_for_profile and not self.tabs, 'invalid page sequence')
+            # Narrow layout: charging, overview, devices, overview.
+            self.navigation = ['click 62', 'click 111', 'click 67', 'click 165']
+        self.next_command = False
         self.start = None if self.script or self.waiting_for_profile else 0
         # USB can enumerate while the ROM is still printing boot messages.
         # Arm the reset guard only when requesting a fresh snapshot.
@@ -220,6 +272,10 @@ class Session:
         require(not FAULT.search(line), 'console fault')
         require(not self.active or not RESET.search(line), 'unexpected board reset')
         line = line.rstrip()
+        if self.ng4:
+            self.ng4.line(line, now)
+            self.active = self.ng4.state != 'boot'
+            return
         match = SAMPLE.search(line)
         if self.rounds and re.search(rb'\b(?:BENCH|CYC)\s', line):
             require(match, 'malformed benchmark sample')
@@ -238,7 +294,7 @@ class Session:
         if self.waiting_for_profile and b'USB console ready' in line:
             self.profile_at = now
         if self.profile_pending and b'Physical memory bytes:' in line:
-            self.next_tab = bool(self.tabs)
+            self.next_command = bool(self.navigation)
             self.profile_pending = False
             if self.waiting_for_profile:
                 self.waiting_for_profile = False
@@ -278,6 +334,9 @@ class Session:
                 if self.ng3:
                     require(self.ng3.state == 'frame', 'unexpected NG3 snapshot')
                     self.ng3.state = 'start'
+                if self.ng4:
+                    self.ng4.frame()
+                    self.complete = self.ng4.state == 'done'
                 if self.confirm and self.active and all(self.pending.find(text, 7, end) >= 0 for text in self.confirm):
                     self.complete = True
                 del self.pending[:end+4]
@@ -302,6 +361,9 @@ class Session:
     def tick(self, now, send):
         if self.complete:
             return
+        if self.ng4:
+            self.ng4.tick(now, send)
+            return
         if self.ng3:
             self.ng3.tick(now, send)
             self.active = self.ng3.state != 'boot'
@@ -321,9 +383,9 @@ class Session:
             self.profile_at = now + max(1.0, self.period)
         if self.start is None:
             return
-        if self.next_tab:
-            self.next_tab = False
-            send(f'input 1 {self.tabs.pop(0)}')
+        if self.next_command:
+            self.next_command = False
+            send(self.navigation.pop(0))
             send('snapshot')
         for item in self.script:
             if item['next'] is not None and item['left'] and now >= item['next']:
@@ -348,9 +410,11 @@ class Session:
 
     def validate(self):
         require(self.complete, 'capture timed out')
-        require(not self.tabs, 'missing tab command')
+        require(not self.navigation, 'missing navigation command')
         if self.ng3:
             require(not self.pending, 'truncated NG3 capture')
+        if self.ng4:
+            require(not self.pending, 'truncated NG4 capture')
         require(not self.pending.startswith(MAGIC), 'truncated console frame')
         require(not any(item['left'] for item in self.script), 'incomplete command script')
         require(not self.profile_pending, 'missing profile reply')

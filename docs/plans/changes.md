@@ -13,6 +13,20 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## NG4 ready awaits on dev_pending (2026-12-18)
+
+- Split verified discarded-scalar admission from general Promise extraction
+  and suspension. Keep lock, pressure and job checks ahead of each commit.
+  Share a bounded allocation window only across proven scalar continuations.
+  On a 32-bit target advance the low words when no carry or sentinel is
+  possible. The full saturating counters handle every other case.
+- For two to four distinct sparse continuations, restore per-PC live slots
+  when each row drops at least two loads and total table entries stay within
+  150% of the union. Preserve the original spill order and ABI.
+- Added the optional NG4 reset and ten-minute watchdog probe. Its session
+  verifies binary state snapshots and progress on both clocks. Keep
+  production in flash pending placement and application measurements.
+
 ## NG3 checkpoint on dev_pending (2026-12-18)
 
 - Local commit `4a63004cc` includes the requested ignore and example

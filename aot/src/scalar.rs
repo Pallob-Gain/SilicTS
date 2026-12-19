@@ -3871,6 +3871,31 @@ fn continuation_spills(
     Some(spills)
 }
 
+// A verified sparse frame can have disjoint live ranges after different
+// awaits. Plan one compact transfer per continuation, reusing the same
+// scratch space and the existing entry checkpoint. Keep the union when
+// the savings are tiny or duplicating shared loads would inflate the body.
+struct ResumeRow {
+    pc: usize,
+    slots: Vec<usize>,
+}
+
+fn compact_resumes(resumes: &[usize], saved: &[usize], uses: &NativeUses) -> Vec<ResumeRow> {
+    // resumes starts with the fresh entry, which has its own argument list.
+    if !(3..=5).contains(&resumes.len()) || saved.len() < 4 { return Vec::new(); }
+    let mut rows = Vec::new();
+    let mut total = 0;
+    for &pc in &resumes[1..] {
+        let slots: Vec<_> = saved.iter().copied().filter(|&r| uses.needs(pc, r)).collect();
+        total += slots.len();
+        if slots.len() + 2 > saved.len() || total > saved.len() * 3 / 2 {
+            return Vec::new();
+        }
+        rows.push(ResumeRow { pc, slots });
+    }
+    rows
+}
+
 /// Emit one function's unlimited-budget native body as `definition` (for
 /// example `internal i32 @uvm_aot_fn_3_fast` or, in fast-only fixed firmware,
 /// `i32 @uvm_aot_fn_3`). Effects store their exact position in the
@@ -4181,6 +4206,9 @@ pub(super) fn emit(
     if scalar_output {
         out.push_str("  %produced_bits = alloca i64, align 8\n");
     }
+    let rows = if sparse && function.is_async && !function.is_generator && restore.is_some() {
+        native_uses.as_ref().map(|uses| compact_resumes(&analysis.resumes, &saved, uses)).unwrap_or_default()
+    } else { Vec::new() };
     let count = inputs.count_ones().max(resumes[0].count_ones()).max(resumes[1].count_ones());
     if sparse {
         let mut table = |name: &str, slots: &[usize]| {
@@ -4191,9 +4219,19 @@ pub(super) fn emit(
             symbol
         };
         let first = table("inputs", &args);
-        let count = args.len().max(saved.len());
+        let count = args.len().max(rows.iter().map(|row| row.slots.len()).max().unwrap_or(saved.len()));
         writeln!(out, "  %input_bits = alloca i64, i32 {count}, align 8\n  %input_tags = alloca i8, i32 {count}").unwrap();
-        let (ptr, size) = if analysis.suspends && args != saved {
+        let (ptr, size) = if !rows.is_empty() {
+            let mut ptr = first;
+            let mut size = args.len().to_string();
+            for ResumeRow { pc, slots } in &rows {
+                let list = table(&format!("resume_{pc}"), slots);
+                writeln!(out, "  %at_{pc} = icmp eq i32 %resume_pc, {pc}\n  %slots_{pc} = select i1 %at_{pc}, ptr {list}, ptr {ptr}\n  %size_{pc} = select i1 %at_{pc}, i32 {}, i32 {size}", slots.len()).unwrap();
+                ptr = format!("%slots_{pc}");
+                size = format!("%size_{pc}");
+            }
+            (ptr, size)
+        } else if analysis.suspends && args != saved {
             let later = table("saved", &saved);
             writeln!(out, "  %slot_list = select i1 %fresh, ptr {first}, ptr {later}\n  %slot_count = select i1 %fresh, i32 {}, i32 {}", args.len(), saved.len()).unwrap();
             ("%slot_list".to_string(), "%slot_count".to_string())
@@ -4280,6 +4318,7 @@ pub(super) fn emit(
                 writeln!(out, "  store {} {value}, ptr %r{register}", kind.llvm()).unwrap();
                 continue;
             }
+            if !rows.is_empty() { continue; }
             // A sparse transfer writes zero bits for unused, missing slots.
             // A reachable native read of a live slot is initialized, and
             // unneeded values are clean until overwritten. No presence probe
@@ -4325,9 +4364,19 @@ pub(super) fn emit(
         }
         out.push_str("  br label %resume_dispatch\nresume_dispatch:\n  switch i32 %resume_pc, label %invalid_resume [\n");
         for pc in &analysis.resumes {
-            writeln!(out, "    i32 {pc}, label %pc_{pc}").unwrap();
+            let label = if *pc == 0 || rows.is_empty() { "pc" } else { "unpack_resume" };
+            writeln!(out, "    i32 {pc}, label %{label}_{pc}").unwrap();
         }
         out.push_str("  ]\ninvalid_resume:\n  ret i32 2\n");
+        // Read only the slots initialized by this exact PC's transfer.
+        // An invalid resume traps before any compact scratch load.
+        for ResumeRow { pc, slots } in &rows {
+            writeln!(out, "unpack_resume_{pc}:").unwrap();
+            for (slot, &reg) in slots.iter().enumerate() {
+                unpack_slot(out, &slot.to_string(), reg, analysis.kinds[reg], &format!("resume_{pc}_r{reg}"), None);
+            }
+            writeln!(out, "  br label %pc_{pc}").unwrap();
+        }
     } else {
         out.push_str("  br label %pc_0\n");
     }
@@ -4582,7 +4631,10 @@ pub(super) fn emit(
                 await_releases.get(pc).copied().unwrap_or_default().discard_operands(a, b)
             } else { (a, b) };
             writeln!(out, "  ; silicts-pc {pc}\n  %ready_{pc} = call i32 @uvm_aot_await(ptr %ctx, i32 {dst}, i32 {input}, i32 {})", await_mode).unwrap();
-            writeln!(out, "  %suspend_{pc} = icmp eq i32 %ready_{pc}, {}\n  br i1 %suspend_{pc}, label %spill_{pc}, label %continued_{pc}\ncontinued_{pc}:", uvm_runtime::aot::SCALAR_DECLINED).unwrap();
+            // Keep the common ready edge adjacent to its continuation.
+            // A decline still spills every required scalar before retrying.
+            let weights = if discard || repeat { r#", !prof !{!"branch_weights", i32 1, i32 16}"# } else { "" };
+            writeln!(out, "  %suspend_{pc} = icmp eq i32 %ready_{pc}, {}\n  br i1 %suspend_{pc}, label %spill_{pc}, label %continued_{pc}{weights}\ncontinued_{pc}:", uvm_runtime::aot::SCALAR_DECLINED).unwrap();
             let forward = native_await || !discard && analysis.kinds[a].native() && needs_copy(pc, a);
             let next = if forward {
                 format!("await_copy_{pc}")
@@ -8130,6 +8182,54 @@ mod tests {
         assert!(fixed.contains("getelementptr i64, ptr %input_bits, i32 %restore_2_slot"));
         assert!(fixed.contains("%input_bits = alloca i64, i32 2, align 8"));
         assert!(!fixed.contains("call i32 @uvm_aot_try_get_"));
+    }
+
+    #[test]
+    fn compact_resume_slots_keep_each_await_edge_and_shared_scalar_exact() {
+        // The same clock sample (r34) has a different scratch position
+        // after fulfillment and rejection. All five exceed the mask width.
+        let mut program = guard_program(vec![
+            op(49, 32, 0, 0), op(49, 33, 0, 0), op(49, 34, 0, 0),
+            op(49, 35, 0, 0), op(49, 36, 0, 0), op(42, 37, 0, 0),
+            op(6, 38, 32, 33), op(6, 39, 38, 34), Operation::Return { register: 39 },
+            op(6, 38, 34, 35), op(6, 39, 38, 36), Operation::Return { register: 39 },
+        ], 40, 1);
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut program.functions[0];
+        f.is_async = true;
+        f.blocks[5].catch = Some(CatchTarget { block: 9, register: 37 });
+        f.verified_tags = vec![None; 40];
+        for r in [32, 33, 34, 35, 36, 38, 39] { f.verified_tags[r] = Some(1); }
+        let ir = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+        assert!(ir.contains("@uvm_resume_6_0 = private unnamed_addr constant [3 x i8] [i8 32, i8 33, i8 34]"));
+        assert!(ir.contains("@uvm_resume_9_0 = private unnamed_addr constant [3 x i8] [i8 34, i8 35, i8 36]"));
+        assert!(ir.contains("%input_bits = alloca i64, i32 3, align 8"));
+        assert!(ir.contains("%resume_6_r34_bits_ptr = getelementptr i64, ptr %input_bits, i32 2"));
+        assert!(ir.contains("%resume_9_r34_bits_ptr = getelementptr i64, ptr %input_bits, i32 0"));
+        assert_eq!(ir.matches("call ptr @uvm_aot_enter_slots(").count(), 1);
+        assert!(ir.contains("i32 9, label %unpack_resume_9"));
+        assert!(!ir.contains("%resume_6_r35"));
+        assert!(!ir.contains("%resume_9_r33"));
+    }
+
+    #[test]
+    fn compact_resumes_keep_empty_rows_and_bound_code_growth() {
+        let f = function(vec![
+            Operation::Return { register: 0 },
+            effect(1), effect(2), Operation::Return { register: 0 },
+            effect(3), effect(4), Operation::Return { register: 0 },
+            Operation::Return { register: 0 },
+        ], 5);
+        let uses = NativeUses::all(&f).unwrap();
+        let rows = compact_resumes(&[0, 1, 4, 7], &[1, 2, 3, 4], &uses);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].slots, [1, 2]);
+        assert_eq!(rows[1].slots, [3, 4]);
+        assert!(rows[2].slots.is_empty());
+        // A common slot across the four continuations would make the
+        // transfer bodies more than 50% larger than the original union.
+        assert!(compact_resumes(&[0, 1, 4, 6, 7], &[0, 1, 2, 3, 4], &uses).is_empty());
+        assert!(compact_resumes(&[0, 1, 3, 4, 6, 7], &[1, 2, 3, 4], &uses).is_empty());
     }
 
     #[test]

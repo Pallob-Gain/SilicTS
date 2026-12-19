@@ -75,4 +75,13 @@ Review `report.json` and `report.md` in the session directory under `out/waves/<
 
 The isolated flash and IRAM builds must have matching package and object fingerprints. Placement evidence stays in the session directory for review. It cannot enable IRAM automatically. Review the matched workload timings and measured minimum free internal memory for every application before any change to production placement.
 
+Add `"ng4"` to `controls` for an ES3C28P scheduler check. This builds a
+separate unprofiled test-mode image. The kit resets a suspended timer
+callback and checks that state changes from 1 to 0 on remount. The new
+callback alternates batches of 16,384 checked ready awaits with real
+timer suspensions. The device must report 601 seconds of work, the host
+must observe at least ten minutes and the final snapshot must show 2.
+A stall, unexpected restart or watchdog report fails the session without
+retrying the soak. Allow eleven minutes in addition to paired trials.
+
 Keep private network and audio applications outside the kit. It admits only explicitly listed benchmark and UI sources. The template omits the separate floor, control-word, soak, reset, parity and offline media trials. Include those in the wave review before declaring target acceptance.

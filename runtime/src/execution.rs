@@ -1027,6 +1027,15 @@ impl Machine<'_> {
                 Err(error) => self.trap(error),
             };
         }
+        if OPCODE == 42 && matches!(c, aot::AWAIT_READY_DISCARD | aot::AWAIT_READY_SCALAR_FRAME | aot::AWAIT_READY_KEEP_ROOTS) {
+            // On a decline the native caller spills once, then enters the
+            // ordinary await with its original register and full release mask.
+            return match self.resume_discard_await(a, b, c) {
+                Ok(true) => OK,
+                Ok(false) => aot::SCALAR_DECLINED,
+                Err(error) => self.trap(error),
+            };
+        }
         if (36..=59).contains(&OPCODE) {
             return self.async_operation::<OPCODE>(a, b, c);
         }

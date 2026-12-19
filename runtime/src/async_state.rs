@@ -703,6 +703,7 @@ pub(super) struct Scheduler {
     // A settlement, adoption step or enqueued waiter advances the clock.
     idle_through: u64,
     // A sweep released nothing, or every registered owner is provably live.
+    // A stable checkpoint always has a nonzero, unsaturated queue order.
     discard_stable: bool,
     pub depth: usize,
     /// Monotonic milliseconds passed to the current frame's callbacks.
@@ -1028,7 +1029,7 @@ impl Scheduler {
         // wrapper. Keep both ticks, allocation pressure and saturation.
         debug_assert!(self.promise_slot_guaranteed());
         self.idle_through = self.commit_private_wait();
-        self.discard_stable = true;
+        self.discard_stable = self.idle_through != u64::MAX;
         #[cfg(feature = "profiling")]
         self.await_profile.finish(Phase::Consume, start);
         true
@@ -1058,29 +1059,59 @@ impl Scheduler {
         self.discard_stable = true;
     }
 
+    // Check the sentinel orders when establishing the proof, once. The
+    // clock equality is still necessary on every job, since settling an
+    // existing waiter advances it without invalidating the sweep.
+    #[inline(always)]
+    fn stable_checkpoint(&self) -> bool {
+        debug_assert!(!self.discard_stable || !matches!(self.idle_through, 0 | u64::MAX));
+        self.discard_stable && self.idle_through == self.clock.get()
+    }
+
     /// Do not scan or prune on a speculative repeat. Counting all tasks
     /// conservatively covers both the task limit and the promise slot.
     #[inline(always)]
     pub(super) fn repeat_ready(&self) -> bool {
-        self.discard_stable && self.idle_checkpoint() && self.promise_slot_guaranteed()
+        self.stable_checkpoint() && self.promise_slot_guaranteed()
     }
 
     /// Commit only after repeat_ready() or the equivalent exact slot check.
     #[inline(always)]
     pub(super) fn consume_stable_repeat(&mut self) {
-        debug_assert!(self.discard_stable && self.idle_checkpoint() && self.require_promise_slot().is_ok());
+        debug_assert!(self.stable_checkpoint() && self.require_promise_slot().is_ok());
         #[cfg(feature = "profiling")]
         let start = Stamp::start();
-        self.idle_through = self.commit_private_wait();
+        // On a 32-bit core avoid two software saturating u64 adds on
+        // every ready wait. Keep the high words unchanged unless either
+        // count carries or the next order could equal the idle sentinel.
+        // The ordinary path handles both, including independent saturation.
+        let order = self.idle_through as u32;
+        let allocated = self.allocations as u32;
+        if cfg!(any(target_pointer_width = "32", test)) && order < u32::MAX - 2 && allocated != u32::MAX {
+            const HIGH: u64 = !(u32::MAX as u64);
+            self.idle_through = (self.idle_through & HIGH) | u64::from(order + 2);
+            self.clock.set(self.idle_through);
+            self.allocations = (self.allocations & HIGH) | u64::from(allocated + 1);
+        } else {
+            self.advance_repeat_wide();
+        }
         #[cfg(feature = "profiling")]
         self.await_profile.finish(Phase::Consume, start);
+    }
+
+    #[cfg_attr(target_pointer_width = "32", cold)]
+    #[cfg_attr(target_pointer_width = "32", inline(never))]
+    #[cfg_attr(target_pointer_width = "64", inline)]
+    fn advance_repeat_wide(&mut self) {
+        self.idle_through = self.commit_private_wait();
+        self.discard_stable = self.idle_through != u64::MAX;
     }
 
     // Only the same verified pure continuation can repeat this operation.
     // A previous prune must have released nothing: dropping a late entry
     // can make an earlier one collectible on the following pass.
     pub fn consume_repeated_discard(&mut self) -> Result<bool> {
-        if self.discard_stable && self.idle_checkpoint() {
+        if self.stable_checkpoint() {
             self.require_promise_slot()?;
             self.consume_stable_repeat();
             // Reused a sweep, but the direct entry declined and this job
@@ -1100,7 +1131,7 @@ impl Scheduler {
     pub(super) fn consume_scalar_transition(&mut self) -> Result<bool> {
         let before = self.promises.len();
         let consumed = self.consume_ready_await(None)?;
-        self.discard_stable = consumed && self.promises.len() == before;
+        self.discard_stable = consumed && self.promises.len() == before && self.idle_through != u64::MAX;
         Ok(consumed)
     }
 
@@ -2778,6 +2809,35 @@ mod tests {
         s.consume_stable_repeat();
         assert_eq!((s.allocations, s.clock.get()), (u64::MAX, u64::MAX));
         assert!(!s.repeat_ready());
+    }
+
+    #[test]
+    fn repeat_counters_match_private_wait_through_word_carry_and_saturation() {
+        let low_max = u64::from(u32::MAX);
+        let counts = [1, low_max - 3, low_max - 2, low_max - 1, low_max,
+            low_max + 1, (5 << 32) + 7, u64::MAX - 3, u64::MAX - 2, u64::MAX - 1, u64::MAX];
+        for order in counts {
+            for allocated in counts {
+                let mut s = Scheduler::default();
+                // The first private wait is also the admission check when
+                // the clock has already saturated.
+                s.clock.set(order);
+                s.allocations = allocated;
+                assert!(s.consume_scalar_transition().unwrap());
+                let mut expected_order = order.saturating_add(2);
+                let mut expected_allocated = allocated.saturating_add(1);
+                for _ in 0..4 {
+                    assert_eq!(s.clock.get(), expected_order);
+                    assert_eq!(s.idle_through, expected_order);
+                    assert_eq!(s.allocations, expected_allocated);
+                    assert_eq!(s.repeat_ready(), expected_order != u64::MAX);
+                    if !s.repeat_ready() { break; }
+                    s.consume_stable_repeat();
+                    expected_order = expected_order.saturating_add(2);
+                    expected_allocated = expected_allocated.saturating_add(1);
+                }
+            }
+        }
     }
 
     #[test]

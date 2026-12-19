@@ -956,45 +956,23 @@ impl Machine<'_> {
         {
             return false;
         }
-        // ready_awaits proves every path back to the same continuation
-        // without another await is pure, with no calls or releases. A live
-        // result also qualifies because both slots must pass the scalar
-        // checks below on every visit. Other sites start without a window.
-        let remaining = if same_site { self.scalar_await_window } else { 0 };
+        // ready_awaits proves a clean return to this site. Across sites
+        // only scalar_await_sites qualifies: every incoming path is free
+        // of managed allocations, calls and releases. Each private wait
+        // consumes one allocation from this same frame's window. General
+        // admission and actual suspension always start with zero credit.
+        let remaining = self.scalar_await_window;
         if remaining == 0 && (self.compiled.is_none() || self.budget != 0
             || self.completion.is_none() || self.base_depth != 0 || !self.suspended.is_empty())
             || !self.native.asynchronous.repeat_ready()
         {
             return false;
         }
-        let window = if same_site {
-            self.native.gc_scalar_await_window(remaining).min(self.turn_jobs)
-        } else {
-            u16::from(self.native.gc_quiet_after(1))
-        };
+        // Pressure flags and the owner's job budget remain live even on
+        // alternating continuations that share the allocation bound.
+        let window = self.native.gc_scalar_await_window(remaining).min(self.turn_jobs);
         if window == 0 { return false; }
         let Some(owner) = self.retained_storage else { return false };
-        // The discarded operand may exist only in a native register. For a
-        // live result, read before writing even when both slots coincide.
-        let result = if mode == aot::AWAIT_READY_REPEAT {
-            // Releasing an old managed value here could invalidate the
-            // collector and storage checks performed for a scalar repeat.
-            if !matches!(self.registers.get(destination),
-                Some(None | Some(Value::Number(_) | Value::Bool(_) | Value::Primitive(..) | Value::Undefined | Value::Null)))
-            {
-                return false;
-            }
-            match self.registers.get(operand) {
-                Some(Some(Value::Number(n))) => Some(Value::Number(*n)),
-                Some(Some(Value::Bool(b))) => Some(Value::Bool(*b)),
-                Some(Some(Value::Primitive(k, bits))) => Some(Value::Primitive(*k, *bits)),
-                Some(Some(Value::Undefined)) => Some(Value::Undefined),
-                Some(Some(Value::Null)) => Some(Value::Null),
-                _ => return false,
-            }
-        } else {
-            None
-        };
         // If any check fails the original operation must report the failure
         // at its original position. Nothing above has advanced the scheduler.
         if self.native.async_due.as_ref().map_or(self.native.platform.is_some(), platform::AsyncCheckpointDue::due)
@@ -1009,13 +987,15 @@ impl Machine<'_> {
         {
             return false;
         }
+        // This is the last fallible step. No job can observe the scalar
+        // assignment before the infallible accounting updates below.
+        if mode == aot::AWAIT_READY_REPEAT && !self.copy_repeat_result(destination, operand) {
+            return false;
+        }
         self.scalar_await_window = window - 1;
         self.native.asynchronous.consume_stable_repeat();
         #[cfg(feature = "profiling")]
         self.native.asynchronous.await_profile.record(AwaitOutcome::RepeatFast);
-        if let Some(value) = result {
-            self.registers[destination] = Some(value);
-        }
         self.turn_jobs -= 1;
         #[cfg(feature = "profiling")]
         self.native.profiler.leave();
@@ -1025,6 +1005,31 @@ impl Machine<'_> {
         {
             let depth = self.call_depth() as usize;
             self.native.profiler.enter(self.function_id, true, depth);
+        }
+        true
+    }
+
+    // Keep the tagged payload and its drop path out of the discarded
+    // result loop. A discarded operand might only exist in a CPU register.
+    #[inline(never)]
+    fn copy_repeat_result(&mut self, destination: usize, operand: usize) -> bool {
+        // Releasing an old owner would invalidate the collector and quota
+        // checks. Reject it before reading either slot as a live scalar.
+        if !matches!(self.registers.get(destination),
+            Some(None | Some(Value::Number(_) | Value::Bool(_) | Value::Primitive(..) | Value::Undefined | Value::Null)))
+        {
+            return false;
+        }
+        let value = match self.registers.get(operand) {
+            Some(Some(Value::Number(n))) => Value::Number(*n),
+            Some(Some(Value::Bool(b))) => Value::Bool(*b),
+            Some(Some(Value::Primitive(k, bits))) => Value::Primitive(*k, *bits),
+            Some(Some(Value::Undefined)) => Value::Undefined,
+            Some(Some(Value::Null)) => Value::Null,
+            _ => return false,
+        };
+        if destination != operand {
+            self.registers[destination] = Some(value);
         }
         true
     }
@@ -1044,8 +1049,8 @@ impl Machine<'_> {
     // Only the poll owner can take this path. Initial application calls must
     // return to their callers first, even for an already fulfilled input.
     // The next job can reuse the current native frame iff nothing precedes it.
-    fn resume_ready_await(&mut self, destination: usize, packed: usize, mode: usize) -> Result<bool> {
-        let operand = if mode & aot::AWAIT_READY_WINDOW != 0 { packed & 255 } else { packed };
+    #[inline]
+    fn ready_owner(&mut self) -> bool {
         self.scalar_await_window = 0;
         if self.turn_jobs == 0 || self.completion.is_none() || !self.suspended.is_empty()
             || self.native.asynchronous.tasks.len() >= async_state::MAX_ASYNC
@@ -1060,108 +1065,122 @@ impl Machine<'_> {
             } else {
                 AwaitOutcome::Capacity
             });
-            return Ok(false);
+            return false;
         }
+        true
+    }
+
+    // A verified discarded scalar is never materialized on the ready edge.
+    // Keep this first-site path independent of Promise payload extraction,
+    // frame detachment and queue construction. The ordinary opcode preflight
+    // has already checked collection pressure and lock ownership.
+    #[inline(never)]
+    fn resume_discard_await(&mut self, destination: usize, packed: usize, mode: usize) -> Result<bool> {
+        if !self.ready_owner() { return Ok(false); }
         let pc = self.failure_pc();
         let scheduler = &mut self.native.asynchronous;
-        let value = if matches!(mode, aot::AWAIT_READY_DISCARD | aot::AWAIT_READY_KEEP_ROOTS | aot::AWAIT_READY_SCALAR_FRAME) {
-            if self.compiled.is_none() || self.budget != 0 {
-                #[cfg(feature = "profiling")]
-                scheduler.await_profile.record(AwaitOutcome::Budget);
+        if self.compiled.is_none() || self.budget != 0 {
+            #[cfg(feature = "profiling")]
+            scheduler.await_profile.record(AwaitOutcome::Budget);
+            return Ok(false);
+        }
+        // Only a repeat at this exact site has already released all
+        // dead roots. Its verified path back cannot execute managed code.
+        if self.resume == pc + 1 {
+            if !scheduler.consume_repeated_discard()? {
                 return Ok(false);
             }
-            // Only a repeat at this exact site has already released all
-            // dead roots. Its verified path back cannot execute managed code.
-            if self.resume == pc + 1 {
-                if !scheduler.consume_repeated_discard()? {
+            return self.continue_await(pc);
+        }
+        let consumed = self.completion.as_ref().is_some_and(|p| scheduler.consume_lone_await(p));
+        if mode == aot::AWAIT_READY_SCALAR_FRAME {
+            // A shared registry still needs a complete sweep to prove
+            // that subsequent scalar operations can skip pruning.
+            if !consumed && !scheduler.consume_scalar_transition()? { return Ok(false); }
+            #[cfg(feature = "profiling")]
+            scheduler.await_profile.record(AwaitOutcome::NewSite);
+            self.resume = pc + 1;
+            return self.continue_await(pc);
+        }
+        if !consumed && !scheduler.consume_ready_await(None)? {
+            return Ok(false);
+        }
+        // In mixed frames a prior move can leave a stale string
+        // charge. Recompute it on the ordinary path in that case.
+        // The scheduler has admitted exactly one job either way.
+        if mode == aot::AWAIT_READY_KEEP_ROOTS && self.invocation.register_strings == 0 {
+            #[cfg(feature = "profiling")]
+            scheduler.await_profile.record(AwaitOutcome::NewSite);
+            self.resume = pc + 1;
+            return self.continue_await(pc);
+        }
+        #[cfg(feature = "profiling")]
+        scheduler.await_profile.record(AwaitOutcome::NewSite);
+        self.finish_ready_await(pc, destination, packed, mode, Value::Undefined)
+    }
+
+    fn resume_ready_await(&mut self, destination: usize, packed: usize, mode: usize) -> Result<bool> {
+        let operand = if mode & aot::AWAIT_READY_WINDOW != 0 { packed & 255 } else { packed };
+        if !self.ready_owner() { return Ok(false); }
+        let pc = self.failure_pc();
+        let scheduler = &mut self.native.asynchronous;
+        let input = register(&self.registers, operand)?;
+        let value = match input {
+            Value::Number(_) | Value::Bool(_) | Value::Primitive(..) | Value::Undefined | Value::Null => {
+                // Like DISCARD, the clean edge back to this site cannot
+                // create roots or charge storage. Publish the live result
+                // before the job checkpoint, including when a == b.
+                if mode == aot::AWAIT_READY_REPEAT && self.resume == pc + 1
+                    && self.compiled.is_some() && self.budget == 0
+                {
+                    if !scheduler.consume_repeated_discard()? {
+                        return Ok(false);
+                    }
+                    self.registers[destination] = Some(input.clone());
+                    return self.continue_await(pc);
+                }
+                if !scheduler.consume_ready_await(None)? {
                     return Ok(false);
                 }
-                return self.continue_await(pc);
+                input.clone()
             }
-            let consumed = self.completion.as_ref().is_some_and(|p| scheduler.consume_lone_await(p));
-            if mode == aot::AWAIT_READY_SCALAR_FRAME {
-                // A shared registry still needs a complete sweep to prove
-                // that subsequent scalar operations can skip pruning.
-                if !consumed && !scheduler.consume_scalar_transition()? { return Ok(false); }
-                #[cfg(feature = "profiling")]
-                scheduler.await_profile.record(AwaitOutcome::NewSite);
-                self.resume = pc + 1;
-                return self.continue_await(pc);
-            }
-            if !consumed && !scheduler.consume_ready_await(None)? {
-                return Ok(false);
-            }
-            // In mixed frames a prior move can leave a stale string
-            // charge. Recompute it on the ordinary path in that case.
-            // The scheduler has admitted exactly one job either way.
-            if mode == aot::AWAIT_READY_KEEP_ROOTS && self.invocation.register_strings == 0 {
-                #[cfg(feature = "profiling")]
-                scheduler.await_profile.record(AwaitOutcome::NewSite);
-                self.resume = pc + 1;
-                return self.continue_await(pc);
-            }
-            // A new site still needs full suspension cleanup. The result
-            // is dead and the scalar operand may exist only in LLVM.
-            Value::Undefined
-        } else {
-            let input = register(&self.registers, operand)?;
-            match input {
-                Value::Number(_) | Value::Bool(_) | Value::Primitive(..) | Value::Undefined | Value::Null => {
-                    // Like DISCARD, the clean edge back to this site cannot
-                    // create roots or charge storage. Publish the live result
-                    // before the job checkpoint, including when a == b.
-                    if mode == aot::AWAIT_READY_REPEAT && self.resume == pc + 1
-                        && self.compiled.is_some() && self.budget == 0
-                    {
-                        if !scheduler.consume_repeated_discard()? {
-                            return Ok(false);
-                        }
-                        self.registers[destination] = Some(input.clone());
-                        return self.continue_await(pc);
-                    }
-                    if !scheduler.consume_ready_await(None)? {
-                        return Ok(false);
-                    }
-                    input.clone()
-                }
-                Value::Promise(promise) => {
-                    let status = async_state::settlement(promise);
-                    let async_state::Settlement::Fulfilled(value) = status else {
-                        #[cfg(feature = "profiling")]
-                        scheduler.await_profile.record(if matches!(status, async_state::Settlement::Pending) {
-                            AwaitOutcome::Pending
-                        } else {
-                            AwaitOutcome::Rejected
-                        });
-                        return Ok(false);
-                    };
-                    // Keep quota-bearing payloads on the normal transfer path.
-                    if value.string_bytes() != 0 {
-                        #[cfg(feature = "profiling")]
-                        scheduler.await_profile.record(AwaitOutcome::String);
-                        return Ok(false);
-                    }
-                    if !scheduler.consume_ready_await(Some(promise))? {
-                        return Ok(false);
-                    }
-                    value
-                }
-                // No scalar-only continuation proof applies to a managed root.
-                root if mode != aot::AWAIT_READY_REPEAT && await_reference(root) => {
-                    if !scheduler.consume_ready_await(None)? {
-                        return Ok(false);
-                    }
-                    input.clone()
-                }
-                _ => {
+            Value::Promise(promise) => {
+                let status = async_state::settlement(promise);
+                let async_state::Settlement::Fulfilled(value) = status else {
                     #[cfg(feature = "profiling")]
-                    scheduler.await_profile.record(if matches!(input, Value::String(_)) {
-                        AwaitOutcome::String
+                    scheduler.await_profile.record(if matches!(status, async_state::Settlement::Pending) {
+                        AwaitOutcome::Pending
                     } else {
-                        AwaitOutcome::Unsupported
+                        AwaitOutcome::Rejected
                     });
                     return Ok(false);
+                };
+                // Keep quota-bearing payloads on the normal transfer path.
+                if value.string_bytes() != 0 {
+                    #[cfg(feature = "profiling")]
+                    scheduler.await_profile.record(AwaitOutcome::String);
+                    return Ok(false);
                 }
+                if !scheduler.consume_ready_await(Some(promise))? {
+                    return Ok(false);
+                }
+                value
+            }
+            // No scalar-only continuation proof applies to a managed root.
+            root if mode != aot::AWAIT_READY_REPEAT && await_reference(root) => {
+                if !scheduler.consume_ready_await(None)? {
+                    return Ok(false);
+                }
+                input.clone()
+            }
+            _ => {
+                #[cfg(feature = "profiling")]
+                scheduler.await_profile.record(if matches!(input, Value::String(_)) {
+                    AwaitOutcome::String
+                } else {
+                    AwaitOutcome::Unsupported
+                });
+                return Ok(false);
             }
         };
         #[cfg(feature = "profiling")]
@@ -1170,6 +1189,11 @@ impl Machine<'_> {
         } else {
             AwaitOutcome::NewSite
         });
+        self.finish_ready_await(pc, destination, packed, mode, value)
+    }
+
+    #[inline]
+    fn finish_ready_await(&mut self, pc: usize, destination: usize, packed: usize, mode: usize, value: Value) -> Result<bool> {
         #[cfg(feature = "profiling")]
         let start = AwaitStamp::start();
         // Decode a discard window only after admission. The discarded
@@ -1247,8 +1271,7 @@ impl Machine<'_> {
         if OPCODE == 42 {
             match self.resume_ready_await(a, b, c) {
                 Ok(true) => return OK,
-                Ok(false) if matches!(c, aot::AWAIT_READY_ONLY | aot::AWAIT_READY_DISCARD
-                    | aot::AWAIT_READY_REPEAT | aot::AWAIT_READY_SCALAR_FRAME | aot::AWAIT_READY_KEEP_ROOTS)
+                Ok(false) if matches!(c, aot::AWAIT_READY_ONLY | aot::AWAIT_READY_REPEAT)
                     => return aot::SCALAR_DECLINED,
                 // A declined ready path has published no new owner. The
                 // queue path below accounts for the new roots when saved.
@@ -1946,18 +1969,31 @@ fn repeat_await_alternates_only_with_a_whole_frame_proof() {
         {
             return TRAP;
         }
+        let mut previous = None;
         for pc in [0, 1, 0, 1] {
             if uvm_aot_tick(ctx, 0, pc) != OK { return TRAP; }
             let frame = &mut *ctx.cast::<Machine<'_>>();
             let next = pc as usize + 1;
+            let jobs = frame.turn_jobs;
+            let allocations = frame.native.asynchronous.allocations;
+            let remaining = frame.scalar_await_window;
+            frame.native.asynchronous.gc_requested.set(true);
+            if frame.await_repeat_fast(next, 0, AWAIT_READY_SCALAR_FRAME) { return TRAP; }
+            frame.native.asynchronous.gc_requested.set(false);
             if frame.await_repeat_fast(next, 0, AWAIT_READY_KEEP_ROOTS)
                 || frame.await_repeat_fast(next, 0, AWAIT_READY_DISCARD)
                 || frame.await_repeat_fast(next, 0, AWAIT_READY_REPEAT)
+                || frame.scalar_await_window != remaining
                 || !frame.await_repeat_fast(next, 0, AWAIT_READY_SCALAR_FRAME)
                 || frame.resume != next || frame.failure_pc() != next
+                || frame.turn_jobs + 1 != jobs
+                || frame.native.asynchronous.allocations != allocations + 1
+                || frame.scalar_await_window == 0
+                || previous.is_some_and(|last| frame.scalar_await_window + 1 != last)
             {
                 return TRAP;
             }
+            previous = Some(frame.scalar_await_window);
         }
         // A due checkpoint forces the general path, even though the
         // stable scheduler state still allows the scan to be skipped.

@@ -456,6 +456,20 @@ A first suspension or scheduler decline still spills through mode 0.
 Only mode 4 permits scalar-only cross-site admission. Fixed suspension
 records may shift and merge adjacent masks in ascending slot order.
 
+A sparse scalar entry may select a smaller restoration list from the
+verified resume PC before the single entry checkpoint. Its loads must use
+that same list and order. Catch entries have their own live inputs. An
+invalid PC traps before reading any resumed values. The saved frame and
+the entry ABI are unchanged.
+
+A scalar-only edge may carry the remaining allocation allowance to another
+verified scalar-only site in the same frame. The allowance covers only
+the virtual allocations between collection checks. Control, due deadlines,
+job capacity, external storage and queue order still apply on each edge.
+Fresh admission clears the allowance. A repeat consumes two order ticks
+and one allocation with independent saturation. A saturated order cannot
+establish an idle checkpoint.
+
 A fully spilled fixed `uvm_aot_await` may use bit 31 of `c` to select an
 immediate cleanup window. The source slot is in bits 7–0 of `b`. Bits
 15–8 of `b` give the first slot. Bits 30–0 of `c`, then bits 31–16 of
