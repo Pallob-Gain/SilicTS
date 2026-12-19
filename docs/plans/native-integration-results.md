@@ -2,6 +2,113 @@
 
 # Native integration on the ES3C28P
 
+## NG8 private handoffs on ES3C28P
+
+Session 60 compared `653a570a4` with `1809c5cac` on COM46 at 240 MHz.
+The four uploads per suite ran in control, candidate, candidate,
+control order. The table shows median microseconds over rounds 2 to
+26, followed by the candidate's equivalent cycles. Lower is faster.
+
+| Case | Control | Candidate | Cycles | NG8 limit |
+|---|---:|---:|---:|---:|
+| First await of the empty iterator | 83.5 | 81 | 19,440 | 1,900 |
+| Short stream, 16 values | 3.313 | 3.625 | 870 | 210 |
+| Sustained stream, 512 values | 1.768 | 1.6455 | 394.92 | 130 |
+| Nested for-await, 16 values | 26 | 28.0625 | 6,735 | 500 |
+| Generator for-of | 0.141 | 0.117 | 28.08 | 16 |
+| Second empty iterator in one invocation | 14.5 | 10.5 | 2,520 | diagnostic |
+| Alternating ready sites | 27.0355 | 24.0455 | 5,770.92 | diagnostic |
+| Varying producer | 39.881 | 1.829 | 438.96 | diagnostic |
+| Timer handoff | 1,776.188 | 1,863.9065 | 447,337.56 | diagnostic |
+
+The extended, async and async-controls candidate/control geometric
+means were 0.9866, 0.9959 and 0.5004. All five cycle targets remain
+open. Short and nested streams slowed down. The measured increases for
+the timer handoff, parsing 32 bytes of JSON and typed parsing of 1024
+bytes were 87.7185, 0.25 and 0.4765 microseconds. The first empty
+iterator in the startup round rose from 456.5 to 482 microseconds.
+Avoid generalizing the 21.8x gain on the varying producer to other
+iterators or to applications waiting on real I/O.
+
+### Where the work remains
+
+In the linked extended image, the compiler inlined the private producer.
+The steady loop adds and compares integers, with one await per step and
+one final completion. The first await of the child starts without a
+scheduler turn. A decline spills four scalar slots. The caller must
+park and allow previously registered work to run. The first resume
+restores five native inputs. The measured interval includes this
+handoff and any owner deadline reached during the preceding work.
+Timing ends before the child returns its final result to the caller.
+The interval for 16 values was 449 microseconds. That total cannot
+be attributed to the scheduler, storage, or cache behavior alone.
+
+Session 58 (`7a8348a8e`) measured 29.4065 microseconds per nested item
+against 26.0315. Session 59 (`92c57bcea`) tried a separate transfer for
+already owned frames. Nested latency reached 31.344 against 25.969,
+and the fallback stack grew. Session 60 removed that duplicate path,
+kept the wider frame coverage and bypassed the general merge only for
+one eligible job with its parent parked. The two possible queue orders
+are checked against the ordinary selection oracle.
+
+### Evidence and limitations
+
+In session 60, the extended application grew from 707,824 to 712,672
+bytes and async from 514,512 to 520,144. The varying-input control
+image fell from 600,864 to 552,496. The linked await payload helper
+used 272 bytes of stack in extended and 304 in async, down 80 bytes
+in each. The owner poll frame remained 960 bytes. Each helper size
+describes a single frame. Worker planning now charges the largest
+live await helper chain once.
+
+Session 58 also ran Timers and Smart Hub page changes. Minimum free
+internal bytes were 286,163 to 286,091 and 48,871 to 48,871.
+Minimum free main stack went from 52,872 to 52,824 and 51,288 to
+51,432 respectively. Sampled PSRAM minima were unchanged. These
+workloads preceded the final queue change. No touch latency was measured.
+
+Session 60's initial control repeat exceeded 0.5%. A second attempt
+failed the historical check. The configuration had used the previous
+candidate capture. Both attempts stopped before candidate timing.
+The accepted session used the verified previous control at index zero.
+Its historical and repeat ratios were 1.000369 and 1.000371.
+Rechecking sessions 58 and 59 against the correct historical controls
+gave 0.999589 and 1.000161. No thresholds changed. The accepted
+session is `native-integration-60/control-pair`. Display restoration was
+verified after each accepted run.
+
+### What the counters show
+
+Session 61 used the same execution sources with the diagnostic
+tooling in `a75f2d422`. The uninstrumented nested measurement
+repeated at 28.0315 versus 25.938 microseconds. Separate diagnostic
+images ran on COM46 and the kit verified Display restoration. The
+counts below come from those instrumented runs.
+
+| Observation | Extended | Async |
+|---|---:|---:|
+| Fast repeats | 410 | 13,488 |
+| General repeats | 6 | 240 |
+| Between-job checks, count | 84 | 370 |
+| Between-job checks, total cycles | 425,333 | 94,170 |
+| Queue picks, count | 104 | 105 |
+| Queue picks, total cycles | 149,748 | 140,084 |
+| Collection checks on admitted general continuations, total cycles | 46,665 | 309,500 |
+
+In extended, 26 rounds each deliver 16 values and require 17 waits.
+The first wait starts outside the owner's turn in each child.
+Of the remaining 416 waits, 98.6% used the fast path. The first
+attempt can decline and reenter with spilled inputs. Counting both
+attempts as separate logical waits would overstate the number of jobs.
+
+The extended profile spent about 5,064 cycles per between-job check
+compared with 255 for async. Those checks can include an overdue
+platform checkpoint. They span the whole profile, including work
+outside the measured loop. Queue selection alone cannot account
+for the gap. Do not add the counters to derive production latency.
+Handoff-active includes useful code and logging. The existing counters
+do not isolate the first spill, frame restoration or cache misses.
+
 ## NG8 on ES3C28P
 
 At 240 MHz, compare each candidate with its own build of the NG4

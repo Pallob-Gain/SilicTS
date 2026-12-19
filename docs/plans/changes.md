@@ -13,6 +13,19 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## NG8 verification and open limits (2026-12-19)
+
+[Sessions 58 through 61](native-integration-results.md#ng8-private-handoffs-on-es3c28p)
+cover private handoff, queue selection, frame storage and the rollback
+of a slower experiment. All five cycle limits remain unmet. The board
+kit verified Display restoration on COM46. The first implementation
+passed 320 focused checks. After the rollback and queue change, 212
+runtime tests with profiling and threading, 43 AOT tests, 18 worker
+stack checks and 11 linked checks passed, including instruction
+counts and Node, interpreter and LLVM ordering. Six checks passed
+for the diagnostic tools. These runs overlap. Full suites remain
+reserved for the end of NG10.
+
 ## NG8 diagnostic coverage (2026-12-19)
 
 The board kit can capture the existing async counters for the nested

@@ -10,7 +10,43 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
-### NG8 next steps on dev_pending (2026-12-18)
+### NG8 status on dev_pending (2026-12-19)
+
+Use `653a570a4` for the latest execution changes and `a75f2d422` for
+the additional profiling support. The [paired timings and phase
+counts](native-integration-results.md#ng8-private-handoffs-on-es3c28p)
+are the current baseline. The earlier session 59 transfer experiment
+in `92c57bcea` was removed because it performed worse. Keep the
+verified private handoff and the compact job FIFO. Continue to use
+the default platform allocator and UVM40.
+
+All three suite geometric means improved in session 60, but the five
+cycle limits remain open. Nested and short iteration and timer handoff
+require work. In extended, 410 of the 416 repeats already took the
+scalar path. The first real child suspension and resumption are the
+priority. A child must run eagerly until the first suspension, return
+control to its parent, and respect earlier peer jobs before resuming.
+
+1. Instrument the first failed admission, spill, parked parent,
+   platform checkpoint and child entry separately. Keep profiling out
+   of production. Session 61 measures the whole turn, so it cannot
+   separate these phases. Compare cold and warm sites.
+2. Investigate a single materialization of the live scalar set on a
+   required suspension. Preserve old-root release order, lock checks,
+   exception locations and exact instruction charges. Keep cancellation
+   and platform deadline checks live on every ready edge.
+3. Broaden native saved-state layouts and callback coverage only with
+   ownership proofs. Dense and escaping states still use ordinary
+   storage and observable completions still require real Promises.
+   Recheck the short stream, handoff, both JSON regressions and all
+   five cycle gates. Repeat Timers and Smart Hub on the final candidate.
+
+For a new board session, read the previous `extended-0.json` and
+verify its name and commit before selecting its capture as the drift
+reference. Index 1 is the candidate in these ABBA sessions. Preserve
+the original tolerances. Reserve full suites for NG10 integration.
+
+### Earlier NG8 baseline on dev_pending (2026-12-18)
 
 See [the paired ES3C28P results](native-integration-results.md#ng8-on-es3c28p)
 and [implementation notes](changes.md#ng8-suspended-children-and-iterator-continuations-2026-12-18).
