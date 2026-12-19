@@ -217,6 +217,10 @@ impl Registers {
     }
 
     #[inline]
+    pub(super) fn fits_child(&self, len: usize) -> bool {
+        self.slots.capacity() - self.slots.len() >= len
+    }
+
     pub(super) fn is_child(&self) -> bool {
         self.base != 0
     }

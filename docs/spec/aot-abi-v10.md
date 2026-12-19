@@ -439,9 +439,42 @@ The caller still executes `AWAIT` with the private slot and ordering charge.
 A nested callee can execute in a suffix of the caller's register arena.
 On suspension only the child suffix moves to the scheduler. Publish the
 restored register base after every transfer and before any native access.
-The per-turn microtask FIFO stores only the kinds of consecutive ready
-jobs. The owner queues retain the actual roots. A pending adoption or an
-unordered or saturated clock boundary requires stable key selection.
+
+In a fixed native call to opcode 41, bit 31 of the function operand
+marks an immediately awaited async result. The actual target index
+occupies the low 31 bits. The emitter requires the verified suspension
+mask to kill the result at that await, including paths back through a
+loop. Neither instruction may have a handler. The bit is internal to
+the generated code. It never appears in a package.
+
+The owner can reserve a single private completion when its own pending
+Promise is the sole registry entry and no other job can observe the
+child. The child starts eagerly. On a real suspension the caller parks
+at the next instruction. The parent entry stays blocked until the child
+settles, even if the child resumes several times. A scalar return sets
+the parent's ready order at settlement and stores the scalar inline.
+An immediate return, rejection, adoption or managed result materializes
+the Promise at its original registry position. Charge one logical
+allocation and one slot throughout. Clear the link on teardown.
+
+A child with at most 256 registers can save a single surviving scalar
+with its index and the frame length. Mixed sparse frames reserve their
+live lanes before transferring any ownership. A failed reservation or
+a dense frame keeps the ordinary register storage. The fixed repeat
+path may reuse the owner's byte bound at the same proven scalar site
+when native async and threads are absent. Every iteration still checks
+the turn limit, clock stability, collection pressure, cancellation and
+the platform deadline.
+
+The per-turn microtask FIFO merges runs of resumptions, reactions and
+Promise adoptions. Each of its 16 entries stores a two-bit job kind.
+The owner queues retain all roots. A run can begin after blocked waiters
+because new settlements always sort after unsaturated ready orders.
+The Promise registry can compact between jobs. Reuse adoption indices
+only while the last adopter in that run keeps its unique order at the
+same index. Otherwise discard the batch and select again. Unordered
+and saturated keys require stable selection. Equal keys prefer tasks,
+then reactions, then adoptions, each in owner order.
 
 Publishing an await adds every saved direct byte and any separate wrapper
 to the retained owner bound. A suspended callee may return that bound to

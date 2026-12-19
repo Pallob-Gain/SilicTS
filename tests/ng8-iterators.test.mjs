@@ -230,3 +230,62 @@ test('native private steps preserve peer turns, rejection, finally and reset acr
 		assert.doesNotMatch(ir, /call i32 @uvm_aot_try_get_primitive\(/);
 		assert.match(ir, /call i32 @uvm_aot_await\(/);
 	}));
+
+test('private child handoff preserves object identity, eager entry, peer order and nested rejection',
+	{ timeout: 360000 }, t => {
+		const source = `
+interface Sample { id: int; text: string }
+async function sample(id: int, pause: boolean): Promise<Sample> {
+	console.log('enter', id);
+	if (pause) await 0;
+	console.log('return', id);
+	return { id: id + 1, text: 'sample' };
+}
+async function rejectChild(): Promise<int> {
+	await 0;
+	throw new Error('child rejected');
+}
+async function relay(): Promise<int> {
+	await 0;
+	return await rejectChild();
+}
+await 0;
+const first = await sample(4, true);
+const immediate = await sample(8, false);
+console.log('direct', first.text, first.id, immediate.id);
+const visible = sample(12, true);
+visible.then(value => console.log('observer', value.id));
+const result = await visible;
+console.log('identity', result === await visible);
+try {
+	console.log('unexpected', await relay());
+} catch (error) {
+	console.log('caught', error.message);
+} finally {
+	console.log('cleanup', first.id);
+}
+Promise.resolve(0).then(() => console.log('peer'));
+const after = await sample(16, true);
+console.log('after', after.id);
+`;
+		const { sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts' });
+		return compareTyped(t, source, [
+			'enter 4', 'return 4', 'enter 8', 'return 8', 'direct sample 5 9',
+			'enter 12', 'return 12', 'observer 13', 'identity true',
+			'caught child rejected', 'cleanup 5', 'enter 16', 'peer', 'return 16', 'after 17',
+		], ir => {
+			const calls = [...ir.matchAll(/call i32 @uvm_aot_async_call\(ptr %ctx, i32 \d+, i32 (-?\d+),/g)]
+				.map(([, encoded]) => Number(encoded) >>> 0);
+			function privateFlags(name) {
+				const id = sourceMap.functions.find(fn => fn.name === name).id;
+				return calls.filter(b => (b & 0x7fffffff) === id).map(b => Boolean(b >>> 31));
+			}
+			// Only direct, immediately awaited calls with a dead completion
+			// may share storage. The visible Promise escapes to an observer.
+			assert.deepEqual(privateFlags('sample'), [true, true, false, true]);
+			// The caller has a catch handler, while the relay's own immediate
+			// await may use a private handoff and must forward the rejection.
+			assert.deepEqual(privateFlags('relay'), [false]);
+			assert.deepEqual(privateFlags('rejectChild'), [true]);
+		});
+	});

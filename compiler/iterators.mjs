@@ -7,6 +7,7 @@ export const ITERATION = Object.freeze({ IS_OBJECT:220, IS_CALLABLE:221, TYPE_ER
 export class IteratorLanguage {
 	constructor(compiler) {
 		this.compiler=compiler;this.protocols=false;
+		this.privateLoops = new WeakMap();
 		this.inlineSources = new WeakMap();
 		this.guardedSources = new WeakMap();
 		const visit=node=>{
@@ -16,7 +17,14 @@ export class IteratorLanguage {
 			if(compiler.unusedClassMembers?.has(node)||compiler.unusedClasses?.has(node))return;
 			if(node.asteriskToken&&(ts.isFunctionDeclaration(node)||ts.isFunctionExpression(node)||ts.isMethodDeclaration(node)))this.protocols=true;
 			if(ts.isPropertyAccessExpression(node)&&['iterator','asyncIterator'].includes(node.name.text)&&compiler.libraryLanguage.global(node.expression,'Symbol'))this.protocols=true;
-			if (ts.isForOfStatement(node) && node.awaitModifier) this.planAsyncSteps(node);
+			if (ts.isForOfStatement(node)) {
+				const proof = this.privateIterator(node);
+				if (proof) {
+					this.planSteps(node, proof);
+					// A non-inlined sync source still needs the full protocol.
+					if (!proof.sync || this.inlineSources.has(proof.source)) this.privateLoops.set(node, proof);
+				}
+			}
 			ts.forEachChild(node,visit);
 		};
 		for(const source of compiler.graph.files)visit(source);
@@ -40,11 +48,10 @@ export class IteratorLanguage {
 		const collection=this.compiler.collectionLanguage,kind=collection.kind(type),buffer=this.compiler.bufferLanguage.kind(type);
 		return ['map','set','iterator'].includes(kind)||this.lib.array(type)||this.lib.string(type)||(buffer>0&&buffer<9)||[10,12].includes(buffer);
 	}
-	// A private source feeds one loop or two direct sibling loops. A known async factory
-	// returning a fresh iterator with a plain next property needs no
-	// synchronous fallback. Keep the actual iterator whenever return()
-	// might be observable, or a method can expose its receiver.
-	privateAsyncIterator(node) {
+	// A private source feeds one loop or two direct sibling loops of
+	// the same kind. Keep the actual iterator whenever return() might
+	// be observable, or a method can expose its receiver.
+	privateIterator(node) {
 		let source = node.expression, block = node.parent;
 		// Follow a chain only when each binding feeds exactly the next one.
 		// Strictly earlier declarations exclude cycles and premature reads.
@@ -67,7 +74,7 @@ export class IteratorLanguage {
 				// erase a source used through a second alias or another activation.
 				const loop = child.parent;
 				return source !== node.expression || node.parent !== block || !ts.isForOfStatement(loop) ||
-					!loop.awaitModifier || loop.expression !== child || loop.parent !== block || child.pos < decl.end ||
+					!!loop.awaitModifier !== !!node.awaitModifier || loop.expression !== child || loop.parent !== block || child.pos < decl.end ||
 					this.compiler.resolveSymbol(child) !== symbol || ++siblings > 1;
 			};
 			if (otherUse(block)) return;
@@ -78,8 +85,10 @@ export class IteratorLanguage {
 		if (!ts.isMethodDeclaration(factory) || factory.modifiers?.length || factory.asteriskToken ||
 			factory.parameters.length || !factory.body || !ts.isComputedPropertyName(factory.name)) return;
 		const key = factory.name.expression;
-		if (!ts.isPropertyAccessExpression(key) || key.questionDotToken || key.name.text !== 'asyncIterator' ||
+		if (!ts.isPropertyAccessExpression(key) || key.questionDotToken ||
 			!ts.isIdentifier(key.expression) || !this.lib.global(key.expression, 'Symbol')) return;
+		const sync = key.name.text === 'iterator';
+		if (!sync && (!node.awaitModifier || key.name.text !== 'asyncIterator')) return;
 		const statements = factory.body.statements, ret = statements.at(-1);
 		// An iterator may keep private state in the factory. Execute those
 		// declarations once in their original scope, even for an empty loop.
@@ -97,8 +106,9 @@ export class IteratorLanguage {
 			else if (ts.isPropertyAssignment(field) && ts.isArrowFunction(field.initializer)) next = field.initializer;
 			else return;
 		}
-		if (!next?.body || next.asteriskToken || next.parameters.length || next.typeParameters?.length ||
-			!next.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword)) return;
+		if (!next?.body || next.asteriskToken || next.parameters.length || next.typeParameters?.length) return;
+		const asyncNext = !!next.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword);
+		if (asyncNext === sync) return;
 		const exposesReceiver = child => child.kind === ts.SyntaxKind.ThisKeyword || child.kind === ts.SyntaxKind.SuperKeyword ||
 			(ts.isIdentifier(child) && child.text === 'arguments') || ts.forEachChild(child, exposesReceiver);
 		close ||= !!exposesReceiver(next.body);
@@ -167,20 +177,19 @@ export class IteratorLanguage {
 			: returned(next.body);
 		// An unproven declaration keeps the original checked result path.
 		const plainResult = literalResults && plain && steps.every(step => !step.before.length && !step.inside.length);
-		return { literalResults, plainResult, source, block, steps, close, next, suspension,
+		return { sync, literalResults, plainResult, source, block, steps, close, next, suspension,
 			setup: statements.slice(0, -1) };
 	}
 	// Inline only private steps proven unable to suspend or reject.
-	// Each expression below uses ordinary numbers in already initialized
-	// lexical bindings. Leave calls, properties, assertions and primitive
-	// conversions on the asynchronous method path, including their errors.
-	planAsyncSteps(node) {
-		const proof = this.privateAsyncIterator(node);
-		if (!proof?.literalResults || proof.close || proof.steps.length > 8) return;
+	// Calls, properties and unsupported conversions stay inside the
+	// original method, including on the guarded async suspension edge.
+	planSteps(node, proof) {
+		if (!proof.literalResults || proof.close || proof.steps.length > 8) return;
 		const { source, block, steps, setup, suspension } = proof;
 		let owner = block;
 		while (owner && !ts.isFunctionLike(owner) && !ts.isClassLike(owner)) owner = owner.parent;
-		if (!owner || !ts.isFunctionLike(owner) || !owner.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword)) return;
+		if (!owner || !ts.isFunctionLike(owner) ||
+			(node.awaitModifier && !owner.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword))) return;
 		for (let parent = node.parent; parent !== block; parent = parent.parent) {
 			if (!parent || ts.isFunctionLike(parent) || ts.isClassLike(parent)) return;
 		}
@@ -306,7 +315,7 @@ export class IteratorLanguage {
 			const scope = ts.isParameter(symbol.valueDeclaration) ? owner : block;
 			return ts.forEachChild(scope, child => elsewhere(child));
 		};
-		const plan = { steps, setup, yieldsBoolean, yieldedKind };
+		const plan = { sync: proof.sync, steps, setup, yieldsBoolean, yieldedKind };
 		if (suspension) {
 			// If the first conjunct can be true, invoke the original async
 			// method. It owns all possible suspension, rejection and effects.
@@ -387,11 +396,12 @@ export class IteratorLanguage {
 		}
 		return result;
 	}
-	inlineAsyncLoop(fn, node, { steps, setup, yieldsBoolean, yieldedKind = 6, gate, flag, guardedStep }, checkedStep) {
+	inlineLoop(fn, node, { sync, steps, setup, yieldsBoolean, yieldedKind = 6, gate, flag, guardedStep }, checkedStep) {
 		// enumerate() owns a fresh lexical scope. Initialize the private
 		// iterator state here, before the loop's back edge and first await.
 		for (const statement of setup) fn.variables(statement.declarationList);
-		const done = fn.register(node), value = fn.register(node), ready = [], exits = [];
+		const immediate = sync && !node.awaitModifier;
+		const done = immediate ? undefined : fn.register(node), value = fn.register(node), ready = [], exits = [];
 		const start = fn.instructions.length;
 		let resumed;
 		for (const step of steps) {
@@ -406,32 +416,37 @@ export class IteratorLanguage {
 			for (const statement of step.before) fn.variables(statement.declarationList);
 			const skip = step.guard && fn.emit(OP.JUMP_FALSE, fn.condition(step.guard));
 			for (const statement of step.inside) fn.variables(statement.declarationList);
-			fn.emit(OP.CONST, done, this.compiler.constant(step.done, node));
+			if (!immediate) fn.emit(OP.CONST, done, this.compiler.constant(step.done, node));
 			// Snapshot the yield before suspension. Evaluate a final value for
 			// effects but publish the same scalar kind on every incoming path.
 			if (step.done) {
 				if (step.value) fn.discardExpression(step.value);
-				fn.emit(OP.CONST, value, this.compiler.constant(yieldsBoolean ? false : yieldedKind === 0 ? 0 : { primitive: yieldedKind, bits: '0' }, node));
+				if (immediate) exits.push(fn.emit(OP.JUMP));
+				else fn.emit(OP.CONST, value, this.compiler.constant(yieldsBoolean ? false : yieldedKind === 0 ? 0 : { primitive: yieldedKind, bits: '0' }, node));
 			} else fn.emit(OP.MOVE, value, fn.expression(step.value));
 			if (step.guard) {
-				ready.push(fn.emit(OP.JUMP));
+				if (!immediate || !step.done) ready.push(fn.emit(OP.JUMP));
 				fn.patch(skip);
 			}
 		}
 		for (const jump of ready) fn.patch(jump);
+		if (immediate) return { record: { noClose: true }, start, value, exits };
 		// A boolean always resumes unchanged. Keep its native type across
 		// the checkpoint instead of branching on an opaque await result.
-		fn.emit(OP.AWAIT, fn.register(node), done, 0, node);
+		if (sync && node.awaitModifier) this.awaitPair(fn, value, done, node);
+		else if (!sync) fn.emit(OP.AWAIT, fn.register(node), done, 0, node);
 		const enter = fn.emit(OP.JUMP_FALSE, done);
 		exits.push(fn.emit(OP.JUMP));
 		fn.patch(enter);
 		if (resumed !== undefined) fn.patch(resumed); // The original method already supplied its await.
-		return { record: { noClose: true }, start, value, exits };
+		// AsyncFromSync still queues one close job for an absent return().
+		const record = sync && node.awaitModifier ? { builtin: true, awaiting: true } : { noClose: true };
+		return { record, start, value, exits };
 	}
-	privateAsyncLoop(fn, node, source, proof) {
+	privateLoop(fn, node, source, proof) {
 		this.use(fn, node);
 		const plan = this.inlineSources.get(proof.source);
-		if (plan && !plan.direct) return this.inlineAsyncLoop(fn, node, plan);
+		if (plan && !plan.direct) return this.inlineLoop(fn, node, plan);
 		const own = (object, key) => this.lib.op(fn, VALUE.GET, [object, key], node, false);
 		let iterator, next;
 		if (!plan) {
@@ -470,7 +485,7 @@ export class IteratorLanguage {
 			return proof.plainResult ? own(result, valueKey) : this.lib.get(fn, result, valueKey, node);
 		};
 		const guarded = plan ?? this.guardedSources.get(proof.source);
-		if (guarded) return this.inlineAsyncLoop(fn, node, guarded, checkedStep);
+		if (guarded) return this.inlineLoop(fn, node, guarded, checkedStep);
 		const start = fn.instructions.length, exits = [], value = checkedStep(exits);
 		const record = proof.close ? { iterator, awaiting: true, knownAsync: true } : { noClose: true };
 		return { record, start, exits, value };

@@ -1,5 +1,11 @@
 // SilicTS bounded Promise reactions shared by bytecode and LLVM. No project license selected.
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+enum ReactionOutput {
+    Scalar(aot::RawScalar),
+    Managed(Value),
+}
+
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
 impl Machine<'_> {
     fn aggregate_error(values: Value) -> Value {
         Value::Error(Rc::new(ErrorValue {
@@ -96,72 +102,130 @@ impl Machine<'_> {
         Ok(Value::Promise(completion))
     }
 
-    // A proven scalar .then callback can consume both the inline environment
-    // and the fulfillment directly. Keep the reaction and its completion
-    // rooted for the whole call, including a possible async adoption.
+    // A scalar reaction reads the selected settlement and immutable captures
+    // directly. Both the waiting Promise and the callback stay rooted until
+    // the adapter finishes, including a possible async adoption.
     fn try_scalar_then(
         &mut self,
         reaction: &async_state::Reaction,
         spare: &mut Vec<Option<Value>>,
     ) -> std::result::Result<bool, ExecutionError> {
-        use async_state::{Callable, PromiseState, ReactionAction};
-        let ReactionAction::Then { fulfilled: Value::Callable(callback), completion, .. }
-            = &reaction.action else { return Ok(false) };
-        let Some(compiled) = self.compiled else { return Ok(false) };
-        if !self.fast_enabled() {
-            return Ok(false);
-        }
-        let function = match &**callback {
-            Callable::Function { function, captures } if captures.is_empty() => *function,
-            Callable::Scalar { function, .. } => *function,
-            _ => return Ok(false),
+        use async_state::{PromiseState, ReactionAction};
+        let ReactionAction::Then { fulfilled, rejected, completion } = &reaction.action
+            else { return Ok(false) };
+        if self.compiled.is_none() || !self.fast_enabled() { return Ok(false); }
+
+        // Tag zero only admits a callback that ignores its argument. Release
+        // the borrow before reserving a completion or scanning retained roots.
+        let raw = |kind: u8, bits| aot::RawScalar { tag: u32::from(kind), bits, reserved: 0 };
+        let (callback, input) = match &reaction.waiting.borrow().state {
+            PromiseState::Pending { .. } | PromiseState::Adopt { .. } => return Ok(false),
+            PromiseState::Rejected { value, .. } => {
+                let (kind, bits) = aot::scalar_parts(value);
+                (rejected, raw(kind, bits))
+            }
+            PromiseState::Number { value, .. } => (fulfilled, raw(11, value.to_bits())),
+            PromiseState::Bool { value, .. } => (fulfilled, raw(12, u64::from(*value))),
+            PromiseState::Primitive { value, .. } => (fulfilled, raw(value.kind, value.bits)),
+            _ => (fulfilled, raw(0, 0)),
         };
-        // The registered proof excludes receivers, rest, generators, effects
-        // and suspension. Check actual tags on this dynamic call edge.
-        let Some(kernel) = compiled.scalar_kernels.get(function) else { return Ok(false) };
+        match self.try_scalar_reaction(callback, Some(input), spare) {
+            Ok(None) => return Ok(false),
+            Ok(Some(ReactionOutput::Scalar(value))) => async_state::settle_scalar(completion, value),
+            Ok(Some(ReactionOutput::Managed(value))) => async_state::settle(completion, value, false),
+            Err(error) => Self::finish_then(completion, Err(error))?,
+        }
+        Ok(true)
+    }
+
+    // None leaves the ordinary invocation untouched. Once a completion
+    // is reserved this function owns both the fast call and its fallback.
+    fn try_scalar_reaction(
+        &mut self,
+        callback: &Value,
+        input: Option<aot::RawScalar>,
+        spare: &mut Vec<Option<Value>>,
+    ) -> std::result::Result<Option<ReactionOutput>, ExecutionError> {
+        use async_state::Callable;
+        let Some(compiled) = self.compiled else { return Ok(None) };
+        if !self.fast_enabled() { return Ok(None); }
+        let Value::Callable(callback) = callback else { return Ok(None) };
         let raw = |kind: u8, bits| aot::RawScalar { tag: u32::from(kind), bits, reserved: 0 };
         let mut inputs = [aot::RawScalar::default(); 3];
-        let count = match &**callback {
-            Callable::Scalar { kind, bits, .. } => Callable::unpack_captures(*kind, *bits, &mut inputs, raw),
-            _ => 0,
+        let (function, count, borrowed) = match &**callback {
+            Callable::Function { function, captures } => (*function, captures.len(), &captures[..]),
+            Callable::Scalar { function, kind, bits } =>
+                (*function, Callable::unpack_captures(*kind, *bits, &mut inputs, raw), &[][..]),
+            _ => return Ok(None),
         };
-        if kernel.parameters.len() != count + 1 {
-            return Ok(false);
-        }
-        // Release the RefCell borrow before the scheduler can prune promises
-        // or inspect the owner's retained storage.
-        inputs[count] = match &reaction.waiting.borrow().state {
-            PromiseState::Number { value, .. } => raw(11, value.to_bits()),
-            PromiseState::Bool { value, .. } => raw(12, u64::from(*value)),
-            PromiseState::Primitive { value, .. } => raw(value.kind, value.bits),
-            _ => return Ok(false),
+        // The registered proof excludes receivers, rest, generators, effects
+        // and suspension. Count the argument to then/catch even if unused.
+        // A finally callback receives no argument.
+        let Some(kernel) = compiled.scalar_kernels.get(function) else { return Ok(None) };
+        if count + usize::from(input.is_some()) > MAX_CALL_ARGUMENTS { return Ok(None); }
+        let input = match kernel.parameters.get(count..) {
+            Some([]) => None,
+            Some([tag]) if input.is_some_and(|value| *tag == value.tag) => input,
+            _ => return Ok(None),
         };
-        let inputs = &inputs[..=count];
-        if inputs.iter().zip(kernel.parameters).any(|(arg, tag)| arg.tag != *tag) {
-            return Ok(false);
-        }
         let inner = if self.functions[function].is_async {
             self.retained_storage = None;
             Some(self.native.asynchronous.promise()?)
         } else {
             None
         };
-        if let Some(result) = self.invoke_raw_scalar_kernel(function, kernel, inputs) {
-            async_state::settle_scalar(inner.as_ref().unwrap_or(completion), result?);
-            if let Some(promise) = inner {
-                async_state::settle(completion, Value::Promise(promise), false);
+        let result = if kernel.parameters.len() <= inputs.len() {
+            for (slot, value) in inputs.iter_mut().zip(borrowed) {
+                let (kind, bits) = aot::scalar_parts(value);
+                *slot = raw(kind, bits);
+            }
+            if let Some(arg) = input { inputs[count] = arg; }
+            let args = &inputs[..kernel.parameters.len()];
+            if args.iter().zip(kernel.parameters).all(|(arg, tag)| arg.tag == *tag) {
+                self.invoke_raw_scalar_kernel(function, kernel, args)
+            } else {
+                None
             }
         } else {
-            // An adapter can decline without effects. Enter the original body
-            // once, with the same completion, without probing the adapter again.
+            self.invoke_wide_reaction(function, kernel, borrowed, input)
+        };
+        if let Some(result) = result {
+            let result = result?;
+            Ok(Some(if let Some(promise) = inner {
+                async_state::settle_scalar(&promise, result);
+                ReactionOutput::Managed(Value::Promise(promise))
+            } else {
+                ReactionOutput::Scalar(result)
+            }))
+        } else {
+            // A capture mismatch or effect-free decline uses the same reserved
+            // completion. Do not re-probe the adapter or replay the body.
             let mut slots = [const { Value::Undefined }; 2];
             let (_, captures) = callback.function(&mut slots).unwrap();
-            let input = inputs[count];
-            let mut args = [async_state::restore_scalar(input.tag as u8, input.bits)];
-            let result = self.run_job_frame(function, captures, false, &mut args, spare, inner);
-            Self::finish_then(completion, result)?;
+            let mut args = input.map(|v| async_state::restore_scalar(v.tag as u8, v.bits));
+            let value = self.run_job_frame(function, captures, false, args.as_mut_slice(), spare, inner)?;
+            Ok(Some(ReactionOutput::Managed(value)))
         }
-        Ok(true)
+    }
+
+    // Only a non-inline closure can have more than three arguments. Keep the
+    // maximum-size scratch frame off the common path and drop it before fallback.
+    #[inline(never)]
+    fn invoke_wide_reaction(
+        &mut self,
+        function: usize,
+        kernel: &aot::ScalarKernel,
+        captures: &[Value],
+        input: Option<aot::RawScalar>,
+    ) -> Option<std::result::Result<aot::RawScalar, ExecutionError>> {
+        let mut arguments = [aot::RawScalar::default(); MAX_CALL_ARGUMENTS];
+        let args = arguments.get_mut(..kernel.parameters.len())?;
+        debug_assert_eq!(args.len(), captures.len() + usize::from(input.is_some()));
+        for ((slot, value), &tag) in args.iter_mut().zip(captures).zip(kernel.parameters) {
+            *slot = Self::scalar_argument(value, tag)?;
+        }
+        if let Some(input) = input { args[captures.len()] = input; }
+        self.invoke_raw_scalar_kernel(function, kernel, args)
     }
 
     fn finish_then(
@@ -210,11 +274,22 @@ impl Machine<'_> {
                 if !matches!(callback, Value::Callable(_)) {
                     async_state::settle(&completion, value, rejected);
                 } else {
-                    match self.invoke_job(callback, &mut [], spare) {
+                    let result = match self.try_scalar_reaction(&callback, None, spare) {
+                        Ok(Some(output)) => Ok(output),
+                        Ok(None) => self.invoke_job(callback, &mut [], spare).map(ReactionOutput::Managed),
+                        Err(error) => Err(error),
+                    };
+                    match result {
                         Ok(result) => {
-                            // PromiseResolve(result).then(valueThunk/thrower) is adopted by
-                            // the outer reaction; these are distinct JS microtasks.
-                            let waiting = self.native.asynchronous.settled_promise(result, false)?;
+                            // A synchronous result first acquires an identity here.
+                            // An async callback already owns its Promise. Preserve
+                            // both the value/thrower job and the adoption turn.
+                            let waiting = match result {
+                                ReactionOutput::Managed(value) =>
+                                    self.native.asynchronous.settled_promise(value, false)?,
+                                ReactionOutput::Scalar(value) =>
+                                    self.native.asynchronous.settled_scalar(value)?,
+                            };
                             let inner = self.native.asynchronous.promise()?;
                             self.native.asynchronous.reaction(
                                 waiting,

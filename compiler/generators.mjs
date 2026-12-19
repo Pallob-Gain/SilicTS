@@ -17,7 +17,7 @@ function directGenerator(compiler, call) {
 // finite numeric literals are permitted here. Never infer purity from the
 // declared Generator type. Public cursors, captures and cleanup keep the
 // ordinary suspension protocol.
-function rangePlan(compiler, decl, inputs, depth = 0) {
+function rangePlan(compiler, decl, inputs, path = new Set()) {
     const k = ts.SyntaxKind, parameters = decl.parameters;
     // A private induction variable has exactly one machine width. Never
     // narrow a JS numeric literal or bypass a conversion at a yield boundary.
@@ -48,12 +48,18 @@ function rangePlan(compiler, decl, inputs, depth = 0) {
             if (Number.isInteger(value) && value >= -2147483648 && value <= 2147483647) return { literal: value };
         }
     };
-    const statements = decl.body.statements;
+	let statements = decl.body.statements;
+	const completion = statements.at(-1);
+	if (completion && ts.isReturnStatement(completion) && (!completion.expression ||
+		(ts.isIdentifier(completion.expression) && compiler.libraryLanguage.global(completion.expression, 'undefined'))))
+		statements = statements.slice(0, -1);
     const loop = statements.at(-1);
-	// A lone yield* of a fresh private range exposes neither generator nor
-	// IteratorResult. Compose parameter snapshots through at most two such
-	// wrappers. A delayed read, conversion, effect or cleanup keeps the protocol.
-	if (statements.length === 1 && ts.isExpressionStatement(loop) && depth < 2) {
+	// A tail yield* of a fresh private range exposes neither generator nor
+	// IteratorResult. The leaf always completes with undefined, even when
+	// the relay returns its completion. Reject cycles and bound proof depth.
+	if (statements.length === 1 && (ts.isExpressionStatement(loop) || ts.isReturnStatement(loop)) && loop.expression) {
+		if (path.size >= 8 || path.has(decl)) return;
+		path.add(decl);
 		const item = strip(loop.expression);
 		if (!ts.isYieldExpression(item) || !item.asteriskToken || !item.expression) return;
 		const call = strip(item.expression), target = directGenerator(compiler, call);
@@ -64,7 +70,7 @@ function rangePlan(compiler, decl, inputs, depth = 0) {
 			if (!value || !wordValue(arg)) return;
 			forwarded.push(value.parameter === undefined ? value : inputs[value.parameter]);
 		}
-		return rangePlan(compiler, target, forwarded, depth + 1);
+		return rangePlan(compiler, target, forwarded, path);
 	}
     if (!loop || !(ts.isForStatement(loop) || ts.isWhileStatement(loop))) return;
     let parts = ts.isBlock(loop.statement) ? loop.statement.statements : [loop.statement];
@@ -201,7 +207,8 @@ function rangePlan(compiler, decl, inputs, depth = 0) {
     // fractional steps must use the source arithmetic, never a trip count.
     const reversed = comparison === k.GreaterThanToken || comparison === k.GreaterThanEqualsToken;
     const inclusive = comparison === k.LessThanEqualsToken || comparison === k.GreaterThanEqualsToken;
-    return { parameters, inputs, name, begin, limit, stride, addition, advanceFirst, yielded, condition, update,
+	const yieldsIndex = symbol(strip(yielded)) === index;
+    return { parameters, inputs, name, begin, limit, stride, addition, advanceFirst, yielded, yieldsIndex, condition, update,
         indexFirst: indexLeft !== reversed, inclusive, locals, guard, skipWhenTrue };
 }
 
@@ -260,13 +267,19 @@ export class GeneratorLanguage {
                 fn.patch(keep);
             } else fn.emit(OP.JUMP_FALSE, test, 0, start);
         }
-        // A plain identifier may be the induction slot itself. Snapshot
-        // the yielded word before advancing, including on a continued loop.
-        const value = fn.register(node);
-        fn.emit(OP.MOVE, value, fn.expression(yielded), 0, yielded);
-        fn.scopes.pop();
-        if (!advanceFirst && !plan.guard) advance();
-        if (!node.awaitModifier) return { record: { builtin: true }, start, value, exits: [exhausted] };
+		// A plain synchronous yield of the index can expose the slot itself.
+		// Keep it unchanged until normal resumption, including a continue.
+		// A captured loop binding still gets a fresh cell on each iteration.
+		const direct = !node.awaitModifier && plan.yieldsIndex;
+		const value = direct ? current : fn.register(node);
+		if (!direct) fn.emit(OP.MOVE, value, fn.expression(yielded), 0, yielded);
+		fn.scopes.pop();
+		const pending = !advanceFirst && !plan.guard;
+		if (pending && !direct) advance();
+		if (!node.awaitModifier) return {
+			record: { builtin: true }, start, value, exits: [exhausted],
+			advance: direct && pending ? advance : undefined,
+		};
         // AsyncFromSync also runs both jobs on exhaustion. Define the dead
         // value on that edge without evaluating the source yield expression.
         const ready = fn.emit(OP.JUMP);
@@ -283,12 +296,29 @@ export class GeneratorLanguage {
         if(!fn.generator)fn.fail(node,'yield requires a synchronous generator function');
         this.protocol.use(fn,node);
         if(node.asteriskToken)return this.delegate(fn,node);
-        const value=node.expression?fn.expression(node.expression):this.lib.undefined(fn,node),{sent,kind}=this.suspend(fn,value,node);
+		return this.yieldValue(fn, node.expression ? fn.expression(node.expression) : this.lib.undefined(fn, node), node);
+	}
+	yieldValue(fn, value, node) {
+		const { sent, kind } = this.suspend(fn, value, node);
         const abrupt=fn.emit(OP.JUMP_FALSE,this.equal(fn,kind,0,node)),normal=fn.emit(OP.JUMP);fn.patch(abrupt);
         const returning=fn.emit(OP.JUMP_FALSE,this.equal(fn,kind,2,node));fn.emit(OP.THROW,sent);this.compiler.requireExceptions(node);fn.patch(returning);fn.returnValue(sent);fn.patch(normal);return sent;
     }
     delegate(fn,node){
-        const protocol=this.protocol,source=fn.expression(node.expression),record=protocol.prepare(fn,source,node,false,this.compiler.checker.getTypeAtLocation(node.expression));
+		const protocol = this.protocol, source = fn.expression(node.expression);
+		// An escaping outer generator still publishes a fresh result per
+		// next(). A private range cannot inspect sent values, intercept
+		// return/throw, run cleanup or supply a distinct completion value.
+		// Its index lives across the outer suspension instead of allocating
+		// a second generator and forwarding its results.
+		const range = this.rangeLoop(fn, node, source);
+		if (range) {
+			this.yieldValue(fn, range.value, node);
+			range.advance?.();
+			fn.emit(OP.JUMP, 0, 0, range.start);
+			for (const exit of range.exits) fn.patch(exit);
+			return this.lib.undefined(fn, node);
+		}
+		const record = protocol.prepare(fn, source, node, false, this.compiler.checker.getTypeAtLocation(node.expression));
         const sent=fn.register(node),kind=fn.register(node),result=fn.register(node),output=fn.register(node);
         fn.emit(OP.MOVE,sent,this.lib.undefined(fn,node));fn.emit(OP.CONST,kind,this.compiler.constant(0));
         const start=fn.instructions.length,notNext=fn.emit(OP.JUMP_FALSE,this.equal(fn,kind,0,node));

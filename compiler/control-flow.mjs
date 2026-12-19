@@ -426,14 +426,24 @@ export class ControlFlowLanguage {
 				});
 			};
 			inspect(declaration.body);
-			const eligible = !delegates && (ts.isFunctionExpression(declaration) ||
-				ts.isSourceFile(declaration.parent) || this.directOnly(declaration));
-			cache.set(declaration, { eligible, returnsValue });
+			const eligible = ts.isFunctionExpression(declaration) ||
+				ts.isSourceFile(declaration.parent) || this.directOnly(declaration);
+			cache.set(declaration, { eligible, delegates, returnsValue });
 		}
 		// AsyncFromSync awaits the completion value too. The cursor discards
 		// it, so exclude explicit returns and aliases that might inject one
 		// through return(value) and a suspended finally.
-		const { eligible, returnsValue } = cache.get(declaration);
+		const { eligible, delegates, returnsValue } = cache.get(declaration);
+		if (delegates) {
+			// A bare yield* can forward an observable result. Only reuse the
+			// plain cursor when every such site has already been lowered to a
+			// scalar yield in this exact top-level generator. Never speculate on
+			// a queued body, a recursive call or a component specialization.
+			if (!ts.isSourceFile(declaration.parent) || fn.componentContext) return false;
+			const callee = this.compiler.callableFunctions.get(declaration);
+			if (!callee?.generator || callee === fn || !callee.instructions.length ||
+				callee.instructions.some(([op, , , flags]) => op === OP.GENERATOR_YIELD && (flags >>> 16))) return false;
+		}
 		return eligible && (!node.awaitModifier ||
 			(!returnsValue && call === node.expression && last[0] === OP.GENERATOR_CALL));
 	}
@@ -459,11 +469,12 @@ export class ControlFlowLanguage {
 		const source=fn.expression(direct?.receiver ?? node.expression);
 		let record,start,value,exits,tail,indexing,pair,scalarItem;
 		const range = !isIn && !direct && this.compiler.generatorLanguage.rangeLoop(fn, node, source);
-		const privateAsync = awaiting && protocol.privateAsyncIterator(node);
+		const privateIterator = protocol.privateLoops.get(node);
 		if (range) {
 			({ record, start, value, exits } = range);
-		} else if (privateAsync) {
-			({ record, start, value, exits } = protocol.privateAsyncLoop(fn, node, source, privateAsync));
+			scalarItem = !awaiting;
+		} else if (privateIterator) {
+			({ record, start, value, exits } = protocol.privateLoop(fn, node, source, privateIterator));
 		} else if (dense !== undefined || retained || indexed && this.compiler.typedHeap?.listLoops.has(node)) {
 			this.compiler.libraryLanguage.use(fn, node);
 			// The proof excludes custom iterators and sparse writes. Re-read the
@@ -533,8 +544,8 @@ export class ControlFlowLanguage {
 						if(!ts.isOmittedExpression(item))this.compiler.libraryLanguage.bindPattern(fn,item.name,pair[index],constant,item);
 					});
 				} else {
-					// A dense numeric load already owns a fresh per-trip register.
-					// Only a captured binding needs a distinct lexical cell.
+					// A dense numeric load or private range already has a stable
+					// scalar for this trip. Only captures need a fresh cell.
 					if (scalarItem && constant && ts.isIdentifier(declaration.name) &&
 						!this.compiler.asyncLanguage.captured.has(this.compiler.parameterSymbol(declaration.name) ??
 							this.compiler.checker.getSymbolAtLocation(declaration.name))) {
@@ -562,7 +573,10 @@ export class ControlFlowLanguage {
 			});
 		}else body();
 		fn.loops.pop();
-		for(const jump of loop.continues)fn.patch(jump);fn.emit(OP.JUMP,0,0,start);if(tail)exits.push(...tail());
+		for (const jump of loop.continues) fn.patch(jump);
+		if (range) range.advance?.();
+		fn.emit(OP.JUMP, 0, 0, start);
+		if (tail) exits.push(...tail());
 		for(const jump of exits)fn.patch(jump);for(const jump of loop.breaks)fn.patch(jump);fn.scopes.pop();
 	}
 	/**

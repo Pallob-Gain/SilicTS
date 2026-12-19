@@ -956,7 +956,7 @@ impl NativeState {
             + self.values.iterators.len()
             + self.asynchronous.cells.len()
             + self.asynchronous.closures.len()
-            + self.asynchronous.promises.len()
+            + self.asynchronous.promise_count()
             + self.generator_gc_stats().0
     }
     fn gc_allocations(&self) -> u64 {
@@ -1023,7 +1023,7 @@ impl NativeState {
             && (containers >= CONTAINER_PRESSURE
                 || self.asynchronous.cells.len() >= 248
                 || self.asynchronous.closures.len() >= 248
-                || self.asynchronous.promises.len() >= 248
+                || self.asynchronous.promise_count() >= 248
                 || self.generator_gc_stats().0 >= 248);
         let pressure = self.values.gc_requested.get()
             || self.asynchronous.gc_requested.get()
@@ -1051,7 +1051,7 @@ impl NativeState {
                 CONTAINER_PRESSURE.saturating_sub(containers),
                 248usize.saturating_sub(self.asynchronous.cells.len()),
                 248usize.saturating_sub(self.asynchronous.closures.len()),
-                248usize.saturating_sub(self.asynchronous.promises.len()),
+                248usize.saturating_sub(self.asynchronous.promise_count()),
                 248usize.saturating_sub(self.generator_gc_stats().0),
             ]
             .into_iter()
@@ -1147,7 +1147,7 @@ impl Runtime {
             managed_bytes: self.native.retained_storage_bytes(),
             binary_bytes: self.native.buffers.storage_bytes(),
             tracked_nodes: self.native.values.tracked_objects().len()
-                + self.native.asynchronous.promises.len(),
+                + self.native.asynchronous.promise_count(),
             ..MemoryStatistics::default()
         }
     }

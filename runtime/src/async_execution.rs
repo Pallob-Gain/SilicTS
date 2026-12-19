@@ -486,7 +486,7 @@ impl Machine<'_> {
         values: Vec<Value>,
         force_async: bool,
     ) -> std::result::Result<Value, ExecutionError> {
-        self.call_inputs(function, &[], None, CallbackArgs::Owned(values), force_async)
+        self.call_inputs(function, &[], None, CallbackArgs::Owned(values), force_async, false)
     }
 
     fn call_registers(
@@ -528,6 +528,7 @@ impl Machine<'_> {
         receiver: Option<Value>,
         mut values: CallbackArgs<'_>,
         force_async: bool,
+        private: bool,
     ) -> std::result::Result<Value, ExecutionError> {
         if self.base_depth + self.suspended.len() + 1 >= MAX_CALL_DEPTH {
             return Err(crate::typed::panic::CALL_DEPTH.into());
@@ -564,7 +565,15 @@ impl Machine<'_> {
         if !inherit_bound {
             self.retained_storage = None;
         }
-        let completion = if asynchronous {
+        // Only fixed, verified call/await pairs may share a completion.
+        // An initial call without a turn, an observable Promise or a
+        // second pending pair must remain independent.
+        let joined = private && asynchronous && self.turn_jobs != 0
+            && self.compiled.is_some() && self.budget == 0 && self.suspended.is_empty()
+            && self.completion.as_ref().is_some_and(|parent| self.native.asynchronous.start_private(parent));
+        let completion = if joined {
+            self.completion.clone()
+        } else if asynchronous {
             Some(self.native.asynchronous.promise()?)
         } else {
             None
@@ -572,7 +581,7 @@ impl Machine<'_> {
         // Reserve the observable identity and quota first. The build host
         // admits only non-suspending, non-throwing scalar bodies here. Extra
         // arguments could carry a managed charge, so require exact arity.
-        if target.is_async && receiver.is_none() && captures.len() + values.len() == target.arity {
+        if !joined && target.is_async && receiver.is_none() && captures.len() + values.len() == target.arity {
             if let Some(result) = self.try_scalar_inputs(function, captures, &values) {
                 let promise = completion.ok_or(crate::typed::panic::BAD_ASYNC_COMPLETION)?;
                 async_state::settle(&promise, result?, false);
@@ -592,7 +601,8 @@ impl Machine<'_> {
         // sometimes suspends. Let the caller reuse one small suffix in
         // that case, without raising the cap recursively for child calls.
         let shared_limit = if self.turn_jobs != 0 && self.resume != 0 && self.base_depth == 0 { 32 } else { 16 };
-        let separate = asynchronous && target.registers > shared_limit && match target.fixed {
+        let separate = asynchronous && target.registers > shared_limit
+            && !self.registers.fits_child(target.registers) && match target.fixed {
             Some(fixed) => !fixed.suspensions.is_empty(),
             #[cfg(not(target_os = "espidf"))]
             None => !target.suspension_masks.is_empty(),
@@ -677,6 +687,15 @@ impl Machine<'_> {
             return Err(error.unwrap_or_else(|| crate::typed::panic::BAD_ASYNC_EXECUTION.into()));
         }
         if let Some(promise) = completion {
+            let promise = if joined {
+                if status == SUSPENDED {
+                    self.native.asynchronous.join_private();
+                    // The verified next instruction parks this parent. The
+                    // placeholder is dead there and cannot escape.
+                    return Ok(Value::Undefined);
+                }
+                self.native.asynchronous.materialize_private(false)
+            } else { promise };
             if status == OK {
                 // Preserve only uncharged direct fulfillments. Registered
                 // objects already belong to the child owner bound. Adoption,
@@ -753,7 +772,7 @@ impl Machine<'_> {
                 }
                 let receiver = (target.modern_values && target.receives_this).then_some(receiver);
                 let Some(rest) = target.rest_index else {
-                    return self.call_inputs(*function, captures, receiver, values, false);
+                    return self.call_inputs(*function, captures, receiver, values, false, false);
                 };
                 self.retained_storage = None;
                 let mut all = Vec::with_capacity(target.arity);
@@ -993,9 +1012,23 @@ impl Machine<'_> {
         }
         // Pressure flags and the owner's job budget remain live even on
         // alternating continuations that share the allocation bound.
-        let window = self.native.gc_scalar_await_window(remaining).min(self.turn_jobs);
+        let window = if cfg!(any(test, all(target_os = "espidf", feature = "fixed-no-native-async",
+                not(feature = "threading")))) && remaining != 0 && same_site
+            && mode != aot::AWAIT_READY_REPEAT && self.retained_storage.is_some()
+        {
+            // The successful admission at this same PC proved both limits.
+            // No root can change on the scalar backedge. An external provider
+            // could still change the live byte total, so only reuse on fixed
+            // images with no such provider. Tests check the external total too.
+            #[cfg(test)]
+            if self.native.external_retained_storage_bytes() != 0 { return false; }
+            debug_assert!(self.await_storage_fits());
+            debug_assert!(remaining <= self.turn_jobs);
+            self.native.gc_scalar_await_window(remaining)
+        } else {
+            self.refresh_repeat_window(remaining)
+        };
         if window == 0 { return false; }
-        let Some(owner) = self.retained_storage else { return false };
         // If any check fails the original operation must report the failure
         // at its original position. Nothing above has advanced the scheduler.
         if self.native.async_due.as_ref().map_or(self.native.platform.is_some(), platform::AsyncCheckpointDue::due)
@@ -1005,11 +1038,6 @@ impl Machine<'_> {
         }
         #[cfg(feature = "threading")]
         if !self.native.threading.repeat_unblocked() { return false; }
-        if *self.live_strings + self.invocation.register_strings + owner + self.native.external_retained_storage_bytes()
-            > MAX_STRING_STORAGE_BYTES
-        {
-            return false;
-        }
         // This is the last fallible step. No job can observe the scalar
         // assignment before the infallible accounting updates below.
         if mode == aot::AWAIT_READY_REPEAT && !self.copy_repeat_result(destination, operand) {
@@ -1030,6 +1058,21 @@ impl Machine<'_> {
             self.native.profiler.enter(self.function_id, true, depth);
         }
         true
+    }
+
+    #[inline]
+    fn await_storage_fits(&self) -> bool {
+        self.retained_storage.is_some_and(|owner|
+            *self.live_strings + self.invocation.register_strings + owner
+                + self.native.external_retained_storage_bytes() <= MAX_STRING_STORAGE_BYTES)
+    }
+
+    // Keep the counter refill and storage walk off the fixed pure backedge.
+    #[cfg_attr(all(target_os = "espidf", feature = "fixed-no-native-async",
+        not(feature = "threading")), inline(never))]
+    fn refresh_repeat_window(&self, remaining: u16) -> u16 {
+        let window = self.native.gc_scalar_await_window(remaining).min(self.turn_jobs);
+        if window != 0 && self.await_storage_fits() { window } else { 0 }
     }
 
     // Keep the tagged payload and its drop path out of the discarded
@@ -1143,6 +1186,7 @@ impl Machine<'_> {
     }
 
     fn resume_ready_await(&mut self, destination: usize, packed: usize, mode: usize) -> Result<bool> {
+        if self.native.asynchronous.joining_private() { return Ok(false); }
         let operand = if mode & aot::AWAIT_READY_WINDOW != 0 { packed & 255 } else { packed };
         if !self.ready_owner() { return Ok(false); }
         let pc = self.failure_pc();
@@ -1476,11 +1520,13 @@ impl Machine<'_> {
                 self.invoke_inputs(callable, receiver, CallbackArgs::Owned(values))?
             }
             41 => {
+                let private = b & aot::PRIVATE_ASYNC_CALL != 0;
+                let b = b & !aot::PRIVATE_ASYNC_CALL;
                 let range = input_window(c)?;
                 if !self.functions[b].is_async {
                     return Err("async call requires async function".into());
                 }
-                self.call_inputs(b, &[], None, CallbackArgs::Window(range), true)?
+                self.call_inputs(b, &[], None, CallbackArgs::Window(range), true, private)?
             }
             42 => {
                 if !self.suspended.is_empty() {
@@ -1498,7 +1544,8 @@ impl Machine<'_> {
                 // A real Promise keeps its identity and its reaction ordering.
                 let scalar = |v: &Value| matches!(v,
                     Value::Number(_) | Value::Bool(_) | Value::Primitive(..) | Value::Null | Value::Undefined);
-                let in_slot = (scalar(input) || await_reference(input)
+                let joining = self.native.asynchronous.joining_private();
+                let in_slot = !joining && (scalar(input) || await_reference(input)
                     || matches!(input, Value::String(_) | Value::Buffer(_)))
                     && self.registers[a].as_ref().is_none_or(scalar);
                 let wrapper = (!in_slot).then_some(input);
@@ -1507,7 +1554,9 @@ impl Machine<'_> {
                 // Existing promises have no direct charge of their own.
                 let wrapper_bytes = wrapper.map_or(0, Value::string_bytes);
                 let (waiting, registered_order, ready_order) =
-                    if in_slot {
+                    if joining {
+                        (None, self.native.asynchronous.register_private_parent(), 0)
+                    } else if in_slot {
                         let order = self.native.asynchronous.register_private_wait()?;
                         (None, order, order)
                     } else {
@@ -1528,10 +1577,8 @@ impl Machine<'_> {
                     self.registers.discard_child();
                     saved
                 } else {
-                    let mut registers = self.registers.detach_await()?;
-                    self.registers.publish(&mut self.invocation);
                     let inline = Function::release_suspended::<true>(
-                        rows, pc, &mut registers, in_slot.then_some(b),
+                        rows, pc, &mut self.registers, in_slot.then_some(b),
                     );
                     debug_assert_eq!(inline.is_some(), in_slot);
                     let mut upper = self.invocation.register_strings;
@@ -1541,19 +1588,29 @@ impl Machine<'_> {
                         if upper != 0 {
                             upper = upper.saturating_add(value.string_bytes());
                         }
-                        registers[a] = Some(value);
+                        self.registers[a] = Some(value);
                     }
-                    // A small parent about to resume behind its sole private-ready
-                    // child can keep its allocation. Never extend this to chains,
-                    // unrelated promises or large frames. Queue order is unchanged.
-                    let tasks = &self.native.asynchronous.tasks;
-                    let reuse_parent = ready_order == 0 && self.turn_jobs != 0
-                        && registers.len() <= 32 && tasks.len() == 1
-                        && tasks[0].waiting.is_none() && tasks[0].ready_order != 0
-                        && waiting.as_ref().is_some_and(|p| Rc::ptr_eq(p, &tasks[0].completion));
-                    async_state::SavedRegisters::suspend(
-                        registers, ready_order == 0 && !reuse_parent, upper,
-                    )
+                    let packed = if ready_order == 0 && self.registers.is_child() {
+                        async_state::SavedRegisters::pack_child(&mut self.registers, upper)
+                    } else { None };
+                    if let Some(saved) = packed {
+                        self.registers.discard_child();
+                        saved
+                    } else {
+                        let registers = self.registers.detach_await()?;
+                        self.registers.publish(&mut self.invocation);
+                        // A small parent about to resume behind its sole private-ready
+                        // child can keep its allocation. Never extend this to chains,
+                        // unrelated promises or large frames. Queue order is unchanged.
+                        let tasks = &self.native.asynchronous.tasks;
+                        let reuse_parent = ready_order == 0 && self.turn_jobs != 0
+                            && registers.len() <= 32 && tasks.len() == 1
+                            && tasks[0].waiting.is_none() && tasks[0].ready_order != 0
+                            && (joining || waiting.as_ref().is_some_and(|p| Rc::ptr_eq(p, &tasks[0].completion)));
+                        async_state::SavedRegisters::suspend(
+                            registers, ready_order == 0 && !reuse_parent && !self.registers.is_child(), upper,
+                        )
+                    }
                 };
                 // No application code runs between inspecting the input and
                 // enqueueing. Count every surviving copy, including aliases.
@@ -2050,9 +2107,25 @@ fn repeat_await_alternates_only_with_a_whole_frame_proof() {
             }
             previous = Some(frame.scalar_await_window);
         }
+        // Reuse exactly one credit at the same site, only after checking
+        // an external stop request and each source of collection pressure.
+        if uvm_aot_tick(ctx, 0, 1) != OK { return TRAP; }
+        let frame = &mut *ctx.cast::<Machine<'_>>();
+        let prior = frame.scalar_await_window;
+        let jobs = frame.turn_jobs;
+        let control = std::mem::take(&mut frame.native.system.control);
+        frame.native.system.control.cancel();
+        if frame.await_repeat_fast(2, 0, AWAIT_READY_SCALAR_FRAME) { return TRAP; }
+        frame.native.system.control = control;
+        frame.native.asynchronous.gc_requested.set(true);
+        if frame.await_repeat_fast(2, 0, AWAIT_READY_SCALAR_FRAME) { return TRAP; }
+        frame.native.asynchronous.gc_requested.set(false);
+        if frame.scalar_await_window != prior || frame.turn_jobs != jobs
+            || !frame.await_repeat_fast(2, 0, AWAIT_READY_SCALAR_FRAME)
+            || frame.scalar_await_window + 1 != prior || frame.turn_jobs + 1 != jobs
+        { return TRAP; }
         // A due checkpoint forces the general path, even though the
         // stable scheduler state still allows the scan to be skipped.
-        let frame = &mut *ctx.cast::<Machine<'_>>();
         frame.native.async_due = Some(platform::AsyncCheckpointDue::constant(true));
         if uvm_aot_tick(ctx, 0, 1) != OK
             || uvm_aot_await(ctx, 2, 0, AWAIT_READY_SCALAR_FRAME as u32) != OK
@@ -2070,12 +2143,12 @@ fn repeat_await_alternates_only_with_a_whole_frame_proof() {
     ).unwrap();
     let before = native.asynchronous.allocations;
     poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
-    assert_eq!(native.asynchronous.allocations - before, 6);
+    assert_eq!(native.asynchronous.allocations - before, 7);
     #[cfg(feature = "profiling")]
     {
         let count = |name| native.asynchronous.await_profile.outcomes()
             .find(|row| row.0 == name).unwrap().1;
-        assert_eq!(count("repeat-fast"), 4);
+        assert_eq!(count("repeat-fast"), 5);
         assert_eq!(count("repeat-general"), 1);
     }
     assert!(native.asynchronous.tasks.is_empty());
@@ -2722,6 +2795,88 @@ fn timer_owner_transfers_slots_on_real_suspension_and_checks_the_live_promise_li
 
 #[cfg(test)]
 #[test]
+fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
+    use crate::tests::{function, instruction};
+    let mut parent = function(vec![
+        instruction(42, 1, 0, 0), instruction(41, 2, 1, 1 << 16),
+        instruction(42, 3, 2, 0), instruction(16, 3, 0, 0),
+    ], 4);
+    parent.is_async = true;
+    parent.arity = 1;
+    parent.modern_values = true;
+    parent.suspension_masks = vec![
+        aot::SuspendMask { pc: 2, first: 0, dead: 1 << 2 },
+    ].into_boxed_slice();
+    let mut child = function(vec![instruction(42, 1, 0, 0), instruction(16, 1, 0, 0)], 2);
+    child.is_async = true;
+    child.arity = 1;
+    child.modern_values = true;
+    let mut package = crate::tests::fixture();
+    package.functions = vec![parent, child];
+    unsafe extern "C" fn run_child(ctx: *mut Context) -> i32 {
+        use crate::aot::*;
+        if uvm_aot_resume_pc(ctx) == 0 {
+            if uvm_aot_tick(ctx, 1, 0) != OK { return TRAP; }
+            return uvm_aot_await(ctx, 1, 0, 0);
+        }
+        let m = &*ctx.cast::<Machine<'_>>();
+        if m.native.asynchronous.tasks.len() != 1 || !m.native.asynchronous.finishing_private(
+            m.completion.as_ref().unwrap()) { return TRAP; }
+        if matches!(m.registers[1], Some(Value::Bool(false))) { uvm_aot_throw(ctx, 1) }
+        else { uvm_aot_return(ctx, 1) }
+    }
+    unsafe extern "C" fn run_parent(ctx: *mut Context) -> i32 {
+        use crate::aot::*;
+        match uvm_aot_resume_pc(ctx) {
+            0 => {
+                if uvm_aot_tick(ctx, 0, 0) != OK { return TRAP; }
+                uvm_aot_await(ctx, 1, 0, 0)
+            }
+            1 => {
+                if uvm_aot_tick(ctx, 0, 1) != OK
+                    || uvm_aot_async_call(ctx, 2, PRIVATE_ASYNC_CALL as u32 | 1, 1 << 16) != OK
+                    || uvm_aot_tick(ctx, 0, 2) != OK { return TRAP; }
+                let m = &*ctx.cast::<Machine<'_>>();
+                let jobs = &m.native.asynchronous;
+                if !jobs.joining_private() || jobs.promises.len() != 1 || jobs.promise_count() != 2 {
+                    return TRAP;
+                }
+                uvm_aot_await(ctx, 3, 2, 0)
+            }
+            3 => uvm_aot_return(ctx, 3),
+            _ => TRAP,
+        }
+    }
+    let abi = unsafe { CompiledProgram::new(0, vec![run_parent, run_child]) };
+    for input in [Value::Bool(true), Value::Bool(false), Value::String("payload".into())] {
+        let mut native = NativeState::default();
+        let mut metrics = Metrics::default();
+        execute_arguments(&package.functions, 0, std::slice::from_ref(&input), &[], &[],
+            &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi)).unwrap();
+        let completion = native.asynchronous.tasks[0].completion.clone();
+        let result = poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi));
+        assert!(native.asynchronous.tasks.is_empty(), "{result:?}");
+        assert_eq!(native.asynchronous.promise_count(), native.asynchronous.promises.len());
+        use async_state::Settlement::*;
+        match input {
+            Value::Bool(false) => assert!(matches!(async_state::settlement(&completion),
+                Rejected(Value::Bool(false))), "{result:?}"),
+            Value::Bool(true) => {
+                result.unwrap();
+                assert!(matches!(async_state::settlement(&completion), Fulfilled(Value::Bool(true))));
+            }
+            Value::String(_) => {
+                result.unwrap();
+                assert!(matches!(async_state::settlement(&completion),
+                    Fulfilled(Value::String(value)) if value.as_str() == "payload"));
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn private_child_gets_the_first_repeat_only_after_real_suspension() {
     use crate::tests::{function, instruction};
     let mut timer = function(vec![
@@ -2970,8 +3125,15 @@ pub(super) fn poll_with_scratch(
                 native.asynchronous.note_private_resume(&task.completion);
             }
             #[cfg(feature = "profiling")]
-            if let Some((completed, since)) = previous {
-                if task.waiting.as_ref().is_some_and(|p| Rc::as_ptr(p) == completed) {
+            if let Some((completed, private, since)) = previous {
+                // A joined child carries its parked parent's identity, even
+                // when rejection materializes a separate waiting promise.
+                let resumed_parent = if private {
+                    Rc::as_ptr(&task.completion) == completed
+                } else {
+                    task.waiting.as_ref().is_some_and(|p| Rc::as_ptr(p) == completed)
+                };
+                if resumed_parent {
                     // Callee selection to waiter selection. Exclude timer
                     // sleep and reuse pick's timestamps for both intervals.
                     let profile = &mut native.asynchronous.await_profile;
@@ -2980,7 +3142,7 @@ pub(super) fn poll_with_scratch(
                 }
             }
             let mut write = match task.waiting.as_ref().map(async_state::settlement) {
-                None => None,
+                None => native.asynchronous.take_private_result(&task).map(|value| (task.destination, value)),
                 Some(async_state::Settlement::Fulfilled(value)) => Some((task.destination, value)),
                 Some(async_state::Settlement::Rejected(value)) => {
                     if let Some(handler) =
@@ -2989,7 +3151,7 @@ pub(super) fn poll_with_scratch(
                         task.pc = handler.catch_pc;
                         Some((handler.register, value))
                     } else {
-                        async_state::settle(&task.completion, value, true);
+                        native.asynchronous.finish_job(&task.completion, value, true);
                         continue;
                     }
                 }
@@ -3090,15 +3252,17 @@ pub(super) fn poll_with_scratch(
                 ));
             }
             if let Some(completion) = machine.completion.take() {
+                #[cfg(feature = "profiling")]
+                let private = machine.native.asynchronous.finishing_private(&completion);
                 if status == OK {
-                    async_state::settle(
+                    machine.native.asynchronous.finish_job(
                         &completion,
                         machine.returned.take().unwrap_or(Value::Null),
                         false,
                     )
                 } else if status == THROWN {
                     if let Some(ExecutionError::Thrown(value)) = machine.error.take() {
-                        async_state::settle(&completion, value, true)
+                        machine.native.asynchronous.finish_job(&completion, value, true)
                     } else {
                         return Err(fail(crate::typed::panic::MISSING_ASYNC_THROW.into(), function, pc));
                     }
@@ -3115,7 +3279,7 @@ pub(super) fn poll_with_scratch(
                 }
                 #[cfg(feature = "profiling")]
                 if task_index.is_some() && matches!(status, OK | THROWN) {
-                    last_completion = Some((Rc::as_ptr(&completion), picked));
+                    last_completion = Some((Rc::as_ptr(&completion), private, picked));
                 }
             }
         }

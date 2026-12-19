@@ -1912,6 +1912,20 @@ impl AwaitRelease {
     }
 }
 
+// A fresh call result has exactly one use before the mandatory wait.
+// Require the package verifier's dead-slot proof, including any loop
+// backedges. An exposed completion always keeps its Promise identity.
+fn private_async_call(f: &Function, pc: usize, result: usize) -> bool {
+    if !f.is_async || f.is_generator || f.verified_tags.len() != f.registers
+        || f.blocks[pc].catch.is_some() { return false; }
+    let Some(next) = f.blocks.get(pc + 1) else { return false };
+    if next.catch.is_some() || !matches!(next.operation,
+        Operation::Value { opcode: 42, b, .. } if b == result) { return false; }
+    let start = f.suspensions.partition_point(|r| (r.pc as usize) < pc + 1);
+    f.suspensions[start..].iter().take_while(|r| r.pc as usize == pc + 1)
+        .any(|r| r.first as usize == result / 32 * 32 && r.dead & (1 << (result % 32)) != 0)
+}
+
 fn await_releases(f: &Function) -> Vec<AwaitRelease> {
     if !f.is_async || f.is_generator || f.rest_index.is_some()
         || f.verified_tags.len() != f.registers || !f.handlers.is_empty()
@@ -4963,6 +4977,11 @@ class_ready_{pc}:
                         pc, opcode, b, c,
                     ).unwrap();
                     let c = if opcode == 82 { constructors.store_source(function, pc, c) } else { c };
+                    let b = if single && opcode == 41 && private_async_call(function, pc, a)
+                        && program.functions.get(b).is_some_and(|child| child.is_async
+                            && !child.is_generator && !child.suspensions.is_empty()) {
+                        b | uvm_runtime::aot::PRIVATE_ASYNC_CALL
+                    } else { b };
                     let (b, c) = if opcode == 42 && c == 0 {
                         await_releases.get(pc).and_then(|p| p.window).unwrap_or((b, c))
                     } else { (b, c) };
@@ -7802,6 +7821,24 @@ mod tests {
         assert_eq!(await_releases(&f)[0].window, Some((5 | (5 << 8), AWAIT_READY_WINDOW | (1 << 30))));
         f.blocks[0].catch = Some(CatchTarget { block: 1, register: 2 });
         assert!(await_releases(&f).is_empty());
+    }
+
+    #[test]
+    fn private_await_requires_an_exclusive_use_and_a_verified_drop() {
+        let mut f = function(vec![op(41, 1, 0, 0), op(42, 2, 1, 0), Operation::Return { register: 2 }], 3);
+        f.is_async = true;
+        f.verified_tags = vec![None; 3];
+        assert!(!private_async_call(&f, 0, 1));
+        f.suspensions.push(uvm_runtime::aot::SuspendMask { pc: 1, first: 0, dead: 2 });
+        assert!(private_async_call(&f, 0, 1));
+        f.suspensions[0].dead = 4;
+        assert!(!private_async_call(&f, 0, 1));
+        f.suspensions[0].dead = 2;
+        f.blocks[1].catch = Some(CatchTarget { block: 2, register: 2 });
+        assert!(!private_async_call(&f, 0, 1));
+        f.blocks[1].catch = None;
+        f.blocks[1].operation = op(42, 2, 0, 0);
+        assert!(!private_async_call(&f, 0, 1));
     }
 
     #[test]

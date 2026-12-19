@@ -13,6 +13,34 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## NG8 private async handoff and ordered resumptions (2026-12-19)
+
+The fixed emitter recognizes a direct call followed by the only use
+of its Promise. One eligible child may share the parent's completion
+identity internally while suspended. Only a scalar success can stay
+inline through settlement. The caller parks and resumes in the original
+job order. Other outcomes recover a normal Promise. Count the logical
+slot, retain live owners and record the handoff in profiling builds.
+The [ABI notes](../spec/aot-abi-v10.md) describe the private operand.
+Use matching generated code and runtime. Package bytes stay at UVM40.
+
+- Pack sparse mixed child frames in the borrowed register suffix and
+  store one surviving scalar in the task header. Reuse the verified
+  byte bound across pure same-site discarded awaits on fixed targets
+  without native async or threading.
+- Merge consecutive resumptions, Promise reactions and adoptions in
+  a 16-entry FIFO of job kinds. Check cached indices against the
+  ordering oracle after compaction and private Promise materialization.
+- Specialize scalar Promise callbacks with immutable captures or unused
+  arguments. Fold private delegated ranges, including into an escaping
+  generator, and inline eligible fresh synchronous producers in ordinary
+  and async loops. Preserve observable objects and abrupt cleanup.
+
+On Windows, 211 selected runtime checks with profiling and threading,
+43 AOT unit tests and 37 worker stack, package and async checks passed.
+The stack checks include the single temporary chain for opcode 55.
+Full suites remain reserved for final integration.
+
 ## NG8 suspended children and iterator continuations (2026-12-18)
 
 The [Rust async layout model](https://doc.rust-lang.org/reference/expressions/block-expr.html#async-blocks)

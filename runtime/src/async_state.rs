@@ -415,6 +415,9 @@ pub(super) enum SavedRegisters {
     // Same three words as Dense on the MCU. Two register indices and
     // (frame width - 1) take five bits each. Each scalar tag takes four.
     Inline { layout: u16, kinds: u8, words: [u32; 2] },
+    // One scalar can use the whole payload even with 256 addressable
+    // slots. A zero tag represents a frame with no live inputs.
+    Single { last: u8, index: u8, kind: u8, words: [u32; 2] },
 }
 
 // Generator quota accounting includes the size of the frame header. Neither
@@ -499,12 +502,43 @@ impl SavedRegisters {
         // Active await/generator frames are allocated at their exact length.
         // Keep that allocation for short frames and hot immediate resumptions.
         let len = registers.len();
-        if !may_pack || !(16..=256).contains(&len) {
-            return Self::dense(registers, upper);
+        if may_pack && (16..=256).contains(&len) {
+            if let Some(saved) = Self::try_pack(&mut registers, upper) {
+                return saved;
+            }
         }
+        Self::dense(registers, upper)
+    }
+
+    // The caller owns this storage until a pack succeeds. Reserve just
+    // the live lanes and transfer their owners directly from the shared
+    // suffix, leaving the parent prefix in place throughout.
+    pub fn pack_child(slots: &mut [Option<Value>], upper: usize) -> Option<Self> {
+        if !(1..=256).contains(&slots.len()) { return None; }
+        let mut live = slots.iter().enumerate().filter_map(|(i, v)| Some((i, v.as_ref()?)));
+        let only = live.next();
+        if live.next().is_none() {
+            let last = (slots.len() - 1) as u8;
+            let (index, kind, bits) = match only {
+                None => (0, 0, 0),
+                Some((i, Value::Null)) => (i as u8, 13, 0),
+                Some((i, Value::Undefined)) => (i as u8, 14, 0),
+                Some((i, value)) if matches!(SavedSlot::tag(&slots[i]), 1..=12) => {
+                    let (kind, bits) = super::aot::scalar_parts(value);
+                    (i as u8, kind, bits)
+                }
+                _ => return Self::try_pack(slots, upper),
+            };
+            return Some(Self::Single { last, index, kind, words: [bits as u32, (bits >> 32) as u32] });
+        }
+        Self::try_pack(slots, upper)
+    }
+
+    fn try_pack(registers: &mut [Option<Value>], upper: usize) -> Option<Self> {
+        let len = registers.len();
         // Stop as soon as retained slot bytes cannot halve. Count before
         // moving any roots, so even a failed reservation reuses the dense frame.
-        let limit = std::mem::size_of_val(registers.as_slice())
+        let limit = std::mem::size_of_val(&*registers)
             / (2 * std::mem::size_of::<SavedSlot>());
         let mut count = 0;
         let mut bytes = 0;
@@ -518,16 +552,12 @@ impl SavedRegisters {
                     bytes += registers[offset].as_ref().unwrap().string_bytes();
                 }
                 count += 1;
-                if count > limit {
-                    return Self::dense(registers, upper);
-                }
+                if count > limit { return None; }
             }
             offset += n;
         }
         let mut slots = Vec::new();
-        if slots.try_reserve_exact(count).is_err() {
-            return Self::dense(registers, upper);
-        }
+        slots.try_reserve_exact(count).ok()?;
         let mut offset = 0;
         while offset < len {
             let (tag, n) = SavedSlot::run(&registers[offset..]);
@@ -541,11 +571,11 @@ impl SavedRegisters {
         }
         debug_assert_eq!(slots.len(), count);
         debug_assert!(bytes <= upper);
-        Self::Sparse {
+        Some(Self::Sparse {
             last: (len - 1) as u8,
             bytes: bytes.try_into().unwrap_or(u16::MAX),
             slots: slots.into_boxed_slice(),
-        }
+        })
     }
 
     #[cfg(test)]
@@ -559,7 +589,7 @@ impl SavedRegisters {
     fn restore_into(self, spare: &mut Vec<Option<Value>>) -> Result<Vec<Option<Value>>> {
         let len = match self {
             Self::Dense(registers, _) => return Ok(registers.into_vec()),
-            Self::Sparse { last, .. } => last as usize + 1,
+            Self::Sparse { last, .. } | Self::Single { last, .. } => last as usize + 1,
             Self::Inline { layout, .. } => (layout & 31) as usize + 1,
         };
         let mut registers = if spare.is_empty() && spare.capacity() >= len {
@@ -569,17 +599,23 @@ impl SavedRegisters {
             fresh.try_reserve_exact(len).map_err(|_| "suspended frame allocation failed")?;
             fresh
         };
+        let value = |kind, bits| match kind {
+            13 => Value::Null,
+            14 => Value::Undefined,
+            _ => restore_scalar(kind, bits),
+        };
         registers.resize_with(len, || None);
         match self {
             Self::Sparse { slots, .. } => {
                 for slot in slots.into_vec() { slot.restore(&mut registers); }
             }
+            Self::Single { index, kind, words, .. } => {
+                if kind != 0 {
+                    let bits = words[0] as u64 | ((words[1] as u64) << 32);
+                    registers[index as usize] = Some(value(kind, bits));
+                }
+            }
             Self::Inline { layout, kinds, words } => {
-                let value = |kind, bits| match kind {
-                    13 => Value::Null,
-                    14 => Value::Undefined,
-                    _ => restore_scalar(kind, bits),
-                };
                 let mut low = words[0] as u64;
                 if kinds >> 4 != 0 {
                     registers[(layout >> 10) as usize] = Some(value(kinds >> 4, words[1] as u64));
@@ -597,7 +633,7 @@ impl SavedRegisters {
 
     pub fn direct_bytes(&self) -> usize {
         match self {
-            Self::Inline { .. } => 0,
+            Self::Inline { .. } | Self::Single { .. } => 0,
             Self::Dense(_, bytes) | Self::Sparse { bytes, .. } if *bytes != u16::MAX => *bytes as usize,
             _ => self.ordinary_values().map(Value::string_bytes).sum(),
         }
@@ -630,7 +666,7 @@ impl SavedRegisters {
         let (dense, sparse): (&[_], &[_]) = match self {
             Self::Dense(registers, _) => (registers, &[]),
             Self::Sparse { slots, .. } => (&[], slots),
-            Self::Inline { .. } => (&[], &[]),
+            Self::Inline { .. } | Self::Single { .. } => (&[], &[]),
         };
         dense
             .iter()
@@ -655,7 +691,7 @@ impl SavedRegisters {
             };
         }
         match self {
-            Self::Inline { .. } => {}
+            Self::Inline { .. } | Self::Single { .. } => {}
             Self::Dense(slots, _) => {
                 for value in slots.iter().flatten() { visit(value)?; }
             }
@@ -755,8 +791,24 @@ impl QueueClock {
     fn set(&self, value: u64) { self.order.set(value); }
 }
 
+// A private child uses its parent's completion only as an owner token.
+// It never resolves the parent. At most one link is active per owner
+// scheduler. Nested or concurrent calls still get ordinary promises.
+struct PrivateCall {
+    owner: Rc<RefCell<Promise>>,
+    phase: PrivatePhase,
+}
+
+enum PrivatePhase {
+    Calling,
+    Joining,
+    Waiting,
+    Ready(u8, u64),
+}
+
 #[derive(Default)]
 pub(super) struct Scheduler {
+    private_call: Option<PrivateCall>,
     #[cfg(feature = "profiling")]
     pub await_profile: AwaitProfile,
     pub(super) allocations: u64,
@@ -960,6 +1012,106 @@ impl Scheduler {
             Ok(())
         }
     }
+    pub(super) fn promise_count(&self) -> usize {
+        self.promises.len() + usize::from(self.private_call.is_some())
+    }
+
+    // A parked waiter with no waiting Rc already counts as a private
+    // Promise in require_promise_slot. Account separately until enqueue.
+    #[inline]
+    fn unqueued_private(&self) -> usize {
+        usize::from(self.private_call.as_ref().is_some_and(|link|
+            matches!(link.phase, PrivatePhase::Calling | PrivatePhase::Joining)))
+    }
+
+    pub(super) fn start_private(&mut self, parent: &Rc<RefCell<Promise>>) -> bool {
+        if self.private_call.is_some() || !self.tasks.is_empty() || self.has_reactions()
+            || self.may_adopt() || !matches!(&self.promises[..], [only] if Rc::ptr_eq(only, parent))
+            || !matches!(&parent.borrow().state, PromiseState::Pending { .. })
+        { return false; }
+        // The sole registry entry has a live strong owner, so the usual
+        // registration sweep would release nothing. Keep the GC charge.
+        self.discard_stable = false;
+        self.allocations = self.allocations.saturating_add(1);
+        self.private_call = Some(PrivateCall { owner: parent.clone(), phase: PrivatePhase::Calling });
+        true
+    }
+
+    pub(super) fn join_private(&mut self) {
+        let link = self.private_call.as_mut().unwrap();
+        debug_assert!(matches!(link.phase, PrivatePhase::Calling));
+        link.phase = PrivatePhase::Joining;
+    }
+
+    #[inline]
+    pub(super) fn joining_private(&self) -> bool {
+        self.private_call.as_ref().is_some_and(|link| matches!(link.phase, PrivatePhase::Joining))
+    }
+
+    pub(super) fn register_private_parent(&mut self) -> u64 {
+        debug_assert!(self.joining_private());
+        self.private_call.as_mut().unwrap().phase = PrivatePhase::Waiting;
+        self.next_order()
+    }
+
+    // Complex outcomes rejoin the regular adoption and exception paths.
+    // Reify at the original registry position, without a second quota,
+    // allocation, prune, registration or settlement tick.
+    pub(super) fn materialize_private(&mut self, handled: bool) -> Rc<RefCell<Promise>> {
+        let link = self.private_call.take().unwrap();
+        debug_assert!(Rc::ptr_eq(&link.owner, &self.promises[0]));
+        let promise = Rc::new(RefCell::new(Promise {
+            state: PromiseState::Pending { clock: Some(self.clock.clone()), handled }, order: 0,
+        }));
+        self.promises.insert(1, promise.clone());
+        self.discard_stable = false;
+        promise
+    }
+
+    #[inline]
+    pub(super) fn finishing_private(&self, completion: &Rc<RefCell<Promise>>) -> bool {
+        self.private_call.as_ref().is_some_and(|link| Rc::ptr_eq(&link.owner, completion)
+            && matches!(link.phase, PrivatePhase::Waiting))
+    }
+
+    // Only the child's terminal job can wake this parent. Use its actual
+    // settlement time, leaving older reactions and timers in their places.
+    pub(super) fn finish_job(&mut self, completion: &Rc<RefCell<Promise>>, value: Value, reject: bool) {
+        if !self.finishing_private(completion) {
+            settle(completion, value, reject);
+            return;
+        }
+        let index = self.tasks.iter().position(|job| job.waiting.is_none()
+            && job.ready_order == 0 && Rc::ptr_eq(&job.completion, completion))
+            .expect("private child must have a parked parent");
+        let (kind, bits) = match &value {
+            Value::Null => (13, 0),
+            Value::Undefined => (14, 0),
+            _ => super::aot::scalar_parts(&value),
+        };
+        if !reject && kind != 0 {
+            self.private_call.as_mut().unwrap().phase = PrivatePhase::Ready(kind, bits);
+            self.tasks[index].ready_order = self.next_order();
+        } else {
+            let promise = self.materialize_private(true);
+            settle(&promise, value, reject);
+            self.tasks[index].waiting = Some(promise);
+        }
+    }
+
+    pub(super) fn take_private_result(&mut self, task: &Task) -> Option<Value> {
+        let link = self.private_call.as_ref()?;
+        if !Rc::ptr_eq(&link.owner, &task.completion) { return None; }
+        let PrivatePhase::Ready(kind, bits) = link.phase else { return None };
+        self.private_call = None;
+        self.discard_stable = false;
+        Some(match kind {
+            13 => Value::Null,
+            14 => Value::Undefined,
+            _ => restore_scalar(kind, bits),
+        })
+    }
+
     pub fn promise(&mut self) -> Result<Rc<RefCell<Promise>>> {
         self.register_promise(PromiseState::Pending {
             clock: Some(self.clock.clone()),
@@ -981,7 +1133,7 @@ impl Scheduler {
 
     #[inline(always)]
     fn promise_slot_guaranteed(&self) -> bool {
-        self.promises.len() + self.tasks.len() < MAX_ASYNC
+        self.promises.len() + self.tasks.len() + self.unqueued_private() < MAX_ASYNC
     }
 
     #[inline]
@@ -989,7 +1141,8 @@ impl Scheduler {
         // Only inspect queued tasks close to the limit. Deriving the count
         // from the queue also handles cancellation, teardown and direct clears.
         if !self.promise_slot_guaranteed()
-            && self.promises.len() + self.tasks.iter().filter(|t| t.waiting.is_none()).count() >= MAX_ASYNC
+            && self.promises.len() + self.unqueued_private()
+                + self.tasks.iter().filter(|t| t.waiting.is_none()).count() >= MAX_ASYNC
         {
             Err("live promise limit exceeded (256)".into())
         } else {
@@ -1125,14 +1278,17 @@ impl Scheduler {
     // advances this clock before the parent can run. This proves both
     // that the queue is idle and that a sweep would release nothing.
     pub(super) fn note_private_resume(&mut self, child: &Rc<RefCell<Promise>>) {
-        let [outer, inner] = self.promises.as_slice() else { return };
-        if self.tasks.len() != 1 || !Rc::ptr_eq(inner, child) { return; }
-        let parent = &self.tasks[0];
-        if parent.ready_order != 0 || !Rc::ptr_eq(outer, &parent.completion)
-            || !parent.waiting.as_ref().is_some_and(|p| Rc::ptr_eq(p, child))
-            || self.has_reactions() || self.may_adopt()
-        {
+        let Some(parent) = self.tasks.front() else { return };
+        if self.tasks.len() != 1 || parent.ready_order != 0 || self.has_reactions() || self.may_adopt() {
             return;
+        }
+        match (self.promises.as_slice(), &parent.waiting) {
+            ([outer, inner], Some(p)) if self.private_call.is_none() && Rc::ptr_eq(inner, child)
+                && Rc::ptr_eq(outer, &parent.completion) && Rc::ptr_eq(p, child) => {}
+            ([only], None) if Rc::ptr_eq(only, child) && Rc::ptr_eq(only, &parent.completion)
+                && self.private_call.as_ref().is_some_and(|link|
+                    Rc::ptr_eq(&link.owner, child) && matches!(link.phase, PrivatePhase::Waiting)) => {}
+            _ => return,
         }
         let now = self.clock.get();
         if now == 0 || now == u64::MAX || !matches!(&child.borrow().state,
@@ -1282,6 +1438,7 @@ impl Scheduler {
     }
     // Teardown only, after clearing every registered promise.
     pub fn clear_jobs(&mut self) {
+        self.private_call = None;
         self.clock.adopting.set(0);
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
         self.timers.clear();
@@ -1396,29 +1553,23 @@ impl Scheduler {
 }
 
 impl Scheduler {
+    #[cfg(test)]
     pub fn adoption_job(&self) -> Option<(usize, (u64, u64))> {
+        self.next_adoption(&mut ReadyRun::default())
+    }
+
+    fn next_adoption(&self, run: &mut ReadyRun) -> Option<(usize, (u64, u64))> {
         if !self.may_adopt() { return None; }
+        if run.remaining != 0 {
+            let i = run.start as usize;
+            return adoption_order(&self.promises[i].borrow()).map(|key| (i, key));
+        }
         let mut found = false;
-        let job = self.promises
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| {
-                let promise = p.borrow();
-                let PromiseState::Adopt {
-                    next, forwarding, ..
-                } = &promise.state
-                else {
-                    return None;
-                };
-                found = true;
-                if !forwarding {
-                    return Some((i, (promise.order, promise.order)));
-                }
-                let next = next.borrow();
-                next.ready()
-                    .then_some((i, (promise.order.max(next.order), promise.order)))
-            })
-            .min_by_key(|(_, key)| *key);
+        let job = run.scan(self.promises.iter().enumerate().filter_map(|(i, p)| {
+            let promise = p.borrow();
+            found |= matches!(promise.state, PromiseState::Adopt { .. });
+            adoption_order(&promise).map(|key| (i, key))
+        }));
         if !found { self.clock.adopting.set(0); }
         job
     }
@@ -1534,16 +1685,28 @@ fn settle_with(
 }
 
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
-pub(super) fn settle_scalar(p: &Rc<RefCell<Promise>>, result: super::aot::RawScalar) {
+fn scalar_fulfillment(result: super::aot::RawScalar, handled: bool) -> PromiseState {
     // invoke_raw_scalar_kernel checked both the tag and the canonical bits.
-    settle_with(p, |_, handled| match result.tag {
+    match result.tag {
         11 => PromiseState::Number { value: f64::from_bits(result.bits), handled },
         12 => PromiseState::Bool { value: result.bits != 0, handled },
         _ => PromiseState::Primitive {
             value: super::primitives::Primitive { kind: result.tag as u8, bits: result.bits },
             handled,
         },
-    });
+    }
+}
+
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+pub(super) fn settle_scalar(p: &Rc<RefCell<Promise>>, result: super::aot::RawScalar) {
+    settle_with(p, |_, handled| scalar_fulfillment(result, handled));
+}
+
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+impl Scheduler {
+    pub(super) fn settled_scalar(&mut self, result: super::aot::RawScalar) -> Result<Rc<RefCell<Promise>>> {
+        self.register_promise(scalar_fulfillment(result, false))
+    }
 }
 
 pub(super) fn settle(p: &Rc<RefCell<Promise>>, value: Value, reject: bool) {
@@ -1587,19 +1750,29 @@ impl Drop for Scheduler {
     }
 }
 
-/// A single FIFO of ready job kinds. Each bit consumes the front of a
-/// typed owner queue. A reaction is one, a resumed task is zero. Keep all
-/// captures in their original slots, so a timer-only program pays no heap
-/// cost and a queued reaction never reserves space for an entire frame.
+fn adoption_order(promise: &Promise) -> Option<(u64, u64)> {
+    let PromiseState::Adopt { next, forwarding, .. } = &promise.state else { return None };
+    let order = promise.order;
+    if !forwarding { return Some((order, order)); }
+    let next = next.borrow();
+    next.ready().then_some((order.max(next.order), order))
+}
+
+/// One checkpoint-local FIFO for all three kinds of ready jobs. Each
+/// two-bit tag selects the next element of a proven run. Payloads stay
+/// in their typed owner queues; no extra Rc, heap allocation or per-job
+/// index is needed. The cursor is discarded at the end of the turn.
 #[derive(Default)]
 pub(super) struct Microtasks {
     tasks: ReadyRun,
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
     reactions: ReadyRun,
+    adoptions: ReadyRun,
+    adoption_tail: u64,
     bits: u32,
-    pending: u8,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Job {
     Resume(usize),
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
@@ -1607,118 +1780,200 @@ pub(super) enum Job {
     Adopt(usize),
 }
 
+type Candidate = (usize, (u64, u64));
+
 impl Microtasks {
-    // Entries are valid only for this turn. Registration and settlement
-    // advance the same clock. No future job precedes this prefix, even if
-    // executing a callback appends new work. Never cache a saturated key
-    // or pass an adoption (its registry index is not stable across jobs).
-    pub fn take(&mut self, owner: &Scheduler) -> Option<Job> {
-        if self.pending != 0 {
-            return Some(self.front());
-        }
-        let task = self.tasks.pick(&owner.tasks, ready_order);
-        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
-        let reaction = self.reactions.pick(&owner.reactions, reaction_order);
-        #[cfg(all(target_os = "espidf", feature = "fixed-no-reactions"))]
-        let reaction: Option<(usize, (u64, u64))> = None;
-        let adoption = owner.adoption_job();
+    const RESUME: u32 = 1;
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+    const REACTION: u32 = 2;
+    const ADOPT: u32 = 3;
+
+    // Equal keys, including a saturated clock, preserve the original
+    // task-before-reaction-before-adoption order.
+    #[inline]
+    fn earliest(task: Option<Candidate>, reaction: Option<Candidate>, adoption: Option<Candidate>) -> Option<Job> {
         if let Some((i, key)) = adoption {
             if task.is_none_or(|(_, t)| key < t) && reaction.is_none_or(|(_, r)| key < r) {
                 return Some(Job::Adopt(i));
             }
         }
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
-        if self.tasks.remaining != 0 && self.reactions.remaining != 0 {
-            let mut ti = 0;
-            let mut ri = 0;
-            // Stop on exhaustion of either proven run. Its unexamined tail
-            // might then win over the other queue. Equal keys prefer tasks.
-            while ti < self.tasks.remaining && ri < self.reactions.remaining && self.pending < 32 {
-                let t = ready_order(&owner.tasks[ti]).unwrap();
-                let r = reaction_order(&owner.reactions[ri]).unwrap();
-                if adoption.is_some_and(|(_, a)| a < t.min(r)) { break; }
-                if r < t {
-                    self.bits |= 1 << self.pending;
-                    ri += 1;
-                } else {
-                    ti += 1;
-                }
-                self.pending += 1;
-            }
-            return Some(self.front());
-        }
-        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
         if let Some((i, key)) = reaction {
-            if task.is_none_or(|(_, t)| key < t) {
-                self.reactions.popped(i);
-                return Some(Job::Reaction(i));
+            if task.is_none_or(|(_, t)| key < t) { return Some(Job::Reaction(i)); }
+        }
+        task.map(|(i, _)| Job::Resume(i))
+    }
+
+    #[inline]
+    pub fn take(&mut self, owner: &Scheduler) -> Option<Job> {
+        if self.adoptions.remaining == 0 {
+            if self.bits != 0 { return Some(self.front()); }
+            // Sole owners need no cursor, merge or registry scan. An
+            // existing run still needs to be consumed before this path.
+            if self.tasks.remaining == 0 && owner.tasks.len() <= 1
+                && !owner.has_reactions() && !owner.may_adopt()
+            {
+                return ready_order(owner.tasks.front()?).map(|_| Job::Resume(0));
             }
         }
-        let (i, _) = task?;
-        self.tasks.popped(i);
-        Some(Job::Resume(i))
+        self.select(owner)
+    }
+
+    #[inline(never)]
+    fn select(&mut self, owner: &Scheduler) -> Option<Job> {
+        // Settlements and new waits always sort after cached unsaturated
+        // jobs. Pruning or collection may compact the registry, and
+        // reifying a private child inserts it just after its sole parent.
+        // This shifts a contiguous run of live adopters as a unit. Check
+        // its last index and unique order without keeping a raw pointer.
+        if self.adoptions.remaining != 0 {
+            let last = self.adoptions.last();
+            if owner.promises.get(last).is_none_or(|p| {
+                let p = p.borrow();
+                p.order != self.adoption_tail || !matches!(p.state, PromiseState::Adopt { .. })
+            }) {
+                self.adoptions = ReadyRun::default();
+                self.bits = 0;
+            }
+        }
+        if self.bits != 0 { return Some(self.front()); }
+
+        let mut task = self.tasks.pick(&owner.tasks, ready_order);
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+        let mut reaction = self.reactions.pick(&owner.reactions, reaction_order);
+        #[cfg(all(target_os = "espidf", feature = "fixed-no-reactions"))]
+        let reaction = None;
+        let mut adoption = owner.next_adoption(&mut self.adoptions);
+        let first = Self::earliest(task, reaction, adoption)?;
+        if self.adoptions.remaining != 0 {
+            self.adoption_tail = owner.promises[self.adoptions.last()].borrow().order;
+        }
+
+        // Homogeneous runs fit in a single repeated bit pattern. No
+        // second walk to reread all the already-proven order keys.
+        match first {
+            Job::Resume(_) if reaction.is_none() && adoption.is_none() =>
+                return Some(self.batch(first, Self::RESUME, self.tasks.remaining)),
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+            Job::Reaction(_) if task.is_none() && adoption.is_none() =>
+                return Some(self.batch(first, Self::REACTION, self.reactions.remaining)),
+            Job::Adopt(_) if task.is_none() && reaction.is_none() =>
+                return Some(self.batch(first, Self::ADOPT, self.adoptions.remaining)),
+            _ => {}
+        }
+        let mut ti = self.tasks.start as usize;
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+        let mut ri = self.reactions.start as usize;
+        let mut ai = self.adoptions.start as usize;
+        let mut winner = first;
+        for shift in (0..32).step_by(2) {
+            // Stop on exhaustion of any selected run. Its unexamined
+            // tail might win before another source's next element.
+            match winner {
+                Job::Resume(_) => {
+                    if self.tasks.remaining == 0 { break; }
+                    self.bits |= Self::RESUME << shift;
+                    if ti == self.tasks.last() { break; }
+                    ti += 1;
+                    task = ready_order(&owner.tasks[ti]).map(|key| (ti, key));
+                }
+                #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+                Job::Reaction(_) => {
+                    if self.reactions.remaining == 0 { break; }
+                    self.bits |= Self::REACTION << shift;
+                    if ri == self.reactions.last() { break; }
+                    ri += 1;
+                    reaction = reaction_order(&owner.reactions[ri]).map(|key| (ri, key));
+                }
+                Job::Adopt(_) => {
+                    if self.adoptions.remaining == 0 { break; }
+                    self.bits |= Self::ADOPT << shift;
+                    if ai == self.adoptions.last() { break; }
+                    ai += 1;
+                    adoption = adoption_order(&owner.promises[ai].borrow()).map(|key| (ai, key));
+                }
+            }
+            winner = Self::earliest(task, reaction, adoption).unwrap();
+        }
+        if self.bits == 0 { Some(first) } else { Some(self.front()) }
+    }
+
+    #[inline]
+    fn batch(&mut self, first: Job, kind: u32, count: u16) -> Job {
+        if count == 0 { return first; }
+        self.bits = (kind * 0x5555_5555) & (u32::MAX >> (32 - 2 * count.min(16)));
+        self.front()
     }
 
     #[inline]
     fn front(&mut self) -> Job {
-        debug_assert!(self.pending != 0);
-        let reaction = self.bits & 1 != 0;
-        self.bits >>= 1;
-        self.pending -= 1;
-        if reaction {
+        let kind = self.bits & 3;
+        self.bits >>= 2;
+        match kind {
+            Self::ADOPT => Job::Adopt(self.adoptions.advance()),
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
-            {
-                self.reactions.popped(0);
-                return Job::Reaction(0);
-            }
+            Self::REACTION => Job::Reaction(self.reactions.pop()),
+            _ => Job::Resume(self.tasks.pop()),
         }
-        self.tasks.popped(0);
-        Job::Resume(0)
     }
 }
 
-// A turn can have hundreds of already-settled peers. Their settlement and
-// registration keys cannot change. Consume the ordered prefix of each ring
-// without rescanning the tail. Newly settled or registered work always has
-// a later key. Unordered queues and saturated clocks use stable selection.
-// The cursor is local to a poll and never owns jobs or managed references.
+// Each typed queue and the promise registry have at most MAX_ASYNC
+// elements. A blocked prefix can stay in place while a later run drains.
+// New settlements cannot jump ahead of any remaining unsaturated key.
+const _: () = assert!(MAX_ASYNC <= u16::MAX as usize);
 #[derive(Default)]
-pub(super) struct ReadyRun {
-    remaining: usize,
+struct ReadyRun {
+    start: u16,
+    remaining: u16,
 }
 
 impl ReadyRun {
-    pub fn pick<T>(&mut self, queue: &VecDeque<T>, order: impl Fn(&T) -> Option<(u64, u64)>)
-        -> Option<(usize, (u64, u64))>
+    fn pick<T>(&mut self, queue: &VecDeque<T>, order: impl Fn(&T) -> Option<(u64, u64)>)
+        -> Option<Candidate>
     {
-        let head = queue.front()?;
-        if self.remaining != 0 || queue.len() == 1 {
-            return order(head).map(|key| (0, key));
+        if self.remaining != 0 || queue.len() <= 1 {
+            let i = if self.remaining != 0 { self.start as usize } else { 0 };
+            return order(queue.get(i)?).map(|key| (i, key));
         }
+        self.scan(queue.iter().enumerate().filter_map(|(i, job)| order(job).map(|key| (i, key))))
+    }
+
+    fn scan(&mut self, entries: impl Iterator<Item = Candidate>) -> Option<Candidate> {
         let mut first = None;
         let mut previous = (0, 0);
-        let mut prefix = 0;
-        for (i, job) in queue.iter().enumerate() {
-            let Some(key) = order(job) else { continue };
-            if first.is_none_or(|(_, old)| key < old) {
-                first = Some((i, key));
-            }
-            if prefix == i && key >= previous && key.0 != u64::MAX {
-                prefix += 1;
+        for (i, key) in entries {
+            if first.is_none() { self.start = i as u16; }
+            if first.is_none_or(|(_, old)| key < old) { first = Some((i, key)); }
+            if key < previous {
+                // A later entry could interleave with this run.
+                self.remaining = 0;
+            } else if self.start as usize + self.remaining as usize == i && key.0 != u64::MAX {
+                self.remaining += 1;
                 previous = key;
-            } else if key < previous {
-                // A later element belongs inside the prefix. Determine the
-                // winner normally and reconsider the prefix after removal.
-                prefix = 0;
             }
         }
-        self.remaining = prefix;
         first
     }
 
-    pub fn popped(&mut self, index: usize) {
-        debug_assert!(index == 0 || self.remaining == 0);
-        self.remaining = self.remaining.saturating_sub(1);
+    #[inline]
+    fn last(&self) -> usize {
+        self.start as usize + self.remaining as usize - 1
+    }
+
+    #[inline]
+    fn pop(&mut self) -> usize {
+        // Removing the chosen task/reaction shifts its successor left.
+        self.remaining -= 1;
+        self.start as usize
+    }
+
+    #[inline]
+    fn advance(&mut self) -> usize {
+        // Adoption updates a promise in place; its successor does not shift.
+        let index = self.pop();
+        self.start += 1;
+        index
     }
 }
 
@@ -1770,7 +2025,7 @@ mod tests {
             assert_eq!(run.pick(&queue, |job| *job), expected);
             if let Some((index, _)) = selected {
                 queue.remove(index);
-                run.popped(index);
+                if run.remaining != 0 { assert_eq!(run.pop(), index); }
             }
         }
         assert!(queue.is_empty());
@@ -1821,6 +2076,38 @@ mod tests {
         assert!(SavedRegisters::inline_child(&slots, &[], 2, None).is_none());
         assert!(SavedRegisters::inline_child(&[None, None, None], &[], 2, None).is_none());
         assert!(SavedRegisters::inline_child(&vec![None; 33], &[], 2, None).is_none());
+    }
+
+    #[test]
+    fn async_child_suffix_packs_wide_words_and_moves_live_owners_once() {
+        let mut slots = vec![None; 256];
+        let bits = 0xfff8_1234_5678_9abcu64;
+        slots[255] = Some(restore_scalar(8, bits));
+        let single = SavedRegisters::pack_child(&mut slots, 0).unwrap();
+        assert!(matches!(single, SavedRegisters::Single { index: 255, .. }));
+        assert_eq!(single.restore().unwrap(), slots);
+        let mut scheduler = Scheduler::default();
+        let root = scheduler.promise().unwrap();
+        let owners = Rc::strong_count(&root);
+        slots[39] = Some(Value::String("kept".into()));
+        slots[56] = Some(Value::Promise(root.clone()));
+        slots[57] = Some(Value::Promise(root.clone()));
+        let saved = SavedRegisters::pack_child(&mut slots, 4).unwrap();
+        assert_eq!(saved.direct_bytes(), 4);
+        assert!(matches!(saved, SavedRegisters::Sparse { .. }));
+        assert!(slots[39].is_none() && slots[56].is_none() && slots[57].is_none());
+        assert_eq!(Rc::strong_count(&root), owners + 2);
+        let (frame, bytes) = saved.resume(&mut [(39, Value::Bool(false))]).unwrap();
+        assert_eq!(bytes, 0);
+        assert_eq!(frame[255], Some(restore_scalar(8, bits)));
+        for index in [56, 57] {
+            assert!(matches!(&frame[index], Some(Value::Promise(p)) if Rc::ptr_eq(p, &root)));
+        }
+        drop(frame);
+        assert_eq!(Rc::strong_count(&root), owners);
+        let mut dense = vec![Some(Value::String("x".into())); 16];
+        assert!(SavedRegisters::pack_child(&mut dense, 16).is_none());
+        assert!(dense.iter().all(Option::is_some));
     }
 
     #[test]
@@ -1989,7 +2276,7 @@ mod tests {
                     assert!(2 * retained <= dense_bytes);
                 }
                 SavedRegisters::Dense(..) => assert!(2 * retained > dense_bytes),
-                SavedRegisters::Inline { .. } => panic!("only a nested await can inline"),
+                SavedRegisters::Inline { .. } | SavedRegisters::Single { .. } => panic!("only a nested await can inline"),
             }
             assert_eq!(saved.restore().unwrap(), registers);
             let ptr = registers.as_ptr();
@@ -2327,6 +2614,160 @@ mod tests {
         assert!(matches!(jobs.take(&owner), Some(Job::Reaction(0))));
         assert!(Rc::ptr_eq(&owner.reactions.pop_front().unwrap().waiting, &pending));
         assert!(jobs.take(&owner).is_none());
+    }
+
+    // A fresh stable selection from all owner queues is the order oracle.
+    // Never consume a ready run in this reference implementation.
+    fn uncached_job(s: &Scheduler) -> Option<Job> {
+        let tasks = s.tasks.iter().enumerate().filter_map(|(i, t)|
+            ready_order(t).map(|k| (Job::Resume(i), k)));
+        let reactions = s.reactions.iter().enumerate().filter_map(|(i, r)|
+            reaction_order(r).map(|k| (Job::Reaction(i), k)));
+        let adopters = s.promises.iter().enumerate().filter_map(|(i, p)|
+            adoption_order(&p.borrow()).map(|k| (Job::Adopt(i), k)));
+        tasks.chain(reactions).chain(adopters).min_by_key(|(_, key)| *key).map(|(job, _)| job)
+    }
+
+    fn take_checked(s: &mut Scheduler, jobs: &mut Microtasks) -> Option<Job> {
+        let expected = uncached_job(s);
+        let selected = jobs.take(s);
+        assert_eq!(selected, expected);
+        match selected? {
+            Job::Resume(i) => { s.tasks.remove(i).unwrap(); }
+            Job::Reaction(i) => { s.reactions.remove(i).unwrap(); }
+            Job::Adopt(i) => s.run_adoption(i),
+        }
+        selected
+    }
+
+    fn await_and_react(s: &mut Scheduler, source: &Rc<RefCell<Promise>>, done: &Rc<RefCell<Promise>>) {
+        let (registered_order, ready_order) = s.register_wait(source);
+        s.tasks.push_back(Task {
+            function: 0, registers: SavedRegisters::default(),
+            pc: 1, await_pc: 0, destination: 0, registered_order,
+            ready_order, waiting: Some(source.clone()), completion: done.clone(),
+        });
+        s.reaction(source.clone(), ReactionAction::Then {
+            fulfilled: Value::Undefined, rejected: Value::Undefined, completion: done.clone(),
+        }).unwrap();
+    }
+
+    #[test]
+    fn microtask_fifo_merges_three_sources_behind_blocked_waiters() {
+        let mut s = Scheduler::default();
+        let mut jobs = Microtasks::default();
+        let done = s.promise().unwrap();
+        let pending = s.promise().unwrap();
+        let ready = s.settled_promise(Value::Number(4.), false).unwrap();
+        await_and_react(&mut s, &pending, &done);
+        let adopters: Vec<_> = (0..41).map(|_| s.promise().unwrap()).collect();
+        for p in &adopters {
+            await_and_react(&mut s, &ready, &done);
+            settle(p, Value::Promise(ready.clone()), false);
+        }
+        assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Resume(1)));
+        assert_eq!(jobs.bits & 15, Microtasks::REACTION | Microtasks::ADOPT << 2);
+        // The earlier registrations become ready after the queued prefix.
+        // Two pending pairs share a settlement and sort by registration.
+        await_and_react(&mut s, &pending, &done);
+        settle(&pending, Value::Number(2.), false);
+        await_and_react(&mut s, &ready, &done);
+        for _ in 1..(41 * 4 + 6) {
+            assert!(take_checked(&mut s, &mut jobs).is_some());
+        }
+        assert!(take_checked(&mut s, &mut jobs).is_none());
+        assert!(adopters.iter().all(|p| p.borrow().ready()));
+        assert_eq!(s.clock.adopting.get(), 0);
+    }
+
+    #[test]
+    fn microtask_fifo_revalidates_adoptions_after_registry_compaction() {
+        let mut s = Scheduler::default();
+        let mut jobs = Microtasks::default();
+        let old = s.settled_promise(Value::Number(1.), false).unwrap();
+        let ready = s.settled_promise(Value::Number(4.), false).unwrap();
+        let adopters: Vec<_> = (0..6).map(|_| s.promise().unwrap()).collect();
+        for p in &adopters { settle(p, Value::Promise(ready.clone()), false); }
+        assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Adopt(2)));
+        assert_ne!(jobs.bits, 0);
+        drop(old);
+        // Recycle the leading registry slot, replacing the old tail index
+        // with another adoption. Its different order must invalidate the run.
+        let extra = s.promise().unwrap();
+        settle(&extra, Value::Promise(ready.clone()), false);
+        assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Adopt(2)));
+        // Simulate a collection removing an adopter mid-run.
+        s.promises.remove(3).borrow_mut().clear();
+        assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Adopt(3)));
+        while take_checked(&mut s, &mut jobs).is_some() {}
+        assert!(extra.borrow().ready());
+        assert_eq!(s.clock.adopting.get(), 0);
+    }
+
+    #[test]
+    fn microtask_fifo_revalidates_adoptions_after_private_child_materializes() {
+        let mut s = Scheduler::default();
+        let mut jobs = Microtasks::default();
+        let parent = s.promise().unwrap();
+        assert!(s.start_private(&parent));
+        let source = s.settled_promise(Value::Number(1.), false).unwrap();
+        let child_order = s.register_private_wait().unwrap();
+        s.tasks.push_back(Task {
+            function: 1, registers: SavedRegisters::default(), pc: 1, await_pc: 0,
+            destination: 0, registered_order: child_order, ready_order: child_order,
+            waiting: None, completion: parent.clone(),
+        });
+        s.join_private();
+        let registered_order = s.register_private_parent();
+        s.tasks.push_back(Task {
+            function: 0, registers: SavedRegisters::default(), pc: 1, await_pc: 0,
+            destination: 0, registered_order, ready_order: 0,
+            waiting: None, completion: parent.clone(),
+        });
+        let adopters = [s.promise().unwrap(), s.promise().unwrap()];
+        for p in &adopters { settle(p, Value::Promise(source.clone()), false); }
+
+        assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Resume(0)));
+        assert_eq!(jobs.adoptions.remaining, 2);
+        // The child returns a promise. Inserting it at index 1 moves the
+        // cached adopters from 2,3 to 3,4 but must not move it ahead of them.
+        let count = s.promise_count();
+        s.finish_job(&parent, Value::Promise(source), false);
+        assert_eq!(s.promise_count(), count);
+        assert!(Rc::ptr_eq(s.tasks[0].waiting.as_ref().unwrap(), &s.promises[1]));
+        for index in [3, 4, 1, 3, 4, 1] {
+            assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Adopt(index)));
+        }
+        assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Resume(0)));
+        assert!(take_checked(&mut s, &mut jobs).is_none());
+    }
+
+    #[test]
+    fn microtask_fifo_does_not_cache_saturated_keys_or_reorder_ties() {
+        let mut s = Scheduler::default();
+        let mut jobs = Microtasks::default();
+        let done = s.promise().unwrap();
+        let ready = s.settled_promise(Value::Number(4.), false).unwrap();
+        let a = s.promise().unwrap();
+        let b = s.promise().unwrap();
+        s.clock.set(u64::MAX - 3);
+        await_and_react(&mut s, &ready, &done);
+        settle(&a, Value::Promise(ready.clone()), false);
+        settle(&b, Value::Promise(ready.clone()), false);
+        // These tasks were registered later, but tie and win on kind.
+        await_and_react(&mut s, &ready, &done);
+        assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Resume(0)));
+        assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Reaction(0)));
+        for expected in [Job::Resume(0), Job::Reaction(0), Job::Adopt(2)] {
+            assert_eq!(take_checked(&mut s, &mut jobs), Some(expected));
+            assert_eq!(jobs.bits, 0);
+        }
+        await_and_react(&mut s, &ready, &done);
+        assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Resume(0)));
+        while take_checked(&mut s, &mut jobs).is_some() {
+            assert_eq!(jobs.bits, 0);
+        }
+        assert!(a.borrow().ready() && b.borrow().ready());
     }
 
     #[test]

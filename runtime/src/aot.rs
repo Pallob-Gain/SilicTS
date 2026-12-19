@@ -2539,6 +2539,9 @@ operation!(uvm_aot_cell, 37);
 operation!(uvm_aot_cell_get, 38);
 operation!(uvm_aot_cell_set, 39);
 operation!(uvm_aot_invoke, 40);
+/// Fixed AOT only. The next instruction awaits the fresh result
+/// and the verifier kills that register at the suspension.
+pub const PRIVATE_ASYNC_CALL: usize = 1 << 31;
 operation!(uvm_aot_async_call, 41);
 /// Private fixed-code operand. A decline must leave the continuation untouched:
 /// the caller still has native locals to spill before the ordinary c=0 await.
