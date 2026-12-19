@@ -42,6 +42,24 @@ uses an additional typed producer in the existing ABI.
 Focused Rust checks passed for 199 runtime cases with threading and
 profiling, and 41 compiler cases. Keep the full suites for final integration.
 
+### NG8 follow-up on the ES3C28P (2026-12-18)
+
+In `ed5873ac3`, use the union of possible owner slots entering each
+discarded scalar await to bound the direct storage scan on success.
+A high live owner, the previous destination and both halves of a wide
+cleanup mask have dedicated regression checks. The native UNBOX result
+must be the promised type before generated code reads the output bits.
+A cell-limit test exercises multiple real suspensions with one temporary
+cell available and checks the over-limit failure separately.
+
+The final focused run passed 200 runtime tests with threading and
+profiling, 42 compiler tests and 25 integration checks. The latter
+included Node order comparisons, interpreter and native parity, queued
+peers, timer roots, rejection, reset, cancellation and accounting.
+[Hardware measurements](native-integration-results.md#ng8-on-es3c28p)
+include the gains, regressions and open cycle targets. Leave the full
+test suites for final integration.
+
 ## NG4 board results (2026-12-18)
 
 See [the paired timings, regressions and remaining checks](native-integration-results.md#ng4-on-es3c28p).

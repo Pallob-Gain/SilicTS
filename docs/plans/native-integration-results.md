@@ -2,6 +2,87 @@
 
 # Native integration on the ES3C28P
 
+## NG8 on ES3C28P
+
+At 240 MHz, compare each candidate with its own build of the NG4
+control `1809c5cac`. Session 56 used `4751bea54`. Session 57 used
+`ed5873ac3` with the shorter storage scan and checked scalar result.
+Each session used control, candidate, candidate, control order on COM46.
+These are median microseconds per operation over rounds 2 to 26.
+The first row measures the first await of an empty iterator inside a
+timer callback on each round. The first round is reported separately.
+
+| Case | 56 control | 56 candidate | 57 control | 57 candidate | 57 cycles | NG8 limit |
+|---|---:|---:|---:|---:|---:|---:|
+| First await in timer callback | 83.5 | 84.5 | 83 | 85.5 | 20,520 | 1,900 |
+| Short stream, 16 items | 3.344 | 3.563 | 3.344 | 3.438 | 825.12 | 210 |
+| Sustained stream, 512 items | 1.766 | 1.758 | 1.767 | 1.768 | 424.32 | 130 |
+| Extended for-await | 25.969 | 26.469 | 25.9065 | 26.7505 | 6,420.12 | 500 |
+| Generator for-of | 0.141 | 0.141 | 0.141 | 0.125 | 30 | 16 |
+| Alternating ready sites | 27.125 | 24.3335 | 26.9105 | 23.9695 | 5,752.68 | diagnostic |
+| Varying producer | 39.875 | 1.869 | 39.883 | 1.840 | 441.60 | diagnostic |
+| Timer handoff | 1,776.438 | 1,750.5005 | 1,774.844 | 1,780.844 | 427,402.56 | diagnostic |
+
+The varying producer checks a changing sum over 512 items. Its first
+step waits on a real timer every fourth round. Session 56 cut median
+time per step by 95.3%. The 90th percentile fell from 44.2235 to
+7.4325 µs. This gain applies to the private conditional producer.
+It does not predict timer latency or the cost of an arbitrary await.
+
+### Interpretation
+
+Session 56 missed all five cycle targets. Its geometric mean ratios
+(candidate over control, lower is faster) were 0.5149 for async
+controls, 1.0239 for async and 1.0108 for extended. The short stream
+rose 0.219 µs per item. Parsing 32 bytes of JSON rose from 19.25 to
+19.6405 µs. The executable sections of the application object matched
+byte for byte for async (7,052 bytes) and extended (29,058 bytes).
+The linked runtime and addresses changed. This rules out a change in
+the compiled loop body before linking, but does not identify the cause.
+
+Session 57 also missed all five targets. The shorter scan reduced
+the short-stream excess from 0.219 to 0.094 µs, inside the 0.1 µs
+absolute tolerance. The generated discard checks scan at most 2 of
+90 slots at both timer callback sites and 1 slot in the extended
+iterator when a storage rescan is necessary. The varying producer
+was 21.7 times faster than its paired control. Alternating ready
+sites took 10.9% less time. The controls ratio was 0.5175.
+
+The async ratio was 1.0195 and the extended ratio was 1.0034. These
+miss the suite improvement rule. The first timer await took 2.5 µs
+longer and extended for-await took 0.844 µs more per item. Set insertion
+at 64 entries rose from 2.7815 to 3.047 µs and parsing 32 bytes of
+JSON rose from 19.289 to 19.6015 µs. The report also flags first-use
+costs for Map and Set operations, typed JSON and timer handoff. Do not
+attribute any of these changes to the scan alone. Cold code placement
+and the other implementation changes are part of the same comparison.
+
+### Verification and resource use
+
+Session 56 also ran Timers and Smart Hub on both builds. Smart Hub
+used scripted page changes. The memory figures below are in bytes.
+Physical touch latency remains unmeasured. Neither
+suite measures a native asynchronous peripheral.
+
+| Workload | Minimum free internal RAM, control to candidate | Minimum sampled free PSRAM, both | Minimum free stack, both |
+|---|---:|---:|---:|
+| Timers | 286,163 to 286,091 | 8,386,192 | 52,872 |
+| Smart Hub | 48,871 to 48,871 | 7,836,876 | 51,480 |
+
+| Application image | 56 control | 56 candidate | 57 control | 57 candidate | External assets |
+|---|---:|---:|---:|---:|---:|
+| Async | 514,512 | 516,208 | 514,512 | 516,208 | 0 |
+| Extended | 707,824 | 709,168 | 707,824 | 709,168 | 0 |
+| Async controls | 600,864 | 548,816 | 600,864 | 548,800 | 0 |
+| Timers | 574,416 | 576,096 | - | - | 0 |
+| Smart Hub | 1,011,808 | 1,008,256 | - | - | 1,274,644 |
+
+Both sessions restored Display and verified the live snapshot.
+Local plans are in `out/n1/ng56.json` and `out/n1/ng57.json`.
+The board kit stores evidence in each
+`out/waves/native-integration-<session>/verify/report.md`.
+Keep raw captures and device identity files local.
+
 ## NG4 on ES3C28P
 
 The two 240 MHz sessions on COM46 used `2ebfe51c9` as the NG3 control.

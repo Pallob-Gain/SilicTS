@@ -10,17 +10,35 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
-### NG8 in progress (2026-12-18)
+### NG8 next steps on dev_pending (2026-12-18)
 
-[First implementation](changes.md#ng8-suspended-children-and-iterator-continuations-2026-12-18)
-covers small nested suspensions, scalar fulfillment shims, conditionally
-suspending private producers and private range delegation. Keep the
-[NG8 targets](native-gap-analysis.md#ng8-async-functions-and-generators-as-native-state-machines)
-open. Larger frames still use dense or packed storage. Remaining work
-includes wider state layouts, proof of non-escaping completions across
-suspending calls, a unified queue and broader iterator and callback cases.
-Preserve eager entry, rejection, adoption and ordering. Measure against
-the verified NG4 build before crediting any change with a speedup.
+See [the paired ES3C28P results](native-integration-results.md#ng8-on-es3c28p)
+and [implementation notes](changes.md#ng8-suspended-children-and-iterator-continuations-2026-12-18).
+Use `ed5873ac3` as the latest tested implementation and
+`1809c5cac` as the NG4 control. Rebuild generated native code with
+the matching runtime. The UVM40 package is unchanged.
+
+The private varying iterator went from 39.883 to 1.840 µs per step.
+The short-stream difference fell within 0.1 µs. First await and nested
+for-await remain slower than the control. All five NG8 cycle targets
+remain open and the async and extended suites missed their overall goals.
+
+Keep [NG8](native-gap-analysis.md#ng8-async-functions-and-generators-as-native-state-machines)
+open. The current compiler can carry private producer state in scalar
+locals and packs small suspended children. For the next change, trace
+the first real child handoff from `examples/benchmark/extended.ts`.
+The caller eagerly starts `iterators()` and then awaits it. Determine
+which completion and frame can stay in the parent when the child
+suspends. Preserve the caller's opportunity to run before the child
+resumes. Keep full Promise identity for any observable result, and
+preserve quotas, cancellation, close, rejection and finally ordering.
+
+Remaining work includes mixed and larger state layouts, private
+completion elision across real suspension, a shared ordered queue,
+more typed reaction signatures, escaping iterators, broader delegation
+and final stack and cycle checks. Prove the queue and suspension order
+against the existing scheduler and Node before changing the default.
+Reserve full suites for final integration.
 
 ### NG4 ready awaits and ES3C28P verification (2026-12-18)
 
