@@ -21,44 +21,59 @@ const _: () = {
     assert!(std::mem::offset_of!(WideWords, value) == std::mem::offset_of!(WideWords, key) + 8);
 };
 
-// A short counted Set of consecutive i32/u32 keys needs only a live bit
-// per insertion. Until we promote it, each key is its original sequence.
-// Holes preserve ordering and allow allocation-free delete and clear.
+// A consecutive i32/u32 prefix is implicit. Keep two naturally aligned
+// words of deletion bits inside the existing Entries payload. Appending
+// only advances len, with no 64-bit read/modify/write on 32-bit targets.
+// After a deletion any new insertion promotes, so every remaining key
+// is still its original insertion sequence.
 #[derive(Debug)]
 pub(super) struct SmallSet {
-    pub(super) live: u32,
+    pub(super) removed: [u32; 2],
     pub(super) len: u8,
     pub(super) keys: u8,
     pub(super) capacity: u8,
 }
 
 impl SmallSet {
-    pub(super) const LIMIT: usize = u32::BITS as usize;
+    pub(super) const LIMIT: usize = u64::BITS as usize;
+    const STRIDE: usize = std::mem::size_of::<Words>() / std::mem::size_of::<u32>();
+
+    // Only sparse reads and promotion materialize the mask. Counting
+    // tombstones recovers the original prefix, including deleted tails.
+    pub(super) fn live(&self) -> u64 {
+        if self.len == 0 { return 0; }
+        let removed = u64::from(self.removed[0]) | (u64::from(self.removed[1]) << 32);
+        let end = u32::from(self.len) + removed.count_ones();
+        !removed & (u64::MAX >> (u64::BITS - end))
+    }
 
     #[inline]
     pub(super) fn dense(&self) -> bool {
-        self.live & self.live.wrapping_add(1) == 0
+        if self.removed == [0; 2] { return true; }
+        let live = self.live();
+        live & live.wrapping_add(1) == 0
     }
 
     #[inline]
     pub(super) fn key(&self, position: usize) -> u32 {
         debug_assert!(position < self.len as usize);
-        if self.dense() { return position as u32; }
-        let mut live = self.live;
+        if self.removed == [0; 2] { return position as u32; }
+        let mut live = self.live();
         for _ in 0..position { live &= live - 1; }
         live.trailing_zeros()
     }
 
     fn before(&self, sequence: u64) -> usize {
         if sequence >= Self::LIMIT as u64 { return self.len as usize; }
-        (self.live & ((1u32 << sequence) - 1)).count_ones() as usize
+        if self.removed == [0; 2] { return (self.len as usize).min(sequence as usize); }
+        (self.live() & ((1u64 << sequence) - 1)).count_ones() as usize
     }
 
     // A private numeric reduction reads keys with the existing 16-byte
     // stride. Share a single immutable sequence instead of allocating and
     // filling a separate vector for each dense Set.
-    pub(super) fn window(&self) -> *const u32 {
-        const STRIDE: usize = std::mem::size_of::<Words>() / std::mem::size_of::<u32>();
+    pub(super) fn window(&self, first: usize) -> *const u32 {
+        const STRIDE: usize = SmallSet::STRIDE;
         static KEYS: [u32; SmallSet::LIMIT * STRIDE] = {
             let mut keys = [0; SmallSet::LIMIT * STRIDE];
             let mut i = 0;
@@ -68,7 +83,8 @@ impl SmallSet {
             }
             keys
         };
-        KEYS.as_ptr()
+        debug_assert!(first <= usize::from(self.len));
+        KEYS.as_ptr().wrapping_add(first * STRIDE)
     }
 }
 
@@ -150,7 +166,7 @@ impl Entries {
 
     pub(super) fn clear(&mut self) {
         match self {
-            Self::SmallSet(set) => { set.live = 0; set.len = 0; }
+            Self::SmallSet(set) => { set.removed = [0; 2]; set.len = 0; }
             Self::General(rows) => rows.clear(),
             Self::Compact { rows, .. } => rows.clear(),
             Self::Wide { rows, .. } => rows.clear(),
@@ -160,7 +176,8 @@ impl Entries {
     pub(super) fn remove(&mut self, i: usize) -> usize {
         match self {
             Self::SmallSet(set) => {
-                set.live &= !(1 << set.key(i));
+                let key = set.key(i) as usize;
+                set.removed[key / 32] |= 1 << (key % 32);
                 set.len -= 1;
                 0
             }
@@ -215,7 +232,7 @@ impl Entries {
     pub(super) fn find_sorted(&self, index: usize) -> Option<usize> {
         match self {
             Self::SmallSet(set) => {
-                (index < SmallSet::LIMIT && set.live & (1 << index) != 0)
+                (index < SmallSet::LIMIT && set.live() & (1 << index) != 0)
                     .then(|| set.before(index as u64))
             }
             Self::General(rows) => rows.binary_search_by_key(&index, |e| key_index(&e.key).unwrap()).ok(),
@@ -319,7 +336,7 @@ impl Entries {
                         // leave every cursor and existing bit unchanged.
                         let mut rows = Vec::new();
                         reserve(&mut rows, capacity, minimum, 0)?;
-                        let mut live = set.live;
+                        let mut live = set.live();
                         while live != 0 {
                             let key = live.trailing_zeros();
                             live &= live - 1;

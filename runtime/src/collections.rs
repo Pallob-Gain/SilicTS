@@ -411,7 +411,6 @@ impl Table {
                 let physical = usize::from(set.capacity);
                 if index != len || len == physical || self.next_sequence != len as u64 { return None; }
                 let growth = Self::charge_append(registry, used, len, physical, &mut self.spare)?;
-                set.live |= 1 << index;
                 set.len += 1;
                 self.next_sequence = u64::from(set.len);
                 Some(growth)
@@ -849,6 +848,16 @@ pub(super) fn cursor_window(
     let table = table.borrow();
     let first = table.position(&state);
     let end = first.checked_add(count)?;
+    if let Entries::SmallSet(set) = &table.entries {
+        if !key || set.keys != 6 || end > usize::from(set.len) || !set.dense() { return None; }
+        let ptr = set.window(first);
+        // A private prefix may end before the current tail. Unlike
+        // cursor_words, leave later rows visible to the next operation.
+        drop(table);
+        state.index = end;
+        state.next_sequence = end as u64;
+        return Some((ptr, first as u32));
+    }
     let Entries::Compact { rows, keys, values } = &table.entries else { return None };
     if (if key { *keys } else { *values }) != 6 { return None; }
     // The next row after a deletion can have a nonconsecutive sequence.
@@ -884,7 +893,7 @@ pub(super) fn cursor_words(source: &Value, pair: bool, lane: u8) -> Option<(*con
     // native reduction selected. A narrow column on a wide row declines.
     let (rows, count, keys, values, offset) = match &table.entries {
         Entries::SmallSet(set) if !value && !pair && set.dense() =>
-            (set.window().cast::<u8>(), usize::from(set.len), set.keys, 0, 0),
+            (set.window(0).cast::<u8>(), usize::from(set.len), set.keys, 0, 0),
         Entries::Compact { rows, keys, values } if !matches!(lane, 7 | 8 | 10) => (
             rows.as_ptr().cast::<u8>(), rows.len(), *keys, *values,
             if value { std::mem::offset_of!(entries::Words, value) }
@@ -1015,10 +1024,13 @@ impl values::Registry {
         let growth = std::mem::size_of::<Entry>();
         self.check_growth(growth, budget(Some(growth)).unwrap_or(0))?;
         let hint = reservation();
-        let (entries, capacity) = if values == 0 && (2..=entries::SmallSet::LIMIT).contains(&hint) {
-            let capacity = entry_capacity(hint);
+        // Without a count hint, the entire inline prefix is already
+        // available. Keep explicit reservations for larger known loops.
+        let inline = if hint == 0 { entries::SmallSet::LIMIT } else { hint };
+        let (entries, capacity) = if values == 0 && inline <= entries::SmallSet::LIMIT {
+            let capacity = entry_capacity(inline);
             (Entries::SmallSet(entries::SmallSet {
-                live: 1, len: 1, keys, capacity: capacity as u8,
+                removed: [0; 2], len: 1, keys, capacity: capacity as u8,
             }), capacity)
         } else {
             let mut rows = Vec::new();
@@ -1076,7 +1088,6 @@ impl values::Registry {
                 drop(current);
                 let mut table = table.borrow_mut();
                 let Entries::SmallSet(set) = &mut table.entries else { unreachable!() };
-                set.live |= 1 << index;
                 set.len += 1;
                 table.spare = (usize::from(set.capacity) - charged) as u16;
                 table.next_sequence += 1;
@@ -2140,7 +2151,7 @@ mod tests {
             reg.table_set_hint(table, &Value::from(i), &Value::Undefined, 0, 32).unwrap();
             assert_eq!(reg.storage_bytes(), base + entry_capacity(i as usize + 1) * std::mem::size_of::<Entry>());
         }
-        assert!(matches!(&table.borrow().entries, Entries::SmallSet(s) if s.live == u32::MAX));
+        assert!(matches!(&table.borrow().entries, Entries::SmallSet(s) if s.live() == u64::from(u32::MAX)));
         let private = run(&mut reg, 173, &[owner.clone(), number(0.)]);
         assert!(cursor_words(&private, false, 5).is_none());
         let (words, count) = cursor_words(&private, false, 6).unwrap();
@@ -2170,6 +2181,70 @@ mod tests {
         run(&mut reg, 171, &[owner.clone()]);
         run(&mut reg, 168, &[owner, text("ok")]);
         assert_eq!(next(&mut reg, &after_delete), (text("ok"), false));
+    }
+
+    #[test]
+    fn full_inline_set_crosses_bit_words_and_retains_sequence_after_deleting_ends() {
+        let mut reg = values::Registry::default();
+        let owner = reg.new_table(true, 0).unwrap();
+        let table = set(&owner).unwrap();
+        let initial = reg.storage_bytes();
+        for i in 0..64i32 {
+            reg.table_set_hint(table, &Value::from(i), &Value::Undefined, 0, 64).unwrap();
+        }
+        assert!(matches!(&table.borrow().entries, Entries::SmallSet(s) if s.live() == u64::MAX));
+        assert_eq!(reg.storage_bytes(), initial + 64 * std::mem::size_of::<Entry>());
+        let frame = [Some(run(&mut reg, 173, &[owner.clone(), number(0.)]))];
+        let cursor = frame[0].as_ref().unwrap();
+        assert_eq!(cursor_window(&frame, 0, 31).unwrap().1, 0);
+        assert!(cursor_window(&frame, 0, 34).is_none());
+        let (words, first) = cursor_window(&frame, 0, 33).unwrap();
+        assert_eq!(first, 31);
+        // SAFETY: The immutable checked window includes 33 keys at stride 16.
+        for i in 0..33 { assert_eq!(unsafe { *words.add(i * 4) }, 31 + i as u32); }
+        for key in [63i32, 0, 31, 32, 33, 61] {
+            assert_eq!(run(&mut reg, 170, &[owner.clone(), Value::from(key)]), Value::Bool(true));
+            assert_eq!(table.borrow().find(&Value::from(key)), None);
+        }
+        let expected = (1..=62u32).filter(|i| !matches!(*i, 31..=33 | 61));
+        for (i, key) in expected.clone().enumerate() {
+            assert_eq!(table.borrow().find(&Value::from(key)), Some(i));
+        }
+        let sparse = [Some(run(&mut reg, 173, &[owner.clone(), number(0.)]))];
+        assert!(cursor_window(&sparse, 0, 2).is_none());
+        run(&mut reg, 168, &[owner, Value::from(32i32)]);
+        assert_eq!(cursor_word(cursor, 6), Some(32));
+        assert_eq!(cursor_word(cursor, 6), None);
+        for key in expected.chain([32]) {
+            assert_eq!(cursor_word(sparse[0].as_ref().unwrap(), 6), Some(u64::from(key)));
+        }
+    }
+
+    #[test]
+    fn unhinted_prefix_promotes_only_after_row_65_is_admitted() {
+        let mut reg = values::Registry::default();
+        let owner = reg.new_table(true, 0).unwrap();
+        let table = set(&owner).unwrap();
+        for key in 0..64u32 {
+            reg.table_set(table, &Value::from(key), &Value::Undefined, 0).unwrap();
+        }
+        let initial = reg.storage_bytes();
+        let row = std::mem::size_of::<Entry>();
+        let room = crate::MAX_STRING_STORAGE_BYTES - initial - row;
+        let key = Value::from(64u32);
+        assert!(reg.table_set(table, &key, &Value::Undefined, room + 1).is_err());
+        assert!(matches!(&table.borrow().entries, Entries::SmallSet(s) if s.live() == u64::MAX));
+        assert_eq!(table.borrow().next_sequence, 64);
+        assert_eq!(reg.storage_bytes(), initial);
+        reg.table_set(table, &key, &Value::Undefined, room).unwrap();
+        assert_eq!(reg.storage_bytes(), initial + row);
+        let t = table.borrow();
+        assert_eq!(t.next_sequence, 65);
+        assert!(matches!(&t.entries, Entries::Compact { keys: 5, values: 0, .. }));
+        for i in 0..65 {
+            assert_eq!(t.entries.sequence(i), i as u64);
+            assert_eq!(t.find(&Value::from(i as u32)), Some(i));
+        }
     }
 
     #[test]
@@ -2252,6 +2327,12 @@ mod tests {
                 // charge for rows three, five, six and seven.
                 registry.table_set_hint(table, &Value::from(i), &item, quota - (i as usize + 1) * row, 1).unwrap();
                 let t = table.borrow();
+                if is_set && i == 0 {
+                    assert!(matches!(&t.entries, Entries::SmallSet(s) if s.keys == 5 && s.live() == 1));
+                    assert_eq!(t.next_sequence, 1);
+                    assert_eq!(t.charged_capacity(), 1);
+                    continue;
+                }
                 let Entries::Compact { rows, keys: 5, values } = &t.entries else { panic!("expected compact u32 keys") };
                 assert_eq!(*values, if is_set { 0 } else { 9 });
                 assert_eq!(t.next_sequence, u64::from(i) + 1);
