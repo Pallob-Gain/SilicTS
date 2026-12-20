@@ -211,10 +211,8 @@ impl Machine<'_> {
         } else {
             // A capture mismatch or effect-free decline uses the same reserved
             // completion. Do not re-probe the adapter or replay the body.
-            let mut slots = [const { Value::Undefined }; 2];
-            let (_, captures) = callback.function(&mut slots).unwrap();
             let mut args = input.map(|v| async_state::restore_scalar(v.tag as u8, v.bits));
-            let value = self.run_job_frame(function, captures, false, args.as_mut_slice(), spare, inner)?;
+            let value = self.run_job_frame(function, callback, false, args.as_mut_slice(), spare, inner)?;
             Ok(Some(ReactionOutput::Managed(value)))
         }
     }

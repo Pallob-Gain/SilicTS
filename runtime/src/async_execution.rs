@@ -842,19 +842,36 @@ impl Machine<'_> {
     // and account charged aliases as they are installed. Extra arguments stay
     // rooted in the event slice until the original return point.
     fn fill_job_slots(
-        target: &Function, captures: &[Value], receiver: bool, args: &mut [Value],
+        target: &Function, root: &async_state::Callable, receiver: bool, args: &mut [Value],
         slots: &mut Vec<Option<Value>>,
     ) -> usize {
         debug_assert!(slots.is_empty());
-        debug_assert!(captures.len() + usize::from(receiver) <= target.arity);
+        use async_state::Callable;
+        debug_assert!(root.signature().unwrap().1 + usize::from(receiver) <= target.arity);
         slots.reserve_exact(target.registers);
         let mut strings = 0;
-        for capture in captures {
-            let value = immediate_callback_input(capture).unwrap_or_else(|| {
-                strings += capture.string_bytes();
-                capture.clone()
-            });
-            slots.push(Some(value));
+        // Transfer inline inputs directly to their final frame. In particular,
+        // avoid retaining each mutable cell in both a temporary and the frame.
+        match root {
+            Callable::Cells { first, second, .. } => {
+                slots.push(Some(Value::Cell(first.clone())));
+                if let Some(cell) = second {
+                    slots.push(Some(Value::Cell(cell.clone())));
+                }
+            }
+            Callable::Scalar { kind, bits, .. } => {
+                slots.resize_with(1 + usize::from(*kind >= 16), || None);
+                Callable::unpack_captures(*kind, *bits, slots,
+                    |tag, word| Some(async_state::restore_scalar(tag, word)));
+            }
+            Callable::Function { captures, .. } => for capture in captures {
+                let value = immediate_callback_input(capture).unwrap_or_else(|| {
+                    strings += capture.string_bytes();
+                    capture.clone()
+                });
+                slots.push(Some(value));
+            },
+            _ => unreachable!(),
         }
         if receiver {
             slots.push(Some(Value::Undefined));
@@ -892,13 +909,12 @@ impl Machine<'_> {
         debug_assert!(self.registers.is_empty() && self.suspended.is_empty()
             && self.base_depth == 0 && self.completion.is_none());
         if let Value::Callable(root) = &callable {
-            let mut slot = [const { Value::Undefined }; 2];
-            if let Some((function, captures)) = root.function(&mut slot) {
-                let target = &self.functions[*function];
+            if let Some((function, count)) = root.signature() {
+                let target = &self.functions[function];
                 if self.compiled.is_some() && self.budget == 0
                     && !target.is_generator && target.rest_index.is_none()
                 {
-                    if target.modern_values && args.len() + captures.len()
+                    if target.modern_values && args.len() + count
                         + usize::from(target.receives_this) > MAX_CALL_ARGUMENTS
                     {
                         return Err("call arguments and captures exceed 32".into());
@@ -912,8 +928,12 @@ impl Machine<'_> {
                     } else {
                         None
                     };
-                    if probe_scalar && !receiver && (!target.is_async || captures.len() + args.len() == target.arity) {
-                        if let Some(result) = self.try_raw_scalar_inputs(*function, captures, &CallbackArgs::Event(args)) {
+                    if probe_scalar && !receiver && (!target.is_async || count + args.len() == target.arity)
+                        && !matches!(&**root, async_state::Callable::Cells { .. })
+                    {
+                        let mut slot = [const { Value::Undefined }; 2];
+                        let (_, captures) = root.function(&mut slot).unwrap();
+                        if let Some(result) = self.try_raw_scalar_inputs(function, captures, &CallbackArgs::Event(args)) {
                             let result = result?;
                             if let Some(promise) = completion {
                                 async_state::settle_scalar(&promise, result);
@@ -922,7 +942,7 @@ impl Machine<'_> {
                             return Ok(async_state::restore_scalar(result.tag as u8, result.bits));
                         }
                     }
-                    return self.run_job_frame(*function, captures, receiver, args, spare, completion);
+                    return self.run_job_frame(function, root, receiver, args, spare, completion);
                 }
             }
         }
@@ -932,13 +952,13 @@ impl Machine<'_> {
     // Also handles a declining scalar reaction adapter. It has already
     // reserved an async function's completion and must not reserve a second.
     fn run_job_frame(
-        &mut self, function: usize, captures: &[Value], receiver: bool,
+        &mut self, function: usize, root: &async_state::Callable, receiver: bool,
         args: &mut [Value], spare: &mut Vec<Option<Value>>,
         completion: Option<Rc<std::cell::RefCell<async_state::Promise>>>,
     ) -> std::result::Result<Value, ExecutionError> {
         self.completion = completion;
         self.invocation.register_strings = Self::fill_job_slots(
-            &self.functions[function], captures, receiver, args, spare,
+            &self.functions[function], root, receiver, args, spare,
         );
         let owner = (self.function_id, self.invocation.position);
         self.set_registers(std::mem::take(spare).into());
@@ -1001,8 +1021,7 @@ impl Machine<'_> {
         &mut self, root: Rc<async_state::Callable>, arguments: &mut Option<Value>,
         spare: &mut Vec<Option<Value>>,
     ) -> Result<Option<Rc<async_state::Callable>>> {
-        let mut slot = [const { Value::Undefined }; 2];
-        let Some((&function, captures)) = root.function(&mut slot) else {
+        let Some((function, count)) = root.signature() else {
             return Ok(Some(root));
         };
         let target = &self.functions[function];
@@ -1013,12 +1032,12 @@ impl Machine<'_> {
         }
         let receiver = target.modern_values && target.receives_this;
         if target.modern_values
-            && captures.len() + arguments.as_slice().len() + usize::from(receiver) > MAX_CALL_ARGUMENTS
+            && count + arguments.as_slice().len() + usize::from(receiver) > MAX_CALL_ARGUMENTS
         {
             return Err("call arguments and captures exceed 32".into());
         }
         let completion = self.native.asynchronous.promise()?;
-        let strings = Self::fill_job_slots(target, captures, receiver, arguments.as_mut_slice(), spare);
+        let strings = Self::fill_job_slots(target, &root, receiver, arguments.as_mut_slice(), spare);
         debug_assert!(self.native.asynchronous.timer_root.is_none());
         self.native.asynchronous.timer_root = Some(root);
         self.native.asynchronous.depth += 1;
@@ -2694,6 +2713,32 @@ fn discard_await_transfers_between_sites_and_releases_old_payloads() {
     assert!(native.asynchronous.tasks.is_empty());
     assert!(matches!(async_state::settlement(&completion),
         async_state::Settlement::Fulfilled(Value::Bool(true))));
+}
+
+#[test]
+fn owner_job_keeps_one_reference_per_mutable_capture_until_frame_release() {
+    use crate::tests::{function, instruction};
+    let mut target = function(vec![instruction(16, 2, 0, 0)], 4);
+    target.arity = 3;
+    target.captures = 2;
+    let cell = Rc::new(std::cell::RefCell::new(Value::Bool(false)));
+    let root = async_state::Callable::Cells {
+        function: 0, first: cell.clone(), second: Some(cell.clone()),
+    };
+    let mut args = [Value::String("arg".into())];
+    let mut slots = Vec::new();
+    assert_eq!(Machine::fill_job_slots(&target, &root, false, &mut args, &mut slots), 3);
+    assert_eq!(Rc::strong_count(&cell), 5);
+    assert!(matches!(args[0], Value::Undefined));
+    assert!(matches!(&slots[2], Some(Value::String(s)) if s.as_str() == "arg"));
+    assert!(slots[3].is_none());
+    drop(root);
+    if let Some(Value::Cell(first)) = &slots[0] {
+        *first.borrow_mut() = Value::Bool(true);
+    }
+    assert!(matches!(&slots[1], Some(Value::Cell(second)) if matches!(*second.borrow(), Value::Bool(true))));
+    slots.clear();
+    assert_eq!(Rc::strong_count(&cell), 1);
 }
 
 #[cfg(test)]
