@@ -30,14 +30,15 @@ export function verifyLoanCoverage(stderr, lifetime) {
 			c.pc === pc && c.read === Number(read) && c.owner === Number(owner))) {
 			throw new Error('No independent liveness evidence for ' + site);
 		}
-		if (plan === grouped) {
+		if (plan === grouped && plan.borrowCandidates.some(c => c.pc === pc &&
+			c.read === Number(read) && c.owner === Number(owner) && c.arithmetic === true)) {
 			const key = pc + '/' + owner;
 			if (!receivers.has(key)) receivers.set(key, { pc, reads: new Set() });
 			receivers.get(key).reads.add(Number(read));
 		}
 	}
 	if (![...receivers.values()].some(({ pc, reads }) => reads.size >= 2 && Math.min(...reads) > pc + 1)) {
-		throw new Error('Missing a verified receiver with scalar setup and multiple distinct field reads');
+		throw new Error('Missing a verified receiver with arithmetic setup and multiple distinct field reads');
 	}
 	return selected;
 }

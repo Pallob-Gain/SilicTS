@@ -9,13 +9,16 @@ import { deviceDigest, selectEmitter, trialReceipt, validateAuditReceipt, verify
 test('D7 requires both non-adjacent reads of one receiver and independent lifetime evidence', () => {
 	const functions = ['mixed', 'repeat', 'conditional', 'grouped'].map((name, id) => ({
 		name, id, borrowCandidates: [
-			{ pc: 2, read: 4, owner: 5 }, { pc: 2, read: 6, owner: 5 },
+			{ pc: 2, read: 4, owner: 5, arithmetic: true }, { pc: 2, read: 6, owner: 5, arithmetic: true },
 			{ pc: 3, read: 6, owner: 5 }, { pc: 2, read: 6, owner: 7 }, { pc: 2, read: 3, owner: 5 },
 		],
 	}));
 	const audit = functions.map(f => 'D7 borrow function=' + f.id + ' pc=2 read=4 owner=5 operand=1\n').join('');
 	const second = 'D7 borrow function=3 pc=2 read=6 owner=5 operand=2\n';
 	assert.equal(verifyLoanCoverage(audit + second, { functions }).length, 5);
+	const noArithmetic = structuredClone(functions);
+	noArithmetic[3].borrowCandidates[0].arithmetic = false;
+	assert.throws(() => verifyLoanCoverage(audit + second, { functions: noArithmetic }), /arithmetic/);
 	for (const bad of ['', second.replace('pc=2', 'pc=3'), second.replace('owner=5', 'owner=7'),
 		second.replace('read=6', 'read=4'), second.replace('read=6', 'read=3')]) {
 		assert.throws(() => verifyLoanCoverage(audit + bad, { functions }), /multiple distinct/);

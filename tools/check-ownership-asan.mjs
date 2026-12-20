@@ -126,7 +126,8 @@ function sumPair(p:Pair, extra:i32):i32 { return p.x+p.y+extra; }
 function grouped(x:i32,y:i32):i32 {
 	let p={x,y};
 	const alias=p;
-	const result=sumPair(p,4);
+	// Exercise verified arithmetic during setup while preserving the control sum.
+	const result=sumPair(p, x - x + 4);
 	// Reuse the dead receiver temporary before the identity check can move
 	// p away. The two checked reads must complete while p is still live.
 	const check=p.x;

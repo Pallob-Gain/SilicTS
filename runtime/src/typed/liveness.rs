@@ -535,7 +535,8 @@ impl Package {
                 // interpreter. Never count scalar setup as a consumer.
                 for read in pc + 1..=last {
                     if read != last && function.code[read].opcode != 73 { continue; }
-                    write!(output, r#"{separator}{{"pc":{pc},"read":{read},"owner":{},"copy":{}}}"#, op.b, op.a)?;
+                    let arithmetic = function.code[pc + 1..read].iter().any(|i| i.opcode == 60);
+                    write!(output, r#"{separator}{{"pc":{pc},"read":{read},"owner":{},"copy":{},"arithmetic":{arithmetic}}}"#, op.b, op.a)?;
                     separator = ",";
                 }
                 Ok(())
