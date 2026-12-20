@@ -13,6 +13,26 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## First awaits and native continuation loads (2026-12-20 UTC)
+
+- `1829d6689` separated lone ready owners from shared queues and
+  preserved carry, saturation and timer release ordering. It also
+  reduced verified scalar spills and loaded up to eight verified resume
+  values directly after checking the entry and PC. The stack planner
+  charges the largest live branch, including the outlined slow checks.
+- Review found two legal register layouts in which a cached field
+  access could leave a saved local stale. `a48c6ccea` keeps the frame
+  write for live store sources, excludes native-only field reloads for
+  live resume destinations and tracks native reads by later stores.
+  The interpreter and fixed host executable both log `queued`, then
+  `6`, for each case. Use `tests/typed-boundaries.test.mjs` to reproduce.
+- Session 76b found an expensive second site. `a48c6ccea` shares the
+  checkpoint, includes the no-release case in lone admission and also
+  emits a verified single-slot write before a required MOVE.
+- [Board evidence and remaining limits](native-integration-results.md#first-and-short-awaits).
+  Production retains the ESP-IDF heap, flash placement and ordinary
+  reference counting. No package or ABI version change.
+
 ## Adjacent records, PCM reads, ready waits and generated rows (2026-12-20 UTC)
 
 - **NG6 and NG10.** The fixed compiler recognizes an ascending i32

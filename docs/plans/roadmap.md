@@ -43,6 +43,18 @@ The 2026-12-16 N1 precision decision applies to real Math functions and powers. 
 
 A source change or passing unit test alone does not close a board performance target. Keep the previously measured baseline separate from the current candidate.
 
+### Measured status after session 77 (2026-12-20 UTC)
+
+[Sessions 76b and 77](native-integration-results.md#first-and-short-awaits)
+update the async and collection measurements below. Other stages retain
+their earlier status.
+
+| Stage | Result and remaining work |
+| --- | --- |
+| NG4 | First timer await 73 → 70 µs, short 4.938 → 4.750 µs, sustained 1.600 → 1.590 µs. Keep measuring the cold and second empty sites separately. |
+| NG8 | Nested iteration 27.844 → 25.6565 µs. Native continuation loads now require verified live frame copies across field accesses. Real suspension, alternating waits and bare waits still need work. All five selected absolute limits remain open. |
+| NG7 | The extended suite slowed by 4.64%. Its steady flag is 64-key Map insertion. Matched instruction sequences alone do not establish the cause. Address this together with first cursor access. |
+
 ### Measured status after session 75 (2026-12-20 UTC)
 
 [Session 75](native-integration-results.md#adjacent-records-and-checked-pcm-reads)

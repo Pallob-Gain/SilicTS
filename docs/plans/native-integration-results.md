@@ -2,6 +2,95 @@
 
 # Native integration on the ES3C28P
 
+## First and short awaits
+
+Both sessions used the ES3C28P on COM46 at 240 MHz, with production
+firmware in control, candidate, candidate, control order. The paired
+medians use rounds 2–26. Each session built its own control from
+`d752a108a`. The control LLVM and fixed images matched across sessions.
+
+### What took time
+
+In `ng8-paired-76b`, `1829d6689` reduced nested iteration from 27.844
+to 25.719 µs per item. It also slowed the second empty iterator from
+13 to 35 µs. The first and second sites have different release rules.
+The second still went through extra continuation code and a timestamp
+setter. The next revision addressed both. The first trial failed the
+combined comparison.
+
+The following observations come from **separate profiling images of
+the first trial**. They describe the instrumented operations and
+cannot be subtracted from the release timings.
+
+- In the timer benchmark, 24 later first-ready admissions averaged
+  22,981 cycles. None called the platform checkpoint. There were
+  13,488 fast repeats and 240 general repeats, with no ready peer
+  blocking admission. An empty iterator includes setup, its terminal
+  wait and timer reads.
+- In the nested benchmark the first child really suspends. Across 25
+  later samples, declining the probe took 4,669 cycles, scalar writeback
+  1,215, parking the child 33,959 and parking its parent 8,389.
+  The platform checkpoint took 14,801 cycles, restoration 13,236 and
+  child entry 11,464. Of 416 repeats, 410 took the fast path.
+- The independent native request took 2,621 µs at the median. It
+  includes the worker round trip. It does not measure a ready await.
+
+### Revised production comparison
+
+`ng8-paired-77` compared `d752a108a` with `a48c6ccea`. Historical and
+repeat calibration ratios were 0.99878 and 1.00499. Both calibration
+and verification restored Display. The revised build shares one
+checkpoint, includes the case with no owners to release, and can save
+a single verified scalar before a required MOVE. It also includes the
+field-cache safety corrections. Regenerating all eight trial programs
+from session 76b with those safety corrections alone yielded identical
+LLVM, ABI headers, fixed images and loop reports. Registrations matched
+after normalizing only the output folder.
+
+| Suite | Candidate / control geometric mean | App image, control → candidate (B) |
+| --- | ---: | ---: |
+| Async | 0.97140 | 527600 → 528096 |
+| Async controls | 0.99665 | 556720 → 557408 |
+| Async calls | 1.01253 | 522944 → 523488 |
+| Extended | 1.04637 | 724928 → 725248 |
+
+Lower is faster. All four pairs used 76,451 bytes of static internal
+RAM and zero external asset bytes. These are linker measurements.
+The production runs did not measure peak heap or stack usage.
+
+| Operation | Control (µs) | Revised (µs) |
+| --- | ---: | ---: |
+| First terminal await of each timer round | 73 | 70 |
+| Short stream per item | 4.938 | 4.750 |
+| Sustained stream per item | 1.600 | 1.590 |
+| Nested async iteration per item | 27.844 | 25.6565 |
+| First empty iterator in controls | 78 | 72 |
+| Second empty iterator in controls | 13 | 14 |
+| Alternating waits | 4.721 | 4.9305 |
+| Changing producer | 1.778 | 1.777 |
+| Timer handoff including a 1 ms wait | 1881.7815 | 1783.3755 |
+| Bare await | 1.1172 | 1.1797 |
+| Ready call | 0.8398 | 0.8398 |
+| 64-key Map insertion | 3.109 | 3.258 |
+| 8-key Set insertion | 7.875 | 9.375 |
+
+**The combined gate failed.** The four primary await medians improved
+but missed the NG8 limits. The measured cycles were 16,800, 1,140,
+381.6 and 6,157.56 against 1,900, 210, 130 and 500. Generator iteration
+took 24.48 cycles against 16. The first timer wait at cold startup
+alone went from 502 to 493 µs. First use regressed for the short stream,
+both control empty iterators and the 8- and 64-key Map and Set insertions.
+The 64-key Map insertion was the steady regression flag. The extended
+round went from 61.2705 to 62.9245 ms.
+
+The collection function has identical generated LLVM. In both linked
+images its 2,904 instruction mnemonics match in sequence. Its address
+moved from `0x4206dc04` to `0x4206dd78`. The async calls test also has
+unchanged generated functions and matching instruction sequences for the
+main test, await, checkpoint and clock. This does not isolate flash
+placement, cache misses or time in callees. Compare matched placements
+and measure table operations separately before assigning a cause.
+
 ## Adjacent records and checked PCM reads
 
 Session `ng10-paired-75` compared `35726d7b6` with `a85450795` on the

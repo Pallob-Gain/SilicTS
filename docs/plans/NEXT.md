@@ -10,6 +10,26 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
+### Sessions 76b and 77 on dev_pending (2026-12-20 UTC)
+
+Start at `a48c6ccea`. The [paired results](native-integration-results.md#first-and-short-awaits)
+include the unsuccessful first trial and corrected comparison. Display
+was restored on COM46. The first, short, sustained and nested await
+medians improved. The suite-wide gate and the absolute targets remain
+open. The field-lifetime fixes in this commit are required for safe
+direct continuation loads. Keep them when separating performance changes.
+
+1. Investigate the public Map cursor and small collection updates
+   together. Isolate 64-key insertion (3.109 → 3.258 µs) and 8-key
+   Set insertion. Compare matched code placement, then split first
+   access, owner validation and retained-storage accounting.
+2. For further async work, measure the cost of saving the real child
+   before changing job ordering. Check bare waits and the second warm
+   site alongside the first timer wait. The timer did not enter the
+   platform in the instrumented samples.
+3. Continue the record and JSON breakdowns below. Keep production
+   reference-count elision off and the standard IDF heap in place.
+
 ### Session 75 on dev_pending (2026-12-20 UTC)
 
 Start at `a85450795` and the [paired results](native-integration-results.md#adjacent-records-and-checked-pcm-reads).
