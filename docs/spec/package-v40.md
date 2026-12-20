@@ -25,6 +25,22 @@ the package before native generation. Neither `UNBOX` nor `TAG_TEST` may
 introduce a layout fact. No descriptor indices are interpreted as
 scalar tags or scalar mask shifts.
 
+### Private numeric field updates
+
+A synchronous helper or method that updates a field and immediately
+returns that field can use the caller's own slot. All uses must resolve
+to a known data layout. Arguments finish in source order before the
+first field snapshot. Arithmetic keeps the declared storage width,
+including the narrowing step of a compound assignment. A retained
+receiver uses the checked field store. A wrapper that takes a mutable
+receiver cannot substitute a by-value copy of its fields.
+
+The compiler limits this expansion to at most two sites per closed
+group and three arithmetic operations per update. A different return
+field, a conditional write or an unproved receiver retains ordinary
+call semantics. The optimization uses existing instructions and adds
+no new address or ownership authority to the package.
+
 ## Discarded direct-call results
 
 Only synchronous `CALL` (opcode 33) reserves bit 31 of `c` for a discarded

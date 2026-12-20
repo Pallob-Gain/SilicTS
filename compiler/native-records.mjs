@@ -96,8 +96,20 @@ function fieldBody(c, fn, sites, param) {
 		fn.modifiers?.some(m => m.kind !== ts.SyntaxKind.PublicKeyword &&
 			m.kind !== ts.SyntaxKind.OverrideKeyword) || fn.parameters.length > 4) return;
 	const [stmt, next] = fn.body.statements;
-	let result, branch;
-	if (ts.isIfStatement(stmt) && !param && fn.body.statements.length === (stmt.elseStatement ? 1 : 2)) {
+	let result, branch, store;
+	// In a closed data layout a small read-modify-return helper may
+	// update a caller's frame slot. No address crosses a call boundary.
+	if (fn.body.statements.length === 2 && ts.isExpressionStatement(stmt) &&
+		ts.isBinaryExpression(stmt.expression) && ts.isReturnStatement(next) && next.expression) {
+		const assignment = stmt.expression, op = assignment.operatorToken.kind, k = ts.SyntaxKind;
+		const left = sites.get(assignment.left), returned = sites.get(next.expression);
+		if (!left || left.kind === 13 || left.kind !== returned?.kind || left.key !== returned.key) return;
+		const compound = op !== k.EqualsToken;
+		if (compound && (![k.PlusEqualsToken, k.MinusEqualsToken, k.AsteriskEqualsToken].includes(op) ||
+			!c.machine.report.operations.has(assignment))) return;
+		store = { ...left, compound };
+		result = compound ? assignment : assignment.right;
+	} else if (ts.isIfStatement(stmt) && !param && fn.body.statements.length === (stmt.elseStatement ? 1 : 2)) {
 		result = terminalResult(stmt.thenStatement);
 		const other = terminalResult(stmt.elseStatement ?? next);
 		if (!other) return;
@@ -157,10 +169,20 @@ function fieldBody(c, fn, sites, param) {
 			k.EqualsEqualsEqualsToken, k.ExclamationEqualsEqualsToken]
 			.includes(node.operatorToken.kind) && valid(node.left) && valid(node.right);
 	}
-	if (!(branch ? validBranch(branch) : valid(result)) || !reads.size) return;
+	if (store?.compound) {
+		operators++;
+		if (!valid(result.left) || !valid(result.right)) return;
+	} else if (!(branch ? validBranch(branch) : valid(result)) || !reads.size) return;
+	if (store) {
+		// Only consume a field that the RHS unconditionally reads at
+		// its storage width. Both extra sites must name the same owner.
+		if (branches || operators > 3 || store.kind !== kind ||
+			![...reads.values()].some(field => field.key === store.key) ||
+			!valid(stmt.expression.left) || !valid(next.expression)) return;
+	}
 	return {
-		plan: { decl: fn, result, branch, reads, args },
-		limit: branches || operators > 3 ? 0 : operators || inputs.length ? 2 : Infinity,
+		plan: { decl: fn, result, branch, store, reads, args },
+		limit: branches || operators > 3 ? 0 : store || operators || inputs.length ? 2 : Infinity,
 		accept(site) {
 			const values = ts.isCallExpression(site) ? site.arguments : [];
 			return !ts.isOptionalChain(site) && !site.typeArguments && values.length === fn.parameters.length &&
@@ -202,6 +224,7 @@ export function machineFieldHelper(compiler, param, sites, uses, literals) {
 	}
 	if (!calls.length) return;
 	if (calls.length > body.limit) {
+		if (body.plan.store) return;
 		body.plan.signature = signature(fn, body.plan.reads);
 		if (!body.plan.signature) return;
 	}
@@ -222,6 +245,7 @@ export function machineFieldMethods(c, calls, sites) {
 		const body = fieldBody(c, decl, sites);
 		if (!body) continue;
 		if (accesses.length > body.limit) {
+			if (body.plan.store) continue;
 			// This is one closed implementation, including inherited members.
 			// Reuse it with scalar arguments instead of duplicating a large
 			// expression in each caller or materializing a receiver for it.

@@ -301,8 +301,25 @@ export class LibraryLanguage {
 				values.set(expr, loaded.get(field.key));
 			}
 			fn.expressionValues = values;
-			try { return fn.expression(plan.result); }
-			finally { fn.expressionValues = previous; }
+			// Compound arithmetic uses the ordinary emitter and its width
+			// conversions against a private snapshot of the original field.
+			const previousSlots = fn.recordSlots;
+			if (plan.store?.compound)
+				fn.recordSlots = new Map([[plan.result.left, loaded.get(plan.store.key)]]);
+			try {
+				const result = fn.expression(plan.result);
+				if (plan.store) {
+					const { key, kind } = plan.store;
+					// Keep an addressable slot in the caller. A retained
+					// receiver still commits the original checked store.
+					if (slots) copyField(fn, slots.get(key), result, kind, node);
+					else fn.emit(OP.FIELD_SET, result, object, (kind << 16) | this.compiler.constant(key, node), node);
+				}
+				return result;
+			} finally {
+				fn.recordSlots = previousSlots;
+				fn.expressionValues = previous;
+			}
 		}
 		const left = read(plan.left);
 		if (!plan.right) return left;

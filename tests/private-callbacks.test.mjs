@@ -96,6 +96,86 @@ test('alias writes precede field snapshots and typed callbacks run through LLVM'
 		assert.match(ir, /call (?:fastcc )?i32 @uvm_aot_scalar_kernel_\d+\(i32 [^,]+, i32 [^,]+, i32 [^,]+, ptr %pending\)/);
 	}));
 
+const updates = `
+interface Pair { x:i32; y:i32; }
+function accumulate(p:Pair,k:i32):i32 { p.x=p.x+k; return p.x; }
+function run(n:i32):i32 {
+	const p:Pair={x:n,y:5};
+	const alias=p;
+	const first=accumulate(p,alias.x++);
+	return first+accumulate(alias,2)+p.x;
+}
+class Base {
+	constructor(public x:i32, public y:i32) {}
+	bump(k:i32):i32 { this.x+=k; return this.x; }
+}
+class Child extends Base {}
+function child(n:i32):i32 {
+	const p=new Child(n,5);
+	const alias=p;
+	const first=p.bump(alias.x++);
+	return first+alias.bump(2)+p.x;
+}
+console.log(run(2),child(2));
+function store(p:Pair,k:i32):i32 {p.x=p.x*k;return p.x;}
+function observed(n:i32):i32 {
+	const p:Pair={x:n,y:4};
+	const alias=p;
+	const a=store(alias,p.x++);
+	return p===alias ? a+p.x : -1;
+}
+function other(p:Pair,k:i32):i32 { p.x=p.x+k; return p.y; }
+function keep(n:i32):i32 {
+	const p:Pair={x:n,y:5};
+	return other(p,1)+p.x;
+}
+function many(p:Pair,k:i32):i32 {p.x=p.x+k;return p.x;}
+function shared(n:i32):i32 {
+	const p:Pair={x:n,y:5};
+	return many(p,1)+many(p,2)+many(p,3);
+}
+console.log(observed(3),keep(2),shared(1));
+class Counter {
+	constructor(public x:i32, public y:i32) {}
+	bump(n:i32):i32 { this.x*=n; return this.x; }
+}
+function forwarded(c:Counter):i32 { return c.bump(2); }
+function wrapper(n:i32):i32 {
+	const c=new Counter(n,2);
+	const alias=c;
+	const result=forwarded(alias);
+	return result+c.x;
+}
+function subtract(p:Pair,k:i32):i32 { p.y-=k; return p.y; }
+function step(n:i32):i32 {
+	const p:Pair={x:n,y:5};
+	return subtract(p,n)+p.y;
+}
+class Small {
+	constructor(public x:u8) {}
+	bump(k:u8):u8 { this.x+=k; return this.x; }
+}
+function wrap(n:u8):u8 {
+	const s=new Small(n);
+	const value=s.bump(2);
+	return value+s.x;
+}
+console.log(wrapper(3),step(2),wrap(255));
+`;
+
+test('small numeric updates write through local aliases after argument evaluation', t => {
+	const code = inspect(updates);
+	for (const name of ['run','child','step','wrap']) {
+		for (const op of [OP.CALL, OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET])
+			assert.ok(!code.get(name).includes(op), name+' opcode '+op);
+	}
+	assert.ok(code.get('forwarded').includes(OP.FIELD_SET));
+	assert.equal(code.get('observed').filter(op => op === OP.FIELD_SET).length, 2);
+	assert.ok(code.get('keep').includes(OP.CALL));
+	assert.equal(code.get('shared').filter(op => op === OP.CALL).length, 3);
+	return compareTyped(t, updates, ['19 19','24 8 13','12 6 2'], () => {});
+});
+
 const numericBranch = `
 class Point {
 	constructor(public x:i32, public y:i32) {}

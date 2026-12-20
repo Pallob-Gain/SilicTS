@@ -180,6 +180,9 @@ export function argumentLayouts(compiler, state) {
 				// They retain the original AST and its numeric conversions.
 				const site = ts.isCallExpression(context) && context.expression === access ? context : use;
 				const projection = projections.get(site);
+				// A copy of a parameter cannot receive a write on behalf
+				// of a retained or caller-owned object.
+				if (projection?.store) return false;
 				if (!choice?.thresholds && projection?.receiver === target && access === use && decl && ts.isIdentifier(target)) {
 					const keys = [...projection.reads.values()].map(({ key, kind }) => [key, kind]);
 					const args = ts.isCallExpression(site) ? site.arguments : [];

@@ -1325,7 +1325,10 @@ export class ClassLanguage {
 			return { object, key: brand, get: () => this.privateGet(fn, object, brand, info.member, node), set: value => this.privateSet(fn, object, brand, info.member, value, node) };
 		}
 		if (node.expression.kind === ts.SyntaxKind.ThisKeyword) {
-			if (this.compiler.machineFields?.fields.has(node) && !fn.fixedRegisters) return this.lib.fieldReference(fn, node);
+			// Inlined data methods may bind this field in the caller
+			// without materializing a receiver or publishing a class layout.
+			if (fn.recordSlots?.has(node) || this.compiler.machineFields?.fields.has(node) && !fn.fixedRegisters)
+				return this.lib.fieldReference(fn, node);
 			const receiver = this.expression(fn, node.expression);
 			const key = ts.isPropertyAccessExpression(node) ? this.lib.key(fn, node.name) : fn.expression(node.argumentExpression);
 			return { object: receiver, key, get: () => {
