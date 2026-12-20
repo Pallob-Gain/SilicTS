@@ -32,7 +32,7 @@ fn fixed_result(instruction: Instruction, constants: &[Value], version: usize) -
             _ => Rep::Primitive((instruction.c & 255) as u8),
         },
         // Includes state, native/indirect calls, legacy heap reads, closure
-        // cells, await and yield. None of their payloads are trusted.
+        // cells and yield. None of their payloads are trusted.
         _ => Rep::Dyn,
     }
 }
@@ -50,6 +50,15 @@ fn field_rep(instruction: Instruction, version: usize) -> Rep {
 fn dependent_result(instruction: Instruction, reps: &[Option<Rep>]) -> Option<Rep> {
     let (left, right) = match instruction.opcode {
         3 => return reps[instruction.b],
+        42 => {
+            // Bare numbers and booleans cannot adopt a promise. Successful
+            // resumption preserves the exact tag even after a suspension.
+            let input = reps[instruction.b]?;
+            return Some(match input {
+                Rep::Number | Rep::Bool | Rep::Primitive(1..=9) => input,
+                _ => Rep::Dyn,
+            });
+        }
         55 if instruction.b == 213 => {
             let args = arguments(instruction.c, reps.len())?;
             let result = reps[args.start + 1]?;
@@ -134,6 +143,7 @@ fn derive_registers(
                 }
             }
             33 => proof.merge(destination, previous[instruction.b].result),
+            42 if version == numeric::VERSION => proof.users[instruction.b].push(pc),
             // A successful pop produces exactly the checked fallback lane.
             55 if instruction.b == 213 => {
                 let args = arguments(instruction.c, function.registers)
@@ -219,6 +229,85 @@ fn check_registers(function: &Function, facts: &[Rep], version: usize) -> Result
 pub(super) fn verify_registers(function: &Function, constants: &[Value]) -> Result<()> {
     let facts = derive_registers(function, constants, &vec![Rep::Dyn; function.arity], &[], 38)?;
     check_registers(function, &facts, 38)
+}
+
+#[test]
+fn scalar_await_rederives_exact_results_and_rejects_forged_claims() {
+    use crate::tests::{function, instruction as op};
+    use Rep::{Bool, Dyn, Number, Primitive};
+
+    let constants = [Value::from(17u64)];
+    let mut f = function(
+        vec![
+            op(0, 0, 0, 0),
+            op(42, 1, 0, 0),
+            op(42, 2, 1, 0),
+            op(44, 3, 2, 0), // PROMISE_RESOLVE hides the payload.
+            op(42, 4, 3, 0),
+            op(16, 4, 0, 0),
+        ],
+        5,
+    );
+    f.is_async = true;
+    let check = |f: &Function| {
+        verify_program(
+            std::slice::from_ref(f),
+            &constants,
+            [0],
+            &[Signature {
+                inputs: vec![],
+                result: Dyn,
+            }],
+            numeric::VERSION,
+        )
+    };
+    let exact = Primitive(7);
+    let claims = [exact, exact, exact, Dyn, Dyn];
+    f.register_reps = Some(Box::new(claims));
+    check(&f).unwrap();
+    for (slot, forged) in [(1, Dyn), (1, Number), (2, Bool), (2, Primitive(8)), (4, exact)] {
+        let mut bad = claims;
+        bad[slot] = forged;
+        f.register_reps = Some(Box::new(bad));
+        assert!(check(&f)
+            .unwrap_err()
+            .contains("register representation mismatch"));
+    }
+}
+
+#[test]
+fn scalar_await_revisits_cycles_and_conflicting_writes() {
+    use crate::tests::{function, instruction as op};
+    use Rep::{Bool, Dyn, Number};
+
+    let mut f = function(
+        vec![
+            op(0, 0, 0, 0),
+            op(42, 1, 0, 0),
+            op(3, 0, 1, 0),
+            op(16, 1, 0, 0),
+        ],
+        2,
+    );
+    f.is_async = true;
+    let constants = [Value::Bool(true), Value::Number(1.0)];
+    let infer = |f: &Function| derive_registers(f, &constants, &[], &[], numeric::VERSION).unwrap();
+    assert_eq!(infer(&f), [Bool, Bool]);
+    f.code[0].b = 1;
+    assert_eq!(infer(&f), [Number, Number]);
+    f.handlers.push(crate::Handler {
+        start: 1,
+        end: 2,
+        catch_pc: 3,
+        register: 1,
+    });
+    assert_eq!(infer(&f), [Dyn, Dyn]);
+    f.handlers.clear();
+    f.code.push(op(0, 0, 0, 0));
+    assert_eq!(infer(&f), [Dyn, Dyn]);
+    f.code.pop();
+    f.code.remove(0);
+    assert_eq!(infer(&f), [Dyn, Dyn]);
 }
 
 #[test]

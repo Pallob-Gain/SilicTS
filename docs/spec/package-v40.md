@@ -218,6 +218,19 @@ The optimizer rejects unsafe owner changes, alias writes, releases, calls,
 suspension and alternative entries. Instruction accounting and scheduler
 checkpoints remain active. These optimizations add no package fields.
 
+## Scalar await results
+
+For UVM40, a successful `AWAIT` of a bare Number, Bool or numeric
+primitive of kind 1 through 9 preserves that exact representation.
+Both the compiler and verifier track the source as a dependency through
+moves, loop edges, overlapping writes and catch destinations. Pending
+evidence must propagate before either side commits the final table.
+A missing proof, a Promise or an incompatible write requires `Dyn`.
+An annotation on a Promise cannot prove the representation of its payload.
+This rule supersedes the older unconditional dynamic result for this
+opcode. The wire format stays the same. Rebuild affected packages and
+their native images together because the verifier checks exact claims.
+
 ## Implementation boundary
 
 The [compiler](../../compiler/types.mjs) and [Rust verifier](../../runtime/src/typed/verify.rs) derive the register table independently. Both check the final operand facts after signature propagation. An `UNWRAP` on a register proven always null or undefined has no successful result. Both proofs conservatively mark that register dynamic and propagate again. This retains the assertion trap at its original location and leaves consumers checked. The [bytecode tests](../../tests/numeric-bytecode.test.mjs) also cover contradictory unguarded operands.

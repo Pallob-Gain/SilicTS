@@ -70,7 +70,7 @@ await consume();
 		// Only startup still calls consume. Both loop and straight-line
 		// scalar results use the caller's continuations.
 		assert.equal([...ir.matchAll(/call i32 @uvm_aot_async_call\(/g)].length, 1);
-		assert.match(ir, /call i32 @uvm_aot_await\(/);
+		assert.match(ir, /%ready_\d+ = call i32 @uvm_aot_await\(/);
 	});
 });
 

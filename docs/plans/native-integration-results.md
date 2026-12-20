@@ -2,6 +2,82 @@
 
 # Native integration on the ES3C28P
 
+## NG8 continuation timing on ES3C28P
+
+Session 62 compared `2250fc012` with the NG4 control `1809c5cac` on
+COM46 at 240 MHz. The later emitter fix in `68de0580f` reproduced the
+candidate IR during host verification. It had no additional eligible
+calls in these images. The numbers below describe the originally
+flashed images. The later scalar helper probe is a separate experiment.
+
+| Operation | Control µs | Candidate µs | Cycles | Limit |
+|---|---:|---:|---:|---:|
+| First ready await | 83.5 | 87 | 20,880 | 1,900 |
+| Short stream, per item | 3.344 | 3.594 | 862.56 | 210 |
+| Sustained stream, per item | 1.767 | 1.715 | 411.6 | 130 |
+| Nested stream, per item | 25.9065 | 27.6565 | 6,637.56 | 500 |
+| Generator, per item | 0.141 | 0.086 | 20.64 | 16 |
+| Warm empty stream | 15 | 15 | 3,600 | — |
+| Alternating sites | 26.786 | 24.409 | 5,858.16 | — |
+| Varying producer | 39.877 | 1.799 | 431.76 | — |
+| Timer handoff including requested delay | 1,777.8125 | 1,874.969 | 449,992.56 | — |
+
+The four captures per suite used control, candidate, candidate, control
+order and rounds 2 through 26. Candidate/control geometric means were
+0.98168 for extended, 1.02815 for async and 0.53447 for async-controls.
+**All five cycle limits remain open.** The analysis rejected this run.
+The extended round rose from 73.3845 to 75.0655 ms. Raw JSON parsing
+at 32 bytes rose from 19.2815 to 19.508 µs. The timer handoff also
+triggered a regression flag. Keep the varying producer result separate
+from the cost of starting or resuming an ordinary operation.
+
+### Platform and continuation costs
+
+Separate profiling images sampled 25 first awaits in the timer callback
+at function 1 PC 27. None entered the platform wait. The 24 later
+samples averaged 29,932 cycles inside the instrumented ready operation.
+The due check itself still runs. The cost of instrumented code cannot
+be compared directly with the production medians.
+
+For the nested stream at function 5 PC 59 the 25 later samples gave
+these averages. The platform observation covers a separate time interval
+from restoring the selected task. Avoid summing these into a production
+latency estimate.
+
+| Measured phase | Mean cycles |
+|---|---:|
+| Initial decline | 4,250 |
+| Scalar writeback | 1,204 |
+| Park child | 37,387 |
+| Park parent | 10,077 |
+| Platform checkpoint | 13,507 |
+| Restore child | 13,593 |
+| Enter child | 10,134 |
+
+The largest measured interval was child parking. Investigate scheduler
+registration and frame storage before changing the platform. Real
+suspension must still give the caller and earlier jobs their turns.
+
+### Resources and capture integrity
+
+| Image | Application bytes, control → candidate | Minimum internal bytes free | Minimum main stack bytes free |
+|---|---:|---:|---:|
+| Extended | 707,824 → 714,304 | — | — |
+| Async | 514,512 → 521,648 | — | — |
+| Async controls | 600,864 → 554,096 | — | — |
+| Smart Hub | 1,011,808 → 1,018,800 | 48,871 → 48,871 | 51,480 → 50,648 |
+| Timers | 574,416 → 590,048 | 286,163 → 286,091 | 52,872 → 51,176 |
+
+Smart Hub page changes and Timers ran successfully. Sampled free
+PSRAM minima were unchanged. The run did not measure touch latency.
+The historical local capture was unavailable. The first new reference
+attempt could not restore Display because the pinned worktree lacked
+its release emitter. After building the matching verifier, the fresh
+reference in `ng8-continuations-62/baseline2` passed and restored Display.
+The independent `verify` run measured 0.999845 against that same-day
+reference and 0.999122 for the control repeat. Display restoration was
+verified again. This does not establish cross-day stability.
+
 ## NG8 private handoffs on ES3C28P
 
 Session 60 compared `653a570a4` with `1809c5cac` on COM46 at 240 MHz.

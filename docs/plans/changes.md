@@ -13,6 +13,25 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## NG8 exact scalar continuation types (2026-12-20 UTC)
+
+The call probe exposed a lost type fact. The register allocator could
+reuse a dynamic cell slot for a loop accumulator after an integer await,
+forcing checked moves every iteration. The compiler and the Rust
+verifier now independently propagate the representation of a bare
+number or boolean through the await. A stored Promise or conflicting
+write remains dynamic. See the [UVM40 rule](../spec/package-v40.md#scalar-await-results).
+The focused type checks passed 25 Node and 22 Rust cases, including
+forged representations, cycles and handler writes.
+
+## NG8 continuation measurements (2026-12-20 UTC)
+
+Session 62 passed the control repeat and drift checks, workloads and
+Display restoration. The [paired results](native-integration-results.md#ng8-continuation-timing-on-es3c28p)
+miss all five cycle limits. The first timer await did not wait on the
+platform in any of 25 instrumented samples. Parking the nested child
+was the largest measured phase. Keep the timing work open.
+
 ## NG8 small scalar async calls (2026-12-20 UTC)
 
 - An immediately awaited arithmetic helper can now contain up to two

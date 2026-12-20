@@ -45,6 +45,13 @@ function directResult([opcode, , b, c], constants) {
 
 function dependentResult([opcode, , b, c], reps) {
 	if (opcode === OP.MOVE) return reps[b];
+	if (opcode === OP.AWAIT) {
+		// A bare scalar resumes unchanged. A promise gives no evidence
+		// about its payload, and a pending dependency is not yet Dyn.
+		const rep = reps[b];
+		return rep === UNSEEN || rep === REP.BOOL || rep === REP.NUMBER ||
+			rep >= REP.U8 && rep <= REP.F32 ? rep : REP.DYN;
+	}
 	if (opcode === OP.VALUE_OP && b === 213) {
 		const rep = reps[(c & 0xffff) + 1];
 		return rep === UNSEEN || rep === REP.NUMBER || rep >= REP.U8 && rep <= REP.F32 ? rep : REP.DYN;
@@ -85,7 +92,8 @@ export function registerRepresentations(fn, constants, arity, handlers, paramete
 			// BigInt uses these selectors too. Every operand must prove Number.
 			const base = c & 0xffff;
 			for (let i = 0; i < (c >>> 16); ++i) (dependents[base + i] ??= []).push(instruction);
-		} else if (opcode === OP.MOVE || opcode === OP.NEG || binary) {
+		} else if (opcode === OP.MOVE || opcode === OP.NEG || binary ||
+			(version === MACHINE_PACKAGE_VERSION && opcode === OP.AWAIT)) {
 			(dependents[b] ??= []).push(instruction);
 			if (binary && c !== b) (dependents[c] ??= []).push(instruction);
 		} else {

@@ -1814,8 +1814,8 @@ fn comparison_ids(function: &Function, analysis: &Analysis) -> Vec<bool> {
 // immediate continuation takes the original native bits instead.
 const NATIVE_AWAIT: usize = usize::MAX;
 
-// The verifier conservatively erases the destination of AWAIT. For a straight
-// chain the normal result of a bare scalar is its input, including across
+// UVM40 preserves verified bare scalar inputs across AWAIT. A closed
+// chain can also prove the result from its producers, including across
 // a real suspension. Reconstruct that fact only for closed scalar producers:
 // no calls, property reads, handler edges, generator input or guarded reads.
 // infer_values still joins every definition and rejects any conflicting kind.
