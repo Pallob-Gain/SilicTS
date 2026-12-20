@@ -1253,6 +1253,33 @@ impl Machine<'_> {
         Some(address)
     }
 
+    // Scalar leaves do not advance the cycle collector's allocation
+    // counter. The registry also checks all eight slots and all eight
+    // charges against pressure before publishing the first identity.
+    #[cfg(feature = "reuse-scalar-block")]
+    pub(super) fn try_emplace_run(
+        &mut self, dst: usize, layout_id: usize, array: usize, index: usize, stride: usize,
+    ) -> Option<*mut u8> {
+        if self.registers.get(dst)?.is_some() || !self.native.gc_quiet_after(0)
+            || !self.native.external_storage_stable()
+        {
+            return None;
+        }
+        let Value::RecordLayout(layout) = self.constants.get(layout_id)? else { return None };
+        let Value::Array(owner) = self.registers.get(array)?.as_ref()? else { return None };
+        // The accounting scan may read this array. Decline on a conflicting
+        // borrow and release our probe before sampling storage.
+        drop(owner.try_borrow_mut().ok()?);
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
+        let mut bound = self.retained_storage;
+        let used = self.native.retained_storage_bound(&mut bound);
+        let address = self.native.values.try_emplace_run(
+            layout, active.saturating_add(used), owner, index, stride,
+        )?;
+        self.retained_storage = bound.map(|n| n + typed::heap::GROUP * typed::heap::charge(layout));
+        Some(address)
+    }
+
     // No user code, call, yield or safepoint between allocation and the
     // fixed emitter's stores. The old destination stays live through quota
     // checks, exactly as it does for the interpreter's STRUCT_NEW.

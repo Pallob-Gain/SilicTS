@@ -1254,6 +1254,33 @@ impl Registry {
         Some(self.heap.reserve_for(layout, batch))
     }
 
+    #[cfg(feature = "reuse-scalar-block")]
+    pub(super) fn try_emplace_run(
+        &mut self, layout: &super::record_layout::LayoutRef, used: usize,
+        owner: &RefCell<Array>, index: usize, stride: usize,
+    ) -> Option<*mut u8> {
+        use super::typed::heap::{charge, GROUP};
+        // Keep every previous identity live for the entire quota proof.
+        // Even eight escaping aliases cannot cross a collection boundary.
+        let growth = GROUP * charge(layout);
+        if used.saturating_add(growth) >= MAX_STRING_STORAGE_BYTES * 3 / 4
+            || self.exact_growth() || self.json_storage_bound.get().is_some()
+        {
+            return None;
+        }
+        let slots = self.container_slots();
+        if slots > MAX_CONTAINERS - GROUP { return None; }
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
+        if slots + GROUP >= super::gc::CONTAINER_PRESSURE { return None; }
+        debug_assert!(used >= self.scan_storage_bytes());
+        let mut array = owner.try_borrow_mut().ok()?;
+        let entries = array.items.get_mut(index..index.checked_add(GROUP)?)?;
+        let address = self.heap.try_emplace_run(layout, stride, entries.try_into().ok()?)?;
+        self.storage_bound.set(self.storage_bound.get().map(|n| n.saturating_add(growth)));
+        self.bound_growths.set(self.bound_growths.get().saturating_add(GROUP as u16));
+        Some(address)
+    }
+
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     pub(super) fn reserve_native_struct(
         &mut self, layout: &super::record_layout::LayoutRef, other: usize, batch: bool,
@@ -5619,6 +5646,48 @@ mod tests {
         assert!(r.gc_requested.get());
         drop((bodies, last));
         assert_eq!(r.storage_bytes(), 0);
+    }
+
+    #[cfg(feature = "reuse-scalar-block")]
+    #[test]
+    fn emplace_run_proves_all_charges_and_declines_before_pressure() {
+        use crate::record_layout::{Layout, LayoutRef};
+        use crate::typed::heap::{charge, GROUP};
+        let layout = LayoutRef::new(Layout::new(vec![("x".into(), 6)]).unwrap());
+        let mut r = Registry::default();
+        let entries = (0..GROUP).map(|_| {
+            let record = r.try_reserve_bounded_struct(&layout, r.storage_bound(), true).unwrap();
+            Some(Value::Heap(record))
+        }).collect();
+        let Value::Array(owner) = r.new_array(entries, 0).unwrap() else { unreachable!() };
+        let old = owner.borrow().items.clone();
+        let used = r.storage_bytes();
+        let growth = GROUP * charge(&layout);
+        let allocations = r.allocations;
+        let limit = MAX_STRING_STORAGE_BYTES * 3 / 4;
+        assert!(r.try_emplace_run(&layout, limit - growth, &owner, 0, 8).is_none());
+        assert!(r.try_emplace_run(&layout, used, &owner, 1, 8).is_none());
+        assert!(r.try_emplace_run(&layout, used, &owner, usize::MAX, 8).is_none());
+        assert!(r.try_emplace_run(&layout, used, &owner, 0, 16).is_none());
+        assert_eq!(owner.borrow().items, old);
+        assert_eq!((r.storage_bound(), r.bound_growths.get()), (used, 0));
+        assert!(r.try_emplace_run(&layout, used, &owner, 0, 8).is_some());
+        assert_eq!(r.allocations, allocations);
+        assert_eq!((r.storage_bound(), r.bound_growths.get()), (used + growth, GROUP as u16));
+        assert_eq!(r.storage_bytes(), used + growth);
+        drop(old);
+        assert_eq!(r.storage_bytes(), used);
+
+        let mut roots = Vec::new();
+        while r.container_slots() < crate::gc::CONTAINER_PRESSURE - GROUP {
+            roots.push(r.try_reserve_bounded_struct(&layout, r.storage_bound(), false).unwrap());
+        }
+        let old = owner.borrow().items.clone();
+        let used = r.storage_bytes();
+        assert!(r.try_emplace_run(&layout, used, &owner, 0, 8).is_none());
+        assert_eq!(owner.borrow().items, old);
+        assert!(!r.gc_requested.get());
+        assert_eq!(r.storage_bound(), used);
     }
 
     #[test]

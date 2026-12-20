@@ -508,6 +508,10 @@ impl Staged {
         if self.same_receiver.contains(&pc) { slot | uvm_runtime::aot::SAME_RECEIVER } else { slot }
     }
 
+    pub(super) fn staged_copy(&self, pc: usize) -> bool {
+        self.slots.contains(&pc)
+    }
+
     pub(super) fn redundant(&self, pc: usize) -> bool {
         self.redundant.contains(&pc)
     }

@@ -206,6 +206,8 @@ function scalarAllocationBytes(runtimeFrames, emplace = false) {
 	// attempt, slow retry and final register assignment are alternatives.
 	const quota = registry('reserve_struct_quota') + registry('room') + registry('check_growth') +
 		registry('storage_bytes') + registry('scan_storage_bytes');
+	if (emplace === 'run') return (runtimeFrames.get('uvm_aot_try_emplace_run') ?? 0) + machine('try_emplace_run') +
+		registry('try_emplace_run') + (sizes.get('5typed4heap4Heap.try_emplace_run') ?? 0) + page;
 	if (emplace) return (runtimeFrames.get('uvm_aot_try_emplace_scalar') ?? 0) + machine('try_emplace_scalar') +
 		registry('try_reserve_bounded_struct') + reserve;
 	return (runtimeFrames.get('uvm_aot_alloc_scalar') ?? 0) + machine('alloc_scalar') + Math.max(
@@ -270,6 +272,8 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 		if (/\bcall\s+ptr\s+@uvm_aot_alloc_scalar\(/.test(llvm)) paths.alloc_scalar = scalarAllocationBytes(runtimeFrames);
 		if (/\bcall\s+ptr\s+@uvm_aot_try_emplace_scalar\(/.test(llvm))
 			paths.try_emplace_scalar = scalarAllocationBytes(runtimeFrames, true);
+		if (/\bcall\s+ptr\s+@uvm_aot_try_emplace_run\(/.test(llvm))
+			paths.try_emplace_run = scalarAllocationBytes(runtimeFrames, 'run');
 		for (const [, name] of llvm.matchAll(/\bcall\s+(?:void|i32)\s+@uvm_aot_(\w+)\(/g)) {
 			if (Object.hasOwn(helpers, name)) paths[name] = helpers[name] + (runtimeFrames.get('uvm_aot_' + name) ?? 0);
 		}

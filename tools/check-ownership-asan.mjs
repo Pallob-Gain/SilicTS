@@ -54,6 +54,8 @@ const heapChecks = exec(harness.executable, ['typed::heap::tests::', '--test-thr
 for (const test of ['grouped_records_release_per_identity_and_bound_fragmentation',
 	'grouped_pages_share_the_exact_size_pool_after_the_last_alias_drops',
 	'grouped_hits_preserve_both_interleaved_layout_descriptors',
+	'emplace_run_returns_adjacent_bodies_and_retains_old_and_new_aliases',
+	'emplace_run_declines_without_partial_publication_or_excess_page_slack',
 	'sparse_drops_preserve_grouped_slot_addresses_and_values']) {
 	assert.ok(heapChecks.includes('::' + test + ' ... ok'), 'Missing ASan heap coverage for ' + test);
 }

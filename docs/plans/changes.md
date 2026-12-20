@@ -13,6 +13,30 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Adjacent records, PCM reads, ready waits and generated rows (2026-12-20 UTC)
+
+- **NG6 and NG10.** The fixed compiler recognizes an ascending i32
+  construction loop with an invariant destination, private field values
+  and no intervening observable work. See the [native contract](../spec/aot-abi-v10.md#adjacent-scalar-stores).
+  A warmed descriptor can publish eight occupied slots at once.
+  Each identity has independent references. The ordinary path still
+  handles first use, tails, holes, growth, pressure and checkpoint
+  boundaries. The helper participates in linked-symbol and thread-stack
+  checks. No change to the ESP-IDF allocator or production D7 policy.
+- **NG7.** A forward branch after a checked byte-offset load may rejoin
+  inside the loop. Both passes of the PCM example can use direct loads.
+  This removes a known helper call. It does not establish the reason
+  the previous pair differed with identical instruction sequences.
+- **NG4 and NG8.** Settlements and registrations invalidate the owner's
+  empty-queue proof through the shared clock. Private repeat waits can
+  advance the low word on 32-bit targets. Carries, saturation, queued
+  jobs, real suspension and observable reactions retain the full path.
+- **NG5 and NG9.** Generated readers for complete required rows use
+  constant slot indexes, a bounded match for each compact key and one
+  combined key charge. The destination remains private until the row
+  validates. Whitespace, alternate order, escapes, projection and
+  diagnostics retain their checked paths.
+
 ## Native field and string follow-up (2026-12-20 UTC)
 
 The [hardware report](native-integration-results.md#record-construction-and-numeric-joins)

@@ -1833,6 +1833,12 @@ impl Read {
             || f.releases.iter().any(|row| (start..=end).contains(&(row.pc as usize)))
             || f.blocks.iter().any(|b| {
                 target(b.operation).is_some_and(|t| {
+                    // The read is the last effect. A forward branch in the
+                    // scalar suffix cannot skip acquisition, repeat staging
+                    // or exit the loop. Byte offsets are checked on every pass.
+                    if !nested && pc < b.pc && b.pc < t && t <= tail
+                        && matches!(read.operation, V { opcode: 54, b: 68..=77, .. })
+                    { return false; }
                     (head..=tail).contains(&t) && (t != head || b.pc >= head && b.pc != tail)
                         || (head..tail).contains(&b.pc) && b.pc != test
                 })

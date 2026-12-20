@@ -59,7 +59,7 @@ struct Descriptor {
 // Descriptors are shared across pages. ObjRef stays three machine words and
 // the weak cursor cannot extend a record's lifetime.
 #[cfg(feature = "reuse-scalar-block")]
-const GROUP: usize = 8;
+pub(crate) use crate::aot::SCALAR_RUN_LENGTH as GROUP;
 #[cfg(feature = "reuse-scalar-block")]
 const MAX_BATCH_WORDS: usize = 6;
 #[cfg(feature = "reuse-scalar-block")]
@@ -242,6 +242,37 @@ impl Heap {
     // The fixed emitter writes every field before the next service boundary.
     pub(crate) fn reserve(&mut self, layout: &LayoutRef) -> ObjRef {
         self.reserve_for(layout, false)
+    }
+
+    // A full page has no unpublished slots and needs no weak cursor. Reuse
+    // the warmed descriptors without consuming or replacing a partial page.
+    #[cfg(feature = "reuse-scalar-block")]
+    pub(crate) fn try_emplace_run(
+        &mut self, layout: &LayoutRef, stride: usize, entries: &mut [Option<Value>; GROUP],
+    ) -> Option<*mut u8> {
+        let batch = self.2.as_ref()?;
+        let first = &batch.slots[0];
+        let totals = &first.totals;
+        if !first.layout.same(layout) || layout.mixed() || stride == 0
+            || stride != first.byte_len() || totals.live.get() < WARM_LIVE
+            || !entries.iter().all(|slot| matches!(slot, Some(Value::Heap(_))))
+        {
+            return None;
+        }
+        let size = first.charge();
+        let page = Batch::page(totals, size)?;
+        // Publication is now infallible. Charge the full page together
+        // before retiring old scalar bodies, which can still have aliases.
+        totals.unused.set(totals.unused.get() - GROUP * size);
+        totals.live.set(totals.live.get() + GROUP);
+        totals.bytes.set(totals.bytes.get() + GROUP * size);
+        for (entry, descriptor) in entries.iter_mut().zip(&batch.slots) {
+            debug_assert_eq!(descriptor.extra_aliases(&page).get(), 0);
+            *entry = Some(Value::Heap(ObjRef {
+                words: page.clone(), descriptor: descriptor.clone(),
+            }));
+        }
+        Some(page.as_ptr().wrapping_add(HEADER_WORDS).cast_mut().cast())
     }
 
     pub(crate) fn reserve_for(&mut self, layout: &LayoutRef, _batch: bool) -> ObjRef {
@@ -603,6 +634,80 @@ mod tests {
         assert_eq!(owner.unused.get(), all.len() * (GROUP - 1) * 32);
         drop(all);
         assert_eq!((owner.reserved_slack.get(), owner.unused.get()), (0, 0));
+    }
+
+    #[cfg(feature = "reuse-scalar-block")]
+    #[test]
+    fn emplace_run_returns_adjacent_bodies_and_retains_old_and_new_aliases() {
+        fn body(slot: &Option<Value>) -> &ObjRef {
+            let Some(Value::Heap(body)) = slot else { panic!("missing scalar record") };
+            body
+        }
+        let layout = LayoutRef::new(Layout::checked(vec![
+            ("x".into(), 6), ("y".into(), 6), ("z".into(), 6),
+        ], 17).unwrap());
+        let size = charge(&layout);
+        let mut heap = Heap::default();
+        let mut entries = std::array::from_fn(|_| Some(Value::Heap(heap.reserve(&layout))));
+        assert!(heap.try_emplace_run(&layout, 16, &mut entries).is_none());
+        let partial = heap.reserve_for(&layout, true);
+        let totals = partial.descriptor.totals.clone();
+        let old = body(&entries[3]).clone();
+        old.access("x", 6, Some(77)).unwrap();
+        let pointer = heap.try_emplace_run(&layout, 16, &mut entries).unwrap();
+        for (i, entry) in entries.iter().enumerate() {
+            let obj = body(entry);
+            assert_eq!(obj.init_address(), pointer.wrapping_add(16 * i));
+            assert!(!obj.same(&old));
+            assert!(!obj.same(body(&entries[(i + 1) % GROUP])));
+            assert_eq!(obj.class_id(), 17);
+            obj.access("x", 6, Some(i as u64)).unwrap();
+        }
+        assert_eq!(old.access("x", 6, None).unwrap(), Value::primitive(Primitive::new(6, 77).unwrap()));
+        assert_eq!((heap.live(), heap.bytes()), (GROUP + 2, (GROUP + 2) * size));
+        let next = heap.reserve_for(&layout, true);
+        assert!(Rc::ptr_eq(&partial.words, &next.words));
+        assert!(!partial.same(&next));
+        let retained = body(&entries[3]).clone();
+        drop((entries, old, partial, next));
+        assert_eq!((heap.live(), heap.bytes()), (1, size));
+        assert_eq!(totals.unused.get(), (GROUP - 1) * size);
+        assert_eq!(retained.access("x", 6, None).unwrap(), Value::primitive(Primitive::new(6, 3).unwrap()));
+        drop(retained);
+        assert_eq!((heap.live(), heap.bytes()), (0, 0));
+        assert_eq!((totals.unused.get(), totals.reserved_slack.get()), (0, 0));
+    }
+
+    #[cfg(feature = "reuse-scalar-block")]
+    #[test]
+    fn emplace_run_declines_without_partial_publication_or_excess_page_slack() {
+        let shape = || LayoutRef::new(Layout::new((0..6).map(|i| (i.to_string(), 11)).collect()).unwrap());
+        let layout = shape();
+        let mut heap = Heap::default();
+        let mut entries = std::array::from_fn(|_| Some(Value::Heap(heap.reserve(&layout))));
+        let partial = heap.reserve_for(&layout, true);
+        let totals = partial.descriptor.totals.clone();
+        let old = entries.clone();
+        assert!(heap.try_emplace_run(&shape(), 48, &mut entries).is_none());
+        assert!(heap.try_emplace_run(&layout, 40, &mut entries).is_none());
+        for invalid in [None, Some(Value::Null)] {
+            entries[GROUP - 1] = invalid;
+            assert!(heap.try_emplace_run(&layout, 48, &mut entries).is_none());
+        }
+        entries[GROUP - 1] = old[GROUP - 1].clone();
+        assert_eq!(entries, old);
+        assert_eq!(heap.live(), GROUP + 1);
+        assert_eq!(totals.reserved_slack.get(), (GROUP - 1) * charge(&layout));
+        heap.try_emplace_run(&layout, 48, &mut entries).unwrap();
+        let survivor = entries[2].clone();
+        heap.try_emplace_run(&layout, 48, &mut entries).unwrap();
+        let snapshot = entries.clone();
+        let before = (heap.live(), heap.bytes(), totals.unused.get(), totals.reserved_slack.get());
+        assert!(heap.try_emplace_run(&layout, 48, &mut entries).is_none());
+        assert_eq!(entries, snapshot);
+        assert_eq!((heap.live(), heap.bytes(), totals.unused.get(), totals.reserved_slack.get()), before);
+        drop((survivor, snapshot, entries, partial, old));
+        assert_eq!((heap.live(), totals.unused.get(), totals.reserved_slack.get()), (0, 0, 0));
     }
 
     #[cfg(feature = "reuse-scalar-block")]

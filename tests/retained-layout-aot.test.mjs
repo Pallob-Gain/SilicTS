@@ -49,3 +49,32 @@ test('array-published scalar instances keep distinct identity across replacement
 		assert.deepEqual(stores.map(releases), [false, true]);
 	});
 });
+
+test('bounded pages retain aliased rows, negative guards, partial tails and instruction counts', { timeout: 300000 }, async t => {
+	await compareTyped(t, `
+		class RecordPoint {
+			constructor(public x: int, public y: int, public z: int) {}
+		}
+		function rows() {
+			const points: RecordPoint[] = [];
+			const initial = new RecordPoint(-1, -1, -1);
+			for (let i = 0; i < 68; i++) points.push(initial);
+			for (let i = 0; i < 67; i++) points[i] = new RecordPoint(i, 1, 2);
+			const alias = points[19];
+			let sum = 0;
+			for (let j = 0; j < 67; j++) sum += points[j].x + points[j].y + points[j].z;
+			for (let i = 1; i < 63; i++) points[i] = new RecordPoint(i, i, 9);
+			points[18].z = 20;
+			console.log(sum, alias.x, alias.y, alias === points[19], points[19].y, points[19].z,
+				points[0].z, points[62].z, points[63].z, points[67] === initial);
+			let calls = 0;
+			for (let i = 0; i < 35; i++) points[i] = new RecordPoint(i, calls++, 2);
+			console.log(calls, points[34].y, points[35].y);
+		}
+		rows();
+	`, ['2412 19 1 false 19 9 2 9 2 true', '35 34 35'], ir => {
+		assert.equal([...ir.matchAll(/call ptr @uvm_aot_try_emplace_run\(/g)].length, 2);
+		assert.match(ir, /icmp ugt i32 %run_index_/);
+		assert.match(ir, /%run_due_\d+ = icmp ugt i32/);
+	});
+});

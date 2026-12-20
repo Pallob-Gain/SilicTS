@@ -2905,6 +2905,8 @@ operation!(uvm_aot_tag_test, 68);
 operation!(uvm_aot_unbox, 70);
 operation!(uvm_aot_struct_new, 72);
 
+/// A successful fixed run publishes exactly this many independent identities.
+pub const SCALAR_RUN_LENGTH: usize = 8;
 /// Fixed-only allocation hint. Does not change the layout or object lifetime.
 pub const ARRAY_CONSTRUCTION: u32 = 1 << 16;
 /// A fixed SEQ_SET whose freshly constructed source dies at the next PC.
@@ -2946,6 +2948,31 @@ pub unsafe extern "C" fn uvm_aot_try_emplace_scalar(
 ) -> *mut u8 {
     machine(ctx).try_emplace_scalar(dst as usize, layout as usize, array as usize, index as usize)
         .unwrap_or(std::ptr::null_mut())
+}
+
+/// Try eight adjacent scalar publications. Null requires the original loop,
+/// including each checked allocation, indexed store and checkpoint.
+/// # Safety
+/// Same owner and proof as uvm_aot_try_emplace_scalar for all eight lanes.
+/// The compiler must exclude observable boundaries, intervening reads and
+/// side exits. On success initialize all fields at the checked byte stride
+/// immediately and discard the pointer before any other service call.
+#[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_try_emplace_run(
+    ctx: *mut Context, dst: u32, layout: u32, array: u32, index: u32, stride: u32,
+) -> *mut u8 {
+    #[cfg(feature = "reuse-scalar-block")]
+    {
+        machine(ctx).try_emplace_run(
+            dst as usize, layout as usize, array as usize, index as usize, stride as usize,
+        ).unwrap_or(std::ptr::null_mut())
+    }
+    #[cfg(not(feature = "reuse-scalar-block"))]
+    {
+        let _ = (ctx, dst, layout, array, index, stride);
+        std::ptr::null_mut()
+    }
 }
 
 operation!(uvm_aot_field_get, 73);

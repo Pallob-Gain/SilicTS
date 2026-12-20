@@ -25,6 +25,31 @@ impl Cursor<'_> {
         Some(())
     }
 
+    // A required row has a known successor at each position. Match the
+    // comma, key and colon in one bounded span. Only padded JSON needs
+    // separate scans on either side of the comma.
+    #[inline]
+    fn slot_key<const LEN: usize>(&mut self, field: &Field) -> Option<()> {
+        let bytes = self.text.as_bytes().get(self.pos..)?;
+        let [b',', b'"', key @ .., b'"', b':'] = bytes.get(..LEN.checked_add(4)?)? else {
+            return self.spaced_slot_key(field);
+        };
+        let actual: &[u8; LEN] = key.try_into().ok()?;
+        let expected: &[u8; LEN] = field.key.as_bytes().try_into().ok()?;
+        if actual != expected { return None; }
+        self.pos += LEN + 4;
+        self.space();
+        Some(())
+    }
+
+    #[inline(never)]
+    fn spaced_slot_key(&mut self, field: &Field) -> Option<()> {
+        self.space();
+        if !self.eat(b',') { return None; }
+        self.space();
+        self.flat_key(field)
+    }
+
     // A width-known integer up to u32 needs at most one final digit
     // after the first 9-digit group. No 64-bit multiply, variable shift,
     // or floating-point conversion runs in the narrow integer reader.
@@ -408,6 +433,28 @@ impl<'a> FlatReader<'a> {
         Some(())
     }
 
+    // Emitted only for complete, required rows. The first key was
+    // checked before reserving the destination. Write into its final,
+    // still private vector so any miss drops just the initialized prefix.
+    #[inline]
+    pub fn slot<const KIND: u8, const INDEX: usize, const LEN: usize>(&mut self) -> Option<()> {
+        debug_assert_eq!(self.slots.len(), INDEX);
+        if INDEX != 0 {
+            self.cursor.slot_key::<LEN>(self.fields.get(INDEX)?)?;
+        }
+        let value = self.item::<KIND, true>()?;
+        self.slots.push(value);
+        Some(())
+    }
+
+    #[inline]
+    pub fn finish_slots<const KEY_BYTES: usize>(&mut self) -> Option<()> {
+        self.index = self.slots.len();
+        self.charge += KEY_BYTES;
+        self.cursor.space();
+        Some(())
+    }
+
     // Every call handles a statically selected token kind. The checked
     // reader remains authoritative on all mismatches and diagnostics.
     #[inline]
@@ -716,6 +763,7 @@ fn flat(schema: &Schema, obj: &Object) -> String {
     let mut body = String::new();
     let mut kept = Vec::new();
     let optional = fields.iter().any(Field::optional);
+    let full = !optional && !schema.projected();
     for (index, field) in fields.iter().enumerate() {
         let kind = match field.action {
             Action::Bool => 12,
@@ -729,7 +777,9 @@ fn flat(schema: &Schema, obj: &Object) -> String {
         };
         let keep = !schema.projected() || projection::retain(field);
         if keep { kept.push(index as u8); }
-        if optional {
+        if full {
+            writeln!(body, "        reader.slot::<{kind}, {index}, {}>()?;", field.key.len()).unwrap();
+        } else if optional {
             writeln!(body, "        reader.field::<{kind}, {}, {keep}, {}>()?;", field.key.len(), field.optional()).unwrap();
         } else {
             writeln!(body, "        reader.field::<{kind}, {}, {keep}>()?;", field.key.len()).unwrap();
@@ -739,7 +789,11 @@ fn flat(schema: &Schema, obj: &Object) -> String {
     let order = if single { "None".into() }
         else if optional { format!("Some({})", kept.len()) }
         else { format!("Some(&{kept:?})") };
-    format!(".{method}({order}, |reader| {{\n{body}        Some(())\n    }})")
+    let finish = if full {
+        let bytes = obj.direct.as_ref().unwrap().key_bytes;
+        format!("reader.finish_slots::<{bytes}>()")
+    } else { "Some(())".into() };
+    format!(".{method}({order}, |reader| {{\n{body}        {finish}\n    }})")
 }
 
 #[cfg(not(target_os = "espidf"))]
@@ -1260,8 +1314,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ordered_and_checked_json_share_live_text_without_reusing_the_row() {
+    fn required_row() -> (&'static [u8], &'static FixedJsonSchema) {
         use FixedJsonNode as N;
         use FixedJsonSchema as S;
         static WIRE: &[u8] = &[
@@ -1276,11 +1329,50 @@ mod tests {
             ], direct: Some((2,2,2,false)), layout: None },
         ];
         static PLAN: S = S::new(WIRE, 0, WIRE.len(), 2, NODES).flat(Some(&[0,1]), |reader| {
-            reader.field::<13, 1, true>()?;
-            reader.field::<1, 1, true>()?;
-            Some(())
+            reader.slot::<13, 0, 1>()?;
+            reader.slot::<1, 1, 1>()?;
+            reader.finish_slots::<2>()
         });
-        for schema in [PLAN.instantiate(), Schema::parse(WIRE).unwrap()] {
+        (WIRE, &PLAN)
+    }
+
+    #[test]
+    fn required_slots_validate_before_publication() {
+        let (wire, plan) = required_row();
+        let code = FixedJsonSchema::registration(wire, 0).unwrap();
+        assert!(code.contains("reader.slot::<13, 0, 1>()?;"));
+        assert!(code.contains("reader.slot::<1, 1, 1>()?;"));
+        assert!(code.contains("reader.finish_slots::<2>()"));
+        let fast = plan.instantiate();
+        let root = fast.nodes.last().unwrap();
+        let checked = Schema::parse(wire).unwrap();
+        let parse = |schema: &Schema, text: &str| {
+            let mut registry = Registry::default();
+            schema.decode(text, &mut registry, &mut Default::default(), &mut 0)
+                .map(|value| (registry.operation(128, &[&value], 0).unwrap(), registry.storage_bytes()))
+                .map_err(|e| (e.code, e.path, e.offset))
+        };
+        for text in [r#"{"a":"abc","b":255}"#, r#" { "a": "x\u20ac" , "b" : 12 } "#,
+            r#"{"a":"hello","b": 7 }"#] {
+            assert!(plan.decode_ordered(text, root, &mut Registry::default(), 0).unwrap().is_ok());
+            assert_eq!(parse(&fast, text), parse(&checked, text));
+        }
+        let mut registry = Registry::default();
+        for text in [r#"{"a":"abc","c":1}"#, r#"{"a":"x","b":256}"#, r#"{"a":"x","b":"#,
+            r#"{"a":"x","a":"y","b":1}"#, r#"{"a":"x","b":2}x"#, r#"{"b":2,"a":"x"}"#] {
+            assert!(plan.decode_ordered(text, root, &mut registry, 0).is_none(), "{text}");
+            assert_eq!(registry.storage_bytes(), 0);
+            assert_eq!(parse(&fast, text), parse(&checked, text));
+        }
+        assert!(plan.decode_ordered(r#"{"a":"abc","b":1}"#, root, &mut registry,
+            crate::MAX_STRING_STORAGE_BYTES).unwrap().is_err());
+        assert_eq!(registry.storage_bytes(), 0);
+    }
+
+    #[test]
+    fn ordered_and_checked_json_share_live_text_without_reusing_the_row() {
+        let (wire, plan) = required_row();
+        for schema in [plan.instantiate(), Schema::parse(wire).unwrap()] {
             let mut registry = Registry::default();
             let mut buffers = crate::buffers::Registry::default();
             let label = "device-name-".repeat(16);
@@ -1296,7 +1388,7 @@ mod tests {
             let a = schema.decode(&first, &mut registry, &mut buffers, &mut 0).unwrap();
             let charge = registry.storage_bytes();
             let b = if schema.fixed.is_some() {
-                PLAN.decode_ordered(&second, schema.nodes.last().unwrap(), &mut registry, 0).unwrap().unwrap()
+                plan.decode_ordered(&second, schema.nodes.last().unwrap(), &mut registry, 0).unwrap().unwrap()
             } else {
                 schema.decode(&second, &mut registry, &mut buffers, &mut 0).unwrap()
             };

@@ -167,3 +167,44 @@ test('counted PackedArray reads retain exact widths, subview offsets and alias e
 			assert.doesNotMatch(body, /\bcall\b/);
 	});
 });
+
+test('checked byte reads reuse a view across conditional arithmetic and retain late traps', { timeout: 300000 }, async t => {
+	await compareTyped(t, `
+		function distance(src: Buffer, start: int, count: int, stride: int, center: f32): f32 {
+			let sum: f32 = 0;
+			for (let i = 0; i < count; i += stride) {
+				const delta = src.readInt16LE(start + i * 2) - center;
+				sum += delta < 0 ? -delta : delta;
+			}
+			return sum;
+		}
+		function jumped(src: Buffer, count: int) {
+			let offset = 1;
+			let sum = 0;
+			for (let i = 0; i < count; i++) {
+				const sample = src.readInt16LE(offset);
+				sum += sample;
+				offset = sample < 0 ? 5 : 10;
+			}
+			return sum;
+		}
+		function skipped(src: Buffer, count: int) {
+			let sum = 0;
+			for (let i = 0; i < count; i++) {
+				if (i === 0) continue;
+				sum += src.readInt8(i * 4 - 3);
+			}
+			return sum;
+		}
+		const src = Buffer.from([0, 253, 255, 0, 0, 7, 0, 0, 0, 2, 0]);
+		console.log(distance(src, 1, 5, 2, 2), distance(src, -1, 0, 2, 2), skipped(src, 4), jumped(src, 2));
+		// The branch selects offsets 1, 5, then 10. Only one byte remains at 10.
+		console.log(jumped(src, 3));
+	`, ['10 0 6 4'], ir => {
+		// A branch before the read can skip acquisition, so skipped stays checked.
+		assert.equal((ir.match(/call ptr @uvm_aot_byte_window\(/g) ?? []).length, 2);
+		assert.match(ir, /%byte_inside_\d+ = icmp ult i32 %byte_index_\d+, %byte_limit_\d+/);
+		assert.match(ir, /%offset_bound_\d+ = sub i32 %offset_bytes_\d+, 1/);
+		assert.equal((ir.match(/%offset_bits_\d+ = load i16, ptr %offset_addr_\d+, align 1/g) ?? []).length, 2);
+	}, 'numeric buffer offset is out of bounds');
+});

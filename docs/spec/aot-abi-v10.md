@@ -106,6 +106,29 @@ field write before a call, trap, poll or other observable operation.
 The emitter skips the already performed transfer. This optimization
 uses ordinary reference counts and is independent of D7.
 
+### Adjacent scalar stores
+
+`uvm_aot_try_emplace_run(ctx, dst, layout, array, index, stride)` accepts
+five 32-bit arguments after the context. The stride is the complete
+aligned payload size in bytes. Compiler and runtime share
+`SCALAR_RUN_LENGTH` (eight). A null result resumes the current single
+store with no change to any destination. Success installs eight fresh
+identities with ordinary alias counts in eight occupied scalar slots.
+Generated code initializes the adjacent bodies before any call, trap,
+or observable boundary. The pointer expires after initialization.
+
+The compiler proves a single-entry, ascending signed 32-bit loop, a
+stable target and bound, and private constructor inputs that are literals
+or the index. It excludes catches, side effects, extra releases, and
+interior checks. At the first construction, R instructions remain in
+the iteration. For loop width W the last skipped poll would observe the
+current count plus R + 6W. The group may run only if that poll would
+also proceed without a checkpoint. The emitter charges 1 + 7W and
+resumes at the ordinary final increment. The runtime checks the stride,
+quota, pressure, and each destination before the first replacement.
+Short tails, partial arrays, and unstable owners retain individual stores.
+The package format and the budgeted executor are unchanged.
+
 ## Build and verification
 
 [The layout definition](../../runtime/src/kernel/layout.rs) computes byte offsets

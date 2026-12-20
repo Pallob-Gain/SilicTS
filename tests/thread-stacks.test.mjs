@@ -138,6 +138,11 @@ define i32 @uvm_aot_fn_1(ptr %ctx) {
 		[...frames, ['uvm_aot_try_emplace_scalar', 96], machine('try_emplace_scalar', 192)]);
 	assert.equal(placed.callPaths.try_emplace_scalar, 96 + 192 + 160 + 144 + 48 + 64 + 144);
 	assert.equal(placed.runtimeReserveBytes, 24576 + 1024); // Rounded up to the next 256-byte boundary.
+	const grouped = measure(llvm.replace('%second =', '%run = call ptr @uvm_aot_try_emplace_run(ptr %ctx, i32 5, i32 0, i32 1, i32 0, i32 16)\n %second ='),
+		[...frames, ['uvm_aot_try_emplace_run', 96], machine('try_emplace_run', 192),
+			['_ZN11uvm_runtime6values8Registry15try_emplace_run17hdeadbeefE', 64],
+			['_ZN11uvm_runtime5typed4heap4Heap15try_emplace_run17hdeadbeefE', 160]]);
+	assert.equal(grouped.callPaths.try_emplace_run, 96 + 192 + 64 + 160 + 64 + 144);
 	const unused = 'declare ptr @uvm_aot_alloc_scalar(ptr, i32, i32)\n' + llvm.replaceAll('alloc_scalar(', 'alloc_scalar_extra(');
 	assert.deepEqual(measure(unused, frames).callPaths, {});
 });

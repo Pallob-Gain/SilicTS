@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use uvm_runtime::aot::{FixedLayout, TRAP};
 
+mod runs;
+
 struct Store {
     offset: u16,
     register: usize,
@@ -24,6 +26,7 @@ pub(super) struct Constructors {
     retired: BTreeMap<usize, usize>,
     // SEQ_SET PC -> target array register.
     emplaced: BTreeMap<usize, usize>,
+    runs: BTreeMap<usize, runs::Run>,
 }
 
 impl Constructors {
@@ -239,6 +242,9 @@ impl Constructors {
         let direct = self.emplaced.get(&(pc + 1));
         if let Some(array) = direct {
             let (index, _) = self.indexed_stores[&(pc + 1)];
+            if let Some(run) = self.runs.get(&pc) {
+                run.emit(out, pc, fields, dst, layout, *array, index);
+            }
             writeln!(out, "  %at_{pc} = load i32, ptr %r{index}
   %direct_{pc} = call ptr @uvm_aot_try_emplace_scalar(ptr %ctx, i32 {dst}, i32 {layout}, i32 {array}, i32 %at_{pc})
   %placed_{pc} = icmp ne ptr %direct_{pc}, null

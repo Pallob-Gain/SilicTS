@@ -896,17 +896,54 @@ pub(super) struct Reaction {
     pub ready_order: u64,
     pub action: ReactionAction,
 }
-// All pending promises on one runtime share this allocation. The count
-// is an upper bound. Clearing a dead promise can leave a stale positive.
+// All pending promises on one owner share this clock. Enqueuing or
+// settling a job invalidates the idle proof at the source, even when a
+// completion only holds the clock and has no reference to the scheduler.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Checkpoint {
+    #[default]
+    Unknown,
+    Idle,
+    // Idle and a sweep released nothing, or all owners are provably live.
+    Stable,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct QueueClock {
-    order: std::cell::Cell<u64>,
+    // Owner-only cells. No callbacks or suspension between word accesses.
+    low: std::cell::Cell<u32>,
+    high: std::cell::Cell<u32>,
+    // An upper bound. Clearing a dead promise can leave a stale positive.
     adopting: std::cell::Cell<u32>,
+    checkpoint: std::cell::Cell<Checkpoint>,
 }
 
 impl QueueClock {
-    fn get(&self) -> u64 { self.order.get() }
-    fn set(&self, value: u64) { self.order.set(value); }
+    fn get(&self) -> u64 { (u64::from(self.high.get()) << 32) | u64::from(self.low.get()) }
+
+    fn set(&self, value: u64) {
+        self.checkpoint.set(Checkpoint::Unknown);
+        self.high.set((value >> 32) as u32);
+        self.low.set(value as u32);
+    }
+
+    // Only a private settlement followed by an immediately consumed
+    // registration may preserve the proof. Neither tick publishes work.
+    // Leave carries and the saturation sentinel to the full-width path.
+    #[inline(always)]
+    fn try_repeat_pair(&self) -> bool {
+        debug_assert_eq!(self.checkpoint.get(), Checkpoint::Stable);
+        let low = self.low.get();
+        if low >= u32::MAX - 2 { return false; }
+        self.low.set(low + 2);
+        true
+    }
+
+    fn remember_idle(&self, proof: Checkpoint) {
+        self.checkpoint.set(if matches!(self.get(), 0 | u64::MAX) {
+            Checkpoint::Unknown
+        } else { proof });
+    }
 }
 
 // A private child uses its parent's completion only as an owner token.
@@ -957,12 +994,6 @@ pub(super) struct Scheduler {
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
     next_timer: u64,
     clock: Rc<QueueClock>,
-    // The last checkpoint consumed in place with no other runnable job.
-    // A settlement, adoption step or enqueued waiter advances the clock.
-    idle_through: u64,
-    // A sweep released nothing, or every registered owner is provably live.
-    // A stable checkpoint always has a nonzero, unsaturated queue order.
-    discard_stable: bool,
     pub depth: usize,
     /// Monotonic milliseconds passed to the current frame's callbacks.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
@@ -982,7 +1013,7 @@ impl Scheduler {
     // Recycle one fulfilled allocation during registration only. A sole
     // registry owner and no weak observers make the old identity invisible.
     fn reclaim_promises(&mut self, reuse: bool) -> Option<Rc<RefCell<Promise>>> {
-        self.discard_stable = false;
+        self.forget_discard_proof();
         let mut spare = None;
         self.promises.retain(|p| {
             if Rc::strong_count(p) != 1 {
@@ -1152,7 +1183,7 @@ impl Scheduler {
         { return false; }
         // The sole registry entry has a live strong owner, so the usual
         // registration sweep would release nothing. Keep the GC charge.
-        self.discard_stable = false;
+        self.forget_discard_proof();
         self.allocations = self.allocations.saturating_add(1);
         self.private_call = Some(PrivateCall { owner: parent.clone(), phase: PrivatePhase::Calling });
         true
@@ -1202,8 +1233,8 @@ impl Scheduler {
         // The callee can have enqueued work even when it never suspended.
         if self.has_ready_microtask() { return None; }
         self.private_call = None;
-        self.idle_through = self.next_order(); // register_wait on a fulfilled Promise
-        self.discard_stable = false;
+        self.next_order(); // register_wait on a fulfilled Promise
+        self.clock.remember_idle(Checkpoint::Idle);
         Some(Self::private_value(kind, bits))
     }
 
@@ -1234,7 +1265,7 @@ impl Scheduler {
             state: PromiseState::Pending { clock: Some(self.clock.clone()), handled }, order: 0,
         }));
         self.promises.insert(1, promise.clone());
-        self.discard_stable = false;
+        self.forget_discard_proof();
         promise
     }
 
@@ -1274,7 +1305,7 @@ impl Scheduler {
         if !Rc::ptr_eq(&link.owner, &task.completion) { return None; }
         let PrivatePhase::Ready(kind, bits) = link.phase else { return None };
         self.private_call = None;
-        self.discard_stable = false;
+        self.forget_discard_proof();
         Some(Self::private_value(kind, bits))
     }
 
@@ -1352,8 +1383,7 @@ impl Scheduler {
     // An await registered now would follow every already runnable Promise job.
     // Timers and new host completions cannot interrupt this microtask checkpoint.
     fn idle_checkpoint(&self) -> bool {
-        let now = self.clock.get();
-        now != 0 && now != u64::MAX && now == self.idle_through
+        self.clock.checkpoint.get() != Checkpoint::Unknown
     }
 
     fn has_reactions(&self) -> bool {
@@ -1420,8 +1450,7 @@ impl Scheduler {
         } else {
             self.private_wait::<true>()?;
         }
-        self.idle_through = self.clock.get();
-        self.discard_stable = false;
+        self.clock.remember_idle(Checkpoint::Idle);
         #[cfg(feature = "profiling")]
         self.await_profile.finish(Phase::Consume, start);
         Ok(true)
@@ -1443,8 +1472,8 @@ impl Scheduler {
         // One registered Promise and no tasks leave room for the logical
         // wrapper. Keep both ticks, allocation pressure and saturation.
         debug_assert!(self.promise_slot_guaranteed());
-        self.idle_through = self.commit_private_wait();
-        self.discard_stable = self.idle_through != u64::MAX;
+        self.commit_private_wait();
+        self.clock.remember_idle(Checkpoint::Stable);
         #[cfg(feature = "profiling")]
         self.await_profile.finish(Phase::Consume, start);
         true
@@ -1467,23 +1496,16 @@ impl Scheduler {
                     Rc::ptr_eq(&link.owner, child) && matches!(link.phase, PrivatePhase::Waiting)) => {}
             _ => return,
         }
-        let now = self.clock.get();
-        if now == 0 || now == u64::MAX || !matches!(&child.borrow().state,
+        if matches!(&child.borrow().state,
             PromiseState::Pending { clock: Some(clock), .. } if Rc::ptr_eq(clock, &self.clock))
         {
-            return;
+            self.clock.remember_idle(Checkpoint::Stable);
         }
-        self.idle_through = now;
-        self.discard_stable = true;
     }
 
-    // Check the sentinel orders when establishing the proof, once. The
-    // clock equality is still necessary on every job, since settling an
-    // existing waiter advances it without invalidating the sweep.
     #[inline(always)]
     pub(super) fn stable_checkpoint(&self) -> bool {
-        debug_assert!(!self.discard_stable || !matches!(self.idle_through, 0 | u64::MAX));
-        self.discard_stable && self.idle_through == self.clock.get()
+        self.clock.checkpoint.get() == Checkpoint::Stable
     }
 
     /// Do not scan or prune on a speculative repeat. Counting all tasks
@@ -1503,12 +1525,9 @@ impl Scheduler {
         // every ready wait. Keep the high words unchanged unless either
         // count carries or the next order could equal the idle sentinel.
         // The ordinary path handles both, including independent saturation.
-        let order = self.idle_through as u32;
         let allocated = self.allocations as u32;
-        if cfg!(any(target_pointer_width = "32", test)) && order < u32::MAX - 2 && allocated != u32::MAX {
+        if cfg!(any(target_pointer_width = "32", test)) && allocated != u32::MAX && self.clock.try_repeat_pair() {
             const HIGH: u64 = !(u32::MAX as u64);
-            self.idle_through = (self.idle_through & HIGH) | u64::from(order + 2);
-            self.clock.set(self.idle_through);
             self.allocations = (self.allocations & HIGH) | u64::from(allocated + 1);
         } else {
             self.advance_repeat_wide();
@@ -1521,8 +1540,8 @@ impl Scheduler {
     #[cfg_attr(target_pointer_width = "32", inline(never))]
     #[cfg_attr(target_pointer_width = "64", inline)]
     fn advance_repeat_wide(&mut self) {
-        self.idle_through = self.commit_private_wait();
-        self.discard_stable = self.idle_through != u64::MAX;
+        self.commit_private_wait();
+        self.clock.remember_idle(Checkpoint::Stable);
     }
 
     // Only the same verified pure continuation can repeat this operation.
@@ -1549,12 +1568,17 @@ impl Scheduler {
     pub(super) fn consume_scalar_transition(&mut self) -> Result<bool> {
         let before = self.promises.len();
         let consumed = self.consume_ready_await(None)?;
-        self.discard_stable = consumed && self.promises.len() == before && self.idle_through != u64::MAX;
+        // consume_ready_await only certified Idle for a non-sentinel order.
+        if consumed && self.promises.len() == before && self.idle_checkpoint() {
+            self.clock.checkpoint.set(Checkpoint::Stable);
+        }
         Ok(consumed)
     }
 
     pub fn forget_discard_proof(&mut self) {
-        self.discard_stable = false;
+        if self.stable_checkpoint() {
+            self.clock.checkpoint.set(Checkpoint::Idle);
+        }
     }
 
     // A bare operand needs no externally visible Promise or separate payload.
@@ -3803,12 +3827,38 @@ mod tests {
         s.next_order();
         assert!(!s.repeat_ready());
         s.clock.set(u64::MAX - 1);
-        s.idle_through = u64::MAX - 1;
+        s.clock.remember_idle(Checkpoint::Stable);
         s.allocations = u64::MAX;
         assert!(s.repeat_ready());
         s.consume_stable_repeat();
         assert_eq!((s.allocations, s.clock.get()), (u64::MAX, u64::MAX));
         assert!(!s.repeat_ready());
+    }
+
+    #[test]
+    fn external_settlement_revokes_stable_repeats_before_the_next_probe() {
+        let mut s = Scheduler::default();
+        let waiting = s.promise().unwrap();
+        let completion = s.promise().unwrap();
+        s.reaction(waiting.clone(), ReactionAction::Finally {
+            callback: Value::Undefined, completion,
+        }).unwrap();
+        assert!(s.consume_scalar_transition().unwrap());
+        assert!(s.repeat_ready());
+        s.consume_stable_repeat();
+        s.forget_discard_proof();
+        assert!(s.idle_checkpoint() && !s.stable_checkpoint());
+        assert!(s.consume_scalar_transition().unwrap());
+        assert!(s.repeat_ready());
+
+        // Settling via the Promise only touches the shared clock. Its
+        // reaction must run before another in-place continuation.
+        settle(&waiting, Value::Null, false);
+        let before = (s.allocations, s.clock.get());
+        assert!(!s.idle_checkpoint() && !s.stable_checkpoint());
+        assert!(s.has_ready_microtask());
+        assert!(!s.consume_repeated_discard().unwrap());
+        assert_eq!((s.allocations, s.clock.get()), before);
     }
 
     #[test]
@@ -3828,7 +3878,7 @@ mod tests {
                 let mut expected_allocated = allocated.saturating_add(1);
                 for _ in 0..4 {
                     assert_eq!(s.clock.get(), expected_order);
-                    assert_eq!(s.idle_through, expected_order);
+                    assert_eq!(s.idle_checkpoint(), expected_order != u64::MAX);
                     assert_eq!(s.allocations, expected_allocated);
                     assert_eq!(s.repeat_ready(), expected_order != u64::MAX);
                     if !s.repeat_ready() { break; }
@@ -3849,12 +3899,12 @@ mod tests {
         drop(later);
         assert!(s.consume_repeated_discard().unwrap());
         assert_eq!(s.promises.len(), 1);
-        assert!(!s.discard_stable);
+        assert!(!s.stable_checkpoint());
         assert!(s.consume_repeated_discard().unwrap());
         assert!(s.promises.is_empty());
         let live = s.promise().unwrap();
         assert!(s.consume_repeated_discard().unwrap());
-        assert!(s.discard_stable);
+        assert!(s.stable_checkpoint());
         let before = (s.allocations, s.clock.get());
         assert!(s.consume_repeated_discard().unwrap());
         assert_eq!((s.allocations, s.clock.get()), (before.0 + 1, before.1 + 2));
