@@ -196,13 +196,16 @@ test('a hot scalar projection evaluates the argument once and catches bad siblin
 			} catch (e) { console.log("bad", i, sum); }
 		}
 	`, ['5', 'bad 2 5', '14', 'bad 4 14'], ir => {
-		// The increment precedes the parse. Logging uses string ADD after TEXT.
+		// The native sum precedes the log. Its numeric suffix now joins
+		// the string directly, so the log no longer needs a TEXT call.
 		const parse = ir.indexOf('call i32 @uvm_aot_json_parse_typed_scalar(');
-		const text = ir.indexOf('call i32 @uvm_aot_text(', parse);
-		assert.ok(parse >= 0 && text > parse);
-		const update = ir.slice(parse, text);
+		const log = ir.indexOf('call i32 @uvm_aot_log(', parse);
+		assert.ok(parse >= 0 && log > parse);
+		const update = ir.slice(parse, log);
 		assert.match(update, / = fadd double /);
-		assert.doesNotMatch(update, /call i32 @uvm_aot_(?:add|try_get_number)\(/);
+		assert.doesNotMatch(update, /call i32 @uvm_aot_(?:text|try_get_number)\(/);
+		assert.equal(update.match(/call i32 @uvm_aot_add\(/g)?.length, 1);
+		assert.ok(update.indexOf(' = fadd double ') < update.indexOf('call i32 @uvm_aot_add('));
 	});
 });
 test('typed projections pass exact words and boolean conditions directly to their consumers', async t => {

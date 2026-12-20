@@ -34,7 +34,9 @@ test('checked JSON domain fields lower through ordinary record access', () => {
 	const directory = mkdtempSync(resolve('out', 'narrowed-record-'));
 	const binary = join(directory, 'app.uvm');
 	writeFileSync(binary, compileSource(source, { fileName: join(directory, 'main.ts') }));
-	const result = spawnSync(resolve('target/debug', process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime'), [binary],
+	const runtime = process.env.UVM_RUNTIME ?? resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'debug',
+		process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
+	const result = spawnSync(runtime, [binary],
 		{ input: 'quit\n', encoding: 'latin1', windowsHide: true, timeout: 10000 });
 	assert.equal(result.error, undefined);
 	assert.equal(result.status, 0, result.stderr);
