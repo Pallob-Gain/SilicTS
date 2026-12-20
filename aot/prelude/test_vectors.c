@@ -269,9 +269,14 @@ static void additions(void) {
 	assert(ADD(z, n, x, 5) == -1 && charge == 8);
 	assert(ADD(z, n, x, 1) == 0 && charge == 12);
 	check_join(&z, "0abc", 4);
-	value = 1.25;
+	value = 1.5;
 	memcpy((uint8_t *)&n + 8, &value, 8);
-	assert(ADD(z, n, x, 5) == -1 && charge == 12);
+	assert(ADD(z, n, x, 5) == 0 && charge == 14);
+	check_join(&z, "1.5abc", 6);
+	value = 1.1;
+	memcpy((uint8_t *)&n + 8, &value, 8);
+	assert(ADD(z, n, x, 5) == -1 && charge == 14);
+	check_join(&z, "1.5abc", 6);
 	value = -9007199254740991.0;
 	memcpy((uint8_t *)&n + 8, &value, 8);
 	assert(ADD(z, x, n, 6) == 0 && charge == 28);
@@ -314,6 +319,50 @@ static void additions(void) {
 	check_join(&lazy, "gammaabc", 8);
 	drop(&lazy.payload);
 	drop(&shared.payload);
+	// Binary32 has its own tag and payload offset, even on the 64-bit host.
+	// Exact short fractions stay native. Longer and non-finite spellings
+	// must leave both the old owner and its quota intact for fallback.
+	const float values[] = {-0.0f, 1.25f, -0.015625f, 999999.5f, 16777215.0f};
+	const char *labels[] = {"abc0", "abc1.25", "abc-0.015625", "abc999999.5", "abc16777215"};
+	uint8_t f[16] = {6, 9};
+	z = (test_slot){0};
+	charge = 3;
+	for (uint32_t i = 0; i < sizeof(values) / sizeof(*values); ++i) {
+		memcpy(f + 4, &values[i], 4);
+		assert(!ADD(z, x, f, 74) && charge == 3 + strlen(labels[i]));
+		check_join(&z, labels[i], (uint32_t)strlen(labels[i]));
+	}
+	uintptr_t saved = z.payload.word;
+	const uint32_t declines[] = {0x3dcccccd, 1u, 0x7f800000, 0xff800000, 0x7fc00000, 0x4b800000};
+	for (uint32_t i = 0; i < sizeof(declines) / sizeof(*declines); ++i) {
+		memcpy(f + 4, &declines[i], 4);
+		assert(ADD(z, f, x, 73) == -1 && charge == 14 && z.payload.word == saved);
+		check_join(&z, "abc16777215", 11);
+	}
+	drop(&z.payload);
+
+	// Small appends grow geometrically, and an in-place quota failure
+	// leaves the last successfully appended text available to the caller.
+	z = (test_slot){3, x.payload};
+	charge = 3;
+	unsigned before = allocations;
+	for (unsigned i = 0; i < 23; ++i) {
+		if (!(z.payload.word & 1u)) {
+			uvm_str *old = (uvm_str *)z.payload.word;
+			if (uvm_str_capacity(old->header.flags) < sizeof(uvm_str) + old->len + 3u) {
+				expected_free = old;
+				expected_flags = old->header.flags;
+			}
+		}
+		assert(!ADD(z, z, x, 0) && !expected_free);
+	}
+	assert(allocations - before <= 2 && charge == 72);
+	saved = z.payload.word;
+	reject_growth = 1;
+	assert(ADD(z, z, x, 0) == 2 && charge == 72 && z.payload.word == saved);
+	reject_growth = 0;
+	check_join(&z, "abcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabcabc", 72);
+	drop(&z.payload);
 #undef ADD
 }
 

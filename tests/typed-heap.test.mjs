@@ -31,6 +31,22 @@ function inspect({ binary, sourceMap }) {
 		id: name => functions.get(name).id, all: [...functions.values()].flatMap(fn => fn.code) };
 }
 const compile = (source, packageVersion = 40) => inspect(compileSourceArtifact(source, { fileName: 'heap.ts', packageVersion }));
+test('promoted field snapshots survive writes and conditional merges before arithmetic', async t => {
+	const result = compile(`
+		class Pair { x:int; y:int; constructor(x:int,y:int){this.x=x;this.y=y;} }
+		function run(n:int, change:boolean):int {
+			const p = new Pair(n, n+1);
+			const before = p.x;
+			const first = p.x + (p.x = 9) + p.x;
+			if (change) p.x = p.y + 3;
+			return before + first + p.x;
+		}
+		console.log(run(4,true),run(4,false));
+	`);
+	assert.ok(!result.body('run').some(i => i.op === OP.STRUCT_NEW));
+	await checkOutput(t, result.binary, ['34 35']);
+});
+
 const machine = (op, kind) => i => i.op === OP.PRIMITIVE && (i.c & 0xffff) === (op << 8 | kind);
 const fields = code => code.filter(i => i.op === OP.FIELD_GET || i.op === OP.FIELD_SET);
 
@@ -54,6 +70,9 @@ test('UVM40 benchmark uses closed class and mixed literal fields through local a
 	]);
 	const allocation = body('classAllocation');
 	assert.ok(!allocation.some(i => i.op === OP.STRUCT_NEW));
+	const hot = allocation.slice(allocation.findIndex(i => i.op === OP.POLL), allocation.findIndex(i => i.op === OP.JUMP));
+	assert.ok(hot.some(machine(MACHINE_OP.ADD, 6)));
+	assert.ok(!hot.some(i => i.op === OP.UNBOX), 'direct primitive operands need no checked copies');
 	assert.deepEqual(fields(allocation).map(i => i.op), [OP.FIELD_GET]);
 	assert.ok(fields(allocation)[0].pc < allocation.findIndex(i => i.op === OP.POLL));
 	for (const [name, expected] of [

@@ -141,11 +141,11 @@ export function checkMachineOperands(code, reps, id) {
 				valid = reg(b) && reg(c) && (reps[b] === REP.DYN || reps[c] === REP.DYN ||
 					(!native(reps[b]) && !native(reps[c]))); break;
 			case OP.ADD: case OP.SUB: case OP.MUL: case OP.DIV: case OP.MOD:
-				// ADD with a proved String formats its integer peer directly.
+				// ADD with a proved String formats its numeric peer directly.
 				// Never allow a dynamic peer to select native-width arithmetic.
 				valid = reg(b) && reg(c) && ((!native(reps[b]) && !native(reps[c])) ||
-					op === OP.ADD && ((reps[b] === REP.STRING && reps[c] >= REP.U8 && reps[c] <= REP.I64) ||
-					(reps[c] === REP.STRING && reps[b] >= REP.U8 && reps[b] <= REP.I64))); break;
+					op === OP.ADD && ((reps[b] === REP.STRING && native(reps[c])) ||
+					(reps[c] === REP.STRING && native(reps[b])))); break;
 			case OP.NEG: valid = reg(b) && !native(reps[b]); break;
 			case OP.UNBOX: valid = reg(b) && c > REP.DYN && c < REP.F64; break;
 			case OP.TAG_TEST: valid = reg(b) && c > 0 && c < (1 << REP.F64); break;

@@ -172,7 +172,7 @@ function bodies(file, counts) {
 				const text = binary[offset + 1], source = rep(binary.readUInt16LE(offset + 2));
 				const left = binary.readUInt16LE(offset + 10), right = binary.readUInt32LE(offset + 12);
 				if (((left === text) !== (right === text)) && rep(left === text ? right : left) === REP.STRING &&
-					(source === REP.STRING || (source >= REP.U8 && source <= REP.I64))) joins.add(pc);
+					(source === REP.STRING || source === REP.NUMBER || (source >= REP.U8 && source <= REP.F32))) joins.add(pc);
 			}
 			if (op === OP.PRIMITIVE) primitive.push(c & 0xffff);
 			if (op === OP.CALL && (c & CALL_DISCARD)) discarded++;

@@ -64,9 +64,9 @@ function dependentResult([opcode, , b, c], reps) {
 	if (left === UNSEEN || right === UNSEEN) return UNSEEN;
 	// ADD may concatenate and generic arithmetic also accepts BigInt.
 	if (left === REP.NUMBER && right === REP.NUMBER) return REP.NUMBER;
-	const integer = rep => rep >= REP.U8 && rep <= REP.I64;
-	if (opcode === OP.ADD && ((left === REP.STRING && (right === REP.STRING || integer(right))) ||
-		(right === REP.STRING && integer(left)))) return REP.STRING;
+	const numeric = rep => rep === REP.NUMBER || rep >= REP.U8 && rep <= REP.F32;
+	if (opcode === OP.ADD && ((left === REP.STRING && (right === REP.STRING || numeric(right))) ||
+		(right === REP.STRING && numeric(left)))) return REP.STRING;
 	return REP.DYN;
 }
 

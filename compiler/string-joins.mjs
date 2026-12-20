@@ -1,4 +1,5 @@
 // SilicTS string joins before register allocation. Project license not selected.
+import { removeCopies } from './scalar-copies.mjs';
 import { OP, REP, writes } from './opcodes.mjs';
 
 // Only remove single-use temporaries in one uninterrupted basic block.
@@ -29,7 +30,8 @@ export function fuseStringJoins(compiler, fn, reps, info, boundary, reads) {
 		// proved string on the other side, so arithmetic can never be selected.
 		const [prev, text, source] = code[pc - 1];
 		if (prev === OP.TEXT && !split.has(pc) && temporary(text) &&
-			(reps[source] === REP.STRING || reps[source] >= REP.U8 && reps[source] <= REP.I64)) {
+			(reps[source] === REP.STRING || reps[source] === REP.NUMBER ||
+				reps[source] >= REP.U8 && reps[source] <= REP.F32)) {
 			const side = join[2] === text ? 2 : 3;
 			if (join[side] === text && reps[join[5 - side]] === REP.STRING) {
 				join[side] = source;
@@ -65,20 +67,5 @@ export function fuseStringJoins(compiler, fn, reps, info, boundary, reads) {
 			if (target === join[1] || ![OP.MOVE, OP.CONST, OP.TEXT, OP.PRIMITIVE].includes(op)) break;
 		}
 	}
-	if (!remove.size) return false;
-	const positions = new Uint32Array(code.length + 1);
-	for (let pc = 0; pc < code.length; ++pc) positions[pc + 1] = positions[pc] + !remove.has(pc);
-	fn.instructions = code.filter((_, pc) => !remove.has(pc));
-	for (const ins of fn.instructions) if (ins[0] === OP.JUMP || ins[0] === OP.JUMP_FALSE) ins[3] = positions[ins[3]];
-	for (const h of handlers) {
-		h.start = positions[h.start]; h.end = positions[h.end]; h.catchPC = positions[h.catchPC];
-	}
-	if (boundary.code === code) {
-		boundary.code = fn.instructions;
-		boundary.boxes = boundary.boxes.filter(pc => !remove.has(pc)).map(pc => positions[pc]);
-	}
-	if (fn.implicitReturns) fn.implicitReturns = fn.implicitReturns.map(pc => positions[pc]);
-	if (fn.scalarReads) fn.scalarReads = fn.scalarReads.filter(r => !remove.has(r.pc)).map(r => ({ ...r, pc: positions[r.pc] }));
-	compiler.sourceMap?.remapPCs(fn.id, positions);
-	return true;
+	return removeCopies(compiler, fn, boundary, handlers, remove);
 }

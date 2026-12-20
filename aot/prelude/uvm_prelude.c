@@ -121,27 +121,6 @@ UVM_INLINE uint32_t uvm_str_eq_lit(const uvm_sref *a, const uvm_str *literal) {
 #define UVM_STRING_LIMIT 65536u
 #define FNV_SEED 2166136261u
 
-static inline int decimal_view(uvm_sview *v, uint8_t *buf, const uint8_t *slot, int prefix) {
-	// Decode exact integral binary64 without any software floating-point
-	// operations on Xtensa. Preserve the general formatter beyond 2^53-1.
-	uint64_t bits;
-	__builtin_memcpy(&bits, slot + 8, sizeof(bits));
-	uint64_t n = 0;
-	if ((bits << 1) != 0) {
-		uint32_t e = (uint32_t)(bits >> 52) & 2047u;
-		if (e < 1023u || e > 1075u) return 0;
-		uint32_t shift = 1075u - e;
-		uint64_t sig = (bits & ((1ull << 52) - 1u)) | (1ull << 52);
-		n = sig >> shift;
-		if ((n << shift) != sig) return 0;
-	}
-	int64_t value = bits >> 63 ? -(int64_t)n : (int64_t)n;
-	uint32_t len = uvm_fmt_i64(buf, value);
-	// A numeric suffix hashes directly into the left operand in join_views.
-	*v = (uvm_sview){buf, len, len, prefix ? uvm_fnv1a(FNV_SEED, buf, len) : 0, 0};
-	return 1;
-}
-
 static inline const uvm_sref *payload(const uint8_t *slot) {
 	return (const uvm_sref *)(slot + sizeof(uintptr_t));
 }
@@ -204,6 +183,20 @@ static __attribute__((noinline)) int32_t join_views(void *ctx, uintptr_t *charge
 	uvm_sref *target = (uvm_sref *)(dst + sizeof(uintptr_t));
 	int live = dst[0] == 3;
 	uvm_str *old = live && !(target->word & 1u) ? (uvm_str *)target->word : (uvm_str *)0;
+	// For an in-place append into unique storage the old prefix is
+	// already in place. An aliased suffix would require a second owner.
+	// Resolve quota failures before publishing bytes or metadata.
+	if (append && old && old->header.rc == 1 &&
+		uvm_str_capacity(old->header.flags) >= sizeof(uvm_str) + len) {
+		int64_t room = uvm_aot_strings_grow(ctx, *charge + b->len);
+		if (room < 0) return (int32_t)-room;
+		if (!(old->header.flags & UVM_HASH_PENDING))
+			old->hash = uvm_fnv1a(old->hash, b->bytes, b->len);
+		__builtin_memcpy(old->bytes + old->len, b->bytes, b->len);
+		old->len = len;
+		old->units += b->units;
+		return 0;
+	}
 	uint32_t previous = !live ? 0 : old ? old->len : ((target->word >> 1) & 7u);
 	if (live && previous == len) {
 		const uint8_t *bytes = old ? old->bytes : (const uint8_t *)target + 1;
@@ -233,17 +226,21 @@ static __attribute__((noinline)) int32_t join_views(void *ctx, uintptr_t *charge
 	} else {
 		uint32_t capacity = old ? uvm_str_capacity(old->header.flags) : 0;
 		uint32_t wanted = (uint32_t)sizeof(uvm_str) + len;
-		int reuse = old && (append || independent) && old->header.rc == 1 && capacity >= wanted;
+		int reuse = old && independent && old->header.rc == 1 && capacity >= wanted;
 		uvm_str *record = old;
 		if (!reuse) {
-			uint32_t grow = capacity + capacity / 2u;
+			// A builder crossing the inline limit gets a small initial
+			// reserve. Grow small blocks geometrically, keep the previous
+			// 1.5x policy for larger blocks. Allocation retries exact size.
+			uint32_t grow = capacity < 48u ? 48u :
+				capacity < 128u ? capacity * 2u : capacity + capacity / 2u;
 			record = uvm_kernel_alloc_str(ctx, len, append && grow > wanted ? grow - wanted : 0);
 			if (!record) {
 				*charge = before;
 				return UVM_ADD_DECLINE;
 			}
 		}
-		if (!reuse || !append) __builtin_memcpy(record->bytes, a->bytes, a->len);
+		__builtin_memcpy(record->bytes, a->bytes, a->len);
 		__builtin_memcpy(record->bytes + a->len, b->bytes, b->len);
 		record->len = len;
 		record->units = units;
@@ -278,6 +275,59 @@ static __attribute__((noinline)) uint32_t decimal64(uint8_t *buf,
 	return len;
 }
 
+static inline void digits(uint8_t *out, uint32_t value, uint32_t width);
+
+// A finite dyadic with denominator <= 64 has at most six fractional
+// places. Remove powers of two, then multiply by 5^places. Limit the
+// complete decimal to 7 (f32) or 15 (f64) digits: one last-place step
+// exceeds half an ulp, so no shorter decimal can round to this value.
+// Other fractions use the ordinary shortest-roundtrip formatter.
+static __attribute__((noinline)) uint32_t fraction_digits(uint8_t *buf,
+	uint32_t whole, uint32_t negative, uint32_t fraction64, int narrow) {
+	static const uint16_t pow5[] = {1, 5, 25, 125, 625, 3125, 15625};
+	static const uint32_t limit[] = {10000000, 1000000, 100000, 10000, 1000, 100, 10};
+	uint32_t zeros = __builtin_ctz(fraction64); // nonzero, less than 64
+	uint32_t places = 6u - zeros;
+	if (narrow && whole >= limit[places]) return 0;
+	uint32_t len = decimal32(buf, whole, negative);
+	buf[len++] = '.';
+	digits(buf + len, (fraction64 >> zeros) * pow5[places], places);
+	return len + places;
+}
+
+// Work directly on binary32 bits. Never promote to double on the MCU.
+// Do not format wider integers here: above 2^24 the shortest decimal
+// can differ from the mathematical integer.
+static __attribute__((noinline)) uint32_t binary32_digits(uint8_t *buf, const uint8_t *slot) {
+	uint32_t bits;
+	__builtin_memcpy(&bits, slot + 4, sizeof(bits));
+	if (!(bits << 1)) { buf[0] = '0'; return 1; }
+	uint32_t e = (bits >> 23) & 255u;
+	if (e < 121u || e > 150u) return 0;
+	uint32_t shift = 150u - e;
+	uint32_t sig = (bits & 0x7fffffu) | 0x800000u;
+	uint32_t n = sig >> shift;
+	if ((n << shift) == sig) return decimal32(buf, n, bits >> 31);
+	if (shift > 6u && (sig & ((1u << (shift - 6u)) - 1u))) return 0;
+	uint32_t scaled = shift > 6u ? sig >> (shift - 6u) : sig << (6u - shift);
+	return fraction_digits(buf, n, bits >> 31, scaled & 63u, 1);
+}
+
+static __attribute__((noinline)) uint32_t binary64_digits(uint8_t *buf, const uint8_t *slot) {
+	uint64_t bits;
+	__builtin_memcpy(&bits, slot + 8, sizeof(bits));
+	if (!(bits << 1)) { buf[0] = '0'; return 1; }
+	uint32_t e = (uint32_t)(bits >> 52) & 2047u;
+	if (e < 1017u || e > 1075u) return 0;
+	uint32_t shift = 1075u - e;
+	uint64_t sig = (bits & ((1ull << 52) - 1u)) | (1ull << 52);
+	uint64_t n = sig >> shift;
+	if ((n << shift) == sig) return decimal64(buf, n, bits >> 63);
+	if (n >= 1000000000u || (shift > 6u && (sig & ((1ull << (shift - 6u)) - 1u)))) return 0;
+	uint32_t scaled = shift > 6u ? (uint32_t)(sig >> (shift - 6u)) : (uint32_t)sig << (6u - shift);
+	return fraction_digits(buf, (uint32_t)n, bits >> 63, scaled & 63u, 0);
+}
+
 // kind is a verifier-derived compile-time constant. Narrow slots are
 // masked before formatting. Use unsigned negation even for MIN values.
 static inline uint32_t integer_digits(uint8_t *buf, const uint8_t *src, uint32_t kind) {
@@ -301,8 +351,8 @@ static inline uint32_t integer_digits(uint8_t *buf, const uint8_t *src, uint32_t
 // The digits live only until this join. No intermediate Value, heap string
 // or register charge is needed. Hash a numeric prefix exactly once.
 static inline int numeric_view(uvm_sview *v, uint8_t *buf, const uint8_t *slot, uint32_t kind, int prefix) {
-	if (!kind) return decimal_view(v, buf, slot, prefix);
-	uint32_t len = integer_digits(buf, slot, kind);
+	uint32_t len = !kind ? binary64_digits(buf, slot) : kind == 9u ? binary32_digits(buf, slot) :
+		integer_digits(buf, slot, kind);
 	if (!len) return 0;
 	*v = (uvm_sview){buf, len, len, prefix ? uvm_fnv1a(FNV_SEED, buf, len) : 0, 0};
 	return 1;
