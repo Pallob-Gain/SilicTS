@@ -88,7 +88,7 @@ test('immediate async arithmetic keeps the await boundary and escaping promises 
 	assert.equal(count('guarded', OP.ASYNC_CALL), 1);
 });
 
-test('private multi-statement async leaves reuse one direct body and retain caller awaits', () => {
+test('private multi-statement async leaves inline immediate results and retain caller awaits', () => {
 	const fn = compile(`
 		async function scale(n:i32):Promise<i32> {
 			const term = n + 1;
@@ -108,9 +108,11 @@ test('private multi-statement async leaves reuse one direct body and retain call
 		console.log(await compute());
 	`);
 	const body = fn('compute').code;
-	assert.equal(body.filter(i => i.op === OP.CALL).length, 2);
-	assert.equal(body.filter(i => i.op === OP.ASYNC_CALL).length, 2);
-	assert.equal(body.filter(i => i.op === OP.AWAIT).length, 4);
+	// Only shared(4) produces a promise observed separately. Three
+	// direct calculations still suspend at their original await sites.
+	const transfers = body.map(i => i.op).filter(op => [OP.CALL, OP.ASYNC_CALL, OP.AWAIT].includes(op));
+	assert.deepEqual(transfers, [OP.ASYNC_CALL, OP.AWAIT, OP.AWAIT, OP.AWAIT, OP.AWAIT]);
+	assert.equal(body.filter(i => i.op === OP.PRIMITIVE && i.selector === M.MUL).length, 3);
 });
 
 test('local machine arrows keep a narrow result and static string choices use int lengths', () => {

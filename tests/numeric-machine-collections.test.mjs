@@ -40,6 +40,11 @@ test('UVM40 keeps Map/Set literals, keys and private cursor projections native',
 			const item = m.entries().next();
 			console.log(item.done, item.value);
 		}
+		function escaped() {
+			const m = new Map<u8,i32>();
+			m.set(1,2);
+			return m.entries().next();
+		}
 		function stable() {
 			const m = new Map<u8,u64>();
 			const alias = m;
@@ -60,6 +65,7 @@ test('UVM40 keeps Map/Set literals, keys and private cursor projections native',
 			return sum;
 		}
 		visible();
+		console.log(escaped());
 		console.log(scan(), copies(), stable(), changing());
 	`, options);
 	const step = 'const m=new Map<i32,u64>([[1,3]]);const it=m.entries();const item=it.next();';
@@ -81,7 +87,10 @@ test('UVM40 keeps Map/Set literals, keys and private cursor projections native',
 		C.ITERATOR, C.CURSOR_KEY, C.CURSOR_DONE, C.CURSOR_VALUE, C.ITERATOR, C.CURSOR_NEXT, C.CURSOR_DONE,
 	]);
 	assert.ok(!instructions('scan').some(i => i.op === OP.CALL));
-	assert.ok(selectors('visible').includes(C.NEXT), 'observable iterator result must survive');
+	// Reading only .done and .value can use the private cursor. An
+	// escaping result still needs its own object and a stable entry.
+	assert.deepEqual(selectors('visible').slice(-3), [C.ITERATOR, C.CURSOR_NEXT, C.CURSOR_DONE]);
+	assert.ok(selectors('escaped').includes(C.NEXT), 'observable iterator result must survive');
 	assert.ok(instructions('copies').some(i => i.op === OP.CALL));
 	assert.ok(selectors('__construct_set').includes(C.CURSOR_NEXT));
 	// A read-once fast path branches past the lookup but stays inside the loop.
