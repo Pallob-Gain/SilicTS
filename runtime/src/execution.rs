@@ -3198,6 +3198,18 @@ impl Machine<'_> {
         let mut pc = self.resume;
         #[cfg(all(not(target_os = "espidf"), feature = "ownership-audit"))]
         let mut pending: Option<(usize, usize, usize, usize, usize)> = None;
+        // Use the same arithmetic window when finding and following a copy.
+        // This observer remains independent of either compiler proof.
+        #[cfg(all(not(target_os = "espidf"), feature = "ownership-audit"))]
+        let preserves_loan = |op: &Instruction, temp: usize, owner: usize| {
+            op.opcode == 60 && op.b != temp && op.b != owner && match (op.c >> 8) & 255 {
+                1..=3 | 7..=9 => op.c >> 16 != temp && op.c >> 16 != owner,
+                // A unary instruction has no second input. Slot zero can
+                // itself be the retained owner.
+                6 | 15 => op.c >> 16 == 0,
+                _ => false,
+            }
+        };
         loop {
             if self.tick(self.function_id, pc) != OK {
                 return TRAP;
@@ -3219,13 +3231,7 @@ impl Machine<'_> {
                         assert_eq!(self.shadow_owner(temp), Some((key, present)), "D7 missing copy");
                         return Some((start, temp, owner, key, present));
                     }
-                    // A unary instruction has no register in the top word.
-                    // Slot zero can itself be the retained owner.
-                    let arithmetic = opcode == 60 && b != temp && b != owner && match (c >> 8) & 255 {
-                        1..=3 | 7..=9 => c >> 16 != temp && c >> 16 != owner,
-                        6 | 15 => c >> 16 == 0,
-                        _ => false,
-                    };
+                    let arithmetic = preserves_loan(&self.functions[self.function_id].code[pc], temp, owner);
                     if a != temp && (opcode == 0 || opcode == 3 && b != temp && b != owner || arithmetic) {
                         return None;
                     }
@@ -3268,7 +3274,7 @@ impl Machine<'_> {
                     let before = if opcode == 3 && c == 0 && a != b && self.registers[a].is_none()
                         && self.functions[self.function_id].code[pc + 1..].iter().take(9)
                             .take_while(|op| matches!(op.opcode, 0 | 3 | 73)
-                                || op.opcode == 60 && matches!((op.c >> 8) & 255, 1..=3 | 7..=9))
+                                || preserves_loan(op, a, b))
                             .any(|op| op.opcode == 73 && op.b == a && op.a != b && (1..=12).contains(&((op.c >> 16) & 255)))
                     {
                         self.shadow_owner(b)
