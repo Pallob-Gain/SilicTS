@@ -191,13 +191,14 @@ test('generic arithmetic rejects concrete native inputs after the four-round cal
 			assert.throws(() => derive([[OP.CONST, 1, 0, 0], [op, 2, b, c]], [scalar(7)]), bad);
 	}
 	assert.equal(derive([[OP.CONST, 1, 0, 0], [OP.EQ, 2, 0, 1]], [scalar(7)])[2], REP.BOOL);
-	for (const kind of [1,2,3,4,5,6,7,8]) {
+	// A proven text operand also allows a native f32 suffix or prefix.
+	for (const kind of [1,2,3,4,5,6,7,8,9]) {
 		const values = [scalar(kind), 'prefix'];
 		for (const [b, c] of [[1, 2], [2, 1]]) {
 			const code = [[OP.CONST, 1, 0, 0], [OP.CONST, 2, 1, 0]];
 			assert.equal(derive([...code, [OP.ADD, 3, b, c]], values)[3], REP.STRING);
 			assert.throws(() => derive([...code, [OP.SUB, 3, b, c]], values), bad);
-			assert.throws(() => derive([...code, [OP.ADD, 3, b, c]], [scalar(9), 'prefix']), bad);
+			assert.throws(() => derive([...code, [OP.ADD, 3, b, c]], [scalar(kind), true]), bad);
 		}
 	}
 	const consumer = [OP.ADD, 1, 0, 0];

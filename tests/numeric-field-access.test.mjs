@@ -7,6 +7,7 @@ import path from 'node:path';
 import test, { after } from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { OP, REP } from '../compiler/opcodes.mjs';
+import { MACHINE_OP } from '../compiler/numeric-bytecode.mjs';
 import { previewSdk } from '../tools/numeric-codemod.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { instructionOffset } from './package-sections.mjs';
@@ -30,7 +31,7 @@ function compile(source, logs) {
 		return Array.from({ length: binary.readUInt32LE(first - 4) }, (_, pc) => {
 			const pos = first + 8 * pc;
 			const op = binary[pos], operand = binary.readUInt32LE(pos + 4);
-			const kind = op === OP.UNBOX ? operand : operand >>> 16;
+			const kind = op === OP.UNBOX ? operand : op === OP.PRIMITIVE ? operand & 0xffff : operand >>> 16;
 			return { name, op, kind, callee: op === OP.CALL ? functions.get(binary.readUInt16LE(pos + 2)) : undefined };
 		});
 	});
@@ -151,7 +152,9 @@ test('closed pair aliases keep native slots while escaped receivers retain ordin
 	`, ['3 8 8']);
 	assert.deepEqual(fields(OP.FIELD_GET, /^startup$/), [6, 6, 6, 6, 6]);
 	assert.deepEqual(fields(OP.FIELD_SET, /^startup$/), [6]);
-	assert.deepEqual(fields(OP.UNBOX, /^sum$/), [REP.I32, REP.I32]);
+	// Both inputs already have the exact representation at the call.
+	assert.deepEqual(fields(OP.UNBOX, /^sum$/), []);
+	assert.deepEqual(fields(OP.PRIMITIVE, /^sum$/), [(MACHINE_OP.ADD << 8) | 6]);
 	assert.deepEqual(fields(OP.FIELD_GET, /^Box_/), []);
 	assert.deepEqual(fields(OP.FIELD_SET, /^Box_/), []);
 	const calls = fields.calls('startup');
