@@ -10,6 +10,27 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
+### Most recent comparison on dev_pending (2026-12-20 UTC)
+
+The [latest native changes](roadmap.md#class-ownership-set-and-json-follow-up-2026-12-20-utc)
+are measured in [session 74](native-integration-results.md#record-construction-and-numeric-joins).
+Production sources run through `4e56e0f5f`. Display was restored on COM46.
+See the [test results](changes.md#integrated-test-results-for-session-74)
+for the four fixture corrections and the explicit UI rerun.
+Keep the standard IDF heap and keep D7 off. The isolated trial passed its
+host and board safety checks. The performance report was negative and
+issued no production receipt.
+
+- The 64-key Set regression below was resolved. Check small Set creation
+  and first-use Map, Set and 1024 B raw JSON costs separately.
+- Local and retained classes improved. Measure reservation, publication
+  and final release separately before changing ownership again.
+- PCM level took 2.528 µs longer per call with the same linked opcode
+  sequences in the two application functions. Inspect called helpers
+  and cache behavior before claiming a cause.
+- Remaining goals include both class limits, five JSON limits and
+  four async limits. The earlier Music latency note still applies.
+
 ### Integrated native checks on dev_pending (2026-12-20 UTC)
 
 Production changes run through `04c2d003d`, with fixture updates in

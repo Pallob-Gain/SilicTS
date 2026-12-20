@@ -72,7 +72,7 @@ symbols. The usual allocation and byte quotas still apply.
 
 Run `uvm-aot out/app.uvm --describe-lifetimes` on the build host. Each
 function's `borrowCandidates` lists temporary copies by instruction index
-(`pc`), the single scalar read (`read`), and the source and destination
+(`pc`), the last eligible scalar read (`read`), and the source and destination
 registers (`owner` and `copy`). The verifier has proved the owner stays live
 and the temporary dies at the read. Calls, polls, branches, mutation and
 suspension interrupt the proof. These entries are diagnostic only. They
@@ -104,6 +104,25 @@ quota accounting, reset and reference-count destruction still apply.
 Thread snapshots, native libraries and unverified descriptions keep the
 normal path. The firmware verifier derives this selection again from the
 checked package.
+
+## Cost of retained records and collections
+
+Each grouped numeric record has its own identity and logical charge.
+The record itself accounts for the first owner. Only additional aliases
+need a per-record counter. The final release retires that identity even
+when other records on the same page are still live. The backing page
+remains reference counted. Page reuse clears the old alias counters.
+
+A Set that starts at zero and receives consecutive `i32` or `u32` keys
+can hold the first 64 entries implicitly. Two 32-bit masks record deletions.
+A new insertion after a deletion, a gap or a change of representation
+moves the entries back to ordered storage. Existing iterators still see
+the correct insertion order. The normal collection quota applies.
+
+Repeated plain JSON strings longer than six bytes can share immutable
+storage with an equal field in a preceding live row. Every row is still
+validated, charged separately and independently mutable. No slice into
+the original JSON input is retained.
 
 ## What stays alive
 

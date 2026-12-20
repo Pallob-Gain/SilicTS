@@ -43,6 +43,24 @@ The 2026-12-16 N1 precision decision applies to real Math functions and powers. 
 
 A source change or passing unit test alone does not close a board performance target. Keep the previously measured baseline separate from the current candidate.
 
+### Class, ownership, Set and JSON follow-up (2026-12-20 UTC)
+
+Use the [matched results](native-integration-results.md#record-construction-and-numeric-joins)
+for the comparison of `1daefe992` and `4e56e0f5f`. These supersede the
+performance conclusions immediately below for the five affected paths.
+
+| Stage | Changes and remaining limits |
+| --- | --- |
+| NG6 | Fold redundant scalar copies before register reuse. Construct into existing array slots when the new identity is the next unconditional store. Both class timings improved and remain above target. |
+| NG10 | Count additional aliases separately from the initial owner. Allow verified unary operations between borrowed reads in the isolated trial. The host audit and isolated board checks passed. Production elision remains disabled because the combined gate failed. |
+| NG7 | A zero-based consecutive Set can store 64 keys without a backing vector. The 64-key regression is resolved. Eight-key insertion slowed and the first operation needs further investigation. |
+| NG5 | Numeric joins now accept proven floating-point operands with source-width formatting. Both fixed limits pass. Changing-input controls have separate timings. |
+| NG9 | Reuse validated immutable strings across adjacent JSON rows. All six measured raw and typed cases improved, though all five configured cycle limits still missed. |
+
+Review the PCM difference before attributing it to code placement. Preserve
+the paired timings, first-use diagnostics and strict approval criteria.
+Do not grant D7 production access on a passing isolated control alone.
+
 ### Integrated records, ownership, strings and JSON (2026-12-20)
 
 The [ES3C28P results](native-integration-results.md#native-layouts-and-ownership)

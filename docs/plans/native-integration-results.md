@@ -2,6 +2,78 @@
 
 # Native integration on the ES3C28P
 
+## Record construction and numeric joins
+
+The ES3C28P on COM46 ran `1daefe992` and `4e56e0f5f` at 240 MHz with
+the standard IDF heap. Session `ng10-paired-74` used 17 pinned firmware
+images. The [analyzer](../../tools/board-kit-analysis.mjs) averages the
+medians of rounds 2 through 26 from each pair of runs in control,
+candidate, candidate, control order. Calibration ratios were 1.00025
+against the earlier control and 0.99975 on repeat. Both sessions
+confirmed Display after restoration.
+
+| Suite | Candidate / control geometric mean | Control round (ms) | Candidate round (ms) | Limits met |
+| --- | ---: | ---: | ---: | ---: |
+| Main | 0.9992 | 1819.704 | 1816.525 | 4/4 |
+| Extended | 0.9536 | 63.255 | 60.804 | 2/10 |
+| Async | 0.9962 | — | — | 0/3 |
+
+Lower is faster. Main adapts the work per round. Use the varying
+extended inputs for JSON. Main can fold the constant input.
+
+| Operation | Control (µs) | Candidate (µs) | Time change |
+| --- | ---: | ---: | ---: |
+| Local class read | 0.086 | 0.074 | −14.0% |
+| Retained class store | 4.123 | 3.594 | −12.8% |
+| Set insertion, 8 keys | 10.1875 | 10.875 | +6.7% |
+| Set insertion, 64 keys | 2.867 | 2.336 | −18.5% |
+| Set insertion, 256 keys | 1.557 | 1.563 | +0.4% |
+| Raw JSON, 32 B | 19.430 | 17.172 | −11.6% |
+| Typed JSON, 32 B | 16.336 | 15.500 | −5.1% |
+| Raw JSON, 128 B | 30.1485 | 28.6015 | −5.1% |
+| Typed JSON, 128 B | 27.047 | 26.750 | −1.1% |
+| Raw JSON, 1024 B | 43.6095 | 42.336 | −2.9% |
+| Typed JSON, 1024 B | 40.6015 | 39.617 | −2.4% |
+| PCM level | 119.973 | 122.501 | +2.1% |
+
+The 64-key Set improvement exceeds the regression in the previous
+session. The extended candidate emits one direct emplacement site with
+its original fallback. The class operations still took 17.76 and 862.56
+cycles against goals of 10 and 150. All five JSON goals and the four
+async goals also missed.
+
+The only flagged steady regression was PCM level. Its central 80% moved
+from 119.962–119.986 to 122.488–122.512 µs. After removing debug IDs,
+the generated LLVM for `pcmLevel` and `level` was identical. Both linked
+functions moved by 0x500 bytes and retained their opcode sequences.
+This does not establish a cause. First-use flags were 8-key Map writes,
+8-key Set insertion and 1024 B raw JSON. The three flags are independent
+of the steady timings.
+
+All four standalone controls passed their checksums. The changing
+string builder took 11.917 µs per step. Integer and double formatting
+took 4.087 and 8.156 µs. These controls lack a paired baseline.
+Fixed string equality and concatenation passed at 39.36 and 22.32 cycles.
+
+| Image | Application change (B) | External asset change (B) | Minimum free internal RAM (B), both runs |
+| --- | ---: | ---: | ---: |
+| Main | +1440 | 0 | — |
+| Extended | +2144 | 0 | — |
+| Async | +208 | 0 | — |
+| Timers | −1280 | 0 | 286119 |
+| Widgets | +192 | 0 | 80531 |
+| Smart Hub | +912 | 0 | 48871 |
+
+The three profiled workloads also retained identical minimum free stack,
+sampled PSRAM minima and final free internal RAM.
+
+**D7 stays off in production.** The host verifier rejected the malformed
+unary operands. The independent observer, reference-count comparison
+and instrumented Rust and LLVM reads passed for five loans over eleven
+starts per executable. The isolated device probe passed all 27 rounds.
+The full performance gate failed and issued no approval. The paired
+applications use ordinary owning references.
+
 ## Native layouts and ownership
 
 The ES3C28P ran `382d6dae8` and `4b4d9490b` on COM46 with the same

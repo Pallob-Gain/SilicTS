@@ -13,6 +13,47 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Native field and string follow-up (2026-12-20 UTC)
+
+The [hardware report](native-integration-results.md#record-construction-and-numeric-joins)
+covers all three suites, three application memory profiles and the
+isolated ownership probe. Development stayed local on `dev_pending`.
+
+- `a15acf33b` stores consecutive Set keys up to 64 without a backing vector.
+- `55a33e7d4` reuses immutable field text after validation across adjacent
+  JSON rows without changing charges, source lifetime or object identity.
+- `a0811ce07` counts extra aliases and allows a verified array replacement
+  to publish a freshly allocated scalar body without a second transfer.
+- `f093acdde` folds straight-line field snapshots, refreshes the kernel
+  analysis, formats bounded binary fractions and fuses numeric joins.
+  Interpreter and fixed AOT instruction totals agreed for main (102459),
+  extended (242644 and 259) and async (26 and 6541).
+- `378aedab5`, `c69fa5778` and `4e56e0f5f` cover unary setup and the
+  independent observer. The first audit failed because the observer
+  did not trace unary operations during both discovery and execution.
+  With those host checks corrected, the mutation, shadow-count,
+  AddressSanitizer and isolated device checks passed. The performance
+  gate failed. No production authorization was issued.
+
+### Integrated test results for session 74
+
+The single `npm.cmd test` run passed strict type checking, the workspace
+build and 1,611 Rust tests. Four opt-in tests stayed ignored, comprising
+a loop diagnostic and three desktop audio checks. The JavaScript run
+reported 2,587 passes, four failures and one skip. The run exited with
+a failure status. Host builds used a separate Cargo target, release LTO
+off, 16 code generation units and required LLVM. The ESP32 speed profile
+was unchanged.
+
+`97cb1e7dc` checks the fused numeric log join and selects the matching
+interpreter for the narrowed-record fixture. `b4a999df7` checks direct
+integer addition and accepts an f32 next to proven text while preserving
+the rejection of non-text arithmetic. The 21 numeric tests passed with
+the machine runtime selected. A final focused run explicitly selected
+the four failed cases and the skipped click case. All five passed.
+These reruns complete JavaScript coverage for the 2,592 tests. There
+was no second full suite run.
+
 ## Native layouts, ownership, strings and JSON on dev_pending (2026-12-20)
 
 The [integrated measurements](native-integration-results.md#native-layouts-and-ownership) distinguish the version used on COM46 from any follow-up fixes. The SDK, UVM40, the target clock and the ESP-IDF allocator remain unchanged.

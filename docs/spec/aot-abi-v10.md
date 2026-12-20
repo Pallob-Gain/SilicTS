@@ -75,8 +75,36 @@ that the result and either input are the same owner.
 
 A frame charge increase must succeed before a write. A positive status traps
 at the original PC without retrying. A declined join leaves the old slot and
-charge unchanged. Integral binary64 inputs below 2^53 in magnitude format
-directly from their bits. Other inputs retain the general formatter.
+charge unchanged. A unique append that outgrows inline storage can reserve
+a small amount of extra capacity. On allocation failure it retries at the
+exact size. This never increases the logical string quota.
+
+Numeric joins preserve the source width. The [native formatter](../../aot/prelude/uvm_prelude.c)
+handles small integral binary32 and binary64 values directly. It can also
+print exact binary fractions with reduced denominator at most 64 when the
+complete decimal fits its conservative digit limit. It uses a stack buffer.
+All other cases keep the source-width shortest-roundtrip formatter.
+
+## Retained scalar construction
+
+In fixed firmware the emitter can pair an adjacent `STRUCT_NEW` and
+`SEQ_SET` when the result is consumed once and the index is a private
+signed integer. Any alternate entry, checkpoint, release or pending
+read check between the two prevents the pairing. Both original PCs and
+instruction charges remain visible.
+
+`uvm_aot_try_emplace_scalar(ctx, dst, layout, array, index)` takes a context
+pointer and four 32-bit words. A null result leaves the array untouched.
+The emitter then runs the original allocation and indexed store. This
+covers growth, invalid indices, a live destination, collection pressure
+and unstable external storage.
+
+On success, the slot owns a new identity. An alias of the old element
+still sees its previous contents. The returned pointer is valid only
+for immediate initialization of the new scalar payload. Complete every
+field write before a call, trap, poll or other observable operation.
+The emitter skips the already performed transfer. This optimization
+uses ordinary reference counts and is independent of D7.
 
 ## Build and verification
 
@@ -138,8 +166,9 @@ A fresh record can feed one or more checked scalar field reads within
 nine instructions of the copy. Intervening instructions must be reads of
 that same receiver or scalar setup in storage-free slots. Setup includes
 constants, copies and total binary arithmetic (opcode 60 selectors 1–3
-and integer selectors 7–9). Both proofs check the destination and both
-operands against the exact same physical numeric kind. A conversion,
+and integer selectors 7–9). Negation and integer complement (6 and 15)
+also qualify when the unused upper operand is zero. Both proofs require
+the destination and every operand to have the same exact physical kind. A conversion,
 division, unknown operand or reference invalidates the entire loan.
 The original copy becomes a charged no-op and each read uses the live
 owner directly. The audit checks every read at its own PC. Reconstruct each basic block from its incoming jump
