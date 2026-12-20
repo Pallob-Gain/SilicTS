@@ -617,6 +617,23 @@ that same list and order. Catch entries have their own live inputs. An
 invalid PC traps before reading any resumed values. The saved frame and
 the entry ABI are unchanged.
 
+Fixed, unbudgeted code can restore up to eight native values directly
+from one verified continuation. This requires an exact representation,
+a reaching definition on every path and a live saved slot. The entry
+checkpoint and resume-PC check precede the arena load. The await result,
+exception handlers, generator entries and native arguments exclude this
+shortcut. A field write cannot consume the only physical copy of a
+local needed after suspension. A cached read whose result must cross
+the boundary keeps the checked writeback path.
+
+For a sole ready owner, the post-job check may establish the first
+repeat allowance. This only covers verified scalar paths and never
+precharges a job. A child that still owes its caller a return enqueues
+its continuation. With one independently held Promise and no tasks,
+the registry has nothing to reclaim, but registering the child must
+still invalidate the idle checkpoint. Both registration ticks and the
+allocation count saturate independently.
+
 A scalar-only edge may carry the remaining allocation allowance to another
 verified scalar-only site in the same frame. The allowance covers only
 the virtual allocations between collection checks. Control, due deadlines,

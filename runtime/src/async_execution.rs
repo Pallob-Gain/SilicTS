@@ -1235,7 +1235,10 @@ impl Machine<'_> {
         let lone = self.completion.as_ref().is_some_and(|p| scheduler.consume_lone_await(p));
         let compact = mode == aot::AWAIT_READY_DISCARD && packed == aot::AWAIT_READY_WINDOW
             && self.invocation.register_strings == 0;
-        if !lone || !(compact || mode == aot::AWAIT_READY_SCALAR_FRAME) {
+        // A verified keep-roots site has no release at all. It is
+        // common immediately after a different site in a timer owner.
+        let keep = mode == aot::AWAIT_READY_KEEP_ROOTS && self.invocation.register_strings == 0;
+        if !lone || !(compact || keep || mode == aot::AWAIT_READY_SCALAR_FRAME) {
             return self.resume_shared_or_masked_discard(pc, destination, packed, mode, lone);
         }
         if compact {
@@ -1256,7 +1259,7 @@ impl Machine<'_> {
         #[cfg(feature = "profiling")]
         scheduler.await_profile.record(AwaitOutcome::NewSite);
         self.resume = pc + 1;
-        self.advance_await::<true>(pc)
+        self.advance_await(pc, true)
     }
 
     // The inline repeat probe already handles a quiet backedge. If it
@@ -1423,13 +1426,15 @@ impl Machine<'_> {
         self.continue_await(pc)
     }
 
-    #[inline(never)]
+    #[inline(always)]
     fn continue_await(&mut self, pc: usize) -> Result<bool> {
-        self.advance_await::<false>(pc)
+        self.advance_await(pc, false)
     }
 
-    #[inline(always)]
-    fn advance_await<const LONE: bool>(&mut self, pc: usize) -> Result<bool> {
+    // Share the actual job boundary across all admissions. In particular
+    // a second site should not fetch a different copy of the checkpoint.
+    #[inline(never)]
+    fn advance_await(&mut self, pc: usize, _lone: bool) -> Result<bool> {
         self.turn_jobs -= 1;
         #[cfg(feature = "profiling")]
         self.native.profiler.leave();
@@ -1447,16 +1452,17 @@ impl Machine<'_> {
         // the entry bound only after the mandatory platform and control
         // checks. On pressure, refresh normally without charging a new job.
         #[cfg(not(any(feature = "threading", feature = "profiling")))]
-        if self.native.gc_quiet_after(0) && self.await_storage_fits() {
-            // Seed the pure backedge only after release and the entry
-            // checkpoint. No job is precharged. A new site, a real
-            // suspension or a failed repeat still takes its normal path.
-            if LONE && cfg!(any(test, all(target_os = "espidf", feature = "fixed-no-native-async")))
+        if self.await_storage_fits() {
+            // A positive allowance also proves this job is within the GC
+            // window. Check after all releases. Zero can mean the *next*
+            // allocation is due, so retain the ordinary boundary test.
+            if _lone && cfg!(any(test, all(target_os = "espidf", feature = "fixed-no-native-async")))
                 && self.base_depth == 0 && self.native.asynchronous.stable_checkpoint()
             {
                 self.scalar_await_window = self.native.gc_scalar_await_window(0).min(self.turn_jobs);
+                if self.scalar_await_window != 0 { return Ok(true); }
             }
-            return Ok(true);
+            if self.native.gc_quiet_after(0) { return Ok(true); }
         }
         self.check_resumed_owner()
     }

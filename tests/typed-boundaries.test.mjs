@@ -532,6 +532,45 @@ test('signatures, polls, and fatal UNBOX are enforced by checked and native exec
 		assert.equal(reply.failure.pc, 1);
 	}
 	assert.equal(native.metrics.instructions, reference.metrics.instructions);
+	// Legal register reuse can make the direct input of a field store or
+	// the result of a cached read live at a later, real suspension.
+	for (const writing of [true, false]) {
+		const program = compile(`
+			interface Counter { n: i32 }
+			async function roll() {
+				const c: Counter = { n: 0 };
+				let x: i32 = 0, i: i32 = 0;
+				do { ${writing ? 'x = i + 1; c.n = x;' : 'c.n = i + 1; x = c.n;'} i++; } while (i < 5);
+				await 0;
+				return x + 1;
+			}
+			const result = roll();
+			console.log('queued');
+			console.log(await result);
+		`);
+		const loop = program.body('roll');
+		if (writing) {
+			const store = loop.find(op => op.op === OP.FIELD_SET);
+			const copy = loop[store.pc - 1];
+			assert.equal(copy.op, OP.MOVE);
+			assert.equal(copy.a, store.a);
+			program.binary[store.offset + 1] = copy.b;
+		} else {
+			const load = loop.find(op => op.op === OP.FIELD_GET);
+			const read = loop[loop.find(op => op.op === OP.AWAIT).pc + 1];
+			assert.equal(read.op, OP.MOVE);
+			program.binary.writeUInt16LE(load.a, read.offset + 2);
+		}
+		await publish(program.binary);
+		await buildAot({ input, output, clang, fixedShape: true, emitIr }, { quiet: true, build: false });
+		if (writing) assert.match(await readFile(emitIr, 'utf8'), /call ptr @uvm_aot_scalar_field_slot/);
+		for (const run of [execute(runtime, [input]), execute(output, [])]) {
+			assert.equal(run.status, 0, run.stderr);
+			const replies = decodeOutput(run.stdout);
+			assert.ok(replies.every(reply => !reply.faulted));
+			assert.deepEqual(replies.flatMap(reply => reply.logs), ['queued', '6']);
+		}
+	}
 	// Valid bytecode with a deliberately wider predicate. A Bool now reaches
 	// the string-only UNBOX. The predicate no longer proves the conversion.
 	const test = body('label').find(i => i.op === OP.TAG_TEST);

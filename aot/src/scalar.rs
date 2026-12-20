@@ -4127,6 +4127,10 @@ pub(super) fn emit(
                 if let Operation::Value { opcode: 42, a, .. } = block.operation {
                     consumers[block.pc] = analysis.kinds[a].native()
                         && analysis.ready_awaits.get(block.pc) != Some(&uvm_runtime::aot::AWAIT_READY_DISCARD);
+                } else if let Operation::Value { opcode: 74, a, .. } = block.operation {
+                    // A cached field store after reentry can read its source
+                    // from the native local even if it has no other uses.
+                    consumers[block.pc] = analysis.kinds[a].native();
                 }
             }
             NativeUses::new(function, &consumers)
@@ -4180,7 +4184,9 @@ pub(super) fn emit(
             if write {
                 actual == expected || (actual == Kind::UInt32 && expected == Kind::Number)
             } else {
-                needs_copy(pc, reg) && actual == expected
+                // A leased field reload bypasses the frame and clears
+                // its dirty bit. A later resume needs a physical copy.
+                !restored(reg) && needs_copy(pc, reg) && actual == expected
             }
         })
     } else {
@@ -4782,7 +4788,10 @@ pub(super) fn emit(
             _ => None,
         };
         let direct_input = match function.blocks[pc].operation {
-            Operation::Value { opcode: 74, a, .. } if direct_store.is_some() => Some(a),
+            // A field store consumes the local, but a later suspension
+            // implicitly consumes the frame copy too. Keep the writeback
+            // when that slot can be reloaded. Literal restores need none.
+            Operation::Value { opcode: 74, a, .. } if direct_store.is_some() && !from_frame(a) => Some(a),
             Operation::Value { opcode: 82, .. } => constructors.indexed_store(pc).map(|(index, _)| index),
             _ => number_keys.get(&pc).copied(),
         };
@@ -4852,10 +4861,10 @@ pub(super) fn emit(
                     && !indexed_read.is_some_and(|read| read.argument(r))).collect();
             flush(out, &analysis.kinds, &dirty, pc);
         } else {
-            // A proven redundant owner copy can still be the last writeback
-            // before suspension. Keep its PC, charge and exact spill set. In
-            // linked async code use the same verified slots as a declined await.
-            let direct = analysis.suspends && staged.redundant(pc)
+            // A MOVE can be the last writeback before suspension, even
+            // when the move itself must still execute. Keep its PC, charge
+            // and exact spill set. Bound expansion for ordinary moves.
+            let direct = analysis.suspends && (staged.redundant(pc) || dirty_at[pc].len() == 1)
                 && matches!(function.blocks[pc].operation, Operation::Value { opcode: 3, .. })
                 && native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly)
                     .is_some_and(|layout| spills::write_frame(out, function, &analysis.kinds, &dirty_at[pc], pc, layout));
