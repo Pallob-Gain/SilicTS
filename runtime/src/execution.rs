@@ -3181,7 +3181,9 @@ impl Machine<'_> {
                         assert_eq!(self.shadow_owner(temp), Some((key, present)), "D7 missing copy");
                         return Some((start, temp, owner, key, present));
                     }
-                    if a != temp && (opcode == 0 || opcode == 3 && b != temp && b != owner) {
+                    let arithmetic = opcode == 60 && matches!((c >> 8) & 255, 1..=3 | 7..=9)
+                        && b != temp && b != owner && c >> 16 != temp && c >> 16 != owner;
+                    if a != temp && (opcode == 0 || opcode == 3 && b != temp && b != owner || arithmetic) {
                         return None;
                     }
                 }
@@ -3222,7 +3224,8 @@ impl Machine<'_> {
                     #[cfg(all(not(target_os = "espidf"), feature = "ownership-audit"))]
                     let before = if opcode == 3 && c == 0 && a != b && self.registers[a].is_none()
                         && self.functions[self.function_id].code[pc + 1..].iter().take(9)
-                            .take_while(|op| matches!(op.opcode, 0 | 3 | 73))
+                            .take_while(|op| matches!(op.opcode, 0 | 3 | 73)
+                                || op.opcode == 60 && matches!((op.c >> 8) & 255, 1..=3 | 7..=9))
                             .any(|op| op.opcode == 73 && op.b == a && op.a != b && (1..=12).contains(&((op.c >> 16) & 255)))
                     {
                         self.shadow_owner(b)

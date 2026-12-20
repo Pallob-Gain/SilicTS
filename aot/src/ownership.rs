@@ -128,6 +128,20 @@ fn verify(f: &Function, pc: usize, read: usize) -> Option<Loan> {
                 if b == temp && (1..=12).contains(&((c >> 16) & 255))
                     && a != owner && a < f.registers && (last || scalar(a)) => {}
             Operation::Value { opcode: 0, a, .. } if !last && scalar(a) => {}
+            Operation::Value { opcode: 60, a, b, c } if !last => {
+                // Only total binary operations with exact physical tags.
+                // No checked conversion, shift, division or reference operand.
+                let kind = c as u8;
+                match (c >> 8) & 255 {
+                    1..=3 if (1..=9).contains(&kind) => {}
+                    7..=9 if (1..=8).contains(&kind) => {}
+                    _ => return None,
+                }
+                if ![a, b, c >> 16].into_iter().all(|r|
+                    scalar(r) && f.verified_tags[r] == Some(kind + 5)) {
+                    return None;
+                }
+            }
             Operation::Value { opcode: 3, a, b, c: 0 } if !last && scalar(a) && scalar(b) => {}
             _ => return None,
         }
@@ -238,6 +252,24 @@ mod tests {
         f.blocks[6].operation = Operation::Return { register: 1 };
         assert_eq!(apply(0, &mut f, &[(1, 5)]), 1);
         assert_eq!(f.blocks[5].operation, value(73, 1, 0, 6 << 16));
+    }
+
+    #[test]
+    fn arithmetic_between_reads_must_be_total_and_exactly_typed() {
+        for selector in [1, 2, 3, 7, 8, 9] {
+            let mut f = span();
+            let word = (3 << 16) | (selector << 8) | 6;
+            f.blocks[4].operation = value(60, 3, 2, word);
+            assert_eq!(apply(0, &mut f, &[(1, 5)]), 1);
+            assert_eq!(f.blocks[4].operation, value(60, 3, 2, word));
+        }
+        for changed in [value(60, 3, 2, 0x30406), value(60, 3, 2, 0x30105),
+                        value(60, 3, 0, 0x30106), value(60, 3, 2, 0x10106),
+                        value(60, 1, 2, 0x30106), value(60, 3, 2, 0x40106)] {
+            let mut f = span();
+            f.blocks[4].operation = changed;
+            assert_eq!(apply(0, &mut f, &[(1, 5)]), 0);
+        }
     }
 
     #[test]

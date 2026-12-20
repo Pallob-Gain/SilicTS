@@ -359,6 +359,15 @@ impl<'a> Proof<'a> {
                 match use_op.opcode {
                     0 | 3 if !contains(&self.references, use_op.a)
                         && (use_op.opcode == 0 || !contains(&self.references, use_op.b)) => continue,
+                    // Typed, total scalar arithmetic cannot publish, transfer
+                    // or release a reference. Never infer this from the
+                    // operation alone: Dyn operands can throw on conversion.
+                    60 if matches!((use_op.c >> 8) & 255, 1..=3 | 7..=9)
+                        && (1..=9).contains(&(use_op.c & 255))
+                        && (use_op.c as u8 != 9 || (use_op.c >> 8) & 255 <= 3)
+                        && f.register_reps.as_ref().is_some_and(|reps|
+                            [use_op.a, use_op.b, use_op.c >> 16].into_iter().all(|r|
+                                reps.get(r) == Some(&Rep::Primitive(use_op.c as u8)))) => continue,
                     68 | 73 | 81 | 83 if use_op.b == op.a => {}
                     84 if use_op.c == 0 && use_op.b == op.a => {} // length only
                     54 if matches!(use_op.b, 3..=5 | 58..=80) && use_op.c & 0xffff == op.a => {}
@@ -1017,7 +1026,7 @@ mod tests {
     fn borrow_report_requires_one_read_sequence_and_a_live_owner_in_one_block() {
         fn candidates(code: Vec<crate::Instruction>) -> Vec<(usize, usize)> {
             let mut f = fixture(function(code, 4), 1);
-            f.register_reps = Some(Box::new([Rep::Dyn, Rep::Dyn, Rep::Bool, Rep::Bool]));
+            f.register_reps = Some(Box::new([Rep::Dyn, Rep::Dyn, Rep::Primitive(6), Rep::Primitive(6)]));
             let mut found = Vec::new();
             Proof::compute(&f).borrow_candidates(|pc, read| {
                 found.push((pc, read));
@@ -1037,6 +1046,13 @@ mod tests {
         let setup = || op(0, 3, 0, 0);
         assert_eq!(candidates(vec![copy(), setup(), field(), field(), finish()]), [(0, 3)]);
         assert_eq!(candidates(vec![copy(), field(), op(3, 3, 2, 0), field(), finish()]), [(0, 3)]);
+        let add = |b, c:usize| op(60, 2, b, (c << 16) | 0x106);
+        let read = || op(73, 2, 1, 6 << 16);
+        assert_eq!(candidates(vec![copy(), read(), add(2, 2), read(), finish()]), [(0, 3)]);
+        for bad in [add(0, 2), add(2, 1), op(60, 2, 2, (2 << 16) | 0x406),
+                    op(60, 2, 2, (2 << 16) | 0x105)] {
+            assert!(candidates(vec![copy(), read(), bad, read(), finish()]).is_empty());
+        }
         assert!(candidates(vec![copy(), field(), inspect(), finish()]).is_empty());
         assert!(candidates(vec![copy(), field(), op(65, 0, 0, 0), field(), finish()]).is_empty());
         assert!(candidates(vec![copy(), field(), op(3, 3, 1, 0), field(), finish()]).is_empty());

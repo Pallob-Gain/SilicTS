@@ -128,7 +128,11 @@ The AOT verifier checks the actual receiver definition, physical slot
 writes, incoming transfers, release masks and lifetime independently.
 A fresh record can feed one or more checked scalar field reads within
 nine instructions of the copy. Intervening instructions must be reads of
-that same receiver or scalar constants and copies in storage-free slots.
+that same receiver or scalar setup in storage-free slots. Setup includes
+constants, copies and total binary arithmetic (opcode 60 selectors 1–3
+and integer selectors 7–9). Both proofs check the destination and both
+operands against the exact same physical numeric kind. A conversion,
+division, unknown operand or reference invalidates the entire loan.
 The original copy becomes a charged no-op and each read uses the live
 owner directly. The audit checks every read at its own PC. Reconstruct each basic block from its incoming jump
 targets and terminators. A loan and every receiver alias back to the fresh
