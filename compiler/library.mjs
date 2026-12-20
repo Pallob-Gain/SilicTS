@@ -9,7 +9,7 @@ import { typedParse } from './json-projection.mjs';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 
-import { copyField } from './native-records.mjs';
+import { callFieldMethod, copyField } from './native-records.mjs';
 
 // Only categories with an exact set of wire tags can bypass string typeof.
 // All primitive widths also report 'number'. Bit zero groups the other kinds.
@@ -291,6 +291,7 @@ export class LibraryLanguage {
 			else fn.emit(OP.FIELD_GET, result, object, (kind << 16) | this.compiler.constant(key, node), node);
 			return result;
 		};
+		if (plan.sharedMethod) return callFieldMethod(fn, node, plan, args, read);
 		if (plan.result) {
 			const previous = fn.expressionValues, values = new Map(previous);
 			const loaded = new Map();

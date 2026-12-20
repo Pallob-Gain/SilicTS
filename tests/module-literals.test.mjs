@@ -77,6 +77,22 @@ test('native module arithmetic retains target width, f32 rounding and 64-bit equ
 	await check(t, compile(source, {}, 'hosyond-esp32s3-2.8cap').binary, ['true true true 1','false']);
 });
 
+test('constant string chains and immutable table projections need no cells or unused rows', async t => {
+	const { binary, body } = compile(`
+		import { label, column, index } from './labels';
+		const rows=[{ key:'dead-label-sentinel' },{ key:'active' }] as const;
+		const name=\`[\${label}]\`;
+		function row(){return rows[index][column];}
+		function title(){return name+'🎵';}
+		console.log(row(), title());
+		console.log('done');
+	`, { 'labels.ts': "export const label='ready'+'!', column='key', index:i8=1;" });
+	for (const name of ['row','title']) assert.deepEqual(body(name), [OP.CONST, OP.RETURN]);
+	assert.ok(!body('startup').some(op => [OP.CELL, OP.CLOSURE, OP.INVOKE, OP.VALUE_OP].includes(op)));
+	assert.ok(!binary.includes(Buffer.from('dead-label-sentinel')));
+	await check(t, binary, ['active [ready!]🎵']);
+});
+
 test('module folding preserves getter order, lexical shadowing and later captured bindings', async t => {
 	const { binary, body } = compile(`
 		const amount=u8(4);

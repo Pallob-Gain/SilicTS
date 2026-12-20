@@ -77,6 +77,8 @@ int64_t uvm_aot_strings_grow(void *ctx, uintptr_t next);
 uvm_str *uvm_kernel_alloc_str(void *ctx, uint32_t len, uint32_t spare);
 int32_t uvm_str_store(void *ctx, uintptr_t *charge, uint8_t *dst,
 	const uvm_sref *src, uint32_t len, uint32_t fresh);
+// mode: bits 0 and 1 select numeric left or right, bit 2 checks a
+// dynamic destination. Bits 3..6 select integer kind (0 for binary64).
 int32_t uvm_str_add(void *ctx, uintptr_t *charge, uint8_t *dst,
 	const uint8_t *left, const uint8_t *right, uint32_t mode);
 

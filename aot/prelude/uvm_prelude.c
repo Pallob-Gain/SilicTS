@@ -262,6 +262,52 @@ static __attribute__((noinline)) int32_t join_views(void *ctx, uintptr_t *charge
 	return 0;
 }
 
+// One formatter per used width group, shared across the image. Narrow
+// conversions never reference the wide divisions used by decimal64.
+static __attribute__((noinline)) uint32_t decimal32(uint8_t *buf,
+	uint32_t magnitude, uint32_t negative) {
+	if (negative) buf[0] = '-';
+	uint32_t len = negative + uvm_fmt_u32(buf + negative, magnitude);
+	return len;
+}
+
+static __attribute__((noinline)) uint32_t decimal64(uint8_t *buf,
+	uint64_t magnitude, uint32_t negative) {
+	if (negative) buf[0] = '-';
+	uint32_t len = negative + uvm_fmt_u64(buf + negative, magnitude);
+	return len;
+}
+
+// kind is a verifier-derived compile-time constant. Narrow slots are
+// masked before formatting. Use unsigned negation even for MIN values.
+static inline uint32_t integer_digits(uint8_t *buf, const uint8_t *src, uint32_t kind) {
+	if (kind >= 1u && kind <= 6u) {
+		uint32_t raw;
+		__builtin_memcpy(&raw, src + 4, sizeof(raw));
+		uint32_t width = 8u << ((kind - 1u) >> 1);
+		uint32_t negative = (kind & 1u) ? 0 : (raw >> (width - 1u)) & 1u;
+		uint32_t magnitude = (negative ? 0u - raw : raw) & (~0u >> (32u - width));
+		return decimal32(buf, magnitude, negative);
+	}
+	if (kind == 7u || kind == 8u) {
+		uint64_t raw;
+		__builtin_memcpy(&raw, src + 4, sizeof(raw));
+		uint32_t negative = kind == 8u && (raw >> 63);
+		return decimal64(buf, negative ? 0ull - raw : raw, negative);
+	}
+	return 0;
+}
+
+// The digits live only until this join. No intermediate Value, heap string
+// or register charge is needed. Hash a numeric prefix exactly once.
+static inline int numeric_view(uvm_sview *v, uint8_t *buf, const uint8_t *slot, uint32_t kind, int prefix) {
+	if (!kind) return decimal_view(v, buf, slot, prefix);
+	uint32_t len = integer_digits(buf, slot, kind);
+	if (!len) return 0;
+	*v = (uvm_sview){buf, len, len, prefix ? uvm_fnv1a(FNV_SEED, buf, len) : 0, 0};
+	return 1;
+}
+
 // The compiler supplies the verified operand modes. A dynamic destination
 // can only be overwritten here if its current owner is a string.
 UVM_INLINE int32_t uvm_str_add(void *ctx, uintptr_t *charge, uint8_t *dst,
@@ -270,10 +316,10 @@ UVM_INLINE int32_t uvm_str_add(void *ctx, uintptr_t *charge, uint8_t *dst,
 	uvm_sview a, b;
 	uint8_t buf[20];
 	if (mode & 1u) {
-		if (!decimal_view(&a, buf, left, 1)) return UVM_ADD_DECLINE;
+		if (!numeric_view(&a, buf, left, mode >> 3, 1)) return UVM_ADD_DECLINE;
 	} else uvm_sview_of(&a, payload(left));
 	if (mode & 2u) {
-		if (!decimal_view(&b, buf, right, 0)) return UVM_ADD_DECLINE;
+		if (!numeric_view(&b, buf, right, mode >> 3, 0)) return UVM_ADD_DECLINE;
 	} else uvm_sview_of(&b, payload(right));
 	// An empty contribution only needs another owner. This also keeps
 	// pending hashes lazy and avoids copying large constant payloads.
@@ -293,43 +339,12 @@ static inline int32_t store_digits(void *ctx, uintptr_t *charge, uint8_t *dst,
 	return join_views(ctx, charge, dst, &empty, &digits, 0, 1);
 }
 
-// One formatter per used width group, shared across the image. Narrow
-// conversions never reference the wide divisions used by decimal64.
-static __attribute__((noinline)) int32_t decimal32(void *ctx, uintptr_t *charge, uint8_t *dst,
-	uint32_t magnitude, uint32_t negative) {
-	uint8_t buf[11];
-	if (negative) buf[0] = '-';
-	uint32_t len = negative + uvm_fmt_u32(buf + negative, magnitude);
-	return store_digits(ctx, charge, dst, buf, len);
-}
-
-static __attribute__((noinline)) int32_t decimal64(void *ctx, uintptr_t *charge, uint8_t *dst,
-	uint64_t magnitude, uint32_t negative) {
-	uint8_t buf[20];
-	if (negative) buf[0] = '-';
-	uint32_t len = negative + uvm_fmt_u64(buf + negative, magnitude);
-	return store_digits(ctx, charge, dst, buf, len);
-}
-
-// kind is a verifier-derived compile-time constant. Narrow slots are
-// masked before formatting. Use unsigned negation even for MIN values.
 UVM_INLINE int32_t uvm_str_integer(void *ctx, uintptr_t *charge, uint8_t *dst,
 	const uint8_t *src, uint32_t kind) {
-	if (kind >= 1u && kind <= 6u) {
-		uint32_t raw;
-		__builtin_memcpy(&raw, src + 4, sizeof(raw));
-		uint32_t width = 8u << ((kind - 1u) >> 1);
-		uint32_t negative = (kind & 1u) ? 0 : (raw >> (width - 1u)) & 1u;
-		uint32_t magnitude = (negative ? 0u - raw : raw) & (~0u >> (32u - width));
-		return decimal32(ctx, charge, dst, magnitude, negative);
-	}
-	if (kind == 7u || kind == 8u) {
-		uint64_t raw;
-		__builtin_memcpy(&raw, src + 4, sizeof(raw));
-		uint32_t negative = kind == 8u && (raw >> 63);
-		return decimal64(ctx, charge, dst, negative ? 0ull - raw : raw, negative);
-	}
-	return UVM_ADD_DECLINE;
+	uint8_t buf[20];
+	uint32_t len = integer_digits(buf, src, kind);
+	if (!len) return UVM_ADD_DECLINE;
+	return store_digits(ctx, charge, dst, buf, len);
 }
 
 // The common case needs only 32-bit arithmetic. Decimal chunks beyond

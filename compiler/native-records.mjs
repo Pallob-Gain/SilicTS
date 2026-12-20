@@ -27,7 +27,8 @@ function localMachineRecord(compiler, node, shape, bindings, sites, uses, projec
 	const root = bindings[0];
 	const frame = n => ts.findAncestor(n, p => ts.isFunctionLike(p) || ts.isClassLike(p) || ts.isTryStatement(p));
 	const owner = frame(root);
-	if (!owner || !ts.isFunctionDeclaration(owner) || owner.asteriskToken ||
+	if (!owner || !(ts.isFunctionDeclaration(owner) || ts.isArrowFunction(owner) ||
+		ts.isFunctionExpression(owner) || ts.isMethodDeclaration(owner)) || owner.asteriskToken ||
 		owner.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword)) return;
 
 	const consumed = new Set(projected.map(([call, plan]) => plan.receiver ?? call.arguments[0]));
@@ -123,7 +124,7 @@ function fieldBody(c, fn, sites, param) {
 			args.set(node, input.index);
 			return true;
 		}
-		if (param && ts.isConditionalExpression(node) && ++branches <= 3) {
+		if (ts.isConditionalExpression(node) && ++branches <= 3) {
 			// Never read a field speculatively. Each arm must use the
 			// same key set, allowing a different order or arithmetic.
 			if (!valid(node.condition)) return false;
@@ -135,9 +136,11 @@ function fieldBody(c, fn, sites, param) {
 			const yes = new Set(keys.slice(start, mid)), no = new Set(keys.slice(mid));
 			return yes.size === no.size && [...yes].every(key => no.has(key));
 		}
-		if (!ts.isBinaryExpression(node) || ++operators > (param ? 24 : 3) || !c.machine.report.operations.has(node)) return false;
+		if (!ts.isBinaryExpression(node) || ++operators > 24 || !c.machine.report.operations.has(node)) return false;
 		const k = ts.SyntaxKind;
-		return [k.PlusToken, k.MinusToken, k.AsteriskToken, k.BarToken, k.AmpersandToken, k.CaretToken]
+		return [k.PlusToken, k.MinusToken, k.AsteriskToken, k.BarToken, k.AmpersandToken, k.CaretToken,
+			k.LessThanToken, k.LessThanEqualsToken, k.GreaterThanToken, k.GreaterThanEqualsToken,
+			k.EqualsEqualsEqualsToken, k.ExclamationEqualsEqualsToken]
 			.includes(node.operatorToken.kind) && valid(node.left) && valid(node.right);
 	}
 	if (!valid(result) || !reads.size) return;
@@ -203,7 +206,16 @@ export function machineFieldMethods(c, calls, sites) {
 	}
 	for (const [decl, accesses] of methods) {
 		const body = fieldBody(c, decl, sites);
-		if (!body || accesses.length > body.limit) continue;
+		if (!body) continue;
+		if (accesses.length > body.limit) {
+			// This is one closed implementation, including inherited members.
+			// Reuse it with scalar arguments instead of duplicating a large
+			// expression in each caller or materializing a receiver for it.
+			const fields = new Map();
+			for (const { key, kind } of body.plan.reads.values()) fields.set(key, kind);
+			if (decl.parameters.length + fields.size > 8) continue;
+			body.plan.sharedMethod = fields;
+		}
 		for (const access of accesses) {
 			const site = ts.isGetAccessorDeclaration(decl) ? access : access.parent;
 			if (!body.accept(site)) continue;
@@ -211,6 +223,38 @@ export function machineFieldMethods(c, calls, sites) {
 		}
 	}
 	return projections;
+}
+
+// Build one private scalar function for a repeated or larger closed method.
+// Keep field loads in the caller, after argument evaluation. The ordinary
+// expression emitter still applies source-width conversions, and the same
+// package verifier checks the direct call as for a free function.
+export function callFieldMethod(fn, node, plan, args, read) {
+	const { sharedMethod, decl } = plan, { compiler } = fn;
+	// Different concrete class groups can inherit the same implementation.
+	// The source expression fixes first-read order, and fieldBody verified
+	// the exact source kinds against each group's physical fields.
+	const kernels = compiler.fieldKernels ??= new Map();
+	let target = kernels.get(decl);
+	if (!target) {
+		target = compiler.makeFunction(`__fields_${decl.name.text}_${compiler.functions.length}`);
+		const values = decl.parameters.map(parameter => target.register(parameter));
+		const fields = new Map();
+		for (const key of sharedMethod.keys()) fields.set(key, target.register(decl));
+		compiler.callables.push({ fn: target.id, arity: values.length + fields.size });
+		compiler.machine.parameterChecks(target,
+			decl.parameters.map((parameter, i) => ({ parameter, register: values[i] })));
+		target.expressionValues = new Map();
+		for (const [expr, index] of plan.args) target.expressionValues.set(expr, values[index]);
+		for (const [expr, field] of plan.reads) target.expressionValues.set(expr, fields.get(field.key));
+		target.emit(OP.RETURN, target.expression(plan.result), 0, 0, plan.result);
+		target.finish();
+		kernels.set(decl, target);
+	}
+	for (const [key, kind] of sharedMethod) args.push(read({ key, kind }));
+	fn.calls.add(target.id);
+	fn.callSites.push({ function: target.id, node });
+	return fn.callValues(OP.CALL, target.id, args, node);
 }
 
 // A factory returning a literal can transfer scalar values directly into

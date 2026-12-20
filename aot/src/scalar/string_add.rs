@@ -14,10 +14,19 @@ pub(super) fn emit(
     let tag = |r: usize| function.verified_tags.get(r).copied().flatten();
     let (operation, arguments, fallback_op) = match opcode {
         4 => {
+            // Mode bits 0/1 select the numeric side, bit 2 guards
+            // dynamic destinations. Higher bits carry the exact integer
+            // kind, with zero reserved for binary64 conversion.
+            let integer = |r| match super::verified_kind(function, r) {
+                Some(super::Kind::Primitive(kind @ 1..=8)) => Some(kind as usize),
+                _ => None,
+            };
             let inputs = match (tag(b), tag(c)) {
                 (Some(3), Some(3)) => 0,
                 (Some(1), Some(3)) => 1,
                 (Some(3), Some(1)) => 2,
+                (Some(3), _) if integer(c).is_some() => 2 | (integer(c).unwrap() << 3),
+                (_, Some(3)) if integer(b).is_some() => 1 | (integer(b).unwrap() << 3),
                 _ => return false,
             };
             // Only a permanent string register may treat other tags as empty.
@@ -98,6 +107,10 @@ mod tests {
             ([Some(3), Some(3), Some(3)], Some(0)),
             ([Some(3), Some(1), None], Some(6)),
             ([Some(1), Some(3), None], Some(5)),
+            ([Some(3), Some(11), Some(3)], Some(50)),
+            ([Some(12), Some(3), Some(3)], Some(57)),
+            ([Some(3), Some(13), None], Some(70)),
+            ([Some(3), Some(14), Some(3)], None),
             ([Some(3), None, None], None),
         ] {
             let mut p = guard_program(vec![

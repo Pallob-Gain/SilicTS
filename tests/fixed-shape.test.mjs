@@ -109,8 +109,10 @@ test('fixed native strings preserve aliases, UTF-16 units and reset across slot 
 	const app = await buildAot({ ...parseAot([input, '--fixed-shape']), output, clang, emitIr }, { quiet: true, build: process.env.UVM_TEST_AOT_NO_BUILD !== '1' });
 	const ir = await readFile(emitIr, 'utf8');
 	assert.match(ir, /call i32 @uvm_str_add\(/);
-	assert.match(ir, /call i32 @uvm_str_integer\([^)]+i32 6\)/);
-	assert.match(ir, /call i32 @uvm_str_integer\([^)]+i32 7\)/);
+	// Both integer labels are rendered directly into the join. The mode
+	// encodes the exact kind in its upper bits and numeric suffix in bit 1.
+	assert.match(ir, /call i32 @uvm_str_add\([^)]+i32 50\)/);
+	assert.match(ir, /call i32 @uvm_str_add\([^)]+i32 58\)/);
 	assert.match(ir, /call i32 @uvm_str_store\(/);
 	for (const [file, args] of [[app.runtime, [input]], [output, []]]) {
 		const run = spawnSync(file, args, { input: 'reset\nquit\n', encoding: 'latin1', timeout: 15000, windowsHide: true });

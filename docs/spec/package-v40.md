@@ -86,7 +86,7 @@ For selectors 31–37 the compiler converts each operand to the selected precisi
 
 Integer conversions can also consume a BigInt held in dynamic storage under [section 6](../plans/design/numeric/spec.md#6-explicit-conversions). `fits` checks whether the checked conversion would succeed, without trapping on a numeric value outside the range. The integer shift count is masked by the width of K. Mixed comparisons preserve exact integer magnitude and handle unordered floating values. They never round a 64-bit integer through a float for comparison. For heterogeneous extrema, select using exact ordering before converting the winner. Preserve NaN propagation and the order of signed zeros.
 
-Reject generic arithmetic opcodes 4–8 and 13 if either input is known to hold kind 1–9. Opcode 13 has only the input in `b`. Generic ordering (10 and 11) follows the same rule unless either operand is dynamic. A union containing BigInt can use this path. Compare the actual numeric operands at the original instruction and trap on an unsupported tag. Two known machine operands still require an explicit comparison at the verified widths. Keep generic equality (9), including on dynamic registers. The compiler emits explicit conversions to the operation kind for ordinary arithmetic. No implicit common-type computation is required in firmware.
+Reject generic arithmetic opcodes 4–8 and 13 if either input is known to hold kind 1–9. The one exception is ADD (4) with a proven String operand and a proven integer of kind 1–8 in either order. This operation concatenates the exact decimal representation of the integer and returns a String. A dynamic peer does not satisfy the proof. Opcode 13 has only the input in `b`. Generic ordering (10 and 11) follows the same rule unless either operand is dynamic. A union containing BigInt can use this path. Compare the actual numeric operands at the original instruction and trap on an unsupported tag. Two known machine operands still require an explicit comparison at the verified widths. Keep generic equality (9), including on dynamic registers. The compiler emits explicit conversions to the operation kind for ordinary arithmetic. No implicit common-type computation is required in firmware.
 
 ## Other successful results
 
@@ -187,6 +187,14 @@ share a hash for equal integer and floating keys and check equality on hits.
 Private iteration can consume keys and values without a pair allocation.
 Observable iterator results keep their ordinary identity. After a `done`
 check, an SDK iterator's yielded tuple retains its concrete element widths.
+
+A nonempty layout may consist entirely of kind 13 fields. It has zero
+scalar bytes and the same checked root ordinals as a mixed layout. Such
+objects always use a traced owner, including when the constructor omits
+an optional argument. The field still exists with value `undefined`.
+Sealed scalar allocation and scalar address leases exclude all root slots.
+A field position is a hint only. Generated access verifies the actual key
+and kind before accessing a root.
 
 ## Native interfaces
 

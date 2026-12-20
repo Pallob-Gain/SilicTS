@@ -9,13 +9,14 @@ import { filterBigIntDiagnostics } from './bigint-comparisons.mjs';
 import { OP, encodePackage } from './bytecode.mjs';
 import { REP } from './types.mjs';
 import { machineFieldKind } from './records.mjs';
+import { callWithCallback } from './private-callbacks.mjs';
 import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
 import { pruneLoweredProgram } from './reachability.mjs';
 import { inlineGuardedReference } from './guarded-references.mjs';
 import { inlineLiteralLength } from './literal-length.mjs';
 import { bindTemporary, inlineTemporary } from './temporary-records.mjs';
 import { PrimitiveLanguage, isPrimitiveConstant } from './primitives.mjs';
-import { moduleLiterals, moduleReference, readsModuleLiteral, inertModuleValues } from './module-literals.mjs';
+import { constantText, moduleLiterals, moduleReference, readsModuleLiteral, inertModuleValues } from './module-literals.mjs';
 import { SourceGraph, canonicalSdkModule } from './modules.mjs';
 import { AsyncLanguage } from './async.mjs';
 import { BufferLanguage } from './buffers.mjs';
@@ -884,6 +885,12 @@ class BootstrapCompiler extends Compiler {
 			for (const parameter of declaration.parameters) {
 				if (parameter.name?.text === 'this') continue;
 				this.assertValueType(this.checker.getTypeAtLocation(parameter.name),parameter.name,true);
+				if (fn.privateCallback?.parameter === parameter) {
+					const { target, count } = fn.privateCallback;
+					const prefix = Array.from({ length: count }, () => fn.register(parameter));
+					fn.bind(parameter.name, { mutable: false, directArrow: { callee: target, prefix } });
+					continue;
+				}
 				const register = fn.register(parameter);
 				parameters.push({ parameter, register });
 			}
@@ -1040,6 +1047,7 @@ class BootstrapCompiler extends Compiler {
 			return fn.callValues(op, callee.id, [...prefix, ...args], node);
 		}
 		if (callee.captureCount || node.arguments.some(ts.isSpreadElement)) return this.libraryLanguage.invoke(fn,this.asyncLanguage.closure(fn,declaration,node.expression),node.arguments,node);
+		if (callee.privateCallback) return callWithCallback(fn, callee, node);
 		const immediate = inlineTemporary(fn, callee, declaration, node);
 		if (immediate !== undefined) return immediate;
 		const length = inlineLiteralLength(fn, callee, declaration, node);
@@ -1112,6 +1120,8 @@ class BootstrapCompiler extends Compiler {
 			this.libraryLanguage.checkAssertion(declaration.initializer);
 			if (this.moduleLiterals) {
 				const binding = this.resolveSymbol(declaration.name);
+				const literal = this.moduleLiterals.get(binding);
+				if (typeof literal === 'string') this.staticValues.set(binding, literal);
 				if (this.moduleLiterals.has(binding) || this.moduleObjects.has(binding)) continue;
 			}
 			const init = unwrap(declaration.initializer), resource = this.resourceCall(init);
@@ -2191,13 +2201,21 @@ class FunctionCompiler {
 		if (ts.isCallExpression(node) && this.compiler.consoleKind(node) === 'error') this.compiler.requireExceptions(node);
 		if (ts.isCallExpression(node) && this.compiler.nativeCall) return this.compiler.nativeCall(this, node);
 		if (ts.isTemplateExpression(node)) {
-			let result = this.loadConstant(node.head.text, node);
+			const literal = constantText(this.compiler, node);
+			if (literal !== undefined) return this.loadConstant(literal, node);
+			let result = node.head.text ? this.loadConstant(node.head.text, node) : undefined;
 			for (const span of node.templateSpans) {
 				const value = this.expression(span.expression), text = this.register(span);
 				this.emit(OP.TEXT, text, value);
-				const combined = this.register(span); this.emit(OP.ADD, combined, result, text); result = combined;
-				const tail = this.loadConstant(span.literal.text, span), full = this.register(span);
-				this.emit(OP.ADD, full, result, tail); result = full;
+				if (result === undefined) result = text;
+				else {
+					const combined = this.register(span);
+					this.emit(OP.ADD, combined, result, text); result = combined;
+				}
+				if (span.literal.text) {
+					const tail = this.loadConstant(span.literal.text, span), full = this.register(span);
+					this.emit(OP.ADD, full, result, tail); result = full;
+				}
 			}
 			return result;
 		}
@@ -2241,6 +2259,10 @@ class FunctionCompiler {
 		return text;
 	}
 	binary(node) {
+		if (node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+			const literal = constantText(this.compiler, node);
+			if (literal !== undefined) return this.loadConstant(literal, node);
+		}
 		const collectionValue=this.compiler.collectionLanguage?.binary(this,node);
 		if(collectionValue!==undefined)return collectionValue;
 		const binaryMemory = this.compiler.bufferLanguage?.binary(this, node);

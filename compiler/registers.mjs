@@ -24,6 +24,7 @@ import { CALL_DISCARD, OP, writes, writesA } from './opcodes.mjs';
 import { discardableResult, indirectEntries, markBoundaries, markBoxes, registerRepresentations, programTypes, REP } from './types.mjs';
 import { MACHINE_OP, MACHINE_PACKAGE_VERSION, checkMachineOperands, unaryMachineOp } from './numeric-bytecode.mjs';
 import { insertPolls } from './polls.mjs';
+import { fuseStringJoins } from './string-joins.mjs';
 
 export const MAX_REGISTERS = 256;
 export const MAX_VIRTUAL_REGISTERS = 65535;
@@ -880,6 +881,14 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 	if (typed && enabled) {
 		let proof = programTypes(compiler, { lowerOrdering });
 		if (lowerPrivateCompletions(compiler, proof, info)) {
+			info = information(compiler);
+			proof = programTypes(compiler, { lowerOrdering });
+		}
+		let joins = false;
+		for (const fn of compiler.functions) {
+			if (fuseStringJoins(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id], reads)) joins = true;
+		}
+		if (joins) {
 			info = information(compiler);
 			proof = programTypes(compiler, { lowerOrdering });
 		}

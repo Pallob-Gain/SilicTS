@@ -168,6 +168,31 @@ static void integer_text(void) {
 		assert(charge == len && allocations == before + (len > 6));
 		check_join(&dst, expected[i], len);
 		if (len > 6) drop(&dst.payload);
+
+		const test_slot marker = {3, {(uintptr_t)&literal, {0}}};
+		const uint8_t *base = (const uint8_t *)&marker;
+		for (uint32_t side = 1; side <= 2; ++side) {
+			uint32_t mode = ((i + 1) << 3) | side;
+			const uint8_t *left = side == 1 ? src : base;
+			const uint8_t *right = side == 1 ? base : src;
+			dst = (test_slot){0};
+			charge = 5;
+			before = allocations;
+			reject_growth = 1;
+			assert(uvm_str_add(&charge, &charge, (uint8_t *)&dst, left, right, mode) == 2);
+			assert(charge == 5 && !dst.tag && allocations == before);
+			reject_growth = 0;
+			fail_allocation = 1;
+			assert(uvm_str_add(&charge, &charge, (uint8_t *)&dst, left, right, mode) == -1);
+			assert(charge == 5 && !dst.tag && allocations == before);
+			fail_allocation = 0;
+			assert(!uvm_str_add(&charge, &charge, (uint8_t *)&dst, left, right, mode));
+			assert(charge == len + 10 && allocations == before + 1);
+			char label[26];
+			snprintf(label, sizeof(label), side == 1 ? "%sgamma" : "gamma%s", expected[i]);
+			check_join(&dst, label, len + 5);
+			drop(&dst.payload);
+		}
 	}
 }
 

@@ -3,6 +3,7 @@ import ts from 'typescript';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { compiledNode } from './reachability.mjs';
 import { OP } from './bytecode.mjs';
+import { callbackPlans, privateCallback } from './private-callbacks.mjs';
 import { localArrow, localArrowCell, callLocalArrow } from './local-arrows.mjs';
 import { namedPackedCallback } from './packed-callbacks.mjs';
 
@@ -20,6 +21,7 @@ export class AsyncLanguage {
 		this.packedCallbacks = new WeakMap();
 		this.inlineCaptures = new Set();
 		this.namedValues = new Map();
+		this.callbackPlans = callbackPlans(compiler);
 		// Share the existing capture/materialization reachability with feature selection.
 		this.reachableFunctions = new Set();
 		for(const source of compiler.graph.files) this.scanCaptures(source);
@@ -30,6 +32,7 @@ export class AsyncLanguage {
 		return (this.compiler.machineFields ?? this.compiler.typedHeap)?.copiedCaptures;
 	}
 	isFunctionValue(node) {
+		if (this.callbackPlans.direct.has(node)) return false;
 		if(ts.isPropertyAccessExpression(node.parent)&&node.parent.name===node)return false;
 		let expression=node;
 		while(expression.parent&&(ts.isParenthesizedExpression(expression.parent)||ts.isAsExpression(expression.parent)||ts.isTypeAssertionExpression(expression.parent)||ts.isNonNullExpression(expression.parent)))expression=expression.parent;
@@ -58,6 +61,10 @@ export class AsyncLanguage {
 		}
 	}
 	readNamedValue(fn,node) {
+		// A private caller can still need a real closure (e.g. captures of
+		// a named function). Only this nonescaping edge may have a fresh one.
+		if (this.callbackPlans.direct.has(node))
+			return this.closure(fn, this.compiler.graph.functionDeclaration(node), node);
 		const declaration=this.compiler.graph.functionDeclaration(node),symbol=declaration&&this.namedValues.get(declaration);
 		if(!symbol)return;
 		const local=fn.localSymbol(symbol);if(!local?.cell)fn.fail(node,'Function declaration value is outside its lexical environment');
@@ -234,7 +241,9 @@ export class AsyncLanguage {
 			callee.captureSymbols.every(symbol => heap.moduleReceivers.get(declaration).has(symbol)) &&
 			callee.captureCount + parameters.length + inputs.size <= 32)
 			callee.moduleInputs = [...inputs];
+		callee.privateCallback = privateCallback(fn, declaration, callee, node);
 		compiler.callables.push({ fn: callee.id, arity: callee.captureCount + Number(receivesThis) +
+			(callee.privateCallback ? callee.privateCallback.count - 1 : 0) +
 			(callee.moduleInputs?.length ?? 0) +
 			(callee.recordSignature?.arity ?? parameters.length) + (callee.parameterDispatch?.length ?? 0) });
 		compiler.callableQueue.push({ declaration, fn: callee, captures });

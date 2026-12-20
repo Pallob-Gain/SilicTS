@@ -78,7 +78,8 @@ fn dependent_result(instruction: Instruction, reps: &[Option<Rep>]) -> Option<Re
     };
     Some(match (left, right) {
         (Rep::Number, Rep::Number) => Rep::Number,
-        (Rep::String, Rep::String) if instruction.opcode == 4 => Rep::String,
+        (Rep::String, Rep::String | Rep::Primitive(1..=8))
+        | (Rep::Primitive(1..=8), Rep::String) if instruction.opcode == 4 => Rep::String,
         _ => Rep::Dyn,
     })
 }

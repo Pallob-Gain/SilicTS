@@ -108,6 +108,10 @@ pub(super) fn compatible(op: Instruction, facts: &[Rep]) -> bool {
     let accepts = |value, expected| value == Rep::Dyn || value == expected;
     match op.opcode {
         // Generic EQ remains legal for polymorphic code.
+        // A proved string selects concatenation and the integer is printed
+        // at its original width. A dynamic peer is insufficient evidence.
+        4 if matches!((facts[op.b], facts[op.c]),
+            (Rep::String, Rep::Primitive(1..=8)) | (Rep::Primitive(1..=8), Rep::String)) => true,
         4..=8 => !native(facts[op.b]) && !native(facts[op.c]),
         // BigInt occupies Dyn. A mixed order comparison checks the actual
         // operands at its PC. Concrete machine pairs still use PRIMITIVE.
@@ -316,6 +320,16 @@ mod tests {
                     .unwrap_err()
                     .contains("numeric operand"));
             }
+        }
+        for kind in 1..=8 {
+            for args in [[Str, P(kind)], [P(kind), Str]] {
+                check(VERSION, op(4, 4, 1, 2), &args, Str).unwrap();
+                assert!(check(VERSION, op(4, 4, 1, 2), &args, P(kind)).is_err());
+                assert!(check(VERSION, op(5, 4, 1, 2), &args, Dyn).is_err());
+            }
+        }
+        for args in [[Str, P(9)], [P(8), Dyn], [P(8), Bool]] {
+            assert!(check(VERSION, op(4, 4, 1, 2), &args, Dyn).is_err());
         }
         check(VERSION, op(9, 4, 1, 2), &[P(1), Number], Bool).unwrap();
     }

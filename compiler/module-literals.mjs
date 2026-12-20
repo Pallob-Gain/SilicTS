@@ -26,7 +26,7 @@ export function readsModuleLiteral(compiler, node) {
 		if (depth > 64 || compiler.modulePropertyReads?.get(child)?.primitive) return true;
 		const symbol = moduleReference(compiler, child);
 		if (symbol) {
-			if (compiler.moduleLiterals.has(symbol)) return true;
+			if (compiler.moduleLiterals.has(symbol)) return typeof compiler.moduleLiterals.get(symbol) !== 'string';
 			// A boolean or number alias may itself come from a comparison
 			// evaluated at startup. Follow the same references as staticValue.
 			const decl = compiler.graph.constants.get(symbol);
@@ -114,7 +114,7 @@ function exactRead(compiler, access, value) {
 // Work by binding and exact AST read site, never by property symbol alone:
 // shadowed objects and multiple objects of one interface have distinct data.
 // Reject the entire object on escape, even in a function never called.
-function closedReads(compiler, candidates) {
+function closedReads(compiler, candidates, initialized, literals) {
 	const reads = new Map(), objects = new Set();
 	if (!candidates.size) return { objects, reads };
 	function visit(node) {
@@ -147,6 +147,20 @@ function closedReads(compiler, candidates) {
 						const index = next.argumentExpression;
 						if (ts.isStringLiteral(index)) key = index.text;
 						else if (ts.isNumericLiteral(index) && Number.isSafeInteger(Number(index.text))) key = String(Number(index.text));
+						else {
+							// An initialized scalar binding has no getter and cannot change
+							// between startup and a later use. Never guess a computed key.
+							const ref = moduleReference(compiler, unparen(index));
+							if (initialized.has(ref)) {
+								const literal = literals.get(ref);
+								if (typeof literal === 'string') key = literal;
+								else if (literal?.primitive <= 8) {
+									const width = 8 << ((literal.primitive - 1) >> 1);
+									const bits = BigInt(literal.bits);
+									key = String(literal.primitive & 1 ? bits : BigInt.asIntN(width, bits));
+								}
+							}
+						}
 					}
 				}
 				if (!value.has(key)) { candidates.delete(symbol); return; }
@@ -253,6 +267,40 @@ function staticData(compiler, node, depth = 0) {
 	return fields;
 }
 
+// Fold only text itself. Converting a numeric literal with the host's
+// formatter could disagree with the target's selected width. A computed
+// expression exceeding the runtime cap must still fail at its original ADD.
+export function constantText(compiler, node, values = compiler.moduleLiterals, depth = 0) {
+	if (depth > 32 || !values) return;
+	node = unparen(node);
+	if (ts.isStringLiteralLike(node)) {
+		compiler.checkStringLiteral(node.text, node);
+		return node.text;
+	}
+	const read = child => constantText(compiler, child, values, depth + 1);
+	if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.PlusToken) {
+		const left = read(node.left);
+		if (left === undefined) return;
+		const right = read(node.right);
+		if (right !== undefined && Buffer.byteLength(left) + Buffer.byteLength(right) <= 65536) return left + right;
+	} else if (ts.isTemplateExpression(node)) {
+		let result = node.head.text, length = Buffer.byteLength(result);
+		compiler.checkStringLiteral(result, node.head);
+		for (const { expression, literal } of node.templateSpans) {
+			const part = read(expression);
+			if (part === undefined) return;
+			compiler.checkStringLiteral(literal.text, literal);
+			length += Buffer.byteLength(part) + Buffer.byteLength(literal.text);
+			if (length > 65536) return;
+			result += part + literal.text;
+		}
+		return result;
+	} else {
+		const literal = values.get(moduleReference(compiler, node));
+		if (typeof literal === 'string') return literal;
+	}
+}
+
 export function moduleLiterals(compiler) {
 	const { values } = machineLiterals(compiler);
 	const candidates = new Map(), initialized = new Set();
@@ -264,10 +312,14 @@ export function moduleLiterals(compiler) {
 		// Forward its exact representation only after initialization and
 		// only across an alias with the same physical kind.
 		const source = moduleReference(compiler, unparen(decl.initializer));
-		const data = values.get(name) ?? (initialized.has(source) ? values.get(source) : staticData(compiler, decl.initializer));
+		let data = values.get(name) ?? (initialized.has(source) ? values.get(source) : staticData(compiler, decl.initializer));
+		if (data === undefined) data = constantText(compiler, decl.initializer, values);
 		if (data === undefined) return false;
 		if (data instanceof Map) candidates.set(name, { decl, fields: data, reads: [] });
-		else if (data?.primitive || typeof data === 'number') {
+		else if (typeof data === 'string') {
+			values.set(name, data);
+			initialized.add(name);
+		} else if (data?.primitive || typeof data === 'number') {
 			const type = compiler.machine.report.kinds.get(decl.name);
 			if (type && compiler.machine.kind(type) === (data?.primitive ?? 0)) {
 				values.set(name, data);
@@ -286,7 +338,7 @@ export function moduleLiterals(compiler) {
 				!statement.declarationList.declarations.every(collect)) break;
 		}
 	}
-	const { objects, reads } = closedReads(compiler, candidates);
+	const { objects, reads } = closedReads(compiler, candidates, initialized, values);
 	// Later module objects can still be removed when every consumer is
 	// proved to run after initialization. Elide the whole immutable chain
 	// together, or keep the original owner and all its aliases.
