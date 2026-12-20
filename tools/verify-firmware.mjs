@@ -118,6 +118,22 @@ export function validateLinkedAotReachability(llvm, registration, symbols) {
 	return { registeredBodies, reachableBodies, linkedBodies, foldedAliases: extra.length };
 }
 
+// The fixed loader skips serialized binding and event rows when the registration
+// installs flash tables. A different in-range handler can pass all count and
+// reachability checks. Compare the complete registration from the fixed image
+// header onwards, including table construction, installation and function order.
+// The preceding include_bytes! and module paths vary with the output directory.
+function verifyWidgetRegistration(actual, emitted) {
+	const links = /^static FIXED_WIDGET_LINKS:|\.with_widget_links\(/m;
+	if (!links.test(actual) && !links.test(emitted)) return;
+	const suffix = source => {
+		const start = source.search(/^const FIXED_IMAGE: &\[u8\] = &uvm_fixed_image\.0;\r?$/m);
+		check(start >= 0 && !links.test(source.slice(0, start)), 'Invalid fixed widget registration');
+		return source.slice(start).replaceAll('\r\n', '\n');
+	};
+	check(suffix(actual) === suffix(emitted), 'Fixed widget registration differs from the verified package');
+}
+
 // Integer loop versions: every fast-only typed firmware records them. Re-emit
 // the verified package with the host emitter and the builder's exact options
 // (the recorded switch, font root, native registry and source map); the linked
@@ -142,6 +158,9 @@ export async function verifyIntegerLoops(directory,manifest,description,symbols)
 	try {
 		emit('control',false);
 		emit('build',summary.enabled);
+		verifyWidgetRegistration(
+			await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.rs')),'utf8'),
+			await readFile(join(scratch,'build.rs'),'utf8'));
 		await verifyPrelude(manifest.nativeLayout,
 			await readFile(await assertFirmwareOutputPath(directory,join(directory,layoutHeader)),'utf8'),
 			await readFile(join(scratch,'build.h'),'utf8'),symbols);

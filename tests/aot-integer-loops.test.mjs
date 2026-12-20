@@ -302,17 +302,14 @@ test('fixed countdown emission requires typed firmware or IR inspection and re-v
 	await assert.rejects(verifyIntegerLoops(dir, { ...manifest, consoleInput: true }), /application\.ll differs/);
 });
 
-// verify-firmware re-emits the verified package with the recorded options and
-// requires the linked IR and report to equal it byte for byte. Modified IR
-// and reports can still have a valid header and unchanged summary.
-test('firmware verification re-emits the package and rejects tampered IR, reports and missing records', async t => {
+async function fixedVerificationFixture(t, source, name = 'values.ts', target) {
 	const emitter = firmwareEmitter(t);
 	if (!emitter) return;
 	await mkdir(resolve('out'), { recursive: true });
 	const dir = await mkdtemp(resolve('out', 'integer-loops-verify-'));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const packaged = join(dir, 'application.uvm');
-	await writeFile(packaged, compileSource(valueFixture, { fileName: join(dir, 'values.ts') }));
+	await writeFile(packaged, compileSource(source, { fileName: join(dir, name), target }));
 	await mkdir(join(dir, 'native'));
 	await writeFile(join(dir, 'native/native-registry.tsv'), '');
 	await writeFile(join(dir, 'native/native-registry.rs'), '');
@@ -325,6 +322,16 @@ test('firmware verification re-emits the package and rejects tampered IR, report
 	validateFirmwareInstructionCount({ instructionCount: true }, llvm, await readFile(join(dir, 'application.rs'), 'utf8'));
 	const parsed = readLoopReport(text, { llvm, enabled: true });
 	const manifest = { integerLoops: integerLoopSummary(parsed), nativeLayout: (await buildPrelude(dir, () => {})).nativeLayout };
+	return { dir, manifest, llvm, text };
+}
+
+// verify-firmware re-emits the verified package with the recorded options and
+// requires the linked IR and report to equal it byte for byte. Modified IR
+// and reports can still have a valid header and unchanged summary.
+test('firmware verification re-emits the package and rejects tampered IR, reports and missing records', async t => {
+	const fixture = await fixedVerificationFixture(t, valueFixture);
+	if (!fixture) return;
+	const { dir, manifest, llvm, text } = fixture;
 	assert.equal(manifest.integerLoops.duplicatedInstructions, 0);
 	const verified = await verifyIntegerLoops(dir, manifest);
 	assert.equal(verified.versionedFunctions, 0);
@@ -373,5 +380,38 @@ test('an integer shadow may replace only its matching binary64 indexed read', ()
 				...(kind === 'i32' ? [read.replace('sext', 'zext')] : [])])
 				assert.throws(() => verify(emitted.replace(read, bad)), /Unverified integer index/);
 		}
+	}
+});
+
+test('firmware verification rejects same-size stale bindings and swapped click handlers', async t => {
+	const fixture = await fixedVerificationFixture(t, `
+		import { View, Text, Button, state, render } from '@silicts/ui';
+		import { createDisplay } from '@silicts/display';
+		const display = createDisplay();
+		function App() {
+			const count = state(0);
+			return <View>
+				<Text>{count.value}</Text>
+				<Button enabled={count.value >= 0} onClick={() => count.value++}>Up</Button>
+				<Button onClick={() => count.value--}>Down</Button>
+			</View>;
+		}
+		render(App, { display });
+	`, 'main.tsx', 'uvm-esp32s3-reference');
+	if (!fixture) return;
+	const { dir, manifest } = fixture;
+	const file = join(dir, 'application.rs');
+	const original = await readFile(file, 'utf8');
+	await verifyIntegerLoops(dir, manifest);
+	const swaps = [
+		original.replace(/&\[\(2, (\d+)\), \(3, (\d+)\)\]/, '&[(2, $2), (3, $1)]'),
+		original.replace('FixedWidgetLinks::new([(1, ', 'FixedWidgetLinks::new([(2, '),
+		original.replace(/(\(2, \d+, )2\)\], &\[/, (_, prefix) => prefix + '0)], &['),
+		original.replace('.with_widget_links(&FIXED_WIDGET_LINKS)', ''),
+	];
+	for (const stale of swaps) {
+		assert.notEqual(stale, original);
+		await writeFile(file, stale);
+		await assert.rejects(verifyIntegerLoops(dir, manifest), /Fixed widget registration differs/);
 	}
 });
