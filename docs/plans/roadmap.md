@@ -43,6 +43,17 @@ The 2026-12-16 N1 precision decision applies to real Math functions and powers. 
 
 A source change or passing unit test alone does not close a board performance target. Keep the previously measured baseline separate from the current candidate.
 
+### NG8 hardware results (2026-12-20)
+
+The [ready-call comparison](native-integration-results.md#ng8-ready-calls-on-es3c28p)
+shows a large improvement for inlined scalar calls. The [first
+suspension measurements](native-integration-results.md#ng8-continuation-timing-on-es3c28p)
+separate frame storage and scheduler work from platform waits.
+All five NG8 targets remain open. Track initial latency, sustained
+throughput and nested suspension separately. Prioritize the cost of
+saving and restoring private child state. Keep the production await
+path in flash and retain the normal platform scheduler.
+
 ### NG3 hardware results (2026-12-18)
 
 Session 53 verified the [core NG3 paths and control trials](native-integration-results.md#ng3-on-es3c28p)

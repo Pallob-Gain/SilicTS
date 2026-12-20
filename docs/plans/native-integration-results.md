@@ -2,6 +2,60 @@
 
 # Native integration on the ES3C28P
 
+## NG8 ready calls on ES3C28P
+
+Session 64 measured `a159edd9a` and `aef51aaa1` on COM46 at
+240 MHz. The candidate includes small pure helper inlining and scalar
+await type propagation together. The [call probe](../../examples/benchmark/async-calls.ts)
+carries the same changing integer through 256 dependent steps and checks
+all four results. Timing starts after entering the owner turn. These are
+inclusive times for the whole step, including its arithmetic. They
+exclude the initial suspension and device I/O.
+
+| Step | Control µs | Candidate µs | Candidate cycles |
+|---|---:|---:|---:|
+| Inline expression | 0.1270 | 0.1328 | 31.875 |
+| Direct helper | 0.0859 | 0.1094 | 26.25 |
+| Await scalar expression | 14.3008 | 1.2070 | 289.69 |
+| Await ready helper | 17.4746 | 0.9023 | 216.56 |
+
+The ready helper was 19.37 times faster than before. It still took
+8.25 times as long as the direct helper in the same image. Both middle
+captures reported 0.90234375 µs for the ready helper. The direct helper
+itself rose 0.0234 µs, below the 0.1 µs absolute threshold. The generated
+Xtensa IR for the two timed awaits uses a native scalar continuation
+(mode 5) and contains the ordinary spill path on a scheduling decline.
+The ready helper has no remaining async child call at that site. Each
+await still observes scheduling, ownership and checkpoint rules.
+
+### Comparison limits
+
+Session 63 used the short call probe alone. Both reference attempts
+failed the 0.5% repeatability check. A one-microsecond difference over
+all 256 inline steps moved the median from 33 to 32 µs. Neither attempt
+measured a candidate. Session 64 used the existing extended suite for
+calibration, with the short probe as a separate comparison. All
+tolerances stayed unchanged. Both suites ran control, candidate,
+candidate, control, using rounds 2 through 26. The fresh extended
+reference repeat ratio was 0.998508. The run's control to reference
+and control repeat ratios were 0.999161 and 1.000852.
+
+**The call comparison passed. Overall analysis failed.** The call
+geometric mean ratio was 0.27600. Extended was 1.00502 despite its
+round time falling from 75.1405 to 74.9185 ms. The nested iterator
+rose from 27.6875 to 27.938 µs per item (6,705 cycles against 500).
+The generator rose from 0.086 to 0.090 µs (21.6 cycles against 16).
+The 1 KiB typed JSON median rose from 40.828 to 42.883 µs with
+overlapping ranges. Keep this under observation alongside first-use
+flags for small Set insertion, small Map cursor creation and 128-byte
+raw JSON. This run did not remeasure first, short or sustained streams.
+
+The call image went from 518,944 to 516,944 application bytes.
+Extended went from 714,304 to 714,320. There are no RAM or stack
+results from this probe. Both sessions restored Display. Keep
+`out/waves/ng8-calls-64/verify` and `out/board-kit/ng64-pass1.json`
+locally for the raw evidence.
+
 ## NG8 continuation timing on ES3C28P
 
 Session 62 compared `2250fc012` with the NG4 control `1809c5cac` on

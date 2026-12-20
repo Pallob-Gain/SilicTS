@@ -10,6 +10,41 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
+### NG8 call and continuation results on dev_pending (2026-12-20)
+
+Use `aef51aaa1` for the compiler, verifier and runtime. Work stays on
+`dev_pending`. Keep the default ESP-IDF heap and rebuild UVM40 inputs
+with the matching verifier. Proven scalar await results now
+retain their register type. Stored Promises still have dynamic results.
+
+The [continuation measurements](native-integration-results.md#ng8-continuation-timing-on-es3c28p)
+cover the first two investigations from the previous handoff. In
+session 62 none of the 25 first timer awaits entered a platform wait.
+Saving the child took the most cycles of the instrumented phases in
+the nested stream. Smart Hub and Timers ran. The five NG8 limits and
+the overall performance check remain open.
+
+1. [Session 64](native-integration-results.md#ng8-ready-calls-on-es3c28p)
+   brought the already-ready helper down to 0.902 µs. Direct took
+   0.109 µs. Inspect the repeated scheduler checks in the linked code
+   and preserve due checks, cancellation and every observable job.
+   The nested stream still cost 27.938 µs per item. Measure the
+   first park separately from the subsequent ready steps.
+2. Count shared versus separate child frames and the number of slots
+   actually occupied when a child first suspends. The extended test's
+   iterator function uses 53 registers in session 62. If the parent
+   arena has room, a borrowed suffix of that size exceeds the inline
+   child limit and a ready job skips pending-frame packing. Confirm
+   the frequency on the board before changing storage. An absent
+   physical clear can mean a future unwritten slot. Use full verifier
+   liveness and initialization proofs for any further elision.
+3. Use NG6 and NG10 ownership proofs for escaping frames, mutable
+   captures and Promise callbacks. Keep peer, cancellation, rejection,
+   cleanup and iterator-close order. Recheck quotas, source PCs,
+   worker stack, polling and opcode 55 charges. Repeat all five gates,
+   the changing-input controls, Smart Hub and Timers before acceptance.
+   Preserve all original tolerances. Leave the full suites for NG10.
+
 ### NG8 status on dev_pending (2026-12-19)
 
 Use `653a570a4` for the latest execution changes and `a75f2d422` for

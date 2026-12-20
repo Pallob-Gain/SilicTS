@@ -13,6 +13,21 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## NG8 ready-call verification (2026-12-20 UTC)
+
+The [session 64 results](native-integration-results.md#ng8-ready-calls-on-es3c28p)
+compare `a159edd9a` with `aef51aaa1`, including `c12e94af0`.
+The call comparison passed. The extended suite and its two cycle
+limits did not. Display was restored on COM46. Session 63's two
+failed calibrations remain separate. No full suite was run.
+
+Focused checks passed 45 AOT and 226 runtime tests, plus 19 Node
+async and register-proof cases. The linked selection passed all
+eight other cases, including the native continuation check, NaN and
+signed zero, rejection, peer order and identity. Its ninth case used
+a stale debug verifier and reported a register mismatch. The same
+test passed in the 19-case run after rebuilding the debug runtime.
+
 ## NG8 exact scalar continuation types (2026-12-20 UTC)
 
 The call probe exposed a lost type fact. The register allocator could
