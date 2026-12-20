@@ -119,27 +119,25 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 			// can run arbitrary code, including a private brand check.
 			const next = body[statement];
 			const expr = next && ts.isExpressionStatement(next) && next.expression;
+			const assignsMember = expr && ts.isBinaryExpression(expr) && expr.operatorToken.kind === K.EqualsToken &&
+				ts.isPropertyAccessExpression(expr.left) && expr.left.expression.kind === K.ThisKeyword &&
+				constructorFieldKey(checker, expr.left.name) === constructorFieldKey(checker, member.name);
 			const replaced = ts.isPrivateIdentifier(member.name) && member.initializer &&
 				ts.isNumericLiteral(member.initializer) &&
 				(compiler.machine ? inferredInt(member.name) && scalar(member.initializer) === 6 :
 					scalar(member.initializer) === 11) &&
-				expr && ts.isBinaryExpression(expr) && ts.isPropertyAccessExpression(expr.left) &&
-				constructorFieldKey(checker, expr.left.name) === member;
+				assignsMember;
 			if (member.initializer && !replaced) {
 				if (!literal(member.initializer) || !add(member.name, member.initializer)) return;
 				continue;
 			}
-			if (member.questionToken && !expr) {
+			// Leave the next statement for the next field when this optional root is absent.
+			if (member.questionToken && !assignsMember) {
 				if (!add(member.name)) return;
 				continue;
 			}
-			const stmt = body[statement++];
-			if (!stmt || !ts.isExpressionStatement(stmt) || !ts.isBinaryExpression(stmt.expression)) return;
-			const { left, right, operatorToken } = stmt.expression;
-			if (operatorToken.kind !== K.EqualsToken || !ts.isPropertyAccessExpression(left) ||
-				left.expression.kind !== K.ThisKeyword ||
-				constructorFieldKey(checker, left.name) !== constructorFieldKey(checker, member.name) ||
-				!add(member.name, right)) return;
+			if (!assignsMember || !add(member.name, expr.right)) return;
+			statement++;
 		}
 		if (statement !== body.length || ctor && ctor.parameters.length !== params.length ||
 			fields.length > 64) return;

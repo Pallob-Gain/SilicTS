@@ -516,6 +516,11 @@ test('nullable constructors preserve absent inputs, root identity and insertion 
 	const source = `
 		class Holder { constructor(public id:int, public text:string|null, public link?:int[]) {} }
 		class Relay { note?:string; constructor(public text:string, public next:Holder|null) {} }
+		class Frame { label?:string; id:i32; note?:string; end:i32;
+			constructor(id:i32,end:i32){this.id=id;this.end=end;} }
+		function frame(){return new Frame(31,42);}
+		const f=frame();
+		console.log(Object.keys(f).join(','), f.label===undefined, f.note===undefined, JSON.stringify(f));
 		function first(){return new Holder(1,null);}
 		function second(a:int[]){return new Holder(2,'ok',a);}
 		function third(item:Holder){return new Relay('wrap',item);}
@@ -527,8 +532,9 @@ test('nullable constructors preserve absent inputs, root identity and insertion 
 		console.log(JSON.stringify(r));
 	`;
 	const { body } = inspect(source);
-	for (const name of ['first','second','third']) assert.ok(body(name).some(i => i.op === OP.STRUCT_NEW));
+	for (const name of ['first','second','third','frame']) assert.ok(body(name).some(i => i.op === OP.STRUCT_NEW));
 	await compareTyped(t, source, [
+		'label,id,note,end true true {"id":31,"end":42}',
 		'null true id,text,link true true',
 		'text,next,note {"text":"wrap","next":{"id":2,"text":"ok","link":[7]}}',
 		'{"text":"wrap","next":{"id":2,"text":"ok","link":[8]},"note":"new"}',
