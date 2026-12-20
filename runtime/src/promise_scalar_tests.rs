@@ -131,6 +131,71 @@ fn with_captures(
 }
 
 #[test]
+fn escaping_scalar_calls_and_jobs_keep_distinct_promises_and_original_bits() {
+    with_callback(&[6, 12, 11], true, echo::<2>, |m| {
+        let captures = [Some(Value::from(-1_i32)), Some(Value::Bool(true))];
+        let callback = m.native.asynchronous.callable(Callable::closure(0, &captures)).unwrap();
+        let bits = 0x7ff8_0000_0000_0425;
+        let arg = Value::Number(f64::from_bits(bits));
+        let Value::Promise(first) = m.invoke_values(callback.clone(), vec![arg.clone()]).unwrap()
+            else { panic!() };
+        let mut spare = Vec::new();
+        let Value::Promise(second) = m.invoke_job(callback, &mut [arg], &mut spare).unwrap()
+            else { panic!() };
+        assert!(!Rc::ptr_eq(&first, &second));
+        assert!(first.borrow().order < second.borrow().order);
+        for promise in [first, second] {
+            assert!(matches!(promise.borrow().state,
+                PromiseState::Number { value, handled: false } if value.to_bits() == bits));
+        }
+        assert_eq!(INVOCATIONS.get(), 2);
+        assert_eq!(m.metrics.instructions, 4);
+        assert_eq!(spare.capacity(), 0);
+    });
+}
+
+#[test]
+fn private_scalar_call_passes_the_full_word_to_its_waiter() {
+    with_callback(&[7], true, echo::<0>, |m| {
+        m.turn_jobs = 1;
+        m.completion = Some(m.native.asynchronous.promise().unwrap());
+        let input = Value::from(u64::MAX - 11);
+        let args = CallbackArgs::Owned(vec![input.clone()]);
+        let value = m.call_inputs(0, &[], None, args, false, true).unwrap();
+        assert!(matches!(value, Value::Undefined));
+        assert!(m.native.asynchronous.joining_private());
+        assert_eq!(m.native.asynchronous.consume_immediate(), Some(input));
+        assert!(!m.completion.as_ref().unwrap().borrow().ready());
+        assert_eq!(INVOCATIONS.get(), 1);
+        assert_eq!(m.metrics.instructions, 2);
+    });
+}
+
+#[test]
+fn missing_handler_propagates_a_promise_reason_without_adopting_it() {
+    with_callback(&[11], false, echo::<0>, |m| {
+        let s = &mut m.native.asynchronous;
+        let reason = s.promise().unwrap();
+        let waiting = s.settled_promise(Value::Promise(reason.clone()), true).unwrap();
+        let completion = s.promise().unwrap();
+        s.reaction(waiting.clone(), ReactionAction::Then {
+            fulfilled: Value::Undefined,
+            rejected: Value::Undefined,
+            completion: completion.clone(),
+        }).unwrap();
+        let reaction = s.reactions.pop_front().unwrap();
+        assert!(!completion.borrow().ready());
+        assert!(m.try_scalar_then(&reaction, &mut Vec::new()).unwrap());
+        assert!(matches!(waiting.borrow().state, PromiseState::Rejected { handled: true, .. }));
+        assert!(matches!(&completion.borrow().state,
+            PromiseState::Rejected { value: Value::Promise(p), handled: false } if Rc::ptr_eq(p, &reason)));
+        assert!(completion.borrow().order > reaction.registered_order);
+        assert!(m.native.asynchronous.adoption_job().is_none());
+        assert_eq!(m.metrics.instructions, 0);
+    });
+}
+
+#[test]
 fn typed_then_reads_inline_captures_and_exact_scalar_bits_without_a_frame() {
     fn exercise(parameters: &'static [u32], input: Value, invoke: ScalarFunction) {
         with_callback(parameters, false, invoke, |m| {

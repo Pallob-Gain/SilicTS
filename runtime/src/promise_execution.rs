@@ -2,6 +2,7 @@
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
 enum ReactionOutput {
     Scalar(aot::RawScalar),
+    Async(Rc<std::cell::RefCell<async_state::Promise>>),
     Managed(Value),
 }
 
@@ -118,7 +119,8 @@ impl Machine<'_> {
         // Tag zero only admits a callback that ignores its argument. Release
         // the borrow before reserving a completion or scanning retained roots.
         let raw = |kind: u8, bits| aot::RawScalar { tag: u32::from(kind), bits, reserved: 0 };
-        let (callback, input) = match &reaction.waiting.borrow().state {
+        let waiting = reaction.waiting.borrow();
+        let (callback, input) = match &waiting.state {
             PromiseState::Pending { .. } | PromiseState::Adopt { .. } => return Ok(false),
             PromiseState::Rejected { value, .. } => {
                 let (kind, bits) = aot::scalar_parts(value);
@@ -129,9 +131,17 @@ impl Machine<'_> {
             PromiseState::Primitive { value, .. } => (fulfilled, raw(value.kind, value.bits)),
             _ => (fulfilled, raw(0, 0)),
         };
+        // A missing handler propagates the settled state in this same job.
+        // In particular, a Promise used as a rejection reason is never adopted.
+        if !matches!(callback, Value::Callable(_)) {
+            async_state::forward_settlement(completion, &waiting);
+            return Ok(true);
+        }
+        drop(waiting);
         match self.try_scalar_reaction(callback, Some(input), spare) {
             Ok(None) => return Ok(false),
             Ok(Some(ReactionOutput::Scalar(value))) => async_state::settle_scalar(completion, value),
+            Ok(Some(ReactionOutput::Async(inner))) => async_state::adopt(completion, inner),
             Ok(Some(ReactionOutput::Managed(value))) => async_state::settle(completion, value, false),
             Err(error) => Self::finish_then(completion, Err(error))?,
         }
@@ -181,7 +191,8 @@ impl Machine<'_> {
             }
             if let Some(arg) = input { inputs[count] = arg; }
             let args = &inputs[..kernel.parameters.len()];
-            if args.iter().zip(kernel.parameters).all(|(arg, tag)| arg.tag == *tag) {
+            // The argument tag was checked before reserving the completion.
+            if args[..count].iter().zip(kernel.parameters).all(|(arg, tag)| arg.tag == *tag) {
                 self.invoke_raw_scalar_kernel(function, kernel, args)
             } else {
                 None
@@ -193,7 +204,7 @@ impl Machine<'_> {
             let result = result?;
             Ok(Some(if let Some(promise) = inner {
                 async_state::settle_scalar(&promise, result);
-                ReactionOutput::Managed(Value::Promise(promise))
+                ReactionOutput::Async(promise)
             } else {
                 ReactionOutput::Scalar(result)
             }))
@@ -264,7 +275,7 @@ impl Machine<'_> {
                 if !matches!(callback, Value::Callable(_)) {
                     async_state::settle(&completion, value, rejected);
                 } else {
-                    Self::finish_then(&completion, self.invoke_job(callback, &mut [value], spare))?;
+                    Self::finish_then(&completion, self.dispatch_job(callback, &mut [value], spare, false))?;
                 }
             }
             ReactionAction::Finally {
@@ -276,7 +287,7 @@ impl Machine<'_> {
                 } else {
                     let result = match self.try_scalar_reaction(&callback, None, spare) {
                         Ok(Some(output)) => Ok(output),
-                        Ok(None) => self.invoke_job(callback, &mut [], spare).map(ReactionOutput::Managed),
+                        Ok(None) => self.dispatch_job(callback, &mut [], spare, false).map(ReactionOutput::Managed),
                         Err(error) => Err(error),
                     };
                     match result {
@@ -285,6 +296,7 @@ impl Machine<'_> {
                             // An async callback already owns its Promise. Preserve
                             // both the value/thrower job and the adoption turn.
                             let waiting = match result {
+                                ReactionOutput::Async(promise) => promise,
                                 ReactionOutput::Managed(value) =>
                                     self.native.asynchronous.settled_promise(value, false)?,
                                 ReactionOutput::Scalar(value) =>
@@ -299,7 +311,7 @@ impl Machine<'_> {
                                     completion: inner.clone(),
                                 },
                             )?;
-                            async_state::settle(&completion, Value::Promise(inner), false);
+                            async_state::adopt(&completion, inner);
                         }
                         Err(ExecutionError::Thrown(error)) => {
                             async_state::settle(&completion, error, true)

@@ -1,6 +1,7 @@
 // SilicTS ready-await diagnostics. Project license not selected.
 // Compiled only with profiling. All counters belong to one async owner.
 mod initial;
+pub use initial::PrivateFrames;
 pub(crate) use initial::Sample;
 
 #[derive(Clone, Copy)]

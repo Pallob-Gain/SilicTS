@@ -513,26 +513,72 @@ impl SavedRegisters {
         Self::dense(registers, upper)
     }
 
+    // A ready private job usually runs on the next turn through the queue.
+    // Inspect occupied slots after release and forwarding. Fixed masks may
+    // omit unwritten slots, so their complement isn't a count of live values.
+    // Collect only indices on the stack, and stop early on dense frames.
+    pub fn pack_ready(slots: &mut [Option<Value>], upper: usize, owned: bool) -> Option<Self> {
+        if !(1..=256).contains(&slots.len()) { return None; }
+        let mut indices = [0u8; 8];
+        let limit = if owned { 1 } else {
+            indices.len().min(std::mem::size_of_val(&*slots) / (2 * std::mem::size_of::<SavedSlot>()))
+        };
+        let mut count = 0;
+        for (i, value) in slots.iter().enumerate() {
+            if value.is_none() { continue; }
+            if count == limit { return None; }
+            indices[count] = i as u8;
+            count += 1;
+        }
+        if count <= 1 {
+            let only = (count == 1).then_some(indices[0] as usize);
+            if let Some(saved) = Self::single(slots, only) { return Some(saved); }
+            // An owned frame already has a directly resumable allocation.
+            if owned { return None; }
+        }
+        // A failed reservation leaves every owner in the original frame.
+        // Even adjacent roots keep distinct positions and drop order.
+        let mut values = Vec::new();
+        values.try_reserve_exact(count).ok()?;
+        let mut bytes = 0;
+        for &index in &indices[..count] {
+            let value = slots[index as usize].take().unwrap();
+            if upper != 0 { bytes += value.string_bytes(); }
+            values.push(SavedSlot::Value(index, index, value));
+        }
+        debug_assert!(bytes <= upper);
+        Some(Self::Sparse {
+            last: (slots.len() - 1) as u8,
+            slots: values.into_boxed_slice(),
+            bytes: bytes.try_into().unwrap_or(u16::MAX),
+        })
+    }
+
+    fn single(slots: &[Option<Value>], only: Option<usize>) -> Option<Self> {
+        let index = only.unwrap_or(0);
+        let (kind, bits) = match only.and_then(|i| slots[i].as_ref()) {
+            None => (0, 0),
+            Some(Value::Null) => (13, 0),
+            Some(Value::Undefined) => (14, 0),
+            Some(value) if matches!(SavedSlot::tag(&slots[index]), 1..=12) =>
+                super::aot::scalar_parts(value),
+            _ => return None,
+        };
+        Some(Self::Single {
+            last: (slots.len() - 1) as u8, index: index as u8, kind,
+            words: [bits as u32, (bits >> 32) as u32],
+        })
+    }
+
     // The caller owns this storage until a pack succeeds. Reserve just
     // the live lanes and transfer their owners directly from the shared
     // suffix, leaving the parent prefix in place throughout.
     pub fn pack_child(slots: &mut [Option<Value>], upper: usize) -> Option<Self> {
         if !(1..=256).contains(&slots.len()) { return None; }
-        let mut live = slots.iter().enumerate().filter_map(|(i, v)| Some((i, v.as_ref()?)));
+        let mut live = slots.iter().enumerate().filter_map(|(i, v)| v.as_ref().map(|_| i));
         let only = live.next();
         if live.next().is_none() {
-            let last = (slots.len() - 1) as u8;
-            let (index, kind, bits) = match only {
-                None => (0, 0, 0),
-                Some((i, Value::Null)) => (i as u8, 13, 0),
-                Some((i, Value::Undefined)) => (i as u8, 14, 0),
-                Some((i, value)) if matches!(SavedSlot::tag(&slots[i]), 1..=12) => {
-                    let (kind, bits) = super::aot::scalar_parts(value);
-                    (i as u8, kind, bits)
-                }
-                _ => return Self::try_pack(slots, upper),
-            };
-            return Some(Self::Single { last, index, kind, words: [bits as u32, (bits >> 32) as u32] });
+            if let Some(frame) = Self::single(slots, only) { return Some(frame); }
         }
         Self::try_pack(slots, upper)
     }
@@ -1082,6 +1128,12 @@ impl Scheduler {
         true
     }
 
+    #[inline]
+    pub(super) fn calling_private(&self, completion: &Rc<RefCell<Promise>>) -> bool {
+        self.private_call.as_ref().is_some_and(|link|
+            matches!(link.phase, PrivatePhase::Calling) && Rc::ptr_eq(&link.owner, completion))
+    }
+
     pub(super) fn join_private(&mut self) {
         let link = self.private_call.as_mut().unwrap();
         debug_assert!(matches!(link.phase, PrivatePhase::Calling));
@@ -1103,11 +1155,16 @@ impl Scheduler {
             _ => super::aot::scalar_parts(value),
         };
         if kind == 0 { return false; }
+        self.finish_immediate_bits(kind, bits);
+        true
+    }
+
+    pub(super) fn finish_immediate_bits(&mut self, kind: u8, bits: u64) {
+        debug_assert!((1..=14).contains(&kind));
         let link = self.private_call.as_mut().unwrap();
         debug_assert!(matches!(link.phase, PrivatePhase::Calling));
         link.phase = PrivatePhase::Immediate(kind, bits);
         self.next_order(); // settle_with, without allocating a Promise
-        true
     }
 
     pub(super) fn consume_immediate(&mut self) -> Option<Value> {
@@ -1774,7 +1831,7 @@ fn settle_with(
     promise.state = state;
 }
 
-#[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+// Escaping async calls also use this path in images without reactions.
 fn scalar_fulfillment(result: super::aot::RawScalar, handled: bool) -> PromiseState {
     // invoke_raw_scalar_kernel checked both the tag and the canonical bits.
     match result.tag {
@@ -1787,7 +1844,6 @@ fn scalar_fulfillment(result: super::aot::RawScalar, handled: bool) -> PromiseSt
     }
 }
 
-#[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
 pub(super) fn settle_scalar(p: &Rc<RefCell<Promise>>, result: super::aot::RawScalar) {
     settle_with(p, |_, handled| scalar_fulfillment(result, handled));
 }
@@ -1799,10 +1855,20 @@ impl Scheduler {
     }
 }
 
-pub(super) fn settle(p: &Rc<RefCell<Promise>>, value: Value, reject: bool) {
-    settle_with(p, |clock, handled| if reject {
-        PromiseState::Rejected { value, handled }
-    } else if let Value::Promise(next) = value {
+// Pass-through reactions copy only the settled payload. Each Promise
+// keeps its own handled flag and its own queue position.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+pub(super) fn forward_settlement(completion: &Rc<RefCell<Promise>>, source: &Promise) {
+    debug_assert!(source.ready());
+    settle_with(completion, |_, handled| {
+        let mut state = source.state.clone();
+        state.set_handled(handled);
+        state
+    });
+}
+
+pub(super) fn adopt(p: &Rc<RefCell<Promise>>, next: Rc<RefCell<Promise>>) {
+    settle_with(p, |clock, handled| {
         if Rc::ptr_eq(p, &next) {
             PromiseState::Rejected {
                 value: Value::Error(Rc::new(super::ErrorValue {
@@ -1820,9 +1886,17 @@ pub(super) fn settle(p: &Rc<RefCell<Promise>>, value: Value, reject: bool) {
                 handled,
             }
         }
-    } else {
-        PromiseState::fulfilled(value, handled)
     });
+}
+
+pub(super) fn settle(p: &Rc<RefCell<Promise>>, value: Value, reject: bool) {
+    if reject {
+        settle_with(p, |_, handled| PromiseState::Rejected { value, handled });
+    } else if let Value::Promise(next) = value {
+        adopt(p, next);
+    } else {
+        settle_with(p, |_, handled| PromiseState::fulfilled(value, handled));
+    }
 }
 impl Drop for Scheduler {
     fn drop(&mut self) {
@@ -2178,6 +2252,35 @@ mod tests {
         assert!(SavedRegisters::inline_child(&slots, &[], 2, None).is_none());
         assert!(SavedRegisters::inline_child(&[None, None, None], &[], 2, None).is_none());
         assert!(SavedRegisters::inline_child(&vec![None; 33], &[], 2, None).is_none());
+    }
+
+    #[test]
+    fn async_child_private_ready_inline_and_dense_declines_preserve_every_slot() {
+        let mut slots = vec![None; 256];
+        let nan = 0xfff8_0000_0000_1234;
+        slots[255] = Some(Value::Number(f64::from_bits(nan)));
+        let single = SavedRegisters::pack_ready(&mut slots, 0, true).unwrap();
+        assert!(matches!(single, SavedRegisters::Single { index: 255, .. }));
+        let restored = single.restore().unwrap();
+        assert!(matches!(restored[255], Some(Value::Number(x)) if x.to_bits() == nan));
+        assert!(restored[..255].iter().all(Option::is_none));
+        slots[255] = Some(Value::String("resident".into()));
+        // An owned ready frame has no reason to copy this owner out.
+        assert!(SavedRegisters::pack_ready(&mut slots, 8, true).is_none());
+        for i in 0..8 { slots[i] = Some(Value::Bool(i % 2 == 0)); }
+        let before = slots.clone();
+        assert!(SavedRegisters::pack_ready(&mut slots, 8, false).is_none());
+        assert_eq!(slots, before);
+        assert!(SavedRegisters::pack_ready(&mut slots[..8], 0, false).is_none());
+        assert_eq!(slots, before);
+        slots[7] = None;
+        let saved = SavedRegisters::pack_ready(&mut slots, 8, false).unwrap();
+        assert_eq!(saved.direct_bytes(), 8);
+        let (restored, bytes) = saved.resume(&mut [(255, Value::Undefined)]).unwrap();
+        assert_eq!(bytes, 0);
+        assert_eq!(restored[255], Some(Value::Undefined));
+        assert_eq!(restored[..7], before[..7]);
+        assert!(restored[7..255].iter().all(Option::is_none));
     }
 
     #[test]

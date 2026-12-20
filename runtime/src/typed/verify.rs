@@ -22,6 +22,7 @@ fn fixed_result(instruction: Instruction, constants: &[Value], version: usize) -
         73 => field_rep(instruction, version), // The successful read already checked the exact kind.
         17 | 24 | 25 | 32 => Rep::String,
         30 | 31 | 48 | 49 | 52 | 53 | 84 => Rep::Number,
+        55 if version == numeric::VERSION && instruction.b == 32 => Rep::Bool,
         // String switch returns a checked u8 ordinal, including 255 for a miss.
         55 if instruction.b == 211 => Rep::Primitive(1),
         // A bad receiver fails before assignment. String length is a count

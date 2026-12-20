@@ -13,6 +13,32 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## Combined NG8 and NG4 implementation (2026-12-20 UTC)
+
+- The compiler and independent register verifier agree that TRUTHY
+  produces a Boolean. Native integer branches keep all bits. Ordered
+  comparisons handle NaN and both signs of zero. A fixed mixed frame
+  can reuse a clean predecessor's release set only with the exact PC
+  and scheduler checks described in [ABI v10](../spec/aot-abi-v10.md).
+- First-ready timer jobs handle the single-slot release directly. A
+  clean continuation can reuse storage and collection bounds after
+  releasing its timer root. Every job still observes control and due
+  deadlines. No RTOS, heap or clock-policy changes.
+- Private suspended children compact sparse borrowed frames in one pass.
+  A waiting parent can hand back an empty arena within the existing
+  2 KiB cap. Promise callbacks forward scalar results across reactions,
+  including absent handlers and finally, without losing observable identity.
+- Proven integer streams update uncaptured counters directly. Delegated
+  ranges accept bounded expressions and immutable bounds. Private cursor
+  projections retain independent value and done snapshots across awaits.
+- The board kit records private frame occupancy, sharing and first versus
+  later park cycles only with profiling. The optional async-native image
+  measures an offline local interface query. The Widgets test overlays
+  an async callback in memory and checks tab changes and reset.
+- Focused Rust checks passed on the development host (46 AOT, 228
+  default runtime and 231 with threading and profiling, overlapping).
+  Linked parity and board comparisons are recorded separately.
+
 ## NG8 ready-call verification (2026-12-20 UTC)
 
 The [session 64 results](native-integration-results.md#ng8-ready-calls-on-es3c28p)

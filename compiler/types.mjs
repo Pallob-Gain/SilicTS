@@ -23,6 +23,7 @@ function directResult([opcode, , b, c], constants) {
 		case OP.BOX: return REP.DYN;
 		case OP.UNBOX: return c;
 		case OP.VALUE_OP:
+			if (b === 32) return REP.BOOL; // TRUTHY always produces a boolean.
 			if (b === 211) return REP.U8;
 			// Only successful string length reads produce a destination.
 			return b === 64 || b === 218 ? REP.NUMBER : REP.DYN;

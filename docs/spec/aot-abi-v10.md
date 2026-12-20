@@ -510,8 +510,24 @@ Ready-await mode 5 uses the same scheduler checks as discard mode 2.
 It can omit a cleanup scan only when dataflow excludes roots from the
 drop set and the overwritten destination, and register strings are clear.
 A first suspension or scheduler decline still spills through mode 0.
-Only mode 4 permits scalar-only cross-site admission. Fixed suspension
+Mode 4 permits scalar-only cross-site admission. Fixed suspension
 records may shift and merge adjacent masks in ascending slot order.
+
+A fixed discard can also encode `0x10000 | prior` in `c`, where
+`prior` is the exact nonzero 16-bit resume PC of another ready discard.
+Both destinations must exclude owners, both cleanup windows must release
+the same possible owners and every intervening path must be scalar and
+free of releases, calls, handlers and other suspensions. A match can
+reuse the previous sweep under the mode 4 scheduler checks. An unmatched
+PC or a failed repeat probe executes the complete mode 2 admission with
+the original cleanup window. Bit 31 remains clear. Rebuild paired
+generated code and its runtime together.
+
+A sole admitted completion with zero register string charge can release
+a compact single slot directly before storing the discarded result. The
+timer callback still drops before the post-job control check. A queued
+job, real suspension, due platform work or collection request keeps its
+ordinary ordering. Profiling builds sample the original phases.
 
 A sparse scalar entry may select a smaller restoration list from the
 verified resume PC before the single entry checkpoint. Its loads must use

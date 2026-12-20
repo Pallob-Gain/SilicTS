@@ -404,12 +404,20 @@ export class ControlFlowLanguage {
 	plainGenerator(fn, node, source) {
 		const last = fn.instructions.at(-1);
 		if (last?.[1] !== source) return false;
-		const call = this.immutableOrigin(node.expression);
-		if (!call || !ts.isCallExpression(call) || ts.isOptionalChain(call)) return false;
 		if (![OP.GENERATOR_CALL, OP.INVOKE, OP.INVOKE_ARRAY, OP.MOVE, OP.CELL_GET].includes(last[0])) return false;
+		const info = this.plainGeneratorInfo(fn, node.expression, last[0] === OP.GENERATOR_CALL);
+		// AsyncFromSync awaits the completion value too. The cursor discards
+		// it, so exclude explicit returns and aliases that might inject one
+		// through return(value) and a suspended finally.
+		return !!info && (!node.awaitModifier ||
+			(!info.returnsValue && info.call === node.expression && last[0] === OP.GENERATOR_CALL));
+	}
+	plainGeneratorInfo(fn, expression, direct = false) {
+		const call = this.immutableOrigin(expression);
+		if (!call || !ts.isCallExpression(call) || ts.isOptionalChain(call)) return;
 		const target = this.immutableOrigin(call.expression);
 		if (!target || (!ts.isIdentifier(target) && !ts.isFunctionExpression(target) &&
-			last[0] !== OP.GENERATOR_CALL)) return false;
+			!direct)) return;
 		const declaration = ts.isFunctionExpression(target) ? target : this.compiler.graph.functionDeclaration(target);
 		if (!declaration?.asteriskToken || !declaration.body ||
 			declaration.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword)) return false;
@@ -417,10 +425,11 @@ export class ControlFlowLanguage {
 		if (!cache.has(declaration)) {
 			// Computed keys still run in the enclosing generator. Only skip
 			// nested function bodies, whose delegated yields belong to them.
-			let delegates = false, returnsValue = false;
+			let delegates = false, returnsValue = false, cleanup = false;
 			const inspect = child => {
 				if (ts.isYieldExpression(child) && child.asteriskToken) delegates = true;
 				if (ts.isReturnStatement(child) && child.expression) returnsValue = true;
+				if (ts.isTryStatement(child) && child.finallyBlock) cleanup = true;
 				ts.forEachChild(child, nested => {
 					if (!ts.isFunctionLike(child) || nested !== child.body) inspect(nested);
 				});
@@ -428,12 +437,9 @@ export class ControlFlowLanguage {
 			inspect(declaration.body);
 			const eligible = ts.isFunctionExpression(declaration) ||
 				ts.isSourceFile(declaration.parent) || this.directOnly(declaration);
-			cache.set(declaration, { eligible, delegates, returnsValue });
+			cache.set(declaration, { eligible, delegates, returnsValue, cleanup });
 		}
-		// AsyncFromSync awaits the completion value too. The cursor discards
-		// it, so exclude explicit returns and aliases that might inject one
-		// through return(value) and a suspended finally.
-		const { eligible, delegates, returnsValue } = cache.get(declaration);
+		const { eligible, delegates, returnsValue, cleanup } = cache.get(declaration);
 		if (delegates) {
 			// A bare yield* can forward an observable result. Only reuse the
 			// plain cursor when every such site has already been lowered to a
@@ -444,8 +450,7 @@ export class ControlFlowLanguage {
 			if (!callee?.generator || callee === fn || !callee.instructions.length ||
 				callee.instructions.some(([op, , , flags]) => op === OP.GENERATOR_YIELD && (flags >>> 16))) return false;
 		}
-		return eligible && (!node.awaitModifier ||
-			(!returnsValue && call === node.expression && last[0] === OP.GENERATOR_CALL));
+		if (eligible) return { call, returnsValue, cleanup };
 	}
 	enumerate(fn,node){
 		const awaiting=ts.isForOfStatement(node)&&!!node.awaitModifier,collection=this.compiler.collectionLanguage;
@@ -467,14 +472,14 @@ export class ControlFlowLanguage {
 		const dense = direct?.kind ?? lists?.listLoops.get(node);
 		fn.scopes.push(new Map());
 		const source=fn.expression(direct?.receiver ?? node.expression);
-		let record,start,value,exits,tail,indexing,pair,scalarItem;
+		let record,start,value,exits,tail,indexing,pair,scalarItem,reduce;
 		const range = !isIn && !direct && this.compiler.generatorLanguage.rangeLoop(fn, node, source);
 		const privateIterator = protocol.privateLoops.get(node);
 		if (range) {
-			({ record, start, value, exits } = range);
+			({ record, start, value, exits, reduce } = range);
 			scalarItem = !awaiting;
 		} else if (privateIterator) {
-			({ record, start, value, exits } = protocol.privateLoop(fn, node, source, privateIterator));
+			({ record, start, value, exits, scalarItem, reduce } = protocol.privateLoop(fn, node, source, privateIterator));
 		} else if (dense !== undefined || retained || indexed && this.compiler.typedHeap?.listLoops.has(node)) {
 			this.compiler.libraryLanguage.use(fn, node);
 			// The proof excludes custom iterators and sparse writes. Re-read the
@@ -505,12 +510,10 @@ export class ControlFlowLanguage {
 			protocol.use(fn, node);
 			record = { iterator: source, builtin: false, awaiting, knownSync: true };
 			start = fn.instructions.length;
-			value = fn.register(node);
-			const done = fn.register(node);
 			const call = awaiting && fn.beginHandler(node, fn.register(node));
-			fn.emit(OP.GENERATOR_RESUME, value, 3, (1 << 16) | source, node);
-			fn.emit(OP.GENERATOR_RESUME, done, 4, (1 << 16) | source, node);
-			if (awaiting) value = protocol.awaitSyncStep(fn, { value, done }, node, record, call).value;
+			const step = this.compiler.generatorLanguage.cursor(fn, source, node);
+			const { done } = step;
+			value = awaiting ? protocol.awaitSyncStep(fn, step, node, record, call).value : step.value;
 			const enter = fn.emit(OP.JUMP_FALSE, done);
 			exits = [fn.emit(OP.JUMP)];
 			fn.patch(enter);
@@ -544,13 +547,13 @@ export class ControlFlowLanguage {
 						if(!ts.isOmittedExpression(item))this.compiler.libraryLanguage.bindPattern(fn,item.name,pair[index],constant,item);
 					});
 				} else {
-					// A dense numeric load or private range already has a stable
+					// A dense numeric load or private step already has a stable
 					// scalar for this trip. Only captures need a fresh cell.
 					if (scalarItem && constant && ts.isIdentifier(declaration.name) &&
 						!this.compiler.asyncLanguage.captured.has(this.compiler.parameterSymbol(declaration.name) ??
 							this.compiler.checker.getSymbolAtLocation(declaration.name))) {
 						fn.bind(declaration.name, { register: value, cell: false, mutable: false });
-						if (range?.reduce?.()) return;
+						if (reduce?.()) return;
 					} else this.compiler.libraryLanguage.bindPattern(fn,declaration.name,value,constant,declaration);
 					if (retained && !fn.fixedRegisters && records.taggedItems.has(declaration)) {
 						// The element can change on every trip. Within one trip

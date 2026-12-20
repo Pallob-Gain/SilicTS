@@ -13,6 +13,9 @@ impl Machine<'_> {
             .then(|| AwaitSample {
                 site: (self.function_id, self.failure_pc()),
                 timer: initial && self.turn_jobs != 0,
+                private: (initial && self.turn_jobs == 0 && self.completion.as_ref()
+                    .is_some_and(|p| self.native.asynchronous.calling_private(p)))
+                    .then(|| (self.registers.is_child(), self.registers.len(), self.registers.profile_capacity())),
                 start: AwaitStamp::start(),
             })
     }
@@ -307,6 +310,19 @@ impl Machine<'_> {
         captures: &[Value],
         values: &CallbackArgs<'_>,
     ) -> Option<std::result::Result<Value, ExecutionError>> {
+        self.try_raw_scalar_inputs(function, captures, values).map(|result| {
+            result.map(|value| async_state::restore_scalar(value.tag as u8, value.bits))
+        })
+    }
+
+    // Async calls can publish the verified adapter output directly to their
+    // Promise or private waiter. Only synchronous callers need a Value.
+    fn try_raw_scalar_inputs(
+        &mut self,
+        function: usize,
+        captures: &[Value],
+        values: &CallbackArgs<'_>,
+    ) -> Option<std::result::Result<aot::RawScalar, ExecutionError>> {
         if !self.fast_enabled() {
             return None;
         }
@@ -327,14 +343,18 @@ impl Machine<'_> {
         // Use the declared arity. Callers can supply extra values, such as
         // the array index for a callback that only consumes the element.
         match kernel.parameters {
-            [] => self.invoke_scalar_kernel(function, kernel, &[]),
+            [] => self.invoke_raw_scalar_kernel(function, kernel, &[]),
             &[tag] => {
                 let arguments = [raw(0, tag)?];
-                self.invoke_scalar_kernel(function, kernel, &arguments)
+                self.invoke_raw_scalar_kernel(function, kernel, &arguments)
             }
             &[left, right] => {
                 let arguments = [raw(0, left)?, raw(1, right)?];
-                self.invoke_scalar_kernel(function, kernel, &arguments)
+                self.invoke_raw_scalar_kernel(function, kernel, &arguments)
+            }
+            &[first, second, third] => {
+                let arguments = [raw(0, first)?, raw(1, second)?, raw(2, third)?];
+                self.invoke_raw_scalar_kernel(function, kernel, &arguments)
             }
             _ => self.try_large_scalar_call(function, kernel, captures, values),
         }
@@ -357,7 +377,7 @@ impl Machine<'_> {
         kernel: &aot::ScalarKernel,
         captures: &[Value],
         values: &CallbackArgs<'_>,
-    ) -> Option<std::result::Result<Value, ExecutionError>> {
+    ) -> Option<std::result::Result<aot::RawScalar, ExecutionError>> {
         let mut arguments = [aot::RawScalar::default(); MAX_CALL_ARGUMENTS];
         let required = arguments.get_mut(..kernel.parameters.len())?;
         for (index, (argument, &tag)) in required.iter_mut().zip(kernel.parameters).enumerate() {
@@ -368,18 +388,7 @@ impl Machine<'_> {
             };
             *argument = Self::scalar_argument(value, tag)?;
         }
-        self.invoke_scalar_kernel(function, kernel, required)
-    }
-
-    fn invoke_scalar_kernel(
-        &mut self,
-        function: usize,
-        kernel: &aot::ScalarKernel,
-        arguments: &[aot::RawScalar],
-    ) -> Option<std::result::Result<Value, ExecutionError>> {
-        self.invoke_raw_scalar_kernel(function, kernel, arguments).map(|result| {
-            result.map(|value| async_state::restore_scalar(value.tag as u8, value.bits))
-        })
+        self.invoke_raw_scalar_kernel(function, kernel, required)
     }
 
     fn invoke_raw_scalar_kernel(
@@ -609,17 +618,14 @@ impl Machine<'_> {
         // admits only non-suspending, non-throwing scalar bodies here. Extra
         // arguments could carry a managed charge, so require exact arity.
         if target.is_async && receiver.is_none() && captures.len() + values.len() == target.arity {
-            if let Some(result) = self.try_scalar_inputs(function, captures, &values) {
+            if let Some(result) = self.try_raw_scalar_inputs(function, captures, &values) {
                 let result = result?;
-                if joined && self.native.asynchronous.finish_immediate(&result) {
+                if joined {
+                    self.native.asynchronous.finish_immediate_bits(result.tag as u8, result.bits);
                     return Ok(Value::Undefined);
                 }
-                let promise = if joined {
-                    self.native.asynchronous.materialize_private(false)
-                } else {
-                    completion.ok_or(crate::typed::panic::BAD_ASYNC_COMPLETION)?
-                };
-                async_state::settle(&promise, result, false);
+                let promise = completion.ok_or(crate::typed::panic::BAD_ASYNC_COMPLETION)?;
+                async_state::settle_scalar(&promise, result);
                 return Ok(Value::Promise(promise));
             }
         }
@@ -873,6 +879,15 @@ impl Machine<'_> {
     fn invoke_job(
         &mut self, callable: Value, args: &mut [Value], spare: &mut Vec<Option<Value>>,
     ) -> std::result::Result<Value, ExecutionError> {
+        self.dispatch_job(callable, args, spare, true)
+    }
+
+    // Promise reactions already tried the raw adapter against the waiting
+    // settlement. A miss there cannot succeed by decoding the same values.
+    fn dispatch_job(
+        &mut self, callable: Value, args: &mut [Value], spare: &mut Vec<Option<Value>>,
+        probe_scalar: bool,
+    ) -> std::result::Result<Value, ExecutionError> {
         debug_assert!(self.registers.is_empty() && self.suspended.is_empty()
             && self.base_depth == 0 && self.completion.is_none());
         if let Value::Callable(root) = &callable {
@@ -896,13 +911,14 @@ impl Machine<'_> {
                     } else {
                         None
                     };
-                    if !receiver && (!target.is_async || captures.len() + args.len() == target.arity) {
-                        if let Some(result) = self.try_scalar_inputs(*function, captures, &CallbackArgs::Event(args)) {
+                    if probe_scalar && !receiver && (!target.is_async || captures.len() + args.len() == target.arity) {
+                        if let Some(result) = self.try_raw_scalar_inputs(*function, captures, &CallbackArgs::Event(args)) {
+                            let result = result?;
                             if let Some(promise) = completion {
-                                async_state::settle(&promise, result?, false);
+                                async_state::settle_scalar(&promise, result);
                                 return Ok(Value::Promise(promise));
                             }
-                            return result;
+                            return Ok(async_state::restore_scalar(result.tag as u8, result.bits));
                         }
                     }
                     return self.run_job_frame(*function, captures, receiver, args, spare, completion);
@@ -970,7 +986,7 @@ impl Machine<'_> {
     fn recycle_job_slots(&mut self, spare: &mut Vec<Option<Value>>) {
         debug_assert_eq!(spare.capacity(), 0);
         let slots = self.take_registers().into_empty();
-        if slots.capacity() <= 2048 / std::mem::size_of::<Option<Value>>() {
+        if slots.capacity() <= Registers::JOB_SLOT_LIMIT {
             *spare = slots;
         }
         self.invocation.register_strings = 0;
@@ -1025,7 +1041,8 @@ impl Machine<'_> {
         self.native.asynchronous.timer_root = None;
     }
     // A proof for an entire scalar frame covers every path between sites.
-    // A mixed frame only has a proof back to the exact same continuation.
+    // A mixed frame needs the same site or the compiler's exact, checked
+    // predecessor with the same release set.
     // Initial calls, timer roots and real suspensions keep the full operation.
     #[inline(always)]
     pub(super) fn await_repeat_fast(&mut self, destination: usize, operand: usize, mode: usize) -> bool {
@@ -1038,13 +1055,13 @@ impl Machine<'_> {
             return false;
         }
         // ready_awaits proves a clean return to this site. Across sites
-        // only scalar_await_sites qualifies: every incoming path is free
+        // the whole-frame or predecessor proof ensures the path is free
         // of managed allocations, calls and releases. Each private wait
         // consumes one allocation from this same frame's window. General
         // admission and actual suspension always start with zero credit.
         let remaining = self.scalar_await_window;
         let window = if cfg!(any(test, all(target_os = "espidf", feature = "fixed-no-native-async",
-                not(feature = "threading")))) && remaining != 0 && same_site
+                not(feature = "threading")))) && remaining != 0
             && mode != aot::AWAIT_READY_REPEAT && self.retained_storage.is_some()
         {
             // Admission proved the task and Promise capacity. A pure backedge
@@ -1201,6 +1218,28 @@ impl Machine<'_> {
             return self.continue_await(pc);
         }
         let consumed = self.completion.as_ref().is_some_and(|p| scheduler.consume_lone_await(p));
+        if consumed && self.invocation.register_strings == 0 && mode == aot::AWAIT_READY_DISCARD
+            && packed == aot::AWAIT_READY_WINDOW
+        {
+            // Empty or exactly one possible owner. Bit 30 is implicit
+            // only with a nonzero scan bound. Drop that slot first, then
+            // publish the discarded result, including if both slots alias.
+            // No other mask word can contain releases in this encoding.
+            #[cfg(feature = "profiling")]
+            let start = AwaitStamp::start();
+            if destination >> 16 != 0 {
+                let slot = &mut self.registers[(destination >> 8) & 255];
+                if slot.is_some() { *slot = None; }
+            }
+            self.registers[destination & 255] = Some(Value::Undefined);
+            #[cfg(feature = "profiling")]
+            {
+                scheduler.await_profile.finish(AwaitPhase::Release, start);
+                scheduler.await_profile.record(AwaitOutcome::NewSite);
+            }
+            self.resume = pc + 1;
+            return self.continue_await(pc);
+        }
         if mode == aot::AWAIT_READY_SCALAR_FRAME {
             // A shared registry still needs a complete sweep to prove
             // that subsequent scalar operations can skip pruning.
@@ -1364,6 +1403,13 @@ impl Machine<'_> {
         }
         // Match a real resume's entry checkpoint before running any effect.
         self.set_failure(self.function_id, pc + 1);
+        // The job and timer-root release have both taken effect. Reuse
+        // the entry bound only after the mandatory platform and control
+        // checks. On pressure, refresh normally without charging a new job.
+        #[cfg(not(any(feature = "threading", feature = "profiling")))]
+        if self.native.gc_quiet_after(0) && self.await_storage_fits() {
+            return Ok(true);
+        }
         #[cfg(feature = "threading")]
         if let Some(error) = self.native.threading.fatal() {
             return Err(error.into());
@@ -1623,7 +1669,7 @@ impl Machine<'_> {
                     None
                 };
                 let registers = if let Some(saved) = child {
-                    self.registers.discard_child();
+                    self.registers.discard_packed(0);
                     saved
                 } else {
                     let inline = Function::release_suspended::<true>(
@@ -1639,25 +1685,42 @@ impl Machine<'_> {
                         }
                         self.registers[a] = Some(value);
                     }
-                    let packed = if ready_order == 0 && self.registers.is_child() {
+                    let shared = self.registers.is_child();
+                    let tasks = &self.native.asynchronous.tasks;
+                    let pair = ready_order == 0 && self.turn_jobs != 0 && tasks.len() == 1
+                        && tasks[0].waiting.is_none() && tasks[0].ready_order != 0
+                        && (joining || waiting.as_ref().is_some_and(|p| Rc::ptr_eq(p, &tasks[0].completion)));
+                    let mut reuse = 0;
+                    let packed = if shared && ready_order == 0 {
                         async_state::SavedRegisters::pack_child(&mut self.registers, upper)
+                    } else if in_slot && self.registers.len() > 32
+                        && self.native.asynchronous.calling_private(&completion)
+                    {
+                        async_state::SavedRegisters::pack_ready(&mut self.registers, upper, !shared)
+                    } else if pair && joining
+                        && !matches!(&tasks[0].registers, async_state::SavedRegisters::Dense(..))
+                    {
+                        // Retain the small parent path behind short jobs.
+                        // For a wide ready child, the parent can surrender
+                        // its vacant arena without growing the job cache.
+                        let width = self.functions[tasks[0].function].registers;
+                        if width > 32 && self.registers.can_recycle_for(width) {
+                            reuse = width;
+                            async_state::SavedRegisters::pack_ready(&mut self.registers, upper, false)
+                        } else { None }
                     } else { None };
                     if let Some(saved) = packed {
-                        self.registers.discard_child();
+                        self.registers.discard_packed(reuse);
+                        if reuse != 0 { self.registers.publish(&mut self.invocation); }
                         saved
                     } else {
                         let registers = self.registers.detach_await()?;
                         self.registers.publish(&mut self.invocation);
-                        // A small parent about to resume behind its sole private-ready
-                        // child can keep its allocation. Never extend this to chains,
-                        // unrelated promises or large frames. Queue order is unchanged.
-                        let tasks = &self.native.asynchronous.tasks;
-                        let reuse_parent = ready_order == 0 && self.turn_jobs != 0
-                            && registers.len() <= 32 && tasks.len() == 1
-                            && tasks[0].waiting.is_none() && tasks[0].ready_order != 0
-                            && (joining || waiting.as_ref().is_some_and(|p| Rc::ptr_eq(p, &tasks[0].completion)));
+                        // A small parent can keep its dense allocation when
+                        // its sole private child is ready. No promise chains.
+                        let reuse_parent = pair && registers.len() <= 32;
                         async_state::SavedRegisters::suspend(
-                            registers, ready_order == 0 && !reuse_parent && !self.registers.is_child(), upper,
+                            registers, ready_order == 0 && !reuse_parent && !shared, upper,
                         )
                     }
                 };
@@ -1793,6 +1856,7 @@ impl Machine<'_> {
 }
 
 // Cooperate without polling host events or executing application callbacks.
+#[inline]
 fn between_jobs(native: &mut NativeState) -> Result<()> {
     #[cfg(feature = "profiling")]
     { native.asynchronous.await_profile.initial.platform = None; }
@@ -1889,7 +1953,13 @@ fn initial_await_profile_separates_the_timer_and_its_suspended_child() {
         assert!(native.asynchronous.tasks.is_empty());
     }
     let profile = &native.asynchronous.await_profile;
-    assert_eq!(profile.initial_sites(), [("child", Some((1, 0))), ("timer", Some((0, 0)))]);
+    assert_eq!(profile.initial_sites(), [
+        ("child", Some((1, 0))), ("timer", Some((0, 0))), ("private", Some((1, 0))),
+    ]);
+    let [(_, shared), (_, separate)] = profile.private_frames();
+    assert_eq!((shared.count, shared.width, shared.occupied, shared.saved_bytes), (3, 6, 6, 0));
+    assert!(shared.capacity >= shared.width);
+    assert_eq!(separate.count, 0);
     for (name, first, later, _) in profile.initial_timings() {
         if name.ends_with("-platform") {
             assert_eq!((first, later), (None, 1), "{name}");
@@ -2819,12 +2889,21 @@ fn timer_owner_reuses_first_ready_await_and_releases_the_callback_before_resume(
         {
             return TRAP;
         }
+        // An animation leaves an extra payload in r2. Exercise both the
+        // single-release form and the ordinary table-based timer path.
+        let compact = matches!(m.registers[0], Some(Value::Bool(true)));
+        let (dest, mask) = if compact {
+            (3 | (2 << 8) | (1 << 16), AWAIT_READY_WINDOW as u32)
+        } else { (3, 0) };
         if uvm_aot_tick(ctx, 0, 0) != OK
-            || uvm_aot_await(ctx, 3, 0, AWAIT_READY_DISCARD as u32) != OK
+            || uvm_aot_await(ctx, dest, mask, AWAIT_READY_DISCARD as u32) != OK
         {
             return TRAP;
         }
         let m = &*ctx.cast::<Machine<'_>>();
+        if compact && (m.registers[2].is_some() || !matches!(m.registers[3], Some(Value::Undefined))) {
+            return TRAP;
+        }
         if m.call_depth() != 1 || m.native.asynchronous.depth != 0
             || m.native.asynchronous.closures[0].strong_count() != 0
             || !m.native.asynchronous.repeat_ready() || m.turn_jobs != 1022
@@ -2946,14 +3025,23 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
         use crate::aot::*;
         if uvm_aot_resume_pc(ctx) == 0 {
             if uvm_aot_tick(ctx, 1, 0) != OK { return TRAP; }
-            if matches!((&*ctx.cast::<Machine<'_>>()).registers.get(0), Some(Some(Value::Number(_)))) {
+            let m = &mut *ctx.cast::<Machine<'_>>();
+            if matches!(m.registers.first(), Some(Some(Value::Number(_)))) {
                 return uvm_aot_return(ctx, 0);
+            }
+            if m.registers.len() == 54 {
+                if !m.registers.is_child() { return TRAP; }
+                m.registers[53] = Some(Value::Bool(true));
             }
             return uvm_aot_await(ctx, 1, 0, 0);
         }
         let m = &*ctx.cast::<Machine<'_>>();
         if m.native.asynchronous.tasks.len() != 1 || !m.native.asynchronous.finishing_private(
             m.completion.as_ref().unwrap()) { return TRAP; }
+        if m.registers.len() == 54 && (!matches!(m.registers[53], Some(Value::Bool(true)))
+            || !matches!(&m.native.asynchronous.tasks[0].registers,
+                async_state::SavedRegisters::Sparse { last: 28, slots, .. } if slots.len() == 2))
+        { return TRAP; }
         if matches!(m.registers[1], Some(Value::Bool(false))) { uvm_aot_throw(ctx, 1) }
         else { uvm_aot_return(ctx, 1) }
     }
@@ -2965,6 +3053,14 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
                 uvm_aot_await(ctx, 1, 0, 0)
             }
             1 => {
+                // A prior synchronous call can leave enough room for a
+                // wide child. Exercise both that suffix and an owned frame.
+                let m = &mut *ctx.cast::<Machine<'_>>();
+                if m.registers.len() == 29 {
+                    let Ok((caller, _, _)) = m.registers.enter_callback(96) else { return TRAP; };
+                    m.registers.leave(caller);
+                    m.publish_invocation();
+                }
                 if uvm_aot_tick(ctx, 0, 1) != OK
                     || uvm_aot_async_call(ctx, 2, PRIVATE_ASYNC_CALL as u32 | 1, 1 << 16) != OK
                     || uvm_aot_tick(ctx, 0, 2) != OK { return TRAP; }
@@ -2973,6 +3069,9 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
                 if !jobs.joining_private() || jobs.promises.len() != 1 || jobs.promise_count() != 2 {
                     return TRAP;
                 }
+                if m.registers.len() == 29 && !matches!(jobs.tasks.front().map(|t| &t.registers),
+                    Some(async_state::SavedRegisters::Sparse { last: 53, slots, .. }) if slots.len() == 2)
+                { return TRAP; }
                 let result = uvm_aot_await(ctx, 3, 2, 0);
                 if result == OK { uvm_aot_return(ctx, 3) } else { result }
             }
@@ -2985,7 +3084,9 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
         (2, Value::Bool(true)), (48, Value::Bool(true)), (48, Value::Bool(false)),
         (2, Value::Number(-0.0)), (48, Value::Number(7.25)),
         (2, Value::String("payload".into())), (48, Value::String("wide".into())),
+        (54, Value::Bool(true)), (54, Value::Bool(false)), (54, Value::String("shared".into())),
     ] {
+        package.functions[0].registers = if width == 54 { 29 } else { 4 };
         package.functions[1].registers = width;
         let mut native = NativeState::default();
         let mut metrics = Metrics::default();
@@ -2995,6 +3096,28 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
         let result = poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi));
         assert!(native.asynchronous.tasks.is_empty(), "{result:?}");
         assert_eq!(native.asynchronous.promise_count(), native.asynchronous.promises.len());
+        #[cfg(feature = "profiling")]
+        {
+            let profile = &native.asynchronous.await_profile;
+            let [(_, shared), (_, separate)] = profile.private_frames();
+            if matches!(&input, Value::Number(_)) {
+                assert_eq!((shared.count, separate.count), (0, 0));
+                assert_eq!(profile.initial_sites()[2].1, None);
+            } else {
+                assert_eq!(profile.initial_sites()[2].1, Some((1, 0)));
+                let (frame, unused) = if width == 48 { (separate, shared) } else { (shared, separate) };
+                assert_eq!((frame.count, frame.later_ticks, unused.count), (1, 0, 0));
+                assert_eq!(frame.width, width as u64);
+                assert_eq!(frame.occupied, if width == 54 { 2 } else { 1 });
+                assert!(frame.capacity >= frame.width);
+                let bytes = if width == 54 {
+                    2 * std::mem::size_of::<async_state::SavedSlot>()
+                } else if matches!(&input, Value::String(_)) {
+                    width * std::mem::size_of::<Option<Value>>()
+                } else { 0 };
+                assert_eq!(frame.saved_bytes, bytes as u64);
+            }
+        }
         use async_state::Settlement::*;
         match input {
             Value::Number(expected) => {
@@ -3422,7 +3545,8 @@ pub(super) fn poll_with_scratch(
                 // A suspension owns its detached frame. On completion, clear
                 // every root before sharing storage. Leave an undersized spare
                 // intact if the task had to allocate a separate register file.
-                if recycle_slots && job_slots.capacity() == 0 && matches!(status, OK | THROWN) {
+                let parked = status == SUSPENDED && machine.registers.has_vacant_arena();
+                if job_slots.capacity() == 0 && (parked || recycle_slots && matches!(status, OK | THROWN)) {
                     machine.recycle_job_slots(&mut job_slots);
                 }
                 #[cfg(feature = "profiling")]

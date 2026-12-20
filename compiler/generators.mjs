@@ -3,8 +3,7 @@ import ts from 'typescript';
 import { MACHINE_OP as M } from './numeric-bytecode.mjs';
 import { OP } from './bytecode.mjs';
 import { ITERATION } from './iterators.mjs';
-
-const isWord = type => type === 'i32' || type === 'int';
+import { isWord, reduceWord, wordBinary } from './iterator-words.mjs';
 
 // An integral spelling such as 16777217.0 can round as f32 before a
 // comparison or update. Use the same signed integer proof for producer
@@ -33,7 +32,8 @@ function directGenerator(compiler, call) {
 // finite numeric literals are permitted here. Never infer purity from the
 // declared Generator type. Public cursors, captures and cleanup keep the
 // ordinary suspension protocol.
-function rangePlan(compiler, decl, inputs, path = new Set()) {
+function rangePlan(compiler, decl, inputs, proof = { path: new Set(), setup: [], remaining: 24 }) {
+	const { path, setup } = proof;
     const k = ts.SyntaxKind, parameters = decl.parameters;
     // A private induction variable has exactly one machine width. Never
     // narrow a JS numeric literal or bypass a conversion at a yield boundary.
@@ -65,20 +65,60 @@ function rangePlan(compiler, decl, inputs, path = new Set()) {
 	// A tail yield* of a fresh private range exposes neither generator nor
 	// IteratorResult. The leaf always completes with undefined, even when
 	// the relay returns its completion. Reject cycles and bound proof depth.
-	if (statements.length === 1 && (ts.isExpressionStatement(loop) || ts.isReturnStatement(loop)) && loop.expression) {
+	if (loop && (ts.isExpressionStatement(loop) || ts.isReturnStatement(loop)) && loop.expression) {
 		if (path.size >= 8 || path.has(decl)) return;
 		path.add(decl);
 		const item = strip(loop.expression);
 		if (!ts.isYieldExpression(item) || !item.asteriskToken || !item.expression) return;
 		const call = strip(item.expression), target = directGenerator(compiler, call);
 		if (!target || compiler.resolveSymbol(call.expression)?.declarations?.length !== 1) return;
-		const forwarded = [];
-		for (const arg of call.arguments) {
-			const value = input(arg);
-			if (!value || !wordValue(arg)) return;
-			forwarded.push(value.parameter === undefined ? value : inputs[value.parameter]);
+		// Compute relay-local words once, in declaration and argument order.
+		// Each expression sees only earlier immutable slots. Retain calls,
+		// checked conversions, division and external reads in the generator.
+		const visible = new Map(symbols.map((s, i) => [s, inputs[i]]));
+		const snapshot = expr => {
+			if (!wordValue(expr)) return;
+			const references = new Map();
+			const plain = node => {
+				node = strip(node);
+				if (--proof.remaining < 0 || !wordValue(node)) return false;
+				if (ts.isNumericLiteral(node)) return wordLiteral(compiler, node) !== undefined;
+				if (ts.isIdentifier(node)) {
+					const key = symbol(node);
+					if (!visible.has(key)) return false;
+					references.set(key, visible.get(key));
+					return true;
+				}
+				if (ts.isPrefixUnaryExpression(node))
+					return [k.PlusToken, k.MinusToken, k.TildeToken].includes(node.operator) && plain(node.operand);
+				return ts.isBinaryExpression(node) && [k.PlusToken, k.MinusToken, k.AsteriskToken,
+					k.AmpersandToken, k.BarToken, k.CaretToken].includes(node.operatorToken.kind) &&
+					plain(node.left) && plain(node.right);
+			};
+			const key = symbol(strip(expr));
+			if (key) return visible.get(key);
+			const literal = wordLiteral(compiler, expr);
+			if (literal !== undefined) return { literal };
+			if (setup.length >= 8 || !plain(expr)) return;
+			const slot = { expr, references };
+			setup.push(slot);
+			return slot;
+		};
+		let locals = 0;
+		for (const statement of statements.slice(0, -1)) {
+			if (!ts.isVariableStatement(statement) ||
+				(statement.declarationList.flags & ts.NodeFlags.BlockScoped) !== ts.NodeFlags.Const) return;
+			for (const decl of statement.declarationList.declarations) {
+				const key = symbol(decl.name);
+				if (++locals > 4 || !key || visible.has(key) || !isWord(bindings.get(decl)) || !decl.initializer) return;
+				const slot = snapshot(decl.initializer);
+				if (!slot) return;
+				visible.set(key, slot);
+			}
 		}
-		return rangePlan(compiler, target, forwarded, path);
+		const forwarded = call.arguments.map(snapshot);
+		if (forwarded.some(slot => !slot)) return;
+		return rangePlan(compiler, target, forwarded, proof);
 	}
     if (!loop || !(ts.isForStatement(loop) || ts.isWhileStatement(loop))) return;
     let parts = ts.isBlock(loop.statement) ? loop.statement.statements : [loop.statement];
@@ -216,7 +256,7 @@ function rangePlan(compiler, decl, inputs, path = new Set()) {
     const reversed = comparison === k.GreaterThanToken || comparison === k.GreaterThanEqualsToken;
     const inclusive = comparison === k.LessThanEqualsToken || comparison === k.GreaterThanEqualsToken;
 	const yieldsIndex = symbol(strip(yielded)) === index;
-    return { parameters, inputs, name, begin, limit, stride, addition, advanceFirst, yielded, yieldsIndex, condition, update,
+    return { parameters, inputs, setup, name, begin, limit, stride, addition, advanceFirst, yielded, yieldsIndex, condition, update,
         indexFirst: indexLeft !== reversed, inclusive, locals, guard, skipWhenTrue };
 }
 
@@ -239,54 +279,20 @@ function rangeGroupSize(compiler, plan, call) {
 	return count % 4 === 0 ? 4 : count % 2 === 0 ? 2 : 1;
 }
 
-const reductions = new Map([
-	['+', M.ADD], ['-', M.SUB], ['*', M.MUL], ['&', M.AND], ['|', M.OR], ['^', M.XOR],
-]);
-
-// Use the local accumulator as the primitive destination. Neither read
-// needs a snapshot: both operands are plain registers and the result is
-// discarded. Retain the original operation order, including signed wrap.
-function reduceRange(fn, node, index, plan, call, binary, advance) {
-	const body = node.statement;
-	const statement = ts.isBlock(body) && body.statements.length === 1 ? body.statements[0] : body;
-	if (fn.pure || !ts.isExpressionStatement(statement)) return;
-	const write = ts.skipParentheses(statement.expression);
-	if (!ts.isBinaryExpression(write) || !ts.isIdentifier(write.left)) return;
-	const compound = write.operatorToken.kind !== ts.SyntaxKind.EqualsToken;
-	const expr = compound ? write : ts.skipParentheses(write.right);
-	if (!ts.isBinaryExpression(expr) || !ts.isIdentifier(expr.left) || !ts.isIdentifier(expr.right)) return;
-	const { machine, checker } = fn.compiler;
-	const { operations, conversions, kinds } = machine.report;
-	const op = operations.get(expr), selector = reductions.get(op?.op);
-	if (!selector || ts.tokenToString(expr.operatorToken.kind) !== op.op + (compound ? '=' : '')) return;
-	if (![op.left, op.right, op.result, kinds.get(write.left)].every(isWord)) return;
-	for (const input of [write, expr, expr.left, expr.right]) {
-		const edge = conversions.get(input);
-		if (edge && (edge.mode || !isWord(edge.to) || edge.from && !isWord(edge.from))) return;
-	}
-	const target = fn.local(write.left);
-	if (!target?.mutable || target.cell || target.register === index) return;
-	const scalar = arg => {
-		const slot = fn.local(arg);
-		if (slot && !slot.cell && checker.isTypeAssignableTo(checker.getTypeAtLocation(arg), checker.getNumberType()))
-			return slot.register;
-	};
-	const left = scalar(expr.left), right = scalar(expr.right);
-	if (!(left === target.register && right === index || left === index && right === target.register)) return;
-	const group = rangeGroupSize(fn.compiler, plan, call);
-	for (let i = 0; i < group; ++i) {
-		if (i) advance();
-		binary(target.register, left, selector, right, expr);
-	}
-	return true;
-}
-
 export class GeneratorLanguage {
     constructor(compiler){this.compiler=compiler;}
     get protocol(){return this.compiler.collectionLanguage.protocol;}
     get lib(){return this.compiler.libraryLanguage;}
     equal(fn,value,constant,node){const result=fn.register(node);fn.emit(OP.EQ,result,value,fn.loadConstant(constant,node));return result;}
     suspend(fn,value,node,raw=false){const sent=fn.register(node),kind=fn.register(node);fn.emit(OP.GENERATOR_YIELD,sent,value,kind|(raw?65536:0));return {sent,kind};}
+	// The cursor returns undefined at exhaustion. Callers must prove that
+	// the completion value is unobserved or necessarily undefined.
+	cursor(fn, source, node) {
+		const value = fn.register(node), done = fn.register(node);
+		fn.emit(OP.GENERATOR_RESUME, value, 3, (1 << 16) | source, node);
+		fn.emit(OP.GENERATOR_RESUME, done, 4, (1 << 16) | source, node);
+		return { value, done };
+	}
     rangeLoop(fn, node, source) {
         if (fn.fixedRegisters) return;
         const op = fn.instructions.at(-1);
@@ -304,18 +310,28 @@ export class GeneratorLanguage {
         const word = n => ({ primitive: 6, bits: String(n >>> 0) });
 		const initial = begin.parameter === undefined ? begin : plan.inputs[begin.parameter];
 		fn.instructions[fn.instructions.length - 1] = initial.parameter === undefined
-			? [OP.CONST, index, this.compiler.constant(word(initial.literal), node), 0]
+			? [OP.CONST, index, this.compiler.constant(word(initial.literal ?? 0), node), 0]
 			: [OP.MOVE, index, args + initial.parameter, 0];
-		const inputs = plan.inputs.map(input => input.parameter === undefined
-			? fn.loadConstant(word(input.literal), node) : args + input.parameter);
+		const computed = new Map();
+		const resolve = input => input.expr ? computed.get(input) : input.parameter === undefined
+			? fn.loadConstant(word(input.literal), node) : args + input.parameter;
+		for (const slot of plan.setup) {
+			const scope = new Map();
+			for (const [key, input] of slot.references) scope.set(key, { register: resolve(input), mutable: false });
+			fn.scopes.push(scope);
+			computed.set(slot, fn.expression(slot.expr));
+			fn.scopes.pop();
+		}
+		// A computed start needs a separate writable induction slot. Other
+		// arguments and projections may still need its original value.
+		if (initial.expr) fn.emit(OP.MOVE, index, resolve(initial), 0, initial.expr);
+		const inputs = plan.inputs.map(resolve);
 		const read = input => input.parameter === undefined ? fn.loadConstant(word(input.literal), node) : inputs[input.parameter];
         const bound = read(limit), amount = read(stride);
         const more = fn.register(node), start = fn.instructions.length;
-        const binary = (dest, left, op, right, at) =>
-            fn.emit(OP.PRIMITIVE, dest, left, (6 | op << 8 | right << 16) >>> 0, at);
-        binary(more, indexFirst ? index : bound, inclusive ? M.LE : M.LT, indexFirst ? bound : index, condition);
+        wordBinary(fn, more, indexFirst ? index : bound, inclusive ? M.LE : M.LT, indexFirst ? bound : index, condition);
         const exhausted = fn.emit(OP.JUMP_FALSE, more);
-        const advance = () => binary(index, index, addition ? M.ADD : M.SUB, amount, update);
+        const advance = () => wordBinary(fn, index, index, addition ? M.ADD : M.SUB, amount, update);
         if (advanceFirst) advance();
         fn.scopes.push(new Map());
 		plan.parameters.forEach((parameter, i) => fn.bind(parameter.name, { register: inputs[i] }));
@@ -349,7 +365,7 @@ export class GeneratorLanguage {
 			record: { builtin: true }, start, value, exits: [exhausted],
 			advance: direct && pending ? advance : undefined,
 			reduce: direct && pending && !plan.locals.length && ts.isForOfStatement(node)
-				? () => reduceRange(fn, node, index, plan, call, binary, advance) : undefined,
+				? () => reduceWord(fn, node, index, rangeGroupSize(fn.compiler, plan, call), advance) : undefined,
 		};
         // AsyncFromSync also runs both jobs on exhaustion. Define the dead
         // value on that edge without evaluating the source yield expression.

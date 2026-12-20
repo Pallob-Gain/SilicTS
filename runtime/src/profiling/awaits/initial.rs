@@ -1,6 +1,9 @@
 // SilicTS initial native await diagnostics. Project license not selected.
 use super::{AwaitProfile, Stamp};
-use crate::{aot, async_state::Task};
+use crate::{
+    aot,
+    async_state::{SavedRegisters, SavedSlot, Task},
+};
 use std::rc::Rc;
 
 type Site = (usize, usize);
@@ -8,6 +11,7 @@ type Site = (usize, usize);
 pub(crate) struct Sample {
     pub site: Site,
     pub timer: bool,
+    pub private: Option<(bool, usize, usize)>,
     pub start: Stamp,
 }
 
@@ -54,6 +58,53 @@ impl Interval {
     }
 }
 
+/// Totals for a single private child's first real suspension per call.
+/// Slot counts include initialized undefined and exclude empty holes.
+/// Capacity includes any hidden caller prefix in the backing allocation.
+/// Saved bytes count the queued payload outside the task header.
+#[derive(Default)]
+pub struct PrivateFrames {
+    pub count: u64,
+    pub occupied: u64,
+    pub width: u64,
+    pub capacity: u64,
+    pub saved_bytes: u64,
+    pub first_ticks: u64,
+    pub later_ticks: u64,
+}
+
+impl PrivateFrames {
+    fn record(&mut self, saved: &SavedRegisters, width: usize, capacity: usize, ticks: u64) {
+        use std::mem::size_of_val;
+        let (occupied, bytes) = match saved {
+            SavedRegisters::Dense(data, _) => (data.iter().flatten().count(), size_of_val(&**data)),
+            SavedRegisters::Sparse { slots, .. } => {
+                // A ready child only transfers individual occupied slots.
+                // Runs and word arrays are reserved for pending frames.
+                debug_assert!(slots
+                    .iter()
+                    .all(|s| matches!(s, SavedSlot::Value(a, b, _) if a == b)));
+                (slots.len(), size_of_val(&**slots))
+            }
+            SavedRegisters::Single { kind, .. } => (usize::from(*kind != 0), 0),
+            SavedRegisters::Inline { kinds, .. } => {
+                (usize::from(*kinds != 0) + usize::from(*kinds >> 4 != 0), 0)
+            }
+            SavedRegisters::Words { .. } => unreachable!("pending frame in ready child"),
+        };
+        if self.count == 0 {
+            self.first_ticks = ticks;
+        } else {
+            self.later_ticks = self.later_ticks.saturating_add(ticks);
+        }
+        self.count = self.count.saturating_add(1);
+        self.occupied = self.occupied.saturating_add(occupied as u64);
+        self.width = self.width.saturating_add(width as u64);
+        self.capacity = self.capacity.saturating_add(capacity as u64);
+        self.saved_bytes = self.saved_bytes.saturating_add(bytes as u64);
+    }
+}
+
 struct Queued {
     order: u64,
     completion: usize,
@@ -68,6 +119,8 @@ struct Queued {
 pub(crate) struct InitialAwaits {
     child: Option<Site>,
     timer: Option<Site>,
+    private: Option<Site>,
+    frames: [PrivateFrames; 2],
     declined: Option<(Site, u64, Stamp)>,
     queued: Option<Queued>,
     entering: Option<(bool, Stamp)>,
@@ -82,7 +135,12 @@ impl InitialAwaits {
 
     pub(crate) fn finish(&mut self, sample: Sample, mode: usize, status: i32, task: Option<&Task>) {
         let end = Stamp::start();
-        let Sample { site, timer, start } = sample;
+        let Sample {
+            site,
+            timer,
+            private,
+            start,
+        } = sample;
         // The only permitted retry of a scalar decline is the ordinary
         // await at the same PC. Take timestamps before updating counters.
         let prior = self.declined.take();
@@ -105,6 +163,24 @@ impl InitialAwaits {
         let Some(task) = task.filter(|_| status == aot::SUSPENDED) else {
             return;
         };
+        // Classify by the original arena, never by how the payload was
+        // packed. Count direct awaits as well as retries after a decline.
+        // Read saved storage after the park timestamp, without cloning roots.
+        if let Some((shared, width, capacity)) = private {
+            if task.waiting.is_none()
+                && task.ready_order != 0
+                && (task.function, task.await_pc) == site
+                && self.private.is_none_or(|old| old == site)
+            {
+                self.private = Some(site);
+                self.frames[usize::from(!shared)].record(
+                    &task.registers,
+                    width,
+                    capacity,
+                    start.elapsed_at(end),
+                );
+            }
+        }
         if let Some(child) = &mut self.queued {
             // A private join shares completion identity. A regular waiter
             // instead has a waiting reference to the child's promise.
@@ -165,10 +241,23 @@ impl InitialAwaits {
 }
 
 impl AwaitProfile {
-    /// First immediate scalar child suspension and first successful initial
-    /// timer await since reset. Later samples must match the selected site.
-    pub fn initial_sites(&self) -> [(&'static str, Option<(usize, usize)>); 2] {
-        [("child", self.initial.child), ("timer", self.initial.timer)]
+    /// First scalar decline followed by suspension, initial ready timer,
+    /// and private ready child since reset. Each selects its own site.
+    pub fn initial_sites(&self) -> [(&'static str, Option<(usize, usize)>); 3] {
+        [
+            ("child", self.initial.child),
+            ("timer", self.initial.timer),
+            ("private", self.initial.private),
+        ]
+    }
+
+    /// First and later private park ticks overlap the ordinary child-park
+    /// interval when the caller retries a declined scalar await.
+    pub fn private_frames(&self) -> [(&'static str, &PrivateFrames); 2] {
+        [
+            ("shared", &self.initial.frames[0]),
+            ("separate", &self.initial.frames[1]),
+        ]
     }
 
     /// First sample, later sample count and later ticks. Missing phases
@@ -206,6 +295,7 @@ mod tests {
         let sample = |pc| Sample {
             site: (1, pc),
             timer: false,
+            private: None,
             start: Stamp::start(),
         };
         let decline = |p: &mut InitialAwaits| {

@@ -1134,7 +1134,7 @@ fn requirements(
                     }
                     Operation::Value { opcode: 12, b, .. } => require(b, Kind::Bool, &mut need),
                     Operation::Value { opcode: 13 | 93, b, .. } => require(b, Kind::Number, &mut need),
-                    Operation::Value { opcode: 55, b: 35 | 96 | 104 | 111 | 112 | 113, c, .. }
+                    Operation::Value { opcode: 55, b: 32 | 35 | 96 | 104 | 111 | 112 | 113, c, .. }
                         if c >> 16 == 1 && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION =>
                     {
                         let input = c & 0xffff;
@@ -1462,6 +1462,14 @@ fn infer_values(
                         55 if matches!(b, 96 | 104 | 111 | 112 | 113) && c >> 16 == 1
                             && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION =>
                             fp::unary_result(b, kinds[c & 0xffff], program.machine_numbers()),
+                        // TRUTHY of an exact scalar is a native comparison. A
+                        // later conflicting input revokes the whole chain.
+                        55 if b == 32 && c >> 16 == 1 && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION =>
+                            match kinds[c & 0xffff] {
+                                Kind::Bottom => Kind::Bottom,
+                                kind if kind.native() => Kind::Bool,
+                                _ => Kind::Dynamic,
+                            },
                         // A direct Number conversion needs a native input.
                         // Revoke the result as soon as any input becomes dynamic.
                         55 if b == 35 && c >> 16 == 1 && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION =>
@@ -1623,6 +1631,10 @@ fn pure(operation: Operation, kinds: &[Kind], program: &Program, nonzero: &[bool
         Operation::Value { opcode: 55, a, b: selector @ (96 | 104 | 111 | 112 | 113), c } => {
             program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION && c >> 16 == 1
                 && kinds[a].native() && kinds[a] == fp::unary_result(selector, kinds[c & 0xffff], program.machine_numbers())
+        }
+        Operation::Value { opcode: 55, a, b: 32, c } => {
+            program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION && c >> 16 == 1
+                && kinds[a] == Kind::Bool && kinds[c & 0xffff].native()
         }
         Operation::Value { opcode: 55, a, b: 35, c } => {
             program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION && c >> 16 == 1
@@ -1842,6 +1854,7 @@ fn scalar_frame_step(f: &Function, pc: usize, pure: &[bool], kinds: &[Kind], cha
         Operation::Value { opcode: 3, a, b, .. }
             if !chain && matches!(f.verified_tags.get(a), Some(Some(4 | 5)))
                 && f.verified_tags.get(a) == f.verified_tags.get(b) => true,
+        Operation::Value { opcode: 55, b: 32, .. } => pure[pc],
         Operation::Value { opcode: 0 | 3..=13 | 60 | 68..=70, a, .. } =>
             pure[pc] && kinds[a].native(),
         Operation::Value { opcode, a, .. } if f.clock_binding(op).is_some() =>
@@ -1893,6 +1906,59 @@ struct AwaitRelease {
     keep_roots: bool,
     scan_end: Option<usize>,
     window: Option<(usize, usize)>,
+}
+
+// A mixed function can alternate between two scalar sites even when
+// captured values survive elsewhere. Reuse another site's completed
+// sweep only for an exact predecessor. All intervening paths must be
+// pure, and both sites must clear exactly the same possible owners.
+// An unrelated entry still performs the ordinary release in full.
+fn await_predecessors(
+    f: &Function, pure: &[bool], kinds: &[Kind], ready: &[usize], releases: &[AwaitRelease],
+) -> Vec<usize> {
+    use uvm_runtime::aot::AWAIT_READY_DISCARD;
+    if releases.is_empty() || ready.is_empty() || f.blocks.len() > u16::MAX as usize {
+        return Vec::new();
+    }
+    let eligible = |pc: usize| {
+        let Operation::Value { opcode: 42, a, .. } = f.blocks[pc].operation else { return None; };
+        if !matches!(ready[pc], NATIVE_AWAIT | AWAIT_READY_DISCARD) || !f.storage_free(a) {
+            return None;
+        }
+        // The operand occupies the low byte and is never an owner.
+        releases[pc].window.map(|(word, bits)| (word & !255, bits))
+    };
+    let mut pred = vec![0; f.blocks.len()];
+    let mut visited = vec![[usize::MAX; 2]; f.blocks.len()];
+    let mut budget = 1_000_000;
+    for start in 0..f.blocks.len() {
+        let Some(window) = eligible(start) else { continue };
+        if start + 1 == f.blocks.len() { continue; }
+        let mut work = vec![(start + 1, true)];
+        let mut destinations = Vec::new();
+        while let Some((pc, clean)) = work.pop() {
+            if budget == 0 { return pred; }
+            budget -= 1;
+            if visited[pc][clean as usize] == start { continue; }
+            visited[pc][clean as usize] = start;
+            let op = f.blocks[pc].operation;
+            if matches!(op, Operation::Value { opcode: 42, .. }) {
+                if clean && pc != start && eligible(pc) == Some(window) {
+                    destinations.push(pc);
+                }
+                continue;
+            }
+            let next_clean = clean && pure[pc] && scalar_frame_step(f, pc, pure, kinds, false)
+                && f.releases_at(pc).next().is_none();
+            crate::values::successors(f, pc, |next| work.push((next, next_clean)));
+        }
+        for dest in destinations {
+            if visited[dest][0] != start {
+                pred[dest] = start + 1;
+            }
+        }
+    }
+    pred
 }
 
 impl AwaitRelease {
@@ -3353,6 +3419,16 @@ fn emit_scalar(
         writeln!(out, "  %left_{pc} = load {left_type}, ptr %r{b}").unwrap();
         if opcode == 60 && program.machine_numbers() {
             machine_plan::emit(out, c, kinds, b, pc, plan)
+        } else if opcode == 55 && selector == 32 {
+            // Ordered nonzero rejects NaN and both signs of zero. Integer
+            // lanes keep their source width, including high bits of u64.
+            let op = if matches!(left_type, "float" | "double") {
+                format!("fcmp one {left_type} %left_{pc}, 0.0")
+            } else {
+                format!("icmp ne {left_type} %left_{pc}, 0")
+            };
+            writeln!(out, "  %truthy_{pc} = {op}").unwrap();
+            format!("%truthy_{pc}")
         } else if opcode == 55 && selector != 35 {
             fp::emit_unary(out, selector, kinds[b], pc)
         } else if opcode == 55 || (opcode == 60 && primitive::decode(c).1 == 0) {
@@ -3976,6 +4052,8 @@ pub(super) fn emit(
     let await_releases = if single && !function.suspensions.is_empty() {
         await_releases(function)
     } else { Vec::new() };
+    let predecessor = await_predecessors(function, &analysis.pure, &analysis.kinds,
+        &analysis.ready_awaits, &await_releases);
     let scale_regions = (single && xtensa).then(|| scaling::regions(function));
     let arithmetic = arithmetic::plan(program, function);
     let sites = check_sites(function, analysis, kernels);
@@ -4671,6 +4749,10 @@ pub(super) fn emit(
             let (dst, input) = if await_mode == uvm_runtime::aot::AWAIT_READY_DISCARD {
                 await_releases.get(pc).copied().unwrap_or_default().discard_operands(a, b)
             } else { (a, b) };
+            let prior = predecessor.get(pc).copied().unwrap_or(0);
+            let await_mode = if prior != 0 && await_mode == uvm_runtime::aot::AWAIT_READY_DISCARD {
+                uvm_runtime::aot::AWAIT_READY_PAIR | prior
+            } else { await_mode };
             writeln!(out, "  ; silicts-pc {pc}\n  %ready_{pc} = call i32 @uvm_aot_await(ptr %ctx, i32 {dst}, i32 {input}, i32 {})", await_mode).unwrap();
             // Keep the common ready edge adjacent to its continuation.
             // A decline still spills every required scalar before retrying.
@@ -7867,6 +7949,39 @@ mod tests {
         assert_eq!(operands(&f), (window, AWAIT_READY_WINDOW | (1 << 30) | 1));
         f.suspensions[0].dead = 0;
         assert_eq!(operands(&f), (48, AWAIT_READY_WINDOW));
+    }
+
+    #[test]
+    fn paired_await_needs_identical_releases_and_every_path_clean() {
+        use uvm_runtime::aot::{AWAIT_READY_DISCARD, AWAIT_READY_WINDOW};
+        let mut f = function(vec![
+            op(42, 2, 0, 0),
+            Operation::Branch { register: 0, when_false: 3 },
+            op(3, 3, 0, 0),
+            op(42, 3, 0, 0),
+            Operation::Branch { register: 0, when_false: 0 },
+            Operation::Return { register: 1 },
+        ], 4);
+        f.verified_tags = vec![Some(2), None, Some(2), Some(2)];
+        let ready = [AWAIT_READY_DISCARD, 0, 0, NATIVE_AWAIT, 0, 0];
+        let kinds = [Kind::Bool, Kind::Dynamic, Kind::Bool, Kind::Bool];
+        let mut pure = [true; 6];
+        let mut releases = [AwaitRelease::default(); 6];
+        releases[0].window = Some((256, AWAIT_READY_WINDOW | (1 << 30)));
+        releases[3].window = releases[0].window;
+        let check = |f: &Function, pure: &[bool], releases: &[AwaitRelease]| {
+            let pred = await_predecessors(f, pure, &kinds, &ready, releases);
+            (pred[0], pred[3])
+        };
+        assert_eq!(check(&f, &pure, &releases), (4, 1));
+        pure[2] = false;
+        assert_eq!(check(&f, &pure, &releases), (4, 0));
+        pure[2] = true;
+        releases[0].window = Some((0, AWAIT_READY_WINDOW));
+        assert_eq!(check(&f, &pure, &releases), (0, 0));
+        releases[0].window = releases[3].window;
+        f.verified_tags[2] = None;
+        assert_eq!(check(&f, &pure, &releases), (0, 0));
     }
 
     #[test]

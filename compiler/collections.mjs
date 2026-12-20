@@ -353,9 +353,8 @@ export class CollectionLanguage {
 	// local const aliases. Every alias must end in ordinary field reads.
 	// Compare spelling as well as symbol to reject shorthand escapes,
 	// shadowing and capture across a function boundary.
-	privateStep(fn,node,iterator){
-		if(!this.compact||!fn.loops.length||fn.fixedRegisters||
-			fn.generator||fn.expressionValues||node.questionDotToken)return;
+	privateReads(fn, node) {
+		if (!this.compact || fn.fixedRegisters || fn.generator || fn.expressionValues || node.questionDotToken) return;
 		const uses = [], pending = [node];
 		for (let index = 0; index < pending.length; index++) {
 			const initializer = pending[index], declaration = initializer.parent;
@@ -394,13 +393,25 @@ export class CollectionLanguage {
 			};
 			if (unsafe(list.parent.parent)) return;
 		}
-		if (!uses.length) return;
-		// Snapshot *both* fields before another alias can advance the
-		// cursor or mutate the collection, even when value is undefined.
-		const step=this.cursor(fn,iterator,node);
-		const reads=fn.cursorReads??=new WeakMap();
-		for(const use of uses)reads.set(use,step[use.name.text]);
+		if (uses.length) return uses;
+	}
+	// Snapshot both fields before another alias can advance the cursor
+	// or mutate the collection, even when value is undefined.
+	bindStep(fn, uses, step) {
+		const reads = fn.cursorReads ??= new WeakMap();
+		for (const use of uses) reads.set(use, step[use.name.text]);
 		return step.done;
+	}
+	generatorStep(fn, node, receiver) {
+		const uses = this.privateReads(fn, node);
+		if (!uses) return;
+		const info = this.compiler.controlFlowLanguage.plainGeneratorInfo(fn, receiver);
+		// The scalar cursor discards return values. A previous return(v)
+		// can yield inside finally and deliver v on a later next().
+		if (!info || (info.returnsValue || info.cleanup) && uses.some(use => use.name.text === 'value')) return;
+		this.protocol.use(fn, node);
+		const source = this.cursorReceiver(fn, receiver);
+		return this.bindStep(fn, uses, this.compiler.generatorLanguage.cursor(fn, source, node));
 	}
 	// A no-argument built-in next() only reads the receiver binding. Its
 	// single-slot window can use an immutable local for both projections,
@@ -435,6 +446,9 @@ export class CollectionLanguage {
 		if(!ts.isPropertyAccessExpression(expression))return;
 		const receiver=expression.expression,name=expression.name.text,type=this.compiler.checker.getTypeAtLocation(receiver),kind=this.kind(type);
 		const iteration=['keys','values','entries'].includes(name)&&(kind==='map'||kind==='set'||this.lib.array(type)||this.compiler.bufferLanguage.isType(type));
+		if (kind === 'protocol' && name === 'next' && !node.arguments.length &&
+			!expression.questionDotToken && node.expression === expression && ts.isIdentifier(receiver))
+			return this.generatorStep(fn, node, receiver);
 		if((!kind&&!iteration)||kind==='protocol')return;
 		if((node.questionDotToken||expression.questionDotToken)&&!fn.expressionValues?.has(unwrapValue(receiver)))fn.fail(node,'Optional collection method calls must use the supported optional-chain path');
 		const args=[...node.arguments];if(args.some(ts.isSpreadElement))fn.fail(node,'Spread collection method arguments are unsupported');
@@ -444,7 +458,8 @@ export class CollectionLanguage {
 		if(kind==='iterator'){
 			if(name!=='next'||args.length>1)fn.fail(node,'Built-in iterators support next(value?) only; custom iterator protocols are unsupported');
 			for(const arg of args)fn.expression(arg);
-			return this.privateStep(fn,node,object)??this.op(fn,COLLECTION.NEXT,[object],node);
+			const uses = this.privateReads(fn, node);
+			return uses ? this.bindStep(fn, uses, this.cursor(fn, object, node)) : this.op(fn,COLLECTION.NEXT,[object],node);
 		}
 		if(name==='forEach')return this.forEach(fn,kind,object,args,node);
 		const operations=kind==='map'?{get:[COLLECTION.MAP_GET,1],set:[COLLECTION.MAP_SET,2],has:[COLLECTION.MAP_HAS,1],delete:[COLLECTION.MAP_DELETE,1],clear:[COLLECTION.MAP_CLEAR,0]}:

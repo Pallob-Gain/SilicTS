@@ -225,11 +225,33 @@ impl Registers {
         self.base != 0
     }
 
-    // The queued continuation now owns the entire live scalar payload.
-    // Keep the allocation and every caller root in the hidden prefix.
-    pub(super) fn discard_child(&mut self) {
-        debug_assert!(self.is_child());
+    #[cfg(feature = "profiling")]
+    pub(super) fn profile_capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+
+    pub(super) const JOB_SLOT_LIMIT: usize = 2048 / std::mem::size_of::<Option<Value>>();
+
+    pub(super) fn can_recycle_for(&self, len: usize) -> bool {
+        !self.is_child() && len <= Self::JOB_SLOT_LIMIT && self.slots.capacity() >= len
+    }
+
+    pub(super) fn has_vacant_arena(&self) -> bool {
+        self.slots.is_empty() && self.slots.capacity() != 0
+    }
+
+    // Packed jobs have taken all surviving owners. Preserve the hidden
+    // caller prefix, if any. A parked root can hand its vacant allocation
+    // to a ready child, without retaining a large synchronous high-water mark.
+    pub(super) fn discard_packed(&mut self, reuse: usize) {
         self.slots.truncate(self.base);
+        if reuse != 0 {
+            debug_assert_eq!(self.base, 0);
+            debug_assert!(self.can_recycle_for(reuse));
+            if self.slots.capacity() > Self::JOB_SLOT_LIMIT {
+                self.slots.shrink_to(reuse);
+            }
+        }
     }
 
     /// Most async callees complete on their initial call. They can share
@@ -256,6 +278,47 @@ impl Registers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn async_child_private_ready_reuses_a_vacant_parent_arena() {
+        use crate::async_state::SavedRegisters;
+        let cell = Rc::new(std::cell::RefCell::new(Value::Bool(true)));
+        let mut registers = Registers::from(Vec::with_capacity(388));
+        registers.slots.resize_with(29, || None);
+        registers[0] = Some(Value::Cell(cell.clone()));
+        registers[1] = Some(Value::Cell(cell.clone()));
+        registers[6] = Some(Value::Number(-0.));
+        let (caller, _, frame) = registers.enter_callback(54).unwrap();
+        frame[0] = Some(Value::Cell(cell.clone()));
+        for index in [2, 24, 29, 33, 34] { frame[index] = Some(Value::Number(index as f64)); }
+        frame[38] = Some(Value::String("ready".into()));
+        let child = SavedRegisters::pack_ready(frame, 5, false).unwrap();
+        assert!(matches!(&child, SavedRegisters::Sparse { slots, .. } if slots.len() == 7));
+        assert!(frame.iter().all(Option::is_none));
+        registers.discard_packed(0);
+        registers.leave(caller);
+        assert_eq!(registers.len(), 29);
+        let parent = SavedRegisters::pack_ready(&mut registers, 0, false).unwrap();
+        assert!(matches!(&parent, SavedRegisters::Sparse { slots, .. } if slots.len() == 3));
+        registers.discard_packed(54);
+        assert_eq!(Rc::strong_count(&cell), 4);
+        let mut spare = registers.into_empty();
+        assert!(spare.capacity() >= 54 && spare.capacity() < 388);
+        let ptr = spare.as_ptr();
+        let (mut child, bytes) = child.resume_into(&mut [], &mut spare).unwrap();
+        assert_eq!((child.as_ptr(), child.len(), bytes), (ptr, 54, 5));
+        assert!(matches!(&child[0], Some(Value::Cell(v)) if Rc::ptr_eq(v, &cell)));
+        assert_eq!(child[34], Some(Value::Number(34.)));
+        assert!(child[37].is_none() && child[53].is_none());
+        child.clear();
+        assert_eq!(Rc::strong_count(&cell), 3);
+        let (parent, bytes) = parent.resume_into(&mut [(1, Value::Bool(false))], &mut child).unwrap();
+        assert_eq!((parent.as_ptr(), parent.len(), bytes), (ptr, 29, 0));
+        assert_eq!(Rc::strong_count(&cell), 2);
+        assert!(matches!(parent[6], Some(Value::Number(x)) if x.to_bits() == (-0.0f64).to_bits()));
+        drop(parent);
+        assert_eq!(Rc::strong_count(&cell), 1);
+    }
+
     #[test]
     fn nested_async_suspension_detaches_only_child_and_preserves_owner_capacity() {
         let mut regs = Registers::from(vec![Some(Value::Bool(true)), Some(Value::Null)]);

@@ -2567,6 +2567,9 @@ pub const AWAIT_READY_SCALAR_FRAME: usize = 4;
 /// As DISCARD, with no managed destination or dead roots at this site.
 /// The rest of the frame may be managed. Keep full scheduler admission.
 pub const AWAIT_READY_KEEP_ROOTS: usize = 5;
+/// DISCARD with an additional verified continuation. Only that resume PC
+/// may reuse its completed release window. Low 16 bits are the resume PC.
+pub const AWAIT_READY_PAIR: usize = 1 << 16;
 /// An ordinary fully spilled await with an immediate-only cleanup window.
 /// c[30:0] and b[31:16] are a most-significant-first mask starting at
 /// b[15:8]. b[7:0] remains the operand. A queued job uses the full mask.
@@ -2583,9 +2586,19 @@ pub unsafe extern "C" fn uvm_aot_await(ctx: *mut Context, a: u32, b: u32, c: u32
     let mut m = machine(ctx);
     #[cfg(feature = "profiling")]
     let sample = m.profile_await_start();
-    if m.await_repeat_fast(a as usize, b as usize, c as usize) {
+    let pair = c >> 16 == (AWAIT_READY_PAIR >> 16) as u32;
+    let mode = if pair { AWAIT_READY_DISCARD as u32 } else { c };
+    let probe = if pair && m.resume_pc() == usize::from(c as u16) {
+        AWAIT_READY_SCALAR_FRAME
+    } else {
+        mode as usize
+    };
+    if m.await_repeat_fast(a as usize, b as usize, probe) {
         OK
     } else {
+        // A missed proof, expired quota or due checkpoint must still
+        // perform the original site's complete first-entry cleanup.
+        let c = mode;
         let status = await_general(&mut m, a, b, c);
         #[cfg(feature = "profiling")]
         if let Some(sample) = sample {

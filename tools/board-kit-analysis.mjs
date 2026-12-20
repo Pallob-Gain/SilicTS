@@ -273,8 +273,27 @@ export function renderReport(report) {
 				p.phases['handoff-active'].count + ' adjacent resumes. Timer sleep is excluded.');
 			if (name === 'async-controls') lines.push('', 'Repeated ready awaits took the fast path ' +
 				p.outcomes['repeat-fast'] + ' times and the general path ' + p.outcomes['repeat-general'] + ' times.');
+			if (p.nativeRoundTripUs) {
+				const { first, median, p10, p90 } = p.nativeRoundTripUs;
+				lines.push('', 'One offline interface query took ' + fmt(first) +
+					' µs on first use, including worker startup. The median for rounds 2–26 was ' +
+					fmt(median) + ' µs (p10–p90 ' + fmt(p10) + '–' + fmt(p90) + ' µs).');
+			}
 			if (p.initial) for (const [kind, site] of Object.entries(p.initial.sites)) {
 				if (!site) continue;
+				if (kind === 'private') {
+					lines.push('', 'Private child in function ' + site.function + ' at PC ' + site.pc +
+						'. Slot and byte columns show per-park means. Arena capacity includes the caller. ' +
+						'Saved bytes exclude the task header. Park timings can overlap child-park above.',
+						'', '| Storage | Parks | Occupied slots | Frame slots | Arena slots | Saved bytes | First cycles | Mean later cycles |',
+						'|---|---:|---:|---:|---:|---:|---:|---:|');
+					for (const [storage, t] of Object.entries(p.initial.frames)) {
+						const n = t.count;
+						lines.push('| ' + [storage, n, fmt(t.occupied / n), fmt(t.width / n), fmt(t.capacity / n),
+							fmt(t.savedBytes / n), n ? t.firstCycles : '—', n > 1 ? fmt(t.laterCycles / (n - 1)) : '—'].join(' | ') + ' |');
+					}
+					continue;
+				}
 				const timer = kind === 'timer';
 				lines.push('', (timer ? 'Initial timer await' : 'First child suspension') +
 					' in function ' + site.function + ' at PC ' + site.pc + '. ' +

@@ -293,12 +293,13 @@ mod tests {
         assert!(runtime.native.asynchronous.consume_repeated_discard().unwrap());
         assert!(runtime.await_profile().outcomes().any(|(_, n)| n != 0));
         runtime.native.asynchronous.await_profile.initial.finish(
-            awaits::Sample { site: (0, 1), timer: true, start: awaits::Stamp::start() },
+            awaits::Sample { site: (0, 1), timer: true, private: None, start: awaits::Stamp::start() },
             crate::aot::AWAIT_READY_DISCARD, crate::aot::OK, None,
         );
         assert_eq!(runtime.await_profile().initial_sites()[1].1, Some((0, 1)));
         runtime.reset_profile();
         assert!(runtime.await_profile().initial_sites().iter().all(|(_, site)| site.is_none()));
+        assert!(runtime.await_profile().private_frames().iter().all(|(_, f)| f.count == 0));
         assert!(runtime.await_profile().initial_timings().all(|(_, first, n, ticks)| (first, n, ticks) == (None, 0, 0)));
         assert!(runtime.await_profile().outcomes().all(|(_, n)| n == 0));
         assert!(runtime.await_profile().timings().all(|(_, n, ticks)| (n, ticks) == (0, 0)));

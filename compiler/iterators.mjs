@@ -2,6 +2,7 @@
 import ts from 'typescript';
 import { OP, REP } from './opcodes.mjs';
 import { VALUE } from './library.mjs';
+import { postfixWord, reduceWord } from './iterator-words.mjs';
 
 export const ITERATION = Object.freeze({ IS_OBJECT:220, IS_CALLABLE:221, TYPE_ERROR:222 });
 export class IteratorLanguage {
@@ -401,9 +402,15 @@ export class IteratorLanguage {
 		// iterator state here, before the loop's back edge and first await.
 		for (const statement of setup) fn.variables(statement.declarationList);
 		const immediate = sync && !node.awaitModifier;
-		const done = immediate ? undefined : fn.register(node), value = fn.register(node), ready = [], exits = [];
+		const value = fn.register(node), ready = [], exits = [];
 		const start = fn.instructions.length;
-		let resumed;
+		// A two-way result already has a boolean discriminator. Keep that
+		// exact comparison across suspension, even if peers change its inputs.
+		const useTest = !immediate && !guardedStep && steps.length === 2 &&
+			steps[0].guard && steps[0].done !== steps[1].done;
+		let done = immediate || useTest ? undefined : fn.register(node), resumed;
+		const scalarItem = !fn.fixedRegisters && (yieldsBoolean || yieldedKind === 6);
+		const reduce = scalarItem && !yieldsBoolean ? () => reduceWord(fn, node, value) : undefined;
 		for (const step of steps) {
 			if (step === guardedStep) {
 				const fast = fn.emit(OP.JUMP_FALSE, fn.condition(gate));
@@ -414,34 +421,39 @@ export class IteratorLanguage {
 				if (flag) fn.patch(skip);
 			}
 			for (const statement of step.before) fn.variables(statement.declarationList);
-			const skip = step.guard && fn.emit(OP.JUMP_FALSE, fn.condition(step.guard));
+			const test = step.guard && fn.condition(step.guard);
+			const skip = step.guard && fn.emit(OP.JUMP_FALSE, test);
+			if (useTest && step.guard) done = test;
 			for (const statement of step.inside) fn.variables(statement.declarationList);
-			if (!immediate) fn.emit(OP.CONST, done, this.compiler.constant(step.done, node));
+			if (!immediate && !useTest) fn.emit(OP.CONST, done, this.compiler.constant(step.done, node));
 			// Snapshot the yield before suspension. Evaluate a final value for
 			// effects but publish the same scalar kind on every incoming path.
 			if (step.done) {
 				if (step.value) fn.discardExpression(step.value);
 				if (immediate) exits.push(fn.emit(OP.JUMP));
 				else fn.emit(OP.CONST, value, this.compiler.constant(yieldsBoolean ? false : yieldedKind === 0 ? 0 : { primitive: yieldedKind, bits: '0' }, node));
-			} else fn.emit(OP.MOVE, value, fn.expression(step.value));
+			} else if (!postfixWord(fn, value, step.value)) fn.emit(OP.MOVE, value, fn.expression(step.value));
 			if (step.guard) {
 				if (!immediate || !step.done) ready.push(fn.emit(OP.JUMP));
 				fn.patch(skip);
 			}
 		}
 		for (const jump of ready) fn.patch(jump);
-		if (immediate) return { record: { noClose: true }, start, value, exits };
+		if (immediate) return { record: { noClose: true }, start, value, exits, scalarItem, reduce };
 		// A boolean always resumes unchanged. Keep its native type across
 		// the checkpoint instead of branching on an opaque await result.
 		if (sync && node.awaitModifier) this.awaitPair(fn, value, done, node);
 		else if (!sync) fn.emit(OP.AWAIT, fn.register(node), done, 0, node);
-		const enter = fn.emit(OP.JUMP_FALSE, done);
-		exits.push(fn.emit(OP.JUMP));
-		fn.patch(enter);
+		if (useTest && !steps[0].done) exits.push(fn.emit(OP.JUMP_FALSE, done));
+		else {
+			const enter = fn.emit(OP.JUMP_FALSE, done);
+			exits.push(fn.emit(OP.JUMP));
+			fn.patch(enter);
+		}
 		if (resumed !== undefined) fn.patch(resumed); // The original method already supplied its await.
 		// AsyncFromSync still queues one close job for an absent return().
 		const record = sync && node.awaitModifier ? { builtin: true, awaiting: true } : { noClose: true };
-		return { record, start, value, exits };
+		return { record, start, value, exits, scalarItem, reduce };
 	}
 	privateLoop(fn, node, source, proof) {
 		this.use(fn, node);

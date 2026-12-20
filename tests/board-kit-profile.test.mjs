@@ -22,6 +22,7 @@ function capture(entry) {
 	const sampled = entry === 'extended' || entry === 'async';
 	rows.push('Await site=child ' + (sampled ? 'function=5 pc=56' : 'none'));
 	rows.push('Await site=timer ' + (sampled ? 'function=3 pc=0' : 'none'));
+	rows.push('Await site=private ' + (entry === 'extended' ? 'function=5 pc=56' : 'none'));
 	for (const phase of ['decline', 'spill', 'child-park', 'parent-park', 'child-platform',
 		'child-restore', 'child-entry', 'timer-ready', 'timer-platform']) {
 		const platform = phase.endsWith('-platform');
@@ -29,6 +30,13 @@ function capture(entry) {
 		const later = sampled ? (platform ? 2 : 25) : 0;
 		rows.push('Await initial=' + phase + ' first=' + first + ' first_cycles=' + first * 720 +
 			' later=' + later + ' later_cycles=' + later * 40);
+	}
+	for (const storage of ['shared', 'separate']) {
+		const count = entry === 'extended' ? (storage === 'shared' ? 24 : 1) : 0;
+		rows.push('Await frames=' + storage + ' count=' + count + ' occupied=' + (count * 7) +
+			' width=' + (count * 54) + ' capacity=' + count * (storage === 'shared' ? 388 : 54) +
+			' saved_bytes=' + (count * 168) + ' first_cycles=' + (count ? 50 : 0) +
+			' later_cycles=' + Math.max(0, count - 1) * 20);
 	}
 	for (const phase of ['consume', 'prune', 'release', 'between-jobs', 'collector', 'storage', 'pick',
 		'handoff-pick', 'handoff-active']) {
@@ -52,7 +60,7 @@ test('diagnostics use adjacent active cycles only and keep the timing verdict in
 	assert.equal(diagnosticJob('async').capture.script[0].at, 'BENCH 26 async-steady-us ');
 	assert.equal(diagnostics.extended.pickShare, undefined);
 	assert.equal(diagnostics.async.pickShare, undefined);
-	assert.deepEqual(diagnostics.main.initial.sites, { child: null, timer: null });
+	assert.deepEqual(diagnostics.main.initial.sites, { child: null, timer: null, private: null });
 	assert.deepEqual(diagnostics.extended.initial.sites.child, { function: 5, pc: 56 });
 	assert.deepEqual(diagnostics.async.initial.sites.timer, { function: 3, pc: 0 });
 	assert.deepEqual(diagnostics.extended.initial.timings['child-platform'],
@@ -62,11 +70,28 @@ test('diagnostics use adjacent active cycles only and keep the timing verdict in
 	assert.match(md, /12% of active handoff cycles/);
 	assert.match(md, /averaged 41 cycles in the guard/);
 	assert.match(md, /First child suspension in function 5 at PC 56/);
+	assert.match(md, /Private child in function 5 at PC 56/);
+	assert.ok(md.includes('| shared | 24 | 7 | 54 | 388 | 168 | 50 | 20 |'));
+	assert.ok(md.includes('| separate | 1 | 7 | 54 | 54 | 168 | 50 | — |'));
 	assert.match(md, /\| child-platform \| — \| 2 \| 40 \|/);
 	assert.match(md, /\| spill \| 720 \| 25 \| 40 \|/);
 	assert.match(md, /\| timer-ready \| 720 \| 25 \| 40 \|/);
 	const noHandoff = capture('async-handoff').replace(/(handoff-\w+) count=35 cycles=\d+/g, '$1 count=0 cycles=0');
 	assert.equal(analyzeProfile(noHandoff, 'async-handoff').pickShare, null);
+});
+
+test('the optional offline diagnostic reports startup separately from 25 warm native completions', () => {
+	const entry = 'async-native';
+	assert.equal(diagnosticJob(entry).capture.script[0].at, 'BENCH 26 async-native-rt-us ');
+	const raw = capture(entry).replace('BENCH 1 async-native-rt-us 200', 'BENCH 1 async-native-rt-us 3456');
+	const profile = analyzeProfile(raw, entry);
+	assert.deepEqual(profile.nativeRoundTripUs, { first: 3456, median: 200, p10: 200, p90: 200 });
+	const report = renderReport({ diagnostics: { [entry]: profile }, board: 'test', passed: true, gates: [], suites: [] });
+	assert.match(report, /3456 µs on first use/);
+	assert.match(report, /rounds 2–26 was 200 µs/);
+	assert.throws(() => analyzeProfile(raw.replace('rt-us 200', 'rt-us n/a'), entry));
+	assert.throws(() => analyzeProfile(raw.replace('rt-us 3456', 'rt-us 0'), entry));
+	assert.throws(() => analyzeProfile(capture('async-controls'), entry));
 });
 
 test('initial await rows require matched retries and keep missed phases distinct from zero cycles', () => {
@@ -86,6 +111,19 @@ test('initial await rows require matched retries and keep missed phases distinct
 		raw.replace('timer-platform first=0 first_cycles=0', 'timer-platform first=1 first_cycles=721'),
 		raw.replace(/.*Await initial=child-park.*\r?\n/, ''),
 		raw.replace(/.*Await site=.*\r?\n/g, ''),
+	]) assert.throws(() => analyzeProfile(bad, 'extended'));
+});
+
+test('private frame counts require a site, consistent widths and valid capacity', () => {
+	const raw = capture('extended');
+	for (const bad of [
+		raw.replace('private function=5 pc=56', 'private none'),
+		raw.replace('occupied=168', 'occupied=1300'),
+		raw.replace('width=54', 'width=53'),
+		raw.replace('capacity=9312', 'capacity=1000'),
+		raw.replace('frames=separate count=1', 'frames=separate count=0'),
+		raw.replace('first_cycles=50 later_cycles=0', 'first_cycles=50 later_cycles=1'),
+		raw.replace(/.*Await frames=shared.*\r?\n/, ''),
 	]) assert.throws(() => analyzeProfile(bad, 'extended'));
 });
 

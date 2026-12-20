@@ -8,6 +8,7 @@ const lastCase = {
 	async: 'async-steady-us',
 	'async-handoff': 'async-handoff-us',
 	'async-controls': 'async-native-rt-us',
+	'async-native': 'async-native-rt-us',
 };
 const outcomes = ['repeat-fast', 'repeat-general', 'new-site', 'turn', 'completion', 'suspended',
 	'capacity', 'budget', 'ready-job', 'pending', 'rejected', 'string', 'unsupported'];
@@ -36,9 +37,28 @@ function counter(text) {
 	return value;
 }
 
+function privateFrames(next, site) {
+	const frames = {};
+	let registers;
+	for (const kind of ['shared', 'separate']) {
+		const m = /Await frames=(\w+) count=(\d+) occupied=(\d+) width=(\d+) capacity=(\d+) saved_bytes=(\d+) first_cycles=(\d+) later_cycles=(\d+)$/.exec(next());
+		check(m && m[1] === kind);
+		const [count, occupied, width, capacity, savedBytes, firstCycles, laterCycles] = m.slice(2).map(counter);
+		if (count) {
+			registers ??= width / count;
+			check(site && Number.isInteger(registers) && registers >= 1 && registers <= 256 &&
+				width / count === registers && occupied <= width && width <= capacity &&
+				(count > 1 || !laterCycles));
+		} else check(!(occupied || width || capacity || savedBytes || firstCycles || laterCycles));
+		frames[kind] = { count, occupied, width, capacity, savedBytes, firstCycles, laterCycles };
+	}
+	check(Boolean(site) === (registers !== undefined));
+	return frames;
+}
+
 function initialAwaits(next) {
 	const sites = {}, timings = {};
-	for (const kind of ['child', 'timer']) {
+	for (const kind of ['child', 'timer', 'private']) {
 		const m = /Await site=(\w+) (?:none|function=(\d+) pc=(\d+))$/.exec(next());
 		check(m && m[1] === kind);
 		sites[kind] = m[2] === undefined ? null : { function: counter(m[2]), pc: counter(m[3]) };
@@ -72,7 +92,7 @@ function initialAwaits(next) {
 	subset('timer-platform', 'timer-ready');
 	const part = timings['timer-platform'], whole = timings['timer-ready'];
 	check((part.firstCycles ?? 0) <= (whole.firstCycles ?? 0) && part.laterCycles <= whole.laterCycles);
-	return { sites, timings };
+	return { sites, timings, frames: privateFrames(next, sites.private) };
 }
 
 function physicalMemory(line) {
@@ -106,8 +126,17 @@ export function analyzeProfile(bytes, entry) {
 	check(start >= 0 && memory > start && memory === text.lastIndexOf('Physical memory bytes:'));
 	// The scheduler can start another round before reading the command.
 	// Validate the complete rounds, without using their times for speed comparisons.
-	parseCapture(bytes, { name: entry, final: after.trim(), cases: entry === 'async-controls' ? ['async-alternating-us', lastCase[entry]] : [lastCase[entry]] });
+	const timings = parseCapture(bytes, { name: entry, final: after.trim(),
+		cases: entry === 'async-controls' ? ['async-alternating-us', lastCase[entry]] : [lastCase[entry]],
+		unmeasured: entry === 'async-controls' ? [lastCase[entry]] : [] });
 	const result = { outcomes: {}, phases: {}, buffers: {} };
+	if (entry === 'async-native') {
+		// This isolated image has exactly one native request per sample.
+		// Keep worker initialization separate from warm round trips.
+		const { round1, median, p10, p90 } = timings.cases[lastCase[entry]];
+		check(Object.keys(timings.cases).length === 1 && round1 > 0 && p10 > 0);
+		result.nativeRoundTripUs = { first: round1, median, p10, p90 };
+	}
 	result.memory = physicalMemory(text.slice(memory));
 	const lines = text.split(/\r?\n/).filter(line => line.includes('Await ') || line.includes('Buffer path='));
 	let row = 0;

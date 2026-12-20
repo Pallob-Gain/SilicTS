@@ -1497,6 +1497,11 @@ fn command(
                 println!("console.info: Await initial={} first={} first_cycles={} later={} later_cycles={}",
                     phase, u8::from(first.is_some()), first.unwrap_or(0), later, cycles);
             }
+            for (storage, stats) in runtime.await_profile().private_frames() {
+                println!("console.info: Await frames={} count={} occupied={} width={} capacity={} saved_bytes={} first_cycles={} later_cycles={}",
+                    storage, stats.count, stats.occupied, stats.width, stats.capacity, stats.saved_bytes,
+                    stats.first_ticks, stats.later_ticks);
+            }
             for (phase, count, cycles) in runtime.await_profile().timings() {
                 println!("console.info: Await phase={} count={} cycles={}", phase, count, cycles);
             }
