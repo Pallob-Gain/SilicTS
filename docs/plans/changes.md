@@ -37,6 +37,25 @@ This file records every change made in the native-performance work so far and ev
   validates. Whitespace, alternate order, escapes, projection and
   diagnostics retain their checked paths.
 
+### Session 75 verification
+
+The first new code-selection assertion caught an extra i32 copy in the
+loop predicate and step. The proof now handles both forms and budgets
+the actual length of the final step. The benchmark and the host fixture
+both select page initialization.
+
+- 162 scheduler and async checks, 63 typed JSON checks, and 17 heap and
+  quota checks passed in focused Rust runs.
+- 24 record, buffer and thread-stack checks passed with the grouped
+  allocation runtime. 15 more async and JSON integration checks passed.
+- The ownership audit passed its instrumented heap tests and shadow
+  comparison for five loans over eleven starts per executable. This
+  trial does not enable production elision.
+- The [ES3C28P report](native-integration-results.md#adjacent-records-and-checked-pcm-reads)
+  includes both gains and regressions. The analyzer returned failure for
+  performance. The isolated control finished and Display was restored.
+- No new full-suite run. The previous full results belong to session 74.
+
 ## Native field and string follow-up (2026-12-20 UTC)
 
 The [hardware report](native-integration-results.md#record-construction-and-numeric-joins)

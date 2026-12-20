@@ -2,6 +2,71 @@
 
 # Native integration on the ES3C28P
 
+## Adjacent records and checked PCM reads
+
+Session `ng10-paired-75` compared `35726d7b6` with `a85450795` on the
+ES3C28P at 240 MHz on COM46. All 17 images used the standard ESP-IDF
+heap. The kit ran each suite in control, candidate, candidate, control
+order. The paired medians use rounds 2 through 26. Calibration ratios
+were 1.00000 and 0.99987. Both sessions confirmed Display restoration.
+
+| Suite | Candidate / control geometric mean | Control round (ms) | Candidate round (ms) | Limits met |
+| --- | ---: | ---: | ---: | ---: |
+| Main | 0.9725 | 1816.528 | 1809.414 | 4/4 |
+| Extended | 0.9905 | 61.460 | 60.646 | 2/10 |
+| Async | 1.0102 | — | — | 0/3 |
+
+Lower is faster. Main adapts work per round. The extended JSON inputs
+vary. The main and extended suites improved overall. The async suite
+slowed by 1.02%. **The combined performance check failed.**
+
+| Operation | Control (µs) | Candidate (µs) | Time change |
+| --- | ---: | ---: | ---: |
+| PCM level | 122.501 | 61.825 | −49.5% |
+| Local class read | 0.074 | 0.082 | +10.8% |
+| Retained class store | 3.598 | 2.250 | −37.5% |
+| Map keys next, 8 keys | 6.000 | 6.625 | +10.4% |
+| Map keys next, 64 keys | 0.8205 | 0.961 | +17.1% |
+| Map keys next, 256 keys | 0.277 | 0.311 | +12.3% |
+| Raw JSON, 32 B | 17.1485 | 17.1955 | +0.3% |
+| Typed JSON, 32 B | 15.359 | 14.789 | −3.7% |
+| Raw JSON, 128 B | 28.6485 | 28.1795 | −1.6% |
+| Typed JSON, 128 B | 26.672 | 26.047 | −2.3% |
+| Raw JSON, 1024 B | 42.0235 | 41.953 | −0.2% |
+| Typed JSON, 1024 B | 39.6015 | 39.250 | −0.9% |
+| Async iteration | 26.938 | 26.7815 | −0.6% |
+| First timer await | 69 | 73 | +5.8% |
+| Short waits | 4.750 | 4.938 | +4.0% |
+| Steady waits | 1.709 | 1.602 | −6.3% |
+
+The first timer await is the first wait of *each* measured round.
+Round 1 alone took 494 → 501.5 µs. The kit flagged first use of the
+8- and 64-key cursors and the first and short waits. The steady flag
+was the 8-key cursor. Its p10–p90 moved from 5.875–6.250 to
+6.500–7.563 µs. The emitted iterator function is identical. The
+linked iterator, cursor window, clock and checkpoint retain their
+opcode sequences at different addresses. The measurement does not
+isolate code placement, cache effects or calls beyond those functions.
+The async application functions also match. The linked await helper
+went from 124 instructions to 109. Static counts do not predict how
+often each path runs.
+
+| Image | Application change (B) | External asset change (B) | Minimum free internal RAM, control → candidate (B) |
+| --- | ---: | ---: | ---: |
+| Main | −208 | 0 | — |
+| Extended | +592 | 0 | — |
+| Async | +544 | 0 | — |
+| Timers | −320 | 0 | 286119 → 286119 |
+| Widgets | −4000 | 0 | 80531 → 80515 |
+| Smart Hub | −64 | 0 | 48871 → 48871 |
+
+Minimum free stack increased by 48 B for each profiled workload.
+Sampled PSRAM minima were unchanged except for Smart Hub (+40 B).
+The 27-round isolated ownership probe completed. All four standalone
+controls are present. The host shadow counts, verifier checks and
+AddressSanitizer passed. The kit requires the entire performance report
+to pass before it issues approval. Production D7 remains off.
+
 ## Record construction and numeric joins
 
 The ES3C28P on COM46 ran `1daefe992` and `4e56e0f5f` at 240 MHz with

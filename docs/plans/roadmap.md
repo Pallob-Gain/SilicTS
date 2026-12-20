@@ -43,6 +43,25 @@ The 2026-12-16 N1 precision decision applies to real Math functions and powers. 
 
 A source change or passing unit test alone does not close a board performance target. Keep the previously measured baseline separate from the current candidate.
 
+### Measured status after session 75 (2026-12-20 UTC)
+
+[Session 75](native-integration-results.md#adjacent-records-and-checked-pcm-reads)
+supersedes earlier timings for these inputs. The 17 limits are a sample.
+They do not represent a percentage of implementation completed.
+
+| Stage | Status and remaining work |
+| --- | --- |
+| NG1 | Accepted integer loop baseline. |
+| NG2 | Standard ESP-IDF heap retained with bounded table growth. Keep the final standalone memory and growth comparison open. |
+| NG3 | Original limits passed. The four selected checks pass. Changing inputs and remaining linked dependencies still need review. |
+| NG4 | Steady ready waits improved. First and short waits slowed. All four selected async limits remain open. |
+| NG5 | Both fixed-string limits pass. Changing text, builders and formatting still need paired native comparisons. |
+| NG6 | Adjacent scalar publication is enabled for proven loops. Local reads take 19.68 cycles against 10. Extend escape proofs before using stack-backed identities. |
+| NG7 | Both PCM passes use checked direct reads. Investigate the public Map cursor regression and small-table costs. |
+| NG8 | Ready continuation and suspension ordering checks pass. Reduce the cost of true suspension, reaction scheduling and async iteration. |
+| NG9 | Generated slot reads improved typed JSON by 0.9–3.7%. All five limits remain open. |
+| NG10 | Retained stores fell to 540 cycles against 150. Isolated ownership safety checks passed. The combined performance check failed. Production elision stays disabled. |
+
 ### Class, ownership, Set and JSON follow-up (2026-12-20 UTC)
 
 Use the [matched results](native-integration-results.md#record-construction-and-numeric-joins)

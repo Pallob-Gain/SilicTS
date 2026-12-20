@@ -10,9 +10,31 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
-### Most recent comparison on dev_pending (2026-12-20 UTC)
+### Session 75 on dev_pending (2026-12-20 UTC)
 
-The [latest native changes](roadmap.md#class-ownership-set-and-json-follow-up-2026-12-20-utc)
+Start at `a85450795` and the [paired results](native-integration-results.md#adjacent-records-and-checked-pcm-reads).
+The 17-image run finished and restored Display on COM46. Six of 17
+selected timing limits passed. Preserve the IDF heap and leave D7 off.
+
+1. Separate first and short await cost from the steady repeat. Measure
+   queue registration, ready checks and resumption before assigning the
+   slowdown to scheduler overhead. Preserve the steady improvement.
+2. Trace the first public cursor acquisition, including the owner scan,
+   retained storage and table validation. Compare identical linked
+   placements and a known-local owner proof against the checked path.
+3. Time scalar reservation, publication and last release separately.
+   The eight-slot path still costs 540 cycles per retained record.
+   Keep identity, the bounded slack limit and quota checks.
+4. Measure JSON validation, conversion and publication individually.
+   All three tested typed sizes improved. All five JSON goals remain open.
+
+Use the [focused verification record](changes.md#session-75-verification).
+The previous full run covers session 74. Keep the next full suite for
+the final integrated stage. No merge or publication in this session.
+
+### Session 74 on dev_pending (2026-12-20 UTC)
+
+The [previous native changes](roadmap.md#class-ownership-set-and-json-follow-up-2026-12-20-utc)
 are measured in [session 74](native-integration-results.md#record-construction-and-numeric-joins).
 Production sources run through `4e56e0f5f`. Display was restored on COM46.
 See the [test results](changes.md#integrated-test-results-for-session-74)
