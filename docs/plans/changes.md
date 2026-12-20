@@ -13,6 +13,20 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## Async placement and linked resource checks (2026-12-20 UTC)
+
+- The first board profile found that all 25 sampled nested children
+  borrowed a wide suffix. A proof over returns and catch edges now
+  lets a private child keep a right-sized frame through its first
+  suspension. A normal return that can bypass await blocks the hint.
+  The scheduler still decides when to resume. Reuse of an empty
+  parent allocation is bounded by capacity. Keep paired-site decoding
+  out of the ordinary repeated-await probe.
+- A muted Music build exposed a false rejection of compiled resource
+  rows. Require the linked accessor and an independently matched flash
+  metadata object when the compiler replaces the parser. The verifier
+  passed both real Music inputs and the two focused fixture tests.
+
 ## Combined NG8 and NG4 implementation (2026-12-20 UTC)
 
 - The compiler and independent register verifier agree that TRUTHY

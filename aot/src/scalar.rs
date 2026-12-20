@@ -1992,6 +1992,35 @@ fn private_async_call(f: &Function, pc: usize, result: usize) -> bool {
         .any(|r| r.first as usize == result / 32 * 32 && r.dead & (1 << (result % 32)) != 0)
 }
 
+// An eager async callee has no owner turn, so even a ready first
+// AWAIT must park. Cut the graph at those sites and search for a bypass.
+// Include every pre-await handler conservatively. A rejection at the
+// await itself can reach its handler only after the frame has parked.
+fn wide_suspending_child(child: &Function) -> bool {
+    if !child.is_async || child.is_generator || child.registers <= 32
+        || child.verified_tags.len() != child.registers || child.blocks.is_empty()
+    { return false; }
+    let mut visited = vec![false; child.blocks.len()];
+    let mut work = vec![0usize];
+    let mut awaits = false;
+    while let Some(pc) = work.pop() {
+        let Some(seen) = visited.get_mut(pc) else { return false };
+        if std::mem::replace(seen, true) { continue; }
+        let block = &child.blocks[pc];
+        match block.operation {
+            Operation::Return { .. } => return false,
+            Operation::Value { opcode: 42, .. } => {
+                awaits = true;
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(catch) = block.catch { work.push(catch.block); }
+        crate::values::successors(child, pc, |next| work.push(next));
+    }
+    awaits
+}
+
 fn await_releases(f: &Function) -> Vec<AwaitRelease> {
     if !f.is_async || f.is_generator || f.rest_index.is_some()
         || f.verified_tags.len() != f.registers || !f.handlers.is_empty()
@@ -4049,6 +4078,7 @@ pub(super) fn emit(
     } else {
         Vec::new()
     };
+    let mut child_placement = BTreeMap::new();
     let await_releases = if single && !function.suspensions.is_empty() {
         await_releases(function)
     } else { Vec::new() };
@@ -5069,7 +5099,14 @@ class_ready_{pc}:
                         // Only the parent's kill mask proves exclusivity. A child
                         // returning synchronously has no suspension rows of its own.
                         && program.functions.get(b).is_some_and(|child| child.is_async && !child.is_generator) {
-                        b | uvm_runtime::aot::PRIVATE_ASYNC_CALL
+                        let flags = child_placement.entry(b).or_insert_with(|| {
+                            let mut flags = uvm_runtime::aot::PRIVATE_ASYNC_CALL;
+                            if dispatch == crate::Dispatch::FastOnly && wide_suspending_child(&program.functions[b]) {
+                                flags |= uvm_runtime::aot::SUSPENDING_ASYNC_CALL;
+                            }
+                            flags
+                        });
+                        b | *flags
                     } else { b };
                     let (b, c) = if opcode == 42 && c == 0 {
                         await_releases.get(pc).and_then(|p| p.window).unwrap_or((b, c))
@@ -7910,6 +7947,68 @@ mod tests {
         assert_eq!(await_releases(&f)[0].window, Some((5 | (5 << 8), AWAIT_READY_WINDOW | (1 << 30))));
         f.blocks[0].catch = Some(CatchTarget { block: 1, register: 2 });
         assert!(await_releases(&f).is_empty());
+    }
+
+    #[test]
+    fn private_await_frame_proof_follows_both_branches_loops_and_handlers() {
+        let mut f = function(vec![
+            Operation::Poll,
+            Operation::Branch { register: 0, when_false: 4 },
+            Operation::Branch { register: 0, when_false: 0 },
+            op(42, 2, 0, 0),
+            op(42, 3, 0, 0),
+            Operation::Return { register: 3 },
+        ], 33);
+        f.is_async = true;
+        f.verified_tags = vec![None; f.registers];
+        assert!(wide_suspending_child(&f));
+        f.blocks[4].catch = Some(CatchTarget { block: 5, register: 3 });
+        assert!(wide_suspending_child(&f)); // rejected after suspension
+        f.blocks[2].operation = Operation::Branch { register: 0, when_false: 5 };
+        assert!(!wide_suspending_child(&f));
+        f.blocks[2].operation = Operation::Throw { register: 0 };
+        assert!(wide_suspending_child(&f)); // an uncaught throw is not a normal return
+        f.blocks[2].catch = Some(CatchTarget { block: 5, register: 3 });
+        assert!(!wide_suspending_child(&f));
+        f.blocks[2].catch = Some(CatchTarget { block: 4, register: 3 });
+        assert!(wide_suspending_child(&f));
+        f.blocks[0].operation = Operation::Jump { target: 0 };
+        assert!(!wide_suspending_child(&f)); // unreachable await
+        f.blocks[0].operation = Operation::Poll;
+        f.verified_tags.clear();
+        assert!(!wide_suspending_child(&f));
+    }
+
+    #[test]
+    fn private_await_frame_flag_is_fixed_only_and_requires_both_proofs() {
+        use uvm_runtime::aot::{PRIVATE_ASYNC_CALL, SUSPENDING_ASYNC_CALL, SuspendMask, TYPED_ABI_VERSION};
+        let mut p = guard_program(vec![op(41, 1, 1, 0), op(42, 2, 1, 0),
+            Operation::Return { register: 2 }], 3, 0);
+        p.abi_version = TYPED_ABI_VERSION;
+        let caller = &mut p.functions[0];
+        caller.is_async = true;
+        caller.verified_tags = vec![None; 3];
+        caller.suspensions.push(SuspendMask { pc: 1, first: 0, dead: 2 });
+        let mut child = function(vec![constant(0), op(42, 1, 0, 0), Operation::Return { register: 1 }], 47);
+        child.is_async = true;
+        child.verified_tags = vec![None; 47];
+        p.functions.push(child);
+        let operand = |flags: usize| format!("@uvm_aot_async_call(ptr %ctx, i32 1, i32 {},", flags | 1);
+        let fixed = |p: &Program| crate::emit_fixed_llvm(p, "xtensa-esp-elf").unwrap();
+        assert!(fixed(&p).contains(&operand(PRIVATE_ASYNC_CALL | SUSPENDING_ASYNC_CALL)));
+        let dual = crate::emit_llvm(&p, "x86_64-pc-windows-msvc").unwrap();
+        assert!(dual.contains(&operand(0)));
+        assert!(!dual.contains(&operand(PRIVATE_ASYNC_CALL | SUSPENDING_ASYNC_CALL)));
+        p.functions[1].registers = 32;
+        p.functions[1].verified_tags.truncate(32);
+        assert!(fixed(&p).contains(&operand(PRIVATE_ASYNC_CALL)));
+        p.functions[1].registers = 47;
+        p.functions[1].verified_tags.resize(47, None);
+        p.functions[1].blocks[1].operation = Operation::Return { register: 0 };
+        assert!(fixed(&p).contains(&operand(PRIVATE_ASYNC_CALL)));
+        p.functions[1].blocks[1].operation = op(42, 1, 0, 0);
+        p.functions[0].suspensions.clear();
+        assert!(fixed(&p).contains(&operand(0)));
     }
 
     #[test]

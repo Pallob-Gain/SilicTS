@@ -315,7 +315,7 @@ console.log('after', after.id);
 				.map(([, encoded]) => Number(encoded) >>> 0);
 			function privateFlags(name) {
 				const id = sourceMap.functions.find(fn => fn.name === name).id;
-				return calls.filter(b => (b & 0x7fffffff) === id).map(b => Boolean(b >>> 31));
+				return calls.filter(b => (b & 0x3fffffff) === id).map(b => Boolean(b >>> 31));
 			}
 			// Only direct, immediately awaited calls with a dead completion
 			// may share storage. The visible Promise escapes to an observer.

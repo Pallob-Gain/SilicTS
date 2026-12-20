@@ -442,7 +442,7 @@ restored register base after every transfer and before any native access.
 
 In a fixed native call to opcode 41, bit 31 of the function operand
 marks an immediately awaited async result. The actual target index
-occupies the low 31 bits. The emitter requires the verified suspension
+occupies the low 30 bits. The emitter requires the verified suspension
 mask to kill the result at that await, including paths back through a
 loop. Neither instruction may have a handler. The bit is internal to
 the generated code. It never appears in a package. A callee need not
@@ -450,6 +450,16 @@ have a suspension mask of its own. The caller's mask proves exclusive
 use even if the callee returns synchronously. The stored scalar bits
 survive handoff. Numeric comparison still follows the ordinary floating
 rules, including unequal NaNs and equal positive and negative zero.
+
+Bit 30 is an optional placement hint valid only with bit 31. Only
+fixed fast-only code emits it. A verified async child wider than 32
+slots must reach an await before every reachable normal return, including
+returns along pre-await handler edges. The child can then start in a
+right-sized frame that transfers directly on a ready suspension. A
+failed reservation leaves argument owners intact and still allows a
+shared suffix. The hint grants no permission to skip a suspension,
+release or scheduler check. Vacant parent storage may pass to a child
+only if the entire allocation fits the existing 2 KiB job limit.
 
 The owner can reserve a single private completion when its own pending
 Promise is the sole registry entry and no other job can observe the
@@ -513,6 +523,7 @@ A first suspension or scheduler decline still spills through mode 0.
 Mode 4 permits scalar-only cross-site admission. Fixed suspension
 records may shift and merge adjacent masks in ascending slot order.
 
+Single-site repeats run before decoding a paired site.
 A fixed discard can also encode `0x10000 | prior` in `c`, where
 `prior` is the exact nonzero 16-bit resume PC of another ready discard.
 Both destinations must exclude owners, both cleanup windows must release

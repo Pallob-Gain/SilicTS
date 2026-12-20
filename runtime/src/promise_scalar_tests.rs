@@ -161,7 +161,7 @@ fn private_scalar_call_passes_the_full_word_to_its_waiter() {
         m.completion = Some(m.native.asynchronous.promise().unwrap());
         let input = Value::from(u64::MAX - 11);
         let args = CallbackArgs::Owned(vec![input.clone()]);
-        let value = m.call_inputs(0, &[], None, args, false, true).unwrap();
+        let value = m.call_inputs(0, &[], None, args, false, aot::PRIVATE_ASYNC_CALL).unwrap();
         assert!(matches!(value, Value::Undefined));
         assert!(m.native.asynchronous.joining_private());
         assert_eq!(m.native.asynchronous.consume_immediate(), Some(input));

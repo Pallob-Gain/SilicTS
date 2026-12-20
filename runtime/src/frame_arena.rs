@@ -232,8 +232,12 @@ impl Registers {
 
     pub(super) const JOB_SLOT_LIMIT: usize = 2048 / std::mem::size_of::<Option<Value>>();
 
+    pub(super) fn exact_frame(&self) -> bool {
+        self.slots.capacity() == self.slots.len()
+    }
+
     pub(super) fn can_recycle_for(&self, len: usize) -> bool {
-        !self.is_child() && len <= Self::JOB_SLOT_LIMIT && self.slots.capacity() >= len
+        !self.is_child() && (len..=Self::JOB_SLOT_LIMIT).contains(&self.slots.capacity())
     }
 
     pub(super) fn has_vacant_arena(&self) -> bool {
@@ -243,15 +247,8 @@ impl Registers {
     // Packed jobs have taken all surviving owners. Preserve the hidden
     // caller prefix, if any. A parked root can hand its vacant allocation
     // to a ready child, without retaining a large synchronous high-water mark.
-    pub(super) fn discard_packed(&mut self, reuse: usize) {
+    pub(super) fn discard_packed(&mut self) {
         self.slots.truncate(self.base);
-        if reuse != 0 {
-            debug_assert_eq!(self.base, 0);
-            debug_assert!(self.can_recycle_for(reuse));
-            if self.slots.capacity() > Self::JOB_SLOT_LIMIT {
-                self.slots.shrink_to(reuse);
-            }
-        }
     }
 
     /// Most async callees complete on their initial call. They can share
@@ -282,8 +279,10 @@ mod tests {
     fn async_child_private_ready_reuses_a_vacant_parent_arena() {
         use crate::async_state::SavedRegisters;
         let cell = Rc::new(std::cell::RefCell::new(Value::Bool(true)));
-        let mut registers = Registers::from(Vec::with_capacity(388));
-        registers.slots.resize_with(29, || None);
+        let oversized = Registers::from(Vec::with_capacity(388));
+        assert!(!oversized.can_recycle_for(54));
+        let mut registers = Registers::from(Vec::with_capacity(63));
+        registers.slots.resize_with(9, || None);
         registers[0] = Some(Value::Cell(cell.clone()));
         registers[1] = Some(Value::Cell(cell.clone()));
         registers[6] = Some(Value::Number(-0.));
@@ -294,15 +293,16 @@ mod tests {
         let child = SavedRegisters::pack_ready(frame, 5, false).unwrap();
         assert!(matches!(&child, SavedRegisters::Sparse { slots, .. } if slots.len() == 7));
         assert!(frame.iter().all(Option::is_none));
-        registers.discard_packed(0);
+        registers.discard_packed();
         registers.leave(caller);
-        assert_eq!(registers.len(), 29);
+        assert_eq!(registers.len(), 9);
         let parent = SavedRegisters::pack_ready(&mut registers, 0, false).unwrap();
         assert!(matches!(&parent, SavedRegisters::Sparse { slots, .. } if slots.len() == 3));
-        registers.discard_packed(54);
+        assert!(registers.can_recycle_for(54));
+        registers.discard_packed();
         assert_eq!(Rc::strong_count(&cell), 4);
         let mut spare = registers.into_empty();
-        assert!(spare.capacity() >= 54 && spare.capacity() < 388);
+        assert_eq!(spare.capacity(), 63);
         let ptr = spare.as_ptr();
         let (mut child, bytes) = child.resume_into(&mut [], &mut spare).unwrap();
         assert_eq!((child.as_ptr(), child.len(), bytes), (ptr, 54, 5));
@@ -312,7 +312,7 @@ mod tests {
         child.clear();
         assert_eq!(Rc::strong_count(&cell), 3);
         let (parent, bytes) = parent.resume_into(&mut [(1, Value::Bool(false))], &mut child).unwrap();
-        assert_eq!((parent.as_ptr(), parent.len(), bytes), (ptr, 29, 0));
+        assert_eq!((parent.as_ptr(), parent.len(), bytes), (ptr, 9, 0));
         assert_eq!(Rc::strong_count(&cell), 2);
         assert!(matches!(parent[6], Some(Value::Number(x)) if x.to_bits() == (-0.0f64).to_bits()));
         drop(parent);

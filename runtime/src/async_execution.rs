@@ -522,18 +522,7 @@ impl Machine<'_> {
         values: Vec<Value>,
         force_async: bool,
     ) -> std::result::Result<Value, ExecutionError> {
-        self.call_inputs(function, &[], None, CallbackArgs::Owned(values), force_async, false)
-    }
-
-    fn call_registers(
-        &self, target: &Function, captures: &[Value], receiver: Option<Value>,
-        values: &mut CallbackArgs<'_>,
-    ) -> (Vec<Option<Value>>, usize) {
-        let mut registers = vec![None; target.registers];
-        let strings = Self::fill_call_registers(
-            target, &self.registers, &mut registers, captures, receiver, values,
-        );
-        (registers, strings)
+        self.call_inputs(function, &[], None, CallbackArgs::Owned(values), force_async, 0)
     }
 
     fn fill_call_registers(
@@ -564,7 +553,7 @@ impl Machine<'_> {
         receiver: Option<Value>,
         mut values: CallbackArgs<'_>,
         force_async: bool,
-        private: bool,
+        flags: usize,
     ) -> std::result::Result<Value, ExecutionError> {
         if self.base_depth + self.suspended.len() + 1 >= MAX_CALL_DEPTH {
             return Err(crate::typed::panic::CALL_DEPTH.into());
@@ -604,7 +593,7 @@ impl Machine<'_> {
         // Only fixed, verified call/await pairs may share a completion.
         // An initial call without a turn, an observable Promise or a
         // second pending pair must remain independent.
-        let joined = private && asynchronous && self.turn_jobs != 0
+        let joined = flags & aot::PRIVATE_ASYNC_CALL != 0 && asynchronous && self.turn_jobs != 0
             && self.compiled.is_some() && self.budget == 0 && self.suspended.is_empty()
             && self.completion.as_ref().is_some_and(|parent| self.native.asynchronous.start_private(parent));
         let completion = if joined {
@@ -650,7 +639,14 @@ impl Machine<'_> {
             #[cfg(target_os = "espidf")]
             None => true,
         };
-        let shared = if separate || self.registers.is_empty() {
+        // A verified wide child must park before a normal return.
+        // Prefer an independently transferable allocation even when the
+        // caller already has room. A failed reservation consumes no roots.
+        let mut slots = Vec::new();
+        let dedicated = joined && flags & aot::SUSPENDING_ASYNC_CALL != 0 && target.registers > 32;
+        let shared = if separate || self.registers.is_empty()
+            || dedicated && slots.try_reserve_exact(target.registers).is_ok()
+        {
             None
         } else {
             self.registers.enter_callback(target.registers).ok()
@@ -659,7 +655,11 @@ impl Machine<'_> {
             let strings = Self::fill_call_registers(target, source, frame, captures, receiver, &mut values);
             (self.take_registers(), strings, Some(caller))
         } else {
-            let (slots, strings) = self.call_registers(target, captures, receiver, &mut values);
+            slots.reserve_exact(target.registers);
+            slots.resize_with(target.registers, || None);
+            let strings = Self::fill_call_registers(
+                target, &self.registers, &mut slots, captures, receiver, &mut values,
+            );
             (Registers::from(slots), strings, None)
         };
         self.native.asynchronous.depth += 1;
@@ -817,7 +817,7 @@ impl Machine<'_> {
                 }
                 let receiver = (target.modern_values && target.receives_this).then_some(receiver);
                 let Some(rest) = target.rest_index else {
-                    return self.call_inputs(*function, captures, receiver, values, false, false);
+                    return self.call_inputs(*function, captures, receiver, values, false, 0);
                 };
                 self.retained_storage = None;
                 let mut all = Vec::with_capacity(target.arity);
@@ -1614,13 +1614,13 @@ impl Machine<'_> {
                 self.invoke_inputs(callable, receiver, CallbackArgs::Owned(values))?
             }
             41 => {
-                let private = b & aot::PRIVATE_ASYNC_CALL != 0;
-                let b = b & !aot::PRIVATE_ASYNC_CALL;
+                let flags = b & (aot::PRIVATE_ASYNC_CALL | aot::SUSPENDING_ASYNC_CALL);
+                let b = b & !flags;
                 let range = input_window(c)?;
                 if !self.functions[b].is_async {
                     return Err("async call requires async function".into());
                 }
-                self.call_inputs(b, &[], None, CallbackArgs::Window(range), true, private)?
+                self.call_inputs(b, &[], None, CallbackArgs::Window(range), true, flags)?
             }
             42 => {
                 if !self.suspended.is_empty() {
@@ -1669,7 +1669,7 @@ impl Machine<'_> {
                     None
                 };
                 let registers = if let Some(saved) = child {
-                    self.registers.discard_packed(0);
+                    self.registers.discard_packed();
                     saved
                 } else {
                     let inline = Function::release_suspended::<true>(
@@ -1690,10 +1690,12 @@ impl Machine<'_> {
                     let pair = ready_order == 0 && self.turn_jobs != 0 && tasks.len() == 1
                         && tasks[0].waiting.is_none() && tasks[0].ready_order != 0
                         && (joining || waiting.as_ref().is_some_and(|p| Rc::ptr_eq(p, &tasks[0].completion)));
-                    let mut reuse = 0;
                     let packed = if shared && ready_order == 0 {
                         async_state::SavedRegisters::pack_child(&mut self.registers, upper)
                     } else if in_slot && self.registers.len() > 32
+                        // An exact owned allocation transfers directly to the
+                        // ready job, with no scan or allocation on restore.
+                        && (shared || !self.registers.exact_frame())
                         && self.native.asynchronous.calling_private(&completion)
                     {
                         async_state::SavedRegisters::pack_ready(&mut self.registers, upper, !shared)
@@ -1705,13 +1707,11 @@ impl Machine<'_> {
                         // its vacant arena without growing the job cache.
                         let width = self.functions[tasks[0].function].registers;
                         if width > 32 && self.registers.can_recycle_for(width) {
-                            reuse = width;
                             async_state::SavedRegisters::pack_ready(&mut self.registers, upper, false)
                         } else { None }
                     } else { None };
                     if let Some(saved) = packed {
-                        self.registers.discard_packed(reuse);
-                        if reuse != 0 { self.registers.publish(&mut self.invocation); }
+                        self.registers.discard_packed();
                         saved
                     } else {
                         let registers = self.registers.detach_await()?;
@@ -3029,6 +3029,9 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
             if matches!(m.registers.first(), Some(Some(Value::Number(_)))) {
                 return uvm_aot_return(ctx, 0);
             }
+            if m.registers.len() == 47 && (m.registers.is_child() || !m.registers.exact_frame()) {
+                return TRAP;
+            }
             if m.registers.len() == 54 {
                 if !m.registers.is_child() { return TRAP; }
                 m.registers[53] = Some(Value::Bool(true));
@@ -3038,9 +3041,12 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
         let m = &*ctx.cast::<Machine<'_>>();
         if m.native.asynchronous.tasks.len() != 1 || !m.native.asynchronous.finishing_private(
             m.completion.as_ref().unwrap()) { return TRAP; }
-        if m.registers.len() == 54 && (!matches!(m.registers[53], Some(Value::Bool(true)))
-            || !matches!(&m.native.asynchronous.tasks[0].registers,
-                async_state::SavedRegisters::Sparse { last: 28, slots, .. } if slots.len() == 2))
+        if m.registers.len() == 54 && !matches!(m.registers[53], Some(Value::Bool(true))) {
+            return TRAP;
+        }
+        // Never shrink an oversized parent to donate storage.
+        if matches!(m.registers.len(), 47 | 54) && !matches!(&m.native.asynchronous.tasks[0].registers,
+            async_state::SavedRegisters::Dense(slots, _) if slots.len() == 29)
         { return TRAP; }
         if matches!(m.registers[1], Some(Value::Bool(false))) { uvm_aot_throw(ctx, 1) }
         else { uvm_aot_return(ctx, 1) }
@@ -3061,16 +3067,23 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
                     m.registers.leave(caller);
                     m.publish_invocation();
                 }
+                let flags = if m.functions[1].registers == 47 {
+                    PRIVATE_ASYNC_CALL | SUSPENDING_ASYNC_CALL
+                } else { PRIVATE_ASYNC_CALL };
                 if uvm_aot_tick(ctx, 0, 1) != OK
-                    || uvm_aot_async_call(ctx, 2, PRIVATE_ASYNC_CALL as u32 | 1, 1 << 16) != OK
+                    || uvm_aot_async_call(ctx, 2, flags as u32 | 1, 1 << 16) != OK
                     || uvm_aot_tick(ctx, 0, 2) != OK { return TRAP; }
                 let m = &*ctx.cast::<Machine<'_>>();
                 let jobs = &m.native.asynchronous;
                 if !jobs.joining_private() || jobs.promises.len() != 1 || jobs.promise_count() != 2 {
                     return TRAP;
                 }
-                if m.registers.len() == 29 && !matches!(jobs.tasks.front().map(|t| &t.registers),
+                let frame = jobs.tasks.front().map(|t| &t.registers);
+                if m.functions[1].registers == 54 && !matches!(frame,
                     Some(async_state::SavedRegisters::Sparse { last: 53, slots, .. }) if slots.len() == 2)
+                { return TRAP; }
+                if m.functions[1].registers == 47 && !matches!(frame,
+                    Some(async_state::SavedRegisters::Dense(slots, _)) if slots.len() == 47)
                 { return TRAP; }
                 let result = uvm_aot_await(ctx, 3, 2, 0);
                 if result == OK { uvm_aot_return(ctx, 3) } else { result }
@@ -3085,8 +3098,9 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
         (2, Value::Number(-0.0)), (48, Value::Number(7.25)),
         (2, Value::String("payload".into())), (48, Value::String("wide".into())),
         (54, Value::Bool(true)), (54, Value::Bool(false)), (54, Value::String("shared".into())),
+        (47, Value::Bool(true)), (47, Value::Bool(false)), (47, Value::String("owned".into())),
     ] {
-        package.functions[0].registers = if width == 54 { 29 } else { 4 };
+        package.functions[0].registers = if matches!(width, 47 | 54) { 29 } else { 4 };
         package.functions[1].registers = width;
         let mut native = NativeState::default();
         let mut metrics = Metrics::default();
@@ -3105,14 +3119,14 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
                 assert_eq!(profile.initial_sites()[2].1, None);
             } else {
                 assert_eq!(profile.initial_sites()[2].1, Some((1, 0)));
-                let (frame, unused) = if width == 48 { (separate, shared) } else { (shared, separate) };
+                let (frame, unused) = if matches!(width, 47 | 48) { (separate, shared) } else { (shared, separate) };
                 assert_eq!((frame.count, frame.later_ticks, unused.count), (1, 0, 0));
                 assert_eq!(frame.width, width as u64);
                 assert_eq!(frame.occupied, if width == 54 { 2 } else { 1 });
                 assert!(frame.capacity >= frame.width);
                 let bytes = if width == 54 {
                     2 * std::mem::size_of::<async_state::SavedSlot>()
-                } else if matches!(&input, Value::String(_)) {
+                } else if width > 32 || matches!(&input, Value::String(_)) {
                     width * std::mem::size_of::<Option<Value>>()
                 } else { 0 };
                 assert_eq!(frame.saved_bytes, bytes as u64);

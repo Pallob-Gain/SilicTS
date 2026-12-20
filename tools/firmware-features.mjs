@@ -557,13 +557,17 @@ const FIXED_SECTIONS = Object.freeze([
 ]);
 const SECTION_COUNTS = ['assets', 'imageReferences', 'resources', 'drives', 'fontFaces', 'peripherals', 'interrupts', 'widgets'];
 
+function verifiedSectionCounts(lowering, counts) {
+	return lowering?.aotAbiVersion === TYPED_AOT_ABI_VERSION && lowering.legacyLowering === false && counts?.version === 1 &&
+		SECTION_COUNTS.every(key => Number.isSafeInteger(counts[key]) && counts[key] >= 0) &&
+		['audio', 'touch', 'display'].every(key => typeof counts[key] === 'boolean');
+}
+
 // The sections the verified fixed image omits, in FIXED_SECTIONS order.
 // Missing or malformed counts, VM builds and legacy lowering keep every reader.
 export function firmwareFixedSections(lowering, description) {
 	const counts = description?.fixedSections;
-	if (lowering?.aotAbiVersion !== TYPED_AOT_ABI_VERSION || lowering.legacyLowering !== false || counts?.version !== 1 ||
-		SECTION_COUNTS.some(key => !Number.isSafeInteger(counts[key]) || counts[key] < 0) ||
-		['audio', 'touch', 'display'].some(key => typeof counts[key] !== 'boolean')) return { version: 1, omitted: [] };
+	if (!verifiedSectionCounts(lowering, counts)) return { version: 1, omitted: [] };
 	return { version: 1, omitted: FIXED_SECTIONS.filter(([, , absent]) => absent(counts)).map(([name]) => name) };
 }
 
@@ -571,9 +575,22 @@ export function firmwareFixedSectionFeatures(sections) {
 	return sections.omitted.map(name => 'fixed-no-' + name);
 }
 
+// FixedMetadata registers resource rows at build time. The target must use
+// those rows and skip the serialized span, never decode a second table.
+// ESP-IDF labels data in .flash.rodata as "d" in nm, so establish placement
+// by matching its address to the object in the linked section table.
+function validateLinkedResources(symbols, readFlashSymbols) {
+	if (!/^[\da-fA-F]+[ \t]+[Tt][ \t]+<uvm_runtime::fixed_metadata::Linked>::resources\r?$/m.test(symbols))
+		throw new Error('Missing linked resources section reader in firmware');
+	const marker = /^([\da-fA-F]+)[ \t]+[dDrR][ \t]+uvm_esp32s3::application::FIXED_METADATA\r?$/m.exec(symbols);
+	const flash = /^([\da-fA-F]+)[ \t]+[lg][ \t]+O[ \t]+\.flash\.rodata[ \t]+([\da-fA-F]+)[ \t]+uvm_esp32s3::application::FIXED_METADATA\r?$/m.exec(readFlashSymbols?.() ?? '');
+	if (!marker || !flash || parseInt(marker[1], 16) !== parseInt(flash[1], 16) || !parseInt(flash[2], 16))
+		throw new Error('Missing FIXED_METADATA in firmware flash rodata');
+}
+
 // Each omitted reader must be gone, and each retained one linked: the
 // readers stay out of line, so the retained ones are the positive control.
-export function validateFirmwareFixedSections(manifest, description, symbols) {
+export function validateFirmwareFixedSections(manifest, description, symbols, readFlashSymbols) {
 	const expected = firmwareFixedSections(manifest.mode === 'aot' ? manifest : undefined, description);
 	if (JSON.stringify(manifest.fixedSections ?? { version: 1, omitted: [] }) !== JSON.stringify(expected))
 		throw new Error('Fixed section readers disagree with the verified package');
@@ -582,7 +599,15 @@ export function validateFirmwareFixedSections(manifest, description, symbols) {
 	const names = symbols.split('\n').map(line => /^\s*[0-9a-fA-F]+\s+[TtWw]\s+(.*?)\r?$/.exec(line)?.[1]).filter(Boolean);
 	for (const [name, reader] of FIXED_SECTIONS) {
 		const omitted = expected.omitted.includes(name);
-		if (names.some(symbol => reader.test(symbol)) === omitted)
+		const present = names.some(symbol => reader.test(symbol));
+		if (name === 'resources' && !omitted && manifest.nativeDispatch === 'fast-only' &&
+			manifest.packageValidation?.version === 3 && verifiedSectionCounts(manifest, description?.fixedSections) &&
+			description.fixedSections.resources > 0) {
+			if (present) throw new Error('Unexpected dynamic resources section reader in fixed firmware');
+			validateLinkedResources(symbols, readFlashSymbols);
+			continue;
+		}
+		if (present === omitted)
 			throw new Error(omitted ? `Omitted ${name} section reader linked into fixed firmware` : `Missing ${name} section reader in firmware`);
 	}
 	return expected;

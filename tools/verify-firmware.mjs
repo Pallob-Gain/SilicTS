@@ -281,6 +281,7 @@ export async function verifyFirmware(directory,tools) {
 	}
 	const nm=join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,'nm$1'));
 	const symbols=run(nm,['-C','--defined-only',join(directory,'firmware.elf')],tools.env);
+	const objdump=join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,'objdump$1'));
 	const trial=manifest.asyncHotPathTrial;
 	check((trial!==undefined)===/\b_uvm_async_hot_(?:start|end)\b/.test(symbols),'Await trial metadata disagrees with linked sections');
 	if(trial!==undefined) {
@@ -290,7 +291,6 @@ export async function verifyFirmware(directory,tools) {
 		const placement=await asyncTrialPlacement({asyncHotPathTrial:trial.placement,profile:manifest.profiling,testMode:manifest.testMode},
 			{fastOnly:manifest.nativeDispatch==='fast-only',description,features,sourceMap});
 		const library=await assertFirmwareOutputPath(directory,join(directory,'libuvm_esp32s3.a'));
-		const objdump=join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,'objdump$1'));
 		const measured=asyncTrialRecord(placement,run(nm,['-S','--defined-only',join(directory,'firmware.elf')],tools.env),
 			run(objdump,[...asyncTrialDumpArgs,library],tools.env));
 		check(Object.keys(measured).length===Object.keys(trial).length && Object.entries(measured).every(([k,v])=>trial[k]===v),
@@ -333,13 +333,13 @@ export async function verifyFirmware(directory,tools) {
 	if(manifest.entryScratch!==undefined)validateFirmwareEntryScratch(manifest,description,symbols);
 	if(manifest.nativeData!==undefined)validateFirmwareNativeData(manifest,description,symbols);
 	if(manifest.ownerTurn!==undefined) {
-		const objdump=join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,'objdump$1'));
 		validateFirmwareOwnerTurn(manifest,description,symbols,firmwareDisassembler(nm,objdump,join(directory,'firmware.elf'),tools.env));
 	}
 	if(description)validateFirmwareFixedValueSymbols(manifest,description,symbols);
 	validateFirmwareMachineLibm(manifest,description,symbols);
 	// Absent-section readers replace the full parsers the verified image omits.
-	const fixedSections=manifest.fixedSections!==undefined?validateFirmwareFixedSections(manifest,description,symbols):undefined;
+	const fixedSections=manifest.fixedSections!==undefined?validateFirmwareFixedSections(manifest,description,symbols,
+		()=>run(objdump,['-t','-C','-j','.flash.rodata',join(directory,'firmware.elf')],tools.env)):undefined;
 	const hardwareValidators=packageValidation?validateFirmwareHardwareValidatorSymbols(symbols,packageValidation):undefined;
 	const executionValidators=packageValidation?.version>=2?validateFirmwareExecutionValidatorSymbols(symbols,packageValidation):undefined;
 	const fontValidators=fontValidation?validateFirmwareFontValidatorSymbols(symbols,fontValidation):undefined;

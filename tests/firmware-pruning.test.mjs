@@ -396,6 +396,43 @@ test('fixed section readers follow paired fixtures of the verified description',
 	}
 });
 
+test('fixed resource rows require the linked reader and a flash metadata object', () => {
+	const description = { fixedSections: {
+		version: 1, assets: 0, imageReferences: 0, resources: 1, drives: 0, fontFaces: 0,
+		peripherals: 0, interrupts: 0, widgets: 0, audio: false, touch: false, display: false,
+	} };
+	const lowering = { mode: 'aot', nativeDispatch: 'fast-only', aotAbiVersion: 10, legacyLowering: false, packageValidation: { version: 3 } };
+	const fixedSections = firmwareFixedSections(lowering, description);
+	const manifest = { ...lowering, fixedSections };
+	const reader = '4205ab98 T <uvm_runtime::fixed_metadata::Linked>::resources';
+	const marker = '3c173710 d uvm_esp32s3::application::FIXED_METADATA';
+	const symbols = [reader, marker].join('\r\n');
+	const object = '3c173710 l     O .flash.rodata\t000000c0 uvm_esp32s3::application::FIXED_METADATA';
+	const parser = '42000100 T ' + sectionReaders.resources;
+	const check = (linked, row = object) => validateFirmwareFixedSections(manifest, description, linked, () => row);
+	assert.deepEqual(check(symbols), fixedSections);
+	assert.throws(() => check(marker), /Missing linked resources/);
+	assert.throws(() => check(reader), /FIXED_METADATA/);
+	assert.throws(() => check(parser), /Unexpected dynamic/);
+	assert.throws(() => check(symbols + '\n' + parser), /Unexpected dynamic/);
+	assert.throws(() => check(symbols + '\n42000100 T ' + sectionReaders.assets), /Omitted assets/);
+	for (const row of ['', object.replace('.flash.rodata', '.dram0.data'), object.replace('710', '714'),
+		object.replace('c0', '00'), object + '_unrelated']) assert.throws(() => check(symbols, row), /FIXED_METADATA/);
+
+	// Empty linked tables still check the serialized span. The parser stays absent.
+	const empty = { fixedSections: { ...description.fixedSections, resources: 0 } };
+	const none = { ...lowering, fixedSections: firmwareFixedSections(lowering, empty) };
+	assert.deepEqual(validateFirmwareFixedSections(none, empty, symbols), none.fixedSections);
+	assert.throws(() => validateFirmwareFixedSections(none, empty, parser), /Omitted resources/);
+
+	const general = { ...manifest, legacyLowering: true, fixedSections: { version: 1, omitted: [] } };
+	const all = Object.values(sectionReaders).map(name => '42000100 T ' + name).join('\n');
+	const bad = { fixedSections: { ...description.fixedSections, resources: '1' } };
+	assert.deepEqual(validateFirmwareFixedSections({ ...manifest, fixedSections: general.fixedSections }, bad, all), general.fixedSections);
+	assert.deepEqual(validateFirmwareFixedSections(general, description, all), general.fixedSections);
+	assert.throws(() => validateFirmwareFixedSections(general, description, all.replace(parser, symbols)), /Missing resources/);
+});
+
 // Paired font fixtures: the same screen without and with a bold style. Only
 // the second can select the default bold face, so only it packages one.
 test('font faces follow paired fixtures of the verified description', () => {
