@@ -13,6 +13,15 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## NG8 scalar call comparison (2026-12-20 UTC)
+
+Added an isolated benchmark for inline arithmetic, a direct function,
+a scalar await and an immediately awaited function. The four loops use
+the same integer recurrence and changing seed. Each reports inclusive
+microseconds per operation over 256 steps. The probe checks equal final
+values and avoids timing the initial yield and logging. It is separate
+from the existing async and iterator suites and their acceptance limits.
+
 ## NG8 direct async returns (2026-12-20 UTC)
 
 - The linked handoff check caught an unnecessary condition in the
