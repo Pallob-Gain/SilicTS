@@ -1218,10 +1218,12 @@ impl<'a> Cursor<'a> {
     #[inline]
     fn digits(&mut self) -> bool {
         let start = self.pos;
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
+        for _ in 0..3 {
+            if !matches!(self.peek(), Some(b'0'..=b'9')) { return start != self.pos; }
             self.pos += 1;
         }
-        start != self.pos
+        self.pos = crate::text::json_scan::digit_end(self.text.as_bytes(), self.pos);
+        true
     }
     fn number(&mut self) -> Decoded<&'a str> {
         let start = self.pos;
@@ -1888,6 +1890,10 @@ impl<'a, 's> Decoder<'a, 's, '_> {
         mut first: Option<First<'a>>,
     ) -> Decoded<Value> {
         let (fields, direct) = match node {
+            #[cfg(any(not(target_os = "espidf"), all(feature = "json-record", feature = "json-projection")))]
+            Node::RecordSubset(id, names) if first.is_none() && !self.dynamic => {
+                return self.projected_dictionary(*id, Some(names), depth);
+            }
             Node::Object(obj) => {
                 #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
                 if self.schema.projected() && (projection::selected(obj)
@@ -2017,20 +2023,6 @@ impl<'a, 's> Decoder<'a, 's, '_> {
                     node
                 }
             };
-            #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
-            if let Node::RecordSubset(_, names) = node {
-                if names.binary_search_by(|name| name.as_ref().cmp(key.as_ref())).is_err() {
-                    self.discard(child, depth).map_err(|e| e.field(&key))?;
-                    // Keep the original key and ordinal, so a later duplicate
-                    // takes precedence over its value's syntax/range errors.
-                    // No suppressed subtree can escape the compiler proof.
-                    #[cfg(any(not(target_os = "espidf"), feature = "json-record"))]
-                    self.registry.append_json_dict(object, key, Value::Undefined, self.other)?;
-                    #[cfg(all(target_os = "espidf", not(feature = "json-record")))]
-                    self.registry.put_data(object, &key, Value::Undefined, self.other)?;
-                    continue;
-                }
-            }
             let item = if let Some(token) = prefetched {
                 self.values = self
                     .values
@@ -3750,13 +3742,41 @@ mod tests {
         let selected = subset.decode(r#"{"x":6,"z":17}"#, &mut registry,
             &mut crate::buffers::Registry::default(), &mut 0).unwrap();
         assert_eq!(field(&selected, "z"), Value::from(17u8));
-        assert_eq!(field(&selected, "x"), Value::Undefined);
+        // Ordinary property reads still yield undefined, but the ignored
+        // name and value are no longer retained as an empty placeholder.
+        assert_eq!(registry.operation(1, &[&selected, &Value::String("x".into())], 0).unwrap(), Value::Undefined);
+        let Value::Object(selected) = selected else { panic!("dictionary required") };
+        assert_eq!(selected.borrow().properties.len(), 1);
+        for input in [r#"{"z":1,"x":0,"\u007a":?}"#, r#"{"\u0078":1,"z":0,"x":?}"#,
+            r#"{"x":1,"k":true}"#, r#"{"x":0,}"#, r#"{"x":256}"#] {
+            let error = |s: &Schema| parse(s, input).err().map(|e| (e.code, e.path, e.offset));
+            assert_eq!(error(&subset), error(&full), "{input}");
+        }
         let text = schema(&[&[3], &[7, 0, 0]]);
         let mask = nested_schema(&text, 6, 2, &[1, 0, 1, 0, b'z']).unwrap();
         for size in [MAX_DECODED - 2, MAX_DECODED - 1, MAX_DECODED] {
             let input = format!(r#"{{"a":"{}","z":""}}"#, " ".repeat(size));
             let error = |s: &Schema| parse(s, &input).err().map(|e| (e.code, e.path, e.offset));
             assert_eq!(error(&mask), error(&text), "{size}");
+        }
+    }
+
+    #[test]
+    fn discarded_dictionary_validates_without_a_managed_owner() {
+        let full = schema(&[
+            &[4,1], &[7,0,0],
+            &[6,2,0, 1,0,b'd',1,0,0, 1,0,b'n',0,0,0],
+        ]);
+        let scalar = project(&full, 3, 2).unwrap();
+        let mut registry = Registry::default();
+        let selected = scalar.decode(r#"{"d":{"hello":3,"world":5},"n":17}"#, &mut registry,
+            &mut crate::buffers::Registry::default(), &mut 0).unwrap();
+        assert_eq!(selected, Value::from(17u8));
+        assert_eq!(registry.storage_bytes(), 0);
+        for input in [r#"{"d":{"a":1,"\u0061":?},"n":1}"#, r#"{"n":4,"d":{"x":256}}"#,
+            r#"{"n":4,"d":{"a":1,}}"#, r#"{"n":4,"d":[1]}"#] {
+            let error = |s: &Schema| parse(s, input).err().map(|e| (e.code, e.path, e.offset));
+            assert_eq!(error(&scalar), error(&full), "{input}");
         }
     }
 

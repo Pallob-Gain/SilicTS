@@ -382,6 +382,12 @@ impl<'a, 's> Decoder<'a, 's, '_> {
                 self.values -= 1;
                 self.number_leaf(node)?;
             }
+            #[cfg(any(not(target_os = "espidf"), feature = "json-record"))]
+            (Node::Record(id) | Node::RecordSubset(id, _), Some(b'{')) if depth < MAX_DEPTH => {
+                self.values -= 1;
+                self.cursor.pos += 1;
+                self.projected_dictionary(*id, None, depth + 1)?;
+            }
             (Node::Object(object), Some(b'{')) if depth < MAX_DEPTH => {
                 self.values -= 1;
                 self.cursor.pos += 1;
@@ -397,6 +403,61 @@ impl<'a, 's> Decoder<'a, 's, '_> {
             }
         }
         Ok(())
+    }
+
+    // Retain only observed names. The compiler excludes iteration and
+    // escaping dictionaries. Discarded keys borrow the source until the
+    // closing brace, so escapes and duplicate spellings still compare by
+    // decoded contents. Each key belongs to exactly one of the two indices.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-record"))]
+    pub(super) fn projected_dictionary(
+        &mut self,
+        id: u16,
+        names: Option<&[Cow<'static, str>]>,
+        depth: usize,
+    ) -> Decoded<Value> {
+        let child = &self.schema.nodes[usize::from(id)];
+        let result = if names.is_some() {
+            self.registry.new_json_dict(self.other)?
+        } else {
+            Value::Undefined
+        };
+        let mut discarded = crate::record_dict::Dict::<Cow<'_, str>, ()>::default();
+        let mut count = 0;
+        loop {
+            self.cursor.space();
+            if self.cursor.eat(b'}') { return Ok(result); }
+            if count != 0 {
+                self.cursor.need(b',')?;
+                self.cursor.space();
+            }
+            let at = self.cursor.pos;
+            let key = self.cursor.quoted(Some(MAX_KEY))?;
+            self.cursor.space();
+            self.cursor.need(b':').map_err(|e| e.field(&key))?;
+            let retained = match (&result, names) {
+                (Value::Object(object), Some(names))
+                    if names.binary_search_by(|n| n.as_ref().cmp(key.as_ref())).is_ok() => Some(object),
+                _ => None,
+            };
+            // A duplicate wins even when its value or the next entry
+            // would exceed the limits. Keep wire offsets and diagnostics.
+            let duplicate = match retained {
+                Some(o) => o.borrow().properties.find(&key).is_some(),
+                None => discarded.find(&key).is_some(),
+            };
+            if duplicate { return Err(error("duplicate", at).field(&key)); }
+            count += 1;
+            if count > MAX_ITEMS { return Err(error("limit", at).field(&key)); }
+            self.bytes = self.bytes.checked_sub(key.len()).ok_or_else(|| error("limit", at).field(&key))?;
+            if let Some(object) = retained {
+                let item = self.value(child, depth).map_err(|e| e.field(&key))?;
+                self.registry.append_json_dict(object, key, item, self.other)?;
+            } else {
+                self.discard(child, depth).map_err(|e| e.field(&key))?;
+                discarded.append(key, ());
+            }
+        }
     }
 
     fn discard_array(&mut self, node: &'s Node, depth: usize) -> Decoded<()> {

@@ -132,7 +132,7 @@ function nestedProjection(nodes, schema, kept) {
 				if (node.tag === N.RECORD) {
 					scalar = false;
 					if (access && ts.isElementAccessExpression(access) &&
-						!ts.isStringLiteralLike(access.argumentExpression)) { full.add(id); continue; }
+						ts.isNumericLiteral(access.argumentExpression)) { full.add(id); continue; }
 					request(id).add(key);
 					// The entire value of each observed key can escape.
 					full.add(node.id);

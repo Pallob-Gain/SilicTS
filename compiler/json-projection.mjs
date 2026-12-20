@@ -1,5 +1,6 @@
 // SilicTS typed JSON root-field selection. Project license not selected.
 import ts from 'typescript';
+import { constantText } from './module-literals.mjs';
 import { jsonUses, privateJsonPaths } from './json-consumers.mjs';
 
 export function typedParse(compiler, call) {
@@ -26,19 +27,22 @@ export function collectionElement(node, key) {
 	return node.ids ? node.ids[Number(key)] : node.id;
 }
 
-function literalKey(access) {
+function literalKey(compiler, access) {
 	if (ts.isPropertyAccessExpression(access) && ts.isIdentifier(access.name)) return access.name.text;
 	if (ts.isElementAccessExpression(access) &&
 		(ts.isStringLiteralLike(access.argumentExpression) || ts.isNumericLiteral(access.argumentExpression)))
 		return access.argumentExpression.text;
+	// Reuse the same proof as ordinary expression lowering. TypeScript's
+	// literal type alone does not prove that evaluating a key is inert.
+	if (ts.isElementAccessExpression(access)) return constantText(compiler, access.argumentExpression);
 }
 
 // A literal name continues a proven path. A computed key, a method
 // receiver or a consumed object requires the entire value at that point.
-function read(value) {
+function memberRead(compiler, value) {
 	const base = outer(value), access = base.parent;
 	if (access.expression !== base) return;
-	const key = literalKey(access);
+	const key = literalKey(compiler, access);
 	if (key === undefined) return;
 
 	let field = access, complete = true;
@@ -54,7 +58,7 @@ function read(value) {
 			break;
 		field = use;
 		if (!complete) continue;
-		const name = literalKey(field);
+		const name = literalKey(compiler, field);
 		if (name === undefined || path.length >= 16) complete = false;
 		else path.push({ key: name, access: field });
 	}
@@ -78,12 +82,13 @@ export function jsonProjection(compiler, call, nodes, isCollection = () => false
 	if (!fields || !typedParse(compiler, call)) return;
 	const known = new Set(fields.map(field => field.key)), needed = new Set(), sites = [], dataSites = [];
 	const paths = [];
+	const read = value => memberRead(compiler, value);
 	function select({ key, access, direct, path = [{ key, access }], plain = false }) {
 		if (!root.open && !known.has(key)) return false;
 		// Numeric expressions can change spelling when lowered at a
 		// narrower width. Keep the complete dictionary in that case.
 		if (root.open && access && ts.isElementAccessExpression(access)
-			&& !ts.isStringLiteralLike(access.argumentExpression)) return false;
+			&& ts.isNumericLiteral(access.argumentExpression)) return false;
 		needed.add(key);
 		paths.push({ path, plain });
 		if (access) dataSites.push(access);

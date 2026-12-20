@@ -617,3 +617,24 @@ test('tagged branches retain independent masks and open key lists use UTF-8 orde
 	assert.ok(plans.some(s => s.subarray(-8).equals(Buffer.from([2,0,1,0,97,1,0,122]))));
 	assert.ok(schemas.some(s => s[0] === 1), 'unbounded reads preserve every entry');
 });
+
+test('only proven immutable string expressions can narrow computed JSON keys', () => {
+	const { schemas } = emitted(`
+		const key = 'sensor', id = 'id';
+		interface Sample { id:u64; note:string }
+		interface Envelope { readings:Record<string,u8>; status:boolean }
+		function open(s:string) { return JSON.parse<Record<string,u8>>(s)[key]; }
+		function nested(s:string) { return JSON.parse<Envelope>(s).readings[key+'1']; }
+		function field(s:string) { return JSON.parse<Sample>(s)[id]; }
+		function effect() { console.log(key); return key; }
+		function full(s:string) { return JSON.parse<Record<string,u8>>(s)[effect()]; }
+		let s='{}';
+		console.log(open(s), nested(s), field(s), full(s));
+	`);
+	const keys = schemas.filter(s => s[0] === 6);
+	assert.equal(keys.length, 2);
+	assert.ok(keys.some(s => s.subarray(-10).equals(Buffer.from('\x01\x00\x06\x00sensor'))));
+	assert.ok(keys.some(s => s.subarray(-12).equals(Buffer.from('\x01\x00\x07\x00sensor1\x01'))));
+	assert.ok(schemas.some(s => s[0] === 3), 'immutable field can use a scalar projection');
+	assert.ok(schemas.some(s => s[0] === 1), 'effectful key preserves the full dictionary');
+});

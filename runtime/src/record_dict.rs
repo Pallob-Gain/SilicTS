@@ -6,17 +6,25 @@ use crate::{values::Property, Value};
 // Keep the hash buckets in the entries themselves to avoid another vector.
 // Entries stay in insertion order when the bucket count changes.
 #[derive(Debug)]
-struct Entry {
-    key: Box<str>,
-    value: Value,
+struct Entry<K, V> {
+    key: K,
+    value: V,
     head: u16,
     next: u16,
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct Dict(Vec<Entry>);
+// While validating an unobserved subtree the same bounded index can
+// borrow keys from the input and omit value slots entirely.
+#[derive(Debug)]
+pub(crate) struct Dict<K = Box<str>, V = Value>(Vec<Entry<K, V>>);
 
-impl Dict {
+impl<K, V> Default for Dict<K, V> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<K: AsRef<str>, V> Dict<K, V> {
     const FIRST_INDEX: usize = 8;
 
     pub(super) fn len(&self) -> usize {
@@ -40,12 +48,12 @@ impl Dict {
 
     pub(super) fn find(&self, key: &str) -> Option<usize> {
         if self.len() < Self::FIRST_INDEX {
-            return self.0.iter().position(|e| &*e.key == key);
+            return self.0.iter().position(|e| e.key.as_ref() == key);
         }
         let mut slot = self.0[Self::bucket(key, self.len())].head;
         while slot != 0 {
             let i = usize::from(slot) - 1;
-            if &*self.0[i].key == key {
+            if self.0[i].key.as_ref() == key {
                 return Some(i);
             }
             slot = self.0[i].next;
@@ -54,13 +62,13 @@ impl Dict {
     }
 
     fn link(&mut self, i: usize) {
-        let bucket = Self::bucket(&self.0[i].key, self.len());
+        let bucket = Self::bucket(self.0[i].key.as_ref(), self.len());
         self.0[i].next = self.0[bucket].head;
         self.0[bucket].head = (i + 1) as u16;
     }
 
     // The caller checked uniqueness before decoding the value.
-    pub(super) fn append(&mut self, key: Box<str>, value: Value) {
+    pub(super) fn append(&mut self, key: K, value: V) {
         debug_assert!(self.has_room());
         self.0.push(Entry { key, value, head: 0, next: 0 });
         let count = self.len();
@@ -78,7 +86,9 @@ impl Dict {
             self.link(count - 1);
         }
     }
+}
 
+impl Dict {
     pub(super) fn get(&self, slot: usize) -> Option<(&str, &Value)> {
         self.0.get(slot).map(|entry| (&*entry.key, &entry.value))
     }

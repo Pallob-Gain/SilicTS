@@ -76,12 +76,55 @@ pub(crate) fn space(bytes: &[u8], pos: usize) -> usize {
     end::<true>(bytes, pos + 2)
 }
 
+// A valid ASCII digit never borrows from or carries into the next
+// byte, so the first invalid lane always raises a high bit. Check the
+// complete word, never trust individual flags after the first miss.
+#[inline(always)]
+fn all_digits(word: u32) -> bool {
+    (word.wrapping_sub(0x3030_3030) | word.wrapping_add(0x4646_4646)) & HI == 0
+}
+
+// Keep short numbers out of the block scanner. Only the remaining
+// complete, aligned groups are read as native words on 32-bit targets.
+pub(crate) fn digit_end(bytes: &[u8], mut pos: usize) -> usize {
+    // SAFETY: all u32 bit patterns are valid. Only borrow aligned, whole
+    // words from the immutable byte slice, exactly as in end().
+    let (prefix, words, _) = unsafe { bytes[pos..].align_to::<u32>() };
+    for b in prefix {
+        if !b.is_ascii_digit() { return pos; }
+        pos += 1;
+    }
+    for &word in words {
+        if !all_digits(word) { break; }
+        pos += 4;
+    }
+    while bytes.get(pos).is_some_and(u8::is_ascii_digit) { pos += 1; }
+    pos
+}
+
 // Up to nine digits fit in an MCU word. Accumulating groups avoids a
 // software 64-bit multiply for every digit of a long integer.
 #[inline]
 pub(crate) fn digit_group(bytes: &[u8], start: usize) -> (u32, usize) {
     let mut end = start;
     let mut n = 0u32;
+    // Do not pay the grouping cost for one- and two-digit values.
+    for _ in 0..2 {
+        let Some(&digit @ b'0'..=b'9') = bytes.get(end) else { return (n, end) };
+        n = n * 10 + u32::from(digit - b'0');
+        end += 1;
+    }
+    if let Some(group) = bytes.get(end..end + 4) {
+        let word = u32::from_le_bytes(group.try_into().unwrap());
+        if all_digits(word) {
+            // Reduce the two decimal pairs in parallel. Their products
+            // fit in 16 bits, so there is no cross-lane carry.
+            let digits = word ^ 0x3030_3030;
+            let pairs = (digits & 0x00ff_00ff) * 10 + ((digits >> 8) & 0x00ff_00ff);
+            n = n * 10_000 + (pairs & 0xffff) * 100 + (pairs >> 16);
+            end += 4;
+        }
+    }
     while let Some(&digit @ b'0'..=b'9') = bytes.get(end) {
         if end - start == 9 { break; }
         n = n * 10 + u32::from(digit - b'0');
@@ -114,6 +157,28 @@ pub(crate) fn small_double(n: u32, places: u32, negative: bool) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn digits_stop_at_every_invalid_byte_and_never_fold_more_than_nine() {
+        for offset in 0..4 {
+            let mut input = [b'7'; 24];
+            for end in offset..=input.len() {
+                for byte in 0..=u8::MAX {
+                    if byte.is_ascii_digit() { continue; }
+                    if end < input.len() { input[end] = byte; }
+                    assert_eq!(digit_end(&input, offset), end);
+                    let right = end.min(offset + 9);
+                    let expected = input[offset..right].iter().fold(0u32, |n, d| n * 10 + u32::from(d - b'0'));
+                    assert_eq!(digit_group(&input, offset), (expected, right));
+                }
+                if end < input.len() { input[end] = b'7'; }
+            }
+        }
+        for n in 0..10_000 {
+            let digits = format!("24{n:04}7890");
+            assert_eq!(digit_group(digits.as_bytes(), 0), (240_000_789 + n * 1000, 9));
+        }
+    }
 
     #[test]
     fn json_string_flags_distinguish_ascii_runs_from_utf8_payloads() {

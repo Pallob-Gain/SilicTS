@@ -274,3 +274,30 @@ test('literal dictionary reads retain validation, escaped-key duplicates and bot
 	`, ['9007199254740993', '0', 'rejected', '9007199254740993 2', '0 3',
 		'rejected', 'rejected', 'rejected'], () => {});
 });
+
+test('generated JSON validates discarded literal choices before publishing a projected row', async t => {
+	await compareTyped(t, `
+		interface Packet { a:(u8 | true | 'ok')[]; i:u8; n:{ t:true }; s:string }
+		interface Header { x:0; y:true }
+		function read(s:string) {
+			try {
+				const row = JSON.parse<Packet>(s);
+				console.log(row.i, row.s);
+			} catch (e) { console.log('rejected'); }
+		}
+		function header(s:string) {
+			try { console.log(JSON.stringify(JSON.parse<Header>(s))); }
+			catch (e) { console.log('invalid'); }
+		}
+		const tail = '],"i":2,"n":{"t":true},"s":"ready"}';
+		read('{"a":[0,255,true,"ok","o\\\\u006b"'+tail);
+		read('{"a":[false'+tail);
+		read('{"a":[256'+tail);
+		read('{"a":["bad"'+tail);
+		read('{"s":"reordered","i":7,"a":[],"n":{"t":true}}');
+		header('{"x":0,"y":true}');
+		header('{"x":1,"y":true}');
+		header('{"x":0,"y":false}');
+	`, ['2 ready', 'rejected', 'rejected', 'rejected', '7 reordered',
+		'{"x":0,"y":true}', 'invalid', 'invalid'], () => {});
+});
