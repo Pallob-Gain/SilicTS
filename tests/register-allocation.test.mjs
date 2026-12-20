@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { compileSource, compileFileArtifact } from '../compiler/index.mjs';
-import { CALL_DISCARD, OP } from '../compiler/opcodes.mjs';
+import { CALL_DISCARD, OP, REP } from '../compiler/opcodes.mjs';
 import { MACHINE_OP } from '../compiler/numeric-bytecode.mjs';
 import { packageSections } from './package-sections.mjs';
 import { execute, runtime, root } from './thread-fixtures.mjs';
@@ -143,25 +143,42 @@ console.log('done');`;
 	assert.throws(() => compile(source, { allocate: false }), /'build' needs \d+ registers; the limit is 256/);
 });
 
-// UVM40's allocation pass also removes typed MOVE instructions and marks
-// discarded call results. Check the emitted PCs against each actual package.
+// UVM40 allocation removes copies, fuses string joins and marks discarded
+// call results. Check the emitted PCs against each actual package.
 function bodies(file, counts) {
 	const binary = readFileSync(file);
-	let offset = packageSections(binary).functions;
+	const sections = packageSections(binary);
+	let offset = sections.functions, types = sections.types + 6; // flags and function count
 	const count = binary.readUInt16LE(offset);
 	offset += 2;
 	return Array.from({ length: count }, (_, id) => {
 		const length = binary.readUInt32LE(offset + 4);
 		offset += 8;
-		const ops = [], primitive = [];
+		const ops = [], primitive = [], joins = new Set();
+		const copies = { ri8: 0, ri32: 0 };
+		const rep = slot => binary.readUInt16LE(types + 2 + slot * 2);
 		let discarded = 0;
 		for (let pc = 0; pc < length; pc++, offset += 8) {
 			const op = binary[offset], c = binary.readUInt32LE(offset + 4);
 			ops.push(op);
+			if (op === OP.MOVE) {
+				const type = rep(binary[offset + 1]);
+				if (type === REP.U8) copies.ri8++;
+				if (type === REP.I32) copies.ri32++;
+			}
+			// In these fixtures the only removable TEXTs feed the very next
+			// string ADD. Keep all other conversions in the comparison.
+			if (op === OP.TEXT && pc + 1 < length && binary[offset + 8] === OP.ADD) {
+				const text = binary[offset + 1], source = rep(binary.readUInt16LE(offset + 2));
+				const left = binary.readUInt16LE(offset + 10), right = binary.readUInt32LE(offset + 12);
+				if (((left === text) !== (right === text)) && rep(left === text ? right : left) === REP.STRING &&
+					(source === REP.STRING || (source >= REP.U8 && source <= REP.I64))) joins.add(pc);
+			}
 			if (op === OP.PRIMITIVE) primitive.push(c & 0xffff);
 			if (op === OP.CALL && (c & CALL_DISCARD)) discarded++;
 		}
-		return { name: counts[id].name, ops, primitive, discarded };
+		types += 2 + binary.readUInt16LE(types) * 2;
+		return { name: counts[id].name, ops, primitive, discarded, joins, copies };
 	});
 }
 
@@ -262,7 +279,7 @@ test('register allocation preserves native code shape and may eliminate moves', 
 			const virtual = shapes[1].functions.get(fn);
 			const label = name + ' ' + fn;
 			const budgeted = /^uvm_aot_fn_(\d+)_budgeted$/.exec(fn);
-			const slots = [...virtual.allocas];
+			const slots = [...virtual.allocas], expectedCalls = operations(virtual);
 			assert.ok(allocated.staged.size <= virtual.staged.size, label);
 			if (allocated.body) {
 				for (const code of [allocated, virtual]) {
@@ -272,13 +289,25 @@ test('register allocation preserves native code shape and may eliminate moves', 
 				}
 				const a = allocated.body, v = virtual.body;
 				assert.deepEqual(a.primitive, v.primitive, label);
-				assert.ok(a.ops.length <= v.ops.length, label);
-				assert.deepEqual(a.ops.filter(op => op !== OP.MOVE), v.ops.filter(op => op !== OP.MOVE), label);
-				// Each removed scalar copy eliminates precisely its own slot.
-				for (let n = a.ops.length; n < v.ops.length; n++) {
-					const slot = slots.indexOf(a.name === 'scaledByte' ? 'ri8' : 'ri32');
-					assert.ok(slot >= 0, label);
-					slots.splice(slot, 1);
+				assert.ok(a.ops.length + v.joins.size <= v.ops.length, label);
+				assert.deepEqual(a.ops.filter(op => op !== OP.MOVE),
+					v.ops.filter((op, pc) => op !== OP.MOVE && !v.joins.has(pc)), label);
+				// Each fused TEXT removes exactly one text helper. The original
+				// ADD, its native arithmetic peers and all other helpers stay.
+				for (const pc of v.joins) {
+					const index = expectedCalls.indexOf('uvm_aot_text');
+					assert.ok(index >= 0, label + ' missing virtual TEXT at ' + pc);
+					expectedCalls.splice(index, 1);
+				}
+				// Only scalar copies release a native slot. Managed string copies
+				// may also disappear when the join writes into its final local.
+				for (const [type, before] of Object.entries(v.copies)) {
+					assert.ok(a.copies[type] <= before, label);
+					for (let n = a.copies[type]; n < before; n++) {
+						const slot = slots.indexOf(type);
+						assert.ok(slot >= 0, label);
+						slots.splice(slot, 1);
+					}
 				}
 			}
 			const scaled = name === 'guards' && allocated.body?.name === 'scaled';
@@ -299,7 +328,7 @@ test('register allocation preserves native code shape and may eliminate moves', 
 				if (scaled) assert.deepEqual(allocated.native, ['mul i32 %left_pc, %right_pc'], label);
 				assert.deepEqual(allocated.native, virtual.native, label);
 				assert.deepEqual(allocated.allocas, slots, label);
-				assert.deepEqual(operations(allocated), operations(virtual), label);
+				assert.deepEqual(operations(allocated), expectedCalls, label);
 			}
 			for (const call of ['uvm_aot_move', 'uvm_aot_const'])
 				assert.ok(count(allocated, call) <= count(virtual, call), label + ' ' + call);

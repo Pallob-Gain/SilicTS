@@ -50,6 +50,7 @@ test('UVM40 benchmark uses closed class and mixed literal fields through local a
 	assert.deepEqual(layouts.map(i => [i.c >>> 16, i.prototypeRep]), [
 		// Read-only Holder and its aliases are compiled to constants.
 		[4, REP.UNDEFINED], // Point has three sealed scalar fields.
+		[22, REP.NULL], // The benchmark table holds 21 callback references.
 	]);
 	const allocation = body('classAllocation');
 	assert.ok(!allocation.some(i => i.op === OP.STRUCT_NEW));
@@ -213,8 +214,9 @@ test('accessors, structural parameters and dynamic writes stay general while che
 		console.log(first.x, second.x, dynamic.x, target.x, old.x);
 	`);
 	assert.deepEqual(fields(body('change')), []);
-	assert.deepEqual(fields(all).map(i => [i.op, i.c >>> 16]), [[OP.FIELD_SET, 10], [OP.FIELD_GET, 10], [OP.FIELD_GET, 10]]);
-	assert.equal(body('startup').filter(i => i.op === OP.CALL && i.b === id('__get_property')).length, 4);
+	// box.second is a fixed reference slot even though change accepts structural inputs.
+	assert.deepEqual(fields(all).map(i => [i.op, i.c >>> 16]), [[OP.FIELD_GET, 13], [OP.FIELD_SET, 10], [OP.FIELD_GET, 10], [OP.FIELD_GET, 10]]);
+	assert.equal(body('startup').filter(i => i.op === OP.CALL && i.b === id('__get_property')).length, 3);
 	assert.ok(body('startup').some(i => i.op === OP.CALL && i.b === id('__set_property')));
 	await checkOutput(t, generic.binary, ['once', 'once', '3 3']);
 	// replace() rebinds target before the original object's store commits.
@@ -1256,6 +1258,8 @@ for(const value of indirect()) console.log('delegate',value);`);
 
 test('a 64-field inherited factory retains traced aliases through private writes and identity tests', async t => {
 	const fields = Array.from({ length: 61 }, (_, i) => 'v' + i + '=' + i + ';').join('');
+	// Keep all 64 fields observable through dead-field elimination.
+	const checksum = Array.from({ length: 60 }, (_, i) => 'p.v' + i).join('+');
 	const result = compile(`
 		class Base {constructor(public id:f64,public name:string,public data:f64[]){}}
 		class Entry extends Base {${fields}}
@@ -1276,6 +1280,7 @@ test('a 64-field inherited factory retains traced aliases through private writes
 			const p=make(2,'a',first), q=make(5,'b',next);
 			const prev=change(p,'ok',next);
 			console.log(p===q,read(p),read(q),prev===first,p.data===q.data,p.data[0],p.v60,q.v60);
+			console.log(${checksum});
 		}
 		run();`);
 	assert.deepEqual(result.body('make').filter(i => i.op === OP.STRUCT_NEW)
@@ -1283,7 +1288,7 @@ test('a 64-field inherited factory retains traced aliases through private writes
 	assert.deepEqual(result.body('change').filter(i => i.op === OP.FIELD_SET).map(i => i.c >>> 16), [13, 13, 10, 6]);
 	assert.ok(!result.body('change').some(i => i.op === OP.VALUE_OP && [VALUE.GET, VALUE.SET].includes(i.b)));
 	assert.ok(!result.names.some(name => /_constructor|_definition_|__get_property|__set_property/.test(name)));
-	await checkOutput(t, result.binary, ['false ok:3 b:5 true true 9 61 60']);
+	await checkOutput(t, result.binary, ['false ok:3 b:5 true true 9 61 60', '1770']);
 });
 
 test('private managed access keeps promoted locals in registers and respects accessor edges', async t => {

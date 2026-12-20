@@ -15,6 +15,8 @@ const run = (source, options) => execute(runtime, [files.compile(source).file], 
 
 // Verify the strict program first. Then have its one-argument copy helper
 // return its input (r0) to reach the runtime guard without an unsafe cast.
+// Spread copies keep the original and forged results in the same dynamic
+// representation. A fixed layout would fail verification before the write.
 async function forceAlias(source, name, expected) {
 	const file = join(files.directory, name + '.uvm');
 	const {binary, sourceMap} = compileSourceArtifact(imports + '\n' + source, {fileName:file + '.ts',target:'desktop'});
@@ -103,7 +105,7 @@ test('received thread data rejects writes forced past its read-only types', asyn
 		const track=playlist.value[0] as {title:string};
 		track.title='Changed';`), /Unsafe type assertion: readonly property title cannot become mutable/);
 	const result = await forceAlias(`
-		function mutableCopy(track:{readonly title:string}){return {title:track.title};}
+		function mutableCopy(track:{readonly title:string}){const source={title:track.title};return {...source};}
 		const playlist=new Shared<{title:string}[]>([{title:'One'}]);
 		const track=mutableCopy(playlist.value[0]);
 		try{track.title='Changed';}catch(error){console.log('must not catch');}
@@ -300,7 +302,7 @@ test('shared wrappers cannot smuggle ordinary captures beyond the bounded transf
 	// More than 512 entries would exceed the transfer graph limit. Reject
 	// the additional wrapper property before traversing the payload.
 	const result = await forceAlias(`
-		function ordinary(owner:Shared<int>){const extra:int[]=[];return {extra};}
+		function ordinary(owner:Shared<int>){const source:{extra:int[]}={extra:[]};return {...source};}
 		const shared=new Shared<int>(1);const extra:int[]=[];
 		for(let i=0;i<513;i++)extra.push(i);
 		ordinary(shared).extra=extra;

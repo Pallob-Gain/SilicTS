@@ -125,7 +125,10 @@ const source = `
 	function applyLoop(run: (n: f64, sign: boolean) => f64, start: f64, count: f64, positive: boolean) {
 		return start + run(count, positive);
 	}
-	console.log(applyLoop(accumulate, 2, 4, true));
+	// Two distinct targets keep this call indirect. A single known callback
+	// can use CALL and omit the entry checks exercised by the mutation below.
+	function signed(n: f64, positive: boolean): f64 { return positive ? n : -n; }
+	console.log(applyLoop(accumulate, 2, 4, true), applyLoop(signed, 0, 3, false));
 	try { console.log(label('ok'), label(true)); } catch { console.log('caught'); }
 `;
 
@@ -149,6 +152,7 @@ test('direct signatures propagate independently and typeof only unboxes exact si
 	}
 	for (const loop of ['copyLoop', 'beforeMutation'])
 		assert.equal(body(loop).filter(i => i.op === OP.INVOKE && (i.c >>> 16) === 0).length, 2);
+	assert.equal(body('applyLoop').filter(i => i.op === OP.INVOKE && (i.c >>> 16) === 2).length, 1);
 	assert.deepEqual(body('accumulate').slice(0, 2).map(i => [i.op, i.a, i.b, i.c]),
 		[[OP.UNBOX, 0, 0, REP.NUMBER], [OP.UNBOX, 1, 1, REP.BOOL]]);
 	// Directly proven parameters need no entry check. In sum, slot zero
@@ -473,7 +477,7 @@ test('signatures, polls, and fatal UNBOX are enforced by checked and native exec
 		const target = body(name).find(i => i.op === OP.CLOSURE).b;
 		assert.ok(ir.includes(`define i32 @uvm_aot_scalar_adapter_${target}(`), name);
 	}
-	const expected = ['42 x 7 missing 12 14', 'true 1 true true false', '17 7 3 7 7 3 1 2 21', '90 6 1', '7 8', '9 31 false', '8', 'ok fallback'];
+	const expected = ['42 x 7 missing 12 14', 'true 1 true true false', '17 7 3 7 7 3 1 2 21', '90 6 1', '7 8', '9 31 false', '8 -3', 'ok fallback'];
 	assert.deepEqual(frame(runtime, [input]).logs, expected);
 	assert.deepEqual(frame(output, []).logs, expected);
 	const forgedCapture = Buffer.from(binary);
