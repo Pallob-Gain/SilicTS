@@ -157,12 +157,13 @@ pub struct FlatReader<'a> {
     charge: usize,
     scalar: Option<Value>,
     slots: Vec<Value>,
+    registry: &'a mut Registry,
 }
 
 impl<'a> FlatReader<'a> {
     #[inline]
     fn start<const OPTIONAL: bool>(
-        text: &'a str, obj: &'a Object, capacity: Option<usize>, registry: &mut Registry,
+        text: &'a str, obj: &'a Object, capacity: Option<usize>, registry: &'a mut Registry,
     ) -> Option<Self> {
         let fields = obj.fields.as_ref();
         if fields.len() + 1 > MAX_VALUES { return None; }
@@ -175,6 +176,7 @@ impl<'a> FlatReader<'a> {
             cursor, fields, index: 0, bytes: MAX_DECODED, charge: 0,
             scalar: capacity.is_none().then_some(Value::Undefined),
             slots: capacity.map_or_else(Vec::new, |n| registry.json_slots(n)),
+            registry,
         })
     }
 
@@ -185,10 +187,10 @@ impl<'a> FlatReader<'a> {
     }
 
     fn publish(
-        self, ids: &[u8], cache: &crate::object_shapes::SchemaShape,
-        registry: &mut Registry, other: usize,
+        self, ids: &[u8], cache: &crate::object_shapes::SchemaShape, other: usize,
     ) -> Option<Decoded<Value>> {
         if ids.len() != self.slots.len() { return None; }
+        let registry = self.registry;
         let keys = ids.iter().map(|&i| self.fields[usize::from(i)].key.as_ref());
         let shape = registry.schema_shape(cache, keys)?;
         Some(registry.new_json_slots(shape, self.slots, self.charge, other).map_err(Into::into))
@@ -430,7 +432,7 @@ impl<'a> FlatReader<'a> {
                 Value::Undefined
             }
             13 => {
-                let text = cursor.owned_text(self.bytes).ok()?;
+                let text = cursor.field_text(self.bytes, self.registry, self.slots.len()).ok()?;
                 self.bytes -= text.len();
                 self.charge += text.len();
                 Value::String(text)
@@ -489,7 +491,7 @@ impl OptionalReader<'_> {
         // subsets can have equal slot counts and still require distinct keys.
         let scratch = Default::default();
         let cache = if ids.len() == usize::from(kept?) { &plan.shape } else { &scratch };
-        flat.publish(ids, cache, registry, other)
+        flat.publish(ids, cache, other)
     }
 
     #[inline]
@@ -550,12 +552,12 @@ impl FixedJsonSchema {
                 let ids = (*indices)?;
                 if let Some(plan) = obj.direct.as_ref() {
                     if ids.len() != usize::from(plan.shape_len) { return None; }
-                    return target.publish(ids, &plan.shape, registry, other);
+                    return target.publish(ids, &plan.shape, other);
                 }
                 // A projected row with discarded subtrees has no persistent
                 // shape cache. Resolve its complete retained key order once
                 // and publish only after the entire input has been validated.
-                target.publish(ids, &Default::default(), registry, other)
+                target.publish(ids, &Default::default(), other)
             }
             Reader::Optional(kept, read, decode) => {
                 let Node::Object(obj) = root else { return None };
@@ -1255,6 +1257,57 @@ mod tests {
         for s in [r#"{"x":1,"y":true}"#, r#"{"x":0,"y":false}"#, r#"{"x":0,"x":0,"y":true}"#] {
             assert!(PLAN.ordered_record(s, root).is_none());
             assert!(schema.decode(s, &mut Registry::default(), &mut Default::default(), &mut 0).is_err());
+        }
+    }
+
+    #[test]
+    fn ordered_and_checked_json_share_live_text_without_reusing_the_row() {
+        use FixedJsonNode as N;
+        use FixedJsonSchema as S;
+        static WIRE: &[u8] = &[
+            1,0,3,0, 3,4,1, 15,2,0,
+            1,0,b'a',0,0,3, 1,0,b'b',1,1,4,
+        ];
+        static NODES: &[N] = &[
+            N::Text, N::Primitive(1),
+            N::Object { fields: &[
+                S::field("a",0,0,0,Action::Text),
+                S::field("b",1,1,0,Action::Primitive),
+            ], direct: Some((2,2,2,false)), layout: None },
+        ];
+        static PLAN: S = S::new(WIRE, 0, WIRE.len(), 2, NODES).flat(Some(&[0,1]), |reader| {
+            reader.field::<13, 1, true>()?;
+            reader.field::<1, 1, true>()?;
+            Some(())
+        });
+        for schema in [PLAN.instantiate(), Schema::parse(WIRE).unwrap()] {
+            let mut registry = Registry::default();
+            let mut buffers = crate::buffers::Registry::default();
+            let label = "device-name-".repeat(16);
+            let get = |row: &Value| {
+                let Value::Object(owner) = row else { panic!() };
+                let owner = owner.borrow();
+                let field = owner.properties.get(0).unwrap();
+                let Value::String(text) = field.value.as_ref() else { panic!() };
+                text.clone()
+            };
+            let first = format!(r#"{{"a":"{label}","b":1}}"#);
+            let second = format!(r#"{{"a":"{label}","b":2}}"#);
+            let a = schema.decode(&first, &mut registry, &mut buffers, &mut 0).unwrap();
+            let charge = registry.storage_bytes();
+            let b = if schema.fixed.is_some() {
+                PLAN.decode_ordered(&second, schema.nodes.last().unwrap(), &mut registry, 0).unwrap().unwrap()
+            } else {
+                schema.decode(&second, &mut registry, &mut buffers, &mut 0).unwrap()
+            };
+            assert_ne!(a, b);
+            assert_eq!(get(&a).as_ptr(), get(&b).as_ptr());
+            assert_eq!(registry.storage_bytes(), 2 * charge);
+            let invalid = format!(r#"{{"a":"{label}","b":256}}"#);
+            assert!(schema.decode(&invalid, &mut registry, &mut buffers, &mut 0).is_err());
+            let too_long = format!(r#"{{"a":"{}","b":1}}"#, "x".repeat(MAX_DECODED + 1));
+            assert!(schema.decode(&too_long, &mut registry, &mut buffers, &mut 0).is_err());
+            assert_eq!(registry.storage_bytes(), 2 * charge);
         }
     }
 

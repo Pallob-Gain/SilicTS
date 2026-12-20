@@ -1169,6 +1169,22 @@ impl Registry {
         }
     }
 
+    // The preceding row may have changed shape, been mutated or belong to
+    // unrelated application code. Compare only immutable string bytes in
+    // an own data slot. Keep no row, source or cache alive between calls.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+    pub(super) fn json_field_text(
+        &self, index: usize, input: &str, pos: &mut usize, limit: usize,
+    ) -> Option<crate::Str> {
+        crate::Str::json_string_with(input, pos, limit, |body| {
+            let previous = self.tracked_objects().last()?.upgrade()?;
+            let row = previous.try_borrow().ok()?;
+            let Properties::Shaped { slots, .. } = &row.properties else { return None };
+            let Value::String(text) = slots.get(index)? else { return None };
+            (text.as_str() == body).then(|| text.clone())
+        })
+    }
+
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
     pub(super) fn json_slots(&mut self, count: usize) -> Vec<Value> {
         #[cfg(feature = "reuse-json-block")]
@@ -3300,10 +3316,23 @@ impl<'a> JsonParser<'a> {
             return self.parse_value(registry, other);
         }
         debug_assert!(registry.json_storage_bound.get().is_none());
+        // A complete scalar row has exactly one publication. Its ordinary
+        // growth check already covers the full charge. Start a nested
+        // accounting scope only if we actually need the recursive builder.
+        if self.bytes[self.pos] == b'{' {
+            self.pos += 1;
+            if let Some(result) = self.repeated_object(registry, other, 0) {
+                return self.finish(result?);
+            }
+            self.pos -= 1;
+        }
         registry.with_storage_scope(|registry| self.parse_value(registry, other))
     }
     fn parse_value(mut self, registry: &mut Registry, other: usize) -> Result<Value> {
         let result = self.value(registry, other, 0)?;
+        self.finish(result)
+    }
+    fn finish(mut self, result: Value) -> Result<Value> {
         self.space();
         if self.pos != self.bytes.len() {
             return Err("invalid JSON trailing input".into());
@@ -3435,7 +3464,15 @@ impl<'a> JsonParser<'a> {
             cursor.space();
             let byte = *cursor.bytes.get(cursor.pos)?;
             if matches!(byte, b'{' | b'[') { return None; }
-            let item = cursor.scalar(byte).ok()?;
+            let item = if byte == b'"' {
+                let text = registry.json_field_text(index, cursor.text, &mut cursor.pos, usize::MAX);
+                Value::String(match text {
+                    Some(value) => value,
+                    None => cursor.text().ok()?.as_ref().into(),
+                })
+            } else {
+                cursor.scalar(byte).ok()?
+            };
             charge += key.len() + item.string_bytes();
             if index == 0 {
                 slots = registry.json_slots(keys.len());
@@ -3457,8 +3494,10 @@ impl<'a> JsonParser<'a> {
         match byte {
             b'{' => {
                 self.pos += 1;
-                if let Some(result) = self.repeated_object(registry, other, depth) {
-                    return result;
+                if depth != 0 {
+                    if let Some(result) = self.repeated_object(registry, other, depth) {
+                        return result;
+                    }
                 }
                 let value = registry.new_object(None, other)?;
                 if self.take(b'}') {
@@ -4978,6 +5017,39 @@ mod tests {
             assert_eq!(result.is_ok(), depth == 31);
             if let Err(err) = result { assert!(err.contains("nesting")); }
         }
+    }
+
+    #[test]
+    fn adjacent_json_rows_share_only_complete_plain_text_and_charge_twice() {
+        let mut r = Registry::default();
+        let get = |r: &mut Registry, row: &Value| {
+            let v = r.operation(1, &[row, &Value::String("name".into())], 0).unwrap();
+            let Value::String(text) = v else { panic!() };
+            text
+        };
+        let label = "telemetry-\u{1f680}".repeat(80);
+        let first = r.parse_json(&format!(r#"{{"n":1,"name":"{label}"}}"#), 0).unwrap();
+        let charge = r.storage_bytes();
+        let old = get(&mut r, &first);
+        let second = r.parse_json(&format!(r#"{{"n":2,"name":"{label}"}}"#), 0).unwrap();
+        assert_ne!(first, second);
+        let shared = get(&mut r, &second);
+        assert_eq!(old.as_ptr(), shared.as_ptr());
+        assert_eq!(r.storage_bytes(), 2 * charge);
+        let changed = r.parse_json(&format!(r#"{{"n":3,"name":"{label}!"}}"#), 0).unwrap();
+        assert_eq!(get(&mut r, &changed).as_str(), format!("{label}!"));
+        drop(first);
+        drop(old);
+        assert_eq!(get(&mut r, &second).as_str(), label);
+        // A previous field may have been overwritten with text containing
+        // bytes that cannot legally appear unescaped in the new packet.
+        let Value::Object(owner) = &changed else { panic!() };
+        let illegal = "unescaped\ncontrol";
+        r.put_data(owner, "name", Value::String(illegal.into()), 0).unwrap();
+        let bad = format!(r#"{{"n":4,"name":"{illegal}"}}"#);
+        assert_eq!(r.parse_json(&bad, 0).unwrap_err(), "invalid JSON string control character");
+        let escaped = r.parse_json(r#"{"n":4,"name":"unescaped\ncontrol"}"#, 0).unwrap();
+        assert_eq!(get(&mut r, &escaped).as_str(), illegal);
     }
 
     #[test]

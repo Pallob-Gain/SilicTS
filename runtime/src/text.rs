@@ -584,6 +584,32 @@ impl Str {
     // and quota errors use the full decoder at the original source offset.
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
     pub(crate) fn json_string(text: &str, pos: &mut usize, limit: usize) -> Option<Self> {
+        Self::json_string_with(text, pos, limit, |_| None)
+    }
+
+    // An inline token never needs a prior owner. For longer strings, prove
+    // the delimiter, controls and byte limit before looking for equal bytes.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+    #[inline]
+    pub(crate) fn json_string_with(
+        text: &str, pos: &mut usize, limit: usize, reuse: impl FnOnce(&str) -> Option<Self>,
+    ) -> Option<Self> {
+        let (body, units) = Self::json_plain_span(text, pos, limit)?;
+        let len = body.len();
+        if len > 6 {
+            if let Some(value) = reuse(body) { return Some(value); }
+        }
+        let pending = len > JSON_EAGER_HASH;
+        let hash = if pending { SEED } else { body.as_bytes().iter().copied().fold(SEED, hash_byte) };
+        Some(if len <= 6 {
+            Self::short(body, "", units, hash)
+        } else {
+            Self::build(body, "", units, hash, pending)
+        })
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+    fn json_plain_span<'a>(text: &'a str, pos: &mut usize, limit: usize) -> Option<(&'a str, u32)> {
         if text.as_bytes().get(*pos) != Some(&b'"') { return None; }
         let start = *pos + 1;
         let rest = &text.as_bytes()[start..];
@@ -602,16 +628,7 @@ impl Str {
                     let len = end - start;
                     if len > crate::MAX_STRING_BYTES { return None; }
                     *pos = end + 1;
-                    let body = &text[start..end];
-                    let pending = len > JSON_EAGER_HASH;
-                    let hash = if pending { SEED } else {
-                        body.as_bytes().iter().copied().fold(SEED, hash_byte)
-                    };
-                    return Some(if len <= 6 {
-                        Self::short(body, "", units, hash)
-                    } else {
-                        Self::build(body, "", units, hash, pending)
-                    });
+                    return Some((&text[start..end], units));
                 }
                 0..=31 | b'\\' => return None,
                 _ => {

@@ -635,17 +635,17 @@ impl Schema {
         if text.len() > input_limit {
             return Err(error("limit", input_limit));
         }
+        // A generated reader validates the full input before its only
+        // publication. The one allocation checks the entire charge. Avoid
+        // setting up a recursive storage scope for that single operation.
+        if let Some(result) = self.fixed.and_then(|plan| {
+            plan.decode_ordered(text, root, registry, *other)
+        }) {
+            return result;
+        }
         // No callbacks or asynchronous work can run while the builder owns
         // this scope. Its accounting snapshot is discarded even on data errors.
         let mut decode = |registry: &mut Registry| {
-            // An ordered reader consumes the exact full input before
-            // publishing any slot. Malformed and reordered input returns
-            // to the original decoder with a fresh cursor and budgets.
-            if let Some(result) = self.fixed.and_then(|plan| {
-                plan.decode_ordered(text, root, registry, *other)
-            }) {
-                return result;
-            }
             let mut decoder = Decoder {
                 cursor: Cursor { text, pos: 0 },
                 dynamic,
@@ -1008,6 +1008,17 @@ impl<'a> Cursor<'a> {
         if let Some(text) = crate::Str::json_string(self.text, &mut self.pos, limit) {
             return Ok(text);
         }
+        self.slow_text(limit)
+    }
+
+    fn field_text(&mut self, limit: usize, registry: &Registry, index: usize) -> Decoded<crate::Str> {
+        if let Some(text) = registry.json_field_text(index, self.text, &mut self.pos, limit) {
+            return Ok(text);
+        }
+        self.slow_text(limit)
+    }
+
+    fn slow_text(&mut self, limit: usize) -> Decoded<crate::Str> {
         if let Some(text) = crate::Str::json_escaped_ascii(self.text, &mut self.pos, limit) {
             return Ok(text);
         }
@@ -1785,7 +1796,7 @@ impl<'a, 's> Decoder<'a, 's, '_> {
             let at = cursor.pos;
             let value = match field.action {
                 Action::Text => {
-                    let text = cursor.owned_text(bytes).ok()?;
+                    let text = cursor.field_text(bytes, self.registry, i).ok()?;
                     bytes = bytes.checked_sub(text.len())?;
                     Value::String(text)
                 }
