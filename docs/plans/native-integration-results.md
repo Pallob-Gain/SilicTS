@@ -2,6 +2,253 @@
 
 # Native integration on the ES3C28P
 
+## Native layouts and ownership
+
+The ES3C28P ran `382d6dae8` and `4b4d9490b` on COM46 with the same
+240 MHz speed profile and standard ESP-IDF heap. The matched session
+`ng10-paired-70` used 27 rounds per run, with medians over rounds
+2 through 26. The [analyzer](../../tools/board-kit-analysis.mjs) averages
+each pair of run medians in control, candidate, candidate, control order.
+The historical and repeated calibration ratios were
+1.0000 and 0.9999. Display was restored after the measurements.
+After all compiler changes through `04c2d003d`, all 11 kit
+packages, muted Music and the offline dashboard rebuilt to identical
+UVM40 bytes. The stricter host verifier in `466197c48` also rechecked
+both Widgets and Smart Hub successfully. The measurements refer
+to the original linked images.
+
+**Production ownership elision remains off.** The isolated D7 program
+passed the lifetime checks, reference-count comparison and instrumented
+Rust and LLVM reads for five loans over 11 starts per executable.
+The device returned the expected control checksums for mixed, repeated,
+conditional and grouped reads. The integrated analyzer rejected
+performance and issued no approval. It would be incorrect to attribute
+the entire suite change to D7. Only the isolated probe enabled it.
+
+### Matched firmware
+
+Lower ratios mean less time. Each case counts equally within its suite.
+The round time reflects the actual mix of iterations in the program.
+The async suite has no round timer.
+
+| Suite | Candidate / previous | Previous round (ms) | Candidate round (ms) | Absolute cycle targets met |
+| --- | ---: | ---: | ---: | ---: |
+| Main | 0.9935 | 1,825.64 | 1,819.69 | 4/4 |
+| Extended | 1.0175 | 74.53 | 63.26 | 2/10 |
+| Async | 0.9906 | — | — | 0/3 |
+
+Six of the 17 limits passed. String concatenation improved from 26.16
+to 22.32 cycles. Local class reads stayed at 20.64 cycles. An escaping
+store improved from 992.88 to 988.56 cycles. The extended round was
+shorter, but its average across cases regressed. In particular,
+`set-add-64` increased from 2.641 to 2.852 µs per operation.
+Across the four runs, the per-run medians for this case were 2.641,
+2.844, 2.859 and 2.641 µs. The difference is about 51 cycles per insert.
+Its two central ranges (p10 to p90) were 2.508–2.774 and 2.805–2.969 µs.
+The [timed loop](../../examples/benchmark/extended.ts#L29) includes table
+growth and initial index construction. Both images call the same
+`uvm_aot_set_add_i32` helper. Its 301 instructions and the instruction
+sequences in `extend_charge` and `collect_cycles_when_due` matched after
+accounting for relocated addresses and symbols. The caller used different
+registers and stack offsets. The measurements do not separate code
+placement from allocator state or identify a cause. The figures below
+include the first round separately.
+
+The four changing-input controls completed. Equality with varying
+operands took 6.574 µs, a builder step took 11.802 µs and formatting
+a changing integer took 4.193 µs. Dispatch took 39.599 µs with
+conditions and 31.850 µs with a switch. Constant JSON text in the main
+suite can be hoisted. Use the extended suite for actual decode costs.
+
+### Music command latency
+
+Muted offline playback used the same assets and seven console clicks
+on each revision. The timer started after changing the play flag,
+immediately before notifying the playback loop. The two endpoints were
+the loop observing the new state and a queued Promise callback starting.
+The median is the fourth elapsed time after sorting the seven values
+for each endpoint independently.
+
+| Endpoint | Original `4908aadab` | Candidate | Warm play range | Warm pause range |
+| --- | ---: | ---: | ---: | ---: |
+| Playback observes the command | 58.340 ms | 44.571 ms | 32.048–32.613 ms | 44.571–108.473 ms |
+| Queued callback starts | 42.982 ms | 45.173 ms | 45.173–45.774 ms | 34.527–40.329 ms |
+
+The warm ranges are for the candidate. The cold click took 118.719 ms
+to reach playback and 358.479 ms to start the callback. A pause waits
+for the next playback check, so it can arrive after the queued callback.
+These figures exclude touch sensing and do not measure time to audible
+output. Both runs drained. No independent underrun counter was recorded.
+
+A separate diagnostic build timed each part of the owner loop. On the
+six warm clicks the handler took 2.27–2.41 ms, binding updates about
+0.3 ms, UI refresh 7.6–11.2 ms and preparing and submitting the
+frame 20.6–25.1 ms. The first queue poll came 31.6–38.1 ms after
+the click. On pause the first reaction started 0.24–0.25 ms after
+that poll. On play the woken playback work ran first and added about
+12–13 ms. The first cold frame alone took 108 ms.
+
+To isolate the effect of scheduling, a second pair of instrumented
+builds repeated the same seven commands. The only change between them
+was the location of the test console command block in the
+[owner loop](../../platforms/esp32s3/src/lib.rs). The poll timer starts at
+click entry. The two command timers start just before the wake signal.
+
+| Instrumented median | Console after poll | Console before poll |
+| --- | ---: | ---: |
+| Click to first queue check | 35.622 ms | 10.426 ms |
+| Command to playback observation | 48.950 ms | 10.636 ms |
+| Command to queued callback start | 43.140 ms | 21.699 ms |
+
+The queue delay includes the time spent finishing synchronous UI work.
+The queued callback records the clock as its first operation. It runs
+after the wake notification, so previously scheduled playback work can
+run first. With the earlier injection, the first reaction on warm pauses
+started 0.26–0.27 ms after the check. The playback loop still took
+41.55–46.17 ms to see a pause at a chunk boundary. Four plays and three
+pauses make a combined median particularly sensitive to the faster play
+path. The first cold callback still took 247.546 ms.
+
+Physical touch events already enter before the queue check. Normal
+firmware does not read console commands. These isolated tests changed
+neither the shipping scheduler nor the Music example. Do not use these
+medians to infer the physical latency of a press. Display was restored
+and verified after the last run.
+
+### Offline dashboard, memory and flash
+
+The dashboard rendered all 12 changing requests correctly on each
+revision. After two warmups, the median of ten renders moved from
+85.545 ms to 85.122 ms against `382d6dae8`. Against `4908aadab`,
+the candidate was about 2.5% slower in both run orders (83.021 to
+85.080 ms and 82.999 to 85.110 ms). This measurement excludes Wi-Fi,
+HTTP, logging and checksum calculation.
+
+All values below are bytes. Flash includes external assets. Free
+internal RAM is the minimum observed during the separate memory run.
+Music uses `4908aadab` as its comparison, the others use `382d6dae8`.
+
+| Image | Flash before | Flash after | Static internal RAM before → after | Minimum free internal RAM before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Main | 739,424 | 734,704 | 76,271 → 76,271 | — |
+| Extended | 717,984 | 722,192 | 76,451 → 76,451 | — |
+| Async | 525,264 | 526,848 | 76,451 → 76,451 | — |
+| Timers | 597,952 | 600,272 | 76,627 → 76,627 | 286,091 → 286,119 |
+| Widgets | 1,949,532 | 1,951,580 | 92,667 → 92,667 | 79,451 → 80,531 |
+| Smart Hub | 2,296,132 | 2,298,260 | 92,587 → 92,587 | 48,871 → 48,871 |
+| Music | 3,509,832 | 3,586,792 | 94,447 → 94,551 | 48,359 → 48,359 |
+| Offline dashboard | 707,264 | 709,680 | 76,891 → 76,891 | — |
+
+Music includes 1,810,920 bytes of assets in each image. Minimum free
+stack decreased from 35,448 to 33,904 bytes and minimum sampled free
+PSRAM rose from 7,952,220 to 7,962,040 bytes. Neither the timed nor
+the memory runs required live network credentials or a microphone.
+
+### Linked code and cycle evidence
+
+The main, extended and async images still retain cycle handling.
+In the main package the prototype can retain its constructor. A key
+loaded via a dynamic array also enters the map. In both other packages
+a startup closure captures the cell that is then assigned the same
+closure for rescheduling. Even where tables are proven leaves, dropping
+all cell tracking would lose that cycle. Retention alone does not
+demonstrate a leak.
+
+| Image | Rust runtime bytes | Helper bytes | Linked sites needing analysis | Unresolved transfers |
+| --- | ---: | ---: | ---: | ---: |
+| Main | 228,046 → 227,234 | 36,029 → 37,098 | 604 → 560 | 999 → 864 |
+| Extended | 243,003 → 244,667 | 33,284 → 33,406 | 271 → 273 | 332 → 315 |
+| Async | 122,912 → 123,891 | 16,253 → 16,391 | 88 → 88 | 68 → 68 |
+
+These are linker audit categories. They do not count executions or
+prove that the remaining sites can all be removed. No per-site
+reference-count CPU share or workload-weighted C ratio was measured.
+
+### Comparison with reference implementations
+
+All 59 comparisons use inclusive cycles. We recaptured the original
+SilicTS firmware on the board. The C and C++ references are the
+[published cycle measurements](native-gap-analysis.md#22-silicts-against-c-and-c-per-case-measured).
+The suites below exclude aggregate round timers. A ratio above one means
+the candidate took longer. The 59-case result is an unweighted
+geometric mean. Twelve cases remained slower than C++ with double counters.
+
+| Suite | Cases | vs original SilicTS | vs C | vs C++ int | vs C++ double |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Main | 22 | 0.1235 | 2.1936 | 0.1165 | 0.0798 |
+| Extended | 34 | 0.3357 | 5.8770 | 0.6045 | 0.5010 |
+| Async | 3 | 0.7784 | 29.3336 | 1.0543 | 1.0288 |
+| All | 59 | 0.2413 | 4.4164 | 0.3365 | 0.2620 |
+
+<details>
+<summary>Round one, sustained cycles and ratios for each measured case</summary>
+
+The first pair is round one in µs on the previous and current revisions. Cycles are inclusive medians. The limits here are those evaluated by the integrated analyzer. A dash means the kit supplied no limit for that case.
+
+| Suite and case | First µs before → after | Cycles before → after | Limit | vs C | vs C++ int | vs C++ double |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `main:empty-loop` | 0.044 → 0.044 | 10.56 → 10.56 | — | 0.806 | 0.119 | 0.071 |
+| `main:direct-call` | 0.049 → 0.049 | 11.76 → 11.76 | — | 0.972 | 0.079 | 0.056 |
+| `main:closure-call` | 0.044 → 0.044 | 10.56 → 10.56 | — | 0.806 | 0.119 | 0.072 |
+| `main:method-call` | 0.049 → 0.049 | 11.76 → 11.76 | — | 0.972 | 0.079 | 0.056 |
+| `main:class-field-read` | 0.044 → 0.044 | 10.56 → 10.56 | — | 0.873 | 0.178 | 0.071 |
+| `main:class-field-write` | 0.071 → 0.071 | 17.04 → 17.04 | — | 1.408 | 0.187 | 0.116 |
+| `main:object-field-read` | 0.036 → 0.036 | 8.64 → 8.64 | — | 0.714 | 0.148 | 0.058 |
+| `main:array-index-read` | 0.097 → 0.097 | 23.28 → 23.28 | — | 7.760 | 0.402 | 0.154 |
+| `main:array-index-write` | 0.077 → 0.077 | 18.48 → 18.48 | — | 8.800 | 0.200 | 0.119 |
+| `main:array-push-pop` | 0.124 → 0.124 | 29.76 → 29.76 | 60 | 1.644 | 0.281 | 0.179 |
+| `main:array-for-of` | 0.145 → 0.145 | 34.80 → 34.80 | — | 11.600 | 0.601 | 0.587 |
+| `main:string-equals` | 0.164 → 0.164 | 39.36 → 39.36 | 40 | 2.175 | 0.252 | 0.186 |
+| `main:string-switch-6` | 0.192 → 0.192 | 46.08 → 46.08 | — | 1.836 | 0.160 | 0.137 |
+| `main:string-concat` | 0.109 → 0.093 | 26.16 → 22.32 | 120 | 1.845 | 0.046 | 0.041 |
+| `main:map-get` | 0.049 → 0.049 | 11.76 → 11.76 | — | 0.730 | 0.053 | 0.038 |
+| `main:buffer-index-read` | 0.102 → 0.102 | 24.48 → 24.48 | — | 8.160 | 0.269 | 0.135 |
+| `main:buffer-readInt16LE` | 0.114 → 0.114 | 27.36 → 27.36 | — | 1.812 | 0.201 | 0.120 |
+| `main:class-allocation` | 0.042 → 0.042 | 10.08 → 10.08 | — | 0.833 | 0.006 | 0.006 |
+| `main:json-parse` | 0.812 → 0.804 | 194.64 → 192.96 | — | 14.730 | 0.012 | 0.012 |
+| `main:json-typed` | 0.058 → 0.058 | 13.92 → 13.92 | — | 1.063 | 0.001 | 0.001 |
+| `main:array-map-inclusive` | 1.268 → 1.258 | 304.32 → 306.48 | — | 32.604 | 1.722 | 1.722 |
+| `main:clock-read` | 1.204 → 1.204 | 288.96 → 288.96 | 330 | 1.350 | 0.847 | 0.719 |
+| `extended:map-set-256` | 1.676 → 1.682 | 404.64 → 404.16 | — | 2.712 | 0.278 | 0.269 |
+| `extended:map-set-64` | 3.235 → 3.242 | 783.84 → 798.84 | — | 2.959 | 0.491 | 0.472 |
+| `extended:map-set-8` | 16.875 → 17.125 | 4230.00 → 4455.00 | — | 11.027 | 3.087 | 2.521 |
+| `extended:set-add-256` | 1.533 → 1.613 | 362.88 → 373.20 | — | 3.217 | 0.264 | 0.247 |
+| `extended:set-add-64` | 2.641 → 2.750 | 633.84 → 684.36 | — | 3.371 | 0.425 | 0.397 |
+| `extended:set-add-8` | 9.750 → 11.125 | 2340.00 → 2430.00 | — | 9.067 | 1.609 | 1.432 |
+| `extended:map-get-256` | 0.333 → 0.341 | 80.88 → 83.28 | — | 4.143 | 0.238 | 0.192 |
+| `extended:map-get-64` | 0.333 → 0.350 | 79.20 → 84.24 | — | 4.191 | 0.291 | 0.223 |
+| `extended:map-get-8` | 0.355 → 0.378 | 85.20 → 87.36 | — | 4.241 | 0.282 | 0.214 |
+| `extended:map-has-256` | 0.217 → 0.204 | 51.72 → 47.52 | — | 2.915 | 0.138 | 0.111 |
+| `extended:map-has-64` | 0.212 → 0.202 | 50.76 → 48.24 | — | 2.838 | 0.175 | 0.135 |
+| `extended:map-has-8` | 0.218 → 0.211 | 52.32 → 50.16 | — | 2.986 | 0.170 | 0.130 |
+| `extended:set-has-256` | 0.205 → 0.210 | 49.92 → 50.04 | — | 2.892 | 0.154 | 0.119 |
+| `extended:set-has-64` | 0.205 → 0.214 | 49.32 → 50.52 | — | 2.807 | 0.203 | 0.146 |
+| `extended:set-has-8` | 0.212 → 0.224 | 51.84 → 52.20 | — | 2.983 | 0.194 | 0.140 |
+| `extended:map-for-of-256` | 0.450 → 0.470 | 108.48 → 113.28 | 530 | 18.570 | 0.944 | 0.944 |
+| `extended:map-for-of-64` | 0.645 → 0.662 | 153.84 → 159.60 | — | 25.742 | 1.341 | 1.330 |
+| `extended:map-for-of-8` | 2.536 → 2.573 | 604.56 → 615.00 | — | 82.000 | 5.348 | 4.881 |
+| `extended:set-for-of-256` | 0.310 → 0.362 | 76.32 → 87.36 | — | 29.120 | 1.504 | 1.466 |
+| `extended:set-for-of-64` | 0.579 → 0.630 | 122.88 → 133.92 | — | 43.200 | 2.305 | 2.206 |
+| `extended:set-for-of-8` | 2.379 → 2.410 | 566.28 → 577.92 | — | 140.956 | 9.999 | 8.197 |
+| `extended:map-keys-next-256` | 0.285 → 0.287 | 66.48 → 68.40 | — | 5.700 | 1.082 | 0.438 |
+| `extended:map-keys-next-64` | 0.836 → 0.930 | 196.92 → 206.16 | — | 17.038 | 3.242 | 1.322 |
+| `extended:map-keys-next-8` | 6.062 → 6.625 | 1455.00 → 1545.00 | — | 120.703 | 23.991 | 9.717 |
+| `extended:class-local-read` | 0.088 → 0.086 | 20.64 → 20.64 | 10 | 2.580 | 0.107 | 0.124 |
+| `extended:class-escaping-store` | 4.321 → 4.277 | 992.88 → 988.56 | 150 | 1.225 | 1.051 | 0.985 |
+| `extended:json-parse-32B` | 25.398 → 25.328 | 4666.80 → 4665.00 | 2800 | 1.667 | 0.305 | 0.305 |
+| `extended:json-typed-32B` | 16.383 → 16.328 | 3896.16 → 3915.12 | 1300 | 1.517 | 0.253 | 0.253 |
+| `extended:json-parse-128B` | 29.953 → 29.625 | 7181.28 → 7151.16 | — | 1.887 | 0.415 | 0.416 |
+| `extended:json-typed-128B` | 26.680 → 26.945 | 6534.36 → 6543.84 | 2800 | 1.951 | 0.339 | 0.339 |
+| `extended:json-parse-1024B` | 45.312 → 43.906 | 10477.56 → 10464.36 | 8000 | 0.825 | 0.270 | 0.270 |
+| `extended:json-typed-1024B` | 41.680 → 42.961 | 9791.28 → 9714.36 | 7500 | 0.971 | 0.227 | 0.227 |
+| `extended:generator-for-of` | 0.098 → 0.082 | 21.60 → 20.64 | 36 | 2.580 | 0.219 | 0.139 |
+| `extended:async-for-await` | 777.750 → 777.312 | 6487.56 → 6435.00 | 2000 | 74.652 | 3.077 | 3.063 |
+| `async:async-first-us` | 497.000 → 496.500 | 17280.00 → 17280.00 | 5000 | 250.435 | 9.231 | 9.104 |
+| `async:async-short-us` | 8.469 → 8.438 | 1140.00 → 1110.12 | 500 | 15.950 | 0.554 | 0.538 |
+| `async:async-steady-us` | 1.462 → 1.446 | 412.08 → 411.36 | 300 | 6.319 | 0.229 | 0.222 |
+
+</details>
+
 ## NG8 and NG4 combined implementation
 
 The ES3C28P on COM46 ran at 240 MHz with the standard IDF heap,

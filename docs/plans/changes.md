@@ -11,7 +11,41 @@ This file records every change made in the native-performance work so far and ev
 - **Unverified** means that a number or claim comes from an agent's transcript or partial log, and that no finished report or independent check confirms it.
 - Each stage's verbatim report is in [status/reports/](status/reports/), and its task prompt is in the workflow scripts in [status/workflows/](status/workflows/). Those copies are refreshed by a local helper; see the README section "Continuing after the previous agent stopped".
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
-- **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
+- Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
+
+## Native layouts, ownership, strings and JSON on dev_pending (2026-12-20)
+
+The [integrated measurements](native-integration-results.md#native-layouts-and-ownership) distinguish the version used on COM46 from any follow-up fixes. The SDK, UVM40, the target clock and the ESP-IDF allocator remain unchanged.
+
+- **Records and calls.** `0f3f06d20` and `adca7a81e` extend compact layouts to reference-only classes, absent properties, mixed roots and eligible private-field consumers. An omitted optional member keeps its place in the enumeration order. The next constructor assignment is consumed only by the corresponding field. `6b35581ec` and `a6f276e93` prove private callback targets from their actual callers, forward captures, and specialize inherited methods and branches returning scalar values. An unreachable arm cannot supply a tag. A local's initial undefined value is disposable only if all paths overwrite it before any observation. Native calls preserve original instruction charges and fault positions.
+- **Closures and ownership.** `c95307788` and `4b4d9490b` keep one or two mutable capture handles in the closure. Scheduled frames take one reference per live slot directly, including repeated references to the same cell. Suspension still transfers ownership to the scheduler. `5f438286b` and `cf227a021` extend the separately audited D7 proof across exact primitive operations. Mutation tests, an independent checker, reference counts at each read and instrumented host reads guard the new cases. The device trial is locked to the inspected package.
+- **Reference cycles.** `071256a60` and `c4de8bb6d` let fixed images exclude proven leaf cells and tables inside mixed packages. Both keys and values count. A dynamic key, an unproved write or an unsafe alias retains the corresponding tracing path. The manifest must agree with a fresh proof at verification.
+- **Strings and JSON.** `6b35581ec` folds stable text and joins integer and string fragments with fewer transient strings. `8b857fcbe` emits typed writes for nested record runs and reads open-record entries in insertion order. `9abb3b7aa` extends field selection to literal alternatives, known dictionary keys and discarded siblings. The decoder checks skipped values, input limits and duplicate keys before publication. It scans groups of four digits while preserving the exact numeric checks. Unsupported inputs still use the general checked path.
+- **Fixed images.** `0f3f06d20` emits immutable widget callback and binding tables with the other fixed registration data. Host decoding handles additional trap codes C44 through C51. State, captured values and event queues remain owner-local.
+- **Integration corrections.** `7ed7eec1e` excludes dead initializers and synthetic JavaScript catch bindings from layout planning. It also tests valid reference-only prefixes, invalid descriptors and reading mutable text from the current field before JSON decoding. `600d8cc8a` applies numeric truth conversion inside shared field methods. `cdb3fbb52` and `55d71d7cf` check revised instruction boundaries, cursor escape and await sites. The fixed and interpreted round counts agreed for main (102,527), extended (246,748 then 259) and async (26 then 6,541). Counted firmware was not re-flashed.
+- **Host verification.** `466197c48` rechecks generated widget callbacks, their installation and field bindings against the verified package. All four same-size or missing-installation mutations failed as intended. Both measured UI examples passed the stricter check. `889aef55a` charges a pointer-returning scalar allocation's largest temporary call chain once. Worker stack planning still uses the actual application object stack sizes and retains the 24 KiB reserve.
+- **Mutable helpers.** `04c2d003d` applies small read-modify-return methods and private helpers directly to frame slots. The closed layout proof includes the write and returned field. Arguments execute before field reads, including alias writes. Escaping objects use a checked store, and a wrapper cannot substitute a by-value copy of its receiver. Tests exercise inherited arithmetic, compound updates and `u8` wrapping on both executors. No new firmware timings are claimed for this path.
+- **Integrated test fixtures.** `d31b06411` verifies string joins and the widths of eliminated moves against the actual UVM40 representation table. A pair of distinct callbacks preserves the indirect-call mutation tests. Spreads exercise the thread alias checks. A checksum keeps every field in the 64-field inheritance test observable.
+- **Device follow-up.** The [Music comparison](native-integration-results.md#music-command-latency) timed the click handler, UI work, frame submission, queue inspection, first reaction and playback. The alternative console order was confined to a separate instrumented build. Both trials drained and the Display image was restored on COM46.
+
+### Verification of the integrated branch
+
+The initial `npm.cmd test` passed type checking and the workspace build,
+then stopped on two Rust layout assumptions. The remaining steps were
+run separately. The results combine the bulk runs with focused reruns.
+
+| Check | Result |
+| --- | --- |
+| Rust workspace | The resumed workspace run had 1,606 passes and one failure. The corrected shared-prefix fixture passed in isolation. Four ignored tests comprise one compiler dump and three opt-in audio hardware tests. |
+| JavaScript and native execution | The first five files had 18 passes. After restarting at `aot.test.mjs`, the remaining 311 files reported 2,550 passes, 21 failures and one skip. All 21 failures passed on focused reruns after corrections. The skipped UI click case passed with the machine runtime explicitly selected. |
+| Follow-up | Type checking, ownership shadow counts, Rust and LLVM AddressSanitizer probes, verifier mutations, updated numeric cases and the added fixed-widget tamper test passed. |
+| Board | The paired comparison failed its performance criteria. See the [measured results](native-integration-results.md#matched-firmware). Reference-count elision remains disabled in shipped firmware. |
+
+The resumed JavaScript run required LLVM. Its separate host build used
+`CARGO_PROFILE_RELEASE_LTO=off` and 16 code generation units to avoid
+repeating expensive ThinLTO at every native fixture. The firmware build
+profile did not change. A single uninterrupted green run with the default
+host profile has not been demonstrated.
 
 ## Paired NG8 and NG4 acceptance work (2026-12-20 UTC)
 

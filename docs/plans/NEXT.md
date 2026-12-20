@@ -10,6 +10,32 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
+### Integrated native checks on dev_pending (2026-12-20 UTC)
+
+Production changes run through `04c2d003d`, with fixture updates in
+`d31b06411`. See the [resumed test results](changes.md#verification-of-the-integrated-branch),
+including the separately run UI case and ignored diagnostics. Review the [status by stage](roadmap.md#integrated-records-ownership-strings-and-json-2026-12-20)
+and [board results](native-integration-results.md#native-layouts-and-ownership).
+The preceding NG8 and NG4 notes below are historical. No merge or
+publication is part of this checkpoint.
+
+- Keep D7 disabled in production. The host safety audit passed and the
+  isolated board controls completed. The combined performance result
+  failed. A fresh matched board session and valid approval evidence
+  are required before the builder may accept elision.
+- The paired comparison used `382d6dae8` and `4b4d9490b`. All 13 measured
+  inputs rebuilt to identical package bytes on `04c2d003d`. The new
+  write-through optimization has separate execution tests. Its own
+  on-board speed cannot be inferred from those unchanged programs.
+- Investigate the measured 64-entry Set insertion regression and the
+  remaining class and JSON costs. Do not remove reference tracking for
+  self-capturing timer closures. Never use a reference to a stack field
+  after a suspension or assume an interface annotation proves identity.
+- The [muted Music comparison](native-integration-results.md#music-command-latency)
+  isolated the USB command ordering effect. Touch already enters before
+  the queue check. Investigate the first play and the delay to the next
+  pause check separately. Neither the sensor nor speaker was timed.
+
 ### NG8 and NG4 integrated on dev_pending (2026-12-20 UTC)
 
 Use `8e28d194c` for code. The [combined results](native-integration-results.md#ng8-and-ng4-combined-implementation)

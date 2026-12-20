@@ -43,6 +43,33 @@ The 2026-12-16 N1 precision decision applies to real Math functions and powers. 
 
 A source change or passing unit test alone does not close a board performance target. Keep the previously measured baseline separate from the current candidate.
 
+### Integrated records, ownership, strings and JSON (2026-12-20)
+
+The [ES3C28P results](native-integration-results.md#native-layouts-and-ownership)
+and [change log](changes.md#native-layouts-ownership-strings-and-json-on-dev_pending-2026-12-20)
+cover this implementation. All 13 device inputs remained byte-identical
+after the source corrections. Six of 17 cycle limits passed. The
+functional controls and memory checks cannot override the negative
+timing result. Keep the ownership experiment isolated and use the
+standard IDF allocator.
+
+| Stage | Implemented here | Remaining evidence or work |
+| --- | --- | --- |
+| NG6 | Reference-only and mixed layouts, aligned constructor positions, shared numeric return paths, inline captures and frame-local field updates | Class reads and retained stores miss their cycle goals. Only proven operations can use unboxed arguments. Objects with observable identity still need an owner. Broader addressable stack storage would need independent lifetime and quota proofs. |
+| NG10 | Audited scalar receiver loans, exclusion of proven leaf cells and tables, fixed widget tables and host verification, added trap codes and allocation stack accounting | D7 stays off in production. The measured programs have actual or possible cycles. Trace remaining helper sites and measure reference-count time before removing more code. |
+| NG5 | Both fixed string timings pass. Integer joins avoid temporary text. | Compare changing-input builder and formatting costs with their own native ports. Do not use literal-only times as the speed of a dynamic label. |
+| NG9 | Exact grouped digit scanner, typed field selection, nested encoders and ordered dictionary reads | All five measured JSON limits remain open. Separate validation, conversion, construction and release costs. Keep error and duplicate-key checks on projected inputs. |
+
+The 64-entry Set regression repeated in both run orders. The linked
+insertion helper has no extra operations. Separate call-site placement
+from table allocation and growth before changing either.
+The [Music measurements](native-integration-results.md#music-command-latency)
+isolate console ordering from the queue check and frame preparation.
+Preserve reaction order and bound time between frames. No scheduler
+or FreeRTOS configuration changed.
+A true end-to-end audio claim still needs a driver underrun counter
+and a separate physical latency measurement.
+
 ### Combined NG8 and NG4 checkpoint (2026-12-20)
 
 [Combined NG8 and NG4 results](native-integration-results.md#ng8-and-ng4-combined-implementation) supersede the earlier checkpoints.

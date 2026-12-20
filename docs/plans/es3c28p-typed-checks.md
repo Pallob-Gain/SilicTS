@@ -2,6 +2,10 @@
 
 # ES3C28P measurements for UVM38
 
+For UVM40, see the [paired ES3C28P measurements](native-integration-results.md#native-layouts-and-ownership)
+and [Music command latency](native-integration-results.md#music-command-latency).
+The measurements below use earlier firmware.
+
 Measured on 2026-12-11 on the ESP32-S3 ES3C28P with 8 MiB octal PSRAM, USB console, 240 MHz and application LLVM optimization level 2. All three production benchmark images use [the benchmark example](../../examples/benchmark/main.ts). Each cell gives the median of rounds 2 through 26 in microseconds per operation. Round 1 warms the board. The empty loop is raw. The other cases subtract loop cost.
 
 ## What changed
