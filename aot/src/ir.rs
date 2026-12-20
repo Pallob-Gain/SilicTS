@@ -1141,10 +1141,21 @@ mod tag_tests {
             (op.a, op.b, op.c) = (a, b, c);
             assert!(Program::lower(edited).is_err(), "accepted {pc}: {a} {b} {c}");
         }
+        // Ordinary objects and class instances both admit reference-only
+        // layouts. Match the access descriptors to the root field as well.
+        for class_id in [0, 1] {
+            let mut rooted = raw.clone();
+            rooted.constants[0] = Constant::RecordLayout(vec![("x".into(), 13)], class_id);
+            for op in &mut rooted.functions[0].code[1..=2] {
+                op.c = 13 << 16 | 1;
+            }
+            Program::lower(rooted).unwrap();
+        }
         for (index, bad) in [
-            (0, Constant::RecordLayout(vec![("x".into(), 13)], 0)),
+            (0, Constant::RecordLayout(vec![], 0)),
+            (0, Constant::RecordLayout(vec![("x".into(), 0)], 0)),
             (0, Constant::RecordLayout(vec![("".into(), 11)], 0)),
-            (0, Constant::RecordLayout(vec![("x".into(), 13)], 1)),
+            (0, Constant::RecordLayout(vec![("x".into(), 14)], 1)),
             (1, Constant::String(String::new())),
             (1, Constant::String("x".repeat(4097))),
         ] {

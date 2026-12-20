@@ -105,7 +105,8 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 			for (const parameter of classes.parameterPropertyList(record))
 				if (!add(parameter.name, parameter.name)) return;
 		}
-		for (const member of node.members) {
+		// Layout and constructor emission must see the same retained fields.
+		for (const member of record.members) {
 			if (member.modifiers?.some(ts.isDecorator)) return;
 			if (ts.isConstructorDeclaration(member)) {
 				if (member !== ctor) return;

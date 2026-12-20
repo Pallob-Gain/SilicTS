@@ -321,11 +321,12 @@ test('hardware resource opens inside components and mutable bootstrap configurat
 	assert.throws(() => compileSource(`import {gpio} from '@uvm/hardware'; let number=7; const led=gpio.output({pin:number});`, { fileName: 'main.ts' }), /Configuration requires a const/);
 });
 
-test('global console.log uses one existing LOG per call and scalar TEXT conversions', () => {
+test('global console.log uses one LOG per call and converts only unjoined scalars with TEXT', () => {
 	const output = decode(compileSource(`console.log(); console.log('values', 2, true, null);`, { fileName: 'main.ts' }));
 	const instructions = output.functions[output.startup].instructions;
 	assert.equal(instructions.filter(instruction => instruction[0] === 18).length, 2);
-	assert.equal(instructions.filter(instruction => instruction[0] === 17).length, 4);
+	// The string and integer join directly. Boolean and null retain their conversions.
+	assert.deepEqual(instructions.filter(([op]) => op === 17 || op === 18).map(([op]) => op), [18, 17, 17, 18]);
 	const firstLog = instructions.findIndex(instruction => instruction[0] === 18);
 	const empty = instructions.slice(0, firstLog).find(instruction => instruction[0] === 0 && instruction[1] === instructions[firstLog][1]);
 	assert.equal(output.constants[empty[2]], '');

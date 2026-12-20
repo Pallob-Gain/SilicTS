@@ -1,6 +1,7 @@
 // SilicTS final executable reachability. Project license not yet selected.
 import ts from 'typescript';
 import { OP } from './opcodes.mjs';
+import { isProjectedCatchStatement } from './exception-types.mjs';
 
 // Follow the same declarations and build-time branches as emission.
 // A discarded reference must not keep a capture, prototype or class table
@@ -11,7 +12,9 @@ export function compiledNode(compiler, node) {
 		if (selected === undefined) break;
 		node = selected;
 	}
-	if (node && !compiler.unusedClassMembers?.has(node) && !compiler.unusedClasses?.has(node) &&
+	// The checker's synthetic catch initializer never constructs a runtime record.
+	if (node && !isProjectedCatchStatement(node) &&
+		!compiler.unusedClassMembers?.has(node) && !compiler.unusedClasses?.has(node) &&
 		!compiler.unusedModuleValues?.has(node)) return node;
 }
 

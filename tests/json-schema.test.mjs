@@ -106,13 +106,15 @@ test('immutable text aliases preserve fresh records without treating mutable pro
 		const offsets = Array.from({ length: binary.readUInt32LE(start - 4) }, (_, i) => start + 8 * i);
 		assert.equal(offsets.filter(i => binary[i] === OP.STRUCT_NEW).length, opcode ? 0 : 1, name);
 		const calls = offsets.filter(i => binary[i] === OP.VALUE_OP).map(i => binary.readUInt16LE(i + 2));
-		// The alias write rules out folding. The generic property read must
+		// The alias write rules out folding. The native field read must
 		// precede the decoder so it consumes the current text.
 		if (name === 'aliased') {
-			const get = sourceMap.functions.find(f => f.name === '__get_property').id;
-			const reads = offsets.filter(i => binary[i] === OP.CALL && binary.readUInt16LE(i + 2) === get);
+			// The mutable alias now reads a reference slot in the native layout.
+			const reads = offsets.filter(i => binary[i] === OP.FIELD_GET && binary.readUInt16LE(i + 6) === 13);
 			assert.equal(reads.length, 1);
-			assert.ok(reads[0] < offsets.find(i => binary[i] === OP.VALUE_OP));
+			const parse = offsets.find(i => binary[i] === OP.VALUE_OP);
+			assert.ok(reads[0] < parse);
+			assert.equal(binary.readUInt16LE(parse + 4), binary[reads[0] + 1]);
 		}
 		const expected = opcode ? [opcode] : [];
 		assert.deepEqual(calls, expected, name);

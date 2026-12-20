@@ -3,7 +3,8 @@ import { decodeOutput } from './protocol.mjs';
 
 // Expected instructions are checked against the interpreter on the exact
 // ES3C28P sources in board-kit-ng3.test.mjs. Reset starts a fresh count.
-const instructions = { internal: 77860, psram: 78018 };
+// The ready log now appends typed arguments without two intermediate TEXT operations.
+const instructions = { internal: 77858, psram: 78016 };
 const modes = ['cancel', 'expire', 'race', 'timer'];
 const cancellation = 'application execution cancelled';
 const expiry = 'application watchdog timeout';

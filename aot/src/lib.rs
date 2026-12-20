@@ -703,7 +703,11 @@ mod size_tests {
         emit_fixed_layout_tables(&mut tables, std::slice::from_ref(&full), b"x1", &[(0, 2)], &Default::default()).unwrap();
         assert!(!tables.contains("fixed_field_name"));
         assert!(tables.contains(r#"FixedField::new("x", 11, 0)"#));
-        assert!(emit_fixed_layout_tables(&mut tables, &[prefix, full], &[], &[], &Default::default()).is_err());
+        tables.clear();
+        let entries = emit_fixed_layout_tables(&mut tables, &[prefix, full.clone()], &[], &[], &Default::default()).unwrap();
+        assert!(entries.contains("FIXED_FIELDS_1.split_at(1).0"));
+        let empty = Constant::RecordLayout(Vec::new(), 2);
+        assert!(emit_fixed_layout_tables(&mut tables, &[empty, full], &[], &[], &Default::default()).is_err());
     }
 
     #[test]
@@ -1774,7 +1778,7 @@ fn emit_fixed_layout_tables(
     let mut linked_names = false;
     for fields in keys {
         // Validate every distinct layout, even a prefix that will share
-        // a longer table. A prefix containing only roots is not a layout.
+        // a longer table. Root-only prefixes are valid, empty ones are not.
         let offsets = FixedLayout::offsets(fields)?;
         if !owner.starts_with(fields) {
             owner = fields;
