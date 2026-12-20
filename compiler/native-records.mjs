@@ -86,14 +86,26 @@ export function* machineRecordFactories(compiler, uses) {
 // Only inline a closed, synchronous expression over checked own data fields
 // and machine arguments. Reuse the actual AST (including argument promotions
 // and return conversion) rather than rebuilding an untyped arithmetic tree.
+function terminalResult(node) {
+	if (ts.isBlock(node) && node.statements.length === 1) node = node.statements[0];
+	return ts.isReturnStatement(node) ? node.expression : undefined;
+}
+
 function fieldBody(c, fn, sites, param) {
-	if (fn.typeParameters || fn.asteriskToken || fn.body?.statements.length !== 1 ||
+	if (fn.typeParameters || fn.asteriskToken || !fn.body?.statements.length ||
 		fn.modifiers?.some(m => m.kind !== ts.SyntaxKind.PublicKeyword &&
 			m.kind !== ts.SyntaxKind.OverrideKeyword) || fn.parameters.length > 4) return;
-	const stmt = fn.body.statements[0];
-	if (!ts.isReturnStatement(stmt) || !stmt.expression) return;
-	const result = stmt.expression, kind = machineFieldKind(c, result);
-	if (!kind) return;
+	const [stmt, next] = fn.body.statements;
+	let result, branch;
+	if (ts.isIfStatement(stmt) && !param && fn.body.statements.length === (stmt.elseStatement ? 1 : 2)) {
+		result = terminalResult(stmt.thenStatement);
+		const other = terminalResult(stmt.elseStatement ?? next);
+		if (!other) return;
+		branch = { condition: stmt.expression, whenTrue: result, whenFalse: other };
+	} else if (!next && ts.isReturnStatement(stmt)) result = stmt.expression;
+	if (!result) return;
+	const kind = machineFieldKind(c, result);
+	if (!kind || branch && machineFieldKind(c, branch.whenFalse) !== kind) return;
 	const args = new Map(), reads = new Map(), inputs = [];
 	for (const [index, p] of fn.parameters.entries()) {
 		if (p === param) continue;
@@ -105,6 +117,19 @@ function fieldBody(c, fn, sites, param) {
 		inputs.push({ index, tag });
 	}
 	let operators = 0, branches = 0;
+	function validBranch(node) {
+		if (++branches > 3) return false;
+		// Never read a field speculatively. Each arm must use the
+		// same key set, allowing a different order or arithmetic.
+		if (!valid(node.condition)) return false;
+		const start = reads.size;
+		if (!valid(node.whenTrue)) return false;
+		const mid = reads.size;
+		if (!valid(node.whenFalse)) return false;
+		const keys = [...reads.values()].map(field => field.key);
+		const yes = new Set(keys.slice(start, mid)), no = new Set(keys.slice(mid));
+		return yes.size === no.size && [...yes].every(key => no.has(key));
+	}
 	function valid(node) {
 		if (ts.isParenthesizedExpression(node)) return valid(node.expression);
 		if (ts.isNumericLiteral(node)) return !!machineFieldKind(c, node);
@@ -124,18 +149,7 @@ function fieldBody(c, fn, sites, param) {
 			args.set(node, input.index);
 			return true;
 		}
-		if (ts.isConditionalExpression(node) && ++branches <= 3) {
-			// Never read a field speculatively. Each arm must use the
-			// same key set, allowing a different order or arithmetic.
-			if (!valid(node.condition)) return false;
-			const start = reads.size;
-			if (!valid(node.whenTrue)) return false;
-			const mid = reads.size;
-			if (!valid(node.whenFalse)) return false;
-			const keys = [...reads.values()].map(field => field.key);
-			const yes = new Set(keys.slice(start, mid)), no = new Set(keys.slice(mid));
-			return yes.size === no.size && [...yes].every(key => no.has(key));
-		}
+		if (ts.isConditionalExpression(node)) return validBranch(node);
 		if (!ts.isBinaryExpression(node) || ++operators > 24 || !c.machine.report.operations.has(node)) return false;
 		const k = ts.SyntaxKind;
 		return [k.PlusToken, k.MinusToken, k.AsteriskToken, k.BarToken, k.AmpersandToken, k.CaretToken,
@@ -143,9 +157,9 @@ function fieldBody(c, fn, sites, param) {
 			k.EqualsEqualsEqualsToken, k.ExclamationEqualsEqualsToken]
 			.includes(node.operatorToken.kind) && valid(node.left) && valid(node.right);
 	}
-	if (!valid(result) || !reads.size) return;
+	if (!(branch ? validBranch(branch) : valid(result)) || !reads.size) return;
 	return {
-		plan: { decl: fn, result, reads, args },
+		plan: { decl: fn, result, branch, reads, args },
 		limit: branches || operators > 3 ? 0 : operators || inputs.length ? 2 : Infinity,
 		accept(site) {
 			const values = ts.isCallExpression(site) ? site.arguments : [];
@@ -247,7 +261,15 @@ export function callFieldMethod(fn, node, plan, args, read) {
 		target.expressionValues = new Map();
 		for (const [expr, index] of plan.args) target.expressionValues.set(expr, values[index]);
 		for (const [expr, field] of plan.reads) target.expressionValues.set(expr, fields.get(field.key));
+		// A source if/else has the same field proof as a conditional
+		// expression. Preserve both return locations in the native body.
+		const jump = plan.branch && target.emit(OP.JUMP_FALSE, target.expression(plan.branch.condition));
 		target.emit(OP.RETURN, target.expression(plan.result), 0, 0, plan.result);
+		if (plan.branch) {
+			target.patch(jump);
+			const other = plan.branch.whenFalse;
+			target.emit(OP.RETURN, target.expression(other), 0, 0, other);
+		}
 		target.finish();
 		kernels.set(decl, target);
 	}

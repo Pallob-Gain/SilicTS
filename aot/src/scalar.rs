@@ -205,6 +205,7 @@ pub(crate) struct Kernel {
     result: Kind,
     pub(crate) instructions: usize,
     pub(crate) return_pc: usize,
+    live: flow::Reachable,
     /// Variable path length. Private calls carry an instruction accumulator.
     pub(crate) branching: bool,
     shared: bool,
@@ -339,21 +340,29 @@ fn prove_body(program: &Program, id: usize, kernels: &[Option<Kernel>]) -> Optio
     {
         return None;
     }
-    let last = function
-        .blocks
-        .iter()
-        .position(|block| matches!(block.operation, Operation::Return { .. }))?;
-    let branching = function.blocks[..last].iter()
-        .any(|b| matches!(b.operation, Operation::Branch { .. } | Operation::Jump { .. }));
-    let last = if branching {
-        if program.abi_version != uvm_runtime::aot::TYPED_ABI_VERSION { return None; }
-        function.blocks.iter().rposition(|b| matches!(b.operation, Operation::Return { .. }))?
-    } else { last };
-    if last + 1 > uvm_runtime::aot::MAX_SCALAR_KERNEL_INSTRUCTIONS {
+    if function.blocks.is_empty() { return None; }
+    let mut live = flow::Reachable::of(function)?;
+    let last = live.len() - 1;
+    if !matches!(function.blocks[last].operation, Operation::Return { .. })
+        || program.abi_version != uvm_runtime::aot::TYPED_ABI_VERSION
+            && function.blocks[..last].iter()
+                .any(|b| matches!(b.operation, Operation::Branch { .. } | Operation::Jump { .. }))
+    {
         return None;
     }
     let mut prefix = function.clone();
     prefix.blocks.truncate(last + 1);
+    // A dead jump may target the discarded tail, and a dead write must
+    // never supply a type fact to a reachable operation. Normalize only
+    // this private inference copy. Emission skips those PCs as well.
+    for block in &mut prefix.blocks {
+        if !live.contains(block.pc) {
+            block.operation = Operation::ProvenUnwrap;
+        }
+    }
+    if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION {
+        live.fold_placeholders(program, &mut prefix);
+    }
     // The runtime adapter checks exact tags before charging any work, and
     // direct calls prove the same kinds in call_kind. Keep each assertion in
     // the instruction count and reject any other UNBOX in the body below.
@@ -382,7 +391,7 @@ fn prove_body(program: &Program, id: usize, kernels: &[Option<Kernel>]) -> Optio
     }
     let nonzero = nonzero_constants(program, &prefix);
     let flow::Bounds { instructions, depth, branching } =
-        flow::check(program, &prefix, &kinds, &nonzero, kernels)?;
+        flow::check(program, &prefix, &kinds, &nonzero, kernels, live)?;
     let Operation::Return { register } = prefix.blocks[last].operation else {
         unreachable!()
     };
@@ -415,6 +424,7 @@ fn prove_body(program: &Program, id: usize, kernels: &[Option<Kernel>]) -> Optio
         required,
         instructions,
         return_pc: last,
+        live,
         branching,
         shared: false,
         depth,
@@ -476,13 +486,15 @@ pub(crate) fn emit_kernels(
             if kernel.branching {
                 flow::emit(
                     out, program, &program.functions[id].blocks[..=kernel.return_pc],
-                    &kernel.kinds, kernel.result, kernels, &arithmetic,
+                    &kernel.kinds, kernel.result, kernels, &arithmetic, kernel.live,
                 );
                 if out.len() > limit { return Err(crate::LLVM_SIZE_ERROR.into()); }
             } else {
                 for block in &program.functions[id].blocks[..kernel.return_pc] {
-                    if matches!(block.operation, Operation::Value { opcode: 70, .. }) {
-                        // prove_kernel accepts only the exact checked prefix.
+                    if kernel.live.elided(block.pc)
+                        || matches!(block.operation, Operation::Value { opcode: 70, .. })
+                    {
+                        // Dead placeholder or exact checked prefix. Retain the original charge.
                         writeln!(out, "  ; silicts-pc {}", block.pc).unwrap();
                         continue;
                     }
@@ -5723,6 +5735,64 @@ mod tests {
         };
         assert!(kernels(&program).iter().all(Option::is_none));
     }
+    #[test]
+    fn scalar_join_ignores_only_definitely_overwritten_undefined_initializers() {
+        let mut p = guard_program(vec![
+            op(0, 2, 1, 0), op(3, 3, 2, 0),
+            Operation::Branch { register: 0, when_false: 5 },
+            op(13, 3, 1, 0), Operation::Jump { target: 6 },
+            op(3, 3, 1, 0), Operation::Return { register: 3 },
+        ], 4, 2);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = vec![Some(2), Some(1), None, None];
+        let proof = kernels(&p);
+        let kernel = proof[0].as_ref().unwrap();
+        assert!(kernel.live.elided(0) && kernel.live.elided(1));
+        assert_eq!(kernel.instructions, 7);
+        let mut ir = String::new();
+        emit_kernels(&mut ir, &p, &proof, true, usize::MAX).unwrap();
+        assert!(ir.contains("%cost2 = add i32 %prev2, 3"));
+        assert!(!ir.contains("%r2 = alloca"));
+        let mut temp_read = p.clone();
+        temp_read.functions[0].blocks[5].operation = op(3, 3, 2, 0);
+        assert!(kernels(&temp_read)[0].is_none());
+        p.functions[0].blocks[2].operation = Operation::Branch { register: 0, when_false: 6 };
+        assert!(kernels(&p)[0].is_none());
+    }
+
+    #[test]
+    fn terminal_arms_keep_native_signatures_and_skip_dead_jumps_after_returns() {
+        let mut p = guard_program(vec![
+            Operation::Branch { register: 0, when_false: 5 },
+            op(13, 2, 1, 0),
+            Operation::Return { register: 2 },
+            effect(1),
+            Operation::Jump { target: 7 },
+            op(3, 2, 1, 0),
+            Operation::Return { register: 2 },
+            op(0, 3, 1, 0),
+            Operation::Return { register: 3 },
+        ], 4, 2);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].verified_tags = vec![Some(2), Some(1), Some(1), None];
+        let proof = kernels(&p);
+        let kernel = proof[0].as_ref().unwrap();
+        assert_eq!((kernel.return_pc, kernel.instructions), (6, 7));
+        assert_eq!(kernel.adapter_version(&p.functions[0]), None);
+        let mut ir = String::new();
+        emit_kernels(&mut ir, &p, &proof, true, usize::MAX).unwrap();
+        assert_eq!(ir.matches("ret double").count(), 2);
+        assert!(!ir.contains("flow7"));
+        assert!(ir.contains("%cost2 = add i32 %prev2, 2"));
+        assert!(ir.contains("%cost6 = add i32 %prev6, 2"));
+        // Moving a branch onto a supposedly dead effect or onto a
+        // differently typed return must reject the entire kernel.
+        for target in [3, 4, 7] {
+            p.functions[0].blocks[0].operation = Operation::Branch { register: 0, when_false: target };
+            assert!(kernels(&p)[0].is_none());
+        }
+    }
+
     #[test]
     fn counted_callback_adapters_share_branch_kernels_and_preserve_single_return_pcs() {
         let mut p = guard_program(vec![

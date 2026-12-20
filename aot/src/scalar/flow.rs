@@ -8,6 +8,76 @@ use uvm_runtime::aot::{MAX_SCALAR_KERNEL_DEPTH, MAX_SCALAR_KERNEL_INSTRUCTIONS};
 
 mod counted;
 
+/// The source compiler can leave jumps following terminal return arms,
+/// plus a synthetic default return. Work only on reachable PCs. Keeping
+/// original indices preserves checkpoint bounds and source locations.
+#[derive(Clone, Copy)]
+pub(super) struct Reachable {
+    pcs: u128,
+    elided: u128,
+}
+
+impl Reachable {
+    pub(super) fn of(f: &Function) -> Option<Self> {
+        const { assert!(MAX_SCALAR_KERNEL_INSTRUCTIONS <= u128::BITS as usize); }
+        let mut live = Self { pcs: 0, elided: 0 };
+        let mut pending = vec![0];
+        while let Some(pc) = pending.pop() {
+            if pc >= MAX_SCALAR_KERNEL_INSTRUCTIONS { return None; }
+            if !live.contains(pc) {
+                live.pcs |= 1 << pc;
+                crate::values::successors(f, pc, |next| pending.push(next));
+            }
+        }
+        Some(live)
+    }
+
+    pub(super) fn contains(self, pc: usize) -> bool {
+        self.pcs & (1 << pc) != 0
+    }
+
+    pub(super) fn len(self) -> usize {
+        (u128::BITS - self.pcs.leading_zeros()) as usize
+    }
+
+    pub(super) fn elided(self, pc: usize) -> bool {
+        self.elided & (1 << pc) != 0
+    }
+
+    /// A declaration like `let n: int` writes undefined via CONST and BOX
+    /// (lowered to MOVE) before either arm assigns the true value. Ignore the
+    /// placeholder only if both writes are dead along *every* continuation.
+    /// No reference is read or released. Both PCs still count as work.
+    pub(super) fn fold_placeholders(&mut self, program: &Program, f: &mut Function) {
+        let mut entries = 0u128;
+        for block in &f.blocks {
+            let target = match block.operation {
+                Operation::Branch { when_false, .. } => when_false,
+                Operation::Jump { target } => target,
+                _ => continue,
+            };
+            if target >= self.len() { return; }
+            entries |= 1 << target;
+        }
+        let mut uses = None;
+        for pc in 0..f.blocks.len().saturating_sub(2) {
+            let Operation::Value { opcode: 0, a: temp, b, .. } = f.blocks[pc].operation else { continue };
+            if !matches!(program.constants.get(b), Some(super::Constant::Undefined)) { continue; }
+            let Operation::Value { opcode: 3, a: local, b: source, .. } = f.blocks[pc + 1].operation else { continue };
+            if temp < f.arity || local < f.arity || source != temp
+                || entries & (1 << (pc + 1)) != 0
+            {
+                continue;
+            }
+            let Some(live) = uses.get_or_insert_with(|| crate::values::NativeUses::all(f)) else { return; };
+            if live.needs(pc + 2, temp) || live.needs(pc + 2, local) { continue; }
+            f.blocks[pc].operation = Operation::ProvenUnwrap;
+            f.blocks[pc + 1].operation = Operation::ProvenUnwrap;
+            self.elided |= 3 << pc;
+        }
+    }
+}
+
 pub(super) struct Bounds {
     pub instructions: usize,
     pub depth: usize,
@@ -58,6 +128,7 @@ pub(super) fn check(
     kinds: &[Kind],
     nonzero: &[bool],
     kernels: &[Option<Kernel>],
+    live: Reachable,
 ) -> Option<Bounds> {
     // Bound all expanded bodies, even if some paths are mutually exclusive.
     // Both the checkpoint planner and the inline size policy use this bound.
@@ -74,6 +145,7 @@ pub(super) fn check(
     let mut backedge = None;
     for b in &f.blocks {
         let pc = b.pc;
+        if !live.contains(pc) { continue; }
         let mut defined = incoming[pc].take()?;
         let mut ok = true;
         reads(b.operation, |r| ok &= defined[r]);
@@ -169,10 +241,12 @@ pub(super) fn emit(
     result: Kind,
     kernels: &[Option<Kernel>],
     arithmetic: &[super::arithmetic::Plan],
+    live: Reachable,
 ) {
     let mut starts = vec![false; blocks.len()];
     starts[0] = true;
     for b in blocks {
+        if !live.contains(b.pc) { continue; }
         match b.operation {
             Operation::Branch { when_false, .. } => {
                 starts[when_false] = true;
@@ -191,6 +265,7 @@ pub(super) fn emit(
     let mut count = 0;
     let mut first = 0;
     for b in blocks {
+        if !live.contains(b.pc) { continue; }
         let pc = b.pc;
         let next = pc + 1;
         if starts[pc] {
@@ -207,7 +282,7 @@ pub(super) fn emit(
             if !callee.branching {
                 count += callee.instructions;
             }
-        } else if !matches!(b.operation, Operation::Value { opcode: 70, .. }) {
+        } else if !live.elided(pc) && !matches!(b.operation, Operation::Value { opcode: 70, .. }) {
             emit_scalar(out, b.operation, kinds, program, pc, None, &blocks[first..pc], arithmetic[pc]);
         }
         if !matches!(

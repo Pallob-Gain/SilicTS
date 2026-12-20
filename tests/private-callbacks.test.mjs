@@ -20,7 +20,7 @@ function inspect(source) {
 const direct = `
 class Base {
 	constructor(public x:i32, public y:i32) {}
-	weight(k:i32):i32 { return k>1 ? this.x*k+this.y : this.y*k+this.x; }
+	weight(k:i32):i32 { if(k>1) return this.x*k+this.y; else return this.y*k+this.x; }
 }
 class Point extends Base {}
 function step(x:i32):i32 {
@@ -80,6 +80,7 @@ test('repeated inherited arithmetic shares one scalar body and private callbacks
 	const code = inspect(direct);
 	const methods = [...code.keys()].filter(name => name.startsWith('__fields_weight_'));
 	assert.equal(methods.length, 1);
+	assert.equal(code.get(methods[0]).filter(op => op === OP.RETURN).length, 2);
 	assert.equal([...code.keys()].filter(name => name.startsWith('__fields_sum_')).length, 1);
 	assert.equal(code.get('siblings').filter(op => op === OP.CALL).length, 2);
 	assert.ok(!code.get('privateLoop').includes(OP.CALL));
@@ -93,6 +94,31 @@ test('repeated inherited arithmetic shares one scalar body and private callbacks
 test('alias writes precede field snapshots and typed callbacks run through LLVM', t =>
 	compareTyped(t, direct, ['34 32 29 24 255'], ir => {
 		assert.match(ir, /call (?:fastcc )?i32 @uvm_aot_scalar_kernel_\d+\(i32 [^,]+, i32 [^,]+, i32 [^,]+, ptr %pending\)/);
+	}));
+
+const terminalBranches = `
+function clamp(x:i32,lo:i32,hi:i32):i32 {
+	if(x<lo) {return lo;}
+	else if(x>hi) {return hi;}
+	else {return x;}
+}
+function run(a:i32,b:i32,c:i32):i32 {
+	return clamp(a,2,8)+clamp(b,2,8)+clamp(c,2,8);
+}
+function split(x:i32,y:i32,flag:boolean):i32 {
+	let z:i32;
+	if(flag) z=x+1; else z=y-1;
+	return z*2;
+}
+console.log(run(1,5,10),run(9,0,6),split(3,8,true),split(3,9,false));
+`;
+test('terminal if/else arms share a typed native callee with exact branch costs', t =>
+	compareTyped(t, terminalBranches, ['15 16 8 16'], ir => {
+		const bodies = ir.matchAll(/define internal fastcc i32 @uvm_aot_scalar_kernel_(\d+)\(i32 %arg0, i32 %arg1, i32 %arg2, ptr %pending\) \{[\s\S]*?\n\}/g);
+		const body = [...bodies].find(([code]) => code.match(/ret i32/g)?.length === 3);
+		assert.ok(body, 'shared unboxed clamp');
+		assert.match(ir, /call (?:fastcc )?i32 @uvm_aot_scalar_kernel_\d+\(i32 [^,]+, i32 [^,]+, i1 [^,]+, ptr %pending\)/);
+		assert.ok(ir.split('call fastcc i32 @uvm_aot_scalar_kernel_' + body[1] + '(').length >= 4);
 	}));
 
 const cells = `
