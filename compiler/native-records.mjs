@@ -263,7 +263,7 @@ export function callFieldMethod(fn, node, plan, args, read) {
 		for (const [expr, field] of plan.reads) target.expressionValues.set(expr, fields.get(field.key));
 		// A source if/else has the same field proof as a conditional
 		// expression. Preserve both return locations in the native body.
-		const jump = plan.branch && target.emit(OP.JUMP_FALSE, target.expression(plan.branch.condition));
+		const jump = plan.branch && target.emit(OP.JUMP_FALSE, target.condition(plan.branch.condition));
 		target.emit(OP.RETURN, target.expression(plan.result), 0, 0, plan.result);
 		if (plan.branch) {
 			target.patch(jump);

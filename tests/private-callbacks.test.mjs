@@ -96,6 +96,27 @@ test('alias writes precede field snapshots and typed callbacks run through LLVM'
 		assert.match(ir, /call (?:fastcc )?i32 @uvm_aot_scalar_kernel_\d+\(i32 [^,]+, i32 [^,]+, i32 [^,]+, ptr %pending\)/);
 	}));
 
+const numericBranch = `
+class Point {
+	constructor(public x:i32, public y:i32) {}
+	select(k:i32):i32 {
+		if (k) return this.x + this.y;
+		else return this.y - this.x;
+	}
+}
+function choose(n:i32):i32 {
+	const p = new Point(1,4);
+	return p.select(0) + p.select(n);
+}
+console.log(choose(0), choose(2), choose(-1));
+`;
+
+test('shared field methods convert numeric branch conditions before jumping', t => {
+	const code = inspect(numericBranch);
+	assert.ok([...code.keys()].some(name => name.startsWith('__fields_select_')));
+	return compareTyped(t, numericBranch, ['6 8 8'], () => {});
+});
+
 const terminalBranches = `
 function clamp(x:i32,lo:i32,hi:i32):i32 {
 	if(x<lo) {return lo;}
