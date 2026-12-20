@@ -94,7 +94,7 @@ test('host panic sites expand only marked fatal diagnostics at their exact PC', 
 	assert.equal(decoded.match(/sum \[function 0, pc 2\]\n.*file.ts:2:2/g)?.length, messages.length);
 	const source = readFileSync(new URL('../runtime/src/typed/panic.rs', import.meta.url), 'utf8');
 	const traps = [...source.matchAll(/diagnostic!\("C(\d+)", "([^"]+)"\)/g)];
-	assert.deepEqual(traps.map(t => Number(t[1])), Array.from({ length: 43 }, (_, i) => i + 1));
+	assert.deepEqual(traps.map(t => Number(t[1])), Array.from({ length: 51 }, (_, i) => i + 1));
 	for (const [, id, message] of traps) {
 		writeFileSync(trace, 'console.error: RuntimeError: C' + id + ' (startup in sum, pc 2)');
 		const expanded = await debug();
@@ -105,7 +105,7 @@ test('host panic sites expand only marked fatal diagnostics at their exact PC', 
 		writeFileSync(trace, 'console.error: RuntimeError: ' + code + ' (startup in sum, pc 2) ordinary log');
 		assert.doesNotMatch(await debug(), /checkpoint|panic:/);
 	}
-	for (const prefix of ['Error: C1', 'RuntimeError: C1 2', 'RuntimeError: C01', 'RuntimeError: C44', 'RuntimeError: C111']) {
+	for (const prefix of ['Error: C1', 'RuntimeError: C1 2', 'RuntimeError: C01', 'RuntimeError: C52', 'RuntimeError: C111']) {
 		writeFileSync(trace, 'console.error: ' + prefix + ' (startup in sum, pc 2)');
 		assert.doesNotMatch(await debug(), /checkpoint|native|instruction pointer|invalid register|argument count/);
 	}

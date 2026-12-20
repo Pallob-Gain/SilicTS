@@ -61,6 +61,14 @@ function typedPanic(prefix) {
 		case 'C41': return 'invalid async argument window';
 		case 'C42': return 'invalid async operation';
 		case 'C43': return 'invalid async completion';
+		case 'C44': return 'invalid collection receiver flag';
+		case 'C45': return 'closure capture count mismatch';
+		case 'C46': return 'expected a captured variable';
+		case 'C47': return 'missing method receiver';
+		case 'C48': return 'missing argument array';
+		case 'C49': return 'invalid thread arguments';
+		case 'C50': return 'invalid iterator builtin method';
+		case 'C51': return 'generator storage exceeds 4 MiB';
 	}
 	const payload = /^P([56]) (-?(?:\d+(?:\.\d+)?(?:e[+-]?\d+)?|inf|NaN)) (\d+)$/.exec(code);
 	if (!payload) return;

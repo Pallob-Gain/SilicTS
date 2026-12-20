@@ -1,5 +1,6 @@
 // SilicTS closed class instances retained by ordinary arrays. Project license not selected.
 import ts from 'typescript';
+import { referenceField } from './class-layouts.mjs';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { closedCalls } from './closed-calls.mjs';
 import { moduleConsumers } from './module-owners.mjs';
@@ -230,7 +231,7 @@ export function retainedClasses(compiler, roots, facts) {
 			if (call) return;
 			const actual = checker.getTypeAtLocation(access);
 			if (kind === 13) {
-				if (kindOf(actual, access) || !(actual.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object))) return;
+				if (kindOf(actual, access) || !referenceField(actual)) return;
 				proven.push([access, { key, origins }]);
 			} else {
 				if (kindOf(actual, access) !== kind) return;

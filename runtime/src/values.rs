@@ -2237,45 +2237,41 @@ impl Registry {
             30 | 31 | 45 | 46 => {
                 let target = object(args[0])?;
                 let brand = object(args[1])?;
-                let index = target
-                    .borrow()
-                    .private
-                    .iter()
-                    .position(|(key, _)| Rc::ptr_eq(key, brand));
+                // Keep brand identity separate from public keys. Use the
+                // original borrow through lookup and read, and release it
+                // before quota scans or mutation. One-field instances are
+                // common and should not reserve four (brand, Value) pairs.
+                let owner = target.borrow();
+                let index = owner.private.iter().position(|(key, _)| Rc::ptr_eq(key, brand));
                 match op {
                     30 => {
-                        if target.borrow().properties.class_id() != 0 { return Err(super::typed::panic::typed_violation()); }
+                        if owner.properties.class_id() != 0 { return Err(super::typed::panic::typed_violation()); }
                         if index.is_some() {
                             return Err("private field is already initialized".into());
                         }
-                        if target.borrow().private.len() >= MAX_ITEMS {
+                        if owner.private.len() >= MAX_ITEMS {
                             return Err("object exceeds 65536 private slots".into());
                         }
+                        let packed = owner.properties.is_packed();
+                        drop(owner);
                         self.check_growth(
                             VALUE_BYTES
                                 + std::mem::size_of::<Rc<RefCell<Object>>>()
                                 + args[2].string_bytes(),
                             other,
                         )?;
-                        if target.borrow().properties.is_packed() {
-                            self.promote_record(target);
-                        }
-                        target
-                            .borrow_mut()
-                            .private
-                            .push((brand.clone(), args[2].clone()));
+                        if packed { self.promote_record(target); }
+                        let mut owner = target.borrow_mut();
+                        let slots = &mut owner.private;
+                        if slots.len() < 2 { slots.reserve_exact(1); }
+                        slots.push((brand.clone(), args[2].clone()));
                         args[2].clone()
                     }
-                    31 => target
-                        .borrow()
-                        .private
-                        .get(index.ok_or("private field receiver has the wrong brand")?)
-                        .unwrap()
-                        .1
-                        .clone(),
+                    31 => owner.private[index.ok_or("private field receiver has the wrong brand")?].1.clone(),
                     45 => {
                         let index = index.ok_or("private field receiver has the wrong brand")?;
-                        let old = target.borrow().private[index].1.string_bytes();
+                        let old = owner.private[index].1.string_bytes();
+                        drop(owner);
                         self.check_growth(args[2].string_bytes().saturating_sub(old), other)?;
                         target.borrow_mut().private[index].1 = args[2].clone();
                         args[2].clone()
@@ -5248,6 +5244,7 @@ mod tests {
         let target = run(&mut r, 0, &[Value::Null]);
         let child = run(&mut r, 0, &[target.clone()]);
         run(&mut r, 30, &[target.clone(), brand.clone(), n(7.0)]);
+        assert_eq!(object(&target).unwrap().borrow().private.capacity(), 1);
         assert_eq!(run(&mut r, 31, &[target.clone(), brand.clone()]), n(7.0));
         assert_eq!(
             run(&mut r, 46, &[child.clone(), brand.clone()]),

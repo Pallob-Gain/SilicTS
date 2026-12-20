@@ -1323,7 +1323,7 @@ fn machine_f64_field_storage_normalizes_only_in_uvm40() {
 }
 
 #[test]
-fn class_layout_header_rejects_zero_ids_bad_counts_root_only_fields_and_older_packages() {
+fn class_layout_header_rejects_zero_ids_bad_counts_unknown_kinds_and_older_packages() {
     let reject = |tag: &[u8], older: bool, message: &str| {
         let mut bytes = typed_package();
         if older {
@@ -1351,7 +1351,7 @@ fn class_layout_header_rejects_zero_ids_bad_counts_root_only_fields_and_older_pa
     reject(&[8, 0x80], false, "field count");
     reject(&[8, 0xc1], false, "field count");
     reject(&[8, 0x81, 0, 0, 1, 1, 0, b'a'], false, "class ID");
-    reject(&[8, 0x81, 1, 0, 13, 1, 0, b'a'], false, "requires a scalar field");
+    reject(&[8, 0x81, 1, 0, 14, 1, 0, b'a'], false, "invalid packed record field kind");
     reject(&[8, 0x81, 1, 0, 1, 1, 0, b'a'], true, "require UVM38");
 }
 

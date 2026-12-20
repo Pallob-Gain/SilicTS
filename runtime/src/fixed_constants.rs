@@ -19,6 +19,7 @@ pub(super) struct Prefix {
     pub states: &'static [[u8; 4]],
     pub functions: &'static [[u8; 8]],
     pub ui: Option<WidgetRows>,
+    pub links: Option<super::fixed_metadata::WidgetLinks>,
     pub metadata: Option<super::fixed_metadata::Linked>,
 }
 
@@ -243,7 +244,18 @@ impl<const N: usize> FixedConstants<N> {
         assert!(function_count <= 4096);
         let functions = bytes.split_at(at).1.split_at(8 * function_count).0.as_chunks::<8>().0;
         at += 8 * function_count;
-        Self { values, schemas, prefix: Prefix { bytes: at - 16, string_bytes, states, functions, ui: None, metadata: None } }
+        Self { values, schemas, prefix: Prefix { bytes: at - 16, string_bytes, states, functions, ui: None, links: None, metadata: None } }
+    }
+
+    pub const fn with_widget_links<const W: usize, const B: usize>(
+        mut self, table: &'static super::aot::FixedWidgetLinks<W, B>,
+    ) -> Self {
+        let Some(rows) = self.prefix.ui.as_ref() else { panic!("missing widget rows") };
+        let links = table.links();
+        assert!(W == rows.styles.len() && links.text == rows.text.len()
+            && links.event_count == rows.events.len());
+        self.prefix.links = Some(links);
+        self
     }
 
     pub const fn with_metadata<const I: usize, const R: usize>(

@@ -500,7 +500,7 @@ test('mixed classes retain managed identities and pass one module instance throu
 	}
 });
 
-test('mixed class construction uses wide bodies and leaves reference-only data in ordinary storage', () => {
+test('mixed and reference-only constructors both use verified storage', () => {
 	const { body } = inspect(`
 		class Big {constructor(public one:int,public two:int,public three:int,public four:int,public five:int,public name:string){}}
 		class Many {constructor(public one:int,public a:string,public b:string,public c:string){}}
@@ -509,8 +509,30 @@ test('mixed class construction uses wide bodies and leaves reference-only data i
 		function many(){return new Many(1,'a','b','c');}
 		function only(){return new TextOnly('a','b');}
 		console.log(big().name,many().a,only().b);`);
-	for (const name of ['big','many']) assert.ok(body(name).some(i => i.op === OP.STRUCT_NEW));
-	assert.ok(!body('only').some(i => i.op === OP.STRUCT_NEW));
+	for (const name of ['big','many','only']) assert.ok(body(name).some(i => i.op === OP.STRUCT_NEW));
+});
+
+test('nullable constructors preserve absent inputs, root identity and insertion order', async t => {
+	const source = `
+		class Holder { constructor(public id:int, public text:string|null, public link?:int[]) {} }
+		class Relay { note?:string; constructor(public text:string, public next:Holder|null) {} }
+		function first(){return new Holder(1,null);}
+		function second(a:int[]){return new Holder(2,'ok',a);}
+		function third(item:Holder){return new Relay('wrap',item);}
+		const a=first(), items=[7], b=second(items), r=third(b);
+		console.log(a.text, a.link===undefined, Object.keys(a).join(','), r.next===b, b.link===items);
+		console.log(Object.keys(r).join(','), JSON.stringify(r));
+		items[0]=8;
+		r.note='new';
+		console.log(JSON.stringify(r));
+	`;
+	const { body } = inspect(source);
+	for (const name of ['first','second','third']) assert.ok(body(name).some(i => i.op === OP.STRUCT_NEW));
+	await compareTyped(t, source, [
+		'null true id,text,link true true',
+		'text,next,note {"text":"wrap","next":{"id":2,"text":"ok","link":[7]}}',
+		'{"text":"wrap","next":{"id":2,"text":"ok","link":[8]},"note":"new"}',
+	], () => {});
 });
 
 const dispatch = `

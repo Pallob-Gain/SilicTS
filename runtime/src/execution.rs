@@ -911,7 +911,7 @@ impl Machine<'_> {
                 if let native::Import::Thread(operation) = import {
                     self.retained_storage = None;
                     let args = arguments(c, self.registers.len())
-                        .ok_or_else(|| "invalid thread arguments".to_string())
+                        .ok_or_else(|| crate::typed::panic::BAD_THREAD_WINDOW.to_string())
                         .and_then(|range| {
                             range
                                 .map(|i| register(&self.registers, i).cloned())
@@ -1308,27 +1308,32 @@ impl Machine<'_> {
             return Err(typed_violation());
         };
         let Value::Object(owner) = register(&self.registers, receiver)? else { return Err(typed_violation()) };
-        let (slot, previous) = {
+        let Some(source) = store else {
             let object = owner.try_borrow().map_err(|_| typed_violation())?;
             let Properties::Mixed(body) = &object.properties else { return Err(typed_violation()) };
-            let slot = object.properties.field_position(key, operand >> 24)
-                .or_else(|| object.properties.find(key)).ok_or_else(typed_violation)?;
-            if body.layout.fields()[slot].kind != 13 { return Err(typed_violation()); }
-            let current = body.get(slot);
-            if store.is_none() { return Ok(current.into_owned()); }
-            (slot, current.string_bytes())
+            let index = body.root_index(key, operand >> 24).ok_or_else(typed_violation)?;
+            return body.traced_roots().get(index).cloned().ok_or_else(typed_violation);
         };
-        let value = register(&self.registers, store.unwrap())?;
-        let growth = value.string_bytes().saturating_sub(previous);
-        if growth != 0 {
-            self.retained_storage = None;
-            let other = *self.live_strings + self.invocation.register_strings + self.suspended_strings
-                + self.native.non_value_storage_bytes();
-            self.native.values.check_growth(growth, other)?;
-        }
+        let value = register(&self.registers, source)?;
         let mut object = owner.try_borrow_mut().map_err(|_| typed_violation())?;
         let Properties::Mixed(body) = &mut object.properties else { return Err(typed_violation()) };
-        if !body.set(slot, value) { return Err(typed_violation()); }
+        let index = body.root_index(key, operand >> 24).ok_or_else(typed_violation)?;
+        let current = body.root_mut(index).ok_or_else(typed_violation)?;
+        let growth = value.string_bytes().saturating_sub(current.string_bytes());
+        if growth == 0 {
+            // A reference replacement needs a single borrow and no scan.
+            *current = value.clone();
+            return Ok(Value::Undefined);
+        }
+        drop(object);
+        self.retained_storage = None;
+        let other = *self.live_strings + self.invocation.register_strings + self.suspended_strings
+            + self.native.non_value_storage_bytes();
+        self.native.values.check_growth(growth, other)?;
+        // Accounting cannot run application code or change the layout.
+        let mut object = owner.try_borrow_mut().map_err(|_| typed_violation())?;
+        let Properties::Mixed(body) = &mut object.properties else { return Err(typed_violation()) };
+        *body.root_mut(index).ok_or_else(typed_violation)? = value.clone();
         Ok(Value::Undefined)
     }
 
@@ -2347,7 +2352,7 @@ impl Machine<'_> {
         let flagged = dst & aot::SAME_RECEIVER != 0;
         #[cfg(not(all(target_os = "espidf", feature = "fixed-aot")))]
         if flagged && !self.compiled.is_some_and(CompiledProgram::typed_native) {
-            return self.trap("invalid collection receiver flag");
+            return self.trap(crate::typed::panic::BAD_COLLECTION_FLAG);
         }
         let same = cfg!(all(target_os = "espidf", feature = "fixed-aot")) && flagged;
         let dst = self.gc_operand(dst & !aot::SAME_RECEIVER);

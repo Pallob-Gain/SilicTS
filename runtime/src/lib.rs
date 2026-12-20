@@ -663,7 +663,12 @@ impl Property {
     }
 }
 
-#[derive(Debug)]
+#[cfg(all(target_os = "espidf", feature = "fixed-aot"))]
+type WidgetTable<T> = std::borrow::Cow<'static, [T]>;
+#[cfg(not(all(target_os = "espidf", feature = "fixed-aot")))]
+type WidgetTable<T> = Vec<T>;
+
+#[derive(Clone, Copy, Debug)]
 struct Binding {
     widget: usize,
     function: usize,
@@ -700,8 +705,8 @@ pub struct Package {
     states: Vec<State>,
     functions: Vec<Function>,
     widgets: Vec<Widget>,
-    bindings: Vec<Binding>,
-    events: Vec<Option<usize>>,
+    bindings: WidgetTable<Binding>,
+    events: WidgetTable<Option<usize>>,
     startup: Option<usize>,
     hardware: Option<Hardware>,
     assets: Assets,
@@ -1938,6 +1943,7 @@ impl Package {
             functions.push(function);
         }
         let ui = prefix.and_then(|p| p.ui.as_ref());
+        let links = prefix.and_then(|p| p.links.as_ref());
         let widget_count = match ui {
             Some(rows) => rows.styles.len(),
             None => reader.count(4096, "widgets")?,
@@ -2014,6 +2020,7 @@ impl Package {
             });
         }
         let binding_count = match ui {
+            Some(_) if links.is_some() => 0,
             Some(rows) => rows.text.len(),
             None => reader.count(4096, "bindings")?,
         };
@@ -2039,10 +2046,11 @@ impl Package {
             });
         }
         let event_count = match ui {
+            Some(_) if links.is_some() => 0,
             Some(rows) => rows.events.len(),
             None => reader.count(4096, "events")?,
         };
-        let mut events = vec![None; widget_count];
+        let mut events = if links.is_some() { Vec::new() } else { vec![None; widget_count] };
         for i in 0..event_count {
             let (widget, function) = match ui {
                 Some(rows) => fixed_constants::WidgetRows::pair(rows.events[i]),
@@ -2117,6 +2125,16 @@ impl Package {
         };
         if version >= 6 {
             let count = reader.count(4096 - bindings.len(), "combined property bindings")?;
+            let count = if let Some(table) = links {
+                if count + table.text != table.bindings.len() {
+                    return Err("fixed property binding count mismatch".into());
+                }
+                reader.skip(count * 5)?;
+                for b in &table.bindings[table.text..] {
+                    if b.property == Property::Visible { widgets[b.widget].visible = Some(true); }
+                }
+                0
+            } else { count };
             bindings.reserve_exact(count);
             let mut properties = if CHECK_CODE { vec![0u64; widget_count] } else { Vec::new() };
             for _ in 0..count {
@@ -2198,6 +2216,12 @@ impl Package {
                 );
             }
         }
+        // Host builds keep independently owned tables for fixture mutation.
+        // Fixed firmware borrows both static slices, including on reset.
+        let (bindings, events): (WidgetTable<_>, WidgetTable<_>) = match links {
+            Some(table) => (table.bindings.into(), table.events.into()),
+            None => (bindings.into(), events.into()),
+        };
         let on_data = if version >= 7 {
             let hardware = hardware
                 .as_ref()
@@ -2687,7 +2711,7 @@ impl Package {
                 verify_binding_calls(&functions, &bindings)?;
             }
         }
-        for binding in &bindings {
+        for binding in bindings.iter() {
             if functions[binding.function].is_async || functions[binding.function].is_generator {
                 return Err("reactive bindings cannot be async".into());
             }

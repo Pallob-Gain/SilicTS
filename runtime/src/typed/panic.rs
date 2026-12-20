@@ -61,6 +61,14 @@ pub(crate) const MISSING_ASYNC_THROW: &str = diagnostic!("C40", "missing async e
 pub(crate) const BAD_ASYNC_WINDOW: &str = diagnostic!("C41", "invalid async argument window");
 pub(crate) const BAD_ASYNC_OPERATION: &str = diagnostic!("C42", "invalid async operation");
 pub(crate) const BAD_ASYNC_COMPLETION: &str = diagnostic!("C43", "invalid async completion");
+pub(crate) const BAD_COLLECTION_FLAG: &str = diagnostic!("C44", "invalid collection receiver flag");
+pub(crate) const BAD_CAPTURES: &str = diagnostic!("C45", "closure capture count mismatch");
+pub(crate) const BAD_CELL: &str = diagnostic!("C46", "expected a captured variable");
+pub(crate) const MISSING_RECEIVER: &str = diagnostic!("C47", "missing method receiver");
+pub(crate) const MISSING_ARGUMENT_ARRAY: &str = diagnostic!("C48", "missing argument array");
+pub(crate) const BAD_THREAD_WINDOW: &str = diagnostic!("C49", "invalid thread arguments");
+pub(crate) const BAD_ITERATOR_METHOD: &str = diagnostic!("C50", "invalid iterator builtin method");
+pub(crate) const GENERATOR_LIMIT: &str = diagnostic!("C51", "generator storage exceeds 4 MiB");
 
 pub(crate) fn valid(kind: usize) -> bool {
     matches!(u8::try_from(kind), Ok(UNWRAP | UNREACHABLE | MISSING_KEY))

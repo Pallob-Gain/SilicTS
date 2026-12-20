@@ -32,7 +32,7 @@ export function receiverReferences(compiler, root, uses, owner) {
 				if (declarations.length >= 8 || !ts.isIdentifier(alias.name) ||
 					!(root.parent.flags & ts.NodeFlags.Const) || !ts.isVariableDeclarationList(alias.parent) ||
 					!(alias.parent.flags & ts.NodeFlags.Const) || !ts.isVariableStatement(alias.parent.parent) ||
-					alias.parent.parent.parent !== owner.body || root.parent.parent.parent !== owner.body) return;
+					alias.parent.parent.parent !== root.parent.parent.parent) return;
 				declarations.push(alias);
 			} else ids.push(id);
 		}

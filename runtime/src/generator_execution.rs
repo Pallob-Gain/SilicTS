@@ -156,7 +156,7 @@ impl Machine<'_> {
 		})();
 		match result{
 			Ok(Some(value))=>match self.assign(a,value){Ok(())=>OK,Err(error)=>self.trap(error)},
-			Ok(None)=>{if *self.live_strings+self.invocation.register_strings+self.suspended_strings+self.native.retained_storage_bytes()>MAX_STRING_STORAGE_BYTES{return self.trap("generator storage exceeds 4 MiB");}aot::YIELDED},
+			Ok(None)=>{if *self.live_strings+self.invocation.register_strings+self.suspended_strings+self.native.retained_storage_bytes()>MAX_STRING_STORAGE_BYTES{return self.trap(crate::typed::panic::GENERATOR_LIMIT);}aot::YIELDED},
 			Err(error@ExecutionError::Thrown(_))=>{self.error=Some(error);THROWN},
 			Err(ExecutionError::Trap(message))=>self.trap(message),
 		}

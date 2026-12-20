@@ -122,6 +122,14 @@ mortal count cannot become immortal. Retaining zero or overflowing the
 31-bit count is a fatal ownership invariant violation. The final release
 reads allocation metadata and frees without first storing zero.
 
+For a fixed UI, registration emits `FixedWidgetLinks` from the checked binding
+and event rows. Rust constructs the dispatch slices at compile time. Text
+bindings precede reactive properties in their original order. Widget and
+function IDs, duplicate event targets and property codes are checked during
+construction. On the MCU the slices are borrowed across mounts. Visibility,
+widget state and dependency bitsets remain private to each owner. The image
+keeps its existing section offsets and identity.
+
 D7 receiver borrowing is an opt-in host compiler transformation and adds
 no ABI field or opcode. The checked package supplies liveness candidates.
 The AOT verifier checks the actual receiver definition, physical slot

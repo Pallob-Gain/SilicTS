@@ -49,6 +49,79 @@ impl Linked {
     }
 }
 
+/// The host has already verified the target kind and callback signature.
+/// Construct the immutable dispatch tables once in flash, outside the
+/// owner. Widget values, visibility and reactive dependencies stay local.
+pub struct FixedWidgetLinks<const W: usize, const B: usize> {
+    bindings: [super::Binding; B],
+    events: [Option<usize>; W],
+    text: usize,
+    event_count: usize,
+}
+
+pub(super) struct WidgetLinks {
+    pub bindings: &'static [super::Binding],
+    pub events: &'static [Option<usize>],
+    pub text: usize,
+    pub event_count: usize,
+}
+
+impl<const W: usize, const B: usize> FixedWidgetLinks<W, B> {
+    pub const fn new(
+        rows: [(u16, u16, u8); B], handlers: &[(u16, u16)], functions: usize,
+    ) -> Self {
+        use super::{Binding, Property::*};
+        assert!(W <= 4096 && B <= 4096 && handlers.len() <= W);
+        let mut bindings = [Binding { widget: 0, function: 0, property: Text }; B];
+        let mut text = 0;
+        let mut i = 0;
+        while i < B {
+            let (w, f, code) = rows[i];
+            let (widget, function) = (w as usize, f as usize);
+            assert!(widget < W && function < functions);
+            let property = match code {
+                255 => { assert!(text == i); text += 1; Text }
+                0 => Visible, 1 => Value, 2 => Enabled, 3 => Checked, 4 => Selected,
+                5 => InputText, 6 => Date, 7 => ChartData, 8 => GaugeValue,
+                17..=32 => Style(code - 16),
+                _ => panic!("invalid linked property"),
+            };
+            bindings[i] = Binding { widget, function, property };
+            i += 1;
+        }
+        let mut events = [None; W];
+        i = 0;
+        while i < handlers.len() {
+            let (w, f) = handlers[i];
+            let (widget, function) = (w as usize, f as usize);
+            assert!(widget < W && function < functions && events[widget].is_none());
+            events[widget] = Some(function);
+            i += 1;
+        }
+        Self { bindings, events, text, event_count: i }
+    }
+
+    pub(super) const fn links(&'static self) -> WidgetLinks {
+        WidgetLinks { bindings: &self.bindings, events: &self.events, text: self.text,
+            event_count: self.event_count }
+    }
+}
+
+#[cfg(not(target_os = "espidf"))]
+impl super::Package {
+    pub fn aot_widget_links(&self) -> Option<(Vec<(u16, u16, u8)>, Vec<(u16, u16)>)> {
+        use super::Property::*;
+        if self.widgets.is_empty() || self.assets.linked_offsets.is_none() { return None; }
+        let rows = self.bindings.iter().map(|b| (b.widget as u16, b.function as u16, match b.property {
+            Text => 255, Visible => 0, Value => 1, Enabled => 2, Checked => 3, Selected => 4,
+            InputText => 5, Date => 6, ChartData => 7, GaugeValue => 8, Style(kind) => kind + 16,
+        })).collect();
+        let events = self.events.iter().enumerate().filter_map(|(id, f)|
+            f.map(|function| (id as u16, function as u16))).collect();
+        Some((rows, events))
+    }
+}
+
 struct Cursor { image: &'static [u8], at: usize }
 impl Cursor {
     const fn bytes(&mut self, n: usize) -> &'static [u8] {
@@ -133,6 +206,24 @@ impl super::Package {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_widget_tables_preserve_order_and_refuse_bad_targets() {
+        static LINKS: FixedWidgetLinks<4, 4> = FixedWidgetLinks::new(
+            [(1, 3, 255), (2, 4, 0), (2, 1, 32), (3, 0, 8)], &[(2, 2)], 5);
+        let linked = LINKS.links();
+        assert_eq!(linked.events, &[None, None, Some(2), None]);
+        assert_eq!(linked.text, 1);
+        assert_eq!(linked.bindings[1].property, super::super::Property::Visible);
+        assert_eq!(linked.bindings[2].property, super::super::Property::Style(16));
+        assert_eq!(linked.bindings[3].function, 0);
+        for bad in [[(1, 0, 0), (1, 0, 255)], [(0, 2, 0), (1, 1, 1)],
+                    [(2, 0, 0), (1, 1, 1)], [(0, 0, 16), (1, 1, 1)]] {
+            assert!(std::panic::catch_unwind(|| FixedWidgetLinks::<2, 2>::new(bad, &[], 2)).is_err());
+        }
+        assert!(std::panic::catch_unwind(|| FixedWidgetLinks::<1, 0>::new(
+            [], &[(0, 0), (0, 1)], 2)).is_err());
+    }
 
     // Deliberately unaligned metadata with unrelated bytes between sections.
     static IMAGE: &[u8] = b"0123456789abcdef?\x02\x00\x11\x00\x00\x00uvm.resource.info\x02\x00\x10\x00\x00\x00uvm.pwm.readDuty\x01\x00..\x02\x00\x0a\x00\x00\x00/cover.bin\x09\x00\x00\x00image/png\x03\x00\x00\x00\x00\x00\x00\x00\x00abc\x0a\x00\x00\x00/track.bin\x0a\x00\x00\x00audio/mpeg\x04\x00\x00\x00\x00\x00\x00\x00\x01K\x00\x00\x00assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.bin";

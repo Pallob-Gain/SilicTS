@@ -2171,6 +2171,13 @@ fn emit_registration_impl(
         let rows = if flash_pool {
             let styles = uvm_runtime::aot::FixedString::widget_style_lengths(image)?;
             let mut rows = format!(".with_widget_rows(FIXED_IMAGE, &{styles:?})");
+            if let Some((bindings, events)) = program.functions.first()
+                .and_then(|f| f.bindings.widget_links.as_deref())
+            {
+                writeln!(out, "static FIXED_WIDGET_LINKS: uvm_runtime::aot::FixedWidgetLinks<{}, {}> = uvm_runtime::aot::FixedWidgetLinks::new({bindings:?}, &{events:?}, {});",
+                    styles.len(), bindings.len(), program.functions.len()).unwrap();
+                rows.push_str(".with_widget_links(&FIXED_WIDGET_LINKS)");
+            }
             if let Some((starts, imports, resources)) = program.functions.first().and_then(|f| f.bindings.metadata) {
                 let sync = if registry_module.is_some() { "native_bindings::BINDINGS" } else { "&[]" };
                 let asynchronous = if async_registry_module.is_some() { "native_async_bindings::BINDINGS" } else { "&[]" };

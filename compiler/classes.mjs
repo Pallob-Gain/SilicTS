@@ -1089,14 +1089,17 @@ export class ClassLanguage {
 			const record = declaration && ts.isClassDeclaration(declaration) && ts.isSourceFile(declaration.parent) &&
 				this.records.get(declaration);
 			const heap = this.compiler.typedHeap ?? this.compiler.machineFields;
-			const fields = !fn.fixedRegisters && heap?.constructors.get(node);
+			const planned = !fn.fixedRegisters && heap?.constructors.get(node);
+			const defaults = !fn.fixedRegisters && !planned && heap?.defaultedConstructor?.(node);
+			const fields = planned || defaults?.fields;
 			const layout = fields && reserveLayout(this.compiler, fields);
 			if (layout) {
 				// Retain the class prototype for instanceof and inherited members.
 				// The body only copies the arguments in source order.
 				const prototype = this.windowOp(fn, VALUE.GET, [constructor, { constant: 'prototype' }], node);
-				const inputs = heap.inputs.get(node);
-				return this.lib.struct(fn, node, layout, prototype, inputs.map(arg => fn.expression(arg)));
+				const inputs = defaults?.inputs ?? heap.inputs.get(node);
+				return this.lib.struct(fn, node, layout, prototype, inputs.map(arg =>
+					arg === undefined ? this.undef(fn, node) : fn.expression(arg)));
 			}
 			const copies = record?.inlineCopies;
 			const inline = copies && node.arguments?.length === copies.length && !node.arguments.some(ts.isSpreadElement);

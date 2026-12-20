@@ -634,25 +634,32 @@ export function machineRecordSites(compiler, classes) {
 		if (!shape) return;
 		const own = new Map(shape), sites = new Map(), seen = new Set(), params = new Set();
 		const queue = group.slice();
-		function field(access) {
+		function field(access, target = sites) {
 			const key = keyOf(access), kind = own.get(key);
 			if (!checkField(access, key, kind)) return false;
-			sites.set(access, { key, kind });
+			target.set(access, { key, kind });
 			return true;
 		}
 		const members = plans.size ? methods(literal.expression, plans)?.members : undefined;
 		const calls = new Map(), checked = new Set();
 		let replaced = false, observesPrototype = false, observesIdentity = false;
 		const replacements = [];
+		// A base may serve other concrete classes, including a sibling that
+		// escapes. A proven direct call can still project its pure expression
+		// at this site. Never publish these receiver-specific facts to the
+		// shared method, whose other invocations may have a different layout.
+		const localMethodReads = new Map();
 		function method(access) {
-			const slot = members?.get(keyOf(access));
+			const slot = members ? members.get(keyOf(access)) : plans.size &&
+				!compiler.receiverWrappers?.has(access) && methodSites.get(access);
 			if (!slot || chainRead(access) || ts.isDeleteExpression(access.parent)) return false;
 			const call = ts.isCallExpression(access.parent) && access.parent.expression === access;
 			if (slot.method ? !call : call || !slot.get || (ts.isAssignmentTarget(outer(access)) && !slot.set)) return false;
 			// A returned, passed or aliased this could mutate arbitrary fields
 			// through its new view. Nested functions have their own receivers.
 			function unsafe(node) {
-				if (node.kind === K.ThisKeyword) return node.parent.expression !== node || !field(node.parent);
+				if (node.kind === K.ThisKeyword) return node.parent.expression !== node ||
+					!field(node.parent, members ? sites : localMethodReads);
 				return node.kind === K.SuperKeyword || ts.isFunctionLike(node) || ts.isClassLike(node) ||
 					ts.forEachChild(node, unsafe);
 			}
@@ -746,6 +753,9 @@ export function machineRecordSites(compiler, classes) {
 		}
 		if (!sites.size && !calls.size && !observesIdentity) return;
 		if (replaced && (calls.size || params.size || observesPrototype || shape.some(([, kind]) => kind === 13))) return;
+		const methodPlans = machineFieldMethods(compiler, calls,
+			localMethodReads.size ? new Map([...sites, ...localMethodReads]) : sites);
+		if (!members && methodPlans.size !== calls.size) return;
 		const layout = reserveLayout(compiler, shape);
 		if (!layout) return;
 		for (const [access, slot] of calls) methodSites.set(access, slot);
@@ -779,7 +789,6 @@ export function machineRecordSites(compiler, classes) {
 				projected.push([call, helper.plan]);
 			}
 		}
-		const methodPlans = machineFieldMethods(compiler, calls, sites);
 		for (const [site, plan] of methodPlans) {
 			for (const read of plan.reads.keys()) localSites.delete(read);
 			fieldCalls.set(site, plan);
@@ -948,9 +957,15 @@ export function machineRecordSites(compiler, classes) {
 	// A local receiver can disappear only when the whole method family uses
 	// verified machine operands and promoteRecord will bind it in this frame.
 	const eligible = candidates.filter(root => {
-		const block = root.parent.parent.parent, fn = block.parent;
-		return ts.isBlock(block) && ts.isFunctionDeclaration(fn) && fn.body === block && ts.isSourceFile(fn.parent) &&
-			compiler.graph.functions.has(fn) && !!(root.parent.flags & ts.NodeFlags.BlockScoped);
+		const block = root.parent.parent.parent;
+		if (!ts.isBlock(block) || !(root.parent.flags & ts.NodeFlags.BlockScoped)) return false;
+		// A local in a nested block (including a loop body) is initialized
+		// afresh on every entry. The alias proof independently rejects any
+		// reference that can survive this activation or precede the binding.
+		const fn = ts.findAncestor(block, n => ts.isFunctionLike(n) || ts.isClassLike(n) || ts.isTryStatement(n));
+		return fn && (ts.isFunctionDeclaration(fn) && ts.isSourceFile(fn.parent) &&
+			compiler.graph.functions.has(fn) || ts.isArrowFunction(fn) || ts.isFunctionExpression(fn) ||
+			ts.isMethodDeclaration(fn));
 	});
 	const receivers = scalarReceivers(compiler, { localRecords, methodSites }, eligible, uses, {
 		scalar, privateScalar: projected.privateScalar, chainRead, planFor, outer, asserted,
@@ -988,7 +1003,11 @@ export function machineRecordSites(compiler, classes) {
 		exactCopy: (node, kind) => scalar(node) === kind && machineFieldKind(compiler, node, false) === kind,
 		stableWrite: (target, kind) => checkField(inner(target), keyOf(inner(target)), kind),
 	});
+	// Missing optional roots are explicit undefined values. Keep this
+	// fallback separate from projections whose inputs must all be AST nodes.
+	const defaultedConstructor = site => planFor(site, false, true);
 	return { fields, constructors, inputs, layouts, methodSites, localRecords, fieldCalls, erased, copiedCaptures, projections,
+		defaultedConstructor,
 		...heap,
 		sealed, fieldMethods, scalarReceivers: receivers, caches: projected.caches, repeatedOwners: repeatedOwners(compiler, uses),
 		retainedLoops: retained?.loops, taggedItems: retained?.tagged,

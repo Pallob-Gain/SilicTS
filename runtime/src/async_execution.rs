@@ -1545,7 +1545,7 @@ impl Machine<'_> {
             36 => {
                 let captures = input_window(c)?;
                 if captures.len() != self.functions[b].captures {
-                    return Err("closure capture count mismatch".into());
+                    return Err(crate::typed::panic::BAD_CAPTURES.into());
                 }
                 let closure = async_state::Callable::closure(b, &self.registers[captures]);
                 self.native.asynchronous.callable(closure)?
@@ -1557,7 +1557,7 @@ impl Machine<'_> {
             })?,
             38 => {
                 let Value::Cell(cell) = register(&self.registers, b)? else {
-                    return Err("expected a captured variable".into());
+                    return Err(crate::typed::panic::BAD_CELL.into());
                 };
                 let value = cell.borrow().clone();
                 if matches!(value, Value::Uninitialized) {
@@ -1567,7 +1567,7 @@ impl Machine<'_> {
             }
             39 => {
                 let Value::Cell(cell) = register(&self.registers, a)? else {
-                    return Err("expected a captured variable".into());
+                    return Err(crate::typed::panic::BAD_CELL.into());
                 };
                 let value = get(b)?;
                 let grows = {
@@ -1595,7 +1595,7 @@ impl Machine<'_> {
                 let callable = get(b)?;
                 let mut range = input_window(c)?;
                 let receiver = if OPCODE == 57 {
-                    get(range.next().ok_or("missing method receiver")?)?
+                    get(range.next().ok_or(crate::typed::panic::MISSING_RECEIVER)?)?
                 } else {
                     Value::Undefined
                 };
@@ -1607,8 +1607,8 @@ impl Machine<'_> {
                     (Value::Undefined, get(c)?)
                 } else {
                     let mut range = input_window(c)?;
-                    (get(range.next().ok_or("missing method receiver")?)?,
-                        get(range.next().ok_or("missing argument array")?)?)
+                    (get(range.next().ok_or(crate::typed::panic::MISSING_RECEIVER)?)?,
+                        get(range.next().ok_or(crate::typed::panic::MISSING_ARGUMENT_ARRAY)?)?)
                 };
                 let values = self.array_arguments(&source)?;
                 self.invoke_inputs(callable, receiver, CallbackArgs::Owned(values))?
@@ -3607,7 +3607,7 @@ impl Machine<'_> {
 				let other=*self.live_strings+self.invocation.register_strings+self.suspended_strings+self.native.retained_storage_bytes().saturating_sub(self.native.values.storage_bytes());
 				Ok(self.native.values.operation(if kind==1{173}else{174},&args,other)?)
 			}
-			_=>Err("invalid iterator builtin method".into()),
+			_=>Err(crate::typed::panic::BAD_ITERATOR_METHOD.into()),
 		}
 	}
 }

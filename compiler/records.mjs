@@ -42,12 +42,12 @@ export function machineFieldKind(compiler, node, stored = true) {
 }
 
 export function recordLayout(compiler, node, allowMixed = false, shared = compiler.typedHeap?.sharedRecords) {
-	const fields = recordFields(compiler, node, allowMixed, !!compiler.machine || shared?.has(node));
+	const fields = recordFields(compiler, node, allowMixed, !!compiler.machine || shared?.has(node), false);
 	return fields && reserveLayout(compiler, fields);
 }
 
 // Group proofs inspect candidates before spending the layout budget.
-export function recordFields(compiler, node, allowMixed, shared = false) {
+export function recordFields(compiler, node, allowMixed, shared = false, rootsOnly = shared && !!compiler.machine) {
 	if (!node.properties.length || node.properties.length > 64) return;
 	const fields = [], keys = new Set();
 	let bytes = 0;
@@ -69,11 +69,10 @@ export function recordFields(compiler, node, allowMixed, shared = false) {
 			fields.push([key, 13]);
 		} else fields.push([key, kind]);
 	}
-	// All eligible mixed payloads keep numeric words and traced roots
-	// in one allocation. Reference-only literals retain ordinary shapes.
-	// When a private helper or a module callback shares the owner, a
-	// single proven scalar is enough to justify the mixed payload.
-	if (fitsRecordBody(fields, shared ? 1 : 2)) return fields;
+	// A proven owner can use checked root ordinals even without a
+	// numeric prefix. Avoid spending layout budget on arbitrary bags of
+	// references with no verified field operations.
+	if (fitsRecordBody(fields, rootsOnly ? 0 : shared ? 1 : 2)) return fields;
 }
 
 export function reserveLayout(compiler, fields, bytes = fields.reduce((n, [key]) => n + Buffer.byteLength(key, 'utf8'), 0), classId = 0) {

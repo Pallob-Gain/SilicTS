@@ -104,9 +104,8 @@ impl Layout {
         if byte_len > 512 {
             return Err("packed record storage exceeds 512 bytes".into());
         }
-        if bytes == 0 {
-            return Err("mixed record requires a scalar field".into());
-        }
+        // Root-only layouts have no numeric prefix. They always use the
+        // traced owner and cannot be reserved as sealed scalar storage.
         #[cfg(all(target_os = "espidf", not(feature = "wide-records")))]
         if Field::wide(bytes, roots) {
             return Err("wide record support is not linked".into());
@@ -431,42 +430,30 @@ impl Packed {
     }
 }
 
-// The two regions are disjoint Rust fields, so numeric stores cannot
-// overwrite managed data. Put the root first so the inline variant can
-// share its Value discriminant niche with the out-of-line variants.
-#[derive(Debug)]
-#[repr(C)]
-struct Body<const N: usize, const R: usize> {
-    roots: [Value; R],
-    words: [u64; N],
-}
+// One compact representation for every non-inline body. The native words
+// occupy the aligned prefix (possibly empty), followed by the exact number
+// of traced slots. Field access never dispatches on a payload size class.
 #[derive(Debug)]
 enum Payload {
     // Spend the omitted private-slot Vec on a traced field and one word.
-    // The Rc owner pins both regions after publication. Test builds also
-    // exercise this representation on the host.
+    // Its Value discriminant provides the niche for the allocated variant.
     #[cfg(any(test, all(target_os = "espidf", feature = "rooted-fields",
         feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint")))))]
-    Inline(Body<1, 1>),
-    Small(Box<Body<2, 1>>),
-    Regular(Box<Body<4, 2>>),
+    Inline { roots: [Value; 1], words: [u64; 1] },
     // The lengths fit beside the discriminant, including on 32-bit targets.
-    // Only wide() builds this variant. It owns one aligned allocation.
-    #[cfg(any(not(target_os = "espidf"), feature = "wide-records"))]
-    Wide {
+    Allocated {
         base: std::ptr::NonNull<std::mem::MaybeUninit<u64>>,
         words: u8,
         roots: u8,
     },
 }
 
-#[cfg(any(not(target_os = "espidf"), feature = "wide-records"))]
 impl Payload {
     fn units(words: u8, roots: u8) -> usize {
         usize::from(words) + (usize::from(roots) * std::mem::size_of::<Value>()).div_ceil(8)
     }
 
-    fn wide(layout: &Layout) -> Self {
+    fn allocate(layout: &Layout) -> Self {
         const _: () = assert!(std::mem::align_of::<Value>() <= std::mem::align_of::<u64>());
         // Layout::new and FixedLayout::new bound both counts by 64.
         let words = (layout.byte_len() / 8) as u8;
@@ -485,23 +472,26 @@ impl Payload {
                 first.add(i).write(Value::Undefined);
             }
         }
-        Self::Wide { base, words, roots }
+        Self::Allocated { base, words, roots }
     }
 }
 
-#[cfg(any(not(target_os = "espidf"), feature = "wide-records"))]
 impl Drop for Payload {
     fn drop(&mut self) {
-        if let Self::Wide { base, words, roots } = self {
-            // SAFETY: This is the sole owner of the allocation leaked by
-            // wide(). Drop the initialized Values once, then recover the
-            // original allocation with its exact length and alignment.
-            unsafe {
-                let first = base.as_ptr().add(usize::from(*words)).cast::<Value>();
-                std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(first, usize::from(*roots)));
-                let storage = std::ptr::slice_from_raw_parts_mut(base.as_ptr(), Self::units(*words, *roots));
-                drop(Box::from_raw(storage));
-            }
+        let (base, words, roots) = match self {
+            #[cfg(any(test, all(target_os = "espidf", feature = "rooted-fields",
+                feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint")))))]
+            Self::Inline { .. } => return,
+            Self::Allocated { base, words, roots } => (base, words, roots),
+        };
+        // SAFETY: This is the sole owner of the allocation leaked by
+        // allocate(). Drop the initialized Values once, then recover the
+        // original allocation with its exact length and alignment.
+        unsafe {
+            let first = base.as_ptr().add(usize::from(*words)).cast::<Value>();
+            std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(first, usize::from(*roots)));
+            let storage = std::ptr::slice_from_raw_parts_mut(base.as_ptr(), Self::units(*words, *roots));
+            drop(Box::from_raw(storage));
         }
     }
 }
@@ -512,12 +502,9 @@ impl Payload {
         match self {
             #[cfg(any(test, all(target_os = "espidf", feature = "rooted-fields",
                 feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint")))))]
-            Self::Inline(data) => (&data.words, &data.roots),
-            Self::Small(data) => (&data.words, &data.roots),
-            Self::Regular(data) => (&data.words, &data.roots),
-            #[cfg(any(not(target_os = "espidf"), feature = "wide-records"))]
-            Self::Wide { base, words, roots } => {
-                // SAFETY: wide() initialized both disjoint regions. Their
+            Self::Inline { roots, words } => (words, roots),
+            Self::Allocated { base, words, roots } => {
+                // SAFETY: allocate() initialized both disjoint regions. Their
                 // slices borrow only the lifetime of this shared owner.
                 unsafe {
                     let start = base.as_ptr().cast::<u64>();
@@ -533,11 +520,8 @@ impl Payload {
         match self {
             #[cfg(any(test, all(target_os = "espidf", feature = "rooted-fields",
                 feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint")))))]
-            Self::Inline(data) => (&mut data.words, &mut data.roots),
-            Self::Small(data) => (&mut data.words, &mut data.roots),
-            Self::Regular(data) => (&mut data.words, &mut data.roots),
-            #[cfg(any(not(target_os = "espidf"), feature = "wide-records"))]
-            Self::Wide { base, words, roots } => {
+            Self::Inline { roots, words } => (words, roots),
+            Self::Allocated { base, words, roots } => {
                 // SAFETY: Same disjoint regions as parts(), with exclusive
                 // access to the owner for both returned lifetimes.
                 unsafe {
@@ -567,19 +551,10 @@ impl Mixed {
         assert!(layout.mixed());
         #[cfg(any(test, all(target_os = "espidf", feature = "rooted-fields",
             feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint")))))]
-        if layout.roots == 1 && layout.byte_len() == 8 {
-            return Self { layout, data: Payload::Inline(Body { words: [0], roots: [Value::Undefined] }) };
+        if layout.roots == 1 && layout.byte_len() <= 8 {
+            return Self { layout, data: Payload::Inline { words: [0], roots: [Value::Undefined] } };
         }
-        let data = if layout.roots == 1 && layout.byte_len() <= 16 {
-            Payload::Small(Box::new(Body { words: [0; 2], roots: [Value::Undefined] }))
-        } else {
-            #[cfg(any(not(target_os = "espidf"), feature = "wide-records"))]
-            if layout.wide() {
-                return Self { data: Payload::wide(&layout), layout };
-            }
-            Payload::Regular(Box::new(Body { words: [0; 4], roots: [Value::Undefined, Value::Undefined] }))
-        };
-        Self { layout, data }
+        Self { data: Payload::allocate(&layout), layout }
     }
     // Initialize from the already evaluated STRUCT_NEW window in one pass.
     // Only unbranded records may fall back to ordinary properties.
@@ -613,10 +588,26 @@ impl Mixed {
     pub fn storage_bytes(&self) -> usize {
         usize::from(self.layout.body_charge) + self.data.parts().1.iter().map(Value::string_bytes).sum::<usize>()
     }
-    // Logical roots only. Small payloads can reserve an unused second slot.
-    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
+    #[cfg(any(feature = "rooted-fields", not(all(target_os = "espidf", feature = "fixed-no-cycle-collector"))))]
+    #[inline]
     pub(super) fn traced_roots(&self) -> &[Value] {
-        &self.data.parts().1[..usize::from(self.layout.roots)]
+        self.data.parts().1
+    }
+    // FIELD_GET/SET carry a checked kind and may carry a one-based
+    // position. Recheck the key even on a cache hit. A stale hint must
+    // resolve against this layout, never a sibling's numeric offsets.
+    #[cfg(any(not(target_os = "espidf"), feature = "rooted-fields"))]
+    #[inline]
+    pub(super) fn root_index(&self, key: &str, position: usize) -> Option<usize> {
+        let fields = self.layout.fields();
+        let field = fields.get(position.wrapping_sub(1)).filter(|f| &*f.key == key)
+            .or_else(|| fields.iter().find(|f| &*f.key == key))?;
+        (field.kind == 13).then_some(usize::from(field.offset))
+    }
+    #[cfg(any(not(target_os = "espidf"), feature = "rooted-fields"))]
+    #[inline]
+    pub(super) fn root_mut(&mut self, index: usize) -> Option<&mut Value> {
+        self.data.parts_mut().1.get_mut(index)
     }
     pub fn get(&self, index: usize) -> crate::object_shapes::PropertyValue<'_> {
         use crate::object_shapes::PropertyValue;
@@ -789,7 +780,33 @@ mod tests {
             assert_eq!(*mixed.get(1), Value::String("one".into()));
             assert_eq!(*mixed.get(3), Value::String("two".into()));
         }
-        assert!(Layout::new(vec![("a".into(), 13)]).is_err());
+    }
+    #[test]
+    fn mixed_reference_only_local_and_linked_roots_have_no_scalar_addresses() {
+        use crate::aot::FixedLayout;
+        use std::{cell::RefCell, rc::Rc};
+        static FIELDS: &[Field] = &[Field::new("a", 13, 0), Field::new("b", 13, 1)];
+        static FIXED: FixedLayout = FixedLayout::new(FIELDS);
+        let local = LayoutRef::new(Layout::new(vec![("a".into(), 13), ("b".into(), 13)]).unwrap());
+        for layout in [local, LayoutRef::Fixed(&FIXED.layout)] {
+            assert!(layout.mixed());
+            assert_eq!(layout.byte_len(), 0);
+            let owner = Rc::new(RefCell::new(crate::values::Object::default()));
+            let mut body = Mixed::new(layout);
+            assert!(body.initialize(&[Some(Value::Null), Some(Value::Object(owner.clone()))]).unwrap().is_some());
+            assert_eq!(Rc::strong_count(&owner), 2);
+            assert_eq!(body.root_index("b", 2), Some(1));
+            assert_eq!(body.root_index("a", 2), Some(0)); // stale hint
+            assert_eq!(body.root_index("missing", 2), None);
+            assert!(body.scalar_slot(0, 1).is_none() && body.scalar_slot(0, 13).is_none());
+            assert_eq!(body.traced_roots().len(), 2);
+            *body.root_mut(0).unwrap() = Value::Object(owner.clone());
+            assert_eq!(Rc::strong_count(&owner), 3);
+            assert!(body.set(1, &Value::Undefined));
+            assert_eq!(Rc::strong_count(&owner), 2);
+            drop(body);
+            assert_eq!(Rc::strong_count(&owner), 1);
+        }
     }
     #[test]
     fn wide_mixed_record_matches_checked_and_linked_storage() {
@@ -810,7 +827,7 @@ mod tests {
             assert!(layout.wide());
             assert_eq!(layout.byte_len(), 40);
             let mut mixed = Mixed::new(layout);
-            assert!(matches!(&mixed.data, Payload::Wide { .. }));
+            assert!(matches!(&mixed.data, Payload::Allocated { .. }));
             let empty = mixed.storage_bytes();
             for (index, value) in [(0, "one"), (3, "two"), (7, "three")] {
                 assert_eq!(*mixed.get(index), Value::Undefined);
@@ -840,7 +857,7 @@ mod tests {
     }
     #[test]
     fn wide_mixed_record_preserves_small_allocations_and_allows_boundaries() {
-        for (scalars, roots) in [(1, 1), (2, 1), (4, 2), (5, 1), (1, 3), (30, 1), (1, 30), (63, 1), (1, 63)] {
+        for (scalars, roots) in [(1, 1), (2, 1), (1, 2), (3, 1), (4, 2), (5, 1), (1, 3), (30, 1), (1, 30), (63, 1), (1, 63)] {
             let fields = (0..scalars + roots)
                 .map(|i| (i.to_string(), if i < scalars { 11 } else { 13 }))
                 .collect();
@@ -848,10 +865,11 @@ mod tests {
             assert_eq!(layout.wide(), scalars > 4 || roots > 2);
             let mut mixed = Mixed::new(layout);
             match &mixed.data {
-                Payload::Inline(_) => assert_eq!((scalars, roots), (1, 1)),
-                Payload::Small(_) => assert_eq!((scalars, roots), (2, 1)),
-                Payload::Regular(_) => assert_eq!((scalars, roots), (4, 2)),
-                Payload::Wide { .. } => assert!(scalars > 4 || roots > 2),
+                Payload::Inline { .. } => assert_eq!((scalars, roots), (1, 1)),
+                Payload::Allocated { words, roots: count, .. } => {
+                    assert_eq!(usize::from(*words), scalars);
+                    assert_eq!(usize::from(*count), roots);
+                }
             }
             for i in 0..scalars {
                 assert!(mixed.set(i, &Value::Number(i as f64)));

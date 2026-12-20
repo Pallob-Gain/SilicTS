@@ -374,7 +374,7 @@ impl FixedLayout {
             roots = count;
             i += 1;
         }
-        assert!(bytes > 0 && bytes <= 512);
+        assert!(bytes <= 512);
         #[cfg(all(target_os = "espidf", not(feature = "wide-records")))]
         assert!(!FixedField::wide(bytes, roots));
         Self {
@@ -412,7 +412,7 @@ pub use super::typed::decode::{Action as FixedJsonAction, linked_json::{FixedJso
 pub enum FixedJsonSchema {}
 
 pub use super::fixed_constants::FixedConstants;
-pub use super::fixed_metadata::FixedMetadata;
+pub use super::fixed_metadata::{FixedMetadata, FixedWidgetLinks};
 pub use super::text::{FixedImage, FixedString};
 
 /// Magic of a stripped fixed-execution image. It is not a `.uvm` magic, so no

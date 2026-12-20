@@ -23,6 +23,7 @@ pub(crate) struct Bindings {
     pub discarded_calls: Vec<usize>,
     pub stringify: Vec<usize>,
     pub metadata: Option<([usize; 2], usize, usize)>,
+    pub widget_links: Option<Arc<(Vec<(u16, u16, u8)>, Vec<(u16, u16)>)>>,
     /// None for raw, legacy and otherwise unverified program views.
     pub depth_bound: Option<usize>,
     exact: Arc<BTreeMap<usize, Entry>>,
@@ -40,7 +41,7 @@ impl Bindings {
         Self { machine_numbers: package.aot_machine_numbers(), primitive_lists,
             clock: package.aot_clock_import(), exact: Arc::new(exact), direct_only: false, depth_bound: None,
             discarded_calls: Vec::new(), stringify: Vec::new(),
-            metadata: package.aot_metadata() }
+            metadata: package.aot_metadata(), widget_links: package.aot_widget_links().map(Arc::new) }
     }
 
     pub fn discards(&self, pc: usize) -> bool {

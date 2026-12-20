@@ -5,7 +5,14 @@ import { constructorFieldKey, privateDataField } from './private-slots.mjs';
 
 const K = ts.SyntaxKind;
 const has = (node, kind) => node.modifiers?.some(modifier => modifier.kind === kind);
-const literal = node => ts.isNumericLiteral(node) || ts.isStringLiteralLike(node) ||
+// A nullable pointer still takes one traced slot. Numeric unions can
+// require a width conversion and are not interchangeable with this case.
+export function referenceField(type) {
+	const parts = type.isUnion() ? type.types : [type];
+	return parts.some(t => t.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object)) &&
+		parts.every(t => t.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object | ts.TypeFlags.Null | ts.TypeFlags.Undefined));
+}
+const literal = node => ts.isNumericLiteral(node) || ts.isStringLiteralLike(node) || node.kind === K.NullKeyword ||
 	node.kind === K.TrueKeyword || node.kind === K.FalseKeyword ||
 	ts.isPrefixUnaryExpression(node) && (node.operator === K.MinusToken || node.operator === K.PlusToken) &&
 	ts.isNumericLiteral(node.operand);
@@ -54,11 +61,15 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 			const type = checker.getTypeAtLocation(name);
 			// A copied string or object is an ordinary managed Value. Keep it
 			// outside the scalar words and retain the caller's exact identity.
-			const kind = kindOf(type, name) || (inferredInt(name) ? 6 : 0) || (type.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.Object) ? 13 : 0);
+			const kind = kindOf(type, name) || (inferredInt(name) ? 6 : 0) || (referenceField(type) ? 13 : 0);
 			if (!kind) return false;
 			const field = { key, kind };
-			if (literal(expression)) {
-				if (ts.isStringLiteralLike(expression) ? kind !== 13 : scalar(expression) !== kind) return false;
+			if (!expression) {
+				// An uninitialized optional declaration is still an own
+				// enumerable field. Do not turn a missing key into a scalar.
+				if (kind !== 13) return false;
+			} else if (literal(expression)) {
+				if (ts.isStringLiteralLike(expression) || expression.kind === K.NullKeyword ? kind !== 13 : scalar(expression) !== kind) return false;
 				field.initializer = expression;
 			} else {
 				const parameter = ctor?.parameters[params.length];
@@ -77,7 +88,8 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 		let statement = 0;
 		if (ctor) {
 			if (!ctor.body || ctor.parameters.some(p => !ts.isIdentifier(p.name) || p.initializer ||
-				p.questionToken || p.dotDotDotToken || p.modifiers?.some(ts.isDecorator))) return;
+				p.questionToken && !referenceField(checker.getTypeAtLocation(p.name)) ||
+				p.dotDotDotToken || p.modifiers?.some(ts.isDecorator))) return;
 			if (base) {
 				const first = body[statement++];
 				if (!first || !ts.isExpressionStatement(first) || !ts.isCallExpression(first.expression) ||
@@ -100,7 +112,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 				continue;
 			}
 			if (!ts.isPropertyDeclaration(member) || has(member, K.StaticKeyword)) continue;
-			if (member.questionToken || has(member, K.AccessorKeyword) || has(member, K.DeclareKeyword) ||
+			if (has(member, K.AccessorKeyword) || has(member, K.DeclareKeyword) ||
 				has(member, K.AbstractKeyword) || !constructorFieldKey(checker, member.name)) return;
 			// A private numeric literal followed by an unconditional copy
 			// has no observer between the two writes. A nonliteral initializer
@@ -117,6 +129,10 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 				if (!literal(member.initializer) || !add(member.name, member.initializer)) return;
 				continue;
 			}
+			if (member.questionToken && !expr) {
+				if (!add(member.name)) return;
+				continue;
+			}
 			const stmt = body[statement++];
 			if (!stmt || !ts.isExpressionStatement(stmt) || !ts.isBinaryExpression(stmt.expression)) return;
 			const { left, right, operatorToken } = stmt.expression;
@@ -127,28 +143,31 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 		}
 		if (statement !== body.length || ctor && ctor.parameters.length !== params.length ||
 			fields.length > 64) return;
-		const plan = { fields, params, privateFields: fields.some(field => typeof field.key !== 'string') };
+		const required = ctor ? ctor.parameters.filter(p => !p.questionToken).length : base?.required ?? 0;
+		const plan = { fields, params, required, privateFields: fields.some(field => typeof field.key !== 'string') };
 		cache.set(node, plan);
 		return plan;
 	}
 
-	return (node, projection = false) => {
+	return (node, projection = false, allowMissing = false) => {
 		const args = node.arguments ?? [];
 		if (args.length > 31 || args.some(ts.isSpreadElement)) return;
 		const plan = describe(node.expression);
-		if (!plan || plan.params.length !== args.length || plan.privateFields && !projection) return;
+		if (!plan || plan.params.length < args.length || plan.required > args.length ||
+			plan.privateFields && !projection) return;
 		// A stateless class has no layout to encode but can be a proven
 		// receiver when all its methods reduce to scalar operations.
 		if (!plan.fields.length) return projection ? { fields: [], inputs: [] } : undefined;
 		const fields = [], inputs = [];
 		for (const { key, kind, arg, initializer } of plan.fields) {
-			const value = initializer ?? args[arg];
+			const value = initializer ?? (arg === undefined ? undefined : args[arg]);
+			if (!value && (!allowMissing || kind !== 13)) return;
 			// Fixed-width assignments convert at their boundary. Never skip
 			// a conversion or its failure on the basis of an annotation.
 			if (kind < 11 && scalar(value) !== kind) return;
 			fields.push([key, kind]);
 			inputs.push(value);
 		}
-		if (fitsRecordBody(fields)) return { fields, inputs, privateFields: plan.privateFields };
+		if (fitsRecordBody(fields, compiler.machine ? 0 : 1)) return { fields, inputs, privateFields: plan.privateFields };
 	};
 }
