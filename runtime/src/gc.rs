@@ -48,6 +48,61 @@ impl super::Package {
         self.collector_proof_kind().is_some()
     }
 
+    // Derive independent leaf classes for otherwise cyclic programs.
+    // Every cell starts in CELL_NEW and every later assignment is CELL_SET.
+    // Tables start empty. Map.set owns BOTH arguments, Set.add owns the key.
+    // Thread snapshots can restore arbitrary edges outside this instruction stream.
+    pub(super) fn collector_leaves(&self) -> Option<(bool, bool)> {
+        if !matches!(self.identity, super::aot::Identity::Checked(_, true))
+            || self.startup.is_none() || self.functions.is_empty() { return None; }
+        #[cfg(feature = "threading")]
+        if self.native_imports.iter().any(|i| matches!(i, super::native::Import::Thread(_))) {
+            return None;
+        }
+        let (mut cells, mut tables) = (true, true);
+        for f in &self.functions {
+            if f.fixed.is_some() || f.code.is_empty() || f.code.len() != f.instruction_count {
+                return None;
+            }
+            let reps = f.register_reps.as_deref().filter(|r| r.len() == f.registers)?;
+            // Call windows can box scalar values in Dyn temporaries. Track
+            // only local copies with a checked source and forget every
+            // temporary at alternate entries (including catch and backedges).
+            if !f.code.iter().any(|op| matches!(op.opcode, 37 | 39)
+                || op.opcode == 55 && matches!(op.b, 162 | 168)) { continue; }
+            let mut boxed = vec![false; f.registers];
+            let mut entries = vec![false; f.code.len()];
+            for op in &f.code {
+                if matches!(op.opcode, 14 | 15) { *entries.get_mut(op.c)? = true; }
+            }
+            for handler in &f.handlers { *entries.get_mut(handler.catch_pc)? = true; }
+            for (pc, op) in f.code.iter().enumerate() {
+                if entries[pc] { boxed.fill(false); }
+                let leaf = |slot: usize| reps.get(slot).is_some_and(|r| !r.managed() || boxed[slot]);
+                match op.opcode {
+                    37 if op.b == 65535 => {}
+                    37 | 39 => cells &= leaf(op.b),
+                    55 if matches!(op.b, 162 | 168) => {
+                        tables &= super::arguments(op.c, f.registers).is_some_and(|window|
+                            window.len() == (if op.b == 162 { 3 } else { 2 })
+                                && window.skip(1).all(leaf));
+                    }
+                    _ => {}
+                }
+                if let Some(dst) = super::writes(op) {
+                    let scalar = match op.opcode {
+                        0 => matches!(self.constants().get(op.b), Some(Value::Number(_) | Value::Bool(_)
+                            | Value::Primitive(..) | Value::String(_) | Value::Null | Value::Undefined)),
+                        3 | 69 => leaf(op.b),
+                        _ => false,
+                    };
+                    *boxed.get_mut(dst)? = scalar;
+                }
+            }
+        }
+        (cells || tables).then_some((cells, tables))
+    }
+
     pub(super) fn collector_proof_kind(&self) -> Option<&'static str> {
         use super::native::Import;
         let leaf = |v: &Value| matches!(v, Value::Null | Value::Undefined | Value::Bool(_)
@@ -411,6 +466,13 @@ enum Node {
 }
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 impl Node {
+    // Only fixed builds have a closed set of writers. Keep the ordinary
+    // registries for lifetime limits, disposal and outstanding borrow checks.
+    const LEAF_CELLS: bool = cfg!(all(target_os = "espidf", feature = "fixed-leaf-cells",
+        not(feature = "threading")));
+    const LEAF_TABLES: bool = cfg!(all(target_os = "espidf", feature = "fixed-leaf-tables",
+        not(feature = "threading")));
+
     // The collector runs under the owner at a safe point. Never infer
     // leaf status from a property name or annotation. Only values whose
     // physical representation cannot retain a graph node qualify here.
@@ -423,6 +485,8 @@ impl Node {
             Value::Heap(_) => true,
             #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
             Value::List(_) | Value::PrimitiveList(_) => true,
+            Value::Cell(_) => Self::LEAF_CELLS,
+            Value::Map(_) | Value::Set(_) => Self::LEAF_TABLES,
             Value::Error(value) => value.errors.is_none(),
             _ => false,
         }
@@ -468,9 +532,9 @@ impl Node {
             Value::Generator(value) => Self::Generator(value.clone()),
             Value::Object(value) => Self::Object(value.clone()),
             Value::Array(value) => Self::Array(value.clone()),
-            Value::Map(value) | Value::Set(value) => Self::Table(value.clone()),
+            Value::Map(value) | Value::Set(value) if !Self::LEAF_TABLES => Self::Table(value.clone()),
             Value::Iterator(value) => Self::Iterator(value.clone()),
-            Value::Cell(value) => Self::Cell(value.clone()),
+            Value::Cell(value) if !Self::LEAF_CELLS => Self::Cell(value.clone()),
             Value::Callable(value) if Self::callable_candidate(value) => Self::Callable(value.clone()),
             Value::Promise(value) => Self::Promise(value.clone()),
             Value::Error(value) if value.errors.is_some() => Self::Error(value.clone()),
@@ -792,7 +856,11 @@ impl Graph {
             .iter()
             .filter_map(std::rc::Weak::upgrade)
         {
-            self.seed_weak(Node::Table(node))?;
+            if Node::LEAF_TABLES {
+                if node.try_borrow_mut().is_err() { return Err("managed value is borrowed"); }
+            } else {
+                self.seed_weak(Node::Table(node))?;
+            }
         }
         for node in native
             .values
@@ -808,7 +876,11 @@ impl Graph {
             .iter()
             .filter_map(std::rc::Weak::upgrade)
         {
-            self.seed_weak(Node::Cell(node))?;
+            if Node::LEAF_CELLS {
+                if node.try_borrow_mut().is_err() { return Err("managed value is borrowed"); }
+            } else {
+                self.seed_weak(Node::Cell(node))?;
+            }
         }
         for node in native
             .asynchronous

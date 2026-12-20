@@ -268,9 +268,24 @@ export function firmwareCycleCollector(lowering, description, nativeLibraries) {
 	return 'omitted-acyclic-v1';
 }
 
+// Scalar-only classes remain safe even when unrelated objects can cycle.
+// Unknown packages, shared thread snapshots and external code keep tracing.
+export function firmwareCollectorLeaves(lowering, description, libraries) {
+    const proof = description?.collectorLeaves;
+    if (lowering?.aotAbiVersion !== TYPED_AOT_ABI_VERSION || lowering.legacyLowering !== false ||
+        !Array.isArray(libraries) || libraries.length || !Array.isArray(description?.nativeImports) ||
+        description.nativeImports.some(i => typeof i?.name !== 'string' || i.name.startsWith('silicts.thread.')) ||
+        proof?.version !== 1 || typeof proof.cells !== 'boolean' || typeof proof.tables !== 'boolean' ||
+        firmwareCycleCollector(lowering, description, libraries) !== 'retained') return [];
+    return ['cells', 'tables'].filter(group => proof[group]);
+}
+
 // Use the freshly verified package, never the manifest as evidence of safety.
 export function validateFirmwareCycleCollector(manifest, description, symbols) {
 	const expected = firmwareCycleCollector(manifest.mode === 'aot' ? manifest : undefined, description, manifest.nativeLibraries);
+	const leaves = firmwareCollectorLeaves(manifest.mode === 'aot' ? manifest : undefined, description, manifest.nativeLibraries);
+	if (JSON.stringify(manifest.collectorLeaves ?? []) !== JSON.stringify(leaves))
+		throw new Error('Firmware cycle collector leaf types disagree with the verified package');
 	if (manifest.cycleCollector !== expected) throw new Error('Firmware cycle collector policy disagrees with the verified package');
 	if (expected === 'omitted-acyclic-v1' && (typeof symbols !== 'string' ||
 		/^\s*[0-9a-fA-F]+\s+[TtWw]\s+.*\buvm_runtime::(?:gc::(?:Graph|Node|Record)\b|(?:NativeState|Runtime)>?::collect_cycles(?:_if_needed|_when_due)?\b)/m.test(symbols)))

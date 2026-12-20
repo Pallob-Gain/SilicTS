@@ -88,6 +88,23 @@ never assigns the back-reference. Clear the back-reference during cleanup
 or keep a stable ID. This diagnostic covers common application declarations.
 Its absence never authorizes collector removal.
 
+### Mixed programs
+
+A retained collector can skip individual storage classes. The verified
+compiler checks all captured-variable initializers and assignments for
+`cells`. For `tables` it checks both Map keys and values and all Set
+entries. A scalar copied into a boxed argument slot stays provable only
+until an overwrite or alternate control-flow entry. A single unknown
+write keeps the corresponding class traceable across the whole program.
+
+The fixed builder records proven classes in `collectorLeaves`. Both the
+initial scan and incoming edges exclude those classes, including captures
+in immutable closures. Weak registration, outstanding borrow checks,
+quota accounting, reset and reference-count destruction still apply.
+Thread snapshots, native libraries and unverified descriptions keep the
+normal path. The firmware verifier derives this selection again from the
+checked package.
+
 ## What stays alive
 
 Collection counts the owning references inside each managed graph, then treats

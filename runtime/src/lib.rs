@@ -1108,6 +1108,10 @@ impl Package {
             let _ = write!(output, ",\"collectorProof\":{{\"kind\":\"{proof}\",\"nativeImportCount\":{}}}",
                 self.native_imports.len());
         }
+        #[cfg(not(target_os = "espidf"))]
+        if let Some((cells, tables)) = self.collector_leaves() {
+            let _ = write!(output, ",\"collectorLeaves\":{{\"version\":1,\"cells\":{cells},\"tables\":{tables}}}");
+        }
         // Include every retained widget, including initially hidden tabs. Build
         // tooling must select native controls without executing startup or bindings.
         output.push_str(",\"widgets\":[");

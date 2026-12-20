@@ -6,7 +6,7 @@ import {join,resolve} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {compileSource} from '../compiler/index.mjs';
 import {root} from './thread-fixtures.mjs';
-import {firmwareComponents,firmwareFeatures,firmwareCycleCollector} from '../tools/firmware-features.mjs';
+import {firmwareComponents,firmwareFeatures,firmwareCycleCollector,firmwareCollectorLeaves,validateFirmwareCycleCollector} from '../tools/firmware-features.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 const debug = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target', 'debug');
 const emitter=join(debug,process.platform==='win32'?'uvm-aot.exe':'uvm-aot');
@@ -51,6 +51,37 @@ test('synchronous captured inputs can omit graph collection but self-capturing c
 	assert.equal(firmwareCycleCollector(lowering, safe, []), 'omitted-acyclic-v1');
 	assert.equal(cycle.collectorProof, undefined);
 	assert.equal(firmwareCycleCollector(lowering, cycle, []), 'retained');
+});
+
+test('mixed programs filter only verified scalar cells and scalar collection entries', () => {
+	const lowering = {aotAbiVersion: 10, legacyLowering: false};
+	const describe = source => inspect(source, { target: 'ES3C28P' });
+	const cycle = describe(`
+		let again: () => int = () => 0;
+		again = () => again();
+		const counts = new Map<string,int>();
+		counts.set('a', 2);
+		console.log(typeof again, counts.size);
+	`);
+	const keys = describe(`
+		function run() {
+			let count: int = 0;
+			const inc = () => ++count;
+			const callbacks = new Set<() => int>();
+			callbacks.add(inc);
+			console.log(callbacks.size, inc());
+		}
+		run();
+	`);
+	assert.deepEqual(firmwareCollectorLeaves(lowering, cycle, []), ['tables']);
+	assert.deepEqual(firmwareCollectorLeaves(lowering, keys, []), ['cells']);
+	const manifest = {...lowering, mode:'aot', nativeLibraries:[], cycleCollector:'retained', collectorLeaves:['tables']};
+	validateFirmwareCycleCollector(manifest, cycle, '');
+	assert.throws(() => validateFirmwareCycleCollector(manifest, keys, ''), /leaf types/);
+	assert.deepEqual(firmwareCollectorLeaves(lowering, cycle, [{}]), []);
+	assert.deepEqual(firmwareCollectorLeaves(lowering, {...cycle,nativeImports:[{name:'silicts.thread.spawn'}]}, []), []);
+	assert.deepEqual(firmwareCollectorLeaves(undefined, cycle, []), []);
+	assert.deepEqual(firmwareCollectorLeaves(lowering, {...cycle,collectorLeaves:{version:1,cells:true}}, []), []);
 });
 
 test('UVM40 collector proof distinguishes plain telemetry from cyclic collection entries', () => {

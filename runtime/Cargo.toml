@@ -141,6 +141,8 @@ fixed-no-collection-checks = ["fixed-aot"]
 fixed-no-collection-cursors = ["fixed-aot"]
 # Only selected from host-verified scalar-v1 fixed packages on ESP-IDF.
 fixed-no-cycle-collector = ["fixed-aot"]
+fixed-leaf-cells = ["fixed-aot"]
+fixed-leaf-tables = ["fixed-aot"]
 fixed-no-entry-scratch = ["fixed-aot"]
 fixed-no-timer-jobs = ["fixed-aot"]
 fixed-no-reactions = ["fixed-aot"]

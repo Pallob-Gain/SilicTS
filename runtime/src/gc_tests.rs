@@ -1338,6 +1338,46 @@ fn gc_reclaims_exactly_the_unreachable_part_of_random_cyclic_graphs() {
 
 #[cfg(not(target_os = "espidf"))]
 #[test]
+fn collector_leaves_check_every_key_value_cell_and_alternate_entry() {
+    use crate::{aot::Identity, tests::{function, instruction as op}, typed::Rep};
+    let mut p = crate::tests_v3::serial_package();
+    let replace = |p: &mut crate::Package, code| {
+        p.functions = vec![function(code, 5)];
+        p.functions[0].register_reps = Some(Box::new([
+            Rep::Dyn, Rep::Dyn, Rep::Dyn, Rep::Primitive(6), Rep::String,
+        ]));
+    };
+    p.startup = Some(0);
+    let map = || op(55, 0, 162, 3 << 16);
+    let key = || op(69, 1, 3, 0);
+    let value = || op(69, 2, 4, 0);
+    let finish = || op(16, 0, 0, 0);
+    replace(&mut p, vec![key(), value(), map(), finish()]);
+    assert_eq!(p.collector_leaves(), None);
+    p.identity = Identity::Checked(crate::aot::fingerprint, true);
+    assert_eq!(p.collector_leaves(), Some((true, true)));
+    for code in [
+        vec![key(), map(), finish()],
+        vec![value(), map(), finish()],
+        vec![key(), value(), op(3, 1, 0, 0), map(), finish()],
+        vec![op(15, 3, 0, 3), key(), value(), map(), finish()],
+        vec![op(55, 0, 168, 2 << 16), finish()],
+    ] {
+        replace(&mut p, code);
+        assert_eq!(p.collector_leaves(), Some((true, false)));
+    }
+    for write in [op(37, 0, 1, 0), op(39, 0, 1, 0)] {
+        replace(&mut p, vec![write, finish()]);
+        assert_eq!(p.collector_leaves(), Some((false, true)));
+    }
+    replace(&mut p, vec![op(37, 0, 65535, 0), key(), op(39, 0, 1, 0), finish()]);
+    assert_eq!(p.collector_leaves(), Some((true, true)));
+    p.functions[0].register_reps = None;
+    assert_eq!(p.collector_leaves(), None);
+}
+
+#[cfg(not(target_os = "espidf"))]
+#[test]
 fn gc_scalar_proof_requires_checked_code_and_resolved_scalar_imports() {
     use crate::aot::Identity;
     use crate::native::{Binding, Call, Import, Invoke, Type};
