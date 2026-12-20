@@ -294,6 +294,22 @@ test('suspended children charge only the larger live await path, independent of 
 	assert.equal(discard.maximumPathBytes, 32);
 });
 
+test('outlined await continuations charge the largest live branch and the resumed owner check once', () => {
+	const entry = [['uvm_aot_await', 48], ['_ZN11uvm_runtime3aot13await_general17hdeadbeefE', 96]];
+	const frames = [...entry, machine('perform', 64), machine('advance_await', 32), machine('check_resumed_owner', 80)];
+	const cost = extra => runtimePlan(['await'], [...frames, ...extra]).callPaths.await;
+	const base = 48 + 96 + 64 + 32 + 80;
+	const discard = [machine('resume_discard_await', 128)];
+	assert.equal(cost(discard), base + 128);
+	const repeated = [...discard, machine('continue_await', 64), machine('continue_repeated_discard', 144)];
+	assert.equal(cost(repeated), base + 128 + 144 + 64);
+	const masked = [...repeated, machine('resume_shared_or_masked_discard', 80), machine('finish_ready_await', 128)];
+	assert.equal(cost(masked), base + 128 + 80 + 128 + 64);
+	assert.equal(cost([...masked, machine('await_with_payload', 240), machine('resume_ready_await', 96)]),
+		base + 240 + 96 + 128 + 64);
+	assert.equal(cost([machine('await_repeat_fast', 320), machine('refresh_repeat_window', 80)]), 48 + 96 + 320 + 80);
+});
+
 test('value work uses a single temporary chain even alongside recursive callbacks', () => {
 	const frames = [
 		['uvm_aot_invoke', 128], ['uvm_aot_value_op', 416],

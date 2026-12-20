@@ -2607,7 +2607,7 @@ pub unsafe extern "C" fn uvm_aot_await(ctx: *mut Context, a: u32, b: u32, c: u32
 fn await_general(m: &mut Machine<'_>, a: u32, b: u32, c: u32) -> i32 {
     // Keep decoding out of the single-site loop. Paired words are
     // outside the contiguous range accepted by the ordinary probe.
-    if c >> 16 == (AWAIT_READY_PAIR >> 16) as u32 {
+    let mode = if c >> 16 == (AWAIT_READY_PAIR >> 16) as u32 {
         let probe = if m.resume_pc() == usize::from(c as u16) {
             AWAIT_READY_SCALAR_FRAME
         } else {
@@ -2615,9 +2615,11 @@ fn await_general(m: &mut Machine<'_>, a: u32, b: u32, c: u32) -> i32 {
         };
         if m.await_repeat_fast(a as usize, b as usize, probe) { return OK; }
         // On a missed proof preserve the complete original cleanup.
-        return m.perform::<42>(a as usize, b as usize, AWAIT_READY_DISCARD);
-    }
-    m.perform::<42>(a as usize, b as usize, c as usize)
+        AWAIT_READY_DISCARD
+    } else {
+        c as usize
+    };
+    m.perform::<42>(a as usize, b as usize, mode)
 }
 
 operation!(uvm_aot_promise_new, 43);

@@ -156,12 +156,12 @@ pub(super) fn refine(f: &Function, a: &mut Analysis, eligible: &[bool]) {
     a.dirty_at = result;
 }
 
-/// After a declined probe the complete live set, including any unpublished
-/// operand, can go straight to the current frame if every old physical value
-/// is storage-free. A private native kind alone cannot prove that. Use the
+/// At an existing async spill boundary, write the complete dirty set
+/// directly to the frame only when every old physical value is storage-free.
+/// A private native kind alone cannot prove that. Use the
 /// verifier's whole-register fact, which includes earlier definitions,
 /// implicit writes and alternate entries. Exclude argument windows.
-pub(super) fn await_frame(
+pub(super) fn write_frame(
     out: &mut String,
     f: &Function,
     kinds: &[Kind],
@@ -178,8 +178,8 @@ pub(super) fn await_frame(
     }) {
         return false;
     }
-    // No call or collection point until the ordinary await. Fetch the
-    // published arena and its logical base once, after scheduler admission.
+    // No calls or collection points during these writes. Fetch the
+    // current arena and its logical base once at this boundary.
     // A clean local can be uninitialized on a join. Only load dirty ones.
     out.push_str("  ; silicts-internal\n");
     let frame = super::strings::slot(out, &format!("spill_{pc}"), 0, layout.pointer_bytes == 4);
@@ -228,6 +228,42 @@ mod tests {
     use super::*;
     use super::super::tests::guard_program;
     use uvm_runtime::kernel::layout::abi10;
+
+    #[test]
+    fn redundant_async_move_keeps_the_initial_clock_spill_without_a_setter() {
+        let op = |opcode, a, b| Operation::Value { opcode, a, b, c: 0 };
+        let mut p = guard_program(vec![
+            op(0, 0, 1), op(3, 1, 0), op(49, 2, 0), op(3, 3, 2),
+            // Reading the private iterator aliases its original undefined marker.
+            op(3, 0, 1), Operation::Poll, op(0, 4, 5), op(42, 5, 4),
+            Operation::Branch { register: 4, when_false: 5 },
+            Operation::Return { register: 3 },
+        ], 6, 0);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut p.functions[0];
+        f.is_async = true;
+        f.bindings.machine_numbers = true;
+        f.verified_tags = vec![None, None, Some(13), Some(13), Some(2), None];
+        f.suspensions.push(uvm_runtime::aot::SuspendMask { pc: 7, first: 0, dead: 0b10_0111 });
+        let linked = |p: &crate::ir::Program| {
+            crate::emit_linked_llvm(p, "xtensa-esp-elf", true, true, false, abi10(4, 0)).unwrap().0
+        };
+        let ir = linked(&p);
+        let setup = ir.split_once("pc_4:\n").unwrap().1.split_once("pc_5:\n").unwrap().0;
+        assert!(setup.contains("store i32 4, ptr %position_pc"));
+        assert!(setup.contains("store i64 %spill_4_3_value, ptr %spill_4_3_payload"));
+        assert!(setup.contains("store i1 false, ptr %dirty_3"));
+        assert!(setup.contains("%counted_4 = add i32 %count_4, 1"));
+        assert!(!setup.contains("call "));
+        assert!(ir.contains("%await_slow_7 = call i32 @uvm_aot_await"));
+        // A real owner copy and a missing physical proof both retain the setter.
+        p.functions[0].blocks[4].operation = op(3, 5, 1);
+        let changed = linked(&p);
+        assert!(changed.contains("%flushed_status_4_3"));
+        p.functions[0].blocks[4].operation = op(3, 0, 1);
+        p.functions[0].verified_tags[3] = None;
+        assert!(linked(&p).contains("%flushed_status_4_3"));
+    }
 
     #[test]
     fn await_frame_needs_a_linked_fixed_body_and_a_complete_physical_proof() {
@@ -282,9 +318,9 @@ mod tests {
             Kind::Primitive(8), Kind::UInt32, Kind::Number,
         ];
         let mut ir = String::new();
-        assert!(!await_frame(&mut ir, f, &kinds, &[0, 1], 5, abi10(4, 0)));
+        assert!(!write_frame(&mut ir, f, &kinds, &[0, 1], 5, abi10(4, 0)));
         assert!(ir.is_empty());
-        assert!(await_frame(&mut ir, f, &kinds, &[1, 2, 3, 4, 5], 5, abi10(4, 0)));
+        assert!(write_frame(&mut ir, f, &kinds, &[1, 2, 3, 4, 5], 5, abi10(4, 0)));
         assert!(ir.contains("zext i8 %spill_5_1_value to i64"));
         assert!(ir.contains("bitcast float %spill_5_2_value to i32"));
         assert!(ir.contains("store i64 %spill_5_3_value, ptr %spill_5_3_payload, align 4"));
@@ -292,7 +328,7 @@ mod tests {
         assert!(ir.contains("store double %spill_5_5_value, ptr %spill_5_5_payload"));
         ir.clear();
         f.verified_tags[3] = Some(12);
-        assert!(!await_frame(&mut ir, f, &kinds, &[1, 2, 3], 5, abi10(4, 0)));
+        assert!(!write_frame(&mut ir, f, &kinds, &[1, 2, 3], 5, abi10(4, 0)));
         assert!(ir.is_empty());
     }
 

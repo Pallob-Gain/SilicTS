@@ -922,7 +922,12 @@ impl QueueClock {
     fn get(&self) -> u64 { (u64::from(self.high.get()) << 32) | u64::from(self.low.get()) }
 
     fn set(&self, value: u64) {
-        self.checkpoint.set(Checkpoint::Unknown);
+        self.publish(value, Checkpoint::Unknown);
+    }
+
+    fn publish(&self, value: u64, checkpoint: Checkpoint) {
+        debug_assert!(checkpoint == Checkpoint::Unknown || !matches!(value, 0 | u64::MAX));
+        self.checkpoint.set(checkpoint);
         self.high.set((value >> 32) as u32);
         self.low.set(value as u32);
     }
@@ -931,11 +936,14 @@ impl QueueClock {
     // registration may preserve the proof. Neither tick publishes work.
     // Leave carries and the saturation sentinel to the full-width path.
     #[inline(always)]
-    fn try_repeat_pair(&self) -> bool {
-        debug_assert_eq!(self.checkpoint.get(), Checkpoint::Stable);
+    fn try_private_pair<const REPEAT: bool>(&self) -> bool {
+        debug_assert!(!REPEAT || self.checkpoint.get() == Checkpoint::Stable);
         let low = self.low.get();
         if low >= u32::MAX - 2 { return false; }
         self.low.set(low + 2);
+        // The initial owner proved the queue empty. The repeat already
+        // has that proof. Neither can arrive at zero or u64::MAX here.
+        if !REPEAT { self.checkpoint.set(Checkpoint::Stable); }
         true
     }
 
@@ -1467,15 +1475,9 @@ impl Scheduler {
         {
             return false;
         }
-        #[cfg(feature = "profiling")]
-        let start = Stamp::start();
-        // One registered Promise and no tasks leave room for the logical
-        // wrapper. Keep both ticks, allocation pressure and saturation.
+        // One registered Promise and no tasks leave room for the logical wrapper.
         debug_assert!(self.promise_slot_guaranteed());
-        self.commit_private_wait();
-        self.clock.remember_idle(Checkpoint::Stable);
-        #[cfg(feature = "profiling")]
-        self.await_profile.finish(Phase::Consume, start);
+        self.consume_stable_pair::<false>();
         true
     }
 
@@ -1519,6 +1521,11 @@ impl Scheduler {
     #[inline(always)]
     pub(super) fn consume_stable_repeat(&mut self) {
         debug_assert!(self.stable_checkpoint() && self.require_promise_slot().is_ok());
+        self.consume_stable_pair::<true>();
+    }
+
+    #[inline(always)]
+    fn consume_stable_pair<const REPEAT: bool>(&mut self) {
         #[cfg(feature = "profiling")]
         let start = Stamp::start();
         // On a 32-bit core avoid two software saturating u64 adds on
@@ -1526,11 +1533,13 @@ impl Scheduler {
         // count carries or the next order could equal the idle sentinel.
         // The ordinary path handles both, including independent saturation.
         let allocated = self.allocations as u32;
-        if cfg!(any(target_pointer_width = "32", test)) && allocated != u32::MAX && self.clock.try_repeat_pair() {
+        if cfg!(any(target_pointer_width = "32", test)) && allocated != u32::MAX
+            && self.clock.try_private_pair::<REPEAT>()
+        {
             const HIGH: u64 = !(u32::MAX as u64);
             self.allocations = (self.allocations & HIGH) | u64::from(allocated + 1);
         } else {
-            self.advance_repeat_wide();
+            self.advance_stable_pair_wide();
         }
         #[cfg(feature = "profiling")]
         self.await_profile.finish(Phase::Consume, start);
@@ -1539,9 +1548,8 @@ impl Scheduler {
     #[cfg_attr(target_pointer_width = "32", cold)]
     #[cfg_attr(target_pointer_width = "32", inline(never))]
     #[cfg_attr(target_pointer_width = "64", inline)]
-    fn advance_repeat_wide(&mut self) {
-        self.commit_private_wait();
-        self.clock.remember_idle(Checkpoint::Stable);
+    fn advance_stable_pair_wide(&mut self) {
+        self.commit_private_wait(Checkpoint::Stable);
     }
 
     // Only the same verified pure continuation can repeat this operation.
@@ -1583,7 +1591,17 @@ impl Scheduler {
 
     // A bare operand needs no externally visible Promise or separate payload.
     // Still release unreachable roots and count its settlement and wait.
+    #[inline]
     pub fn register_private_wait(&mut self) -> Result<u64> {
+        // A nested child's first suspension must enqueue a real job. With
+        // no tasks and one externally held Promise, a registry sweep cannot
+        // drop anything and even an unqueued parent leaves room. Publish
+        // Unknown, never Stable, so the queue sees the newly ready child.
+        if self.tasks.is_empty()
+            && matches!(self.promises.as_slice(), [p] if Rc::strong_count(p) > 1)
+        {
+            return Ok(self.commit_private_wait(Checkpoint::Unknown));
+        }
         self.private_wait::<false>()
     }
 
@@ -1600,13 +1618,13 @@ impl Scheduler {
 
     fn advance_private_wait(&mut self) -> Result<u64> {
         self.require_promise_slot()?;
-        Ok(self.commit_private_wait())
+        Ok(self.commit_private_wait(Checkpoint::Unknown))
     }
 
     #[inline(always)]
-    fn commit_private_wait(&mut self) -> u64 {
+    fn commit_private_wait(&mut self, proof: Checkpoint) -> u64 {
         let registered = self.clock.get().saturating_add(2);
-        self.clock.set(registered);
+        self.clock.publish(registered, if registered == u64::MAX { Checkpoint::Unknown } else { proof });
         self.allocations = self.allocations.saturating_add(1);
         registered
     }
@@ -3488,6 +3506,23 @@ mod tests {
     }
 
     #[test]
+    fn initial_child_registration_clears_idle_and_still_reclaims_unowned_promises() {
+        let mut s = Scheduler::default();
+        let owner = s.promise().unwrap();
+        assert!(s.consume_lone_await(&owner));
+        assert!(s.stable_checkpoint());
+        let order = s.register_private_wait().unwrap();
+        assert_eq!((order, s.allocations), (4, 3));
+        assert!(!s.idle_checkpoint());
+        assert_eq!(s.promises.len(), 1);
+        let weak = Rc::downgrade(&owner);
+        drop(owner);
+        assert_eq!(s.register_private_wait().unwrap(), 6);
+        assert!(weak.upgrade().is_none());
+        assert!(s.promises.is_empty());
+    }
+
+    #[test]
     fn queued_scalars_consume_promise_capacity_until_resume_or_disposal() {
         let mut s = Scheduler::default();
         let mut keep = (0..MAX_ASYNC - 1).map(|_| s.promise().unwrap()).collect::<Vec<_>>();
@@ -3864,7 +3899,7 @@ mod tests {
     #[test]
     fn repeat_counters_match_private_wait_through_word_carry_and_saturation() {
         let low_max = u64::from(u32::MAX);
-        let counts = [1, low_max - 3, low_max - 2, low_max - 1, low_max,
+        let counts = [0, 1, low_max - 3, low_max - 2, low_max - 1, low_max,
             low_max + 1, (5 << 32) + 7, u64::MAX - 3, u64::MAX - 2, u64::MAX - 1, u64::MAX];
         for order in counts {
             for allocated in counts {
@@ -3874,6 +3909,14 @@ mod tests {
                 s.clock.set(order);
                 s.allocations = allocated;
                 assert!(s.consume_scalar_transition().unwrap());
+                // A timer owner can start at zero without an earlier
+                // checkpoint. Its compact admission must match the full
+                // private wait, including either counter carrying alone.
+                let mut lone = Scheduler::default();
+                let owner = lone.promise().unwrap();
+                lone.clock.set(order);
+                lone.allocations = allocated;
+                assert!(lone.consume_lone_await(&owner));
                 let mut expected_order = order.saturating_add(2);
                 let mut expected_allocated = allocated.saturating_add(1);
                 for _ in 0..4 {
@@ -3881,8 +3924,12 @@ mod tests {
                     assert_eq!(s.idle_checkpoint(), expected_order != u64::MAX);
                     assert_eq!(s.allocations, expected_allocated);
                     assert_eq!(s.repeat_ready(), expected_order != u64::MAX);
+                    assert_eq!((lone.clock.get(), lone.allocations), (expected_order, expected_allocated));
+                    assert_eq!(lone.idle_checkpoint(), s.idle_checkpoint());
+                    assert_eq!(lone.repeat_ready(), s.repeat_ready());
                     if !s.repeat_ready() { break; }
                     s.consume_stable_repeat();
+                    lone.consume_stable_repeat();
                     expected_order = expected_order.saturating_add(2);
                     expected_allocated = expected_allocated.saturating_add(1);
                 }

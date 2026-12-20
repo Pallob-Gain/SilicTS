@@ -241,14 +241,23 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 	const pack = size('try_pack') + size('try_words');
 	const parked = size('async_value') + Math.max(size('detach_await'), size('pack_child') + pack,
 		size('suspend') + Math.max(size('dense'), pack), size('enqueue_await'));
-	const finishReady = size('finish_ready_await') + size('continue_await');
-	// The same payload route can consume an immediate child result or
-	// park the parent. Its job scan unwinds before releasing old roots.
-	const immediate = size('resume_ready_await') + Math.max(finishReady,
+	const advance = size('advance_await') + size('check_resumed_owner');
+	const resume = size('continue_await') + advance;
+	const finishReady = size('finish_ready_await') + resume;
+	// Lone owners advance directly. Repeats and shared/masked discards
+	// are alternatives. Queue admission unwinds before the continuation.
+	const transition = size('consume_scalar_transition') + size('consume_ready_await') + size('has_ready_microtask');
+	const repeat = size('consume_repeated_discard') + Math.max(transition, size('advance_stable_pair_wide'));
+	const discard = size('resume_discard_await') + Math.max(advance,
+		size('continue_repeated_discard') + Math.max(repeat, resume),
+		size('resume_shared_or_masked_discard') + Math.max(transition, finishReady));
+	const immediate = size('resume_ready_await') + Math.max(finishReady, repeat,
 		size('consume_immediate') + size('has_ready_microtask'));
-	const awaitCost = Math.max(size('await_repeat_fast') + size('refresh_repeat_window'),
-		size('await_general') + size('perform') + Math.max(
-			size('resume_discard_await') + finishReady,
+	// A paired site can also retry the probe inside await_general.
+	const probe = size('await_repeat_fast') + Math.max(size('refresh_repeat_window'),
+		size('copy_repeat_result'), size('advance_stable_pair_wide'));
+	const awaitCost = size('await_general') + Math.max(probe,
+		size('perform') + Math.max(discard,
 			size('await_with_payload') + size('async_operation') + Math.max(immediate, parked)));
 	const helpers = {
 		await: awaitCost,

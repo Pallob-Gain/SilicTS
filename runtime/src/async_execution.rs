@@ -1229,18 +1229,16 @@ impl Machine<'_> {
             scheduler.await_profile.record(AwaitOutcome::Budget);
             return Ok(false);
         }
-        // Only a repeat at this exact site has already released all
-        // dead roots. Its verified path back cannot execute managed code.
         if self.resume == pc + 1 {
-            if !scheduler.consume_repeated_discard()? {
-                return Ok(false);
-            }
-            return self.continue_await(pc);
+            return self.continue_repeated_discard(pc);
         }
-        let consumed = self.completion.as_ref().is_some_and(|p| scheduler.consume_lone_await(p));
-        if consumed && self.invocation.register_strings == 0 && mode == aot::AWAIT_READY_DISCARD
-            && packed == aot::AWAIT_READY_WINDOW
-        {
+        let lone = self.completion.as_ref().is_some_and(|p| scheduler.consume_lone_await(p));
+        let compact = mode == aot::AWAIT_READY_DISCARD && packed == aot::AWAIT_READY_WINDOW
+            && self.invocation.register_strings == 0;
+        if !lone || !(compact || mode == aot::AWAIT_READY_SCALAR_FRAME) {
+            return self.resume_shared_or_masked_discard(pc, destination, packed, mode, lone);
+        }
+        if compact {
             // Empty or exactly one possible owner. Bit 30 is implicit
             // only with a nonzero scan bound. Drop that slot first, then
             // publish the discarded result, including if both slots alias.
@@ -1253,13 +1251,29 @@ impl Machine<'_> {
             }
             self.registers[destination & 255] = Some(Value::Undefined);
             #[cfg(feature = "profiling")]
-            {
-                scheduler.await_profile.finish(AwaitPhase::Release, start);
-                scheduler.await_profile.record(AwaitOutcome::NewSite);
-            }
-            self.resume = pc + 1;
-            return self.continue_await(pc);
+            scheduler.await_profile.finish(AwaitPhase::Release, start);
         }
+        #[cfg(feature = "profiling")]
+        scheduler.await_profile.record(AwaitOutcome::NewSite);
+        self.resume = pc + 1;
+        self.advance_await::<true>(pc)
+    }
+
+    // The inline repeat probe already handles a quiet backedge. If it
+    // declined, keep the full scheduler and pressure checks off first entry.
+    #[inline(never)]
+    fn continue_repeated_discard(&mut self, pc: usize) -> Result<bool> {
+        if !self.native.asynchronous.consume_repeated_discard()? { return Ok(false); }
+        self.continue_await(pc)
+    }
+
+    // An admitted lone owner with a longer release mask has already paid
+    // for this job. A shared registry must first prove the ordering itself.
+    #[inline(never)]
+    fn resume_shared_or_masked_discard(
+        &mut self, pc: usize, destination: usize, packed: usize, mode: usize, consumed: bool,
+    ) -> Result<bool> {
+        let scheduler = &mut self.native.asynchronous;
         if mode == aot::AWAIT_READY_SCALAR_FRAME {
             // A shared registry still needs a complete sweep to prove
             // that subsequent scalar operations can skip pruning.
@@ -1409,7 +1423,13 @@ impl Machine<'_> {
         self.continue_await(pc)
     }
 
+    #[inline(never)]
     fn continue_await(&mut self, pc: usize) -> Result<bool> {
+        self.advance_await::<false>(pc)
+    }
+
+    #[inline(always)]
+    fn advance_await<const LONE: bool>(&mut self, pc: usize) -> Result<bool> {
         self.turn_jobs -= 1;
         #[cfg(feature = "profiling")]
         self.native.profiler.leave();
@@ -1428,8 +1448,21 @@ impl Machine<'_> {
         // checks. On pressure, refresh normally without charging a new job.
         #[cfg(not(any(feature = "threading", feature = "profiling")))]
         if self.native.gc_quiet_after(0) && self.await_storage_fits() {
+            // Seed the pure backedge only after release and the entry
+            // checkpoint. No job is precharged. A new site, a real
+            // suspension or a failed repeat still takes its normal path.
+            if LONE && cfg!(any(test, all(target_os = "espidf", feature = "fixed-no-native-async")))
+                && self.base_depth == 0 && self.native.asynchronous.stable_checkpoint()
+            {
+                self.scalar_await_window = self.native.gc_scalar_await_window(0).min(self.turn_jobs);
+            }
             return Ok(true);
         }
+        self.check_resumed_owner()
+    }
+
+    #[inline(never)]
+    fn check_resumed_owner(&mut self) -> Result<bool> {
         #[cfg(feature = "threading")]
         if let Some(error) = self.native.threading.fatal() {
             return Err(error.into());
@@ -2947,6 +2980,10 @@ fn timer_owner_reuses_first_ready_await_and_releases_the_callback_before_resume(
             return TRAP;
         }
         let m = &*ctx.cast::<Machine<'_>>();
+        #[cfg(not(any(feature = "threading", feature = "profiling")))]
+        if compact && m.scalar_await_window != m.native.gc_scalar_await_window(0).min(m.turn_jobs) {
+            return TRAP;
+        }
         if compact && (m.registers[2].is_some() || !matches!(m.registers[3], Some(Value::Undefined))) {
             return TRAP;
         }

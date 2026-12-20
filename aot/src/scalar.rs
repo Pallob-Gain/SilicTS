@@ -19,6 +19,7 @@ mod cursor;
 mod cursor_words;
 mod cursor_window;
 mod polls;
+mod resume_slots;
 mod spills;
 mod stack_pair;
 mod strings;
@@ -4375,7 +4376,15 @@ pub(super) fn emit(
         native_uses.as_ref().map(|uses| compact_resumes(&analysis.resumes, &saved, uses)).unwrap_or_default()
     } else { Vec::new() };
     let count = inputs.count_ones().max(resumes[0].count_ones()).max(resumes[1].count_ones());
-    if sparse {
+    let direct_resume = if single && dispatch == crate::Dispatch::FastOnly
+        && analysis.suspends && rows.is_empty() && inputs == 0 && args.is_empty()
+    {
+        resume_slots::Plan::prove(native_layout, function, analysis, native_uses.as_ref(),
+            restore.as_deref(), (0..function.registers).filter(|&r| from_frame(r)))
+    } else { None };
+    if direct_resume.is_some() {
+        writeln!(out, "  %position = call ptr @uvm_aot_enter(ptr %ctx, i32 {id}, i32 %resume_pc)").unwrap();
+    } else if sparse {
         let mut table = |name: &str, slots: &[usize]| {
             if slots.is_empty() { return "null".to_owned(); }
             let symbol = format!("@uvm_{name}_{id}");
@@ -4464,6 +4473,7 @@ pub(super) fn emit(
     }
     if analysis.suspends {
         out.push_str("  br label %resume_dispatch\nrestore_entry:\n");
+        let direct_slots = direct_resume.as_ref().map(|plan| (plan, plan.frame(out)));
         for (register, kind) in analysis
             .kinds
             .iter()
@@ -4481,6 +4491,10 @@ pub(super) fn emit(
                     _ => unreachable!(),
                 };
                 writeln!(out, "  store {} {value}, ptr %r{register}", kind.llvm()).unwrap();
+                continue;
+            }
+            if let Some((plan, frame)) = &direct_slots {
+                plan.load(out, frame, register, *kind);
                 continue;
             }
             if !rows.is_empty() { continue; }
@@ -4817,7 +4831,7 @@ pub(super) fn emit(
             // Reacquire the frame after the probe. A possible managed owner
             // anywhere in the spill set keeps the original ordered writebacks.
             if !native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly)
-                .is_some_and(|layout| spills::await_frame(out, function, &analysis.kinds, &others, pc, layout))
+                .is_some_and(|layout| spills::write_frame(out, function, &analysis.kinds, &others, pc, layout))
             {
                 flush(out, &analysis.kinds, &others, pc);
             }
@@ -4838,7 +4852,16 @@ pub(super) fn emit(
                     && !indexed_read.is_some_and(|read| read.argument(r))).collect();
             flush(out, &analysis.kinds, &dirty, pc);
         } else {
-            flush(out, &analysis.kinds, &dirty_at[pc], pc);
+            // A proven redundant owner copy can still be the last writeback
+            // before suspension. Keep its PC, charge and exact spill set. In
+            // linked async code use the same verified slots as a declined await.
+            let direct = analysis.suspends && staged.redundant(pc)
+                && matches!(function.blocks[pc].operation, Operation::Value { opcode: 3, .. })
+                && native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly)
+                    .is_some_and(|layout| spills::write_frame(out, function, &analysis.kinds, &dirty_at[pc], pc, layout));
+            if !direct {
+                flush(out, &analysis.kinds, &dirty_at[pc], pc);
+            }
         }
         let gc_hint = polls.hint(pc);
         if let Some(window) = reduction_windows.get(&pc) {
