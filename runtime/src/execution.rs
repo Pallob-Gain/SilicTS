@@ -3219,8 +3219,13 @@ impl Machine<'_> {
                         assert_eq!(self.shadow_owner(temp), Some((key, present)), "D7 missing copy");
                         return Some((start, temp, owner, key, present));
                     }
-                    let arithmetic = opcode == 60 && matches!((c >> 8) & 255, 1..=3 | 7..=9)
-                        && b != temp && b != owner && c >> 16 != temp && c >> 16 != owner;
+                    // A unary instruction has no register in the top word.
+                    // Slot zero can itself be the retained owner.
+                    let arithmetic = opcode == 60 && b != temp && b != owner && match (c >> 8) & 255 {
+                        1..=3 | 7..=9 => c >> 16 != temp && c >> 16 != owner,
+                        6 | 15 => c >> 16 == 0,
+                        _ => false,
+                    };
                     if a != temp && (opcode == 0 || opcode == 3 && b != temp && b != owner || arithmetic) {
                         return None;
                     }
