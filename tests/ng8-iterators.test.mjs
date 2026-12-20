@@ -231,6 +231,33 @@ test('native private steps preserve peer turns, rejection, finally and reset acr
 		assert.match(ir, /call i32 @uvm_aot_await\(/);
 	}));
 
+test('private await preserves NaN comparisons and signed zero with and without an earlier peer',
+	{ timeout: 360000 }, t => compareTyped(t, `
+async function echo32(value: f32, peer: boolean): Promise<f32> {
+	if (peer) Promise.resolve(1).then(n => console.log('peer', n));
+	return value;
+}
+async function echo64(value: f64): Promise<f64> {
+	console.log('wide input', Number.isNaN(value));
+	return value;
+}
+await 0;
+const first = await echo32(NaN, false);
+const second = await echo32(first, true);
+const wide = await echo64(second);
+const negativeZero = await echo32(-0.0, false);
+console.log('same', first == first, first === first, first != first, first !== first);
+console.log('pair', first == second, first === second, Number.isNaN(second));
+console.log('wide', wide == wide, wide === wide, Number.isNaN(wide));
+console.log('zero', negativeZero === 0, 1.0 / negativeZero < 0);
+`, [
+		'peer 1', 'wide input true', 'same false false true true', 'pair false false true',
+		'wide false false true', 'zero true true',
+	], ir => {
+		const calls = [...ir.matchAll(/call i32 @uvm_aot_async_call\(ptr %ctx, i32 \d+, i32 (-?\d+),/g)];
+		assert.deepEqual(calls.map(([, encoded]) => Number(encoded) >>> 31), [1, 1, 1, 1]);
+	}));
+
 test('private child handoff preserves object identity, eager entry, peer order and nested rejection',
 	{ timeout: 360000 }, t => {
 		const source = `

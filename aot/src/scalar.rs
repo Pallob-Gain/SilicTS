@@ -4984,8 +4984,9 @@ class_ready_{pc}:
                     ).unwrap();
                     let c = if opcode == 82 { constructors.store_source(function, pc, c) } else { c };
                     let b = if single && opcode == 41 && private_async_call(function, pc, a)
-                        && program.functions.get(b).is_some_and(|child| child.is_async
-                            && !child.is_generator && !child.suspensions.is_empty()) {
+                        // Only the parent's kill mask proves exclusivity. A child
+                        // returning synchronously has no suspension rows of its own.
+                        && program.functions.get(b).is_some_and(|child| child.is_async && !child.is_generator) {
                         b | uvm_runtime::aot::PRIVATE_ASYNC_CALL
                     } else { b };
                     let (b, c) = if opcode == 42 && c == 0 {

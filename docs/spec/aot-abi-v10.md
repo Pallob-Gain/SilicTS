@@ -445,7 +445,11 @@ marks an immediately awaited async result. The actual target index
 occupies the low 31 bits. The emitter requires the verified suspension
 mask to kill the result at that await, including paths back through a
 loop. Neither instruction may have a handler. The bit is internal to
-the generated code. It never appears in a package.
+the generated code. It never appears in a package. A callee need not
+have a suspension mask of its own. The caller's mask proves exclusive
+use even if the callee returns synchronously. The stored scalar bits
+survive handoff. Numeric comparison still follows the ordinary floating
+rules, including unequal NaNs and equal positive and negative zero.
 
 The owner can reserve a single private completion when its own pending
 Promise is the sole registry entry and no other job can observe the

@@ -13,6 +13,23 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## NG8 direct async returns (2026-12-20 UTC)
+
+- The linked handoff check caught an unnecessary condition in the
+  emitter. It required a child suspension mask before using the private
+  link, excluding children whose every return was synchronous. The
+  caller's verified dead result, adjacent await and handler checks
+  prove exclusive use. An escaping Promise keeps its normal identity.
+- The linked tests now check both kinds of equality and inequality
+  after a private return of NaN. They also check an earlier queued
+  reaction, preservation of negative zero and widening to f64. Bit
+  preservation in frame tests is distinct from application equality.
+- All 45 focused AOT tests passed again. The five linked comparisons
+  passed with the release emitter, including the failed handoff case
+  and the new numeric check. The stepped generator check also passed
+  on the current release. The updated emitter reproduced the verified
+  LLVM IR of all eight candidate and restore images in session 62.
+
 ## NG8 continuation storage and native entry (2026-12-20 UTC)
 
 - Fixed native await declines write verified scalar slots from the
