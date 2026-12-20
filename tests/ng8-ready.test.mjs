@@ -1,6 +1,8 @@
 // SilicTS native scalar branches and paired continuations. Project license not selected.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import test from 'node:test';
+import ts from 'typescript';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
@@ -64,4 +66,35 @@ console.log('held', await visible);
 			assert.deepEqual(modes('mandatory'), [3, 0]);
 			assert.deepEqual(modes('optional'), [2, 2]);
 		});
+	});
+
+// Blocked .then handlers are observers of settlement. They cannot run
+// during the owner's pure backedge. A competing ready peer still can.
+test('two blocked observers keep their order across an inline resume and an intervening peer',
+	{ timeout: 360000 }, async t => {
+		const source = `
+async function observed(): Promise<int> {
+	await 0;
+	for (let i = 0; i < 8; i++) await i;
+	Promise.resolve(7).then(n => console.log('peer', n));
+	await 1;
+	console.log('settle');
+	return 42;
+}
+const pending = observed();
+const first = pending.then(n => {
+	console.log('first', n);
+	return n + 1;
+});
+const second = pending.then(n => console.log('second', n));
+console.log('caller', await pending);
+console.log('result', await first);
+await second;
+`;
+		const trace = execFileSync(process.execPath, ['--input-type=module'], {
+			input: ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText,
+			encoding: 'utf8', windowsHide: true,
+		}).trim().split(/\r?\n/);
+		assert.deepEqual(trace, ['peer 7', 'settle', 'first 42', 'second 42', 'caller 42', 'result 43']);
+		await compareTyped(t, source, trace, ir => assert.match(ir, /@uvm_aot_await\(ptr %ctx,/));
 	});

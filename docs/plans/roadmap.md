@@ -43,7 +43,27 @@ The 2026-12-16 N1 precision decision applies to real Math functions and powers. 
 
 A source change or passing unit test alone does not close a board performance target. Keep the previously measured baseline separate from the current candidate.
 
-### NG8 hardware results (2026-12-20)
+### Combined NG8 and NG4 checkpoint (2026-12-20)
+
+[Combined NG8 and NG4 results](native-integration-results.md#ng8-and-ng4-combined-implementation) supersede the earlier checkpoints.
+Keep `8e28d194c`. Native resume dispatch, bounded frame transfer, scalar
+callbacks, generator and iterator lowering, and deadline-aware ready
+continuation admission are integrated. The checkpoint FIFO merges three
+job sources while their owners keep the payloads. The compiler can
+remove a private scalar completion when the caller and scheduler prove
+exclusive use. Other paths keep a real Promise and ordered owner storage
+where identity, ownership or timing can be observed. Inline, sparse,
+packed and transferable dense storage coexist. There is no claim that
+every call is allocation-free.
+
+The user accepts a useful implementation without requiring all original
+cycle limits for this checkpoint. Keep the measurements and the red
+timing result. Focus any further async tuning on short streams, the
+second warm iteration, the first round and child suspension. No changes
+to FreeRTOS, the allocator or the IRAM policy. Final workspace testing
+remains at NG10.
+
+### Earlier NG8 hardware results (2026-12-20)
 
 The [ready-call comparison](native-integration-results.md#ng8-ready-calls-on-es3c28p)
 shows a large improvement for inlined scalar calls. The [first
@@ -134,7 +154,7 @@ targets remain open.
 | NG3–NG5 | Clock and string lowering, direct list and byte windows, and linked helper counts. Flash and IRAM await images ran on the board. | Keep exact checkpoints and PC reporting. String concatenation, the cold async cost, full application placement evidence and remaining dynamic string tables still need work. |
 | NG6 | Scalar field paths, inheritance and class identity checks, and the escaping fixture have host coverage. The board measures both local and escaping records. | Escaping fields, reference-bearing records and captures still use managed storage in some paths. Broaden direct typed calls and prove lifetimes before moving additional records onto the stack. |
 | NG7 | Numeric list lanes, compact table growth and direct cursor paths ran with mutation, quota and alias checks. | The first few insertions and public cursor setup remain expensive. Recover the eight-entry times. Improve array indexing, mapping and ordered iteration against their cycle limits. |
-| NG8 | Per-site scalar continuation eligibility, immediate repeat and mixed-frame cleanup passed the focused tests. | Some suspended frames and iterator jobs still materialize through managed storage. Finish native states for proved cases and measure entry, resume, error and close paths. |
+| NG8 | Native states, owner-preserving frame layouts and typed reactions ran on the host. The board measured both storage decisions and real suspensions. | See the combined report for remaining cycle misses, dense layouts and observable completion costs. |
 | NG9 | Ordered generated readers include optional scalars. Projection and complete validation are independently checked. | General and nested schemas still need fallback. Trace untyped payload regressions and reduce copies while retaining UTF-16 accounting. |
 | NG10 | Shadow counts, ASan, mutation checks, linked symbols, panic attribution, ownership probes and Display restore were checked. | The combined performance gate withheld device approval. Broader ownership elimination, cycle proofs, code-size reduction, reference builds and offline application comparisons remain open. Keep production D7 off. |
 
@@ -162,12 +182,12 @@ Efforts, board gates and expected effects (est.) for each stage are in
 | NG1 | Integer loop nests in the AOT. Complete compile-time proof where possible, a guarded integer version selected at the preheader only where proof is insufficient. Changes AGENTS.md (one body per registration, the permitted internal functions, the full-test sentence) and adds an integer-loop section to the AOT ABI v9 document. | Accepted on local `dev` after the [ES3C28P checks](design/wave1-es3c28p.md#ng1-alone). Main 0.3903, extended 0.9581, async 1.0038 (identical code). Guarded simple boxed fills now keep one loop. Track the 1 KiB raw JSON placement cost and the remaining cycle gaps. After N1 the integer versions serve `f64` code and JavaScript libraries. | Packed loop and overflow candidates; bounds hoisting across stable windows |
 | NG2 | Map and Set capacity growth on the ESP-IDF system heap | [D2 revised on 2026-12-15](design/ng2-system-heap.md). Retire the custom allocator. Defer the isolated release comparison to wave 6, immediately before the combined suites. | Container growth and short-lived memory peaks |
 | NG3 | Kernel-path trims and codegen hygiene: collector polls, checkpoint cadence, `i64` clock, string-equality fast path, `strictfp`, cold traps, position-record alias scope. M1.4 requires measurements before changing the position rule. | Verified the measured cursor PC change, six original speed gates, exact counts, worker and control probes in [session 53](#ng3-hardware-results-2026-12-18). Changing inputs and two integrated limits remain open. See the [revised scope](design/numeric/waves.md#33-ng3). | Size-audit M1.1 for scalars, M1.3 and M1.4 |
-| NG4 | Async ready paths and per-await bookkeeping | [Sessions 54 and 55](native-integration-results.md#ng4-on-es3c28p) measured the 4.3 split and verified reset and watchdog progress. Keep waiter selection for 4.4 and flash for 4.7b. All four cycle limits, first use, small collection regressions and separate offline Music verification remain open for 4.8. | S4 suspension and microtask-order checks, ready awaits |
+| NG4 | Ready awaits and scheduler bookkeeping | [Combined NG8 and NG4 results](native-integration-results.md#ng8-and-ng4-combined-implementation). Reset, watchdog, offline worker, UI and muted Music checks ran. Warm and short stream regressions, four cycle goals and PCM underrun visibility remain open. | S4 suspension and microtask order |
 | NG5 | One documented `repr(C)` object model and native strings. AOT ABI v10: a new specification, and the AGENTS.md references to ABI v9 and to unexposed managed-value layouts change (decision D5). | String and literal projections and checked view windows ported. Board timing and the scope of remaining dynamic tables are open. | S2a header layout and the unified heap; string joins; literal-union ordinals; composite constant tables |
 | N1 | Machine numeric types instead of `number` (decision D8). UVM39, a new AOT ABI version if an entry changes, `docs/numeric-types.md`, and the AGENTS.md changes listed in the [migration plan](design/numeric/migration.md). | N1 shipped locally as UVM39. NG6 moves the compiler, AOT and simulator to UVM40 with ABI v10. See the [switch decision](#uvm39-default-decision) for remaining gates. | Packed loop and overflow candidates on typed values; bounds hoisting across stable windows |
 | NG6 | Native records: classes, object literals, interfaces, errors, closures and cells; stack allocation of nonescaping records. A UVM40 typed section: a new package specification, `CURRENT_PACKAGE_VERSION` and the AGENTS.md sentences that pin UVM38. | UVM40 record provenance, local scalar replacement and mixed-class proofs in implementation. Verify escaping records, callbacks, lifetime and dispatch. | S2a, S3a and S3b, including the escaping mixed-record fixture as its parity gate; S5 stack allocation |
 | NG7 | Lists in the width of their declared element type first, then typed Map and Set | Typed list lanes, ordered word tables, selected cursor loops and growth proofs in implementation. Verify mutation, widening and quota parity. | S2c |
-| NG8 | Async functions and generators as native state machines | Scalar await leaves, native completion adapters, arena detachment and ready job FIFO in implementation. Verify suspension, identity, rejection, cancellation and iterator close. | S4 |
+| NG8 | Async functions and generators as native state machines | [Combined NG8 and NG4 results](native-integration-results.md#ng8-and-ng4-combined-implementation). Verified state dispatch, private frame placement, typed reactions, iterator order, cancellation and rejection. Five cycle goals remain open. | S4 |
 | NG9 | JSON scanner and generated codecs | Shared scanner, ordered readers, projection masks and direct encoding in implementation. Verify validation, duplicate keys, quotas and benchmark outcomes. | S2b |
 | NG10 | Ownership elision, cycle collector per type, kernel slimming, final link audit, the single full test run and the full board matrix. The per-type collector changes the AGENTS.md rule that `acyclic-v1` and `acyclic-data-v1` each cover a whole package; drop elision needs its own AGENTS.md rule. | D7 approved with gates. Collector and ownership proofs, fixed metadata, panic codes and helper inventory in implementation. Safety checks, linked audit and board parity remain open. | S3a cleanup ladders and last-use rules; S5 remaining startup metadata with generated statics, host panic mapping and cycle candidates; the final S2d audit |
 | S2d (continuous) | Linked-image removals from the local size audit `out/size-audit/removal-plan.md` (mechanisms M1 to M6) | M2.1–M2.8, M3.1–M3.4, M4.1, M5.2 (the C++ runtime is now inferred from C-only driver sources), M5.3, M5.4, M1.5 with M5.5, and M6.1 are implemented and committed (`a9794e9fe`). The final verification on 2026-12-14 passed. It covered focused tests, the 11-image linked audit (each image 2.7% to 16.8% smaller), and the board A/B: geometric means were 0.945 for main, 0.948 for extended and 0.901 for async, and round time improved. It also covered the merge-gate checks for M2.2 and M2.3 ([changes](changes.md#s2d-linked-image-removals)). Remaining: M4.2, M4.3, M5.1 (station-only Wi-Fi) and M6.2/M6.3 (pending the user's release-profile decision), plus the M3.5 candidate. M1.1 to M1.4 move to NG3 and NG6. The merge gate's checks of the M2.2 control word and of instruction-count parity with accounting enabled ([analysis](native-gap-analysis.md#s2d-alongside-the-ng-stages)) passed on test-mode firmware, desktop AOT and the interpreter. Profiling firmware has no console command that reports the count. | The S2d checklist item and the package-driven selection gaps in [item 11](#11-other-planned-work) |
@@ -566,11 +586,11 @@ that stage has checked the item's behaviour and generated code.
   ABI2 entry shims for timer, GPIO, UI, data and Promise callbacks. Check
   per-iteration captures, nested invocation, suspension, reset and disposal.
   Retain separate closure identities and bound owner-local frame reuse.
-- [ ] **S4 — suspension (NG4, NG8).** Generalize sparse typed frames and typed Promise
-  results to escaping async functions, custom iterators and delegated
-  generators. Avoid iterator-result allocation where unobservable. Verify
-  true suspension, peer microtasks, cancellation, rejection, `finally` and
-  iterator close precedence. Keep async work separate from real threads.
+- [x] **S4 — suspension (NG4, NG8), functional checkpoint.** Native
+  resume states support typed and owner-bearing frames. Use the verified
+  private route where eligible and preserve observable iterator results,
+  rejections, cancellation and cleanup order. The performance limits and
+  conditions for materialization are in the combined results above.
 - [ ] **S5 — storage and startup (system heap, ordinals and composite constant tables NG5, stack storage NG6, remaining startup metadata, panic symbols and cycle candidates NG10, with S2d M6.2 related).** Evaluate stack storage for addressable
   nonescaping records, literal-union ordinals and host panic symbols. Move
   remaining fixed widget, binding, resource and import metadata to immutable

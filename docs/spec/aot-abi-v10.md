@@ -516,6 +516,13 @@ Reactions, adoptions and further registrations prevent reuse. The next
 verified repeat still checks the turn, GC pressure, memory, cancellation
 and platform deadlines before consuming a job.
 
+A resumed poll owner may have multiple blocked observers. They cannot
+run until its still-pending completion settles. This does not authorize
+bypassing a runnable peer. Any earlier job, handler-visible rejection,
+turn boundary or control request continues to use the ordinary ordering.
+The two-observer fixture registers both observers before the first
+resumption and inserts a peer before the last await.
+
 Ready-await mode 5 uses the same scheduler checks as discard mode 2.
 It can omit a cleanup scan only when dataflow excludes roots from the
 drop set and the overwritten destination, and register strings are clear.

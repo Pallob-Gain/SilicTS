@@ -2,6 +2,177 @@
 
 # Native integration on the ES3C28P
 
+## NG8 and NG4 combined implementation
+
+The ES3C28P on COM46 ran at 240 MHz with the standard IDF heap,
+code in flash and the original RTOS settings. The three candidates
+were `f2a4f60ee` (session 66), `8e28d194c` (67) and `eb3539efd`
+(68). All used the same `60e95db7b` control binaries. Each follow-up
+verified the preceding extended control digest and repeated calibration. Medians include the full
+timed operation over rounds 2–26 in control, candidate, candidate,
+control order. The two controls and two candidates each contribute one
+pair of medians. Diagnostic images use profiling and never contribute
+to a speed ratio. The original limits remain visible for comparison.
+
+### First pass and placement decision
+
+In session 66 the alternating ready sites fell from 21.1365 to 4.6395
+µs. The first await in later timer rounds fell from 90 to 74 µs. The steady case
+rose from 1.698 to 1.813 µs, the bare await from 1.2070 to 1.3281 µs
+and the nested iterator from 28.344 to 31.2815 µs. The geometric
+mean ratios were 0.9891 extended, 1.0374 async, 0.7420 controls and
+1.0409 calls. The timing analysis correctly failed.
+
+All 25 profiled private parks in function 5 at PC 55 borrowed a suffix
+of a 389-slot arena. Seven of 47 slots were occupied. The packed representation
+retained 168 bytes of payload, but the later child-park
+mean was 38,009 cycles and restoration averaged 20,226. These are
+instrumented phase counts. They overlap and cannot be added to the
+unprofiled times. The follow-up keeps an exact transferable frame for
+a verified wide child with a mandatory first suspension. It also
+decodes a pair only after the ordinary repeat probe declines. The
+linked single-site await routine shrank from 144 to 124 static Xtensa
+instructions. The control had 119.
+
+The first session completed 32,074 batches of 16,384 ready steps and a
+timer over 601.017 seconds after resetting a suspended stream. Display
+restoration passed. The offline native completion probe took 3,721 µs
+on first use and a median of 2,636 µs thereafter. This includes the
+native worker round trip. It is a separate diagnostic from the
+unmeasured placeholder in the old controls suite.
+
+### Retained revision and timing limits
+
+Keep `8e28d194c` on `dev_pending`. The hardware and correctness checks
+ran successfully. The original timing analysis returned failure for
+all three candidates. The project accepts a useful implementation
+with timing misses at this milestone. Keep the original numeric targets
+and record both wins and costs. None of the five NG8 or four NG4
+limits passed in session 67.
+
+| Case, inclusive µs | Control | Session 67 | Cycles | NG4 limit | NG8 limit |
+|---|---:|---:|---:|---:|---:|
+| First timer await, rounds 2–26 | 90 | 74 | 17,760 | 5,000 | 1,900 |
+| Short 16-item stream, per item | 3.563 | 4.625 | 1,110 | 500 | 210 |
+| Steady 512-item stream, per item | 1.697 | 1.718 | 412 | 300 | 130 |
+| Nested stream, per item | 28.375 | 27.0005 | 6,480 | 2,000 | 500 |
+| Generator, per item | 0.086 | 0.090 | 21.6 | — | 16 |
+| Second warm empty iteration | 12.5 | 16 | 3,840 | — | — |
+| Alternating ready sites | 21.212 | 5.137 | 1,233 | — | — |
+| Varying stream | 1.796 | 1.842 | 442 | — | — |
+| Direct call | 0.1113 | 0.1172 | 28 | — | — |
+| Bare await | 1.2090 | 1.1973 | 287 | — | — |
+| Ready helper | 0.9063 | 0.9102 | 218 | — | — |
+
+The ready helper took 7.77 times the direct call time. It still pays
+for an observable continuation. The short stream cost 17 µs more for
+all 16 items. The warm empty iteration triggered a regression flag.
+The 74 µs figure excludes round 1. In that first round the same timer
+case rose from 488.5 to 501.5 µs. Other first-round flags covered
+the control suite's first await, varying stream and timer handoff,
+plus the 32-byte JSON parse. A single cold round does not establish
+a distribution. The fresh calibration repeat ratio was 1.00166.
+
+| Candidate/control geometric mean | Extended | Async | Changing controls | Calls |
+|---|---:|---:|---:|---:|
+| 67, retained | 0.97275 | 1.02615 | 0.77833 | 1.01512 |
+| 68, isolated trial | 1.00852 | 0.97967 | 0.77682 | 1.02124 |
+| 67 change in app plus asset bytes | +3,664 | +3,616 | +1,808 | +3,696 |
+
+Session 68 outlined the pair check and shared the quota checks.
+The four trial binaries saved 80–144 bytes over 67. The first timer
+await reached 65 µs and nested iteration reached 26.719 µs. The short
+stream remained at 4.625 µs and the warm second iteration reached 18.5
+µs against its 13 µs control. The 32-byte typed JSON control rose by
+0.14 µs. Keep this trial out of the branch. The two trial Rust runs
+passed 226 and 229 focused cases. The trial repeated timing alone.
+All three sessions confirmed Display restoration.
+
+### Measured placement and scheduler checks
+
+In session 67 the same function and PC used a separate frame in all
+25 samples. The dense frame retained 752 bytes but needed no sparse
+restore. Average instrumented restore fell from 20,226 to 13,281 cycles
+and parent park from 13,247 to 8,615. The separate frame avoids
+retaining an oversized caller arena beyond the job. The unprofiled nested iteration time moved from
+28.375 to 27.0005 µs per item. The profiled extended image had 262,927
+bytes minimum free internal memory and 48,160 bytes minimum free main
+stack. Its offline worker counterpart took 3,761 µs for the first
+interface query and a median 2,643 µs (p10–p90 2,631–2,656).
+
+The reset interrupted the suspended stream. Its replacement ran 34,183
+batches of 16,384 ready awaits plus a timer over 601.010 seconds without
+a watchdog fault. The kit confirmed Display restoration.
+
+| Workload | Minimum internal free B | Minimum stack free B | Sampled minimum PSRAM free B | App plus assets change B |
+|---|---:|---:|---:|---:|
+| Smart Hub | 48,871 → 48,871 | 50,456 → 49,640 | 7,836,876 → 7,836,876 | +2,688 |
+| Timers | 286,091 → 286,091 | 51,176 → 49,992 | 8,386,192 → 8,386,192 | +7,904 |
+| Widgets | 79,451 → 79,451 | 50,824 → 49,640 | 8,089,740 → 8,089,740 | −1,216 |
+
+In addition to the unchanged examples above, isolated diagnostic builds
+replaced only the tab/page handlers with async callbacks. Each handler
+enqueued a Promise peer, awaited a ready value, waited for a 1 ms timer
+and selected the page. The board emitted input → peer → ready → selected
+for Widgets 1, 2, 0 and Smart Hub 1, 0, 2, 0. These were injected console
+events. They exercise the native UI bindings and callback path without
+measuring physical touch latency.
+
+### Correctness checks
+
+- The combined implementation passed 109 tests over 18 focused suites,
+  including Node ordering, LLVM, interpreter, native completion and reset.
+  After the placement change 48 AOT checks, 228 default runtime checks
+  and 231 profiling/threading runtime checks passed. The feature runs
+  overlap.
+- The placement rerun passed all 20 focused checks. A separate fixed
+  and budgeted execution test compared two blocked observers and a
+  competing ready peer with Node. Eighteen stack planning checks and
+  two focused firmware section-reader checks passed. Keep the full
+  workspace suites for the final integration stage.
+- Reproduce the host checks with `tests/ng8-ready.test.mjs`,
+  `tests/ng8-iterators.test.mjs`, `tests/async-ready-order.test.mjs`,
+  `tests/typed-await-registers.test.mjs` and their focused companions.
+  Device configs and raw traces are local under `out/board-kit` and
+  `out/waves/ng8-combined-{66,67,68}/verify`. No firmware, credentials
+  or board identifiers are checked in.
+
+### Offline Music on ES3C28P
+
+The diagnostic used identical source files adapted from Music in two
+isolated build directories. Both builds opened the ES8311 at volume
+zero, kept the Canvas, spectrum and UI, and streamed the one bundled
+WAV through the resource API. Neither image linked filesystem or
+network support. The desktop fixture exercise used the earlier two
+revisions. The on-device comparison used the original control and the
+final placement revision.
+
+At the button callback, timestamp a click and queue a resolved
+Promise reaction. Log the interval to that reaction and separately to
+the point at which the playback loop observes the request. Send seven
+console clicks on the play control three seconds apart. Let playback
+reach drain after the last resume. Both images produced all seven pairs
+of markers, three pauses and a drain, without logged errors. These
+times exclude physical touch acquisition. Each sample includes whatever
+rendering, PCM work and logging the owner did before the marker.
+
+| Interval in ms, seven observations | Control | Candidate |
+|---|---:|---:|
+| Median callback to peer | 43.192 | 43.316 |
+| First callback to peer | 355.489 | 358.428 |
+| Median callback to playback loop | 42.929 | 51.671 |
+| First callback to playback loop | 114.727 | 118.723 |
+
+These timings use the reverse-order run without periodic serial reports.
+In the initial control-first run, three-second profile reports competed
+with the clicks. The median time to playback rose to 151.149 and 151.923
+ms respectively. Neither run establishes an improvement in responsiveness.
+The profiled internal low water mark was 48,359 bytes on both images and
+the main stack minimum went from 34,224 to 33,904 free bytes. Application
+plus assets grew by 3,552 bytes. The driver exposes no PCM DMA underrun
+counter. Successful drain does not measure underruns. Do not infer
+audible continuity from a muted track or the compressed decoder counter.
+
 ## NG8 ready calls on ES3C28P
 
 Session 64 measured `a159edd9a` and `aef51aaa1` on COM46 at

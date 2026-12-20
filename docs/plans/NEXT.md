@@ -10,6 +10,31 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
+### NG8 and NG4 integrated on dev_pending (2026-12-20 UTC)
+
+Use `8e28d194c` for code. The [combined results](native-integration-results.md#ng8-and-ng4-combined-implementation)
+cover the compiler, scheduler, microtask-order traces, hardware, cold
+rounds, timing misses and memory. Both reset/soak sessions passed.
+Session 67 ran the retained revision. Do not bring the isolated
+`eb3539efd` timing trial into the branch. All runs restored Display.
+The wide child in the nested test now transfers its own frame on
+25/25 measured parks. Two blocked observers and a queued peer also
+matched Node and the interpreter in linked native execution.
+
+The user allows timing misses for this implementation checkpoint.
+The analyzer still reports failure. All five NG8 and four NG4 cycle
+limits remain open. The short stream and warm repeat regressed. A
+separate PCM underrun count would need driver instrumentation. The
+current guarantees cover successful playback, drain and callback order.
+The owner scheduler must still materialize observable and unproven
+cases. Preserve this distinction when reporting native speed.
+
+The next combined implementation in the roadmap is NG5 and NG9.
+Keep the full workspace suites for NG10. If returning to the async
+costs, measure first setup versus steady work separately, particularly
+a mixed frame following a synchronous call. Preserve the same duty
+to check cancellation, actual waits, deadlines and collector pressure.
+
 ### NG8 call and continuation results on dev_pending (2026-12-20)
 
 Use `aef51aaa1` for the compiler, verifier and runtime. Work stays on

@@ -13,6 +13,20 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## Paired NG8 and NG4 acceptance work (2026-12-20 UTC)
+
+- Added a linked trace with two waiting observers, an intervening
+  runnable peer and a ready loop. Node, interpreter, fixed native and
+  budgeted execution preserved ordering across reset.
+- Recorded [all three board comparisons](native-integration-results.md#ng8-and-ng4-combined-implementation)
+  and the second watchdog soak. Verified asynchronous UI handlers
+  on separate Smart Hub and Widgets builds. Checked offline Music in
+  both orders with a muted bundled track and automatic Display restore.
+- Retained `8e28d194c`. The isolated trial `eb3539efd` improved first
+  admission but worsened warm repeat and added a JSON regression flag.
+  The timing thresholds are unchanged. The implementation checkpoint
+  can proceed despite misses, per the user's scope for NG8 and NG4.
+
 ## Async placement and linked resource checks (2026-12-20 UTC)
 
 - The first board profile found that all 25 sampled nested children
