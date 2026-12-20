@@ -1649,6 +1649,8 @@ pub unsafe extern "C" fn uvm_aot_enter(ctx: *mut Context, function: u32, pc: u32
     if machine(ctx).checkpoint(function as usize, pc as usize, 0) != OK {
         return std::ptr::null_mut();
     }
+    #[cfg(feature = "profiling")]
+    machine(ctx).profile_resume_entry(function as usize, pc as usize);
     Machine::position(ctx.cast::<Machine<'_>>())
 }
 
@@ -1699,6 +1701,8 @@ pub unsafe extern "C" fn uvm_aot_enter_scalars(
         mask &= mask - 1;
         slot += 1;
     }
+    #[cfg(feature = "profiling")]
+    frame.profile_resume_entry(function as usize, pc);
     Machine::position(ctx.cast())
 }
 
@@ -1733,6 +1737,8 @@ pub unsafe extern "C" fn uvm_aot_enter_slots(
         tags.add(slot).write(tag);
         bits.add(slot).write(value);
     }
+    #[cfg(feature = "profiling")]
+    frame.profile_resume_entry(function as usize, pc);
     Machine::position(ctx.cast())
 }
 
@@ -2575,10 +2581,17 @@ pub const AWAIT_READY_WINDOW: usize = 1 << 31;
 #[cfg_attr(all(target_os = "espidf", not(feature = "async-hot-trial")), link_section = ".text.uvm_async_hot.await")]
 pub unsafe extern "C" fn uvm_aot_await(ctx: *mut Context, a: u32, b: u32, c: u32) -> i32 {
     let mut m = machine(ctx);
+    #[cfg(feature = "profiling")]
+    let sample = m.profile_await_start();
     if m.await_repeat_fast(a as usize, b as usize, c as usize) {
         OK
     } else {
-        await_general(&mut m, a, b, c)
+        let status = await_general(&mut m, a, b, c);
+        #[cfg(feature = "profiling")]
+        if let Some(sample) = sample {
+            m.profile_await_end(sample, c as usize, status);
+        }
+        status
     }
 }
 

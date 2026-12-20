@@ -138,6 +138,120 @@ test('steps with calls, visible state, extra yields or cleanup keep the generato
 		assert.ok(sourceMap.functions.some(fn => fn.name === name), name);
 });
 
+const reductions = `
+function* rising(begin:i32, end:i32, step:i32): Generator<i32,void,undefined> {
+	for (let i=begin; i<end; i+=step) yield i;
+}
+function* falling(begin:i32, end:i32, step:i32): Generator<i32,void,undefined> {
+	for (let i=begin; end<=i; i-=step) yield i;
+}
+function* relay(end:i32): Generator<i32,void,undefined> {
+	yield* rising(1,end,2);
+}
+function* roundedLimit(): Generator<i32,void,undefined> {
+	for (let n:i32=16777213; n<16777217.0; ++n) yield n;
+}
+function* roundedStep(): Generator<i32,void,undefined> {
+	for (let n:i32=16777216; n<16777228; n+=3.0) yield n;
+}
+function rounded() {
+	let byLimit:i32=0, byStep:i32=0;
+	for (const n of roundedLimit()) byLimit += n;
+	for (const n of roundedStep()) byStep += n;
+	console.log(byLimit,byStep);
+}
+async function folds(limit:i32) {
+	let sum:i32=2147483647;
+	for (const n of rising(-2,10,3)) sum += n;
+	let diff:i32=2;
+	for (const n of falling(11,1,2)) { diff = n - diff; }
+	let mask:i32=0;
+	for (const n of rising(1,6,1)) mask ^= n;
+	let product:i32=1;
+	for (const n of relay(17)) product *= n;
+	await 0;
+	for (const n of rising(0,limit,1)) diff -= n;
+	console.log(sum,diff,mask,product);
+}
+function* cleanup(end:i32): Generator<i32,void,undefined> {
+	try { for (let i=0; i<end; ++i) yield i; }
+	finally { console.log('closed'); }
+}
+function effect(x:i32) { console.log('input',x); return x; }
+function boundaries() {
+	let value:i32 = 0;
+	for (const x of rising(2147483643,2147483647,1)) value += x;
+	for (const x of falling(-2147483644,-2147483647,1)) value -= x;
+	for (const x of rising(2147483647,2147483647,0)) value += x;
+	console.log(value);
+	for (const x of rising(-2147483648,1800000000,1200000000)) value ^= x;
+	console.log(value);
+	for (const x of falling(2147483647,-1800000000,1200000000)) value ^= x;
+	console.log(value);
+	for (const x of rising(0,effect(4),1)) value += x;
+	for (const x of rising(4,0,-1)) value += x;
+	for (const x of cleanup(4)) value -= x;
+	console.log(value);
+}
+function fallback() {
+	let narrow:u8 = 254;
+	for (const x of rising(0,4,1)) narrow += x;
+	let captured:i32 = 0;
+	const saved: (() => i32)[] = [];
+	saved.push(() => captured);
+	for (const x of rising(0,4,1)) captured += x;
+	for (const x of rising(1,1,1)) captured += effect(x);
+	try {
+		for (const x of rising(0,4,1)) {
+			captured += effect(x);
+			if (x === 1) break;
+		}
+	} finally { console.log('finally',saved[0](),narrow); }
+}
+await folds(7);
+rounded();
+boundaries();
+fallback();
+`;
+
+test('private i32 reductions group only whole nonwrapping trips and poll every back edge', () => {
+	const { binary, sourceMap } = compileSourceArtifact(reductions, { fileName: 'reductions.ts' });
+	function loops(name) {
+		const { id } = sourceMap.functions.find(fn => fn.name === name);
+		const start = instructionOffset(binary, id);
+		const code = Array.from({ length: binary.readUInt32LE(start - 4) }, (_, pc) => binary[start + pc * 8]);
+		const bodies = [];
+		for (const [pc, op] of code.entries()) {
+			if (op !== OP.JUMP && op !== OP.JUMP_FALSE) continue;
+			const target = binary.readUInt32LE(start + pc * 8 + 4);
+			if (target > pc) continue;
+			assert.equal(code[target], OP.POLL);
+			bodies.push(code.slice(target, pc + 1));
+		}
+		return bodies;
+	}
+	const group = width => [OP.POLL, OP.PRIMITIVE, OP.JUMP_FALSE, ...Array(2 * width).fill(OP.PRIMITIVE), OP.JUMP];
+	assert.deepEqual(loops('folds'), [4, 2, 1, 4, 1].map(group));
+	// Both constants look integral, but the comparison and addition
+	// must round at f32 width before the generator's next step.
+	assert.deepEqual(loops('rounded').map(loop => loop.includes(OP.GENERATOR_RESUME)), [true, true]);
+	const bounds = loops('boundaries');
+	// Both large strides cross the signed boundary on the fourth update.
+	// The actual exit is after seven values, so a group of four is unsafe.
+	assert.deepEqual(bounds.slice(0, -1), [4, 4, 1, 1, 1, 1, 1].map(group));
+	assert.ok(bounds.at(-1).includes(OP.GENERATOR_RESUME));
+	const [narrow, captured] = loops('fallback');
+	assert.ok(narrow.includes(OP.MOVE));
+	assert.ok(captured.includes(OP.CELL_SET));
+});
+
+test('range reductions preserve wrap, reversed operands, effects, captured state and finally', t =>
+	compareTyped(t, reductions, [
+		'-2147483639 -25 1 2027025', '50331642 50331660',
+		'-24', '-1216738328', '23', 'input 4', 'closed', '23',
+		'input 0', 'input 1', 'finally 7 4',
+	], () => {}));
+
 const asyncCursor = `
 function* readings(mode:i32): Generator<Promise<i32>,void,undefined> {
 	try {

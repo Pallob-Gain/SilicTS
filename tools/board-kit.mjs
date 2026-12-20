@@ -300,7 +300,7 @@ function serial(python, action, data) {
 	}
 }
 
-async function runSession(config, base, session) {
+async function runSession(config, base, session, referenceOnly = false) {
 	const { board } = config;
 	const { batches, images, restore, workloads, probes } = plan(config);
 	const ownership = probes.find(job => job.standalone && job.entry === 'ownership');
@@ -324,7 +324,9 @@ async function runSession(config, base, session) {
 	}
 	for (const batch of batches) inspectPair(...batch.images.slice(0, 2).map(n => records[n]), batch.name === 'placement');
 	const primary = batches[0];
-	const stored = parseCapture(raw(output(config.driftCapture)), primary.suite);
+	// A lost historical capture can only be replaced by measuring the
+	// pinned control in a separate session. It produces no release evidence.
+	const stored = referenceOnly ? null : parseCapture(raw(output(config.driftCapture)), primary.suite);
 	const folder = join(base, key(session));
 	mkdirSync(folder);
 	await withHostLock({ python, path: commonLock(port), label: 'SilicTS wave ' + config.wave + ' ' + port,
@@ -382,10 +384,11 @@ async function runSession(config, base, session) {
 		const drift = await guardedSession(identify, async touch => {
 			const first = selectedImages(primary)[0];
 			const today = await take(touch, { ...first, id: 'drift' }, primary.suite);
-			const status = checkDrift(primary.suite, stored, today);
-			requireKit(status.passed, 'Control drift exceeds one percent');
+			const status = referenceOnly ? null : checkDrift(primary.suite, stored, today);
+			requireKit(referenceOnly || status.passed, 'Control drift exceeds one percent');
 			const aa = checkDrift(primary.suite, today, await take(touch, { ...first, id: 'repeat' }, primary.suite), { aa: true });
 			requireKit(aa.passed, 'Control repeat exceeds half a percent');
+			if (referenceOnly) return { repeat: aa };
 			const flagged = [];
 			for (const batch of batches) {
 				const samples = [];
@@ -405,9 +408,11 @@ async function runSession(config, base, session) {
 			const { bytes } = record({ id: 'restore', capture: { confirm: displayLabels, timeoutSec: 45 } }, 1);
 			confirmDisplay(bytes);
 		});
-		writeJson(join(folder, 'session.json'), { config: sha256(JSON.stringify(config)), images: records, drift, restored: true });
+		writeJson(join(folder, referenceOnly ? 'reference.json' : 'session.json'), {
+			config: sha256(JSON.stringify(config)), images: records, drift, restored: true,
+		});
 	});
-	if (ownership) {
+	if (ownership && !referenceOnly) {
 		const evidence = ownershipParity(config, folder, records[ownership.name], ownershipCapture);
 		const target = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target');
 		writeJson(join(existing(target, 'ownership-audit/trial'), 'parity.json'), evidence);
@@ -425,7 +430,7 @@ async function main() {
 		for (const [name, report] of Object.entries(results)) console.log(name, report.geomean ?? Object.keys(report.silicTS.cases).length);
 		return;
 	}
-	requireKit(values.config && ['plan', 'build', 'run', 'analyze', 'attribute'].includes(command), 'Expected plan/build/run/analyze/attribute --config FILE');
+	requireKit(values.config && ['plan', 'build', 'reference', 'run', 'analyze', 'attribute'].includes(command), 'Expected plan/build/reference/run/analyze/attribute --config FILE');
 	requireKit(!values.offline || command === 'analyze', '--offline applies to analysis only');
 	requireKit(!(values.only && command !== 'build'), 'Only build accepts a partial image selection');
 	const config = readJson(values.config);
@@ -450,6 +455,7 @@ async function main() {
 		return;
 	}
 	const session = key(values.session);
+	if (command === 'reference') return runSession(config, base, session, true);
 	if (command === 'run') return runSession(config, base, session);
 	const dir = existing(base, session);
 	if (command === 'attribute') {

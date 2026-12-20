@@ -2,9 +2,10 @@
 // Only proven native locals with no managed definitions enter this pass.
 // The default plan already handles all other registers, including the old
 // value of a managed destination when a helper throws before assigning it.
-use super::{Analysis, Function, Operation, MAX_BRIDGE_SLOTS};
+use super::{Analysis, Function, Kind, Operation, MAX_BRIDGE_SLOTS};
 use crate::values::{reads, successors};
 use std::collections::VecDeque;
+use std::fmt::Write;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Slots([u64; 4]);
@@ -155,9 +156,146 @@ pub(super) fn refine(f: &Function, a: &mut Analysis, eligible: &[bool]) {
     a.dirty_at = result;
 }
 
+/// After a declined probe the complete live set, including any unpublished
+/// operand, can go straight to the current frame if every old physical value
+/// is storage-free. A private native kind alone cannot prove that. Use the
+/// verifier's whole-register fact, which includes earlier definitions,
+/// implicit writes and alternate entries. Exclude argument windows.
+pub(super) fn await_frame(
+    out: &mut String,
+    f: &Function,
+    kinds: &[Kind],
+    registers: &[usize],
+    pc: usize,
+    layout: uvm_runtime::kernel::layout::Layout10,
+) -> bool {
+    if registers.is_empty() || !registers.iter().all(|&r| {
+        let kind = match kinds[r] {
+            Kind::UInt32 => Kind::Number,
+            kind => kind,
+        };
+        r >= f.arity && kind.native() && super::verified_kind(f, r) == Some(kind)
+    }) {
+        return false;
+    }
+    // No call or collection point until the ordinary await. Fetch the
+    // published arena and its logical base once, after scheduler admission.
+    // A clean local can be uninitialized on a join. Only load dirty ones.
+    out.push_str("  ; silicts-internal\n");
+    let frame = super::strings::slot(out, &format!("spill_{pc}"), 0, layout.pointer_bytes == 4);
+    for &r in registers {
+        let kind = kinds[r];
+        let p = format!("spill_{pc}_{r}");
+        writeln!(out, "  %{p}_dirty = load i1, ptr %dirty_{r}
+  br i1 %{p}_dirty, label %{p}_write, label %{p}_done
+{p}_write:
+  %{p}_slot = getelementptr %uvm_slot, ptr {frame}, i32 {r}
+  %{p}_value = load {}, ptr %r{r}", kind.llvm()).unwrap();
+        let (tag, offset, value, align) = match kind {
+            Kind::Primitive(k) => {
+                let bits = crate::primitive::to_bits(out, k, &format!("%{p}_value"), &p);
+                writeln!(out, "  %{p}_kind = getelementptr i8, ptr %{p}_slot, i32 {}
+  store i8 {k}, ptr %{p}_kind, align 1", layout.primitive_kind).unwrap();
+                (layout.tag_primitive, layout.primitive_bits, format!("i64 {bits}"), 4)
+            }
+            Kind::Bool => {
+                writeln!(out, "  %{p}_bool = zext i1 %{p}_value to i8").unwrap();
+                (layout.tag_bool, layout.bool_offset, format!("i8 %{p}_bool"), 1)
+            }
+            Kind::Number | Kind::UInt32 => {
+                let number = if kind == Kind::UInt32 {
+                    writeln!(out, "  %{p}_number = uitofp i32 %{p}_value to double").unwrap();
+                    format!("%{p}_number")
+                } else {
+                    format!("%{p}_value")
+                };
+                (layout.tag_number, layout.number_offset, format!("double {number}"), 4)
+            }
+            _ => unreachable!(),
+        };
+        writeln!(out, "  %{p}_payload = getelementptr i8, ptr %{p}_slot, i32 {offset}
+  store {value}, ptr %{p}_payload, align {align}
+  store i8 {tag}, ptr %{p}_slot, align 4
+  store i1 false, ptr %dirty_{r}
+  br label %{p}_done
+{p}_done:").unwrap();
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::tests::guard_program;
+    use uvm_runtime::kernel::layout::abi10;
+
+    #[test]
+    fn await_frame_needs_a_linked_fixed_body_and_a_complete_physical_proof() {
+        let op = |opcode, a, b| Operation::Value { opcode, a, b, c: 0 };
+        let mut p = guard_program(vec![
+            op(0, 0, 5), op(0, 1, 0), op(42, 2, 0),
+            Operation::Branch { register: 0, when_false: 5 },
+            Operation::Jump { target: 1 },
+            Operation::Return { register: 1 },
+        ], 3, 0);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut p.functions[0];
+        f.is_async = true;
+        f.verified_tags = vec![Some(2), Some(1), None];
+        f.suspensions.push(uvm_runtime::aot::SuspendMask { pc: 2, first: 0, dead: 4 });
+        for (triple, layout) in [
+            ("xtensa-esp-elf", abi10(4, 0)),
+            ("xtensa-esp-elf", abi10(4, 1)),
+            ("x86_64-pc-windows-msvc", abi10(8, 1)),
+        ] {
+            let linked = |fixed| crate::emit_linked_llvm(&p, triple, true, fixed, false, layout).unwrap().0;
+            let ir = linked(true);
+            let start = ir.find("spill_2:").unwrap();
+            let retry = ir.find("%await_slow_2 = call i32 @uvm_aot_await").unwrap();
+            let stores = &ir[start..retry];
+            assert!(ir.find("%ready_2 = call i32 @uvm_aot_await").unwrap() < start);
+            assert_eq!(stores.matches("load ptr, ptr %spill_2_slots_ptr").count(), 1);
+            assert!(stores.contains("store i8 2, ptr %spill_2_0_slot"));
+            assert!(stores.contains("store i8 1, ptr %spill_2_1_slot"));
+            assert!(stores.contains("store double %spill_2_1_"));
+            assert!(!stores.contains("call "));
+            assert!(!linked(false).contains("%spill_2_slots_ptr"));
+            let raw = crate::emit_fixed_llvm(&p, triple).unwrap();
+            assert!(raw.contains("%flushed_status_2_0"));
+            assert!(!raw.contains("%spill_2_slots_ptr"));
+        }
+        // A native shadow alone cannot authorize overwriting an old owner.
+        // Preserve both setter calls, including their error and drop order.
+        p.functions[0].verified_tags[1] = None;
+        let ir = crate::emit_linked_llvm(&p, "xtensa-esp-elf", true, true, false, abi10(4, 0)).unwrap().0;
+        assert!(!ir.contains("%spill_2_slots_ptr"));
+        assert!(ir.find("%flushed_status_2_0").unwrap() < ir.find("%flushed_status_2_1").unwrap());
+    }
+
+    #[test]
+    fn await_frame_preserves_bits_and_declines_arguments_and_inexact_tags() {
+        let mut p = guard_program(vec![Operation::Return { register: 0 }], 6, 1);
+        let f = &mut p.functions[0];
+        f.verified_tags = vec![Some(2), Some(6), Some(14), Some(13), Some(1), Some(1)];
+        let kinds = [
+            Kind::Bool, Kind::Primitive(1), Kind::Primitive(9),
+            Kind::Primitive(8), Kind::UInt32, Kind::Number,
+        ];
+        let mut ir = String::new();
+        assert!(!await_frame(&mut ir, f, &kinds, &[0, 1], 5, abi10(4, 0)));
+        assert!(ir.is_empty());
+        assert!(await_frame(&mut ir, f, &kinds, &[1, 2, 3, 4, 5], 5, abi10(4, 0)));
+        assert!(ir.contains("zext i8 %spill_5_1_value to i64"));
+        assert!(ir.contains("bitcast float %spill_5_2_value to i32"));
+        assert!(ir.contains("store i64 %spill_5_3_value, ptr %spill_5_3_payload, align 4"));
+        assert!(ir.contains("uitofp i32 %spill_5_4_value to double"));
+        assert!(ir.contains("store double %spill_5_5_value, ptr %spill_5_5_payload"));
+        ir.clear();
+        f.verified_tags[3] = Some(12);
+        assert!(!await_frame(&mut ir, f, &kinds, &[1, 2, 3], 5, abi10(4, 0)));
+        assert!(ir.is_empty());
+    }
+
     #[test]
     fn spill_selectors_follow_verified_operand_domains() {
         let value = |opcode, b, c| Operation::Value { opcode, a: 0, b, c };

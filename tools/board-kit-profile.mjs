@@ -13,6 +13,8 @@ const outcomes = ['repeat-fast', 'repeat-general', 'new-site', 'turn', 'completi
 	'capacity', 'budget', 'ready-job', 'pending', 'rejected', 'string', 'unsupported'];
 const phases = ['consume', 'prune', 'release', 'between-jobs', 'collector', 'storage', 'pick',
 	'handoff-pick', 'handoff-active'];
+const initial = ['decline', 'spill', 'child-park', 'parent-park', 'child-platform',
+	'child-restore', 'child-entry', 'timer-ready', 'timer-platform'];
 const paths = ['index', 'data-view', 'register', 'general'];
 
 export function diagnosticJob(entry) {
@@ -32,6 +34,45 @@ function counter(text) {
 	const value = Number(text);
 	check(Number.isSafeInteger(value) && value >= 0);
 	return value;
+}
+
+function initialAwaits(next) {
+	const sites = {}, timings = {};
+	for (const kind of ['child', 'timer']) {
+		const m = /Await site=(\w+) (?:none|function=(\d+) pc=(\d+))$/.exec(next());
+		check(m && m[1] === kind);
+		sites[kind] = m[2] === undefined ? null : { function: counter(m[2]), pc: counter(m[3]) };
+		check(!sites[kind] || (sites[kind].function < 4096 && sites[kind].pc < 65536));
+	}
+	for (const phase of initial) {
+		const m = /Await initial=([\w-]+) first=([01]) first_cycles=(\d+) later=(\d+) later_cycles=(\d+)$/.exec(next());
+		check(m && m[1] === phase);
+		const [first, firstCycles, later, laterCycles] = m.slice(2).map(counter);
+		check((first || !firstCycles) && (later || !laterCycles));
+		timings[phase] = { firstCycles: first ? firstCycles : null, later, laterCycles };
+	}
+	// A platform call can be absent even when the child or timer ran.
+	// Keep first-observation membership separate from later samples.
+	const subset = (name, base) => {
+		const a = timings[name], b = timings[base];
+		check((a.firstCycles === null || b.firstCycles !== null) && a.later <= b.later);
+	};
+	for (const [kind, base] of [['child', 'child-park'], ['timer', 'timer-ready']]) {
+		const t = timings[base];
+		check(sites[kind] ? t.firstCycles !== null : t.firstCycles === null && !t.later);
+	}
+	for (const phase of ['decline', 'spill']) {
+		subset(phase, 'child-park');
+		subset('child-park', phase);
+	}
+	subset('parent-park', 'child-park');
+	subset('child-restore', 'child-park');
+	subset('child-entry', 'child-restore');
+	subset('child-platform', 'child-restore');
+	subset('timer-platform', 'timer-ready');
+	const part = timings['timer-platform'], whole = timings['timer-ready'];
+	check((part.firstCycles ?? 0) <= (whole.firstCycles ?? 0) && part.laterCycles <= whole.laterCycles);
+	return { sites, timings };
 }
 
 function physicalMemory(line) {
@@ -82,6 +123,7 @@ export function analyzeProfile(bytes, entry) {
 		check(m && m[1] === expected);
 		result.outcomes[expected] = counter(m[2]);
 	}
+	result.initial = initialAwaits(() => lines[row++]);
 	for (const expected of phases) {
 		const m = /Await phase=([\w-]+) count=(\d+) cycles=(\d+)$/.exec(lines[row++]);
 		check(m && m[1] === expected);

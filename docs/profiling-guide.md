@@ -49,11 +49,28 @@ Shop and Profile through the test command and checks the selected tab in
 each snapshot. This exercises the application handlers and rendering.
 It cannot verify physical touch input.
 
-The optional `diagnostics` list builds three separate candidate images with `--profile`. Each receives a single profile request after its 26th round. The collector waits through the final counter row. The report keeps diagnostic times out of the production comparison.
+The optional `diagnostics` list builds a separate candidate image with `--profile` for each requested entry. Each receives a single profile request after its 26th round. The collector waits through the final counter row. The report keeps diagnostic times out of the production comparison.
 
 - `async-handoff` reports the share of active handoff cycles spent selecting the next job. Only consecutive callee and waiter resumes qualify. An absent ratio means there were no measurable pairs. Review the 10% threshold on this entry alone.
 - `async-controls` compares completed repeat paths. Other counters include attempted awaits and retries. Their sum is not the number of source awaits.
-- `main` breaks down sampled buffer reads by path. The memory figures for all three diagnostics include instrumentation. Measure production headroom separately before any IRAM placement decision.
+- `main` breaks down sampled buffer reads by path. The memory figures for every diagnostic include instrumentation. Measure production headroom separately before any IRAM placement decision.
+- `extended` and `async` can isolate a nested suspension and a timer callback's initial ready await. Check the recorded function ID and instruction PC against the image's source map.
+
+### Reading initial awaits
+
+Each owner follows the first eligible child site and the first successful initial timer site since reset. The first sample is reported separately from later visits to that site. A dash means the phase did not run in the first sample or had no later samples. Each average uses the number of later samples in that row. Only one child can be tracked at once. Other tasks keep their queue order.
+
+| Phase | Interval |
+|---|---|
+| `decline` | First native ready attempt in a nested call without a turn, when a scalar decline leads to a queued immediate continuation |
+| `spill` | Return from the declined helper through entry to the ordinary retry at the same PC, including call overhead |
+| `child-park`, `parent-park` | The child's retry and the matching waiter's suspending await, each through enqueue and storage checks |
+| `child-platform` | Actual platform checkpoint before the pick that resumed the child, when due |
+| `child-restore` | End of queue selection through dequeue and register restoration |
+| `child-entry` | Resumed frame setup through the native entry check and delivery of selected scalar inputs |
+| `timer-ready`, `timer-platform` | First successful direct timer or animation-frame await, with any platform call also timed separately |
+
+The first pick in a poll has no preceding checkpoint. A timer's platform interval is included in its ready time. These rows also overlap the whole-turn counters. They include probe overhead and possible preemption, omit other work such as returning to the parent, and cannot be summed into production latency. First and later visits can take different paths, so their difference alone cannot isolate cache effects. The board reports cycles and host tests use nanoseconds. Analyze older raw diagnostic captures with the matching version of the kit.
 
 The control pin is the tested NG1 revision. The subsequent system-heap decision changed documentation only.
 

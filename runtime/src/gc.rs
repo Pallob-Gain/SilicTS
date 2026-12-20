@@ -994,7 +994,9 @@ impl NativeState {
     pub(super) fn gc_scalar_await_window(&self, remaining: u16) -> u16 {
         #[cfg(not(target_os = "espidf"))]
         if self.gc.acyclic {
-            return 1;
+            // There is no collection boundary in an acyclic image. The caller
+            // still clamps this allowance to the remaining owner jobs.
+            return if remaining != 0 { remaining } else { u16::MAX };
         }
         if self.gc_requested() {
             return 0;
@@ -1127,8 +1129,9 @@ impl NativeState {
         true
     }
     #[inline(always)]
-    pub(super) fn gc_scalar_await_window(&self, _remaining: u16) -> u16 {
-        1
+    pub(super) fn gc_scalar_await_window(&self, remaining: u16) -> u16 {
+        // Same as an acyclic package on the host. No per-job GC refill.
+        if remaining != 0 { remaining } else { u16::MAX }
     }
     #[inline(always)]
     pub(super) fn collect_cycles_if_needed(&mut self) -> bool {
@@ -1205,6 +1208,9 @@ fn repeat_await_window_stops_before_gc_boundary_and_on_pressure() {
     assert_eq!(native.gc_scalar_await_window(0), u16::MAX);
     native.asynchronous.allocations = u64::MAX;
     assert_eq!(native.gc_scalar_await_window(0), 0);
+    native.gc.acyclic = true;
+    assert_eq!(native.gc_scalar_await_window(0), u16::MAX);
+    assert_eq!(native.gc_scalar_await_window(7), 7);
 }
 
 #[cfg(all(test, not(target_os = "espidf")))]

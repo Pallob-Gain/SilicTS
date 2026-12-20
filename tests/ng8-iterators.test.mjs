@@ -235,6 +235,11 @@ test('private child handoff preserves object identity, eager entry, peer order a
 	{ timeout: 360000 }, t => {
 		const source = `
 interface Sample { id: int; text: string }
+async function immediateWord(n: int, peer: boolean): Promise<int> {
+	console.log('word', n);
+	if (peer) Promise.resolve(n).then(value => console.log('queued', value));
+	return n + 1;
+}
 async function sample(id: int, pause: boolean): Promise<Sample> {
 	console.log('enter', id);
 	if (pause) await 0;
@@ -250,6 +255,10 @@ async function relay(): Promise<int> {
 	return await rejectChild();
 }
 await 0;
+const directWord = await immediateWord(41, false);
+console.log('direct word', directWord);
+const afterPeer = await immediateWord(99, true);
+console.log('after peer', afterPeer);
 const first = await sample(4, true);
 const immediate = await sample(8, false);
 console.log('direct', first.text, first.id, immediate.id);
@@ -270,6 +279,7 @@ console.log('after', after.id);
 `;
 		const { sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts' });
 		return compareTyped(t, source, [
+			'word 41', 'direct word 42', 'word 99', 'queued 99', 'after peer 100',
 			'enter 4', 'return 4', 'enter 8', 'return 8', 'direct sample 5 9',
 			'enter 12', 'return 12', 'observer 13', 'identity true',
 			'caught child rejected', 'cleanup 5', 'enter 16', 'peer', 'return 16', 'after 17',
@@ -282,6 +292,7 @@ console.log('after', after.id);
 			}
 			// Only direct, immediately awaited calls with a dead completion
 			// may share storage. The visible Promise escapes to an observer.
+			assert.deepEqual(privateFlags('immediateWord'), [true, true]);
 			assert.deepEqual(privateFlags('sample'), [true, true, false, true]);
 			// The caller has a catch handler, while the relay's own immediate
 			// await may use a private handoff and must forward the rejection.

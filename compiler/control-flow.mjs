@@ -550,6 +550,7 @@ export class ControlFlowLanguage {
 						!this.compiler.asyncLanguage.captured.has(this.compiler.parameterSymbol(declaration.name) ??
 							this.compiler.checker.getSymbolAtLocation(declaration.name))) {
 						fn.bind(declaration.name, { register: value, cell: false, mutable: false });
+						if (range?.reduce?.()) return;
 					} else this.compiler.libraryLanguage.bindPattern(fn,declaration.name,value,constant,declaration);
 					if (retained && !fn.fixedRegisters && records.taggedItems.has(declaration)) {
 						// The element can change on every trip. Within one trip

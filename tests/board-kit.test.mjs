@@ -88,6 +88,10 @@ test('offline analysis revalidates captures and refuses an unconfirmed session',
 	const seal = { config: sha256(JSON.stringify(c)), restored: false, images: {},
 		drift: { historical: { passed: true }, repeat: { passed: true } } };
 	const save = () => writeFileSync(join(dir, 'session.json'), JSON.stringify(seal));
+	// A newly measured control pair only establishes a reference. It
+	// cannot serve as a validated benchmark session.
+	writeJson(join(dir, 'reference.json'), { ...seal, restored: true, drift: { repeat: { passed: true } } });
+	assert.throws(() => analyze(c, dir));
 	save();
 	assert.throws(() => analyze(c, dir), /Unconfirmed/);
 	for (const [i, name] of batch.images.entries()) {

@@ -13,6 +13,37 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## NG8 continuation storage and native entry (2026-12-20 UTC)
+
+- Fixed native await declines write verified scalar slots from the
+  same frame base. An argument, uncertain owner or mismatched tag
+  keeps the ordered runtime setters. An Xtensa assembly check found
+  four direct writes at the nested extended site.
+- Suspended frames with mixed word-sized scalar kinds can store native
+  words and packed tag bits. This preserves holes, undefined, NaN
+  payloads and signed zero. A failed allocation keeps the original
+  frame. The worker stack calculation includes the new packing call.
+- A private child returning a scalar synchronously now keeps the bits
+  in its parent link. A peer registered inside the child runs first.
+  The ordinary Promise path still handles escapes and adoption. A
+  proven scalar call can use the typed entry inside this link.
+- Acyclic images use the remaining owner jobs as their allocation
+  window. Pure same-site repeats reuse the original capacity check
+  while checking clock, pressure, deadlines and cancellation.
+- Private i32 generator reductions can update a local directly. A
+  whole-trip proof can group two or four updates in their original
+  order. Floating bounds and steps retain their actual conversions.
+- Profiling now separates initial child and timer costs. See the
+  [probe descriptions](../profiling-guide.md#reading-initial-awaits).
+  The previous local capture directory was absent. The board kit can
+  take a fresh reference with the reference command. It requires the
+  same verified images, identity, lock, repeatability and Display
+  restoration as a normal run. It writes reference.json only. The
+  subsequent run still requires a separate drift comparison and A/A.
+- Focused checks included 224 runtime tests, 45 AOT tests, 51 Node
+  tests and paired interpreter/native generator and spill fixtures.
+  Performance qualification requires the actual target measurements.
+
 ## NG8 verification and open limits (2026-12-19)
 
 [Sessions 58 through 61](native-integration-results.md#ng8-private-handoffs-on-es3c28p)

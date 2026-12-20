@@ -453,14 +453,21 @@ child. The child starts eagerly. On a real suspension the caller parks
 at the next instruction. The parent entry stays blocked until the child
 settles, even if the child resumes several times. A scalar return sets
 the parent's ready order at settlement and stores the scalar inline.
-An immediate return, rejection, adoption or managed result materializes
+A synchronous scalar return records its settlement tick before the
+adjacent await. That await takes its own registration tick and consumes
+one owner job. If the child queued a peer, the caller parks at its
+registration order behind that peer. Only the verified caller can
+read the bits. Rejection, adoption and managed results materialize
 the Promise at its original registry position. Charge one logical
 allocation and one slot throughout. Clear the link on teardown.
 
 A child with at most 256 registers can save a single surviving scalar
 with its index and the frame length. Mixed sparse frames reserve their
-live lanes before transferring any ownership. A failed reservation or
-a dense frame keeps the ordinary register storage. The fixed repeat
+live lanes before transferring any ownership. A dense mix of canonical
+scalar values up to 32 bits may use one aligned word per slot and four
+tag bits per slot, including distinct tags for holes and undefined.
+This layout requires at least 50% storage savings and contains no
+managed roots. A failed reservation keeps the ordinary register storage. The fixed repeat
 path may reuse the owner's byte bound at the same proven scalar site
 when native async and threads are absent. Every iteration still checks
 the turn limit, clock stability, collection pressure, cancellation and
@@ -539,6 +546,16 @@ that use the second word retain the ordinary format and full scan.
 A repeat uses the existing clean backedge proof. On decline the
 generated code spills the original operand and calls mode 0 with the
 original register indices. Rebuild the emitter and runtime together.
+
+After a ready probe declines, a linked fast-only body can reacquire the
+current slot window once and write its pending scalars directly before
+the mode 0 retry. Every slot in this set must be outside the argument
+window and have an exact, matching scalar representation across all
+physical definitions. This excludes earlier owners and string charges.
+Write only dirty locals, using the target layout and canonical bits.
+No helper may intervene between acquiring this window and completing
+the stores. If any proof is missing, keep the ordered checked setters
+for the whole set. The retry keeps the probe's original PC and charge.
 
 The package itself retains zero in the third operand of opcode 42.
 The package retains aligned logical masks.

@@ -1,5 +1,8 @@
 // SilicTS ready-await diagnostics. Project license not selected.
 // Compiled only with profiling. All counters belong to one async owner.
+mod initial;
+pub(crate) use initial::Sample;
+
 #[derive(Clone, Copy)]
 #[repr(usize)]
 pub(crate) enum Outcome {
@@ -44,6 +47,7 @@ const PHASES: [&str; Phase::HandoffActive as usize + 1] = [
 
 #[derive(Default)]
 pub struct AwaitProfile {
+    pub(crate) initial: initial::InitialAwaits,
     outcomes: [u64; OUTCOMES.len()],
     timings: [(u64, u64); PHASES.len()],
 }

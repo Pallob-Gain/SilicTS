@@ -1,6 +1,33 @@
 // uVM shared resumable execution services. Project license not selected.
 #[cfg(feature = "profiling")]
-use crate::profiling::awaits::{Outcome as AwaitOutcome, Phase as AwaitPhase, Stamp as AwaitStamp};
+use crate::profiling::awaits::{Outcome as AwaitOutcome, Phase as AwaitPhase, Sample as AwaitSample, Stamp as AwaitStamp};
+
+#[cfg(feature = "profiling")]
+impl Machine<'_> {
+    #[inline]
+    pub(super) fn profile_await_start(&self) -> Option<AwaitSample> {
+        // No timestamps on the steady scalar loop. A direct timer drops
+        // its logical caller during admission, so classify it on entry.
+        let initial = self.resume == 0 && self.base_depth != 0;
+        (initial || self.native.asynchronous.await_profile.initial.awaiting_parent())
+            .then(|| AwaitSample {
+                site: (self.function_id, self.failure_pc()),
+                timer: initial && self.turn_jobs != 0,
+                start: AwaitStamp::start(),
+            })
+    }
+
+    pub(super) fn profile_await_end(&mut self, sample: AwaitSample, mode: usize, status: i32) {
+        let scheduler = &mut self.native.asynchronous;
+        scheduler.await_profile.initial.finish(sample, mode, status, scheduler.tasks.back());
+    }
+
+    pub(super) fn profile_resume_entry(&mut self, function: usize, pc: usize) {
+        if pc != 0 {
+            self.native.asynchronous.await_profile.initial.entered(function, pc);
+        }
+    }
+}
 
 // Keep arguments in the caller's register window or the event's stack slice.
 // Window indices, never borrows into a running frame, survive a call. Spread
@@ -581,10 +608,18 @@ impl Machine<'_> {
         // Reserve the observable identity and quota first. The build host
         // admits only non-suspending, non-throwing scalar bodies here. Extra
         // arguments could carry a managed charge, so require exact arity.
-        if !joined && target.is_async && receiver.is_none() && captures.len() + values.len() == target.arity {
+        if target.is_async && receiver.is_none() && captures.len() + values.len() == target.arity {
             if let Some(result) = self.try_scalar_inputs(function, captures, &values) {
-                let promise = completion.ok_or(crate::typed::panic::BAD_ASYNC_COMPLETION)?;
-                async_state::settle(&promise, result?, false);
+                let result = result?;
+                if joined && self.native.asynchronous.finish_immediate(&result) {
+                    return Ok(Value::Undefined);
+                }
+                let promise = if joined {
+                    self.native.asynchronous.materialize_private(false)
+                } else {
+                    completion.ok_or(crate::typed::panic::BAD_ASYNC_COMPLETION)?
+                };
+                async_state::settle(&promise, result, false);
                 return Ok(Value::Promise(promise));
             }
         }
@@ -692,6 +727,10 @@ impl Machine<'_> {
                     self.native.asynchronous.join_private();
                     // The verified next instruction parks this parent. The
                     // placeholder is dead there and cannot escape.
+                    return Ok(Value::Undefined);
+                }
+                if status == OK && self.native.asynchronous.finish_immediate(&value) {
+                    if inherit_bound { self.retained_storage = retained_storage; }
                     return Ok(Value::Undefined);
                 }
                 self.native.asynchronous.materialize_private(false)
@@ -1004,24 +1043,18 @@ impl Machine<'_> {
         // consumes one allocation from this same frame's window. General
         // admission and actual suspension always start with zero credit.
         let remaining = self.scalar_await_window;
-        if remaining == 0 && (self.compiled.is_none() || self.budget != 0
-            || self.completion.is_none() || self.base_depth != 0 || !self.suspended.is_empty())
-            || !self.native.asynchronous.repeat_ready()
-        {
-            return false;
-        }
-        // Pressure flags and the owner's job budget remain live even on
-        // alternating continuations that share the allocation bound.
         let window = if cfg!(any(test, all(target_os = "espidf", feature = "fixed-no-native-async",
                 not(feature = "threading")))) && remaining != 0 && same_site
             && mode != aot::AWAIT_READY_REPEAT && self.retained_storage.is_some()
         {
-            // The successful admission at this same PC proved both limits.
-            // No root can change on the scalar backedge. An external provider
-            // could still change the live byte total, so only reuse on fixed
-            // images with no such provider. Tests check the external total too.
+            // Admission proved the task and Promise capacity. A pure backedge
+            // cannot enqueue, register, adopt, or move roots. The idle clock
+            // must still agree (including saturation), and external pressure
+            // and cancellation remain live at every edge.
             #[cfg(test)]
             if self.native.external_retained_storage_bytes() != 0 { return false; }
+            if !self.native.asynchronous.stable_checkpoint() { return false; }
+            debug_assert!(self.native.asynchronous.repeat_ready());
             debug_assert!(self.await_storage_fits());
             debug_assert!(remaining <= self.turn_jobs);
             self.native.gc_scalar_await_window(remaining)
@@ -1050,8 +1083,11 @@ impl Machine<'_> {
         self.turn_jobs -= 1;
         #[cfg(feature = "profiling")]
         self.native.profiler.leave();
-        self.resume = next;
-        self.set_failure(self.function_id, next);
+        // The invocation already names this function. Do not rewrite
+        // either invariant field on a same-site backedge.
+        if !same_site { self.resume = next; }
+        debug_assert_eq!(self.failure_function(), self.function_id);
+        self.invocation.position.pc = next as u32;
         #[cfg(feature = "profiling")]
         {
             let depth = self.call_depth() as usize;
@@ -1071,6 +1107,12 @@ impl Machine<'_> {
     #[cfg_attr(all(target_os = "espidf", feature = "fixed-no-native-async",
         not(feature = "threading")), inline(never))]
     fn refresh_repeat_window(&self, remaining: u16) -> u16 {
+        if remaining == 0 && (self.compiled.is_none() || self.budget != 0
+            || self.completion.is_none() || self.base_depth != 0 || !self.suspended.is_empty())
+            || !self.native.asynchronous.repeat_ready()
+        {
+            return 0;
+        }
         let window = self.native.gc_scalar_await_window(remaining).min(self.turn_jobs);
         if window != 0 && self.await_storage_fits() { window } else { 0 }
     }
@@ -1186,7 +1228,13 @@ impl Machine<'_> {
     }
 
     fn resume_ready_await(&mut self, destination: usize, packed: usize, mode: usize) -> Result<bool> {
-        if self.native.asynchronous.joining_private() { return Ok(false); }
+        if self.native.asynchronous.joining_private() {
+            if !self.ready_owner() { return Ok(false); }
+            let Some(value) = self.native.asynchronous.consume_immediate() else { return Ok(false) };
+            #[cfg(feature = "profiling")]
+            self.native.asynchronous.await_profile.record(AwaitOutcome::NewSite);
+            return self.finish_ready_await(self.failure_pc(), destination, packed, mode, value);
+        }
         let operand = if mode & aot::AWAIT_READY_WINDOW != 0 { packed & 255 } else { packed };
         if !self.ready_owner() { return Ok(false); }
         let pc = self.failure_pc();
@@ -1555,7 +1603,8 @@ impl Machine<'_> {
                 let wrapper_bytes = wrapper.map_or(0, Value::string_bytes);
                 let (waiting, registered_order, ready_order) =
                     if joining {
-                        (None, self.native.asynchronous.register_private_parent(), 0)
+                        let (registered, ready) = self.native.asynchronous.register_private_parent();
+                        (None, registered, ready)
                     } else if in_slot {
                         let order = self.native.asynchronous.register_private_wait()?;
                         (None, order, order)
@@ -1746,12 +1795,18 @@ impl Machine<'_> {
 // Cooperate without polling host events or executing application callbacks.
 fn between_jobs(native: &mut NativeState) -> Result<()> {
     #[cfg(feature = "profiling")]
+    { native.asynchronous.await_profile.initial.platform = None; }
+    #[cfg(feature = "profiling")]
     let start = AwaitStamp::start();
     // Skip the dynamic borrow and platform call between due ticks.
     // Cross-core cancellation and watchdog expiry are independent.
     if native.async_due.as_ref().is_none_or(platform::AsyncCheckpointDue::due) {
         if let Some(platform) = &native.platform {
+            #[cfg(feature = "profiling")]
+            let checkpoint = AwaitStamp::start();
             platform.borrow_mut().async_checkpoint()?;
+            #[cfg(feature = "profiling")]
+            { native.asynchronous.await_profile.initial.platform = Some(checkpoint.elapsed_at(AwaitStamp::start())); }
         }
     }
     if let Some(error) = native.system.control.failure() {
@@ -1770,6 +1825,79 @@ fn idle_checkpoint_gate_keeps_cross_core_cancellation() {
     assert!(between_jobs(&mut native).is_ok());
     native.system.control.cancel();
     assert!(between_jobs(&mut native).unwrap_err().contains("cancelled"));
+}
+
+#[cfg(all(test, feature = "profiling"))]
+#[test]
+fn initial_await_profile_separates_the_timer_and_its_suspended_child() {
+    use crate::tests::{function, instruction};
+    let mut parent = function(vec![
+        instruction(42, 1, 0, 0), instruction(41, 2, 1, 1 << 16),
+        instruction(42, 3, 2, 0), instruction(16, 3, 0, 0),
+    ], 4);
+    parent.is_async = true;
+    parent.arity = 1;
+    parent.captures = 1;
+    parent.suspension_masks = vec![aot::SuspendMask { pc: 2, first: 0, dead: 4 }].into_boxed_slice();
+    let mut child = function(vec![instruction(42, 1, 0, 0), instruction(16, 0, 0, 0)], 2);
+    child.is_async = true;
+    child.arity = 1;
+    let mut package = crate::tests::fixture();
+    package.functions = vec![parent, child];
+    unsafe extern "C" fn run_timer(ctx: *mut Context) -> i32 {
+        use crate::aot::*;
+        if uvm_aot_resume_pc(ctx) != 0 { return uvm_aot_return(ctx, 3); }
+        if uvm_aot_tick(ctx, 0, 0) != OK || uvm_aot_await(ctx, 1, 0, AWAIT_READY_DISCARD as u32) != OK
+            || uvm_aot_tick(ctx, 0, 1) != OK
+            || uvm_aot_async_call(ctx, 2, PRIVATE_ASYNC_CALL as u32 | 1, 1 << 16) != OK
+            || uvm_aot_tick(ctx, 0, 2) != OK
+        { return TRAP; }
+        uvm_aot_await(ctx, 3, 2, 0)
+    }
+    unsafe extern "C" fn run_child(ctx: *mut Context) -> i32 {
+        use crate::aot::*;
+        if uvm_aot_resume_pc(ctx) != 0 {
+            if uvm_aot_enter_scalars(ctx, 1, 1, &mut 0, &mut 0).is_null() { return TRAP; }
+            return uvm_aot_return(ctx, 0);
+        }
+        if uvm_aot_tick(ctx, 1, 0) != OK
+            || uvm_aot_await(ctx, 1, 0, AWAIT_READY_DISCARD as u32) != SCALAR_DECLINED
+        { return TRAP; }
+        uvm_aot_await(ctx, 1, 0, 0)
+    }
+    struct Host;
+    impl platform::PlatformHardware for Host {
+        fn configure(&mut self, _: &platform::HardwareDescription) -> Result<()> { Ok(()) }
+        fn gpio_read(&mut self, _: u16) -> Result<bool> { unreachable!() }
+        fn gpio_write(&mut self, _: u16, _: bool) -> Result<()> { unreachable!() }
+        fn serial_write(&mut self, _: u8, _: &[u8]) -> Result<()> { unreachable!() }
+        fn shutdown(&mut self) {}
+    }
+    let abi = unsafe { CompiledProgram::new(0, vec![run_timer, run_child]) };
+    let mut native = NativeState::default();
+    native.platform = Some(Rc::new(std::cell::RefCell::new(Box::new(Host))));
+    for due in [false, true, false] {
+        native.async_due = Some(platform::AsyncCheckpointDue::constant(due));
+        let scheduler = &mut native.asynchronous;
+        let callback = scheduler.callable(async_state::Callable::Function {
+            function: 0, captures: vec![Value::Bool(true)],
+        }).unwrap();
+        scheduler.timer(callback, 1., false).unwrap();
+        scheduler.timers[0].deadline = std::time::Instant::now();
+        poll(&package, &mut [], &mut [], 0, &mut Metrics::default(), &mut 0,
+            &mut native, Some(&abi)).unwrap();
+        assert!(native.asynchronous.tasks.is_empty());
+    }
+    let profile = &native.asynchronous.await_profile;
+    assert_eq!(profile.initial_sites(), [("child", Some((1, 0))), ("timer", Some((0, 0)))]);
+    for (name, first, later, _) in profile.initial_timings() {
+        if name.ends_with("-platform") {
+            assert_eq!((first, later), (None, 1), "{name}");
+        } else {
+            assert!(first.is_some(), "{name}");
+            assert_eq!(later, 2, "{name}");
+        }
+    }
 }
 
 #[cfg(all(test, feature = "profiling"))]
@@ -2818,6 +2946,9 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
         use crate::aot::*;
         if uvm_aot_resume_pc(ctx) == 0 {
             if uvm_aot_tick(ctx, 1, 0) != OK { return TRAP; }
+            if matches!((&*ctx.cast::<Machine<'_>>()).registers.get(0), Some(Some(Value::Number(_)))) {
+                return uvm_aot_return(ctx, 0);
+            }
             return uvm_aot_await(ctx, 1, 0, 0);
         }
         let m = &*ctx.cast::<Machine<'_>>();
@@ -2842,7 +2973,8 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
                 if !jobs.joining_private() || jobs.promises.len() != 1 || jobs.promise_count() != 2 {
                     return TRAP;
                 }
-                uvm_aot_await(ctx, 3, 2, 0)
+                let result = uvm_aot_await(ctx, 3, 2, 0);
+                if result == OK { uvm_aot_return(ctx, 3) } else { result }
             }
             3 => uvm_aot_return(ctx, 3),
             _ => TRAP,
@@ -2851,6 +2983,7 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
     let abi = unsafe { CompiledProgram::new(0, vec![run_parent, run_child]) };
     for (width, input) in [
         (2, Value::Bool(true)), (48, Value::Bool(true)), (48, Value::Bool(false)),
+        (2, Value::Number(-0.0)), (48, Value::Number(7.25)),
         (2, Value::String("payload".into())), (48, Value::String("wide".into())),
     ] {
         package.functions[1].registers = width;
@@ -2864,6 +2997,11 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
         assert_eq!(native.asynchronous.promise_count(), native.asynchronous.promises.len());
         use async_state::Settlement::*;
         match input {
+            Value::Number(expected) => {
+                result.unwrap();
+                assert!(matches!(async_state::settlement(&completion),
+                    Fulfilled(Value::Number(value)) if value.to_bits() == expected.to_bits()));
+            }
             Value::Bool(false) => assert!(matches!(async_state::settlement(&completion),
                 Rejected(Value::Bool(false))), "{result:?}"),
             Value::Bool(true) => {
@@ -3050,6 +3188,9 @@ pub(super) fn poll_with_scratch(
     // without retaining the promise, changing use counts or dereferencing it.
     #[cfg(feature = "profiling")]
     let mut last_completion = None;
+    // The first pick has no between-job check in this poll.
+    #[cfg(feature = "profiling")]
+    { native.asynchronous.await_profile.initial.platform = None; }
     while remaining != 0 {
         if remaining != TURN_LIMIT {
             between_jobs(native).map_err(|error| fail(error.into(), 0, 0))?;
@@ -3166,6 +3307,8 @@ pub(super) fn poll_with_scratch(
             let (registers, strings) = task.registers
                 .resume_into(write.as_mut_slice(), &mut job_slots)
                 .map_err(|error| fail(error.into(), task.function, task.await_pc))?;
+            #[cfg(feature = "profiling")]
+            native.asynchronous.await_profile.initial.restored(task.registered_order, picked);
             (
                 task.function,
                 registers,

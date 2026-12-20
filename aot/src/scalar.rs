@@ -4686,7 +4686,13 @@ pub(super) fn emit(
             fast_status(out, &ready, &ready, &next);
             writeln!(out, "spill_{pc}:").unwrap();
             let others: Vec<_> = dirty.iter().copied().filter(|&reg| discard || reg != b).collect();
-            flush(out, &analysis.kinds, &others, pc);
+            // Reacquire the frame after the probe. A possible managed owner
+            // anywhere in the spill set keeps the original ordered writebacks.
+            if !native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly)
+                .is_some_and(|layout| spills::await_frame(out, function, &analysis.kinds, &others, pc, layout))
+            {
+                flush(out, &analysis.kinds, &others, pc);
+            }
             let status = format!("await_slow_{pc}");
             writeln!(out, "  %{} = call i32 @uvm_aot_await(ptr %ctx, i32 {a}, i32 {b}, i32 0)", status).unwrap();
             fast_status(out, &status, &status, &next);

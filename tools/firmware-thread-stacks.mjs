@@ -202,13 +202,18 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 	const read = operation => size('try_selected_read') + Math.max(checks, size('projection_fits'), assign, size(operation));
 	// A suspended callee unwinds before the owner resumes it. Include
 	// the largest live await chain once, never once per caller depth.
-	const ordinary = size('async_operation') + size('async_value')
-		+ Math.max(size('detach_await'), size('pack_child') + size('try_pack'),
-			size('suspend') + Math.max(size('dense'), size('try_pack')), size('enqueue_await'));
+	const pack = size('try_pack') + size('try_words');
+	const parked = size('async_value') + Math.max(size('detach_await'), size('pack_child') + pack,
+		size('suspend') + Math.max(size('dense'), pack), size('enqueue_await'));
+	const finishReady = size('finish_ready_await') + size('continue_await');
+	// The same payload route can consume an immediate child result or
+	// park the parent. Its job scan unwinds before releasing old roots.
+	const immediate = size('resume_ready_await') + Math.max(finishReady,
+		size('consume_immediate') + size('has_ready_microtask'));
 	const awaitCost = Math.max(size('await_repeat_fast') + size('refresh_repeat_window'),
 		size('await_general') + size('perform') + Math.max(
-			size('resume_discard_await') + size('finish_ready_await') + size('continue_await'),
-			size('await_with_payload') + ordinary));
+			size('resume_discard_await') + finishReady,
+			size('await_with_payload') + size('async_operation') + Math.max(immediate, parked)));
 	const helpers = {
 		await: awaitCost,
 		// A value operation may allocate or throw, but has unwound before

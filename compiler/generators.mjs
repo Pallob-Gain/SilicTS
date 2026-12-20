@@ -4,6 +4,22 @@ import { MACHINE_OP as M } from './numeric-bytecode.mjs';
 import { OP } from './bytecode.mjs';
 import { ITERATION } from './iterators.mjs';
 
+const isWord = type => type === 'i32' || type === 'int';
+
+// An integral spelling such as 16777217.0 can round as f32 before a
+// comparison or update. Use the same signed integer proof for producer
+// operands and the caller's constant trip count.
+function wordLiteral(compiler, expr) {
+	const arg = ts.skipParentheses(expr);
+	const signed = ts.isPrefixUnaryExpression(arg) &&
+		(arg.operator === ts.SyntaxKind.MinusToken || arg.operator === ts.SyntaxKind.PlusToken);
+	if (!ts.isNumericLiteral(signed ? ts.skipParentheses(arg.operand) : arg)) return;
+	const { kinds, conversions, constant } = compiler.machine.report;
+	if (!isWord(kinds.get(arg)) || conversions.has(arg) && !isWord(conversions.get(arg).to)) return;
+	const value = constant(arg)?.value;
+	if (typeof value === 'bigint' && value === BigInt.asIntN(32, value)) return Number(value);
+}
+
 function directGenerator(compiler, call) {
 	if (!ts.isCallExpression(call) || ts.isOptionalChain(call) || !ts.isIdentifier(call.expression) ||
 		call.arguments.length > 4 || call.arguments.some(ts.isSpreadElement)) return;
@@ -22,11 +38,10 @@ function rangePlan(compiler, decl, inputs, path = new Set()) {
     // A private induction variable has exactly one machine width. Never
     // narrow a JS numeric literal or bypass a conversion at a yield boundary.
     const { bindings, kinds, conversions } = compiler.machine.report;
-    const word = type => type === 'i32' || type === 'int';
-    const wordValue = expr => word(kinds.get(expr)) &&
-        (!conversions.has(expr) || word(conversions.get(expr).to));
+    const wordValue = expr => isWord(kinds.get(expr)) &&
+        (!conversions.has(expr) || isWord(conversions.get(expr).to));
     if (!parameters.every(p => ts.isIdentifier(p.name) && p.name.text !== 'this' &&
-        !p.initializer && !p.dotDotDotToken && !p.questionToken && word(bindings.get(p)))) return;
+        !p.initializer && !p.dotDotDotToken && !p.questionToken && isWord(bindings.get(p)))) return;
     const symbols = parameters.map(p => compiler.resolveSymbol(p.name));
     if (symbols.some(s => !s) || new Set(symbols).size !== symbols.length) return;
     const strip = expr => {
@@ -38,15 +53,8 @@ function rangePlan(compiler, decl, inputs, path = new Set()) {
         expr = strip(expr);
         const parameter = symbols.indexOf(symbol(expr));
         if (parameter !== -1 && symbols[parameter] !== exclude) return { parameter };
-        let sign = 1;
-        if (ts.isPrefixUnaryExpression(expr) && [k.MinusToken, k.PlusToken].includes(expr.operator)) {
-            sign = expr.operator === k.MinusToken ? -1 : 1;
-            expr = strip(expr.operand);
-        }
-        if (ts.isNumericLiteral(expr)) {
-            const value = sign * Number(expr.text);
-            if (Number.isInteger(value) && value >= -2147483648 && value <= 2147483647) return { literal: value };
-        }
+        const literal = wordLiteral(compiler, expr);
+        if (literal !== undefined) return { literal };
     };
 	let statements = decl.body.statements;
 	const completion = statements.at(-1);
@@ -140,7 +148,7 @@ function rangePlan(compiler, decl, inputs, path = new Set()) {
             initializer.declarations.length !== 1) return;
         const variable = initializer.declarations[0];
         if (!ts.isIdentifier(variable.name) || symbol(variable.name) !== index ||
-            !word(bindings.get(variable)) || !variable.initializer) return;
+            !isWord(bindings.get(variable)) || !variable.initializer) return;
         name = variable.name;
         initial = strip(variable.initializer);
     } else {
@@ -195,7 +203,7 @@ function rangePlan(compiler, decl, inputs, path = new Set()) {
     // and reads of a local before its initializer has completed.
     for (const local of locals) {
         const binding = symbol(local.name);
-        if (!binding || visible.has(binding) || !word(bindings.get(local)) ||
+        if (!binding || visible.has(binding) || !isWord(bindings.get(local)) ||
             !local.initializer || !projection(local.initializer)) return;
         visible.add(binding);
     }
@@ -203,13 +211,74 @@ function rangePlan(compiler, decl, inputs, path = new Set()) {
         k.LessThanToken, k.LessThanEqualsToken, k.GreaterThanToken, k.GreaterThanEqualsToken].includes(guard.operatorToken.kind) ||
         !projection(guard.left) || !projection(guard.right))) return;
     if (!wordValue(yielded) || !projection(yielded)) return;
-    // Preserve the comparison independently of the step. Zero, signed and
-    // fractional steps must use the source arithmetic, never a trip count.
+    // Keep the source comparison and step direction independent. Zero
+    // and wrong-direction steps can rely on an abrupt exit in the body.
     const reversed = comparison === k.GreaterThanToken || comparison === k.GreaterThanEqualsToken;
     const inclusive = comparison === k.LessThanEqualsToken || comparison === k.GreaterThanEqualsToken;
 	const yieldsIndex = symbol(strip(yielded)) === index;
     return { parameters, inputs, name, begin, limit, stride, addition, advanceFirst, yielded, yieldsIndex, condition, update,
         indexFirst: indexLeft !== reversed, inclusive, locals, guard, skipWhenTrue };
+}
+
+// A group has a single test only when every successful test proves that
+// the entire group runs. Include the last update in the no-wrap proof.
+// Dynamic inputs, zero steps and the wrong direction retain every test.
+function rangeGroupSize(compiler, plan, call) {
+	const read = slot => {
+		const input = slot.parameter === undefined ? slot : plan.inputs[slot.parameter];
+		return input.parameter === undefined ? input.literal : wordLiteral(compiler, call.arguments[input.parameter]);
+	};
+	const begin = read(plan.begin), limit = read(plan.limit), stride = read(plan.stride);
+	if (begin === undefined || limit === undefined || stride === undefined) return 1;
+	const step = plan.addition ? stride : -stride;
+	const distance = (plan.indexFirst ? limit - begin : begin - limit) + Number(plan.inclusive);
+	if (distance <= 0 || (plan.indexFirst ? step <= 0 : step >= 0)) return 1;
+	const count = Math.ceil(distance / Math.abs(step));
+	const end = begin + count * step;
+	if (end < -2147483648 || end > 2147483647) return 1;
+	return count % 4 === 0 ? 4 : count % 2 === 0 ? 2 : 1;
+}
+
+const reductions = new Map([
+	['+', M.ADD], ['-', M.SUB], ['*', M.MUL], ['&', M.AND], ['|', M.OR], ['^', M.XOR],
+]);
+
+// Use the local accumulator as the primitive destination. Neither read
+// needs a snapshot: both operands are plain registers and the result is
+// discarded. Retain the original operation order, including signed wrap.
+function reduceRange(fn, node, index, plan, call, binary, advance) {
+	const body = node.statement;
+	const statement = ts.isBlock(body) && body.statements.length === 1 ? body.statements[0] : body;
+	if (fn.pure || !ts.isExpressionStatement(statement)) return;
+	const write = ts.skipParentheses(statement.expression);
+	if (!ts.isBinaryExpression(write) || !ts.isIdentifier(write.left)) return;
+	const compound = write.operatorToken.kind !== ts.SyntaxKind.EqualsToken;
+	const expr = compound ? write : ts.skipParentheses(write.right);
+	if (!ts.isBinaryExpression(expr) || !ts.isIdentifier(expr.left) || !ts.isIdentifier(expr.right)) return;
+	const { machine, checker } = fn.compiler;
+	const { operations, conversions, kinds } = machine.report;
+	const op = operations.get(expr), selector = reductions.get(op?.op);
+	if (!selector || ts.tokenToString(expr.operatorToken.kind) !== op.op + (compound ? '=' : '')) return;
+	if (![op.left, op.right, op.result, kinds.get(write.left)].every(isWord)) return;
+	for (const input of [write, expr, expr.left, expr.right]) {
+		const edge = conversions.get(input);
+		if (edge && (edge.mode || !isWord(edge.to) || edge.from && !isWord(edge.from))) return;
+	}
+	const target = fn.local(write.left);
+	if (!target?.mutable || target.cell || target.register === index) return;
+	const scalar = arg => {
+		const slot = fn.local(arg);
+		if (slot && !slot.cell && checker.isTypeAssignableTo(checker.getTypeAtLocation(arg), checker.getNumberType()))
+			return slot.register;
+	};
+	const left = scalar(expr.left), right = scalar(expr.right);
+	if (!(left === target.register && right === index || left === index && right === target.register)) return;
+	const group = rangeGroupSize(fn.compiler, plan, call);
+	for (let i = 0; i < group; ++i) {
+		if (i) advance();
+		binary(target.register, left, selector, right, expr);
+	}
+	return true;
 }
 
 export class GeneratorLanguage {
@@ -279,6 +348,8 @@ export class GeneratorLanguage {
 		if (!node.awaitModifier) return {
 			record: { builtin: true }, start, value, exits: [exhausted],
 			advance: direct && pending ? advance : undefined,
+			reduce: direct && pending && !plan.locals.length && ts.isForOfStatement(node)
+				? () => reduceRange(fn, node, index, plan, call, binary, advance) : undefined,
 		};
         // AsyncFromSync also runs both jobs on exhaustion. Define the dead
         // value on that edge without evaluating the source yield expression.

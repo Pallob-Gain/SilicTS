@@ -536,6 +536,17 @@ console.log('rejected', await split(7, true));
 	assert.match(ir, /call ptr @uvm_aot_enter_slots\(ptr %ctx, i32 \d+, ptr %slots_\d+, i32 %size_\d+/);
 }));
 
+function assertDirectAwaitSpill(ir, pc, input, probe) {
+	const spill = ir.indexOf('spill_' + pc + ':', probe);
+	const retry = ir.indexOf('%await_slow_' + pc + ' = call i32 @uvm_aot_await(', spill);
+	assert.ok(spill > probe && retry > spill);
+	const stores = ir.slice(spill, retry);
+	assert.equal(stores.match(/= load ptr, ptr %spill_\d+_slots_ptr/g)?.length, 1);
+	assert.ok(stores.includes('ptr %spill_' + pc + '_' + input + '_payload, align '));
+	assert.ok(stores.includes('store i1 false, ptr %dirty_' + input + '\n'));
+	assert.doesNotMatch(stores, /\bcall\b/);
+}
+
 test('live scalar awaits forward native operands after a queued peer and preserve every job',
 	{ timeout: 360000 }, t => compareTyped(t, `
 async function consume() {
@@ -557,9 +568,7 @@ console.log('end');
 	const probe = /%ready_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 (\d+), i32 (\d+), i32 4\)/.exec(ir);
 	assert.ok(probe, 'expected a native scalar transfer across a real await');
 	const [, pc, result, input] = probe;
-	const spill = ir.indexOf('spill_' + pc + ':', probe.index);
-	assert.ok(spill > probe.index);
-	assert.ok(ir.indexOf('%flushed_status_' + pc + '_' + input + ' =', spill) > spill);
+	assertDirectAwaitSpill(ir, pc, input, probe.index);
 	assert.ok(ir.includes('store i1 true, ptr %dirty_' + result));
 	assert.match(ir, new RegExp('%await_bits_' + pc + ' = load i32, ptr %r' + input + '\\b'));
 	assert.match(ir, new RegExp('store i32 %await_bits_' + pc + ', ptr %r' + result + '\\b'));
@@ -666,8 +675,7 @@ console.log('end');
 			assert.equal(dst, target);
 			assert.equal(operand, input);
 		}
-		const flush = ir.indexOf('%flushed_status_' + pc + '_' + input + ' =', probe.index);
-		assert.ok(flush > spill && flush < retry.index);
+		assertDirectAwaitSpill(ir, pc, input, probe.index);
 	}
 	assert.ok(ir.includes('%await_bits_' + probes[0][1] + ' = load'));
 	assert.ok(!ir.includes('%await_bits_' + probes[1][1] + ' = load'));
@@ -698,9 +706,7 @@ console.log('finished');
 	assert.match(ir, /%primitive_\d+ = add i32 /);
 	assert.doesNotMatch(ir, /%restore_\d+_roundtrip/);
 	const [, pc, flag] = probe;
-	const spill = ir.indexOf('spill_' + pc + ':', probe.index);
-	assert.ok(spill > probe.index);
-	assert.ok(ir.indexOf('%flushed_status_' + pc + '_' + flag + ' =', spill) > spill);
+	assertDirectAwaitSpill(ir, pc, flag, probe.index);
 }));
 
 test('async-from-sync snapshots both cursor fields before an alias can exhaust it', async t => {

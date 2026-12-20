@@ -225,8 +225,18 @@ test('suspended children charge only the larger live await path, independent of 
 	assert.deepEqual(plan.callPaths, { await: 48 + 96 + 64 + 160 + 112 + 256 + 80 });
 	assert.equal(plan.maximumPathBytes, 32);
 	assert.equal(plan.functions[0].indirect, false);
-	const discard = runtimePlan(['await'], [...frames, machine('finish_ready_await', 672)]);
-	assert.deepEqual(discard.callPaths, { await: 48 + 96 + 64 + 208 + 672 });
+	const packed = runtimePlan(['await'], [...frames,
+		['_ZN11uvm_runtime11async_state14SavedRegisters7suspend17hdeadbeefE', 64],
+		['_ZN11uvm_runtime11async_state14SavedRegisters8try_pack17hdeadbeefE', 80],
+		['_ZN11uvm_runtime11async_state14SavedRegisters9try_words17hdeadbeefE', 48],
+	]);
+	assert.deepEqual(packed.callPaths, { await: plan.callPaths.await - 80 + 64 + 80 + 48 });
+	const immediate = runtimePlan(['await'], [...frames, machine('finish_ready_await', 672),
+		machine('resume_ready_await', 128)]);
+	assert.deepEqual(immediate.callPaths, { await: 48 + 96 + 64 + 160 + 112 + 128 + 672 });
+	const discard = runtimePlan(['await'], [...frames, machine('finish_ready_await', 672),
+		machine('resume_discard_await', 320)]);
+	assert.deepEqual(discard.callPaths, { await: 48 + 96 + 64 + 320 + 672 });
 	assert.equal(discard.maximumPathBytes, 32);
 });
 

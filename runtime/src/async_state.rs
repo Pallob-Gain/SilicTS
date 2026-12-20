@@ -412,6 +412,9 @@ pub(super) enum SavedRegisters {
     // The maximum register index fits in a byte, leaving room beside
     // the discriminant for the same direct charge as in the dense form.
     Sparse { last: u8, bytes: u16, slots: Box<[SavedSlot]> },
+    // Heterogeneous word-sized locals. One native word per register,
+    // then eight four-bit scalar kinds per tag word. No managed owners.
+    Words { last: u8, data: Box<[u32]> },
     // Same three words as Dense on the MCU. Two register indices and
     // (frame width - 1) take five bits each. Each scalar tag takes four.
     Inline { layout: u16, kinds: u8, words: [u32; 2] },
@@ -534,6 +537,36 @@ impl SavedRegisters {
         Self::try_pack(slots, upper)
     }
 
+    // A busy mixture of scalar kinds can exceed the run limit even
+    // with no references. Keep aligned words so resuming a register
+    // never needs a byte decoder, layout lookup or unaligned access.
+    // Only actual values can select this layout. The borrowed input is
+    // unchanged on every decline, including a failed reservation.
+    fn try_words(registers: &[Option<Value>]) -> Option<Self> {
+        let len = registers.len();
+        let capacity = len + len.div_ceil(8);
+        if len < 16 || 2 * capacity * std::mem::size_of::<u32>() > std::mem::size_of_val(registers)
+            || !registers.iter().all(|slot| matches!(SavedSlot::tag(slot), 1..=6 | 9 | 12..=14))
+        {
+            return None;
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(capacity).ok()?;
+        data.resize(capacity, 0u32);
+        let (words, tags) = data.split_at_mut(len);
+        for (i, slot) in registers.iter().enumerate() {
+            let Some(value) = slot else { continue };
+            let (tag, bits) = match value {
+                Value::Undefined => (SavedSlot::UNDEFINED, 0),
+                _ => super::aot::scalar_parts(value),
+            };
+            debug_assert!(bits <= u32::MAX as u64 && tag != 0);
+            words[i] = bits as u32;
+            tags[i / 8] |= u32::from(tag) << (4 * (i % 8));
+        }
+        Some(Self::Words { last: (len - 1) as u8, data: data.into_boxed_slice() })
+    }
+
     fn try_pack(registers: &mut [Option<Value>], upper: usize) -> Option<Self> {
         let len = registers.len();
         // Stop as soon as retained slot bytes cannot halve. Count before
@@ -552,7 +585,7 @@ impl SavedRegisters {
                     bytes += registers[offset].as_ref().unwrap().string_bytes();
                 }
                 count += 1;
-                if count > limit { return None; }
+                if count > limit { return Self::try_words(registers); }
             }
             offset += n;
         }
@@ -589,7 +622,7 @@ impl SavedRegisters {
     fn restore_into(self, spare: &mut Vec<Option<Value>>) -> Result<Vec<Option<Value>>> {
         let len = match self {
             Self::Dense(registers, _) => return Ok(registers.into_vec()),
-            Self::Sparse { last, .. } | Self::Single { last, .. } => last as usize + 1,
+            Self::Sparse { last, .. } | Self::Single { last, .. } | Self::Words { last, .. } => last as usize + 1,
             Self::Inline { layout, .. } => (layout & 31) as usize + 1,
         };
         let mut registers = if spare.is_empty() && spare.capacity() >= len {
@@ -608,6 +641,13 @@ impl SavedRegisters {
         match self {
             Self::Sparse { slots, .. } => {
                 for slot in slots.into_vec() { slot.restore(&mut registers); }
+            }
+            Self::Words { data, .. } => {
+                let (words, tags) = data.split_at(len);
+                for (i, (slot, &word)) in registers.iter_mut().zip(words).enumerate() {
+                    let kind = ((tags[i / 8] >> (4 * (i % 8))) & 15) as u8;
+                    if kind != 0 { *slot = Some(value(kind, u64::from(word))); }
+                }
             }
             Self::Single { index, kind, words, .. } => {
                 if kind != 0 {
@@ -633,7 +673,7 @@ impl SavedRegisters {
 
     pub fn direct_bytes(&self) -> usize {
         match self {
-            Self::Inline { .. } | Self::Single { .. } => 0,
+            Self::Inline { .. } | Self::Single { .. } | Self::Words { .. } => 0,
             Self::Dense(_, bytes) | Self::Sparse { bytes, .. } if *bytes != u16::MAX => *bytes as usize,
             _ => self.ordinary_values().map(Value::string_bytes).sum(),
         }
@@ -666,7 +706,7 @@ impl SavedRegisters {
         let (dense, sparse): (&[_], &[_]) = match self {
             Self::Dense(registers, _) => (registers, &[]),
             Self::Sparse { slots, .. } => (&[], slots),
-            Self::Inline { .. } | Self::Single { .. } => (&[], &[]),
+            Self::Inline { .. } | Self::Single { .. } | Self::Words { .. } => (&[], &[]),
         };
         dense
             .iter()
@@ -691,7 +731,7 @@ impl SavedRegisters {
             };
         }
         match self {
-            Self::Inline { .. } | Self::Single { .. } => {}
+            Self::Inline { .. } | Self::Single { .. } | Self::Words { .. } => {}
             Self::Dense(slots, _) => {
                 for value in slots.iter().flatten() { visit(value)?; }
             }
@@ -804,6 +844,9 @@ struct PrivateCall {
 enum PrivatePhase {
     Calling,
     Joining,
+    // The callee returned a scalar before its first suspension. The
+    // settlement has happened, but the caller has yet to register.
+    Immediate(u8, u64),
     Waiting,
     Ready(u8, u64),
 }
@@ -1023,7 +1066,7 @@ impl Scheduler {
     #[inline]
     fn unqueued_private(&self) -> usize {
         usize::from(self.private_call.as_ref().is_some_and(|link|
-            matches!(link.phase, PrivatePhase::Calling | PrivatePhase::Joining)))
+            matches!(link.phase, PrivatePhase::Calling | PrivatePhase::Joining | PrivatePhase::Immediate(..))))
     }
 
     pub(super) fn start_private(&mut self, parent: &Rc<RefCell<Promise>>) -> bool {
@@ -1047,13 +1090,51 @@ impl Scheduler {
 
     #[inline]
     pub(super) fn joining_private(&self) -> bool {
-        self.private_call.as_ref().is_some_and(|link| matches!(link.phase, PrivatePhase::Joining))
+        self.private_call.as_ref().is_some_and(|link|
+            matches!(link.phase, PrivatePhase::Joining | PrivatePhase::Immediate(..)))
     }
 
-    pub(super) fn register_private_parent(&mut self) -> u64 {
-        debug_assert!(self.joining_private());
-        self.private_call.as_mut().unwrap().phase = PrivatePhase::Waiting;
-        self.next_order()
+    // Keep only copyable bits. A reference, rejection or adoption still
+    // needs its normal owner, handled flag and registry position.
+    pub(super) fn finish_immediate(&mut self, value: &Value) -> bool {
+        let (kind, bits) = match value {
+            Value::Null => (13, 0),
+            Value::Undefined => (14, 0),
+            _ => super::aot::scalar_parts(value),
+        };
+        if kind == 0 { return false; }
+        let link = self.private_call.as_mut().unwrap();
+        debug_assert!(matches!(link.phase, PrivatePhase::Calling));
+        link.phase = PrivatePhase::Immediate(kind, bits);
+        self.next_order(); // settle_with, without allocating a Promise
+        true
+    }
+
+    pub(super) fn consume_immediate(&mut self) -> Option<Value> {
+        let PrivatePhase::Immediate(kind, bits) = self.private_call.as_ref()?.phase else { return None };
+        // The callee can have enqueued work even when it never suspended.
+        if self.has_ready_microtask() { return None; }
+        self.private_call = None;
+        self.idle_through = self.next_order(); // register_wait on a fulfilled Promise
+        self.discard_stable = false;
+        Some(Self::private_value(kind, bits))
+    }
+
+    pub(super) fn register_private_parent(&mut self) -> (u64, u64) {
+        let link = self.private_call.as_mut().unwrap();
+        let ready = match link.phase {
+            PrivatePhase::Joining => {
+                link.phase = PrivatePhase::Waiting;
+                false
+            }
+            PrivatePhase::Immediate(kind, bits) => {
+                link.phase = PrivatePhase::Ready(kind, bits);
+                true
+            }
+            _ => unreachable!("no private await to register"),
+        };
+        let order = self.next_order();
+        (order, if ready { order } else { 0 })
     }
 
     // Complex outcomes rejoin the regular adoption and exception paths.
@@ -1107,11 +1188,15 @@ impl Scheduler {
         let PrivatePhase::Ready(kind, bits) = link.phase else { return None };
         self.private_call = None;
         self.discard_stable = false;
-        Some(match kind {
+        Some(Self::private_value(kind, bits))
+    }
+
+    fn private_value(kind: u8, bits: u64) -> Value {
+        match kind {
             13 => Value::Null,
             14 => Value::Undefined,
             _ => restore_scalar(kind, bits),
-        })
+        }
     }
 
     pub fn promise(&mut self) -> Result<Rc<RefCell<Promise>>> {
@@ -1309,7 +1394,7 @@ impl Scheduler {
     // clock equality is still necessary on every job, since settling an
     // existing waiter advances it without invalidating the sweep.
     #[inline(always)]
-    fn stable_checkpoint(&self) -> bool {
+    pub(super) fn stable_checkpoint(&self) -> bool {
         debug_assert!(!self.discard_stable || !matches!(self.idle_through, 0 | u64::MAX));
         self.discard_stable && self.idle_through == self.clock.get()
     }
@@ -2292,6 +2377,10 @@ mod tests {
                     assert_eq!(std::mem::size_of_val(slots.as_ref()), retained);
                     assert!(2 * retained <= dense_bytes);
                 }
+                SavedRegisters::Words { data, .. } => {
+                    assert!(2 * retained > dense_bytes);
+                    assert!(2 * std::mem::size_of_val(data.as_ref()) <= dense_bytes);
+                }
                 SavedRegisters::Dense(..) => assert!(2 * retained > dense_bytes),
                 SavedRegisters::Inline { .. } | SavedRegisters::Single { .. } => panic!("only a nested await can inline"),
             }
@@ -2300,6 +2389,58 @@ mod tests {
             let hot = SavedRegisters::save(registers, false);
             let restored = hot.restore().unwrap();
             assert_eq!(restored.as_ptr(), ptr);
+        }
+    }
+
+    #[test]
+    fn async_mixed_word_frames_keep_tags_bits_and_reject_any_owned_slot() {
+        use crate::primitives::Primitive;
+        // Language-level equality rejects even a bit-identical NaN.
+        fn identical(actual: &[Option<Value>], expected: &[Option<Value>]) {
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.iter().zip(expected) {
+                match (a, b) {
+                    (Some(a @ Value::Primitive(..)), Some(b @ Value::Primitive(..))) =>
+                        assert_eq!(crate::aot::scalar_parts(a), crate::aot::scalar_parts(b)),
+                    _ => assert_eq!(a, b),
+                }
+            }
+        }
+        for len in [16, 31, 93, 255, 256] {
+            let mut slots = (0..len).map(|i| match i % 8 {
+                0 => None,
+                1 => Some(Value::Undefined),
+                2 => Some(Value::Bool(i % 16 == 2)),
+                3 => Some(restore_scalar(6, 0xffff_ffff)),
+                4 => Some(restore_scalar(9, 0xffc0_0123)),
+                5 => Some(restore_scalar(9, 0x8000_0000)),
+                6 => Some(restore_scalar(1, 255)),
+                _ => Some(restore_scalar(4, 65535)),
+            }).collect::<Vec<_>>();
+            let saved = SavedRegisters::save(slots.clone(), true);
+            let SavedRegisters::Words { data, .. } = &saved else { panic!("expected mixed words") };
+            assert!(2 * std::mem::size_of_val(data.as_ref()) <= std::mem::size_of_val(slots.as_slice()));
+            assert_eq!(saved.direct_bytes(), 0);
+            assert_eq!(saved.ordinary_values().count(), 0);
+            identical(&saved.restore().unwrap(), &slots);
+            let mut scratch = Vec::with_capacity(len);
+            let ptr = scratch.as_ptr();
+            let saved = SavedRegisters::pack_child(&mut slots, 0).unwrap();
+            let (resumed, charge) = saved.resume_into(&mut [(2, Value::String("ok".into()))], &mut scratch).unwrap();
+            slots[2] = Some(Value::String("ok".into()));
+            assert_eq!(charge, 2);
+            assert_eq!(resumed.as_ptr(), ptr);
+            identical(&resumed, &slots);
+            slots[2] = Some(Value::Bool(false));
+            let owner = Rc::new(RefCell::new(Value::Undefined));
+            for other in [Value::Cell(owner.clone()), Value::String("owned".into()), Value::Null,
+                restore_scalar(7, 0), Value::primitive(Primitive { kind: 1, bits: 256 })]
+            {
+                slots[len - 1] = Some(other);
+                assert!(SavedRegisters::try_words(&slots).is_none());
+                identical(&SavedRegisters::save(slots.clone(), true).restore().unwrap(), &slots);
+            }
+            assert_eq!(Rc::strong_count(&owner), 1);
         }
     }
 
@@ -2722,6 +2863,59 @@ mod tests {
     }
 
     #[test]
+    fn immediate_private_result_respects_peer_jobs_registration_and_saturation() {
+        for peer in [false, true] {
+            for base in [0, u64::MAX - 2, u64::MAX] {
+                let mut s = Scheduler::default();
+                let parent = s.promise().unwrap();
+                s.clock.set(base);
+                let before = s.allocations;
+                assert!(s.start_private(&parent));
+                assert!(!s.finish_immediate(&Value::String("payload".into())));
+                assert!(!s.finish_immediate(&Value::Promise(parent.clone())));
+                let task = |order| Task {
+                    function: 1, registers: SavedRegisters::default(), pc: 1, await_pc: 0,
+                    destination: 0, registered_order: order, ready_order: order,
+                    waiting: None, completion: parent.clone(),
+                };
+                if peer {
+                    let completion = s.promise().unwrap();
+                    let order = s.register_private_wait().unwrap();
+                    s.tasks.push_back(Task { completion, ..task(order) });
+                }
+                let old = s.clock.get();
+                let bits = 0xfff8_0000_1234_5678;
+                assert!(s.finish_immediate(&restore_scalar(11, bits)));
+                assert_eq!(s.clock.get(), old.saturating_add(1));
+                assert_eq!(s.promises.len(), 1 + usize::from(peer));
+                assert_eq!(s.promise_count(), 2 + usize::from(peer));
+                let value = if peer {
+                    assert!(s.consume_immediate().is_none());
+                    assert_eq!(s.clock.get(), old.saturating_add(1));
+                    let (registered, ready) = s.register_private_parent();
+                    assert_eq!(registered, ready);
+                    let mut waiter = task(registered);
+                    waiter.function = 0;
+                    s.tasks.push_back(waiter);
+                    let mut fifo = Microtasks::default();
+                    assert_eq!(fifo.take(&s), Some(Job::Resume(0)));
+                    let other = s.tasks.pop_front().unwrap();
+                    assert!(s.take_private_result(&other).is_none());
+                    assert_eq!(fifo.take(&s), Some(Job::Resume(0)));
+                    let waiter = s.tasks.pop_front().unwrap();
+                    s.take_private_result(&waiter)
+                } else {
+                    s.consume_immediate()
+                };
+                assert_eq!(crate::aot::scalar_parts(&value.unwrap()), (11, bits));
+                assert_eq!(s.promise_count(), 1 + usize::from(peer));
+                assert_eq!(s.allocations, before + 1 + 2 * u64::from(peer));
+                assert_eq!(s.clock.get(), old.saturating_add(2));
+            }
+        }
+    }
+
+    #[test]
     fn microtask_fifo_picks_a_private_child_before_and_after_its_blocked_parent() {
         let mut s = Scheduler::default();
         let mut jobs = Microtasks::default();
@@ -2737,7 +2931,8 @@ mod tests {
         };
         enqueue_child(&mut s);
         s.join_private();
-        let registered_order = s.register_private_parent();
+        let (registered_order, ready_order) = s.register_private_parent();
+        assert_eq!(ready_order, 0);
         s.tasks.push_back(Task {
             function: 0, registers: SavedRegisters::default(), pc: 1, await_pc: 0,
             destination: 0, registered_order, ready_order: 0,
@@ -2768,7 +2963,8 @@ mod tests {
             waiting: None, completion: parent.clone(),
         });
         s.join_private();
-        let registered_order = s.register_private_parent();
+        let (registered_order, ready_order) = s.register_private_parent();
+        assert_eq!(ready_order, 0);
         s.tasks.push_back(Task {
             function: 0, registers: SavedRegisters::default(), pc: 1, await_pc: 0,
             destination: 0, registered_order, ready_order: 0,

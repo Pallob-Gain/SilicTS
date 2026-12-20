@@ -1486,6 +1486,17 @@ fn command(
             for (outcome, count) in runtime.await_profile().outcomes() {
                 println!("console.info: Await outcome={} count={}", outcome, count);
             }
+            for (name, site) in runtime.await_profile().initial_sites() {
+                if let Some((function, pc)) = site {
+                    println!("console.info: Await site={} function={} pc={}", name, function, pc);
+                } else {
+                    println!("console.info: Await site={} none", name);
+                }
+            }
+            for (phase, first, later, cycles) in runtime.await_profile().initial_timings() {
+                println!("console.info: Await initial={} first={} first_cycles={} later={} later_cycles={}",
+                    phase, u8::from(first.is_some()), first.unwrap_or(0), later, cycles);
+            }
             for (phase, count, cycles) in runtime.await_profile().timings() {
                 println!("console.info: Await phase={} count={} cycles={}", phase, count, cycles);
             }

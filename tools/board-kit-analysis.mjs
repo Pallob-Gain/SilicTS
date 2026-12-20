@@ -273,6 +273,18 @@ export function renderReport(report) {
 				p.phases['handoff-active'].count + ' adjacent resumes. Timer sleep is excluded.');
 			if (name === 'async-controls') lines.push('', 'Repeated ready awaits took the fast path ' +
 				p.outcomes['repeat-fast'] + ' times and the general path ' + p.outcomes['repeat-general'] + ' times.');
+			if (p.initial) for (const [kind, site] of Object.entries(p.initial.sites)) {
+				if (!site) continue;
+				const timer = kind === 'timer';
+				lines.push('', (timer ? 'Initial timer await' : 'First child suspension') +
+					' in function ' + site.function + ' at PC ' + site.pc + '. ' +
+					(timer ? 'Timer-ready includes platform calls.' : 'Only actual platform calls are counted.'),
+					'', '| Phase | First cycles | Later samples | Mean later cycles |', '|---|---:|---:|---:|');
+				for (const [phase, t] of Object.entries(p.initial.timings)) {
+					if (phase.startsWith('timer-') !== timer) continue;
+					lines.push('| ' + [phase, fmt(t.firstCycles), t.later, fmt(t.laterCycles / t.later)].join(' | ') + ' |');
+				}
+			}
 			for (const [path, b] of Object.entries(p.buffers)) if (b.samples)
 				lines.push('', path + ' buffer reads (' + b.samples + ' samples) averaged ' +
 					fmt(b.guard / b.samples) + ' cycles in the guard, ' + fmt(b.read / b.samples) +

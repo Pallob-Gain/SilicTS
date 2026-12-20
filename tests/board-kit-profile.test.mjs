@@ -19,6 +19,17 @@ function capture(entry) {
 	for (const outcome of ['repeat-fast', 'repeat-general', 'new-site', 'turn', 'completion', 'suspended',
 		'capacity', 'budget', 'ready-job', 'pending', 'rejected', 'string', 'unsupported'])
 		rows.push('Await outcome=' + outcome + ' count=5');
+	const sampled = entry === 'extended' || entry === 'async';
+	rows.push('Await site=child ' + (sampled ? 'function=5 pc=56' : 'none'));
+	rows.push('Await site=timer ' + (sampled ? 'function=3 pc=0' : 'none'));
+	for (const phase of ['decline', 'spill', 'child-park', 'parent-park', 'child-platform',
+		'child-restore', 'child-entry', 'timer-ready', 'timer-platform']) {
+		const platform = phase.endsWith('-platform');
+		const first = Number(sampled && !platform);
+		const later = sampled ? (platform ? 2 : 25) : 0;
+		rows.push('Await initial=' + phase + ' first=' + first + ' first_cycles=' + first * 720 +
+			' later=' + later + ' later_cycles=' + later * 40);
+	}
 	for (const phase of ['consume', 'prune', 'release', 'between-jobs', 'collector', 'storage', 'pick',
 		'handoff-pick', 'handoff-active']) {
 		const cycles = phase === 'handoff-pick' ? 12 : phase === 'handoff-active' ? 100 : 900000;
@@ -41,12 +52,41 @@ test('diagnostics use adjacent active cycles only and keep the timing verdict in
 	assert.equal(diagnosticJob('async').capture.script[0].at, 'BENCH 26 async-steady-us ');
 	assert.equal(diagnostics.extended.pickShare, undefined);
 	assert.equal(diagnostics.async.pickShare, undefined);
+	assert.deepEqual(diagnostics.main.initial.sites, { child: null, timer: null });
+	assert.deepEqual(diagnostics.extended.initial.sites.child, { function: 5, pc: 56 });
+	assert.deepEqual(diagnostics.async.initial.sites.timer, { function: 3, pc: 0 });
+	assert.deepEqual(diagnostics.extended.initial.timings['child-platform'],
+		{ firstCycles: null, later: 2, laterCycles: 80 });
 	const md = renderReport({ diagnostics, board: 'COM46', passed: false, gates: [], suites: [] });
 	assert.match(md, /Timing gates need review/);
 	assert.match(md, /12% of active handoff cycles/);
 	assert.match(md, /averaged 41 cycles in the guard/);
+	assert.match(md, /First child suspension in function 5 at PC 56/);
+	assert.match(md, /\| child-platform \| — \| 2 \| 40 \|/);
+	assert.match(md, /\| spill \| 720 \| 25 \| 40 \|/);
+	assert.match(md, /\| timer-ready \| 720 \| 25 \| 40 \|/);
 	const noHandoff = capture('async-handoff').replace(/(handoff-\w+) count=35 cycles=\d+/g, '$1 count=0 cycles=0');
 	assert.equal(analyzeProfile(noHandoff, 'async-handoff').pickShare, null);
+});
+
+test('initial await rows require matched retries and keep missed phases distinct from zero cycles', () => {
+	const raw = capture('extended');
+	const zero = raw.replace('decline first=1 first_cycles=720', 'decline first=1 first_cycles=0');
+	assert.equal(analyzeProfile(zero, 'extended').initial.timings.decline.firstCycles, 0);
+	for (const bad of [
+		raw.replace('function=5 pc=56', 'none'),
+		raw.replace('function=5', 'function=4096'),
+		raw.replace('pc=56', 'pc=-1'),
+		raw.replace('pc=56', 'pc=65536'),
+		raw.replace('first=1', 'first=2'),
+		raw.replace('first=0 first_cycles=0', 'first=0 first_cycles=3'),
+		raw.replace('spill first=1 first_cycles=720 later=25', 'spill first=1 first_cycles=720 later=24'),
+		raw.replace('child-restore first=1 first_cycles=720', 'child-restore first=0 first_cycles=0'),
+		raw.replace('timer-platform first=0 first_cycles=0 later=2', 'timer-platform first=0 first_cycles=0 later=26'),
+		raw.replace('timer-platform first=0 first_cycles=0', 'timer-platform first=1 first_cycles=721'),
+		raw.replace(/.*Await initial=child-park.*\r?\n/, ''),
+		raw.replace(/.*Await site=.*\r?\n/g, ''),
+	]) assert.throws(() => analyzeProfile(bad, 'extended'));
 });
 
 test('incomplete, stale, repeated and contradictory profile rows fail closed', () => {
