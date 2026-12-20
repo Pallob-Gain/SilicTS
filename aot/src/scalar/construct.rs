@@ -22,6 +22,8 @@ pub(super) struct Constructors {
     // SEQ_SET -> (private i32 subscript, consumed scalar owner).
     indexed_stores: BTreeMap<usize, (usize, usize)>,
     retired: BTreeMap<usize, usize>,
+    // SEQ_SET PC -> target array register.
+    emplaced: BTreeMap<usize, usize>,
 }
 
 impl Constructors {
@@ -162,6 +164,30 @@ impl Constructors {
         result
     }
 
+    // Only combine immediately consecutive operations with no independent
+    // entry, checkpoint, intervening release or scalar writeback. The array
+    // and signed index are already evaluated. Keep both original PCs.
+    pub(super) fn plan_emplacement(
+        &mut self, f: &Function, a: &Analysis, checks: &[Option<usize>], dirty: &[Vec<usize>],
+    ) {
+        for (group, &(pc, end)) in a.groups.iter().enumerate() {
+            let Some(&(index, _)) = self.indexed_stores.get(&end) else { continue };
+            if end != pc + 1 || !self.sites.contains_key(&pc) || checks.get(group+1) != Some(&None)
+                || f.releases_at(end).next().is_some() || dirty[end].iter().any(|&r| r != index)
+                || a.read_checks.contains_key(&end)
+            {
+                continue;
+            }
+            if let Operation::Value { opcode: 82, a: array, .. } = f.blocks[end].operation {
+                self.emplaced.insert(end, array);
+            }
+        }
+    }
+
+    pub(super) fn emplaced(&self, pc: usize) -> bool {
+        self.emplaced.contains_key(&pc)
+    }
+
     pub(super) fn store_source(&self, f: &Function, pc: usize, r: usize) -> usize {
         if pc > 0 && self.array_sites.contains(&(pc - 1)) && f.releases_at(pc + 1).any(|row| {
             r.checked_sub(row.first as usize).is_some_and(|bit| bit < 32 && row.dead & (1 << bit) != 0)
@@ -210,13 +236,25 @@ impl Constructors {
         let Some(fields) = self.sites.get(&pc) else {
             return false;
         };
+        let direct = self.emplaced.get(&(pc + 1));
+        if let Some(array) = direct {
+            let (index, _) = self.indexed_stores[&(pc + 1)];
+            writeln!(out, "  %at_{pc} = load i32, ptr %r{index}
+  %direct_{pc} = call ptr @uvm_aot_try_emplace_scalar(ptr %ctx, i32 {dst}, i32 {layout}, i32 {array}, i32 %at_{pc})
+  %placed_{pc} = icmp ne ptr %direct_{pc}, null
+  br i1 %placed_{pc}, label %placed_ok_{pc}, label %reserve_{pc}
+placed_ok_{pc}:
+  br label %init_{pc}
+reserve_{pc}:").unwrap();
+        }
+        let allocated = if direct.is_some() { "fallback" } else { "object" };
         let dst = if self.array_sites.contains(&pc) {
             dst | uvm_runtime::aot::ARRAY_CONSTRUCTION as usize
         } else { dst };
         writeln!(
             out,
-            "  %object_{pc} = call ptr @uvm_aot_alloc_scalar(ptr %ctx, i32 {dst}, i32 {layout})
-  %allocated_{pc} = icmp ne ptr %object_{pc}, null
+            "  %{allocated}_{pc} = call ptr @uvm_aot_alloc_scalar(ptr %ctx, i32 {dst}, i32 {layout})
+  %allocated_{pc} = icmp ne ptr %{allocated}_{pc}, null
   br i1 %allocated_{pc}, label %init_{pc}, label %alloc_failed_{pc}, !prof !3
 alloc_failed_{pc}:
   store i32 {TRAP}, ptr %exit_status
@@ -224,6 +262,9 @@ alloc_failed_{pc}:
 init_{pc}:"
         )
         .unwrap();
+        if direct.is_some() {
+            writeln!(out, "  %object_{pc} = phi ptr [ %direct_{pc}, %placed_ok_{pc} ], [ %fallback_{pc}, %reserve_{pc} ]").unwrap();
+        }
         // The returned address has a single owner until the next boundary.
         // No calls, re-entry or trapping operations are allowed in the stores.
         for &Store {

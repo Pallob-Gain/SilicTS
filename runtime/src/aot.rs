@@ -2933,6 +2933,21 @@ pub unsafe extern "C" fn uvm_aot_alloc_scalar(
         }
     }
 }
+/// Attempt array-local construction. Null leaves the old element intact
+/// and requires the original checked allocation and sequence operation.
+/// # Safety
+/// Only for a verified scalar-only layout and an adjacent, unconditional
+/// indexed move from a dead temporary, without an intervening checkpoint.
+/// Fill every field immediately on success before any observable operation.
+#[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_try_emplace_scalar(
+    ctx: *mut Context, dst: u32, layout: u32, array: u32, index: u32,
+) -> *mut u8 {
+    machine(ctx).try_emplace_scalar(dst as usize, layout as usize, array as usize, index as usize)
+        .unwrap_or(std::ptr::null_mut())
+}
+
 operation!(uvm_aot_field_get, 73);
 operation!(uvm_aot_field_set, 74);
 operation!(uvm_aot_seq_get, 81);

@@ -134,6 +134,10 @@ define i32 @uvm_aot_fn_1(ptr %ctx) {
 	const fast = measure(llvm, frames.filter(([symbol]) => !symbol.includes('reserve_struct_quota')));
 	assert.deepEqual(fast.callPaths, { alloc_scalar: 64 + 112 + 160 + 144 + 48 + 64 + 144 });
 	assert.deepEqual(measure(llvm, [['uvm_aot_alloc_scalar', 256]]).callPaths, { alloc_scalar: 256 });
+	const placed = measure(llvm.replace('%second =', '%placed = call ptr @uvm_aot_try_emplace_scalar(ptr %ctx, i32 5, i32 0, i32 1, i32 0)\n %second ='),
+		[...frames, ['uvm_aot_try_emplace_scalar', 96], machine('try_emplace_scalar', 192)]);
+	assert.equal(placed.callPaths.try_emplace_scalar, 96 + 192 + 160 + 144 + 48 + 64 + 144);
+	assert.equal(placed.runtimeReserveBytes, 24576 + 1024); // Rounded up to the next 256-byte boundary.
 	const unused = 'declare ptr @uvm_aot_alloc_scalar(ptr, i32, i32)\n' + llvm.replaceAll('alloc_scalar(', 'alloc_scalar_extra(');
 	assert.deepEqual(measure(unused, frames).callPaths, {});
 });

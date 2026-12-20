@@ -183,7 +183,7 @@ function applicationFunctions(llvm, frames, mode) {
 // Only count methods on the audited owners. In particular, words(), room()
 // and publish() also occur in unrelated SDK and runtime modules. Allow
 // legacy and v0 Rust names and take the largest emitted instance per method.
-function scalarAllocationBytes(runtimeFrames) {
+function scalarAllocationBytes(runtimeFrames, emplace = false) {
 	const sizes = new Map();
 	const method = /^(?:_ZN|_RNv\w{1,64}_)11uvm_runtime(9execution|6values|5typed4heap)(?:NtB[a-zA-Z0-9]{0,12}_)?(7Machine|8Registry|4Heap|5Batch|6Totals)(\d{1,2})([a-z_]{1,32})(?:17h[a-f0-9]{1,16}E)?(?:\.llvm\.\d{1,20})?$/;
 	for (const [symbol, bytes] of runtimeFrames) {
@@ -206,6 +206,8 @@ function scalarAllocationBytes(runtimeFrames) {
 	// attempt, slow retry and final register assignment are alternatives.
 	const quota = registry('reserve_struct_quota') + registry('room') + registry('check_growth') +
 		registry('storage_bytes') + registry('scan_storage_bytes');
+	if (emplace) return (runtimeFrames.get('uvm_aot_try_emplace_scalar') ?? 0) + machine('try_emplace_scalar') +
+		registry('try_reserve_bounded_struct') + reserve;
 	return (runtimeFrames.get('uvm_aot_alloc_scalar') ?? 0) + machine('alloc_scalar') + Math.max(
 		registry('try_reserve_bounded_struct') + reserve,
 		registry('reserve_native_struct') + Math.max(quota, reserve),
@@ -266,6 +268,8 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 		paths.finish_call = finish;
 	} else {
 		if (/\bcall\s+ptr\s+@uvm_aot_alloc_scalar\(/.test(llvm)) paths.alloc_scalar = scalarAllocationBytes(runtimeFrames);
+		if (/\bcall\s+ptr\s+@uvm_aot_try_emplace_scalar\(/.test(llvm))
+			paths.try_emplace_scalar = scalarAllocationBytes(runtimeFrames, true);
 		for (const [, name] of llvm.matchAll(/\bcall\s+(?:void|i32)\s+@uvm_aot_(\w+)\(/g)) {
 			if (Object.hasOwn(helpers, name)) paths[name] = helpers[name] + (runtimeFrames.get('uvm_aot_' + name) ?? 0);
 		}

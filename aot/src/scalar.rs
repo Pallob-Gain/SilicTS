@@ -4186,11 +4186,14 @@ pub(super) fn emit(
         crate::heap::Loops::default()
     };
     field_loops.entry(out);
-    let constructors = if single {
+    let mut constructors = if single {
         construct::Constructors::analyze(program, function, analysis)
     } else {
         construct::Constructors::default()
     };
+    if verified_fixed {
+        constructors.plan_emplacement(function, analysis, &sites, dirty_at);
+    }
     let byte_loops = if single && !mixed_reads && function.blocks.iter().any(|b|
         matches!(b.operation, Operation::Value { opcode: 54, b: 26 | 27 | 36..=55 | 57..=77, .. }
             | Operation::Value { opcode: 81 | 82, .. }))
@@ -4870,6 +4873,9 @@ pub(super) fn emit(
                     continue;
                 }
                 if let Some((index, source)) = constructors.indexed_store(pc) {
+                    if constructors.emplaced(pc) {
+                        writeln!(out, "  br i1 %placed_{}, label %{next}, label %fallback_store_{pc}\nfallback_store_{pc}:", pc - 1).unwrap();
+                    }
                     let flags = uvm_runtime::aot::ARRAY_MOVE_SOURCE | uvm_runtime::aot::ARRAY_INDEX_I32;
                     let packed = source as u32 | flags;
                     writeln!(out, "  %store_index_{pc} = load i32, ptr %r{index}\n  %value_{pc} = call i32 @uvm_aot_seq_set(ptr %ctx, i32 {a}, i32 %store_index_{pc}, i32 {packed})").unwrap();

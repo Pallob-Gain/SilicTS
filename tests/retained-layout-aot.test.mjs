@@ -28,6 +28,10 @@ test('array-published scalar instances keep distinct identity across replacement
 		// emitted even when the linked runtime opts out of grouped allocation.
 		const allocs = [...ir.matchAll(/call ptr @uvm_aot_alloc_scalar\(ptr %ctx, i32 (\d+),/g)];
 		assert.equal(allocs.filter(([, dst]) => (Number(dst) & (1 << 16)) !== 0).length, 2);
+		// A growing target declines the direct path. For replacement, any
+		// saved aliases must still retain their old, distinct object.
+		assert.match(ir, /call ptr @uvm_aot_try_emplace_scalar\(/);
+		assert.match(ir, /br i1 %placed_\d+, label %pc_\d+, label %fallback_store_/);
 		const stores = [...ir.matchAll(/%value_(\d+) = call i32 @uvm_aot_seq_set\(ptr %ctx, i32 \d+, i32 %store_index_\1, i32 (\d+)\)/g)];
 		assert.equal(stores.length, 2);
 		for (const [, pc, flags] of stores) {

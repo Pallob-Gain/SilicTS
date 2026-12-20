@@ -1220,6 +1220,39 @@ impl Machine<'_> {
         true
     }
 
+    // A verified adjacent STRUCT_NEW / SEQ_SET can initialize an occupied
+    // array slot in place. Decline *before* allocation if any observable
+    // boundary, collection or exact quota check could be required. There
+    // is no second external storage sample unless outside queues can grow.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    pub(super) fn try_emplace_scalar(
+        &mut self, dst: usize, layout_id: usize, array: usize, index: usize,
+    ) -> Option<*mut u8> {
+        if self.registers.get(dst)?.is_some() || !self.native.gc_quiet_after(0)
+            || !self.native.external_storage_stable()
+        {
+            return None;
+        }
+        let Value::RecordLayout(layout) = self.constants.get(layout_id)? else { return None };
+        let Value::Array(owner) = self.registers.get(array)?.as_ref()? else { return None };
+        // Do not hold a RefMut over the debug accounting scan. Only scalar
+        // bodies can be retired here, with no roots, effects or text charge.
+        if !matches!(owner.try_borrow_mut().ok()?.items.get(index)?, Some(Value::Heap(_))) {
+            return None;
+        }
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
+        let used = self.native.retained_storage_bound(&mut self.retained_storage);
+        let record = self.native.values.try_reserve_bounded_struct(
+            layout, active.saturating_add(used), true,
+        )?;
+        self.retained_storage = self.retained_storage.map(|n| n + typed::heap::charge(layout));
+        // The reservation cannot re-enter the owner. Keep the old record
+        // alive through the quota check and allocate a distinct identity.
+        let address = record.init_address();
+        owner.borrow_mut().items[index] = Some(Value::Heap(record));
+        Some(address)
+    }
+
     // No user code, call, yield or safepoint between allocation and the
     // fixed emitter's stores. The old destination stays live through quota
     // checks, exactly as it does for the interpreter's STRUCT_NEW.
