@@ -32,6 +32,13 @@ pub(super) enum Callable {
         kind: u8,
         bits: [u8; 8],
     },
+    // Mutable captures retain the cells themselves. Two pointers fit
+    // beside the function id without growing the existing header.
+    Cells {
+        function: usize,
+        first: Rc<RefCell<Value>>,
+        second: Option<Rc<RefCell<Value>>>,
+    },
     Function {
         function: usize,
         captures: Captures,
@@ -73,6 +80,15 @@ impl Callable {
                 return Self::Scalar { function, kind: x | (y << 4), bits: (lo | (hi << 32)).to_ne_bytes() };
             }
         }
+        if let [Some(Value::Cell(first)), rest @ ..] = slots {
+            match rest {
+                [] => return Self::Cells { function, first: first.clone(), second: None },
+                [Some(Value::Cell(next))] => return Self::Cells {
+                    function, first: first.clone(), second: Some(next.clone()),
+                },
+                _ => {}
+            }
+        }
         Self::Function {
             function,
             captures: slots.iter().map(|s| s.clone().expect("checked capture window")).collect(),
@@ -95,11 +111,25 @@ impl Callable {
         }
     }
 
+    pub fn signature(&self) -> Option<(usize, usize)> {
+        match self {
+            Self::Function { function, captures } => Some((*function, captures.len())),
+            Self::Scalar { function, kind, .. } => Some((*function, 1 + usize::from(*kind >= 16))),
+            Self::Cells { function, second, .. } => Some((*function, 1 + usize::from(second.is_some()))),
+            _ => None,
+        }
+    }
+
     // The caller owns the temporary slots for inline captures. Ordinary
     // environments stay borrowed from their live closure throughout entry.
     pub fn function<'a>(&'a self, slot: &'a mut [Value; 2]) -> Option<(&'a usize, &'a [Value])> {
         match self {
             Self::Function { function, captures } => Some((function, captures)),
+            Self::Cells { function, first, second } => {
+                slot[0] = Value::Cell(first.clone());
+                if let Some(value) = second { slot[1] = Value::Cell(value.clone()); }
+                Some((function, &slot[..1 + usize::from(second.is_some())]))
+            }
             Self::Scalar { function, kind, bits } => {
                 let count = Self::unpack_captures(*kind, *bits, slot, restore_scalar);
                 Some((function, &slot[..count]))
@@ -2366,8 +2396,16 @@ mod tests {
         assert!(matches!(empty, Callable::Function { captures, .. } if captures.capacity() == 0));
         let cell = Rc::new(RefCell::new(Value::Bool(false)));
         let shared = Callable::closure(2, &[Some(Value::Cell(cell.clone()))]);
-        assert!(matches!(shared, Callable::Function { captures, .. }
-            if matches!(&captures[0], Value::Cell(c) if Rc::ptr_eq(c, &cell))));
+        assert!(matches!(&shared, Callable::Cells { first, second: None, .. } if Rc::ptr_eq(first, &cell)));
+        assert_eq!(shared.signature(), Some((2, 1)));
+        let pair = Callable::closure(3, &[Some(Value::Cell(cell.clone())), Some(Value::Cell(cell.clone()))]);
+        assert_eq!(pair.signature(), Some((3, 2)));
+        let mut slots = [const { Value::Undefined }; 2];
+        let (_, captures) = pair.function(&mut slots).unwrap();
+        *cell.borrow_mut() = Value::Bool(true);
+        for capture in captures {
+            assert!(matches!(capture, Value::Cell(c) if Rc::ptr_eq(c, &cell) && *c.borrow() == Value::Bool(true)));
+        }
         let make = || Callable::closure(2, &[Some(Value::Number(42.))]);
         let mut roots: Vec<_> = (0..MAX_ASYNC).map(|_| owner.callable(make()).unwrap()).collect();
         assert_ne!(roots[0], roots[1]);
@@ -2643,6 +2681,10 @@ mod tests {
                     if seen.insert((1, Rc::as_ptr(&callable) as usize)) {
                         match &*callable {
                             Callable::GeneratorMethod(_) | Callable::IteratorMethod(_) | Callable::Scalar { .. } => {}
+                            Callable::Cells { first, second, .. } => {
+                                roots.push(Value::Cell(first.clone()));
+                                if let Some(cell) = second { roots.push(Value::Cell(cell.clone())); }
+                            }
                             Callable::Function { captures, .. } => {
                                 roots.extend(captures.iter().cloned())
                             }

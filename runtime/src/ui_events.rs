@@ -88,11 +88,10 @@ impl State {
         let Value::Callable(callback) = value else {
             return Err("widget event requires a callable closure".into());
         };
-        let mut slot = [const { Value::Undefined }; 2];
-        let Some((function, captures)) = callback.function(&mut slot) else {
+        let Some((function, count)) = callback.signature() else {
             return Err("widget event cannot bind a Promise resolver".into());
         };
-        if *function != declared.function() || captures.len() != declared.captures() {
+        if function != declared.function() || count != declared.captures() {
             return Err("widget event closure does not match its verified descriptor".into());
         }
         if declared.callback.is_some() {

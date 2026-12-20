@@ -519,6 +519,7 @@ impl Node {
         match value {
             Callable::Function { captures, .. } => !captures.iter().all(Self::leaf),
             Callable::Scalar { .. } => false,
+            Callable::Cells { .. } => !Self::LEAF_CELLS,
             Callable::Resolver { .. } => true,
             #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
             Callable::GeneratorMethod(_) => false,
@@ -637,6 +638,13 @@ impl Node {
                 #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
                 async_state::Callable::IteratorMethod(_)=>{},
                 async_state::Callable::Scalar { .. } => {}
+                async_state::Callable::Cells { first, second, .. } => {
+                    drop(value);
+                    if !Self::LEAF_CELLS {
+                        visitor(Self::Cell(first.clone()))?;
+                        if let Some(cell) = second { visitor(Self::Cell(cell.clone()))?; }
+                    }
+                }
                 async_state::Callable::Function { captures, .. } => {
                     for capture in captures {
                         value(capture)?;

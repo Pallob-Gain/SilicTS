@@ -805,7 +805,8 @@ impl Machine<'_> {
                     Value::Null
                 })
             }
-            async_state::Callable::Function { .. } | async_state::Callable::Scalar { .. } => {
+            async_state::Callable::Function { .. } | async_state::Callable::Scalar { .. }
+            | async_state::Callable::Cells { .. } => {
                 let mut slot = [const { Value::Undefined }; 2];
                 let (function, captures) = callable.function(&mut slot).unwrap();
                 let target = &self.functions[*function];

@@ -1803,8 +1803,7 @@ pub(super) fn invoke(op: Operation, args: &[Value], native: &mut NativeState) ->
             let Value::Callable(callable) = &args[0] else {
                 return Err("Thread.spawn requires a compiled function".into());
             };
-            let (async_state::Callable::Function { function, .. }
-                | async_state::Callable::Scalar { function, .. }) = &**callable else {
+            let Some((function, _)) = callable.signature() else {
                 return Err("Promise resolver cannot be a thread entry".into());
             };
             let core = args[1].number()?;
@@ -1852,7 +1851,7 @@ pub(super) fn invoke(op: Operation, args: &[Value], native: &mut NativeState) ->
                 graph,
                 worker.clone(),
                 group.clone(),
-                *function,
+                function,
                 core as i32,
                 priority as u32,
             )?;

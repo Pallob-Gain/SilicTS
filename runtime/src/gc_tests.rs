@@ -931,6 +931,24 @@ fn gc_traces_named_array_properties_and_clears_them_on_disposal() {
 }
 
 #[test]
+fn gc_inline_captures_count_duplicate_cell_owners_and_defer_borrows() {
+    let mut native = NativeState::default();
+    let cell = native.asynchronous.cell(Value::Undefined).unwrap();
+    let closure = async_state::Callable::closure(3, &[Some(cell.clone()), Some(cell.clone())]);
+    let callback = native.asynchronous.callable(closure).unwrap();
+    let Value::Cell(held) = cell else { unreachable!() };
+    *held.borrow_mut() = callback;
+    let weak = Rc::downgrade(&held);
+    assert_eq!(collect(&mut native).reclaimed_nodes, 0);
+    let guard = held.borrow_mut();
+    assert!(native.collect_cycles().deferred);
+    drop(guard);
+    drop(held);
+    assert!(collect(&mut native).reclaimed_nodes > 0);
+    assert!(weak.upgrade().is_none());
+}
+
+#[test]
 fn gc_mixed_cells_and_scalar_captures_skip_leaf_edges_then_rejoin_actual_cycles() {
     let mut native = NativeState::default();
     let root = array(&mut native);
