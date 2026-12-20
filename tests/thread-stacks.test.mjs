@@ -93,6 +93,51 @@ test('forwarded references and selected field reads use a temporary stack path w
 	assert.equal(result.maximumPathBytes, 32);
 });
 
+test('scalar record storage counts each target frame once and keeps the temporary allocation path outside call depth', () => {
+	const llvm = `define i32 @uvm_aot_fn_0(ptr %ctx) {
+ %body = alloca [32 x i8], align 8
+ %first = call ptr @uvm_aot_alloc_scalar(ptr %ctx, i32 4, i32 0)
+ %second = call ptr @uvm_aot_alloc_scalar(ptr %ctx, i32 65541, i32 0)
+ %child = call i32 @uvm_aot_fn_1(ptr %ctx)
+ ret i32 %child
+}
+define i32 @uvm_aot_fn_1(ptr %ctx) {
+ ret i32 0
+}
+`;
+	const object = elf([['uvm_aot_fn_0', 64], ['uvm_aot_fn_1', 96]]);
+	const frames = [
+		['uvm_aot_alloc_scalar', 64], machine('alloc_scalar', 112),
+		machine('assign', 96), machine('assignment_slot', 128),
+		['_ZN11uvm_runtime6values8Registry26try_reserve_bounded_struct17hdeadbeefE', 160],
+		['_ZN11uvm_runtime6values8Registry21reserve_native_struct17hdeadbeefE', 128],
+		['_RNvMs2_NtCs34o7mpix9yt_11uvm_runtime6valuesNtB5_8Registry20reserve_struct_quota', 144],
+		['_RNvMs2_NtCs34o7mpix9yt_11uvm_runtime6valuesNtB5_8Registry4room', 80],
+		['_ZN11uvm_runtime6values8Registry12check_growth17hdeadbeefE', 128],
+		['_ZN11uvm_runtime6values8Registry13storage_bytes17hdeadbeefE', 64],
+		['_ZN11uvm_runtime6values8Registry18scan_storage_bytes17hdeadbeefE', 48],
+		['_RNvMs1_NtNtCs34o7mpix9yt_11uvm_runtime5typed4heapNtB5_4Heap11reserve_for', 144],
+		['_RNvMNtNtCs34o7mpix9yt_11uvm_runtime5typed4heapNtB2_6Totals5words', 144],
+		['_ZN11uvm_runtime5typed4heap6Totals5words17hfaceE', 80],
+		['_ZN11uvm_runtime5typed4heap5Batch4take17hfeedE', 48],
+		['_ZN11uvm_runtime5typed4heap5Batch4page17hfeedE', 64],
+		['_ZN11uvm_runtime5typed4heap5Batch5start17hfeedE', 64],
+		['_ZN11uvm_runtime5typed4heap5Batch7publish17hfeedE', 112],
+		['_ZN11uvm_runtime5typed4list6Totals5words17hdeadbeefE', 512],
+		['_ZN11uvm_runtime6values8Registry10room_extra17hdeadbeefE', 512],
+	];
+	const measure = (ir, entries) => firmwareThreadStacks({ llvm: ir, object, runtimeArchive: archive(elf(entries)) });
+	const measured = measure(llvm, frames);
+	assert.deepEqual(measured.callPaths, { alloc_scalar: 64 + 112 + 128 + 144 + 80 + 128 + 64 + 48 });
+	assert.equal(measured.maximumPathBytes, 160, 'the emitted frame already includes surviving addressable locals');
+	assert.equal(measured.runtimeReserveBytes, 24576 + 768);
+	const fast = measure(llvm, frames.filter(([symbol]) => !symbol.includes('reserve_struct_quota')));
+	assert.deepEqual(fast.callPaths, { alloc_scalar: 64 + 112 + 160 + 144 + 48 + 64 + 144 });
+	assert.deepEqual(measure(llvm, [['uvm_aot_alloc_scalar', 256]]).callPaths, { alloc_scalar: 256 });
+	const unused = 'declare ptr @uvm_aot_alloc_scalar(ptr, i32, i32)\n' + llvm.replaceAll('alloc_scalar(', 'alloc_scalar_extra(');
+	assert.deepEqual(measure(unused, frames).callPaths, {});
+});
+
 test('callback input and generator frames stay live while temporary argument windows are reused', () => {
 	const result = runtimePlan(['invoke_method', 'generator_resume'], [
 		['uvm_aot_invoke_method', 64], machine('invoke_inputs', 160), machine('call_values', 96),

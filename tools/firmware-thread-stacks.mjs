@@ -180,6 +180,38 @@ function applicationFunctions(llvm, frames, mode) {
 	return result;
 }
 
+// Only count methods on the audited owners. In particular, words(), room()
+// and publish() also occur in unrelated SDK and runtime modules. Allow
+// legacy and v0 Rust names and take the largest emitted instance per method.
+function scalarAllocationBytes(runtimeFrames) {
+	const sizes = new Map();
+	const method = /^(?:_ZN|_RNv\w{1,64}_)11uvm_runtime(9execution|6values|5typed4heap)(?:NtB[a-zA-Z0-9]{0,12}_)?(7Machine|8Registry|4Heap|5Batch|6Totals)(\d{1,2})([a-z_]{1,32})(?:17h[a-f0-9]{1,16}E)?(?:\.llvm\.\d{1,20})?$/;
+	for (const [symbol, bytes] of runtimeFrames) {
+		const match = symbol.match(method);
+		if (!match || Number(match[3]) !== match[4].length) continue;
+		const key = match[1] + match[2] + '.' + match[4];
+		sizes.set(key, Math.max(sizes.get(key) ?? 0, bytes));
+	}
+	const machine = name => sizes.get('9execution7Machine.' + name) ?? 0;
+	const registry = name => sizes.get('6values8Registry.' + name) ?? 0;
+	const batch = name => sizes.get('5typed4heap5Batch.' + name) ?? 0;
+	// Batch::take can refill from a page and then publish. The page and
+	// publication never overlap. A single allocation goes straight to words.
+	const page = batch('page') + (sizes.get('5typed4heap6Totals.words') ?? 0);
+	const publish = batch('start') + batch('publish');
+	const reserve = (sizes.get('5typed4heap4Heap.reserve_for') ?? 0) +
+		Math.max(batch('new'), batch('take') + Math.max(page, publish));
+	// room can call check_growth, which can refresh the storage total.
+	// Quota checking finishes before the body is reserved. The first
+	// attempt, slow retry and final register assignment are alternatives.
+	const quota = registry('reserve_struct_quota') + registry('room') + registry('check_growth') +
+		registry('storage_bytes') + registry('scan_storage_bytes');
+	return (runtimeFrames.get('uvm_aot_alloc_scalar') ?? 0) + machine('alloc_scalar') + Math.max(
+		registry('try_reserve_bounded_struct') + reserve,
+		registry('reserve_native_struct') + Math.max(quota, reserve),
+		machine('assign') + machine('assignment_slot'));
+}
+
 // These helpers finish before entering another application frame, or run
 // after that frame unwinds. A borrowed window may take either the real call
 // or a guarded projection. Count the largest live chain once, including
@@ -233,6 +265,7 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 		paths.prepare_call = helpers.prepare_call;
 		paths.finish_call = finish;
 	} else {
+		if (/\bcall\s+ptr\s+@uvm_aot_alloc_scalar\(/.test(llvm)) paths.alloc_scalar = scalarAllocationBytes(runtimeFrames);
 		for (const [, name] of llvm.matchAll(/\bcall\s+(?:void|i32)\s+@uvm_aot_(\w+)\(/g)) {
 			if (Object.hasOwn(helpers, name)) paths[name] = helpers[name] + (runtimeFrames.get('uvm_aot_' + name) ?? 0);
 		}
