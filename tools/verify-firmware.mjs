@@ -328,7 +328,7 @@ export async function verifyFirmware(directory,tools) {
 		const llvm=await readFile(join(directory,'application.ll'),'utf8').catch(error=>{if(error.code==='ENOENT')return undefined;throw error;});
 		validateFirmwareIntegerLoops(undefined,{llvm});
 	}
-	if(manifest.cycleCollector!==undefined)validateFirmwareCycleCollector(manifest,description,symbols);
+	validateFirmwareCycleCollector(manifest,description,symbols);
 	if(manifest.ownerJobs!==undefined)validateFirmwareOwnerJobs(manifest,description,symbols);
 	if(manifest.entryScratch!==undefined)validateFirmwareEntryScratch(manifest,description,symbols);
 	if(manifest.nativeData!==undefined)validateFirmwareNativeData(manifest,description,symbols);

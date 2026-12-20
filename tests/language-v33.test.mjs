@@ -77,6 +77,10 @@ test('mixed programs filter only verified scalar cells and scalar collection ent
 	assert.deepEqual(firmwareCollectorLeaves(lowering, keys, []), ['cells']);
 	const manifest = {...lowering, mode:'aot', nativeLibraries:[], cycleCollector:'retained', collectorLeaves:['tables']};
 	validateFirmwareCycleCollector(manifest, cycle, '');
+	const { cycleCollector, ...withoutPolicy } = manifest;
+	const { collectorLeaves, ...withoutLeaves } = manifest;
+	assert.throws(() => validateFirmwareCycleCollector(withoutPolicy, cycle, ''), /policy disagrees/);
+	assert.throws(() => validateFirmwareCycleCollector(withoutLeaves, cycle, ''), /leaf types/);
 	assert.throws(() => validateFirmwareCycleCollector(manifest, keys, ''), /leaf types/);
 	assert.deepEqual(firmwareCollectorLeaves(lowering, cycle, [{}]), []);
 	assert.deepEqual(firmwareCollectorLeaves(lowering, {...cycle,nativeImports:[{name:'silicts.thread.spawn'}]}, []), []);
