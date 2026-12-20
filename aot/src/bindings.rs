@@ -70,39 +70,50 @@ pub(crate) fn stringify_layouts(
     });
     if sites.clone().next().is_none() { return Vec::new(); }
     let values = Values::new(function);
-    // Prefer the verifier's record proof, including across calls. For
-    // dynamic slots follow only a single reaching definition across moves.
-    let mut producer = vec![None; values.len()];
+    // The web of a live register contains every reaching definition,
+    // independent of register reuse. A joined value may select different
+    // descriptors. Generate a writer for each concrete producer and let the
+    // actual owner select the writer, including after a dynamic shape change.
+    let mut first = vec![None; values.len()];
+    let mut next = vec![None; function.blocks.len()];
     for (definition, id) in values.definitions(function) {
-        let pc = match definition {
-            Definition::Instruction(pc, 0) => pc,
-            _ => usize::MAX,
-        };
-        producer[id] = Some(if producer[id].is_none() { pc } else { usize::MAX });
+        if let Definition::Instruction(pc, 0) = definition {
+            next[pc] = first[id].replace(pc);
+        }
     }
-    let mut selected = Vec::new();
-    for (mut pc, mut reg) in sites {
-        let mut schema = false;
-        for _ in 0..24 {
-            if !schema {
-                if let Some(index) = exact(reg) { selected.push(index); break; }
-            }
-            let Some(id) = values.read(pc, reg) else { break };
-            let Some(source) = producer[id].and_then(|i| function.blocks.get(i)) else { break };
-            pc = source.pc;
-            match source.operation {
-                Value { opcode: 3, b, .. } => reg = b,
-                Value { opcode: 72, b, .. } if !schema => { selected.push(b); break; }
-                Value { opcode: 55, b: 209, c, .. } if !schema && c >> 16 == 2 => {
-                    schema = true;
-                    reg = (c & 0xffff) + 1;
+    let mut selected = std::collections::BTreeSet::new();
+    let mut visited = vec![[false; 2]; values.len()];
+    let mut pending: Vec<_> = sites.map(|(pc, reg)| (pc, reg, false)).collect();
+    while let Some((pc, reg, schema)) = pending.pop() {
+        let Some(id) = values.read(pc, reg) else { continue };
+        if !schema {
+            if let Some(index) = exact(reg) { selected.insert(index); }
+        }
+        // Distinguish a schema operand from a serialized application value.
+        // Each definition is walked at most twice, even through loop phis.
+        if std::mem::replace(&mut visited[id][schema as usize], true) { continue; }
+        let mut input = first[id];
+        while let Some(source) = input {
+            input = next[source];
+            match function.blocks[source].operation {
+                Value { opcode: 3, b, .. } => pending.push((source, b, schema)),
+                Value { opcode: 72, b, c, .. } if !schema => {
+                    selected.insert(b);
+                    // A nested record may itself contain records. The first
+                    // value is the prototype, which stringify never emits.
+                    let start = c & 0xffff;
+                    let count = (c >> 16).min(function.registers.saturating_sub(start));
+                    for field in 1..count { pending.push((source, start + field, false)); }
                 }
-                Value { opcode: 0, b, .. } if schema => { selected.push(b); break; }
-                _ => break,
+                Value { opcode: 55, b: 209, c, .. } if !schema && c >> 16 == 2 => {
+                    pending.push((source, (c & 0xffff) + 1, true));
+                }
+                Value { opcode: 0, b, .. } if schema => { selected.insert(b); }
+                _ => {}
             }
         }
     }
-    selected
+    selected.into_iter().collect()
 }
 
 fn entries(program: &Program) -> BTreeMap<usize, &Entry> {

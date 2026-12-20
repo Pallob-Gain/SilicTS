@@ -3212,32 +3212,25 @@ fn json_value(
             if seen.contains(&id) {
                 return Err("JSON cannot serialize a cyclic value".into());
             }
-            seen.push(id);
-            out.push('{');
+            let object = o.borrow();
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-            let encoded = json_encode::record(&o.borrow().properties, out, seen, depth)?;
+            let encoded = json_encode::record(id, &object.properties, out, seen, depth)?;
             #[cfg(all(target_os = "espidf", not(feature = "packed-records")))]
             let encoded = false;
             if !encoded {
-                let mut first = true;
-                for key in keys(value)? {
-                    let val = get(value, &key)?;
-                    #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
-                    if matches!(val,Value::Symbol(_)){continue;}
-                    if matches!(val, Value::Undefined | Value::Callable(_)) {
-                        continue;
+                seen.push(id);
+                out.push('{');
+                if !json_encode::ordinary(&object.properties, out, seen, depth)? {
+                    drop(object);
+                    let mut first = true;
+                    for key in keys(value)? {
+                        let val = get(value, &key)?;
+                        json_encode::append(&mut first, &key, &val, out, seen, depth)?;
                     }
-                    if !first {
-                        out.push(',');
-                    }
-                    first = false;
-                    super::json_string(out, &key);
-                    out.push(':');
-                    json_value(&val, out, seen, depth + 1)?;
                 }
+                out.push('}');
+                seen.pop();
             }
-            out.push('}');
-            seen.pop();
         }
         Value::Array(a) => {
             let id = Rc::as_ptr(a) as usize;

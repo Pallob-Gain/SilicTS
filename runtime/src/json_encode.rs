@@ -32,17 +32,22 @@ impl FixedEncoder {
         Self { fields, write }
     }
 
-    /// Only the registration generator uses this. Small fixed records get
-    /// straight-line calls with literal kinds. The fields and UTF-8 keys
-    /// already exist in the linked descriptor and are never duplicated.
+    /// Only the registration generator uses this. Group adjacent fields of
+    /// the same kind into one bounded loop. Limit the number of emitted calls
+    /// per layout, not its field count. Keys stay in the linked descriptor.
     #[cfg(not(target_os = "espidf"))]
     pub fn registration(fields: &[(String, u8)], table: &str, class_id: u16) -> Option<String> {
-        if fields.is_empty() || fields.len() > 8 { return None; }
         let layout = crate::record_layout::Layout::new(fields.to_vec()).ok()?;
         if !layout.json_ordered { return None; }
         let mut body = String::new();
-        for &(_, kind) in fields {
-            writeln!(body, "                writer.field::<{kind}>()?;").unwrap();
+        for (index, run) in fields.chunk_by(|a, b| a.1 == b.1).enumerate() {
+            if index == 8 { return None; }
+            let kind = run[0].1;
+            if run.len() == 1 {
+                writeln!(body, "                writer.field::<{kind}>()?;").unwrap();
+            } else {
+                writeln!(body, "                writer.run::<{kind}>({})?;", run.len()).unwrap();
+            }
         }
         Some(format!("{{\n            static PLAN: uvm_runtime::aot::FixedEncoder = uvm_runtime::aot::FixedEncoder::new({table}, |writer| {{\n{body}                Ok(())\n            }});\n            uvm_runtime::aot::FixedLayout::encoded(&PLAN, {class_id})\n        }}"))
     }
@@ -68,6 +73,12 @@ impl RecordWriter<'_> {
         self.out.push('"');
         self.out.push_str(&field.key);
         self.out.push_str("\":");
+    }
+
+    #[inline]
+    pub fn run<const KIND: u8>(&mut self, count: usize) -> Result<()> {
+        for _ in 0..count { self.field::<KIND>()?; }
+        Ok(())
     }
 
     // Index and order are internal. The callback cannot skip getters or
@@ -105,6 +116,7 @@ impl RecordWriter<'_> {
 // JSON and later shape changes automatically return to general enumeration.
 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
 pub(super) fn record(
+    id: usize,
     props: &Properties,
     out: &mut String,
     seen: &mut Vec<usize>,
@@ -116,6 +128,14 @@ pub(super) fn record(
         _ => return Ok(false),
     };
     if !layout.json_ordered { return Ok(false); }
+    // Scalar and string-only leaves cannot form a cycle. Avoid allocating
+    // the active path stack unless a recursive value actually exists.
+    let recursive = fields.recursive();
+    if recursive { seen.push(id); }
+    if fields.len() == layout.len() {
+        out.reserve(layout.json_capacity().min(MAX_STRING_BYTES.saturating_sub(out.len())));
+    }
+    out.push('{');
     let mut writer = RecordWriter { fields, out, seen, depth, first: true };
     // An object still under construction may have only a prefix present.
     if let Some(plan) = layout.encoder().filter(|_| writer.fields.len() == layout.len()) {
@@ -124,7 +144,51 @@ pub(super) fn record(
     } else {
         while writer.fields.len() != 0 { writer.field::<0>()?; }
     }
+    out.push('}');
+    if recursive { seen.pop(); }
     Ok(true)
+}
+
+// Plain shaped and open-key records already contain both the names and
+// values. Keep their references borrowed instead of materializing an
+// Object.keys array, sorting it and looking every slot up a second time.
+// Any accessor or array-index key requiring reordering falls back before
+// the first byte. Non-enumerable fields do not participate in key order.
+pub(super) fn ordinary(
+    props: &Properties, out: &mut String, seen: &mut Vec<usize>, depth: usize,
+) -> Result<bool> {
+    let mut last_index = None;
+    let mut strings = false;
+    for entry in props {
+        if !entry.enumerable { continue; }
+        if entry.accessor { return Ok(false); }
+        if let Some(index) = array_index(entry.key) {
+            if strings || last_index.is_some_and(|old| old >= index) { return Ok(false); }
+            last_index = Some(index);
+        } else {
+            strings = true;
+        }
+    }
+    let mut first = true;
+    for entry in props {
+        if !entry.enumerable { continue; }
+        append(&mut first, entry.key, &entry.value, out, seen, depth)?;
+    }
+    Ok(true)
+}
+
+pub(super) fn append(
+    first: &mut bool, key: &str, value: &Value, out: &mut String, seen: &mut Vec<usize>, depth: usize,
+) -> Result<()> {
+    #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+    if matches!(value, Value::Symbol(_)) { return Ok(()); }
+    if matches!(value, Value::Undefined | Value::Callable(_)) { return Ok(()); }
+    if !*first { out.push(','); }
+    *first = false;
+    crate::json_string(out, key);
+    out.push(':');
+    json_value(value, out, seen, depth + 1)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -204,6 +268,62 @@ mod tests {
                 assert_eq!(encode(&native, depth, prefix), expected);
             }
         }
+    }
+
+    #[test]
+    fn borrowed_fields_preserve_order_escaping_omission_and_recursive_identity() {
+        let mut registry = Registry::default();
+        for (input, expected) in [
+            (r#"{"first":1,"1":2,"0":3}"#, r#"{"0":3,"1":2,"first":1}"#),
+            (r#"{"0":1,"1":2,"z":3,"a":4}"#, r#"{"0":1,"1":2,"z":3,"a":4}"#),
+            (r#"{"x":0,"y":2,"x":1,"q\"":"\n"}"#, r#"{"x":1,"y":2,"q\"":"\n"}"#),
+            (r#"{"f":0,"a":1,"g":2,"b":3,"h":4,"c":5,"i":6,"d":7,"j":8}"#,
+             r#"{"f":0,"a":1,"g":2,"b":3,"h":4,"c":5,"i":6,"d":7,"j":8}"#),
+        ] {
+            let record = registry.parse_json(input, 0).unwrap();
+            registry.put_data(object(&record).unwrap(), "skip", Value::Undefined, 0).unwrap();
+            assert_eq!(registry.operation(128, &[&record], 0).unwrap().display(), expected);
+        }
+        let layout = LayoutRef::new(Layout::new(vec![("nested".into(), 13)]).unwrap());
+        let owner = registry.new_struct(&layout, &Value::Null, &[Some(Value::Null)], 0).unwrap();
+        let mut out = String::new();
+        let mut seen = Vec::new();
+        json_value(&owner, &mut out, &mut seen, 0).unwrap();
+        assert_eq!(seen.capacity(), 0);
+        assert_eq!(out, r#"{"nested":null}"#);
+        registry.put_data(object(&owner).unwrap(), "nested", owner.clone(), 0).unwrap();
+        assert!(registry.operation(128, &[&owner], 0).unwrap_err().contains("cyclic"));
+        registry.put_data(object(&owner).unwrap(), "nested", Value::Undefined, 0).unwrap();
+        assert_eq!(registry.operation(128, &[&owner], 0).unwrap().display(), "{}");
+    }
+
+    #[test]
+    fn generated_runs_bound_code_size_and_recheck_each_field() {
+        let wide: Vec<_> = (0..64).map(|i| (format!("key{i}"), 6)).collect();
+        let code = FixedEncoder::registration(&wide, "FIELDS", 0).unwrap();
+        assert!(code.contains("writer.run::<6>(64)?;"));
+        assert_eq!(code.matches("writer.run").count(), 1);
+        let alternating: Vec<_> = (0..9).map(|i| (format!("key{i}"), 5 + i % 2)).collect();
+        assert!(FixedEncoder::registration(&alternating, "FIELDS", 0).is_none());
+        static FIELDS: &[FixedField] = &[
+            FixedField::new("a", 13, 0), FixedField::new("b", 13, 1),
+            FixedField::new("c", 12, 0),
+        ];
+        static GOOD: FixedEncoder = FixedEncoder::new(FIELDS, |w| {
+            w.run::<13>(2)?;
+            w.field::<12>()
+        });
+        static BAD: FixedEncoder = FixedEncoder::new(FIELDS, |w| w.run::<13>(3));
+        static GOOD_LAYOUT: crate::aot::FixedLayout = crate::aot::FixedLayout::encoded(&GOOD, 0);
+        static BAD_LAYOUT: crate::aot::FixedLayout = crate::aot::FixedLayout::encoded(&BAD, 0);
+        let fields = [Some(Value::Undefined), Some(Value::String("b".into())), Some(Value::Bool(true))];
+        let mut registry = Registry::default();
+        let mut encode = |layout| {
+            let value = registry.new_struct(&LayoutRef::Fixed(layout), &Value::Null, &fields, 0).unwrap();
+            registry.operation(128, &[&value], 0)
+        };
+        assert_eq!(encode(&GOOD_LAYOUT.layout).unwrap().display(), r#"{"b":"b","c":true}"#);
+        assert!(encode(&BAD_LAYOUT.layout).unwrap_err().contains("invalid JSON record encoder"));
     }
 
     #[test]

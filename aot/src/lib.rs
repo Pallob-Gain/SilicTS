@@ -786,6 +786,23 @@ mod size_tests {
     }
 
     #[test]
+    fn writers_follow_nested_constructors_and_joined_producers_without_selecting_prototypes() {
+        use Operation::*;
+        let f = suspension_fixture(&[
+            Value { opcode: 72, a: 2, b: 99, c: 2 << 16 },
+            Branch { register: 0, when_false: 4 },
+            Value { opcode: 72, a: 3, b: 11, c: 2 << 16 },
+            Jump { target: 5 },
+            Value { opcode: 72, a: 3, b: 12, c: 2 << 16 },
+            Value { opcode: 72, a: 4, b: 13, c: (2 << 16) | 2 },
+            Value { opcode: 55, a: 5, b: 128, c: (1 << 16) | 4 },
+            Return { register: 5 },
+        ], false);
+        let writers = crate::bindings::stringify_layouts(&f, |reg| (reg == 4).then_some(13));
+        assert_eq!(writers, vec![11, 12, 13]);
+    }
+
+    #[test]
     fn physical_suspensions_shift_and_merge_only_on_fixed_output() {
         use uvm_runtime::aot::FixedFunction;
         let source = vec![

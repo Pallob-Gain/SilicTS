@@ -185,7 +185,7 @@ impl FixedJsonSchema {
             Ok(format!("S::text(FIXED_IMAGE, {offset}, {len})"))
         };
         let mut rows = String::new();
-        for (index, node) in schema.nodes.iter().enumerate() {
+        for node in schema.nodes.iter() {
             let entry = match node {
                 Node::Any => "Any".into(),
                 Node::Bool => "Bool".into(),
@@ -230,7 +230,7 @@ impl FixedJsonSchema {
                     let direct = obj.direct.as_ref().map(|d|
                         (d.key_bytes, d.shape_len, d.required_count, d.alternate.is_some()));
                     let layout = if layout.is_empty() { "None".into() } else {
-                        let init = obj.layout.as_ref().filter(|_| encode && index + 1 == schema.nodes.len())
+                        let init = obj.layout.as_ref().filter(|_| encode)
                             .and_then(|plan| {
                                 let fields: Vec<_> = plan.fields().iter()
                                     .map(|f| (f.key.to_string(), f.kind)).collect();
@@ -254,6 +254,17 @@ impl FixedJsonSchema {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoding_reaches_packed_records_inside_typed_arrays() {
+        // Array<{ x: i32, y: i32 }> places the layout on a child node.
+        let wire = [1, 0, 3, 0, 4, 6, 6, 2, 0,
+            1, 0, b'x', 0, 0, 0, 1, 0, b'y', 0, 0, 0, 5, 1, 0];
+        let code = FixedJsonSchema::registration_with_encoding(&wire, 100, true).unwrap();
+        assert!(code.contains("writer.run::<6>(2)?;"));
+        let decode_only = FixedJsonSchema::registration(&wire, 100).unwrap();
+        assert!(!decode_only.contains("writer."));
+    }
 
     #[test]
     fn generated_plans_share_field_names_but_not_mutable_caches() {

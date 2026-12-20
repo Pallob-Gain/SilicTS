@@ -171,6 +171,13 @@ impl Layout {
             body_charge: Self::body_charge(fields.len(), keys) as u16 }
     }
     #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+    pub(crate) fn json_capacity(&self) -> usize {
+        // Reserve key bytes, punctuation, and a small decimal per field
+        // without walking keys. Long values can grow the String normally.
+        let keys = usize::from(self.body_charge) - Self::body_charge(self.len(), 0);
+        keys + 9 * self.len() + 2
+    }
+    #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
     pub(crate) fn encoder(&self) -> Option<&'static super::aot::FixedEncoder> {
         match self.fields {
             Fields::Encoded(plan) => Some(plan),
@@ -255,6 +262,11 @@ impl<'a> JsonFields<'a> {
     }
     #[inline]
     pub(crate) fn len(&self) -> usize { self.fields.len() }
+
+    #[inline]
+    pub(crate) fn recursive(&self) -> bool {
+        self.roots.iter().any(|v| matches!(v, Value::Object(_) | Value::Array(_)))
+    }
 
     #[inline]
     pub(crate) fn next<const KIND: u8>(&mut self) -> Option<(&'a Field, JsonSlot<'a>)> {
