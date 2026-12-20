@@ -44,6 +44,54 @@ async function check(t, source, functionName = 'consume') {
 	return ops;
 }
 
+test('small awaited scalar calls evaluate const locals once and retain the await boundary', { timeout: 360000 }, async t => {
+	const source = `
+async function square(n: int): Promise<int> {
+	const bias = n + 2;
+	const product: int = bias * bias;
+	return product - n;
+}
+async function constant(): Promise<int> { return 7; }
+async function consume() {
+	let input = 2;
+	const bias = 12;
+	Promise.resolve(1).then(value => console.log('peer', value));
+	const first = await square(++input);
+	let sum = 0;
+	for (let i = 0; i < 4; i++) sum += await square(i);
+	console.log(first, input, sum, bias, await constant());
+}
+await consume();
+`;
+	const ops = await check(t, source);
+	assert.equal(ops.filter(op => op === OP.AWAIT).length, 3);
+	assert.ok(!ops.includes(OP.ASYNC_CALL));
+	await compareTyped(t, source, ['peer 1', '22 3 48 12 7'], ir => {
+		// Only startup still calls consume. Both loop and straight-line
+		// scalar results use the caller's continuations.
+		assert.equal([...ir.matchAll(/call i32 @uvm_aot_async_call\(/g)].length, 1);
+		assert.match(ir, /call i32 @uvm_aot_await\(/);
+	});
+});
+
+test('awaited scalar inlining keeps effects, mutable bindings and possible rejections inside the callee', async t => {
+	const ops = await check(t, `
+async function effect(n: int): Promise<int> { const k = n + 1; console.log('called', k); return k; }
+async function division(n: int): Promise<int> { const k = n / 2; return k; }
+async function mutable(n: int): Promise<int> { let k = n + 1; return k; }
+async function large(n: int): Promise<int> { const k = n + 1; return k * k + k * n; }
+async function consume() {
+	console.log(await effect(2), await division(8), await mutable(5), await large(2));
+}
+await consume();
+`);
+	// The later register proof can still select synchronous native calls
+	// for the last two bodies. Neither body is duplicated into the caller.
+	assert.deepEqual(ops.filter(op => op === OP.CALL || op === OP.ASYNC_CALL),
+		[OP.ASYNC_CALL, OP.ASYNC_CALL, OP.CALL, OP.CALL]);
+	assert.equal(ops.filter(op => op === OP.AWAIT).length, 4);
+});
+
 test('direct private async helpers share module cells through argument effects, suspension and rejection', { timeout: 360000 }, async t => {
 	const source = `
 let shared = 1;

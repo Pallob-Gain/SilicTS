@@ -13,6 +13,24 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - **Copy of the overnight journal:** [status/overnight-report.md](status/overnight-report.md). The original, `out/overnight-report.md` in the main checkout, is local and not in the repository. Where this file cites `out/overnight-report.md`, read the copy.
 
+## NG8 small scalar async calls (2026-12-20 UTC)
+
+- An immediately awaited arithmetic helper can now contain up to two
+  local const declarations. The caller evaluates each initializer once
+  after validating the complete body. Constant returns can take zero
+  arguments. The previous limits of three arithmetic operations and
+  two inline sites still apply. A caller's await stays in the package.
+- A shadowed name, repeated local use, argument mutation and an earlier
+  reaction passed the targeted checks. The linked case matched the
+  interpreter under both native modes. The fallback fixture initially
+  expected four async calls. Inspection showed the later register proof
+  independently selected two ordinary calls. The corrected test checks
+  the two async calls, two ordinary calls and all four awaits.
+- In the isolated scalar probe the compiler removes the ready function
+  and its async call. Direct and bare-await controls use the same input
+  sequence. This eligibility does not cover escaping Promises, real I/O
+  or a function that may throw before returning.
+
 ## NG8 scalar call comparison (2026-12-20 UTC)
 
 Added an isolated benchmark for inline arithmetic, a direct function,

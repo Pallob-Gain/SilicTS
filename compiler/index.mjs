@@ -1796,11 +1796,11 @@ class FunctionCompiler {
 			callee.receivesThis || callee.recordSignature || callee.parameterDispatch?.length ||
 			!ts.isAwaitExpression(call.parent) || call.parent.expression !== call ||
 			!ts.isFunctionDeclaration(declaration) || declaration.typeParameters ||
-			!declaration.body || declaration.body.statements.length !== 1 ||
-			!args.length || args.length > 3 || args.length !== call.arguments.length ||
+			!declaration.body || declaration.body.statements.length > 3 ||
+			args.length > 3 || args.length !== call.arguments.length ||
 			args.length !== declaration.parameters.length || (callee.inlineSites ?? 0) >= 2) return;
-		const statement = declaration.body.statements[0], c = this.compiler;
-		if (!ts.isReturnStatement(statement) || !statement.expression) return;
+		const statements = declaration.body.statements, statement = statements.at(-1), c = this.compiler;
+		if (!statement || !ts.isReturnStatement(statement) || !statement.expression) return;
 		const result = statement.expression;
 		const kind = machineFieldKind(c, call.parent, false);
 		if (!kind || kind !== machineFieldKind(c, result)) return;
@@ -1814,7 +1814,10 @@ class FunctionCompiler {
 			values.set(symbol, args[i]);
 		}
 		const previous = this.expressionValues, replacements = new Map(previous);
-		let budget = 3;
+		// Prove the whole body before emitting any initializer. A use refers
+		// to the original binding, even when the caller shadows its name.
+		const known = new Set(values.keys()), steps = [];
+		let reads = [], budget = 3;
 		function safe(expr) {
 			// Explicit checked conversions, division, property reads and
 			// function calls retain the original async exception boundary.
@@ -1826,9 +1829,9 @@ class FunctionCompiler {
 			if (ts.isParenthesizedExpression(expr)) return safe(expr.expression);
 			if (ts.isNumericLiteral(expr)) return true;
 			if (ts.isIdentifier(expr)) {
-				const value = values.get(c.resolveSymbol(expr));
-				if (value === undefined) return false;
-				replacements.set(expr, value);
+				const symbol = c.resolveSymbol(expr);
+				if (!known.has(symbol)) return false;
+				reads.push([expr, symbol]);
 				return true;
 			}
 			if (!ts.isBinaryExpression(expr) || --budget < 0 || !operations.has(expr)) return false;
@@ -1836,11 +1839,30 @@ class FunctionCompiler {
 			return [k.PlusToken, k.MinusToken, k.AsteriskToken, k.BarToken, k.AmpersandToken,
 				k.CaretToken].includes(op) && safe(expr.left) && safe(expr.right);
 		}
+		for (const local of statements.slice(0, -1)) {
+			if (!ts.isVariableStatement(local) || local.modifiers?.length) return;
+			const list = local.declarationList;
+			if ((list.flags & ts.NodeFlags.BlockScoped) !== ts.NodeFlags.Const || list.declarations.length !== 1) return;
+			const d = list.declarations[0];
+			if (!ts.isIdentifier(d.name) || !d.initializer) return;
+			const symbol = c.resolveSymbol(d.name), type = bindings.get(d);
+			if (!symbol || known.has(symbol) || !type || (c.machine.kind(type) || 10) !== machineFieldKind(c, d.initializer) ||
+				!safe(d.initializer)) return;
+			known.add(symbol);
+			steps.push({ symbol, expr: d.initializer, reads });
+			reads = [];
+		}
 		if (!safe(result)) return;
 		callee.inlineSites = (callee.inlineSites ?? 0) + 1;
 		this.expressionValues = replacements;
-		try { return this.expression(result); }
-		finally { this.expressionValues = previous; }
+		try {
+			for (const step of steps) {
+				for (const [node, symbol] of step.reads) replacements.set(node, values.get(symbol));
+				values.set(step.symbol, this.expression(step.expr));
+			}
+			for (const [node, symbol] of reads) replacements.set(node, values.get(symbol));
+			return this.expression(result);
+		} finally { this.expressionValues = previous; }
 	}
 	inlineArithmetic(callee, declaration, args, node) {
 		if (!this.loops.length || this.fixedRegisters || callee.captureCount ||
