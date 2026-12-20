@@ -362,6 +362,12 @@ impl<'a> Proof<'a> {
                     // Typed, total scalar arithmetic cannot publish, transfer
                     // or release a reference. Never infer this from the
                     // operation alone: Dyn operands can throw on conversion.
+                    60 if matches!((use_op.c >> 8) & 255, 6 | 15)
+                        && use_op.c >> 16 == 0 && (1..=9).contains(&(use_op.c & 255))
+                        && (use_op.c as u8 != 9 || (use_op.c >> 8) & 255 == 6)
+                        && f.register_reps.as_ref().is_some_and(|reps|
+                            [use_op.a, use_op.b].into_iter().all(|r|
+                                reps.get(r) == Some(&Rep::Primitive(use_op.c as u8)))) => continue,
                     60 if matches!((use_op.c >> 8) & 255, 1..=3 | 7..=9)
                         && (1..=9).contains(&(use_op.c & 255))
                         && (use_op.c as u8 != 9 || (use_op.c >> 8) & 255 <= 3)
@@ -1050,7 +1056,16 @@ mod tests {
         let add = |b, c:usize| op(60, 2, b, (c << 16) | 0x106);
         let read = || op(73, 2, 1, 6 << 16);
         assert_eq!(candidates(vec![copy(), read(), add(2, 2), read(), finish()]), [(0, 3)]);
-        for bad in [add(0, 2), add(2, 1), op(60, 2, 2, (2 << 16) | 0x406),
+        for word in [0x606, 0xf06] {
+            assert_eq!(candidates(vec![copy(), read(), op(60, 2, 2, word), read(), finish()]), [(0, 3)]);
+        }
+        // A second operand on a unary instruction is invalid even before
+        // lifetime analysis. The AOT mutation test checks it independently.
+        let malformed = function(vec![copy(), read(), op(60, 2, 2, 0x20606), read(), finish()], 4);
+        let error = verify_function_full(&malformed, 1, 0, None, 38, 1, &[Some(2)], &[]).unwrap_err();
+        assert!(error.contains("invalid instruction in test at 2"));
+        for bad in [op(60, 2, 0, 0xf06), op(60, 2, 2, 0x605),
+                    add(0, 2), add(2, 1), op(60, 2, 2, (2 << 16) | 0x406),
                     op(60, 2, 2, (2 << 16) | 0x105)] {
             assert!(candidates(vec![copy(), read(), bad, read(), finish()]).is_empty());
         }

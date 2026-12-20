@@ -129,16 +129,18 @@ fn verify(f: &Function, pc: usize, read: usize) -> Option<Loan> {
                     && a != owner && a < f.registers && (last || scalar(a)) => {}
             Operation::Value { opcode: 0, a, .. } if !last && scalar(a) => {}
             Operation::Value { opcode: 60, a, b, c } if !last => {
-                // Only total binary operations with exact physical tags.
-                // No checked conversion, shift, division or reference operand.
+                // Only total operations on exact physical tags. Unary NEG and
+                // NOT encode zero in the high word, never a read of r0.
                 let kind = c as u8;
-                match (c >> 8) & 255 {
-                    1..=3 if (1..=9).contains(&kind) => {}
-                    7..=9 if (1..=8).contains(&kind) => {}
+                let unary = match (c >> 8) & 255 {
+                    1..=3 if (1..=9).contains(&kind) => false,
+                    7..=9 if (1..=8).contains(&kind) => false,
+                    6 if (1..=9).contains(&kind) => true,
+                    15 if (1..=8).contains(&kind) => true,
                     _ => return None,
-                }
-                if ![a, b, c >> 16].into_iter().all(|r|
-                    scalar(r) && f.verified_tags[r] == Some(kind + 5)) {
+                };
+                let exact = |r| scalar(r) && f.verified_tags[r] == Some(kind + 5);
+                if !exact(a) || !exact(b) || (if unary { c >> 16 != 0 } else { !exact(c >> 16) }) {
                     return None;
                 }
             }
@@ -263,7 +265,14 @@ mod tests {
             assert_eq!(apply(0, &mut f, &[(1, 5)]), 1);
             assert_eq!(f.blocks[4].operation, value(60, 3, 2, word));
         }
-        for changed in [value(60, 3, 2, 0x30406), value(60, 3, 2, 0x30105),
+        for word in [0x606, 0xf06] {
+            let mut f = span();
+            f.blocks[4].operation = value(60, 3, 2, word);
+            assert_eq!(apply(0, &mut f, &[(1, 5)]), 1);
+        }
+        for changed in [value(60, 3, 2, 0x30606), value(60, 3, 2, 0x30f06),
+                        value(60, 3, 0, 0x606), value(60, 3, 2, 0xf09),
+                        value(60, 3, 2, 0x30406), value(60, 3, 2, 0x30105),
                         value(60, 3, 0, 0x30106), value(60, 3, 2, 0x10106),
                         value(60, 1, 2, 0x30106), value(60, 3, 2, 0x40106)] {
             let mut f = span();
