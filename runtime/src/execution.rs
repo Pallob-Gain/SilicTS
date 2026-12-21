@@ -1827,12 +1827,24 @@ impl Machine<'_> {
             || !self.native.external_storage_stable() || !self.native.gc_quiet_after(0)
         { return None; }
         let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
-        let bound = self.native.retained_storage_bound(&mut self.retained_storage);
+        // Avoid entering the full owner scan on a cached bound. External
+        // bytes are still sampled before advancing a single row.
+        let bound = match self.retained_storage {
+            Some(cached) => cached + self.native.external_retained_storage_bytes(),
+            None => self.native.retained_storage_bound(&mut self.retained_storage),
+        };
         if active.saturating_add(bound) > MAX_STRING_STORAGE_BYTES { return None; }
         let (ptr, word) = collections::cursor_window_with_alias(&self.registers, source, count, alias)?;
         // Keep the same first scalar as the unfused register handoff.
         // The optional-read proof excludes managed reads on later trips.
-        self.registers[dst] = Some(Value::from(word as i32));
+        // The preflight above permits only an empty slot or an i32, and
+        // the window borrows the register slice immutably. Updating just
+        // the payload avoids a generic managed destructor on first access.
+        match &mut self.registers[dst] {
+            Some(Value::Primitive(6, bits)) => bits.0 = u64::from(word),
+            empty @ None => *empty = Some(Value::from(word as i32)),
+            _ => unreachable!(),
+        }
         Some(ptr)
     }
 
@@ -4740,6 +4752,17 @@ mod accounting_tests {
             }
             assert_eq!(m.registers[4], Some(Value::from(-3i32)));
             assert_eq!(m.repeat_cursor_word(4, 3, 6), Some(19));
+            // Fresh cursor with a known local alias, empty destination
+            // and an uncached bound. A second window reuses the bound.
+            m.build_collection::<173>(3, 0).unwrap();
+            m.assign(5, m.registers[3].clone().unwrap()).unwrap();
+            assert!(m.registers[7].is_none());
+            m.retained_storage = None;
+            assert!(m.cursor_window(3, 7, 2, 5).is_some());
+            assert_eq!(m.registers[7], Some(Value::from(-3i32)));
+            assert!(m.retained_storage.is_some());
+            assert!(m.cursor_window(5, 7, 1, 3).is_some());
+            assert_eq!(m.registers[7], Some(Value::from(19i32)));
         });
     }
 

@@ -871,6 +871,8 @@ pub(super) fn cursor_window_with_alias(
     let pair = owners == 2 && source != alias
         && matches!(registers.get(alias), Some(Some(Value::Iterator(other))) if Rc::ptr_eq(cursor, other));
     if owners > 1 && !pair {
+        #[cfg(target_os = "espidf")]
+        std::hint::cold_path();
         // The source register already accounts for one strong reference.
         // A temporary copied into a later local can stop at the first owner.
         // Compare slot addresses as well as Rc targets to avoid counting
@@ -893,7 +895,9 @@ pub(super) fn cursor_window_with_alias(
         _ => return None,
     };
     let table = table.borrow();
-    let first = table.position(&state);
+    // An iterator at index zero always starts at the first live row,
+    // even after deletions. Only a later window needs the sequence search.
+    let first = if state.index == 0 { 0 } else { table.position(&state) };
     let end = first.checked_add(count)?;
     if let Entries::SmallSet(set) = &table.entries {
         if !key || set.keys != 6 || end > usize::from(set.len) || !set.dense() { return None; }
