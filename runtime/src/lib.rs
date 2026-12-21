@@ -4127,6 +4127,7 @@ impl Runtime {
             self.compiled.as_ref(),
             &mut self.entry_scratch,
         );
+        self.native.values.finish_json_turn();
         if let Err(error) = result {
             self.fail(Failure::execution(error, "async"));
         } else if let Err(error) = self.flush(Some(&changed)) {

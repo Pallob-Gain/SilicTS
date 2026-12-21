@@ -111,6 +111,39 @@ export function machineExpressions(validator, declarations, options) {
 		const kind = annotated(value);
 		if (kind && kind === annotated(typeAt(node))) return kind;
 	}
+	// The write solver runs before the general expression pass. Recover
+	// only widths that need no provisional bindings or contextual typing.
+	// TS has already widened these literals to number[] by this point.
+	const literalWidths = new WeakMap();
+	function integerArrayWidth(source) {
+		let node = unwrap(source);
+		const seen = new Set();
+		while (ts.isIdentifier(node)) {
+			const decl = symbolOf(node)?.valueDeclaration;
+			if (!decl || !ts.isVariableDeclaration(decl) || !ts.isVariableDeclarationList(decl.parent)
+				|| !(decl.parent.flags & ts.NodeFlags.Const) || decl.type || ts.getJSDocType(decl)
+				|| !decl.initializer || seen.has(decl) || decl.getSourceFile() !== source.getSourceFile()) return;
+			seen.add(decl);
+			node = unwrap(decl.initializer);
+		}
+		if (!ts.isArrayLiteralExpression(node) || js(node) || !node.elements.length
+			|| checker.getContextualType(node)) return;
+		if (!literalWidths.has(node)) {
+			const terms = node.elements.map(item => constant(item));
+			const width = terms.every(t => t && t.family !== 'floating') ? underlyingType(terms) : undefined;
+			literalWidths.set(node, width);
+		}
+		return literalWidths.get(node);
+	}
+	function removedIntegerWidth(node) {
+		if (!ts.isCallExpression(node) || node.arguments.length || node.questionDotToken) return;
+		const prop = unwrap(node.expression);
+		if (!ts.isPropertyAccessExpression(prop) || prop.questionDotToken ||
+			!['pop', 'shift'].includes(prop.name.text)) return;
+		const decl = checker.getResolvedSignature(node)?.declaration;
+		if (decl?.parent?.name?.text === 'Array' && builtins?.isOwnedSource(decl.getSourceFile()) &&
+			checker.isArrayType(typeAt(prop.expression))) return integerArrayWidth(prop.expression);
+	}
 	function leaf(node) {
 		if (ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node)) {
 			const kind = dictionaryWidth(node);
@@ -125,18 +158,26 @@ export function machineExpressions(validator, declarations, options) {
 			if (array?.type && !ts.isFunctionLike(array))
 				return annotated(indexType(checker.getTypeFromTypeNode(array.type)));
 			if (builtins?.isType(typeAt(base), 'Float64Array')) return 'f64';
+			const width = integerArrayWidth(base);
+			if (width) return width;
 		}
 		const decl = symbolOf(node)?.valueDeclaration;
 		if (decl && ts.isParameter(decl) && contexts.has(decl)) return contexts.get(decl);
+		if (decl && ts.isVariableDeclaration(decl) && !decl.type && ts.isVariableDeclarationList(decl.parent)
+			&& (decl.parent.flags & ts.NodeFlags.Const) && ts.isForOfStatement(decl.parent.parent)
+			&& !decl.parent.parent.awaitModifier) {
+			const width = integerArrayWidth(decl.parent.parent.expression);
+			if (width) return width;
+		}
 		if (decl?.type && !ts.isFunctionLike(decl)) return declared(decl) ?? annotated(typeAt(node));
 		if (ts.isCallExpression(node)) {
 			const signature = checker.getResolvedSignature(node);
-			if (signature?.declaration?.type) return annotated(signature.getReturnType());
+			if (signature?.declaration?.type) return removedIntegerWidth(node) ?? annotated(signature.getReturnType());
 		}
 	}
 	const seeds = new Map();
 	const bindings = guarded(undefined, () => inferConstantBindings(validator, declarations, {
-		constant, builtins, typeOf: leaf, inferUninitialized: true, contexts, seeds,
+		constant, builtins, typeOf: leaf, removedIntegerWidth, inferUninitialized: true, contexts, seeds,
 	})) ?? new Map();
 	function fractionalWrite(node) {
 		const c = constant(node);
@@ -1049,6 +1090,10 @@ export function machineExpressions(validator, declarations, options) {
 			}
 		}
 		if (indirect?.result) return indirect.result;
+		if (name === 'pop' || name === 'shift') {
+			const removed = removedIntegerWidth(node);
+			if (removed) return removed;
+		}
 		if (resolved.kind) return resolved.kind;
 		if (reduction) return reduction;
 		if (inline && name === 'reduce' && args.length === 1 && contexts.has(arrayCallback))

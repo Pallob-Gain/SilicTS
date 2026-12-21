@@ -667,9 +667,18 @@ impl Shapes {
             }
         }
         let owner = Rc::downgrade(root);
-        // The schema already proves uniqueness. Intern just the final
-        // shape, even on the first decode of a wide object. Building the
-        // entire prefix chain would copy O(n²) references and key bytes.
+        let shape = self.flat_json_shape(keys)?;
+        *plan.cached.borrow_mut() = Some((owner, Rc::downgrade(&shape)));
+        Some(shape)
+    }
+
+    // Both the schema and the small raw row builder prove uniqueness.
+    // Intern just the final key order. Building the entire prefix chain
+    // would copy O(n²) references and key bytes.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+    pub(super) fn flat_json_shape<'a>(
+        &mut self, keys: impl ExactSizeIterator<Item = &'a str> + Clone,
+    ) -> Option<Rc<Shape>> {
         if keys.len() == 0 || keys.len() > MAX_FIELDS {
             return None;
         }
@@ -692,7 +701,6 @@ impl Shapes {
             let keys = keys.map(Rc::from).collect();
             self.insert_shape(id, hash, keys, bytes)
         };
-        *plan.cached.borrow_mut() = Some((owner, Rc::downgrade(&shape)));
         Some(shape)
     }
 

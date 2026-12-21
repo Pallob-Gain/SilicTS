@@ -260,6 +260,10 @@ function updateSide(points: PackedArray<f32>, parity: i32, startBar: i32, endBar
 		bucket[index] = value < f32(5.6) ? f32(0) : value < f32(11) ? f32(1) : value < f32(16.4) ? f32(2) : f32(3);
 	}
 }
+/** Cancel geometry that yielded to navigation without submitting a hidden frame. */
+export function cancelSpectrum(): void {
+	data.epoch++;
+}
 export function clearSpectrum(): void {
 	data.epoch++;
 	motion.frame = 0;

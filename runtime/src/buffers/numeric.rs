@@ -115,7 +115,7 @@ pub(super) fn word(bytes: &[u8]) -> u64 {
 }
 
 fn search(op: usize, args: &[&Value]) -> Result<Value> {
-    use crate::values::sequence::{search_key, search_range};
+    use crate::values::sequence::{search_key, search_range, SearchKey};
 
     let [receiver, needle, rest @ ..] = args else {
         return Err("invalid typed view search arguments".into());
@@ -131,13 +131,24 @@ fn search(op: usize, args: &[&Value]) -> Result<Value> {
             .try_borrow()
             .map_err(|_| "buffer is in use")?;
         let bytes = &data[target.offset..target.offset + target.byte_length()];
-        let mut items = bytes[range.start * target.width()..range.end * target.width()]
-            .chunks_exact(target.width());
-        let hit = |chunk: &[u8]| key.matches(word(chunk));
-        let index = if reverse {
-            items.rposition(hit)
+        let width = target.width();
+        let span = &bytes[range.start * width..range.end * width];
+        // An exact one-byte key needs no per-element word decoding or float policy.
+        let index = if let (1, SearchKey::Bits(bits @ 0..=255)) = (width, key) {
+            let hit = |&b: &u8| b == bits as u8;
+            if reverse {
+                span.iter().rposition(hit)
+            } else {
+                span.iter().position(hit)
+            }
         } else {
-            items.position(hit)
+            let mut items = span.chunks_exact(width);
+            let hit = |chunk: &[u8]| key.matches(word(chunk));
+            if reverse {
+                items.rposition(hit)
+            } else {
+                items.position(hit)
+            }
         };
         index.map(|i| range.start + i)
     } else {
@@ -362,6 +373,39 @@ mod tests {
             )
             .is_err());
         assert_eq!(registry.storage_bytes(), 12);
+    }
+
+    #[test]
+    fn byte_search_respects_signedness_and_subview_relative_positions() {
+        let mut registry = Registry::default();
+        let backing = registry.allocate(8, Other::exact(0)).unwrap();
+        backing
+            .bytes
+            .borrow_mut()
+            .copy_from_slice(&[9, 1, 34, 255, 34, 2, 9, 34]);
+        for kind in [0, 1, 2, 10, 11, 12] {
+            let bytes = registry.view(backing.clone(), kind, 1, 5).unwrap();
+            let search = |op, needle: i32, start: i32| {
+                numeric_load(
+                    VERSION,
+                    op,
+                    &[&bytes, &Value::from(needle), &Value::from(start)],
+                )
+                .unwrap()
+            };
+            let missed = u32::MAX as u64;
+            check(search(79, 34, 0), 6, 1);
+            check(search(79, 34, 2), 6, 3);
+            check(search(79, 34, -2), 6, 3);
+            check(search(79, 34, 5), 6, missed);
+            check(search(80, 34, 2), 6, 1);
+            check(search(80, 34, -1), 6, 3);
+            assert_eq!(search(78, 9, 0), Value::Bool(false));
+            let signed = matches!(kind, 0 | 12);
+            assert_eq!(search(78, -1, 0), Value::Bool(signed));
+            assert_eq!(search(78, 255, 0), Value::Bool(!signed));
+            check(search(79, 290, 0), 6, missed);
+        }
     }
 
     #[test]

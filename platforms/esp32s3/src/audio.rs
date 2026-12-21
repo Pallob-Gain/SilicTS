@@ -41,6 +41,7 @@ pub(crate) const AUDIO_OPERATIONS: &[&str] = &[
     "silicts.audio.encoded.finish",
     "silicts.audio.encoded.info",
     "silicts.audio.encoded.pause",
+    "silicts.audio.stream.open",
 ];
 #[derive(Default)]
 pub struct Audio {

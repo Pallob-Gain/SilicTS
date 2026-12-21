@@ -244,12 +244,18 @@ needed for a safe automatic choice.
 | Closed scalar records in AOT builds | Release every block | Cache two sizes within 256 bytes per owner |
 | Dense numeric lists in AOT builds | Release every backing buffer | Cache two sizes within 256 bytes per owner |
 
+Both profiles can put eight adjacent scalar records in a single allocation
+from the system heap. The baseline builder selects `scalar-pages` only
+when the generated code calls the grouped store. Baseline builds release
+the allocation when the last identity on that page dies.
+
 The speed profile selects `reuse-scalar-block` with packed records and
-`reuse-list-block` with dense numeric lists. Each pool can retain up to two
+`reuse-list-block` with dense numeric lists. Each cache can retain up to two
 released sizes within its own 256-byte backing limit on ESP32-S3. That
 limit includes the scalar reference counters. Cache handles, descriptors
-and allocator metadata are additional. The owner also caches two scalar
-layouts to avoid rebuilding descriptors in alternating constructors.
+and allocator metadata are additional. Builds with scalar pages also
+cache two scalar layouts to avoid rebuilding descriptors in alternating
+constructors.
 
 A live alias prevents reuse. Reused fields and list elements are initialized
 before access. A list with known length uses an exact capacity. Only an

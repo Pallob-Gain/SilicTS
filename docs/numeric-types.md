@@ -31,6 +31,19 @@ An integer decimal literal normally defaults to `int` and can widen to `i64`. Bi
 
 Give an ambiguous binding a type at its declaration. For example, use `let gain: f32 = 0` when subsequent writes include fractions. When inference cannot choose a single representation, diagnostic 98016 asks for an annotation.
 
+The compiler can keep an accumulator in integer form when it can prove the element width. A missing item still needs a fallback or a presence check.
+
+```ts
+const values = [1, 2, 3];
+let total = 0;
+for (const value of values) total += value;
+total += values.pop() ?? 0;
+const counts = new Map<string, int>();
+total += counts.get('ready') ?? 0;
+```
+
+Here the accumulator stays `int`. An ambiguous mix of integers and fractions needs a declared type.
+
 ## Arithmetic and conversions
 
 - Integer division truncates toward zero. `3 / 2` is `1`. Use a floating operand such as `3.0 / 2` for a fractional result.
@@ -40,6 +53,8 @@ Give an ambiguous binding a type at its declaration. For example, use `let gain:
 - For shifts, the promoted left operand determines the result width. Comparisons of signed, unsigned and floating values follow the [numeric rules](plans/design/numeric/spec.md).
 
 ## Reading numeric text
+
+Use `int.parse(text) ?? 0` when the whole input must be a valid integer and zero is the desired fallback. The JavaScript-compatible `parseInt` can accept a numeric prefix, return NaN or exceed the 32-bit range. It returns `f64`.
 
 Use `T.parse(text)` for input that can be malformed. It returns `T | undefined`. Use `T(text)` when malformed or out-of-range input should stop the program. Integer parsing goes directly to the requested width so all 64 bits survive.
 

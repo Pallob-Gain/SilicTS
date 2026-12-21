@@ -43,6 +43,13 @@ The 2026-12-16 N1 precision decision applies to real Math functions and powers. 
 
 A source change or passing unit test alone does not close a board performance target. Keep the previously measured baseline separate from the current candidate.
 
+### Headless verification on the reference board
+
+The [reference ESP32-S3 follow-up](reference-board-ng.md) covers the
+default and speed profiles, changing JSON rows and grouped allocation.
+Keep these results separate from the ES3C28P gate. The ownership
+decision and all absolute limits remain unchanged.
+
 ### Measured status after session 81 (2026-12-21 UTC)
 
 Use the [paired measurements](native-integration-results.md#private-insertions-and-json-fields)

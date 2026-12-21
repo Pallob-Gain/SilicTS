@@ -200,7 +200,8 @@ impl Service {
             request.operation,
             "silicts.audio.mp3.open" | "silicts.audio.aac.open"
         );
-        if request.operation == "silicts.audio.open" || encoded_open {
+        let stream = request.operation == "silicts.audio.stream.open";
+        if stream || request.operation == "silicts.audio.open" || encoded_open {
             let rate = if encoded_open {
                 16000
             } else {
@@ -219,7 +220,7 @@ impl Service {
                 },
                 100,
             )?;
-            if encoded_open && config.speaker_channels == 0 {
+            if (stream || encoded_open) && config.speaker_channels == 0 {
                 return Err(error("ENOTSUP", "Audio device has no speaker"));
             }
             if !SAMPLE_RATES.contains(&rate) || channels != 1 {

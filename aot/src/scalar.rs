@@ -4610,6 +4610,7 @@ pub(super) fn emit(
         writeln!(out, "pc_{start}:\n  ; silicts-internal").unwrap();
         dense_lookups.reset(out, start);
         public_windows.reset(out, start);
+        byte_loops.reset_scans(out, start);
         for (site, run) in &insertion_runs {
             if run.exit == start {
                 writeln!(out, "  store i1 false, ptr %filled_{site}").unwrap();
@@ -6497,6 +6498,54 @@ mod tests {
         }
         a.dirty_at[9].push(1);
         assert!(store(&p, &a).is_none());
+    }
+
+    #[test]
+    fn scan_window_ends_before_the_surrounding_loop_can_change_the_owner() {
+        use Operation::{Branch, Jump, Poll};
+        let mut p = guard_program(vec![
+            Poll, op(3, 1, 0, 0), Poll,
+            Branch { register: 2, when_false: 8 },
+            op(3, 3, 1, 0), op(3, 4, 5, 0), op(54, 6, 58, 2 << 16 | 3),
+            op(3, 7, 6, 0), Branch { register: 2, when_false: 11 },
+            op(3, 5, 8, 0), Jump { target: 2 },
+            op(3, 1, 0, 0), Jump { target: 0 }, Operation::Return { register: 5 },
+        ], 9, 1);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut p.functions[0];
+        f.bindings.machine_numbers = true;
+        f.verified_tags = vec![None; 9];
+        let mut a = Analysis::plain(f);
+        for pc in [0, 2, 3, 5, 7, 8, 9, 10, 12] { a.pure[pc] = true; }
+        for slot in [4, 5, 8] { a.kinds[slot] = Kind::Primitive(6); }
+        a.kinds[6] = Kind::Primitive(1);
+        a.dirty_at[6].push(4);
+        let plan = |p: &Program| seq::Loops::analyze(p, &p.functions[0], &a);
+        let loops = plan(&p);
+        let mut code = String::new();
+        loops.reset_scans(&mut code, 2);
+        assert!(code.is_empty());
+        loops.read(6).unwrap().emit(&mut code);
+        assert!(code.contains("icmp ult i32 %byte_index_6, %byte_limit_6"));
+        assert!(code.contains("load i8, ptr %packed_addr_6, align 1"));
+        loops.reset_scans(&mut code, 11);
+        assert!(code.contains("store i32 0, ptr %byte_len_6"));
+        assert!(code.contains("store i1 false, ptr %byte_seen_6"));
+        for (pc, changed) in [
+            (1, Jump { target: 5 }),  // another entry after staging
+            (3, Branch { register: 2, when_false: 6 }), // bypass receiver
+            (8, Branch { register: 6, when_false: 11 }), // read skipped result at join
+            (8, Branch { register: 2, when_false: 12 }), // bypass reset
+            (9, op(3, 1, 0, 0)), // replace owner before next load
+            (9, op(3, 3, 0, 0)), // replace receiver before next load
+            (13, Operation::Return { register: 4 }), // observe skipped flush
+        ] {
+            let mut q = p.clone();
+            q.functions[0].blocks[pc].operation = changed;
+            assert!(plan(&q).read(6).is_none(), "{changed:?}");
+        }
+        p.functions[0].releases.push(uvm_runtime::aot::SuspendMask { pc: 7, first: 0, dead: 1 << 3 });
+        assert!(plan(&p).read(6).is_none());
     }
 
     #[test]

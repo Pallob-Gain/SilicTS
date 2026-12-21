@@ -2970,13 +2970,13 @@ pub unsafe extern "C" fn uvm_aot_try_emplace_scalar(
 pub unsafe extern "C" fn uvm_aot_try_emplace_run(
     ctx: *mut Context, dst: u32, layout: u32, array: u32, index: u32, stride: u32,
 ) -> *mut u8 {
-    #[cfg(feature = "reuse-scalar-block")]
+    #[cfg(feature = "scalar-pages")]
     {
         machine(ctx).try_emplace_run(
             dst as usize, layout as usize, array as usize, index as usize, stride as usize,
         ).unwrap_or(std::ptr::null_mut())
     }
-    #[cfg(not(feature = "reuse-scalar-block"))]
+    #[cfg(not(feature = "scalar-pages"))]
     {
         let _ = (ctx, dst, layout, array, index, stride);
         std::ptr::null_mut()

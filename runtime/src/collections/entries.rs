@@ -38,8 +38,8 @@ impl SmallSet {
     pub(super) const LIMIT: usize = u64::BITS as usize;
     const STRIDE: usize = std::mem::size_of::<Words>() / std::mem::size_of::<u32>();
 
-    // Only sparse reads and promotion materialize the mask. Counting
-    // tombstones recovers the original prefix, including deleted tails.
+    // Only promotion needs the full mask. Counting tombstones recovers
+    // the original prefix, including deleted tails.
     pub(super) fn live(&self) -> u64 {
         if self.len == 0 { return 0; }
         let removed = u64::from(self.removed[0]) | (u64::from(self.removed[1]) << 32);
@@ -50,23 +50,45 @@ impl SmallSet {
     #[inline]
     pub(super) fn dense(&self) -> bool {
         if self.removed == [0; 2] { return true; }
-        let live = self.live();
-        live & live.wrapping_add(1) == 0
+        // Exactly len keys remain. Tail deletions leave a dense prefix
+        // iff none of its low len bits were removed. Avoid popcount and
+        // wide shifts on 32-bit targets, including at word boundaries.
+        match self.len {
+            0 => true,
+            n @ 1..=32 => self.removed[0] << (32 - n) == 0,
+            n => self.removed[0] == 0 && self.removed[1] << (64 - n) == 0,
+        }
     }
 
     #[inline]
     pub(super) fn key(&self, position: usize) -> u32 {
         debug_assert!(position < self.len as usize);
         if self.removed == [0; 2] { return position as u32; }
-        let mut live = self.live();
-        for _ in 0..position { live &= live - 1; }
-        live.trailing_zeros()
+        // A checked position never reaches the unused tail. Select its
+        // word first so even the last key needs at most 31 narrow clears.
+        let low = (!self.removed[0]).count_ones() as usize;
+        let (base, mut live, rank) = if position < low {
+            (0, !self.removed[0], position)
+        } else {
+            (32, !self.removed[1], position - low)
+        };
+        if live == u32::MAX { return base + rank as u32; }
+        for _ in 0..rank { live &= live - 1; }
+        base + live.trailing_zeros()
     }
 
     fn before(&self, sequence: u64) -> usize {
         if sequence >= Self::LIMIT as u64 { return self.len as usize; }
-        if self.removed == [0; 2] { return (self.len as usize).min(sequence as usize); }
-        (self.live() & ((1u64 << sequence) - 1)).count_ones() as usize
+        // Count only holes below the requested sequence. Positions past
+        // the original prefix clamp to len without rebuilding its mask.
+        let index = sequence as usize;
+        let below = (1u32 << (index % 32)) - 1;
+        let holes = if index < 32 {
+            (self.removed[0] & below).count_ones()
+        } else {
+            self.removed[0].count_ones() + (self.removed[1] & below).count_ones()
+        };
+        (self.len as usize).min(index - holes as usize)
     }
 
     // A private numeric reduction reads keys with the existing 16-byte
@@ -200,12 +222,25 @@ impl Entries {
         }
     }
 
-    pub(super) fn position(&self, next_sequence: u64) -> usize {
+    pub(super) fn position(&self, index: usize, next_sequence: u64) -> usize {
+        // New entries are always appended. Removing consumed rows can
+        // only move the boundary left, so ignore any later insertions.
+        // Test the predecessor first, including the common case of a
+        // single deletion just before next(). Search only the remainder.
+        #[inline]
+        fn boundary<T>(rows: &[T], index: usize, before: impl Fn(&T) -> bool) -> usize {
+            let prefix = &rows[..index.min(rows.len())];
+            let Some((last, rest)) = prefix.split_last() else { return 0 };
+            if before(last) { return prefix.len(); }
+            let Some((previous, rest)) = rest.split_last() else { return 0 };
+            if before(previous) { return rest.len() + 1; }
+            rest.partition_point(before)
+        }
         match self {
             Self::SmallSet(set) => set.before(next_sequence),
-            Self::General(rows) => rows.partition_point(|row| row.sequence < next_sequence),
-            Self::Compact { rows, .. } => rows.partition_point(|row| row.sequence < next_sequence),
-            Self::Wide { rows, .. } => rows.partition_point(|row| row.sequence < next_sequence),
+            Self::General(rows) => boundary(rows, index, |row| row.sequence < next_sequence),
+            Self::Compact { rows, .. } => boundary(rows, index, |row| row.sequence < next_sequence),
+            Self::Wide { rows, .. } => boundary(rows, index, |row| row.sequence < next_sequence),
         }
     }
 
@@ -232,8 +267,11 @@ impl Entries {
     pub(super) fn find_sorted(&self, index: usize) -> Option<usize> {
         match self {
             Self::SmallSet(set) => {
-                (index < SmallSet::LIMIT && set.live() & (1 << index) != 0)
-                    .then(|| set.before(index as u64))
+                if index >= SmallSet::LIMIT || set.removed[index / 32] & (1 << (index % 32)) != 0 {
+                    return None;
+                }
+                let position = set.before(index as u64);
+                (position < usize::from(set.len)).then_some(position)
             }
             Self::General(rows) => rows.binary_search_by_key(&index, |e| key_index(&e.key).unwrap()).ok(),
             Self::Compact { rows, keys, .. } =>

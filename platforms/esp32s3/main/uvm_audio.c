@@ -21,7 +21,7 @@
 #define AUDIO_IO_SLICE_MS 20
 
 /* Codes follow AUDIO_OPERATIONS in platforms/esp32s3/src/audio.rs (index + 1). */
-typedef enum { AUDIO_OPEN=1, AUDIO_READ, AUDIO_WRITE, AUDIO_VOLUME, AUDIO_CLOSE, AUDIO_DRAIN, AUDIO_GAIN, AUDIO_MP3_OPEN, AUDIO_AAC_OPEN, AUDIO_ENCODED_WRITE, AUDIO_ENCODED_FINISH, AUDIO_ENCODED_INFO, AUDIO_ENCODED_PAUSE, AUDIO_OPERATION_END } audio_operation;
+typedef enum { AUDIO_OPEN=1, AUDIO_READ, AUDIO_WRITE, AUDIO_VOLUME, AUDIO_CLOSE, AUDIO_DRAIN, AUDIO_GAIN, AUDIO_MP3_OPEN, AUDIO_AAC_OPEN, AUDIO_ENCODED_WRITE, AUDIO_ENCODED_FINISH, AUDIO_ENCODED_INFO, AUDIO_ENCODED_PAUSE, AUDIO_STREAM_OPEN, AUDIO_OPERATION_END } audio_operation;
 typedef struct {
     uint64_t token, created_handle;
     audio_operation operation;
@@ -30,9 +30,12 @@ typedef struct {
     size_t input_length, output_length;
     bool busy, done, delivered, cancelled, acknowledged, abort_io;
     int kind;
-#if UVM_AUDIO_DECODE
+#if UVM_AUDIO_DECODE || UVM_AUDIO_STREAM
     bool started,deferred;
-    int64_t deadline,retry_at;
+    int64_t deadline;
+#endif
+#if UVM_AUDIO_DECODE
+    int64_t retry_at;
     size_t progress;
 #endif
     double number;
@@ -74,6 +77,101 @@ static bool valid_handle(audio_job *j){
     }
     return true;
 }
+#if UVM_AUDIO_STREAM
+/* Worker-owned PCM queue. The VM may be busy receiving/parsing a reply or
+ * painting a frame while I2S continues consuming this bounded lead. Only
+ * full descriptors go to DMA, including a zero-padded final descriptor. */
+#define STREAM_BYTES (2 * AUDIO_CHUNK)
+typedef struct {
+    uint8_t bytes[STREAM_BYTES];
+    size_t head, used, sent;
+    int64_t stall_deadline;
+    uint32_t last_misses, missed;
+    bool playing, draining;
+    esp_err_t error;
+} pcm_stream;
+static pcm_stream *pcm;
+
+/* Perform at most one bounded I2S wait before checking for volume or close.
+ * On a short write, the descriptor stays reserved until its suffix is sent. */
+static bool pump_stream(bool flush, uint32_t wait){
+    if(!pcm || !pcm->used || pcm->error)return false;
+    const size_t block=driver->playback_block_bytes;
+    if(pcm->used<block){
+        /* Packet boundaries are unrelated to descriptor boundaries. An idle
+         * producer can still have several descriptors playing. Only an
+         * explicit drain or transition to capture may pad the final one. */
+        if(!flush)return false;
+        memset(pcm->bytes+pcm->head+pcm->used,0,block-pcm->used);
+        pcm->used=block;
+    }
+    int64_t now=esp_timer_get_time();
+    if(!pcm->stall_deadline)pcm->stall_deadline=now+1000000;
+    size_t actual=0, wanted=block-pcm->sent;
+    esp_err_t rc=driver->write(device,pcm->bytes+pcm->head+pcm->sent,wanted,&actual,wait);
+    if(actual>wanted || (actual&1)){pcm->error=ESP_FAIL;return false;}
+    if(rc!=ESP_OK && rc!=ESP_ERR_TIMEOUT){pcm->error=rc;return false;}
+    if(!actual){
+        if(esp_timer_get_time()>=pcm->stall_deadline){pcm->error=ESP_ERR_TIMEOUT;return false;}
+        if(esp_timer_get_time()-now<1000 && wait)vTaskDelay(1);
+        return true;
+    }
+    pcm->stall_deadline=0;
+    pcm->sent+=actual;
+    if(pcm->sent==block){
+        pcm->sent=0;
+        pcm->head=(pcm->head+block)%STREAM_BYTES;
+        pcm->used-=block;
+        if(!pcm->draining && driver->playback_misses){
+            uint32_t misses=driver->playback_misses(device);
+            if(pcm->playing)pcm->missed+=misses-pcm->last_misses;
+            pcm->playing=true;
+            pcm->last_misses=misses;
+        }
+    }
+    return true;
+}
+static bool stream_ok(audio_job *j){
+    if(!pcm->error)return true;
+    fail_driver(j,pcm->error,"queued PCM output failed");
+    return false;
+}
+static uint32_t stream_wait(int64_t left){
+    return left<=0?0:left>AUDIO_IO_SLICE_MS*1000?AUDIO_IO_SLICE_MS:(uint32_t)((left+999)/1000);
+}
+static void stream_write(audio_job *j, size_t count, int64_t deadline){
+    if(!j->started){j->deadline=deadline;j->started=true;}
+    if(!stream_ok(j))return;
+    if(count>STREAM_BYTES-pcm->used){
+        pump_stream(false,stream_wait(j->deadline-esp_timer_get_time()));
+        if(!stream_ok(j))return;
+        if(count>STREAM_BYTES-pcm->used){
+            if(esp_timer_get_time()>=j->deadline)fail(j,"ETIMEDOUT","PCM queue is full");
+            else j->deferred=true;
+            return;
+        }
+    }
+    if(cancelled(j)){fail(j,"ECANCELED","PCM write was cancelled");return;}
+    if(count){
+        size_t tail=(pcm->head+pcm->used)%STREAM_BYTES;
+        size_t first=count<STREAM_BYTES-tail?count:STREAM_BYTES-tail;
+        memcpy(pcm->bytes+tail,j->input,first);
+        if(count>first)memcpy(pcm->bytes,j->input+first,count-first);
+        pcm->used+=count;
+    }
+    j->kind=1;j->number=(double)count;
+}
+static bool flush_stream(audio_job *j, int64_t deadline){
+    if(!pcm)return true;
+    while(pcm->used && stream_ok(j)){
+        if(cancelled(j)){fail(j,"ECANCELED","PCM flush was cancelled");return false;}
+        int64_t left=deadline-esp_timer_get_time();
+        if(left<=0){fail(j,"ETIMEDOUT","PCM flush timed out");return false;}
+        pump_stream(true,stream_wait(left));
+    }
+    return !pcm->error;
+}
+#endif
 static void transfer(audio_job *j,bool writing){
     if(!valid_handle(j))return;
 #if UVM_AUDIO_DECODE
@@ -87,6 +185,13 @@ static void transfer(audio_job *j,bool writing){
     size_t wanted=(size_t)count,done=0;
     if(!writing){j->output=malloc(wanted);if(!j->output){fail(j,"ENOMEM","PCM read allocation failed");return;}}
     int64_t deadline=esp_timer_get_time()+(int64_t)timeout*1000;
+#if UVM_AUDIO_STREAM
+    if(pcm && writing){stream_write(j,wanted,deadline);return;}
+    if(pcm){
+        if(!flush_stream(j,deadline))return;
+        pcm->playing=false; /* Microphone time is not a TX underrun. */
+    }
+#endif
     do {
         if(cancelled(j)){fail(j,"ECANCELED","audio operation was cancelled");return;}
         if(done==wanted)break;
@@ -122,6 +227,32 @@ static void drain(audio_job *j){
      * PCM descriptor to retire. No guessed playback delay or VM-sized buffer. */
     const uint8_t silence[256]={0};
     int64_t deadline=esp_timer_get_time()+(int64_t)timeout*1000;
+#if UVM_AUDIO_STREAM
+    if(pcm){
+        if(!flush_stream(j,deadline))return;
+        if(pcm->missed)printf("console.warn: PCM TX missed %lu descriptor refills during playback\n",(unsigned long)pcm->missed);
+        pcm->playing=false;pcm->missed=0;
+        /* Keep descriptor alignment even if drain times out mid-write. */
+        if(remaining%driver->playback_block_bytes){fail(j,"EIO","unaligned playback capacity");return;}
+        while(remaining){
+            size_t batch=remaining<STREAM_BYTES?remaining:STREAM_BYTES;
+            memset(pcm->bytes,0,batch);
+            pcm->head=0;pcm->used=batch;
+            pcm->draining=true;
+            bool ok=flush_stream(j,deadline);
+            pcm->draining=false;
+            if(!ok){
+                /* Only a partly submitted descriptor must still be finished.
+                 * Discard untouched silence, including on timeout. */
+                pcm->used=pcm->sent?driver->playback_block_bytes:0;
+                pcm->stall_deadline=0;
+                return;
+            }
+            remaining-=batch;
+        }
+        return;
+    }
+#endif
     while(remaining){
         if(cancelled(j)){fail(j,"ECANCELED","audio drain was cancelled");return;}
         int64_t left=deadline-esp_timer_get_time();
@@ -141,7 +272,11 @@ static esp_err_t close_device(void){
 #if UVM_AUDIO_DECODE
     if(decoder)return uvm_audio_decode_close(&decoder);
 #endif
-    return device?driver->close(&device):ESP_OK;
+    esp_err_t status=device?driver->close(&device):ESP_OK;
+#if UVM_AUDIO_STREAM
+    if(status==ESP_OK){free(pcm);pcm=NULL;}
+#endif
+    return status;
 }
 #if UVM_AUDIO_DECODE
 static bool decoder_cancel(void *context){return cancelled((audio_job *)context);}
@@ -182,7 +317,7 @@ static void encoded_operation(audio_job *j){
 }
 #endif
 static void execute(audio_job *j){
-#if UVM_AUDIO_DECODE
+#if UVM_AUDIO_DECODE || UVM_AUDIO_STREAM
     j->deferred=false;
 #endif
     if(cancelled(j)){fail(j,"ECANCELED","audio operation was cancelled");return;}
@@ -198,17 +333,30 @@ static void execute(audio_job *j){
         if(!j->output){fail(j,"ENOMEM","Audio handle allocation failed");return;}
         uvm_native_encode_handle(j->output,AUDIO_HANDLE,handle,generation);j->output_length=UVM_NATIVE_HANDLE_BYTES;j->kind=4;return;
     }
-    if(j->operation>=AUDIO_ENCODED_WRITE){encoded_operation(j);return;}
+    if(j->operation>=AUDIO_ENCODED_WRITE && j->operation<=AUDIO_ENCODED_PAUSE){encoded_operation(j);return;}
 #endif
-    if(j->operation==AUDIO_OPEN){
+    if(j->operation==AUDIO_OPEN || j->operation==AUDIO_STREAM_OPEN){
         double rate=number(j,0),channels=number(j,1),volume=number(j,2);
         if(!integer(rate,8000,48000)||(rate!=8000&&rate!=16000&&rate!=32000&&rate!=44100&&rate!=48000)||
            channels!=1||!integer(volume,0,100)){fail(j,"EINVAL","audio supports mono S16LE at 8000,16000,32000,44100,48000 Hz and volume 0..100");return;}
         if(device_opened()){fail(j,"EBUSY","audio device is already open");return;}
         if(next_handle==UINT64_MAX){fail(j,"EOVERFLOW","audio handle identity exhausted");return;}
+#if UVM_AUDIO_STREAM
+        if(j->operation==AUDIO_STREAM_OPEN && (uvm_audio_board.data_out<0 || !driver->write ||
+           !driver->playback_capacity || !driver->playback_block_bytes || driver->playback_block_bytes>AUDIO_CHUNK ||
+           (driver->playback_block_bytes&1) || STREAM_BYTES%driver->playback_block_bytes)){
+            fail(j,"ENOTSUP","audio driver does not support PCM streaming");return;
+        }
+#endif
         esp_err_t status=driver->open(&uvm_audio_board,(uint32_t)rate,1,(uint32_t)volume,&device);
         if(status!=ESP_OK){fail_driver(j,status,"audio open failed");return;}
         handle=next_handle++;j->created_handle=handle;
+#if UVM_AUDIO_STREAM
+        if(j->operation==AUDIO_STREAM_OPEN){
+            pcm=calloc(1,sizeof(*pcm));
+            if(!pcm){fail(j,"ENOMEM","PCM queue allocation failed");return;}
+        }
+#endif
         j->output=malloc(UVM_NATIVE_HANDLE_BYTES);
         if(!j->output){fail(j,"ENOMEM","audio handle allocation failed");return;}
         uvm_native_encode_handle(j->output,AUDIO_HANDLE,handle,generation);j->output_length=UVM_NATIVE_HANDLE_BYTES;j->kind=4;
@@ -266,17 +414,33 @@ static bool worker_step(void){
 #endif
         if(j&&!j->done&&!j->cancelled&&!j->acknowledged&&(!next||j->token<next->token))next=j;
     }
+#if UVM_AUDIO_STREAM
+    /* A slider update may pass blocked writes, but never a lifecycle or
+     * drain barrier. All codec calls still execute on this single worker. */
+    if(pcm && next && next->operation==AUDIO_WRITE && !next->abort_io){
+        audio_job *control=NULL;
+        for(int n=0;n<AUDIO_JOBS;n++){
+            audio_job *j=jobs[n];
+            if(j && j->operation!=AUDIO_WRITE && !j->done && !j->cancelled && !j->acknowledged &&
+               (!control || j->token<control->token))control=j;
+        }
+        if(control && control->operation==AUDIO_VOLUME)next=control;
+    }
+#endif
     if(next)next->busy=true;
     portEXIT_CRITICAL(&audio_mux);
     if(next){execute(next);if(next->kind==5){rollback(next);next->created_handle=0;}
         portENTER_CRITICAL(&audio_mux);next->busy=false;
-#if UVM_AUDIO_DECODE
+#if UVM_AUDIO_DECODE || UVM_AUDIO_STREAM
         next->done=!next->deferred;
 #else
         next->done=true;
 #endif
         bool completed=next->done;portEXIT_CRITICAL(&audio_mux);if(completed)uvm_owner_notify();active=true;}
     portENTER_CRITICAL(&audio_mux);bool stop=stopping,empty=true;for(int n=0;n<AUDIO_JOBS;n++)if(jobs[n])empty=false;portEXIT_CRITICAL(&audio_mux);
+#if UVM_AUDIO_STREAM
+    if(!stop && !next && pump_stream(false,AUDIO_IO_SLICE_MS))active=true;
+#endif
     if(stop&&empty){bool complete=cleanup();portENTER_CRITICAL(&audio_mux);stopping=!complete;cleanup_failed=!complete;portEXIT_CRITICAL(&audio_mux);}
     return active;
 }
@@ -292,7 +456,7 @@ static void worker_loop(void *unused){
 }
 /* Argument counts by code; unlinked codecs reject their codes. */
 static bool parse_operation(uint32_t code,audio_operation *operation,uint32_t *count){
-    static const uint8_t counts[AUDIO_OPERATION_END]={0,3,3,3,2,1,2,2,1,1,3,2,1,2};
+    static const uint8_t counts[AUDIO_OPERATION_END]={0,3,3,3,2,1,2,2,1,1,3,2,1,2,3};
     if(!code||code>=AUDIO_OPERATION_END)return false;
 #if !UVM_AUDIO_MP3
     if(code==AUDIO_MP3_OPEN)return false;
@@ -301,7 +465,10 @@ static bool parse_operation(uint32_t code,audio_operation *operation,uint32_t *c
     if(code==AUDIO_AAC_OPEN)return false;
 #endif
 #if !UVM_AUDIO_DECODE
-    if(code>=AUDIO_ENCODED_WRITE)return false;
+    if(code>=AUDIO_ENCODED_WRITE && code<=AUDIO_ENCODED_PAUSE)return false;
+#endif
+#if !UVM_AUDIO_STREAM
+    if(code==AUDIO_STREAM_OPEN)return false;
 #endif
     *operation=(audio_operation)code;*count=counts[code];return true;
 }

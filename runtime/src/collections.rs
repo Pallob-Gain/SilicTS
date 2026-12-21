@@ -443,10 +443,12 @@ impl Table {
             {
                 charge()?;
                 let mut value = rows[0].value;
-                for key in 1..count as u32 {
+                // Give Vec the exact range length so it can check the
+                // existing reservation once instead of on every push.
+                rows.extend((1..count as u32).map(|key| {
                     value = value.wrapping_add(stride);
-                    rows.push(entries::Words { sequence: u64::from(key), key, value });
-                }
+                    entries::Words { sequence: u64::from(key), key, value }
+                }));
             }
             Entries::SmallSet(set) if is_set && set.keys == 6 && set.len == 1 => {
                 charge()?;
@@ -501,18 +503,10 @@ impl Table {
     fn position(&self, state: &Iterator) -> usize {
         // While no entry has been removed, sequence and position coincide.
         // A delete or clear leaves next_sequence ahead of len permanently.
-        if self.next_sequence == self.entries.len() as u64 {
+        if state.index == 0 || self.next_sequence == self.entries.len() as u64 {
             return state.index;
         }
-        // The index remains exact across appends, updates and deletions at
-        // or after the cursor. Only a shifted predecessor requires a search.
-        if state.index == 0 || (state.index <= self.entries.len() &&
-            self.entries.sequence(state.index - 1) + 1 == state.next_sequence)
-        {
-            state.index
-        } else {
-            self.entries.position(state.next_sequence)
-        }
+        self.entries.position(state.index, state.next_sequence)
     }
 }
 
@@ -862,6 +856,23 @@ fn cursor_window(registers: &[Option<Value>], source: usize, count: usize) -> Op
     cursor_window_with_alias(registers, source, count, source)
 }
 
+// Only an unexpected alias requires scanning the frame. Count the
+// source slot just like any other slot, never an external Rc owner.
+#[cold]
+#[inline(never)]
+fn cursor_owners_local(
+    registers: &[Option<Value>], cursor: &Rc<RefCell<Iterator>>, owners: usize,
+) -> bool {
+    let mut local = 0;
+    for slot in registers {
+        if matches!(slot, Some(Value::Iterator(other)) if Rc::ptr_eq(other, cursor)) {
+            local += 1;
+            if local == owners { return true; }
+        }
+    }
+    false
+}
+
 pub(super) fn cursor_window_with_alias(
     registers: &[Option<Value>], source: usize, count: usize, alias: usize,
 ) -> Option<(*const u32, u32)> {
@@ -870,23 +881,8 @@ pub(super) fn cursor_window_with_alias(
     let owners = Rc::strong_count(cursor);
     let pair = owners == 2 && source != alias
         && matches!(registers.get(alias), Some(Some(Value::Iterator(other))) if Rc::ptr_eq(cursor, other));
-    if owners > 1 && !pair {
-        #[cfg(target_os = "espidf")]
-        std::hint::cold_path();
-        // The source register already accounts for one strong reference.
-        // A temporary copied into a later local can stop at the first owner.
-        // Compare slot addresses as well as Rc targets to avoid counting
-        // the known source twice when an external alias exists.
-        let mut local = 1;
-        for slot in registers {
-            if matches!(slot, Some(Value::Iterator(alias))
-                if Rc::ptr_eq(alias, cursor) && !std::ptr::eq(alias, cursor))
-            {
-                local += 1;
-                if local == owners { break; }
-            }
-        }
-        if local != owners { return None; }
+    if owners > 1 && !pair && !cursor_owners_local(registers, cursor, owners) {
+        return None;
     }
     let mut state = cursor.borrow_mut();
     let (table, key) = match (&state.source, state.mode) {
@@ -899,29 +895,38 @@ pub(super) fn cursor_window_with_alias(
     // even after deletions. Only a later window needs the sequence search.
     let first = if state.index == 0 { 0 } else { table.position(&state) };
     let end = first.checked_add(count)?;
-    if let Entries::SmallSet(set) = &table.entries {
-        if !key || set.keys != 6 || end > usize::from(set.len) || !set.dense() { return None; }
-        let ptr = set.window(first);
-        // A private prefix may end before the current tail. Unlike
-        // cursor_words, leave later rows visible to the next operation.
-        drop(table);
-        state.index = end;
-        state.next_sequence = end as u64;
-        return Some((ptr, first as u32));
-    }
-    let Entries::Compact { rows, keys, values } = &table.entries else { return None };
-    if (if key { *keys } else { *values }) != 6 { return None; }
-    // The next row after a deletion can have a nonconsecutive sequence.
-    // Keep the source attached even when the window ends at today's tail.
-    let sequence = rows.get(end - 1)?.sequence.checked_add(1)?;
-    let word = if key { rows[first].key } else { rows[first].value };
-    let offset = if key { std::mem::offset_of!(entries::Words, key) }
-        else { std::mem::offset_of!(entries::Words, value) };
-    let ptr = rows.as_ptr().wrapping_add(first).cast::<u8>().wrapping_add(offset);
+    let (ptr, word, sequence) = match &table.entries {
+        Entries::Compact { rows, keys, values } => {
+            if (if key { *keys } else { *values }) != 6 { return None; }
+            let span = rows.get(first..end)?;
+            // A complete span consumes all current insertions. Use the
+            // table's frontier instead of fetching the last backing row.
+            // Even after a tail deletion, only a future append can follow.
+            // For a partial span preserve gaps in insertion sequences.
+            let sequence = if end == rows.len() {
+                table.next_sequence
+            } else {
+                span.last()?.sequence.checked_add(1)?
+            };
+            let row = span.first()?;
+            let (word, offset) = if key {
+                (row.key, std::mem::offset_of!(entries::Words, key))
+            } else {
+                (row.value, std::mem::offset_of!(entries::Words, value))
+            };
+            let ptr = span.as_ptr().cast::<u8>().wrapping_add(offset);
+            (ptr.cast(), word, sequence)
+        }
+        Entries::SmallSet(set) if key && set.keys == 6 && end <= usize::from(set.len) && set.dense() =>
+            (set.window(first), first as u32, end as u64),
+        _ => return None,
+    };
+    // Keep the source attached even when the window ends at today's
+    // tail. An insertion before the next call must remain observable.
     drop(table);
     state.index = end;
     state.next_sequence = sequence;
-    Some((ptr.cast(), word))
+    Some((ptr, word))
 }
 
 // Only a fresh, unaliased iterator can hand its remaining rows to the
@@ -1922,6 +1927,77 @@ mod tests {
     }
 
     #[test]
+    fn public_cursor_window_counts_extra_local_owners_and_reads_value_column() {
+        let mut registry = values::Registry::default();
+        let map = run(&mut registry, 160, &[]);
+        for k in 0..4i32 {
+            run(&mut registry, 162, &[map.clone(), Value::from(k), Value::from(-1 - k)]);
+        }
+        let cursor = run(&mut registry, 173, &[map.clone(), number(2.)]);
+        let frame = [Some(cursor.clone()), None, Some(cursor.clone()), Some(cursor)];
+        assert!(cursor_window_with_alias(&frame[..3], 2, 2, 0).is_none());
+        let (ptr, word) = cursor_window_with_alias(&frame, 2, 2, 0).unwrap();
+        assert_eq!(word, u32::MAX);
+        // SAFETY: both rows remain live until the following deletion.
+        unsafe { assert_eq!(*ptr.add(4), u32::MAX - 1); }
+        run(&mut registry, 164, &[map, Value::from(0i32)]);
+        assert_eq!(cursor_word(frame[3].as_ref().unwrap(), 6), Some(u64::from(u32::MAX - 2)));
+    }
+
+    #[test]
+    fn complete_public_window_survives_deleted_tail_and_later_appends() {
+        let mut registry = values::Registry::default();
+        let map = run(&mut registry, 160, &[]);
+        for k in 0..6i32 {
+            run(&mut registry, 162, &[map.clone(), Value::from(k), Value::from(-k)]);
+        }
+        let frame = [Some(run(&mut registry, 173, &[map.clone(), number(1.)]))];
+        for k in [2i32, 5] {
+            run(&mut registry, 164, &[map.clone(), Value::from(k)]);
+        }
+        assert!(cursor_window(&frame, 0, 5).is_none());
+        let (ptr, first) = cursor_window(&frame, 0, 4).unwrap();
+        assert_eq!(first, 0);
+        // SAFETY: four compact rows remain unchanged for this read.
+        assert_eq!(unsafe { *ptr.add(12) }, 4);
+        let cursor = frame[0].as_ref().unwrap();
+        assert_eq!(iterator(cursor).unwrap().borrow().next_sequence, 6);
+        run(&mut registry, 162, &[map.clone(), Value::from(5i32), Value::from(9i32)]);
+        assert_eq!(cursor_word(cursor, 6), Some(5));
+        run(&mut registry, 165, &[map.clone()]);
+        run(&mut registry, 162, &[map, Value::from(0i32), Value::from(9i32)]);
+        assert_eq!(next(&mut registry, cursor), (Value::from(0i32), false));
+        assert_eq!(next(&mut registry, cursor), (Value::Undefined, true));
+    }
+
+    #[test]
+    fn public_cursor_relocates_within_consumed_prefix_after_delete_and_widen() {
+        for removed in [0i32, 1, 2, 3, 6, 7, 8] {
+            for payload in [Value::from(9i32), Value::from(i64::MAX), text("wide")] {
+                let mut reg = values::Registry::default();
+                let map = run(&mut reg, 160, &[]);
+                for k in 0..8i32 {
+                    run(&mut reg, 162, &[map.clone(), Value::from(k), Value::from(k)]);
+                }
+                let frame = [Some(run(&mut reg, 173, &[map.clone(), number(1.)]))];
+                assert!(cursor_window(&frame, 0, 6).is_some());
+                for k in 0..removed {
+                    run(&mut reg, 164, &[map.clone(), Value::from(k)]);
+                }
+                // Later appends can grow the table and change its row layout.
+                for k in 8..24i32 {
+                    run(&mut reg, 162, &[map.clone(), Value::from(k), payload.clone()]);
+                }
+                let cursor = frame[0].as_ref().unwrap();
+                for k in removed.max(6)..24 {
+                    assert_eq!(next(&mut reg, cursor), (Value::from(k), false));
+                }
+                assert_eq!(next(&mut reg, cursor), (Value::Undefined, true));
+            }
+        }
+    }
+
+    #[test]
     fn private_word_cursor_checks_mode_width_and_owner_before_advancing() {
         let mut registry = values::Registry::default();
         let map = run(&mut registry, 160, &[]);
@@ -2237,6 +2313,52 @@ mod tests {
     }
 
     #[test]
+    fn inline_set_density_distinguishes_tail_deletions_from_holes_across_both_words() {
+        let mask = |n: u32| u64::MAX.checked_shr(64 - n).unwrap_or(0);
+        for end in 0..=64 {
+            for len in 0..=end {
+                let removed = mask(end) ^ mask(len);
+                let dense = |bits: u64| entries::SmallSet {
+                    removed: [bits as u32, (bits >> 32) as u32],
+                    len: len as u8, keys: 6, capacity: 64,
+                }.dense();
+                assert!(dense(removed));
+                if len != 0 && len < end {
+                    // Restore the first removed key and delete its predecessor.
+                    assert!(!dense(removed ^ (1 << len) ^ (1 << (len - 1))));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_inline_set_lookup_and_iteration_match_live_keys_even_beyond_the_tail() {
+        for end in 0..=64u32 {
+            let prefix = u64::MAX.checked_shr(64 - end).unwrap_or(0);
+            for pattern in [0, u64::MAX, 0xaaaa_aaaa_aaaa_aaaa, 0xf001_8000_0000_ffff,
+                0x0000_0000_ffff_ffff, 0x7fff_ffff_ffff_ffff] {
+                let holes = prefix & pattern;
+                let live = prefix & !holes;
+                let entries = Entries::SmallSet(entries::SmallSet {
+                    removed: [holes as u32, (holes >> 32) as u32],
+                    len: live.count_ones() as u8, keys: 6, capacity: 64,
+                });
+                let mut rank = 0;
+                for key in 0..=64 {
+                    assert_eq!(entries.position(usize::MAX, key as u64), rank);
+                    if key < 64 && live & (1 << key) != 0 {
+                        assert_eq!(entries.find_sorted(key), Some(rank));
+                        assert_eq!(entries.sequence(rank), key as u64);
+                        rank += 1;
+                    } else {
+                        assert_eq!(entries.find_sorted(key), None);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn full_inline_set_crosses_bit_words_and_retains_sequence_after_deleting_ends() {
         let mut reg = values::Registry::default();
         let owner = reg.new_table(true, 0).unwrap();
@@ -2399,6 +2521,29 @@ mod tests {
     }
 
     #[test]
+    fn private_i32_fill_keeps_reserved_storage_and_wraps_values() {
+        for count in [8, 64, 256] {
+            let mut registry = values::Registry::default();
+            let owner = registry.new_table(false, 0).unwrap();
+            let table = map(&owner).unwrap();
+            registry.table_set_hint(table, &Value::from(0i32), &Value::from(1i32), 0, count).unwrap();
+            let used = registry.storage_bytes();
+            let mut t = table.borrow_mut();
+            let Entries::Compact { rows, .. } = &t.entries else { panic!() };
+            let base = rows.as_ptr();
+            let growth = t.fill_private_i32(&registry, used, count, u32::MAX, false).unwrap();
+            let Entries::Compact { rows, .. } = &t.entries else { panic!() };
+            assert_eq!(rows.as_ptr(), base);
+            assert_eq!(rows.len(), count);
+            for (k, row) in rows.iter().enumerate() {
+                assert_eq!((row.sequence, row.key, row.value), (k as u64, k as u32, 1u32.wrapping_sub(k as u32)));
+            }
+            drop(t);
+            assert_eq!(registry.storage_bytes(), used + growth);
+        }
+    }
+
+    #[test]
     fn reserved_i32_rows_keep_charge_order_and_refuse_before_mutation() {
         for (is_set, hint) in [(false, 8), (true, 8), (true, 64)] {
             let mut registry = values::Registry::default();
@@ -2472,6 +2617,80 @@ mod tests {
         assert_eq!(table.borrow().next_sequence, 5);
         assert_eq!(table.borrow().charged_capacity(), 5);
         assert_eq!(lookup::<161>(&m, &key).unwrap(), good);
+    }
+
+    // Time only capacity changes on the host. The exact control keeps
+    // the same logical charges and row contents. Neither run calls insert.
+    // Allocation latency and whether realloc moves storage are host-specific.
+    #[cfg(not(target_os = "espidf"))]
+    #[test]
+    fn ng2_growth_only_tracks_compact_reservations_against_exact_charge() {
+        for geometric in [false, true] {
+            let mut rows = Vec::<entries::Words>::new();
+            let mut capacities = Vec::new();
+            let mut elapsed = std::time::Duration::ZERO;
+            for n in 1..=8192 {
+                let charged = entry_capacity(n);
+                let old = rows.capacity();
+                if charged > old {
+                    let start = std::time::Instant::now();
+                    if geometric {
+                        growth::reserve(&mut rows, charged, n, 0).unwrap();
+                    } else {
+                        rows.try_reserve_exact(charged - rows.len()).unwrap();
+                    }
+                    elapsed += start.elapsed();
+                    let cap = rows.capacity();
+                    assert!(cap >= charged && (cap - old) * std::mem::size_of::<entries::Words>() <= 32 * 1024);
+                    capacities.push(cap);
+                }
+                rows.push(entries::Words { sequence: n as u64, key: n as u32, value: 0 });
+            }
+            if geometric {
+                assert_eq!(capacities, [1, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 3072, 4608, 6656, 8704]);
+            } else {
+                assert_eq!(capacities.len(), 1027);
+            }
+            assert!(rows.iter().enumerate().all(|(i, row)| row.sequence == (i + 1) as u64));
+            eprintln!("host spare growth={geometric}, {} reservations in {elapsed:?}", capacities.len());
+        }
+    }
+
+    #[cfg(not(target_os = "espidf"))]
+    #[test]
+    fn ng2_growth_after_deletion_reuses_charge_but_never_spends_spare_as_quota() {
+        for is_set in [false, true] {
+            let mut reg = values::Registry::default();
+            let owner = reg.new_table(is_set, 0).unwrap();
+            let table = if is_set { set(&owner) } else { map(&owner) }.unwrap();
+            let value = if is_set { Value::Undefined } else { Value::from(7i32) };
+            for key in 0..88i32 {
+                reg.table_set(table, &Value::from(key), &value, 0).unwrap();
+            }
+            let physical = table.borrow().entries.capacity();
+            assert!(physical > 88);
+            let charged = reg.storage_bytes();
+            let full = crate::MAX_STRING_STORAGE_BYTES - charged;
+            // Remove a predecessor and the tail. No quota remains for a
+            // hash index, but both previously charged rows are reusable.
+            table.borrow_mut().remove(87);
+            table.borrow_mut().remove(3);
+            for key in [100i32, 101] {
+                reg.table_set(table, &Value::from(key), &value, full).unwrap();
+            }
+            assert_eq!(reg.storage_bytes(), charged);
+            let next = Value::from(102i32);
+            let row = std::mem::size_of::<Entry>();
+            assert!(reg.table_set(table, &next, &value, full - row + 1).is_err());
+            assert_eq!(table.borrow().next_sequence, 90);
+            assert_eq!(table.borrow().find(&next), None);
+            reg.table_set(table, &next, &value, full - row).unwrap();
+            assert_eq!(reg.storage_bytes(), charged + row);
+            let t = table.borrow();
+            assert_eq!((t.entries.capacity(), t.charged_capacity()), (physical, 89));
+            assert_eq!(t.find(&next), Some(88));
+            assert_eq!(t.entries.sequence(88), 90);
+        }
     }
 
     #[test]

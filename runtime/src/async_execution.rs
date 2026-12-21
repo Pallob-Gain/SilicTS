@@ -1532,20 +1532,35 @@ impl Machine<'_> {
         self.async_operation::<42>(a, b, c)
     }
 
+    // Keep Promise creation, shared arena detachment and sparse packing
+    // out of the stack frame for an immediate await or a dense private pair.
+    // Ready admission, full spill masks and the post-transfer quota stay
+    // common to both paths.
+    #[inline(never)]
+    fn park_general_await(&mut self, a: usize, b: usize, c: usize)
+        -> std::result::Result<Option<Value>, ExecutionError>
+    {
+        self.async_value::<42>(a, b, c)
+    }
+
     // An exact child allocation or a small parent can become the queued
     // frame without repacking. Only a private scalar can be forwarded here.
     // Every decline precedes registration and retains the original frame.
     #[inline(never)]
     fn park_dense_pair(&mut self, destination: usize, operand: usize) -> bool {
-        if self.invocation.register_strings != 0 || !self.suspended.is_empty()
-            || self.registers.is_child() || !self.registers.exact_frame()
+        if !self.suspended.is_empty() || self.registers.is_child()
             || !matches!(self.registers.get(destination), Some(None))
         {
             return false;
         }
         let Some(completion) = self.completion.as_ref() else { return false };
         let child = self.turn_jobs == 0;
-        if !child && self.registers.len() > 32 { return false; }
+        // An oversized child may prefer packing. A small parent behind a
+        // dense child always becomes a boxed slice, even when an earlier
+        // synchronous call grew its arena beyond the current frame.
+        if (child && !self.registers.exact_frame()) || (!child && self.registers.len() > 32) {
+            return false;
+        }
         let Some(Some(input)) = self.registers.get(operand) else { return false };
         let forward = if child {
             Some(match input {
@@ -1565,11 +1580,22 @@ impl Machine<'_> {
         self.functions[self.function_id].release_at_suspension(pc, &mut self.registers);
         if let Some(value) = forward { self.registers[destination] = Some(value); }
         let frame = self.take_registers().suspend();
-        // No saved direct bytes, no wrapper and no user code. The
-        // normal post-operation quota check still observes external growth.
+        // A label or buffer used before the first await may already be
+        // dead. Only charge remaining slots after the verified release.
+        // The forwarded scalar has no direct bytes. No application code
+        // can run before both the owner and scheduler have the new bound.
+        let upper = std::mem::take(&mut self.invocation.register_strings);
+        let registers = if upper == 0 {
+            async_state::SavedRegisters::Dense(frame.into_boxed_slice(), 0)
+        } else {
+            let saved = async_state::SavedRegisters::suspend(frame, false, upper);
+            if let Some(owner) = &mut self.retained_storage {
+                *owner = owner.saturating_add(saved.direct_bytes());
+            }
+            saved
+        };
         self.native.asynchronous.enqueue_await(async_state::Task {
-            function: self.function_id,
-            registers: async_state::SavedRegisters::Dense(frame.into_boxed_slice(), 0),
+            function: self.function_id, registers,
             pc: pc + 1, await_pc: pc, destination, ready_order, registered_order,
             waiting: None, completion,
         }, bound);
@@ -1593,10 +1619,12 @@ impl Machine<'_> {
         let (b, c) = if OPCODE == 42 && c & aot::AWAIT_READY_WINDOW != 0 {
             (b & 255, 0)
         } else { (b, c) };
-        let operation = if OPCODE == 42 && self.native.asynchronous.has_private_call()
-            && self.park_dense_pair(a, b)
-        {
-            Ok(None)
+        let operation = if OPCODE == 42 {
+            if self.native.asynchronous.has_private_call() && self.park_dense_pair(a, b) {
+                Ok(None)
+            } else {
+                self.park_general_await(a, b, c)
+            }
         } else {
             self.async_value::<OPCODE>(a, b, c)
         };
@@ -3173,6 +3201,46 @@ fn timer_owner_transfers_slots_on_real_suspension_and_checks_the_live_promise_li
 
 #[cfg(test)]
 #[test]
+fn private_dense_frames_charge_only_surviving_payloads() {
+    use crate::tests::{function, instruction};
+    let mut f = function(vec![instruction(42, 1, 0, 0), instruction(16, 1, 0, 0)], 16);
+    f.is_async = true;
+    f.suspension_masks = vec![aot::SuspendMask { pc: 0, first: 0, dead: 0b101 }].into_boxed_slice();
+    let mut native = NativeState::default();
+    let parent = native.asynchronous.promise().unwrap();
+    assert!(native.asynchronous.start_private(&parent));
+    accounting_tests::with_function(&mut native, &[], &[], &[f], |m| {
+        m.completion = Some(parent);
+        m.retained_storage = Some(0);
+        m.set_registers(vec![None; 47].into());
+        m.assign(0, Value::Bool(true)).unwrap();
+        m.assign(2, Value::String("temporary".into())).unwrap();
+        assert!(m.park_dense_pair(1, 0));
+        let first = &m.native.asynchronous.tasks[0].registers;
+        assert_eq!(first.direct_bytes(), 0);
+        assert!(matches!(first, async_state::SavedRegisters::Dense(slots, 0)
+            if slots[0].is_none() && slots[2].is_none() && matches!(slots[1], Some(Value::Bool(true)))));
+        assert_eq!(m.retained_storage, Some(0));
+        assert_eq!(m.invocation.register_strings, 0);
+
+        m.native.asynchronous.join_private();
+        m.turn_jobs = 1;
+        m.set_registers(vec![None; 16].into());
+        m.assign(0, Value::Undefined).unwrap();
+        let data = Value::Buffer(Rc::from(vec![1u8; 33_000]));
+        for slot in 2..=4 { m.assign(slot, data.clone()).unwrap(); }
+        assert!(m.park_dense_pair(1, 0));
+        // Two live aliases exceed the dense u16 byte-count sentinel.
+        assert_eq!(m.invocation.register_strings, 0);
+        assert_eq!(m.retained_storage, Some(66_000));
+        assert_eq!(m.native.asynchronous.tasks[1].registers.direct_bytes(), 66_000);
+        assert_eq!(m.native.asynchronous.storage_bound(), 66_000);
+        assert_eq!(m.native.asynchronous.storage_bytes(), 66_000);
+    });
+}
+
+#[cfg(test)]
+#[test]
 fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
     use crate::tests::{function, instruction};
     let mut parent = function(vec![
@@ -3200,10 +3268,12 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
             if matches!(m.registers.first(), Some(Some(Value::Number(_)))) {
                 return uvm_aot_return(ctx, 0);
             }
-            if m.registers.len() == 47 && (m.registers.is_child() || !m.registers.exact_frame()) {
-                return TRAP;
-            }
-            if m.registers.len() == 54 {
+            if m.registers.len() == 47 {
+                if m.registers.is_child() || !m.registers.exact_frame() { return TRAP; }
+                // Ready-only proof misses on entry. Spilled input must
+                // survive in the resume slot even when its source is dead.
+                if uvm_aot_await(ctx, 1, 0, AWAIT_READY_ONLY as u32) != SCALAR_DECLINED { return TRAP; }
+            } else if m.registers.len() == 54 {
                 if !m.registers.is_child() { return TRAP; }
                 m.registers[53] = Some(Value::Bool(true));
             }
@@ -3215,9 +3285,10 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
         if m.registers.len() == 54 && !matches!(m.registers[53], Some(Value::Bool(true))) {
             return TRAP;
         }
-        // Never shrink an oversized parent to donate storage.
+        // Both spill masks must have run before the child resumes.
+        if m.registers.len() == 47 && m.registers[0].is_some() { return TRAP; }
         if matches!(m.registers.len(), 47 | 54) && !matches!(&m.native.asynchronous.tasks[0].registers,
-            async_state::SavedRegisters::Dense(slots, _) if slots.len() == 29)
+            async_state::SavedRegisters::Dense(slots, _) if slots.len() == 29 && slots[2].is_none())
         { return TRAP; }
         if matches!(m.registers[1], Some(Value::Bool(false))) { uvm_aot_throw(ctx, 1) }
         else { uvm_aot_return(ctx, 1) }
@@ -3256,7 +3327,10 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
                 if m.functions[1].registers == 47 && !matches!(frame,
                     Some(async_state::SavedRegisters::Dense(slots, _)) if slots.len() == 47)
                 { return TRAP; }
-                let result = uvm_aot_await(ctx, 3, 2, 0);
+                let result = if m.functions[1].registers == 47 {
+                    // Compiled parents also carry a packed immediate window.
+                    uvm_aot_await(ctx, 3, 2 | (2 << 8), AWAIT_READY_WINDOW as u32 | (1 << 30))
+                } else { uvm_aot_await(ctx, 3, 2, 0) };
                 if result == OK { uvm_aot_return(ctx, 3) } else { result }
             }
             3 => uvm_aot_return(ctx, 3),
@@ -3270,6 +3344,8 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
         (2, Value::String("payload".into())), (48, Value::String("wide".into())),
         (54, Value::Bool(true)), (54, Value::Bool(false)), (54, Value::String("shared".into())),
         (47, Value::Bool(true)), (47, Value::Bool(false)), (47, Value::String("owned".into())),
+        (47, Value::Primitive(7, primitives::Bits(9_007_199_254_740_993))),
+        (47, Value::Null), (47, Value::Undefined),
     ] {
         package.functions[0].registers = if matches!(width, 47 | 54) { 29 } else { 4 };
         package.functions[1].registers = width;
@@ -3309,6 +3385,16 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
                 result.unwrap();
                 assert!(matches!(async_state::settlement(&completion),
                     Fulfilled(Value::Number(value)) if value.to_bits() == expected.to_bits()));
+            }
+            Value::Primitive(kind, bits) => {
+                result.unwrap();
+                assert!(matches!(async_state::settlement(&completion),
+                    Fulfilled(Value::Primitive(k, v)) if k == kind && v.0 == bits.0));
+            }
+            Value::Null | Value::Undefined => {
+                result.unwrap();
+                assert!(matches!((input, async_state::settlement(&completion)),
+                    (Value::Null, Fulfilled(Value::Null)) | (Value::Undefined, Fulfilled(Value::Undefined))));
             }
             Value::Bool(false) => assert!(matches!(async_state::settlement(&completion),
                 Rejected(Value::Bool(false))), "{result:?}"),
@@ -3621,9 +3707,21 @@ pub(super) fn poll_with_scratch(
                 _ => unreachable!(),
             };
             recycle_slots = !matches!(&task.registers, async_state::SavedRegisters::Dense(..));
-            let (registers, strings) = task.registers
-                .resume_into(write.as_mut_slice(), &mut job_slots)
-                .map_err(|error| fail(error.into(), task.function, task.await_pc))?;
+            let (registers, strings) = match task.registers {
+                // A private child already forwarded its operand. A joined
+                // parent can only receive a scalar here. Rejections, real
+                // promises and frames with charged bytes use resume_into.
+                async_state::SavedRegisters::Dense(mut slots, 0) if task.waiting.is_none() => {
+                    if let Some((destination, value)) = write {
+                        debug_assert_eq!(value.string_bytes(), 0);
+                        slots[destination] = Some(value);
+                    }
+                    debug_assert!(slots.iter().flatten().all(|value| value.string_bytes() == 0));
+                    (slots.into_vec(), 0)
+                }
+                saved => saved.resume_into(write.as_mut_slice(), &mut job_slots)
+                    .map_err(|error| fail(error.into(), task.function, task.await_pc))?,
+            };
             #[cfg(feature = "profiling")]
             native.asynchronous.await_profile.initial.restored(task.registered_order, picked);
             (

@@ -552,6 +552,17 @@ impl Str {
         }
     }
 
+    /// Long ASCII buffer slices (for example incoming Base64) already have
+    /// their UTF-16 length. They usually never become keys. Use the same
+    /// deferred hash as decoded JSON, without claiming a validated JSON body.
+    pub(crate) fn from_buffer(text: &str) -> Self {
+        if text.len() >= 128 && text.is_ascii() {
+            Self::build(text, "", text.len() as u32, SEED, true)
+        } else {
+            Self::from(text)
+        }
+    }
+
     fn build(left: &str, right: &str, units: u32, hash: u32, pending: bool) -> Self {
         let len = left.len() + right.len();
         if len == 0 {
@@ -575,6 +586,11 @@ impl Str {
         let mut bytes = [0; 6];
         bytes[..left.len()].copy_from_slice(left.as_bytes());
         bytes[left.len()..len].copy_from_slice(right.as_bytes());
+        Self::inline_body(bytes, len, units, hash)
+    }
+
+    #[inline]
+    fn inline_body(bytes: [u8; 6], len: usize, units: u32, hash: u32) -> Self {
         let lengths = 1 | ((len as u8) << 1) | ((units as u8) << 4);
         Self(Storage { inline: Inline { lengths, bytes, reserved: 0, hash } })
     }
@@ -593,9 +609,29 @@ impl Str {
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
     #[inline]
     pub(crate) fn json_inline(text: &str, pos: &mut usize, limit: usize) -> Option<Self> {
-        let (body, units) = Self::json_plain_span(text, pos, limit.min(6))?;
-        let hash = body.as_bytes().iter().copied().fold(SEED, hash_byte);
-        Some(Self::short(body, "", units, hash))
+        let [b'"', tail @ ..] = text.as_bytes().get(*pos..)? else { return None };
+        // Count UTF-16 units and hash while filling the inline payload.
+        // A quote can only occur on a UTF-8 boundary. Never consume a
+        // partial value if the closing quote is out of budget.
+        let mut bytes = [0; 6];
+        let mut units = 0;
+        let mut hash = SEED;
+        for i in 0..=limit.min(bytes.len()) {
+            let b = *tail.get(i)?;
+            match b {
+                b'"' => {
+                    *pos += i + 2;
+                    return Some(Self::inline_body(bytes, i, units, hash));
+                }
+                0..=31 | b'\\' => return None,
+                _ => {
+                    *bytes.get_mut(i)? = b;
+                    units += ((b & 0xc0) != 0x80) as u32 + (b >= 0xf0) as u32;
+                    hash = hash_byte(hash, b);
+                }
+            }
+        }
+        None
     }
 
     // A previous row may hold any string. Only the parser's plain-body
@@ -643,7 +679,7 @@ impl Str {
 
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
     #[inline]
-    fn plain_json_body(&self) -> bool {
+    pub(crate) fn plain_json_body(&self) -> bool {
         // SAFETY: only a live header is read. Inline payloads have no header.
         self.inline().is_none() && unsafe { (*self.ptr()).header.flags & kernel::JSON_PLAIN != 0 }
     }
@@ -873,7 +909,7 @@ impl Str {
         if let Some(hash) = self.ready_hash() {
             return hash;
         }
-        // SAFETY: only mortal JSON builders can publish a pending hash.
+        // SAFETY: only owner-local strings can have a pending hash.
         // A live reference holds the allocation and no other execution
         // owner can touch these fields. Borrowed text never overlaps them.
         unsafe {
@@ -1269,6 +1305,21 @@ mod tests {
         assert_eq!(zero.fingerprint(), 0);
         assert_eq!(zero.clone().fingerprint(), 0);
         assert_eq!(zero.utf16_len(), 69);
+    }
+
+    #[test]
+    fn buffer_text_defers_only_long_ascii_hashes_and_never_assumes_json() {
+        for input in ["A".repeat(127), "A".repeat(128), "x\"\n".repeat(100), "a🚀".repeat(80)] {
+            let value = Str::from_buffer(&input);
+            let expected = Str::from(&input);
+            assert_eq!(value.ready_hash().is_none(), input.len() >= 128 && input.is_ascii());
+            assert!(!value.plain_json_body());
+            assert_eq!(value.utf16_len(), expected.utf16_len());
+            assert_eq!(value, expected);
+            assert_eq!(value.append("!").fingerprint(), expected.append("!").fingerprint());
+            assert_eq!(value.clone().fingerprint(), expected.fingerprint());
+            assert_eq!(value.ready_hash(), Some(expected.fingerprint()));
+        }
     }
 
     #[test]

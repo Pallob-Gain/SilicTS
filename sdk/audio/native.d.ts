@@ -2,6 +2,7 @@
 import type { NativeAudioHandle } from './types';
 import type { DecoderInfo } from './encoded';
 export declare function audioOpen(rate: u32, channels: u8, volume: int): Promise<NativeAudioHandle>;
+export declare function audioStreamOpen(rate: u32, channels: u8, volume: int): Promise<NativeAudioHandle>;
 export declare function audioRead(handle: NativeAudioHandle, bytes: int, timeoutMs: int): Promise<Buffer>;
 export declare function audioWrite(handle: NativeAudioHandle, pcm: Buffer, timeoutMs: int): Promise<int>;
 export declare function audioVolume(handle: NativeAudioHandle, percent: int): Promise<void>;

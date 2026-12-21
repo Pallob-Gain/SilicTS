@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileSource } from '../compiler/index.mjs';
 import { cargoNativeLinkArgs, findClang } from './aot.mjs';
-import { auditFingerprint, auditReceipt, deviceDigest, trialReceipt, verifyLoanCoverage } from './ownership-audit.mjs';
+import { auditFingerprint, auditReceipt, deviceDigest, trialReceipt, verifyLoanCoverage, verifyScalarPageCoverage } from './ownership-audit.mjs';
 import { decodeOutput } from './protocol.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -43,23 +43,17 @@ const sanitizer = ['-Zsanitizer=address', '-Zexternal-clangrt'];
 // sparse drops directly, even if no borrowed receiver needs a page.
 const linkRuntime = [join(lib, 'clang_rt.asan_dynamic-x86_64.lib'),
 	'/WHOLEARCHIVE:' + join(lib, 'clang_rt.asan_dynamic_runtime_thunk-x86_64.lib')];
-const tests = exec('cargo', ['rustc', '--profile', 'test', '--lib', '-p', 'uvm-runtime',
-	'--features', 'reuse-scalar-block', '--message-format=json', '--', ...sanitizer,
-	...linkRuntime.flatMap(arg => ['-C', 'link-arg=' + arg])]);
-const harness = tests.trim().split(/\r?\n/).map(line => JSON.parse(line)).find(msg =>
-	msg.reason === 'compiler-artifact' && msg.target.name === 'uvm_runtime' && msg.profile.test && msg.executable);
-assert.ok(harness, 'Missing instrumented scalar heap test harness');
-const heapChecks = exec(harness.executable, ['typed::heap::tests::', '--test-threads=1'],
-	{ env: { ...env, PATH: lib + ';' + env.PATH } });
-for (const test of ['grouped_records_release_per_identity_and_bound_fragmentation',
-	'grouped_pages_share_the_exact_size_pool_after_the_last_alias_drops',
-	'grouped_hits_preserve_both_interleaved_layout_descriptors',
-	'emplace_run_returns_adjacent_bodies_and_retains_old_and_new_aliases',
-	'emplace_run_declines_without_partial_publication_or_excess_page_slack',
-	'sparse_drops_preserve_grouped_slot_addresses_and_values']) {
-	assert.ok(heapChecks.includes('::' + test + ' ... ok'), 'Missing ASan heap coverage for ' + test);
-}
-console.log('Checked scalar page allocation and alias release under AddressSanitizer.');
+verifyScalarPageCoverage(feature => {
+	const tests = exec('cargo', ['rustc', '--profile', 'test', '--lib', '-p', 'uvm-runtime',
+		'--features', feature, '--message-format=json', '--', ...sanitizer,
+		...linkRuntime.flatMap(arg => ['-C', 'link-arg=' + arg])]);
+	const harness = tests.trim().split(/\r?\n/).map(line => JSON.parse(line)).find(msg =>
+		msg.reason === 'compiler-artifact' && msg.target.name === 'uvm_runtime' && msg.profile.test && msg.executable);
+	assert.ok(harness, 'Missing instrumented scalar heap test harness');
+	return exec(harness.executable, ['typed::heap::tests::', '--test-threads=1', '--format=pretty'],
+		{ env: { ...env, PATH: lib + ';' + env.PATH } });
+});
+console.log('Checked baseline and speed scalar pages under AddressSanitizer.');
 const messages = exec('cargo', ['rustc', '--lib', '--release', '-p', 'uvm-runtime',
 	'--features', 'ownership-audit', '--message-format=json', '--', ...sanitizer, '--emit=llvm-ir']);
 const nativeArgs = await cargoNativeLinkArgs(target, { messages });

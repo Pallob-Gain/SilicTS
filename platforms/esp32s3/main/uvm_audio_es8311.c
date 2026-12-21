@@ -7,6 +7,9 @@
 #include "freertos/task.h"
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
+#if UVM_AUDIO_STREAM
+#include "esp_attr.h"
+#endif
 #include "es8311_codec.h"
 #include "uvm_audio_driver.h"
 #include "uvm_i2c.h"
@@ -16,6 +19,9 @@ struct uvm_audio_device {
     const audio_codec_if_t *codec;
     i2c_master_dev_handle_t i2c;
     i2s_chan_handle_t tx, rx;
+#if UVM_AUDIO_STREAM
+    uint32_t *tx_misses;
+#endif
     uvm_audio_config config;
     esp_err_t control_error;
     bool tx_enabled, rx_initialized, rx_enabled, amplifier_owned, codec_enabled, closing, borrowed;
@@ -114,16 +120,45 @@ static i2s_std_config_t audio_bus_config(const uvm_audio_config *config,uint32_t
     bus.slot_cfg.slot_mask=I2S_STD_SLOT_LEFT;
     return bus;
 }
+#define TX_DMA_DESCRIPTORS 4
 static i2s_chan_config_t audio_channel_config(uint32_t port) {
     i2s_chan_config_t channel=I2S_CHANNEL_DEFAULT_CONFIG(port,I2S_ROLE_MASTER);
-    /* Roughly 256 ms of buffered mono 16-bit PCM at 16 kHz (8192 bytes per
-     * direction). The runtime owner thread shares rendering, touch polling and
-     * PCM submission; this depth absorbs a full SPI display flush between
-     * chunk submissions. Each 2048-byte descriptor divides the 4096-byte PCM
-     * chunk limit exactly, avoiding partial DMA descriptors at chunk boundaries. */
-    channel.dma_desc_num=4;channel.dma_frame_num=1024;channel.auto_clear=true;
+    /* One active S16 mono slot. IDF keeps a partial descriptor's write
+     * offset even if DMA has already recycled it. The PCM worker submits
+     * whole blocks, including any zero-padded tail, to avoid that stale offset. */
+    channel.dma_desc_num=TX_DMA_DESCRIPTORS;
+    channel.dma_frame_num=UVM_AUDIO_TX_BLOCK_BYTES/sizeof(int16_t);
+    channel.auto_clear=true;
     return channel;
 }
+#if UVM_AUDIO_STREAM
+/* A reserved channel outlives individual devices. Keep the ISR context in
+ * internal memory for the lifetime of the port, independent of heap placement. */
+static DRAM_ATTR uint32_t tx_misses[SOC_I2S_NUM];
+static bool IRAM_ATTR tx_queue_overflow(i2s_chan_handle_t tx,i2s_event_data_t *event,void *context) {
+    (void)tx;(void)event;
+    /* The TX interrupt is the sole writer while enabled. IDF discards the
+     * oldest unfilled descriptor when it reaches the head of the DMA ring. */
+    uint32_t *misses=context;
+    __atomic_store_n(misses,__atomic_load_n(misses,__ATOMIC_RELAXED)+1u,__ATOMIC_RELAXED);
+    return false;
+}
+static uint32_t audio_playback_misses(uvm_audio_device *d) {
+    return d && d->tx_misses ? __atomic_load_n(d->tx_misses,__ATOMIC_RELAXED) : 0;
+}
+static esp_err_t monitor_playback(uvm_audio_device *d) {
+    i2s_chan_info_t info;
+    esp_err_t error=i2s_channel_get_info(d->tx,&info);
+    if(error!=ESP_OK)return error;
+    /* IDF can adjust the requested frame count for alignment or size limits. */
+    if((unsigned)info.id>=SOC_I2S_NUM || info.total_dma_buf_size!=TX_DMA_DESCRIPTORS*UVM_AUDIO_TX_BLOCK_BYTES)
+        return ESP_ERR_INVALID_STATE;
+    d->tx_misses=&tx_misses[info.id];
+    __atomic_store_n(d->tx_misses,0,__ATOMIC_RELAXED);
+    const i2s_event_callbacks_t events={.on_send_q_ovf=tx_queue_overflow};
+    return i2s_channel_register_event_callback(d->tx,&events,d->tx_misses);
+}
+#endif
 /* Initialize a reserved channel, or bring it to the device rate. Only the clock
  * depends on the rate: slots, pins and the DMA ring stay as reserved. */
 static esp_err_t reserved_prepare(reserved_channel *c,uint32_t rate) {
@@ -222,7 +257,13 @@ static esp_err_t audio_open(const uvm_audio_config *config,uint32_t rate,uint32_
         i2s_std_config_t bus=audio_bus_config(config,rate);
         if(d->tx){error=i2s_channel_init_std_mode(d->tx,&bus);if(error!=ESP_OK)goto failed;}
     }
-    if(d->tx){error=i2s_channel_enable(d->tx);if(error!=ESP_OK)goto failed;d->tx_enabled=true;}
+    if(d->tx){
+#if UVM_AUDIO_STREAM
+        error=monitor_playback(d);if(error!=ESP_OK)goto failed;
+#endif
+        error=i2s_channel_enable(d->tx);if(error!=ESP_OK)goto failed;
+        d->tx_enabled=true;
+    }
     /* Reserve the paired RX channel now, but allocate its 8192-byte DMA ring
      * only when capture is requested. Speaker-only PCM on a duplex board must
      * not consume microphone DMA memory. RX uses the already-running TX clock;
@@ -273,6 +314,12 @@ static esp_err_t audio_playback_capacity(uvm_audio_device *d,size_t *bytes) {
     return error;
 }
 const uvm_audio_driver *uvm_audio_es8311_driver(void) {
-    static const uvm_audio_driver driver={audio_open,audio_read,audio_write,audio_volume,audio_close,audio_playback_capacity,audio_gain,audio_reserve};
+    static const uvm_audio_driver driver={
+        audio_open,audio_read,audio_write,audio_volume,audio_close,audio_playback_capacity,audio_gain,audio_reserve,
+#if UVM_AUDIO_STREAM
+        .playback_misses=audio_playback_misses,
+#endif
+        .playback_block_bytes=UVM_AUDIO_TX_BLOCK_BYTES
+    };
     return &driver;
 }

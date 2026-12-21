@@ -12,7 +12,7 @@
 //
 // OpenAI asks for one continuous input stream, so while the robot is not
 // listening (muted, or dropping its own echo) the call keeps sending silence in
-// real time from one prebuilt frame of 512 ms.
+// real time from one prebuilt frame of 256 ms.
 //
 // Compact audio deltas take the direct Buffer path. Decode only the fields
 // used by the remaining events. Large messages and session echoes that hit
@@ -32,8 +32,9 @@ const RING_BYTES = 524288;
 const SLICE = 32768;
 /** Bytes at the start of a message searched for an audio delta's type and key. */
 const HEAD_BYTES = 160;
-const AUDIO_TYPE = '"type":"session.output_audio.delta"';
-const DELTA_KEY = '"delta":"';
+const TYPE_KEY = '"type"';
+const AUDIO_TYPE = '"session.output_audio.delta"';
+const DELTA_KEY = '"delta"';
 /** Bytes of each message searched at a time, after a first small window. */
 const WINDOW = 32768;
 const FIRST_WINDOW = 256;
@@ -52,10 +53,10 @@ const BLOCK_MICROS = 128000;
 const IN_FLIGHT = 4;
 /**
  * Microphone blocks of silence in one append frame while the robot does not
- * listen: 512 ms. The stream stays unbroken with a quarter of the frames,
- * which leaves the board more time for the reply.
+ * listen. At 256 ms the frame takes three 4 KiB TLS writes, keeping each
+ * burst short while halving the number of frames compared with live input.
  */
-const SILENT_BLOCKS = 4;
+const SILENT_BLOCKS = 2;
 
 const APPEND_HEAD = '{"type":"session.input_audio.append","audio":"';
 /** Room for `blocks` blocks' base64 between APPEND_HEAD and the closing `"}`. */
@@ -122,16 +123,19 @@ export interface Call {
 	ring: Buffer;
 	head: int;
 	size: int;
+	/** Quiet prefix already inspected for speech, invalidated when the head moves. */
+	checked: int;
 	/** Raised when audio arrives, when ring space frees up and when the session starts or ends. */
 	audio: Signal;
 	space: Signal;
 	changed: Signal;
-	/** Monotonic microseconds of the last reply audio, user words and robot words. */
+	/** Monotonic microseconds of the last reply audio and user words. */
 	lastAudio: i64;
+	/** Longest receive-to-ring dispatch during this reply, including any waits for space. */
+	maxDispatch: i64;
 	lastHeard: i64;
-	/** Decoding scratch and an unfinished base64 group. */
+	/** One decoded base64 slice. */
 	scratch: Buffer;
-	carry: string;
 	/** Append event bodies for microphone blocks, which of them wait to be sent, and all sends queued. */
 	frames: Buffer[];
 	busy: boolean[];
@@ -170,14 +174,13 @@ function createCall(listener: Listener): Call {
 		busy.push(false);
 	}
 	return {
-		ws: null, receiving: null, linkReason: '', sendError: '', largest: 0, listener, started: false, ended: false, reason: '', ring: Buffer.alloc(RING_BYTES), head: 0, size: 0,
-		audio: createSignal(), space: createSignal(), changed: createSignal(), lastAudio: 0, lastHeard: 0,
-		scratch: Buffer.alloc(SLICE / 4 * 3), carry: '', frames, busy, inFlight: 0,
+		ws: null, receiving: null, linkReason: '', sendError: '', largest: 0, listener, started: false, ended: false, reason: '', ring: Buffer.alloc(RING_BYTES), head: 0, size: 0, checked: 0,
+		audio: createSignal(), space: createSignal(), changed: createSignal(), lastAudio: 0, maxDispatch: 0, lastHeard: 0,
+		scratch: Buffer.alloc(SLICE / 4 * 3), frames, busy, inFlight: 0,
 		silence: fillFrame(createFrame(SILENT_BLOCKS), Buffer.alloc(BLOCK_BYTES * SILENT_BLOCKS)), silent: false, pumping: false, dropped: 0, sent: 0, seconds: 0,
 	};
 }
 
-/** The configured server, trusting `ca`. */
 /** Read and dispatch server messages until the connection ends; never throws. */
 async function receive(call: Call, ws: ClientWebSocket): Promise<void> {
 	try {
@@ -194,7 +197,12 @@ async function receive(call: Call, ws: ClientWebSocket): Promise<void> {
 			if (!message.text) continue;
 			const data = message.data, length = data.length;
 			if (length > call.largest) call.largest = length;
+			const start = timer.getMicroseconds();
 			if (!quickAudio(call, data, length)) await handle(call, data, length);
+			if (call.lastAudio >= start) {
+				const elapsed = timer.getMicroseconds() - start;
+				if (elapsed > call.maxDispatch) call.maxDispatch = elapsed;
+			}
 		}
 		const why = ws.closeReason !== '' ? ' ' + ws.closeReason : '';
 		call.linkReason = 'The server closed the connection (' + ws.closeCode + why + ')';
@@ -308,7 +316,7 @@ function sendFailed(call: Call, ws: ClientWebSocket, error: Error): void {
  */
 export function sendAudio(call: Call, pcm: Buffer): boolean {
 	const ws = call.ws;
-	if (ws === null || ws.closed || call.inFlight >= IN_FLIGHT) {
+	if (ws === null || ws.closed || call.ended || call.inFlight >= IN_FLIGHT) {
 		call.dropped++;
 		return false;
 	}
@@ -326,7 +334,7 @@ export function sendAudio(call: Call, pcm: Buffer): boolean {
 }
 
 /**
- * While `on`, send 512 ms of silence every 512 ms in place of the microphone, so
+ * While `on`, send 256 ms of silence every 256 ms in place of the microphone, so
  * the input stream never pauses. Call with false before sending microphone
  * blocks again.
  */
@@ -339,6 +347,7 @@ export function silence(call: Call, on: boolean): void {
 }
 
 async function pump(call: Call): Promise<void> {
+	const interval = BLOCK_MICROS * SILENT_BLOCKS;
 	let next = timer.getMicroseconds();
 	while (call.silent && connected(call)) {
 		const ws = call.ws;
@@ -352,13 +361,12 @@ async function pump(call: Call): Promise<void> {
 		} else {
 			call.dropped += SILENT_BLOCKS;
 		}
-		next += BLOCK_MICROS * SILENT_BLOCKS;
-		const wait = next - timer.getMicroseconds();
-		if (wait > 0) {
-			await sleep(int((wait + 999) / 1000));
-		} else {
-			next = timer.getMicroseconds();
-		}
+		next += interval;
+		const now = timer.getMicroseconds();
+		// Keep the clock steady across small timer slips. After a long stall,
+		// start a fresh interval so catch-up traffic cannot crowd out replies.
+		if (next - now < BLOCK_MICROS) next = now + interval;
+		await sleep(int((next - now + 999) / 1000));
 	}
 	call.pumping = false;
 }
@@ -376,8 +384,13 @@ function sleep(ms: int): Promise<void> {
 /** Stop or resume feeding the model the microphone; it hears silence while muted. */
 export async function mute(call: Call, muted: boolean): Promise<void> {
 	const ws = call.ws;
-	if (ws === null || ws.closed) return;
-	await ws.send(muted ? '{"type":"session.input_audio.mute"}' : '{"type":"session.input_audio.unmute"}', SEND_TIMEOUT_MS);
+	if (ws === null || ws.closed || call.ended) return;
+	try {
+		await ws.send(muted ? '{"type":"session.input_audio.mute"}' : '{"type":"session.input_audio.unmute"}', SEND_TIMEOUT_MS);
+	} catch (error) {
+		// The server can finish while the mute is in flight. Its buffered reply still plays.
+		if (connected(call)) throw error;
+	}
 }
 
 /** End the session politely, then the connection. Never throws. */
@@ -409,18 +422,21 @@ export function buffered(call: Call): int {
 	return call.size;
 }
 
-/** The next contiguous run of waiting reply audio, at most `limit` bytes and even. */
-export function nextAudio(call: Call, limit: int): Buffer {
-	const run = call.head + call.size <= RING_BYTES ? call.size : RING_BYTES - call.head;
+/** Peek at complete samples up to `limit` bytes, stopping at the ring boundary. */
+export function nextAudio(call: Call, limit: int, offset: int = 0): Buffer {
+	const start = (call.head + offset) % RING_BYTES;
+	const available = call.size - offset;
+	const run = start + available <= RING_BYTES ? available : RING_BYTES - start;
 	let take = run < limit ? run : limit;
 	take -= take % 2;
-	return call.ring.subarray(call.head, call.head + take);
+	return call.ring.subarray(start, start + take);
 }
 
 /** Mark `bytes` of reply audio as played. */
 export function consume(call: Call, bytes: int): void {
 	call.head = (call.head + bytes) % RING_BYTES;
 	call.size -= bytes;
+	call.checked = 0;
 	raise(call.space);
 }
 
@@ -428,7 +444,7 @@ export function consume(call: Call, bytes: int): void {
 export function discard(call: Call): void {
 	call.head = 0;
 	call.size = 0;
-	call.carry = '';
+	call.checked = 0;
 	raise(call.space);
 }
 
@@ -450,18 +466,27 @@ function find(message: Buffer, from: int, end: int, needle: string): int {
 	return -1;
 }
 
+/** Return the start of a string value after a key, allowing JSON whitespace. */
+function stringStart(message: Buffer, at: int, end: int): int {
+	let colon = false;
+	while (at < end) {
+		const ch = message[at];
+		at++;
+		if (ch === 0x20 || ch === 0x0a || ch === 0x0d || ch === 0x09) continue;
+		if (colon) return ch === 0x22 ? at : -1;
+		if (ch !== 0x3a) return -1;
+		colon = true;
+	}
+	return -1;
+}
+
 /** Index of the first character of the first string field `name` at or after `from`, or -1. */
 function stringValue(message: Buffer, length: int, name: string, from: int): int {
 	const key = '"' + name + '"';
 	let at = find(message, from, length, key);
 	while (at >= 0) {
-		let index = at + key.length;
-		while (index < length && (message[index] === 0x20 || message[index] === 0x0a || message[index] === 0x0d || message[index] === 0x09)) index++;
-		if (index < length && message[index] === 0x3a) {
-			index++;
-			while (index < length && (message[index] === 0x20 || message[index] === 0x0a || message[index] === 0x0d || message[index] === 0x09)) index++;
-			if (index < length && message[index] === 0x22) return index + 1;
-		}
+		const start = stringStart(message, at + key.length, length);
+		if (start >= 0) return start;
 		at = find(message, at + 1, length, key);
 	}
 	return -1;
@@ -544,35 +569,54 @@ function numberValue(message: Buffer, length: int, name: string, from: int): f64
 }
 
 /**
- * Take a compact output audio delta without awaiting: two searches of the
- * message's first bytes, one native decode and one copy into the ring. Any
- * other event, a delta longer than one slice or a ring without room for it
- * goes to `handle`.
+ * Take one complete audio delta without awaiting. Restrict this shortcut to
+ * flat headers so a nested event or delta goes through the typed decoder.
  */
 function quickAudio(call: Call, message: Buffer, length: int): boolean {
 	if (call.ended) return false;
-	const head = message.toString('latin1', 0, length < HEAD_BYTES ? length : HEAD_BYTES);
+	const limit = length < HEAD_BYTES ? length : HEAD_BYTES;
+	const head = message.toString('latin1', 0, limit);
 	const key = head.indexOf(DELTA_KEY);
-	// Nested objects never carry a type starting with "session.".
-	if (key < 0 || head.indexOf(AUDIO_TYPE) < 0) return false;
-	const start = key + DELTA_KEY.length;
-	const text = message.toString('latin1', start, start + SLICE < length ? start + SLICE : length);
-	const quote = text.indexOf('"');
-	if (quote < 0 || RING_BYTES - call.size < quote / 4 * 3) return false;
+	if (key < 0) return false;
+	const type = head.indexOf(TYPE_KEY);
+	const object = head.indexOf('{');
+	if (type < 0 || object < 0 || head.indexOf('{', object + 1) >= 0) return false;
+	const name = stringStart(message, type + TYPE_KEY.length, limit);
+	if (name < 0 || !head.startsWith(AUDIO_TYPE, name - 1)) return false;
+	const start = stringStart(message, key + DELTA_KEY.length, limit);
+	if (start < 0) return false;
+	// Search the byte view so the base64 text needs only one string.
+	const span = length - start;
+	const bytes = new Uint8Array(message.buffer, message.byteOffset + start, span > SLICE ? SLICE + 1 : span);
+	const count = bytes.indexOf(0x22);
+	if (count < 0 || RING_BYTES - call.size < count * 3 / 4) return false;
 	call.lastAudio = timer.getMicroseconds();
-	// The decoder skips characters outside base64, such as the backslash of an escaped "/".
-	put(call, call.scratch.write(text.substring(0, quote), 0, call.scratch.length, 'base64'));
+	put(call, message.toString('latin1', start, start + count));
 	raise(call.audio);
 	return true;
 }
 
-/** Copy the first `bytes` of decoded scratch into the ring, which has room for them. */
-function put(call: Call, bytes: int): void {
+/**
+ * Write a slice directly into the ring when contiguous. On wrap copy from
+ * scratch. If space is tight, return the scratch byte count for store().
+ */
+function put(call: Call, text: string): int {
+	const maximum = text.length * 3 / 4;
+	if (RING_BYTES - call.size < maximum) return call.scratch.write(text, 0, call.scratch.length, 'base64');
 	const tail = (call.head + call.size) % RING_BYTES;
-	const first = RING_BYTES - tail < bytes ? RING_BYTES - tail : bytes;
-	call.scratch.copy(call.ring, tail, 0, first);
-	if (first < bytes) call.scratch.copy(call.ring, 0, first, bytes);
-	call.size += bytes;
+	const room = RING_BYTES - tail;
+	// Buffer.write ignores the backslash in an escaped slash and returns the
+	// actual number of bytes, including for unpadded input.
+	if (maximum <= room) {
+		call.size += call.ring.write(text, tail, maximum, 'base64');
+	} else {
+		const bytes = call.scratch.write(text, 0, call.scratch.length, 'base64');
+		const first = room < bytes ? room : bytes;
+		call.scratch.copy(call.ring, tail, 0, first);
+		if (first < bytes) call.scratch.copy(call.ring, 0, first, bytes);
+		call.size += bytes;
+	}
+	return 0;
 }
 
 interface Usage { seconds?: f64 | null }
@@ -581,7 +625,7 @@ interface Delegation { id?: string | null; target?: string | null }
 
 type ServerEvent =
 	| { type: 'session.started' }
-	| { type: 'session.output_audio.delta' } // Read base64 directly from the original bytes.
+	| { type: 'session.output_audio.delta'; delta: string }
 	| { type: 'session.input_transcript.delta'; delta: string }
 	| { type: 'session.output_transcript.delta'; delta: string }
 	| { type: 'session.usage.updated'; usage?: Usage | null }
@@ -592,7 +636,7 @@ type ServerEvent =
 /** Decode the event envelope once. Unrecognized variants do not change the call. */
 async function handle(call: Call, message: Buffer, length: int): Promise<void> {
 	if (length > limits.maxLength) return handleLarge(call, message, length);
-	const parsed = decode<ServerEvent>(message.toString('utf8', 0, length));
+	const parsed = decode<ServerEvent>(length === message.length ? message : message.subarray(0, length));
 	if (!parsed.ok) {
 		if (parsed.code === 'limit') return handleLarge(call, message, length);
 		if (parsed.code !== 'variant') console.log('Unreadable event:', parsed.code, parsed.path, parsed.offset);
@@ -600,7 +644,12 @@ async function handle(call: Call, message: Buffer, length: int): Promise<void> {
 	}
 	const event = parsed.value;
 	if (event.type === 'session.output_audio.delta') {
-		await audioDelta(call, message, length);
+		if (call.ended) return;
+		// For a non-flat event use only the top-level delta selected by the decoder.
+		call.lastAudio = timer.getMicroseconds();
+		const pending = put(call, event.delta);
+		if (pending > 0) await store(call, pending);
+		raise(call.audio);
 	} else if (event.type === 'session.input_transcript.delta' || event.type === 'session.output_transcript.delta') {
 		transcript(call, event.type === 'session.input_transcript.delta', event.delta);
 	} else if (event.type === 'session.started') {
@@ -699,25 +748,30 @@ async function delegated(call: Call, delegation: Delegation | null | undefined):
 async function audioDelta(call: Call, message: Buffer, length: int): Promise<void> {
 	const start = stringValue(message, length, 'delta', 0);
 	if (start < 0) return;
-	const end = find(message, start, length, '"');
+	const bytes = new Uint8Array(message.buffer, message.byteOffset, length);
+	const end = bytes.indexOf(0x22, start);
 	if (end < 0) return;
 	call.lastAudio = timer.getMicroseconds();
 	let at = start;
 	while (at < end && !call.ended) {
-		const last = at + SLICE < end ? at + SLICE : end;
-		let text = message.toString('latin1', at, last);
+		let last = at + SLICE < end ? at + SLICE : end;
+		if (last < end) {
+			// Only an interior slice must finish on a complete base64 group.
+			// Count ignored backslashes without splitting or rebuilding the text.
+			const slice = bytes.subarray(at, last);
+			let count = SLICE;
+			for (let slash = slice.indexOf(0x5c); slash >= 0; slash = slice.indexOf(0x5c, slash + 1)) count--;
+			let extra = count % 4;
+			while (extra > 0) {
+				last--;
+				if (message[last] !== 0x5c) extra--;
+			}
+			if (last <= at) return;
+		}
+		const pending = put(call, message.toString('latin1', at, last));
+		if (pending > 0) await store(call, pending);
 		at = last;
-		// JSON may escape "/" as "\/"; a carried group exists only after such an escape.
-		if (text.indexOf('\\') >= 0) text = text.split('\\').join('');
-		if (call.carry !== '') text = call.carry + text;
-		const count = text.length;
-		const whole = count - count % 4;
-		call.carry = whole === count ? '' : text.substring(whole);
-		if (whole === 0) continue;
-		const bytes = call.scratch.write(whole === count ? text : text.substring(0, whole), 0, call.scratch.length, 'base64');
-		await store(call, bytes);
 	}
-	call.carry = '';
 	raise(call.audio);
 }
 

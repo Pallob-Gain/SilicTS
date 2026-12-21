@@ -13,9 +13,9 @@ use std::rc::Rc;
 #[derive(Debug, Default)]
 struct Totals {
     bytes: Cell<usize>,
-    #[cfg(feature = "reuse-scalar-block")]
+    #[cfg(feature = "scalar-pages")]
     unused: Cell<usize>,
-    #[cfg(feature = "reuse-scalar-block")]
+    #[cfg(feature = "scalar-pages")]
     reserved_slack: Cell<usize>,
     live: Cell<usize>,
     // Blocks contain scalar bits only and cannot form ownership cycles.
@@ -44,25 +44,26 @@ impl Totals {
 struct Descriptor {
     layout: LayoutRef,
     totals: Rc<Totals>,
-    #[cfg(feature = "reuse-scalar-block")]
+    #[cfg(feature = "scalar-pages")]
     base: u8,
-    #[cfg(feature = "reuse-scalar-block")]
+    #[cfg(feature = "scalar-pages")]
     slot: u8,
     // Reuse the descriptor's existing four bytes for the immutable
     // body length too. Final release need not dereference LayoutRef.
-    #[cfg(feature = "reuse-scalar-block")]
+    #[cfg(feature = "scalar-pages")]
     bytes: u16,
 }
 
 // For dense stores, amortize a system heap allocation across eight bodies.
-// Keep the four-live-record warmup so short-lived temporaries stay separate.
+// Single stores warm up at four live records. A proven eight-slot run
+// already establishes dense demand, even if the old slots all alias.
 // Descriptors are shared across pages. ObjRef stays three machine words and
 // the weak cursor cannot extend a record's lifetime.
-#[cfg(feature = "reuse-scalar-block")]
+#[cfg(feature = "scalar-pages")]
 pub(crate) use crate::aot::SCALAR_RUN_LENGTH as GROUP;
-#[cfg(feature = "reuse-scalar-block")]
+#[cfg(feature = "scalar-pages")]
 const MAX_BATCH_WORDS: usize = 6;
-#[cfg(feature = "reuse-scalar-block")]
+#[cfg(feature = "scalar-pages")]
 const WARM_LIVE: usize = 4;
 
 // The first live reference to each published slot is implicit. Header
@@ -70,16 +71,16 @@ const WARM_LIVE: usize = 4;
 // published again while any other identity on the page survives. The payload
 // starts on a whole word even on 32-bit targets. Charge the same logical
 // quota per identity as for independently allocated records.
-#[cfg(feature = "reuse-scalar-block")]
+#[cfg(feature = "scalar-pages")]
 const HEADER_WORDS: usize = GROUP * std::mem::size_of::<usize>() / 8;
-#[cfg(feature = "reuse-scalar-block")]
+#[cfg(feature = "scalar-pages")]
 const _: () = {
     assert!(std::mem::size_of::<[usize; GROUP]>() == HEADER_WORDS * 8);
     assert!(std::mem::align_of::<usize>() <= std::mem::align_of::<u64>());
     assert!(HEADER_WORDS + GROUP * MAX_BATCH_WORDS <= u8::MAX as usize);
 };
 
-#[cfg(feature = "reuse-scalar-block")]
+#[cfg(feature = "scalar-pages")]
 impl Descriptor {
     #[inline]
     fn extra_aliases<'a>(&self, words: &'a [Cell<u64>]) -> &'a Cell<usize> {
@@ -98,17 +99,17 @@ impl Descriptor {
 
 // Worst case after a dense array is pruned to one survivor per page.
 // This is a limit on potential waste, never an up-front allocation.
-#[cfg(feature = "reuse-scalar-block")]
+#[cfg(feature = "scalar-pages")]
 const MAX_SLACK: usize = 8 * 1024;
 
-#[cfg(feature = "reuse-scalar-block")]
+#[cfg(feature = "scalar-pages")]
 struct Batch {
     slots: [Rc<Descriptor>; GROUP],
     current: std::rc::Weak<[Cell<u64>]>,
     next: usize,
 }
 
-#[cfg(feature = "reuse-scalar-block")]
+#[cfg(feature = "scalar-pages")]
 impl Batch {
     fn new(d: &Rc<Descriptor>) -> Self {
         let stride = usize::from(d.bytes) / 8;
@@ -124,7 +125,7 @@ impl Batch {
     }
 
     // Check both limits before allocating any descriptors for a new layout.
-    fn page(totals: &Totals, size: usize) -> Option<Rc<[Cell<u64>]>> {
+    fn page(totals: &Totals, size: usize, partial: bool) -> Option<Rc<[Cell<u64>]>> {
         let slack = (GROUP - 1) * size;
         if totals.unused.get() + slack > 1024
             || totals.reserved_slack.get() + slack > MAX_SLACK
@@ -133,7 +134,7 @@ impl Batch {
         }
         let words = totals.words::<true>(HEADER_WORDS + GROUP * (size / 8 - 1));
         totals.reserved_slack.set(totals.reserved_slack.get() + slack);
-        totals.unused.set(totals.unused.get() + GROUP * size);
+        if partial { totals.unused.set(totals.unused.get() + GROUP * size); }
         Some(words)
     }
 
@@ -143,7 +144,7 @@ impl Batch {
                 return Some(self.publish(size, page));
             }
         }
-        let page = Self::page(&self.slots[0].totals, size)?;
+        let page = Self::page(&self.slots[0].totals, size, true)?;
         Some(self.start(size, page))
     }
 
@@ -173,8 +174,8 @@ impl Batch {
 #[derive(Default)]
 pub(crate) struct Heap(
     Option<Rc<Descriptor>>,
-    #[cfg(feature = "reuse-scalar-block")] Option<Rc<Descriptor>>,
-    #[cfg(feature = "reuse-scalar-block")] Option<Box<Batch>>,
+    #[cfg(feature = "scalar-pages")] Option<Rc<Descriptor>>,
+    #[cfg(feature = "scalar-pages")] Option<Box<Batch>>,
 );
 
 #[derive(Debug)]
@@ -195,9 +196,9 @@ fn charge_bytes(bytes: usize) -> usize { 8 + bytes }
 impl Descriptor {
     #[inline]
     fn byte_len(&self) -> usize {
-        #[cfg(feature = "reuse-scalar-block")]
+        #[cfg(feature = "scalar-pages")]
         { usize::from(self.bytes) }
-        #[cfg(not(feature = "reuse-scalar-block"))]
+        #[cfg(not(feature = "scalar-pages"))]
         { self.layout.byte_len() }
     }
 
@@ -246,31 +247,42 @@ impl Heap {
 
     // A full page has no unpublished slots and needs no weak cursor. Reuse
     // the warmed descriptors without consuming or replacing a partial page.
-    #[cfg(feature = "reuse-scalar-block")]
+    #[cfg(feature = "scalar-pages")]
     pub(crate) fn try_emplace_run(
         &mut self, layout: &LayoutRef, stride: usize, entries: &mut [Option<Value>; GROUP],
     ) -> Option<*mut u8> {
-        let batch = self.2.as_ref()?;
-        let first = &batch.slots[0];
-        let totals = &first.totals;
+        // The first full run can start directly from a single descriptor.
+        // In the speed build, reserve_for also handles layout changes on
+        // the single-store fallback. The baseline has no partial pages
+        // and must switch its full-page descriptors here.
+        let seed = self.0.as_ref()?;
+        let current = self.2.as_ref();
+        #[cfg(not(feature = "reuse-scalar-block"))]
+        let current = current.filter(|batch| batch.slots[0].layout.same(layout));
+        let first = current.map_or(seed, |batch| &batch.slots[0]);
         if !first.layout.same(layout) || layout.mixed() || stride == 0
-            || stride != first.byte_len() || totals.live.get() < WARM_LIVE
-            || !entries.iter().all(|slot| matches!(slot, Some(Value::Heap(_))))
+            || stride != first.byte_len() || stride > MAX_BATCH_WORDS * 8
         {
             return None;
         }
+        // Borrow every old body before reserving. Keep the discriminant
+        // and drop only ObjRef on replacement, including aliased bodies.
+        use Value::Heap as Body;
+        let [Some(Body(a)), Some(Body(b)), Some(Body(c)), Some(Body(d)),
+             Some(Body(e)), Some(Body(f)), Some(Body(g)), Some(Body(h))] = entries
+        else { return None };
         let size = first.charge();
-        let page = Batch::page(totals, size)?;
-        // Publication is now infallible. Charge the full page together
-        // before retiring old scalar bodies, which can still have aliases.
-        totals.unused.set(totals.unused.get() - GROUP * size);
+        let page = Batch::page(&first.totals, size, false)?;
+        let batch = match current {
+            Some(batch) => batch,
+            None => self.2.insert(Box::new(Batch::new(seed))),
+        };
+        let totals = &batch.slots[0].totals;
         totals.live.set(totals.live.get() + GROUP);
         totals.bytes.set(totals.bytes.get() + GROUP * size);
-        for (entry, descriptor) in entries.iter_mut().zip(&batch.slots) {
+        for (body, descriptor) in [a, b, c, d, e, f, g, h].into_iter().zip(&batch.slots) {
             debug_assert_eq!(descriptor.extra_aliases(&page).get(), 0);
-            *entry = Some(Value::Heap(ObjRef {
-                words: page.clone(), descriptor: descriptor.clone(),
-            }));
+            *body = ObjRef { words: page.clone(), descriptor: descriptor.clone() };
         }
         Some(page.as_ptr().wrapping_add(HEADER_WORDS).cast_mut().cast())
     }
@@ -279,8 +291,8 @@ impl Heap {
         // A grouped page owns its descriptors. Take the common path before
         // touching the independent two-layout cache or cloning a single-slot
         // descriptor. An interleaved layout must not evict a live partial page.
-        #[cfg(feature = "reuse-scalar-block")]
-        let start_batch = _batch && match self.2.as_mut() {
+        #[cfg(feature = "scalar-pages")]
+        let start_batch = cfg!(feature = "reuse-scalar-block") && _batch && match self.2.as_mut() {
             Some(batch) if batch.slots[0].layout.same(layout) => {
                 if batch.slots[0].totals.live.get() >= WARM_LIVE {
                     if let Some(value) = batch.take(batch.slots[0].charge()) {
@@ -293,21 +305,21 @@ impl Heap {
             None => true,
         };
         if self.0.as_ref().is_none_or(|d| !d.layout.same(layout)) {
-            #[cfg(feature = "reuse-scalar-block")]
+            #[cfg(feature = "scalar-pages")]
             std::mem::swap(&mut self.0, &mut self.1);
             if self.0.as_ref().is_none_or(|d| !d.layout.same(layout)) {
-                #[cfg(feature = "reuse-scalar-block")]
+                #[cfg(feature = "scalar-pages")]
                 let previous = &self.1;
-                #[cfg(not(feature = "reuse-scalar-block"))]
+                #[cfg(not(feature = "scalar-pages"))]
                 let previous = &self.0;
                 let totals = previous.as_ref().map(|d| d.totals.clone()).unwrap_or_default();
                 self.0 = Some(Rc::new(Descriptor {
                     layout: layout.clone(), totals,
-                    #[cfg(feature = "reuse-scalar-block")]
+                    #[cfg(feature = "scalar-pages")]
                     base: 0,
-                    #[cfg(feature = "reuse-scalar-block")]
+                    #[cfg(feature = "scalar-pages")]
                     slot: 0,
-                    #[cfg(feature = "reuse-scalar-block")]
+                    #[cfg(feature = "scalar-pages")]
                     bytes: layout.byte_len() as u16,
                 }));
             }
@@ -316,9 +328,9 @@ impl Heap {
         let totals = &descriptor.totals;
         let size = descriptor.charge();
         let count = descriptor.byte_len() / 8;
-        #[cfg(feature = "reuse-scalar-block")]
+        #[cfg(feature = "scalar-pages")]
         if start_batch && count <= MAX_BATCH_WORDS && totals.live.get() >= WARM_LIVE {
-            if let Some(page) = Batch::page(totals, size) {
+            if let Some(page) = Batch::page(totals, size, true) {
                 let batch = self.2.insert(Box::new(Batch::new(descriptor)));
                 return batch.start(size, page);
             }
@@ -336,7 +348,7 @@ impl Clone for ObjRef {
     #[inline]
     fn clone(&self) -> Self {
         let copy = Self { words: self.words.clone(), descriptor: self.descriptor.clone() };
-        #[cfg(feature = "reuse-scalar-block")]
+        #[cfg(feature = "scalar-pages")]
         if self.descriptor.base != 0 {
             let count = self.descriptor.extra_aliases(&self.words);
             count.set(count.get() + 1);
@@ -347,7 +359,7 @@ impl Clone for ObjRef {
 
 impl Drop for ObjRef {
     fn drop(&mut self) {
-        #[cfg(feature = "reuse-scalar-block")]
+        #[cfg(feature = "scalar-pages")]
         if self.descriptor.base != 0 {
             let count = self.descriptor.extra_aliases(&self.words);
             if count.get() != 0 {
@@ -364,6 +376,7 @@ impl Drop for ObjRef {
                     // A partial page still has a weak allocation cursor. A
                     // cached strong reference would let it publish another
                     // slot in a block now owned by an unrelated record.
+                    #[cfg(feature = "reuse-scalar-block")]
                     if Rc::weak_count(&self.words) == 0 && self.words.len() < super::reuse::MAX_WORDS {
                         totals.spare.borrow_mut().put_clone(&self.words);
                     }
@@ -394,7 +407,7 @@ impl ObjRef {
     pub(crate) fn shadow_refcount(&self) -> (usize, usize) {
         // Two allocations on the same page can have unrelated lifetimes.
         // Check the actual record's identity and aliases, not its backing Rc.
-        #[cfg(feature = "reuse-scalar-block")]
+        #[cfg(feature = "scalar-pages")]
         if self.descriptor.base != 0 {
             return (self.init_address() as usize, self.descriptor.extra_aliases(&self.words).get() + 1);
         }
@@ -418,9 +431,9 @@ impl ObjRef {
 
     #[inline]
     fn base(&self) -> usize {
-        #[cfg(feature = "reuse-scalar-block")]
+        #[cfg(feature = "scalar-pages")]
         { usize::from(self.descriptor.base) }
-        #[cfg(not(feature = "reuse-scalar-block"))]
+        #[cfg(not(feature = "scalar-pages"))]
         { 0 }
     }
     fn find(&self, key: &str, descriptor: usize) -> Option<&Field> {
@@ -636,6 +649,54 @@ mod tests {
         assert_eq!((owner.reserved_slack.get(), owner.unused.get()), (0, 0));
     }
 
+    #[cfg(all(feature = "scalar-pages", not(feature = "reuse-scalar-block")))]
+    #[test]
+    fn emplace_run_switches_completed_layouts_without_changing_survivors() {
+        let layout = |class| LayoutRef::new(Layout::checked(vec![("x".into(), 6)], class).unwrap());
+        let (a, b) = (layout(17), layout(18));
+        let mut heap = Heap::default();
+        let mut entries = std::array::from_fn(|_| Some(Value::Heap(heap.reserve(&a))));
+        heap.try_emplace_run(&a, 8, &mut entries).unwrap();
+        let survivor = entries[0].clone();
+        let seed = heap.reserve(&b);
+        assert!(heap.try_emplace_run(&b, 16, &mut entries).is_none());
+        assert_eq!(heap.2.as_ref().unwrap().slots[0].layout.class_id, 17);
+        heap.try_emplace_run(&b, 8, &mut entries).unwrap();
+        let Some(Value::Heap(old)) = &survivor else { unreachable!() };
+        assert_eq!(old.class_id(), 17);
+        assert!(entries.iter().all(|entry| matches!(entry, Some(Value::Heap(record)) if record.class_id() == 18)));
+        drop((survivor, entries, seed));
+        assert_eq!((heap.bytes(), heap.live()), (0, 0));
+    }
+
+    #[cfg(feature = "scalar-pages")]
+    #[test]
+    fn emplace_run_can_start_from_a_single_aliased_identity() {
+        let layout = LayoutRef::new(Layout::checked(vec![("x".into(), 6)], 17).unwrap());
+        let size = charge(&layout);
+        let mut heap = Heap::default();
+        let seed = heap.reserve(&layout);
+        let totals = seed.descriptor.totals.clone();
+        seed.access("x", 6, Some(73)).unwrap();
+        let mut entries = std::array::from_fn(|_| Some(Value::Heap(seed.clone())));
+        assert!(heap.try_emplace_run(&layout, 16, &mut entries).is_none());
+        entries[GROUP - 1] = Some(Value::Null);
+        assert!(heap.try_emplace_run(&layout, 8, &mut entries).is_none());
+        assert!(heap.2.is_none());
+        assert_eq!((heap.live(), heap.bytes(), totals.reserved_slack.get()), (1, size, 0));
+        entries[GROUP - 1] = Some(Value::Heap(seed.clone()));
+        let base = heap.try_emplace_run(&layout, 8, &mut entries).unwrap();
+        for (i, slot) in entries.iter().enumerate() {
+            let Some(Value::Heap(obj)) = slot else { panic!("missing record") };
+            assert_eq!(obj.init_address(), base.wrapping_add(i * 8));
+            obj.access("x", 6, Some(i as u64)).unwrap();
+        }
+        assert_eq!(seed.access("x", 6, None).unwrap(), Value::primitive(Primitive::new(6, 73).unwrap()));
+        assert_eq!((heap.live(), heap.bytes(), totals.unused.get()), (GROUP + 1, (GROUP + 1) * size, 0));
+        drop((entries, seed));
+        assert_eq!((heap.live(), heap.bytes(), totals.reserved_slack.get()), (0, 0, 0));
+    }
+
     #[cfg(feature = "reuse-scalar-block")]
     #[test]
     fn emplace_run_returns_adjacent_bodies_and_retains_old_and_new_aliases() {
@@ -649,7 +710,6 @@ mod tests {
         let size = charge(&layout);
         let mut heap = Heap::default();
         let mut entries = std::array::from_fn(|_| Some(Value::Heap(heap.reserve(&layout))));
-        assert!(heap.try_emplace_run(&layout, 16, &mut entries).is_none());
         let partial = heap.reserve_for(&layout, true);
         let totals = partial.descriptor.totals.clone();
         let old = body(&entries[3]).clone();

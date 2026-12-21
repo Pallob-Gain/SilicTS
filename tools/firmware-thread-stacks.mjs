@@ -207,7 +207,7 @@ function scalarAllocationBytes(runtimeFrames, emplace = false) {
 	const quota = registry('reserve_struct_quota') + registry('room') + registry('check_growth') +
 		registry('storage_bytes') + registry('scan_storage_bytes');
 	if (emplace === 'run') return (runtimeFrames.get('uvm_aot_try_emplace_run') ?? 0) + machine('try_emplace_run') +
-		registry('try_emplace_run') + (sizes.get('5typed4heap4Heap.try_emplace_run') ?? 0) + page;
+		registry('try_emplace_run') + (sizes.get('5typed4heap4Heap.try_emplace_run') ?? 0) + Math.max(batch('new'), page);
 	if (emplace) return (runtimeFrames.get('uvm_aot_try_emplace_scalar') ?? 0) + machine('try_emplace_scalar') +
 		registry('try_reserve_bounded_struct') + reserve;
 	return (runtimeFrames.get('uvm_aot_alloc_scalar') ?? 0) + machine('alloc_scalar') + Math.max(

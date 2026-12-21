@@ -10,6 +10,30 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
+### Headless reference board, 2026-12-21 UTC
+
+Start with the [review of the timing claims](ng-measurement-review.md),
+then the [final COM8 comparison](reference-board-ng.md#final-extended-comparison-on-com8)
+and [focused checks](changes.md#timing-coverage-and-compiler-follow-up-2026-12-21-utc).
+These local edits build on `01d24f299` and the audio work in the
+checkout. Keep the ES3C28P measurements below as historical evidence.
+
+1. Use the standard IDF allocator. The default profile now selects
+   page writes for verified loops. Measure last-owner teardown and
+   allocator overhead independently on real workloads, including
+   arrays retaining only one identity per page.
+2. Both cache profiles now process the repeated 128-byte and 1 KiB
+   rows faster on COM8. Check the 32-byte typed case, fresh payloads
+   and cold startup separately. Isolate instruction-cache effects
+   from allocation time. Keep the generated scanner's checked first
+   read, per-iteration bounds guard and short-circuit exit reset.
+   Byte scanning remains above its historical C target.
+3. Keep the public cursor and true suspended iterator cases open.
+   Separate iterator setup, loading and resumption when measuring.
+4. Run the remaining integrated checks and ES3C28P comparisons on one
+   revision. Test the real display and audio paths on that board.
+   Keep D7 off until the required approvals and evidence exist.
+
 ### Sessions 78 through 81 (2026-12-21 UTC)
 
 The last measured code is `5d2f11549` on `dev_pending`. Compare with

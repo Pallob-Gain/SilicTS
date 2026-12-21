@@ -34,6 +34,18 @@ const source = `
 		return sum;
 	}
 	function wide(values: PackedArray<u64>) { return values[0] + u64(2); }
+	function scanSpaces() {
+		let data = Buffer.alloc(3);
+		let scanned = 0;
+		for (let pass = 0; pass < 4; pass++) {
+			let i = 0;
+			while (i < 3 && data[i] === 32) i++;
+			scanned += i;
+			data = Buffer.alloc(3);
+			for (let j = 0; j <= pass && j < 3; j++) data[j] = 32;
+		}
+		return scanned;
+	}
 	function sumBytes(values: Uint8Array) {
 		let sum: f64 = 0;
 		for (let i = 0; i < 2; i++) sum += values[i];
@@ -115,6 +127,7 @@ const source = `
 	console.log(nullableFlag({}), nullableFlag({ enabled: false }), nullableAt(list));
 	const other = variants[1];
 	console.log(mixedLoop(other), other.n);
+	console.log(scanSpaces());
 	console.log(lastRead(gauge));
 `;
 
@@ -240,7 +253,7 @@ test('checked and native loops evaluate getters once and trap at the consuming U
 	const output = join(dir, process.platform === 'win32' ? 'app.exe' : 'app.native');
 	await writeFile(original, binary);
 	await writeFile(input, patched);
-	const prefix = ['text getter', 'ok', 'numeric getter', 'numeric getter', '14 42 255', '42 9007199254740995', '*a*b20', '2 0 10', 'ok1 2', '6 6 0 10', 'true false 46', 'ok1', '1 3'];
+	const prefix = ['text getter', 'ok', 'numeric getter', 'numeric getter', '14 42 255', '42 9007199254740995', '*a*b20', '2 0 10', 'ok1 2', '6 6 0 10', 'true false 46', 'ok1', '1 3', '6'];
 	function frame(exe, args) {
 		const run = spawnSync(exe, args, { input: 'quit\n', encoding: 'latin1', windowsHide: true, timeout: 15000 });
 		assert.ifError(run.error);
@@ -268,6 +281,7 @@ test('checked and native loops evaluate getters once and trap at the consuming U
 		assert.ok(body, 'the fixed program contains ' + name);
 		return body;
 	}
+	assert.match(fixedBody('scanSpaces'), /%byte_inside_(\d+) = icmp ult i32 %byte_index_\1, %byte_limit_\1/);
 	for (const [name, producer] of [
 		['sumField', 'finish_call_scalar'], ['checkedEnabled', 'finish_call_scalar'],
 		['countEnabled', 'field_get_scalar'],

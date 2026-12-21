@@ -55,9 +55,12 @@ uses both because it discovers both file types; applications importing only
 one codec do not link the other. Applications without audio omit these audio
 components entirely.
 
-PCM WAV playback keeps its existing bounded source/write pipeline and native
-DMA drain. Its pause and seek behavior closes and reopens the PCM device,
-rather than retaining a compressed stream.
+Bundled PCM and WAV playback use `openStream()` with one 4096-byte source
+chunk in flight and one lookahead. A slider move can submit a volume change
+during a PCM write. While a change is pending, the slider holds the newest
+requested level. Playback waits for that operation before draining at EOF or
+closing on pause, seek or track change. PCM resumes at the submitted byte
+offset, so closing can skip queued samples that had yet to play.
 
 ## Canvas animation
 
@@ -99,10 +102,16 @@ remains a child above the persistent Canvas bitmap.
 The dated device measurements below used the earlier 40-bar animation. The ring
 has not been measured on the board.
 
-Transport, seek, track and volume callbacks notify the playback owner through
-[control-wake.ts](control-wake.ts). The existing 150 ms status timer remains a
-fallback; a control event wakes the waiter immediately through a Promise
-continuation. It does not run playback inside the UI callback or create a thread.
+Opening **ALL TRACKS** cancels any frame still computing geometry. The
+animation sleeps while the player is hidden. During that time PCM playback
+skips amplitude calculations and progress updates, and decoder status checks
+skip copying levels and formatting elapsed time.
+
+[Control notifications](control-wake.ts) wake playback through a Promise
+continuation. PCM volume changes wait for those notifications without a timer.
+Compressed playback checks decoder status every 150 ms independently of
+slider activity, so dragging the slider neither triggers extra reads nor
+delays detection of track completion.
 
 The FT6336 touch controller signals data-ready on its interrupt pin. A native
 worker reads coordinates independently of the application loop and retains

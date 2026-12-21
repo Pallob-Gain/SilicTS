@@ -32,6 +32,7 @@ pub static BINDINGS: &[Binding] = &[
     },
     binding!("silicts.audio.encoded.pause", [Handle, Boolean], Void),
     binding!("silicts.audio.open", [Number, Number, Number], Handle),
+    binding!("silicts.audio.stream.open", [Number, Number, Number], Handle),
     binding!("silicts.audio.read", [Handle, Number, Number], Buffer),
     binding!("silicts.audio.write", [Handle, Buffer, Number], Primitive(6)),
     binding!("silicts.audio.volume", [Handle, Number], Void),

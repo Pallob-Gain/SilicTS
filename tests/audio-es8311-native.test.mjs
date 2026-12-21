@@ -8,12 +8,13 @@ import { findClang } from '../tools/aot.mjs';
 const root=resolve('.'),codec=join(root,'.cache/audio-codec/esp_codec_dev-1.3.6-9e050b97ac87');
 let clang,missing;try{clang=findClang();}catch(e){missing=e.message;}
 if(!existsSync(join(codec,'device/include/es8311_codec.h')))missing='Pinned ES8311 headers are not cached';
-test('ES8311 preserves cleanup ownership, lazily captures, selects wired I2S directions and reuses its reserved channels',{skip:missing&&process.env.UVM_REQUIRE_LLVM!=='1'?missing:false},()=>{
+test('ES8311 verifies DMA size, counts missed TX refills, lazily captures and reuses its reserved channels',{skip:missing&&process.env.UVM_REQUIRE_LLVM!=='1'?missing:false},()=>{
  assert.ok(!missing,missing);const out=join(root,'out');mkdirSync(out,{recursive:true});const dir=mkdtempSync(join(out,'audio-es8311-'));
  try{
   mkdirSync(join(dir,'driver'));mkdirSync(join(dir,'freertos'));
   writeFileSync(join(dir,'esp_err.h'),'#pragma once\ntypedef int esp_err_t;\n#define ESP_OK 0\n#define ESP_FAIL -1\n#define ESP_ERR_NO_MEM 1\n#define ESP_ERR_INVALID_ARG 2\n#define ESP_ERR_INVALID_STATE 3\n#define ESP_ERR_NOT_SUPPORTED 4\n#define ESP_ERR_NOT_FOUND 5\n#define ESP_ERR_TIMEOUT 6\n');
   writeFileSync(join(dir,'freertos/FreeRTOS.h'),'#pragma once\n');writeFileSync(join(dir,'freertos/task.h'),'#pragma once\n');
+	writeFileSync(join(dir,'esp_attr.h'),'#pragma once\n#define DRAM_ATTR\n#define IRAM_ATTR\n');
   writeFileSync(join(dir,'driver/gpio.h'),String.raw`#pragma once
 #include <stdint.h>
 #include "esp_err.h"
@@ -37,7 +38,12 @@ int i2c_master_transmit(i2c_master_dev_handle_t,const void*,size_t,int);
 #include <stdbool.h>
 #include "esp_err.h"
 typedef struct channel *i2s_chan_handle_t;
-typedef struct{size_t total_dma_buf_size;}i2s_chan_info_t;
+#define SOC_I2S_NUM 2
+typedef struct{int id;size_t total_dma_buf_size;}i2s_chan_info_t;
+typedef struct{size_t size;}i2s_event_data_t;
+typedef bool (*i2s_isr_callback_t)(i2s_chan_handle_t,i2s_event_data_t*,void*);
+typedef struct{i2s_isr_callback_t on_send_q_ovf,on_sent;}i2s_event_callbacks_t;
+int i2s_channel_register_event_callback(i2s_chan_handle_t,const i2s_event_callbacks_t*,void*);
 typedef struct{int id,dma_desc_num,dma_frame_num;bool auto_clear;}i2s_chan_config_t;
 typedef struct{int rate,mclk_multiple;}i2s_std_clk_config_t;
 typedef struct{i2s_std_clk_config_t clk_cfg;struct{int bits,mode,slot_mask;}slot_cfg;struct{int mclk,bclk,ws,dout,din;}gpio_cfg;}i2s_std_config_t;
@@ -63,7 +69,15 @@ int i2s_channel_write(i2s_chan_handle_t,const void*,size_t,size_t*,uint32_t);
   writeFileSync(join(dir,'test.c'),String.raw`
 #include <assert.h>
 #include "uvm_audio_es8311.c"
-struct channel{bool initialized,enabled,silenced;int rate;size_t loaded;};
+struct channel{
+ bool tx,initialized,enabled,silenced;
+ int rate;
+ size_t loaded,available,offset;
+ i2s_isr_callback_t overflow;
+ void *context;
+};
+static size_t ring_bytes=8192;
+static bool fail_register;
 static unsigned channels,i2c_devices,amp_configs,amp_level,clock_inits,codec_mode,reconfigs;
 static uint32_t expected_rate=16000;
 static bool requested_tx,requested_rx,io_fail,close_fail,fail_reconfig;
@@ -75,17 +89,52 @@ int uvm_i2c_device_open(uint32_t port,uint32_t sda,uint32_t scl,uint32_t hz,uint
 int uvm_i2c_device_close(i2c_master_dev_handle_t d){assert(d&&i2c_devices);i2c_devices--;return ESP_OK;}
 int i2c_master_transmit_receive(i2c_master_dev_handle_t d,const void *reg,size_t reg_size,void *data,size_t size,int timeout){assert(d&&reg&&reg_size==1&&size==1&&timeout==100);memset(data,0,size);return io_fail?ESP_FAIL:ESP_OK;}
 int i2c_master_transmit(i2c_master_dev_handle_t d,const void *data,size_t size,int timeout){assert(d&&data&&size==2&&timeout==100);return io_fail?ESP_FAIL:ESP_OK;}
-int i2s_new_channel(const i2s_chan_config_t*c,i2s_chan_handle_t*tx,i2s_chan_handle_t*rx){assert(c->id==0&&c->dma_desc_num==4&&c->dma_frame_num==1024&&c->auto_clear);requested_tx=tx!=NULL;requested_rx=rx!=NULL;if(tx){*tx=calloc(1,sizeof(**tx));channels++;}if(rx){*rx=calloc(1,sizeof(**rx));channels++;}return ESP_OK;}
+int i2s_new_channel(const i2s_chan_config_t*c,i2s_chan_handle_t*tx,i2s_chan_handle_t*rx){assert(c->id==0&&c->dma_desc_num==4&&c->dma_frame_num==1024&&c->auto_clear);requested_tx=tx!=NULL;requested_rx=rx!=NULL;if(tx){*tx=calloc(1,sizeof(**tx));(*tx)->tx=true;channels++;}if(rx){*rx=calloc(1,sizeof(**rx));channels++;}return ESP_OK;}
 int i2s_channel_init_std_mode(i2s_chan_handle_t h,const i2s_std_config_t*c){assert(h&&c->clk_cfg.mclk_multiple==256&&c->slot_cfg.bits==16&&c->slot_cfg.mode==1&&c->slot_cfg.slot_mask==1);assert(!h->initialized);clock_inits++;if(fail_init&&clock_inits==fail_init)return ESP_FAIL;h->initialized=true;h->rate=c->clk_cfg.rate;return ESP_OK;}
 int i2s_channel_reconfig_std_clock(i2s_chan_handle_t h,const i2s_std_clk_config_t*c){assert(h&&h->initialized&&!h->enabled&&c->mclk_multiple==256);reconfigs++;if(fail_reconfig)return ESP_FAIL;h->rate=c->rate;return ESP_OK;}
 // Models the 8 KiB TX ring: preload fills it from the start after each disable.
 int i2s_channel_preload_data(i2s_chan_handle_t h,const void*d,size_t n,size_t*loaded){assert(h&&h->initialized&&!h->enabled&&d);size_t k=n<8192-h->loaded?n:8192-h->loaded;for(size_t i=0;i<k;i++)assert(!((const uint8_t*)d)[i]);h->loaded+=k;*loaded=k;if(h->loaded==8192)h->silenced=true;return ESP_OK;}
 int i2s_channel_enable(i2s_chan_handle_t h){assert(h&&h->initialized&&!h->enabled);h->enabled=true;return ESP_OK;}
-int i2s_channel_get_info(i2s_chan_handle_t h,i2s_chan_info_t*info){assert(h&&h->enabled);info->total_dma_buf_size=8192;return ESP_OK;}
-int i2s_channel_disable(i2s_chan_handle_t h){assert(h&&h->enabled);h->enabled=false;h->silenced=false;h->loaded=0;return ESP_OK;}
+int i2s_channel_get_info(i2s_chan_handle_t h,i2s_chan_info_t*info){
+ assert(h&&h->tx&&h->initialized);
+ *info=(i2s_chan_info_t){.id=0,.total_dma_buf_size=ring_bytes};
+ return ESP_OK;
+}
+int i2s_channel_register_event_callback(i2s_chan_handle_t h,const i2s_event_callbacks_t*events,void*context){
+ assert(h&&h->tx&&h->initialized&&!h->enabled&&events->on_send_q_ovf&&!events->on_sent&&context);
+ if(fail_register)return ESP_FAIL;
+ h->overflow=events->on_send_q_ovf;h->context=context;
+ return ESP_OK;
+}
+// IDF queues up to three completed descriptors. The fourth completion
+// discards the oldest unfilled descriptor before queueing its replacement.
+static void tx_complete(i2s_chan_handle_t h){
+ assert(h->tx&&h->enabled);
+#if UVM_AUDIO_STREAM
+ assert(h->overflow);
+#else
+ assert(!h->overflow);
+#endif
+ if(h->available<3){h->available++;return;}
+ i2s_event_data_t event={.size=2048};
+ if(h->overflow)assert(!h->overflow(h,&event,h->context));
+}
+int i2s_channel_disable(i2s_chan_handle_t h){assert(h&&h->enabled);h->enabled=false;h->silenced=false;h->loaded=h->available=h->offset=0;return ESP_OK;}
 int i2s_del_channel(i2s_chan_handle_t h){assert(h&&!h->enabled&&channels);free(h);channels--;return ESP_OK;}
 int i2s_channel_read(i2s_chan_handle_t h,void*d,size_t n,size_t*actual,uint32_t timeout){(void)timeout;assert(h&&h->enabled);memset(d,0x42,n);*actual=n;return ESP_OK;}
-int i2s_channel_write(i2s_chan_handle_t h,const void*d,size_t n,size_t*actual,uint32_t timeout){(void)timeout;assert(h&&h->enabled&&d);*actual=n;return ESP_OK;}
+int i2s_channel_write(i2s_chan_handle_t h,const void*d,size_t n,size_t*actual,uint32_t timeout){
+ assert(h&&h->tx&&h->enabled&&d);
+ *actual=0;
+ while(n){
+  if(!h->offset){
+   if(!h->available){if(!timeout)return ESP_ERR_TIMEOUT;tx_complete(h);}
+   h->available--;
+  }
+  size_t take=n<2048-h->offset?n:2048-h->offset;
+  h->offset=(h->offset+take)%2048;n-=take;*actual+=take;
+ }
+ return ESP_OK;
+}
 struct mock_codec{audio_codec_if_t api;const audio_codec_ctrl_if_t*ctrl;};
 static int codec_enable(const audio_codec_if_t*h,bool enabled){struct mock_codec*c=(void*)h;uint8_t b=0;if(!enabled&&close_fail){(void)c->ctrl->write_reg(c->ctrl,0,1,&b,1);return ESP_OK;}return c->ctrl->write_reg(c->ctrl,0,1,&b,1);}
 static int codec_fs(const audio_codec_if_t*h,esp_codec_dev_sample_info_t*s){assert(h&&s->channel==1&&s->bits_per_sample==16&&s->sample_rate==expected_rate&&s->mclk_multiple==256);return ESP_OK;}
@@ -99,7 +148,35 @@ int main(void){
  const uvm_audio_driver*d=uvm_audio_es8311_driver();uvm_audio_device*owner=NULL;uint8_t bytes[2]={0};size_t count=0;
  c.mclk=-1;assert(d->open(&c,16000,1,20,&owner)==ESP_ERR_INVALID_ARG&&!owner&&!channels&&!i2c_devices);c.mclk=4;
  fail_init=1;assert(d->open(&c,16000,1,20,&owner)==ESP_FAIL&&!owner&&!channels&&!i2c_devices&&amp_level==1);fail_init=0;
+ assert(d->playback_block_bytes==2048);
+#if UVM_AUDIO_STREAM
+ assert(d->playback_misses);
+ ring_bytes=4*2044;
+ assert(d->open(&c,16000,1,20,&owner)==ESP_ERR_INVALID_STATE&&!owner&&!channels&&!i2c_devices&&amp_level==1);
+ ring_bytes=8192;fail_register=true;
+ assert(d->open(&c,16000,1,20,&owner)==ESP_FAIL&&!owner&&!channels&&!i2c_devices&&amp_level==1);
+ fail_register=false;
+#else
+ assert(!d->playback_misses);
+#endif
  assert(d->open(&c,16000,1,20,&owner)==ESP_OK&&owner&&requested_tx&&requested_rx&&channels==2&&amp_level==0&&codec_mode==ESP_CODEC_DEV_WORK_MODE_BOTH);
+#if UVM_AUDIO_STREAM
+ i2s_chan_handle_t tx=owner->tx;
+ uint8_t pcm[4096]={1};
+ tx_complete(tx);tx_complete(tx);tx_complete(tx);
+ assert(d->playback_misses(owner)==0);
+ assert(!d->write(owner,pcm,4096,&count,0)&&count==4096);
+ assert(d->write(owner,pcm,4096,&count,0)==ESP_ERR_TIMEOUT&&count==2048&&!tx->offset);
+ tx_complete(tx);tx_complete(tx);tx_complete(tx);
+ assert(!d->playback_misses(owner));
+ tx_complete(tx);tx_complete(tx);
+ assert(d->playback_misses(owner)==2);
+ assert(!d->write(owner,pcm,2048,&count,0)&&count==2048&&!tx->offset);
+ tx_complete(tx);assert(d->playback_misses(owner)==2);
+ tx_complete(tx);assert(d->playback_misses(owner)==3);
+#else
+ assert(!owner->tx->overflow);
+#endif
  assert(!d->playback_capacity(owner,&count)&&count==8192);
  // Output gain adds whole decibels to the volume and survives volume changes.
  assert(last_vol==-40&&!d->gain(owner,12)&&last_vol==-28&&!d->volume(owner,100)&&last_vol==12);
@@ -123,7 +200,7 @@ int main(void){
  assert(!d->write(owner,bytes,2,&count,20));assert(!d->close(&owner)&&!owner&&!channels&&!i2c_devices);
  assert(clock_inits==init_before+1);
  c.data_out=-1;unsigned before=amp_configs;assert(!d->open(&c,16000,1,20,&owner)&&!requested_tx&&requested_rx&&codec_mode==ESP_CODEC_DEV_WORK_MODE_ADC&&amp_configs==before);
- assert(d->playback_capacity(owner,&count)==ESP_ERR_NOT_SUPPORTED);
+ assert(d->playback_capacity(owner,&count)==ESP_ERR_NOT_SUPPORTED&&(!d->playback_misses||!d->playback_misses(owner))&&!owner->rx->overflow);
  assert(d->volume(owner,20)==ESP_ERR_NOT_SUPPORTED&&d->gain(owner,6)==ESP_ERR_NOT_SUPPORTED&&d->write(owner,bytes,2,&count,20)==ESP_ERR_NOT_SUPPORTED);
  assert(!d->read(owner,bytes,2,&count,20)&&count==2);assert(!d->close(&owner)&&!owner&&!channels&&!i2c_devices);
  c.data_out=8;c.data_in=-1;assert(!d->open(&c,16000,1,20,&owner)&&requested_tx&&!requested_rx&&codec_mode==ESP_CODEC_DEV_WORK_MODE_DAC);
@@ -136,10 +213,16 @@ int main(void){
  expected_rate=44100;c.data_in=-1;
  assert(!d->open(&c,44100,1,20,&owner)&&owner->borrowed&&!owner->rx&&channels==2&&clock_inits==inits+1&&reconfigs==1);
  assert(owner->tx==reserved.tx.handle&&owner->tx->rate==44100&&owner->tx->silenced&&owner->tx->enabled&&amp_level==0);
+#if UVM_AUDIO_STREAM
+ assert(!d->playback_misses(owner));
+ for(int i=0;i<5;i++)tx_complete(owner->tx);
+ assert(d->playback_misses(owner)==2);
+#endif
  assert(!d->playback_capacity(owner,&count)&&count==8192&&!d->write(owner,bytes,2,&count,20));
  assert(!d->close(&owner)&&!owner&&channels==2&&!i2c_devices&&amp_level==1&&!reserved.borrowed&&!reserved.tx.handle->enabled);
  // Same rate: no clock change. A duplex open initializes the reserved RX on first capture and keeps it.
  c.data_in=6;assert(!d->open(&c,44100,1,20,&owner)&&reconfigs==1&&owner->rx==reserved.rx.handle&&!owner->rx_initialized);
+ assert((!d->playback_misses||!d->playback_misses(owner))&&!owner->tx->offset);
  assert(!d->read(owner,bytes,2,&count,20)&&count==2&&clock_inits==inits+2&&reserved.rx.initialized&&reserved.rx.rate==44100);
  assert(!d->close(&owner)&&channels==2&&!reserved.rx.handle->enabled);
  expected_rate=16000;assert(!d->open(&c,16000,1,20,&owner)&&reconfigs==3&&owner->rx_initialized&&owner->tx->rate==16000&&owner->rx->rate==16000);
@@ -153,10 +236,12 @@ int main(void){
  return 0;
 }
 `);
-  const exe=join(dir,process.platform==='win32'?'driver.exe':'driver');
-  const includes=[dir,join(root,'platforms/esp32s3/main'),...['include','interface','device/include'].map(n=>join(codec,n))];
-  const build=spawnSync(clang,['-std=c11','-Wall','-Wextra','-Werror',...includes.flatMap(p=>['-I',p]),join(dir,'test.c'),'-o',exe],{encoding:'utf8',windowsHide:true,timeout:20000});assert.equal(build.error,undefined);assert.equal(build.status,0,build.stdout+build.stderr);
-  const run=spawnSync(exe,[],{encoding:'utf8',windowsHide:true,timeout:5000});assert.equal(run.error,undefined);assert.equal(run.status,0,run.stdout+run.stderr);
+	for(const streaming of [0,1]){
+		const exe=join(dir,'driver-'+streaming+(process.platform==='win32'?'.exe':''));
+		const includes=[dir,join(root,'platforms/esp32s3/main'),...['include','interface','device/include'].map(n=>join(codec,n))];
+		const build=spawnSync(clang,['-std=c11','-DUVM_AUDIO_STREAM='+streaming,'-Wall','-Wextra','-Werror',...includes.flatMap(p=>['-I',p]),join(dir,'test.c'),'-o',exe],{encoding:'utf8',windowsHide:true,timeout:20000});assert.equal(build.error,undefined);assert.equal(build.status,0,build.stdout+build.stderr);
+		const run=spawnSync(exe,[],{encoding:'utf8',windowsHide:true,timeout:5000});assert.equal(run.error,undefined);assert.equal(run.status,0,run.stdout+run.stderr);
+	}
  }finally{assert.equal(dirname(dir),out);rmSync(dir,{recursive:true,force:true});}
 });
 

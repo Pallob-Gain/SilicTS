@@ -1,5 +1,7 @@
 // SilicTS board timing analysis. Project license not selected.
 // Offline only. Never derive a benchmark verdict from an upload log or a partial run.
+import { roadmapCoverage } from './board-kit-roadmap.mjs';
+
 const fault = /Guru Meditation|Backtrace:|task_wdt|abort\(\)|panicked at|assert failed|ASSERT \d+|Brownout|memory allocation of/i;
 const reset = /rst:0x|cpu_start: Pro cpu start|start in 4/i;
 const sample = /^(BENCH|CYC) ([1-9]\d*) ([\w.+-]+) (-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|n\/a)$/;
@@ -104,6 +106,25 @@ function combine(samples) {
 	return Object.fromEntries(metrics.map(k => [k, samples[0][k] === null ? null : mean(samples.map(s => s[k]))]));
 }
 
+// Report sensitivity on exactly the cases included in the suite mean.
+// Remove only one case on a tie, in capture order. Neither mean is a gate.
+function sensitivity(keys, cases) {
+	let best = null;
+	for (const key of keys) {
+		const ratio = cases[key].ratio;
+		if (positive(ratio) && ratio < (best === null ? 1 : cases[best].ratio)) best = key;
+	}
+	const excluding = omit => {
+		const kept = keys.filter(key => !omit(key));
+		if (kept.length === keys.length) return null;
+		return { count: kept.length, geomean: geometric(kept.map(key => cases[key].ratio)) };
+	};
+	return {
+		withoutLargestImprovement: best === null ? null : { case: best, ...excluding(key => key === best) },
+		withoutMapSet: excluding(key => /^(?:map|set)-/.test(key)),
+	};
+}
+
 function compareRuns(suite, runs, options) {
 	const { name } = suite, { aliases, gates = [], frequent = [], floors = {} } = options;
 	const threshold = options.noise?.absoluteUs ?? 0.1;
@@ -114,18 +135,22 @@ function compareRuns(suite, runs, options) {
 	if (!keys.length || runs.some(run => run.name !== name || run.cpuMhz !== runs[0].cpuMhz ||
 		String(run.rounds) !== String(runs[0].rounds) || keys.length !== Object.keys(run.cases).length ||
 		keys.some(k => !Object.hasOwn(run.cases, k)))) throw new Error('Mismatched runs for ' + name);
-	const cases = Object.create(null), flags = [], firstUseFlags = [], verdicts = [], ratios = [];
+	const cases = Object.create(null), flags = [], firstUseFlags = [], verdicts = [], included = [];
 	for (const key of keys) {
 		const id = name + ':' + key, match = alias => matches(alias, name, key, aliases);
 		const [a, b, b2, a2] = runs.map(r => r.cases[key]);
 		const control = combine(paired ? [a, a2] : [a]), candidate = combine(paired ? [b, b2] : [b]);
 		const isRound = key === roundTime(suite);
 		const ratio = positive(control.inclusive) && positive(candidate.inclusive) ? candidate.inclusive / control.inclusive : null;
-		if (!isRound && !suite.geomeanExclude?.includes(key)) ratios.push(ratio);
+		if (!isRound && !suite.geomeanExclude?.includes(key)) included.push(key);
 		const slower = (x, y) => y.p10 > x.p90 && y.inclusive > x.inclusive + threshold;
 		const signal = !isRound && slower(a, b), repeat = !isRound && paired && slower(a2, b2);
 		const flagged = signal && repeat;
 		if (flagged) flags.push(id);
+		// A small absolute change can be a large percentage of a fast operation.
+		// Show it if both orders have disjoint central ranges, even when one
+		// or both median changes fall within the configured noise allowance.
+		const belowThreshold = !isRound && paired && !flagged && b.p10 > a.p90 && b2.p10 > a2.p90;
 		const firstUse = !isRound && paired && Math.min(b.round1, b2.round1) > Math.max(a.round1, a2.round1) + threshold;
 		if (firstUse) firstUseFlags.push(id);
 		const against = Object.create(null);
@@ -134,7 +159,8 @@ function compareRuns(suite, runs, options) {
 			const value = data?.[id] ?? data?.[key] ?? data?.[Object.keys(data ?? {}).find(match)];
 			if (!isRound && positive(value)) against[column] = { control: control.cycles / value, candidate: candidate.cycles / value };
 		}
-		cases[key] = { control, candidate, ratio, delta: candidate.inclusive - control.inclusive, floors: against,
+		cases[key] = { control, candidate, ratio, delta: candidate.inclusive - control.inclusive,
+			percent: ratio === null ? null : (ratio - 1) * 100, belowThreshold, floors: against,
 			frequent: frequent.some(match), flagged, firstUse, unconfirmed: signal !== repeat };
 		const limits = gates.filter(g => match(g.case));
 		for (const gate of limits) {
@@ -149,8 +175,9 @@ function compareRuns(suite, runs, options) {
 		if (items.length) byFloor[column] = { count: items.length, control: geometric(items.map(x => x.control)),
 			candidate: geometric(items.map(x => x.candidate)) };
 	}
-	const geomean = geometric(ratios);
-	return { name, cpuMhz: runs[0].cpuMhz, paired, geomean, cases, flags, firstUseFlags, gates: verdicts, floors: byFloor,
+	const geomean = geometric(included.map(key => cases[key].ratio));
+	return { name, cpuMhz: runs[0].cpuMhz, paired, geomean, sensitivity: sensitivity(included, cases),
+		noiseUs: threshold, cases, flags, firstUseFlags, gates: verdicts, floors: byFloor,
 		roundTime: cases[roundTime(suite)] ?? null, unmeasured: [...new Set(runs.flatMap(r => r.unmeasured ?? []))],
 		passed: paired && positive(geomean) && (suite.targetImprovement ? geomean < 1 : geomean <= 1)
 			&& !flags.length && !firstUseFlags.length && verdicts.every(g => g.met) };
@@ -181,6 +208,17 @@ export function attributeCase(caseName, stages) {
 	return null;
 }
 
+function selectedLimits(gates) {
+	const byStage = new Map();
+	for (const { stage, met } of gates) {
+		if (!byStage.has(stage)) byStage.set(stage, { stage, met: 0, total: 0 });
+		const count = byStage.get(stage);
+		count.total++;
+		if (met) count.met++;
+	}
+	return { met: gates.filter(g => g.met).length, total: gates.length, byStage: [...byStage.values()] };
+}
+
 export function analyzeSession(config, runsBySuite) {
 	const suites = config.suites.map(suite => compareSuite(suite, runsBySuite[suite.name] ?? [], config));
 	if (!suites.length || new Set(suites.map(s => s.name)).size !== suites.length) throw new Error('Expected unique suites');
@@ -190,7 +228,8 @@ export function analyzeSession(config, runsBySuite) {
 			throw new Error('Missing gate case ' + gate.case);
 	}
 	const board = config.board?.port ?? 'unspecified';
-	return { board, suites, gates, flags: suites.flatMap(s => s.flags), firstUseFlags: suites.flatMap(s => s.firstUseFlags),
+	return { board, suites, gates, selectedLimits: selectedLimits(gates), roadmap: roadmapCoverage(suites),
+		flags: suites.flatMap(s => s.flags), firstUseFlags: suites.flatMap(s => s.firstUseFlags),
 		passed: suites.every(s => s.passed) };
 }
 
@@ -220,8 +259,33 @@ export function asyncPlacementEvidence(meta, comparison) {
 const fmt = n => Number.isFinite(n) ? Number(n.toFixed(4)) : '—';
 const pair = (a, b) => fmt(a) + ' → ' + fmt(b);
 const spread = item => fmt(item.inclusive) + ' (' + fmt(item.p10) + '–' + fmt(item.p90) + ')';
+const signed = n => Number.isFinite(n) ? (n > 0 ? '+' : '') + fmt(n) : '—';
+const percent = n => Number.isFinite(n) ? signed(n) + '%' : '—';
+function renderRoadmap(lines, { byStage, historical }) {
+	if (!byStage.some(stage => stage.measured) && !historical.length) return;
+	lines.push('', '## Original NG timing limits', '',
+		'Candidate cycles are compared independently with each stage’s original limit. ' +
+		'These diagnostics cover timing only and do not change the session verdict.',
+		'', '| Stage | Met | Measured | Total | Missed (actual / limit in cycles) | Missing measurement |',
+		'|---|---:|---:|---:|---|---|');
+	for (const { stage, met, measured, total, rows } of byStage) {
+		const missed = rows.filter(row => row.met === false)
+			.map(row => row.case + ' (' + fmt(row.actual) + ' / ' + row.limit + ')');
+		const missing = rows.filter(row => row.met === null).map(row => row.case);
+		lines.push('| ' + [stage, met, measured, total, missed.join(', ') || '—', missing.join(', ') || '—'].join(' | ') + ' |');
+	}
+	if (historical.length) {
+		lines.push('', '### NG1 historical 3× comparisons', '',
+			'The C estimates come from an earlier ES3C28P run. These comparisons are excluded from all limit counts.',
+			'', '| Case | Candidate (µs) | Historical C estimate (µs) | Candidate / C | Within 3× |',
+			'|---|---:|---:|---:|---|');
+		for (const row of historical)
+			lines.push('| ' + [row.case, row.actualUs, row.estimateUs, fmt(row.ratio), row.met ? 'yes' : 'no'].join(' | ') + ' |');
+	}
+}
+
 export function renderReport(report) {
-	const lines = ['# Timing on ' + report.board, '', report.passed ? 'Timing gates passed.' : 'Timing gates need review.'];
+	const lines = ['# Timing on ' + report.board, '', report.passed ? 'The selected timing checks passed. See the roadmap below for coverage.' : 'Timing gates need review.'];
 	if (report.board === 'COM8') lines.push('', 'Reference board results cannot be compared with COM46.');
 	if (report.accounting) {
 		lines.push('', '## Instruction counts per command', '');
@@ -311,26 +375,45 @@ export function renderReport(report) {
 		}
 	}
 	if (report.gates.length) {
+		const limits = report.selectedLimits ?? selectedLimits(report.gates);
+		lines.push('', '## Selected limits only', '', 'Met ' + limits.met + ' of ' + limits.total +
+			' selected cycle limits. A case can have limits in more than one stage.',
+			'', '| Stage | Met | Selected |', '|---|---:|---:|');
+		for (const stage of limits.byStage)
+			lines.push('| ' + [stage.stage, stage.met, stage.total].join(' | ') + ' |');
 		lines.push('', '| Stage | Case | Limit (cycles) | Expected | Measured | Met |', '|---|---|---:|---:|---:|---|');
 		for (const g of report.gates)
 			lines.push('| ' + [g.stage, g.case, g.limit, fmt(g.expected), fmt(g.actual), g.met ? 'yes' : 'no'].join(' | ') + ' |');
 	}
+	renderRoadmap(lines, report.roadmap ?? roadmapCoverage(report.suites));
 	for (const suite of report.suites) {
 		lines.push('', '## ' + suite.name, '', 'Geometric mean of candidate/control ' + fmt(suite.geomean) +
 			(suite.paired ? ' (ABBA).' : ' (single pair, unconfirmed).'));
+		const { withoutLargestImprovement: single, withoutMapSet: groups } = suite.sensitivity ?? {};
+		if (single || groups) {
+			lines.push('', 'These alternative geometric means do not affect the verdict.');
+			const show = (label, metric) => lines.push('- ' + label + ' — ' + fmt(metric.geomean) +
+				' (' + metric.count + (metric.count === 1 ? ' case remaining).' : ' cases remaining).'));
+			if (single) show('Without the largest relative improvement, ' + single.case, single);
+			if (groups) show('Without all Map and Set cases', groups);
+		}
 		const row = suite.roundTime;
 		if (row) lines.push('', 'Round time ' + pair(row.control.inclusive, row.candidate.inclusive) +
-			' ms.' + (suite.name === 'main' ? ' The adaptive loop changes the amount of work per round.' : ''));
+			' ms (' + signed(row.delta) + ' ms, ' + percent(row.percent) + ').' +
+			(suite.name === 'main' ? ' The adaptive loop changes the amount of work per round.' : ''));
 		for (const [name, floor] of Object.entries(suite.floors))
 			lines.push('', name + ' ratios for ' + floor.count + ' cases ' + pair(floor.control, floor.candidate) + '.');
-		lines.push('', 'Timings are inclusive medians in µs with p10–p90. Ratios use candidate cycles.',
-			'', '| Case | Control | Candidate | Δ | Cycles | C | C++ int | C++ double | Same types | Same types Clang | Round 1 | Review |',
-			'|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|');
+		if (Object.values(suite.cases).some(item => item.belowThreshold))
+			lines.push('', '**Small repeated slowdowns** had nonoverlapping p10–p90 ranges in both orders. ' +
+				'At least one increase was within ' + fmt(suite.noiseUs) + ' µs, so the steady regression flag stayed off.');
+		lines.push('', 'Timings are inclusive medians with p10–p90. Positive changes are slower. Reference ratios use candidate cycles.',
+			'', '| Case | Control (µs) | Candidate (µs) | Δ µs | Δ % | Cycles | C | C++ int | C++ double | Same types | Same types Clang | Round 1 (µs) | Review |',
+			'|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|');
 		for (const [name, item] of Object.entries(suite.cases)) {
 			if (item === row || item.candidate.cycles === null) continue;
 			const notes = [item.frequent && 'frequent', item.flagged && 'regression', item.firstUse && 'first use',
-				item.unconfirmed && 'unconfirmed'].filter(Boolean);
-			lines.push('| ' + [name, spread(item.control), spread(item.candidate), fmt(item.delta), fmt(item.candidate.cycles),
+				item.belowThreshold && '**small repeated slowdown**', item.unconfirmed && 'unconfirmed'].filter(Boolean);
+			lines.push('| ' + [name, spread(item.control), spread(item.candidate), signed(item.delta), percent(item.percent), fmt(item.candidate.cycles),
 				...floorNames.map(k => fmt(item.floors[k]?.candidate)), pair(item.control.round1, item.candidate.round1),
 				notes.join(', ')].join(' | ') + ' |');
 		}

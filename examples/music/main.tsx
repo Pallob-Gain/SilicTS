@@ -5,8 +5,7 @@
 // never computes audio per sample, which is far too slow on the MCU.
 // The UI layout follows LVGL's music demo; see THIRD_PARTY_NOTICES.md.
 import { render, state, stateTuple } from '@silicts/ui';
-import type { State } from '@silicts/ui';
-import { open } from '@silicts/audio';
+import { openStream } from '@silicts/audio';
 import type { AudioDevice } from '@silicts/audio';
 import * as fs from '@silicts/fs/promises';
 import * as wifi from '@silicts/wifi';
@@ -21,11 +20,11 @@ import { openDecoder, radioReader, fileReader, feed } from './compressed';
 import type { EncodedAudio, FeedControl } from './compressed';
 import { formatTime } from './time';
 import { drawSpectrum, clearSpectrum } from './canvas';
-import { controlWake } from './control-wake';
+import { controlWake, playerWake } from './control-wake';
 
 const TOTAL_SLOTS = 6;
-// UI callbacks only assign these bounded request states; the playback loop
-// below consumes them between audio chunks (sequential audio operations).
+// Callbacks publish the current request and wake the playback owner.
+const library = state(false);
 const playing = state(false);
 const trackRequest = state<i32>(-1);
 const stepRequest = state<i32>(0);
@@ -44,7 +43,7 @@ const status = state('Ready — press ▶');
 const slots = stateTuple(TOTAL_SLOTS, '');
 
 function App() {
-	return <MusicApp playing={playing} trackRequest={trackRequest} stepRequest={stepRequest} seekRequest={seekRequest}
+	return <MusicApp library={library} playing={playing} trackRequest={trackRequest} stepRequest={stepRequest} seekRequest={seekRequest}
 		title={title} artist={artist} detail={detail} cover={cover}
 		position={position} elapsed={elapsed} duration={duration} seekable={seekable}
 		volume={volume} status={status}
@@ -77,7 +76,6 @@ function supportedRate(value: u32): 8000 | 16000 | 32000 | 44100 | 48000 {
 let playlist: Track[] = [];
 let trackIndex: usize = 0;
 let resumeBytes: usize = 0;
-let volumeLevel: u8 = 60;
 
 /** Build one playlist record; keeps large literals out of big functions. */
 function makeTrack(kind: string, trackTitle: string, trackArtist: string,
@@ -184,19 +182,25 @@ function applyIdleCommands(): void {
 		resumeBytes = seekOffset(track, seek);
 		showProgress(resumeBytes, track);
 	}
-	volumeLevel = volume.value;
 }
 
-/** Returns 'pause', 'switch', or '' and applies volume changes. */
-async function applyChunkCommands(device: AudioDevice, track: Track): Promise<string> {
-	if (!playing.value) return 'pause';
-	if (applyQueuedSelection()) return 'switch';
-	const wanted = volume.value;
-	if (wanted !== volumeLevel) {
-		volumeLevel = wanted;
-		await device.setVolume(int(wanted));
+// One volume command may overlap a PCM write. While it runs the slider itself
+// stores the newest request. Never queue a Promise per move or poll for changes.
+interface PcmControl { stopped: boolean; failure: Error | null }
+async function followVolume(device: AudioDevice, current: u8, control: PcmControl): Promise<void> {
+	try {
+		while (!control.stopped) {
+			const wanted = volume.value;
+			if (wanted === current) await controlWake.wait();
+			else {
+				await device.setVolume(int(wanted));
+				current = wanted;
+			}
+		}
+	} catch (error) {
+		// Observe rejection immediately and surface it once the PCM owners retire.
+		control.failure = error;
 	}
-	return '';
 }
 
 function rebaseline(track: Track, played: usize): i64 {
@@ -204,20 +208,25 @@ function rebaseline(track: Track, played: usize): i64 {
 }
 
 /** Only the simulator needs artificial pacing; hardware is clocked by I2S. */
-async function paceChunk(device: AudioDevice, track: Track, played: usize, baseline: i64): Promise<void> {
-	if (!device.simulated) return;
+async function paceChunk(track: Track, played: usize, baseline: i64): Promise<void> {
 	const ahead = playedMicroseconds(played, track.sampleRate) - (timer.getMicroseconds() - baseline) - 100000;
 	if (ahead > 20000) await sleep(int(ahead / 1000));
 }
-interface Visualization { levels: Float32Array; buffered: boolean; nextProgress: i64 }
+interface Visualization { levels: Float32Array; buffered: boolean; nextProgress: i64; clearPending: boolean }
 function createVisualization(): Visualization {
-	return { levels: new Float32Array(8), buffered: true, nextProgress: 0 };
+	return { levels: new Float32Array(8), buffered: true, nextProgress: 0, clearPending: false };
 }
 const visualization = createVisualization();
 // Radio refills take priority below the low-water mark; hysteresis prevents
 // repeated redraw/refill oscillation. PCM uses time-based pacing below.
+function resetSpectrum(): void {
+	visualization.clearPending = library.value;
+	if (!library.value) clearSpectrum();
+}
 async function animate(): Promise<void> {
-	if (playing.value && visualization.buffered) {
+	while (library.value) await playerWake.wait();
+	if (visualization.clearPending) resetSpectrum();
+	else if (playing.value && visualization.buffered) {
 		await drawSpectrum(visualization.levels);
 	}
 	// Geometry yields between bounded chunks. Schedule after completion so frames
@@ -226,12 +235,13 @@ async function animate(): Promise<void> {
 }
 /** Audio output was already submitted. Visualization samples bounded native PCM. */
 function showChunk(pcm: Buffer, played: usize, track: Track): void {
+	if (library.value) return;
 	spectrumBands(pcm, visualization.levels);
 	const now = timer.getMicroseconds();
 	if (now >= visualization.nextProgress) { visualization.nextProgress = now + 500000; showProgress(played, track); }
 }
 async function closeQuietly(device: AudioDevice): Promise<void> {
-	try { clearSpectrum(); }
+	try { resetSpectrum(); }
 	finally { await device.close(); }
 }
 /** Synchronous flash reads overlap the already submitted native write. */
@@ -254,32 +264,6 @@ function readResourceChunk(track: Track, played: usize): Buffer {
 	return chunk;
 }
 
-/** Stream the bundled pre-rendered PCM resource in bounded synchronous reads. */
-async function playResource(track: Track): Promise<string> {
-	const device = await open({ sampleRate: track.sampleRate, volume: int(volumeLevel) });
-	try {
-		let played = resumeBytes;
-		const baseline = rebaseline(track, played);
-		let chunk = readResourceChunk(track, played);
-		while (true) {
-			const command = await applyChunkCommands(device, track);
-			if (command === 'pause') { resumeBytes = played; return 'paused'; }
-			if (command === 'switch') return 'switched';
-			const seek = takeSeek();
-			if (seek >= 0) { resumeBytes = seekOffset(track, seek); return 'seeked'; }
-			if (chunk.length === 0) break;
-			played += usize(chunk.length);
-			chunk = await playResourceChunk(device, chunk, played, track);
-			await paceChunk(device, track, played, baseline);
-		}
-		showProgress(played, track);
-		await device.drain();
-		return 'ended';
-	} finally {
-		await closeQuietly(device);
-	}
-}
-
 /** Read the next even-sized PCM chunk; empty means the track is finished. */
 async function readFileChunk(file: fs.FileHandle, track: Track, played: usize): Promise<Buffer> {
 	if (played >= track.dataBytes) return Buffer.alloc(0);
@@ -300,59 +284,84 @@ async function playFileChunk(device: AudioDevice, file: fs.FileHandle, pcm: Buff
 	catch (error) { await next; throw error; }
 	return next;
 }
-async function playFile(track: Track): Promise<string> {
-	const file = await fs.open(track.path, 'r');
+/** Both PCM sources use the same owner for volume, writes and cleanup. */
+async function streamPcm(device: AudioDevice, initialVolume: u8, track: Track, file: fs.FileHandle | null): Promise<string> {
+	const control: PcmControl = { stopped: false, failure: null };
+	const controls = followVolume(device, initialVolume, control);
 	try {
-		const device = await open({ sampleRate: track.sampleRate, volume: int(volumeLevel) });
+		let played = resumeBytes;
+		const baseline = rebaseline(track, played);
+		let chunk = file === null ? readResourceChunk(track, played) : await readFileChunk(file, track, played);
+		while (true) {
+			if (control.failure !== null) break;
+			if (!playing.value) { resumeBytes = played; return 'paused'; }
+			if (applyQueuedSelection()) return 'switched';
+			const seek = takeSeek();
+			if (seek >= 0) { resumeBytes = seekOffset(track, seek); return 'seeked'; }
+			if (chunk.length === 0) break;
+			played += usize(chunk.length);
+			chunk = file === null ? await playResourceChunk(device, chunk, played, track)
+				: await playFileChunk(device, file, chunk, played, track);
+			if (device.simulated) await paceChunk(track, played, baseline);
+		}
+		showProgress(played, track);
+		return 'ended';
+	} finally {
+		// Do not let a late slider event reach a draining or closed device.
+		control.stopped = true;
+		controlWake.notify();
+		await controls;
+		if (control.failure !== null) throw control.failure;
+	}
+}
+async function playPcm(track: Track): Promise<string> {
+	const file = track.kind === 'resource' ? null : await fs.open(track.path, 'r');
+	try {
+		const initialVolume = volume.value;
+		const device = await openStream({ sampleRate: track.sampleRate, volume: int(initialVolume) });
 		try {
-			let played = resumeBytes;
-			const baseline = rebaseline(track, played);
-			let chunk = await readFileChunk(file, track, played);
-			while (true) {
-				const command = await applyChunkCommands(device, track);
-				if (command === 'pause') { resumeBytes = played; return 'paused'; }
-				if (command === 'switch') return 'switched';
-				const seek = takeSeek();
-				if (seek >= 0) { resumeBytes = seekOffset(track, seek); return 'seeked'; }
-				if (chunk.length === 0) break;
-				played += usize(chunk.length);
-				chunk = await playFileChunk(device, file, chunk, played, track);
-				await paceChunk(device, track, played, baseline);
-			}
-			showProgress(played, track);
-			await device.drain();
-			return 'ended';
+			const reason = await streamPcm(device, initialVolume, track, file);
+			if (reason === 'ended') await device.drain();
+			return reason;
 		} finally {
 			await closeQuietly(device);
 		}
 	} finally {
-		await file.close();
+		if (file !== null) await file.close();
 	}
 }
 
 /** Native audio continues independently while owner-thread controls/graphics run. */
-async function encodedControls(decoder: EncodedAudio, source: {error: string; paused: boolean; pauseEpoch: u32}): Promise<string> {
+async function encodedControls(decoder: EncodedAudio, volumeLevel: u8, source: {error: string; paused: boolean; pauseEpoch: u32}): Promise<string> {
 	let paused = false;
+	let nextInfo: i64 = 0;
 	while (true) {
 		if (source.error !== '') throw new Error(source.error);
 		if (applyQueuedSelection()) return 'switched';
 		const pause = !playing.value;
 		source.paused = pause;
 		if (pause !== paused) {
-			if (pause) clearSpectrum();
+			if (pause) resetSpectrum();
 			source.pauseEpoch++; await decoder.pause(pause); paused = pause; status.value = paused ? 'Paused' : 'Playing';
 		}
 		if (volume.value !== volumeLevel) { volumeLevel = volume.value; await decoder.setVolume(int(volumeLevel)); }
 		takeSeek(); // Compressed seeking requires a frame/sample index; not guessed byte offsets.
+		// Control wakes do not bring the next status poll forward or postpone it.
+		const remaining = nextInfo - timer.getMicroseconds();
+		if (remaining > 0) {
+			await controlWake.wait(int((remaining + 999) / 1000));
+			continue;
+		}
 		const info = await decoder.info();
+		nextInfo = timer.getMicroseconds() + 150000;
 		if (info.error !== '') throw new Error(info.error);
 		if (info.state === 'ended') return 'ended';
 		if (info.bufferedBytes < 8192) visualization.buffered = false;
 		else if (info.bufferedBytes >= 16384) visualization.buffered = true;
+		if (library.value) continue;
 		const levels = visualization.levels;
 		for (let index = 0; index < 8; index++) levels[index] = info.levels[index];
 		if (info.sampleRate > 0) elapsed.value = formatTime(u32(info.playedFrames / info.sampleRate));
-		await controlWake.wait(150);
 	}
 }
 async function playCompressed(track: Track): Promise<string> {
@@ -363,17 +372,18 @@ async function playCompressed(track: Track): Promise<string> {
 	let feeding: Promise<void> | null = null;
 	const source: FeedControl & {error: string} = {error: '', paused: false, stopped: false, pauseEpoch: 0};
 	try {
-		decoder = await openDecoder(track.kind === 'aac' ? 'aac' : 'mp3', volumeLevel);
+		const initialVolume = volume.value;
+		decoder = await openDecoder(track.kind === 'aac' ? 'aac' : 'mp3', initialVolume);
 		feeding = feed(reader, decoder, source).catch(error => { source.error = error instanceof Error ? error.message : 'Encoded source failed'; });
 		status.value = 'Playing';
-		return await encodedControls(decoder, source);
+		return await encodedControls(decoder, initialVolume, source);
 	} finally {
 		// Close interrupts source reads and queued writes before waiting for ownership.
 		source.stopped = true;
 		try { await reader.close(); }
 		finally {
 			try { if (decoder !== null) await decoder.close(); }
-			finally { if (feeding !== null) await feeding; visualization.buffered = true; clearSpectrum(); }
+			finally { if (feeding !== null) await feeding; visualization.buffered = true; resetSpectrum(); }
 		}
 	}
 }
@@ -390,8 +400,7 @@ async function playbackLoop(): Promise<void> {
 		if (track.kind !== 'station') status.value = 'Playing';
 		let reason = 'error';
 		try {
-			if (track.kind === 'resource') reason = await playResource(track);
-			else if (track.kind === 'file') reason = await playFile(track);
+			if (track.kind === 'resource' || track.kind === 'file') reason = await playPcm(track);
 			else reason = await playCompressed(track);
 		} catch (error) {
 			const message = error instanceof Error ? error.message : 'playback failed';

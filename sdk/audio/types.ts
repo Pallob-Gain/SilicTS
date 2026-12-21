@@ -15,10 +15,11 @@ export interface AudioDevice {
 	readonly simulated: boolean;
 	/** Capture an even number of bytes, 2..4096. May return a shorter aligned chunk. */
 	read<B extends NativeNumeric = int, T extends NativeNumeric = int>(bytes?: B, timeoutMs?: T): Promise<Buffer>;
-	/** Queue one even-sized PCM chunk, 2..4096 bytes. Returns bytes accepted by I2S. */
+	/** Queue one even-sized PCM chunk, 2..4096 bytes. Returns bytes accepted by the native playback queue (openStream) or I2S (open). */
 	write<T extends NativeNumeric = int>(pcm: Buffer, timeoutMs?: T): Promise<int>;
-	/** Wait until earlier writes have played, using bounded native DMA draining. */
+	/** Finish the final short block and wait for playback. Call at end of stream, never between packets. */
 	drain<T extends NativeNumeric = int>(timeoutMs?: T): Promise<void>;
+	/** In stream mode one volume operation may overlap a write. */
 	setVolume<V extends NativeNumeric>(percent: V): Promise<void>;
 	/**
 	 * Raise the speaker by 0..24 whole decibels on top of the volume, until changed

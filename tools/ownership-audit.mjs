@@ -8,8 +8,32 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const binary = process.platform === 'win32' ? 'uvm-aot.exe' : 'uvm-aot';
-const policy = 'checked-receiver-loans-v2';
+const policy = 'checked-receiver-loans-v3';
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+
+// The two page configurations compile different layout switches. Require
+// their own witnesses, plus the shared alias case in each isolated run.
+export function verifyScalarPageCoverage(runHarness) {
+	const shared = 'emplace_run_can_start_from_a_single_aliased_identity';
+	const baseline = 'emplace_run_switches_completed_layouts_without_changing_survivors';
+	const speed = ['grouped_records_release_per_identity_and_bound_fragmentation',
+		'grouped_pages_share_the_exact_size_pool_after_the_last_alias_drops',
+		'grouped_hits_preserve_both_interleaved_layout_descriptors',
+		'emplace_run_returns_adjacent_bodies_and_retains_old_and_new_aliases',
+		'emplace_run_declines_without_partial_publication_or_excess_page_slack',
+		'sparse_drops_preserve_grouped_slot_addresses_and_values'];
+	const passed = name => 'test typed::heap::tests::' + name + ' ... ok';
+	for (const [feature, required, excluded] of [
+		['scalar-pages', [baseline, shared], speed],
+		['reuse-scalar-block', [...speed, shared], [baseline]],
+	]) {
+		const lines = new Set(runHarness(feature).split(/\r?\n/));
+		for (const name of required) {
+			if (!lines.has(passed(name))) throw new Error('Missing ASan heap coverage for ' + feature + ': ' + name);
+		}
+		if (excluded.some(name => lines.has(passed(name)))) throw new Error('Mixed ASan heap configurations for ' + feature);
+	}
+}
 
 // Both the ASan host and package-locked trial must select actual receiver
 // loans. Repeated log lines or two independent copies cannot prove that

@@ -45,6 +45,15 @@ Use [numeric.ts](numeric.ts) and [the C++20 reference](floors/numeric.md) for th
 
 [vary.ts](vary.ts) changes the inputs to the stack, equality, clock, map and generator cases across rounds. Match every checksum against the [C and C++ controls](floors/vary.md) before comparing timings. Keep map traversal and generator timings separate from the speed gates.
 
+[json-rows.ts](json-rows.ts) separates three costs in the JSON reader.
+It times 32 changing sensor messages per round. The first run alternates
+the order of the fields. The second keeps the order fixed and changes
+the values. The third uses the same ordered inputs with `JSON.parse<Sensor>`.
+The timer includes the loop and input lookup. Construction, validation
+and serial output happen outside the timed region. Round one includes
+startup effects. Use rounds 2 through 26 for steady medians. This
+diagnostic stays separate from the pinned performance suites.
+
 [strings.ts](strings.ts) isolates equal text, a near miss and a hash collision. It also measures repeated string appends and formatting labels. Follow the [string controls](floors/strings.md) to avoid double-counting the equality cases.
 
 [dispatch.ts](dispatch.ts) decodes 16 messages once per round before timing the `if` chain and `switch` over eight distinct message types. Rotate the start at each round. Check for 31,968 in both cases after each set of 768 dispatches. The [C](floors/dispatch.c) and [C++](floors/dispatch.cpp) references use [the string benchmark build settings](floors/strings.md). Their switch selects by first character and confirms the whole key. Treat the per-message timings as additional observations, outside the pinned suites.

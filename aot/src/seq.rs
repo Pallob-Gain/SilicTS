@@ -713,6 +713,7 @@ pub(super) fn narrow_counters(program: &Program, function: &Function, kinds: &mu
 pub(super) struct Loops {
     indexed: Vec<Read>,
     fixed: Vec<Fixed>,
+    scan_exits: Vec<(usize, usize)>,
 }
 
 struct Fixed {
@@ -1296,7 +1297,7 @@ impl Loops {
                         ) => rest,
                     _ => effects.as_slice(),
                 };
-                if let Some(read) = Read::machine_read(program, function, analysis, start, end, payload) {
+                if let Some(read) = Read::machine_read(program, function, analysis, start, end, payload, false) {
                     result.indexed.push(read.with_exit(program, function, analysis));
                     continue;
                 }
@@ -1598,7 +1599,46 @@ impl Loops {
                 });
             }
         }
+        if function.bindings.machine_numbers {
+            result.short_circuit_scans(program, function, analysis);
+        }
         result
+    }
+
+    // Surrounding operations may replace the view between scans. Only
+    // reuse a checked pin inside the innermost short-circuit condition.
+    fn short_circuit_scans(&mut self, p: &Program, f: &Function, a: &Analysis) {
+        use Operation::{Jump, Poll, Value as V};
+        for latch in &f.blocks {
+            if self.indexed.len() + self.fixed.len() >= 4 { break; }
+            let Jump { target: head } = latch.operation else { continue };
+            let tail = latch.pc;
+            if head >= tail || tail - head >= 128 || tail + 1 >= f.blocks.len()
+                || f.blocks[head].operation != Poll
+            { continue; }
+            let inside = head..=tail;
+            if self.indexed.iter().any(|r| inside.contains(&r.pc))
+                || self.fixed.iter().any(|r| inside.contains(&r.pc))
+            { continue; }
+            let mut effects = f.blocks[inside].iter().filter(|b| !a.pure[b.pc]);
+            let (Some(copy), Some(read), None) = (effects.next(), effects.next(), effects.next()) else { continue };
+            if !matches!(read.operation, V { opcode: 54, b: 58..=67, .. })
+                || !matches!(copy.operation, V { opcode: 3, .. })
+                || f.blocks[head..tail].iter().any(|b| matches!(b.operation, Operation::Call { .. } | Jump { .. }))
+            { continue; }
+            if let Some(r) = Read::machine_read(p, f, a, head, tail, &[copy, read], true) {
+                self.scan_exits.push((tail + 1, r.pc));
+                self.indexed.push(r);
+            }
+        }
+    }
+
+    pub(super) fn reset_scans(&self, out: &mut String, start: usize) {
+        for &(exit, pc) in &self.scan_exits {
+            if exit == start {
+                writeln!(out, "  store i32 0, ptr %byte_len_{pc}\n  store i1 false, ptr %byte_seen_{pc}").unwrap();
+            }
+        }
     }
 
     pub(super) fn entry(&self, out: &mut String) {
@@ -1796,7 +1836,7 @@ impl Read {
     // checked read. All subsequent byte offsets still use the actual view
     // bounds, including when the loop limit is larger than the view.
     fn machine_read(
-        p: &Program, f: &Function, a: &Analysis, start: usize, end: usize, effects: &[&crate::ir::Block],
+        p: &Program, f: &Function, a: &Analysis, start: usize, end: usize, effects: &[&crate::ir::Block], scan: bool,
     ) -> Option<Self> {
         use Operation::Value as V;
         let read = *effects.last()?;
@@ -1827,12 +1867,23 @@ impl Read {
             .find(|b| matches!(b.operation, Operation::Branch { .. }))?.pc;
         // One entry, one exit and no way to revisit a pin after leaving the
         // region. Release masks are separate from ordinary register writes.
+        let mut exit_test = test;
+        if scan {
+            let Operation::Branch { when_false: join, .. } = f.blocks[test].operation else { return None };
+            if nested || join <= pc || join >= tail || !matches!(f.blocks[join].operation,
+                Operation::Branch { when_false, .. } if when_false == tail + 1)
+            { return None; }
+            exit_test = join;
+        }
         if pc >= tail || length.is_some_and(|l| l.pc >= test)
             || !matches!(f.blocks[tail].operation, Operation::Jump { target } if target == head)
-            || !matches!(f.blocks[test].operation, Operation::Branch { when_false, .. } if when_false == tail + 1)
+            || !matches!(f.blocks[exit_test].operation, Operation::Branch { when_false, .. } if when_false == tail + 1)
             || f.releases.iter().any(|row| (start..=end).contains(&(row.pc as usize)))
             || f.blocks.iter().any(|b| {
                 target(b.operation).is_some_and(|t| {
+                    // The first false branch skips the entire staged
+                    // load. Both outcomes must join at the sole exit test.
+                    if scan && b.pc == test { return false; }
                     // The read is the last effect. A forward branch in the
                     // scalar suffix cannot skip acquisition, repeat staging
                     // or exit the loop. Byte offsets are checked on every pass.
@@ -1840,7 +1891,7 @@ impl Read {
                         && matches!(read.operation, V { opcode: 54, b: 68..=77, .. })
                     { return false; }
                     (head..=tail).contains(&t) && (t != head || b.pc >= head && b.pc != tail)
-                        || (head..tail).contains(&b.pc) && b.pc != test
+                        || (head..tail).contains(&b.pc) && b.pc != exit_test
                 })
             })
         { return None; }
@@ -1943,7 +1994,7 @@ impl Read {
                 if (r == index || Some(r) == endian) && at != pc { valid = false; }
                 if r == destination {
                     used = true;
-                    valid &= a.pure[at] && (pc + 1..tail).contains(&at);
+                    valid &= a.pure[at] && (pc + 1..tail).contains(&at) && (!scan || at < exit_test);
                 }
             });
             if !valid { return None; }
@@ -1951,7 +2002,9 @@ impl Read {
         // For a canonical unit-stride element walk the first checked
         // access establishes nonnegativity. A later signed i++ cannot
         // overflow while i < length. Never use a byte length here.
-        let bounded = !nested && !matches!(mode, Mode::MachineOffset(..)) && (|| {
+        // A short-circuit join can branch on a different register.
+        // Never infer an index bound from the skipped operand.
+        let bounded = !scan && !nested && !matches!(mode, Mode::MachineOffset(..)) && (|| {
             let op = |i: usize| f.blocks[i].operation;
             let Kind::Primitive(lane @ (5 | 6)) = a.kinds[index] else { return false };
             if test < start + 4 || pc + 4 >= end { return false; }

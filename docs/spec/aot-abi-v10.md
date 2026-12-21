@@ -126,6 +126,11 @@ current count plus R + 6W. The group may run only if that poll would
 also proceed without a checkpoint. The emitter charges 1 + 7W and
 resumes at the ordinary final increment. The runtime checks the stride,
 quota, pressure, and each destination before the first replacement.
+A proven complete run can start the first page even if all eight
+destinations share one original identity. The runtime borrows every
+destination before reserving the page and replaces only scalar bodies.
+It still releases each old reference, including repeated aliases.
+A full page has no unpublished slots and leaves any partial page intact.
 Short tails, partial arrays, and unstable owners retain individual stores.
 The package format and the budgeted executor are unchanged.
 

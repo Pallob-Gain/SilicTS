@@ -1,7 +1,9 @@
 // SilicTS music player. The full-screen stage uses the demo's bottom link
 // for navigation, leaving the space above the title free of tab chrome.
-import { View, Button, Image, state } from '@silicts/ui';
+import { View, Button, Image } from '@silicts/ui';
 import type { State } from '@silicts/ui';
+import { cancelSpectrum } from './canvas';
+import { playerWake } from './control-wake';
 import { Player } from './screens/player';
 import { Playlist } from './screens/playlist';
 import { width, height, waveHeight, footerHeight, pageHeight, paper, ink, muted } from './layout';
@@ -11,6 +13,7 @@ import regularFont from './assets/fonts/DejaVuSans.ttf';
 import boldFont from './assets/fonts/Montserrat-Bold.ttf';
 
 export interface MusicProps {
+	library: State<boolean>;
 	playing: State<boolean>;
 	trackRequest: State<i32>;
 	stepRequest: State<i32>;
@@ -29,25 +32,28 @@ export interface MusicProps {
 }
 
 export function MusicApp(props: MusicProps) {
-	const library = state(false);
 	return (
 		<View style={{ width: width, height: height, backgroundColor: paper, color: ink,
 			fontFamily: { normal: regularFont, bold: boldFont }, fontSize: 12 }}>
 			<Image source={waveTop} fit="stretch" style={{ width: width, height: waveHeight }} />
-			<View visible={!library.value} style={{ width: width, height: pageHeight }}>
+			<View visible={!props.library.value} style={{ width: width, height: pageHeight }}>
 				<Player playing={props.playing} stepRequest={props.stepRequest} seekRequest={props.seekRequest}
 					title={props.title} artist={props.artist} detail={props.detail} cover={props.cover}
 					position={props.position} elapsed={props.elapsed} seekable={props.seekable} status={props.status} />
 			</View>
-			<View visible={library.value} style={{ width: width, height: pageHeight }}>
+			<View visible={props.library.value} style={{ width: width, height: pageHeight }}>
 				<Playlist playing={props.playing} trackRequest={props.trackRequest}
 					volume={props.volume} status={props.status} duration={props.duration}
 					slots={props.slots} />
 			</View>
 			<View style={{ width: width, height: footerHeight, alignItems: 'center', justifyContent: 'center' }}>
-				<Button onClick={() => library.value = !library.value}
+				<Button onClick={() => {
+					props.library.value = !props.library.value;
+					if (props.library.value) cancelSpectrum();
+					else playerWake.notify();
+				}}
 					style={{ width: 120, height: 24, padding: 0, backgroundColor: paper, color: muted, fontSize: 12 }}>
-					{library.value ? 'NOW PLAYING' : 'ALL TRACKS'}
+					{props.library.value ? 'NOW PLAYING' : 'ALL TRACKS'}
 				</Button>
 				<View style={{ width: 17, height: 2, backgroundColor: muted }} />
 			</View>

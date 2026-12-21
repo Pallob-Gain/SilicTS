@@ -13,6 +13,160 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Timing coverage and compiler follow-up (2026-12-21 UTC)
+
+- See the [historical review](ng-measurement-review.md) and
+  [new headless measurements](reference-board-ng.md#follow-up-measurements-after-reviewing-coverage).
+  Reports list selected limits and all 60 original fixed cycle limits
+  separately. They also show missing rows, estimated C comparisons,
+  absolute and percentage changes and the contribution of Map/Set.
+  The decision rules are unchanged.
+- N1. Infer integer accumulators from unambiguous literal arrays and
+  aliases. Preserve proven widths for nullable pop, shift and typed
+  Map reads with a compatible default. Keep mixed writes diagnostic
+  and the full result domain of parseInt.
+- NG1 and NG7. Pin verified short-circuit reads on their first use
+  and reset at the sole exit. Added negative control-flow tests and
+  a native parity fixture that swaps buffers between passes.
+  Public collection cursors check local aliases on demand and
+  constrain relocation after deletion. NG2 host tests recorded 14
+  physical reservations for 8,192 compact rows versus 1,027 with
+  exact charged growth. This is a reservation count on the host.
+  The ESP-IDF allocation profile and fragmentation checks remain open.
+- NG4 and NG8. Release dead temporaries before accounting for a
+  suspended dense frame. Charge surviving direct payloads including
+  aliases. No scheduler ordering change.
+- NG5 and NG9. Retain at most one validated immutable string body
+  per owner turn, with independent accounting on each decoded result.
+  Keep slow validation on misses. Recheck changing inputs separately.
+- NG10. The host audit exercises both scalar page policies under
+  AddressSanitizer. Policy v3 rejects stale receipts. Five verified
+  loans passed shadow counting with instrumented Rust and LLVM on
+  eleven starts per executable. D7 remains off in production.
+- Passed strict type checking, 255 focused runtime tests, ten AOT
+  loop checks and 42 combined compiler, reporting and ownership tests.
+  The three native read-contract tests passed with the original
+  timeout after two runs timed out during concurrent builds. The
+  isolated longer-budget run also passed. The guide and reporting
+  checks overlap these totals. Full suites remain for integration.
+- [All measured cases](ng-com8-cases.md) include speed and default
+  profiles, changing inputs and the three new numeric loops. Default
+  32-byte typed JSON remains slower. Speed meets both 1 KiB NG9
+  limits on repeated inputs. The final image on COM8 is the default
+  headless extended control.
+
+## ESP32-S3 reference board follow-up (2026-12-21 UTC)
+
+- NG3, NG6 and NG10. Select scalar pages for default firmware with an
+  emitted grouped write. Check all eight destinations before allocating,
+  replace the bodies directly and preserve per-identity ownership. A
+  first run can replace eight aliases. Default builds can switch layouts
+  and do not cache freed scalar blocks. The stack calculation includes both
+  first-time descriptor creation and allocation of an existing layout.
+- NG4 and NG8. Split general Promise handling out of the immediate
+  await path, allow small dense parent frames to reuse oversized
+  arenas and restore private scalar results without rescanning strings.
+  Keep rejection, cancellation, reaction ordering and pressure checks.
+- NG5 and NG9. Intern the final shape once on a cold raw row of up to
+  eight unique scalar keys and 2 KiB input. Keep the generated reader
+  compact for short successor keys. Added a changing-payload diagnostic.
+  Combine short string validation, hashing and copying into one pass.
+  Keep general validation outside the generated reader’s stack frame.
+- NG7. Delay scanning for extra public iterator aliases, validate
+  windows before advancing, extend reserved Map rows in one operation
+  and use 32-bit masks for small Set rank and lookup. Exact-width
+  integer writes preserve their bits through Buffer and DataView.
+- Focused verification passed. The tests covered 283 runtime cases
+  with ownership auditing, five baseline page cases, 44 buffer cases,
+  60 builder and stack cases, and 28 interpreter, AOT and emitter
+  cases. Counts overlap. The 28-case comparison used the fast host test
+  linker and preceded the integer-write change. The full host suites
+  remain reserved for integration. The last focused run covered 192
+  cases with the default page path and ownership auditing.
+- See the [reference board measurements](reference-board-ng.md) for
+  the separate profiles and open regressions. Default extended was
+  4.05% lower by geometric mean of operation times, but typed parsing
+  at 128 bytes and 1 KiB failed the repeated comparison. D7 remains
+  disabled.
+
+## Voice Assistant delivery and reply timing (2026-12-21 UTC)
+
+- A live report showed 6728 ms of audio taking 10528 ms, 47 estimated
+  underruns and 57 missed 64 ms hardware refills. Those counts overlap.
+  The logs alone cannot identify a network, server or scheduling fault.
+- The first muted ES3C28P replay used 64 synthetic 80 ms deltas, the face,
+  ring, playback loop and ES8311 stream. With one packet every 80 ms it
+  played continuously. With one every 125 ms (64% of real time) it logged
+  56 estimated underruns and 40 missed refills. This reproduced the symptom
+  without a socket. Direct Base64 writes were already in that first build.
+- Buffer writes decode Base64 into the checked destination. Input copies
+  avoid zeroing before overwriting. Byte searches use the validated slice.
+  Long ASCII strings from buffers defer hashing until needed. Flat audio
+  envelopes now accept JSON spacing and use the ring as the destination
+  when contiguous. Typed control messages decode from the byte view.
+- Mute goes ahead of silent uploads, which now cover 256 ms each. Startup
+  measures new samples against the arrival clock. A stream below 80% can
+  build a lead of up to 2.56 seconds in the existing ring with a four-second
+  wait limit. A repeated empty-ring gap can re-arm this wait. See the
+  [playback log guide](../../examples/voice-assistant/README.md#reading-the-playback-log).
+- On the second muted replay both 80 ms schedules and both 125 ms schedules
+  completed with zero estimated underruns and no missed-refill warnings.
+  For spaced JSON, mean packet handling including a synthetic input copy
+  fell from 23.818 to 8.654 ms on the 80 ms schedule. The 5120 ms slow case
+  took 5141 ms after 3889 ms of buffering. The 6720 ms slow case took
+  6744 ms after 3885 ms of buffering. This moves delay ahead of speech.
+  It cannot make a sustained slow source deliver audio any sooner.
+- A final regression reproduced an early start with 128 ms of quiet
+  pre-roll and a 60 ms mute delay. The rate check now starts at the
+  previous audio packet and counts only new PCM. The final COM46 replay
+  played 6848 ms (6720 ms of synthetic speech) in 6865 ms after a 3702 ms
+  lead. The on-time stream started after 248 ms. Both reported zero
+  underruns and no missed refills. The test used a scheduled synthetic
+  producer and muted output. It did not use Wi-Fi, call the service,
+  record audio or measure acoustic quality. Display was restored and
+  its controls were confirmed by the console.
+- Passed 72 Rust buffer/text cases with fixed AOT and JSON Base64, 12
+  Buffer API cases, 19 targeted voice, audio and Music checks and the
+  Voice Assistant type-flow test. Both examples built and passed firmware
+  verification for ES3C28P with public configuration templates.
+
+## PCM streaming, voice replies and Music volume (2026-12-21 UTC)
+
+- Added `@silicts/audio.openStream()` to the SDK, native bindings, simulator
+  and firmware. The existing ESP32-S3 worker feeds DMA from a bounded 8192-byte
+  queue. The selected ES8311 driver counts missed TX refills. Only stream
+  builds enable the queue implementation and TX callback. The queue is
+  allocated on open and released after successful close. Ordinary `open()`
+  retains direct PCM writes. Recompile packages that pin the old driver.
+- Voice Assistant advances only by accepted bytes, keeps quiet onsets,
+  bounds startup buffering, resumes isolated gaps promptly and plays
+  buffered speech across a remote close. Tap or deadline cancels playback.
+  The offline partial-write fixture delivered 86,016 bytes. Its late block
+  resumed after 10 ms. No live session or microphone capture was run.
+- Music keeps one volume command outstanding during PCM writes, coalesces
+  moves, stops hidden spectrum work and limits compressed status reads.
+  Pausing PCM still resumes at the submitted byte offset and may skip
+  unplayed samples. See the [audio guide](../audio-guide.md).
+- COM46 used a muted, instrumented ES3C28P Music build with just the 24 s
+  bundled WAV in the playlist. Test console changes to slider 39 selected
+  12 levels while keeping the codec muted. From submission to completion
+  the volume calls took 11.546–22.873 ms (median 18.566 ms). Playback
+  drained with no missed-refill warning and Display was restored and
+  checked. This excludes finger-to-event latency, actual sound quality
+  and live network timing. This check preceded the short-block change
+  below and used full-sized packets. Both example firmware images
+  passed ES3C28P build and verification with their public configuration
+  templates. Neither production image was flashed.
+- An uneven stream exposed a second source of gaps. With 1000 bytes
+  pending, the old 64 ms deadline could insert 1048 silent bytes
+  (32.75 ms at 16 kHz) before the next packet, even while DMA still
+  held earlier sound. The worker now sleeps until the next submission
+  and only pads the final descriptor on drain or transition to capture.
+  The 80 ms regression failed before the change. A second native fixture
+  verified all 29,898 bytes across 12 uneven packets and multiple ring
+  wraps, with padding only after the final sample. This fixes a reproducible
+  defect without establishing the cause of every gap in a live recording.
+
 ## Integrated measurements and corrections (2026-12-21 UTC)
 
 The [17-image comparison](native-integration-results.md#private-insertions-and-json-fields)

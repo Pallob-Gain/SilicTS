@@ -215,7 +215,8 @@ impl Service {
             "silicts.audio.aac.open" => Some(Codec::Aac),
             _ => None,
         };
-        if codec.is_some() || request.operation == "silicts.audio.open" {
+        let stream = request.operation == "silicts.audio.stream.open";
+        if stream || codec.is_some() || request.operation == "silicts.audio.open" {
             let rate = if codec.is_some() {
                 16000
             } else {
@@ -240,7 +241,7 @@ impl Service {
                     "Audio supports mono signed 16-bit PCM at 8000, 16000, 32000, 44100 or 48000 Hz",
                 ));
             }
-            if codec.is_some() && self.config.speaker_channels == 0 {
+            if (stream || codec.is_some()) && self.config.speaker_channels == 0 {
                 return Err(error("ENOTSUP", "Selected audio device has no speaker"));
             }
             if self

@@ -628,9 +628,7 @@ impl Schema {
         _buffers: &mut crate::buffers::Registry,
         other: &mut usize,
     ) -> Decoded<Value> {
-        // A dynamic root backs the SDK's existing bounded tryParse API.
         let root = &self.nodes[self.nodes.len() - 1];
-        let dynamic = matches!(root, Node::Any);
         let input_limit = self.input_limit();
         if text.len() > input_limit {
             return Err(error("limit", input_limit));
@@ -643,6 +641,22 @@ impl Schema {
         }) {
             return result;
         }
+        self.decode_general(text, root, registry, _buffers, other)
+    }
+
+    // Keep recursive validation, storage accounting and diagnostics out
+    // of the generated reader's stack frame. A miss restarts at byte zero.
+    #[inline(never)]
+    fn decode_general(
+        &self,
+        text: &str,
+        root: &Node,
+        registry: &mut Registry,
+        _buffers: &mut crate::buffers::Registry,
+        other: &mut usize,
+    ) -> Decoded<Value> {
+        // A dynamic root backs the SDK's existing bounded tryParse API.
+        let dynamic = matches!(root, Node::Any);
         // No callbacks or asynchronous work can run while the builder owns
         // this scope. Its accounting snapshot is discarded even on data errors.
         let mut decode = |registry: &mut Registry| {
@@ -1011,7 +1025,7 @@ impl<'a> Cursor<'a> {
         self.slow_text(limit)
     }
 
-    fn field_text(&mut self, limit: usize, registry: &Registry, index: usize) -> Decoded<crate::Str> {
+    fn field_text(&mut self, limit: usize, registry: &mut Registry, index: usize) -> Decoded<crate::Str> {
         if let Some(text) = registry.json_field_text(index, self.text, &mut self.pos, limit) {
             return Ok(text);
         }

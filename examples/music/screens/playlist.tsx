@@ -37,7 +37,7 @@ export function Playlist(props: PlaylistProps) {
 			<View style={{ width: listWidth, height: 26, flexDirection: 'row', alignItems: 'center', gap: 6 }}>
 				<Text style={{ width: 54, fontSize: 12, color: muted }}>Volume</Text>
 				<Slider value={int(props.volume.value)} onChange={value => { props.volume.value = u8(value); controlWake.notify(); }}
-					style={{ width: listWidth - 104, height: 16, color: accent, backgroundColor: trackColor }} />
+					style={{ width: listWidth - 104, height: 26, color: accent, backgroundColor: trackColor }} />
 				<Text style={{ width: 38, fontSize: 12, color: muted, textAlign: 'right' }}>{props.volume.value + '%'}</Text>
 			</View>
 			<Text style={{ width: listWidth, height: 22, fontSize: 11, color: muted }}>{props.status.value}</Text>

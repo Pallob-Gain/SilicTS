@@ -29,13 +29,20 @@ impl Cursor<'_> {
     // comma, key and colon in one bounded span. Only padded JSON needs
     // separate scans on either side of the comma.
     #[inline]
-    fn slot_key<const LEN: usize>(&mut self, field: &Field) -> Option<()> {
+    fn slot_key<const LEN: usize>(
+        &mut self, fields: &[Field], index: usize, short: Option<&[u8; LEN]>,
+    ) -> Option<()> {
         let bytes = self.text.as_bytes().get(self.pos..)?;
         let [b',', b'"', key @ .., b'"', b':'] = bytes.get(..LEN.checked_add(4)?)? else {
-            return self.spaced_slot_key(field);
+            return self.spaced_slot_key(fields.get(index)?);
         };
         let actual: &[u8; LEN] = key.try_into().ok()?;
-        let expected: &[u8; LEN] = field.key.as_bytes().try_into().ok()?;
+        // Keep delimiters out of the short-key comparison. On Xtensa a
+        // combined prefix over four bytes can lower to a call to memcmp.
+        let expected = match short {
+            Some(key) => key,
+            None => fields.get(index)?.key.as_bytes().try_into().ok()?,
+        };
         if actual != expected { return None; }
         self.pos += LEN + 4;
         self.space();
@@ -437,10 +444,12 @@ impl<'a> FlatReader<'a> {
     // checked before reserving the destination. Write into its final,
     // still private vector so any miss drops just the initialized prefix.
     #[inline]
-    pub fn slot<const KIND: u8, const INDEX: usize, const LEN: usize>(&mut self) -> Option<()> {
+    pub fn slot<const KIND: u8, const INDEX: usize, const LEN: usize>(
+        &mut self, short: Option<&[u8; LEN]>,
+    ) -> Option<()> {
         debug_assert_eq!(self.slots.len(), INDEX);
         if INDEX != 0 {
-            self.cursor.slot_key::<LEN>(self.fields.get(INDEX)?)?;
+            self.cursor.slot_key(self.fields, INDEX, short)?;
         }
         let value = self.item::<KIND, true>()?;
         self.slots.push(value);
@@ -778,7 +787,12 @@ fn flat(schema: &Schema, obj: &Object) -> String {
         let keep = !schema.projected() || projection::retain(field);
         if keep { kept.push(index as u8); }
         if full {
-            writeln!(body, "        reader.slot::<{kind}, {index}, {}>()?;", field.key.len()).unwrap();
+            // The first key is checked before reserving slots. Inline only
+            // short successor keys, using bytes so source text cannot escape.
+            let key = if index != 0 && field.key.len() <= 4 {
+                format!("Some(&{:?})", field.key.as_bytes())
+            } else { "None".to_string() };
+            writeln!(body, "        reader.slot::<{kind}, {index}, {}>({key})?;", field.key.len()).unwrap();
         } else if optional {
             writeln!(body, "        reader.field::<{kind}, {}, {keep}, {}>()?;", field.key.len(), field.optional()).unwrap();
         } else {
@@ -1329,8 +1343,8 @@ mod tests {
             ], direct: Some((2,2,2,false)), layout: None },
         ];
         static PLAN: S = S::new(WIRE, 0, WIRE.len(), 2, NODES).flat(Some(&[0,1]), |reader| {
-            reader.slot::<13, 0, 1>()?;
-            reader.slot::<1, 1, 1>()?;
+            reader.slot::<13, 0, 1>(None)?;
+            reader.slot::<1, 1, 1>(Some(b"b"))?;
             reader.finish_slots::<2>()
         });
         (WIRE, &PLAN)
@@ -1340,8 +1354,8 @@ mod tests {
     fn required_slots_validate_before_publication() {
         let (wire, plan) = required_row();
         let code = FixedJsonSchema::registration(wire, 0).unwrap();
-        assert!(code.contains("reader.slot::<13, 0, 1>()?;"));
-        assert!(code.contains("reader.slot::<1, 1, 1>()?;"));
+        assert!(code.contains("reader.slot::<13, 0, 1>(None)?;"));
+        assert!(code.contains("reader.slot::<1, 1, 1>(Some(&[98]))?;"));
         assert!(code.contains("reader.finish_slots::<2>()"));
         let fast = plan.instantiate();
         let root = fast.nodes.last().unwrap();
@@ -1353,7 +1367,7 @@ mod tests {
                 .map_err(|e| (e.code, e.path, e.offset))
         };
         for text in [r#"{"a":"abc","b":255}"#, r#" { "a": "x\u20ac" , "b" : 12 } "#,
-            r#"{"a":"hello","b": 7 }"#] {
+            r#"{"a":"hello","b": 7 }"#, r#"{"a" : "x","b":1}"#] {
             assert!(plan.decode_ordered(text, root, &mut Registry::default(), 0).unwrap().is_ok());
             assert_eq!(parse(&fast, text), parse(&checked, text));
         }

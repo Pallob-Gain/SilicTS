@@ -235,19 +235,27 @@ impl Registry {
         }
         Ok(())
     }
-    fn allocate(&mut self, length: usize, other_bytes: Other<'_>) -> Result<Rc<Backing>> {
-        self.reserve_backing(length, other_bytes)?;
+    fn reserve_bytes(&mut self, length: usize, other: Other<'_>) -> Result<Vec<u8>> {
+        self.reserve_backing(length, other)?;
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(length)
             .map_err(|_| "buffer allocation failed")?;
-        bytes.resize(length, 0);
+        Ok(bytes)
+    }
+    // Register only initialized bytes after reserve_backing has checked the quota.
+    fn register_backing(&mut self, bytes: Vec<u8>) -> Rc<Backing> {
         let backing = Rc::new(Backing {
+            length: bytes.len(),
             bytes: RefCell::new(bytes),
-            length,
         });
         self.backings.push(Rc::downgrade(&backing));
-        Ok(backing)
+        backing
+    }
+    fn allocate(&mut self, length: usize, other: Other<'_>) -> Result<Rc<Backing>> {
+        let mut bytes = self.reserve_bytes(length, other)?;
+        bytes.resize(length, 0);
+        Ok(self.register_backing(bytes))
     }
     fn view(
         &mut self,
@@ -289,11 +297,7 @@ impl Registry {
     pub(super) fn adopt_bytes(&mut self, bytes: Vec<u8>, other: usize) -> Result<Value> {
         let length = bytes.len();
         self.reserve_backing(length, Other::exact(other))?;
-        let backing = Rc::new(Backing {
-            bytes: RefCell::new(bytes),
-            length,
-        });
-        self.backings.push(Rc::downgrade(&backing));
+        let backing = self.register_backing(bytes);
         self.view(backing, 10, 0, length)
     }
     pub(super) fn copy_bytes(&mut self, source: &[u8], kind: usize, other: usize) -> Result<Value> {
@@ -304,13 +308,10 @@ impl Registry {
         if source.len() % width != 0 {
             return Err("copied binary data has an unaligned byte length".into());
         }
-        let result = self.owned(kind, source.len() / width, other)?;
-        view(&result)?
-            .backing
-            .bytes
-            .borrow_mut()
-            .copy_from_slice(source);
-        Ok(result)
+        let mut bytes = self.reserve_bytes(source.len(), other)?;
+        bytes.extend_from_slice(source);
+        let backing = self.register_backing(bytes);
+        self.view(backing, kind, 0, source.len() / width)
     }
 
     pub(super) fn needs_storage_budget(op: usize, args: &[&Value]) -> bool {
@@ -611,7 +612,7 @@ impl Registry {
                     &data[target.offset + start..target.offset + end],
                     encoding(args[1])?,
                 )?;
-                Ok(Value::String(text.as_ref().into()))
+                Ok(Value::String(crate::Str::from_buffer(text.as_ref())))
             }
             16 => match args[0] {
                 // Native I/O produces immutable byte buffers. Copy bytes in one
@@ -703,7 +704,19 @@ impl Registry {
                     return Err("Buffer.write offset is out of bounds".into());
                 }
                 let length = index(args[3], target.length - offset)?.min(target.length - offset);
+                // Keep the logical scratch limit and all errors before mutating the view.
                 self.scratch(text.len().saturating_mul(2), other)?;
+                if enc == Encoding::Base64 {
+                    let start = target.offset + offset;
+                    let mut data = target.backing.bytes.borrow_mut();
+                    let slots = &mut data[start..start + length];
+                    let mut count = 0i32;
+                    for (slot, byte) in slots.iter_mut().zip(base64_bytes(text)) {
+                        *slot = byte;
+                        count += 1;
+                    }
+                    return Ok(Value::from(count));
+                }
                 let data = encode(text, enc)?;
                 let mut count = length.min(data.len());
                 if enc == Encoding::Utf8 {
@@ -766,6 +779,16 @@ impl Registry {
                 let offset = numeric_offset(target, args[2])?;
                 let width = numeric_bounds(target, kind, offset)?;
                 let little = numeric_endian(args[4])?;
+                // An exact 8/16/32-bit integer already fits its wire kind.
+                // Preserve the checked path for narrowing, sign changes,
+                // floats (including NaN) and dynamically coerced arguments.
+                if let Value::Primitive(tag @ 1..=6, bits) = args[3] {
+                    if numeric::element_kind(kind) == Some(usize::from(*tag)) {
+                        let start = target.offset + offset;
+                        write_bits(&mut target.backing.bytes.borrow_mut()[start..start + width], bits.0, little);
+                        return Ok(if target.kind == 10 { Value::from((offset + width) as i32) } else { Value::Null });
+                    }
+                }
                 let value = number(3)?;
                 if target.kind == 10 && kind <= 6 {
                     let bits = (width * 8) as i32;
@@ -1183,6 +1206,10 @@ fn numeric_kind(kind: usize) -> Result<usize> {
 }
 
 fn numeric_offset(target: &View, offset: &Value) -> Result<usize> {
+    if let Value::Primitive(6, bits) = offset {
+        let index = bits.0 as i32;
+        if index >= 0 { return Ok(index as usize); }
+    }
     if target.kind == 10 { exact_index(offset, 0) } else { index(offset, 0) }
 }
 
@@ -1359,11 +1386,7 @@ fn write_number(bytes: &mut [u8], kind: usize, value: f64, little: bool) {
             }
         }
     };
-    let raw = bits.to_le_bytes();
-    let len = bytes.len();
-    for (i, b) in bytes.iter_mut().enumerate() {
-        *b = raw[if little { i } else { len - 1 - i }]
-    }
+    write_bits(bytes, bits, little);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1380,16 +1403,21 @@ fn encoding(v: &Value) -> Result<Encoding> {
         return Ok(Encoding::Utf8);
     }
     let name = string(v)?;
-    if name.eq_ignore_ascii_case("utf8") || name.eq_ignore_ascii_case("utf-8") {
-        return Ok(Encoding::Utf8);
-    }
-    Ok(match name.to_ascii_lowercase().as_str() {
-        "hex" => Encoding::Hex,
-        "base64" => Encoding::Base64,
-        "latin1" | "binary" => Encoding::Latin1,
-        "ascii" => Encoding::Ascii,
-        "utf16le" | "utf-16le" | "ucs2" | "ucs-2" => Encoding::Utf16,
-        _ => return Err("unsupported buffer encoding".into()),
+    let is = |label: &str| name.eq_ignore_ascii_case(label);
+    Ok(if is("utf8") || is("utf-8") {
+        Encoding::Utf8
+    } else if is("base64") {
+        Encoding::Base64
+    } else if is("latin1") || is("binary") {
+        Encoding::Latin1
+    } else if is("ascii") {
+        Encoding::Ascii
+    } else if is("hex") {
+        Encoding::Hex
+    } else if is("utf16le") || is("utf-16le") || is("ucs2") || is("ucs-2") {
+        Encoding::Utf16
+    } else {
+        return Err("unsupported buffer encoding".into());
     })
 }
 fn encoded_length(text: &str, enc: Encoding) -> Result<usize> {
@@ -1420,29 +1448,36 @@ fn encode(text: &str, enc: Encoding) -> Result<Vec<u8>> {
                 out.push(a * 16 + b)
             }
         }
-        Encoding::Base64 => {
-            let (mut bits, mut count) = (0u32, 0);
-            for b in text.bytes() {
-                let n = match b {
-                    b'A'..=b'Z' => b - b'A',
-                    b'a'..=b'z' => b - b'a' + 26,
-                    b'0'..=b'9' => b - b'0' + 52,
-                    b'+' | b'-' => 62,
-                    b'/' | b'_' => 63,
-                    b'=' => break,
-                    _ => continue,
-                };
-                bits = (bits << 6) | u32::from(n);
-                count += 6;
-                if count >= 8 {
-                    count -= 8;
-                    out.push((bits >> count) as u8)
-                }
-            }
-        }
+        Encoding::Base64 => out.extend(base64_bytes(text)),
     }
     Ok(out)
 }
+
+// Buffer accepts both alphabets, skips non-alphabet bytes and stops at the
+// first '='. Emit each complete octet so even a short write can stop mid-group.
+fn base64_bytes(text: &str) -> impl Iterator<Item = u8> + '_ {
+    let (mut bits, mut count) = (0u32, 0);
+    text.bytes()
+        .take_while(|&b| b != b'=')
+        .filter_map(move |b| {
+            let n = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' | b'-' => 62,
+                b'/' | b'_' => 63,
+                _ => return None,
+            };
+            bits = (bits << 6) | u32::from(n);
+            count += 6;
+            if count < 8 {
+                return None;
+            }
+            count -= 8;
+            Some((bits >> count) as u8)
+        })
+}
+
 fn hex(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -1461,12 +1496,19 @@ pub(super) fn utf8_text(value: &Value) -> Result<crate::Str> {
 fn decode(bytes: &[u8], enc: Encoding) -> Result<Cow<'_, str>> {
     // UTF-8 replacement can only grow this byte count. Borrow valid spans
     // until the immutable value copies them, never across a buffer mutation.
-    if enc == Encoding::Utf8 {
+    if matches!(enc, Encoding::Utf8 | Encoding::Latin1 | Encoding::Ascii) {
         if bytes.len() > MAX_STRING_BYTES {
             return Err("produced string exceeds 65536 bytes".into());
         }
-        if let Ok(text) = std::str::from_utf8(bytes) {
-            return Ok(Cow::Borrowed(text));
+        if enc == Encoding::Utf8 {
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                return Ok(Cow::Borrowed(text));
+            }
+        } else if bytes.is_ascii() {
+            // SAFETY: ASCII is valid UTF-8 and both encodings preserve it byte for byte.
+            return Ok(Cow::Borrowed(unsafe {
+                std::str::from_utf8_unchecked(bytes)
+            }));
         }
     }
     let max = match enc {
@@ -2028,6 +2070,24 @@ mod tests {
     }
 
     #[test]
+    fn copied_views_check_alignment_and_charge_bytes_for_wide_elements() {
+        let mut registry = Registry::default();
+        let mut source = [1, 2, 3, 4, 5, 6, 7, 8];
+        let budget = MAX_STRING_STORAGE_BYTES - source.len();
+        assert!(registry.copy_bytes(&source[..7], 6, budget).is_err());
+        assert!(registry.copy_bytes(&source, 6, budget + 1).is_err());
+        assert_eq!(registry.storage_bytes(), 0);
+        let words = registry.copy_bytes(&source, 6, budget).unwrap();
+        let words = view(&words).unwrap();
+        assert_eq!((words.kind, words.length), (6, 2));
+        assert_eq!(registry.storage_bytes(), 8);
+        source.fill(0);
+        assert_eq!(&*words.backing.bytes.borrow(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+        let fresh = registry.allocate(8, Other::exact(0)).unwrap();
+        assert_eq!(&*fresh.bytes.borrow(), &[0; 8]);
+    }
+
+    #[test]
     fn buffer_from_bulk_copy_preserves_combined_allocation_quota() {
         for kind in [None, Some(1), Some(2), Some(10)] {
             let mut registry = Registry::default();
@@ -2124,6 +2184,38 @@ mod tests {
     }
 
     #[test]
+    fn numeric_writes_preserve_exact_integer_bits_offsets_and_errors() {
+        use crate::primitives::Primitive;
+        let word = |tag, bits| Value::primitive(Primitive::new(tag, bits).unwrap());
+        let mut registry = Registry::default();
+        let buffer = invoke(&mut registry, 17, &[n(8), Value::Null, Value::Null]);
+        let backing = invoke(&mut registry, 0, &[n(12)]);
+        let view = array(&mut registry, 9, backing, 2, 8);
+        for (kind, tag, bits) in [(0, 2, 0x80), (1, 1, 255), (3, 4, 0x80ff), (4, 3, 0xff04),
+            (5, 6, 0x8000_0001), (6, 5, 0xffee_ddcc)]
+        {
+            for little in [false, true] {
+                for target in [&buffer, &view] {
+                    let wrote = invoke(&mut registry, 27,
+                        &[target.clone(), n(kind), Value::from(1i32), word(tag, bits), Value::Bool(little)]);
+                    let end = 1 + WIDTHS[kind];
+                    assert_eq!(wrote, if matches!(target, Value::ByteView(v) if v.kind == 10) {
+                        Value::from(end as i32)
+                    } else { Value::Null });
+                    let mut expected = bits.to_le_bytes()[..end - 1].to_vec();
+                    if !little { expected.reverse(); }
+                    assert_eq!(&bytes(target).unwrap().as_ref()[1..end], expected.as_slice());
+                }
+            }
+        }
+        let original = bytes(&buffer).unwrap().as_ref().to_vec();
+        for (offset, value) in [(7, word(4, 1)), (-1, word(4, 1)), (0, word(3, 0xffff))] {
+            assert!(registry.operation(27, &[&buffer, &n(3), &Value::from(offset), &value, &Value::Bool(true)], 0).is_err());
+        }
+        assert_eq!(bytes(&buffer).unwrap().as_ref(), original.as_slice());
+    }
+
+    #[test]
     fn numeric_coercions_endianness_and_index_bounds() {
         let mut registry = Registry::default();
         let clamped = invoke(&mut registry, 2, &[n(2), n(6), Value::Null, Value::Null]);
@@ -2213,6 +2305,77 @@ mod tests {
         limit[0] = b'x';
         limit.push(b'x');
         assert!(decode(&limit, Encoding::Utf8).is_err());
+    }
+
+    #[test]
+    fn latin1_and_ascii_borrow_only_unmodified_spans_within_the_limit() {
+        let mut data = vec![b'a'; MAX_STRING_BYTES];
+        for enc in [Encoding::Latin1, Encoding::Ascii] {
+            assert!(matches!(decode(&data, enc), Ok(Cow::Borrowed(_))));
+        }
+        data[0] = 0xff;
+        assert!(decode(&data, Encoding::Latin1).is_err());
+        assert_eq!(decode(&data[..1], Encoding::Latin1).unwrap(), "ÿ");
+        assert_eq!(decode(&data[..1], Encoding::Ascii).unwrap(), "\x7f");
+        // Valid UTF-8 containing high bytes must still use byte-wise semantics.
+        assert_eq!(
+            decode("é".as_bytes(), Encoding::Latin1).unwrap(),
+            "\u{c3}\u{a9}"
+        );
+        assert_eq!(decode("é".as_bytes(), Encoding::Ascii).unwrap(), "C)");
+        data[0] = 0;
+        data.push(0);
+        for enc in [Encoding::Latin1, Encoding::Ascii] {
+            assert!(decode(&data, enc).is_err());
+        }
+    }
+
+    #[test]
+    fn base64_write_respects_view_bounds_partial_groups_and_ignored_bytes() {
+        let mut registry = Registry::default();
+        let encoding = Value::String("BaSe64".into());
+        for (text, expected) in [
+            ("AAEC/v8=AAAA", &[0, 1, 2, 254, 255][..]),
+            (" -\\/_\né*", &[251, 255]),
+            ("+/", &[251]),
+            ("A", &[]),
+            ("=AAAA", &[]),
+            ("QUJDREVGR0g=", b"ABCDEF"),
+        ] {
+            for limit in 0..=8 {
+                let backing = invoke(&mut registry, 0, &[n(10)]);
+                let buffer = invoke(&mut registry, 16, &[backing.clone(), n(1), n(7)]);
+                let data = invoke(&mut registry, 16, &[backing, n(0), n(10)]);
+                view(&data).unwrap().backing.bytes.borrow_mut().fill(0xcc);
+                let count = limit.min(expected.len());
+                let input = Value::String(text.into());
+                let result = registry
+                    .operation(22, &[&buffer, &input, &n(1), &n(limit), &encoding], 0)
+                    .unwrap();
+                assert_eq!(result, n(count));
+                let mut wanted = [0xcc; 10];
+                wanted[2..2 + count].copy_from_slice(&expected[..count]);
+                assert_eq!(bytes(&data).unwrap().as_ref(), wanted);
+            }
+        }
+    }
+
+    #[test]
+    fn base64_write_checks_errors_before_mutating_the_destination() {
+        let mut registry = Registry::default();
+        let buffer = registry.copy_bytes(b"keep", 10, 0).unwrap();
+        let text = Value::String("QUJD".into());
+        let encoding = Value::String("base64".into());
+        let mut write = |offset, other| {
+            registry.operation(22, &[&buffer, &text, &n(offset), &n(4), &encoding], other)
+        };
+        let err = write(5, MAX_STRING_STORAGE_BYTES).unwrap_err();
+        assert!(err.contains("offset is out of bounds"));
+        let err = write(0, MAX_STRING_STORAGE_BYTES - 11).unwrap_err();
+        assert!(err.contains("scratch exceeds"));
+        assert_eq!(bytes(&buffer).unwrap().as_ref(), b"keep");
+        assert_eq!(write(0, MAX_STRING_STORAGE_BYTES - 12).unwrap(), n(3));
+        assert_eq!(bytes(&buffer).unwrap().as_ref(), b"ABCp");
     }
 
     #[test]

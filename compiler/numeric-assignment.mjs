@@ -320,7 +320,7 @@ function expressionRules(validator, options) {
 				const other = left === 'open' ? right : left;
 				return isFloat(other) ? other : 'open';
 			}
-			if (op === '?:') return commonType([left, right], { pointer, op });
+			if (op === '?:' || op === '??') return commonType([left, right], { pointer, op });
 			const a = typeof left === 'string' ? left : constantType(left, typeof right === 'string' ? right : undefined, { pointer, op });
 			const b = typeof right === 'string' ? right : constantType(right, a, { pointer, op });
 			return resultType(op, a, b, pointer);
@@ -360,6 +360,14 @@ function expressionRules(validator, options) {
 						numericResult(checker.getTypeAtLocation(operand.arguments[0]), types))
 						return infer(operand.arguments[0]);
 					if (numericResult(checker.getTypeAtLocation(operand), types)) return infer(operand);
+				}
+				// A nullable native slot (e.g. pop or Map.get) contributes
+				// its actual width when present. Join the fallback by the same
+				// rules as expression emission, never guessing from TS number.
+				if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) {
+					const slot = checker.getNonNullableType(checker.getTypeAtLocation(expr.left));
+					const width = types.nativeKind(slot) ?? options.removedIntegerWidth?.(unparen(expr.left));
+					if (width && infer(expr.left) === width) return pair('??', width, infer(expr.right));
 				}
 				const direct = read(expr) ?? options.typeOf?.(expr, read, pointer)
 					?? types.nativeKind(checker.getTypeAtLocation(expr));

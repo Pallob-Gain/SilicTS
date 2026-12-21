@@ -54,6 +54,7 @@ test('audio links only reachable operations and preserves opaque handles', () =>
 
 test('audio PCM buffers and device lifecycle work through compiled SDK modules',{timeout:60000},async()=>{
  const {input,binary}=await fixture(source);
+ assert.ok(!binary.includes(Buffer.from('silicts.audio.stream.open')));
  // Numeric option records select v34; audio policy/section isolation stays intact.
  assert.equal(binary.subarray(0,4).toString(),CURRENT_PACKAGE_MAGIC);
  const sections=packageSections(binary);
@@ -64,6 +65,30 @@ test('audio PCM buffers and device lifecycle work through compiled SDK modules',
  assert.ok(!binary.includes(Buffer.from('silicts.wifi.')));
  const host=startHost(runtime,[input],root);
  try {await host.waitLog(log=>log==='DONE');assert.deepEqual(host.logs,logs);}
+ finally {await host.stop();}
+});
+
+test('audio stream accepts volume during a write and a write during volume, with one operation per lane',{timeout:60000},async()=>{
+ const {input,binary}=await fixture(`import {openStream} from '@silicts/audio';
+const device=await openStream({sampleRate:16000,volume:0});
+const pcm=Buffer.alloc(4096);
+const writing=device.write(pcm);
+const setting=device.setVolume(25);
+try {await device.write(pcm);console.log('BAD duplicate');}catch(error){console.log('BUSY',error instanceof Error);}
+await setting;
+console.log('WROTE',await writing);
+const muting=device.setVolume(0);
+const next=device.write(pcm);
+await muting;
+console.log('NEXT',await next);
+await device.drain();
+console.log('READ',(await device.read(16)).length);
+await device.close();
+console.log('DONE');`);
+ assert.ok(binary.includes(Buffer.from('silicts.audio.stream.open')));
+ assert.ok(!binary.includes(Buffer.from('silicts.audio.open')));
+ const host=startHost(runtime,[input],root);
+ try {await host.waitLog(log=>log==='DONE');assert.deepEqual(host.logs,['BUSY true','WROTE 4096','NEXT 4096','READ 16','DONE']);}
  finally {await host.stop();}
 });
 

@@ -200,6 +200,8 @@ pub(super) struct Registry {
     last_json_shape: Option<Weak<super::object_shapes::Shape>>,
     #[cfg(feature = "reuse-json-block")]
     json_spare: Option<(Rc<RefCell<Object>>, Vec<Value>)>,
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+    json_body: Option<crate::Str>,
     pub(super) gc_requested: std::cell::Cell<bool>,
     // Enabled only during callback-free synchronous builders (JSON, SSR snapshots,
     // and typed native replies). Mutations charge growth before changing storage.
@@ -1191,10 +1193,10 @@ impl Registry {
 
     // The preceding row may have changed shape, been mutated or belong to
     // unrelated application code. Compare only immutable string bytes in
-    // an own data slot. Keep no row, source or cache alive between calls.
+    // an own data slot. Keep no previous row or input alive.
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
     pub(super) fn json_field_text(
-        &self, index: usize, input: &str, pos: &mut usize, limit: usize,
+        &mut self, index: usize, input: &str, pos: &mut usize, limit: usize,
     ) -> Option<crate::Str> {
         // Short tails use the bytewise scanner anyway. Try the inline
         // representation before touching the previous row. Keep long
@@ -1204,14 +1206,45 @@ impl Registry {
                 return Some(text);
             }
         }
-        let previous = self.tracked_objects().last().and_then(|object| object.upgrade());
+        self.json_field_body(index, input, pos, limit)
+    }
+
+    // Keep the shared string scanner and weak-owner lookup out of the
+    // small inline case. An early release can retire the preceding result
+    // before the next decode. One immutable body can survive that gap
+    // within this turn. A hit still checks bytes, delimiters and budget.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+    #[inline(never)]
+    fn json_field_body(
+        &mut self, index: usize, input: &str, pos: &mut usize, limit: usize,
+    ) -> Option<crate::Str> {
+        let hint = self.json_body.as_ref();
+        let previous = if hint.is_none() {
+            self.tracked_objects().last().and_then(|object| object.upgrade())
+        } else { None };
         let row = previous.as_ref().and_then(|object| object.try_borrow().ok());
         let candidate = row.as_ref().and_then(|row| {
             let Properties::Shaped { slots, .. } = &row.properties else { return None };
             let Value::String(text) = slots.get(index)? else { return None };
             Some(text)
         });
-        crate::Str::json_string_with(input, pos, limit, candidate)
+        let value = crate::Str::json_string_with(input, pos, limit, hint.or(candidate))?;
+        if !hint.is_some_and(|old| old.as_ptr() == value.as_ptr()) {
+            self.remember_json_body(&value);
+        }
+        Some(value)
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+    fn remember_json_body(&mut self, value: &crate::Str) {
+        self.json_body = ((64..=1024).contains(&value.byte_len()) && value.plain_json_body())
+            .then(|| value.clone());
+    }
+
+    #[inline]
+    pub(super) fn finish_json_turn(&mut self) {
+        #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+        { self.json_body = None; }
     }
 
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
@@ -1283,7 +1316,7 @@ impl Registry {
         Some(self.heap.reserve_for(layout, batch))
     }
 
-    #[cfg(feature = "reuse-scalar-block")]
+    #[cfg(feature = "scalar-pages")]
     pub(super) fn try_emplace_run(
         &mut self, layout: &super::record_layout::LayoutRef, used: usize,
         owner: &RefCell<Array>, index: usize, stride: usize,
@@ -1733,6 +1766,7 @@ impl Registry {
         #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
         self.iterator_methods.clear();
         self.shapes.clear();
+        self.finish_json_turn();
         #[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
         { self.last_json_shape = None; }
         #[cfg(feature = "reuse-list-block")]
@@ -3389,6 +3423,13 @@ impl<'a> JsonParser<'a> {
             if let Some(result) = self.repeated_object(registry, other, 0) {
                 return self.finish(result?);
             }
+            // Bound retries and temporary data when a late field turns
+            // out to be nested. Larger documents use the streaming parser.
+            if self.bytes.len() <= 2048 && !registry.exact_growth() {
+                if let Some(result) = self.first_object(registry, other) {
+                    return result;
+                }
+            }
             self.pos -= 1;
         }
         registry.with_storage_scope(|registry| self.parse_value(registry, other))
@@ -3492,6 +3533,40 @@ impl<'a> JsonParser<'a> {
                 self.pos += 1;
             }
         }
+    }
+    // Cold flat roots can intern the final layout once instead of copying a
+    // chain of prefix shapes. Keep the key scratch off recursive frames.
+    // A miss never advances the caller's cursor. Duplicates (including
+    // escaped aliases), nested values and malformed inputs therefore retain
+    // the incremental parser's replacement semantics and error priority.
+    #[inline(never)]
+    fn first_object(&self, registry: &mut Registry, other: usize) -> Option<Result<Value>> {
+        const FIELDS: usize = 8;
+        let mut keys = [""; FIELDS];
+        let mut cursor = Self { text: self.text, bytes: self.bytes, pos: self.pos };
+        let mut slots = Vec::new();
+        let mut charge = 0;
+        for i in 0..FIELDS {
+            let std::borrow::Cow::Borrowed(key) = cursor.text().ok()? else { return None };
+            if keys[..i].contains(&key) || !cursor.take(b':') { return None; }
+            cursor.space();
+            let byte = *cursor.bytes.get(cursor.pos)?;
+            if matches!(byte, b'{' | b'[') { return None; }
+            let value = cursor.scalar(byte).ok()?;
+            keys[i] = key;
+            charge += key.len() + value.string_bytes();
+            if i == 0 { slots = registry.json_slots(4); }
+            slots.push(value);
+            if cursor.take(b'}') {
+                cursor.space();
+                if cursor.pos != cursor.bytes.len() { return None; }
+                let shape = registry.shapes.flat_json_shape(keys[..slots.len()].iter().copied())?;
+                registry.last_json_shape = Some(Rc::downgrade(&shape));
+                return Some(registry.new_json_slots(shape, slots, charge, other));
+            }
+            if !cursor.take(b',') { return None; }
+        }
+        None
     }
     // Untyped input has no schema. Match a recent flat object's full key
     // sequence before publishing a new object with the same immutable shape.
@@ -5031,6 +5106,68 @@ mod tests {
     }
 
     #[test]
+    fn json_body_hint_is_bounded_checked_and_expires_at_turn_end() {
+        let mut registry = Registry::default();
+        for n in [63, 64, 101, 1024, 1025] {
+            let body = "x".repeat(n);
+            let token = format!("\"{body}\"");
+            let mut at = 0;
+            let first = registry.json_field_text(0, &token, &mut at, n).unwrap();
+            assert_eq!(at, token.len());
+            assert_eq!(registry.json_body.is_some(), (64..=1024).contains(&n));
+            at = 0;
+            assert!(registry.json_field_text(0, &token, &mut at, n - 1).is_none());
+            assert_eq!(at, 0);
+            let next = registry.json_field_text(0, &token, &mut at, n).unwrap();
+            assert_eq!(next.as_ptr() == first.as_ptr(), (64..=1024).contains(&n));
+            assert_eq!(next.as_str(), body);
+            assert_eq!(next.fingerprint(), first.fingerprint());
+            assert_eq!(at, token.len());
+            for bad in [format!("\"{body}"),format!("\"{body}\\n\""),format!("\"{body}\n\"")] {
+                let mut offset = 0;
+                assert!(registry.json_field_text(0, &bad, &mut offset, usize::MAX).is_none());
+                assert_eq!(offset, 0);
+            }
+            let other = format!("\"{}\"", "y".repeat(n));
+            let changed = registry.json_field_text(0, &other, &mut 0, n).unwrap();
+            assert_ne!(changed.as_ptr(), first.as_ptr());
+            assert_eq!(changed.as_str(), "y".repeat(n));
+            registry.finish_json_turn();
+            assert!(registry.json_body.is_none());
+        }
+        let unicode = format!("\"{}\"", "🎵".repeat(32));
+        for _ in 0..2 {
+            let text = registry.json_field_text(0, &unicode, &mut 0, 128).unwrap();
+            assert_eq!(text.utf16_len(), 64);
+        }
+        registry.clear();
+        assert!(registry.json_body.is_none());
+    }
+
+    #[test]
+    fn cold_flat_json_commits_only_complete_unique_rows_and_preserves_quota() {
+        for text in [
+            r#"{"id":7,"name":"lamp","on":true}"#,
+            r#"{"x":-0,"":null,"2":2,"a":true,"1":0,"k":2.5e-2,"r":false,"b":"\u2603"}"#,
+            " { \"x\" : \"last\", \"ab\" : 0 } ",
+            r#"{"a":1,"a":2}"#,
+            r#"{"a":1,"\u0061":2}"#,
+            r#"{"a":1,"b":[false]}"#,
+            r#"{"a":1,"b":false}abc"#,
+            r#"{"a":1,"b":"\ud800"}"#,
+            r#"{"a":1,"b":0,}"#,
+        ] {
+            let (_, bytes, _) = json_observation(text, 0, true);
+            for bound in [MAX_STRING_STORAGE_BYTES * 3 / 4, MAX_STRING_STORAGE_BYTES] {
+                for other in [0, bound - bytes, bound - bytes + 1] {
+                    assert_eq!(json_observation(text, other, false),
+                        json_observation(text, other, true), "{text} other={other}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn repeated_json_keys_never_accept_an_unescaped_delimiter_or_control() {
         for (valid, invalid) in [
             (r#"{"a\"b":1}"#, r#"{"a"b":2}"#),
@@ -5691,7 +5828,7 @@ mod tests {
         assert_eq!(r.storage_bytes(), 0);
     }
 
-    #[cfg(feature = "reuse-scalar-block")]
+    #[cfg(feature = "scalar-pages")]
     #[test]
     fn emplace_run_proves_all_charges_and_declines_before_pressure() {
         use crate::record_layout::{Layout, LayoutRef};

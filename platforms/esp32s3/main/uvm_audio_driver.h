@@ -26,6 +26,12 @@ typedef struct {
      * DMA memory: keep the board's channels and DMA for later opens with the
      * same configuration. NULL when opens need no reservation. */
     esp_err_t (*reserve)(const uvm_audio_config *);
+    /* Optional wrapping count of TX descriptors reused without a refill,
+     * including idle silence. Compare between writes in one active PCM run. */
+    uint32_t (*playback_misses)(uvm_audio_device *);
+    /* Complete TX descriptor size in bytes, or zero for unbuffered output. */
+    size_t playback_block_bytes;
 } uvm_audio_driver;
+#define UVM_AUDIO_TX_BLOCK_BYTES 2048
 #define UVM_AUDIO_MAX_GAIN_DB 24
 const uvm_audio_driver *uvm_audio_es8311_driver(void);

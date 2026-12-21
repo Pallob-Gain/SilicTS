@@ -21,49 +21,54 @@ function chunk(bytes: int | undefined): int {
 	return bytes;
 }
 // Materialize methods only for reachable open() calls, avoiding eager linkage.
-let construct: ((handle: NativeAudioHandle, rate: u32, simulated: boolean) => AudioDevice) | undefined;
-function constructor(): (handle: NativeAudioHandle, rate: u32, simulated: boolean) => AudioDevice {
+let construct: ((handle: NativeAudioHandle, rate: u32, simulated: boolean, streaming: boolean) => AudioDevice) | undefined;
+function constructor(): (handle: NativeAudioHandle, rate: u32, simulated: boolean, streaming: boolean) => AudioDevice {
 	class Device implements AudioDevice {
 		readonly channels: u8 = 1;
 		private closed = false;
 		private closing = false;
 		private busy = false;
-		constructor(private handle: NativeAudioHandle, readonly sampleRate: u32, readonly simulated: boolean) {}
-		private begin(): void {
+		private writing = false;
+		private changingVolume = false;
+		constructor(private handle: NativeAudioHandle, readonly sampleRate: u32, readonly simulated: boolean, private streaming: boolean) {}
+		private begin(write: boolean): void {
 			if (this.closed || this.closing) throw new Error('Audio device is closed or closing');
-			if (this.busy) throw new Error('Await the previous audio operation');
+			if (this.busy || (this.changingVolume && (!this.streaming || !write))) throw new Error('Await the previous audio operation');
 			this.busy = true;
+			this.writing = write;
 		}
 		async read<B extends NativeNumeric = int, T extends NativeNumeric = int>(count?: B, wait?: T): Promise<Buffer> {
 			const bytes = count === undefined ? 2048 : chunk(int.tryFrom(count));
 			const timeoutMs = wait === undefined ? 1000 : timeout(int.tryFrom(wait));
-			this.begin();
+			this.begin(false);
 			try { return Buffer.from(await native.audioRead(this.handle, bytes, timeoutMs)); }
 			finally { this.busy = false; }
 		}
 		async write<T extends NativeNumeric = int>(pcm: Buffer, wait?: T): Promise<int> {
 			chunk(pcm.length);
 			const timeoutMs = wait === undefined ? 1000 : timeout(int.tryFrom(wait));
-			this.begin();
+			this.begin(true);
 			// Native submission snapshots the bytes before the worker starts.
 			try { return await native.audioWrite(this.handle, pcm, timeoutMs); }
 			finally { this.busy = false; }
 		}
 		async drain<T extends NativeNumeric = int>(wait?: T): Promise<void> {
-			const timeoutMs = wait === undefined ? 1000 : timeout(int.tryFrom(wait));
-			this.begin();
+			const timeoutMs = wait === undefined ? (this.streaming ? 2000 : 1000) : timeout(int.tryFrom(wait));
+			this.begin(false);
 			try { await native.audioDrain(this.handle, timeoutMs); }
 			finally { this.busy = false; }
 		}
 		async setVolume<V extends NativeNumeric>(value: V): Promise<void> {
 			const percent = volume(int.tryFrom(value));
-			this.begin();
+			if (this.closed || this.closing) throw new Error('Audio device is closed or closing');
+			if (this.changingVolume || (this.busy && (!this.streaming || !this.writing))) throw new Error('Await the previous audio operation');
+			this.changingVolume = true;
 			try { await native.audioVolume(this.handle, percent); }
-			finally { this.busy = false; }
+			finally { this.changingVolume = false; }
 		}
 		async setOutputGain<G extends NativeNumeric>(value: G): Promise<void> {
 			const decibels = gain(int.tryFrom(value));
-			this.begin();
+			this.begin(false);
 			try { await native.audioGain(this.handle, decibels); }
 			finally { this.busy = false; }
 		}
@@ -75,19 +80,33 @@ function constructor(): (handle: NativeAudioHandle, rate: u32, simulated: boolea
 			finally { this.closing = false; }
 		}
 	}
-	return (handle: NativeAudioHandle, rate: u32, simulated: boolean) => new Device(handle, rate, simulated);
+	return (handle: NativeAudioHandle, rate: u32, simulated: boolean, streaming: boolean) => new Device(handle, rate, simulated, streaming);
 }
 // Validate the actual argument even when a caller asserts a literal type.
 function checkedChannels(value: int): u8 {
 	if (value !== 1) throw new Error('Audio requires mono signed 16-bit little-endian PCM');
 	return value;
 }
+function checkedRate(rate: int): u32 {
+	if (rate !== 8000 && rate !== 16000 && rate !== 32000 && rate !== 44100 && rate !== 48000) throw new Error('Unsupported audio sample rate');
+	return rate;
+}
+
 /** Open the build-selected board codec. One device owns its I2S controller. */
 export async function open<V extends NativeNumeric = int>(options: AudioOptions<V> = {}): Promise<AudioDevice> {
-	const rate = options.sampleRate ?? 16000, channels = options.channels ?? 1, requested = options.volume;
-	if (rate !== 8000 && rate !== 16000 && rate !== 32000 && rate !== 44100 && rate !== 48000) throw new Error('Unsupported audio sample rate');
-	const mono = checkedChannels(channels);
+	const rate = checkedRate(options.sampleRate ?? 16000);
+	const mono = checkedChannels(options.channels ?? 1);
+	const requested = options.volume;
 	const percent = requested === undefined ? 25 : volume(int.tryFrom(requested));
 	const create = construct ?? (construct = constructor());
-	return create(await native.audioOpen(rate, mono, percent), rate, native.isSimulated());
+	return create(await native.audioOpen(rate, mono, percent), rate, native.isSimulated(), false);
+}
+/** Open the same codec with bounded native PCM playback and an independent volume control. */
+export async function openStream<V extends NativeNumeric = int>(options: AudioOptions<V> = {}): Promise<AudioDevice> {
+	const rate = checkedRate(options.sampleRate ?? 16000);
+	const mono = checkedChannels(options.channels ?? 1);
+	const requested = options.volume;
+	const percent = requested === undefined ? 25 : volume(int.tryFrom(requested));
+	const create = construct ?? (construct = constructor());
+	return create(await native.audioStreamOpen(rate, mono, percent), rate, native.isSimulated(), true);
 }

@@ -1256,7 +1256,7 @@ impl Machine<'_> {
     // Scalar leaves do not advance the cycle collector's allocation
     // counter. The registry also checks all eight slots and all eight
     // charges against pressure before publishing the first identity.
-    #[cfg(feature = "reuse-scalar-block")]
+    #[cfg(feature = "scalar-pages")]
     pub(super) fn try_emplace_run(
         &mut self, dst: usize, layout_id: usize, array: usize, index: usize, stride: usize,
     ) -> Option<*mut u8> {
@@ -3504,7 +3504,9 @@ pub(super) fn invoke_thread(
         generator: None,
     };
     machine.publish_invocation();
-    machine.invoke_values(callback, Vec::new())
+    let result = machine.invoke_values(callback, Vec::new());
+    machine.native.values.finish_json_turn();
+    result
 }
 
 #[cfg(test)]
@@ -3754,6 +3756,7 @@ pub(super) fn execute_bound(
     };
     #[cfg(feature = "profiling")]
     machine.native.profiler.leave_to(profile_mark);
+    machine.native.values.finish_json_turn();
     if status == SUSPENDED && machine.error.is_none() {
         return Ok((
             Value::Null,

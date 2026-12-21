@@ -487,6 +487,12 @@ function exclusions(operations, aggregate, groups) {
 	return absent.length === groups.length ? [aggregate] : absent.map(([name]) => 'fixed-no-' + name);
 }
 
+// Every IR module declares this helper. Select page support only for a
+// real emitted call. A missed optimization still has the scalar fallback.
+export function firmwareUsesScalarPages(llvm) {
+	return /^\s*%[\w.-]+\s*=\s*call ptr @uvm_aot_try_emplace_run\(/m.test(llvm);
+}
+
 // readAotLowering verifies the typed ABI against the exact fixed UVM40 package. Its
 // description covers every function, including callbacks and cold branches.
 // Only explicit VALUE_OPs use these descriptor, class and private-slot paths.
@@ -874,7 +880,11 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 			defines.push(...native.defines);
 		}
 	}
-	if (features.audio) { sources.push('uvm_audio.c'); defines.push('UVM_WITH_AUDIO'); }
+	if (features.audio) {
+		sources.push('uvm_audio.c');
+		defines.push('UVM_WITH_AUDIO');
+		if (nativeImports.some(binding => binding.name === 'silicts.audio.stream.open')) defines.push('UVM_AUDIO_STREAM=1');
+	}
 	if (audioDecoders) {
 		const { codecs } = validateAudioDecoderSelection(audioDecoders);
 		if (codecs.length && !features.audio) throw new Error('Audio decoders require selected audio hardware');

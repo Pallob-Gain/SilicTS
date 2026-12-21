@@ -117,6 +117,10 @@ test('audio native dependencies are selected independently from GUI and network'
 	assert.deepEqual(validateFirmwareFeatures(features,description),features);
 	const component=firmwareComponents(features,{policies:application.boardPolicy.drivers});
 	assert.ok(component.sources.includes('uvm_audio.c'));
+	assert.ok(!component.defines.includes('UVM_AUDIO_STREAM=1'));
+	const stream=firmwareComponents(features,{policies:application.boardPolicy.drivers,nativeImports:[{name:'silicts.audio.stream.open',version:1}]});
+	assert.ok(stream.defines.includes('UVM_AUDIO_STREAM=1'));
+	assert.deepEqual(stream.requires,component.requires);
 	assert.ok(component.sources.some(file=>file.endsWith('uvm_audio_es8311.c')));
 	assert.ok(component.requires.includes('esp_driver_i2s'));
 	assert.ok(!component.requires.includes('esp_wifi'));

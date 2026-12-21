@@ -94,6 +94,106 @@ test('resolve aliases, keep native floors distinct and apply the tightest cycle 
 	assert.throws(() => analyzeSession(config, runs), /Missing gate/);
 });
 
+test('sensitivity excludes exactly one best case or the entire Map/Set group without changing gates', () => {
+	const suite = { ...extended, geomeanExclude: ['excluded'] };
+	const control = capture({ 'map-get': 4, 'set-add-8': 4, 'array-map-inclusive': 2, other: 1, excluded: 100, 'round-ms': 50 });
+	const candidate = capture({ 'map-get': 1, 'set-add-8': 1, 'array-map-inclusive': 2, other: 1, excluded: 1, 'round-ms': 5 });
+	const report = analyzeSession({ suites: [suite] }, { extended: abba(control, candidate) });
+	const [result] = report.suites;
+	assert.equal(report.passed, true);
+	assert.equal(result.geomean, 0.5);
+	const { withoutLargestImprovement: single, withoutMapSet } = result.sensitivity;
+	assert.equal(single.case, 'map-get');
+	assert.equal(single.count, 3);
+	assert.ok(Math.abs(single.geomean - Math.cbrt(0.25)) < 1e-12);
+	assert.deepEqual(withoutMapSet, { count: 2, geomean: 1 });
+	const md = renderReport(report);
+	assert.match(md, /largest relative improvement, map-get/);
+	assert.match(md, /Without all Map and Set cases — 1 \(2 cases remaining\)/);
+	assert.match(md, /Round time 50 → 5 ms \(-45 ms, -90%\)/);
+	assert.match(md, /map-get .* \| -3 \| -75% \|/);
+	const only = compareSuite(extended, abba(capture({ 'set-add': 1 }), capture({ 'set-add': 0.5 })));
+	assert.deepEqual(only.sensitivity.withoutMapSet, { count: 0, geomean: null });
+	assert.equal(only.sensitivity.withoutLargestImprovement.geomean, null);
+	assert.deepEqual(compareSuite(extended, abba(control, control)).sensitivity.withoutLargestImprovement, null);
+});
+
+test('report small nonoverlapping slowdowns in both orders even when the suite passes', () => {
+	const a = readings(0.125, 4), b = readings(0.1875, 1);
+	const report = analyzeSession({ suites: [extended] }, { extended: abba(a, b) });
+	const [result] = report.suites;
+	assert.equal(report.passed, true);
+	assert.deepEqual(result.flags, []);
+	assert.equal(result.cases.slow.belowThreshold, true);
+	assert.equal(result.cases.slow.percent, 50);
+	assert.equal(result.cases.fast.belowThreshold, false);
+	assert.match(renderReport(report), /slow .* \| \+0\.0625 \| \+50% \|.*\*\*small repeated slowdown\*\*/);
+	assert.equal(compareSuite(extended, [a, b]).cases.slow.belowThreshold, false);
+	assert.equal(compareSuite(extended, [a, b, a, a]).cases.slow.belowThreshold, false);
+	const custom = compareSuite(extended, abba(a, b), { noise: { absoluteUs: 0.01 } });
+	assert.equal(custom.cases.slow.flagged, true);
+	assert.equal(custom.cases.slow.belowThreshold, false);
+});
+
+test('count only selected limits and retain shared-case gates in each stage', () => {
+	const gates = [{ stage: 'NG6', case: 'slow', cycles: 240 }, { stage: 'NG10', case: 'slow', cycles: 300 },
+		{ stage: 'NG6', case: 'fast', cycles: 240 }];
+	const report = analyzeSession({ suites: [extended], gates }, { extended: abba(readings(3), readings(2)) });
+	assert.deepEqual(report.selectedLimits, { met: 1, total: 3, byStage: [
+		{ stage: 'NG6', met: 1, total: 2 }, { stage: 'NG10', met: 0, total: 1 },
+	] });
+	assert.match(renderReport(report), /Selected limits only[\s\S]*Met 1 of 3[\s\S]*\| NG6 \| 1 \| 2 \|/);
+	assert.equal(report.passed, false);
+});
+
+test('original cycle limits cover the named cases in all three suites and exclude NG1 estimates', () => {
+	const sample = keys => Object.fromEntries(keys.split(' ').map(key => [key, 0.001]));
+	const primary = capture({
+		...sample('empty-loop closure-call direct-call method-call class-field-read object-field-read class-field-write ' +
+			'buffer-index-read buffer-readInt16LE string-switch-6 map-get class-allocation json-typed array-push-pop ' +
+			'clock-read string-equals string-concat array-index-read array-index-write array-for-of array-map-inclusive'),
+		'byte-scan': 3.556, 'stepped-int16-sum': 0.140, 'pcm-level': 57.7385, 'round-ms': 50,
+	});
+	const extra = capture(sample('class-local-read class-escaping-store map-set-256 set-add-256 map-set-8 set-add-8 ' +
+		'map-get-256 map-has-256 set-has-256 map-for-of-256 set-for-of-256 map-keys-next-256 generator-for-of ' +
+		'async-for-await json-parse-32B json-parse-128B json-parse-1024B json-typed-32B json-typed-128B json-typed-1024B'));
+	const asyncRun = capture(sample('async-steady-us async-first-us async-short-us'));
+	const report = analyzeSession({ suites: [main, extended, asyncSuite] },
+		{ main: abba(primary, primary), extended: abba(extra, extra), async: abba(asyncRun, asyncRun) });
+	assert.match(renderReport(report), /selected timing checks passed/);
+	assert.equal(report.passed, true);
+	assert.equal(report.selectedLimits.total, 0);
+	const { byStage, historical } = report.roadmap;
+	assert.deepEqual(byStage.map(({ stage, met, measured, total }) => [stage, met, measured, total]),
+		[14, 6, 6, 4, 2, 2, 15, 5, 5, 1].map((count, i) => ['NG' + (i + 1), count, count, count]));
+	assert.deepEqual(historical.map(row => [row.case, row.estimateUs, row.actualUs, row.met]), [
+		['byte-scan', 0.018, 3.556, false], ['stepped-int16-sum', 0.068, 0.140, true], ['pcm-level', 19.8, 57.7385, true],
+	]);
+	const md = renderReport(report);
+	assert.match(md, /NG1 historical 3× comparisons/);
+	assert.match(md, /\| byte-scan \| 3.556 \| 0.018 \| 197.5556 \| no \|/);
+});
+
+test('stage coverage distinguishes shared limits and absent measurements without affecting the verdict', () => {
+	const data = capture({ 'class-escaping-store': [1, 300], 'class-local-read': [1, 16],
+		'async-steady-us': [1, 1], 'map-get-256': [1, 50.25], 'map-has-256': [1, 40.76], 'set-has-256': [1, 43.25] });
+	const report = analyzeSession({ suites: [extended], gates: [{ stage: 'NG2', case: 'class-escaping-store', cycles: 1850 }] },
+		{ extended: abba(data, data) });
+	assert.equal(report.passed, true);
+	assert.deepEqual(report.flags, []);
+	assert.equal(report.selectedLimits.met, 1);
+	const stages = report.roadmap.byStage;
+	assert.deepEqual(stages.map(s => [s.met, s.measured]), [
+		[1, 1], [1, 1], [0, 0], [0, 0], [0, 0], [1, 2], [2, 3], [0, 0], [0, 0], [0, 1],
+	]);
+	assert.deepEqual(report.roadmap.historical, []);
+	const md = renderReport(report);
+	assert.match(md, /\| NG6 \| 1 \| 2 \| 2 \| extended:class-local-read \(16 \/ 10\) \| — \|/);
+	assert.match(md, /\| NG10 \| 0 \| 1 \| 1 \| extended:class-escaping-store \(300 \/ 150\)/);
+	assert.match(md, /\| NG4 \| 0 \| 0 \| 4 \| — \| async:async-first-us/);
+	assert.doesNotMatch(md, /historical 3× comparisons/);
+});
+
 test('drift and A/A use the session tolerance and expose individual outliers', () => {
 	const ref = readings(100, 100);
 	assert.ok(checkDrift(extended, ref, readings(101, 101)).passed);

@@ -11,6 +11,7 @@ const definitions = [
 	['encodedInfo', 'encoded.info', ['audioHandle'], 'value'],
 	['encodedPause', 'encoded.pause', ['audioHandle', 'boolean'], 'void'],
 	['audioOpen', 'open', ['number', 'number', 'number'], 'audioHandle'],
+	['audioStreamOpen', 'stream.open', ['number', 'number', 'number'], 'audioHandle'],
 	['audioRead', 'read', ['audioHandle', 'number', 'number'], 'buffer'],
 	['audioWrite', 'write', ['audioHandle', 'buffer', 'number'], 'number'],
 	['audioVolume', 'volume', ['audioHandle', 'number'], 'void'],

@@ -4,7 +4,30 @@ import test from 'node:test';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { deviceDigest, selectEmitter, trialReceipt, validateAuditReceipt, verifyLoanCoverage } from '../tools/ownership-audit.mjs';
+import { deviceDigest, selectEmitter, trialReceipt, validateAuditReceipt, verifyLoanCoverage, verifyScalarPageCoverage } from '../tools/ownership-audit.mjs';
+
+test('D7 needs separate baseline and speed ASan checks, including aliased first pages in both', () => {
+	const shared = 'emplace_run_can_start_from_a_single_aliased_identity';
+	const baseline = 'emplace_run_switches_completed_layouts_without_changing_survivors';
+	const speed = ['grouped_records_release_per_identity_and_bound_fragmentation',
+		'grouped_pages_share_the_exact_size_pool_after_the_last_alias_drops',
+		'grouped_hits_preserve_both_interleaved_layout_descriptors',
+		'emplace_run_returns_adjacent_bodies_and_retains_old_and_new_aliases',
+		'emplace_run_declines_without_partial_publication_or_excess_page_slack',
+		'sparse_drops_preserve_grouped_slot_addresses_and_values'];
+	const report = names => names.map(name => 'test typed::heap::tests::' + name + ' ... ok').join('\r\n');
+	const results = { 'scalar-pages': report([shared, baseline]), 'reuse-scalar-block': report([shared, ...speed]) };
+	const calls = [];
+	verifyScalarPageCoverage(feature => { calls.push(feature); return results[feature]; });
+	assert.deepEqual(calls, Object.keys(results));
+	for (const [profile, output] of Object.entries(results)) {
+		for (const line of output.split('\r\n')) {
+			assert.throws(() => verifyScalarPageCoverage(feature => feature === profile
+				? output.replace(line, line.replace('... ok', '... ignored')) : results[feature]), /Missing ASan heap coverage/);
+		}
+	}
+	assert.throws(() => verifyScalarPageCoverage(() => Object.values(results).join('\n')), /Mixed ASan/);
+});
 
 test('D7 requires both non-adjacent reads of one receiver and independent lifetime evidence', () => {
 	const functions = ['mixed', 'repeat', 'conditional', 'grouped'].map((name, id) => ({
@@ -27,9 +50,10 @@ test('D7 requires both non-adjacent reads of one receiver and independent lifeti
 });
 
 test('D7 requires current tool, current sources and a matching local receipt', () => {
-	const expected = { policy: 'checked-receiver-loans-v2', proof: 'a'.repeat(64), emitterSha256: 'b'.repeat(64), deviceSha256: 'd'.repeat(64) };
+	const expected = { policy: 'checked-receiver-loans-v3', proof: 'a'.repeat(64), emitterSha256: 'b'.repeat(64), deviceSha256: 'd'.repeat(64) };
 	assert.deepEqual(validateAuditReceipt(expected, { ...expected }, { ...expected }), expected);
 	for (const mutated of [null, {}, { ...expected, policy: 'unchecked' },
+		{ ...expected, policy: 'checked-receiver-loans-v2' },
 		{ ...expected, trial: true }, { ...expected, deviceSha256: undefined },
 		{ ...expected, proof: 'A'.repeat(64) }, { ...expected, emitterSha256: 'c'.repeat(64) }]) {
 		assert.throws(() => validateAuditReceipt(expected, mutated, expected), /stale/);
