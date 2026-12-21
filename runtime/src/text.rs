@@ -587,6 +587,17 @@ impl Str {
         Self::json_string_with(text, pos, limit, None)
     }
 
+    // Inline bodies need neither a previous owner nor a heap allocation.
+    // The bounded scanner stops at the seventh byte. On every miss it
+    // leaves the cursor untouched for the shared-body or escaped path.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+    #[inline]
+    pub(crate) fn json_inline(text: &str, pos: &mut usize, limit: usize) -> Option<Self> {
+        let (body, units) = Self::json_plain_span(text, pos, limit.min(6))?;
+        let hash = body.as_bytes().iter().copied().fold(SEED, hash_byte);
+        Some(Self::short(body, "", units, hash))
+    }
+
     // A previous row may hold any string. Only the parser's plain-body
     // proof allows equality to replace another validation pass. Keys,
     // delimiters, decoded size and the enclosing row are still checked.
@@ -1039,6 +1050,25 @@ mod tests {
             assert_eq!(value.utf16_len(), len);
             assert_eq!(value.clone().as_ptr(), value.as_ptr());
             assert!(kernel::uvm_kernel_alloc_str(ptr::null_mut(), len as u32, 0).is_null());
+        }
+    }
+
+    #[test]
+    fn inline_json_preserves_offsets_units_hash_and_slow_path_input() {
+        for body in ["", "plain", "123456", "é🎵", "中文"] {
+            let input = format!("  \"{body}\",0");
+            let mut pos = 2;
+            let result = Str::json_inline(&input, &mut pos, body.len()).unwrap();
+            assert_eq!(result.as_str(), body);
+            assert_eq!(pos, 4 + body.len());
+            assert_eq!(result.utf16_len(), body.encode_utf16().count());
+            assert_eq!(result.fingerprint(), Str::from(body).fingerprint());
+        }
+        for (bad, limit) in [("\"abcdefg\"", 99), ("\"é🎵\"", 5), ("\"a\\n\"", 4),
+            ("\"a\n\"", 4), ("\"no", 2), ("0", 0)] {
+            let mut pos = 1;
+            assert!(Str::json_inline(&format!(" {bad}"), &mut pos, limit).is_none());
+            assert_eq!(pos, 1);
         }
     }
 

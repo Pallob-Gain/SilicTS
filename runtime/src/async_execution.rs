@@ -1075,12 +1075,17 @@ impl Machine<'_> {
             if !same_site && (mode != aot::AWAIT_READY_SCALAR_FRAME || self.resume == 0) {
                 return false;
             }
-        } else if mode >> 16 != aot::AWAIT_READY_PAIR >> 16
-            || !same_site && (self.resume == 0 || self.resume != mode & 0xffff)
-        {
-            // An alternating site has one extra proven predecessor. Reuse
-            // the same admission and commit as an ordinary scalar backedge.
-            return false;
+        } else {
+            // Keep the two literal loads and the predecessor comparison
+            // out of the common ESP32 instruction stream. Both forms still
+            // use the same admission, cancellation and accounting checks.
+            #[cfg(target_os = "espidf")]
+            std::hint::cold_path();
+            if mode >> 16 != aot::AWAIT_READY_PAIR >> 16
+                || !same_site && (self.resume == 0 || self.resume != mode & 0xffff)
+            {
+                return false;
+            }
         }
         // ready_awaits proves a clean return to this site. Across sites
         // the whole-frame or predecessor proof ensures the path is free

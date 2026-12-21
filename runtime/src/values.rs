@@ -1196,6 +1196,14 @@ impl Registry {
     pub(super) fn json_field_text(
         &self, index: usize, input: &str, pos: &mut usize, limit: usize,
     ) -> Option<crate::Str> {
+        // Short tails use the bytewise scanner anyway. Try the inline
+        // representation before touching the previous row. Keep long
+        // cached bodies on the direct comparison path without a prefix scan.
+        if input.len().saturating_sub(*pos) <= 20 {
+            if let Some(text) = crate::Str::json_inline(input, pos, limit) {
+                return Some(text);
+            }
+        }
         let previous = self.tracked_objects().last().and_then(|object| object.upgrade());
         let row = previous.as_ref().and_then(|object| object.try_borrow().ok());
         let candidate = row.as_ref().and_then(|row| {

@@ -212,9 +212,15 @@ test('a private insertion run preserves wrapped steps and declines nonlinear or 
 	}
 	build(0);
 	build(4);
+	build(31);
+	build(32);
+	build(256);
 	build(257);
-	`, ['undefined undefined 0', '-2147483640 9 10', '-2147483640 9 33153'], ir => {
+	`, ['undefined undefined 0', '-2147483640 9 10', '-2147483640 9 496',
+		'-2147483640 9 528', '-2147483640 9 32896', '-2147483640 9 33153'], ir => {
 		assert.equal(ir.match(/call i32 @uvm_aot_private_i32_run\(/g)?.length, 1);
+		assert.match(ir, /sub i32 %filled_count_\d+, 32/);
+		assert.match(ir, /icmp ule i32 %filled_size_\d+, 224/);
 		assert.match(ir, /call i32 @uvm_aot_private_i32_run[^\n]+i32 3\)/);
 	}));
 

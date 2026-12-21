@@ -93,12 +93,18 @@ filled_insert_{pc}:").unwrap();
             writeln!(out, "  %{result}_{pc} = call i32 @uvm_aot_set_add_i32(ptr %ctx, i32 {slot}, i32 {source}, i32 %insert_key_{pc}, i32 {hint})").unwrap();
         }
         if let Some(&super::insert_run::Run { bound, owners, stride, .. }) = run {
+            use super::insert_run::{MAX_ROWS, MIN_ROWS};
+            let span = MAX_ROWS - MIN_ROWS;
             writeln!(out, "  %filled_ok_{pc} = icmp eq i32 %written_{pc}, 0
   %filled_initial_{pc} = icmp eq i32 %insert_key_{pc}, 0
   %filled_probe_{pc} = and i1 %filled_ok_{pc}, %filled_initial_{pc}
-  br i1 %filled_probe_{pc}, label %filled_try_{pc}, label %filled_result_{pc}
-filled_try_{pc}:
+  br i1 %filled_probe_{pc}, label %filled_check_{pc}, label %filled_result_{pc}
+filled_check_{pc}:
   %filled_count_{pc} = load i32, ptr %r{bound}
+  %filled_size_{pc} = sub i32 %filled_count_{pc}, {MIN_ROWS}
+  %filled_range_{pc} = icmp ule i32 %filled_size_{pc}, {span}
+  br i1 %filled_range_{pc}, label %filled_try_{pc}, label %filled_pass_{pc}
+filled_try_{pc}:
   %filled_status_{pc} = call i32 @uvm_aot_private_i32_run(ptr %ctx, i32 {owners}, i32 %filled_count_{pc}, i32 {stride})
   %filled_valid_{pc} = icmp ne i32 %filled_status_{pc}, 0
   store i1 %filled_valid_{pc}, ptr %filled_{pc}

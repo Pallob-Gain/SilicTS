@@ -8,6 +8,11 @@ pub(super) struct Run {
     pub stride: u32,
 }
 
+// A short run can cost more in setup than it saves in table writes.
+// Keep the upper limit inside the runtime's bounded private reservation.
+pub(super) const MIN_ROWS: usize = 32;
+pub(super) const MAX_ROWS: usize = 256;
+
 // The capacity pass proves the zero initializer, single entry, step,
 // immutable count and unit keys. Additionally require a non-trapping
 // straight-line body and an exact affine i32 progression modulo 2^32.
@@ -16,7 +21,8 @@ pub(super) fn prove(
     p: &Program, f: &Function, a: &Analysis, pc: usize,
 ) -> Option<Run> {
     use Operation::{Branch, Jump, Value as V};
-    crate::table_capacity::hint(p, f, pc)?;
+    let hint = crate::table_capacity::hint(p, f, pc)?;
+    if hint < 0x10000 && !(MIN_ROWS..=MAX_ROWS).contains(&hint) { return None; }
     let op = |i: usize| f.blocks[i].operation;
     let V { opcode: 55, a: dst, b: selector @ (162 | 168), c } = op(pc) else { return None };
     let src = c & 65535;

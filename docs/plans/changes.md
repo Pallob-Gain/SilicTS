@@ -13,6 +13,29 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Integrated measurements and corrections (2026-12-21 UTC)
+
+The [17-image comparison](native-integration-results.md#private-insertions-and-json-fields)
+of `db25b0eb6` and `5ce9266bd` completed on COM46. The combined
+performance check failed. The board ran the ownership control, but the
+kit refused its production receipt. Leave reference-count elision off.
+
+- `f6bffeb6c` corrects an outdated spill test. It checks that the proven
+  scalar store precedes a real owner move and that an unproved physical
+  slot still uses the setter. It also classifies the new insertion
+  helper as NG7 guarded in host audit reports. Seven audit tests passed.
+- The eight-key Map regression prompted a 32–256 entry admission range.
+  Its lower bound is a heuristic. The first checked insert and all
+  ordinary fallbacks remain. Test 31, 32, 256 and 257 with signed wrapping.
+- Small JSON strings in short tails now use the bounded scanner before
+  the previous row's weak reference. Larger inputs keep the direct
+  comparison. Check non-ASCII text, escaped input, byte limits and offsets.
+- ESP32 code generation now marks the extended mode check as uncommon.
+  This targets the added literal loads in the linked await function.
+  The same job and cancellation checks apply in either layout.
+- All 174 focused Rust JSON and async checks passed. See the results
+  below for the integration run and focused device recheck.
+
 ## Integrated native operations on dev_pending (2026-12-21 UTC)
 
 - NG7 keeps the checked first insertion and generates a bounded run for

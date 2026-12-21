@@ -395,6 +395,9 @@ SameValueZero equality, including across different integer widths.
   first value. Return one. Zero leaves the first insertion intact, with
   subsequent insertions checked individually.
 
+  Generated code probes only for 32–256 rows to amortize setup. Literal
+  bounds outside that range omit the probe. Dynamic bounds use one
+  unsigned range check after the first success.
   The host proves a single-entry counted loop, no escape, release, catch
   or suspension, and an exact affine progression over i32 words. Copies
   of the receiver can only restore identical owners. No read of the
