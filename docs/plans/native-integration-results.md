@@ -2,6 +2,249 @@
 
 # Native integration on the ES3C28P
 
+## Private insertions and JSON fields
+
+### Session 78
+
+On 2026-12-21 UTC the ES3C28P on COM46 ran 17 verified images from
+`db25b0eb6` (control) and `5ce9266bd` (candidate) at 240 MHz. Each
+production comparison ran control, candidate, candidate, control.
+Medians use rounds 2–26. Both drift checks passed. The board restored
+Display. The combined performance check failed. The isolated ownership
+program produced all four expected results, but the failed comparison
+prevented a production receipt. Reference counting stays on.
+
+| Suite | Candidate / control geometric mean | Round time in ms | Application bytes |
+| --- | ---: | ---: | ---: |
+| Main | 0.99972 | 1,808.18 → 1,924.72 | 735,936 → 737,056 |
+| Extended | 0.94218 | 62.97 → 61.01 | 725,248 → 730,304 |
+| Async | 1.02300 | Unreported | 528,096 → 532,576 |
+
+Main uses adaptive iteration counts, so the 6.4% increase in round time
+includes changes in the amount of work. The inclusive Array.map case
+took 1.262 → 1.342 µs and PCM level took 61.825 → 57.7385 µs. The other
+main medians held. This suite includes three integer loops outside the
+historical comparison.
+
+Across the [59 shared cases](native-gap-analysis.md#22-silicts-against-c-and-c-per-case-measured)
+the candidate took 0.9684 times the control and 0.2256 times the
+historical SilicTS baseline by geometric mean. Against historical
+optimized C it took 4.1289 times as long. Against C++ with integer
+and double counters it took 0.3146 and 0.2449 times as long, respectively.
+It was slower in 48, 13 and 12 cases respectively. The main JSON
+benchmarks use hoisted constants. Use the extended cases for parse costs.
+
+**Six of 17 selected limits passed.** All four NG3 and two fixed-string
+limits passed. Class reads and retained stores took 19.68 and 533.4 cycles
+against limits of 10 and 150. All five JSON and four async limits missed.
+The 256-key Map and Set improvements were 53.4% and 63.2%. The report
+flagged eight-key Map insertion and both 32-byte JSON cases. First-use
+flags also included the 64-key cursor, the longer JSON inputs, nested
+iteration and the first timer wait. The short stream slowed from
+4.7815 to 5.1565 µs per item.
+
+The linked audit counted 562 → 562 guarded or managed sites in main,
+268 → 271 in extended and 93 → 93 in async. These are static locations,
+not execution counts. The linked files still contain unresolved transfers.
+The host report in `f6bffeb6c` attributes the private run to NG7.
+The original session files predate that correction.
+
+### Workload checks
+
+Timers, Widgets and Smart Hub each produced 16 memory samples per image.
+Widgets visited tabs 1, 2 and 0. Smart Hub visited pages 1, 0, 2 and 0.
+Internal, sampled PSRAM and main stack minima matched across each pair.
+The benchmark images above and all three workloads had unchanged static
+internal RAM and unchanged asset sizes.
+
+| Workload | Minimum free internal, PSRAM and stack in bytes | Application bytes | External assets |
+| --- | --- | ---: | ---: |
+| Timers | 286,119 / 8,386,192 / 50,040 | 598,848 → 601,728 | 0 |
+| Widgets | 80,515 / 8,089,740 / 49,688 | 1,006,448 → 1,001,136 | 949,180 |
+| Smart Hub | 48,871 / 7,840,252 / 49,688 | 1,020,400 → 1,022,800 | 1,274,644 |
+
+### Historical application comparisons
+
+The two offline fixtures compare `4908aadab` with `5ce9266bd`. They
+measure the cumulative change across multiple commits.
+
+- Music completed seven commands and drained the muted WAV on both
+  builds. Median application time fell from 59.294 to 44.159 ms.
+  The peer callback took 42.993 → 43.126 ms. The first application
+  took 119.818 → 114.485 ms. A separate run recorded minimum free
+  internal RAM of 48,359 bytes on both, sampled free PSRAM of
+  7,952,192 → 7,962,228 bytes and minimum free stack of 35,480 →
+  33,920 bytes. Application size grew 1,698,912 → 1,781,648 bytes.
+  Assets stayed at 1,810,920 bytes. This does not measure physical
+  touch latency, streaming, audible gaps or underruns.
+- The offline dashboard produced 12 matching checksums per image in
+  both orders. After two warmups, median render time rose from
+  83.0475 to 84.5495 ms and from 83.001 to 84.551 ms, about 1.8%
+  slower. Application size fell 798,448 → 704,768 bytes. Including
+  assets, size fell 823,856 → 730,176 bytes. Static internal RAM
+  stayed at 76,891 bytes. Network transport was outside this check.
+
+Local captures are under `out/waves/ng10-paired-78/verify`,
+`out/ng10-music78` and `out/ng10-ssr78`.
+
+### Focused recheck in session 79
+
+The ES3C28P comparison used the same control revision and `c6e9928c7`
+for extended and async only. The revised compiler skips bulk insertion
+below 32 rows, the short JSON path avoids borrowing the previous row and
+the ESP-IDF code places the extra predecessor test after the ordinary
+await path. Disassembly confirms that the ordinary path passes its mode
+check without fetching the paired mode constants. The three changes ran
+together. The timing changes cannot be attributed to one edit alone.
+
+| Case | Control µs | Candidate µs |
+| --- | ---: | ---: |
+| Map insertion, 8 / 64 / 256 keys | 18 / 3.141 / 1.6465 | 17.6875 / 2.6015 / 0.752 |
+| Set insertion, 8 / 64 / 256 keys | 8.8125 / 2.047 / 1.508 | 7.875 / 1.3985 / 0.563 |
+| Public Map cursor, 8 / 64 / 256 keys | 6.5 / 0.8205 / 0.277 | 6.75 / 0.969 / 0.316 |
+| 32-byte JSON, raw / typed | 17.0395 / 14.633 | 17.133 / 14.7035 |
+| 128-byte JSON, raw / typed | 28.094 / 25.7895 | 28.742 / 26.297 |
+| 1,024-byte JSON, raw / typed | 41.758 / 39.125 | 42.8985 / 39.4535 |
+| Timer, short, sustained and nested waits | 70 / 4.7815 / 1.590 / 26.2815 | 68 / 4.813 / 1.618 / 26.625 |
+
+The extended ratio was 0.91895 and the round took 62.899 → 59.503 ms.
+Async was nearly even at 0.99835. Each image used 76,451 static internal
+bytes and zero external assets. Application bytes in extended rose from
+725,248 to 730,704 and in async from 528,096 to 532,576. Both drift checks
+passed. The remaining steady flag was the 64-key public cursor. First-use
+flags included the small and medium cursors, the first timer await and
+all JSON cases except 32-byte raw input. Two of the 13 absolute limits
+passed. Display was restored. Captures are under `out/waves/ng7-paired-79/verify`.
+
+### Focused recheck in session 80
+
+With the same control and `843506126`, extended time per operation
+was 0.92707 times the control by geometric mean. The round took
+62.991 → 60.142 ms. Map insertion at 64 and 256 keys improved 20.1%
+and 55.0%. Set insertion improved 21.4% and 61.1%. The eight-key Map
+difference was +0.0625 µs. Lookup improved at all three sizes.
+
+The 64-key cursor took 0.813 → 0.891 µs per key. The linked first
+window avoids the generic drop but all three cursors still cost more.
+The two steady flags were raw and typed 1 KiB JSON at 42.094 → 43.109
+and 39.133 → 39.805 µs. First-use flags covered all JSON tests except
+32-byte raw input. Two of ten limits passed. Application bytes rose
+from 725,248 to 730,816. Static internal RAM stayed at 76,451 bytes
+with no external assets. Drift checks passed and Display was restored.
+Captures are under `out/waves/ng7-paired-80/verify`.
+
+### Focused recheck in session 81
+
+The extended test deliberately keeps the last parsed result. However,
+the compiled loop can release the old row as soon as the loop condition
+succeeds. In session 80 the generated `parseDevice` releases slot 21
+at PC 42 before raw parsing at 43, and slot 97 at 147 before typed
+parsing at 149. A previous mutable row cannot be assumed live. Keeping
+its contents for the next request would change ownership and memory
+behavior. Session 81 keeps the releases and reduces the number of
+operations per four-byte scan for all inputs.
+
+Disassembling the linked `json_text::plain_run` on Xtensa shows eight
+fewer instructions in the 16-byte ASCII loop. The full routine shrank
+from 454 to 424 bytes. The extended application used 730,768 bytes,
+48 fewer than session 80 and 5,520 more than the original control.
+Both images used 76,451 bytes of static internal RAM and no assets.
+
+The session compared `db25b0eb6` and `5d2f11549` at 240 MHz in the
+same order as session 78. Both drift checks passed. Time per operation
+fell 7.0% by geometric mean, with a candidate/control ratio of 0.930065.
+The round took 62.990 → 59.415 ms. No steady medians raised a regression
+flag. First use still flagged typed 32-byte and raw 128-byte JSON.
+A flag-free median can still be slower, as for eight-key Map insertion.
+
+| Case | Control µs | Candidate µs |
+| --- | ---: | ---: |
+| Raw JSON, 32 / 128 / 1,024 bytes | 17.039 / 28.1715 / 42.180 | 17.0935 / 28.500 / 40.5625 |
+| Typed JSON, 32 / 128 / 1,024 bytes | 14.656 / 26.000 / 39.0545 | 14.719 / 26.047 / 38.844 |
+| Map insertion, 8 / 64 / 256 keys | 18 / 3.133 / 1.6465 | 18.3125 / 2.633 / 0.797 |
+| Set insertion, 8 / 64 / 256 keys | 8.8125 / 2.039 / 1.504 | 8 / 1.5625 / 0.631 |
+| Map lookup, 8 / 64 / 256 keys | 0.374 / 0.356 / 0.354 | 0.357 / 0.344 / 0.338 |
+| Public Map cursor, 8 / 64 / 256 keys | 6.5 / 0.8205 / 0.277 | 6.25 / 0.891 / 0.289 |
+
+The performance check failed. Map for-of and generator for-of passed,
+but class reads, retained stores, five JSON limits and nested async
+iteration still missed. Display was restored. The last measurements
+cover extended only. Combining them with older main or async results
+would not establish acceptance for a single binary revision.
+Captures are under `out/waves/ng9-paired-81/verify`.
+
+<details>
+<summary>Cycles and historical reference ratios for each shared case</summary>
+
+All cycle columns use inclusive medians. The final three columns divide
+session 78 candidate cycles by each historical reference separately.
+A dash means the focused session did not include that case.
+Each session has its own matching control.
+
+| Suite and case | 78 control | 78 candidate | 79 control | 79 candidate | 80 control | 80 candidate | 81 control | 81 candidate | C | C++ int | C++ double |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `main:empty-loop` | 10.56 | 10.56 | — | — | — | — | — | — | 0.806 | 0.119 | 0.071 |
+| `main:direct-call` | 11.76 | 11.76 | — | — | — | — | — | — | 0.972 | 0.079 | 0.056 |
+| `main:closure-call` | 10.56 | 10.56 | — | — | — | — | — | — | 0.806 | 0.119 | 0.072 |
+| `main:method-call` | 11.76 | 11.76 | — | — | — | — | — | — | 0.972 | 0.079 | 0.056 |
+| `main:class-field-read` | 10.56 | 10.56 | — | — | — | — | — | — | 0.873 | 0.178 | 0.071 |
+| `main:class-field-write` | 17.04 | 17.04 | — | — | — | — | — | — | 1.408 | 0.187 | 0.116 |
+| `main:object-field-read` | 8.64 | 8.64 | — | — | — | — | — | — | 0.714 | 0.148 | 0.058 |
+| `main:array-index-read` | 23.28 | 23.28 | — | — | — | — | — | — | 7.760 | 0.402 | 0.154 |
+| `main:array-index-write` | 18.48 | 18.48 | — | — | — | — | — | — | 8.800 | 0.200 | 0.119 |
+| `main:array-push-pop` | 29.76 | 29.76 | — | — | — | — | — | — | 1.644 | 0.281 | 0.179 |
+| `main:array-for-of` | 34.80 | 34.80 | — | — | — | — | — | — | 11.600 | 0.601 | 0.587 |
+| `main:string-equals` | 39.36 | 39.36 | — | — | — | — | — | — | 2.175 | 0.252 | 0.186 |
+| `main:string-switch-6` | 46.08 | 46.08 | — | — | — | — | — | — | 1.836 | 0.160 | 0.137 |
+| `main:string-concat` | 22.32 | 22.32 | — | — | — | — | — | — | 1.845 | 0.046 | 0.041 |
+| `main:map-get` | 11.76 | 11.76 | — | — | — | — | — | — | 0.730 | 0.053 | 0.038 |
+| `main:buffer-index-read` | 24.48 | 24.48 | — | — | — | — | — | — | 8.160 | 0.269 | 0.135 |
+| `main:buffer-readInt16LE` | 27.36 | 27.36 | — | — | — | — | — | — | 1.812 | 0.201 | 0.120 |
+| `main:class-allocation` | 9.60 | 9.60 | — | — | — | — | — | — | 0.793 | 0.006 | 0.006 |
+| `main:json-parse` | 192.96 | 192.96 | — | — | — | — | — | — | 14.730 | 0.012 | 0.012 |
+| `main:json-typed` | 13.92 | 13.92 | — | — | — | — | — | — | 1.063 | 0.001 | 0.001 |
+| `main:array-map-inclusive` | 302.88 | 322.08 | — | — | — | — | — | — | 34.264 | 1.809 | 1.809 |
+| `main:clock-read` | 288.96 | 288.96 | — | — | — | — | — | — | 1.350 | 0.847 | 0.719 |
+| `extended:map-set-256` | 395.16 | 184.32 | 395.16 | 180.48 | 396.00 | 178.08 | 395.16 | 191.28 | 1.237 | 0.127 | 0.122 |
+| `extended:map-set-64` | 751.92 | 660.00 | 753.84 | 624.36 | 755.64 | 603.84 | 751.92 | 631.92 | 2.444 | 0.405 | 0.390 |
+| `extended:map-set-8` | 4320.00 | 5040.00 | 4320.00 | 4245.00 | 4335.00 | 4350.00 | 4320.00 | 4395.00 | 12.475 | 3.493 | 2.852 |
+| `extended:set-add-256` | 360.48 | 132.72 | 361.92 | 135.12 | 361.92 | 140.64 | 360.96 | 151.44 | 1.144 | 0.094 | 0.088 |
+| `extended:set-add-64` | 491.28 | 337.44 | 491.28 | 335.64 | 491.28 | 386.28 | 489.36 | 375.00 | 1.662 | 0.209 | 0.196 |
+| `extended:set-add-8` | 2100.00 | 2160.00 | 2115.00 | 1890.00 | 2115.00 | 1980.00 | 2115.00 | 1920.00 | 8.060 | 1.430 | 1.273 |
+| `extended:map-get-256` | 84.24 | 84.24 | 85.08 | 79.44 | 84.84 | 79.20 | 84.96 | 81.12 | 4.191 | 0.241 | 0.195 |
+| `extended:map-get-64` | 85.80 | 81.12 | 85.68 | 80.16 | 85.68 | 80.64 | 85.44 | 82.56 | 4.036 | 0.281 | 0.215 |
+| `extended:map-get-8` | 88.56 | 84.24 | 88.56 | 81.12 | 89.04 | 82.32 | 89.76 | 85.68 | 4.089 | 0.272 | 0.206 |
+| `extended:map-has-256` | 46.68 | 49.20 | 46.68 | 48.72 | 46.80 | 48.60 | 46.32 | 49.08 | 3.018 | 0.143 | 0.115 |
+| `extended:map-has-64` | 46.92 | 50.04 | 47.28 | 49.32 | 47.04 | 48.24 | 46.92 | 49.08 | 2.944 | 0.182 | 0.140 |
+| `extended:map-has-8` | 49.56 | 50.52 | 49.92 | 50.76 | 50.04 | 49.80 | 49.80 | 48.60 | 3.007 | 0.171 | 0.131 |
+| `extended:set-has-256` | 50.40 | 53.04 | 50.52 | 48.00 | 50.28 | 48.36 | 50.40 | 49.56 | 3.066 | 0.164 | 0.127 |
+| `extended:set-has-64` | 50.28 | 53.16 | 50.40 | 47.28 | 50.40 | 47.64 | 50.16 | 50.04 | 2.953 | 0.213 | 0.153 |
+| `extended:set-has-8` | 53.40 | 55.68 | 53.64 | 49.92 | 53.28 | 50.64 | 53.40 | 51.12 | 3.182 | 0.207 | 0.149 |
+| `extended:map-for-of-256` | 113.76 | 113.52 | 113.76 | 107.52 | 114.00 | 108.48 | 114.00 | 106.32 | 18.610 | 0.946 | 0.946 |
+| `extended:map-for-of-64` | 162.00 | 159.36 | 162.24 | 152.64 | 162.24 | 156.00 | 162.00 | 154.56 | 25.703 | 1.339 | 1.328 |
+| `extended:map-for-of-8` | 613.56 | 615.24 | 617.16 | 608.52 | 619.44 | 611.76 | 618.96 | 613.68 | 82.032 | 5.350 | 4.883 |
+| `extended:set-for-of-256` | 86.88 | 68.64 | 87.12 | 69.60 | 87.36 | 72.72 | 86.88 | 68.40 | 22.880 | 1.181 | 1.152 |
+| `extended:set-for-of-64` | 131.52 | 115.68 | 130.80 | 113.76 | 130.80 | 117.84 | 131.28 | 113.76 | 37.316 | 1.991 | 1.906 |
+| `extended:set-for-of-8` | 571.68 | 555.96 | 572.88 | 547.92 | 571.68 | 550.32 | 572.88 | 549.60 | 135.600 | 9.619 | 7.886 |
+| `extended:map-keys-next-256` | 66.48 | 66.00 | 66.48 | 75.84 | 66.48 | 71.28 | 66.48 | 69.36 | 5.500 | 1.044 | 0.423 |
+| `extended:map-keys-next-64` | 195.12 | 200.64 | 196.92 | 232.56 | 195.12 | 213.84 | 196.92 | 213.84 | 16.582 | 3.155 | 1.286 |
+| `extended:map-keys-next-8` | 1575.00 | 1410.00 | 1560.00 | 1620.00 | 1560.00 | 1650.00 | 1560.00 | 1500.00 | 110.156 | 21.894 | 8.868 |
+| `extended:class-local-read` | 18.72 | 19.68 | 18.72 | 17.76 | 18.72 | 17.76 | 18.72 | 19.68 | 2.460 | 0.102 | 0.119 |
+| `extended:class-escaping-store` | 535.20 | 533.40 | 535.68 | 539.04 | 535.32 | 530.16 | 536.16 | 536.16 | 0.661 | 0.567 | 0.531 |
+| `extended:json-parse-32B` | 4087.44 | 4263.84 | 4089.48 | 4111.92 | 4089.36 | 4128.72 | 4089.36 | 4102.44 | 1.523 | 0.279 | 0.279 |
+| `extended:json-typed-32B` | 3521.28 | 3641.28 | 3511.92 | 3528.84 | 3519.36 | 3526.92 | 3517.44 | 3532.56 | 1.411 | 0.235 | 0.235 |
+| `extended:json-parse-128B` | 6813.72 | 6879.48 | 6742.56 | 6898.08 | 6823.20 | 7031.28 | 6761.16 | 6840.00 | 1.816 | 0.400 | 0.400 |
+| `extended:json-typed-128B` | 6226.92 | 6391.92 | 6189.48 | 6311.28 | 6213.72 | 6316.92 | 6240.00 | 6251.28 | 1.906 | 0.332 | 0.332 |
+| `extended:json-parse-1024B` | 9939.36 | 10179.48 | 10021.92 | 10295.64 | 10102.56 | 10346.16 | 10123.20 | 9735.00 | 0.802 | 0.263 | 0.263 |
+| `extended:json-typed-1024B` | 9436.92 | 9620.64 | 9390.00 | 9468.84 | 9391.92 | 9553.20 | 9373.08 | 9322.56 | 0.961 | 0.225 | 0.225 |
+| `extended:generator-for-of` | 18.72 | 22.56 | 17.76 | 18.72 | 17.76 | 20.64 | 18.72 | 22.56 | 2.820 | 0.239 | 0.151 |
+| `extended:async-for-await` | 6292.56 | 6240.12 | 6307.56 | 6390.00 | 6300.00 | 6397.56 | 6300.00 | 6367.56 | 72.391 | 2.984 | 2.970 |
+| `async:async-first-us` | 16800.00 | 16440.00 | 16800.00 | 16320.00 | — | — | — | — | 238.261 | 8.782 | 8.662 |
+| `async:async-short-us` | 1147.56 | 1237.56 | 1147.56 | 1155.12 | — | — | — | — | 17.781 | 0.617 | 0.600 |
+| `async:async-steady-us` | 381.36 | 386.88 | 381.60 | 388.32 | — | — | — | — | 5.943 | 0.216 | 0.209 |
+
+</details>
+
 ## First and short awaits
 
 Both sessions used the ES3C28P on COM46 at 240 MHz, with production

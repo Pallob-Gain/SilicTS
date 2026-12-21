@@ -10,6 +10,43 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_pending
 
+### Sessions 78 through 81 (2026-12-21 UTC)
+
+The last measured code is `5d2f11549` on `dev_pending`. Compare with
+`db25b0eb6`. Use [the hardware measurements](native-integration-results.md#private-insertions-and-json-fields)
+and [verification record](changes.md#verification-for-sessions-78-to-81).
+The full integration run and the later focused runs cover different
+revisions. The branch is local. Rebuild the v10 runtime, registration
+and prelude together because the string flag changed their fingerprint.
+
+Keep the standard ESP-IDF heap. Keep D7 disabled for production.
+The isolated safety checks succeeded, but the combined performance
+check did not issue a receipt. Keep the early release of a dead JSON
+result. The benchmark's previous string can be gone by the time the
+next call starts.
+
+1. The extended comparison took 7.0% less time by geometric mean,
+   and showed no steady regression flags. Two of ten absolute limits
+   passed. Prioritize object lifetime and publication. A retained
+   store takes 536.16 cycles against 150. Measure reservation, slot
+   initialization, publication and last release independently before
+   extending escape proofs. A local read takes 19.68 cycles against 10.
+2. Profile JSON construction and first use separately from the byte
+   scanner. The 1 KiB medians improved, but typed 32-byte and raw
+   128-byte first use still raised flags. Keep the scanner boundary
+   tests. Measure changing inputs as well as repeated inputs.
+3. Preserve the private Map and Set gains. Public 64-key traversal
+   still takes 0.891 µs per key against 0.8205. Eight-key Map insertion
+   rose 0.3125 µs in the latest pair. Keep private writes and public
+   iterator semantics distinct.
+4. Profile the true child suspension and nested iterator path. The
+   ordinary async suite was roughly even in session 79. Keep reaction
+   order and cancellation. Recheck all three suites on a single
+   revision before requesting a new ownership receipt. Do not relax
+   the limits.
+
+The following sections are historical checkpoints.
+
 ### Sessions 76b and 77 on dev_pending (2026-12-20 UTC)
 
 Start at `a48c6ccea`. The [paired results](native-integration-results.md#first-and-short-awaits)

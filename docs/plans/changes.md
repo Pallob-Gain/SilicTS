@@ -36,6 +36,53 @@ kit refused its production receipt. Leave reference-count elision off.
 - All 174 focused Rust JSON and async checks passed. See the results
   below for the integration run and focused device recheck.
 
+### Verification for sessions 78 to 81
+
+The single `npm.cmd test` invocation passed strict checking and the
+workspace build, then stopped on the stale spill assertion described
+above. The correction was checked on an isolated copy of `5ce9266bd`
+with just that test changed. The full Rust run passed 1,629 tests
+and ignored four opt-in checks, a loop diagnostic and three desktop
+audio endpoint tests. The corrected test file matches `f6bffeb6c`.
+
+The remaining Node stage ran separately with LLVM required, using
+two workers and the integration build. It reported 2,596 passed,
+zero failed and one skipped. The skipped numeric state and click test
+requires `SILICTS_MACHINE_RUNTIME`. Selecting the matching interpreter
+explicitly passed all six representations in that test, including
+the signed and unsigned 64-bit cases. Host release builds used a
+separate target with LTO off and 16 code generation units. The MCU
+profile stayed unchanged.
+
+The subsequent checks targeted changed paths. There was no second
+full run on the final commit.
+
+- `c6e9928c7` passed 174 Rust checks and 27 LLVM integration tests
+  for collections, suspension, job order and cancellation.
+- `843506126` moved the full owner search off the ordinary cursor path.
+  A first window at index zero no longer calls the position search.
+  Empty and i32 output slots avoid a managed drop. Both paths retain
+  the original alias, pressure and byte checks. The new test exercises
+  an empty destination, a local alias, a second window and both initial
+  and cached storage accounting. All 56 focused Rust and six native
+  checks passed.
+- The ownership cross-check and AddressSanitizer passed again on
+  `843506126`, covering scalar pages, five loans, shadow counts and
+  instrumented reads across 11 starts per executable. Only the isolated
+  session 78 device trial ran on hardware. The later checks do not
+  authorize a production emitter.
+- `5d2f11549` combines the quote and control tests in the JSON
+  scanner. XOR with two permutes controls within the same range
+  and sends the quote to byte 32. The grouped comparison still
+  checks backslashes and non-ASCII bytes. All 81 focused Rust tests
+  passed, including every adjacent byte pair in each position, new
+  borrow chains across all four positions, Unicode lengths, escape
+  fallbacks and byte limits.
+
+See [the measurements and outstanding limits](native-integration-results.md#private-insertions-and-json-fields).
+Local logs are `out/ng78-{full,cargo,js,audittest}.log`,
+`out/ng79-{fixes,click,asan}.log`, `out/ng80-{cursor,asan}.log` and `out/ng81-test.log`.
+
 ## Integrated native operations on dev_pending (2026-12-21 UTC)
 
 - NG7 keeps the checked first insertion and generates a bounded run for

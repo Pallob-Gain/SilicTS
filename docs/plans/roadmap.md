@@ -43,6 +43,33 @@ The 2026-12-16 N1 precision decision applies to real Math functions and powers. 
 
 A source change or passing unit test alone does not close a board performance target. Keep the previously measured baseline separate from the current candidate.
 
+### Measured status after session 81 (2026-12-21 UTC)
+
+Use the [paired measurements](native-integration-results.md#private-insertions-and-json-fields)
+and [test coverage by revision](changes.md#verification-for-sessions-78-to-81).
+The three focused comparisons use the original control. Each covers a
+subset of the first run. They cannot establish a new combined result.
+
+| Stage | Implementation and remaining evidence |
+| --- | --- |
+| NG1 | Keep the accepted integer loop baseline and the guarded fallback for unproven ranges. |
+| NG2 | Keep bounded table growth on the standard IDF heap. The collection checks combine growth and insertion, so they do not isolate growth under memory pressure. |
+| NG3 | Four selected checks passed. The builder now separates push, unshift, splice and join dependencies. Linked sites still need attribution before removing more paths. |
+| NG4 | The first timer await took 70 → 68 µs in session 79. Short and steady waits were within 0.1 µs. Their absolute limits remain open. |
+| NG5 | Both fixed-string checks passed. Measure variable text and formatting separately. |
+| NG6 | Constructor-based reads eliminated 12 of 16 checked sites in the ownership probe. Broader stack storage still needs proof of lifetime, identity and quota behavior. |
+| NG7 | Private dense insertion is enabled for proven runs of 32–256 keys. The final comparison below separates insertion from public cursor performance. |
+| NG8 | Direct suspension moves and reaction forwarding keep job order and cancellation. The async suite was roughly even in session 79. Nested iteration remains over its absolute limit. |
+| NG9 | Raw and typed readers share the new byte scanner. Reuse depends on a live immutable string. Check workloads with changing payloads separately. |
+| NG10 | Shadow counts, independent verification and sanitizer tests passed. The combined device timing check failed. Keep production reference counting enabled and D7 elision disabled. |
+
+In the latest extended comparison, 256-key Map and Set insertion took
+51.6% and 58.0% less time. Public cursor medians at 64 and 256 keys
+rose by 0.0705 and 0.012 µs per key. The 1 KiB raw and typed JSON
+medians improved 3.8% and 0.5%. Two of ten absolute limits passed.
+[Resume here](NEXT.md#start-here-on-dev_pending) for the remaining
+work and production constraints.
+
 ### Measured status after session 77 (2026-12-20 UTC)
 
 [Sessions 76b and 77](native-integration-results.md#first-and-short-awaits)
