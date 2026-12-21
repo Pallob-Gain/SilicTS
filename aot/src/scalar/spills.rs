@@ -256,10 +256,16 @@ mod tests {
         assert!(setup.contains("%counted_4 = add i32 %count_4, 1"));
         assert!(!setup.contains("call "));
         assert!(ir.contains("%await_slow_7 = call i32 @uvm_aot_await"));
-        // A real owner copy and a missing physical proof both retain the setter.
+        // One proven dirty scalar can spill directly even before a real
+        // owner copy. The spill itself must precede that observable move.
         p.functions[0].blocks[4].operation = op(3, 5, 1);
         let changed = linked(&p);
-        assert!(changed.contains("%flushed_status_4_3"));
+        let copy = changed.split_once("pc_4:\n").unwrap().1.split_once("pc_5:\n").unwrap().0;
+        let spill = copy.find("store i64 %spill_4_3_value, ptr %spill_4_3_payload").unwrap();
+        let owner = copy.find("call i32 @uvm_aot_move(ptr %ctx, i32 5, i32 1,").unwrap();
+        assert!(spill < owner);
+        assert!(!copy.contains("%flushed_status_4_3"));
+        // No verified physical tag still requires the checked setter.
         p.functions[0].blocks[4].operation = op(3, 0, 1);
         p.functions[0].verified_tags[3] = None;
         assert!(linked(&p).contains("%flushed_status_4_3"));

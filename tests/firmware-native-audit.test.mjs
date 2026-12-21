@@ -46,6 +46,15 @@ const disassembly = [
 	'42000018:  call0 42001050 <uvm_machine_sin_f32>',
 ].join('\r\n');
 
+test('a guarded private insertion belongs to collection checks in the linked report', () => {
+	const run = input => input.replaceAll('uvm_aot_map_get_word', 'uvm_aot_private_i32_run');
+	const report = firmwareNativeAudit(run(ir), run(symbols), () => run(disassembly));
+	const helper = report.helpers.uvm_aot_private_i32_run;
+	assert.equal(helper.stage, 'NG7');
+	assert.equal(helper.kind, 'guarded');
+	assert.deepEqual(report.bodies.uvm_aot_fn_1.calls.uvm_aot_private_i32_run.linkedOffsets, [3]);
+});
+
 test('empty Xtensa property ranges retry on a temporary copy and still require a complete audit', () => {
 	let copy;
 	function check(retry) {

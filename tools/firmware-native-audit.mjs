@@ -23,7 +23,7 @@ function classify(name) {
 		return ['boundary', 'Platform interaction or native binding'];
 	if (/^(?:try_|is_undefined|tag_test|unbox|register_initialized|condition)/.test(op))
 		return ['guarded', 'NG6', 'Tag, shape or presence test'];
-	if (/window|packed_mix|list_pair_room|cursor_numbers|cursor_words/.test(op))
+	if (/window|packed_mix|list_pair_room|cursor_numbers|cursor_words|^private_i32_run$/.test(op))
 		return ['guarded', 'NG7', 'Storage extent, layout or aliasing check'];
 	if (/^(?:view_|buffer_|dataview_|seq|map_|set_(?:new|add|has|delete|clear|size)|cursor_|iterator_|is_(?:map|set|iterator)|collection_callback|machine_length|number_pop)/.test(op))
 		return ['managed', 'NG7', 'Sequence or collection operation through the runtime'];
