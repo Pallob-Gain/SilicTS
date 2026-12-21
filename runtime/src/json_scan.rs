@@ -14,14 +14,14 @@ fn advance<const SPACE: bool>(b: u8) -> bool {
 }
 
 // Test the high bits of the result as a group, never as individual
-// positions: a borrow can flag a neighbouring byte. Non-ASCII bytes
-// already stop an ASCII run. Quote and backslash differ at bit 6, so
-// one XOR maps each high byte to >= 0xc0. Even subtracting 1 with
-// an incoming borrow leaves that high bit set.
+// positions: a borrow can flag a neighbouring byte. XOR with 2 permutes
+// the control bytes within 0..32 and maps a quote to 32. Subtracting
+// 33 tests both at once. Only backslash needs a separate equality test.
+// The masks differ at bit 6, so one maps each non-ASCII byte to at
+// least 0xc0. Even subtracting 33 with a borrow keeps its high bit set.
 #[inline(always)]
 pub(super) fn string_flags(word: u32) -> u32 {
-    word.wrapping_sub(0x2020_2020)
-        | (word ^ 0x2222_2222).wrapping_sub(0x0101_0101)
+    (word ^ 0x0202_0202).wrapping_sub(0x2121_2121)
         | (word ^ 0x5c5c_5c5c).wrapping_sub(0x0101_0101)
 }
 
@@ -341,6 +341,23 @@ mod tests {
                 let plain = bytes.iter().all(|&b| advance::<false>(b));
                 assert_eq!(string_flags(word) & HI == 0, plain && bytes.is_ascii());
                 assert_eq!(group::<false>(word), plain);
+            }
+        }
+    }
+
+    #[test]
+    fn json_string_flags_handle_borrow_chains_in_both_masks() {
+        // A quote followed by '#' or a backslash followed by ']' carries
+        // the borrow to the next byte. Check all four lanes together.
+        for (first, next) in [(b'"', b'#'), (b'\\', b']')] {
+            for head in [first, 0, b' ', b'a', 0x80, 0xfe] {
+                for last in 0..=u8::MAX {
+                    let bytes = [head, next, next, last];
+                    let word = u32::from_le_bytes(bytes);
+                    let plain = bytes.iter().all(|&b| advance::<false>(b));
+                    assert_eq!(string_flags(word) & HI == 0, plain && bytes.is_ascii());
+                    assert_eq!(group::<false>(word), plain);
+                }
             }
         }
     }
