@@ -782,6 +782,21 @@ test('verified value families are independently removed, preserving implicit ite
 	const all = families.map(([key]) => 'fixed-no-' + key);
 	assert.deepEqual(firmwareFixedValueFeatures(fixed, [], []), all);
 	const divided = {
+		'array-ends': [
+			[6, 'array-push'],
+			[7, 'array-pop'],
+			[8, 'array-shift'],
+			[9, 'array-unshift'],
+		],
+		'array-transforms': [
+			[10, 'array-slice'],
+			[11, 'array-splice'],
+			[12, 'array-search'],
+			[13, 'array-search'],
+			[14, 'array-join'],
+			[15, 'array-reverse'],
+			[16, 'array-concat'],
+		],
 		conversions: [[34, 'typeof'], [35, 'to-number'], [36, 'to-string']],
 		'property-reflection': [[3, 'property-has'], [4, 'property-keys'], [17, 'property-assign'], [48, 'property-has-own']],
 		'string-methods': [
@@ -862,6 +877,10 @@ test('fixed value verification rejects unused symbols but preserves indirect arr
 	}
 	assert.throws(() => verify('has_own', [3]), /Unused fixed value helper/);
 	assert.throws(() => verify('keys', [48]), /Unused fixed value helper/);
+	for (const name of ['join', 'to_string']) {
+		assert.throws(() => verify(name, [10, 11, 12, 13, 15, 16]), /Unused fixed value helper/);
+		assert.doesNotThrow(() => verify(name, [10, 14]));
+	}
 });
 
 test('fixed string methods gate Unicode tables and allocation-heavy helpers independently', () => {

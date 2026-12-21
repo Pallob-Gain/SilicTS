@@ -150,7 +150,11 @@ pub(crate) fn add_into(
             let prefix = text(first, &converted);
             let suffix = text(y.unwrap(), &converted);
             if let Some(Value::String(old)) = slot {
-                if old.try_rebuild(prefix, suffix) {
+                let replaced = match first {
+                    Value::String(value) => old.try_rebuild_appended(value, suffix),
+                    _ => old.try_rebuild(prefix, suffix),
+                };
+                if replaced {
                     return Ok(());
                 }
             }
@@ -230,6 +234,27 @@ mod tests {
         assert_eq!(payload(&slots[0]).fingerprint(), expected.fingerprint());
         assert_eq!(payload(&slots[0]).utf16_len(), expected.utf16_len());
         assert_eq!(payload(&slots[0]), &expected);
+    }
+
+    #[test]
+    fn rebuilt_string_reuses_long_prefix_metadata_and_bounded_builder_space() {
+        let input = "\"abcdefghijklmnop🎵q\"";
+        let json = Str::json_string(input, &mut 0, input.len()).unwrap();
+        let mut slots = [Some(Value::String(json)), string("old".repeat(12).as_str()), string("🙂")];
+        let dst = payload(&slots[1]).as_ptr();
+        join(&mut slots, 1, 0, 2).unwrap();
+        let expected = Str::from("abcdefghijklmnop🎵q🙂");
+        assert_eq!(payload(&slots[1]).as_ptr(), dst);
+        assert_eq!(payload(&slots[1]).utf16_len(), expected.utf16_len());
+        assert_eq!(payload(&slots[1]).fingerprint(), expected.fingerprint());
+        assert_eq!(payload(&slots[0]).as_str(), "abcdefghijklmnop🎵q");
+
+        let mut slots = [Some(Value::String(Str::concat("123", "456"))), string("x")];
+        join(&mut slots, 0, 0, 1).unwrap();
+        let prefix = payload(&slots[0]).as_ptr();
+        for _ in 0..16 { join(&mut slots, 0, 0, 1).unwrap(); }
+        assert_eq!(payload(&slots[0]).as_ptr(), prefix);
+        assert_eq!(payload(&slots[0]).as_str(), "123456xxxxxxxxxxxxxxxxx");
     }
 
     #[test]

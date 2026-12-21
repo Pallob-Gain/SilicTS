@@ -670,8 +670,20 @@ export function firmwareFixedValueFeatures(lowering, operations, languageFeature
 		['typeof', 34], ['to-number', 35], ['to-string', 36],
 	]));
 	if (!uses(37, 43) || lowering.nativeBitwise === true) disabled.push('fixed-no-bitwise');
-	if (!uses(6, 9)) disabled.push('fixed-no-array-ends');
-	if (!uses(10, 16)) disabled.push('fixed-no-array-transforms');
+	disabled.push(...exclusions(operations, 'fixed-no-array-ends', [
+		['array-push', 6],
+		['array-pop', 7],
+		['array-shift', 8],
+		['array-unshift', 9],
+	]));
+	disabled.push(...exclusions(operations, 'fixed-no-array-transforms', [
+		['array-slice', 10],
+		['array-splice', 11],
+		['array-search', 12, 13],
+		['array-join', 14],
+		['array-reverse', 15],
+		['array-concat', 16],
+	]));
 	disabled.push(...exclusions(operations, 'fixed-no-property-reflection', [
 		['property-has', 3], ['property-keys', 4], ['property-assign', 17], ['property-has-own', 48],
 	]));
@@ -688,7 +700,7 @@ export function firmwareFixedValueFeatures(lowering, operations, languageFeature
 
 // Only check definitions with no remaining callers. Object.hasOwn uses has
 // for arrays, Object.assign and JSON.stringify enumerate keys, and array
-// transforms include join, which shares the recursive String conversion.
+// join shares the recursive String conversion with selector 36.
 export function validateFirmwareFixedValueSymbols(manifest, description, symbols) {
 	const ops = description.valueOperations;
 	if (manifest.mode !== 'aot' || manifest.aotAbiVersion !== TYPED_AOT_ABI_VERSION || manifest.legacyLowering !== false ||
@@ -700,7 +712,7 @@ export function validateFirmwareFixedValueSymbols(manifest, description, symbols
 		if (!ops.includes(3)) unused.add('has');
 	}
 	if (![4, 17, 128].some(op => ops.includes(op))) unused.add('keys');
-	if (!ops.includes(36) && !ops.some(op => op >= 10 && op <= 16)) {
+	if (!ops.includes(36) && !ops.includes(14)) {
 		unused.add('join');
 		unused.add('to_string');
 	}

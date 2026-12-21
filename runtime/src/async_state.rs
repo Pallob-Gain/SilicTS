@@ -248,6 +248,15 @@ pub(super) struct Promise {
 const _: () = assert!(std::mem::size_of::<Promise>() <= std::mem::size_of::<Value>() + 16);
 
 impl Promise {
+    fn direct_bytes(&self) -> usize {
+        match &self.state {
+            PromiseState::String { value, .. } => value.byte_len(),
+            PromiseState::Buffer { value, .. } => value.len(),
+            PromiseState::Fulfilled { value, .. } | PromiseState::Rejected { value, .. } => value.string_bytes(),
+            _ => 0,
+        }
+    }
+
     // Pending adoption only becomes ready after its forwarding job. Readiness
     // checks must never clone a settled payload just to inspect its tag.
     pub fn ready(&self) -> bool {
@@ -1127,12 +1136,7 @@ impl Scheduler {
             }
         }
         for p in &self.promises {
-            bytes += match &p.borrow().state {
-                PromiseState::String { value, .. } => value.byte_len(),
-                PromiseState::Buffer { value, .. } => value.len(),
-                PromiseState::Fulfilled { value, .. } | PromiseState::Rejected { value, .. } => value.string_bytes(),
-                _ => 0,
-            };
+            bytes += p.borrow().direct_bytes();
         }
         for task in &self.tasks {
             bytes += task.registers.direct_bytes();
@@ -1244,6 +1248,44 @@ impl Scheduler {
         self.next_order(); // register_wait on a fulfilled Promise
         self.clock.remember_idle(Checkpoint::Idle);
         Some(Self::private_value(kind, bits))
+    }
+
+    #[inline]
+    pub(super) fn has_private_call(&self) -> bool {
+        self.private_call.is_some()
+    }
+
+    // A verified private child and its caller can transfer exact dense
+    // frames in two consecutive jobs. This is only a registration shortcut:
+    // neither job may resume here. The sole Promise has a strong owner, so
+    // the child's prune would remove nothing. Reserve both logical waits
+    // at their normal positions and leave any other queue shape untouched.
+    #[inline]
+    pub(super) fn register_dense_pair(
+        &mut self, completion: &Rc<RefCell<Promise>>, child: bool,
+    ) -> Option<(u64, u64)> {
+        let link = self.private_call.as_ref()?;
+        if !Rc::ptr_eq(&link.owner, completion) || !matches!(self.promises.as_slice(),
+            [only] if Rc::ptr_eq(only, completion)) || self.has_reactions() || self.may_adopt()
+        {
+            return None;
+        }
+        if child {
+            if !matches!(link.phase, PrivatePhase::Calling) || !self.tasks.is_empty() { return None; }
+            debug_assert!(self.promise_slot_guaranteed());
+            let order = self.commit_private_wait(Checkpoint::Unknown);
+            Some((order, order))
+        } else {
+            let first = self.tasks.front()?;
+            if !matches!(link.phase, PrivatePhase::Joining) || self.tasks.len() != 1
+                || first.waiting.is_some() || first.ready_order == 0
+                || !Rc::ptr_eq(&first.completion, completion)
+                || !matches!(first.registers, SavedRegisters::Dense(..))
+            {
+                return None;
+            }
+            Some(self.register_private_parent())
+        }
     }
 
     pub(super) fn register_private_parent(&mut self) -> (u64, u64) {
@@ -1793,6 +1835,35 @@ impl Scheduler {
         job
     }
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+    // Run only the selected forwarding job. A missing handler invokes no
+    // application code and cannot add payload besides the copied settlement.
+    // Removing the reaction can only release roots, so a current bound can
+    // safely follow the clock even for a long chain of forwarding jobs.
+    pub fn forward_without_callback(&self, reaction: &Reaction) -> bool {
+        let source = reaction.waiting.borrow();
+        let (callback, completion) = match &reaction.action {
+            ReactionAction::Then { fulfilled, rejected, completion } => (
+                if matches!(source.state, PromiseState::Rejected { .. }) { rejected } else { fulfilled },
+                completion,
+            ),
+            ReactionAction::Finally { callback, completion } => (callback, completion),
+            _ => return false,
+        };
+        if matches!(callback, Value::Callable(_)) || !source.ready()
+            || matches!(source.state, PromiseState::Fulfilled { value: Value::Promise(_), .. })
+        {
+            return false;
+        }
+        let prior = self.cached_storage_bound();
+        forward_settlement(completion, &source);
+        if let Some(bytes) = prior {
+            self.storage_bound.set(Some((bytes.saturating_add(source.direct_bytes()),
+                self.clock.get(), self.allocations)));
+        }
+        true
+    }
+
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
     pub fn reaction(
         &mut self,
         waiting: Rc<RefCell<Promise>>,
@@ -2044,6 +2115,19 @@ impl Microtasks {
     pub fn take(&mut self, owner: &Scheduler) -> Option<Job> {
         if self.adoptions.remaining == 0 {
             if self.bits != 0 { return Some(self.front()); }
+            // The last job in a reaction chain needs no merge or order
+            // comparison. A cached run is already ordered against newer
+            // settlements, including those appended while draining it.
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+            if owner.tasks.is_empty() && !owner.reactions.is_empty() && !owner.may_adopt() {
+                if self.reactions.remaining != 0 {
+                    return Some(Job::Reaction(self.reactions.pop()));
+                }
+                if owner.reactions.len() == 1 {
+                    let r = &owner.reactions[0];
+                    return (r.ready_order != 0 || r.waiting.borrow().ready()).then_some(Job::Reaction(0));
+                }
+            }
             // Sole owners need no cursor, merge or registry scan. An
             // existing run still needs to be consumed before this path.
             if self.tasks.remaining == 0 && owner.tasks.len() <= 2
@@ -2995,6 +3079,88 @@ mod tests {
         s.reaction(source.clone(), ReactionAction::Then {
             fulfilled: Value::Undefined, rejected: Value::Undefined, completion: done.clone(),
         }).unwrap();
+    }
+
+    #[test]
+    fn dense_pair_charges_both_waits_only_for_the_correct_owner() {
+        let mut s = Scheduler::default();
+        let owner = s.promise().unwrap();
+        assert!(s.register_dense_pair(&owner, true).is_none());
+        assert!(s.start_private(&owner));
+        let other = Scheduler::default().promise().unwrap();
+        let before = (s.clock.get(), s.allocations);
+        assert!(s.register_dense_pair(&other, true).is_none());
+        assert!(s.register_dense_pair(&owner, false).is_none());
+        assert_eq!((s.clock.get(), s.allocations), before);
+        let (registered_order, ready_order) = s.register_dense_pair(&owner, true).unwrap();
+        assert_eq!(registered_order, before.0 + 2);
+        assert_eq!(ready_order, registered_order);
+        s.enqueue_await(Task {
+            function: 1, registers: SavedRegisters::Dense(vec![None; 40].into_boxed_slice(), 0),
+            pc: 1, await_pc: 0, destination: 2, registered_order, ready_order,
+            waiting: None, completion: owner.clone(),
+        }, None);
+        assert!(s.register_dense_pair(&owner, true).is_none());
+        s.join_private();
+        assert!(s.register_dense_pair(&owner, true).is_none());
+        assert_eq!(s.register_dense_pair(&owner, false), Some((registered_order + 1, 0)));
+        assert!(s.register_dense_pair(&owner, false).is_none());
+        assert_eq!((s.clock.get(), s.allocations), (before.0 + 3, before.1 + 1));
+    }
+
+    #[test]
+    fn reaction_forwarding_keeps_one_job_and_its_direct_payload_charge() {
+        let mut s = Scheduler::default();
+        let mut jobs = Microtasks::default();
+        let source = s.promise().unwrap();
+        let done = s.promise().unwrap();
+        s.reaction(source.clone(), ReactionAction::Then {
+            fulfilled: Value::Undefined, rejected: Value::Undefined, completion: done.clone(),
+        }).unwrap();
+        assert!(jobs.take(&s).is_none());
+        settle(&source, Value::String("abc".into()), false);
+        assert_eq!(s.storage_bytes(), 3);
+        let before = s.clock.get();
+        assert_eq!(jobs.take(&s), Some(Job::Reaction(0)));
+        let reaction = s.reactions.pop_front().unwrap();
+        assert!(s.forward_without_callback(&reaction));
+        assert_eq!(s.clock.get(), before + 1);
+        assert!(matches!(settlement(&done), Settlement::Fulfilled(Value::String(_))));
+        assert_eq!(s.cached_storage_bound(), Some(6));
+        assert_eq!(s.storage_bytes(), 6);
+        let reason = s.promise().unwrap();
+        let failed = s.promise().unwrap();
+        let forwarded = s.promise().unwrap();
+        s.reaction(failed.clone(), ReactionAction::Finally {
+            callback: Value::Undefined, completion: forwarded.clone(),
+        }).unwrap();
+        settle(&failed, Value::Promise(reason.clone()), true);
+        assert_eq!(jobs.take(&s), Some(Job::Reaction(0)));
+        let reaction = s.reactions.pop_front().unwrap();
+        assert!(s.forward_without_callback(&reaction));
+        assert!(matches!(settlement(&forwarded), Settlement::Rejected(Value::Promise(p))
+            if Rc::ptr_eq(&p, &reason)));
+        assert!(jobs.take(&s).is_none());
+    }
+
+    #[test]
+    fn reaction_run_preserves_order_across_a_newly_ready_predecessor() {
+        let mut s = Scheduler::default();
+        let mut jobs = Microtasks::default();
+        let pending = s.promise().unwrap();
+        let ready = s.settled_promise(Value::Null, false).unwrap();
+        let done = s.promise().unwrap();
+        for i in 0..40 {
+            s.reaction(if i == 0 { pending.clone() } else { ready.clone() },
+                ReactionAction::Finally { callback: Value::Undefined, completion: done.clone() }).unwrap();
+        }
+        assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Reaction(1)));
+        settle(&pending, Value::Null, false);
+        for _ in 0..38 {
+            assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Reaction(1)));
+        }
+        assert_eq!(take_checked(&mut s, &mut jobs), Some(Job::Reaction(0)));
+        assert!(take_checked(&mut s, &mut jobs).is_none());
     }
 
     #[test]

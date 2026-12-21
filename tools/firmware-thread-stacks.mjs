@@ -226,7 +226,8 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 	// In particular finish_call_scalar can itself call finish_call.
 	for (const [symbol, bytes] of runtimeFrames) {
 		const execution = symbol.includes('execution') && (symbol.includes('Machine') || symbol.includes('frame_arena'));
-		const continuation = symbol.includes('async_state') || (symbol.includes('aot') && symbol.includes('await_general'));
+		const continuation = symbol.includes('async_state') || (symbol.includes('aot') && symbol.includes('await_general'))
+			|| (symbol.includes('uvm_runtime') && symbol.includes('Function') && symbol.includes('release_'));
 		if (!execution && !continuation && !(symbol.includes('values') && symbol.includes('sequence'))) continue;
 		for (const name of symbol.match(/[a-z_]+/g)) frames.set(name, Math.max(frames.get(name) ?? 0, bytes));
 	}
@@ -239,8 +240,11 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 	// A suspended callee unwinds before the owner resumes it. Include
 	// the largest live await chain once, never once per caller depth.
 	const pack = size('try_pack') + size('try_words');
+	const release = size('release_at_suspension') + size('release_suspended');
+	const dense = size('park_dense_pair') + Math.max(release, size('enqueue_await'),
+		size('register_dense_pair') + Math.max(size('register_private_parent'), size('commit_private_wait')));
 	const parked = size('async_value') + Math.max(size('detach_await'), size('pack_child') + pack,
-		size('suspend') + Math.max(size('dense'), pack), size('enqueue_await'));
+		size('suspend') + Math.max(size('dense'), pack), size('enqueue_await'), size('release_suspended'));
 	const advance = size('advance_await') + size('check_resumed_owner');
 	const resume = size('continue_await') + advance;
 	const finishReady = size('finish_ready_await') + resume;
@@ -253,12 +257,12 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 		size('resume_shared_or_masked_discard') + Math.max(transition, finishReady));
 	const immediate = size('resume_ready_await') + Math.max(finishReady, repeat,
 		size('consume_immediate') + size('has_ready_microtask'));
-	// A paired site can also retry the probe inside await_general.
+	// Paired and ordinary sites probe once, before entering await_general.
 	const probe = size('await_repeat_fast') + Math.max(size('refresh_repeat_window'),
 		size('copy_repeat_result'), size('advance_stable_pair_wide'));
-	const awaitCost = size('await_general') + Math.max(probe,
-		size('perform') + Math.max(discard,
-			size('await_with_payload') + size('async_operation') + Math.max(immediate, parked)));
+	const payload = size('await_with_payload') + size('async_operation') + Math.max(immediate, parked, dense);
+	const awaitCost = Math.max(probe, size('await_general') + Math.max(
+		size('decline_before_turn'), size('perform') + Math.max(discard, payload)));
 	const helpers = {
 		await: awaitCost,
 		// A value operation may allocate or throw, but has unwound before

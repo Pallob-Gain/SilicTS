@@ -11,7 +11,7 @@ _Static_assert(sizeof(uvm_str) == 20 && _Alignof(uvm_str) == 4, "uvm_str layout"
 _Static_assert(OFFSET(uvm_str, header) == 0 && OFFSET(uvm_str, bytes) == 20, "uvm_str fields");
 _Static_assert(OFFSET(uvm_sref, word) == 0 && OFFSET(uvm_sref, extra) == sizeof(uintptr_t) &&
 	sizeof(uvm_sref) == sizeof(uintptr_t) + 8, "uvm_sref fields");
-_Static_assert(UVM_IMMORTAL == 0x80000000u && UVM_HASH_PENDING == 1u, "v10 flags");
+_Static_assert(UVM_IMMORTAL == 0x80000000u && UVM_HASH_PENDING == 1u && UVM_JSON_PLAIN == 2u, "v10 flags");
 #ifdef UVM_POINTER_BYTES
 _Static_assert(sizeof(void *) == UVM_POINTER_BYTES, "target pointer width");
 _Static_assert(sizeof(uvm_header) == UVM_HEADER_SIZE, "uvm_header size");
@@ -195,11 +195,14 @@ static __attribute__((noinline)) int32_t join_views(void *ctx, uintptr_t *charge
 		__builtin_memcpy(old->bytes + old->len, b->bytes, b->len);
 		old->len = len;
 		old->units += b->units;
+		old->header.flags &= (uint16_t)~UVM_JSON_PLAIN;
 		return 0;
 	}
 	uint32_t previous = !live ? 0 : old ? old->len : ((target->word >> 1) & 7u);
-	if (live && previous == len) {
-		const uint8_t *bytes = old ? old->bytes : (const uint8_t *)target + 1;
+	// Inline results already fit in the slot. Comparing both fragments
+	// before publishing would add two comparisons on each changing label.
+	if (old && previous == len) {
+		const uint8_t *bytes = old->bytes;
 		if (!__builtin_memcmp(bytes, a->bytes, a->len) &&
 			!__builtin_memcmp(bytes + a->len, b->bytes, b->len)) return 0;
 	}
@@ -245,7 +248,7 @@ static __attribute__((noinline)) int32_t join_views(void *ctx, uintptr_t *charge
 		record->len = len;
 		record->units = units;
 		record->hash = hash;
-		record->header.flags = (uint16_t)((record->header.flags & ~UVM_HASH_PENDING) | pending);
+		record->header.flags = (uint16_t)((record->header.flags & ~(UVM_HASH_PENDING | UVM_JSON_PLAIN)) | pending);
 		if (reuse) {
 			*charge = next;
 			return 0;
@@ -313,9 +316,9 @@ static __attribute__((noinline)) uint32_t binary32_digits(uint8_t *buf, const ui
 	return fraction_digits(buf, n, bits >> 31, scaled & 63u, 1);
 }
 
-static __attribute__((noinline)) uint32_t binary64_digits(uint8_t *buf, const uint8_t *slot) {
+static __attribute__((noinline)) uint32_t binary64_digits(uint8_t *buf, const uint8_t *payload) {
 	uint64_t bits;
-	__builtin_memcpy(&bits, slot + 8, sizeof(bits));
+	__builtin_memcpy(&bits, payload, sizeof(bits));
 	if (!(bits << 1)) { buf[0] = '0'; return 1; }
 	uint32_t e = (uint32_t)(bits >> 52) & 2047u;
 	if (e < 1017u || e > 1075u) return 0;
@@ -330,7 +333,10 @@ static __attribute__((noinline)) uint32_t binary64_digits(uint8_t *buf, const ui
 
 // kind is a verifier-derived compile-time constant. Narrow slots are
 // masked before formatting. Use unsigned negation even for MIN values.
-static inline uint32_t integer_digits(uint8_t *buf, const uint8_t *src, uint32_t kind) {
+static inline uint32_t numeric_digits(uint8_t *buf, const uint8_t *src, uint32_t kind) {
+	if (!kind) return binary64_digits(buf, src + 8);
+	if (kind == 9u) return binary32_digits(buf, src);
+	if (kind == 10u) return binary64_digits(buf, src + 4);
 	if (kind >= 1u && kind <= 6u) {
 		uint32_t raw;
 		__builtin_memcpy(&raw, src + 4, sizeof(raw));
@@ -351,8 +357,7 @@ static inline uint32_t integer_digits(uint8_t *buf, const uint8_t *src, uint32_t
 // The digits live only until this join. No intermediate Value, heap string
 // or register charge is needed. Hash a numeric prefix exactly once.
 static inline int numeric_view(uvm_sview *v, uint8_t *buf, const uint8_t *slot, uint32_t kind, int prefix) {
-	uint32_t len = !kind ? binary64_digits(buf, slot) : kind == 9u ? binary32_digits(buf, slot) :
-		integer_digits(buf, slot, kind);
+	uint32_t len = numeric_digits(buf, slot, kind);
 	if (!len) return 0;
 	*v = (uvm_sview){buf, len, len, prefix ? uvm_fnv1a(FNV_SEED, buf, len) : 0, 0};
 	return 1;
@@ -392,7 +397,7 @@ static inline int32_t store_digits(void *ctx, uintptr_t *charge, uint8_t *dst,
 UVM_INLINE int32_t uvm_str_integer(void *ctx, uintptr_t *charge, uint8_t *dst,
 	const uint8_t *src, uint32_t kind) {
 	uint8_t buf[20];
-	uint32_t len = integer_digits(buf, src, kind);
+	uint32_t len = numeric_digits(buf, src, kind);
 	if (!len) return UVM_ADD_DECLINE;
 	return store_digits(ctx, charge, dst, buf, len);
 }
@@ -400,11 +405,19 @@ UVM_INLINE int32_t uvm_str_integer(void *ctx, uintptr_t *charge, uint8_t *dst,
 // The common case needs only 32-bit arithmetic. Decimal chunks beyond
 // 32 bits use at most two wide divisions, not one per digit.
 static inline void digits(uint8_t *out, uint32_t value, uint32_t width) {
-	do {
-		uint32_t quotient = value / 10;
-		out[--width] = (uint8_t)('0' + (value - quotient * 10));
+	// width is positive and includes any required zero padding. Emit
+	// two digits per quotient, and the final one or two without division.
+	static const uint8_t pairs[] =
+		"0001020304050607080910111213141516171819202122232425262728293031323334353637383940414243444546474849"
+		"5051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+	while (width > 2) {
+		uint32_t quotient = value / 100u;
+		width -= 2;
+		__builtin_memcpy(out + width, pairs + 2 * (value - quotient * 100u), 2);
 		value = quotient;
-	} while (width);
+	}
+	if (width == 2) __builtin_memcpy(out, pairs + 2 * value, 2);
+	else *out = (uint8_t)('0' + value);
 }
 
 UVM_INLINE uint32_t uvm_fmt_u32(uint8_t *out, uint32_t value) {

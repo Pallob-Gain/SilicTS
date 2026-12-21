@@ -1068,10 +1068,18 @@ impl Machine<'_> {
     pub(super) fn await_repeat_fast(&mut self, destination: usize, operand: usize, mode: usize) -> bool {
         let next = self.failure_pc() + 1;
         let same_site = self.resume == next;
-        if !matches!(mode, aot::AWAIT_READY_DISCARD | aot::AWAIT_READY_KEEP_ROOTS | aot::AWAIT_READY_SCALAR_FRAME | aot::AWAIT_READY_REPEAT)
-            || self.turn_jobs == 0
-            || (!same_site && (mode != aot::AWAIT_READY_SCALAR_FRAME || self.resume == 0))
+        if self.turn_jobs == 0 { return false; }
+        if matches!(mode, aot::AWAIT_READY_DISCARD | aot::AWAIT_READY_KEEP_ROOTS
+            | aot::AWAIT_READY_SCALAR_FRAME | aot::AWAIT_READY_REPEAT)
         {
+            if !same_site && (mode != aot::AWAIT_READY_SCALAR_FRAME || self.resume == 0) {
+                return false;
+            }
+        } else if mode >> 16 != aot::AWAIT_READY_PAIR >> 16
+            || !same_site && (self.resume == 0 || self.resume != mode & 0xffff)
+        {
+            // An alternating site has one extra proven predecessor. Reuse
+            // the same admission and commit as an ordinary scalar backedge.
             return false;
         }
         // ready_awaits proves a clean return to this site. Across sites
@@ -1189,6 +1197,20 @@ impl Machine<'_> {
             if entry.is_some() { *entry = None; }
             bits ^= (1u32 << 31) >> offset;
         }
+    }
+
+    // A child with no owner turn must spill. Decline a native probe
+    // before entering perform::<42> only if both preflight checks are
+    // known to be no-ops. The fully spilled await still registers its job.
+    #[inline]
+    pub(super) fn decline_before_turn(&mut self) -> bool {
+        if self.turn_jobs != 0 || !self.native.gc_quiet_after(0) { return false; }
+        #[cfg(feature = "threading")]
+        if self.native.threading.holds_lock() { return false; }
+        self.scalar_await_window = 0;
+        #[cfg(feature = "profiling")]
+        self.native.asynchronous.await_profile.record(AwaitOutcome::NoTurn);
+        true
     }
 
     // Only the poll owner can take this path. Initial application calls must
@@ -1505,6 +1527,50 @@ impl Machine<'_> {
         self.async_operation::<42>(a, b, c)
     }
 
+    // An exact child allocation or a small parent can become the queued
+    // frame without repacking. Only a private scalar can be forwarded here.
+    // Every decline precedes registration and retains the original frame.
+    #[inline(never)]
+    fn park_dense_pair(&mut self, destination: usize, operand: usize) -> bool {
+        if self.invocation.register_strings != 0 || !self.suspended.is_empty()
+            || self.registers.is_child() || !self.registers.exact_frame()
+            || !matches!(self.registers.get(destination), Some(None))
+        {
+            return false;
+        }
+        let Some(completion) = self.completion.as_ref() else { return false };
+        let child = self.turn_jobs == 0;
+        if !child && self.registers.len() > 32 { return false; }
+        let Some(Some(input)) = self.registers.get(operand) else { return false };
+        let forward = if child {
+            Some(match input {
+                Value::Number(n) => Value::Number(*n),
+                Value::Primitive(kind, bits) => Value::Primitive(*kind, *bits),
+                Value::Bool(b) => Value::Bool(*b),
+                Value::Undefined => Value::Undefined,
+                Value::Null => Value::Null,
+                _ => return false,
+            })
+        } else if matches!(input, Value::Undefined) { None } else { return false };
+        let bound = self.native.asynchronous.await_bound(None);
+        let Some((registered_order, ready_order)) =
+            self.native.asynchronous.register_dense_pair(completion, child) else { return false };
+        let completion = completion.clone();
+        let pc = self.failure_pc();
+        self.functions[self.function_id].release_at_suspension(pc, &mut self.registers);
+        if let Some(value) = forward { self.registers[destination] = Some(value); }
+        let frame = self.take_registers().suspend();
+        // No saved direct bytes, no wrapper and no user code. The
+        // normal post-operation quota check still observes external growth.
+        self.native.asynchronous.enqueue_await(async_state::Task {
+            function: self.function_id,
+            registers: async_state::SavedRegisters::Dense(frame.into_boxed_slice(), 0),
+            pc: pc + 1, await_pc: pc, destination, ready_order, registered_order,
+            waiting: None, completion,
+        }, bound);
+        true
+    }
+
     fn async_operation<const OPCODE: u8>(&mut self, a: usize, b: usize, c: usize) -> i32 {
         if OPCODE == 42 {
             match self.resume_ready_await(a, b, c) {
@@ -1522,7 +1588,14 @@ impl Machine<'_> {
         let (b, c) = if OPCODE == 42 && c & aot::AWAIT_READY_WINDOW != 0 {
             (b & 255, 0)
         } else { (b, c) };
-        let result = self.async_value::<OPCODE>(a, b, c).and_then(|value| {
+        let operation = if OPCODE == 42 && self.native.asynchronous.has_private_call()
+            && self.park_dense_pair(a, b)
+        {
+            Ok(None)
+        } else {
+            self.async_value::<OPCODE>(a, b, c)
+        };
+        let result = operation.and_then(|value| {
             // Scalar reads and Date/clock primitives cannot increase the retained heap.
             // Mutable operations validate the combined active/suspended/retained quota.
             if matches!(OPCODE, 36 | 37 | 40..=45 | 56..=59) {
@@ -2349,11 +2422,15 @@ fn repeat_await_alternates_only_with_a_whole_frame_proof() {
             frame.native.asynchronous.gc_requested.set(true);
             if frame.await_repeat_fast(next, 0, AWAIT_READY_SCALAR_FRAME) { return TRAP; }
             frame.native.asynchronous.gc_requested.set(false);
-            if frame.await_repeat_fast(next, 0, AWAIT_READY_KEEP_ROOTS)
+            // At the first site only the other site's resume PC proves
+            // the transition. A mismatch must consume no job or credit.
+            let mode = if pc == 0 { AWAIT_READY_PAIR | 2 } else { AWAIT_READY_SCALAR_FRAME };
+            if frame.await_repeat_fast(next, 0, AWAIT_READY_PAIR | next)
+                || frame.await_repeat_fast(next, 0, AWAIT_READY_KEEP_ROOTS)
                 || frame.await_repeat_fast(next, 0, AWAIT_READY_DISCARD)
                 || frame.await_repeat_fast(next, 0, AWAIT_READY_REPEAT)
                 || frame.scalar_await_window != remaining
-                || !frame.await_repeat_fast(next, 0, AWAIT_READY_SCALAR_FRAME)
+                || !frame.await_repeat_fast(next, 0, mode)
                 || frame.resume != next || frame.failure_pc() != next
                 || frame.turn_jobs + 1 != jobs
                 || frame.native.asynchronous.allocations != allocations + 1
@@ -3445,6 +3522,15 @@ pub(super) fn poll_with_scratch(
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
         if let Some(async_state::Job::Reaction(index)) = job {
             let reaction = native.asynchronous.reactions.remove(index).unwrap();
+            if native.asynchronous.forward_without_callback(&reaction) {
+                drop(reaction);
+                if *live_strings + native.retained_storage_bound(&mut None) > MAX_STRING_STORAGE_BYTES
+                    && *live_strings + native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES
+                {
+                    return Err(fail("live string storage exceeds 4 MiB".into(), 0, 0));
+                }
+                continue;
+            }
             let mut machine = Machine {
                 assets: &package.assets,
                 functions: &package.functions,

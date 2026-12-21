@@ -1818,7 +1818,7 @@ impl Machine<'_> {
     /// allocation or owner release may occur in a borrowed window. On a
     /// refusal the original scalar operation still owns the entire step.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
-    pub(super) fn cursor_window(&mut self, source: usize, dst: usize, count: usize) -> Option<*const u32> {
+    pub(super) fn cursor_window(&mut self, source: usize, dst: usize, count: usize, alias: usize) -> Option<*const u32> {
         #[cfg(not(target_os = "espidf"))]
         if self.compiled.is_none() && self.functions[self.function_id].register_reps.is_some() {
             return None;
@@ -1829,7 +1829,7 @@ impl Machine<'_> {
         let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let bound = self.native.retained_storage_bound(&mut self.retained_storage);
         if active.saturating_add(bound) > MAX_STRING_STORAGE_BYTES { return None; }
-        let (ptr, word) = collections::cursor_window(&self.registers, source, count)?;
+        let (ptr, word) = collections::cursor_window_with_alias(&self.registers, source, count, alias)?;
         // Keep the same first scalar as the unfused register handoff.
         // The optional-read proof excludes managed reads on later trips.
         self.registers[dst] = Some(Value::from(word as i32));
@@ -2400,6 +2400,34 @@ impl Machine<'_> {
                 if Rc::ptr_eq(a, b) => Some(Ok(())),
             _ => Some(self.assign(dst, receiver.clone())),
         }
+    }
+
+    // Each encoded slot must still refer to the receiver. Distinct slot
+    // indices account for distinct Rc owners, including the first result.
+    // Even one owner outside this frame could observe a cancellation.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    pub(super) fn private_i32_run(&mut self, slots: u32, count: usize, stride: u32) -> Option<()> {
+        let cached = self.retained_storage?;
+        if !(2..=256).contains(&count) || !self.native.external_storage_stable()
+            || !self.native.gc_quiet_after(0) { return None; }
+        let is_set = slots >> 30 == 1;
+        let owner = |index: u32| match (is_set, self.registers.get((index & 1023) as usize)?) {
+            (true, Some(Value::Set(t))) | (false, Some(Value::Map(t))) => Some(t),
+            _ => None,
+        };
+        let table = owner(slots)?;
+        let [a, b, c] = [slots & 1023, (slots >> 10) & 1023, (slots >> 20) & 1023];
+        if slots >> 30 > 1 || is_set && stride != 0
+            || Rc::strong_count(table) != 1 + usize::from(b != a) + usize::from(c != a && c != b)
+            || !Rc::ptr_eq(table, owner(b)?) || !Rc::ptr_eq(table, owner(c)?)
+        { return None; }
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
+        let used = active.saturating_add(cached).saturating_add(self.native.external_retained_storage_bytes());
+        let growth = table.borrow_mut().fill_private_i32(
+            &self.native.values, used, count, stride, is_set,
+        )?;
+        self.retained_storage = Some(cached + growth);
+        Some(())
     }
 
     // Both arguments are private, single-use i32 temporaries in the
@@ -4579,6 +4607,40 @@ mod accounting_tests {
     }
 
     #[test]
+    fn private_integer_runs_require_all_owners_capacity_and_a_quiet_budget() {
+        for count in [2, 4, 8, 17, 64, 120, 256] {
+            let mut native = NativeState::default();
+            with_constants(&mut native, &[], &[], |m| {
+                m.build_collection::<160>(0, 0).unwrap();
+                m.build_collection::<167>(3, 0).unwrap();
+                assert_eq!(m.collection_insert_i32::<162>(1, 0, 0, 5, count), OK);
+                assert_eq!(m.collection_insert_i32::<168>(4, 3, 0, 0, count), OK);
+                let map = 1 << 10;
+                let set = 3 | 4 << 10 | 3 << 20 | 1 << 30;
+                m.native.collect_cycles_if_needed();
+                let prior = m.retained_storage;
+                let alias = m.registers[1].clone();
+                assert!(m.private_i32_run(map, count, 2).is_none());
+                drop(alias);
+                assert!(m.private_i32_run(map, 257, 2).is_none());
+                assert!(m.private_i32_run(map, 1, 2).is_none());
+                assert!(m.private_i32_run(set, count, 2).is_none());
+                *m.live_strings = MAX_STRING_STORAGE_BYTES * 3 / 4;
+                assert!(m.private_i32_run(map, count, 2).is_none());
+                *m.live_strings = 0;
+                assert_eq!(m.retained_storage, prior);
+                assert!(m.private_i32_run(map, count, 2).is_some());
+                assert!(m.private_i32_run(map, count, 2).is_none());
+                assert!(m.private_i32_run(set, count, 0).is_some());
+                assert!(m.retained_storage.unwrap() >= m.native.retained_storage_bytes());
+                m.assign(1, Value::from((count - 1) as i32)).unwrap();
+                assert_eq!(m.collection_read::<161>(6, 0, 1), OK);
+                assert_eq!(m.registers[6], Some(Value::from(5 + 2 * (count - 1) as i32)));
+            });
+        }
+    }
+
+    #[test]
     fn fixed_word_insertions_preserve_cached_charges_and_quota_failures() {
         let mut native = NativeState::default();
         with_constants(&mut native, &[], &[], |m| {
@@ -4658,19 +4720,19 @@ mod accounting_tests {
             m.build_collection::<173>(3, 0).unwrap();
             m.native.collect_cycles_if_needed();
             m.assign(4, Value::String("kept".into())).unwrap();
-            assert!(m.cursor_window(3, 4, 2).is_none());
+            assert!(m.cursor_window(3, 4, 2, 3).is_none());
             assert_eq!(m.invocation.register_strings, 4);
             m.assign(4, Value::from(42i32)).unwrap();
-            assert!(m.cursor_window(3, 3, 2).is_none());
-            assert!(m.cursor_window(3, 4, 4).is_none());
+            assert!(m.cursor_window(3, 3, 2, 3).is_none());
+            assert!(m.cursor_window(3, 4, 4, 3).is_none());
             *m.live_strings = MAX_STRING_STORAGE_BYTES;
-            assert!(m.cursor_window(3, 4, 2).is_none());
+            assert!(m.cursor_window(3, 4, 2, 3).is_none());
             *m.live_strings = 0;
             m.native.asynchronous.gc_requested.set(true);
-            assert!(m.cursor_window(3, 4, 2).is_none());
+            assert!(m.cursor_window(3, 4, 2, 3).is_none());
             m.native.asynchronous.gc_requested.set(false);
             assert_eq!(m.registers[4], Some(Value::from(42i32)));
-            let ptr = m.cursor_window(3, 4, 2).unwrap();
+            let ptr = m.cursor_window(3, 4, 2, 3).unwrap();
             // SAFETY: the cursor retains both compact rows until the next step.
             unsafe {
                 assert_eq!(*ptr as i32, -3);

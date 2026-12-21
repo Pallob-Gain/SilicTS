@@ -6,6 +6,7 @@ use std::fmt::Write;
 pub(super) struct Windows {
     // PC of next().value -> (loop exit, induction variable, bound).
     sites: BTreeMap<usize, (usize, usize, usize)>,
+    aliases: BTreeMap<usize, usize>,
 }
 
 impl Windows {
@@ -18,6 +19,19 @@ impl Windows {
         for (&pc, read) in a.optional_reads.iter().filter(|(_, r)| r.tag == 11 && r.staged).take(8) {
             if let Some(site) = prove(p, f, a, pc, read.source) {
                 result.sites.insert(pc, site);
+                // The old slot of a copied iterator is often its only
+                // other owner. This is a search hint, never a proof.
+                if let Operation::Value { c, .. } = f.blocks[pc].operation {
+                    let src = c & 65535;
+                    if let Some(other) = f.blocks[..pc].iter().rev().take(64)
+                        .find_map(|b| match b.operation {
+                            Operation::Value { opcode: 3, a, b, c: 0 } if a == src => Some(b),
+                            _ => None,
+                        })
+                    {
+                        result.aliases.insert(pc, other);
+                    }
+                }
             }
         }
         result
@@ -45,6 +59,7 @@ impl Windows {
     pub(super) fn emit(&self, out: &mut String, pc: usize, slot: usize, c: usize, tag: u32) -> bool {
         let Some(&(.., counter, bound)) = self.sites.get(&pc) else { return false };
         let source = c & 0xffff;
+        let alias = self.aliases.get(&pc).copied().unwrap_or(source);
         debug_assert_eq!(tag, 6 | uvm_runtime::aot::SCALAR_OPTIONAL);
         // A single checked probe handles the first word and advances the
         // closed span. A refusal must leave the original next() untouched.
@@ -61,7 +76,7 @@ cursor_probe_{pc}:
   %cursor_begin_{pc} = and i1 %cursor_first_{pc}, %cursor_more_{pc}
   br i1 %cursor_begin_{pc}, label %cursor_open_{pc}, label %cursor_check_{pc}
 cursor_open_{pc}:
-  %cursor_base_{pc} = call ptr @uvm_aot_cursor_window(ptr %ctx, i32 {slots}, i32 %cursor_limit_{pc})
+  %cursor_base_{pc} = call ptr @uvm_aot_cursor_window(ptr %ctx, i32 {slots}, i32 %cursor_limit_{pc}, i32 {alias})
   store ptr %cursor_base_{pc}, ptr %cursor_pos_{pc}
   %cursor_miss_{pc} = icmp eq ptr %cursor_base_{pc}, null
   br i1 %cursor_miss_{pc}, label %cursor_check_{pc}, label %cursor_direct_{pc}

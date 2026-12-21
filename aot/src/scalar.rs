@@ -18,6 +18,7 @@ mod lookup;
 mod cursor;
 mod cursor_words;
 mod cursor_window;
+mod insert_run;
 mod polls;
 mod resume_slots;
 mod spills;
@@ -1128,6 +1129,24 @@ fn requirements(
                         {
                             require(b, Kind::Number, &mut need);
                             require(c, Kind::Number, &mut need);
+                        }
+                    }
+                    Operation::Value { opcode: 72, b, c, .. }
+                        if function.bindings.machine_numbers =>
+                    {
+                        // A closed record may be the sole consumer of a typed
+                        // parameter. Demand its native representation through
+                        // the argument MOVEs only with independent slot proofs.
+                        let Some(Constant::RecordLayout(fields, _)) = program.constants.get(b) else { continue };
+                        if fields.len() + 1 != c >> 16 || fields.iter().any(|(_, tag)| !(1..=12).contains(tag)) {
+                            continue;
+                        }
+                        for (i, (_, tag)) in fields.iter().enumerate() {
+                            let reg = (c & 0xffff) + i + 1;
+                            let kind = field_kind(usize::from(*tag) << 16);
+                            if verified_kind(function, reg) == Some(kind) {
+                                require(reg, kind, &mut need);
+                            }
                         }
                     }
                     Operation::Value { opcode: 74, a, c, .. }
@@ -4297,6 +4316,12 @@ pub(super) fn emit(
     dense_lookups.entry(out);
     let public_windows = cursor_window::Windows::plan(program, function, analysis, single && !mixed_reads && verified_fixed);
     public_windows.entry(out);
+    let insertion_runs: BTreeMap<_, _> = insertions.keys().take(8).filter_map(|&pc| {
+        insert_run::prove(program, function, analysis, pc).map(|run| (pc, run))
+    }).collect();
+    for pc in insertion_runs.keys() {
+        writeln!(out, "  %filled_{pc} = alloca i1\n  store i1 false, ptr %filled_{pc}").unwrap();
+    }
     let polls = if single {
         polls::Polls::plan(function, analysis, mixed_reads, &byte_loops, &dense_lookups)
     } else {
@@ -4585,6 +4610,11 @@ pub(super) fn emit(
         writeln!(out, "pc_{start}:\n  ; silicts-internal").unwrap();
         dense_lookups.reset(out, start);
         public_windows.reset(out, start);
+        for (site, run) in &insertion_runs {
+            if run.exit == start {
+                writeln!(out, "  store i1 false, ptr %filled_{site}").unwrap();
+            }
+        }
         staged.invalidate(out, start, end);
         if let Some(threshold) = sites[group] {
             conditional_checkpoint(out, id, start, &start.to_string(), threshold, Some(&stack_pairs));
@@ -5034,6 +5064,9 @@ pub(super) fn emit(
                     crate::heap::scalar_store(out, pc, slot, a, b, c, analysis.kinds[a] == Kind::UInt32);
                     continue;
                 }
+                if opcode == 73 && !mixed_reads && constructors.forward(out, pc, a, &next) {
+                    continue;
+                }
                 if let Some(crate::heap::Access::ReloadAfterStore(store)) = field_loops.at(pc) {
                     crate::heap::reload(out, pc, store, a, c);
                 }
@@ -5170,7 +5203,7 @@ class_ready_{pc}:
                         continue;
                     }
                     if let Some(site) = insert {
-                        site.emit(out, pc, staged.insertion_slot(pc, slot), b, c);
+                        site.emit(out, pc, staged.insertion_slot(pc, slot), b, c, insertion_runs.get(&pc));
                     } else {
                         writeln!(out, "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {slot}, i32 {b}, i32 {c})").unwrap();
                     }

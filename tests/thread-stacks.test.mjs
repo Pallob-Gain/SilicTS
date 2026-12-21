@@ -307,7 +307,15 @@ test('outlined await continuations charge the largest live branch and the resume
 	assert.equal(cost(masked), base + 128 + 80 + 128 + 64);
 	assert.equal(cost([...masked, machine('await_with_payload', 240), machine('resume_ready_await', 96)]),
 		base + 240 + 96 + 128 + 64);
-	assert.equal(cost([machine('await_repeat_fast', 320), machine('refresh_repeat_window', 80)]), 48 + 96 + 320 + 80);
+	assert.equal(cost([machine('await_repeat_fast', 320), machine('refresh_repeat_window', 80)]), 48 + 320 + 80);
+	assert.equal(cost([machine('decline_before_turn', 320)]), 48 + 96 + 320);
+	const pair = [machine('await_with_payload', 48), machine('async_operation', 80),
+		machine('async_value', 128), machine('park_dense_pair', 192),
+		['_ZN11uvm_runtime11async_state9Scheduler19register_dense_pair17hdeadbeefE', 96],
+		['_ZN11uvm_runtime11async_state9Scheduler23register_private_parent17hdeadbeefE', 48]];
+	assert.equal(cost(pair), 48 + 96 + 64 + 48 + 80 + 192 + 96 + 48);
+	assert.equal(cost([...pair, ['_ZN11uvm_runtime8Function17release_suspended17hdeadbeefE', 256]]),
+		48 + 96 + 64 + 48 + 80 + 192 + 256);
 });
 
 test('value work uses a single temporary chain even alongside recursive callbacks', () => {

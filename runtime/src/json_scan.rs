@@ -154,9 +154,159 @@ pub(crate) fn small_double(n: u32, places: u32, negative: bool) -> f64 {
     f64::from_bits(bits)
 }
 
+// Parse a short fractional/exponent suffix once for either raw or typed
+// JSON. On a miss the full scanner resumes from the first group boundary.
+pub(crate) fn short_exponent(bytes: &[u8], mut pos: usize) -> Option<(i32, usize)> {
+    let negative = bytes.get(pos) == Some(&b'-');
+    if negative || bytes.get(pos) == Some(&b'+') { pos += 1; }
+    let start = pos;
+    let mut n = 0i32;
+    while let Some(digit @ b'0'..=b'9') = bytes.get(pos) {
+        if pos - start >= 3 { return None; }
+        n = n * 10 + i32::from(*digit - b'0');
+        pos += 1;
+    }
+    (pos != start).then_some((if negative { -n } else { n }, pos))
+}
+
+pub(crate) fn short_suffix(
+    bytes: &[u8], start: usize, mut end: usize, mut magnitude: u32,
+) -> Option<(u32, u32, usize)> {
+    let mut places = 0u32;
+    if bytes.get(end) == Some(&b'.') {
+        end += 1;
+        while let Some(&digit @ b'0'..=b'9') = bytes.get(end) {
+            if end - start >= 10 { return None; }
+            magnitude = magnitude * 10 + u32::from(digit - b'0');
+            end += 1;
+            places += 1;
+        }
+        if places == 0 { return None; }
+    }
+    if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        let (power, tail) = short_exponent(bytes, end + 1)?;
+        let scale = places as i32 - power;
+        if scale < 0 {
+            magnitude = magnitude.checked_mul(*POW10.get((-scale) as usize)?)?;
+            places = 0;
+        } else if scale <= 9 {
+            places = scale as u32;
+        } else {
+            return None;
+        }
+        end = tail;
+    }
+    Some((magnitude, places, end))
+}
+
+// Normalize a nonzero n / 10^places, 1 <= places <= 9. Return the 64
+// leading bits, exponent biased by 127 and whether any trailing bit is set.
+// No software floating-point conversions or division on Xtensa.
+fn decimal_parts(n: u32, places: u32) -> (u64, u32, bool) {
+    // Each scale d has bit length k. Compute floor(2^(63+k)/d) on the
+    // build machine. Every factor fits in 64 bits since d is not dyadic.
+    const FACTORS: [u64; 10] = {
+        let mut table = [0; 10];
+        let mut i = 1;
+        while i < table.len() {
+            let d = POW10[i];
+            table[i] = ((1_u128 << (95 - d.leading_zeros())) / d as u128) as u64;
+            i += 1;
+        }
+        table
+    };
+    debug_assert!(n != 0 && (1..=9).contains(&places));
+    let d = POW10[places as usize];
+    let factor = FACTORS[places as usize];
+    let zeros = n.leading_zeros();
+    let m = u64::from(n << zeros);
+    // X = m*2^(31+k)/d. Two 32x32 products give a lower bound for
+    // floor(X). Truncating the factor and its product loses < 2 units.
+    let lo = m * u64::from(factor as u32);
+    let q = m * (factor >> 32) + (lo >> 32);
+    // The exact difference m*2^(31+k) - (q+1)*d lies in [-d,d).
+    // The first term is divisible by 2^32, and d <= 10^9. Its low word
+    // therefore determines the sign exactly and corrects any lost unit.
+    let diff = 0u32.wrapping_sub((q as u32).wrapping_add(1).wrapping_mul(d)) as i32;
+    let scaled = q + u64::from(diff >= 0);
+    // 2^62 <= X < 2^64. A left shift may discard a fractional bit
+    // below the rounding position. Account for it in the sticky bit.
+    let top = (scaled >> 63) as u32;
+    let normalized = if top == 0 { scaled << 1 } else { scaled };
+    let exponent = 127 + 62 + top - 31 - (32 - d.leading_zeros()) - zeros;
+    let sticky = diff != 0 && diff != -(d as i32);
+    (normalized, exponent, sticky)
+}
+
+#[cfg(any(test, not(target_os = "espidf"), feature = "json-decode"))]
+#[inline]
+pub(crate) fn decimal_single(n: u32, places: u32) -> f32 {
+    if places == 0 { return n as f32; }
+    // Use hardware binary32 division whenever both operands are exact.
+    if n <= 1 << 24 { return n as f32 / POW10[places as usize] as f32; }
+    // A larger numerator must not round before division. Round directly
+    // to nearest even from the normalized quotient and exact remainder.
+    let (bits, exponent, sticky) = decimal_parts(n, places);
+    let whole = (bits >> 40) as u32;
+    let round = bits & (1 << 39) != 0;
+    let extra = bits & ((1 << 39) - 1) != 0;
+    let up = u32::from(round && (extra || sticky || whole & 1 != 0));
+    f32::from_bits(((exponent - 1) << 23) + whole + up)
+}
+
+#[inline]
+pub(crate) fn decimal_double(n: u32, places: u32, negative: bool) -> f64 {
+    if places == 0 || n == 0 { return small_double(n, 0, negative); }
+    #[cfg(any(test, target_arch = "xtensa"))]
+    let bits = {
+        // A midpoint would be dyadic. A dyadic n/d here has at most 32
+        // significant bits and is exactly representable in binary64.
+        let (mantissa, exponent, _) = decimal_parts(n, places);
+        (u64::from(exponent + 1023 - 127 - 1) << 52)
+            + (mantissa >> 11) + ((mantissa >> 10) & 1)
+    };
+    #[cfg(not(any(test, target_arch = "xtensa")))]
+    let bits = (f64::from(n) / f64::from(POW10[places as usize])).to_bits();
+    f64::from_bits(bits | (u64::from(negative) << 63))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decimal_scales_preserve_exact_float_rounding() {
+        let mut seed = 1u32;
+        for places in 0..=9 {
+            let d = f64::from(POW10[places as usize]);
+            let check = |n: u32| {
+                let expected = f64::from(n) / d;
+                assert_eq!(decimal_single(n, places).to_bits(), (expected as f32).to_bits(), "{n}/{d}");
+                assert_eq!(decimal_double(n, places, false).to_bits(), expected.to_bits(), "{n}/{d}");
+                assert_eq!(decimal_double(n, places, true).to_bits(), (-expected).to_bits(), "-{n}/{d}");
+            };
+            check(0);
+            check(u32::MAX);
+            // Halfway cases and neighbors on both sides of even and odd mantissas.
+            for factor in [1, 5, 25, 125] {
+                for offset in [1, 3] {
+                    let tie = factor * ((1 << 24) + offset);
+                    for n in tie - 1..=tie + 1 {
+                        let wire = format!("{n}e-{places}");
+                        assert_eq!(decimal_single(n, places).to_bits(), wire.parse::<f32>().unwrap().to_bits(), "{wire}");
+                    }
+                }
+            }
+            for bit in 0..32 {
+                for offset in -1..=1 { check((1u32 << bit).wrapping_add_signed(offset)); }
+            }
+            for n in 0..32768 {
+                check(n);
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                check(seed);
+            }
+        }
+    }
 
     #[test]
     fn digits_stop_at_every_invalid_byte_and_never_fold_more_than_nine() {

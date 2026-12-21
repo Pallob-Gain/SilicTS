@@ -2605,20 +2605,15 @@ pub unsafe extern "C" fn uvm_aot_await(ctx: *mut Context, a: u32, b: u32, c: u32
 // First and alternating sites are common even when nothing suspends.
 #[inline(never)]
 fn await_general(m: &mut Machine<'_>, a: u32, b: u32, c: u32) -> i32 {
-    // Keep decoding out of the single-site loop. Paired words are
-    // outside the contiguous range accepted by the ordinary probe.
+    // A missed pair must release the complete original mask on admission.
     let mode = if c >> 16 == (AWAIT_READY_PAIR >> 16) as u32 {
-        let probe = if m.resume_pc() == usize::from(c as u16) {
-            AWAIT_READY_SCALAR_FRAME
-        } else {
-            AWAIT_READY_DISCARD
-        };
-        if m.await_repeat_fast(a as usize, b as usize, probe) { return OK; }
-        // On a missed proof preserve the complete original cleanup.
         AWAIT_READY_DISCARD
-    } else {
-        c as usize
-    };
+    } else { c as usize };
+    if matches!(mode, AWAIT_READY_DISCARD | AWAIT_READY_KEEP_ROOTS | AWAIT_READY_SCALAR_FRAME)
+        && m.decline_before_turn()
+    {
+        return SCALAR_DECLINED;
+    }
     m.perform::<42>(a as usize, b as usize, mode)
 }
 
@@ -2770,6 +2765,17 @@ pub unsafe extern "C" fn uvm_aot_set_add_i32(
     machine(ctx).collection_insert_i32::<168>(dst as usize, source as usize, key, 0, hint as usize)
 }
 
+/// # Safety
+/// Only call following a successful insertion of key zero in a verified
+/// closed counted loop. The private table cannot be observed before exit.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_private_i32_run(
+    ctx: *mut Context, slots: u32, count: u32, stride: u32,
+) -> i32 {
+    i32::from(machine(ctx).private_i32_run(slots, count as usize, stride).is_some())
+}
+
 macro_rules! collection_read {
     ($name:ident, $selector:literal) => {
         /// Operands are register offsets in the current verified frame.
@@ -2861,9 +2867,9 @@ pub unsafe extern "C" fn uvm_aot_dense_window(
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_cursor_window(
-    ctx: *mut Context, slots: u32, count: u32,
+    ctx: *mut Context, slots: u32, count: u32, alias: u32,
 ) -> *const u32 {
-    machine(ctx).cursor_window((slots & 0xffff) as usize, (slots >> 16) as usize, count as usize)
+    machine(ctx).cursor_window((slots & 0xffff) as usize, (slots >> 16) as usize, count as usize, alias as usize)
         .unwrap_or(std::ptr::null())
 }
 

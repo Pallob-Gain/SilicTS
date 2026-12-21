@@ -191,7 +191,9 @@ that same receiver or scalar setup in storage-free slots. Setup includes
 constants, copies and total binary arithmetic (opcode 60 selectors 1–3
 and integer selectors 7–9). Negation and integer complement (6 and 15)
 also qualify when the unused upper operand is zero. Both proofs require
-the destination and every operand to have the same exact physical kind. A conversion,
+matching physical operand and arithmetic result kinds. Comparisons
+(12–14) require matched operands and a boolean result. Kind zero denotes
+binary64 only under the machine-number contract. A conversion,
 division, unknown operand or reference invalidates the entire loan.
 The original copy becomes a charged no-op and each read uses the live
 owner directly. The audit checks every read at its own PC. Reconstruct each basic block from its incoming jump
@@ -238,7 +240,12 @@ A string has the common header, then three 32-bit words at 8, 12 and 16 for
 byte length, UTF-16 units and FNV-1a 32 of the UTF-8 bytes. Bytes begin at 20.
 Flag bit 0 means the hash is pending. That word is opaque until the runtime
 computes the complete hash. Long JSON strings may enter this state without
-hashing any bytes during decoding. Bit 1 is reserved. Bits 2 through 15
+hashing any bytes during decoding. Bit 1 identifies a validated unescaped
+JSON string body. Only the JSON decoder may set it on a newly owned
+string. Rust and C clear it on every in-place payload change. A subsequent
+decoder may share that string after checking both quotes, the byte budget
+and exact payload equality. Flash and inline strings never carry this flag.
+The flag participates in the layout fingerprint. Bits 2 through 15
 store the **entire allocation** in units of eight bytes so that shortening
 the text never changes the layout used to free it. The runtime uses the
 system heap. Flash records require four-byte alignment, heap records eight.
@@ -280,9 +287,11 @@ Rust reference to the inner word. Check the tag before reading a kind unless
 the verifier proved definite assignment and representation. The target compiler checks that an empty slot has a readable first byte
 outside tags 1–9. A primitive's representation code is 5 plus its kind.
 
-For OP17 with an exact integer source and a permanent string destination,
-`uvm_str_integer` reads the lane at its verified width, formats the full
-signed or unsigned value and uses the ordinary string publication quota.
+For OP17 with an exact numeric source and a permanent string destination,
+`uvm_str_integer` reads the lane at its verified width and uses the ordinary
+string publication quota. Kind 0 reads a Number at byte 8. Primitive kinds
+1 through 10 read from byte 4. Signed and unsigned integers use the full
+width. Floats use the same exact short decimal cases as concatenation.
 A decline preserves the original operation and its failure position.
 
 | Record | Fields and byte offsets |
@@ -373,6 +382,25 @@ SameValueZero equality, including across different integer widths.
   live owners, current external charges and logical capacity growth.
   Check pressure before mutation. A refusal leaves the row and accounting
   untouched for the ordinary checked operation.
+* `uvm_aot_private_i32_run(ctx, slots, count, stride)` may follow the
+  successful checked insertion of key zero. Bits 0–9, 10–19 and 20–29
+  identify the source, result and original table. Bit 30 selects Set.
+  The runtime verifies all three identities and requires that distinct
+  slots account for every owner. A Set requires stride zero. The table
+  must contain just its first dense i32 row, have the full physical
+  reservation for 2–256 rows and remain below pressure after charging
+  the original logical capacity steps. External producers and a pending
+  collection prevent admission. On success, populate the private rows
+  with consecutive keys and wrapping i32 values starting at the checked
+  first value. Return one. Zero leaves the first insertion intact, with
+  subsequent insertions checked individually.
+
+  The host proves a single-entry counted loop, no escape, release, catch
+  or suspension, and an exact affine progression over i32 words. Copies
+  of the receiver can only restore identical owners. No read of the
+  table is possible until exit. Only terminal control checks can abort
+  the private interval. Keep the original instructions, PCs, polls and
+  charges. Discard the admission flag on every loop exit.
 * The last argument of `uvm_aot_map_set` and `uvm_aot_set_add` is a
   physical reserve hint for a zero-based, unit-step insertion loop. Zero
   disables it. A literal supplies up to 65,535 rows. Bit 16 marks an
@@ -407,8 +435,12 @@ SameValueZero equality, including across different integer widths.
   counts for live rows and zero for ordinary exhaustion. At zero the
   original cursor operation runs without probing the same window again.
 
-* `uvm_aot_cursor_window(ctx, slots, count)` takes the cursor slot in
-  bits 15–0 and the destination slot in bits 31–16. On the first
+* `uvm_aot_cursor_window(ctx, slots, count, alias)` takes the cursor slot in
+  bits 15–0 and the destination slot in bits 31–16. The last argument
+  suggests a second slot. It can replace an owner scan only if there
+  are exactly two strong references and the slots are distinct and hold
+  the same cursor. Rebuild the native registration and runtime together.
+  On the first
   projection of a closed zero-based signed loop with at least two
   trips, pass the entire trip count **including the first read**.
   There must be exactly one unconditional projection per trip.

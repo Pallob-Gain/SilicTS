@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use uvm_runtime::aot::{FixedLayout, TRAP};
 
+mod forwards;
 mod runs;
 
 struct Store {
@@ -27,6 +28,7 @@ pub(super) struct Constructors {
     // SEQ_SET PC -> target array register.
     emplaced: BTreeMap<usize, usize>,
     runs: BTreeMap<usize, runs::Run>,
+    forwarded: BTreeMap<usize, forwards::Read>,
 }
 
 impl Constructors {
@@ -164,6 +166,7 @@ impl Constructors {
                 last[r] = Some(pc);
             }
         }
+        result.plan_forwards(program, f, analysis, &join);
         result
     }
 

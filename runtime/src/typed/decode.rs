@@ -1277,80 +1277,32 @@ impl<'a> Cursor<'a> {
         Some((n, end, negative))
     }
 
-    // pos points to e/E. Leave malformed or very long exponents for the
-    // grammar scanner so it can report its exact error offset.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
     fn small_exponent(&mut self) -> Option<i32> {
-        self.pos += 1;
-        let negative = self.eat(b'-');
-        if !negative { self.eat(b'+'); }
-        let start = self.pos;
-        let mut n = 0i32;
-        while let Some(digit @ b'0'..=b'9') = self.peek() {
-            if self.pos - start >= 3 { return None; }
-            n = n * 10 + i32::from(digit - b'0');
-            self.pos += 1;
-        }
-        (self.pos != start).then_some(if negative { -n } else { n })
+        let (power, end) = crate::text::json_scan::short_exponent(self.text.as_bytes(), self.pos + 1)?;
+        self.pos = end;
+        Some(power)
     }
 
-    // Keep the cursor unchanged until the entire shortcut succeeds. Apply
-    // powers of ten in integer space before the only rounding operation.
     #[inline]
     fn short_decimal(&self) -> Option<(u32, u32, usize, bool)> {
         let bytes = self.text.as_bytes();
-        let (mut magnitude, mut end, negative) = self.first_group()?;
-        let mut places = 0;
-        if bytes.get(end) == Some(&b'.') {
-            end += 1;
-            let start = self.pos + usize::from(negative);
-            while let Some(&digit @ b'0'..=b'9') = bytes.get(end) {
-                if end - start >= 10 {
-                    return None;
-                }
-                magnitude = magnitude * 10 + u32::from(digit - b'0');
-                end += 1;
-                places += 1;
-            }
-            if places == 0 {
-                return None;
-            }
-        }
+        let (n, end, negative) = self.first_group()?;
         match bytes.get(end) {
-            Some(b'e' | b'E') => {
-                let mut scan = Self { text: self.text, pos: end };
-                let scale = places as i32 - scan.small_exponent()?;
-                if scale < 0 {
-                    magnitude = magnitude.checked_mul(*crate::text::json_scan::POW10.get((-scale) as usize)?)?;
-                    places = 0;
-                } else if scale <= 9 {
-                    places = scale as u32;
-                } else {
-                    return None;
-                }
-                end = scan.pos;
+            Some(b'.' | b'e' | b'E') => {
+                let start = self.pos + usize::from(negative);
+                let (n, places, end) = crate::text::json_scan::short_suffix(bytes, start, end, n)?;
+                Some((n, places, end, negative))
             }
-            Some(b'0'..=b'9') => return None,
-            _ => {}
+            Some(b'0'..=b'9') => None,
+            _ => Some((n, 0, end, negative)),
         }
-        Some((magnitude, places, end, negative))
     }
 
     fn short_number(&mut self) -> Option<f64> {
-        let (mut n, places, end, negative) = self.short_decimal()?;
+        let (n, places, end, negative) = self.short_decimal()?;
         self.pos = end;
-        if places != 0 {
-            // n / 10^p is dyadic exactly when 5^p divides n. For these
-            // inputs an exponent adjustment replaces software double division.
-            let odd = [1, 5, 25, 125, 625, 3125, 15625, 78125, 390625, 1953125][places as usize];
-            let q = n / odd;
-            if q * odd != n {
-                // Both operands are exact. Divide once for correct rounding.
-                let value = f64::from(n) / f64::from(odd << places);
-                return Some(if negative { -value } else { value });
-            }
-            n = q;
-        }
-        Some(crate::text::json_scan::small_double(n, places, negative))
+        Some(crate::text::json_scan::decimal_double(n, places, negative))
     }
 
     // An integer token has at most two complete groups plus two digits.
@@ -1362,15 +1314,7 @@ impl<'a> Cursor<'a> {
         }
         if kind == 9 {
             let (n, places, end, negative) = self.short_decimal()?;
-            // Dividing a rounded significand can double-round the result.
-            // All admitted divisors fit exactly in binary32.
-            if places != 0 && n > 1 << 24 {
-                return None;
-            }
-            let mut value = n as f32;
-            if places != 0 {
-                value /= crate::text::json_scan::POW10[places as usize] as f32;
-            }
+            let value = crate::text::json_scan::decimal_single(n, places);
             self.pos = end;
             let bits = (if negative { -value } else { value }).to_bits();
             return Some(Primitive { kind, bits: u64::from(bits) });
@@ -3615,13 +3559,9 @@ mod tests {
                     assert_eq!(c.short_number().unwrap().to_bits(), text.parse::<f64>().unwrap().to_bits());
                     assert_eq!(c.pos, text.len());
                     c.pos = 0;
-                    if let Some(v) = c.primitive_number(9) {
-                        assert_eq!(v.bits, u64::from(text.parse::<f32>().unwrap().to_bits()), "{text}");
-                        assert_eq!(c.pos, text.len());
-                    } else {
-                        assert!(places != 0 && n > 1 << 24);
-                        assert_eq!(c.pos, 0);
-                    }
+                    let v = c.primitive_number(9).unwrap();
+                    assert_eq!(v.bits, u64::from(text.parse::<f32>().unwrap().to_bits()), "{text}");
+                    assert_eq!(c.pos, text.len());
                 }
             }
         }
@@ -3630,7 +3570,7 @@ mod tests {
     #[test]
     fn short_exponents_round_once_and_preserve_the_delimiter() {
         for input in ["1.2e3", "1.2E-4", "-0e+9", "-0.0e-08", "1e-009", "4e9", "429496729e1",
-            "1.2345678e+02", "-16777217e+0", "1.25e1", "0.00000001E+7"] {
+            "1.2345678e+02", "-16777217e+0", "16777217e-1", "1.25e1", "0.00000001E+7"] {
             let text = format!("{input},0");
             let mut c = Cursor { text: &text, pos: 0 };
             assert_eq!(c.short_number().unwrap().to_bits(), input.parse::<f64>().unwrap().to_bits());
@@ -3639,9 +3579,6 @@ mod tests {
             assert_eq!(c.primitive_number(9).unwrap().bits, u64::from(input.parse::<f32>().unwrap().to_bits()));
             assert_eq!(c.peek(), Some(b','));
         }
-        let mut c = Cursor { text: "16777217e-1", pos: 0 };
-        assert!(c.primitive_number(9).is_none()); // an inexact f32 numerator must fall back
-        assert_eq!(c.pos, 0);
     }
 
     #[test]

@@ -235,6 +235,13 @@ pub(super) struct Registry {
     regexp_plans: Vec<Weak<RefCell<super::regexp_strings::ReplacePlan>>>,
 }
 
+// The list and ordinary array arms share logic. Give LLVM a constant
+// choice whenever only one of the operations exists in fixed firmware.
+const ARRAY_PUSH: bool = !cfg!(all(target_os = "espidf", feature = "fixed-no-array-push"));
+const ARRAY_POP: bool = !cfg!(all(target_os = "espidf", feature = "fixed-no-array-pop"));
+const ARRAY_SHIFT: bool = !cfg!(all(target_os = "espidf", feature = "fixed-no-array-shift"));
+const ARRAY_UNSHIFT: bool = !cfg!(all(target_os = "espidf", feature = "fixed-no-array-unshift"));
+
 pub fn valid_value_operation(op: usize, count: usize) -> bool {
     // A checked package must not admit selectors whose implementation was omitted.
     // The same guard protects live fixed-AOT dispatch after trusted build validation.
@@ -243,8 +250,16 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         || cfg!(all(target_os = "espidf", feature = "fixed-no-property-set")) && op == 2
         || cfg!(all(target_os = "espidf", feature = "fixed-no-accessor-probes")) && (18..=19).contains(&op)
         || cfg!(all(target_os = "espidf", feature = "fixed-no-bitwise")) && (37..=43).contains(&op)
-        || cfg!(all(target_os = "espidf", feature = "fixed-no-array-ends")) && (6..=9).contains(&op)
-        || cfg!(all(target_os = "espidf", feature = "fixed-no-array-transforms")) && (10..=16).contains(&op)
+        || !ARRAY_PUSH && op == 6
+        || !ARRAY_POP && op == 7
+        || !ARRAY_SHIFT && op == 8
+        || !ARRAY_UNSHIFT && op == 9
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-array-slice")) && op == 10
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-array-splice")) && op == 11
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-array-search")) && matches!(op, 12 | 13)
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-array-join")) && op == 14
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-array-reverse")) && op == 15
+        || cfg!(all(target_os = "espidf", feature = "fixed-no-array-concat")) && op == 16
         || cfg!(all(target_os = "espidf", feature = "fixed-no-pow")) && op == 44
         || cfg!(all(target_os = "espidf", feature = "fixed-no-string-methods")) && (64..=79).contains(&op)
         || cfg!(all(target_os = "espidf", feature = "fixed-no-math")) && (96..=115).contains(&op)
@@ -859,6 +874,11 @@ impl Registry {
     // borrowed mutably. A refusal precedes any accounting or table writes.
     #[inline]
     pub(super) fn charge_reserved_row(&self, used: usize, growth: usize) -> bool {
+        self.charge_reserved_rows(used, growth, 1)
+    }
+
+    #[inline]
+    pub(super) fn charge_reserved_rows(&self, used: usize, growth: usize, steps: u16) -> bool {
         if used.saturating_add(growth) >= MAX_STRING_STORAGE_BYTES * 3 / 4
             || self.exact_growth() || self.json_storage_bound.get().is_some()
         {
@@ -866,7 +886,7 @@ impl Registry {
         }
         if growth != 0 {
             self.storage_bound.set(self.storage_bound.get().map(|n| n.saturating_add(growth)));
-            self.bound_growths.set(self.bound_growths.get().saturating_add(1));
+            self.bound_growths.set(self.bound_growths.get().saturating_add(steps));
         }
         true
     }
@@ -1176,13 +1196,14 @@ impl Registry {
     pub(super) fn json_field_text(
         &self, index: usize, input: &str, pos: &mut usize, limit: usize,
     ) -> Option<crate::Str> {
-        crate::Str::json_string_with(input, pos, limit, |body| {
-            let previous = self.tracked_objects().last()?.upgrade()?;
-            let row = previous.try_borrow().ok()?;
+        let previous = self.tracked_objects().last().and_then(|object| object.upgrade());
+        let row = previous.as_ref().and_then(|object| object.try_borrow().ok());
+        let candidate = row.as_ref().and_then(|row| {
             let Properties::Shaped { slots, .. } = &row.properties else { return None };
             let Value::String(text) = slots.get(index)? else { return None };
-            (text.as_str() == body).then(|| text.clone())
-        })
+            Some(text)
+        });
+        crate::Str::json_string_with(input, pos, limit, candidate)
     }
 
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
@@ -1832,17 +1853,26 @@ impl Registry {
             }
             5 => self.new_array(args.iter().map(|v| Some((*v).clone())).collect(), other)?,
             #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-push", feature = "fixed-no-array-pop")))]
             6 | 7 if matches!(args[0], Value::PrimitiveList(_)) => {
                 let Value::PrimitiveList(list) = args[0] else { unreachable!() };
-                if op == 7 { list.pop() } else { list.push(&args[1..], self, other)? }
+                if ARRAY_POP && (!ARRAY_PUSH || op == 7) {
+                    list.pop()
+                } else {
+                    list.push(&args[1..], self, other)?
+                }
             }
             #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-ends")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-push", feature = "fixed-no-array-pop")))]
             6 | 7 if matches!(args[0], Value::List(_)) => {
                 let Value::List(list) = args[0] else { unreachable!() };
-                if op == 7 { list.pop() } else { list.push(&args[1..], self, other)? }
+                if ARRAY_POP && (!ARRAY_PUSH || op == 7) {
+                    list.pop()
+                } else {
+                    list.push(&args[1..], self, other)?
+                }
             }
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-ends")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-push", feature = "fixed-no-array-unshift")))]
             6 | 9 => {
                 let a = array(args[0])?;
                 let count = a.borrow().items.len() + args.len() - 1;
@@ -1855,27 +1885,27 @@ impl Registry {
                     other,
                 )?;
                 let items = args[1..].iter().map(|v| Some((*v).clone()));
-                if op == 6 {
+                if ARRAY_PUSH && (!ARRAY_UNSHIFT || op == 6) {
                     a.borrow_mut().items.extend(items);
                 } else {
                     a.borrow_mut().items.splice(0..0, items);
                 }
                 Value::Number(count as f64)
             }
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-ends")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-pop", feature = "fixed-no-array-shift")))]
             7 | 8 => {
                 let a = array(args[0])?;
                 let mut a = a.borrow_mut();
                 if a.items.is_empty() {
                     Value::Undefined
-                } else if op == 7 {
+                } else if ARRAY_POP && (!ARRAY_SHIFT || op == 7) {
                     a.items.pop().flatten().unwrap_or(Value::Undefined)
                 } else {
                     a.items.remove(0).unwrap_or(Value::Undefined)
                 }
             }
             #[cfg(feature = "threading")]
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-transforms")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-slice")))]
             10 if matches!(args[0], Value::Frozen(frozen) if frozen.is_array()) => {
                 let Value::Frozen(frozen) = args[0] else { unreachable!() };
                 let len = frozen.len().unwrap_or(0);
@@ -1883,14 +1913,14 @@ impl Registry {
                 let end = relative(args[2], len, len)?.max(start);
                 self.copied_array(&frozen.items(start..end), other)?
             }
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-transforms")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-slice")))]
             10 => {
                 let a = array(args[0])?.borrow();
                 let start = relative(args[1], a.items.len(), 0)?;
                 let end = relative(args[2], a.items.len(), a.items.len())?.max(start);
                 self.copied_array(&a.items[start..end], other)?
             }
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-transforms")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-splice")))]
             11 => {
                 let a = array(args[0])?;
                 let len = a.borrow().items.len();
@@ -1913,7 +1943,7 @@ impl Registry {
                 result
             }
             #[cfg(feature = "threading")]
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-transforms")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-search")))]
             12 | 13 if matches!(args[0], Value::Frozen(frozen) if frozen.is_array()) => {
                 let Value::Frozen(frozen) = args[0] else { unreachable!() };
                 let start = relative(args[2], frozen.len().unwrap_or(0), 0)?;
@@ -1924,7 +1954,7 @@ impl Registry {
                     Value::Bool(found.is_some())
                 }
             }
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-transforms")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-search")))]
             12 | 13 => {
                 let a = array(args[0])?.borrow();
                 let start = relative(args[2], a.items.len(), 0)?;
@@ -1936,13 +1966,13 @@ impl Registry {
                 }
             }
             #[cfg(feature = "threading")]
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-transforms")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-join")))]
             14 if matches!(args[0], Value::Frozen(frozen) if frozen.is_array()) => {
                 let Value::Frozen(frozen) = args[0] else { unreachable!() };
                 let separator = if matches!(args[1], Value::Undefined) { "," } else { string(args[1])? };
                 Value::String(frozen.join(separator, 0)?.into())
             }
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-transforms")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-join")))]
             14 => Value::String(join(
                 array(args[0])?,
                 if matches!(args[1], Value::Undefined) {
@@ -1952,12 +1982,12 @@ impl Registry {
                 },
                 0,
             )?.into()),
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-transforms")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-reverse")))]
             15 => {
                 array(args[0])?.borrow_mut().items.reverse();
                 args[0].clone()
             }
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-transforms")))]
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-array-concat")))]
             16 => {
                 array(args[0])?;
                 let mut count = 0;
@@ -2654,7 +2684,7 @@ fn keys(value: &Value) -> Result<Vec<String>> {
     });
     Ok(keys)
 }
-#[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-array-transforms"), not(feature = "fixed-no-to-string")))]
+#[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-array-join"), not(feature = "fixed-no-to-string")))]
 fn join(array: &Rc<RefCell<Array>>, sep: &str, depth: usize) -> Result<String> {
     if depth > 32 {
         return Err("array string conversion exceeds 32 levels or contains a cycle".into());
@@ -2677,7 +2707,7 @@ fn join(array: &Rc<RefCell<Array>>, sep: &str, depth: usize) -> Result<String> {
     }
     Ok(text)
 }
-#[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-array-transforms"), not(feature = "fixed-no-to-string")))]
+#[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-array-join"), not(feature = "fixed-no-to-string")))]
 fn to_string(value: &Value, depth: usize) -> Result<String> {
     match value {
         #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
@@ -3648,6 +3678,11 @@ impl<'a> JsonParser<'a> {
                     }
                 } else if !matches!(self.bytes.get(end), Some(b'.' | b'e' | b'E')) {
                     return Ok(Value::Number(small_double(first, 0, negative)));
+                } else if let Some((n, places, tail)) =
+                    crate::text::json_scan::short_suffix(self.bytes, begin, end, first)
+                {
+                    self.pos = tail;
+                    return Ok(Value::Number(crate::text::json_scan::decimal_double(n, places, negative)));
                 }
                 if self.bytes.get(self.pos) == Some(&b'.') {
                     self.pos += 1;

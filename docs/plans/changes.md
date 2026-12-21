@@ -13,6 +13,41 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Integrated native operations on dev_pending (2026-12-21 UTC)
+
+- NG7 keeps the checked first insertion and generates a bounded run for
+  private dense Map and Set rows. The host proves signed unit keys and
+  wrapping linear values. The runtime verifies every owner, the reserved
+  storage and the full charge before writing. Cursor admission tests the
+  likely second slot before walking a whole frame. One initial fixture
+  admitted only its Set. The corrected proof handles plain Map receiver
+  copies as well as staged copies. See the [native ABI](../spec/aot-abi-v10.md).
+- NG6 uses verified constructor operands for straight-line field reads
+  across local aliases. A mutation, publication, call or new incoming
+  edge ends the proof. The test ownership program dropped 12 of 16
+  checked reads in generated code. The allocation, identity and charge
+  still exist.
+- NG10 verifies typed comparisons and binary64 setup independently for
+  receiver loans. Production remains gated on the safety audit and device
+  acceptance. No heap replacement or new ownership policy.
+- NG4 and NG8 avoid repeated admission work for paired waits and move
+  eligible suspended frames without repacking. An absent handler can
+  forward a reaction directly. The jobs, their order, accounting and
+  checkpoints remain. Updated the firmware thread-stack estimate.
+- NG5 and NG9 share short decimal scanning, including correctly rounded
+  binary32 and Xtensa binary64 conversion. Repeated plain JSON bodies
+  can reuse a validated immutable allocation after exact byte, quote and
+  budget checks. Both native and Rust writes invalidate that proof.
+  The new v10 header flag changes the layout fingerprint. Rebuild the
+  prelude, registration and runtime together. The package format is unchanged.
+- NG3 selects array operations by their actual selectors. Push no longer
+  requires unshift or splice. Search and reverse can omit recursive join
+  unless another operation requires it. The verifier checks this dependency.
+- Focused checks covered allocation, stale cursor hints, owner pressure,
+  record mutations, reaction order, thread stacks, decimal conversion,
+  string mutation and feature selection. Final integrated results follow
+  separately. No benchmark thresholds were relaxed.
+
 ## First awaits and native continuation loads (2026-12-20 UTC)
 
 - `1829d6689` separated lone ready owners from shared queues and

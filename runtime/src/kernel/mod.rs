@@ -12,6 +12,9 @@ pub(crate) mod strings;
 pub const IMMORTAL: u32 = 1 << 31;
 pub const STRING: u16 = 1;
 pub const HASH_PENDING: u16 = 1;
+// Only a validated unescaped JSON body may set this on an owned string.
+// Every payload mutation clears it, including C's in-place builder.
+pub const JSON_PLAIN: u16 = 2;
 
 #[repr(C)]
 pub struct Header {
@@ -28,7 +31,7 @@ pub struct StrHeader {
     pub hash: u32,
 }
 
-// Flags bit 1 is reserved. Bits 2..15 encode the complete allocation,
+// Bits 2..15 encode the complete allocation,
 // including the header and padding, independently of the current length.
 const ALIGN: usize = 8;
 const fn string_bytes(payload: usize) -> usize {

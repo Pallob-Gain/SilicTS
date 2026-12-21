@@ -132,15 +132,24 @@ fn verify(f: &Function, pc: usize, read: usize) -> Option<Loan> {
                 // Only total operations on exact physical tags. Unary NEG and
                 // NOT encode zero in the high word, never a read of r0.
                 let kind = c as u8;
-                let unary = match (c >> 8) & 255 {
-                    1..=3 if (1..=9).contains(&kind) => false,
+                let operation = (c >> 8) & 255;
+                let tag = match kind {
+                    0 if f.bindings.machine_numbers => 1,
+                    1..=9 => kind + 5,
+                    _ => return None,
+                };
+                let unary = match operation {
+                    1..=3 | 12..=14 => false,
                     7..=9 if (1..=8).contains(&kind) => false,
-                    6 if (1..=9).contains(&kind) => true,
+                    6 => true,
                     15 if (1..=8).contains(&kind) => true,
                     _ => return None,
                 };
-                let exact = |r| scalar(r) && f.verified_tags[r] == Some(kind + 5);
-                if !exact(a) || !exact(b) || (if unary { c >> 16 != 0 } else { !exact(c >> 16) }) {
+                let output = if matches!(operation, 12..=14) { 2 } else { tag };
+                let exact = |r| scalar(r) && f.verified_tags[r] == Some(tag);
+                if !scalar(a) || f.verified_tags[a] != Some(output)
+                    || !exact(b) || (if unary { c >> 16 != 0 } else { !exact(c >> 16) })
+                {
                     return None;
                 }
             }
@@ -278,6 +287,34 @@ mod tests {
             let mut f = span();
             f.blocks[4].operation = changed;
             assert_eq!(apply(0, &mut f, &[(1, 5)]), 0);
+        }
+    }
+
+    #[test]
+    fn floating_setup_and_comparisons_keep_exact_physical_operands() {
+        for (kind, tag) in [(0, 1), (6, 11), (9, 14)] {
+            for selector in [1, 2, 3, 6, 12, 13, 14] {
+                let mut f = span();
+                f.bindings.machine_numbers = true;
+                f.verified_tags[2] = Some(tag);
+                f.verified_tags[3] = Some(if selector >= 12 { 2 } else { tag });
+                let field = if kind == 0 { 11 } else { kind };
+                f.blocks[3].operation = value(73, 2, 1, field << 16);
+                let rhs = if selector == 6 { 0 } else { 2 << 16 };
+                f.blocks[4].operation = value(60, 3, 2, rhs | selector << 8 | kind);
+                f.blocks[5].operation = value(73, 2, 1, field << 16);
+                assert!(verify(&f, 1, 5).is_some());
+                if kind == 0 {
+                    f.bindings.machine_numbers = false;
+                    assert!(verify(&f, 1, 5).is_none());
+                    f.bindings.machine_numbers = true;
+                }
+                f.verified_tags[3] = Some(if selector >= 12 { tag } else { 2 });
+                assert!(verify(&f, 1, 5).is_none());
+                f.verified_tags[3] = Some(if selector >= 12 { 2 } else { tag });
+                f.verified_tags[2] = None;
+                assert!(verify(&f, 1, 5).is_none());
+            }
         }
     }
 

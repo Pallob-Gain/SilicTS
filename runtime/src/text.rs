@@ -584,28 +584,57 @@ impl Str {
     // and quota errors use the full decoder at the original source offset.
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
     pub(crate) fn json_string(text: &str, pos: &mut usize, limit: usize) -> Option<Self> {
-        Self::json_string_with(text, pos, limit, |_| None)
+        Self::json_string_with(text, pos, limit, None)
     }
 
-    // An inline token never needs a prior owner. For longer strings, prove
-    // the delimiter, controls and byte limit before looking for equal bytes.
+    // A previous row may hold any string. Only the parser's plain-body
+    // proof allows equality to replace another validation pass. Keys,
+    // delimiters, decoded size and the enclosing row are still checked.
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
     #[inline]
     pub(crate) fn json_string_with(
-        text: &str, pos: &mut usize, limit: usize, reuse: impl FnOnce(&str) -> Option<Self>,
+        text: &str, pos: &mut usize, limit: usize, previous: Option<&Self>,
     ) -> Option<Self> {
+        let mut compare = previous;
+        if let Some(old) = previous.filter(|old| old.plain_json_body()) {
+            let len = old.byte_len();
+            if len <= limit {
+                let rest = text.as_bytes().get(*pos..)?;
+                if let Some([b'"', body @ .., b'"']) = rest.get(..len + 2) {
+                    if body == old.as_bytes() {
+                        *pos += len + 2;
+                        return Some(old.clone());
+                    }
+                }
+            }
+            // A mismatch cannot become equal after scanning the same bytes.
+            compare = None;
+        }
         let (body, units) = Self::json_plain_span(text, pos, limit)?;
         let len = body.len();
         if len > 6 {
-            if let Some(value) = reuse(body) { return Some(value); }
+            if let Some(old) = compare.filter(|old| old.as_str() == body) {
+                return Some(old.clone());
+            }
         }
         let pending = len > JSON_EAGER_HASH;
         let hash = if pending { SEED } else { body.as_bytes().iter().copied().fold(SEED, hash_byte) };
         Some(if len <= 6 {
             Self::short(body, "", units, hash)
         } else {
-            Self::build(body, "", units, hash, pending)
+            let result = Self::build(body, "", units, hash, pending);
+            // SAFETY: a fresh, non-inline allocation, with no other owner.
+            // The complete body passed json_plain_span at this byte length.
+            unsafe { (*result.ptr()).header.flags |= kernel::JSON_PLAIN; }
+            result
         })
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+    #[inline]
+    fn plain_json_body(&self) -> bool {
+        // SAFETY: only a live header is read. Inline payloads have no header.
+        self.inline().is_none() && unsafe { (*self.ptr()).header.flags & kernel::JSON_PLAIN != 0 }
     }
 
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
@@ -682,12 +711,27 @@ impl Str {
     // Called only for an independent destination. A repeated smaller
     // rebuild must preserve the old layout for both future edits and free.
     pub(crate) fn try_rebuild(&mut self, left: &str, right: &str) -> bool {
+        self.rebuild_with(left, right, || {
+            let (units, hash) = metrics(left, 0, SEED);
+            let (units, hash) = metrics(right, units, hash);
+            (units, hash, false)
+        })
+    }
+
+    // Reuse the prefix's cached UTF-16 length and hash. A deferred hash
+    // remains deferred on the output, exactly as for a fresh append.
+    pub(crate) fn try_rebuild_appended(&mut self, left: &Str, right: &str) -> bool {
+        self.rebuild_with(left, right, || left.extended_metrics(right))
+    }
+
+    fn rebuild_with(
+        &mut self, left: &str, right: &str, metadata: impl FnOnce() -> (u32, u32, bool),
+    ) -> bool {
         let len = left.len() + right.len();
         let Some(record) = self.unique_room(len) else { return false };
-        let (units, hash) = metrics(left, 0, SEED);
-        let (units, hash) = metrics(right, units, hash);
+        let (units, hash, pending) = metadata();
         // SAFETY: the live record is unique with room for both disjoint
-        // inputs. Publish lengths and the complete hash after the copy.
+        // inputs. Publish lengths and the hash state after the copy.
         unsafe {
             let bytes = record.add(1).cast::<u8>();
             ptr::copy_nonoverlapping(left.as_ptr(), bytes, left.len());
@@ -695,7 +739,8 @@ impl Str {
             (*record).len = len as u32;
             (*record).units = units;
             (*record).hash = hash;
-            (*record).header.flags &= !HASH_PENDING;
+            (*record).header.flags &= !(HASH_PENDING | kernel::JSON_PLAIN);
+            if pending { (*record).header.flags |= HASH_PENDING; }
         }
         true
     }
@@ -726,13 +771,16 @@ impl Str {
                 (*record).len = len as u32;
                 (*record).units = units;
                 (*record).hash = hash;
+                (*record).header.flags &= !kernel::JSON_PLAIN;
             }
             return;
         }
-        // Grow the complete block by up to 50%. The kernel clips at the
-        // payload limit and retries the exact allocation on pressure.
+        // Match the linked prelude: reserve small builders once, double up
+        // to 128 bytes, then grow by 50%. The kernel clips at the payload
+        // limit and retries the exact allocation on pressure.
         let old = self.capacity();
-        let spare = (old + old / 2).saturating_sub(size_of::<StrHeader>() + len);
+        let grow = if old < 48 { 48 } else if old < 128 { 2 * old } else { old + old / 2 };
+        let spare = grow.saturating_sub(size_of::<StrHeader>() + len);
         let mut builder = Builder(kernel::growing_str(len, spare));
         let out = builder.data().as_mut_ptr().cast::<u8>();
         // SAFETY: the fresh block is large enough for both UTF-8 slices.
@@ -991,6 +1039,51 @@ mod tests {
             assert_eq!(value.utf16_len(), len);
             assert_eq!(value.clone().as_ptr(), value.as_ptr());
             assert!(kernel::uvm_kernel_alloc_str(ptr::null_mut(), len as u32, 0).is_null());
+        }
+    }
+
+    #[test]
+    fn matching_plain_json_body_still_checks_boundaries_budget_and_mutation() {
+        let body = "value🎵/".repeat(17);
+        let token = format!("\"{body}\"");
+        let mut original = Str::json_string(&token, &mut 0, body.len()).unwrap();
+        assert!(original.plain_json_body());
+        let _ = original.fingerprint();
+        assert!(original.plain_json_body());
+        let input = format!("  {token},true");
+        let mut pos = 2;
+        let alias = Str::json_string_with(&input, &mut pos, body.len(), Some(&original)).unwrap();
+        assert_eq!(pos, token.len() + 2);
+        assert_eq!(alias.as_ptr(), original.as_ptr());
+        for (bad, limit) in [(&token[..token.len()-1], body.len()), (&token[..], body.len()-1),
+            (&token[1..], body.len())] {
+            let mut at = 0;
+            assert!(Str::json_string_with(bad, &mut at, limit, Some(&alias)).is_none());
+            assert_eq!(at, 0);
+        }
+        original.append_into("\\");
+        assert!(alias.plain_json_body());
+        assert!(!original.plain_json_body());
+        let mut owned = alias;
+        assert!(owned.try_rebuild("a corrupt", "\nstring"));
+        assert!(!owned.plain_json_body());
+        assert!(Str::json_string_with("\"a corrupt\nstring\"", &mut 0, 100, Some(&owned)).is_none());
+
+        let mut appended = Str::json_string("\"1234567890123\"", &mut 0, 13).unwrap();
+        let ptr = appended.as_ptr();
+        appended.append_into("\"");
+        assert_eq!(ptr, appended.as_ptr());
+        assert!(!appended.plain_json_body());
+        let mut at = 0;
+        let short = Str::json_string_with("\"1234567890123\"\"", &mut at, 20, Some(&appended)).unwrap();
+        assert_eq!(short.as_str(), "1234567890123");
+        assert_eq!(at, 15);
+        for s in ["quoted\\nstring", "unescaped\u{0001}byte", "a\nnew line"] {
+            let previous = Str::from(s);
+            assert!(!previous.plain_json_body());
+            let mut pos = 0;
+            assert!(Str::json_string_with(&format!("\"{s}\""), &mut pos, s.len(), Some(&previous)).is_none());
+            assert_eq!(pos, 0);
         }
     }
 

@@ -296,6 +296,33 @@ enum Point {
     Unwind,
 }
 
+// Scalar setup in a checked receiver loan may neither replace a root nor
+// observe one. Prove the exact inputs and result independently, including
+// comparisons whose boolean destination differs from the argument type.
+fn total_setup(f: &Function, op: &crate::Instruction) -> bool {
+    let Some(reps) = f.register_reps.as_deref() else { return false };
+    let kind = op.c as u8;
+    let input = match kind {
+        0 if crate::machine_numbers(std::slice::from_ref(f)) => Rep::Number,
+        1..=9 => Rep::Primitive(kind),
+        _ => return false,
+    };
+    let operation = (op.c >> 8) & 255;
+    let rhs = op.c >> 16;
+    let integer = (1..=8).contains(&kind);
+    if reps.get(op.b) != Some(&input) { return false; }
+    let (result, unary) = match operation {
+        1..=3 => (input, false),
+        6 => (input, true),
+        7..=9 if integer => (input, false),
+        12..=14 => (Rep::Bool, false),
+        15 if integer => (input, true),
+        _ => return false,
+    };
+    reps.get(op.a) == Some(&result)
+        && if unary { rhs == 0 } else { reps.get(rhs) == Some(&input) }
+}
+
 // One verified function at a time. The output is sparse and streamed, never
 // accumulated for all 4096 functions. No liveness data enters the package.
 struct Proof<'a> {
@@ -362,18 +389,7 @@ impl<'a> Proof<'a> {
                     // Typed, total scalar arithmetic cannot publish, transfer
                     // or release a reference. Never infer this from the
                     // operation alone: Dyn operands can throw on conversion.
-                    60 if matches!((use_op.c >> 8) & 255, 6 | 15)
-                        && use_op.c >> 16 == 0 && (1..=9).contains(&(use_op.c & 255))
-                        && (use_op.c as u8 != 9 || (use_op.c >> 8) & 255 == 6)
-                        && f.register_reps.as_ref().is_some_and(|reps|
-                            [use_op.a, use_op.b].into_iter().all(|r|
-                                reps.get(r) == Some(&Rep::Primitive(use_op.c as u8)))) => continue,
-                    60 if matches!((use_op.c >> 8) & 255, 1..=3 | 7..=9)
-                        && (1..=9).contains(&(use_op.c & 255))
-                        && (use_op.c as u8 != 9 || (use_op.c >> 8) & 255 <= 3)
-                        && f.register_reps.as_ref().is_some_and(|reps|
-                            [use_op.a, use_op.b, use_op.c >> 16].into_iter().all(|r|
-                                reps.get(r) == Some(&Rep::Primitive(use_op.c as u8)))) => continue,
+                    60 if total_setup(f, use_op) => continue,
                     68 | 73 | 81 | 83 if use_op.b == op.a => {}
                     84 if use_op.c == 0 && use_op.b == op.a => {} // length only
                     54 if matches!(use_op.b, 3..=5 | 58..=80) && use_op.c & 0xffff == op.a => {}
@@ -1079,6 +1095,38 @@ mod tests {
         assert!(candidates(vec![copy(), op(0, 0, 0, 0), inspect(), finish()]).is_empty());
         assert!(candidates(vec![copy(), op(65, 0, 0, 0), inspect(), finish()]).is_empty());
         assert!(candidates(vec![copy(), op(15, 0, 0, 3), copy(), inspect(), finish()]).is_empty());
+    }
+
+    #[test]
+    fn borrow_report_requires_the_comparison_result_and_float_width() {
+        for (kind, rep) in [(0, Rep::Number), (6, Rep::Primitive(6)), (9, Rep::Primitive(9))] {
+            for selector in [1, 2, 3, 6, 12, 13, 14] {
+                let field = if kind == 0 { 11 } else { kind };
+                let rhs = if selector == 6 { 0 } else { 2 << 16 };
+                let mut f = function(vec![
+                    op(3, 1, 0, 0), op(73, 2, 1, field << 16),
+                    op(60, 3, 2, rhs | selector << 8 | kind),
+                    op(73, 2, 1, field << 16), op(16, 0, 0, 0),
+                ], 4);
+                f.arity = 1;
+                f.machine_numbers = true;
+                prepare_handlers(&mut f).unwrap();
+                verify_function_full(&f, 1, 0, None, 40, 1, &[Some(2)], &[]).unwrap();
+                let mut supported = |input, output| {
+                    f.register_reps = Some(Box::new([Rep::Dyn, Rep::Dyn, input, output]));
+                    let mut found = Vec::new();
+                    Proof::compute(&f).borrow_candidates(|pc, read| {
+                        found.push((pc, read));
+                        Ok(())
+                    }).unwrap();
+                    found
+                };
+                let output = if selector >= 12 { Rep::Bool } else { rep };
+                assert_eq!(supported(rep, output), [(0, 3)]);
+                assert!(supported(rep, if selector >= 12 { rep } else { Rep::Bool }).is_empty());
+                assert!(supported(Rep::Dyn, output).is_empty());
+            }
+        }
     }
 
     #[test]

@@ -22,6 +22,9 @@ typedef __INT64_TYPE__ int64_t;
 #ifndef UVM_HASH_PENDING
 #define UVM_HASH_PENDING 1u
 #endif
+#ifndef UVM_JSON_PLAIN
+#define UVM_JSON_PLAIN 2u
+#endif
 
 typedef struct uvm_header {
 	uint32_t rc;
@@ -37,7 +40,8 @@ typedef struct uvm_str {
 	uint8_t bytes[];
 } uvm_str;
 
-// Bit 1 is reserved. Bits 2..15 count the entire heap allocation in units
+// Bit 1 certifies a validated unescaped JSON body until the next write.
+// Bits 2..15 count the entire heap allocation in units
 // of eight bytes. The count does not change on a shrinking rebuild.
 static inline uint32_t uvm_str_capacity(uint16_t flags) {
 	return ((uint32_t)flags >> 2) * 8u;
@@ -78,11 +82,11 @@ uvm_str *uvm_kernel_alloc_str(void *ctx, uint32_t len, uint32_t spare);
 int32_t uvm_str_store(void *ctx, uintptr_t *charge, uint8_t *dst,
 	const uvm_sref *src, uint32_t len, uint32_t fresh);
 // mode: bits 0 and 1 select numeric left or right, bit 2 checks a
-// dynamic destination. Bits 3..6 select numeric kind (0 for f64, 9 for f32).
+// dynamic destination. Bits 3..6 select numeric kind (0 for Number, 1..10 for primitives).
 int32_t uvm_str_add(void *ctx, uintptr_t *charge, uint8_t *dst,
 	const uint8_t *left, const uint8_t *right, uint32_t mode);
 
-// TEXT conversion of a proven integer slot to a permanent string slot.
+// TEXT conversion of a proven numeric slot to a permanent string slot.
 int32_t uvm_str_integer(void *ctx, uintptr_t *charge, uint8_t *dst,
 	const uint8_t *src, uint32_t kind);
 

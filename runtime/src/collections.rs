@@ -419,6 +419,46 @@ impl Table {
         }
     }
 
+    // A private, non-observable counted run has made its first checked
+    // insertion. Require the full physical reservation and a quiet budget
+    // before changing anything else. Do not allocate or widen in this path.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    pub(super) fn fill_private_i32(
+        &mut self, registry: &values::Registry, used: usize, count: usize, stride: u32, is_set: bool,
+    ) -> Option<usize> {
+        if !(2..=256).contains(&count) || count > MAX_ENTRIES || self.next_sequence != 1
+            || self.order != KeyOrder::Dense || !self.slots.is_empty()
+            || self.charged_capacity() != 1
+        { return None; }
+        let capacity = self.entries.capacity();
+        let charged = entry_capacity(count);
+        if charged > capacity { return None; }
+        let growth = (charged - 1) * std::mem::size_of::<Entry>();
+        // Preserve the logical steps 1 -> 2 -> 4 -> 8 -> 16 -> 24 ...
+        let steps = match charged { 2 => 1, 4 => 2, n => 2 + (n / 8) as u16 };
+        let charge = || registry.charge_reserved_rows(used, growth, steps).then_some(());
+        match &mut self.entries {
+            Entries::Compact { rows, keys: 6, values }
+                if rows.len() == 1 && rows[0].key == 0 && *values == if is_set { 0 } else { 6 } =>
+            {
+                charge()?;
+                let mut value = rows[0].value;
+                for key in 1..count as u32 {
+                    value = value.wrapping_add(stride);
+                    rows.push(entries::Words { sequence: u64::from(key), key, value });
+                }
+            }
+            Entries::SmallSet(set) if is_set && set.keys == 6 && set.len == 1 => {
+                charge()?;
+                set.len = count as u8;
+            }
+            _ => return None,
+        }
+        self.spare = (capacity - charged) as u16;
+        self.next_sequence = count as u64;
+        Some(growth)
+    }
+
     // Most appends need no new logical row charge. Still check current
     // pressure, including external owners, before publishing the word.
     #[inline(always)]
@@ -817,13 +857,20 @@ pub(super) fn cursor_word(source: &Value, lane: u8) -> Option<u64> {
 /// loop. Allow aliases in this frame, but a terminal control trap must
 /// never expose an advanced cursor to a different owner. On a miss leave
 /// every cursor field untouched, including its exhaustion state.
-pub(super) fn cursor_window(
-    registers: &[Option<Value>], source: usize, count: usize,
+#[cfg(test)]
+fn cursor_window(registers: &[Option<Value>], source: usize, count: usize) -> Option<(*const u32, u32)> {
+    cursor_window_with_alias(registers, source, count, source)
+}
+
+pub(super) fn cursor_window_with_alias(
+    registers: &[Option<Value>], source: usize, count: usize, alias: usize,
 ) -> Option<(*const u32, u32)> {
     let Value::Iterator(cursor) = registers.get(source)?.as_ref()? else { return None };
     if count == 0 { return None; }
     let owners = Rc::strong_count(cursor);
-    if owners > 1 {
+    let pair = owners == 2 && source != alias
+        && matches!(registers.get(alias), Some(Some(Value::Iterator(other))) if Rc::ptr_eq(cursor, other));
+    if owners > 1 && !pair {
         // The source register already accounts for one strong reference.
         // A temporary copied into a later local can stop at the first owner.
         // Compare slot addresses as well as Rc targets to avoid counting
@@ -1847,12 +1894,14 @@ mod tests {
         assert!(cursor_window(&frame, 1, 2).is_none()); // alias outside the frame
         assert!(cursor_window(&frame, 0, 2).is_none()); // source first, same external owner
         assert!(cursor_window(&frame[..1], 0, 2).is_none());
+        assert!(cursor_window_with_alias(&frame, 1, 2, 0).is_none());
+        assert!(cursor_window_with_alias(&frame[..1], 0, 2, 0).is_none());
         drop(cursor);
         run(&mut registry, 164, &[map.clone(), Value::from(-2i32)]);
         run(&mut registry, 164, &[map.clone(), Value::from(4i32)]);
         assert!(cursor_window(&frame, 0, 0).is_none());
         assert!(cursor_window(&frame, 0, 4).is_none());
-        let (ptr, word) = cursor_window(&frame, 1, 2).unwrap();
+        let (ptr, word) = cursor_window_with_alias(&frame, 1, 2, 0).unwrap();
         assert_eq!(word, 3);
         // SAFETY: both compact rows stay live and unchanged for these reads.
         unsafe {

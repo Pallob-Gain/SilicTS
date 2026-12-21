@@ -16,9 +16,9 @@ pub(super) fn emit(
         4 => {
             // Mode bits 0/1 select the numeric side, bit 2 guards
             // dynamic destinations. Higher bits carry the exact numeric
-            // kind, with zero reserved for binary64 conversion.
+            // kind, with zero reserved for the Number slot layout.
             let primitive = |r| match super::verified_kind(function, r) {
-                Some(super::Kind::Primitive(kind @ 1..=9)) => Some(kind as usize),
+                Some(super::Kind::Primitive(kind @ 1..=10)) => Some(kind as usize),
                 _ => None,
             };
             let inputs = match (tag(b), tag(c)) {
@@ -41,11 +41,14 @@ pub(super) fn emit(
             let y = slot(out, &format!("join_b_{pc}"), c, xtensa);
             ("add", format!("ptr {x}, ptr {y}, i32 {mode}"), "add")
         }
-        // TEXT has no collection point. Restrict raw reads to exact integer
+        // TEXT has no collection point. Restrict raw reads to exact numeric
         // inputs and disjoint string outputs proven by the package verifier.
         17 if tag(a) == Some(3) && c == 0 => {
-            let Some(super::Kind::Primitive(kind @ 1..=8)) = super::verified_kind(function, b)
-                else { return false };
+            let kind = match super::verified_kind(function, b) {
+                Some(super::Kind::Number) => 0,
+                Some(super::Kind::Primitive(kind @ 1..=10)) => kind,
+                _ => return false,
+            };
             let x = slot(out, &format!("join_a_{pc}"), b, xtensa);
             ("integer", format!("ptr {x}, i32 {kind}"), "text")
         }
@@ -73,14 +76,15 @@ mod tests {
     use uvm_runtime::kernel::layout::{abi10, BIGINT};
 
     #[test]
-    fn integer_text_requires_verified_integer_and_permanent_string_output() {
+    fn numeric_text_requires_verified_number_and_permanent_string_output() {
         for (triple, layout) in [
             ("xtensa-esp-elf", abi10(4, 0)), ("x86_64-pc-windows-msvc", abi10(8, BIGINT)),
         ] {
             for (input, dst, kind) in [
                 (Some(6), Some(3), Some(1)), (Some(11), Some(3), Some(6)),
                 (Some(12), Some(3), Some(7)), (Some(13), Some(3), Some(8)),
-                (Some(14), Some(3), None), (Some(1), Some(3), None),
+                (Some(14), Some(3), Some(9)), (Some(1), Some(3), Some(0)),
+                (Some(15), Some(3), Some(10)), (Some(2), Some(3), None),
                 (None, Some(3), None), (Some(11), None, None),
             ] {
                 let mut p = guard_program(vec![
@@ -112,6 +116,7 @@ mod tests {
             ([Some(3), Some(13), None], Some(70)),
             ([Some(3), Some(14), Some(3)], Some(74)),
             ([Some(14), Some(3), None], Some(77)),
+            ([Some(3), Some(15), Some(3)], Some(82)),
             ([Some(3), None, None], None),
         ] {
             let mut p = guard_program(vec![

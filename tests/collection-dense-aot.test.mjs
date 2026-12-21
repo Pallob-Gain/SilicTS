@@ -182,6 +182,7 @@ test('guarded captured bounds retain capacity hints and immutable next projectio
 	`, ['36', '0'], ir => {
 		assert.match(ir, /call i32 @uvm_aot_map_set_i32\([^\n]+i32 65537\)/);
 		assert.match(ir, /call i32 @uvm_aot_set_add_i32\([^\n]+i32 65537\)/);
+		assert.equal(ir.match(/call i32 @uvm_aot_private_i32_run\(/g)?.length, 2);
 		const step = /call i32 @uvm_aot_value_scalar\(ptr %ctx, i32 \d+, i32 214, i32 (\d+), i32 262,/.exec(ir);
 		assert.ok(step, 'nullable i32 projection must stay fused');
 		const owner = Number(step[1]) & 0xffff;
@@ -191,6 +192,30 @@ test('guarded captured bounds retain capacity hints and immutable next projectio
 		assert.ok(ir.includes('call i32 @uvm_aot_cursor_done(ptr %ctx, i32 ') &&
 			new RegExp('@uvm_aot_cursor_done\\(ptr %ctx, i32 \\d+, i32 ' + owner + ',').test(ir));
 		assert.match(ir.slice(step.index), /@uvm_aot_unbox\([^\n]+ cold/);
+	}));
+
+test('a private insertion run preserves wrapped steps and declines nonlinear or observable updates', {
+	timeout: 360000,
+}, t => compareTyped(t, `
+	function build(size: int) {
+		const steps = new Map<int, int>();
+		for (let i = 0; i < size; i++) steps.set(i, 2147483647 + i * 3);
+		const squares = new Map<int, int>();
+		for (let i = 0; i < size; i++) squares.set(i, i * i);
+		const observed = new Set<int>();
+		let total = 0;
+		for (let i = 0; i < size; i++) {
+			observed.add(i);
+			total += observed.size;
+		}
+		console.log(steps.get(3), squares.get(3), total);
+	}
+	build(0);
+	build(4);
+	build(257);
+	`, ['undefined undefined 0', '-2147483640 9 10', '-2147483640 9 33153'], ir => {
+		assert.equal(ir.match(/call i32 @uvm_aot_private_i32_run\(/g)?.length, 1);
+		assert.match(ir, /call i32 @uvm_aot_private_i32_run[^\n]+i32 3\)/);
 	}));
 
 test('only unconditional dense insertion loops receive physical reservation hints', {

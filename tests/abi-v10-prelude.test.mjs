@@ -30,6 +30,7 @@ const layout = `#define UVM_POINTER_BYTES 8
 #define UVM_STR_HASH 16
 #define UVM_IMMORTAL 0x80000000u
 #define UVM_HASH_PENDING 1u
+#define UVM_JSON_PLAIN 2u
 `;
 
 function metrics(text) {

@@ -75,14 +75,38 @@ impl Insert {
         r == self.key || (self.map && r == self.key + 1)
     }
 
-    pub(super) fn emit(&self, out: &mut String, pc: usize, slot: usize, source: usize, hint: usize) {
+    pub(super) fn emit(&self, out: &mut String, pc: usize, slot: usize, source: usize, hint: usize,
+        run: Option<&super::insert_run::Run>,
+    ) {
         let key = self.key;
+        if run.is_some() {
+            writeln!(out, "  %filled_already_{pc} = load i1, ptr %filled_{pc}
+  br i1 %filled_already_{pc}, label %filled_pass_{pc}, label %filled_insert_{pc}
+filled_insert_{pc}:").unwrap();
+        }
+        let result = if run.is_some() { "written" } else { "value" };
         writeln!(out, "  %insert_key_{pc} = load i32, ptr %r{key}").unwrap();
         if self.map {
             writeln!(out, "  %insert_item_{pc} = load i32, ptr %r{}", key + 1).unwrap();
-            writeln!(out, "  %value_{pc} = call i32 @uvm_aot_map_set_i32(ptr %ctx, i32 {slot}, i32 {source}, i32 %insert_key_{pc}, i32 %insert_item_{pc}, i32 {hint})").unwrap();
+            writeln!(out, "  %{result}_{pc} = call i32 @uvm_aot_map_set_i32(ptr %ctx, i32 {slot}, i32 {source}, i32 %insert_key_{pc}, i32 %insert_item_{pc}, i32 {hint})").unwrap();
         } else {
-            writeln!(out, "  %value_{pc} = call i32 @uvm_aot_set_add_i32(ptr %ctx, i32 {slot}, i32 {source}, i32 %insert_key_{pc}, i32 {hint})").unwrap();
+            writeln!(out, "  %{result}_{pc} = call i32 @uvm_aot_set_add_i32(ptr %ctx, i32 {slot}, i32 {source}, i32 %insert_key_{pc}, i32 {hint})").unwrap();
+        }
+        if let Some(&super::insert_run::Run { bound, owners, stride, .. }) = run {
+            writeln!(out, "  %filled_ok_{pc} = icmp eq i32 %written_{pc}, 0
+  %filled_initial_{pc} = icmp eq i32 %insert_key_{pc}, 0
+  %filled_probe_{pc} = and i1 %filled_ok_{pc}, %filled_initial_{pc}
+  br i1 %filled_probe_{pc}, label %filled_try_{pc}, label %filled_result_{pc}
+filled_try_{pc}:
+  %filled_count_{pc} = load i32, ptr %r{bound}
+  %filled_status_{pc} = call i32 @uvm_aot_private_i32_run(ptr %ctx, i32 {owners}, i32 %filled_count_{pc}, i32 {stride})
+  %filled_valid_{pc} = icmp ne i32 %filled_status_{pc}, 0
+  store i1 %filled_valid_{pc}, ptr %filled_{pc}
+  br label %filled_pass_{pc}
+filled_pass_{pc}:
+  br label %filled_result_{pc}
+filled_result_{pc}:
+  %value_{pc} = phi i32 [ %written_{pc}, %filled_insert_{pc} ], [ 0, %filled_pass_{pc} ]").unwrap();
         }
     }
 }

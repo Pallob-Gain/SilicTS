@@ -62,7 +62,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
             "machine_length_scalar", "lane_list_window", "machine_view_window",
             "primitive_scalar", "unbox_scalar", "alloc_scalar", "try_emplace_scalar", "try_emplace_run", "scalar_field_slot", "try_scalar_field",
             "return_scalar_counted", "field_get_scalar", "dense_window", "json_parse_typed_scalar",
-            "map_set_i32", "set_add_i32", "cursor_numbers", "cursor_words", "cursor_window", "class_id", "dataview_get", "view_read", "sequence_read",
+            "map_set_i32", "set_add_i32", "private_i32_run", "cursor_numbers", "cursor_words", "cursor_window", "class_id", "dataview_get", "view_read", "sequence_read",
         ].into_iter().map(str::to_owned).collect::<BTreeSet<_>>();
         names.extend((0..=u8::MAX).filter_map(operation_name).map(str::to_owned));
         for selector in 0..=255 {
@@ -1146,6 +1146,9 @@ fn emit_llvm_reporting(
         out.push_str("; AOT feature HEAP\ndeclare ptr @uvm_aot_scalar_field_slot(ptr, i32, i32)\ndeclare ptr @uvm_aot_try_scalar_field(ptr, i32, i32)\ndeclare i32 @uvm_aot_return_scalar_counted(ptr, i32, i64, i32)\ndeclare i32 @uvm_aot_field_get_scalar(ptr, i32, i32, i32, i32, ptr)\n");
     }
     bindings::declarations(&mut out, program);
+    if typed_operations(program).any(|op| matches!(op, "map_set" | "set_add")) {
+        out.push_str("declare i32 @uvm_aot_private_i32_run(ptr, i32, i32, i32)\n");
+    }
     for op in typed_operations(program) {
         match op {
             "map_set" => out.push_str("declare i32 @uvm_aot_map_set_i32(ptr, i32, i32, i32, i32, i32)\n"),
@@ -1161,7 +1164,7 @@ fn emit_llvm_reporting(
     }
     if typed_operations(program).any(|op| matches!(op, "cursor_key" | "cursor_next")) {
         out.push_str("declare ptr @uvm_aot_cursor_numbers(ptr, i32, i64, ptr)\n");
-        out.push_str("declare ptr @uvm_aot_cursor_window(ptr, i32, i32)\n");
+        out.push_str("declare ptr @uvm_aot_cursor_window(ptr, i32, i32, i32)\n");
         out.push_str("declare ptr @uvm_aot_cursor_words(ptr, i32, i64, ptr)\n");
     }
     primitive::declarations(&mut out);
@@ -2149,8 +2152,11 @@ fn emit_registration_impl(
     }
     if typed_operations(program).any(|op| matches!(op, "cursor_key" | "cursor_next")) {
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u64, *mut [f64; 3]) -> *mut f64 = uvm_runtime::aot::uvm_aot_cursor_numbers;\n");
-        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32) -> *const u32 = uvm_runtime::aot::uvm_aot_cursor_window;\n");
+        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32) -> *const u32 = uvm_runtime::aot::uvm_aot_cursor_window;\n");
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u64, *mut u32) -> *const u32 = uvm_runtime::aot::uvm_aot_cursor_words;\n");
+    }
+    if typed_operations(program).any(|op| matches!(op, "map_set" | "set_add")) {
+        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32) -> i32 = uvm_runtime::aot::uvm_aot_private_i32_run;\n");
     }
     for name in typed_operations(program) {
         writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32) -> i32 = uvm_runtime::aot::uvm_aot_{name};").unwrap();

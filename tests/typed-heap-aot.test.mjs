@@ -3,6 +3,29 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compareTyped } from './typed-executors.mjs';
 
+test('native constructors forward stable fields and invalidate them on an alias write', { timeout: 300000 }, async t => {
+	await compareTyped(t, `
+		function repeat(x: i32, y: i32): i32 {
+			let p = { x, y };
+			const alias = p;
+			const sum = p.x + p.y + alias.x + alias.y;
+			return alias === p ? sum : 0;
+		}
+		function changed(x: i32, y: i32): i32 {
+			let p = { x, y };
+			const alias = p;
+			const before = p.x + p.y;
+			alias.x = y + 1;
+			return alias === p ? before + p.x : 0;
+		}
+		console.log(repeat(3, 5), changed(3, 5));
+	`, ['16 14'], ir => {
+		assert.match(ir, /call ptr @uvm_aot_alloc_scalar/);
+		assert.match(ir, /store i32 %init_src_\d+_\d+, ptr %r\d+/);
+		assert.match(ir, /call i32 @uvm_aot_field_get/);
+	});
+});
+
 const fixture = `
 import { timer } from '@silicts/system';
 class Ticks {

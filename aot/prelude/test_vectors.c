@@ -297,13 +297,14 @@ static void additions(void) {
 	uvm_sref_release(&other.payload);
 	drop(&emoji.payload);
 	// Long decoded prefixes keep their deferred hash on unique append and
-	// on copy-on-write. Replacing that result clears only the pending bit.
+	// on copy-on-write. Payload changes also invalidate the plain JSON flag.
 	const uint8_t *body = (const uint8_t *)"abcdefghijklmnopq";
 	uint32_t prefix = uvm_fnv1a(SEED, body, 16);
-	test_slot lazy = {3, record(body, 17, 17, prefix, UVM_HASH_PENDING)};
+	test_slot lazy = {3, record(body, 17, 17, prefix, UVM_HASH_PENDING | UVM_JSON_PLAIN)};
 	charge = 25;
 	uintptr_t initial = lazy.payload.word;
 	assert(ADD(lazy, lazy, x, 0) == 0 && charge == 28 && lazy.payload.word == initial);
+	assert(!(((uvm_str *)initial)->header.flags & UVM_JSON_PLAIN));
 	test_slot shared = lazy;
 	uvm_sref_retain(&shared.payload);
 	charge += 20;
@@ -315,7 +316,11 @@ static void additions(void) {
 	assert(uvm_fnv1a(prefix, long_view.bytes + 16, 7) == uvm_fnv1a(SEED, long_view.bytes, 23));
 	uvm_sview_of(&long_view, &shared.payload);
 	assert(long_view.len == 20 && long_view.hash == prefix && (long_view.flags & UVM_HASH_PENDING));
+	uintptr_t replaced = lazy.payload.word;
+	((uvm_str *)replaced)->header.flags |= UVM_JSON_PLAIN;
 	assert(ADD(lazy, y, x, 0) == 0 && charge == 36);
+	assert(lazy.payload.word == replaced);
+	assert(!(((uvm_str *)replaced)->header.flags & UVM_JSON_PLAIN));
 	check_join(&lazy, "gammaabc", 8);
 	drop(&lazy.payload);
 	drop(&shared.payload);
@@ -328,6 +333,20 @@ static void additions(void) {
 	z = (test_slot){0};
 	charge = 3;
 	for (uint32_t i = 0; i < sizeof(values) / sizeof(*values); ++i) {
+		// Both primitive payloads (+4) and Number (+8) must format
+		// into the permanent result without an intermediate string.
+		for (uint32_t k = 0; k < 3; ++k) {
+			const uint32_t kind = k == 0 ? 0 : 8 + k;
+			uint8_t num[16] = {kind ? 6 : 1, kind};
+			memset(num + 4, 0xcc, 12);
+			double wide = values[i];
+			if (kind == 9) memcpy(num + 4, &values[i], 4);
+			else memcpy(num + (kind ? 4 : 8), &wide, 8);
+			assert(!uvm_str_integer(&charge, &charge, (uint8_t *)&z, num, kind));
+			assert(charge == strlen(labels[i]));
+			check_join(&z, labels[i] + 3, (uint32_t)strlen(labels[i]) - 3);
+			if (kind == 10) assert(!ADD(z, x, num, 82));
+		}
 		memcpy(f + 4, &values[i], 4);
 		assert(!ADD(z, x, f, 74) && charge == 3 + strlen(labels[i]));
 		check_join(&z, labels[i], (uint32_t)strlen(labels[i]));
@@ -336,6 +355,7 @@ static void additions(void) {
 	const uint32_t declines[] = {0x3dcccccd, 1u, 0x7f800000, 0xff800000, 0x7fc00000, 0x4b800000};
 	for (uint32_t i = 0; i < sizeof(declines) / sizeof(*declines); ++i) {
 		memcpy(f + 4, &declines[i], 4);
+		assert(uvm_str_integer(&charge, &charge, (uint8_t *)&z, f, 9) == -1);
 		assert(ADD(z, f, x, 73) == -1 && charge == 14 && z.payload.word == saved);
 		check_join(&z, "abc16777215", 11);
 	}
