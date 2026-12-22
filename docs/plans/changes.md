@@ -249,6 +249,17 @@ checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
   that the first version skipped this request and also dropped an unread
   key that the interpreter keeps until the next row. Both are fixed, with
   tests at the limit.
+- `--hardware-loops on` no longer makes a measured case slower. LLVM had left
+  the bodies of the native `map.has` and `set.has` loops outside the range of
+  the loop instruction, which cost 4 cycles per call. The builder moves such
+  a body into the range and proves that the function kept its control flow. In
+  the board simulator, without cache misses, `map-has-256` now takes 13.3 cycles
+  (19.4 before, 15.6 without the option). The number formatters lost up to 9
+  cycles on 3 to 8 digits, because the count of so short a loop costs more
+  than it saves. They keep ordinary loops now, and a loop gets at most one
+  instruction of padding. The apparent loss of `map-set-8` was one step of the
+  1 us clock; its cycles are the same. The image grows by 0 to 16 bytes. The
+  option stays off by default. Not measured on a board.
 - Limits still missed: the first and the short async wait, `for await`,
   small JSON texts, eight-entry Map and Set inserts, `Array.map`, and an
   object that escapes its function. Indexed reads and writes miss by one

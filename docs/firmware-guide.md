@@ -316,14 +316,32 @@ mode and does not change ESP-IDF, LVGL or the Rust runtime. LLVM converts only
 counted loops without calls, checkpoints or inner hardware loops, and keeps
 every other loop as a branch. ESP-IDF saves the loop registers in each
 interrupt frame. A voluntary task switch does not save them, which is safe
-because it starts with a call. The pinned LLVM does not always align the first loop
-instruction as the processor requires, so the builder adds a `nop.n` before
-such a loop. The builder and `verify-firmware` reject an image in which a path
+because it starts with a call.
+
+The builder corrects two properties of the pinned LLVM in the assembly text.
+LLVM can leave the body of a loop outside the range between the loop
+instruction and its end, and each pass then jumps out and back. The builder
+moves such a body into the range, removes the jumps to the next block and
+inverts a branch where that saves a jump. It follows both versions of the
+function from the entry and stops the build when an instruction, a source line
+or a path differs. A loop with an unsupported shape keeps its text, and the
+build output counts it as skipped. LLVM also does not always align the first
+loop instruction as the processor requires, so the builder puts one `nop.n`
+before such a loop and drops the longer padding of LLVM.
+
+The number formatters keep ordinary loops. They run at most four passes, and
+computing the count of a hardware loop would cost more than it saves. The
+strips of a counted loop have their count without the option too. Their only
+extra set-up is the possible `nop.n`, which the first pass already saves.
+
+The builder and `verify-firmware` reject an image in which a path
 from the loop start to its end contains a call or writes the loop registers,
 in which the loop body has no end, or in which a loop is not recorded.
 `hardwareLoops` in `firmware.json` lists the number of loops per linked
-function. Compare both images on the board before choosing the option: small
-loops gain, but the added instructions can move other code across cache lines.
+function. In the board simulator without cache misses, a loop saves two to four
+cycles per pass and no measured case gets slower. Compare both images on the
+board before choosing the option, because the changed layout can move other
+code across cache lines.
 
 ```powershell
 node tools/silicts.mjs firmware out/app.uvm -o out/app-loops --hardware-loops on

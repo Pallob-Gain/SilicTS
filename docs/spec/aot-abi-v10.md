@@ -860,7 +860,10 @@ With `--hardware-loops on` the report and `firmware.json` also contain
 The analysis follows the implicit branch at a loop end. It rejects a loop
 whose first instruction crosses a four-byte fetch, whose body can reach the
 end through a call or a write to the loop registers, or that is not
-recorded.
+recorded. The builder may change the block order of the application
+assembly to place a loop body inside its range. It then compares the
+control flow of each changed function before and after, instruction by
+instruction. See the [firmware guide](../firmware-guide.md).
 
 `linkedOffsets` lists resolved transfers relative to the linked body.
 The Xtensa analysis follows literal loads and register copies through
