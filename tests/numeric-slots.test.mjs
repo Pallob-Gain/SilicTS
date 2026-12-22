@@ -59,3 +59,21 @@ test('a tuple slot with a computed type keeps its actual width', t => compareTyp
 	row.n = 1;
 	console.log(\`\${ints[1]} \${ints[1] === 14} \${reals[1] === 0.1} \${reals[1] / 2}\`);
 `, ['14 true true 0.05'], () => {}));
+
+test('a case literal takes the width of the switch value', t => compareTyped(t, `${values}
+	const TENTH = 0.1;
+	function real(x: f64): string { switch (x) { case -0.1: return 'minus'; case 0.05 + 0.05: return 'tenth'; case 3: return 'three'; case 1e300: return 'huge'; default: return 'none'; } }
+	function named(x: f64): string { switch (x) { case (TENTH): return 'tenth'; default: return 'none'; } }
+	function single(x: f32): string { switch (x) { case 0.1: return 'tenth'; case 16777217: return 'WRONG'; case 16777216: return 'large'; default: return 'none'; } }
+	function large(x: u64): string { switch (x) { case 18446744073709551615: return 'most'; case 9007199254740993: return 'wide'; default: return 'none'; } }
+	function signed(x: i64): string { switch (x) { case -9007199254740993: return 'low'; case 9007199254740993: return 'wide'; default: return 'none'; } }
+	function byte(x: u8): string { switch (x) { case 300: return 'WRONG'; case 44: return 'byte'; default: return 'none'; } }
+	function whole(x: int): string { switch (x) { case 7.5: return 'WRONG'; case 7: return 'seven'; default: return 'none'; } }
+	function mixed(x: f64 | string | undefined): string { switch (x) { case 'a': return 'text'; case 0.1: return 'tenth'; case undefined: return 'absent'; default: return 'none'; } }
+	console.log(\`\${real(0.1)} \${real(-0.1)} \${real(3)} \${real(1e300)} \${real(0.2)} \${named(0.1)} \${single(0.1)} \${single(16777216)}\`);
+	console.log(\`\${large(most)} \${large(9007199254740993)} \${signed(wide)} \${signed(-9007199254740993)} \${byte(44)} \${whole(seven)}\`);
+	console.log(mixed(0.1) + mixed('a') + mixed(undefined) + mixed(2));
+	switch (row.d) { case 0.1: console.log('field'); break; default: console.log('WRONG'); }
+	switch (pair?.[1]) { case 0.1: console.log('slot'); break; default: console.log('WRONG'); }
+	row.n = 1;
+`, ['tenth minus three huge none tenth tenth large', 'most wide wide low byte seven', 'tenthtextabsentnone', 'field', 'slot'], () => {}));

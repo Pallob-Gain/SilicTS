@@ -1478,6 +1478,11 @@ export function machineExpressions(validator, declarations, options) {
 			convert(value, bindings.get(node) ?? annotated(contextual));
 		}
 		if (ts.isArrayLiteralExpression(node)) arrayElement(node);
+		if (ts.isCaseClause(node)) {
+			// A case compares like ===. A literal takes the width of the value.
+			const kind = expression(node.parent.parent.expression), value = constant(node.expression);
+			if (kind && value) record(node.expression, constantType(value, kind, { pointer, op: '===' }));
+		}
 		if (ts.isYieldExpression(node) && !node.asteriskToken && node.expression)
 			convert(node.expression, generatorChannel(ts.findAncestor(node, ts.isFunctionLike), 0));
 		if (ts.isFunctionLike(node) && node.body && !ts.isBlock(node.body)) {
