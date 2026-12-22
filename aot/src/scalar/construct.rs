@@ -422,7 +422,7 @@ mod tests {
                 verified_tags: vec![Some(2), None, None, None, Some(2), None, Some(11), None, None],
                 suspensions: vec![], releases: vec![], bindings: Default::default(),
                 is_async: false, is_generator: false, receives_this: false,
-                rest_index: None, modern_values: true, handlers: vec![],
+                rest_index: None, handlers: vec![],
                 blocks: ops.into_iter().enumerate()
                     .map(|(pc, operation)| Block { pc, operation, catch: None }).collect(),
             };

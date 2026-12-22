@@ -372,39 +372,36 @@ fn primitive_scalar_traps_leave_both_destinations_unchanged() {
 }
 
 #[test]
-fn buffer_scalar_respects_checked_indices_and_modern_missing_values() {
-    for modern in [false, true] {
-        let mut caller = function(vec![instruction(16, 0, 0, 0)], 3);
-        caller.modern_values = modern;
-        with_function_machine(&[caller], vec![None; 3], 0, None, |machine| unsafe {
-            let bytes = machine.native.buffers.copy_bytes(&[255], 1, 0).unwrap();
-            machine.assign(0, bytes).unwrap();
-            machine.assign(1, Value::Number(0.0)).unwrap();
-            let mut bits = 77;
-            let ctx = (machine as *mut Machine<'_>).cast::<Context>();
-            #[cfg(feature = "profiling")]
-            {
-                assert_eq!(uvm_aot_view_at_scalar(ctx, 2, 2 << 16, 11, &mut bits), OK);
-                assert_eq!(bits, 255f64.to_bits());
-            }
-            assert_eq!(uvm_aot_buffer_get_scalar(ctx, 1, 7, 2 << 16, 11, &mut bits), OK);
+fn buffer_scalar_respects_checked_indices_and_missing_values() {
+    let caller = function(vec![instruction(16, 0, 0, 0)], 3);
+    with_function_machine(&[caller], vec![None; 3], 0, None, |machine| unsafe {
+        let bytes = machine.native.buffers.copy_bytes(&[255], 1, 0).unwrap();
+        machine.assign(0, bytes).unwrap();
+        machine.assign(1, Value::Number(0.0)).unwrap();
+        let mut bits = 77;
+        let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+        #[cfg(feature = "profiling")]
+        {
+            assert_eq!(uvm_aot_view_at_scalar(ctx, 2, 2 << 16, 11, &mut bits), OK);
             assert_eq!(bits, 255f64.to_bits());
-            assert_eq!(machine.try_number(1), Some(255.0));
-            for (tag, status) in [(11, SCALAR_MISMATCH), (SCALAR_OPTIONAL | 11, SCALAR_NULLISH)] {
-                assert_eq!(uvm_aot_buffer_get_scalar(ctx, 2, 7, 2 << 16, tag, &mut bits), status);
-                assert_eq!(machine.registers[2], Some(if modern { Value::Undefined } else { Value::Null }));
-                assert_eq!(bits, 255f64.to_bits());
-            }
-            machine.assign(2, Value::Bool(false)).unwrap();
-            assert_eq!(uvm_aot_buffer_get_scalar(ctx, 2, 36, 2 << 16, 11, &mut bits), TRAP);
-            assert_eq!(machine.try_bool(2), Some(false));
+        }
+        assert_eq!(uvm_aot_buffer_get_scalar(ctx, 1, 7, 2 << 16, 11, &mut bits), OK);
+        assert_eq!(bits, 255f64.to_bits());
+        assert_eq!(machine.try_number(1), Some(255.0));
+        for (tag, status) in [(11, SCALAR_MISMATCH), (SCALAR_OPTIONAL | 11, SCALAR_NULLISH)] {
+            assert_eq!(uvm_aot_buffer_get_scalar(ctx, 2, 7, 2 << 16, tag, &mut bits), status);
+            assert_eq!(machine.registers[2], Some(Value::Undefined));
             assert_eq!(bits, 255f64.to_bits());
-            #[cfg(feature = "profiling")]
-            assert_eq!(machine.native.profiler.buffer_reads.rows()
-                .map(|(name, n, samples, _)| (name, n, samples)).collect::<Vec<_>>(),
-                [("index", 0, 0), ("data-view", 0, 0), ("register", 1, 1), ("general", 4, 1)]);
-        });
-    }
+        }
+        machine.assign(2, Value::Bool(false)).unwrap();
+        assert_eq!(uvm_aot_buffer_get_scalar(ctx, 2, 36, 2 << 16, 11, &mut bits), TRAP);
+        assert_eq!(machine.try_bool(2), Some(false));
+        assert_eq!(bits, 255f64.to_bits());
+        #[cfg(feature = "profiling")]
+        assert_eq!(machine.native.profiler.buffer_reads.rows()
+            .map(|(name, n, samples, _)| (name, n, samples)).collect::<Vec<_>>(),
+            [("index", 0, 0), ("data-view", 0, 0), ("register", 1, 1), ("general", 4, 1)]);
+    });
 }
 
 #[test]
@@ -1478,7 +1475,6 @@ fn guarded_scalar_array_store_keeps_exact_quota_failure_and_gc_invalidation() {
 fn owned_call_arguments_keep_string_storage_and_async_result_identity() {
     let mut target = function(vec![instruction(16, 0, 0, 0)], 1);
     target.arity = 1;
-    target.modern_values = true;
     for asynchronous in [false, true] {
         with_function_machine(&[target.clone()], vec![None], 0, None, |machine| {
             let text = crate::text::Str::from("owned call argument".repeat(128));
@@ -1534,7 +1530,6 @@ fn owned_call_arguments_and_unused_extras_remain_gc_roots_during_callee() {
     }
     let mut target = function(vec![instruction(16, 0, 0, 0)], 1);
     target.arity = 1;
-    target.modern_values = true;
     let compiled = unsafe { CompiledProgram::new(0, vec![collect_in_callee]) };
     with_function_machine(&[target], vec![None], 0, Some(&compiled), |machine| {
         let used = machine.native.values.new_array(Vec::new(), 0).unwrap();
@@ -1593,7 +1588,6 @@ fn synchronous_receiver_calls_preserve_bounds_with_captures_returns_and_throws()
             target.arity = 4;
             target.captures = 1;
             target.receives_this = true;
-            target.modern_values = true;
             let compiled = unsafe {
                 CompiledProgram::new(0, vec![if throws { store_throw } else { store_return }])
             };
@@ -1676,7 +1670,6 @@ fn synchronous_allocating_calls_return_invalidation_on_success_and_throw() {
                 2,
             );
             target.arity = 1;
-            target.modern_values = true;
             let compiled = unsafe {
                 CompiledProgram::new(0, vec![if throws { array_throw } else { array_return }])
             };
@@ -1719,7 +1712,6 @@ fn synchronous_frame_entry_refreshes_stale_bounds_and_charges_captured_arguments
     let mut target = function(vec![instruction(16, 1, 0, 0)], 2);
     target.arity = 2;
     target.captures = 1;
-    target.modern_values = true;
     with_function_machine(&[target], vec![None; 2], 0, None, |machine| {
         let callable = machine
             .native
@@ -1791,7 +1783,6 @@ fn async_await_reuses_owner_bound_only_for_direct_uncharged_completions() {
         let mut target = function(vec![instruction(16, 0, 0, 0)], 1);
         target.arity = 1;
         target.is_async = true;
-        target.modern_values = true;
         with_function_machine(&[target], vec![None; 2], 0, native.then_some(&compiled), |m| {
             let next = m.native.asynchronous.callable(async_state::Callable::Function {
                 function: 0,
@@ -1831,7 +1822,6 @@ fn async_await_counter_updates_and_direct_calls_preserve_safe_owner_headroom() {
     let mut target = function(vec![instruction(16, 0, 0, 0)], 1);
     target.arity = 1;
     target.is_async = true;
-    target.modern_values = true;
     with_function_machine(&[target], vec![None; 4], 0, None, |m| {
         let cell = m.native.asynchronous.cell(Value::String("old".into())).unwrap();
         m.assign(0, cell).unwrap();
@@ -1989,7 +1979,6 @@ fn async_await_exports_the_saved_frame_bound_only_on_suspension() {
         let mut target = function(code, 2);
         target.arity = 1;
         target.is_async = true;
-        target.modern_values = true;
         with_function_machine(&[target], vec![None; 2], 0, None, |m| {
             m.retained_storage = Some(1024);
             let promise = m.call_values(0, vec![Value::String("live".into())], true).unwrap();
@@ -2011,7 +2000,6 @@ fn async_await_saved_and_wrapped_roots_are_both_charged_before_resuming() {
     for headroom in [7, 8, 48] {
         let mut target = function(vec![instruction(42, 1, 0, 0), instruction(16, 1, 0, 0)], 2);
         target.is_async = true;
-        target.modern_values = true;
         let slots = vec![Some(Value::String("live".into())), Some(Value::String("".into()))];
         with_function_machine(&[target], slots, 0, None, |m| {
             m.completion = Some(m.native.asynchronous.promise().unwrap());
@@ -2030,7 +2018,6 @@ fn async_child_suspends_in_its_task_and_leaves_the_owner_prefix_intact() {
     let mut child = function(vec![instruction(42, 1, 0, 0), instruction(16, 1, 0, 0)], 16);
     child.arity = 1;
     child.is_async = true;
-    child.modern_values = true;
     child.suspension_masks = vec![aot::SuspendMask { pc: 0, first: 0, dead: 0xffff }].into_boxed_slice();
     let owner = Value::String("parent".into());
     with_function_machine(&[child], vec![Some(owner.clone()); 16], 0, None, |m| {
@@ -2053,7 +2040,6 @@ fn async_await_only_keeps_a_small_parent_dense_for_its_own_ready_child() {
         let mut target = function(vec![instruction(42, 1, 0, 0), instruction(16, 1, 0, 0)], len);
         target.arity = 1;
         target.is_async = true;
-        target.modern_values = true;
         with_function_machine(&[target], vec![None; len], 0, None, |m| {
             m.completion = Some(m.native.asynchronous.promise().unwrap());
             m.turn_jobs = 3;
@@ -2091,7 +2077,6 @@ fn async_await_executor_rejection_replaces_the_intermediate_call_bound() {
     let mut target = function(vec![instruction(27, 0, 0, 0)], 3);
     target.arity = 3;
     target.captures = 1;
-    target.modern_values = true;
     with_function_machine(&[target], vec![None; 2], 0, None, |m| {
         let executor = m.native.asynchronous.callable(async_state::Callable::Function {
             function: 0,
@@ -2115,7 +2100,6 @@ fn async_rest_and_resolver_invocations_do_not_reuse_synchronous_bounds() {
         target.arity = 1;
         target.is_async = asynchronous;
         target.rest_index = rest.then_some(0);
-        target.modern_values = true;
         with_function_machine(&[target], vec![None], 0, None, |machine| {
             let callable = machine
                 .native

@@ -15,7 +15,6 @@ pub(super) fn function(code: Vec<Instruction>, registers: usize) -> Function {
         is_generator: false,
         receives_this: false,
         rest_index: None,
-        modern_values: false,
         machine_numbers: false,
         name: "test".into(),
         registers,

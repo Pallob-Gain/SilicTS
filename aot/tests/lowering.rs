@@ -21,7 +21,6 @@ fn source(code: &[(u8, usize, usize, usize)]) -> aot::Program {
             is_generator: false,
             receives_this: false,
             rest_index: None,
-            modern_values: false,
             code: code
                 .iter()
                 .map(|&(opcode, a, b, c)| Instruction { opcode, a, b, c })
@@ -444,7 +443,6 @@ fn ordinary_values_and_method_metadata_are_verified_and_use_native_helpers() {
         (16, 2, 0, 0),
         (16, 3, 0, 0),
     ]);
-    input.functions[0].modern_values = true;
     input.functions[0].handlers.push(Handler {
         start: 1,
         end: 3,
@@ -460,9 +458,6 @@ fn ordinary_values_and_method_metadata_are_verified_and_use_native_helpers() {
     assert!(llvm.contains("%thrown_1"));
     assert!(llvm.contains("%thrown_2"));
     assert!(!llvm.contains("interpret"));
-    let mut invalid = input.clone();
-    invalid.functions[0].modern_values = false;
-    assert!(Program::lower(invalid).is_err());
     for (opcode, b, c) in [
         (55, 999, 1 << 16),
         (55, 40, 2 << 16),
@@ -484,8 +479,7 @@ fn ordinary_values_and_method_metadata_are_verified_and_use_native_helpers() {
 
 #[test]
 fn promise_operation_metadata_is_checked_before_native_emission() {
-    let mut input = source(&[(59, 1, 2, 1 << 16), (16, 1, 0, 0)]);
-    input.functions[0].modern_values = true;
+    let input = source(&[(59, 1, 2, 1 << 16), (16, 1, 0, 0)]);
     let program = Program::lower(input.clone()).unwrap();
     let llvm = emit_llvm(&program, "x86_64-pc-windows-msvc").unwrap();
     assert!(llvm.contains("call i32 @uvm_aot_promise_op(ptr %ctx, i32 1, i32 2, i32 65536)"));
@@ -496,8 +490,6 @@ fn promise_operation_metadata_is_checked_before_native_emission() {
         invalid.functions[0].code[0].c = args;
         assert!(Program::lower(invalid).is_err());
     }
-    input.functions[0].modern_values = false;
-    assert!(Program::lower(input).is_err());
 }
 
 /// This test is enabled by the same pinned toolchain used by the CLI. Running

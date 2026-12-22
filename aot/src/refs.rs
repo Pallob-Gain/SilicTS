@@ -406,7 +406,7 @@ mod tests {
             verified_tags: vec![None; registers], suspensions: vec![], releases: vec![],
             bindings: Default::default(), captures: 0, is_async: false,
             is_generator: false, receives_this: false, rest_index: None,
-            modern_values: true, handlers: vec![],
+            handlers: vec![],
             blocks: vec![Block { pc: 0, operation, catch: None }],
         };
         Program {

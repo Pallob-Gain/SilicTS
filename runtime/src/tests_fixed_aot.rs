@@ -374,7 +374,7 @@ fn linked_prefix_skips_state_and_function_rows_in_one_seek() {
         + 4 * checked.states.len()
         + 8 * checked.functions.len();
     let mut source = Source(std::io::Cursor::new(wire), end as u64, 0);
-    let fixed = Package::from_execution_source::<false, false, true, false>(
+    let fixed = Package::from_execution_source::<false, true, false>(
         &mut source, true, &[], &[], Some((metadata, wire)), Some(pool.linked()), &[], None,
     ).unwrap();
     assert_eq!(source.2, 1);

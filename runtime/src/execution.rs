@@ -1615,7 +1615,7 @@ impl Machine<'_> {
 
     #[inline]
     fn buffer_result(&self, value: Value) -> Value {
-        if matches!(value, Value::Null) && self.functions[self.function_id].modern_values {
+        if matches!(value, Value::Null) {
             Value::Undefined
         } else {
             value
@@ -6383,7 +6383,6 @@ mod accounting_tests {
         let mut f = function(code, 1);
         f.arity = 1;
         f.is_async = true;
-        f.modern_values = true;
         let mut package = crate::tests::fixture();
         package.functions = vec![f];
         unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
@@ -6436,7 +6435,6 @@ mod accounting_tests {
         ], 256);
         f.arity = 1;
         f.is_async = true;
-        f.modern_values = true;
         f.handlers.push(crate::Handler { start: 2, end: 3, catch_pc: 5, register: 254 });
         prepare_handlers(&mut f).unwrap();
         verify_function_full(&f, 2, 0, None, 1, &[None], &[]).unwrap();

@@ -114,7 +114,6 @@ pub struct Function {
     pub is_generator: bool,
     pub receives_this: bool,
     pub rest_index: Option<usize>,
-    pub modern_values: bool,
     pub blocks: Vec<Block>,
     /// Original verified handlers; fixed firmware emits these as shared flash
     /// metadata, with a sparse map derived from each block's proven catch edge.
@@ -671,7 +670,6 @@ impl Program {
                     is_generator: function.is_generator,
                 receives_this: function.receives_this,
                 rest_index: function.rest_index,
-                modern_values: function.modern_values,
                 handlers: function.handlers.clone(),
                 blocks,
             });
@@ -753,8 +751,6 @@ impl Program {
                 || function
                     .rest_index
                     .is_some_and(|rest| rest < leading || rest + 1 != function.arity)
-                || (!function.modern_values
-                    && (function.receives_this || function.rest_index.is_some()))
             {
                 return Err("invalid AOT receiver or rest parameter metadata".into());
             }
@@ -910,8 +906,7 @@ impl Program {
                         }
                         if opcode == 55 {
                             let count = argument_window(c, function.registers)?;
-                            if !function.modern_values
-                                || (!machine && matches!(b, 219 | 225..=235))
+                            if (!machine && matches!(b, 219 | 225..=235))
                                 || !uvm_runtime::valid_value_operation(b, count)
                             {
                                 return Err(
@@ -920,9 +915,6 @@ impl Program {
                             }
                         }
                         if matches!(opcode, 56..=58) {
-                            if !function.modern_values {
-                                return Err("library calls require UVM13".into());
-                            }
                             register(b)?;
                             if opcode == 56 {
                                 register(c)?;
@@ -935,9 +927,7 @@ impl Program {
                         }
                         if opcode == 59 {
                             let count = argument_window(c, function.registers)?;
-                            if !function.modern_values
-                                || !uvm_runtime::valid_promise_operation(b, count)
-                            {
+                            if !uvm_runtime::valid_promise_operation(b, count) {
                                 return Err(
                                     "invalid AOT Promise operation or argument count".into()
                                 );
@@ -1106,7 +1096,7 @@ mod tag_tests {
             name: "ordinal".into(), registers: 6, arity: 3, captures: 0,
             verified_tags: vec![None; 6], suspensions: vec![], releases: vec![],
             bindings: Default::default(), is_async: false, is_generator: false,
-            receives_this: false, rest_index: None, modern_values: true, handlers: vec![],
+            receives_this: false, rest_index: None, handlers: vec![],
             blocks: [
                 make(0),
                 Value { opcode: 3, a: 4, b: 3, c: 0 },
@@ -1162,7 +1152,7 @@ mod tag_tests {
                 verified_tags: vec![None, Some(11), None, None, None, Some(11)],
                 suspensions: vec![], releases: vec![],
                 bindings: Default::default(), is_async: false, is_generator: false,
-                receives_this: false, rest_index: None, modern_values: true, handlers: vec![],
+                receives_this: false, rest_index: None, handlers: vec![],
                 blocks: ops.into_iter().enumerate()
                     .map(|(pc, operation)| Block { pc, operation, catch: None }).collect(),
             };
@@ -1204,7 +1194,6 @@ mod tag_tests {
                 is_generator: false,
                 receives_this: false,
                 rest_index: None,
-                modern_values: true,
                 code: vec![
                     Instruction { opcode: 72, a: 2, b: 0, c: 2 << 16 },
                     Instruction { opcode: 73, a: 3, b: 2, c: 11 << 16 | 1 },

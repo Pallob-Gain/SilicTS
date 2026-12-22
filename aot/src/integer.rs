@@ -859,7 +859,6 @@ mod tests {
                 is_generator: false,
                 receives_this: false,
                 rest_index: None,
-                modern_values: true,
                 handlers: Vec::new(),
                 blocks: operations
                     .into_iter()

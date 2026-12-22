@@ -774,7 +774,7 @@ mod size_tests {
             verified_tags: Vec::new(), suspensions: Vec::new(), releases: Vec::new(),
             bindings: Default::default(), captures: 0, is_async: !generator,
             is_generator: generator, receives_this: false, rest_index: None,
-            modern_values: true, handlers: Vec::new(), blocks: Vec::new(),
+            handlers: Vec::new(), blocks: Vec::new(),
         };
         for (pc, &operation) in ops.iter().enumerate() {
             f.blocks.push(ir::Block { pc, operation, catch: None });
@@ -1057,7 +1057,6 @@ mod size_tests {
                 is_generator: false,
                 receives_this: false,
                 rest_index: None,
-                modern_values: true,
                 handlers: Vec::new(),
                 blocks: vec![
                     ir::Block {
