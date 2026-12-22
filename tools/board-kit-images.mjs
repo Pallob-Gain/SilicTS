@@ -209,8 +209,10 @@ export async function buildImage(parent, spec) {
 	if (spec.testMode) flags.push('--test-mode');
 	if (spec.profile) flags.push('--profile');
 	const build = ['tools/silicts.mjs', 'build', spec.source, '--target', spec.target, '-o', pkg];
-	if (spec.external) build.push('--assets', 'external');
-	if (spec.source === silentMusicSource) build.push('--public-dir', 'examples/music/public');
+	// The bundled track does not fit beside the code in the application partition.
+	const silent = spec.source === silentMusicSource;
+	if (spec.external || silent) build.push('--assets', 'external');
+	if (silent) build.push('--public-dir', 'examples/music/public');
 	const node = (args, firmware = false) => runTool(process.execPath, args, {
 		cwd, stdio: 'inherit', env: imageEnvironment(spec, firmware),
 	});

@@ -340,6 +340,18 @@ this limitation when reporting the shorter event-processing phase. Evidence:
 `out/music-touch-before.json` and `out/music-touch-interrupt-final.json`.
 
 
+## Silent board fixture
+
+`silent.tsx` runs the player screens, WAV reader, spectrum and PCM queue code on
+the bundled track. It opens no codec, drive or network and reads no settings, so
+the speaker amplifier stays off. Use it to compare memory and redraw timing. It
+logs late chunks, not missed codec refills. The track needs external assets,
+because it does not fit beside the code in the application partition.
+
+```sh
+node tools/silicts.mjs build examples/music/silent.tsx --target ES3C28P --assets external --public-dir examples/music/public -o out/silent/silent.uvm
+```
+
 ## Current boundaries
 
 - One exclusive audio device; microphone recording and compressed playback do
