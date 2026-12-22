@@ -1897,13 +1897,22 @@ pub unsafe extern "C" fn uvm_aot_try_get_bool(
 /// Read it only on success. See the module's execution contract.
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_clock_i64(ctx: *mut Context, flags: u32, out: *mut i64) -> i32 {
+    if flags & CLOCK_WALL != 0 {
+        return wall_clock_i64(ctx, flags, out);
+    }
+    read_clock::<false>(ctx, flags, out)
+}
+
+// Keep the calendar path out of the monotonic helper's cache lines.
+#[inline(never)]
+unsafe fn wall_clock_i64(ctx: *mut Context, flags: u32, out: *mut i64) -> i32 {
+    read_clock::<true>(ctx, flags, out)
+}
+
+#[inline(always)]
+unsafe fn read_clock<const WALL: bool>(ctx: *mut Context, flags: u32, out: *mut i64) -> i32 {
     let mut time = 0;
-    let poll = flags & CLOCK_POLL != 0;
-    let status = if flags & CLOCK_WALL != 0 {
-        machine(ctx).read_clock_i64::<true>(poll, &mut time)
-    } else {
-        machine(ctx).read_clock_i64::<false>(poll, &mut time)
-    };
+    let status = machine(ctx).read_clock_i64::<WALL>(flags & CLOCK_POLL != 0, &mut time);
     if status == OK {
         out.write(time);
     }
@@ -2609,12 +2618,7 @@ fn await_general(m: &mut Machine<'_>, a: u32, b: u32, c: u32) -> i32 {
     let mode = if c >> 16 == (AWAIT_READY_PAIR >> 16) as u32 {
         AWAIT_READY_DISCARD
     } else { c as usize };
-    if matches!(mode, AWAIT_READY_DISCARD | AWAIT_READY_KEEP_ROOTS | AWAIT_READY_SCALAR_FRAME)
-        && m.decline_before_turn()
-    {
-        return SCALAR_DECLINED;
-    }
-    m.perform::<42>(a as usize, b as usize, mode)
+    m.await_preflight(a as usize, b as usize, mode)
 }
 
 operation!(uvm_aot_promise_new, 43);

@@ -1153,7 +1153,7 @@ fn gc_leaf_growth_cannot_hide_pressure_inside_a_quiet_window() {
             .map(|_| scalar_record(&mut native, &prototype))
             .collect();
         let weak = cycle(&mut native);
-        assert!(native.gc_allocations() < native.gc.quiet_until);
+        assert!(inside_window(&native));
         assert!(native.collect_cycles_if_needed());
         assert!(weak.upgrade().is_none());
         assert_eq!(native.gc.last.scanned_nodes, 1);
@@ -1809,7 +1809,7 @@ fn gc_scalar_proof_startup_completion_retires_without_graph_collection() {
     assert!(scheduler.rejected().is_none());
     assert!(scheduler.promises.is_empty());
     // Pressure from a backing store cannot make this program form cycles.
-    runtime.native.buffers.gc_requested = true;
+    runtime.native.buffers.gc_requested.set(true);
     assert!(!runtime.native.collect_cycles_if_needed());
     assert_eq!(runtime.collect_cycles(), CollectionStats::default());
     assert_eq!(runtime.memory_statistics().collection_attempts, 0);
@@ -1818,6 +1818,10 @@ fn gc_scalar_proof_startup_completion_retires_without_graph_collection() {
 }
 
 /// The collection rule as written before the quiet-window fast path.
+fn inside_window(native: &NativeState) -> bool {
+    native.gc.quiet_low.wrapping_sub(native.gc_allocations() as u32) as i32 > 0
+}
+
 fn original_gate(native: &NativeState) -> bool {
     let allocations = native.gc_allocations();
     let count = native.tracked_gc_nodes();
@@ -1829,7 +1833,7 @@ fn original_gate(native: &NativeState) -> bool {
             || native.generator_gc_stats().0 >= 248);
     let pressure = native.values.gc_requested.get()
         || native.asynchronous.gc_requested.get()
-        || native.buffers.gc_requested
+        || native.buffers.gc_requested.get()
         || node_pressure;
     if count == 0 {
         return false;
@@ -1903,7 +1907,7 @@ fn gc_gate_fast_path_matches_the_original_rule() {
                 }
             }
         }
-        quiet += usize::from(native.gc_allocations() < native.gc.quiet_until);
+        quiet += usize::from(inside_window(&native));
         let expected = original_gate(&native);
         let attempts = native.gc.attempts;
         native.collect_cycles_if_needed();
@@ -1927,12 +1931,12 @@ fn gc_private_waits_never_poll_but_garbage_between_them_stays_bounded() {
     native.collect_cycles();
     assert!(!native.collect_cycles_if_needed());
     assert!(native.gc_quiet());
-    let window = (native.gc.quiet_until, native.gc.attempts, native.asynchronous.allocations);
+    let window = (native.gc.quiet_low, native.gc.attempts, native.asynchronous.allocations);
     for _ in 0..100_000 {
         assert!(native.asynchronous.consume_ready_await(None).unwrap());
         assert!(!native.collect_cycles_if_needed());
     }
-    assert_eq!((native.gc.quiet_until, native.gc.attempts, native.asynchronous.allocations), window);
+    assert_eq!((native.gc.quiet_low, native.gc.attempts, native.asynchronous.allocations), window);
 
     // Every iteration drops an unreachable self-reference. Its own
     // allocation is what makes the next pass due.

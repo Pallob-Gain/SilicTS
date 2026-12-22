@@ -139,7 +139,7 @@ pub(super) fn bytes(value: &Value) -> Result<Bytes<'_>> {
 
 #[derive(Default)]
 pub(super) struct Registry {
-    pub(super) gc_requested: bool,
+    pub(super) gc_requested: super::gc::Request,
     backings: Vec<Weak<Backing>>,
     views: Vec<Weak<View>>,
 }
@@ -218,7 +218,7 @@ impl Registry {
                 MAX_STRING_STORAGE_BYTES * 3 / 4,
             )
         {
-            self.gc_requested = true;
+            self.gc_requested.set(true);
         }
         self.backings.retain(|b| b.strong_count() > 0);
         if length > MAX_BUFFER_BYTES {
@@ -1782,18 +1782,18 @@ mod tests {
             .operation_with(17, &alloc, Other::bounded(MAX_STRING_STORAGE_BYTES, &small))
             .unwrap();
         assert!(calls.get() > 0);
-        assert!(!registry.gc_requested);
+        assert!(!registry.gc_requested.get());
         // A real overflow fails and requests collection, as an exact budget does.
         let full = || MAX_STRING_STORAGE_BYTES;
         assert!(registry
             .operation_with(17, &alloc, Other::bounded(MAX_STRING_STORAGE_BYTES, &full))
             .is_err());
-        assert!(registry.gc_requested);
-        registry.gc_requested = false;
+        assert!(registry.gc_requested.get());
+        registry.gc_requested.set(false);
         assert!(registry
             .operation(17, &alloc, MAX_STRING_STORAGE_BYTES)
             .is_err());
-        assert!(registry.gc_requested);
+        assert!(registry.gc_requested.get());
     }
 
     #[test]

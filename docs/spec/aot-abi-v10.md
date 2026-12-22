@@ -678,8 +678,9 @@ place or parked. It advances the order counter only and never brings a
 collection closer. The managed allocation count covers registered
 Promises, cells and closures. A scalar-only edge may therefore carry its
 admission to another verified scalar-only site in the same frame until
-the turn ends. Control, collection pressure, due deadlines, job capacity,
-external storage and queue order still apply on each edge. Fresh
+the turn ends. Control, due deadlines, job capacity, external storage
+and queue order still apply on each edge. Admission checks collection
+pressure, and no operation on an admitted path can raise it. Fresh
 admission revokes the earlier one. A repeat consumes two order ticks. A
 saturated order cannot establish an idle checkpoint.
 

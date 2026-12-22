@@ -895,15 +895,14 @@ impl Machine<'_> {
         {
             self.retained_storage = None;
         }
+        if OPCODE == 42 {
+            return self.await_operation(a, b, c, false);
+        }
         #[cfg(feature = "threading")]
         {
             if self.native.threading.worker() && matches!(OPCODE, 1 | 2 | 19..=22 | 29..=32 | 34) {
                 return self
                     .trap(typed::panic::WORKER_RESOURCES);
-            }
-            if OPCODE == 42 && self.native.threading.holds_lock() {
-                return self
-                    .trap(typed::panic::LOCKED_AWAIT);
             }
             if OPCODE == 35 {
                 let Some(import) = self.imports.get(b).copied() else {
@@ -987,9 +986,6 @@ impl Machine<'_> {
             // Cell reads charge copies on assignment. The write path
             // invalidates both bounds before testing a larger payload.
             && !matches!(OPCODE, 38 | 39)
-            // A queued suspension adds the saved frame and wrapper charges.
-            // An in-place scalar resumption can only release old roots.
-            && OPCODE != 42
             // call_inputs transfers the bound through the callee's guards.
             // Adoption, rejection, charged settlements,
             // rest packing and resolvers all invalidate it explicitly.
@@ -1025,18 +1021,6 @@ impl Machine<'_> {
         if OPCODE == 55 {
             return match self.value_operation(a, b, c) {
                 Ok(()) => OK,
-                Err(error) => self.trap(error),
-            };
-        }
-        if OPCODE == 42 {
-            if !matches!(c, aot::AWAIT_READY_DISCARD | aot::AWAIT_READY_SCALAR_FRAME | aot::AWAIT_READY_KEEP_ROOTS) {
-                return self.await_with_payload(a, b, c);
-            }
-            // On a decline the native caller spills once, then enters the
-            // ordinary await with its original register and full release mask.
-            return match self.resume_discard_await(a, b, c) {
-                Ok(true) => OK,
-                Ok(false) => aot::SCALAR_DECLINED,
                 Err(error) => self.trap(error),
             };
         }

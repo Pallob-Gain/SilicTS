@@ -1098,14 +1098,18 @@ impl Machine<'_> {
         {
             // Admission proved the task and Promise capacity. A pure backedge
             // cannot enqueue, register, adopt, or move roots. The idle clock
-            // must still agree (including saturation), and external pressure
-            // and cancellation remain live at every edge.
+            // must still agree (including saturation), and cancellation
+            // remains live at every edge. Only a managed allocation or a
+            // growing store can request a collection, and no path between
+            // two admitted edges contains one. A due host tick leaves this
+            // path and polls the collector again.
             #[cfg(test)]
             if self.native.external_retained_storage_bytes() != 0 { return false; }
-            if !self.native.asynchronous.stable_checkpoint() { return false; }
-            debug_assert!(self.native.asynchronous.repeat_ready());
+            debug_assert!(self.native.gc_quiet());
             debug_assert!(self.await_storage_fits());
-            self.native.gc_still_quiet()
+            debug_assert!(!self.native.asynchronous.stable_checkpoint()
+                || self.native.asynchronous.repeat_ready());
+            self.native.asynchronous.stable_checkpoint()
         } else {
             self.admit_repeat()
         };
@@ -1201,18 +1205,39 @@ impl Machine<'_> {
         }
     }
 
-    // A child with no owner turn must spill. Decline a native probe
-    // before entering perform::<42> only if both preflight checks are
-    // known to be no-ops. The fully spilled await still registers its job.
-    #[inline]
-    pub(super) fn decline_before_turn(&mut self) -> bool {
-        if self.turn_jobs != 0 || !self.native.gc_quiet() { return false; }
+    // Native entry to opcode 42. One collector test serves the whole
+    // operation unless the owner allocates or waits in between.
+    #[inline(always)]
+    pub(super) fn await_preflight(&mut self, a: usize, b: usize, c: usize) -> i32 {
+        let quiet = self.native.gc_quiet();
+        if !quiet && self.native.collect_cycles_when_due() {
+            self.retained_storage = None;
+        }
+        self.await_operation(a, b, c, quiet)
+    }
+
+    // The caller has polled the collector. `quiet` also proves that the next
+    // poll is a no-op while no managed node or pressure request appears.
+    #[inline(always)]
+    pub(super) fn await_operation(&mut self, a: usize, b: usize, c: usize, quiet: bool) -> i32 {
         #[cfg(feature = "threading")]
-        if self.native.threading.holds_lock() { return false; }
-        self.repeat_admitted = false;
-        #[cfg(feature = "profiling")]
-        self.native.asynchronous.await_profile.record(AwaitOutcome::NoTurn);
-        true
+        if self.native.threading.holds_lock() {
+            return self.trap(typed::panic::LOCKED_AWAIT);
+        }
+        // On a decline the native caller spills once, then enters the
+        // ordinary await with its original register and full release mask.
+        if matches!(c, aot::AWAIT_READY_DISCARD | aot::AWAIT_READY_SCALAR_FRAME | aot::AWAIT_READY_KEEP_ROOTS) {
+            self.resume_discard_await(a, b, c, quiet)
+        } else {
+            self.await_with_payload(a, b, c)
+        }
+    }
+
+    // A fixed image is mounted without a budget and always runs native code.
+    #[inline(always)]
+    fn unbudgeted_native(&self) -> bool {
+        cfg!(all(target_os = "espidf", feature = "fixed-aot"))
+            || self.compiled.is_some() && self.budget == 0
     }
 
     // Only the poll owner can take this path. Initial application calls must
@@ -1244,15 +1269,15 @@ impl Machine<'_> {
     // frame detachment and queue construction. The ordinary opcode preflight
     // has already checked collection pressure and lock ownership.
     #[inline(always)]
-    fn resume_discard_await(&mut self, destination: usize, packed: usize, mode: usize) -> Result<bool> {
-        if !self.ready_owner() { return Ok(false); }
+    fn resume_discard_await(&mut self, destination: usize, packed: usize, mode: usize, quiet: bool) -> i32 {
+        if !self.ready_owner() { return aot::SCALAR_DECLINED; }
         let pc = self.failure_pc();
-        let scheduler = &mut self.native.asynchronous;
-        if self.compiled.is_none() || self.budget != 0 {
+        if !self.unbudgeted_native() {
             #[cfg(feature = "profiling")]
-            scheduler.await_profile.record(AwaitOutcome::Budget);
-            return Ok(false);
+            self.native.asynchronous.await_profile.record(AwaitOutcome::Budget);
+            return aot::SCALAR_DECLINED;
         }
+        let scheduler = &mut self.native.asynchronous;
         if self.resume == pc + 1 {
             return self.continue_repeated_discard(pc);
         }
@@ -1283,15 +1308,18 @@ impl Machine<'_> {
         #[cfg(feature = "profiling")]
         scheduler.await_profile.record(AwaitOutcome::NewSite);
         self.resume = pc + 1;
-        self.advance_await(pc, true)
+        self.advance_await(pc, true, quiet)
     }
 
     // The inline repeat probe already handles a quiet backedge. If it
     // declined, keep the full scheduler and pressure checks off first entry.
     #[inline(never)]
-    fn continue_repeated_discard(&mut self, pc: usize) -> Result<bool> {
-        if !self.native.asynchronous.consume_repeated_discard()? { return Ok(false); }
-        self.continue_await(pc)
+    fn continue_repeated_discard(&mut self, pc: usize) -> i32 {
+        match self.native.asynchronous.consume_repeated_discard() {
+            Ok(true) => self.continue_await(pc),
+            Ok(false) => aot::SCALAR_DECLINED,
+            Err(error) => self.trap(error),
+        }
     }
 
     // An admitted lone owner with a longer release mask has already paid
@@ -1299,19 +1327,29 @@ impl Machine<'_> {
     #[inline(never)]
     fn resume_shared_or_masked_discard(
         &mut self, pc: usize, destination: usize, packed: usize, mode: usize, consumed: bool,
-    ) -> Result<bool> {
+    ) -> i32 {
         let scheduler = &mut self.native.asynchronous;
-        if mode == aot::AWAIT_READY_SCALAR_FRAME {
+        if !consumed {
             // A shared registry still needs a complete sweep to prove
             // that subsequent scalar operations can skip pruning.
-            if !consumed && !scheduler.consume_scalar_transition()? { return Ok(false); }
+            let admitted = if mode == aot::AWAIT_READY_SCALAR_FRAME {
+                scheduler.consume_scalar_transition()
+            } else {
+                scheduler.consume_ready_await(None)
+            };
+            match admitted {
+                Ok(true) => {}
+                Ok(false) => return aot::SCALAR_DECLINED,
+                Err(error) => return self.trap(error),
+            }
+        }
+        #[cfg(feature = "profiling")]
+        let scheduler = &mut self.native.asynchronous;
+        if mode == aot::AWAIT_READY_SCALAR_FRAME {
             #[cfg(feature = "profiling")]
             scheduler.await_profile.record(AwaitOutcome::NewSite);
             self.resume = pc + 1;
             return self.continue_await(pc);
-        }
-        if !consumed && !scheduler.consume_ready_await(None)? {
-            return Ok(false);
         }
         // In mixed frames a prior move can leave a stale string
         // charge. Recompute it on the ordinary path in that case.
@@ -1327,16 +1365,16 @@ impl Machine<'_> {
         self.finish_ready_await(pc, destination, packed, mode, Value::Undefined)
     }
 
-    fn resume_ready_await(&mut self, destination: usize, packed: usize, mode: usize) -> Result<bool> {
+    fn resume_ready_await(&mut self, destination: usize, packed: usize, mode: usize) -> Result<i32> {
         if self.native.asynchronous.joining_private() {
-            if !self.ready_owner() { return Ok(false); }
-            let Some(value) = self.native.asynchronous.consume_immediate() else { return Ok(false) };
+            if !self.ready_owner() { return Ok(aot::SCALAR_DECLINED); }
+            let Some(value) = self.native.asynchronous.consume_immediate() else { return Ok(aot::SCALAR_DECLINED) };
             #[cfg(feature = "profiling")]
             self.native.asynchronous.await_profile.record(AwaitOutcome::NewSite);
-            return self.finish_ready_await(self.failure_pc(), destination, packed, mode, value);
+            return Ok(self.finish_ready_await(self.failure_pc(), destination, packed, mode, value));
         }
         let operand = if mode & aot::AWAIT_READY_WINDOW != 0 { packed & 255 } else { packed };
-        if !self.ready_owner() { return Ok(false); }
+        if !self.ready_owner() { return Ok(aot::SCALAR_DECLINED); }
         let pc = self.failure_pc();
         let scheduler = &mut self.native.asynchronous;
         let input = register(&self.registers, operand)?;
@@ -1349,13 +1387,13 @@ impl Machine<'_> {
                     && self.compiled.is_some() && self.budget == 0
                 {
                     if !scheduler.consume_repeated_discard()? {
-                        return Ok(false);
+                        return Ok(aot::SCALAR_DECLINED);
                     }
                     self.registers[destination] = Some(input.clone());
-                    return self.continue_await(pc);
+                    return Ok(self.continue_await(pc));
                 }
                 if !scheduler.consume_ready_await(None)? {
-                    return Ok(false);
+                    return Ok(aot::SCALAR_DECLINED);
                 }
                 input.clone()
             }
@@ -1368,23 +1406,23 @@ impl Machine<'_> {
                     } else {
                         AwaitOutcome::Rejected
                     });
-                    return Ok(false);
+                    return Ok(aot::SCALAR_DECLINED);
                 };
                 // Keep quota-bearing payloads on the normal transfer path.
                 if value.string_bytes() != 0 {
                     #[cfg(feature = "profiling")]
                     scheduler.await_profile.record(AwaitOutcome::String);
-                    return Ok(false);
+                    return Ok(aot::SCALAR_DECLINED);
                 }
                 if !scheduler.consume_ready_await(Some(promise))? {
-                    return Ok(false);
+                    return Ok(aot::SCALAR_DECLINED);
                 }
                 value
             }
             // No scalar-only continuation proof applies to a managed root.
             root if mode != aot::AWAIT_READY_REPEAT && await_reference(root) => {
                 if !scheduler.consume_ready_await(None)? {
-                    return Ok(false);
+                    return Ok(aot::SCALAR_DECLINED);
                 }
                 input.clone()
             }
@@ -1395,7 +1433,7 @@ impl Machine<'_> {
                 } else {
                     AwaitOutcome::Unsupported
                 });
-                return Ok(false);
+                return Ok(aot::SCALAR_DECLINED);
             }
         };
         #[cfg(feature = "profiling")]
@@ -1404,11 +1442,11 @@ impl Machine<'_> {
         } else {
             AwaitOutcome::NewSite
         });
-        self.finish_ready_await(pc, destination, packed, mode, value)
+        Ok(self.finish_ready_await(pc, destination, packed, mode, value))
     }
 
     #[inline]
-    fn finish_ready_await(&mut self, pc: usize, destination: usize, packed: usize, mode: usize, value: Value) -> Result<bool> {
+    fn finish_ready_await(&mut self, pc: usize, destination: usize, packed: usize, mode: usize, value: Value) -> i32 {
         #[cfg(feature = "profiling")]
         let start = AwaitStamp::start();
         // Decode a discard window only after admission. The discarded
@@ -1451,14 +1489,14 @@ impl Machine<'_> {
     }
 
     #[inline(always)]
-    fn continue_await(&mut self, pc: usize) -> Result<bool> {
-        self.advance_await(pc, false)
+    fn continue_await(&mut self, pc: usize) -> i32 {
+        self.advance_await(pc, false, false)
     }
 
     // Share the actual job boundary across all admissions. In particular
     // a second site should not fetch a different copy of the checkpoint.
     #[inline(never)]
-    fn advance_await(&mut self, pc: usize, _lone: bool) -> Result<bool> {
+    fn advance_await(&mut self, pc: usize, _lone: bool, _quiet: bool) -> i32 {
         self.turn_jobs -= 1;
         #[cfg(feature = "profiling")]
         self.native.profiler.leave();
@@ -1468,30 +1506,32 @@ impl Machine<'_> {
         }
         if let Err(error) = between_jobs(self.native) {
             self.set_failure(0, 0);
-            return Err(error);
+            return self.trap(error);
         }
         // Match a real resume's entry checkpoint before running any effect.
         self.set_failure(self.function_id, pc + 1);
         // The job and timer-root release have both taken effect. Reuse
         // the entry bound only after the mandatory platform and control
         // checks. On pressure, refresh normally without charging a new job.
+        // Neither a release nor a platform checkpoint allocates a managed
+        // node, so a quiet preflight still answers the collector poll.
+        debug_assert!(!_quiet || self.native.gc_quiet());
         #[cfg(not(any(feature = "threading", feature = "profiling")))]
-        if self.await_storage_fits() && self.native.gc_quiet() {
+        if self.await_storage_fits() && (_quiet || self.native.gc_quiet()) {
             // Both hold after all releases, so a following scalar repeat
-            // needs no second proof of either.
+            // needs no second proof of either. It rereads the checkpoint.
             self.repeat_admitted = _lone
-                && cfg!(any(test, all(target_os = "espidf", feature = "fixed-no-native-async")))
-                && self.base_depth == 0 && self.native.asynchronous.stable_checkpoint();
-            return Ok(true);
+                && cfg!(any(test, all(target_os = "espidf", feature = "fixed-no-native-async")));
+            return OK;
         }
         self.check_resumed_owner()
     }
 
     #[inline(never)]
-    fn check_resumed_owner(&mut self) -> Result<bool> {
+    fn check_resumed_owner(&mut self) -> i32 {
         #[cfg(feature = "threading")]
         if let Some(error) = self.native.threading.fatal() {
-            return Err(error.into());
+            return self.trap(error);
         }
         #[cfg(feature = "profiling")]
         let start = AwaitStamp::start();
@@ -1506,7 +1546,7 @@ impl Machine<'_> {
         if active + self.native.retained_storage_bound(&mut self.retained_storage) > MAX_STRING_STORAGE_BYTES
             && active + self.native.refresh_retained_storage_bound(&mut self.retained_storage) > MAX_STRING_STORAGE_BYTES
         {
-            return Err("live string storage exceeds 4 MiB".into());
+            return self.trap("live string storage exceeds 4 MiB");
         }
         #[cfg(feature = "profiling")]
         {
@@ -1514,7 +1554,7 @@ impl Machine<'_> {
             let depth = self.call_depth() as usize;
             self.native.profiler.enter(self.function_id, true, depth);
         }
-        Ok(true)
+        OK
     }
 
     // The suspension path builds a task and owns its register payload.
@@ -1598,12 +1638,11 @@ impl Machine<'_> {
     fn async_operation<const OPCODE: u8>(&mut self, a: usize, b: usize, c: usize) -> i32 {
         if OPCODE == 42 {
             match self.resume_ready_await(a, b, c) {
-                Ok(true) => return OK,
-                Ok(false) if matches!(c, aot::AWAIT_READY_ONLY | aot::AWAIT_READY_REPEAT)
-                    => return aot::SCALAR_DECLINED,
                 // A declined ready path has published no new owner. The
                 // queue path below accounts for the new roots when saved.
-                Ok(false) => {}
+                Ok(aot::SCALAR_DECLINED)
+                    if !matches!(c, aot::AWAIT_READY_ONLY | aot::AWAIT_READY_REPEAT) => {}
+                Ok(status) => return status,
                 Err(error) => return self.trap(error),
             }
         }
@@ -2365,9 +2404,12 @@ fn repeat_await_publishes_live_results_and_releases_old_payloads_at_new_sites() 
                     return TRAP;
                 }
                 frame.native.system.control = token;
+                // No admitted edge can raise pressure. A new admission checks it.
+                frame.repeat_admitted = false;
                 frame.native.asynchronous.gc_requested.set(true);
                 if frame.await_repeat_fast(1, 0, mode) { return TRAP; }
                 frame.native.asynchronous.gc_requested.set(false);
+                frame.repeat_admitted = true;
                 let bound = frame.retained_storage.take();
                 if frame.await_repeat_fast(1, 0, mode) { return TRAP; }
                 frame.retained_storage = Some(MAX_STRING_STORAGE_BYTES);
@@ -2444,10 +2486,11 @@ fn repeat_await_alternates_only_with_a_whole_frame_proof() {
             let next = pc as usize + 1;
             let jobs = frame.turn_jobs;
             let before = frame.native.asynchronous.counts();
-            let admitted = frame.repeat_admitted;
+            let admitted = std::mem::take(&mut frame.repeat_admitted);
             frame.native.asynchronous.gc_requested.set(true);
             if frame.await_repeat_fast(next, 0, AWAIT_READY_SCALAR_FRAME) { return TRAP; }
             frame.native.asynchronous.gc_requested.set(false);
+            frame.repeat_admitted = admitted;
             // At the first site only the other site's resume PC proves
             // the transition. A mismatch must consume no job or tick.
             let mode = if pc == 0 { AWAIT_READY_PAIR | 2 } else { AWAIT_READY_SCALAR_FRAME };
@@ -2465,8 +2508,8 @@ fn repeat_await_alternates_only_with_a_whole_frame_proof() {
                 return TRAP;
             }
         }
-        // Reuse the admission at the same site, only after checking
-        // an external stop request and each source of collection pressure.
+        // Reuse the admission at the same site, only after checking an
+        // external stop request. A new admission also checks pressure.
         if uvm_aot_tick(ctx, 0, 1) != OK { return TRAP; }
         let frame = &mut *ctx.cast::<Machine<'_>>();
         let jobs = frame.turn_jobs;
@@ -2474,10 +2517,12 @@ fn repeat_await_alternates_only_with_a_whole_frame_proof() {
         frame.native.system.control.cancel();
         if frame.await_repeat_fast(2, 0, AWAIT_READY_SCALAR_FRAME) { return TRAP; }
         frame.native.system.control = control;
+        if !std::mem::take(&mut frame.repeat_admitted) { return TRAP; }
         frame.native.asynchronous.gc_requested.set(true);
         if frame.await_repeat_fast(2, 0, AWAIT_READY_SCALAR_FRAME) { return TRAP; }
         frame.native.asynchronous.gc_requested.set(false);
-        if !frame.repeat_admitted || frame.turn_jobs != jobs
+        frame.repeat_admitted = true;
+        if frame.turn_jobs != jobs
             || !frame.await_repeat_fast(2, 0, AWAIT_READY_SCALAR_FRAME)
             || !frame.repeat_admitted || frame.turn_jobs + 1 != jobs
         { return TRAP; }
@@ -2761,9 +2806,11 @@ fn repeat_await_window_preserves_turn_limits_control_and_gc() {
         m.native.system.control.expire();
         if m.await_repeat_fast(1, 0, mode) { return TRAP; }
         m.native.system.control = control;
+        m.repeat_admitted = false;
         m.native.asynchronous.gc_requested.set(true);
         if m.await_repeat_fast(1, 0, mode) { return TRAP; }
         m.native.asynchronous.gc_requested.set(false);
+        m.repeat_admitted = true;
         m.native.async_due = Some(platform::AsyncCheckpointDue::constant(true));
         if m.await_repeat_fast(1, 0, mode) || m.native.asynchronous.counts() != before
             || m.turn_jobs != jobs || m.failure_pc() != 0 { return TRAP; }

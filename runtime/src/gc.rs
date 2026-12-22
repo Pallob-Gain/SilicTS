@@ -23,6 +23,26 @@ const ALLOCATION_INTERVAL: u64 = 64;
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 pub(super) const CONTAINER_PRESSURE: usize = 1008;
 
+/// A registry's request for an early collection, kept in one aligned word.
+/// Its weight closes the quiet window when the gate sums it with the counts.
+#[derive(Debug, Default)]
+pub(super) struct Request(std::cell::Cell<u32>);
+
+impl Request {
+    // Three pending requests and the allocations made since the last poll
+    // must stay below 2^31, half the range of the wrapping comparison.
+    const WEIGHT: u32 = 1 << 29;
+
+    #[inline(always)]
+    pub(super) fn set(&self, pending: bool) {
+        self.0.set(if pending { Self::WEIGHT } else { 0 });
+    }
+    #[cfg(test)]
+    pub(super) fn get(&self) -> bool {
+        self.0.get() != 0
+    }
+}
+
 // All whole-program proofs permit these UVM40 leaf operations. Buffer
 // selectors 58..=80 only read numeric lanes or search bytes. No stored
 // application edge can be created. Keep selector 56 and future selectors
@@ -451,9 +471,12 @@ pub(super) struct State {
     #[cfg(not(target_os = "espidf"))]
     pub(super) acyclic: bool,
     attempted_at: u64,
-    // Below this managed allocation count, and with no pressure flag set, the
-    // collection rule cannot start a collection (see collect_cycles_if_needed).
-    quiet_until: u64,
+    // Low word of the allocation count that ends the quiet window. Below it,
+    // and with no request pending, the collection rule cannot start a
+    // collection (see collect_cycles_if_needed). The rule places it at most
+    // 1,088 allocations ahead, and one owner operation cannot create 2^29
+    // nodes before the next poll, so the wrapping distance is exact.
+    quiet_low: u32,
     pub attempts: u64,
     pub completed: u64,
     pub deferred: u64,
@@ -1067,37 +1090,31 @@ impl NativeState {
         if self.gc.acyclic {
             return true;
         }
-        // Overflow saturates to u64::MAX, which is never inside a quiet
-        // window. Decline immediately instead of materializing that sum.
-        self.values.allocations.checked_add(self.asynchronous.allocations)
-            .and_then(|n| n.checked_add(self.generator_gc_stats().1))
-            .is_some_and(|n| n < self.gc.quiet_until)
-            && !self.gc_requested()
+        let requests = self.values.gc_requested.0.get()
+            + self.asynchronous.gc_requested.0.get()
+            + self.buffers.gc_requested.0.get();
+        self.gc.quiet_low.wrapping_sub(self.gc_low_allocations()).wrapping_sub(requests) as i32 > 0
+    }
+    #[inline(always)]
+    fn gc_low_allocations(&self) -> u32 {
+        (self.values.allocations as u32)
+            .wrapping_add(self.asynchronous.allocations as u32)
+            .wrapping_add(self.generator_gc_stats().1 as u32)
     }
     #[inline(always)]
     fn gc_requested(&self) -> bool {
-        self.values.gc_requested.get() || self.asynchronous.gc_requested.get() || self.buffers.gc_requested
+        self.values.gc_requested.0.get()
+            | self.asynchronous.gc_requested.0.get()
+            | self.buffers.gc_requested.0.get() != 0
     }
 
-    // A proven scalar backedge creates no managed node, so a quiet window
-    // that admitted it stays open. Only a pressure request can close it.
-    #[inline(always)]
-    pub(super) fn gc_still_quiet(&self) -> bool {
-        #[cfg(not(target_os = "espidf"))]
-        if self.gc.acyclic {
-            return true;
-        }
-        let quiet = !self.gc_requested();
-        debug_assert!(!quiet || self.gc_quiet());
-        quiet
-    }
     #[inline(always)]
     pub(super) fn collect_cycles_if_needed(&mut self) -> bool {
         !self.gc_quiet() && self.collect_cycles_when_due()
     }
     #[cold]
     #[inline(never)]
-    fn collect_cycles_when_due(&mut self) -> bool {
+    pub(super) fn collect_cycles_when_due(&mut self) -> bool {
         let allocations = self.gc_allocations();
         let count = self.tracked_gc_nodes();
         let containers = self.values.container_slots();
@@ -1110,10 +1127,7 @@ impl NativeState {
                 || self.asynchronous.closures.len() >= 248
                 || self.asynchronous.promises.len() >= 248
                 || self.generator_gc_stats().0 >= 248);
-        let pressure = self.values.gc_requested.get()
-            || self.asynchronous.gc_requested.get()
-            || self.buffers.gc_requested
-            || node_pressure;
+        let pressure = self.gc_requested() || node_pressure;
         if count == 0
             || !pressure
                 && (count < 64
@@ -1148,11 +1162,13 @@ impl NativeState {
                 .attempted_at
                 .saturating_add(ALLOCATION_INTERVAL)
                 .max(allocations.saturating_add(64usize.saturating_sub(count) as u64));
-            self.gc.quiet_until = if allocations < self.gc.attempted_at {
+            // A saturated count leaves an empty window.
+            let window = if allocations < self.gc.attempted_at {
                 0
             } else {
-                skipping.min(allocations.saturating_add(headroom as u64))
+                skipping.min(allocations.saturating_add(headroom as u64)) - allocations
             };
+            self.gc.quiet_low = self.gc_low_allocations().wrapping_add(window as u32);
             return false;
         }
         self.collect_cycles().reclaimed_nodes != 0
@@ -1162,12 +1178,12 @@ impl NativeState {
         if self.gc.acyclic {
             return CollectionStats::default();
         }
-        self.gc.quiet_until = 0;
+        self.gc.quiet_low = self.gc_low_allocations();
         self.gc.attempted_at = self.gc_allocations();
         self.gc.attempts = self.gc.attempts.saturating_add(1);
         self.values.gc_requested.set(false);
         self.asynchronous.gc_requested.set(false);
-        self.buffers.gc_requested = false;
+        self.buffers.gc_requested.set(false);
         // Reclaimed cycles lower the exact figure; rescan at the next use.
         self.values.forget_storage_bound();
         let mut graph = Graph::default();
@@ -1212,11 +1228,11 @@ impl NativeState {
         true
     }
     #[inline(always)]
-    pub(super) fn gc_still_quiet(&self) -> bool {
-        true
+    pub(super) fn collect_cycles_if_needed(&mut self) -> bool {
+        false
     }
     #[inline(always)]
-    pub(super) fn collect_cycles_if_needed(&mut self) -> bool {
+    pub(super) fn collect_cycles_when_due(&mut self) -> bool {
         false
     }
 }
@@ -1262,48 +1278,80 @@ impl Runtime {
 
 #[cfg(all(test, not(target_os = "espidf")))]
 #[test]
-fn quiet_check_matches_saturating_allocation_counts() {
-    let mut native = NativeState::default();
-    let limits = [0, 1, u64::from(u32::MAX), 1 << 32, u64::MAX - 1, u64::MAX];
+fn quiet_window_is_exact_where_the_low_words_wrap_or_the_counts_saturate() {
+    let low = u64::from(u32::MAX);
     for (values, promises, generators) in [
-        (0, 0, 0), (1, 2, 3), (u64::from(u32::MAX), 1, 2),
-        (u64::MAX, 1, 0), (u64::MAX - 1, 1, 1), (0, 1, u64::MAX - 2),
+        (0, 0, 0), (1, 2, 3), (1 << 31, 0, 0), ((1 << 31) - 20, 0, 0), (low, 1, 2), (low - 20, 0, 0),
+        (low - 8, low - 8, 0), (low << 7, 5, low), (u64::MAX, 1, 0), (u64::MAX, u64::MAX, u64::MAX),
+        (u64::MAX - 1, 1, 1), (u64::MAX - 40, 1, 0), (0, 1, u64::MAX - 2),
     ] {
+        let mut native = NativeState::default();
         native.values.allocations = values;
         native.asynchronous.allocations = promises;
         native.generators.allocations = generators;
-        for limit in limits {
-            native.gc.quiet_until = limit;
-            assert_eq!(native.gc_quiet(), native.gc_allocations() < limit);
+        let start = native.gc_allocations();
+        native.collect_cycles();
+        assert!(!native.gc_quiet());
+        // An empty heap is quiet for 64 allocations, or up to saturation.
+        assert!(!native.collect_cycles_if_needed());
+        for step in 0..=3 * ALLOCATION_INTERVAL {
+            let open = start.saturating_add(step) < start.saturating_add(ALLOCATION_INTERVAL);
+            assert_eq!(native.gc_quiet(), open, "{values} {promises} {generators} {step}");
+            let count = match step % 3 {
+                0 => &mut native.values.allocations,
+                1 => &mut native.asynchronous.allocations,
+                _ => &mut native.generators.allocations,
+            };
+            *count = count.saturating_add(1);
         }
     }
 }
 
 #[cfg(all(test, not(target_os = "espidf")))]
 #[test]
-fn repeat_gc_gate_stays_open_until_a_managed_allocation_or_pressure() {
+fn pending_requests_close_the_quiet_window_at_every_reachable_distance() {
+    let mut native = NativeState::default();
+    let allocations = 7u32;
+    native.values.allocations = allocations.into();
+    // Any distance a poll can see: the longest window, and 2^29 - 1
+    // allocations made by one operation after the window closed.
+    for distance in [1088, 1, 0, -1, -64, 1 - (1 << 29)] {
+        native.gc.quiet_low = allocations.wrapping_add_signed(distance);
+        for pending in 0..8 {
+            native.values.gc_requested.set(pending & 1 != 0);
+            native.asynchronous.gc_requested.set(pending & 2 != 0);
+            native.buffers.gc_requested.set(pending & 4 != 0);
+            assert_eq!(native.gc_requested(), pending != 0);
+            assert_eq!(native.gc_quiet(), distance > 0 && pending == 0, "{distance} {pending}");
+        }
+    }
+}
+
+#[cfg(all(test, not(target_os = "espidf")))]
+#[test]
+fn quiet_window_stays_open_until_a_managed_allocation_or_pressure() {
     let mut native = NativeState::default();
     native.asynchronous.allocations = 1;
-    native.gc.quiet_until = 2;
+    native.gc.quiet_low = 2;
     for _ in 0..1000 {
         native.asynchronous.register_private_wait().unwrap();
-        assert!(native.gc_quiet() && native.gc_still_quiet());
+        assert!(native.gc_quiet());
     }
     native.values.gc_requested.set(true);
-    assert!(!native.gc_quiet() && !native.gc_still_quiet());
+    assert!(!native.gc_quiet());
     native.values.gc_requested.set(false);
     native.asynchronous.gc_requested.set(true);
-    assert!(!native.gc_quiet() && !native.gc_still_quiet());
+    assert!(!native.gc_quiet());
     native.asynchronous.gc_requested.set(false);
-    native.buffers.gc_requested = true;
-    assert!(!native.gc_quiet() && !native.gc_still_quiet());
+    native.buffers.gc_requested.set(true);
+    assert!(!native.gc_quiet());
     native.gc.acyclic = true;
-    assert!(native.gc_quiet() && native.gc_still_quiet());
+    assert!(native.gc_quiet());
     native.gc.acyclic = false;
-    native.buffers.gc_requested = false;
+    native.buffers.gc_requested.set(false);
     let _promise = native.asynchronous.promise().unwrap();
     assert!(!native.gc_quiet());
-    assert_eq!((native.gc.quiet_until, native.gc_allocations()), (2, 2));
+    assert_eq!((native.gc.quiet_low, native.gc_allocations()), (2, 2));
 }
 
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]

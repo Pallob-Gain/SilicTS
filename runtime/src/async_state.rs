@@ -989,7 +989,7 @@ pub(super) struct Scheduler {
     /// Registered managed nodes: Promises, cells and closures. A private
     /// wait or a parked frame creates no node or edge and is not counted.
     pub(super) allocations: u64,
-    pub(super) gc_requested: std::cell::Cell<bool>,
+    pub(super) gc_requested: super::gc::Request,
     gc_checked_bytes: std::cell::Cell<usize>,
     gc_checked_allocations: std::cell::Cell<u64>,
     /// The last storage scan, plus known direct growth from queued awaits.
