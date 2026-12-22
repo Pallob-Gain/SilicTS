@@ -76,30 +76,43 @@ pub(crate) fn string_end(bytes: &[u8], pos: usize) -> usize {
 // The lowest flagged lane is exact even though higher ones are not: only a
 // flagged lane can borrow from the next one, so nothing below it did.
 const ASCII_WORDS: usize = 8;
+
+// The bytes ahead of the first aligned word. Ordinary string blocks have
+// none, but a thread message packs its texts without padding.
+#[cold]
+#[inline(never)]
+fn unaligned_ascii(prefix: &[u8], start: usize) -> usize {
+    let plain = |&b: &u8| b < 0x80 && advance::<false>(b);
+    prefix[start..].iter().position(|b| !plain(b)).map_or(prefix.len(), |n| start + n)
+}
+
 #[inline]
 pub(crate) fn ascii_end(bytes: &[u8], start: usize) -> usize {
     // SAFETY: every bit pattern is a valid u32, and align_to returns only
     // complete aligned groups borrowed from this immutable slice.
     let (prefix, words, _) = unsafe { bytes.align_to::<u32>() };
     let mut pos = start;
-    if let Some(at) = start.checked_sub(prefix.len()) {
-        // Load the group that holds the first byte. It may begin with
-        // earlier bytes of this same slice. Replace them with spaces.
-        let mut index = at / 4;
-        let limit = words.len().min(index + ASCII_WORDS);
-        let skipped = (1u32 << (at % 4 * 8)) - 1;
-        let mut ignore = skipped & 0x2020_2020;
-        let mut keep = !skipped;
-        while index < limit {
-            let flags = string_flags(words[index] & keep | ignore) & HI;
-            let base = prefix.len() + 4 * index;
-            if flags != 0 { return base + flags.trailing_zeros() as usize / 8; }
-            index += 1;
-            pos = base + 4;
-            (keep, ignore) = (u32::MAX, 0);
-        }
-        if index < words.len() { return pos; }
+    if start < prefix.len() {
+        pos = unaligned_ascii(prefix, start);
+        if pos < prefix.len() { return pos; }
     }
+    // Load the group that holds the first byte. It may begin with earlier
+    // bytes of this same slice. Replace them with spaces.
+    let at = pos - prefix.len();
+    let mut index = at / 4;
+    let limit = words.len().min(index + ASCII_WORDS);
+    let skipped = (1u32 << (at % 4 * 8)) - 1;
+    let mut ignore = skipped & 0x2020_2020;
+    let mut keep = !skipped;
+    while index < limit {
+        let flags = string_flags(words[index] & keep | ignore) & HI;
+        let base = prefix.len() + 4 * index;
+        if flags != 0 { return base + flags.trailing_zeros() as usize / 8; }
+        index += 1;
+        pos = base + 4;
+        (keep, ignore) = (u32::MAX, 0);
+    }
+    if index < words.len() { return pos; }
     while bytes.get(pos).is_some_and(|&b| b < 0x80 && advance::<false>(b)) { pos += 1; }
     pos
 }
@@ -393,6 +406,40 @@ mod tests {
                             }
                             let expected = bytes[start..].iter().position(|&b| !advance::<false>(b));
                             assert_eq!(string_end(bytes, start), expected.map_or(bytes.len(), |n| start + n));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_scan_reads_words_when_the_text_itself_starts_unaligned() {
+        // Backed by words so that every offset has a known alignment.
+        let words = [u32::from_ne_bytes(*b"text"); 64];
+        // SAFETY: a borrowed word array viewed as its own bytes.
+        let (_, block, _) = unsafe { words.align_to::<u8>() };
+        for origin in 0..8 {
+            for start in 0..8 {
+                let bytes = &block[origin..];
+                let at = ascii_end(bytes, start);
+                // A plain run ends at the window. A byte loop would not stop
+                // before the end of the text.
+                assert_eq!(bytes[at..].as_ptr().addr() % 4, 0, "{origin} {start}");
+                assert!((4 * ASCII_WORDS - 3..=4 * ASCII_WORDS + 3).contains(&(at - start)), "{origin} {start} {at}");
+                assert_eq!(string_end(bytes, start), bytes.len());
+            }
+        }
+        // Every stop position and length, for each origin of the slice.
+        for origin in 0..4 {
+            for len in 0..=24 {
+                for special in [b'"', b'\\', 0, 31, 0x80, 0xc3, 0xff] {
+                    for tail in 0..=5 {
+                        let mut input = vec![b'#'; origin + len + tail];
+                        if tail > 0 { input[origin + len] = special; }
+                        let bytes = &input[origin..];
+                        for start in 0..=len {
+                            assert_eq!(ascii_end(bytes, start), len, "{origin} {len} {special} {tail} {start}");
                         }
                     }
                 }
