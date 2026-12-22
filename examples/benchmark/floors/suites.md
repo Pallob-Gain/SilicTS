@@ -39,7 +39,7 @@ For separate captures the report says that they come from outside the session. A
 
 ## What stays in the loop
 
-Each loop has the operation count of the source. An empty compiler barrier keeps the sum alive, so no loop becomes a formula. GCC does not form a zero-overhead loop around such a barrier, which can cost C one or two cycles per iteration. Loops over 256 elements use one barrier per pass instead, except `array-index-write`.
+Each loop has the operation count of the source. An empty compiler barrier keeps the sum alive, so GCC folds no loop that SilicTS runs. GCC does not form a zero-overhead loop around such a barrier, which can cost C one or two cycles per iteration. Loops over 256 elements use one barrier per pass instead, except `array-index-write`.
 
 The plain rows do what the compiled SilicTS loops do. This was read from the disassembled SilicTS images of commit `2b8ab33db`. SilicTS reads and compares the string, stores the field and reads both bytes of `buffer-readInt16LE` on every iteration, and so do the ports. It moves the work of these nine cases out of the loop, and so do the ports:
 
