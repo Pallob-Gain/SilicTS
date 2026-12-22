@@ -83,6 +83,10 @@ function keys(round) {
 		add('name-each', passes * length);
 		add('map-each', mixed);
 		add('set-each', passes * even);
+		// The last pass leaves the row index plus passes - 1.
+		add('dense-replace', 2 * size + passes - 2);
+		add('dense-readd', size);
+		add('id-replace', size + passes - 1);
 	}
 	return totals;
 }

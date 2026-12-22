@@ -2522,28 +2522,29 @@ impl Machine<'_> {
             }
             if dst & aot::GC_FRESH != 0 { return self.insert_i32_checked::<OP>(dst, source, key, item, hint); }
         }
-        let status = self.insert_i32_row(dst, source, key, item, hint | if OP == 168 { ROW_IS_SET } else { 0 });
+        let status = self.insert_i32_row::<OP>(dst, source, key, item, hint);
         if status != aot::SCALAR_DECLINED { return status; }
         self.insert_i32_checked::<OP>(dst & !aot::SAME_RECEIVER, source, key, item, hint)
     }
 
-    // One short body for the repeated insertions of Map and Set, under the
-    // cached storage bound. A refusal changes no row, owner or bound and
-    // leaves a due collection to the checked path, which then performs the
-    // whole insertion once.
+    // The repeated insertions of a Map or Set, under the cached storage
+    // bound. Each entry point holds its own copy, so replacing an existing
+    // row makes no further call. A refusal changes no row, owner or bound
+    // and leaves a due collection to the checked path, which then performs
+    // the whole insertion once.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
-    #[inline(never)]
-    fn insert_i32_row(&mut self, dst: usize, source: usize, key: u32, item: u32, hint: usize) -> i32 {
+    #[inline(always)]
+    fn insert_i32_row<const OP: usize>(
+        &mut self, dst: usize, source: usize, key: u32, item: u32, hint: usize,
+    ) -> i32 {
         if dst & aot::GC_FRESH == 0 && !self.native.gc_quiet_after(0) { return aot::SCALAR_DECLINED; }
         // The fixed emitter proves identical owners across every incoming
         // edge. Retain the source slot even then for snapshot fallback.
         let same = cfg!(all(target_os = "espidf", feature = "fixed-aot")) && dst & aot::SAME_RECEIVER != 0;
         let dst = dst & !(aot::SAME_RECEIVER | aot::GC_FRESH);
         let Some(cached) = self.retained_storage else { return aot::SCALAR_DECLINED };
-        let is_set = hint & ROW_IS_SET != 0;
-        let owner = |slot: usize| match self.registers.get(slot) {
-            Some(Some(Value::Map(table))) if !is_set => Some(table),
-            Some(Some(Value::Set(table))) if is_set => Some(table),
+        let owner = |slot: usize| match (OP, self.registers.get(slot)) {
+            (162, Some(Some(Value::Map(table)))) | (168, Some(Some(Value::Set(table)))) => Some(table),
             _ => None,
         };
         let Some(table) = owner(source) else { return aot::SCALAR_DECLINED };
@@ -2552,13 +2553,13 @@ impl Machine<'_> {
             let used = *self.live_strings + self.invocation.register_strings + self.suspended_strings
                 + cached + self.native.external_retained_storage_bytes();
             let Ok(mut rows) = table.try_borrow_mut() else { return aot::SCALAR_DECLINED };
-            if let Some(growth) = rows.append_i32(&self.native.values, used, key, item, is_set) {
+            if let Some(growth) = rows.append_i32(&self.native.values, used, key, item, OP == 168) {
                 drop(rows);
                 self.retained_storage = Some(cached + growth);
                 return OK;
             }
         }
-        self.insert_i32_general(dst, source, key, item, hint)
+        self.insert_i32_general(dst, source, key, item, hint | if OP == 168 { ROW_IS_SET } else { 0 })
     }
 
     // First rows, physical growth and probed keys, still without a Value.
@@ -4711,7 +4712,11 @@ mod accounting_tests {
             with_constants(&mut native, &[], &[], |m| {
                 if is_set { m.build_collection::<167>(0, 0).unwrap(); }
                 else { m.build_collection::<160>(0, 0).unwrap(); }
-                let flags = 0x10006 | if is_set { ROW_IS_SET } else { 0 };
+                let row = |m: &mut Machine<'_>, item: u32| if is_set {
+                    m.insert_i32_row::<168>(1, 0, key as u32, item, 0x10006)
+                } else {
+                    m.insert_i32_row::<162>(1, 0, key as u32, item, 0x10006)
+                };
                 let insert = |m: &mut Machine<'_>| if is_set {
                     m.collection_insert_i32::<168>(1, 0, key as u32, 0, 0x10006)
                 } else {
@@ -4724,9 +4729,9 @@ mod accounting_tests {
                 let before = m.native.retained_storage_bytes();
                 // The exact row still fails one byte above the quota.
                 let entry = collections::ROW_CHARGE;
-                let row = entry + m.invocation.register_strings;
-                *m.live_strings = MAX_STRING_STORAGE_BYTES - before - row + 1;
-                assert_eq!(m.insert_i32_row(1, 0, key as u32, u32::MAX, flags), aot::SCALAR_DECLINED);
+                let exact = entry + m.invocation.register_strings;
+                *m.live_strings = MAX_STRING_STORAGE_BYTES - before - exact + 1;
+                assert_eq!(row(m, u32::MAX), aot::SCALAR_DECLINED);
                 assert_eq!(insert(m), TRAP);
                 assert_eq!(m.registers[1], Some(Value::String("kept".into())));
                 assert_eq!(m.invocation.register_strings, 4);
@@ -4749,7 +4754,7 @@ mod accounting_tests {
                 let (Value::Map(table) | Value::Set(table)) = &owner else { unreachable!() };
                 table.borrow_mut().clear_storage();
                 assert!(!table.borrow().fresh());
-                assert_eq!(m.insert_i32_row(1, 0, key as u32, 0, flags), aot::SCALAR_DECLINED);
+                assert_eq!(row(m, 0), aot::SCALAR_DECLINED);
             });
         }
     }
@@ -4788,8 +4793,9 @@ mod accounting_tests {
                         let item = (i as u32).wrapping_mul(0x9e37_79b1);
                         m.native.retained_storage_bound(&mut m.retained_storage);
                         if direct {
-                            let hint = if is_set { ROW_IS_SET } else { 0 };
-                            taken += usize::from(m.insert_i32_row(2, 0, key as u32, item, hint) == OK);
+                            let status = if is_set { m.insert_i32_row::<168>(2, 0, key as u32, item, 0) }
+                                else { m.insert_i32_row::<162>(2, 0, key as u32, item, 0) };
+                            taken += usize::from(status == OK);
                         }
                         // After the direct attempt this is an overwrite with
                         // the same value, so both sides stay comparable.

@@ -25,7 +25,7 @@ test('sparse and string keys keep their totals in every round of the key control
 	const capture = frames.flatMap(frame => frame.logs).map(line => 'console.log: ' + line).join('\r\n');
 	const report = analyzeControl(capture, 'keys');
 	assert.deepEqual(report.rounds, [2, 26]);
-	assert.equal(controlJob('keys').capture.cases.length, 28);
+	assert.equal(controlJob('keys').capture.cases.length, 34);
 	assert.throws(() => analyzeControl(capture.replace('CHECK 26 ', 'CHECK 27 '), 'keys'), /Inconsistent/);
 	assert.throws(() => analyzeControl(capture.replace('ROUNDEND 27', ''), 'keys'), /Inconsistent/);
 });
