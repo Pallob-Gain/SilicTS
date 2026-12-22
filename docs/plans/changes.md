@@ -156,6 +156,23 @@ the host. Keep the host responsive while a session runs.
   comparisons fall from 26 to 2 and condition calls from 27 to 0. The link
   audit found this gap. `tests/native-booleans-aot.test.mjs` compares the
   interpreter, three native builds and Node.
+- Firmware feature lists. The builder leaves runtime code out by about 100
+  Cargo features, and a host build sees none of these conditions. Two kinds
+  of programs could not be built for the board. A program that writes record
+  fields but uses no class ID missed `Mixed::accepts`. Every program with a
+  thread failed since 2026-12-20: the state of a worker was built with
+  vectors, and fixed firmware has borrowed tables there. Both are fixed.
+  `firmwareCargoSelection` now returns the complete feature list of a
+  package. 340 distinct selections passed a type check with the ESP
+  compiler. They come from the examples, the benchmarks, sources in the
+  tests and about 250 generated programs, some with other builder options.
+  Every runtime feature that the builder selects was on in some, off in others.
+  `tests/runtime-conditions.test.mjs` compares the condition of every
+  definition with those of its uses for all combinations of features. It
+  needs no toolchain and fails without the first fix. The runtime check
+  covers both programs and also works without the ESP tools. Programs with
+  audio and the link with the C sources were not checked. See
+  [omitted code](../firmware-features.md#conditions-of-omitted-code).
 
 ### First ES3C28P session of the merged tree (2026-12-22)
 
