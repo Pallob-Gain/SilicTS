@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { firmwareAotHelpers, FIXED_EXECUTION_VERSION, firmwarePackageValidation, isFixedImageOf, validateFirmwarePackageValidation, validateFirmwareHardwareValidatorSymbols, validateFirmwareExecutionValidatorSymbols, validateFirmwareRuntimeExecution, validateFirmwareNativeDispatch, validateFirmwareImageIntegrityConfig, validateFirmwareImageHash, validateFixedImageLink } from '../tools/firmware-package-policy.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
 
@@ -170,11 +171,11 @@ test('fixed execution links omit general proof work without rejecting live guard
 	for (const name of ['uvm_runtime::prepare_handlers', 'uvm_runtime::verify_function_full', 'uvm_runtime::verify_binding_calls', 'uvm_runtime::aot::fingerprint',
 		'uvm_runtime::typed::read', 'uvm_runtime::typed::verify::verify_registers',
 		'<uvm_runtime::typed::reps::Rep>::decode', '<uvm_runtime::Function>::check_register',
-		'<uvm_runtime::Package>::from_execution_source::<true, true, false, false>',
+		'<uvm_runtime::Package>::from_execution_source::<true, false, false>',
 		'<uvm_runtime::typed::decode::Schema>::read_nodes', 'uvm_runtime::typed::decode::Schema::from_wire',
 		'uvm_runtime::typed::decode::Reader::node', 'uvm_runtime::typed::decode::projection::install',
 		'<uvm_runtime::regexp::Program>::decode', 'uvm_runtime::typed::decode::validate_union',
-		'uvm_runtime::package_version', '<uvm_runtime::Package>::from_execution_source::<true, true, false>', '<uvm_runtime::Package>::from_execution_source::<false, true>', '<uvm_runtime::Package>::from_execution_source::<true, true>']) {
+		'uvm_runtime::package_version', '<uvm_runtime::Package>::from_execution_source::<true, true, true>']) {
 		const symbols = `42001000 t ${name}\n`;
 		assert.throws(() => validateFirmwareExecutionValidatorSymbols(symbols, { execution: 'build-time' }), /retained build-time execution validators/);
 		assert.deepEqual(validateFirmwareExecutionValidatorSymbols(symbols, { execution: 'load-time' }), [name]);
@@ -186,9 +187,9 @@ test('fixed execution links omit general proof work without rejecting live guard
 	assert.deepEqual(validateFirmwareExecutionValidatorSymbols(checksum, { execution: 'build-time' }), []);
 	assert.deepEqual(validateFirmwareExecutionValidatorSymbols(checksum, { execution: 'load-time' }), []);
 	assert.deepEqual(validateFirmwareExecutionValidatorSymbols([
-		'42001000 T <uvm_runtime::Package>::from_execution_source::<false, false>',
-		'42001000 T <uvm_runtime::Package>::from_execution_source::<false, false, true>',
-		'42001000 T <uvm_runtime::Package>::from_execution_source::<false, false, false, true>',
+		'42001000 T <uvm_runtime::Package>::from_execution_source::<false, false, false>',
+		'42001000 T <uvm_runtime::Package>::from_execution_source::<false, true, false>',
+		'42001000 T <uvm_runtime::Package>::from_execution_source::<false, true, true>',
 		'42001000 t <uvm_runtime::typed::decode::Schema>::decode',
 		'42001000 t uvm_runtime::typed::decode::projection::projected_object',
 		'42001000 t uvm_runtime::regexp::Program::find',
@@ -200,6 +201,11 @@ test('fixed execution links omit general proof work without rejecting live guard
 		'42001000 t uvm_runtime::prepare_handlers_live_check',
 		'         U uvm_runtime::verify_function_full',
 	].join('\n'), { execution: 'build-time', imageIntegrity: 'bootloader-sha256' }), []);
+});
+
+test('the rule for the checked package parser follows its type parameters', () => {
+	const runtime = readFileSync(new URL('../runtime/src/lib.rs', import.meta.url), 'utf8');
+	assert.match(runtime, /fn from_execution_source<const CHECK_CODE: bool, const \w+: bool, const \w+: bool>\(/);
 });
 
 test('native-only firmware omits interpreter dispatch while VM firmware retains it', () => {
