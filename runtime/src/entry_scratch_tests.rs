@@ -66,7 +66,6 @@ fn suspended_entry_keeps_its_own_storage_across_an_unrelated_event() {
     let mut p = fixture();
     let mut f = function(vec![instruction(42, 1, 0, 0), instruction(16, 1, 0, 0)], 2);
     f.is_async = true;
-    f.modern_values = true;
     f.arity = 2;
     p.functions.push(f);
     let mut r = Runtime::new(p, 0).unwrap();
@@ -141,7 +140,6 @@ fn frame_jobs_borrow_existing_event_storage_across_polls_without_retaining_captu
     let mut p = fixture();
     p.bindings.clear();
     let mut f = function(vec![instruction(16, 2, 0, 0)], 6);
-    f.modern_values = true;
     f.captures = 2;
     f.arity = 3;
     p.functions = vec![f];

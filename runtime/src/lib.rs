@@ -486,7 +486,6 @@ struct Function {
     is_generator: bool,
     receives_this: bool,
     rest_index: Option<usize>,
-    modern_values: bool,
     #[cfg(test)]
     machine_numbers: bool,
     name: std::borrow::Cow<'static, str>,
@@ -1407,7 +1406,7 @@ impl Package {
     ) -> Result<(Self, Vec<u8>)> {
         let mut source = std::io::Cursor::new(bytes);
         let mut elided = Vec::new();
-        let mut package = Self::from_execution_source::<true, true, false, false>(
+        let mut package = Self::from_execution_source::<true, false, false>(
             &mut source,
             true,
             registry,
@@ -1490,7 +1489,7 @@ impl Package {
         pool: Option<fixed_constants::LinkedConstants>,
         schemas: &'static [aot::FixedJsonSchema],
     ) -> Result<Self> {
-        let mut package = Self::from_execution_source::<false, false, FLASH_POOL, JSON_PLANS>(
+        let mut package = Self::from_execution_source::<false, FLASH_POOL, JSON_PLANS>(
             &mut std::io::Cursor::new(image),
             true,
             registry,
@@ -1512,7 +1511,7 @@ impl Package {
         registry: &'static [native::Binding],
         async_registry: &'static [native_async::Binding],
     ) -> Result<Self> {
-        Self::from_execution_source::<true, true, false, false>(
+        Self::from_execution_source::<true, false, false>(
             source,
             indexed_pixels,
             registry,
@@ -1527,7 +1526,7 @@ impl Package {
     /// `CHECK_CODE` parses and verifies a complete `.uvm` package; otherwise the
     /// source is a stripped fixed-execution image described by `fixed`. In checked
     /// mode `elided` collects the body ranges a fixed image omits.
-    fn from_execution_source<const CHECK_HARDWARE: bool, const CHECK_CODE: bool, const FLASH_POOL: bool, const JSON_PLANS: bool>(
+    fn from_execution_source<const CHECK_CODE: bool, const FLASH_POOL: bool, const JSON_PLANS: bool>(
         source: &mut dyn PackageRead,
         indexed_pixels: bool,
         registry: &'static [native::Binding],
@@ -1872,7 +1871,6 @@ impl Package {
                 is_generator: false,
                 receives_this: false,
                 rest_index: None,
-                modern_values: true,
                 #[cfg(test)]
                 machine_numbers: true,
                 name,
@@ -2367,7 +2365,7 @@ impl Package {
         if hardware.audio.is_some() != uses_audio {
             return Err("audio metadata must match selected native imports".into());
         }
-        if CHECK_HARDWARE {
+        if CHECK_CODE {
             hardware.validate(widgets.len(), functions.len())?;
         }
         // The builder verifies this suffix before registration and omits it

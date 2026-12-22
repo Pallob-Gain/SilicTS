@@ -20,7 +20,6 @@ fn fixture() -> Package {
         ],
         1,
     )];
-    p.functions[0].modern_values = true;
     p.callables = Some(vec![None]);
     p
 }

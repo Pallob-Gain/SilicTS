@@ -264,7 +264,6 @@ pub struct Function {
     pub is_generator: bool,
     pub receives_this: bool,
     pub rest_index: Option<usize>,
-    pub modern_values: bool,
     pub name: String,
     pub registers: usize,
     pub code: Vec<Instruction>,
@@ -915,7 +914,6 @@ impl CompiledProgram {
                 || function.receives_this
                 || function.rest_index.is_some()
                 || function.handler_count() != 0
-                || !function.modern_values
             {
                 return Err("invalid native property kernel metadata".into());
             }
@@ -1117,7 +1115,6 @@ impl Package {
                     is_generator: function.is_generator,
                     receives_this: function.receives_this,
                     rest_index: function.rest_index,
-                    modern_values: function.modern_values,
                     name: function.name.to_string(),
                     registers: function.registers,
                     code: function
@@ -1267,11 +1264,9 @@ pub(crate) fn fingerprint(package: &Package, features: u32) -> u64 {
         hash.number(function.captures);
         hash.number(usize::from(function.is_async));
         hash.number(usize::from(function.is_generator));
-        if function.modern_values {
-            hash.number(13);
-            hash.number(usize::from(function.receives_this));
-            hash.number(function.rest_index.unwrap_or(255));
-        }
+        hash.number(13);
+        hash.number(usize::from(function.receives_this));
+        hash.number(function.rest_index.unwrap_or(255));
         hash.number(function.registers);
         #[cfg(not(target_os = "espidf"))]
         if features & FEATURE_TYPED != 0 {
@@ -2259,7 +2254,6 @@ mod property_metadata_tests {
             12,
         );
         helper.arity = 2;
-        helper.modern_values = true;
         package.functions = vec![helper];
         let compiled = unsafe {
             CompiledProgram::new_with_kernels(
@@ -2300,7 +2294,7 @@ mod property_metadata_tests {
             assert!(invalid.validate(&package).is_err(), "field {field}");
         }
         let template = package.functions[0].clone();
-        for field in 0..8 {
+        for field in 0..7 {
             package.functions[0] = template.clone();
             let function = &mut package.functions[0];
             match field {
@@ -2310,8 +2304,7 @@ mod property_metadata_tests {
                 3 => function.is_async = true,
                 4 => function.captures = 1,
                 5 => function.receives_this = true,
-                6 => function.rest_index = Some(0),
-                _ => function.modern_values = false,
+                _ => function.rest_index = Some(0),
             }
             let mut registration = compiled.clone();
             registration.fingerprint = package.aot_ir().fingerprint;

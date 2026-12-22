@@ -220,7 +220,7 @@ mod tests {
             name: "record".into(), registers: 4, arity: 0, captures: 0,
             verified_tags: vec![None; 4], releases: vec![], suspensions: vec![],
             bindings: Default::default(), is_async: false, is_generator: false,
-            receives_this: false, rest_index: None, modern_values: true,
+            receives_this: false, rest_index: None,
             handlers: vec![], blocks: code.into_iter().enumerate()
                 .map(|(pc, operation)| Block { pc, operation, catch: None }).collect(),
         }

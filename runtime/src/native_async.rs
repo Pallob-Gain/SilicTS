@@ -887,7 +887,6 @@ mod tests {
             96, // Exercise sparse suspension and both resume destinations.
         )];
         package.functions[0].is_async = true;
-        package.functions[0].modern_values = true;
         package.functions[0].handlers.push(crate::Handler {
             start: 2,
             end: 3,
@@ -1864,7 +1863,6 @@ mod tests {
             instruction(84, 2, 0, 0x10002), instruction(55, 2, 213, 0x20000), instruction(16, 2, 0, 0),
         ], 3);
         f.arity = 2;
-        f.modern_values = true;
         // SAFETY: entry implements this sequence, probes without changing
         // the list and injects only a normal external completion.
         let compiled = unsafe { aot::CompiledProgram::new(0, vec![entry]) }
@@ -1901,7 +1899,6 @@ mod tests {
                     4,
                 );
                 entry.arity = 3;
-                entry.modern_values = true;
                 let functions = [entry];
                 let constants = [Value::Number(22.0)];
                 let mut live_strings =

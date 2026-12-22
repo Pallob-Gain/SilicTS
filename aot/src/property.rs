@@ -10,8 +10,7 @@ fn value(opcode: u8, a: usize, b: usize, c: usize) -> Operation {
 // Match the entire generated helper, including its accessor fallback. Names and
 // TypeScript interface assertions never establish these execution semantics.
 fn recognize(program: &Program, function: &Function) -> Option<PropertyKernel> {
-    if !function.modern_values
-        || function.is_async
+    if function.is_async
         || function.is_generator
         || function.captures != 0
         || function.receives_this
@@ -209,7 +208,6 @@ mod tests {
                 is_generator: false,
                 receives_this: false,
                 rest_index: None,
-                modern_values: true,
                 handlers: Vec::new(),
                 blocks: operations
                     .into_iter()
@@ -238,7 +236,7 @@ mod tests {
                 changed.functions[0].blocks[pc].operation = Operation::Return { register: 0 };
                 assert!(kernels(&changed)[0].is_none(), "changed pc {pc}");
             }
-            for case in 0..9 {
+            for case in 0..8 {
                 let mut changed = program.clone();
                 match case {
                     0 => changed.functions[0].captures = 1,
@@ -246,14 +244,13 @@ mod tests {
                     2 => changed.functions[0].receives_this = true,
                     3 => changed.functions[0].rest_index = Some(0),
                     4 => changed.constants[0] = Constant::Null,
-                    5 => changed.functions[0].modern_values = false,
-                    6 => {
+                    5 => {
                         changed.functions[0].blocks[2].catch = Some(crate::ir::CatchTarget {
                             block: 3,
                             register: 0,
                         })
                     }
-                    7 => changed.functions[0].blocks[3].pc = 0,
+                    6 => changed.functions[0].blocks[3].pc = 0,
                     _ => changed.functions[0].blocks.push(Block {
                         pc: 15,
                         operation: Operation::Return { register: 0 },
@@ -322,7 +319,6 @@ mod tests {
             is_generator: false,
             receives_this: false,
             rest_index: None,
-            modern_values: true,
             handlers: Vec::new(),
             blocks: vec![
                 Operation::Call {
@@ -381,7 +377,6 @@ mod tests {
             is_generator: false,
             receives_this: false,
             rest_index: None,
-            modern_values: true,
             handlers: Vec::new(),
             blocks: vec![
                 Block {

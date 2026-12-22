@@ -534,7 +534,7 @@ mod tests {
                 name: "windows".into(), registers: 6, arity: 2, captures: 0,
                 verified_tags: vec![None; 6], suspensions: vec![], releases: vec![],
                 bindings: Default::default(), is_async: false, is_generator: false,
-                receives_this: false, rest_index: None, modern_values: true, handlers: vec![],
+                receives_this: false, rest_index: None, handlers: vec![],
                 blocks: ops.into_iter().enumerate()
                     .map(|(pc, operation)| Block { pc, operation, catch: None }).collect(),
             };

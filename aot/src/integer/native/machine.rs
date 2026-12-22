@@ -440,7 +440,6 @@ mod tests {
             is_generator: false,
             receives_this: false,
             rest_index: None,
-            modern_values: true,
             handlers: vec![],
             blocks: code
                 .into_iter()

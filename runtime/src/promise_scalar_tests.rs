@@ -71,7 +71,6 @@ fn with_signature(
     );
     f.arity = parameters.len();
     f.captures = captures;
-    f.modern_values = true;
     f.is_async = asynchronous;
     let kernel = ScalarKernel {
         version: aot::SCALAR_COUNTED_KERNEL_VERSION

@@ -537,11 +537,7 @@ impl Machine<'_> {
             *slot = Some(value);
         }
         for (i, slot) in inputs.iter_mut().skip(prefix).enumerate() {
-            *slot = Some(values.take(caller, i).unwrap_or(if target.modern_values {
-                Value::Undefined
-            } else {
-                Value::Null
-            }));
+            *slot = Some(values.take(caller, i).unwrap_or(Value::Undefined));
         }
         inputs.iter().flatten().map(Value::string_bytes).sum()
     }
@@ -812,33 +808,22 @@ impl Machine<'_> {
                 self.retained_storage = None;
                 async_state::settle(
                     promise,
-                    values.take(&self.registers, 0).unwrap_or(
-                        if self.functions[self.function_id].modern_values {
-                            Value::Undefined
-                        } else {
-                            Value::Null
-                        },
-                    ),
+                    values.take(&self.registers, 0).unwrap_or(Value::Undefined),
                     *reject,
                 );
-                Ok(if self.functions[self.function_id].modern_values {
-                    Value::Undefined
-                } else {
-                    Value::Null
-                })
+                Ok(Value::Undefined)
             }
             async_state::Callable::Function { .. } | async_state::Callable::Scalar { .. }
             | async_state::Callable::Cells { .. } => {
                 let mut slot = [const { Value::Undefined }; 2];
                 let (function, captures) = callable.function(&mut slot).unwrap();
                 let target = &self.functions[*function];
-                if target.modern_values
-                    && values.len() + captures.len() + usize::from(target.receives_this)
-                        > MAX_CALL_ARGUMENTS
+                if values.len() + captures.len() + usize::from(target.receives_this)
+                    > MAX_CALL_ARGUMENTS
                 {
                     return Err("call arguments and captures exceed 32".into());
                 }
-                let receiver = (target.modern_values && target.receives_this).then_some(receiver);
+                let receiver = target.receives_this.then_some(receiver);
                 let Some(rest) = target.rest_index else {
                     return self.call_inputs(*function, captures, receiver, values, false, 0);
                 };
@@ -902,11 +887,7 @@ impl Machine<'_> {
             strings += arg.string_bytes();
             slots.push(Some(std::mem::replace(arg, Value::Undefined)));
         }
-        slots.resize_with(target.arity, || Some(if target.modern_values {
-            Value::Undefined
-        } else {
-            Value::Null
-        }));
+        slots.resize_with(target.arity, || Some(Value::Undefined));
         slots.resize_with(target.registers, || None);
         strings
     }
@@ -936,12 +917,11 @@ impl Machine<'_> {
                 if self.compiled.is_some() && self.budget == 0
                     && !target.is_generator && target.rest_index.is_none()
                 {
-                    if target.modern_values && args.len() + count
-                        + usize::from(target.receives_this) > MAX_CALL_ARGUMENTS
+                    if args.len() + count + usize::from(target.receives_this) > MAX_CALL_ARGUMENTS
                     {
                         return Err("call arguments and captures exceed 32".into());
                     }
-                    let receiver = target.modern_values && target.receives_this;
+                    let receiver = target.receives_this;
                     // An async reaction returns a promise even when its first
                     // instruction throws. Allocate before executing anything.
                     let completion = if target.is_async {
@@ -1052,10 +1032,8 @@ impl Machine<'_> {
         {
             return Ok(Some(root));
         }
-        let receiver = target.modern_values && target.receives_this;
-        if target.modern_values
-            && count + arguments.as_slice().len() + usize::from(receiver) > MAX_CALL_ARGUMENTS
-        {
+        let receiver = target.receives_this;
+        if count + arguments.as_slice().len() + usize::from(receiver) > MAX_CALL_ARGUMENTS {
             return Err("call arguments and captures exceed 32".into());
         }
         let completion = self.native.asynchronous.promise()?;
@@ -2247,7 +2225,6 @@ fn handoff_profile_counts_only_adjacent_resumed_waiters() {
     let mut f = function(vec![instruction(42, 1, 0, 0), instruction(16, 1, 0, 0)], 2);
     f.arity = 1;
     f.is_async = true;
-    f.modern_values = true;
     let mut package = crate::tests::fixture();
     package.functions = vec![f];
     for interrupt in [false, true] {
@@ -2286,7 +2263,6 @@ fn queued_scalar_await_preserves_bits_and_never_overwrites_managed_roots_early()
     let mut f = function(vec![instruction(42, 1, 0, 0), instruction(16, 1, 0, 0)], 2);
     f.arity = 2;
     f.is_async = true;
-    f.modern_values = true;
     let mut package = crate::tests::fixture();
     package.functions = vec![f];
     for (old, inline) in [(Value::Bool(false), true), (Value::String("saved".into()), false)] {
@@ -2315,7 +2291,6 @@ fn private_await_queues_one_slot_for_managed_values_and_preserves_real_promises(
     let mut f = function(vec![instruction(42, 1, 0, 0), instruction(16, 1, 0, 0)], 2);
     f.arity = 2;
     f.is_async = true;
-    f.modern_values = true;
     let mut package = crate::tests::fixture();
     package.functions = vec![f];
     for release_source in [false, true] {
@@ -2380,7 +2355,6 @@ fn private_await_ready_references_reuse_owner_frame_after_initial_yield() {
     ], 3);
     f.arity = 1;
     f.is_async = true;
-    f.modern_values = true;
     let mut package = crate::tests::fixture();
     package.functions = vec![f];
     unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
@@ -2436,7 +2410,6 @@ fn repeat_await_publishes_live_results_and_releases_old_payloads_at_new_sites() 
     f.arity = 4;
     f.suspension_masks = vec![aot::SuspendMask { pc: 1, first: 0, dead: 8 }].into_boxed_slice();
     f.is_async = true;
-    f.modern_values = true;
     let mut package = crate::tests::fixture();
     package.functions = vec![f];
     unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
@@ -2537,7 +2510,6 @@ fn repeat_await_alternates_only_with_a_whole_frame_proof() {
         instruction(42, 1, 0, 0), instruction(42, 2, 0, 0), instruction(16, 0, 0, 0),
     ], 3);
     f.is_async = true;
-    f.modern_values = true;
     f.arity = 1;
     let mut package = crate::tests::fixture();
     package.functions = vec![f];
@@ -2638,7 +2610,6 @@ fn discard_window_only_clears_owners_after_admission() {
     ], 50);
     f.arity = 50;
     f.is_async = true;
-    f.modern_values = true;
     f.suspension_masks = vec![
         aot::SuspendMask { pc: 1, first: 0, dead: 1 << 3 | 1 << 4 },
         aot::SuspendMask { pc: 1, first: 32, dead: 1 << 1 | 1 << 2 | 1 << 17 },
@@ -2690,7 +2661,6 @@ fn compact_discard_await_retains_the_last_charged_slot_and_drops_the_old_result(
     ], 56);
     f.arity = 56;
     f.is_async = true;
-    f.modern_values = true;
     f.suspension_masks = vec![
         aot::SuspendMask { pc: 1, first: 0, dead: 1 << 3 },
         aot::SuspendMask { pc: 1, first: 32, dead: 1 << 1 },
@@ -2738,7 +2708,6 @@ fn immediate_await_clears_possible_owners_and_real_suspension_uses_the_full_mask
     ], 50);
     f.arity = 50;
     f.is_async = true;
-    f.modern_values = true;
     f.suspension_masks = vec![
         aot::SuspendMask { pc: 0, first: 0, dead: 1 },
         aot::SuspendMask { pc: 1, first: 0, dead: 1 << 3 | 1 << 4 },
@@ -2801,7 +2770,6 @@ fn mixed_await_requires_first_spill_and_keeps_the_live_owner_across_sites() {
         instruction(42, 2, 0, 0), instruction(42, 2, 0, 0), instruction(16, 1, 0, 0),
     ], 3);
     f.is_async = true;
-    f.modern_values = true;
     f.arity = 2;
     f.suspension_masks = vec![
         aot::SuspendMask { pc: 0, first: 0, dead: 4 },
@@ -2849,7 +2817,6 @@ fn repeat_await_window_preserves_turn_limits_control_and_gc() {
     let mut f = function(vec![instruction(42, 1, 0, 0), instruction(16, 0, 0, 0)], 2);
     f.arity = 1;
     f.is_async = true;
-    f.modern_values = true;
     let mut package = crate::tests::fixture();
     package.functions = vec![f];
     unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
@@ -2919,7 +2886,6 @@ fn discard_await_transfers_between_sites_and_releases_old_payloads() {
     f.arity = 4;
     f.suspension_masks = vec![aot::SuspendMask { pc: 1, first: 0, dead: 8 }].into_boxed_slice();
     f.is_async = true;
-    f.modern_values = true;
     let mut package = crate::tests::fixture();
     package.functions = vec![f];
     unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
@@ -3015,7 +2981,6 @@ fn owner_job_reuse(asynchronous: bool) {
         static SEEN: std::cell::RefCell<Vec<(usize, usize, usize, u32, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let mut f = function(vec![instruction(16, 2, 0, 0)], 6);
-    f.modern_values = true;
     f.is_async = asynchronous;
     f.receives_this = true;
     f.captures = 1;
@@ -3086,7 +3051,6 @@ fn finally_quota_failure_after_a_successful_job_keeps_the_owner_position() {
     callback.name = "completed_callback".into();
     callback.captures = 1;
     callback.arity = 1;
-    callback.modern_values = true;
     package.functions = vec![f, callback];
     unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
         crate::aot::uvm_aot_return(ctx, 0)
@@ -3171,7 +3135,6 @@ fn timer_owner_reuses_first_ready_await_and_releases_the_callback_before_resume(
     }
     let mut f = function(vec![instruction(42, 3, 0, 0), instruction(16, 0, 0, 0)], 4);
     f.is_async = true;
-    f.modern_values = true;
     f.receives_this = true;
     f.captures = 1;
     f.arity = 3;
@@ -3355,14 +3318,12 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
     ], 4);
     parent.is_async = true;
     parent.arity = 1;
-    parent.modern_values = true;
     parent.suspension_masks = vec![
         aot::SuspendMask { pc: 2, first: 0, dead: 1 << 2 },
     ].into_boxed_slice();
     let mut child = function(vec![instruction(42, 1, 0, 0), instruction(16, 1, 0, 0)], 2);
     child.is_async = true;
     child.arity = 1;
-    child.modern_values = true;
     child.suspension_masks = vec![aot::SuspendMask { pc: 0, first: 0, dead: 1 }].into_boxed_slice();
     let mut package = crate::tests::fixture();
     package.functions = vec![parent, child];
@@ -3627,7 +3588,7 @@ mod joined_turn {
         peer.arity = 1;
         let mut package = crate::tests::fixture();
         package.functions = vec![parent, callee, peer];
-        for f in &mut package.functions { f.is_async = true; f.modern_values = true; }
+        for f in &mut package.functions { f.is_async = true; }
         let abi = unsafe { CompiledProgram::new(0, vec![run; 3]) };
 
         let root = Rc::new(RefCell::new(Value::Null));
@@ -3731,7 +3692,7 @@ mod joined_turn {
         peer.arity = 1;
         let mut package = crate::tests::fixture();
         package.functions = vec![parent, callee, peer];
-        for f in &mut package.functions { f.is_async = true; f.modern_values = true; }
+        for f in &mut package.functions { f.is_async = true; }
         let abi = unsafe { CompiledProgram::new(0, vec![run; 3]) };
         ROOT.set(Some(Rc::new(RefCell::new(Value::Null))));
         MODE.set(Mode::Taken);
