@@ -184,6 +184,12 @@ checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
   small rectangles, against 1.4 before. Results stayed correct. The bucket
   now mixes twice, which costs one more multiply. A test covers rectangles
   on four widths and every stride up to 5,000.
+- A store into a typed list outside its fast window, an append by index, and
+  the creation of a list, array or object counted the storage of every live
+  closure, cell and promise again. A store that replaces an element now needs
+  no budget. The others use the cached upper bound while the total stays
+  below collection pressure, as Map operations do. In `Array.map` over 64
+  elements this count was a quarter of all executed instructions.
 - Known limit: a typed list that is passed to another function uses general
   storage with 16 bytes per element. The storage proof covers one function.
 - A Map with text keys or object values took that slow path before and

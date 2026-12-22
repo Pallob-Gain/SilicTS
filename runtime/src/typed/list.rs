@@ -320,6 +320,17 @@ impl List {
         if index == self.len() {
             return self.push_bits(bits, registry, other).map(|_| ());
         }
+        self.overwrite_bits(index, bits)
+    }
+
+    pub(crate) fn overwrite(&self, index: usize, value: &Value) -> Result<()> {
+        let Value::Number(n) = value else {
+            return Err(panic::typed_violation());
+        };
+        self.overwrite_bits(index, n.to_bits())
+    }
+
+    fn overwrite_bits(&self, index: usize, bits: u64) -> Result<()> {
         lanes!(&*self.data.borrow(), v => {
             v.get(index).ok_or_else(panic::typed_violation)?.set(Lane::keep(bits));
         });
@@ -499,6 +510,10 @@ impl PrimitiveList {
     ) -> Result<()> {
         let bits = self.encode(value).ok_or_else(panic::typed_violation)?;
         self.words.store_bits(index, bits, registry, other)
+    }
+
+    pub(crate) fn overwrite(&self, index: usize, value: &Value) -> Result<()> {
+        self.words.overwrite_bits(index, self.encode(value).ok_or_else(panic::typed_violation)?)
     }
 
     pub(crate) fn push(

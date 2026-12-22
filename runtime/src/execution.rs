@@ -1215,12 +1215,12 @@ impl Machine<'_> {
                 if self.store_fresh_record(a, b, source) { return Ok(()); }
                 // Growth and invalid indices keep the checked sequence operation
                 // and the original signed spelling in diagnostics.
-                self.retained_storage = None;
                 let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
-                let other = active + self.native.non_value_storage_bytes();
+                let value = register(&self.registers, source)?;
+                let other = Self::growth_budget(self.native, active, &mut self.retained_storage,
+                    Some(values::append_growth(value))).unwrap_or(0);
                 self.native.values.sequence_set(register(&self.registers, a)?,
-                    &Value::Primitive(6, primitives::Bits(b as u32 as u64)),
-                    register(&self.registers, source)?, other)?;
+                    &Value::Primitive(6, primitives::Bits(b as u32 as u64)), value, other)?;
                 self.registers[source] = None;
                 return Ok(());
             }
@@ -1233,6 +1233,11 @@ impl Machine<'_> {
         let target = register(&self.registers, a)?;
         let index = register(&self.registers, b)?;
         let value = register(&self.registers, c)?;
+        // An element of a typed list is replaced in place. Nothing can grow.
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+        if let Some(stored) = values::overwrite_list_element(target, index, value) {
+            return stored;
+        }
         let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         if let Some(store) = values::scalar_array_store(&[target, index, value]) {
             let retained = self.native.retained_storage_bound(&mut self.retained_storage);
@@ -1241,8 +1246,8 @@ impl Machine<'_> {
                 return Ok(());
             }
         }
-        self.retained_storage = None;
-        let other = active + self.native.non_value_storage_bytes();
+        let other = Self::growth_budget(self.native, active, &mut self.retained_storage,
+            Some(values::append_growth(value))).unwrap_or(0);
         self.native.values.sequence_set(target, index, value, other)
     }
 
@@ -1974,7 +1979,7 @@ impl Machine<'_> {
         if !self.native.values.spare_slot() { return None; }
         let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let mut cached = self.retained_storage;
-        if Self::collection_budget(self.native, active, &mut cached, Some(std::mem::size_of::<collections::Iterator>())).is_some() {
+        if Self::growth_budget(self.native, active, &mut cached, Some(std::mem::size_of::<collections::Iterator>())).is_some() {
             return None;
         }
         self.native.values.allocations += 1;
@@ -2617,13 +2622,14 @@ impl Machine<'_> {
 
     // External producers are sampled afresh. Near pressure the registry
     // gets the exact remainder instead of the invocation's upper bound.
-    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
     #[inline]
-    fn collection_budget(
+    fn growth_budget(
         native: &NativeState, active: usize, cached: &mut Option<usize>, growth: Option<usize>,
     ) -> Option<usize> {
         if let Some(bytes) = growth {
             let total = active.saturating_add(native.retained_storage_bound(cached));
+            #[cfg(test)]
+            assert!(total >= active + native.retained_storage_bytes(), "the cached storage bound is too low");
             if total.saturating_add(bytes) < MAX_STRING_STORAGE_BYTES * 3 / 4 {
                 *cached = cached.map(|n| n + bytes);
                 return None;
@@ -2645,7 +2651,7 @@ impl Machine<'_> {
         let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let mut cached = self.retained_storage;
         let result = self.native.values.table_set_budgeted(table, key, item,
-            |growth| Self::collection_budget(self.native, active, &mut cached, growth),
+            |growth| Self::growth_budget(self.native, active, &mut cached, growth),
             || self.table_hint(hint));
         (result, cached)
     }
@@ -2669,7 +2675,7 @@ impl Machine<'_> {
         let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let native = &mut *self.native;
         let cached = &mut self.retained_storage;
-        let mut budget = |growth| Self::collection_budget(native, active, cached, growth);
+        let mut budget = |growth| Self::growth_budget(native, active, cached, growth);
         let value = if matches!(OP, 160 | 167) {
             let other = budget(Some(std::mem::size_of::<collections::Table>())).unwrap_or(0);
             native.values.new_table(OP == 167, other)?
@@ -3035,14 +3041,10 @@ impl Machine<'_> {
         #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
         let needs_budget =
             needs_budget || (operation == 1 && self.native.values.protocol_read_needs_budget(args));
-        if needs_budget {
-            self.retained_storage = None;
-        }
         let other = if needs_budget {
-            *self.live_strings
-                + self.invocation.register_strings
-                + self.suspended_strings
-                + self.native.non_value_storage_bytes()
+            let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
+            Self::growth_budget(self.native, active, &mut self.retained_storage,
+                values::allocation_growth(operation, args)).unwrap_or(0)
         } else {
             0
         };

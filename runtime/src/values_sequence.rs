@@ -288,6 +288,29 @@ pub(crate) fn truncate(target: &Value, requested: &Value) -> Result<Value> {
     Ok(Value::Number(size as f64))
 }
 
+/// The most that `sequence_set` adds for one value, whether it replaces an
+/// element or appends one.
+pub(crate) fn append_growth(value: &Value) -> usize {
+    VALUE_BYTES + value.string_bytes()
+}
+
+/// Store into an existing element of a typed list. Returns None for another
+/// receiver, an append and an invalid index.
+#[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+pub(crate) fn overwrite_list_element(target: &Value, index: &Value, value: &Value) -> Option<Result<()>> {
+    let len = match target {
+        Value::List(list) => list.len(),
+        Value::PrimitiveList(list) => list.len(),
+        _ => return None,
+    };
+    let i = position(target, index, false).ok()?.filter(|&i| i < len)?;
+    Some(match target {
+        Value::List(list) => list.overwrite(i, value),
+        Value::PrimitiveList(list) => list.overwrite(i, value),
+        _ => unreachable!(),
+    })
+}
+
 impl Registry {
     pub(crate) fn sequence_set(
         &mut self,
@@ -366,6 +389,61 @@ mod tests {
 
     fn text(s: &str) -> Value {
         Value::String(s.into())
+    }
+
+    #[test]
+    fn a_list_element_is_replaced_without_a_storage_budget() {
+        let mut r = Registry::default();
+        let zero = p(6, 0);
+        let list = r.operation(219, &[&zero, &p(6, 3)], 0).unwrap();
+        let doubles = r.operation(212, &[&p(6, 2)], 0).unwrap();
+        let before = r.storage_bytes();
+        assert_eq!(overwrite_list_element(&list, &p(6, 2), &p(6, 9)), Some(Ok(())));
+        assert_eq!(overwrite_list_element(&doubles, &p(6, 1), &N(0.5)), Some(Ok(())));
+        assert_eq!(r.storage_bytes(), before);
+        assert_eq!(read(&list, &p(6, 2), false).unwrap(), p(6, 9));
+        assert_eq!(read(&doubles, &p(6, 1), false).unwrap(), N(0.5));
+        // The checked store reports the same error for a value of another kind.
+        for value in [N(1.), text("9"), Undefined] {
+            let error = r.sequence_set(&list, &p(6, 0), &value, 0).unwrap_err();
+            assert_eq!(overwrite_list_element(&list, &p(6, 0), &value), Some(Err(error)));
+        }
+        // Appends, invalid indices and other receivers take the checked store.
+        for index in [p(6, 3), p(6, u64::from(-1i32 as u32)), N(0.5), text("x")] {
+            assert_eq!(overwrite_list_element(&list, &index, &zero), None);
+        }
+        let array = r.new_array(vec![Some(N(1.))], 0).unwrap();
+        assert_eq!(overwrite_list_element(&array, &p(6, 0), &N(2.)), None);
+    }
+
+    #[test]
+    fn known_growth_covers_what_an_allocation_or_a_store_adds() {
+        let mut r = Registry::default();
+        let array = r.new_array(vec![Some(text("old"))], 0).unwrap();
+        for value in [N(1.), text(""), text("a longer payload"), array.clone()] {
+            for index in 0..2 {
+                let before = r.storage_bytes();
+                r.sequence_set(&array, &p(6, index), &value, 0).unwrap();
+                assert!(r.storage_bytes() <= before + append_growth(&value));
+            }
+            let Value::Array(items) = &array else { unreachable!() };
+            items.borrow_mut().items.truncate(1);
+        }
+        let payload = text("payload");
+        let (zero, five) = (p(6, 0), p(6, 5));
+        let null = Value::Null;
+        let mut kept = Vec::new();
+        for (op, args) in [(0, vec![&null]), (5, vec![]), (5, vec![&payload, &five]),
+            (212, vec![]), (212, vec![&five]), (219, vec![&zero]), (219, vec![&zero, &five])]
+        {
+            let before = r.storage_bytes();
+            kept.push(r.operation(op, &args, 0).unwrap());
+            let grown = r.storage_bytes() - before;
+            assert!(grown <= super::super::allocation_growth(op, &args).unwrap(), "operation {op}");
+        }
+        for (op, args) in [(1, vec![&array, &five]), (219, vec![&zero, &payload]), (212, vec![&null])] {
+            assert_eq!(super::super::allocation_growth(op, &args), None);
+        }
     }
 
     fn p(kind: u8, bits: u64) -> Value {

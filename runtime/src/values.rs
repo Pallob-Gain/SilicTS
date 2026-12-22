@@ -42,7 +42,9 @@ mod regular_expressions;
 mod regexp_strings;
 #[path = "values_sequence.rs"]
 pub(crate) mod sequence;
-pub(crate) use sequence::machine_search;
+pub(crate) use sequence::{append_growth, machine_search};
+#[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+pub(crate) use sequence::overwrite_list_element;
 #[cfg(any(not(target_os = "espidf"), feature = "ssr"))]
 #[path = "values_snapshot.rs"]
 mod snapshot;
@@ -441,6 +443,24 @@ pub(super) fn needs_storage_budget(op: usize) -> bool {
             | 130..=131 | 133..=139
             | 161 | 163..=166 | 169..=172 | 175..=179 | 211 | 213 | 215 | 217 | 218 | 226..=235
     )
+}
+
+/// The most that an operation with a size known in advance adds to ordinary
+/// value storage. None for every other operation and for invalid operands.
+pub(super) fn allocation_growth(op: usize, args: &[&Value]) -> Option<usize> {
+    match op {
+        0 => Some(OBJECT_BYTES),
+        5 => Some(std::mem::size_of::<Array>()
+            + args.iter().map(|value| VALUE_BYTES + value.string_bytes()).sum::<usize>()),
+        #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+        212 | 219 => match args.get(usize::from(op == 219)) {
+            None => Some(super::typed::list::cost(0)),
+            Some(Value::Primitive(6, bits)) if bits.0 <= MAX_ITEMS as u64 =>
+                Some(super::typed::list::cost(bits.0 as usize)),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 // Read the scalar or mixed layout, or the prototype's hidden slot, by reference.

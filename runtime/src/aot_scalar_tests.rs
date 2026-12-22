@@ -1688,12 +1688,12 @@ fn synchronous_allocating_calls_return_invalidation_on_success_and_throw() {
                         other => panic!("unexpected call result: {other:?}"),
                     };
                     assert!(matches!(value, Value::Array(_)));
-                    assert!(
-                        machine.retained_storage.is_none(),
-                        "callee invalidation must propagate"
-                    );
                     let retained = machine.native.retained_storage_bytes();
                     assert!(retained > 0);
+                    assert!(
+                        machine.retained_storage.is_none_or(|bound| bound >= retained),
+                        "growth in the callee must reach the caller's bound"
+                    );
                     *machine.live_strings = MAX_STRING_STORAGE_BYTES - retained - 1;
                     assert_eq!(
                         machine.assign(0, Value::String("more".into())).unwrap_err(),
