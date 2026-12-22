@@ -518,8 +518,10 @@ impl Program {
             function.bindings = bindings.clone();
             function.bindings.direct_only = direct_only[id];
             function.bindings.discarded_calls = package.aot_discard_calls(id);
+            function.bindings.record_layouts = (0..function.registers)
+                .map(|reg| package.aot_record_layout(id, reg)).collect();
             function.bindings.records = (0..function.registers)
-                .filter(|&reg| package.aot_record_layout(id, reg).is_some()).collect();
+                .filter(|&reg| function.bindings.record_layouts[reg].is_some()).collect();
             function.bindings.depth_bound = Some(depths[id]);
             function.bindings.state_access = Some(states[id]);
             function.bindings.cell_tags = std::mem::take(&mut cells[id]);
@@ -564,6 +566,8 @@ impl Program {
             function.bindings.stringify = crate::bindings::stringify_layouts(function,
                 |reg| package.aot_record_layout(id, reg));
         }
+        let open = std::sync::Arc::new(crate::bindings::open_layouts(&program));
+        for function in &mut program.functions { function.bindings.open_layouts = open.clone(); }
         crate::integer::specialize_machine(&mut program);
         Ok(program)
     }

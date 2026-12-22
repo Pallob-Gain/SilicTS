@@ -599,26 +599,42 @@ loops of native scalar work have strips.
 uint8_t *uvm_aot_record_view(Context *ctx, uint32_t receiver, uint32_t layout);
 ```
 
-The call returns the body of a sealed scalar record or null. It has no
-effect. The low 16 bits of `layout` name a record layout constant and the high
-bits count its leading fields. The record matches when it has this layout, or
-when its own leading fields agree in name, kind and offset. Generated code
-then loads and stores those fields directly at their compile-time offsets,
-with at most four-byte alignment.
+The call returns the scalar words of a record or null. It has no effect. The
+low 16 bits of `layout` name a record layout constant and the next eight bits
+count its leading fields. The record matches when it has this layout, or when
+its own leading fields agree in name, kind and offset. Generated code then
+loads and stores the scalar fields among them directly at their compile-time
+offsets, with at most four-byte alignment. A reference is never part of the
+scalar words.
 
 The frame slot of the receiver owns the record. A sealed body never moves and
 its layout never changes. The address is valid until the slot is assigned,
 released, moved out or read by an operation other than a field access or a
-plain copy. Suspension and return end it too. Generated code never keeps a
-field value across an effect. Each access retains its charge, position and
-position in the effect order. A null view selects the checked operation,
-which reports the original failure. The D7 trial build does not use views,
-because a loaned receiver does not own its record.
+plain copy. Suspension and return end it too.
+
+An ordinary object can hold its fields in the same packed form. A new, deleted
+or redefined property replaces that body, through any alias. Bit 24
+(`RECORD_VIEW_OPEN`) admits such an object if its declared leading fields are
+initialized in their packed form. With this bit the address also ends at every
+operation that is not known to leave all objects in their present form. The
+known operations are native scalar work, `POLL`, copies, state and captured
+variable access, field and element access, typed-array operations, record
+construction and the property reads, array and Map operations that
+`keeps_bodies` in `aot/src/scalar/views.rs` lists. Each call, property write
+and native library ends it. A new operation stays outside this list until its
+effect on objects is known. The emitter uses the bit only for a receiver whose
+layout the program also builds with a prototype. Without the bit the call
+admits sealed records only, so a missing bit costs speed and never safety.
+
+Generated code never keeps a field value across an effect. Each access retains
+its charge, position and place in the effect order. A null view selects the
+checked operation, which reports the original failure. The D7 trial build does
+not use views, because a loaned receiver does not own its record.
 
 A value loaded through a view can stay out of the frame only while each of its
 consumers reads the native copy. A store consumes that copy when it has a view
-or a loop lease of its own. A store into a record with a string or another
-traced field has neither and reads the frame, so the load writes its slot first.
+or a loop lease of its own. A store without either reads the frame, so the load
+writes its slot first.
 
 The expected layout comes from the constants which declare every accessed
 field. It is a hint. Only the runtime comparison permits an access.

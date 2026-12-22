@@ -3,7 +3,7 @@ use super::{Context, Held, Views};
 use crate::ir::{CatchTarget, Function, Operation, Program};
 use crate::scalar::tests::guard_program;
 use crate::scalar::{Analysis, Kind};
-use uvm_runtime::aot::{Constant, SuspendMask, TYPED_ABI_VERSION};
+use uvm_runtime::aot::{Constant, SuspendMask, RECORD_VIEW_OPEN, TYPED_ABI_VERSION};
 use uvm_runtime::kernel::layout::{abi10, Layout10};
 
 const X: usize = 1 << 24 | 11 << 16 | 3;
@@ -193,6 +193,82 @@ fn stores_which_no_single_layout_declares_read_the_frame() {
     let views = plan_for(&p, false, &|_| false, Some(abi10(4, 0)));
     assert_eq!(views.sites.keys().copied().collect::<Vec<_>>(), [0, 1, 3]);
     assert!(!views.sites[&0].publish);
+}
+
+/// The layout in LAYOUT also describes ordinary objects.
+fn opened(mut p: Program) -> Program {
+    for function in &mut p.functions {
+        function.bindings.record_layouts = vec![None; function.registers];
+        function.bindings.record_layouts[0] = Some(LAYOUT);
+        function.bindings.open_layouts = std::sync::Arc::new([LAYOUT].into());
+    }
+    p
+}
+
+#[test]
+fn an_open_view_ends_where_an_object_can_change_its_form() {
+    let views = plan_with(&opened(between(Operation::Poll)), false, &|_| false);
+    assert_eq!(views.sites[&2].held, Held::Yes);
+    assert_eq!(views.sites[&0].layout, LAYOUT | 2 << 16 | RECORD_VIEW_OPEN as usize);
+    // An argument window which holds only the other record.
+    const ALIAS: usize = 1 << 16 | 1;
+    for quiet in [
+        op(74, 5, 1, 1 << 24 | 13 << 16 | 3), // a reference in a declared field
+        op(39, 5, 1, 0),                      // a captured variable
+        op(55, 5, 1, ALIAS),           // a property read
+        op(81, 5, 1, 4),                      // an array element
+    ] {
+        assert_eq!(held(&opened(between(quiet)), 2), Some(Held::Yes), "{quiet:?}");
+    }
+    // None of these names the receiver. An alias can.
+    for change in [
+        op(55, 5, 2, ALIAS),  // a property write
+        op(55, 5, 25, ALIAS), // a deletion
+        op(40, 5, 1, 0),             // application code
+        op(35, 5, 1, 0),             // a native library
+        Operation::Call { target: 0, destination: 5, arguments: 0 },
+    ] {
+        assert_eq!(held(&opened(between(change)), 2), Some(Held::No), "{change:?}");
+        assert_eq!(held(&between(change), 2), Some(Held::Yes), "sealed {change:?}");
+    }
+}
+
+#[test]
+fn an_open_view_admits_references_beside_the_scalars() {
+    let mut p = opened(program(vec![op(73, 2, 0, X), op(73, 3, 0, 3 << 24 | 11 << 16 | 6), DONE]));
+    let fields = vec![("x".into(), 11), ("x2".into(), 13), ("y".into(), 11)];
+    p.constants[LAYOUT] = Constant::RecordLayout(fields, 0);
+    let views = plan_with(&p, false, &|_| false);
+    // The reference has no place among the scalar words.
+    assert_eq!((views.sites[&0].offset, views.sites[&1].offset), (0, 8));
+    assert_eq!(views.sites[&1].layout, LAYOUT | 3 << 16 | RECORD_VIEW_OPEN as usize);
+}
+
+#[test]
+fn an_unknown_record_prefers_the_view_of_a_sealed_one() {
+    let mut p = opened(between(op(40, 5, 1, 0)));
+    p.functions[0].bindings.record_layouts[0] = None;
+    // The scalar layout can be sealed elsewhere.
+    assert_eq!(held(&p, 2), Some(Held::Yes));
+    p.constants[LAYOUT] = Constant::RecordLayout(vec![("x".into(), 11), ("y".into(), 11), ("z".into(), 13)], 0);
+    assert_eq!(held(&p, 2), Some(Held::No));
+}
+
+#[test]
+fn only_a_literal_undefined_marks_a_sealed_construction() {
+    let build = |marker: Vec<Operation>| {
+        let mut p = program([marker, vec![op(72, 5, LAYOUT, 3 << 16 | 1), DONE]].concat());
+        p.constants.push(Constant::Undefined);
+        crate::bindings::open_layouts(&p).contains(&LAYOUT)
+    };
+    let undefined = LAYOUT + 1;
+    assert!(!build(vec![op(0, 1, undefined, 0)]));
+    assert!(!build(vec![op(0, 4, undefined, 0), op(3, 1, 4, 0)]));
+    assert!(build(vec![]));
+    assert!(build(vec![op(0, 1, 3, 0)]));
+    assert!(build(vec![op(0, 1, undefined, 0), op(3, 1, 4, 0)]));
+    // Another path can bring a prototype.
+    assert!(build(vec![op(0, 1, undefined, 0), Operation::Branch { register: 4, when_false: 2 }]));
 }
 
 #[test]

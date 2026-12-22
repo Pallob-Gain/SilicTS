@@ -1,6 +1,6 @@
 // SilicTS compiler-selected, exact-width C/C++ entries. Project license not selected.
 use super::{ir::Program, Operation};
-use std::{collections::BTreeMap, fmt::Write, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet}, fmt::Write, sync::Arc};
 use uvm_runtime::{native::{Binding, Type}, Package};
 
 #[derive(Debug)]
@@ -33,6 +33,10 @@ pub(crate) struct Bindings {
     pub depth_bound: Option<usize>,
     /// Registers that hold only checked records, for the native audit.
     pub records: Vec<usize>,
+    /// The verified layout constant of the record in each register.
+    pub record_layouts: Vec<Option<usize>>,
+    /// Layouts whose records this program also builds as ordinary objects.
+    pub open_layouts: Arc<BTreeSet<usize>>,
     /// Constant lists that no instruction of the program can change.
     pub tables: Vec<crate::tables::Table>,
     /// The constant tag of each closed scalar state.
@@ -55,7 +59,7 @@ impl Bindings {
             matches!(block.operation, Operation::Value { opcode: 55, b: 219, .. }));
         Self { machine_numbers: package.aot_machine_numbers(), primitive_lists,
             clock: package.aot_clock_import(), exact: Arc::new(exact), direct_only: false, depth_bound: None,
-            discarded_calls: Vec::new(), records: Vec::new(), tables: Vec::new(), stringify: Vec::new(), json_literals: Vec::new(), json_moves: Vec::new(),
+            discarded_calls: Vec::new(), records: Vec::new(), record_layouts: Vec::new(), open_layouts: Arc::default(), tables: Vec::new(), stringify: Vec::new(), json_literals: Vec::new(), json_moves: Vec::new(),
             state_tags: package.aot_state_tags().into(), state_access: None, cell_tags: Vec::new(),
             metadata: package.aot_metadata(), widget_links: package.aot_widget_links().map(Arc::new) }
     }
@@ -76,6 +80,33 @@ impl Bindings {
         let entry = self.exact.get(&id)?;
         (window >> 16 == entry.binding.parameters.len()).then_some(entry.name.as_str())
     }
+}
+
+/// Layouts of the records that keep a prototype. Only a literal undefined in
+/// the same straight run of code marks a sealed record.
+pub(crate) fn open_layouts(program: &Program) -> BTreeSet<usize> {
+    let mut open = BTreeSet::new();
+    for function in &program.functions {
+        if !function.blocks.iter().any(|b| matches!(b.operation, Operation::Value { opcode: 72, .. })) { continue; }
+        let entry = jump_targets(function);
+        let mut undefined = BTreeSet::new();
+        for (pc, block) in function.blocks.iter().enumerate() {
+            if entry[pc] { undefined.clear(); }
+            if let Operation::Value { opcode: 72, b: layout, c: window, .. } = block.operation {
+                if !undefined.contains(&(window & 0xffff)) { open.insert(layout); }
+            }
+            let sealed = match block.operation {
+                Operation::Value { opcode: 0, b, .. } =>
+                    matches!(program.constants.get(b), Some(uvm_runtime::aot::Constant::Undefined)),
+                Operation::Value { opcode: 3, b, .. } => undefined.contains(&b),
+                _ => false,
+            };
+            for r in crate::values::writes(block.operation).into_iter().flatten() {
+                if sealed { undefined.insert(r); } else { undefined.remove(&r); }
+            }
+        }
+    }
+    open
 }
 
 /// Instructions that control flow can reach other than by falling through.

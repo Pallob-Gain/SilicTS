@@ -11,6 +11,7 @@ import { REP } from './types.mjs';
 import { machineFieldKind } from './records.mjs';
 import { callWithCallback } from './private-callbacks.mjs';
 import { captureValues } from './captures.mjs';
+import { inlineMethods } from './method-inlining.mjs';
 import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
 import { pruneLoweredProgram } from './reachability.mjs';
 import { directProperties } from './direct-properties.mjs';
@@ -935,6 +936,8 @@ class BootstrapCompiler extends Compiler {
 		// An access helper can lose its last call here.
 		if (directProperties(this)) pruneLoweredProgram(this);
 		captureValues(this);
+		// An expanded method can lose its last call.
+		if (inlineMethods(this)) pruneLoweredProgram(this);
 		allocateRegisters(this);
 		return encodePackage(this);
 	}

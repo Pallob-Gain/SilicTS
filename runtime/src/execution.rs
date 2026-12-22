@@ -1486,14 +1486,25 @@ impl Machine<'_> {
         Ok(address)
     }
 
-    // The register owns the record, so its body outlives every operation
-    // which leaves this slot alone. See uvm_aot_record_view.
+    // The register owns the record, so a sealed body outlives every operation
+    // which leaves this slot alone. An ordinary object can replace its body
+    // at any write of a property. `open` states that the caller drops the
+    // address there. See uvm_aot_record_view.
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     #[inline]
-    pub(super) fn record_view(&self, receiver: usize, layout: usize, fields: usize) -> Option<*mut u8> {
-        let Some(Some(Value::Heap(record))) = self.registers.get(receiver) else { return None };
+    pub(super) fn record_view(&self, receiver: usize, layout: usize, fields: usize, open: bool) -> Option<*mut u8> {
+        use crate::object_shapes::Properties;
+        let receiver = self.registers.get(receiver)?.as_ref()?;
         let Value::RecordLayout(layout) = self.constants.get(layout)? else { return None };
-        record.view(layout, fields)
+        match receiver {
+            Value::Heap(record) => record.view(layout, fields),
+            Value::Object(object) if open => match &mut object.try_borrow_mut().ok()?.properties {
+                Properties::Packed(body) => body.view(layout, fields),
+                Properties::Mixed(body) => body.view(layout, fields),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     // A successful lease is scoped to a native region with an invariant
