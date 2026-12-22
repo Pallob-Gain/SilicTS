@@ -115,7 +115,7 @@ impl FixedJsonSchema {
 
     pub(crate) fn instantiate(&'static self) -> Schema {
         use FixedJsonNode as P;
-        let nodes = self.nodes.iter().map(|node| match *node {
+        let nodes: Box<[Node]> = self.nodes.iter().map(|node| match *node {
             P::Null => Node::Literal(Literal::Null),
             P::Bool => Node::Bool,
             P::Number => Node::Number,
@@ -151,7 +151,7 @@ impl FixedJsonSchema {
             }
         }).collect();
         Schema {
-            fixed: Some(self),
+            fixed: Some(self), flat: Schema::flat_base(self.wire, &nodes),
             bytes: Cow::Borrowed(self.wire), nodes, storage: self.storage,
         }
     }

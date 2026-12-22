@@ -2120,7 +2120,18 @@ impl Machine<'_> {
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
     #[inline]
     fn json_schema(&mut self, destination: usize, op: usize, source: usize, schema: usize) -> i32 {
-        match self.decode_json(op, source, schema) {
+        let mut linked = true;
+        if op == 209 {
+            match self.linked_json(source, schema, &mut linked) {
+                Some(Ok(value)) => return match self.assign(destination, value) {
+                    Ok(()) => OK,
+                    Err(error) => self.trap(error),
+                },
+                Some(Err(error)) => return self.trap(error),
+                None => {}
+            }
+        }
+        match self.decode_json(op, source, schema, linked) {
             Ok(Some(value)) => match self.assign(destination, value) {
                 Ok(()) => OK,
                 Err(error) => self.trap(error),
@@ -2140,17 +2151,47 @@ impl Machine<'_> {
         if self.native.collect_cycles_if_needed() {
             self.retained_storage = None;
         }
-        match self.decode_json(209, source, schema) {
+        let mut linked = true;
+        match self.linked_json(source, schema, &mut linked) {
+            Some(Ok(value)) => return self.commit_scalar(destination, value, tag, out),
+            Some(Err(error)) => return self.trap(error),
+            None => {}
+        }
+        match self.decode_json(209, source, schema, linked) {
             Ok(Some(value)) => self.commit_scalar(destination, value, tag, out),
             Ok(None) => THROWN,
             Err(error) => self.trap(error),
         }
     }
 
+    /// The usual typed parse. One comparison admits the whole transaction,
+    /// then the generated reader publishes a completely validated result. In
+    /// every other state decode_json starts again at byte zero. It skips the
+    /// reader if this entry has already run it, which `linked` reports.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    #[inline]
+    fn linked_json(&mut self, source: usize, schema: usize, linked: &mut bool) -> Option<Result<Value>> {
+        let Some(Some(Value::String(text))) = self.registers.get(source) else { return None };
+        let schema = self.registers.get(schema)?.as_ref()?.schema(self.assets)?;
+        let growth = schema.flat_growth(text.len())?;
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
+        let bound = self.native.retained_storage_bound(&mut self.retained_storage);
+        if active + bound + growth + MAX_STRING_BYTES >= MAX_STRING_STORAGE_BYTES * 3 / 4 { return None; }
+        *linked = false;
+        let result = schema.decode_linked(text, &mut self.native.values, 0)?;
+        self.retained_storage = match result {
+            Ok(_) => self.retained_storage.map(|bytes| bytes + growth),
+            Err(_) => None,
+        };
+        Some(result)
+    }
+
     // The decoder never re-enters application code. Only a schema or input
     // failure can reach a catch block. Budget failures remain terminal traps.
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
-    fn decode_json(&mut self, op: usize, source: usize, schema: usize) -> Result<Option<Value>> {
+    fn decode_json(
+        &mut self, op: usize, source: usize, schema: usize, linked: bool,
+    ) -> Result<Option<Value>> {
         let input = register(&self.registers, source)?;
         let Some(schema) = register(&self.registers, schema)?.schema(self.assets) else {
             return Err("JSON decoding requires a verified schema".into());
@@ -2178,11 +2219,11 @@ impl Machine<'_> {
         // staging String, callbacks or mutations of the source backing. Drop
         // the borrow before publishing the result, even when slots overlap.
         let result = match input {
-            Value::String(text) => schema.decode(text, registry, &mut self.native.buffers, &mut other),
+            Value::String(text) => schema.decode_with(text, registry, &mut self.native.buffers, &mut other, linked),
             _ if op == 210 => {
                 let bytes = crate::buffers::bytes(input)?;
                 schema.utf8(bytes.as_ref()).and_then(|text| {
-                    schema.decode(text, registry, &mut self.native.buffers, &mut other)
+                    schema.decode_with(text, registry, &mut self.native.buffers, &mut other, linked)
                 })
             }
             _ => return Err("JSON.parse input must be text".into()),
@@ -4041,6 +4082,82 @@ mod accounting_tests {
             m.value_operation(5, 7, (1 << 16) | 2).unwrap();
             assert!(matches!(&m.registers[5], Some(Value::Undefined)));
         });
+    }
+
+    #[test]
+    fn linked_parse_entry_matches_the_checked_decoder_in_every_state() {
+        use crate::aot::{FixedJsonAction as Action, FixedJsonNode as N, FixedJsonSchema as S};
+        use crate::typed::decode::Schema;
+        static WIRE: &[u8] = &[
+            1,0,4,0, 3,4,1,1, 15,3,0,
+            1,0,b'a',0,0,131, 1,0,b'b',1,1,4, 1,0,b'c',2,2,133,
+        ];
+        static NODES: &[N] = &[
+            N::Text, N::Primitive(1), N::Bool,
+            N::Object { fields: &[
+                S::field("a",0,0,128,Action::Text),
+                S::field("b",1,1,0,Action::Primitive),
+                S::field("c",2,2,128,Action::Bool),
+            ], direct: Some((3,0,1,false)), layout: None },
+        ];
+        static PLAN: S = S::new(WIRE, 0, WIRE.len(), 3, NODES).optional(Some(3), |reader| {
+            reader.field::<13, 1, true, true>()?;
+            reader.field::<1, 1, true, false>()?;
+            reader.field::<12, 1, true, true>()?;
+            Some(())
+        });
+        // Everything a later instruction or the host can observe. The
+        // destination first holds a value that a failure must leave alone.
+        let run = |schema: Schema, input: &Value, live: Option<usize>| {
+            let mut native = NativeState::default();
+            let mut seen = None;
+            with_accounting_machine(&mut native, &[], |m| {
+                m.assign(0, input.clone()).unwrap();
+                m.assign(1, Value::JsonSchema(Rc::new(schema))).unwrap();
+                m.assign(2, Value::String("previous".into())).unwrap();
+                if let Some(free) = live {
+                    *m.live_strings = MAX_STRING_STORAGE_BYTES - m.invocation.register_strings - free;
+                }
+                let status = m.json_schema(2, 209, 0, 1);
+                let error = m.error.take().map(|error| format!("{error:?}"));
+                let value = m.registers[2].clone().unwrap();
+                let text = match &value {
+                    Value::Object(_) => m.native.values.operation(128, &[&value], 0).unwrap(),
+                    other => other.clone(),
+                };
+                let direct = m.linked_json(0, 1, &mut true).is_some();
+                seen = Some((
+                    (status, error, text, m.invocation.register_strings, m.native.values.storage_bytes()),
+                    direct,
+                ));
+            });
+            seen.unwrap()
+        };
+        let text = |text: &str| Value::String(text.into());
+        let long = format!(r#"{{"a":"{}","b":1}}"#, "s".repeat(4000));
+        // Free quota: ample, above and below the admission limit, too small
+        // for the record, and none at all.
+        for live in [None, Some(MAX_STRING_STORAGE_BYTES / 2), Some(100_000), Some(2_000), Some(40), Some(0)] {
+            for (input, linked) in [
+                (text(r#"{"a":"aa","b":1,"c":true}"#), true),
+                (text(r#" { "b" : 2 } "#), true),
+                (text(&long), true),
+                (text(r#"{"c":false,"b":2}"#), false),
+                (text(r#"{"\u0062":2}"#), false),
+                (text(r#"{"b":256}"#), false),
+                (text(r#"{"b":1,"b":2}"#), false),
+                (text(r#"{"a":"s"}"#), false),
+                (text(""), false),
+                (Value::Number(1.), false),
+            ] {
+                let (expected, unlinked) = run(Schema::parse(WIRE).unwrap(), &input, live);
+                let (actual, direct) = run(PLAN.instantiate(), &input, live);
+                assert_eq!(actual, expected, "{input:?} {live:?}");
+                assert!(!unlinked);
+                assert_eq!(direct, linked && live.is_none_or(|free| free > MAX_STRING_STORAGE_BYTES / 4 + 100_000),
+                    "{input:?} {live:?}");
+            }
+        }
     }
 
     #[test]
