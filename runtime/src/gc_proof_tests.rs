@@ -1,6 +1,7 @@
 // SilicTS tests of the collector omission proof. Project license not selected.
 use super::*;
 use crate::aot::Identity;
+use crate::gc::Node as Live;
 use crate::record_layout::{Layout, LayoutRef};
 use crate::tests::{function, instruction as op};
 use crate::typed::Rep::{Dyn, Number};
@@ -484,6 +485,160 @@ fn scalar_registers_and_leaf_results_hold_no_reference() {
         let code = vec![result, op(3, 3, 8, 0), op(3, 4, 8, 0), op(55, 5, 6, window(3, 2)), op(16, 0, 0, 0)];
         assert_eq!(omission(code, true) == Omission::Retained, array, "{selector}");
     }
+}
+
+#[test]
+fn a_loose_comparison_operand_can_be_the_object_itself() {
+    // Mode 0 returns r0, which then owns itself.
+    let mut code = [object(0).as_slice(), &[op(3, 1, 0, 0), op(0, 2, 6, 0), op(55, 4, 131, window(1, 2)),
+        op(3, 5, 0, 0), op(0, 6, X, 0), op(3, 7, 4, 0), op(55, 8, 2, window(5, 3)), op(16, 0, 0, 0)]].concat();
+    let prove = |code: &[Instruction]| {
+        let mut p = package(code.to_vec(), true);
+        p.constants.push(Value::Number(0.0));
+        p.collector_omission()
+    };
+    assert_eq!(prove(&code), Omission::Retained);
+    // A comparison itself returns a Boolean.
+    code[4].b = 130;
+    assert_eq!(prove(&code), Omission::Complete);
+}
+
+/// Runs straight-line code on real values. Returns the values, and for each
+/// object the instruction that created it.
+fn trace(native: &mut crate::NativeState, code: &[Instruction], constants: &[Value])
+    -> Option<(Vec<Value>, BTreeMap<(u8, usize), usize>, Vec<Live>)> {
+    use crate::async_state::{settle, Callable};
+    let mut registers = vec![Value::Null; 64];
+    let mut created = BTreeMap::new();
+    let mut live: Vec<Live> = Vec::new();
+    for (pc, op) in code.iter().enumerate() {
+        let window: Vec<_> = arguments(op.c, 64).unwrap_or(0..0).map(|register| registers[register].clone()).collect();
+        let value = match op.opcode {
+            0 => constants[op.b].clone(),
+            3 => registers[op.b].clone(),
+            36 => native.asynchronous.callable(Callable::Function { function: op.b, captures: window.into() }).unwrap(),
+            44 => {
+                let promise = native.asynchronous.promise().unwrap();
+                settle(&promise, registers[op.b].clone(), false);
+                Value::Promise(promise)
+            }
+            55 => match native.values.operation(op.b, &window.iter().collect::<Vec<_>>(), 0) {
+                Ok(value) => value,
+                Err(_) if pc + 1 == code.len() => return None,
+                Err(error) => panic!("{pc}: {error:?}"),
+            },
+            _ => unreachable!(),
+        };
+        registers[op.a] = value;
+        // The instruction also created whatever can be reached for the first
+        // time. The named properties of an array are a part of the array.
+        let edges = |owner: &Live, at: usize, queue: &mut Vec<(Live, usize)>| {
+            let _ = owner.visit(|node| {
+                let part = matches!((owner, &node), (Live::Array(_), Live::Object(_)));
+                queue.push((node, if part { at } else { pc }));
+                Ok(())
+            });
+        };
+        let mut queue: Vec<_> = Live::value(&registers[op.a]).map(|node| (node, pc)).into_iter().collect();
+        for owner in &live { edges(owner, created[&owner.key()], &mut queue); }
+        while let Some((node, at)) = queue.pop() {
+            if created.contains_key(&node.key()) { continue; }
+            created.insert(node.key(), at);
+            edges(&node, at, &mut queue);
+            live.push(node);
+        }
+    }
+    Some((registers, created, live))
+}
+
+#[test]
+fn every_value_operation_stores_and_returns_only_what_the_proof_expects() {
+    const ZERO: usize = 6;
+    const SYMBOL: usize = 7;
+    const LONG: usize = 8;
+    const UNDEFINED: usize = 9;
+    const RESULT: usize = 63;
+    // Each operand owns the object in the register after it.
+    let operand = |kind: usize, r: usize| {
+        let inner = op(55, r + 1, 0, window(60, 1));
+        let property = |key, selector| vec![inner, op(55, r, 0, window(60, 1)), op(3, r + 2, r, 0), op(0, r + 3, key, 0),
+            op(3, r + 4, r + 1, 0), op(55, 61, selector, window(r + 2, 3))];
+        let closure = op(36, r, CALLBACK, window(r + 1, 1));
+        Some(match kind {
+            0..=4 => vec![op(0, r, [NULL, ONE, ZERO, UNDEFINED, SYMBOL][kind], 0)],
+            // A constant costs nothing, so make a new text.
+            5 => vec![op(0, r + 1, LONG, 0), op(55, r + 2, 5, window(r + 1, 1)), op(0, r + 3, X, 0), op(55, r, 14, window(r + 2, 2))],
+            6 => property(X, 2),
+            7 => property(SYMBOL, 2),
+            8 => vec![inner, op(55, r, 5, window(r + 1, 1))],
+            9 => vec![inner, op(55, r + 2, 5, window(r + 1, 1)), op(0, r + 3, ONE, 0), op(55, r, 173, window(r + 2, 2))],
+            10 => vec![inner, op(55, r, 160, 0), op(3, r + 2, r, 0), op(0, r + 3, X, 0), op(3, r + 4, r + 1, 0),
+                op(55, 61, 162, window(r + 2, 3))],
+            11 => vec![inner, op(55, r, 167, 0), op(3, r + 2, r, 0), op(3, r + 3, r + 1, 0), op(55, 61, 168, window(r + 2, 2))],
+            12 => vec![inner, closure],
+            13 => vec![inner, closure, op(3, r + 2, r, 0), op(55, r + 3, 0, window(60, 1)), op(0, r + 4, NULL, 0),
+                op(55, r, 26, window(r + 2, 3))],
+            14 => vec![inner, op(44, r, r + 1, 0)],
+            15 => vec![inner, closure, op(3, r + 4, r, 0), op(55, r, 0, window(60, 1)), op(3, r + 2, r, 0),
+                op(0, r + 3, X, 0), op(0, r + 5, UNDEFINED, 0), op(55, 61, 20, window(r + 2, 4))],
+            _ => return None,
+        })
+    };
+    let kinds = (0..).take_while(|kind| operand(*kind, 0).is_some()).count();
+    let mut seed = 88172645463325252u64;
+    let mut executed = BTreeSet::new();
+    let mut wrong = BTreeMap::new();
+    for selector in 0..256 {
+        for count in (0..=6).filter(|count| crate::valid_value_operation(selector, *count)) {
+            let all = kinds.pow(count as u32);
+            let mut runtime = Runtime::new(package(vec![op(16, 0, 0, 0)], false), 0).unwrap();
+            for sample in 0..all.min(300) {
+                let mut choice = sample;
+                if all > 300 {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    choice = seed as usize % all;
+                }
+                let chosen: Vec<_> = (0..count).map(|at| choice / kinds.pow(at as u32) % kinds).collect();
+                let mut code: Vec<_> = chosen.iter().enumerate().flat_map(|(at, kind)| operand(*kind, 1 + at * 6).unwrap()).collect();
+                code.extend((0..count).map(|at| op(3, 50 + at, 1 + at * 6, 0)));
+                code.push(op(55, RESULT, selector, if count == 0 { 0 } else { window(50, count) }));
+                let mut p = package(vec![op(16, 0, 0, 0)], true);
+                p.constants.extend([Value::Number(0.0), Value::Symbol(1), Value::String("long ".repeat(50).into()), Value::Undefined]);
+                let Some((registers, created, live)) = trace(&mut runtime.native, &code, &p.constants) else { continue };
+                executed.insert(selector);
+                code.push(op(16, RESULT, 0, 0));
+                p.functions[STEP] = Function { register_reps: Some(Box::new([Dyn; 64])), modern_values: true, ..function(code, 64) };
+                // A refused operation needs no model.
+                let Ok(proof) = Proof::new(&p).and_then(Proof::settled) else { continue };
+                let sites = |set: &Set| -> BTreeSet<usize> { set.iter().filter(|node| *node >= SHARED).map(|node| proof.nodes[node].0.1).collect() };
+                let returned = &proof.sets[proof.returns[STEP]];
+                let mut check = |correct: bool, what: &str| if !correct {
+                    wrong.entry((selector, what.to_string())).or_insert_with(|| chosen.clone());
+                };
+                match &registers[RESULT] {
+                    Value::String(text) => check(text.len() < 200 || returned.iter().any(|node| proof.nodes[node].1 == Kind::Text),
+                        "returns text"),
+                    value => if let Some(node) = Live::value(value) {
+                        check(sites(returned).contains(&created[&node.key()]), "returns an object");
+                    },
+                }
+                for owner in &live {
+                    let pc = created[&owner.key()];
+                    let owned: BTreeSet<_> = (SHARED..proof.nodes.len()).filter(|node| proof.nodes[*node].0.1 == pc)
+                        .flat_map(|node| &proof.fields[node]).flat_map(|(_, field)| sites(&proof.sets[*field])).collect();
+                    let _ = owner.visit(|node| {
+                        let part = matches!((owner, &node), (Live::Array(_), Live::Object(_))) && created[&node.key()] == pc;
+                        check(part || owned.contains(&created[&node.key()]), "stores an object");
+                        Ok(())
+                    });
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+    assert!(executed.len() > 120, "{}", executed.len());
 }
 
 #[test]

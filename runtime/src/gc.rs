@@ -170,7 +170,7 @@ pub(super) struct State {
 type GcResult<T> = Result<T, &'static str>;
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 #[derive(Clone)]
-enum Node {
+pub(super) enum Node {
     Object(Rc<RefCell<values::Object>>),
     Array(Rc<RefCell<values::Array>>),
     Table(Rc<RefCell<collections::Table>>),
@@ -245,7 +245,7 @@ impl Node {
             Callable::IteratorMethod(_) => false,
         }
     }
-    fn value(value: &Value) -> Option<Self> {
+    pub(super) fn value(value: &Value) -> Option<Self> {
         Some(match value {
             #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
             Value::Generator(value) => Self::Generator(value.clone()),
@@ -260,7 +260,7 @@ impl Node {
             _ => return None,
         })
     }
-    fn key(&self) -> (u8, usize) {
+    pub(super) fn key(&self) -> (u8, usize) {
         match self {
             Self::Object(v) => (0, Rc::as_ptr(v) as usize),
             Self::Array(v) => (1, Rc::as_ptr(v) as usize),
@@ -291,7 +291,7 @@ impl Node {
     fn immutable(&self) -> bool {
         matches!(self, Self::Callable(_) | Self::Error(_))
     }
-    fn visit(&self, mut visitor: impl FnMut(Node) -> GcResult<()>) -> GcResult<bool> {
+    pub(super) fn visit(&self, mut visitor: impl FnMut(Node) -> GcResult<()>) -> GcResult<bool> {
         let mut value = |value: &Value| -> GcResult<()> {
             if let Some(node) = Self::value(value) {
                 visitor(node)?;

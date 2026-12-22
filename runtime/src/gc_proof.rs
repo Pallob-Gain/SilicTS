@@ -962,7 +962,8 @@ impl<'a> Proof<'a> {
         }
     }
 
-    fn solve(mut self) -> Result<Report> {
+    /// Propagates every reference until nothing changes.
+    fn settled(mut self) -> Result<Self> {
         loop {
             self.changed = false;
             while let Some(function) = self.queue.pop() {
@@ -975,9 +976,13 @@ impl<'a> Proof<'a> {
                 return Err("the program exceeds the proof's size limit".into());
             }
             if !self.changed && self.queue.is_empty() {
-                break;
+                return Ok(self);
             }
         }
+    }
+
+    fn solve(mut self) -> Result<Report> {
+        self = self.settled()?;
         self.stores = Some(Vec::new());
         self.round();
         debug_assert!(!self.changed);
@@ -1863,8 +1868,13 @@ impl<'p, 'a> Builder<'p, 'a> {
             | 130 | 134..=139 | 163..=166 | 169..=172 | 175..=177 | 193 | 201 | 211 | 213 | 215 | 218
             | 220 | 221 | 225..=235 => self.leaf(a, NONE),
             // Text, errors, keys, expressions and replacement plans.
-            14 | 34 | 36 | 65..=68 | 73..=75 | 77..=79 | 128 | 131 | 133 | 192 | 202 | 204 | 206 | 207
+            14 | 34 | 36 | 65..=68 | 73..=75 | 77..=79 | 128 | 133 | 192 | 202 | 204 | 206 | 207
             | 222 | 224 => self.leaf(a, TEXT),
+            // A loose comparison converts only some operands to text.
+            131 => {
+                self.copy(to, values[0]);
+                self.copy(to, TEXT);
+            }
             // Lists of numbers.
             212 | 219 => self.leaf(a, BYTES),
             // Fresh arrays of text, symbols or numbers.
