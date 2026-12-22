@@ -16,6 +16,14 @@ export function isChainReceiver(node) {
 	return !!node.parent && ts.isOptionalChain(node.parent) && node.parent.expression === node;
 }
 
+/** (obj?.run)!() and (obj?.run)?.() still call run on obj. TypeScript ends the
+ * first chain there, so continue it. Return undefined for the chain's root. */
+export function chainStep(node) {
+	if (ts.isOptionalChain(node)) return node;
+	if (ts.isParenthesizedExpression(node)) return chainStep(node.expression);
+	return ts.isNonNullExpression(node) && chainStep(node.expression) ? node : undefined;
+}
+
 /** An index or index-signature read written with `?.` may miss. It stays
  * undefined unless the next step needs the element. Then it is checked. */
 export function optionalRead(node) {

@@ -530,9 +530,9 @@ export class LibraryLanguage {
 		if (this.compiler.machine?.report.kinds.has(field.name)) return fn.expression(field.name);
 		const functionValue=this.compiler.asyncLanguage?.readNamedValue(fn,field.name);if(functionValue!==undefined)return functionValue;
 		const symbol = this.compiler.checker.getShorthandAssignmentValueSymbol(field), local = fn.localSymbol(symbol);
-		if (local) { const result = fn.register(field); fn.emit(local.cell ? OP.CELL_GET : OP.MOVE, result, local.register); return result; }
+		if (local) { const result = fn.register(field); fn.emit(local.cell ? OP.CELL_GET : OP.MOVE, result, local.register); return fn.checkMissing(field.name, result); }
 		const target = this.compiler.graph.resolve(symbol)?.valueDeclaration;
-		if (target?.name) return fn.expression(target.name);
+		if (target?.name) return fn.checkMissing(field.name, fn.expression(target.name));
 		fn.fail(field, 'Cannot resolve shorthand property');
 	}
 	copyArray(fn, destination, node) {

@@ -23,6 +23,7 @@ import { BufferLanguage } from './buffers.mjs';
 import { LibraryLanguage, VALUE, unwrapValue } from './library.mjs';
 import { lowerChain, optionalIndex, PresentSteps } from './optional-chains.mjs';
 import { optionalRead } from './optional-types.mjs';
+import { findMissingReads } from './missing-reads.mjs';
 import { ClassLanguage } from './classes.mjs';
 import { CollectionLanguage } from './collections.mjs';
 import { ControlFlowLanguage } from './control-flow.mjs';
@@ -793,6 +794,7 @@ class BootstrapCompiler extends Compiler {
 		this.callbackContracts = new CallbackContracts(this, catalog.contracts);
 	}
 	compile() {
+		this.presentSteps.missing = findMissingReads(this.program, this.program.getTypeChecker(), call => !!this.consoleKind(call));
 		this.graph = new SourceGraph(this.checker, (node, message) => this.fail(node, message), {
 			sourceModules: new Set(Object.keys(this.sourceModules)),
 			nativeSources: this.sdk.nativeSources,
@@ -1791,6 +1793,11 @@ class FunctionCompiler {
 		if (ts.isNonNullExpression(node)) this.emit(OP.UNWRAP, value, 0, 0, node);
 		return value;
 	}
+	// TypeScript narrowed this variable by a read that can miss.
+	checkMissing(node, value) {
+		if (this.compiler.presentSteps.missing.checked.has(node)) this.emit(OP.UNWRAP, value, 0, 0, node);
+		return value;
+	}
 	call(opcode, target, arguments_, node) {
 		const values = arguments_.map(argument => this.expression(argument));
 		return this.callValues(opcode, target, values, node);
@@ -2170,7 +2177,7 @@ class FunctionCompiler {
 		if (ts.isNumericLiteral(node) || ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) ||
 			[ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword].includes(node.kind))
 			return this.loadConstant(this.compiler.literal(node), node);
-		if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) return this.readTarget(node);
+		if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) return this.checkMissing(node, this.readTarget(node));
 		if (ts.isElementAccessExpression(node)) {
 			const binaryMemory = this.compiler.bufferLanguage?.index(this, node);
 			if (binaryMemory !== undefined) return binaryMemory;

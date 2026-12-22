@@ -7,7 +7,7 @@ import { compileSource } from '../compiler/index.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
-const compile = (source, fileName = 'main.ts') => compileSource(source, { fileName });
+const compile = (source, fileName = 'main.ts', files = {}) => compileSource(source, { fileName, files });
 
 // Each step runs once after an explicit check and once in a chain. Division
 // exposes a wrong numeric kind, since only an integer kind truncates.
@@ -70,8 +70,8 @@ for (const [name, rows] of Object.entries(members)) test(`${name}: a chain step 
 
 // Reactive bindings and received buffers need a host, not a native build.
 async function checkHosts({ input, runtime }) {
-	async function run(source, commands, fileName, status = 0) {
-		await writeFile(input, compile(source, fileName));
+	async function run(source, commands, fileName, status = 0, files = {}) {
+		await writeFile(input, compile(source, fileName, files));
 		const result = spawnSync(runtime, [input], { input: `${commands}\nquit\n`, encoding: 'latin1', windowsHide: true, timeout: 15000 });
 		assert.ifError(result.error);
 		assert.equal(result.status, status, result.stderr);
@@ -109,6 +109,17 @@ async function checkHosts({ input, runtime }) {
 	const [asserted] = await run(`function f(x: boolean): { run?: () => int } | undefined { return x ? { run: (): int => 4 } : undefined; }
 		const v: int = f(true)?.run!?.(); console.log('' + v / 2); const w: int = f(false)?.run!?.(); console.log('' + w);`, '', 'main.ts', 1);
 	assert.deepEqual([asserted.logs, asserted.failure?.message], [['2'], 'panic: unwrap of null or undefined']);
+
+	// A JavaScript library cannot annotate a local variable.
+	const library = `/** @param {f64[]} l @param {int} i @returns {string} */
+		export function has(l, i) { if (l?.[i]) return 'yes'; return 'no'; }
+		/** @param {f64[]} l @param {int} i @returns {f64} */
+		export function half(l, i) { const v = l?.[i]; if (v === undefined) return -1; return (v ?? 5) / 2; }
+		/** @param {f64[]} l @param {int} i @returns {f64} */
+		export function read(l, i) { const v = l?.[i]; return v; }`;
+	const [script] = await run(`import { half, has, read } from './library.js'; const l: f64[] = [1, 3];
+		console.log(has(l, 1) + has(l, 9) + half(l, 1) + half(l, 9) + read(l, 1)); read(l, 9);`, '', 'main.ts', 1, { 'library.js': library });
+	assert.deepEqual([script.logs, script.failure?.message], [['yesno1.5-13'], 'panic: unwrap of null or undefined']);
 }
 
 // One program covers all contexts, since each native comparison links twice.
@@ -229,11 +240,71 @@ test('an optional index keeps a missing element undefined until a step needs it'
 `, ['undefined 1 undefined undefined undefined 6', 'undefined 1 undefined undefined undefined 6', 'undefined c undefined undefined undefined undefined',
 	'2 4 1 true true', '1 true 1 1'], () => {}, 'panic: index 3.0 outside sequence of length 1', checkHosts));
 
+// TypeScript gives these reads the plain element type, and narrows an
+// annotated variable to it. Undefined must still survive every later test.
+const reads = `
+	interface Row { t: string; n: int }
+	type Work = (x: int) => int;
+	const l: int[] = [4, 5, 6], reals: f64[] = [0.1, 2.5], rows: Row[] = [{ t: 'x', n: 7 }], flags: boolean[] = [true, false];
+	const h: Record<string, int> = { a: 1 }, bytes = new Uint8Array([8]), names: string[] = ['ab'];
+	const works: Work[] = [(x: int): int => { console.log('work ' + x); return x; }], table: Record<string, Work> = { k: works[0] };
+	function need(q: int): int { return q / 2; }
+	function half(q?: int): int { return (q ?? 9) / 2; }`;
+test('a missing element can be tested, dropped or stored where undefined is allowed', t => compareTyped(t, `${reads}
+	function tests(): void {
+		let i: int = 0;
+		while (l?.[i]) i++;
+		for (let j: int = 0; l?.[j]; j++) i += l[j];
+		if (h?.['a'] && !h?.['b'] && !flags?.[9] && flags?.[0]) console.log('' + i);
+		if (flags?.[9] || names?.[4] || rows?.[2]) console.log('WRONG');
+		console.log(\`\${l?.[5] ? 'y' : 'n'} \${h?.['b'] || 'none'} \${(h?.['b'] || 7) / 2} \${((h?.['b'] && 3) ?? 5) / 2} \${l?.[0] && rows?.[0]?.t && !rows?.[1]?.t}\`);
+		console.log(\`\${typeof l?.[3]} \${typeof l?.[0]} \${bytes?.[9] ? 'y' : 'n'} \${(l.length > 2 ? l?.[9] : 1) ?? 8} \${l?.[3]} \` + rows?.[9]?.t);
+		console.log(l?.[7], reals?.[0], flags?.[9], names?.[0]);
+		switch (l?.[9]) { case 4: console.log('WRONG'); break; case undefined: console.log('absent'); }
+		void l?.[4]; l?.[7]; works?.[4]?.(1); works?.[0]?.(2); table?.['z']?.(3); table?.['k']?.(4);
+	}
+	function first<T>(list: T[]): T | undefined { return list?.[0]; }
+	function at(list: int[], i: int): int | undefined { return list?.[i]; }
+	function narrow(list: int[] | undefined, i: int): int { if (!list) return 0; const v: int | undefined = list?.[i]; return (v ?? 9) / 2; }
+	function start(q: int | undefined = l?.[9]): int { return (q ?? 5) / 2; }
+	function stores(): void {
+		const empty: int[] = [], v: int | undefined = l?.[3], w: int | undefined = v, wide: f64 | undefined = l?.[1], none: f64 | undefined = l?.[9];
+		console.log(\`\${v} \${(v ?? 5) / 2} \${(v || 7) / 2} \${v && v > 3 ? 'y' : 'n'} \${half(v)} \${half(l?.[1])} \${(w ?? 7) / 2} \${(wide ?? 1) / 2} \${(none ?? 1) / 2}\`);
+		console.log(\`\${first(l)} \${first(empty)} \${at(l, 3)} \${(at(l, 1) ?? 0) / 2} \${narrow(l, 9)} \${narrow(l, 1)} \${start()} \${start(8)}\`);
+		const list: (int | undefined)[] = [v, l?.[1]], box: { v: int | undefined } = { v }, flag: boolean | undefined = flags?.[9], row: Row | undefined = rows?.[9];
+		list.push(l?.[9]);
+		console.log(\`\${(list[0] ?? 5) / 2} \${(list[1] ?? 9) / 2} \${list[2]} \${(box.v ?? 6) / 4} \${flag ? 'y' : 'n'} \${flag ?? true} \${(row?.n ?? 5) / 2} \${row?.t}\`);
+		let next: int | undefined, sum: int = 0, i: int = 0;
+		while ((next = l?.[i++]) !== undefined) sum += next;
+		const read = (): int => next ?? 3;
+		console.log(\`\${sum / 2} \${(next ?? 5) / 2} \${read() / 2} \${v === undefined ? 'absent' : need(v)}\`);
+		const guarded: int | undefined = l?.[2];
+		if (guarded !== undefined) console.log(\`\${need(guarded)} \${guarded / 4}\`);
+	}
+	async function later(): Promise<int | undefined> { const v: int | undefined = l?.[9]; await Promise.resolve(1); console.log('' + (v ?? 5) / 2); return l?.[8]; }
+	function* each(): Generator<int | undefined, void, void> { yield l?.[1]; yield l?.[9]; }
+	tests(); stores();
+	for (const v of each()) console.log('' + v);
+	later().then(v => { console.log('' + v); });
+`, ['18', 'n none 3 2 true', 'undefined number n 8 undefined undefined', 'undefined 0.1 undefined ab', 'absent', 'work 2', 'work 4',
+	'undefined 2 3 n 4 2 3 2.5 0.5', '4 undefined undefined 2 4 2 2 4', '2 2 undefined 1 n true 2 undefined', '7 2 1 absent', '3 1',
+	'5', 'undefined', '2', 'undefined'], () => {}));
+
+test('a variable that holds a missing element is checked where the element is needed', t => compareTyped(t, `${reads}
+	const hit: Row | undefined = rows?.[0], miss: Row | undefined = rows?.[9];
+	console.log(\`\${hit.t} \${hit.n / 2} \${miss?.t ?? 'none'}\`);
+	console.log(miss.t);
+`, ['x 3 none'], () => {}, 'panic: unwrap of null or undefined'));
+
 test('an unsupported or misleading chain is a compile error', () => {
 	const hidden = /type hides a missing element/;
 	assert.throws(() => compile("const xs: int[] = [1]; const v: int = xs?.[9]; console.log('' + v);"), hidden);
 	assert.throws(() => compile("const xs: string[] = ['ab']; const v: int = xs?.[9]?.length; console.log('' + v);"), hidden);
 	assert.throws(() => compile("const r: Record<string, int> = { one: 1 }; const v: int = r?.one; console.log('' + v);"), hidden);
+	for (const leak of ['const v = xs?.[9];', 'let v: int = 1; v = xs?.[9];', 'const v: int = xs?.[9] && 3;', 'const v: int = xs?.[9] ?? xs?.[8];', 'const v = xs?.[9] + 1;',
+		'const v = xs?.[9] < 1;', 'const v = need(xs?.[9]);', 'const v: int[] = [xs?.[9]];', 'const v = all(1, xs?.[9]);', 'const v: { n?: int } = { n: xs?.[9] };', 'const f = (): int => xs?.[9]; const v = f();',
+		'let w: int | undefined; const v: int = w = xs?.[9];', 'const v = xs?.[9] as int;', 'const v = xs[xs?.[9]];'])
+		assert.throws(() => compile(`const xs: int[] = [1]; function need(q: int): int { return q; } function all(...q: int[]): int { return q.length; } ${leak} console.log(typeof v);`), hidden, leak);
 	const number = 'function f(x: boolean): int | undefined { return x ? 5 : undefined; } const n = f(true);';
 	assert.throws(() => compile(`${number} console.log(n?.toString() ?? 'none');`), /source or static-namespace calls are executable/);
 	assert.throws(() => compile(`import { spi, type SpiBus } from '@silicts/hardware';
