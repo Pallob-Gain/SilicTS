@@ -27,9 +27,9 @@ function workspace(t) {
 	mkdirSync(join(root, 'out'), { recursive: true });
 	const directory = mkdtempSync(join(root, 'out', 'collector-proof-'));
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
-	return (name, source, target = 'desktop') => {
+	return (name, source, target = 'desktop', prune = true) => {
 		const file = join(directory, name + '.uvm');
-		writeFileSync(file, compileSource(source, { fileName: join(directory, name + '.ts'), target }));
+		writeFileSync(file, compileSource(source, { fileName: join(directory, name + '.ts'), target, prune }));
 		const description = JSON.parse(run(join(tools, 'uvm-aot' + suffix), [file, '--describe']));
 		return { file, policy: firmwareCycleCollector({ aotAbiVersion: 10, legacyLowering: false }, description, []),
 			imports: description.nativeImports.map(item => item.name) };
@@ -216,7 +216,7 @@ load();`);
 
 test('opening files repeatedly needs no collector and selects only the used operations', t => {
 	const compile = workspace(t);
-	const select = body => compile('files', `import { mount, open, stat } from '@silicts/fs';\n${body}`, 'es3c28p');
+	const select = (body, prune) => compile('files', `import { mount, open, stat } from '@silicts/fs';\n${body}`, 'es3c28p', prune);
 	const opened = select(`await mount('flash');
 for (let i = 0; i < 3; i++) { const file = await open('/flash/a'); await file.read(16); await file.close(); }`);
 	assert.equal(opened.policy, 'omitted-acyclic-promises-v1');
@@ -225,4 +225,8 @@ for (let i = 0; i < 3; i++) { const file = await open('/flash/a'); await file.re
 	// The file class adds nothing while no reachable code constructs it.
 	assert.deepEqual(select("console.log((await stat('/flash/a')).size);").imports, ['silicts.fs.stat']);
 	assert.deepEqual(select('console.log(1);').imports, []);
+	// An unpruned build keeps the class and all that its methods call.
+	const unpruned = select('console.log(1);', false);
+	assert.equal(unpruned.policy, 'omitted-acyclic-promises-v1');
+	assert.deepEqual([...unpruned.imports].sort(), ['silicts.fs.close', 'silicts.fs.read', 'silicts.fs.sync', 'silicts.fs.write']);
 });

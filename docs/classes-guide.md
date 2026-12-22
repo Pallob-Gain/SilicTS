@@ -235,7 +235,10 @@ that relies on the value, a constructor that reads it or observable key order
 can require the base data to remain.
 
 `silicts build --no-prune` retains class members and module declarations for
-comparison. The [linked firmware check](firmware-size-audit.md#checking-reachability-in-the-linked-image)
+comparison. Such a package also selects every native operation that a retained
+class calls. Any import from `@silicts/fs` then links the file read, write,
+sync and close operations and the drives of the board, even if the program
+opens no file. The [linked firmware check](firmware-size-audit.md#checking-reachability-in-the-linked-image)
 shows how to check both the functions and their data.
 
 ## Boundaries

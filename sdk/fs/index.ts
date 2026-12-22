@@ -20,7 +20,9 @@ export async function format(name: string): Promise<void> {
 }
 
 // The compiler omits the methods, and their native operations, of a class that
-// no reachable code constructs.
+// no reachable code constructs. A build with --no-prune keeps all of them for
+// any import of this module. A class made in open() would avoid that, but
+// open() can run repeatedly, so the program would need the cycle collector.
 class OpenFile implements FileHandle {
 	private closed = false;
 	private busy = false;
