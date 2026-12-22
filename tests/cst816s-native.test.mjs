@@ -201,7 +201,7 @@ static int i2c_master_transmit_receive(void *d,const uint8_t *tx,size_t tn,uint8
 }
 static int i2c_master_receive(void *d,uint8_t *rx,size_t n,int timeout) { assert(d&&n&&timeout==1000);return step(); }
 ` + registry, String.raw`
-#define open_touch(w,h) uvm_touch_open(0,6,7,400000,0x15,13,5,w,h,-1,0)
+#define open_touch(w,h) uvm_touch_open(0,6,7,400000,0x15,13,5,w,h,0,0)
 static void sensor(unsigned count,unsigned event,unsigned px,unsigned py) {
     frame[0]=count;frame[1]=(event<<6)|(px>>8);frame[2]=px;frame[3]=py>>8;frame[4]=py;
     clock_us+=20000;acquire_sample();
@@ -281,7 +281,7 @@ int main(void) {
     assert(owner_notifications==owner_before+1); /* I2C failure also wakes cleanup. */
     uvm_touch_close();assert_closed();uvm_buses_close();assert(!bus_live);
     /* No interrupt wiring selects mode0 and worker-based20ms fallback. */
-    assert(uvm_touch_open(0,6,7,100000,0x15,-1,-1,240,240,-1,0)==ESP_OK);
+    assert(uvm_touch_open(0,6,7,100000,0x15,-1,-1,240,240,0,0)==ESP_OK);
     assert(mode_value==0&&!isr_handler&&!service_refs&&acquisition_wait()==20);
     sensor(1,0,50,60);assert(uvm_touch_poll(&x,&y)==1&&x==50&&y==60);
     sensor(0,0,0,0);assert(uvm_touch_poll(&x,&y)==3);
@@ -292,6 +292,8 @@ int main(void) {
     assert(uvm_touch_open(0,6,7,400000,0x15,6,5,240,240,0,0)==ESP_ERR_INVALID_ARG);
     
     assert(uvm_touch_open(0,6,7,400000,0x15,-1,-1,240,240,45,0)==ESP_ERR_INVALID_ARG);
+    /* The package always supplies a rotation; no default replaces it. */
+    assert(uvm_touch_open(0,6,7,400000,0x15,-1,-1,240,240,-1,0)==ESP_ERR_INVALID_ARG);
     assert(uvm_touch_open(0,6,7,400000,0x15,-1,-1,240,240,0,8)==ESP_ERR_INVALID_ARG);
     assert_closed();
     /* All calibrations and rotations still map literal asymmetric coordinates. */

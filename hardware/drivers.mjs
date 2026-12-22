@@ -77,7 +77,7 @@ function loadManifest(kind, file) {
 		if (native.requiredSignals !== undefined && (kind !== 'audio' || !Array.isArray(native.requiredSignals) || native.requiredSignals.length > 5 || new Set(native.requiredSignals).size !== native.requiredSignals.length || native.requiredSignals.some(value => !['mclk', 'bclk', 'ws', 'dataOut', 'dataIn'].includes(value)))) throw new Error('Invalid audio driver signal requirements');
 		if (kind === 'audio' && !symbolPattern.test(native.factory)) throw new Error('Audio driver requires a native factory');
 		if (native.selector !== undefined && (!Number.isInteger(native.selector) || native.selector < 0 || native.selector > 65535)) throw new Error('Invalid driver selector');
-		for (const key of ['reverseAxes', 'legacyMirrorX', 'legacyBgr', 'profiling']) if (native[key] !== undefined && typeof native[key] !== 'boolean') throw new Error(`Invalid driver ${key}`);
+		for (const key of ['reverseAxes', 'profiling']) if (native[key] !== undefined && typeof native[key] !== 'boolean') throw new Error(`Invalid driver ${key}`);
 	}
 	// Headers included only by the generated adapter are still native build inputs.
 	for (const header of declaredHeaders) {

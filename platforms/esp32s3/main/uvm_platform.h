@@ -27,7 +27,6 @@ int32_t uvm_spi_transfer(uint32_t port, int32_t sck, int32_t mosi, int32_t miso,
 int32_t uvm_i2c_transfer(uint32_t port, uint32_t sda, uint32_t scl, uint32_t hz, uint32_t address, const uint8_t *tx, uint32_t tx_length, uint8_t *rx, uint32_t rx_length);
 void uvm_buses_close(void);
 const char *uvm_board_id(void);
-/* rotation=-1 preserves pre-UVM17 orientation and color behavior. */
 int32_t uvm_display_open(uint32_t driver, uint32_t port, uint32_t width, uint32_t height, int32_t sck, int32_t mosi, int32_t miso, int32_t cs, int32_t dc, int32_t reset, uint32_t hz, uint32_t mode, int32_t rotation, uint32_t mirrors, uint32_t color_order, uint32_t invert_color);
 /* Queues one rendered band for the display sender and returns without waiting
  * for SPI; a failed earlier transfer is reported by the next call. */

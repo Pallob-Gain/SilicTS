@@ -217,7 +217,6 @@ esp_err_t uvm_touch_open(uint32_t port, uint32_t sda, uint32_t scl, uint32_t hz,
         port > 1 || hz < 1 || hz > 400000 || address != 0x38 || calibration_flags > 7 || reset < -1 || interrupt < -1 ||
         (reset >= 0 && ((uint32_t)reset == sda || (uint32_t)reset == scl || reset == interrupt)) ||
         (interrupt >= 0 && ((uint32_t)interrupt == sda || (uint32_t)interrupt == scl))) return ESP_ERR_INVALID_ARG;
-    if (rotation == -1) rotation = width > height ? 90 : 0;
     if (!uvm_rotation_valid(rotation) ||
         ((rotation == 90 || rotation == 270) ? width != 320 || height != 240 : width != 240 || height != 320)) return ESP_ERR_INVALID_ARG;
     display_rotation = rotation;
