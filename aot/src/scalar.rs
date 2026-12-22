@@ -4876,7 +4876,7 @@ pub(super) fn emit(
                 flush(out, &analysis.kinds, &others, pc);
             }
             let status = format!("await_slow_{pc}");
-            writeln!(out, "  %{} = call i32 @uvm_aot_await(ptr %ctx, i32 {a}, i32 {b}, i32 0)", status).unwrap();
+            writeln!(out, "  %{} = call i32 @uvm_aot_await(ptr %ctx, i32 {a}, i32 {b}, i32 {})", status, uvm_runtime::aot::AWAIT_PARK).unwrap();
             fast_status(out, &status, &status, &next);
             if forward {
                 forward_await(out, pc, a, b, analysis, native_await);
@@ -8327,14 +8327,14 @@ mod tests {
         assert!(ir.contains("fail_clock_0:"));
         assert!(ir.contains("%ready_2 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 1, i32 4)"));
         assert!(ir.contains("spill_2:"));
-        assert!(ir.contains("%await_slow_2 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 1, i32 0)"));
+        assert!(ir.contains("%await_slow_2 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 1, i32 6)"));
         assert!(ir.contains("%flushed_status_4_0"));
         // The opaque owner remains live at this site. Only dead scalars are skipped.
         p.functions[0].blocks[0].operation = op(35, 0, 7, 0);
         let mixed = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
         assert!(mixed.contains("%ready_2 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 1, i32 5)"));
         assert!(mixed.contains("spill_2:"));
-        assert!(mixed.contains("%await_slow_2 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 1, i32 0)"));
+        assert!(mixed.contains("%await_slow_2 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 1, i32 6)"));
     }
 
     #[test]

@@ -1209,6 +1209,9 @@ impl Machine<'_> {
     // operation unless the owner allocates or waits in between.
     #[inline(always)]
     pub(super) fn await_preflight(&mut self, a: usize, b: usize, c: usize) -> i32 {
+        if c == aot::AWAIT_PARK {
+            return self.await_with_payload(a, b, c);
+        }
         let quiet = self.native.gc_quiet();
         if !quiet && self.native.collect_cycles_when_due() {
             self.retained_storage = None;
@@ -1636,7 +1639,7 @@ impl Machine<'_> {
     }
 
     fn async_operation<const OPCODE: u8>(&mut self, a: usize, b: usize, c: usize) -> i32 {
-        if OPCODE == 42 {
+        if OPCODE == 42 && c != aot::AWAIT_PARK {
             match self.resume_ready_await(a, b, c) {
                 // A declined ready path has published no new owner. The
                 // queue path below accounts for the new roots when saved.
@@ -3573,9 +3576,306 @@ fn poll(
     package: &Package, states: &mut [Value], changed: &mut [u64], budget: u64,
     metrics: &mut Metrics, live_strings: &mut usize, native: &mut NativeState,
     compiled: Option<&CompiledProgram>,
-) -> std::result::Result<(), ExecutionFailure> {
+) -> JobResult {
     poll_with_scratch(package, states, changed, budget, metrics, live_strings, native, compiled,
         &mut EntryScratch::default())
+}
+
+/// The owner's borrowed state for one microtask checkpoint. Every job has its
+/// own function, so the common resume neither fetches nor reserves stack for
+/// the code of a reaction, an adoption or a timer callback.
+struct Turn<'a> {
+    package: &'a Package,
+    states: &'a mut [Value],
+    changed: &'a mut [u64],
+    budget: u64,
+    metrics: &'a mut Metrics,
+    live_strings: &'a mut usize,
+    native: &'a mut NativeState,
+    compiled: Option<&'a CompiledProgram>,
+    // Reuse vacant storage across callbacks and sparse task resumptions
+    // in this checkpoint. Only an existing event owner may retain the
+    // capped allocation after the turn.
+    slots: Vec<Option<Value>>,
+    // Bounded so that host recovery stays responsive.
+    remaining: u16,
+    // The storage bound of the last job if it suspended.
+    owner: Option<usize>,
+    ran_timer: bool,
+    // Observe only adjacent resumed jobs in this turn. Record the identity
+    // without retaining the promise, changing use counts or dereferencing it.
+    #[cfg(feature = "profiling")]
+    last: Option<(*const std::cell::RefCell<async_state::Promise>, bool, AwaitStamp)>,
+    #[cfg(feature = "profiling")]
+    picked: (AwaitStamp, AwaitStamp),
+}
+
+type JobResult<T = ()> = std::result::Result<T, ExecutionFailure>;
+
+impl Turn<'_> {
+    const LIMIT: u16 = 1024;
+
+    #[cold]
+    #[inline(never)]
+    fn fail(&self, error: ExecutionError, function: usize, pc: usize) -> ExecutionFailure {
+        ExecutionFailure {
+            error,
+            function: self.package.functions.get(function).map_or("<async>", |f| f.name.as_ref()).into(),
+            pc,
+        }
+    }
+
+    #[inline(always)]
+    fn machine(
+        &mut self, function: usize, registers: Registers, strings: usize, pc: usize,
+        owner: Option<usize>, turn_jobs: u16, completion: Option<Rc<std::cell::RefCell<async_state::Promise>>>,
+    ) -> Machine<'_> {
+        let mut machine = Machine {
+            assets: &self.package.assets,
+            functions: &self.package.functions,
+            imports: &self.package.native_imports,
+            constants: self.package.constants(),
+            states: self.states,
+            changed: self.changed,
+            budget: self.budget,
+            metrics: self.metrics,
+            live_strings: self.live_strings,
+            native: self.native,
+            function_id: function,
+            registers,
+            retained_storage: owner,
+            suspended: Vec::new(),
+            suspended_strings: 0,
+            dependencies: Vec::new(), // owner turns are never reactive reads
+            returned: None,
+            error: None,
+            invocation: aot::Invocation::new(function, pc, strings),
+            resume: pc,
+            turn_jobs,
+            repeat_admitted: false,
+            base_depth: 0,
+            compiled: self.compiled,
+            completion,
+            #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+            generator: None,
+        };
+        machine.publish_invocation();
+        machine
+    }
+
+    #[inline(never)]
+    fn adopt(&mut self, index: usize) -> JobResult {
+        self.native.asynchronous.run_adoption(index);
+        if *self.live_strings + self.native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES {
+            return Err(self.fail("live string storage exceeds 4 MiB".into(), 0, 0));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+    #[inline(never)]
+    fn react(&mut self, index: usize) -> JobResult {
+        let reaction = self.native.asynchronous.reactions.remove(index).unwrap();
+        if self.native.asynchronous.forward_without_callback(&reaction) {
+            drop(reaction);
+            if *self.live_strings + self.native.retained_storage_bound(&mut None) > MAX_STRING_STORAGE_BYTES
+                && *self.live_strings + self.native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES
+            {
+                return Err(self.fail("live string storage exceeds 4 MiB".into(), 0, 0));
+            }
+            return Ok(());
+        }
+        let mut slots = std::mem::take(&mut self.slots);
+        // The reaction only invokes its callee. No startup frame is executed.
+        let mut machine = self.machine(0, Registers::default(), 0, 0, None, 0, None);
+        let failure = machine.run_reaction(reaction, &mut slots).err()
+            .map(|error| (error, machine.failure_function(), machine.failure_pc()));
+        let over = *machine.live_strings + machine.native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES;
+        drop(machine);
+        self.slots = slots;
+        if let Some((error, function, pc)) = failure {
+            return Err(self.fail(error, function, pc));
+        }
+        if over {
+            return Err(self.fail("live string storage exceeds 4 MiB".into(), 0, 0));
+        }
+        Ok(())
+    }
+
+    // Only a job that follows a suspension directly may reuse its bound. A
+    // dequeue only sheds roots, while any other job could add some.
+    #[inline(never)]
+    fn resume(&mut self, index: usize, owner: Option<usize>) -> JobResult {
+        let mut task = self.native.asynchronous.tasks.remove(index).unwrap();
+        if owner.is_some() && task.waiting.is_none() && self.compiled.is_some() && self.budget == 0 {
+            self.native.asynchronous.note_private_resume(&task.completion);
+        }
+        #[cfg(feature = "profiling")]
+        if let Some((completed, private, since)) = self.last.take() {
+            // A joined child carries its parked parent's identity, even
+            // when rejection materializes a separate waiting promise.
+            let resumed_parent = if private {
+                Rc::as_ptr(&task.completion) == completed
+            } else {
+                task.waiting.as_ref().is_some_and(|p| Rc::as_ptr(p) == completed)
+            };
+            if resumed_parent {
+                // Callee selection to waiter selection. Exclude timer
+                // sleep and reuse pick's timestamps for both intervals.
+                let profile = &mut self.native.asynchronous.await_profile;
+                profile.finish_at(AwaitPhase::HandoffPick, self.picked.0, self.picked.1);
+                profile.finish_at(AwaitPhase::HandoffActive, since, self.picked.1);
+            }
+        }
+        let mut write = match task.waiting.as_ref().map(async_state::settlement) {
+            None => self.native.asynchronous.take_private_result(&task).map(|value| (task.destination, value)),
+            Some(async_state::Settlement::Fulfilled(value)) => Some((task.destination, value)),
+            Some(async_state::Settlement::Rejected(value)) => {
+                if let Some(handler) =
+                    self.package.functions[task.function].exception_handler(task.await_pc)
+                {
+                    task.pc = handler.catch_pc;
+                    Some((handler.register, value))
+                } else {
+                    self.native.asynchronous.finish_job(&task.completion, value, true);
+                    return Ok(());
+                }
+            }
+            _ => unreachable!(),
+        };
+        let recycle = !matches!(&task.registers, async_state::SavedRegisters::Dense(..));
+        let (registers, strings) = match task.registers {
+            // A private child already forwarded its operand. A joined
+            // parent can only receive a scalar here. Rejections, real
+            // promises and frames with charged bytes use resume_into.
+            async_state::SavedRegisters::Dense(mut slots, 0) if task.waiting.is_none() => {
+                if let Some((destination, value)) = write {
+                    debug_assert_eq!(value.string_bytes(), 0);
+                    slots[destination] = Some(value);
+                }
+                debug_assert!(slots.iter().flatten().all(|value| value.string_bytes() == 0));
+                (slots.into_vec(), 0)
+            }
+            saved => match saved.resume_into(write.as_mut_slice(), &mut self.slots) {
+                Ok(frame) => frame,
+                Err(error) => return Err(self.fail(error.into(), task.function, task.await_pc)),
+            },
+        };
+        #[cfg(feature = "profiling")]
+        self.native.asynchronous.await_profile.initial.restored(task.registered_order, self.picked.1);
+        let mut slots = std::mem::take(&mut self.slots);
+        let turn_jobs = self.remaining;
+        let mut machine = self.machine(
+            task.function, registers.into(), strings, task.pc, owner, turn_jobs, Some(task.completion),
+        );
+        let outcome = machine.run_job(&mut slots, recycle);
+        drop(machine);
+        self.finish(slots, outcome)
+    }
+
+    // Queued events have no caller registers. Retain the existing
+    // logical owner frame for depth, diagnostics and async ordering.
+    #[inline(never)]
+    fn callback(&mut self, callback: Value, mut arguments: Option<Value>) -> JobResult {
+        let mut slots = std::mem::take(&mut self.slots);
+        let turn_jobs = self.remaining;
+        let mut machine = self.machine(0, Registers::default(), 0, 0, None, turn_jobs, None);
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
+        let entered = match callback {
+            Value::Callable(root) => machine.enter_timer_root(root, &mut arguments, &mut slots)
+                .map(|root| root.map(Value::Callable)),
+            other => Ok(Some(other)),
+        };
+        #[cfg(all(target_os = "espidf", feature = "fixed-no-timer-jobs"))]
+        let entered: Result<_> = Ok(Some(callback));
+        let outcome = match entered {
+            Err(error) => Err((error.into(), 0, 0)),
+            Ok(None) => machine.run_job(&mut slots, true).map(|end| JobEnd { completed: None, ..end }),
+            Ok(Some(callback)) => match machine.invoke_job(callback, arguments.as_mut_slice(), &mut slots) {
+                Ok(_) => Ok(JobEnd { remaining: turn_jobs, owner: None, completed: None }),
+                Err(error) => Err((error, machine.failure_function(), machine.failure_pc())),
+            },
+        };
+        drop(machine);
+        self.finish(slots, outcome)
+    }
+
+    #[inline(always)]
+    fn finish(
+        &mut self, slots: Vec<Option<Value>>,
+        outcome: std::result::Result<JobEnd, (ExecutionError, usize, usize)>,
+    ) -> JobResult {
+        self.slots = slots;
+        match outcome {
+            Ok(end) => {
+                self.remaining = end.remaining;
+                self.owner = end.owner;
+                #[cfg(feature = "profiling")]
+                { self.last = end.completed.map(|(completion, private)| (completion, private, self.picked.1)); }
+                Ok(())
+            }
+            Err((error, function, pc)) => Err(self.fail(error, function, pc)),
+        }
+    }
+}
+
+struct JobEnd {
+    remaining: u16,
+    owner: Option<usize>,
+    // The identity of a completed job and whether its result stayed private.
+    #[cfg_attr(not(feature = "profiling"), allow(dead_code))]
+    completed: Option<(*const std::cell::RefCell<async_state::Promise>, bool)>,
+}
+
+impl Machine<'_> {
+    // Run one async activation until it completes or parks. A direct timer
+    // root shares this path with an ordinary resumption.
+    #[inline(never)]
+    fn run_job(
+        &mut self, slots: &mut Vec<Option<Value>>, recycle: bool,
+    ) -> std::result::Result<JobEnd, (ExecutionError, usize, usize)> {
+        let (function, pc) = (self.function_id, self.resume);
+        let status = self.run_current();
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
+        if self.base_depth != 0 {
+            self.leave_timer_root();
+        }
+        if status == TRAP {
+            return Err((
+                self.error.take().unwrap_or_else(|| typed::panic::BAD_ASYNC_COMPLETION.into()),
+                self.failure_function(), self.failure_pc(),
+            ));
+        }
+        let mut end = JobEnd { remaining: self.turn_jobs, owner: None, completed: None };
+        let Some(completion) = self.completion.take() else { return Ok(end) };
+        #[cfg(feature = "profiling")]
+        let private = self.native.asynchronous.finishing_private(&completion);
+        if status == OK {
+            let value = self.returned.take().unwrap_or(Value::Null);
+            self.native.asynchronous.finish_job(&completion, value, false);
+        } else if status == THROWN {
+            let Some(ExecutionError::Thrown(value)) = self.error.take() else {
+                return Err((typed::panic::MISSING_ASYNC_THROW.into(), function, pc));
+            };
+            self.native.asynchronous.finish_job(&completion, value, true);
+        } else if status == SUSPENDED {
+            end.owner = self.retained_storage;
+        } else {
+            return Err((typed::panic::BAD_ASYNC_STATUS.into(), function, pc));
+        }
+        // A suspension owns its detached frame. On completion, clear
+        // every root before sharing storage. Leave an undersized spare
+        // intact if the task had to allocate a separate register file.
+        let parked = status == SUSPENDED && self.registers.has_vacant_arena();
+        if slots.capacity() == 0 && (parked || recycle && matches!(status, OK | THROWN)) {
+            self.recycle_job_slots(slots);
+        }
+        #[cfg(feature = "profiling")]
+        if matches!(status, OK | THROWN) {
+            end.completed = Some((Rc::as_ptr(&completion), private));
+        }
+        Ok(end)
+    }
 }
 
 pub(super) fn poll_with_scratch(
@@ -3588,307 +3888,71 @@ pub(super) fn poll_with_scratch(
     native: &mut NativeState,
     compiled: Option<&CompiledProgram>,
     _scratch: &mut EntryScratch,
-) -> std::result::Result<(), ExecutionFailure> {
-    let fail = |error: ExecutionError, function: usize, pc: usize| ExecutionFailure {
-        error,
-        function: package
-            .functions
-            .get(function)
-            .map_or("<async>", |f| f.name.as_ref())
-            .into(),
-        pc,
-    };
+) -> JobResult {
     // Drain one microtask checkpoint, with a bounded turn to keep host recovery responsive.
-    let mut ran_timer = false;
-    // Reuse vacant storage across callbacks and sparse task resumptions
-    // in this checkpoint. Only an existing event owner may retain the
-    // capped allocation after the turn.
-    let mut job_slots = Vec::new();
+    let mut turn = Turn {
+        package, states, changed, budget, metrics, live_strings, native, compiled,
+        slots: Vec::new(),
+        remaining: Turn::LIMIT,
+        owner: None,
+        ran_timer: false,
+        #[cfg(feature = "profiling")]
+        last: None,
+        #[cfg(feature = "profiling")]
+        picked: (AwaitStamp::start(), AwaitStamp::start()),
+    };
     #[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-entry-scratch")))]
     if let Some(buffers) = _scratch.0.as_mut() {
-        job_slots = std::mem::take(&mut buffers.slots);
+        turn.slots = std::mem::take(&mut buffers.slots);
     }
-    const TURN_LIMIT: u16 = 1024;
-    let mut remaining = TURN_LIMIT;
     let mut jobs = async_state::Microtasks::default();
-    let mut suspended_owner = None;
-    // Observe only adjacent resumed jobs in this turn. Record the identity
-    // without retaining the promise, changing use counts or dereferencing it.
-    #[cfg(feature = "profiling")]
-    let mut last_completion = None;
     // The first pick has no between-job check in this poll.
     #[cfg(feature = "profiling")]
-    { native.asynchronous.await_profile.initial.platform = None; }
-    while remaining != 0 {
-        if remaining != TURN_LIMIT {
-            between_jobs(native).map_err(|error| fail(error.into(), 0, 0))?;
+    { turn.native.asynchronous.await_profile.initial.platform = None; }
+    while turn.remaining != 0 {
+        if turn.remaining != Turn::LIMIT {
+            if let Err(error) = between_jobs(turn.native) {
+                return Err(turn.fail(error.into(), 0, 0));
+            }
         }
-        remaining -= 1;
+        turn.remaining -= 1;
         #[cfg(feature = "profiling")]
         let start = AwaitStamp::start();
-        let job = jobs.take(&native.asynchronous);
-        // A dequeue only sheds roots. Drop the proof on any intervening
-        // job, including an adoption, uncaught rejection or timer.
-        let prior_owner = suspended_owner.take();
+        let job = jobs.take(&turn.native.asynchronous);
+        let owner = turn.owner.take();
         #[cfg(feature = "profiling")]
-        let picked = AwaitStamp::start();
-        #[cfg(feature = "profiling")]
-        native.asynchronous.await_profile.finish_at(AwaitPhase::Pick, start, picked);
-        // Consume this even if a reaction, adoption or timer wins instead.
-        #[cfg(feature = "profiling")]
-        let previous = last_completion.take();
-        if let Some(async_state::Job::Adopt(index)) = job {
-            native.asynchronous.run_adoption(index);
-            if *live_strings + native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES {
-                return Err(fail("live string storage exceeds 4 MiB".into(), 0, 0));
-            }
-            continue;
+        {
+            turn.picked = (start, AwaitStamp::start());
+            turn.native.asynchronous.await_profile.finish_at(AwaitPhase::Pick, start, turn.picked.1);
         }
-        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
-        if let Some(async_state::Job::Reaction(index)) = job {
-            let reaction = native.asynchronous.reactions.remove(index).unwrap();
-            if native.asynchronous.forward_without_callback(&reaction) {
-                drop(reaction);
-                if *live_strings + native.retained_storage_bound(&mut None) > MAX_STRING_STORAGE_BYTES
-                    && *live_strings + native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES
-                {
-                    return Err(fail("live string storage exceeds 4 MiB".into(), 0, 0));
-                }
+        match job {
+            Some(async_state::Job::Resume(index)) => {
+                turn.resume(index, owner)?;
                 continue;
             }
-            let mut machine = Machine {
-                assets: &package.assets,
-                functions: &package.functions,
-                imports: &package.native_imports,
-                constants: package.constants(),
-                states,
-                changed,
-                budget,
-                metrics,
-                live_strings,
-                native,
-                function_id: 0,
-                // The reaction only invokes its callee. No startup frame is executed.
-                registers: Registers::default(),
-                retained_storage: None,
-                suspended: Vec::new(),
-                suspended_strings: 0,
-                dependencies: Vec::new(), // owner turns are never reactive reads
-                returned: None,
-                error: None,
-                invocation: aot::Invocation::new(0, 0, 0),
-                resume: 0,
-                turn_jobs: 0,
-                repeat_admitted: false,
-                base_depth: 0,
-                compiled,
-                completion: None,
-                #[cfg(any(not(target_os="espidf"),feature="generators"))]
-                generator:None,
-            };
-            machine.publish_invocation();
-            machine.run_reaction(reaction, &mut job_slots).map_err(|error| {
-                fail(error, machine.failure_function(), machine.failure_pc())
-            })?;
-            if *machine.live_strings + machine.native.retained_storage_bytes()
-                > MAX_STRING_STORAGE_BYTES
-            {
-                return Err(fail("live string storage exceeds 4 MiB".into(), 0, 0));
-            }
-            continue;
-        }
-        let task_index = match job {
-            Some(async_state::Job::Resume(index)) => Some(index),
-            _ => None,
-        };
-        let recycle_slots;
-        let (function, registers, strings, pc, completion, callback) = if let Some(index) = task_index {
-            let mut task = native.asynchronous.tasks.remove(index).unwrap();
-            if prior_owner.is_some() && task.waiting.is_none() && compiled.is_some() && budget == 0 {
-                native.asynchronous.note_private_resume(&task.completion);
-            }
-            #[cfg(feature = "profiling")]
-            if let Some((completed, private, since)) = previous {
-                // A joined child carries its parked parent's identity, even
-                // when rejection materializes a separate waiting promise.
-                let resumed_parent = if private {
-                    Rc::as_ptr(&task.completion) == completed
-                } else {
-                    task.waiting.as_ref().is_some_and(|p| Rc::as_ptr(p) == completed)
-                };
-                if resumed_parent {
-                    // Callee selection to waiter selection. Exclude timer
-                    // sleep and reuse pick's timestamps for both intervals.
-                    let profile = &mut native.asynchronous.await_profile;
-                    profile.finish_at(AwaitPhase::HandoffPick, start, picked);
-                    profile.finish_at(AwaitPhase::HandoffActive, since, picked);
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+            Some(async_state::Job::Reaction(index)) => turn.react(index)?,
+            Some(async_state::Job::Adopt(index)) => turn.adopt(index)?,
+            None => {
+                if let Some(value) = turn.native.asynchronous.rejected() {
+                    return Err(turn.fail(ExecutionError::Thrown(value), 0, 0));
                 }
-            }
-            let mut write = match task.waiting.as_ref().map(async_state::settlement) {
-                None => native.asynchronous.take_private_result(&task).map(|value| (task.destination, value)),
-                Some(async_state::Settlement::Fulfilled(value)) => Some((task.destination, value)),
-                Some(async_state::Settlement::Rejected(value)) => {
-                    if let Some(handler) =
-                        package.functions[task.function].exception_handler(task.await_pc)
-                    {
-                        task.pc = handler.catch_pc;
-                        Some((handler.register, value))
-                    } else {
-                        native.asynchronous.finish_job(&task.completion, value, true);
-                        continue;
-                    }
-                }
-                _ => unreachable!(),
-            };
-            recycle_slots = !matches!(&task.registers, async_state::SavedRegisters::Dense(..));
-            let (registers, strings) = match task.registers {
-                // A private child already forwarded its operand. A joined
-                // parent can only receive a scalar here. Rejections, real
-                // promises and frames with charged bytes use resume_into.
-                async_state::SavedRegisters::Dense(mut slots, 0) if task.waiting.is_none() => {
-                    if let Some((destination, value)) = write {
-                        debug_assert_eq!(value.string_bytes(), 0);
-                        slots[destination] = Some(value);
-                    }
-                    debug_assert!(slots.iter().flatten().all(|value| value.string_bytes() == 0));
-                    (slots.into_vec(), 0)
-                }
-                saved => saved.resume_into(write.as_mut_slice(), &mut job_slots)
-                    .map_err(|error| fail(error.into(), task.function, task.await_pc))?,
-            };
-            #[cfg(feature = "profiling")]
-            native.asynchronous.await_profile.initial.restored(task.registered_order, picked);
-            (
-                task.function,
-                registers,
-                strings,
-                task.pc,
-                Some(task.completion),
-                None,
-            )
-        } else {
-            if let Some(value) = native.asynchronous.rejected() {
-                return Err(fail(ExecutionError::Thrown(value), 0, 0));
-            }
-            let Some((callback, arguments)) = native.asynchronous.take_timer(&mut ran_timer) else {
-                break;
-            };
-            recycle_slots = true;
-            // Queued events have no caller registers. Retain the existing
-            // logical owner frame for depth, diagnostics and async ordering.
-            (
-                0,
-                Vec::new(),
-                0,
-                0,
-                None,
-                Some((callback, arguments)),
-            )
-        };
-        let mut machine = Machine {
-            assets: &package.assets,
-            functions: &package.functions,
-            imports: &package.native_imports,
-            constants: package.constants(),
-            states,
-            changed,
-            budget,
-            metrics,
-            live_strings,
-            native,
-            function_id: function,
-            registers: registers.into(),
-            retained_storage: if task_index.is_some() { prior_owner } else { None },
-            suspended: Vec::new(),
-            suspended_strings: 0,
-            dependencies: Vec::new(), // owner turns are never reactive reads
-            returned: None,
-            error: None,
-            invocation: aot::Invocation::new(function, pc, strings),
-            resume: pc,
-            turn_jobs: remaining,
-            repeat_admitted: false,
-            base_depth: 0,
-            compiled,
-            completion,
-            #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
-            generator: None,
-        };
-        machine.publish_invocation();
-        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
-        let callback = match callback {
-            Some((Value::Callable(root), mut args)) => machine
-                .enter_timer_root(root, &mut args, &mut job_slots)
-                .map_err(|error| fail(error.into(), 0, 0))?
-                .map(|root| (Value::Callable(root), args)),
-            other => other,
-        };
-        if let Some((callback, mut arguments)) = callback {
-            if let Err(error) = machine.invoke_job(callback, arguments.as_mut_slice(), &mut job_slots) {
-                return Err(fail(
-                    error,
-                    machine.failure_function(),
-                    machine.failure_pc(),
-                ));
-            }
-        } else {
-            let status = machine.run_current();
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
-            if machine.base_depth != 0 {
-                machine.leave_timer_root();
-            }
-            remaining = machine.turn_jobs;
-            if status == TRAP {
-                return Err(fail(
-                    machine
-                        .error
-                        .take()
-                        .unwrap_or_else(|| crate::typed::panic::BAD_ASYNC_COMPLETION.into()),
-                    machine.failure_function(),
-                    machine.failure_pc(),
-                ));
-            }
-            if let Some(completion) = machine.completion.take() {
-                #[cfg(feature = "profiling")]
-                let private = machine.native.asynchronous.finishing_private(&completion);
-                if status == OK {
-                    machine.native.asynchronous.finish_job(
-                        &completion,
-                        machine.returned.take().unwrap_or(Value::Null),
-                        false,
-                    )
-                } else if status == THROWN {
-                    if let Some(ExecutionError::Thrown(value)) = machine.error.take() {
-                        machine.native.asynchronous.finish_job(&completion, value, true)
-                    } else {
-                        return Err(fail(crate::typed::panic::MISSING_ASYNC_THROW.into(), function, pc));
-                    }
-                } else if status == SUSPENDED {
-                    suspended_owner = machine.retained_storage;
-                } else {
-                    return Err(fail(crate::typed::panic::BAD_ASYNC_STATUS.into(), function, pc));
-                }
-                // A suspension owns its detached frame. On completion, clear
-                // every root before sharing storage. Leave an undersized spare
-                // intact if the task had to allocate a separate register file.
-                let parked = status == SUSPENDED && machine.registers.has_vacant_arena();
-                if job_slots.capacity() == 0 && (parked || recycle_slots && matches!(status, OK | THROWN)) {
-                    machine.recycle_job_slots(&mut job_slots);
-                }
-                #[cfg(feature = "profiling")]
-                if task_index.is_some() && matches!(status, OK | THROWN) {
-                    last_completion = Some((Rc::as_ptr(&completion), private, picked));
-                }
+                let Some((callback, arguments)) =
+                    turn.native.asynchronous.take_timer(&mut turn.ran_timer) else { break };
+                turn.callback(callback, arguments)?;
+                continue;
             }
         }
+        // A reaction or an adoption ends the pair of adjacent resumed jobs.
+        #[cfg(feature = "profiling")]
+        { turn.last = None; }
     }
-    native
-        .asynchronous
-        .check_storage()
-        .map_err(|e| fail(e.into(), 0, 0))?;
-    if !native.asynchronous.has_ready_microtask() {
-        if let Some(value) = native.asynchronous.rejected() {
-            return Err(fail(ExecutionError::Thrown(value), 0, 0));
+    if let Err(error) = turn.native.asynchronous.check_storage() {
+        return Err(turn.fail(error.into(), 0, 0));
+    }
+    if !turn.native.asynchronous.has_ready_microtask() {
+        if let Some(value) = turn.native.asynchronous.rejected() {
+            return Err(turn.fail(ExecutionError::Thrown(value), 0, 0));
         }
     }
     // Nested calls may have grown the slot vector. Reapply the combined
@@ -3896,7 +3960,7 @@ pub(super) fn poll_with_scratch(
     #[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-entry-scratch")))]
     if let Some(buffers) = _scratch.0.as_mut() {
         let callers = std::mem::take(&mut buffers.callers);
-        _scratch.save(job_slots.into(), callers);
+        _scratch.save(turn.slots.into(), callers);
     }
     Ok(())
 }

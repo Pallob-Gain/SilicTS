@@ -2579,6 +2579,10 @@ pub const AWAIT_READY_SCALAR_FRAME: usize = 4;
 /// As DISCARD, with no managed destination or dead roots at this site.
 /// The rest of the frame may be managed. Keep full scheduler admission.
 pub const AWAIT_READY_KEEP_ROOTS: usize = 5;
+/// The second call at a site whose probe returned SCALAR_DECLINED. Only
+/// scalar frame writebacks separate the two calls, so the lock check, the
+/// collector poll and the decline itself still hold. Park directly.
+pub const AWAIT_PARK: usize = 6;
 /// DISCARD with an additional verified continuation. Only that resume PC
 /// may reuse its completed release window. Low 16 bits are the resume PC.
 pub const AWAIT_READY_PAIR: usize = 1 << 16;

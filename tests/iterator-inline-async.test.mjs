@@ -706,7 +706,7 @@ await other;
 console.log('end');
 `, ['start', 'peer 1', 'peer 2', 'step 1', 'sum 276', 'end'], ir => {
 	const probes = [...ir.matchAll(/%ready_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 (\d+), i32 (\d+), i32 (\d+)\)/g)];
-	const retries = [...ir.matchAll(/%await_slow_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 (\d+), i32 (\d+), i32 0\)/g)];
+	const retries = [...ir.matchAll(/%await_slow_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 (\d+), i32 (\d+), i32 6\)/g)];
 	assert.deepEqual(probes.map(p => p[4]), ['5', '2']);
 	for (const probe of probes) {
 		const [, pc, dst, operand, mode] = probe;

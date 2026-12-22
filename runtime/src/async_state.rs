@@ -658,12 +658,18 @@ impl SavedRegisters {
         // moving any roots, so even a failed reservation reuses the dense frame.
         let limit = std::mem::size_of_val(&*registers)
             / (2 * std::mem::size_of::<SavedSlot>());
+        // Remember the first runs, so that an ordinary frame is classified
+        // only once. The packing loop rescans whatever lies behind them.
+        let mut runs = [(0u8, 0u8, 0u8); 24];
         let mut count = 0;
         let mut bytes = 0;
         let mut offset = 0;
         while offset < len {
             let (tag, n) = SavedSlot::run(&registers[offset..]);
             if tag != SavedSlot::HOLE {
+                if let Some(entry) = runs.get_mut(count) {
+                    *entry = (offset as u8, (offset + n - 1) as u8, tag);
+                }
                 // Only unclassified singletons can carry a direct charge.
                 // The pointees of typed root lanes have separate owners.
                 if upper != 0 && tag == 0 {
@@ -677,7 +683,12 @@ impl SavedRegisters {
         let mut slots = Vec::new();
         slots.try_reserve_exact(count).ok()?;
         let mut offset = 0;
-        while offset < len {
+        for &(first, last, tag) in &runs[..count.min(runs.len())] {
+            let range = first as usize..=last as usize;
+            offset = range.end() + 1;
+            slots.push(SavedSlot::pack(first, last, tag, &mut registers[range]));
+        }
+        while offset < len && slots.len() < count {
             let (tag, n) = SavedSlot::run(&registers[offset..]);
             let end = offset + n;
             if tag != SavedSlot::HOLE {

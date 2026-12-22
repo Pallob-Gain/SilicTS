@@ -631,7 +631,7 @@ resumption and inserts a peer before the last await.
 Ready-await mode 5 uses the same scheduler checks as discard mode 2.
 It can omit a cleanup scan only when dataflow excludes roots from the
 drop set and the overwritten destination, and register strings are clear.
-A first suspension or scheduler decline still spills through mode 0.
+A first suspension or scheduler decline still spills every live local.
 Mode 4 permits scalar-only cross-site admission. Fixed suspension
 records may shift and merge adjacent masks in ascending slot order.
 
@@ -683,6 +683,14 @@ and queue order still apply on each edge. Admission checks collection
 pressure, and no operation on an admitted path can raise it. Fresh
 admission revokes the earlier one. A repeat consumes two order ticks. A
 saturated order cannot establish an idle checkpoint.
+
+After a probe in mode 1–5 or a paired probe returns `SCALAR_DECLINED`,
+the spill edge calls `uvm_aot_await` with `c = 6`. Only scalar writebacks
+to the managed frame may separate the two calls. The lock check, the
+collector poll and the reason for the decline then still hold, so this
+call parks the frame without repeating them. The operand, the destination,
+the full release mask, the job accounting and every limit are those of
+mode 0. The package encoding itself still requires `c = 0`.
 
 A fully spilled fixed `uvm_aot_await` may use bit 31 of `c` to select an
 immediate cleanup window. The source slot is in bits 7–0 of `b`. Bits
