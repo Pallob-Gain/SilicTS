@@ -101,6 +101,9 @@ test('a list keeps compact storage through every place that holds it', () => {
 		['const rows: f32[][] = [[1, 2], [3]]; for (const row of rows) for (const x of row) console.log(x);', 2],
 		['const v: i32[] = [1, 2]; let n: i32 = 0; v.forEach(x => { n += x; }); console.log(n);', 1],
 		['function twice(x: i32): i32 { return x * 2; } const v: i32[] = [1]; console.log(v.some(x => twice(x) > 1));', 1],
+		// The result of the first call is the source of the second.
+		['function f(v: i32[], n: i32): i32[] { return v.filter(x => x > n); } console.log(f(f([1, 2], 0), 1).length);', 2],
+		['function f(v: i32[]): i32[] { return v.map(x => x * 2); } console.log(f(f([1, 2])).length);', 2],
 	]) assert.equal(compact(source), count, source);
 });
 
@@ -172,6 +175,17 @@ function mixed(a: f32[][], row: f32[]): f32 {
 	for (let i: i32 = 0; i < a.length; i++) { s += a[i][1]; a[i][1] = s; if (i === 1) a[i] = row; a[i].push(s); s += a[i][a[i].length - 1]; }
 	return s;
 }
+function positive(v: i32[]): i32[] { const out: i32[] = []; for (const x of v) if (x > 0) out.push(x * 2); return out; }
+function same(v: i32[]): i32 { const out = v; let s: i32 = 0; for (let i: i32 = 0; i < v.length && i < 40; i++) { if (i % 3 === 0) out.push(v[i]); s = (s * 2 + v[v.length - 1]) % 9973; } return s; }
+function either(v: i32[], own: boolean): i32 {
+	const made: i32[] = [], other = own ? made : v;
+	made.push(1);
+	let s: i32 = 0;
+	for (let i: i32 = 0; i < 40 && i < v.length; i++) { made.push(other[i % other.length]); s = (s * 3 + other[other.length - 1] + v[i]) % 9973; }
+	return s;
+}
+function grow(n: i32): i32[] { let prev: i32[] = [1, 2]; for (let k: i32 = 0; k < n; k++) { const next: i32[] = []; for (const x of prev) { next.push(x); next.push(x + k); } prev = next; } return prev; }
+function above(v: i32[], n: i32): i32[] { return v.filter(x => x > n); }
 function last(v: i32[], i: i32): i32 { return v[i]; }
 function show(v: i32[]): string { let s = ''; for (const x of v) s += x + ' '; return s; }
 function reals(v: f64[]): string { let s = ''; for (const x of v) s += x + ' '; return s; }
@@ -187,6 +201,7 @@ fill<u8>(bytes, 255, 3); fill<u64>(wide, u64('18446744073709551615'), 2); fill<f
 console.log(bytes.length, bytes[2], wide[1], real[1]);
 console.log(show(squares(20)), reals(halves(5)), grown(squares(2)));
 console.log(mixed(grid, [10, 20, 30]), grid[1].length, grid[2].length, widths(grid));
+console.log(show(positive(list)), same(squares(50)), either(list, true), either(list, false), show(grow(4)), show(above(list, 3)));
 last(list, 7);
 `;
 
@@ -206,6 +221,10 @@ test('element loops ask the runtime at most once per step', { timeout: 300_000 }
 			assert.equal(calls(name, 'seq_get_open'), reads, name);
 			assert.equal(calls(name, 'seq_get') + calls(name, 'record_view'), 0, name);
 		}
+		// A push to a new list keeps the window of the list being read.
+		// Two hits serve the length and the element. A filter reads its length once.
+		assert.equal(body('positive').match(/^byte_load_\d+:/gm).length, 2);
+		assert.equal(body('above').match(/^byte_load_\d+:/gm).length, 1);
 		// A pushed value goes to the list without a stop in the frame.
 		for (const name of ['squares', 'halves']) {
 			assert.equal(calls(name, 'seq_push_bits'), 1, name);

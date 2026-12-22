@@ -490,6 +490,12 @@ invalidate it:
   because it can append through an alias. Map, Set, cursor, cell and record
   operations keep the windows open: they store or drop references to lists, and
   the owning register holds its own.
+- A push or length write to another list keeps them open too. The planner proves
+  this only for a list that the function made itself, with `VALUE_OP` 212 or 219.
+  Every definition of the pushed register must lead back to such constructors
+  through moves, and none of them to the owner. If the owner can also hold a
+  value from elsewhere, only moves, accesses through the new list and `RETURN`
+  may read a register that holds it.
 
 The storage of a byte view never moves or changes size while a view of it is
 alive. Calls and writes through aliases therefore keep view windows open, and
@@ -503,7 +509,8 @@ operation at its own PC, which reports traps and opens a closed window once. A
 declined window stays closed until the next operation that would close it. A hit
 leaves its operands in native locals only. If another checked operation reads
 one of them from the frame, that operation writes it back itself. An index or a
-stored value may come from a checked element read, as in `v[j + 1] = v[j]`.
+stored or pushed value may come from a checked element read, as in
+`v[j + 1] = v[j]`.
 
 ### Element reads
 
@@ -516,8 +523,9 @@ int32_t uvm_aot_seq_get_open(Context *ctx, uint32_t destination, uint32_t receiv
 A `SEQ_GET` whose result is managed uses this helper if its index is a native
 `i32` or `u32`. Bit 31 of `destination` marks a `u32`. The helper stores the
 element in the destination register and reports the traps of `SEQ_GET`. The
-index does not reach the frame. `want` asks for what the following operations
-need from the element:
+index does not reach the frame. If the register already refers to a record or
+list, a record or list element replaces it without string accounting. `want`
+asks for what the following operations need from the element:
 
 - zero for nothing;
 - bit 31 and a lane kind for the window of a compact list, as in `a[i][j]`. The

@@ -190,6 +190,66 @@ struct Candidate {
     spills: Vec<(usize, usize)>,
 }
 
+/// The lists that a function makes itself. A register can hold the result of
+/// the constructors in its set, which reach it through moves, or a value from
+/// anywhere else. A list leaves if something other than a move, an access
+/// through it or the return of the function reads its register. Until then
+/// no other list, parameter, field or call result can be the same one.
+struct Made {
+    sites: Vec<BTreeSet<usize>>,
+    other: Vec<bool>,
+    leaves: BTreeSet<usize>,
+}
+
+impl Made {
+    fn new(function: &Function) -> Self {
+        use Operation::Value as V;
+        let mut sites = vec![BTreeSet::new(); function.registers];
+        let mut other: Vec<_> = (0..function.registers).map(|r| r < function.arity).collect();
+        let mut moves = Vec::new();
+        for block in &function.blocks {
+            if let Some(catch) = block.catch { other[catch.register] = true; }
+            match block.operation {
+                V { opcode: 55, a, b: 212 | 219, .. } => { sites[a].insert(block.pc); }
+                V { opcode: 3, a, b, .. } => moves.push((a, b)),
+                op => for r in writes(op).into_iter().flatten() { other[r] = true; }
+            }
+        }
+        while sites.iter().any(|sites| !sites.is_empty()) {
+            let mut changed = false;
+            for &(to, from) in &moves {
+                let before = (sites[to].len(), other[to]);
+                let more = sites[from].clone();
+                sites[to].extend(more);
+                other[to] |= other[from];
+                changed |= before != (sites[to].len(), other[to]);
+            }
+            if !changed { break; }
+        }
+        let mut leaves = BTreeSet::new();
+        let made = sites.iter().any(|sites| !sites.is_empty());
+        for block in function.blocks.iter().filter(|_| made) {
+            let through = match block.operation {
+                V { opcode: 3 | 81 | 83 | 84, b, .. } => Some(b),
+                V { opcode: 82, a, .. } => Some(a),
+                Operation::Return { register } => Some(register),
+                _ => None,
+            };
+            let mut operands = Vec::new();
+            reads(block.operation, |r| operands.push(r));
+            if let Some(at) = operands.iter().position(|&r| Some(r) == through) { operands.remove(at); }
+            for r in operands { leaves.extend(&sites[r]); }
+        }
+        Self { sites, other, leaves }
+    }
+
+    /// The list in `list` cannot be the value of `owner`.
+    fn distinct(&self, list: usize, owner: usize) -> bool {
+        !self.other[list] && !self.sites[list].is_empty() && self.sites[list].iter()
+            .all(|site| !self.sites[owner].contains(site) && (!self.other[owner] || !self.leaves.contains(site)))
+    }
+}
+
 struct Plan<'a> {
     program: &'a Program,
     function: &'a Function,
@@ -203,6 +263,10 @@ struct Plan<'a> {
     /// consumes it.
     loaded: Vec<bool>,
     taken: Vec<bool>,
+    made: Made,
+    /// A native push needs the compact list operations of the runtime. A
+    /// fused push and pop pair has its own lowering.
+    pushes: bool,
 }
 
 impl<'a> Plan<'a> {
@@ -225,7 +289,9 @@ impl<'a> Plan<'a> {
             }
         }
         for &pc in &analysis.resumes { joins[pc] = true; }
-        Self { program, function, analysis, joins, managed, loaded, taken }
+        let pushes = function.bindings.compact_lists
+            && !function.blocks.iter().any(|block| matches!(block.operation, Operation::Value { opcode: 55, b: 213, .. }));
+        Self { program, function, analysis, joins, managed, loaded, taken, made: Made::new(function), pushes }
     }
 
     fn operation(&self, pc: usize) -> Operation {
@@ -293,6 +359,7 @@ impl<'a> Plan<'a> {
         match self.operation(pc) {
             V { opcode: 81, a, .. } => !self.analysis.kinds[a].native() || self.analysis.buffer_reads[pc],
             V { opcode: 82, c, .. } => self.analysis.kinds[c].native(),
+            V { opcode: 84, c, .. } if c >> 16 == 1 => self.pushes && self.analysis.kinds[(c & 0xffff) - 1].native(),
             V { opcode: 54, b: 37 | 47..=55 | 57, c, .. } => self.analysis.kinds[(c & 0xffff) + 2].native(),
             V { opcode: 54, b: 27, .. } => true,
             V { opcode: 60, .. } => self.conversion(pc).is_some(),
@@ -516,6 +583,11 @@ impl<'a> Plan<'a> {
         found
     }
 
+    /// A push or length write that cannot change the list of this owner.
+    fn resizes_another(&self, operation: Operation, owner: usize) -> bool {
+        matches!(operation, Operation::Value { opcode: 84, b, c, .. } if c != 0 && self.made.distinct(b, owner))
+    }
+
     /// PCs before which a window on this owner must be closed.
     fn closing(&self, owner: usize, class: Class, stores: &BTreeSet<usize>) -> BTreeSet<usize> {
         let mut result = BTreeSet::new();
@@ -523,7 +595,7 @@ impl<'a> Plan<'a> {
             let pc = block.pc;
             if writes(block.operation).contains(&Some(owner)) || self.moved(pc, owner) || self.released(pc, owner)
                 || class.list() && !self.analysis.pure[pc] && !stores.contains(&pc)
-                    && !keeps_lists(block.operation)
+                    && !keeps_lists(block.operation) && !self.resizes_another(block.operation, owner)
             {
                 result.insert(pc);
             }
@@ -566,8 +638,7 @@ impl Windows {
         for pc in (0..function.blocks.len()).filter(|&pc| !analysis.pure[pc] && !plan.taken[pc]) {
             if let Some(element) = plan.managed_element(pc, &mut result.spills) { result.elements.insert(pc, element); }
         }
-        // A fused push and pop pair has its own lowering.
-        if function.bindings.compact_lists && !function.blocks.iter().any(|block| matches!(block.operation, Operation::Value { opcode: 55, b: 213, .. })) {
+        if plan.pushes {
             for pc in (0..function.blocks.len()).filter(|&pc| !analysis.pure[pc] && !plan.taken[pc]) {
                 if let Some(push) = plan.push(pc, &mut result.spills) { result.pushes.insert(pc, push); }
             }

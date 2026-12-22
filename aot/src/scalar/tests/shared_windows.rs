@@ -215,6 +215,44 @@ fn an_element_moves_within_a_list_without_a_call() {
     assert!(miss.contains("%dirty_11"), "{miss}");
 }
 
+/// The loop of `lists` with a push to a list that PC 4 makes in r16, or to
+/// `receiver`. PC 5 is spare.
+fn filled(receiver: usize, spare: Operation) -> Program {
+    let mut p = typed(vec![
+        op(3, 3, 0, 0), op(3, 4, 1, 0), op(0, 5, 0, 0), op(0, 6, 0, 0),
+        op(55, 16, 219, 1 << 16 | 5), spare,
+        Operation::Poll, op(3, 7, 6, 0), op(3, 8, 2, 0), i32_op(13, 9, 7, 8),
+        Operation::Branch { register: 9, when_false: 23 },
+        op(3, 10, 3, 0), op(81, 11, 10, 6), op(70, 11, 11, 11),
+        op(3, 12, 4, 0), op(81, 13, 12, 6), op(70, 13, 13, 11),
+        i32_op(1, 5, 5, 11), i32_op(1, 5, 5, 13), op(84, 14, receiver, 1 << 16 | 6),
+        op(0, 15, 1, 0), i32_op(1, 6, 6, 15), Operation::Jump { target: 6 },
+        Operation::Return { register: 5 },
+    ], 17, &[0, 1, 3, 4, 10, 12, 16]);
+    p.functions[0].bindings.compact_lists = true;
+    p
+}
+
+#[test]
+fn a_push_to_a_new_list_keeps_the_other_windows() {
+    let spare = op(0, 14, 0, 0);
+    // Neither parameter can be the list from PC 4.
+    assert_eq!(windows(&filled(16, spare)), [12, 15]);
+    // The pushed value may be the element itself.
+    let mut copied = filled(16, spare);
+    copied.functions[0].blocks[19].operation = op(84, 14, 16, 1 << 16 | 12);
+    assert_eq!(windows(&copied), [12, 15]);
+    // A push to one of the parameters may change both.
+    assert!(windows(&filled(3, spare)).is_empty());
+    // The second list may be the new one.
+    assert_eq!(windows(&filled(16, op(3, 4, 16, 0))), [12]);
+    // The first parameter may hold the new list, or a callee may return it.
+    assert!(windows(&filled(16, op(82, 0, 6, 16))).is_empty());
+    let mut stored = filled(16, spare);
+    stored.functions[0].blocks[11].operation = op(55, 10, 215, 1 << 16 | 16);
+    assert!(!windows(&stored).contains(&12));
+}
+
 #[test]
 fn a_push_takes_its_value_without_the_frame() {
     // a.push(b[i]), where nothing reads the new length.

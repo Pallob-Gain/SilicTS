@@ -1512,6 +1512,9 @@ pub struct OpenElement {
     /// The number of lanes. Zero without a match and for a record.
     pub length: u32,
 }
+impl OpenElement {
+    pub(crate) const NONE: Self = Self { address: std::ptr::null_mut(), length: 0 };
+}
 /// Asks for a list of the lane kind in the low byte instead of a layout.
 pub const OPEN_LANES: u32 = 1 << 31;
 /// Marks a destination whose index is a u32 and not an i32.
@@ -1530,7 +1533,7 @@ pub unsafe extern "C" fn uvm_aot_seq_get_open(
 ) -> i32 {
     let index = if destination & OPEN_UNSIGNED != 0 { i64::from(index) } else { i64::from(index as i32) };
     let destination = (destination & !OPEN_UNSIGNED) as usize;
-    machine(ctx).open_element(destination, receiver as usize, index_value(index, 0), want, &mut *out)
+    machine(ctx).open_element(destination, receiver as usize, index, want, &mut *out)
 }
 
 /// SEQ_OP push of a native value whose result is never read. `bits` has the
@@ -2487,7 +2490,7 @@ pub fn index_flags(destination: usize, tag: u32, kind: u8, little: bool, index_k
 /// a negative relative position. Narrow arguments arrive extended, with the
 /// same diagnostics as an exact Number.
 #[inline]
-fn index_value(index: i64, kind: u8) -> super::Value {
+pub(super) fn index_value(index: i64, kind: u8) -> super::Value {
     if matches!(kind, 7 | 8) {
         super::Value::primitive(super::primitives::Primitive { kind, bits: index as u64 })
     } else if let Ok(n) = u32::try_from(index) {

@@ -1488,29 +1488,72 @@ impl Machine<'_> {
 
     /// SEQ_GET whose index never reaches the frame. See `uvm_aot_seq_get_open`.
     pub(super) fn open_element(
-        &mut self, destination: usize, receiver: usize, index: Value, want: u32, out: &mut aot::OpenElement,
+        &mut self, destination: usize, receiver: usize, index: i64, want: u32, out: &mut aot::OpenElement,
     ) -> i32 {
-        *out = aot::OpenElement { address: std::ptr::null_mut(), length: 0 };
-        let stored = register(&self.registers, receiver)
-            .and_then(|owner| values::sequence::read(owner, &index, false))
-            .and_then(|value| self.assign(destination, value));
-        if let Err(error) = stored { return self.trap(error); }
-        if want & aot::OPEN_LANES != 0 {
-            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
-            if let Some((address, length)) = if want & 0xff == 10 {
-                self.number_window(destination).map(|(address, length)| (address.cast(), length))
-            } else {
-                self.machine_list_window(destination, want & 0xff).map(|(address, length)| (address.cast_mut(), length))
-            } {
-                *out = aot::OpenElement { address, length };
-            }
-        } else if want != 0 {
-            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-            if let Some(address) = self.record_view(destination, want as usize & 0xffff, want as usize >> 16) {
-                out.address = address;
-            }
+        if let Some(opened) = self.replace_reference(destination, receiver, index, want) {
+            *out = opened;
+            return OK;
         }
-        OK
+        let stored = register(&self.registers, receiver)
+            .and_then(|owner| values::sequence::read(owner, &aot::index_value(index, 0), false))
+            .and_then(|value| self.assign(destination, value));
+        *out = match self.registers.get(destination) {
+            Some(Some(value)) if stored.is_ok() => self.opened(value, want),
+            _ => aot::OpenElement::NONE,
+        };
+        stored.map_or_else(|error| self.trap(error), |()| OK)
+    }
+
+    /// Move a register from one element of an array to another one. Neither a
+    /// record nor a list has string bytes, so the frame's charge stays.
+    #[inline]
+    fn replace_reference(
+        &mut self, destination: usize, receiver: usize, index: i64, want: u32,
+    ) -> Option<aot::OpenElement> {
+        let plain = |value: &Value| match value {
+            Value::Object(_) | Value::Array(_) => true,
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+            Value::List(_) | Value::PrimitiveList(_) => true,
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Value::Heap(_) => true,
+            _ => false,
+        };
+        let Some(Value::Array(array)) = self.registers.get(receiver)? else { return None };
+        let array = array.borrow();
+        let item = array.items.get(usize::try_from(index).ok()?)?.as_ref()?;
+        let old = self.registers.get(destination)?.as_ref();
+        if !plain(item) || !old.map_or(true, plain) { return None; }
+        let opened = self.opened(item, want);
+        if let Some(owned) = frame_arena::copy_owner(item, old) {
+            drop(array);
+            self.registers[destination] = Some(owned);
+        }
+        Some(opened)
+    }
+
+    /// What `want` asks for in a value that a register is about to own.
+    #[inline]
+    fn opened(&self, value: &Value, want: u32) -> aot::OpenElement {
+        if want == 0 { return aot::OpenElement::NONE; }
+        match value {
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+            Value::List(list) if want == aot::OPEN_LANES | 10 => {
+                let (address, length) = list.window();
+                aot::OpenElement { address: address.cast(), length }
+            }
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+            Value::PrimitiveList(list) if want & aot::OPEN_LANES != 0 => list.read_window(want & 0xff)
+                .map_or(aot::OpenElement::NONE, |(address, length)| aot::OpenElement { address: address.cast_mut(), length }),
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Value::Heap(record) if want & aot::OPEN_LANES == 0 => {
+                let Some(Value::RecordLayout(layout)) = self.constants.get(want as usize & 0xffff) else {
+                    return aot::OpenElement::NONE;
+                };
+                let address = record.view(layout, want as usize >> 16).unwrap_or(std::ptr::null_mut());
+                aot::OpenElement { address, length: 0 }
+            }
+            _ => aot::OpenElement::NONE,
+        }
     }
 
     // The register owns the record, so its body outlives every operation
@@ -6319,17 +6362,29 @@ mod accounting_tests {
             let lanes = machine.registers[4].clone().unwrap();
             let fields = [Some(word(6, 1)), Some(word(9, 0))];
             let record = machine.native.values.new_struct(&layout, &Value::Undefined, &fields, 0).unwrap();
+            let priors = [lanes.clone(), record.clone(), machine.native.values.new_array(Vec::new(), 0).unwrap()];
             let items = vec![Some(lanes), Some(record), Some(Value::String("text".into())), None];
             let list = machine.native.values.new_array(items, 0).unwrap();
             machine.assign(0, list).unwrap();
             let mut out = aot::OpenElement { address: std::ptr::null_mut(), length: 1 };
             for index in [0u32, 1, 2, 3, 4, u32::MAX, 1 << 31] {
-                for kind in [5u8, 6] {
+                for (kind, prior) in [5u8, 6].into_iter().flat_map(|kind| (0..5).map(move |prior| (kind, prior))) {
+                    // The slot is empty, holds text or a reference, or the element itself.
+                    let prior = match prior {
+                        0 => Value::Undefined,
+                        1 => Value::String("previous".into()),
+                        prior => priors[prior - 2].clone(),
+                    };
                     machine.assign(1, word(kind, u64::from(index))).unwrap();
+                    machine.assign(2, prior.clone()).unwrap();
+                    machine.assign(3, prior.clone()).unwrap();
+                    let before = machine.invocation.register_strings;
                     let status = machine.perform::<81>(2, 0, 1);
                     let failure = machine.error.take();
+                    let charge = machine.invocation.register_strings as isize - before as isize;
                     for want in [0, 2 << 16, aot::OPEN_LANES | 6, aot::OPEN_LANES | 9, aot::OPEN_LANES | 10] {
-                        machine.assign(3, Value::Undefined).unwrap();
+                        machine.assign(3, prior.clone()).unwrap();
+                        let before = machine.invocation.register_strings;
                         let flag = if kind == 5 { aot::OPEN_UNSIGNED } else { 0 };
                         let ctx = (machine as *mut Machine<'_>).cast();
                         assert_eq!(unsafe { aot::uvm_aot_seq_get_open(ctx, 3 | flag, 0, index, want, &mut out) }, status);
@@ -6340,11 +6395,9 @@ mod accounting_tests {
                         };
                         assert_eq!(out.length, found);
                         assert_eq!(out.address.is_null(), found == 0 && (index, want) != (1, 2 << 16), "{index} {want}");
-                        if status == OK {
-                            assert_eq!(format!("{:?}", machine.registers[3]), format!("{:?}", machine.registers[2]));
-                        } else {
-                            assert!(machine.is_undefined(3), "a trap stores nothing");
-                        }
+                        assert_eq!(machine.invocation.register_strings as isize - before as isize, charge);
+                        // A trap stores nothing. Any other result is the same value.
+                        assert_eq!(machine.registers[3], machine.registers[2]);
                         if found != 0 { assert_eq!(unsafe { *out.address.cast::<[u32; 3]>() }, [7, 8, 9]); }
                     }
                 }
