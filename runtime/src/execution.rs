@@ -18,7 +18,7 @@ impl Package {
 
 #[path = "frame_arena.rs"]
 mod frame_arena;
-use frame_arena::Registers;
+pub(super) use frame_arena::Registers;
 
 struct SuspendedFrame {
     function: usize,
@@ -76,9 +76,10 @@ pub(super) struct Machine<'a> {
     resume: usize,
     // Only an owner-resumed async frame may consume the next microtask in place.
     turn_jobs: u16,
-    // Number of further scalar repeats covered by the existing GC window.
-    // This is private to the running owner and never enters a saved task.
-    scalar_await_window: u16,
+    // The last ready await proved the storage, checkpoint and collector
+    // conditions, and a verified scalar repeat cannot change them. This is
+    // private to the running owner and never enters a saved task.
+    repeat_admitted: bool,
     base_depth: usize,
     compiled: Option<&'a CompiledProgram>,
     completion: Option<Rc<std::cell::RefCell<async_state::Promise>>>,
@@ -840,7 +841,7 @@ impl Machine<'_> {
         self.function_id = callee;
         self.returned = None;
         self.resume = 0;
-        self.scalar_await_window = 0;
+        self.repeat_admitted = false;
         #[cfg(feature = "profiling")]
         {
             let depth = self.call_depth() as usize;
@@ -932,15 +933,14 @@ impl Machine<'_> {
         {
             self.retained_storage = None;
         }
+        if OPCODE == 42 {
+            return self.await_operation(a, b, c, false);
+        }
         #[cfg(feature = "threading")]
         {
             if self.native.threading.worker() && matches!(OPCODE, 1 | 2 | 19..=22 | 29..=32 | 34) {
                 return self
                     .trap(typed::panic::WORKER_RESOURCES);
-            }
-            if OPCODE == 42 && self.native.threading.holds_lock() {
-                return self
-                    .trap(typed::panic::LOCKED_AWAIT);
             }
             if OPCODE == 35 {
                 let Some(import) = self.imports.get(b).copied() else {
@@ -1024,9 +1024,6 @@ impl Machine<'_> {
             // Cell reads charge copies on assignment. The write path
             // invalidates both bounds before testing a larger payload.
             && !matches!(OPCODE, 38 | 39)
-            // A queued suspension adds the saved frame and wrapper charges.
-            // An in-place scalar resumption can only release old roots.
-            && OPCODE != 42
             // call_inputs transfers the bound through the callee's guards.
             // Adoption, rejection, charged settlements,
             // rest packing and resolvers all invalidate it explicitly.
@@ -1062,18 +1059,6 @@ impl Machine<'_> {
         if OPCODE == 55 {
             return match self.value_operation(a, b, c) {
                 Ok(()) => OK,
-                Err(error) => self.trap(error),
-            };
-        }
-        if OPCODE == 42 {
-            if !matches!(c, aot::AWAIT_READY_DISCARD | aot::AWAIT_READY_SCALAR_FRAME | aot::AWAIT_READY_KEEP_ROOTS) {
-                return self.await_with_payload(a, b, c);
-            }
-            // On a decline the native caller spills once, then enters the
-            // ordinary await with its original register and full release mask.
-            return match self.resume_discard_await(a, b, c) {
-                Ok(true) => OK,
-                Ok(false) => aot::SCALAR_DECLINED,
                 Err(error) => self.trap(error),
             };
         }
@@ -1266,7 +1251,7 @@ impl Machine<'_> {
     pub(super) fn try_emplace_scalar(
         &mut self, dst: usize, layout_id: usize, array: usize, index: usize,
     ) -> Option<*mut u8> {
-        if self.registers.get(dst)?.is_some() || !self.native.gc_quiet_after(0)
+        if self.registers.get(dst)?.is_some() || !self.native.gc_quiet()
             || !self.native.external_storage_stable()
         {
             return None;
@@ -1298,7 +1283,7 @@ impl Machine<'_> {
     pub(super) fn try_emplace_run(
         &mut self, dst: usize, layout_id: usize, array: usize, index: usize, stride: usize,
     ) -> Option<*mut u8> {
-        if self.registers.get(dst)?.is_some() || !self.native.gc_quiet_after(0)
+        if self.registers.get(dst)?.is_some() || !self.native.gc_quiet()
             || !self.native.external_storage_stable()
         {
             return None;
@@ -1862,7 +1847,7 @@ impl Machine<'_> {
             return None;
         }
         if !matches!(self.registers.get(dst)?, None | Some(Value::Primitive(6, _)))
-            || !self.native.external_storage_stable() || !self.native.gc_quiet_after(0)
+            || !self.native.external_storage_stable() || !self.native.gc_quiet()
         { return None; }
         let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         // Avoid entering the full owner scan on a cached bound. External
@@ -2565,7 +2550,7 @@ impl Machine<'_> {
     pub(super) fn private_i32_run(&mut self, slots: u32, count: usize, stride: u32) -> Option<()> {
         let cached = self.retained_storage?;
         if !(2..=256).contains(&count) || !self.native.external_storage_stable()
-            || !self.native.gc_quiet_after(0) { return None; }
+            || !self.native.gc_quiet() { return None; }
         let is_set = slots >> 30 == 1;
         let owner = |index: u32| match (is_set, self.registers.get((index & 1023) as usize)?) {
             (true, Some(Value::Set(t))) | (false, Some(Value::Map(t))) => Some(t),
@@ -3649,7 +3634,7 @@ pub(super) fn invoke_thread(
         invocation: aot::Invocation::new(0, 0, 0),
         resume: 0,
         turn_jobs: 0,
-        scalar_await_window: 0,
+        repeat_admitted: false,
         base_depth: 0,
         compiled,
         completion: None,
@@ -3866,7 +3851,7 @@ pub(super) fn execute_bound(
         invocation: aot::Invocation::new(entry, 0, 0),
         resume: 0,
         turn_jobs: 0,
-        scalar_await_window: 0,
+        repeat_admitted: false,
         base_depth: 0,
         compiled,
         completion: None,
@@ -4061,7 +4046,7 @@ mod accounting_tests {
             invocation: aot::Invocation::new(0, 0, 0),
             resume: 0,
             turn_jobs: 0,
-            scalar_await_window: 0,
+            repeat_admitted: false,
             base_depth: 0,
             compiled: None,
             completion: None,

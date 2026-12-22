@@ -278,6 +278,22 @@ If the application has little free internal RAM, use `--icache 16k` to keep
 the other speed settings. Check real heap use with the intended drivers and
 workload. Static RAM figures alone cannot establish peak free memory.
 
+AOT applications that await link the ready await path and the native
+checkpoint as one group of functions. The group stays in flash by default.
+`--async-hot-path iram` links the same code into internal RAM, so a cold
+await no longer reads these lines from flash. It takes up to 4 KiB from the
+internal heap. The builder rejects a larger group. It also rejects an image
+whose free internal RAM after static data is smaller than the configured
+internal pool, the 64 KiB owner stack and 32 KiB for drivers together.
+Networking and thread builds usually fail this check. Measure both
+placements with the real application before choosing IRAM. `firmware.json`
+records the placement, size and a code fingerprint in `asyncHotPath`, and
+`verify-firmware` measures them again.
+
+```powershell
+node tools/silicts.mjs firmware out/app.uvm -o out/app-iram --performance-profile speed --async-hot-path iram
+```
+
 Both profiles keep ESP-IDF size optimization for other components, preserve
 assertions and leave PSRAM execution disabled. `--opt` independently controls
 LLVM optimization for the application and `--profile` enables timing

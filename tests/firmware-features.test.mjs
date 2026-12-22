@@ -228,6 +228,12 @@ test('only verified acyclic fixed packages can omit cycle collection', () => {
 	assert.equal(choose({ ...data, collectorProof: screen.collectorProof }), 'retained');
 	for (const application of [{ audio: {} }, { interrupts: [{}] }, { peripherals: [{}] }, { uarts: [{ onData: 0 }] }])
 		assert.equal(choose({ ...screen, application: { ...screen.application, ...application } }), 'retained');
+	// The verified proof must name the timer table exactly when jobs exist.
+	const timers = { ...data, collectorProof: { ...data.collectorProof, timers: true }, ownerJobs: { timers: true, reactions: false } };
+	assert.equal(choose(timers), fixed.cycleCollector);
+	assert.equal(choose({ ...timers, collectorProof: data.collectorProof }), 'retained');
+	for (const ownerJobs of [undefined, { timers: false, reactions: false }, { timers: 1, reactions: false }])
+		assert.equal(choose({ ...timers, ownerJobs }), 'retained');
 	const records = {
 		...data, collectorProof: { ...scalar.collectorProof, kind: 'acyclic-records-v1' },
 		languageFeatures: [...data.languageFeatures, 'packed-records', 'rooted-fields'],

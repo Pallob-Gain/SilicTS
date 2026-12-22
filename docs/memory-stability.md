@@ -45,8 +45,16 @@ and the display are roots. A bound handler closure is stored only in the
 event table of its mount. No heap value can refer to any of them, so they
 cannot complete a cycle. The description then carries `screen: true` and
 the builder compares it with the declared widgets, display and touch. The
-instruction rules still cover every handler and binding. Timers, audio,
+instruction rules still cover every handler and binding. Audio,
 interrupts, peripherals and serial callbacks keep collection enabled.
+
+Timers and animation frames follow the same rule. The owner's timer table
+is a root that holds each callback, while the program only receives a
+number. No heap value can refer to a table entry. The description carries
+`timers: true` and the builder compares it with the declared timer jobs.
+A callback stored in a cell that it captures is still an unproved cell
+write. A named function that schedules itself is one example. An async
+callback needs promises. Both keep collection enabled.
 
 A third host proof, `acyclic-records-v1`, also permits assigning one packed
 record to a traced field of another. It tracks allocations and copies within
@@ -192,6 +200,9 @@ exact figure, so collection requests and quota failures happen at exactly the
 points a scan per mutation would give. Between passes, the trigger check compares
 the allocation count with a precomputed end of its quiet window: the earliest
 allocation at which the count, interval or node-quota rules could start a pass.
+An `await` of a scalar or of a private child call keeps its place in the job
+order but registers no Promise. It creates nothing to trace and does not count
+as an allocation, so a loop of ready awaits polls only as often as it allocates.
 Native code can skip a duplicate cycle poll when all incoming paths have
 already polled and no intervening operation could change the decision.
 Calls, unknown effects, handler entries and resumption break the proof.

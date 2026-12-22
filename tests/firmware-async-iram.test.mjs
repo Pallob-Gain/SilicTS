@@ -1,45 +1,60 @@
-// SilicTS await placement trials. Project license not selected.
+// SilicTS placement of the ready await path. Project license not selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
-import { packageHash } from '../tools/aot-debug.mjs';
 import { parseFirmware } from '../tools/firmware.mjs';
-import { asyncTrialFragment, asyncTrialPlacement, asyncTrialRecord } from '../tools/firmware-async-iram.mjs';
+import { asyncHotDumpArgs, asyncHotFragment, asyncHotPlacement, asyncHotRecord, checkAsyncHotReserve } from '../tools/firmware-async-iram.mjs';
 
-async function benchmark(name) {
-	const path = fileURLToPath(new URL('../examples/benchmark/' + name, import.meta.url));
-	const sourceMap = { files: [{ path, sha256: packageHash(await readFile(path)) }] };
-	return { fastOnly: true, description: { asyncCheckpoints: true }, features: {}, sourceMap };
-}
+const awaits = { fastOnly: true, llvm: '  %status_4 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 0, i32 0)' };
 
-test('await IRAM trials are private to the two uninstrumented async benchmarks', async () => {
-	assert.equal(await asyncTrialPlacement({}, {}), undefined);
-	assert.throws(() => parseFirmware(['a.uvm', '--async-hot-path', 'iram']), /Unknown firmware option/);
-	for (const name of ['async.ts', 'async-controls.ts']) {
-		const input = await benchmark(name);
-		for (const placement of ['flash', 'iram'])
-			assert.equal(await asyncTrialPlacement({ asyncHotPathTrial: placement }, input), placement);
+test('the await group stays in flash unless an awaiting AOT build asks for IRAM', () => {
+	assert.equal(parseFirmware(['a.uvm']).asyncHotPath, undefined);
+	assert.equal(parseFirmware(['a.uvm', '--async-hot-path', 'iram']).asyncHotPath, 'iram');
+	assert.throws(() => parseFirmware(['a.uvm', '--async-hot-path']), /Missing value/);
+	assert.throws(() => parseFirmware(['a.uvm', '--async-hot-path', 'auto']), /flash or iram/);
+	assert.throws(() => parseFirmware(['a.uvm', '--async-hot-path', 'iram', '--mode', 'vm']), /requires --mode aot/);
+	assert.equal(asyncHotPlacement({}, awaits), 'flash');
+	for (const asyncHotPath of ['flash', 'iram']) assert.equal(asyncHotPlacement({ asyncHotPath }, awaits), asyncHotPath);
+	for (const asyncHotPath of ['auto', '', null]) assert.throws(() => asyncHotPlacement({ asyncHotPath }, awaits), /flash or iram/);
+	// A declaration alone is not a call. Promise reactions need no await.
+	for (const change of [{ fastOnly: false }, { fastOnly: undefined }, { llvm: '' },
+		{ llvm: 'declare i32 @uvm_aot_await(ptr, i32, i32, i32)\n %x = call i32 @uvm_aot_promise_op(ptr %ctx)' }]) {
+		assert.equal(asyncHotPlacement({}, { ...awaits, ...change }), undefined);
+		assert.throws(() => asyncHotPlacement({ asyncHotPath: 'iram' }, { ...awaits, ...change }), /awaits/);
 	}
-	const input = await benchmark('async.ts');
-	const trial = { asyncHotPathTrial: 'iram' };
-	for (const config of [{ testMode: true }, { profile: true }, { asyncHotPathTrial: 'auto' }])
-		await assert.rejects(asyncTrialPlacement({ ...trial, ...config }, input), /trial/);
-	for (const config of [{ fastOnly: false }, { description: {} }, { sourceMap: null },
-		...['gui', 'network', 'audio', 'filesystem', 'threading'].map(key => ({ features: { [key]: true } }))])
-		await assert.rejects(asyncTrialPlacement(trial, { ...input, ...config }), /trial/);
-	input.sourceMap.files[0].sha256 = '0'.repeat(64);
-	await assert.rejects(asyncTrialPlacement(trial, input), /source map/);
+});
+
+test('IRAM needs the internal pool, the owner stack and driver room after static data', () => {
+	const config = { SPIRAM_MALLOC_RESERVE_INTERNAL: 65536, ESP_MAIN_TASK_STACK_SIZE: 65536 };
+	const ram = free => ({ capacityBytes: 341760, usedBytes: 341760 - free });
+	checkAsyncHotReserve('iram', config, ram(163840));
+	assert.throws(() => checkAsyncHotReserve('iram', config, ram(163839)), /163840 bytes.*found 163839/);
+	// Networking and threads keep a larger pool. A board without PSRAM has none.
+	assert.throws(() => checkAsyncHotReserve('iram', { ...config, SPIRAM_MALLOC_RESERVE_INTERNAL: 131072 }, ram(190901)), /Use flash/);
+	checkAsyncHotReserve('iram', { ESP_MAIN_TASK_STACK_SIZE: 65536 }, ram(98304));
+	for (const [bad, free] of [[{}, ram(163840)], [config, undefined], [config, {}]])
+		assert.throws(() => checkAsyncHotReserve('iram', bad, free), /resolved internal RAM/);
+	checkAsyncHotReserve('flash', {}, undefined);
+	checkAsyncHotReserve(undefined, {}, undefined);
+});
+
+test('every linked member is a section of the runtime and is measured', async () => {
+	const sources = await Promise.all(['aot.rs', 'async_execution.rs'].map(name =>
+		readFile(new URL('../runtime/src/' + name, import.meta.url), 'utf8')));
+	const linked = sources.flatMap(source => [...source.matchAll(/feature = "async-hot-path"\), link_section = "(\.uvm_async_hot\.\w+)"/g)].map(match => match[1]));
+	assert.ok(linked.length > 1);
+	assert.deepEqual([...linked, ...linked.map(name => name + '.literal')].sort(),
+		asyncHotDumpArgs.filter(name => name.startsWith('.uvm_async_hot.')).sort());
 });
 
 test('placement fragments differ only in output segment and include the literal suffix', () => {
-	const flash = asyncTrialFragment('flash');
-	assert.equal(flash.replaceAll('flash_text', 'iram0_text'), asyncTrialFragment('iram'));
+	const flash = asyncHotFragment('flash');
+	assert.equal(flash.replaceAll('flash_text', 'iram0_text'), asyncHotFragment('iram'));
 	assert.match(flash, /\.uvm_async_hot\+/);
 	assert.match(flash, /archive: libuvm_esp32s3\.a/);
 	assert.match(flash, /SURROUND\(uvm_async_hot\)/);
 	assert.doesNotMatch(flash, /KEEP/);
-	assert.throws(() => asyncTrialFragment(''), /trial/);
+	assert.throws(() => asyncHotFragment(''), /flash or iram/);
 });
 
 // Representative Xtensa nm -S and objdump -rs records, before and after link.
@@ -63,21 +78,26 @@ function symbols(start, bytes = 28) {
 }
 
 test('fingerprint ignores build paths and linked addresses but binds instructions, literals and relocations', () => {
-	const a = asyncTrialRecord('flash', symbols(0x42000020), dump);
-	const b = asyncTrialRecord('iram', symbols(0x40378000), dump.replace('/tmp/flash', '/tmp/iram').replaceAll('\n', '\r\n'));
+	const a = asyncHotRecord('flash', symbols(0x42000020), dump);
+	const b = asyncHotRecord('iram', symbols(0x40378000), dump.replace('/tmp/flash', '/tmp/iram').replaceAll('\n', '\r\n'));
 	assert.equal(a.bytes, 28);
 	assert.match(a.fingerprint, /^sha256:[0-9a-f]{64}$/);
 	assert.deepEqual({ ...a, placement: 'iram' }, b);
 	for (const changed of ['36410081', 'f0af8291', 'external'])
-		assert.notEqual(asyncTrialRecord('flash', symbols(0x42000020), dump.replace(changed, '00000001')).fingerprint, a.fingerprint);
-	assert.throws(() => asyncTrialRecord('flash', symbols(0x42000020), dump.replace('.await.literal:', '.await.old:')), /object section/);
+		assert.notEqual(asyncHotRecord('flash', symbols(0x42000020), dump.replace(changed, '00000001')).fingerprint, a.fingerprint);
+	// Another member is optional but never ambiguous.
+	const member = 'Contents of section .uvm_async_hot.general:\n 0000 36410081                    6A..\n';
+	assert.notEqual(asyncHotRecord('flash', symbols(0x42000020), dump + member).fingerprint, a.fingerprint);
+	assert.throws(() => asyncHotRecord('flash', symbols(0x42000020), dump + member + member), /object section/);
+	assert.throws(() => asyncHotRecord('flash', symbols(0x42000020), dump.replace('.await.literal:', '.await.old:')), /object section/);
 });
 
-test('both trials reject a missing, mislocated or oversized linked group including padding', () => {
+test('both placements reject a missing or mislocated group and IRAM has a size limit', () => {
 	for (const [placement, address, wrong] of [['iram', 0x40378000, 0x42000020], ['flash', 0x42000020, 0x40378000]]) {
-		const measure = nm => asyncTrialRecord(placement, nm, dump);
+		const measure = nm => asyncHotRecord(placement, nm, dump);
 		assert.equal(measure(symbols(address, 4096)).bytes, 4096);
-		assert.throws(() => measure(symbols(address, 4100)), /4096/);
+		if (placement === 'iram') assert.throws(() => measure(symbols(address, 4100)), /4096/);
+		else assert.equal(measure(symbols(address, 4100)).bytes, 4100);
 		for (const broken of [symbols(wrong), symbols(address, 24), symbols(address + 1),
 			symbols(address).replace('uvm_aot_await', 'unknown'), symbols(address).repeat(2)])
 			assert.throws(() => measure(broken), /await/);

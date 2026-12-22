@@ -498,6 +498,30 @@ test('screen programs omit cycle collection only while every heap write stores a
 	}
 });
 
+test('timer programs omit cycle collection unless a callback can reach itself', () => {
+	const fixed = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };
+	for (const [source, omitted] of [
+		["let ticks: int = 0; const id = setInterval(() => { ticks++; if (ticks === 3) clearInterval(id); }, 10);", true],
+		["const seen: int[] = []; setTimeout(() => { seen.push(1); }, 1); setTimeout(() => { console.log(seen.length); }, 2);", true],
+		["function blink(delay: int): void { let on = false; setInterval(() => { on = !on; console.log(on); }, delay); } blink(5); blink(9);", true],
+		["requestAnimationFrame(time => console.log(time));", true],
+		// The cell holds a closure over the same cell.
+		["let runs: int = 0; function later(): void { if (++runs < 3) setTimeout(later, 1); } later();", false],
+		["let step = (): void => {}; step = () => { setTimeout(step, 5); }; step();", false],
+		["const queue: (() => void)[] = []; queue.push(() => { queue.pop(); }); setTimeout(() => { queue[0]?.(); }, 1);", false],
+		// The completion of an async callback is a promise.
+		["let runs: int = 0; setInterval(async () => { runs++; await null; }, 10);", false],
+	]) {
+		const description = describePackage(artifact(source).binary);
+		assert.equal(description.ownerJobs.timers, true, source);
+		assert.equal(description.collectorProof?.timers, omitted ? true : undefined, source);
+		assert.equal(firmwareCycleCollector(fixed, description, []), omitted ? 'omitted-acyclic-v1' : 'retained', source);
+		// A proof that never considered the timer table is not evidence for it.
+		if (omitted) assert.equal(firmwareCycleCollector(fixed, { ...description,
+			collectorProof: { ...description.collectorProof, timers: undefined } }, []), 'retained');
+	}
+});
+
 test('fixed string gates follow the selectors in live helpers and omit unused transformations', () => {
 	const fixed = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };
 	const controls = ['lowercase', 'uppercase', 'split', 'replace'];

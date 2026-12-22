@@ -248,6 +248,11 @@ pub(super) struct Promise {
 const _: () = assert!(std::mem::size_of::<Promise>() <= std::mem::size_of::<Value>() + 16);
 
 impl Promise {
+    // An await of this Promise is ready and transfers no quota charge.
+    pub fn fulfilled_uncharged(&self) -> bool {
+        self.ready() && !matches!(self.state, PromiseState::Rejected { .. }) && self.direct_bytes() == 0
+    }
+
     fn direct_bytes(&self) -> usize {
         match &self.state {
             PromiseState::String { value, .. } => value.byte_len(),
@@ -658,12 +663,18 @@ impl SavedRegisters {
         // moving any roots, so even a failed reservation reuses the dense frame.
         let limit = std::mem::size_of_val(&*registers)
             / (2 * std::mem::size_of::<SavedSlot>());
+        // Remember the first runs, so that an ordinary frame is classified
+        // only once. The packing loop rescans whatever lies behind them.
+        let mut runs = [(0u8, 0u8, 0u8); 24];
         let mut count = 0;
         let mut bytes = 0;
         let mut offset = 0;
         while offset < len {
             let (tag, n) = SavedSlot::run(&registers[offset..]);
             if tag != SavedSlot::HOLE {
+                if let Some(entry) = runs.get_mut(count) {
+                    *entry = (offset as u8, (offset + n - 1) as u8, tag);
+                }
                 // Only unclassified singletons can carry a direct charge.
                 // The pointees of typed root lanes have separate owners.
                 if upper != 0 && tag == 0 {
@@ -677,7 +688,12 @@ impl SavedRegisters {
         let mut slots = Vec::new();
         slots.try_reserve_exact(count).ok()?;
         let mut offset = 0;
-        while offset < len {
+        for &(first, last, tag) in &runs[..count.min(runs.len())] {
+            let range = first as usize..=last as usize;
+            offset = range.end() + 1;
+            slots.push(SavedSlot::pack(first, last, tag, &mut registers[range]));
+        }
+        while offset < len && slots.len() < count {
             let (tag, n) = SavedSlot::run(&registers[offset..]);
             let end = offset + n;
             if tag != SavedSlot::HOLE {
@@ -969,6 +985,20 @@ impl QueueClock {
 struct PrivateCall {
     owner: Rc<RefCell<Promise>>,
     phase: PrivatePhase,
+    parent: ParentTurn,
+}
+
+// The caller's owner turn while its joined child runs. The next instruction
+// of the caller waits for the child, so nothing else can use the turn.
+#[derive(Default)]
+struct ParentTurn {
+    function: usize,
+    await_pc: usize,
+    // Zero until the caller offers its turn.
+    jobs: u16,
+    taken: bool,
+    // A separately allocated child borrows its caller's frame from here.
+    frame: Option<super::execution::Registers>,
 }
 
 enum PrivatePhase {
@@ -986,8 +1016,10 @@ pub(super) struct Scheduler {
     private_call: Option<PrivateCall>,
     #[cfg(feature = "profiling")]
     pub await_profile: AwaitProfile,
+    /// Registered managed nodes: Promises, cells and closures. A private
+    /// wait or a parked frame creates no node or edge and is not counted.
     pub(super) allocations: u64,
-    pub(super) gc_requested: std::cell::Cell<bool>,
+    pub(super) gc_requested: super::gc::Request,
     gc_checked_bytes: std::cell::Cell<usize>,
     gc_checked_allocations: std::cell::Cell<u64>,
     /// The last storage scan, plus known direct growth from queued awaits.
@@ -1011,6 +1043,9 @@ pub(super) struct Scheduler {
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
     next_timer: u64,
     clock: Rc<QueueClock>,
+    // The running caller's next await already passed its lock check.
+    #[cfg(feature = "threading")]
+    pub(super) awaited_early: bool,
     pub depth: usize,
     /// Monotonic milliseconds passed to the current frame's callbacks.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
@@ -1176,6 +1211,12 @@ impl Scheduler {
             Ok(())
         }
     }
+    // Managed nodes and queue ticks advance independently.
+    #[cfg(test)]
+    pub(super) fn counts(&self) -> (u64, u64) {
+        (self.allocations, self.clock.get())
+    }
+    #[cfg(test)]
     pub(super) fn promise_count(&self) -> usize {
         self.promises.len() + usize::from(self.private_call.is_some())
     }
@@ -1194,11 +1235,78 @@ impl Scheduler {
             || !matches!(&parent.borrow().state, PromiseState::Pending { .. })
         { return false; }
         // The sole registry entry has a live strong owner, so the usual
-        // registration sweep would release nothing. Keep the GC charge.
+        // registration sweep would release nothing. The link itself is
+        // not a managed node until an outcome has to be reified.
         self.forget_discard_proof();
-        self.allocations = self.allocations.saturating_add(1);
-        self.private_call = Some(PrivateCall { owner: parent.clone(), phase: PrivatePhase::Calling });
+        self.private_call = Some(PrivateCall {
+            owner: parent.clone(), phase: PrivatePhase::Calling, parent: ParentTurn::default(),
+        });
         true
+    }
+
+    pub(super) fn offer_turn(
+        &mut self, function: usize, await_pc: usize, jobs: u16,
+        frame: Option<super::execution::Registers>,
+    ) {
+        let link = self.private_call.as_mut().unwrap();
+        debug_assert!(matches!(link.phase, PrivatePhase::Calling));
+        link.parent = ParentTurn { function, await_pc, jobs, taken: false, frame };
+    }
+
+    // The child reached an await whose operand is already settled. In queue
+    // order it would park, its caller would park behind it, and this same
+    // child would be the next job. Let it take that job in place. Every
+    // limit that either registration could hit declines here, and so does an
+    // order close to saturation, where equal orders fall back to positions.
+    pub(super) fn take_turn(&mut self, completion: &Rc<RefCell<Promise>>) -> Option<u16> {
+        if !self.calling_private(completion) || self.clock.high.get() == u32::MAX
+            || self.tasks.len() + 2 > MAX_ASYNC || !self.promise_slot_guaranteed()
+            || self.has_ready_microtask()
+        {
+            return None;
+        }
+        let parent = &mut self.private_call.as_mut().unwrap().parent;
+        if parent.taken || parent.jobs == 0 { return None; }
+        parent.taken = true;
+        Some(parent.jobs)
+    }
+
+    #[cfg(test)]
+    pub(super) fn withhold_turn(&mut self) {
+        if let Some(link) = &mut self.private_call { link.parent.jobs = 0; }
+    }
+
+    #[inline]
+    pub(super) fn turn_taken(&self) -> bool {
+        self.private_call.as_ref().is_some_and(|link|
+            link.parent.taken && matches!(link.phase, PrivatePhase::Calling))
+    }
+
+    // The caller parks at this point of the queue order. Release what its
+    // own suspension would release and return the bytes that survive.
+    pub(super) fn park_taken_parent(
+        &mut self, functions: &[super::Function], prefix: &mut [Option<Value>], strings: usize,
+    ) -> usize {
+        let parent = &mut self.private_call.as_mut().unwrap().parent;
+        let frame = match &mut parent.frame {
+            Some(frame) => &mut **frame,
+            None => prefix,
+        };
+        functions[parent.function].release_at_suspension(parent.await_pc, frame);
+        if strings == 0 { 0 } else { frame.iter().flatten().map(Value::string_bytes).sum() }
+    }
+
+    // End the loan before the caller runs again, whatever the child's status.
+    pub(super) fn return_turn(&mut self) -> (bool, Option<super::execution::Registers>) {
+        let parent = &mut self.private_call.as_mut().unwrap().parent;
+        (parent.taken, parent.frame.take())
+    }
+
+    // A caller whose turn was taken counts as parked before it registers.
+    #[inline(always)]
+    pub(super) fn tasks_full(&self) -> bool {
+        self.tasks.len() >= MAX_ASYNC - 1
+            && self.tasks.len() + usize::from(self.turn_taken()) >= MAX_ASYNC
     }
 
     #[inline]
@@ -1307,7 +1415,8 @@ impl Scheduler {
 
     // Complex outcomes rejoin the regular adoption and exception paths.
     // Reify at the original registry position, without a second quota,
-    // allocation, prune, registration or settlement tick.
+    // prune, registration or settlement tick. This is the call's first
+    // managed node, so the collector counts it here.
     pub(super) fn materialize_private(&mut self, handled: bool) -> Rc<RefCell<Promise>> {
         let link = self.private_call.take().unwrap();
         debug_assert!(Rc::ptr_eq(&link.owner, &self.promises[0]));
@@ -1315,6 +1424,7 @@ impl Scheduler {
             state: PromiseState::Pending { clock: Some(self.clock.clone()), handled }, order: 0,
         }));
         self.promises.insert(1, promise.clone());
+        self.allocations = self.allocations.saturating_add(1);
         self.forget_discard_proof();
         promise
     }
@@ -1570,17 +1680,12 @@ impl Scheduler {
     fn consume_stable_pair<const REPEAT: bool>(&mut self) {
         #[cfg(feature = "profiling")]
         let start = Stamp::start();
-        // On a 32-bit core avoid two software saturating u64 adds on
-        // every ready wait. Keep the high words unchanged unless either
-        // count carries or the next order could equal the idle sentinel.
-        // The ordinary path handles both, including independent saturation.
-        let allocated = self.allocations as u32;
-        if cfg!(any(target_pointer_width = "32", test)) && allocated != u32::MAX
-            && self.clock.try_private_pair::<REPEAT>()
+        // On a 32-bit core avoid a software saturating u64 add on every
+        // ready wait. The ordinary path handles a carry and an order that
+        // could equal the idle sentinel.
+        if !cfg!(any(target_pointer_width = "32", test))
+            || !self.clock.try_private_pair::<REPEAT>()
         {
-            const HIGH: u64 = !(u32::MAX as u64);
-            self.allocations = (self.allocations & HIGH) | u64::from(allocated + 1);
-        } else {
             self.advance_stable_pair_wide();
         }
         #[cfg(feature = "profiling")]
@@ -1667,7 +1772,6 @@ impl Scheduler {
     fn commit_private_wait(&mut self, proof: Checkpoint) -> u64 {
         let registered = self.clock.get().saturating_add(2);
         self.clock.publish(registered, if registered == u64::MAX { Checkpoint::Unknown } else { proof });
-        self.allocations = self.allocations.saturating_add(1);
         registered
     }
 
@@ -3105,7 +3209,7 @@ mod tests {
         assert!(s.register_dense_pair(&owner, true).is_none());
         assert_eq!(s.register_dense_pair(&owner, false), Some((registered_order + 1, 0)));
         assert!(s.register_dense_pair(&owner, false).is_none());
-        assert_eq!((s.clock.get(), s.allocations), (before.0 + 3, before.1 + 1));
+        assert_eq!((s.clock.get(), s.allocations), (before.0 + 3, before.1));
     }
 
     #[test]
@@ -3262,7 +3366,8 @@ mod tests {
                 };
                 assert_eq!(crate::aot::scalar_parts(&value.unwrap()), (11, bits));
                 assert_eq!(s.promise_count(), 1 + usize::from(peer));
-                assert_eq!(s.allocations, before + 1 + 2 * u64::from(peer));
+                // Only the peer's completion is a managed node.
+                assert_eq!(s.allocations, before + u64::from(peer));
                 assert_eq!(s.clock.get(), old.saturating_add(2));
             }
         }
@@ -3678,7 +3783,7 @@ mod tests {
         assert!(s.consume_lone_await(&owner));
         assert!(s.stable_checkpoint());
         let order = s.register_private_wait().unwrap();
-        assert_eq!((order, s.allocations), (4, 3));
+        assert_eq!((order, s.allocations), (4, 1));
         assert!(!s.idle_checkpoint());
         assert_eq!(s.promises.len(), 1);
         let weak = Rc::downgrade(&owner);
@@ -3707,7 +3812,7 @@ mod tests {
         let same = s.settled_promise(Value::Promise(keep[1].clone()), false).unwrap();
         assert!(Rc::ptr_eq(&same, &keep[1]));
         assert_eq!(s.clock.get(), order);
-        assert_eq!(s.allocations, MAX_ASYNC as u64);
+        assert_eq!(s.allocations, MAX_ASYNC as u64 - 1);
         keep.pop();
         let next = s.promise().unwrap();
         assert!(s.promise().is_err());
@@ -3926,7 +4031,7 @@ mod tests {
         assert_eq!((s.allocations, s.clock.get()), (before.0, registered));
         s.reactions.clear();
         assert!(s.consume_lone_await(&owner));
-        assert_eq!((s.allocations, s.clock.get()), (before.0 + 1, registered + 2));
+        assert_eq!((s.allocations, s.clock.get()), (before.0, registered + 2));
         assert!(s.repeat_ready());
         // A second entry needs the ordinary ordered sweep even if it
         // is already dead and will leave exactly one registered Promise.
@@ -3962,7 +4067,7 @@ mod tests {
         assert!(s.repeat_ready());
         assert_eq!((s.allocations, s.clock.get()), before);
         s.consume_stable_repeat();
-        assert_eq!((s.allocations, s.clock.get()), (before.0 + 1, before.1 + 2));
+        assert_eq!((s.allocations, s.clock.get()), (before.0, before.1 + 2));
         settle(&child, Value::Bool(true), false);
         assert!(!s.repeat_ready());
         assert!(s.has_ready_microtask());
@@ -4014,7 +4119,7 @@ mod tests {
         assert!(s.repeat_ready());
         assert_eq!((s.allocations, s.clock.get()), before);
         s.consume_stable_repeat();
-        assert_eq!((s.allocations, s.clock.get()), (before.0 + 1, before.1 + 2));
+        assert_eq!((s.allocations, s.clock.get()), (before.0, before.1 + 2));
         // A pending task would fit only after scanning the queue.
         s.tasks.push_back(Task {
             function: 0, registers: SavedRegisters::default(), pc: 1, await_pc: 0,
@@ -4068,37 +4173,30 @@ mod tests {
         let counts = [0, 1, low_max - 3, low_max - 2, low_max - 1, low_max,
             low_max + 1, (5 << 32) + 7, u64::MAX - 3, u64::MAX - 2, u64::MAX - 1, u64::MAX];
         for order in counts {
-            for allocated in counts {
-                let mut s = Scheduler::default();
-                // The first private wait is also the admission check when
-                // the clock has already saturated.
-                s.clock.set(order);
-                s.allocations = allocated;
-                assert!(s.consume_scalar_transition().unwrap());
-                // A timer owner can start at zero without an earlier
-                // checkpoint. Its compact admission must match the full
-                // private wait, including either counter carrying alone.
-                let mut lone = Scheduler::default();
-                let owner = lone.promise().unwrap();
-                lone.clock.set(order);
-                lone.allocations = allocated;
-                assert!(lone.consume_lone_await(&owner));
-                let mut expected_order = order.saturating_add(2);
-                let mut expected_allocated = allocated.saturating_add(1);
-                for _ in 0..4 {
-                    assert_eq!(s.clock.get(), expected_order);
-                    assert_eq!(s.idle_checkpoint(), expected_order != u64::MAX);
-                    assert_eq!(s.allocations, expected_allocated);
-                    assert_eq!(s.repeat_ready(), expected_order != u64::MAX);
-                    assert_eq!((lone.clock.get(), lone.allocations), (expected_order, expected_allocated));
-                    assert_eq!(lone.idle_checkpoint(), s.idle_checkpoint());
-                    assert_eq!(lone.repeat_ready(), s.repeat_ready());
-                    if !s.repeat_ready() { break; }
-                    s.consume_stable_repeat();
-                    lone.consume_stable_repeat();
-                    expected_order = expected_order.saturating_add(2);
-                    expected_allocated = expected_allocated.saturating_add(1);
-                }
+            let mut s = Scheduler::default();
+            // The first private wait is also the admission check when
+            // the clock has already saturated.
+            s.clock.set(order);
+            assert!(s.consume_scalar_transition().unwrap());
+            // A timer owner can start at zero without an earlier
+            // checkpoint. Its compact admission must match the full
+            // private wait, including a carry.
+            let mut lone = Scheduler::default();
+            let owner = lone.promise().unwrap();
+            lone.clock.set(order);
+            assert!(lone.consume_lone_await(&owner));
+            let mut expected = order.saturating_add(2);
+            for _ in 0..4 {
+                assert_eq!((s.allocations, s.clock.get()), (0, expected));
+                assert_eq!(s.idle_checkpoint(), expected != u64::MAX);
+                assert_eq!(s.repeat_ready(), expected != u64::MAX);
+                assert_eq!((lone.allocations, lone.clock.get()), (1, expected));
+                assert_eq!(lone.idle_checkpoint(), s.idle_checkpoint());
+                assert_eq!(lone.repeat_ready(), s.repeat_ready());
+                if !s.repeat_ready() { break; }
+                s.consume_stable_repeat();
+                lone.consume_stable_repeat();
+                expected = expected.saturating_add(2);
             }
         }
     }
@@ -4120,7 +4218,7 @@ mod tests {
         assert!(s.stable_checkpoint());
         let before = (s.allocations, s.clock.get());
         assert!(s.consume_repeated_discard().unwrap());
-        assert_eq!((s.allocations, s.clock.get()), (before.0 + 1, before.1 + 2));
+        assert_eq!((s.allocations, s.clock.get()), (before.0, before.1 + 2));
         drop(live);
         s.forget_discard_proof();
         assert!(s.consume_repeated_discard().unwrap());

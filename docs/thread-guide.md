@@ -292,6 +292,8 @@ values separately; pending Promises do not each allocate another native stack.
 For ESP32, inspect `thread-stacks.json` in the firmware output directory. It uses
 LLVM/Xtensa function-frame metadata, a maximum managed call depth of 32, and
 runtime/platform reserves plus a safety margin. Internal RAM holds these stacks.
+An awaited async child can continue in its caller's turn with a fresh depth.
+Programs with such a call get one more native level for the waiting caller.
 The analysis includes both the public generated function and any separately
 emitted fast/strict implementations, including guard fallback. Inlined helpers
 are already included in their caller's target frame; their logical call edges

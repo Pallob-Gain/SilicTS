@@ -288,7 +288,7 @@ impl Machine<'_> {
         if next_pc >= self.functions[self.function_id].instruction_count {
             return self.trap(crate::typed::panic::BAD_CONTINUATION);
         }
-        self.scalar_await_window = 0;
+        self.repeat_admitted = false;
         self.resume = next_pc;
         OK
     }
@@ -630,23 +630,19 @@ impl Machine<'_> {
         // A resumed owner can repeatedly invoke a producer that only
         // sometimes suspends. Let the caller reuse one small suffix in
         // that case, without raising the cap recursively for child calls.
+        // A joined child can finish in this turn at any width. Its caller is
+        // an owner activation, so let its arena grow up to the recycled size.
         let shared_limit = if self.turn_jobs != 0 && self.resume != 0 && self.base_depth == 0 { 32 } else { 16 };
         let separate = asynchronous && target.registers > shared_limit
-            && !self.registers.fits_child(target.registers) && match target.fixed {
+            && !self.registers.fits_child(target.registers)
+            && !(joined && self.registers.keeps_child(target.registers)) && match target.fixed {
             Some(fixed) => !fixed.suspensions.is_empty(),
             #[cfg(not(target_os = "espidf"))]
             None => !target.suspension_masks.is_empty(),
             #[cfg(target_os = "espidf")]
             None => true,
         };
-        // A verified wide child must park before a normal return.
-        // Prefer an independently transferable allocation even when the
-        // caller already has room. A failed reservation consumes no roots.
-        let mut slots = Vec::new();
-        let dedicated = joined && flags & aot::SUSPENDING_ASYNC_CALL != 0 && target.registers > 32;
-        let shared = if separate || self.registers.is_empty()
-            || dedicated && slots.try_reserve_exact(target.registers).is_ok()
-        {
+        let shared = if separate || self.registers.is_empty() {
             None
         } else {
             self.registers.enter_callback(target.registers).ok()
@@ -655,6 +651,7 @@ impl Machine<'_> {
             let strings = Self::fill_call_registers(target, source, frame, captures, receiver, &mut values);
             (self.take_registers(), strings, Some(caller))
         } else {
+            let mut slots = Vec::new();
             slots.reserve_exact(target.registers);
             slots.resize_with(target.registers, || None);
             let strings = Self::fill_call_registers(
@@ -662,6 +659,12 @@ impl Machine<'_> {
             );
             (Registers::from(slots), strings, None)
         };
+        if joined {
+            // The next instruction awaits this call. Offer the child the turn.
+            let frame = if caller.is_none() { Some(self.take_registers()) } else { None };
+            let (function, pc) = (self.function_id, self.failure_pc());
+            self.native.asynchronous.offer_turn(function, pc + 1, self.turn_jobs, frame);
+        }
         self.native.asynchronous.depth += 1;
         let mut child = Machine {
             assets: self.assets,
@@ -687,7 +690,7 @@ impl Machine<'_> {
             invocation: aot::Invocation::new(function, 0, strings),
             resume: 0,
             turn_jobs: 0,
-            scalar_await_window: 0,
+            repeat_admitted: false,
             base_depth: self.base_depth + self.suspended.len() + 1,
             compiled: self.compiled,
             completion,
@@ -705,6 +708,7 @@ impl Machine<'_> {
         let failed_function = child.failure_function();
         let failed_pc = child.failure_pc();
         let retained_storage = child.retained_storage;
+        let (turn_jobs, frame_strings) = (child.turn_jobs, child.suspended_strings);
         // End the child machine's owner borrows before restoring the
         // caller, including on throw and trap.
         let loan = caller.map(|caller| {
@@ -715,6 +719,24 @@ impl Machine<'_> {
         drop(child);
         if let Some(registers) = loan {
             self.set_registers(registers);
+        }
+        if joined {
+            let (taken, frame) = self.native.asynchronous.return_turn();
+            if let Some(registers) = frame {
+                self.set_registers(registers);
+            }
+            if taken {
+                // Resume in the job that the child left. Its first await
+                // already parked this frame and left any timer root.
+                self.turn_jobs = turn_jobs;
+                self.base_depth = 0;
+                self.invocation.register_strings = frame_strings;
+                #[cfg(feature = "threading")]
+                { self.native.asynchronous.awaited_early = status != TRAP; }
+                // In queue order this frame had executed its await before
+                // the child could fail.
+                if status == TRAP { self.account(1); }
+            }
         }
         if inherit_bound && (!asynchronous || status == SUSPENDED) {
             // Dropping the child frame can only release roots, leaving an upper
@@ -1089,29 +1111,31 @@ impl Machine<'_> {
         }
         // ready_awaits proves a clean return to this site. Across sites
         // the whole-frame or predecessor proof ensures the path is free
-        // of managed allocations, calls and releases. Each private wait
-        // consumes one allocation from this same frame's window. General
-        // admission and actual suspension always start with zero credit.
-        let remaining = self.scalar_await_window;
-        let window = if cfg!(any(test, all(target_os = "espidf", feature = "fixed-no-native-async",
-                not(feature = "threading")))) && remaining != 0
+        // of managed allocations, calls and releases. A private wait is
+        // none of these either, so one admission covers the rest of the
+        // turn. General admission and actual suspension always revoke it.
+        let admitted = if cfg!(any(test, all(target_os = "espidf", feature = "fixed-no-native-async",
+                not(feature = "threading")))) && self.repeat_admitted
             && mode != aot::AWAIT_READY_REPEAT && self.retained_storage.is_some()
         {
             // Admission proved the task and Promise capacity. A pure backedge
             // cannot enqueue, register, adopt, or move roots. The idle clock
-            // must still agree (including saturation), and external pressure
-            // and cancellation remain live at every edge.
+            // must still agree (including saturation), and cancellation
+            // remains live at every edge. Only a managed allocation or a
+            // growing store can request a collection, and no path between
+            // two admitted edges contains one. A due host tick leaves this
+            // path and polls the collector again.
             #[cfg(test)]
             if self.native.external_retained_storage_bytes() != 0 { return false; }
-            if !self.native.asynchronous.stable_checkpoint() { return false; }
-            debug_assert!(self.native.asynchronous.repeat_ready());
+            debug_assert!(self.native.gc_quiet());
             debug_assert!(self.await_storage_fits());
-            debug_assert!(remaining <= self.turn_jobs);
-            self.native.gc_scalar_await_window(remaining)
+            debug_assert!(!self.native.asynchronous.stable_checkpoint()
+                || self.native.asynchronous.repeat_ready());
+            self.native.asynchronous.stable_checkpoint()
         } else {
-            self.refresh_repeat_window(remaining)
+            self.admit_repeat()
         };
-        if window == 0 { return false; }
+        if !admitted { return false; }
         // If any check fails the original operation must report the failure
         // at its original position. Nothing above has advanced the scheduler.
         if self.native.async_due.as_ref().map_or(self.native.platform.is_some(), platform::AsyncCheckpointDue::due)
@@ -1126,7 +1150,7 @@ impl Machine<'_> {
         if mode == aot::AWAIT_READY_REPEAT && !self.copy_repeat_result(destination, operand) {
             return false;
         }
-        self.scalar_await_window = window - 1;
+        self.repeat_admitted = true;
         self.native.asynchronous.consume_stable_repeat();
         #[cfg(feature = "profiling")]
         self.native.asynchronous.await_profile.record(AwaitOutcome::RepeatFast);
@@ -1149,22 +1173,22 @@ impl Machine<'_> {
     #[inline]
     fn await_storage_fits(&self) -> bool {
         self.retained_storage.is_some_and(|owner|
-            *self.live_strings + self.invocation.register_strings + owner
+            *self.live_strings + self.invocation.register_strings + self.suspended_strings + owner
                 + self.native.external_retained_storage_bytes() <= MAX_STRING_STORAGE_BYTES)
     }
 
-    // Keep the counter refill and storage walk off the fixed pure backedge.
+    // Keep the first proof and the storage walk off the fixed pure backedge.
     #[cfg_attr(all(target_os = "espidf", feature = "fixed-no-native-async",
         not(feature = "threading")), inline(never))]
-    fn refresh_repeat_window(&self, remaining: u16) -> u16 {
-        if remaining == 0 && (self.compiled.is_none() || self.budget != 0
+    #[cfg_attr(all(target_os = "espidf", feature = "async-hot-path"), link_section = ".uvm_async_hot.admit")]
+    fn admit_repeat(&self) -> bool {
+        if !self.repeat_admitted && (self.compiled.is_none() || self.budget != 0
             || self.completion.is_none() || self.base_depth != 0 || !self.suspended.is_empty())
             || !self.native.asynchronous.repeat_ready()
         {
-            return 0;
+            return false;
         }
-        let window = self.native.gc_scalar_await_window(remaining).min(self.turn_jobs);
-        if window != 0 && self.await_storage_fits() { window } else { 0 }
+        self.native.gc_quiet() && self.await_storage_fits()
     }
 
     // Keep the tagged payload and its drop path out of the discarded
@@ -1204,28 +1228,55 @@ impl Machine<'_> {
         }
     }
 
-    // A child with no owner turn must spill. Decline a native probe
-    // before entering perform::<42> only if both preflight checks are
-    // known to be no-ops. The fully spilled await still registers its job.
-    #[inline]
-    pub(super) fn decline_before_turn(&mut self) -> bool {
-        if self.turn_jobs != 0 || !self.native.gc_quiet_after(0) { return false; }
+    // Native entry to opcode 42. One collector test serves the whole
+    // operation unless the owner allocates or waits in between.
+    #[inline(always)]
+    pub(super) fn await_preflight(&mut self, a: usize, b: usize, c: usize) -> i32 {
+        if c == aot::AWAIT_PARK {
+            return self.await_with_payload(a, b, c);
+        }
+        let quiet = self.native.gc_quiet();
+        if !quiet && self.native.collect_cycles_when_due() {
+            self.retained_storage = None;
+        }
+        self.await_operation(a, b, c, quiet)
+    }
+
+    // The caller has polled the collector. `quiet` also proves that the next
+    // poll is a no-op while no managed node or pressure request appears.
+    #[inline(always)]
+    pub(super) fn await_operation(&mut self, a: usize, b: usize, c: usize, quiet: bool) -> i32 {
+        // A caller whose child took its turn already passed this check, at
+        // the child's first await. Its lock state then was the same.
         #[cfg(feature = "threading")]
-        if self.native.threading.holds_lock() { return false; }
-        self.scalar_await_window = 0;
-        #[cfg(feature = "profiling")]
-        self.native.asynchronous.await_profile.record(AwaitOutcome::NoTurn);
-        true
+        if !std::mem::take(&mut self.native.asynchronous.awaited_early) && self.native.threading.holds_lock() {
+            return self.trap(typed::panic::LOCKED_AWAIT);
+        }
+        // On a decline the native caller spills once, then enters the
+        // ordinary await with its original register and full release mask.
+        if matches!(c, aot::AWAIT_READY_DISCARD | aot::AWAIT_READY_SCALAR_FRAME | aot::AWAIT_READY_KEEP_ROOTS) {
+            self.resume_discard_await(a, b, c, quiet)
+        } else {
+            self.await_with_payload(a, b, c)
+        }
+    }
+
+    // A fixed image is mounted without a budget and always runs native code.
+    #[inline(always)]
+    fn unbudgeted_native(&self) -> bool {
+        cfg!(all(target_os = "espidf", feature = "fixed-aot"))
+            || self.compiled.is_some() && self.budget == 0
     }
 
     // Only the poll owner can take this path. Initial application calls must
     // return to their callers first, even for an already fulfilled input.
     // The next job can reuse the current native frame iff nothing precedes it.
     #[inline]
-    fn ready_owner(&mut self) -> bool {
-        self.scalar_await_window = 0;
-        if self.turn_jobs == 0 || self.completion.is_none() || !self.suspended.is_empty()
-            || self.native.asynchronous.tasks.len() >= async_state::MAX_ASYNC
+    fn ready_owner(&mut self, operand: Option<(usize, usize)>) -> bool {
+        self.repeat_admitted = false;
+        if self.turn_jobs == 0 && !self.take_parent_turn(operand)
+            || self.completion.is_none() || !self.suspended.is_empty()
+            || self.native.asynchronous.tasks_full()
         {
             #[cfg(feature = "profiling")]
             self.native.asynchronous.await_profile.record(if self.turn_jobs == 0 {
@@ -1242,20 +1293,66 @@ impl Machine<'_> {
         true
     }
 
+    // A joined child runs before its caller's first job boundary. When its
+    // own next job would directly follow the two registrations, run it here.
+    // The operand must be one that the ready path accepts, since nothing
+    // may decline once the turn has moved. Without an operand it is a
+    // verified scalar that only the caller's native code holds.
+    #[inline(never)]
+    fn take_parent_turn(&mut self, operand: Option<(usize, usize)>) -> bool {
+        if !self.native.asynchronous.has_private_call() || !self.unbudgeted_native()
+            || !self.suspended.is_empty()
+        {
+            return false;
+        }
+        if let Some((slot, mode)) = operand {
+            let ready = match self.registers.get(slot) {
+                Some(Some(Value::Number(_) | Value::Bool(_) | Value::Primitive(..)
+                    | Value::Undefined | Value::Null)) => true,
+                Some(Some(Value::Promise(promise))) => promise.borrow().fulfilled_uncharged(),
+                Some(Some(root)) => mode != aot::AWAIT_READY_REPEAT && await_reference(root),
+                _ => false,
+            };
+            if !ready { return false; }
+        }
+        let Some(completion) = self.completion.as_ref() else { return false };
+        let Some(jobs) = self.native.asynchronous.take_turn(completion) else { return false };
+        self.turn_jobs = jobs;
+        // The first job boundary releases the caller's dead roots and any
+        // timer callback, after this frame has released its own.
+        self.base_depth = 1;
+        true
+    }
+
+    // Leave everything that precedes the first job of this activation.
+    #[inline(never)]
+    fn leave_first_turn(&mut self) {
+        if self.native.asynchronous.turn_taken() {
+            self.suspended_strings = self.native.asynchronous.park_taken_parent(
+                self.functions, self.registers.caller_prefix(), self.suspended_strings,
+            );
+        }
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
+        if self.native.asynchronous.timer_root.is_some() {
+            self.leave_timer_root();
+        }
+        self.base_depth = 0;
+    }
+
     // A verified discarded scalar is never materialized on the ready edge.
     // Keep this first-site path independent of Promise payload extraction,
     // frame detachment and queue construction. The ordinary opcode preflight
     // has already checked collection pressure and lock ownership.
     #[inline(always)]
-    fn resume_discard_await(&mut self, destination: usize, packed: usize, mode: usize) -> Result<bool> {
-        if !self.ready_owner() { return Ok(false); }
+    fn resume_discard_await(&mut self, destination: usize, packed: usize, mode: usize, quiet: bool) -> i32 {
+        if !self.ready_owner(None) { return aot::SCALAR_DECLINED; }
         let pc = self.failure_pc();
-        let scheduler = &mut self.native.asynchronous;
-        if self.compiled.is_none() || self.budget != 0 {
+        if !self.unbudgeted_native() {
             #[cfg(feature = "profiling")]
-            scheduler.await_profile.record(AwaitOutcome::Budget);
-            return Ok(false);
+            self.native.asynchronous.await_profile.record(AwaitOutcome::Budget);
+            return aot::SCALAR_DECLINED;
         }
+        let scheduler = &mut self.native.asynchronous;
         if self.resume == pc + 1 {
             return self.continue_repeated_discard(pc);
         }
@@ -1286,15 +1383,18 @@ impl Machine<'_> {
         #[cfg(feature = "profiling")]
         scheduler.await_profile.record(AwaitOutcome::NewSite);
         self.resume = pc + 1;
-        self.advance_await(pc, true)
+        self.advance_await(pc, true, quiet)
     }
 
     // The inline repeat probe already handles a quiet backedge. If it
     // declined, keep the full scheduler and pressure checks off first entry.
     #[inline(never)]
-    fn continue_repeated_discard(&mut self, pc: usize) -> Result<bool> {
-        if !self.native.asynchronous.consume_repeated_discard()? { return Ok(false); }
-        self.continue_await(pc)
+    fn continue_repeated_discard(&mut self, pc: usize) -> i32 {
+        match self.native.asynchronous.consume_repeated_discard() {
+            Ok(true) => self.continue_await(pc),
+            Ok(false) => aot::SCALAR_DECLINED,
+            Err(error) => self.trap(error),
+        }
     }
 
     // An admitted lone owner with a longer release mask has already paid
@@ -1302,19 +1402,29 @@ impl Machine<'_> {
     #[inline(never)]
     fn resume_shared_or_masked_discard(
         &mut self, pc: usize, destination: usize, packed: usize, mode: usize, consumed: bool,
-    ) -> Result<bool> {
+    ) -> i32 {
         let scheduler = &mut self.native.asynchronous;
-        if mode == aot::AWAIT_READY_SCALAR_FRAME {
+        if !consumed {
             // A shared registry still needs a complete sweep to prove
             // that subsequent scalar operations can skip pruning.
-            if !consumed && !scheduler.consume_scalar_transition()? { return Ok(false); }
+            let admitted = if mode == aot::AWAIT_READY_SCALAR_FRAME {
+                scheduler.consume_scalar_transition()
+            } else {
+                scheduler.consume_ready_await(None)
+            };
+            match admitted {
+                Ok(true) => {}
+                Ok(false) => return aot::SCALAR_DECLINED,
+                Err(error) => return self.trap(error),
+            }
+        }
+        #[cfg(feature = "profiling")]
+        let scheduler = &mut self.native.asynchronous;
+        if mode == aot::AWAIT_READY_SCALAR_FRAME {
             #[cfg(feature = "profiling")]
             scheduler.await_profile.record(AwaitOutcome::NewSite);
             self.resume = pc + 1;
             return self.continue_await(pc);
-        }
-        if !consumed && !scheduler.consume_ready_await(None)? {
-            return Ok(false);
         }
         // In mixed frames a prior move can leave a stale string
         // charge. Recompute it on the ordinary path in that case.
@@ -1330,16 +1440,16 @@ impl Machine<'_> {
         self.finish_ready_await(pc, destination, packed, mode, Value::Undefined)
     }
 
-    fn resume_ready_await(&mut self, destination: usize, packed: usize, mode: usize) -> Result<bool> {
+    fn resume_ready_await(&mut self, destination: usize, packed: usize, mode: usize) -> Result<i32> {
         if self.native.asynchronous.joining_private() {
-            if !self.ready_owner() { return Ok(false); }
-            let Some(value) = self.native.asynchronous.consume_immediate() else { return Ok(false) };
+            if !self.ready_owner(None) { return Ok(aot::SCALAR_DECLINED); }
+            let Some(value) = self.native.asynchronous.consume_immediate() else { return Ok(aot::SCALAR_DECLINED) };
             #[cfg(feature = "profiling")]
             self.native.asynchronous.await_profile.record(AwaitOutcome::NewSite);
-            return self.finish_ready_await(self.failure_pc(), destination, packed, mode, value);
+            return Ok(self.finish_ready_await(self.failure_pc(), destination, packed, mode, value));
         }
         let operand = if mode & aot::AWAIT_READY_WINDOW != 0 { packed & 255 } else { packed };
-        if !self.ready_owner() { return Ok(false); }
+        if !self.ready_owner(Some((operand, mode))) { return Ok(aot::SCALAR_DECLINED); }
         let pc = self.failure_pc();
         let scheduler = &mut self.native.asynchronous;
         let input = register(&self.registers, operand)?;
@@ -1352,13 +1462,13 @@ impl Machine<'_> {
                     && self.compiled.is_some() && self.budget == 0
                 {
                     if !scheduler.consume_repeated_discard()? {
-                        return Ok(false);
+                        return Ok(aot::SCALAR_DECLINED);
                     }
                     self.registers[destination] = Some(input.clone());
-                    return self.continue_await(pc);
+                    return Ok(self.continue_await(pc));
                 }
                 if !scheduler.consume_ready_await(None)? {
-                    return Ok(false);
+                    return Ok(aot::SCALAR_DECLINED);
                 }
                 input.clone()
             }
@@ -1371,23 +1481,23 @@ impl Machine<'_> {
                     } else {
                         AwaitOutcome::Rejected
                     });
-                    return Ok(false);
+                    return Ok(aot::SCALAR_DECLINED);
                 };
                 // Keep quota-bearing payloads on the normal transfer path.
                 if value.string_bytes() != 0 {
                     #[cfg(feature = "profiling")]
                     scheduler.await_profile.record(AwaitOutcome::String);
-                    return Ok(false);
+                    return Ok(aot::SCALAR_DECLINED);
                 }
                 if !scheduler.consume_ready_await(Some(promise))? {
-                    return Ok(false);
+                    return Ok(aot::SCALAR_DECLINED);
                 }
                 value
             }
             // No scalar-only continuation proof applies to a managed root.
             root if mode != aot::AWAIT_READY_REPEAT && await_reference(root) => {
                 if !scheduler.consume_ready_await(None)? {
-                    return Ok(false);
+                    return Ok(aot::SCALAR_DECLINED);
                 }
                 input.clone()
             }
@@ -1398,7 +1508,7 @@ impl Machine<'_> {
                 } else {
                     AwaitOutcome::Unsupported
                 });
-                return Ok(false);
+                return Ok(aot::SCALAR_DECLINED);
             }
         };
         #[cfg(feature = "profiling")]
@@ -1407,11 +1517,12 @@ impl Machine<'_> {
         } else {
             AwaitOutcome::NewSite
         });
-        self.finish_ready_await(pc, destination, packed, mode, value)
+        Ok(self.finish_ready_await(pc, destination, packed, mode, value))
     }
 
     #[inline]
-    fn finish_ready_await(&mut self, pc: usize, destination: usize, packed: usize, mode: usize, value: Value) -> Result<bool> {
+    #[cfg_attr(all(target_os = "espidf", feature = "async-hot-path"), link_section = ".uvm_async_hot.finish")]
+    fn finish_ready_await(&mut self, pc: usize, destination: usize, packed: usize, mode: usize, value: Value) -> i32 {
         #[cfg(feature = "profiling")]
         let start = AwaitStamp::start();
         // Decode a discard window only after admission. The discarded
@@ -1454,51 +1565,49 @@ impl Machine<'_> {
     }
 
     #[inline(always)]
-    fn continue_await(&mut self, pc: usize) -> Result<bool> {
-        self.advance_await(pc, false)
+    fn continue_await(&mut self, pc: usize) -> i32 {
+        self.advance_await(pc, false, false)
     }
 
     // Share the actual job boundary across all admissions. In particular
     // a second site should not fetch a different copy of the checkpoint.
     #[inline(never)]
-    fn advance_await(&mut self, pc: usize, _lone: bool) -> Result<bool> {
+    #[cfg_attr(all(target_os = "espidf", feature = "async-hot-path"), link_section = ".uvm_async_hot.advance")]
+    fn advance_await(&mut self, pc: usize, _lone: bool, _quiet: bool) -> i32 {
         self.turn_jobs -= 1;
         #[cfg(feature = "profiling")]
         self.native.profiler.leave();
-        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
         if self.base_depth != 0 {
-            self.leave_timer_root();
+            self.leave_first_turn();
         }
         if let Err(error) = between_jobs(self.native) {
             self.set_failure(0, 0);
-            return Err(error);
+            return self.trap(error);
         }
         // Match a real resume's entry checkpoint before running any effect.
         self.set_failure(self.function_id, pc + 1);
         // The job and timer-root release have both taken effect. Reuse
         // the entry bound only after the mandatory platform and control
         // checks. On pressure, refresh normally without charging a new job.
+        // Neither a release nor a platform checkpoint allocates a managed
+        // node, so a quiet preflight still answers the collector poll.
+        debug_assert!(!_quiet || self.native.gc_quiet());
         #[cfg(not(any(feature = "threading", feature = "profiling")))]
-        if self.await_storage_fits() {
-            // A positive allowance also proves this job is within the GC
-            // window. Check after all releases. Zero can mean the *next*
-            // allocation is due, so retain the ordinary boundary test.
-            if _lone && cfg!(any(test, all(target_os = "espidf", feature = "fixed-no-native-async")))
-                && self.base_depth == 0 && self.native.asynchronous.stable_checkpoint()
-            {
-                self.scalar_await_window = self.native.gc_scalar_await_window(0).min(self.turn_jobs);
-                if self.scalar_await_window != 0 { return Ok(true); }
-            }
-            if self.native.gc_quiet_after(0) { return Ok(true); }
+        if self.await_storage_fits() && (_quiet || self.native.gc_quiet()) {
+            // Both hold after all releases, so a following scalar repeat
+            // needs no second proof of either. It rereads the checkpoint.
+            self.repeat_admitted = _lone
+                && cfg!(any(test, all(target_os = "espidf", feature = "fixed-no-native-async")));
+            return OK;
         }
         self.check_resumed_owner()
     }
 
     #[inline(never)]
-    fn check_resumed_owner(&mut self) -> Result<bool> {
+    fn check_resumed_owner(&mut self) -> i32 {
         #[cfg(feature = "threading")]
         if let Some(error) = self.native.threading.fatal() {
-            return Err(error.into());
+            return self.trap(error);
         }
         #[cfg(feature = "profiling")]
         let start = AwaitStamp::start();
@@ -1509,11 +1618,11 @@ impl Machine<'_> {
         self.native.asynchronous.await_profile.finish(AwaitPhase::Collector, start);
         #[cfg(feature = "profiling")]
         let start = AwaitStamp::start();
-        let active = *self.live_strings + self.invocation.register_strings;
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         if active + self.native.retained_storage_bound(&mut self.retained_storage) > MAX_STRING_STORAGE_BYTES
             && active + self.native.refresh_retained_storage_bound(&mut self.retained_storage) > MAX_STRING_STORAGE_BYTES
         {
-            return Err("live string storage exceeds 4 MiB".into());
+            return self.trap("live string storage exceeds 4 MiB");
         }
         #[cfg(feature = "profiling")]
         {
@@ -1521,7 +1630,7 @@ impl Machine<'_> {
             let depth = self.call_depth() as usize;
             self.native.profiler.enter(self.function_id, true, depth);
         }
-        Ok(true)
+        OK
     }
 
     // The suspension path builds a task and owns its register payload.
@@ -1554,7 +1663,7 @@ impl Machine<'_> {
             return false;
         }
         let Some(completion) = self.completion.as_ref() else { return false };
-        let child = self.turn_jobs == 0;
+        let child = self.native.asynchronous.calling_private(completion);
         // An oversized child may prefer packing. A small parent behind a
         // dense child always becomes a boxed slice, even when an earlier
         // synchronous call grew its arena beyond the current frame.
@@ -1603,14 +1712,13 @@ impl Machine<'_> {
     }
 
     fn async_operation<const OPCODE: u8>(&mut self, a: usize, b: usize, c: usize) -> i32 {
-        if OPCODE == 42 {
+        if OPCODE == 42 && c != aot::AWAIT_PARK {
             match self.resume_ready_await(a, b, c) {
-                Ok(true) => return OK,
-                Ok(false) if matches!(c, aot::AWAIT_READY_ONLY | aot::AWAIT_READY_REPEAT)
-                    => return aot::SCALAR_DECLINED,
                 // A declined ready path has published no new owner. The
                 // queue path below accounts for the new roots when saved.
-                Ok(false) => {}
+                Ok(aot::SCALAR_DECLINED)
+                    if !matches!(c, aot::AWAIT_READY_ONLY | aot::AWAIT_READY_REPEAT) => {}
+                Ok(status) => return status,
                 Err(error) => return self.trap(error),
             }
         }
@@ -1779,7 +1887,7 @@ impl Machine<'_> {
                 self.invoke_inputs(callable, receiver, CallbackArgs::Owned(values))?
             }
             41 => {
-                let flags = b & (aot::PRIVATE_ASYNC_CALL | aot::SUSPENDING_ASYNC_CALL);
+                let flags = b & aot::PRIVATE_ASYNC_CALL;
                 let b = b & !flags;
                 let range = input_window(c)?;
                 if !self.functions[b].is_async {
@@ -1794,7 +1902,7 @@ impl Machine<'_> {
                 let Some(completion) = self.completion.clone() else {
                     return Err("await requires an async frame".into());
                 };
-                if self.native.asynchronous.tasks.len() >= async_state::MAX_ASYNC {
+                if self.native.asynchronous.tasks_full() {
                     return Err("suspended async task limit exceeded (256)".into());
                 }
                 let input = register(&self.registers, b)?;
@@ -2255,7 +2363,9 @@ fn private_await_queues_one_slot_for_managed_values_and_preserves_real_promises(
             assert_eq!(task.registers.direct_bytes(), bytes);
             assert_eq!(native.asynchronous.storage_bound(), bytes);
             assert_eq!(native.asynchronous.storage_bytes(), bytes);
-            assert_eq!(native.asynchronous.allocations, 2);
+            // Only registered Promises count. A private wait is not one.
+            assert_eq!(native.asynchronous.allocations,
+                1 + u64::from(matches!(input, Value::Promise(_))));
             let completion = task.completion.clone();
             poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, None).unwrap();
             assert!(matches!(async_state::settlement(&completion),
@@ -2308,9 +2418,9 @@ fn private_await_ready_references_reuse_owner_frame_after_initial_yield() {
             0, &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi),
         ).unwrap();
         let completion = native.asynchronous.tasks[0].completion.clone();
-        let before = native.asynchronous.allocations;
+        let before = native.asynchronous.counts();
         poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
-        assert_eq!(native.asynchronous.allocations - before, 1);
+        assert_eq!(native.asynchronous.counts(), (before.0, before.1 + 3));
         assert!(native.asynchronous.tasks.is_empty());
         assert!(matches!(async_state::settlement(&completion),
             async_state::Settlement::Fulfilled(value) if value == input));
@@ -2351,9 +2461,8 @@ fn repeat_await_publishes_live_results_and_releases_old_payloads_at_new_sites() 
                 // very same job available, including its original input bits.
                 let frame = &mut *ctx.cast::<Machine<'_>>();
                 let jobs = frame.turn_jobs;
-                let before = frame.native.asynchronous.allocations;
-                let window = frame.scalar_await_window;
-                if window == 0 { return TRAP; }
+                let before = frame.native.asynchronous.counts();
+                if !frame.repeat_admitted { return TRAP; }
                 let mode = mode as usize;
                 frame.turn_jobs = 0;
                 if frame.await_repeat_fast(1, 0, mode) { return TRAP; }
@@ -2371,9 +2480,12 @@ fn repeat_await_publishes_live_results_and_releases_old_payloads_at_new_sites() 
                     return TRAP;
                 }
                 frame.native.system.control = token;
+                // No admitted edge can raise pressure. A new admission checks it.
+                frame.repeat_admitted = false;
                 frame.native.asynchronous.gc_requested.set(true);
                 if frame.await_repeat_fast(1, 0, mode) { return TRAP; }
                 frame.native.asynchronous.gc_requested.set(false);
+                frame.repeat_admitted = true;
                 let bound = frame.retained_storage.take();
                 if frame.await_repeat_fast(1, 0, mode) { return TRAP; }
                 frame.retained_storage = Some(MAX_STRING_STORAGE_BYTES);
@@ -2381,10 +2493,10 @@ fn repeat_await_publishes_live_results_and_releases_old_payloads_at_new_sites() 
                 frame.retained_storage = bound;
                 if frame.await_repeat_fast(2, 0, mode) || frame.await_repeat_fast(1, 3, mode)
                     || frame.await_repeat_fast(1, 0, 0)
-                    || frame.scalar_await_window != window
+                    || !frame.repeat_admitted
                     || !frame.await_repeat_fast(1, 0, mode)
-                    || frame.scalar_await_window != window - 1
-                    || frame.native.asynchronous.allocations != before + 1
+                    || !frame.repeat_admitted
+                    || frame.native.asynchronous.counts() != (before.0, before.1 + 2)
                     || frame.turn_jobs + 1 != jobs || frame.failure_pc() != 1
                 {
                     return TRAP;
@@ -2396,7 +2508,7 @@ fn repeat_await_publishes_live_results_and_releases_old_payloads_at_new_sites() 
             if !matches!(frame.registers[pc as usize + 1], Some(Value::Number(n)) if n.to_bits() == value.to_bits())
                 || (pc == 1 && (frame.invocation.register_strings != 0 || frame.registers[3].is_some()))
                 // The first visit to the other site replaced a string.
-                || (pc == 1 && value == 42. && frame.scalar_await_window != 0)
+                || (pc == 1 && value == 42. && frame.repeat_admitted)
             {
                 return TRAP;
             }
@@ -2412,9 +2524,9 @@ fn repeat_await_publishes_live_results_and_releases_old_payloads_at_new_sites() 
         0, &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi),
     ).unwrap();
     let completion = native.asynchronous.tasks[0].completion.clone();
-    let before = native.asynchronous.allocations;
+    let before = native.asynchronous.counts();
     poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
-    assert_eq!(native.asynchronous.allocations - before, 5);
+    assert_eq!(native.asynchronous.counts(), (before.0, before.1 + 11));
     assert!(native.asynchronous.tasks.is_empty());
     assert!(matches!(async_state::settlement(&completion),
         async_state::Settlement::Fulfilled(Value::Number(-7.))));
@@ -2444,52 +2556,51 @@ fn repeat_await_alternates_only_with_a_whole_frame_proof() {
         {
             return TRAP;
         }
-        let mut previous = None;
         for pc in [0, 1, 0, 1] {
             if uvm_aot_tick(ctx, 0, pc) != OK { return TRAP; }
             let frame = &mut *ctx.cast::<Machine<'_>>();
             let next = pc as usize + 1;
             let jobs = frame.turn_jobs;
-            let allocations = frame.native.asynchronous.allocations;
-            let remaining = frame.scalar_await_window;
+            let before = frame.native.asynchronous.counts();
+            let admitted = std::mem::take(&mut frame.repeat_admitted);
             frame.native.asynchronous.gc_requested.set(true);
             if frame.await_repeat_fast(next, 0, AWAIT_READY_SCALAR_FRAME) { return TRAP; }
             frame.native.asynchronous.gc_requested.set(false);
+            frame.repeat_admitted = admitted;
             // At the first site only the other site's resume PC proves
-            // the transition. A mismatch must consume no job or credit.
+            // the transition. A mismatch must consume no job or tick.
             let mode = if pc == 0 { AWAIT_READY_PAIR | 2 } else { AWAIT_READY_SCALAR_FRAME };
             if frame.await_repeat_fast(next, 0, AWAIT_READY_PAIR | next)
                 || frame.await_repeat_fast(next, 0, AWAIT_READY_KEEP_ROOTS)
                 || frame.await_repeat_fast(next, 0, AWAIT_READY_DISCARD)
                 || frame.await_repeat_fast(next, 0, AWAIT_READY_REPEAT)
-                || frame.scalar_await_window != remaining
+                || frame.repeat_admitted != admitted
                 || !frame.await_repeat_fast(next, 0, mode)
                 || frame.resume != next || frame.failure_pc() != next
                 || frame.turn_jobs + 1 != jobs
-                || frame.native.asynchronous.allocations != allocations + 1
-                || frame.scalar_await_window == 0
-                || previous.is_some_and(|last| frame.scalar_await_window + 1 != last)
+                || frame.native.asynchronous.counts() != (before.0, before.1 + 2)
+                || !frame.repeat_admitted
             {
                 return TRAP;
             }
-            previous = Some(frame.scalar_await_window);
         }
-        // Reuse exactly one credit at the same site, only after checking
-        // an external stop request and each source of collection pressure.
+        // Reuse the admission at the same site, only after checking an
+        // external stop request. A new admission also checks pressure.
         if uvm_aot_tick(ctx, 0, 1) != OK { return TRAP; }
         let frame = &mut *ctx.cast::<Machine<'_>>();
-        let prior = frame.scalar_await_window;
         let jobs = frame.turn_jobs;
         let control = std::mem::take(&mut frame.native.system.control);
         frame.native.system.control.cancel();
         if frame.await_repeat_fast(2, 0, AWAIT_READY_SCALAR_FRAME) { return TRAP; }
         frame.native.system.control = control;
+        if !std::mem::take(&mut frame.repeat_admitted) { return TRAP; }
         frame.native.asynchronous.gc_requested.set(true);
         if frame.await_repeat_fast(2, 0, AWAIT_READY_SCALAR_FRAME) { return TRAP; }
         frame.native.asynchronous.gc_requested.set(false);
-        if frame.scalar_await_window != prior || frame.turn_jobs != jobs
+        frame.repeat_admitted = true;
+        if frame.turn_jobs != jobs
             || !frame.await_repeat_fast(2, 0, AWAIT_READY_SCALAR_FRAME)
-            || frame.scalar_await_window + 1 != prior || frame.turn_jobs + 1 != jobs
+            || !frame.repeat_admitted || frame.turn_jobs + 1 != jobs
         { return TRAP; }
         // A due checkpoint forces the general path, even though the
         // stable scheduler state still allows the scan to be skipped.
@@ -2508,9 +2619,9 @@ fn repeat_await_alternates_only_with_a_whole_frame_proof() {
         &package.functions, 0, &[Value::Bool(true)], &[], &[], &mut [], &mut [],
         0, &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi),
     ).unwrap();
-    let before = native.asynchronous.allocations;
+    let before = native.asynchronous.counts();
     poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
-    assert_eq!(native.asynchronous.allocations - before, 7);
+    assert_eq!(native.asynchronous.counts(), (before.0, before.1 + 15));
     #[cfg(feature = "profiling")]
     {
         let count = |name| native.asynchronous.await_profile.outcomes()
@@ -2726,9 +2837,9 @@ fn mixed_await_requires_first_spill_and_keeps_the_live_owner_across_sites() {
         &[], &[], &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native,
         &package.assets, Some(&abi)).unwrap();
     let completion = native.asynchronous.tasks[0].completion.clone();
-    let before = native.asynchronous.allocations;
+    let before = native.asynchronous.counts();
     poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
-    assert_eq!(native.asynchronous.allocations - before, 1);
+    assert_eq!(native.asynchronous.counts(), (before.0, before.1 + 3));
     assert!(native.asynchronous.tasks.is_empty());
     assert!(matches!(async_state::settlement(&completion),
         async_state::Settlement::Fulfilled(value) if value == owner));
@@ -2759,8 +2870,8 @@ fn repeat_await_window_preserves_turn_limits_control_and_gc() {
         if uvm_aot_tick(ctx, 0, 0) != OK { return TRAP; }
         let m = &mut *ctx.cast::<Machine<'_>>();
         let jobs = m.turn_jobs;
-        let before = m.native.asynchronous.allocations;
-        if m.scalar_await_window == 0 { return TRAP; }
+        let before = m.native.asynchronous.counts();
+        if !m.repeat_admitted { return TRAP; }
         // Refusals must leave this same job, position and input available.
         m.turn_jobs = 0;
         if m.await_repeat_fast(1, 0, mode) { return TRAP; }
@@ -2771,16 +2882,18 @@ fn repeat_await_window_preserves_turn_limits_control_and_gc() {
         m.native.system.control.expire();
         if m.await_repeat_fast(1, 0, mode) { return TRAP; }
         m.native.system.control = control;
+        m.repeat_admitted = false;
         m.native.asynchronous.gc_requested.set(true);
         if m.await_repeat_fast(1, 0, mode) { return TRAP; }
         m.native.asynchronous.gc_requested.set(false);
+        m.repeat_admitted = true;
         m.native.async_due = Some(platform::AsyncCheckpointDue::constant(true));
-        if m.await_repeat_fast(1, 0, mode) || m.native.asynchronous.allocations != before
+        if m.await_repeat_fast(1, 0, mode) || m.native.asynchronous.counts() != before
             || m.turn_jobs != jobs || m.failure_pc() != 0 { return TRAP; }
         // The real bridge checks the due platform and leaves no cached window.
         if uvm_aot_await(ctx, 1, 0, mode as u32) != OK { return TRAP; }
         let m = &*ctx.cast::<Machine<'_>>();
-        if m.scalar_await_window != 0 || m.native.asynchronous.allocations != before + 1
+        if m.repeat_admitted || m.native.asynchronous.counts() != (before.0, before.1 + 2)
             || m.turn_jobs != jobs - 1 || m.failure_pc() != 1 { return TRAP; }
         uvm_aot_return(ctx, 0)
     }
@@ -2791,9 +2904,9 @@ fn repeat_await_window_preserves_turn_limits_control_and_gc() {
         &package.functions, 0, &[Value::Bool(true)], &[], &[], &mut [], &mut [],
         0, &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi),
     ).unwrap();
-    let before = native.asynchronous.allocations;
+    let before = native.asynchronous.counts();
     poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
-    assert_eq!(native.asynchronous.allocations - before, 4);
+    assert_eq!(native.asynchronous.counts(), (before.0, before.1 + 9));
     assert!(native.asynchronous.tasks.is_empty());
 }
 
@@ -2821,16 +2934,12 @@ fn discard_await_transfers_between_sites_and_releases_old_payloads() {
             }
             return uvm_aot_await(ctx, 1, 0, 0);
         }
-        let mut previous = 0;
         for step in 0..4 {
             if uvm_aot_tick(ctx, 0, 0) != OK || uvm_aot_await(ctx, 1, 0, mode) != OK {
                 return TRAP;
             }
             let frame = &*ctx.cast::<Machine<'_>>();
-            if step >= 2 && (previous == 0 || frame.scalar_await_window + 1 != previous) {
-                return TRAP;
-            }
-            previous = frame.scalar_await_window;
+            if step >= 2 && !frame.repeat_admitted { return TRAP; }
         }
         // A different ready site must release its old managed destination
         // and all dead roots before the next iteration, even without a spill.
@@ -2839,7 +2948,7 @@ fn discard_await_transfers_between_sites_and_releases_old_payloads() {
         }
         let frame = &*ctx.cast::<Machine<'_>>();
         if frame.invocation.register_strings != 0 || frame.registers[3].is_some()
-            || frame.scalar_await_window != 0
+            || frame.repeat_admitted
             || !matches!(frame.registers[2], Some(Value::Undefined)) || frame.resume != 2
         {
             return TRAP;
@@ -2856,9 +2965,9 @@ fn discard_await_transfers_between_sites_and_releases_old_payloads() {
     ).unwrap();
     assert!(native.asynchronous.tasks[0].waiting.is_none());
     let completion = native.asynchronous.tasks[0].completion.clone();
-    let before = native.asynchronous.allocations;
+    let before = native.asynchronous.counts();
     poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
-    assert_eq!(native.asynchronous.allocations - before, 5);
+    assert_eq!(native.asynchronous.counts(), (before.0, before.1 + 11));
     assert!(native.asynchronous.tasks.is_empty());
     assert!(matches!(async_state::settlement(&completion),
         async_state::Settlement::Fulfilled(Value::Bool(true))));
@@ -3097,7 +3206,7 @@ fn timer_owner_reuses_first_ready_await_and_releases_the_callback_before_resume(
         }
         let m = &*ctx.cast::<Machine<'_>>();
         #[cfg(not(any(feature = "threading", feature = "profiling")))]
-        if compact && m.scalar_await_window != m.native.gc_scalar_await_window(0).min(m.turn_jobs) {
+        if compact && !m.repeat_admitted {
             return TRAP;
         }
         if compact && (m.registers[2].is_some() || !matches!(m.registers[3], Some(Value::Undefined))) {
@@ -3137,7 +3246,7 @@ fn timer_owner_reuses_first_ready_await_and_releases_the_callback_before_resume(
         assert_eq!(slots.as_ptr() as usize, address);
         assert!(native.asynchronous.tasks.is_empty());
         assert!(native.asynchronous.timer_root.is_none());
-        assert_eq!(native.asynchronous.allocations, 3);
+        assert_eq!(native.asynchronous.allocations, 2);
     }
 }
 
@@ -3265,6 +3374,8 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
         if uvm_aot_resume_pc(ctx) == 0 {
             if uvm_aot_tick(ctx, 1, 0) != OK { return TRAP; }
             let m = &mut *ctx.cast::<Machine<'_>>();
+            // This test covers the queued transfer of both frames.
+            m.native.asynchronous.withhold_turn();
             if matches!(m.registers.first(), Some(Some(Value::Number(_)))) {
                 return uvm_aot_return(ctx, 0);
             }
@@ -3302,18 +3413,16 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
             }
             1 => {
                 // A prior synchronous call can leave enough room for a
-                // wide child. Exercise both that suffix and an owned frame.
+                // wide child. Exercise that suffix, one that grows the arena
+                // and the owned frame of a child that would outgrow it.
                 let m = &mut *ctx.cast::<Machine<'_>>();
-                if m.registers.len() == 29 {
+                if m.functions[1].registers == 54 {
                     let Ok((caller, _, _)) = m.registers.enter_callback(96) else { return TRAP; };
                     m.registers.leave(caller);
                     m.publish_invocation();
                 }
-                let flags = if m.functions[1].registers == 47 {
-                    PRIVATE_ASYNC_CALL | SUSPENDING_ASYNC_CALL
-                } else { PRIVATE_ASYNC_CALL };
                 if uvm_aot_tick(ctx, 0, 1) != OK
-                    || uvm_aot_async_call(ctx, 2, flags as u32 | 1, 1 << 16) != OK
+                    || uvm_aot_async_call(ctx, 2, PRIVATE_ASYNC_CALL as u32 | 1, 1 << 16) != OK
                     || uvm_aot_tick(ctx, 0, 2) != OK { return TRAP; }
                 let m = &*ctx.cast::<Machine<'_>>();
                 let jobs = &m.native.asynchronous;
@@ -3366,14 +3475,16 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
                 assert_eq!(profile.initial_sites()[2].1, None);
             } else {
                 assert_eq!(profile.initial_sites()[2].1, Some((1, 0)));
-                let (frame, unused) = if matches!(width, 47 | 48) { (separate, shared) } else { (shared, separate) };
+                let (frame, unused) = if width == 47 { (separate, shared) } else { (shared, separate) };
                 assert_eq!((frame.count, frame.later_ticks, unused.count), (1, 0, 0));
                 assert_eq!(frame.width, width as u64);
                 assert_eq!(frame.occupied, if width == 54 { 2 } else { 1 });
                 assert!(frame.capacity >= frame.width);
                 let bytes = if width == 54 {
                     2 * std::mem::size_of::<async_state::SavedSlot>()
-                } else if width > 32 || matches!(&input, Value::String(_)) {
+                } else if width == 48 {
+                    usize::from(matches!(&input, Value::String(_))) * std::mem::size_of::<async_state::SavedSlot>()
+                } else if width == 47 || matches!(&input, Value::String(_)) {
                     width * std::mem::size_of::<Option<Value>>()
                 } else { 0 };
                 assert_eq!(frame.saved_bytes, bytes as u64);
@@ -3412,6 +3523,300 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
     }
 }
 
+// Run package code through the native helpers, as compiled fast code would.
+#[cfg(test)]
+mod joined_turn {
+    use super::*;
+    use crate::aot::*;
+    use crate::tests::{function, instruction as op};
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Mode { Ordinary, Withheld, Taken }
+    // Function, PC, charged bytes and owners of a root that dies in the caller.
+    type Event = (usize, usize, usize, usize);
+    thread_local! {
+        static MODE: Cell<Mode> = const { Cell::new(Mode::Ordinary) };
+        static JOBS: Cell<u16> = const { Cell::new(0) };
+        static TAKEN: Cell<usize> = const { Cell::new(0) };
+        static TRACE: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+        static ROOT: RefCell<Option<Rc<RefCell<Value>>>> = const { RefCell::new(None) };
+        // Whether the arena already had room at each call of the caller, and
+        // whether each child then ran in it.
+        static ROOM: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+        static SHARED: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+    }
+    const TRAP_NOW: u8 = 250;
+    const CANCELLED_AWAIT: usize = 99;
+
+    unsafe extern "C" fn run(ctx: *mut Context) -> i32 {
+        let mut pc = uvm_aot_resume_pc(ctx) as usize;
+        loop {
+            let m = &mut *ctx.cast::<Machine<'_>>();
+            let functions = m.functions;
+            let id = m.function_id;
+            let code = &functions[id].code;
+            let i = &code[pc];
+            m.set_failure(id, pc);
+            m.account(1);
+            // The caller's await runs earlier in queue order and has no
+            // effect of its own there.
+            if (id, pc) != (0, 2) {
+                let bytes = *m.live_strings + m.invocation.register_strings + m.suspended_strings
+                    + m.native.retained_storage_bytes();
+                let owners = ROOT.with_borrow(|root| Rc::strong_count(root.as_ref().unwrap()));
+                TRACE.with_borrow_mut(|trace| trace.push((id, pc, bytes, owners)));
+            }
+            let mode = MODE.get();
+            if (id, pc) == (1, 0) {
+                SHARED.with_borrow_mut(|frames| frames.push(m.registers.is_child()));
+            } else if id == 0 && i.opcode == 41 {
+                let room = m.registers.fits_child(m.functions[1].registers);
+                ROOM.with_borrow_mut(|calls| calls.push(room));
+            }
+            let status = match i.opcode {
+                41 => {
+                    let private = mode != Mode::Ordinary && id == 0;
+                    if id == 0 && JOBS.get() != 0 { m.turn_jobs = JOBS.get(); }
+                    let flags = if private { PRIVATE_ASYNC_CALL } else { 0 };
+                    uvm_aot_async_call(ctx, i.a as u32, (i.b | flags) as u32, i.c as u32)
+                }
+                42 => {
+                    if i.c == CANCELLED_AWAIT { m.native.system.control.cancel(); }
+                    if id == 1 && pc == 0 && mode == Mode::Withheld { m.native.asynchronous.withhold_turn(); }
+                    let before = m.native.asynchronous.turn_taken();
+                    let status = uvm_aot_await(ctx, i.a as u32, i.b as u32, 0);
+                    let m = &*ctx.cast::<Machine<'_>>();
+                    if !before && m.native.asynchronous.turn_taken() {
+                        TAKEN.set(TAKEN.get() + 1);
+                        assert!(id == 1 && status != SUSPENDED);
+                        assert_eq!((m.base_depth, m.resume), (0, pc + 1));
+                    }
+                    status
+                }
+                16 => return uvm_aot_return(ctx, i.a as u32),
+                27 => return uvm_aot_throw(ctx, i.a as u32),
+                TRAP_NOW => return m.trap("stopped"),
+                _ => unreachable!(),
+            };
+            if status != OK { return status; }
+            pc += 1;
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Outcome {
+        trace: Vec<Event>,
+        polls: usize,
+        failure: Option<(String, usize)>,
+        settled: Option<String>,
+        instructions: u64,
+        clock: u64,
+        allocations: u64,
+        owners: usize,
+    }
+
+    // The caller holds r0 = 7, r1 = "text", r4 = "live" and r5 = a dead cell.
+    fn case(mode: Mode, child: &[crate::Instruction], width: usize, timer: bool, jobs: u16) -> Outcome {
+        let mut parent = function(vec![
+            op(42, 3, 0, 0), op(41, 2, 1, 2 << 16), op(42, 3, 2, 0), op(16, 3, 0, 0),
+        ], 6);
+        parent.arity = 6;
+        parent.captures = if timer { 6 } else { 0 };
+        parent.suspension_masks = vec![SuspendMask { pc: 2, first: 0, dead: 1 << 2 | 1 << 5 }].into_boxed_slice();
+        let mut callee = function(child.to_vec(), width);
+        callee.arity = 2;
+        let mut peer = function(vec![op(42, 0, 0, 0), op(16, 0, 0, 0)], 1);
+        peer.arity = 1;
+        let mut package = crate::tests::fixture();
+        package.functions = vec![parent, callee, peer];
+        for f in &mut package.functions { f.is_async = true; f.modern_values = true; }
+        let abi = unsafe { CompiledProgram::new(0, vec![run; 3]) };
+
+        let root = Rc::new(RefCell::new(Value::Null));
+        ROOT.set(Some(root.clone()));
+        MODE.set(mode);
+        JOBS.set(jobs);
+        TRACE.with_borrow_mut(Vec::clear);
+        let inputs = vec![Value::Number(7.), Value::String("text".into()), Value::Null, Value::Null,
+            Value::String("live".into()), Value::Cell(root.clone())];
+        let (mut native, mut metrics) = (NativeState::default(), Metrics::default());
+        let mut completion = None;
+        if timer {
+            let callback = native.asynchronous
+                .callable(async_state::Callable::Function { function: 0, captures: inputs }).unwrap();
+            native.asynchronous.timer(callback, 1., false).unwrap();
+            native.asynchronous.timers[0].deadline = std::time::Instant::now();
+        } else {
+            execute_arguments(&package.functions, 0, &inputs, &[], &[], &mut [], &mut [], 0,
+                &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi)).unwrap();
+            drop(inputs);
+            completion = Some(native.asynchronous.tasks[0].completion.clone());
+        }
+        let (mut polls, mut failure) = (0, None);
+        while failure.is_none() && (polls == 0 || !native.asynchronous.tasks.is_empty()) {
+            polls += 1;
+            assert!(polls < 16);
+            failure = poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi))
+                .err().map(|e| (format!("{:?} in {}", e.error, e.function), e.pc));
+        }
+        assert!(native.asynchronous.timer_root.is_none());
+        if failure.is_none() {
+            assert_eq!(native.asynchronous.promise_count(), native.asynchronous.promises.len());
+        }
+        let (allocations, mut clock) = native.asynchronous.counts();
+        // A trap ends the mount before the caller's registration tick.
+        if failure.as_ref().is_some_and(|(error, _)| error.starts_with("Trap")) { clock = 0; }
+        drop(native);
+        ROOT.set(None);
+        Outcome {
+            trace: TRACE.take(), polls, failure,
+            settled: completion.map(|p| format!("{:?}", async_state::settlement(&p))),
+            instructions: metrics.instructions, clock, allocations, owners: Rc::strong_count(&root),
+        }
+    }
+
+    #[test]
+    fn joined_child_in_its_callers_turn_matches_the_queued_order() {
+        let call = op(41, 3, 2, 1 << 16);
+        let programs: [(&str, bool, Vec<crate::Instruction>); 11] = [
+            ("scalar", true, vec![op(42, 2, 0, 0), op(42, 2, 2, 0), op(16, 2, 0, 0)]),
+            ("throw", true, vec![op(42, 2, 0, 0), op(27, 2, 0, 0)]),
+            ("trap", true, vec![op(42, 2, 0, 0), op(42, 2, 2, 0), op(TRAP_NOW, 0, 0, 0)]),
+            ("cancel", true, vec![op(42, 2, 0, CANCELLED_AWAIT), op(16, 2, 0, 0)]),
+            ("string", true, vec![op(42, 2, 0, 0), op(16, 1, 0, 0)]),
+            // The peer is ahead of the child, then behind it.
+            ("early peer", false, vec![call.clone(), op(42, 2, 0, 0), op(16, 2, 0, 0)]),
+            ("late peer", true, vec![op(42, 2, 0, 0), call.clone(), op(42, 2, 2, 0), op(16, 2, 0, 0)]),
+            ("outrun peer", true, vec![op(42, 2, 0, 0), call.clone(), op(16, 2, 0, 0)]),
+            ("joined peer", true, vec![op(42, 2, 0, 0), call.clone(), op(42, 2, 3, 0), op(27, 2, 0, 0)]),
+            ("adoption", true, vec![op(42, 2, 0, 0), call.clone(), op(16, 3, 0, 0)]),
+            // A string operand keeps its quota on the ordinary path.
+            ("string operand", false, vec![op(42, 2, 1, 0), op(16, 0, 0, 0)]),
+        ];
+        for (name, takes, child) in &programs {
+            for width in [4, 40] {
+                for timer in [false, true] {
+                    for jobs in [0, 1, 2, 3] {
+                        let what = format!("{name}, {width} slots, timer {timer}, {jobs} jobs");
+                        let withheld = case(Mode::Withheld, child, width, timer, jobs);
+                        TAKEN.set(0);
+                        let taken = case(Mode::Taken, child, width, timer, jobs);
+                        assert_eq!(TAKEN.get(), usize::from(*takes), "{what}");
+                        assert_eq!(taken, withheld, "{what}");
+                        // A real Promise differs only in its managed node.
+                        let ordinary = case(Mode::Ordinary, child, width, timer, jobs);
+                        assert_eq!((&taken.failure, &taken.settled, taken.polls, taken.instructions, taken.clock),
+                            (&ordinary.failure, &ordinary.settled, ordinary.polls, ordinary.instructions,
+                                ordinary.clock), "{what}");
+                        let order = |o: &Outcome| o.trace.iter().map(|e| (e.0, e.1)).collect::<Vec<_>>();
+                        assert_eq!(order(&taken), order(&ordinary), "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    // Await a scalar, then join the same child four times. Return what each
+    // call found and where each child ran.
+    const CALLER: usize = 6;
+    fn child_frames(child: &[crate::Instruction], width: usize, jobs: u16) -> (Vec<bool>, Vec<bool>) {
+        let mut code = vec![op(42, 3, 0, 0)];
+        for _ in 0..4 { code.extend([op(41, 2, 1, 2 << 16), op(42, 3, 2, 0)]); }
+        code.push(op(16, 3, 0, 0));
+        let mut parent = function(code, CALLER);
+        parent.arity = 2;
+        parent.suspension_masks = [2, 4, 6, 8].map(|pc| SuspendMask { pc, first: 0, dead: 1 << 2 }).into();
+        let mut callee = function(child.to_vec(), width);
+        callee.arity = 2;
+        callee.suspension_masks = vec![SuspendMask { pc: 0, first: 0, dead: 1 }].into_boxed_slice();
+        let mut peer = function(vec![op(42, 0, 0, 0), op(16, 0, 0, 0)], 1);
+        peer.arity = 1;
+        let mut package = crate::tests::fixture();
+        package.functions = vec![parent, callee, peer];
+        for f in &mut package.functions { f.is_async = true; f.modern_values = true; }
+        let abi = unsafe { CompiledProgram::new(0, vec![run; 3]) };
+        ROOT.set(Some(Rc::new(RefCell::new(Value::Null))));
+        MODE.set(Mode::Taken);
+        JOBS.set(jobs);
+        TAKEN.set(0);
+        ROOM.with_borrow_mut(Vec::clear);
+        SHARED.with_borrow_mut(Vec::clear);
+        let (mut native, mut metrics) = (NativeState::default(), Metrics::default());
+        execute_arguments(&package.functions, 0, &[Value::Number(7.), Value::Bool(true)], &[], &[],
+            &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi)).unwrap();
+        let mut polls = 0;
+        while !native.asynchronous.tasks.is_empty() {
+            polls += 1;
+            assert!(polls < 32);
+            poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
+        }
+        ROOT.set(None);
+        (ROOM.take(), SHARED.take())
+    }
+
+    #[test]
+    fn a_joined_child_shares_its_callers_arena_up_to_the_recycled_size() {
+        let ready = [op(42, 2, 0, 0), op(16, 2, 0, 0)];
+        let most = Registers::JOB_SLOT_LIMIT - CALLER;
+        for width in [4, 32, 33, 40, most] {
+            // While the caller keeps its turn, only the first call grows
+            // the arena. With one job per turn it parks after every child.
+            let (room, shared) = child_frames(&ready, width, 0);
+            assert_eq!((shared, TAKEN.get()), (vec![true; 4], 4), "{width} slots");
+            assert_eq!(room[1..], [true; 3], "{width} slots");
+            assert_eq!(child_frames(&ready, width, 1).1, [true; 4], "{width} slots");
+        }
+        // No job may pass on a larger arena, so do not grow it.
+        assert_eq!(child_frames(&ready, most + 1, 0), (vec![false; 4], vec![false; 4]));
+        assert_eq!(TAKEN.get(), 4);
+
+        // The operand is pending, so the first child parks out of the arena.
+        // Its peer's Promise keeps the later calls from joining.
+        let waits = [op(41, 3, 2, 1 << 16), op(42, 2, 3, 0), op(16, 2, 0, 0)];
+        let (_, shared) = child_frames(&waits, 40, 0);
+        assert_eq!((shared, TAKEN.get()), (vec![true, false, false, false], 0));
+    }
+
+    #[test]
+    fn a_taken_turn_needs_an_idle_queue_and_room_for_both_registrations() {
+        let mut native = NativeState::default();
+        let s = &mut native.asynchronous;
+        let parent = s.promise().unwrap();
+        assert!(s.take_turn(&parent).is_none() && !s.turn_taken() && !s.tasks_full());
+        assert!(s.start_private(&parent));
+        // Not offered, offered without jobs, then to a different owner.
+        assert!(s.take_turn(&parent).is_none());
+        s.offer_turn(0, 1, 0, None);
+        assert!(s.take_turn(&parent).is_none());
+        s.offer_turn(0, 1, 5, None);
+        let stranger = Rc::new(RefCell::new(async_state::Promise {
+            state: async_state::PromiseState::Pending { clock: None, handled: false }, order: 0,
+        }));
+        assert!(s.take_turn(&stranger).is_none());
+        let task = |ready_order| async_state::Task {
+            function: 0, registers: Default::default(), pc: 1, await_pc: 0, destination: 0,
+            ready_order, registered_order: 1, waiting: Some(stranger.clone()), completion: stranger.clone(),
+        };
+        s.enqueue_await(task(1), None);
+        assert!(s.take_turn(&parent).is_none());
+        s.tasks.clear();
+        while s.tasks.len() < async_state::MAX_ASYNC - 2 { s.enqueue_await(task(0), None); }
+        s.forget_discard_proof();
+        assert!(s.take_turn(&parent).is_none());
+        s.tasks.clear();
+        assert_eq!(s.take_turn(&parent), Some(5));
+        assert!(s.turn_taken() && s.take_turn(&parent).is_none());
+        // The waiting caller still occupies one of the task slots.
+        while s.tasks.len() < async_state::MAX_ASYNC - 1 {
+            assert!(!s.tasks_full());
+            s.enqueue_await(task(0), None);
+        }
+        assert!(s.tasks_full());
+        assert!(matches!(s.return_turn(), (true, None)));
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn private_child_gets_the_first_repeat_only_after_real_suspension() {
@@ -3437,12 +3842,12 @@ fn private_child_gets_the_first_repeat_only_after_real_suspension() {
         if uvm_aot_tick(ctx, 1, 0) != OK { return TRAP; }
         let m = &mut *ctx.cast::<Machine<'_>>();
         let jobs = m.turn_jobs;
-        let before = m.native.asynchronous.allocations;
+        let before = m.native.asynchronous.counts();
         m.native.async_due = Some(platform::AsyncCheckpointDue::constant(true));
         if m.await_repeat_fast(1, 0, AWAIT_READY_DISCARD) { return TRAP; }
         m.native.async_due = None;
         if !m.await_repeat_fast(1, 0, AWAIT_READY_DISCARD)
-            || m.native.asynchronous.allocations != before + 1 || m.turn_jobs + 1 != jobs
+            || m.native.asynchronous.counts() != (before.0, before.1 + 2) || m.turn_jobs + 1 != jobs
         {
             return TRAP;
         }
@@ -3471,7 +3876,8 @@ fn private_child_gets_the_first_repeat_only_after_real_suspension() {
     poll(&package, &mut [], &mut [], 0, &mut Metrics::default(), &mut 0,
         &mut native, Some(&abi)).unwrap();
     assert!(native.asynchronous.tasks.is_empty());
-    assert_eq!(native.asynchronous.allocations, 5);
+    // The callback and both completions.
+    assert_eq!(native.asynchronous.allocations, 3);
 }
 
 #[cfg(test)]
@@ -3539,9 +3945,306 @@ fn poll(
     package: &Package, states: &mut [Value], changed: &mut [u64], budget: u64,
     metrics: &mut Metrics, live_strings: &mut usize, native: &mut NativeState,
     compiled: Option<&CompiledProgram>,
-) -> std::result::Result<(), ExecutionFailure> {
+) -> JobResult {
     poll_with_scratch(package, states, changed, budget, metrics, live_strings, native, compiled,
         &mut EntryScratch::default())
+}
+
+/// The owner's borrowed state for one microtask checkpoint. Every job has its
+/// own function, so the common resume neither fetches nor reserves stack for
+/// the code of a reaction, an adoption or a timer callback.
+struct Turn<'a> {
+    package: &'a Package,
+    states: &'a mut [Value],
+    changed: &'a mut [u64],
+    budget: u64,
+    metrics: &'a mut Metrics,
+    live_strings: &'a mut usize,
+    native: &'a mut NativeState,
+    compiled: Option<&'a CompiledProgram>,
+    // Reuse vacant storage across callbacks and sparse task resumptions
+    // in this checkpoint. Only an existing event owner may retain the
+    // capped allocation after the turn.
+    slots: Vec<Option<Value>>,
+    // Bounded so that host recovery stays responsive.
+    remaining: u16,
+    // The storage bound of the last job if it suspended.
+    owner: Option<usize>,
+    ran_timer: bool,
+    // Observe only adjacent resumed jobs in this turn. Record the identity
+    // without retaining the promise, changing use counts or dereferencing it.
+    #[cfg(feature = "profiling")]
+    last: Option<(*const std::cell::RefCell<async_state::Promise>, bool, AwaitStamp)>,
+    #[cfg(feature = "profiling")]
+    picked: (AwaitStamp, AwaitStamp),
+}
+
+type JobResult<T = ()> = std::result::Result<T, ExecutionFailure>;
+
+impl Turn<'_> {
+    const LIMIT: u16 = 1024;
+
+    #[cold]
+    #[inline(never)]
+    fn fail(&self, error: ExecutionError, function: usize, pc: usize) -> ExecutionFailure {
+        ExecutionFailure {
+            error,
+            function: self.package.functions.get(function).map_or("<async>", |f| f.name.as_ref()).into(),
+            pc,
+        }
+    }
+
+    #[inline(always)]
+    fn machine(
+        &mut self, function: usize, registers: Registers, strings: usize, pc: usize,
+        owner: Option<usize>, turn_jobs: u16, completion: Option<Rc<std::cell::RefCell<async_state::Promise>>>,
+    ) -> Machine<'_> {
+        let mut machine = Machine {
+            assets: &self.package.assets,
+            functions: &self.package.functions,
+            imports: &self.package.native_imports,
+            constants: self.package.constants(),
+            states: self.states,
+            changed: self.changed,
+            budget: self.budget,
+            metrics: self.metrics,
+            live_strings: self.live_strings,
+            native: self.native,
+            function_id: function,
+            registers,
+            retained_storage: owner,
+            suspended: Vec::new(),
+            suspended_strings: 0,
+            dependencies: Vec::new(), // owner turns are never reactive reads
+            returned: None,
+            error: None,
+            invocation: aot::Invocation::new(function, pc, strings),
+            resume: pc,
+            turn_jobs,
+            repeat_admitted: false,
+            base_depth: 0,
+            compiled: self.compiled,
+            completion,
+            #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
+            generator: None,
+        };
+        machine.publish_invocation();
+        machine
+    }
+
+    #[inline(never)]
+    fn adopt(&mut self, index: usize) -> JobResult {
+        self.native.asynchronous.run_adoption(index);
+        if *self.live_strings + self.native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES {
+            return Err(self.fail("live string storage exceeds 4 MiB".into(), 0, 0));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+    #[inline(never)]
+    fn react(&mut self, index: usize) -> JobResult {
+        let reaction = self.native.asynchronous.reactions.remove(index).unwrap();
+        if self.native.asynchronous.forward_without_callback(&reaction) {
+            drop(reaction);
+            if *self.live_strings + self.native.retained_storage_bound(&mut None) > MAX_STRING_STORAGE_BYTES
+                && *self.live_strings + self.native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES
+            {
+                return Err(self.fail("live string storage exceeds 4 MiB".into(), 0, 0));
+            }
+            return Ok(());
+        }
+        let mut slots = std::mem::take(&mut self.slots);
+        // The reaction only invokes its callee. No startup frame is executed.
+        let mut machine = self.machine(0, Registers::default(), 0, 0, None, 0, None);
+        let failure = machine.run_reaction(reaction, &mut slots).err()
+            .map(|error| (error, machine.failure_function(), machine.failure_pc()));
+        let over = *machine.live_strings + machine.native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES;
+        drop(machine);
+        self.slots = slots;
+        if let Some((error, function, pc)) = failure {
+            return Err(self.fail(error, function, pc));
+        }
+        if over {
+            return Err(self.fail("live string storage exceeds 4 MiB".into(), 0, 0));
+        }
+        Ok(())
+    }
+
+    // Only a job that follows a suspension directly may reuse its bound. A
+    // dequeue only sheds roots, while any other job could add some.
+    #[inline(never)]
+    fn resume(&mut self, index: usize, owner: Option<usize>) -> JobResult {
+        let mut task = self.native.asynchronous.tasks.remove(index).unwrap();
+        if owner.is_some() && task.waiting.is_none() && self.compiled.is_some() && self.budget == 0 {
+            self.native.asynchronous.note_private_resume(&task.completion);
+        }
+        #[cfg(feature = "profiling")]
+        if let Some((completed, private, since)) = self.last.take() {
+            // A joined child carries its parked parent's identity, even
+            // when rejection materializes a separate waiting promise.
+            let resumed_parent = if private {
+                Rc::as_ptr(&task.completion) == completed
+            } else {
+                task.waiting.as_ref().is_some_and(|p| Rc::as_ptr(p) == completed)
+            };
+            if resumed_parent {
+                // Callee selection to waiter selection. Exclude timer
+                // sleep and reuse pick's timestamps for both intervals.
+                let profile = &mut self.native.asynchronous.await_profile;
+                profile.finish_at(AwaitPhase::HandoffPick, self.picked.0, self.picked.1);
+                profile.finish_at(AwaitPhase::HandoffActive, since, self.picked.1);
+            }
+        }
+        let mut write = match task.waiting.as_ref().map(async_state::settlement) {
+            None => self.native.asynchronous.take_private_result(&task).map(|value| (task.destination, value)),
+            Some(async_state::Settlement::Fulfilled(value)) => Some((task.destination, value)),
+            Some(async_state::Settlement::Rejected(value)) => {
+                if let Some(handler) =
+                    self.package.functions[task.function].exception_handler(task.await_pc)
+                {
+                    task.pc = handler.catch_pc;
+                    Some((handler.register, value))
+                } else {
+                    self.native.asynchronous.finish_job(&task.completion, value, true);
+                    return Ok(());
+                }
+            }
+            _ => unreachable!(),
+        };
+        let recycle = !matches!(&task.registers, async_state::SavedRegisters::Dense(..));
+        let (registers, strings) = match task.registers {
+            // A private child already forwarded its operand. A joined
+            // parent can only receive a scalar here. Rejections, real
+            // promises and frames with charged bytes use resume_into.
+            async_state::SavedRegisters::Dense(mut slots, 0) if task.waiting.is_none() => {
+                if let Some((destination, value)) = write {
+                    debug_assert_eq!(value.string_bytes(), 0);
+                    slots[destination] = Some(value);
+                }
+                debug_assert!(slots.iter().flatten().all(|value| value.string_bytes() == 0));
+                (slots.into_vec(), 0)
+            }
+            saved => match saved.resume_into(write.as_mut_slice(), &mut self.slots) {
+                Ok(frame) => frame,
+                Err(error) => return Err(self.fail(error.into(), task.function, task.await_pc)),
+            },
+        };
+        #[cfg(feature = "profiling")]
+        self.native.asynchronous.await_profile.initial.restored(task.registered_order, self.picked.1);
+        let mut slots = std::mem::take(&mut self.slots);
+        let turn_jobs = self.remaining;
+        let mut machine = self.machine(
+            task.function, registers.into(), strings, task.pc, owner, turn_jobs, Some(task.completion),
+        );
+        let outcome = machine.run_job(&mut slots, recycle);
+        drop(machine);
+        self.finish(slots, outcome)
+    }
+
+    // Queued events have no caller registers. Retain the existing
+    // logical owner frame for depth, diagnostics and async ordering.
+    #[inline(never)]
+    fn callback(&mut self, callback: Value, mut arguments: Option<Value>) -> JobResult {
+        let mut slots = std::mem::take(&mut self.slots);
+        let turn_jobs = self.remaining;
+        let mut machine = self.machine(0, Registers::default(), 0, 0, None, turn_jobs, None);
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
+        let entered = match callback {
+            Value::Callable(root) => machine.enter_timer_root(root, &mut arguments, &mut slots)
+                .map(|root| root.map(Value::Callable)),
+            other => Ok(Some(other)),
+        };
+        #[cfg(all(target_os = "espidf", feature = "fixed-no-timer-jobs"))]
+        let entered: Result<_> = Ok(Some(callback));
+        let outcome = match entered {
+            Err(error) => Err((error.into(), 0, 0)),
+            Ok(None) => machine.run_job(&mut slots, true).map(|end| JobEnd { completed: None, ..end }),
+            Ok(Some(callback)) => match machine.invoke_job(callback, arguments.as_mut_slice(), &mut slots) {
+                Ok(_) => Ok(JobEnd { remaining: turn_jobs, owner: None, completed: None }),
+                Err(error) => Err((error, machine.failure_function(), machine.failure_pc())),
+            },
+        };
+        drop(machine);
+        self.finish(slots, outcome)
+    }
+
+    #[inline(always)]
+    fn finish(
+        &mut self, slots: Vec<Option<Value>>,
+        outcome: std::result::Result<JobEnd, (ExecutionError, usize, usize)>,
+    ) -> JobResult {
+        self.slots = slots;
+        match outcome {
+            Ok(end) => {
+                self.remaining = end.remaining;
+                self.owner = end.owner;
+                #[cfg(feature = "profiling")]
+                { self.last = end.completed.map(|(completion, private)| (completion, private, self.picked.1)); }
+                Ok(())
+            }
+            Err((error, function, pc)) => Err(self.fail(error, function, pc)),
+        }
+    }
+}
+
+struct JobEnd {
+    remaining: u16,
+    owner: Option<usize>,
+    // The identity of a completed job and whether its result stayed private.
+    #[cfg_attr(not(feature = "profiling"), allow(dead_code))]
+    completed: Option<(*const std::cell::RefCell<async_state::Promise>, bool)>,
+}
+
+impl Machine<'_> {
+    // Run one async activation until it completes or parks. A direct timer
+    // root shares this path with an ordinary resumption.
+    #[inline(never)]
+    fn run_job(
+        &mut self, slots: &mut Vec<Option<Value>>, recycle: bool,
+    ) -> std::result::Result<JobEnd, (ExecutionError, usize, usize)> {
+        let (function, pc) = (self.function_id, self.resume);
+        let status = self.run_current();
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
+        if self.base_depth != 0 {
+            self.leave_timer_root();
+        }
+        if status == TRAP {
+            return Err((
+                self.error.take().unwrap_or_else(|| typed::panic::BAD_ASYNC_COMPLETION.into()),
+                self.failure_function(), self.failure_pc(),
+            ));
+        }
+        let mut end = JobEnd { remaining: self.turn_jobs, owner: None, completed: None };
+        let Some(completion) = self.completion.take() else { return Ok(end) };
+        #[cfg(feature = "profiling")]
+        let private = self.native.asynchronous.finishing_private(&completion);
+        if status == OK {
+            let value = self.returned.take().unwrap_or(Value::Null);
+            self.native.asynchronous.finish_job(&completion, value, false);
+        } else if status == THROWN {
+            let Some(ExecutionError::Thrown(value)) = self.error.take() else {
+                return Err((typed::panic::MISSING_ASYNC_THROW.into(), function, pc));
+            };
+            self.native.asynchronous.finish_job(&completion, value, true);
+        } else if status == SUSPENDED {
+            end.owner = self.retained_storage;
+        } else {
+            return Err((typed::panic::BAD_ASYNC_STATUS.into(), function, pc));
+        }
+        // A suspension owns its detached frame. On completion, clear
+        // every root before sharing storage. Leave an undersized spare
+        // intact if the task had to allocate a separate register file.
+        let parked = status == SUSPENDED && self.registers.has_vacant_arena();
+        if slots.capacity() == 0 && (parked || recycle && matches!(status, OK | THROWN)) {
+            self.recycle_job_slots(slots);
+        }
+        #[cfg(feature = "profiling")]
+        if matches!(status, OK | THROWN) {
+            end.completed = Some((Rc::as_ptr(&completion), private));
+        }
+        Ok(end)
+    }
 }
 
 pub(super) fn poll_with_scratch(
@@ -3554,307 +4257,71 @@ pub(super) fn poll_with_scratch(
     native: &mut NativeState,
     compiled: Option<&CompiledProgram>,
     _scratch: &mut EntryScratch,
-) -> std::result::Result<(), ExecutionFailure> {
-    let fail = |error: ExecutionError, function: usize, pc: usize| ExecutionFailure {
-        error,
-        function: package
-            .functions
-            .get(function)
-            .map_or("<async>", |f| f.name.as_ref())
-            .into(),
-        pc,
-    };
+) -> JobResult {
     // Drain one microtask checkpoint, with a bounded turn to keep host recovery responsive.
-    let mut ran_timer = false;
-    // Reuse vacant storage across callbacks and sparse task resumptions
-    // in this checkpoint. Only an existing event owner may retain the
-    // capped allocation after the turn.
-    let mut job_slots = Vec::new();
+    let mut turn = Turn {
+        package, states, changed, budget, metrics, live_strings, native, compiled,
+        slots: Vec::new(),
+        remaining: Turn::LIMIT,
+        owner: None,
+        ran_timer: false,
+        #[cfg(feature = "profiling")]
+        last: None,
+        #[cfg(feature = "profiling")]
+        picked: (AwaitStamp::start(), AwaitStamp::start()),
+    };
     #[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-entry-scratch")))]
     if let Some(buffers) = _scratch.0.as_mut() {
-        job_slots = std::mem::take(&mut buffers.slots);
+        turn.slots = std::mem::take(&mut buffers.slots);
     }
-    const TURN_LIMIT: u16 = 1024;
-    let mut remaining = TURN_LIMIT;
     let mut jobs = async_state::Microtasks::default();
-    let mut suspended_owner = None;
-    // Observe only adjacent resumed jobs in this turn. Record the identity
-    // without retaining the promise, changing use counts or dereferencing it.
-    #[cfg(feature = "profiling")]
-    let mut last_completion = None;
     // The first pick has no between-job check in this poll.
     #[cfg(feature = "profiling")]
-    { native.asynchronous.await_profile.initial.platform = None; }
-    while remaining != 0 {
-        if remaining != TURN_LIMIT {
-            between_jobs(native).map_err(|error| fail(error.into(), 0, 0))?;
+    { turn.native.asynchronous.await_profile.initial.platform = None; }
+    while turn.remaining != 0 {
+        if turn.remaining != Turn::LIMIT {
+            if let Err(error) = between_jobs(turn.native) {
+                return Err(turn.fail(error.into(), 0, 0));
+            }
         }
-        remaining -= 1;
+        turn.remaining -= 1;
         #[cfg(feature = "profiling")]
         let start = AwaitStamp::start();
-        let job = jobs.take(&native.asynchronous);
-        // A dequeue only sheds roots. Drop the proof on any intervening
-        // job, including an adoption, uncaught rejection or timer.
-        let prior_owner = suspended_owner.take();
+        let job = jobs.take(&turn.native.asynchronous);
+        let owner = turn.owner.take();
         #[cfg(feature = "profiling")]
-        let picked = AwaitStamp::start();
-        #[cfg(feature = "profiling")]
-        native.asynchronous.await_profile.finish_at(AwaitPhase::Pick, start, picked);
-        // Consume this even if a reaction, adoption or timer wins instead.
-        #[cfg(feature = "profiling")]
-        let previous = last_completion.take();
-        if let Some(async_state::Job::Adopt(index)) = job {
-            native.asynchronous.run_adoption(index);
-            if *live_strings + native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES {
-                return Err(fail("live string storage exceeds 4 MiB".into(), 0, 0));
-            }
-            continue;
+        {
+            turn.picked = (start, AwaitStamp::start());
+            turn.native.asynchronous.await_profile.finish_at(AwaitPhase::Pick, start, turn.picked.1);
         }
-        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
-        if let Some(async_state::Job::Reaction(index)) = job {
-            let reaction = native.asynchronous.reactions.remove(index).unwrap();
-            if native.asynchronous.forward_without_callback(&reaction) {
-                drop(reaction);
-                if *live_strings + native.retained_storage_bound(&mut None) > MAX_STRING_STORAGE_BYTES
-                    && *live_strings + native.retained_storage_bytes() > MAX_STRING_STORAGE_BYTES
-                {
-                    return Err(fail("live string storage exceeds 4 MiB".into(), 0, 0));
-                }
+        match job {
+            Some(async_state::Job::Resume(index)) => {
+                turn.resume(index, owner)?;
                 continue;
             }
-            let mut machine = Machine {
-                assets: &package.assets,
-                functions: &package.functions,
-                imports: &package.native_imports,
-                constants: package.constants(),
-                states,
-                changed,
-                budget,
-                metrics,
-                live_strings,
-                native,
-                function_id: 0,
-                // The reaction only invokes its callee. No startup frame is executed.
-                registers: Registers::default(),
-                retained_storage: None,
-                suspended: Vec::new(),
-                suspended_strings: 0,
-                dependencies: Vec::new(), // owner turns are never reactive reads
-                returned: None,
-                error: None,
-                invocation: aot::Invocation::new(0, 0, 0),
-                resume: 0,
-                turn_jobs: 0,
-                scalar_await_window: 0,
-                base_depth: 0,
-                compiled,
-                completion: None,
-                #[cfg(any(not(target_os="espidf"),feature="generators"))]
-                generator:None,
-            };
-            machine.publish_invocation();
-            machine.run_reaction(reaction, &mut job_slots).map_err(|error| {
-                fail(error, machine.failure_function(), machine.failure_pc())
-            })?;
-            if *machine.live_strings + machine.native.retained_storage_bytes()
-                > MAX_STRING_STORAGE_BYTES
-            {
-                return Err(fail("live string storage exceeds 4 MiB".into(), 0, 0));
-            }
-            continue;
-        }
-        let task_index = match job {
-            Some(async_state::Job::Resume(index)) => Some(index),
-            _ => None,
-        };
-        let recycle_slots;
-        let (function, registers, strings, pc, completion, callback) = if let Some(index) = task_index {
-            let mut task = native.asynchronous.tasks.remove(index).unwrap();
-            if prior_owner.is_some() && task.waiting.is_none() && compiled.is_some() && budget == 0 {
-                native.asynchronous.note_private_resume(&task.completion);
-            }
-            #[cfg(feature = "profiling")]
-            if let Some((completed, private, since)) = previous {
-                // A joined child carries its parked parent's identity, even
-                // when rejection materializes a separate waiting promise.
-                let resumed_parent = if private {
-                    Rc::as_ptr(&task.completion) == completed
-                } else {
-                    task.waiting.as_ref().is_some_and(|p| Rc::as_ptr(p) == completed)
-                };
-                if resumed_parent {
-                    // Callee selection to waiter selection. Exclude timer
-                    // sleep and reuse pick's timestamps for both intervals.
-                    let profile = &mut native.asynchronous.await_profile;
-                    profile.finish_at(AwaitPhase::HandoffPick, start, picked);
-                    profile.finish_at(AwaitPhase::HandoffActive, since, picked);
+            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
+            Some(async_state::Job::Reaction(index)) => turn.react(index)?,
+            Some(async_state::Job::Adopt(index)) => turn.adopt(index)?,
+            None => {
+                if let Some(value) = turn.native.asynchronous.rejected() {
+                    return Err(turn.fail(ExecutionError::Thrown(value), 0, 0));
                 }
-            }
-            let mut write = match task.waiting.as_ref().map(async_state::settlement) {
-                None => native.asynchronous.take_private_result(&task).map(|value| (task.destination, value)),
-                Some(async_state::Settlement::Fulfilled(value)) => Some((task.destination, value)),
-                Some(async_state::Settlement::Rejected(value)) => {
-                    if let Some(handler) =
-                        package.functions[task.function].exception_handler(task.await_pc)
-                    {
-                        task.pc = handler.catch_pc;
-                        Some((handler.register, value))
-                    } else {
-                        native.asynchronous.finish_job(&task.completion, value, true);
-                        continue;
-                    }
-                }
-                _ => unreachable!(),
-            };
-            recycle_slots = !matches!(&task.registers, async_state::SavedRegisters::Dense(..));
-            let (registers, strings) = match task.registers {
-                // A private child already forwarded its operand. A joined
-                // parent can only receive a scalar here. Rejections, real
-                // promises and frames with charged bytes use resume_into.
-                async_state::SavedRegisters::Dense(mut slots, 0) if task.waiting.is_none() => {
-                    if let Some((destination, value)) = write {
-                        debug_assert_eq!(value.string_bytes(), 0);
-                        slots[destination] = Some(value);
-                    }
-                    debug_assert!(slots.iter().flatten().all(|value| value.string_bytes() == 0));
-                    (slots.into_vec(), 0)
-                }
-                saved => saved.resume_into(write.as_mut_slice(), &mut job_slots)
-                    .map_err(|error| fail(error.into(), task.function, task.await_pc))?,
-            };
-            #[cfg(feature = "profiling")]
-            native.asynchronous.await_profile.initial.restored(task.registered_order, picked);
-            (
-                task.function,
-                registers,
-                strings,
-                task.pc,
-                Some(task.completion),
-                None,
-            )
-        } else {
-            if let Some(value) = native.asynchronous.rejected() {
-                return Err(fail(ExecutionError::Thrown(value), 0, 0));
-            }
-            let Some((callback, arguments)) = native.asynchronous.take_timer(&mut ran_timer) else {
-                break;
-            };
-            recycle_slots = true;
-            // Queued events have no caller registers. Retain the existing
-            // logical owner frame for depth, diagnostics and async ordering.
-            (
-                0,
-                Vec::new(),
-                0,
-                0,
-                None,
-                Some((callback, arguments)),
-            )
-        };
-        let mut machine = Machine {
-            assets: &package.assets,
-            functions: &package.functions,
-            imports: &package.native_imports,
-            constants: package.constants(),
-            states,
-            changed,
-            budget,
-            metrics,
-            live_strings,
-            native,
-            function_id: function,
-            registers: registers.into(),
-            retained_storage: if task_index.is_some() { prior_owner } else { None },
-            suspended: Vec::new(),
-            suspended_strings: 0,
-            dependencies: Vec::new(), // owner turns are never reactive reads
-            returned: None,
-            error: None,
-            invocation: aot::Invocation::new(function, pc, strings),
-            resume: pc,
-            turn_jobs: remaining,
-            scalar_await_window: 0,
-            base_depth: 0,
-            compiled,
-            completion,
-            #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
-            generator: None,
-        };
-        machine.publish_invocation();
-        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
-        let callback = match callback {
-            Some((Value::Callable(root), mut args)) => machine
-                .enter_timer_root(root, &mut args, &mut job_slots)
-                .map_err(|error| fail(error.into(), 0, 0))?
-                .map(|root| (Value::Callable(root), args)),
-            other => other,
-        };
-        if let Some((callback, mut arguments)) = callback {
-            if let Err(error) = machine.invoke_job(callback, arguments.as_mut_slice(), &mut job_slots) {
-                return Err(fail(
-                    error,
-                    machine.failure_function(),
-                    machine.failure_pc(),
-                ));
-            }
-        } else {
-            let status = machine.run_current();
-            #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
-            if machine.base_depth != 0 {
-                machine.leave_timer_root();
-            }
-            remaining = machine.turn_jobs;
-            if status == TRAP {
-                return Err(fail(
-                    machine
-                        .error
-                        .take()
-                        .unwrap_or_else(|| crate::typed::panic::BAD_ASYNC_COMPLETION.into()),
-                    machine.failure_function(),
-                    machine.failure_pc(),
-                ));
-            }
-            if let Some(completion) = machine.completion.take() {
-                #[cfg(feature = "profiling")]
-                let private = machine.native.asynchronous.finishing_private(&completion);
-                if status == OK {
-                    machine.native.asynchronous.finish_job(
-                        &completion,
-                        machine.returned.take().unwrap_or(Value::Null),
-                        false,
-                    )
-                } else if status == THROWN {
-                    if let Some(ExecutionError::Thrown(value)) = machine.error.take() {
-                        machine.native.asynchronous.finish_job(&completion, value, true)
-                    } else {
-                        return Err(fail(crate::typed::panic::MISSING_ASYNC_THROW.into(), function, pc));
-                    }
-                } else if status == SUSPENDED {
-                    suspended_owner = machine.retained_storage;
-                } else {
-                    return Err(fail(crate::typed::panic::BAD_ASYNC_STATUS.into(), function, pc));
-                }
-                // A suspension owns its detached frame. On completion, clear
-                // every root before sharing storage. Leave an undersized spare
-                // intact if the task had to allocate a separate register file.
-                let parked = status == SUSPENDED && machine.registers.has_vacant_arena();
-                if job_slots.capacity() == 0 && (parked || recycle_slots && matches!(status, OK | THROWN)) {
-                    machine.recycle_job_slots(&mut job_slots);
-                }
-                #[cfg(feature = "profiling")]
-                if task_index.is_some() && matches!(status, OK | THROWN) {
-                    last_completion = Some((Rc::as_ptr(&completion), private, picked));
-                }
+                let Some((callback, arguments)) =
+                    turn.native.asynchronous.take_timer(&mut turn.ran_timer) else { break };
+                turn.callback(callback, arguments)?;
+                continue;
             }
         }
+        // A reaction or an adoption ends the pair of adjacent resumed jobs.
+        #[cfg(feature = "profiling")]
+        { turn.last = None; }
     }
-    native
-        .asynchronous
-        .check_storage()
-        .map_err(|e| fail(e.into(), 0, 0))?;
-    if !native.asynchronous.has_ready_microtask() {
-        if let Some(value) = native.asynchronous.rejected() {
-            return Err(fail(ExecutionError::Thrown(value), 0, 0));
+    if let Err(error) = turn.native.asynchronous.check_storage() {
+        return Err(turn.fail(error.into(), 0, 0));
+    }
+    if !turn.native.asynchronous.has_ready_microtask() {
+        if let Some(value) = turn.native.asynchronous.rejected() {
+            return Err(turn.fail(ExecutionError::Thrown(value), 0, 0));
         }
     }
     // Nested calls may have grown the slot vector. Reapply the combined
@@ -3862,7 +4329,7 @@ pub(super) fn poll_with_scratch(
     #[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-entry-scratch")))]
     if let Some(buffers) = _scratch.0.as_mut() {
         let callers = std::mem::take(&mut buffers.callers);
-        _scratch.save(job_slots.into(), callers);
+        _scratch.save(turn.slots.into(), callers);
     }
     Ok(())
 }

@@ -669,7 +669,7 @@ restored register base after every transfer and before any native access.
 
 In a fixed native call to opcode 41, bit 31 of the function operand
 marks an immediately awaited async result. The actual target index
-occupies the low 30 bits. The emitter requires the verified suspension
+occupies the low 31 bits. The emitter requires the verified suspension
 mask to kill the result at that await, including paths back through a
 loop. Neither instruction may have a handler. The bit is internal to
 the generated code. It never appears in a package. A callee need not
@@ -678,15 +678,13 @@ use even if the callee returns synchronously. The stored scalar bits
 survive handoff. Numeric comparison still follows the ordinary floating
 rules, including unequal NaNs and equal positive and negative zero.
 
-Bit 30 is an optional placement hint valid only with bit 31. Only
-fixed fast-only code emits it. A verified async child wider than 32
-slots must reach an await before every reachable normal return, including
-returns along pre-await handler edges. The child can then start in a
-right-sized frame that transfers directly on a ready suspension. A
-failed reservation leaves argument owners intact and still allows a
-shared suffix. The hint grants no permission to skip a suspension,
-release or scheduler check. Vacant parent storage may pass to a child
-only if the entire allocation fits the existing 2 KiB job limit.
+A joined child of any width can return in its caller's turn. It extends
+the caller's register arena if the arena has room or stays within the
+2 KiB limit for an arena that one job may leave to the next. A larger
+child that can suspend gets a right-sized frame of its own. A child that
+parks moves only its live slots out of a shared arena. Vacant parent
+storage may pass to a child only if the entire allocation fits the same
+limit. Placement never changes a suspension, release or scheduler check.
 
 The owner can reserve a single private completion when its own pending
 Promise is the sole registry entry and no other job can observe the
@@ -699,8 +697,27 @@ adjacent await. That await takes its own registration tick and consumes
 one owner job. If the child queued a peer, the caller parks at its
 registration order behind that peer. Only the verified caller can
 read the bits. Rejection, adoption and managed results materialize
-the Promise at its original registry position. Charge one logical
-allocation and one slot throughout. Clear the link on teardown.
+the Promise at its original registry position. Charge one Promise slot
+throughout. The link is not a managed node. Count its allocation only
+if the Promise materializes. Clear the link on teardown.
+
+A joined child can run its first resumption without parking. This needs
+an operand that is already settled and carries no string charge, no
+runnable microtask, an unbudgeted native frame, a remaining owner job and
+room for both registrations. In queue order the child would then park,
+the caller would park at its verified next instruction, and the child
+would be the next job. The child instead takes the caller's remaining
+jobs and continues in place. The first job boundary releases the dead
+slots of the child, then those of the caller by its suspension mask, then
+a timer callback, before the platform and control checks. The caller
+counts as one parked task until its own await registers. The child
+returns the remaining jobs with its result. Only the tick of the caller's
+registration moves. Its ready order still follows the child's settlement,
+and no other job can share either order. A trap charges the caller's await,
+which queue order had already executed. Depth restarts at the child, so
+the stack planner adds one native frame for the caller. A child takes one
+turn at most, and its own async callees park as before. Any failed
+condition leaves both frames on the queued path.
 
 A child with at most 256 registers can save a single surviving scalar
 with its index and the frame length. Mixed sparse frames reserve their
@@ -753,7 +770,7 @@ resumption and inserts a peer before the last await.
 Ready-await mode 5 uses the same scheduler checks as discard mode 2.
 It can omit a cleanup scan only when dataflow excludes roots from the
 drop set and the overwritten destination, and register strings are clear.
-A first suspension or scheduler decline still spills through mode 0.
+A first suspension or scheduler decline still spills every live local.
 Mode 4 permits scalar-only cross-site admission. Fixed suspension
 records may shift and merge adjacent masks in ascending slot order.
 
@@ -789,21 +806,30 @@ shortcut. A field write cannot consume the only physical copy of a
 local needed after suspension. A cached read whose result must cross
 the boundary keeps the checked writeback path.
 
-For a sole ready owner, the post-job check may establish the first
-repeat allowance. This only covers verified scalar paths and never
-precharges a job. A child that still owes its caller a return enqueues
+For a sole ready owner, the post-job check may admit the first repeat.
+This only covers verified scalar paths and never precharges a job. A child that still owes its caller a return enqueues
 its continuation. With one independently held Promise and no tasks,
 the registry has nothing to reclaim, but registering the child must
-still invalidate the idle checkpoint. Both registration ticks and the
-allocation count saturate independently.
+still invalidate the idle checkpoint. The order counter saturates.
 
-A scalar-only edge may carry the remaining allocation allowance to another
-verified scalar-only site in the same frame. The allowance covers only
-the virtual allocations between collection checks. Control, due deadlines,
-job capacity, external storage and queue order still apply on each edge.
-Fresh admission clears the allowance. A repeat consumes two order ticks
-and one allocation with independent saturation. A saturated order cannot
-establish an idle checkpoint.
+A private wait creates no managed node or reference edge, consumed in
+place or parked. It advances the order counter only and never brings a
+collection closer. The managed allocation count covers registered
+Promises, cells and closures. A scalar-only edge may therefore carry its
+admission to another verified scalar-only site in the same frame until
+the turn ends. Control, due deadlines, job capacity, external storage
+and queue order still apply on each edge. Admission checks collection
+pressure, and no operation on an admitted path can raise it. Fresh
+admission revokes the earlier one. A repeat consumes two order ticks. A
+saturated order cannot establish an idle checkpoint.
+
+After a probe in mode 1–5 or a paired probe returns `SCALAR_DECLINED`,
+the spill edge calls `uvm_aot_await` with `c = 6`. Only scalar writebacks
+to the managed frame may separate the two calls. The lock check, the
+collector poll and the reason for the decline then still hold, so this
+call parks the frame without repeating them. The operand, the destination,
+the full release mask, the job accounting and every limit are those of
+mode 0. The package encoding itself still requires `c = 0`.
 
 A fully spilled fixed `uvm_aot_await` may use bit 31 of `c` to select an
 immediate cleanup window. The source slot is in bits 7–0 of `b`. Bits

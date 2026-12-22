@@ -49,12 +49,12 @@ pub(super) fn copy_owner(value: &Value, old: Option<&Value>) -> Option<Value> {
 /// never a borrowed pointer across a call. Caller roots remain alive during
 /// a callee, including during callback re-entry and exception unwinding.
 #[derive(Default)]
-pub(super) struct Registers {
+pub(crate) struct Registers {
     slots: Vec<Option<Value>>,
     base: usize,
 }
 
-// At most 32 frames of 256 registers. Saved offsets plus two bytes
+// At most 33 frames of 256 registers. Saved offsets plus two bytes
 // for the result slot and its ownership keep the Xtensa frame at 16 bytes.
 #[derive(Clone, Copy)]
 pub(super) struct Caller {
@@ -134,7 +134,9 @@ impl Registers {
     ) -> Result<Caller> {
         debug_assert!(selected == 0 || (!borrow && selected < MIXED));
         let end = self.slots.len();
-        debug_assert!(end <= crate::MAX_CALL_DEPTH * 256);
+        // A joined child restarts its depth when it takes over the turn of
+        // its parent, whose frame then stays below the 32 counted ones.
+        debug_assert!(end <= (crate::MAX_CALL_DEPTH + 1) * 256);
         let caller = Caller {
             start: self.base as u16,
             end: end as u16,
@@ -221,6 +223,11 @@ impl Registers {
         self.slots.capacity() - self.slots.len() >= len
     }
 
+    /// The next job may reuse the arena after it has grown for this frame.
+    pub(super) fn keeps_child(&self, len: usize) -> bool {
+        self.slots.len() + len <= Self::JOB_SLOT_LIMIT
+    }
+
     pub(super) fn is_child(&self) -> bool {
         self.base != 0
     }
@@ -228,6 +235,12 @@ impl Registers {
     #[cfg(feature = "profiling")]
     pub(super) fn profile_capacity(&self) -> usize {
         self.slots.capacity()
+    }
+
+    /// The hidden frame of a joined child's caller. The caller is an owner
+    /// activation, so its window starts the arena.
+    pub(super) fn caller_prefix(&mut self) -> &mut [Option<Value>] {
+        &mut self.slots[..self.base]
     }
 
     pub(super) const JOB_SLOT_LIMIT: usize = 2048 / std::mem::size_of::<Option<Value>>();

@@ -64,7 +64,7 @@ fn with_machine(test: impl FnOnce(&mut Machine<'_>)) {
         invocation: aot::Invocation::new(2, 7, 0),
         resume: 0,
         turn_jobs: 0,
-        scalar_await_window: 0,
+        repeat_admitted: false,
         base_depth: 0,
         compiled: Some(&compiled),
         completion: None,

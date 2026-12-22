@@ -1153,7 +1153,7 @@ fn gc_leaf_growth_cannot_hide_pressure_inside_a_quiet_window() {
             .map(|_| scalar_record(&mut native, &prototype))
             .collect();
         let weak = cycle(&mut native);
-        assert!(native.gc_allocations() < native.gc.quiet_until);
+        assert!(inside_window(&native));
         assert!(native.collect_cycles_if_needed());
         assert!(weak.upgrade().is_none());
         assert_eq!(native.gc.last.scanned_nodes, 1);
@@ -1498,6 +1498,50 @@ fn gc_screen_roots_keep_every_instruction_rule_and_are_named_in_the_proof() {
 
 #[cfg(not(target_os = "espidf"))]
 #[test]
+fn gc_timer_table_is_a_root_but_a_callback_in_its_own_cell_is_not_proved() {
+    use crate::tests::{function, instruction as op};
+    use crate::typed::Rep::Dyn;
+
+    let mut p = crate::tests_v3::serial_package();
+    p.identity = crate::aot::Identity::Checked(crate::aot::fingerprint, true);
+    p.callables = Some(vec![None; 2]);
+    // r0 is a cell, r1 a closure over it and r2 the timer identifier.
+    let arm = |timer, store: bool| {
+        let mut code = vec![op(37, 0, 65535, 0), op(36, 1, 1, 1 << 16)];
+        if store { code.push(op(39, 0, 1, 0)); }
+        code.extend([timer, op(47, 2, 0, 0), op(16, 2, 0, 0)]);
+        code
+    };
+    let mut callback = function(vec![op(38, 0, 0, 0), op(16, 0, 0, 0)], 1);
+    callback.arity = 1;
+    callback.captures = 1;
+    callback.register_reps = Some(Box::new([Dyn]));
+    p.functions.push(callback);
+    // One timeout, one interval and one animation frame.
+    for mode in 0..3 {
+        p.functions[0] = function(arm(op(46, 2, 1, mode << 16), false), 3);
+        p.functions[0].register_reps = Some(Box::new([Dyn, Dyn, Dyn]));
+        assert_eq!(p.collector_proof_kind(), Some("acyclic-data-v1"), "{mode}");
+        assert!(p.timer_roots());
+        assert!(p.description_json().contains("\"nativeImportCount\":0,\"timers\":true}"));
+        // The cell now owns a closure that captures the cell.
+        p.functions[0] = function(arm(op(46, 2, 1, mode << 16), true), 3);
+        p.functions[0].register_reps = Some(Box::new([Dyn, Dyn, Dyn]));
+        assert_eq!(p.collector_proof_kind(), None, "{mode}");
+    }
+    p.functions[0] = function(arm(op(46, 2, 1, 0), false), 3);
+    p.functions[0].register_reps = Some(Box::new([Dyn, Dyn, Dyn]));
+    p.functions[1].is_async = true;
+    assert_eq!(p.collector_proof_kind(), None);
+    p.functions[1].is_async = false;
+    // Cancellation alone keeps no callback.
+    p.functions[0].code[2] = op(0, 2, 0, 0);
+    assert!(!p.timer_roots());
+    assert!(!p.description_json().contains("\"timers\":true}"));
+}
+
+#[cfg(not(target_os = "espidf"))]
+#[test]
 fn gc_numeric_lists_are_leaves_but_ordinary_arrays_are_not() {
     use crate::tests::{function, instruction as op};
     use crate::typed::Rep::Dyn;
@@ -1809,7 +1853,7 @@ fn gc_scalar_proof_startup_completion_retires_without_graph_collection() {
     assert!(scheduler.rejected().is_none());
     assert!(scheduler.promises.is_empty());
     // Pressure from a backing store cannot make this program form cycles.
-    runtime.native.buffers.gc_requested = true;
+    runtime.native.buffers.gc_requested.set(true);
     assert!(!runtime.native.collect_cycles_if_needed());
     assert_eq!(runtime.collect_cycles(), CollectionStats::default());
     assert_eq!(runtime.memory_statistics().collection_attempts, 0);
@@ -1818,6 +1862,10 @@ fn gc_scalar_proof_startup_completion_retires_without_graph_collection() {
 }
 
 /// The collection rule as written before the quiet-window fast path.
+fn inside_window(native: &NativeState) -> bool {
+    native.gc.quiet_low.wrapping_sub(native.gc_allocations() as u32) as i32 > 0
+}
+
 fn original_gate(native: &NativeState) -> bool {
     let allocations = native.gc_allocations();
     let count = native.tracked_gc_nodes();
@@ -1829,7 +1877,7 @@ fn original_gate(native: &NativeState) -> bool {
             || native.generator_gc_stats().0 >= 248);
     let pressure = native.values.gc_requested.get()
         || native.asynchronous.gc_requested.get()
-        || native.buffers.gc_requested
+        || native.buffers.gc_requested.get()
         || node_pressure;
     if count == 0 {
         return false;
@@ -1903,7 +1951,7 @@ fn gc_gate_fast_path_matches_the_original_rule() {
                 }
             }
         }
-        quiet += usize::from(native.gc_allocations() < native.gc.quiet_until);
+        quiet += usize::from(inside_window(&native));
         let expected = original_gate(&native);
         let attempts = native.gc.attempts;
         native.collect_cycles_if_needed();
@@ -1917,4 +1965,44 @@ fn gc_gate_fast_path_matches_the_original_rule() {
     // Both outcomes occurred, and most refusals took the quiet window.
     assert!(collections > 100, "{collections}");
     assert!(quiet > 10_000, "{quiet}");
+}
+
+#[test]
+fn gc_private_waits_never_poll_but_garbage_between_them_stays_bounded() {
+    let mut native = NativeState::default();
+    let keep: Vec<_> = (0..80).map(|_| array(&mut native)).collect();
+    // The first pass scans the graph, the next check derives its window.
+    native.collect_cycles();
+    assert!(!native.collect_cycles_if_needed());
+    assert!(native.gc_quiet());
+    let window = (native.gc.quiet_low, native.gc.attempts, native.asynchronous.allocations);
+    for _ in 0..100_000 {
+        assert!(native.asynchronous.consume_ready_await(None).unwrap());
+        assert!(!native.collect_cycles_if_needed());
+    }
+    assert_eq!((native.gc.quiet_low, native.gc.attempts, native.asynchronous.allocations), window);
+
+    // Every iteration drops an unreachable self-reference. Its own
+    // allocation is what makes the next pass due.
+    let mut peak = 0;
+    for _ in 0..100_000 {
+        assert!(native.asynchronous.consume_ready_await(None).unwrap());
+        cycle(&mut native);
+        native.collect_cycles_if_needed();
+        peak = peak.max(native.tracked_gc_nodes());
+    }
+    assert!(peak <= keep.len() + 2 * ALLOCATION_INTERVAL as usize, "{peak}");
+    assert!(native.gc.reclaimed >= 100_000 - 2 * ALLOCATION_INTERVAL);
+}
+
+#[test]
+fn gc_counts_a_private_call_once_it_becomes_a_promise() {
+    let mut native = NativeState::default();
+    let parent = native.asynchronous.promise().unwrap();
+    let before = (native.gc_allocations(), native.tracked_gc_nodes());
+    assert!(native.asynchronous.start_private(&parent));
+    assert_eq!((native.gc_allocations(), native.tracked_gc_nodes()), before);
+    let child = native.asynchronous.materialize_private(false);
+    assert_eq!((native.gc_allocations(), native.tracked_gc_nodes()), (before.0 + 1, before.1 + 1));
+    drop(child);
 }

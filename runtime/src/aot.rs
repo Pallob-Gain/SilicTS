@@ -1800,6 +1800,7 @@ pub unsafe extern "C" fn uvm_aot_call_depth_trap(ctx: *mut Context, function: u3
 /// live scalar locals before a managed operation observes them, and execute no
 /// more than MAX_CHECKPOINT_INSTRUCTIONS between checks. See the module contract.
 #[no_mangle]
+#[cfg_attr(all(target_os = "espidf", feature = "async-hot-path"), link_section = ".uvm_async_hot.checkpoint")]
 pub unsafe extern "C" fn uvm_aot_checkpoint(
     ctx: *mut Context,
     function: u32,
@@ -1899,13 +1900,22 @@ pub unsafe extern "C" fn uvm_aot_try_get_bool(
 /// Read it only on success. See the module's execution contract.
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_clock_i64(ctx: *mut Context, flags: u32, out: *mut i64) -> i32 {
+    if flags & CLOCK_WALL != 0 {
+        return wall_clock_i64(ctx, flags, out);
+    }
+    read_clock::<false>(ctx, flags, out)
+}
+
+// Keep the calendar path out of the monotonic helper's cache lines.
+#[inline(never)]
+unsafe fn wall_clock_i64(ctx: *mut Context, flags: u32, out: *mut i64) -> i32 {
+    read_clock::<true>(ctx, flags, out)
+}
+
+#[inline(always)]
+unsafe fn read_clock<const WALL: bool>(ctx: *mut Context, flags: u32, out: *mut i64) -> i32 {
     let mut time = 0;
-    let poll = flags & CLOCK_POLL != 0;
-    let status = if flags & CLOCK_WALL != 0 {
-        machine(ctx).read_clock_i64::<true>(poll, &mut time)
-    } else {
-        machine(ctx).read_clock_i64::<false>(poll, &mut time)
-    };
+    let status = machine(ctx).read_clock_i64::<WALL>(flags & CLOCK_POLL != 0, &mut time);
     if status == OK {
         out.write(time);
     }
@@ -2553,9 +2563,6 @@ operation!(uvm_aot_invoke, 40);
 /// Fixed AOT only. The next instruction awaits the fresh result
 /// and the verifier kills that register at the suspension.
 pub const PRIVATE_ASYNC_CALL: usize = 1 << 31;
-/// Fixed opcode 41 placement hint, valid only alongside PRIVATE_ASYNC_CALL.
-/// The verified wide child crosses an await before any normal return.
-pub const SUSPENDING_ASYNC_CALL: usize = 1 << 30;
 operation!(uvm_aot_async_call, 41);
 /// Private fixed-code operand. A decline must leave the continuation untouched:
 /// the caller still has native locals to spill before the ordinary c=0 await.
@@ -2575,6 +2582,10 @@ pub const AWAIT_READY_SCALAR_FRAME: usize = 4;
 /// As DISCARD, with no managed destination or dead roots at this site.
 /// The rest of the frame may be managed. Keep full scheduler admission.
 pub const AWAIT_READY_KEEP_ROOTS: usize = 5;
+/// The second call at a site whose probe returned SCALAR_DECLINED. Only
+/// scalar frame writebacks separate the two calls, so the lock check, the
+/// collector poll and the decline itself still hold. Park directly.
+pub const AWAIT_PARK: usize = 6;
 /// DISCARD with an additional verified continuation. Only that resume PC
 /// may reuse its completed release window. Low 16 bits are the resume PC.
 pub const AWAIT_READY_PAIR: usize = 1 << 16;
@@ -2586,10 +2597,10 @@ pub const AWAIT_READY_WINDOW: usize = 1 << 31;
 /// # Safety
 /// See the module's native execution contract.
 #[no_mangle]
-// The two trial builds compile the same section. Only the IDF linker
-// fragment changes. Never call this path from an ISR or with cache disabled.
-#[cfg_attr(all(target_os = "espidf", feature = "async-hot-trial"), link_section = ".uvm_async_hot.await")]
-#[cfg_attr(all(target_os = "espidf", not(feature = "async-hot-trial")), link_section = ".text.uvm_async_hot.await")]
+// The ready path is one linked group (tools/firmware-async-iram.mjs). Both
+// placements compile the same code. Only the IDF linker fragment changes.
+// Never call this path from an ISR or with cache disabled.
+#[cfg_attr(all(target_os = "espidf", feature = "async-hot-path"), link_section = ".uvm_async_hot.await")]
 pub unsafe extern "C" fn uvm_aot_await(ctx: *mut Context, a: u32, b: u32, c: u32) -> i32 {
     let mut m = machine(ctx);
     #[cfg(feature = "profiling")]
@@ -2609,17 +2620,13 @@ pub unsafe extern "C" fn uvm_aot_await(ctx: *mut Context, a: u32, b: u32, c: u32
 
 // First and alternating sites are common even when nothing suspends.
 #[inline(never)]
+#[cfg_attr(all(target_os = "espidf", feature = "async-hot-path"), link_section = ".uvm_async_hot.general")]
 fn await_general(m: &mut Machine<'_>, a: u32, b: u32, c: u32) -> i32 {
     // A missed pair must release the complete original mask on admission.
     let mode = if c >> 16 == (AWAIT_READY_PAIR >> 16) as u32 {
         AWAIT_READY_DISCARD
     } else { c as usize };
-    if matches!(mode, AWAIT_READY_DISCARD | AWAIT_READY_KEEP_ROOTS | AWAIT_READY_SCALAR_FRAME)
-        && m.decline_before_turn()
-    {
-        return SCALAR_DECLINED;
-    }
-    m.perform::<42>(a as usize, b as usize, mode)
+    m.await_preflight(a as usize, b as usize, mode)
 }
 
 operation!(uvm_aot_promise_new, 43);

@@ -234,7 +234,7 @@ pub(super) struct Registry {
     json_spare: Option<(Rc<RefCell<Object>>, Vec<Value>)>,
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
     json_body: Option<crate::Str>,
-    pub(super) gc_requested: std::cell::Cell<bool>,
+    pub(super) gc_requested: super::gc::Request,
     // Enabled only during callback-free synchronous builders (JSON, SSR snapshots,
     // and typed native replies). Mutations charge growth before changing storage.
     json_storage_bound: std::cell::Cell<Option<usize>>,

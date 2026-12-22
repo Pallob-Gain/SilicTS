@@ -38,17 +38,25 @@ console.log(flags(f32(NaN), f64(-0), u64(1) << 40), flags(f32(2), f64(-1), u64(0
 		for (const [i, site] of pairs.entries()) assert.equal(+site[2], 65536 + +pairs[1 - i][1] + 1);
 	}));
 
-// Keep distinct live inputs across the child's first suspension. A
-// reachable early return must prevent the guaranteed-suspension hint.
-test('wide private children keep one allocation only after a first-suspension proof',
+// Keep distinct live inputs across the child's first await, whether it is
+// ready, waits for a peer or is never reached. Repeated calls reuse arena
+// slots that must arrive empty.
+test('wide private children keep their inputs across ready, pending and skipped awaits',
 	{ timeout: 360000 }, async t => {
 		const lanes = Array.from({ length: 36 }, (_, i) => 'lane' + i);
 		const body = lanes.map((name, i) => 'const ' + name + ' = seed + ' + i + ';').join('\n') +
 			'\nconst done = await seed; return done + ' + lanes.join(' + ') + ';';
 		const source = `
+async function later(seed: int): Promise<int> { await 0; return seed; }
 async function mandatory(seed: int): Promise<int> { ${body} }
 async function optional(seed: int): Promise<int> { if (!seed) return 0; ${body} }
+async function waiting(seed: int): Promise<int> { ${body.replace('await seed', 'await later(seed)')} }
 await 0;
+let total = 0;
+for (let i = 0; i < 5; i++) total += await mandatory(i) + await optional(i % 2);
+console.log('loop', total);
+console.log('waiting', await waiting(4), await waiting(5));
+await 1;
 console.log('first', await mandatory(1));
 console.log('early', await optional(0));
 console.log('later', await optional(2));
@@ -56,15 +64,16 @@ const visible = mandatory(3);
 console.log('held', await visible);
 `;
 		const { sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts' });
-		return compareTyped(t, source, ['first 667', 'early 0', 'later 704', 'held 741'], ir => {
+		return compareTyped(t, source, ['loop 4854', 'waiting 778 815', 'first 667', 'early 0', 'later 704', 'held 741'], ir => {
 			const calls = [...ir.matchAll(/call i32 @uvm_aot_async_call\(ptr %ctx, i32 \d+, i32 (-?\d+),/g)]
 				.map(([, word]) => Number(word) >>> 0);
 			const modes = name => {
 				const id = sourceMap.functions.find(fn => fn.name === name).id;
-				return calls.filter(word => (word & 0x3fffffff) === id).map(word => word >>> 30);
+				return calls.filter(word => (word & 0x7fffffff) === id).map(word => word >>> 31);
 			};
-			assert.deepEqual(modes('mandatory'), [3, 0]);
-			assert.deepEqual(modes('optional'), [2, 2]);
+			assert.deepEqual(modes('mandatory'), [1, 1, 0]);
+			assert.deepEqual(modes('optional'), [1, 1, 1]);
+			assert.deepEqual(modes('waiting'), [1, 1]);
 		});
 	});
 
