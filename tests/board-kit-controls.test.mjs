@@ -20,7 +20,8 @@ function run(name) {
 	const source = 'examples/benchmark/' + name + '.ts', file = join(directory, name + '.uvm');
 	validateSource(source);
 	writeFileSync(file, compileFile(resolve(source), { target: 'ES3C28P' }));
-	const result = spawnSync(runtime, [file], { input: '', windowsHide: true, timeout: 60000, maxBuffer: 64 << 20 });
+	// The limit only stops a hang. The unoptimized interpreter needs half a minute.
+	const result = spawnSync(runtime, [file], { input: '', windowsHide: true, timeout: 240000, maxBuffer: 64 << 20 });
 	assert.ifError(result.error);
 	const logs = [];
 	new FrameReader({ onFrame(frame) {
