@@ -3,7 +3,7 @@
 use std::alloc::{alloc, dealloc, Layout};
 use std::ffi::c_void;
 use std::marker::PhantomData;
-use std::mem::size_of;
+use std::mem::{align_of, size_of};
 use std::ptr::{self, NonNull};
 
 pub mod layout;
@@ -31,16 +31,21 @@ pub struct StrHeader {
     pub hash: u32,
 }
 
-// Bits 2..15 encode the complete allocation,
+// Bits 2..15 encode the complete allocation in eight-byte steps,
 // including the header and padding, independently of the current length.
-const ALIGN: usize = 8;
+const STEP: usize = 8;
+// The header holds only u32 and u16 fields. Asking for its own alignment
+// keeps the request on the platform's plain allocation path: ESP-IDF
+// serves anything above four bytes through its slower aligned search.
+const ALIGN: usize = align_of::<StrHeader>();
+const _: () = assert!(ALIGN == 4 && STEP % ALIGN == 0);
 const fn string_bytes(payload: usize) -> usize {
-    (size_of::<StrHeader>() + payload).next_multiple_of(ALIGN)
+    (size_of::<StrHeader>() + payload).next_multiple_of(STEP)
 }
-const _: () = assert!(string_bytes(crate::MAX_STRING_BYTES) / ALIGN <= (u16::MAX >> 2) as usize);
+const _: () = assert!(string_bytes(crate::MAX_STRING_BYTES) / STEP <= (u16::MAX >> 2) as usize);
 
 pub const fn allocation_bytes(flags: u16) -> usize {
-    (flags >> 2) as usize * ALIGN
+    (flags >> 2) as usize * STEP
 }
 
 /// # Safety
@@ -170,7 +175,7 @@ pub(crate) fn private_str(len: usize) -> KRef<StrHeader> {
 
 #[inline]
 pub(crate) fn growing_str(len: usize, spare: usize) -> KRef<StrHeader> {
-    assert!(len <= isize::MAX as usize - size_of::<StrHeader>() - (ALIGN - 1));
+    assert!(len <= isize::MAX as usize - size_of::<StrHeader>() - (STEP - 1));
     let len = u32::try_from(len).expect("string exceeds the addressable ABI length");
     let raw = if len as usize > crate::MAX_STRING_BYTES {
         alloc_str(len, len as usize)
@@ -199,7 +204,7 @@ fn alloc_str(len: u32, wanted: usize) -> *mut StrHeader {
             let flags = if len as usize > crate::MAX_STRING_BYTES {
                 0
             } else {
-                ((bytes / ALIGN) << 2) as u16
+                ((bytes / STEP) << 2) as u16
             };
             // SAFETY: the fresh block is aligned and holds at least StrHeader.
             unsafe {
