@@ -234,6 +234,26 @@ test('a new nested literal keeps one storage type for each slot, wherever it is 
 	${direct.map((_, i) => `console.log('${i}: ' + read${i}(5, 0.1));`).join('\n')}
 `, direct.map(([, expected], i) => `${i}: ${expected}`), () => {}));
 
+test('a new container has the numeric type of its alternative', t => compareTyped(t, `
+	function wrap<T>(x: T): { x: T } { return { x }; }
+	function settled(late: boolean): Promise<f64> { return late ? Promise.reject<f64>(new Error('late')) : Promise.resolve(2); }
+	async function read(b: boolean, given: Promise<f64>, table: Map<string, f64>, maybe?: Promise<f64>): Promise<void> {
+		const out = [
+			await (b ? Promise.resolve(1) : Promise.resolve(0.5)) / 4, await (b ? given : Promise.resolve(3)) / 4,
+			await (maybe ?? Promise.resolve(3)) / 4, (b ? wrap(1) : wrap(0.5)).x / 4, (b ? wrap(3) : wrap<f64>(1)).x / 4,
+			(b ? table : new Map([['a', 3]])).get('a')! / 4,
+		];
+		try { out.push(await (b ? Promise.reject<f64>(new Error('no')) : Promise.resolve(2)) / 4); } catch { out.push(-1); }
+		console.log(out.join(' '));
+	}
+	async function run(): Promise<void> {
+		await read(true, Promise.resolve(7), new Map([['a', 1]]));
+		await read(false, settled(false), new Map(), given());
+	}
+	function given(): Promise<f64> { return Promise.resolve(5); }
+	run().catch((error: Error) => console.log(error.message));
+`, ['0.25 1.75 0.75 0.25 0.75 0.25 -1', '0.125 0.75 1.25 0.125 0.25 0.75 0.5'], () => {}));
+
 test('fields of mapped and union types keep their written widths', t => compareTyped(t, `
 	type Frozen<T> = { readonly [K in keyof T]: T[K] };
 	type R = { v: f64; n: int };

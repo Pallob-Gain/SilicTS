@@ -1127,7 +1127,7 @@ export function machineExpressions(validator, declarations, options) {
 	// Callbacks whose result type comes only from an integer constant. A
 	// fraction that they return is a floating write to that constant's slot.
 	const seeded = new Set();
-	const signatureTools = { constructorProjections: options.constructorProjections, contextOf, entryWidths, mixedWidth, seeded, checker, annotated, builtins, term, arrayElement, indexType, pointer, report, symbolOf, seeds, contexts, projectedMember, returns, binding };
+	const signatureTools = { constructorProjections: options.constructorProjections, contextOf, alternatives, entryWidths, mixedWidth, seeded, checker, annotated, builtins, term, arrayElement, indexType, pointer, report, symbolOf, seeds, contexts, projectedMember, returns, binding };
 	const projected = new Map();
 	function projectedMember(node, member) {
 		const seen = new Set();

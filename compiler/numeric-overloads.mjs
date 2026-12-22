@@ -386,7 +386,10 @@ export function resolveNumericSignature(node, signature, tools) {
 		// A fraction never becomes an integer inside a new container.
 		if (width && (isFloat(width) || !values.some(value => isFraction(term(value))))) kind = width;
 		if (!kind && !explicit) {
-			const operands = values.map(x => ts.isSpreadElement(x) ? arrayElement(x.expression) : term(x)).filter(Boolean);
+			// ready ? wrap(1) : wrap(0.5) creates one of two containers of one type.
+			const peers = returned === paramType || owned && !resolve ? [] : otherArms(node, tools).filter(arm => ts.isCallExpression(arm) && !arm.typeArguments &&
+				checker.getResolvedSignature(arm)?.declaration === decl).flatMap(arm => values.map(value => arm.arguments[args.indexOf(value)])).filter(Boolean);
+			const operands = [...values, ...peers].map(x => ts.isSpreadElement(x) ? arrayElement(x.expression) : term(x)).filter(Boolean);
 			if (operands.length) kind = commonType(operands.map(t => typeof t === 'string' ? t : constantType(t)), { pointer });
 		}
 		if (kind) bind(paramType, slot, kind);
@@ -415,9 +418,35 @@ export function writtenCollection(node, name, tools) {
 		[name, 'Readonly' + name].some(item => tools.builtins?.isType(type, item)));
 }
 
+// The other values of ready ? request : Promise.resolve(2).
+function otherArms(node, { alternatives }) {
+	let top = node;
+	for (let at = node; ; at = at.parent) {
+		const { parent } = at;
+		const chosen = ts.isConditionalExpression(parent) ? parent.condition !== at : ts.isBinaryExpression(parent) &&
+			[ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(parent.operatorToken.kind);
+		if (chosen) top = parent;
+		else if (!ts.isParenthesizedExpression(parent)) return top === node ? [] : alternatives(top).filter(arm => arm !== node);
+	}
+}
+
+// A new container takes the type that the source wrote for its place or for
+// an alternative of it.
+function writtenContext(node, tools) {
+	const { checker } = tools;
+	return placeContext(node, tools) ?? otherArms(node, tools).filter(arm => {
+		if (ts.isCallExpression(arm) || ts.isNewExpression(arm)) {
+			if (arm.typeArguments) return true;
+			const { type, typeParameters } = checker.getResolvedSignature(arm)?.declaration ?? {};
+			return type && !typeParameters && ts.isIdentifier(arm.expression);
+		}
+		return !!tools.symbolOf(arm)?.valueDeclaration?.type;
+	}).map(arm => checker.getTypeAtLocation(arm))[0];
+}
+
 // The contextual type of a new collection, if the source wrote it. The
 // context of a generic call can come from the collection itself.
-function writtenContext(node, { checker, contextOf }) {
+function placeContext(node, { checker, contextOf }) {
 	const type = contextOf(node);
 	if (!type) return;
 	for (;;) {
