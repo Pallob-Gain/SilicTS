@@ -1798,6 +1798,7 @@ pub unsafe extern "C" fn uvm_aot_call_depth_trap(ctx: *mut Context, function: u3
 /// live scalar locals before a managed operation observes them, and execute no
 /// more than MAX_CHECKPOINT_INSTRUCTIONS between checks. See the module contract.
 #[no_mangle]
+#[cfg_attr(all(target_os = "espidf", feature = "async-hot-path"), link_section = ".uvm_async_hot.checkpoint")]
 pub unsafe extern "C" fn uvm_aot_checkpoint(
     ctx: *mut Context,
     function: u32,
@@ -2594,10 +2595,10 @@ pub const AWAIT_READY_WINDOW: usize = 1 << 31;
 /// # Safety
 /// See the module's native execution contract.
 #[no_mangle]
-// The two trial builds compile the same section. Only the IDF linker
-// fragment changes. Never call this path from an ISR or with cache disabled.
-#[cfg_attr(all(target_os = "espidf", feature = "async-hot-trial"), link_section = ".uvm_async_hot.await")]
-#[cfg_attr(all(target_os = "espidf", not(feature = "async-hot-trial")), link_section = ".text.uvm_async_hot.await")]
+// The ready path is one linked group (tools/firmware-async-iram.mjs). Both
+// placements compile the same code. Only the IDF linker fragment changes.
+// Never call this path from an ISR or with cache disabled.
+#[cfg_attr(all(target_os = "espidf", feature = "async-hot-path"), link_section = ".uvm_async_hot.await")]
 pub unsafe extern "C" fn uvm_aot_await(ctx: *mut Context, a: u32, b: u32, c: u32) -> i32 {
     let mut m = machine(ctx);
     #[cfg(feature = "profiling")]
@@ -2617,6 +2618,7 @@ pub unsafe extern "C" fn uvm_aot_await(ctx: *mut Context, a: u32, b: u32, c: u32
 
 // First and alternating sites are common even when nothing suspends.
 #[inline(never)]
+#[cfg_attr(all(target_os = "espidf", feature = "async-hot-path"), link_section = ".uvm_async_hot.general")]
 fn await_general(m: &mut Machine<'_>, a: u32, b: u32, c: u32) -> i32 {
     // A missed pair must release the complete original mask on admission.
     let mode = if c >> 16 == (AWAIT_READY_PAIR >> 16) as u32 {

@@ -1,39 +1,35 @@
-// SilicTS ESP32-S3 await placement trials. Project license not selected.
-// NG4.7a is an opt-in experiment. No automatic or public IRAM policy.
+// SilicTS ESP32-S3 placement of the ready await path. Project license not selected.
+// The path is one linked group. It stays in flash unless the build asks for IRAM.
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
-import { relative } from 'node:path';
 
 const budget = 4096;
-const entries = ['async.ts', 'async-controls.ts'].map(name =>
-	fileURLToPath(new URL('../examples/benchmark/' + name, import.meta.url)));
+const placements = ['flash', 'iram'];
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
+// Section suffixes in runtime/src/aot.rs and async_execution.rs. A member can
+// be absent when an image inlines or omits its function.
+const members = ['await', 'general', 'advance', 'admit', 'finish', 'checkpoint'];
+const sections = members.flatMap(name => ['.uvm_async_hot.' + name, '.uvm_async_hot.' + name + '.literal']);
+
 function checkPlacement(placement) {
-	if (!['flash', 'iram'].includes(placement)) throw new Error('Await placement trial must be flash or iram');
+	if (!placements.includes(placement)) throw new Error('--async-hot-path must be flash or iram');
 }
 
-// Called only by the board kit through buildFirmware. Require a verified,
-// current source map and the same uninstrumented build in both arms.
-export async function asyncTrialPlacement(options, { fastOnly, description, features, sourceMap }) {
-	const placement = options.asyncHotPathTrial;
-	if (placement === undefined) return;
-	checkPlacement(placement);
-	if (!fastOnly || options.profile || options.testMode || description.asyncCheckpoints !== true ||
-		features.gui || features.network || features.audio || features.filesystem || features.threading)
-		throw new Error('Await placement trials require a standalone, uninstrumented async AOT benchmark');
-	const file = sourceMap?.files?.length === 1 && sourceMap.files[0];
-	const entry = file && entries.find(path => relative(path, file.path) === '');
-	if (!entry || file.generated || sha256(await readFile(entry)) !== file.sha256)
-		throw new Error('Await placement trials require a current source map for examples/benchmark/async.ts or async-controls.ts');
-	return placement;
+/**
+ * Select the placement for one image. Only fixed native code that awaits has a
+ * group. Read that from the emitted code, because a program can use promises
+ * and callbacks without a single await.
+ */
+export function asyncHotPlacement({ asyncHotPath }, { fastOnly, llvm }) {
+	if (asyncHotPath !== undefined) checkPlacement(asyncHotPath);
+	if (fastOnly === true && /\bcall i32 @uvm_aot_await\(/.test(llvm)) return asyncHotPath ?? 'flash';
+	if (asyncHotPath !== undefined) throw new Error('--async-hot-path needs an AOT application that awaits');
 }
 
-// Match the archive explicitly. The Xtensa backend puts the literal pool
-// before the function in .uvm_async_hot.await.literal. Neither the flash
-// nor the IRAM group uses KEEP or changes retention of unreachable code.
-export function asyncTrialFragment(placement) {
+// Match the archive explicitly. The Xtensa backend puts each literal pool
+// before its function in .uvm_async_hot.NAME.literal. Neither placement
+// uses KEEP or changes retention of unreachable code.
+export function asyncHotFragment(placement) {
 	checkPlacement(placement);
 	const segment = placement === 'iram' ? 'iram0_text' : 'flash_text';
 	return `[sections:uvm_async_hot]
@@ -48,24 +44,22 @@ entries:
 archive: libuvm_esp32s3.a
 entries:
     * (uvm_async_hot);
-        uvm_async_hot -> ${segment} ALIGN(4) ALIGN(4, post) SURROUND(uvm_async_hot)
+        uvm_async_hot -> ${segment} ALIGN(32) ALIGN(4, post) SURROUND(uvm_async_hot)
 `;
 }
 
-// Code and relocation entries before final link. The read-only jump table
-// also affects identity, even though it stays in flash for both trials.
-export const asyncTrialDumpArgs = Object.freeze([
-	'-r', '-s', '-j', '.uvm_async_hot.await', '-j', '.uvm_async_hot.await.literal', '-j', '.rodata.uvm_aot_await',
-]);
+// Code and relocation entries before final link. objdump skips absent sections.
+export const asyncHotDumpArgs = Object.freeze(['-r', '-s', ...sections.flatMap(name => ['-j', name])]);
 
 function fingerprint(dump) {
 	// Discard only archive paths and member labels, never the target names,
 	// addends, relocation offsets or actual section bytes.
 	const lines = dump.split(/\r?\n/).map(line => line.trim()).filter(line =>
 		line && !/^In archive .*:$/.test(line) && !/:\s+file format /.test(line));
-	for (const section of ['.uvm_async_hot.await', '.uvm_async_hot.await.literal']) {
+	for (const section of sections) {
 		const heading = 'Contents of section ' + section + ':';
 		const index = lines.indexOf(heading);
+		if (index < 0 && !section.startsWith('.uvm_async_hot.await')) continue;
 		if (index < 0 || index !== lines.lastIndexOf(heading) || !/^0+\s+[a-f0-9]{8}/i.test(lines[index + 1]))
 			throw new Error('Missing or ambiguous await object section ' + section);
 	}
@@ -75,7 +69,7 @@ function fingerprint(dump) {
 
 // XTENSA nm -S reports size on the function, but not on the absolute
 // boundary symbols. Measure the complete range, including literals/padding.
-export function asyncTrialRecord(placement, symbols, dump) {
+export function asyncHotRecord(placement, symbols, dump) {
 	checkPlacement(placement);
 	const found = new Map();
 	for (const line of symbols.split(/\r?\n/)) {
@@ -91,8 +85,20 @@ export function asyncTrialRecord(placement, symbols, dump) {
 	const [low, high] = placement === 'iram' ? [0x40370000, 0x403e0000] : [0x42000000, 0x44000000];
 	if (!(start >= low && end <= high && start % 4 === 0 && end % 4 === 0 &&
 		entry?.address >= start && entry.size > 0 && entry.address + entry.size <= end))
-		throw new Error('Missing or misplaced await section in ' + placement + ' trial');
+		throw new Error('Missing or misplaced await group in ' + placement);
 	const bytes = end - start;
-	if (bytes > budget) throw new Error('Await group exceeds the 4096-byte trial budget including literals');
-	return { version: 1, placement, bytes, budget, fingerprint: fingerprint(dump) };
+	if (placement === 'iram' && bytes > budget) throw new Error('Await group exceeds the 4096-byte IRAM budget including literals');
+	return { version: 2, placement, bytes, budget, fingerprint: fingerprint(dump) };
+}
+
+// Code in IRAM leaves less internal heap. Keep the configured internal pool,
+// the owner stack and 32 KiB for driver and system tasks after static use.
+export function checkAsyncHotReserve(placement, config, staticInternal) {
+	if (placement !== 'iram') return;
+	const pool = config.SPIRAM_MALLOC_RESERVE_INTERNAL ?? 0, stack = config.ESP_MAIN_TASK_STACK_SIZE;
+	const free = staticInternal?.capacityBytes - staticInternal?.usedBytes;
+	if (![pool, stack, free].every(value => Number.isSafeInteger(value) && value >= 0) || !stack)
+		throw new Error('The await group needs resolved internal RAM figures for IRAM');
+	const needed = pool + stack + 32768;
+	if (free < needed) throw new Error(`--async-hot-path iram needs ${needed} bytes of internal RAM after static data, found ${free}. Use flash.`);
 }

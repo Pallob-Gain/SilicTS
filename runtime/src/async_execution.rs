@@ -1183,6 +1183,7 @@ impl Machine<'_> {
     // Keep the first proof and the storage walk off the fixed pure backedge.
     #[cfg_attr(all(target_os = "espidf", feature = "fixed-no-native-async",
         not(feature = "threading")), inline(never))]
+    #[cfg_attr(all(target_os = "espidf", feature = "async-hot-path"), link_section = ".uvm_async_hot.admit")]
     fn admit_repeat(&self) -> bool {
         if !self.repeat_admitted && (self.compiled.is_none() || self.budget != 0
             || self.completion.is_none() || self.base_depth != 0 || !self.suspended.is_empty())
@@ -1523,6 +1524,7 @@ impl Machine<'_> {
     }
 
     #[inline]
+    #[cfg_attr(all(target_os = "espidf", feature = "async-hot-path"), link_section = ".uvm_async_hot.finish")]
     fn finish_ready_await(&mut self, pc: usize, destination: usize, packed: usize, mode: usize, value: Value) -> i32 {
         #[cfg(feature = "profiling")]
         let start = AwaitStamp::start();
@@ -1573,6 +1575,7 @@ impl Machine<'_> {
     // Share the actual job boundary across all admissions. In particular
     // a second site should not fetch a different copy of the checkpoint.
     #[inline(never)]
+    #[cfg_attr(all(target_os = "espidf", feature = "async-hot-path"), link_section = ".uvm_async_hot.advance")]
     fn advance_await(&mut self, pc: usize, _lone: bool, _quiet: bool) -> i32 {
         self.turn_jobs -= 1;
         #[cfg(feature = "profiling")]

@@ -44,9 +44,14 @@ test('benchmark firmware cannot silently change instrumentation, clock, target o
 	const spec = { target: sample.target };
 	validateManifest(sample, spec);
 	for (const fields of [{ profiling: true }, { testMode: true }, { target: 'desktop' },
-		{ console: { transport: 'uart' } }, { buildOptions: {} }, { asyncHotPathTrial: { placement: 'iram' } }]) {
+		{ console: { transport: 'uart' } }, { buildOptions: {} }, { asyncHotPath: { placement: 'iram' } }]) {
 		assert.throws(() => validateManifest({ ...sample, ...fields }, spec));
 	}
+	const flash = { ...sample, asyncHotPath: { placement: 'flash' } };
+	validateManifest(flash, spec);
+	validateManifest(flash, { ...spec, placement: 'flash' });
+	assert.throws(() => validateManifest(flash, { ...spec, placement: 'iram' }), /placement/);
+	assert.throws(() => validateManifest(sample, { ...spec, placement: 'flash' }), /placement/);
 	const a = { package: 'a', spec: { ...spec, source: 'async.ts', commit: 'a' }, cacheKiB: 32,
 		trial: { placement: 'flash', fingerprint: 'f' } };
 	const b = { ...a, trial: { placement: 'iram', fingerprint: 'f', bytes: 4096 } };

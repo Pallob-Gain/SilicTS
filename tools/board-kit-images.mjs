@@ -79,7 +79,7 @@ export function validateManifest(m, spec) {
 		m.console?.transport === 'usb' && m.buildOptions?.cpuFrequencyMHz === 240 &&
 		m.buildOptions.performance?.profile === 'speed', 'Board, clock, console or build profile mismatch');
 	requireKit(m.testMode === Boolean(spec.testMode) && m.profiling === Boolean(spec.profile) &&
-		m.asyncHotPathTrial?.placement === spec.placement, 'Unexpected instrumentation or placement');
+		m.asyncHotPath?.placement === (spec.placement ?? (m.asyncHotPath && 'flash')), 'Unexpected instrumentation or placement');
 	requireKit(!spec.placement || (!spec.testMode && !spec.profile && ['flash', 'iram'].includes(spec.placement)),
 		'Only uninstrumented async placement trials are permitted');
 	requireKit(/^[0-9a-f]{64}$/.test(m.packageSha256), 'Missing package digest');
@@ -109,7 +109,7 @@ export async function imageRecord(folder, spec) {
 	requireKit(flash.some(s => s.offset === 0x10000 && s.hash === sha256(binary)), 'Application segment differs from firmware.bin');
 	return { version: 1, spec, package: map.packageSha256, binary: sha256(binary), firmware: sha256(json),
 		sourceMap: sha256(sourceMap), flash, cacheKiB: firmware.buildOptions.performance.instructionCacheKiB,
-		trial: firmware.asyncHotPathTrial ?? null,
+		trial: firmware.asyncHotPath ?? null,
 		...(ownershipImage(spec) ? { ownershipAudit: firmware.ownershipAudit } : {}) };
 }
 
@@ -194,14 +194,8 @@ export async function buildImage(parent, spec) {
 			writeFileSync(output + '.map.json', JSON.stringify(sourceMap), { flag: 'wx' });
 		`, '--', suite, spec.source, spec.target, pkg]);
 	} else node(build);
-	if (spec.placement) {
-		// Private option, deliberately absent from the public CLI. Resolve it
-		// in a child so its modules and working directory both match the pin.
-		node(['--input-type=module', '-e', `
-			import { buildFirmware, parseFirmware } from './tools/firmware.mjs';
-			await buildFirmware({ ...parseFirmware(process.argv.slice(2)), asyncHotPathTrial: process.argv[1] });
-		`, '--', spec.placement, ...flags]);
-	} else node(['tools/silicts.mjs', 'firmware', ...flags], true);
+	if (spec.placement) flags.push('--async-hot-path', spec.placement);
+	node(['tools/silicts.mjs', 'firmware', ...flags], true);
 	node(['tools/verify-firmware.mjs', image, '--output', join(folder, 'verified.json')]);
 	const record = await imageRecord(image, spec);
 	requireKit(sourceTree(spec) === cwd, 'Build inputs or checkout changed during the freeze');
