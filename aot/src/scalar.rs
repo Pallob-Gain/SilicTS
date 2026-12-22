@@ -3353,11 +3353,15 @@ fn check_sites(
         .collect()
 }
 
+/// A checkpoint is due once per up to 256 charged instructions. The weight
+/// lays the poll and its spills out of the loop's straight-line path.
+const CHECK_DUE: &str = r#"!{!"branch_weights", i32 1, i32 64}"#;
+
 fn conditional_checkpoint(
     out: &mut String, id: usize, pc: usize, label: &str, threshold: usize,
     pairs: Option<&stack_pair::Pairs>,
 ) {
-    writeln!(out, "  %before_{label} = load i32, ptr %pending\n  %needs_check_{label} = icmp ugt i32 %before_{label}, {threshold}\n  br i1 %needs_check_{label}, label %check_{label}, label %body_{label}\ncheck_{label}:").unwrap();
+    writeln!(out, "  %before_{label} = load i32, ptr %pending\n  %needs_check_{label} = icmp ugt i32 %before_{label}, {threshold}\n  br i1 %needs_check_{label}, label %check_{label}, label %body_{label}, !prof {CHECK_DUE}\ncheck_{label}:").unwrap();
     checkpoint(out, id, pc, &format!("group_{label}"));
     // Mixed expressions and failed read checks cannot continue a native pair.
     if let Some(pairs) = pairs { pairs.after_checkpoint(out, pc); }

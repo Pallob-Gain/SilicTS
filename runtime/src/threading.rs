@@ -549,6 +549,9 @@ struct Group {
     log_bytes: AtomicUsize,
     fatal: Mutex<Option<String>>,
     has_fatal: AtomicU32,
+    /// Controls of the owner and its workers. Their native checkpoints poll
+    /// only that word, so a group failure must also reach each of them.
+    controls: Mutex<Vec<crate::system::WeakControl>>,
     /// The host's owner wake-up, and how many joins and Promise waits the
     /// owner has pending. Workers wake it for their changes while that count
     /// is nonzero, and always for a log line, a fatal failure or a worker's
@@ -571,8 +574,29 @@ impl Group {
             log_bytes: AtomicUsize::new(0),
             fatal: Mutex::new(None),
             has_fatal: AtomicU32::new(0),
+            controls: Mutex::new(Vec::new()),
             wake: std::sync::OnceLock::new(),
             owner_waits: AtomicUsize::new(0),
+        }
+    }
+    /// Register an execution owner before it can run application code.
+    fn watch(&self, control: &ExecutionControl) {
+        let mut controls = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+        controls.retain(|c| c.upgrade().is_some());
+        controls.push(control.downgrade());
+        // A failure before this lock may have missed the new entry.
+        if crate::system::acquire_word(&self.has_fatal) != 0 {
+            control.interrupt();
+        }
+    }
+    /// Publish a fatal failure to every owner of the group. The flag comes
+    /// first: a checkpoint that sees its control word also finds the error.
+    fn fail(&self, error: String) {
+        *self.fatal.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+        self.has_fatal.store(1, Ordering::Release);
+        let controls = self.controls.lock().unwrap_or_else(|e| e.into_inner());
+        for control in controls.iter().filter_map(|c| c.upgrade()) {
+            control.interrupt();
         }
     }
     /// Called after any change that can complete an owner join or wait, so
@@ -646,8 +670,7 @@ impl Worker {
             Outcome::Stopped => 0,
         };
         if let Err(error) = group.resize(0, bytes) {
-            *group.fatal.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.clone());
-            group.has_fatal.store(1, Ordering::Release);
+            group.fail(error.clone());
             outcome = Outcome::Fatal(error);
         } else {
             self.outcome_bytes.store(bytes, Ordering::Release);
@@ -858,8 +881,7 @@ impl State {
     #[cfg(test)]
     pub(crate) fn fail_for_test(&mut self, message: &str) {
         let group = Arc::new(Group::new());
-        *group.fatal.lock().unwrap() = Some(message.into());
-        group.has_fatal.store(1, Ordering::Release);
+        group.fail(message.into());
         self.group = Some(group);
         self.owner = 0;
     }
@@ -1033,8 +1055,7 @@ impl State {
                     if let Err(error) =
                         group.log("error", format!("Unjoined worker failed: {message}"))
                     {
-                        *group.fatal.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
-                        group.has_fatal.store(1, Ordering::Release);
+                        group.fail(error);
                     }
                 }
             }
@@ -1457,6 +1478,7 @@ impl Runtime {
         if let Some(wake) = &self.thread_wake {
             let _ = group.wake.set(wake.clone());
         }
+        group.watch(&self.control);
         self.native.threading = State {
             group: Some(Arc::new(group)),
             program: Some(Arc::new(Program {
@@ -1650,9 +1672,7 @@ fn launch(
                 .is_err()
                 {
                     let error = "native application worker panicked".to_string();
-                    *failed_group.fatal.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some(error.clone());
-                    failed_group.has_fatal.store(1, Ordering::Release);
+                    failed_group.fail(error.clone());
                     failed_worker.finish(Outcome::Fatal(error), &failed_group);
                 }
             }
@@ -1782,8 +1802,7 @@ fn run_worker(program: Arc<Program>, graph: Graph, worker: Arc<Worker>, group: A
             .map(Outcome::Thrown)
             .unwrap_or_else(|_| Outcome::Error(value.display())),
         Err(ExecutionError::Trap(error)) => {
-            *group.fatal.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.clone());
-            group.has_fatal.store(1, Ordering::Release);
+            group.fail(error.clone());
             Outcome::Fatal(error)
         }
     };
@@ -1842,6 +1861,7 @@ pub(super) fn invoke(op: Operation, args: &[Value], native: &mut NativeState) ->
                 outcome_bytes: AtomicUsize::new(0),
             });
             let handle = state.create(Kind::Worker, Resource::default(), Some(worker.clone()))?;
+            group.watch(&worker.control);
             let thread = launch(
                 state
                     .program
@@ -2493,6 +2513,34 @@ mod tests {
         native.threading.group = Some(group);
         native.threading.owner = id;
         native
+    }
+
+    #[test]
+    fn group_failures_reach_every_polled_control_word() {
+        let word = |control: &ExecutionControl| unsafe {
+            (*control.poll_word()).load(Ordering::Acquire)
+        };
+        let group = Group::new();
+        let (owner, worker, late) = (
+            ExecutionControl::default(),
+            ExecutionControl::default(),
+            ExecutionControl::default(),
+        );
+        group.watch(&owner);
+        group.watch(&worker);
+        group.watch(&ExecutionControl::default());
+        assert_eq!((word(&owner), word(&worker)), (0, 0));
+        group.fail("worker failed".into());
+        group.watch(&late);
+        for control in [&owner, &worker, &late] {
+            assert_ne!(word(control), 0);
+            // The word only selects the helper. The group holds the error.
+            assert_eq!(control.failure(), None);
+            control.clear_watchdog();
+            assert_eq!(word(control), 0);
+        }
+        // A dropped owner no longer keeps an entry.
+        assert_eq!(group.controls.lock().unwrap().len(), 3);
     }
 
     #[test]

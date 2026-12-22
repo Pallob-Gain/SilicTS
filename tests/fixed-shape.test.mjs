@@ -167,7 +167,16 @@ test('fixed-shape host runs checkpoints, traps, resets and rejects budgets', { t
 		assert.ifError(result.error);
 		return result;
 	}
-	for (const result of [run(app.runtime, [input]), run(output, [])]) {
+	// Production firmware polls the control word in place. Without a reason to
+	// stop, the helper never runs; the watchdog must still end the loop there.
+	const countdown = join(directory, process.platform === 'win32' ? 'countdown.exe' : 'countdown.native');
+	const countdownIr = join(directory, 'countdown.ll');
+	await buildAot({ ...parseAot([input, '--fixed-shape']), output: countdown, clang, emitIr: countdownIr, checkpointCountdown: true }, { quiet: true, build: false });
+	const polled = await readFile(countdownIr, 'utf8');
+	const calls = [...polled.matchAll(/^attend_(\S+):\n(?: {2};.*\n)? {2}%checkpoint_(\S+) = call i32 @uvm_aot_checkpoint\(ptr %ctx, i32 \d+, i32 \d+, i32 0\)/gm)];
+	assert.ok(calls.length > 0 && calls.every(([, block, call]) => block === call));
+	assert.equal(calls.length, [...polled.matchAll(/call i32 @uvm_aot_checkpoint\(/g)].length);
+	for (const result of [run(app.runtime, [input]), run(output, []), run(countdown, [])]) {
 		assert.equal(result.status, 0, result.stderr);
 		const [startup, failure, reset] = decodeOutput(result.stdout);
 		assert.deepEqual(startup.logs, ['ready']);

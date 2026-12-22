@@ -1244,7 +1244,8 @@ A fixed typed image without a console reader can use
 expected mode with `uvm_runtime::aot::INSTRUCTION_COUNT` at compile time.
 The verifier checks both the emitted IR and this assertion. Test and
 profiling images retain accounting. An inspection-only fixed-shape IR
-can use the option, but a desktop executable cannot.
+can use the option, but a desktop executable cannot. Host tests link such IR
+through `buildAot`'s `checkpointCountdown` and compare results, not counts.
 
 The producer keeps a single remaining allowance per invocation. It starts at
 256 and drops by each executed group cost. A branching kernel receives its

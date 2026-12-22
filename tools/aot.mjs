@@ -243,12 +243,17 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 			usedImports: (description.nativeImports ?? []).map(binding => binding.name),
 		});
 		const nativeArgs = native?.registryRust ? ['--native-registry', native.registryTsv, '--native-module', native.registryRust] : [];
-		run(emitter, [snapshot, '--emit-llvm', ir, '--emit-host', host, '--target-triple', triple,
+		const emitLlvm = ['--emit-llvm', ir, '--target-triple', triple,
 			...(typed ? ['--emit-layout', join(scratch, layoutHeader)] : []),
 			...(options.fixedShape ? ['--fixed-shape'] : []), ...loweringArgs,
 			...(ownershipAudit ? ['--ownership-proof', ownershipAudit.proof] : []),
 			...integerLoopArgs({ report: fastOnly ? loops : undefined, enabled: integerLoops ?? true, fixed: fastOnly, legacyLowering: options.legacyLowering }),
-			...nativeArgs]);
+			...nativeArgs];
+		run(emitter, [snapshot, '--emit-host', host, ...emitLlvm]);
+		// Tests only, not a command option: run production firmware's
+		// checkpoint countdown on the host, whose instruction count then lacks
+		// native charges.
+		if (options.checkpointCountdown) run(emitter, [snapshot, ...emitLlvm, '--no-instruction-count']);
 		const lowering = await readAotLowering(ir, binary, options);
 		const loopReport = fastOnly ? readLoopReport(await readFile(loops, 'utf8'), { llvm: await readLlvmHeader(ir), enabled: integerLoops }) : undefined;
 		await annotateLlvmFile(ir, sourceMap);

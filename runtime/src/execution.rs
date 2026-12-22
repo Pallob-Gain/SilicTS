@@ -95,6 +95,7 @@ impl Machine<'_> {
     #[inline(always)]
     fn publish_invocation(&mut self) {
         self.invocation.constants = self.constant_slots();
+        self.invocation.control = self.native.system.control.poll_word();
         self.registers.publish(&mut self.invocation);
     }
 
@@ -102,6 +103,7 @@ impl Machine<'_> {
     pub(super) fn assert_invocation(&self) {
         self.registers.assert_published(&self.invocation);
         assert_eq!(self.invocation.constants, self.constant_slots());
+        assert_eq!(self.invocation.control, self.native.system.control.poll_word());
     }
 
     /// Exchange ownership, including loans and suspension. This is the

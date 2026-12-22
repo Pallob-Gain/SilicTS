@@ -301,10 +301,29 @@ A decline preserves the original operation and its failure position.
 
 | Record | Fields and byte offsets |
 | --- | --- |
-| Invocation | function 0, PC 4, slots 8, base 8+P, reserved 12+P, register string charge 16+P, constants 16+2P |
+| Invocation | function 0, PC 4, slots 8, base 8+P, control word pointer 8+2P, register string charge 8+3P, constants 8+4P |
 | Bytes | header 0, length 8, data 12 |
 | Backing | header 0, length 8, borrow word 12, data pointer 16 |
 | View | header 0, element 8, flags 9, byte offset 12, element count 16, backing pointer 20 or 24, data pointer 24 or 32 |
+
+### Inline checkpoint poll
+
+The control word pointer addresses the owner's 32-bit execution control
+flags. It is set when the runtime publishes the Invocation and does not
+change until that invocation ends. The runtime keeps one rule: the word is
+nonzero whenever `uvm_aot_checkpoint` could fail. Cancellation and watchdog
+expiry set their own bits. A fatal worker failure sets an attention bit in
+the control word of every owner in the thread group, after it has published
+the error. Reset clears the attention bit.
+
+Countdown images (`--no-instruction-count`) load this word at each due
+checkpoint site. Zero skips the helper, because it has no charge to settle
+and could only succeed. Any other value calls the unchanged helper. The
+helper stores the site's position, reads the reasons itself with acquire
+order and traps. A set word with no reason left costs only the call. The
+load is monotonic, so it is never moved out of a loop. Counted images always
+call the helper. Every checkpoint branch, in both modes, carries a weight of
+1 to 64 so its call stays out of the loop's straight-line path.
 
 The runtime must republish slots whenever the arena changes. All current
 [helper contracts](../../aot/src/lib.rs) allow position reads and changes
