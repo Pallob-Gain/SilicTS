@@ -286,9 +286,8 @@ pub(crate) mod json_output;
 #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
 mod json_text {
     use super::json_scan::string_flags;
-    use super::Str;
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
-    use super::{Builder, JSON_INLINE};
+    use super::{Builder, Str, JSON_INLINE};
 
     const HI: u32 = 0x8080_8080;
 

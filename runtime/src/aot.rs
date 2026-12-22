@@ -378,6 +378,8 @@ impl FixedLayout {
     }
 
     const fn build(fields: &'static [FixedField], class_id: u16, _encoder: Option<&'static FixedEncoder>) -> Self {
+        #[cfg(all(target_os = "espidf", not(feature = "packed-records")))]
+        let _ = class_id;
         assert!(!fields.is_empty() && fields.len() <= crate::MAX_RECORD_FIELDS);
         let (mut bytes, mut roots) = (0, 0);
         let mut i = 0;

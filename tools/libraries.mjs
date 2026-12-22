@@ -218,7 +218,7 @@ function registries(libraries,directory) {
 	const bindings=libraries.flatMap(library=>library.exports.map(symbol=>({library,symbol})));
 	if(bindings.length>256)throw new Error('Native registry exceeds 256 bindings');
 	const tsv=bindings.map(({library,symbol})=>[symbol.id,symbol.version,library.id,symbol.parameters.map(p=>p.type).join(','),symbol.result.type,library.abiVersion??1].join('\t')).join('\n');
-	let rust='// SilicTS generated trusted native registry. Project license not yet selected.\nuse uvm_runtime::native::{Binding, Call, CallV2, Invoke, Type};\nunsafe extern "C" {\n';
+	let rust='// SilicTS generated trusted native registry. Project license not yet selected.\n#[allow(unused_imports)]\nuse uvm_runtime::native::{Binding, Call, CallV2, Invoke, Type};\nunsafe extern "C" {\n';
 	for(const library of libraries){const prefix=`uvm_library_${library.id.replaceAll('-','_')}`;for(const symbol of library.exports)rust+=` fn ${prefix}_${symbol.name}(call: *mut ${library.abiVersion===2?'CallV2':'Call'}) -> i32;\n`;if(library.className)rust+=` fn ${disposeSymbol(library)}(state: *mut std::ffi::c_void);\n`;}
 	rust+='}\npub static BINDINGS: &[Binding] = &[\n';
 	for(const {library,symbol} of bindings){const prefix=`uvm_library_${library.id.replaceAll('-','_')}`;rust+=` Binding { name: ${JSON.stringify(symbol.id)}, version: ${symbol.version}, library: ${JSON.stringify(library.id)}, parameters: &[${symbol.parameters.map(p=>`Type::${rustType(p.type)}`).join(',')}], result: Type::${rustType(symbol.result.type)}, invoke: Invoke::V${library.abiVersion??1}(${prefix}_${symbol.name}), dispose: ${library.className?`Some(${disposeSymbol(library)})`:'None'} },\n`;}
