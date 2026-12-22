@@ -58,33 +58,36 @@ export async function prepareFlashSegments(directory) {
 	directory = resolve(directory);
 	const manifest = JSON.parse((await regularFile(directory, join(directory, 'firmware.json'), 1024 * 1024)).toString('utf8'));
 	if (!['uvm-firmware-v1', 'silicts-reference-v1'].includes(manifest.format) || !Array.isArray(manifest.flashFiles)) throw new Error('Upload requires an ESP32-S3 firmware manifest');
-	const board = firmwareBoard(manifest.hardware ?? manifest.target);
+	// A C or C++ reference holds no package, so it has no frozen hardware or storage record.
+	const reference = manifest.format === 'silicts-reference-v1';
+	const board = firmwareBoard(reference ? manifest.target : manifest.hardware);
+	if (!reference && !Array.isArray(manifest.storage)) throw new Error('Firmware manifest has no storage record');
 	const flashBytes = board.firmware.flashSizeMiB * 1024 * 1024;
-	if (manifest.flashSizeMiB !== undefined && manifest.flashSizeMiB !== board.firmware.flashSizeMiB) throw new Error('Firmware flash size disagrees with its board profile');
-	const reference = firmwareFlashLayout(manifest.flashLayout);
+	if (manifest.flashSizeMiB !== board.firmware.flashSizeMiB) throw new Error('Firmware flash size disagrees with its board profile');
+	const layout = firmwareFlashLayout(manifest.flashLayout);
 	const layouts = new Map([
 		[0, { name: 'bootloader', limit: 0x8000 }],
 		[0x8000, { name: 'partition table', limit: 0x1000 }],
-		[reference.applicationOffset, { name: 'application', limit: reference.applicationBytes }],
-		[reference.assetsOffset, { name: 'assets', limit: reference.assetsBytes }],
+		[layout.applicationOffset, { name: 'application', limit: layout.applicationBytes }],
+		[layout.assetsOffset, { name: 'assets', limit: layout.assetsBytes }],
 	]);
 	if (manifest.flashFiles.length < 3 || manifest.flashFiles.length > 4) throw new Error('Invalid reference flash segment count');
 	const merged = await regularFile(directory, join(directory, 'firmware-merged.bin'), flashBytes);
 	const segments = [], seen = new Set();
 	for (const entry of manifest.flashFiles) {
 		if (typeof entry.offset !== 'string' || !/^0x[0-9a-f]+$/i.test(entry.offset) || typeof entry.file !== 'string') throw new Error('Invalid flash segment descriptor');
-		const offset = Number.parseInt(entry.offset.slice(2), 16), layout = layouts.get(offset);
-		if (!layout || seen.has(offset)) throw new Error('Invalid or duplicate reference flash offset');
+		const offset = Number.parseInt(entry.offset.slice(2), 16), region = layouts.get(offset);
+		if (!region || seen.has(offset)) throw new Error('Invalid or duplicate reference flash offset');
 		seen.add(offset);
 		const file = resolve(directory, entry.file);
-		const bytes = await regularFile(directory, file, layout.limit);
-		if (offset === 0x8000 && manifest.flashLayout !== undefined) validateFirmwarePartitionLayout(bytes, reference.name, manifest.storage ?? [], flashBytes);
-		if (offset + bytes.length > flashBytes || !merged.subarray(offset, offset + bytes.length).equals(bytes)) throw new Error(`Flash ${layout.name} differs from the verified merged image; regenerate this firmware build before uploading`);
-		segments.push({ offset, file, bytes: bytes.length, name: layout.name });
+		const bytes = await regularFile(directory, file, region.limit);
+		if (offset === 0x8000) validateFirmwarePartitionLayout(bytes, layout.name, reference ? [] : manifest.storage, flashBytes);
+		if (offset + bytes.length > flashBytes || !merged.subarray(offset, offset + bytes.length).equals(bytes)) throw new Error(`Flash ${region.name} differs from the verified merged image; regenerate this firmware build before uploading`);
+		segments.push({ offset, file, bytes: bytes.length, name: region.name });
 	}
 	for (const offset of [0, 0x8000, 0x10000]) if (!seen.has(offset)) throw new Error('Bootloader, partition table and application are required');
-	if (Boolean(manifest.externalAssetBytes) !== seen.has(reference.assetsOffset)) throw new Error('External asset manifest and flash segments disagree');
-	const assets = segments.find(segment => segment.offset === reference.assetsOffset);
+	if (Boolean(manifest.externalAssetBytes) !== seen.has(layout.assetsOffset)) throw new Error('External asset manifest and flash segments disagree');
+	const assets = segments.find(segment => segment.offset === layout.assetsOffset);
 	if (assets && assets.bytes !== manifest.externalAssetBytes) throw new Error('External asset flash length disagrees with manifest');
 	return segments.sort((a, b) => a.offset - b.offset);
 }
@@ -139,7 +142,7 @@ export async function uploadFirmware(options, frozen) {
 		const verification = await verify(directory, tools);
 		const args = buildFlashArgs(options, segments);
 		console.log(`Verified ${verification.mode} firmware: ${directory}`);
-		console.log(`Board: ${verification.target}; console: ${verification.console?.transport ?? 'legacy USB'} (configured during firmware build)`);
+		console.log(`Board: ${verification.target}; console: ${verification.console.transport} (configured during firmware build)`);
 		for (const segment of segments) console.log(`  ${segment.name}: 0x${segment.offset.toString(16)}, ${segment.bytes} bytes`);
 		if (options.dryRun) {
 			console.log('Dry run: no serial device opened and no flash written.');

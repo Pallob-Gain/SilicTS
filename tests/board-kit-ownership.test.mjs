@@ -118,7 +118,7 @@ async function frozenImage(device, spec, folder) {
 		format: 'uvm-firmware-v1', target: spec.target, mode: 'aot', nativeDispatch: 'fast-only',
 		console: { transport: 'usb' }, profiling: false, testMode: false, buildOptions: {
 			cpuFrequencyMHz: 240, performance: { profile: 'speed', instructionCacheKiB: 32 } },
-		packageSha256: receipt.packageSha256, ownershipAudit: receipt, flashLayout: 'reference-3m', flashFiles,
+		packageSha256: receipt.packageSha256, ownershipAudit: receipt, hardware: spec.target, flashSizeMiB: 16, storage: [], flashLayout: 'reference-3m', flashFiles,
 	}));
 	const image = await imageRecord(device, spec);
 	writeFileSync(join(device, 'image.json'), JSON.stringify(image));

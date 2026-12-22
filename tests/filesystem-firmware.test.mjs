@@ -69,7 +69,7 @@ test('uploads verify FAT partition declarations but never write filesystem data'
 		const records = [[0, 'boot.bin', Buffer.from([1, 2, 3, 4])], [0x8000, 'partitions.bin', partitions()], [0x10000, 'app.bin', Buffer.from([5, 6, 7, 8])]];
 		const merged = Buffer.alloc(0x10004, 255);
 		for (const [offset, name, bytes] of records) { bytes.copy(merged, offset); await writeFile(join(directory, name), bytes); }
-		const manifest = { format: 'uvm-firmware-v1', target: 'hosyond-esp32s3-2.8cap', flashLayout: 'reference-3m', storage: [flash], flashFiles: records.map(([offset, file]) => ({ offset: `0x${offset.toString(16)}`, file })) };
+		const manifest = { format: 'uvm-firmware-v1', target: 'hosyond-esp32s3-2.8cap', hardware: 'hosyond-esp32s3-2.8cap', flashSizeMiB: 16, flashLayout: 'reference-3m', storage: [flash], flashFiles: records.map(([offset, file]) => ({ offset: `0x${offset.toString(16)}`, file })) };
 		await writeFile(join(directory, 'firmware.json'), JSON.stringify(manifest)); await writeFile(join(directory, 'firmware-merged.bin'), merged);
 		assert.deepEqual((await prepareFlashSegments(directory)).map(s => s.offset), [0, 0x8000, 0x10000]);
 		manifest.flashFiles.push({ offset: '0x800000', file: 'storage.bin' }); await writeFile(join(directory, 'firmware.json'), JSON.stringify(manifest));

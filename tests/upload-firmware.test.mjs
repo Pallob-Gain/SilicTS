@@ -23,7 +23,7 @@ test('network upload layout permits larger applications only with matching parti
 			[0x10000,'app.bin',Buffer.alloc(0x300004,7)],[0x410000,'assets.bin',Buffer.from([9,8,7,6])]];
 		const merged=Buffer.alloc(0x410004,255);
 		for(const [offset,name,bytes] of records){bytes.copy(merged,offset);await writeFile(join(directory,name),bytes);}
-		const manifest={format:'uvm-firmware-v1',target:'uvm-esp32s3-reference',flashLayout:'network-4m',externalAssetBytes:4,
+		const manifest={format:'uvm-firmware-v1',target:'uvm-esp32s3-reference',hardware:'uvm-esp32s3-reference',flashSizeMiB:8,storage:[],flashLayout:'network-4m',externalAssetBytes:4,
 			flashFiles:records.map(([offset,file])=>({offset:`0x${offset.toString(16)}`,file}))};
 		await writeFile(join(directory,'firmware.json'),JSON.stringify(manifest));await writeFile(join(directory,'firmware-merged.bin'),merged);
 		assert.deepEqual((await prepareFlashSegments(directory)).map(segment=>segment.offset),[0,0x8000,0x10000,0x410000]);
@@ -74,7 +74,7 @@ test('upload verifies individual flash segments and preserves unlisted NVS regio
 			const [offset, name] = records[index], bytes = offset === 0x8000 ? partitionTable('reference-3m') : Buffer.from([index + 1, 2, 3, 4]);
 			bytes.copy(merged, offset); await writeFile(join(directory, name), bytes);
 		}
-		const manifest = { format: 'uvm-firmware-v1', target: 'uvm-esp32s3-reference', flashLayout: 'reference-3m', externalAssetBytes: 4,
+		const manifest = { format: 'uvm-firmware-v1', target: 'uvm-esp32s3-reference', hardware: 'uvm-esp32s3-reference', flashSizeMiB: 8, storage: [], flashLayout: 'reference-3m', externalAssetBytes: 4,
 			flashFiles: records.map(([offset, file]) => ({ offset: `0x${offset.toString(16)}`, file })) };
 		const manifestFile = join(directory, 'firmware.json');
 		await writeFile(manifestFile, JSON.stringify(manifest));
@@ -85,12 +85,20 @@ test('upload verifies individual flash segments and preserves unlisted NVS regio
 		assert.ok(args.includes('write_flash'));
 		assert.ok(!args.includes('erase_flash') && !args.includes('--erase-all') && !args.includes('0x9000'));
 		assert.ok(!args.includes(join(directory, 'firmware-merged.bin')));
-		manifest.target = 'hosyond-esp32s3-2.8cap'; manifest.flashSizeMiB = 16;
+		manifest.target = manifest.hardware = 'hosyond-esp32s3-2.8cap'; manifest.flashSizeMiB = 16;
 		await writeFile(manifestFile, JSON.stringify(manifest));
 		assert.deepEqual((await prepareFlashSegments(directory)).map(segment => segment.offset), [0, 0x8000, 0x10000, 0x310000]);
 		manifest.flashSizeMiB = 8; await writeFile(manifestFile, JSON.stringify(manifest));
 		await assert.rejects(prepareFlashSegments(directory), /flash size disagrees/);
-		manifest.flashSizeMiB = 16; await writeFile(manifestFile, JSON.stringify(manifest));
+		manifest.flashSizeMiB = 16;
+		for (const key of ['hardware', 'flashSizeMiB', 'storage', 'flashLayout']) {
+			await writeFile(manifestFile, JSON.stringify({ ...manifest, [key]: undefined }));
+			await assert.rejects(prepareFlashSegments(directory), Error, key);
+		}
+		// A reference image has no package, hence no hardware or storage record.
+		await writeFile(manifestFile, JSON.stringify({ ...manifest, format: 'silicts-reference-v1', hardware: undefined, storage: undefined }));
+		assert.equal((await prepareFlashSegments(directory)).length, 4);
+		await writeFile(manifestFile, JSON.stringify(manifest));
 		await writeFile(join(directory, 'assets.bin'), Buffer.from([0, 0, 0, 0]));
 		await assert.rejects(prepareFlashSegments(directory), /differs from the verified merged image/);
 		manifest.flashFiles[3] = { offset: '0x9000', file: 'assets.bin' };
@@ -129,7 +137,7 @@ test('media upload accepts selected 6 MiB image and never flashes a filesystem p
 			[0x10000,'app.bin',Buffer.alloc(0x469cb0,7)],[0x610000,'assets.bin',Buffer.alloc(1905768,9)]];
 		const merged=Buffer.alloc(0x610000+1905768,255);
 		for(const [offset,name,bytes] of records){bytes.copy(merged,offset);await writeFile(join(directory,name),bytes);}
-		const manifest={format:'uvm-firmware-v1',target:'ES3C28P',flashLayout:'media-6m',externalAssetBytes:1905768,
+		const manifest={format:'uvm-firmware-v1',target:'ES3C28P',hardware:'ES3C28P',flashSizeMiB:16,storage:[],flashLayout:'media-6m',externalAssetBytes:1905768,
 			flashFiles:records.map(([offset,file])=>({offset:`0x${offset.toString(16)}`,file}))};
 		await writeFile(join(directory,'firmware.json'),JSON.stringify(manifest));await writeFile(join(directory,'firmware-merged.bin'),merged);
 		const segments=await prepareFlashSegments(directory);

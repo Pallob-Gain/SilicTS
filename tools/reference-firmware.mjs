@@ -23,7 +23,7 @@ import { parseReferenceId, referenceId, referenceSuite, referenceSuites, referen
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const floors = join(root, 'examples', 'benchmark', 'floors');
 const startup = join(root, 'platforms', 'esp32s3', 'reference', 'reference_main.c');
-const layout = firmwareFlashLayout();
+const layout = firmwareFlashLayout('reference-3m');
 export const REFERENCE_FORMAT = 'silicts-reference-v1';
 // The component list of a headless image, so Kconfig resolves the same options.
 const components = ['esp_driver_gpio', 'esp_driver_i2c', 'esp_driver_spi', 'esp_driver_uart',
