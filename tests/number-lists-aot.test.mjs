@@ -111,7 +111,7 @@ test('dense lists preserve aliasing, iteration growth and last-element reads acr
 	await compareTyped(t, fixture, ['28 164', '8 0 3 21', '24', '28', '8 28 7', '21 4 11 9', '13 0', '-31617 0 98691 -1.5',
 		'writes 2055 8 0', 'offset view 0 515 515 7', 'float 1.25 1.25', 'wrap -1 -1 14'], ir => {
 		assert.match(ir, /call ptr @uvm_aot_lane_list_window\(/);
-		assert.match(ir, /%walk_in_\d+ = icmp ult i32 %walk_i_\d+, %walk_stop_\d+/);
+		assert.match(ir, /^strip_start_\d+:/m);
 		assert.match(ir, /load i32, ptr %list_addr_/);
 		assert.match(ir, /getelementptr i32, ptr %byte_ptr_/);
 		assert.equal((ir.match(/call ptr @uvm_aot_byte_window\(/g) ?? []).length, 3);

@@ -90,6 +90,12 @@ pub(super) fn lower(ir: &str) -> Result<String, String> {
                     "  {load} = load i32, ptr %left\n  {test} = icmp ult i32 {load}, {run}"
                 )
                 .unwrap();
+            } else if let Some((room, input)) = next.trim_start().split_once(" = sub i32 ")
+                .and_then(|(room, sub)| Some((room, sub.strip_suffix(&format!(", {load}"))?)))
+            {
+                // A strip's room below its check threshold.
+                let rest = LIMIT.checked_sub(input.parse().map_err(|_| UNKNOWN)?).ok_or(UNKNOWN)?;
+                writeln!(out, "  {load} = load i32, ptr %left\n  {room} = sub i32 {load}, {rest}").unwrap();
             } else {
                 // Only the accounting readers can discard the preceding load.
                 if !next.ends_with(&format!(", i32 {load})")) {
@@ -176,6 +182,21 @@ mod tests {
         assert!(out.contains("i32 45, i32 0)"));
         assert!(out.contains("i64 3, i32 0)"));
         assert!(!out.contains("pending") && !out.contains("uvm_aot_account"));
+    }
+
+    #[test]
+    fn a_strip_measures_its_room_from_the_countdown() {
+        let out = lower("define i32 @fn(ptr %ctx) {
+  %old = load i32, ptr %pending
+  %room = sub i32 247, %old
+}").unwrap();
+        assert!(out.contains("  %old = load i32, ptr %left\n  %room = sub i32 %old, 9\n"));
+        for (pending, room) in [(0, 247), (17, 230), (250, -3)] {
+            assert_eq!(LIMIT as i32 - pending - 9, room);
+        }
+        for bad in ["sub i32 %old, 247", "sub i32 257, %old", "sub i32 247, %new"] {
+            assert!(lower(&format!("define i32 @fn() {{\n  %old = load i32, ptr %pending\n  %room = {bad}\n}}")).is_err());
+        }
     }
 
     #[test]

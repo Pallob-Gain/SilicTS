@@ -164,12 +164,12 @@ fn scan(text: &str, mut rename: impl FnMut(&str, Role) -> Option<String>) -> Str
     out
 }
 
-fn map_names(text: &str, mut rename: impl FnMut(&str) -> Option<String>) -> String {
+pub(crate) fn map_names(text: &str, mut rename: impl FnMut(&str) -> Option<String>) -> String {
     scan(text, |name, _| rename(name))
 }
 
 /// Local names (labels and SSA values) defined in the text.
-fn definitions(text: &str) -> HashSet<String> {
+pub(crate) fn definitions(text: &str) -> HashSet<String> {
     let mut names = HashSet::new();
     let _ = scan(text, |name, role| {
         if role == Role::Definition {

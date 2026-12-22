@@ -1,0 +1,289 @@
+// SilicTS strip-mined native loops. Project license not selected.
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+import ts from 'typescript';
+import { buildAot, parseAot } from '../tools/aot.mjs';
+import { compareTyped } from './typed-executors.mjs';
+
+// A strip is the text from its gate to its final charge. Nothing in it may
+// need an exact position, call the runtime or poll.
+function strips(ir) {
+	const found = [];
+	for (const [, name, body] of ir.matchAll(/^define [^@]*@(\w+)\([^\n]*\{\n([^]*?)^\}/gm)) {
+		for (const [text, head] of body.matchAll(/^strip_start_(\d+):\n[^]*?^strip_done_\1:/gm)) {
+			assert.doesNotMatch(text, /%position|%exit|\bret\b|@uvm_aot_(?!scalar_kernel_)/, name + ' at ' + head);
+			found.push(name + ':' + head);
+		}
+	}
+	return found;
+}
+
+// Node is a third executor. Only counters wrap in the fixtures.
+function model(source) {
+	const logs = [];
+	const { outputText } = ts.transpileModule(source.replace('i += step)', 'i = i + step | 0)'),
+		{ compilerOptions: { target: ts.ScriptTarget.ESNext } });
+	runInNewContext(outputText, {
+		console: { log: (...values) => logs.push(values.join(' ')) }, u8: value => value & 255, f32: Math.fround,
+	});
+	return logs;
+}
+
+function run(t, source, count, trap, logs = model(source)) {
+	return compareTyped(t, source, logs, ir => {
+		const found = strips(ir);
+		assert.equal(found.length, count, found.join());
+	}, trap, async ({ input, output, clang, check }) => {
+		// Production firmware counts down and polls in place.
+		const emitIr = join(dirname(input), 'countdown.ll');
+		await buildAot({ ...parseAot([input, '--fixed-shape']), output, clang, emitIr, checkpointCountdown: true }, { quiet: true, build: false });
+		check(output, [], logs, trap);
+		const ir = await readFile(emitIr, 'utf8');
+		assert.equal(strips(ir).length, count);
+		if (count) assert.match(ir, /%strip_room_\d+ = sub i32 %strip_pending_\d+, \d+/);
+	});
+}
+
+const lengths = 'const lengths: i32[] = [0, 1, 2, 3, 12, 13, 14, 15, 16, 17, 27, 28, 40, 130];';
+
+test('counted list, byte and offset walks run in strips at every length', { timeout: 600000 }, t => run(t, `
+	function fill(list: i32[], n: i32) {
+		for (let i = 0; i < n; i++) list.push(i * 7 % 101);
+	}
+	function sum(list: i32[], n: i32) {
+		let total: i32 = 0;
+		for (let i = 0; i < n; i++) total += list[i];
+		return total;
+	}
+	function down(list: i32[], n: i32) {
+		let total: i32 = 0;
+		for (let i = n - 1; i >= 0; i--) total = (total * 3 + list[i]) % 1009;
+		return total;
+	}
+	function stride(list: i32[], from: i32, n: i32, step: i32) {
+		let total: i32 = 0;
+		for (let i = from; i < n; i += step) total += list[i];
+		return total;
+	}
+	function change(list: i32[], n: i32) {
+		for (let i = 0; i < n; i++) list[i] = i;
+	}
+	function twice(list: i32[]) {
+		return list.map(value => value * 2 + 1);
+	}
+	function find(list: i32[], n: i32, at: i32) {
+		for (let i = 0; i < n; i++) if (i === at) return list[i];
+		return -1;
+	}
+	${lengths}
+	for (const n of lengths) {
+		const list: i32[] = [];
+		fill(list, n);
+		const before = sum(list, n), mapped = twice(list);
+		console.log(n, before, down(list, n), stride(list, 0, n, 3), stride(list, 5, n, 70000), sum(mapped, n), find(list, n, 5));
+		change(list, n);
+		console.log(sum(list, n), find(list, n, 129), find(list, n, 130));
+	}
+	function bytes(data: Uint8Array, n: i32) {
+		let total: i32 = 0;
+		for (let i = 0; i < n; i++) total += data[i];
+		return total;
+	}
+	function words(data: Int16Array, n: i32) {
+		let total: i32 = 0;
+		for (let i = 0; i < n; i++) total += data[i];
+		return total;
+	}
+	function halves(data: Float32Array, n: i32) {
+		let total: f32 = 0;
+		for (let i = 0; i < n; i++) total += data[i] * 0.5;
+		return total;
+	}
+	function pcm(view: DataView, from: i32, count: i32, stride: i32, little: boolean) {
+		let total: i32 = 0;
+		for (let i = 0; i < count; i += stride) total += view.getInt16(from + i * 2, little);
+		return total;
+	}
+	function invert(data: Uint8Array, n: i32) {
+		for (let i = 0; i < n; i++) data[i] = u8(255 - data[i]);
+	}
+	function ramp(data: Int32Array, n: i32) {
+		for (let i = 0; i < n; i++) data[i] = i * 3;
+	}
+	const data = new Uint8Array(400);
+	for (let i = 0; i < 400; i++) data[i] = u8(i * 37 % 251);
+	const wide = new Int32Array(data.buffer, 0, 100);
+	const word = new Int16Array(data.buffer, 0, 200);
+	const float = new Float32Array(130);
+	for (let i = 0; i < 130; i++) float[i] = f32(i - 65);
+	const view = new DataView(data.buffer, 0, 400);
+	const odd = new DataView(data.buffer, 1, 399);
+	for (const n of lengths) {
+		console.log(n, bytes(data, n), words(word, n), halves(float, n));
+		console.log(pcm(view, 0, n, 1, true), pcm(view, 4, n, 2, true), pcm(view, 4, n, 3, false), pcm(odd, 3, n, 1, true));
+		invert(data, n);
+		console.log(bytes(data, 100), words(word, 200));
+	}
+	ramp(wide, 100);
+	console.log(bytes(data, 100), words(word, 200));
+`, 9));
+
+test('exits, wraps and leased fields leave a strip at the exact iteration and charge', { timeout: 600000 }, t => run(t, `
+	function clamp(value: i32): i32 {
+		if (value < 60) return 60;
+		if (value > 180) return 180;
+		return value;
+	}
+	function blanks(data: Uint8Array, from: i32, n: i32) {
+		let i = from;
+		while (i < n && data[i] === 32) i++;
+		return i;
+	}
+	function first(data: Uint8Array, n: i32, value: i32) {
+		let sum: i32 = 0, at: i32 = -1;
+		for (let i = 0; i < n; i++) {
+			if (data[i] === value) { at = i; break; }
+			sum += i;
+		}
+		return sum * 1000 + at;
+	}
+	function last(data: Uint8Array, n: i32, value: i32) {
+		for (let i = n - 1; i >= 0; i -= 2) if (data[i] === value) return i;
+		return -1;
+	}
+	function level(data: Uint8Array, n: i32) {
+		let low: i32 = 0, high: i32 = 0, sum: i32 = 0;
+		for (let i = 0; i < n; i++) {
+			const value: i32 = data[i];
+			if (value < 40) { low++; continue; }
+			if (value > 215) high += 2;
+			else sum += clamp(value);
+		}
+		return low * 1000000 + high * 10000 + sum % 10000;
+	}
+	function clamped(n: i32) {
+		let sum: i32 = 0;
+		for (let i = 0; i < n; i++) sum += clamp(i * 5) - clamp(sum);
+		return sum;
+	}
+	for (let n: i32 = 0; n <= 90; n += 9) console.log(clamped(n));
+	const data = new Uint8Array(300);
+	for (let i = 0; i < 300; i++) data[i] = 32;
+	for (let at: i32 = 0; at < 34; at++) {
+		data[at] = 7;
+		console.log(blanks(data, 0, 300), blanks(data, at + 1, 300), blanks(data, 0, at), first(data, 300, 7), last(data, 300, 7), last(data, at, 7));
+		data[at] = 32;
+	}
+	for (let i = 0; i < 300; i++) data[i] = u8(i * i * 13 % 256);
+	for (let n: i32 = 0; n <= 300; n += 11) console.log(level(data, n));
+	function below(from: i32, to: i32, step: i32) {
+		let count: i32 = 0, last: i32 = 0;
+		for (let i = from; i < to; i += step) { count++; last = i; if (count === 700) break; }
+		return count * 3 + last % 1000;
+	}
+	function through(from: i32, to: i32) {
+		let count: i32 = 0;
+		for (let i = from; i <= to; i++) count++;
+		return count;
+	}
+	function above(from: u32, to: u32) {
+		let count: i32 = 0;
+		for (let i = from; i > to; i -= 3) count++;
+		return count;
+	}
+	function unsigned(from: u32, to: u32) {
+		let count: i32 = 0;
+		for (let i = from; i < to; i++) count++;
+		return count;
+	}
+	function steps(limit: i32) {
+		let i: i32 = 0, rows: i32 = 0;
+		while (true) {
+			for (let j = i; j < limit; j++) rows += j & 3;
+			i += 5;
+			if (i > limit) return rows;
+		}
+	}
+	const max: i32 = 2147483647, min: i32 = -2147483648;
+	console.log(below(max - 40, max, 1), below(max - 400, max, 1), below(min, min + 300, 1), below(-20, 20, 1));
+	console.log(below(0, 100, 7), below(0, 100000000, 65536), below(0, 200000000, 65537), below(5, 5, 1), below(6, 5, 1));
+	console.log(below(0, 10, 0), below(0, 10, -1), below(min + 5, max, 2147483647), below(min, 0, 65536));
+	console.log(through(max - 300, max - 1), through(min, min), through(min, min + 1), through(3, 2), through(-300, 300));
+	console.log(above(4294967295, 4294967000), above(400, 3), above(3, 3), above(10, 4294967295));
+	console.log(unsigned(4294967000, 4294967295), unsigned(0, 400), unsigned(2147483600, 2147483700), unsigned(1, 0));
+	console.log(steps(0), steps(4), steps(37), steps(256));
+	class Meter {
+		total: i32 = 0;
+		gain: i32 = 3;
+		peak: f32 = 0;
+		add(n: i32) { for (let i = 0; i < n; i++) this.total += i; }
+		scale(n: i32) { let sum: i32 = 0; for (let i = 0; i < n; i++) sum += this.gain; return sum; }
+		rise(n: i32) { for (let i = 0; i < n; i++) if (f32(i) * 0.5 > this.peak) this.peak = f32(i) * 0.5; }
+	}
+	${lengths}
+	const meter = new Meter();
+	for (const n of lengths) {
+		meter.add(n);
+		meter.gain = n + 1;
+		meter.rise(n);
+		console.log(n, meter.total, meter.scale(n), meter.peak);
+	}
+	async function spin(n: i32): Promise<i32> {
+		let sum: i32 = 0;
+		for (let i = 0; i < n; i++) sum += i;
+		await Promise.resolve();
+		for (let i = 0; i < n; i++) sum += i * 3;
+		return sum;
+	}
+	async function main() {
+		for (let n: i32 = 0; n < 60; n += 13) console.log(await spin(n));
+	}
+	main();
+`, 12));
+
+test('a read beyond the list traps at the same instruction after full strips', { timeout: 600000 }, t => run(t, `
+	function sum(n: i32) {
+		const list: i32[] = [];
+		for (let i = 0; i < 100; i++) list.push(i);
+		let total: i32 = 0;
+		for (let i = 0; i < n; i++) total += list[i];
+		return total;
+	}
+	console.log(sum(100));
+	console.log(sum(101));
+`, 1, 'panic: index 100.0 outside sequence of length 100', ['4950']));
+
+test('calls, growth and shared stores keep the ordinary loop', { timeout: 600000 }, t => run(t, `
+	const log: i32[] = [];
+	function note(value: i32) { log.push(value); return value + 1; }
+	function called(list: i32[], n: i32) {
+		let total: i32 = 0;
+		for (let i = 0; i < n; i++) total += note(list[i]);
+		return total;
+	}
+	function grown(list: i32[], n: i32) {
+		let total: i32 = 0;
+		for (let i = 0; i < n; i++) { total += list[i]; if (list.length < 400) list.push(i); }
+		return total;
+	}
+	function shrunk(list: i32[], other: i32[], n: i32) {
+		let total: i32 = 0;
+		for (let i = 0; i < n; i++) { if (i === 30) other.pop(); if (i < list.length) total += list[i]; }
+		return total;
+	}
+	function caught(list: i32[], n: i32) {
+		let total: i32 = 0;
+		for (let i = 0; i < n; i++) {
+			try { if (list[i] === 33) throw new Error('x'); total += list[i]; } catch { total -= 5; }
+		}
+		return total;
+	}
+	const list: i32[] = [];
+	for (let i = 0; i < 60; i++) list.push(i);
+	console.log(called(list, 40), log.length, log[39]);
+	console.log(caught(list, 60), shrunk(list, list, 60), list.length);
+	console.log(grown(list, 300), list.length);
+`, 0));

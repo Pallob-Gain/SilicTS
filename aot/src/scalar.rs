@@ -23,6 +23,7 @@ mod polls;
 mod resume_slots;
 mod spills;
 mod stack_pair;
+mod strips;
 mod strings;
 mod string_switch;
 mod string_add;
@@ -4338,6 +4339,27 @@ pub(super) fn emit(
     for (&pc, window) in &reduction_windows {
         window.entry(out, pc);
     }
+    let strip_input = strips::Context {
+        program, function, analysis, kernels, sites: &sites, dirty: dirty_at,
+        windows: &byte_loops, staged: &staged, fields: &field_loops,
+    };
+    let mut strips = if single && !mixed_reads {
+        // An integer version clones its nest from the emitted text. Decide
+        // without the build's options, so that a control image differs only
+        // in the versions themselves.
+        strips::Strips::plan(&strip_input, || loops.as_deref().map_or_else(Vec::new, |request| {
+            let reps = analysis.loop_reps();
+            let input = crate::intloop::Input { program, function, reps: &reps, kernels: request.kernels, strict: false };
+            let options = crate::intloop::Options { enabled: true, ..request.options };
+            crate::intloop::analyze(&input, &options).into_iter().filter_map(|outcome| match outcome {
+                crate::intloop::Outcome::Versioned(version) => Some((version.header, version.end)),
+                _ => None,
+            }).collect()
+        }))
+    } else {
+        strips::Strips::default()
+    };
+    strips.entry(out);
     if !cursor_steps.is_empty() {
         out.push_str("  %cursor_data = alloca [3 x double], align 8\n");
     }
@@ -4612,6 +4634,7 @@ pub(super) fn emit(
         }
         layout.group(start, group_begin, out.len());
         writeln!(out, "pc_{start}:\n  ; silicts-internal").unwrap();
+        let prologue = out.len();
         dense_lookups.reset(out, start);
         public_windows.reset(out, start);
         byte_loops.reset_scans(out, start);
@@ -4620,10 +4643,13 @@ pub(super) fn emit(
                 writeln!(out, "  store i1 false, ptr %filled_{site}").unwrap();
             }
         }
+        let mut plain = out.len() == prologue;
         staged.invalidate(out, start, end);
         if let Some(threshold) = sites[group] {
             conditional_checkpoint(out, id, start, &start.to_string(), threshold, Some(&stack_pairs));
         }
+        strips.enter(out, start);
+        let prologue = out.len();
         constructors.releases(out, function, start);
         stack_pairs.emit(out, start, &analysis.kinds);
         if analysis.pure[start] {
@@ -4636,6 +4662,8 @@ pub(super) fn emit(
                 analysis.optional_reads.get(&start.checked_sub(offset)?).filter(|r| r.unbox() == offset)) {
                 optional_arm(out, start, *read);
             }
+            plain &= out.len() == prologue;
+            let operations = out.len();
             let count = match function.blocks[start].operation {
                 // The kernel itself adds the executed branch cost. The group
                 // bound used by the checkpoint planner stays conservative.
@@ -4769,6 +4797,7 @@ pub(super) fn emit(
                 );
                 layout.instruction(block.pc, text_start, out.len());
             }
+            if plain { strips.native(start, operations, out.len()); }
             writeln!(out, "  ; silicts-internal\n  %old_count_{start} = load i32, ptr %pending\n  %new_count_{start} = add i32 %old_count_{start}, {count}\n  store i32 %new_count_{start}, ptr %pending").unwrap();
             if matches!(
                 function.blocks[end - 1].operation,
@@ -4778,12 +4807,13 @@ pub(super) fn emit(
             }
             match function.blocks[end - 1].operation {
                 Operation::Jump { target } => writeln!(out, "  br label %pc_{target}").unwrap(),
-                Operation::Branch { .. } if byte_loops.fused_exit(out, function, analysis, group, &sites, &staged) => (),
                 Operation::Branch { register, when_false } => writeln!(out, "  %branch_{start} = load i1, ptr %r{register}\n  br i1 %branch_{start}, label %pc_{end}, label %pc_{when_false}").unwrap(),
                 _ => writeln!(out, "  br label %pc_{end}").unwrap(),
             }
             continue;
         }
+        plain &= out.len() == prologue;
+        if plain { strips.effect(start); }
         let pc = start;
         // In place of a tick: the exact diagnostic PC (read by traps, awaits,
         // yields and inline caches) and, once dirty scalars are written back,
@@ -5346,6 +5376,7 @@ class_ready_{pc}:
         }
     }
     layout.finish(out.len());
+    strips.emit(out, &strip_input);
     unwind.emit(out, fast_status);
     // Keep structural validity for unreachable bytecode fallthrough, just as in
     // the strict emitter. The package verifier rejects reachable fallthrough.

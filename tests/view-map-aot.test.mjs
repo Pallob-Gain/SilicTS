@@ -112,7 +112,7 @@ test('manual u32 transforms borrow immutable views and preserve aliasing and che
 	`, ['2,4,6,8 10','2,4,8,16 15','3,6'], ir => {
 		assert.match(ir, /load float, ptr %packed_addr_/);
 		assert.equal((ir.match(/call void @uvm_aot_packed_windows\(/g) ?? []).length, 3);
-		assert.equal((ir.match(/store float %write_in_/g) ?? []).length, 3);
+		assert.equal((ir.match(/store float %write_in_\d+,/g) ?? []).length, 3);
 		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 3);
 	}));
 
