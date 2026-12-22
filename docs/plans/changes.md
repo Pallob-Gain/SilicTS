@@ -309,7 +309,9 @@ checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
   times more than the pinned cases before this change.
 - NG5. A fixed body reads one character of a text without a runtime call. This
   covers an index, `charAt`, `charCodeAt` and `String.fromCharCode` for ASCII
-  texts, and `for (const c of text)` for every text. The loop keeps a byte offset
+  texts, and `for (const c of text)` for every text. The type of the text must
+  be proven. A text in a shared variable has no proven type yet, so such a loop
+  keeps the general call. The loop keeps a byte offset
   instead of an iterator (selectors 236 and 237, firmware feature
   `text-cursor`). Text predicates and lookups return proven kinds. A scalar with a
   permanent frame slot is stored there directly before a helper that needs the
