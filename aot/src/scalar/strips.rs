@@ -37,6 +37,9 @@ const MIN_ITERATIONS: usize = 4;
 /// Larger steps gain nothing and would complicate the exact division.
 const MAX_STEP: u32 = 1 << 16;
 const MAX_TERMS: usize = 4;
+/// Terms from here on name the slot of a length that a window holds. It
+/// cannot change while the window stays open, so not within a strip.
+const HELD: usize = 1 << 24;
 const LIKELY: &str = r#", !prof !{!"branch_weights", i32 64, i32 1}"#;
 
 pub(super) struct Context<'a> {
@@ -125,10 +128,7 @@ enum Step {
 
 impl Step {
     fn of(value: &Sum, latch: &[Fact]) -> Option<Self> {
-        let next = |register: usize| match &latch[register] {
-            Fact::Word(sum) => Some(sum),
-            _ => None,
-        };
+        let next = |register: usize| term(latch, register);
         let mut step = Sum::default();
         for &(register, by) in &value.terms {
             let change = next(register)?.plus(&Sum::register(register), u32::MAX)?;
@@ -230,6 +230,15 @@ fn meet(into: &mut [Fact], from: &[Fact]) {
         if *a != *b {
             *a = Fact::Other;
         }
+    }
+}
+
+/// The value that a term of a sum has where these facts hold.
+fn term(facts: &[Fact], register: usize) -> Option<Sum> {
+    if register >= HELD { return Some(Sum::register(register)); }
+    match &facts[register] {
+        Fact::Word(sum) => Some(sum.clone()),
+        _ => None,
     }
 }
 
@@ -367,6 +376,11 @@ impl Context<'_> {
             for pc in start..end {
                 self.transfer(facts, pc);
             }
+            if let (Work::Window, Some(slot)) = (work, self.windows.length(start)) {
+                for register in writes(self.operation(start)).into_iter().flatten() {
+                    facts[register] = Fact::Word(Sum::register(HELD + slot));
+                }
+            }
         }
     }
 
@@ -471,7 +485,7 @@ impl Strip {
     fn classify(&mut self, ctx: &Context, (start, end): (usize, usize)) -> Option<Work> {
         use Operation::Value as V;
         let releases = (start..end).any(|pc| ctx.function.releases_at(pc).next().is_some());
-        if releases {
+        if releases || ctx.windows.closes(start) {
             return None;
         }
         if ctx.analysis.pure[start] {
@@ -613,7 +627,7 @@ impl Strip {
         // iterations have run. One register tells, if it stays exact.
         let exact = |facts: &[Fact], register: usize| match &facts[register] {
             Fact::Word(sum) => sum.plus(&Sum::register(register), u32::MAX)
-                .filter(|moved| moved.terms.iter().all(|&(r, _)| facts[r] == Fact::Word(Sum::register(r)))),
+                .filter(|moved| moved.terms.iter().all(|&(r, _)| term(facts, r) == Some(Sum::register(r)))),
             _ => None,
         };
         let members: Vec<_> = members.into_iter().map(|(group, work, edges, before, after)| Member {
@@ -970,7 +984,8 @@ fn cost(ctx: &Context, group: usize) -> usize {
 fn value(out: &mut String, name: &str, sum: &Sum) -> String {
     let mut total: Option<String> = None;
     for (i, &(register, by)) in sum.terms.iter().enumerate() {
-        writeln!(out, "  %{name}_r{i} = load i32, ptr %r{register}\n  %{name}_m{i} = mul i32 %{name}_r{i}, {}", by as i32).unwrap();
+        let slot = if register < HELD { format!("r{register}") } else { format!("byte_len_{}", register - HELD) };
+        writeln!(out, "  %{name}_r{i} = load i32, ptr %{slot}\n  %{name}_m{i} = mul i32 %{name}_r{i}, {}", by as i32).unwrap();
         let mut term = format!("%{name}_m{i}");
         if let Some(rest) = total {
             writeln!(out, "  %{name}_t{i} = add i32 {rest}, {term}").unwrap();

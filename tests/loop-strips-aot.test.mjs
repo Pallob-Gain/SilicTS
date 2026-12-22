@@ -129,7 +129,7 @@ test('counted list, byte and offset walks run in strips at every length', { time
 	}
 	ramp(wide, 100);
 	console.log(bytes(data, 100), words(word, 200));
-`, 9));
+`, 10));
 
 test('exits, wraps and leased fields leave a strip at the exact iteration and charge', { timeout: 600000 }, t => run(t, `
 	function clamp(value: i32): i32 {
@@ -242,7 +242,7 @@ test('exits, wraps and leased fields leave a strip at the exact iteration and ch
 		for (let n: i32 = 0; n < 60; n += 13) console.log(await spin(n));
 	}
 	main();
-`, 12));
+`, 15));
 
 test('a read beyond the list traps at the same instruction after full strips', { timeout: 600000 }, t => run(t, `
 	function sum(n: i32) {

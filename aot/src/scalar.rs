@@ -4234,6 +4234,12 @@ pub(super) fn emit(
         seq::Loops::default()
     };
     byte_loops.entry(out);
+    let mut spilled;
+    let dirty_at = if byte_loops.spills().next().is_some() {
+        spilled = dirty_at.clone();
+        for (pc, register) in byte_loops.spills() { spilled[pc].push(register); }
+        &spilled
+    } else { dirty_at };
     let staged = if single {
         refs::Staged::plan_native(program, function, analysis, direct_strings)
     } else {
@@ -4637,7 +4643,7 @@ pub(super) fn emit(
         let prologue = out.len();
         dense_lookups.reset(out, start);
         public_windows.reset(out, start);
-        byte_loops.reset_scans(out, start);
+        byte_loops.reset(out, start);
         for (site, run) in &insertion_runs {
             if run.exit == start {
                 writeln!(out, "  store i1 false, ptr %filled_{site}").unwrap();
@@ -4827,12 +4833,9 @@ pub(super) fn emit(
         if let Some(window) = reduction_windows.get(&pc) {
             window.resume(out, pc);
         }
-        let access = byte_loops.read(pc);
         // A pinned access cannot fail. Its hit skips this group, and its miss
         // reaches the position store below before any flush or helper.
-        if let Some(access) = access {
-            access.emit(out);
-        }
+        byte_loops.emit(out, pc);
         // A cached collection read cannot fail. Its probe emits the PC
         // immediately before entering the checked path. If a frame write
         // might run first it must still have the original diagnostic PC.
@@ -4982,11 +4985,11 @@ pub(super) fn emit(
                 }
                 let pinned = byte_loops.reuse_operands(out, pc);
                 if opcode == 82 {
-                    if let Some(write) = byte_loops.read(pc).filter(|write| write.store()) {
+                    if byte_loops.list_store(pc) {
                         let status = format!("store_{pc}");
                         writeln!(out, "  %{status} = call i32 @uvm_aot_seq_set(ptr %ctx, i32 {a}, i32 {b}, i32 {c})").unwrap();
                         fast_status(out, &status, &status, &format!("byte_pin_{pc}"));
-                        write.pin(out);
+                        byte_loops.pin(out, pc);
                         continue;
                     }
                 }
@@ -5040,11 +5043,11 @@ pub(super) fn emit(
                     continue;
                 }
                 if opcode == 54 {
-                    if let Some(write) = byte_loops.read(pc).filter(|w| w.writes_view()) {
+                    if byte_loops.view_store(pc) {
                         let status = format!("view_write_{pc}");
                         writeln!(out, "  %{status} = call i32 @uvm_aot_buffer_op(ptr %ctx, i32 {a}, i32 {b}, i32 {c})").unwrap();
                         fast_status(out, &status, &status, &format!("byte_pin_{pc}"));
-                        write.pin(out);
+                        byte_loops.pin(out, pc);
                         continue;
                     }
                 }
@@ -5163,9 +5166,9 @@ class_ready_{pc}:
                     writeln!(out, "{ready}:").unwrap();
                     produced_bits(out, pc, a, kind);
                     writeln!(out, "  store i1 false, ptr %dirty_{a}").unwrap();
-                    if let Some(read) = access {
+                    if byte_loops.pins(pc) {
                         writeln!(out, "  br label %byte_pin_{pc}").unwrap();
-                        read.pin(out);
+                        byte_loops.pin(out, pc);
                     } else {
                         writeln!(out, "  br label %{next}").unwrap();
                     }
@@ -5269,10 +5272,10 @@ class_ready_{pc}:
                     } else {
                         fast_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &reload);
                     }
-                    if let Some(read) = byte_loops.read(pc) {
+                    if byte_loops.pins(pc) {
                         scalar_reload_after_effect(out, id, pc, a, analysis, &format!("byte_pin_{pc}"),
                             "buffer", delivered, None, next_site);
-                        read.pin(out);
+                        byte_loops.pin(out, pc);
                     } else {
                         scalar_reload_after_effect(out, id, pc, a, analysis, &next, "buffer", delivered, join(), next_site);
                     }
@@ -6557,12 +6560,12 @@ mod tests {
         let plan = |p: &Program| seq::Loops::analyze(p, &p.functions[0], &a);
         let loops = plan(&p);
         let mut code = String::new();
-        loops.reset_scans(&mut code, 2);
+        loops.reset(&mut code, 2);
         assert!(code.is_empty());
         loops.read(6).unwrap().emit(&mut code);
         assert!(code.contains("icmp ult i32 %byte_index_6, %byte_limit_6"));
         assert!(code.contains("load i8, ptr %packed_addr_6, align 1"));
-        loops.reset_scans(&mut code, 11);
+        loops.reset(&mut code, 11);
         assert!(code.contains("store i32 0, ptr %byte_len_6"));
         assert!(code.contains("store i1 false, ptr %byte_seen_6"));
         for (pc, changed) in [

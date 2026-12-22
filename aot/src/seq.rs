@@ -9,6 +9,9 @@ use crate::values::{reads, writes};
 use std::fmt::Write;
 use uvm_runtime::aot::{TRANSFORM_BYTE, TRANSFORM_MACHINE, TRANSFORM_NUMERIC};
 
+#[path = "seq/shared.rs"]
+mod shared;
+
 fn target(operation: Operation) -> Option<usize> {
     match operation {
         Operation::Jump { target }
@@ -712,6 +715,7 @@ pub(super) struct Loops {
     indexed: Vec<Read>,
     fixed: Vec<Fixed>,
     scan_exits: Vec<(usize, usize)>,
+    shared: shared::Windows,
 }
 
 struct Fixed {
@@ -1623,7 +1627,14 @@ impl Loops {
         if function.bindings.machine_numbers {
             result.short_circuit_scans(program, function, analysis);
         }
+        let shared = shared::Windows::plan(program, function, analysis, |pc| result.pinned(pc));
+        result.shared = shared;
         result
+    }
+
+    /// An access or length that this module already handles for one loop.
+    fn pinned(&self, pc: usize) -> bool {
+        self.indexed.iter().any(|r| r.pc == pc || r.length == Some(pc)) || self.fixed.iter().any(|r| r.pc == pc)
     }
 
     // Surrounding operations may replace the view between scans. Only
@@ -1654,7 +1665,9 @@ impl Loops {
         }
     }
 
-    pub(super) fn reset_scans(&self, out: &mut String, start: usize) {
+    /// Close windows before the group at `start` runs.
+    pub(super) fn reset(&self, out: &mut String, start: usize) {
+        self.shared.reset(out, start);
         for &(exit, pc) in &self.scan_exits {
             if exit == start {
                 writeln!(out, "  store i32 0, ptr %byte_len_{pc}\n  store i1 false, ptr %byte_seen_{pc}").unwrap();
@@ -1668,6 +1681,7 @@ impl Loops {
             // read by the loops stay ordinary locals.
             out.push_str("  %window_len = alloca i32\n");
         }
+        self.shared.entry(out);
         for Fixed { pc, numeric, .. } in &self.fixed {
             if let Some(load) = numeric {
                 load.entry(out, *pc);
@@ -1695,6 +1709,9 @@ impl Loops {
                 _ => Bound::Index { slot, index: read.index },
             });
         }
+        if let Some(bound) = self.shared.bound(pc) {
+            return Some(bound);
+        }
         self.fixed.iter().find(|r| r.pc == pc)?.numeric.as_ref()
             .map(|n| Bound::Index { slot: format!("raw_length_{pc}"), index: n.base + 2 })
     }
@@ -1718,8 +1735,24 @@ impl Loops {
     /// The base slot of a pinned access whose elements may be misaligned,
     /// the alignment they want and whether the index counts elements.
     pub(super) fn unaligned(&self, pc: usize) -> Option<(String, u32, bool)> {
-        let (width, scaled) = self.read(pc)?.unaligned()?;
+        let Some(read) = self.read(pc) else { return self.shared.unaligned(pc) };
+        let (width, scaled) = read.unaligned()?;
         Some((format!("byte_base_{pc}"), width, scaled))
+    }
+
+    /// The slot whose value, unless zero, is the length that `pc` reads.
+    pub(super) fn length(&self, pc: usize) -> Option<usize> {
+        self.shared.length(pc)
+    }
+
+    /// A window closes at this group, so no strip may contain it.
+    pub(super) fn closes(&self, start: usize) -> bool {
+        self.shared.closes(start)
+    }
+
+    /// Registers that the checked operation at each PC must write back too.
+    pub(super) fn spills(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.shared.spills().iter().copied()
     }
 
     /// The hit of the pinned access at `pc` without its charge, given proofs
@@ -1733,10 +1766,10 @@ impl Loops {
             // The strip's gate or an earlier test of this iteration proves
             // every bound except an index of this access alone.
             if !proven && !read.bounded && read.gate() == pc { read.test(&mut text); }
-            read.hit(&mut text);
-            if align > 1 {
-                text = text.replace(", align 1, !noalias !2", &format!(", align {align}, !noalias !2"));
-            }
+            read.hit(&mut text, pc);
+            format!("byte_checked_{pc}")
+        } else if self.shared.contains(pc) {
+            self.shared.hit(&mut text, pc, !proven && self.length(pc).is_none());
             format!("byte_checked_{pc}")
         } else {
             let numeric = self.fixed.iter().find(|r| r.pc == pc)?.numeric.as_ref()?;
@@ -1748,6 +1781,9 @@ impl Loops {
             numeric.hit(&mut text, pc);
             format!("fixed_read_{pc}")
         };
+        if align > 1 {
+            text = text.replace(", align 1, !noalias !2", &format!(", align {align}, !noalias !2"));
+        }
         out.push_str(&text);
         text.contains(&format!("label %{miss}")).then_some(miss)
     }
@@ -1776,7 +1812,30 @@ impl Loops {
 
     // Direct payload reads and cached lengths can both bypass BUFFER_OP.
     pub(super) fn can_bypass_reads(&self) -> bool {
-        !self.indexed.is_empty() || !self.fixed.is_empty()
+        !self.indexed.is_empty() || !self.fixed.is_empty() || !self.shared.is_empty()
+    }
+    /// The access at `pc` through its window, before the checked operation.
+    pub(super) fn emit(&self, out: &mut String, pc: usize) {
+        match self.read(pc) {
+            Some(read) => read.emit(out),
+            None => { self.shared.emit(out, pc); }
+        }
+    }
+    /// A success of the checked operation at `pc` continues in `pin`.
+    pub(super) fn pins(&self, pc: usize) -> bool {
+        self.read(pc).is_some() || self.shared.contains(pc)
+    }
+    pub(super) fn pin(&self, out: &mut String, pc: usize) {
+        match self.read(pc) {
+            Some(read) => read.pin(out),
+            None => { self.shared.pin(out, pc); }
+        }
+    }
+    pub(super) fn list_store(&self, pc: usize) -> bool {
+        self.read(pc).or_else(|| self.shared.read(pc)).is_some_and(Read::store)
+    }
+    pub(super) fn view_store(&self, pc: usize) -> bool {
+        self.read(pc).is_some_and(Read::writes_view) || self.shared.view_store(pc)
     }
     pub(super) fn read(&self, pc: usize) -> Option<Read> {
         self.indexed.iter().copied().find(|r| r.pc == pc)
@@ -3248,7 +3307,7 @@ byte_load_{pc}:").unwrap();
         self.load_index(out);
         self.test(out);
         writeln!(out, "  ; silicts-pc {pc}").unwrap();
-        self.hit(out);
+        self.hit(out, pc);
         writeln!(out, "  %byte_charge_{pc} = load i32, ptr %pending
   %byte_count_{pc} = add i32 %byte_charge_{pc}, 1
   store i32 %byte_count_{pc}, ptr %pending
@@ -3303,10 +3362,11 @@ byte_checked_{pc}:", pc + 1).unwrap();
         (width > 1).then_some((width.min(4), scaled))
     }
 
-    /// The access itself, at `%byte_index_{pc}` inside the window.
-    fn hit(self, out: &mut String) {
+    /// The access itself, at `%byte_index_{pc}` inside the window whose
+    /// base has this name.
+    fn hit(self, out: &mut String, base: usize) {
         let Self { pc, index, destination, .. } = self;
-        writeln!(out, "  %byte_ptr_{pc} = load ptr, ptr %byte_base_{pc}").unwrap();
+        writeln!(out, "  %byte_ptr_{pc} = load ptr, ptr %byte_base_{base}").unwrap();
         // Cell<f64> is naturally aligned. Some 32-bit ABIs require only
         // four-byte alignment, even though the slot width is eight bytes.
         match self.access() {

@@ -331,6 +331,48 @@ to retained storage. Any future exception needs a separate proof for each
 property. Discard cached quota answers at every checkpoint. Keep Rust buffer
 borrows out of generated code, and keep view geometry immutable.
 
+### Value windows
+
+The [sequence pass](aot-abi-v9.md) gives up to four accesses of recognised
+loops a private window. `aot/src/seq/shared.rs` serves the other element
+accesses of a synchronous body without handlers. A window belongs to one
+register that holds a view, buffer or list. The first successful checked
+access opens it. All later accesses to that value use it, in the same loop, in
+later loops and after calls. Copies that only stage a receiver count as their
+source register. One function has at most 24 such sites and 8 windows.
+
+| Window | Serves | Helper |
+| --- | --- | --- |
+| view of kind k | exact element reads (`BUFFER_OP` 58-67) | `uvm_aot_machine_view_window` |
+| bytes | offset reads (`BUFFER_OP` 68-77) of every width | `uvm_aot_byte_window` |
+| view store of kind k | element writes without conversion | `uvm_aot_numeric_window` |
+| byte store | `BUFFER_OP` 27 with a literal kind and byte order, and a value of exactly that kind | `uvm_aot_byte_store_window` |
+| list of kind k | list reads and in-place writes | `uvm_aot_lane_list_window`, `uvm_aot_number_window` |
+| length | `.length` and `.byteLength` | none, the first checked result is kept |
+
+A window is closed, and its length set to zero, before any operation that can
+invalidate it:
+
+- For every window: an assignment, an ownership-taking move or a release of the
+  owning register.
+- For lists and their lengths also: every operation that is not known to keep
+  all lists in place, which includes each call, push, pop and property access
+  that can run code. The checked path of an indexed list write closes them too,
+  because it can append through an alias.
+
+The storage of a byte view never moves or changes size while a view of it is
+alive. Calls and writes through aliases therefore keep view windows open, and
+each access reads the current bytes. A runtime change that resizes, detaches or
+moves the storage of a live view must close these windows as well.
+
+Every access makes one unsigned test against the window length. The limit of an
+offset access is lower by the bytes that follow its first one. A hit needs no
+position and charges one instruction. A miss runs the unchanged checked
+operation at its own PC, which reports traps and opens a closed window once. A
+declined window stays closed until the next operation that would close it. A hit
+leaves its operands in native locals only. If another checked operation reads
+one of them from the frame, that operation writes it back itself.
+
 ### Loop strips
 
 `aot/src/scalar/strips.rs` lets the fast body run several iterations of one
