@@ -53,6 +53,13 @@ view across a slot overwrite. The generated equality, length and switch paths
 preserve the original position, charge and collection points. Switches compare
 bytes even after matching a hash. UTF-16 length counts an astral character twice.
 
+The verifier proves a Boolean result of comparisons, NOT, truthiness and type
+tests for every operand. A comparison with a proven `null` or `undefined` and a
+type test read the live slot tag. For machine values they also read the kind in
+the next byte. With any other unproven operand the helper runs once at its
+original position, then the Boolean is loaded from its slot. The destination
+stays native in both cases, so later joins, copies and branches need no helper.
+
 ### Writes and concatenation
 
 For a constant store or a plain copy the compiler proves the destination

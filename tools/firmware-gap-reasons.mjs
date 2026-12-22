@@ -116,7 +116,8 @@ export function gapReason(name, args, facts = '') {
 		if (!value.length || value.some(register => fact(register) === undefined)) return;
 		if (value.every(register => /[3r]/.test(fact(register)))) return 'ownership';
 		if (layout || reason === 'ownership') return;
-		if (target === undefined) return 'frame';
+		// null and undefined have no native form. The frame holds their only copy.
+		if (target === undefined || value.every(register => /[45]/.test(fact(register)))) return 'frame';
 		return fact(target) === '.' ? missing('unproven-kind', [target]) : undefined;
 	}
 	const open = kinds.filter(register => fact(register) === '.');

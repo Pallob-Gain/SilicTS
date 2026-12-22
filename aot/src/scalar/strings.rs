@@ -33,6 +33,11 @@ pub(super) enum Guard { None, Left, Right, Both }
 pub(super) enum Read {
     Equal { left: usize, right: usize, guard: Guard },
     Length { input: usize, poll: bool, machine: bool },
+    /// Test the live tag of a slot. Bit n of the mask accepts representation
+    /// n, and bit 0 every value without a scalar representation.
+    Kind { input: usize, mask: usize },
+    /// The helper decides. Its verified Boolean is read back from the slot.
+    Checked { name: &'static str, b: usize, c: usize },
 }
 
 // Inputs are checked for definite assignment and recomputed concrete
@@ -50,10 +55,29 @@ pub(super) fn read(function: &Function, op: Operation) -> Option<Read> {
                 // Values read from arrays, fields and closures arrive
                 // without a proof. Two tag loads select the same comparison.
                 (None, None) if machine && tag(a) == Some(2) => Guard::Both,
+                // null and undefined each equal only themselves.
+                (None, Some(id @ (4 | 5))) if machine && tag(a) == Some(2) =>
+                    return Some(Read::Kind { input: b, mask: 1 << id }),
+                (Some(id @ (4 | 5)), None) if machine && tag(a) == Some(2) =>
+                    return Some(Read::Kind { input: c, mask: 1 << id }),
+                (None, Some(_)) | (Some(_), None) if machine && tag(a) == Some(2) =>
+                    return Some(Read::Checked { name: "eq", b, c }),
                 _ => return None,
             };
             Some(Read::Equal { left: b, right: c, guard })
         }
+        // An ordered comparison or NOT traps on any other input.
+        Operation::Value { opcode: opcode @ (10 | 11), a, b, c } if machine && tag(a) == Some(2)
+            && (tag(b).is_none() || tag(c).is_none()) =>
+            Some(Read::Checked { name: if opcode == 10 { "lt" } else { "le" }, b, c }),
+        Operation::Value { opcode: 12, a, b, c } if machine && tag(a) == Some(2) && tag(b).is_none() =>
+            Some(Read::Checked { name: "not", b, c }),
+        // TRUTHY of an exact numeric or Boolean input has a native form.
+        Operation::Value { opcode: 55, a, b: 32, c } if machine && c >> 16 == 1
+            && tag(a) == Some(2) && matches!(tag(c & 0xffff), None | Some(3..=5)) =>
+            Some(Read::Checked { name: "value_op", b: 32, c }),
+        Operation::Value { opcode: 68, a, b, c } if machine && tag(a) == Some(2) && tag(b).is_none() =>
+            Some(Read::Kind { input: b, mask: c }),
         Operation::Value { opcode: 55, b: 64, c, .. }
             if c >> 16 == 1 && tag(c & 0xffff) == Some(3) =>
             Some(Read::Length { input: c & 0xffff, poll: true, machine }),
@@ -63,7 +87,23 @@ pub(super) fn read(function: &Function, op: Operation) -> Option<Read> {
     }
 }
 
+/// A successful helper left a verified Boolean in the destination slot.
+fn reload_bool(out: &mut String, dst: usize, prefix: &str, xtensa: bool, next: &str) {
+    let dest = slot(out, prefix, dst, xtensa);
+    writeln!(out, "  %{prefix}_ptr = getelementptr i8, ptr {dest}, i32 1
+  %{prefix}_raw = load i8, ptr %{prefix}_ptr, align 1
+  %{prefix}_bool = trunc i8 %{prefix}_raw to i1
+  store i1 %{prefix}_bool, ptr %r{dst}
+  store i1 false, ptr %dirty_{dst}
+  br label %{next}").unwrap();
+}
+
 impl Read {
+    /// The native result still has to reach the frame before a managed reader.
+    pub(super) fn defers(self) -> bool {
+        !matches!(self, Self::Checked { .. })
+    }
+
     // The caller has already stored the fault PC, flushed any dirty inputs,
     // and charged this instruction. Nothing can suspend between the slot
     // reads and the prelude, which only borrows these immutable references.
@@ -102,13 +142,7 @@ eq_other_{pc}:
                         // A successful EQ has materialized a Bool, independent
                         // of either operand's actual type. Never replay it.
                         writeln!(out, "{done}:").unwrap();
-                        let dest = slot(out, &done, dst, xtensa);
-                        writeln!(out, "  %eq_bool_ptr_{pc} = getelementptr i8, ptr {dest}, i32 1
-  %eq_raw_{pc} = load i8, ptr %eq_bool_ptr_{pc}, align 1
-  %eq_done_{pc} = trunc i8 %eq_raw_{pc} to i1
-  store i1 %eq_done_{pc}, ptr %r{dst}
-  store i1 false, ptr %dirty_{dst}
-  br label %{next}").unwrap();
+                        reload_bool(out, dst, &done, xtensa, next);
                     } else {
                         fast_status(out, &status, &status, next);
                     }
@@ -129,6 +163,50 @@ eq_other_{pc}:
                     fast_status(out, &status, &status, next);
                     return;
                 }
+            }
+            Self::Kind { input, mask } => {
+                let input = slot(out, &format!("kind_{pc}"), input, xtensa);
+                writeln!(out, "  %kind_tag_{pc} = load i8, ptr {input}, align 1").unwrap();
+                if mask.is_power_of_two() && (1..=5).contains(&mask.trailing_zeros()) {
+                    writeln!(out, "  %kind_test_{pc} = icmp eq i8 %kind_tag_{pc}, {}", mask.trailing_zeros()).unwrap();
+                } else {
+                    // v10 keeps one tag for all machine values and their kind
+                    // in the next byte. Representation 5 + kind names them.
+                    writeln!(out, "  %kind_wide_{pc} = zext i8 %kind_tag_{pc} to i32
+  %kind_plain_{pc} = icmp ult i8 %kind_tag_{pc}, 6
+  %kind_named_{pc} = select i1 %kind_plain_{pc}, i32 %kind_wide_{pc}, i32 0
+  %kind_machine_{pc} = icmp eq i8 %kind_tag_{pc}, 6
+  %kind_width_ptr_{pc} = getelementptr i8, ptr {input}, i32 1
+  %kind_width_{pc} = load i8, ptr %kind_width_ptr_{pc}, align 1
+  %kind_code_{pc} = zext i8 %kind_width_{pc} to i32
+  %kind_exact_{pc} = add i32 %kind_code_{pc}, 5
+  %kind_id_{pc} = select i1 %kind_machine_{pc}, i32 %kind_exact_{pc}, i32 %kind_named_{pc}
+  %kind_bit_{pc} = and i32 %kind_id_{pc}, 31
+  %kind_mask_{pc} = lshr i32 {mask}, %kind_bit_{pc}
+  %kind_test_{pc} = trunc i32 %kind_mask_{pc} to i1").unwrap();
+                }
+                if kind != Kind::Bool {
+                    debug_assert!(!kind.native());
+                    let status = format!("kind_result_{pc}");
+                    writeln!(out, "  %kind_value_{pc} = zext i1 %kind_test_{pc} to i32
+  %{status} = call i32 @uvm_aot_set_bool(ptr %ctx, i32 {dst}, i32 %kind_value_{pc})").unwrap();
+                    fast_status(out, &status, &status, next);
+                    return;
+                }
+                writeln!(out, "  store i1 %kind_test_{pc}, ptr %r{dst}").unwrap();
+            }
+            Self::Checked { name, b, c } => {
+                let status = format!("checked_{pc}");
+                writeln!(out, "  %{status} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {dst}, i32 {b}, i32 {c})").unwrap();
+                if kind != Kind::Bool {
+                    fast_status(out, &status, &status, next);
+                    return;
+                }
+                let done = format!("checked_reload_{pc}");
+                fast_status(out, &status, &status, &done);
+                writeln!(out, "{done}:").unwrap();
+                reload_bool(out, dst, &done, xtensa, next);
+                return;
             }
             Self::Length { input, poll, machine } => {
                 if poll && gc_hint == 0 {
@@ -193,6 +271,12 @@ mod tests {
         let mut p = guard_program(ops, tags.len(), arity);
         p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
         p.functions[0].verified_tags = tags.to_vec();
+        p
+    }
+
+    fn machine(ops: Vec<Operation>, tags: &[Option<u8>], arity: usize) -> Program {
+        let mut p = fixture(ops, tags, arity);
+        p.functions[0].bindings.machine_numbers = true;
         p
     }
 
@@ -282,7 +366,7 @@ mod tests {
             assert_eq!(ir.matches("call i32 @uvm_str_eq(").count(), 1);
             assert_eq!(ir.matches("store i32 0, ptr %position_pc").count(), 1);
             assert!(!ir.contains("guard_fallback"));
-            assert!(ir.contains("store i1 %eq_done_0, ptr %r2"));
+            assert!(ir.contains("store i1 %eq_reload_0_bool, ptr %r2"));
         }
     }
 
@@ -309,19 +393,94 @@ mod tests {
                 assert_eq!(ir.matches("label %eq_other_0").count(), 2);
                 assert_eq!(ir.matches("call i32 @uvm_aot_eq(").count(), 1);
                 assert_eq!(ir.matches("call i32 @uvm_str_eq(").count(), 1);
-                assert!(ir.contains("store i1 %eq_done_0, ptr %r2"));
+                assert!(ir.contains("store i1 %eq_reload_0_bool, ptr %r2"));
                 assert!(!ir.contains("@uvm_aot_condition("));
             }
         }
         for (tags, machine) in [
             ([None, None, None], true),         // shared destination
             ([None, None, Some(2)], false),     // older numeric model
-            ([None, Some(4), Some(2)], true),   // comparison with null
+            ([None, Some(8), Some(2)], true),   // comparison with a machine value
             ([Some(0), None, Some(2)], true),   // no such representation
         ] {
             let ir = linked(&build(&tags, machine), 4, 0, true);
             assert!(!ir.contains("@uvm_str_eq("), "{tags:?}");
             assert!(ir.contains("call i32 @uvm_aot_eq("), "{tags:?}");
+        }
+    }
+
+    #[test]
+    fn unproven_operands_keep_the_boolean_native_through_a_join() {
+        use Operation::*;
+        // r2 = r0 === null || r0 === r1, with an unproven r0.
+        let build = |known: Option<u8>, destination: Option<u8>| machine(vec![
+            Value { opcode: 9, a: 2, b: 0, c: 1 },
+            Value { opcode: 3, a: 3, b: 2, c: 0 },
+            Branch { register: 2, when_false: 4 },
+            Jump { target: 6 },
+            Value { opcode: 55, a: 4, b: 32, c: 1 << 16 },
+            Value { opcode: 3, a: 3, b: 4, c: 0 },
+            Branch { register: 3, when_false: 8 },
+            Return { register: 0 },
+            Return { register: 1 },
+        ], &[None, known, destination, Some(2), Some(2)], 2);
+        for fast_only in [false, true] {
+            for (tag, helper) in [(4, false), (5, false), (8, true)] {
+                let ir = linked(&build(Some(tag), Some(2)), 4, 0, fast_only);
+                let fast = ir.split("define").find(|body| body.contains("checked_reload_4:")).unwrap();
+                assert_eq!(fast.contains(&format!("%kind_test_0 = icmp eq i8 %kind_tag_0, {tag}")), !helper);
+                assert_eq!(fast.contains("%checked_0 = call i32 @uvm_aot_eq("), helper);
+                assert!(fast.contains("%checked_4 = call i32 @uvm_aot_value_op(ptr %ctx, i32 4, i32 32, i32 65536)"));
+                for helper in ["condition(", "move("] {
+                    assert!(!fast.contains(&format!("call i32 @uvm_aot_{helper}")), "{helper}");
+                }
+            }
+            // Without a verified Boolean the runtime owns the assignment.
+            let ir = linked(&build(Some(4), None), 4, 0, fast_only);
+            assert!(!ir.contains("%kind_test_0"));
+            assert!(ir.contains("call i32 @uvm_aot_eq("));
+        }
+    }
+
+    #[test]
+    fn type_tests_name_machine_kinds_and_other_values() {
+        use Operation::*;
+        let test = |mask| linked(&machine(vec![
+            Value { opcode: 68, a: 1, b: 0, c: mask },
+            Branch { register: 1, when_false: 3 },
+            Return { register: 0 },
+            Return { register: 0 },
+        ], &[None, Some(2)], 1), 4, 0, true);
+        let text = test(1 << 3);
+        assert!(text.contains("%kind_test_0 = icmp eq i8 %kind_tag_0, 3"));
+        for mask in [48, 1 << 11, 1, 0x7fc2] {
+            let ir = test(mask);
+            assert!(ir.contains("%kind_exact_0 = add i32 %kind_code_0, 5"));
+            assert!(ir.contains(&format!("%kind_mask_0 = lshr i32 {mask}, %kind_bit_0")));
+            assert!(!ir.contains("call i32 @uvm_aot_tag_test("));
+            assert!(!ir.contains("call i32 @uvm_aot_condition("));
+        }
+    }
+
+    #[test]
+    fn negation_and_order_of_unproven_operands_return_to_native_booleans() {
+        use Operation::*;
+        let ir = linked(&machine(vec![
+            Value { opcode: 12, a: 2, b: 0, c: 0 },
+            Value { opcode: 10, a: 3, b: 0, c: 1 },
+            Branch { register: 2, when_false: 4 },
+            Value { opcode: 11, a: 3, b: 1, c: 0 },
+            Value { opcode: 3, a: 4, b: 3, c: 0 },
+            Branch { register: 4, when_false: 7 },
+            Return { register: 0 },
+            Return { register: 1 },
+        ], &[None, None, Some(2), Some(2), Some(2)], 2), 4, 0, true);
+        for (pc, call) in [(0, "not(ptr %ctx, i32 2, i32 0"), (1, "lt(ptr %ctx, i32 3, i32 0, i32 1"), (3, "le(ptr %ctx, i32 3, i32 1, i32 0")] {
+            assert!(ir.contains(&format!("%checked_{pc} = call i32 @uvm_aot_{call}")), "{call}");
+            assert!(ir.contains(&format!("store i1 %checked_reload_{pc}_bool, ptr %r")));
+        }
+        for helper in ["condition(", "move("] {
+            assert!(!ir.contains(&format!("call i32 @uvm_aot_{helper}")), "{helper}");
         }
     }
 

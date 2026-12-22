@@ -1471,12 +1471,13 @@ fn infer_values(
                         0 => constant_kind(program.constants.get(b)),
                         1 if evidence.native_strings && proof == Proof::Function =>
                             states::result(function, a, b).unwrap_or(Kind::Dynamic),
-                        9 | 55 | 84 if evidence.native_strings
+                        9..=12 | 55 | 68 | 84 if evidence.native_strings
                             && strings::read(function, block.operation).is_some() => {
                             // Only an always-scalar destination can defer the
                             // store. A mixed owner still requires managed assignment.
                             let kind = match opcode {
-                                9 => Kind::Bool,
+                                9..=12 | 68 => Kind::Bool,
+                                55 if b == 32 => Kind::Bool,
                                 _ if function.bindings.machine_numbers => Kind::Primitive(6),
                                 _ => Kind::Number,
                             };
@@ -3059,7 +3060,7 @@ impl Analysis {
                 deferred[block.pc] |= kinds[a] == clock_kind(function, opcode)
                     && function.clock_binding(block.operation).is_some();
                 deferred[block.pc] |= native_strings && kinds[a].native() && !pure[block.pc]
-                    && strings::read(function, block.operation).is_some();
+                    && strings::read(function, block.operation).is_some_and(strings::Read::defers);
             }
         }
         let mut dirty_at = dirty_flow(function, &pure, &deferred, &ready_awaits);

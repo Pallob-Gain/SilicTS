@@ -148,6 +148,14 @@ the host. Keep the host responsive while a session runs.
   with checked element reads, and combined checks at a function entry.
   The first comparison of the generated code before and after the merges
   missed a fourth loss, which the board then showed (next section).
+- NG10 Booleans. A comparison, `!`, truthiness or type test with an unproven
+  operand made its result managed, and with it every `&&`, `||`, copy and
+  branch behind it. The verifier already proves the Boolean, so the generated
+  code now reads it back once. Comparisons with `null` or `undefined` and type
+  tests read the slot tag without a call. In the main benchmark managed
+  comparisons fall from 26 to 2 and condition calls from 27 to 0. The link
+  audit found this gap. `tests/native-booleans-aot.test.mjs` compares the
+  interpreter, three native builds and Node.
 
 ### First ES3C28P session of the merged tree (2026-12-22)
 
