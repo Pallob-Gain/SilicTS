@@ -63,6 +63,40 @@ the host. Keep the host responsive while a session runs.
   Server fixture would need an SDK change. Not yet run on the board.
 - The `--legacy-lowering` option and its emitter path are removed.
   Emitter output for the pinned suites is byte-identical.
+- NG1 and NG7 loops. A view, buffer or list keeps one native window for
+  the life of its value, also across calls and later loops. A counted
+  loop without runtime calls runs in strips that charge several
+  iterations at once. Checked integer conversions are done in place and
+  checkpoints poll the control word inline. An element takes 5 to 8
+  instructions instead of 14 to 21. A call at the kernel depth limit now
+  reports its own PC. See [ABI v10](../spec/aot-abi-v10.md#loop-strips).
+- NG9 JSON. Compiled text is encoded in one allocation. Parsing scans a
+  string once, remembers four shapes and stores the result directly in
+  its variable. The default build keeps one released record. Desktop
+  estimates are 23 us instead of 34 us to encode 32 bytes and 37 us
+  instead of 55 us to decode them. Writing is still 1.6 to 4.5 times the
+  C reference, so that goal is open.
+- NG4 and NG8 async. A joined async child continues in its caller's turn
+  and the first ready await is shorter. The hot path is one linked group,
+  in flash by default and in IRAM with `--async-hot-path iram` (2,364
+  bytes). Simulated cost of the first ready await is about 4,300 cycles
+  instead of 5,900.
+- NG2, NG5 and NG6 properties and calls. Properties without a possible
+  accessor are read and written directly. Checked parameters load into
+  typed locals and managed operands are no longer copied first. Private
+  functions with captures are called directly. A replaced captured string
+  is accounted by its size difference. SSR joins static markup with short
+  values.
+- NG2 and NG6 records. One checked view serves all direct loads and
+  stores of a sealed scalar record. Records keep one owner count, take
+  open page slots without the full admission and fill whole pages from
+  loops with any scalar field value. A load that a later store without a
+  view reads is now written to the frame first. Earlier code could store
+  an old value there.
+- Merging these branches found one defect. Two register sharing classes
+  had the same number, so unread store results could share slots with
+  call arguments. Each class has its own number now.
+- None of the five entries above has a board result yet.
 
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
