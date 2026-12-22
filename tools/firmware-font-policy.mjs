@@ -2,7 +2,6 @@
 
 export function validateFirmwareFontValidation(manifest, description) {
 	const hasFonts = (description.fonts?.length ?? 0) > 0;
-	if (manifest.fontValidation === undefined && !hasFonts) return undefined;
 	if (!['aot', 'vm'].includes(manifest.mode)) throw new Error('Invalid firmware mode for font validation');
 	const expected = manifest.mode === 'aot' ? 'build-time' : 'load-time';
 	if (manifest.fontValidation !== expected)
@@ -45,7 +44,6 @@ export function validateFirmwareFontSelection(description) {
 }
 
 export function validateFirmwareFontCacheBytes(value, features) {
-	if (value === undefined) return undefined;
 	if (!Number.isInteger(value) || value < 0 || value > 65536)
 		throw new Error('Firmware font cache bytes per instance must be an integer from 0 to 65536');
 	if (typeof features?.gui !== 'boolean')

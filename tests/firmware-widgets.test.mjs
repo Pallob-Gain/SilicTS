@@ -112,11 +112,9 @@ test('LVGL grid layout and L8, AL88 and I1 blending stay only for linked librari
 	assert.throws(() => validateFirmwareWidgets(plan, basic), /disagrees/);
 	assert.throws(() => firmwareWidgetHeader({ ...plan, lvglNeededBy: { grid: [] } }), /Invalid firmware/);
 	assert.throws(() => firmwareWidgetHeader({ ...plan, lvglNeededBy: undefined }), /Invalid firmware/);
-	// Version 1 plans kept LVGL's defaults.
-	assert.match(firmwareWidgetHeader({ version: 1, widgets: ['View'], components: ['arc', 'bar', 'button', 'image', 'label', 'slider'] }), /#define UVM_LVGL_USE_GRID 1\n#define UVM_LVGL_DRAW_SW_AL88 1\n#define UVM_LVGL_DRAW_SW_I1 1\n#define UVM_LVGL_DRAW_SW_L8 1/);
 });
 
-test('Progress variants, Sliders and Gauges select arc, bar and slider; version 1 plans keep all three', () => {
+test('Progress variants, Sliders and Gauges select arc, bar and slider', () => {
 	const progress = variant => ({ kind: 'Progress', config: null, variant });
 	const components = widgets => firmwareWidgets(description([widget('View'), ...widgets])).components.filter(name => ['arc', 'bar', 'slider'].includes(name));
 	assert.deepEqual(components([progress('bar')]), ['bar']);
@@ -129,12 +127,10 @@ test('Progress variants, Sliders and Gauges select arc, bar and slider; version 
 	assert.equal(firmwareWidgets(description([widget('View'), progress('ring'), widget('Slider')])).nativeControls, false);
 	for (const kind of ['ScrollView', 'Gauge', 'Canvas', 'Video', 'Tab'])
 		assert.equal(firmwareWidgets(description([widget('View'), widget(kind, {})])).nativeControls, true, kind);
-	// Manifests of earlier builds re-derive with version 1 rules.
-	const legacy = { version: 1, widgets: ['Progress', 'View'], components: ['arc', 'bar', 'button', 'image', 'label', 'slider'] };
-	const old = description([widget('View'), progress(undefined)]);
-	assert.deepEqual(validateFirmwareWidgets(legacy, old), legacy);
-	for (const component of ['ARC', 'BAR', 'SLIDER']) assert.match(firmwareWidgetHeader(legacy), new RegExp(`#define UVM_LVGL_USE_${component} 1`));
-	assert.throws(() => firmwareWidgetHeader({ ...legacy, nativeControls: false }), /Invalid firmware/);
+	// Plans of earlier builds are rejected.
+	const old = { version: 1, widgets: ['Progress', 'View'], components: ['arc', 'bar', 'button', 'image', 'label', 'slider'] };
+	assert.throws(() => validateFirmwareWidgets(old, description([widget('View'), progress('bar')])), /disagrees/);
+	assert.throws(() => firmwareWidgetHeader(old), /Invalid firmware/);
 	assert.throws(() => firmwareWidgetHeader({ ...firmwareWidgets(basic), nativeControls: undefined }), /Invalid firmware/);
 });
 

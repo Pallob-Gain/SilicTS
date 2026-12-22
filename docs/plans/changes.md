@@ -43,6 +43,13 @@ the host. Keep the host responsive while a session runs.
   0 in extended. A body that stores a function address is now an error.
 - NG5. The native join helper declines two numeric operands. The
   emitter never produced that form.
+- Old formats. The build tools accept only the current firmware
+  manifest. The verifier requires every record the builder writes and
+  runs each check unconditionally, so a missing record is an error
+  instead of a skipped check. Removed: version 1 and 2 network and
+  widget plans, partial feature records, touch inferred from the board,
+  the `legacy-fonts` feature and the unused numeric comparison tool.
+  Tests that accepted old manifests now expect a rejection.
 
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 

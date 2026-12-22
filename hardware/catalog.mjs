@@ -144,16 +144,6 @@ export function validateHardwareConfig({ target = 'desktop', chip: chipId, revis
 		display = { driver, width, height, connection, ...orientation };
 		if (usesOnboardDisplay(board, display, buses)) {
 			if (board.defaultDisplay.backlightPin != null) pin(board.defaultDisplay.backlightPin, 'Onboard display backlight', 'output');
-			// Metadata from packages before UVM16 omitted touch entirely. Preserve
-			// their implicit onboard controller; explicit null means display-only.
-			const legacyTouch = touch === undefined ? board.defaultTouch : null;
-			if (legacyTouch?.port !== undefined) {
-				if (ports.has(`i2c${legacyTouch.port}`)) throw new Error('Onboard touch requires its dedicated I2C controller');
-				pin(legacyTouch.sda, 'Onboard touch SDA', ['input', 'output', 'i2c']);
-				pin(legacyTouch.scl, 'Onboard touch SCL', ['output', 'i2c']);
-				pin(legacyTouch.reset, 'Onboard touch reset', 'output');
-				pin(legacyTouch.interrupt, 'Onboard touch interrupt', 'input');
-			}
 		}
 	}
 	if (touch) {

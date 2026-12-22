@@ -2,7 +2,7 @@
 
 SilicTS applications have no default total instruction limit. A finite loop can run to completion in the interpreter or LLVM AOT without choosing a larger budget. Memory, stack depth, package validation, and bounded queues remain enforced. An explicit `--budget N` still limits the instructions executed by each command for testing or debugging; exhaustion is a fatal runtime error, not a catchable application exception.
 
-The `@silicts/system` SDK provides optional yielding and application watchdog control. Importing the module has no runtime effect. Reachable system operations use trusted native bindings in UVM9; unused imports do not upgrade an older package.
+The `@silicts/system` SDK provides optional yielding and application watchdog control. Importing the module has no runtime effect. Reachable system operations use trusted native bindings; an unused import adds nothing to the package.
 
 ```ts
 import { scheduler, watchdog } from '@silicts/system';

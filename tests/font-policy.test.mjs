@@ -17,18 +17,18 @@ test('packaged fonts require validation policy matching execution mode and fixed
 	assert.throws(() => validateFirmwareFontValidation({ mode: 'vm', fonts, fontValidation: 'build-time' }, { fonts }), /execution mode/);
 });
 
-test('legacy manifests without packaged fonts remain compatible', () => {
-	assert.equal(validateFirmwareFontValidation({ mode: 'aot' }, {}), undefined);
-	assert.equal(validateFirmwareFontValidation({ mode: 'vm' }, { fonts: [] }), undefined);
+test('manifests without packaged fonts still declare their validation policy', () => {
+	assert.throws(() => validateFirmwareFontValidation({ mode: 'aot' }, {}), /execution mode/);
+	assert.throws(() => validateFirmwareFontValidation({ mode: 'vm' }, { fonts: [] }), /execution mode/);
 	assert.equal(validateFirmwareFontValidation({ ...fixed, fonts: [] }, { fonts: [] }), 'build-time');
+	assert.equal(validateFirmwareFontValidation({ mode: 'vm', fonts: [], fontValidation: 'load-time' }, { fonts: [] }), 'load-time');
 });
 
 test('font cache metadata is bounded and cannot reserve cache in headless firmware', () => {
-	assert.equal(validateFirmwareFontCacheBytes(undefined, undefined), undefined);
 	for (const bytes of [0, 8192, 65536])
 		assert.equal(validateFirmwareFontCacheBytes(bytes, { gui: true }), bytes);
 	assert.equal(validateFirmwareFontCacheBytes(0, { gui: false }), 0);
-	for (const bytes of [-1, 65537, 1.5, null, '8192', NaN, Infinity])
+	for (const bytes of [undefined, -1, 65537, 1.5, null, '8192', NaN, Infinity])
 		assert.throws(() => validateFirmwareFontCacheBytes(bytes, { gui: true }), /integer/);
 	assert.throws(() => validateFirmwareFontCacheBytes(8192, { gui: false }), /Headless/);
 	assert.throws(() => validateFirmwareFontCacheBytes(8192, undefined), /verified GUI/);

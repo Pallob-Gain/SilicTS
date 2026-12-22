@@ -129,7 +129,7 @@ test('audio native dependencies are selected independently from GUI and network'
 	assert.ok(!noAudio.sources.some(file=>file.includes('audio')));
 	assert.ok(!noAudio.requires.includes('esp_driver_i2s'));
 	const {audio:discardAudio,audioDriver:discardDriver,...oldFeatures}=plain;
-	assert.deepEqual(validateFirmwareFeatures(oldFeatures,{application:validateHardwareConfig({target}),nativeImports:[]}),plain);
+	assert.throws(()=>validateFirmwareFeatures(oldFeatures,{application:validateHardwareConfig({target}),nativeImports:[]}),/disagree/);
 	const driver=resolveDriver('audio','es8311');
 	assert.deepEqual(firmwareCxxPolicy({driverPackages:[{driver,native:driver.platforms.esp32s3}]}),{version:1,exceptions:false,rtti:false});
 	const header=firmwareAudioHeader(application.audio,{driver,native:driver.platforms.esp32s3});

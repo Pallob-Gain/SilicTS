@@ -1,26 +1,15 @@
 // uVM firmware upload validation tests. Project license not selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { partitionTable } from './partition-table-fixtures.mjs';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { resolve, join, dirname } from 'node:path';
 import { parseUpload, prepareFlashSegments, buildFlashArgs, validateConnectedBoard } from '../tools/upload-firmware.mjs';
 import { firmwareFlashLayout, validateFirmwarePartitionLayout, selectFirmwareFlashLayout, validateFirmwareFlashSelection } from '../tools/firmware-layout.mjs';
 
-function partitionTable(layoutName) {
-	const layout=firmwareFlashLayout(layoutName),bytes=Buffer.alloc(128);
-	const entries=[['nvs',1,2,0x9000,0x6000],['phy_init',1,1,0xf000,0x1000],
-		['factory',0,0,layout.applicationOffset,layout.applicationBytes],['uvm_assets',1,0x40,layout.assetsOffset,layout.assetsBytes]];
-	for(let index=0;index<entries.length;index++){
-		const [name,type,subtype,offset,size]=entries[index],at=index*32;
-		bytes.writeUInt16LE(0x50aa,at);bytes[at+2]=type;bytes[at+3]=subtype;
-		bytes.writeUInt32LE(offset,at+4);bytes.writeUInt32LE(size,at+8);bytes.write(name,at+12,'ascii');
-	}
-	return bytes;
-}
-
 test('reference layouts reject unknown identities and mismatched or overlapping partition tables',()=>{
 	for(const name of ['reference-3m','network-4m','media-6m'])assert.doesNotThrow(()=>validateFirmwarePartitionLayout(partitionTable(name),name));
-	for(const name of ['unknown','__proto__',null,{}])assert.throws(()=>firmwareFlashLayout(name),/Unknown/);
+	for(const name of [undefined,'unknown','__proto__',null,{}])assert.throws(()=>firmwareFlashLayout(name),/Unknown/);
 	assert.throws(()=>validateFirmwarePartitionLayout(partitionTable('reference-3m'),'network-4m'),/disagrees/);
 	const overlapping=partitionTable('network-4m');overlapping.writeUInt32LE(0x310000,100);
 	assert.throws(()=>validateFirmwarePartitionLayout(overlapping,'network-4m'),/disagrees/);
@@ -82,10 +71,10 @@ test('upload verifies individual flash segments and preserves unlisted NVS regio
 		const records = [[0, 'boot.bin'], [0x8000, 'partitions.bin'], [0x10000, 'app.bin'], [0x310000, 'assets.bin']];
 		const merged = Buffer.alloc(0x310004, 0xff);
 		for (let index = 0; index < records.length; index++) {
-			const [offset, name] = records[index], bytes = Buffer.from([index + 1, 2, 3, 4]);
+			const [offset, name] = records[index], bytes = offset === 0x8000 ? partitionTable('reference-3m') : Buffer.from([index + 1, 2, 3, 4]);
 			bytes.copy(merged, offset); await writeFile(join(directory, name), bytes);
 		}
-		const manifest = { format: 'uvm-firmware-v1', target: 'uvm-esp32s3-reference', externalAssetBytes: 4,
+		const manifest = { format: 'uvm-firmware-v1', target: 'uvm-esp32s3-reference', flashLayout: 'reference-3m', externalAssetBytes: 4,
 			flashFiles: records.map(([offset, file]) => ({ offset: `0x${offset.toString(16)}`, file })) };
 		const manifestFile = join(directory, 'firmware.json');
 		await writeFile(manifestFile, JSON.stringify(manifest));

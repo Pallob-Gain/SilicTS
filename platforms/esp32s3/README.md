@@ -57,8 +57,7 @@ Then call `render(App, { display })`. UVM17 carries the resolved orientation and
 panel calibration. Width/height are the final logical viewport; both physical
 panel addressing and touch positions follow 0/90/180/270-degree rotation.
 The Hosyond profile supplies native portrait mounting correction, RGB order and
-color inversion separately from application rotation. Older packages retain their
-original orientation behavior, so rebuild to use the new settings. Verify RGB
+color inversion separately from application rotation. Verify RGB
 swatches and button alignment on hardware using the
 [Hosyond example](../../examples/hosyond-display/README.md). See
 [display and touch setup](../../docs/display-touch-guide.md) for custom wiring and

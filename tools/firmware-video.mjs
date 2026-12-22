@@ -11,7 +11,6 @@ export function validateVideoDecoderSelection(selection) {
 }
 export function validateVideoDecoderManifest(manifest, description) {
 	const expected = firmwareVideoDecoder(description);
-	if (manifest === undefined && !expected.jpeg) return undefined;
 	validateVideoDecoderSelection(manifest);
 	if (manifest.jpeg !== expected.jpeg) throw new Error('Video decoder disagrees with the verified package');
 	if (expected.jpeg) {

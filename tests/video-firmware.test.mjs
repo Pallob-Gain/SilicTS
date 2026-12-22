@@ -26,7 +26,7 @@ test('JPEG build manifest and final symbols preserve selected decoder-only linka
 	const selected = firmwareVideoDecoder(active);
 	const manifest = { ...selected, vendorVersion: VIDEO_CODEC_VERSION, vendorSha256: VIDEO_CODEC_SHA256 };
 	assert.deepEqual(validateVideoDecoderManifest(manifest, active), selected);
-	assert.equal(validateVideoDecoderManifest(undefined, {}), undefined);
+	assert.throws(() => validateVideoDecoderManifest(undefined, {}), /Invalid native video decoder selection/);
 	assert.throws(() => validateVideoDecoderManifest(undefined, active), /Invalid native video decoder selection/);
 	assert.throws(() => validateVideoDecoderManifest({ ...manifest, vendorVersion: 'changed' }, active), /pinned version/);
 	assert.throws(() => validateVideoDecoderManifest(manifest, {}), /verified package/);

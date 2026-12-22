@@ -50,7 +50,7 @@ Optimized code can combine, inline or eliminate source operations. An address
 therefore identifies the available source location, not an exact execution
 history. Typed helper kernels carry per-operation locations. Internal
 instructions without a mapped location stay unmapped; generated SSR source is
-identified as generated. Older packages without a map still build and run.
+identified as generated.
 Sidecars are build artifacts, not signed attestations; do not edit them manually.
 
 ## Compact typed panic messages

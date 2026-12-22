@@ -77,8 +77,7 @@ while retaining its other flags. Board calibration applies only to its selected
 touch driver with omitted connection; explicit touch wiring starts from false
 defaults and must supply any needed corrections. Unknown keys and nonboolean
 flags fail validation. Virtual/inactive touch accepts no orientation settings.
-All-false calibration is omitted from normalized hardware records to preserve
-older package encoding. See [touch calibration](../docs/display-touch-guide.md#independent-touch-calibration)
+All-false calibration writes zero flags and leaves touch points unchanged. See [touch calibration](../docs/display-touch-guide.md#independent-touch-calibration)
 for the public options and coordinate convention.
 
 Select a profile at build time:
@@ -143,7 +142,7 @@ Board geometry and orientation defaults apply only when the selected driver and 
 
 Board `defaultDisplay.orientation` supplies panel calibration (`mirrorX`, `mirrorY`, `colorOrder`, `invertColor`). Mounting mirrors apply in native portrait coordinates before application rotation. Hosyond currently uses native `mirrorX: true`, RGB order, and inversion enabled; the physical test example checks these settings against the actual panel revision.
 
-Applications can override either mirror with `createDisplay({ mirrorX: false, mirrorY: true })`. Optional `mirrorXY` supplies the same Boolean value for both axes; an individually supplied `mirrorX` or `mirrorY` takes precedence over it. Each omitted axis then inherits the matching onboard display's mirror default, or false for custom wiring. Explicit false clears a true default. `mirrorXY` does not swap axes or change logical dimensions. All three options are static Boolean settings and remain independent of `defaultTouch.orientation`. Color order and inversion stay in the board description. UVM17 records the two resolved mirrors using its existing fields; older packages retain their original behavior. See [display mirror overrides](../docs/display-touch-guide.md#display-mirror-overrides).
+Applications can override either mirror with `createDisplay({ mirrorX: false, mirrorY: true })`. Optional `mirrorXY` supplies the same Boolean value for both axes; an individually supplied `mirrorX` or `mirrorY` takes precedence over it. Each omitted axis then inherits the matching onboard display's mirror default, or false for custom wiring. Explicit false clears a true default. `mirrorXY` does not swap axes or change logical dimensions. All three options are static Boolean settings and remain independent of `defaultTouch.orientation`. Color order and inversion stay in the board description. UVM17 records the two resolved mirrors using its existing fields. See [display mirror overrides](../docs/display-touch-guide.md#display-mirror-overrides).
 
 `@silicts/core` supplies display-independent `state`; global `console.log(...values)` records scalar values without an import. A display-free application can initialize GPIO and run scalar logic without importing any UI API. Runtime snapshots show simulated GPIO values and bounded logs; see [logging](../docs/application-guide.md#logging) for the supported console subset. `gpio PIN 0|1` on the runtime protocol injects an input level. Reset releases and recreates application resources; dispose clears them.
 
@@ -186,9 +185,8 @@ UART handles accept `onData((buffer) => { ... })` at entry top level. The callba
 runs in Rust once per accepted chunk and receives immutable bytes directly.
 `serial.write(buffer)` forwards exact bytes; `buffer.length`, `buffer[index]`, and
 UTF-8/hex `toString` conversion support parsing. Buffer indexing is bounds-checked;
-buffers cannot be mutated or stored in scalar state. `onData` selects UVM7.
-Legacy `read()` and `onReadable` retain their FIFO behavior and older package
-versions; a UART cannot register both callback modes. ESP32-S3 firmware provides
+buffers cannot be mutated or stored in scalar state. `read()` and
+`onReadable` use a FIFO; a UART cannot register both callback modes. ESP32-S3 firmware provides
 physical UART drivers. See the [UVM7 contract](../docs/spec/package-v7.md).
 
 The Serial tab connects declared UARTs to native Linux/POSIX PTYs or selected

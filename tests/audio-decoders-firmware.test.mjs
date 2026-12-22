@@ -44,7 +44,7 @@ test('firmware manifest and ELF verification detect unused or missing decoders',
 	const app = description('silicts.audio.mp3.open');
 	const manifest = { ...select('mp3'), vendorVersion: AUDIO_DECODERS_VERSION, vendorSha256: AUDIO_DECODERS_SHA256 };
 	assert.deepEqual(validateAudioDecoderManifest(manifest, app), select('mp3'));
-	assert.equal(validateAudioDecoderManifest(undefined, {}), undefined);
+	assert.throws(() => validateAudioDecoderManifest(undefined, {}), /Invalid native audio decoder selection/);
 	assert.throws(() => validateAudioDecoderManifest(undefined, app), /Invalid native audio decoder selection/);
 	assert.throws(() => validateAudioDecoderManifest({ ...manifest, vendorSha256: 'changed' }, app), /pinned version/);
 	assert.throws(() => validateAudioDecoderManifest(manifest, {}), /verified package/);

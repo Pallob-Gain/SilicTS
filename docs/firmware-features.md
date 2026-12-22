@@ -30,8 +30,7 @@ continue working.
 Display selection uses the resolved package configuration, including board
 defaults: ILI9341 firmware omits the ST7789 factory, and ST7789 firmware omits the
 ILI9341 adapter. FT6336G is included only when selected. Explicitly absent touch
-stays absent even on a board with a built-in sensor; older packages retain their
-implicit onboard-touch rules. Native libraries may independently require another
+stays absent even on a board with a built-in sensor. Native libraries may independently require another
 panel factory.
 
 The builder reads the complete verified widget inventory without executing the
@@ -40,7 +39,7 @@ controls are enabled only when needed, with dependencies such as Calendar's
 dropdown/buttonmatrix and TextInput's optional keyboard. Generated
 `project/main/uvm_lvgl_widgets.h` and matching renderer guards control compilation.
 The simulator keeps all supported controls. Button, image and label support is
-always linked. From `guiWidgets` version 2, `lv_bar` is linked only for a Progress
+always linked. `lv_bar` is linked only for a Progress
 bar or a Slider, `lv_slider` only for a Slider, and `lv_arc` only for a Progress
 ring or a Gauge; the verified description records each Progress `variant`. The
 plan's `nativeControls` flag is true when the package has a native control
@@ -225,7 +224,7 @@ The build prints whether GUI, networking, filesystem and audio are enabled. The 
 component requirements; it is not a list of every transitive linked component.
 `networkApis` records the API families actually requested, while `network` selects
 the shared networking group. `networkSelection` records the native transports
-pruned within that group: `tcp` for the direct TCP adapter and, from version 2,
+pruned within that group: `tcp` for the direct TCP adapter and
 `httpServer` for the ESP-IDF HTTP server. HTTP and WebSocket clients are TypeScript
 over TCP or TLS streams, so they never select the server. Version 3 adds
 `tlsServer` (a linked `tls.listen`, `tls.accept` or `tls.httpListen`), which
@@ -267,18 +266,15 @@ target and flex layout, requires the blend targets and `lv_grid_init` that
 `lvglNeededBy` keeps and rejects the others, rejects (without project native
 libraries) `lv_label_set_text_fmt`, and checks that the renderer's
 control decoder (`ControlConfig::decode`, `controls::validate`, `Data::new`) is
-linked exactly when `nativeControls` is set. Firmware built from a current
-(UVM40) package must carry every selection record the current builder writes,
-at its current version: `ownerTurn`, `fixedSections`, `debug.pathPrefixes`,
+linked exactly when `nativeControls` is set. A firmware manifest must carry every
+selection record the builder writes, at its current version: `ownerTurn`, `fixedSections`, `debug.pathPrefixes`,
 `cycleCollector`, `entryScratch`, `nativeData`, `cxxRuntime`, `packageValidation`
 (version 3 for AOT, 2 for VM), `guiWidgets` (version 2 or `null`), the feature,
-console, font, decoder and storage records, and, when the verified package
-selects them, `hardware`, `ownerJobs`, `ioSelection`, `networkSelection`
+console, font, decoder, storage, `memory`, `flashSizeMiB` and `hardware` records,
+and, when the verified package selects them, `ownerJobs`, `ioSelection`, `networkSelection`
 (version 3) and `fontSelection`. Verification rejects a missing or older record
-instead of skipping the link proof it carries. Firmware from older package
-versions keeps its older manifest schema, without retroactively requiring its
-binary to omit drivers. The uploader runs the same artifact
-verification before flashing.
+instead of skipping the link proof it carries; rebuild such firmware. The uploader
+runs the same artifact verification before flashing.
 
 ## Current granularity
 
@@ -328,8 +324,7 @@ native library exempts these absence checks. GPIO, UART and SPI/I2C remain share
 ESP-IDF also supplies shared system components and transitive dependencies. Some
 SDK dependency archives may still compile even though their unused functions are
 discarded during final linking. Driver selection is verified in the linked
-firmware, not inferred from the build log alone. Old manifests remain accepted
-without retroactively requiring the new omissions.
+firmware, not inferred from the build log alone.
 
 These rules apply to both LLVM AOT and interpreted firmware (`--mode vm`).
 Rebuilding the same output directory regenerates its configuration when selected

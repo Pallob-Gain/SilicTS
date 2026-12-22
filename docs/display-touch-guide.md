@@ -355,11 +355,11 @@ not a calibrated measurement of perceived brightness.
 
 ## Packages and compatibility
 
-New bootstrap GUI builds use at least [UVM17](spec/package-v17.md), with explicit display
-orientation and the UVM16 touch descriptor. Both the interpreter and LLVM firmware
-consume the same configuration. Older packages remain readable with their original
-orientation behavior; pre-UVM16 Hosyond packages retain implicit onboard touch.
-Rebuild a package to apply the new board calibration and rotation settings.
+GUI packages carry the resolved [display orientation](spec/package-v17.md) and an
+explicit [touch descriptor](spec/package-v16.md). Both the interpreter and LLVM
+firmware consume the same configuration. A package without touch claims no touch
+controller, even on a board with a built-in sensor. Rebuild packages of earlier
+formats from source.
 Slider and `setBrightness` select [UVM18](spec/package-v18.md); rebuild the runtime
 or firmware host when adopting these features.
 

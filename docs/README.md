@@ -109,7 +109,7 @@ The LLVM AOT path compiles verified packages into native desktop executables or 
 | [Networking and SSR milestone](networking-and-ssr-plan.md) | Architecture, implemented M1â€“M5 scope, remaining protocol extensions, and the separate application-thread design |
 | [UVM17 display orientation](spec/package-v17.md) | Rotation, panel calibration, logical geometry, display-owned touch attachment, and older-package compatibility |
 | [UVM18 sliders and brightness](spec/package-v18.md) | Numeric slider callbacks, pointer dragging, display backlight control, and simulator brightness |
-| [UVM16 display and touch](spec/package-v16.md) | Explicit touch metadata, independent resource ownership, and compatibility with implicit touch in older packages |
+| [UVM16 display and touch](spec/package-v16.md) | Explicit touch metadata and independent resource ownership |
 | [UVM15 capabilities and resources](spec/package-v15.md) | Opaque dynamic network handles and indexed embedded/external raw web files |
 | [UVM14 collections and async imports](spec/package-v14.md) | Bounded collection/iterator operations and trusted asynchronous native registries |
 | [UVM13 values and calls](spec/package-v13.md) | Distinct undefined, objects/arrays, prototypes/classes, receiver/rest calls, Promise reactions, verification, and bounded ownership |

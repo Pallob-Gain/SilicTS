@@ -48,7 +48,7 @@ test('firmware links the ESP-IDF HTTP server exactly when an HTTP server import 
 	assert.throws(() => validateFirmwareNetworkSelection(https, client, ip4 + server + '42001000 T httpd_ssl_start\n', { nativeImports: listen }), /missing its selected HTTP server/);
 });
 
-test('version 3 selections link the TLS server role, HTTPS listener and IPv6 exactly as selected', () => {
+test('selections link the TLS server role, HTTPS listener and IPv6 exactly as selected', () => {
 	const client = { network: true, networkApis: ['tls', 'udp', 'wifi'] };
 	const plan = firmwareNetworkSelection(client);
 	const server = '42001020 T mbedtls_ssl_handshake_server_step\n';
@@ -107,19 +107,9 @@ test('IPv6 is omitted without a linked library that needs it and kept, with its 
 	}
 });
 
-test('version 2 network selections keep their earlier TLS roles and IPv6 without new checks', () => {
-	const features = { network: true, networkApis: ['tls', 'wifi'] };
-	const legacy = { version: 2, tcp: false, httpServer: false };
-	assert.deepEqual(validateFirmwareNetworkSelection(legacy, features, '42000000 T ip6_input\n42001020 T mbedtls_ssl_handshake_server_step\n'), legacy);
-	assert.throws(() => validateFirmwareNetworkSelection({ ...legacy, tlsServer: false }, features, ''), /selection disagrees/);
-	assert.throws(() => validateFirmwareNetworkSelection({ ...legacy, httpServer: true }, features, ''), /selection disagrees/);
-});
-
-test('version 1 network selections from earlier builds remain valid with their linked server', () => {
-	const features = { network: true, networkApis: ['tls', 'wifi'] };
-	const legacy = { version: 1, tcp: false };
-	assert.deepEqual(validateFirmwareNetworkSelection(legacy, features, '42001000 T httpd_start\n'), legacy);
-	assert.throws(() => validateFirmwareNetworkSelection({ ...legacy, tcp: true }, features, ''), /selection disagrees/);
-	assert.throws(() => validateFirmwareNetworkSelection({ ...legacy, httpServer: false }, features, ''), /selection disagrees/);
-	assert.throws(() => validateFirmwareNetworkSelection({ version: 4, tcp: false, httpServer: false }, features, ''), /selection disagrees/);
+test('network selections of earlier builds are rejected', () => {
+	const features = { network: true, networkApis: ['tls', 'wifi'] }, plan = firmwareNetworkSelection(features);
+	assert.deepEqual(validateFirmwareNetworkSelection(plan, features, ip4), plan);
+	for (const old of [undefined, { version: 1, tcp: false }, { version: 2, tcp: false, httpServer: false }, { ...plan, version: 2 }, { ...plan, version: 4 }])
+		assert.throws(() => validateFirmwareNetworkSelection(old, features, ip4), /selection disagrees/);
 });

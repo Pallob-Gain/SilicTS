@@ -85,10 +85,10 @@ test('firmware option resolution rejects unsupported settings and conflicting US
 test('firmware manifests accept only the exact resolved option shape', () => {
 	for (const target of targets) {
 		const board = firmwareBoard(target), console = firmwareConsole('uart', board);
-		const settings = { coreDebugLevel: 'debug', cpuFrequencyMHz: 240, usbDfuOnBoot: false };
+		const settings = resolveFirmwareOptions({ coreDebugLevel: 'debug' }, board);
 		assert.deepEqual(validateFirmwareOptions(settings, board, console), settings);
 		for (const invalid of [null, {}, { ...settings, extra: true }, { ...settings, coreDebugLevel: undefined },
-			{ ...settings, cpuFrequencyMHz: '240' }, { ...settings, cpuFrequencyMHz: 120 }, { ...settings, usbDfuOnBoot: 'disable' }]) {
+			{ ...settings, cpuFrequencyMHz: '240' }, { ...settings, cpuFrequencyMHz: 120 }, { ...settings, usbDfuOnBoot: 'disable' }, { ...settings, performance: undefined }]) {
 			assert.throws(() => validateFirmwareOptions(invalid, board, console), /build-options|cpu-frequency/);
 		}
 		assert.throws(() => validateFirmwareOptions({ ...settings, usbDfuOnBoot: true }, board, firmwareConsole('usb', board)), /DFU.*console usb/);
@@ -155,7 +155,7 @@ test('Arduino resolved logging follows the selected level and keeps ESP-IDF cons
 	}
 });
 
-test('resolved firmware config rejects stale debug and CPU settings while legacy manifests remain supported', () => {
+test('resolved firmware config rejects stale debug and CPU settings and requires every build option', () => {
 	const board = firmwareBoard(targets[0]), console = firmwareConsole('uart', board), options = resolveFirmwareOptions({}, board);
 	const config = resolvedConfig(board, options);
 	for (const changes of [
@@ -165,9 +165,9 @@ test('resolved firmware config rejects stale debug and CPU settings while legacy
 	for (const changes of [{ ESP_DEFAULT_CPU_FREQ_MHZ: 160 }, { ESP_DEFAULT_CPU_FREQ_MHZ_160: true }, { ESP_DEFAULT_CPU_FREQ_MHZ_240: false }]) {
 		assert.throws(() => validateFirmwareBuildConfig({ ...config, ...changes }, board, console, options), /CPU frequency/);
 	}
-	const legacy = { ...config };
-	for (const key of Object.keys(legacy)) if (key.startsWith('LOG_') || key.startsWith('ESP_DEFAULT_CPU_FREQ_')) delete legacy[key];
-	assert.doesNotThrow(() => validateFirmwareBuildConfig(legacy, board, console));
+	const { performance, ...incomplete } = options;
+	assert.throws(() => validateFirmwareOptions(incomplete, board, console), /build-options/);
+	assert.throws(() => validateFirmwareOptions(undefined, board, console), /build-options/);
 });
 
 test('firmware profiles isolate Rust caches and keep cache overrides separate from profiling and AOT', () => {

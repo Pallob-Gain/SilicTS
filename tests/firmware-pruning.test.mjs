@@ -12,7 +12,6 @@ import { firmwareWidgets, firmwareWidgetHeader, validateFirmwareWidgets, validat
 import { validateFirmwareNetworkSelection } from '../tools/firmware-network-policy.mjs';
 import { firmwareSelectableFontFaces, validateFirmwareFontSelection } from '../tools/firmware-font-policy.mjs';
 import { prepareNativeBuild } from '../tools/libraries.mjs';
-import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import { projectLibraryIds } from '../compiler/libraries.mjs';
 
 const fixture = readFileSync(new URL('./fixtures/firmware-pruning.ts', import.meta.url), 'utf8');
@@ -718,7 +717,7 @@ function currentFirmwareRecords(description, mode) {
 		cycleCollector: 'retained', entryScratch: true, ownerTurn: {}, fixedSections: {}, nativeLibraryNeeds: [], nativeData: false,
 		audioDecoders: {}, videoDecoder: {}, guiWidgets: firmwareWidgets(description), fonts: description.fonts ?? [],
 		fontValidation: 'build-time', fontCacheBytesPerInstance: 0, storage: [] };
-	if (description.application?.boardPolicy) manifest.hardware = description.application;
+	Object.assign(manifest, { hardware: description.application, memory: {}, flashSizeMiB: 16 });
 	const ownerJobs = firmwareOwnerJobs(fixed, description), io = firmwareIoSelection(fixed, description, []);
 	if (ownerJobs) manifest.ownerJobs = ownerJobs;
 	if (io) manifest.ioSelection = io;
@@ -730,26 +729,25 @@ function currentFirmwareRecords(description, mode) {
 
 test('firmware from a current package must carry every current selection record', () => {
 	const cases = { idle: ownerTurnFixtures.idle, gui: ownerTurnFixtures.gui, network: networkGui };
-	const present = {};
+	const present = {}, manifestOf = {};
 	for (const [label, [source, fileName]] of Object.entries(cases)) {
 		const description = describePackage(artifact(source, { fileName }).binary);
 		for (const mode of ['aot', 'vm']) {
 			const manifest = currentFirmwareRecords(description, mode), tag = `${label} ${mode}`;
-			assert.equal(validateFirmwareManifestRecords(manifest, CURRENT_PACKAGE_VERSION, description), true, tag);
+			assert.doesNotThrow(() => validateFirmwareManifestRecords(manifest, description), tag);
 			// Each absent record would skip its link proof, so each is rejected.
 			const records = Object.keys(manifest).filter(name => name !== 'mode' && name !== 'nativeLibraries' && name !== 'debug');
 			for (const name of records) {
 				const { [name]: _removed, ...rest } = manifest;
-				assert.throws(() => validateFirmwareManifestRecords(rest, CURRENT_PACKAGE_VERSION, description), new RegExp(`records \\(${name}\\)`), `${tag} ${name}`);
+				assert.throws(() => validateFirmwareManifestRecords(rest, description), new RegExp(`records \\(${name}\\)`), `${tag} ${name}`);
 			}
-			assert.throws(() => validateFirmwareManifestRecords({ ...manifest, debug: {} }, CURRENT_PACKAGE_VERSION, description), /debug\.pathPrefixes/, tag);
+			assert.throws(() => validateFirmwareManifestRecords({ ...manifest, debug: {} }, description), /debug\.pathPrefixes/, tag);
 			// Older layouts of versioned records skip newer link proofs.
-			assert.throws(() => validateFirmwareManifestRecords({ ...manifest, packageValidation: { version: 1 } }, CURRENT_PACKAGE_VERSION, description), /packageValidation version/, tag);
-			if (manifest.networkSelection) assert.throws(() => validateFirmwareManifestRecords({ ...manifest, networkSelection: { ...manifest.networkSelection, version: 2 } }, CURRENT_PACKAGE_VERSION, description), /networkSelection version 3/, tag);
-			if (manifest.guiWidgets) assert.throws(() => validateFirmwareManifestRecords({ ...manifest, guiWidgets: { ...manifest.guiWidgets, version: 1 } }, CURRENT_PACKAGE_VERSION, description), /guiWidgets version 2/, tag);
-			// Older package versions keep their optional records.
-			assert.equal(validateFirmwareManifestRecords({}, 37, description), false, tag);
+			assert.throws(() => validateFirmwareManifestRecords({ ...manifest, packageValidation: { version: 1 } }, description), /packageValidation version/, tag);
+			if (manifest.networkSelection) assert.throws(() => validateFirmwareManifestRecords({ ...manifest, networkSelection: { ...manifest.networkSelection, version: 2 } }, description), /networkSelection version 3/, tag);
+			if (manifest.guiWidgets) assert.throws(() => validateFirmwareManifestRecords({ ...manifest, guiWidgets: { ...manifest.guiWidgets, version: 1 } }, description), /guiWidgets version 2/, tag);
 			present[tag] = records;
+			manifestOf[label] = manifest;
 		}
 	}
 	// The conditional records follow the verified package.
@@ -757,7 +755,7 @@ test('firmware from a current package must carry every current selection record'
 	assert.ok(present['gui aot'].includes('fontSelection') && present['gui aot'].includes('hardware'), present['gui aot'].join());
 	assert.ok(present['network aot'].includes('networkSelection'), present['network aot'].join());
 	assert.ok(present['idle aot'].includes('aotAbiVersion') && !present['idle vm'].includes('aotAbiVersion'));
-	assert.throws(() => validateFirmwareManifestRecords({}, CURRENT_PACKAGE_VERSION, undefined), /verified package description/);
+	assert.throws(() => validateFirmwareManifestRecords(manifestOf.idle, undefined), /verified package description/);
 });
 
 // Linked pair: SILICTS_OWNER_TURN_FIRMWARE has every owner-turn gate enabled,

@@ -385,8 +385,7 @@ select the `network-4m` layout: a 4 MiB factory application partition and a
 `0x310000`. Both fit within the first 8 MiB and leave NVS at its existing address.
 The Hosyond profile configures 16 MiB flash; these layouts leave its upper 8 MiB unused.
 The manifest records `flashLayout`; the uploader checks the matching partition
-table, application limit, and resource offsets. Older manifests remain compatible
-with the original layout. IDF rejects oversized applications and the packer rejects
+table, application limit, and resource offsets. IDF rejects oversized applications and the packer rejects
 oversized resources. Neither layout provides an OTA partition.
 
 The Windows cross-build validation on 2026-11-28 produced these application image

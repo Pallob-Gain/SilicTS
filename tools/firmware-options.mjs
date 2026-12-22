@@ -34,18 +34,16 @@ export function resolveFirmwareOptions(options, board) {
 }
 
 export function validateFirmwareOptions(settings, board, console) {
-	const legacy = settings && !Object.hasOwn(settings, 'performance');
-	if (!settings || Object.keys(settings).length !== (legacy ? 3 : 4) || !CORE_DEBUG_LEVELS.includes(settings.coreDebugLevel)
-		|| typeof settings.cpuFrequencyMHz !== 'number' || typeof settings.usbDfuOnBoot !== 'boolean') {
+	if (!settings || Object.keys(settings).length !== 4 || !CORE_DEBUG_LEVELS.includes(settings.coreDebugLevel)
+		|| typeof settings.cpuFrequencyMHz !== 'number' || typeof settings.usbDfuOnBoot !== 'boolean'
+		|| !settings.performance || typeof settings.performance !== 'object') {
 		throw new Error('Invalid firmware build-options manifest');
 	}
 	const performance = settings.performance;
 	const result = resolveFirmwareOptions({ coreDebugLevel: settings.coreDebugLevel, cpuFrequency: settings.cpuFrequencyMHz,
-		usbDfuOnBoot: settings.usbDfuOnBoot, console: console.transport, performanceProfile: performance?.profile,
-		icache: legacy ? undefined : String(performance?.instructionCacheKiB) + 'k' }, board);
-	// Previously generated images have no profile or compile database requirement.
-	if (legacy) delete result.performance;
-	else if (!performance || Object.keys(performance).length !== Object.keys(result.performance).length
+		usbDfuOnBoot: settings.usbDfuOnBoot, console: console.transport, performanceProfile: performance.profile,
+		icache: String(performance.instructionCacheKiB) + 'k' }, board);
+	if (Object.keys(performance).length !== Object.keys(result.performance).length
 		|| Object.entries(result.performance).some(([key, value]) => performance[key] !== value)) {
 		throw new Error('Invalid firmware performance profile in build-options manifest');
 	}

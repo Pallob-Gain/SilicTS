@@ -1,5 +1,6 @@
 // Offline board-kit ownership parity tests. Project license not selected.
 import assert from 'node:assert/strict';
+import { partitionTable } from './partition-table-fixtures.mjs';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -104,7 +105,7 @@ async function frozenImage(device, spec, folder) {
 		{ file: 'firmware.bin', offset: '0x10000' }];
 	const merged = Buffer.alloc(0x10000 + spec.name.length);
 	for (const { file, offset } of flashFiles) {
-		const bytes = Buffer.from(file === 'firmware.bin' ? spec.name : file);
+		const bytes = file === 'partitions.bin' ? partitionTable('reference-3m') : Buffer.from(file === 'firmware.bin' ? spec.name : file);
 		writeFileSync(join(device, file), bytes);
 		bytes.copy(merged, Number(offset));
 	}
@@ -117,7 +118,7 @@ async function frozenImage(device, spec, folder) {
 		format: 'uvm-firmware-v1', target: spec.target, mode: 'aot', nativeDispatch: 'fast-only',
 		console: { transport: 'usb' }, profiling: false, testMode: false, buildOptions: {
 			cpuFrequencyMHz: 240, performance: { profile: 'speed', instructionCacheKiB: 32 } },
-		packageSha256: receipt.packageSha256, ownershipAudit: receipt, flashFiles,
+		packageSha256: receipt.packageSha256, ownershipAudit: receipt, flashLayout: 'reference-3m', flashFiles,
 	}));
 	const image = await imageRecord(device, spec);
 	writeFileSync(join(device, 'image.json'), JSON.stringify(image));

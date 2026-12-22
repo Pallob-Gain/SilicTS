@@ -282,25 +282,24 @@ test('PSRAM firmware rejects missing or disabled atomic helpers even without app
 test('TLS, UDP and WebSocket resolved settings retain certificate checks, datagrams and upgrade admission', () => {
 	const valid = { MBEDTLS_HAVE_TIME_DATE: true, MBEDTLS_EXTERNAL_MEM_ALLOC: true,
 		MBEDTLS_TLS_SERVER: true, LWIP_IP4_FRAG: true, LWIP_IP4_REASSEMBLY: true, LWIP_IP_REASS_MAX_PBUFS: 10,
-		HTTPD_WS_SUPPORT: true };
-	const protocols = { networkApis: ['tls', 'udp', 'ws'] };
-	assert.doesNotThrow(() => validateFirmwareProtocolConfig(valid, protocols));
-	assert.doesNotThrow(() => validateFirmwareProtocolConfig({}, { networkApis: ['http'] }));
+		HTTPD_WS_SUPPORT: true, MBEDTLS_TLS_CLIENT: true, HTTPD_MAX_REQ_HDR_LEN: 4096, HTTPD_MAX_URI_LEN: 1024, LWIP_IPV6: false };
+	const protocols = { network: true, networkApis: ['tls', 'udp', 'ws'] };
+	const listener = firmwareNetworkSelection(protocols, [{ name: 'silicts.tls.listen' }]);
+	assert.doesNotThrow(() => validateFirmwareProtocolConfig(valid, protocols, listener));
+	assert.doesNotThrow(() => validateFirmwareProtocolConfig({}, { networkApis: [] }));
 	for (const key of Object.keys(valid)) {
-		assert.throws(() => validateFirmwareProtocolConfig({ ...valid, [key]: undefined }, protocols), /Generated (TLS|UDP|WebSocket) configuration/);
+		assert.throws(() => validateFirmwareProtocolConfig({ ...valid, [key]: undefined }, protocols, listener), /Generated (TLS|UDP|WebSocket|HTTP server|network) configuration/);
 	}
 	// The HTTP server overlay is required only when the selection links the server.
 	const server = { HTTPD_MAX_REQ_HDR_LEN: 4096, HTTPD_MAX_URI_LEN: 1024, HTTPD_QUEUE_WORK_BLOCKING: false };
-	const http = { networkApis: ['http'] }, selected = { version: 2, tcp: false, httpServer: true };
+	const http = { networkApis: ['http'] }, selected = firmwareNetworkSelection(http);
 	assert.doesNotThrow(() => validateFirmwareProtocolConfig(server, http, selected));
 	for (const changed of [{ HTTPD_MAX_REQ_HDR_LEN: 512 }, { HTTPD_MAX_URI_LEN: undefined }, { HTTPD_QUEUE_WORK_BLOCKING: true }])
 		assert.throws(() => validateFirmwareProtocolConfig({ ...server, ...changed }, http, selected), /Generated HTTP server configuration/);
-	assert.doesNotThrow(() => validateFirmwareProtocolConfig({}, { networkApis: ['tcp', 'wifi'] }, { version: 2, tcp: true, httpServer: false }));
-	// Version 1 selections predate the overlay; their builds are not rechecked.
-	assert.doesNotThrow(() => validateFirmwareProtocolConfig({}, http, { version: 1, tcp: false }));
+	assert.doesNotThrow(() => validateFirmwareProtocolConfig({}, { networkApis: ['tcp', 'wifi'] }, firmwareNetworkSelection({ networkApis: ['tcp', 'wifi'] })));
 });
 
-test('version 3 resolved settings keep mbedTLS client-only without a TLS listener and omit IPv6 unless a library needs it', () => {
+test('resolved settings keep mbedTLS client-only without a TLS listener and omit IPv6 unless a library needs it', () => {
 	const network = { network: true, networkApis: ['tls', 'wifi'] };
 	const client = firmwareNetworkSelection(network);
 	const config = { MBEDTLS_HAVE_TIME_DATE: true, MBEDTLS_EXTERNAL_MEM_ALLOC: true, MBEDTLS_TLS_CLIENT: true, MBEDTLS_TLS_SERVER: false, LWIP_IPV6: false };
@@ -342,12 +341,12 @@ test('version 3 resolved settings keep mbedTLS client-only without a TLS listene
 
 test('native library platform needs are recorded per library and SDK entries match the catalog', () => {
 	const all = ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6'];
-	// Earlier manifests treat every linked library as undeclared.
-	assert.deepEqual(validateFirmwareNativeLibraryNeeds(undefined, ['b', 'a']), [{ id: 'a', declared: false, needs: all }, { id: 'b', declared: false, needs: all }]);
-	assert.deepEqual(validateFirmwareNativeLibraryNeeds(undefined, []), []);
+	const undeclared = ['a', 'b'].map(id => ({ id, declared: false, needs: all }));
+	assert.deepEqual(validateFirmwareNativeLibraryNeeds(undeclared, ['b', 'a']), undeclared);
+	assert.deepEqual(validateFirmwareNativeLibraryNeeds([], []), []);
 	const project = [{ id: 'mesh-tool', declared: true, needs: ['lwip-ipv6'] }];
 	assert.deepEqual(validateFirmwareNativeLibraryNeeds(project, ['mesh-tool']), project);
-	for (const records of [[], [{ id: 'other', declared: true, needs: [] }], [{ id: 'mesh-tool', declared: false, needs: ['lwip-ipv6'] }],
+	for (const records of [undefined, [], [{ id: 'other', declared: true, needs: [] }], [{ id: 'mesh-tool', declared: false, needs: ['lwip-ipv6'] }],
 		[{ id: 'mesh-tool', declared: true, needs: ['lwip-ipv6', 'lvgl-grid'] }], [{ id: 'mesh-tool', declared: true, needs: ['ipv6'] }], [{ ...project[0], extra: 1 }]])
 		assert.throws(() => validateFirmwareNativeLibraryNeeds(records, ['mesh-tool']), /platform needs disagree/, JSON.stringify(records));
 	// The repository's WebSocket framing library declares no platform needs.
@@ -482,19 +481,14 @@ test('physical drivers follow the selected display and explicit touch independen
 	assert.throws(() => firmwareComponents(firmwareFeatures({ application: { display: { driver: 'ili9341' }, touch: { driver: 'virtual' } } })), /Unsupported ESP32 touch driver/);
 });
 
-test('only legacy packages with complete onboard display wiring inherit board touch', () => {
+test('touch support follows only explicit touch metadata', () => {
 	const board = firmwareBoard('hosyond-esp32s3-2.8cap');
 	const application = { target: board.id, buses: [structuredClone(board.defaultDisplay.bus)],
 		display: { driver: board.defaultDisplay.driver, connection: { ...board.defaultDisplay.connection, bus: 0 } } };
-	assert.equal(firmwareFeatures({ application }).touchDriver, 'ft6336g');
+	assert.equal(firmwareFeatures({ application }).touchDriver, null);
 	assert.equal(firmwareFeatures({ application: { ...application, touch: null } }).touchDriver, null);
-	assert.equal(firmwareFeatures({ application: { ...application, display: null } }).touchDriver, null);
-	const rewired = structuredClone(application);
-	rewired.buses[0].pins.miso = null;
-	assert.equal(firmwareFeatures({ application: rewired }).touchDriver, null);
-	rewired.buses = application.buses;
-	rewired.display.connection.dc = 14;
-	assert.equal(firmwareFeatures({ application: rewired }).touchDriver, null);
+	assert.equal(firmwareFeatures({ application: { ...application, touch: { driver: 'ft6336g' } } }).touchDriver, 'ft6336g');
+	assert.equal(firmwareFeatures({ application: { ...application, display: null, touch: { driver: 'ft6336g' } } }).touchDriver, null);
 });
 
 test('linked network bindings select the network group independently of GUI', () => {
@@ -627,25 +621,17 @@ test('manifest feature reports cannot disable dependencies required by the packa
 	assert.throws(() => validateFirmwareFeatures(expected, { application: { display: null } }), /disagree/);
 });
 
-test('legacy feature manifests remain valid while incomplete driver declarations are rejected', () => {
-	const description = { application: { display: { driver: 'st7789' }, touch: null } };
-	const expected = firmwareFeatures(description);
-	const { audio, audioDriver, threading, peripheralDrivers, ...seven } = expected;
-	const { displayDriver, touchDriver, ...five } = seven;
-	const { filesystem, filesystemDrivers, ...three } = five;
-	assert.deepEqual(validateFirmwareFeatures(seven, description), expected);
-	assert.deepEqual(validateFirmwareFeatures(five, description), expected);
-	assert.deepEqual(validateFirmwareFeatures(three, description), expected);
-	for (const partial of [{ ...five, displayDriver }, { ...three, displayDriver, touchDriver },
-		{ ...expected, displayDriver: undefined }, { ...expected, touchDriver: undefined }]) {
-		assert.throws(() => validateFirmwareFeatures(partial, description), /disagree/);
+test('feature manifests must declare every selection', () => {
+	for (const description of [{ application: { display: { driver: 'st7789' }, touch: null } }, { nativeImports: [{ name: 'silicts.fs.readFile' }] }]) {
+		const expected = firmwareFeatures(description);
+		assert.deepEqual(validateFirmwareFeatures(expected, description), expected);
+		for (const name of Object.keys(expected)) {
+			const { [name]: removed, ...partial } = expected;
+			assert.throws(() => validateFirmwareFeatures(partial, description), /disagree/, name);
+			assert.throws(() => validateFirmwareFeatures({ ...expected, [name]: undefined }, description), /disagree/, name);
+		}
 	}
-	const fsDescription = { ...description, nativeImports: [{ name: 'silicts.fs.readFile' }] };
-	const { displayDriver: unusedDisplay, touchDriver: unusedTouch, peripheralDrivers: unusedPeripherals, threading: unusedThreads, audio: unusedAudio, audioDriver: unusedAudioDriver, ...oldFilesystem } = firmwareFeatures(fsDescription);
-	assert.deepEqual(validateFirmwareFeatures(oldFilesystem, fsDescription), firmwareFeatures(fsDescription));
-	assert.throws(() => validateFirmwareFeatures(three, fsDescription), /disagree/);
 });
-
 
 test('direct TCP and HTTP server selection follow imports independently', () => {
 	const feature = names => firmwareFeatures({ nativeImports: names.map(name => ({ name: `silicts.${name}.operation` })) });

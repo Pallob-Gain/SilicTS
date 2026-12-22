@@ -10,25 +10,18 @@ const WIFI_EVENT_QUEUE_BYTES = 64;
 
 /**
  * Check a manifest's selected transports against the verified package and the
- * linked symbols. Version 1 plans record only direct TCP; their firmware always
- * linked the HTTP server. Version 2 plans also record `httpServer`: firmware
- * without it links no httpd_* symbol unless a project native library may bring
- * the IDF server itself (`nativeLibraries` lists project library ids).
- * Version 3 plans also record the TLS server role, the HTTPS listener and
- * IPv6, which only linked native libraries can need (`libraryNeeds`, from
- * validateFirmwareNativeLibraryNeeds). Their firmware links mbedTLS's server
- * handshake exactly when a TLS listener is selected, httpd_ssl_start exactly
- * for the HTTPS listener, IPv6 input and neighbour discovery exactly when IPv6
- * is kept, and a Wi-Fi event queue of one-byte codes (`sizedSymbols` is GNU
- * nm -C -S --defined-only output).
+ * linked symbols. Firmware without `httpServer` links no httpd_* symbol unless
+ * a project native library may bring the IDF server itself (`nativeLibraries`
+ * lists project library ids). It links mbedTLS's server handshake exactly when a
+ * TLS listener is selected, httpd_ssl_start exactly for the HTTPS listener,
+ * IPv6 input and neighbour discovery exactly when a native library keeps IPv6
+ * (`libraryNeeds`, from validateFirmwareNativeLibraryNeeds), and a Wi-Fi event
+ * queue of one-byte codes (`sizedSymbols` is GNU nm -C -S --defined-only output).
  */
 export function validateFirmwareNetworkSelection(plan, features, symbols, { nativeImports = [], nativeLibraries = [], libraryNeeds = [], sizedSymbols } = {}) {
 	const expected = firmwareNetworkSelection(features, nativeImports, libraryNeeds);
-	const legacy = plan?.version === 1;
-	const required = legacy ? { version: 1, tcp: expected.tcp }
-		: plan?.version === 2 ? { version: 2, tcp: expected.tcp, httpServer: expected.httpServer } : expected;
-	if (!features?.network || !plan || Object.keys(plan).length !== Object.keys(required).length
-		|| Object.entries(required).some(([key, value]) => JSON.stringify(plan[key]) !== JSON.stringify(value)))
+	if (!features?.network || !plan || Object.keys(plan).length !== Object.keys(expected).length
+		|| Object.entries(expected).some(([key, value]) => JSON.stringify(plan[key]) !== JSON.stringify(value)))
 		throw new Error('Native transport selection disagrees with package features');
 	// Our adapter helpers are local symbols with a direct_tcp_ prefix, because
 	// other code linked without the direct SDK has tcp_ names of its own: lwIP
@@ -40,36 +33,32 @@ export function validateFirmwareNetworkSelection(plan, features, symbols, { nati
 		throw new Error('Firmware retained an unused direct TCP adapter');
 	// IDF server functions are global archive members, never inlined into the
 	// SilicTS adapter, so their names prove whether the server was linked.
-	if (!legacy) {
-		const linked = httpServerSymbol.test(symbols);
-		if (plan.httpServer && !/^\s*[0-9a-fA-F]+\s+T\s+httpd_start\s*$/m.test(symbols))
-			throw new Error('Firmware is missing its selected HTTP server');
-		if (!plan.httpServer && linked && nativeLibraries.length === 0)
-			throw new Error('Firmware linked the ESP-IDF HTTP server without a linked HTTP server import');
+	const linked = httpServerSymbol.test(symbols);
+	if (plan.httpServer && !/^\s*[0-9a-fA-F]+\s+T\s+httpd_start\s*$/m.test(symbols))
+		throw new Error('Firmware is missing its selected HTTP server');
+	if (!plan.httpServer && linked && nativeLibraries.length === 0)
+		throw new Error('Firmware linked the ESP-IDF HTTP server without a linked HTTP server import');
+	// lwIP is configured once for the whole image: IPv6 is linked exactly
+	// when a library keeps it, and the IPv4 path is the positive control.
+	if (!defined(symbols, 'ip4_input')) throw new Error('Firmware is missing its IPv4 input path');
+	const ipv6 = defined(symbols, 'ip6_input') || defined(symbols, 'nd6_tmr');
+	if (!plan.ipv6 && ipv6) throw new Error('IPv4-only firmware linked IPv6 input or neighbour discovery');
+	if (plan.ipv6 && !(defined(symbols, 'ip6_input') && defined(symbols, 'nd6_tmr')))
+		throw new Error(`Firmware is missing the IPv6 stack needed by ${plan.ipv6NeededBy.join(', ')}`);
+	if (features.networkApis.includes('tls')) {
+		const server = defined(symbols, 'mbedtls_ssl_handshake_server_step');
+		if (plan.tlsServer && !server) throw new Error('Firmware is missing its selected TLS server role');
+		if (!plan.tlsServer && server && nativeLibraries.length === 0)
+			throw new Error('Client-only TLS firmware linked the mbedTLS server handshake');
 	}
-	if (plan.version >= 3) {
-		// lwIP is configured once for the whole image: IPv6 is linked exactly
-		// when a library keeps it, and the IPv4 path is the positive control.
-		if (!defined(symbols, 'ip4_input')) throw new Error('Firmware is missing its IPv4 input path');
-		const ipv6 = defined(symbols, 'ip6_input') || defined(symbols, 'nd6_tmr');
-		if (!plan.ipv6 && ipv6) throw new Error('IPv4-only firmware linked IPv6 input or neighbour discovery');
-		if (plan.ipv6 && !(defined(symbols, 'ip6_input') && defined(symbols, 'nd6_tmr')))
-			throw new Error(`Firmware is missing the IPv6 stack needed by ${plan.ipv6NeededBy.join(', ')}`);
-		if (features.networkApis.includes('tls')) {
-			const server = defined(symbols, 'mbedtls_ssl_handshake_server_step');
-			if (plan.tlsServer && !server) throw new Error('Firmware is missing its selected TLS server role');
-			if (!plan.tlsServer && server && nativeLibraries.length === 0)
-				throw new Error('Client-only TLS firmware linked the mbedTLS server handshake');
-		}
-		const https = defined(symbols, 'httpd_ssl_start');
-		if (plan.httpsServer && !https) throw new Error('Firmware is missing its selected HTTPS listener');
-		if (!plan.httpsServer && https && nativeLibraries.length === 0)
-			throw new Error('Firmware linked esp_https_server without a linked HTTPS listener import');
-		if (sizedSymbols !== undefined) {
-			const queue = /^\s*[0-9a-fA-F]+\s+([0-9a-fA-F]+)\s+[bBdD]\s+wifi_events\s*$/m.exec(sizedSymbols);
-			if (!queue || parseInt(queue[1], 16) > WIFI_EVENT_QUEUE_BYTES)
-				throw new Error(`Wi-Fi event queue must hold one-byte state codes (at most ${WIFI_EVENT_QUEUE_BYTES} bytes)`);
-		}
+	const https = defined(symbols, 'httpd_ssl_start');
+	if (plan.httpsServer && !https) throw new Error('Firmware is missing its selected HTTPS listener');
+	if (!plan.httpsServer && https && nativeLibraries.length === 0)
+		throw new Error('Firmware linked esp_https_server without a linked HTTPS listener import');
+	if (sizedSymbols !== undefined) {
+		const queue = /^\s*[0-9a-fA-F]+\s+([0-9a-fA-F]+)\s+[bBdD]\s+wifi_events\s*$/m.exec(sizedSymbols);
+		if (!queue || parseInt(queue[1], 16) > WIFI_EVENT_QUEUE_BYTES)
+			throw new Error(`Wi-Fi event queue must hold one-byte state codes (at most ${WIFI_EVENT_QUEUE_BYTES} bytes)`);
 	}
-	return required;
+	return expected;
 }

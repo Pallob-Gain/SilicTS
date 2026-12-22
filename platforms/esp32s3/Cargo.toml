@@ -125,7 +125,6 @@ touch-profiling = ["gui", "console-input"]
 # tests.
 test-mode = ["console-input"]
 test-control = ["test-mode", "uvm-runtime/test-control"]
-legacy-fonts = ["uvm-lvgl/builtin-fonts"]
 threading = ["uvm-runtime/threading"]
 ssr = ["uvm-runtime/ssr"]
 native-data = ["uvm-runtime/native-data"]

@@ -20,7 +20,7 @@ import { validateFirmwareHeapCommands, validateFirmwareBuildConfig, validateFirm
 import { validateFirmwareOptions } from './firmware-options.mjs';
 import { USB_DFU_COMPONENT } from './setup-usb-dfu.mjs';
 import { validateFirmwareNetworkSelection } from './firmware-network-policy.mjs';
-import { validateFirmwareFeatures, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, validateFirmwareOwnerTurn, firmwareManifestOwnerTurn, firmwareInstructionCountArgs, validateFirmwareInstructionCount, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFixedValueSymbols, validateFirmwareMachineLibm, validateFirmwareFixedSections, validateFirmwareNativeLibraryNeeds, validateFirmwareManifestRecords } from './firmware-features.mjs';
+import { validateFirmwareFeatures, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, validateFirmwareOwnerTurn, firmwareManifestOwnerTurn, firmwareInstructionCountArgs, validateFirmwareInstructionCount, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFixedValueSymbols, validateFirmwareMachineLibm, validateFirmwareFixedSections, validateFirmwareNativeLibraryNeeds, validateFirmwareBaseRecords, validateFirmwareManifestRecords } from './firmware-features.mjs';
 import { validateAudioDecoderManifest, validateAudioDecoderSymbols } from './firmware-audio-decoders.mjs';
 import { validateVideoDecoderManifest, validateVideoDecoderSymbols } from './firmware-video.mjs';
 import { validateFirmwareWidgets, validateFirmwareWidgetSymbols } from './firmware-widgets.mjs';
@@ -187,67 +187,56 @@ export async function verifyFirmware(directory,tools) {
 	directory=resolve(directory);
 	const manifest=JSON.parse(await readFile(join(directory,'firmware.json'),'utf8'));
 	check(manifest.format==='uvm-firmware-v1','Unknown firmware manifest');
+	validateFirmwareBaseRecords(manifest);
 	check(Array.isArray(manifest.nativeLibraries)&&manifest.nativeLibraries.every(id=>typeof id==='string'),'Invalid firmware native library list');
 	// Only project libraries relax component selection and unused-symbol checks.
 	const projectLibraries=projectLibraryIds(manifest.nativeLibraries);
 	// Per-library platform needs (lwIP IPv6, LVGL grid and blend formats); SDK
 	// entries are re-read from the repository catalog.
 	const libraryNeeds=validateFirmwareNativeLibraryNeeds(manifest.nativeLibraryNeeds,manifest.nativeLibraries,{arduino:manifest.arduino!==null&&manifest.arduino!==undefined});
-	const board=firmwareBoard(manifest.hardware ?? manifest.target);
+	const board=firmwareBoard(manifest.hardware);
 	check(board.id===manifest.target,'Frozen board identity disagrees with firmware target');
-	check(manifest.flashSizeMiB===undefined||manifest.flashSizeMiB===board.firmware.flashSizeMiB,'Firmware flash size disagrees with board profile');
-	if(manifest.memory!==undefined)check(JSON.stringify(manifest.memory)===JSON.stringify(resolveBoardMemory(board)),'Firmware memory disagrees with the frozen board profile');
-	let buildOptions,resolvedConfig;
-	if(manifest.buildOptions!==undefined) {
-		check(manifest.console!==undefined,'Firmware build options require a console descriptor');
-		buildOptions=validateFirmwareOptions(manifest.buildOptions,board,manifest.console);
-	}
-	if(manifest.console!==undefined) {
-		const expected=firmwareConsole(manifest.console?.transport,board);
-		check(Object.keys(manifest.console).length===Object.keys(expected).length&&Object.entries(expected).every(([key,value])=>manifest.console[key]===value),'Invalid firmware console descriptor');
-		const configFile=await assertFirmwareOutputPath(directory,join(directory,'build/config/sdkconfig.json'));
-		const config=JSON.parse(await readFile(configFile,'utf8'));
-		resolvedConfig=config;
-		validateFirmwareMemoryConfig(config,board);
-		validateFirmwareBuildConfig(config,board,expected,buildOptions);
-		if(buildOptions?.performance) {
-			const commands=await assertFirmwareOutputPath(directory,join(directory,'build/compile_commands.json'));
-			validateFirmwareHeapCommands(JSON.parse(await readFile(commands,'utf8')),buildOptions.performance);
-		}
-	}
+	check(manifest.flashSizeMiB===board.firmware.flashSizeMiB,'Firmware flash size disagrees with board profile');
+	check(JSON.stringify(manifest.memory)===JSON.stringify(resolveBoardMemory(board)),'Firmware memory disagrees with the frozen board profile');
+	const buildOptions=validateFirmwareOptions(manifest.buildOptions,board,manifest.console);
+	const expectedConsole=firmwareConsole(manifest.console?.transport,board);
+	check(Object.keys(manifest.console).length===Object.keys(expectedConsole).length&&Object.entries(expectedConsole).every(([key,value])=>manifest.console[key]===value),'Invalid firmware console descriptor');
+	const configFile=await assertFirmwareOutputPath(directory,join(directory,'build/config/sdkconfig.json'));
+	const resolvedConfig=JSON.parse(await readFile(configFile,'utf8'));
+	validateFirmwareMemoryConfig(resolvedConfig,board);
+	validateFirmwareBuildConfig(resolvedConfig,board,expectedConsole,buildOptions);
+	const commands=await assertFirmwareOutputPath(directory,join(directory,'build/compile_commands.json'));
+	validateFirmwareHeapCommands(JSON.parse(await readFile(commands,'utf8')),buildOptions.performance);
 	const layout=firmwareFlashLayout(manifest.flashLayout);
 	const [elf,image,merged,packageBytes]=await Promise.all(['firmware.elf','firmware.bin','firmware-merged.bin','application.uvm'].map(name=>readFile(join(directory,name))));
 	check(elf.subarray(0,4).equals(Buffer.from([127,69,76,70]))&&elf[4]===1&&elf[5]===1&&elf.readUInt16LE(18)===94,'Expected a little-endian 32-bit Xtensa ELF');
 	check(image[0]===0xe9,'Expected an ESP firmware image');
 	check(image.length<=layout.applicationBytes,'Application exceeds selected reference flash layout');
-	if(manifest.flashLayout!==undefined) {
-		const partitions=manifest.flashFiles.find(entry=>Number(entry.offset)===0x8000);
-		check(partitions,'Missing firmware partition table');
-		const partitionFile=await assertFirmwareOutputPath(directory,resolve(directory,partitions.file));
-		validateFirmwarePartitionLayout(await readFile(partitionFile),layout.name,manifest.storage??[],board.firmware.flashSizeMiB*1024*1024);
-	}
+	const partitions=manifest.flashFiles.find(entry=>Number(entry.offset)===0x8000);
+	check(partitions,'Missing firmware partition table');
+	const partitionFile=await assertFirmwareOutputPath(directory,resolve(directory,partitions.file));
+	validateFirmwarePartitionLayout(await readFile(partitionFile),layout.name,manifest.storage,board.firmware.flashSizeMiB*1024*1024);
 	check(image.length===manifest.applicationBytes&&elf.length===manifest.elfBytes&&merged.length===manifest.mergedBytes,'Artifact sizes disagree with manifest');
 	check(createHash('sha256').update(packageBytes).digest('hex')===manifest.packageSha256,'Compiled package identity changed');
 	const packageVersion=requireCurrentPackage(packageBytes);
 	// Fixed AOT firmware links a stripped image instead of the package. The device
 	// parses it without checksums, so it must be exactly the image derived from
 	// the verified package, inside an application the bootloader hashes on boot.
-	const fixedImage=manifest.packageValidation?.imageIntegrity===undefined?undefined:await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.fixed')));
-	const packageValidation=manifest.packageValidation===undefined?undefined:validateFirmwarePackageValidation(manifest.packageValidation,manifest.mode,packageBytes,fixedImage);
-	if(packageValidation?.imageIntegrity) {
+	const fixedImage=manifest.packageValidation.imageIntegrity===undefined?undefined:await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.fixed')));
+	const packageValidation=validateFirmwarePackageValidation(manifest.packageValidation,manifest.mode,packageBytes,fixedImage);
+	if(packageValidation.imageIntegrity) {
 		validateFirmwareImageHash(image,packageValidation);
-		validateFirmwareImageIntegrityConfig(resolvedConfig??JSON.parse(await readFile(await assertFirmwareOutputPath(directory,join(directory,'build/config/sdkconfig.json')),'utf8')),packageValidation);
+		validateFirmwareImageIntegrityConfig(resolvedConfig,packageValidation);
 	}
 	check(merged.subarray(0x10000,0x10000+image.length).equals(image),'Merged flash application differs from firmware.bin');
 	// Panic locations and C __FILE__ strings name build paths only by virtual
 	// root: no repository, cargo, Rust source or toolchain prefix remains.
-	const pathPrefixes=manifest.debug?.pathPrefixes===undefined?undefined:validateFirmwarePathPrefixes(manifest.debug.pathPrefixes,image,[
+	const pathPrefixes=validateFirmwarePathPrefixes(manifest.debug.pathPrefixes,image,[
 		root,tools.env?.CARGO_HOME,tools.rustc&&run(tools.rustc,['--print','sysroot'],tools.env).trim(),tools.env?.IDF_PATH,
 		...[tools.gcc,tools.clang].filter(Boolean).map(file=>resolve(dirname(file),'..','..')),
 	]);
 	let description,features,guiWidgets,driverSnapshots,fontValidation,audioDecoders,videoDecoder,derivedImage;
-	// Firmware from a current-version package is always checked against its
-	// verified description and must carry every current selection record.
+	// Firmware is always checked against its verified package description.
 	{
 		const hostTarget=process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target');
 		const {emitter}=await selectEmitter(hostTarget,manifest.mode==='aot'&&manifest.nativeDispatch==='fast-only'&&!manifest.legacyLowering,manifest);
@@ -257,30 +246,26 @@ export async function verifyFirmware(directory,tools) {
 			description=JSON.parse(run(emitter,[join(directory,'application.uvm'),'--describe',...derived,'--native-registry',join(directory,'native/native-registry.tsv')],process.env));
 			if(scratch)derivedImage=await readFile(join(scratch,'application.fixed'));
 		} finally {if(scratch)await rm(scratch,{recursive:true,force:true});}
-		// An absent or downgraded record would otherwise skip its link proof.
-		validateFirmwareManifestRecords(manifest,packageVersion,description);
-		if(manifest.hardware!==undefined)check(JSON.stringify(manifest.hardware)===JSON.stringify(description.application),'Frozen hardware configuration disagrees with the verified package');
-		if(manifest.fonts!==undefined)check(JSON.stringify(manifest.fonts)===JSON.stringify(description.fonts??[]),'Firmware font manifest disagrees with the verified package');
+		validateFirmwareManifestRecords(manifest,description);
+		check(JSON.stringify(manifest.hardware)===JSON.stringify(description.application),'Frozen hardware configuration disagrees with the verified package');
+		check(JSON.stringify(manifest.fonts)===JSON.stringify(description.fonts??[]),'Firmware font manifest disagrees with the verified package');
 		fontValidation=validateFirmwareFontValidation(manifest,description);
 		// The package carries exactly the faces a style can select.
 		if(manifest.fontSelection!==undefined)check(JSON.stringify(manifest.fontSelection)===JSON.stringify(validateFirmwareFontSelection(description)),'Firmware font selection disagrees with the verified package');
 		audioDecoders=validateAudioDecoderManifest(manifest.audioDecoders,description);
 		videoDecoder=validateVideoDecoderManifest(manifest.videoDecoder,description);
-		if(description.application?.boardPolicy)driverSnapshots=validateDriverSnapshots(manifest.driverPackages,description.application.boardPolicy.drivers);
-		if(manifest.features!==undefined)features=validateFirmwareFeatures(manifest.features,description);
-		if(Object.hasOwn(manifest,'guiWidgets'))guiWidgets=validateFirmwareWidgets(manifest.guiWidgets,description,{nativeLibraries:projectLibraries,libraryNeeds});
-		if(features?.filesystem)validateFirmwareHardware(description,{},manifest.console?.transport??'uart');
-		check(JSON.stringify(manifest.storage??[])===JSON.stringify(firmwareStorage(description,board.firmware.flashSizeMiB*1024*1024)),'Firmware storage disagrees with the verified package');
+		driverSnapshots=validateDriverSnapshots(manifest.driverPackages,description.application.boardPolicy.drivers);
+		features=validateFirmwareFeatures(manifest.features,description);
+		guiWidgets=validateFirmwareWidgets(manifest.guiWidgets,description,{nativeLibraries:projectLibraries,libraryNeeds});
+		if(features.filesystem)validateFirmwareHardware(description,{},manifest.console.transport);
+		check(JSON.stringify(manifest.storage)===JSON.stringify(firmwareStorage(description,board.firmware.flashSizeMiB*1024*1024)),'Firmware storage disagrees with the verified package');
 	}
 	if(fixedImage)validateFixedImageLink({application:image,fixedImage,packageBytes,derived:derivedImage,registration:await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.rs')),'utf8')});
-	if(manifest.cxxRuntime!==undefined) {
-		check(resolvedConfig,'C++ runtime policy requires resolved build configuration');
-		validateFirmwareCxxConfig(resolvedConfig,manifest.cxxRuntime,{nativeLibraries:projectLibraries,driverPackages:manifest.driverPackages,arduino:manifest.arduino!==null&&manifest.arduino!==undefined,canvas2d:guiWidgets?.canvas2d===true});
-	}
+	validateFirmwareCxxConfig(resolvedConfig,manifest.cxxRuntime,{nativeLibraries:projectLibraries,driverPackages:manifest.driverPackages,arduino:manifest.arduino!==null&&manifest.arduino!==undefined,canvas2d:guiWidgets?.canvas2d===true});
 	const fontCacheBytesPerInstance=validateFirmwareFontCacheBytes(manifest.fontCacheBytesPerInstance,features);
 	let externalBytes=0;const externalAssets=[];
-	if(features&&resolvedConfig)validateFirmwareProtocolConfig(resolvedConfig,features,manifest.networkSelection);
-	if(features&&resolvedConfig)validateFirmwareFilesystemConfig(resolvedConfig,features);
+	validateFirmwareProtocolConfig(resolvedConfig,features,manifest.networkSelection);
+	validateFirmwareFilesystemConfig(resolvedConfig,features);
 	if(manifest.externalAssetBytes) {
 		const assets=await readFile(join(directory,'assets.bin'));externalBytes=assets.length;
 		check(externalBytes===manifest.externalAssetBytes,'External flash asset length changed');
@@ -315,9 +300,8 @@ export async function verifyFirmware(directory,tools) {
 		check(Object.keys(measured).length===Object.keys(trial).length && Object.entries(measured).every(([k,v])=>trial[k]===v),
 			'Await trial placement, size or fingerprint changed');
 	}
-	if(manifest.runtimeExecution!==undefined)validateFirmwareRuntimeExecution(manifest.runtimeExecution,manifest.mode,symbols);
-	const cxxSymbols=manifest.cxxRuntime!==undefined?validateFirmwareCxxSymbols(symbols,manifest.cxxRuntime):undefined;
-	// Builds before fast-only fixed firmware keep their dual-dispatch native code.
+	validateFirmwareRuntimeExecution(manifest.runtimeExecution,manifest.mode,symbols);
+	const cxxSymbols=validateFirmwareCxxSymbols(symbols,manifest.cxxRuntime);
 	const {nativeDispatch,aotAbiVersion,legacyLowering}=manifest;
 	let aotHelpers,aotReachability,nativeAudit;
 	if(manifest.mode==='aot'||nativeDispatch!==undefined||aotAbiVersion!==undefined||legacyLowering!==undefined) {
@@ -327,7 +311,7 @@ export async function verifyFirmware(directory,tools) {
 		aotHelpers=firmwareAotHelpers(llvm,symbols);
 		validateFirmwareNativeDispatch(nativeDispatch,manifest.mode,{
 			symbols,packageVersion,aotAbiVersion,legacyLowering,llvm,
-			directCallsOnly:description?.directCallsOnly,registration,
+			directCallsOnly:description.directCallsOnly,registration,
 		});
 		if(aotAbiVersion===TYPED_AOT_ABI_VERSION) {
 			validateFirmwareInstructionCount(firmwareManifestOwnerTurn(manifest,description),llvm,registration);
@@ -349,95 +333,73 @@ export async function verifyFirmware(directory,tools) {
 	}
 	validateFirmwareCycleCollector(manifest,description,symbols);
 	if(manifest.ownerJobs!==undefined)validateFirmwareOwnerJobs(manifest,description,symbols);
-	if(manifest.entryScratch!==undefined)validateFirmwareEntryScratch(manifest,description,symbols);
-	if(manifest.nativeData!==undefined)validateFirmwareNativeData(manifest,description,symbols);
-	if(manifest.ownerTurn!==undefined) {
-		validateFirmwareOwnerTurn(manifest,description,symbols,firmwareDisassembler(nm,objdump,join(directory,'firmware.elf'),tools.env));
-	}
-	if(description)validateFirmwareFixedValueSymbols(manifest,description,symbols);
+	validateFirmwareEntryScratch(manifest,description,symbols);
+	validateFirmwareNativeData(manifest,description,symbols);
+	validateFirmwareOwnerTurn(manifest,description,symbols,firmwareDisassembler(nm,objdump,join(directory,'firmware.elf'),tools.env));
+	validateFirmwareFixedValueSymbols(manifest,description,symbols);
 	validateFirmwareMachineLibm(manifest,description,symbols);
 	// Absent-section readers replace the full parsers the verified image omits.
-	const fixedSections=manifest.fixedSections!==undefined?validateFirmwareFixedSections(manifest,description,symbols,
-		()=>run(objdump,['-t','-C','-j','.flash.rodata',join(directory,'firmware.elf')],tools.env)):undefined;
-	const hardwareValidators=packageValidation?validateFirmwareHardwareValidatorSymbols(symbols,packageValidation):undefined;
-	const executionValidators=packageValidation?.version>=2?validateFirmwareExecutionValidatorSymbols(symbols,packageValidation):undefined;
-	const fontValidators=fontValidation?validateFirmwareFontValidatorSymbols(symbols,fontValidation):undefined;
+	const fixedSections=validateFirmwareFixedSections(manifest,description,symbols,
+		()=>run(objdump,['-t','-C','-j','.flash.rodata',join(directory,'firmware.elf')],tools.env));
+	const hardwareValidators=validateFirmwareHardwareValidatorSymbols(symbols,packageValidation);
+	const executionValidators=validateFirmwareExecutionValidatorSymbols(symbols,packageValidation);
+	const fontValidators=validateFirmwareFontValidatorSymbols(symbols,fontValidation);
 	const threadingLinked=symbols.includes(' T uvm_thread_prepare');
-	if(Object.hasOwn(manifest.features??{},'threading')) {
-		check(threadingLinked===features.threading,'Linked application threading disagrees with package features');
-		if(features.threading) {
-			const stackPlan=firmwareThreadStacks({llvm:await readFile(join(directory,'application.ll'),'utf8'),object:await readFile(join(directory,'application.o')),runtimeArchive:await readFile(join(directory,'libuvm_esp32s3.a')),mode:manifest.mode});
-			check(JSON.stringify(stackPlan)===JSON.stringify(manifest.threadStacks),'Automatic thread stack plan disagrees with target metadata');
-			check((await readFile(join(directory,'project/main/uvm_thread_config.h'),'utf8'))===firmwareThreadStackHeader(stackPlan),'Generated thread stack allocations changed');
-			check(resolvedConfig?.FREERTOS_CHECK_STACKOVERFLOW_CANARY&&resolvedConfig?.FREERTOS_WATCHPOINT_END_OF_STACK,'Thread firmware must retain stack-overflow protection');
-		} else check(manifest.threadStacks===undefined,'Unused application threads must not declare stack allocations');
-	}
+	check(threadingLinked===features.threading,'Linked application threading disagrees with package features');
+	if(features.threading) {
+		const stackPlan=firmwareThreadStacks({llvm:await readFile(join(directory,'application.ll'),'utf8'),object:await readFile(join(directory,'application.o')),runtimeArchive:await readFile(join(directory,'libuvm_esp32s3.a')),mode:manifest.mode});
+		check(JSON.stringify(stackPlan)===JSON.stringify(manifest.threadStacks),'Automatic thread stack plan disagrees with target metadata');
+		check((await readFile(join(directory,'project/main/uvm_thread_config.h'),'utf8'))===firmwareThreadStackHeader(stackPlan),'Generated thread stack allocations changed');
+		check(resolvedConfig.FREERTOS_CHECK_STACKOVERFLOW_CANARY&&resolvedConfig.FREERTOS_WATCHPOINT_END_OF_STACK,'Thread firmware must retain stack-overflow protection');
+	} else check(manifest.threadStacks===undefined,'Unused application threads must not declare stack allocations');
 	const usbDfuLinked=symbols.includes(' T tud_dfu_runtime_reboot_to_dfu_cb');
-	if(buildOptions) {
-		check(usbDfuLinked===buildOptions.usbDfuOnBoot,'Linked USB DFU implementation disagrees with firmware build options');
-		if(buildOptions.usbDfuOnBoot)check(manifest.usbDfu?.version===USB_DFU_COMPONENT.version&&manifest.usbDfu?.sha256===USB_DFU_COMPONENT.sha256,'USB DFU dependency identity disagrees with the pinned component');
-		else check(manifest.usbDfu===undefined,'Disabled USB DFU must not declare a dependency');
-	}
+	check(usbDfuLinked===buildOptions.usbDfuOnBoot,'Linked USB DFU implementation disagrees with firmware build options');
+	if(buildOptions.usbDfuOnBoot)check(manifest.usbDfu?.version===USB_DFU_COMPONENT.version&&manifest.usbDfu?.sha256===USB_DFU_COMPONENT.sha256,'USB DFU dependency identity disagrees with the pinned component');
+	else check(manifest.usbDfu===undefined,'Disabled USB DFU must not declare a dependency');
 	const aotFunctions=(symbols.match(/\bT uvm_aot_fn_\d+/g)??[]).length;
 	check(manifest.mode==='aot'?aotFunctions>0:aotFunctions===0,'Native application symbols disagree with execution mode');
 	check(symbols.includes(' T uvm_firmware_main'),'Missing firmware host');
 	const linkedIo=validateFirmwareIoSymbols(symbols,manifest,description);
 	const lvglLinked=symbols.includes(' T lv_obj_create');
 	const guiLinked=symbols.includes(' T uvm_lvgl_create')&&lvglLinked;
-	if(features)check(guiLinked===features.gui,'Linked GUI renderer disagrees with package features');
-	else check(lvglLinked,'Missing LVGL implementation in legacy firmware');
-	// Older manifests predate selective factories/controls and may legitimately
-	// contain unused implementations. Apply absence checks only to new plans.
-	const driverSymbols=Object.hasOwn(manifest.features??{},'displayDriver')
-		?validateFirmwareDriverSymbols(symbols,features,{nativeLibraries:projectLibraries,driverSnapshots}):undefined;
-	const peripheralSymbols=Object.hasOwn(manifest.features??{},'peripheralDrivers')
-		?validateFirmwarePeripheralSymbols(symbols,features,{nativeLibraries:projectLibraries}):undefined;
-	const widgetSymbols=guiWidgets!==undefined
-		?validateFirmwareWidgetSymbols(symbols,guiWidgets,{nativeLibraries:projectLibraries}):undefined;
-	if(videoDecoder)validateVideoDecoderSymbols(symbols,videoDecoder,{nativeLibraries:projectLibraries});
-	if(audioDecoders)validateAudioDecoderSymbols(symbols,audioDecoders,{nativeLibraries:projectLibraries});
+	check(guiLinked===features.gui,'Linked GUI renderer disagrees with package features');
+	const driverSymbols=validateFirmwareDriverSymbols(symbols,features,{nativeLibraries:projectLibraries,driverSnapshots});
+	const peripheralSymbols=validateFirmwarePeripheralSymbols(symbols,features,{nativeLibraries:projectLibraries});
+	const widgetSymbols=validateFirmwareWidgetSymbols(symbols,guiWidgets,{nativeLibraries:projectLibraries});
+	validateVideoDecoderSymbols(symbols,videoDecoder,{nativeLibraries:projectLibraries});
+	validateAudioDecoderSymbols(symbols,audioDecoders,{nativeLibraries:projectLibraries});
 	const nativeFunctions=(symbols.match(/\bT uvm_library_[A-Za-z0-9_]+/g)??[]).length;
-	// Version 2 network selections link the HTTP server only for HTTP server
-	// imports and check that separately; older manifests always linked it.
-	const serverAlwaysLinked=manifest.networkSelection===undefined||manifest.networkSelection.version===1;
-	const networkingLinked=['uvm_network_submit','uvm_network_acknowledge','esp_wifi_start',...(serverAlwaysLinked?['httpd_start']:[])].every(name=>symbols.includes(` T ${name}`));
-	// Version 3 selections also bound the Wi-Fi event queue's data size.
-	const sizedNetworkSymbols=manifest.networkSelection?.version>=3?run(nm,['-C','-S','--defined-only',join(directory,'firmware.elf')],tools.env):undefined;
-	if(manifest.networkSelection!==undefined)validateFirmwareNetworkSelection(manifest.networkSelection,features,symbols,{nativeImports:description?.nativeImports??[],nativeLibraries:projectLibraries,libraryNeeds,sizedSymbols:sizedNetworkSymbols});
-	if(features) {
-		check(symbols.includes(' T uvm_network_submit')===features.network,'Linked networking adapter disagrees with package features');
-		check(symbols.includes(' T uvm_filesystem_submit')===features.filesystem,'Linked filesystem adapter disagrees with package features');
-		if(Object.hasOwn(manifest.features??{},'audio')) {
-			check(symbols.includes(' T uvm_audio_submit')===features.audio,'Linked audio adapter disagrees with package features');
-			const audioDriver=driverSnapshots?.find(item=>item.kind==='audio');
-			if(features.audio)check(audioDriver&&symbols.includes(` T ${audioDriver.manifest.platforms.esp32s3.factory}`),'Missing selected audio driver factory');
-			else check(!/\b[ Tt] (?:uvm_audio_|es8311_codec_new)/.test(symbols),'Unused native audio implementation was linked');
-		}
-		validateFirmwareFlashSelection(layout.name,features,{audioDecoders,videoDecoder});
-	}
+	const networkingLinked=['uvm_network_submit','uvm_network_acknowledge','esp_wifi_start'].every(name=>symbols.includes(` T ${name}`));
+	// The selection covers the HTTP server and also bounds the Wi-Fi event queue's data size.
+	if(features.network)validateFirmwareNetworkSelection(manifest.networkSelection,features,symbols,{nativeImports:description.nativeImports??[],nativeLibraries:projectLibraries,libraryNeeds,
+		sizedSymbols:run(nm,['-C','-S','--defined-only',join(directory,'firmware.elf')],tools.env)});
+	else check(manifest.networkSelection===undefined,'Unexpected network selection for firmware without networking');
+	check(symbols.includes(' T uvm_network_submit')===features.network,'Linked networking adapter disagrees with package features');
+	check(symbols.includes(' T uvm_filesystem_submit')===features.filesystem,'Linked filesystem adapter disagrees with package features');
+	check(symbols.includes(' T uvm_audio_submit')===features.audio,'Linked audio adapter disagrees with package features');
+	const audioDriver=driverSnapshots?.find(item=>item.kind==='audio');
+	if(features.audio)check(audioDriver&&symbols.includes(` T ${audioDriver.manifest.platforms.esp32s3.factory}`),'Missing selected audio driver factory');
+	else check(!/\b[ Tt] (?:uvm_audio_|es8311_codec_new)/.test(symbols),'Unused native audio implementation was linked');
+	validateFirmwareFlashSelection(layout.name,features,{audioDecoders,videoDecoder});
 	if(layout.name==='network-4m')check(networkingLinked,'Missing linked ESP networking backend');
-	// UVM37 firmware reads compiled widget records and typed native results, so
-	// neither JSON parser may be linked. Manifests from that builder record testMode.
-	if(Object.hasOwn(manifest,'testMode')) {
-		check(!/\bserde_json::/.test(symbols),'Firmware must not link serde_json');
-		if(!projectLibraries.length)check(!/\b[Tt] cJSON_/.test(symbols),'Firmware must not link cJSON');
-		// The text command parser and host-protocol frames serve only the
-		// --test-mode tester; ordinary firmware uses typed lifecycle calls.
-		// Match functions, not generic Vec helpers that identical-code folding
-		// may name after a protocol type.
-		const tester=/ (?:uvm_runtime::protocol::(?:error_)?frame|<uvm_runtime::protocol::Snapshot>::encode|<uvm_runtime::Runtime>::(?:command_without_snapshot|snapshot)|uvm_console_write)\r?$/m.test(symbols);
-		check(tester===Boolean(manifest.testMode),manifest.testMode?'Test-mode firmware is missing its host-protocol commands':'Ordinary firmware must not link test-mode commands or host-protocol frames');
-		// Neither build links the runtime's `simulation` inputs (injected pins,
-		// encoder edges, simulated generators, loopback wires).
-		check(!/ <?uvm_runtime::[^\r\n]*\b(?:rmt_loopback|advance_generators|generator_edges|encoder_edges|encoder_input|peripheral_command|simulate|set_input)\b/.test(symbols),'Firmware must not link simulator peripheral inputs');
-	}
+	// Firmware reads compiled widget records and typed native results, so
+	// neither JSON parser may be linked.
+	check(!/\bserde_json::/.test(symbols),'Firmware must not link serde_json');
+	if(!projectLibraries.length)check(!/\b[Tt] cJSON_/.test(symbols),'Firmware must not link cJSON');
+	// The text command parser and host-protocol frames serve only the
+	// --test-mode tester; ordinary firmware uses typed lifecycle calls.
+	// Match functions, not generic Vec helpers that identical-code folding
+	// may name after a protocol type.
+	const tester=/ (?:uvm_runtime::protocol::(?:error_)?frame|<uvm_runtime::protocol::Snapshot>::encode|<uvm_runtime::Runtime>::(?:command_without_snapshot|snapshot)|uvm_console_write)\r?$/m.test(symbols);
+	check(tester===Boolean(manifest.testMode),manifest.testMode?'Test-mode firmware is missing its host-protocol commands':'Ordinary firmware must not link test-mode commands or host-protocol frames');
+	// Neither build links the runtime's `simulation` inputs (injected pins,
+	// encoder edges, simulated generators, loopback wires).
+	check(!/ <?uvm_runtime::[^\r\n]*\b(?:rmt_loopback|advance_generators|generator_edges|encoder_edges|encoder_input|peripheral_command|simulate|set_input)\b/.test(symbols),'Firmware must not link simulator peripheral inputs');
 	validateTestControlSymbols(manifest, symbols);
 	// Only test and profiling builds read console commands; production
 	// firmware links no console reader, command list or console reboot.
-	if(Object.hasOwn(manifest,'consoleInput')) {
-		const reader=/ [Tt] uvm_console_(?:read|commands)\r?$/m.test(symbols);
-		check(reader===manifest.consoleInput,manifest.consoleInput?'Test or profiling firmware is missing its console command reader':'Production firmware must not read console input');
-	}
+	const reader=/ [Tt] uvm_console_(?:read|commands)\r?$/m.test(symbols);
+	check(reader===manifest.consoleInput,manifest.consoleInput?'Test or profiling firmware is missing its console command reader':'Production firmware must not read console input');
 	if(manifest.nativeLibraries.length)check(nativeFunctions>0,'Missing imported native library wrappers');
 	const tftImplementationLinked=symbols.includes(' T TFT_eSPI::fillRect(')&&symbols.includes(' T TFT_eSPI::init(');
 	if(manifest.nativeLibraries.includes('tft-espi'))check(tftImplementationLinked,'Missing actual upstream TFT_eSPI methods');

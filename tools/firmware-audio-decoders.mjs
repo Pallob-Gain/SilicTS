@@ -21,7 +21,7 @@ const files = {
 	'lib/esp32s3/libesp_audio_codec.a': 'dc511e7ac323fd7a32a50ecb022608ec21a2e4eab3b5e075cf7fa1478612293c',
 };
 
-/** Versioned separately from firmware.features for existing upload manifests. */
+/** Recorded in the manifest beside firmware.features. */
 export function firmwareAudioDecoders(description) {
 	const names = new Set((description.nativeImports ?? []).map(binding => binding.name));
 	const codecs = ['mp3', 'aac'].filter(codec => names.has(`silicts.audio.${codec}.open`));
@@ -37,7 +37,6 @@ export function validateAudioDecoderSelection(selection) {
 }
 export function validateAudioDecoderManifest(manifest, description) {
 	const expected = firmwareAudioDecoders(description);
-	if (manifest === undefined && !expected.codecs.length) return undefined;
 	validateAudioDecoderSelection(manifest);
 	if (JSON.stringify(manifest.codecs) !== JSON.stringify(expected.codecs)) throw new Error('Audio decoders disagree with the verified package');
 	if (expected.codecs.length) {

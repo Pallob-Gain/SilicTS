@@ -279,7 +279,7 @@ These features select at least UVM4 and work in startup, click handlers, and UAR
 
 ## Logging
 
-Use global `console.log(...)` for ordinary messages and `console.error(...)` for error-level messages. No import is required. Calls accept zero or more supported runtime values, including Error values, received buffers, and UVM13 ordinary objects/arrays. Values typed `any` still must come from supported operations; the annotation does not add JavaScript APIs. UVM13 distinguishes `undefined` from `null` and prints `undefined`; older packages retain their historical null representation. See [console and runtime status](error-handling.md#console-and-runtime-status). Logging is available in startup and event handlers, including UART data/readable callbacks. UART `write(...)` sends serial bytes separately from diagnostic logs.
+Use global `console.log(...)` for ordinary messages and `console.error(...)` for error-level messages. No import is required. Calls accept zero or more supported runtime values, including Error values, received buffers, and UVM13 ordinary objects/arrays. Values typed `any` still must come from supported operations; the annotation does not add JavaScript APIs. `undefined` is distinct from `null` and prints as `undefined`. See [console and runtime status](error-handling.md#console-and-runtime-status). Logging is available in startup and event handlers, including UART data/readable callbacks. UART `write(...)` sends serial bytes separately from diagnostic logs.
 
 ```ts
 console.log('Count:', 3, true, null);

@@ -1,7 +1,6 @@
 // SilicTS firmware dependency selection. Project license not yet selected.
-// Consume verified package metadata, preserving implicit touch in older packages.
+// Consume verified package metadata.
 import { TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
-import { firmwareLegacyTouch } from './firmware-boards.mjs';
 import { resolveHardwareBoard, usesOnboardDisplay } from '../hardware/catalog.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +8,6 @@ import { nativeDriver } from '../hardware/drivers.mjs';
 import { validateAudioDecoderSelection } from './firmware-audio-decoders.mjs';
 import { validateVideoDecoderSelection } from './firmware-video.mjs';
 import { PLATFORM_NEEDS, SDK_LIBRARY_PREFIX, libraryPlatformNeeds, sdkLibraries } from '../compiler/libraries.mjs';
-import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 const platformSources = fileURLToPath(new URL('../platforms/esp32s3/main/', import.meta.url));
 
 export function firmwareDriverPackages(features, { project, policies = [] } = {}) {
@@ -91,7 +89,7 @@ export function firmwareFeatures(description) {
 		audio: (description.nativeImports ?? []).some(binding => binding.name.startsWith('silicts.audio.')),
 		audioDriver: hardware?.audio?.driver ?? null,
 		displayDriver: hardware?.display?.driver ?? null,
-		touchDriver: hardware?.display ? (hardware.touch ?? firmwareLegacyTouch(hardware))?.driver ?? null : null,
+		touchDriver: hardware?.display ? hardware.touch?.driver ?? null : null,
 		network: required.size > 0,
 		networkApis: [...required].sort(),
 		filesystem: (description.nativeImports ?? []).some(binding => binding.name.startsWith('silicts.fs.')),
@@ -104,40 +102,23 @@ export function firmwareFeatures(description) {
 
 export function validateFirmwareFeatures(features, description) {
 	const expected = firmwareFeatures(description);
-	const legacyKeys = ['gui', 'network', 'networkApis'];
-	const filesystemKeys = [...legacyKeys, 'filesystem', 'filesystemDrivers'];
-	const driverKeys = [...filesystemKeys, 'displayDriver', 'touchDriver'];
-	const peripheralKeys = [...driverKeys, 'peripheralDrivers'];
-	const threadKeys = [...peripheralKeys, 'threading'];
 	const keys = features && typeof features === 'object' ? Object.keys(features) : [];
-	const schema = keys.length === 3 ? legacyKeys : keys.length === 5 ? filesystemKeys : keys.length === 7 ? driverKeys : keys.length === 8 ? peripheralKeys : keys.length === 9 ? threadKeys : Object.keys(expected);
-	if (!features || typeof features !== 'object' || Array.isArray(features)
-		|| keys.length !== schema.length || schema.some(key => !Object.hasOwn(features, key))
-		|| features.gui !== expected.gui || features.network !== expected.network
-		|| JSON.stringify(features.networkApis) !== JSON.stringify(expected.networkApis)
-		|| (features.filesystem ?? false) !== expected.filesystem
-		|| JSON.stringify(features.filesystemDrivers ?? []) !== JSON.stringify(expected.filesystemDrivers)
-		|| (keys.length >= 7 && (features.displayDriver !== expected.displayDriver || features.touchDriver !== expected.touchDriver))
-		|| (keys.length >= 8 && JSON.stringify(features.peripheralDrivers) !== JSON.stringify(expected.peripheralDrivers))
-		|| (features.threading ?? false) !== expected.threading
-		|| (features.audio ?? false) !== expected.audio || (features.audioDriver ?? null) !== expected.audioDriver) {
+	if (!features || Array.isArray(features) || keys.length !== Object.keys(expected).length
+		|| Object.entries(expected).some(([key, value]) => JSON.stringify(features[key]) !== JSON.stringify(value))) {
 		throw new Error('Firmware features disagree with the verified package');
 	}
 	return expected;
 }
 
-// Versioned native network pruning policy; retained separately from the legacy
-// feature schema so previously built firmware manifests remain uploadable.
-// Version 2 adds `httpServer`: linked HTTP server operations (`http`), WebSocket
-// upgrades of their requests (`ws`) or an HTTPS listener (`tls.httpListen`)
-// select the esp_http_server group. TLS streams alone do not. Version 1
-// manifests predate the choice; their firmware always linked the server.
-// Version 3 adds the TLS server role and IPv6: `tlsServer` (tls.listen,
-// tls.accept or tls.httpListen) selects mbedTLS's server role, `httpsServer`
-// (tls.httpListen) esp_https_server. The SDK network API is IPv4-only, so lwIP
-// omits IPv6 unless a linked native library needs it; `ipv6NeededBy` names
-// those libraries (`libraryNeeds` from platformNeededBy's input), which is the
-// reason `ipv6` is true. Version 2 firmware linked both TLS roles and IPv6.
+// Native network pruning policy, kept apart from the feature record because the
+// linked native libraries also decide it. `httpServer`: linked HTTP server
+// operations (`http`), WebSocket upgrades of their requests (`ws`) or an HTTPS
+// listener (`tls.httpListen`) select the esp_http_server group. TLS streams
+// alone do not. `tlsServer` (tls.listen, tls.accept or tls.httpListen) selects
+// mbedTLS's server role, `httpsServer` (tls.httpListen) esp_https_server. The
+// SDK network API is IPv4-only, so lwIP omits IPv6 unless a linked native
+// library needs it; `ipv6NeededBy` names those libraries (`libraryNeeds` from
+// platformNeededBy's input), which is the reason `ipv6` is true.
 export function firmwareNetworkSelection(features, nativeImports = [], libraryNeeds = []) {
 	const apis = features.networkApis ?? [];
 	const imported = name => nativeImports.some(binding => binding.name === name);
@@ -167,11 +148,9 @@ export function platformNeededBy(libraryNeeds, need) {
 // against the linked libraries. An undeclared library must keep everything.
 // SDK libraries are compared with the repository catalog; a project library's
 // declaration is recorded from its binding manifest, like driver snapshots.
-// Manifests from before the record treat every library as undeclared.
 export function validateFirmwareNativeLibraryNeeds(records, nativeLibraries, { sdk, arduino = false } = {}) {
 	if (!Array.isArray(nativeLibraries) || nativeLibraries.some(id => typeof id !== 'string')) throw new Error('Invalid linked native libraries');
 	const ids = [...new Set(nativeLibraries)].sort();
-	if (records === undefined) return ids.map(id => ({ id, declared: false, needs: [...PLATFORM_NEEDS] }));
 	if (!Array.isArray(records) || records.length !== ids.length || records.some((record, index) => record?.id !== ids[index]
 		|| Object.keys(record).length !== 3 || typeof record.declared !== 'boolean' || !Array.isArray(record.needs)
 		|| record.needs.some(need => !PLATFORM_NEEDS.includes(need)) || new Set(record.needs).size !== record.needs.length
@@ -616,7 +595,7 @@ function validateLinkedResources(symbols, readFlashSymbols) {
 // readers stay out of line, so the retained ones are the positive control.
 export function validateFirmwareFixedSections(manifest, description, symbols, readFlashSymbols) {
 	const expected = firmwareFixedSections(manifest.mode === 'aot' ? manifest : undefined, description);
-	if (JSON.stringify(manifest.fixedSections ?? { version: 1, omitted: [] }) !== JSON.stringify(expected))
+	if (JSON.stringify(manifest.fixedSections) !== JSON.stringify(expected))
 		throw new Error('Fixed section readers disagree with the verified package');
 	if (manifest.mode !== 'aot') return expected;
 	if (typeof symbols !== 'string') throw new Error('Fixed section validation requires linked symbols');
@@ -771,45 +750,49 @@ export function validateFirmwareNativeData(manifest, description, symbols) {
 }
 
 // Records the current builder writes into every firmware.json. Each is the
-// input of a check in verify-firmware that an older manifest omits.
+// input of a check in verify-firmware.
 const CURRENT_FIRMWARE_RECORDS = Object.freeze([
 	'flashLayout', 'console', 'driverPackages', 'packageValidation', 'cxxRuntime', 'runtimeExecution', 'buildOptions',
 	'testMode', 'consoleInput', 'features', 'cycleCollector', 'entryScratch', 'ownerTurn', 'fixedSections',
 	'nativeLibraryNeeds', 'nativeData', 'audioDecoders', 'videoDecoder', 'guiWidgets', 'fonts', 'fontValidation',
-	'fontCacheBytesPerInstance', 'storage',
+	'fontCacheBytesPerInstance', 'storage', 'memory', 'flashSizeMiB', 'hardware',
 ]);
 
-/**
- * Firmware built from a current-version package carries every selection
- * record the current builder writes, at its current version. verify-firmware
- * reads an absent or older record as an older manifest and skips the proof
- * that the linked image matches the verified package, so a missing or
- * downgraded record is rejected instead. Records written only for some
- * packages are required exactly when the verified description selects them.
- * Older package versions keep their optional records. Returns whether the
- * current rules applied.
- */
-export function validateFirmwareManifestRecords(manifest, packageVersion, description) {
-	if (packageVersion !== CURRENT_PACKAGE_VERSION) return false;
-	if (!manifest || typeof manifest !== 'object' || !description || typeof description !== 'object')
-		throw new Error('Current firmware verification requires the verified package description');
-	const aot = manifest.mode === 'aot', lowering = aot ? manifest : undefined, features = firmwareFeatures(description);
-	const required = [...CURRENT_FIRMWARE_RECORDS];
-	if (aot) required.push('nativeDispatch', 'aotAbiVersion', 'legacyLowering');
-	if (description.application?.boardPolicy) required.push('hardware');
-	if (firmwareOwnerJobs(lowering, description)) required.push('ownerJobs');
-	if (firmwareIoSelection(lowering, description, manifest.nativeLibraries)) required.push('ioSelection');
-	if (features.network) required.push('networkSelection');
-	if (description.fonts?.length) required.push('fontSelection');
-	const missing = required.filter(name => manifest[name] === undefined);
-	if (manifest.debug?.pathPrefixes === undefined) missing.push('debug.pathPrefixes');
-	// Versioned records whose verifiers still accept an older layout.
-	if (manifest.packageValidation !== undefined && manifest.packageValidation?.version !== (aot ? 3 : 2)) missing.push('packageValidation version ' + (aot ? 3 : 2));
-	if (manifest.networkSelection !== undefined && manifest.networkSelection?.version !== 3) missing.push('networkSelection version 3');
-	if (manifest.guiWidgets !== undefined && manifest.guiWidgets !== null && manifest.guiWidgets?.version !== 2) missing.push('guiWidgets version 2');
+function requireRecords(missing) {
 	if (missing.length)
 		throw new Error(`Firmware manifest lacks current selection records (${missing.join(', ')}); rebuild the firmware`);
-	return true;
+}
+
+/**
+ * Require every record the builder writes for any package, at its current
+ * version. verify-firmware runs this before it reads any other field, so a
+ * missing or downgraded record is rejected instead of skipping the proof that
+ * the linked image matches the verified package.
+ */
+export function validateFirmwareBaseRecords(manifest) {
+	if (!manifest || typeof manifest !== 'object') throw new Error('Invalid firmware manifest');
+	const aot = manifest.mode === 'aot', required = [...CURRENT_FIRMWARE_RECORDS];
+	if (aot) required.push('nativeDispatch', 'aotAbiVersion', 'legacyLowering');
+	const missing = required.filter(name => manifest[name] === undefined);
+	if (manifest.debug?.pathPrefixes === undefined) missing.push('debug.pathPrefixes');
+	const policy = aot ? 3 : 2;
+	if (manifest.packageValidation !== undefined && manifest.packageValidation?.version !== policy) missing.push('packageValidation version ' + policy);
+	if (manifest.networkSelection !== undefined && manifest.networkSelection?.version !== 3) missing.push('networkSelection version 3');
+	if (manifest.guiWidgets !== undefined && manifest.guiWidgets !== null && manifest.guiWidgets?.version !== 2) missing.push('guiWidgets version 2');
+	requireRecords(missing);
+}
+
+/** Also require the records that only some packages select. */
+export function validateFirmwareManifestRecords(manifest, description) {
+	if (!description || typeof description !== 'object')
+		throw new Error('Firmware verification requires the verified package description');
+	validateFirmwareBaseRecords(manifest);
+	const lowering = manifest.mode === 'aot' ? manifest : undefined, required = [];
+	if (firmwareOwnerJobs(lowering, description)) required.push('ownerJobs');
+	if (firmwareIoSelection(lowering, description, manifest.nativeLibraries)) required.push('ioSelection');
+	if (firmwareFeatures(description).network) required.push('networkSelection');
+	if (description.fonts?.length) required.push('fontSelection');
+	requireRecords(required.filter(name => manifest[name] === undefined));
 }
 
 export function firmwareComponents(features, { arduino = false, usbDfu = false, nativeLibraries = [], nativeImports = [], lowering, nativeDataProof, valueOperations = [], languageFeatures = [], project, policies = [], audioDecoders, videoDecoder } = {}) {
@@ -866,7 +849,7 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 	// Typed native metadata: async device replies and synchronous resource info.
 	if (firmwareNativeData(features, nativeImports, lowering, nativeDataProof)) cargoFeatures.push('native-data');
 	// SSR does not require a network or display. Select its native snapshot engine
-	// from verified reachable imports without changing older manifest schemas.
+	// from verified reachable imports.
 	if (nativeImports.some(binding => binding.name === 'silicts.ssr.snapshot')) cargoFeatures.push('ssr');
 	if (features.threading) {
 		sources.push('uvm_thread.c');

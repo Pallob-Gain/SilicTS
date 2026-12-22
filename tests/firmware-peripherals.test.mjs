@@ -73,14 +73,10 @@ test('firmware reserves both quadrature phase pins against external native libra
 	}
 });
 
-test('new manifests verify exact peripheral requirements; old manifests remain verifiable', () => {
+test('manifests declare the exact peripheral requirements', () => {
 	const description = describe(['encoder', 'encoder-generator']);
 	const expected = firmwareFeatures(description);
 	assert.deepEqual(validateFirmwareFeatures(expected, description), expected);
-	const { threading, peripheralDrivers, audio, audioDriver, ...seven } = expected;
-	const { displayDriver, touchDriver, ...five } = seven;
-	const { filesystem, filesystemDrivers, ...three } = five;
-	for (const old of [three, five, seven]) assert.deepEqual(validateFirmwareFeatures(old, description), expected);
 	for (const selection of [[], ['pcnt'], ['rmt', 'pcnt'], ['pcnt', 'pcnt', 'rmt'], ['unknown'], undefined]) {
 		assert.throws(() => validateFirmwareFeatures({ ...expected, peripheralDrivers: selection }, description), /disagree/);
 	}

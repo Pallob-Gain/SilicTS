@@ -139,7 +139,6 @@ test('board console defaults expose UART0 while generated headers retain board w
 	}
 	assert.match(firmwareBoardHeader(firmwareBoard(targets[0])), /UVM_BOARD_BACKLIGHT_PIN \(-1\)/);
 	assert.match(firmwareBoardHeader(firmwareBoard(targets[1])), /UVM_BOARD_BACKLIGHT_PIN \(45\)/);
-	assert.match(firmwareBoardHeader(firmwareBoard(targets[1])), /UVM_BOARD_TOUCH_ADDRESS \(56\)/);
 });
 
 test('generated firmware config selects exactly one console and the board flash size', async () => {

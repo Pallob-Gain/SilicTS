@@ -73,7 +73,6 @@ bind generates exact-width ABI2 C/C++ bindings; targets default to host. Use --a
 bind --sdk binds a std module's library in place beside its header under sdk/ (names start with silicts-, which projects cannot use).
 --assets embedded is the default; external writes image and font sidecars beside the package in assets/.
 --public-dir adds raw web resources at their relative URL paths; --assets also selects their storage.
-Legacy direct App.tsx compilation remains available without --target.
 run opens the native Rust GTK4 simulator; display-free apps without UARTs run without a window.
 --gui opens the simulator hardware panel even for an application without a display.
 --headless prints JSON snapshots. inspect validates and describes a package without running startup.
@@ -444,7 +443,7 @@ async function main() {
 		return;
 	}
 	const packageInfo = await stat(options.input); // Check without allocating an unbounded file buffer.
-	if (!packageInfo.isFile() || packageInfo.size > 8 * 1024 * 1024) throw new Error("Package must be a regular file no larger than 8 MiB (1 MiB for UVM1–4)");
+	if (!packageInfo.isFile() || packageInfo.size > 8 * 1024 * 1024) throw new Error("Package must be a regular file no larger than 8 MiB");
 	if (options.command === "run") await checkRunPackage(options.input);
 	const executable = runtimeExecutable(options);
 	// Native library signatures (SDK and the current project's bind/add) let the

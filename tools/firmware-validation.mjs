@@ -4,7 +4,7 @@ import { lstat, mkdir, open, readFile, readdir, writeFile } from 'node:fs/promis
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { resolveHardwareChip, validateHardwareConfig, usesOnboardDisplay } from '../hardware/catalog.mjs';
 import { resolveDriver } from '../hardware/drivers.mjs';
-import { firmwareBoard, firmwareConsole, firmwareLegacyTouch } from './firmware-boards.mjs';
+import { firmwareBoard, firmwareConsole } from './firmware-boards.mjs';
 
 export const MAX_FIRMWARE_PACKAGE_BYTES=8*1024*1024;
 const markerText='uvm-firmware-v1\n';
@@ -100,11 +100,9 @@ export function validateFirmwareHardware(description,native={},consoleMode='uart
 		pins.add(console.tx);pins.add(console.rx);
 	}
 	const onboard=usesOnboardDisplay(board,validated.display,validated.buses);
-	const legacyTouch=firmwareLegacyTouch({...hardware,display:validated.display,buses:validated.buses},board);
 	if(onboard) {
 		if(board.defaultDisplay.backlightPin!==undefined)pins.add(board.defaultDisplay.backlightPin);
 	}
-	if(legacyTouch)for(const key of ['sda','scl','reset','interrupt'])pins.add(legacyTouch[key]);
 	const claimed=new Set();
 	if(!Array.isArray(native.claimedPins??[]))throw new Error('Native GPIO claims must be an array');
 	for(const pin of native.claimedPins??[]){
@@ -116,7 +114,6 @@ export function validateFirmwareHardware(description,native={},consoleMode='uart
 	const controllers=new Set([...validated.buses.map(bus=>`${bus.kind}:${bus.port}`),...(validated.uarts??[]).map(uart=>`uart:${uart.port}`)]);
 	for(const drive of validated.drives??[])if(drive.connection)controllers.add(`${drive.connection.kind}:${drive.connection.port}`);
 	if(console.transport==='uart')controllers.add(`uart:${console.port}`);
-	if(legacyTouch)controllers.add(`i2c:${legacyTouch.port}`);
 	const claimedControllers=new Set(),chip=resolveHardwareChip(hardware);
 	if(!Array.isArray(native.claimedControllers??[]))throw new Error('Native controller claims must be an array');
 	for(const controller of native.claimedControllers??[]){

@@ -351,9 +351,8 @@ test('thread implementation is selected only by linked thread imports and verifi
 	assert.ok(components.cargoFeatures.includes('threading'));
 	assert.equal(enabled.gui || enabled.network || enabled.filesystem, false);
 	assert.throws(() => validateFirmwareFeatures({ ...enabled, threading: false }, description), /disagree/);
-	const { threading, audio, audioDriver, ...legacy } = omitted;
-	assert.deepEqual(validateFirmwareFeatures(legacy, {}), firmwareFeatures({}));
-	assert.throws(() => validateFirmwareFeatures(legacy, description), /disagree/);
+	const { threading, ...missing } = omitted;
+	assert.throws(() => validateFirmwareFeatures(missing, {}), /disagree/);
 });
 
 

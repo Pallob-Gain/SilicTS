@@ -6,7 +6,7 @@ const layouts = Object.freeze({
 	'media-6m': Object.freeze({ name: 'media-6m', applicationOffset: 0x10000, applicationBytes: 0x600000, assetsOffset: 0x610000, assetsBytes: 0x1f0000 }),
 	'network-4m': Object.freeze({ name: 'network-4m', applicationOffset: 0x10000, applicationBytes: 0x400000, assetsOffset: 0x410000, assetsBytes: 0x3f0000 }),
 });
-export function firmwareFlashLayout(name = 'reference-3m') {
+export function firmwareFlashLayout(name) {
 	if (typeof name !== 'string' || !Object.hasOwn(layouts, name)) throw new Error(`Unknown reference firmware flash layout: ${name}`);
 	return layouts[name];
 }

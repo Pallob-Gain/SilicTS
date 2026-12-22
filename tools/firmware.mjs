@@ -292,9 +292,6 @@ export async function buildFirmware(options) {
 		await copyFile(videoDependency.license,join(directory,'licenses','esp_new_jpeg-LICENSE'));
 	}
 	const cargoFeatures=[];
-	// Old packages have no font table. Only that compatibility path embeds the
-	// renderer's pinned builtins; new GUI packages supply their selected faces.
-	if(gui&&!(description.fonts?.length))cargoFeatures.push('legacy-fonts');
 	await writeFile(join(directory,'drivers.json'),JSON.stringify(selectedDrivers.map(({driver})=>driverSnapshot(driver)),null,'\t')+'\n');
 	// Diagnostic features, and whether the build reads console commands (the
 	// Cargo console-input feature and the UVM_CONSOLE_INPUT C define together).
@@ -461,7 +458,7 @@ export async function buildFirmware(options) {
 	// remain byte-identical to the corresponding individual flash artifact.
 	run(tools.python,['-m','esptool','--chip','esp32s3','merge_bin','-o',mergedBin,'--flash_mode','keep','--flash_freq','keep','--flash_size','keep',...imageArgs],{env:tools.env});
 	const manifest={format:'uvm-firmware-v1',target:board.id,mode,flashLayout:layout.name,backend:mode==='aot'?'llvm':'bytecode',idf:'5.5.1',arduino:native.needsArduino?'3.3.0':null,board:board.name,memory:resolveBoardMemory(board),flashSizeMiB:board.firmware.flashSizeMiB,console:consoleConfig,packageSha256:createHash('sha256').update(binary).digest('hex'),packageBytes:binary.length,elfBytes:(await stat(elf)).size,applicationBytes:(await stat(appBin)).size,mergedBytes:(await stat(mergedBin)).size,externalAssetBytes:assetData.bytes,nativeLibraries:native.libraries,flashFiles:[...Object.entries(flash.flash_files).map(([offset,file])=>({offset,file:relative(directory,resolve(build,file)).replaceAll('\\','/')})),...(assetData.bytes?[{offset:assetsOffset,file:'assets.bin'}]:[])],physicalValidation:false};
-	if(description.application?.boardPolicy)manifest.hardware=description.application;
+	manifest.hardware=description.application;
 	manifest.driverPackages=selectedDrivers.map(({driver})=>driverSnapshot(driver));
 	manifest.packageValidation=packageValidation;
 	manifest.cxxRuntime=cxxRuntime;
