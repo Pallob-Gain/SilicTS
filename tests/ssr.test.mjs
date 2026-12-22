@@ -80,9 +80,28 @@ test('unsafe literal URLs and invalid literal Boolean attributes fail before com
 	}
 	assert.throws(() => lowerHtmlSource(`/** @jsxImportSource @silicts/ssr */\nexport function App() { return <input disabled="false"/>; }`, 'app.jsx', () => undefined), /Boolean attribute/);
 	const dynamic = lowerHtmlSource(`/** @jsxImportSource @silicts/ssr */\nexport function App(props) { return <a title={props.title} href={props.url}>x</a>; }`, 'app.jsx', () => undefined);
-	assert.match(dynamic, /const (\w+) = props\.title; const \w+ = __silicts_html_scalarAttribute\("title", \1, false, \w+\.length\)/);
+	assert.match(dynamic, /const \w+ = __silicts_html_scalarAttribute\(__silicts_html_writer, \w+, "title", props\.title, false\)/);
 	assert.match(dynamic, /__silicts_html_attribute\(__silicts_html_writer, "href", props.url/);
 	assert.ok(dynamic.indexOf('scalarAttribute("title"') < dynamic.indexOf('"href", props.url'));
+});
+
+test('a numeric literal in one branch of a typed component value still compiles', () => {
+	const module = markup => `/** @jsxImportSource @silicts/ssr */
+export interface Props { ok: boolean; text: string | undefined; count: i32; }
+const LIMIT = 12;
+export function App(props: Props) { return ${markup}; }`;
+	const main = `import { renderFragment } from '@silicts/ssr'; import { App } from './app'; import type { Props } from './app';
+const props: Props = { ok: true, text: 'x', count: 2 };
+await renderFragment(App, props, { write: async (text: string): Promise<void> => { console.log(text); } });`;
+	for (const value of ["props.ok ? 1 : 'x'", 'props.ok && 5', 'props.ok ? null : 3', 'props.text || 0', "props.ok ? -1.5 : 'x'",
+		"props.ok ? LIMIT : 'x'", "(props.ok && 5) || 'x'", "props.ok ? props.count : 'x'"]) {
+		for (const markup of [`<p>a{${value}}b</p>`, `<input data-x={${value}} name="n"/>`]) {
+			assert.match(lowerHtmlSource(module(markup), 'app.tsx', () => undefined), /const \w+ = __silicts_html_scalar(Attribute)?\(/, markup);
+			assert.doesNotThrow(() => compileSource(main, { fileName: 'out/ssr-literals/main.ts', files: { 'app.tsx': module(markup) }, target: 'desktop' }), markup);
+		}
+	}
+	// The value itself is still checked, and an object is no child.
+	assert.throws(() => compileSource(main, { fileName: 'out/ssr-literals/main.ts', files: { 'app.tsx': module('<p>a{props}b</p>') }, target: 'desktop' }), /Props/);
 });
 
 test('only expressions that cannot throw join a chunk ahead of earlier output', () => {

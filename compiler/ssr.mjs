@@ -240,9 +240,12 @@ export function lowerHtmlSource(text, fileName, readFile) {
 		flush();
 		return result;
 	}
-	function append(name, value, fits, slow) {
-		const input = named(`value${chunks}`), part = named(`part${chunks++}`);
-		return `{ const ${input} = ${value}; const ${part} = ${fits(input, `${name}.length`)}; if (${part} !== undefined) ${name} += \`\${${part}}\`; else { await ${slow(name, input)}; ${name} = ''; } }`;
+	// The helper takes the expression itself: its parameter gives a numeric
+	// literal in one branch a type, and a getter runs once. It returns the
+	// markup to join, or a promise once the value went out after the chunk.
+	function append(name, call) {
+		const part = named(`part${chunks++}`);
+		return `{ const ${part} = ${call(name)}; if (typeof ${part} === 'string') ${name} += \`\${${part}}\`; else { await ${part}; ${name} = ''; } }`;
 	}
 	function closure(pieces, withWriter = false) {
 		let parts = statements(pieces);
@@ -276,8 +279,7 @@ export function lowerHtmlSource(text, fileName, readFile) {
 					if (constant.value !== null && typeof constant.value !== 'boolean') raw(escape(String(constant.value)));
 				} else if (quiet(node.expression)) {
 					const value = expression(node.expression);
-					lines.push({ append: name => append(name, value, (input, used) => `${prefix}scalar(${input}, ${used})`,
-						(before, input) => `${prefix}ordered(${writer}, ${before}, ${input})`) });
+					lines.push({ append: name => append(name, text => `${prefix}scalar(${writer}, ${text}, ${value})`) });
 				} else lines.push(wait(`${prefix}child(${writer}, ${expression(node.expression)})`));
 			}
 			return lines;
@@ -310,8 +312,7 @@ export function lowerHtmlSource(text, fileName, readFile) {
 				if (constant !== undefined) raw(staticAttribute(attribute, constant.value, property));
 				else if (!urls.has(attribute) && quiet(property.initializer.expression)) {
 					const flag = booleans.has(attribute);
-					lines.push({ append: name => append(name, value, (input, used) => `${prefix}scalarAttribute(${quote(attribute)}, ${input}, ${flag}, ${used})`,
-						(before, input) => `${prefix}orderedAttribute(${writer}, ${before}, ${quote(attribute)}, ${input}, ${flag})`) });
+					lines.push({ append: name => append(name, text => `${prefix}scalarAttribute(${writer}, ${text}, ${quote(attribute)}, ${value}, ${flag})`) });
 				} else lines.push(wait(`${prefix}attribute(${writer}, ${quote(attribute)}, ${value}, ${booleans.has(attribute)}, ${urls.has(attribute)})`));
 			}
 		}
@@ -326,6 +327,6 @@ export function lowerHtmlSource(text, fileName, readFile) {
 		return lines;
 	}
 	const transformed = expression(source);
-	const helpers = ['child', 'attribute', 'write', 'scalar', 'ordered', 'scalarAttribute', 'orderedAttribute'];
+	const helpers = ['child', 'attribute', 'write', 'scalar', 'scalarAttribute'];
 	return `import { ${helpers.map(name => `${name} as ${prefix}${name}`).join(', ')} } from '@silicts/ssr';\n${transformed}`;
 }
