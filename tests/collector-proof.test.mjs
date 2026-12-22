@@ -225,8 +225,9 @@ for (let i = 0; i < 3; i++) { const file = await open('/flash/a'); await file.re
 	// The file class adds nothing while no reachable code constructs it.
 	assert.deepEqual(select("console.log((await stat('/flash/a')).size);").imports, ['silicts.fs.stat']);
 	assert.deepEqual(select('console.log(1);').imports, []);
-	// An unpruned build keeps the class and all that its methods call.
+	// An unpruned build keeps the class and all that its methods call. Nothing
+	// starts these methods, so the program holds no promise.
 	const unpruned = select('console.log(1);', false);
-	assert.equal(unpruned.policy, 'omitted-acyclic-promises-v1');
+	assert.equal(unpruned.policy, 'omitted-acyclic-v1');
 	assert.deepEqual([...unpruned.imports].sort(), ['silicts.fs.close', 'silicts.fs.read', 'silicts.fs.sync', 'silicts.fs.write']);
 });
