@@ -282,8 +282,8 @@ pub(super) fn emit(
             if !callee.branching {
                 count += callee.instructions;
             }
-        } else if !live.elided(pc) && !matches!(b.operation, Operation::Value { opcode: 70, .. }) {
-            emit_scalar(out, b.operation, kinds, program, pc, None, &blocks[first..pc], arithmetic[pc]);
+        } else if !live.elided(pc) && !matches!(b.operation, Operation::Value { opcode: 70, a, b, .. } if a == b) {
+            emit_scalar(out, super::discharged(b.operation), kinds, program, pc, None, &blocks[first..pc], arithmetic[pc]);
         }
         if !matches!(
             b.operation,

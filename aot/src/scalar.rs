@@ -194,13 +194,19 @@ fn entry_checks(function: &Function) -> Option<Vec<(usize, usize)>> {
 }
 
 /// After the argument loads have performed the prefix, an in-place check has
-/// no effect left and one into a fresh local is only its copy.
+/// no effect left and one into a fresh local is only its copy. Proofs and
+/// emitters must both use this form, or the local stays uninitialized.
+fn discharged(operation: Operation) -> Operation {
+    match operation {
+        Operation::Value { opcode: 70, a, b, .. } if a != b => Operation::Value { opcode: 3, a, b, c: 0 },
+        Operation::Value { opcode: 70, .. } => Operation::ProvenUnwrap,
+        operation => operation,
+    }
+}
+
 fn discharge_checks(function: &mut Function, count: usize) {
     for block in &mut function.blocks[..count] {
-        block.operation = match block.operation {
-            Operation::Value { a, b, .. } if a != b => Operation::Value { opcode: 3, a, b, c: 0 },
-            _ => Operation::ProvenUnwrap,
-        };
+        block.operation = discharged(block.operation);
     }
 }
 
@@ -503,9 +509,8 @@ pub(crate) fn emit_kernels(
                 if out.len() > limit { return Err(crate::LLVM_SIZE_ERROR.into()); }
             } else {
                 for block in &program.functions[id].blocks[..kernel.return_pc] {
-                    if kernel.live.elided(block.pc)
-                        || matches!(block.operation, Operation::Value { opcode: 70, .. })
-                    {
+                    let operation = discharged(block.operation);
+                    if kernel.live.elided(block.pc) || operation == Operation::ProvenUnwrap {
                         // Dead placeholder or exact checked prefix. Retain the original charge.
                         writeln!(out, "  ; silicts-pc {}", block.pc).unwrap();
                         continue;
@@ -529,7 +534,7 @@ pub(crate) fn emit_kernels(
                     }
                     emit_scalar(
                         out,
-                        block.operation,
+                        operation,
                         &kernel.kinds,
                         program,
                         block.pc,
@@ -9636,7 +9641,7 @@ mod tests {
     #[test]
     fn kernels_keep_the_copy_of_a_discharged_entry_check() {
         let mut p = guard_program(vec![
-            op(70, 1, 0, 11), op(60, 2, 1, 6 | 1 << 8 | 1 << 16), Operation::Return { register: 2 },
+            op(70, 1, 0, 11), op(60, 2, 1, 6 | 3 << 8 | 1 << 16), Operation::Return { register: 2 },
         ], 3, 1);
         p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
         p.functions[0].bindings.machine_numbers = true;
@@ -9644,10 +9649,29 @@ mod tests {
         let kernel = prove_kernel(&p, 0, &[]).expect("checked copy");
         assert_eq!(kernel.parameter_tags(), [6]);
         assert_eq!(kernel.instructions, 3);
-        let fixed = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
-        let body = fixed.split("@uvm_aot_scalar_kernel_0(").nth(1).expect("kernel body");
-        let body = body.split("\n}").next().unwrap();
-        assert!(!body.contains("undef") && !body.contains("poison"), "{body}");
+        // The body reads only the local, so both kernel forms must store it.
+        let body = |p: &Program| {
+            let fixed = crate::emit_fixed_llvm(p, "xtensa-esp-elf").unwrap();
+            let body = fixed.split("define internal").find(|body| body.contains("@uvm_aot_scalar_kernel_0("))
+                .expect("kernel body").split("\n}").next().unwrap().to_owned();
+            let load = body.find("load i32, ptr %r0").unwrap_or_else(|| panic!("unread argument\n{body}"));
+            let store = body.find("ptr %r1\n").unwrap_or_else(|| panic!("missing copy\n{body}"));
+            let value = body.find("mul i32").expect("product");
+            assert!(load < store && store < value, "{body}");
+            body
+        };
+        assert!(!body(&p).contains("flow0:"));
+
+        p.constants = vec![Constant::Bool(true)];
+        p.functions[0].registers = 4;
+        p.functions[0].verified_tags = vec![None, Some(11), Some(11), Some(2)];
+        p.functions[0].blocks = guard_program(vec![
+            op(70, 1, 0, 11), op(0, 3, 0, 0), Operation::Branch { register: 3, when_false: 5 },
+            op(60, 2, 1, 6 | 3 << 8 | 1 << 16), Operation::Return { register: 2 },
+            op(3, 2, 1, 0), Operation::Return { register: 2 },
+        ], 4, 1).functions.remove(0).blocks;
+        assert!(prove_kernel(&p, 0, &[]).expect("branching checked copy").branching);
+        assert!(body(&p).contains("flow0:"));
     }
 
     #[test]

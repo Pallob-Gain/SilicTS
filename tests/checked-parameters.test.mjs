@@ -11,6 +11,7 @@ import { buildAot, findClang } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { instructionOffset, packageSections, patchInstruction, withChecksum } from './package-sections.mjs';
 import { root } from './thread-fixtures.mjs';
+import { compareTyped } from './typed-executors.mjs';
 
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
@@ -175,3 +176,41 @@ test('typed parameters keep results, charges and the position of a failed check'
 		compare(changed, output);
 	}
 });
+
+test('scalar callbacks read a checked parameter through its local in both kernel forms', { timeout: 360000 }, t =>
+	compareTyped(t, `
+		function straight() {
+			const factor = 7, offset = 2;
+			return (x: int): int => x * factor + offset;
+		}
+		function branching() {
+			const limit = 5;
+			return (x: int): int => { if (x < limit) return x * 100; return x + limit; };
+		}
+		function joined() {
+			const limit = 4;
+			return (x: int): int => { let y = x; if (x > limit) y = y * y; return y + 1; };
+		}
+		function real() { const scale = 0.5; return (x: f64): f64 => x * scale; }
+		function flag() { const limit = 3; return (x: int): boolean => x > limit; }
+		function negate() { const on = true; return (x: boolean): boolean => x !== on; }
+		const values: int[] = [3, 9];
+		for (const make of [straight(), branching(), joined()]) {
+			console.log(values.map<int>(make).join(','), make(4), make(6));
+			console.log('then', await Promise.resolve<int>(values[0]).then(make), await Promise.resolve<int>(values[1]).then(make));
+		}
+		const halves: f64[] = [1, 5];
+		console.log(halves.map<f64>(real()).join(','), await Promise.resolve<f64>(9).then(real()));
+		console.log(values.filter(flag()).join(','), await Promise.resolve<int>(8).then(flag()));
+		console.log(await Promise.resolve<boolean>(true).then(negate()), await Promise.resolve<boolean>(false).then(negate()));
+	`, ['23,65 30 44', 'then 23 65', '300,14 400 11', 'then 300 14', '4,82 5 37', 'then 4 82',
+		'0.5,2.5 4.5', '9 true', 'false true'], ir => {
+		// Without both kernel forms this program would not test the adapters.
+		const bodies = [...ir.matchAll(/define internal [^\n]*@uvm_aot_scalar_kernel_\d+\([\s\S]*?\n\}/g)].map(([body]) => body);
+		assert.ok(bodies.some(body => body.includes('flow0:')) && bodies.some(body => !body.includes('flow0:')));
+		for (const body of bodies) {
+			const loaded = new Set([...body.matchAll(/= load \w+, ptr (%r\d+)$/gm)].map(match => match[1]));
+			for (const slot of loaded) assert.ok(body.includes(`, ptr ${slot}\n`) &&
+				new RegExp(`store \\w+ [^\\n]+, ptr ${slot}$`, 'm').test(body), `${slot} is never written\n${body}`);
+		}
+	}));
