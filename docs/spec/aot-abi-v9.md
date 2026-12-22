@@ -501,6 +501,28 @@ select these entries at compile time. The typed parser keeps its exception
 edge, while the recoverable decoder produces a result value. See the
 [compiled field plans](package-v38.md#compiled-field-plans).
 
+Selector 128 binds `uvm_aot_json_stringify` with the same parameters. The
+schema operand is zero. All encoders write one growing string allocation
+and hand it over as the result.
+
+An object literal whose only reader is the next instruction, a
+`JSON.stringify`, uses two paired calls. `uvm_aot_json_literal` takes the
+operands of STRUCT_NEW at its PC. While the quota and container limits
+are far away it leaves the record out and stores `undefined` in the
+record's slot. In every other state it builds the record.
+`uvm_aot_json_record` follows at the PC of the `JSON.stringify`. Its
+first operand holds the result register in bits 15-0 and the record's
+register in bits 31-16. The other two repeat the STRUCT_NEW operands. It
+encodes the initializer window, or the record if there is one. The
+emitter pairs them only if:
+
+- the two instructions are adjacent and the second has no other entry
+- no path reads the record's register before writing it again
+- neither the record's register nor a release overlaps the window
+
+Charges, positions, collection points and errors stay on their own
+instructions. A module with an unpaired first half is rejected.
+
 A private one-argument wrapper that returns a scalar field of
 `JSON.parse<T>(text)` can emit the same projection directly at up to two
 loop call sites. The compiler keeps the source location of the parse,

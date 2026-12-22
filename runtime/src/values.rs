@@ -1023,6 +1023,16 @@ impl Registry {
         slots
     }
 
+    // One more container changes no admission or collection decision.
+    #[cfg(any(not(target_os = "espidf"), all(feature = "json-stringify", feature = "packed-records")))]
+    pub(super) fn literal_room(&self) -> bool {
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
+        let limit = super::gc::CONTAINER_PRESSURE - 1;
+        #[cfg(all(target_os = "espidf", feature = "fixed-no-cycle-collector"))]
+        let limit = MAX_CONTAINERS;
+        self.container_slots() < limit
+    }
+
     pub(super) fn tracked_objects(&self) -> &[Weak<RefCell<Object>>] {
         #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
         if self.scalar_tail != 0 {
@@ -2500,12 +2510,7 @@ impl Registry {
             96..=115 => math(op, args)?,
             #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
             128 => {
-                let mut text = String::new();
-                if json_value(args[0], &mut text, &mut Vec::new(), 0)? {
-                    Value::String(text.into())
-                } else {
-                    Value::Undefined
-                }
+                stringify(args[0])?
             }
             #[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
             129 => self.parse_json(string(args[0])?, other)?,
@@ -3328,11 +3333,29 @@ fn parse_float(input: &str) -> f64 {
 #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
 #[path = "json_encode.rs"]
 pub(crate) mod json_encode;
+#[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+use super::text::json_output::JsonText;
+
+/// Fixed storage of a record from an object literal, without its strings.
+#[cfg(any(not(target_os = "espidf"), all(feature = "json-stringify", feature = "packed-records")))]
+pub(super) fn literal_charge(layout: &super::record_layout::Layout) -> usize {
+    OBJECT_BYTES + layout.fixed_charge()
+}
+
+#[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+pub(super) fn stringify(value: &Value) -> Result<Value> {
+    let mut text = JsonText::new();
+    Ok(if json_value(value, &mut text, &mut Vec::new(), 0)? {
+        Value::String(text.finish())
+    } else {
+        Value::Undefined
+    })
+}
 
 #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
 fn json_value(
     value: &Value,
-    out: &mut String,
+    out: &mut JsonText,
     seen: &mut Vec<usize>,
     depth: usize,
 ) -> Result<bool> {
@@ -3347,11 +3370,11 @@ fn json_value(
         #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
         Value::Symbol(_) => return Ok(false),
         Value::Undefined | Value::Callable(_) => return Ok(false),
-        Value::Null => out.push_str("null"),
-        Value::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
+        Value::Null => out.ascii("null"),
+        Value::Bool(v) => out.ascii(if *v { "true" } else { "false" }),
         Value::Number(v) => super::primitives::json_f64(out, *v),
         Value::Primitive(k, bits) => json_encode::primitive(out, bits.unpack(*k)),
-        Value::String(v) => super::json_string(out, v),
+        Value::String(v) => out.string(v),
         // Acyclic by construction: no seen-set entry is needed.
         #[cfg(feature = "threading")]
         Value::Frozen(frozen) => frozen.json(out, depth)?,
@@ -3367,7 +3390,7 @@ fn json_value(
             let encoded = false;
             if !encoded {
                 seen.push(id);
-                out.push('{');
+                out.ascii("{");
                 if !json_encode::ordinary(&object.properties, out, seen, depth)? {
                     drop(object);
                     let mut first = true;
@@ -3376,7 +3399,7 @@ fn json_value(
                         json_encode::append(&mut first, &key, &val, out, seen, depth)?;
                     }
                 }
-                out.push('}');
+                out.ascii("}");
                 seen.pop();
             }
         }
@@ -3386,20 +3409,20 @@ fn json_value(
                 return Err("JSON cannot serialize a cyclic value".into());
             }
             seen.push(id);
-            out.push('[');
+            out.ascii("[");
             for (i, v) in a.borrow().items.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.ascii(",");
                 }
                 if let Some(v) = v {
                     if !json_value(v, out, seen, depth + 1)? {
-                        out.push_str("null");
+                        out.ascii("null");
                     }
                 } else {
-                    out.push_str("null");
+                    out.ascii("null");
                 }
             }
-            out.push(']');
+            out.ascii("]");
             seen.pop();
         }
         _ => return Err("JSON supports ordinary objects, arrays, and primitive values".into()),

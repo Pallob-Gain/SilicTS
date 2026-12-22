@@ -277,9 +277,12 @@ const fn metrics(text: &str, mut units: u32, mut hash: u32) -> (u32, u32) {
 // FNV chain to their first use.
 #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
 const JSON_INLINE: usize = 6;
-#[cfg(any(not(target_os = "espidf"), feature = "json-parse", feature = "json-decode"))]
+#[cfg(any(not(target_os = "espidf"), feature = "json-parse", feature = "json-decode", feature = "json-stringify"))]
 #[path = "json_scan.rs"]
 pub(crate) mod json_scan;
+#[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+#[path = "json_output.rs"]
+pub(crate) mod json_output;
 #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
 mod json_text {
     use super::json_scan::string_flags;
@@ -690,7 +693,7 @@ impl Str {
         true
     }
 
-    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse", feature = "json-stringify"))]
     #[inline]
     pub(crate) fn plain_json_body(&self) -> bool {
         // SAFETY: only a live header is read. Inline payloads have no header.

@@ -190,6 +190,39 @@ pub(crate) fn growing_str(len: usize, spare: usize) -> KRef<StrHeader> {
     unsafe { KRef::from_raw(ptr) }
 }
 
+/// Change the capacity of a builder's block and keep its first bytes. A
+/// larger block falls back to the required size. A smaller one that the heap
+/// cannot provide leaves the block as it was.
+///
+/// # Safety
+/// The caller must hold the only owner and no view of the payload. The new
+/// length, at most MAX_STRING_BYTES, must cover every byte still in use.
+#[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+pub(crate) unsafe fn resize_str(block: KRef<StrHeader>, len: usize, spare: usize) -> KRef<StrHeader> {
+    debug_assert!(block.is_unique() && len <= crate::MAX_STRING_BYTES);
+    let ptr = block.into_raw();
+    // SAFETY: the sole owner transferred this live allocation. Its flags
+    // hold the layout it was created with.
+    unsafe {
+        let flags = (*ptr.as_ptr()).header.flags;
+        let layout = Layout::from_size_align_unchecked(allocation_bytes(flags), ALIGN);
+        let required = string_bytes(len);
+        let mut bytes = string_bytes(len.saturating_add(spare).min(crate::MAX_STRING_BYTES));
+        loop {
+            let raw = std::alloc::realloc(ptr.as_ptr().cast(), layout, bytes).cast::<StrHeader>();
+            if let Some(new) = NonNull::new(raw) {
+                (*raw).header.flags = ((bytes / STEP) << 2) as u16 | flags & (HASH_PENDING | JSON_PLAIN);
+                return KRef::from_raw(new);
+            }
+            if required <= layout.size() { return KRef::from_raw(ptr); }
+            if bytes == required {
+                std::alloc::handle_alloc_error(Layout::from_size_align_unchecked(required, ALIGN));
+            }
+            bytes = required;
+        }
+    }
+}
+
 #[inline]
 fn alloc_str(len: u32, wanted: usize) -> *mut StrHeader {
     let mut bytes = string_bytes(wanted);

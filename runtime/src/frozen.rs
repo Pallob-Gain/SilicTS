@@ -9,6 +9,8 @@
 // types). Sending a received value again shares its block instead of copying.
 use super::values::{array_index, numeric_array_index};
 use super::*;
+#[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+use super::text::json_output::JsonText;
 use std::sync::Arc;
 
 /// The same logical limits as copied thread data (threading.rs).
@@ -572,40 +574,41 @@ impl Frozen {
         }
     }
     /// JSON.stringify of this container, matching ordinary values.
-    pub(super) fn json(&self, out: &mut String, depth: usize) -> Result<()> {
+    #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+    pub(super) fn json(&self, out: &mut JsonText, depth: usize) -> Result<()> {
         if depth > 32 {
             return Err("JSON nesting exceeds 32 levels".into());
         }
         let block = &*self.block;
         match self.node() {
             Node::Array(span, _) => {
-                out.push('[');
+                out.ascii("[");
                 for (index, node) in block.items[span.range()].iter().enumerate() {
                     if index > 0 {
-                        out.push(',');
+                        out.ascii(",");
                     }
                     if *node == NONE || !self.json_node(*node, out, depth + 1)? {
-                        out.push_str("null");
+                        out.ascii("null");
                     }
                 }
-                out.push(']');
+                out.ascii("]");
             }
             Node::Object(span, _, _) => {
-                out.push('{');
+                out.ascii("{");
                 let mut first = true;
                 for (key, node) in block.fields[span.range()].iter() {
                     if matches!(block.nodes[*node as usize], Node::Undefined) {
                         continue;
                     }
                     if !first {
-                        out.push(',');
+                        out.ascii(",");
                     }
                     first = false;
-                    json_string(out, block.text(*key));
-                    out.push(':');
+                    out.text(block.text(*key));
+                    out.ascii(":");
                     self.json_node(*node, out, depth + 1)?;
                 }
-                out.push('}');
+                out.ascii("}");
             }
             _ => unreachable!("frozen references name containers"),
         }
@@ -614,11 +617,12 @@ impl Frozen {
         }
         Ok(())
     }
-    fn json_node(&self, node: u32, out: &mut String, depth: usize) -> Result<bool> {
+    #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+    fn json_node(&self, node: u32, out: &mut JsonText, depth: usize) -> Result<bool> {
         let block = &*self.block;
         match block.nodes[node as usize] {
             Node::Undefined => return Ok(false),
-            Node::String(span) => json_string(out, block.text(span)),
+            Node::String(span) => out.text(block.text(span)),
             Node::Array(..) | Node::Object(..) => {
                 Frozen {
                     block: self.block.clone(),
@@ -631,14 +635,10 @@ impl Frozen {
             Node::BigInt(..) => {
                 return Err("JSON cannot serialize BigInt; convert it to a string explicitly".into())
             }
-            Node::Null => out.push_str("null"),
-            Node::Bool(value) => out.push_str(if value { "true" } else { "false" }),
-            Node::Number(value) if value.is_finite() => out.push_str(&Value::Number(value).display()),
-            Node::Number(_) => out.push_str("null"),
-            Node::Primitive(value) if value.kind <= 8 || value.float().is_finite() => {
-                out.push_str(&value.display())
-            }
-            Node::Primitive(_) => out.push_str("null"),
+            Node::Null => out.ascii("null"),
+            Node::Bool(value) => out.ascii(if value { "true" } else { "false" }),
+            Node::Number(value) => super::primitives::json_f64(out, value),
+            Node::Primitive(value) => super::values::json_encode::primitive(out, value),
             Node::Buffer(_) | Node::Date(_) => {
                 return Err("JSON supports ordinary objects, arrays, and primitive values".into())
             }

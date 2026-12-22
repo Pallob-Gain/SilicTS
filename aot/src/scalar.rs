@@ -5175,9 +5175,12 @@ class_ready_{pc}:
                         _ if direct_read.is_some() => gc_slot,
                         _ => a,
                     };
+                    let typed = program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION;
+                    let slot = if slot == a {
+                        crate::native_destination(function, typed, pc, opcode, a, c)
+                    } else { slot };
                     let (name, b, c) = crate::native_operation(
-                        function, (program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION).then_some(program),
-                        pc, opcode, b, c,
+                        function, typed.then_some(program), pc, opcode, b, c,
                     ).unwrap();
                     let c = if opcode == 82 { constructors.store_source(function, pc, c) } else { c };
                     let b = if single && opcode == 41 && private_async_call(function, pc, a)

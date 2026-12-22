@@ -61,7 +61,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
             "finish_call_scalar", "seq_get_scalar", "seq_at_scalar", "buffer_get_scalar",
             "machine_length_scalar", "lane_list_window", "machine_view_window",
             "primitive_scalar", "unbox_scalar", "alloc_scalar", "try_emplace_scalar", "try_emplace_run", "scalar_field_slot", "try_scalar_field",
-            "return_scalar_counted", "field_get_scalar", "dense_window", "json_parse_typed_scalar",
+            "return_scalar_counted", "field_get_scalar", "dense_window", "json_parse_typed_scalar", "json_literal", "json_record",
             "map_set_i32", "set_add_i32", "private_i32_run", "cursor_numbers", "cursor_words", "cursor_window", "class_id", "dataview_get", "view_read", "sequence_read",
         ].into_iter().map(str::to_owned).collect::<BTreeSet<_>>();
         names.extend((0..=u8::MAX).filter_map(operation_name).map(str::to_owned));
@@ -98,6 +98,11 @@ fn check_helper_declarations(module: &str) -> Result<(), String> {
         {
             return Err(format!("missing helper effects for {symbol}"));
         }
+    }
+    // Only json_record understands the slot that json_literal leaves behind.
+    let calls = |name| module.matches(name).count();
+    if calls("call i32 @uvm_aot_json_literal(") > calls("call i32 @uvm_aot_json_record(") {
+        return Err("a printed literal lost its JSON.stringify".into());
     }
     Ok(())
 }
@@ -262,6 +267,7 @@ fn direct_value_name(selector: usize) -> Option<&'static str> {
         111 => "math_clz32",
         114 => "math_parse_int",
         115 => "math_parse_float",
+        128 => "json_stringify",
         129 => "json_parse",
         209 => "json_parse_typed",
         210 => "json_decode",
@@ -294,8 +300,23 @@ fn direct_value_name(selector: usize) -> Option<&'static str> {
     })
 }
 
+/// The first operand of a generic helper. A printed literal names both its
+/// result and the record slot, because its other operands are the window.
+fn native_destination(function: &ir::Function, typed: bool, pc: usize, opcode: u8, a: usize, c: usize) -> usize {
+    if typed && opcode == 55 && pc != 0 && function.bindings.json_literal(pc - 1) {
+        a | (c & 0xffff) << 16
+    } else { a }
+}
+
 fn native_operation<'a>(function: &'a ir::Function, program: Option<&Program>, pc: usize, opcode: u8, b: usize, c: usize) -> Option<(&'a str, usize, usize)> {
     let typed = program.is_some();
+    if typed && opcode == 72 && function.bindings.json_literal(pc) {
+        return Some(("json_literal", b, c));
+    }
+    if typed && opcode == 55 && pc != 0 && function.bindings.json_literal(pc - 1) {
+        let Operation::Value { b, c, .. } = function.blocks[pc - 1].operation else { return None };
+        return Some(("json_record", b, c));
+    }
     if typed && opcode == 35 {
         if let Some(name) = function.bindings.direct(b, c) {
             return Some((name, c & 0xffff, 0));
@@ -341,6 +362,7 @@ fn typed_operations(program: &Program) -> impl Iterator<Item = &'static str> {
             _ => {}
         }
     }
+    if prints_literals(program) { fixed.extend(["json_literal", "json_record"]); }
     (65..=u8::MAX)
         .filter(move |&op| used[op as usize])
         .filter_map(operation_name)
@@ -352,6 +374,10 @@ fn typed_heap(program: &Program) -> bool {
     program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION &&
         program.functions.iter().flat_map(|function| &function.blocks).any(|block|
             matches!(block.operation, Operation::Value { opcode: 72..=74, .. }))
+}
+
+fn prints_literals(program: &Program) -> bool {
+    program.functions.iter().any(|function| !function.bindings.json_literals.is_empty())
 }
 
 // Field access can target an ordinary object in an image without packed
@@ -804,6 +830,52 @@ mod size_tests {
         ], false);
         let writers = crate::bindings::stringify_layouts(&f, |reg| (reg == 4).then_some(13));
         assert_eq!(writers, vec![11, 12, 13]);
+    }
+
+    #[test]
+    fn literals_are_printed_directly_only_without_another_observer() {
+        use Operation::*;
+        let make = |a, c| Value { opcode: 72, a, b: 4, c };
+        let print = |a, reg: usize| Value { opcode: 55, a, b: 128, c: (1 << 16) | reg };
+        let copy = |a, b| Value { opcode: 3, a, b, c: 0 };
+        let (window, end) = ((3 << 16) | 2, Return { register: 7 });
+        let check = |ops: &[Operation]| crate::bindings::json_literals(&suspension_fixture(ops, false));
+        // The result replaces the record, or no later path reads it.
+        assert_eq!(check(&[make(7, window), print(7, 7), end]), [0]);
+        assert_eq!(check(&[make(6, window), print(7, 6), end]), [0]);
+        // Another iteration writes the slot before reading it.
+        assert_eq!(check(&[make(6, window), print(7, 6), Branch { register: 1, when_false: 4 },
+            Jump { target: 0 }, end]), [0]);
+        // A later read, also on one path only.
+        assert!(check(&[make(6, window), print(7, 6), copy(8, 6), end]).is_empty());
+        assert!(check(&[make(6, window), print(7, 6), Branch { register: 1, when_false: 4 },
+            print(7, 6), end]).is_empty());
+        assert!(check(&[make(6, window), print(7, 6), Return { register: 6 }]).is_empty());
+        // Another entry can bring a different record.
+        assert!(check(&[make(6, window), print(7, 6), Branch { register: 1, when_false: 1 }, end]).is_empty());
+        // The pair is not adjacent, or prints something else.
+        assert!(check(&[make(6, window), copy(8, 1), print(7, 6), end]).is_empty());
+        assert!(check(&[make(6, window), print(7, 5), end]).is_empty());
+        // The record overwrites one of its own initializers.
+        assert!(check(&[make(3, window), print(7, 3), end]).is_empty());
+        // An early release empties an initializer or the marked slot.
+        for (register, kept) in [(1, true), (2, false), (4, false), (5, true), (6, false)] {
+            let mut f = suspension_fixture(&[make(6, window), print(7, 6), end], false);
+            f.releases.push(SuspendMask { pc: 1, first: 0, dead: 1 << register });
+            assert_eq!(!crate::bindings::json_literals(&f).is_empty(), kept, "r{register}");
+        }
+        // A handler of a later instruction still sees the record.
+        let mut f = suspension_fixture(&[make(6, window), print(7, 6), copy(8, 1), end, Return { register: 6 }], false);
+        assert_eq!(crate::bindings::json_literals(&f), [0]);
+        f.blocks[2].catch = Some(ir::CatchTarget { block: 4, register: 9 });
+        assert!(crate::bindings::json_literals(&f).is_empty());
+        // Such a literal selects no writer for itself, only for its members.
+        let mut f = suspension_fixture(&[
+            Value { opcode: 72, a: 4, b: 11, c: (2 << 16) | 9 }, make(6, window), print(7, 6), end,
+        ], false);
+        assert_eq!(crate::bindings::stringify_layouts(&f, |_| None), [4, 11]);
+        f.bindings.json_literals = crate::bindings::json_literals(&f);
+        assert_eq!(crate::bindings::stringify_layouts(&f, |_| None), [11]);
     }
 
     #[test]
@@ -1403,6 +1475,7 @@ fn emit_strict(
             Operation::Value { opcode, a, b, c } => {
                 // Keep the selector for exception routing. Direct native
                 // operands are source registers, including for JSON.parse<T>.
+                let a = native_destination(function, program.is_some(), pc, opcode, a, c);
                 let (name, source, second) = native_operation(function, program, pc, opcode, b, c)
                     .ok_or("control opcode in AOT value operation")?;
                 writeln!(

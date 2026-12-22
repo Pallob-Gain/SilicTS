@@ -99,7 +99,7 @@ export function validateLinkedAotReachability(llvm, registration, symbols) {
 	// own Rust callers. Inlining and elimination can remove a demanded symbol.
 	const body = /^uvm_aot_fn_\d+$/;
 	const scalar = /^uvm_aot_scalar_(?:kernel|adapter)_\d+$/;
-	const record = /^uvm_aot_(?:class_id|class_tag|alloc_scalar|try_emplace_scalar|try_emplace_run|struct_new|field_get|field_set|field_get_scalar|scalar_field_slot|try_scalar_field|try_property_call|try_property_scalar)$/;
+	const record = /^uvm_aot_(?:class_id|class_tag|alloc_scalar|try_emplace_scalar|try_emplace_run|struct_new|json_literal|json_record|field_get|field_set|field_get_scalar|scalar_field_slot|try_scalar_field|try_property_call|try_property_scalar)$/;
 	const liveAddresses = new Set(), extra = [];
 	let linkedBodies = 0;
 	for (const [, address, name] of symbols.matchAll(/^[ \t]*([\da-fA-F]+)[ \t]+[TtWw][ \t]+(uvm_aot_\w+)[ \t]*\r?$/gm)) {

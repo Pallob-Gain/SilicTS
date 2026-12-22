@@ -2000,9 +2000,66 @@ impl Machine<'_> {
         self.assign(destination, self.buffer_result(value))
     }
 
+    // STRUCT_NEW whose record has exactly one use, the JSON.stringify that
+    // follows it. Below every quota and collector limit neither instruction
+    // can observe whether the record exists, so leave it out and mark the
+    // slot. Undefined can never be a construction result. In every other
+    // state, build the record with its original checks and errors.
+    #[cfg(any(not(target_os = "espidf"), all(feature = "json-stringify", feature = "packed-records")))]
+    pub(super) fn json_literal(&mut self, destination: usize, layout: usize, window: usize) -> i32 {
+        if !self.json_literal_unobserved(layout, window) {
+            return self.perform::<72>(destination, layout, window);
+        }
+        match self.assign(destination, Value::Undefined) {
+            Ok(()) => OK,
+            Err(error) => self.trap(error),
+        }
+    }
+
+    #[cfg(any(not(target_os = "espidf"), all(feature = "json-stringify", feature = "packed-records")))]
+    fn json_literal_unobserved(&mut self, layout: usize, window: usize) -> bool {
+        let Some(Value::RecordLayout(layout)) = self.constants.get(layout) else { return false };
+        let Some(range) = struct_inputs(window, self.registers.len()) else { return false };
+        // Class instances and prototypes keep the ordinary constructor.
+        let [Some(Value::Null), fields @ ..] = &self.registers[range] else { return false };
+        if layout.class_id != 0 || !layout.json_ordered || fields.len() != layout.len()
+            || fields.iter().any(Option::is_none)
+        { return false; }
+        // The record's own strings are register values as well. Reserve
+        // their full size once for the object and the longest result.
+        let active = *self.live_strings + 2 * self.invocation.register_strings + self.suspended_strings;
+        let growth = values::literal_charge(layout) + MAX_STRING_BYTES;
+        self.native.values.literal_room()
+            && active + growth + self.native.retained_storage_bound(&mut self.retained_storage)
+                < MAX_STRING_STORAGE_BYTES * 3 / 4
+    }
+
+    // The JSON.stringify half. Its operands name the unchanged initializer
+    // window, which stays valid if the record was left out.
+    #[cfg(any(not(target_os = "espidf"), all(feature = "json-stringify", feature = "packed-records")))]
+    pub(super) fn json_record(&mut self, registers: usize, layout: usize, window: usize) -> i32 {
+        if self.native.collect_cycles_if_needed() {
+            self.retained_storage = None;
+        }
+        let (destination, record) = (registers & 0xffff, registers >> 16);
+        let result = match register(&self.registers, record) {
+            Ok(Value::Undefined) => match (self.constants.get(layout), struct_inputs(window, self.registers.len())) {
+                (Some(Value::RecordLayout(layout)), Some(range)) =>
+                    values::json_encode::literal(layout, &self.registers[range.start + 1..range.end]),
+                _ => Err(typed::panic::typed_violation()),
+            },
+            Ok(value) => values::stringify(value),
+            Err(error) => Err(error),
+        };
+        match result.and_then(|value| self.assign(destination, value)) {
+            Ok(()) => OK,
+            Err(error) => self.trap(error),
+        }
+    }
+
     // Direct calls omit the general VALUE_OP argument window. Preserve its
     // collection point before borrowing any register, including on failure.
-    #[cfg(any(not(target_os = "espidf"), feature = "json-parse", feature = "json-decode"))]
+    #[cfg(any(not(target_os = "espidf"), feature = "json-parse", feature = "json-decode", feature = "json-stringify"))]
     #[inline]
     pub(super) fn json_native<const OP: usize>(
         &mut self, destination: usize, input: usize, _schema: usize,
@@ -2017,6 +2074,14 @@ impl Machine<'_> {
         #[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
         if OP == 129 {
             return match self.json_raw(destination, input) {
+                Ok(()) => OK,
+                Err(error) => self.trap(error),
+            };
+        }
+        #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+        if OP == 128 {
+            let result = register(&self.registers, input).and_then(values::stringify);
+            return match result.and_then(|value| self.assign(destination, value)) {
                 Ok(()) => OK,
                 Err(error) => self.trap(error),
             };
