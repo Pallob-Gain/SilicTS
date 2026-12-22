@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const binary = process.platform === 'win32' ? 'uvm-aot.exe' : 'uvm-aot';
-const policy = 'checked-receiver-loans-v3';
+const policy = 'checked-receiver-loans-v4';
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 
 // The two page configurations compile different layout switches. Require

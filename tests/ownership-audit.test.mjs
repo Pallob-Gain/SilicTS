@@ -50,7 +50,7 @@ test('D7 requires both non-adjacent reads of one receiver and independent lifeti
 });
 
 test('D7 requires current tool, current sources and a matching local receipt', () => {
-	const expected = { policy: 'checked-receiver-loans-v3', proof: 'a'.repeat(64), emitterSha256: 'b'.repeat(64), deviceSha256: 'd'.repeat(64) };
+	const expected = { policy: 'checked-receiver-loans-v4', proof: 'a'.repeat(64), emitterSha256: 'b'.repeat(64), deviceSha256: 'd'.repeat(64) };
 	assert.deepEqual(validateAuditReceipt(expected, { ...expected }, { ...expected }), expected);
 	for (const mutated of [null, {}, { ...expected, policy: 'unchecked' },
 		{ ...expected, policy: 'checked-receiver-loans-v2' },

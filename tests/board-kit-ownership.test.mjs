@@ -41,7 +41,7 @@ test('ownership trial isolates the compiler, control images, Display restore and
 		{ ...trial, emitterSha256: 'bad' }, { ...trial, packageSha256: sha256('other package') }]) {
 		assert.throws(() => validateManifest({ ...m, ownershipAudit }, spec), /ownership trial/);
 	}
-	const production = { policy: 'checked-receiver-loans-v3', proof: trial.proof,
+	const production = { policy: 'checked-receiver-loans-v4', proof: trial.proof,
 		emitterSha256: trial.emitterSha256, deviceSha256: sha256('device') };
 	for (const image of images.values()) {
 		if (image === spec) continue;

@@ -108,10 +108,11 @@ checked package.
 ## Cost of retained records and collections
 
 Each grouped numeric record has its own identity and logical charge.
-The record itself accounts for the first owner. Only additional aliases
-need a per-record counter. The final release retires that identity even
-when other records on the same page are still live. The backing page
-remains reference counted. Page reuse clears the old alias counters.
+Each identity has one counter for all of its owners, so a copy or a release
+changes a single word. The final release retires that identity even when
+other records on the same page are still live. The page counts its live
+records and is released with the last one. A new record sets its own
+counter before anything can read it.
 
 A Set that starts at zero and receives consecutive `i32` or `u32` keys
 can hold the first 64 entries implicitly. Two 32-bit masks record deletions.

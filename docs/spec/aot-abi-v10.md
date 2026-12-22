@@ -285,8 +285,9 @@ hash starts at byte 8.
 | 7, 8, 9 | P | buffer, backing or view pointer |
 
 Strides are 16 bytes on 32-bit targets without BigInt and 24 with BigInt
-and 32 bytes on the 64-bit host. A closed heap object holds a slice pointer
-and a descriptor pointer, a total of three machine words before the tag.
+and 32 bytes on the 64-bit host. A closed heap object holds pointers to its
+body, its owner count and its block, a total of three machine words before
+the tag. Generated code never reads them.
 Read primitive bits by value. Never form an unaligned
 Rust reference to the inner word. Check the tag before reading a kind unless
 the verifier proved definite assignment and representation. The target compiler checks that an empty slot has a readable first byte

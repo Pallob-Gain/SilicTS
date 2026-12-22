@@ -1,13 +1,19 @@
 // SilicTS closed, scalar-only object bodies. Project license not selected.
 //!
 //! Each body has an identity and naturally aligned scalar words. Native
-//! array construction can group several bodies in one allocation. The owner-local descriptor carries the shared layout and
-//! quota counter. No pointer to application data is part of a scalar body.
+//! array construction can group several bodies in one allocation. The block
+//! header names an owner-local descriptor with the shared layout and quota
+//! counters. No pointer to application data is part of a scalar body.
 //! Releasing the last reference immediately returns the logical quota.
+//!
+//! Each record has one count of its owners. A copy or release touches only
+//! that count. The last release of a record settles the totals, and the last
+//! record of a block returns the block with its descriptor reference.
 use crate::aot::FixedField as Field;
 use crate::record_layout::{Layout, LayoutRef};
 use crate::{aot, primitives::{Bits, Primitive}, Result, Value};
 use std::cell::Cell;
+use std::ptr::NonNull;
 use std::rc::Rc;
 
 // Generated loads and stores of a body promise at most four bytes too.
@@ -21,25 +27,79 @@ struct Totals {
     #[cfg(feature = "scalar-pages")]
     reserved_slack: Cell<usize>,
     live: Cell<usize>,
-    // Blocks contain scalar bits only and cannot form ownership cycles.
+    // The one page which can still publish slots. Its last record clears
+    // this, so the pointer never outlives the page or its contents.
+    #[cfg(feature = "scalar-pages")]
+    cursor: Cell<Option<NonNull<Header>>>,
+    // Spare blocks hold no record and no descriptor, so they cannot form
+    // ownership cycles.
     #[cfg(feature = "reuse-scalar-block")]
-    spare: std::cell::RefCell<super::reuse::Blocks<Rc<[Cell<Bits>]>>>,
+    spare: std::cell::RefCell<super::reuse::Blocks<Raw>>,
 }
 
 impl Totals {
+    /// Memory for `words` body words after a new header. A reused block
+    /// keeps old scalar bits. Construction writes every field.
     #[inline]
-    fn words<const PAGE: bool>(&self, count: usize) -> Rc<[Cell<Bits>]> {
+    fn block(&self, words: usize) -> Raw {
         #[cfg(feature = "reuse-scalar-block")]
-        if let Some(block) = self.spare.borrow_mut().take(count + 1) {
-            // Reused standalone fields can hold arbitrary bits at the
-            // page header offsets. Clear them once before publication.
-            // A fresh allocation already initializes every word to zero.
-            if PAGE {
-                for word in &block[..HEADER_WORDS] { word.set(Bits(0)); }
-            }
-            return block;
-        }
-        (0..count).map(|_| Cell::new(Bits(0))).collect()
+        if let Some(block) = self.spare.borrow_mut().take(words + 1) { return block; }
+        Raw::new(words)
+    }
+}
+
+/// The start of every block. A page continues with one owner count for each
+/// slot, and then its bodies. A single record has its body here.
+#[repr(C)]
+struct Header {
+    // A strong reference, owned by the block while any record is live.
+    descriptor: *const Descriptor,
+    // The owners of a single record, or the live records of a page.
+    live: Cell<usize>,
+}
+
+/// Block memory without a live record. Dropping it frees the memory only.
+#[derive(Debug)]
+pub(super) struct Raw {
+    block: NonNull<Header>,
+    words: usize,
+}
+
+impl Raw {
+    fn memory(words: usize) -> std::alloc::Layout {
+        std::alloc::Layout::new::<Header>()
+            .extend(std::alloc::Layout::array::<Cell<Bits>>(words).unwrap()).unwrap().0
+    }
+
+    pub(super) fn new(words: usize) -> Self {
+        let memory = Self::memory(words);
+        // SAFETY: A header is never empty.
+        let block = unsafe { std::alloc::alloc_zeroed(memory) };
+        let block = NonNull::new(block).unwrap_or_else(|| std::alloc::handle_alloc_error(memory));
+        Self { block: block.cast(), words }
+    }
+
+    /// Hand the memory to its first record.
+    fn publish(self, descriptor: &Rc<Descriptor>, live: usize) -> NonNull<Header> {
+        let block = std::mem::ManuallyDrop::new(self).block;
+        // SAFETY: This is an exclusively owned block with room for a header.
+        unsafe { block.write(Header { descriptor: Rc::into_raw(descriptor.clone()), live: Cell::new(live) }) };
+        block
+    }
+}
+
+impl Drop for Raw {
+    fn drop(&mut self) {
+        // SAFETY: Raw owns memory from new() with this same word count, and
+        // no record refers to it.
+        unsafe { std::alloc::dealloc(self.block.as_ptr().cast(), Self::memory(self.words)) }
+    }
+}
+
+#[cfg(feature = "reuse-scalar-block")]
+impl super::reuse::Block for Raw {
+    fn words(&self) -> usize {
+        self.words + 1 // the MCU header
     }
 }
 
@@ -47,12 +107,7 @@ impl Totals {
 struct Descriptor {
     layout: LayoutRef,
     totals: Rc<Totals>,
-    #[cfg(feature = "scalar-pages")]
-    base: u8,
-    #[cfg(feature = "scalar-pages")]
-    slot: u8,
-    // Reuse the descriptor's existing four bytes for the immutable
-    // body length too. Final release need not dereference LayoutRef.
+    // Final release need not dereference LayoutRef.
     #[cfg(feature = "scalar-pages")]
     bytes: u16,
 }
@@ -60,8 +115,7 @@ struct Descriptor {
 // For dense stores, amortize a system heap allocation across eight bodies.
 // Single stores warm up at four live records. A proven eight-slot run
 // already establishes dense demand, even if the old slots all alias.
-// Descriptors are shared across pages. ObjRef stays three machine words and
-// the weak cursor cannot extend a record's lifetime.
+// The cursor does not own its page and cannot extend a record's lifetime.
 #[cfg(feature = "scalar-pages")]
 pub(crate) use crate::aot::SCALAR_RUN_LENGTH as GROUP;
 #[cfg(feature = "scalar-pages")]
@@ -69,36 +123,14 @@ const MAX_BATCH_WORDS: usize = 6;
 #[cfg(feature = "scalar-pages")]
 const WARM_LIVE: usize = 4;
 
-// The first live reference to each published slot is implicit. Header
-// counters track only additional aliases. A released slot is never
-// published again while any other identity on the page survives. The payload
-// starts on a whole word even on 32-bit targets. Charge the same logical
-// quota per identity as for independently allocated records.
+// A page has one owner count per slot. A released slot is never published
+// again while any other identity on the page survives. The payload starts on
+// a whole word even on 32-bit targets. Charge the same logical quota per
+// identity as for independently allocated records.
 #[cfg(feature = "scalar-pages")]
-const HEADER_WORDS: usize = GROUP * std::mem::size_of::<usize>() / 8;
+const COUNT_WORDS: usize = GROUP * std::mem::size_of::<usize>() / 8;
 #[cfg(feature = "scalar-pages")]
-const _: () = {
-    assert!(std::mem::size_of::<[usize; GROUP]>() == HEADER_WORDS * 8);
-    // The Rc's own counters precede the payload and align it for usize.
-    assert!(HEADER_WORDS + GROUP * MAX_BATCH_WORDS <= u8::MAX as usize);
-};
-
-#[cfg(feature = "scalar-pages")]
-impl Descriptor {
-    #[inline]
-    fn extra_aliases<'a>(&self, words: &'a [Cell<Bits>]) -> &'a Cell<usize> {
-        const PER_WORD: usize = 8 / std::mem::size_of::<usize>();
-        let slot = usize::from(self.slot);
-        debug_assert!(usize::from(self.base) >= HEADER_WORDS && slot < GROUP);
-        let word = &words[slot / PER_WORD];
-        // SAFETY: This aligned header word is exactly PER_WORD usize cells.
-        // Only these disjoint counters access it while the page is live.
-        // Each is initialized before its first read. Each alias owns a page
-        // Rc, so no per-slot count can exceed the Rc's usize count.
-        let counts = unsafe { &*word.as_ptr().cast::<[Cell<usize>; PER_WORD]>() };
-        &counts[slot % PER_WORD]
-    }
-}
+const _: () = assert!(std::mem::size_of::<[usize; GROUP]>() == COUNT_WORDS * 8);
 
 // Worst case after a dense array is pruned to one survivor per page.
 // This is a limit on potential waste, never an up-front allocation.
@@ -107,68 +139,70 @@ const MAX_SLACK: usize = 8 * 1024;
 
 #[cfg(feature = "scalar-pages")]
 struct Batch {
-    slots: [Rc<Descriptor>; GROUP],
-    current: std::rc::Weak<[Cell<Bits>]>,
+    descriptor: Rc<Descriptor>,
+    // The first unpublished slot of the cursor page.
     next: usize,
 }
 
 #[cfg(feature = "scalar-pages")]
 impl Batch {
-    fn new(d: &Rc<Descriptor>) -> Self {
-        let stride = usize::from(d.bytes) / 8;
-        debug_assert!(stride <= MAX_BATCH_WORDS);
-        Self {
-            slots: std::array::from_fn(|index| Rc::new(Descriptor {
-                layout: d.layout.clone(), totals: d.totals.clone(),
-                base: (HEADER_WORDS + index * stride) as u8, slot: index as u8, bytes: d.bytes,
-            })),
-            current: std::rc::Weak::<[Cell<Bits>; 0]>::new(),
-            next: GROUP,
-        }
-    }
-
-    // Check both limits before allocating any descriptors for a new layout.
-    fn page(totals: &Totals, size: usize, partial: bool) -> Option<Rc<[Cell<Bits>]>> {
+    // Check both limits before allocating a page.
+    fn page(descriptor: &Rc<Descriptor>, live: usize) -> Option<NonNull<Header>> {
+        let totals = &descriptor.totals;
+        let size = descriptor.charge();
+        debug_assert!(size / 8 - 1 <= MAX_BATCH_WORDS);
         let slack = (GROUP - 1) * size;
         if totals.unused.get() + slack > 1024
             || totals.reserved_slack.get() + slack > MAX_SLACK
         {
             return None;
         }
-        let words = totals.words::<true>(HEADER_WORDS + GROUP * (size / 8 - 1));
+        let page = totals.block(COUNT_WORDS + GROUP * (size / 8 - 1)).publish(descriptor, live);
         totals.reserved_slack.set(totals.reserved_slack.get() + slack);
-        if partial { totals.unused.set(totals.unused.get() + GROUP * size); }
-        Some(words)
+        totals.unused.set(totals.unused.get() + (GROUP - live) * size);
+        Some(page)
     }
 
-    fn take(&mut self, size: usize) -> Option<ObjRef> {
-        if self.next < GROUP {
-            if let Some(page) = self.current.upgrade() {
-                return Some(self.publish(size, page));
+    /// Name one slot and give it its first owner.
+    ///
+    /// # Safety
+    /// The page belongs to a descriptor with this body length. The slot is
+    /// in range, has no owner and already counts as live in the header.
+    #[inline]
+    unsafe fn slot(page: NonNull<Header>, slot: usize, bytes: usize) -> ObjRef {
+        debug_assert!(slot < GROUP);
+        let counts = page.add(1).cast::<Cell<usize>>();
+        let count = counts.add(slot);
+        count.write(Cell::new(1));
+        let body = counts.cast::<u8>().add(COUNT_WORDS * 8 + slot * bytes).cast();
+        ObjRef { body, count, block: page }
+    }
+
+    // Take the next slot of a live partial page, or open a page.
+    fn take(&mut self) -> Option<ObjRef> {
+        let totals = &self.descriptor.totals;
+        let page = match totals.cursor.get() {
+            Some(page) => {
+                // SAFETY: The last record of a page clears the cursor.
+                let live = unsafe { &page.as_ref().live };
+                live.set(live.get() + 1);
+                totals.unused.set(totals.unused.get() - self.descriptor.charge());
+                page
             }
-        }
-        let page = Self::page(&self.slots[0].totals, size, true)?;
-        Some(self.start(size, page))
-    }
-
-    fn start(&mut self, size: usize, page: Rc<[Cell<Bits>]>) -> ObjRef {
-        self.current = Rc::downgrade(&page);
-        self.next = 0;
-        self.publish(size, page)
-    }
-
-    fn publish(&mut self, size: usize, words: Rc<[Cell<Bits>]>) -> ObjRef {
-        let totals = &self.slots[0].totals;
-        let descriptor = self.slots[self.next].clone();
+            None => {
+                let page = Self::page(&self.descriptor, 1)?;
+                self.next = 0;
+                page
+            }
+        };
+        let slot = self.next;
         self.next += 1;
-        if self.next == GROUP {
-            self.current = std::rc::Weak::<[Cell<Bits>; 0]>::new();
-        }
-        debug_assert_eq!(descriptor.extra_aliases(&words).get(), 0);
-        totals.unused.set(totals.unused.get() - size);
+        totals.cursor.set((self.next < GROUP).then_some(page));
         totals.live.set(totals.live.get() + 1);
-        totals.bytes.set(totals.bytes.get() + size);
-        ObjRef { words, descriptor }
+        totals.bytes.set(totals.bytes.get() + self.descriptor.charge());
+        // SAFETY: Only this batch publishes slots of the cursor page, each
+        // once and in order, and the page was built for its descriptor.
+        Some(unsafe { Self::slot(page, slot, self.descriptor.byte_len()) })
     }
 }
 
@@ -178,18 +212,24 @@ impl Batch {
 pub(crate) struct Heap(
     Option<Rc<Descriptor>>,
     #[cfg(feature = "scalar-pages")] Option<Rc<Descriptor>>,
-    #[cfg(feature = "scalar-pages")] Option<Box<Batch>>,
+    #[cfg(feature = "scalar-pages")] Option<Batch>,
 );
 
+/// One owner of a record. The count belongs to this record alone. A single
+/// record counts its owners in the block header itself.
 #[derive(Debug)]
 pub(crate) struct ObjRef {
-    words: Rc<[Cell<Bits>]>,
-    descriptor: Rc<Descriptor>,
+    body: NonNull<Bits>,
+    count: NonNull<Cell<usize>>,
+    block: NonNull<Header>,
 }
 
+// The published value layouts assume at most three machine words.
+const _: () = assert!(std::mem::size_of::<ObjRef>() == 3 * std::mem::size_of::<usize>());
+
 pub(crate) fn charge(layout: &Layout) -> usize {
-    // Logical quotas are independent of host pointer size. An ESP32-S3 Rc
-    // stores two 32-bit counters immediately before the payload.
+    // Logical quotas are independent of host pointer size. An ESP32-S3
+    // block stores a 32-bit pointer and counter before the payload.
     charge_bytes(layout.byte_len())
 }
 
@@ -248,8 +288,8 @@ impl Heap {
         self.reserve_for(layout, false)
     }
 
-    // A full page has no unpublished slots and needs no weak cursor. Reuse
-    // the warmed descriptors without consuming or replacing a partial page.
+    // A full page has no unpublished slots and needs no cursor. Reuse
+    // the warmed descriptor without consuming or replacing a partial page.
     #[cfg(feature = "scalar-pages")]
     pub(crate) fn try_emplace_run(
         &mut self, layout: &LayoutRef, stride: usize, entries: &mut [Option<Value>; GROUP],
@@ -257,12 +297,12 @@ impl Heap {
         // The first full run can start directly from a single descriptor.
         // In the speed build, reserve_for also handles layout changes on
         // the single-store fallback. The baseline has no partial pages
-        // and must switch its full-page descriptors here.
+        // and must switch its full-page descriptor here.
         let seed = self.0.as_ref()?;
         let current = self.2.as_ref();
         #[cfg(not(feature = "reuse-scalar-block"))]
-        let current = current.filter(|batch| batch.slots[0].layout.same(layout));
-        let first = current.map_or(seed, |batch| &batch.slots[0]);
+        let current = current.filter(|batch| batch.descriptor.layout.same(layout));
+        let first = current.map_or(seed, |batch| &batch.descriptor);
         if !first.layout.same(layout) || layout.mixed() || stride == 0
             || stride != first.byte_len() || stride > MAX_BATCH_WORDS * 8
         {
@@ -275,19 +315,20 @@ impl Heap {
              Some(Body(e)), Some(Body(f)), Some(Body(g)), Some(Body(h))] = entries
         else { return None };
         let size = first.charge();
-        let page = Batch::page(&first.totals, size, false)?;
-        let batch = match current {
-            Some(batch) => batch,
-            None => self.2.insert(Box::new(Batch::new(seed))),
+        let page = Batch::page(first, GROUP)?;
+        let descriptor = match current {
+            Some(batch) => &batch.descriptor,
+            None => &self.2.insert(Batch { descriptor: seed.clone(), next: GROUP }).descriptor,
         };
-        let totals = &batch.slots[0].totals;
+        let totals = &descriptor.totals;
         totals.live.set(totals.live.get() + GROUP);
         totals.bytes.set(totals.bytes.get() + GROUP * size);
-        for (body, descriptor) in [a, b, c, d, e, f, g, h].into_iter().zip(&batch.slots) {
-            debug_assert_eq!(descriptor.extra_aliases(&page).get(), 0);
-            *body = ObjRef { words: page.clone(), descriptor: descriptor.clone() };
-        }
-        Some(page.as_ptr().wrapping_add(HEADER_WORDS).cast_mut().cast())
+        // Every slot has its owner before the first old body can go.
+        // SAFETY: This new page has GROUP live slots of this length.
+        let records: [ObjRef; GROUP] = std::array::from_fn(|slot| unsafe { Batch::slot(page, slot, stride) });
+        let first = records[0].init_address();
+        for (body, record) in [a, b, c, d, e, f, g, h].into_iter().zip(records) { *body = record; }
+        Some(first)
     }
 
     pub(crate) fn reserve_for(&mut self, layout: &LayoutRef, _batch: bool) -> ObjRef {
@@ -296,15 +337,13 @@ impl Heap {
         // descriptor. An interleaved layout must not evict a live partial page.
         #[cfg(feature = "scalar-pages")]
         let start_batch = cfg!(feature = "reuse-scalar-block") && _batch && match self.2.as_mut() {
-            Some(batch) if batch.slots[0].layout.same(layout) => {
-                if batch.slots[0].totals.live.get() >= WARM_LIVE {
-                    if let Some(value) = batch.take(batch.slots[0].charge()) {
-                        return value;
-                    }
+            Some(batch) if batch.descriptor.layout.same(layout) => {
+                if batch.descriptor.totals.live.get() >= WARM_LIVE {
+                    if let Some(value) = batch.take() { return value; }
                 }
                 false
             }
-            Some(batch) => batch.next == GROUP || batch.current.strong_count() == 0,
+            Some(batch) => batch.descriptor.totals.cursor.get().is_none(),
             None => true,
         };
         if self.0.as_ref().is_none_or(|d| !d.layout.same(layout)) {
@@ -319,10 +358,6 @@ impl Heap {
                 self.0 = Some(Rc::new(Descriptor {
                     layout: layout.clone(), totals,
                     #[cfg(feature = "scalar-pages")]
-                    base: 0,
-                    #[cfg(feature = "scalar-pages")]
-                    slot: 0,
-                    #[cfg(feature = "scalar-pages")]
                     bytes: layout.byte_len() as u16,
                 }));
             }
@@ -333,114 +368,121 @@ impl Heap {
         let count = descriptor.byte_len() / 8;
         #[cfg(feature = "scalar-pages")]
         if start_batch && count <= MAX_BATCH_WORDS && totals.live.get() >= WARM_LIVE {
-            if let Some(page) = Batch::page(totals, size, true) {
-                let batch = self.2.insert(Box::new(Batch::new(descriptor)));
-                return batch.start(size, page);
+            let mut batch = Batch { descriptor: descriptor.clone(), next: GROUP };
+            if let Some(record) = batch.take() {
+                self.2 = Some(batch);
+                return record;
             }
         }
-        let words = totals.words::<false>(count);
-        // All observable fields are initialized below, even after a layout
-        // change. Padding is never copied to a caller or used for equality.
+        let block = totals.block(count).publish(descriptor, 1);
         totals.bytes.set(totals.bytes.get() + size);
         totals.live.set(totals.live.get() + 1);
-        ObjRef { words, descriptor: descriptor.clone() }
+        // SAFETY: The block has a header and `count` body words after it.
+        unsafe {
+            let count = NonNull::new_unchecked(&raw mut (*block.as_ptr()).live);
+            ObjRef { body: block.add(1).cast(), count, block }
+        }
     }
 }
 
 impl Clone for ObjRef {
     #[inline]
     fn clone(&self) -> Self {
-        let copy = Self { words: self.words.clone(), descriptor: self.descriptor.clone() };
-        #[cfg(feature = "scalar-pages")]
-        if self.descriptor.base != 0 {
-            let count = self.descriptor.extra_aliases(&self.words);
-            count.set(count.get() + 1);
-        }
-        copy
+        // SAFETY: This owner keeps its record and block alive.
+        let count = unsafe { self.count.as_ref() };
+        let owners = count.get().wrapping_add(1);
+        // Leaked owners could wrap the count. Stop as Rc does.
+        if owners == 0 { std::process::abort(); }
+        count.set(owners);
+        Self { body: self.body, count: self.count, block: self.block }
     }
 }
 
 impl Drop for ObjRef {
+    #[inline]
     fn drop(&mut self) {
-        #[cfg(feature = "scalar-pages")]
-        if self.descriptor.base != 0 {
-            let count = self.descriptor.extra_aliases(&self.words);
-            if count.get() != 0 {
-                count.set(count.get() - 1);
-            } else {
-                let totals = &self.descriptor.totals;
-                let size = self.descriptor.charge();
-                totals.bytes.set(totals.bytes.get() - size);
-                totals.live.set(totals.live.get() - 1);
-                let unused = totals.unused.get() + size;
-                if Rc::strong_count(&self.words) == 1 {
-                    totals.unused.set(unused - GROUP * size);
-                    totals.reserved_slack.set(totals.reserved_slack.get() - (GROUP - 1) * size);
-                    // A partial page still has a weak allocation cursor. A
-                    // cached strong reference would let it publish another
-                    // slot in a block now owned by an unrelated record.
-                    #[cfg(feature = "reuse-scalar-block")]
-                    if Rc::weak_count(&self.words) == 0 && self.words.len() < super::reuse::MAX_WORDS {
-                        totals.spare.borrow_mut().put_clone(&self.words);
-                    }
-                } else {
-                    totals.unused.set(unused);
-                }
-            }
-            return;
-        }
-        if Rc::strong_count(&self.words) == 1 {
-            let totals = &self.descriptor.totals;
-            totals.live.set(totals.live.get() - 1);
-            // No owner can see the old address after the last reference
-            // drops. The 256-byte combined cap includes the Rc counters.
-            #[cfg(feature = "reuse-scalar-block")]
-            if self.words.len() < super::reuse::MAX_WORDS {
-                totals.spare.borrow_mut().put_clone(&self.words);
-            }
-            totals
-                .bytes
-                .set(totals.bytes.get() - self.descriptor.charge());
-        }
+        // SAFETY: This owner keeps its record and block alive.
+        let count = unsafe { self.count.as_ref() };
+        let owners = count.get() - 1;
+        count.set(owners);
+        if owners == 0 { self.release(); }
     }
 }
 
 impl ObjRef {
+    /// Settle a record whose last owner just left.
+    #[inline(never)]
+    fn release(&mut self) {
+        let block = self.block;
+        // SAFETY: The block and its descriptor live until its last record
+        // is gone, which can only happen below.
+        let (descriptor, live) = unsafe {
+            let header = block.as_ref();
+            (&*header.descriptor, &header.live)
+        };
+        let totals = &descriptor.totals;
+        let size = descriptor.charge();
+        totals.bytes.set(totals.bytes.get() - size);
+        totals.live.set(totals.live.get() - 1);
+        let words = descriptor.byte_len() / 8;
+        #[cfg(feature = "scalar-pages")]
+        let words = if self.count == NonNull::from(live) { words } else {
+            live.set(live.get() - 1);
+            let unused = totals.unused.get() + size;
+            if live.get() != 0 {
+                totals.unused.set(unused);
+                return;
+            }
+            totals.unused.set(unused - GROUP * size);
+            totals.reserved_slack.set(totals.reserved_slack.get() - (GROUP - 1) * size);
+            if totals.cursor.get() == Some(block) { totals.cursor.set(None); }
+            COUNT_WORDS + GROUP * words
+        };
+        debug_assert_eq!(live.get(), 0);
+        // SAFETY: No record is left. The block's own reference ends here,
+        // before its memory can hold another header.
+        let descriptor = unsafe { Rc::from_raw(block.as_ref().descriptor) };
+        let raw = Raw { block, words };
+        // No owner can see the old address any more. The 256-byte combined
+        // cap includes the MCU headers.
+        #[cfg(feature = "reuse-scalar-block")]
+        if words < super::reuse::MAX_WORDS {
+            descriptor.totals.spare.borrow_mut().put_pair(raw);
+            return;
+        }
+        drop((raw, descriptor));
+    }
+
+    #[inline]
+    fn descriptor(&self) -> &Descriptor {
+        // SAFETY: The block owns a reference while this record is live.
+        unsafe { &*self.block.as_ref().descriptor }
+    }
+
     #[cfg(all(not(target_os = "espidf"), feature = "ownership-audit"))]
     pub(crate) fn shadow_refcount(&self) -> (usize, usize) {
-        // Two allocations on the same page can have unrelated lifetimes.
-        // Check the actual record's identity and aliases, not its backing Rc.
-        #[cfg(feature = "scalar-pages")]
-        if self.descriptor.base != 0 {
-            return (self.init_address() as usize, self.descriptor.extra_aliases(&self.words).get() + 1);
-        }
-        (self.words.as_ptr() as usize, Rc::strong_count(&self.words))
+        // Two records on the same page can have unrelated lifetimes. Each
+        // has its own count, and the count's address identifies it.
+        (self.count.as_ptr() as usize, unsafe { self.count.as_ref().get() })
     }
 
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id")))]
     #[inline]
     pub(crate) fn class_id(&self) -> u16 {
-        self.descriptor.layout.class_id
+        self.descriptor().layout.class_id
     }
 
     pub(crate) fn init_address(&self) -> *mut u8 {
-        self.words.as_ptr().wrapping_add(self.base()).cast_mut().cast::<u8>()
+        self.body.as_ptr().cast()
     }
 
     #[inline]
     pub(crate) fn same(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.words, &other.words) && self.base() == other.base()
+        self.count == other.count
     }
 
-    #[inline]
-    fn base(&self) -> usize {
-        #[cfg(feature = "scalar-pages")]
-        { usize::from(self.descriptor.base) }
-        #[cfg(not(feature = "scalar-pages"))]
-        { 0 }
-    }
     fn find(&self, key: &str, descriptor: usize) -> Option<&Field> {
-        let fields = self.descriptor.layout.fields();
+        let fields = self.descriptor().layout.fields();
         let matches = |f: &&Field| f.kind == descriptor as u8 && &*f.key == key;
         // A native ordinal identifies a candidate descriptor, never a
         // byte offset supplied by the program. Verify the candidate even
@@ -452,15 +494,13 @@ impl ObjRef {
     }
     fn address(&self, field: &Field) -> *mut u8 {
         let offset = usize::from(field.offset);
-        self.words[self.base() + offset / 8]
-            .as_ptr()
-            .cast::<u8>()
-            .wrapping_add(offset % 8)
+        debug_assert!(offset < self.descriptor().byte_len());
+        self.init_address().wrapping_add(offset)
     }
     // Offsets depend only on the kinds of the preceding fields. Another
     // layout with the same leading fields therefore has them in place too.
     pub(crate) fn view(&self, expected: &LayoutRef, fields: usize) -> Option<*mut u8> {
-        let layout = &self.descriptor.layout;
+        let layout = &self.descriptor().layout;
         if !layout.same(expected) {
             let (own, other) = (layout.fields().get(..fields)?, expected.fields().get(..fields)?);
             if !own.iter().zip(other).all(|(a, b)| a.kind == b.kind && a.offset == b.offset && a.key == b.key) {
@@ -519,6 +559,18 @@ impl ObjRef {
 mod tests {
     use super::*;
 
+    impl ObjRef {
+        fn owners(&self) -> usize { unsafe { self.count.as_ref() }.get() }
+
+        /// The slot on a page, or None for a block with a single record.
+        #[cfg(feature = "reuse-scalar-block")]
+        fn place(&self) -> Option<usize> {
+            let first = unsafe { self.block.add(1) }.cast::<Cell<usize>>();
+            let single = self.count == unsafe { NonNull::from(&self.block.as_ref().live) };
+            (!single).then(|| unsafe { self.count.offset_from(first) as usize })
+        }
+    }
+
     #[test]
     fn a_view_needs_every_requested_leading_field_in_place() {
         let layout = |fields: &[(&str, u8)]| {
@@ -570,7 +622,7 @@ mod tests {
         assert_eq!(heap.bytes(), 0);
         let wide = LayoutRef::new(Layout::new(vec![("l".into(), 11), ("r".into(), 11)]).unwrap());
         let d = heap.allocate(&wide, &[values[0].clone(), values[0].clone()]).unwrap();
-        assert_eq!(d.words.len(), 2);
+        assert_eq!(d.descriptor().byte_len(), 16);
         assert_eq!(heap.bytes(), 24);
     }
 
@@ -584,7 +636,7 @@ mod tests {
         let b = heap.reserve(&point);
         let c = heap.reserve(&point);
         let old = [a.init_address(), b.init_address()];
-        let owner = a.descriptor.totals.clone();
+        let owner = a.descriptor().totals.clone();
         drop((a, b, c));
         assert_eq!(owner.spare.borrow().retained(), 8);
         for _ in 0..16 {
@@ -614,8 +666,8 @@ mod tests {
         let wide = shape(5);
         let mut allocate = |layout: &LayoutRef| {
             let a = heap.reserve(layout);
-            let pair = (Rc::as_ptr(&a.descriptor), a.words.as_ptr());
-            let owner = a.descriptor.totals.clone();
+            let pair = (&raw const *a.descriptor(), a.block);
+            let owner = a.descriptor().totals.clone();
             drop(a);
             assert_eq!(owner.live.get(), 0);
             assert!(owner.spare.borrow().retained() <= super::super::reuse::MAX_WORDS);
@@ -641,15 +693,15 @@ mod tests {
         let initial: Vec<_> = (0..GROUP).map(|_| heap.reserve(&point)).collect();
         let a = heap.reserve_for(&point, true);
         let b = heap.reserve_for(&point, true);
-        assert!(Rc::ptr_eq(&a.words, &b.words));
+        assert!(a.block == b.block);
         assert!(!a.same(&b));
         let alias = a.clone();
-        let owner = a.descriptor.totals.clone();
+        let owner = a.descriptor().totals.clone();
         #[cfg(all(not(target_os = "espidf"), feature = "ownership-audit"))]
         {
             assert_eq!(a.shadow_refcount(), alias.shadow_refcount());
-            assert_eq!(a.shadow_refcount(), (a.init_address() as usize, 2));
-            assert_eq!(b.shadow_refcount(), (b.init_address() as usize, 1));
+            assert_eq!(a.shadow_refcount(), (a.count.as_ptr() as usize, 2));
+            assert_eq!(b.shadow_refcount(), (b.count.as_ptr() as usize, 1));
             assert_ne!(a.shadow_refcount().0, b.shadow_refcount().0);
         }
         a.access("2", 11, Some(3.5f64.to_bits())).unwrap();
@@ -667,24 +719,24 @@ mod tests {
             pinned.push(heap.reserve_for(l, true));
             assert!(owner.unused.get() <= 1024);
         }
-        assert_eq!(pinned[0].base(), 0);
-        assert!(Rc::ptr_eq(&pinned[1].words, &alias.words));
-        assert!(pinned.iter().any(|v| v.base() > 1));
+        assert_eq!(pinned[0].place(), None);
+        assert!(pinned[1].block == alias.block);
+        assert!(pinned.iter().any(|v| v.place().is_some()));
         drop((pinned, initial, alias));
         assert_eq!((heap.live(), heap.bytes(), owner.unused.get()), (0, 0, 0));
         assert_eq!(owner.reserved_slack.get(), 0);
 
         let mut all: Vec<_> = (0..512).map(|_| heap.reserve_for(&point, true)).collect();
         assert!(owner.reserved_slack.get() <= MAX_SLACK);
-        assert_eq!(all.last().unwrap().base(), 0);
+        assert_eq!(all.last().unwrap().place(), None);
         // A different layout cannot start another page under pressure.
-        // Keep the existing descriptors so they can be reused after release.
-        let slots = heap.2.as_ref().unwrap().slots[0].clone();
+        // Keep the existing descriptor so it can be reused after release.
+        let slots = heap.2.as_ref().unwrap().descriptor.clone();
         let standalone = heap.reserve_for(&wide, true);
-        assert_eq!(standalone.base(), 0);
-        assert!(Rc::ptr_eq(&heap.2.as_ref().unwrap().slots[0], &slots));
+        assert_eq!(standalone.place(), None);
+        assert!(Rc::ptr_eq(&heap.2.as_ref().unwrap().descriptor, &slots));
         drop(standalone);
-        all.retain(|v| v.base() == HEADER_WORDS);
+        all.retain(|v| v.place() == Some(0));
         assert!(owner.unused.get() <= MAX_SLACK);
         assert_eq!(owner.unused.get(), all.len() * (GROUP - 1) * 32);
         drop(all);
@@ -702,7 +754,7 @@ mod tests {
         let survivor = entries[0].clone();
         let seed = heap.reserve(&b);
         assert!(heap.try_emplace_run(&b, 16, &mut entries).is_none());
-        assert_eq!(heap.2.as_ref().unwrap().slots[0].layout.class_id, 17);
+        assert_eq!(heap.2.as_ref().unwrap().descriptor.layout.class_id, 17);
         heap.try_emplace_run(&b, 8, &mut entries).unwrap();
         let Some(Value::Heap(old)) = &survivor else { unreachable!() };
         assert_eq!(old.class_id(), 17);
@@ -718,7 +770,7 @@ mod tests {
         let size = charge(&layout);
         let mut heap = Heap::default();
         let seed = heap.reserve(&layout);
-        let totals = seed.descriptor.totals.clone();
+        let totals = seed.descriptor().totals.clone();
         seed.access("x", 6, Some(73)).unwrap();
         let mut entries = std::array::from_fn(|_| Some(Value::Heap(seed.clone())));
         assert!(heap.try_emplace_run(&layout, 16, &mut entries).is_none());
@@ -753,7 +805,7 @@ mod tests {
         let mut heap = Heap::default();
         let mut entries = std::array::from_fn(|_| Some(Value::Heap(heap.reserve(&layout))));
         let partial = heap.reserve_for(&layout, true);
-        let totals = partial.descriptor.totals.clone();
+        let totals = partial.descriptor().totals.clone();
         let old = body(&entries[3]).clone();
         old.access("x", 6, Some(77)).unwrap();
         let pointer = heap.try_emplace_run(&layout, 16, &mut entries).unwrap();
@@ -768,7 +820,7 @@ mod tests {
         assert_eq!(old.access("x", 6, None).unwrap(), Value::primitive(Primitive::new(6, 77).unwrap()));
         assert_eq!((heap.live(), heap.bytes()), (GROUP + 2, (GROUP + 2) * size));
         let next = heap.reserve_for(&layout, true);
-        assert!(Rc::ptr_eq(&partial.words, &next.words));
+        assert!(partial.block == next.block);
         assert!(!partial.same(&next));
         let retained = body(&entries[3]).clone();
         drop((entries, old, partial, next));
@@ -788,7 +840,7 @@ mod tests {
         let mut heap = Heap::default();
         let mut entries = std::array::from_fn(|_| Some(Value::Heap(heap.reserve(&layout))));
         let partial = heap.reserve_for(&layout, true);
-        let totals = partial.descriptor.totals.clone();
+        let totals = partial.descriptor().totals.clone();
         let old = entries.clone();
         assert!(heap.try_emplace_run(&shape(), 48, &mut entries).is_none());
         assert!(heap.try_emplace_run(&layout, 40, &mut entries).is_none());
@@ -825,9 +877,9 @@ mod tests {
         let mut aliases = Vec::new();
         for i in 0..256 {
             let point = heap.reserve_for(&shape, true);
-            pages.insert(point.words.as_ptr());
-            assert_eq!(point.words.len(), HEADER_WORDS + 2 * GROUP);
-            assert_eq!(point.init_address() as usize % 8, 0);
+            pages.insert(point.block);
+            assert!(point.place().is_some());
+            assert_eq!(point.init_address() as usize % std::mem::align_of::<Header>(), 0);
             point.access("x", 6, Some(i)).unwrap();
             point.access("y", 6, Some(1)).unwrap();
             point.access("z", 6, Some(2)).unwrap();
@@ -856,8 +908,8 @@ mod tests {
         let mut heap = Heap::default();
         let point = LayoutRef::new(Layout::new(vec![("x".into(), 11)]).unwrap());
         let warm: Vec<_> = (0..GROUP).map(|_| heap.reserve(&point)).collect();
-        let owner = warm[0].descriptor.totals.clone();
-        let count = HEADER_WORDS + GROUP * point.byte_len() / 8;
+        let owner = warm[0].descriptor().totals.clone();
+        let count = COUNT_WORDS + GROUP * point.byte_len() / 8;
         let wide = LayoutRef::new(
             Layout::new((0..count).map(|i| (i.to_string(), 11)).collect()).unwrap(),
         );
@@ -865,11 +917,11 @@ mod tests {
         let mut ptr = None;
         for _ in 0..64 {
             let page: Vec<_> = (0..GROUP).map(|_| heap.reserve_for(&point, true)).collect();
-            let address = page[0].words.as_ptr();
+            let address = page[0].block;
             assert_eq!(*ptr.get_or_insert(address), address);
             assert_eq!(owner.spare.borrow().retained(), 0);
             for (i, slot) in page.iter().enumerate() {
-                assert_eq!(slot.base(), HEADER_WORDS + i);
+                assert_eq!(slot.place(), Some(i));
                 slot.access("x", 11, Some((i as f64).to_bits())).unwrap();
             }
             let alias = page[1].clone();
@@ -882,10 +934,11 @@ mod tests {
             assert_eq!((owner.unused.get(), owner.reserved_slack.get()), (0, 0));
 
             // Every slot count in the next page starts out as nonzero
-            // number bits. The page must clear its header before use.
+            // number bits. A slot must set its count before use.
             let body = heap.allocate(&wide, &values).unwrap();
-            assert_eq!(body.words.as_ptr(), address);
-            assert!(body.words.iter().all(|w| w.get().0 == (-1.0f64).to_bits()));
+            assert_eq!(body.block, address);
+            let words = unsafe { std::slice::from_raw_parts(body.body.as_ptr(), count) };
+            assert!(words.iter().all(|w| { w.0 } == (-1.0f64).to_bits()));
             assert_eq!(heap.bytes(), GROUP * charge(&point) + charge(&wide));
             drop(body);
             assert_eq!(owner.spare.borrow().retained(), count + 1);
@@ -905,7 +958,7 @@ mod tests {
         let mut groups = Vec::new();
         for slot in 0..GROUP {
             let value = heap.reserve_for(&layout, true);
-            assert_eq!(value.base(), HEADER_WORDS + slot);
+            assert_eq!(value.place(), Some(slot));
             value.access("id", 11, Some((slot as f64).to_bits())).unwrap();
             let aliases = vec![value.clone(); slot + 1];
             drop(value);
@@ -917,9 +970,9 @@ mod tests {
             while let Some(value) = copies.pop() {
                 assert_eq!(probe(), (remaining + 1, charge * (remaining + 1)));
                 assert_eq!(value.access("id", 11, None).unwrap(), Value::Number(remaining as f64));
-                assert_eq!(value.descriptor.extra_aliases(&value.words).get(), copies.len());
+                assert_eq!(value.owners(), copies.len() + 1);
                 #[cfg(feature = "ownership-audit")]
-                assert_eq!(value.shadow_refcount(), (value.init_address() as usize, copies.len() + 1));
+                assert_eq!(value.shadow_refcount(), (value.count.as_ptr() as usize, copies.len() + 1));
             }
             assert_eq!(probe(), (remaining, charge * remaining));
         }
@@ -931,16 +984,31 @@ mod tests {
         let mut heap = Heap::default();
         let point = LayoutRef::new(Layout::new(vec![("x".into(), 11)]).unwrap());
         let warm: Vec<_> = (0..GROUP).map(|_| heap.reserve(&point)).collect();
-        let owner = warm[0].descriptor.totals.clone();
+        let owner = warm[0].descriptor().totals.clone();
         let partial = heap.reserve_for(&point, true);
-        assert_eq!(partial.base(), HEADER_WORDS);
+        assert_eq!(partial.place(), Some(0));
+        let block = partial.block;
+        assert_eq!(owner.cursor.get(), Some(block));
         drop(partial);
-        assert_eq!(owner.spare.borrow().retained(), 0);
-        assert!(heap.2.as_ref().unwrap().current.upgrade().is_none());
+        // The page is an ordinary spare block now. An unrelated record can
+        // take it, and the next page must not publish slots inside.
+        assert_eq!(owner.cursor.get(), None);
+        assert_eq!(owner.spare.borrow().retained(), COUNT_WORDS + GROUP + 1);
+        let count = COUNT_WORDS + GROUP;
+        let wide = LayoutRef::new(
+            Layout::new((0..count).map(|i| (i.to_string(), 11)).collect()).unwrap(),
+        );
+        let other = heap.allocate(&wide, &vec![Some(Value::Number(2.5)); count]).unwrap();
+        assert_eq!(other.block, block);
         assert_eq!((owner.unused.get(), owner.reserved_slack.get()), (0, 0));
         let next = heap.reserve_for(&point, true);
-        assert_eq!(next.base(), HEADER_WORDS);
-        drop((next, warm));
+        assert_eq!(next.place(), Some(0));
+        assert_ne!(next.block, block);
+        next.access("x", 11, Some(0)).unwrap();
+        for i in 0..count {
+            assert_eq!(other.access(&i.to_string(), 11, None).unwrap(), Value::Number(2.5));
+        }
+        drop((next, other, warm));
         assert_eq!((heap.live(), heap.bytes()), (0, 0));
     }
 
@@ -954,9 +1022,9 @@ mod tests {
         let first = heap.reserve_for(&a, true);
         let other = [heap.reserve_for(&b, true), heap.reserve_for(&c, true)];
         let next = heap.reserve_for(&a, true);
-        assert!(Rc::ptr_eq(&first.words, &next.words));
-        assert!(Rc::ptr_eq(heap.0.as_ref().unwrap(), &other[1].descriptor));
-        assert!(Rc::ptr_eq(heap.1.as_ref().unwrap(), &other[0].descriptor));
+        assert!(first.block == next.block);
+        assert!(std::ptr::eq(&**heap.0.as_ref().unwrap(), other[1].descriptor()));
+        assert!(std::ptr::eq(&**heap.1.as_ref().unwrap(), other[0].descriptor()));
         drop((warm, first, next, other));
         assert_eq!((heap.live(), heap.bytes()), (0, 0));
     }
@@ -975,7 +1043,7 @@ mod tests {
         for i in 0..GROUP * 8 {
             let item = heap.reserve_for(&layout, true);
             let base = item.init_address();
-            assert!(item.base() > 0 && addresses.insert(base));
+            assert!(item.place().is_some() && addresses.insert(base));
             assert_eq!(item.slot("tick", 2 << 8 | 7), Some(base.wrapping_add(8)));
             assert_eq!(item.slot("x", 3 << 8 | 11), Some(base.wrapping_add(16)));
             item.access("flag", 12, Some((i % 2) as u64)).unwrap();
@@ -987,13 +1055,13 @@ mod tests {
             }
             dense.push(item);
         }
-        let owner = warm[0].descriptor.totals.clone();
+        let owner = warm[0].descriptor().totals.clone();
         drop((dense, warm));
         assert!(owner.unused.get() > 0);
         assert_eq!(heap.live(), survivors.len());
         assert_eq!(heap.bytes(), survivors.len() * charge(&layout));
 
-        // Replacing the weak page cursor must leave retained slot identities intact.
+        // Replacing the page cursor must leave retained slot identities intact.
         let other = LayoutRef::new(Layout::new(vec![("different".into(), 11)]).unwrap());
         drop(heap.reserve_for(&other, true));
         while let Some((i, base, item)) = survivors.pop() {
@@ -1034,6 +1102,38 @@ mod tests {
         assert_eq!((heap.live(), heap.bytes()), (1, 520));
         drop(record);
         assert_eq!((heap.live(), heap.bytes()), (0, 0));
+    }
+
+    #[test]
+    fn one_count_follows_every_owner_of_a_record() {
+        let mut heap = Heap::default();
+        let layout = LayoutRef::new(Layout::new(vec![("x".into(), 11)]).unwrap());
+        let a = heap.allocate(&layout, &[Some(Value::Number(4.0))]).unwrap();
+        let descriptor = heap.0.as_ref().unwrap();
+        // The cache and the block own the descriptor, never the aliases.
+        assert_eq!(Rc::strong_count(descriptor), 2);
+        let mut copies = vec![a.clone(); 5];
+        assert_eq!((a.owners(), Rc::strong_count(descriptor)), (6, 2));
+        copies.truncate(2);
+        assert_eq!(a.owners(), 3);
+        drop((copies, a));
+        assert_eq!(Rc::strong_count(descriptor), 1);
+        assert_eq!((heap.live(), heap.bytes()), (0, 0));
+    }
+
+    #[test]
+    fn records_outlive_their_heap_and_free_the_descriptor_last() {
+        let layout = LayoutRef::new(Layout::new(vec![("x".into(), 11)]).unwrap());
+        let mut heap = Heap::default();
+        let a = heap.allocate(&layout, &[Some(Value::Number(9.0))]).unwrap();
+        let totals = Rc::downgrade(&a.descriptor().totals);
+        drop((heap, layout));
+        let b = a.clone();
+        drop(a);
+        assert_eq!(b.access("x", 11, None).unwrap(), Value::Number(9.0));
+        assert_eq!(totals.upgrade().unwrap().live.get(), 1);
+        drop(b);
+        assert!(totals.upgrade().is_none());
     }
 
     #[test]
