@@ -131,49 +131,64 @@ test('the isolated handoff control finishes sixteen timer-driven calls', async t
 	assert.match(logs[0], /^BENCH 1 async-handoff-us \d+(\.\d+)?$/);
 });
 
-test('ready await and completion boundaries agree with Node, the interpreter and LLVM', {
-	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 900000,
-}, async t => {
-	assert.ok(clang, missing);
-	const output = join(root, 'out');
-	await mkdir(output, { recursive: true });
-	const directory = await mkdtemp(join(output, 'async-ready-'));
-	t.after(() => rm(directory, { recursive: true, force: true }));
-	let build = process.env.UVM_TEST_AOT_NO_BUILD !== '1';
-	for (const [name, source] of [
-		['T1, T4-T6, T8-T12 ready jobs, adoption, delegation, accessors and ordinary calls', ready],
-		['joined children from startup, resumed and timer turns', joined],
-		['joined child with an unhandled rejection', joinedRejection],
-		['T2, T6, T7 timer roots and sibling cancellation', timers],
-		['T3 native read and ready continuations', storage],
-		['T6 unhandled rejection', rejection],
-		['T7, T12 event, reset, turn limit and startup', events],
-	]) await t.test(name, async () => {
-		const dir = await mkdtemp(join(directory, 'case-'));
-		const expected = await expectedLogs(source, dir);
-		const input = join(dir, 'app.uvm');
-		await writeFile(input, compileSource(source, { fileName: join(dir, 'main.ts'), packageVersion: 40, target: 'desktop' }));
-		let reference;
-		const joins = source === joined || source === joinedRejection;
-		for (const opt of joins ? ['2'] : ['0', '2']) {
-			const app = await buildAot({ input, output: join(dir, 'app-' + opt + suffix), clang, opt }, { build, quiet: true });
-			build = false;
-			reference ??= await observe(source, dir, app.runtime, [input], expected);
-			const native = await observe(source, dir, app.output, [], expected);
-			assert.deepEqual(native, reference, 'LLVM O' + opt);
-			if (opt === '2') {
-				const strict = await observe(source, dir, app.output, ['--budget', '10000000'], expected);
-				assert.deepEqual(strict, reference, 'budgeted LLVM');
-			}
+let build = process.env.UVM_TEST_AOT_NO_BUILD !== '1';
+async function compare(source, dir, levels, joins, signal) {
+	const expected = await expectedLogs(source, dir);
+	const input = join(dir, 'app.uvm');
+	await writeFile(input, compileSource(source, { fileName: join(dir, 'main.ts'), packageVersion: 40, target: 'desktop' }));
+	let reference;
+	for (const opt of levels) {
+		signal.throwIfAborted();
+		const app = await buildAot({ input, output: join(dir, 'app-' + opt + suffix), clang, opt }, { build, quiet: true });
+		build = false;
+		reference ??= await observe(source, dir, app.runtime, [input], expected);
+		const native = await observe(source, dir, app.output, [], expected);
+		assert.deepEqual(native, reference, 'LLVM O' + opt);
+		if (opt === '2') {
+			const strict = await observe(source, dir, app.output, ['--budget', '10000000'], expected);
+			assert.deepEqual(strict, reference, 'budgeted LLVM');
 		}
-		// The firmware shape joins private children and repeats scalar awaits.
-		const emitIr = join(dir, 'app-fixed.ll');
-		const fixed = await buildAot({ input, output: join(dir, 'app-fixed' + suffix), clang, opt: '2', fixedShape: true, emitIr }, { build, quiet: true });
-		assert.deepEqual(await observe(source, dir, fixed.output, [], expected), reference, 'fast-only LLVM');
-		if (joins) {
-			const llvm = await readFile(emitIr, 'utf8');
-			const calls = [...llvm.matchAll(/@uvm_aot_async_call\(ptr %ctx, i32 \d+, i32 (\d+),/g)];
-			assert.ok(calls.some(call => Number(call[1]) >= 2 ** 31), 'no joined call');
-		}
+	}
+	// The firmware shape joins private children and repeats scalar awaits.
+	signal.throwIfAborted();
+	const emitIr = join(dir, 'app-fixed.ll');
+	const fixed = await buildAot({ input, output: join(dir, 'app-fixed' + suffix), clang, opt: '2', fixedShape: true, emitIr }, { build, quiet: true });
+	assert.deepEqual(await observe(source, dir, fixed.output, [], expected), reference, 'fast-only LLVM');
+	if (joins) {
+		const llvm = await readFile(emitIr, 'utf8');
+		const calls = [...llvm.matchAll(/@uvm_aot_async_call\(ptr %ctx, i32 \d+, i32 (\d+),/g)];
+		assert.ok(calls.some(call => Number(call[1]) >= 2 ** 31), 'no joined call');
+	}
+}
+
+// Each case is a test of its own, so a slow machine fails the slow case.
+// Every native build links the whole runtime. Scale the limit with their
+// number, after an allowance for the Cargo build of the first case.
+for (const [name, source] of [
+	['T1, T4-T6, T8-T12 ready jobs, adoption, delegation, accessors and ordinary calls', ready],
+	['joined children from startup, resumed and timer turns', joined],
+	['joined child with an unhandled rejection', joinedRejection],
+	['T2, T6, T7 timer roots and sibling cancellation', timers],
+	['T3 native read and ready continuations', storage],
+	['T6 unhandled rejection', rejection],
+	['T7, T12 event, reset, turn limit and startup', events],
+]) {
+	const joins = source === joined || source === joinedRejection;
+	const levels = joins ? ['2'] : ['0', '2'];
+	test('Node, the interpreter and LLVM agree: ' + name, {
+		skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
+		timeout: 180000 + 240000 * (levels.length + 1),
+	}, async t => {
+		assert.ok(clang, missing);
+		const output = join(root, 'out');
+		await mkdir(output, { recursive: true });
+		const dir = await mkdtemp(join(output, 'async-ready-'));
+		const work = compare(source, dir, levels, joins, t.signal);
+		// Past the time limit the running build still writes to its folder.
+		t.after(async () => {
+			await work.catch(() => {});
+			await rm(dir, { recursive: true, force: true, maxRetries: 5 });
+		});
+		await work;
 	});
-});
+}
