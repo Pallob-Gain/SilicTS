@@ -429,8 +429,9 @@ function expressionRules(validator, options) {
 function storageProjection({ checker, types }, expr) {
 	const seen = new Set();
 	for (;;) {
-		while (ts.isParenthesizedExpression(expr) || ts.isSatisfiesExpression(expr) ||
-			ts.isAsExpression(expr) || ts.isTypeAssertionExpression(expr)) expr = expr.expression;
+		// A projected literal states the storage that its own values gave it.
+		while (!expr.projected && (ts.isParenthesizedExpression(expr) || ts.isSatisfiesExpression(expr) ||
+			ts.isAsExpression(expr) || ts.isTypeAssertionExpression(expr))) expr = expr.expression;
 		if (!ts.isIdentifier(expr)) break;
 		const decl = types.symbol(expr)?.valueDeclaration;
 		if (!decl || !ts.isVariableDeclaration(decl) || decl.type || ts.getJSDocType(decl) ||
