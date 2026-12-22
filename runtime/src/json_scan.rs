@@ -64,7 +64,44 @@ fn end<const SPACE: bool>(bytes: &[u8], mut pos: usize) -> usize {
 }
 
 pub(crate) fn string_end(bytes: &[u8], pos: usize) -> usize {
-    end::<false>(bytes, pos)
+    let pos = ascii_end(bytes, pos);
+    // Stop at a delimiter. Long or non-ASCII text needs the full scanner.
+    if bytes.get(pos).is_some_and(|&b| advance::<false>(b)) { end::<false>(bytes, pos) } else { pos }
+}
+
+// The first byte after start that is not plain ASCII text, looking at no more
+// than ASCII_WORDS aligned words. A plain or missing byte at the result means
+// the payload continues past that window or the input ended.
+//
+// The lowest flagged lane is exact even though higher ones are not: only a
+// flagged lane can borrow from the next one, so nothing below it did.
+const ASCII_WORDS: usize = 8;
+#[inline]
+pub(crate) fn ascii_end(bytes: &[u8], start: usize) -> usize {
+    // SAFETY: every bit pattern is a valid u32, and align_to returns only
+    // complete aligned groups borrowed from this immutable slice.
+    let (prefix, words, _) = unsafe { bytes.align_to::<u32>() };
+    let mut pos = start;
+    if let Some(at) = start.checked_sub(prefix.len()) {
+        // Load the group that holds the first byte. It may begin with
+        // earlier bytes of this same slice. Replace them with spaces.
+        let mut index = at / 4;
+        let limit = words.len().min(index + ASCII_WORDS);
+        let skipped = (1u32 << (at % 4 * 8)) - 1;
+        let mut ignore = skipped & 0x2020_2020;
+        let mut keep = !skipped;
+        while index < limit {
+            let flags = string_flags(words[index] & keep | ignore) & HI;
+            let base = prefix.len() + 4 * index;
+            if flags != 0 { return base + flags.trailing_zeros() as usize / 8; }
+            index += 1;
+            pos = base + 4;
+            (keep, ignore) = (u32::MAX, 0);
+        }
+        if index < words.len() { return pos; }
+    }
+    while bytes.get(pos).is_some_and(|&b| b < 0x80 && advance::<false>(b)) { pos += 1; }
+    pos
 }
 
 // Compact input has zero or one separator, so keep it outside the
@@ -327,6 +364,39 @@ mod tests {
         for n in 0..10_000 {
             let digits = format!("24{n:04}7890");
             assert_eq!(digit_group(digits.as_bytes(), 0), (240_000_789 + n * 1000, 9));
+        }
+    }
+
+    #[test]
+    fn ascii_scan_stops_exactly_at_every_lane_length_and_alignment() {
+        // A run after the special byte exercises borrow chains into it from
+        // below and out of it. The scan may stop early only at a plain byte
+        // past its window, on an aligned group.
+        for start in 0..8 {
+            for len in 0..=40 {
+                for next in [b'#', b']', b'a', b'"', 0, 0xc3] {
+                    for special in [b'"', b'\\', 0, 9, 31, 0x80, 0xc3, 0xe4, 0xf0, 0xff] {
+                        let mut input = vec![b'x'; start];
+                        input[..start].fill(special);
+                        input.extend((0..len).map(|i| if i % 2 == 0 { b'#' } else { b']' }));
+                        input.push(special);
+                        input.extend([next; 5]);
+                        for tail in 0..=6 {
+                            let bytes = &input[..start + len + tail];
+                            let at = ascii_end(bytes, start);
+                            let stop = start + len;
+                            if at < stop {
+                                assert!(at - start > 4 * (ASCII_WORDS - 1));
+                                assert_eq!(bytes[at..].as_ptr().addr() % 4, 0);
+                            } else {
+                                assert_eq!(at, stop, "{start} {len} {special} {tail}");
+                            }
+                            let expected = bytes[start..].iter().position(|&b| !advance::<false>(b));
+                            assert_eq!(string_end(bytes, start), expected.map_or(bytes.len(), |n| start + n));
+                        }
+                    }
+                }
+            }
         }
     }
 

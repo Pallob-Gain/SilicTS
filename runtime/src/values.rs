@@ -1191,54 +1191,42 @@ impl Registry {
         }
     }
 
-    // The preceding row may have changed shape, been mutated or belong to
-    // unrelated application code. Compare only immutable string bytes in
-    // an own data slot. Keep no previous row or input alive.
+    // One scan decides both the extent and the storage of a field. Only a
+    // remembered long body skips it: equal bytes ahead of a closing quote at
+    // the same length need no second validation.
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
     pub(super) fn json_field_text(
         &mut self, index: usize, input: &str, pos: &mut usize, limit: usize,
     ) -> Option<crate::Str> {
-        // Short tails use the bytewise scanner anyway. Try the inline
-        // representation before touching the previous row. Keep long
-        // cached bodies on the direct comparison path without a prefix scan.
-        if input.len().saturating_sub(*pos) <= 20 {
-            if let Some(text) = crate::Str::json_inline(input, pos, limit) {
-                return Some(text);
-            }
+        if let Some(old) = &self.json_body {
+            if old.json_repeats(input, pos, limit) { return Some(old.clone()); }
         }
-        self.json_field_body(index, input, pos, limit)
+        let (body, units) = crate::Str::json_span(input, pos, limit)?;
+        if body.len() <= 6 { return Some(crate::Str::json_short(body, units)); }
+        Some(self.json_field_body(index, body, units))
     }
 
-    // Keep the shared string scanner and weak-owner lookup out of the
-    // small inline case. An early release can retire the preceding result
-    // before the next decode. One immutable body can survive that gap
-    // within this turn. A hit still checks bytes, delimiters and budget.
+    // The preceding row may have changed shape, been mutated or belong to
+    // unrelated application code. Compare only immutable string bytes in
+    // an own data slot. Keep no previous row or input alive. An early
+    // release can retire that row before the next decode, so one immutable
+    // long body can also survive the gap within this turn. Shorter fields
+    // of the same row leave it in place.
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
     #[inline(never)]
-    fn json_field_body(
-        &mut self, index: usize, input: &str, pos: &mut usize, limit: usize,
-    ) -> Option<crate::Str> {
-        let hint = self.json_body.as_ref();
-        let previous = if hint.is_none() {
-            self.tracked_objects().last().and_then(|object| object.upgrade())
-        } else { None };
+    fn json_field_body(&mut self, index: usize, body: &str, units: u32) -> crate::Str {
+        let previous = self.tracked_objects().last().and_then(|object| object.upgrade());
         let row = previous.as_ref().and_then(|object| object.try_borrow().ok());
-        let candidate = row.as_ref().and_then(|row| {
+        let repeated = row.as_ref().and_then(|row| {
             let Properties::Shaped { slots, .. } = &row.properties else { return None };
             let Value::String(text) = slots.get(index)? else { return None };
-            Some(text)
+            (text.byte_len() == body.len() && text.as_str() == body).then(|| text.clone())
         });
-        let value = crate::Str::json_string_with(input, pos, limit, hint.or(candidate))?;
-        if !hint.is_some_and(|old| old.as_ptr() == value.as_ptr()) {
-            self.remember_json_body(&value);
+        let value = repeated.unwrap_or_else(|| crate::Str::json_owned(body, units));
+        if (64..=1024).contains(&body.len()) && value.plain_json_body() {
+            self.json_body = Some(value.clone());
         }
-        Some(value)
-    }
-
-    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
-    fn remember_json_body(&mut self, value: &crate::Str) {
-        self.json_body = ((64..=1024).contains(&value.byte_len()) && value.plain_json_body())
-            .then(|| value.clone());
+        value
     }
 
     #[inline]
@@ -5139,6 +5127,21 @@ mod tests {
         for _ in 0..2 {
             let text = registry.json_field_text(0, &unicode, &mut 0, 128).unwrap();
             assert_eq!(text.utf16_len(), 64);
+        }
+        // A shorter sibling neither uses nor discards the remembered body,
+        // which must not be the tail of a longer or shorter token.
+        let long = format!("\"{}\"", "z".repeat(80));
+        let body = registry.json_field_text(1, &long, &mut 0, 80).unwrap();
+        for sibling in ["\"\"", "\"id-12\"", "\"unit-1234\""] {
+            let text = registry.json_field_text(0, sibling, &mut 0, 80).unwrap();
+            assert_eq!(format!("\"{}\"", text.as_str()), sibling);
+            assert_eq!(registry.json_field_text(1, &long, &mut 0, 80).unwrap().as_ptr(), body.as_ptr());
+        }
+        for n in [79, 81] {
+            let near = format!("\"{}\"", "z".repeat(n));
+            let text = registry.json_field_text(1, &near, &mut 0, 100).unwrap();
+            assert_eq!(text.as_str(), "z".repeat(n));
+            assert_eq!(text.utf16_len(), n);
         }
         registry.clear();
         assert!(registry.json_body.is_none());
