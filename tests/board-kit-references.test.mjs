@@ -163,8 +163,15 @@ test('a session fills suite and control columns from its own references', t => {
 	assert.deepEqual(report.references.ids, ['async-c', 'async-cpp-int', 'async-cpp-double', 'dispatch-c', 'dispatch-cpp-int', 'dispatch-cpp-double']);
 	for (const column of ['c', 'cppInt', 'cppDouble'])
 		assert.deepEqual(report.suites[0].cases['async-first-us'].floors[column], { control: 20, candidate: 10 });
+	assert.deepEqual({ ...report.workloads }, { timers: { applicationBytes: { control: 1000, candidate: 900 },
+		missedRefills: { control: undefined, candidate: 5 } } });
+	assert.deepEqual(report.workloadMemory.timers.candidate, { samples: 2, minInternalFree: 490, minStackFree: 70,
+		minSampledPsramFree: 900, finalInternalFree: 490, minSampledLargestBlock: 290,
+		threadStacks: { 'network 0': 640, 'thread 7': 1200 } });
 	const text = renderReport(report);
 	assert.match(text, /\| dispatch \| message-dispatch-if \| 1 \| 4 \| 4 \| 4 \|/);
+	assert.match(text, /\| timers \| 1000 → 900 \| — → 5 \|/);
+	assert.match(text, /network 0 — → 640, thread 7 — → 1200/);
 	assert.throws(() => analyze(config, dir, {}), /already has its own/);
 });
 

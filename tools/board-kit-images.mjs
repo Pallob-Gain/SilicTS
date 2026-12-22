@@ -49,7 +49,7 @@ export function writeJson(file, value) {
 	writeFileSync(file, JSON.stringify(value, null, '\t') + '\n', { flag: 'wx' });
 }
 
-const sourcePattern = /^examples\/(?:benchmark\/(?:main|extended|async|numeric|async-handoff|async-controls|async-calls|async-native|vary|strings|dispatch|json-rows|records|typed-memory|json-stringify|ownership|ng3-internal|ng3-psram|ng4-soak)|(?:widgets|display|smart-hub|timers)\/main)\.ts$/;
+const sourcePattern = /^examples\/(?:benchmark\/(?:main|extended|async|numeric|async-handoff|async-controls|async-calls|async-native|vary|strings|dispatch|json-rows|records|typed-memory|json-stringify|ownership|ng3-internal|ng3-psram|ng4-soak)\.ts|(?:widgets|display|smart-hub|timers|buffer)\/main\.ts|music\/silent\.tsx)$/;
 export function validateSource(source, reference) {
 	if (reference !== undefined) {
 		const { name, variant } = parseReferenceId(reference);
@@ -60,6 +60,7 @@ export function validateSource(source, reference) {
 }
 
 export const ownershipSource = 'examples/benchmark/ownership.ts';
+export const silentMusicSource = 'examples/music/silent.tsx';
 
 function ownershipImage(spec) {
 	const trial = spec.name === 'control-only-ownership';
@@ -112,7 +113,7 @@ async function referenceRecord(folder, spec) {
 	requireKit(flash.some(s => s.offset === 0x10000 && s.hash === binary) && manifest.sha256['firmware.bin'] === binary,
 		'Reference application changed after the build');
 	return { version: 1, spec, binary, firmware: sha256(json), sources: manifest.sources, flash,
-		cacheKiB: manifest.buildOptions.performance.instructionCacheKiB, trial: null };
+		cacheKiB: manifest.buildOptions.performance.instructionCacheKiB, trial: null, applicationBytes: manifest.applicationBytes };
 }
 
 export async function imageRecord(folder, spec) {
@@ -133,13 +134,15 @@ export async function imageRecord(folder, spec) {
 	requireKit(flash.some(s => s.offset === 0x10000 && s.hash === sha256(binary)), 'Application segment differs from firmware.bin');
 	return { version: 1, spec, package: map.packageSha256, binary: sha256(binary), firmware: sha256(json),
 		sourceMap: sha256(sourceMap), flash, cacheKiB: firmware.buildOptions.performance.instructionCacheKiB,
-		trial: firmware.asyncHotPathTrial ?? null,
+		trial: firmware.asyncHotPathTrial ?? null, applicationBytes: binary.length, audio: firmware.features?.audio === true,
 		...(ownershipImage(spec) ? { ownershipAudit: firmware.ownershipAudit } : {}) };
 }
 
 export async function checkImage(folder, spec) {
 	const record = readJson(existing(folder, 'image.json'));
 	const measured = await imageRecord(folder, spec);
+	// Images frozen before these fields were recorded remain valid.
+	for (const field of ['applicationBytes', 'audio']) if (record[field] === undefined) delete measured[field];
 	requireKit(JSON.stringify(record) === JSON.stringify(measured), 'Board image or build configuration changed after verification');
 	return measured;
 }
@@ -207,6 +210,7 @@ export async function buildImage(parent, spec) {
 	if (spec.profile) flags.push('--profile');
 	const build = ['tools/silicts.mjs', 'build', spec.source, '--target', spec.target, '-o', pkg];
 	if (spec.external) build.push('--assets', 'external');
+	if (spec.source === silentMusicSource) build.push('--public-dir', 'examples/music/public');
 	const node = (args, firmware = false) => runTool(process.execPath, args, {
 		cwd, stdio: 'inherit', env: imageEnvironment(spec, firmware),
 	});

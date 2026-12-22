@@ -14,7 +14,7 @@ import { analyzeReference, parseReferenceId, referenceFloors, referenceJobs } fr
 import { accountingJobs, analyzeCounts } from './board-kit-counts.mjs';
 import { analyzeNg3, ng3Jobs } from './board-kit-ng3.mjs';
 import { analyzeNg4, ng4Job } from './board-kit-ng4.mjs';
-import { analyzeProfile, diagnosticJob, workloadMemory } from './board-kit-profile.mjs';
+import { analyzeProfile, diagnosticJob, missedRefills, workloadMemory } from './board-kit-profile.mjs';
 import { uploadFirmware } from './upload-firmware.mjs';
 import { withHostLock } from './host-lock.mjs';
 import { decodeOutput } from './protocol.mjs';
@@ -66,7 +66,7 @@ export function plan(config) {
 	const workloads = (config.workloads ?? []).map(spec => {
 		const { name, source, durationSec, profileIntervalMs } = spec;
 		requireKit(Number.isSafeInteger(durationSec) && durationSec > 0 && durationSec <= 1800 &&
-			/^examples\/(timers|widgets|smart-hub)\/main\.ts$/.test(source), 'Invalid workload');
+			/^examples\/(?:(?:timers|widgets|smart-hub|buffer)\/main\.ts|music\/silent\.tsx)$/.test(source), 'Invalid workload');
 		if (spec.tabs) requireKit(source === 'examples/widgets/main.ts' && profileIntervalMs > 0 &&
 			!spec.script?.length, 'Tab verification needs a profiled Widgets workload');
 		if (spec.pages) requireKit(source === 'examples/smart-hub/main.ts' && profileIntervalMs > 0 &&
@@ -225,15 +225,20 @@ export function analyze(config, dir, separate) {
 	report.drift = seal.drift;
 	report.diagnostics = {};
 	report.workloadMemory = Object.create(null);
+	report.workloads = Object.create(null);
 	for (const work of workloads) {
 		const pair = selectedImages(work, work.capture).map(({ name, id }) => {
 			const { bytes, record } = verifiedRun(dir, id, images.get(name));
 			requireKit(seal.images[name].binary === record.binary, 'Workload capture belongs to another image');
 			checkNavigation(bytes, work.capture);
-			return work.capture.profileIntervalMs ? workloadMemory(bytes) : undefined;
+			return { memory: work.capture.profileIntervalMs ? workloadMemory(bytes) : undefined,
+				applicationBytes: seal.images[name].applicationBytes, missedRefills: seal.images[name].audio ? missedRefills(bytes) : undefined };
 		});
+		const [control, candidate] = pair;
 		if (work.capture.profileIntervalMs)
-			report.workloadMemory[work.name] = { control: pair[0], candidate: pair[1] };
+			report.workloadMemory[work.name] = { control: control.memory, candidate: candidate.memory };
+		report.workloads[work.name] = Object.fromEntries(['applicationBytes', 'missedRefills']
+			.map(key => [key, { control: control[key], candidate: candidate[key] }]));
 	}
 	report.controls = {};
 	for (const { name, id, entry, standalone, ng3, ng4, accounting, reference } of probes) {

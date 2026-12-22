@@ -350,13 +350,22 @@ export function renderReport(report) {
 	}
 	if (Object.keys(report.workloadMemory ?? {}).length) {
 		lines.push('', '## Workload memory', '', 'Free bytes, control → candidate. PSRAM minima use periodic samples. These profiles do not measure touch latency.',
-			'', '| Workload | Internal minimum | Main stack minimum | Sampled PSRAM minimum | Final internal |',
-			'|---|---:|---:|---:|---:|');
+			'', '| Workload | Internal minimum | Main stack minimum | Sampled PSRAM minimum | Final internal | Sampled largest block | Other task stacks |',
+			'|---|---:|---:|---:|---:|---:|---|');
 		for (const [name, { control, candidate }] of Object.entries(report.workloadMemory)) {
-			const cells = ['minInternalFree', 'minStackFree', 'minSampledPsramFree', 'finalInternalFree']
+			const cells = ['minInternalFree', 'minStackFree', 'minSampledPsramFree', 'finalInternalFree', 'minSampledLargestBlock']
 				.map(key => pair(control[key], candidate[key]));
-			lines.push('| ' + name + ' | ' + cells.join(' | ') + ' |');
+			const tasks = [...new Set([...Object.keys(control.threadStacks), ...Object.keys(candidate.threadStacks)])].sort();
+			lines.push('| ' + [name, ...cells, tasks.map(task => task + ' ' +
+				pair(control.threadStacks[task], candidate.threadStacks[task])).join(', ') || '—'].join(' | ') + ' |');
 		}
+	}
+	if (Object.keys(report.workloads ?? {}).length) {
+		lines.push('', '## Workload images', '', 'Control → candidate. The codec driver counts late descriptor refills and reports them at each drain. A dash means no codec is linked.',
+			'', '| Workload | Application bytes | Missed PCM refills |', '|---|---:|---:|');
+		for (const [name, { applicationBytes, missedRefills }] of Object.entries(report.workloads))
+			lines.push('| ' + [name, pair(applicationBytes.control, applicationBytes.candidate),
+				pair(missedRefills.control, missedRefills.candidate)].join(' | ') + ' |');
 	}
 	if (Object.keys(report.diagnostics ?? {}).length) {
 		lines.push('', '## Diagnostic builds', '', 'These captures are excluded from the speed comparisons.');

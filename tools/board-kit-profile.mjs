@@ -103,6 +103,17 @@ function physicalMemory(line) {
 	return { free, largest, minimum, psramFree, stackFree };
 }
 
+// Each task prints its own lowest free stack. A task without a line in this
+// output, such as a driver task, stays unmeasured.
+const stackLines = [[/\bNetwork worker (\d+) minimum free stack=(\d+) bytes/, 'network '],
+	[/\bFinished fn=(\d+) stack=\d+ minimum free=(\d+)/, 'thread '], [/\b(Touch) worker minimum_free_stack_bytes=(\d+)/, '']];
+
+/** Codec descriptors that ran dry. The driver reports them when playback drains. */
+export function missedRefills(bytes) {
+	const rows = [...Buffer.from(bytes).toString('utf8').matchAll(/\bPCM TX missed (\d+) descriptor refills/g)];
+	return rows.reduce((sum, row) => sum + counter(row[1]), 0);
+}
+
 // Heap minimum and stack watermark are measured by the device. PSRAM
 // has no watermark in this protocol, so report only observed samples.
 export function workloadMemory(bytes) {
@@ -112,8 +123,16 @@ export function workloadMemory(bytes) {
 		.map(line => physicalMemory(line.slice(line.indexOf('Physical memory bytes:'))));
 	check(rows.length >= 2);
 	const min = key => rows.reduce((n, row) => Math.min(n, row[key]), Infinity);
+	const threadStacks = {};
+	for (const line of text.split(/\r?\n/)) for (const [pattern, prefix] of stackLines) {
+		const match = pattern.exec(line);
+		if (!match) continue;
+		const name = prefix + match[1].toLowerCase();
+		threadStacks[name] = Math.min(threadStacks[name] ?? Infinity, counter(match[2]));
+	}
 	return { samples: rows.length, minInternalFree: min('minimum'), minStackFree: min('stackFree'),
-		minSampledPsramFree: min('psramFree'), finalInternalFree: rows.at(-1).free };
+		minSampledPsramFree: min('psramFree'), finalInternalFree: rows.at(-1).free,
+		minSampledLargestBlock: min('largest'), threadStacks };
 }
 
 export function analyzeProfile(bytes, entry) {
