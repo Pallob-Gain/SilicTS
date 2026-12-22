@@ -42,8 +42,8 @@ function keyOf(node) {
 }
 const validKey = key => key && key !== '__proto__' && key.isWellFormed() && Buffer.byteLength(key, 'utf8') <= 4096;
 
-// LibraryLanguage.chain reads the entire unparenthesized receiver path using
-// the property table. In p.x?.toString() only the outer step has a ?. token.
+// Keep the entire unparenthesized receiver path of a chain on the property
+// table. In p.x?.slice(1) only the outer step has a ?. token.
 function chainRead(node) {
 	for (;;) {
 		if (ts.isOptionalChain(node)) return true;

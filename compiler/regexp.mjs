@@ -267,7 +267,6 @@ export class RegExpLanguage {
 		const name = expression.name.text, args = [...node.arguments];
 		if (!['test', 'exec'].includes(name)) fn.fail(node, `RegExp.${name} is not implemented; use test or exec`);
 		if (args.length !== 1 || args.some(ts.isSpreadElement)) fn.fail(node, `RegExp.${name} expects one text argument`);
-		if (node.questionDotToken || expression.questionDotToken) fn.fail(node, 'Optional RegExp calls must use the supported optional-chain lowering');
 		return this.op(fn, name === 'test' ? REGEXP.TEST : REGEXP.EXEC, [fn.expression(expression.expression), fn.expression(args[0])], node);
 	}
 	stringCall(fn, node) {
@@ -279,7 +278,6 @@ export class RegExpLanguage {
 		if (!regex && (name === 'replace' || name === 'split')) return;
 		if (args.some(ts.isSpreadElement) || args.length > (name === 'replace' || name === 'split' ? 2 : 1) || (name === 'replace' && args.length !== 2))
 			fn.fail(node, `String.${name} has unsupported arguments`);
-		if (node.questionDotToken || expression.questionDotToken) fn.fail(node, 'Optional RegExp string calls require optional-chain lowering');
 		const input = fn.expression(expression.expression);
 		let pattern;
 		if (regex) pattern = fn.expression(args[0]);

@@ -23,6 +23,9 @@ import { SourceGraph, canonicalSdkModule } from './modules.mjs';
 import { AsyncLanguage } from './async.mjs';
 import { BufferLanguage } from './buffers.mjs';
 import { LibraryLanguage, VALUE, unwrapValue } from './library.mjs';
+import { lowerChain, optionalIndex, PresentSteps } from './optional-chains.mjs';
+import { optionalRead } from './optional-types.mjs';
+import { findMissingReads } from './missing-reads.mjs';
 import { ClassLanguage } from './classes.mjs';
 import { CollectionLanguage } from './collections.mjs';
 import { ControlFlowLanguage } from './control-flow.mjs';
@@ -228,8 +231,9 @@ class Compiler {
 	nativeImports = [];
 	hardwareRequirements = new Set();
 	apiSymbols = new Map();
+	presentSteps = new PresentSteps();
 	constructor(sourceFile, checker, program, { root: sdkDirectory, numerics }) {
-		this.sourceFile = sourceFile; this.checker = checker; this.program = program;
+		this.sourceFile = sourceFile; this.checker = this.presentSteps.overlay(checker); this.program = program;
 		this.numerics = numerics;
 		this.builtins = createBuiltinRegistry(program, { sdk: sdkDirectory, numerics });
 		this.primitiveLanguage = new PrimitiveLanguage(this);
@@ -736,6 +740,7 @@ class BootstrapCompiler extends Compiler {
 		this.callbackContracts = new CallbackContracts(this, catalog.contracts);
 	}
 	compile() {
+		this.presentSteps.missing = findMissingReads(this.program, this.program.getTypeChecker(), call => !!this.consoleKind(call));
 		this.graph = new SourceGraph(this.checker, (node, message) => this.fail(node, message), {
 			sourceModules: new Set(Object.keys(this.sourceModules)),
 			nativeSources: this.sdk.nativeSources,
@@ -1576,7 +1581,7 @@ class BootstrapCompiler extends Compiler {
         const projected = ts.isPropertyAccessExpression(expression) && this.sdk.nativeMethods.get(this.checker.getSymbolAtLocation(expression.name));
         if (projected?.receiverProperty) {
             if (fn.pure) this.fail(node, 'Reactive bindings cannot call effectful native methods');
-            if (node.questionDotToken || expression.questionDotToken || node.arguments.some(ts.isSpreadElement)) this.fail(node, 'Projected native methods require direct calls');
+            if (node.arguments.some(ts.isSpreadElement)) this.fail(node, 'Projected native methods require direct calls');
             this.libraryLanguage.checkArguments(node);
             if (node.arguments.length !== projected.argumentCount) this.fail(node, 'Native method argument count does not match its binding');
             const receiver = fn.expression(expression.expression);
@@ -1593,8 +1598,6 @@ class BootstrapCompiler extends Compiler {
 		if (collectionCall !== undefined) return collectionCall;
 		const libraryCall = this.libraryLanguage?.call(fn,node);
 		if (libraryCall !== undefined) return libraryCall;
-		if (node.questionDotToken || expression.questionDotToken)
-			this.fail(node, 'Optional or generic native calls are unsupported');
 		const binaryMemory = this.bufferLanguage.call(fn, node);
 		if (binaryMemory !== undefined) return binaryMemory;
 		const asynchronous = this.asyncLanguage.call(fn, node);
@@ -1687,7 +1690,7 @@ class FunctionCompiler {
 		(this.scalarReads ??= []).push({ pc: this.instructions.length - 1, op: this.instructions.at(-1), value, rep });
 	}
 	checkScalarRead(node, value, owner, indexed = false) {
-		if (!this.compiler.machine || node.questionDotToken || owner.isUnion()) return;
+		if (!this.compiler.machine || owner.isUnion()) return;
 		const { checker } = this.compiler;
 		let declared;
 		if (indexed) {
@@ -1732,6 +1735,11 @@ class FunctionCompiler {
 	checkPresent(input, value) {
 		const node = unwrapValue(input, true);
 		if (ts.isNonNullExpression(node)) this.emit(OP.UNWRAP, value, 0, 0, node);
+		return value;
+	}
+	// TypeScript narrowed this variable by a read that can miss.
+	checkMissing(node, value) {
+		if (this.compiler.presentSteps.missing.checked.has(node)) this.emit(OP.UNWRAP, value, 0, 0, node);
 		return value;
 	}
 	call(opcode, target, arguments_, node) {
@@ -2021,13 +2029,13 @@ class FunctionCompiler {
 		if(libraryValue!==undefined) return libraryValue;
 		if (ts.isIdentifier(node)) { const local = this.local(node); if (local) { const result = this.register(node); this.emit(local.cell ? OP.CELL_GET : OP.MOVE, result, local.register); return result; } }
 		if (ts.isPropertyAccessExpression(node) && this.compiler.isSerialBufferType(this.compiler.checker.getTypeAtLocation(node.expression))) {
-			if (node.questionDotToken || !['length', 'byteLength'].includes(node.name.text))
+			if (!['length', 'byteLength'].includes(node.name.text))
 				this.fail(node, 'SerialBuffer supports only read-only length and byteLength properties, numeric indexing, and toString calls');
 			const buffer = this.expression(node.expression), result = this.register(node);
 			this.emit(OP.BUFFER_LENGTH, result, buffer); return result;
 		}
 		if (ts.isPropertyAccessExpression(node) && this.compiler.isErrorType(this.compiler.checker.getTypeAtLocation(node.expression))) {
-			if (node.questionDotToken || !['message', 'name'].includes(node.name.text)) this.fail(node, 'Error values support only read-only message and name properties');
+			if (!['message', 'name'].includes(node.name.text)) this.fail(node, 'Error values support only read-only message and name properties');
 			const error = this.expression(node.expression);
 			if (!this.compiler.isNativeErrorExpression(node.expression))
 				return this.compiler.libraryLanguage.get(this, error, this.loadConstant(node.name.text, node), node);
@@ -2103,7 +2111,7 @@ class FunctionCompiler {
 		const enumValue=this.compiler.enumLanguage?.read(this,node);if(enumValue!==undefined)return enumValue;
 		const cached=this.expressionValues?.get(node);if(cached!==undefined)return cached;
 		if (this.compiler.modulePropertyReads?.has(node)) return this.compiler.runtimeRead(this, node);
-		if(ts.isOptionalChain(node)&&this.compiler.libraryLanguage)return this.compiler.libraryLanguage.chain(this,node);
+		if (ts.isOptionalChain(node) && !this.compiler.presentSteps.has(node)) return lowerChain(this.compiler.libraryLanguage, this, node);
 		const collectionValue=this.compiler.collectionLanguage?.construct(this,node);
 		if(collectionValue!==undefined)return collectionValue;
 		const classValue=this.compiler.classes?.expression(this,node);
@@ -2115,7 +2123,7 @@ class FunctionCompiler {
 		if (ts.isNumericLiteral(node) || ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node) ||
 			[ts.SyntaxKind.TrueKeyword, ts.SyntaxKind.FalseKeyword, ts.SyntaxKind.NullKeyword].includes(node.kind))
 			return this.loadConstant(this.compiler.literal(node), node);
-		if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) return this.readTarget(node);
+		if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) return this.checkMissing(node, this.readTarget(node));
 		if (ts.isElementAccessExpression(node)) {
 			const binaryMemory = this.compiler.bufferLanguage?.index(this, node);
 			if (binaryMemory !== undefined) return binaryMemory;
@@ -2125,11 +2133,15 @@ class FunctionCompiler {
 			if(property!==undefined) return property;
 			if(this.compiler.isNativeHandleType?.(this.compiler.checker.getTypeAtLocation(node.expression)))this.fail(node,'Computed calls or property access on SDK hardware handles are unsupported');
 			if(ts.isIdentifier(node.expression)&&this.compiler.graph?.namespaces.has(this.compiler.resolveSymbol(node.expression)?.valueDeclaration))this.fail(node,'Computed access on a static SDK namespace is unsupported');
-			if (node.questionDotToken || !this.compiler.isSerialBufferType(this.compiler.checker.getTypeAtLocation(node.expression)) || !node.argumentExpression)
+			if (!this.compiler.isSerialBufferType(this.compiler.checker.getTypeAtLocation(node.expression)) || !node.argumentExpression)
 				this.fail(node, 'Indexed reads require a SerialBuffer and a numeric index');
 			this.assertType(node.argumentExpression, 'number');
-			const buffer = this.expression(node.expression), index = this.expression(node.argumentExpression), result = this.register(node);
-			this.emit(OP.BUFFER_GET, result, buffer, index); return result;
+			const buffer = this.expression(node.expression), index = this.expression(node.argumentExpression);
+			const read = () => { const result = this.register(node); this.emit(OP.BUFFER_GET, result, buffer, index); return result; };
+			if (!optionalRead(node)) return read();
+			const length = this.register(node);
+			this.emit(OP.BUFFER_LENGTH, length, buffer);
+			return optionalIndex(this, node, index, length, read);
 		}
 		if (ts.isNewExpression(node)) {
 			const binaryMemory = this.compiler.bufferLanguage?.construct(this, node);

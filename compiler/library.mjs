@@ -20,9 +20,11 @@ const typeMasks = new Map([
 import { EqualityLanguage } from './equality.mjs';
 import { BigIntLanguage } from './bigint.mjs';
 import { RegExpLanguage } from './regexp.mjs';
-import { sequenceAt, sequenceReference } from './sequence-at.mjs';
+import { patternMember, sequenceAt, sequenceReference } from './sequence-at.mjs';
 import { machineListSites } from './typed-heap.mjs';
 import { emitNumberCallback, listCounter } from './number-map.mjs';
+import { lowerChain } from './optional-chains.mjs';
+import { optionalRead } from './optional-types.mjs';
 
 export const VALUE = Object.freeze({ OBJECT: 0, GET: 1, SET: 2, HAS: 3, KEYS: 4,
 	ARRAY: 5, PUSH: 6, POP: 7, SHIFT: 8, UNSHIFT: 9, SLICE: 10, SPLICE: 11,
@@ -154,7 +156,7 @@ export class LibraryLanguage {
 	// Keep optional properties, known fields, and index signatures permitting
 	// undefined on their usual path. Use the declaration, not a flow narrowing.
 	requiredIndex(node, type) {
-		if (node.questionDotToken) return false;
+		if (optionalRead(node)) return false;
 		const checker = this.compiler.checker;
 		const arg = ts.isElementAccessExpression(node) ? node.argumentExpression : undefined;
 		const name = arg ? (ts.isStringLiteralLike(arg) || ts.isNumericLiteral(arg) ? arg.text : undefined) : node.name.text;
@@ -391,49 +393,6 @@ export class LibraryLanguage {
 		const object = fn.expression(node.expression), key = ts.isPropertyAccessExpression(node) ? this.key(fn, node.name) : fn.expression(node.argumentExpression);
 		return { get: () => this.readMember(fn, node, this.compiler.checker.getTypeAtLocation(node.expression), object, key), set: value => this.set(fn, object, key, value, node), object, key };
 	}
-	optional(fn, value, node, evaluate) {
-		const result = this.undefined(fn, node), missing = this.op(fn, VALUE.NULLISH, [value], node, false);
-		const present = fn.emit(OP.JUMP_FALSE, missing), end = fn.emit(OP.JUMP); fn.patch(present);
-		fn.emit(OP.MOVE, result, evaluate()); fn.patch(end); return result;
-	}
-	chain(fn, node) {
-		this.use(fn,node);
-		const steps=[];let base=node;
-		while(ts.isPropertyAccessExpression(base)||ts.isElementAccessExpression(base)||ts.isCallExpression(base)||
-			(ts.isNonNullExpression(base) &&
-				(ts.isOptionalChain(base) || (steps.length && ts.isCallExpression(steps[0]))))){
-			if((ts.isPropertyAccessExpression(base)||ts.isElementAccessExpression(base))&&this.compiler.isNativeHandleType(this.compiler.checker.getNonNullableType(this.compiler.checker.getTypeAtLocation(base.expression))))fn.fail(base,'Optional calls on opaque SDK hardware handles are unsupported');
-			steps.unshift(base);base=base.expression;
-		}
-		let value=fn.expression(base),receiver,pending;
-		const result=this.undefined(fn,node),exits=[];
-		for(let index=0;index<steps.length;index++) {
-			const step=steps[index];
-			// In obj?.member!.next the assertion runs only on the present path.
-			// A trailing (obj?.member)! instead checks the result after the join.
-			if (ts.isNonNullExpression(step)) { fn.checkPresent(step, value); continue; }
-			if(step.questionDotToken&&!pending){const absent=this.op(fn,VALUE.NULLISH,[value],step,false);const present=fn.emit(OP.JUMP_FALSE,absent);exits.push(fn.emit(OP.JUMP));fn.patch(present);}
-			if(ts.isPropertyAccessExpression(step)||ts.isElementAccessExpression(step)) {
-				receiver=value;
-				const type=this.compiler.checker.getTypeAtLocation(step.expression),next=steps[index+1];
-				if(ts.isPropertyAccessExpression(step)&&next&&ts.isCallExpression(next)&&(this.string(type)||this.array(type)||this.compiler.collectionLanguage?.kind(type))) {pending={node:step,receiver};continue;}
-				if(this.compiler.collectionLanguage?.kind(type)){
-					const saved=fn.expressionValues;fn.expressionValues=new Map(saved??[]);fn.expressionValues.set(unwrapValue(step.expression),receiver);
-					try{value=this.compiler.collectionLanguage.property(fn,step);if(value===undefined)fn.fail(step,'Unsupported optional collection property');}finally{fn.expressionValues=saved;}
-					continue;
-				}
-				value=this.get(fn,receiver,ts.isPropertyAccessExpression(step)?this.key(fn,step.name):fn.expression(step.argumentExpression),step);
-			} else {
-				if(pending){
-					const saved=fn.expressionValues;fn.expressionValues=new Map(saved??[]);fn.expressionValues.set(unwrapValue(pending.node.expression),pending.receiver);
-					try{value=this.compiler.collectionLanguage?.call(fn,step)??this.call(fn,step);if(value===undefined)fn.fail(step,'Unsupported optional built-in method');}finally{fn.expressionValues=saved;}
-					pending=undefined;
-				}else value=this.invoke(fn,value,step.arguments,step,receiver);
-				receiver=undefined;
-			}
-		}
-		fn.emit(OP.MOVE,result,value);for(const exit of exits)fn.patch(exit);return result;
-	}
 	property(fn, node) {
 		const regexp = this.regexp.property(fn, node); if (regexp !== undefined) return regexp;
 		if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return;
@@ -458,7 +417,7 @@ export class LibraryLanguage {
 		if (this.string(type)) {
 			const value = fn.expression(node.expression);
 			if (ts.isPropertyAccessExpression(node) && node.name.text === 'length') return this.op(fn, 64, [value], node, false);
-			if (ts.isElementAccessExpression(node)) return this.op(fn, VALUE.GET, [value, fn.expression(node.argumentExpression)], node, false);
+			if (ts.isElementAccessExpression(node)) return this.op(fn, VALUE.GET, [value, fn.expression(node.argumentExpression)], node);
 			return;
 		}
 		if (!this.object(type)) return;
@@ -491,8 +450,7 @@ export class LibraryLanguage {
 		// An immediate parse registers its member while evaluating the base.
 		// Named const aliases carry the very same scalar in their local slot.
 		if (fn.jsonScalarSites?.has(node)) return object;
-		const read = () => this.readMember(fn, node, type, object, ts.isPropertyAccessExpression(node) ? this.key(fn, node.name) : fn.expression(node.argumentExpression));
-		return node.questionDotToken ? this.optional(fn, object, node, read) : read();
+		return this.readMember(fn, node, type, object, ts.isPropertyAccessExpression(node) ? this.key(fn, node.name) : fn.expression(node.argumentExpression));
 	}
 	expression(fn, node) {
 		const bigint = this.bigint.expression(fn, node); if (bigint !== undefined) return bigint;
@@ -571,9 +529,9 @@ export class LibraryLanguage {
 		if (this.compiler.machine?.report.kinds.has(field.name)) return fn.expression(field.name);
 		const functionValue=this.compiler.asyncLanguage?.readNamedValue(fn,field.name);if(functionValue!==undefined)return functionValue;
 		const symbol = this.compiler.checker.getShorthandAssignmentValueSymbol(field), local = fn.localSymbol(symbol);
-		if (local) { const result = fn.register(field); fn.emit(local.cell ? OP.CELL_GET : OP.MOVE, result, local.register); return result; }
+		if (local) { const result = fn.register(field); fn.emit(local.cell ? OP.CELL_GET : OP.MOVE, result, local.register); return fn.checkMissing(field.name, result); }
 		const target = this.compiler.graph.resolve(symbol)?.valueDeclaration;
-		if (target?.name) return fn.expression(target.name);
+		if (target?.name) return fn.checkMissing(field.name, fn.expression(target.name));
 		fn.fail(field, 'Cannot resolve shorthand property');
 	}
 	copyArray(fn, destination, node) {
@@ -929,7 +887,8 @@ export class LibraryLanguage {
 			} else {
 				const key=object?this.key(fn,item.propertyName??item.name,item):fn.loadConstant(index,item);
 				if(excluded!==undefined)this.op(fn,VALUE.PUSH,[excluded,this.op(fn,this.compiler.collectionLanguage.protocol.protocols?224:VALUE.STRING,[key],item,false)],item);
-				member = projected ? this.op(fn, VALUE.GET, [value, key], item) : this.get(fn, value, key, item);
+				member = projected ? this.op(fn, VALUE.GET, [value, key], item)
+					: object ? patternMember(this, fn, name, item.propertyName ?? item.name, value, key, item) : this.get(fn, value, key, item);
 			}
 			if(item.initializer) member=this.defaultValue(fn,member,item.initializer,item,this.compiler.primitiveLanguage.kind(item.name));
 			this.bindPattern(fn,item.name,member,constant,item);
@@ -1181,14 +1140,12 @@ export class LibraryLanguage {
 			// the original receiver for a method call, including computed keys.
 			const ref = this.reference(fn, expression);
 			if (ref) return this.invoke(fn, fn.checkPresent(node.expression, ref.get()), args, node, ref.object);
+			if (ts.isOptionalChain(expression)) return lowerChain(this, fn, node);
 			if ((ts.isIdentifier(expression) && fn.local(expression)) ||
 				(!ts.isIdentifier(expression) && !ts.isPropertyAccessExpression(expression))) {
 				this.use(fn, node);
 				return this.invoke(fn, fn.expression(node.expression), args, node);
 			}
-		}
-		if(node.questionDotToken&&!ts.isPropertyAccessExpression(expression)) {
-			const callback=fn.expression(expression);return this.optional(fn,callback,node,()=>this.invoke(fn,callback,args,node));
 		}
 		const values=(min,max,defaults=[])=>{
 			if(args.length<min||args.length>max||args.some(ts.isSpreadElement)) fn.fail(node,`Operation expects ${min}..${max} non-spread arguments`);
@@ -1264,12 +1221,18 @@ export class LibraryLanguage {
 			fn.fail(node,`Array.${name} is not implemented`);
 		}
 		if(this.object(type)&&this.compiler.asyncLanguage.isCallable(this.compiler.checker.getTypeAtLocation(expression))) {
-			const object=fn.expression(receiver), run=()=>{
-				const callback=this.get(fn,object,this.key(fn,expression.name),node);
-				const invoke=()=>this.invoke(fn,callback,args,node,object);
-				return node.questionDotToken?this.optional(fn,callback,node,invoke):invoke();
-			};
-			return expression.questionDotToken?this.optional(fn,object,node,run):run();
+			this.checkMethodOwner(fn, expression);
+			const object=fn.expression(receiver);
+			return this.invoke(fn,this.get(fn,object,this.key(fn,expression.name),node),args,node,object);
 		}
+	}
+	// Built-in methods are operations, not properties. A call that reads its
+	// method from the value needs an ordinary object in every case.
+	checkMethodOwner(fn, access) {
+		const checker = this.compiler.checker;
+		let type = checker.getNonNullableType(checker.getTypeAtLocation(access.expression));
+		type = checker.getNonNullableType(checker.getBaseConstraintOfType(type) ?? type);
+		if ((type.isUnion() ? type.types : [type]).some(item => !this.object(item) || this.array(item)))
+			fn.fail(access, `${access.name.text} is a built-in operation for some types of this value. Narrow the value before the call, for example with typeof or Array.isArray`);
 	}
 }

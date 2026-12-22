@@ -328,13 +328,12 @@ test('optional chains consume every receiver step but leave independent argument
 		const left={x:1}, right={y:2}, arg={n:3}, folded={n:4};
 		const alias=arg;
 		const read=(value:f64) => value;
-		console.log(left.x?.toString(), right['y'].toString?.(), read?.(alias.n), read?.(folded.n), alias===arg);
+		console.log(left?.x, right?.['y'], read?.(alias.n), read?.(folded.n), alias===arg);
 	`);
 	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === 208).length, 0);
 	assert.deepEqual(prototypes(result), [REP.NULL, REP.NULL, REP.UNDEFINED]);
 	assert.deepEqual(fields(result.all).map(i => i.op), [OP.FIELD_GET]);
-	// Numeric instance methods are a lowering-only probe. Exercise the two
-	// receiver forms at runtime with supported string methods as well.
+	await checkOutput(t, result.binary, ['1 2 3 4 true']);
 	const text = compile(`
 		const left={x:'abc'}, right={y:'XYZ'}, folded={n:4};
 		const read=(value:f64) => value;
@@ -1236,16 +1235,15 @@ test('closed interface readers use scalar slots or proved fields instead of call
 	await checkOutput(t, result.binary, ['40 50']);
 });
 
-test('read projections leave record arguments available to an enclosing optional chain', () => {
+test('read projections leave record arguments available to an enclosing optional chain', async t => {
 	const result = compile(`
-		function xOf(p:{x:f64}) { return p.x; }
-		function read() { const p:{x:f64}={x:1}; return xOf(p)?.toString(); }
-		function invoke() { const p:{x:f64}={x:2}; return xOf(p).toString?.(); }
+		function xOf(p:{x:string}) { return p.x; }
+		function read() { const p:{x:string}={x:'ab'}; return xOf(p)?.toUpperCase(); }
+		function invoke() { const p:{x:string}={x:'CD'}; return xOf(p).toLowerCase?.(); }
 		console.log(read(), invoke());
 	`);
 	assert.ok(result.names.includes('xOf'));
-	for (const name of ['read', 'invoke'])
-		assert.ok(result.body(name).some(i => i.op === OP.INVOKE), name);
+	await checkOutput(t, result.binary, ['AB cd']);
 });
 
 test('read projections keep observable getters, opaque arguments and the per-function code-size cap', async t => {

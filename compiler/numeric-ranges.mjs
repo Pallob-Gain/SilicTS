@@ -6,6 +6,7 @@ import { constantType, convertConstant, defaultType, extremumFact, isFloat, nume
 import { cast, comparison, contains, equal, hull, join, layout, min, max,
 	refine, singleton, thresholds, widen, width } from './numeric-facts.mjs';
 import { numericDiagnostics } from './numeric-warnings.mjs';
+import { presentType } from './optional-types.mjs';
 
 const arithmetic = new Set(['+', '-', '*', '/', '%', '<<', '>>', '>>>', '|', '&', '^', '**']);
 const comparisons = { '<': '>', '<=': '>=', '>': '<', '>=': '<=', '==': '==', '===': '===', '!=': '!=', '!==': '!==' };
@@ -186,7 +187,7 @@ export function analyzeNumericRanges(sourceFile, options) {
 		if (!isFloat(k) && builtins && ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
 			const method = node.expression;
 			const range = calendar.get(method.name.text);
-			if (range && builtins.isType(checker.getTypeAtLocation(method.expression), 'Date') &&
+			if (range && builtins.isType(presentType(checker, method.expression), 'Date') &&
 				range[0] >= base.lo && range[1] <= base.hi) return { ...base, lo: range[0], hi: range[1] };
 		}
 		return base;
