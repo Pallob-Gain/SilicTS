@@ -279,6 +279,24 @@ and, when the verified package selects them, `ownerJobs`, `ioSelection`, `networ
 instead of skipping the link proof it carries; rebuild such firmware. The uploader
 runs the same artifact verification before flashing.
 
+## Conditions of omitted code
+
+Only the chip build leaves runtime code out, so a host build never shows an
+item that is missing for some feature list. The condition of an item must hold
+wherever one of its uses remains.
+
+- `tests/runtime-conditions.test.mjs` compares the condition of each definition
+  in the runtime, the renderer and the platform crate with the conditions of its
+  uses. It covers every combination of features, takes about two seconds and
+  needs no Rust toolchain. It compares names, not types.
+- `tests/firmware-runtime-check.test.mjs` compiles the runtime for a few small
+  feature lists. It uses the ESP compiler, or the host compiler with the chip's
+  conditions if the ESP tools are missing. `UVM_RUNTIME_CHECK=host` selects the
+  host compiler.
+
+`firmwareCargoSelection` in `tools/firmware-features.mjs` returns the complete
+feature list of a package.
+
 ## Current granularity
 
 GUI and networking are independently optional. A display-only application does
