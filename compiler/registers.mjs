@@ -335,13 +335,17 @@ function guardedRegisters(code, registers, arity, info) {
  * Allocate one function. Returns the physical register count and the renamed
  * instructions and handler registers, or undefined to keep the virtual layout.
  */
-export function allocateFunction(fn, compiler, info = information(compiler), splitReads = true) {
+export function allocateFunction(fn, compiler, info = information(compiler), splitReads = true, tight = false) {
 	const code = fn.instructions, registers = fn.registers;
 	if (fn.fixedRegisters || registers <= 1 || !code.every(([opcode]) => KNOWN.has(opcode))) return;
 	const handlers = info.handlers.get(fn.id) ?? [];
 	const arity = info.arity.get(fn.id) ?? 0;
 	const reps = info.machineReps?.[fn.id] ?? (typedVersion(compiler.packageVersion)
 		? registerRepresentations(fn, compiler.constants, arity, handlers, undefined, undefined, compiler.packageVersion) : undefined);
+	// Registers that share a slot must also reach their type in the same proof
+	// round. Then the slot has that type in every round too, and the final
+	// verification derives exactly the signatures this function was built for.
+	const settled = info.settled?.[fn.id];
 	const handlerAt = handlerTable(handlers, code.length);
 	const { first, last } = intervals(code, registers, handlerAt);
 	const required = requiredRegisters(code, registers, info.kernel);
@@ -418,6 +422,13 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 			}
 		}
 	}
+	// The last resort before the slot limit. Scalars of one representation and
+	// proof round share slots too, also as members of an argument window. That
+	// keeps every type and only gives up facts the AOT derives per slot.
+	if (tight) for (let register = arity; register < registers; register++) {
+		const rep = reps[register];
+		if (!shared[register] && (numeric(rep) || rep === REP.BOOL)) shared[register] = 1;
+	}
 	for (const handler of handlers) shared[handler.catchRegister] = 0;
 	// Argument windows must stay contiguous: adjacent members of one window
 	// form a unit that is placed as a whole.
@@ -457,7 +468,7 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 	// Physical registers keep one class for the whole function. A shared
 	// register records when its current value ends; an own register (class 0)
 	// is never reused.
-	const busy = [], classes = [], physicalReps = [];
+	const busy = [], classes = [], physicalReps = [], physicalRounds = [];
 	for (let register = 0; register < fixed; register++) { busy.push(Infinity); classes.push(0); }
 	for (const unit of units) {
 		let base = busy.length;
@@ -466,7 +477,8 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 				let fits = true;
 				for (let i = 0; i < unit.size && candidate + i < busy.length; i++)
 					if (classes[candidate + i] !== unit.kind || !(busy[candidate + i] < unit.low) ||
-						(reps && physicalReps[candidate + i] !== reps[unit.start + i])) { fits = false; break; }
+						(reps && physicalReps[candidate + i] !== reps[unit.start + i]) ||
+						(settled && physicalRounds[candidate + i] !== settled[unit.start + i])) { fits = false; break; }
 				if (fits) { base = candidate; break; }
 			}
 		}
@@ -474,11 +486,17 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 			busy[base + i] = unit.kind ? unit.high : Infinity;
 			classes[base + i] = unit.kind;
 			if (reps) physicalReps[base + i] = reps[unit.start + i];
+			if (settled) physicalRounds[base + i] = settled[unit.start + i];
 			map[unit.start + i] = base + i;
 		}
 	}
 	const count = Math.max(1, busy.length);
-	if (grouped && count > MAX_REGISTERS) return allocateFunction(fn, compiler, info, false);
+	if (count > MAX_REGISTERS) {
+		if (grouped) return allocateFunction(fn, compiler, info, false);
+		if (info.machineReps && !tight) return allocateFunction(fn, compiler, info, false, true);
+		// A function that fits only by joining proof rounds may still verify.
+		if (settled) return allocateFunction(fn, compiler, { ...info, settled: undefined }, false, tight);
+	}
 	if (count >= registers) return;
 	return {
 		registers: count,
@@ -728,7 +746,9 @@ function splitLookupSum(fn, compiler, info, baseline, boundary) {
 		// A Dyn input can carry a runtime check. If the narrower fact would
 		// contradict that check, retain the original, already verified code.
 		try { checkMachineOperands(instructions, splitReps, fn.id); } catch { continue; }
-		const splitInfo = { ...info, machineReps: { [fn.id]: splitReps } };
+		const settled = info.settled?.[fn.id];
+		const splitInfo = { ...info, machineReps: { [fn.id]: splitReps },
+			settled: settled && { [fn.id]: [...settled, settled[dest]] } };
 		const plan = allocateFunction(split, compiler, splitInfo) ?? { ...split, handlers: [] };
 		if (plan.registers <= Math.min(MAX_REGISTERS, baseline + 8)) return plan;
 	}
@@ -901,7 +921,7 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 	// was simplified because path-local aliases may sharpen its return.
 	if (typed && !enabled) {
 		const proof = programTypes(compiler, { lowerOrdering });
-		Object.assign(info, { machineReps: proof.registers, parameters: proof.parameters, results: proof.results });
+		Object.assign(info, { machineReps: proof.registers, parameters: proof.parameters, results: proof.results, settled: proof.settled });
 	}
 	if (typed && enabled) {
 		let proof = programTypes(compiler, { lowerOrdering });
@@ -956,8 +976,8 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			if (!kept.length) current = programTypes(compiler, { lowerOrdering });
 		}
 		for (const { fn, input } of bindings) fn.scalarInputs = fn.scalarInputs.filter(other => other !== input);
-		const { registers, parameters, results } = current;
-		Object.assign(info, { machineReps: registers, parameters, results });
+		const { registers, parameters, results, settled } = current;
+		Object.assign(info, { machineReps: registers, parameters, results, settled });
 	}
 	for (const fn of compiler.functions) {
 		if (typed) {

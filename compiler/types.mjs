@@ -215,13 +215,19 @@ export function programTypes(program, { lowerOrdering } = {}) {
 	const excluded = indirectEntries(program);
 	let parameters = arity.map(n => new Uint16Array(n)), results = new Uint16Array(functions.length);
 	const analyze = (fn, id) => registerRepresentations(fn, constants, arity[id], handlers[id], parameters[id], results, packageVersion);
+	// The first round from which each register keeps its final type. Registers
+	// with different rounds must not share a slot: the merged slot could delay
+	// a result past the last round or make its proof depend on itself.
+	const settled = functions.map(fn => new Uint8Array(fn.registers)), rounds = [];
 	// A bounded proof depth keeps host verification linear even on cyclic
 	// graphs. Round N reads only round N-1. A cycle cannot prove itself.
 	for (let round = 0; round < 4; ++round) {
+		const current = [];
 		const inputs = arity.map(n => new Uint16Array(n).fill(UNSEEN));
 		const outputs = new Uint16Array(functions.length).fill(UNSEEN);
 		for (const [id, fn] of functions.entries()) {
 			const reps = analyze(fn, id);
+			current.push(reps);
 			for (const [op, a, b, c] of fn.instructions) {
 				if (op === OP.RETURN) outputs[id] = mergeRep(outputs[id], reps[a]);
 				// CLOSURE supplies the verified capture prefix. Its callers
@@ -239,8 +245,12 @@ export function programTypes(program, { lowerOrdering } = {}) {
 		}
 		parameters = inputs;
 		results = outputs;
+		rounds.push(current);
 	}
 	const registers = functions.map(analyze);
+	for (const [round, current] of rounds.entries())
+		for (const [id, reps] of current.entries())
+			for (let r = 0; r < reps.length; r++) if (reps[r] !== registers[id][r]) settled[id][r] = round + 1;
 	// Check only the final proof. Intermediate rounds start with opaque
 	// parameters and results. A source annotation is never a wire guarantee.
 	if (packageVersion === MACHINE_PACKAGE_VERSION) {
@@ -255,7 +265,7 @@ export function programTypes(program, { lowerOrdering } = {}) {
 					throw new Error('Discarded CALL needs an immediate return in function ' + id);
 		}
 	}
-	return { registers, parameters, results };
+	return { registers, parameters, results, settled };
 }
 
 export function writeRegisterTypes(writer, program) {

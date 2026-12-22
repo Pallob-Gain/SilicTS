@@ -119,6 +119,51 @@ test('allocated and virtual registers execute identically across catch, loops, a
 	assert.deepEqual((await execute(runtime, [virtual.file])).logs, mixedLogs);
 });
 
+test('sharing a slot never weakens the type of a call result', () => {
+	// The literal argument and the text result have the same type. In one slot
+	// the parameter of `text` would depend on the result of the same call.
+	const binary = compileSource(`
+		function size(value: string): i32 { return 2; }
+		function text(value: string): string { const joined = value + '1'; return joined; }
+		console.log(size('ab'));
+		console.log(text('a'));
+	`, { fileName: 'rounds.ts' });
+	let signature = packageSections(binary).signatures;
+	const results = [];
+	for (let id = 0; id < 3; id++) { results.push(binary.readUInt16LE(signature + 2)); signature += 4 + 2 * binary[signature]; }
+	assert.deepEqual(results.slice(1), [REP.I32, REP.STRING]);
+	// Results of different call depths stay apart as well.
+	assert.doesNotThrow(() => compileSource(`
+		function one(value: string): string { const out = value + '1'; return out; }
+		function two(value: string): string { return one(value); }
+		function three(value: string): string { return two(value); }
+		function size(value: string): i32 { return value.length; }
+		console.log(size(one('a')), three('b'), size(two('c')));
+		console.log(two(one('d')), size('e'), one(two('f')));
+	`, { fileName: 'depths.ts' }));
+});
+
+test('scalar argument windows share slots only when a function would exceed the limit', async () => {
+	const source = calls => `
+		let base = 1;
+		function add(a: i32, b: i32, c: i32): i32 { base++; return a * b + c + base; }
+		let total = 0;
+		${Array.from({ length: calls }, (_, i) => `total += add(${i}, ${i % 7}, total);`).join('\n\t\t')}
+		console.log(total, base);
+		console.log('done');`;
+	const expected = calls => {
+		let base = 1, total = 0;
+		for (let i = 0; i < calls; i++) { base++; total += i * (i % 7) + total + base | 0; total |= 0; }
+		return total + ' ' + base;
+	};
+	const slots = calls => compile(source(calls)).counts.find(item => item.name === 'startup').allocated;
+	// Each window keeps its own slots as long as the function fits.
+	assert.ok(slots(10) >= 10 * 3);
+	const large = compile(source(150));
+	assert.ok(large.counts.find(item => item.name === 'startup').allocated <= 256);
+	assert.deepEqual((await execute(runtime, [large.file])).logs, [expected(150), 'done']);
+});
+
 test('a function with more than 256 virtual registers compiles after allocation', async () => {
 	// Dynamic temporaries die at the end of each statement and share registers.
 	// Each UVM40 length is an i32 with its own scalar slot. Keep that
