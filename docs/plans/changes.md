@@ -110,12 +110,22 @@ the host. Keep the host responsive while a session runs.
   driver identities of ILI9341, FT6336G and CST816S changed, so packages
   must be rebuilt. The manifest field `legacyLowering` was always false
   and is removed with the checks that depended on it.
+- Old formats in the compiler and SDK. The compiler no longer records the
+  oldest package version that could carry a feature, and the SDK bindings
+  no longer state one. The unused entry form with an exported `App`
+  function is gone. The runtime lost a per-function flag that every
+  current package set. All 63 example programs give the same packages as
+  before, except the thread example (next entry).
+- N1. A literal behind `as const`, `as T` or `satisfies` keeps its number
+  type. Before, `0 as const` became a 64-bit value, so
+  `Thread.Priority.low` failed a runtime check and the thread example
+  stopped with a panic.
 - Repairs after these merges. Three proofs no longer recognized code that
   another branch had changed: a balanced push and pop, native list loops
   with checked element reads, and combined checks at a function entry.
   A comparison of the generated code before and after the merges now
   shows no lost native path in the pinned suites and the examples.
-- None of the seven entries above has a board result yet.
+- None of the performance entries above has a board result yet.
 
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
