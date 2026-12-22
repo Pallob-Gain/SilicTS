@@ -287,11 +287,27 @@ mod json_text {
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
     use super::{Builder, JSON_INLINE};
 
+    const HI: u32 = 0x8080_8080;
+
     // Continue a payload whose first bytes, up to pos, are plain ASCII. It
     // is long or reached another alphabet. Return its closing quote and
     // UTF-16 length, or nothing at an escape, control byte or missing quote.
     #[inline(never)]
     pub(super) fn long_plain(bytes: &[u8], start: usize, mut pos: usize) -> Option<(usize, u32)> {
+        // SAFETY: only complete aligned groups of this immutable slice are
+        // read, and every bit pattern is a valid u32.
+        if let ([], mut words, _) = unsafe { bytes.get(pos..)?.align_to::<u32>() } {
+            // Keep the common ASCII loop free of UTF-16 accounting. Locate
+            // the closing quote inside the group that stops it.
+            while let [a, b, c, d, tail @ ..] = words {
+                let flags = string_flags(*a) | string_flags(*b) | string_flags(*c) | string_flags(*d);
+                if flags & HI != 0 { break; }
+                pos += 16;
+                words = tail;
+            }
+            pos = super::json_scan::ascii_end(bytes, pos);
+            if bytes.get(pos) == Some(&b'"') { return Some((pos, (pos - start) as u32)); }
+        }
         let mut units = (pos - start) as u32;
         let (consumed, count) = plain_run(bytes.get(pos..)?);
         units += count;
@@ -310,7 +326,6 @@ mod json_text {
     // character. A leading byte contributes one UTF-16 unit (two for a
     // four-byte scalar) regardless of where an aligned group splits it.
     fn plain_run(bytes: &[u8]) -> (usize, u32) {
-        const HI: u32 = 0x8080_8080;
         #[inline]
         fn units(word: u32) -> u32 {
             let first = (!word | (word << 1)) & HI;
@@ -328,14 +343,6 @@ mod json_text {
             count += ((byte & 0xc0) != 0x80) as u32 + (byte >= 0xf0) as u32;
         }
         let mut remaining = words;
-        // Keep the common ASCII loop free of UTF-16 accounting or
-        // per-word branches. Restart a suspect group at its first word.
-        while let [a, b, c, d, tail @ ..] = remaining {
-            let flags = string_flags(*a) | string_flags(*b) | string_flags(*c) | string_flags(*d);
-            if flags & HI != 0 { break; }
-            count += 16;
-            remaining = tail;
-        }
         while let [a, b, tail @ ..] = remaining {
             let fa = string_flags(*a);
             let fb = string_flags(*b);
