@@ -92,8 +92,10 @@ function indirectTargets(insns) {
 // Check the hardware loops of one function and return their count. The loop
 // registers hold one loop, and any callee may replace them. So on every path
 // the last loop started before a loop's end must be that loop, with no call
-// in between. The first instruction of a loop must lie within one aligned
-// four-byte fetch. Without either condition the hardware runs wrong code.
+// in between. Only a fall into the end starts another pass. A loop without one
+// runs once, although its count says otherwise. The first instruction of a loop
+// must lie within one aligned four-byte fetch. Without one of these conditions
+// the hardware runs wrong code.
 export function checkHardwareLoops(lines, name) {
 	const insns = parse(lines), loops = insns.flatMap((ins, i) => ins.op.startsWith('loop') ? [i] : []);
 	if (!loops.length) return 0;
@@ -117,7 +119,7 @@ export function checkHardwareLoops(lines, name) {
 		if (!first || end <= loop + 1) fail('has no body');
 		if (first.at % 4 + (first.op.endsWith('.n') ? 2 : 3) > 4) fail('starts across a fetch boundary');
 		const last = insns[end - 1];
-		if (returns.test(last.op) || last.op === 'j' || !active.has(end - 1)) continue;
+		if (returns.test(last.op) || last.op === 'j' || !active.has(end - 1)) fail('never starts another pass');
 		const state = active.get(end - 1);
 		if (last.op.startsWith('call') || last.op.startsWith('loop') || state.size !== 1 || !state.has(loop))
 			fail('loses its loop registers');

@@ -36,6 +36,9 @@ test('every path to a loop end keeps the registers of that loop', () => {
 	assert.throws(() => count([...change({ 10: '10: bnez a9, 1e' }), '1d: nop.n', '1e: nop', '21: loop a4, 26', '24: nop.n', '26: j 13']), /loses its loop registers/);
 	assert.throws(() => count(change({ 5: '5: blti a3, 1, d' })), /loses its loop registers/);
 	assert.throws(() => count(change({ 10: '10: jx a9' })), /unknown control path/);
+	// A taken transfer to the end leaves the loop. Here nothing falls into the end.
+	assert.throws(() => count(change({ 13: '13: bnez a9, 19', 16: '16: j 1b' })), /never starts another pass/);
+	assert.throws(() => count(change({ 13: '13: nop', 16: '16: ill' })), /never starts another pass/);
 });
 
 test('the first loop instruction lies in one four-byte fetch', () => {
@@ -101,8 +104,8 @@ function arrange(lines) {
 	return { joined, skipped, body: result.split('\n').slice(3, -3).map(line => line.trim().replace('\t', ' ')) };
 }
 // LLVM's shape: the block at the loop end follows the loop instruction and
-// the whole body lies outside.
-const split = body => ['entry a1, 32', 'j .LH', ...body, '.LH:', 'loop a9, .LE', 'j .LA', '.LZ:', 'nop', '.LE:', 'retw.n'];
+// the whole body lies outside. An exit goes to the label behind the end label.
+const split = body => ['entry a1, 32', 'j .LH', ...body, '.LH:', 'loop a9, .LE', 'j .LA', '.LZ:', 'nop', '.LE:', '.LQ:', 'retw.n'];
 const arms = split(['.LA:', '.loc 1 5 2 is_stmt 1', 'add.n a3, a3, a4', 'bgeu a4, a7, .LB', 'movi.n a10, 1', 'j .LC',
 	'.LB:', '.loc 1 6 4 is_stmt 0', 'movi.n a10, 0', '.LC:', '.loc 1 7 1', 'add.n a6, a6, a10', 'j .LZ']);
 const unchanged = (lines, skipped) => assert.deepEqual(arrange(lines), { joined: 0, skipped, body: lines });
@@ -112,7 +115,7 @@ test('a split loop with two arms moves into its range', () => {
 	assert.deepEqual(arrange(arms), { joined: 1, skipped: 0, body: ['entry a1, 32', '.LH:', '.loc 1 7 1 is_stmt 0', 'loop a9, .LE',
 		'.LA:', '.loc 1 5 2 is_stmt 1', 'add.n a3, a3, a4', 'bgeu a4, a7, .LB', 'movi.n a10, 1', 'j .LC',
 		'.LB:', '.loc 1 6 4 is_stmt 0', 'movi.n a10, 0', '.LC:', '.loc 1 7 1 is_stmt 0', 'add.n a6, a6, a10',
-		'.LZ:', '.LE:', 'retw.n'] });
+		'.LZ:', '.LE:', '.LQ:', 'retw.n'] });
 	// Text outside the function and a second pass change nothing.
 	const { text: result } = layoutHardwareLoops(module(arms));
 	assert.ok(result.startsWith('\t.p2align\t2\nf:\n') && result.endsWith('.Lfunc_end3:\n\t.size\tf, .Lfunc_end3-f\n'));
@@ -125,26 +128,42 @@ test('a split loop with two arms moves into its range', () => {
 });
 
 test('an early exit leaves a joined loop without another pass', () => {
-	// The last branch jumps to the end label itself, so the nop stays the last instruction.
-	const early = split(['.LA:', 'l8ui a5, a2, 0', 'beqz a5, .LX', 'addi.n a2, a2, 1', 'beqi a5, 7, .LE', 'j .LZ', '.LX:', 'movi.n a2, 0', 'retw.n']);
+	// The last branch jumps to the block behind the end, so the nop stays the last instruction.
+	const early = split(['.LA:', 'l8ui a5, a2, 0', 'beqz a5, .LX', 'addi.n a2, a2, 1', 'beqi a5, 7, .LQ', 'j .LZ', '.LX:', 'movi.n a2, 0', 'retw.n']);
 	assert.deepEqual(arrange(early).body, ['entry a1, 32', 'j .LH', '.LX:', 'movi.n a2, 0', 'retw.n', '.LH:', 'loop a9, .LE',
-		'.LA:', 'l8ui a5, a2, 0', 'beqz a5, .LX', 'addi.n a2, a2, 1', 'beqi a5, 7, .LE', '.LZ:', 'nop', '.LE:', 'retw.n']);
-	// An explicit jump to the end also stays a jump.
-	const jump = split(['.LA:', 'bnez a5, .LB', 'j .LE', '.LB:', 'addi.n a2, a2, 1', 'j .LZ']);
-	assert.deepEqual(arrange(jump).body.slice(1, 9), ['.LH:', 'loop a9, .LE', '.LA:', 'bnez a5, .LB', 'j .LE', '.LB:', 'addi.n a2, a2, 1', '.LZ:']);
+		'.LA:', 'l8ui a5, a2, 0', 'beqz a5, .LX', 'addi.n a2, a2, 1', 'beqi a5, 7, .LQ', '.LZ:', 'nop', '.LE:', '.LQ:', 'retw.n']);
+	// An explicit jump to it also stays a jump.
+	const jump = split(['.LA:', 'bnez a5, .LB', 'j .LQ', '.LB:', 'addi.n a2, a2, 1', 'j .LZ']);
+	assert.deepEqual(arrange(jump).body.slice(1, 9), ['.LH:', 'loop a9, .LE', '.LA:', 'bnez a5, .LB', 'j .LQ', '.LB:', 'addi.n a2, a2, 1', '.LZ:']);
+});
+
+test('a branch to the last block starts the next pass', () => {
+	// The pinned LLVM turns a far exit into a branch around a jump. That branch
+	// goes to the empty last block, whose filler nop stands behind the loop.
+	const far = ['entry a1, 32', 'loop a9, .LE', 'mull a11, a3, a7', 'add.n a3, a11, a12', 'bgeu a4, a6, .LX', 'l32i.n a11, a5, 0',
+		'bnei a11, 5, .LE', 'j .LF', '.LE:', '.loc 1 9 1 is_stmt 1', 'nop', '.LQ:', 's32i a2, a1, 72', '.LX:', 'retw.n', '.LF:', 'movi.n a2, 0', 'retw.n'];
+	const at = far.indexOf('nop'), near = arrange(far).body;
+	assert.deepEqual(near, [...far.slice(0, at + 1), '.LE_end:', ...far.slice(at + 1)].map(line => line.replace('loop a9, .LE', 'loop a9, .LE_end')));
+	unchanged(near, 0);
+	// Without such a branch the nop stays behind the loop, and an exit stays an exit.
+	unchanged(far.map(line => line.replace('bnei a11, 5, .LE', 'bnei a11, 5, .LQ').replace('j .LF', 'addi.n a5, a5, 4')), 0);
+	// The empty last block can also have a label of its own at the same address.
+	const empty = ['entry a1, 32', 'loop a9, .LE', 'beqz a5, .LZ', 'addi.n a2, a2, 1', '.LZ:', '.LE:', '.LQ:', 'retw.n'];
+	assert.deepEqual(arrange(empty).body, ['entry a1, 32', 'loop a9, .LE_end', 'beqz a5, .LZ', 'addi.n a2, a2, 1', '.LZ:', '.LE:', 'nop', '.LE_end:', '.LQ:', 'retw.n']);
+	unchanged(empty.map(line => line.replace('a5, .LZ', 'a5, .LQ')), 0);
 });
 
 test('an inner branch is inverted where that removes a jump', () => {
 	const inner = split(['.LC:', 'add.n a6, a6, a5', 'j .LZ', '.LA:', 'bltu a5, a7, .LB', 'j .LC', '.LB:', 'movi.n a5, 0', 'j .LC']);
 	assert.deepEqual(arrange(inner).body, ['entry a1, 32', '.LH:', 'loop a9, .LE', '.LA:', 'bgeu a5, a7, .LC', '.LB:', 'movi.n a5, 0',
-		'.LC:', 'add.n a6, a6, a5', '.LZ:', '.LE:', 'retw.n']);
+		'.LC:', 'add.n a6, a6, a5', '.LZ:', '.LE:', '.LQ:', 'retw.n']);
 	// A branch around a jump out of the loop keeps its form, the exit can be far away.
 	const exit = split(['.LA:', 'bltu a5, a7, .LB', 'j .LX', '.LB:', 'addi.n a5, a5, 1', 'j .LZ', '.LX:', 'movi.n a2, 0', 'retw.n']);
 	assert.deepEqual(arrange(exit).body.slice(6, 13), ['loop a9, .LE', '.LA:', 'bltu a5, a7, .LB', 'j .LX', '.LB:', 'addi.n a5, a5, 1', '.LZ:']);
 	// A complete inner loop moves with the body.
 	const loop = split(['.LA:', 'movi.n a5, 4', '.LI:', 'addi.n a5, a5, -1', 'bnez a5, .LI', 'j .LZ']);
 	assert.deepEqual(arrange(loop).body, ['entry a1, 32', '.LH:', 'loop a9, .LE', '.LA:', 'movi.n a5, 4', '.LI:', 'addi.n a5, a5, -1',
-		'bnez a5, .LI', '.LZ:', 'nop', '.LE:', 'retw.n']);
+		'bnez a5, .LI', '.LZ:', 'nop', '.LE:', '.LQ:', 'retw.n']);
 });
 
 test('other loop shapes keep their text', () => {
@@ -178,10 +197,10 @@ test('the builder rejects a layout that changes the program', () => {
 	broken('.loc\t1 6 4', '.loc\t1 5 2');
 	broken('\tloop\ta9, .LE\n', '');
 	// A jump to the end leaves the loop, a fall starts the next pass.
-	broken('.LZ:\n', '\tj\t.LE\n.LZ:\n');
-	broken('\tj\t.LC\n', '\tj\t.LQ\n', /has an unknown target/);
-	const early = text(split(['.LA:', 'beqz a5, .LE', 'addi.n a2, a2, 1', 'j .LZ']));
-	assert.throws(() => checkLoopLayout(early, early.replace('a5, .LE', 'a5, .LZ'), 'f'), /changed the program/);
+	broken('.LZ:\n', '\tj\t.LQ\n.LZ:\n');
+	broken('\tj\t.LC\n', '\tj\t.LR\n', /has an unknown target/);
+	const early = text(split(['.LA:', 'beqz a5, .LQ', 'addi.n a2, a2, 1', 'j .LZ']));
+	assert.throws(() => checkLoopLayout(early, early.replace('a5, .LQ', 'a5, .LZ'), 'f'), /changed the program/);
 });
 
 const espClang = process.env.UVM_ESP_CLANG || resolve('.cache/llvm/esp/esp-clang/bin/clang' + (process.platform === 'win32' ? '.exe' : ''));

@@ -1,4 +1,4 @@
-// SilicTS block order of hardware loops. Project license not selected.
+// SilicTS loop ends and block order of hardware loops. Project license not selected.
 // LLVM orders the blocks of a function without a cost for the implicit branch
 // at the end of a hardware loop. The empty last block can then directly follow
 // the loop instruction, and each pass jumps to the rest of the body behind the
@@ -12,6 +12,30 @@ const known = op => inverse.has(op) || op === 'j' || op === 'loop';
 const stops = /^(?:retw?|ill|break)(?:\.n)?$/;
 // First and last target of a transfer, relative to its own address.
 const reach = op => op === 'j' ? [-131068, 131075] : op === 'loop' ? [4, 259] : /^b\w+z$/.test(op) ? [-2044, 2051] : [-124, 131];
+
+// Only a fall into the end of a loop starts the next pass, a taken transfer to
+// it leaves the loop. LLVM names the end label, and the labels in front of it,
+// only as targets for the next pass: an exit has a label of its own behind them.
+// It can still emit such a transfer when the last block is empty, because
+// branch relaxation puts a far exit behind a short branch to the next block.
+// Then a nop between these labels and the end gives the last block an address of
+// its own. LLVM's filler nop, which stands behind the end label, serves for it.
+function separateEnds(body) {
+	const lines = body.split('\n'), targets = new Set(lines.map(line => /^\t_?(?:b(?!reak)[\w.]*|j)\t(?:.*, )?(\S+)$/.exec(line)?.[1] + ':'));
+	const location = line => line?.startsWith('\t.loc\t');
+	for (const [i, line] of lines.entries()) {
+		const end = /^\tloop\w*\t\w+, (\S+)$/.exec(line)?.[1], stop = lines.indexOf(end + ':');
+		if (stop < 0) continue;
+		let first = stop, filler = stop + 1;
+		while (location(lines[first - 1]) || /^\S+:$/.test(lines[first - 1])) first--;
+		if (!lines.slice(first, stop + 1).some(label => targets.has(label))) continue;
+		while (location(lines[filler])) filler++;
+		if (lines[filler] === '\tnop') lines.splice(filler + 1, 0, end + '_end:');
+		else lines.splice(stop + 1, 0, '\tnop', end + '_end:');
+		lines[i] = line + '_end';
+	}
+	return lines.join('\n');
+}
 
 // Instructions of one function body with their labels and complete source
 // line state, or undefined for a body with other directives or transfers.
@@ -245,14 +269,15 @@ export function checkLoopLayout(before, after, name) {
 }
 
 /**
- * Join the split hardware loops of LLVM assembly text. `joined` counts
- * the changed loops and `skipped` those of a shape this step does not support.
+ * Correct the ends of the hardware loops in LLVM assembly text, then join the
+ * split loops. `joined` counts the joined loops and `skipped` those of a shape
+ * this step does not support.
  */
 export function layoutHardwareLoops(assembly) {
 	let joined = 0, skipped = 0;
 	const text = assembly.replaceAll('\r\n', '\n').replace(/^(\S+):\n\.Lfunc_begin(\d+):\n([^]*?)^\.Lfunc_end\2:\n/gm, (whole, name, id, body) => {
-		const loops = body.match(/^\tloop/gm)?.length ?? 0;
-		let result = body;
+		const loops = body.match(/^\tloop/gm)?.length ?? 0, separate = loops ? separateEnds(body) : body;
+		let result = separate;
 		for (let index = 0; index < loops; index++) {
 			const changed = joinLoop(result, index);
 			if (changed) {
@@ -261,7 +286,7 @@ export function layoutHardwareLoops(assembly) {
 			} else if (changed === undefined) skipped++;
 		}
 		if (result === body) return whole;
-		checkLoopLayout(body, result, name);
+		checkLoopLayout(separate, result, name);
 		return `${name}:\n.Lfunc_begin${id}:\n${result}.Lfunc_end${id}:\n`;
 	});
 	return { text, joined, skipped };
