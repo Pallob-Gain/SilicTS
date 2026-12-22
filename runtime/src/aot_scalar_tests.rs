@@ -54,7 +54,7 @@ pub(super) fn with_function_machine(
         invocation: aot::Invocation::new(0, 0, register_strings),
         resume: 0,
         turn_jobs: 0,
-        scalar_await_window: 0,
+        repeat_admitted: false,
         base_depth: 0,
         compiled,
         completion: None,

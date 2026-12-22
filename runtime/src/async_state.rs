@@ -986,6 +986,8 @@ pub(super) struct Scheduler {
     private_call: Option<PrivateCall>,
     #[cfg(feature = "profiling")]
     pub await_profile: AwaitProfile,
+    /// Registered managed nodes: Promises, cells and closures. A private
+    /// wait or a parked frame creates no node or edge and is not counted.
     pub(super) allocations: u64,
     pub(super) gc_requested: std::cell::Cell<bool>,
     gc_checked_bytes: std::cell::Cell<usize>,
@@ -1176,6 +1178,12 @@ impl Scheduler {
             Ok(())
         }
     }
+    // Managed nodes and queue ticks advance independently.
+    #[cfg(test)]
+    pub(super) fn counts(&self) -> (u64, u64) {
+        (self.allocations, self.clock.get())
+    }
+    #[cfg(test)]
     pub(super) fn promise_count(&self) -> usize {
         self.promises.len() + usize::from(self.private_call.is_some())
     }
@@ -1194,9 +1202,9 @@ impl Scheduler {
             || !matches!(&parent.borrow().state, PromiseState::Pending { .. })
         { return false; }
         // The sole registry entry has a live strong owner, so the usual
-        // registration sweep would release nothing. Keep the GC charge.
+        // registration sweep would release nothing. The link itself is
+        // not a managed node until an outcome has to be reified.
         self.forget_discard_proof();
-        self.allocations = self.allocations.saturating_add(1);
         self.private_call = Some(PrivateCall { owner: parent.clone(), phase: PrivatePhase::Calling });
         true
     }
@@ -1307,7 +1315,8 @@ impl Scheduler {
 
     // Complex outcomes rejoin the regular adoption and exception paths.
     // Reify at the original registry position, without a second quota,
-    // allocation, prune, registration or settlement tick.
+    // prune, registration or settlement tick. This is the call's first
+    // managed node, so the collector counts it here.
     pub(super) fn materialize_private(&mut self, handled: bool) -> Rc<RefCell<Promise>> {
         let link = self.private_call.take().unwrap();
         debug_assert!(Rc::ptr_eq(&link.owner, &self.promises[0]));
@@ -1315,6 +1324,7 @@ impl Scheduler {
             state: PromiseState::Pending { clock: Some(self.clock.clone()), handled }, order: 0,
         }));
         self.promises.insert(1, promise.clone());
+        self.allocations = self.allocations.saturating_add(1);
         self.forget_discard_proof();
         promise
     }
@@ -1570,17 +1580,12 @@ impl Scheduler {
     fn consume_stable_pair<const REPEAT: bool>(&mut self) {
         #[cfg(feature = "profiling")]
         let start = Stamp::start();
-        // On a 32-bit core avoid two software saturating u64 adds on
-        // every ready wait. Keep the high words unchanged unless either
-        // count carries or the next order could equal the idle sentinel.
-        // The ordinary path handles both, including independent saturation.
-        let allocated = self.allocations as u32;
-        if cfg!(any(target_pointer_width = "32", test)) && allocated != u32::MAX
-            && self.clock.try_private_pair::<REPEAT>()
+        // On a 32-bit core avoid a software saturating u64 add on every
+        // ready wait. The ordinary path handles a carry and an order that
+        // could equal the idle sentinel.
+        if !cfg!(any(target_pointer_width = "32", test))
+            || !self.clock.try_private_pair::<REPEAT>()
         {
-            const HIGH: u64 = !(u32::MAX as u64);
-            self.allocations = (self.allocations & HIGH) | u64::from(allocated + 1);
-        } else {
             self.advance_stable_pair_wide();
         }
         #[cfg(feature = "profiling")]
@@ -1667,7 +1672,6 @@ impl Scheduler {
     fn commit_private_wait(&mut self, proof: Checkpoint) -> u64 {
         let registered = self.clock.get().saturating_add(2);
         self.clock.publish(registered, if registered == u64::MAX { Checkpoint::Unknown } else { proof });
-        self.allocations = self.allocations.saturating_add(1);
         registered
     }
 
@@ -3105,7 +3109,7 @@ mod tests {
         assert!(s.register_dense_pair(&owner, true).is_none());
         assert_eq!(s.register_dense_pair(&owner, false), Some((registered_order + 1, 0)));
         assert!(s.register_dense_pair(&owner, false).is_none());
-        assert_eq!((s.clock.get(), s.allocations), (before.0 + 3, before.1 + 1));
+        assert_eq!((s.clock.get(), s.allocations), (before.0 + 3, before.1));
     }
 
     #[test]
@@ -3262,7 +3266,8 @@ mod tests {
                 };
                 assert_eq!(crate::aot::scalar_parts(&value.unwrap()), (11, bits));
                 assert_eq!(s.promise_count(), 1 + usize::from(peer));
-                assert_eq!(s.allocations, before + 1 + 2 * u64::from(peer));
+                // Only the peer's completion is a managed node.
+                assert_eq!(s.allocations, before + u64::from(peer));
                 assert_eq!(s.clock.get(), old.saturating_add(2));
             }
         }
@@ -3678,7 +3683,7 @@ mod tests {
         assert!(s.consume_lone_await(&owner));
         assert!(s.stable_checkpoint());
         let order = s.register_private_wait().unwrap();
-        assert_eq!((order, s.allocations), (4, 3));
+        assert_eq!((order, s.allocations), (4, 1));
         assert!(!s.idle_checkpoint());
         assert_eq!(s.promises.len(), 1);
         let weak = Rc::downgrade(&owner);
@@ -3707,7 +3712,7 @@ mod tests {
         let same = s.settled_promise(Value::Promise(keep[1].clone()), false).unwrap();
         assert!(Rc::ptr_eq(&same, &keep[1]));
         assert_eq!(s.clock.get(), order);
-        assert_eq!(s.allocations, MAX_ASYNC as u64);
+        assert_eq!(s.allocations, MAX_ASYNC as u64 - 1);
         keep.pop();
         let next = s.promise().unwrap();
         assert!(s.promise().is_err());
@@ -3926,7 +3931,7 @@ mod tests {
         assert_eq!((s.allocations, s.clock.get()), (before.0, registered));
         s.reactions.clear();
         assert!(s.consume_lone_await(&owner));
-        assert_eq!((s.allocations, s.clock.get()), (before.0 + 1, registered + 2));
+        assert_eq!((s.allocations, s.clock.get()), (before.0, registered + 2));
         assert!(s.repeat_ready());
         // A second entry needs the ordinary ordered sweep even if it
         // is already dead and will leave exactly one registered Promise.
@@ -3962,7 +3967,7 @@ mod tests {
         assert!(s.repeat_ready());
         assert_eq!((s.allocations, s.clock.get()), before);
         s.consume_stable_repeat();
-        assert_eq!((s.allocations, s.clock.get()), (before.0 + 1, before.1 + 2));
+        assert_eq!((s.allocations, s.clock.get()), (before.0, before.1 + 2));
         settle(&child, Value::Bool(true), false);
         assert!(!s.repeat_ready());
         assert!(s.has_ready_microtask());
@@ -4014,7 +4019,7 @@ mod tests {
         assert!(s.repeat_ready());
         assert_eq!((s.allocations, s.clock.get()), before);
         s.consume_stable_repeat();
-        assert_eq!((s.allocations, s.clock.get()), (before.0 + 1, before.1 + 2));
+        assert_eq!((s.allocations, s.clock.get()), (before.0, before.1 + 2));
         // A pending task would fit only after scanning the queue.
         s.tasks.push_back(Task {
             function: 0, registers: SavedRegisters::default(), pc: 1, await_pc: 0,
@@ -4068,37 +4073,30 @@ mod tests {
         let counts = [0, 1, low_max - 3, low_max - 2, low_max - 1, low_max,
             low_max + 1, (5 << 32) + 7, u64::MAX - 3, u64::MAX - 2, u64::MAX - 1, u64::MAX];
         for order in counts {
-            for allocated in counts {
-                let mut s = Scheduler::default();
-                // The first private wait is also the admission check when
-                // the clock has already saturated.
-                s.clock.set(order);
-                s.allocations = allocated;
-                assert!(s.consume_scalar_transition().unwrap());
-                // A timer owner can start at zero without an earlier
-                // checkpoint. Its compact admission must match the full
-                // private wait, including either counter carrying alone.
-                let mut lone = Scheduler::default();
-                let owner = lone.promise().unwrap();
-                lone.clock.set(order);
-                lone.allocations = allocated;
-                assert!(lone.consume_lone_await(&owner));
-                let mut expected_order = order.saturating_add(2);
-                let mut expected_allocated = allocated.saturating_add(1);
-                for _ in 0..4 {
-                    assert_eq!(s.clock.get(), expected_order);
-                    assert_eq!(s.idle_checkpoint(), expected_order != u64::MAX);
-                    assert_eq!(s.allocations, expected_allocated);
-                    assert_eq!(s.repeat_ready(), expected_order != u64::MAX);
-                    assert_eq!((lone.clock.get(), lone.allocations), (expected_order, expected_allocated));
-                    assert_eq!(lone.idle_checkpoint(), s.idle_checkpoint());
-                    assert_eq!(lone.repeat_ready(), s.repeat_ready());
-                    if !s.repeat_ready() { break; }
-                    s.consume_stable_repeat();
-                    lone.consume_stable_repeat();
-                    expected_order = expected_order.saturating_add(2);
-                    expected_allocated = expected_allocated.saturating_add(1);
-                }
+            let mut s = Scheduler::default();
+            // The first private wait is also the admission check when
+            // the clock has already saturated.
+            s.clock.set(order);
+            assert!(s.consume_scalar_transition().unwrap());
+            // A timer owner can start at zero without an earlier
+            // checkpoint. Its compact admission must match the full
+            // private wait, including a carry.
+            let mut lone = Scheduler::default();
+            let owner = lone.promise().unwrap();
+            lone.clock.set(order);
+            assert!(lone.consume_lone_await(&owner));
+            let mut expected = order.saturating_add(2);
+            for _ in 0..4 {
+                assert_eq!((s.allocations, s.clock.get()), (0, expected));
+                assert_eq!(s.idle_checkpoint(), expected != u64::MAX);
+                assert_eq!(s.repeat_ready(), expected != u64::MAX);
+                assert_eq!((lone.allocations, lone.clock.get()), (1, expected));
+                assert_eq!(lone.idle_checkpoint(), s.idle_checkpoint());
+                assert_eq!(lone.repeat_ready(), s.repeat_ready());
+                if !s.repeat_ready() { break; }
+                s.consume_stable_repeat();
+                lone.consume_stable_repeat();
+                expected = expected.saturating_add(2);
             }
         }
     }
@@ -4120,7 +4118,7 @@ mod tests {
         assert!(s.stable_checkpoint());
         let before = (s.allocations, s.clock.get());
         assert!(s.consume_repeated_discard().unwrap());
-        assert_eq!((s.allocations, s.clock.get()), (before.0 + 1, before.1 + 2));
+        assert_eq!((s.allocations, s.clock.get()), (before.0, before.1 + 2));
         drop(live);
         s.forget_discard_proof();
         assert!(s.consume_repeated_discard().unwrap());

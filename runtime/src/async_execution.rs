@@ -288,7 +288,7 @@ impl Machine<'_> {
         if next_pc >= self.functions[self.function_id].instruction_count {
             return self.trap(crate::typed::panic::BAD_CONTINUATION);
         }
-        self.scalar_await_window = 0;
+        self.repeat_admitted = false;
         self.resume = next_pc;
         OK
     }
@@ -687,7 +687,7 @@ impl Machine<'_> {
             invocation: aot::Invocation::new(function, 0, strings),
             resume: 0,
             turn_jobs: 0,
-            scalar_await_window: 0,
+            repeat_admitted: false,
             base_depth: self.base_depth + self.suspended.len() + 1,
             compiled: self.compiled,
             completion,
@@ -1089,12 +1089,11 @@ impl Machine<'_> {
         }
         // ready_awaits proves a clean return to this site. Across sites
         // the whole-frame or predecessor proof ensures the path is free
-        // of managed allocations, calls and releases. Each private wait
-        // consumes one allocation from this same frame's window. General
-        // admission and actual suspension always start with zero credit.
-        let remaining = self.scalar_await_window;
-        let window = if cfg!(any(test, all(target_os = "espidf", feature = "fixed-no-native-async",
-                not(feature = "threading")))) && remaining != 0
+        // of managed allocations, calls and releases. A private wait is
+        // none of these either, so one admission covers the rest of the
+        // turn. General admission and actual suspension always revoke it.
+        let admitted = if cfg!(any(test, all(target_os = "espidf", feature = "fixed-no-native-async",
+                not(feature = "threading")))) && self.repeat_admitted
             && mode != aot::AWAIT_READY_REPEAT && self.retained_storage.is_some()
         {
             // Admission proved the task and Promise capacity. A pure backedge
@@ -1106,12 +1105,11 @@ impl Machine<'_> {
             if !self.native.asynchronous.stable_checkpoint() { return false; }
             debug_assert!(self.native.asynchronous.repeat_ready());
             debug_assert!(self.await_storage_fits());
-            debug_assert!(remaining <= self.turn_jobs);
-            self.native.gc_scalar_await_window(remaining)
+            self.native.gc_still_quiet()
         } else {
-            self.refresh_repeat_window(remaining)
+            self.admit_repeat()
         };
-        if window == 0 { return false; }
+        if !admitted { return false; }
         // If any check fails the original operation must report the failure
         // at its original position. Nothing above has advanced the scheduler.
         if self.native.async_due.as_ref().map_or(self.native.platform.is_some(), platform::AsyncCheckpointDue::due)
@@ -1126,7 +1124,7 @@ impl Machine<'_> {
         if mode == aot::AWAIT_READY_REPEAT && !self.copy_repeat_result(destination, operand) {
             return false;
         }
-        self.scalar_await_window = window - 1;
+        self.repeat_admitted = true;
         self.native.asynchronous.consume_stable_repeat();
         #[cfg(feature = "profiling")]
         self.native.asynchronous.await_profile.record(AwaitOutcome::RepeatFast);
@@ -1153,18 +1151,17 @@ impl Machine<'_> {
                 + self.native.external_retained_storage_bytes() <= MAX_STRING_STORAGE_BYTES)
     }
 
-    // Keep the counter refill and storage walk off the fixed pure backedge.
+    // Keep the first proof and the storage walk off the fixed pure backedge.
     #[cfg_attr(all(target_os = "espidf", feature = "fixed-no-native-async",
         not(feature = "threading")), inline(never))]
-    fn refresh_repeat_window(&self, remaining: u16) -> u16 {
-        if remaining == 0 && (self.compiled.is_none() || self.budget != 0
+    fn admit_repeat(&self) -> bool {
+        if !self.repeat_admitted && (self.compiled.is_none() || self.budget != 0
             || self.completion.is_none() || self.base_depth != 0 || !self.suspended.is_empty())
             || !self.native.asynchronous.repeat_ready()
         {
-            return 0;
+            return false;
         }
-        let window = self.native.gc_scalar_await_window(remaining).min(self.turn_jobs);
-        if window != 0 && self.await_storage_fits() { window } else { 0 }
+        self.native.gc_quiet() && self.await_storage_fits()
     }
 
     // Keep the tagged payload and its drop path out of the discarded
@@ -1209,10 +1206,10 @@ impl Machine<'_> {
     // known to be no-ops. The fully spilled await still registers its job.
     #[inline]
     pub(super) fn decline_before_turn(&mut self) -> bool {
-        if self.turn_jobs != 0 || !self.native.gc_quiet_after(0) { return false; }
+        if self.turn_jobs != 0 || !self.native.gc_quiet() { return false; }
         #[cfg(feature = "threading")]
         if self.native.threading.holds_lock() { return false; }
-        self.scalar_await_window = 0;
+        self.repeat_admitted = false;
         #[cfg(feature = "profiling")]
         self.native.asynchronous.await_profile.record(AwaitOutcome::NoTurn);
         true
@@ -1223,7 +1220,7 @@ impl Machine<'_> {
     // The next job can reuse the current native frame iff nothing precedes it.
     #[inline]
     fn ready_owner(&mut self) -> bool {
-        self.scalar_await_window = 0;
+        self.repeat_admitted = false;
         if self.turn_jobs == 0 || self.completion.is_none() || !self.suspended.is_empty()
             || self.native.asynchronous.tasks.len() >= async_state::MAX_ASYNC
         {
@@ -1479,17 +1476,13 @@ impl Machine<'_> {
         // the entry bound only after the mandatory platform and control
         // checks. On pressure, refresh normally without charging a new job.
         #[cfg(not(any(feature = "threading", feature = "profiling")))]
-        if self.await_storage_fits() {
-            // A positive allowance also proves this job is within the GC
-            // window. Check after all releases. Zero can mean the *next*
-            // allocation is due, so retain the ordinary boundary test.
-            if _lone && cfg!(any(test, all(target_os = "espidf", feature = "fixed-no-native-async")))
-                && self.base_depth == 0 && self.native.asynchronous.stable_checkpoint()
-            {
-                self.scalar_await_window = self.native.gc_scalar_await_window(0).min(self.turn_jobs);
-                if self.scalar_await_window != 0 { return Ok(true); }
-            }
-            if self.native.gc_quiet_after(0) { return Ok(true); }
+        if self.await_storage_fits() && self.native.gc_quiet() {
+            // Both hold after all releases, so a following scalar repeat
+            // needs no second proof of either.
+            self.repeat_admitted = _lone
+                && cfg!(any(test, all(target_os = "espidf", feature = "fixed-no-native-async")))
+                && self.base_depth == 0 && self.native.asynchronous.stable_checkpoint();
+            return Ok(true);
         }
         self.check_resumed_owner()
     }
@@ -2255,7 +2248,9 @@ fn private_await_queues_one_slot_for_managed_values_and_preserves_real_promises(
             assert_eq!(task.registers.direct_bytes(), bytes);
             assert_eq!(native.asynchronous.storage_bound(), bytes);
             assert_eq!(native.asynchronous.storage_bytes(), bytes);
-            assert_eq!(native.asynchronous.allocations, 2);
+            // Only registered Promises count. A private wait is not one.
+            assert_eq!(native.asynchronous.allocations,
+                1 + u64::from(matches!(input, Value::Promise(_))));
             let completion = task.completion.clone();
             poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, None).unwrap();
             assert!(matches!(async_state::settlement(&completion),
@@ -2308,9 +2303,9 @@ fn private_await_ready_references_reuse_owner_frame_after_initial_yield() {
             0, &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi),
         ).unwrap();
         let completion = native.asynchronous.tasks[0].completion.clone();
-        let before = native.asynchronous.allocations;
+        let before = native.asynchronous.counts();
         poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
-        assert_eq!(native.asynchronous.allocations - before, 1);
+        assert_eq!(native.asynchronous.counts(), (before.0, before.1 + 3));
         assert!(native.asynchronous.tasks.is_empty());
         assert!(matches!(async_state::settlement(&completion),
             async_state::Settlement::Fulfilled(value) if value == input));
@@ -2351,9 +2346,8 @@ fn repeat_await_publishes_live_results_and_releases_old_payloads_at_new_sites() 
                 // very same job available, including its original input bits.
                 let frame = &mut *ctx.cast::<Machine<'_>>();
                 let jobs = frame.turn_jobs;
-                let before = frame.native.asynchronous.allocations;
-                let window = frame.scalar_await_window;
-                if window == 0 { return TRAP; }
+                let before = frame.native.asynchronous.counts();
+                if !frame.repeat_admitted { return TRAP; }
                 let mode = mode as usize;
                 frame.turn_jobs = 0;
                 if frame.await_repeat_fast(1, 0, mode) { return TRAP; }
@@ -2381,10 +2375,10 @@ fn repeat_await_publishes_live_results_and_releases_old_payloads_at_new_sites() 
                 frame.retained_storage = bound;
                 if frame.await_repeat_fast(2, 0, mode) || frame.await_repeat_fast(1, 3, mode)
                     || frame.await_repeat_fast(1, 0, 0)
-                    || frame.scalar_await_window != window
+                    || !frame.repeat_admitted
                     || !frame.await_repeat_fast(1, 0, mode)
-                    || frame.scalar_await_window != window - 1
-                    || frame.native.asynchronous.allocations != before + 1
+                    || !frame.repeat_admitted
+                    || frame.native.asynchronous.counts() != (before.0, before.1 + 2)
                     || frame.turn_jobs + 1 != jobs || frame.failure_pc() != 1
                 {
                     return TRAP;
@@ -2396,7 +2390,7 @@ fn repeat_await_publishes_live_results_and_releases_old_payloads_at_new_sites() 
             if !matches!(frame.registers[pc as usize + 1], Some(Value::Number(n)) if n.to_bits() == value.to_bits())
                 || (pc == 1 && (frame.invocation.register_strings != 0 || frame.registers[3].is_some()))
                 // The first visit to the other site replaced a string.
-                || (pc == 1 && value == 42. && frame.scalar_await_window != 0)
+                || (pc == 1 && value == 42. && frame.repeat_admitted)
             {
                 return TRAP;
             }
@@ -2412,9 +2406,9 @@ fn repeat_await_publishes_live_results_and_releases_old_payloads_at_new_sites() 
         0, &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi),
     ).unwrap();
     let completion = native.asynchronous.tasks[0].completion.clone();
-    let before = native.asynchronous.allocations;
+    let before = native.asynchronous.counts();
     poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
-    assert_eq!(native.asynchronous.allocations - before, 5);
+    assert_eq!(native.asynchronous.counts(), (before.0, before.1 + 11));
     assert!(native.asynchronous.tasks.is_empty());
     assert!(matches!(async_state::settlement(&completion),
         async_state::Settlement::Fulfilled(Value::Number(-7.))));
@@ -2444,41 +2438,37 @@ fn repeat_await_alternates_only_with_a_whole_frame_proof() {
         {
             return TRAP;
         }
-        let mut previous = None;
         for pc in [0, 1, 0, 1] {
             if uvm_aot_tick(ctx, 0, pc) != OK { return TRAP; }
             let frame = &mut *ctx.cast::<Machine<'_>>();
             let next = pc as usize + 1;
             let jobs = frame.turn_jobs;
-            let allocations = frame.native.asynchronous.allocations;
-            let remaining = frame.scalar_await_window;
+            let before = frame.native.asynchronous.counts();
+            let admitted = frame.repeat_admitted;
             frame.native.asynchronous.gc_requested.set(true);
             if frame.await_repeat_fast(next, 0, AWAIT_READY_SCALAR_FRAME) { return TRAP; }
             frame.native.asynchronous.gc_requested.set(false);
             // At the first site only the other site's resume PC proves
-            // the transition. A mismatch must consume no job or credit.
+            // the transition. A mismatch must consume no job or tick.
             let mode = if pc == 0 { AWAIT_READY_PAIR | 2 } else { AWAIT_READY_SCALAR_FRAME };
             if frame.await_repeat_fast(next, 0, AWAIT_READY_PAIR | next)
                 || frame.await_repeat_fast(next, 0, AWAIT_READY_KEEP_ROOTS)
                 || frame.await_repeat_fast(next, 0, AWAIT_READY_DISCARD)
                 || frame.await_repeat_fast(next, 0, AWAIT_READY_REPEAT)
-                || frame.scalar_await_window != remaining
+                || frame.repeat_admitted != admitted
                 || !frame.await_repeat_fast(next, 0, mode)
                 || frame.resume != next || frame.failure_pc() != next
                 || frame.turn_jobs + 1 != jobs
-                || frame.native.asynchronous.allocations != allocations + 1
-                || frame.scalar_await_window == 0
-                || previous.is_some_and(|last| frame.scalar_await_window + 1 != last)
+                || frame.native.asynchronous.counts() != (before.0, before.1 + 2)
+                || !frame.repeat_admitted
             {
                 return TRAP;
             }
-            previous = Some(frame.scalar_await_window);
         }
-        // Reuse exactly one credit at the same site, only after checking
+        // Reuse the admission at the same site, only after checking
         // an external stop request and each source of collection pressure.
         if uvm_aot_tick(ctx, 0, 1) != OK { return TRAP; }
         let frame = &mut *ctx.cast::<Machine<'_>>();
-        let prior = frame.scalar_await_window;
         let jobs = frame.turn_jobs;
         let control = std::mem::take(&mut frame.native.system.control);
         frame.native.system.control.cancel();
@@ -2487,9 +2477,9 @@ fn repeat_await_alternates_only_with_a_whole_frame_proof() {
         frame.native.asynchronous.gc_requested.set(true);
         if frame.await_repeat_fast(2, 0, AWAIT_READY_SCALAR_FRAME) { return TRAP; }
         frame.native.asynchronous.gc_requested.set(false);
-        if frame.scalar_await_window != prior || frame.turn_jobs != jobs
+        if !frame.repeat_admitted || frame.turn_jobs != jobs
             || !frame.await_repeat_fast(2, 0, AWAIT_READY_SCALAR_FRAME)
-            || frame.scalar_await_window + 1 != prior || frame.turn_jobs + 1 != jobs
+            || !frame.repeat_admitted || frame.turn_jobs + 1 != jobs
         { return TRAP; }
         // A due checkpoint forces the general path, even though the
         // stable scheduler state still allows the scan to be skipped.
@@ -2508,9 +2498,9 @@ fn repeat_await_alternates_only_with_a_whole_frame_proof() {
         &package.functions, 0, &[Value::Bool(true)], &[], &[], &mut [], &mut [],
         0, &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi),
     ).unwrap();
-    let before = native.asynchronous.allocations;
+    let before = native.asynchronous.counts();
     poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
-    assert_eq!(native.asynchronous.allocations - before, 7);
+    assert_eq!(native.asynchronous.counts(), (before.0, before.1 + 15));
     #[cfg(feature = "profiling")]
     {
         let count = |name| native.asynchronous.await_profile.outcomes()
@@ -2726,9 +2716,9 @@ fn mixed_await_requires_first_spill_and_keeps_the_live_owner_across_sites() {
         &[], &[], &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native,
         &package.assets, Some(&abi)).unwrap();
     let completion = native.asynchronous.tasks[0].completion.clone();
-    let before = native.asynchronous.allocations;
+    let before = native.asynchronous.counts();
     poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
-    assert_eq!(native.asynchronous.allocations - before, 1);
+    assert_eq!(native.asynchronous.counts(), (before.0, before.1 + 3));
     assert!(native.asynchronous.tasks.is_empty());
     assert!(matches!(async_state::settlement(&completion),
         async_state::Settlement::Fulfilled(value) if value == owner));
@@ -2759,8 +2749,8 @@ fn repeat_await_window_preserves_turn_limits_control_and_gc() {
         if uvm_aot_tick(ctx, 0, 0) != OK { return TRAP; }
         let m = &mut *ctx.cast::<Machine<'_>>();
         let jobs = m.turn_jobs;
-        let before = m.native.asynchronous.allocations;
-        if m.scalar_await_window == 0 { return TRAP; }
+        let before = m.native.asynchronous.counts();
+        if !m.repeat_admitted { return TRAP; }
         // Refusals must leave this same job, position and input available.
         m.turn_jobs = 0;
         if m.await_repeat_fast(1, 0, mode) { return TRAP; }
@@ -2775,12 +2765,12 @@ fn repeat_await_window_preserves_turn_limits_control_and_gc() {
         if m.await_repeat_fast(1, 0, mode) { return TRAP; }
         m.native.asynchronous.gc_requested.set(false);
         m.native.async_due = Some(platform::AsyncCheckpointDue::constant(true));
-        if m.await_repeat_fast(1, 0, mode) || m.native.asynchronous.allocations != before
+        if m.await_repeat_fast(1, 0, mode) || m.native.asynchronous.counts() != before
             || m.turn_jobs != jobs || m.failure_pc() != 0 { return TRAP; }
         // The real bridge checks the due platform and leaves no cached window.
         if uvm_aot_await(ctx, 1, 0, mode as u32) != OK { return TRAP; }
         let m = &*ctx.cast::<Machine<'_>>();
-        if m.scalar_await_window != 0 || m.native.asynchronous.allocations != before + 1
+        if m.repeat_admitted || m.native.asynchronous.counts() != (before.0, before.1 + 2)
             || m.turn_jobs != jobs - 1 || m.failure_pc() != 1 { return TRAP; }
         uvm_aot_return(ctx, 0)
     }
@@ -2791,9 +2781,9 @@ fn repeat_await_window_preserves_turn_limits_control_and_gc() {
         &package.functions, 0, &[Value::Bool(true)], &[], &[], &mut [], &mut [],
         0, &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi),
     ).unwrap();
-    let before = native.asynchronous.allocations;
+    let before = native.asynchronous.counts();
     poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
-    assert_eq!(native.asynchronous.allocations - before, 4);
+    assert_eq!(native.asynchronous.counts(), (before.0, before.1 + 9));
     assert!(native.asynchronous.tasks.is_empty());
 }
 
@@ -2821,16 +2811,12 @@ fn discard_await_transfers_between_sites_and_releases_old_payloads() {
             }
             return uvm_aot_await(ctx, 1, 0, 0);
         }
-        let mut previous = 0;
         for step in 0..4 {
             if uvm_aot_tick(ctx, 0, 0) != OK || uvm_aot_await(ctx, 1, 0, mode) != OK {
                 return TRAP;
             }
             let frame = &*ctx.cast::<Machine<'_>>();
-            if step >= 2 && (previous == 0 || frame.scalar_await_window + 1 != previous) {
-                return TRAP;
-            }
-            previous = frame.scalar_await_window;
+            if step >= 2 && !frame.repeat_admitted { return TRAP; }
         }
         // A different ready site must release its old managed destination
         // and all dead roots before the next iteration, even without a spill.
@@ -2839,7 +2825,7 @@ fn discard_await_transfers_between_sites_and_releases_old_payloads() {
         }
         let frame = &*ctx.cast::<Machine<'_>>();
         if frame.invocation.register_strings != 0 || frame.registers[3].is_some()
-            || frame.scalar_await_window != 0
+            || frame.repeat_admitted
             || !matches!(frame.registers[2], Some(Value::Undefined)) || frame.resume != 2
         {
             return TRAP;
@@ -2856,9 +2842,9 @@ fn discard_await_transfers_between_sites_and_releases_old_payloads() {
     ).unwrap();
     assert!(native.asynchronous.tasks[0].waiting.is_none());
     let completion = native.asynchronous.tasks[0].completion.clone();
-    let before = native.asynchronous.allocations;
+    let before = native.asynchronous.counts();
     poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
-    assert_eq!(native.asynchronous.allocations - before, 5);
+    assert_eq!(native.asynchronous.counts(), (before.0, before.1 + 11));
     assert!(native.asynchronous.tasks.is_empty());
     assert!(matches!(async_state::settlement(&completion),
         async_state::Settlement::Fulfilled(Value::Bool(true))));
@@ -3097,7 +3083,7 @@ fn timer_owner_reuses_first_ready_await_and_releases_the_callback_before_resume(
         }
         let m = &*ctx.cast::<Machine<'_>>();
         #[cfg(not(any(feature = "threading", feature = "profiling")))]
-        if compact && m.scalar_await_window != m.native.gc_scalar_await_window(0).min(m.turn_jobs) {
+        if compact && !m.repeat_admitted {
             return TRAP;
         }
         if compact && (m.registers[2].is_some() || !matches!(m.registers[3], Some(Value::Undefined))) {
@@ -3137,7 +3123,7 @@ fn timer_owner_reuses_first_ready_await_and_releases_the_callback_before_resume(
         assert_eq!(slots.as_ptr() as usize, address);
         assert!(native.asynchronous.tasks.is_empty());
         assert!(native.asynchronous.timer_root.is_none());
-        assert_eq!(native.asynchronous.allocations, 3);
+        assert_eq!(native.asynchronous.allocations, 2);
     }
 }
 
@@ -3437,12 +3423,12 @@ fn private_child_gets_the_first_repeat_only_after_real_suspension() {
         if uvm_aot_tick(ctx, 1, 0) != OK { return TRAP; }
         let m = &mut *ctx.cast::<Machine<'_>>();
         let jobs = m.turn_jobs;
-        let before = m.native.asynchronous.allocations;
+        let before = m.native.asynchronous.counts();
         m.native.async_due = Some(platform::AsyncCheckpointDue::constant(true));
         if m.await_repeat_fast(1, 0, AWAIT_READY_DISCARD) { return TRAP; }
         m.native.async_due = None;
         if !m.await_repeat_fast(1, 0, AWAIT_READY_DISCARD)
-            || m.native.asynchronous.allocations != before + 1 || m.turn_jobs + 1 != jobs
+            || m.native.asynchronous.counts() != (before.0, before.1 + 2) || m.turn_jobs + 1 != jobs
         {
             return TRAP;
         }
@@ -3471,7 +3457,8 @@ fn private_child_gets_the_first_repeat_only_after_real_suspension() {
     poll(&package, &mut [], &mut [], 0, &mut Metrics::default(), &mut 0,
         &mut native, Some(&abi)).unwrap();
     assert!(native.asynchronous.tasks.is_empty());
-    assert_eq!(native.asynchronous.allocations, 5);
+    // The callback and both completions.
+    assert_eq!(native.asynchronous.allocations, 3);
 }
 
 #[cfg(test)]
@@ -3645,7 +3632,7 @@ pub(super) fn poll_with_scratch(
                 invocation: aot::Invocation::new(0, 0, 0),
                 resume: 0,
                 turn_jobs: 0,
-                scalar_await_window: 0,
+                repeat_admitted: false,
                 base_depth: 0,
                 compiled,
                 completion: None,
@@ -3773,7 +3760,7 @@ pub(super) fn poll_with_scratch(
             invocation: aot::Invocation::new(function, pc, strings),
             resume: pc,
             turn_jobs: remaining,
-            scalar_await_window: 0,
+            repeat_admitted: false,
             base_depth: 0,
             compiled,
             completion,

@@ -576,8 +576,9 @@ adjacent await. That await takes its own registration tick and consumes
 one owner job. If the child queued a peer, the caller parks at its
 registration order behind that peer. Only the verified caller can
 read the bits. Rejection, adoption and managed results materialize
-the Promise at its original registry position. Charge one logical
-allocation and one slot throughout. Clear the link on teardown.
+the Promise at its original registry position. Charge one Promise slot
+throughout. The link is not a managed node. Count its allocation only
+if the Promise materializes. Clear the link on teardown.
 
 A child with at most 256 registers can save a single surviving scalar
 with its index and the frame length. Mixed sparse frames reserve their
@@ -666,21 +667,21 @@ shortcut. A field write cannot consume the only physical copy of a
 local needed after suspension. A cached read whose result must cross
 the boundary keeps the checked writeback path.
 
-For a sole ready owner, the post-job check may establish the first
-repeat allowance. This only covers verified scalar paths and never
-precharges a job. A child that still owes its caller a return enqueues
+For a sole ready owner, the post-job check may admit the first repeat.
+This only covers verified scalar paths and never precharges a job. A child that still owes its caller a return enqueues
 its continuation. With one independently held Promise and no tasks,
 the registry has nothing to reclaim, but registering the child must
-still invalidate the idle checkpoint. Both registration ticks and the
-allocation count saturate independently.
+still invalidate the idle checkpoint. The order counter saturates.
 
-A scalar-only edge may carry the remaining allocation allowance to another
-verified scalar-only site in the same frame. The allowance covers only
-the virtual allocations between collection checks. Control, due deadlines,
-job capacity, external storage and queue order still apply on each edge.
-Fresh admission clears the allowance. A repeat consumes two order ticks
-and one allocation with independent saturation. A saturated order cannot
-establish an idle checkpoint.
+A private wait creates no managed node or reference edge, consumed in
+place or parked. It advances the order counter only and never brings a
+collection closer. The managed allocation count covers registered
+Promises, cells and closures. A scalar-only edge may therefore carry its
+admission to another verified scalar-only site in the same frame until
+the turn ends. Control, collection pressure, due deadlines, job capacity,
+external storage and queue order still apply on each edge. Fresh
+admission revokes the earlier one. A repeat consumes two order ticks. A
+saturated order cannot establish an idle checkpoint.
 
 A fully spilled fixed `uvm_aot_await` may use bit 31 of `c` to select an
 immediate cleanup window. The source slot is in bits 7–0 of `b`. Bits

@@ -192,6 +192,9 @@ exact figure, so collection requests and quota failures happen at exactly the
 points a scan per mutation would give. Between passes, the trigger check compares
 the allocation count with a precomputed end of its quiet window: the earliest
 allocation at which the count, interval or node-quota rules could start a pass.
+An `await` of a scalar or of a private child call keeps its place in the job
+order but registers no Promise. It creates nothing to trace and does not count
+as an allocation, so a loop of ready awaits polls only as often as it allocates.
 Native code can skip a duplicate cycle poll when all incoming paths have
 already polled and no intervening operation could change the decision.
 Calls, unknown effects, handler entries and resumption break the proof.

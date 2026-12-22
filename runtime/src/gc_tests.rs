@@ -1918,3 +1918,43 @@ fn gc_gate_fast_path_matches_the_original_rule() {
     assert!(collections > 100, "{collections}");
     assert!(quiet > 10_000, "{quiet}");
 }
+
+#[test]
+fn gc_private_waits_never_poll_but_garbage_between_them_stays_bounded() {
+    let mut native = NativeState::default();
+    let keep: Vec<_> = (0..80).map(|_| array(&mut native)).collect();
+    // The first pass scans the graph, the next check derives its window.
+    native.collect_cycles();
+    assert!(!native.collect_cycles_if_needed());
+    assert!(native.gc_quiet());
+    let window = (native.gc.quiet_until, native.gc.attempts, native.asynchronous.allocations);
+    for _ in 0..100_000 {
+        assert!(native.asynchronous.consume_ready_await(None).unwrap());
+        assert!(!native.collect_cycles_if_needed());
+    }
+    assert_eq!((native.gc.quiet_until, native.gc.attempts, native.asynchronous.allocations), window);
+
+    // Every iteration drops an unreachable self-reference. Its own
+    // allocation is what makes the next pass due.
+    let mut peak = 0;
+    for _ in 0..100_000 {
+        assert!(native.asynchronous.consume_ready_await(None).unwrap());
+        cycle(&mut native);
+        native.collect_cycles_if_needed();
+        peak = peak.max(native.tracked_gc_nodes());
+    }
+    assert!(peak <= keep.len() + 2 * ALLOCATION_INTERVAL as usize, "{peak}");
+    assert!(native.gc.reclaimed >= 100_000 - 2 * ALLOCATION_INTERVAL);
+}
+
+#[test]
+fn gc_counts_a_private_call_once_it_becomes_a_promise() {
+    let mut native = NativeState::default();
+    let parent = native.asynchronous.promise().unwrap();
+    let before = (native.gc_allocations(), native.tracked_gc_nodes());
+    assert!(native.asynchronous.start_private(&parent));
+    assert_eq!((native.gc_allocations(), native.tracked_gc_nodes()), before);
+    let child = native.asynchronous.materialize_private(false);
+    assert_eq!((native.gc_allocations(), native.tracked_gc_nodes()), (before.0 + 1, before.1 + 1));
+    drop(child);
+}
