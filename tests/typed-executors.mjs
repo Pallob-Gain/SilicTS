@@ -46,13 +46,15 @@ export async function compareTyped(t, fixture, expected, inspect, trap, afterBud
 	await buildAot({ input, output, clang }, { quiet: true, build: false });
 	assert.deepEqual(check(output, ['--budget', '1000000'], expected, trap), interpreted, 'budgeted AOT vs interpreter');
 	assert.deepEqual(check(output, [], expected, trap), interpreted, 'dual AOT vs interpreter');
-	if (afterBudgeted) await afterBudgeted({ input, output, runtime: app.runtime, clang, check, interpreted, fixed });
+	const builds = { input, output, runtime: app.runtime, clang, check, interpreted, fixed };
+	await compareCountdown(builds, expected, trap);
+	if (afterBudgeted) await afterBudgeted(builds);
 }
 
 // Production firmware counts down and polls in place. Its instruction count
 // lacks native charges. Everything else, including the failure, must agree.
-export async function compareCountdown({ input, output, clang, interpreted, fixed }, expected, trap) {
-	const emitIr = join(dirname(input), 'countdown.ll');
+export async function compareCountdown({ input, clang, interpreted, fixed }, expected, trap) {
+	const emitIr = join(dirname(input), 'countdown.ll'), output = join(dirname(input), process.platform === 'win32' ? 'countdown.exe' : 'countdown');
 	await buildAot({ ...parseAot([input, '--fixed-shape']), output, clang, emitIr, checkpointCountdown: true, ...fixed }, { quiet: true, build: false });
 	const failures = frames => frames.map(frame => frame.failure);
 	assert.deepEqual(failures(check(output, [], expected, trap)), failures(interpreted), 'countdown AOT vs interpreter');
