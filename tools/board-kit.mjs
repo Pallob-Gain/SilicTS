@@ -208,9 +208,11 @@ export function analyze(config, dir, separate) {
 	requireKit(!separate || !Object.keys(own).length, 'This session already has its own references');
 	const captures = separate ?? own;
 	const references = referenceFloors(captures, Object.fromEntries(config.suites.map(({ name }) => [name, data[name][0]])));
-	const floors = Object.fromEntries([...new Set([...Object.keys(config.floors ?? {}), ...Object.keys(references.floors)])]
-		.map(column => [column, { ...config.floors?.[column], ...references.floors[column] }]));
-	const report = analyzeSession({ ...config, floors }, data);
+	// A column holds either these captures or configured values, never both.
+	const report = analyzeSession({ ...config, floors: { ...config.floors, ...references.floors } }, data);
+	const configured = Object.keys(config.floors ?? {}).filter(column => Object.keys(config.floors[column]).length);
+	const replaced = configured.filter(column => Object.hasOwn(references.floors, column));
+	report.configuredFloors = { used: configured.filter(column => !replaced.includes(column)), replaced };
 	if (Object.keys(captures).length) report.references = { ids: Object.keys(captures), sameSession: !separate,
 		forced: references.forced, controls: references.controls, reportOnly: references.reportOnly };
 	report.attribution = {};

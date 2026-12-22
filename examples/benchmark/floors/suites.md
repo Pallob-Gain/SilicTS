@@ -33,7 +33,9 @@ In a board session, list the suites or controls under `references` in the board 
 node tools/board-kit.mjs analyze --config CONFIG.json --session SESSION --references out/reference-captures
 ```
 
-The report then says that the captures come from outside the session. A different result, case list or round count refuses the capture. So does a missing or repeated `REFERENCE` line, because the variants of a control print the same results.
+A capture replaces the whole reference column of `floors` in the configuration, so a column never mixes this session with older values. The report names the columns that still hold configured values.
+
+For separate captures the report says that they come from outside the session. A different result, case list or round count refuses the capture. So does a missing or repeated `REFERENCE` line, because the variants of a control print the same results.
 
 ## What stays in the loop
 

@@ -291,10 +291,15 @@ function renderRoadmap(lines, { byStage, historical, referenced = [] }) {
 }
 
 const floorTitles = { c: 'C', cppInt: 'C++ int', cppDouble: 'C++ double', cppTyped: 'Same types', cppTypedClang: 'Same types Clang' };
-function renderReferences(lines, references) {
+function renderReferences(lines, { references, configuredFloors: { used = [], replaced = [] } = {} }) {
+	if (!references && !used.length) return;
+	lines.push('', '## C and C++ references');
+	const titles = columns => columns.map(column => floorTitles[column] ?? column).join(', ');
+	if (used.length) lines.push('', '**Configured columns ' + titles(used) + ' hold values from earlier runs.** No image of this session measured them.');
 	if (!references) return;
 	const { ids, sameSession, forced, reportOnly } = references;
-	lines.push('', '## C and C++ references', '', (sameSession ? 'These images ran in this session on the same board. ' :
+	if (replaced.length) lines.push('', 'The images below fill ' + titles(replaced) + '. The configured values of these columns were ignored.');
+	lines.push('', (sameSession ? 'These images ran in this session on the same board. ' :
 		'**These captures come from outside this session.** ') + 'Every result and case list matched. ' +
 		'Images ' + ids.join(', ') + '.');
 	for (const [name, reason] of Object.entries(reportOnly))
@@ -333,7 +338,7 @@ export function renderReport(report) {
 		}
 		if (report.ng3.psram?.workerFailure) lines.push('', 'The worker failure interrupted the owner loop.');
 	}
-	renderReferences(lines, report.references);
+	renderReferences(lines, report);
 	if (Object.keys(report.controls ?? {}).length) {
 		const measured = report.references?.controls ?? {};
 		const columns = floorNames.filter(column => Object.values(measured).some(item => Object.hasOwn(item, column)));

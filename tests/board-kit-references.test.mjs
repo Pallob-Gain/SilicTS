@@ -118,15 +118,15 @@ test('reference images record the effective compiler flags and every included so
 });
 
 // One complete synthetic session. No image or device exists for it.
-function session(t, references) {
+function session(t, references, extra, suites = []) {
 	const dir = mkdtempSync(join(tmpdir(), 'silicts-references-'));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const config = { wave: 10, freeze: 'references', board: { profile: 'ES3C28P', port: 'COM46' }, references,
 		commits: { control: 'b'.repeat(40), candidate: 'a'.repeat(40) }, controls: ['dispatch'],
 		workloads: [{ name: 'timers', source: 'examples/timers/main.ts', durationSec: 30, profileIntervalMs: 1000 }],
 		suites: [{ name: 'async', source: 'examples/benchmark/async.ts', rounds: [2, 26],
-			final: 'BENCH 27 async-steady-us', timeoutSec: 300 }] };
-	const { images, batches: [batch], probes, workloads: [work] } = plan(config);
+			final: 'BENCH 27 async-steady-us', timeoutSec: 300 }, ...suites], ...extra };
+	const { images, batches, probes, workloads: [work] } = plan(config);
 	const seal = { config: sha256(JSON.stringify(config)), restored: true, images: {},
 		drift: { historical: { passed: true }, repeat: { passed: true } } };
 	function record(id, name, bytes, extra) {
@@ -135,9 +135,10 @@ function session(t, references) {
 		writeFileSync(join(dir, file), bytes);
 		writeFileSync(join(dir, id + '.json'), JSON.stringify({ name, file, binary, sha256: sha256(bytes), commit: images.get(name).commit }));
 	}
-	const suite = us => Array.from({ length: 27 }, (_, i) => referenceSuites.async.cases.map(key =>
+	const suite = (name, us) => Array.from({ length: 27 }, (_, i) => referenceSuites[name].cases.map(key =>
 		'BENCH ' + (i + 1) + ' ' + key + ' ' + us).join('\n')).join('\n') + '\n';
-	for (const [i, name] of batch.images.entries()) record(batch.name + '-' + i, name, suite(i === 0 || i === 3 ? 4 : 2));
+	for (const batch of batches) for (const [i, name] of batch.images.entries())
+		record(batch.name + '-' + i, name, suite(batch.name, i === 0 || i === 3 ? 4 : 2));
 	const memory = (free, largest) => 'console.info: Physical memory bytes: internal_free=' + free + ' largest=' + largest +
 		' minimum=' + free + ' psram_free=900 main_stack_min_free=70\n';
 	record('timers-0', work.images[0], memory(500, 300) + memory(480, 280), { applicationBytes: 1000, audio: false });
@@ -184,6 +185,29 @@ test('a session fills suite and control columns from its own references', t => {
 	assert.match(text, /\| timers \| 1000 → 900 \| — → 5 \|/);
 	assert.match(text, /network 0 — → 640, thread 7 — → 1200/);
 	assert.throws(() => analyze(config, dir, {}), /already has its own/);
+});
+
+test('a column never mixes these references with configured values', t => {
+	const extended = { name: 'extended', source: 'examples/benchmark/extended.ts', rounds: [2, 26],
+		final: 'BENCH 27 async-for-await', timeoutSec: 300 };
+	const floors = { c: { 'extended:map-set-8': 100 }, cppTyped: { 'extended:map-set-8': 96 }, cppInt: {} };
+	const { config, dir } = session(t, [], { floors }, [extended]), folder = join(dir, 'captures');
+	const before = analyze(config, dir);
+	assert.deepEqual(before.configuredFloors, { used: ['c', 'cppTyped'], replaced: [] });
+	assert.equal(before.suites[1].cases['map-set-8'].floors.c.candidate, 4.8);
+	assert.match(renderReport(before), /Configured columns C, Same types hold values from earlier runs/);
+
+	// This capture fills the C column of async only. The older extended value must go.
+	mkdirSync(folder);
+	writeFileSync(join(folder, 'async-c.log'), capture('async', 'c', () => 48));
+	const report = analyze(config, dir, readReferences(folder));
+	assert.deepEqual(report.configuredFloors, { used: ['cppTyped'], replaced: ['c'] });
+	assert.equal(report.suites[0].cases['async-short-us'].floors.c.candidate, 10);
+	assert.equal(report.suites[1].floors.c, undefined);
+	assert.equal(report.suites[1].cases['map-set-8'].floors.cppTyped.candidate, 5);
+	const text = renderReport(report);
+	assert.match(text, /Configured columns Same types hold/);
+	assert.match(text, /below fill C\. The configured values of these columns were ignored/);
 });
 
 test('captures from outside a session are read by image name and labelled', t => {
