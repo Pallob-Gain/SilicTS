@@ -9,6 +9,9 @@ const sizes = names => [8, 64, 256].flatMap(size => names.map(name => name + '-'
 const repeat = names => names.map(name => name + '+forced');
 const hoistedMain = ['class-field-read', 'object-field-read', 'string-concat', 'map-get', 'class-allocation', 'json-parse', 'json-typed'];
 const hoistedExtended = ['class-local-read', 'generator-for-of'];
+const asyncCases = ['async-first-us', 'async-short-us', 'async-steady-us'];
+const lowerBound = 'The references resume a small state machine or coroutine from a job queue. ' +
+	'They have no Promise objects, no owner wake and no timer between rounds.';
 
 // SilicTS moves the work of the `hoisted` cases out of their loops, and the
 // plain rows do too. The `forced` rows repeat that work on every iteration.
@@ -29,12 +32,11 @@ export const referenceSuites = {
 			...[32, 128, 1024].flatMap(bytes => ['json-parse-' + bytes + 'B', 'json-typed-' + bytes + 'B']),
 			'generator-for-of', 'async-for-await'],
 		hoisted: hoistedExtended, forced: repeat(hoistedExtended),
+		reportOnly: { cases: ['async-for-await'], reason: lowerBound },
 		roundTime: true, cxx: 'c++20',
 	},
 	async: {
-		cases: ['async-first-us', 'async-short-us', 'async-steady-us'], cxx: 'c++20',
-		reportOnly: 'The references resume a small state machine or coroutine from a job queue. ' +
-			'They have no Promise objects, no owner wake and no timer between rounds.',
+		cases: asyncCases, cxx: 'c++20', reportOnly: { cases: asyncCases, reason: lowerBound },
 	},
 };
 
@@ -130,6 +132,7 @@ export function analyzeReference(bytes, id) {
 
 // Turn captures into the `floors` option of the analysis. `measured` maps each
 // SilicTS suite to one of its runs. A different case set refuses the capture.
+// Report-only rows keep their ratios but enter no mean.
 export function referenceFloors(captures, measured) {
 	const floors = {}, forced = {}, controls = {}, reportOnly = {};
 	for (const [id, run] of Object.entries(captures)) {
@@ -145,7 +148,7 @@ export function referenceFloors(captures, measured) {
 			throw new Error('Reference ' + id + ' measures a different case set');
 		for (const key of suite.cases) (floors[column] ??= {})[name + ':' + key] = run.cases[key].cycles;
 		for (const key of suite.forced ?? []) ((forced[name] ??= {})[key] ??= {})[column] = run.cases[key].cycles;
-		if (suite.reportOnly) reportOnly[name] = suite.reportOnly;
+		for (const key of suite.reportOnly?.cases ?? []) reportOnly[name + ':' + key] = suite.reportOnly.reason;
 	}
 	return { floors, forced, controls, reportOnly };
 }

@@ -126,7 +126,7 @@ function sensitivity(keys, cases) {
 }
 
 function compareRuns(suite, runs, options) {
-	const { name } = suite, { aliases, gates = [], frequent = [], floors = {} } = options;
+	const { name } = suite, { aliases, gates = [], frequent = [], floors = {}, reportOnly = {} } = options;
 	const threshold = options.noise?.absoluteUs ?? 0.1;
 	if (!Number.isFinite(threshold) || threshold < 0) throw new Error('Invalid absolute timing threshold');
 	if (![2, 4].includes(runs.length)) throw new Error('Expected an AB pair or ABBA');
@@ -161,7 +161,8 @@ function compareRuns(suite, runs, options) {
 		}
 		cases[key] = { control, candidate, ratio, delta: candidate.inclusive - control.inclusive,
 			percent: ratio === null ? null : (ratio - 1) * 100, belowThreshold, floors: against,
-			frequent: frequent.some(match), flagged, firstUse, unconfirmed: signal !== repeat };
+			frequent: frequent.some(match), flagged, firstUse, unconfirmed: signal !== repeat,
+			reportOnly: Object.hasOwn(reportOnly, id) };
 		const limits = gates.filter(g => match(g.case));
 		for (const gate of limits) {
 			const limit = Math.min(...limits.map(g => g.cycles));
@@ -171,7 +172,8 @@ function compareRuns(suite, runs, options) {
 	}
 	const byFloor = Object.create(null);
 	for (const column of floorNames) {
-		const items = Object.values(cases).map(row => row.floors[column]).filter(Boolean);
+		// A lower bound cannot support a mean.
+		const items = Object.values(cases).filter(row => !row.reportOnly).map(row => row.floors[column]).filter(Boolean);
 		if (items.length) byFloor[column] = { count: items.length, control: geometric(items.map(x => x.control)),
 			candidate: geometric(items.map(x => x.candidate)) };
 	}
@@ -302,8 +304,10 @@ function renderReferences(lines, { references, configuredFloors: { used = [], re
 	lines.push('', (sameSession ? 'These images ran in this session on the same board. ' :
 		'**These captures come from outside this session.** ') + 'Every result and case list matched. ' +
 		'Images ' + ids.join(', ') + '.');
-	for (const [name, reason] of Object.entries(reportOnly))
-		lines.push('', 'The ' + name + ' references are **report only**. ' + reason);
+	for (const reason of new Set(Object.values(reportOnly))) {
+		const ids = Object.keys(reportOnly).filter(id => reportOnly[id] === reason);
+		lines.push('', 'The references of ' + ids.join(', ') + ' are **report only** and enter no mean. ' + reason);
+	}
 	for (const [name, rows] of Object.entries(forced)) {
 		const columns = floorNames.filter(column => Object.values(rows).some(row => Object.hasOwn(row, column)));
 		lines.push('', 'SilicTS moves the work of these ' + name + ' cases out of its loop. The references repeated it on every iteration ' +
@@ -456,7 +460,7 @@ export function renderReport(report) {
 			'|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|');
 		for (const [name, item] of Object.entries(suite.cases)) {
 			if (item === row || item.candidate.cycles === null) continue;
-			const notes = [item.frequent && 'frequent', item.flagged && 'regression', item.firstUse && 'first use',
+			const notes = [item.frequent && 'frequent', item.reportOnly && 'reference is a lower bound', item.flagged && 'regression', item.firstUse && 'first use',
 				item.belowThreshold && '**small repeated slowdown**', item.unconfirmed && 'unconfirmed'].filter(Boolean);
 			lines.push('| ' + [name, spread(item.control), spread(item.candidate), signed(item.delta), percent(item.percent), fmt(item.candidate.cycles),
 				...floorNames.map(k => fmt(item.floors[k]?.candidate)), pair(item.control.round1, item.candidate.round1),

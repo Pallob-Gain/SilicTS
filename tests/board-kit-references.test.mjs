@@ -57,7 +57,7 @@ test('references fill the floor columns and keep forced rows out of every ratio'
 	assert.equal(Object.keys(references.floors.c).some(key => key.includes('forced') || key.includes('round-ms')), false);
 	assert.deepEqual(references.forced.main['map-get+forced'], { c: 60 });
 
-	const report = analyzeSession({ suites: [{ name: 'main' }, { name: 'async' }], floors: references.floors },
+	const report = analyzeSession({ suites: [{ name: 'main' }, { name: 'async' }], ...references },
 		{ main: [silicts, silicts], async: [slow, slow] });
 	report.references = { ids: ['main-c', 'async-c'], sameSession: true, ...references };
 	const row = report.suites[0].cases['direct-call'];
@@ -68,11 +68,24 @@ test('references fill the floor columns and keep forced rows out of every ratio'
 	assert.deepEqual(report.roadmap.referenced.map(item => item.case), ['byte-scan', 'stepped-int16-sum', 'pcm-level']);
 	const text = renderReport(report);
 	assert.match(text, /ran in this session/);
-	assert.match(text, /async references are \*\*report only\*\*/);
+	// A lower bound keeps its ratios and gives no mean.
+	assert.equal(report.suites[1].floors.c, undefined);
+	assert.match(text, /references of async:async-first-us, async:async-short-us, async:async-steady-us are \*\*report only\*\*/);
+	assert.match(text, /\| async-steady-us \|.*\| 10 \|.*reference is a lower bound \|/);
 	assert.match(text, /\| json-parse\+forced \| 60 \|/);
 	assert.match(text, /NG1 3× comparisons/);
 	assert.doesNotMatch(text, /Historical C estimate/);
 	assert.match(renderReport({ ...report, references: { ...report.references, sameSession: false } }), /outside this session/);
+});
+
+test('the async iterator of the extended suite is report only as well', () => {
+	const extended = program('extended', key => key === 'async-for-await' ? 50 : 1);
+	const references = referenceFloors({ 'extended-c': analyzeReference(capture('extended', 'c', () => 60), 'extended-c') }, { extended });
+	const report = analyzeSession({ suites: [{ name: 'extended' }], ...references }, { extended: [extended, extended] });
+	const [suite] = report.suites;
+	assert.equal(suite.cases['async-for-await'].floors.c.candidate, 200);
+	assert.equal(suite.floors.c.count, referenceSuites.extended.cases.length - 1);
+	assert.ok(Math.abs(suite.floors.c.candidate - 4) < 1e-9);
 });
 
 test('a reference with another case set is refused', () => {

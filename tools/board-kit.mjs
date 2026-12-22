@@ -209,7 +209,7 @@ export function analyze(config, dir, separate) {
 	const captures = separate ?? own;
 	const references = referenceFloors(captures, Object.fromEntries(config.suites.map(({ name }) => [name, data[name][0]])));
 	// A column holds either these captures or configured values, never both.
-	const report = analyzeSession({ ...config, floors: { ...config.floors, ...references.floors } }, data);
+	const report = analyzeSession({ ...config, floors: { ...config.floors, ...references.floors }, reportOnly: references.reportOnly }, data);
 	const configured = Object.keys(config.floors ?? {}).filter(column => Object.keys(config.floors[column]).length);
 	const replaced = configured.filter(column => Object.hasOwn(references.floors, column));
 	report.configuredFloors = { used: configured.filter(column => !replaced.includes(column)), replaced };
