@@ -358,7 +358,7 @@ export function validateFirmwareEntryScratch(manifest, description, symbols) {
 // enters through one event path. The checked UVM40 description counts what
 // can use each (ownerTurn: async and thread imports, bindings, callbacks).
 // Native libraries may register asynchronous bindings, so any library keeps
-// the completion bridge. Missing counts, VM builds and legacy lowering keep
+// the completion bridge. Missing counts and VM builds keep
 // everything. Fixed firmware charges instructions only for a reader: the
 // test-mode snapshot and profiling, which both read console input.
 export function firmwareOwnerTurn(lowering, description, nativeLibraries, consoleInput) {
@@ -496,7 +496,7 @@ export function firmwareBlockReuse(profile, selected) {
 // readAotLowering verifies the typed ABI against the exact fixed UVM40 package. Its
 // description covers every function, including callbacks and cold branches.
 // Only explicit VALUE_OPs use these descriptor, class and private-slot paths.
-// Missing metadata, VM builds and legacy lowering retain the full dispatcher.
+// Missing metadata and VM builds retain the full dispatcher.
 export function firmwareFixedObjectFeatures(lowering, valueOperations) {
 	if (lowering?.aotAbiVersion !== TYPED_AOT_ABI_VERSION || !validSelectors(valueOperations)) return [];
 	return exclusions(valueOperations, 'fixed-data-properties', [
@@ -515,8 +515,8 @@ export const MATH_GROUPS = Object.freeze([
 ]);
 
 // The math selection of the verified fixed dispatcher: `core` keeps `math`,
-// `groups` the out-of-line groups its package selects. Missing metadata, VM
-// builds and legacy lowering keep every group.
+// `groups` the out-of-line groups its package selects. Missing metadata and
+// VM builds keep every group.
 export function firmwareFixedMath(lowering, operations) {
 	if (lowering?.aotAbiVersion !== TYPED_AOT_ABI_VERSION || !validSelectors(operations))
 		return { core: true, groups: MATH_GROUPS.map(([name]) => name) };
@@ -585,7 +585,7 @@ function verifiedSectionCounts(lowering, counts) {
 }
 
 // The sections the verified fixed image omits, in FIXED_SECTIONS order.
-// Missing or malformed counts, VM builds and legacy lowering keep every reader.
+// Missing or malformed counts and VM builds keep every reader.
 export function firmwareFixedSections(lowering, description) {
 	const counts = description?.fixedSections;
 	if (!verifiedSectionCounts(lowering, counts)) return { version: 1, omitted: [] };
