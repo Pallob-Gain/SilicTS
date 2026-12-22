@@ -235,12 +235,13 @@ mod tests {
         let p = program(store(7, 0), &[F32, Some(5)], vec![F32], Absent, Present);
         let ir = emitted(&p, 4, true);
         assert!(ir.contains("%exact_1 = icmp eq i32 %held_bits_1, %given_bits_1"));
-        assert!(ir.contains("%nans_1 = and i1 %held_nan_1, %given_nan_1"));
+        assert!(ir.contains("%nans_1 = and i1 %held_nan_1, %given_nan_1\n  %same_1 = or i1 %exact_1, %nans_1\n"));
         assert!(ir.contains("%kept_1 = select i1 %same_1, i32 %held_bits_1, i32 %given_bits_1"));
         assert!(!ir.contains("fcmp oeq") && !ir.contains("fcmp une"));
         let p = program(store(4, 0), &[NUMBER, Some(5)], vec![NUMBER], Absent, Present);
         let ir = emitted(&p, 4, true);
         assert!(ir.contains("%exact_1 = icmp eq i64 %held_bits_1, %given_bits_1"));
+        assert!(ir.contains("%same_1 = or i1 %exact_1, %nans_1\n"));
         assert!(ir.contains("store i64 %kept_1, ptr %state_1, align 4"));
     }
 

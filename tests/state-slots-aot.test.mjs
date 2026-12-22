@@ -61,24 +61,25 @@ test('scalar states refresh their readers exactly once per real change', { skip 
 			<Button onClick={()=>{whole.value=whole.value;flag.value=flag.value;byte.value=250;short.value=-7;}}>Same</Button>
 			<Button onClick={()=>{whole.value++;whole.value+=2;}}>Count</Button>
 			<Button onClick={()=>flag.value=!flag.value}>Flag</Button>
-			<Button onClick={()=>single.value=0.0/(single.value-single.value)}>NaN</Button>
+			<Button onClick={()=>{single.value=0.0/(single.value-single.value);wide.value=0.0/(wide.value-wide.value);}}>NaN</Button>
 			<Button onClick={()=>wide.value=wide.value*-1.0}>Sign</Button>
 			<Button onClick={()=>{byte.value+=10;short.value=short.value*-1;}}>Narrow</Button>
 			<Button onClick={()=>{whole.value=9;whole.value=3;}}>Return</Button>
+			<Button onClick={()=>{single.value=-single.value;wide.value=-wide.value;}}>Negate</Button>
 		</View>;`),
-	['click 8', 'click 9', 'click 10', 'click 11', 'click 11', 'click 12', 'click 12', 'click 13', 'click 14', 'reset', 'click 8']);
+	['click 8', 'click 9', 'click 10', 'click 12', 'click 12', 'click 11', 'click 11', 'click 15', 'click 13', 'click 14', 'reset', 'click 8']);
 	for (const frame of frames) assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
 	const texts = at => frames[at].widgets.slice(1, 7).map(widget => widget.text);
 	assert.deepEqual(texts(0), ['0', 'on', '1.5', 'Infinity', '250', '-7']);
-	assert.deepEqual(texts(8), ['3', 'off', 'NaN', 'Infinity', '4', '7']);
-	assert.deepEqual(texts(10), texts(0));
-	// Equal values, a second NaN and an intermediate change refresh what
-	// the interpreter refreshes. A zero with another sign is a change.
+	assert.deepEqual(texts(9), ['3', 'off', 'NaN', 'NaN', '4', '7']);
+	assert.deepEqual(texts(11), texts(0));
+	// Equal values and an intermediate change refresh what the interpreter
+	// refreshes. A zero with another sign is a change.
 	assert.equal(refreshed(frames)[1], 0);
-	assert.equal(refreshed(frames)[4], 1);
-	assert.equal(refreshed(frames)[5], 0);
-	assert.deepEqual(refreshed(frames).slice(6, 8), [1, 1]);
-	assert.equal(refreshed(frames)[8], 3);
+	assert.deepEqual(refreshed(frames).slice(4, 6), [1, 1]);
+	assert.equal(refreshed(frames)[9], 3);
+	// A second NaN is no change, not even the negated one with other bits.
+	assert.deepEqual(refreshed(frames).slice(6, 9), [2, 0, 0]);
 	assert.equal(calls(ir, 'load_state'), 0, ir);
 	assert.equal(calls(ir, 'store_state'), 0, ir);
 });
