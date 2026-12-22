@@ -24,7 +24,15 @@ function inspect(source) {
 		});
 	};
 	const targets = name => body(name).filter(i => i.op === OP.CALL).map(i => functions[i.b].name.replace(/_\d+$/, ''));
-	return { body, targets, functions };
+	// The methods whose body stands at the call. A copied instruction keeps
+	// the source position it has in the method.
+	const expanded = name => {
+		const at = ({ line, column }) => line + ':' + column;
+		const own = new Set(functions.find(f => f.name === name).positions.map(at));
+		return functions.filter(f => f.name !== name && f.positions.some(p => own.has(at(p))))
+			.map(f => f.name.replace(/_\d+$/, ''));
+	};
+	return { body, targets, expanded, functions };
 }
 
 const factorySelections = `
@@ -673,7 +681,8 @@ test('escaping callbacks copy a stable receiver while escaping objects keep chec
 		console.log(f(), f(), get()===state);`);
 	assert.ok(!body('capture').some(i => i.op === OP.CELL_GET));
 	assert.ok(body('capture').some(i => i.op === OP.CLOSURE));
-	assert.ok(body('get').some(i => i.op === OP.CELL_GET));
+	// The constant itself needs no cell. Its object stays observable.
+	assert.ok(!body('get').some(i => [OP.CELL_GET, OP.FIELD_GET, OP.FIELD_SET].includes(i.op)));
 });
 
 const stableAliases = `
@@ -832,17 +841,21 @@ function checkProjected(fixture) {
 
 test('twelve assigned classes share data across methods and getters or use three tables if observed', () => {
 	const fixture = readFileSync(new URL('./fixtures/receiver-families.ts', import.meta.url), 'utf8');
-	const { body, targets } = checkProjected(fixture);
-	assert.deepEqual(targets('measure'), ['Base_read', 'Middle_read', 'Base_offset', 'Last_offset']);
+	const { body, targets, expanded } = checkProjected(fixture);
+	assert.deepEqual(targets('measure'), []);
+	assert.deepEqual(expanded('measure').sort(), ['Base_offset', 'Base_read', 'Last_offset', 'Middle_read']);
 	assert.ok(!body('measure').some(i => i.op === OP.INVOKE_METHOD));
 });
 
 test('twelve distinct assigned overrides project once or share a window when identity escapes', () => {
 	const fixture = readFileSync(new URL('./fixtures/receiver-distinct.ts', import.meta.url), 'utf8');
-	const { body, targets } = checkProjected(fixture);
+	const { body, targets, expanded } = checkProjected(fixture);
 	const code = body('measure'), calls = code.filter(i => i.op === OP.CALL);
-	assert.equal(calls.length, 12);
-	assert.equal(new Set(targets('measure')).size, 12);
+	// The growth limit stops the expansion before the last override.
+	const bodies = expanded('measure').filter(n => n.endsWith('_read'));
+	assert.ok(bodies.length && calls.length);
+	assert.equal(calls.length + bodies.length, 12);
+	assert.equal(new Set([...targets('measure'), ...bodies]).size, 12);
 	assert.equal(new Set(calls.map(i => i.start)).size, 1);
 	assert.equal(new Set(calls.map(i => i.dest)).size, 1);
 	assert.ok(!code.some(i => i.op === OP.INVOKE_METHOD));
@@ -1842,13 +1855,14 @@ console.log(retained(0),retained(1));
 `;
 
 test('retained machine classes preserve indexed reads and current override targets', () => {
-	const { body, targets } = inspect(machineRetained);
+	const { body, targets, expanded } = inspect(machineRetained);
 	assert.ok(body('retained').some(i => i.op === OP.SEQ_GET));
 	assert.ok(body('retained').some(i => i.op === OP.SEQ_SET));
 	assert.ok(body('retained').some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
 	assert.ok(!body('retained').some(i => i.op === OP.INVOKE_METHOD));
-	assert.deepEqual(targets('retained').filter(n => n.endsWith('_read')).sort(),
-		['Measure_read','Measure_read','ScaledMeasure_read','ScaledMeasure_read']);
+	// The read before the loop is a call. The loop contains both bodies.
+	assert.deepEqual(targets('retained').filter(n => n.endsWith('_read')).sort(), ['Measure_read','ScaledMeasure_read']);
+	assert.deepEqual(expanded('retained').filter(n => n.endsWith('_read')).sort(), ['Measure_read','ScaledMeasure_read']);
 });
 
 test('a retained alias still points at its original object after replacement', t =>
