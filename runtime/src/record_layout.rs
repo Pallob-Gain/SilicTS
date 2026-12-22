@@ -650,7 +650,7 @@ impl Mixed {
     }
     // Preflight generic writes with the same rules as set(), before a
     // bulk operation or cached replacement can mutate any visible field.
-    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id")))]
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-class-id", feature = "fixed-no-property-set")))]
     pub(super) fn accepts(&self, index: usize, value: &Value) -> bool {
         let kind = self.layout.fields[index].kind;
         kind == 13 || value_bits(value, kind).is_some_and(|bits| canonical_bits(kind, bits))
