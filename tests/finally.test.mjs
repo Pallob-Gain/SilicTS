@@ -223,7 +223,11 @@ test('finally keeps protected-depth, register and unsupported-source boundaries 
 		assert.equal(result.status, 1); assert.equal(result.replies[0].failure.kind, 'exception');
 		assert.throws(() => compile(nested(count + 1, combined)), /32 nested|protected.*depth/i);
 	}
-	assert.throws(() => compile(`try{}finally{${'console.log(1);'.repeat(300)}}`), /registers after register allocation; the limit is 256/);
+	// Values with disjoint lives share registers. Values that are all live cannot.
+	compile(`try{}finally{${'console.log(1);'.repeat(300)}}`);
+	const values = Array.from({ length: 300 }, (_, i) => 'v' + i);
+	assert.throws(() => compile(`try{}finally{${values.map(name => `const ${name}=Date.now();`).join('')}${values.map(name => `console.log(${name});`).join('')}}`),
+		/registers after register allocation; the limit is 256/);
 	for (const statement of ['break outer;', 'continue outer;'])
 		assert.throws(() => compile(`while(true){try{}finally{${statement}}}`), /enclosing (?:iteration )?statement|Unknown enclosing label/);
 	assert.throws(() => compile('try{let scoped=1;}finally{console.log(scoped);}'), /Cannot find name/);
