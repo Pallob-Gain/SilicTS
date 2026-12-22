@@ -2,7 +2,7 @@
 
 # References for the JSON, record and memory controls
 
-These C and C++ programs repeat four SilicTS controls. They share [floor.h](floor.h) and the build settings of [the suite references](suites.md), with C11 and C++17.
+These C and C++ programs repeat five SilicTS controls. They share [floor.h](floor.h) and the build settings of [the suite references](suites.md), with C11 and C++17.
 
 | SilicTS control | References | Cases |
 | --- | --- | --- |
@@ -10,12 +10,14 @@ These C and C++ programs repeat four SilicTS controls. They share [floor.h](floo
 | [records.ts](../records.ts) | [records.c](records.c), [records.cpp](records.cpp) | `record-create-nested`, `record-read-nested`, `interface-dispatch` |
 | [typed-memory.ts](../typed-memory.ts) | [typed-memory.c](typed-memory.c), [typed-memory.cpp](typed-memory.cpp) | `u8-set-1024`, `u8-copy-loop-1024`, `u8-sum-1024`, `map-int-update`, `set-int-update`, `map-string-update`, `set-string-update` |
 | [json-stringify.ts](../json-stringify.ts) | [json-stringify.c](json-stringify.c), [json-stringify.cpp](json-stringify.cpp) | `stringify-plain`, `stringify-escaped` |
+| [functions.ts](../functions.ts) | [functions.cpp](functions.cpp) | 33 loops over texts, lists, records, class fields and module variables |
 
 Each program runs 27 rounds and prints one `CHECK` per case. The board kit computes the same values in JavaScript and refuses a capture with any other result. Times include the loop. Setup and verification stay outside. The `u8-*` cases report one pass over 1,024 bytes.
 
 ## Differences
 
 - **Safety.** The references have no automatic bounds checks, quotas or cancellation checkpoints.
+- **Ordinary code.** `functions.cpp` uses standard containers and passes them by reference. No function is inlined into its caller. `at()` checks the index in `char-index` and `list-index`. ESP-IDF builds without exceptions, so `try-catch` has only the condition there. Barriers keep loops that GCC would replace with a formula.
 - **Names in records.** C counts the owners of each name, like SilicTS. C++ copies the name into the record. The names fit its inline storage, so the copy allocates nothing.
 - **Nested records.** Both allocate the record and its position separately. Replacing a ring entry frees the old pair inside the timer.
 - **Dispatch.** C stores a function pointer in each shape. C++ uses virtual methods, which load a table first. Neither compiler can see the receivers.
