@@ -19,7 +19,7 @@ are historical. Evaluate table growth separately.
 
 **Status (2026-12-14).** The plan was adopted on 2026-12-14: NG1–NG10 are the
 execution order in the [roadmap](roadmap.md#execution-order-from-2026-12-14-ng1-to-ng10),
-and [NEXT.md](NEXT.md#current-task-ng1-integer-loop-nests) makes NG1 the current task.
+and [NEXT.md](checkpoints.md#current-task-ng1-integer-loop-nests) makes NG1 the current task.
 The roadmap's [traceability table](roadmap.md#where-the-s2a-to-s5-work-now-lives) is
 authoritative for which stage carries each original S2a–S5 requirement; each stage in
 section 5 also carries its rows there. NG1 is implemented; its board A/B ran on the COM8

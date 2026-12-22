@@ -4,7 +4,7 @@
 user's guideline and is binding. The second part lists how the lead reads the points
 the guideline leaves open. The [numeric folder](numeric/README.md) turns
 both into the normative specification and the N1 migration plan; where its
-`decisions.md` refines a row below, it gives the evidence. Until N1 lands,
+`decisions.md` refines a row below, it gives the evidence. N1 has landed.
 [numeric-types.md](../../numeric-types.md) describes the current behaviour.
 
 With the guideline the user added: the primitive types should work like C++; keep the

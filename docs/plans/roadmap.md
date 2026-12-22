@@ -74,7 +74,7 @@ In the latest extended comparison, 256-key Map and Set insertion took
 51.6% and 58.0% less time. Public cursor medians at 64 and 256 keys
 rose by 0.0705 and 0.012 µs per key. The 1 KiB raw and typed JSON
 medians improved 3.8% and 0.5%. Two of ten absolute limits passed.
-[Resume here](NEXT.md#start-here-on-dev_pending) for the remaining
+[Resume here](NEXT.md#start-here-on-dev_claude) for the remaining
 work and production constraints.
 
 ### Measured status after session 77 (2026-12-20 UTC)
@@ -150,8 +150,9 @@ The [Music measurements](native-integration-results.md#music-command-latency)
 isolate console ordering from the queue check and frame preparation.
 Preserve reaction order and bound time between frames. No scheduler
 or FreeRTOS configuration changed.
-A true end-to-end audio claim still needs a driver underrun counter
-and a separate physical latency measurement.
+The driver counts missed descriptor refills during playback and logs
+them when a stream drains. A true end-to-end audio claim still needs
+that count from a playback run and a separate physical latency measurement.
 
 ### Combined NG8 and NG4 checkpoint (2026-12-20)
 
@@ -213,7 +214,7 @@ as a control while reducing small-table setup and mutation costs.
 [Session 49](native-integration-results.md#reserved-integer-rows-on-1e3625297)
 improved insertion and repeated small lookups. [Session 50](native-integration-results.md#ng7-cycle-targets-on-a9ce86673)
 includes both follow-ups and shows the 13 open NG7 cycle limits.
-Keep the two passing cases as controls. See the [live handoff](NEXT.md#live-handoff-for-ng7)
+Keep the two passing cases as controls. See the [live handoff](checkpoints.md#live-handoff-for-ng7)
 for the next experiment and remaining workload checks.
 The common GC changes still need full coverage before promotion.
 
@@ -302,7 +303,7 @@ Efforts, board gates and expected effects (est.) for each stage are in
 | NG10 | Ownership elision, cycle collector per type, kernel slimming, final link audit, the single full test run and the full board matrix. The per-type collector changes the AGENTS.md rule that `acyclic-v1` and `acyclic-data-v1` each cover a whole package; drop elision needs its own AGENTS.md rule. | D7 approved with gates. Collector and ownership proofs, fixed metadata, panic codes and helper inventory in implementation. Safety checks, linked audit and board parity remain open. | S3a cleanup ladders and last-use rules; S5 remaining startup metadata with generated statics, host panic mapping and cycle candidates; the final S2d audit |
 | S2d (continuous) | Linked-image removals from the local size audit `out/size-audit/removal-plan.md` (mechanisms M1 to M6) | M2.1–M2.8, M3.1–M3.4, M4.1, M5.2 (the C++ runtime is now inferred from C-only driver sources), M5.3, M5.4, M1.5 with M5.5, and M6.1 are implemented and committed (`a9794e9fe`). The final verification on 2026-12-14 passed. It covered focused tests, the 11-image linked audit (each image 2.7% to 16.8% smaller), and the board A/B: geometric means were 0.945 for main, 0.948 for extended and 0.901 for async, and round time improved. It also covered the merge-gate checks for M2.2 and M2.3 ([changes](changes.md#s2d-linked-image-removals)). Remaining: M4.2, M4.3, M5.1 (station-only Wi-Fi) and M6.2/M6.3 (pending the user's release-profile decision), plus the M3.5 candidate. M1.1 to M1.4 move to NG3 and NG6. The merge gate's checks of the M2.2 control word and of instruction-count parity with accounting enabled ([analysis](native-gap-analysis.md#s2d-alongside-the-ng-stages)) passed on test-mode firmware, desktop AOT and the interpreter. Profiling firmware has no console command that reports the count. | The S2d checklist item and the package-driven selection gaps in [item 11](#11-other-planned-work) |
 
-**Wave 2 progress, 2026-12-16.** UVM38 and native ABI 10 are active. The offline speed builds reduced static helper sites in both pinned images, with larger application binaries. The [local handoff](NEXT.md#local-progress-on-2026-12-16) lists the exact counts, private numeric work, diagnostic images and remaining gates. Use the combined ES3C28P session to measure performance, RAM and stack.
+**Wave 2 progress, 2026-12-16.** UVM38 and native ABI 10 are active. The offline speed builds reduced static helper sites in both pinned images, with larger application binaries. The [local handoff](checkpoints.md#local-progress-on-2026-12-16) lists the exact counts, private numeric work, diagnostic images and remaining gates. Use the combined ES3C28P session to measure performance, RAM and stack.
 
 **Order.** Keep the accepted NG1 system-heap base. Table growth is independent. NG3 follows the `fixed-no-*` work (size-audit
 M2.1–M2.3 and M2.5). Step 1 of the [escaping mixed-record fixture](#first-change-together-for-s2a-and-s3a)
@@ -500,7 +501,7 @@ that touches the area.
 
 | Original item | Source | Now carried by |
 |---|---|---|
-| Escaping mixed numeric and string record kept native across a call: an alias to the original, one of two instances selected through a base-typed parameter, a reassigned input, then a read of the returned field; an inherited method, a real override, `super`, a throwing exit through `finally`, and a caller that catches and reuses the alias | First change, step 1 | **Step 1 before NG5; NG6 parity gate.** The fixture and its current IR (step 1, no lowering change) must be recorded before NG5 starts, so that its assertions gate every stage from NG5. NG6 then passes it with native records (steps 2–4). [NEXT.md](NEXT.md#ng6-parity-gate-the-escaping-mixed-record-fixture) keeps it visible. |
+| Escaping mixed numeric and string record kept native across a call: an alias to the original, one of two instances selected through a base-typed parameter, a reassigned input, then a read of the returned field; an inherited method, a real override, `super`, a throwing exit through `finally`, and a caller that catches and reuses the alias | First change, step 1 | **Step 1 before NG5; NG6 parity gate.** The fixture and its current IR (step 1, no lowering change) must be recorded before NG5 starts, so that its assertions gate every stage from NG5. NG6 then passes it with native records (steps 2–4). [NEXT.md](checkpoints.md#ng6-parity-gate-the-escaping-mixed-record-fixture) keeps it visible. |
 | Negative cases: an intervening mutation and a reentrant callback | First change, step 1 | NG6 parity gate, with the fixture |
 | Layout, actual receiver and owner proved at every incoming edge; a stable descriptor; one object identity across calls; each new result rule derived independently in `compiler/types.mjs` and `runtime/src/typed/verify.rs` | First change, step 2 | NG6 (`Rep::Record`, derived independently on both sides) |
 | Borrowed reference carried in LLVM SSA across a synchronous call; ownership transferred only where the source dies; cleanup on normal and exceptional exits; owners kept across possible invalidation | First change, step 3 | NG6 (inline counting, exceptional cleanup, ownership proofs); NG10 (borrow inference and drop elision, decision D7) |
@@ -591,7 +592,7 @@ The compiler and AOT pass specialize only uses they can prove. A dynamic receive
 can require code that one particular run never reaches. The final linked
 image is the acceptance check for removal of unused firmware code and data.
 
-[Current checkout](NEXT.md#start-here-on-dev) · [completion checklist](#completion-checklist-for-s2a-to-s5) · [combined checks](changes.md#combined-native-path-verification)
+[Current checkout](checkpoints.md#start-here-on-dev) · [completion checklist](#completion-checklist-for-s2a-to-s5) · [combined checks](changes.md#combined-native-path-verification)
 · [paired device timings](es3c28p-typed-checks.md#paired-native-paths-on-es3c28p)
 · [device measurements](es3c28p-typed-checks.md#ownership-and-specialization)
 · [linked class audit](../firmware-size-audit.md#checking-reachability-in-the-linked-image).
@@ -609,7 +610,7 @@ image is the acceptance check for removal of unused firmware code and data.
 
 ### Completion checklist for S2a to S5
 
-Start from [the published code checkpoint and focused commands](NEXT.md#start-here-on-dev).
+Start from [the published code checkpoint and focused commands](checkpoints.md#start-here-on-dev).
 The table above records what works. The checklist below covers the gaps between
 those proofs and the original goals in sections 6 to 10. Keep a case open until
 both its behavior and its generated code have been checked.
@@ -619,7 +620,7 @@ both its behavior and its generated code have been checked.
 Since 2026-12-14 this change is the parity gate of NG6, not the first task. Step 1 (the
 fixture and its current IR, with no lowering change) must land before NG5 starts, so
 that the fixture gates every stage from NG5. The fixture, its negative cases and steps
-2 to 4 remain required; see [NEXT.md](NEXT.md#ng6-parity-gate-the-escaping-mixed-record-fixture).
+2 to 4 remain required; see [NEXT.md](checkpoints.md#ng6-parity-gate-the-escaping-mixed-record-fixture).
 
 1. Extend [retained inheritance](../../tests/retained-inheritance-aot.test.mjs)
    and [reference calls](../../tests/reference-calls.test.mjs) with a mixed

@@ -3,7 +3,8 @@
 # N1 migration plan: machine numeric types instead of `number`
 
 Written by the numeric study (2026-12-15) for decision D8. The rules are in
-`spec.md`; section numbers with "S" refer to it. Nothing here is implemented. *(est.)* marks
+`spec.md`; section numbers with "S" refer to it. N1 landed as UVM39 and continues
+in UVM40, so read this page as the original plan. *(est.)* marks
 an estimate. File and line references are to the tree of 2026-12-15. Revised on 2026-12-15 after
 a correctness review and a performance review; the choices are listed in `decisions.md`.
 

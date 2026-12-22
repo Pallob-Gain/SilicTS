@@ -4296,7 +4296,7 @@ examples. These are focused checks after the earlier workspace run.
 
 ### S2 to S5 handoff on dev
 
-The [restart instructions](NEXT.md#start-here-on-dev) identify `cee3c84a5` as
+The [restart instructions](checkpoints.md#start-here-on-dev) identify `cee3c84a5` as
 the last code commit. The [completion checklist](roadmap.md#completion-checklist-for-s2a-to-s5)
 pairs escaping object layouts with synchronous ownership first. It separates
 the remaining compiler, runtime and firmware work from the historical board
@@ -5241,20 +5241,20 @@ Eleven focused Rust tests passed across 8, 16, 32 and 64 bits. The LLVM parity c
 - Closed scalar arrays use eight-byte slots across all ten numeric kinds. The compiler specializes eligible for-of, map and reduce cases. Storage kind 10 uses the binary64 field representation after loading.
 - Projected declarations use f64 for ABI1 and the exact C widths for ABI2. The compiler checks resolved parameter and result kinds, and the independent verifier checks registry compatibility. Target-sized arguments use the target pointer width. See [the ABI notes](../spec/native-library-abi-v2.md#machine-numeric-preview).
 - The 51 focused Node checks passed, along with targeted Rust checks for scalar lowering, storage, field loading and ABI calls. The [compiled C++ probe](../../tests/numeric-machine-preview.mjs) matched interpreter output and all 454 instructions under LLVM O0 and O2. A 32-bit target package accepted its board bindings and rejected a 64-bit host signature.
-- The default loader rejects the draft. No firmware flash, timing claim or public SDK switch. Keep the [remaining gates](NEXT.md#local-progress-on-2026-12-16) open and reserve full suites for wave 6.
+- The default loader rejects the draft. No firmware flash, timing claim or public SDK switch. Keep the [remaining gates](checkpoints.md#local-progress-on-2026-12-16) open and reserve full suites for wave 6.
 
 ### N1 array searches, view copies and numeric callback adapters (2026-12-16)
 
 - Added exact array and view searches, including reverse searches and NaN handling. The JavaScript and Rust verifiers check the new view selectors. Dense lists and typed views prepare one comparison key per search.
 - Added width-aware construction, stores, fills and overlapping copies. Dense numeric lists copy under one borrow. A literal keeps each value at its own width until the destination conversion. Clamped map and assignment round once at the store.
 - Generated adapters for direct numeric callback arguments, preserving listener identity and evaluation order. Stateless module targets use direct calls where possible. Fixed the AOT length entry returning binary64 to a machine i32 loop.
-- Passed 131 focused JavaScript tests and 18 Rust tests. The C++ FFI probe matched all logs and instruction counts (1,842) in the interpreter and LLVM at O0 and O2. These checks used the private UVM39 host build. The shipped SDK and firmware remain on UVM38. See [the contract](../spec/package-v39.md) and [remaining gates](NEXT.md#local-progress-on-2026-12-16).
+- Passed 131 focused JavaScript tests and 18 Rust tests. The C++ FFI probe matched all logs and instruction counts (1,842) in the interpreter and LLVM at O0 and O2. These checks used the private UVM39 host build. The shipped SDK and firmware remain on UVM38. See [the contract](../spec/package-v39.md) and [remaining gates](checkpoints.md#local-progress-on-2026-12-16).
 
 ### N1 mixed-width numeric spreads (2026-12-16)
 
 - Convert each copied element into the destination kind. Keep the source unchanged and reject mutable aliases across different kinds. Use a typed view load or a checked array slot with an i32 loop counter. Eligible short literal spreads avoid allocating an intermediate array.
 - Checked dense arrays, packed u64 values, f32 views, widening to f64, rest calls and literal spreads. The interpreter and LLVM at O0 and O2 matched all outputs and 2,257 instructions in the expanded host probe with the C++ FFI library. The final focused run passed 13 spread and array checks across UVM38 and UVM39.
-- This is still a host preview. [NEXT.md](NEXT.md#local-progress-on-2026-12-16) tracks the remaining migration and measurement work.
+- This is still a host preview. [NEXT.md](checkpoints.md#local-progress-on-2026-12-16) tracks the remaining migration and measurement work.
 
 ### UVM39 numeric bindings, class fields and collection operations (2026-12-16)
 
