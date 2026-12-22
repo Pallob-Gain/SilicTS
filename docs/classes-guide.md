@@ -244,6 +244,6 @@ shows how to check both the functions and their data.
 - Extending built-in/native-host constructors, arbitrary function constructors, proxies, arbitrary Symbol creation, and complete function/property reflection are not implemented.
 - Classes may contain native handles and call supported APIs, but inheritance or a matching interface cannot create a physical resource.
 - Explicit throws preserve catch/finally. Invalid runtime operations/resource limits retain fatal traps; full JavaScript built-in error conformance is not claimed.
-- Reference counting reclaims acyclic instances; the bounded owner-thread collector also reclaims unreachable instance/closure cycles. Oversized or borrowed graphs can defer collection until a later pass or reset/disposal. See [memory stability](memory-stability.md).
+- Reference counting reclaims acyclic instances; the bounded owner-thread collector also reclaims unreachable instance/closure cycles. Oversized or borrowed graphs can defer collection until a later pass or reset/disposal. The prototype and constructor of a class refer to each other. A class defined once at startup keeps that cycle until reset and does not need the collector; a class defined repeatedly does. See [memory stability](memory-stability.md#proving-that-a-collector-can-be-omitted).
 
 [Class tests](../tests/class-libraries.test.mjs) compare against TypeScript's standard decorator emit executed by Node. [AOT comparisons](../tests/library-aot.test.mjs) include cleanup/reset. See the [library guide](libraries-guide.md) for general source support.
