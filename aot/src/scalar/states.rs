@@ -155,6 +155,8 @@ mod tests {
     const NUMBER: Option<u8> = Some(1);
     const BOOL: Option<u8> = Some(2);
     const I32: Option<u8> = Some(11);
+    const U64: Option<u8> = Some(12);
+    const I64: Option<u8> = Some(13);
     const F32: Option<u8> = Some(14);
 
     fn program(operations: Vec<Operation>, tags: &[Option<u8>], states: Vec<Option<u8>>, reads: StateMask, writes: StateMask) -> Program {
@@ -192,7 +194,9 @@ mod tests {
 
     #[test]
     fn a_binding_reads_the_cell_and_records_its_dependency() {
-        for (tag, ty, payload) in [(I32, "i32", 4), (BOOL, "i8", 1), (NUMBER, "double", 8), (F32, "float", 4)] {
+        for (tag, ty, payload) in [(I32, "i32", 4), (BOOL, "i8", 1), (NUMBER, "double", 8), (F32, "float", 4),
+            (U64, "i64", 4), (I64, "i64", 4)]
+        {
             let p = program(load(40), &[tag], vec![tag; 41], Present, Unknown);
             for (width, fast_only) in [(4, true), (4, false), (8, true)] {
                 let layout = layout(width);
@@ -263,7 +267,8 @@ mod tests {
             let ir = emitted(p, 4, true);
             assert!(ir.contains(&format!("call i32 @uvm_aot_{helper}_state(")) && !ir.contains("%states_"), "{ir}");
         };
-        // A string, a nullable state and a wide integer have no closed kind.
+        // A string and a nullable state have no closed kind. Kind 10 is storage
+        // only: a binary64 state holds a Number.
         for (register, state) in [(Some(3), None), (None, None), (Some(15), Some(15))] {
             keeps(&program(load(0), &[register], vec![state], Present, Present), "load");
         }

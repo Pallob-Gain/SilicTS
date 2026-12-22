@@ -54,11 +54,13 @@ test('scalar states refresh their readers exactly once per real change', { skip 
 	const { frames, ir } = await compare(app(`
 		const whole=state(0);const flag=state(true);const single=state<f32>(1.5);
 		const wide=state<f64>(0.0);const byte=state<u8>(250);const short=state<i16>(-7);
+		const long=state<i64>(-7);const size=state<u64>(0);
 		return <View>
 			<Text>{whole.value}</Text><Text>{flag.value?'on':'off'}</Text><Text>{single.value}</Text>
 			<Text>{1.0/wide.value}</Text><Text>{byte.value}</Text><Text>{short.value}</Text>
+			<Text>{long.value}</Text><Text>{size.value}</Text>
 			<View visible={short.value<0}/>
-			<Button onClick={()=>{whole.value=whole.value;flag.value=flag.value;byte.value=250;short.value=-7;}}>Same</Button>
+			<Button onClick={()=>{whole.value=whole.value;flag.value=flag.value;byte.value=250;short.value=-7;long.value=-7;size.value=0;}}>Same</Button>
 			<Button onClick={()=>{whole.value++;whole.value+=2;}}>Count</Button>
 			<Button onClick={()=>flag.value=!flag.value}>Flag</Button>
 			<Button onClick={()=>{single.value=0.0/(single.value-single.value);wide.value=0.0/(wide.value-wide.value);}}>NaN</Button>
@@ -66,13 +68,14 @@ test('scalar states refresh their readers exactly once per real change', { skip 
 			<Button onClick={()=>{byte.value+=10;short.value=short.value*-1;}}>Narrow</Button>
 			<Button onClick={()=>{whole.value=9;whole.value=3;}}>Return</Button>
 			<Button onClick={()=>{single.value=-single.value;wide.value=-wide.value;}}>Negate</Button>
+			<Button onClick={()=>{long.value+=4294967296;size.value--;}}>Wide</Button>
 		</View>;`),
-	['click 8', 'click 9', 'click 10', 'click 12', 'click 12', 'click 11', 'click 11', 'click 15', 'click 13', 'click 14', 'reset', 'click 8']);
+	['click 10', 'click 11', 'click 12', 'click 14', 'click 14', 'click 13', 'click 13', 'click 17', 'click 15', 'click 16', 'click 18', 'reset', 'click 10']);
 	for (const frame of frames) assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
-	const texts = at => frames[at].widgets.slice(1, 7).map(widget => widget.text);
-	assert.deepEqual(texts(0), ['0', 'on', '1.5', 'Infinity', '250', '-7']);
-	assert.deepEqual(texts(9), ['3', 'off', 'NaN', 'NaN', '4', '7']);
-	assert.deepEqual(texts(11), texts(0));
+	const texts = at => frames[at].widgets.slice(1, 9).map(widget => widget.text);
+	assert.deepEqual(texts(0), ['0', 'on', '1.5', 'Infinity', '250', '-7', '-7', '0']);
+	assert.deepEqual(texts(11), ['3', 'off', 'NaN', 'NaN', '4', '7', '4294967289', '18446744073709551615']);
+	assert.deepEqual(texts(12), texts(0));
 	// Equal values and an intermediate change refresh what the interpreter
 	// refreshes. A zero with another sign is a change.
 	assert.equal(refreshed(frames)[1], 0);
@@ -80,6 +83,8 @@ test('scalar states refresh their readers exactly once per real change', { skip 
 	assert.equal(refreshed(frames)[9], 3);
 	// A second NaN is no change, not even the negated one with other bits.
 	assert.deepEqual(refreshed(frames).slice(6, 9), [2, 0, 0]);
+	// The low half of the i64 state stays equal.
+	assert.equal(refreshed(frames)[11], 2);
 	assert.equal(calls(ir, 'load_state'), 0, ir);
 	assert.equal(calls(ir, 'store_state'), 0, ir);
 });
@@ -171,5 +176,7 @@ test('managed states and typed event arguments keep the checked helper', { skip 
 	assert.deepEqual(frames.map(frame => frame.widgets[3].text),
 		['Ann false 5', 'Bob false 5', 'Bob false 5', 'Bob true 5', 'Bob true 5', 'Bob! true 6', 'Ann false 5']);
 	assert.deepEqual(refreshed(frames).slice(1, 6), [2, 0, 2, 0, 2]);
-	assert.ok(calls(ir, 'load_state') > 0 && calls(ir, 'store_state') > 0);
+	// Three reads and two writes of the string, and the write of the argument
+	// of the switch. The i64 state needs no helper.
+	assert.deepEqual([calls(ir, 'load_state'), calls(ir, 'store_state')], [3, 3], ir);
 });

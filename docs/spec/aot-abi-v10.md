@@ -382,8 +382,8 @@ test-mode commands and controlled widgets only pass callback arguments.
 Snapshots only read, and there is no restore. A new writer must keep this rule.
 
 The fixed emitter reads and writes a closed cell inline when the register has
-the same verified representation. A string, a nullable state, a wide integer
-and an argument of unproven kind keep the helper.
+the same verified representation. This includes the 64-bit integers. A string,
+a nullable state and an argument of unproven kind keep the helper.
 
 - A load sets the state's bit in the read mask, like the helper.
 - A store compares with SameValue. An equal value, including a second NaN,
