@@ -172,8 +172,10 @@ for a cross build. The numeric kind encoding follows the
 
 ## Object ownership
 
-All targets are little endian. The common C header has a 32-bit reference count
-at byte 0, a 16-bit kind at 4 and 16 bits of flags at 6. String, bytes, backing
+All targets are little endian. The emitter takes the byte order from the target
+triple and rejects any other target, whatever the compiling host. The common C
+header has a 32-bit reference count at byte 0, a 16-bit kind at 4 and 16 bits of
+flags at 6. String, bytes, backing
 and view have kinds 1 through 4. Kinds 5 through 15 are reserved. Class IDs
 start at 16. Only string allocation and final release are implemented here.
 

@@ -6695,7 +6695,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_endian = "little")]
     fn machine_byte_offsets_keep_full_bounds_dynamic_order_and_trap_edges() {
         // The trip count is independent of the byte view. A successful
         // first read alone cannot prove any subsequent offset in range.

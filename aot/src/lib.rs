@@ -416,7 +416,7 @@ fn checked_triple(triple: &str) -> Result<(), String> {
                 .into(),
         );
     }
-    Ok(())
+    layout::require_little_endian(triple)
 }
 
 fn next_block(pc: usize, length: usize) -> String {
