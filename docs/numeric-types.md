@@ -33,7 +33,7 @@ A new list, tuple, record, Map or Set without a written type stores the width th
 
 A list literal needs no name to follow these rules. `[5, 6].at(-1)`, `[0.5, 1.5].map(x => x / 2)`, `new Set([1, 2])`, a spread, a loop and a generic argument all read the type that the elements share. This is also true behind parentheses, `satisfies`, `?:` and `??`. An array pattern reads such a literal by position, so `const [a, b] = [1, 0.5]` gives an `int` and an `f32`. A pattern cannot read a position after a spread, as in `const [a] = [...list, 1]`. Store the new list in a variable first.
 
-The slots of a tuple can have different types. Read those slots by position. An operation that needs one number type for all of them, such as `new Set(t)` or `t.at(i) / 2`, is a source error.
+The slots of a tuple can have different types. Read those slots by position. An operation that needs one number type for all of them, such as `new Set(t)` or `t.at(i) / 2`, is a source error. The `length` of a tuple is an `int`, like every other length.
 
 A value can be a number or something else, for example `int | null` or `string | f32`. Its numeric part keeps its width. A name that can refer to two lists or records needs one numeric type for both. If they differ, the compiler reports the alternative or the default that does not match.
 

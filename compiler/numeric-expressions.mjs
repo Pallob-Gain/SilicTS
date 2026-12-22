@@ -12,6 +12,7 @@ import { freshWidths, isMixed, joinWidths, projectedArgument } from './numeric-c
 import { commonType, constantType, defaultType, isFloat, resultType, underlyingType } from './numeric-rules.mjs';
 import { contextualType } from './contextual-types.mjs';
 import { presentType } from './optional-types.mjs';
+import { elementType } from './pattern-members.mjs';
 import { isCounting, isScriptRead } from './script-numbers.mjs';
 
 const arithmetic = new Set(['+', '-', '*', '/', '%', '**', '<<', '>>', '>>>', '|', '&', '^']);
@@ -177,7 +178,8 @@ export function machineExpressions(validator, declarations, options) {
 	}
 	function leaf(node) {
 		if (ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node)) {
-			const kind = dictionaryWidth(node);
+			const key = ts.isPropertyAccessExpression(node) ? node.name : unwrap(node.argumentExpression);
+			const kind = dictionaryWidth(node) ?? lengthWidth(typeAt(node.expression), key?.text);
 			if (kind) return kind;
 		}
 		// The preview SDK deliberately erases the f64 brand. Recover it
@@ -275,10 +277,12 @@ export function machineExpressions(validator, declarations, options) {
 	// A field of Readonly<T>, of Record<K, V> or of a union has no single
 	// declaration. The fields that it copies or the written type give its width.
 	function derivedMember(base, key, node, member) {
+		const width = lengthWidth(typeAt(base), key);
+		if (width) return width;
 		const type = checker.getNonNullableType(typeAt(node)), { declarations } = member;
 		if (!checker.isTypeAssignableTo(type, checker.getNumberType())) return;
-		const width = annotated(type);
-		if (width !== 'f64' || declarations?.length && declarations.every(item => item.type && !ts.isFunctionLike(item))) return width;
+		const own = annotated(type);
+		if (own !== 'f64' || declarations?.length && declarations.every(item => item.type && !ts.isFunctionLike(item))) return own;
 		return inferredMember(member) ?? (js(node) ? undefined : slotWidth(ts.isExpressionNode(base) ? base : base.parent, checker.getNonNullableType(typeAt(base)), key));
 	}
 	// The checker widens f64 to TS number. Recover the declared member
@@ -393,6 +397,12 @@ export function machineExpressions(validator, declarations, options) {
 		if (!node) return;
 		const type = checker.getPromisedTypeOfPromise(typeAt(node)), width = type && annotated(type);
 		return !type ? expression(node) : width === 'f64' ? projectedMember(node, 'awaited') ?? slotWidth(node, type, 0, seen) : width;
+	}
+	// TypeScript names the length of a tuple, for example 2, but not its width.
+	function lengthWidth(type, key) {
+		if (key !== 'length' || !type) return;
+		const present = checker.getNonNullableType(type), owner = checker.getBaseConstraintOfType(present) ?? present;
+		return isTuples(checker.getNonNullableType(owner)) ? 'i32' : undefined;
 	}
 	function isTuples(type) {
 		return (type.isUnion() ? type.types : [type]).every(item => checker.isTupleType(item));
@@ -562,6 +572,8 @@ export function machineExpressions(validator, declarations, options) {
 		const key = ts.isArrayBindingPattern(pattern) ? String(pattern.elements.indexOf(decl)) : patternKey(decl.propertyName ?? decl.name);
 		if (key === undefined || !ts.isIdentifier(decl.name)) return;
 		if (ts.isObjectBindingPattern(pattern)) {
+			const width = lengthWidth(owner, key);
+			if (width) return width;
 			const member = checker.getPropertyOfType(owner, key)?.valueDeclaration;
 			return member?.type && !ts.isFunctionLike(member) &&
 				checker.isTypeAssignableTo(checker.getNonNullableType(typeAt(decl.name)), checker.getNumberType()) ? declared(member) : undefined;
@@ -787,7 +799,7 @@ export function machineExpressions(validator, declarations, options) {
 			}
 			const field = type && checker.getPropertyOfType(type, key);
 			const member = entry ? entry[key] : field ? checker.getTypeOfSymbolAtLocation(field, slot) : type &&
-				(array ? indexType(type) : checker.getIndexTypeOfType(type, ts.IndexKind.String));
+				(array ? indexType(type) ?? elementType(checker, type, index, slot) : checker.getIndexTypeOfType(type, ts.IndexKind.String));
 			const item = positional ? receiver.elements[index] : literal && !array && !receiver.properties.some(ts.isSpreadAssignment)
 				? receiver.properties.find(p => patternKey(p.name) === key) : undefined;
 			const source = !item || ts.isOmittedExpression(item) ? undefined :
@@ -820,7 +832,7 @@ export function machineExpressions(validator, declarations, options) {
 				? binding(checker.getShorthandAssignmentValueSymbol(item)?.valueDeclaration) ?? expression(source)
 				: expression(source, to)
 				: array ? (field ? tupleSlot(member) : receiver && arrayElement(receiver)) ?? annotated(member)
-				: inferredMember(field) ?? binding(field?.valueDeclaration) ?? annotated(member);
+				: lengthWidth(type, key) ?? inferredMember(field) ?? binding(field?.valueDeclaration) ?? annotated(member);
 			const known = !source && array && rows && from === 'f64' ? rows(type, key, step) : from;
 			if (from && !known) report(leaf, 98019,
 				'The numeric type of this slot is not known here. Declare the type of the value that this pattern reads.');

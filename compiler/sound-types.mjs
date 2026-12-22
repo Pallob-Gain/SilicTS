@@ -183,6 +183,11 @@ export class SoundTypes {
 		}
 		const symbol = description.type && (this.checker.getPropertyOfType(description.type, name) ?? description.type.getProperties().find(property => property.name === name));
 		if (!symbol) return;
+		if (name === 'length' && this.checker.isTupleType(this.checker.getBaseConstraintOfType(description.type) ?? description.type)) {
+			// The length is an int with a value that TypeScript already knows.
+			const { literal } = this.type(this.checker.getTypeOfPropertyOfType(description.type, name));
+			return { value: { kind: 'native', name: 'i32', ...literal !== undefined && { numericMember: literal } }, readonly: true, symbol };
+		}
 		const declarations = symbol.declarations ?? [], declaration = symbol.valueDeclaration ?? declarations[0] ?? at;
 		const getter = declarations.find(ts.isGetAccessorDeclaration), setter = declarations.find(ts.isSetAccessorDeclaration);
 		let value = this.type(this.checker.getTypeOfPropertyOfType(description.type,name) ?? this.checker.getTypeOfSymbolAtLocation(symbol,at ?? declaration),description.substitutions);

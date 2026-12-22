@@ -1,0 +1,96 @@
+// SilicTS members read by destructuring patterns. Project license not selected.
+import ts from 'typescript';
+import { OP } from './bytecode.mjs';
+
+const isLiteral = node => ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node);
+
+function constituents(checker, type) {
+	const present = checker.getNonNullableType(type);
+	const owner = checker.getNonNullableType(checker.getBaseConstraintOfType(present) ?? present);
+	return owner.isUnion() ? owner.types : [owner];
+}
+
+/** The name that a property of an object pattern reads, or undefined. */
+export function memberName(checker, name) {
+	if (!ts.isComputedPropertyName(name)) return name.text;
+	const key = checker.getTypeAtLocation(name.expression);
+	return key.isStringLiteral() || key.isNumberLiteral() ? String(key.value) : undefined;
+}
+
+// [{ size }] = sets reads its pattern from an element of any iterable.
+export function elementType(checker, type, index, node) {
+	const slot = checker.isTupleType(type) && checker.getPropertyOfType(type, String(index));
+	if (slot) return checker.getTypeOfSymbolAtLocation(slot, node);
+	const element = checker.getIndexTypeOfType(type, ts.IndexKind.Number);
+	if (element) return element;
+	const method = checker.getPropertiesOfType(type).find(item => String(item.escapedName).startsWith('__@iterator'));
+	const cursor = method && checker.getTypeOfSymbolAtLocation(method, node).getCallSignatures()[0]?.getReturnType();
+	return cursor?.target ? checker.getTypeArguments(cursor)[0] : undefined;
+}
+
+/** Every type of value that this pattern can receive. TypeScript names the
+ * source of a binding pattern. A nested assignment pattern takes a member of
+ * the outer source, or its own default. */
+export function patternTypes(checker, pattern) {
+	if (!isLiteral(pattern)) return constituents(checker, checker.getTypeAtLocation(pattern));
+	const types = [];
+	let slot = pattern;
+	if (ts.isBinaryExpression(slot.parent)) {
+		types.push(...constituents(checker, checker.getTypeAtLocation(slot.parent.right)));
+		slot = slot.parent;
+		if (!ts.isAssignmentTarget(slot)) return types;
+	}
+	const { parent } = slot;
+	if (ts.isForOfStatement(parent)) return constituents(checker, checker.getTypeOfAssignmentPattern(pattern));
+	const name = ts.isPropertyAssignment(parent) ? memberName(checker, parent.name) : undefined;
+	for (const type of patternTypes(checker, ts.isPropertyAssignment(parent) ? parent.parent : parent)) {
+		const field = name !== undefined && checker.getPropertyOfType(type, name);
+		const member = field ? checker.getTypeOfSymbolAtLocation(field, pattern) :
+			ts.isPropertyAssignment(parent) ? checker.getIndexTypeOfType(type, ts.IndexKind.String) :
+				elementType(checker, type, parent.elements.indexOf(slot), pattern);
+		if (member) types.push(...constituents(checker, member));
+	}
+	return types;
+}
+
+/** Read one member of an object pattern from a value that the pattern has
+ * evaluated. A built-in value uses the operation of value.name. */
+export function patternMember(library, fn, pattern, name, value, key, node) {
+	const { compiler } = library, { checker } = compiler, types = patternTypes(checker, pattern);
+	const kindOf = type => {
+		const kind = library.builtinKind(type);
+		return kind === 'protocol' ? undefined : kind ?? (library.regexp.isType(type) ? 'regexp' :
+			compiler.isSerialBufferType(type) || compiler.isNativeHandleType(type) || compiler.asyncLanguage.isDate(type) ||
+			compiler.asyncLanguage.isPromise(type) || type.getCallSignatures().length ? 'opaque' : undefined);
+	};
+	const kinds = new Set(types.map(kindOf));
+	const named = memberName(checker, name);
+	const sequence = types.length && [...kinds].every(kind => kind === 'string' || kind === 'array');
+	const special = [...kinds].some(kind => kind !== undefined && kind !== 'string' && kind !== 'array');
+	if (!special && !(sequence && named === 'length')) return library.get(fn, value, key(), node);
+	if (kinds.size > 1 && !sequence) library.failMixed(fn, node, types.map(type => library.typeText(type)).join(' | '), named);
+	if (named === undefined) fn.fail(name, 'A pattern can read a member of a built-in value only by a literal name');
+	// A cast can hide a key that differs from its type.
+	if (ts.isComputedPropertyName(name) && !ts.isStringLiteralLike(ts.skipParentheses(name.expression))) {
+		const match = fn.register(name);
+		fn.emit(OP.EQ, match, key(), fn.loadConstant(named, name), name);
+		fn.emit(OP.NOT, match, match, 0, name);
+		const valid = fn.emit(OP.JUMP_FALSE, match);
+		fn.emit(OP.PANIC, 2, 0, 0, name);
+		fn.patch(valid);
+	}
+	if (sequence) {
+		library.use(fn, node, false);
+		const result = fn.register(node);
+		fn.emit(OP.SEQ_OP, result, value, 0, node);
+		return result;
+	}
+	const [type] = types, read = () => value;
+	if (/^\d+$/.test(named)) fn.fail(node, 'An object pattern cannot read an element of this value. Use an array pattern or an index');
+	const member = compiler.collectionLanguage.member(fn, type, named, node, read) ??
+		compiler.bufferLanguage.member(fn, type, named, node, read) ??
+		library.regexp.member(fn, type, named, node, read) ??
+		(compiler.isSerialBufferType(type) ? fn.serialMember(named, node, read) : undefined);
+	if (member === undefined) fn.fail(node, `A pattern cannot read ${named} of ${library.typeText(type)}`);
+	return member;
+}

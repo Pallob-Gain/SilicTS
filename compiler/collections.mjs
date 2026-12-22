@@ -442,9 +442,13 @@ export class CollectionLanguage {
 			const value=this.advanceValue(fn,iterator,step);
 			return node.name.text==='value'?value:this.op(fn,COLLECTION.CURSOR_DONE,[iterator],node);
 		}
-		const kind=this.kind(this.compiler.checker.getTypeAtLocation(node.expression));if(!kind||kind==='protocol')return;
-		if(node.name.text==='size'&&kind!=='iterator')return this.op(fn,kind==='map'?COLLECTION.MAP_SIZE:COLLECTION.SET_SIZE,[fn.expression(node.expression)],node);
-		if(kind==='iterator'&&node.name.text!=='next')fn.fail(node,iteratorSteps);
+		return this.member(fn,this.compiler.checker.getTypeAtLocation(node.expression),node.name.text,node,()=>fn.expression(node.expression));
+	}
+	// A pattern has evaluated the collection already, so read() supplies it.
+	member(fn,type,name,node,read){
+		const kind=this.kind(type);if(!kind||kind==='protocol')return;
+		if(name==='size'&&kind!=='iterator')return this.op(fn,kind==='map'?COLLECTION.MAP_SIZE:COLLECTION.SET_SIZE,[read()],node);
+		if(kind==='iterator'&&name!=='next')fn.fail(node,iteratorSteps);
 		fn.fail(node,'Collection methods require a direct call; only Map/Set size is a readable property');
 	}
 	call(fn,node){

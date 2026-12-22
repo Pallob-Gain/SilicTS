@@ -23,28 +23,35 @@ export function projectExceptionTypes(source) {
 		const original = node.variableDeclaration;
 		// Preserve explicit source annotations so ordinary diagnostics and the
 		// soundness pass reject them. Source spelling cannot manufacture metadata.
-		if (!original || original.type || !ts.isIdentifier(original.name)) return;
+		if (!original || original.type) return;
+		// catch ({ message }) reads its pattern from a hidden binding.
+		const pattern = ts.isIdentifier(original.name) ? undefined : original.name;
+		const name = pattern ? '__silictsCaught' : original.name.text;
 		const readonly = () => [ts.factory.createModifier(ts.SyntaxKind.ReadonlyKeyword)];
 		const type = ts.factory.createTypeLiteralNode(['name','message'].map(name =>
 			ts.factory.createPropertySignature(readonly(), name, undefined, ts.factory.createKeywordTypeNode(ts.SyntaxKind.StringKeyword))));
 		const javascript=!!(source.flags & ts.NodeFlags.JavaScriptFile);
-		const declaration = ts.factory.createVariableDeclaration(original.name.text,
+		const declaration = ts.factory.createVariableDeclaration(name,
 			javascript?undefined:ts.factory.createToken(ts.SyntaxKind.ExclamationToken), javascript?undefined:type,
 			javascript?ts.factory.createObjectLiteralExpression(['name','message'].map(name=>ts.factory.createPropertyAssignment(name,ts.factory.createStringLiteral('')))):undefined);
 		const statement = ts.factory.createVariableStatement(undefined,
 			ts.factory.createVariableDeclarationList([declaration], ts.NodeFlags.Let));
 		if(javascript)statement.jsDoc=[ts.factory.createJSDocComment(undefined,[ts.factory.createJSDocTypeTag(undefined,ts.factory.createJSDocTypeExpression(type))])];
+		const copies = pattern && ts.factory.createVariableStatement(undefined, ts.factory.createVariableDeclarationList(
+			[ts.factory.createVariableDeclaration(pattern, undefined, undefined, ts.factory.createIdentifier(name))], ts.NodeFlags.Let));
 		const locate = (child, parent) => {
 			child.parent = parent;
+			if (child === pattern) return;
 			child.flags = child.flags & ~ts.NodeFlags.Synthesized | (source.flags & ts.NodeFlags.JavaScriptFile);
 			ts.setTextRange(child, original);
 			ts.forEachChild(child, nested => locate(nested, child));
 		};
 		locate(statement, node.block);
+		if (copies) locate(copies, node.block);
 		for(const doc of statement.jsDoc ?? [])locate(doc,statement);
 		bindings.set(node, declaration); declarations.add(declaration); statements.add(statement);
 		node.variableDeclaration = undefined;
-		node.block.statements = ts.factory.createNodeArray([statement, ...node.block.statements]);
+		node.block.statements = ts.factory.createNodeArray([statement, ...copies ? [copies] : [], ...node.block.statements]);
 	};
 	visit(source);
 	return source;

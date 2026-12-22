@@ -576,6 +576,9 @@ class SoundValidator {
 			if (issue) this.error(target, SOUND_CODES.assignment, context + ': ' + issue);
 			return;
 		}
+		// [[key]] = map throws if the map is empty, before it writes key.
+		if (array && source.kind === 'union')
+			source = this.types.union(source.items.filter(item => item.kind !== 'undefined' && item.kind !== 'null'));
 		const elements = array ? target.elements : target.properties;
 		for (const [index, element] of elements.entries()) {
 			if (ts.isOmittedExpression(element)) continue;
@@ -1310,7 +1313,8 @@ class SoundValidator {
 	}
 	checkDirectTdz(node) {
 		const declaration = this.types.symbol(node)?.valueDeclaration;
-		if (!declaration || !ts.isVariableDeclaration(declaration) || !(declaration.parent.flags & ts.NodeFlags.BlockScoped)) return;
+		if (!declaration || !ts.isVariableDeclaration(declaration) || isProjectedCatchBinding(declaration) ||
+			!(declaration.parent.flags & ts.NodeFlags.BlockScoped)) return;
 		if (node.getSourceFile() !== declaration.getSourceFile() || functionOwner(node) !== functionOwner(declaration)) return;
 		if (node.getStart() < declaration.getEnd() && !this.insideNestedFunction(node, declaration))
 			this.error(node, SOUND_CODES.initialization, 'Read before initialization; move this access after the declaration');

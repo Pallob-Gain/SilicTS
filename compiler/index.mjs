@@ -1168,7 +1168,8 @@ class BootstrapCompiler extends Compiler {
 	}
 	staticConfiguration(declaration, seen = new Set()) {
 		if(seen.has(declaration))return true;
-		if(!declaration.initializer||!this.staticShape(declaration.initializer))return false;
+		// A pattern reads its source at startup.
+		if(!ts.isIdentifier(declaration.name)||!declaration.initializer||!this.staticShape(declaration.initializer))return false;
 		const next=new Set(seen);next.add(declaration);
 		const symbol=this.checker.getSymbolAtLocation(declaration.name);let safe=true;
 		const visit=node=>{
@@ -1423,6 +1424,8 @@ class BootstrapCompiler extends Compiler {
 		if(ts.isIdentifier(node)) {
 			const target=this.resolveSymbol(node)?.valueDeclaration;
 			if(this.graph.namespaces.has(target))this.fail(node,'Runtime or optional access to static SDK function namespaces is unsupported');
+			if(target&&ts.isVariableDeclaration(target)&&this.builtins.isOwnedSource(target.getSourceFile()))
+				this.fail(node,`${node.text} is not a value. Name its member directly, for example ${node.text}.${this.checker.getPropertiesOfType(this.checker.getTypeAtLocation(node))[0]?.name??'member'}`);
 		}
 		if (this.isStaticHandle(node)) {
 			const value = this.handles.get(this.resolveSymbol(node));
@@ -2037,10 +2040,7 @@ class FunctionCompiler {
 		if(libraryValue!==undefined) return libraryValue;
 		if (ts.isIdentifier(node)) { const local = this.local(node); if (local) { const result = this.register(node); this.emit(local.cell ? OP.CELL_GET : OP.MOVE, result, local.register); return result; } }
 		if (ts.isPropertyAccessExpression(node) && this.compiler.isSerialBufferType(this.compiler.checker.getTypeAtLocation(node.expression))) {
-			if (!['length', 'byteLength'].includes(node.name.text))
-				this.fail(node, 'SerialBuffer supports only read-only length and byteLength properties, numeric indexing, and toString calls');
-			const buffer = this.expression(node.expression), result = this.register(node);
-			this.emit(OP.BUFFER_LENGTH, result, buffer); return result;
+			return this.serialMember(node.name.text, node, () => this.expression(node.expression));
 		}
 		if (ts.isPropertyAccessExpression(node) && this.compiler.isErrorType(this.compiler.checker.getTypeAtLocation(node.expression))) {
 			if (!['message', 'name'].includes(node.name.text)) this.fail(node, 'Error values support only read-only message and name properties');
@@ -2054,6 +2054,13 @@ class FunctionCompiler {
 		if (this.compiler.runtimeRead) return this.compiler.runtimeRead(this, node);
 		if (this.compiler.staticRead) return this.loadConstant(this.compiler.staticRead(node), node);
 		this.fail(node, 'Only local scalar variables and state.value can be read');
+	}
+	serialMember(name, node, read) {
+		if (!['length', 'byteLength'].includes(name))
+			this.fail(node, 'SerialBuffer supports only read-only length and byteLength properties, numeric indexing, and toString calls');
+		const buffer = read(), result = this.register(node);
+		this.emit(OP.BUFFER_LENGTH, result, buffer);
+		return result;
 	}
 	writeTarget(node, value) {
 		if (this.pure) this.fail(node, 'Reactive bindings cannot modify state or local variables');
@@ -2387,7 +2394,6 @@ class FunctionCompiler {
 	}
 	tryCatch(node) {
 		const variable = projectedCatchBinding(node.catchClause) ?? node.catchClause.variableDeclaration;
-		if (variable && !ts.isIdentifier(variable.name)) this.fail(variable, 'Catch bindings require a simple name');
 		const handler = this.beginHandler(node, this.register(node));
 		this.block(node.tryBlock);
 		this.tryDepth--;

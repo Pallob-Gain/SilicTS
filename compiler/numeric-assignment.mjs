@@ -476,7 +476,9 @@ function projectAssignments(validator, write, keyOf) {
 			}
 			return { expr: item.initializer ?? item.name };
 		}
-		const value = source ?? storageProjection(validator, expr);
+		let value = source ?? storageProjection(validator, expr);
+		// TypeScript has already required a source that is present here.
+		if (value.kind === 'union') value = types.union(value.items.filter(item => !['null', 'undefined'].includes(item.kind)));
 		return { source: array ? types.element(value, key) : types.property(value, key, node)?.value };
 	}
 	function walk(target, { expr, source }, fallback) {
