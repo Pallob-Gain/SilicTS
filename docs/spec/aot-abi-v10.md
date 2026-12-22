@@ -374,7 +374,9 @@ invalidate it:
 - For lists and their lengths also: every operation that is not known to keep
   all lists in place, which includes each call, push, pop and property access
   that can run code. The checked path of an indexed list write closes them too,
-  because it can append through an alias.
+  because it can append through an alias. Map, Set, cursor, cell and record
+  operations keep the windows open: they store or drop references to lists, and
+  the owning register holds its own.
 
 The storage of a byte view never moves or changes size while a view of it is
 alive. Calls and writes through aliases therefore keep view windows open, and

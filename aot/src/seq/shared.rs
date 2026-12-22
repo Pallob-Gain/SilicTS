@@ -477,11 +477,14 @@ impl<'a> Plan<'a> {
     }
 }
 
-/// Neither resizes nor replaces any list, directly or through a call.
+/// Neither resizes nor replaces any list, directly or through a call. A Map,
+/// a Set, a cell and a record store references to lists, never their elements,
+/// and releasing a value runs no application code.
 fn keeps_lists(operation: Operation) -> bool {
     use Operation::Value as V;
     matches!(operation,
-        V { opcode: 0 | 3 | 60 | 70 | 73 | 74 | 81, .. } | V { opcode: 84, c: 0, .. }
+        V { opcode: 0 | 3 | 38 | 39 | 48 | 49 | 60 | 68 | 70 | 72 | 73 | 74 | 81, .. } | V { opcode: 84, c: 0, .. }
+        | V { opcode: 55, b: 160..=173 | 175..=177 | 214..=217, .. }
         | V { opcode: 54, b: 3 | 4 | 27 | 37 | 47..=55 | 57..=77, .. }
         | Operation::Branch { .. } | Operation::Jump { .. } | Operation::Poll
         | Operation::ProvenUnwrap | Operation::KnownTagTest { .. } | Operation::Return { .. })

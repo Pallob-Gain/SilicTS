@@ -129,6 +129,22 @@ fn list_windows_close_at_anything_that_may_move_a_list() {
     ] {
         assert!(windows(&changed(lists(), 17, change)).is_empty(), "{name}");
     }
+    // These store or read references to lists and run no application code.
+    for (name, change) in [
+        ("Map lookup", op(55, 16, 161, 2 << 16)),
+        ("Map insertion", op(55, 16, 162, 3 << 16)),
+        ("Set insertion", op(55, 16, 168, 2 << 16)),
+        ("deletion", op(55, 16, 164, 2 << 16)),
+        ("cursor step", op(55, 16, 214, 1 << 16)),
+        ("cell read", op(38, 16, 0, 0)),
+        ("cell write", op(39, 0, 1, 0)),
+        ("clock", op(49, 16, 0, 0)),
+    ] {
+        assert_eq!(windows(&changed(lists(), 17, change)), [10, 13], "{name}");
+    }
+    for selector in [174, 178, 179] {
+        assert!(windows(&changed(lists(), 17, op(55, 16, selector, 1 << 16))).is_empty(), "{selector}");
+    }
     // A scalar store through its own window stays in place on a hit. Its
     // checked form can append, so it closes every list window first.
     let p = changed(lists(), 17, op(82, 4, 6, 5));

@@ -253,6 +253,79 @@ test('windows close before the value or the list storage can change', { timeout:
 	}
 `, ir => assert.equal(count(ir, /^byte_resolve_\d+:/gm), 18)));
 
+test('list windows stay open across Map, Set and cell operations but not across a growth', { timeout: 600000 }, t => run(t, `
+	function counted(n: i32, rounds: i32): i32 {
+		const keys: i32[] = [];
+		for (let i = 0; i < n; i++) keys.push((i * 7919) % 41 - 20);
+		const seen = new Map<i32, i32>(), odd = new Set<i32>();
+		let sum: i32 = 0;
+		for (let round = 0; round < rounds; round++)
+			for (let i = 0; i < keys.length; i++) {
+				const key = keys[i];
+				seen.set(key, (seen.get(key) ?? 0) + i);
+				if (seen.size % 2 === 1) odd.add(keys[keys.length - 1 - i]); else odd.delete(key);
+				sum = (sum * 3 + (seen.get(keys[i]) ?? -1) + odd.size) % 65521;
+			}
+		return sum * 1000 + seen.size;
+	}
+	// The table holds the list that the loop reads, and then lets go of it.
+	// Such a list has general storage, which declines every window.
+	function held(n: i32): i32 {
+		const list: i32[] = [], other: i32[] = [9];
+		for (let i = 0; i < n; i++) list.push(i * 7 - 3);
+		const rows = new Map<i32, i32[]>();
+		rows.set(1, list);
+		let sum: i32 = 0;
+		for (let i = 0; i < n; i++) {
+			sum = (sum * 5 + list[i]) % 65521;
+			rows.set(1, i % 2 === 0 ? other : list);
+			if (i % 3 === 2) rows.delete(1);
+			sum += list[n - 1 - i];
+		}
+		return sum * 10 + rows.size;
+	}
+	// A push through the table moves the list between two reads.
+	function grown(n: i32): i32 {
+		const list: i32[] = [];
+		for (let i = 0; i < n; i++) list.push(i + 1);
+		const rows = new Map<i32, i32[]>();
+		rows.set(4, list);
+		let sum: i32 = 0;
+		for (let i = 0; i < list.length && i < 200; i++) {
+			sum = (sum * 5 + list[i]) % 65521;
+			const row = rows.get(4);
+			if (row !== undefined && i % 2 === 0) row.push(sum);
+			sum = (sum + list[list.length - 1]) % 65521;
+		}
+		return sum * 1000 + list.length;
+	}
+	function captured(n: i32): i32 {
+		const list: i32[] = [];
+		for (let i = 0; i < n; i++) list.push(i * 5 - n);
+		let sum: i32 = 0;
+		const add = (value: i32): void => { sum = (sum * 3 + value) % 65521; };
+		for (let i = 0; i < list.length; i++) { sum = (sum + list[i]) % 65521; if (i % 4 === 3) add(list[i]); }
+		return sum;
+	}
+	// The write of the last pass appends to the list that the lookups read.
+	function appended(n: i32): i32 {
+		const list: i32[] = [], seen = new Set<i32>();
+		for (let i = 0; i < n; i++) list.push(i * 3);
+		let sum: i32 = 0;
+		for (let i = 0; i < n; i++) {
+			seen.add(list[i]);
+			list[i + 1] = list[i] + 2;
+			if (seen.has(list[i + 1] - 2)) sum += list[i + 1];
+		}
+		return sum * 1000 + seen.size * 10 + list.length;
+	}
+	for (const n of [0, 1, 7, 8, 9, 33, 70])
+		console.log(n, counted(n, 3), held(n), grown(n), captured(n), appended(n));
+`, ir => {
+	const windows = count(ir, /^byte_resolve_\d+:/gm);
+	assert.equal(windows, 10);
+}));
+
 test('byte offset writes share a window only for values of the stored kind', { timeout: 600000 }, t => run(t, `
 	function put(view: DataView, a: Float32Array, n: i32) {
 		for (let i = 0; i < n; i++) view.setFloat32(i * 4 + 1, a[i], false);
