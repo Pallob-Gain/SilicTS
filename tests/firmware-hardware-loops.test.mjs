@@ -1,14 +1,14 @@
 // SilicTS Xtensa hardware loop checks. Project license not selected.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { parseFirmware } from '../tools/firmware.mjs';
 import { compileHardwareLoops, hardwareLoopFunctions, linkedHardwareLoops } from '../tools/firmware-hardware-loops.mjs';
 import { checkLoopLayout, layoutHardwareLoops } from '../tools/firmware-loop-layout.mjs';
 import { firmwareNativeAudit } from '../tools/firmware-native-audit.mjs';
-import { checkHardwareLoops, collectTransfers } from '../tools/firmware-xtensa-transfers.mjs';
+import { checkHardwareLoops, collectTransfers, losesLoopCount } from '../tools/firmware-xtensa-transfers.mjs';
 
 test('hardware loops are an explicit AOT option', () => {
 	assert.equal(parseFirmware(['a.uvm']).hardwareLoops, undefined);
@@ -39,6 +39,27 @@ test('every path to a loop end keeps the registers of that loop', () => {
 	// A taken transfer to the end leaves the loop. Here nothing falls into the end.
 	assert.throws(() => count(change({ 13: '13: bnez a9, 19', 16: '16: j 1b' })), /never starts another pass/);
 	assert.throws(() => count(change({ 13: '13: nop', 16: '16: ill' })), /never starts another pass/);
+});
+
+test('a loop keeps the count that LLVM computed', () => {
+	const lost = lines => {
+		assert.equal(losesLoopCount(lines), true);
+		assert.throws(() => count(lines), /in sum may lose its count/);
+	};
+	assert.equal(losesLoopCount(body), false);
+	assert.equal(losesLoopCount(body.filter(line => !line.includes('loop'))), false);
+	// LLVM moved the loop over the definition of its count, so that starts the body.
+	for (const define of ['movi.n a3, 10', 'mov.n a3, a7', 'l32r a3, 100 (a)', 'l32i a3, a1, 16']) lost(change({ d: 'd: ' + define }));
+	assert.equal(count(change({ d: 'd: s32i a3, a1, 16' })), 1);
+	// A moved reload replaces a value that the body still uses, or reads an old stack slot.
+	const reload = (first, second) => change({ 5: '5: l32i a3, a1, 16', 8: '8: nop.n', d: 'd: ' + first, 10: '10: ' + second });
+	lost(reload('mov a5, a3', 'add a8, a9, a8'));
+	lost(reload('l32i a9, a2, 0', 's32i a3, a1, 20'));
+	lost(reload('l32i a3, a1, 20', 's32i a9, a1, 24'));
+	lost(reload('l32i a9, a2, 0', 's32i a9, a1, 16'));
+	assert.equal(count(reload('l32i a9, a2, 0', 's32i a9, a1, 20')), 1);
+	// Code behind the first transfer never stood in front of the loop.
+	assert.equal(count(reload('beqz a9, 1b', 'add a8, a3, a8')), 1);
 });
 
 test('the first loop instruction lies in one four-byte fetch', () => {
@@ -100,7 +121,8 @@ test('the builder pads each misaligned loop until the assembled object is valid'
 const text = lines => lines.map(line => /^\S+:$/.test(line) ? line : '\t' + line.replace(' ', '\t')).join('\n') + '\n';
 const module = lines => `\t.p2align\t2\n\t.type\tf,@function\nf:\n.Lfunc_begin3:\n${text(lines)}.Lfunc_end3:\n\t.size\tf, .Lfunc_end3-f\n`;
 function arrange(lines) {
-	const { text: result, joined, skipped } = layoutHardwareLoops(module(lines));
+	const { text: result, joined, skipped, unfit } = layoutHardwareLoops(module(lines));
+	assert.deepEqual(unfit, []);
 	return { joined, skipped, body: result.split('\n').slice(4, -3).map(line => line.trim().replace('\t', ' ')) };
 }
 // LLVM's shape: the block at the loop end follows the loop instruction and
@@ -119,11 +141,11 @@ test('a split loop with two arms moves into its range', () => {
 	// Text outside the function and a second pass change nothing.
 	const { text: result } = layoutHardwareLoops(module(arms));
 	assert.ok(result.startsWith('\t.p2align\t2\n\t.type\tf,@function\nf:\n') && result.endsWith('.Lfunc_end3:\n\t.size\tf, .Lfunc_end3-f\n'));
-	assert.deepEqual(layoutHardwareLoops(result), { text: result, joined: 0, skipped: 0 });
+	assert.deepEqual(layoutHardwareLoops(result), { text: result, joined: 0, skipped: 0, unfit: [] });
 	assert.deepEqual(layoutHardwareLoops(module(arms).replaceAll('\n', '\r\n')).text, result);
 	// Without debug information LLVM prints no label at the start of the body.
 	const plain = source => source.replace('.Lfunc_begin3:\n', '');
-	assert.deepEqual(layoutHardwareLoops(plain(module(arms))), { text: plain(result), joined: 1, skipped: 0 });
+	assert.deepEqual(layoutHardwareLoops(plain(module(arms))), { text: plain(result), joined: 1, skipped: 0, unfit: [] });
 	const data = '\t.type\ttable,@object\ntable:\n\t.word\t7\n';
 	assert.deepEqual(layoutHardwareLoops(data + plain(module(arms))).text, data + plain(result));
 	for (const unknown of [plain(module(arms)).replace(',@function', ',@object'), module(arms) + '\tloop\ta9, .LE\n'])
@@ -160,6 +182,20 @@ test('a branch to the last block starts the next pass', () => {
 	unchanged(empty.map(line => line.replace('a5, .LZ', 'a5, .LQ')), 0);
 });
 
+test('a function that cannot be assembled with hardware loops is reported', () => {
+	const unfit = lines => layoutHardwareLoops(module(lines)).unfit;
+	const loop = (steps, ...first) => ['entry a1, 32', 'loop a9, .LE', ...first, ...Array(steps).fill('add a10, a10, a4'), '.LZ:', '.LE:', '.LQ:', 'retw.n'];
+	// The end may lie 256 bytes behind the start. A corrected end needs a nop.
+	assert.deepEqual([loop(85), loop(86)].map(unfit), [[], ['f']]);
+	const next = steps => loop(steps, 'beqz a5, .LZ', 'addi a2, a2, 1');
+	assert.deepEqual([next(82), next(83)].map(unfit), [[], ['f']]);
+	// Only the padding between a branch and its target counts.
+	const branch = steps => ['entry a1, 32', ...[1, 2, 3].flatMap(n => ['loop a8, .LS' + n, 'addi.n a3, a3, 1', `.LS${n}:`]),
+		'beqi a5, 7, .LQ', ...Array(steps).fill('add a10, a10, a4'), '.LQ:', 'retw.n'];
+	assert.deepEqual([branch(42), branch(43)].map(unfit), [[], ['f']]);
+	assert.deepEqual(unfit(['entry a1, 32', '.LA:', '!loopstart a9, .LA', 'addi.n a2, a2, 1', 'retw.n']), ['f']);
+});
+
 test('an inner branch is inverted where that removes a jump', () => {
 	const inner = split(['.LC:', 'add.n a6, a6, a5', 'j .LZ', '.LA:', 'bltu a5, a7, .LB', 'j .LC', '.LB:', 'movi.n a5, 0', 'j .LC']);
 	assert.deepEqual(arrange(inner).body, ['entry a1, 32', '.LH:', 'loop a9, .LE', '.LA:', 'bgeu a5, a7, .LC', '.LB:', 'movi.n a5, 0',
@@ -183,10 +219,14 @@ test('other loop shapes keep their text', () => {
 	unchanged(change('entry a1, 32', 'entry a1, 32', 'beqz a2, .LB'), 1);
 	unchanged(change('entry a1, 32', 'entry a1, 32', 'beqz a2, .LA'), 1);
 	unchanged(change('retw.n', 'jx a8'), 1);
-	// The body is longer than the reach of the loop instruction or of a branch.
-	unchanged(change('movi.n a10, 1', ...Array(90).fill('add a10, a10, a4')), 1);
-	unchanged(change('movi.n a10, 1', ...Array(45).fill('add a10, a10, a4')), 1);
-	assert.equal(arrange(change('movi.n a10, 1', ...Array(40).fill('add a10, a10, a4'))).joined, 1);
+	// Behind its target a branch is near, in the joined order it is too far away.
+	const near = steps => split(['.LC:', 'add.n a6, a6, a5', 'j .LZ', '.LA:', 'bltu a5, a7, .LC', ...Array(steps).fill('add a10, a10, a4'), 'j .LC']);
+	unchanged(near(43), 1);
+	assert.equal(arrange(near(42)).joined, 1);
+	// The body is longer than the reach of the loop instruction.
+	const long = steps => change('add.n a6, a6, a10', ...Array(steps).fill('add a10, a10, a4'));
+	unchanged(long(82), 1);
+	assert.equal(arrange(long(75)).joined, 1);
 });
 
 test('the builder rejects a layout that changes the program', () => {
@@ -221,6 +261,56 @@ test('the number formatters keep ordinary loops', {
 	const body = name => new RegExp(`^${name}:\\r?\\n([^]*?)^\\s+\\.size`, 'm').exec(result.stdout)[1];
 	assert.match(body('uvm_fnv1a'), /\tloop\t/);
 	for (const name of ['decimal32', 'decimal64', 'fraction_digits']) assert.doesNotMatch(body(name), /\tloop/);
+});
+
+const elfTools = resolve('.cache/esp/tools/tools/xtensa-esp-elf');
+const objdump = (process.env.UVM_ESP_GCC || join(elfTools, existsSync(elfTools) ? readdirSync(elfTools)[0] : '',
+	'xtensa-esp-elf/bin/xtensa-esp32s3-elf-gcc' + (process.platform === 'win32' ? '.exe' : ''))).replace(/gcc(\.exe)?$/, 'objdump$1');
+test('a function whose loop count is overwritten keeps ordinary loops', {
+	skip: !(existsSync(espClang) && existsSync(objdump)) && process.env.UVM_REQUIRE_ESP_CLANG !== '1' && 'The Xtensa tools are not installed',
+}, async t => {
+	mkdirSync(resolve('out'), { recursive: true });
+	const directory = mkdtempSync(resolve('out', 'hardware-loops-'));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const run = (tool, args) => {
+		const result = spawnSync(tool, args, { encoding: 'utf8', windowsHide: true });
+		assert.equal(result.status, 0, result.stderr || String(result.error));
+		return result.stdout;
+	};
+	const file = name => join(directory, name);
+	const compile = args => run(espClang, ['--target=xtensa-esp-elf', '-mcpu=esp32s3', ...args]);
+	const disassemble = object => run(objdump, ['-d', '--no-show-raw-insn', object]);
+	// With 13 values alive the inner loop starts with stores of old values. LLVM
+	// puts the reload of its count and the loop in front of them.
+	const p = Array.from({ length: 13 }, (_, i) => 'p' + i);
+	writeFileSync(file('app.c'), `unsigned mix(unsigned *a, unsigned n, unsigned m) {
+		unsigned ${p.map((name, i) => `${name} = a[${i + 16}]`).join(', ')};
+		for (unsigned j = 0; j < m; j++) for (unsigned i = 0; i < n; i++) {
+			${p.map((name, i) => i % 3 ? `${name} ^= p${i - 1};` : `${name} += a[${i}] ^ i;`).join(' ')}
+			a[i & 15] = p2;
+		}
+		return ${p.join(' + ')};
+	}
+	unsigned sum(unsigned *a, unsigned n) { unsigned s = 0; while (n--) s += *a++; return s; }
+	`);
+	compile(['-O2', '-S', '-emit-llvm', file('app.c'), '-o', file('app.ll')]);
+	// Generated code has no target attributes.
+	writeFileSync(file('app.ll'), readFileSync(file('app.ll'), 'utf8').replace(/ "target-(?:cpu|features)"="[^"]*"/g, ''));
+	const flags = ['-Wno-override-module', '-ffunction-sections', '-O2'], ir = file('app.ll'), object = file('app.o');
+	const before = readFileSync(ir, 'utf8');
+	assert.deepEqual(await compileHardwareLoops({ flags, ir, assembly: file('app.s'), object, compile, disassemble }), { joined: 0, skipped: 0, ordinary: ['mix'] });
+	assert.deepEqual(hardwareLoopFunctions(disassemble(object)), ['sum']);
+	assert.equal(readFileSync(ir, 'utf8'), before);
+	assert.equal(existsSync(file('app.s.ll')), false);
+	// The other loops are ordinary, exactly as without the option.
+	const body = text => /<mix>:\r?\n([^]*?)\n\s*\n/.exec(text)[1];
+	const loops = body(disassemble(object));
+	compile([...flags, '-x', 'ir', '-c', ir, '-o', object]);
+	assert.equal(loops, body(disassemble(object)));
+	// A function outside the generated code cannot be marked.
+	writeFileSync(ir, before.replaceAll('@mix(', '@"mix"('));
+	await assert.rejects(compileHardwareLoops({ flags, ir, assembly: file('app.s'), object, compile, disassemble }), /cannot compile mix with hardware loops/);
+	assert.equal(existsSync(file('app.s.ll')), false);
 });
 
 test('the audit records linked hardware loops and rejects unrecorded ones', () => {

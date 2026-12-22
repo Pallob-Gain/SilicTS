@@ -130,20 +130,22 @@ function print(order, body, { files, labels }) {
 }
 
 // LLVM prints the short forms, so the name gives the size of an instruction.
-// The builder may later add two bytes before each hardware loop.
+// The builder may later add two bytes before each hardware loop. The assembler
+// checks a body that this step cannot read.
 function inReach(body) {
-	const { code } = instructions(body), labels = new Map(), slack = 2 * code.filter(({ op }) => op === 'loop').length;
+	const { code, labels: rest } = instructions(body) ?? { code: [], labels: [] }, labels = new Map();
 	let at = 0;
 	for (const ins of code) {
-		ins.at = at;
 		for (const label of ins.labels) labels.set(label, at);
+		if (ins.op === 'loop') at += 2;
+		ins.at = at;
 		at += ins.op.endsWith('.n') ? 2 : 3;
 	}
+	for (const label of rest) labels.set(label, at);
 	return code.every(ins => {
 		if (!known(ins.op)) return true;
 		const [first, last] = reach(ins.op), distance = labels.get(target(ins)) - ins.at;
-		const farthest = distance + Math.sign(distance) * slack;
-		return farthest >= first && farthest <= last;
+		return distance >= first && distance <= last;
 	});
 }
 
@@ -271,15 +273,19 @@ export function checkLoopLayout(before, after, name) {
 /**
  * Correct the ends of the hardware loops in LLVM assembly text, then join the
  * split loops. `joined` counts the joined loops and `skipped` those of a shape
- * this step does not support.
+ * this step does not support. `unfit` names the functions that LLVM cannot build
+ * with hardware loops: it left a loop pseudo instruction, or a loop or branch is
+ * out of reach.
  */
 export function layoutHardwareLoops(assembly) {
+	const unfit = [];
 	let joined = 0, skipped = 0, found = 0;
 	const source = assembly.replaceAll('\r\n', '\n'), count = text => text.match(/^\s*loop/gm)?.length ?? 0;
 	// LLVM prints the label at the start of a body only with debug information.
 	const text = source.replace(/^(\t\.type\t(\S+),@function\n\2:\n(?:\.Lfunc_begin\d+:\n)?)([^]*?)(?=^\.Lfunc_end\d+:\n)/gm, (whole, head, name, body) => {
 		const loops = count(body), separate = loops ? separateEnds(body) : body;
 		found += loops;
+		if (/^\t!loop/m.test(body) || (loops && !inReach(separate))) unfit.push(name);
 		let result = separate;
 		for (let index = 0; index < loops; index++) {
 			const changed = joinLoop(result, index);
@@ -293,5 +299,5 @@ export function layoutHardwareLoops(assembly) {
 		return head + result;
 	});
 	if (found !== count(source)) throw new Error('Hardware loop outside a known function body');
-	return { text, joined, skipped };
+	return { text, joined, skipped, unfit };
 }

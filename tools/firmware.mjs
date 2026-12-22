@@ -365,8 +365,9 @@ export async function buildFirmware(options) {
 		const compile=args=>run(tools.clang,[...targetFlags,...args],{env:tools.env,capture:true});
 		if(hardwareLoops) {
 			const assembly=join(directory,'application.s'),disassemble=file=>inspect('objdump',['-d','--no-show-raw-insn',file]);
-			const {joined,skipped}=await compileHardwareLoops({flags:codeFlags,ir,assembly,object,compile,disassemble});
+			const {joined,skipped,ordinary}=await compileHardwareLoops({flags:codeFlags,ir,assembly,object,compile,disassemble});
 			if(joined||skipped)console.log(`Hardware loop layout: ${joined} joined, ${skipped} skipped.`);
+			if(ordinary.length)console.log(`Functions kept with ordinary loops: ${ordinary.join(', ')}.`);
 			await unlink(assembly);
 			hardwareLoopNames=hardwareLoopFunctions(disassemble(object));
 		} else compile([...codeFlags,'-x','ir','-c',ir,'-o',object]);
