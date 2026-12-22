@@ -2771,14 +2771,14 @@ fn has_own(value: &Value, k: &str) -> Result<bool> {
     feature = "json-stringify"
 ))]
 fn keys(value: &Value) -> Result<Vec<String>> {
+    #[cfg_attr(all(target_os = "espidf", not(feature = "regexp"), not(feature = "iterator-protocols")), allow(unused_mut))]
     let mut keys: Vec<String> = match value {
-        Value::Object(o) => o
-            .borrow()
-            .properties
-            .iter()
-            .filter(|p| p.enumerable)
-            .map(|p| p.key.to_string())
-            .collect(),
+        Value::Object(o) => {
+            let properties = &o.borrow().properties;
+            let keys = properties.iter().filter(|p| p.enumerable).map(|p| p.key);
+            return Ok(super::key_order::names(properties.len(), keys));
+        }
+        // Array and string indices ascend, and no named property is an index.
         Value::Array(a) => a
             .borrow()
             .items
@@ -2808,12 +2808,6 @@ fn keys(value: &Value) -> Result<Vec<String>> {
             );
         }
     }
-    keys.sort_by(|a, b| match (array_index(a), array_index(b)) {
-        (Some(a), Some(b)) => a.cmp(&b),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        _ => std::cmp::Ordering::Equal,
-    });
     Ok(keys)
 }
 #[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-array-join"), not(feature = "fixed-no-to-string")))]

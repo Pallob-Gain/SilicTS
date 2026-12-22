@@ -51,6 +51,7 @@ pub fn valid_promise_operation(operation: usize, count: usize) -> bool {
 pub mod audio;
 mod date;
 mod execution;
+mod key_order;
 pub mod filesystem;
 mod gc;
 pub use gc::{CollectionStats, MemoryStatistics};

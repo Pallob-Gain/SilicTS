@@ -239,23 +239,22 @@ impl Builder {
                     return Err("thread data supports plain objects and arrays, not class instances, Symbol keys or capabilities".into());
                 }
                 self.charge(1, NODE_BYTES)?;
-                let mut entries = Vec::new();
+                // Store fields in Object.keys order: integer keys ascending, then
+                // insertion order. Keys, JSON and for-in then read them directly.
+                let (mut entries, mut names) = (Vec::new(), Vec::new());
                 for property in &object.properties {
                     if property.accessor {
                         return Err("thread data cannot contain accessor properties".into());
                     }
                     if property.enumerable {
-                        entries.push(property);
+                        match array_index(property.key) {
+                            Some(index) => entries.push((index, property)),
+                            None => names.push((usize::MAX, property)),
+                        }
                     }
                 }
-                // Store fields in Object.keys order: integer keys ascending, then
-                // insertion order. Keys, JSON and for-in then read them directly.
-                entries.sort_by(|a, b| match (array_index(a.key), array_index(b.key)) {
-                    (Some(a), Some(b)) => a.cmp(&b),
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    _ => std::cmp::Ordering::Equal,
-                });
+                key_order::sort(&mut entries, |a, b| a.0 < b.0);
+                entries.append(&mut names);
                 if self.count + entries.len() > MAX_NODES {
                     return Err("thread data exceeds 512 values".into());
                 }
@@ -264,7 +263,7 @@ impl Builder {
                 let empty = Span { start: 0, len: 0 };
                 self.fields.resize(start + len, (empty, NONE));
                 let mut height = 0;
-                for (index, property) in entries.iter().enumerate() {
+                for (index, (_, property)) in entries.iter().enumerate() {
                     self.charge(1, NODE_BYTES + property.key.len())?;
                     let key = self.span(property.key.as_bytes());
                     let Some((node, child)) = self.value(&property.value, depth + 1)? else {
@@ -280,8 +279,8 @@ impl Builder {
                     let first = self.sorted.len();
                     self.sorted.extend(0..len as u32);
                     let (fields, data) = (&self.fields[start..], &self.data);
-                    self.sorted[first..].sort_unstable_by(|a, b| {
-                        data[fields[*a as usize].0.range()].cmp(&data[fields[*b as usize].0.range()])
+                    key_order::sort(&mut self.sorted[first..], |a, b| {
+                        data[fields[*a as usize].0.range()] < data[fields[*b as usize].0.range()]
                     });
                     first as u32
                 } else {

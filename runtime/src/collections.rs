@@ -1799,25 +1799,8 @@ impl values::Registry {
         self.check_growth(size, other)?;
         let keys = match value {
             Value::Object(object) => {
-                let object = object.borrow();
-                // Sort bounded indices without an uncharged stable-sort scratch
-                // allocation, retaining insertion order for non-index names.
-                let mut order: Vec<usize> = (0..object.properties.len()).collect();
-                order.sort_unstable_by(|left, right| {
-                    match (
-                        numeric_key(object.properties.get(*left).unwrap().key),
-                        numeric_key(object.properties.get(*right).unwrap().key),
-                    ) {
-                        (Some(left), Some(right)) => left.cmp(&right),
-                        (Some(_), None) => std::cmp::Ordering::Less,
-                        (None, Some(_)) => std::cmp::Ordering::Greater,
-                        _ => left.cmp(right),
-                    }
-                });
-                order
-                    .iter()
-                    .map(|index| object.properties.get(*index).unwrap().key.to_string())
-                    .collect::<Vec<_>>()
+                let properties = &object.borrow().properties;
+                super::key_order::names(properties.len(), properties.iter().map(|p| p.key))
             }
             Value::Array(array) => {
                 let array = array.borrow();
