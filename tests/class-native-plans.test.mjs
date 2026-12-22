@@ -300,10 +300,15 @@ test('an external helper captures the outer class binding during static initiali
 	const definition = body(functions[define.b].name);
 	const inner = definition.find(i => i.op === OP.CELL && i.b === 65535);
 	const closure = name => definition.find(i => i.op === OP.CLOSURE && functions[i.b].name === name);
+	// The first argument of a direct call, or the slot it was copied from.
+	const passed = (code, name) => {
+		const call = code.find(i => i.op === OP.CALL && functions[i.b].name === name);
+		return code.slice(0, code.indexOf(call)).findLast(i => i.dest === call.start && i.op === OP.MOVE)?.b ?? call.start;
+	};
 	assert.ok(definition.some(i => i.op === OP.CELL_SET && i.dest === inner.dest));
 	assert.equal(closure('Meter_constructor').start, inner.dest);
 	assert.notEqual(inner.dest, 0);
-	assert.equal(closure('assess').start, 0);
+	assert.equal(passed(definition, 'assess'), 0);
 	assert.ok(body('assess').some(i => i.op === OP.CELL_GET && i.b === 0));
 });
 
@@ -317,9 +322,11 @@ test('a static method forwards the outer class binding to a helper default argum
 		}
 		console.log(Meter.initialized);`);
 	const method = body(functions.find(f => f.name.startsWith('Meter_read_')).name);
-	const relay = method.find(i => i.op === OP.CLOSURE && functions[i.b].name === 'relay');
-	assert.equal(relay.argc, 1);
-	assert.notEqual(relay.start, method.find(i => i.op === OP.CELL_GET).b);
+	const relay = method.find(i => i.op === OP.CALL && functions[i.b].name === 'relay');
+	assert.equal(relay.argc, 2);
+	const binding = method.slice(0, method.indexOf(relay)).findLast(i => i.dest === relay.start);
+	assert.equal(binding.op, OP.MOVE);
+	assert.notEqual(binding.b, method.find(i => i.op === OP.CELL_GET).b);
 	assert.ok(body('relay').some(i => i.op === OP.CLOSURE && functions[i.b].name === 'check' && i.argc === 1));
 	assert.ok(body('check').some(i => i.op === OP.CELL_GET && i.b === 0));
 });
@@ -1252,7 +1259,7 @@ test('forwarding keeps side effects, reordered parameters, mutable fields and ov
 	`;
 	const { targets } = inspect(source);
 	assert.deepEqual(targets('testMeter').sort(), ['Meter_measure','Meter_read','Meter_step','Other_measure']);
-	assert.deepEqual(targets('testMutable'), ['__set_property','Mutable_run']);
+	assert.deepEqual(targets('testMutable'), ['Mutable_run']);
 	await compareTyped(t, source, ['4 13 21'], () => {});
 });
 
@@ -1326,8 +1333,8 @@ for (let i = 0; i < 5; ++i) console.log(viaID(i), again(i));
 `;
 	const { targets, body } = inspect(fixture);
 	assert.equal(body('viaID').filter(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG).length, 1);
-	assert.deepEqual(targets('viaID').sort(), ['B_convert', 'Base_convert', 'C_convert', 'D_convert', 'Fifth_convert']);
-	assert.deepEqual(targets('again'), ['Base_read']);
+	assert.deepEqual(targets('viaID').sort(), ['B_convert', 'Base_convert', 'C_convert', 'D_convert', 'Fifth_convert', 'make']);
+	assert.deepEqual(targets('again'), ['make', 'Base_read']);
 	await compareTyped(t, fixture, ['21 31', '22 32', '23 33', '24 34', '25 35'], () => {});
 });
 

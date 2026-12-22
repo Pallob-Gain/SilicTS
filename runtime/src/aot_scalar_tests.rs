@@ -1784,20 +1784,144 @@ fn async_await_counter_updates_and_direct_calls_preserve_safe_owner_headroom() {
         m.assign(0, cell).unwrap();
         let bound = m.native.owner_retained_storage_bytes() + 1024;
         m.retained_storage = Some(bound);
-        for value in [Value::String("new".into()), Value::Number(1.0), Value::Number(2.0)] {
+        for (value, freed) in [(Value::String("new".into()), 0), (Value::Number(1.0), 3), (Value::Number(2.0), 3)] {
             m.assign(1, value.clone()).unwrap();
             assert_eq!(m.perform::<39>(0, 1, 0), OK);
             assert_eq!(m.perform::<38>(2, 0, 0), OK);
             assert_eq!(m.registers[2], Some(value));
-            assert_eq!(m.retained_storage, Some(bound));
+            assert_eq!(m.retained_storage, Some(bound - freed));
         }
+        let bound = bound - 3;
         assert_eq!(m.perform::<41>(3, 0, 1 | 1 << 16), OK);
         assert_eq!(m.retained_storage, Some(bound));
         assert!(m.native.owner_retained_storage_bytes() <= bound);
         m.assign(1, Value::String("growing".into())).unwrap();
         assert_eq!(m.perform::<39>(0, 1, 0), OK);
-        assert!(m.retained_storage.is_none());
+        assert_eq!(m.retained_storage, Some(bound + 7));
         assert_eq!(m.native.asynchronous.storage_bound(), 7);
+    });
+}
+
+#[test]
+fn scalar_stores_match_a_full_assignment_for_every_previous_slot() {
+    unsafe extern "C" fn unused(_: *mut Context) -> i32 { panic!("stores run no application code") }
+    let compiled = unsafe { CompiledProgram::new(0, vec![unused]) };
+    let word = |kind, bits| Value::primitive(primitives::Primitive::new(kind, bits).unwrap());
+    let shared: std::rc::Rc<[u8]> = std::rc::Rc::from(vec![7u8; 9]);
+    let previous = [
+        None, Some(Value::Number(-0.0)), Some(Value::Bool(true)), Some(Value::Null),
+        Some(Value::Undefined), Some(word(7, u64::MAX)), Some(Value::String("four".into())),
+        Some(Value::String("x".repeat(90).into())), Some(Value::Buffer(shared.clone())),
+    ];
+    for old in previous {
+        for new in [Value::Number(f64::NAN), Value::Bool(false), word(1, 255), word(8, 1 << 63)] {
+            let run = |stored: bool| {
+                let mut result = None;
+                with_function_machine(&[function(vec![instruction(16, 0, 0, 0)], 1)], vec![None; 3], 0, Some(&compiled), |m| {
+                    m.assign(0, Value::String("neighbour".into())).unwrap();
+                    if let Some(old) = &old { m.assign(1, old.clone()).unwrap(); }
+                    let status = if stored { m.set_scalar(1, new.clone()) } else {
+                        m.assign(1, new.clone()).unwrap();
+                        OK
+                    };
+                    assert_eq!(status, OK);
+                    assert_eq!(m.registers[0], Some(Value::String("neighbour".into())));
+                    let bits = aot::scalar_parts(m.registers[1].as_ref().unwrap());
+                    result = Some((bits, m.invocation.register_strings, std::rc::Rc::strong_count(&shared)));
+                });
+                result.unwrap()
+            };
+            assert_eq!(run(true), run(false));
+            assert_eq!(run(true).1, "neighbour".len());
+        }
+    }
+    with_function_machine(&[function(vec![instruction(16, 0, 0, 0)], 1)], vec![None; 3], 0, Some(&compiled), |m| {
+        assert_eq!(m.set_scalar(3, Value::Bool(true)), TRAP);
+        let ctx = (m as *mut Machine<'_>).cast::<Context>();
+        assert_eq!(unsafe { uvm_aot_set_primitive(ctx, 1, 0, 1) }, TRAP);
+        assert_eq!(unsafe { uvm_aot_set_primitive(ctx, 1, 300, 1) }, TRAP);
+        assert_eq!(unsafe { uvm_aot_set_primitive(ctx, 1, 1, 256) }, TRAP);
+        assert!(m.registers[1].is_none());
+    });
+}
+
+#[test]
+fn growing_a_captured_string_keeps_the_exact_quota_without_a_scan() {
+    // The live registers, the cell and unrelated retained data share one limit.
+    for (spare, inflated, fits) in [(5, 0, true), (4, 0, false), (5, 4096, true), (4, 4096, false)] {
+        with_function_machine(&[function(vec![instruction(16, 0, 0, 0)], 1)], vec![None; 4], 0, None, |m| {
+            let cell = m.native.asynchronous.cell(Value::String("abc".into())).unwrap();
+            let _other = m.native.asynchronous.cell(Value::String("unrelated".into())).unwrap();
+            m.assign(0, cell.clone()).unwrap();
+            m.assign(1, Value::String("abcdefgh".into())).unwrap();
+            // A dead payload can leave the bound above the exact figure.
+            m.retained_storage = Some(m.native.owner_retained_storage_bytes() + inflated);
+            *m.live_strings = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes()
+                - m.invocation.register_strings - spare;
+            let status = m.perform::<39>(0, 1, 0);
+            assert_eq!(status == OK, fits, "spare {spare} inflated {inflated}");
+            if !fits {
+                assert!(matches!(&m.error, Some(ExecutionError::Trap(e)) if e == "live string storage exceeds 4 MiB"));
+            }
+            *m.live_strings = 0;
+        });
+    }
+}
+
+#[test]
+fn captured_payload_bounds_never_fall_below_the_exact_total() {
+    with_function_machine(&[function(vec![instruction(16, 0, 0, 0)], 1)], vec![None; 8], 0, None, |m| {
+        for register in 0..3 {
+            let cell = m.native.asynchronous.cell(Value::Undefined).unwrap();
+            m.assign(register, cell).unwrap();
+        }
+        m.native.asynchronous.storage_bytes();
+        let mut seed = 0x9e37_79b9u32;
+        let mut kept = Vec::new();
+        for step in 0..4000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let size = (seed >> 8) as usize % 200;
+            let value = match seed % 4 {
+                0 => Value::Number(size as f64),
+                1 => Value::Buffer(std::rc::Rc::from(vec![1u8; size])),
+                _ => Value::String("x".repeat(size).into()),
+            };
+            m.assign(4, value).unwrap();
+            match seed >> 28 {
+                0 => {
+                    let captures = vec![m.registers[4].clone().unwrap()];
+                    kept.push(m.native.asynchronous.callable(async_state::Callable::Function {
+                        function: 0, captures,
+                    }).unwrap());
+                    m.retained_storage = None;
+                }
+                1 => {
+                    let value = m.registers[4].clone().unwrap();
+                    kept.push(m.native.asynchronous.cell(value).unwrap());
+                    m.retained_storage = None;
+                }
+                2 => kept.clear(),
+                _ => assert_eq!(m.perform::<39>((seed >> 4) as usize % 3, 4, 0), OK),
+            }
+            // storage_bound() itself asserts the exact scan in debug builds.
+            let owner = m.native.owner_retained_storage_bound();
+            let exact: usize = m.native.asynchronous.cells.iter().filter_map(std::rc::Weak::upgrade)
+                .map(|cell| cell.borrow().string_bytes()).sum();
+            assert!(owner >= exact, "step {step}");
+            if let Some(bound) = m.retained_storage {
+                assert!(bound >= exact, "step {step}");
+            }
+        }
+        kept.clear();
+        for register in 0..3 {
+            m.assign(4, Value::Null).unwrap();
+            assert_eq!(m.perform::<39>(register, 4, 0), OK);
+        }
+        // Balanced differences return to zero instead of drifting upwards.
+        m.retained_storage = None;
+        assert_eq!(m.native.asynchronous.storage_bytes(), 0);
     });
 }
 

@@ -200,6 +200,18 @@ export class NumericEmission {
 		if (prefix && required.length) fn.scalarInputs = required;
 	}
 
+	// Bind checked arguments before any other prologue work. Each binding is a
+	// plain copy, which allocateRegisters can replace by the exact check.
+	bindInputs(fn, declaration) {
+		const bound = new Set();
+		if (fn.fixedRegisters || this.report.callbacks.has(declaration)) return bound;
+		for (const { register, node } of fn.scalarInputs ?? []) {
+			fn.compiler.libraryLanguage.bindPattern(fn, node.name, register, false, node);
+			bound.add(node);
+		}
+		return bound;
+	}
+
 	// Place a constant default in the argument window only for a closed,
 	// synchronous function. A callback, spread, conditional undefined or
 	// effectful initializer keeps the ordinary callee-side binding semantics.

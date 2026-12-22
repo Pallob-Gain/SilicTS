@@ -442,6 +442,9 @@ int32_t uvm_aot_primitive_scalar(UvmAotContext *ctx, uint32_t a, uint32_t b,
   default checks for actual `undefined` before choosing the default. A supplied
   value must satisfy its own assertion. A nullable `??` read can instead accept
   either null or undefined.
+- A leading argument assertion may write a fresh local instead of its own slot.
+  The entry then loads the argument once and the assertion becomes a native
+  copy. Its position, charge and failure do not change.
 - The saved PC selects the live native inputs after fulfillment or rejection.
   Verified direct inputs and saved native locals use their established
   representation without checking their tags again. An explicit assertion
@@ -469,6 +472,15 @@ int32_t uvm_aot_primitive_scalar(UvmAotContext *ctx, uint32_t a, uint32_t b,
 | 4 | The result has a different representation. Use the assigned managed value or fail its assertion. Leave the output unread. |
 | 5 with request bit `0x100` | The managed value is null or undefined. Take the nullish path and leave the output unread. |
 | Throw or trap | Follow the original error path without consuming scalar bits. |
+
+Property reads and writes have their own entries. `uvm_aot_property_get` and
+`uvm_aot_property_set` take the context, a destination and a `VALUE_OP`
+argument window with a fourth zero operand. `uvm_aot_property_get_scalar`
+adds the tag and output pointer of a scalar producer. They perform selectors
+1 and 2 exactly. A hit on an own data field uses the cache entry of the
+instruction. Every other receiver, key, descriptor and error takes the shared
+operation. The compiler selects these operations in place of its accessor
+helpers only when no live instruction can install an accessor under the key.
 
 A completed producer must never be replayed. The existing
 `uvm_aot_try_property_scalar` has its own convention. Status 4 there declines

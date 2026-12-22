@@ -159,6 +159,6 @@ test('closed pair aliases keep native slots while escaped receivers retain ordin
 	assert.deepEqual(fields(OP.FIELD_SET, /^Box_/), []);
 	const calls = fields.calls('startup');
 	assert.deepEqual(calls.map(name => name.replace(/_\d+$/, '')),
-		['Box_alias', '__get_property', '__set_property', 'sum', 'sum', 'Box_read']);
-	assert.deepEqual(fields.calls(calls.at(-1)), ['__get_property']);
+		['Box_alias', 'sum', 'sum', 'Box_read']);
+	assert.deepEqual(fields.calls(calls.at(-1)), []);
 });

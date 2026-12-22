@@ -182,6 +182,19 @@ compiler can supply an omitted numeric literal default in the call window.
 Supplied arguments must exclude `undefined`. An escaping function, a spread,
 or an effectful default keeps its ordinary parameter initialization.
 
+A required scalar parameter without a proven type is checked once, before the
+body. The `UNBOX` loads it into its local, which has that exact type if every
+other write agrees. The argument slot itself stays opaque.
+
+A private synchronous module function with only direct calls receives its
+captures as the leading arguments of `CALL`. A variable that can change is
+passed as its cell, so argument evaluation and the callee see one storage.
+Captures and parameters share the limit of 32 slots. A function that is
+exported, stored or compared, or that has an optional, default or rest
+parameter, keeps its closure and its opaque signature. So does every such
+function that is called from a function which would otherwise need more than
+256 registers.
+
 Eligible records and class instances use a fixed field layout. The stored
 width includes conversions at the assignment site, including shorthand
 properties. Direct member calls require a known receiver and a proven

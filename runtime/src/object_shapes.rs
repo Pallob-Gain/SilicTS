@@ -318,6 +318,27 @@ impl Properties {
         let _ = (slot, value, definition);
         true
     }
+    /// Whether an own field can take this value without rebuilding its body.
+    /// Only layouts without per-property descriptors qualify.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-set")))]
+    #[inline]
+    pub(super) fn keeps_layout(&self, slot: usize, value: &Value) -> bool {
+        #[cfg(not(any(not(target_os = "espidf"), feature = "packed-records")))]
+        let _ = (slot, value);
+        match self {
+            Self::Shaped { .. } => true,
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::Mixed(body) => body.accepts(slot, value),
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Self::Packed(body) => match value {
+                Value::Number(_) => body.scalar_kind_at(slot, 11),
+                Value::Bool(_) => body.scalar_kind_at(slot, 12),
+                Value::Primitive(kind, _) => body.scalar_kind_at(slot, *kind),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
     /// A fixed layout has plain data fields. Mixed fields can contain
     /// references, so only is_packed() establishes a scalar-only GC leaf.
     pub fn has_fixed_layout(&self) -> bool {

@@ -2475,6 +2475,37 @@ fixed_read!(54, 45, uvm_aot_view_get_45, uvm_aot_view_get_45_scalar);
 fixed_read!(54, 46, uvm_aot_view_get_46, uvm_aot_view_get_46_scalar);
 #[cfg(any(not(target_os = "espidf"), feature = "string-switch"))]
 fixed_read!(55, 211, uvm_aot_switch_string, uvm_aot_switch_string_scalar);
+
+/// Read `object[key]` from a two-slot window. An own data field goes through
+/// the cache entry of this instruction.
+/// # Safety
+/// See the module's verified native operation contract.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-get")))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_property_get(ctx: *mut Context, dst: u32, window: u32, _: u32) -> i32 {
+    machine(ctx).property_get(dst as usize, window as usize, None)
+}
+/// # Safety
+/// The result pointer must be aligned, writable and disjoint from the live
+/// context. See the module's verified operation contract.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-get")))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_property_get_scalar(
+    ctx: *mut Context, dst: u32, window: u32, tag: u32, out: *mut u64,
+) -> i32 {
+    let mut bits = 0;
+    let status = machine(ctx).property_get(dst as usize, window as usize, Some((tag, &mut bits)));
+    if status == OK { out.write(bits); }
+    status
+}
+/// Assign `object[key] = value` from a three-slot window.
+/// # Safety
+/// See the module's verified native operation contract.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-property-set")))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_property_set(ctx: *mut Context, dst: u32, window: u32, _: u32) -> i32 {
+    machine(ctx).property_set(dst as usize, window as usize)
+}
 #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
 fixed_read!(55, 213, uvm_aot_number_pop_or, uvm_aot_number_pop_or_scalar);
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]

@@ -167,6 +167,28 @@ export function child<N extends NativeNumeric>(writer: Writer, value: Child<N>):
 	return escaped(writer, text, false);
 }
 
+/** Compiler implementation detail: the markup of a scalar child, if it needs
+ * no escaping and fits the chunk after the text already in it. Every other
+ * value takes the ordered path below, including one that will be rejected. */
+export function scalar<N extends NativeNumeric>(writer: Writer, text: string, value: Child<N>): string | Promise<void> {
+	if (value === null || value === undefined || typeof value === 'boolean') return '';
+	const room = 256 - text.length;
+	if (typeof value === 'number') {
+		const digits = String(value);
+		return digits.length <= room ? digits : ordered(writer, text, value);
+	}
+	if (typeof value !== 'string' || value.length > room || needsEscape(value, false)) return ordered(writer, text, value);
+	return value;
+}
+
+/** Finish the current chunk, then the child. */
+async function ordered<N extends NativeNumeric>(writer: Writer, text: string, value: Child<N>): Promise<void> {
+	const first = write(writer, text);
+	if (first !== undefined) await first;
+	const next = child(writer, value);
+	if (next !== undefined) await next;
+}
+
 /** HTML escaping does not make an executable URL safe. */
 function url(value: string): void {
 	if (value !== value.trim()) throw new Error('SSR URL contains leading or trailing whitespace');
@@ -200,6 +222,31 @@ export function attribute<N extends NativeNumeric>(writer: Writer, name: string,
 		return writer.write(markup);
 	}
 	return attributeLong(writer, name, text);
+}
+
+/** Compiler implementation detail: like scalar(), for an attribute without a URL. */
+export function scalarAttribute<N extends NativeNumeric>(writer: Writer, text: string, name: string, value: string | N | boolean | null | undefined, boolean: boolean): string | Promise<void> {
+	if (value === null || value === undefined) return '';
+	const room = 256 - text.length;
+	if (boolean) {
+		if (value === false) return '';
+		return value === true && name.length < room ? ' ' + name : orderedAttribute(writer, text, name, value, boolean);
+	}
+	if (typeof value === 'string') {
+		if (value.length + name.length + 4 > room || needsEscape(value, true)) return orderedAttribute(writer, text, name, value, boolean);
+		return ' ' + name + '="' + value + '"';
+	}
+	if (typeof value !== 'number' && typeof value !== 'boolean') return orderedAttribute(writer, text, name, value, boolean);
+	const markup = ' ' + name + '="' + String(value) + '"';
+	return markup.length <= room ? markup : orderedAttribute(writer, text, name, value, boolean);
+}
+
+/** Finish the current chunk, then the attribute. */
+async function orderedAttribute<N extends NativeNumeric>(writer: Writer, text: string, name: string, value: string | N | boolean | null | undefined, boolean: boolean): Promise<void> {
+	const first = write(writer, text);
+	if (first !== undefined) await first;
+	const next = attribute(writer, name, value, boolean, false);
+	if (next !== undefined) await next;
 }
 
 async function attributeLong(writer: Writer, name: string, text: string): Promise<void> {

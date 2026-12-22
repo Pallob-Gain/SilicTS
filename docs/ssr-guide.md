@@ -44,6 +44,13 @@ await renderFragment(Card, props, writer); // no doctype
 
 A writer implements `write(chunk: string): Promise<void>`. The renderer awaits transport writes, allowing network capacity to govern output. It does not construct a virtual DOM or concatenate the whole page. Individual renderer chunks contain at most 256 UTF-16 code units, preserving surrogate pairs, and at most 1 KiB UTF-8. HTTP responses coalesce these small chunks in a buffer capped at 4 KiB, awaiting network progress when full and flushing on end; explicit `response.flush()` is also available. Static markup remains compiled constants; raw CSS/images use the packaged resource store.
 
+A compiled template joins static markup with the short text, numbers and ordinary
+attributes around it, and passes the result to the writer in chunks of up to 256
+code units. This applies to every writer. A component, list, template or function child, a URL
+attribute, a value that needs escaping or does not fit, and any expression that
+could throw first hand over all earlier output. An error therefore still follows
+exactly the markup before it, and a pending write still stops rendering.
+
 Writers may also implement `tryWrite(chunk: string): boolean`. Returning true means
 the **complete chunk** was accepted synchronously into bounded storage; returning
 false must consume **none** of it. The renderer calls and awaits ordinary `write`
@@ -62,9 +69,9 @@ only for synchronously accepted chunks; escaping, URL checks, props snapshots,
 and plain custom writers retain their existing contracts.
 
 HTTP `Response` opts into SSR coalescing through its `coalesce: true` writer hint.
-`render()` and `renderFragment()` check this hint once and combine adjacent small
-tokens before calling that writer. Custom writers keep their existing direct
-path unless they explicitly set `coalesce: true`. The coalescer keeps at most 256 UTF-16 code units (at most
+`render()` and `renderFragment()` check this hint once and combine the chunks of
+adjacent templates before calling that writer. Custom writers receive each template's
+chunks directly unless they explicitly set `coalesce: true`. The coalescer keeps at most 256 UTF-16 code units (at most
 768 UTF-8 bytes) in one pending string, then forward a bounded chunk. This avoids
 entering the HTTP writer separately for every short text value or attribute.
 The pending string flushes when the next token exceeds the capacity, when the
@@ -74,7 +81,7 @@ a whole-page allocation or cache, and direct `write()`, `child()`, and
 `attribute()` calls retain their writer behavior. A producer paused without
 issuing another write does not create a background flush timer.
 
-Short dynamic values that need no escaping go directly to the writer. Escaping processes bounded Unicode spans rather than individual UTF-16 units; each temporary escape window is bounded, and its expanded output still uses the same writer limits. Output remains sequential and waits for backpressure before advancing.
+Short dynamic values that need no escaping join the current chunk. Escaping processes bounded Unicode spans rather than individual UTF-16 units; each temporary escape window is bounded, and its expanded output still uses the same writer limits. Output remains sequential and waits for backpressure before advancing.
 
 Props are copied into an isolated, bounded in-memory snapshot before the first write. Snapshot binding version 2 preserves the successful result's source types: ordinary numbers retain NaN, infinities and negative zero; native numeric scalars retain their exact kind and bits. Undefined fields and array entries remain undefined. Plain record data descriptors, property order and the ordinary/null-prototype marker are preserved. Repeated references are copied independently, so later source mutations cannot alter a pending request.
 

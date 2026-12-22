@@ -12,6 +12,8 @@ import { machineFieldKind } from './records.mjs';
 import { callWithCallback } from './private-callbacks.mjs';
 import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
 import { pruneLoweredProgram } from './reachability.mjs';
+import { directProperties } from './direct-properties.mjs';
+import { helperKey } from './module-owners.mjs';
 import { inlineGuardedReference } from './guarded-references.mjs';
 import { inlineLiteralLength } from './literal-length.mjs';
 import { bindTemporary, inlineTemporary } from './temporary-records.mjs';
@@ -79,8 +81,24 @@ function throwSourceDiagnostics(diagnostics) {
 	}).join('\n'));
 }
 
-export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion = MACHINE_PACKAGE_VERSION, numerics = 'machine', sdkDirectory: directory,
-	projectRoot, numericWarnings, warningsAsErrors } = {}) {
+export function compileSourceArtifact(source, options) {
+	// Captures passed as leading arguments make the argument windows of a
+	// caller longer. When one no longer fits its frame, compile once more with
+	// closures for the private helpers it calls. Each round adds a helper.
+	const closed = new Set();
+	for (;;) {
+		const crowded = new Set();
+		try { return compileProgram(source, options, closed, crowded); }
+		catch (error) {
+			const known = closed.size;
+			for (const helper of crowded) closed.add(helper);
+			if (closed.size === known) throw error;
+		}
+	}
+}
+
+function compileProgram(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion = MACHINE_PACKAGE_VERSION, numerics = 'machine', sdkDirectory: directory,
+	projectRoot, numericWarnings, warningsAsErrors } = {}, closedHelpers, crowdedHelpers) {
 	if (packageVersion !== MACHINE_PACKAGE_VERSION)
 		throw new Error(`Package version must be ${MACHINE_PACKAGE_VERSION}. Rebuild from source with the current compiler.`);
 	assets = assetMode(assets);
@@ -179,6 +197,7 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 	compiler.sourceMap = new SourceMapCollector(lowered.keys());
 	compiler.prune = prune !== false;
 	compiler.packageVersion = packageVersion;
+	Object.assign(compiler, { closedHelpers, crowdedHelpers });
 	compiler.resources = publicResources(publicDir, assets);
 	if (compiler.resources.length) {
 		compiler.minimumVersion = Math.max(compiler.minimumVersion, 15);
@@ -923,10 +942,11 @@ class BootstrapCompiler extends Compiler {
 				if (this.machine.loopInput(this, declaration, parameter, captures.size > 0))
 					fn.emit(OP.UNBOX, register, register, REP.NUMBER, parameter);
 			}
+			const bound = this.machine?.bindInputs(fn, declaration);
 			if(capturedThisCell!==undefined){fn.thisRegister=fn.register(declaration);fn.emit(OP.CELL_GET,fn.thisRegister,capturedThisCell);}
 			if(fn.classContext){const environment=fn.localSymbol(fn.classContext.token);if(environment){fn.classEnvironment=fn.register(declaration);fn.emit(OP.CELL_GET,fn.classEnvironment,environment.register);}}
 			for (const [index, { parameter, register }] of parameters.entries()) {
-				if (fn.recordSignature?.params.has(index)) continue;
+				if (fn.recordSignature?.params.has(index) || bound?.has(parameter)) continue;
 				let value = parameter.initializer && !this.machine?.directDefault(this, parameter)
 					? this.libraryLanguage.defaultValue(fn,register,parameter.initializer,parameter) : register;
 				// Indirect array callbacks enter with opaque parameters. Narrow
@@ -979,6 +999,8 @@ class BootstrapCompiler extends Compiler {
 			this.fonts = this.fontAssets.finish(this.widgets, { bold });
 		} catch (error) { this.fail(this.sourceFile, error.message); }
 		pruneLoweredProgram(this);
+		// An access helper can lose its last call here.
+		if (directProperties(this)) pruneLoweredProgram(this);
 		allocateRegisters(this);
 		return encodePackage(this);
 	}
@@ -1024,8 +1046,12 @@ class BootstrapCompiler extends Compiler {
 		fn.callSites.push({ function: callee.id, node });
 		const heap = this.machineFields ?? this.typedHeap;
 		const receivers = heap?.moduleReceivers.get(declaration);
-		const cells = heap?.directAsync?.has(declaration) && !callee.captureThis && !callee.recordSignature &&
+		// A suspended frame only takes over module variables that every job
+		// updates through the same cell. A synchronous call can pass whatever
+		// its closure would have captured at this point.
+		const cells = heap?.directCalls?.has(declaration) && !callee.captureThis && !callee.recordSignature &&
 			callee.captureSymbols?.every(symbol => {
+				if (!callee.async) return true;
 				const decl = symbol.valueDeclaration;
 				return decl && ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) &&
 					(decl.parent.flags & ts.NodeFlags.Let) && ts.isVariableStatement(decl.parent.parent) &&
@@ -1040,6 +1066,7 @@ class BootstrapCompiler extends Compiler {
 				: callee.captureSymbols.map(symbol => fn.localSymbol(symbol).register);
 			if (callee.moduleInputs) for (const slot of callee.moduleInputs) prefix.push(fn.viewArgument(slot, node));
 			callee.captureCount = 0;
+			if (cells) (fn.directHelpers ??= new Set()).add(helperKey(declaration));
 			const args = callee.recordSignature
 				? this.libraryLanguage.recordArguments(fn, node, callee.recordSignature)
 				: this.libraryLanguage.arguments(fn, node.arguments, declaration, node);

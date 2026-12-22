@@ -119,6 +119,108 @@ test('allocated and virtual registers execute identically across catch, loops, a
 	assert.deepEqual((await execute(runtime, [virtual.file])).logs, mixedLogs);
 });
 
+test('sharing a slot never weakens the type of a call result', () => {
+	// The literal argument and the text result have the same type. In one slot
+	// the parameter of `text` would depend on the result of the same call.
+	const binary = compileSource(`
+		function size(value: string): i32 { return 2; }
+		function text(value: string): string { const joined = value + '1'; return joined; }
+		console.log(size('ab'));
+		console.log(text('a'));
+	`, { fileName: 'rounds.ts' });
+	let signature = packageSections(binary).signatures;
+	const results = [];
+	for (let id = 0; id < 3; id++) { results.push(binary.readUInt16LE(signature + 2)); signature += 4 + 2 * binary[signature]; }
+	assert.deepEqual(results.slice(1), [REP.I32, REP.STRING]);
+	// Results of different call depths stay apart as well.
+	assert.doesNotThrow(() => compileSource(`
+		function one(value: string): string { const out = value + '1'; return out; }
+		function two(value: string): string { return one(value); }
+		function three(value: string): string { return two(value); }
+		function size(value: string): i32 { return value.length; }
+		console.log(size(one('a')), three('b'), size(two('c')));
+		console.log(two(one('d')), size('e'), one(two('f')));
+	`, { fileName: 'depths.ts' }));
+});
+
+test('scalar argument windows share slots only when a function would exceed the limit', async () => {
+	const source = calls => `
+		let base = 1;
+		function add(a: i32, b: i32, c: i32): i32 { base++; return a * b + c + base; }
+		let total = 0;
+		${Array.from({ length: calls }, (_, i) => `total += add(${i}, ${i % 7}, total);`).join('\n\t\t')}
+		console.log(total, base);
+		console.log('done');`;
+	const expected = calls => {
+		let base = 1, total = 0;
+		for (let i = 0; i < calls; i++) { base++; total += i * (i % 7) + total + base | 0; total |= 0; }
+		return total + ' ' + base;
+	};
+	const slots = calls => compile(source(calls)).counts.find(item => item.name === 'startup').allocated;
+	// Each window keeps its own slots as long as the function fits.
+	assert.ok(slots(10) >= 10 * 3);
+	const large = compile(source(150));
+	assert.ok(large.counts.find(item => item.name === 'startup').allocated <= 256);
+	assert.deepEqual((await execute(runtime, [large.file])).logs, [expected(150), 'done']);
+});
+
+test('calls that pass captured cells and managed values reuse one argument window', async () => {
+	const source = calls => `
+		class Item { label: string = 'q'; count: i32 = 1; }
+		const item = new Item();
+		let log = '', last = '';
+		function put(text: string): string { log = (log.length > 40 ? '' : log) + text + item.count; item.count++; return log; }
+		${Array.from({ length: calls }, () => 'last = put(item.label);').join('\n\t\t')}
+		console.log(last, item.count);
+		console.log('done');`;
+	const slots = calls => compile(source(calls)).counts.find(item => item.name === 'startup').allocated;
+	// Each field read keeps a slot, but no call adds a window of its own.
+	const few = slots(20), many = slots(60);
+	assert.ok(many - few <= 40 && many <= 80, `${few} and ${many}`);
+	const run = async calls => {
+		let log = '';
+		for (let i = 1; i <= calls; i++) log = (log.length > 40 ? '' : log) + 'q' + i;
+		const { file, counts } = compile(source(calls));
+		assert.ok(counts.find(item => item.name === 'startup').allocated <= 256);
+		assert.deepEqual((await execute(runtime, [file])).logs, [`${log} ${calls + 1}`, 'done']);
+	};
+	await run(62);
+	// Here even the field reads have to share slots.
+	await run(300);
+});
+
+test('argument windows of different types never share a slot', async () => {
+	// A slot for two types would lose both, and with them the signatures. The
+	// larger program also shares scalar slots to stay below the limit.
+	for (const rows of [20, 80]) {
+		const source = `
+			interface Point { x: i32; }
+			let seen = 0;
+			function text(value: string): string { seen++; return value + seen; }
+			function point(value: Point): i32 { seen++; return value.x + seen; }
+			function wide(value: f64): f64 { seen++; return value / 2 + seen; }
+			function either(value: string | null): string { seen++; return (value ?? 'none') + seen; }
+			${Array.from({ length: rows }, (_, i) => `console.log(text('t'), point({ x: ${i} }), wide(${i}.5), either(${i % 2 ? 'null' : "'e'"}));`).join('\n\t\t\t')}
+			console.log('done');`;
+		const { file, counts } = compile(source);
+		assert.ok(counts.find(item => item.name === 'startup').allocated <= 256);
+		const binary = readFileSync(file), types = new Map();
+		let at = packageSections(binary).signatures;
+		for (const { name } of counts) {
+			const arity = binary[at];
+			types.set(name, Array.from({ length: arity }, (_, i) => binary.readUInt16LE(at + 4 + 2 * i)));
+			at += 4 + 2 * arity;
+		}
+		assert.deepEqual(types.get('text'), [REP.DYN, REP.STRING]);
+		assert.deepEqual(types.get('wide'), [REP.DYN, REP.NUMBER]);
+		assert.ok(types.get('point')[1] >= 0x8000);
+		const expected = [];
+		let seen = 0;
+		for (let i = 0; i < rows; i++) expected.push([`t${++seen}`, i + ++seen, (i + 0.5) / 2 + ++seen, (i % 2 ? 'none' : 'e') + ++seen].join(' '));
+		assert.deepEqual((await execute(runtime, [file])).logs, [...expected, 'done']);
+	}
+});
+
 test('a function with more than 256 virtual registers compiles after allocation', async () => {
 	// Dynamic temporaries die at the end of each statement and share registers.
 	// Each UVM40 length is an i32 with its own scalar slot. Keep that
@@ -143,6 +245,12 @@ console.log('done');`;
 	assert.throws(() => compile(source, { allocate: false }), /'build' needs \d+ registers; the limit is 256/);
 });
 
+// The native slot of each scalar representation.
+const NATIVE_SLOTS = new Map([[REP.NUMBER, 'rdouble'], [REP.BOOL, 'ri1'], [REP.U8, 'ri8'], [REP.I8, 'ri8'],
+	[REP.U16, 'ri16'], [REP.I16, 'ri16'], [REP.U32, 'ri32'], [REP.I32, 'ri32'], [REP.U64, 'ri64'], [REP.I64, 'ri64'],
+	[REP.F32, 'rfloat'], [REP.F64, 'rdouble']]);
+const ALL_SLOTS = [...new Set(NATIVE_SLOTS.values())];
+
 // UVM40 allocation removes copies, fuses string joins and marks discarded
 // call results. Check the emitted PCs against each actual package.
 function bodies(file, counts) {
@@ -155,17 +263,26 @@ function bodies(file, counts) {
 		const length = binary.readUInt32LE(offset + 4);
 		offset += 8;
 		const ops = [], instructions = [], primitive = [], joins = new Set();
-		const copies = { ri8: 0, ri32: 0 };
+		const copies = {}, strict = {}, checked = new Map();
 		const rep = slot => binary.readUInt16LE(types + 2 + slot * 2);
-		let discarded = 0;
+		let discarded = 0, loaded = 0, opaque = 0;
 		for (let pc = 0; pc < length; pc++, offset += 8) {
 			const op = binary[offset], c = binary.readUInt32LE(offset + 4);
 			ops.push(op);
 			instructions.push([op, binary[offset + 1], binary.readUInt16LE(offset + 2), c]);
+			if (op === OP.UNBOX) {
+				checked.set(binary[offset + 1], c);
+				// A leading check that fills a typed local of its own.
+				if (ops.every(op => op === OP.UNBOX) && binary.readUInt16LE(offset + 2) !== binary[offset + 1]) loaded++;
+			}
 			if (op === OP.MOVE) {
-				const type = rep(binary[offset + 1]);
-				if (type === REP.U8) copies.ri8++;
-				if (type === REP.I32) copies.ri32++;
+				// Fast code also keeps opaque copies of a checked argument native.
+				const from = binary.readUInt16LE(offset + 2), type = rep(binary[offset + 1]);
+				const known = type || rep(from) || checked.get(from);
+				checked.set(binary[offset + 1], known);
+				if (type === REP.DYN) opaque++;
+				for (const [count, kind] of [[strict, type], [copies, known]])
+					if (NATIVE_SLOTS.has(kind)) count[NATIVE_SLOTS.get(kind)] = (count[NATIVE_SLOTS.get(kind)] ?? 0) + 1;
 			}
 			// In these fixtures the only removable TEXTs feed the very next
 			// string ADD. Keep all other conversions in the comparison.
@@ -179,7 +296,7 @@ function bodies(file, counts) {
 			if (op === OP.CALL && (c & CALL_DISCARD)) discarded++;
 		}
 		types += 2 + binary.readUInt16LE(types) * 2;
-		return { name: counts[id].name, ops, instructions, primitive, discarded, joins, copies };
+		return { name: counts[id].name, ops, instructions, primitive, discarded, joins, copies, strict, loaded, opaque };
 	});
 }
 
@@ -273,8 +390,19 @@ function advance(): string {
 	const next = buffer.writeInt16LE(i16(-2), 1);
 	return label(next) + buffer.writeUInt8(u8(7), next) + buffer.join('.');
 }
+class Item { label: string = 'q'; count: i32 = 1; }
+const item = new Item(), marks = new Uint8Array(3);
+let log = '';
+// Captured cells and managed arguments share windows of another class.
+function put(text: string): string { log = log + text + item.count; item.count++; return log; }
+let last = put(item.label);
+marks[0] = u8(9);
+last = put(item.label);
+marks[1] = u8(8);
+last = put(item.label);
 console.log(fill(5));
 console.log(advance());
+console.log(last, marks.join('.'));
 console.log('done');`);
 	const store = ([op, , b]) => op === OP.BUFFER_OP && (b === 27 || b === 37 || b >= 47 && b <= 55 || b === 57);
 	const sinks = name => {
@@ -284,9 +412,10 @@ console.log('done');`);
 		return { count: results.length, slots: new Set(results).size, shared: results.some(slot => other.has(slot)) };
 	};
 	assert.deepEqual(sinks('fill'), { count: 2, slots: 1, shared: false });
+	assert.deepEqual(sinks('startup'), { count: 2, slots: 1, shared: false });
 	// The returned offsets are values like any other.
 	assert.equal(sinks('advance').count, 2);
-	assert.deepEqual((await execute(runtime, [file])).logs, ['n0n3n6n9n12254.255.6.9.12', 'n340.254.255.7.0.0', 'done']);
+	assert.deepEqual((await execute(runtime, [file])).logs, ['n0n3n6n9n12254.255.6.9.12', 'n340.254.255.7.0.0', 'q1q2q3 9.8.0', 'done']);
 });
 
 test('register allocation preserves native code shape and may eliminate moves', { skip: existsSync(emitter) ? false : `${emitter} is not built` }, () => {
@@ -308,7 +437,7 @@ test('register allocation preserves native code shape and may eliminate moves', 
 			.map(call => call === 'uvm_aot_finish_call_discard' ? 'uvm_aot_finish_call' : call);
 		// Reusing a managed slot may require dropping its old owner sooner.
 		// Never trade away a scalar operation or increase total helper calls.
-		let extraCalls = 0;
+		let extraCalls = 0, retyped = 0;
 		for (const [fn, allocated] of shapes[0].functions) {
 			const virtual = shapes[1].functions.get(fn);
 			const label = name + ' ' + fn;
@@ -324,8 +453,11 @@ test('register allocation preserves native code shape and may eliminate moves', 
 				const a = allocated.body, v = virtual.body;
 				assert.deepEqual(a.primitive, v.primitive, label);
 				assert.ok(a.ops.length + v.joins.size <= v.ops.length, label);
-				assert.deepEqual(a.ops.filter(op => op !== OP.MOVE),
-					v.ops.filter((op, pc) => op !== OP.MOVE && !v.joins.has(pc)), label);
+				// A parameter local that its check has typed needs no BOX when a
+				// scalar of the same kind is assigned to it.
+				const kept = op => op !== OP.MOVE && !(a.loaded && op === OP.BOX);
+				assert.deepEqual(a.ops.filter(kept), v.ops.filter((op, pc) => kept(op) && !v.joins.has(pc)), label);
+				assert.ok(a.ops.filter(op => op === OP.BOX).length <= v.ops.filter(op => op === OP.BOX).length, label);
 				// Each fused TEXT removes exactly one text helper. The original
 				// ADD, its native arithmetic peers and all other helpers stay.
 				for (const pc of v.joins) {
@@ -335,9 +467,30 @@ test('register allocation preserves native code shape and may eliminate moves', 
 				}
 				// Only scalar copies release a native slot. Managed string copies
 				// may also disappear when the join writes into its final local.
-				for (const [type, before] of Object.entries(v.copies)) {
-					assert.ok(a.copies[type] <= before, label);
-					for (let n = a.copies[type]; n < before; n++) {
+				const copies = budgeted ? 'strict' : 'copies';
+				// Allocation can also give a local a type that its virtual slot
+				// lacks: a parameter loaded by its check, a result or argument
+				// proven along a shorter chain of copies, or an operand read
+				// without its opaque copy. Those bodies have another shape. Fast
+				// code that only loads its parameters loses slots and helpers.
+				const proven = ALL_SLOTS.some(type => (a.strict[type] ?? 0) > (v.strict[type] ?? 0));
+				if (a.loaded || proven || budgeted && a.opaque !== v.opaque) {
+					if (budgeted) continue;
+					retyped++;
+					if (proven && !a.loaded) continue;
+					const calls = operations(allocated), uses = (list, call) => list.filter(name => name === call).length;
+					assert.ok(allocated.allocas.length <= slots.length, label);
+					assert.ok(allocated.lines <= virtual.lines, label);
+					for (const call of new Set(calls)) {
+						const before = uses(expectedCalls, call) + (call === 'uvm_aot_unbox_scalar' ? uses(expectedCalls, 'uvm_aot_unbox') : 0);
+						assert.ok(uses(calls, call) <= before, label + ' ' + call);
+					}
+					continue;
+				}
+				for (const [type, before] of Object.entries(v[copies])) {
+					const kept = a[copies][type] ?? 0;
+					assert.ok(kept <= before, label);
+					for (let n = kept; n < before; n++) {
 						const slot = slots.indexOf(type);
 						assert.ok(slot >= 0, label);
 						slots.splice(slot, 1);
@@ -371,5 +524,7 @@ test('register allocation preserves native code shape and may eliminate moves', 
 			assert.ok(allocated.lines <= virtual.lines + releases, label);
 		}
 		assert.ok(extraCalls <= 0, name + ' added runtime calls');
+		// The exact comparison above must still cover most of the program.
+		assert.ok(retyped * 4 < shapes[0].functions.size, name + ' retyped ' + retyped + ' of ' + shapes[0].functions.size);
 	}
 });

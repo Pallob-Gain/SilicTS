@@ -154,7 +154,8 @@ test('native records preserve object behavior while specializing own scalar slot
 		assert.match(ir, /call i32 @uvm_aot_try_property_call/);
 		assert.match(ir, /i32 4, label %property_generic_/);
 		assert.match(ir, /call i32 @uvm_aot_prepare_call/);
-		assert.match(ir, /call i32 @uvm_aot_try_property_scalar/);
+		// Only keys with an accessor keep the helper and its guarded kernel.
+		assert.match(ir, /call i32 @uvm_aot_property_get_scalar/);
 		// A verified UVM40 scalar mismatch traps at the checked read instead
 		// of restarting the function and replaying an accessor.
 		assert.match(ir, /br i1 %mixed_tag_\d+, label %read_trap_\d+, label %produced_\d+/);
@@ -246,12 +247,14 @@ test('native records preserve object behavior while specializing own scalar slot
 				if(depth===0)return value.x;
 				return descend(depth-1,value);
 			}
-			// An indexed source keeps the guarded helper and its logical frame.
+			// An indexed source and an accessor under the same key keep the
+			// guarded helper and its logical frame.
+			const probed={get x():f64{return 9;}};console.log(probed.x);
 			const inputs=[{x:f64(4)}];const value=inputs[0];
 			console.log(descend(29,value));console.log(descend(30,value));`);
 		const snapshot = equal(app);
 		assert.match(readFileSync(app.ir,'utf8'), /call i32 @uvm_aot_try_property_call/);
-		assert.deepEqual(snapshot.logs, ['4']);
+		assert.deepEqual(snapshot.logs, ['9', '4']);
 		assert.equal(snapshot.faulted,true);assert.match(snapshot.failure.message,/32 frames/);
 	});
 	await t.test('direct field access preserves the 32-frame limit without a property call', async () => {

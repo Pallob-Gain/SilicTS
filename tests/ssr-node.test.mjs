@@ -203,3 +203,54 @@ test('SSR snapshot v2 rejects unsupported props without invoking getters or toJS
 	]) await assert.rejects(renderFragment(component, value, {write: async () => {}}), /SSR props/);
 	assert.equal(calls, 0);
 });
+
+test('joined chunks keep every byte across the size limit and split no character', async () => {
+	const component = `/** @jsxImportSource @silicts/ssr */
+export function App(props) { return <main id={props.id} data-n={props.n} hidden={props.off} disabled={props.on}>{props.text}-static text-{props.n}{props.none}{props.on}<b title={props.text}>{props.more}</b>{props.text}{'tail'}</main>; }`;
+	const { App, renderFragment } = await oracle(component);
+	const escape = value => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+	const quoted = value => escape(value).replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+	const samples = ['', 'x', 'a&b', '"q"', "it's", '\u{1f600}<', 'é'.repeat(90)];
+	for (let length = 180; length <= 262; length += 3) samples.push('y'.repeat(length), 'z'.repeat(length) + '\u{1f600}', '\u{1f600}'.repeat(length >> 1));
+	for (const text of samples) for (const more of ['m', '>', 'w'.repeat(200)]) {
+		const chunks = [], data = { id: 'main', n: -7.5, off: false, on: true, text, more, none: null };
+		await renderFragment(App, data, { write: async value => { chunks.push(value); } });
+		const n = String(data.n);
+		assert.equal(chunks.join(''), `<main id="main" data-n="${n}" disabled>${escape(text)}-static text-${n}<b title="${quoted(text)}">${escape(more)}</b>${escape(text)}tail</main>`);
+		assert.ok(chunks.every(value => value.length > 0 && value.length <= 256 && Buffer.byteLength(value) <= 1024));
+		assert.ok(chunks.every(value => !/[\ud800-\udbff]$/.test(value) && !/^[\udc00-\udfff]/.test(value)));
+	}
+	// Eleven dynamic values need two functions, and each hands over one chunk.
+	const chunks = [];
+	await renderFragment(App, { id: 'a', n: 1, off: false, on: false, text: 'short', more: 'text', none: undefined }, { write: async value => { chunks.push(value); } });
+	assert.equal(chunks.length, 2);
+});
+
+test('joined chunks precede a failing value and stop at a failed or pending writer', async () => {
+	const component = `/** @jsxImportSource @silicts/ssr */
+export function App(props) { return <main><p title={props.name}>Hello {props.name}</p><a href={props.url}>{props.name}</a><i>{props.items[0].toUpperCase()}</i>{props.name}</main>; }`;
+	const { App, renderFragment } = await oracle(component);
+	const start = '<main><p title="Ann">Hello Ann</p><a', name = 'Ann';
+	for (const tryWrite of [undefined, () => false, function (text) { this.chunks.push(text); return true; }]) {
+		const writer = { chunks: [], tryWrite, async write(text) { this.chunks.push(text); } };
+		await assert.rejects(renderFragment(App, { name, url: 'javascript:bad', items: ['x'] }, writer), /SSR URL/);
+		assert.equal(writer.chunks.join(''), start);
+		writer.chunks.length = 0;
+		await assert.rejects(renderFragment(App, { name, url: '/ok', items: [] }, writer));
+		assert.equal(writer.chunks.join(''), start + ' href="/ok">Ann</a><i>');
+	}
+	let release;
+	const chunks = [];
+	const pending = renderFragment(App, { name, url: '/ok', items: ['x'] }, { write: async text => {
+		chunks.push(text);
+		if (chunks.length === 1) await new Promise(resolve => { release = resolve; });
+	} });
+	for (let turn = 0; turn < 5; turn++) await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(chunks, [start], 'a slow transport stops rendering');
+	release();
+	await pending;
+	assert.equal(chunks.join(''), start + ' href="/ok">Ann</a><i>X</i>Ann</main>');
+	let calls = 0;
+	await assert.rejects(renderFragment(App, { name, url: '/ok', items: ['x'] }, { write: async () => { calls++; throw new Error('closed'); } }), /closed/);
+	assert.equal(calls, 1);
+});

@@ -361,11 +361,12 @@ test('loop bounds require a scalar check and other inputs narrow only with a clo
 		assert.deepEqual(parameters, [REP.DYN, REP.DYN]);
 		const checks = code.filter(ins => ins.op === OP.UNBOX);
 		for (const [pc, ins] of checks.entries()) {
-			assert.equal(code[pc], ins, 'in-place checks precede the loop');
-			assert.equal(ins.a, ins.b);
+			assert.equal(code[pc], ins, 'argument checks precede the loop');
+			// In place, or straight into the typed local.
+			assert.ok(ins.a === ins.b || ins.a >= parameters.length);
 			assert.equal(ins.c, REP.NUMBER);
 		}
-		return checks.map(ins => ins.a);
+		return checks.map(ins => ins.b);
 	}
 	assert.deepEqual(entry(''), [0, 1]);
 	assert.deepEqual(entry('rows[0]=[];'), [0]);

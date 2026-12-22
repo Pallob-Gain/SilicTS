@@ -62,6 +62,14 @@ pub(super) fn restore_scalar(kind: u8, bits: u64) -> Value {
 }
 
 impl Callable {
+    /// Text and buffer payload of the captures. Scalars and cells hold none.
+    fn captured_bytes(&self) -> usize {
+        match self {
+            Self::Function { captures, .. } => captures.iter().map(Value::string_bytes).sum(),
+            _ => 0,
+        }
+    }
+
     pub fn closure(function: usize, slots: &[Option<Value>]) -> Self {
         if let [Some(value)] = slots {
             if matches!(SavedSlot::tag(&slots[0]), 1..=12) {
@@ -1022,9 +1030,9 @@ pub(super) struct Scheduler {
     pub(super) gc_requested: super::gc::Request,
     gc_checked_bytes: std::cell::Cell<usize>,
     gc_checked_allocations: std::cell::Cell<u64>,
-    /// The last storage scan, plus known direct growth from queued awaits.
-    /// Settlements and reactions advance the clock. New cells, closures and
-    /// promises count allocations. Growing cell stores explicitly invalidate.
+    /// The last storage scan, plus known direct growth since. A registration
+    /// adds its own payload and a cell store moves the bound by the difference.
+    /// Settlements and reactions advance the clock, which drops it.
     storage_bound: std::cell::Cell<Option<(usize, u64, u64)>>,
     pub tasks: VecDeque<Task>,
     // Only verified fixed images may remove the fields and code for a
@@ -1114,6 +1122,20 @@ impl Scheduler {
             && clock == self.clock.get() && allocations == self.allocations).then_some(bytes)
     }
 
+    fn publish_storage_bound(&self, bound: Option<usize>) {
+        self.storage_bound.set(bound.map(|bytes| (bytes, self.clock.get(), self.allocations)));
+    }
+
+    /// Every cell is registered from creation to its last owner, so the bound
+    /// already covers the old payload. The exact difference keeps it an upper
+    /// bound in both directions.
+    pub fn replace_cell_payload(&self, previous: usize, next: usize) {
+        if let Some(bytes) = self.cached_storage_bound() {
+            debug_assert!(bytes >= previous, "a cell payload was never charged");
+            self.publish_storage_bound(Some(bytes.saturating_sub(previous).saturating_add(next)));
+        }
+    }
+
     // No user code may run between this capture and enqueue_await. The only
     // new payloads are the saved register roots and any separate wrapper.
     // In-slot operands are already charged by SavedRegisters.
@@ -1123,8 +1145,7 @@ impl Scheduler {
 
     pub fn enqueue_await(&mut self, task: Task, bound: Option<usize>) {
         if let Some(previous) = bound {
-            let bytes = previous.saturating_add(task.registers.direct_bytes());
-            self.storage_bound.set(Some((bytes, self.clock.get(), self.allocations)));
+            self.publish_storage_bound(Some(previous.saturating_add(task.registers.direct_bytes())));
         }
         self.tasks.push_back(task);
     }
@@ -1166,9 +1187,7 @@ impl Scheduler {
             bytes += c.borrow().string_bytes();
         }
         for c in self.closures.iter().filter_map(Weak::upgrade) {
-            if let Callable::Function { captures, .. } = &*c {
-                bytes += captures.iter().map(Value::string_bytes).sum::<usize>();
-            }
+            bytes += c.captured_bytes();
         }
         for p in &self.promises {
             bytes += p.borrow().direct_bytes();
@@ -1786,9 +1805,11 @@ impl Scheduler {
         if self.closures.len() >= MAX_ASYNC {
             return Err("live callback limit exceeded (256)".into());
         }
+        let bound = self.cached_storage_bound().map(|bytes| bytes.saturating_add(c.captured_bytes()));
         let c = Rc::new(c);
         self.closures.push(Rc::downgrade(&c));
         self.allocations = self.allocations.saturating_add(1);
+        self.publish_storage_bound(bound);
         Ok(Value::Callable(c))
     }
     pub fn cell(&mut self, value: Value) -> Result<Value> {
@@ -1796,9 +1817,11 @@ impl Scheduler {
         if self.cells.len() >= MAX_ASYNC {
             return Err("live captured variable limit exceeded (256)".into());
         }
+        let bound = self.cached_storage_bound().map(|bytes| bytes.saturating_add(value.string_bytes()));
         let c = Rc::new(RefCell::new(value));
         self.cells.push(Rc::downgrade(&c));
         self.allocations = self.allocations.saturating_add(1);
+        self.publish_storage_bound(bound);
         Ok(Value::Cell(c))
     }
     // Teardown only, after clearing every registered promise.
@@ -1961,8 +1984,7 @@ impl Scheduler {
         let prior = self.cached_storage_bound();
         forward_settlement(completion, &source);
         if let Some(bytes) = prior {
-            self.storage_bound.set(Some((bytes.saturating_add(source.direct_bytes()),
-                self.clock.get(), self.allocations)));
+            self.publish_storage_bound(Some(bytes.saturating_add(source.direct_bytes())));
         }
         true
     }
@@ -4348,19 +4370,49 @@ mod tests {
         let cell = scheduler.cell(Value::String("abc".into())).unwrap();
         assert_eq!(scheduler.storage_bytes(), 3);
         assert_eq!(scheduler.storage_bound(), 3);
-        // A growing cell store forgets the figure, as the cell-store opcode does.
+        // A cell store moves the figure by the exact difference, as the
+        // cell-store opcode does.
         let Value::Cell(slot) = &cell else { unreachable!() };
         *slot.borrow_mut() = Value::String("abcdef".into());
-        scheduler.forget_storage_bound();
+        scheduler.replace_cell_payload(3, 6);
+        assert_eq!(scheduler.cached_storage_bound(), Some(6));
         assert_eq!(scheduler.storage_bound(), 6);
         // Creating a promise counts an allocation; settling it advances the clock.
         let promise = scheduler.promise().unwrap();
         assert_eq!(scheduler.storage_bound(), 6);
         settle(&promise, Value::String("xy".into()), false);
         assert_eq!(scheduler.storage_bound(), 8);
-        // A shrinking store keeps the cached figure, which stays an upper bound.
         *slot.borrow_mut() = Value::Undefined;
-        assert_eq!(scheduler.storage_bound(), 8);
+        scheduler.replace_cell_payload(6, 0);
+        assert_eq!(scheduler.storage_bound(), 2);
         assert_eq!(scheduler.storage_bytes(), 2);
+        // An invalid figure stays invalid instead of moving from an old total.
+        scheduler.forget_storage_bound();
+        scheduler.replace_cell_payload(0, 5);
+        assert_eq!(scheduler.cached_storage_bound(), None);
+    }
+
+    #[test]
+    fn registrations_extend_a_current_bound_and_keep_it_above_the_exact_total() {
+        let mut s = Scheduler::default();
+        assert_eq!(s.storage_bytes(), 0);
+        let cell = s.cell(Value::String("abc".into())).unwrap();
+        assert_eq!(s.cached_storage_bound(), Some(3));
+        let closure = s.callable(Callable::Function {
+            function: 0, captures: vec![cell.clone(), Value::String("four".into())].into(),
+        }).unwrap();
+        assert_eq!(s.cached_storage_bound(), Some(7));
+        assert_eq!(s.scan_storage_bytes(), 7);
+        // Dropped owners leave a conservative figure until the next scan.
+        drop((cell, closure));
+        assert_eq!(s.scan_storage_bytes(), 0);
+        assert_eq!(s.storage_bound(), 7);
+        assert_eq!(s.storage_bytes(), 0);
+        // Saturated counters can no longer tell two registrations apart.
+        s.allocations = u64::MAX - 1;
+        assert_eq!(s.storage_bytes(), 0);
+        let _cell = s.cell(Value::String("abc".into())).unwrap();
+        assert_eq!(s.cached_storage_bound(), None);
+        assert_eq!(s.storage_bound(), 3);
     }
 }

@@ -142,6 +142,9 @@ export function moduleOwner(compiler, root, pending, sites, uses, { inner, outer
 	if (direct) return { direct, copied };
 }
 
+/** Names a module function alike in every compilation of the same sources. */
+export const helperKey = declaration => declaration.getSourceFile().fileName + ':' + declaration.pos;
+
 // Grouped class proofs may cover several independent allocations. Publishing
 // capture and startup plans therefore requires a separate proof per owner.
 // The direct call prefix carries the same rooted reference as a closure.
@@ -210,16 +213,17 @@ export function machineModuleOwners(compiler, uses, copiedCaptures, { inner, out
 			}
 		}
 	}
-	// A private async helper called directly at every reference can receive
-	// the existing lexical cells as hidden parameters. Value references must
-	// keep the original closure arity, identity and invocation convention.
-	const directAsync = new Set();
+	// A private helper called directly at every reference can receive its
+	// captures as hidden parameters. Each call site would otherwise create a
+	// closure over the same handles just to invoke it once. Value references
+	// must keep the original closure arity, identity and invocation convention.
+	const directCalls = new Set();
 	for (const [symbol, refs] of uses) {
 		const fn = symbol.valueDeclaration;
 		if (!fn || !ts.isFunctionDeclaration(fn) || !ts.isSourceFile(fn.parent) || !fn.body ||
 			!fn.name || fn.asteriskToken || fn.typeParameters || symbol.declarations?.length !== 1 ||
-			fn.modifiers?.length !== 1 || fn.modifiers[0].kind !== K.AsyncKeyword ||
-			compiler.asyncLanguage.namedValues.has(fn) ||
+			fn.modifiers?.some(modifier => modifier.kind !== K.AsyncKeyword) ||
+			compiler.asyncLanguage.namedValues.has(fn) || compiler.closedHelpers.has(helperKey(fn)) ||
 			fn.parent.statements.some(item => ts.isExportDeclaration(item) || ts.isExportAssignment(item)) ||
 			fn.parameters.some(p =>
 				!ts.isIdentifier(p.name) || p.name.text === 'this' || p.initializer || p.questionToken || p.dotDotDotToken)) continue;
@@ -228,9 +232,9 @@ export function machineModuleOwners(compiler, uses, copiedCaptures, { inner, out
 			return id.getSourceFile() === fn.parent && ts.isCallExpression(call) && call.expression === id &&
 				!chainRead(call) && !call.typeArguments && call.arguments.length === fn.parameters.length &&
 				!call.arguments.some(ts.isSpreadElement) && compiler.graph.functionDeclaration(id) === fn;
-		})) directAsync.add(fn);
+		})) directCalls.add(fn);
 	}
-	return { stableRoot, plan, share, bindings: { moduleFields, moduleAliases, moduleReceivers, literalOwners, moduleViews: views, directAsync } };
+	return { stableRoot, plan, share, bindings: { moduleFields, moduleAliases, moduleReceivers, literalOwners, moduleViews: views, directCalls } };
 }
 
 // Fixed-width arithmetic emits an exact primitive or throws. Follow only
