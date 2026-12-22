@@ -1,8 +1,14 @@
 // SilicTS Map and Set traversals without an iterator. Project license not selected.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
+import { compileFile } from '../compiler/index.mjs';
+import { root } from './thread-fixtures.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
 // Node is a third executor. The fixtures stay inside exact integers.
@@ -298,4 +304,24 @@ test('a function with many traversals joins slots of one kind and keeps every re
 		// that the push returns does not change how the others are compiled.
 		assert.ok(lent(ir).length >= 3, lent(ir).join());
 	});
+});
+
+// The board benchmark measures these two loops. The first one tests the
+// exhausted flag in the slot that then receives the value.
+test('the benchmark traverses its Map and its Set without an iterator', t => {
+	const emitter = resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'release', 'uvm-aot' + (process.platform === 'win32' ? '.exe' : ''));
+	if (!existsSync(emitter)) {
+		assert.notEqual(process.env.UVM_REQUIRE_LLVM, '1', `missing ${emitter}`);
+		return t.skip('uvm-aot is not built');
+	}
+	const directory = mkdtempSync(join(tmpdir(), 'silicts-rows-'));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const input = join(directory, 'extended.uvm'), llvm = join(directory, 'extended.ll');
+	writeFileSync(input, compileFile(join(root, 'examples/benchmark/extended.ts'), { target: 'ES3C28P' }));
+	const result = spawnSync(emitter, [input, '--fixed-shape', '--emit-llvm', llvm], { encoding: 'utf8', windowsHide: true, timeout: 120000 });
+	assert.ifError(result.error);
+	assert.equal(result.status, 0, result.stderr);
+	const loops = lent(readFileSync(llvm, 'utf8'));
+	assert.equal(loops.length, 2, loops.join());
+	assert.equal(new Set(loops).size, 1, loops.join());
 });

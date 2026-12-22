@@ -103,17 +103,18 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], pc: usize) -> Opti
         || op(pc + 2)? != (Branch { register: flag, when_false: pc + 4 })
         || !matches!(op(pc + 3)?, Jump { .. })
         || [cursor, first, flag].iter().any(|r| *r < f.arity || [source, source + 1].contains(r))
-        || cursor == first || cursor == flag || first == flag
+        || cursor == first || cursor == flag
         || a.kinds[cursor] != Kind::Dynamic || a.kinds[source] != Kind::Dynamic
     { return None; }
     let mut at = pc + 4;
-    let mut outputs = [Some(first), None];
+    // The allocator can give the slot of a consumed value to the next one:
+    // the flag to an unused key, and either of them to the value.
+    let mut outputs = [Some(first).filter(|&key| key != flag), None];
     let pair = selector == 216;
     if let (true, V { opcode: 55, a: second, b: 217, c }) = (pair, op(at)?) {
-        if c != window || second < f.arity || [cursor, flag, source, source + 1].contains(&second) {
+        if c != window || second < f.arity || [cursor, source, source + 1].contains(&second) {
             return None;
         }
-        // An unused key can share its slot with the value.
         outputs = [outputs[0].filter(|&key| key != second), Some(second)];
         at += 1;
     }
@@ -147,7 +148,8 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], pc: usize) -> Opti
         }
     }
     let exit = pc + 3;
-    let privates: Vec<_> = [Some(cursor), Some(flag)].into_iter().chain(outputs).flatten().collect();
+    let mut privates = vec![cursor, flag];
+    privates.extend(outputs.into_iter().flatten().filter(|&r| r != flag));
     if privates.iter().any(|&r| observed(f, &[body, exit], head, r)) { return None; }
     let first_group = a.groups.binary_search_by_key(&pc, |g| g.0).ok()?;
     let exit_group = a.groups.binary_search_by_key(&exit, |g| g.0).ok()?;

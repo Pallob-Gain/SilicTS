@@ -79,6 +79,36 @@ fn an_early_exit_ends_the_loan_before_ordinary_code_continues() {
 }
 
 #[test]
+fn a_consumed_step_value_can_give_its_slot_to_the_next_one() {
+    // The register allocator joins the tested flag with the raw value.
+    let shared = |raw: usize, flag: usize| {
+        let mut p = walk();
+        let f = &mut p.functions[0];
+        f.verified_tags[5] = None;
+        f.blocks[6].operation = op(55, flag, 215, CURSOR);
+        f.blocks[7].operation = Operation::Branch { register: flag, when_false: 9 };
+        f.blocks[9].operation = op(55, raw, 217, CURSOR);
+        f.blocks[11].operation = op(70, 8, raw, 11);
+        p
+    };
+    let ir = emit(&shared(5, 5));
+    // One scratch slot less, and the ordinary step still fuses.
+    assert!(ir.contains(&format!("@uvm_aot_table_rows(ptr %ctx, i32 {}, i64 {}, ", 1 << 16 | 0x166, 0x04_05_03_03u64)), "{ir}");
+    let call = format!("@uvm_aot_cursor_row(ptr %ctx, i32 {}, i64 {}, ", 3 << 16 | 4 << 9 | 0x166, 0x04_05_08_07u64);
+    assert_eq!(ir.matches(&call).count(), 1, "{ir}");
+    // A key that is still wanted when the flag or the value replaces it.
+    for (raw, flag) in [(6, 4), (4, 5), (4, 4)] { assert!(!lends(&shared(raw, flag)), "{raw} {flag}"); }
+    // The same slots without that key. Its lane stays open.
+    for (raw, flag, scratch) in [(6, 4, 0x06_04_03_03u64), (4, 5, 0x04_05_03_03), (4, 4, 0x04_03_02)] {
+        let mut p = shared(raw, flag);
+        p.functions[0].blocks[10].operation = op(70, 7, raw, 11);
+        for pc in [11, 12] { p.functions[0].blocks[pc].operation = i32_op(1, 9, 9, 7); }
+        let ir = emit(&p);
+        assert!(ir.contains(&format!("@uvm_aot_table_rows(ptr %ctx, i32 {}, i64 {scratch}, ", 1 << 16 | 0x160)), "{raw} {flag}\n{ir}");
+    }
+}
+
+#[test]
 fn every_unproven_step_or_use_keeps_the_iterator() {
     type Edit = fn(&mut Function);
     let edits: [(&str, Edit); 12] = [

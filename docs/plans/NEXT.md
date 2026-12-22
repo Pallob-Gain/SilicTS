@@ -14,7 +14,8 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 local and unpushed. It completes the remaining NG and N1 work.
 [changes.md](changes.md#completion-of-the-ng-stages-on-dev_claude-from-2026-12-22-utc)
 records what landed. `node tools/board-kit.mjs analyze` prints all 60 cycle limits
-for a sealed session. The baseline meets 32 of them.
+for a sealed session. The baseline meets 32 of them, the merged tree 39
+([first session](changes.md#first-es3c28p-session-of-the-merged-tree-2026-12-22)).
 
 Work runs in one branch per topic. Each gets an independent adversarial review and
 a fix pass before it merges into `dev_claude`.
@@ -40,9 +41,10 @@ After those merge:
 1. Nothing is left of the old package formats except `machine_numbers`. Release code
    treats it as always true. The untyped mode serves only unit tests and the raw IR API.
 2. Recompute the pinned instruction counts in `tools/board-kit-counts.mjs`.
-3. Run a paired ES3C28P session against `a4177d444` with the C references. Compare the
-   default and the speed JSON profile with two link orders, and `--async-hot-path flash`
-   with `iram`. Read the strings and vary suites first, because their images grew.
+3. Run the final paired ES3C28P session against `a4177d444` with the C references.
+   Compare the default and the speed JSON profile with two link orders, and
+   `--async-hot-path flash` with `iram`. Before it, compare the generated code of every
+   merged branch with the merged tree. A lost native path fails no test.
 4. Evaluate D7 with its receipt. It stays off if the gate fails.
 5. Run the full NG10 matrix, the linked audit, then `npm test` and
    `cargo test --workspace` once on the final revision.
