@@ -282,6 +282,33 @@ the declared type. This rule supersedes the older dynamic result for this
 opcode. The wire format stays the same. Rebuild affected packages, because the
 verifier checks exact claims.
 
+## Captured variables
+
+A `CELL` holds one captured variable. The compiler and the verifier find the
+registers that can hold the same cell: `MOVE` copies it, and direct calls,
+async calls, generators and closures pass it in a window. All registers that
+these steps connect form one class. A class is closed if its cells are only
+created by `CELL`, copied, passed, read by `CELL_GET` and written by
+`CELL_SET`. An argument from the host, a caught error, an indirect call and a
+missing argument leave the class open.
+
+All writes of a closed class are known. A `CELL_GET` from it has the join of
+the types that `CELL` and `CELL_SET` store. A variable that can hold null or
+undefined keeps `Dyn`, and so does an open class. The result is the least
+solution over the whole program, inside each of the four rounds of the
+signature proof. A register that holds a cell shares its slot only with cells
+of the same type.
+
+A read before the first write still traps. The type describes the value of a
+successful read.
+
+The compiler passes the value itself, without a cell, if every use of the
+variable follows its only assignment. Such a capture has the type of its value.
+
+This rule supersedes the older dynamic result of `CELL_GET`. The wire format
+stays the same. Rebuild affected packages, because the verifier checks exact
+claims.
+
 ## Implementation boundary
 
 The [compiler](../../compiler/types.mjs) and [Rust verifier](../../runtime/src/typed/verify.rs) derive the register table independently. Both check the final operand facts after signature propagation. An `UNWRAP` on a register proven always null or undefined has no successful result. Both proofs conservatively mark that register dynamic and propagate again. This retains the assertion trap at its original location and leaves consumers checked. The [bytecode tests](../../tests/numeric-bytecode.test.mjs) also cover contradictory unguarded operands.

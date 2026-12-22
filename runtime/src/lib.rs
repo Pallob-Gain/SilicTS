@@ -36,6 +36,7 @@ mod typed;
 #[cfg(feature = "native-widgets")]
 mod ui_events;
 mod values;
+mod variable;
 pub mod video;
 mod widget_records;
 mod widgets;
@@ -203,7 +204,7 @@ enum Value {
     Gpio(Rc<native::GpioHandle>),
     Peripheral(Rc<peripherals::Handle>),
     Watchdog(Rc<system::WatchdogHandle>),
-    Cell(Rc<std::cell::RefCell<Value>>),
+    Cell(variable::CellRef),
     Callable(Rc<async_state::Callable>),
     Promise(Rc<std::cell::RefCell<async_state::Promise>>),
     Date(Rc<f64>),
@@ -274,7 +275,7 @@ impl PartialEq for Value {
             (Self::Gpio(a), Self::Gpio(b)) => Rc::ptr_eq(a, b),
             (Self::Peripheral(a), Self::Peripheral(b)) => Rc::ptr_eq(a, b),
             (Self::Watchdog(a), Self::Watchdog(b)) => Rc::ptr_eq(a, b),
-            (Self::Cell(a), Self::Cell(b)) => Rc::ptr_eq(a, b),
+            (Self::Cell(a), Self::Cell(b)) => variable::CellRef::ptr_eq(a, b),
             (Self::Callable(a), Self::Callable(b)) => Rc::ptr_eq(a, b),
             (Self::Promise(a), Self::Promise(b)) => Rc::ptr_eq(a, b),
             (Self::Date(a), Self::Date(b)) => Rc::ptr_eq(a, b),

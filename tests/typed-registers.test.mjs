@@ -127,7 +127,9 @@ test('earlier contiguous capture cells feed a closure without temporary moves', 
 	const code = Array.from({ length: bytes.readUInt32LE(first - 4) }, (_, pc) => first + 8 * pc);
 	const cells = code.filter(at => bytes[at] === OP.CELL).map(at => bytes[at + 1]);
 	const closure = code.find(at => bytes[at] === OP.CLOSURE);
-	assert.deepEqual(cells, [0, 1, 2]);
+	// Nothing changes c, so its value is computed in the third capture register.
+	assert.deepEqual(cells, [0, 1]);
+	assert.ok(code.some(at => bytes[at] === OP.CONST && bytes[at + 1] === 2));
 	assert.ok(closure !== undefined);
 	assert.equal(bytes.readUInt32LE(closure + 4), 3 << 16);
 	assert.ok(!code.some(at => bytes[at] === OP.MOVE));

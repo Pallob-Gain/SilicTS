@@ -21,26 +21,20 @@
 // SILICTS_REGISTER_REPORT=1 to print each function's register counts.
 
 import { CALL_DISCARD, OP, writes, writesA } from './opcodes.mjs';
+import { KNOWN, WINDOWS, reads, rename, window } from './operands.mjs';
 import { discardableResult, indirectEntries, markBoundaries, markBoxes, registerRepresentations, programTypes, stateRepresentations, REP } from './types.mjs';
 import { MACHINE_OP, MACHINE_PACKAGE_VERSION, RECORD_REP, checkMachineOperands, unaryMachineOp } from './numeric-bytecode.mjs';
 import { insertPolls } from './polls.mjs';
 import { fuseStringJoins } from './string-joins.mjs';
 import { foldRecordCopies, forwardOperands } from './scalar-copies.mjs';
 import { argumentSources, checkCopies, shareArgumentWindows } from './collection-keys.mjs';
+import { cellView } from './cells.mjs';
 
 export const MAX_REGISTERS = 256;
 export const MAX_VIRTUAL_REGISTERS = 65535;
 // Match MAX_SCALAR_KERNEL_INSTRUCTIONS in runtime/src/aot.rs.
 const KERNEL_INSTRUCTIONS = 128;
 
-// Operand roles mirror the verifier in runtime/src/lib.rs (writes, reads,
-// arguments and successors). A new opcode must be added here before it can be
-// allocated; an unknown opcode leaves its function unallocated.
-const KNOWN = new Set(Object.values(OP));
-const READS_A = new Set([2, 15, 16, 18, 19, 22, 27, 28, 39, 47, OP.UNWRAP, OP.FIELD_SET, OP.SEQ_SET]);
-const READS_B = new Set([3, 12, 13, 17, 23, 24, 25, 26, 30, 32, 4, 5, 6, 7, 8, 9, 10, 11, 31, 56,
-	38, 39, 40, 42, 43, 44, 45, 46, 50, 51, 52, 57, 58, 60, 63, OP.TAG_TEST, OP.BOX, OP.UNBOX, OP.FIELD_GET, OP.FIELD_SET, OP.SEQ_GET, OP.SEQ_SET, OP.SEQ_AT, OP.SEQ_OP]);
-const READS_C = new Set([4, 5, 6, 7, 8, 9, 10, 11, 31, 56, OP.SEQ_GET, OP.SEQ_SET, OP.SEQ_AT]);
 const DIRECT_CALLS = new Set([OP.CALL, OP.ASYNC_CALL, OP.GENERATOR_CALL]);
 // The field kind of FIELD_GET for a slot that holds any managed value.
 const TRACED_FIELD = 13;
@@ -48,7 +42,6 @@ const TRACED_FIELD = 13;
 // without a reader. Each needs a number of its own: `shareArgumentWindows`
 // takes 64 to 191, and the other classes of `allocateFunction` are below 32.
 const ARGUMENTS = 255, SINK = 254, UNREAD = 63;
-const WINDOWS = new Set([33, 35, 36, 40, 41, 53, 54, 55, 57, 58, 59, 61, 64, OP.STRUCT_NEW]);
 // Instructions with a normal successor and an exceptional edge to the handler.
 const CAUGHT = new Set([33, 40, 42, 43, 56, 57, 58, 61, 64]);
 // A failing typed JSON.parse<T> enters the catch block before writing its result.
@@ -75,38 +68,6 @@ function kernelEnd(code, typed) {
 
 const typedVersion = version => version === MACHINE_PACKAGE_VERSION;
 const numeric = rep => rep === REP.NUMBER || rep >= REP.U8 && rep <= REP.F32;
-const window = c => {
-	const count = c >>> 16;
-	return count ? { base: c & 0xffff, count } : undefined;
-};
-
-function reads(instruction) {
-	const [opcode, a, b, c] = instruction, result = [];
-	if (READS_A.has(opcode)) result.push(a);
-	if (READS_B.has(opcode) || (opcode === 37 && b !== 65535)) result.push(b);
-	if (READS_C.has(opcode)) result.push(c);
-	// SEQ_OP stores a mode and a one-based source register. Zero reads length.
-	if (opcode === OP.SEQ_OP && c !== 0) result.push((c & 0xffff) - 1);
-	if (opcode === 46) result.push(c & 0xffff);
-	if (opcode === 60 && !unaryMachineOp((c >>> 8) & 255)) result.push(c >>> 16);
-	const args = WINDOWS.has(opcode) ? window(opcode === OP.CALL ? c & ~CALL_DISCARD : c) : undefined;
-	if (args) for (let i = 0; i < args.count; i++) result.push(args.base + i);
-	return result;
-}
-
-function rename(instruction, map) {
-	const [opcode, a, b, c] = instruction;
-	const next = [opcode, a, b, c];
-	if (writesA(opcode) || READS_A.has(opcode)) next[1] = map[a];
-	if (READS_B.has(opcode) || (opcode === 37 && b !== 65535)) next[2] = map[b];
-	if (READS_C.has(opcode)) next[3] = map[c];
-	else if (opcode === OP.SEQ_OP && c !== 0) next[3] = (c & 0xffff0000) | (map[(c & 0xffff) - 1] + 1);
-	else if (opcode === 46 || opcode === 63) next[3] = ((c & 0xffff0000) | map[c & 0xffff]) >>> 0;
-	else if (opcode === 60 && !unaryMachineOp((c >>> 8) & 255)) next[3] = ((map[c >>> 16] << 16) | (c & 0xffff)) >>> 0;
-	else if (WINDOWS.has(opcode) && window(c)) next[3] = ((c & 0xffff0000) | map[c & 0xffff]) >>> 0;
-	return next;
-}
-
 class Bits {
 	constructor(size) { this.words = new Uint32Array((size + 31) >>> 5); }
 	static from(other) { const bits = new Bits(0); bits.words = other.words.slice(); return bits; }
@@ -410,6 +371,14 @@ export function allocateFunction(fn, compiler, info = information(compiler)) {
 	// round. Then the slot has that type in every round too, and the final
 	// verification derives exactly the signatures this function was built for.
 	const settled = info.settled?.[fn.id];
+	// A slot can hold the cells of several captured variables only if those
+	// have one type, reached in one round. Any other value in the slot of a
+	// cell would end the proof of its variable (`capturedCells`).
+	const cells = info.cells?.of[fn.id];
+	const cellOf = register => {
+		const cell = cells?.[register] ?? -1;
+		return cell < 0 || info.cells.kinds[cell] === REP.DYN ? -1 : info.cells.kinds[cell] << 8 | info.cells.settled[cell];
+	};
 	const handlerAt = handlerTable(handlers, code.length);
 	const { first, last } = intervals(code, registers, handlerAt);
 	const required = requiredRegisters(code, registers, info.kernel);
@@ -555,7 +524,8 @@ export function allocateFunction(fn, compiler, info = information(compiler)) {
 					for (let i = 0; i < unit.size && candidate + i < busy.length; i++) {
 						const owner = owners[candidate + i], register = unit.start + i;
 						if (classes[candidate + i] !== kind || !(busy[candidate + i] < unit.low) ||
-							(reps && reps[owner] !== reps[register]) || (rounds && rounds[owner] !== rounds[register])) { fits = false; break; }
+							(reps && reps[owner] !== reps[register]) || (rounds && rounds[owner] !== rounds[register]) ||
+							cells && cellOf(owner) !== cellOf(register)) { fits = false; break; }
 					}
 					if (fits) { base = candidate; break; }
 				}
@@ -832,7 +802,7 @@ function splitLookupSum(fn, compiler, info, baseline, boundary) {
 		});
 		const split = { ...fn, registers: fn.registers + 1, instructions };
 		const splitReps = registerRepresentations(split, compiler.constants, arity, [],
-			info.parameters[fn.id], info.results, compiler.packageVersion, info.states);
+			info.parameters[fn.id], info.results, compiler.packageVersion, info.states, cellView(info, fn.id));
 		if (!numeric(splitReps[fn.registers])) continue;
 		// A narrower fact must remain local. Otherwise a downstream call
 		// might gain a new signature halfway through register allocation.
@@ -1044,7 +1014,7 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 	// was simplified because path-local aliases may sharpen its return.
 	if (typed && !enabled) {
 		const proof = programTypes(compiler, { lowerOrdering });
-		Object.assign(info, { machineReps: proof.registers, parameters: proof.parameters, results: proof.results, settled: proof.settled });
+		Object.assign(info, { machineReps: proof.registers, parameters: proof.parameters, results: proof.results, settled: proof.settled, cells: proof.cells });
 	}
 	if (typed && enabled) {
 		let proof = programTypes(compiler, { lowerOrdering });
@@ -1099,8 +1069,8 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			if (!kept.length) current = programTypes(compiler, { lowerOrdering });
 		}
 		for (const { fn, input } of bindings) fn.scalarInputs = fn.scalarInputs.filter(other => other !== input);
-		const { registers, parameters, results, settled } = current;
-		Object.assign(info, { machineReps: registers, parameters, results, settled });
+		const { registers, parameters, results, settled, cells } = current;
+		Object.assign(info, { machineReps: registers, parameters, results, settled, cells });
 	}
 	let overflow;
 	for (const fn of compiler.functions) {

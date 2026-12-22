@@ -81,6 +81,9 @@ int64_t uvm_aot_strings_grow(void *ctx, uintptr_t next);
 uvm_str *uvm_kernel_alloc_str(void *ctx, uint32_t len, uint32_t spare);
 int32_t uvm_str_store(void *ctx, uintptr_t *charge, uint8_t *dst,
 	const uvm_sref *src, uint32_t len, uint32_t fresh);
+// Replace the string of a heap slot by one that is not longer. Returns 0
+// without any effect if it is longer.
+uint32_t uvm_str_assign(uint8_t *dst, const uvm_sref *src);
 // mode: bits 0 and 1 select numeric left or right, bit 2 checks a
 // dynamic destination. Bits 3..6 select numeric kind (0 for Number, 1..10 for primitives).
 int32_t uvm_str_add(void *ctx, uintptr_t *charge, uint8_t *dst,

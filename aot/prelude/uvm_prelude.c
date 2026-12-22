@@ -173,6 +173,18 @@ UVM_INLINE int32_t uvm_str_store(void *ctx, uintptr_t *charge, uint8_t *dst,
 	return 0;
 }
 
+// The storage bounds of a heap slot already cover its old text. A text that is
+// not longer keeps them valid, so only growth needs the runtime.
+static __attribute__((noinline)) uint32_t assign_string(uint8_t *dst, const uvm_sref *src) {
+	if (dst[0] != 3 || byte_count(src) > byte_count(payload(dst))) return 0;
+	copy_string(dst, src, 1);
+	return 1;
+}
+
+UVM_INLINE uint32_t uvm_str_assign(uint8_t *dst, const uvm_sref *src) {
+	return assign_string(dst, src);
+}
+
 // Keep the allocation and ownership transitions shared across ADD sites.
 // The two views are immutable until all bytes have been consumed. No reference
 // count or payload changes on a declined operation.

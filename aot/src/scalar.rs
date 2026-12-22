@@ -21,6 +21,7 @@ mod insert_run;
 mod polls;
 mod resume_slots;
 mod spills;
+mod cells;
 mod states;
 mod stack_pair;
 mod rows;
@@ -1471,6 +1472,8 @@ fn infer_values(
                         0 => constant_kind(program.constants.get(b)),
                         1 if evidence.native_strings && proof == Proof::Function =>
                             states::result(function, a, b).unwrap_or(Kind::Dynamic),
+                        38 if evidence.native_strings && proof == Proof::Function =>
+                            cells::result(function, a, b).unwrap_or(Kind::Dynamic),
                         9..=12 | 55 | 68 | 84 if evidence.native_strings
                             && strings::read(function, block.operation).is_some() => {
                             // Only an always-scalar destination can defer the
@@ -2269,8 +2272,8 @@ fn dirty_flow(
         };
         if pure[pc] || deferred.get(pc).copied().unwrap_or(false) {
             match block.operation {
-                // A state store only reads its local.
-                Operation::Value { opcode: 2, .. } => {}
+                // A store to a state or a captured variable only reads its local.
+                Operation::Value { opcode: 2 | 39, .. } => {}
                 Operation::Value { a, .. } | Operation::Call { destination: a, .. }
                 | Operation::KnownTagTest { destination: a, .. } => {
                     outgoing[a] = true
@@ -2678,7 +2681,7 @@ impl Analysis {
         &mut self, program: &Program, function: &Function, kernels: &[Option<Kernel>],
     ) {
         if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
-            && (states::present(function)
+            && (states::present(function) || cells::present(function)
                 || function.blocks.iter().any(|b| strings::read(function, b.operation).is_some()))
         {
             if let Some(updated) = self.with_contracts(program, function, kernels, true) {
@@ -3044,7 +3047,8 @@ impl Analysis {
                     omitted[block.pc].is_some() || checked_defaults.contains_key(&block.pc)
                         || (block.pc >= 4 && checked_defaults.contains_key(&(block.pc - 4)))
                         || pure(operation, &kinds, program, &nonzero)
-                        || native_strings && states::direct(function, operation, &kinds)
+                        || native_strings && (states::direct(function, operation, &kinds)
+                            || cells::direct(function, operation, &kinds))
                 }
             })
             .collect();
@@ -4273,6 +4277,7 @@ pub(super) fn emit(
     };
     field_loops.entry(out);
     states::entry(out, function, &analysis.pure);
+    let captured = cells::Handles::plan(function, &analysis.pure);
     let mut constructors = if single {
         construct::Constructors::analyze(program, function, analysis)
     } else {
@@ -4565,6 +4570,7 @@ pub(super) fn emit(
         writeln!(out, "  %position = call ptr @uvm_aot_enter(ptr %ctx, i32 {id}, i32 {entry_pc})").unwrap();
     }
     out.push_str("  %entered = icmp ne ptr %position, null\n  br i1 %entered, label %enter_ok, label %enter_failed, !prof !3\nenter_failed:\n  ret i32 2\nenter_ok:\n  %position_pc = getelementptr inbounds i8, ptr %position, i32 4\n");
+    if let Some(target) = native_layout { captured.entry(out, target); }
     if analysis.suspends {
         out.push_str("  br i1 %fresh, label %fresh_entry, label %restore_entry\nfresh_entry:\n");
     }
@@ -4875,7 +4881,9 @@ pub(super) fn emit(
                 }
                 let text_start = out.len();
                 if let Some(target) = native_layout {
-                    if states::emit(out, function, block.operation, &analysis.kinds, block.pc, target) {
+                    if states::emit(out, function, block.operation, &analysis.kinds, block.pc, target)
+                        || captured.emit(out, function, block.operation, &analysis.kinds, block.pc, target)
+                    {
                         layout.instruction(block.pc, text_start, out.len());
                         continue;
                     }
@@ -5339,10 +5347,13 @@ class_ready_{pc}:
                     } else { (b, c) };
                     staged.skip_repeat(out, pc, &next, pinned);
                     dense_lookups.reuse_receiver(out, pc, &next);
-                    if matches!(opcode, 0 | 3) && !analysis.kinds[a].native()
-                        && string_stores.emit(out, pc, xtensa, &next)
-                    {
-                        continue;
+                    if let Some(target) = native_layout {
+                        if matches!(opcode, 0 | 3 | 38) && !analysis.kinds[a].native()
+                            && string_stores.emit(out, pc, target, &next)
+                        {
+                            continue;
+                        }
+                        if opcode == 39 && direct_strings { string_writes::assign(out, function, pc, a, b, target, &next); }
                     }
                     if let Some(site) = insert {
                         site.emit(out, pc, staged.insertion_slot(pc, slot), b, c, insertion_runs.get(&pc));

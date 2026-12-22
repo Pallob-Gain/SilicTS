@@ -56,6 +56,20 @@ impl Package {
         }).collect()
     }
 
+    /// For each register of each function, the slot tag of the captured variables
+    /// whose cells it can hold. All their writes have one scalar or string kind, and
+    /// no access of theirs can come before the first assignment.
+    pub fn aot_cell_tags(&self) -> Vec<Vec<Option<u8>>> {
+        use typed::{cells::Cells, Rep};
+        let external: Vec<_> = crate::external_entries(self.startup, &self.events, &self.bindings,
+            self.on_data.as_deref(), self.hardware.as_ref()).collect();
+        Cells::new(&self.functions, &external).assigned_kinds(&self.functions).into_iter()
+            .map(|slots| slots.into_iter().map(|kind| match kind {
+                Some(rep @ (Rep::Number | Rep::Bool | Rep::String | Rep::Primitive(1..=9))) => Some(rep.id()),
+                _ => None,
+            }).collect()).collect()
+    }
+
     /// Follow direct calls from the entries of the host. A closure can run in
     /// any invocation, and a suspended body can resume in a later owner turn.
     pub fn aot_state_access(&self) -> Vec<StateAccess> {

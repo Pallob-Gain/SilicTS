@@ -88,7 +88,7 @@ const rules = [
 	[/^invoke\w*$/, () => ({ reason: 'open-target' })],
 	[/^(?:value_op|value_scalar)$/, (dst, selector, c) => newValue.has(selector) ? { reason: 'allocates' } : { kinds: window(c) }],
 ];
-const native = [[/^uvm_(?:sref_\w+|str_store|kernel_free)$/, 'ownership'], [/^uvm_(?:str_add|str_integer|kernel_alloc\w*)$/, 'allocates'],
+const native = [[/^uvm_(?:sref_\w+|str_store|str_assign|kernel_free)$/, 'ownership'], [/^uvm_(?:str_add|str_integer|kernel_alloc\w*)$/, 'allocates'],
 	[/^uvm_(?:machine_\w+|str_eq\w*|sview_\w+|fnv1a)$/, 'shared-native']];
 
 /**

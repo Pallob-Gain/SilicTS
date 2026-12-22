@@ -227,6 +227,21 @@ static void stores(void) {
 	check_join(&out, "gamma", 5);
 	assert(literal.header.rc == UVM_IMMORTAL);
 #undef STORE
+	uvm_sref second = record(text, 5, 5, hash, 0);
+	owner = (uvm_str *)second.word;
+	assert(uvm_str_assign((uint8_t *)&out, &second) == 1 && owner->header.rc == 2);
+	check_join(&out, "hello", 5);
+	assert(uvm_str_assign((uint8_t *)&out, &out.payload) == 1 && owner->header.rc == 2);
+	assert(uvm_str_assign((uint8_t *)&out, &short_ref) == 1 && owner->header.rc == 1);
+	check_join(&out, "he", 2);
+	assert(uvm_str_assign((uint8_t *)&out, &second) == 0 && owner->header.rc == 1);
+	check_join(&out, "he", 2);
+	expected_free = owner;
+	expected_flags = owner->header.flags;
+	uvm_sref_release(&second);
+	assert(!expected_free);
+	out.tag = 16;
+	assert(uvm_str_assign((uint8_t *)&out, &short_ref) == 0 && out.tag == 16);
 }
 
 static void additions(void) {

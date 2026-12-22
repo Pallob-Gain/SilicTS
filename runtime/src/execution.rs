@@ -4029,7 +4029,7 @@ fn immediate_callback_input(value: &Value) -> Option<Value> {
         Value::Number(n) => Value::Number(*n),
         Value::Bool(b) => Value::Bool(*b),
         Value::Primitive(k, bits) => Value::Primitive(*k, *bits),
-        Value::Cell(cell) => Value::Cell(Rc::clone(cell)),
+        Value::Cell(cell) => Value::Cell(cell.clone()),
         _ => return None,
     })
 }
@@ -4728,24 +4728,24 @@ mod accounting_tests {
             for hint in [aot::MOVE_LAST_LEAF, aot::MOVE_LAST_STRING] {
                 let mut native = NativeState::default();
                 with_function(&mut native, &[], &[], &functions, |m| {
-                    let root = Rc::new(std::cell::RefCell::new(Value::Number(1.)));
+                    let root = crate::variable::CellRef::new(Value::Number(1.));
                     let held = Value::String("held".into());
                     m.assign(first, Value::Cell(root.clone())).unwrap();
                     m.assign(first + 1, held.clone()).unwrap();
                     let window = aot::BORROW_SUFFIX | (2 << 16) | first;
                     m.push_frame(1, 0, window).unwrap();
-                    assert_eq!(Rc::strong_count(&root), 2);
+                    assert_eq!(crate::variable::CellRef::strong_count(&root), 2);
                     assert_eq!(m.perform::<3>(2, 1, hint), OK);
                     assert_eq!(m.registers[1].as_ref(), Some(&held));
                     assert_eq!(m.invocation.register_strings, 8);
                     assert_eq!(m.return_value(0), OK);
                     assert_eq!(m.finish_call(OK), OK);
-                    assert_eq!(Rc::strong_count(&root), 3);
+                    assert_eq!(crate::variable::CellRef::strong_count(&root), 3);
                     assert_eq!(m.registers[first + 1].as_ref(), Some(&held));
                     m.push_frame(1, first, window).unwrap();
                     assert_eq!(m.return_value(1), OK);
                     assert_eq!(m.finish_call(OK), OK);
-                    assert_eq!(Rc::strong_count(&root), 2);
+                    assert_eq!(crate::variable::CellRef::strong_count(&root), 2);
                     assert_eq!(m.registers[first].as_ref(), Some(&held));
                     assert_eq!((m.invocation.register_strings, m.suspended_strings), (8, 0));
                     *m.live_strings = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes() - 16;
@@ -5157,22 +5157,22 @@ mod accounting_tests {
         child.arity = 2;
         let functions = [function(vec![instruction(16, 0, 0, 0)], 16), child];
         let mut native = NativeState::default();
-        let root = Rc::new(std::cell::RefCell::new(Value::Number(1.)));
+        let root = crate::variable::CellRef::new(Value::Number(1.));
         with_function(&mut native, &[], &[], &functions, |m| {
             m.assign(14, Value::Cell(root.clone())).unwrap();
             m.assign(15, Value::String("held".into())).unwrap();
             let window = aot::BORROW_SUFFIX | (2 << 16) | 14;
             m.push_frame(1, 14, window).unwrap();
-            assert_eq!(Rc::strong_count(&root), 2);
+            assert_eq!(crate::variable::CellRef::strong_count(&root), 2);
             assert_eq!((m.invocation.register_strings, m.suspended_strings), (4, 4));
             assert_eq!(m.throw_value(1), THROWN);
             assert_eq!(m.finish_call(THROWN), THROWN);
             assert_eq!(m.catch_value(2), OK);
             assert_eq!((m.invocation.register_strings, m.suspended_strings), (8, 0));
-            assert!(matches!(&m.registers[14], Some(Value::Cell(c)) if Rc::ptr_eq(c, &root)));
+            assert!(matches!(&m.registers[14], Some(Value::Cell(c)) if crate::variable::CellRef::ptr_eq(c, &root)));
             assert_eq!(m.registers[15], Some(Value::String("held".into())));
         });
-        assert_eq!(Rc::strong_count(&root), 1);
+        assert_eq!(crate::variable::CellRef::strong_count(&root), 1);
     }
 
     #[test]
@@ -5193,13 +5193,13 @@ mod accounting_tests {
         too_large.registers = usize::MAX;
         let functions = [function(vec![ret()], 16), sync, child, too_large];
         let mut native = NativeState::default();
-        let root = Rc::new(std::cell::RefCell::new(Value::Number(1.)));
+        let root = crate::variable::CellRef::new(Value::Number(1.));
         with_function(&mut native, &[], &[], &functions, |m| {
             m.assign(0, Value::Cell(root.clone())).unwrap();
             m.assign(1, Value::String("held".into())).unwrap();
             assert_eq!(m.push_frame(3, 0, args).unwrap_err(), "call frame allocation failed");
             assert_eq!((m.call_depth(), m.registers.len(), m.invocation.register_strings), (1, 16, 4));
-            assert_eq!(Rc::strong_count(&root), 2);
+            assert_eq!(crate::variable::CellRef::strong_count(&root), 2);
 
             m.push_frame(1, 0, args).unwrap();
             let values = m.registers[..2].iter().flatten().cloned().collect();
@@ -5210,13 +5210,13 @@ mod accounting_tests {
             assert_eq!(m.catch_value(2), OK);
             assert_eq!((m.call_depth(), m.registers.len(), m.suspended_strings), (1, 16, 0));
             assert_eq!(m.invocation.register_strings, 8);
-            assert!(matches!(&m.registers[0], Some(Value::Cell(c)) if Rc::ptr_eq(c, &root)));
+            assert!(matches!(&m.registers[0], Some(Value::Cell(c)) if crate::variable::CellRef::ptr_eq(c, &root)));
             let task = m.native.asynchronous.tasks.pop_front().unwrap();
             let saved = task.registers.restore().unwrap();
             assert_eq!(saved.len(), 3);
-            assert!(matches!(&saved[0], Some(Value::Cell(c)) if Rc::ptr_eq(c, &root)));
+            assert!(matches!(&saved[0], Some(Value::Cell(c)) if crate::variable::CellRef::ptr_eq(c, &root)));
         });
-        assert_eq!(Rc::strong_count(&root), 1);
+        assert_eq!(crate::variable::CellRef::strong_count(&root), 1);
     }
 
     #[test]
