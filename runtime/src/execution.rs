@@ -321,10 +321,29 @@ impl Machine<'_> {
             value,
             Value::Number(_) | Value::Bool(_) | Value::Primitive(..)
         ));
-        match self.assign(register_id, value) {
+        match self.assign_scalar(register_id, value) {
             Ok(()) => OK,
             Err(error) => self.trap(error),
         }
+    }
+
+    /// Store a scalar over an empty slot or another scalar. Neither value has
+    /// text or shared storage, so the frame charge, the quota and the release
+    /// of the old value cannot change. Any other slot takes the full path.
+    /// The interpreter keeps it too, as that checks each result kind.
+    #[inline(always)]
+    fn assign_scalar(&mut self, id: usize, value: Value) -> Result<()> {
+        if cfg!(target_os = "espidf") || self.compiled.is_some() {
+            if let Some(slot) = self.registers.get_mut(id) {
+                if matches!(slot, None | Some(Value::Number(_) | Value::Bool(_) | Value::Primitive(..)
+                    | Value::Null | Value::Undefined))
+                {
+                    std::mem::forget(slot.replace(value));
+                    return Ok(());
+                }
+            }
+        }
+        self.assign(id, value)
     }
 
     pub(super) fn release_slots(&mut self, first: usize, mut mask: u32) {
@@ -1929,7 +1948,8 @@ impl Machine<'_> {
     #[inline]
     fn commit_scalar(&mut self, a: usize, value: Value, tag: u32, out: &mut u64) -> i32 {
         let bits = aot::produced_scalar(&value, tag);
-        if let Err(error) = self.assign(a, value) {
+        let assigned = if bits.is_ok() { self.assign_scalar(a, value) } else { self.assign(a, value) };
+        if let Err(error) = assigned {
             return self.trap(error);
         }
         match bits {

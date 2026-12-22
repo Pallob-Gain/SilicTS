@@ -1803,6 +1803,49 @@ fn async_await_counter_updates_and_direct_calls_preserve_safe_owner_headroom() {
 }
 
 #[test]
+fn scalar_stores_match_a_full_assignment_for_every_previous_slot() {
+    unsafe extern "C" fn unused(_: *mut Context) -> i32 { panic!("stores run no application code") }
+    let compiled = unsafe { CompiledProgram::new(0, vec![unused]) };
+    let word = |kind, bits| Value::primitive(primitives::Primitive::new(kind, bits).unwrap());
+    let shared: std::rc::Rc<[u8]> = std::rc::Rc::from(vec![7u8; 9]);
+    let previous = [
+        None, Some(Value::Number(-0.0)), Some(Value::Bool(true)), Some(Value::Null),
+        Some(Value::Undefined), Some(word(7, u64::MAX)), Some(Value::String("four".into())),
+        Some(Value::String("x".repeat(90).into())), Some(Value::Buffer(shared.clone())),
+    ];
+    for old in previous {
+        for new in [Value::Number(f64::NAN), Value::Bool(false), word(1, 255), word(8, 1 << 63)] {
+            let run = |stored: bool| {
+                let mut result = None;
+                with_function_machine(&[function(vec![instruction(16, 0, 0, 0)], 1)], vec![None; 3], 0, Some(&compiled), |m| {
+                    m.assign(0, Value::String("neighbour".into())).unwrap();
+                    if let Some(old) = &old { m.assign(1, old.clone()).unwrap(); }
+                    let status = if stored { m.set_scalar(1, new.clone()) } else {
+                        m.assign(1, new.clone()).unwrap();
+                        OK
+                    };
+                    assert_eq!(status, OK);
+                    assert_eq!(m.registers[0], Some(Value::String("neighbour".into())));
+                    let bits = aot::scalar_parts(m.registers[1].as_ref().unwrap());
+                    result = Some((bits, m.invocation.register_strings, std::rc::Rc::strong_count(&shared)));
+                });
+                result.unwrap()
+            };
+            assert_eq!(run(true), run(false));
+            assert_eq!(run(true).1, "neighbour".len());
+        }
+    }
+    with_function_machine(&[function(vec![instruction(16, 0, 0, 0)], 1)], vec![None; 3], 0, Some(&compiled), |m| {
+        assert_eq!(m.set_scalar(3, Value::Bool(true)), TRAP);
+        let ctx = (m as *mut Machine<'_>).cast::<Context>();
+        assert_eq!(unsafe { uvm_aot_set_primitive(ctx, 1, 0, 1) }, TRAP);
+        assert_eq!(unsafe { uvm_aot_set_primitive(ctx, 1, 300, 1) }, TRAP);
+        assert_eq!(unsafe { uvm_aot_set_primitive(ctx, 1, 1, 256) }, TRAP);
+        assert!(m.registers[1].is_none());
+    });
+}
+
+#[test]
 fn growing_a_captured_string_keeps_the_exact_quota_without_a_scan() {
     // The live registers, the cell and unrelated retained data share one limit.
     for (spare, inflated, fits) in [(5, 0, true), (4, 0, false), (5, 4096, true), (4, 4096, false)] {
