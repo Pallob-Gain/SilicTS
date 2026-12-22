@@ -157,12 +157,38 @@ checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
   and the entry's value in one slot. The proof of native rows required two
   slots, so the loop fell back to about seven runtime calls per row. The
   proof now accepts a consumed value whose slot is reused. A test compiles
-  the board benchmark itself and requires both native loops. A comparison
-  of every merged branch with the merged tree shows no other lost path.
+  the board benchmark itself and requires both native loops.
+- A second loss of the same kind did not show on the board, because no
+  measured case covers it. In `map.get(ids[i])` the read of the element
+  needs a slot that nothing else writes. After the removal of extra copies
+  the allocator shared that slot, and the lookup fell back to the general
+  helpers. The allocator now reserves it. The comparison of generated code
+  had missed this loss because it did not count these helpers. With them it
+  shows no other lost path in the benchmark programs.
+- A list element that is only a Map or Set key also gets its kind check if
+  the list is a parameter. The flat lookup then applies there as well.
+- Lookups with keys that are not consecutive became cheaper in four steps:
+  the list read stays one native load, because Map, Set, cell and record
+  operations no longer close a list window; the helper reads the table
+  before it borrows the destination, without a check of two borrows; an
+  integer key hashes as its own 32-bit word, and a binary64 key that holds
+  such an integer reduces to the same word; and a binary64 key uses the flat
+  lookup too. LLVM has no single instruction for counting leading zeros on
+  this target, which the previous hash needed. In the board simulator, without
+  cache misses, `map.get(ids[i])` fell from 1,400 to 313 cycles, `set.has`
+  from 1,351 to 267, counting with get and set from 2,237 to 658 and a
+  growing insert from 3,060 to 1,380. Text keys gained 7 percent; most of
+  their time is reference-counted copies of the key. Not measured on a board.
+- Known limit: a typed list that is passed to another function uses general
+  storage with 16 bytes per element. The storage proof covers one function.
 - A Map with text keys or object values took that slow path before and
   after this work. Its loop now advances with one call per row as well: the
-  helper writes text and objects to the slots that the body reads. The
-  exact quota check stays, and near a limit the separate operations decide.
+  helper writes text and objects to the slots that the body reads. From
+  three quarters of the storage limit the separate operations decide,
+  because they request the cycle collection. An independent review found
+  that the first version skipped this request and also dropped an unread
+  key that the interpreter keeps until the next row. Both are fixed, with
+  tests at the limit.
 - Limits still missed: the first and the short async wait, `for await`,
   small JSON texts, eight-entry Map and Set inserts, `Array.map`, and an
   object that escapes its function. Indexed reads and writes miss by one
