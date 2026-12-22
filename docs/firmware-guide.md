@@ -318,8 +318,11 @@ every other loop as a branch. ESP-IDF saves the loop registers in each
 interrupt frame. A voluntary task switch does not save them, which is safe
 because it starts with a call.
 
-The builder corrects two properties of the pinned LLVM in the assembly text.
-LLVM can leave the body of a loop outside the range between the loop
+The builder corrects three properties of the pinned LLVM in the assembly text.
+Only a fall into the end of a loop starts the next pass, and a taken branch to
+the end leaves the loop. LLVM can emit such a branch for a pass that should
+continue. The builder then puts one `nop` between the branch target and the end.
+LLVM can also leave the body of a loop outside the range between the loop
 instruction and its end, and each pass then jumps out and back. The builder
 moves such a body into the range, removes the jumps to the next block and
 inverts a branch where that saves a jump. It follows both versions of the
@@ -329,6 +332,13 @@ build output counts it as skipped. LLVM also does not always align the first
 loop instruction as the processor requires, so the builder puts one `nop.n`
 before such a loop and drops the longer padding of LLVM.
 
+In a function with many live values LLVM can overwrite the count of a loop, or
+load the count over a value that the loop still needs. The builder looks for the
+count register in the code that directly follows each loop instruction. If a
+loop is not safe, or a loop or branch may be out of reach, the builder compiles
+that function again with ordinary loops and prints its name. The test is strict,
+so it also catches some valid loops.
+
 The number formatters keep ordinary loops. They run at most four passes, and
 computing the count of a hardware loop would cost more than it saves. The
 strips of a counted loop have their count without the option too. Their only
@@ -336,12 +346,14 @@ extra set-up is the possible `nop.n`, which the first pass already saves.
 
 The builder and `verify-firmware` reject an image in which a path
 from the loop start to its end contains a call or writes the loop registers,
-in which the loop body has no end, or in which a loop is not recorded.
+in which no path falls into the end of a loop, in which a loop may lose its
+count, or in which a loop is not recorded.
 `hardwareLoops` in `firmware.json` lists the number of loops per linked
 function. In the board simulator without cache misses, a loop saves two to four
-cycles per pass and no measured case gets slower. Compare both images on the
-board before choosing the option, because the changed layout can move other
-code across cache lines.
+cycles per pass. No measured case loses more than 0.4 percent: `map-set-64` takes
+4,854 cycles instead of 4,837, all of it in the heap allocator. Compare both
+images on the board before choosing the option, because the changed layout can
+move other code across cache lines.
 
 ```powershell
 node tools/silicts.mjs firmware out/app.uvm -o out/app-loops --hardware-loops on

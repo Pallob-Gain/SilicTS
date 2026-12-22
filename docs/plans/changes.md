@@ -249,7 +249,7 @@ checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
   that the first version skipped this request and also dropped an unread
   key that the interpreter keeps until the next row. Both are fixed, with
   tests at the limit.
-- `--hardware-loops on` no longer makes a measured case slower. LLVM had left
+- `--hardware-loops on` no longer slows down the native lookups. LLVM had left
   the bodies of the native `map.has` and `set.has` loops outside the range of
   the loop instruction, which cost 4 cycles per call. The builder moves such
   a body into the range and proves that the function kept its control flow. In
@@ -258,8 +258,18 @@ checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
   cycles on 3 to 8 digits, because the count of so short a loop costs more
   than it saves. They keep ordinary loops now, and a loop gets at most one
   instruction of padding. The apparent loss of `map-set-8` was one step of the
-  1 us clock; its cycles are the same. The image grows by 0 to 16 bytes. The
-  option stays off by default. Not measured on a board.
+  1 us clock; its cycles are the same. The largest loss left is `map-set-64`
+  with 4,854 cycles against 4,837 (0.4 percent), all of it in the allocator. The
+  image grows by 0 to 16 bytes. The option stays off by default. Not measured on
+  a board.
+- An independent review of that option found wrong results from the pinned LLVM.
+  A loop whose early exit is far away ended with a branch to the loop end. The
+  processor then leaves the loop after one pass. This hit 66 of 1,421 loops in
+  generated TypeScript programs, but none in the two benchmark images. The
+  builder now puts a `nop` before such an end, and rejects any loop that never
+  falls into its end. With many live values LLVM can also load a loop count over a
+  value in use. That was seen only in C test programs. Such a function now keeps
+  ordinary loops. The layout step also works in builds without a source map.
 - Limits still missed: the first and the short async wait, `for await`,
   small JSON texts, eight-entry Map and Set inserts, `Array.map`, and an
   object that escapes its function. Indexed reads and writes miss by one
