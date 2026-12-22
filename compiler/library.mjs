@@ -3,6 +3,7 @@ import ts from 'typescript';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { recordLayout, machineFieldKind, sameLiteralRecord } from './records.mjs';
 import { bindReceiver } from './scalar-dispatch.mjs';
+import { inputOrder, inputValues } from './class-layouts.mjs';
 import { bindCarried } from './carried-classes.mjs';
 import { jsonSchema, literalJsonRecord, projectJsonSchema, requestSchema } from './json-schema.mjs';
 import { typedParse } from './json-projection.mjs';
@@ -217,9 +218,9 @@ export class LibraryLanguage {
 	recordValues(fn, node, keys) {
 		const heap = this.compiler.machineFields ?? this.compiler.typedHeap;
 		const literal = ts.isObjectLiteralExpression(node);
-		const slots = new Map();
-		for (const [index, key] of keys.entries()) {
-			const field = literal ? node.properties[index] : (heap.inputs.get(node) ?? node.arguments)[index];
+		const slots = new Map(), inputs = literal ? node.properties : heap.inputs.get(node) ?? node.arguments;
+		for (const index of literal ? keys.keys() : inputOrder(fn, inputs)) {
+			const key = keys[index], field = inputs[index];
 			const value = literal && ts.isShorthandPropertyAssignment(field)
 				? this.shorthand(fn, field) : fn.expression(literal ? field.initializer : field);
 			const slot = fn.register(field);
@@ -429,7 +430,7 @@ export class LibraryLanguage {
 			// unused siblings. Only the selected reference needs a root here.
 			const { site, index, shape } = plan;
 			const inputs = ts.isObjectLiteralExpression(site) ? this.literalInputs(fn, site) :
-				heap.inputs.get(site).map(arg => fn.expression(arg));
+				inputValues(fn, heap.inputs.get(site), arg => fn.expression(arg));
 			let result;
 			for (const [i, value] of inputs.entries()) {
 				const tag = shape[i][1];

@@ -2,7 +2,7 @@
 import ts from 'typescript';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { compiledNode } from './reachability.mjs';
-import { machineFieldKind, recordFields, recordLayout, reserveLayout } from './records.mjs';
+import { machineFieldKind, machineReadKind, recordFields, recordLayout, reserveLayout } from './records.mjs';
 import { argumentLayouts } from './argument-layouts.mjs';
 import { machineFamilies } from './record-families.mjs';
 import { temporarySites } from './temporary-records.mjs';
@@ -568,6 +568,18 @@ export function machineRecordSites(compiler, classes) {
 	const methodSites = directMethodSites(compiler, classes.records,
 		key => ts.isNumericLiteral(key) || (machineFieldKind(compiler, key, false) || 13) <= 10, retained?.receivers);
 	const exported = node => node.modifiers?.some(m => m.kind === K.ExportKeyword || m.kind === K.DefaultKeyword);
+	const specifier = node => ts.isImportSpecifier(node) || ts.isImportClause(node) || ts.isExportSpecifier(node);
+	// Every import of an exported class resolves to its declaration, so its
+	// uses are complete. Only a namespace object can carry it without a name.
+	const namespaced = new Set();
+	for (const file of compiler.graph.files) for (const statement of file.statements) {
+		const clause = ts.isImportDeclaration(statement) ? statement.importClause?.namedBindings :
+			ts.isExportDeclaration(statement) ? statement.exportClause : undefined;
+		if (!clause || !ts.isNamespaceImport(clause) && !ts.isNamespaceExport(clause)) continue;
+		const { checker } = compiler, module = checker.getSymbolAtLocation(statement.moduleSpecifier);
+		for (const symbol of module ? checker.getExportsOfModule(module) : [])
+			namespaced.add((symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol).valueDeclaration);
+	}
 
 	// A method body is shared by every caller. Specialize its this.x only
 	// when the entire inheritance chain leads to one proven group of owners.
@@ -575,11 +587,11 @@ export function machineRecordSites(compiler, classes) {
 	// receivers must keep the regular lookup and setter semantics.
 	function methods(id, allocations) {
 		const decl = compiler.resolveSymbol(id)?.valueDeclaration, record = classes.records.get(decl);
-		if (!record?.plain || exported(decl) || decl.members.some(member =>
+		if (!record?.plain || namespaced.has(decl) || decl.members.some(member =>
 			ts.isClassStaticBlockDeclaration(member) || member.modifiers?.some(m => m.kind === K.StaticKeyword))) return;
 		for (const use of classUses.get(decl) ?? []) {
 			const parent = use.parent;
-			if (use !== id && !(parent.expression === use && allocations?.has(parent)) && !(ts.isBinaryExpression(parent) && parent.right === use &&
+			if (use !== id && !specifier(parent) && !(parent.expression === use && allocations?.has(parent)) && !(ts.isBinaryExpression(parent) && parent.right === use &&
 				parent.operatorToken.kind === K.InstanceOfKeyword)) return;
 		}
 		const base = record.base && methods(record.base);
@@ -592,8 +604,9 @@ export function machineRecordSites(compiler, classes) {
 		const prop = outer(access), parent = prop.parent;
 		if (asserted(parent) || ts.isDeleteExpression(parent) ||
 			ts.isCallExpression(parent) && parent.expression === prop) return false;
-		if (kind !== 13 && machineFieldKind(compiler, access, false) !== kind) return false;
-		if (ts.isAssignmentTarget(prop)) {
+		const write = ts.isAssignmentTarget(prop);
+		if (kind !== 13 && (write ? machineFieldKind(compiler, access, false) : machineReadKind(compiler, access)) !== kind) return false;
+		if (write) {
 			if (ts.isBinaryExpression(parent) && parent.left === prop && parent.operatorToken.kind === K.EqualsToken) {
 				if (kind !== 13 && scalar(parent.right) !== kind) return false;
 			} else {
@@ -617,7 +630,7 @@ export function machineRecordSites(compiler, classes) {
 			// Each invocation can have distinct argument conversions. Every
 			// site must satisfy the same constructor plan independently.
 			for (const decl of group) {
-				const site = inner(decl.initializer), plan = planFor(site);
+				const site = inner(decl.initializer), plan = planFor(site, false, false, true);
 				if (!plan) return;
 				plans.set(site, plan);
 				shape = plan.fields;
@@ -649,7 +662,7 @@ export function machineRecordSites(compiler, classes) {
 		// at this site. Never publish these receiver-specific facts to the
 		// shared method, whose other invocations may have a different layout.
 		const localMethodReads = new Map();
-		function method(access) {
+		function method(access, nested = false) {
 			const slot = members ? members.get(keyOf(access)) : plans.size &&
 				!compiler.receiverWrappers?.has(access) && methodSites.get(access);
 			if (!slot || chainRead(access) || ts.isDeleteExpression(access.parent)) return false;
@@ -658,6 +671,9 @@ export function machineRecordSites(compiler, classes) {
 			// A returned, passed or aliased this could mutate arbitrary fields
 			// through its new view. Nested functions have their own receivers.
 			function unsafe(node) {
+				// A method of this class can call another one on the same object.
+				if (node.kind === K.ThisKeyword && members && methodSites.has(node.parent) && !own.has(keyOf(node.parent)))
+					return !method(node.parent, true);
 				if (node.kind === K.ThisKeyword) return node.parent.expression !== node ||
 					!field(node.parent, members ? sites : localMethodReads);
 				return node.kind === K.SuperKeyword || ts.isFunctionLike(node) || ts.isClassLike(node) ||
@@ -665,12 +681,13 @@ export function machineRecordSites(compiler, classes) {
 			}
 			for (const member of Object.values(slot)) {
 				if (checked.has(member)) continue;
+				checked.add(member);
 				if (member.asteriskToken || member.modifiers?.some(m => m.kind === K.AsyncKeyword) ||
 					member.parameters.some(param => !ts.isIdentifier(param.name) || param.initializer || param.dotDotDotToken) ||
 					unsafe(member.body)) return false;
-				checked.add(member);
 			}
-			calls.set(access, slot);
+			// The body of the method is shared, so its own calls stay calls.
+			if (!nested) calls.set(access, slot);
 			return true;
 		}
 		// Every use must be an own data property, an identity test or a

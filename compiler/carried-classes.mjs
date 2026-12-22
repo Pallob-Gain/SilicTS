@@ -1,6 +1,7 @@
 // SilicTS scalar replacement of loop-carried class instances. Project license not selected.
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
+import { inputOrder } from './class-layouts.mjs';
 
 const K = ts.SyntaxKind;
 const arithmetic = new Set([K.PlusToken, K.MinusToken, K.AsteriskToken, K.SlashToken, K.PercentToken]);
@@ -73,8 +74,9 @@ export function carriedClasses(compiler, root, declarations, sites, fields, uses
 
 function storeFields(fn, heap, slots, node) {
 	const values = [];
-	for (const [index, [key]] of heap.constructors.get(node).entries()) {
-		const field = heap.inputs.get(node)[index], slot = slots.get(key);
+	const inputs = heap.inputs.get(node);
+	for (const index of inputOrder(fn, inputs)) {
+		const [key] = heap.constructors.get(node)[index], field = inputs[index], slot = slots.get(key);
 		// Unobserved arguments can still throw, mutate shared state or
 		// perform conversions. Elide only plain constants and local reads.
 		if (slot === undefined && (ts.isNumericLiteral(field) || field.kind === K.TrueKeyword ||
