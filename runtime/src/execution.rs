@@ -1307,7 +1307,7 @@ impl Machine<'_> {
     #[cfg(feature = "reuse-scalar-block")]
     #[inline(always)]
     fn open_scalar(&mut self, dst: usize, layout_id: usize) -> Option<*mut u8> {
-        if self.registers.get(dst)?.is_some() || !self.native.gc_quiet_after(0) { return None; }
+        if !matches!(self.registers.get(dst), Some(None)) || !self.native.gc_quiet_after(0) { return None; }
         let bound = self.retained_storage?;
         let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let used = active.saturating_add(bound + self.native.external_retained_storage_bytes());
@@ -1320,7 +1320,9 @@ impl Machine<'_> {
         self.retained_storage = Some(bound + charge);
         let address = record.init_address();
         // An empty slot has no text charge and nothing to release.
-        self.registers[dst] = Some(Value::Heap(record));
+        let old = self.registers[dst].replace(Value::Heap(record));
+        debug_assert!(old.is_none());
+        std::mem::forget(old);
         Some(address)
     }
 

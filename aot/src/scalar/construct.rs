@@ -2,7 +2,7 @@
 //! Bind the layout to the allocation site. The MCU reserves the object and
 //! charges its quota, but never walks the field descriptors to construct it.
 use super::{arithmetic, Analysis, Constant, Function, Kind, Operation, Program};
-use crate::values::{reads, writes};
+use crate::values::{reads, successors, writes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use uvm_runtime::aot::{FixedLayout, TRAP};
@@ -60,6 +60,33 @@ fn joins_list(f: &Function, join: &[bool], site: usize, dst: usize) -> bool {
     false
 }
 
+// Skipping a load must not keep an older value alive in the register.
+fn holds_only_undefined(program: &Program, f: &Function, r: usize) -> bool {
+    r >= f.arity && f.blocks.iter().all(|b| {
+        b.catch.is_none_or(|c| c.register != r)
+            && (!writes(b.operation).contains(&Some(r))
+                || matches!(b.operation, Operation::Value { opcode: 0, b, .. }
+                    if matches!(program.constants.get(b), Some(Constant::Undefined))))
+    })
+}
+
+// Whether any path from the load reads its value, except at `skip`.
+fn read_after(f: &Function, load: usize, r: usize, skip: usize) -> bool {
+    let mut seen = vec![false; f.blocks.len()];
+    let mut work = Vec::new();
+    successors(f, load, |next| work.push(next));
+    while let Some(pc) = work.pop() {
+        if std::mem::replace(&mut seen[pc], true) { continue; }
+        let b = &f.blocks[pc];
+        let mut read = false;
+        reads(b.operation, |used| read |= used == r && pc != skip);
+        if read { return true; }
+        if let Some(c) = b.catch { work.push(c.block); }
+        if !writes(b.operation).contains(&Some(r)) { successors(f, pc, |next| work.push(next)); }
+    }
+    false
+}
+
 impl Constructors {
     pub(super) fn analyze(program: &Program, f: &Function, analysis: &Analysis) -> Self {
         use Operation::Value as V;
@@ -96,6 +123,10 @@ impl Constructors {
             }
         }
         let private = |r: usize| r >= f.arity && defs[r] == 1 && uses[r] == 1;
+        // After a read of an unproven kind, strict code can build the record
+        // from the frame. It needs every register of the window.
+        let mixed = |pc: usize| (analysis.property_reads[pc] || analysis.buffer_reads[pc])
+            && !analysis.read_checks.contains_key(&(pc + 1)) && !analysis.optional_reads.contains_key(&pc);
         let mut last = vec![None; f.registers];
         // A conversion can force the argument packer to copy the prototype
         // marker. Track only a literal undefined within this basic block.
@@ -156,15 +187,17 @@ impl Constructors {
                 if let Some((marker, stores)) = build() {
                     // The inline construction never reads the marker. A copy
                     // can have a shared source, which must stay live.
-                    if private(base) {
+                    if private(base) && !(marker..pc).any(mixed) {
                         match f.blocks[marker].operation {
                             V { opcode: 0, .. } => { result.markers.insert(marker); }
                             // The copy itself has no other reader. Its source
-                            // disappears too if only this copy reads it.
+                            // disappears too if only this copy reads the value.
                             V { opcode: 3, b: source, c: 0, .. } => {
                                 result.markers.insert(marker);
-                                if let Some(at) = last[source].filter(|&at| at >= start && private(source)
-                                    && matches!(f.blocks[at].operation, V { opcode: 0, .. }))
+                                if let Some(at) = last[source].filter(|&at| at >= start
+                                    && matches!(f.blocks[at].operation, V { opcode: 0, .. })
+                                    && !(at..marker).any(mixed)
+                                    && holds_only_undefined(program, f, source) && !read_after(f, at, source, marker))
                                 {
                                     result.markers.insert(at);
                                 }
@@ -378,43 +411,72 @@ mod tests {
         let null = Value { opcode: 0, a: 2, b: 1, c: 0 };
         let unknown = Value { opcode: 3, a: 2, b: 1, c: 0 };
         let copy = Value { opcode: 3, a: 3, b: 2, c: 0 };
-        let emitted = |mut ops: Vec<Operation>| {
+        let build = |mut ops: Vec<Operation>, tail: &[Operation]| {
             ops.extend([
                 Value { opcode: 0, a: 4, b: 2, c: 0 },
                 Value { opcode: 72, a: 5, b: 3, c: (2 << 16) | 3 },
-                Return { register: 5 },
             ]);
+            ops.extend_from_slice(tail);
             let function = Function {
-                name: "marker".into(), registers: 6, arity: 2, captures: 0,
-                verified_tags: vec![Some(2), None, None, None, Some(2), None],
+                name: "marker".into(), registers: 9, arity: 2, captures: 0,
+                verified_tags: vec![Some(2), None, None, None, Some(2), None, Some(11), None, None],
                 suspensions: vec![], releases: vec![], bindings: Default::default(),
                 is_async: false, is_generator: false, receives_this: false,
                 rest_index: None, modern_values: true, handlers: vec![],
                 blocks: ops.into_iter().enumerate()
                     .map(|(pc, operation)| Block { pc, operation, catch: None }).collect(),
             };
-            let program = Program {
+            Program {
                 abi_version: uvm_runtime::aot::TYPED_ABI_VERSION,
                 fingerprint: 0,
                 constants: vec![
                     Constant::Undefined, Constant::Null, Constant::Bool(true),
                     Constant::RecordLayout(vec![("flag".into(), 12)], 0),
+                    Constant::Primitive { kind: 6, bits: 0 },
                 ],
                 functions: vec![function],
-            };
-            crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap()
+            }
         };
-        let native = |ops| emitted(ops).contains("call ptr @uvm_aot_alloc_scalar(");
+        let emitted = |ops, tail: &[Operation]| crate::emit_fixed_llvm(&build(ops, tail), "xtensa-esp-elf").unwrap();
+        let end = Return { register: 5 };
+        let native = |ops| emitted(ops, &[end]).contains("call ptr @uvm_aot_alloc_scalar(");
         assert!(native(vec![undefined, copy]));
         assert!(native(vec![undefined, copy, null])); // the copied value survives
         // Nothing reads the marker. A shared source still needs its load.
-        let managed = |ops| {
-            let ir = emitted(ops);
-            (ir.contains("call i32 @uvm_aot_const(ptr %ctx, i32 2,"), ir.contains("call i32 @uvm_aot_move(ptr %ctx, i32 3,"))
+        let managed = |ops, tail: &[Operation]| {
+            let ir = emitted(ops, tail);
+            (ir.matches("call i32 @uvm_aot_const(ptr %ctx, i32 2,").count(), ir.matches("call i32 @uvm_aot_move(ptr %ctx, i32 3,").count())
         };
-        assert_eq!(managed(vec![undefined, copy]), (false, false));
-        assert_eq!(managed(vec![undefined, copy, Value { opcode: 3, a: 1, b: 2, c: 0 }]), (true, false));
-        assert_eq!(managed(vec![undefined, copy, null]), (true, false));
+        let first = || vec![undefined, copy];
+        let result = Return { register: 2 };
+        let branch = Branch { register: 0, when_false: 6 };
+        assert_eq!(managed(first(), &[end]), (0, 0));
+        assert_eq!(managed(first(), &[result]), (1, 0));
+        // A new undefined in the same register does not need the first one,
+        // unless a path avoids it. An older null must not stay there.
+        assert_eq!(managed(first(), &[undefined, result]), (1, 0));
+        assert_eq!(managed(first(), &[branch, undefined, result]), (2, 0));
+        assert_eq!(managed(vec![null, undefined, copy], &[end]), (2, 0));
+        assert_eq!(managed(vec![undefined, copy, null], &[end]), (2, 0));
+        // Strict code after an unproven read still needs the window.
+        let read = Value { opcode: 81, a: 7, b: 1, c: 6 };
+        let skipped = |ops: Vec<Operation>| {
+            let at = ops.iter().position(|op| *op == read);
+            let program = build(ops, &[end]);
+            let f = &program.functions[0];
+            let mut analysis = Analysis::with_kernels(&program, f, &[]).unwrap();
+            if let Some(at) = at { analysis.buffer_reads[at] = true; }
+            let result = Constructors::analyze(&program, f, &analysis);
+            assert_eq!(result.sites.len(), 1);
+            result.markers.into_iter().collect::<Vec<_>>()
+        };
+        let direct = Value { opcode: 0, a: 3, b: 0, c: 0 };
+        assert_eq!(skipped(vec![undefined, copy]), [0, 1]);
+        assert_eq!(skipped(vec![read, undefined, copy]), [1, 2]);
+        assert_eq!(skipped(vec![undefined, read, copy]), [2]);
+        assert!(skipped(vec![undefined, copy, read]).is_empty());
+        assert_eq!(skipped(vec![read, direct]), [1]);
+        assert!(skipped(vec![direct, read]).is_empty());
         assert!(!native(vec![null, copy]));
         assert!(!native(vec![undefined, unknown, copy]));
         assert!(!native(vec![undefined, copy, Value { opcode: 3, a: 3, b: 1, c: 0 }]));
