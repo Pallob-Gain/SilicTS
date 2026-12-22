@@ -179,6 +179,40 @@ test('a chain keeps kinds, order and effects in conditions, calls, await and yie
 	'2 true true b01bb101', '2 1 4 3', 'true true', '1 1', '2 undefined 2 1p3p',
 	'1', '1', '4-6', 'undefined 9 12 15 undefined', '15 15 15 undefined 15', '313'], () => {}));
 
+// TypeScript shows an f64 as number and adds undefined to a chain, so only
+// the declaration still has the width of a field read with a string key.
+test('a string key or a tuple slot in a chain has its declared width', t => compareTyped(t, `
+	class Row {
+		n: int = 7; f: f32 = 0.1; d: f64 = 0.1; big: u64 = 18446744073709551615; maybe?: int = 9; none: f64 | null = 0.1;
+		get half(): f64 { return this.d / 2; }
+	}
+	type Slots = [int, f32, i64, u64];
+	const wide: i64 = 9007199254740993, most: u64 = 18446744073709551615, seven: f64 = 7, point: f32 = 0.5;
+	const same: int | undefined = [7][0], slots: Slots = [7, 0.1, wide, most];
+	function row(x: boolean): Row | undefined { return x ? new Row() : undefined; }
+	function tuple(x: boolean): Slots | undefined { return x ? slots : undefined; }
+	function scale(x: f32): f32 { return x / 2; }
+	function show(x?: f32): string { return x === undefined ? 'none' : '' + x / 2; }
+	const w = row(true), z = row(false), t = tuple(true), u = tuple(false), list: f32[] = [];
+	function compare(): void {
+		console.log(\`\${w?.['d'] === 0.1} \${w?.['d'] !== 0.1} \${w?.['big'] === 18446744073709551615} \${z?.['d'] === 0.1} \${w?.['half'] === 0.05} \${(w?.['d'])! === 0.1}\`);
+		if (w?.['d'] === 0.1) console.log('equal'); else console.log('WRONG');
+		console.log(\`\${w?.['n'] === seven} \${w?.['n'] === same} \${w?.['n'] === point} \${w?.['none'] === 0.1} \${w?.['maybe']! / 2}\`);
+		console.log(\`\${t?.[1] === point} \${t?.[2] === 9007199254740993} \${t?.[3] === 18446744073709551615} \${t?.[0] === seven} \${t?.[0] === point} \${u?.[3] === most}\`);
+	}
+	function convert(): void {
+		console.log(\`\${w?.['n']! / 2} \${(w?.['n'] ?? 0) / 2} \${(w?.['f'] ?? 0) / 2} \${(z?.['f'] ?? 3) / 2} \${t?.[0]! / 2} \${(t?.[1] ?? 0) / 2} \${(u?.[2] ?? 9) / 2}\`);
+		const a: f32 = w?.['n'] ?? 0, b: f32 = t?.[0] ?? 0, c: f32 | undefined = w?.['n'], d: f32 | undefined = u?.[0];
+		list.push(w?.['n'] ?? 0); list.push(t?.[0] ?? 0);
+		console.log(\`\${a / 2} \${b / 2} \${(c ?? 0) / 2} \${d} \${list[0] / 2} \${list[1] / 2} \${scale(w?.['n'] ?? 0)} \${scale(t?.[0] ?? 0)}\`);
+		console.log(\`\${show(w?.['n'])} \${show(z?.['n'])} \${show(t?.[0])} \${show(u?.[0])}\`);
+		const plain = new Row();
+		console.log(\`\${(plain['maybe'] ?? 0) / 2} \${plain['none'] === 0.1} \${scale(plain['maybe'] ?? 0)}\`);
+	}
+	compare(); convert();
+`, ['true false true false true true', 'equal', 'true true false true 4', 'false true true true false false',
+	'3 3 0.05 1.5 3 0.05 4', '3.5 3.5 3.5 undefined 3.5 3.5 3.5 3.5', '3.5 none 3.5 none', '4 true 4.5'], () => {}));
+
 test('an optional index keeps a missing element undefined until a step needs it', t => compareTyped(t, `
 	const wide: i64 = 4294967297, unsigned: u64 = 2, low: i8 = -1, least: int = -2147483648;
 	function bytes(): Uint8Array | undefined { return new Uint8Array([4, 5, 6]); }

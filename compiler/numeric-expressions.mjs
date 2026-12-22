@@ -249,7 +249,9 @@ export function machineExpressions(validator, declarations, options) {
 		// Literal indexing resolves the same accessor as dot syntax. Its
 		// inferred result (including f64) survives TypeScript's widening.
 		if (decl && ts.isGetAccessorDeclaration(decl)) return binding(decl);
-		if (!decl?.type || ts.isFunctionLike(decl) || !checker.isTypeAssignableTo(typeAt(node), checker.getNumberType())) return;
+		// An optional field or a chain adds undefined, never another width.
+		if (!decl?.type || ts.isFunctionLike(decl) ||
+			!checker.isTypeAssignableTo(checker.getNonNullableType(typeAt(node)), checker.getNumberType())) return;
 		return declared(decl);
 	}
 	// An unannotated literal behind an alias already has storage. TS may
@@ -1184,7 +1186,8 @@ export function machineExpressions(validator, declarations, options) {
 			if (numeric(input) || types.nativeKind(input)) return expression(node.expression);
 			return projectedMember(node.expression, 'awaited') ?? annotated(typeAt(node));
 		}
-		return types.nativeKind(typeAt(node));
+		const type = typeAt(node);
+		return types.nativeKind(ts.isOptionalChain(node) ? checker.getNonNullableType(type) : type);
 	}
 	function expression(node, destination) {
 		if (!node || inProgress.has(node)) return;
