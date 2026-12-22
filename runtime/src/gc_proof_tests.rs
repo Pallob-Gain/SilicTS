@@ -473,12 +473,16 @@ fn scalar_registers_and_leaf_results_hold_no_reference() {
         p.collector_omission()
     };
     assert_eq!((store(Number), store(Dyn)), (Omission::Complete, Omission::Complete));
-    for selector in [4, 34, 36, 64, 76, 96, 128, 194, 203, 218, 219, 225, 235] {
+    for selector in [4, 34, 36, 64, 76, 96, 128, 194, 203, 218, 219, 223, 224, 225, 235] {
         let count = (0..8).find(|count| crate::valid_value_operation(selector, *count)).unwrap();
+        let result = op(55, 8, selector, if count == 0 { 0 } else { window(0, count) });
         // The result goes into a cell that the result can never name.
-        let code = vec![op(37, 9, 65535, 0), op(55, 8, selector, if count == 0 { 0 } else { window(0, count) }),
-            op(39, 9, 8, 0), op(16, 0, 0, 0)];
+        let code = vec![op(37, 9, 65535, 0), result, op(39, 9, 8, 0), op(16, 0, 0, 0)];
         assert_eq!(omission(code, true), Omission::Complete, "{selector}");
+        // Only a fresh array can own itself.
+        let array = [4, 76, 194, 203, 223].contains(&selector);
+        let code = vec![result, op(3, 3, 8, 0), op(3, 4, 8, 0), op(55, 5, 6, window(3, 2)), op(16, 0, 0, 0)];
+        assert_eq!(omission(code, true) == Omission::Retained, array, "{selector}");
     }
 }
 
