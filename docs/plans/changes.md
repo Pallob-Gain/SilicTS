@@ -179,6 +179,11 @@ checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
   from 1,351 to 267, counting with get and set from 2,237 to 658 and a
   growing insert from 3,060 to 1,380. Text keys gained 7 percent; most of
   their time is reference-counted copies of the key. Not measured on a board.
+- An independent review of this work found that one mixing round leaves
+  keys such as `y * 320 + x` in long runs: 20 to 27 probes per lookup for
+  small rectangles, against 1.4 before. Results stayed correct. The bucket
+  now mixes twice, which costs one more multiply. A test covers rectangles
+  on four widths and every stride up to 5,000.
 - Known limit: a typed list that is passed to another function uses general
   storage with 16 bytes per element. The storage proof covers one function.
 - A Map with text keys or object values took that slow path before and

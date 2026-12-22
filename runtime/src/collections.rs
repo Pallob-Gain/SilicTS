@@ -157,9 +157,11 @@ fn word_value(bits: u64) -> Option<u32> {
 #[inline]
 fn bucket(word: u32, mask: usize) -> usize {
     // Mix aligned pointers, strided integers and the high mantissa bits of
-    // fractions into the low bits.
-    let mixed = (word ^ (word >> 16)).wrapping_mul(0x85eb_ca6b);
-    ((mixed ^ (mixed >> 16)) as usize) & mask
+    // fractions into the low bits. One round keeps the regular structure of
+    // integer keys such as y * width + x, which then fill one long run.
+    let once = (word ^ (word >> 15)).wrapping_mul(0x85eb_ca6b);
+    let twice = (once ^ (once >> 13)).wrapping_mul(0x85eb_ca6b);
+    ((twice ^ (twice >> 16)) as usize) & mask
 }
 
 // Route integer keys without software floating-point conversion. If an
@@ -3415,6 +3417,46 @@ mod tests {
                 slots[at] = true;
             }
             assert!(probes < size * 2, "{probes} probes for {size} sequential keys");
+        }
+    }
+
+    // Counts the slots that a lookup of every key reads, in an index of the
+    // size that a growing table has.
+    fn average_probes(keys: impl IntoIterator<Item = i32>) -> f64 {
+        let keys: Vec<_> = keys.into_iter().collect();
+        let mut size = 0usize;
+        for len in 8..=keys.len() {
+            if 3 * len > 2 * size { size = (len + len / 2).next_power_of_two(); }
+        }
+        let mut slots = vec![false; size];
+        let mut probes = 0;
+        for &key in &keys {
+            let mut at = bucket(integer_hash(6, u64::from(key as u32)), size - 1);
+            probes += 1;
+            while slots[at] {
+                probes += 1;
+                at = (at + 1) & (size - 1);
+            }
+            slots[at] = true;
+        }
+        probes as f64 / keys.len() as f64
+    }
+
+    #[test]
+    fn regular_integer_keys_do_not_form_long_probe_chains() {
+        for width in [160, 240, 320, 480] {
+            for columns in 4..=40 {
+                for rows in 3..=30 {
+                    let average = average_probes((0..rows).flat_map(|y| (0..columns).map(move |x| y * width + x)));
+                    assert!(average < 4.0, "{average} probes for {columns} x {rows} cells of width {width}");
+                }
+            }
+        }
+        for step in (1..=5000).chain([4096, 65536, 1 << 20, -1, -320]) {
+            for count in [20, 80, 300, 2730] {
+                let average = average_probes((1..=count).map(|i: i32| i.wrapping_mul(step)));
+                assert!(average < 6.0, "{average} probes for {count} multiples of {step}");
+            }
         }
     }
 
