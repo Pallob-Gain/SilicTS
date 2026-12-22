@@ -213,7 +213,7 @@ test('fixed-width construction bypasses a conversion only for a proven producer'
 	await checkOutput(t, binary, ['1 2 1']);
 });
 
-test('accessors, structural parameters and dynamic writes stay general while checked replacement snapshots the receiver', async t => {
+test('accessors and dynamic writes stay general while checked replacement snapshots the receiver', async t => {
 	const generic = compile(`
 		interface Shape { readonly x:f64; }
 		function read(p:Shape){return p.x;}
@@ -233,11 +233,12 @@ test('accessors, structural parameters and dynamic writes stay general while che
 		target.x=replace();
 		console.log(first.x, second.x, dynamic.x, target.x, old.x);
 	`);
-	assert.deepEqual(fields(body('change')), []);
-	// box.second is a fixed reference slot even though change accepts structural inputs.
-	assert.deepEqual(fields(all).map(i => [i.op, i.c >>> 16]), [[OP.FIELD_GET, 13], [OP.FIELD_SET, 10], [OP.FIELD_GET, 10], [OP.FIELD_GET, 10]]);
-	// No accessor exists anywhere, so even a computed key needs no probe.
-	assert.equal(accesses(body('startup'), VALUE.GET).length, 3);
+	// Only two literals of one shape can reach the structural parameter.
+	assert.deepEqual(fields(body('change')).map(i => [i.op, i.c >>> 16]), [[OP.FIELD_GET, 10], [OP.FIELD_SET, 10]]);
+	assert.deepEqual(fields(body('startup')).map(i => [i.op, i.c >>> 16]), [[OP.FIELD_GET, 13], [OP.FIELD_SET, 10], ...Array(4).fill([OP.FIELD_GET, 10])]);
+	// Only the object with a computed key keeps a generic read. No accessor
+	// exists anywhere, so even that key needs no probe.
+	assert.equal(accesses(body('startup'), VALUE.GET).length, 1);
 	assert.equal(accesses(body('startup'), VALUE.SET).length, 1);
 	assert.ok(!names.includes('__get_property') && !names.includes('__set_property'));
 	assert.ok(generic.names.includes('__get_property'));
@@ -314,9 +315,10 @@ test('objects needing generic access retain a property table, including aliases 
 		run();
 	`);
 	// A configuration-only constant folds. Populate ordinary property
-	// tables once, retaining dynamic reads and the assignment helper.
+	// tables once, retaining dynamic reads and the assignment helper. The
+	// plain read beside the optional one names a field of its only literal.
 	assert.deepEqual(prototypes(result), Array(4).fill(REP.NULL));
-	assert.deepEqual(fields(result.all), []);
+	assert.deepEqual(fields(result.all).map(i => i.op), [OP.FIELD_GET]);
 	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === 208).length, 0);
 	assert.equal(accesses(result.body('startup'), VALUE.SET).length, 0);
 	assert.equal(accesses(result.body('run'), VALUE.SET).length, 1);
@@ -339,7 +341,7 @@ test('optional chains consume every receiver step but leave independent argument
 		const read=(value:f64) => value;
 		console.log(left.x?.toUpperCase(), right['y'].toLowerCase?.(), read?.(folded.n));
 	`);
-	assert.deepEqual(prototypes(text), []);
+	assert.deepEqual(prototypes(text), [REP.NULL, REP.NULL]);
 	await checkOutput(t, text.binary, ['ABC xyz 4']);
 });
 

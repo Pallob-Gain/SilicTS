@@ -247,10 +247,10 @@ test('native records preserve object behavior while specializing own scalar slot
 				if(depth===0)return value.x;
 				return descend(depth-1,value);
 			}
-			// An indexed source and an accessor under the same key keep the
+			// A list that also holds an accessor under the same key keeps the
 			// guarded helper and its logical frame.
 			const probed={get x():f64{return 9;}};console.log(probed.x);
-			const inputs=[{x:f64(4)}];const value=inputs[0];
+			const inputs:{readonly x:f64}[]=[{x:f64(4)},probed];const value=inputs[0];
 			console.log(descend(29,value));console.log(descend(30,value));`);
 		const snapshot = equal(app);
 		assert.match(readFileSync(app.ir,'utf8'), /call i32 @uvm_aot_try_property_call/);
