@@ -24,7 +24,7 @@ function strips(ir) {
 		.map(([, head, text]) => ({ head, text, calls: [...text.matchAll(/@uvm_aot_(?!scalar_kernel)\w+/g)].map(m => m[0]) }));
 }
 
-test('counted lookups run without calls inside the table and leave every other key to the checked loop', {
+test('counted reads stay inside the table and membership tests also answer every miss without a call', {
 	timeout: 360000,
 }, t => compare(t, `
 	function sums(map: Map<int, int>, set: Set<int>, limit: int) {
@@ -69,6 +69,7 @@ test('counted lookups run without calls inside the table and leave every other k
 		assert.equal(found.length, 5);
 		for (const { calls } of found) assert.deepEqual(calls, []);
 		assert.ok(found.some(({ text }) => /%word_\d+\.s = load i32, ptr %address/.test(text)));
+		assert.equal(found.filter(({ text }) => /%hit_\d+\.s = icmp ult i32/.test(text)).length, 2);
 	}));
 
 test('strips keep the exact lane of keys and values and never replace an owned slot', {

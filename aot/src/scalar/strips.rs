@@ -165,7 +165,7 @@ enum Work {
     Window,
     ReadField(usize),
     StoreField(usize),
-    /// A lookup in a pinned dense table that the gate proves to hit.
+    /// A lookup in a pinned dense table. The gate proves that a Map read hits.
     Lookup { key: usize },
     /// A part of the step over a borrowed table.
     Row(RowStep),
@@ -385,9 +385,6 @@ impl Context<'_> {
             for pc in start..end {
                 self.transfer(facts, pc);
             }
-            if let (Work::Lookup { .. }, Operation::Value { a, b: 163 | 169, .. }) = (work, self.operation(start)) {
-                facts[a] = Fact::Flag(true);
-            }
             if let (Work::Row(RowStep::More), Operation::Value { a, .. }) = (work, self.operation(start)) {
                 facts[a] = Fact::Flag(false);
             }
@@ -597,7 +594,8 @@ impl Strip {
             // Joins only keep equal facts, so a sum always names register
             // values from the start of this very iteration.
             let before = facts.clone();
-            if let (&Work::Lookup { key }, Some(latch)) = (work, proven) {
+            let read = matches!(ctx.operation(groups[g].0), Operation::Value { opcode: 55, b: 161, .. });
+            if let (&Work::Lookup { key }, Some(latch), true) = (work, proven, read) {
                 let Fact::Word(value) = &facts[key] else { return None };
                 let limit = Limit::Index(value.clone(), Step::of(value, latch)?, format!("dense_len_{}", groups[g].0));
                 if !self.limits.contains(&limit) {
@@ -965,7 +963,7 @@ impl Strip {
                 }
                 Work::Skip => {}
                 Work::Row(step) => ctx.rows[&h].emit(&mut body, start, step, ctx.analysis),
-                Work::Lookup { key } => lookup::strip_hit(&mut body, start, ctx.operation(start), key, ctx.analysis),
+                Work::Lookup { key } => lookup::strip_read(&mut body, start, ctx.operation(start), key, ctx.analysis),
                 Work::Window => {
                     let missed = ctx.windows.strip_access(&mut body, start, self.proven.contains(&start),
                         self.aligned.get(&start).map_or(1, |&(_, _, width)| width));

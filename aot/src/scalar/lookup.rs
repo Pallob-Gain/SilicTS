@@ -495,15 +495,20 @@ fn load_row(out: &mut String, pc: usize, destination: usize, kind: Kind) {
     out.push_str("  store i32 0, ptr %optional_status\n");
 }
 
-/// A lookup inside a strip. Its gate has proven that the key is in the table.
-pub(super) fn strip_hit(out: &mut String, pc: usize, operation: Operation, key: usize, analysis: &Analysis) {
+/// A lookup inside a strip. The gate has pinned the table. For a Map read it
+/// has also proven that the key is present. No other key can be in the table,
+/// so the range test alone answers `has`.
+pub(super) fn strip_read(out: &mut String, pc: usize, operation: Operation, key: usize, analysis: &Analysis) {
     let Operation::Value { a: destination, b: selector, .. } = operation else { unreachable!() };
     writeln!(out, "  ; silicts-pc {pc}").unwrap();
     if selector == 161 {
         writeln!(out, "  %pos_{pc} = load i32, ptr %r{key}").unwrap();
         load_row(out, pc, destination, analysis.kinds[destination]);
     } else {
-        writeln!(out, "  store i1 true, ptr %r{destination}").unwrap();
+        writeln!(out, "  %pos_{pc} = load i32, ptr %r{key}
+  %extent_{pc} = load i32, ptr %dense_len_{pc}
+  %hit_{pc} = icmp ult i32 %pos_{pc}, %extent_{pc}
+  store i1 %hit_{pc}, ptr %r{destination}").unwrap();
     }
     writeln!(out, "  store i1 false, ptr %dirty_{destination}").unwrap();
 }

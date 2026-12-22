@@ -343,8 +343,9 @@ the largest n for which all of the following hold in the next n iterations:
   u32 counter, the mirrored form for a falling one) stays true;
 - every window access whose index is a linear function of loop counters stays
   inside that window;
-- every pinned Map or Set lookup with such a u32 or i32 key stays inside the
-  table (`uvm_aot_dense_window`), and at least one row is pinned;
+- every pinned Map read with such a u32 or i32 key stays inside the table
+  (`uvm_aot_dense_window`). A pinned `has` has no such limit, because each
+  iteration tests its key. Both need at least one pinned row;
 - every operand copy, length and field that the ordinary loop reuses is already
   cached and stays cached;
 - the pending charge plus the longest path of n-1 iterations stays within the
@@ -464,8 +465,10 @@ SameValueZero equality, including across different integer widths.
   reset on each inner exit. For primitive Map values, check the
   returned stride at acquisition. Use 16 or 24 only on a match.
   A dense hit can deliver bits directly to the private native result.
-  A strip reads the rows behind one range check at its gate. It contains
-  no fallback lookup. A key outside the table runs the ordinary iteration.
+  A strip contains no fallback lookup. One range check at its gate covers
+  all Map reads, and a read outside the table runs the ordinary iteration.
+  A pinned table holds exactly the keys below its length, so `has` compares
+  the key with that length and also answers a miss.
   A miss must still set the optional status and select the missing arm.
 * `uvm_aot_map_set_i32(ctx, dst, source, key, value, hint)` and
   `uvm_aot_set_add_i32(ctx, dst, source, key, hint)` consume the exact
