@@ -170,11 +170,10 @@ source package CRC32) of the image derived with the registration, so a stale or
 replaced image fails to compile. None of this reaches the device, and the
 descriptor carries no version fields. The device checks the magic, both
 versions, the body length, bounded section parsing, function count and
-per-function instruction counts against the descriptor (and zero handlers for
-pre-UVM4 images), descriptor handler and segment bounds, and trailing bytes. It
-runs no checksum pass: no whole-file CRC32, no body checksum, and no CRC of
-embedded payloads when they are parsed or read; the payload parsers take that
-choice as a const, so the embedded-payload checksum routine is not linked.
+per-function instruction counts against the descriptor, descriptor handler and
+segment bounds, and trailing bytes. It runs no checksum pass: no whole-file
+CRC32, no body checksum, and no CRC of embedded payloads when they are parsed or
+read; the payload parsers take that choice as a const, so the embedded-payload checksum routine is not linked.
 External assets, fonts and resources still check their length and CRC32, because
 a separately flashed partition is not covered by the application hash. The unsafe contract requires the exact image the trusted builder
 derived from a fully verified package, linked into the application image that the
@@ -182,8 +181,7 @@ ESP-IDF bootloader verifies against its appended SHA-256, never downloaded or
 application data, plus matching native code, registries and descriptor. Hashes,
 CRC32s and fingerprints detect accidental changes; they do not authenticate
 inputs. Safe loaders, simulator and VM firmware continue to validate arbitrary
-packages fully, and `Package::from_fixed_aot_bytes_with_registries` (the older
-fixed hardware-only loader) keeps its complete-file identity and bytecode checks.
+packages fully.
 
 Fixed packages have no instruction bytes at all: the builder proves every
 property the device used to read from them, including that each scalar kernel's

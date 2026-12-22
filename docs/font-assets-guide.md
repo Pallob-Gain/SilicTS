@@ -54,6 +54,6 @@ Fixed AOT firmware validates the exact packaged font bytes during the build. Ext
 
 The supported input is a single static TrueType `.ttf` with `glyf` outlines. TTC collections, CFF/OTF, WOFF, variable fonts, and unsupported outline/table profiles are rejected. Each face is limited to 4 MiB, with at most 64 faces and 64 families. Font sizes are 0..256 logical pixels; zero renders as one pixel. Family selection is static, not a runtime string or dynamically loaded URL. The native parser's supported table and outline structures are checked before use; a checksum alone is not treated as font validation.
 
-New bootstrap GUI packages use [UVM27](spec/package-v27.md). Headless applications remain UVM26 and do not link fonts or LVGL. Older GUI packages remain supported through the legacy builtin-font path.
+GUI packages carry the font table introduced with [UVM27](spec/package-v27.md). Headless applications do not link fonts or LVGL.
 
 See [device measurements and validation](font-assets-validation.md) for timing, memory, flash-size results and reproduction commands. Display-transfer timing alone does not measure text rasterization or touch-to-photon latency.

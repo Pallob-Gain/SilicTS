@@ -56,7 +56,7 @@ There is no implicit BigInt conversion at an existing `number`-based native API.
 
 The magnitude quota is **4096 bits per value**, not a fixed-width representation: exceeding it faults instead of wrapping. Width arguments to `asIntN`/`asUintN` are bounded to 4096. A valid oversized integer string used by construction or comparison also faults; malformed comparison strings produce the ordinary unequal/unordered result.
 
-The compiler parses literals once and writes canonical sign/magnitude constants into UVM33 (`UVMX`). The normal package loader rejects invalid signs, redundant leading bytes, negative zero and oversized constants. The simulator and LLVM firmware execute the same value operations. Older packages keep their existing versions and numeric behavior.
+The compiler parses literals once and writes canonical sign/magnitude constants into UVM33 (`UVMX`). The normal package loader rejects invalid signs, redundant leading bytes, negative zero and oversized constants. The simulator and LLVM firmware execute the same value operations.
 
 Small values fit inline in an `i64`; checked arithmetic promotes to immutable reference-counted limbs only when needed and returns to inline storage when possible. The wrapper fits within the existing `Value` payload, enforced at compilation on the host and MCU. Larger values use pinned `num-bigint` 0.4.6. Shifts and exponentiation validate growth before large work; arithmetic intermediates are bounded. Large payloads participate in the existing combined storage accounting, conservatively charging aliases. Cross-thread transfers copy owned bytes and reconstruct a value on the receiving owner; no `Rc` crosses threads.
 
