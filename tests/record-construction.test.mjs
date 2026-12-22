@@ -50,3 +50,110 @@ console.log(grow(700));
 console.log(grow(2000));
 `, ['0 0', '341 341', '600', '0 0', '341 341', '682 682', '700', '0 0', '341 341', '682 682', '1022 1022', '1023 1023'], ir => assert.equal(paged(ir), 1), 'ordinary object/array/collection/iterator limit exceeded (1024)');
 });
+
+const runs = ir => [...ir.matchAll(/%page_\d+ = call ptr @uvm_aot_try_emplace_run\(/g)].length;
+
+test('a full page accepts any scalar field value and keeps every local exact', { timeout: 300000 }, async t => {
+	await compareTyped(t, `
+class Body { x: f32; id: int; on: boolean; constructor(x: f32, id: int, on: boolean) { this.x = x; this.id = id; this.on = on; } }
+class Wide { n: i64; r: f64; k: u8; constructor(n: i64, r: f64, k: u8) { this.n = n; this.r = r; this.k = k; } }
+const bodies: Body[] = [], wides: Wide[] = [];
+function sumBodies(): void {
+	let x: f32 = f32(0), ids: int = 0, lit: int = 0;
+	for (let i = 0; i < bodies.length; i++) { const b = bodies[i]; x += b.x; ids = (ids * 31 + b.id) & 0xffffff; lit = lit * 2 % 1000003; if (b.on) lit += 1; }
+	console.log(bodies.length, x, ids, lit);
+}
+function expressions(count: int, scale: f32): void {
+	for (let i = 0; i < count; i++) bodies[i] = new Body(f32(i) * scale, i * i - 7, (i & 3) === 1);
+	sumBodies();
+}
+function carried(count: int): void {
+	let seed: int = 77;
+	for (let i = 0; i < count; i++) {
+		seed = (seed * 109 + 853) & 0xfff;
+		bodies[i] = new Body(f32(seed) / f32(8), seed, seed > 2000);
+	}
+	console.log(seed);
+	sumBodies();
+}
+function wide(count: int, base: i64): void {
+	let last: i64 = i64(3);
+	for (let i = 0; i < count; i++) {
+		wides[i] = new Wide(last, f64(i) / 8, i & 127);
+		last += base;
+	}
+	let n: i64 = i64(0), r: f64 = 0, k: int = 0;
+	for (let i = 0; i < wides.length; i++) { const w = wides[i]; n += w.n; r += w.r; k += w.k; }
+	console.log(last, n, r, k);
+}
+function run(count: int): void {
+	for (let i = bodies.length; i < count; i++) { bodies.push(new Body(f32(-1), -3, true)); wides.push(new Wide(i64(5), 5, u8(5))); }
+	const kept = bodies[9];
+	expressions(count, f32(0.5));
+	carried(count);
+	expressions(count - 5, f32(-2));
+	expressions(-4, f32(1));
+	wide(count, i64('5000000000'));
+	console.log(kept.x, kept.id, kept.on);
+}
+run(23);
+run(100);
+`, [
+		'23 126.5 7780790 236956', '3072', '23 5351.875 13815817 396355', '23 1019.75 8750997 236957',
+		'23 1019.75 8750997 236957', '115000000003 1265000000069 31.625 253', '-1 -3 true',
+		'100 2475 8435158 800831', '1977', '100 24702.75 10383218 704736', '100 -6991.625 3743301 800849',
+		'100 -6991.625 3743301 800849', '500000000003 24750000000300 618.75 4950', '-18 74 true',
+	], ir => {
+		assert.equal(runs(ir), 3, 'arithmetic, a carried value and wide fields');
+	});
+});
+
+test('a page never crosses an effect, a trap or a loop it cannot count', { timeout: 300000 }, async t => {
+	await compareTyped(t, `
+class P { x: int; y: int; constructor(x: int, y: int) { this.x = x; this.y = y; } }
+const list: P[] = [], other: P[] = [], from: int[] = [];
+let ticks: int = 0;
+function next(x: int): int { ticks++; if (ticks % 40 === 0) console.log('tick', ticks); return x + ticks; }
+function show(name: string): void {
+	let h: int = 0, k: int = 0;
+	for (let i = 0; i < list.length; i++) { const p = list[i]; h = (h * 31 + p.x * 7 + p.y) & 0xffffff; }
+	for (let i = 0; i < other.length; i++) { const p = other[i]; k = (k * 31 + p.x * 7 + p.y) & 0xffffff; }
+	console.log(name, h, k);
+}
+function effect(count: int): void { for (let i = 0; i < count; i++) list[i] = new P(next(i), i); }
+function stepTwo(count: int): void { for (let i = 0; i < count; i += 2) list[i] = new P(i, i * 5); }
+function skips(count: int): void { for (let i = 0; i < count; i++) { list[i] = new P(i, i * 9); i += i & 1; } }
+function shrinks(count: int): void { let end: int = count; for (let i = 0; i < end; i++) { list[i] = new P(i, end); end = end - (i & 1); } }
+function chooses(count: int): void { for (let i = 0; i < count; i++) list[i] = new P(i % 3 === 0 ? i * 2 : 4, i); }
+function offset(count: int): void { for (let i = 0; i < count - 1; i++) list[i + 1] = new P(i * 2, i); }
+function reads(count: int): void { for (let i = 0; i < count; i++) list[i] = new P(from[i] * 2, i); }
+function pairs(count: int): void { for (let i = 0; i < count; i++) { list[i] = new P(i * 3, i); other[i] = new P(i, i * 4); } }
+function leaves(count: int): void { for (let i = 0; i < count; i++) { if (i * i > 300) break; list[i] = new P(i * 6, i); } }
+for (let i = 0; i < 64; i++) { list.push(new P(0, 0)); other.push(new P(1, 1)); from.push(i * 11); }
+effect(64); show('effect');
+stepTwo(64); show('two');
+skips(64); show('skips');
+shrinks(64); show('shrinks');
+chooses(64); show('chooses');
+offset(64); show('offset');
+reads(64); show('reads');
+pairs(64); show('pairs');
+leaves(64); show('leaves');
+`, [
+		'tick 40', 'effect 7331296 4464640', 'two 12756576 4464640', 'skips 5464448 4464640',
+		'shrinks 196602 4464640', 'chooses 1975918 4464640', 'offset 10731505 4464640',
+		'reads 9524064 4464640', 'pairs 6980288 3490144', 'leaves 5542077 3490144',
+	], ir => assert.equal(runs(ir), 0));
+});
+
+test('a division in a grouped field traps at its own record', { timeout: 300000 }, async t => {
+	await compareTyped(t, `
+class P { x: int; y: int; constructor(x: int, y: int) { this.x = x; this.y = y; } }
+const list: P[] = [];
+function divide(count: int, by: int): void { for (let i = 0; i < count; i++) list[i] = new P(i, 100 / (by - i)); }
+for (let i = 0; i < 32; i++) list.push(new P(-1, -1));
+divide(32, 40);
+console.log(list[0].y, list[31].y);
+divide(32, 19);
+`, ['2 11'], ir => assert.equal(runs(ir), 0), 'primitive integer division by zero');
+});

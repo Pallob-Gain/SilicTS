@@ -1,7 +1,7 @@
 // SilicTS fixed AOT record initialization. Project license not selected.
 //! Bind the layout to the allocation site. The MCU reserves the object and
 //! charges its quota, but never walks the field descriptors to construct it.
-use super::{Analysis, Constant, Function, Kind, Operation, Program};
+use super::{arithmetic, Analysis, Constant, Function, Kind, Operation, Program};
 use crate::values::{reads, writes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -154,10 +154,23 @@ impl Constructors {
                     Some((marker, stores))
                 };
                 if let Some((marker, stores)) = build() {
-                    // Only elide the original direct literal load. A copied
-                    // marker can have a shared source, which must stay live.
-                    if private(base) && matches!(f.blocks[marker].operation, V { opcode: 0, .. }) {
-                        result.markers.insert(marker);
+                    // The inline construction never reads the marker. A copy
+                    // can have a shared source, which must stay live.
+                    if private(base) {
+                        match f.blocks[marker].operation {
+                            V { opcode: 0, .. } => { result.markers.insert(marker); }
+                            // The copy itself has no other reader. Its source
+                            // disappears too if only this copy reads it.
+                            V { opcode: 3, b: source, c: 0, .. } => {
+                                result.markers.insert(marker);
+                                if let Some(at) = last[source].filter(|&at| at >= start && private(source)
+                                    && matches!(f.blocks[at].operation, V { opcode: 0, .. }))
+                                {
+                                    result.markers.insert(at);
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                     if join.get(pc + 1) == Some(&false) && matches!(f.blocks.get(pc + 1).map(|b| b.operation),
                         Some(V { opcode: 82, c, .. }) if c == dst) {
@@ -267,7 +280,7 @@ impl Constructors {
         next: &str,
     ) -> bool {
         if self.markers.contains(&pc) {
-            // The load still occupies its source PC and instruction charge.
+            // The load or copy still occupies its PC and instruction charge.
             writeln!(out, "  br label %{next}").unwrap();
             return true;
         }
@@ -365,7 +378,7 @@ mod tests {
         let null = Value { opcode: 0, a: 2, b: 1, c: 0 };
         let unknown = Value { opcode: 3, a: 2, b: 1, c: 0 };
         let copy = Value { opcode: 3, a: 3, b: 2, c: 0 };
-        let native = |mut ops: Vec<Operation>| {
+        let emitted = |mut ops: Vec<Operation>| {
             ops.extend([
                 Value { opcode: 0, a: 4, b: 2, c: 0 },
                 Value { opcode: 72, a: 5, b: 3, c: (2 << 16) | 3 },
@@ -389,11 +402,19 @@ mod tests {
                 ],
                 functions: vec![function],
             };
-            let ir = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
-            ir.contains("call ptr @uvm_aot_alloc_scalar(")
+            crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap()
         };
+        let native = |ops| emitted(ops).contains("call ptr @uvm_aot_alloc_scalar(");
         assert!(native(vec![undefined, copy]));
         assert!(native(vec![undefined, copy, null])); // the copied value survives
+        // Nothing reads the marker. A shared source still needs its load.
+        let managed = |ops| {
+            let ir = emitted(ops);
+            (ir.contains("call i32 @uvm_aot_const(ptr %ctx, i32 2,"), ir.contains("call i32 @uvm_aot_move(ptr %ctx, i32 3,"))
+        };
+        assert_eq!(managed(vec![undefined, copy]), (false, false));
+        assert_eq!(managed(vec![undefined, copy, Value { opcode: 3, a: 1, b: 2, c: 0 }]), (true, false));
+        assert_eq!(managed(vec![undefined, copy, null]), (true, false));
         assert!(!native(vec![null, copy]));
         assert!(!native(vec![undefined, unknown, copy]));
         assert!(!native(vec![undefined, copy, Value { opcode: 3, a: 3, b: 1, c: 0 }]));

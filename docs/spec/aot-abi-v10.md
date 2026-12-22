@@ -117,14 +117,23 @@ identities with ordinary alias counts in eight occupied scalar slots.
 Generated code initializes the adjacent bodies before any call, trap,
 or observable boundary. The pointer expires after initialization.
 
-The compiler proves a single-entry, ascending signed 32-bit loop, a
-stable target and bound, and private constructor inputs that are literals
-or the index. It excludes catches, side effects, extra releases, and
-interior checks. At the first construction, R instructions remain in
-the iteration. For loop width W the last skipped poll would observe the
-current count plus R + 6W. The group may run only if that poll would
-also proceed without a checkpoint. The emitter charges 1 + 7W and
-resumes at the ordinary final increment. The runtime checks the stride,
+The compiler proves a single-entry, ascending signed 32-bit loop with a
+stable target and bound and a step of one. Everything else in the loop is
+native scalar work which cannot trap. It may compute any scalar field
+value, and it may carry a local from one record to the next. The group
+repeats this work for each record in its original order, so every local
+has its ordinary value afterwards. Calls, managed reads, checked division,
+checked conversions, inner branches, catches, extra releases and interior
+checks exclude the group. So does a local which a skipped operation would
+have written to the frame, unless the loop defines it again before the
+next effect. Managed literals and copies are not repeated, because each
+would assign the value that its register already holds.
+
+At the first construction, R instructions remain in the iteration. For
+loop width W the last skipped poll would observe the current count plus
+R + 6W. The group may run only if that poll would also proceed without a
+checkpoint, so W is at most 35. The emitter charges 1 + 7W and resumes at
+the ordinary final increment. The runtime checks the stride,
 quota, pressure, and each destination before the first replacement.
 A proven complete run can start the first page even if all eight
 destinations share one original identity. The runtime borrows every

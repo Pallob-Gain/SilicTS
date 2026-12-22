@@ -4240,7 +4240,7 @@ pub(super) fn emit(
         refs::Staged::default()
     };
     staged.entry(out);
-    constructors.plan_runs(program, function, analysis, &sites, &staged);
+    constructors.plan_runs(program, function, analysis, &sites, dirty_at, &arithmetic);
     // Bound expansion across repeated call sites as well as per projection.
     let mut alias_budget = 256;
     let needs_depth = function.blocks.iter().enumerate().any(|(pc, block)| {
@@ -4952,7 +4952,7 @@ pub(super) fn emit(
                     writeln!(out, "  br label %{next}").unwrap();
                     continue;
                 }
-                if matches!(opcode, 0 | 72) && constructors.emit(out, pc, a, b, &next) {
+                if matches!(opcode, 0 | 3 | 72) && constructors.emit(out, pc, a, b, &next) {
                     continue;
                 }
                 if let Some((index, source)) = constructors.indexed_store(pc) {
