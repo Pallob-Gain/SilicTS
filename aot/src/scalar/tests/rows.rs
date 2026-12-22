@@ -79,6 +79,36 @@ fn an_early_exit_ends_the_loan_before_ordinary_code_continues() {
 }
 
 #[test]
+fn a_consumed_step_value_can_give_its_slot_to_the_next_one() {
+    // The register allocator joins the tested flag with the raw value.
+    let shared = |raw: usize, flag: usize| {
+        let mut p = walk();
+        let f = &mut p.functions[0];
+        f.verified_tags[5] = None;
+        f.blocks[6].operation = op(55, flag, 215, CURSOR);
+        f.blocks[7].operation = Operation::Branch { register: flag, when_false: 9 };
+        f.blocks[9].operation = op(55, raw, 217, CURSOR);
+        f.blocks[11].operation = op(70, 8, raw, 11);
+        p
+    };
+    let ir = emit(&shared(5, 5));
+    // One scratch slot less, and the ordinary step still fuses.
+    assert!(ir.contains(&format!("@uvm_aot_table_rows(ptr %ctx, i32 {}, i64 {}, ", 1 << 16 | 0x166, 0x04_05_03_03u64)), "{ir}");
+    let call = format!("@uvm_aot_cursor_row(ptr %ctx, i32 {}, i64 {}, ", 3 << 16 | 4 << 9 | 0x166, 0x04_05_08_07u64);
+    assert_eq!(ir.matches(&call).count(), 1, "{ir}");
+    // A key that is still wanted when the flag or the value replaces it.
+    for (raw, flag) in [(6, 4), (4, 5), (4, 4)] { assert!(!lends(&shared(raw, flag)), "{raw} {flag}"); }
+    // The same slots without that key. Its lane stays open.
+    for (raw, flag, scratch) in [(6, 4, 0x06_04_03_03u64), (4, 5, 0x04_05_03_03), (4, 4, 0x04_03_02)] {
+        let mut p = shared(raw, flag);
+        p.functions[0].blocks[10].operation = op(70, 7, raw, 11);
+        for pc in [11, 12] { p.functions[0].blocks[pc].operation = i32_op(1, 9, 9, 7); }
+        let ir = emit(&p);
+        assert!(ir.contains(&format!("@uvm_aot_table_rows(ptr %ctx, i32 {}, i64 {scratch}, ", 1 << 16 | 0x160)), "{raw} {flag}\n{ir}");
+    }
+}
+
+#[test]
 fn every_unproven_step_or_use_keeps_the_iterator() {
     type Edit = fn(&mut Function);
     let edits: [(&str, Edit); 12] = [
@@ -105,8 +135,11 @@ fn every_unproven_step_or_use_keeps_the_iterator() {
         // Some of these bodies have no scalar analysis at all.
         let proven = Analysis::with_kernels(&p, f, &[]).is_some_and(|analysis| {
             let sites = vec![None; analysis.groups.len()];
-            assert!(plan(f, &analysis, &sites, false).is_empty());
-            plan(f, &analysis, &sites, true).len() == 1
+            assert!(plan(f, &analysis, &sites, false).iter().all(BTreeMap::is_empty));
+            let [lent, steps] = plan(f, &analysis, &sites, true);
+            // The body checks a text key itself, from the raw projection.
+            assert_eq!(steps.len(), usize::from(name == "text key"), "{name}");
+            lent.len() == 1
         });
         // The body itself is the strip planner's proof.
         assert_eq!(proven, matches!(name, "control" | "write to the table"), "{name}");
@@ -135,6 +168,34 @@ fn an_ordinary_iterator_advances_once_per_row_whatever_the_body_does() {
     // A raw projection that the body reads needs the ordinary writes.
     p.functions[0].blocks[12].operation = op(3, 6, 4, 0);
     assert!(!emit(&p).contains("call i32 @uvm_aot_cursor_row("));
+}
+
+#[test]
+fn a_step_writes_a_value_that_the_body_reads_to_its_raw_slot() {
+    // for (const [text, v] of map) { text; total += v }
+    let mut p = walk();
+    let f = &mut p.functions[0];
+    f.blocks[10].operation = op(70, 8, 6, 11);
+    f.blocks[11].operation = op(3, 5, 4, 0);
+    let ir = emit(&p);
+    assert!(!ir.contains("call ptr @uvm_aot_table_rows("));
+    // The key keeps slot 4. The value is checked, and its raw slot 6 and the
+    // flag stay plain.
+    let call = format!("@uvm_aot_cursor_row(ptr %ctx, i32 {}, i64 {}, ", 3 << 16 | 4 << 9 | 0x16f, 0x06_05_08_04u64);
+    assert_eq!(ir.matches(&call).count(), 1, "{ir}");
+    let step = part(&ir, "row_step_5", "ordinary_row_5");
+    assert!(step.contains(", 5\n") && step.contains("br label %pc_11") && !step.contains("call "), "{step}");
+    // Only the word of the checked column has a local.
+    assert_eq!(step.matches("%row_raw_").count(), 2, "{step}");
+    // The value takes the slot of the flag, which then can hold an owner.
+    let f = &mut p.functions[0];
+    f.verified_tags[5] = None;
+    f.blocks[9].operation = op(55, 5, 217, CURSOR);
+    f.blocks[10].operation = op(3, 6, 5, 0);
+    f.blocks[11].operation = op(3, 6, 4, 0);
+    f.blocks[12].operation = i32_op(1, 9, 9, 9);
+    let call = format!("@uvm_aot_cursor_row(ptr %ctx, i32 {}, i64 {}, ", 3 << 16 | 2 << 9 | 0x1ff, 0x05_04u64);
+    assert!(emit(&p).contains(&call), "{}", emit(&p));
 }
 
 #[test]

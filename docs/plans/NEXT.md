@@ -14,7 +14,8 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 local and unpushed. It completes the remaining NG and N1 work.
 [changes.md](changes.md#completion-of-the-ng-stages-on-dev_claude-from-2026-12-22-utc)
 records what landed. `node tools/board-kit.mjs analyze` prints all 60 cycle limits
-for a sealed session. The baseline meets 32 of them.
+for a sealed session. The baseline meets 32 of them, the merged tree 39
+([first session](changes.md#first-es3c28p-session-of-the-merged-tree-2026-12-22)).
 
 Work runs in one branch per topic. Each gets an independent adversarial review and
 a fix pass before it merges into `dev_claude`.
@@ -22,13 +23,14 @@ a fix pass before it merges into `dev_claude`.
 | Branch | Stages | State |
 |---|---|---|
 | `claude/ng-loops`, `ng-json`, `ng-async`, `ng-props`, `ng-records` | NG1, NG4 to NG9, N1 | Merged |
-| `claude/ng-collections` | NG7, NG2 | Merged up to its register limit fix; the review fixes may add commits |
+| `claude/ng-collections` | NG7, NG2 | Merged |
 | `claude/json-reference` | NG10 | Merged: C and C++ ports, extra controls |
-| `claude/optional-chain` | N1 | Wrong number types of built-in reads inside `?.`; in review |
-| `claude/ng-oldrt` | clean-up | Old formats out of the runtime reader and verifier; in its fix pass |
+| `claude/optional-chain` | N1 | Wrong number types of built-in reads inside `?.`; in its fix pass |
+| `claude/ng-oldrt`, `claude/cleanup` | clean-up | Merged: old formats out of the runtime, tools and compiler |
 | `claude/ng-state` | NG10 | Read state slots inline |
 | `claude/ng-collector` | NG10 | One reachability proof instead of the whole-program collector proofs |
 | `claude/ng-leftovers` | NG10 | Audit reasons, key sort, SoftAP, constant tables, hardware loops |
+| `claude/ng-language` | N1 | Starts after optional-chain: numbers in JavaScript modules, destructured Map entries, numeric SSR children |
 
 The old-format inventory is the local file `out/claude/analysis/old-formats.json`. Board
 policy versions 1 to 3, JSON schema versions, native binding versions and the external
@@ -36,14 +38,13 @@ C-library ABIs stay, because current builds use them.
 
 After those merge:
 
-1. Remove what the branches could not touch: the constant manifest field
-   `legacyLowering` and the ABI v8 checks beside it, the `minimumVersion` bookkeeping
-   in the compiler, the unused base `Compiler.compile()`, and the runtime switches
-   `machine_numbers`, `modern_values` and typed identity that are always on.
+1. Nothing is left of the old package formats except `machine_numbers`. Release code
+   treats it as always true. The untyped mode serves only unit tests and the raw IR API.
 2. Recompute the pinned instruction counts in `tools/board-kit-counts.mjs`.
-3. Run a paired ES3C28P session against `a4177d444` with the C references. Compare the
-   default and the speed JSON profile with two link orders, and `--async-hot-path flash`
-   with `iram`. Read the strings and vary suites first, because their images grew.
+3. Run the final paired ES3C28P session against `a4177d444` with the C references.
+   Compare the default and the speed JSON profile with two link orders, and
+   `--async-hot-path flash` with `iram`. Before it, compare the generated code of every
+   merged branch with the merged tree. A lost native path fails no test.
 4. Evaluate D7 with its receipt. It stays off if the gate fails.
 5. Run the full NG10 matrix, the linked audit, then `npm test` and
    `cargo test --workspace` once on the final revision.

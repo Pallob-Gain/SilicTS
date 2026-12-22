@@ -110,12 +110,48 @@ the host. Keep the host responsive while a session runs.
   driver identities of ILI9341, FT6336G and CST816S changed, so packages
   must be rebuilt. The manifest field `legacyLowering` was always false
   and is removed with the checks that depended on it.
+- Old formats in the compiler and SDK. The compiler no longer records the
+  oldest package version that could carry a feature, and the SDK bindings
+  no longer state one. The unused entry form with an exported `App`
+  function is gone. The runtime lost a per-function flag that every
+  current package set. All 63 example programs give the same packages as
+  before, except the thread example (next entry).
+- N1. A literal behind `as const`, `as T` or `satisfies` keeps its number
+  type. Before, `0 as const` became a 64-bit value, so
+  `Thread.Priority.low` failed a runtime check and the thread example
+  stopped with a panic.
 - Repairs after these merges. Three proofs no longer recognized code that
   another branch had changed: a balanced push and pop, native list loops
   with checked element reads, and combined checks at a function entry.
-  A comparison of the generated code before and after the merges now
-  shows no lost native path in the pinned suites and the examples.
-- None of the seven entries above has a board result yet.
+  The first comparison of the generated code before and after the merges
+  missed a fourth loss, which the board then showed (next section).
+
+### First ES3C28P session of the merged tree (2026-12-22)
+
+The control is `a4177d444`, the candidate `bb2673c20`. All images ran on
+COM46 in control/candidate/candidate/control order and passed their value
+checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
+
+| Suite | Candidate/control | Examples (us) |
+|---|---:|---|
+| main | 0.361 | byte scan 0.368 to 0.107, method call 0.049 to 0.008 |
+| extended | 0.801 | set-for-of-8 2.32 to 0.47, typed JSON 128 bytes 15.6 to 12.9 |
+| async | 0.625 | steady await 1.63 to 0.66, first await 70 to 58 |
+
+- Image size changes by -2,448 bytes (main) and +96 bytes (extended).
+- One regression: `for (const [key, value] of map)` rose from 0.46 to 7.5
+  us per row. The register allocator had begun to put the exhausted flag
+  and the entry's value in one slot. The proof of native rows required two
+  slots, so the loop fell back to about seven runtime calls per row. The
+  proof now accepts a consumed value whose slot is reused. A test compiles
+  the board benchmark itself and requires both native loops. A comparison
+  of every merged branch with the merged tree shows no other lost path.
+- A Map with text keys or object values still takes that slow path, before
+  and after this work.
+- Limits still missed: the first and the short async wait, `for await`,
+  small JSON texts, eight-entry Map and Set inserts, `Array.map`, and an
+  object that escapes its function. Indexed reads and writes miss by one
+  and two cycles, a local field read by three.
 
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 

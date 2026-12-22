@@ -1255,44 +1255,40 @@ pub(super) fn cursor_numbers(source: &Value, pair: bool) -> Option<(f64, f64)> {
 /// Read the live row of a for-of step and advance the cursor. The low byte
 /// of `flags` holds the lanes of the projected columns and bit 8 selects key
 /// and value pairs, as for `table_rows`. Every refusal precedes the advance:
-/// another lane, an unread column that owns text, and exhaustion.
-pub(super) fn cursor_row(source: &Value, flags: u16) -> Option<[u64; 2]> {
-    let Value::Iterator(cursor) = source else { return None };
+/// another lane, exhaustion, or an unread column with an owner. Only for the
+/// last one the error is true and `cursor_entry` can still serve the row.
+pub(super) fn cursor_row(source: &Value, flags: u16) -> std::result::Result<[u64; 2], bool> {
+    let Value::Iterator(cursor) = source else { return Err(false) };
     let mut state = cursor.borrow_mut();
-    let (table, values_only) = match (&state.source, state.mode, flags & 0x100 != 0) {
-        (Some(Value::Map(t)), 0 | 3, true) | (Some(Value::Map(t)), 1, false)
-        | (Some(Value::Set(t)), 0..=2, false) => (t, false),
-        (Some(Value::Map(t)), 2, false) => (t, true),
-        _ => return None,
-    };
+    let (table, values_only) = row_source(&state, flags).ok_or(false)?;
     let (first, second) = (flags as u8 & 15, flags as u8 >> 4);
     let fits = |lane: u8, column: u8| lane == 0 || lane == column;
     let table = table.borrow();
     let i = table.position(&state);
     let (row, sequence) = match &table.entries {
         Entries::Compact { rows, keys, values } => {
-            let row = rows.get(i)?;
-            if !fits(first, if values_only { *values } else { *keys }) || !fits(second, *values) { return None; }
+            let row = rows.get(i).ok_or(false)?;
+            if !fits(first, if values_only { *values } else { *keys }) || !fits(second, *values) { return Err(false); }
             ([u64::from(if values_only { row.value } else { row.key }), u64::from(row.value)], row.sequence)
         }
         Entries::Wide { rows, keys, values } => {
-            let row = rows.get(i)?;
-            if !fits(first, if values_only { *values } else { *keys }) || !fits(second, *values) { return None; }
+            let row = rows.get(i).ok_or(false)?;
+            if !fits(first, if values_only { *values } else { *keys }) || !fits(second, *values) { return Err(false); }
             ([if values_only { row.value } else { row.key }, row.value], row.sequence)
         }
         Entries::SmallSet(set) => {
-            if i >= usize::from(set.len) || !fits(first, set.keys) || second != 0 { return None; }
+            if i >= usize::from(set.len) || !fits(first, set.keys) || second != 0 { return Err(false); }
             let word = u64::from(set.key(i));
             ([word, 0], word)
         }
         Entries::General(rows) => {
             let read = |lane: u8, value: &Value| match value {
-                Value::Number(n) if lane == 10 => Some(n.to_bits()),
-                Value::Primitive(kind, bits) if lane == *kind => Some(bits.0),
-                Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_) | Value::Primitive(..) if lane == 0 => Some(0),
-                _ => None,
+                Value::Number(n) if lane == 10 => Ok(n.to_bits()),
+                Value::Primitive(kind, bits) if lane == *kind => Ok(bits.0),
+                Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_) | Value::Primitive(..) if lane == 0 => Ok(0),
+                _ => Err(lane == 0),
             };
-            let row = rows.get(i)?;
+            let row = rows.get(i).ok_or(false)?;
             let value = if flags & 0x100 != 0 { read(second, &row.value)? } else { 0 };
             ([read(first, if values_only { &row.value } else { &row.key })?, value], row.sequence)
         }
@@ -1300,6 +1296,52 @@ pub(super) fn cursor_row(source: &Value, flags: u16) -> Option<[u64; 2]> {
     drop(table);
     state.index = i + 1;
     state.next_sequence = sequence + 1;
+    Ok(row)
+}
+
+/// The table of a for-of iterator and whether it projects only values.
+#[inline]
+fn row_source(state: &Iterator, flags: u16) -> Option<(&Rc<RefCell<Table>>, bool)> {
+    match (&state.source, state.mode, flags & 0x100 != 0) {
+        (Some(Value::Map(t)), 0 | 3, true) | (Some(Value::Map(t)), 1, false)
+        | (Some(Value::Set(t)), 0..=2, false) => Some((t, false)),
+        (Some(Value::Map(t)), 2, false) => Some((t, true)),
+        _ => None,
+    }
+}
+
+/// Lane of a column that the loop reads as an ordinary value.
+pub(super) const ANY_LANE: u8 = 15;
+
+/// As `cursor_row`, for a row with a column that is not a machine number. An
+/// unread column is not copied. The text of the row must fit into `room`.
+pub(super) fn cursor_entry(source: &Value, flags: u16, room: usize) -> Option<[Option<Value>; 2]> {
+    let Value::Iterator(cursor) = source else { return None };
+    let mut state = cursor.borrow_mut();
+    let (table, values_only) = row_source(&state, flags)?;
+    let table = table.borrow();
+    let i = table.position(&state);
+    if i >= table.entries.len() { return None; }
+    let pair = flags & 0x100 != 0;
+    let mut text = table.entries.payload(i, !values_only);
+    if pair { text += table.entries.payload(i, false); }
+    if text > room { return None; }
+    let column = |lane: u8, key: bool| {
+        if lane == 0 { return Some(None); }
+        let value = table.entries.read(i, key);
+        let fits = match &value {
+            _ if lane == ANY_LANE => true,
+            Value::Number(_) => lane == 10,
+            Value::Primitive(kind, _) => lane == *kind,
+            _ => false,
+        };
+        fits.then_some(Some(value))
+    };
+    let row = [column(flags as u8 & 15, !values_only)?, if pair { column(flags as u8 >> 4, false)? } else { None }];
+    let sequence = table.entries.sequence(i) + 1;
+    drop(table);
+    state.index = i + 1;
+    state.next_sequence = sequence;
     Some(row)
 }
 
