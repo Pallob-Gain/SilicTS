@@ -220,3 +220,39 @@ fn a_literal_write_of_its_own_kind_stores_through_a_window() {
     assert!(windows(&changed(writer(), 9, op(3, 11, 2, 0))).is_empty(), "unknown kind");
     assert!(windows(&changed(writer(), 17, Operation::Return { register: 15 })).is_empty(), "used result");
 }
+
+/// return i32(u8(n)), or another source and mode.
+fn conversion(tag: u8, mode: usize) -> Program {
+    let mut p = typed(vec![
+        op(60, 5, 2, 1 | mode << 8), op(60, 6, 5, 6), Operation::Return { register: 6 },
+    ], 10, &[0, 1]);
+    p.functions[0].verified_tags[2] = Some(tag);
+    p.functions[0].verified_tags[5] = Some(6);
+    p
+}
+
+#[test]
+fn a_checked_conversion_converts_in_range_values_in_place() {
+    let text = body(&conversion(11, 0));
+    assert!(text.contains("icmp sge i32 %left_0, 0"), "{text}");
+    assert!(text.contains("icmp sle i32 %left_0, 255"));
+    assert!(text.contains("= trunc i32 %left_0 to i8"));
+    let (hit, checked) = text.split_once("byte_checked_0:").unwrap();
+    assert!(!hit.contains("store i32 0, ptr %position_pc"));
+    assert!(checked.contains("store i32 0, ptr %position_pc"));
+    assert!(checked.contains("@uvm_aot_primitive"));
+
+    // An exact conversion declines fractions, a truncating one does not.
+    let exact = body(&conversion(14, 0));
+    assert!(exact.contains("fcmp oge float %left_0, 0x0000000000000000"), "{exact}");
+    assert!(exact.contains("fcmp olt float %left_0, 0x4070000000000000"));
+    assert!(exact.contains("call float @llvm.trunc.f32(float %left_0)"));
+    assert!(exact.contains("= fptoui float %left_0 to i8"));
+    let truncating = body(&conversion(14, 17));
+    assert!(truncating.contains("= fptoui float %left_0 to i8"));
+    assert!(!truncating.contains("@llvm.trunc.f32"));
+
+    // Another checked operation needs the frame copy of the result.
+    let returned = changed(conversion(11, 0), 2, Operation::Return { register: 5 });
+    assert!(!body(&returned).contains("byte_checked_0:"));
+}

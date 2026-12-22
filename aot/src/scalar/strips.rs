@@ -502,7 +502,7 @@ impl Strip {
                 seq::Bound::Index { slot, .. } => {
                     self.nonzero.insert(slot);
                 }
-                seq::Bound::Paired(_) => {}
+                seq::Bound::Paired(_) | seq::Bound::Value => {}
             }
             return Some(Work::Window);
         }

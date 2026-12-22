@@ -4128,6 +4128,15 @@ pub(super) fn emit(
         (analysis.property_reads[pc] || analysis.buffer_reads[pc])
             && !analysis.read_checks.contains_key(&(pc + 1)) && !analysis.optional_reads.contains_key(&pc)
     });
+    let byte_loops = if single && !mixed_reads && function.blocks.iter().any(|b|
+        matches!(b.operation, Operation::Value { opcode: 54, b: 26 | 27 | 36..=55 | 57..=77, .. }
+            | Operation::Value { opcode: 81 | 82, .. })
+            || !analysis.pure[b.pc] && matches!(b.operation, Operation::Value { opcode: 60, .. }))
+    {
+        seq::Loops::analyze(program, function, analysis)
+    } else {
+        seq::Loops::default()
+    };
     let ids = (single && !mixed_reads && !function.is_generator && !analysis.suspends
         && !function.is_async && analysis.optional_reads.is_empty())
         .then(|| comparison_ids(function, analysis));
@@ -4144,7 +4153,10 @@ pub(super) fn emit(
     let native_uses = (mixed_reads || reloads || (verified_fixed && analysis.suspends))
         .then(|| {
             if !analysis.suspends {
-                return NativeUses::new(function, &analysis.pure);
+                // An inline range test reads the local as well.
+                let mut consumers = analysis.pure.clone();
+                for pc in byte_loops.casts() { consumers[pc] = true; }
+                return NativeUses::new(function, &consumers);
             }
             let mut consumers = analysis.pure.clone();
             for block in &function.blocks {
@@ -4225,14 +4237,6 @@ pub(super) fn emit(
     if verified_fixed {
         constructors.plan_emplacement(function, analysis, &sites, dirty_at);
     }
-    let byte_loops = if single && !mixed_reads && function.blocks.iter().any(|b|
-        matches!(b.operation, Operation::Value { opcode: 54, b: 26 | 27 | 36..=55 | 57..=77, .. }
-            | Operation::Value { opcode: 81 | 82, .. }))
-    {
-        seq::Loops::analyze(program, function, analysis)
-    } else {
-        seq::Loops::default()
-    };
     byte_loops.entry(out);
     let mut spilled;
     let dirty_at = if byte_loops.spills().next().is_some() {

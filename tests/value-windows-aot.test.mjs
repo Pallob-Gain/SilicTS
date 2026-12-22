@@ -170,7 +170,7 @@ test('loops over several buffers and lists keep one window per value', { timeout
 	}
 `, ir => {
 	// Each function resolves a value once, whichever access comes first.
-	assert.equal(count(ir, /^strip_start_\d+:/gm), 12);
+	assert.equal(count(ir, /^strip_start_\d+:/gm), 13);
 	assert.equal(count(ir, /^byte_resolve_\d+:/gm), 41);
 	assert.equal(count(ir, /call ptr @uvm_aot_byte_store_window\(/g), 7);
 }));
@@ -296,6 +296,64 @@ test('byte offset writes share a window only for values of the stored kind', { t
 	assert.equal(count(ir, /call ptr @uvm_aot_byte_store_window\(/g), 6);
 	assert.match(ir, /fcmp ord float %write_in_\d+, 0\.0/);
 }));
+
+// In range, so Node's wrapping model converts to the same values.
+test('checked conversions in range stay native and any other value traps in place', { timeout: 600000 }, async t => {
+	const source = last => `
+		function narrow(input: Int32Array, out: Uint8Array): i32 {
+			let sum: i32 = 0;
+			for (let i = 0; i < input.length; i++) {
+				const v = u8(input[i]);
+				out[i] = v;
+				sum += v;
+			}
+			return sum;
+		}
+		function whole(input: Float32Array, out: Int16Array): i32 {
+			let sum: i32 = 0;
+			for (let i = 0; i < input.length; i++) out[i] = i16(input[i]);
+			for (let i = 0; i < out.length; i++) sum += out[i];
+			return sum;
+		}
+		function cut(input: Float64Array): i32 {
+			let sum: i32 = 0;
+			for (let i = 0; i < input.length; i++) sum += i32.trunc(input[i]);
+			return sum;
+		}
+		function signs(n: i32): u32 {
+			let sum: u32 = 0;
+			for (let i = 0; i < n; i++) sum = (sum + u32(i) * 65537) >>> 0;
+			return sum;
+		}
+		const n = 90, words = new Int32Array(n), singles = new Float32Array(n), doubles = new Float64Array(n);
+		for (let i = 0; i < n; i++) {
+			words[i] = i * 2 + 77;
+			singles[i] = f32(i * 731 - 32768);
+			doubles[i] = f64(i * 7 - 300) / 4;
+		}
+		words[3] = 0; words[4] = 255;
+		singles[5] = -0.0; singles[6] = 32767; singles[7] = -32768;
+		const bytes = new Uint8Array(n), halves = new Int16Array(n);
+		console.log(narrow(words, bytes), whole(singles, halves), cut(doubles), signs(n));
+		console.log(bytes.join('/'), halves.join('/'));
+		// The range test declines the first value, which still converts.
+		console.log(cut(new Float64Array([-2147483648.5])), cut(new Float64Array([2147483647.75])));
+		${last}`;
+	const expected = [String([...Array(90)].reduce((sum, _, i) => sum + (i === 3 ? 0 : i === 4 ? 255 : i * 2 + 77), 0))];
+	const logs = model(source('').replaceAll('i32.trunc', 'Math.trunc'));
+	assert.ok(logs[0].startsWith(expected[0] + ' '));
+	const inspect = ir => {
+		assert.equal(count(ir, /^strip_start_\d+:/gm), 5);
+		assert.match(ir, /icmp sle i32 %left_\d+, 255/);
+	};
+	await run(t, source(''), inspect, undefined, logs);
+	for (const [change, trap] of [
+		['words[61] = 256; narrow(words, bytes);', 'primitive integer conversion is out of range'],
+		['singles[63] = 32768; whole(singles, halves);', 'primitive integer conversion is out of range'],
+		['singles[64] = 0.5; whole(singles, halves);', 'primitive integer conversion requires a finite integral value'],
+		['doubles[65] = NaN; cut(doubles);', 'cannot truncate a non-finite value'],
+	]) await run(t, source(change), inspect, trap, logs);
+});
 
 test('the last offset, its successor and negative indices reach the checked operation', { timeout: 600000 }, async t => {
 	const source = last => `

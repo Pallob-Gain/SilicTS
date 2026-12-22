@@ -13,9 +13,12 @@
 //! miss takes the unchanged checked operation. That operation opens the
 //! window again once after each closing. The length of a value is kept in the
 //! same way, from the first checked read of it.
+//!
+//! A checked integer conversion has no window, but the same form: one range
+//! test, a native result, and the unchanged operation for any other value.
 use super::{eligible, target, Mode, Read, Transform};
 use crate::ir::{Function, Operation, Program};
-use crate::scalar::{machine_read_kind, rep_kind, Analysis, Kind};
+use crate::scalar::{machine, machine_read_kind, rep_kind, Analysis, Kind};
 use crate::values::{reads, writes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -115,6 +118,30 @@ write_{pc}:", super::LIKELY).unwrap();
     }
 }
 
+/// PRIMITIVE_OP 0 or 17 to an integer type that does not hold every input.
+#[derive(Clone, Copy)]
+struct Cast {
+    from: usize,
+    to: usize,
+    kinds: (u8, u8),
+    truncates: bool,
+}
+
+impl Cast {
+    /// Leaves for `byte_checked_{pc}` unless the value fits.
+    fn hit(self, out: &mut String, pc: usize) {
+        let Self { from, to, kinds: (source, result), truncates } = self;
+        let ty = if source == 0 { Kind::Number } else { Kind::Primitive(source) }.llvm();
+        writeln!(out, "  %left_{pc} = load {ty}, ptr %r{from}").unwrap();
+        let fits = machine::checked_fits(out, source, result, truncates, pc);
+        writeln!(out, "  br i1 {fits}, label %byte_load_{pc}, label %byte_checked_{pc}{}
+byte_load_{pc}:", super::LIKELY).unwrap();
+        let value = machine::checked_value(out, source, result, pc);
+        writeln!(out, "  store {} {value}, ptr %r{to}\n  store i1 false, ptr %dirty_{to}",
+            Kind::Primitive(result).llvm()).unwrap();
+    }
+}
+
 impl Access {
     fn list_store(&self) -> bool {
         matches!(self, Self::Element(Read { mode: Mode::ListStore(..), .. }))
@@ -125,6 +152,7 @@ impl Access {
 pub(super) struct Windows {
     windows: Vec<Window>,
     sites: BTreeMap<usize, Site>,
+    casts: BTreeMap<usize, Cast>,
     /// Registers that a checked operation must also write back, because the
     /// hit of an earlier access no longer does.
     spills: BTreeSet<(usize, usize)>,
@@ -151,6 +179,9 @@ struct Plan<'a> {
     managed: Vec<Vec<usize>>,
     /// Every definition of the register is a native operation.
     native: Vec<bool>,
+    /// The same, or a checked element read. Both leave the value in the local
+    /// if a native operation consumes it.
+    loaded: Vec<bool>,
     taken: Vec<bool>,
 }
 
@@ -160,6 +191,7 @@ impl<'a> Plan<'a> {
         let mut managed = vec![Vec::new(); function.registers];
         let mut native: Vec<_> = analysis.kinds.iter().map(|kind| kind.native()).collect();
         for default in &analysis.defaults { native[default.register] = false; }
+        let mut loaded = native.clone();
         for block in &function.blocks {
             let pc = block.pc;
             if let Some(to) = target(block.operation) { joins[to] = true; }
@@ -167,11 +199,15 @@ impl<'a> Plan<'a> {
                 reads(block.operation, |r| managed[r].push(pc));
             }
             for r in writes(block.operation).into_iter().flatten() {
-                native[r] &= analysis.pure[pc] && analysis.omitted[pc].is_none();
+                let pure = analysis.pure[pc] && analysis.omitted[pc].is_none();
+                native[r] &= pure;
+                loaded[r] &= pure || !taken[pc] && (analysis.buffer_reads[pc]
+                    || matches!(block.operation, Operation::Value { opcode, b, c, .. }
+                        if machine_read_kind(opcode, b, c) == Some(analysis.kinds[r])));
             }
         }
         for &pc in &analysis.resumes { joins[pc] = true; }
-        Self { program, function, analysis, joins, managed, native, taken }
+        Self { program, function, analysis, joins, managed, native, loaded, taken }
     }
 
     fn operation(&self, pc: usize) -> Operation {
@@ -214,16 +250,22 @@ impl<'a> Plan<'a> {
     /// leaves the frame alone. Any other checked reader must write the local
     /// back itself. The ordinary plan may expect that of this access instead.
     fn operand(&self, pc: usize, register: usize, site: &mut Candidate) -> bool {
-        if !self.native[register] { return false; }
-        for &at in self.managed[register].iter().filter(|&&at| at != pc) {
+        self.native[register] && self.written_back(pc, register, &mut site.keep, &mut site.spills)
+    }
+
+    /// Let every other checked reader of the register write it back itself.
+    fn written_back(
+        &self, pc: usize, register: usize, keep: &mut Vec<usize>, spills: &mut Vec<(usize, usize)>,
+    ) -> bool {
+        self.managed[register].iter().filter(|&&at| at != pc).all(|&at| {
             if self.taken[at] { return false; }
             if !self.analysis.dirty_at[at].contains(&register) {
                 if !self.element(at) { return false; }
-                site.spills.push((at, register));
+                spills.push((at, register));
             }
-            if !site.keep.contains(&register) { site.keep.push(register); }
-        }
-        true
+            if !keep.contains(&register) { keep.push(register); }
+            true
+        })
     }
 
     /// Scalar accesses that write back exactly the operands in their list
@@ -235,6 +277,7 @@ impl<'a> Plan<'a> {
             V { opcode: 82, c, .. } => self.analysis.kinds[c].native(),
             V { opcode: 54, b: 37 | 47..=55 | 57, c, .. } => self.analysis.kinds[(c & 0xffff) + 2].native(),
             V { opcode: 54, b: 27, .. } => true,
+            V { opcode: 60, .. } => self.conversion(pc).is_some(),
             V { opcode: 54, a, b, c } => (58..=77).contains(&b)
                 && machine_read_kind(54, b, c) == Some(self.analysis.kinds[a]),
             _ => false,
@@ -305,6 +348,34 @@ impl<'a> Plan<'a> {
             && self.analysis.kinds[register].native()
     }
 
+    /// The same for an element, which a checked conversion may also read.
+    fn converted(&self, pc: usize, register: usize, site: &mut Candidate) -> bool {
+        register >= self.function.arity && self.analysis.kinds[register].native()
+            && self.managed[register].iter().all(|&at| self.conversion(at).is_some())
+            && self.written_back(pc, register, &mut site.keep, &mut site.spills)
+    }
+
+    fn conversion(&self, pc: usize) -> Option<Cast> {
+        let Operation::Value { opcode: 60, a: to, b: from, c } = self.operation(pc) else { return None };
+        let (result @ 1..=8, mode @ (0 | 17), 0) = crate::primitive::decode(c) else { return None };
+        let source = match self.analysis.kinds[from] {
+            Kind::Number => 0,
+            Kind::Primitive(kind @ 1..=9) => kind,
+            _ => return None,
+        };
+        (!self.analysis.pure[pc] && self.analysis.kinds[to] == Kind::Primitive(result) && self.result(to)
+            && self.analysis.dirty_at[pc].iter().all(|&r| r == from))
+            .then_some(Cast { from, to, kinds: (source, result), truncates: mode == 17 })
+    }
+
+    /// A conversion whose operand is always in its local. It leaves the
+    /// operand's own state alone, so only the omitted write-back matters.
+    fn cast(&self, pc: usize) -> Option<(Cast, Vec<(usize, usize)>)> {
+        let cast = self.conversion(pc)?;
+        let (mut keep, mut spills) = (Vec::new(), Vec::new());
+        (self.loaded[cast.from] && self.written_back(pc, cast.from, &mut keep, &mut spills)).then_some((cast, spills))
+    }
+
     fn word(&self, register: usize) -> bool {
         matches!(self.analysis.kinds[register], Kind::Primitive(5 | 6))
     }
@@ -320,7 +391,7 @@ impl<'a> Plan<'a> {
         };
         let (receiver, index, destination, mode, class, tail, operands) = match self.operation(pc) {
             V { opcode: 54, a: dst, b: code @ 58..=77, c }
-                if machine_read_kind(54, code, c) == Some(a.kinds[dst]) && self.result(dst) =>
+                if machine_read_kind(54, code, c) == Some(a.kinds[dst]) =>
             {
                 let base = c & 0xffff;
                 if code < 68 {
@@ -341,7 +412,7 @@ impl<'a> Plan<'a> {
             }
             V { opcode: 81, a: dst, b: receiver, c: index } => {
                 let &(checked, rep) = a.read_checks.get(&(pc + 1))?;
-                if checked != dst || rep_kind(rep) != a.kinds[dst] || !a.buffer_reads[pc] || !self.result(dst)
+                if checked != dst || rep_kind(rep) != a.kinds[dst] || !a.buffer_reads[pc]
                     || self.operation(pc + 1) != Operation::ProvenUnwrap
                 { return None; }
                 let tag = lane(a.kinds[dst])?;
@@ -369,7 +440,8 @@ impl<'a> Plan<'a> {
             access: Access::Element(read), owner: self.owner(pc, receiver), class, tail,
             keep: Vec::new(), spills: Vec::new(),
         };
-        natives.iter().all(|&r| self.operand(pc, r, &mut site)).then_some(site)
+        ((store || self.converted(pc, destination, &mut site))
+            && natives.iter().all(|&r| self.operand(pc, r, &mut site))).then_some(site)
     }
 
     fn length(&self, pc: usize) -> Option<Candidate> {
@@ -428,6 +500,13 @@ impl Windows {
         let mut found: BTreeMap<usize, Candidate> = (0..function.blocks.len())
             .filter(|&pc| !analysis.pure[pc] && !plan.taken[pc])
             .filter_map(|pc| Some((pc, plan.access(pc)?))).collect();
+        for pc in (0..function.blocks.len()).filter(|&pc| !analysis.pure[pc] && !plan.taken[pc]) {
+            if result.casts.len() == MAX_SITES { break; }
+            if let Some((cast, spills)) = plan.cast(pc) {
+                result.casts.insert(pc, cast);
+                result.spills.extend(spills);
+            }
+        }
         if found.is_empty() { return result; }
 
         let mut loops: Vec<(usize, usize)> = function.blocks.iter()
@@ -493,6 +572,15 @@ impl Windows {
     }
 
     pub(super) fn contains(&self, pc: usize) -> bool {
+        self.opens(pc) || self.casts.contains_key(&pc)
+    }
+
+    pub(super) fn casts(&self) -> impl Iterator<Item = usize> + '_ {
+        self.casts.keys().copied()
+    }
+
+    /// A success of the checked operation at `pc` continues in `pin`.
+    pub(super) fn opens(&self, pc: usize) -> bool {
         self.sites.contains_key(&pc)
     }
 
@@ -545,6 +633,7 @@ impl Windows {
     }
 
     pub(super) fn bound(&self, pc: usize) -> Option<super::Bound> {
+        if self.casts.contains_key(&pc) { return Some(super::Bound::Value); }
         let site = self.sites.get(&pc)?;
         let slot = format!("byte_len_{}", site.limit);
         Some(match site.access {
@@ -570,9 +659,13 @@ impl Windows {
         Some((format!("byte_base_{}", self.windows[site.window].name), width.min(4), scaled))
     }
 
-    /// The access or length at `pc` through its open window, without a
-    /// charge. A `test` leaves for `byte_checked_{pc}` first.
+    /// The native form of the operation at `pc`, without a charge. A `test`
+    /// leaves for `byte_checked_{pc}` first.
     pub(super) fn hit(&self, out: &mut String, pc: usize, test: bool) -> bool {
+        if let Some(cast) = self.casts.get(&pc) {
+            cast.hit(out, pc);
+            return true;
+        }
         let Some(site) = self.sites.get(&pc) else { return false };
         let slot = site.limit;
         match site.access {
@@ -621,7 +714,7 @@ byte_load_{pc}:", super::LIKELY).unwrap();
   store i32 %byte_count_{pc}, ptr %pending
   br label %pc_{}
 byte_checked_{pc}:", pc + 1).unwrap();
-        if self.sites[&pc].access.list_store() {
+        if self.sites.get(&pc).is_some_and(|site| site.access.list_store()) {
             // The checked store can append and move this list. Another owner
             // may hold the same one.
             for (index, window) in self.windows.iter().enumerate() {

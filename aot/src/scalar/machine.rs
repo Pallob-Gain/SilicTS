@@ -247,6 +247,36 @@ fn cast_real(ir: &mut Ir, op: u8, from: u8, to: u8, x: &str) -> String {
     }
 }
 
+/// Whether `%left_PC` converts to this integer type without a trap. A
+/// truncating conversion may still accept a value that this test declines.
+pub(super) fn checked_fits(out: &mut String, from: u8, to: u8, truncates: bool, pc: usize) -> String {
+    let mut ir = Ir { out, pc, seq: 0 };
+    let x = format!("%left_{pc}");
+    if !float(from) {
+        return cast_integer(&mut ir, 19, from, to, &x);
+    }
+    if !truncates {
+        return cast_real(&mut ir, 19, from, to, &x);
+    }
+    let f = scalar(from).llvm();
+    let (lo, end) = float_bounds(to);
+    let lower = ir.value(format!("fcmp oge {f} {x}, {lo}"));
+    let upper = ir.value(format!("fcmp olt {f} {x}, {end}"));
+    ir.value(format!("and i1 {lower}, {upper}"))
+}
+
+/// The converted value, for code that `checked_fits` dominates.
+pub(super) fn checked_value(out: &mut String, from: u8, to: u8, pc: usize) -> String {
+    // Continue after the names of the test.
+    let mut ir = Ir { out, pc, seq: 8 };
+    let x = format!("%left_{pc}");
+    if !float(from) {
+        return ir.resize(&x, from, to);
+    }
+    let cast = if primitive::signed(to) { "fptosi" } else { "fptoui" };
+    ir.value(format!("{cast} {} {x} to {}", scalar(from).llvm(), primitive::llvm(to)))
+}
+
 fn compare_int(ir: &mut Ir, op: u8, a: u8, b: u8, x: &str, y: &str) -> String {
     // Extend into the larger type. Equal widths with opposite signedness
     // need only a sign test in addition to the unsigned comparison.

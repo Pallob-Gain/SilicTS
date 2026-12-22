@@ -373,6 +373,17 @@ declined window stays closed until the next operation that would close it. A hit
 leaves its operands in native locals only. If another checked operation reads
 one of them from the frame, that operation writes it back itself.
 
+### Checked integer conversions
+
+`PRIMITIVE_OP` 0 (exact) and 17 (truncating) trap for a value that the integer
+type cannot hold. In the bodies that may have value windows, the native code
+first tests the range, and for an exact conversion of a floating value also
+that it is whole. A value that passes is converted in place, without a position
+store or a helper. Every other value runs the unchanged operation, which reports
+the trap or handles the cases that the test declines, such as a truncated value
+just below the lower limit. The result must have no other checked reader. The
+operand must already be in a native local.
+
 ### Loop strips
 
 `aot/src/scalar/strips.rs` lets the fast body run several iterations of one
@@ -408,13 +419,15 @@ boundary, where locals, frame and counters are equal to those of the ordinary
 loop. No operation is repeated.
 
 A loop has no strip if any operation in it can call the runtime, allocate,
-suspend, release a register, throw, trap or change a cached window. A window
-access whose bound is not proven keeps its own test. Its miss goes to the
-ordinary access, which then stores the position and reports the exact trap.
-Only recorded native text and scalar kernels may appear in a strip, and the
-emitter checks this on the text itself. Budgeted bodies and loops replaced by
-an integer version have no strips. A function that suspends has no windows, so
-only its loops of native scalar work have strips.
+suspend, release a register, throw, trap or change a cached window. Two traps
+are the exception, because their test leaves the strip first: a window access
+and a checked integer conversion. A window access whose bound is not proven
+keeps its own test. Its miss goes to the ordinary access, which then stores the
+position and reports the exact trap. A conversion always keeps its test. Only
+recorded native text and scalar kernels may appear in a strip, and the emitter
+checks this on the text itself. Budgeted bodies and loops replaced by an integer
+version have no strips. A function that suspends has no windows, so only its
+loops of native scalar work have strips.
 
 ## Machine table reads
 

@@ -1247,6 +1247,8 @@ pub(super) enum Bound {
     Nonzero(String),
     /// The test of the access at this PC, which runs first.
     Paired(usize),
+    /// The value itself. Each iteration tests it.
+    Value,
 }
 
 pub(super) enum Reuse {
@@ -1823,7 +1825,11 @@ impl Loops {
     }
     /// A success of the checked operation at `pc` continues in `pin`.
     pub(super) fn pins(&self, pc: usize) -> bool {
-        self.read(pc).is_some() || self.shared.contains(pc)
+        self.read(pc).is_some() || self.shared.opens(pc)
+    }
+    /// Checked conversions that read their operand from its native local.
+    pub(super) fn casts(&self) -> impl Iterator<Item = usize> + '_ {
+        self.shared.casts()
     }
     pub(super) fn pin(&self, out: &mut String, pc: usize) {
         match self.read(pc) {
