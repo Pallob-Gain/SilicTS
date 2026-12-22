@@ -3055,7 +3055,7 @@ impl Registry {
                     Value::String(s.repeat(n as usize).into())
                 }
             }
-            _ => return Err("unknown string operation".into()),
+            _ => Err("unknown string operation")?,
         })
     }
 }

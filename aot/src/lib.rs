@@ -2179,7 +2179,7 @@ fn emit_registration_impl(
             return Err("scalar kernel does not end at its RETURN instruction".into());
         }
     }
-    let mut out = String::from("// uVM generated AOT registration. Project license not yet selected.\nuse uvm_runtime::{Package, aot::{CompiledProgram, Context, NativeFunction, RawScalar, ScalarKernel, PropertyKernel}};\n");
+    let mut out = String::from("// uVM generated AOT registration. Project license not yet selected.\n#[allow(unused_imports)]\nuse uvm_runtime::{Package, aot::{CompiledProgram, Context, NativeFunction, RawScalar, ScalarKernel, PropertyKernel}};\n");
     if let Some(registry_module) = registry_module {
         let path = registry_module
             .to_str()
