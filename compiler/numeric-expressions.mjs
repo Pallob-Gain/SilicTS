@@ -408,7 +408,10 @@ export function machineExpressions(validator, declarations, options) {
 		// cannot prove that the current operand is a machine number.
 		if (right && relations.has(op) && operands.some(n => includesBigInt(typeAt(n)))) return;
 		const x = term(left, destination), y = right && term(right, destination);
-		if (!x || (right && !y)) return;
+		if (!x || (right && !y)) {
+			if (right && (eq || op === '==' || op === '!=')) literalWidth(x ? right : left, x ?? y);
+			return;
+		}
 		const args = { pointer, destination, op };
 		const a = typeof x === 'string' ? x : constantType(x, typeof y === 'string' ? y : undefined, args);
 		const b = !right || typeof y === 'string' ? y : constantType(y, a, args);
@@ -419,6 +422,16 @@ export function machineExpressions(validator, declarations, options) {
 		const result = resultType(op, a, b, pointer, destination);
 		operations.set(node, { op, left: a, right: b, result });
 		if (result !== 'bool') return result;
+	}
+	// Next to a value of unknown width, a literal keeps its own type: f32
+	// for a fraction, at most i64 for an integer. An f64 0.1 never equals
+	// that, so reject a test that would always fail.
+	function literalWidth(node, literal) {
+		if (!literal || typeof literal === 'string') return;
+		const value = Number(literal.value), type = checker.getNonNullableType(typeAt(node));
+		const lost = literal.family === 'floating' ? !Object.is(Math.fround(value), value) && 'f64' : literal.value > 0x7fffffffffffffffn && 'u64';
+		if (lost && (type.isUnion() ? type.types : [type]).some(item => (types.nativeKind(item) ?? (numeric(item) ? 'f64' : undefined)) === lost))
+			report(node, 98018, `The machine type of this value is unknown, so it never equals this literal. Convert the value first, for example with ${lost}(value).`);
 	}
 	function clampedStore(node) {
 		const lhs = unwrap(node);
@@ -1482,6 +1495,7 @@ export function machineExpressions(validator, declarations, options) {
 			// A case compares like ===. A literal takes the width of the value.
 			const kind = expression(node.parent.parent.expression), value = constant(node.expression);
 			if (kind && value) record(node.expression, constantType(value, kind, { pointer, op: '===' }));
+			else literalWidth(node.parent.parent.expression, value);
 		}
 		if (ts.isYieldExpression(node) && !node.asteriskToken && node.expression)
 			convert(node.expression, generatorChannel(ts.findAncestor(node, ts.isFunctionLike), 0));

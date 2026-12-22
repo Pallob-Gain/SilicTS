@@ -29,7 +29,7 @@ const phase: f64 = Math.sin(0.5);
 
 An integer decimal literal normally defaults to `int` and can widen to `i64`. Binary, octal and hexadecimal literals can also infer unsigned types. A decimal point or exponent selects floating point. A floating expression normally uses `f32`. An explicit `f64` operand or destination can select double precision for a supported Math call. Converting an already rounded `f32` result to `f64` cannot restore lost bits.
 
-Give an ambiguous binding a type at its declaration. For example, use `let gain: f32 = 0` when subsequent writes include fractions. When inference cannot choose a single representation, diagnostic 98016 asks for an annotation.
+Give an ambiguous binding a type at its declaration. For example, use `let gain: f32 = 0` when subsequent writes include fractions. When inference cannot choose a single representation, diagnostic 98016 asks for an annotation. A literal compared with a value takes the width of that value. If the width is unknown, for example with a run-time index into `[int, f64]`, diagnostic 98018 rejects an equality test that could never hold, such as `pair[i] === 0.1`. Write `f64(pair[i]) === 0.1`.
 
 The compiler can keep an accumulator in integer form when it can prove the element width. A missing item still needs a fallback or a presence check.
 

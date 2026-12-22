@@ -1,5 +1,7 @@
 // SilicTS declared widths of tuple slots, constant keys and case values. Project license not selected.
+import assert from 'node:assert/strict';
 import test from 'node:test';
+import { compileSource } from '../compiler/index.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
 // 0.1 separates f64 from f32, and division separates an integer from both.
@@ -77,3 +79,16 @@ test('a case literal takes the width of the switch value', t => compareTyped(t, 
 	switch (pair?.[1]) { case 0.1: console.log('slot'); break; default: console.log('WRONG'); }
 	row.n = 1;
 `, ['tenth minus three huge none tenth tenth large', 'most wide wide low byte seven', 'tenthtextabsentnone', 'field', 'slot'], () => {}));
+
+test('an equality test that can never hold for an unknown width is a compile error', () => {
+	const compile = source => compileSource(`${values} row.n = 1; const at: int = seven - 6, slots: [int, u64] = [7, most], map = new Map<int, f64>([[1, 0.1]]);
+		function duo<A, B>(a: A, b: B): [A, B] { const made: [A, B] = [a, b]; return made; }
+		${source}`, { fileName: 'main.ts' });
+	for (const use of ['pair[at] === 0.1', '0.1 !== pair[at]', 'pair?.[at] === 0.1', 'slots[at] === 18446744073709551615', "row[at > 0 ? 'd' : 'n'] === 0.1", 'duo(seven, row.d)[1] === 0.1'])
+		assert.throws(() => compile(`console.log('' + (${use}));`), /never equals this literal/, use);
+	assert.throws(() => compile("switch (pair[at]) { case 0.1: console.log('x'); }"), /never equals this literal/);
+	assert.throws(() => compile("for (const [k, v] of map) console.log('' + k + (v === 0.1));"), /never equals this literal/);
+	// These literals have the same value at every width, or are only ordered.
+	compile("console.log('' + (pair[at] === 0.5) + (pair[at] === 7) + (pair[at] < 0.1) + (slots[at] === 9007199254740993)); for (const [k, v] of map) if (v > 0.05) console.log('' + k);");
+	compile("console.log('' + (f64(pair[at]) === 0.1) + (u64(slots[at]) === 18446744073709551615) + (pair[at] === row.d));");
+});
