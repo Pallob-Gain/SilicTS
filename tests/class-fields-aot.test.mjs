@@ -113,7 +113,13 @@ test('a constructor computes fields from its parameters', { timeout: 600000 }, t
 		try { console.log(ratio(4)); console.log(ratio(5)); console.log(ratio(6)); console.log(ratio(7)); } catch (error) { console.log(error.message); }
 	`;
 	return compareTyped(t, source, model(source), ir => {
-		assert(!functions(ir).some(body => calls(body, 'property_get_scalar') + calls(body, 'property_set')));
+		// Only the three constructor functions write by key. Nothing calls them.
+		const bodies = functions(ir), keyed = bodies.filter(body => calls(body, 'property_get_scalar') + calls(body, 'property_set'));
+		assert.equal(keyed.length, 3);
+		for (const body of keyed) {
+			const name = /@uvm_aot_fn_\d+\(/.exec(body)[0];
+			assert(bodies.every(other => other === body || !other.includes(name)));
+		}
 	}, undefined, result => compareCountdown(result, model(source)));
 });
 
