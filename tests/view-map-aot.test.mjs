@@ -113,14 +113,17 @@ test('manual u32 transforms borrow immutable views and preserve aliasing and che
 		console.log(shortOutput().join(','));
 	`, ['2,4,6,8 10','2,4,8,16 15','3,6'], ir => {
 		assert.match(ir, /load float, ptr %packed_addr_/);
-		// Three transforms and one sum read a view. The transforms and the
-		// setup loop store through a window of their own. Every loop has a strip.
-		assert.equal((ir.match(/call ptr @uvm_aot_machine_view_window\(/g) ?? []).length, 4);
-		assert.equal((ir.match(/call ptr @uvm_aot_numeric_window\(/g) ?? []).length, 4);
+		// Each of the three transforms opens both of its windows with one
+		// call. The sum and the setup loop keep a window of their own. Every
+		// loop has a strip.
+		assert.equal((ir.match(/call void @uvm_aot_packed_windows\(/g) ?? []).length, 3);
+		assert.equal((ir.match(/call ptr @uvm_aot_machine_view_window\(/g) ?? []).length, 1);
+		assert.equal((ir.match(/call ptr @uvm_aot_numeric_window\(/g) ?? []).length, 1);
 		assert.equal((ir.match(/^strip_start_\d+:/gm) ?? []).length, 5);
 		for (const suffix of ['', '\\.s'])
 			assert.equal((ir.match(new RegExp('store float %write_in_\\d+' + suffix + ',', 'g')) ?? []).length, 4);
-		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 7);
+		// One comparison with the shorter length covers both accesses.
+		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 4);
 	}));
 
 test('a packed transform checks output bounds independently after its first store', t =>
@@ -134,17 +137,19 @@ test('a packed transform checks output bounds independently after its first stor
 		console.log(shortOutput().join(','));
 	`, [], (ir, failure) => {
 		assert.match(ir, /store float %write_in_/);
-		// The strip gate tests the loop limit and both windows, each with its
-		// own length. Outside the strip both accesses keep their own check, so
-		// a miss reports the actual PC of the store.
-		const read = /%byte_window_(\d+) = call ptr @uvm_aot_machine_view_window\(/.exec(ir)?.[1];
-		const store = /%byte_window_(\d+) = call ptr @uvm_aot_numeric_window\(/.exec(ir)?.[1];
-		assert.ok(read && store, 'both channels have a window');
-		assert.equal((ir.match(/%strip_valid_\d+_[123] = icmp ult i32/g) ?? []).length, 3);
-		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 2);
+		// The strip gate tests the loop limit and the shorter of the two
+		// windows. Outside the strip a miss closes both, and each access then
+		// repeats its own check, so the trap reports the actual PC of the store.
+		const store = /call void @uvm_aot_packed_windows\(.*, ptr %paired_(\d+)\)/.exec(ir)?.[1];
+		const read = /%byte_inside_(\d+) = icmp ult i32/.exec(ir)?.[1];
+		assert.ok(read && store, 'both accesses have a window');
+		assert.equal((ir.match(/%strip_valid_\d+_[123] = icmp ult i32/g) ?? []).length, 2);
+		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 1);
+		assert.ok(ir.includes('%mix_limit_' + store + ' = select i1 %output_shorter_' + store));
+		assert.ok(ir.includes('store i32 %mix_limit_' + store + ', ptr %byte_len_' + read));
 		for (const pc of [read, store]) {
-			assert.ok(ir.includes('br i1 %byte_inside_' + pc + ', label %byte_load_' + pc + ', label %byte_checked_' + pc));
-			assert.match(ir, new RegExp('%byte_limit_' + pc + ' = load i32, ptr %byte_len_' + pc + '\\b'));
+			assert.ok(ir.includes('br i1 %byte_inside_' + read + ', label %byte_load_' + pc + ', label %byte_checked_' + pc));
+			assert.match(ir, new RegExp('^byte_checked_' + pc + ':\\n  store i32 0, ptr %byte_len_' + read + '\\n  store i32 0, ptr %byte_len_' + store + '\\n', 'm'));
 		}
 		assert.equal(failure.function, 'shortOutput');
 		assert.equal(failure.pc, Number(store));

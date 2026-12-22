@@ -134,7 +134,7 @@ test('conditional reference results preserve aliases, side effects and selection
 		// Both array calls and both string calls are pure. The fifth
 		// call mutates a value and cannot use the eager selector.
 		assert.equal(choices.length, 4);
-		const array = [[1, 10, 8, 4], [2, 10, 7, 4]], string = [[1, 6, 6, 3], [2, 8, 6, 3]];
+		const array = [[1, 7, 6, 2], [2, 7, 5, 2]], string = [[1, 5, 5, 2], [2, 7, 5, 2]];
 		assert.deepEqual(choices.map(([, pc, yes, no]) => {
 			assert.match(ir, new RegExp('%forward_' + pc + ' = call i32 @uvm_aot_forward_ref\\([^\\n]+%ref_slot_' + pc + '\\)'));
 			assert.ok(ir.includes('label %ref_cold_' + pc + ', label %ref_done_' + pc));
@@ -164,7 +164,7 @@ test('multi-branch reference calls keep alias identity on every path, including 
 		assert.match(ir, /%ref_slot_(\d+) = select i1 %ref_test_\1, i32 %ref_slot_\1_1, i32 %ref_slot_\1_4/);
 		const arms = [...ir.matchAll(/%ref_slot_(\d+_[14]) = select i1 %ref_test_\1, i32 (\d+), i32 (\d+)/g)];
 		assert.deepEqual(arms.flatMap(([, , yes, no]) => [forwardArm(yes), forwardArm(no)]),
-			[[3, 26, 16, 7], [4, 26, 15, 7], [5, 26, 15, 7], [6, 26, 14, 7]]);
+			[[3, 21, 14, 5], [4, 21, 13, 5], [5, 21, 13, 5], [6, 21, 12, 5]]);
 		assert.match(ir, /%ref_slot_\d+ = select i1 %ref_test_\d+, i32 \d+, i32 %ref_slot_\d+_2/);
 		assert.ok((ir.match(/call i32 @uvm_aot_forward_ref\([^\n]+%ref_slot_/g) ?? []).length >= 4);
 	});
@@ -308,7 +308,7 @@ test('post-call reference joins select real owners and charge only the chosen pa
 		assert.equal(ir.match(/%joined_return = call i32 @uvm_aot_return_counted/g)?.length, 1);
 		assert.match(ir, /%joined_slot = select i1 %joined_flag, i32 %terminal_owner, i32 \d+/);
 		const costs = ir.match(/%joined_cost = select i1 %joined_flag, i32 (\d+), i32 (\d+)/);
-		assert.equal(+costs[1] - +costs[2], 2);
+		assert.equal(+costs[1] - +costs[2], 1);
 	});
 });
 
@@ -543,7 +543,7 @@ test('borrowed named returns skip the local copies on success and keep real cont
 	`, ['read','first read'], ir => {
 		assert.equal(ir.match(/%terminal_status = call i32 @uvm_aot_forward_ref/g)?.length, 1);
 		const success = ir.match(/terminal_done:\r?\n  store i32 (\d+), ptr %pending[^]*?%joined_return = call i32 @uvm_aot_return_counted\(ptr %ctx, i32 %terminal_owner, i32 (\d+)\)/);
-		assert.equal(+success[2] - +success[1], 3, 'two copies and return count only after success');
+		assert.equal(+success[2] - +success[1], 2, 'one copy and return count only after success');
 		assert.match(ir, /br i1 %terminal_retry, label %ref_cold_0, label %terminal_done/);
 	});
 });

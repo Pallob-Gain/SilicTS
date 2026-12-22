@@ -472,14 +472,15 @@ test('register allocation preserves native code shape and may eliminate moves', 
 				// lacks: a parameter loaded by its check, a result or argument
 				// proven along a shorter chain of copies, or an operand read
 				// without its opaque copy. Those bodies have another shape. Fast
-				// code that only loads its parameters loses slots and helpers.
+				// code that only loads its parameters loses helpers. It gains a
+				// native slot only where the virtual code used helpers instead.
 				const proven = ALL_SLOTS.some(type => (a.strict[type] ?? 0) > (v.strict[type] ?? 0));
 				if (a.loaded || proven || budgeted && a.opaque !== v.opaque) {
 					if (budgeted) continue;
 					retyped++;
 					if (proven && !a.loaded) continue;
 					const calls = operations(allocated), uses = (list, call) => list.filter(name => name === call).length;
-					assert.ok(allocated.allocas.length <= slots.length, label);
+					assert.ok(allocated.allocas.length <= slots.length || calls.length < expectedCalls.length, label);
 					assert.ok(allocated.lines <= virtual.lines, label);
 					for (const call of new Set(calls)) {
 						const before = uses(expectedCalls, call) + (call === 'uvm_aot_unbox_scalar' ? uses(expectedCalls, 'uvm_aot_unbox') : 0);

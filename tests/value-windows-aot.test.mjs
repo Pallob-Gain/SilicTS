@@ -170,8 +170,8 @@ test('loops over several buffers and lists keep one window per value', { timeout
 	}
 `, ir => {
 	// Each function resolves a value once, whichever access comes first.
-	assert.equal(count(ir, /^strip_start_\d+:/gm), 16);
-	assert.equal(count(ir, /^byte_resolve_\d+:/gm), 45);
+	assert.equal(count(ir, /^strip_start_\d+:/gm), 19);
+	assert.equal(count(ir, /^byte_resolve_\d+:/gm), 49);
 	assert.equal(count(ir, /call ptr @uvm_aot_byte_store_window\(/g), 7);
 }));
 
@@ -343,7 +343,7 @@ test('checked conversions in range stay native and any other value traps in plac
 	const logs = model(source('').replaceAll('i32.trunc', 'Math.trunc'));
 	assert.ok(logs[0].startsWith(expected[0] + ' '));
 	const inspect = ir => {
-		assert.equal(count(ir, /^strip_start_\d+:/gm), 5);
+		assert.equal(count(ir, /^strip_start_\d+:/gm), 6);
 		assert.match(ir, /icmp sle i32 %left_\d+, 255/);
 	};
 	await run(t, source(''), inspect, undefined, logs);

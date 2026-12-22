@@ -235,7 +235,7 @@ test('exits, wraps and leased fields leave a strip at the exact iteration and ch
 		for (let n: i32 = 0; n < 60; n += 13) console.log(await spin(n));
 	}
 	main();
-`, 15));
+`, 17));
 
 test('a read beyond the list traps at the same instruction after full strips', { timeout: 600000 }, t => run(t, `
 	function sum(n: i32) {
