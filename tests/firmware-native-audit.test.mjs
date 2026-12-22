@@ -138,7 +138,37 @@ test('a remaining helper call is explained by proven register facts, never by it
 	assert.equal(why('return_counted', 3, null), 'unproven-kind r3');
 	assert.equal(why('cell_get', 0, 2, 0), 'shared-state');
 	assert.equal(why('cell_get', 3, 2, 0), 'unproven-kind r3');
-	assert.equal(why('field_get', 0, 2, 4), 'unproven-layout r2');
+	// A proven record explains nothing by itself. The value that the access
+	// reads or stores does, and a scalar field stays open.
+	assert.equal(why('field_get', 0, 3, 4), 'unproven-layout r3');
+	assert.equal(why('field_get', 0, 2, 4), undefined);
+	assert.equal(why('field_get', 1, 2, 4), 'ownership');
+	assert.equal(why('field_get', 3, 2, 4), 'unproven-kind r3');
+	assert.equal(why('field_set', 1, 2, 4), 'ownership');
+	assert.equal(why('field_set', 2, 3, 4), 'unproven-layout r3');
+	assert.equal(why('property_get', 3, 1 << 16 | 2, 0), 'unproven-kind r3');
+	assert.equal(why('property_get', 1, 1 << 16 | 3, 0), 'unproven-layout r3');
+	assert.equal(why('record_view', 2, 7), undefined);
+	assert.equal(why('record_view', 3, 7), 'unproven-layout r3');
+	// Nor does a receiver without a fact, or one that is no record.
+	assert.equal(why('field_get', 1, 9, 4), undefined);
+	assert.equal(why('field_get', 1, 1, 4), undefined);
+	assert.equal(why('seq_get', 0, 3, 0), 'unproven-layout r3');
+	assert.equal(why('seq_get', 0, null, 0), undefined);
+	// These name the receiver in a packed operand, or name more than one.
+	assert.equal(why('try_property_call', 3, 0, 2 << 16 | 2), undefined);
+	assert.equal(why('try_property_call', 0, 1, 2 << 16 | 3), 'unproven-layout r3');
+	assert.equal(why('cursor_row', 3 << 16 | 1, 0), 'unproven-layout r3');
+	assert.equal(why('packed_windows', 2, 3, 0, null), 'unproven-layout r3');
+	assert.equal(why('packed_mix', 3, 2, 3, 0, null), 'unproven-layout r3');
+	// Collections have no fact, so only their key can lack a proof.
+	assert.equal(why('map_get', 0, 3, 1), 'runtime-structure');
+	assert.equal(why('map_get', 0, 2, 3), 'unproven-kind r3');
+	assert.equal(why('map_set', 0, 2, 0), 'unproven-kind r3');
+	assert.equal(why('set_timer', 0, 1, 2 << 16 | 0), 'suspends');
+	assert.equal(why('math_sqrt', 0, 3, 0), 'unproven-kind r3');
+	assert.equal(why('math_imul', 0, 0, 3), 'unproven-kind r3');
+	assert.equal(why('math_imul', 0, 0, 0), 'shared-native');
 	// Release masks select registers from the first one: r1 and r2, then r1 to r3.
 	assert.equal(why('release', 1, 0b11), 'ownership');
 	assert.equal(why('release', 1, 0b111), 'unproven-kind r3');

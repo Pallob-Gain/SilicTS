@@ -803,17 +803,22 @@ and the report totals them by code:
 | `suspends` | It changes suspension, scheduling or resumption state. |
 | `frame` | It enters or leaves a frame, or publishes a proven scalar to one. |
 | `shared-state` | It moves a proven value through a captured cell or module slot. |
-| `runtime-structure` | It works on a Map, Set, iterator or date. |
+| `runtime-structure` | It works on a Map, Set, iterator or date, which has no register fact. |
 | `open-target` | The call target is a value. |
 | `native-import` | It is a platform call or native binding. |
 | `shared-native` | It is shared native code without managed operands. |
 | `unproven-kind rN` | The named registers have no proven kind. |
 | `unproven-layout rN` | Nothing proves the layout or extent behind the named registers. |
 
-A helper name selects a rule, but operands without a proof always give an
-`unproven` code. A call that no rule explains counts in `unexplained`. This
-includes calls whose operands are proven scalars that generated code could
-handle. The report lists linked calls without a reason by function and
+A helper name selects a rule. An operand without a proof that the rule needs
+gives an `unproven` code. This includes a sequence or record receiver, the
+value that an access to a proven record reads or stores, and the key of a
+Map or Set operation. No register fact can prove a Map, Set, iterator or
+date, so `runtime-structure` does not say whether the receiver is proven. A
+call that no rule explains counts in `unexplained`. This includes calls whose
+operands are proven scalars that generated code could handle, a scalar field
+of a proven record, and the runtime check of a proven record's storage. The
+report lists linked calls without a reason by function and
 helper, and `unexplainedGapSites` is their number. Linked copies of one IR
 call are indistinguishable, so one unexplained IR call leaves all linked
 calls of that function and helper unexplained. Verification re-emits the

@@ -36,7 +36,14 @@ test('emitted register facts explain the helper calls of a real program', { time
 	const pick: ((value: string) => string)[] = [value => value + '!', value => value + '?'];
 	console.log(label(items, 0), names.size, pick[names.size - 1](items[0].next!.name));
 	try { if (names.size === 2) throw new Error('stop'); } catch (error) { console.log(error.message); }
-`, ['a:0 2 b?', 'stop'], ir => {
+	// The emitter proves the record of this item and of this literal.
+	const item = new Item('q');
+	item.next = item;
+	console.log(item.name);
+	const marks = { start: '<', width: 2, shout: (value: string) => value + '!' };
+	function wrap(value: string): string { return marks.start + marks.shout(value) + String(marks.width); }
+	console.log(wrap('a'), wrap('b'));
+`, ['a:0 2 b?', 'stop', 'q', '<a!2 <b!2'], ir => {
 	const { report, facts } = audit(ir);
 	const calls = Object.values(report.bodies).flatMap(body => Object.entries(body.calls)
 		.map(([name, site]) => ({ body: body.symbol, name, ...site }))).filter(call => report.helpers[call.name].stage);
@@ -49,12 +56,19 @@ test('emitted register facts explain the helper calls of a real program', { time
 			assert.ok(gapReasons[code], reason);
 			assert.equal(registers.length > 0, code.startsWith('unproven-'), reason);
 			// A missing proof names registers that really lack one.
-			if (code === 'unproven-kind') for (const register of registers)
+			for (const register of registers)
 				assert.equal(facts.get(body)[Number(register.slice(1))], '.', `${body} ${name} ${reason}`);
 		}
 		assert.equal(report.unexplained[body]?.[name] ?? 0, unexplained ? 1 : 0);
 	}
 	for (const code of ['allocates', 'ownership', 'open-target', 'unproven-kind', 'unproven-layout'])
 		assert.ok(report.reasons[code] > 0, code);
+	// The checks above also cover accesses to records that are proven.
+	let current, proven = 0;
+	for (const [, registers, window] of ir.matchAll(/^; silicts-registers (\S*)|call i32 @uvm_aot_property_[gs]et\(ptr %ctx, i32 \d+, i32 (\d+),/gm)) {
+		if (registers !== undefined) current = registers;
+		else if (current[window & 0xffff] === 'r') proven++;
+	}
+	assert.ok(proven > 1);
 	assert.equal(report.totals.unexplainedGapSites, Object.values(report.unexplained).flatMap(Object.values).length);
 }));

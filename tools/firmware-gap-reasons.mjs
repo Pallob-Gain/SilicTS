@@ -10,7 +10,7 @@ export const gapReasons = Object.freeze({
 	'open-target': 'The call target is a value',
 	ownership: 'Retains or releases a value proven to own storage',
 	polls: 'Bounded checkpoint, instruction account or call depth',
-	'runtime-structure': 'Works on a collection, iterator or date that only the runtime can read',
+	'runtime-structure': 'Works on a collection, iterator or date, which has no register fact',
 	'shared-native': 'Shared native code without managed operands',
 	'shared-state': 'Moves a proven value through a captured cell or module slot',
 	suspends: 'Suspension, scheduling or resumption state',
@@ -19,8 +19,10 @@ export const gapReasons = Object.freeze({
 	'unproven-layout': 'No proof of the storage layout or extent behind the named registers',
 });
 
-const window = value => Array.from({ length: (value >>> 16) & 0xff }, (_, i) => (value & 0xffff) + i);
-const first = value => [value & 0xffff];
+// Registers packed into an operand. A computed operand names no register.
+const bits = (value, shift, mask) => Number.isInteger(value) ? value >>> shift & mask : NaN;
+const slot = (value, offset = 0) => bits(value, 0, 0xffff) + offset;
+const window = value => Number.isInteger(value) ? Array.from({ length: bits(value, 16, 0xff) }, (_, i) => slot(value, i)) : [NaN];
 const released = (start, mask) => Array.from({ length: 32 }, (_, i) => i).filter(i => mask >>> i & 1).map(i => start + i);
 
 const unary = operation => operation === 0 || operation === 6 || operation >= 15 && operation <= 20 || operation >= 26 && operation <= 36;
@@ -32,9 +34,10 @@ const newBuffer = new Set([0, 1, 2, 9, 10, 15, 16, 17, 18, 28, 31, 34]);
 const newValue = new Set([0, 4, 5, 212, 219]);
 
 // Each rule names the reason, the operands whose kind must be proven before it
-// applies (`kinds`) and the receiver whose layout generated code would need
+// applies (`kinds`) and the receivers whose layout generated code would need
 // (`layout`). A `value` that owns storage gives `ownership` and a proven scalar
-// gives `frame`, except when both sides of a copy are proven scalars.
+// gives `frame`, except when both sides of a copy are proven scalars. With a
+// `layout` the value is the one that a record access reads or stores.
 const rules = [
 	[/^(?:checkpoint|tick|account|call_depth|collect_if_due)$/, () => ({ reason: 'polls' })],
 	[/^(?:throw|catch|panic|call_depth_trap)$/, () => ({ reason: 'traps' })],
@@ -54,24 +57,34 @@ const rules = [
 	[/^add$/, (dst, left, right) => ({ kinds: [left, right], text: [left, right], reason: 'allocates' })],
 	[/^(?:sub|mul|div|mod|eq|lt|le)$/, (dst, left, right) => ({ kinds: [left, right] })],
 	[/^(?:not|neg)$/, (dst, value) => ({ kinds: [value] })],
-	[/^(?:condition|is_undefined|register_initialized)$/, value => ({ kinds: [value] })],
-	[/^(?:unbox(?:_scalar)?|tag_test|unwrap|class_id|is_error|error_\w+)$/, (dst, value) => ({ kinds: [value] })],
+	[/^(?:condition|is_undefined|register_initialized|unwrap|class_id)$/, value => ({ kinds: [value] })],
+	[/^(?:unbox(?:_scalar)?|tag_test|is_error|error_\w+)$/, (dst, value) => ({ kinds: [value] })],
 	[/^primitive_(?:op|scalar)$/, (dst, left, c) => ({ kinds: unary(c >>> 8 & 255) ? [left] : [left, c >>> 16] })],
-	[/^math_\w+$/, (dst, c) => ({ kinds: window(c), reason: 'shared-native' })],
-	[/^(?:field_get|field_get_scalar)$/, (dst, receiver) => ({ layout: [receiver] })],
-	[/^field_set$/, receiver => ({ layout: [receiver] })],
-	[/^(?:property_get|property_get_scalar|property_set)$/, (dst, c) => ({ layout: first(c) })],
-	[/^(?:record_view|scalar_field_slot|try_scalar_field|try_field_call|try_length_call|try_property_\w+)$/, receiver => ({ layout: [receiver] })],
+	[/^math_(?:imul|parse_int)$/, (dst, left, right) => ({ kinds: [left, right], reason: 'shared-native' })],
+	[/^math_\w+$/, (dst, value) => ({ kinds: [value], reason: 'shared-native' })],
+	[/^switch_string(?:_scalar)?$/, (dst, c) => ({ kinds: [slot(c)] })],
+	[/^(?:field_get|field_get_scalar)$/, (dst, receiver) => ({ layout: [receiver], value: [slot(dst)] })],
+	[/^field_set$/, (src, receiver) => ({ layout: [receiver], value: [src] })],
+	[/^(?:property_get|property_get_scalar)$/, (dst, c) => ({ layout: [slot(c)], value: [slot(dst)] })],
+	[/^property_set$/, (dst, c) => ({ layout: [slot(c)], value: [slot(c, 2)] })],
+	[/^(?:record_view|scalar_field_slot|try_scalar_field)$/, receiver => ({ layout: [receiver] })],
+	[/^(?:try_field_call|try_length_call|try_property_(?:call|scalar))$/, (callee, dst, c) => ({ layout: [slot(c)], value: [slot(dst)] })],
 	[/^seq_(?:get|at|op)(?:_scalar)?$/, (dst, receiver) => ({ layout: [receiver] })],
 	[/^seq_set$/, receiver => ({ layout: [receiver] })],
 	[/^(?:sequence_read|view_read|dataview_get)(?:_number)?$/, receiver => ({ layout: [receiver] })],
-	[/^(?:buffer_op|buffer_get_scalar)$/, (dst, selector, c) => newBuffer.has(selector) ? { reason: 'allocates' } : { layout: first(c) }],
-	[/^(?:view_\w+|dataview_\w+|machine_length_scalar|buffer_\w+|number_pop_or(?:_scalar)?)$/, (dst, c) => ({ layout: first(c) })],
-	[/^(?:dense|cursor)_window$/, receiver => ({ layout: [receiver] })],
-	[/window|^packed_mix$|^list_pair_room2$|^cursor_(?:numbers|row)$|^table_rows$|^private_i32_run$/, receiver => ({ layout: [receiver] })],
-	[/^(?:map|set)_(?:get|set|has|add|delete)$/, (dst, c) => ({ kinds: [(c & 0xffff) + 1], reason: 'runtime-structure' })],
-	[/^(?:map|set|cursor|iterator|collection|date)_\w+$|^is_(?:map|set|iterator)$|^switch_string$/, () => ({ reason: 'runtime-structure' })],
+	[/^(?:buffer_op|buffer_get_scalar)$/, (dst, selector, c) => newBuffer.has(selector) ? { reason: 'allocates' } : { layout: [slot(c)] }],
+	[/^(?:view_\w+|dataview_\w+|machine_length_scalar|buffer_\w+|number_pop_or(?:_scalar)?)$/, (dst, c) => ({ layout: [slot(c)] })],
+	[/^cursor_window$/, slots => ({ layout: [slot(slots)] })],
+	[/^cursor_numbers$/, slots => ({ layout: [bits(slots, 0, 0xff)] })],
+	[/^(?:cursor_row|table_rows)$/, flags => ({ layout: [bits(flags, 16, 0xff)] })],
+	[/^private_i32_run$/, slots => ({ layout: [bits(slots, 0, 0x3ff)] })],
+	[/^packed_windows$/, (src, dst) => ({ layout: [src, dst] })],
+	[/^packed_mix$/, (left, right, dst) => ({ layout: [left, right, dst] })],
+	[/window$/, receiver => ({ layout: [receiver] })],
 	[/^(?:await|async_\w+|promise_\w+|generator_\w+|resume_pc|set_timer|clear_timer)$/, () => ({ reason: 'suspends' })],
+	[/^(?:map_set|set_add|(?:map_get|map_has|set_has)_scalar)$/, (dst, c) => ({ kinds: [slot(c, 1)], reason: 'runtime-structure' })],
+	[/^(?:map_(?:get|has|delete)|set_(?:has|delete))$/, (dst, receiver, key) => ({ kinds: [key], reason: 'runtime-structure' })],
+	[/^(?:map|set|cursor|iterator|collection|date)_\w+$|^is_(?:map|set|iterator)$/, () => ({ reason: 'runtime-structure' })],
 	[/^invoke\w*$/, () => ({ reason: 'open-target' })],
 	[/^(?:value_op|value_scalar)$/, (dst, selector, c) => newValue.has(selector) ? { reason: 'allocates' } : { kinds: window(c) }],
 ];
@@ -92,13 +105,17 @@ export function gapReason(name, args, facts = '') {
 	const { value, target, kinds = [], layout, text, reason } = rule[1](...args.map(arg => arg ?? NaN));
 	const fact = register => facts[register];
 	const missing = (code, registers) => code + [...new Set(registers)].map(register => ' r' + register).join('');
-	if (layout) return layout.every(Number.isInteger) ? missing('unproven-layout', layout) : undefined;
+	if (layout) {
+		const open = layout.filter(register => fact(register) === '.');
+		if (open.length) return missing('unproven-layout', open);
+		if (!value || layout.some(register => fact(register) !== 'r')) return;
+	}
 	if (value) {
 		const open = value.filter(register => fact(register) === '.');
 		if (open.length) return missing('unproven-kind', open);
 		if (!value.length || value.some(register => fact(register) === undefined)) return;
 		if (value.every(register => /[3r]/.test(fact(register)))) return 'ownership';
-		if (reason === 'ownership') return;
+		if (layout || reason === 'ownership') return;
 		if (target === undefined) return 'frame';
 		return fact(target) === '.' ? missing('unproven-kind', [target]) : undefined;
 	}
