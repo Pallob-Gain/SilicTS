@@ -251,6 +251,8 @@ const reads = `
 	function need(q: int): int { return q / 2; }
 	function half(q?: int): int { return (q ?? 9) / 2; }`;
 test('a missing element can be tested, dropped or stored where undefined is allowed', t => compareTyped(t, `${reads}
+	class Mark { id: int = 1; }
+	const marks: Mark[] = [new Mark()], jobs: Promise<int>[] = [Promise.resolve(3)];
 	function tests(): void {
 		let i: int = 0;
 		while (l?.[i]) i++;
@@ -261,6 +263,7 @@ test('a missing element can be tested, dropped or stored where undefined is allo
 		console.log(\`\${typeof l?.[3]} \${typeof l?.[0]} \${bytes?.[9] ? 'y' : 'n'} \${(l.length > 2 ? l?.[9] : 1) ?? 8} \${l?.[3]} \` + rows?.[9]?.t);
 		console.log(l?.[7], reals?.[0], flags?.[9], names?.[0]);
 		switch (l?.[9]) { case 4: console.log('WRONG'); break; case undefined: console.log('absent'); }
+		if (marks?.[3] instanceof Mark || !(marks?.[0] instanceof Mark)) console.log('WRONG');
 		void l?.[4]; l?.[7]; works?.[4]?.(1); works?.[0]?.(2); table?.['z']?.(3); table?.['k']?.(4);
 	}
 	function first<T>(list: T[]): T | undefined { return list?.[0]; }
@@ -281,14 +284,14 @@ test('a missing element can be tested, dropped or stored where undefined is allo
 		const guarded: int | undefined = l?.[2];
 		if (guarded !== undefined) console.log(\`\${need(guarded)} \${guarded / 4}\`);
 	}
-	async function later(): Promise<int | undefined> { const v: int | undefined = l?.[9]; await Promise.resolve(1); console.log('' + (v ?? 5) / 2); return l?.[8]; }
+	async function later(): Promise<int | undefined> { const v: int | undefined = l?.[9]; await Promise.resolve(1); console.log(\`\${(v ?? 5) / 2} \${((await jobs?.[4]) ?? 7) / 2} \${(await jobs?.[0]) === 3}\`); return l?.[8]; }
 	function* each(): Generator<int | undefined, void, void> { yield l?.[1]; yield l?.[9]; }
 	tests(); stores();
 	for (const v of each()) console.log('' + v);
 	later().then(v => { console.log('' + v); });
 `, ['18', 'n none 3 2 true', 'undefined number n 8 undefined undefined', 'undefined 0.1 undefined ab', 'absent', 'work 2', 'work 4',
 	'undefined 2 3 n 4 2 3 2.5 0.5', '4 undefined undefined 2 4 2 2 4', '2 2 undefined 1 n true 2 undefined', '7 2 1 absent', '3 1',
-	'5', 'undefined', '2', 'undefined'], () => {}));
+	'5', 'undefined', '2 3 true', 'undefined'], () => {}));
 
 test('a variable that holds a missing element is checked where the element is needed', t => compareTyped(t, `${reads}
 	const hit: Row | undefined = rows?.[0], miss: Row | undefined = rows?.[9];
@@ -303,7 +306,7 @@ test('an unsupported or misleading chain is a compile error', () => {
 	assert.throws(() => compile("const r: Record<string, int> = { one: 1 }; const v: int = r?.one; console.log('' + v);"), hidden);
 	for (const leak of ['const v = xs?.[9];', 'let v: int = 1; v = xs?.[9];', 'const v: int = xs?.[9] && 3;', 'const v: int = xs?.[9] ?? xs?.[8];', 'const v = xs?.[9] + 1;',
 		'const v = xs?.[9] < 1;', 'const v = need(xs?.[9]);', 'const v: int[] = [xs?.[9]];', 'const v = all(1, xs?.[9]);', 'const v: { n?: int } = { n: xs?.[9] };', 'const f = (): int => xs?.[9]; const v = f();',
-		'let w: int | undefined; const v: int = w = xs?.[9];', 'const v = xs?.[9] as int;', 'const v = xs[xs?.[9]];'])
+		'let w: int | undefined; const v: int = w = xs?.[9];', 'const v = xs?.[9] as int;', 'const v = xs[xs?.[9]];', 'async function f(): Promise<int> { return await [Promise.resolve(1)]?.[9]; } const v = f();'])
 		assert.throws(() => compile(`const xs: int[] = [1]; function need(q: int): int { return q; } function all(...q: int[]): int { return q.length; } ${leak} console.log(typeof v);`), hidden, leak);
 	const number = 'function f(x: boolean): int | undefined { return x ? 5 : undefined; } const n = f(true);';
 	assert.throws(() => compile(`${number} console.log(n?.toString() ?? 'none');`), /source or static-namespace calls are executable/);

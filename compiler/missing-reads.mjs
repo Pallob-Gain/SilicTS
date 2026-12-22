@@ -70,7 +70,7 @@ export function findMissingReads(program, checker, logs) {
 		for (let use = node;;) {
 			passed.push(use);
 			const { parent } = use;
-			if (ts.isParenthesizedExpression(parent) || ts.isSatisfiesExpression(parent) ||
+			if (ts.isParenthesizedExpression(parent) || ts.isSatisfiesExpression(parent) || ts.isAwaitExpression(parent) ||
 				ts.isConditionalExpression(parent) && parent.condition !== use) {
 				use = parent;
 				continue;
@@ -88,7 +88,7 @@ export function findMissingReads(program, checker, logs) {
 			if (ts.isAsExpression(parent) || ts.isTypeAssertionExpression(parent)) return admits(checker.getTypeAtLocation(parent));
 			if (ts.isBinaryExpression(parent)) {
 				const op = parent.operatorToken.kind, left = parent.left === use;
-				if (equality.has(op) || left && [k.QuestionQuestionToken, k.BarBarToken, k.CommaToken].includes(op)) return true;
+				if (equality.has(op) || left && [k.QuestionQuestionToken, k.BarBarToken, k.CommaToken, k.InstanceOfKeyword].includes(op)) return true;
 				if ([k.PlusToken, k.PlusEqualsToken].includes(op)) return !!(checker.getTypeAtLocation(parent).flags & ts.TypeFlags.StringLike);
 				if (!left && assignments.has(op)) {
 					if (!admits(checker.getContextualType(use))) return false;
