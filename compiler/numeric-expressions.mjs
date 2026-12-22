@@ -254,6 +254,65 @@ export function machineExpressions(validator, declarations, options) {
 			!checker.isTypeAssignableTo(checker.getNonNullableType(typeAt(node)), checker.getNumberType())) return;
 		return declared(decl);
 	}
+	// TS shows an f64 slot of a tuple as number, but it also infers number
+	// for computed widths. Accept only a tuple type that the source wrote.
+	// Follow aliases, elements and built-in accessors back to it.
+	function written(node, type, seen = new Set()) {
+		node = unwrap(node);
+		if (!node || seen.has(node)) return false;
+		seen.add(node);
+		const mentions = (t, depth = 0) => t === type || depth < 8 && (t.isUnionOrIntersection() ? t.types :
+			t.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(t) : []).some(item => mentions(item, depth + 1));
+		const noted = annotation => !!annotation && mentions(checker.getTypeFromTypeNode(annotation));
+		const from = next => written(next, type, seen);
+		const access = ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node);
+		if (ts.isNonNullExpression(node) || ts.isAwaitExpression(node)) return from(node.expression);
+		if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node)) return noted(node.type);
+		if (ts.isConditionalExpression(node)) return from(node.whenTrue) && from(node.whenFalse);
+		if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken)
+			return from(node.left) && from(node.right);
+		if (ts.isArrayLiteralExpression(node)) return !!node.elements.length && node.elements.every(from);
+		if (ts.isSpreadElement(node)) return from(node.expression);
+		if (ts.isNewExpression(node)) return !!node.typeArguments?.some(noted);
+		if (ts.isCallExpression(node)) {
+			const decl = checker.getResolvedSignature(node)?.declaration, callee = unwrap(node.expression);
+			return noted(decl?.type) || !!decl?.type && !decl.typeParameters?.length &&
+				(ts.isPropertyAccessExpression(callee) || ts.isElementAccessExpression(callee)) && from(callee.expression);
+		}
+		if (noted(node.type)) return true;
+		if (ts.isVariableDeclaration(node))
+			return from(node.initializer ?? (ts.isForOfStatement(node.parent.parent) ? node.parent.parent.expression : undefined));
+		if (ts.isParameter(node)) {
+			// An array method passes its receiver's elements to a callback.
+			// The accumulator of reduce has a type of its own.
+			const call = node.parent.parent, callee = ts.isCallExpression(call) && call.arguments[0] === node.parent && unwrap(call.expression);
+			return callee && ts.isPropertyAccessExpression(callee) &&
+				(callee.name.text !== 'reduce' || node.parent.parameters[0] !== node) && from(callee.expression);
+		}
+		if (ts.isBindingElement(node)) {
+			const key = ts.isArrayBindingPattern(node.parent) ? String(node.parent.elements.indexOf(node)) : patternKey(node.propertyName ?? node.name);
+			const field = key !== undefined && checker.getPropertyOfType(checker.getNonNullableType(typeAt(node.parent)), key);
+			return noted(field?.valueDeclaration?.type) || from(node.parent.parent);
+		}
+		const decl = symbolOf(node)?.valueDeclaration;
+		if (access) return noted(decl?.type) || from(decl?.initializer) || (!decl || !!decl.type) && from(node.expression);
+		return !!decl && (ts.isVariableDeclaration(decl) || ts.isParameter(decl) || ts.isBindingElement(decl)) && from(decl);
+	}
+	function memberWidth(source, holder, key, node) {
+		const owner = checker.getNonNullableType(typeAt(holder)), field = checker.getPropertyOfType(owner, key);
+		if (!checker.isTupleType(owner)) return assignedMember(holder, key, node) ?? declaredMember(holder, key, node) ?? inferredMember(field);
+		const width = field && annotated(checker.getNonNullableType(checker.getTypeOfSymbol(field)));
+		return width !== 'f64' || written(source, owner) ? width : undefined;
+	}
+	// A literal or constant key names a slot. Every key of a union must
+	// name a slot of the same width.
+	function namedSlot(node, base, index) {
+		const type = typeAt(index);
+		const [width, ...others] = ts.isStringLiteralLike(index) ? [memberWidth(base, base, index.text, node)] :
+			(type.isUnion() ? type.types : [type]).map(item => item.isStringLiteral() || item.isNumberLiteral()
+				? memberWidth(base, base, String(item.value), node) : undefined);
+		return others.every(item => item === width) ? width : undefined;
+	}
 	// An unannotated literal behind an alias already has storage. TS may
 	// widen its field to number even for an exact i32 or u64 initializer.
 	function inferredMember(field) {
@@ -291,12 +350,14 @@ export function machineExpressions(validator, declarations, options) {
 		if (ts.isBindingElement(decl) && !decl.initializer && !decl.dotDotDotToken &&
 			ts.isObjectBindingPattern(decl.parent) && ts.isIdentifier(decl.name)) {
 			const key = decl.propertyName ?? decl.name;
-			if (ts.isIdentifier(key) || ts.isStringLiteralLike(key))
-				return declaredMember(decl.parent, key.text, decl.name);
+			const name = patternKey(key);
+			if (name !== undefined) return declaredMember(decl.parent, name, decl.name);
 		}
 		if (ts.isBindingElement(decl) && !decl.initializer && !decl.dotDotDotToken &&
 			ts.isArrayBindingPattern(decl.parent)) {
-			const field = entrySlot(decl.parent.parent, decl.parent.elements.indexOf(decl));
+			const index = decl.parent.elements.indexOf(decl);
+			const field = entrySlot(decl.parent.parent, index) ??
+				(checker.isTupleType(checker.getNonNullableType(typeAt(decl.parent))) ? memberWidth(decl.parent.parent, decl.parent, String(index), decl.name) : undefined);
 			if (field) return field;
 		}
 		if (ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent) &&
@@ -1139,15 +1200,12 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		if (ts.isElementAccessExpression(node)) {
 			const base = unwrap(node.expression), index = unwrap(node.argumentExpression);
-			if (ts.isStringLiteralLike(index)) {
-				const field = assignedMember(base, index.text, node) ?? declaredMember(base, index.text, node) ??
-					inferredMember(checker.getPropertyOfType(checker.getNonNullableType(typeAt(base)), index.text));
-				if (field) return field;
-			}
 			if (ts.isIdentifier(base) && ts.isNumericLiteral(index) && (index.text === '0' || index.text === '1')) {
 				const field = entrySlot(symbolOf(base)?.valueDeclaration, Number(index.text));
 				if (field) return field;
 			}
+			const field = namedSlot(node, base, index);
+			if (field) return field;
 			const width = dictionaryWidth(node);
 			if (width) return width;
 			const element = arrayElement(node.expression);
