@@ -1615,21 +1615,25 @@ impl Machine<'_> {
                 // The fixed AOT entry bypasses buffer_operation. Keep its length
                 // representation identical to the interpreter for this package.
                 if crate::machine_numbers(self.functions) {
-                    return buffers::numeric_load(typed::numeric_bytecode::VERSION, 3, &[receiver]);
+                    return buffers::numeric_load(3, &[receiver]);
                 }
                 let length = buffers::element_length(receiver)?;
                 let bound = u32::try_from(length).map_err(|_| typed::panic::typed_violation())?;
                 Ok(Value::Number(f64::from(bound)))
             }
             (54, 4 | 5 | 19 | 58..=77) if crate::machine_numbers(self.functions) => {
-                let version = typed::numeric_bytecode::VERSION;
                 let receiver = register(slots, base)?;
                 match c >> 16 {
-                    1 => buffers::numeric_load(version, b, &[receiver]),
-                    2 => buffers::numeric_load(version, b, &[receiver, register(slots, base + 1)?]),
-                    3 => buffers::numeric_load(version, b, &[
-                        receiver, register(slots, base + 1)?, register(slots, base + 2)?,
-                    ]),
+                    1 => buffers::numeric_load(b, &[receiver]),
+                    2 => buffers::numeric_load(b, &[receiver, register(slots, base + 1)?]),
+                    3 => buffers::numeric_load(
+                        b,
+                        &[
+                            receiver,
+                            register(slots, base + 1)?,
+                            register(slots, base + 2)?,
+                        ],
+                    ),
                     _ => Err(typed::panic::BAD_BUFFER_ARITY.into()),
                 }
             }
@@ -1956,7 +1960,7 @@ impl Machine<'_> {
         let args = &slots[..count];
         if crate::machine_numbers(self.functions) {
             let value = match operation {
-                3..=5 | 19 | 58..=80 => Some(buffers::numeric_load(typed::numeric_bytecode::VERSION, operation, args)?),
+                3..=5 | 19 | 58..=80 => Some(buffers::numeric_load(operation, args)?),
                 8 | 37 | 47..=55 | 57 => Some(buffers::numeric_store(operation, args)?),
                 _ => None,
             };
@@ -5656,7 +5660,7 @@ mod accounting_tests {
         f.modern_values = true;
         f.handlers.push(crate::Handler { start: 2, end: 3, catch_pc: 5, register: 254 });
         prepare_handlers(&mut f).unwrap();
-        verify_function_full(&f, 2, 0, None, 38, 1, &[None], &[]).unwrap();
+        verify_function_full(&f, 2, 0, None, 1, &[None], &[]).unwrap();
         let mut package = crate::tests::fixture();
         package.functions = vec![f];
         package.constants = vec![Value::String("éé".into()), Value::String("catch".into())];
@@ -5730,7 +5734,7 @@ mod accounting_tests {
         caller.arity = 1;
         caller.handlers.push(crate::Handler { start: 1, end: 2, catch_pc: 3, register: 3 });
         prepare_handlers(&mut caller).unwrap();
-        verify_function_full(&caller, 1, 0, None, 38, 1, &[None, Some(1)], &[]).unwrap();
+        verify_function_full(&caller, 1, 0, None, 1, &[None, Some(1)], &[]).unwrap();
         let mut reps = vec![typed::Rep::Dyn; 16];
         reps[0..2].fill(typed::Rep::String);
         caller.register_reps = Some(reps.into_boxed_slice());

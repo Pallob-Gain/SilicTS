@@ -643,7 +643,7 @@ mod tests {
         }
     }
     #[test]
-    fn primitive_verifier_rejects_old_versions_bad_fields_and_uninitialized_operands() {
+    fn primitive_verifier_rejects_bad_fields_and_uninitialized_operands() {
         use crate::tests::{function, instruction};
         let make = |packed| {
             function(
@@ -655,16 +655,14 @@ mod tests {
                 2,
             )
         };
-        let check = |code: &crate::Function, version| {
-            crate::verify_function_full(code, 1, 0, None, version, 0, &[], &[])
-        };
-        assert!(check(&make(5), 24).is_ok());
-        assert!(check(&make(5), 23).is_err());
-        assert!(check(&make(11), 24).is_err());
-        assert!(check(&make(5 | (16 << 8)), 24).is_err());
-        assert!(check(&make(5 | (1 << 16)), 24).is_err());
-        assert!(check(&make(9 | (7 << 8)), 24).is_err());
-        assert!(check(&make(5 | (1 << 8) | (1 << 16)), 24).is_err());
+        let check =
+            |code: &crate::Function| crate::verify_function_full(code, 1, 0, None, 0, &[], &[]);
+        assert!(check(&make(5)).is_ok());
+        assert!(check(&make(11)).is_err());
+        assert!(check(&make(5 | (26 << 8))).is_err());
+        assert!(check(&make(5 | (1 << 16))).is_err());
+        assert!(check(&make(9 | (7 << 8))).is_err());
+        assert!(check(&make(5 | (1 << 8) | (1 << 16))).is_err());
     }
 
     #[test]

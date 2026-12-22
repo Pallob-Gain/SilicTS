@@ -1704,11 +1704,8 @@ impl Package {
                     let kind = reader.u8()? as u8;
                     let mut bits = [0; 8];
                     reader.read_exact(&mut bits)?;
-                    let primitive = typed::numeric_bytecode::constant(
-                        LATEST_PACKAGE_VERSION,
-                        kind,
-                        u64::from_le_bytes(bits),
-                    )?;
+                    let primitive =
+                        typed::numeric_bytecode::constant(kind, u64::from_le_bytes(bits))?;
                     Value::primitive(primitive)
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
@@ -2421,12 +2418,7 @@ impl Package {
         // entirely from the instruction-free fixed image.
         let _contracts = if CHECK_CODE {
             let start = reader.position;
-            let contracts = typed::read(
-                &mut reader,
-                &mut functions,
-                &constants,
-                LATEST_PACKAGE_VERSION,
-            )?;
+            let contracts = typed::read(&mut reader, &mut functions, &constants)?;
             if let Some(ranges) = elided.as_mut() {
                 ranges.push(start..reader.position);
             }
@@ -2468,7 +2460,6 @@ impl Package {
                     constants.len(),
                     states.len(),
                     Some(&hardware),
-                    LATEST_PACKAGE_VERSION,
                     callables[id].unwrap_or(0),
                     &callables,
                     &native_imports,
@@ -2527,13 +2518,7 @@ impl Package {
                 Some(&on_data),
                 Some(&hardware),
             );
-            typed::verify_program(
-                &functions,
-                &constants,
-                external,
-                &contracts,
-                LATEST_PACKAGE_VERSION,
-            )?;
+            typed::verify_program(&functions, &constants, external, &contracts)?;
             native::exact::verify_machine_imports(&functions, &native_imports)?;
             for function in &mut functions {
                 function.prepare_final_moves();
@@ -2869,7 +2854,7 @@ fn edge_writes(function: &Function, pc: usize, edge: usize) -> [Option<usize>; 2
 
 #[cfg(test)]
 fn verify_function(function: &Function, constants: usize, states: usize) -> Result<()> {
-    verify_function_with_hardware(function, constants, states, None, 1)
+    verify_function_with_hardware(function, constants, states, None)
 }
 
 #[cfg(test)]
@@ -2878,9 +2863,8 @@ fn verify_function_with_hardware(
     constants: usize,
     states: usize,
     hardware: Option<&Hardware>,
-    version: usize,
 ) -> Result<()> {
-    verify_function_full(function, constants, states, hardware, version, 0, &[], &[])
+    verify_function_full(function, constants, states, hardware, 0, &[], &[])
 }
 
 // All instruction operands are already bounded here. A sink is a spare
@@ -2913,7 +2897,6 @@ fn verify_function_full(
     constants: usize,
     states: usize,
     hardware: Option<&Hardware>,
-    version: usize,
     parameters: usize,
     callables: &[Option<usize>],
     imports: &[native::Import],
@@ -2923,10 +2906,9 @@ fn verify_function_full(
         let Instruction { opcode, a, b, c } = *instruction;
         let valid = match opcode {
             60 => {
-                version >= 24
-                    && a < function.registers
+                a < function.registers
                     && b < function.registers
-                    && typed::numeric_bytecode::valid_primitive(version, c, function.registers)
+                    && typed::numeric_bytecode::valid_primitive(c, function.registers)
             }
             0 => a < function.registers && b < constants && c == 0,
             1 | 2 => a < function.registers && b < states && c == 0,
@@ -2955,34 +2937,25 @@ fn verify_function_full(
                     && c == 0
                     && hardware.is_some_and(|hardware| b < hardware.uarts.len())
             }
-            23..=26 => version >= 4 && a < function.registers && b < function.registers && c == 0,
-            27 | 28 => version >= 4 && a < function.registers && b == 0 && c == 0,
-            29 => version >= 7 && a < function.registers && b == 0 && c == 0,
-            30 => version >= 7 && a < function.registers && b < function.registers && c == 0,
-            31 => {
-                version >= 7
-                    && a < function.registers
-                    && b < function.registers
-                    && c < function.registers
-            }
-            32 => version >= 7 && a < function.registers && b < function.registers && c <= 1,
+            23..=26 => a < function.registers && b < function.registers && c == 0,
+            27 | 28 => a < function.registers && b == 0 && c == 0,
+            29 => a < function.registers && b == 0 && c == 0,
+            30 => a < function.registers && b < function.registers && c == 0,
+            31 => a < function.registers && b < function.registers && c < function.registers,
+            32 => a < function.registers && b < function.registers && c <= 1,
             33 => {
-                version >= 9
-                    && a < function.registers
-                    && (!instruction.discards_result() || version == typed::numeric_bytecode::VERSION)
+                a < function.registers
                     && arguments(instruction.window_operand(), function.registers).is_some_and(|arguments| {
                         callables.get(b).copied().flatten() == Some(arguments.len())
                     })
             }
             34 => {
-                version >= 9
-                    && a < function.registers
+                a < function.registers
                     && c == 0
                     && hardware.is_some_and(|hardware| b < hardware.gpios.len())
             }
             35 => {
-                version >= 9
-                    && a < function.registers
+                a < function.registers
                     && arguments(c, function.registers).is_some_and(|arguments| {
                         imports
                             .get(b)
@@ -2990,85 +2963,52 @@ fn verify_function_full(
                     })
             }
             36 => {
-                version >= 10
-                    && a < function.registers
+                a < function.registers
                     && arguments(c, function.registers).is_some()
                     && callables.get(b).is_some_and(Option::is_some)
             }
-            37 => {
-                version >= 10
-                    && a < function.registers
-                    && (b == 65535 || b < function.registers)
-                    && c == 0
-            }
+            37 => a < function.registers && (b == 65535 || b < function.registers) && c == 0,
             38..=39 | 43..=45 | 50 | 52 => {
-                version >= 10 && a < function.registers && b < function.registers && c == 0
+                a < function.registers && b < function.registers && c == 0
             }
             40 => {
-                version >= 10
-                    && a < function.registers
+                a < function.registers
                     && b < function.registers
                     && arguments(c, function.registers).is_some()
             }
             41 => {
-                version >= 10
-                    && a < function.registers
+                a < function.registers
                     && arguments(c, function.registers)
                         .is_some_and(|args| callables.get(b).copied().flatten() == Some(args.len()))
             }
-            42 => {
-                version >= 10
-                    && function.is_async
-                    && a < function.registers
-                    && b < function.registers
-                    && c == 0
-            }
+            42 => function.is_async && a < function.registers && b < function.registers && c == 0,
             46 => {
-                version >= 10
-                    && a < function.registers
+                a < function.registers
                     && b < function.registers
                     && (c & 65535) < function.registers
-                    // 0 timeout, 1 interval; UVM35 adds 2, an animation frame.
-                    && ((c >> 16) <= 1 || (version >= 35 && (c >> 16) == 2))
+                    // 0 timeout, 1 interval, 2 animation frame.
+                    && (c >> 16) <= 2
             }
-            47..=49 => version >= 10 && a < function.registers && b == 0 && c == 0,
-            51 => version >= 10 && a < function.registers && b < function.registers && c <= 11,
+            47..=49 => a < function.registers && b == 0 && c == 0,
+            51 => a < function.registers && b < function.registers && c <= 11,
             53 => {
-                version >= 10
-                    && a < function.registers
+                a < function.registers
                     && b == 0
                     && arguments(c, function.registers).is_some_and(|v| (1..=7).contains(&v.len()))
             }
             54 => {
-                version >= 11
-                    && (b < 31 || version >= 25)
-                    && (b < 34 || version >= 34)
-                    && (b < 36 || version >= 38)
-                    && a < function.registers
+                a < function.registers
                     && arguments(c, function.registers)
-                        .is_some_and(|v| typed::numeric_bytecode::valid_buffer(version, b, v.len()))
+                        .is_some_and(|v| typed::numeric_bytecode::valid_buffer(b, v.len()))
             }
             55 => {
-                version >= 13
-                    && (!(130..=133).contains(&b) || version >= 32)
-                    && (!matches!(b, 209..=217) || version >= 38)
-                    && (!matches!(b, 219 | 225..=235) || version == typed::numeric_bytecode::VERSION)
-                    && (!(134..=139).contains(&b) && !(192..=199).contains(&b) || version >= 33)
-                    && (b < 200 || version >= 34)
-                    && (b < 160 || version >= 14)
-                    && a < function.registers
+                a < function.registers
                     && arguments(c, function.registers)
                         .is_some_and(|args| valid_value_operation(b, args.len()))
             }
-            56 => {
-                version >= 13
-                    && a < function.registers
-                    && b < function.registers
-                    && c < function.registers
-            }
+            56 => a < function.registers && b < function.registers && c < function.registers,
             57 | 58 => {
-                version >= 13
-                    && a < function.registers
+                a < function.registers
                     && b < function.registers
                     && arguments(c, function.registers).is_some_and(|args| {
                         if opcode == 58 {
@@ -3079,23 +3019,20 @@ fn verify_function_full(
                     })
             }
             61 => {
-                version >= 34
-                    && cfg!(any(not(target_os = "espidf"), feature = "generators"))
+                cfg!(any(not(target_os = "espidf"), feature = "generators"))
                     && a < function.registers
                     && arguments(c, function.registers)
                         .is_some_and(|args| callables.get(b).copied().flatten() == Some(args.len()))
             }
             62 => {
-                version >= 34
-                    && cfg!(any(not(target_os = "espidf"), feature = "generators"))
+                cfg!(any(not(target_os = "espidf"), feature = "generators"))
                     && function.is_generator
                     && a == 0
                     && b == 0
                     && c == 0
             }
             63 => {
-                version >= 34
-                    && cfg!(any(not(target_os = "espidf"), feature = "generators"))
+                cfg!(any(not(target_os = "espidf"), feature = "generators"))
                     && function.is_generator
                     && a < function.registers
                     && b < function.registers
@@ -3104,52 +3041,47 @@ fn verify_function_full(
                     && a != (c & 65535)
             }
             64 => {
-                version >= 34
-                    && cfg!(any(not(target_os = "espidf"), feature = "generators"))
+                cfg!(any(not(target_os = "espidf"), feature = "generators"))
                     && a < function.registers
                     && arguments(c, function.registers).is_some_and(|args| match b {
                         0..=2 => args.len() == 2,
-                        3 | 4 => version >= 38 && args.len() == 1,
+                        3 | 4 => args.len() == 1,
                         _ => false,
                     })
             }
-            65 => version >= 38 && a == 0 && b == 0 && c == 0,
-            66 => version >= 38 && typed::panic::valid(a) && b == 0 && c == 0,
-            67 => version >= 38 && a < function.registers && b == 0 && c == 0,
+            65 => a == 0 && b == 0 && c == 0,
+            66 => typed::panic::valid(a) && b == 0 && c == 0,
+            67 => a < function.registers && b == 0 && c == 0,
             68..=70 => {
-                version >= 38
-                    && a < function.registers
+                a < function.registers
                     && b < function.registers
                     && match instruction.opcode {
-                        68 if version == typed::numeric_bytecode::VERSION => (1..=0x7fff).contains(&c),
-                        68 => (1..=0xffff).contains(&c), // nonempty set of runtime tags
+                        68 => (1..=0x7fff).contains(&c), // nonempty set of runtime tags
                         69 => c == 0,
-                        70 if version == typed::numeric_bytecode::VERSION => (1..=14).contains(&c),
-                        _ => (1..=15).contains(&c), // exact scalar, never Dyn
+                        _ => (1..=14).contains(&c), // exact scalar, never Dyn
                     }
             }
             72 => {
-                version >= 38
-                    && a < function.registers
+                a < function.registers
                     && b < constants
                     && struct_inputs(c, function.registers).is_some()
             }
             73 | 74 => {
-                version >= 38
-                    && a < function.registers
+                a < function.registers
                     && b < function.registers
                     && (c & 0xffff) < constants
                     && (1..=13).contains(&(c >> 16))
             }
-            81..=83 => {
-                version >= 38 && a < function.registers && b < function.registers && c < function.registers
-            }
+            81..=83 => a < function.registers && b < function.registers && c < function.registers,
             // c is zero for length, otherwise mode plus one-based input register.
-            84 => version >= 38 && a < function.registers && b < function.registers
-                && (c == 0 || (c >> 16 <= 1 && (1..=function.registers).contains(&(c & 0xffff)))),
+            84 => {
+                a < function.registers
+                    && b < function.registers
+                    && (c == 0
+                        || (c >> 16 <= 1 && (1..=function.registers).contains(&(c & 0xffff))))
+            }
             59 => {
-                version >= 13
-                    && a < function.registers
+                a < function.registers
                     && arguments(c, function.registers)
                         .is_some_and(|args| valid_promise_operation(b, args.len()))
             }
@@ -3162,9 +3094,7 @@ fn verify_function_full(
     if function.code.iter().any(Instruction::discards_result) {
         verify_discard_sinks(function, parameters)?;
     }
-    if version >= 38 {
-        typed::verify_polls(function)?;
-    }
+    typed::verify_polls(function)?;
     // A monotone intersection analysis handles back edges and branch merges.
     // None means unreachable, rather than an initialized or uninitialized set.
     let mut inputs: Vec<Option<Registers>> = vec![None; count];

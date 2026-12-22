@@ -82,21 +82,20 @@ pub(super) fn read(
     reader: &mut Reader<'_>,
     functions: &mut [Function],
     constants: &[crate::Value],
-    version: usize,
 ) -> Result<Contracts> {
-    // Only UVM40 register and signature tables carry descriptor provenance.
+    // Register and signature tables carry descriptor provenance.
     // UNBOX and TAG_TEST still accept scalar tags only. No claim is used
     // before the independent program proof checks its exact layout index.
     let decode = |id: usize| {
         #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-        if version == numeric_bytecode::VERSION && id & Rep::RECORD != 0 {
+        if id & Rep::RECORD != 0 {
             let layout = id & (Rep::RECORD - 1);
             if !matches!(constants.get(layout), Some(crate::Value::RecordLayout(_))) {
-                return Err(format!("invalid UVM{version} record descriptor {layout}"));
+                return Err(format!("invalid UVM40 record descriptor {layout}"));
             }
             return Ok(Rep::Record(layout as u16));
         }
-        numeric_bytecode::decode(version, id)
+        numeric_bytecode::decode(id)
     };
     let features = reader.u32()?;
     if features == TYPED {
@@ -107,12 +106,12 @@ pub(super) fn read(
     }
     verify_heap_features(features, functions, constants)?;
     if functions.is_empty() || reader.u16()? != functions.len() {
-        return Err(format!("invalid UVM{version} type function count"));
+        return Err("invalid UVM40 type function count".into());
     }
     for function in functions.iter_mut() {
         // The earlier code section already bounded these counts (1..=256).
         if reader.u16()? != function.registers {
-            return Err(format!("invalid UVM{version} type register count"));
+            return Err("invalid UVM40 type register count".into());
         }
         #[cfg(not(target_os = "espidf"))]
         {
@@ -133,7 +132,7 @@ pub(super) fn read(
     for function in functions {
         let flags = MAY_FAIL | u8::from(function.is_async) | (u8::from(function.is_generator) << 1);
         if usize::from(reader.u8()?) != function.arity || reader.u8()? != flags {
-            return Err(format!("invalid UVM{version} signature arity or flags"));
+            return Err("invalid UVM40 signature arity or flags".into());
         }
         let result = decode(reader.u16()?)?;
         #[cfg(not(target_os = "espidf"))]

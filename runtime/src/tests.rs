@@ -292,6 +292,7 @@ fn definite_initialization_checks_both_branch_paths_and_back_edges() {
         .contains("uninitialized"));
     let invalid_loop = function(
         vec![
+            instruction(65, 0, 0, 0),
             instruction(3, 0, 1, 0),
             instruction(0, 1, 0, 0),
             instruction(14, 0, 0, 0),
@@ -322,7 +323,8 @@ fn reachable_fallthrough_rejected_but_infinite_loop_valid() {
             .unwrap_err()
             .contains("fallthrough")
     );
-    verify_function(&function(vec![instruction(14, 0, 0, 0)], 1), 0, 0).unwrap();
+    let endless = vec![instruction(65, 0, 0, 0), instruction(14, 0, 0, 0)];
+    verify_function(&function(endless, 1), 0, 0).unwrap();
 }
 
 #[test]

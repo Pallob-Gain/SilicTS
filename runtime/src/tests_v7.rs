@@ -376,14 +376,7 @@ fn buffer_opcodes_validate_operands_and_definite_initialization() {
             ],
             1,
         );
-        assert!(verify_function_with_hardware(
-            &code,
-            8,
-            0,
-            hardware.as_ref(),
-            LATEST_PACKAGE_VERSION
-        )
-        .is_ok());
+        assert!(verify_function_with_hardware(&code, 8, 0, hardware.as_ref()).is_ok());
     }
     for invalid in [
         instruction(29, 1, 0, 0),
@@ -400,8 +393,7 @@ fn buffer_opcodes_validate_operands_and_definite_initialization() {
             1,
         );
         assert!(
-            verify_function_with_hardware(&code, 8, 0, hardware.as_ref(), LATEST_PACKAGE_VERSION)
-                .is_err(),
+            verify_function_with_hardware(&code, 8, 0, hardware.as_ref()).is_err(),
             "{invalid:?}"
         );
     }
@@ -410,15 +402,11 @@ fn buffer_opcodes_validate_operands_and_definite_initialization() {
             vec![instruction(opcode, 0, 0, 0), instruction(16, 0, 0, 0)],
             1,
         );
-        assert!(verify_function_with_hardware(
-            &code,
-            8,
-            0,
-            hardware.as_ref(),
-            LATEST_PACKAGE_VERSION
-        )
-        .unwrap_err()
-        .contains("uninitialized"));
+        assert!(
+            verify_function_with_hardware(&code, 8, 0, hardware.as_ref())
+                .unwrap_err()
+                .contains("uninitialized")
+        );
     }
 }
 

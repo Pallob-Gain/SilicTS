@@ -848,7 +848,6 @@ pub(crate) fn sections(package: &Package) -> Sections {
             constants.len(),
             package.states.len(),
             Some(&board),
-            LATEST_PACKAGE_VERSION,
             function.arity,
             callables,
             &package.native_imports,
