@@ -11,7 +11,6 @@ export function bigintConstant(text) {
 }
 export class BigIntLanguage {
 	constructor(compiler) { this.compiler = compiler; }
-	use() { this.compiler.minimumVersion = Math.max(this.compiler.minimumVersion, 33); }
 	type(node) {
 		return includesBigInt(this.compiler.checker.getTypeAtLocation(node));
 	}
@@ -21,9 +20,8 @@ export class BigIntLanguage {
 			type.types.some(item => !!(item.flags & ts.TypeFlags.BigIntLike)) &&
 			type.types.some(item => !(item.flags & ts.TypeFlags.BigIntLike)));
 	}
-	op(fn, code, args, node) { this.use(); return this.compiler.libraryLanguage.op(fn, code, args, node, false); }
+	op(fn, code, args, node) { return this.compiler.libraryLanguage.op(fn, code, args, node, false); }
 	literal(fn, text, node) {
-		this.use();
 		try { return fn.loadConstant(bigintConstant(text), node); }
 		catch (error) { fn.fail(node, error.message); }
 	}
@@ -46,7 +44,6 @@ export class BigIntLanguage {
 			const op = node.operator;
 			if (op === k.PlusToken) fn.fail(node, 'Unary + is not defined for BigInt; use Number(value) for an explicit conversion');
 			if (op === k.PlusPlusToken || op === k.MinusMinusToken) {
-				this.use();
 				const ref = this.compiler.primitiveLanguage.reference(fn, node.operand);
 				const old = ref.get();
 				const value = fn.register(node), one = this.literal(fn, '1', node);
@@ -55,7 +52,7 @@ export class BigIntLanguage {
 				return ts.isPostfixUnaryExpression(node) ? old : value;
 			}
 			if (op === k.MinusToken) {
-				this.use(); const value = fn.expression(node.operand), result = fn.register(node);
+				const value = fn.expression(node.operand), result = fn.register(node);
 				fn.emit(OP.NEG, result, value); return result;
 			}
 			if (op === k.TildeToken) return this.op(fn, 40, [fn.expression(node.operand)], node);
@@ -72,7 +69,6 @@ export class BigIntLanguage {
 			return (type.isUnion() ? type.types : [type]).every(item => !!(item.flags & ts.TypeFlags.BigIntLike));
 		};
 		if (exactBig(node.left) || exactBig(node.right)) return this.binary(fn, node);
-		this.use();
 		const primitive = compiler.primitiveLanguage;
 		const target = primitive.agree(node, 0, leftKind, rightKind);
 		// Evaluate both operands before either conversion, exactly once. Dynamic
@@ -104,7 +100,6 @@ export class BigIntLanguage {
 		const compounds = new Map([[k.PlusEqualsToken, OP.ADD], [k.MinusEqualsToken, OP.SUB], [k.AsteriskEqualsToken, OP.MUL], [k.SlashEqualsToken, OP.DIV], [k.PercentEqualsToken, OP.MOD]]);
 		const valueCompounds = new Map([[k.AmpersandEqualsToken, 37], [k.BarEqualsToken, 38], [k.CaretEqualsToken, 39], [k.LessThanLessThanEqualsToken, 41], [k.GreaterThanGreaterThanEqualsToken, 42], [k.GreaterThanGreaterThanGreaterThanEqualsToken, 43], [k.AsteriskAsteriskEqualsToken, 44]]);
 		if (!plain.has(kind) && !values.has(kind) && !compounds.has(kind) && !valueCompounds.has(kind)) return;
-		this.use();
 		if (compounds.has(kind) || valueCompounds.has(kind)) {
 			const library = this.compiler.libraryLanguage;
 			const ref = this.compiler.classes?.reference?.(fn, node.left) ?? library.reference(fn, node.left);

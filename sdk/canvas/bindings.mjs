@@ -22,7 +22,7 @@ export const NATIVE_BINDINGS = Object.freeze([
 	['command', ['canvasHandle', ...Array(11).fill('number')], 'void'],
 ].map(([name, parameters, result]) => ({
 	source: source('./native.d.ts'), export: name, id: 'silicts.canvas.' + name,
-	version: 1, minimumVersion: 30, parameters, result, handles, effect: 'canvas',
+	version: 1, parameters, result, handles, effect: 'canvas',
 	methods: name === 'command' ? directMethods : [],
 })));
 export const CANVAS_REF_SOURCE = source('./index.ts');

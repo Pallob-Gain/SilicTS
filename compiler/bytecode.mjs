@@ -121,7 +121,7 @@ function writeFonts(writer, fonts, widgetCount) {
 
 export function encodePackage(program) {
 	const version = CURRENT_PACKAGE_VERSION;
-	if (program.packageVersion !== version || program.minimumVersion > version)
+	if (program.packageVersion !== version)
 		throw new Error(`Expected a UVM${version} program. Rebuild from source with the current compiler.`);
 	if (!program.application) throw new Error('Packages require an application bootstrap');
 	const writer = new Writer();

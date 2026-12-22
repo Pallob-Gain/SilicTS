@@ -42,7 +42,7 @@ export function configureDisplay(value, context) {
 export const SDK_MODULES = Object.freeze({ '@uvm/display': fileURLToPath(new URL('./index.ts', import.meta.url)) });
 export const NATIVE_BINDINGS = Object.freeze([
 	{ source: fileURLToPath(new URL('./native.d.ts', import.meta.url)), export: 'setBrightness',
-		id: 'uvm.display.brightness.set', version: 1, minimumVersion: 18,
+		id: 'uvm.display.brightness.set', version: 1,
 		parameters: ['number'], result: 'void', effect: 'display' },
 ]);
 // These queries lower to scalar constants from the validated build configuration.
@@ -57,7 +57,7 @@ export const STATIC_METHOD_BINDINGS = Object.freeze([
 export const RESOURCE_BINDINGS = Object.freeze([
 	{
 		source: fileURLToPath(new URL('./native.d.ts', import.meta.url)), export: 'createDisplay',
-		collection: 'display', singleton: true, handleKind: 'display', handle: {}, minimumVersion: 17, optionalOptions: true,
+		collection: 'display', singleton: true, handleKind: 'display', handle: {}, optionalOptions: true,
 		duplicateMessage: 'Only one application display is supported', configure: configureDisplay,
 	},
 ]);

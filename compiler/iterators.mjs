@@ -31,10 +31,10 @@ export class IteratorLanguage {
 		for(const source of compiler.graph.files)visit(source);
 	}
 	get lib(){return this.compiler.libraryLanguage;}
-	use(fn,node){this.lib.use(fn,node);this.compiler.minimumVersion=Math.max(this.compiler.minimumVersion,34);}
+	use(fn,node){this.lib.use(fn,node);}
 	symbol(fn,id,node){this.use(fn,node);return fn.loadConstant({symbol:id},node);}
 	operation(fn,op,args,node){this.use(fn,node);return this.lib.op(fn,op,args,node,false);}
-	throwType(fn,message,node){fn.emit(OP.THROW,this.operation(fn,ITERATION.TYPE_ERROR,[fn.loadConstant(message,node)],node));this.compiler.requireExceptions(node);}
+	throwType(fn,message,node){fn.emit(OP.THROW,this.operation(fn,ITERATION.TYPE_ERROR,[fn.loadConstant(message,node)],node));}
 	require(fn,value,op,message,node,adapter){
 		const valid=this.operation(fn,op,[value],node),bad=fn.emit(OP.JUMP_FALSE,valid),done=fn.emit(OP.JUMP);
 		fn.patch(bad);
@@ -627,7 +627,7 @@ export class IteratorLanguage {
 			return this.compiler.collectionLanguage.iterate(fn,record.iterator,node,body);
 		const start=fn.instructions.length,step=this.next(fn,record,node),enter=fn.emit(OP.JUMP_FALSE,step.done),exit=fn.emit(OP.JUMP);fn.patch(enter);
 		if(record.builtin)body(this.value(fn,step,node));
-		else {this.compiler.requireExceptions(node);fn.finallyRegion(node,()=>body(this.value(fn,step,node)),frame=>this.close(fn,record,frame,node));}
+		else {fn.finallyRegion(node,()=>body(this.value(fn,step,node)),frame=>this.close(fn,record,frame,node));}
 		fn.emit(OP.JUMP,0,0,start);fn.patch(exit);
 	}
 	destructure(fn,source,node,body){
@@ -640,7 +640,7 @@ export class IteratorLanguage {
 			if(read)fn.emit(OP.MOVE,value,this.value(fn,step,location));fn.emit(OP.CONST,exhausted,this.compiler.constant(false));fn.patch(done);fn.patch(skip);return value;
 		};
 		const rest=location=>{const values=this.lib.op(fn,5,[],location),start=fn.instructions.length,value=next(location),append=fn.emit(OP.JUMP_FALSE,exhausted),end=fn.emit(OP.JUMP);fn.patch(append);this.lib.op(fn,6,[values,value],location);fn.emit(OP.JUMP,0,0,start);fn.patch(end);return values;};
-		this.compiler.requireExceptions(node);fn.finallyRegion(node,()=>body(next,rest),frame=>{
+		fn.finallyRegion(node,()=>body(next,rest),frame=>{
 			const close=fn.emit(OP.JUMP_FALSE,exhausted),skip=fn.emit(OP.JUMP);fn.patch(close);
 			const kind=fn.register(node);fn.emit(OP.MOVE,kind,frame.kind);const normal=this.isMode(fn,{mode:kind},0,node),abrupt=fn.emit(OP.JUMP_FALSE,normal);fn.emit(OP.CONST,kind,this.compiler.constant(3));fn.patch(abrupt);this.close(fn,record,{...frame,kind},node);fn.patch(skip);
 		});

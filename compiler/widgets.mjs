@@ -36,8 +36,6 @@ export function attachCanvasReferences(compiler) {
 
 export function nativeWidget(compiler, node, parent, api, decodeText) {
 	if (!api || api.module !== '@uvm/widgets' || !Object.hasOwn(WIDGET_DEFINITIONS, api.name)) return false;
-	compiler.requireRichWidgets(node);
-	compiler.minimumVersion = Math.max(compiler.minimumVersion, 19);
 	const definition = WIDGET_DEFINITIONS[api.name];
 	const opening = ts.isJsxElement(node) ? node.openingElement : node;
 	if (opening.typeArguments?.length) compiler.fail(opening, 'Native widgets do not accept type arguments');
@@ -96,7 +94,6 @@ export function nativeWidget(compiler, node, parent, api, decodeText) {
 		config.height ??= style.height ?? 160;
 		if (!Object.hasOwn(suppliedStyle, 'width')) style = { ...style, width: config.width };
 		if (!Object.hasOwn(suppliedStyle, 'height')) style = { ...style, height: config.height };
-		compiler.minimumVersion = Math.max(compiler.minimumVersion, video ? 31 : 30);
 		const symbol = compiler.resolveSymbol(reference);
 		compiler.canvasReferences ??= [];
 		if (compiler.canvasReferences.some(ref => ref.symbol === symbol)) compiler.fail(reference, 'A Canvas ref can attach to only one Canvas');

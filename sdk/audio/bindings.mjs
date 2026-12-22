@@ -21,8 +21,8 @@ const definitions = [
 ];
 export const NATIVE_BINDINGS = Object.freeze(definitions.map(([name, id, parameters, result]) => ({
 	source: source('./native.d.ts'), export: name, id: 'silicts.audio.' + id, version: name === 'encodedInfo' ? 2 : 1,
-	minimumVersion: 28, parameters, result, asynchronous: true, effect: 'audio', handles, hardware: ['audio'],
+	parameters, result, asynchronous: true, effect: 'audio', handles, hardware: ['audio'],
 })).concat([{
 	source: source('./native.d.ts'), export: 'isSimulated', id: 'silicts.audio.isSimulated', version: 1,
-	minimumVersion: 28, parameters: [], result: 'boolean', effect: 'audio', hardware: ['audio'],
+	parameters: [], result: 'boolean', effect: 'audio', hardware: ['audio'],
 }]));

@@ -54,7 +54,6 @@ export class LibraryLanguage {
 	use(fn, node, mutable = true) {
 		if (mutable && fn.pure) fn.fail(node, 'Reactive bindings cannot access mutable objects, arrays, or indirect library calls');
 		if (mutable) fn.effectful = true;
-		this.compiler.minimumVersion = Math.max(this.compiler.minimumVersion, 13);
 	}
 	op(fn, operation, values, node, mutable = operation < 32) {
 		this.use(fn, node, mutable);
@@ -652,7 +651,6 @@ export class LibraryLanguage {
 			if(this.compiler.collectionLanguage?.protocol?.protocols) {
 				const symbols=this.op(helper,223,[input],node);
 				keys=this.op(helper,VALUE.CONCAT,[keys,symbols],node);
-				this.compiler.minimumVersion=Math.max(this.compiler.minimumVersion,34);
 			}
 			// KEYS and CONCAT both produce fresh arrays. Only their length is
 			// known here. Reads of the original object's values stay dynamic.
@@ -1239,7 +1237,7 @@ export class LibraryLanguage {
 		if(this.global(receiver,'Object')) {
 			const operations={keys:[VALUE.KEYS,1,1],getPrototypeOf:[VALUE.GET_PROTO,1,1],setPrototypeOf:[VALUE.SET_PROTO,2,2],create:[132,1,1],hasOwn:[48,2,2]};
 			if(name==='assign') {if(!args.length)fn.fail(node,'Object.assign requires a target');const all=args.map(arg=>fn.expression(arg));for(const source of all.slice(1))this.copyObject(fn,all[0],source,node);return all[0];}
-			if(operations[name]) {const [op,min,max]=operations[name]; if(op===132)this.compiler.minimumVersion=Math.max(this.compiler.minimumVersion,32); return this.op(fn,op,values(min,max),node);}
+			if(operations[name]) {const [op,min,max]=operations[name]; return this.op(fn,op,values(min,max),node);}
 		}
 		if(this.global(receiver,'Array')&&name==='isArray')return this.op(fn,47,values(1,1),node,false);
 		if(this.string(type)) {

@@ -18,7 +18,7 @@ export class SoundTypes {
 	constructor(checker, options = {}) {
 		this.checker = checker;
 		this.machine = options.machineReport;
-		this.literalLanguage = new PrimitiveLanguage({ checker, profile: options.profile, target: options.target ?? 'esp32s3', sdk: true, minimumVersion: 0, fail: (_node, message) => { throw new Error(message); } });
+		this.literalLanguage = new PrimitiveLanguage({ checker, profile: options.profile, target: options.target ?? 'esp32s3', sdk: true, fail: (_node, message) => { throw new Error(message); } });
 		this.primitiveFile = normalPath(options.primitiveFile ?? fileURLToPath(new URL('../sdk/primitives.d.ts', import.meta.url)));
 		this.trustedIntrinsics = options.trustedIntrinsics ?? new Map();
 		this.workerContracts = new WeakMap();

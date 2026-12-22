@@ -211,7 +211,7 @@ export function packedCallback(language, fn, name, object, node, expression, vie
 	if (needsFirst) {
 		const missing = fn.emit(OP.JUMP_FALSE, seen), done = fn.emit(OP.JUMP); fn.patch(missing);
 		const error = lib.op(fn, 133, [fn.loadConstant('Reduce of empty array with no initial value', node)], node);
-		compiler.minimumVersion = Math.max(compiler.minimumVersion, 34); fn.emit(OP.THROW, error); fn.patch(done);
+		fn.emit(OP.THROW, error); fn.patch(done);
 	}
 	if (name === 'filter') {
 		const output = fn.register(node), full = fn.register(node); fn.emit(OP.MOVE, output, result); fn.emit(OP.EQ, full, used, length);

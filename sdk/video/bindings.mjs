@@ -16,4 +16,4 @@ export const NATIVE_BINDINGS = Object.freeze([
  ['finishFramer', ['jpegFramerHandle'], 'string', false],
  ['closeFramer', ['jpegFramerHandle'], 'void', false],
 ].map(([name, parameters, result, asynchronous]) => ({ source: source('./native.d.ts'), export: name,
- id: 'silicts.video.jpeg.' + name, version: 1, minimumVersion: 31, parameters, result, asynchronous, handles, effect: 'video' })));
+ id: 'silicts.video.jpeg.' + name, version: 1, parameters, result, asynchronous, handles, effect: 'video' })));

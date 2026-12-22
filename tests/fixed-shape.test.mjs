@@ -16,8 +16,8 @@ test('the package encoder and compiler reject implicit legacy and mismatched pro
 		assert.throws(() => encodePackage({ packageVersion }), /Expected a UVM40 program/);
 		assert.throws(() => compileSource('console.log(1)', { packageVersion }), /Package version must be 40/);
 	}
-	assert.throws(() => encodePackage({ minimumVersion: 38 }), /Expected a UVM40 program/);
-	assert.throws(() => encodePackage({ packageVersion: 40, minimumVersion: 41 }), /Expected a UVM40 program/);
+	assert.throws(() => encodePackage({ packageVersion: 38 }), /Expected a UVM40 program/);
+	assert.throws(() => encodePackage({}), /Expected a UVM40 program/);
 });
 
 test('AOT and firmware reject stale package headers before building', async t => {
