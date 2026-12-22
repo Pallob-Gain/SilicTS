@@ -187,6 +187,16 @@ test('automatic stack allocation covers bounded recursion and deferred indirect 
 	assert.equal(indirect.allocationBytes % 256, 0);
 });
 
+test('a joined async child adds its caller frame below the bounded depth', () => {
+	const calls = operand => plan([['uvm_aot_fn_0', 32]], `define i32 @uvm_aot_fn_0(ptr %ctx) {\n %x = call i32 @uvm_aot_async_call(ptr %ctx, i32 4, i32 ${operand}, i32 0)\n ret i32 %x\n}\n`);
+	const ordinary = calls(0), joined = calls(2147483648), placed = calls(2147483648 + 1073741824);
+	assert.equal(ordinary.maxCallDepth, 32);
+	for (const stack of [joined, placed]) {
+		assert.equal(stack.maxCallDepth, 33);
+		assert.equal(stack.maximumPathBytes - ordinary.maximumPathBytes, 32 + ordinary.transitionReserveBytes);
+	}
+});
+
 test('missing target metadata and excessive calculated allocations fail instead of guessing', () => {
 	const llvm = 'define i32 @uvm_aot_fn_0(ptr %ctx) {\n %x = call i32 @uvm_aot_fn_0(ptr %ctx)\n ret i32 %x\n}\n';
 	assert.throws(() => plan([['other', 32]], llvm), /Missing.*target stack frame/);
@@ -310,6 +320,11 @@ test('outlined await continuations charge the largest live branch and the resume
 		base + 240 + 96 + 128 + 64);
 	assert.equal(cost([machine('await_repeat_fast', 320), machine('refresh_repeat_window', 80)]), 48 + 320 + 80);
 	assert.equal(cost([machine('decline_before_turn', 320)]), 48 + 96 + 320);
+	// Taking a turn returns first. Leaving it replaces the owner check.
+	const taken = [...discard, machine('take_parent_turn', 304), machine('leave_first_turn', 64)];
+	assert.equal(cost(taken), 48 + 96 + 64 + 128 + 304);
+	assert.equal(cost([...taken, ['_ZN11uvm_runtime8Function17release_suspended17hdeadbeefE', 256]]),
+		48 + 96 + 64 + 128 + 32 + 64 + 256);
 	const pair = [machine('await_with_payload', 48), machine('async_operation', 80),
 		machine('async_value', 128), machine('park_dense_pair', 192),
 		['_ZN11uvm_runtime11async_state9Scheduler19register_dense_pair17hdeadbeefE', 96],

@@ -2,6 +2,10 @@
 // Native stack frames come from the optimized target object, never TS local counts.
 
 const MAX_CALL_DEPTH = 32;
+// Bit 31 of the opcode 41 operand marks a joined child. It can take over its
+// caller's turn and restart the logical depth above the caller's native frame.
+const joinedCall = /@uvm_aot_async_call\(ptr %ctx, i32 \d+, i32 (\d+),/g;
+const joinsChild = llvm => [...llvm.matchAll(joinedCall)].some(match => Number(match[1]) >= 2 ** 31);
 const MAX_STACK_BYTES = 128 * 1024;
 const align = (value, boundary = 256) => Math.ceil(value / boundary) * boundary;
 
@@ -243,22 +247,25 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 	const release = size('release_at_suspension') + size('release_suspended');
 	const dense = size('park_dense_pair') + Math.max(release, size('enqueue_await'),
 		size('register_dense_pair') + Math.max(size('register_private_parent'), size('commit_private_wait')));
-	const parked = size('async_value') + Math.max(size('detach_await'), size('pack_child') + pack,
+	const parked = Math.max(size('async_value'), size('park_general_await')) + Math.max(size('detach_await'), size('pack_child') + pack,
 		size('suspend') + Math.max(size('dense'), pack), size('enqueue_await'), size('release_suspended'));
-	const advance = size('advance_await') + size('check_resumed_owner');
+	// Leaving the first turn unwinds before the resumed owner is checked.
+	const advance = size('advance_await') + Math.max(size('check_resumed_owner'),
+		size('leave_first_turn') + size('park_taken_parent') + release);
 	const resume = size('continue_await') + advance;
 	const finishReady = size('finish_ready_await') + resume;
 	// Lone owners advance directly. Repeats and shared/masked discards
 	// are alternatives. Queue admission unwinds before the continuation.
 	const transition = size('consume_scalar_transition') + size('consume_ready_await') + size('has_ready_microtask');
+	const handover = size('take_parent_turn') + size('take_turn') + size('has_ready_microtask');
 	const repeat = size('consume_repeated_discard') + Math.max(transition, size('advance_stable_pair_wide'));
-	const discard = size('resume_discard_await') + Math.max(advance,
+	const discard = size('resume_discard_await') + Math.max(advance, handover,
 		size('continue_repeated_discard') + Math.max(repeat, resume),
 		size('resume_shared_or_masked_discard') + Math.max(transition, finishReady));
-	const immediate = size('resume_ready_await') + Math.max(finishReady, repeat,
+	const immediate = size('resume_ready_await') + Math.max(finishReady, repeat, handover,
 		size('consume_immediate') + size('has_ready_microtask'));
 	// Paired and ordinary sites probe once, before entering await_general.
-	const probe = size('await_repeat_fast') + Math.max(size('refresh_repeat_window'),
+	const probe = size('await_repeat_fast') + Math.max(size('refresh_repeat_window'), size('admit_repeat'),
 		size('copy_repeat_result'), size('advance_stable_pair_wide'));
 	const payload = size('await_with_payload') + size('async_operation') + Math.max(immediate, parked, dense);
 	const awaitCost = Math.max(probe, size('await_general') + Math.max(
@@ -343,6 +350,7 @@ export function firmwareThreadStacks({ llvm, object, runtimeArchive, mode = 'aot
 	const indirect = functions.some(fn => fn.indirect);
 	const callPaths = callHelperPaths(llvm, runtimeFrames, mode, indirect);
 	const runtimeReserveBytes = align(24576 + Math.max(runtimeFrameMaximum, ...Object.values(callPaths)));
+	const callDepth = MAX_CALL_DEPTH + Number(mode === 'aot' && joinsChild(llvm));
 	let applicationBytes;
 	if (mode === 'vm') {
 		// Opcode 33 recursively enters interpret. AOT may erase that edge
@@ -351,10 +359,10 @@ export function firmwareThreadStacks({ llvm, object, runtimeArchive, mode = 'aot
 		// interpreter frame when its metadata was available.
 		const frame = transitionFrames.interpret || 2048;
 		const edge = indirect ? Math.max(frame, transitionReserveBytes) : frame;
-		applicationBytes = frame + (MAX_CALL_DEPTH - 1) * edge;
+		applicationBytes = frame + (callDepth - 1) * edge;
 	} else {
 		let costs = functions.map(fn => fn.frameBytes);
-		for (let depth = 1; depth < MAX_CALL_DEPTH; depth++) {
+		for (let depth = 1; depth < callDepth; depth++) {
 			const largest = Math.max(...costs);
 			costs = functions.map(fn => fn.frameBytes + (fn.indirect
 				? largest + transitionReserveBytes
@@ -370,7 +378,7 @@ export function firmwareThreadStacks({ llvm, object, runtimeArchive, mode = 'aot
 	if (allocationBytes > MAX_STACK_BYTES) throw new Error(`Automatically calculated thread stack ${allocationBytes} exceeds the ${MAX_STACK_BYTES}-byte per-thread limit`);
 	return {
 		format: 'silicts-thread-stacks-v1', mode, analysis: 'target-frames-with-bounded-calls-and-runtime-reserve',
-		maxCallDepth: MAX_CALL_DEPTH, transitionReserveBytes, transitionFrames, abiFrame, runtimeReserveBytes, runtimeFrameMaximum, callPaths,
+		maxCallDepth: callDepth, transitionReserveBytes, transitionFrames, abiFrame, runtimeReserveBytes, runtimeFrameMaximum, callPaths,
 		runtimeMetadataFunctions: runtimeFrames.size, maximumPathBytes, scalarPathBytes, marginPercent: 12.5,
 		allocationBytes, maxStackBytes: MAX_STACK_BYTES, memory: 'internal',
 		functions: functions.map(fn => ({ id: fn.id, frameBytes: fn.frameBytes, indirect: fn.indirect, stackBytes: allocationBytes })),

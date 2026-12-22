@@ -662,6 +662,12 @@ impl Machine<'_> {
             );
             (Registers::from(slots), strings, None)
         };
+        if joined {
+            // The next instruction awaits this call. Offer the child the turn.
+            let frame = if caller.is_none() { Some(self.take_registers()) } else { None };
+            let (function, pc) = (self.function_id, self.failure_pc());
+            self.native.asynchronous.offer_turn(function, pc + 1, self.turn_jobs, frame);
+        }
         self.native.asynchronous.depth += 1;
         let mut child = Machine {
             assets: self.assets,
@@ -705,6 +711,7 @@ impl Machine<'_> {
         let failed_function = child.failure_function();
         let failed_pc = child.failure_pc();
         let retained_storage = child.retained_storage;
+        let (turn_jobs, frame_strings) = (child.turn_jobs, child.suspended_strings);
         // End the child machine's owner borrows before restoring the
         // caller, including on throw and trap.
         let loan = caller.map(|caller| {
@@ -715,6 +722,24 @@ impl Machine<'_> {
         drop(child);
         if let Some(registers) = loan {
             self.set_registers(registers);
+        }
+        if joined {
+            let (taken, frame) = self.native.asynchronous.return_turn();
+            if let Some(registers) = frame {
+                self.set_registers(registers);
+            }
+            if taken {
+                // Resume in the job that the child left. Its first await
+                // already parked this frame and left any timer root.
+                self.turn_jobs = turn_jobs;
+                self.base_depth = 0;
+                self.invocation.register_strings = frame_strings;
+                #[cfg(feature = "threading")]
+                { self.native.asynchronous.awaited_early = status != TRAP; }
+                // In queue order this frame had executed its await before
+                // the child could fail.
+                if status == TRAP { self.account(1); }
+            }
         }
         if inherit_bound && (!asynchronous || status == SUSPENDED) {
             // Dropping the child frame can only release roots, leaving an upper
@@ -1151,7 +1176,7 @@ impl Machine<'_> {
     #[inline]
     fn await_storage_fits(&self) -> bool {
         self.retained_storage.is_some_and(|owner|
-            *self.live_strings + self.invocation.register_strings + owner
+            *self.live_strings + self.invocation.register_strings + self.suspended_strings + owner
                 + self.native.external_retained_storage_bytes() <= MAX_STRING_STORAGE_BYTES)
     }
 
@@ -1223,8 +1248,10 @@ impl Machine<'_> {
     // poll is a no-op while no managed node or pressure request appears.
     #[inline(always)]
     pub(super) fn await_operation(&mut self, a: usize, b: usize, c: usize, quiet: bool) -> i32 {
+        // A caller whose child took its turn already passed this check, at
+        // the child's first await. Its lock state then was the same.
         #[cfg(feature = "threading")]
-        if self.native.threading.holds_lock() {
+        if !std::mem::take(&mut self.native.asynchronous.awaited_early) && self.native.threading.holds_lock() {
             return self.trap(typed::panic::LOCKED_AWAIT);
         }
         // On a decline the native caller spills once, then enters the
@@ -1247,10 +1274,11 @@ impl Machine<'_> {
     // return to their callers first, even for an already fulfilled input.
     // The next job can reuse the current native frame iff nothing precedes it.
     #[inline]
-    fn ready_owner(&mut self) -> bool {
+    fn ready_owner(&mut self, operand: Option<(usize, usize)>) -> bool {
         self.repeat_admitted = false;
-        if self.turn_jobs == 0 || self.completion.is_none() || !self.suspended.is_empty()
-            || self.native.asynchronous.tasks.len() >= async_state::MAX_ASYNC
+        if self.turn_jobs == 0 && !self.take_parent_turn(operand)
+            || self.completion.is_none() || !self.suspended.is_empty()
+            || self.native.asynchronous.tasks_full()
         {
             #[cfg(feature = "profiling")]
             self.native.asynchronous.await_profile.record(if self.turn_jobs == 0 {
@@ -1267,13 +1295,59 @@ impl Machine<'_> {
         true
     }
 
+    // A joined child runs before its caller's first job boundary. When its
+    // own next job would directly follow the two registrations, run it here.
+    // The operand must be one that the ready path accepts, since nothing
+    // may decline once the turn has moved. Without an operand it is a
+    // verified scalar that only the caller's native code holds.
+    #[inline(never)]
+    fn take_parent_turn(&mut self, operand: Option<(usize, usize)>) -> bool {
+        if !self.native.asynchronous.has_private_call() || !self.unbudgeted_native()
+            || !self.suspended.is_empty()
+        {
+            return false;
+        }
+        if let Some((slot, mode)) = operand {
+            let ready = match self.registers.get(slot) {
+                Some(Some(Value::Number(_) | Value::Bool(_) | Value::Primitive(..)
+                    | Value::Undefined | Value::Null)) => true,
+                Some(Some(Value::Promise(promise))) => promise.borrow().fulfilled_uncharged(),
+                Some(Some(root)) => mode != aot::AWAIT_READY_REPEAT && await_reference(root),
+                _ => false,
+            };
+            if !ready { return false; }
+        }
+        let Some(completion) = self.completion.as_ref() else { return false };
+        let Some(jobs) = self.native.asynchronous.take_turn(completion) else { return false };
+        self.turn_jobs = jobs;
+        // The first job boundary releases the caller's dead roots and any
+        // timer callback, after this frame has released its own.
+        self.base_depth = 1;
+        true
+    }
+
+    // Leave everything that precedes the first job of this activation.
+    #[inline(never)]
+    fn leave_first_turn(&mut self) {
+        if self.native.asynchronous.turn_taken() {
+            self.suspended_strings = self.native.asynchronous.park_taken_parent(
+                self.functions, self.registers.caller_prefix(), self.suspended_strings,
+            );
+        }
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
+        if self.native.asynchronous.timer_root.is_some() {
+            self.leave_timer_root();
+        }
+        self.base_depth = 0;
+    }
+
     // A verified discarded scalar is never materialized on the ready edge.
     // Keep this first-site path independent of Promise payload extraction,
     // frame detachment and queue construction. The ordinary opcode preflight
     // has already checked collection pressure and lock ownership.
     #[inline(always)]
     fn resume_discard_await(&mut self, destination: usize, packed: usize, mode: usize, quiet: bool) -> i32 {
-        if !self.ready_owner() { return aot::SCALAR_DECLINED; }
+        if !self.ready_owner(None) { return aot::SCALAR_DECLINED; }
         let pc = self.failure_pc();
         if !self.unbudgeted_native() {
             #[cfg(feature = "profiling")]
@@ -1370,14 +1444,14 @@ impl Machine<'_> {
 
     fn resume_ready_await(&mut self, destination: usize, packed: usize, mode: usize) -> Result<i32> {
         if self.native.asynchronous.joining_private() {
-            if !self.ready_owner() { return Ok(aot::SCALAR_DECLINED); }
+            if !self.ready_owner(None) { return Ok(aot::SCALAR_DECLINED); }
             let Some(value) = self.native.asynchronous.consume_immediate() else { return Ok(aot::SCALAR_DECLINED) };
             #[cfg(feature = "profiling")]
             self.native.asynchronous.await_profile.record(AwaitOutcome::NewSite);
             return Ok(self.finish_ready_await(self.failure_pc(), destination, packed, mode, value));
         }
         let operand = if mode & aot::AWAIT_READY_WINDOW != 0 { packed & 255 } else { packed };
-        if !self.ready_owner() { return Ok(aot::SCALAR_DECLINED); }
+        if !self.ready_owner(Some((operand, mode))) { return Ok(aot::SCALAR_DECLINED); }
         let pc = self.failure_pc();
         let scheduler = &mut self.native.asynchronous;
         let input = register(&self.registers, operand)?;
@@ -1503,9 +1577,8 @@ impl Machine<'_> {
         self.turn_jobs -= 1;
         #[cfg(feature = "profiling")]
         self.native.profiler.leave();
-        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
         if self.base_depth != 0 {
-            self.leave_timer_root();
+            self.leave_first_turn();
         }
         if let Err(error) = between_jobs(self.native) {
             self.set_failure(0, 0);
@@ -1545,7 +1618,7 @@ impl Machine<'_> {
         self.native.asynchronous.await_profile.finish(AwaitPhase::Collector, start);
         #[cfg(feature = "profiling")]
         let start = AwaitStamp::start();
-        let active = *self.live_strings + self.invocation.register_strings;
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         if active + self.native.retained_storage_bound(&mut self.retained_storage) > MAX_STRING_STORAGE_BYTES
             && active + self.native.refresh_retained_storage_bound(&mut self.retained_storage) > MAX_STRING_STORAGE_BYTES
         {
@@ -1590,7 +1663,7 @@ impl Machine<'_> {
             return false;
         }
         let Some(completion) = self.completion.as_ref() else { return false };
-        let child = self.turn_jobs == 0;
+        let child = self.native.asynchronous.calling_private(completion);
         // An oversized child may prefer packing. A small parent behind a
         // dense child always becomes a boxed slice, even when an earlier
         // synchronous call grew its arena beyond the current frame.
@@ -1829,7 +1902,7 @@ impl Machine<'_> {
                 let Some(completion) = self.completion.clone() else {
                     return Err("await requires an async frame".into());
                 };
-                if self.native.asynchronous.tasks.len() >= async_state::MAX_ASYNC {
+                if self.native.asynchronous.tasks_full() {
                     return Err("suspended async task limit exceeded (256)".into());
                 }
                 let input = register(&self.registers, b)?;
@@ -3301,6 +3374,8 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
         if uvm_aot_resume_pc(ctx) == 0 {
             if uvm_aot_tick(ctx, 1, 0) != OK { return TRAP; }
             let m = &mut *ctx.cast::<Machine<'_>>();
+            // This test covers the queued transfer of both frames.
+            m.native.asynchronous.withhold_turn();
             if matches!(m.registers.first(), Some(Some(Value::Number(_)))) {
                 return uvm_aot_return(ctx, 0);
             }
@@ -3445,6 +3520,229 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
             }
             _ => unreachable!(),
         }
+    }
+}
+
+// Run package code through the native helpers, as compiled fast code would.
+#[cfg(test)]
+mod joined_turn {
+    use super::*;
+    use crate::aot::*;
+    use crate::tests::{function, instruction as op};
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Mode { Ordinary, Withheld, Taken }
+    // Function, PC, charged bytes and owners of a root that dies in the caller.
+    type Event = (usize, usize, usize, usize);
+    thread_local! {
+        static MODE: Cell<Mode> = const { Cell::new(Mode::Ordinary) };
+        static JOBS: Cell<u16> = const { Cell::new(0) };
+        static TAKEN: Cell<usize> = const { Cell::new(0) };
+        static TRACE: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+        static ROOT: RefCell<Option<Rc<RefCell<Value>>>> = const { RefCell::new(None) };
+    }
+    const TRAP_NOW: u8 = 250;
+    const CANCELLED_AWAIT: usize = 99;
+
+    unsafe extern "C" fn run(ctx: *mut Context) -> i32 {
+        let mut pc = uvm_aot_resume_pc(ctx) as usize;
+        loop {
+            let m = &mut *ctx.cast::<Machine<'_>>();
+            let functions = m.functions;
+            let id = m.function_id;
+            let code = &functions[id].code;
+            let i = &code[pc];
+            m.set_failure(id, pc);
+            m.account(1);
+            // The caller's await runs earlier in queue order and has no
+            // effect of its own there.
+            if (id, pc) != (0, 2) {
+                let bytes = *m.live_strings + m.invocation.register_strings + m.suspended_strings
+                    + m.native.retained_storage_bytes();
+                let owners = ROOT.with_borrow(|root| Rc::strong_count(root.as_ref().unwrap()));
+                TRACE.with_borrow_mut(|trace| trace.push((id, pc, bytes, owners)));
+            }
+            let mode = MODE.get();
+            let status = match i.opcode {
+                41 => {
+                    let private = mode != Mode::Ordinary && id == 0;
+                    if id == 0 && JOBS.get() != 0 { m.turn_jobs = JOBS.get(); }
+                    let flags = if private { PRIVATE_ASYNC_CALL } else { 0 };
+                    uvm_aot_async_call(ctx, i.a as u32, (i.b | flags) as u32, i.c as u32)
+                }
+                42 => {
+                    if i.c == CANCELLED_AWAIT { m.native.system.control.cancel(); }
+                    if id == 1 && pc == 0 && mode == Mode::Withheld { m.native.asynchronous.withhold_turn(); }
+                    let before = m.native.asynchronous.turn_taken();
+                    let status = uvm_aot_await(ctx, i.a as u32, i.b as u32, 0);
+                    let m = &*ctx.cast::<Machine<'_>>();
+                    if !before && m.native.asynchronous.turn_taken() {
+                        TAKEN.set(TAKEN.get() + 1);
+                        assert!(id == 1 && status != SUSPENDED);
+                        assert_eq!((m.base_depth, m.resume), (0, pc + 1));
+                    }
+                    status
+                }
+                16 => return uvm_aot_return(ctx, i.a as u32),
+                27 => return uvm_aot_throw(ctx, i.a as u32),
+                TRAP_NOW => return m.trap("stopped"),
+                _ => unreachable!(),
+            };
+            if status != OK { return status; }
+            pc += 1;
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct Outcome {
+        trace: Vec<Event>,
+        polls: usize,
+        failure: Option<(String, usize)>,
+        settled: Option<String>,
+        instructions: u64,
+        clock: u64,
+        allocations: u64,
+        owners: usize,
+    }
+
+    // The caller holds r0 = 7, r1 = "text", r4 = "live" and r5 = a dead cell.
+    fn case(mode: Mode, child: &[crate::Instruction], width: usize, timer: bool, jobs: u16) -> Outcome {
+        let mut parent = function(vec![
+            op(42, 3, 0, 0), op(41, 2, 1, 2 << 16), op(42, 3, 2, 0), op(16, 3, 0, 0),
+        ], 6);
+        parent.arity = 6;
+        parent.captures = if timer { 6 } else { 0 };
+        parent.suspension_masks = vec![SuspendMask { pc: 2, first: 0, dead: 1 << 2 | 1 << 5 }].into_boxed_slice();
+        let mut callee = function(child.to_vec(), width);
+        callee.arity = 2;
+        let mut peer = function(vec![op(42, 0, 0, 0), op(16, 0, 0, 0)], 1);
+        peer.arity = 1;
+        let mut package = crate::tests::fixture();
+        package.functions = vec![parent, callee, peer];
+        for f in &mut package.functions { f.is_async = true; f.modern_values = true; }
+        let abi = unsafe { CompiledProgram::new(0, vec![run; 3]) };
+
+        let root = Rc::new(RefCell::new(Value::Null));
+        ROOT.set(Some(root.clone()));
+        MODE.set(mode);
+        JOBS.set(jobs);
+        TRACE.with_borrow_mut(Vec::clear);
+        let inputs = vec![Value::Number(7.), Value::String("text".into()), Value::Null, Value::Null,
+            Value::String("live".into()), Value::Cell(root.clone())];
+        let (mut native, mut metrics) = (NativeState::default(), Metrics::default());
+        let mut completion = None;
+        if timer {
+            let callback = native.asynchronous
+                .callable(async_state::Callable::Function { function: 0, captures: inputs }).unwrap();
+            native.asynchronous.timer(callback, 1., false).unwrap();
+            native.asynchronous.timers[0].deadline = std::time::Instant::now();
+        } else {
+            execute_arguments(&package.functions, 0, &inputs, &[], &[], &mut [], &mut [], 0,
+                &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi)).unwrap();
+            drop(inputs);
+            completion = Some(native.asynchronous.tasks[0].completion.clone());
+        }
+        let (mut polls, mut failure) = (0, None);
+        while failure.is_none() && (polls == 0 || !native.asynchronous.tasks.is_empty()) {
+            polls += 1;
+            assert!(polls < 16);
+            failure = poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi))
+                .err().map(|e| (format!("{:?} in {}", e.error, e.function), e.pc));
+        }
+        assert!(native.asynchronous.timer_root.is_none());
+        if failure.is_none() {
+            assert_eq!(native.asynchronous.promise_count(), native.asynchronous.promises.len());
+        }
+        let (allocations, mut clock) = native.asynchronous.counts();
+        // A trap ends the mount before the caller's registration tick.
+        if failure.as_ref().is_some_and(|(error, _)| error.starts_with("Trap")) { clock = 0; }
+        drop(native);
+        ROOT.set(None);
+        Outcome {
+            trace: TRACE.take(), polls, failure,
+            settled: completion.map(|p| format!("{:?}", async_state::settlement(&p))),
+            instructions: metrics.instructions, clock, allocations, owners: Rc::strong_count(&root),
+        }
+    }
+
+    #[test]
+    fn joined_child_in_its_callers_turn_matches_the_queued_order() {
+        let call = op(41, 3, 2, 1 << 16);
+        let programs: [(&str, bool, Vec<crate::Instruction>); 11] = [
+            ("scalar", true, vec![op(42, 2, 0, 0), op(42, 2, 2, 0), op(16, 2, 0, 0)]),
+            ("throw", true, vec![op(42, 2, 0, 0), op(27, 2, 0, 0)]),
+            ("trap", true, vec![op(42, 2, 0, 0), op(42, 2, 2, 0), op(TRAP_NOW, 0, 0, 0)]),
+            ("cancel", true, vec![op(42, 2, 0, CANCELLED_AWAIT), op(16, 2, 0, 0)]),
+            ("string", true, vec![op(42, 2, 0, 0), op(16, 1, 0, 0)]),
+            // The peer is ahead of the child, then behind it.
+            ("early peer", false, vec![call.clone(), op(42, 2, 0, 0), op(16, 2, 0, 0)]),
+            ("late peer", true, vec![op(42, 2, 0, 0), call.clone(), op(42, 2, 2, 0), op(16, 2, 0, 0)]),
+            ("outrun peer", true, vec![op(42, 2, 0, 0), call.clone(), op(16, 2, 0, 0)]),
+            ("joined peer", true, vec![op(42, 2, 0, 0), call.clone(), op(42, 2, 3, 0), op(27, 2, 0, 0)]),
+            ("adoption", true, vec![op(42, 2, 0, 0), call.clone(), op(16, 3, 0, 0)]),
+            // A string operand keeps its quota on the ordinary path.
+            ("string operand", false, vec![op(42, 2, 1, 0), op(16, 0, 0, 0)]),
+        ];
+        for (name, takes, child) in &programs {
+            for width in [4, 40] {
+                for timer in [false, true] {
+                    for jobs in [0, 1, 2, 3] {
+                        let what = format!("{name}, {width} slots, timer {timer}, {jobs} jobs");
+                        let withheld = case(Mode::Withheld, child, width, timer, jobs);
+                        TAKEN.set(0);
+                        let taken = case(Mode::Taken, child, width, timer, jobs);
+                        assert_eq!(TAKEN.get(), usize::from(*takes), "{what}");
+                        assert_eq!(taken, withheld, "{what}");
+                        // A real Promise differs only in its managed node.
+                        let ordinary = case(Mode::Ordinary, child, width, timer, jobs);
+                        assert_eq!((&taken.failure, &taken.settled, taken.polls, taken.instructions, taken.clock),
+                            (&ordinary.failure, &ordinary.settled, ordinary.polls, ordinary.instructions,
+                                ordinary.clock), "{what}");
+                        let order = |o: &Outcome| o.trace.iter().map(|e| (e.0, e.1)).collect::<Vec<_>>();
+                        assert_eq!(order(&taken), order(&ordinary), "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_taken_turn_needs_an_idle_queue_and_room_for_both_registrations() {
+        let mut native = NativeState::default();
+        let s = &mut native.asynchronous;
+        let parent = s.promise().unwrap();
+        assert!(s.take_turn(&parent).is_none() && !s.turn_taken() && !s.tasks_full());
+        assert!(s.start_private(&parent));
+        // Not offered, offered without jobs, then to a different owner.
+        assert!(s.take_turn(&parent).is_none());
+        s.offer_turn(0, 1, 0, None);
+        assert!(s.take_turn(&parent).is_none());
+        s.offer_turn(0, 1, 5, None);
+        let stranger = Rc::new(RefCell::new(async_state::Promise {
+            state: async_state::PromiseState::Pending { clock: None, handled: false }, order: 0,
+        }));
+        assert!(s.take_turn(&stranger).is_none());
+        let task = |ready_order| async_state::Task {
+            function: 0, registers: Default::default(), pc: 1, await_pc: 0, destination: 0,
+            ready_order, registered_order: 1, waiting: Some(stranger.clone()), completion: stranger.clone(),
+        };
+        s.enqueue_await(task(1), None);
+        assert!(s.take_turn(&parent).is_none());
+        s.tasks.clear();
+        while s.tasks.len() < async_state::MAX_ASYNC - 2 { s.enqueue_await(task(0), None); }
+        s.forget_discard_proof();
+        assert!(s.take_turn(&parent).is_none());
+        s.tasks.clear();
+        assert_eq!(s.take_turn(&parent), Some(5));
+        assert!(s.turn_taken() && s.take_turn(&parent).is_none());
+        // The waiting caller still occupies one of the task slots.
+        while s.tasks.len() < async_state::MAX_ASYNC - 1 {
+            assert!(!s.tasks_full());
+            s.enqueue_await(task(0), None);
+        }
+        assert!(s.tasks_full());
+        assert!(matches!(s.return_turn(), (true, None)));
     }
 }
 

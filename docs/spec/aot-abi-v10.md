@@ -580,6 +580,24 @@ the Promise at its original registry position. Charge one Promise slot
 throughout. The link is not a managed node. Count its allocation only
 if the Promise materializes. Clear the link on teardown.
 
+A joined child can run its first resumption without parking. This needs
+an operand that is already settled and carries no string charge, no
+runnable microtask, an unbudgeted native frame, a remaining owner job and
+room for both registrations. In queue order the child would then park,
+the caller would park at its verified next instruction, and the child
+would be the next job. The child instead takes the caller's remaining
+jobs and continues in place. The first job boundary releases the dead
+slots of the child, then those of the caller by its suspension mask, then
+a timer callback, before the platform and control checks. The caller
+counts as one parked task until its own await registers. The child
+returns the remaining jobs with its result. Only the tick of the caller's
+registration moves. Its ready order still follows the child's settlement,
+and no other job can share either order. A trap charges the caller's await,
+which queue order had already executed. Depth restarts at the child, so
+the stack planner adds one native frame for the caller. A child takes one
+turn at most, and its own async callees park as before. Any failed
+condition leaves both frames on the queued path.
+
 A child with at most 256 registers can save a single surviving scalar
 with its index and the frame length. Mixed sparse frames reserve their
 live lanes before transferring any ownership. A dense mix of canonical

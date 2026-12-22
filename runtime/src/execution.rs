@@ -18,7 +18,7 @@ impl Package {
 
 #[path = "frame_arena.rs"]
 mod frame_arena;
-use frame_arena::Registers;
+pub(super) use frame_arena::Registers;
 
 struct SuspendedFrame {
     function: usize,

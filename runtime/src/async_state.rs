@@ -248,6 +248,11 @@ pub(super) struct Promise {
 const _: () = assert!(std::mem::size_of::<Promise>() <= std::mem::size_of::<Value>() + 16);
 
 impl Promise {
+    // An await of this Promise is ready and transfers no quota charge.
+    pub fn fulfilled_uncharged(&self) -> bool {
+        self.ready() && !matches!(self.state, PromiseState::Rejected { .. }) && self.direct_bytes() == 0
+    }
+
     fn direct_bytes(&self) -> usize {
         match &self.state {
             PromiseState::String { value, .. } => value.byte_len(),
@@ -980,6 +985,20 @@ impl QueueClock {
 struct PrivateCall {
     owner: Rc<RefCell<Promise>>,
     phase: PrivatePhase,
+    parent: ParentTurn,
+}
+
+// The caller's owner turn while its joined child runs. The next instruction
+// of the caller waits for the child, so nothing else can use the turn.
+#[derive(Default)]
+struct ParentTurn {
+    function: usize,
+    await_pc: usize,
+    // Zero until the caller offers its turn.
+    jobs: u16,
+    taken: bool,
+    // A separately allocated child borrows its caller's frame from here.
+    frame: Option<super::execution::Registers>,
 }
 
 enum PrivatePhase {
@@ -1024,6 +1043,9 @@ pub(super) struct Scheduler {
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
     next_timer: u64,
     clock: Rc<QueueClock>,
+    // The running caller's next await already passed its lock check.
+    #[cfg(feature = "threading")]
+    pub(super) awaited_early: bool,
     pub depth: usize,
     /// Monotonic milliseconds passed to the current frame's callbacks.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
@@ -1216,8 +1238,75 @@ impl Scheduler {
         // registration sweep would release nothing. The link itself is
         // not a managed node until an outcome has to be reified.
         self.forget_discard_proof();
-        self.private_call = Some(PrivateCall { owner: parent.clone(), phase: PrivatePhase::Calling });
+        self.private_call = Some(PrivateCall {
+            owner: parent.clone(), phase: PrivatePhase::Calling, parent: ParentTurn::default(),
+        });
         true
+    }
+
+    pub(super) fn offer_turn(
+        &mut self, function: usize, await_pc: usize, jobs: u16,
+        frame: Option<super::execution::Registers>,
+    ) {
+        let link = self.private_call.as_mut().unwrap();
+        debug_assert!(matches!(link.phase, PrivatePhase::Calling));
+        link.parent = ParentTurn { function, await_pc, jobs, taken: false, frame };
+    }
+
+    // The child reached an await whose operand is already settled. In queue
+    // order it would park, its caller would park behind it, and this same
+    // child would be the next job. Let it take that job in place. Every
+    // limit that either registration could hit declines here, and so does an
+    // order close to saturation, where equal orders fall back to positions.
+    pub(super) fn take_turn(&mut self, completion: &Rc<RefCell<Promise>>) -> Option<u16> {
+        if !self.calling_private(completion) || self.clock.high.get() == u32::MAX
+            || self.tasks.len() + 2 > MAX_ASYNC || !self.promise_slot_guaranteed()
+            || self.has_ready_microtask()
+        {
+            return None;
+        }
+        let parent = &mut self.private_call.as_mut().unwrap().parent;
+        if parent.taken || parent.jobs == 0 { return None; }
+        parent.taken = true;
+        Some(parent.jobs)
+    }
+
+    #[cfg(test)]
+    pub(super) fn withhold_turn(&mut self) {
+        if let Some(link) = &mut self.private_call { link.parent.jobs = 0; }
+    }
+
+    #[inline]
+    pub(super) fn turn_taken(&self) -> bool {
+        self.private_call.as_ref().is_some_and(|link|
+            link.parent.taken && matches!(link.phase, PrivatePhase::Calling))
+    }
+
+    // The caller parks at this point of the queue order. Release what its
+    // own suspension would release and return the bytes that survive.
+    pub(super) fn park_taken_parent(
+        &mut self, functions: &[super::Function], prefix: &mut [Option<Value>], strings: usize,
+    ) -> usize {
+        let parent = &mut self.private_call.as_mut().unwrap().parent;
+        let frame = match &mut parent.frame {
+            Some(frame) => &mut **frame,
+            None => prefix,
+        };
+        functions[parent.function].release_at_suspension(parent.await_pc, frame);
+        if strings == 0 { 0 } else { frame.iter().flatten().map(Value::string_bytes).sum() }
+    }
+
+    // End the loan before the caller runs again, whatever the child's status.
+    pub(super) fn return_turn(&mut self) -> (bool, Option<super::execution::Registers>) {
+        let parent = &mut self.private_call.as_mut().unwrap().parent;
+        (parent.taken, parent.frame.take())
+    }
+
+    // A caller whose turn was taken counts as parked before it registers.
+    #[inline(always)]
+    pub(super) fn tasks_full(&self) -> bool {
+        self.tasks.len() >= MAX_ASYNC - 1
+            && self.tasks.len() + usize::from(self.turn_taken()) >= MAX_ASYNC
     }
 
     #[inline]

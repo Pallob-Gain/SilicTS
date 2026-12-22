@@ -9,7 +9,7 @@ import ts from 'typescript';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
-import { ready, timers, storage, rejection, events } from './async-ready-fixtures.mjs';
+import { ready, joined, joinedRejection, timers, storage, rejection, events } from './async-ready-fixtures.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const suffix = process.platform === 'win32' ? '.exe' : '.native';
@@ -75,7 +75,7 @@ async function expectedLogs(source, directory) {
 			};
 		`);
 	}
-	if (source === rejection) {
+	if (source === rejection || source === joinedRejection) {
 		source = "process.on('unhandledRejection', error => console.log(error.message));\n" + source;
 	}
 	return nodeLogs(source, directory);
@@ -84,13 +84,14 @@ async function expectedLogs(source, directory) {
 async function observe(source, directory, executable, args, expected) {
 	if (source === storage) await sample(join((args[0]?.endsWith('.uvm') ? args[0] : executable) + '.storage', 'flash'));
 	const commands = source === events ? 'serial 1 01\nreset\nserial 1 02\n' : '';
-	const stdout = run(executable, args, commands, directory, source === rejection ? 1 : 0);
+	const rejected = source === rejection || source === joinedRejection;
+	const stdout = run(executable, args, commands, directory, rejected ? 1 : 0);
 	const frames = decodeOutput(stdout);
 	const logs = frames.flatMap(frame => frame.logs);
 	for (const frame of frames) {
-		assert.equal(frame.faulted, source === rejection && frame === frames.at(-1), JSON.stringify(frame.failure));
+		assert.equal(frame.faulted, rejected && frame === frames.at(-1), JSON.stringify(frame.failure));
 	}
-	if (source === rejection) {
+	if (rejected) {
 		const failure = frames.at(-1).failure;
 		assert.equal(failure.kind, 'exception');
 		assert.equal(failure.phase, 'async');
@@ -131,7 +132,7 @@ test('the isolated handoff control finishes sixteen timer-driven calls', async t
 });
 
 test('ready await and completion boundaries agree with Node, the interpreter and LLVM', {
-	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 600000,
+	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 900000,
 }, async t => {
 	assert.ok(clang, missing);
 	const output = join(root, 'out');
@@ -141,6 +142,8 @@ test('ready await and completion boundaries agree with Node, the interpreter and
 	let build = process.env.UVM_TEST_AOT_NO_BUILD !== '1';
 	for (const [name, source] of [
 		['T1, T4-T6, T8-T12 ready jobs, adoption, delegation, accessors and ordinary calls', ready],
+		['joined children from startup, resumed and timer turns', joined],
+		['joined child with an unhandled rejection', joinedRejection],
 		['T2, T6, T7 timer roots and sibling cancellation', timers],
 		['T3 native read and ready continuations', storage],
 		['T6 unhandled rejection', rejection],
@@ -151,7 +154,8 @@ test('ready await and completion boundaries agree with Node, the interpreter and
 		const input = join(dir, 'app.uvm');
 		await writeFile(input, compileSource(source, { fileName: join(dir, 'main.ts'), packageVersion: 40, target: 'desktop' }));
 		let reference;
-		for (const opt of ['0', '2']) {
+		const joins = source === joined || source === joinedRejection;
+		for (const opt of joins ? ['2'] : ['0', '2']) {
 			const app = await buildAot({ input, output: join(dir, 'app-' + opt + suffix), clang, opt }, { build, quiet: true });
 			build = false;
 			reference ??= await observe(source, dir, app.runtime, [input], expected);
@@ -161,6 +165,15 @@ test('ready await and completion boundaries agree with Node, the interpreter and
 				const strict = await observe(source, dir, app.output, ['--budget', '10000000'], expected);
 				assert.deepEqual(strict, reference, 'budgeted LLVM');
 			}
+		}
+		// The firmware shape joins private children and repeats scalar awaits.
+		const emitIr = join(dir, 'app-fixed.ll');
+		const fixed = await buildAot({ input, output: join(dir, 'app-fixed' + suffix), clang, opt: '2', fixedShape: true, emitIr }, { build, quiet: true });
+		assert.deepEqual(await observe(source, dir, fixed.output, [], expected), reference, 'fast-only LLVM');
+		if (joins) {
+			const llvm = await readFile(emitIr, 'utf8');
+			const calls = [...llvm.matchAll(/@uvm_aot_async_call\(ptr %ctx, i32 \d+, i32 (\d+),/g)];
+			assert.ok(calls.some(call => Number(call[1]) >= 2 ** 31), 'no joined call');
 		}
 	});
 });
