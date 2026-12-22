@@ -96,7 +96,26 @@ the host. Keep the host responsive while a session runs.
 - Merging these branches found one defect. Two register sharing classes
   had the same number, so unread store results could share slots with
   call arguments. Each class has its own number now.
-- None of the five entries above has a board result yet.
+- NG7 Map and Set. Lookups with a changing `i32` or string key take one
+  flat path and leave the generated code only for a slow case. Inserts
+  of an `i32` key share one path. `for-of` over a Map or Set runs without
+  an iterator object and each row costs one call. Simulated cycles:
+  `set-add-8` 2,430 to 1,230, `map-get-256` 70 to 35, `map-has-256` 47 to
+  23, `map-for-of-256` 91 to 34, `set-for-of-256` 65 to about 27. The
+  image grows by about 5 KB. `growth.ts` and `growth-memory.ts` isolate
+  the cost and the peak memory of growth.
+- Old formats in the runtime. Packages, fixed images and driver records
+  other than the current ones are rejected. The verifier knows only the
+  current instruction set and the unstripped fixed loader is gone. The
+  driver identities of ILI9341, FT6336G and CST816S changed, so packages
+  must be rebuilt. The manifest field `legacyLowering` was always false
+  and is removed with the checks that depended on it.
+- Repairs after these merges. Three proofs no longer recognized code that
+  another branch had changed: a balanced push and pop, native list loops
+  with checked element reads, and combined checks at a function entry.
+  A comparison of the generated code before and after the merges now
+  shows no lost native path in the pinned suites and the examples.
+- None of the seven entries above has a board result yet.
 
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
