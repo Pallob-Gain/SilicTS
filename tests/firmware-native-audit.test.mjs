@@ -146,6 +146,34 @@ test('Xtensa loop backedges can invalidate a first-pass call target', () => {
 	assert.deepEqual(loop('loopnez a2, 4200000f').unresolvedOffsets, [6]);
 });
 
+test('Xtensa callx attribution follows code addresses through their own spill slots only', () => {
+	const map = '(42001010 <uvm_aot_map_get_word>)';
+	const room = symbols.replace('42000000 00000018', '42000000 00000040').replace('42000018 ', '42000040 ');
+	const sample = (between, { slot = 12, literal = map } = {}) => firmwareNativeAudit(ir, room, () => [
+		'42000000: entry a1, 64',
+		'42000003: l32r a3, 42000100 ' + literal,
+		'42000006: s32i.n a3, a1, 12',
+		...[between].flat().map((step, i) => `420000${(9 + 3 * i).toString(16).padStart(2, '0')}: ${step}`),
+		'42000020: l32i.n a8, a1, ' + slot,
+		'42000022: callx8 a8',
+		'42000024: retw.n',
+		'42000040: retw.n',
+	].join('\n')).bodies.uvm_aot_fn_1;
+	const found = body => body.unresolvedTransfers === 0 && body.calls.uvm_aot_map_get_word.linkedOffsets.includes(34);
+	// Registers may change, and calls leave the caller's own frame alone.
+	assert.ok(found(sample(['movi.n a3, 1', 's32i a2, a1, 8', 's32i.n a2, a1, 16', 's8i a2, a5, 12'])));
+	// Overlapping or different words, a moved frame, and data values are unknown.
+	for (const lost of ['s32i.n a2, a1, 12', 's16i a2, a1, 14', 's8i a2, a1, 15', 'ssi f0, a1, 12', 'movsp a1, a9'])
+		assert.deepEqual(sample(lost).unresolvedOffsets, [34], lost);
+	assert.deepEqual(sample('nop', { slot: 16 }).unresolvedOffsets, [34]);
+	assert.deepEqual(sample('nop', { literal: '(3fc91010 <data>)' }).unresolvedOffsets, [34]);
+	// One path that overwrites the slot is enough to lose it at the join.
+	assert.deepEqual(sample(['bnez a2, 42000020', 's32i.n a2, a1, 12']).unresolvedOffsets, [34]);
+	assert.ok(found(sample(['bnez a2, 42000020', 's32i.n a3, a1, 12'])));
+	assert.throws(() => firmwareNativeAudit(ir.replace(/(define[^\n]*@uvm_aot_fn_1\([^\n]*\n)/,
+		'$1  store ptr @uvm_aot_move, ptr %slot\n'), symbols, () => disassembly), /uvm_aot_fn_1 stores the function address uvm_aot_move/);
+});
+
 test('scalar bodies cannot hide managed operations in IR or linked direct calls', () => {
 	const emit = (llvm, dump) => firmwareNativeAudit(llvm, symbols, () => dump);
 	assert.throws(() => emit(ir.replace('uvm_machine_sin_f32', 'uvm_aot_value_op'), disassembly),

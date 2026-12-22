@@ -10,14 +10,30 @@ const destination = text => {
 };
 const reg = text => /^a(?:[0-9]|1[0-5])$/.test(text);
 
-// Track the windowed ABI's unmodified low registers, not arbitrary stack
-// contents or addresses obtained from the application's writable memory.
+// A frame word written through a1 that holds a code address is a register
+// spill. LLVM never places a spill slot inside an addressable object, and
+// generated bodies never store a function address as data, so no pointer
+// can change that word. Any other frame value remains unknown.
+const code = value => value >= 0x40000000 && value < 0x44000000;
+const frameWord = ([, base, offset]) => base === 'a1' && /^\d+$/.test(offset) ? Number(offset) : undefined;
+function forgetFrame(state, at = -Infinity, size = Infinity) {
+	for (const key of state.keys()) if (typeof key === 'number' && key < at + size && key + 4 > at) state.delete(key);
+}
+
+// Track the windowed ABI's unmodified low registers and spilled code
+// addresses, never values loaded from the application's writable memory.
 function execute(ins, state) {
-	const { op, operands: [dst, src], literal } = ins;
+	const { op, operands, literal } = ins, [dst, src] = operands;
+	const word = /^(?:[ls](?:8|16|32)\w*|[ls]si)(?:\.n)?$/.test(op) ? frameWord(operands) : undefined;
 	if (op === 'entry') state.clear();
+	else if (dst === 'a1') state.clear();
+	else if (word !== undefined && /^s/.test(op)) {
+		forgetFrame(state, word, op.startsWith('s8') ? 1 : op.startsWith('s16') ? 2 : 4);
+		if (/^s32i(?:\.n)?$/.test(op) && code(state.get(dst))) state.set(word, state.get(dst));
+	} else if (word !== undefined && /^l32i(?:\.n)?$/.test(op) && state.has(word)) state.set(dst, state.get(word));
 	else if (op.startsWith('call')) {
 		const window = Number(op.match(/\d+$/)?.[0] ?? 0);
-		for (const key of state.keys()) if (Number(key.slice(1)) >= window) state.delete(key);
+		for (const key of state.keys()) if (typeof key === 'string' && Number(key.slice(1)) >= window) state.delete(key);
 	} else if (op === 'l32r' && reg(dst) && literal !== undefined) state.set(dst, literal);
 	else if ((op === 'mov' || op === 'mov.n') && reg(dst) && state.has(src)) state.set(dst, state.get(src));
 	else if (/^(?:b\w+|j|s(?:8|16|32)i|ssi|nop|retw?)(?:\.n)?$/.test(op)) return;

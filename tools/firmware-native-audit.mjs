@@ -77,6 +77,11 @@ function collectIr(llvm) {
 			pc = null;
 		if (!raw.includes('@')) continue;
 		const code = raw.replace(/"[^"]*"|;.*/g, '');
+		// Spilled call targets are only readable while no body can put a
+		// function address into addressable memory (firmware-xtensa-transfers).
+		const stored = /\bstore ptr @(uvm_\w+)/.exec(code)?.[1];
+		if (stored && (helper(stored) || generated.test(stored)))
+			throw new Error('Generated body ' + body.symbol + ' stores the function address ' + stored);
 		for (const match of code.matchAll(/@(uvm_\w+)\b/g)) {
 			const name = match[1];
 			if (body.scalar && /^uvm_aot_fn_/.test(name)) throw new Error('Scalar body calls a frame entry ' + name);
