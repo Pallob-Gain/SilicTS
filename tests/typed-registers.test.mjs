@@ -200,5 +200,5 @@ test('UVM40 does not insert speculative argument checks into mixed arithmetic an
 	allocateRegisters({ packageVersion: 40, functions: [format], callables: [{ fn: 0, arity: 2 }],
 		constants: [{ primitive: 6, bits: '2' }, ':'] }, { enabled: true, report: false });
 	assert.ok(!format.instructions.some(([op]) => op === OP.UNBOX));
-	assert.ok(format.instructions.some(([op]) => op === OP.MOVE));
+	assert.equal(format.instructions.filter(([op]) => op === OP.ADD).length, 2);
 });

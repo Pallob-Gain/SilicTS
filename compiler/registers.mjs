@@ -25,7 +25,7 @@ import { discardableResult, indirectEntries, markBoundaries, markBoxes, register
 import { MACHINE_OP, MACHINE_PACKAGE_VERSION, checkMachineOperands, unaryMachineOp } from './numeric-bytecode.mjs';
 import { insertPolls } from './polls.mjs';
 import { fuseStringJoins } from './string-joins.mjs';
-import { foldRecordCopies } from './scalar-copies.mjs';
+import { foldRecordCopies, forwardOperands } from './scalar-copies.mjs';
 
 export const MAX_REGISTERS = 256;
 export const MAX_VIRTUAL_REGISTERS = 65535;
@@ -933,6 +933,7 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			}
 			const before = fn.instructions;
 			foldRecordCopies(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id], reads);
+			forwardOperands(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id], reads, rename);
 			simplifyLeaf(fn, compiler, info);
 			edited ||= before !== fn.instructions;
 		}

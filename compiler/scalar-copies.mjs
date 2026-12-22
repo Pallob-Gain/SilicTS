@@ -50,6 +50,57 @@ export function foldRecordCopies(compiler, fn, reps, info, boundary, reads) {
 	return removeCopies(compiler, fn, boundary, handlers, remove);
 }
 
+// Operations that read a value from the operand itself, not from a window.
+const OPERANDS = new Set([OP.MOVE, OP.ADD, OP.EQ, OP.TEXT, OP.CELL_SET, OP.TAG_TEST, OP.BOX, OP.UNBOX,
+	OP.FIELD_GET, OP.FIELD_SET, OP.SEQ_GET, OP.SEQ_SET, OP.SEQ_AT, OP.SEQ_OP]);
+const SUSPENDS = new Set([OP.AWAIT, OP.GENERATOR_START, OP.GENERATOR_YIELD]);
+const FORWARD_LIMIT = 48;
+
+// A managed value copied only for one later operand costs a retain and a
+// release, and its second owner prevents an in-place append. Read the source
+// instead when it still holds the same value: one definition and one use of
+// the copy, no other entry between them and no write to the source. An
+// argument slot stays separate, since a callee or a closure can own it.
+export function forwardOperands(compiler, fn, reps, info, boundary, reads, rename) {
+	const code = fn.instructions;
+	if (fn.fixedRegisters || !code.some(([op]) => op === OP.MOVE)) return false;
+	const handlers = info.handlers.get(fn.id) ?? [];
+	const arity = info.arity.get(fn.id) ?? 0;
+	const defs = new Uint32Array(fn.registers), uses = new Uint32Array(fn.registers);
+	const split = new Set();
+	for (const h of handlers) {
+		split.add(h.start); split.add(h.end); split.add(h.catchPC);
+		defs[h.catchRegister]++;
+	}
+	for (const ins of code) {
+		if (ins[0] === OP.JUMP || ins[0] === OP.JUMP_FALSE) split.add(ins[3]);
+		for (const r of reads(ins)) uses[r]++;
+		for (const r of writes(ins)) defs[r]++;
+	}
+	const map = Array.from({ length: fn.registers }, (_, r) => r);
+	const remove = new Set();
+	for (const [pc, [op, copy, source, transfer]] of code.entries()) {
+		if (op !== OP.MOVE || transfer || copy === source || copy < arity || defs[copy] !== 1 || uses[copy] !== 1 ||
+			reps[copy] !== reps[source] || reps[copy] !== REP.STRING && reps[copy] !== REP.DYN) continue;
+		for (let at = pc + 1; at < code.length && at <= pc + FORWARD_LIMIT && !split.has(at); at++) {
+			const ins = code[at];
+			if (reads(ins).includes(copy)) {
+				if (!OPERANDS.has(ins[0]) || ins[0] === OP.MOVE && ins[3]) break;
+				map[copy] = source;
+				code[at].splice(0, 4, ...rename(ins, map));
+				map[copy] = copy;
+				remove.add(pc);
+				break;
+			}
+			// A transfer empties its source, and a suspended frame can be
+			// inspected or disposed through its saved registers.
+			if (SUSPENDS.has(ins[0]) || ins[0] === OP.MOVE && ins[3] && ins[2] === source ||
+				ins[0] === OP.JUMP || ins[0] === OP.RETURN || ins[0] === OP.THROW || writes(ins).includes(source)) break;
+		}
+	}
+	return removeCopies(compiler, fn, boundary, handlers, remove);
+}
+
 // Preserve all alternate entries and diagnostic locations, including
 // boundaries inserted by the independent tag analysis.
 export function removeCopies(compiler, fn, boundary, handlers, remove) {
