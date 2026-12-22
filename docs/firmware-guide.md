@@ -315,7 +315,8 @@ inlined into or retained beside them. The option is off by default, needs AOT
 mode and does not change ESP-IDF, LVGL or the Rust runtime. LLVM converts only
 counted loops without calls, checkpoints or inner hardware loops, and keeps
 every other loop as a branch. ESP-IDF saves the loop registers in each
-interrupt frame. The pinned LLVM does not always align the first loop
+interrupt frame. A voluntary task switch does not save them, which is safe
+because it starts with a call. The pinned LLVM does not always align the first loop
 instruction as the processor requires, so the builder adds a `nop.n` before
 such a loop. The builder and `verify-firmware` reject an image in which a path
 from the loop start to its end contains a call or writes the loop registers,

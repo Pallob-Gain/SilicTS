@@ -2,7 +2,8 @@
 // `--hardware-loops on` lets LLVM lower counted loops without calls to the
 // Xtensa loop option. Only the application object (generated bodies and the
 // inlined or retained prelude) is compiled this way. ESP-IDF saves LBEG, LEND
-// and LCOUNT in every interrupt and task switch frame.
+// and LCOUNT only in interrupt frames. A voluntary task switch does not, but it
+// starts with a call, and the checks reject a loop that can reach one.
 import { readFile, writeFile } from 'node:fs/promises';
 import { checkHardwareLoops } from './firmware-xtensa-transfers.mjs';
 
