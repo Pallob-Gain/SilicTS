@@ -4,6 +4,8 @@ import { COLLECTION } from './collections.mjs';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 import { listCounter } from './number-map.mjs';
+import { VALUE } from './library.mjs';
+import { MACHINE_OP as M } from './numeric-bytecode.mjs';
 
 // Fold only inert string leaves. Check each operand independently so a
 // malformed surrogate pair cannot be hidden by concatenating its halves.
@@ -510,6 +512,24 @@ export class ControlFlowLanguage {
 				}
 			}
 			counter.advance();
+		} else if (!isIn && !awaiting && this.compiler.machine && this.compiler.libraryLanguage.string(type)) {
+			// Text never changes. The cursor is the byte offset of the next
+			// character, so a step costs the same everywhere in the string.
+			this.compiler.libraryLanguage.use(fn, node, false);
+			const text = fn.register(node), offset = fn.register(node), more = fn.register(node);
+			fn.emit(OP.MOVE, text, source);
+			fn.emit(OP.CONST, offset, this.compiler.constant({ primitive: 6, bits: '0' }, node));
+			const end = this.compiler.libraryLanguage.op(fn, VALUE.TEXT_BYTES, [text], node);
+			value = fn.register(node);
+			const width = fn.register(node);
+			record = { builtin: true };
+			start = fn.instructions.length;
+			fn.emit(OP.PRIMITIVE, more, offset, (6 | M.LT << 8 | end << 16) >>> 0, node);
+			exits = [fn.emit(OP.JUMP_FALSE, more)];
+			fn.emit(OP.VALUE_OP, value, VALUE.TEXT_NEXT, 2 << 16 | text, node);
+			fn.emit(OP.VALUE_OP, width, VALUE.TEXT_BYTES, 1 << 16 | value, node);
+			fn.emit(OP.PRIMITIVE, offset, offset, (6 | M.ADD << 8 | width << 16) >>> 0, node);
+			scalarItem = true;
 		} else if (!isIn && this.plainGenerator(fn, node, source)) {
 			protocol.use(fn, node);
 			record = { iterator: source, builtin: false, awaiting, knownSync: true };

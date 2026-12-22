@@ -20,6 +20,9 @@ impl Polls {
                 // cannot grow storage. A skipped poll already implies freshness.
                 _ if f.clock_binding(op).is_some() => true,
                 Operation::Value { opcode: 55, b: 215 | 218, .. } => true,
+                // Text lengths, code units and searches. Their direct forms
+                // poll as well, and no result can own storage.
+                Operation::Value { opcode: 55, b: 64 | 66 | 69..=72 | 236, a, .. } if f.storage_free(a) => true,
                 Operation::Value { opcode: 55, a, b, .. }
                     if matches!(b, 163 | 169) || matches!(b, 161 | 217) && f.storage_free(a) =>
                 {

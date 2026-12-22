@@ -415,6 +415,63 @@ UVM_INLINE int32_t uvm_str_integer(void *ctx, uintptr_t *charge, uint8_t *dst,
 	return store_digits(ctx, charge, dst, buf, len);
 }
 
+// Every character fits in the slot. An inline value of one byte owns nothing
+// and has the same charge, so the usual loop step replaces it in place. All
+// writers keep the unused inline bytes zero.
+UVM_INLINE int32_t store_ascii(void *ctx, uintptr_t *charge, uint8_t *dst, uint32_t byte) {
+	const uint32_t lengths = 1u | 1u << 1 | 1u << 4;
+	uint32_t hash = (FNV_SEED ^ byte) * 16777619u;
+	uint8_t *target = dst + sizeof(uintptr_t);
+	if (dst[0] == 3 && target[0] == lengths) {
+		target[1] = (uint8_t)byte;
+		__builtin_memcpy(target + 8, &hash, sizeof(hash));
+		return 0;
+	}
+	uvm_sref value = {0};
+	uint8_t *p = (uint8_t *)&value;
+	p[0] = (uint8_t)lengths;
+	p[1] = (uint8_t)byte;
+	__builtin_memcpy(p + 8, &hash, sizeof(hash));
+	return replace_string(ctx, charge, dst, &value, 1);
+}
+
+UVM_INLINE int32_t uvm_str_at(void *ctx, uintptr_t *charge, uint8_t *dst,
+	const uvm_sref *src, uint32_t index) {
+	uvm_sview text;
+	uvm_sview_of(&text, src);
+	if (text.len != text.units || index >= text.len) return UVM_ADD_DECLINE;
+	return store_ascii(ctx, charge, dst, text.bytes[index]);
+}
+
+UVM_INLINE int32_t uvm_str_code(void *ctx, uintptr_t *charge, uint8_t *dst, uint32_t unit) {
+	if (unit > 127) return UVM_ADD_DECLINE;
+	return store_ascii(ctx, charge, dst, unit);
+}
+
+// The text is valid UTF-8, so a lead byte names a complete character.
+static __attribute__((noinline)) int32_t store_wide(void *ctx, uintptr_t *charge, uint8_t *dst,
+	const uint8_t *bytes) {
+	uint32_t lead = bytes[0];
+	if (lead < 0xc0) return UVM_ADD_DECLINE;
+	uint32_t len = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+	uint32_t hash = uvm_fnv1a(FNV_SEED, bytes, len);
+	uvm_sref value = {0};
+	uint8_t *p = (uint8_t *)&value;
+	p[0] = (uint8_t)(1u | len << 1 | (len == 4 ? 2u : 1u) << 4);
+	for (uint32_t i = 0; i < len; ++i) p[1 + i] = bytes[i];
+	__builtin_memcpy(p + 8, &hash, sizeof(hash));
+	return replace_string(ctx, charge, dst, &value, len);
+}
+
+UVM_INLINE int32_t uvm_str_next(void *ctx, uintptr_t *charge, uint8_t *dst,
+	const uvm_sref *src, uint32_t offset) {
+	uvm_sview text;
+	uvm_sview_of(&text, src);
+	if (offset >= text.len) return UVM_ADD_DECLINE;
+	if (text.bytes[offset] > 127) return store_wide(ctx, charge, dst, text.bytes + offset);
+	return store_ascii(ctx, charge, dst, text.bytes[offset]);
+}
+
 // The common case needs only 32-bit arithmetic. Decimal chunks beyond
 // 32 bits use at most two wide divisions, not one per digit.
 static inline UVM_SHORT_LOOPS void digits(uint8_t *out, uint32_t value, uint32_t width) {

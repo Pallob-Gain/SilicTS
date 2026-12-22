@@ -41,6 +41,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
     let conservative = (PositionEffect::Reads, StorageEffect::NonNeutral);
     if matches!(name, "uvm_kernel_alloc_str" | "uvm_kernel_free" |
         "uvm_str_store" | "uvm_sref_retain" | "uvm_sref_release" | "uvm_str_add" | "uvm_str_integer" |
+        "uvm_str_at" | "uvm_str_code" | "uvm_str_next" |
         "uvm_sview_of" | "uvm_fnv1a" | "uvm_sview_eq_bytes" | "uvm_str_eq" | "uvm_str_eq_lit") {
         return Some(conservative);
     }
@@ -302,6 +303,12 @@ fn direct_value_name(selector: usize) -> Option<&'static str> {
     })
 }
 
+/// The entry point of one selector with its first two argument registers.
+fn direct_value_call(selector: usize, c: usize) -> Option<(&'static str, usize, usize)> {
+    let source = c & 0xffff;
+    direct_value_name(selector).map(|name| (name, source, if c >> 16 == 2 { source + 1 } else { 0 }))
+}
+
 /// The first operand of a generic helper. A printed literal names both its
 /// result and the record slot, because its other operands are the window.
 fn native_destination(function: &ir::Function, typed: bool, pc: usize, opcode: u8, a: usize, c: usize) -> usize {
@@ -333,12 +340,9 @@ fn native_operation<'a>(function: &'a ir::Function, program: Option<&Program>, p
         }
     }
     if typed && opcode == 55 {
-        if let Some(name) = direct_value_name(b) {
-            let source = c & 0xffff;
-            let second = if matches!(b, 162 | 168) {
-                table_capacity::hint(program?, function, pc).unwrap_or(0)
-            } else if c >> 16 == 2 { source + 1 } else { 0 };
-            return Some((name, source, second));
+        if let Some((name, source, second)) = direct_value_call(b, c) {
+            let hinted = matches!(b, 162 | 168);
+            return Some((name, source, if hinted { table_capacity::hint(program?, function, pc).unwrap_or(0) } else { second }));
         }
     }
     Some((operation_name(opcode)?, b, c))
@@ -1204,6 +1208,8 @@ fn emit_llvm_reporting(
         out.push_str("declare i32 @uvm_str_store(ptr, ptr, ptr, ptr, i32, i32)\n");
         out.push_str("declare i32 @uvm_str_add(ptr, ptr, ptr, ptr, ptr, i32)\n");
         out.push_str("declare i32 @uvm_str_integer(ptr, ptr, ptr, ptr, i32)\n");
+        out.push_str("declare i32 @uvm_str_at(ptr, ptr, ptr, ptr, i32)\ndeclare i32 @uvm_str_code(ptr, ptr, ptr, i32)\n");
+        out.push_str("declare i32 @uvm_str_next(ptr, ptr, ptr, ptr, i32)\n");
         out.push_str("%uvm_sview = type { ptr, i32, i32, i32, i16 }\n");
         out.push_str("declare void @uvm_aot_collect_if_due(ptr)\ndeclare void @uvm_sview_of(ptr, ptr)\n");
         out.push_str("declare i32 @uvm_fnv1a(i32, ptr, i32)\ndeclare i32 @uvm_sview_eq_bytes(ptr, ptr, i32)\n");

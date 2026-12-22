@@ -138,10 +138,11 @@ test('UVM40 proves the successful string length result independently of the inpu
 		[OP.VALUE_OP, 1, 64, 1 << 16], [OP.MOVE, 2, 1, 0],
 		[OP.VALUE_OP, 3, 65, 2 << 16], [OP.GENERATOR_RESUME, 4, 0, 1 << 16],
 	] };
-	const { I32, DYN } = REP;
+	// charAt returns a string for every input that does not trap.
+	const { I32, STRING, DYN } = REP;
 	const analyze = handlers => [...registerRepresentations(fn, [], 1, handlers, undefined, undefined, 40)];
-	assert.deepEqual(analyze([]), [DYN, I32, I32, DYN, DYN]);
-	assert.deepEqual(analyze([{ catchRegister: 1 }]), [DYN, DYN, DYN, DYN, DYN]);
+	assert.deepEqual(analyze([]), [DYN, I32, I32, STRING, DYN]);
+	assert.deepEqual(analyze([{ catchRegister: 1 }]), [DYN, DYN, DYN, STRING, DYN]);
 });
 
 test('loop facts propagate, mixed writes widen dependent values and unseeded cycles remain dynamic', () => {

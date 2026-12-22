@@ -6568,11 +6568,14 @@ mod accounting_tests {
         f.prepare_final_moves();
         assert!(f.transfers_string(0));
         for path in ["interpreter", "v9", "copy"] {
-            for available in 9..=11 {
+            // Shorter texts lie inside their slot and share no record.
+            const TEXT: &str = "an owned text";
+            let first = 2 * TEXT.len() - 1;
+            for available in first..=first + 2 {
                 let mut native = NativeState::default();
                 let constants = [Value::String("x".into())];
                 with_function(&mut native, &[], &constants, std::slice::from_ref(&f), |m| {
-                    let text = crate::Str::from("owned");
+                    let text = crate::Str::from(TEXT);
                     let ptr = text.as_ptr();
                     m.assign(0, Value::String(text)).unwrap();
                     m.assign(1, Value::String("z".into())).unwrap();
@@ -6597,18 +6600,18 @@ mod accounting_tests {
                             status
                         }
                     };
-                    if available < 11 {
+                    if available < first + 2 {
                         assert_eq!(status, TRAP);
-                        assert_eq!(m.failure_pc(), available - 9);
+                        assert_eq!(m.failure_pc(), available - first);
                         assert!(matches!(&m.error, Some(ExecutionError::Trap(e)) if e.contains("4 MiB")));
                     } else {
                         assert_eq!(status, OK);
                         let Some(Value::String(result)) = &m.returned else { panic!("missing result") };
-                        assert_eq!(result, "owned");
+                        assert_eq!(result, TEXT);
                         assert_eq!(result.as_ptr(), ptr); // Copies also share immutable UTF-8.
                     }
-                    assert_eq!(m.invocation.register_strings, if available == 9 { 6 } else { available });
-                    if available == 9 {
+                    assert_eq!(m.invocation.register_strings, if available == first { TEXT.len() + 1 } else { available });
+                    if available == first {
                         assert_eq!(m.registers[1], Some(Value::String("z".into())));
                         assert!(matches!(&m.registers[0], Some(Value::String(s)) if s.as_ptr() == ptr));
                     } else {
@@ -6636,11 +6639,12 @@ mod accounting_tests {
                 let Value::Object(root) = &old else { panic!() };
                 let weak = Rc::downgrade(root);
                 with_function(&mut native, &[], &[], std::slice::from_ref(&f), |m| {
-                    let text = crate::Str::from("é");
+                    const TEXT: &str = "é, moved";
+                    let text = crate::Str::from(TEXT);
                     let ptr = text.as_ptr();
                     m.assign(0, Value::String(text)).unwrap();
                     m.assign(1, old).unwrap();
-                    *m.live_strings = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes() - 4 + short;
+                    *m.live_strings = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes() - 2 * TEXT.len() + short;
                     let status = if path == "interpreter" {
                         m.interpret()
                     } else {
@@ -6653,15 +6657,15 @@ mod accounting_tests {
                     };
                     if short != 0 {
                         assert_eq!(status, TRAP);
-                        assert_eq!(m.invocation.register_strings, 2);
+                        assert_eq!(m.invocation.register_strings, TEXT.len());
                         assert!(weak.upgrade().is_some());
                         assert!(matches!(&m.registers[0], Some(Value::String(s)) if s.as_ptr() == ptr));
                     } else {
                         assert_eq!(status, OK);
-                        assert_eq!(m.invocation.register_strings, 4);
+                        assert_eq!(m.invocation.register_strings, 2 * TEXT.len());
                         assert!(weak.upgrade().is_none());
                         let Some(Value::String(result)) = &m.returned else { panic!() };
-                        assert_eq!(result, "é");
+                        assert_eq!(result, TEXT);
                         assert_eq!(result.as_ptr(), ptr); // Copies also share immutable UTF-8.
                     }
                 });

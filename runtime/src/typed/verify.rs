@@ -22,10 +22,22 @@ fn fixed_result(instruction: Instruction, constants: &[Value], states: &[Rep]) -
         17 | 24 | 25 | 32 => Rep::String,
         52 | 53 => Rep::Number,
         55 if instruction.b == 32 => Rep::Bool,
+        // Every successful result of these predicates is a Boolean: in, class
+        // and object tests, nullish, array test, own property, text searches,
+        // finite and NaN tests, Map and Set removals and type tests. A has()
+        // result stays unproven: its exact check selects the native lookup.
+        55 if matches!(instruction.b, 3 | 28 | 29 | 33 | 47 | 48 | 70..=72 | 112 | 113
+            | 164 | 170 | 175..=177) => Rep::Bool,
+        // Join, typeof, String conversion, charAt, slices, trims, case
+        // changes, replace, repeat and fromCharCode create text or fail.
+        55 if matches!(instruction.b, 14 | 34 | 36 | 65 | 67 | 68 | 73..=75 | 77..=79) => Rep::String,
         // String switch returns a checked u8 ordinal, including 255 for a miss.
         55 if instruction.b == 211 => Rep::Primitive(1),
         // A bad receiver fails before assignment.
         55 if instruction.b == 218 => Rep::Number,
+        // The steps of a text loop: a UTF-8 length and one character.
+        55 if instruction.b == 236 => Rep::Primitive(6),
+        55 if instruction.b == 237 => Rep::String,
         // Includes native/indirect calls, untyped heap reads, closure
         // cells and yield. None of their payloads are trusted.
         _ => Rep::Dyn,
@@ -58,6 +70,13 @@ fn dependent_result(instruction: Instruction, reps: &[Option<Rep>]) -> Option<Re
             let result = reps[args.start + 1]?;
             return Some(match result {
                 Rep::Number | Rep::Primitive(1..=9) => result,
+                _ => Rep::Dyn,
+            });
+        }
+        // A checked read of a string produces a string of one unit.
+        81 => {
+            return Some(match reps[instruction.b]? {
+                Rep::String => Rep::String,
                 _ => Rep::Dyn,
             });
         }
@@ -148,7 +167,7 @@ fn derive_registers(
                 }
             }
             33 => proof.merge(destination, previous[instruction.b].result),
-            42 => proof.users[instruction.b].push(pc),
+            42 | 81 => proof.users[instruction.b].push(pc),
             // A successful pop produces exactly the checked fallback lane.
             55 if instruction.b == 213 => {
                 let args = arguments(instruction.c, function.registers)

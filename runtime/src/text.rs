@@ -926,6 +926,8 @@ impl Borrow<str> for Str {
 impl From<&str> for Str {
     fn from(s: &str) -> Self {
         let (units, hash) = metrics(s, 0, SEED);
+        // Single characters, short slices and small numbers need no record.
+        if matches!(s.len(), 1..=6) { return Self::short(s, "", units, hash); }
         Self::build(s, "", units, hash, false)
     }
 }

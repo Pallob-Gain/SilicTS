@@ -32,7 +32,8 @@ export const VALUE = Object.freeze({ OBJECT: 0, GET: 1, SET: 2, HAS: 3, KEYS: 4,
 	GETTER: 18, SETTER: 19, ACCESSOR: 20, GET_PROTO: 21, SET_PROTO: 22, IS_PROTOTYPE: 23,
 	DEFINE: 24, DELETE: 25, TRUTHY: 32, NULLISH: 33, TYPEOF: 34, NUMBER: 35, STRING: 36,
 	AND: 37, OR: 38, XOR: 39, NOT: 40, SHL: 41, SHR: 42, USHR: 43, POW: 44,
-	NUMBER_LIST: 212, NUMBER_POP_OR: 213, CLASS_TAG: 218, PRIMITIVE_LIST: 219 });
+	NUMBER_LIST: 212, NUMBER_POP_OR: 213, CLASS_TAG: 218, PRIMITIVE_LIST: 219,
+	TEXT_BYTES: 236, TEXT_NEXT: 237 });
 
 // Name and type lookup can see through every assertion. Runtime evaluation
 // must stop at each checked non-null assertion in a typed package.

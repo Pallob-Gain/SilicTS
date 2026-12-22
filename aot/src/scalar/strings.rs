@@ -32,12 +32,20 @@ pub(super) enum Guard { None, Left, Right, Both }
 #[derive(Clone, Copy)]
 pub(super) enum Read {
     Equal { left: usize, right: usize, guard: Guard },
-    Length { input: usize, poll: bool, machine: bool },
+    /// UTF-16 units, or UTF-8 bytes for the text cursor.
+    Length { input: usize, poll: bool, machine: bool, bytes: bool },
     /// Test the live tag of a slot. Bit n of the mask accepts representation
     /// n, and bit 0 every value without a scalar representation.
     Kind { input: usize, mask: usize },
-    /// The helper decides. Its verified Boolean is read back from the slot.
+    /// The helper decides. Its verified scalar is read back from the slot.
     Checked { name: &'static str, b: usize, c: usize },
+    /// The UTF-16 unit of a string at an i32 index.
+    Unit { text: usize, index: usize, c: usize },
+}
+
+/// The verified result of a predicate, a search or a character read.
+fn scalar_result(selector: usize) -> bool {
+    matches!(selector, 3 | 12 | 13 | 28 | 29 | 33 | 47 | 48 | 66 | 69..=72 | 164 | 170 | 175..=177 | 225)
 }
 
 // Inputs are checked for definite assignment and recomputed concrete
@@ -78,24 +86,121 @@ pub(super) fn read(function: &Function, op: Operation) -> Option<Read> {
             Some(Read::Checked { name: "value_op", b: 32, c }),
         Operation::Value { opcode: 68, a, b, c } if machine && tag(a) == Some(2) && tag(b).is_none() =>
             Some(Read::Kind { input: b, mask: c }),
+        Operation::Value { opcode: 55, a, b: 66, c } if machine && c >> 16 == 2 && tag(a) == Some(8)
+            && tag(c & 0xffff) == Some(3) && tag((c & 0xffff) + 1) == Some(11) =>
+            Some(Read::Unit { text: c & 0xffff, index: (c & 0xffff) + 1, c }),
+        Operation::Value { opcode: 55, a, b, c } if machine && scalar_result(b)
+            && matches!(tag(a), Some(1 | 2 | 6..=15)) => {
+            let (name, b, c) = crate::direct_value_call(b, c).unwrap_or(("value_op", b, c));
+            Some(Read::Checked { name, b, c })
+        }
         Operation::Value { opcode: 55, b: 64, c, .. }
             if c >> 16 == 1 && tag(c & 0xffff) == Some(3) =>
-            Some(Read::Length { input: c & 0xffff, poll: true, machine }),
+            Some(Read::Length { input: c & 0xffff, poll: true, machine, bytes: false }),
+        Operation::Value { opcode: 55, b: 236, c, .. } if machine && c >> 16 == 1 && tag(c & 0xffff) == Some(3) =>
+            Some(Read::Length { input: c & 0xffff, poll: true, machine, bytes: true }),
         Operation::Value { opcode: 84, b, c: 0, .. } if tag(b) == Some(3) =>
-            Some(Read::Length { input: b, poll: false, machine }),
+            Some(Read::Length { input: b, poll: false, machine, bytes: false }),
         _ => None,
     }
 }
 
-/// A successful helper left a verified Boolean in the destination slot.
-fn reload_bool(out: &mut String, dst: usize, prefix: &str, xtensa: bool, next: &str) {
+/// A successful helper left a verified scalar in the destination slot.
+fn reload(out: &mut String, dst: usize, kind: Kind, prefix: &str, xtensa: bool, next: &str) {
     let dest = slot(out, prefix, dst, xtensa);
-    writeln!(out, "  %{prefix}_ptr = getelementptr i8, ptr {dest}, i32 1
-  %{prefix}_raw = load i8, ptr %{prefix}_ptr, align 1
-  %{prefix}_bool = trunc i8 %{prefix}_raw to i1
-  store i1 %{prefix}_bool, ptr %r{dst}
-  store i1 false, ptr %dirty_{dst}
-  br label %{next}").unwrap();
+    let (offset, ty, align) = match kind {
+        Kind::Bool => (1, "i8", 1),
+        Kind::Number => (8, "i64", 8),
+        _ => (4, "i64", 4),
+    };
+    writeln!(out, "  %{prefix}_ptr = getelementptr i8, ptr {dest}, i32 {offset}
+  %{prefix}_word = load {ty}, ptr %{prefix}_ptr, align {align}").unwrap();
+    if kind == Kind::Bool {
+        writeln!(out, "  %{prefix}_bool = trunc i8 %{prefix}_word to i1
+  store i1 %{prefix}_bool, ptr %r{dst}").unwrap();
+    } else {
+        super::store_bits(out, dst, kind, &format!("%{prefix}_word"), prefix);
+    }
+    writeln!(out, "  store i1 false, ptr %dirty_{dst}\n  br label %{next}").unwrap();
+}
+
+/// Store the UTF-16 unit of an all-ASCII string directly. Any other string
+/// and an index outside of the text take the checked helper. `native` is an
+/// index whose only consumer is this read, so it has not reached the frame.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn unit(
+    out: &mut String, pc: usize, dst: usize, kinds: &[Kind], (text, index, c): (usize, usize, usize),
+    native: bool, gc_hint: usize, xtensa: bool, next: &str,
+) {
+    let kind = kinds[dst];
+    if gc_hint == 0 {
+        out.push_str("  call void @uvm_aot_collect_if_due(ptr %ctx)\n");
+    }
+    let label = format!("unit_{pc}");
+    let register = slot(out, &label, text, xtensa);
+    let payload = sref(out, &label, &register, xtensa);
+    if kinds[index].native() {
+        writeln!(out, "  %unit_at_{pc} = load i32, ptr %r{index}").unwrap();
+    } else {
+        let source = slot(out, &format!("unit_index_{pc}"), index, xtensa);
+        writeln!(out, "  %unit_at_ptr_{pc} = getelementptr i8, ptr {source}, i32 4
+  %unit_at_{pc} = load i32, ptr %unit_at_ptr_{pc}, align 4").unwrap();
+    }
+    // Equal byte and UTF-16 counts mean one byte per unit. An inline value
+    // keeps both counts in its first byte, a record in two words.
+    writeln!(out, "  %unit_first_{pc} = load i8, ptr {payload}, align 1
+  %unit_short_{pc} = trunc i8 %unit_first_{pc} to i1
+  br i1 %unit_short_{pc}, label %unit_inline_{pc}, label %unit_record_{pc}
+unit_inline_{pc}:
+  %unit_lead_{pc} = zext i8 %unit_first_{pc} to i32
+  %unit_half_{pc} = lshr i32 %unit_lead_{pc}, 1
+  %unit_small_{pc} = and i32 %unit_half_{pc}, 7
+  %unit_few_{pc} = lshr i32 %unit_lead_{pc}, 4
+  %unit_near_{pc} = getelementptr i8, ptr {payload}, i32 1
+  br label %unit_check_{pc}
+unit_record_{pc}:
+  %unit_header_{pc} = load ptr, ptr {payload}, align 4
+  %unit_bytes_ptr_{pc} = getelementptr %uvm_str, ptr %unit_header_{pc}, i32 0, i32 1
+  %unit_long_{pc} = load i32, ptr %unit_bytes_ptr_{pc}, align 4
+  %unit_units_ptr_{pc} = getelementptr %uvm_str, ptr %unit_header_{pc}, i32 0, i32 2
+  %unit_many_{pc} = load i32, ptr %unit_units_ptr_{pc}, align 4
+  %unit_far_{pc} = getelementptr %uvm_str, ptr %unit_header_{pc}, i32 0, i32 4
+  br label %unit_check_{pc}
+unit_check_{pc}:
+  %unit_length_{pc} = phi i32 [ %unit_small_{pc}, %unit_inline_{pc} ], [ %unit_long_{pc}, %unit_record_{pc} ]
+  %unit_count_{pc} = phi i32 [ %unit_few_{pc}, %unit_inline_{pc} ], [ %unit_many_{pc}, %unit_record_{pc} ]
+  %unit_data_{pc} = phi ptr [ %unit_near_{pc}, %unit_inline_{pc} ], [ %unit_far_{pc}, %unit_record_{pc} ]
+  %unit_ascii_{pc} = icmp eq i32 %unit_length_{pc}, %unit_count_{pc}
+  %unit_inside_{pc} = icmp ult i32 %unit_at_{pc}, %unit_length_{pc}
+  %unit_direct_{pc} = and i1 %unit_ascii_{pc}, %unit_inside_{pc}
+  br i1 %unit_direct_{pc}, label %unit_read_{pc}, label %unit_slow_{pc}, !prof !3
+unit_slow_{pc}:").unwrap();
+    if native {
+        super::flush(out, kinds, &[index], format_args!("unit_{pc}"));
+    }
+    let status = format!("unit_status_{pc}");
+    writeln!(out, "  %{status} = call i32 @uvm_aot_value_op(ptr %ctx, i32 {dst}, i32 66, i32 {c})").unwrap();
+    if kind.native() {
+        let done = format!("unit_reload_{pc}");
+        fast_status(out, &status, &status, &done);
+        writeln!(out, "{done}:").unwrap();
+        reload(out, dst, kind, &done, xtensa, next);
+    } else {
+        fast_status(out, &status, &status, next);
+    }
+    writeln!(out, "unit_read_{pc}:
+  %unit_place_{pc} = getelementptr i8, ptr %unit_data_{pc}, i32 %unit_at_{pc}
+  %unit_byte_{pc} = load i8, ptr %unit_place_{pc}, align 1
+  %unit_bits_{pc} = zext i8 %unit_byte_{pc} to i64").unwrap();
+    if kind.native() {
+        super::store_bits(out, dst, kind, &format!("%unit_bits_{pc}"), &format!("unit_value_{pc}"));
+        writeln!(out, "  store i1 true, ptr %dirty_{dst}\n  br label %{next}").unwrap();
+    } else {
+        // A mixed destination can still own a managed value.
+        let status = format!("unit_result_{pc}");
+        writeln!(out, "  %{status} = call i32 @uvm_aot_set_primitive(ptr %ctx, i32 {dst}, i32 3, i64 %unit_bits_{pc})").unwrap();
+        fast_status(out, &status, &status, next);
+    }
 }
 
 impl Read {
@@ -142,7 +247,7 @@ eq_other_{pc}:
                         // A successful EQ has materialized a Bool, independent
                         // of either operand's actual type. Never replay it.
                         writeln!(out, "{done}:").unwrap();
-                        reload_bool(out, dst, &done, xtensa, next);
+                        reload(out, dst, kind, &done, xtensa, next);
                     } else {
                         fast_status(out, &status, &status, next);
                     }
@@ -198,17 +303,19 @@ eq_other_{pc}:
             Self::Checked { name, b, c } => {
                 let status = format!("checked_{pc}");
                 writeln!(out, "  %{status} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {dst}, i32 {b}, i32 {c})").unwrap();
-                if kind != Kind::Bool {
+                if !kind.native() {
                     fast_status(out, &status, &status, next);
                     return;
                 }
                 let done = format!("checked_reload_{pc}");
                 fast_status(out, &status, &status, &done);
                 writeln!(out, "{done}:").unwrap();
-                reload_bool(out, dst, &done, xtensa, next);
+                reload(out, dst, kind, &done, xtensa, next);
                 return;
             }
-            Self::Length { input, poll, machine } => {
+            // `unit` emits this read. It also needs the kind of the index.
+            Self::Unit { .. } => unreachable!(),
+            Self::Length { input, poll, machine, bytes } => {
                 if poll && gc_hint == 0 {
                     out.push_str("  call void @uvm_aot_collect_if_due(ptr %ctx)\n");
                 }
@@ -216,18 +323,25 @@ eq_other_{pc}:
                 let register = slot(out, &label, input, xtensa);
                 let payload = sref(out, &label, &register, xtensa);
                 // v10 inline values store UTF-16 units in the high nibble
-                // of byte zero. An inline word is never a record address.
+                // of byte zero and the byte length in bits 1 to 3. An inline
+                // word is never a record address.
+                let small = if bytes {
+                    format!("  %str_shift_{pc} = lshr i8 %str_first_{pc}, 1\n  %str_nibble_{pc} = and i8 %str_shift_{pc}, 7")
+                } else {
+                    format!("  %str_nibble_{pc} = lshr i8 %str_first_{pc}, 4")
+                };
+                let field = if bytes { 1 } else { 2 };
                 writeln!(out, "  %str_first_{pc} = load i8, ptr {payload}, align 1
   %str_tag_{pc} = and i8 %str_first_{pc}, 1
   %str_short_{pc} = icmp ne i8 %str_tag_{pc}, 0
   br i1 %str_short_{pc}, label %str_inline_{pc}, label %str_record_{pc}
 str_inline_{pc}:
-  %str_nibble_{pc} = lshr i8 %str_first_{pc}, 4
+{small}
   %str_small_{pc} = zext i8 %str_nibble_{pc} to i32
   br label %str_count_{pc}
 str_record_{pc}:
   %str_header_{pc} = load ptr, ptr {payload}, align 4
-  %str_units_ptr_{pc} = getelementptr %uvm_str, ptr %str_header_{pc}, i32 0, i32 2
+  %str_units_ptr_{pc} = getelementptr %uvm_str, ptr %str_header_{pc}, i32 0, i32 {field}
   %str_long_{pc} = load i32, ptr %str_units_ptr_{pc}, align 4
   br label %str_count_{pc}
 str_count_{pc}:
@@ -482,6 +596,20 @@ mod tests {
         for helper in ["condition(", "move("] {
             assert!(!ir.contains(&format!("call i32 @uvm_aot_{helper}")), "{helper}");
         }
+    }
+
+    #[test]
+    fn a_native_predicate_keeps_the_entry_point_of_its_operation() {
+        use Operation::*;
+        let call = |b, c| linked(&machine(vec![
+            Value { opcode: 55, a: 2, b, c },
+            Branch { register: 2, when_false: 3 },
+            Return { register: 0 },
+            Return { register: 1 },
+        ], &[None, None, Some(2)], 2), 4, 0, true);
+        assert!(call(164, 2 << 16).contains("%checked_0 = call i32 @uvm_aot_map_delete(ptr %ctx, i32 2, i32 0, i32 1)"));
+        assert!(call(175, 1 << 16 | 1).contains("%checked_0 = call i32 @uvm_aot_is_map(ptr %ctx, i32 2, i32 1, i32 0)"));
+        assert!(call(28, 1 << 16).contains("%checked_0 = call i32 @uvm_aot_value_op(ptr %ctx, i32 2, i32 28, i32 65536)"));
     }
 
     #[test]

@@ -476,7 +476,7 @@ fn scalar_registers_and_leaf_results_hold_no_reference() {
         p.collector_omission()
     };
     assert_eq!((store(Number), store(Dyn)), (Omission::Complete, Omission::Complete));
-    for selector in [4, 34, 36, 64, 76, 96, 128, 194, 203, 218, 219, 223, 224, 225, 235] {
+    for selector in [4, 34, 36, 64, 76, 96, 128, 194, 203, 218, 219, 223, 224, 225, 235, 236, 237] {
         let count = (0..8).find(|count| crate::valid_value_operation(selector, *count)).unwrap();
         let result = op(55, 8, selector, if count == 0 { 0 } else { window(0, count) });
         // The result goes into a cell that the result can never name.
