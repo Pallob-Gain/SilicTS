@@ -4798,8 +4798,10 @@ pub(super) fn emit(
             window.resume(out, pc);
         }
         let access = byte_loops.read(pc);
-        if let Some(read) = access.filter(|read| read.direct_load()) {
-            read.emit(out);
+        // A pinned access cannot fail. Its hit skips this group, and its miss
+        // reaches the position store below before any flush or helper.
+        if let Some(access) = access {
+            access.emit(out);
         }
         // A cached collection read cannot fail. Its probe emits the PC
         // immediately before entering the checked path. If a frame write
@@ -4812,9 +4814,6 @@ pub(super) fn emit(
         };
         if !deferred_read {
             writeln!(out, "  store i32 {pc}, ptr %position_pc, !alias.scope !2").unwrap();
-        }
-        if let Some(read) = access.filter(|read| !read.direct_load()) {
-            read.emit(out);
         }
         byte_loops.reuse_number(out, pc);
         let direct_store = match field_loops.at(pc) {

@@ -755,9 +755,9 @@ impl Numeric {
         // The caller has completed the exact checked operation. A declined
         // window has zero length. Guard subtraction even in that case.
         let window = if self.store.is_some() { "byte_store" } else { "byte" };
-        writeln!(out, "  %raw_bytes_{pc} = call ptr @uvm_aot_{window}_window(ptr %ctx, i32 {}, ptr %raw_length_{pc})
+        writeln!(out, "  %raw_bytes_{pc} = call ptr @uvm_aot_{window}_window(ptr %ctx, i32 {}, ptr %window_len)
   store ptr %raw_bytes_{pc}, ptr %raw_base_{pc}
-  %raw_size_{pc} = load i32, ptr %raw_length_{pc}
+  %raw_size_{pc} = load i32, ptr %window_len
   %raw_fits_{pc} = icmp uge i32 %raw_size_{pc}, {}
   %raw_end_{pc} = sub i32 %raw_size_{pc}, {}
   %raw_bound_{pc} = select i1 %raw_fits_{pc}, i32 %raw_end_{pc}, i32 0
@@ -1232,6 +1232,9 @@ enum Mode {
     Store(Kind),
 }
 
+// A window miss leaves the loop's fast path at most once per acquisition.
+const LIKELY: &str = r#", !prof !{!"branch_weights", i32 64, i32 1}"#;
+
 impl Loops {
     pub(super) fn analyze(program: &Program, function: &Function, analysis: &Analysis) -> Self {
         if !eligible(function) || analysis.suspends {
@@ -1642,6 +1645,11 @@ impl Loops {
     }
 
     pub(super) fn entry(&self, out: &mut String) {
+        if self.can_bypass_reads() {
+            // The one slot whose address reaches a window helper. The bounds
+            // read by the loops stay ordinary locals.
+            out.push_str("  %window_len = alloca i32\n");
+        }
         for Fixed { pc, numeric, .. } in &self.fixed {
             if let Some(load) = numeric {
                 load.entry(out, *pc);
@@ -1753,11 +1761,10 @@ fixed_move_{pc}:",
             writeln!(
                 out,
                 "  %byte_cached_{pc} = load i1, ptr %byte_seen_{}
-  br i1 %byte_cached_{pc}, label %pc_{}, label %byte_move_{pc}{}
+  br i1 %byte_cached_{pc}, label %pc_{}, label %byte_move_{pc}{LIKELY}
 byte_move_{pc}:",
                 read.pc,
-                pc + 1,
-                read.likely_hit()
+                pc + 1
             )
             .unwrap();
             return matches!(read.mode, Mode::MachineStore(..) | Mode::MachineView(..) | Mode::MachineOffset(..) | Mode::MachineList(_));
@@ -3101,21 +3108,6 @@ clamp_{pc}:").unwrap();
   store {width} {value}, ptr %write_ptr_{pc}, align 1, !noalias !2").unwrap();
     }
 
-    // A direct slot load has no fallible operation. Keep the diagnostic
-    // store on the checked edge, before any flush or runtime operation.
-    pub(super) fn direct_load(self) -> bool {
-        matches!(self.mode, Mode::Number | Mode::MachineView(..) | Mode::MachineOffset(..) | Mode::MachineList(_))
-            && self.pair.is_none() && !self.bounded
-    }
-
-    fn likely_hit(self) -> &'static str {
-        if self.direct_load() {
-            r#", !prof !{!"branch_weights", i32 64, i32 1}"#
-        } else {
-            ""
-        }
-    }
-
     pub(super) fn writes_view(self) -> bool {
         matches!(self.mode, Mode::ViewStore(..) | Mode::MachineStore(..) | Mode::TransformStore(..))
     }
@@ -3159,10 +3151,10 @@ clamp_{pc}:").unwrap();
         }
         writeln!(
             out,
-            "  br i1 %byte_inside_{gate}, label %byte_load_{pc}, label %byte_checked_{pc}{}
+            "  br i1 %byte_inside_{gate}, label %byte_load_{pc}, label %byte_checked_{pc}{LIKELY}
 byte_load_{pc}:
   ; silicts-pc {pc}
-  %byte_ptr_{pc} = load ptr, ptr %byte_base_{pc}", self.likely_hit()
+  %byte_ptr_{pc} = load ptr, ptr %byte_base_{pc}"
         )
         .unwrap();
         if self.fused.is_some() {
@@ -3396,7 +3388,9 @@ byte_checked_{pc}:",
         if self.pair.is_none() && matches!(self.mode, Mode::MachineView(..) | Mode::MachineOffset(..) | Mode::MachineList(_) | Mode::ListStore(..) | Mode::MachineStore(..)) {
             // A declined acquisition leaves *all* operations checked. Re-pin
             // after each slow read, never carry its previous bound forward.
-            writeln!(out, "  %byte_window_{pc} = call ptr @uvm_aot_{window}_window(ptr %ctx, i32 {receiver}, {kind}ptr %byte_len_{pc})
+            writeln!(out, "  %byte_window_{pc} = call ptr @uvm_aot_{window}_window(ptr %ctx, i32 {receiver}, {kind}ptr %window_len)
+  %window_len_{pc} = load i32, ptr %window_len
+  store i32 %window_len_{pc}, ptr %byte_len_{pc}
   store ptr %byte_window_{pc}, ptr %byte_base_{pc}").unwrap();
             if let Some(exit) = self.fused {
                 exit.pin(out, pc);
@@ -3438,10 +3432,10 @@ byte_checked_{pc}:",
                 Mode::ListStore(_, tag @ 1..=9) => ("lane_list", format!("i32 {tag}, ")),
                 _ => ("number", String::new()),
             };
-            writeln!(out, "  %map_source_{pc} = call ptr @uvm_aot_{read_window}_window(ptr %ctx, i32 {source}, {read_kind}ptr %byte_len_{read})
-  %map_result_{pc} = call ptr @uvm_aot_{window}_window(ptr %ctx, i32 {receiver}, {kind}ptr %byte_len_{pc})
-  %map_input_size_{pc} = load i32, ptr %byte_len_{read}
-  %map_output_size_{pc} = load i32, ptr %byte_len_{pc}
+            writeln!(out, "  %map_source_{pc} = call ptr @uvm_aot_{read_window}_window(ptr %ctx, i32 {source}, {read_kind}ptr %window_len)
+  %map_input_size_{pc} = load i32, ptr %window_len
+  %map_result_{pc} = call ptr @uvm_aot_{window}_window(ptr %ctx, i32 {receiver}, {kind}ptr %window_len)
+  %map_output_size_{pc} = load i32, ptr %window_len
   %map_equal_{pc} = icmp eq i32 %map_input_size_{pc}, %map_output_size_{pc}
   %map_distinct_{pc} = icmp ne ptr %map_source_{pc}, %map_result_{pc}
   %map_valid_{pc} = and i1 %map_equal_{pc}, %map_distinct_{pc}
@@ -3467,7 +3461,9 @@ byte_checked_{pc}:",
         }
         writeln!(out, "byte_resolve_{pc}:
   store i1 true, ptr %byte_seen_{pc}
-  %byte_window_{pc} = call ptr @uvm_aot_{window}_window(ptr %ctx, i32 {receiver}, {kind}ptr %byte_len_{pc})
+  %byte_window_{pc} = call ptr @uvm_aot_{window}_window(ptr %ctx, i32 {receiver}, {kind}ptr %window_len)
+  %window_len_{pc} = load i32, ptr %window_len
+  store i32 %window_len_{pc}, ptr %byte_len_{pc}
   store ptr %byte_window_{pc}, ptr %byte_base_{pc}
   br label %pc_{next}", next = pc + 1).unwrap();
     }

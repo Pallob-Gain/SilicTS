@@ -112,9 +112,9 @@ walk_fast_{pc}:", exit.index).unwrap();
   %walk_copy_{at} = load {ty}, ptr %r{src}
   store {ty} %walk_copy_{at}, ptr %r{dst}
   store i1 true, ptr %dirty_{dst}").unwrap();
-            } else {
-                writeln!(out, "  ; silicts-internal\n  store i32 {at}, ptr %position_pc, !alias.scope !2").unwrap();
             }
+            // A redundant managed copy leaves only its charge. No helper can
+            // observe its position before the next operation stores its own.
         }
         // Original copies each cost one instruction. The shared access
         // block performs its own charge and updates both dirty masks.
@@ -122,9 +122,6 @@ walk_fast_{pc}:", exit.index).unwrap();
   %walk_old_{pc} = load i32, ptr %pending
   %walk_count_{pc} = add i32 %walk_old_{pc}, {}
   store i32 %walk_count_{pc}, ptr %pending", pc - end).unwrap();
-        if !r.direct_load() {
-            writeln!(out, "  store i32 {pc}, ptr %position_pc, !alias.scope !2").unwrap();
-        }
         writeln!(out, "  br label %byte_load_{pc}
 walk_test_{pc}:
   ; silicts-pc {}
@@ -186,7 +183,7 @@ mod tests {
             assert!(hot.contains("br label %byte_load_11"));
             assert!(!hot.contains("call ") && !hot.contains("br i1"));
             assert!(hot.contains("i32 %walk_old_11, 2"));
-            assert_eq!(hot.contains("store i32 11, ptr %position_pc"), store);
+            assert!(!hot.contains("%position_pc"));
             assert!(ir.contains("br i1 %branch_4, label %pc_9, label %pc_"));
             assert!(ir.contains(if store { "call i32 @uvm_aot_seq_set(" } else { "call i32 @uvm_aot_sequence_read(" }));
         }
