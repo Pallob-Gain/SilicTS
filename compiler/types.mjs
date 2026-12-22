@@ -27,6 +27,11 @@ export function stateRepresentations({ states = [], constants }) {
 	});
 }
 
+// VALUE_OP selectors whose every successful result is a Boolean or a string.
+// Map and Set has() keep their exact check, which selects the native lookup.
+const predicates = new Set([3, 28, 29, 33, 47, 48, 70, 71, 72, 112, 113, 164, 170, 175, 176, 177]);
+const texts = new Set([14, 34, 36, 65, 67, 68, 73, 74, 75, 77, 78, 79]);
+
 function directResult([opcode, , b, c], constants, states) {
 	switch (opcode) {
 		case OP.CONST: return constantRep(constants[b]);
@@ -35,7 +40,8 @@ function directResult([opcode, , b, c], constants, states) {
 		case OP.BOX: return REP.DYN;
 		case OP.UNBOX: return c;
 		case OP.VALUE_OP:
-			if (b === 32) return REP.BOOL; // TRUTHY always produces a boolean.
+			if (b === 32 || predicates.has(b)) return REP.BOOL;
+			if (texts.has(b)) return REP.STRING;
 			if (b === 211) return REP.U8;
 			// Only successful string length reads produce a destination.
 			return b === 64 || b === 218 ? REP.NUMBER : REP.DYN;

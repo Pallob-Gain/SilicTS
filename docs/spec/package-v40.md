@@ -121,6 +121,11 @@ The following table overrides the corresponding UVM38 rules.
 | 54 | `b = 79, 80` view indexOf, lastIndexOf | `i32` |
 | 55 | `b = 6, 9, 12, 225` array push, unshift, indexOf, lastIndexOf | `i32` |
 | 55 | `b = 13` array includes | Bool |
+| 55 | `b = 3, 28, 29, 33, 47, 48` in, class, object, nullish, array and own-property tests | Bool |
+| 55 | `b = 70, 71, 72, 112, 113` text includes, startsWith, endsWith, isFinite, isNaN | Bool |
+| 55 | `b = 164, 170, 175, 176, 177` Map and Set delete, collection type tests | Bool |
+| 55 | `b = 14, 34, 36` array join, typeof, String conversion | String |
+| 55 | `b = 65, 67, 68, 73, 74, 75, 77, 78, 79` charAt, slice, substring, trim, case changes, replace, repeat, fromCharCode | String |
 | 55 | `b = 64, 69` string length, indexOf | `i32` |
 | 55 | `b = 66` charCodeAt | `u16` |
 | 55 | `b = 110, 111` imul, clz32 | `i32` |

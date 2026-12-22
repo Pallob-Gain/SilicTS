@@ -22,6 +22,15 @@ fn fixed_result(instruction: Instruction, constants: &[Value], states: &[Rep]) -
         17 | 24 | 25 | 32 => Rep::String,
         52 | 53 => Rep::Number,
         55 if instruction.b == 32 => Rep::Bool,
+        // Every successful result of these predicates is a Boolean: in, class
+        // and object tests, nullish, array test, own property, text searches,
+        // finite and NaN tests, Map and Set removals and type tests. A has()
+        // result stays unproven: its exact check selects the native lookup.
+        55 if matches!(instruction.b, 3 | 28 | 29 | 33 | 47 | 48 | 70..=72 | 112 | 113
+            | 164 | 170 | 175..=177) => Rep::Bool,
+        // Join, typeof, String conversion, charAt, slices, trims, case
+        // changes, replace, repeat and fromCharCode create text or fail.
+        55 if matches!(instruction.b, 14 | 34 | 36 | 65 | 67 | 68 | 73..=75 | 77..=79) => Rep::String,
         // String switch returns a checked u8 ordinal, including 255 for a miss.
         55 if instruction.b == 211 => Rep::Primitive(1),
         // A bad receiver fails before assignment.
