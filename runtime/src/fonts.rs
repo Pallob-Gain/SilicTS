@@ -120,10 +120,9 @@ impl Fonts {
     pub(super) fn read<const CHECKED: bool>(
         reader: &mut Reader<'_>,
         widgets: usize,
-        allow_absent: bool,
     ) -> Result<Self> {
         let count = reader.count(MAX_FONTS, "font faces")?;
-        if count == 0 && widgets == 0 && allow_absent {
+        if count == 0 && widgets == 0 {
             return Ok(Self::default());
         }
         if count == 0 || widgets == 0 {
@@ -392,9 +391,9 @@ mod tests {
             checksum: u32::MAX,
         };
         let fonts = if fixed_image {
-            Fonts::read::<false>(&mut reader, 2, false)
+            Fonts::read::<false>(&mut reader, 2)
         } else {
-            Fonts::read::<true>(&mut reader, 2, false)
+            Fonts::read::<true>(&mut reader, 2)
         }?;
         Ok(Assets {
             fonts,

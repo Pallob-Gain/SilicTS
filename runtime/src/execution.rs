@@ -3161,7 +3161,7 @@ impl Machine<'_> {
                     Some(match import {
                         native::Import::External(binding) if crate::machine_numbers(self.functions) =>
                             native::machine_external(binding, arguments, &mut native.external_states)?,
-                        _ => native::invoke(import, arguments, native, self.assets)?,
+                        _ => native::invoke(import, arguments, native)?,
                     })
                 }
             }

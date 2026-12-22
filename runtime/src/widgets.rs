@@ -279,12 +279,6 @@ pub(super) fn parse(kind: u8, config: &[u8]) -> Result<Control> {
     Ok(control)
 }
 
-/// Pre-UVM37 JSON configuration; unit-test fixtures only.
-#[cfg(all(test, feature = "native-widgets"))]
-pub(super) fn parse_json(kind: u8, config: String) -> Result<Control> {
-    parse(kind, &super::widget_records::legacy::config(kind, &config)?)
-}
-
 #[cfg(not(feature = "native-widgets"))]
 pub(super) fn parse(_kind: u8, _config: &[u8]) -> Result<Control> {
     Err("native widget support is disabled in this runtime".into())

@@ -710,7 +710,8 @@ pub struct Package {
     startup: Option<usize>,
     hardware: Option<Hardware>,
     assets: Assets,
-    // None preserves the pre-UVM7 metadata shape; Some includes null entries.
+    // None in a worker's package, which owns no callbacks. Some has one entry
+    // per UART.
     on_data: Option<Vec<Option<usize>>>,
     callables: Option<Vec<Option<usize>>>,
     native_imports: native::ImportTable,
@@ -867,29 +868,28 @@ fn crc32(bytes: &[u8]) -> u32 {
 const PACKAGE_MAGIC: [u8; 4] = *b"UVMe";
 const LATEST_PACKAGE_VERSION: usize = typed::numeric_bytecode::VERSION;
 
-fn package_version(header: &mut Reader<'_>) -> Result<usize> {
+/// Accept only the current package format.
+fn package_version(header: &mut Reader<'_>) -> Result<()> {
     let mut magic = [0; 4];
     header.read_exact(&mut magic)?;
-    // Historical hand-assembled unit fixtures exercise individual parser
-    // invariants. No alternate format reader is linked into a product.
-    #[cfg(test)]
-    if magic.as_slice() != PACKAGE_MAGIC {
-        return tests::fixture_version(&magic, header);
-    }
     if magic.as_slice() != PACKAGE_MAGIC {
         return Err("invalid package magic: expected UVM40, rebuild from source".into());
     }
     if header.u16()? != LATEST_PACKAGE_VERSION || header.u16()? != LATEST_PACKAGE_VERSION {
         return Err("unsupported package version or native ABI: expected UVM40".into());
     }
-    Ok(LATEST_PACKAGE_VERSION)
+    Ok(())
 }
 
-// UVM40 permits storage code 10 for f64 fields, but the only runtime
+// The format permits storage code 10 for f64 fields, but the only runtime
 // representation of these values is Number (scalar ABI tag 11). Compare
 // the entire wire kind so reserved high bits still fail validation.
-fn loaded_field_kind(version: usize, kind: usize) -> usize {
-    if version == typed::numeric_bytecode::VERSION && kind == 10 { 11 } else { kind }
+fn loaded_field_kind(kind: usize) -> usize {
+    if kind == 10 {
+        11
+    } else {
+        kind
+    }
 }
 
 /// Copy a checked package without its `elided` body ranges (instruction bytes,
@@ -1597,8 +1597,8 @@ impl Package {
             fixed_image: !CHECK_CODE,
             checksum: u32::MAX,
         };
-        let version = if CHECK_CODE {
-            package_version(&mut header)?
+        if CHECK_CODE {
+            package_version(&mut header)?;
         } else {
             // Stripped fixed-execution image: its own magic, the source package
             // format version and the image/descriptor version.
@@ -1607,14 +1607,12 @@ impl Package {
             if magic != aot::FIXED_IMAGE_MAGIC {
                 return Err("invalid fixed AOT image magic".into());
             }
-            let version = header.u16()?;
-            if (version != LATEST_PACKAGE_VERSION && !(cfg!(test) && (1..LATEST_PACKAGE_VERSION).contains(&version)))
+            if header.u16()? != LATEST_PACKAGE_VERSION
                 || header.u16()? != aot::FIXED_EXECUTION_VERSION as usize
             {
                 return Err("unsupported fixed AOT image version".into());
             }
-            version
-        };
+        }
         let length = header.u32()?;
         // A fixed image records its source package's CRC32 here for build
         // tooling; the device never checks it.
@@ -1701,18 +1699,20 @@ impl Package {
                     Value::String(literal)
                 }
                 3 => Value::String(reader.string()?.into()),
-                4 if version >= 13 => Value::Undefined,
-                5 if version >= 24 => {
+                4 => Value::Undefined,
+                5 => {
                     let kind = reader.u8()? as u8;
                     let mut bits = [0; 8];
                     reader.read_exact(&mut bits)?;
                     let primitive = typed::numeric_bytecode::constant(
-                        version, kind, u64::from_le_bytes(bits),
+                        LATEST_PACKAGE_VERSION,
+                        kind,
+                        u64::from_le_bytes(bits),
                     )?;
                     Value::primitive(primitive)
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "bigint"))]
-                6 if version >= 33 => {
+                6 => {
                     let sign = reader.u8()? as u8;
                     let length = reader.u16()?;
                     if length > 512 {
@@ -1721,12 +1721,12 @@ impl Package {
                     Value::BigInt(bigint::BigInt::from_bytes(sign, &reader.payload(length, image)?)?)
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
-                7 if version >= 33 && !CHECK_CODE => {
+                7 if !CHECK_CODE => {
                     let pattern = linked_patterns.next().ok_or("fixed pattern count mismatch")?;
                     Value::RegExpProgram(regexp::ProgramRef::Fixed(&pattern.0))
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
-                7 if version >= 33 => {
+                7 => {
                     let start = reader.position;
                     let length = reader.u32()?;
                     if length > 65536 {
@@ -1739,12 +1739,12 @@ impl Package {
                     Value::RegExpProgram(regexp::ProgramRef::local(program))
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-                8 if version >= 34 && !CHECK_CODE => {
+                8 if !CHECK_CODE => {
                     let linked = linked_layouts.next().ok_or("fixed layout count mismatch")?;
                     Value::RecordLayout(record_layout::LayoutRef::Fixed(&linked.layout))
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-                8 if version >= 34 => {
+                8 => {
                     let start = reader.position;
                     let header = reader.u8()? as usize;
                     let count = header & 0x7f;
@@ -1752,7 +1752,6 @@ impl Package {
                         return Err("invalid packed record field count".into());
                     }
                     let class_id = if header & 0x80 != 0 {
-                        if version < 38 { return Err("class layouts require UVM38".into()); }
                         let id = reader.u16()? as u16;
                         if id == 0 { return Err("invalid packed record class ID".into()); }
                         id
@@ -1761,10 +1760,7 @@ impl Package {
                     let mut total = 0usize;
                     for _ in 0..count {
                         let kind = reader.u8()?;
-                        let kind = loaded_field_kind(version, kind.into()) as u8;
-                        if kind == 13 && version < 38 {
-                            return Err("mixed record layouts require UVM38".into());
-                        }
+                        let kind = loaded_field_kind(kind.into()) as u8;
                         let len = reader.u16()?;
                         total = total.checked_add(len).ok_or("record key length overflow")?;
                         if total > 4096 {
@@ -1787,7 +1783,7 @@ impl Package {
                     Value::RecordLayout(record_layout::LayoutRef::new(layout))
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
-                9 if version >= 34 => {
+                9 => {
                     let id = reader.u8()? as u8;
                     if !(1..=2).contains(&id) {
                         return Err("invalid well-known Symbol".into());
@@ -1795,7 +1791,7 @@ impl Package {
                     Value::Symbol(id)
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
-                10 if version >= 38 && JSON_PLANS => {
+                10 if JSON_PLANS => {
                     let plan = linked_schemas.next().ok_or("fixed schema count mismatch")?;
                     let length = reader.u32()?;
                     let start = 16 + reader.position;
@@ -1807,7 +1803,7 @@ impl Package {
                     Value::JsonSchema(Rc::new(plan.instantiate()))
                 }
                 #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
-                10 if version >= 38 => {
+                10 => {
                     let length = reader.u32()?;
                     if !(5..=65536).contains(&length) {
                         return Err("invalid JSON schema length".into());
@@ -1899,7 +1895,7 @@ impl Package {
                     let b = reader.u16()?;
                     let c = reader.u32()?;
                     let c = if matches!(opcode, 73 | 74) {
-                        (loaded_field_kind(version, c >> 16) << 16) | (c & 0xffff)
+                        (loaded_field_kind(c >> 16) << 16) | (c & 0xffff)
                     } else { c };
                     code.push(Instruction { opcode, a, b, c });
                 }
@@ -1917,9 +1913,9 @@ impl Package {
                 is_generator: false,
                 receives_this: false,
                 rest_index: None,
-                modern_values: version >= 13,
+                modern_values: true,
                 #[cfg(test)]
-                machine_numbers: version == typed::numeric_bytecode::VERSION,
+                machine_numbers: true,
                 name,
                 registers,
                 #[cfg(not(target_os = "espidf"))]
@@ -1953,9 +1949,6 @@ impl Package {
         if widget_count != 0 {
             return Err("fixed firmware omits widget records".into());
         }
-        if widget_count == 0 && version == 1 {
-            return Err("package needs a root View".into());
-        }
         let mut widgets: Vec<Widget> = Vec::with_capacity(widget_count);
         let mut rows = ui.map_or(&[][..], |rows| rows.data);
         for id in 0..widget_count {
@@ -1968,7 +1961,7 @@ impl Package {
             let text = constant_string(&constants, text_id)?.into_name();
             let style = if let Some(style) = linked_style {
                 widget_records::StyleRecord::linked(style)
-            } else if version >= 37 {
+            } else {
                 let count = reader.u8()?;
                 let mut record = vec![count];
                 for _ in 0..count.min(16) {
@@ -1979,18 +1972,9 @@ impl Package {
                     reader.read_exact(&mut record[start..])?;
                 }
                 widget_records::StyleRecord::new(record)?
-            } else {
-                legacy_style(&constant_string(&constants, reader.u16()?)?)?
             };
             add_string_storage(&mut decoded_strings, text.len() + style.len())?;
-            if kind > 17
-                || (kind == 17 && version < 31)
-                || (kind >= 6 && version < 19)
-                || (kind == 16 && version < 29)
-                || (kind == 3 && version < 5)
-                || (kind == 4 && version < 6)
-                || (kind == 5 && version < 18)
-            {
+            if kind > 17 {
                 return Err("invalid widget kind".into());
             }
             if kind >= 3 && !text.is_empty() {
@@ -2060,37 +2044,27 @@ impl Package {
                 || !widgets::interactive(widgets[widget].kind)
                 || events[widget].is_some()
             {
-                return Err(if version < 18 {
-                    "invalid or duplicate click event"
-                } else {
-                    "invalid or duplicate widget event"
-                }
-                .into());
+                return Err("invalid or duplicate widget event".into());
             }
             if function >= functions.len() {
                 return Err("invalid event function".into());
             }
             events[widget] = Some(function);
         }
-        let (startup, mut hardware) = if version >= 2 {
-            let startup = reader.u16()?;
-            if startup >= functions.len() {
-                return Err("invalid startup function".into());
-            }
-            let hardware = Hardware::read::<CHECK_HARDWARE>(
-                &mut reader,
-                &mut decoded_strings,
-                widget_count,
-                version,
-                functions.len(),
-            )?;
-            (Some(startup), Some(hardware))
-        } else {
-            (None, None)
-        };
+        let startup = reader.u16()?;
+        if startup >= functions.len() {
+            return Err("invalid startup function".into());
+        }
+        let mut hardware = Hardware::read::<CHECK_HARDWARE>(
+            &mut reader,
+            &mut decoded_strings,
+            widget_count,
+            LATEST_PACKAGE_VERSION,
+            functions.len(),
+        )?;
         // Fixed images omit the exception records: the generated descriptor
         // carries the same verified handlers and innermost-handler segments.
-        if version >= 4 && CHECK_CODE {
+        if CHECK_CODE {
             let start = reader.position;
             for _ in 0..reader.count(4096, "exception handlers")? {
                 let id = reader.u16()?;
@@ -2107,114 +2081,108 @@ impl Package {
             if let Some(ranges) = elided.as_mut() {
                 ranges.push(start..reader.position);
             }
-        } else if version < 4
-            && !CHECK_CODE
-            && functions
-                .iter()
-                .any(|function| function.handler_count() != 0)
-        {
-            return Err("fixed AOT legacy package contains exception metadata".into());
         }
         // Only pixel records may extend beyond the original executable budget.
         reader.limit = length;
         reader.boundary_error = "truncated package";
-        let mut assets = if version >= 5 {
-            fixed_sections::assets::<CHECK_CODE>(&mut reader, &widgets, version)?
+        let mut assets = fixed_sections::assets::<CHECK_CODE>(&mut reader, &widgets)?;
+        let count = reader.count(4096 - bindings.len(), "combined property bindings")?;
+        let count = if let Some(table) = links {
+            if count + table.text != table.bindings.len() {
+                return Err("fixed property binding count mismatch".into());
+            }
+            reader.skip(count * 5)?;
+            for b in &table.bindings[table.text..] {
+                if b.property == Property::Visible {
+                    widgets[b.widget].visible = Some(true);
+                }
+            }
+            0
         } else {
-            Assets::default()
+            count
         };
-        if version >= 6 {
-            let count = reader.count(4096 - bindings.len(), "combined property bindings")?;
-            let count = if let Some(table) = links {
-                if count + table.text != table.bindings.len() {
-                    return Err("fixed property binding count mismatch".into());
+        bindings.reserve_exact(count);
+        let mut properties = if CHECK_CODE {
+            vec![0u64; widget_count]
+        } else {
+            Vec::new()
+        };
+        for _ in 0..count {
+            let widget = reader.u16()?;
+            let property = reader.u8()?;
+            let function = reader.u16()?;
+            let record = widgets
+                .get_mut(widget)
+                .ok_or("invalid property binding widget")?;
+            if (property > 8 && !(17..=32).contains(&property))
+                || (CHECK_CODE && properties[widget] & (1 << property) != 0)
+            {
+                return Err("duplicate or invalid property binding".into());
+            }
+            if CHECK_CODE {
+                properties[widget] |= 1 << property;
+            }
+            let property = match property {
+                0 if widgets::container(record.kind) && widget != 0 => {
+                    record.visible = Some(true);
+                    Property::Visible
                 }
-                reader.skip(count * 5)?;
-                for b in &table.bindings[table.text..] {
-                    if b.property == Property::Visible { widgets[b.widget].visible = Some(true); }
+                1 if matches!(record.kind, 4 | 5) => Property::Value,
+                2 if widgets::interactive(record.kind) => Property::Enabled,
+                3 if matches!(record.kind, 7 | 8) => Property::Checked,
+                4 if matches!(record.kind, 9 | 14) => Property::Selected,
+                5 if record.kind == 6 => Property::InputText,
+                6 if record.kind == 10 => Property::Date,
+                7 if matches!(record.kind, 11 | 16) => Property::ChartData,
+                8 if record.kind == 12 => Property::GaugeValue,
+                17..=32 if widgets::style_binding(record.kind, property - 16) => {
+                    Property::Style(property - 16)
                 }
-                0
-            } else { count };
-            bindings.reserve_exact(count);
-            let mut properties = if CHECK_CODE { vec![0u64; widget_count] } else { Vec::new() };
-            for _ in 0..count {
-                let widget = reader.u16()?;
-                let property = reader.u8()?;
-                let function = reader.u16()?;
-                let record = widgets
-                    .get_mut(widget)
-                    .ok_or("invalid property binding widget")?;
-                if (CHECK_CODE && version < 19 && bound[widget])
-                    || (property > 8 && (version < 37 || !(17..=32).contains(&property)))
-                    || (CHECK_CODE && properties[widget] & (1 << property) != 0)
-                {
-                    return Err("duplicate or invalid property binding".into());
-                }
-                if CHECK_CODE { properties[widget] |= 1 << property; }
-                let property = match property {
-                    0 if (record.kind == 0
-                        || (version >= 19 && widgets::container(record.kind)))
-                        && widget != 0 =>
-                    {
-                        record.visible = Some(true);
-                        Property::Visible
-                    }
-                    1 if matches!(record.kind, 4 | 5) => Property::Value,
-                    2 if version >= 19 && widgets::interactive(record.kind) => Property::Enabled,
-                    3 if version >= 19 && matches!(record.kind, 7 | 8) => Property::Checked,
-                    4 if version >= 19 && matches!(record.kind, 9 | 14) => Property::Selected,
-                    5 if version >= 19 && record.kind == 6 => Property::InputText,
-                    6 if version >= 19 && record.kind == 10 => Property::Date,
-                    7 if version >= 19 && matches!(record.kind, 11 | 16) => Property::ChartData,
-                    8 if version >= 19 && record.kind == 12 => Property::GaugeValue,
-                    17..=32 if widgets::style_binding(record.kind, property - 16) => {
-                        Property::Style(property - 16)
-                    }
-                    _ => return Err("invalid property binding kind or target".into()),
-                };
-                if CHECK_CODE {
-                    verify_binding_for(
-                        functions
-                            .get(function)
-                            .ok_or("invalid property binding function")?,
-                        property,
-                    )?;
-                } else if function >= functions.len() {
-                    return Err("invalid property binding function".into());
-                }
-                if CHECK_CODE { bound[widget] = true; }
-                bindings.push(Binding {
-                    widget,
-                    function,
+                _ => return Err("invalid property binding kind or target".into()),
+            };
+            if CHECK_CODE {
+                verify_binding_for(
+                    functions
+                        .get(function)
+                        .ok_or("invalid property binding function")?,
                     property,
-                });
+                )?;
+            } else if function >= functions.len() {
+                return Err("invalid property binding function".into());
             }
-            for _ in 0..reader.count(4096, "Progress descriptors")? {
-                let widget = reader.u16()?;
-                let variant = reader.u8()?;
-                let record = widgets
-                    .get_mut(widget)
-                    .ok_or("invalid Progress descriptor widget")?;
-                if !matches!(record.kind, 4 | 5)
-                    || record.progress.is_some()
-                    || variant > 1
-                    || (record.kind == 5 && variant != 0)
-                {
-                    return Err("invalid or duplicate Progress descriptor".into());
-                }
-                record.progress = Some(Progress {
-                    variant,
-                    value: 0.0,
-                });
+            bindings.push(Binding {
+                widget,
+                function,
+                property,
+            });
+        }
+        for _ in 0..reader.count(4096, "Progress descriptors")? {
+            let widget = reader.u16()?;
+            let variant = reader.u8()?;
+            let record = widgets
+                .get_mut(widget)
+                .ok_or("invalid Progress descriptor widget")?;
+            if !matches!(record.kind, 4 | 5)
+                || record.progress.is_some()
+                || variant > 1
+                || (record.kind == 5 && variant != 0)
+            {
+                return Err("invalid or duplicate Progress descriptor".into());
             }
-            if CHECK_CODE && widgets.iter().enumerate().any(|(id, widget)| {
+            record.progress = Some(Progress {
+                variant,
+                value: 0.0,
+            });
+        }
+        if CHECK_CODE
+            && widgets.iter().enumerate().any(|(id, widget)| {
                 matches!(widget.kind, 4 | 5)
                     && (properties[id] & 2 == 0 || widget.progress.is_none())
-            }) {
-                return Err(
-                    "every Progress or Slider requires one value binding and descriptor".into(),
-                );
-            }
+            })
+        {
+            return Err(
+                "every Progress or Slider requires one value binding and descriptor".into(),
+            );
         }
         // Host builds keep independently owned tables for fixture mutation.
         // Fixed firmware borrows both static slices, including on reset.
@@ -2222,277 +2190,164 @@ impl Package {
             Some(table) => (table.bindings.into(), table.events.into()),
             None => (bindings.into(), events.into()),
         };
-        let on_data = if version >= 7 {
-            let hardware = hardware
-                .as_ref()
-                .ok_or("onData requires hardware metadata")?;
-            let mut callbacks = vec![None; hardware.uarts.len()];
-            for _ in 0..reader.count(3, "onData callbacks")? {
-                let uart = reader.u16()?;
-                let function = reader.u16()?;
-                let slot = callbacks
-                    .get_mut(uart)
-                    .ok_or("invalid onData UART resource")?;
-                if slot.is_some() || hardware.uarts[uart].on_readable.is_some() {
-                    return Err("UART cannot have duplicate or mixed receive callbacks".into());
-                }
-                if function >= functions.len() {
-                    return Err("invalid UART onData function".into());
-                }
-                if startup == Some(function)
-                    || events.contains(&Some(function))
-                    || bindings.iter().any(|binding| binding.function == function)
-                    || hardware
-                        .uarts
-                        .iter()
-                        .any(|uart| uart.on_readable == Some(function))
-                {
-                    return Err(
-                        "onData function cannot be shared with another callback kind or startup"
-                            .into(),
-                    );
-                }
-                *slot = Some(function);
+        let mut on_data = vec![None; hardware.uarts.len()];
+        for _ in 0..reader.count(3, "onData callbacks")? {
+            let uart = reader.u16()?;
+            let function = reader.u16()?;
+            let slot = on_data
+                .get_mut(uart)
+                .ok_or("invalid onData UART resource")?;
+            if slot.is_some() || hardware.uarts[uart].on_readable.is_some() {
+                return Err("UART cannot have duplicate or mixed receive callbacks".into());
             }
-            Some(callbacks)
-        } else {
-            None
-        };
+            if function >= functions.len() {
+                return Err("invalid UART onData function".into());
+            }
+            if startup == function
+                || events.contains(&Some(function))
+                || bindings.iter().any(|binding| binding.function == function)
+                || hardware
+                    .uarts
+                    .iter()
+                    .any(|uart| uart.on_readable == Some(function))
+            {
+                return Err(
+                    "onData function cannot be shared with another callback kind or startup".into(),
+                );
+            }
+            *slot = Some(function);
+        }
         // Earlier ranges (code, handlers, layout payloads) have already
         // shifted both suffix sections by the same checked byte count.
         #[cfg(not(target_os = "espidf"))]
         let shift = elided.as_ref().map(|ranges| ranges.iter().map(|r| r.len()).sum::<usize>());
         let linked_metadata = prefix.and_then(|p| p.metadata.as_ref());
-        let (callables, native_imports): (_, native::ImportTable) = if version >= 9 {
-            let mut callables = vec![None; functions.len()];
-            for _ in 0..reader.count(4096, "callable functions")? {
-                let id = reader.u16()?;
-                let arity = reader.u8()? as usize;
-                let function = functions.get(id).ok_or("invalid callable function")?;
-                if callables[id].is_some() {
-                    return Err("duplicate callable function".into());
-                }
-                if arity > MAX_CALL_ARGUMENTS || arity > function.registers {
-                    return Err("invalid callable arity".into());
-                }
-                if startup == Some(id)
-                    || (version < 30
-                        && events
-                            .iter()
-                            .enumerate()
-                            .any(|(widget, event)| *event == Some(id) && widgets[widget].kind == 2))
-                    || bindings.iter().any(|binding| binding.function == id)
-                    || hardware.as_ref().is_some_and(|hardware| {
-                        hardware
-                            .uarts
-                            .iter()
-                            .any(|uart| uart.on_readable == Some(id))
-                    })
-                    || on_data
-                        .as_ref()
-                        .is_some_and(|callbacks| callbacks.contains(&Some(id)))
-                {
-                    return Err(
-                        "callable function cannot also be an application callback or startup"
-                            .into(),
-                    );
-                }
-                callables[id] = Some(arity);
+        let mut callables = vec![None; functions.len()];
+        for _ in 0..reader.count(4096, "callable functions")? {
+            let id = reader.u16()?;
+            let arity = reader.u8()? as usize;
+            let function = functions.get(id).ok_or("invalid callable function")?;
+            if callables[id].is_some() {
+                return Err("duplicate callable function".into());
             }
-            #[cfg(not(target_os = "espidf"))]
-            if let Some(n) = shift { assets.linked_offsets = Some([reader.position + 16 - n, 0]); }
-            let imports = match linked_metadata {
-                Some(rows) => rows.imports(&mut reader, registry, async_registry)?,
-                None if FLASH_POOL && cfg!(all(target_os = "espidf", feature = "fixed-aot")) =>
-                    return Err("missing linked native imports".into()),
-                None => native::read_imports(&mut reader, registry, async_registry)?.into(),
-            };
-            (Some(callables), imports)
-        } else {
-            (None, Default::default())
+            if arity > MAX_CALL_ARGUMENTS || arity > function.registers {
+                return Err("invalid callable arity".into());
+            }
+            if startup == id
+                || bindings.iter().any(|binding| binding.function == id)
+                || hardware
+                    .uarts
+                    .iter()
+                    .any(|uart| uart.on_readable == Some(id))
+                || on_data.contains(&Some(id))
+            {
+                return Err(
+                    "callable function cannot also be an application callback or startup".into(),
+                );
+            }
+            callables[id] = Some(arity);
+        }
+        #[cfg(not(target_os = "espidf"))]
+        if let Some(n) = shift {
+            assets.linked_offsets = Some([reader.position + 16 - n, 0]);
+        }
+        let native_imports: native::ImportTable = match linked_metadata {
+            Some(rows) => rows.imports(&mut reader, registry, async_registry)?,
+            None if FLASH_POOL && cfg!(all(target_os = "espidf", feature = "fixed-aot")) => {
+                return Err("missing linked native imports".into())
+            }
+            None => native::read_imports(&mut reader, registry, async_registry)?.into(),
         };
-        if version >= 10 {
-            if reader.u16()? != functions.len() {
-                return Err("invalid async function metadata count".into());
+        if reader.u16()? != functions.len() {
+            return Err("invalid async function metadata count".into());
+        }
+        for function in &mut functions {
+            function.captures = reader.u8()? as usize;
+            let flags = reader.u8()?;
+            if flags > 2 {
+                return Err("invalid async function flags".into());
             }
-            for function in &mut functions {
-                function.captures = reader.u8()? as usize;
-                let flags = reader.u8()?;
-                if flags > (if version >= 34 { 2 } else { 1 }) {
-                    return Err("invalid async function flags".into());
-                }
-                function.is_async = flags == 1;
-                function.is_generator = flags == 2;
-                if function.is_generator
-                    && !cfg!(any(not(target_os = "espidf"), feature = "generators"))
-                {
-                    return Err("generator support is not linked".into());
-                }
+            function.is_async = flags == 1;
+            function.is_generator = flags == 2;
+            if function.is_generator
+                && !cfg!(any(not(target_os = "espidf"), feature = "generators"))
+            {
+                return Err("generator support is not linked".into());
             }
         }
-        if version >= 12 {
-            let description = hardware
-                .as_mut()
-                .ok_or("peripherals require hardware metadata")?;
-            fixed_sections::peripherals(&mut reader, description, version)?;
-            if CHECK_HARDWARE && version < 26 {
-                description.validate(widgets.len(), functions.len())?;
+        fixed_sections::peripherals(&mut reader, &mut hardware)?;
+        let mut callbacks = std::collections::BTreeSet::new();
+        for irq in &hardware.interrupts {
+            let id = irq.function;
+            if id >= functions.len() {
+                return Err("invalid GPIO interrupt function".into());
             }
-            let mut callbacks = std::collections::BTreeSet::new();
-            for irq in &description.interrupts {
-                let id = irq.function;
-                if id >= functions.len() {
-                    return Err("invalid GPIO interrupt function".into());
-                }
-                if !callbacks.insert(id)
-                    || startup == Some(id)
-                    || events.contains(&Some(id))
-                    || bindings.iter().any(|binding| binding.function == id)
-                    || callables.as_ref().is_some_and(|table| table[id].is_some())
-                    || on_data
-                        .as_ref()
-                        .is_some_and(|table| table.contains(&Some(id)))
-                    || description
-                        .uarts
-                        .iter()
-                        .any(|uart| uart.on_readable == Some(id))
-                    || functions[id].is_async
-                    || functions[id].captures != 0
-                {
-                    return Err("GPIO interrupt function cannot be shared, async, or capture runtime locals".into());
-                }
+            if !callbacks.insert(id)
+                || startup == id
+                || events.contains(&Some(id))
+                || bindings.iter().any(|binding| binding.function == id)
+                || callables[id].is_some()
+                || on_data.contains(&Some(id))
+                || hardware
+                    .uarts
+                    .iter()
+                    .any(|uart| uart.on_readable == Some(id))
+                || functions[id].is_async
+                || functions[id].captures != 0
+            {
+                return Err(
+                    "GPIO interrupt function cannot be shared, async, or capture runtime locals"
+                        .into(),
+                );
             }
-        } else if native_imports.iter().any(|import| {
-            matches!(
-                import,
-                native::Import::Peripheral(_)
-                    | native::Import::GpioRemoveInterrupt
-                    | native::Import::GpioSetMode
-                    | native::Import::GpioGetMode
-            )
-        }) {
-            return Err("peripheral native imports require UVM12".into());
-        }
-        if version < 22
-            && native_imports.iter().any(|import| {
-                matches!(
-                    import,
-                    native::Import::Peripheral(
-                        peripherals::Operation::EncoderGenerate
-                            | peripherals::Operation::EncoderStart
-                            | peripherals::Operation::EncoderStop
-                    )
-                )
-            })
-        {
-            return Err("encoder native imports require UVM22".into());
-        }
-        #[cfg(feature = "threading")]
-        if version < 23
-            && native_imports
-                .iter()
-                .any(|import| matches!(import, native::Import::Thread(_)))
-        {
-            return Err("thread native imports require UVM23".into());
         }
         for (id, function) in functions.iter_mut().enumerate() {
-            function.arity = callables
-                .as_deref()
-                .and_then(|v| v.get(id))
-                .copied()
-                .flatten()
-                .unwrap_or(0);
+            function.arity = callables[id].unwrap_or(0);
             if function.captures > function.arity {
                 return Err("invalid closure capture count".into());
             }
         }
-        if version >= 13 {
-            if reader.u16()? != functions.len() {
-                return Err("invalid library function metadata count".into());
-            }
-            for function in &mut functions {
-                let flags = reader.u8()?;
-                let rest = reader.u8()? as usize;
-                if flags > 1 {
-                    return Err("invalid library function flags".into());
-                }
-                function.receives_this = flags == 1;
-                function.rest_index = (rest != 255).then_some(rest);
-                let leading = function.captures + usize::from(function.receives_this);
-                if leading > function.arity
-                    || function
-                        .rest_index
-                        .is_some_and(|rest| rest < leading || rest + 1 != function.arity)
-                {
-                    return Err("invalid receiver or rest parameter metadata".into());
-                }
-            }
-        } else if native_imports
-            .iter()
-            .any(|import| matches!(import, native::Import::Io(_)))
-        {
-            return Err("bus and UART runtime handle imports require UVM13".into());
+        if reader.u16()? != functions.len() {
+            return Err("invalid library function metadata count".into());
         }
-        if version < 14
-            && native_imports
-                .iter()
-                .any(|import| matches!(import, native::Import::Async(_)))
-        {
-            return Err("asynchronous native imports require UVM14".into());
-        }
-        if version >= 15 {
-            #[cfg(not(target_os = "espidf"))]
-            if let (Some(offsets), Some(n)) = (&mut assets.linked_offsets, shift) {
-                offsets[1] = reader.position + 16 - n;
+        for function in &mut functions {
+            let flags = reader.u8()?;
+            let rest = reader.u8()? as usize;
+            if flags > 1 {
+                return Err("invalid library function flags".into());
             }
-            assets.resources = match linked_metadata {
-                Some(rows) => rows.resources(&mut reader)?,
-                None if FLASH_POOL && cfg!(all(target_os = "espidf", feature = "fixed-aot")) =>
-                    return Err("missing linked resource table".into()),
-                None => fixed_sections::resources::<CHECK_CODE>(&mut reader)?.into(),
-            };
-        } else if native_imports.iter().any(|import| {
-            matches!(
-                import,
-                native::Import::ResourceInfo
-                    | native::Import::ResourceRead
-                    | native::Import::ResourceReadOwned
-            )
-        }) {
-            return Err("raw resource imports require UVM15".into());
-        }
-        if version >= 16 {
-            let description = hardware
-                .as_mut()
-                .ok_or("touch metadata requires hardware metadata")?;
-            fixed_sections::touch(description, &mut reader, &mut decoded_strings)?;
-            if CHECK_HARDWARE && version < 26 {
-                description.validate(widgets.len(), functions.len())?;
+            function.receives_this = flags == 1;
+            function.rest_index = (rest != 255).then_some(rest);
+            let leading = function.captures + usize::from(function.receives_this);
+            if leading > function.arity
+                || function
+                    .rest_index
+                    .is_some_and(|rest| rest < leading || rest + 1 != function.arity)
+            {
+                return Err("invalid receiver or rest parameter metadata".into());
             }
         }
-        if version >= 17 {
-            let description = hardware
-                .as_mut()
-                .ok_or("display orientation requires hardware metadata")?;
-            fixed_sections::display_orientation(description, &mut reader)?;
-            if CHECK_HARDWARE && version < 26 {
-                description.validate(widgets.len(), functions.len())?;
-            }
+        #[cfg(not(target_os = "espidf"))]
+        if let (Some(offsets), Some(n)) = (&mut assets.linked_offsets, shift) {
+            offsets[1] = reader.position + 16 - n;
         }
+        assets.resources = match linked_metadata {
+            Some(rows) => rows.resources(&mut reader)?,
+            None if FLASH_POOL && cfg!(all(target_os = "espidf", feature = "fixed-aot")) => {
+                return Err("missing linked resource table".into())
+            }
+            None => fixed_sections::resources::<CHECK_CODE>(&mut reader)?.into(),
+        };
+        fixed_sections::touch(&mut hardware, &mut reader, &mut decoded_strings)?;
+        fixed_sections::display_orientation(&mut hardware, &mut reader)?;
         #[cfg(all(target_os = "espidf", feature = "fixed-no-widget-records"))]
-        if version >= 19 {
-            fixed_sections::absent(&mut reader, "native widget descriptors")?;
-        }
+        fixed_sections::absent(&mut reader, "native widget descriptors")?;
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-widget-records")))]
-        if version >= 19 {
+        {
             let mut storage = 0usize;
             for _ in 0..reader.count(4096, "native widget descriptors")? {
                 let id = reader.u16()?;
-                let length = if version >= 37 {
-                    reader.u16()?
-                } else {
-                    reader.u32()?
-                };
+                let length = reader.u16()?;
                 if length > widgets::MAX_CONFIG_BYTES
                     || length > widgets::MAX_CONFIG_STORAGE.saturating_sub(storage)
                 {
@@ -2506,24 +2361,16 @@ impl Package {
                 if widget.control.is_some() {
                     return Err("duplicate native widget descriptor".into());
                 }
-                widget.control = Some(if version >= 37 {
-                    widgets::parse(widget.kind, &config)?
-                } else {
-                    legacy_config(widget.kind, config.into_owned())?
-                });
+                widget.control = Some(widgets::parse(widget.kind, &config)?);
                 if widget
                     .control
                     .as_ref()
                     .is_some_and(|control| matches!(control.data, widgets::Data::Canvas))
-                {
-                    if version < 30 {
-                        return Err("Canvas 2d context requires UVM30".into());
-                    }
-                    if bindings.iter().any(|binding| {
+                    && bindings.iter().any(|binding| {
                         binding.widget == id && binding.property == Property::ChartData
-                    }) {
-                        return Err("Canvas 2d context cannot have a reactive data binding".into());
-                    }
+                    })
+                {
+                    return Err("Canvas 2d context cannot have a reactive data binding".into());
                 }
             }
             widgets::validate_tree(&mut widgets)?;
@@ -2541,106 +2388,45 @@ impl Package {
                 }
             }
         }
-        #[cfg(feature = "canvas2d")]
-        if version < 30
-            && native_imports
-                .iter()
-                .any(|import| matches!(import, native::Import::Canvas(_)))
-        {
-            return Err("Canvas context imports require UVM30".into());
-        }
-        if version < 31
-            && native_imports
-                .iter()
-                .any(|import| import.name().starts_with("silicts.video."))
-        {
-            return Err("Video imports require UVM31".into());
-        }
-        if version >= 20 {
-            let description = hardware
-                .as_mut()
-                .ok_or("touch orientation requires hardware metadata")?;
-            fixed_sections::touch_orientation(description, &mut reader, version >= 26)?;
-            if CHECK_HARDWARE && version < 26 {
-                description.validate(widgets.len(), functions.len())?;
-            }
-        }
-        if version >= 21 {
-            let description = hardware.as_mut().ok_or("storage requires hardware metadata")?;
-            description.drives = fixed_sections::drives(&mut reader, &mut decoded_strings)?;
-            if CHECK_HARDWARE && version < 26 {
-                description.validate(widgets.len(), functions.len())?;
-            }
-        } else if native_imports.iter().any(|import| matches!(import, native::Import::Async(binding) if binding.name.starts_with("silicts.fs."))) {
-            return Err("filesystem imports require UVM21 storage metadata".into());
-        }
+        fixed_sections::touch_orientation(&mut hardware, &mut reader, true)?;
+        hardware.drives = fixed_sections::drives(&mut reader, &mut decoded_strings)?;
         // SFXI stores the verified connections themselves. Only the full
         // package carries capabilities, driver hashes and selection limits.
-        if CHECK_CODE && version >= 26 {
+        if CHECK_CODE {
             let start = reader.position;
-            let description = hardware
-                .as_mut()
-                .ok_or("board policy requires hardware metadata")?;
-            description.board_policy = Some(Box::new(board_policy::BoardPolicy::read(
+            hardware.board_policy = Some(Box::new(board_policy::BoardPolicy::read(
                 &mut reader,
                 &mut decoded_strings,
             )?));
             if let Some(ranges) = elided.as_mut() {
                 ranges.push(start..reader.position);
             }
-            if version < 28
-                && description.board_policy.as_ref().is_some_and(|p| {
-                    p.version == 2 || p.drivers.iter().any(|driver| driver.kind == 2)
-                })
-            {
-                return Err("audio board policy requires UVM28".into());
-            }
-            if CHECK_HARDWARE && version < 28 {
-                description.validate(widgets.len(), functions.len())?;
-            }
-        } else if version >= 26 {
-            if let Some(touch) = hardware.as_mut().and_then(|h| h.touch.as_mut()) {
-                touch.fixed_connection = true;
-            }
+        } else if let Some(touch) = hardware.touch.as_mut() {
+            touch.fixed_connection = true;
         }
-        if version >= 27 {
-            assets.fonts =
-                fixed_sections::fonts::<CHECK_CODE>(&mut reader, widgets.len(), version >= 28)?;
-        }
+        assets.fonts = fixed_sections::fonts::<CHECK_CODE>(&mut reader, widgets.len())?;
         let uses_audio = native_imports.iter().any(|import| {
             matches!(import, native::Import::AudioIsSimulated)
                 || matches!(import,
                 native::Import::Async(binding) if binding.name.starts_with("silicts.audio."))
         });
-        if version >= 28 {
-            let description = hardware
-                .as_mut()
-                .ok_or("audio requires hardware metadata")?;
-            description.audio = fixed_sections::audio(&mut reader, &mut decoded_strings)?;
-            if description.audio.is_some() != uses_audio {
-                return Err("audio metadata must match selected native imports".into());
-            }
-            if CHECK_HARDWARE {
-                description.validate(widgets.len(), functions.len())?;
-            }
-        } else if uses_audio {
-            return Err("audio imports require UVM28 audio metadata".into());
+        hardware.audio = fixed_sections::audio(&mut reader, &mut decoded_strings)?;
+        if hardware.audio.is_some() != uses_audio {
+            return Err("audio metadata must match selected native imports".into());
         }
-        // Firmware without the completion bridge resolves no asynchronous import.
-        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-native-async")))]
-        if version < 15 && native_imports.iter().any(|import| matches!(import, native::Import::Async(binding) if binding.parameters.contains(&native::Type::Handle) || binding.result == native::Type::Handle || network::BINDINGS.iter().any(|item| std::ptr::eq(item, *binding)))) {
-            return Err("network capabilities require UVM15".into());
-        }
-        if version < 24 && native_imports.iter().any(|import| matches!(import,
-            native::Import::External(binding) if binding.parameters.iter().chain(std::iter::once(&binding.result))
-                .any(|kind| matches!(kind, native::Type::Primitive(_))))) {
-            return Err("primitive native signatures require UVM24".into());
+        if CHECK_HARDWARE {
+            hardware.validate(widgets.len(), functions.len())?;
         }
         // The builder verifies this suffix before registration and omits it
         // entirely from the instruction-free fixed image.
-        let _contracts = if CHECK_CODE && version >= 38 {
+        let _contracts = if CHECK_CODE {
             let start = reader.position;
-            let contracts = typed::read(&mut reader, &mut functions, &constants, version)?;
+            let contracts = typed::read(
+                &mut reader,
+                &mut functions,
+                &constants,
+                LATEST_PACKAGE_VERSION,
+            )?;
             if let Some(ranges) = elided.as_mut() {
                 ranges.push(start..reader.position);
             }
@@ -2659,23 +2445,12 @@ impl Package {
             let function = &functions[id];
             let expected = usize::from(widgets[widget].kind != 2);
             if function.arity != expected + function.captures
-                || (version < 30 && function.captures != 0)
-                || (function.captures > 0
-                    && callables
-                        .as_ref()
-                        .is_none_or(|items| items[id] != Some(function.arity)))
+                || (function.captures > 0 && callables[id] != Some(function.arity))
                 || function.receives_this
                 || function.rest_index.is_some()
             {
                 return Err("widget event callback has invalid parameter metadata".into());
             }
-        }
-        #[cfg(feature = "native-widgets")]
-        if version < 30 && native_imports.contains(&native::Import::UiBindEvent) {
-            return Err("captured widget event imports require UVM30".into());
-        }
-        if version < 18 && native_imports.contains(&native::Import::DisplayBrightness) {
-            return Err("display brightness imports require UVM18".into());
         }
         if CHECK_CODE {
             for (id, function) in functions.iter_mut().enumerate() {
@@ -2683,9 +2458,7 @@ impl Package {
                     .code
                     .iter()
                     .any(|instruction| instruction.opcode == 29)
-                    && !on_data
-                        .as_ref()
-                        .is_some_and(|callbacks| callbacks.contains(&Some(id)))
+                    && !on_data.contains(&Some(id))
                 {
                     return Err("SERIAL_DATA is only valid in a registered onData function".into());
                 }
@@ -2694,22 +2467,14 @@ impl Package {
                     function,
                     constants.len(),
                     states.len(),
-                    hardware.as_ref(),
-                    version,
-                    callables
-                        .as_deref()
-                        .unwrap_or(&[])
-                        .get(id)
-                        .copied()
-                        .flatten()
-                        .unwrap_or(0),
-                    callables.as_deref().unwrap_or(&[]),
+                    Some(&hardware),
+                    LATEST_PACKAGE_VERSION,
+                    callables[id].unwrap_or(0),
+                    &callables,
                     &native_imports,
                 )?;
             }
-            if version >= 9 {
-                verify_binding_calls(&functions, &bindings)?;
-            }
+            verify_binding_calls(&functions, &bindings)?;
         }
         for binding in bindings.iter() {
             if functions[binding.function].is_async || functions[binding.function].is_generator {
@@ -2755,11 +2520,21 @@ impl Package {
         // interprocedural contracts. Include both text and property bindings.
         #[cfg(not(target_os = "espidf"))]
         if let Some(contracts) = _contracts {
-            let external = external_entries(startup, &events, &bindings, on_data.as_deref(), hardware.as_ref());
-            typed::verify_program(&functions, &constants, external, &contracts, version)?;
-            if version == typed::numeric_bytecode::VERSION {
-                native::exact::verify_machine_imports(&functions, &native_imports)?;
-            }
+            let external = external_entries(
+                Some(startup),
+                &events,
+                &bindings,
+                Some(&on_data),
+                Some(&hardware),
+            );
+            typed::verify_program(
+                &functions,
+                &constants,
+                external,
+                &contracts,
+                LATEST_PACKAGE_VERSION,
+            )?;
+            native::exact::verify_machine_imports(&functions, &native_imports)?;
             for function in &mut functions {
                 function.prepare_final_moves();
                 function.prepare_suspensions();
@@ -2768,9 +2543,9 @@ impl Package {
         }
         Ok(Self {
             identity: if CHECK_CODE {
-                aot::Identity::Checked(aot::fingerprint, matches!(version, 38 | typed::numeric_bytecode::VERSION) && cfg!(not(target_os = "espidf")))
+                aot::Identity::Checked(aot::fingerprint, cfg!(not(target_os = "espidf")))
             } else {
-                aot::Identity::Fixed(fixed.unwrap().fingerprint, matches!(version, 38 | typed::numeric_bytecode::VERSION))
+                aot::Identity::Fixed(fixed.unwrap().fingerprint, true)
             },
             #[cfg(not(target_os = "espidf"))]
             filesystem_source: None,
@@ -2781,11 +2556,11 @@ impl Package {
             widgets,
             bindings,
             events,
-            startup,
-            hardware,
+            startup: Some(startup),
+            hardware: Some(hardware),
             assets,
-            on_data,
-            callables,
+            on_data: Some(on_data),
+            callables: Some(callables),
             native_imports,
         })
     }
@@ -5505,27 +5280,6 @@ pub fn error_json(message: &str) -> String {
     json_string(&mut output, message);
     output.push('}');
     output
-}
-
-// Pre-UVM37 GUI packages carry JSON style constants and configuration strings.
-// Every shipped host (desktop and firmware) rejects them; only hand-built
-// unit-test fixtures still use that layout.
-#[cfg(test)]
-fn legacy_style(text: &str) -> Result<widget_records::StyleRecord> {
-    widget_records::legacy::style(text)
-}
-#[cfg(not(test))]
-fn legacy_style(_text: &str) -> Result<widget_records::StyleRecord> {
-    Err("GUI packages before UVM37 are no longer supported; rebuild the package".into())
-}
-#[cfg(test)]
-fn legacy_config(kind: u8, config: Vec<u8>) -> Result<widgets::Control> {
-    let config = String::from_utf8(config).map_err(|_| "invalid widget configuration UTF-8")?;
-    widgets::parse_json(kind, config)
-}
-#[cfg(not(test))]
-fn legacy_config(_kind: u8, _config: Vec<u8>) -> Result<widgets::Control> {
-    Err("GUI packages before UVM37 are no longer supported; rebuild the package".into())
 }
 
 #[cfg(test)]

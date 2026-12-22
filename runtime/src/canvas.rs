@@ -598,7 +598,6 @@ mod context {
                 native::Import::Canvas(op),
                 &args.iter().collect::<Vec<_>>(),
                 &mut runtime.native,
-                &runtime.package.assets,
             )
         }
         fn acquire(runtime: &mut Runtime) -> Value {

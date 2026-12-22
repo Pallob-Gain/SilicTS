@@ -36,7 +36,7 @@ pub struct GpioEvent {
 
 // Out of line so verify-firmware can tell a linked reader from a fixed_sections stub.
 #[cfg_attr(target_os = "espidf", inline(never))]
-pub(super) fn read(reader: &mut Reader<'_>, hardware: &mut Hardware, version: usize) -> Result<()> {
+pub(super) fn read(reader: &mut Reader<'_>, hardware: &mut Hardware) -> Result<()> {
     for _ in 0..reader.count(32, "peripheral resources")? {
         hardware.peripherals.push(Peripheral {
             kind: reader.u8()?,
@@ -47,11 +47,7 @@ pub(super) fn read(reader: &mut Reader<'_>, hardware: &mut Hardware, version: us
             initial_duty: f64::from_le_bytes(reader.bytes(8)?.try_into().unwrap()),
             filter_ns: reader.u32()?,
             attenuation: reader.u8()?,
-            pin_b: if version >= 22 {
-                Some(reader.u16()?).filter(|pin| *pin != 65535)
-            } else {
-                None
-            },
+            pin_b: Some(reader.u16()?).filter(|pin| *pin != 65535),
         });
     }
     for _ in 0..reader.count(64, "GPIO interrupt callbacks")? {
@@ -1611,7 +1607,6 @@ mod tests {
             crate::native::Import::GpioRemoveInterrupt,
             &[input],
             &mut runtime.native,
-            &runtime.package.assets,
         )
     }
 

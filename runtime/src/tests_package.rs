@@ -626,8 +626,7 @@ pub(crate) fn sections(package: &Package) -> Sections {
         function.arity = callables.get(id).copied().flatten().unwrap_or(0);
         for op in &mut function.code {
             if matches!(op.opcode, 73 | 74) {
-                op.c =
-                    loaded_field_kind(LATEST_PACKAGE_VERSION, op.c >> 16) << 16 | (op.c & 0xffff);
+                op.c = loaded_field_kind(op.c >> 16) << 16 | (op.c & 0xffff);
             }
         }
     }

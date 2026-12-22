@@ -184,10 +184,6 @@ rustls = { version = "0.23.46", default-features = false, features = ["std", "ri
 sha1 = "0.10"
 base64 = "0.22"
 
-[dev-dependencies]
-# Unit-test fixtures only: hand-built pre-UVM37 packages describe styles as JSON.
-serde_json = "1"
-
 [lib]
 name = "uvm_runtime"
 path = "src/lib.rs"

@@ -3,19 +3,6 @@ pub(crate) use super::tests_package::encode;
 use super::tests_package::wrap;
 use super::*;
 
-// Synthetic payloads for the individual parser tests below. Never built
-// into the simulator, the AOT toolchain or firmware.
-pub(super) fn fixture_version(magic: &[u8], header: &mut Reader<'_>) -> Result<usize> {
-    let digits = b"123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabc";
-    let version = magic.strip_prefix(b"UVM")
-        .and_then(|suffix| digits.iter().position(|&c| suffix == [c]))
-        .ok_or("invalid package magic")? + 1;
-    if header.u16()? != version || header.u16()? != version {
-        return Err("unsupported package version or native ABI".into());
-    }
-    Ok(version)
-}
-
 pub(super) fn instruction(opcode: u8, a: usize, b: usize, c: usize) -> Instruction {
     Instruction { opcode, a, b, c }
 }

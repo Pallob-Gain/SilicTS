@@ -161,13 +161,7 @@ fn unmatched_audio_keeps_host_fallback_and_only_audio_provider_changes_mode() {
     let (state, provider) = provider();
     let mut runtime = mount(provider);
     let mode = |runtime: &mut Runtime| {
-        native::invoke(
-            native::Import::AudioIsSimulated,
-            &[],
-            &mut runtime.native,
-            &runtime.package.assets,
-        )
-        .unwrap()
+        native::invoke(native::Import::AudioIsSimulated, &[], &mut runtime.native).unwrap()
     };
     assert_eq!(mode(&mut runtime), Value::Bool(true));
     let binding = crate::audio::BINDINGS

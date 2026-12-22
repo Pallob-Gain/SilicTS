@@ -222,7 +222,6 @@ fn slider_value_bindings_and_brightness_imports_remain_strict_and_effectful() {
         native::Import::DisplayBrightness,
         &[&Value::Number(50.0)],
         &mut native,
-        &Assets::default()
     )
     .unwrap_err()
     .contains("configured display"));
@@ -234,13 +233,9 @@ fn slider_value_bindings_and_brightness_imports_remain_strict_and_effectful() {
         Value::Number(-0.1),
         Value::Number(100.1),
     ] {
-        assert!(native::invoke(
-            native::Import::DisplayBrightness,
-            &[&value],
-            &mut native,
-            &Assets::default()
-        )
-        .is_err());
+        assert!(
+            native::invoke(native::Import::DisplayBrightness, &[&value], &mut native,).is_err()
+        );
         assert_eq!(native.display_brightness, Some(100.0));
     }
 }
