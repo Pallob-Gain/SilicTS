@@ -86,7 +86,7 @@ static const member_t *find_member(const object_t *object, const char *key, int 
 }
 #define MEMBER(object, name) find_member(object, name, sizeof(name) - 1)
 
-static int is_device(const object_t *object, int id, const char *name, int length, int on) {
+static inline int is_device(const object_t *object, int id, const char *name, int length, int on) {
 	const member_t *a = MEMBER(object, "id"), *b = MEMBER(object, "name"), *c = MEMBER(object, "on");
 	return a && a->kind == JSON_INTEGER && a->as.integer == id &&
 		b && b->kind == JSON_STRING && text_is(b->as.text, name, length) &&
@@ -130,6 +130,6 @@ static device_t *parse_device(const char *text, int length) {
 	return device;
 }
 
-static int same_device(const device_t *device, int id, const char *name, int length, int on) {
+static inline int same_device(const device_t *device, int id, const char *name, int length, int on) {
 	return device->id == id && text_is(device->name, name, length) && device->on == on;
 }

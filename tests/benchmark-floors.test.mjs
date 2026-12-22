@@ -8,7 +8,8 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { findClang } from '../tools/aot.mjs';
-import { readReference, referenceSuite, referenceSuites, referenceVariants } from '../tools/board-kit-references.mjs';
+import { analyzeControl, controlJob } from '../tools/board-kit-controls.mjs';
+import { readReference, referenceControls, referenceSuite, referenceSuites, referenceVariants } from '../tools/board-kit-references.mjs';
 
 const directory = mkdtempSync(join(tmpdir(), 'silicts-floors-'));
 test.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -40,6 +41,13 @@ for (const name of Object.keys(referenceSuites)) for (const variant of Object.ke
 		assert.deepEqual(Object.keys(run.cases), [...cases, ...forced, ...roundTime ? ['round-ms'] : []]);
 		// A desktop log must never fill a cycle column.
 		assert.throws(() => readReference(result.stdout, name, variant), /instead of CYC 1/);
+	});
+
+for (const name of Object.keys(referenceControls)) for (const variant of Object.keys(referenceVariants))
+	test(name + ' ' + variant + ' control reference matches the results of the board kit', options, () => {
+		const result = spawnSync(build(name, variant), { windowsHide: true, timeout: 30000 });
+		assert.equal(result.status, 0, String(result.stdout).slice(-200));
+		assert.deepEqual(Object.keys(analyzeControl(result.stdout, name).cases), controlJob(name).capture.cases);
 	});
 
 test('reference case lists match the pinned SilicTS sources', () => {

@@ -54,6 +54,8 @@ and serial output happen outside the timed region. Round one includes
 startup effects. Use rounds 2 through 26 for steady medians. This
 diagnostic stays separate from the pinned performance suites.
 
+Three more controls stay outside the pinned suites. [records.ts](records.ts) stores nested records in a ring, reads them back and calls one interface method on three classes. [typed-memory.ts](typed-memory.ts) copies and sums bytes, then updates maps and sets with changing integer and string keys. [json-stringify.ts](json-stringify.ts) writes changing rows as JSON. Every result has a `CHECK` line, and the [references](floors/controls.md) print the same values.
+
 [strings.ts](strings.ts) isolates equal text, a near miss and a hash collision. It also measures repeated string appends and formatting labels. Follow the [string controls](floors/strings.md) to avoid double-counting the equality cases.
 
 [dispatch.ts](dispatch.ts) decodes 16 messages once per round before timing the `if` chain and `switch` over eight distinct message types. Rotate the start at each round. Check for 31,968 in both cases after each set of 768 dispatches. The [C](floors/dispatch.c) and [C++](floors/dispatch.cpp) references use [the string benchmark build settings](floors/strings.md). Their switch selects by first character and confirms the whole key. Treat the per-message timings as additional observations, outside the pinned suites.

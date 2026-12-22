@@ -39,6 +39,10 @@ export const referenceControls = {
 	vary: { cxx: 'c++17' },
 	strings: { cxx: 'c++17' },
 	dispatch: { cxx: 'c++17' },
+	'json-rows': { cxx: 'c++17' },
+	records: { cxx: 'c++17' },
+	'typed-memory': { cxx: 'c++17' },
+	'json-stringify': { cxx: 'c++17' },
 };
 
 export const referenceVariants = {

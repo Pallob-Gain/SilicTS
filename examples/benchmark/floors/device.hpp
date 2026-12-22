@@ -54,7 +54,7 @@ static std::unique_ptr<Object> parse_object(const char *text, int length) {
 	return object;
 }
 
-static bool is_device(const Object &object, int id, std::string_view name, bool on) {
+static inline bool is_device(const Object &object, int id, std::string_view name, bool on) {
 	const Value *a = find_member(object, "id"), *b = find_member(object, "name"), *c = find_member(object, "on");
 	const num_t *number = a ? std::get_if<num_t>(a) : nullptr;
 	const std::string *text = b ? std::get_if<std::string>(b) : nullptr;
@@ -91,6 +91,6 @@ static std::unique_ptr<Device> parse_device(const char *text, int length) {
 	return device;
 }
 
-static bool same_device(const Device &device, int id, std::string_view name, bool on) {
+static inline bool same_device(const Device &device, int id, std::string_view name, bool on) {
 	return device.id == id && device.name == name && device.on == on;
 }

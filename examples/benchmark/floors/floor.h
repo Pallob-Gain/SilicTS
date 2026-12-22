@@ -93,7 +93,7 @@ static inline void *allocate(size_t size) {
 }
 
 // Integer builds wrap at 32 bits like the source. Compare the low word there.
-static void expect(num_t actual, int64_t expected, const char *what) {
+static inline void expect(num_t actual, int64_t expected, const char *what) {
 #ifdef DOUBLE_NUMBERS
 	require(actual == (double)expected, what);
 #else
