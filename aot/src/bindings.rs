@@ -17,6 +17,8 @@ pub(crate) struct Bindings {
     pub machine_numbers: bool,
     /// The fixed runtime omits the primitive-list window without a constructor.
     pub primitive_lists: bool,
+    /// The same for the operations of any compact list.
+    pub compact_lists: bool,
     /// Set per function only after checking all package entry points.
     pub direct_only: bool,
     /// AOT-only sink PCs, populated solely by the verified package path.
@@ -49,9 +51,10 @@ impl Bindings {
             .collect();
         // A read alone can target an ordinary array. Only VALUE_OP 219
         // creates a PrimitiveList, matching firmware feature selection.
-        let primitive_lists = program.functions.iter().flat_map(|f| &f.blocks).any(|block|
-            matches!(block.operation, Operation::Value { opcode: 55, b: 219, .. }));
-        Self { machine_numbers: package.aot_machine_numbers(), primitive_lists,
+        let makes = |wanted: &[usize]| program.functions.iter().flat_map(|f| &f.blocks).any(|block|
+            matches!(block.operation, Operation::Value { opcode: 55, b, .. } if wanted.contains(&b)));
+        Self { machine_numbers: package.aot_machine_numbers(), primitive_lists: makes(&[219]),
+            compact_lists: makes(&[212, 213, 219]),
             clock: package.aot_clock_import(), exact: Arc::new(exact), direct_only: false, depth_bound: None,
             discarded_calls: Vec::new(), records: Vec::new(), tables: Vec::new(), stringify: Vec::new(), json_literals: Vec::new(), json_moves: Vec::new(),
             state_tags: package.aot_state_tags().into(), state_access: None,

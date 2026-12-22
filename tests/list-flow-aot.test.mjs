@@ -147,3 +147,69 @@ for (const [make, seeds] of [[listProgram, [3, 11, 29]], [recordProgram, [2, 7, 
 		return compareTyped(t, source, nodeLogs(source), () => {});
 	});
 }
+
+// Loops whose elements cross a call. Each must leave the runtime out of an
+// ordinary step, or ask it once.
+const native = `
+interface Point { x: f32; y: f32; n: i32; }
+function sort(v: i32[]): void {
+	for (let i: i32 = 1; i < v.length; i++) {
+		const x = v[i]; let j: i32 = i - 1;
+		while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; j--; }
+		v[j + 1] = x;
+	}
+}
+function cells(a: f32[][], n: i32): f32 { let s: f32 = 0; for (let i: i32 = 0; i < n; i++) for (let j: i32 = 0; j < n; j++) s += a[i][j] * a[j][i]; return s; }
+function widths(a: f32[][]): i32 { let s: i32 = 0; for (let i: i32 = 0; i < a.length; i++) s = s * 10 + a[i].length + i32(a[i][0]); return s; }
+function dots(p: Point[]): f32 { let s: f32 = 0; for (const q of p) { s += q.x * q.y; q.n += 1; } return s; }
+function count(v: i32[], bins: i32[]): void { for (let i: i32 = 0; i < v.length; i++) bins[v[i]] += 1; }
+function fill<T>(v: T[], x: T, n: i32): void { for (let i: i32 = 0; i < n; i++) v.push(x); }
+function squares(n: i32): i32[] { const v: i32[] = []; for (let i: i32 = 0; i < n; i++) v.push(i * i); return v; }
+function halves(n: i32): f64[] { const v: f64[] = []; for (let i: i32 = 0; i < n; i++) v.push(f64(i) / 2); return v; }
+function grown(v: i32[]): i32 { let s: i32 = 0; for (let i: i32 = 0; i < 6; i++) s = s * 3 + v.push(i); return s; }
+function mixed(a: f32[][], row: f32[]): f32 {
+	let s: f32 = 0;
+	for (let i: i32 = 0; i < a.length; i++) { s += a[i][1]; a[i][1] = s; if (i === 1) a[i] = row; a[i].push(s); s += a[i][a[i].length - 1]; }
+	return s;
+}
+function last(v: i32[], i: i32): i32 { return v[i]; }
+function show(v: i32[]): string { let s = ''; for (const x of v) s += x + ' '; return s; }
+function reals(v: f64[]): string { let s = ''; for (const x of v) s += x + ' '; return s; }
+const list = [5, 3, 9, -1, 7, 3, 0];
+sort(list); console.log(show(list));
+const grid: f32[][] = [[1, 2, 3], [4, 5, 6], [7, 8, 9.5]];
+console.log(cells(grid, 3), widths(grid));
+const points: Point[] = [{ x: 1.5, y: 2, n: 0 }, { x: -3, y: 4, n: 7 }];
+console.log(dots(points), dots(points), points[0].n, points[1].n);
+const bins: i32[] = [0, 0, 0, 0]; count([1, 3, 1, 0, 3, 3], bins); console.log(show(bins));
+const bytes: u8[] = [], wide: u64[] = [], real: f32[] = [];
+fill<u8>(bytes, 255, 3); fill<u64>(wide, u64('18446744073709551615'), 2); fill<f32>(real, 0.5, 2);
+console.log(bytes.length, bytes[2], wide[1], real[1]);
+console.log(show(squares(20)), reals(halves(5)), grown(squares(2)));
+console.log(mixed(grid, [10, 20, 30]), grid[1].length, grid[2].length, widths(grid));
+last(list, 7);
+`;
+
+test('element loops ask the runtime at most once per step', { timeout: 300_000 }, async t => {
+	const { functions } = compileSourceArtifact(native, { fileName: 'fixture.ts' }).sourceMap;
+	const checked = native.slice(0, native.lastIndexOf('last(list'));
+	await compareTyped(t, native, nodeLogs(checked), ir => {
+		const body = name => {
+			const { id } = functions.find(f => f.name === name);
+			return ir.split(new RegExp(`^define [^\\n]*@uvm_aot_fn_${id}\\(`, 'm'))[1].split(/^}/m)[0];
+		};
+		const calls = (name, helper) => body(name).split(` @uvm_aot_${helper}(`).length - 1;
+		// Windows serve the length, the three reads and the two writes of the sort.
+		assert.equal(body('sort').match(/^byte_load_\d+:/gm).length, 6);
+		// One call fetches a row or record and opens it.
+		for (const [name, reads] of [['cells', 2], ['dots', 1]]) {
+			assert.equal(calls(name, 'seq_get_open'), reads, name);
+			assert.equal(calls(name, 'seq_get') + calls(name, 'record_view'), 0, name);
+		}
+		// A pushed value goes to the list without a stop in the frame.
+		for (const name of ['squares', 'halves']) {
+			assert.equal(calls(name, 'seq_push_bits'), 1, name);
+			assert.equal(calls(name, 'seq_op'), 0, name);
+		}
+	}, 'panic: index 7.0 outside sequence of length 7');
+});

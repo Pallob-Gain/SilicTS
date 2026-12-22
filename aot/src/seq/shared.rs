@@ -22,7 +22,7 @@ use crate::scalar::{machine, machine_read_kind, rep_kind, Analysis, Kind};
 use crate::values::{reads, writes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-use uvm_runtime::aot::{Constant, TRANSFORM_NUMERIC};
+use uvm_runtime::aot::{Constant, OPEN_LANES, OPEN_UNSIGNED, TRANSFORM_NUMERIC};
 
 /// Limits on the code and native locals added to one function.
 const MAX_SITES: usize = 24;
@@ -148,9 +148,30 @@ impl Access {
     }
 }
 
+/// SEQ_GET of a managed element with a native index. One call stores the
+/// element and opens what follows on it.
+#[derive(Clone, Copy)]
+struct Element {
+    destination: usize,
+    receiver: usize,
+    index: usize,
+    unsigned: bool,
+    /// The list window on the element with its lane kind, and the length window.
+    lanes: Option<(usize, u8, Option<usize>)>,
+}
+
+/// SEQ_OP push of a native value whose result is never read.
+#[derive(Clone, Copy)]
+struct Push {
+    receiver: usize,
+    value: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Windows {
     windows: Vec<Window>,
+    elements: BTreeMap<usize, Element>,
+    pushes: BTreeMap<usize, Push>,
     sites: BTreeMap<usize, Site>,
     casts: BTreeMap<usize, Cast>,
     /// Registers that a checked operation must also write back, because the
@@ -177,10 +198,9 @@ struct Plan<'a> {
     joins: Vec<bool>,
     /// PCs of effects that read each register from the frame.
     managed: Vec<Vec<usize>>,
-    /// Every definition of the register is a native operation.
-    native: Vec<bool>,
-    /// The same, or a checked element read. Both leave the value in the local
-    /// if a native operation consumes it.
+    /// Every definition of the register is a native operation or a checked
+    /// element read. Both leave the value in the local if a native operation
+    /// consumes it.
     loaded: Vec<bool>,
     taken: Vec<bool>,
 }
@@ -189,9 +209,8 @@ impl<'a> Plan<'a> {
     fn new(program: &'a Program, function: &'a Function, analysis: &'a Analysis, taken: Vec<bool>) -> Self {
         let mut joins = vec![false; function.blocks.len() + 1];
         let mut managed = vec![Vec::new(); function.registers];
-        let mut native: Vec<_> = analysis.kinds.iter().map(|kind| kind.native()).collect();
-        for default in &analysis.defaults { native[default.register] = false; }
-        let mut loaded = native.clone();
+        let mut loaded: Vec<_> = analysis.kinds.iter().map(|kind| kind.native()).collect();
+        for default in &analysis.defaults { loaded[default.register] = false; }
         for block in &function.blocks {
             let pc = block.pc;
             if let Some(to) = target(block.operation) { joins[to] = true; }
@@ -200,14 +219,13 @@ impl<'a> Plan<'a> {
             }
             for r in writes(block.operation).into_iter().flatten() {
                 let pure = analysis.pure[pc] && analysis.omitted[pc].is_none();
-                native[r] &= pure;
                 loaded[r] &= pure || !taken[pc] && (analysis.buffer_reads[pc]
                     || matches!(block.operation, Operation::Value { opcode, b, c, .. }
                         if machine_read_kind(opcode, b, c) == Some(analysis.kinds[r])));
             }
         }
         for &pc in &analysis.resumes { joins[pc] = true; }
-        Self { program, function, analysis, joins, managed, native, loaded, taken }
+        Self { program, function, analysis, joins, managed, loaded, taken }
     }
 
     fn operation(&self, pc: usize) -> Operation {
@@ -250,7 +268,7 @@ impl<'a> Plan<'a> {
     /// leaves the frame alone. Any other checked reader must write the local
     /// back itself. The ordinary plan may expect that of this access instead.
     fn operand(&self, pc: usize, register: usize, site: &mut Candidate) -> bool {
-        self.native[register] && self.written_back(pc, register, &mut site.keep, &mut site.spills)
+        self.loaded[register] && self.written_back(pc, register, &mut site.keep, &mut site.spills)
     }
 
     /// Let every other checked reader of the register write it back itself.
@@ -273,7 +291,7 @@ impl<'a> Plan<'a> {
     fn element(&self, pc: usize) -> bool {
         use Operation::Value as V;
         match self.operation(pc) {
-            V { opcode: 81, a, .. } => self.analysis.kinds[a].native() && self.analysis.buffer_reads[pc],
+            V { opcode: 81, a, .. } => !self.analysis.kinds[a].native() || self.analysis.buffer_reads[pc],
             V { opcode: 82, c, .. } => self.analysis.kinds[c].native(),
             V { opcode: 54, b: 37 | 47..=55 | 57, c, .. } => self.analysis.kinds[(c & 0xffff) + 2].native(),
             V { opcode: 54, b: 27, .. } => true,
@@ -348,10 +366,11 @@ impl<'a> Plan<'a> {
             && self.analysis.kinds[register].native()
     }
 
-    /// The same for an element, which a checked conversion may also read.
+    /// The same for an element, which a checked conversion or a scalar access
+    /// may also read.
     fn converted(&self, pc: usize, register: usize, site: &mut Candidate) -> bool {
         register >= self.function.arity && self.analysis.kinds[register].native()
-            && self.managed[register].iter().all(|&at| self.conversion(at).is_some())
+            && self.managed[register].iter().all(|&at| self.element(at))
             && self.written_back(pc, register, &mut site.keep, &mut site.spills)
     }
 
@@ -461,6 +480,42 @@ impl<'a> Plan<'a> {
         })
     }
 
+    fn managed_element(&self, pc: usize, spills: &mut BTreeSet<(usize, usize)>) -> Option<Element> {
+        let Operation::Value { opcode: 81, a: destination, b: receiver, c: index } = self.operation(pc) else { return None };
+        let a = self.analysis;
+        let unsigned = matches!(a.kinds[index], Kind::UInt32 | Kind::Primitive(5));
+        // Text has its own inline character read.
+        if a.kinds[destination].native() || a.kinds[receiver].native() || a.buffer_reads[pc]
+            || self.function.verified_tags[receiver] == Some(3)
+            || !unsigned && a.kinds[index] != Kind::Primitive(6) || !self.loaded[index]
+            || a.dirty_at[pc].iter().any(|&r| r != index)
+        { return None; }
+        let (mut keep, mut written) = (Vec::new(), Vec::new());
+        if !self.written_back(pc, index, &mut keep, &mut written) { return None; }
+        spills.extend(written);
+        Some(Element { destination, receiver, index, unsigned, lanes: None })
+    }
+
+    fn push(&self, pc: usize, spills: &mut BTreeSet<(usize, usize)>) -> Option<Push> {
+        let Operation::Value { opcode: 84, a: count, b: receiver, c } = self.operation(pc) else { return None };
+        let value = (c & 0xffff).checked_sub(1)?;
+        let a = self.analysis;
+        if c >> 16 != 1 || a.kinds[receiver].native() || !matches!(a.kinds[value], Kind::Number | Kind::UInt32 | Kind::Primitive(1..=9))
+            || self.function.verified_tags[count] != Some(11) || self.read(count) || !self.loaded[value]
+            || a.dirty_at[pc].iter().any(|&r| r != value)
+        { return None; }
+        let (mut keep, mut written) = (Vec::new(), Vec::new());
+        if !self.written_back(pc, value, &mut keep, &mut written) { return None; }
+        spills.extend(written);
+        Some(Push { receiver, value })
+    }
+
+    fn read(&self, register: usize) -> bool {
+        let mut found = false;
+        for block in &self.function.blocks { reads(block.operation, |r| found |= r == register); }
+        found
+    }
+
     /// PCs before which a window on this owner must be closed.
     fn closing(&self, owner: usize, class: Class, stores: &BTreeSet<usize>) -> BTreeSet<usize> {
         let mut result = BTreeSet::new();
@@ -508,6 +563,15 @@ impl Windows {
                 result.spills.extend(spills);
             }
         }
+        for pc in (0..function.blocks.len()).filter(|&pc| !analysis.pure[pc] && !plan.taken[pc]) {
+            if let Some(element) = plan.managed_element(pc, &mut result.spills) { result.elements.insert(pc, element); }
+        }
+        // A fused push and pop pair has its own lowering.
+        if function.bindings.compact_lists && !function.blocks.iter().any(|block| matches!(block.operation, Operation::Value { opcode: 55, b: 213, .. })) {
+            for pc in (0..function.blocks.len()).filter(|&pc| !analysis.pure[pc] && !plan.taken[pc]) {
+                if let Some(push) = plan.push(pc, &mut result.spills) { result.pushes.insert(pc, push); }
+            }
+        }
         if found.is_empty() { return result; }
 
         let mut loops: Vec<(usize, usize)> = function.blocks.iter()
@@ -525,12 +589,17 @@ impl Windows {
             keys
         };
         // An access repays its window in a loop that never closes it, or in
-        // a long straight sequence.
+        // a long straight sequence. An element read that replaces the owner
+        // opens a list window without another call.
         let all = stores(&found);
-        for (owner, class) in keys(&found) {
+        let keyed = keys(&found);
+        for &(owner, class) in &keyed {
             let closing = plan.closing(owner, class, &all);
-            let open = |pc: usize| innermost(pc)
-                .is_some_and(|(head, latch)| closing.range(head..=latch).next().is_none());
+            let opened = matches!(class, Class::List(_)) || class == Class::Length(84)
+                && keyed.iter().any(|&(other, class)| other == owner && matches!(class, Class::List(_)));
+            let elements = &result.elements;
+            let open = |pc: usize| innermost(pc).is_some_and(|(head, latch)| closing.range(head..=latch)
+                .all(|at| opened && elements.get(at).is_some_and(|element| element.destination == owner)));
             let of = |site: &Candidate| (site.owner, site.class) == (owner, class);
             let mut hot = 0;
             let mut straight = 0;
@@ -565,6 +634,13 @@ impl Windows {
                 result.closes.entry(analysis.groups[group].0).or_default().insert(index);
             }
         }
+        for element in result.elements.values_mut() {
+            let on = |wanted: fn(Class) -> bool| result.windows.iter()
+                .position(|window| window.owner == element.destination && wanted(window.class));
+            let Some(list) = on(|class| matches!(class, Class::List(_))) else { continue };
+            let Class::List(kind) = result.windows[list].class else { unreachable!() };
+            element.lanes = Some((list, kind, on(|class| class == Class::Length(84))));
+        }
         result
     }
 
@@ -576,8 +652,9 @@ impl Windows {
         self.opens(pc) || self.casts.contains_key(&pc)
     }
 
-    pub(super) fn casts(&self) -> impl Iterator<Item = usize> + '_ {
-        self.casts.keys().copied()
+    /// Checked operations whose native form reads its operands from locals.
+    pub(super) fn consumers(&self) -> impl Iterator<Item = usize> + '_ {
+        self.casts.keys().chain(self.sites.keys()).chain(self.elements.keys()).chain(self.pushes.keys()).copied()
     }
 
     /// A success of the checked operation at `pc` continues in `pin`.
@@ -604,7 +681,61 @@ impl Windows {
         &self.spills
     }
 
+    /// The native operand that a helper takes by value and not from the frame.
+    pub(super) fn argument(&self, pc: usize) -> Option<usize> {
+        self.elements.get(&pc).map(|element| element.index).or_else(|| self.pushes.get(&pc).map(|push| push.value))
+    }
+
+    /// The checked push at `pc`. A success continues at the next PC.
+    pub(super) fn push(&self, out: &mut String, pc: usize, kinds: &[Kind]) -> bool {
+        let Some(&Push { receiver, value }) = self.pushes.get(&pc) else { return false };
+        let kind = match kinds[value] {
+            Kind::Primitive(kind) => kind,
+            _ => 10,
+        };
+        writeln!(out, "  %push_value_{pc} = load {}, ptr %r{value}", kinds[value].llvm()).unwrap();
+        let bits = crate::scalar::scalar_bits(out, kinds[value], &format!("%push_value_{pc}"), &format!("push_{pc}"));
+        let status = format!("pushed_{pc}");
+        writeln!(out, "  %{status} = call i32 @uvm_aot_seq_push_bits(ptr %ctx, i32 {receiver}, i32 {kind}, i64 {bits})").unwrap();
+        crate::scalar::fast_status(out, &status, &status, &format!("pc_{}", pc + 1));
+        true
+    }
+
+    /// Element reads that can also open a record, with its register.
+    pub(super) fn records(&self) -> BTreeMap<usize, usize> {
+        self.elements.iter().filter(|(_, element)| element.lanes.is_none())
+            .map(|(&pc, element)| (pc, element.destination)).collect()
+    }
+
+    /// The checked element read at `pc`. A success continues at the next PC.
+    pub(super) fn read_element(&self, out: &mut String, pc: usize, layout: Option<usize>) -> bool {
+        let Some(&Element { destination, receiver, index, unsigned, lanes }) = self.elements.get(&pc) else { return false };
+        let want = lanes.map_or(layout.unwrap_or(0) as u32, |(_, kind, _)| OPEN_LANES | u32::from(kind));
+        let target = destination as u32 | if unsigned { OPEN_UNSIGNED } else { 0 };
+        let next = if want == 0 { format!("pc_{}", pc + 1) } else { format!("element_open_{pc}") };
+        writeln!(out, "  %element_at_{pc} = load i32, ptr %r{index}
+  %element_{pc} = call i32 @uvm_aot_seq_get_open(ptr %ctx, i32 {target}, i32 {receiver}, i32 %element_at_{pc}, i32 {want}, ptr %element)").unwrap();
+        crate::scalar::fast_status(out, &format!("element_{pc}"), &format!("element_{pc}"), &next);
+        if want == 0 { return true; }
+        writeln!(out, "element_open_{pc}:\n  %element_base_{pc} = load ptr, ptr %element").unwrap();
+        if let Some((list, _, length)) = lanes {
+            let window = &self.windows[list];
+            writeln!(out, "  %element_end_{pc} = getelementptr {{ ptr, i32 }}, ptr %element, i32 0, i32 1
+  %element_length_{pc} = load i32, ptr %element_end_{pc}
+  store ptr %element_base_{pc}, ptr %byte_base_{name}
+  store i1 true, ptr %byte_seen_{name}", name = window.name).unwrap();
+            for (_, slot) in window.limits.iter().chain(length.iter().flat_map(|&at| &self.windows[at].limits)) {
+                writeln!(out, "  store i32 %element_length_{pc}, ptr %byte_len_{slot}").unwrap();
+            }
+        } else {
+            writeln!(out, "  store ptr %element_base_{pc}, ptr %view_{destination}").unwrap();
+        }
+        writeln!(out, "  br label %pc_{}", pc + 1).unwrap();
+        true
+    }
+
     pub(super) fn entry(&self, out: &mut String) {
+        if !self.elements.is_empty() { writeln!(out, "  %element = alloca {{ ptr, i32 }}").unwrap(); }
         for window in &self.windows {
             let name = window.name;
             writeln!(out, "  %byte_base_{name} = alloca ptr\n  %byte_seen_{name} = alloca i1\n  store i1 false, ptr %byte_seen_{name}").unwrap();

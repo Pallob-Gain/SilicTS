@@ -502,7 +502,47 @@ position and charges one instruction. A miss runs the unchanged checked
 operation at its own PC, which reports traps and opens a closed window once. A
 declined window stays closed until the next operation that would close it. A hit
 leaves its operands in native locals only. If another checked operation reads
-one of them from the frame, that operation writes it back itself.
+one of them from the frame, that operation writes it back itself. An index or a
+stored value may come from a checked element read, as in `v[j + 1] = v[j]`.
+
+### Element reads
+
+```c
+typedef struct { uint8_t *address; uint32_t length; } OpenElement;
+int32_t uvm_aot_seq_get_open(Context *ctx, uint32_t destination, uint32_t receiver,
+                             uint32_t index, uint32_t want, OpenElement *out);
+```
+
+A `SEQ_GET` whose result is managed uses this helper if its index is a native
+`i32` or `u32`. Bit 31 of `destination` marks a `u32`. The helper stores the
+element in the destination register and reports the traps of `SEQ_GET`. The
+index does not reach the frame. `want` asks for what the following operations
+need from the element:
+
+- zero for nothing;
+- bit 31 and a lane kind for the window of a compact list, as in `a[i][j]`. The
+  window belongs to the destination register, and its rules are the ones above;
+- otherwise a layout and field count as for a [record view](#record-views), as in
+  `v[i].x`.
+
+`out` holds a null address and zero length if the element does not match. The
+later accesses then run their checked operations. A loop that replaces the owner
+of a list window only by such reads may keep the window, because each read opens
+it again without another call.
+
+### Pushes of native values
+
+```c
+int32_t uvm_aot_seq_push_bits(Context *ctx, uint32_t receiver, uint32_t kind, uint64_t bits);
+```
+
+A `SEQ_OP` push uses this helper if its value is a native local and no
+instruction reads the new length. `kind` is the machine kind of the value, with
+10 for a Number, and `bits` holds it as in the other scalar helpers. The helper
+collects, charges storage and reports traps like `SEQ_OP`, including the trap
+for a list of another kind. Neither the value nor the length reaches the frame.
+A function with a fused push and pop pair keeps `SEQ_OP`. The runtime has the
+helper with its other compact list operations.
 
 ### Checked integer conversions
 

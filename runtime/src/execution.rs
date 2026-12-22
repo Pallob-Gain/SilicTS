@@ -1486,6 +1486,33 @@ impl Machine<'_> {
         Ok(address)
     }
 
+    /// SEQ_GET whose index never reaches the frame. See `uvm_aot_seq_get_open`.
+    pub(super) fn open_element(
+        &mut self, destination: usize, receiver: usize, index: Value, want: u32, out: &mut aot::OpenElement,
+    ) -> i32 {
+        *out = aot::OpenElement { address: std::ptr::null_mut(), length: 0 };
+        let stored = register(&self.registers, receiver)
+            .and_then(|owner| values::sequence::read(owner, &index, false))
+            .and_then(|value| self.assign(destination, value));
+        if let Err(error) = stored { return self.trap(error); }
+        if want & aot::OPEN_LANES != 0 {
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+            if let Some((address, length)) = if want & 0xff == 10 {
+                self.number_window(destination).map(|(address, length)| (address.cast(), length))
+            } else {
+                self.machine_list_window(destination, want & 0xff).map(|(address, length)| (address.cast_mut(), length))
+            } {
+                *out = aot::OpenElement { address, length };
+            }
+        } else if want != 0 {
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            if let Some(address) = self.record_view(destination, want as usize & 0xffff, want as usize >> 16) {
+                out.address = address;
+            }
+        }
+        OK
+    }
+
     // The register owns the record, so its body outlives every operation
     // which leaves this slot alone. See uvm_aot_record_view.
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
@@ -2643,9 +2670,30 @@ impl Machine<'_> {
 
     #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
     fn push_number(&mut self, receiver: usize, source: usize) -> Result<Value> {
-        let push = typed::list::PendingPush::prepare(
-            register(&self.registers, receiver)?, register(&self.registers, source)?,
-        )?;
+        let count = self.push_item(receiver, Err(source))?;
+        self.sequence_count(count)
+    }
+
+    /// The same push of a value that never reached the frame.
+    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+    pub(super) fn push_bits(&mut self, receiver: usize, value: &Value) -> i32 {
+        if self.native.collect_cycles_if_needed() {
+            self.retained_storage = None;
+        }
+        match self.push_item(receiver, Ok(value)) {
+            Ok(_) => OK,
+            Err(error) => self.trap(error),
+        }
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+    #[inline]
+    fn push_item(&mut self, receiver: usize, item: std::result::Result<&Value, usize>) -> Result<usize> {
+        let item = match item {
+            Ok(value) => value,
+            Err(source) => register(&self.registers, source)?,
+        };
+        let push = typed::list::PendingPush::prepare(register(&self.registers, receiver)?, item)?;
         const GROWTH: usize = std::mem::size_of::<f64>();
         let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let bound = self.native.retained_storage_bound(&mut self.retained_storage);
@@ -2659,7 +2707,7 @@ impl Machine<'_> {
             self.retained_storage = None;
             active + self.native.non_value_storage_bytes()
         };
-        self.sequence_count(push.commit(&self.native.values, other)?)
+        push.commit(&self.native.values, other)
     }
 
     #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
@@ -6251,6 +6299,110 @@ mod accounting_tests {
                 assert_eq!(bits, 77);
                 assert_eq!(machine.try_primitive(2, 7), Some(wide));
             }
+        });
+    }
+
+    #[test]
+    fn an_opened_element_stores_what_seq_get_stores() {
+        use crate::primitives::Primitive;
+        use record_layout::{Layout, LayoutRef};
+        let layout = LayoutRef::new(Layout::new(vec![("x".into(), 6), ("y".into(), 9)]).unwrap());
+        let constants = [Value::RecordLayout(layout.clone())];
+        with_constants(&mut NativeState::default(), &[], &constants, |machine| {
+            let word = |kind, bits| Value::primitive(Primitive { kind, bits });
+            machine.assign(5, word(6, 0)).unwrap();
+            assert_eq!(machine.perform::<55>(4, 219, 1 << 16 | 5), OK);
+            for n in [7u64, 8, 9] {
+                machine.assign(5, word(6, n)).unwrap();
+                machine.push_number(4, 5).unwrap();
+            }
+            let lanes = machine.registers[4].clone().unwrap();
+            let fields = [Some(word(6, 1)), Some(word(9, 0))];
+            let record = machine.native.values.new_struct(&layout, &Value::Undefined, &fields, 0).unwrap();
+            let items = vec![Some(lanes), Some(record), Some(Value::String("text".into())), None];
+            let list = machine.native.values.new_array(items, 0).unwrap();
+            machine.assign(0, list).unwrap();
+            let mut out = aot::OpenElement { address: std::ptr::null_mut(), length: 1 };
+            for index in [0u32, 1, 2, 3, 4, u32::MAX, 1 << 31] {
+                for kind in [5u8, 6] {
+                    machine.assign(1, word(kind, u64::from(index))).unwrap();
+                    let status = machine.perform::<81>(2, 0, 1);
+                    let failure = machine.error.take();
+                    for want in [0, 2 << 16, aot::OPEN_LANES | 6, aot::OPEN_LANES | 9, aot::OPEN_LANES | 10] {
+                        machine.assign(3, Value::Undefined).unwrap();
+                        let flag = if kind == 5 { aot::OPEN_UNSIGNED } else { 0 };
+                        let ctx = (machine as *mut Machine<'_>).cast();
+                        assert_eq!(unsafe { aot::uvm_aot_seq_get_open(ctx, 3 | flag, 0, index, want, &mut out) }, status);
+                        assert_eq!(format!("{:?}", machine.error.take()), format!("{failure:?}"), "{index} {kind}");
+                        let found = match (index, want) {
+                            (0, want) if want == aot::OPEN_LANES | 6 => 3,
+                            _ => 0,
+                        };
+                        assert_eq!(out.length, found);
+                        assert_eq!(out.address.is_null(), found == 0 && (index, want) != (1, 2 << 16), "{index} {want}");
+                        if status == OK {
+                            assert_eq!(format!("{:?}", machine.registers[3]), format!("{:?}", machine.registers[2]));
+                        } else {
+                            assert!(machine.is_undefined(3), "a trap stores nothing");
+                        }
+                        if found != 0 { assert_eq!(unsafe { *out.address.cast::<[u32; 3]>() }, [7, 8, 9]); }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_native_push_stores_what_seq_op_stores() {
+        use crate::primitives::Primitive;
+        let word = |kind: u8, bits: u64| match kind {
+            10 => Value::Number(f64::from_bits(bits)),
+            kind => Value::primitive(Primitive { kind, bits }),
+        };
+        let bits = |kind: u8| match kind {
+            1 | 2 => 0xfe,
+            3 | 4 => 0xfffe,
+            5 | 6 | 9 => 0x7fc0_1234,
+            _ => 0x7ff8_0000_0000_1234u64,
+        };
+        with_accounting_machine(&mut NativeState::default(), &[], |machine| {
+            for list in 1..=10u8 {
+                for kind in 1..=10u8 {
+                    let mut lists = [0, 1].map(|target| {
+                        // An f64 list takes its length and the others their kind.
+                        let (operation, input) = if list == 10 { (212, word(6, 0)) } else { (219, word(list, 0)) };
+                        machine.assign(5, input).unwrap();
+                        assert_eq!(machine.perform::<55>(target, operation, 1 << 16 | 5), OK);
+                        target
+                    }).into_iter();
+                    let (checked, native) = (lists.next().unwrap(), lists.next().unwrap());
+                    machine.assign(5, word(kind, bits(kind))).unwrap();
+                    let status = machine.perform::<84>(2, checked, 1 << 16 | 6);
+                    let failure = format!("{:?}", machine.error.take());
+                    let ctx = (machine as *mut Machine<'_>).cast();
+                    let pushed = unsafe { aot::uvm_aot_seq_push_bits(ctx, native as u32, kind.into(), bits(kind)) };
+                    assert_eq!((pushed, format!("{:?}", machine.error.take())), (status, failure), "{list} {kind}");
+                    assert_eq!(status == OK, list == kind);
+                    for index in [0, 1] {
+                        machine.assign(4, word(6, index)).unwrap();
+                        let read = [checked, native].map(|owner| {
+                            let status = machine.perform::<81>(3, owner, 4);
+                            (status, machine.error.take().is_some(), (status == OK).then(|| format!("{:?}", machine.registers[3])))
+                        });
+                        assert_eq!(read[0], read[1]);
+                        assert_eq!(read[0].0 == OK, list == kind && index == 0);
+                    }
+                }
+            }
+            // Any other receiver traps like the checked operation.
+            machine.assign(0, Value::String("text".into())).unwrap();
+            machine.assign(5, word(6, 1)).unwrap();
+            let status = machine.perform::<84>(2, 0, 1 << 16 | 6);
+            let failure = format!("{:?}", machine.error.take());
+            let ctx = (machine as *mut Machine<'_>).cast();
+            assert_eq!(unsafe { aot::uvm_aot_seq_push_bits(ctx, 0, 6, 1) }, status);
+            assert_ne!(status, OK);
+            assert_eq!(format!("{:?}", machine.error.take()), failure);
         });
     }
 
