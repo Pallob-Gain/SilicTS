@@ -303,6 +303,12 @@ fn direct_value_name(selector: usize) -> Option<&'static str> {
     })
 }
 
+/// The entry point of one selector with its first two argument registers.
+fn direct_value_call(selector: usize, c: usize) -> Option<(&'static str, usize, usize)> {
+    let source = c & 0xffff;
+    direct_value_name(selector).map(|name| (name, source, if c >> 16 == 2 { source + 1 } else { 0 }))
+}
+
 /// The first operand of a generic helper. A printed literal names both its
 /// result and the record slot, because its other operands are the window.
 fn native_destination(function: &ir::Function, typed: bool, pc: usize, opcode: u8, a: usize, c: usize) -> usize {
@@ -334,12 +340,9 @@ fn native_operation<'a>(function: &'a ir::Function, program: Option<&Program>, p
         }
     }
     if typed && opcode == 55 {
-        if let Some(name) = direct_value_name(b) {
-            let source = c & 0xffff;
-            let second = if matches!(b, 162 | 168) {
-                table_capacity::hint(program?, function, pc).unwrap_or(0)
-            } else if c >> 16 == 2 { source + 1 } else { 0 };
-            return Some((name, source, second));
+        if let Some((name, source, second)) = direct_value_call(b, c) {
+            let hinted = matches!(b, 162 | 168);
+            return Some((name, source, if hinted { table_capacity::hint(program?, function, pc).unwrap_or(0) } else { second }));
         }
     }
     Some((operation_name(opcode)?, b, c))

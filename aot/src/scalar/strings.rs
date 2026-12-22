@@ -90,8 +90,10 @@ pub(super) fn read(function: &Function, op: Operation) -> Option<Read> {
             && tag(c & 0xffff) == Some(3) && tag((c & 0xffff) + 1) == Some(11) =>
             Some(Read::Unit { text: c & 0xffff, index: (c & 0xffff) + 1, c }),
         Operation::Value { opcode: 55, a, b, c } if machine && scalar_result(b)
-            && matches!(tag(a), Some(1 | 2 | 6..=15)) =>
-            Some(Read::Checked { name: "value_op", b, c }),
+            && matches!(tag(a), Some(1 | 2 | 6..=15)) => {
+            let (name, b, c) = crate::direct_value_call(b, c).unwrap_or(("value_op", b, c));
+            Some(Read::Checked { name, b, c })
+        }
         Operation::Value { opcode: 55, b: 64, c, .. }
             if c >> 16 == 1 && tag(c & 0xffff) == Some(3) =>
             Some(Read::Length { input: c & 0xffff, poll: true, machine, bytes: false }),
@@ -594,6 +596,20 @@ mod tests {
         for helper in ["condition(", "move("] {
             assert!(!ir.contains(&format!("call i32 @uvm_aot_{helper}")), "{helper}");
         }
+    }
+
+    #[test]
+    fn a_native_predicate_keeps_the_entry_point_of_its_operation() {
+        use Operation::*;
+        let call = |b, c| linked(&machine(vec![
+            Value { opcode: 55, a: 2, b, c },
+            Branch { register: 2, when_false: 3 },
+            Return { register: 0 },
+            Return { register: 1 },
+        ], &[None, None, Some(2)], 2), 4, 0, true);
+        assert!(call(164, 2 << 16).contains("%checked_0 = call i32 @uvm_aot_map_delete(ptr %ctx, i32 2, i32 0, i32 1)"));
+        assert!(call(175, 1 << 16 | 1).contains("%checked_0 = call i32 @uvm_aot_is_map(ptr %ctx, i32 2, i32 1, i32 0)"));
+        assert!(call(28, 1 << 16).contains("%checked_0 = call i32 @uvm_aot_value_op(ptr %ctx, i32 2, i32 28, i32 65536)"));
     }
 
     #[test]
