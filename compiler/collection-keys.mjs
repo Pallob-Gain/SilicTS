@@ -48,7 +48,7 @@ export function checkCopies(fn, compiler, info, handlers) {
 	});
 	if (!hidden.size) return;
 	const prove = (parameters, results) => registerRepresentations({ registers: fn.registers, instructions: visible }, compiler.constants,
-		info.arity.get(fn.id) ?? 0, handlers, parameters, results, compiler.packageVersion);
+		info.arity.get(fn.id) ?? 0, handlers, parameters, results, compiler.packageVersion, info.states);
 	const exact = prove(info.parameters[fn.id], info.results);
 	// Registers that receive an unchecked value keep their opaque kind.
 	const typed = reg => reps[reg] === REP.DYN && !hidden.has(reg) && scalar(exact[reg]);

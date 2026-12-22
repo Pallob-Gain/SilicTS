@@ -1,5 +1,5 @@
 // SilicTS independent verifier proof tests. Project license not selected.
-use super::{verify_program, verify_registers, Rep, Signature};
+use super::{state_rep, verify_program, verify_registers, Rep, Signature};
 use crate::tests::{function, instruction};
 use crate::{primitives::Primitive, Handler, Value};
 
@@ -26,7 +26,7 @@ fn uvm40_record_provenance_crosses_direct_calls_and_rejects_forged_layouts() {
         Signature { inputs: vec![], result: Dyn },
         Signature { inputs: vec![Record(0)], result: Record(0) },
     ];
-    let check = |f: &[crate::Function], c: &[Signature]| verify_program(f, &constants, [0], c);
+    let check = |f: &[crate::Function], c: &[Signature]| verify_program(f, &constants, &[], [0], c);
     check(&functions, &claims).unwrap();
     for wrong in [Dyn, Record(1), Number] {
         claims[1].result = wrong;
@@ -172,7 +172,7 @@ fn contract_rounds_are_synchronous_and_bounded() {
         functions.push(f);
     }
     let verify =
-        |claims: &[Signature]| verify_program(&functions, &[Value::Number(1.0)], [0], claims);
+        |claims: &[Signature]| verify_program(&functions, &[Value::Number(1.0)], &[], [0], claims);
     verify(&claims).unwrap();
     claims[5].inputs[0] = Number;
     assert!(verify(&claims).unwrap_err().contains("signature mismatch"));
@@ -182,7 +182,7 @@ fn contract_rounds_are_synchronous_and_bounded() {
     claims[1].result = Dyn;
     functions[1].register_reps.as_mut().unwrap()[1] = Dyn;
     assert!(
-        verify_program(&functions, &[Value::Number(1.0)], [0], &claims)
+        verify_program(&functions, &[Value::Number(1.0)], &[], [0], &claims)
             .unwrap_err()
             .contains("register representation mismatch")
     );
@@ -219,17 +219,17 @@ fn contracts_merge_calls_per_slot_and_exclude_dynamic_entries() {
             result: Number,
         },
     ];
-    verify_program(&functions, &constants, [0], &claims).unwrap();
-    assert!(verify_program(&functions, &constants, [0, 1], &claims).is_err());
+    verify_program(&functions, &constants, &[], [0], &claims).unwrap();
+    assert!(verify_program(&functions, &constants, &[], [0, 1], &claims).is_err());
     claims[1] = Signature {
         inputs: vec![Dyn, Dyn],
         result: Dyn,
     };
     functions[0].register_reps.as_mut().unwrap()[4] = Dyn;
     functions[1].register_reps.as_mut().unwrap()[1] = Dyn;
-    verify_program(&functions, &constants, [0, 1], &claims).unwrap();
+    verify_program(&functions, &constants, &[], [0, 1], &claims).unwrap();
     functions[0].code.insert(0, instruction(36, 5, 1, 0));
-    verify_program(&functions, &constants, [0], &claims).unwrap();
+    verify_program(&functions, &constants, &[], [0], &claims).unwrap();
 }
 
 #[test]
@@ -560,6 +560,36 @@ fn unbox_mismatch_is_fatal_at_the_original_pc_even_in_profiling_mode() {
 }
 
 #[test]
+fn a_state_load_has_the_representation_of_the_initial_value() {
+    use Rep::{Bool, Dyn, Number, String};
+    let wide = Value::primitive(Primitive::new(10, 1).unwrap());
+    let small = Value::primitive(Primitive::new(6, 0).unwrap());
+    let initial = [Value::Number(0.0), Value::Bool(false), Value::String("a".into()), small, wide, Value::Null, Value::Undefined];
+    let states: Vec<_> = initial.iter().map(state_rep).collect();
+    let expected = [Number, Bool, String, Rep::Primitive(6), Rep::Primitive(10), Dyn, Dyn];
+    assert_eq!(states, expected);
+    for (state, rep) in expected.into_iter().enumerate() {
+        let check = |claim, states: &[Rep]| {
+            let mut f = function(vec![instruction(1, 0, state, 0), instruction(16, 0, 0, 0)], 1);
+            f.register_reps = Some(Box::new([claim]));
+            verify_program(&[f], &[], states, [0], &[Signature { inputs: vec![], result: Dyn }])
+        };
+        check(rep, &states).unwrap();
+        for wrong in [Number, Bool, String, Rep::Primitive(5), Dyn].into_iter().filter(|&wrong| wrong != rep) {
+            assert!(check(wrong, &states).unwrap_err().contains("mismatch"));
+        }
+        // Another state cannot vouch for this one.
+        let mut other = states.clone();
+        other[state] = Dyn;
+        assert_eq!(check(rep, &other).is_ok(), rep == Dyn);
+    }
+    // One destination joins every state that it can hold.
+    let mut f = function(vec![instruction(1, 0, 0, 0), instruction(1, 0, 1, 0), instruction(16, 0, 0, 0)], 1);
+    f.register_reps = Some(Box::new([Dyn]));
+    verify_program(&[f], &[], &states, [0], &[Signature { inputs: vec![], result: Dyn }]).unwrap();
+}
+
+#[test]
 fn typed_arithmetic_reaches_a_fixed_point_and_rejects_false_or_weakened_claims() {
     let mut f = function(
         vec![
@@ -673,7 +703,7 @@ fn call_discard_needs_a_dedicated_slot_and_an_immediate_contract() {
             Signature { inputs: vec![], result: Dyn },
             Signature { inputs: vec![rep], result: rep },
         ];
-        let result = verify_program(&[caller.clone(), callee.clone()], &[constant], [0], &claims);
+        let result = verify_program(&[caller.clone(), callee.clone()], &[constant], &[], [0], &claims);
         if valid {
             result.unwrap();
         } else {

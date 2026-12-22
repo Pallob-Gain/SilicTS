@@ -790,6 +790,44 @@ fn fast_frames_store_positions_and_settle_deferred_charges() {
     });
 }
 
+/// The layout that generated code uses for a closed state.
+#[test]
+fn an_invocation_publishes_the_states_and_only_the_masks_of_its_entry() {
+    let layout = crate::kernel::layout::TARGET;
+    for (reading, writing) in [(true, false), (false, true), (false, false)] {
+        with_machine(vec![None], 0, |machine| unsafe {
+            let mut states = vec![Value::Bool(false); 69];
+            let mut changed = vec![0u64; if writing { 2 } else { 0 }];
+            states[66] = Value::Number(-0.0);
+            states[67] = Value::primitive(crate::primitives::Primitive::new(9, 0x7fc0_1234).unwrap());
+            states[68] = Value::Bool(true);
+            // The machine borrows both for one call only.
+            machine.states = std::slice::from_raw_parts_mut(states.as_mut_ptr(), states.len());
+            machine.changed = std::slice::from_raw_parts_mut(changed.as_mut_ptr(), changed.len());
+            machine.dependencies = vec![0; if reading { 2 } else { 0 }];
+            machine.publish_invocation();
+            machine.assert_invocation();
+            let position = Machine::position(machine).cast::<u8>();
+            let pointer = |offset: u32| position.add(offset as usize).cast::<*mut u8>().read();
+            let cell = |id: usize, offset: u32| pointer(layout.invocation_states).add(id * layout.stride as usize + offset as usize);
+            assert_eq!(u32::from(cell(66, 0).read()), layout.tag_number);
+            assert_eq!(cell(66, layout.number_offset).cast::<u64>().read_unaligned(), (-0.0f64).to_bits());
+            assert_eq!(cell(67, layout.primitive_kind).read(), 9);
+            assert_eq!(cell(67, layout.primitive_bits).cast::<u32>().read_unaligned(), 0x7fc0_1234);
+            assert_eq!(cell(68, layout.bool_offset).read(), 1);
+            for (offset, present) in [(layout.invocation_reads, reading), (layout.invocation_writes, writing)] {
+                assert_eq!(!pointer(offset).is_null(), present);
+                // State 66 is bit 2 of the first half of the second word.
+                if present { *pointer(offset).add(8).cast::<u32>() |= 4; }
+            }
+            assert_eq!(machine.dependencies.get(1).copied(), reading.then_some(4));
+            assert_eq!(machine.changed.get(1).copied(), writing.then_some(4));
+            machine.states = &mut [];
+            machine.changed = &mut [];
+        });
+    }
+}
+
 #[test]
 fn projected_scalar_return_preserves_bits_charges_and_existing_roots() {
     for (tag, bits) in [
@@ -806,9 +844,17 @@ fn projected_scalar_return_preserves_bits_charges_and_existing_roots() {
             assert_eq!(machine.metrics.instructions, 7);
         });
     }
+    let root = Value::String("held".into());
+    with_machine(vec![Some(root.clone())], 0, |machine| unsafe {
+        let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+        assert_eq!(uvm_aot_return_scalar_counted(ctx, RETURN_UNDEFINED, 0, 4), OK);
+        assert_eq!(machine.returned, Some(Value::Undefined));
+        assert_eq!(machine.registers[0], Some(root));
+        assert_eq!(machine.metrics.instructions, 4);
+    });
     for (budget, tag, bits, charge, expected) in [
         (1, 11, 0, 1, 0), (0, 11, 0, 257, 0),
-        (0, 12, 2, 3, 3), (0, 1, 256, 2, 2), (0, 13, 0, 1, 1),
+        (0, 12, 2, 3, 3), (0, 1, 256, 2, 2), (0, 13, 1, 1, 1), (0, 14, 0, 1, 1),
     ] {
         with_machine(vec![None], budget, |machine| unsafe {
             let ctx = (machine as *mut Machine<'_>).cast::<Context>();

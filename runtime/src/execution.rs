@@ -90,6 +90,11 @@ pub(super) struct Machine<'a> {
     generator: Option<Rc<std::cell::RefCell<generator_state::Generator>>>,
 }
 
+#[inline(always)]
+fn mask_words(mask: &mut [u64]) -> *mut u64 {
+    if mask.is_empty() { std::ptr::null_mut() } else { mask.as_mut_ptr() }
+}
+
 impl Machine<'_> {
     #[inline(always)]
     fn constant_slots(&self) -> *const Value {
@@ -100,6 +105,11 @@ impl Machine<'_> {
     fn publish_invocation(&mut self) {
         self.invocation.constants = self.constant_slots();
         self.invocation.control = self.native.system.control.poll_word();
+        // Neither buffer moves while this machine runs. A child machine
+        // borrows the read mask and returns the same allocation.
+        self.invocation.states = self.states.as_mut_ptr();
+        self.invocation.reads = mask_words(&mut self.dependencies);
+        self.invocation.writes = mask_words(self.changed);
         self.registers.publish(&mut self.invocation);
     }
 
@@ -108,6 +118,10 @@ impl Machine<'_> {
         self.registers.assert_published(&self.invocation);
         assert_eq!(self.invocation.constants, self.constant_slots());
         assert_eq!(self.invocation.control, self.native.system.control.poll_word());
+        let words = |mask: &[u64]| if mask.is_empty() { std::ptr::null() } else { mask.as_ptr() };
+        assert_eq!(self.invocation.states.cast_const(), self.states.as_ptr());
+        assert_eq!(self.invocation.reads.cast_const(), words(&self.dependencies));
+        assert_eq!(self.invocation.writes.cast_const(), words(self.changed));
     }
 
     /// Exchange ownership, including loans and suspension. This is the
@@ -214,6 +228,7 @@ impl Machine<'_> {
             },
             11 => Value::Number(f64::from_bits(bits)),
             12 if bits <= 1 => Value::Bool(bits != 0),
+            aot::RETURN_UNDEFINED if bits == 0 => Value::Undefined,
             _ => return self.trap(typed::panic::typed_violation()),
         };
         self.returned = Some(value);

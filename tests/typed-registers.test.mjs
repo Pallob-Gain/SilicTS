@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { compileSource } from '../compiler/index.mjs';
 import { OP, crc32 } from '../compiler/bytecode.mjs';
 import { MACHINE_OP } from '../compiler/numeric-bytecode.mjs';
-import { REP, registerRepresentations } from '../compiler/types.mjs';
+import { REP, registerRepresentations, stateRepresentations } from '../compiler/types.mjs';
 import { allocateFunction, allocateRegisters } from '../compiler/registers.mjs';
 import { instructionOffset, packageSections } from './package-sections.mjs';
 
@@ -51,6 +51,38 @@ test('UVM40 is required and protects its canonical register and signature tables
 	assert.ok(seen.has(REP.U8));
 	// The single call to step proves both its u8 input and its result.
 	assert.ok(!seen.has(REP.DYN));
+});
+
+test('a state load has the representation of the initial value', () => {
+	// The runtime rejects a store of another type, so the constant decides.
+	const constants = [1.5, true, 'a', { primitive: 6, bits: 1n }, null, undefined];
+	const expected = [REP.NUMBER, REP.BOOL, REP.STRING, REP.I32, REP.DYN, REP.DYN];
+	const states = stateRepresentations({ states: constants.map((_, initial) => ({ initial })), constants });
+	assert.deepEqual(states, expected);
+	const fn = { instructions: constants.map((_, id) => [OP.LOAD_STATE, id, id, 0]), registers: constants.length };
+	const analyze = (code, facts) => [...registerRepresentations({ ...fn, instructions: code }, constants, 0, [], undefined, undefined, 40, facts)];
+	assert.deepEqual(analyze(fn.instructions, states), expected);
+	assert.deepEqual(analyze(fn.instructions, undefined), expected.map(() => REP.DYN));
+	assert.equal(analyze([...fn.instructions, [OP.LOAD_STATE, 0, 1, 0]], states)[0], REP.DYN);
+
+	const bytes = compileSource(`import { state, render, View, Text, Button } from '@silicts/ui';
+		import { createDisplay } from '@silicts/display';
+		const display = createDisplay(); render(App, { display });
+		function App() { const count = state(3); const on = state(true); return <View>
+			<Text>{'Count ' + count.value}</Text><Button onClick={() => on.value = !on.value}>B</Button></View>; }`, { fileName: 'app.tsx' });
+	const { functions, types } = packageSections(bytes);
+	let code = functions + 2, table = types + 6, loads = [];
+	for (let left = bytes.readUInt16LE(functions); left > 0; --left) {
+		const registers = bytes.readUInt16LE(code + 2), count = bytes.readUInt32LE(code + 4);
+		table += 2;
+		for (let pc = 0; pc < count; ++pc) {
+			const at = code + 8 + pc * 8;
+			if (bytes[at] === OP.LOAD_STATE) loads.push(bytes.readUInt16LE(table + 2 * bytes[at + 1]));
+		}
+		table += 2 * registers;
+		code += 8 + count * 8;
+	}
+	assert.deepEqual(loads, [REP.I32, REP.BOOL]);
 });
 
 test('typed calls reuse contiguous argument registers without dropping a reachable fallback', () => {

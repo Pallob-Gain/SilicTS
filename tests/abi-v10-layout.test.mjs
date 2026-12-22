@@ -44,9 +44,10 @@ test('AOT target headers, LLVM types and Rust registrations agree on all active 
 		identities.add(hash);
 		assert.equal(fields.STRIDE, stride);
 		assert.equal(fields.POINTER_BYTES, bytes);
-		assert.equal(fields.INVOCATION_SIZE, 8 + 5 * bytes);
+		assert.equal(fields.INVOCATION_SIZE, 8 + 8 * bytes);
 		assert.equal(fields.INVOCATION_CONTROL, 8 + 2 * bytes);
-		assert.ok(ir.includes('%uvm_invocation = type { i32, i32, ptr, i32, ptr, i' + bytes * 8 + ', ptr }'));
+		assert.deepEqual([fields.INVOCATION_STATES, fields.INVOCATION_READS, fields.INVOCATION_WRITES], [5, 6, 7].map(n => 8 + n * bytes));
+		assert.ok(ir.includes('%uvm_invocation = type { i32, i32, ptr, i32, ptr, i' + bytes * 8 + ', ptr, ptr, ptr, ptr }'));
 		assert.deepEqual([fields.TAG_PRIMITIVE, fields.PRIMITIVE_KIND, fields.PRIMITIVE_BITS], [6, 1, 4]);
 		assert.deepEqual([fields.HEADER_SIZE, fields.STR_SIZE, fields.SREF_SIZE], [8, 20, bytes + 8]);
 		assert.ok(ir.includes('%uvm_slot = type [' + stride + ' x i8]'));

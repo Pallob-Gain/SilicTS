@@ -200,6 +200,18 @@ checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
   no budget. The others use the cached upper bound while the total stays
   below collection pressure, as Map operations do. In `Array.map` over 64
   elements this count was a quarter of all executed instructions.
+- UI state. Fixed code reads and writes states of numbers and Booleans
+  inline, including 64-bit integers. The invocation record publishes the
+  state array and the read and change masks, 12 bytes more on the MCU.
+  Strings, nullable states, arguments of unproven kind and code that a
+  worker can enter keep the helpers. Short functions return a native
+  result without a register, and a join links only the number formatters
+  it uses. Smart Hub calls the state helpers 0 times instead of 169 and
+  runs 130,100 instead of 177,142 instructions after startup. Its image
+  shrank from 881,520 to 871,232 bytes, Widgets by 720, Display by 848
+  and Timers by 992. The instruction counts are from an x86-64 host. An
+  independent review found no fault in the code. It found three gaps in
+  the tests and the ABI document, which are closed.
 - Smaller NG items. Generated code takes its byte order from the target
   and rejects targets that are not known to be little-endian. Property
   names use one small sort instead of several standard sorts of about

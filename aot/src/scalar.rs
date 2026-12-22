@@ -21,6 +21,7 @@ mod insert_run;
 mod polls;
 mod resume_slots;
 mod spills;
+mod states;
 mod stack_pair;
 mod rows;
 mod strips;
@@ -1468,6 +1469,8 @@ fn infer_values(
                 Operation::Value { opcode, a, b, c } => {
                     let result = match opcode {
                         0 => constant_kind(program.constants.get(b)),
+                        1 if evidence.native_strings && proof == Proof::Function =>
+                            states::result(function, a, b).unwrap_or(Kind::Dynamic),
                         9 | 55 | 84 if evidence.native_strings
                             && strings::read(function, block.operation).is_some() => {
                             // Only an always-scalar destination can defer the
@@ -2265,6 +2268,8 @@ fn dirty_flow(
         };
         if pure[pc] || deferred.get(pc).copied().unwrap_or(false) {
             match block.operation {
+                // A state store only reads its local.
+                Operation::Value { opcode: 2, .. } => {}
                 Operation::Value { a, .. } | Operation::Call { destination: a, .. }
                 | Operation::KnownTagTest { destination: a, .. } => {
                     outgoing[a] = true
@@ -2672,7 +2677,8 @@ impl Analysis {
         &mut self, program: &Program, function: &Function, kernels: &[Option<Kernel>],
     ) {
         if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
-            && function.blocks.iter().any(|b| strings::read(function, b.operation).is_some())
+            && (states::present(function)
+                || function.blocks.iter().any(|b| strings::read(function, b.operation).is_some()))
         {
             if let Some(updated) = self.with_contracts(program, function, kernels, true) {
                 *self = updated;
@@ -3037,6 +3043,7 @@ impl Analysis {
                     omitted[block.pc].is_some() || checked_defaults.contains_key(&block.pc)
                         || (block.pc >= 4 && checked_defaults.contains_key(&(block.pc - 4)))
                         || pure(operation, &kinds, program, &nonzero)
+                        || native_strings && states::direct(function, operation, &kinds)
                 }
             })
             .collect();
@@ -3726,6 +3733,18 @@ fn property_scalar_bridge(
 
 // The wire bits are shared by the scalar callback, property and frame ABIs.
 // In particular, a u64 must never take a round trip through a double.
+/// The raw bits that the scalar adapters take for one native value.
+fn scalar_bits(out: &mut String, kind: Kind, value: &str, label: &str) -> String {
+    match kind {
+        Kind::Primitive(kind) => return primitive::to_bits(out, kind, value, label),
+        Kind::Bool => writeln!(out, "  %{label}_bits = zext i1 {value} to i64").unwrap(),
+        Kind::UInt32 => writeln!(out, "  %{label}_number = uitofp i32 {value} to double\n  %{label}_bits = bitcast double %{label}_number to i64").unwrap(),
+        Kind::Number => writeln!(out, "  %{label}_bits = bitcast double {value} to i64").unwrap(),
+        _ => unreachable!(),
+    }
+    format!("%{label}_bits")
+}
+
 fn store_bits(out: &mut String, destination: usize, kind: Kind, raw: &str, label: &str) {
     let value = match kind {
         Kind::Primitive(kind) => primitive::from_bits(out, kind, raw, label),
@@ -4120,6 +4139,33 @@ pub(super) fn emit(
         (analysis.property_reads[pc] || analysis.buffer_reads[pc])
             && !analysis.read_checks.contains_key(&(pc + 1)) && !analysis.optional_reads.contains_key(&pc)
     });
+    // Such a result is the frame's only escaping value and needs no slot.
+    let scalar_return = |pc: usize| match function.blocks[pc].operation {
+        Operation::Return { register } if single && !mixed_reads && !analysis.suspends
+            && !function.is_async && !function.is_generator
+            && analysis.dirty_at[pc].contains(&register)
+            && verified_kind(function, register) == Some(match analysis.kinds[register] {
+                Kind::UInt32 => Kind::Number,
+                kind => kind,
+            }) => Some(register),
+        _ => None,
+    };
+    // A function without a result ends in one shared literal. The return
+    // helper names that value, so the literal needs no managed register.
+    let void_return = |pc: usize| {
+        let Some(block) = function.blocks.get(pc) else { return false };
+        let Operation::Return { register } = block.operation else { return false };
+        single && !analysis.suspends && !function.is_async && !function.is_generator
+            && pc.checked_sub(1).is_some_and(|load| matches!(function.blocks[load].operation,
+                Operation::Value { opcode: 0, a, b, .. } if a == register
+                    && matches!(program.constants[b], Constant::Undefined)))
+            && !function.blocks.iter().any(|from| from.catch.is_some_and(|catch| catch.block == pc)
+                || match from.operation {
+                    Operation::Jump { target } => target == pc,
+                    Operation::Branch { when_false, .. } => when_false == pc,
+                    _ => false,
+                })
+    };
     let byte_loops = if single && !mixed_reads && function.blocks.iter().any(|b|
         matches!(b.operation, Operation::Value { opcode: 54, b: 26 | 27 | 36..=55 | 57..=77, .. }
             | Operation::Value { opcode: 81 | 82, .. })
@@ -4151,6 +4197,7 @@ pub(super) fn emit(
                 let mut consumers = analysis.pure.clone();
                 for pc in byte_loops.casts() { consumers[pc] = true; }
                 for (pc, store) in direct_stores.iter().enumerate() { consumers[pc] |= store; }
+                for (pc, native) in consumers.iter_mut().enumerate() { *native |= scalar_return(pc).is_some(); }
                 return NativeUses::new(function, &consumers);
             }
             let mut consumers = analysis.pure.clone();
@@ -4224,6 +4271,7 @@ pub(super) fn emit(
         crate::heap::Loops::default()
     };
     field_loops.entry(out);
+    states::entry(out, function, &analysis.pure);
     let mut constructors = if single {
         construct::Constructors::analyze(program, function, analysis)
     } else {
@@ -4825,6 +4873,12 @@ pub(super) fn emit(
                     continue;
                 }
                 let text_start = out.len();
+                if let Some(target) = native_layout {
+                    if states::emit(out, function, block.operation, &analysis.kinds, block.pc, target) {
+                        layout.instruction(block.pc, text_start, out.len());
+                        continue;
+                    }
+                }
                 if block.pc > start && scale_regions.as_ref().is_some_and(|hot| hot[block.pc])
                     && scaling::emit(out, block.pc, function.blocks[block.pc - 1].operation,
                         block.operation, &analysis.kinds, &program.constants)
@@ -4896,6 +4950,7 @@ pub(super) fn emit(
             Operation::Value { opcode: 74, a, .. } if direct_store.is_some() && !from_frame(a) => Some(a),
             Operation::Value { opcode: 74, .. } if direct_store.is_none() => views.input(pc),
             Operation::Value { opcode: 82, .. } => constructors.indexed_store(pc).map(|(index, _)| index),
+            Operation::Return { .. } => scalar_return(pc),
             _ => number_keys.get(&pc).copied(),
         };
         let await_mode = analysis.ready_awaits.get(pc).copied().unwrap_or_default();
@@ -4967,8 +5022,13 @@ pub(super) fn emit(
             // A MOVE can be the last writeback before suspension, even
             // when the move itself must still execute. Keep its PC, charge
             // and exact spill set. Bound expansion for ordinary moves.
-            let direct = analysis.suspends && (staged.redundant(pc) || dirty_at[pc].len() == 1)
-                && matches!(function.blocks[pc].operation, Operation::Value { opcode: 3, .. })
+            // A direct text join addresses the same slot right afterwards.
+            let direct = match function.blocks[pc].operation {
+                Operation::Value { opcode: 3, .. } =>
+                    analysis.suspends && (staged.redundant(pc) || dirty_at[pc].len() == 1),
+                Operation::Value { opcode: 4 | 17, .. } => direct_strings && dirty_at[pc].len() == 1,
+                _ => false,
+            }
                 && native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly)
                     .is_some_and(|layout| spills::write_frame(out, function, &analysis.kinds, &dirty_at[pc], pc, layout));
             if !direct {
@@ -5007,7 +5067,7 @@ pub(super) fn emit(
             Operation::Value { opcode, a, b, c } => {
                 // Keep the original PC, checkpoint and charge. Only the
                 // redundant owner assignment itself can disappear.
-                if staged.redundant(pc) || pc != 0 && merged_move(pc - 1).is_some() {
+                if staged.redundant(pc) || pc != 0 && merged_move(pc - 1).is_some() || void_return(pc + 1) {
                     writeln!(out, "  br label %{next}").unwrap();
                     continue;
                 }
@@ -5331,6 +5391,15 @@ class_ready_{pc}:
             }
             Operation::Branch { register, when_false } => {
                 writeln!(out, "  %condition_{pc} = call i32 @uvm_aot_condition(ptr %ctx, i32 {register})\n  switch i32 %condition_{pc}, label %condition_trap_{pc} [\n    i32 0, label %pc_{when_false}\n    i32 1, label %{next}\n  ]\ncondition_trap_{pc}:\n  store i32 2, ptr %exit_status\n  br label %exit").unwrap();
+            }
+            Operation::Return { .. } if void_return(pc) => writeln!(out, "  %charged_{pc} = load i32, ptr %pending\n  %return_{pc} = call i32 @uvm_aot_return_scalar_counted(ptr %ctx, i32 {}, i64 0, i32 %charged_{pc})\n  ret i32 %return_{pc}",
+                uvm_runtime::aot::RETURN_UNDEFINED).unwrap(),
+            Operation::Return { register } if scalar_return(pc).is_some() => {
+                let kind = analysis.kinds[register];
+                writeln!(out, "  %result_{pc} = load {}, ptr %r{register}", kind.llvm()).unwrap();
+                let bits = scalar_bits(out, kind, &format!("%result_{pc}"), &format!("result_{pc}"));
+                writeln!(out, "  %charged_{pc} = load i32, ptr %pending\n  %return_{pc} = call i32 @uvm_aot_return_scalar_counted(ptr %ctx, i32 {}, i64 {bits}, i32 %charged_{pc})\n  ret i32 %return_{pc}",
+                    if kind == Kind::UInt32 { Kind::Number.tag() } else { kind.tag() }).unwrap();
             }
             Operation::Return { register } => writeln!(out, "  %charged_{pc} = load i32, ptr %pending\n  %return_{pc} = call i32 @uvm_aot_return_counted(ptr %ctx, i32 {register}, i32 %charged_{pc})\n  ret i32 %return_{pc}").unwrap(),
             Operation::Throw { register } => {

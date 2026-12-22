@@ -277,10 +277,13 @@ fn a_site_runs_once_only_if_nothing_can_start_it_again() {
         }), Omission::Retained, "{mode}");
     }
     // The widget event table repeats a registered closure.
-    let mut p = package(cycle.clone(), false);
-    p.native_imports = vec![Import::UiBindEvent];
-    code(&mut p, 0, vec![op(0, 1, ONE, 0), op(36, 2, STEP, 0), op(35, 3, 0, window(1, 2)), op(16, 0, 0, 0)]);
-    assert_eq!(p.collector_omission(), Omission::Retained);
+    #[cfg(feature = "native-widgets")]
+    {
+        let mut p = package(cycle.clone(), false);
+        p.native_imports = vec![Import::UiBindEvent];
+        code(&mut p, 0, vec![op(0, 1, ONE, 0), op(36, 2, STEP, 0), op(35, 3, 0, window(1, 2)), op(16, 0, 0, 0)]);
+        assert_eq!(p.collector_omission(), Omission::Retained);
+    }
 }
 
 #[test]

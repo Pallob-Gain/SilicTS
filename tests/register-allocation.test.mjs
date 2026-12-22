@@ -483,7 +483,9 @@ test('register allocation preserves native code shape and may eliminate moves', 
 					assert.ok(allocated.allocas.length <= slots.length || calls.length < expectedCalls.length, label);
 					assert.ok(allocated.lines <= virtual.lines, label);
 					for (const call of new Set(calls)) {
-						const before = uses(expectedCalls, call) + (call === 'uvm_aot_unbox_scalar' ? uses(expectedCalls, 'uvm_aot_unbox') : 0);
+						// A proven scalar can use the native form of the same helper.
+						const managed = { uvm_aot_unbox_scalar: 'uvm_aot_unbox', uvm_aot_return_scalar_counted: 'uvm_aot_return_counted' }[call];
+						const before = uses(expectedCalls, call) + (managed ? uses(expectedCalls, managed) : 0);
 						assert.ok(uses(calls, call) <= before, label + ' ' + call);
 					}
 					continue;

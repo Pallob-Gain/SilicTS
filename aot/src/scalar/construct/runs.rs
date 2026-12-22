@@ -64,6 +64,8 @@ impl Body {
                     branch = Some(at);
                 }
                 V { .. } if markers.contains(&at) => {}
+                // A state access keeps its place among the other effects.
+                V { opcode: 1 | 2, .. } => return None,
                 V { .. } if a.pure[at] => if at < site { before.push(at) } else { after.push(at) },
                 V { opcode: 0, .. } | V { opcode: 3, c: 0, .. } if at < site => kept.push(at),
                 _ => return None,

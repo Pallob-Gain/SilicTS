@@ -121,6 +121,12 @@ pub struct Invocation {
     pub(super) control: *const std::sync::atomic::AtomicU32,
     pub(super) register_strings: usize,
     pub(super) constants: *const super::Value,
+    /// The state cells and this invocation's two masks, one bit per state.
+    /// A mask is null when the invocation records nothing. Bindings record
+    /// what they read. Events and owner turns record what they change.
+    pub(super) states: *mut super::Value,
+    pub(super) reads: *mut u64,
+    pub(super) writes: *mut u64,
 }
 
 impl Invocation {
@@ -133,6 +139,9 @@ impl Invocation {
             control: std::ptr::null(),
             register_strings,
             constants: std::ptr::null(),
+            states: std::ptr::null_mut(),
+            reads: std::ptr::null_mut(),
+            writes: std::ptr::null_mut(),
         }
     }
 }
@@ -148,6 +157,9 @@ const _: () = {
     assert!(offset_of!(Invocation, control) == L.invocation_control as usize);
     assert!(offset_of!(Invocation, register_strings) == L.invocation_register_strings as usize);
     assert!(offset_of!(Invocation, constants) == L.invocation_constants as usize);
+    assert!(offset_of!(Invocation, states) == L.invocation_states as usize);
+    assert!(offset_of!(Invocation, reads) == L.invocation_reads as usize);
+    assert!(offset_of!(Invocation, writes) == L.invocation_writes as usize);
 };
 
 /// Stable scalar-call wire representation. Tags 1..10 are primitive kinds,
@@ -174,6 +186,9 @@ pub const SCALAR_DECLINED: i32 = 4;
 /// A producer completed successfully and wrote the managed result. Unlike
 /// SCALAR_DECLINED, the operation must never be repeated on this status.
 pub const SCALAR_MISMATCH: i32 = 4;
+/// The kind that `uvm_aot_return_scalar_counted` takes for a function without
+/// a result. Its bits are zero. No scalar adapter uses this value.
+pub const RETURN_UNDEFINED: u32 = 13;
 /// Request a distinct outcome for null and undefined from a scalar producer.
 pub const SCALAR_OPTIONAL: u32 = 0x100;
 /// The managed result is null or undefined. This status belongs only to
@@ -1808,7 +1823,8 @@ pub unsafe extern "C" fn uvm_aot_return_counted(
 /// # Safety
 /// Same accounting contract as uvm_aot_return_counted. The generated
 /// path must preserve all live roots until frame exit and pass canonical
-/// zero-extended bits for the corresponding RawScalar kind.
+/// zero-extended bits for the corresponding RawScalar kind, or
+/// RETURN_UNDEFINED with zero bits.
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_return_scalar_counted(
     ctx: *mut Context,

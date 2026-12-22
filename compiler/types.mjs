@@ -16,9 +16,21 @@ function constantRep(value) {
 	}
 }
 
-function directResult([opcode, , b, c], constants) {
+/** What every read of each state yields. A state starts with its constant and
+ * STORE_STATE traps before it assigns a value of another type. A reset restores
+ * the constant. Nothing else writes a state.
+ */
+export function stateRepresentations({ states = [], constants }) {
+	return states.map(state => {
+		const rep = constantRep(constants[state.initial]);
+		return rep === REP.NULL || rep === REP.UNDEFINED ? REP.DYN : rep;
+	});
+}
+
+function directResult([opcode, , b, c], constants, states) {
 	switch (opcode) {
 		case OP.CONST: return constantRep(constants[b]);
+		case OP.LOAD_STATE: return states?.[b] ?? REP.DYN;
 		case OP.TAG_TEST: return REP.BOOL;
 		case OP.BOX: return REP.DYN;
 		case OP.UNBOX: return c;
@@ -74,7 +86,7 @@ function dependentResult([opcode, , b, c], reps) {
  * The worklist includes back edges, disjoint lifetimes, unreachable writes and
  * implicit call/catch/resume inputs. Each slot changes at most twice.
  */
-export function registerRepresentations(fn, constants, arity, handlers, parameters, results, version = 38) {
+export function registerRepresentations(fn, constants, arity, handlers, parameters, results, version = 38, states = undefined) {
 	const count = Math.max(fn.registers, 1);
 	const reps = new Uint16Array(count).fill(UNSEEN);
 	const dependents = new Array(count), pending = [];
@@ -109,7 +121,7 @@ export function registerRepresentations(fn, constants, arity, handlers, paramete
 					merge(destination, RECORD_REP | b);
 				} else {
 					const specific = version === MACHINE_PACKAGE_VERSION ? machineResult(instruction) : undefined;
-					merge(destination, opcode === OP.CALL && results ? results[b] : specific ?? directResult(instruction, constants));
+					merge(destination, opcode === OP.CALL && results ? results[b] : specific ?? directResult(instruction, constants, states));
 				}
 			}
 		}
@@ -137,7 +149,7 @@ export function registerRepresentations(fn, constants, arity, handlers, paramete
 // A tag check refines just the immediately guarded copy. Never reuse the
 // result of a second load, a getter or a cell read. All other predecessors
 // (including exception targets) invalidate the edge proof.
-export function markBoundaries(fn, constants, arity, handlers) {
+export function markBoundaries(fn, constants, arity, handlers, states) {
 	const code = fn.instructions;
 	const targets = new Set(handlers.map(handler => handler.catchPC));
 	for (const [op, , , target] of code) if (op === OP.JUMP || op === OP.JUMP_FALSE) targets.add(target);
@@ -156,7 +168,7 @@ export function markBoundaries(fn, constants, arity, handlers) {
 	// Preserve existing boundary candidates. An argument or a call result
 	// can still be Dyn here simply because signatures are not available.
 	// A BOX now would make that provisional result permanent.
-	const local = registerRepresentations(fn, constants, arity, handlers, undefined, undefined, MACHINE_PACKAGE_VERSION);
+	const local = registerRepresentations(fn, constants, arity, handlers, undefined, undefined, MACHINE_PACKAGE_VERSION, states);
 	const candidates = [];
 	for (let pc = 0; pc < code.length; ++pc) {
 		const [op, dest, source] = code[pc];
@@ -212,9 +224,9 @@ export function programTypes(program, { lowerOrdering } = {}) {
 	for (const item of program.callables ?? []) arity[item.fn] = item.arity;
 	const handlers = functions.map(() => []);
 	for (const handler of program.handlers ?? []) handlers[handler.function].push(handler);
-	const excluded = indirectEntries(program);
+	const excluded = indirectEntries(program), states = stateRepresentations(program);
 	let parameters = arity.map(n => new Uint16Array(n)), results = new Uint16Array(functions.length);
-	const analyze = (fn, id) => registerRepresentations(fn, constants, arity[id], handlers[id], parameters[id], results, packageVersion);
+	const analyze = (fn, id) => registerRepresentations(fn, constants, arity[id], handlers[id], parameters[id], results, packageVersion, states);
 	// The first round from which each register keeps its final type. Registers
 	// with different rounds must not share a slot: the merged slot could delay
 	// a result past the last round or make its proof depend on itself.

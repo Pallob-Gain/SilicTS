@@ -1194,7 +1194,7 @@ fn emit_llvm_reporting(
     out.push_str("declare ptr @uvm_aot_enter(ptr, i32, i32)\ndeclare void @uvm_aot_account(ptr, i32)\ndeclare void @uvm_aot_release(ptr, i32, i32)\ndeclare i32 @uvm_aot_return_counted(ptr, i32, i32)\n");
     let typed = program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION;
     if typed {
-        out.push_str("; AOT feature STRINGS\n");
+        out.push_str("; AOT feature STRINGS\ndeclare i32 @uvm_aot_return_scalar_counted(ptr, i32, i64, i32)\n");
     }
     if let Some(target) = native_layout {
         layout::append_llvm(&mut out, target);
@@ -1263,7 +1263,7 @@ fn emit_llvm_reporting(
         if constructs_records(program) {
             out.push_str("declare ptr @uvm_aot_alloc_scalar(ptr, i32, i32)\ndeclare ptr @uvm_aot_try_emplace_scalar(ptr, i32, i32, i32, i32)\ndeclare ptr @uvm_aot_try_emplace_run(ptr, i32, i32, i32, i32, i32)\n");
         }
-        out.push_str("; AOT feature HEAP\ndeclare ptr @uvm_aot_scalar_field_slot(ptr, i32, i32)\ndeclare ptr @uvm_aot_try_scalar_field(ptr, i32, i32)\ndeclare ptr @uvm_aot_record_view(ptr, i32, i32)\ndeclare i32 @uvm_aot_return_scalar_counted(ptr, i32, i64, i32)\ndeclare i32 @uvm_aot_field_get_scalar(ptr, i32, i32, i32, i32, ptr)\n");
+        out.push_str("; AOT feature HEAP\ndeclare ptr @uvm_aot_scalar_field_slot(ptr, i32, i32)\ndeclare ptr @uvm_aot_try_scalar_field(ptr, i32, i32)\ndeclare ptr @uvm_aot_record_view(ptr, i32, i32)\ndeclare i32 @uvm_aot_field_get_scalar(ptr, i32, i32, i32, i32, ptr)\n");
     }
     bindings::declarations(&mut out, program);
     if typed_operations(program).any(|op| matches!(op, "map_set" | "set_add")) {
@@ -2238,6 +2238,7 @@ fn emit_registration_impl(
                 out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u32) -> *const u8 = uvm_runtime::aot::uvm_aot_lane_list_window;\n");
             }
         }
+        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u64, u32) -> i32 = uvm_runtime::aot::uvm_aot_return_scalar_counted;\n");
         let mut features = uvm_runtime::aot::FEATURE_TYPED | uvm_runtime::aot::FEATURE_STRINGS;
         if typed_heap(program) {
             features |= uvm_runtime::aot::FEATURE_HEAP;
@@ -2248,7 +2249,6 @@ fn emit_registration_impl(
             if program.constants.iter().any(|value| matches!(value, uvm_runtime::aot::Constant::RecordLayout(..))) {
                 out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_record_view;\n");
             }
-            out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u64, u32) -> i32 = uvm_runtime::aot::uvm_aot_return_scalar_counted;\n");
             if constructs_records(program) {
                 out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_alloc_scalar;\nconst _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_try_emplace_scalar;\nconst _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_try_emplace_run;\n");
             }

@@ -21,7 +21,7 @@
 // SILICTS_REGISTER_REPORT=1 to print each function's register counts.
 
 import { CALL_DISCARD, OP, writes, writesA } from './opcodes.mjs';
-import { discardableResult, indirectEntries, markBoundaries, markBoxes, registerRepresentations, programTypes, REP } from './types.mjs';
+import { discardableResult, indirectEntries, markBoundaries, markBoxes, registerRepresentations, programTypes, stateRepresentations, REP } from './types.mjs';
 import { MACHINE_OP, MACHINE_PACKAGE_VERSION, RECORD_REP, checkMachineOperands, unaryMachineOp } from './numeric-bytecode.mjs';
 import { insertPolls } from './polls.mjs';
 import { fuseStringJoins } from './string-joins.mjs';
@@ -234,7 +234,7 @@ function information(compiler) {
 		});
 	}
 	const property = compiler.functions.map(fn => (fn.instructions.length === 13 || fn.instructions.length === 15) && [2, 3].includes(arity.get(fn.id)));
-	return { arity, handlers, kernel, property };
+	return { arity, handlers, kernel, property, states: stateRepresentations(compiler) };
 }
 
 /** A constant the AOT types as Number, Bool or a native primitive (constant_kind). */
@@ -405,7 +405,7 @@ export function allocateFunction(fn, compiler, info = information(compiler)) {
 	const handlers = info.handlers.get(fn.id) ?? [];
 	const arity = info.arity.get(fn.id) ?? 0;
 	const reps = info.machineReps?.[fn.id] ?? (typedVersion(compiler.packageVersion)
-		? registerRepresentations(fn, compiler.constants, arity, handlers, undefined, undefined, compiler.packageVersion) : undefined);
+		? registerRepresentations(fn, compiler.constants, arity, handlers, undefined, undefined, compiler.packageVersion, info.states) : undefined);
 	// Registers that share a slot must also reach their type in the same proof
 	// round. Then the slot has that type in every round too, and the final
 	// verification derives exactly the signatures this function was built for.
@@ -832,7 +832,7 @@ function splitLookupSum(fn, compiler, info, baseline, boundary) {
 		});
 		const split = { ...fn, registers: fn.registers + 1, instructions };
 		const splitReps = registerRepresentations(split, compiler.constants, arity, [],
-			info.parameters[fn.id], info.results, compiler.packageVersion);
+			info.parameters[fn.id], info.results, compiler.packageVersion, info.states);
 		if (!numeric(splitReps[fn.registers])) continue;
 		// A narrower fact must remain local. Otherwise a downstream call
 		// might gain a new signature halfway through register allocation.
@@ -1037,7 +1037,7 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 	let info = typed || enabled ? information(compiler) : undefined;
 	const boundaries = typed && compiler.functions.map(fn => ({
 		code: fn.instructions,
-		boxes: markBoundaries(fn, compiler.constants, info.arity.get(fn.id) ?? 0, info.handlers.get(fn.id) ?? []),
+		boxes: markBoundaries(fn, compiler.constants, info.arity.get(fn.id) ?? 0, info.handlers.get(fn.id) ?? [], info.states),
 	}));
 	// Use a single program-wide proof before renumbering any slots. The
 	// local pass alone sees call results as Dyn. Recompute if a scalar leaf

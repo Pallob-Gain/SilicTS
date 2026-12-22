@@ -1211,11 +1211,16 @@ fn native_rule(import: &Import) -> Option<Native> {
     Some(match import {
         Import::GpioRead | Import::GpioWrite | Import::GpioRemoveInterrupt | Import::GpioSetMode
         | Import::GpioGetMode | Import::Peripheral(_) | Import::Io(_) | Import::DisplayBrightness
-        | Import::AudioIsSimulated | Import::Video(_) | Import::Canvas(_) | Import::SchedulerYield
+        | Import::AudioIsSimulated | Import::SchedulerYield
         | Import::ClockMicroseconds | Import::WatchdogStart | Import::WatchdogFeed
         | Import::WatchdogStop | Import::ResourceReadOwned => Native::Leaf,
+        #[cfg(feature = "native-widgets")]
+        Import::Video(_) => Native::Leaf,
+        #[cfg(feature = "canvas2d")]
+        Import::Canvas(_) => Native::Leaf,
         Import::SsrSnapshot | Import::ResourceInfo => Native::Tree,
         Import::Async(_) => Native::Promise,
+        #[cfg(feature = "native-widgets")]
         Import::UiBindEvent => Native::Event,
         _ => return None,
     })

@@ -106,6 +106,32 @@ mod tests {
     }
 
     #[test]
+    fn a_pending_native_operand_goes_into_its_scalar_slot() {
+        let target = "xtensa-esp-elf";
+        // r0 = "x"; r1 = 1.0; r2 = r1 + r1; r3 = r0 + r2
+        let build = |sum: Option<u8>| {
+            let mut p = guard_program(vec![
+                Value { opcode: 0, a: 0, b: 3, c: 0 }, Value { opcode: 0, a: 1, b: 0, c: 0 },
+                Value { opcode: 4, a: 2, b: 1, c: 1 }, Value { opcode: 4, a: 3, b: 0, c: 2 },
+                Return { register: 3 },
+            ], 4, 0);
+            p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+            p.functions[0].verified_tags = vec![Some(3), Some(1), sum, Some(3)];
+            p
+        };
+        let emit = |p: &super::super::Program, fast_only| crate::emit_linked_llvm(p, target, true, fast_only, false, abi10(4, 0)).unwrap().0;
+        let ir = emit(&build(Some(1)), true);
+        let join = ir.split_once("pc_3:\n").unwrap().1.split_once("call i32 @uvm_str_add(").unwrap().0;
+        assert!(join.contains("store i32 3, ptr %position_pc"));
+        assert!(join.contains("getelementptr %uvm_slot, ptr %spill_3_slot, i32 2"));
+        assert!(!ir.contains("call i32 @uvm_aot_set_number("));
+        // A register that can hold an owner releases it in the setter. The
+        // dual build keeps the setter as well.
+        assert!(emit(&build(None), true).contains("call i32 @uvm_aot_set_number("));
+        assert!(emit(&build(Some(1)), false).contains("call i32 @uvm_aot_set_number("));
+    }
+
+    #[test]
     fn only_concrete_string_pairs_or_number_text_pairs_use_native_add() {
         for (tags, mode) in [
             ([Some(3), Some(3), Some(3)], Some(0)),

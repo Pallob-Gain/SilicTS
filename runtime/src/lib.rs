@@ -74,6 +74,10 @@ pub use primitives::valid_operation as valid_primitive_operation;
 mod frozen;
 pub mod platform;
 mod storage_config;
+#[cfg(not(target_os = "espidf"))]
+mod state_access;
+#[cfg(not(target_os = "espidf"))]
+pub use state_access::{StateAccess, StateMask};
 #[cfg(any(not(target_os = "espidf"), feature = "string-switch"))]
 mod string_switch;
 mod fixed_constants;
@@ -2479,7 +2483,8 @@ impl Package {
                 Some(&on_data),
                 Some(&hardware),
             );
-            typed::verify_program(&functions, &constants, external, &contracts)?;
+            let kinds: Vec<_> = states.iter().map(|state| typed::state_rep(&state.initial)).collect();
+            typed::verify_program(&functions, &constants, &kinds, external, &contracts)?;
             native::exact::verify_machine_imports(&functions, &native_imports)?;
             for function in &mut functions {
                 function.prepare_final_moves();

@@ -268,6 +268,20 @@ This rule supersedes the older unconditional dynamic result for this
 opcode. The wire format stays the same. Rebuild affected packages and
 their native images together because the verifier checks exact claims.
 
+## State loads
+
+A `STORE_STATE` whose value has another type than the state traps before it
+writes. The type of a state is therefore the type of its initial constant for
+the whole life of an application, and a reset stores that constant again.
+
+For UVM40, a `LOAD_STATE` has the exact representation of the initial
+constant: Number, Bool, String or a numeric primitive with its width. A state
+that starts as null or undefined keeps `Dyn`. The compiler and the verifier
+both derive the fact from the state table and the constant pool, never from
+the declared type. This rule supersedes the older dynamic result for this
+opcode. The wire format stays the same. Rebuild affected packages, because the
+verifier checks exact claims.
+
 ## Implementation boundary
 
 The [compiler](../../compiler/types.mjs) and [Rust verifier](../../runtime/src/typed/verify.rs) derive the register table independently. Both check the final operand facts after signature propagation. An `UNWRAP` on a register proven always null or undefined has no successful result. Both proofs conservatively mark that register dynamic and propagate again. This retains the assertion trap at its original location and leaves consumers checked. The [bytecode tests](../../tests/numeric-bytecode.test.mjs) also cover contradictory unguarded operands.
