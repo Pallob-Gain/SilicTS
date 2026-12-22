@@ -165,8 +165,7 @@ test('original cycle limits cover the named cases in all three suites and exclud
 	assert.equal(report.selectedLimits.total, 0);
 	const { byStage, historical } = report.roadmap;
 	assert.deepEqual(byStage.map(({ stage, met, measured, total }) => [stage, met, measured, total]),
-		// The five stringify limits need the stand-alone JSON control.
-		[14, 6, 6, 4, 2, 2, 15, 5, 5, 1].map((count, i) => ['NG' + (i + 1), count, count, i === 8 ? 10 : count]));
+		[14, 6, 6, 4, 2, 2, 15, 5, 5, 1].map((count, i) => ['NG' + (i + 1), count, count, count]));
 	assert.deepEqual(historical.map(row => [row.case, row.estimateUs, row.actualUs, row.met]), [
 		['byte-scan', 0.018, 3.556, false], ['stepped-int16-sum', 0.068, 0.140, true], ['pcm-level', 19.8, 57.7385, true],
 	]);

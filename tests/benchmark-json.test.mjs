@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { compileFile } from '../compiler/index.mjs';
 import { findClang } from '../tools/aot.mjs';
 import { analyzeControl, controlJob } from '../tools/board-kit-controls.mjs';
+import { renderReport } from '../tools/board-kit-analysis.mjs';
 import { roadmapCoverage } from '../tools/board-kit-roadmap.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { root, runtime } from './thread-fixtures.mjs';
@@ -41,10 +42,17 @@ test('changing JSON messages match JavaScript in SilicTS and in the C reference'
 	analyzeControl(run(app, []), 'json');
 });
 
-test('typed stringify is held to 1.5 times the C reference', () => {
-	const stage = cycles => roadmapCoverage([], { json: { cases: { 'json-encode-32B': { cycles } } } }).byStage
-		.find(({ stage }) => stage === 'NG9');
-	assert.deepEqual([stage(2298).met, stage(2298).measured, stage(2298).total], [1, 1, 10]);
-	assert.equal(stage(2299).met, 0);
-	assert.equal(roadmapCoverage([]).byStage.find(({ stage }) => stage === 'NG9').measured, 0);
+test('a simulated C reference never decides whether a stringify limit was met', () => {
+	const none = roadmapCoverage([]);
+	assert.deepEqual(none.simulated, []);
+	// Readings on both sides of 1.5 times the simulated cycles.
+	for (const cycles of [1532, 2298, 2299, 5496]) {
+		const roadmap = roadmapCoverage([], { json: { cases: { 'json-encode-32B': { cycles } } } });
+		assert.deepEqual(roadmap.byStage, none.byStage);
+		assert.deepEqual(roadmap.simulated, [{ case: 'json:json-encode-32B', reference: 1532, actual: cycles, ratio: cycles / 1532 }]);
+		const text = renderReport({ board: 'COM46', passed: true, suites: [], gates: [], flags: [], drift: [], diagnostics: {}, controls: {}, roadmap });
+		assert.match(text, /### Simulated C references[\s\S]*excluded from all limit counts[\s\S]*json:json-encode-32B/);
+	}
+	for (const cycles of [null, 0, NaN])
+		assert.deepEqual(roadmapCoverage([], { json: { cases: { 'json-encode-32B': { cycles } } } }).simulated, []);
 });

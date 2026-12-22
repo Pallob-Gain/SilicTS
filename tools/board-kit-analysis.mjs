@@ -261,8 +261,8 @@ const pair = (a, b) => fmt(a) + ' → ' + fmt(b);
 const spread = item => fmt(item.inclusive) + ' (' + fmt(item.p10) + '–' + fmt(item.p90) + ')';
 const signed = n => Number.isFinite(n) ? (n > 0 ? '+' : '') + fmt(n) : '—';
 const percent = n => Number.isFinite(n) ? signed(n) + '%' : '—';
-function renderRoadmap(lines, { byStage, historical }) {
-	if (!byStage.some(stage => stage.measured) && !historical.length) return;
+function renderRoadmap(lines, { byStage, historical, simulated = [] }) {
+	if (!byStage.some(stage => stage.measured) && !historical.length && !simulated.length) return;
 	lines.push('', '## Original NG timing limits', '',
 		'Candidate cycles are compared independently with each stage’s original limit. ' +
 		'These diagnostics cover timing only and do not change the session verdict.',
@@ -281,6 +281,14 @@ function renderRoadmap(lines, { byStage, historical }) {
 			'|---|---:|---:|---:|---|');
 		for (const row of historical)
 			lines.push('| ' + [row.case, row.actualUs, row.estimateUs, fmt(row.ratio), row.met ? 'yes' : 'no'].join(' | ') + ' |');
+	}
+	if (simulated.length) {
+		lines.push('', '### Simulated C references', '',
+			'The C cycles come from a simulation. The goal of 1.5 times C stays open until the reference runs on the board. ' +
+			'These rows are excluded from all limit counts.',
+			'', '| Case | Candidate (cycles) | Simulated C (cycles) | Candidate / C |', '|---|---:|---:|---:|');
+		for (const row of simulated)
+			lines.push('| ' + [row.case, fmt(row.actual), row.reference, fmt(row.ratio)].join(' | ') + ' |');
 	}
 }
 

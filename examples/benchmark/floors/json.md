@@ -11,4 +11,4 @@ Build [json.c](json.c) as a separate ESP-IDF application with `-std=gnu11 -O2`, 
 - `json-encode-literal` builds the record in the call. C keeps it in registers or on the stack.
 - The decode cases have no limit of their own. SilicTS also produces an object with identity, accepts any key order and reports the position of an error.
 
-The limits in [the roadmap table](../../../tools/board-kit-roadmap.mjs) use simulated C cycles. Replace them after capturing this program on the board.
+The goal is 1.5 times these C cycles for each encode case. [The roadmap table](../../../tools/board-kit-roadmap.mjs) only has simulated C cycles so far. The board report lists the ratios and counts none of them as met or missed. Capture this program on the board before turning them into limits.
