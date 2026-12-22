@@ -1223,8 +1223,18 @@ export class LibraryLanguage {
 			fn.fail(node,`Array.${name} is not implemented`);
 		}
 		if(this.object(type)&&this.compiler.asyncLanguage.isCallable(this.compiler.checker.getTypeAtLocation(expression))) {
+			this.checkMethodOwner(fn, expression);
 			const object=fn.expression(receiver);
 			return this.invoke(fn,this.get(fn,object,this.key(fn,expression.name),node),args,node,object);
 		}
+	}
+	// Built-in methods are operations, not properties. A call that reads its
+	// method from the value needs an ordinary object in every case.
+	checkMethodOwner(fn, access) {
+		const checker = this.compiler.checker;
+		let type = checker.getNonNullableType(checker.getTypeAtLocation(access.expression));
+		type = checker.getNonNullableType(checker.getBaseConstraintOfType(type) ?? type);
+		if ((type.isUnion() ? type.types : [type]).some(item => !this.object(item) || this.array(item)))
+			fn.fail(access, `${access.name.text} is a built-in operation for some types of this value. Narrow the value before the call, for example with typeof or Array.isArray`);
 	}
 }

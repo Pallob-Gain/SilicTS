@@ -314,6 +314,21 @@ test('an unsupported or misleading chain is a compile error', () => {
 		const h = g()?.['f']; console.log('' + (h !== undefined));`), /this-using method cannot be extracted/);
 });
 
+test('a built-in method on a mixed value is a compile error with and without a chain', () => {
+	const value = `const texts: string[] = ['abc'], list: int[] = [4, 5, 6];
+		class Mark { toString(): string { return 'mark'; } }
+		function pick(x: boolean): string | int[] { return x ? list : texts[0]; }
+		function lists(x: boolean): string[] | int[] { return x ? list : texts; }
+		function mark(x: boolean): string | Mark { return x ? new Mark() : 'text'; }
+		const v = pick(true), maybe: string | int[] | undefined = pick(false);`;
+	const rejected = /is a built-in operation for some types of this value/;
+	for (const use of ['v.slice(1)', 'v?.slice(1)', 'maybe?.slice(1).length', 'v.at(0)', 'v?.at(0)', 'v.toString()', 'lists(true).slice(1)', 'lists(true)?.slice(1)', 'mark(true).toString()', 'mark(true)?.toString()'])
+		assert.throws(() => compile(`${value} console.log('' + ${use});`), rejected, use);
+	assert.throws(() => compile(`${value} function tail<T extends string | int[]>(x: T): int { return x.slice(1).length; } console.log('' + tail(list));`), rejected);
+	compile(`${value} if (typeof v === 'string') console.log(v.slice(1)); else console.log('' + v.slice(1).length + v?.slice(1).length);
+		if (Array.isArray(maybe)) console.log('' + maybe.slice(1).length); console.log('' + v.length + v?.length);`);
+});
+
 test('a length read from a pattern or from a string or array is the same int', t => compareTyped(t, `
 	function text(x: boolean): string | undefined { return x ? 'hello' : undefined; }
 	function size({ length }: string): int { return length / 2; }
