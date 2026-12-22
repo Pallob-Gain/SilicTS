@@ -68,6 +68,24 @@ export function checkCopies(fn, compiler, info, handlers) {
 }
 
 /**
+ * Registers whose value can become a key, or the value of `Map.set`, through
+ * copies. A checked scalar there selects the flat lookup, so the read of such
+ * a value is worth its check even without arithmetic on the value.
+ */
+export function argumentSources(code, registers) {
+	const sources = new Uint8Array(registers);
+	for (const [op, , selector, c] of code) {
+		const count = op === OP.VALUE_OP ? ARGUMENTS.get(selector) : undefined;
+		if (count && c >>> 16 === count) for (let i = 1; i < count; i++) sources[(c & 0xffff) + i] = 1;
+	}
+	for (let changed = true; changed;) {
+		changed = false;
+		for (const [op, a, b] of code) if (op === OP.MOVE && sources[a] && !sources[b]) { sources[b] = 1; changed = true; }
+	}
+	return sources;
+}
+
+/**
  * Give operand windows with typed arguments classes of their own. Such a
  * window may serve another keyed operation with the same kinds, but not one
  * in the same loop: its receiver copy can then stay valid across iterations.

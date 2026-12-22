@@ -26,7 +26,7 @@ import { MACHINE_OP, MACHINE_PACKAGE_VERSION, RECORD_REP, checkMachineOperands, 
 import { insertPolls } from './polls.mjs';
 import { fuseStringJoins } from './string-joins.mjs';
 import { foldRecordCopies, forwardOperands } from './scalar-copies.mjs';
-import { checkCopies, shareArgumentWindows } from './collection-keys.mjs';
+import { argumentSources, checkCopies, shareArgumentWindows } from './collection-keys.mjs';
 
 export const MAX_REGISTERS = 256;
 export const MAX_VIRTUAL_REGISTERS = 65535;
@@ -458,8 +458,10 @@ export function allocateFunction(fn, compiler, info = information(compiler)) {
 		const next = code[pc + 1];
 		// An indexed read and its in-place check become one native read only in
 		// a slot that nothing else writes. Whether the value has a requirement
-		// does not matter: a collection key or an argument copy has none.
-		if (info.machineReps && guardedIndexRead(op, selector) && next[0] === OP.UNBOX && next[1] === value && next[2] === value && isScalar(next[3])) {
+		// does not matter: a collection key or an argument copy has none. Some
+		// checks join the code only after this allocation.
+		if (info.machineReps && guardedIndexRead(op, selector) && (fn.readChecks?.has(pc) ||
+			next[0] === OP.UNBOX && next[1] === value && next[2] === value && isScalar(next[3]))) {
 			shared[value] = 0;
 			continue;
 		}
@@ -1107,6 +1109,7 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			if (fn.instructions === code) markBoxes(fn, boxes, info.machineReps[fn.id]);
 			if (fn.scalarInputs || fn.scalarReads) {
 				const required = requiredRegisters(fn.instructions, fn.registers, info.kernel);
+				const keys = fn.async || fn.generator || fn.fixedRegisters ? undefined : argumentSources(fn.instructions, fn.registers);
 				const checked = new Set();
 				for (const [op, , source] of fn.instructions) {
 					if (op !== OP.UNBOX) break;
@@ -1115,7 +1118,7 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 				fn.entryChecks = fn.scalarInputs?.filter(({ register }) =>
 					required[register] && !checked.has(register) && info.parameters[fn.id][register] === REP.DYN);
 				for (const { pc, op, value, rep } of fn.scalarReads ?? []) {
-					if (fn.instructions[pc] !== op || !required[value] || info.machineReps[fn.id][value] !== REP.DYN) continue;
+					if (fn.instructions[pc] !== op || !required[value] && !keys?.[value] || info.machineReps[fn.id][value] !== REP.DYN) continue;
 					if (fn.instructions[pc + 1]?.[0] !== OP.UNBOX || fn.instructions[pc + 1][2] !== value)
 						(fn.readChecks ??= new Map()).set(pc, rep);
 				}
