@@ -273,6 +273,69 @@ fn fold_verified_tags(blocks: &mut [Block], register_tag: impl Fn(usize) -> Opti
     }
 }
 
+// An indexed read and its in-place check share one register. The unchecked
+// value reaches only the check, whose failure bypasses every handler. All
+// other reads of that register therefore see the checked tag. Follow it
+// through copies, so repeating the same check on an argument is a copy.
+fn fold_checked_copies(function: &mut Function, constants: &[aot::Constant]) {
+    use Operation::Value;
+    let blocks = &function.blocks;
+    let repeated = |at: usize| match blocks[at].operation {
+        Value { opcode: 70, a, b, c } if a != b => Some((a, b, c)),
+        _ => None,
+    };
+    if !(0..blocks.len()).any(|at| repeated(at).is_some()) { return; }
+    #[derive(Clone, Copy, PartialEq)]
+    enum Tag { Unseen, Exact(usize), Mixed }
+    let mut tags: Vec<_> = (0..function.registers).map(|reg| match function.verified_tags[reg] {
+        Some(tag) => Tag::Exact(tag.into()),
+        None if reg < function.arity => Tag::Mixed,
+        None => Tag::Unseen,
+    }).collect();
+    for block in blocks {
+        if let Some(catch) = block.catch { tags[catch.register] = Tag::Mixed; }
+    }
+    // Every register changes at most twice.
+    loop {
+        let mut changed = false;
+        for (at, block) in blocks.iter().enumerate() {
+            let [first, second] = crate::values::writes(block.operation);
+            for reg in [first, second].into_iter().flatten() {
+                let checked = matches!((block.operation, blocks.get(at + 1).map(|next| next.operation)),
+                    (Value { opcode: 54 | 55 | 81, .. }, Some(Value { opcode: 70, a, b, .. })) if a == reg && b == reg);
+                if checked || function.verified_tags[reg].is_some() { continue; }
+                let tag = match block.operation {
+                    Value { opcode: 70, c, .. } => Tag::Exact(c),
+                    Value { opcode: 3, b, .. } => tags[b],
+                    Value { opcode: 0, b, .. } => match constants.get(b) {
+                        Some(aot::Constant::Number(_)) => Tag::Exact(1),
+                        Some(aot::Constant::Bool(_)) => Tag::Exact(2),
+                        Some(aot::Constant::Primitive { kind, .. }) => Tag::Exact(usize::from(*kind) + 5),
+                        _ => Tag::Mixed,
+                    },
+                    _ => Tag::Mixed,
+                };
+                let joined = match (tags[reg], tag) {
+                    (old, Tag::Unseen) => old,
+                    (Tag::Unseen, new) => new,
+                    (old, new) if old == new => old,
+                    _ => Tag::Mixed,
+                };
+                changed |= joined != tags[reg];
+                tags[reg] = joined;
+            }
+        }
+        if !changed { break; }
+    }
+    let copies: Vec<_> = (0..blocks.len()).filter_map(|at| {
+        let (a, b, c) = repeated(at)?;
+        (tags[b] == Tag::Exact(c)).then_some((at, a, b))
+    }).collect();
+    for (at, a, b) in copies {
+        function.blocks[at].operation = Value { opcode: 3, a, b, c: 0 };
+    }
+}
+
 // A field name with one position across all packed layouts needs no
 // linear walk. Conflicts need a separate receiver proof below. The high
 // byte is private to typed AOT and carries no source-package authority.
@@ -450,6 +513,7 @@ impl Program {
             function.releases = package.aot_releases(id).to_vec();
             function.suspensions = package.aot_suspensions(id).to_vec();
             fold_verified_tags(&mut function.blocks, |reg| function.verified_tags[reg]);
+            fold_checked_copies(function, &program.constants);
             for block in &mut function.blocks {
                 if let Operation::Value { opcode: 3, c, .. } = &mut block.operation {
                     *c = package.aot_move_operand(id, block.pc);
@@ -1086,6 +1150,50 @@ mod tag_tests {
             local_field_positions(&mut f, &constants);
             let Value { c, .. } = f.blocks[9].operation else { panic!() };
             assert_eq!(c, field | ordinal << 24);
+        }
+    }
+
+    #[test]
+    fn repeated_checks_fold_only_when_every_visible_definition_has_the_checked_tag() {
+        use Operation::{Call, Jump, Return, Value};
+        let constants = [
+            aot::Constant::Primitive { kind: 6, bits: 7 },
+            aot::Constant::Number(7.0),
+        ];
+        let ops = [
+            Value { opcode: 81, a: 2, b: 0, c: 1 },
+            Value { opcode: 70, a: 2, b: 2, c: 11 },
+            Value { opcode: 3, a: 3, b: 2, c: 0 },
+            Value { opcode: 0, a: 3, b: 0, c: 0 },
+            Value { opcode: 70, a: 5, b: 3, c: 11 },
+            Return { register: 5 },
+        ];
+        for case in 0..9 {
+            let mut f = Function {
+                name: "copies".into(), registers: 6, arity: 2, captures: 0,
+                verified_tags: vec![None, Some(11), None, None, None, Some(11)],
+                suspensions: vec![], releases: vec![],
+                bindings: Default::default(), is_async: false, is_generator: false,
+                receives_this: false, rest_index: None, modern_values: true, handlers: vec![],
+                blocks: ops.into_iter().enumerate()
+                    .map(|(pc, operation)| Block { pc, operation, catch: None }).collect(),
+            };
+            match case {
+                1 => f.blocks[1].operation = Value { opcode: 70, a: 2, b: 2, c: 1 },
+                2 => f.blocks[1].operation = Value { opcode: 70, a: 4, b: 2, c: 11 },
+                3 => f.blocks[3].operation = Value { opcode: 0, a: 3, b: 1, c: 0 },
+                4 => f.blocks[3].operation = Call { target: 0, destination: 3, arguments: 0 },
+                5 => f.blocks[3].operation = Value { opcode: 3, a: 3, b: 0, c: 0 },
+                6 => f.blocks[3].catch = Some(CatchTarget { block: 5, register: 3 }),
+                7 => f.blocks[0].operation = Jump { target: 1 },
+                // Any other producer is visible outside its check.
+                8 => f.blocks[0].operation = Call { target: 0, destination: 2, arguments: 0 },
+                _ => {}
+            }
+            fold_checked_copies(&mut f, &constants);
+            let folded = f.blocks[4].operation == Value { opcode: 3, a: 5, b: 3, c: 0 };
+            assert_eq!(folded, matches!(case, 0 | 7), "{case}");
+            assert_ne!(f.blocks[1].operation, Value { opcode: 3, a: 2, b: 2, c: 0 });
         }
     }
 

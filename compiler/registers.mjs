@@ -26,6 +26,7 @@ import { MACHINE_OP, MACHINE_PACKAGE_VERSION, checkMachineOperands, unaryMachine
 import { insertPolls } from './polls.mjs';
 import { fuseStringJoins } from './string-joins.mjs';
 import { foldRecordCopies } from './scalar-copies.mjs';
+import { checkCopies, shareArgumentWindows } from './collection-keys.mjs';
 
 export const MAX_REGISTERS = 256;
 export const MAX_VIRTUAL_REGISTERS = 65535;
@@ -418,6 +419,7 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 			}
 		}
 	}
+	if (splitReads && info.machineReps && shareArgumentWindows(fn, reps, shared, first, last)) grouped = true;
 	for (const handler of handlers) shared[handler.catchRegister] = 0;
 	// Argument windows must stay contiguous: adjacent members of one window
 	// form a unit that is placed as a whole.
@@ -936,6 +938,7 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 						(fn.readChecks ??= new Map()).set(pc, rep);
 				}
 			}
+			checkCopies(fn, compiler, info, info.handlers.get(fn.id) ?? []);
 		}
 		let result = enabled ? allocateFunction(fn, compiler, info) : undefined;
 		if (typed && enabled) result = splitLookupSum(fn, compiler, info, result?.registers ?? fn.registers, boundaries[fn.id]) ?? result;

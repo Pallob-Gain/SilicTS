@@ -1682,11 +1682,21 @@ impl Machine<'_> {
 
     #[inline(always)]
     pub(super) fn fixed_read<const OP: u8, const SELECTOR: usize>(
-        &mut self, dst: usize, window: usize, result: Option<(u32, &mut u64)>,
+        &mut self, dst: usize, window: usize, #[allow(unused_mut)] mut result: Option<(u32, &mut u64)>,
     ) -> i32 {
         #[cfg(feature = "profiling")]
         let sample = if OP == 54 { self.native.profiler.buffer_reads.begin(2) } else { None };
         let dst = self.gc_operand(dst);
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+        if OP == 55 && matches!(SELECTOR, 161 | 163 | 169) && window >> 16 == 2 {
+            let source = window & 0xffff;
+            if let (Some((tag, out)), Ok([Some(owner), Some(key), slot])) =
+                (&mut result, self.registers.get_disjoint_mut([source, source + 1, dst]))
+            {
+                let find = |table: &collections::Table| collections::find_key(table, key);
+                if let Some(status) = Self::flat_lookup::<SELECTOR>(owner, slot, *tag, out, find) { return status; }
+            }
+        }
         #[cfg(feature = "profiling")]
         let checked = sample.as_ref().map(|_| crate::profiling::awaits::Stamp::start());
         let value = self.fixed_read_value::<OP>(SELECTOR, window);
@@ -1910,6 +1920,36 @@ impl Machine<'_> {
         }
     }
 
+    /// Publish a scalar outcome over a slot that holds no owner. Such a write
+    /// changes neither a reference count nor the string charge, so it needs
+    /// none of the checks of a general assignment. Decline before any effect.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    #[inline]
+    fn flat_lookup<const OP: usize>(
+        owner: &Value, slot: &mut Option<Value>, tag: u32, out: &mut u64,
+        find: impl FnOnce(&collections::Table) -> Option<usize>,
+    ) -> Option<i32> {
+        if !matches!(slot, None | Some(Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_) | Value::Primitive(..))) {
+            return None;
+        }
+        let (found, bits) = collections::scalar_lookup::<OP>(owner, find)?;
+        let value = match found {
+            0 => Value::Undefined,
+            11 => Value::Number(f64::from_bits(bits)),
+            12 => Value::Bool(bits != 0),
+            kind => Value::Primitive(kind, primitives::Bits(bits)),
+        };
+        std::mem::forget(slot.replace(value));
+        Some(if u32::from(found) == tag & !aot::SCALAR_OPTIONAL && found != 0 {
+            *out = bits;
+            OK
+        } else if found == 0 && tag & aot::SCALAR_OPTIONAL != 0 {
+            aot::SCALAR_NULLISH
+        } else {
+            aot::SCALAR_MISMATCH
+        })
+    }
+
     // The generated caller proved that this is the final use of a native
     // key temporary. Consume its raw bits without a frame store or f64 cast.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
@@ -1919,6 +1959,12 @@ impl Machine<'_> {
     ) -> i32 {
         let dst = self.gc_operand(dst);
         let kind = flags >> 16;
+        if matches!(kind, 5 | 6) {
+            let find = |table: &collections::Table| collections::find_word(table, kind as u8, bits);
+            if let Some([Some(owner), slot]) = self.registers.get_disjoint_mut([source, dst]).ok() {
+                if let Some(status) = Self::flat_lookup::<OP>(owner, slot, flags & 0xffff, out, find) { return status; }
+            }
+        }
         if !matches!(kind, 1..=6 | 9) {
             return self.trap(typed::panic::BAD_SCALAR_OPERATION);
         }
@@ -5134,6 +5180,52 @@ mod accounting_tests {
             assert_eq!(bits, 1);
             assert_eq!(m.registers[0], Some(Value::Bool(true)));
             assert_eq!(m.produce_scalar::<55>(0, 169, 2 << 16, 12, &mut bits), TRAP);
+        });
+    }
+
+    #[test]
+    fn flat_lookups_replace_only_a_scalar_slot_and_otherwise_keep_the_assignment() {
+        let mut native = NativeState::default();
+        with_constants(&mut native, &[], &[], |m| {
+            let (wanted, i32_flags) = (6 | aot::SCALAR_OPTIONAL, 6 << 16);
+            let word = |n: i32| Value::from(n);
+            let mut bits = 0;
+            m.value_operation(0, 160, 0).unwrap(); // new Map()
+            for (key, value) in [(word(-7919), word(41)), (word(12), Value::Undefined), (word(90), Value::Number(2.5)),
+                (Value::String("id".into()), word(-3)), (word(4), Value::String("text".into()))] {
+                m.assign(1, key).unwrap();
+                m.assign(2, value).unwrap();
+                m.value_operation(3, 162, 3 << 16).unwrap();
+            }
+            m.assign(3, Value::Null).unwrap();
+            let charged = m.invocation.register_strings;
+            for (key, expected) in [(-7919, OK), (12, aot::SCALAR_NULLISH), (5, aot::SCALAR_NULLISH), (90, aot::SCALAR_MISMATCH)] {
+                // The old string leaves with its charge on the general path.
+                m.assign(3, Value::String("previous owner".into())).unwrap();
+                for _ in 0..2 {
+                    assert_eq!(m.word_lookup::<161>(3, 0, key as u32, i32_flags | wanted, &mut bits), expected);
+                    assert_eq!(m.invocation.register_strings, charged);
+                    if expected == OK { assert_eq!(bits, 41); }
+                }
+            }
+            assert_eq!(m.registers[3], Some(Value::Number(2.5)));
+            // A string value is published by the general path only.
+            assert_eq!(m.word_lookup::<161>(3, 0, 4, i32_flags | wanted, &mut bits), aot::SCALAR_MISMATCH);
+            assert_eq!(m.registers[3], Some(Value::String("text".into())));
+            assert_eq!(m.invocation.register_strings, charged + 4);
+            m.assign(1, Value::String("id".into())).unwrap();
+            for _ in 0..2 {
+                assert_eq!(m.fixed_read::<55, 161>(3, 2 << 16, Some((wanted, &mut bits))), OK);
+                assert_eq!((bits, &m.registers[3]), (u64::from(-3i32 as u32), &Some(word(-3))));
+                assert_eq!(m.fixed_read::<55, 163>(3, 2 << 16, Some((12, &mut bits))), OK);
+                assert_eq!((bits, &m.registers[3]), (1, &Some(Value::Bool(true))));
+            }
+            // The destination may be the receiver or the key.
+            assert_eq!(m.fixed_read::<55, 163>(1, 2 << 16, Some((12, &mut bits))), OK);
+            assert_eq!(m.registers[1], Some(Value::Bool(true)));
+            assert_eq!(m.word_lookup::<163>(0, 0, 12, i32_flags | 12, &mut bits), OK);
+            assert_eq!(m.registers[0], Some(Value::Bool(true)));
+            assert_eq!(m.word_lookup::<163>(3, 0, 12, i32_flags | 12, &mut bits), TRAP);
         });
     }
 

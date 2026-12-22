@@ -58,6 +58,8 @@ diagnostic stays separate from the pinned performance suites.
 
 [dispatch.ts](dispatch.ts) decodes 16 messages once per round before timing the `if` chain and `switch` over eight distinct message types. Rotate the start at each round. Check for 31,968 in both cases after each set of 768 dispatches. The [C](floors/dispatch.c) and [C++](floors/dispatch.cpp) references use [the string benchmark build settings](floors/strings.md). Their switch selects by first character and confirms the whole key. Treat the per-message timings as additional observations, outside the pinned suites.
 
+[keys.ts](keys.ts) covers Map and Set keys that the compiler cannot predict. It uses sparse identifiers and names with separate text for each query, at 8 and 64 entries. The order rotates each round. `id-set`, `id-add`, `name-set` and `name-add` build a table and divide by its size. Every other case divides by 512 operations. `map-each`, `set-each` and `name-each` branch in the loop body, so the traversal cannot fold into one sum. Run it with `node tools/board-kit.mjs run <com-port> <firmware-directory> --entry keys --mcu-temperature <C> --gpio22-wire unknown`, which checks every total.
+
 ### Inspecting ready awaits
 
 Use [async-handoff.ts](async-handoff.ts) in its own profiling image to isolate adjacent callee and waiter resumes. [The board session guide](../../docs/profiling-guide.md#board-sessions) explains the separate captures and the limits of their timing data.

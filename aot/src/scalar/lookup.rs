@@ -2,6 +2,41 @@
 use super::{verified_kind, writes, Analysis, BTreeMap, Constant, Function, Kind, Operation, Program};
 use std::fmt::Write;
 
+/// Argument temporaries of keyed operations. Every read of such a slot must
+/// follow its own copy in the same straight-line window, so no other edge,
+/// including the exceptional edge of the operation, can observe the slot.
+/// Several operations may use one slot this way.
+fn temporaries(f: &Function) -> Vec<bool> {
+    let mut reads = vec![0usize; f.registers];
+    let mut defs = vec![0usize; f.registers];
+    let mut paired = vec![0usize; f.registers];
+    let mut target = vec![false; f.blocks.len()];
+    let mut caught = vec![false; f.registers];
+    for block in &f.blocks {
+        match block.operation {
+            Operation::Branch { when_false: to, .. } | Operation::Jump { target: to } => target[to] = true,
+            _ => {}
+        }
+        if let Some(catch) = block.catch {
+            target[catch.block] = true;
+            caught[catch.register] = true;
+        }
+        for reg in writes(block.operation).into_iter().flatten() { defs[reg] += 1; }
+        crate::values::reads(block.operation, |reg| reads[reg] += 1);
+    }
+    for block in &f.blocks {
+        let Operation::Value { opcode: 55, b: 161..=164 | 168..=170, c, .. } = block.operation else { continue };
+        let (first, count, pc) = (c & 0xffff, c >> 16, block.pc);
+        if pc < count || first + count > f.registers || target[pc + 1 - count..=pc].contains(&true) { continue; }
+        for at in 1..count {
+            let slot = first + at;
+            if writes(f.blocks[pc - count + at].operation)[0] == Some(slot) { paired[slot] += 1; }
+        }
+    }
+    (0..f.registers).map(|r| r >= f.arity && !caught[r] && reads[r] > 0
+        && paired[r] == reads[r] && paired[r] == defs[r]).collect()
+}
+
 /// Only suppress a spill for an isolated argument temporary. A numeric
 /// variable with other consumers can still require its frame copy on a
 /// later edge, including the exceptional edge of this very lookup.
@@ -40,25 +75,8 @@ pub(super) fn plan(
     if keys.is_empty() {
         return keys;
     }
-    let mut uses = vec![0u8; function.registers];
-    let mut defs = vec![0u8; function.registers];
-    for block in &function.blocks {
-        match block.operation {
-            Operation::Branch { when_false: target, .. } | Operation::Jump { target } => {
-                keys.remove(&target);
-            }
-            _ => {}
-        }
-        if let Some(catch) = block.catch {
-            keys.remove(&catch.block);
-            defs[catch.register] = u8::MAX;
-        }
-        for reg in writes(block.operation).into_iter().flatten() {
-            defs[reg] = defs[reg].saturating_add(1);
-        }
-        crate::values::reads(block.operation, |reg| uses[reg] = uses[reg].saturating_add(1));
-    }
-    keys.retain(|_, key| uses[*key] == 1 && defs[*key] == 1);
+    let temporary = temporaries(function);
+    keys.retain(|_, key| temporary[*key]);
     keys
 }
 
@@ -125,37 +143,19 @@ pub(super) fn insertions(f: &Function, a: &Analysis, fixed: bool) -> BTreeMap<us
     {
         return sites;
     }
-    let mut uses = vec![0u8; f.registers];
-    let mut defs = vec![0u8; f.registers];
-    let mut target = vec![false; f.blocks.len()];
-    for block in &f.blocks {
-        if block.catch.is_some() { return sites; }
-        match block.operation {
-            Operation::Branch { when_false: to, .. } | Operation::Jump { target: to } => {
-                target[to] = true;
-            }
-            _ => {}
-        }
-        for reg in writes(block.operation).into_iter().flatten() {
-            defs[reg] = defs[reg].saturating_add(1);
-        }
-        crate::values::reads(block.operation, |r| uses[r] = uses[r].saturating_add(1));
-    }
+    if f.blocks.iter().any(|b| b.catch.is_some()) { return sites; }
+    let temporary = temporaries(f);
     for block in &f.blocks {
         let pc = block.pc;
         let Operation::Value { opcode: 55, b: op @ (162 | 168), c, .. } = block.operation
             else { continue };
         let words = if op == 162 { 2 } else { 1 };
         let key = (c & 0xffff) + 1;
-        if c >> 16 != words + 1 || pc < words || key < f.arity || key + words > f.registers
-            || target[pc + 1 - words..=pc].contains(&true)
-        {
-            continue;
-        }
+        if c >> 16 != words + 1 || pc < words || key < f.arity || key + words > f.registers { continue; }
         if (0..words).all(|offset| {
             let i = pc - words + offset;
             let r = key + offset;
-            uses[r] == 1 && defs[r] == 1 && verified_kind(f, r) == Some(Kind::Primitive(6))
+            temporary[r] && verified_kind(f, r) == Some(Kind::Primitive(6))
                 && a.kinds[r] == Kind::Primitive(6) && a.pure[i] && a.dirty_at[pc].contains(&r)
                 && writes(f.blocks[i].operation)[0] == Some(r)
         }) {
@@ -468,4 +468,46 @@ dense_number_{pc}:", uvm_runtime::aot::SCALAR_NULLISH).unwrap();
   br label %pc_{next}
 lookup_done_{pc}:
   %producer_{pc} = phi i32 [%probe_status_{pc}, %probe_{pc}], [0, %pin_table_{pc}]").unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{Block, CatchTarget};
+
+    #[test]
+    fn argument_temporaries_reject_every_read_or_write_outside_their_own_window() {
+        use Operation::{Branch, Jump, Return, Value};
+        let copy = |a, b| Value { opcode: 3, a, b, c: 0 };
+        let has = |a| Value { opcode: 55, a, b: 163, c: 2 << 16 | 2 };
+        let ops = [
+            copy(2, 0), copy(3, 1), has(4),
+            Branch { register: 4, when_false: 7 },
+            copy(2, 0), copy(3, 1), has(4),
+            Return { register: 4 },
+        ];
+        for case in 0..8 {
+            let mut f = Function {
+                name: "windows".into(), registers: 6, arity: 2, captures: 0,
+                verified_tags: vec![None; 6], suspensions: vec![], releases: vec![],
+                bindings: Default::default(), is_async: false, is_generator: false,
+                receives_this: false, rest_index: None, modern_values: true, handlers: vec![],
+                blocks: ops.into_iter().enumerate()
+                    .map(|(pc, operation)| Block { pc, operation, catch: None }).collect(),
+            };
+            match case {
+                1 => f.blocks[7].operation = Return { register: 3 },
+                2 => f.blocks[4].operation = copy(3, 1),
+                3 => f.blocks[5].operation = copy(5, 1),
+                4 => f.blocks[3].operation = Branch { register: 4, when_false: 5 },
+                5 => f.blocks[3].operation = Jump { target: 6 },
+                6 => f.blocks[2].catch = Some(CatchTarget { block: 7, register: 3 }),
+                7 => f.blocks[2].catch = Some(CatchTarget { block: 6, register: 5 }),
+                _ => {}
+            }
+            // Two operations may share one key slot. The receiver slot is
+            // not an argument temporary and always keeps its own rules.
+            assert_eq!(temporaries(&f), [false, false, false, case == 0, false, false], "{case}");
+        }
+    }
 }

@@ -1526,11 +1526,11 @@ fn infer_values(
                         55 if b == 209 => evidence.checked_kinds.get(&block.pc).copied().unwrap_or(Kind::Dynamic),
                         68 if evidence.defaults.contains_key(&block.pc) => Kind::Bool,
                         70 if block.pc >= 4 && evidence.defaults.contains_key(&(block.pc - 4)) => rep_kind(c),
-                        // The cold edge of a private async producer checks its
-                        // captured scalar after resuming. Keep the check at its
-                        // original PC. A successful write can rejoin the same
-                        // native induction variable as the ready edge.
-                        70 if proof == Proof::Function && function.is_async
+                        // A successful check establishes the kind of its copy,
+                        // whatever the input's representation. Keep the check at
+                        // its original PC. The cold edge of a private async
+                        // producer can rejoin a native induction variable.
+                        70 if proof == Proof::Function && !function.is_generator
                             && function.bindings.machine_numbers && a != b
                             && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
                             && verified_kind(function, a) == Some(rep_kind(c)) => rep_kind(c),

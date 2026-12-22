@@ -1,5 +1,5 @@
 // SilicTS bounded Map, Set, and built-in iteration. No project license selected.
-use super::{buffers, values, Result, Value};
+use super::{buffers, values, Result, Str, Value};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -286,8 +286,11 @@ impl Table {
         self.mixed_values = false;
     }
     fn find(&self, key: &Value) -> Option<usize> {
-        if let Value::Number(number) = key {
-            return self.find_number(*number);
+        match key {
+            Value::Number(number) => return self.find_number(*number),
+            Value::Primitive(kind @ (5 | 6), bits) => return self.find_word(*kind, bits.0 as u32),
+            Value::String(text) => return self.find_text(text),
+            _ => {}
         }
         if self.order != KeyOrder::Other {
             return self.find_index(key_index(key)?);
@@ -302,6 +305,42 @@ impl Table {
         // Only deletion can leave an ordered hole, so every remaining key
         // is still an exact index even when its storage kind differs.
         self.entries.find_sorted(index)
+    }
+    /// An i32 or u32 key. An ordered table holds exact indices, so a negative
+    /// or oversized word is past its end like any other missing index.
+    #[inline]
+    fn find_word(&self, kind: u8, bits: u32) -> Option<usize> {
+        if self.order != KeyOrder::Other { return self.find_index(bits as usize); }
+        let home = |mask| {
+            let word = if kind == 6 {
+                word_hash(bits as i32 >> 31, (bits as i32).unsigned_abs())
+            } else {
+                word_hash(0, bits)
+            };
+            bucket(word, mask)
+        };
+        match &self.entries {
+            Entries::Compact { rows, keys, .. } if *keys == kind => self.probe(home, |i| rows[i].key == bits),
+            // Another numeric kind can still hold an equal key.
+            entries => {
+                let key = Value::Primitive(kind, super::primitives::Bits(bits.into()));
+                self.probe(home, |i| match entries {
+                    Entries::General(rows) => match &rows[i].key {
+                        Value::Primitive(k, word) if *k == kind => word.0 == u64::from(bits),
+                        stored => same_value_zero(stored, &key),
+                    },
+                    _ => entries.matches(i, &key),
+                })
+            }
+        }
+    }
+    /// Text only ever equals text, which no numeric layout or order can hold.
+    #[inline]
+    fn find_text(&self, key: &Str) -> Option<usize> {
+        let Entries::General(rows) = &self.entries else { return None };
+        if self.order != KeyOrder::Other { return None; }
+        self.probe(|mask| bucket(key.fingerprint(), mask),
+            |i| matches!(&rows[i].key, Value::String(stored) if stored == key))
     }
     fn find_number(&self, key: f64) -> Option<usize> {
         let bits = key.to_bits();
@@ -868,6 +907,37 @@ pub(super) fn lookup_number<const OP: usize>(receiver: &Value, key: f64) -> Resu
     let table = owner.borrow();
     Ok(project_lookup::<OP>(&table, table.find_number(key)))
 }
+
+/// A lookup whose outcome is a scalar or a missing row, as its tag in the
+/// scalar ABI and its payload. Zero stands for a missing or undefined value.
+/// Any other receiver or stored value declines, without an effect.
+#[inline]
+pub(super) fn scalar_lookup<const OP: usize>(
+    receiver: &Value, find: impl FnOnce(&Table) -> Option<usize>,
+) -> Option<(u8, u64)> {
+    let owner = match (OP, receiver) {
+        (161 | 163, Value::Map(owner)) | (169, Value::Set(owner)) => owner,
+        _ => return None,
+    };
+    let table = owner.borrow();
+    let found = find(&table);
+    if OP != 161 { return Some((12, u64::from(found.is_some()))); }
+    let Some(i) = found else { return Some((0, 0)) };
+    match &table.entries {
+        Entries::Compact { rows, values, .. } => Some((*values, rows[i].value.into())),
+        Entries::Wide { rows, values, .. } => Some((if *values == 10 { 11 } else { *values }, rows[i].value)),
+        Entries::General(rows) => match &rows[i].value {
+            Value::Undefined => Some((0, 0)),
+            value => Some(super::aot::scalar_parts(value)).filter(|part| part.0 != 0),
+        },
+        Entries::SmallSet(_) => Some((0, 0)),
+    }
+}
+
+#[inline]
+pub(super) fn find_word(table: &Table, kind: u8, bits: u32) -> Option<usize> { table.find_word(kind, bits) }
+#[inline]
+pub(super) fn find_key(table: &Table, key: &Value) -> Option<usize> { table.find(key) }
 
 /// Borrow only a dense table of consecutive numeric keys. A Map.get also
 /// requires every value to match the requested lane. Never transmute Value or
@@ -3038,6 +3108,67 @@ mod tests {
             }
         }
         assert_ne!(integer_hash(7, u64::MAX), integer_hash(7, u64::MAX - 1));
+    }
+
+    // The direct word and text searches must agree with a plain scan by
+    // SameValueZero, whatever other keys, layouts and orders a table has.
+    #[test]
+    fn every_key_search_finds_the_row_of_a_same_value_zero_scan() {
+        let primitive = |kind, bits| Value::primitive(super::super::primitives::Primitive::new(kind, bits).unwrap());
+        let i32_key = |n: i32| primitive(6, u64::from(n as u32));
+        let long = "x".repeat(700);
+        let probes: Vec<Value> = (-3..14).chain([i32::MIN, i32::MAX, 65535, 65536, 7919, -7919]).map(i32_key)
+            .chain([0, 1, 5, 64, 65536, 7919, 1 << 31, u64::from(u32::MAX), u64::from(-7919i32 as u32)].map(|n| primitive(5, n)))
+            .chain([0.0, -0.0, 5.0, 5.5, 7919.0, -7919.0, 4294967295.0, f64::NAN].map(number))
+            .chain([5.0f32, -0.0, 7919.0, f32::NAN].map(|n| primitive(9, n.to_bits().into())))
+            .chain([primitive(1, 5), primitive(7, 7919), primitive(7, 1 << 40), primitive(8, 5)])
+            .chain(["", "5", "7919", "name", "name2", long.as_str()].map(text))
+            .chain([Value::Undefined, Value::Null, Value::Bool(true)])
+            .collect();
+        let mut state = 0x2545_f491u32;
+        let mut random = |n: usize| {
+            state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+            state as usize % n
+        };
+        for case in 0..240 {
+            let mut registry = values::Registry::default();
+            let owner = run(&mut registry, 160, &[]);
+            let table = map(&owner).unwrap();
+            let words = case % 3 != 0;
+            for step in 0..random(40) {
+                let key = match case % 6 {
+                    1 => i32_key(step as i32),
+                    2 => i32_key(random(24) as i32 * 7919 - 7919 * 6),
+                    4 => primitive(5, random(16) as u64),
+                    _ => probes[random(probes.len())].clone(),
+                };
+                if random(5) == 0 {
+                    run(&mut registry, 164, &[owner.clone(), key]);
+                } else {
+                    let value = if words { i32_key(step as i32) } else { probes[random(probes.len())].clone() };
+                    registry.table_set(table, &key, &value, 0).unwrap();
+                }
+            }
+            let table = table.borrow();
+            let rows: Vec<_> = table.rows().collect();
+            for key in &probes {
+                let expected = rows.iter().position(|(stored, _)| same_value_zero(stored, key));
+                assert_eq!(table.find(key), expected, "case {case}: {key:?} in {rows:?}");
+                if let Value::Primitive(kind @ (5 | 6), bits) = key {
+                    assert_eq!(table.find_word(*kind, bits.0 as u32), expected);
+                }
+                let direct = scalar_lookup::<161>(&owner, |table| table.find(key));
+                match expected.map_or(Value::Undefined, |i| rows[i].1.clone()) {
+                    Value::Undefined => assert_eq!(direct, Some((0, 0))),
+                    value => {
+                        let parts = super::super::aot::scalar_parts(&value);
+                        assert_eq!(direct, (parts.0 != 0).then_some(parts));
+                    }
+                }
+                assert_eq!(scalar_lookup::<163>(&owner, |table| table.find(key)), Some((12, u64::from(expected.is_some()))));
+                assert_eq!(scalar_lookup::<169>(&owner, |table| table.find(key)), None);
+            }
+        }
     }
 
     #[test]
