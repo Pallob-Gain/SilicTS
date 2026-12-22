@@ -18,8 +18,12 @@
 //! Neither edge needs a state transfer. The ordinary loop keeps the first
 //! acquisition, every miss, trap, checkpoint and exit.
 //!
+//! A for-of loop over a borrowed table has no ordinary first iteration. Its
+//! gate counts the remaining rows instead and is the loop's only other exit.
+//!
 //! A strip contains no runtime call, position store, trap or checkpoint.
 //! Any operation this module does not recognize keeps the ordinary loop.
+use super::rows::{Rows, Step as RowStep};
 use super::{group_cost, group_successors, lookup, refs::Staged, seq, Analysis, Kernel, Kind};
 use crate::heap::{self, Access};
 use crate::ir::{Function, Operation, Program};
@@ -38,7 +42,7 @@ const MIN_ITERATIONS: usize = 4;
 /// Larger steps gain nothing and would complicate the exact division.
 const MAX_STEP: u32 = 1 << 16;
 const MAX_TERMS: usize = 4;
-const LIKELY: &str = r#", !prof !{!"branch_weights", i32 64, i32 1}"#;
+pub(super) const LIKELY: &str = r#", !prof !{!"branch_weights", i32 64, i32 1}"#;
 
 pub(super) struct Context<'a> {
     pub(super) program: &'a Program,
@@ -51,6 +55,8 @@ pub(super) struct Context<'a> {
     pub(super) staged: &'a Staged,
     pub(super) fields: &'a heap::Loops,
     pub(super) lookups: &'a lookup::Dense,
+    /// Table traversals without an iterator, by the PC of the loop's poll.
+    pub(super) rows: &'a BTreeMap<usize, Rows>,
 }
 
 /// A wrapping 32-bit sum of the values that registers hold when an
@@ -161,6 +167,8 @@ enum Work {
     StoreField(usize),
     /// A lookup in a pinned dense table that the gate proves to hit.
     Lookup { key: usize },
+    /// A part of the step over a borrowed table.
+    Row(RowStep),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -229,6 +237,8 @@ struct Strip {
 pub(super) struct Strips {
     strips: BTreeMap<usize, Strip>,
     texts: BTreeMap<usize, (usize, usize)>,
+    /// Iterator creations that first try to borrow the table, and their loop.
+    creations: BTreeMap<usize, usize>,
 }
 
 fn meet(into: &mut [Fact], from: &[Fact]) {
@@ -378,6 +388,9 @@ impl Context<'_> {
             if let (Work::Lookup { .. }, Operation::Value { a, b: 163 | 169, .. }) = (work, self.operation(start)) {
                 facts[a] = Fact::Flag(true);
             }
+            if let (Work::Row(RowStep::More), Operation::Value { a, .. }) = (work, self.operation(start)) {
+                facts[a] = Fact::Flag(false);
+            }
         }
     }
 
@@ -482,6 +495,10 @@ impl Strip {
 
     fn classify(&mut self, ctx: &Context, (start, end): (usize, usize)) -> Option<Work> {
         use Operation::Value as V;
+        let rows = ctx.rows.get(&self.head);
+        if let Some(step) = rows.and_then(|rows| rows.step(start)) {
+            return Some(Work::Row(step));
+        }
         let releases = (start..end).any(|pc| ctx.function.releases_at(pc).next().is_some());
         if releases {
             return None;
@@ -489,6 +506,10 @@ impl Strip {
         if ctx.analysis.pure[start] {
             // A depth guard needs the exact pending charge at its call.
             return Some(Work::Native);
+        }
+        if rows.is_some() {
+            // No earlier ordinary pass can have staged or pinned anything.
+            return ctx.staged.redundant(start).then_some(Work::Skip);
         }
         let clean = |except: Option<usize>| ctx.dirty[start].iter().all(|&r| Some(r) == except);
         // The first ordinary pass pins the table and keeps its receiver copy.
@@ -605,7 +626,9 @@ impl Strip {
                 Operation::Branch { register, when_false } => {
                     let fact = &facts[register];
                     let limit = match (fact, proven) {
-                        (Fact::Test(test), Some(latch)) => Self::counted(test, latch)
+                        // Borrowed rows cannot fall back to the ordinary loop
+                        // when a test fails, so each iteration evaluates it.
+                        (Fact::Test(test), Some(latch)) if !ctx.rows.contains_key(&self.head) => Self::counted(test, latch)
                             .filter(|_| ctx.leaves(when_false, &facts, fact, inside, head)),
                         _ => None,
                     };
@@ -706,8 +729,10 @@ impl Strip {
 
     fn settle(&mut self, ctx: &Context, head: usize, threshold: usize) -> Option<()> {
         let groups = &ctx.analysis.groups;
-        // A counted loop or a proven access must pay for the gate.
-        if self.limits.is_empty() {
+        // A counted loop, a proven access or a borrowed table must pay for
+        // the gate.
+        let rows = ctx.rows.contains_key(&self.head);
+        if self.limits.is_empty() && !rows {
             return None;
         }
         let most_of = |g: usize| group_cost(ctx.function, ctx.analysis, ctx.kernels, groups[g]);
@@ -742,12 +767,21 @@ impl Strip {
         }
         self.check_room = room < threshold;
         self.room = room;
-        (room / self.most + 1 >= MIN_ITERATIONS).then_some(())
+        // Borrowed rows must always advance behind the head's checkpoint.
+        if rows { !self.check_room } else { room / self.most + 1 >= MIN_ITERATIONS }.then_some(())
     }
 
-    fn gate(&self, out: &mut String) {
+    fn gate(&self, out: &mut String, ctx: &Context) {
         let h = self.head;
+        let rows = ctx.rows.get(&h);
         writeln!(out, "strip_{h}:\n  ; silicts-internal").unwrap();
+        if let Some(rows) = rows {
+            // -1 is an ordinary iterator and zero the end of borrowed rows.
+            writeln!(out, "  %strip_rows_{h} = load i32, ptr %rows_left_{h}\n  %strip_open_{h} = icmp sgt i32 %strip_rows_{h}, 0\n  br i1 %strip_open_{h}, label %strip_range_{h}, label %strip_shut_{h}{LIKELY}\nstrip_shut_{h}:\n  %strip_last_{h} = icmp eq i32 %strip_rows_{h}, 0\n  br i1 %strip_last_{h}, label %strip_end_{h}, label %plain_{h}{LIKELY}\nstrip_end_{h}:\n  ; silicts-internal").unwrap();
+            charge(out, &format!("strip_end_{h}"), &(rows.exit - h).to_string());
+            rows.settle(out, ctx, &format!("e{h}"), rows.exit);
+            writeln!(out, "  br label %pc_{}", rows.exit).unwrap();
+        }
         // Read a counted length only once its cache is known to be valid.
         let mut ready: Vec<String> = Vec::new();
         for (i, slot) in self.flags.iter().enumerate() {
@@ -775,7 +809,9 @@ impl Strip {
             writeln!(out, "  %strip_base_{h}_{i} = load ptr, ptr %{base}\n  %strip_low_{h}_{i} = ptrtoint ptr %strip_base_{h}_{i} to i32\n  %strip_first_{h}_{i} = add i32 %strip_low_{h}_{i}, {at}\n  %strip_rem_{h}_{i} = and i32 %strip_first_{h}_{i}, {}\n  %strip_even_{h}_{i} = icmp eq i32 %strip_rem_{h}_{i}, 0", width - 1).unwrap();
             ready.push(format!("%strip_even_{h}_{i}"));
         }
-        self.all(out, "ready", &ready, "range");
+        if rows.is_none() {
+            self.all(out, "ready", &ready, "range");
+        }
         writeln!(out, "strip_range_{h}:\n  %strip_pending_{h} = load i32, ptr %pending\n  %strip_room_{h} = sub i32 {}, %strip_pending_{h}", self.room).unwrap();
         let mut valid: Vec<String> = Vec::new();
         if self.check_room {
@@ -785,6 +821,10 @@ impl Strip {
         // Iterations after the first, limited by each fact on its own.
         writeln!(out, "  %strip_more_{h}_0 = udiv i32 %strip_room_{h}, {}", self.most).unwrap();
         let mut more = format!("%strip_more_{h}_0");
+        if rows.is_some() {
+            writeln!(out, "  %strip_after_{h} = sub i32 %strip_rows_{h}, 1\n  %strip_few_{h} = icmp ult i32 %strip_after_{h}, {more}\n  %strip_most_{h} = select i1 %strip_few_{h}, i32 %strip_after_{h}, i32 {more}").unwrap();
+            more = format!("%strip_most_{h}");
+        }
         for (i, limit) in self.limits.iter().enumerate() {
             let k = format!("{h}_{}", i + 1);
             // The distance that the moving value may still cover.
@@ -837,6 +877,9 @@ impl Strip {
         } else {
             writeln!(out, "  store i32 %strip_trips_{h}, ptr %strip_count_{h}").unwrap();
         }
+        if rows.is_some() {
+            writeln!(out, "  %strip_remain_{h} = sub i32 %strip_rows_{h}, %strip_trips_{h}\n  store i32 %strip_remain_{h}, ptr %rows_left_{h}").unwrap();
+        }
         writeln!(out, "  br label %pc_{h}.s").unwrap();
     }
 
@@ -875,7 +918,7 @@ impl Strip {
 
     /// Charge `partial` instructions of the current iteration and every
     /// iteration before it, then continue in the ordinary group at `pc`.
-    fn leave(&self, out: &mut String, name: &str, trip: Option<&Sum>, partial: usize, pc: usize) {
+    fn leave(&self, out: &mut String, ctx: &Context, name: &str, trip: Option<&Sum>, partial: usize, pc: usize) {
         let h = self.head;
         writeln!(out, "{name}.s:\n  ; silicts-internal").unwrap();
         if let Some((register, limit)) = self.trip {
@@ -889,6 +932,9 @@ impl Strip {
         }
         writeln!(out, "  %{name}_unused = mul i32 %{name}_rest, {}\n  %{name}_used = sub i32 %strip_cost_{h}, %{name}_unused\n  %{name}_due = add i32 %{name}_used, {partial}", self.cost).unwrap();
         charge(out, name, &format!("%{name}_due"));
+        if let Some(rows) = ctx.rows.get(&h) {
+            rows.settle(out, ctx, name, pc);
+        }
         writeln!(out, "  br label %pc_{pc}").unwrap();
     }
 
@@ -902,11 +948,15 @@ impl Strip {
         for member in &self.members {
             let (start, end) = groups[member.group];
             let own = cost(ctx, member.group);
-            let &(from, to) = texts.get(&start)?;
+            let text = texts.get(&start);
+            if !matches!(member.work, Work::Row(_)) {
+                text?;
+            }
             writeln!(body, "pc_{start}:\n  ; silicts-internal").unwrap();
             ctx.staged.invalidate(&mut body, start, end);
             match member.work {
                 Work::Native => {
+                    let &(from, to) = text?;
                     let text = &source[from..to];
                     if !native(text) {
                         return None;
@@ -914,6 +964,7 @@ impl Strip {
                     body.push_str(text);
                 }
                 Work::Skip => {}
+                Work::Row(step) => ctx.rows[&h].emit(&mut body, start, step, ctx.analysis),
                 Work::Lookup { key } => lookup::strip_hit(&mut body, start, ctx.operation(start), key, ctx.analysis),
                 Work::Window => {
                     let missed = ctx.windows.strip_access(&mut body, start, self.proven.contains(&start),
@@ -977,13 +1028,13 @@ impl Strip {
         writeln!(body, "  br i1 %strip_again_{h}, label %pc_{h}, label %strip_done_{h}{LIKELY}").unwrap();
         let mut names = definitions(&body);
         names.extend(exits.iter().map(|(name, ..)| name.clone()));
-        self.gate(out);
+        self.gate(out, ctx);
         out.push_str(&map_names(&body, |name| names.contains(name).then(|| format!("{name}.s"))));
         writeln!(out, "strip_done_{h}:\n  ; silicts-internal").unwrap();
         charge(out, &format!("strip_all_{h}"), &format!("%strip_cost_{h}"));
         writeln!(out, "  br label %pc_{h}").unwrap();
         for (name, trip, partial, pc) in &exits {
-            self.leave(out, name, *trip, *partial, *pc);
+            self.leave(out, ctx, name, *trip, *partial, *pc);
         }
         Some(())
     }
@@ -1020,7 +1071,7 @@ fn value(out: &mut String, name: &str, sum: &Sum) -> String {
 }
 
 /// The one form of charge that the countdown pass also understands.
-fn charge(out: &mut String, name: &str, amount: &str) {
+pub(super) fn charge(out: &mut String, name: &str, amount: &str) {
     writeln!(out, "  %{name}_old = load i32, ptr %pending\n  %{name}_new = add i32 %{name}_old, {amount}\n  store i32 %{name}_new, ptr %pending").unwrap();
 }
 
@@ -1060,10 +1111,21 @@ impl Strips {
             let reserved = reserved();
             result.strips.retain(|pc, _| !reserved.iter().any(|&(start, end)| (start..=end).contains(pc)));
         }
+        result.creations = result.strips.keys().filter_map(|h| Some((ctx.rows.get(h)?.create, *h))).collect();
         result
     }
 
-    pub(super) fn entry(&self, out: &mut String) {
+    /// Behind the writebacks of an iterator creation.
+    pub(super) fn acquire(&self, out: &mut String, ctx: &Context, pc: usize) {
+        if let Some(h) = self.creations.get(&pc) {
+            ctx.rows[h].acquire(out);
+        }
+    }
+
+    pub(super) fn entry(&self, out: &mut String, ctx: &Context) {
+        for h in self.creations.values() {
+            ctx.rows[h].entry(out);
+        }
         for (h, strip) in &self.strips {
             if strip.trip.is_none() {
                 writeln!(out, "  %strip_count_{h} = alloca i32").unwrap();
@@ -1097,8 +1159,10 @@ impl Strips {
             if done.is_some() && text.len() <= budget {
                 budget -= text.len();
                 out.push_str(&text);
+                if let Some(rows) = ctx.rows.get(h) { rows.open(out); }
             } else {
                 writeln!(out, "strip_{h}:\n  br label %plain_{h}").unwrap();
+                if let Some(rows) = ctx.rows.get(h) { rows.refuse(out); }
             }
         }
     }

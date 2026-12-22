@@ -16,13 +16,13 @@ mod flow;
 mod indexes;
 mod lookup;
 mod cursor;
-mod cursor_words;
 mod cursor_window;
 mod insert_run;
 mod polls;
 mod resume_slots;
 mod spills;
 mod stack_pair;
+mod rows;
 mod strips;
 mod strings;
 mod string_switch;
@@ -4336,13 +4336,11 @@ pub(super) fn emit(
     let stack_pairs = stack_pair::Pairs::plan(function, analysis, &sites, single && !mixed_reads);
     stack_pairs.entry(out);
     let cursor_steps = cursor::plan(function, analysis, &sites, single && !mixed_reads);
-    let reduction_windows = cursor_words::plan(program, function, analysis, &sites, single && !mixed_reads);
-    for (&pc, window) in &reduction_windows {
-        window.entry(out, pc);
-    }
+    let row_loops = rows::plan(function, analysis, &sites, single && !mixed_reads);
     let strip_input = strips::Context {
         program, function, analysis, kernels, sites: &sites, dirty: dirty_at,
         windows: &byte_loops, staged: &staged, fields: &field_loops, lookups: &dense_lookups,
+        rows: &row_loops,
     };
     let mut strips = if single && !mixed_reads {
         // An integer version clones its nest from the emitted text. Decide
@@ -4360,14 +4358,13 @@ pub(super) fn emit(
     } else {
         strips::Strips::default()
     };
-    strips.entry(out);
+    strips.entry(out, &strip_input);
     if !cursor_steps.is_empty() {
         out.push_str("  %cursor_data = alloca [3 x double], align 8\n");
     }
     // Index, property and call results are consumed immediately. All three
     // can use the same scratch slot, even on the slow path through a getter.
-    let mut scalar_output = !reduction_windows.is_empty()
-        || analysis.property_reads.iter().any(|&read| read)
+    let mut scalar_output = analysis.property_reads.iter().any(|&read| read)
         || single && function.blocks.iter().any(|block| function.clock_binding(block.operation).is_some())
         || function.blocks.iter().any(|block| match block.operation {
             Operation::Value { opcode: 54, a, b, .. } =>
@@ -4827,12 +4824,6 @@ pub(super) fn emit(
         // checkpoint, return or exit. The record's function is already this
         // one: `uvm_aot_enter` set it, and the runtime gives it back to this
         // frame whenever a callee, kernel or caught exception completes here.
-        // Owned word spans do no work that can read or trap at this PC.
-        // Publish it on acquisition/exhaustion before the first possible
-        // writeback or call. The back-edge poll still uses its own exact PC.
-        if let Some(window) = reduction_windows.get(&pc) {
-            window.resume(out, pc);
-        }
         let access = byte_loops.read(pc);
         // A pinned access cannot fail. Its hit skips this group, and its miss
         // reaches the position store below before any flush or helper.
@@ -4943,9 +4934,7 @@ pub(super) fn emit(
             }
         }
         let gc_hint = polls.hint(pc);
-        if let Some(window) = reduction_windows.get(&pc) {
-            window.emit(out, pc, gc_hint);
-        }
+        strips.acquire(out, &strip_input, pc);
         if let Some(step) = cursor_steps.get(&pc) {
             step.emit(out, pc, gc_hint);
         }

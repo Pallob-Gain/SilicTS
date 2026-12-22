@@ -1863,20 +1863,34 @@ impl Machine<'_> {
         Some(ptr)
     }
 
-    /// Check old scratch owners before borrowing rows for native arithmetic.
-    /// A refusal does not advance the iterator.
+    /// Lend the rows of a proven traversal in place of creating its iterator.
+    /// Every refusal precedes the first effect and leaves the creation, with
+    /// its exact quota and errors, to the ordinary path. Near a limit that
+    /// path decides alone. The slots that an iterator and its steps would
+    /// replace lose their owners here.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
-    pub(super) fn cursor_words(&mut self, flags: usize, scratch: u64) -> Option<(*const u32, u32)> {
-        let flags = self.gc_operand(flags);
-        if flags >> 17 != 0 || !self.native.external_storage_stable() { return None; }
+    pub(super) fn table_rows(&mut self, flags: u32, scratch: u64) -> Option<(*const u8, i32, i32)> {
+        let source = (flags >> 16) as u8 as usize;
+        let rows = collections::table_rows(
+            self.registers.get(source)?.as_ref()?, self.registers.get(source + 1)?.as_ref()?, flags as u16)?;
+        if !self.native.values.spare_slot() { return None; }
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
+        let mut cached = self.retained_storage;
+        if Self::collection_budget(self.native, active, &mut cached, Some(std::mem::size_of::<collections::Iterator>())).is_some() {
+            return None;
+        }
+        self.native.values.allocations += 1;
+        // The first step after a creation polls. The argument slot roots the
+        // table and collection never moves its rows.
+        self.gc_operand(0);
         let bytes = scratch.to_le_bytes();
         for &reg in bytes[1..].get(..usize::from(bytes[0]))? {
-            if !matches!(self.registers.get(usize::from(reg))?,
+            let reg = usize::from(reg);
+            if !matches!(self.registers.get(reg)?,
                 None | Some(Value::Number(_) | Value::Bool(_) | Value::Primitive(..) | Value::Null | Value::Undefined))
-            { return None; }
+            { self.assign(reg, Value::Undefined).ok()?; }
         }
-        collections::cursor_words(self.registers.get(flags & 255)?.as_ref()?,
-            flags & (1 << 16) != 0, (flags >> 8) as u8)
+        Some(rows)
     }
 
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
@@ -4937,6 +4951,62 @@ mod accounting_tests {
             assert!(m.retained_storage.is_some());
             assert!(m.cursor_window(5, 7, 1, 3).is_some());
             assert_eq!(m.registers[7], Some(Value::from(19i32)));
+        });
+    }
+
+    #[test]
+    fn a_table_is_lent_only_while_its_iterator_would_need_no_limit_check() {
+        let mut native = NativeState::default();
+        with_constants(&mut native, &[], &[], |m| {
+            const PAIR: u32 = 0x166;
+            // Slots 3 to 5 stand for the cursor, its flag and a projection.
+            let scratch = u64::from_le_bytes([3, 3, 4, 5, 0, 0, 0, 0]);
+            m.build_collection::<160>(0, 0).unwrap();
+            for key in [-3, 17] {
+                m.assign(1, Value::from(key as i32)).unwrap();
+                m.assign(2, Value::from(99i32)).unwrap();
+                m.build_collection::<162>(6, 0).unwrap();
+            }
+            m.assign(1, Value::Number(0.)).unwrap();
+            // An earlier traversal left its iterator and a text behind.
+            m.build_collection::<173>(3, 0).unwrap();
+            m.assign(4, Value::String("kept".into())).unwrap();
+            m.assign(5, Value::from(8i32)).unwrap();
+            let refused = |m: &mut Machine<'_>, flags: u32| {
+                let count = m.native.values.allocations;
+                assert!(m.table_rows(flags, scratch).is_none());
+                assert_eq!(m.native.values.allocations, count);
+                assert!(matches!(m.registers[3], Some(Value::Iterator(_))));
+                assert_eq!(m.registers[4], Some(Value::String("kept".into())));
+            };
+            refused(m, 0x165);
+            refused(m, PAIR | 3 << 16);
+            refused(m, PAIR | 200 << 16);
+            *m.live_strings = MAX_STRING_STORAGE_BYTES * 3 / 4;
+            refused(m, PAIR);
+            *m.live_strings = 0;
+            let mut keep = Vec::new();
+            while m.native.values.spare_slot() {
+                keep.push(m.native.values.new_table(false, 0).unwrap());
+            }
+            refused(m, PAIR);
+            drop(keep);
+            // Only the ordinary creation prunes the registry.
+            refused(m, PAIR);
+            m.build_collection::<173>(3, 0).unwrap();
+            let count = m.native.values.allocations;
+            let (base, rows, stride) = m.table_rows(PAIR, scratch).unwrap();
+            assert_eq!((rows, stride), (2, 16));
+            assert_eq!(m.native.values.allocations, count + 1);
+            // SAFETY: slot 0 owns the unchanged table.
+            unsafe {
+                assert_eq!(*base.cast::<i32>(), -3);
+                assert_eq!(*base.add(20).cast::<i32>(), 99);
+            }
+            assert_eq!(m.registers[3], Some(Value::Undefined));
+            assert_eq!(m.registers[4], Some(Value::Undefined));
+            assert_eq!(m.registers[5], Some(Value::from(8i32)));
+            assert_eq!(m.invocation.register_strings, 0);
         });
     }
 

@@ -1168,47 +1168,47 @@ pub(super) fn cursor_window_with_alias(
     Some((ptr, word))
 }
 
-// Only a fresh, unaliased iterator can hand its remaining rows to the
-// native loop. A successful borrow keeps the owner alive and positions
-// the iterator immediately before the final ordinary exhaustion step.
-pub(super) fn cursor_words(source: &Value, pair: bool, lane: u8) -> Option<(*const u32, u32)> {
-    let Value::Iterator(cursor) = source else { return None };
-    if lane > 9 || Rc::strong_count(cursor) != 1 { return None; }
-    let lane = if lane == 0 { 10 } else { lane };
-    let mut state = cursor.borrow_mut();
-    if state.index != 0 || state.next_sequence != 0 { return None; }
-    let (table, value) = match (&state.source, state.mode, pair) {
-        (Some(Value::Map(t)), 0 | 3, true) => (t, false),
-        (Some(Value::Map(t)), mode @ (1 | 2), false) => (t, mode == 2),
-        (Some(Value::Set(t)), 0..=2, false) => (t, false),
+/// Rows of a table whose projected columns have exactly the requested lanes:
+/// the first column's address, the row count and the row size. The second
+/// column follows the first after half of the row without its sequence.
+/// General entries keep their iterator, except in an empty table.
+pub(super) fn table_rows(source: &Value, mode: &Value, flags: u16) -> Option<(*const u8, i32, i32)> {
+    let Value::Number(mode) = mode else { return None };
+    let pair = flags & 0x100 != 0;
+    let (table, values_only) = match (source, mode.to_bits() >> 48, pair) {
+        (Value::Map(table), 0 | 0x4008, true) | (Value::Map(table), 0x3ff0, false)
+        | (Value::Set(table), 0 | 0x3ff0 | 0x4000, false) => (table, false),
+        (Value::Map(table), 0x4000, false) => (table, true),
         _ => return None,
     };
+    if mode.to_bits() << 16 != 0 { return None; }
     let table = table.borrow();
-    // Derive from the entire allocation and require the exact stride the
-    // native reduction selected. A narrow column on a wide row declines.
-    let (rows, count, keys, values, offset) = match &table.entries {
-        Entries::SmallSet(set) if !value && !pair && set.dense() =>
-            (set.window(0).cast::<u8>(), usize::from(set.len), set.keys, 0, 0),
-        Entries::Compact { rows, keys, values } if !matches!(lane, 7 | 8 | 10) => (
-            rows.as_ptr().cast::<u8>(), rows.len(), *keys, *values,
-            if value { std::mem::offset_of!(entries::Words, value) }
-            else { std::mem::offset_of!(entries::Words, key) }),
-        Entries::Wide { rows, keys, values } if matches!(lane, 7 | 8 | 10) => (
-            rows.as_ptr().cast::<u8>(), rows.len(), *keys, *values,
-            if value { std::mem::offset_of!(entries::WideWords, value) }
-            else { std::mem::offset_of!(entries::WideWords, key) }),
+    let (base, count, stride, keys, values) = match &table.entries {
+        Entries::SmallSet(set) if set.dense() =>
+            (set.window(0).cast::<u8>(), usize::from(set.len), std::mem::size_of::<entries::Words>(), set.keys, 0),
+        Entries::Compact { rows, keys, values } => (
+            rows.as_ptr().cast::<u8>().wrapping_add(std::mem::offset_of!(entries::Words, key)),
+            rows.len(), std::mem::size_of::<entries::Words>(), *keys, *values),
+        Entries::Wide { rows, keys, values } => (
+            rows.as_ptr().cast::<u8>().wrapping_add(std::mem::offset_of!(entries::WideWords, key)),
+            rows.len(), std::mem::size_of::<entries::WideWords>(), *keys, *values),
+        entries if entries.len() == 0 => return Some((std::ptr::null(), 0, 0)),
         _ => return None,
     };
-    if count == 0 || (!value && keys != lane) || ((value || pair) && values != lane) {
+    let (first, second) = (flags as u8 & 15, flags as u8 >> 4);
+    if first != 0 && first != if values_only { values } else { keys } || second != 0 && second != values {
         return None;
     }
-    let base = rows.wrapping_add(offset).cast::<u32>();
-    let sequence = table.next_sequence;
-    drop(table);
-    state.index = count;
-    state.next_sequence = sequence;
-    Some((base, count as u32))
+    let column = if values_only { (stride - std::mem::size_of::<u64>()) / 2 } else { 0 };
+    Some((base.wrapping_add(column), count as i32, stride as i32))
 }
+
+// The second column and the row size follow from the size of the lane.
+const _: () = {
+    use entries::{WideWords, Words};
+    assert!(std::mem::offset_of!(Words, value) - std::mem::offset_of!(Words, key) == (std::mem::size_of::<Words>() - 8) / 2);
+    assert!(std::mem::offset_of!(WideWords, value) - std::mem::offset_of!(WideWords, key) == (std::mem::size_of::<WideWords>() - 8) / 2);
+};
 
 /// Preflight the exact projections before changing any cursor state. A miss
 /// (including exhaustion) leaves the complete normal step to the caller.
@@ -2216,33 +2216,53 @@ mod tests {
     }
 
     #[test]
-    fn private_word_cursor_checks_mode_width_and_owner_before_advancing() {
+    fn lent_rows_require_the_mode_and_the_exact_lane_of_every_projected_column() {
+        const PAIR: u16 = 0x100;
         let mut registry = values::Registry::default();
         let map = run(&mut registry, 160, &[]);
+        // An empty table has no lanes to check.
+        assert_eq!(table_rows(&map, &number(0.), PAIR | 0x66).map(|rows| rows.1), Some(0));
         for (a, b) in [(-2i32, 10i32), (1, 3)] {
             run(&mut registry, 162, &[map.clone(), Value::from(a), Value::from(b)]);
         }
-        let cursor = run(&mut registry, 173, &[map.clone(), number(0.)]);
-        assert!(cursor_words(&cursor, false, 6).is_none());
-        assert!(cursor_words(&cursor, true, 5).is_none());
-        let alias = cursor.clone();
-        assert!(cursor_words(&cursor, true, 6).is_none());
-        drop(alias);
-        let (base, len) = cursor_words(&cursor, true, 6).unwrap();
-        assert_eq!(len, 2);
-        // SAFETY: two unchanged compact rows with adjacent 32-bit words.
-        unsafe {
-            assert_eq!(*base, (-2i32) as u32);
-            assert_eq!(*base.add(1), 10);
-            assert_eq!(*base.add(4), 1);
-            assert_eq!(*base.add(5), 3);
+        for (mode, flags) in [
+            (0., 6), (0., PAIR | 0x65), (0., PAIR | 0x56), (1., PAIR | 0x66), (1., 5), (2., 9),
+            (3., 6), (4., 6), (0.5, PAIR | 0x66), (f64::NAN, PAIR | 0x66), (-1., PAIR | 0x66),
+        ] {
+            assert!(table_rows(&map, &number(mode), flags).is_none(), "{mode} {flags:x}");
         }
-        assert!(cursor_words(&cursor, true, 6).is_none());
-        assert_eq!(next(&mut registry, &cursor), (Value::Undefined, true));
-        let values = run(&mut registry, 173, &[map, number(2.)]);
-        let (base, _) = cursor_words(&values, false, 6).unwrap();
-        // SAFETY: first value of the unchanged compact table.
-        assert_eq!(unsafe { *base }, 10);
+        assert!(table_rows(&map, &Value::from(0i32), PAIR | 0x66).is_none());
+        for (mode, flags, words) in [
+            (0., PAIR | 0x66, [-2i32, 10, 1, 3]), (3., PAIR, [-2, 10, 1, 3]), (1., 6, [-2, 10, 1, 3]),
+            (2., 6, [10, 0, 3, 0]),
+        ] {
+            let (base, count, stride) = table_rows(&map, &number(mode), flags).unwrap();
+            assert_eq!((count, stride), (2, 16));
+            for row in 0..2 {
+                // SAFETY: two unchanged compact rows with adjacent words.
+                let word = |at: usize| unsafe { *base.add(row * 16 + at).cast::<i32>() };
+                assert_eq!(word(0), words[row * 2]);
+                if mode != 2. { assert_eq!(word(4), words[row * 2 + 1]); }
+            }
+        }
+        // A 64-bit value widens both columns. The key keeps its own lane.
+        let wide = run(&mut registry, 160, &[]);
+        for i in 0..3i32 {
+            run(&mut registry, 162, &[wide.clone(), Value::from(i - 1), number(f64::from(i) / 2.)]);
+        }
+        let (base, count, stride) = table_rows(&wide, &number(0.), PAIR | 0xa6).unwrap();
+        assert_eq!((count, stride), (3, 24));
+        // SAFETY: the last of three unchanged wide rows.
+        unsafe {
+            assert_eq!(*base.add(48).cast::<i32>(), 1);
+            assert_eq!(base.add(56).cast::<f64>().read_unaligned(), 1.);
+        }
+        assert!(table_rows(&wide, &number(2.), 6).is_none());
+        // Text, or a mixed column, needs the general entries.
+        run(&mut registry, 162, &[wide.clone(), Value::from(9i32), Value::from(1i32)]);
+        assert!(table_rows(&wide, &number(0.), PAIR | 0xa6).is_none());
+        let iterator = run(&mut registry, 173, &[map, number(0.)]);
+        assert!(table_rows(&iterator, &number(0.), PAIR | 0x66).is_none());
     }
 
     #[test]
@@ -2499,22 +2519,20 @@ mod tests {
             assert_eq!(reg.storage_bytes(), base + entry_capacity(i as usize + 1) * std::mem::size_of::<Entry>());
         }
         assert!(matches!(&table.borrow().entries, Entries::SmallSet(s) if s.live() == u64::from(u32::MAX)));
-        let private = run(&mut reg, 173, &[owner.clone(), number(0.)]);
-        assert!(cursor_words(&private, false, 5).is_none());
-        let (words, count) = cursor_words(&private, false, 6).unwrap();
-        assert_eq!(count, 32);
+        assert!(table_rows(&owner, &number(0.), 5).is_none());
+        let (words, count, stride) = table_rows(&owner, &number(0.), 6).unwrap();
+        assert_eq!((count, stride), (32, 16));
         for i in 0..32 {
-            // SAFETY: The checked window has 32 immutable keys with stride 16.
-            assert_eq!(unsafe { *words.add(i * 4) }, i as u32);
+            // SAFETY: The lent window has 32 immutable keys with stride 16.
+            assert_eq!(unsafe { *words.cast::<u32>().add(i * 4) }, i as u32);
         }
-        assert_eq!(next(&mut reg, &private), (Value::Undefined, true));
         let it = run(&mut reg, 173, &[owner.clone(), number(0.)]);
         assert_eq!(cursor_word(&it, 6), Some(0));
         for key in [0i32, 1, 17, 30] {
             assert_eq!(run(&mut reg, 170, &[owner.clone(), Value::from(key)]), Value::Bool(true));
         }
         let after_delete = run(&mut reg, 173, &[owner.clone(), number(0.)]);
-        assert!(cursor_words(&after_delete, false, 6).is_none());
+        assert!(table_rows(&owner, &number(0.), 6).is_none());
         assert_eq!(cursor_word(&it, 6), Some(2));
         assert_eq!(cursor_word(&after_delete, 6), Some(2));
         assert_eq!(table.borrow().find(&Value::from(31u32)), Some(27));
@@ -2966,10 +2984,12 @@ mod tests {
         // SAFETY: the table remains owned and unmodified for both reads.
         assert_eq!(unsafe { first.add(stride as usize).cast::<u64>().read() }, values[1]);
         let it = run(&mut registry, 173, &[owner.clone(), number(2.)]);
-        assert!(cursor_words(&it, false, 8).is_none());
-        let (base, len) = cursor_words(&it, false, 7).unwrap();
-        assert_eq!(len, 2);
-        assert_eq!(unsafe { base.cast::<u64>().read() }, values[0]);
+        assert!(table_rows(&owner, &number(2.), 8).is_none());
+        let (base, len, stride) = table_rows(&owner, &number(2.), 7).unwrap();
+        assert_eq!((len, stride), (2, 24));
+        // SAFETY: the first value of two unchanged wide rows.
+        assert_eq!(unsafe { base.cast::<u64>().read_unaligned() }, values[0]);
+        for value in values { assert_eq!(scalar_cursor::<214>(&it), Some(Value::from(value))); }
         // A cursor can still see an insertion before its exhaustion step.
         run(&mut registry, 165, &[owner.clone()]);
         registry.table_set(table, &Value::from(0i32), &Value::from(41u64), 0).unwrap();

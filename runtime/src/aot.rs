@@ -2875,19 +2875,22 @@ pub unsafe extern "C" fn uvm_aot_cursor_window(
         .unwrap_or(std::ptr::null())
 }
 
-/// Borrow a compact table for a closed numeric reduction.
+/// Lend the rows of a table to a traversal that needs no iterator. `shape`
+/// receives the row count and the row size, or a negative count on refusal.
 /// # Safety
-/// `ctx` must be active and `count` disjoint writable storage. On success
-/// the generated loop must consume all rows before any release, mutation,
-/// call or suspension, preserving the private cursor through its final step.
+/// `ctx` must be active and `shape` disjoint writable storage. The bits of
+/// `flags` are the lane of each projected column (4 bits each, zero if it is
+/// not read), the pair projection (bit 8) and the first iterator argument
+/// (bits 16-23). `scratch` counts and names dead slots. Until the traversal
+/// ends, generated code must not write a table, call, release or suspend.
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
 #[no_mangle]
-pub unsafe extern "C" fn uvm_aot_cursor_words(
-    ctx: *mut Context, flags: u32, scratch: u64, count: *mut u32,
-) -> *const u32 {
-    let (base, len) = machine(ctx).cursor_words(flags as usize, scratch)
-        .unwrap_or((std::ptr::null(), 0));
-    count.write(len);
+pub unsafe extern "C" fn uvm_aot_table_rows(
+    ctx: *mut Context, flags: u32, scratch: u64, shape: *mut [i32; 2],
+) -> *const u8 {
+    let (base, count, stride) = machine(ctx).table_rows(flags, scratch)
+        .unwrap_or((std::ptr::null(), -1, 0));
+    shape.write([count, stride]);
     base
 }
 

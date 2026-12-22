@@ -1060,12 +1060,17 @@ impl Registry {
     // vector. Its unpruned length is an upper bound, so prune only when a
     // dead slot might change a GC request or quota decision. Always charge
     // payload bytes, even if we can reuse the registration slot.
-    pub(super) fn room_without_new_slot(&mut self, additional: usize, other: usize) -> Result<()> {
+    /// Whether another container needs neither a prune nor a collection.
+    pub(super) fn spare_slot(&self) -> bool {
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
         let threshold = super::gc::CONTAINER_PRESSURE - 1;
         #[cfg(all(target_os = "espidf", feature = "fixed-no-cycle-collector"))]
         let threshold = MAX_CONTAINERS;
-        if self.container_slots() < threshold {
+        self.container_slots() < threshold
+    }
+
+    pub(super) fn room_without_new_slot(&mut self, additional: usize, other: usize) -> Result<()> {
+        if self.spare_slot() {
             self.check_growth(additional, other)
         } else {
             self.room(additional, other)

@@ -3,6 +3,17 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compareTyped } from './typed-executors.mjs';
 
+/** Text of the loops that read borrowed rows. Every one is free of calls. */
+function rowLoops(ir) {
+	return [...ir.matchAll(/call ptr @uvm_aot_table_rows\([^\n]*%rows_shape_(\d+)\)/g)].map(({ index, 1: head }) => {
+		const body = ir.slice(ir.lastIndexOf('\ndefine ', index), ir.indexOf('\n}', index));
+		const text = body.slice(body.indexOf(`\nstrip_start_${head}:`), body.indexOf(`\nstrip_done_${head}:`));
+		assert.ok(text.length > 0);
+		assert.doesNotMatch(text, /%position_pc|@uvm_aot_/);
+		return text;
+	});
+}
+
 test('native i32 insertions preserve signed words, return identity and overwrite aliases', {
 	timeout: 360000,
 }, t => compareTyped(t, `
@@ -309,20 +320,9 @@ test('fresh word reductions use current ordered rows and preserve wraparound', {
 	console.log(sum(1));
 	console.log(sum(2));
 	`, ['0', '17', '-2147483635'], ir => {
-		assert.equal(ir.match(/call ptr @uvm_aot_cursor_words\(/g)?.length, 2);
-		assert.match(ir, /%cw_\d+_0 = load i32/);
-		const sites = [...ir.matchAll(/^cw_acquire_(\d+):/gm)];
-		assert.equal(sites.length, 2);
-		for (const [label, pc] of sites) {
-			const step = ir.indexOf('cw_step_' + pc + ':');
-			const end = ir.indexOf('cw_normal_' + pc + ':');
-			const probe = ir.indexOf('%cw_ptr_' + pc + ' = call');
-			assert.ok(ir.indexOf(label) < probe && probe < step && step < end);
-			assert.ok(ir.slice(ir.indexOf(label), probe).includes('store i32 ' + pc + ', ptr %position_pc'));
-			assert.doesNotMatch(ir.slice(step, end), /%position_pc|@uvm_aot_/);
-		}
-		assert.match(ir, /%cw_span_\d+ = load i32, ptr %produced_bits/);
-		assert.doesNotMatch(ir, /call ptr @uvm_aot_cursor_words\([^\n]+ptr %cw_left_/);
+		const loops = rowLoops(ir);
+		assert.equal(loops.length, 2);
+		for (const text of loops) assert.match(text, /%rows_item_\d+\.s = load i32/);
 	}));
 
 test('weighted numeric reductions retain exact literals, wraparound and f32 rounding', {
@@ -343,13 +343,14 @@ test('weighted numeric reductions retain exact literals, wraparound and f32 roun
 	}
 	weighted();
 	`, ['-2147483645 3'], ir => {
-		assert.equal(ir.match(/call ptr @uvm_aot_cursor_words\(/g)?.length, 2);
-		assert.match(ir, / = mul i32 %cw_\d+_0, 3/);
-		assert.match(ir, / = fmul float %cw_\d+_0, bitcast \(i32 1069547520 to float\)/);
-		assert.match(ir, /@llvm\.arithmetic\.fence\.f32\(float %cw_\d+_\d+\)/);
+		const [ints, floats, ...rest] = rowLoops(ir);
+		assert.equal(rest.length, 0);
+		assert.match(ints, / = mul i32 /);
+		assert.match(floats, / = fmul float /);
+		assert.match(floats, /@llvm\.arithmetic\.fence\.f32\(float /);
 	}));
 
-test('closed Map and Set reductions accept an invariant weight but reject a changing weight', {
+test('Map and Set reductions accept an invariant weight and one that changes on every trip', {
 	timeout: 360000,
 }, t => compareTyped(t, `
 	function weighted(weight: i32) {
@@ -377,8 +378,7 @@ test('closed Map and Set reductions accept an invariant weight but reject a chan
 	}
 	console.log(weighted(4), weighted(-5), changing(4));
 	`, ['-28 35 -12'], ir => {
-		assert.equal(ir.match(/call ptr @uvm_aot_cursor_words\(/g)?.length, 2);
-		assert.equal(ir.match(/%cw_\d+_[3-9] = load i32, ptr %r\d+/g)?.length, 2);
+		assert.equal(rowLoops(ir).length, 3);
 	}));
 
 test('private table parameters use native rows only across closed, unmodified call chains', {
@@ -418,11 +418,10 @@ test('private table parameters use native rows only across closed, unmodified ca
 	values.add(2);
 	console.log(reduceRows(table, values, 1));
 	`, ['22 10 1 10', '12'], ir => {
-		assert.equal(ir.match(/call ptr @uvm_aot_cursor_words\(/g)?.length, 2);
-		assert.match(ir, /%cw_\d+_0 = load i32/);
-		assert.match(ir, /%cw_span_\d+ = load i32, ptr %produced_bits/);
-		assert.doesNotMatch(ir, /call ptr @uvm_aot_cursor_words\([^\n]+ptr %cw_left_/);
-		assert.match(ir, /%cw_\d+_1 = load i32/);
+		// The two loops over a table or a generator also try the rows first.
+		const loops = rowLoops(ir);
+		assert.ok(loops.length >= 2);
+		assert.match(loops[0], /%rows_value_\d+\.s = getelementptr/);
 	}));
 
 test('counted i32 cursor reads preserve partial tails, aliases, deletion and exhaustion', {
@@ -518,7 +517,7 @@ test('public cursor coalescing keeps the integer sum native and advances exactly
 	set.add(11);
 	nullable(set, 3);
 	`, ['0 2147483647 false', '-2147483648 5 true', '-2147483644 9 true', '-2147483621 undefined true', '19 true'], ir => {
-		assert.doesNotMatch(ir, /call ptr @uvm_aot_cursor_words\(/);
+		assert.equal(rowLoops(ir).length, 0);
 		const steps = [...ir.matchAll(/call i32 @uvm_aot_value_scalar\(ptr %ctx, i32 \d+, i32 214, i32 \d+, i32 262,/g)];
 		assert.equal(steps.length, 2);
 		for (const step of steps) {
@@ -547,8 +546,8 @@ test('wide cursor sums retain full precision and large literal trip counts survi
 	run();
 	`, ['9007199254740993 1024'], ir => {
 		assert.match(ir, /call i32 @uvm_aot_map_set_i32\([^\n]+i32 1024\)/);
-		assert.match(ir, /call ptr @uvm_aot_cursor_words\(/);
-		assert.match(ir, /%cw_\d+_0 = load i64/);
+		const [loop] = rowLoops(ir);
+		assert.match(loop, /%rows_item_\d+\.s = load i64/);
 	}));
 
 test('destructive and aliased cursor iteration keeps checked advancement', {
@@ -588,5 +587,7 @@ test('destructive and aliased cursor iteration keeps checked advancement', {
 	}
 	visit();
 	`, ['8 true', '3 12 37 49'], ir => {
-		assert.doesNotMatch(ir, /call ptr @uvm_aot_cursor_words\(/);
+		// Only the loop over an escaping iterator has a closed body. Its
+		// source is no table, so it always continues with that iterator.
+		assert.ok(rowLoops(ir).length <= 1);
 	}));
