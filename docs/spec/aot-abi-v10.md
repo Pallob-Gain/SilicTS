@@ -312,6 +312,31 @@ to retained storage. Any future exception needs a separate proof for each
 property. Discard cached quota answers at every checkpoint. Keep Rust buffer
 borrows out of generated code, and keep view geometry immutable.
 
+### Record views
+
+```c
+uint8_t *uvm_aot_record_view(Context *ctx, uint32_t receiver, uint32_t layout);
+```
+
+The call returns the body of a sealed scalar record or null. It has no
+effect. The low 16 bits of `layout` name a record layout constant and the high
+bits count its leading fields. The record matches when it has this layout, or
+when its own leading fields agree in name, kind and offset. Generated code
+then loads and stores those fields directly at their compile-time offsets,
+with at most four-byte alignment.
+
+The frame slot of the receiver owns the record. A sealed body never moves and
+its layout never changes. The address is valid until the slot is assigned,
+released, moved out or read by an operation other than a field access or a
+plain copy. Suspension and return end it too. Generated code never keeps a
+field value across an effect. Each access retains its charge, position and
+position in the effect order. A null view selects the checked operation,
+which reports the original failure. The D7 trial build does not use views,
+because a loaned receiver does not own its record.
+
+The expected layout comes from the constants which declare every accessed
+field. It is a hint. Only the runtime comparison permits an access.
+
 ## Machine table reads
 
 Typed collection selectors 160–179 have individual native entries. Reads

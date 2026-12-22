@@ -1309,6 +1309,16 @@ impl Machine<'_> {
         Ok(address)
     }
 
+    // The register owns the record, so its body outlives every operation
+    // which leaves this slot alone. See uvm_aot_record_view.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    #[inline]
+    pub(super) fn record_view(&self, receiver: usize, layout: usize, fields: usize) -> Option<*mut u8> {
+        let Some(Some(Value::Heap(record))) = self.registers.get(receiver) else { return None };
+        let Value::RecordLayout(layout) = self.constants.get(layout)? else { return None };
+        record.view(layout, fields)
+    }
+
     // A successful lease is scoped to a native region with an invariant
     // receiver and no other heap operations. See uvm_aot_scalar_field_slot.
     pub(super) fn scalar_field_slot(&self, receiver: usize, operand: usize) -> Option<*mut u8> {

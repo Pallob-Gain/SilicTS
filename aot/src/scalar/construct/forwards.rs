@@ -138,6 +138,15 @@ impl Constructors {
         }
     }
 
+    pub(in crate::scalar) fn forwards(&self, pc: usize) -> bool {
+        self.forwarded.contains_key(&pc)
+    }
+
+    /// Grouped construction covers several iterations at one label.
+    pub(in crate::scalar) fn has_runs(&self) -> bool {
+        !self.runs.is_empty()
+    }
+
     pub(in crate::scalar) fn forward(
         &self,
         out: &mut String,

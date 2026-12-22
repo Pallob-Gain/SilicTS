@@ -58,7 +58,7 @@ test('a dead direct-only cycle cannot justify retaining either body or its class
 		directCallsOnly: [1, 2],
 	}), 'fast-only');
 	assert.throws(() => validateLinkedAotReachability(llvm, registration, symbols), /unreachable.*uvm_aot_fn_1/);
-	for (const name of ['class_id', 'class_tag', 'alloc_scalar', 'field_get', 'field_set', 'try_scalar_field', 'try_property_call', 'try_property_scalar'])
+	for (const name of ['class_id', 'class_tag', 'alloc_scalar', 'field_get', 'field_set', 'try_scalar_field', 'record_view', 'try_property_call', 'try_property_scalar'])
 		assert.throws(() => validateLinkedAotReachability(llvm, registration, linked + '40000500 w uvm_aot_' + name),
 			new RegExp('unreachable.*uvm_aot_' + name));
 });

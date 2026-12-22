@@ -60,7 +60,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
             "list_pair_room2", "get_number", "value_scalar", "enter_slots", "enter_scalars",
             "finish_call_scalar", "seq_get_scalar", "seq_at_scalar", "buffer_get_scalar",
             "machine_length_scalar", "lane_list_window", "machine_view_window",
-            "primitive_scalar", "unbox_scalar", "alloc_scalar", "try_emplace_scalar", "try_emplace_run", "scalar_field_slot", "try_scalar_field",
+            "primitive_scalar", "unbox_scalar", "alloc_scalar", "try_emplace_scalar", "try_emplace_run", "scalar_field_slot", "try_scalar_field", "record_view",
             "return_scalar_counted", "field_get_scalar", "dense_window", "json_parse_typed_scalar",
             "map_set_i32", "set_add_i32", "private_i32_run", "cursor_numbers", "cursor_words", "cursor_window", "class_id", "dataview_get", "view_read", "sequence_read",
         ].into_iter().map(str::to_owned).collect::<BTreeSet<_>>();
@@ -1143,7 +1143,7 @@ fn emit_llvm_reporting(
         if constructs_records(program) {
             out.push_str("declare ptr @uvm_aot_alloc_scalar(ptr, i32, i32)\ndeclare ptr @uvm_aot_try_emplace_scalar(ptr, i32, i32, i32, i32)\ndeclare ptr @uvm_aot_try_emplace_run(ptr, i32, i32, i32, i32, i32)\n");
         }
-        out.push_str("; AOT feature HEAP\ndeclare ptr @uvm_aot_scalar_field_slot(ptr, i32, i32)\ndeclare ptr @uvm_aot_try_scalar_field(ptr, i32, i32)\ndeclare i32 @uvm_aot_return_scalar_counted(ptr, i32, i64, i32)\ndeclare i32 @uvm_aot_field_get_scalar(ptr, i32, i32, i32, i32, ptr)\n");
+        out.push_str("; AOT feature HEAP\ndeclare ptr @uvm_aot_scalar_field_slot(ptr, i32, i32)\ndeclare ptr @uvm_aot_try_scalar_field(ptr, i32, i32)\ndeclare ptr @uvm_aot_record_view(ptr, i32, i32)\ndeclare i32 @uvm_aot_return_scalar_counted(ptr, i32, i64, i32)\ndeclare i32 @uvm_aot_field_get_scalar(ptr, i32, i32, i32, i32, ptr)\n");
     }
     bindings::declarations(&mut out, program);
     if typed_operations(program).any(|op| matches!(op, "map_set" | "set_add")) {
@@ -2109,6 +2109,10 @@ fn emit_registration_impl(
             out.push_str("const _: () = assert!(uvm_runtime::aot::FEATURE_HEAP == 2);\n");
             out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_scalar_field_slot;\n");
             out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32) -> *const u8 = uvm_runtime::aot::uvm_aot_try_scalar_field;\n");
+            // A view names a layout, which also selects packed records.
+            if program.constants.iter().any(|value| matches!(value, uvm_runtime::aot::Constant::RecordLayout(..))) {
+                out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_record_view;\n");
+            }
             out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u64, u32) -> i32 = uvm_runtime::aot::uvm_aot_return_scalar_counted;\n");
             if constructs_records(program) {
                 out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_alloc_scalar;\nconst _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_try_emplace_scalar;\nconst _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, u32) -> *mut u8 = uvm_runtime::aot::uvm_aot_try_emplace_run;\n");

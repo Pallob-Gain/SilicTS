@@ -457,6 +457,18 @@ impl ObjRef {
             .cast::<u8>()
             .wrapping_add(offset % 8)
     }
+    // Offsets depend only on the kinds of the preceding fields. Another
+    // layout with the same leading fields therefore has them in place too.
+    pub(crate) fn view(&self, expected: &LayoutRef, fields: usize) -> Option<*mut u8> {
+        let layout = &self.descriptor.layout;
+        if !layout.same(expected) {
+            let (own, other) = (layout.fields().get(..fields)?, expected.fields().get(..fields)?);
+            if !own.iter().zip(other).all(|(a, b)| a.kind == b.kind && a.offset == b.offset && a.key == b.key) {
+                return None;
+            }
+        }
+        Some(self.init_address())
+    }
     // AOT can keep this pointer only for an effect-free region with a live,
     // invariant receiver. A field cannot change its offset, width or kind.
     pub(crate) fn slot(&self, key: &str, descriptor: usize) -> Option<*mut u8> {
@@ -506,6 +518,32 @@ impl ObjRef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_view_needs_every_requested_leading_field_in_place() {
+        let layout = |fields: &[(&str, u8)]| {
+            LayoutRef::new(Layout::new(fields.iter().map(|&(k, kind)| (k.into(), kind)).collect()).unwrap())
+        };
+        let mut heap = Heap::default();
+        let own = layout(&[("a", 1), ("b", 6), ("c", 11)]);
+        let record = heap.reserve(&own);
+        let base = Some(record.init_address());
+        assert_eq!(record.view(&own, 3), base);
+        // Another class with the same prefix, up to the requested field.
+        let longer = layout(&[("a", 1), ("b", 6), ("d", 11)]);
+        assert_eq!(record.view(&longer, 2), base);
+        assert_eq!(record.view(&longer, 3), None);
+        for other in [
+            layout(&[("a", 2), ("b", 6)]),              // same width, another kind
+            layout(&[("b", 6), ("a", 1)]),              // another order
+            layout(&[("x", 1), ("b", 6)]),              // another name
+            layout(&[("a", 1)]),                        // too few fields
+        ] {
+            assert_eq!(record.view(&other, 2), None);
+        }
+        let shorter = heap.reserve(&layout(&[("a", 1)]));
+        assert_eq!(shorter.view(&own, 2), None);
+    }
 
     #[cfg(feature = "reuse-scalar-block")]
     #[test]
