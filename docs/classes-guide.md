@@ -235,7 +235,10 @@ that relies on the value, a constructor that reads it or observable key order
 can require the base data to remain.
 
 `silicts build --no-prune` retains class members and module declarations for
-comparison. The [linked firmware check](firmware-size-audit.md#checking-reachability-in-the-linked-image)
+comparison. Such a package also selects every native operation that a retained
+class calls. Any import from `@silicts/fs` then links the file read, write,
+sync and close operations and the drives of the board, even if the program
+opens no file. The [linked firmware check](firmware-size-audit.md#checking-reachability-in-the-linked-image)
 shows how to check both the functions and their data.
 
 ## Boundaries
@@ -244,6 +247,6 @@ shows how to check both the functions and their data.
 - Extending built-in/native-host constructors, arbitrary function constructors, proxies, arbitrary Symbol creation, and complete function/property reflection are not implemented.
 - Classes may contain native handles and call supported APIs, but inheritance or a matching interface cannot create a physical resource.
 - Explicit throws preserve catch/finally. Invalid runtime operations/resource limits retain fatal traps; full JavaScript built-in error conformance is not claimed.
-- Reference counting reclaims acyclic instances; the bounded owner-thread collector also reclaims unreachable instance/closure cycles. Oversized or borrowed graphs can defer collection until a later pass or reset/disposal. See [memory stability](memory-stability.md).
+- Reference counting reclaims acyclic instances; the bounded owner-thread collector also reclaims unreachable instance/closure cycles. Oversized or borrowed graphs can defer collection until a later pass or reset/disposal. The prototype and constructor of a class refer to each other. A class defined once at startup keeps that cycle until reset and does not need the collector, unless its static fields can own a growing collection. A class defined repeatedly needs it. See [memory stability](memory-stability.md#proving-that-a-collector-can-be-omitted).
 
 [Class tests](../tests/class-libraries.test.mjs) compare against TypeScript's standard decorator emit executed by Node. [AOT comparisons](../tests/library-aot.test.mjs) include cleanup/reset. See the [library guide](libraries-guide.md) for general source support.

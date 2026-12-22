@@ -23,7 +23,7 @@ import { ensureUsbDfu } from './setup-usb-dfu.mjs';
 import { selectedDriverHeader, driverSnapshot } from '../hardware/drivers.mjs';
 import { firmwarePathPrefixes, firmwarePathPrefixRecord, firmwareMacroPrefixCmake } from './firmware-paths.mjs';
 import { validateFirmwareFontSelection } from './firmware-font-policy.mjs';
-import { firmwareFeatures, firmwareIoSelection, firmwareOwnerJobs, firmwareEntryScratch, firmwareOwnerTurn, firmwareInstructionCountArgs, firmwareOwnerTurnFeatures, firmwareFixedSections, firmwareFixedSectionFeatures, firmwareComponents, firmwareUsesScalarPages, firmwareBlockReuse, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareMachineLibm, firmwareCycleCollector, firmwareCollectorLeaves, firmwareDriverPackages, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
+import { firmwareFeatures, firmwareIoSelection, firmwareOwnerJobs, firmwareEntryScratch, firmwareOwnerTurn, firmwareInstructionCountArgs, firmwareOwnerTurnFeatures, firmwareFixedSections, firmwareFixedSectionFeatures, firmwareComponents, firmwareUsesScalarPages, firmwareBlockReuse, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareMachineLibm, firmwareCycleCollector, firmwareCycleCollectorFeatures, firmwareCollectorLeaves, firmwareDriverPackages, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
 import { firmwareWidgets, firmwareWidgetHeader } from './firmware-widgets.mjs';
 import { firmwareStorage, firmwareStorageHeader, firmwareStoragePartitionCsv } from './firmware-storage.mjs';
 import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
@@ -369,7 +369,7 @@ export async function buildFirmware(options) {
 	const machineLibm=fastOnly?firmwareMachineLibm(lowering,description.machineLibm):undefined;
 	if(machineLibm)cargoFeatures.push(...machineLibm.omitted);
 	const cycleCollector=firmwareCycleCollector(lowering,description,native.libraries);
-	if(cycleCollector==='omitted-acyclic-v1')cargoFeatures.push('fixed-no-cycle-collector');
+	cargoFeatures.push(...firmwareCycleCollectorFeatures(cycleCollector));
 	const collectorLeaves=firmwareCollectorLeaves(lowering,description,native.libraries);
 	for(const group of collectorLeaves)cargoFeatures.push('fixed-leaf-'+group);
 	// Readers of package sections the verified image proves absent accept only

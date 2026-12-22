@@ -151,8 +151,10 @@ fixed-no-iterator-create = ["fixed-aot"]
 fixed-no-iterator-result = ["fixed-aot"]
 fixed-no-collection-checks = ["fixed-aot"]
 fixed-no-collection-cursors = ["fixed-aot"]
-# Only selected from host-verified scalar-v1 fixed packages on ESP-IDF.
+# Only selected on ESP-IDF, from the points-to proof of the host package.
 fixed-no-cycle-collector = ["fixed-aot"]
+# With the collector omitted, storage pressure still releases settled promises.
+fixed-promise-pressure = ["fixed-no-cycle-collector"]
 fixed-leaf-cells = ["fixed-aot"]
 fixed-leaf-tables = ["fixed-aot"]
 fixed-no-entry-scratch = ["fixed-aot"]

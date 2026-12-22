@@ -456,23 +456,46 @@ test('font faces follow paired fixtures of the verified description', () => {
 	assert.equal(validateFirmwareFontSelection({ fonts: [] }), undefined);
 });
 
-test('collector selection distinguishes closed methods from prototypes and callbacks with back edges', () => {
+// Every program defines step(i). It is accepted when startup calls it once.
+// The flag tells whether calling it for ever can create unbounded cycles.
+const collectorTypes = `interface List { next: List | null }
+interface Node { next: Node[] }
+interface Pair { other: Pair | null }
+interface Box { map: Map<int, Box> }
+interface Work { done: Promise<Work> | null }
+`;
+const collectorPrograms = [
+	['const x = { value: 9, read() { return this.value; } }; if (x.read() !== 9) throw new Error("x");', false],
+	['const handlers = [() => 1, () => 2]; handlers.push(() => i); if (handlers.length !== 3) throw new Error("x");', false],
+	['let fn: () => int = () => 1; fn = () => 2; fn();', false],
+	['let head: List | null = null; for (let k = 0; k < 4; k++) head = { next: head };', false],
+	// Prototype and constructor name each other.
+	['class Meter { constructor(public reading: int) {} value(): int { return this.reading; } } new Meter(i).value();', true],
+	// The variable owns a closure over the same variable.
+	['let again = (): int => 1; again = () => again(); again;', true],
+	// An older list owns the node that names it.
+	['const ring: Node[] = []; const node: Node = { next: ring }; ring.push(node);', true],
+	['const a: Pair = { other: null }; const b: Pair = { other: a }; a.other = b;', true],
+	['const map = new Map<int, Box>(); map.set(i, { map });', true],
+	['const work: Work = { done: null }; work.done = Promise.resolve(work);', true],
+];
+
+test('only a program that can repeat a reference cycle keeps the collector', () => {
 	const fixed = { mode: 'aot', aotAbiVersion: 10 };
-	for (const [source, expected] of [
-		['const x={value:9,read(){return this.value;}}; console.log(x.read());', 'acyclic-descriptors-v1'],
-		['const x={value:()=>2}; console.log(x.value());', 'acyclic-data-v1'],
-		['const handlers=[()=>1,()=>2]; handlers.push(()=>3); console.log(handlers.length);', 'acyclic-data-v1'],
-		['function cell(){let fn:()=>int=()=>1; fn=()=>2; return fn;} const f=cell(); console.log(f());', 'acyclic-data-v1'],
-		['function ring(){let again=()=>1; again=()=>again(); return again;} console.log(typeof ring());', undefined],
-		['class Meter{ constructor(public reading:int){} value(){return this.reading;} } const x=new Meter(4); console.log(x.value(),x instanceof Meter);', undefined],
+	for (const [body, cyclic] of collectorPrograms) for (const [calls, repeated] of [
+		['step(0);', false], ['step(0); step(1);', true], ['for (let i = 0; i < 3; i++) step(i);', true],
+		['let run = false; if (run) step(0); else step(1);', true],
+		['setTimeout(() => step(0), 1);', false], ['setInterval(() => step(0), 1);', true],
+		['function later(): void { step(0); setTimeout(later, 1); } later();', true],
 	]) {
+		const source = `${collectorTypes}function step(i: int): void { ${body} }\n${calls}`;
 		const description = describePackage(artifact(source).binary);
-		assert.equal(description.collectorProof?.kind, expected, source);
-		assert.equal(firmwareCycleCollector(fixed, description, []), expected ? 'omitted-acyclic-v1' : 'retained', source);
+		assert.equal(firmwareCycleCollector(fixed, description, []) === 'retained', cyclic && repeated, source);
+		assert.equal(description.collectorProof?.kind, cyclic && repeated ? undefined : 'points-to-v1', source);
 	}
 });
 
-test('screen programs omit cycle collection only while every heap write stores a leaf', () => {
+test('widget handlers repeat and promises need the pressure rule', () => {
 	const fixed = { mode: 'aot', aotAbiVersion: 10 };
 	const screen = (setup, handler) => `import {render,Button,Text,View,state} from '@silicts/ui';
 		import {createDisplay} from '@silicts/display';
@@ -480,45 +503,17 @@ test('screen programs omit cycle collection only while every heap write stores a
 		${setup}
 		function App(){return <View><Text>{label.value}</Text><Button onClick={()=>{${handler}}}>Go</Button></View>;}
 		render(App,{display});`;
-	for (const [setup, handler, omitted] of [
-		['let presses: int = 0;', 'presses++; label.value=`pressed ${presses}`;', true],
-		// A captured list of numbers is a leaf even inside a dynamic cell.
-		['const seen: int[] = [];', 'seen.push(seen.length); label.value=`${seen.length}`;', true],
-		// A cell that can hold a closure over itself needs tracing.
-		['let again = () => 1; again = () => again();', 'label.value=typeof again;', false],
-		// Object identities stored in an older list can form a ring.
-		['interface Node { next: Node[] } const ring: Node[] = [];', 'const node: Node = { next: ring }; ring.push(node); label.value=`${ring.length}`;', false],
+	for (const [source, policy, fileName] of [
+		[screen('let presses: int = 0;', 'presses++; label.value=`pressed ${presses}`;'), 'omitted-acyclic-v1', 'screen.tsx'],
+		[screen('let again = () => 1; again = () => again();', 'label.value=typeof again;'), 'omitted-acyclic-v1', 'screen.tsx'],
+		[screen('interface Node { next: Node[] }', 'const ring: Node[] = []; ring.push({ next: ring }); label.value=`${ring.length}`;'), 'retained', 'screen.tsx'],
+		['const seen: int[] = []; setTimeout(() => { seen.push(1); }, 1);', 'omitted-acyclic-v1'],
+		['let step = (): void => {}; step = () => { setTimeout(step, 5); }; step();', 'omitted-acyclic-v1'],
+		['let runs: int = 0; setInterval(async () => { runs++; await null; }, 10);', 'omitted-acyclic-promises-v1'],
+		['async function read(): Promise<int[]> { return [1]; } for (let i = 0; i < 3; i++) await read();', 'omitted-acyclic-promises-v1'],
 	]) {
-		const description = describePackage(artifact(screen(setup, handler), { fileName: 'screen.tsx' }).binary);
-		assert.equal(description.collectorProof?.screen, omitted ? true : undefined, setup);
-		assert.equal(firmwareCycleCollector(fixed, description, []), omitted ? 'omitted-acyclic-v1' : 'retained', setup);
-		// A proof that never considered the screen is not evidence for it.
-		if (omitted) assert.equal(firmwareCycleCollector(fixed, { ...description,
-			collectorProof: { ...description.collectorProof, screen: undefined } }, []), 'retained');
-	}
-});
-
-test('timer programs omit cycle collection unless a callback can reach itself', () => {
-	const fixed = { mode: 'aot', aotAbiVersion: 10 };
-	for (const [source, omitted] of [
-		["let ticks: int = 0; const id = setInterval(() => { ticks++; if (ticks === 3) clearInterval(id); }, 10);", true],
-		["const seen: int[] = []; setTimeout(() => { seen.push(1); }, 1); setTimeout(() => { console.log(seen.length); }, 2);", true],
-		["function blink(delay: int): void { let on = false; setInterval(() => { on = !on; console.log(on); }, delay); } blink(5); blink(9);", true],
-		["requestAnimationFrame(time => console.log(time));", true],
-		// The cell holds a closure over the same cell.
-		["let runs: int = 0; function later(): void { if (++runs < 3) setTimeout(later, 1); } later();", false],
-		["let step = (): void => {}; step = () => { setTimeout(step, 5); }; step();", false],
-		["const queue: (() => void)[] = []; queue.push(() => { queue.pop(); }); setTimeout(() => { queue[0]?.(); }, 1);", false],
-		// The completion of an async callback is a promise.
-		["let runs: int = 0; setInterval(async () => { runs++; await null; }, 10);", false],
-	]) {
-		const description = describePackage(artifact(source).binary);
-		assert.equal(description.ownerJobs.timers, true, source);
-		assert.equal(description.collectorProof?.timers, omitted ? true : undefined, source);
-		assert.equal(firmwareCycleCollector(fixed, description, []), omitted ? 'omitted-acyclic-v1' : 'retained', source);
-		// A proof that never considered the timer table is not evidence for it.
-		if (omitted) assert.equal(firmwareCycleCollector(fixed, { ...description,
-			collectorProof: { ...description.collectorProof, timers: undefined } }, []), 'retained');
+		const description = describePackage(artifact(source, { fileName: fileName ?? 'main.ts' }).binary);
+		assert.equal(firmwareCycleCollector(fixed, description, []), policy, source);
 	}
 });
 

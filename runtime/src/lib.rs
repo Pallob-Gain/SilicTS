@@ -53,6 +53,8 @@ mod date;
 mod execution;
 pub mod filesystem;
 mod gc;
+#[cfg(not(target_os = "espidf"))]
+mod gc_proof;
 pub use gc::{CollectionStats, MemoryStatistics};
 mod board_policy;
 mod gpio;
@@ -714,6 +716,9 @@ pub struct Package {
     on_data: Option<Vec<Option<usize>>>,
     callables: Option<Vec<Option<usize>>>,
     native_imports: native::ImportTable,
+    // Computed at the first mount. A mounted package never changes.
+    #[cfg(not(target_os = "espidf"))]
+    omission: std::sync::OnceLock<gc::Omission>,
 }
 
 trait PackageRead: Read + Seek {}
@@ -1108,10 +1113,11 @@ impl Package {
         }
         output.push(']');
         #[cfg(not(target_os = "espidf"))]
-        if let Some(proof) = self.collector_proof_kind() {
-            let _ = write!(output, ",\"collectorProof\":{{\"kind\":\"{proof}\",\"nativeImportCount\":{}{}{}}}",
-                self.native_imports.len(), if self.screen_roots() { ",\"screen\":true" } else { "" },
-                if self.timer_roots() { ",\"timers\":true" } else { "" });
+        let omission = self.collector_omission();
+        #[cfg(not(target_os = "espidf"))]
+        if omission != gc::Omission::Retained {
+            let _ = write!(output, ",\"collectorProof\":{{\"kind\":\"points-to-v1\",\"nativeImportCount\":{},\"promises\":{}}}",
+                self.native_imports.len(), omission == gc::Omission::Promises);
         }
         #[cfg(not(target_os = "espidf"))]
         if let Some((cells, tables)) = self.collector_leaves() {
@@ -2501,6 +2507,8 @@ impl Package {
             on_data: Some(on_data),
             callables: Some(callables),
             native_imports,
+            #[cfg(not(target_os = "espidf"))]
+            omission: std::sync::OnceLock::new(),
         })
     }
 }
@@ -4010,7 +4018,8 @@ impl Runtime {
         #[cfg(not(target_os = "espidf"))]
         {
             self.native.host_provider = self.host_provider.clone();
-            self.native.gc.acyclic = self.package.acyclic_collector_proof();
+            self.native.gc.omission = *self.package.omission
+                .get_or_init(|| self.package.collector_omission());
         }
         self.reset_profile();
         self.control.clear_watchdog();

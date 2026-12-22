@@ -19,60 +19,54 @@ export async function format(name: string): Promise<void> {
 	try { await native.fsFormat(name); } catch (error) { throw failure(error); }
 }
 
-// Materialize file methods only when open() is reachable. An unused SDK import
-// must not link native filesystem dependencies through eager class initialization.
-let constructFile: ((handle: NativeFileHandle) => FileHandle) | undefined;
-function makeFileHandle(handle: NativeFileHandle): FileHandle {
-	const create = constructFile ?? (constructFile = fileConstructor());
-	return create(handle);
-}
-function fileConstructor(): (handle: NativeFileHandle) => FileHandle {
-	class OpenFile implements FileHandle {
-		private closed = false;
-		private busy = false;
-		constructor(private handle: NativeFileHandle) {}
-		private begin(): void {
-			if (this.closed) throw new FsError('EBADF', 'File handle is closed');
-			if (this.busy) throw new FsError('EBUSY', 'Await the previous file operation');
-			this.busy = true;
-		}
-		/** Read up to 4096 bytes. Omitted position advances the current file offset. */
-		async read(maximum: int = 4096, position?: int): Promise<Buffer> {
-			if (!Number.isFinite(maximum) || maximum < 1 || maximum > 4096) throw new FsError('EINVAL', 'File reads must request 1..4096 bytes');
-			const offset = filePosition(position);
-			this.begin();
-			try { return Buffer.from(await native.fsRead(this.handle, maximum, offset)); }
-			catch (error) { throw failure(error); }
-			finally { this.busy = false; }
-		}
-		/** Write one owned chunk of at most 4096 bytes; returns the actual byte count. */
-		async write(data: string | Buffer, position?: int): Promise<int> {
-			const offset = filePosition(position), bytes = ownedBytes(data, 4096);
-			this.begin();
-			try { return await native.fsWrite(this.handle, bytes, offset); }
-			catch (error) { throw failure(error); }
-			finally { this.busy = false; }
-		}
-		async sync(): Promise<void> {
-			this.begin();
-			try { await native.fsSync(this.handle); } catch (error) { throw failure(error); }
-			finally { this.busy = false; }
-		}
-		async close(): Promise<void> {
-			if (this.closed) return;
-			this.begin();
-			try { await native.fsClose(this.handle); this.closed = true; }
-			catch (error) { throw failure(error); }
-			finally { this.busy = false; }
-		}
+// The compiler omits the methods, and their native operations, of a class that
+// no reachable code constructs. A build with --no-prune keeps all of them for
+// any import of this module. A class made in open() would avoid that, but
+// open() can run repeatedly, so the program would need the cycle collector.
+class OpenFile implements FileHandle {
+	private closed = false;
+	private busy = false;
+	constructor(private handle: NativeFileHandle) {}
+	private begin(): void {
+		if (this.closed) throw new FsError('EBADF', 'File handle is closed');
+		if (this.busy) throw new FsError('EBUSY', 'Await the previous file operation');
+		this.busy = true;
 	}
-	return (handle: NativeFileHandle) => new OpenFile(handle);
+	/** Read up to 4096 bytes. Omitted position advances the current file offset. */
+	async read(maximum: int = 4096, position?: int): Promise<Buffer> {
+		if (!Number.isFinite(maximum) || maximum < 1 || maximum > 4096) throw new FsError('EINVAL', 'File reads must request 1..4096 bytes');
+		const offset = filePosition(position);
+		this.begin();
+		try { return Buffer.from(await native.fsRead(this.handle, maximum, offset)); }
+		catch (error) { throw failure(error); }
+		finally { this.busy = false; }
+	}
+	/** Write one owned chunk of at most 4096 bytes; returns the actual byte count. */
+	async write(data: string | Buffer, position?: int): Promise<int> {
+		const offset = filePosition(position), bytes = ownedBytes(data, 4096);
+		this.begin();
+		try { return await native.fsWrite(this.handle, bytes, offset); }
+		catch (error) { throw failure(error); }
+		finally { this.busy = false; }
+	}
+	async sync(): Promise<void> {
+		this.begin();
+		try { await native.fsSync(this.handle); } catch (error) { throw failure(error); }
+		finally { this.busy = false; }
+	}
+	async close(): Promise<void> {
+		if (this.closed) return;
+		this.begin();
+		try { await native.fsClose(this.handle); this.closed = true; }
+		catch (error) { throw failure(error); }
+		finally { this.busy = false; }
+	}
 }
 export async function open(path: string, flags: OpenFlags = 'r'): Promise<FileHandle> {
 	pathName(path);
 	if (flags !== 'r' && flags !== 'r+' && flags !== 'w' && flags !== 'w+' && flags !== 'a' && flags !== 'a+'
 		&& flags !== 'wx' && flags !== 'wx+' && flags !== 'ax' && flags !== 'ax+') throw new FsError('EINVAL', 'Unsupported file open flags');
-	try { return makeFileHandle(await native.fsOpen(path, flags)); }
+	try { return new OpenFile(await native.fsOpen(path, flags)); }
 	catch (error) { throw failure(error); }
 }
 

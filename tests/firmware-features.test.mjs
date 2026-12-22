@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { firmwareFeatures, firmwareComponents, firmwareUsesScalarPages, firmwareBlockReuse, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareOwnerJobs, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, firmwareOwnerTurn, firmwareOwnerTurnFeatures, validateFirmwareOwnerTurn, firmwareInstructionCountArgs, validateFirmwareInstructionCount, validateFirmwareFixedValueSymbols, firmwareFixedMath, MATH_GROUPS, firmwareCycleCollector, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources, platformNeededBy, validateFirmwareNativeLibraryNeeds } from '../tools/firmware-features.mjs';
+import { firmwareFeatures, firmwareComponents, firmwareUsesScalarPages, firmwareBlockReuse, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareOwnerJobs, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, firmwareOwnerTurn, firmwareOwnerTurnFeatures, validateFirmwareOwnerTurn, firmwareInstructionCountArgs, validateFirmwareInstructionCount, validateFirmwareFixedValueSymbols, firmwareFixedMath, MATH_GROUPS, firmwareCycleCollector, firmwareCycleCollectorFeatures, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources, platformNeededBy, validateFirmwareNativeLibraryNeeds } from '../tools/firmware-features.mjs';
 import { mergeFirmwareSdkconfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from '../tools/firmware-config.mjs';
 import { firmwareBoard } from '../tools/firmware-boards.mjs';
 
@@ -199,90 +199,44 @@ test('owner-turn verification re-derives gates and checks linked code', () => {
 	assert.throws(() => validateFirmwareOwnerTurn(manifest, description, undefined, disassemble()), /linked symbols/);
 });
 
-test('only verified acyclic fixed packages can omit cycle collection', () => {
+test('only a complete host proof can omit cycle collection', () => {
 	const fixed = { mode: 'aot', aotAbiVersion: 10, nativeLibraries: [], cycleCollector: 'omitted-acyclic-v1' };
-	const scalar = {
-		collectorProof: { kind: 'acyclic-v1', nativeImportCount: 1 },
-		nativeImports: [{ name: 'uvm.clock.microseconds', version: 1 }],
-		application: {}, widgets: [], languageFeatures: [], valueOperations: [32, 44, 96, 115],
+	const proved = {
+		collectorProof: { kind: 'points-to-v1', nativeImportCount: 1, promises: false },
+		nativeImports: [{ name: 'uvm.clock.microseconds', version: 1 }], valueOperations: [5, 22, 55],
 	};
+	const promises = { ...proved, collectorProof: { ...proved.collectorProof, promises: true } };
 	const choose = (description, lowering = fixed) => firmwareCycleCollector(lowering, description, lowering.nativeLibraries);
-	assert.equal(choose(scalar), fixed.cycleCollector);
-	assert.equal(choose({ ...scalar, valueOperations: [6, 7, 211, 212, 213],
-		languageFeatures: ['packed-records'] }), fixed.cycleCollector);
-	assert.equal(choose({ ...scalar, languageFeatures: ['packed-records', 'wide-records'] }), fixed.cycleCollector);
-	const data = {
-		...scalar, collectorProof: { ...scalar.collectorProof, kind: 'acyclic-data-v1' },
-		languageFeatures: ['json-decode', 'json-projection'], valueOperations: [1, 5, 160, 162, 209],
-	};
-	assert.equal(choose(data), fixed.cycleCollector);
-	assert.equal(choose({ ...data, collectorProof: scalar.collectorProof }), 'retained');
-	assert.equal(choose({ ...data, languageFeatures: ['json-projection'] }), 'retained');
-	const screen = {
-		...data, collectorProof: { ...data.collectorProof, screen: true },
-		nativeImports: [{ name: 'uvm.display.brightness.set', version: 1 }],
-		application: { display: {}, touch: {} }, widgets: [{}],
-	};
-	assert.equal(choose(screen), fixed.cycleCollector);
-	assert.equal(choose({ ...screen, collectorProof: data.collectorProof }), 'retained');
-	assert.equal(choose({ ...data, collectorProof: screen.collectorProof }), 'retained');
-	for (const application of [{ audio: {} }, { interrupts: [{}] }, { peripherals: [{}] }, { uarts: [{ onData: 0 }] }])
-		assert.equal(choose({ ...screen, application: { ...screen.application, ...application } }), 'retained');
-	// The verified proof must name the timer table exactly when jobs exist.
-	const timers = { ...data, collectorProof: { ...data.collectorProof, timers: true }, ownerJobs: { timers: true, reactions: false } };
-	assert.equal(choose(timers), fixed.cycleCollector);
-	assert.equal(choose({ ...timers, collectorProof: data.collectorProof }), 'retained');
-	for (const ownerJobs of [undefined, { timers: false, reactions: false }, { timers: 1, reactions: false }])
-		assert.equal(choose({ ...timers, ownerJobs }), 'retained');
-	const records = {
-		...data, collectorProof: { ...scalar.collectorProof, kind: 'acyclic-records-v1' },
-		languageFeatures: [...data.languageFeatures, 'packed-records', 'rooted-fields'],
-	};
-	assert.equal(choose(records), fixed.cycleCollector);
-	assert.equal(choose({ ...records, languageFeatures: ['packed-records'] }), 'retained');
-	assert.equal(choose({ ...records, languageFeatures: ['rooted-fields'] }), 'retained');
-	assert.equal(choose({ ...records, valueOperations: [22] }), 'retained');
-	const storage = {
-		...records, collectorProof: { ...scalar.collectorProof, kind: 'acyclic-storage-v1' },
-		languageFeatures: ['packed-records'], valueOperations: [5, 6, 9, 11, 162, 168],
-	};
-	assert.equal(choose(storage), fixed.cycleCollector);
-	assert.equal(choose({ ...storage, languageFeatures: [] }), 'retained');
-	assert.equal(choose({ ...storage, valueOperations: [22] }), 'retained');
-	for (const candidate of [scalar, data, records, storage]) {
-		assert.equal(choose({ ...candidate, valueOperations: [12, 13, 219, 225, 226, 235] }), fixed.cycleCollector);
-		for (const op of [220, 224, 236]) assert.equal(choose({ ...candidate, valueOperations: [op] }), 'retained');
-	}
-	for (const op of [17, 20, 22, 24, 26, 30, 45, 139, 218])
-		assert.equal(choose({ ...data, valueOperations: [op] }), 'retained');
-	const descriptors = {
-		...data, collectorProof: { ...scalar.collectorProof, kind: 'acyclic-descriptors-v1' },
-		valueOperations: [0, 1, 20, 24, 26, 27, 28, 29, 218],
-	};
-	assert.equal(choose(descriptors), fixed.cycleCollector);
-	assert.equal(choose({ ...descriptors, collectorProof: data.collectorProof }), 'retained');
-	assert.equal(choose({ ...descriptors, valueOperations: [0, 1] }), 'retained');
-	assert.equal(choose({ ...descriptors, valueOperations: [20, 22] }), 'retained');
-	assert.equal(choose({ ...descriptors, valueOperations: [24, 26, 30] }), 'retained');
-	assert.doesNotThrow(() => validateFirmwareCycleCollector(fixed, data, ''));
-	assert.throws(() => validateFirmwareCycleCollector(fixed, data, '42000100 T uvm_runtime::gc::Graph::trace'), /collector symbols/);
+	assert.equal(choose(proved), 'omitted-acyclic-v1');
+	assert.equal(choose(promises), 'omitted-acyclic-promises-v1');
+	assert.deepEqual(['omitted-acyclic-v1', 'omitted-acyclic-promises-v1', 'retained', undefined].map(firmwareCycleCollectorFeatures),
+		[['fixed-no-cycle-collector'], ['fixed-no-cycle-collector', 'fixed-promise-pressure'], [], []]);
 	for (const change of [
-		{ collectorProof: undefined }, { collectorProof: { kind: 'scalar-v2', nativeImportCount: 1 } },
-		{ nativeImports: [] }, { widgets: [{}] }, { languageFeatures: ['packed-records', 'generators'] },
-		{ application: { interrupts: [{}] } }, { application: { uarts: [{ onData: 0 }] } },
-		{ valueOperations: undefined }, { valueOperations: [32, 32] }, { valueOperations: [0] },
-		{ valueOperations: [76] }, { valueOperations: [129] }, { valueOperations: [5, 6, 212] },
-	]) assert.equal(choose({ ...scalar, ...change }), 'retained');
-	for (const change of [{ aotAbiVersion: 8 }, { nativeLibraries: ['external'] }])
-		assert.equal(choose(scalar, { ...fixed, ...change }), 'retained');
-	assert.equal(firmwareCycleCollector(undefined, scalar, []), 'retained');
+		{ collectorProof: undefined }, { collectorProof: { ...proved.collectorProof, kind: 'acyclic-data-v1' } },
+		{ collectorProof: { ...proved.collectorProof, promises: undefined } },
+		{ nativeImports: undefined }, { nativeImports: [] }, { nativeImports: [{}] },
+		// A thread snapshot has another owner, whatever the description says.
+		{ nativeImports: [{ name: 'silicts.thread.spawn', version: 1 }] },
+		{ valueOperations: undefined }, { valueOperations: [32, 32] },
+	]) assert.equal(choose({ ...proved, ...change }), 'retained');
+	for (const change of [{ aotAbiVersion: 8 }, { nativeLibraries: ['external'] }, { nativeLibraries: undefined }])
+		assert.equal(choose(proved, { ...fixed, ...change }), 'retained');
+	assert.equal(firmwareCycleCollector(undefined, proved, []), 'retained');
 	const clean = '42000100 T uvm_runtime::NativeState::release_managed_values';
-	assert.doesNotThrow(() => validateFirmwareCycleCollector(fixed, scalar, clean));
-	assert.throws(() => validateFirmwareCycleCollector({ ...fixed, mode: 'vm' }, scalar, clean), /policy disagrees/);
-	assert.throws(() => validateFirmwareCycleCollector(fixed, { ...scalar, collectorProof: undefined }, clean), /policy disagrees/);
-	for (const name of ['uvm_runtime::gc::Graph::trace', '<uvm_runtime::gc::Node>::clear',
-		'uvm_runtime::NativeState::collect_cycles_when_due::h123', '<uvm_runtime::Runtime>::collect_cycles'])
-		assert.throws(() => validateFirmwareCycleCollector(fixed, scalar, clean + '\n42000200 t ' + name), /collector symbols/);
+	assert.doesNotThrow(() => validateFirmwareCycleCollector(fixed, proved, clean));
+	assert.throws(() => validateFirmwareCycleCollector({ ...fixed, mode: 'vm' }, proved, clean), /policy disagrees/);
+	assert.throws(() => validateFirmwareCycleCollector(fixed, { ...proved, collectorProof: undefined }, clean), /policy disagrees/);
+	// Neither image may take the policy of the other.
+	assert.throws(() => validateFirmwareCycleCollector(fixed, promises, clean), /policy disagrees/);
+	const pressure = { ...fixed, cycleCollector: 'omitted-acyclic-promises-v1' };
+	assert.throws(() => validateFirmwareCycleCollector(pressure, proved, clean), /policy disagrees/);
+	for (const [manifest, description] of [[fixed, proved], [pressure, promises]]) {
+		assert.doesNotThrow(() => validateFirmwareCycleCollector(manifest, description, clean));
+		assert.throws(() => validateFirmwareCycleCollector(manifest, description, undefined), /collector symbols/);
+		for (const name of ['uvm_runtime::gc::Graph::trace', '<uvm_runtime::gc::Node>::clear',
+			'uvm_runtime::NativeState::collect_cycles_when_due::h123', '<uvm_runtime::Runtime>::collect_cycles'])
+			assert.throws(() => validateFirmwareCycleCollector(manifest, description, clean + '\n42000200 t ' + name), /collector symbols/);
+	}
 });
 
 test('resolved firmware configuration must preserve PSRAM even without display components', () => {

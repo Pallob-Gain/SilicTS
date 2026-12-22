@@ -199,57 +199,28 @@ function validSelectors(operations) {
 	return true;
 }
 
-// Mirror the host's closed data-operation set. The verified host is also
-// responsible for proving the representation of each stored operand.
-function acyclicNumericValue(op) {
-	return op === 219 || op >= 225 && op <= 235;
-}
-
-function acyclicDataOperation(op) {
-	return op <= 16 || op === 18 || op === 19 || op === 21 || op === 23 || op === 25 ||
-		op >= 32 && op <= 44 || op === 47 || op === 48 || op >= 64 && op <= 79 ||
-		op >= 96 && op <= 115 || op === 128 || op === 129 || op === 132 ||
-		op >= 160 && op <= 179 || op >= 208 && op <= 217 || acyclicNumericValue(op);
-}
-
-// Host proof covers every retained instruction, including cold branches,
-// implicit rest arrays, callback tables and the actual resolved import variants.
-// Its absence is never evidence. The typed ABI is verified against the packaged UVM40
-// before this policy is consulted, and VM builds have no lowering metadata.
+// The host proves over every reachable instruction and resolved import that no
+// reference cycle can be created repeatedly. Its absence is never evidence.
+// The typed ABI is verified against the packaged UVM40 before this policy is
+// consulted, and VM builds have no lowering metadata. External code and
+// worker threads keep the collector, whatever a description claims.
 export function firmwareCycleCollector(lowering, description, nativeLibraries) {
-	const proof = description?.collectorProof, hardware = description?.application;
-	const records = proof?.kind === 'acyclic-records-v1';
-	const storage = proof?.kind === 'acyclic-storage-v1';
-	const descriptors = proof?.kind === 'acyclic-descriptors-v1';
-	const descriptorOp = op => op === 20 || op === 24 || op >= 26 && op <= 29 || op === 218;
-	const data = storage || records || descriptors || proof?.kind === 'acyclic-data-v1';
+	const proof = description?.collectorProof, imports = description?.nativeImports;
 	if (lowering?.aotAbiVersion !== TYPED_AOT_ABI_VERSION ||
-		(!data && proof?.kind !== 'acyclic-v1') || !Array.isArray(nativeLibraries) || nativeLibraries.length ||
-		!Array.isArray(description.nativeImports) || description.nativeImports.length !== proof.nativeImportCount ||
-		!validSelectors(description.valueOperations) || descriptors !== description.valueOperations.some(descriptorOp) ||
-		description.valueOperations.some(op => data
-			? !acyclicDataOperation(op) && !(descriptors && descriptorOp(op))
-			: !(op === 6 || op === 7 || op === 12 || op === 13 || op >= 32 && op <= 44 ||
-				op >= 96 && op <= 115 || op >= 211 && op <= 213 || acyclicNumericValue(op))) ||
-		!Array.isArray(description.languageFeatures) ||
-		records && !description.languageFeatures.includes('rooted-fields') ||
-		storage && !description.languageFeatures.includes('packed-records') ||
-		description.languageFeatures.some(feature => feature !== 'packed-records' && feature !== 'rooted-fields' && feature !== 'wide-records' &&
-			!(data && ['json-decode', 'json-projection', 'json-base64', 'json-record'].includes(feature))) ||
-		!description.languageFeatures.includes('json-decode') &&
-			(description.languageFeatures.some(feature => feature.startsWith('json-')) ||
-				description.valueOperations.some(op => op === 209 || op === 210)) ||
-		description.languageFeatures.some(f => f === 'wide-records' || f === 'rooted-fields') && !description.languageFeatures.includes('packed-records') ||
-		!Array.isArray(description.widgets) || !hardware || hardware.audio ||
-		// Screen roots only point into the heap. The verified proof must have
-		// seen them, so a description from before that rule never matches.
-		(proof.screen === true) !== Boolean(description.widgets.length || hardware.display || hardware.touch ||
-			description.nativeImports.some(item => ['uvm.display.brightness.set', 'silicts.ui.bindEvent'].includes(item?.name))) ||
-		// The timer table is a root too. Its callbacks were part of the proof.
-		(proof.timers === true) !== (description.ownerJobs?.timers === true) ||
-		hardware.interrupts?.length || hardware.peripherals?.length ||
-		hardware.uarts?.some(uart => uart.onReadable != null || uart.onData != null)) return 'retained';
-	return 'omitted-acyclic-v1';
+		proof?.kind !== 'points-to-v1' || typeof proof.promises !== 'boolean' ||
+		!Array.isArray(nativeLibraries) || nativeLibraries.length ||
+		!Array.isArray(imports) || imports.length !== proof.nativeImportCount ||
+		imports.some(i => typeof i?.name !== 'string' || i.name.startsWith('silicts.thread.')) ||
+		!validSelectors(description.valueOperations)) return 'retained';
+	return proof.promises ? 'omitted-acyclic-promises-v1' : 'omitted-acyclic-v1';
+}
+
+// Without a collector, storage pressure still has to release the settled
+// promises that only their registry owns.
+export function firmwareCycleCollectorFeatures(policy) {
+	if (policy === 'omitted-acyclic-v1') return ['fixed-no-cycle-collector'];
+	if (policy === 'omitted-acyclic-promises-v1') return ['fixed-no-cycle-collector', 'fixed-promise-pressure'];
+	return [];
 }
 
 // Scalar-only classes remain safe even when unrelated objects can cycle.
@@ -271,7 +242,7 @@ export function validateFirmwareCycleCollector(manifest, description, symbols) {
 	if (JSON.stringify(manifest.collectorLeaves ?? []) !== JSON.stringify(leaves))
 		throw new Error('Firmware cycle collector leaf types disagree with the verified package');
 	if (manifest.cycleCollector !== expected) throw new Error('Firmware cycle collector policy disagrees with the verified package');
-	if (expected === 'omitted-acyclic-v1' && (typeof symbols !== 'string' ||
+	if (expected !== 'retained' && (typeof symbols !== 'string' ||
 		/^\s*[0-9a-fA-F]+\s+[TtWw]\s+.*\buvm_runtime::(?:gc::(?:Graph|Node|Record)\b|(?:NativeState|Runtime)>?::collect_cycles(?:_if_needed|_when_due)?\b)/m.test(symbols)))
 		throw new Error('Acyclic fixed firmware must omit cycle collector symbols');
 }

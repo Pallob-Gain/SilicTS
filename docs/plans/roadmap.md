@@ -349,8 +349,8 @@ checks.
 the current code: NG1 (one body per registration and its permitted internal functions;
 the full-test sentence), NG3 (M1.4 and the PC store before every effectful helper), NG5
 (AOT ABI v9 references; unexposed managed-value layouts, decision D5), N1 (number rules, UVM39 and
-`CURRENT_PACKAGE_VERSION`), NG6 (UVM40) and NG10 (whole-package `acyclic-v1` and `acyclic-data-v1`
-rules; drop elision, decision D7). Each stage changes AGENTS.md and the specifications
+`CURRENT_PACKAGE_VERSION`), NG6 (UVM40) and NG10 (the whole-program collector
+proof; drop elision, decision D7). Each stage changes AGENTS.md and the specifications
 in the same change as its code ([rule 7 of section 6](#6-the-typed-native-route-p-s1a-s1c-s2a-s2d-s3as3b-s4-s5));
 the analysis lists the exact sentences under each stage.
 

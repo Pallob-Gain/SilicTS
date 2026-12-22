@@ -33,11 +33,21 @@ the host. Keep the host responsive while a session runs.
 - NG5. Owned strings request the alignment of their header, 4 bytes on
   the MCU, instead of 8. ESP-IDF then uses plain `malloc` and `realloc`.
   Host kernel tests passed. No board timing yet.
-- NG10. The acyclic proofs now accept programs with a screen. Widgets,
-  bindings, handler tables and the display are roots, and no heap value
-  can refer to them. Display and Smart Hub omit the collector and pass
-  firmware verification. Widgets, Timers and the benchmarks still store
-  values that need tracing. See [memory](../memory-stability.md#proving-that-a-collector-can-be-omitted).
+- NG10 collector. One whole-program points-to proof (`points-to-v1`)
+  replaces the five acyclic proofs. It omits the collector unless a store
+  can close a reference cycle repeatedly. A cycle made once is accepted
+  only if everything it owns has a small fixed size: at most 16 objects
+  from repeated sites and 4 texts or buffers of 64 KiB. Of 59 surveyed
+  packages, 53 omit it. `benchmark-records` keeps it because of a table
+  of about 1,000 rows. Programs with promises report
+  `omitted-acyclic-promises-v1` and also release settled promises under
+  pressure. An independent review found that the first version accepted a
+  once-only cycle that owned unlimited storage, and three value
+  operations with a wrong rule. Both are fixed. About 890 random programs
+  compared with the real collector showed no unsound omission. With
+  `--no-prune`, any import of `@silicts/fs` also links its read, write,
+  sync and close operations. No firmware size or board time has been
+  measured. See [memory](../memory-stability.md#proving-that-a-collector-can-be-omitted).
 - NG10. The linked audit follows helper addresses through their spill
   slots. Unresolved transfers fell from 819 to 0 in main and from 309 to
   0 in extended. A body that stores a function address is now an error.

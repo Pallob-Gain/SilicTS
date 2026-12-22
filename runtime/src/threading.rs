@@ -1723,6 +1723,8 @@ fn run_worker(program: Arc<Program>, graph: Graph, worker: Arc<Worker>, group: A
             on_data: None,
             callables: None,
             native_imports: program.imports.clone(),
+            #[cfg(not(target_os = "espidf"))]
+            omission: std::sync::OnceLock::new(),
         },
         compiled: program.compiled.clone(),
         platform: None,

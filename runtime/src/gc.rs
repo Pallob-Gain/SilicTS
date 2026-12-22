@@ -20,8 +20,15 @@ const MAX_EDGES: usize = 32768;
 const MAX_SCRATCH_BYTES: usize = 512 * 1024;
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 const ALLOCATION_INTERVAL: u64 = 64;
-#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
-pub(super) const CONTAINER_PRESSURE: usize = 1008;
+// One fewer containers admit another without a request or a quota decision.
+// An image that has nothing to release early keeps only the quota.
+pub(super) const CONTAINER_PRESSURE: usize = if cfg!(all(target_os = "espidf",
+    feature = "fixed-no-cycle-collector", not(feature = "fixed-promise-pressure")))
+{
+    super::values::MAX_CONTAINERS + 1
+} else {
+    1008
+};
 
 /// A registry's request for an early collection, kept in one aligned word.
 /// Its weight closes the quiet window when the gate sums it with the counts.
@@ -43,31 +50,22 @@ impl Request {
     }
 }
 
-// All whole-program proofs permit these UVM40 leaf operations. Buffer
-// selectors 58..=80 only read numeric lanes or search bytes. No stored
-// application edge can be created. Keep selector 56 and future selectors
-// out of the proof, even on a cold path.
+/// What a mount needs instead of the collector. Only the points-to proof of
+/// the complete verified package (gc_proof.rs) grants an omission.
 #[cfg(not(target_os = "espidf"))]
-fn acyclic_buffer(selector: usize) -> bool {
-    matches!(selector, 0..=55 | 57..=80)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Omission {
+    #[default]
+    Retained,
+    /// Reference counts alone release every value the program can repeat.
+    Complete,
+    /// The registry still owns settled promises until the next one is
+    /// created. Storage pressure releases them early.
+    Promises,
 }
 
-// PrimitiveList (219) owns only numeric words. Reverse search (225) and
-// numeric parsing (226..=235) never retain an argument or call user code.
-#[cfg(not(target_os = "espidf"))]
-fn acyclic_numeric_value(selector: usize) -> bool {
-    matches!(selector, 219 | 225..=235)
-}
-
-// A positive proof for the fixed firmware builder, derived only from the
-// fully verified host package. Neither a stripped image nor names or register
-// hints establish this property. Unknown operations always retain collection.
 #[cfg(not(target_os = "espidf"))]
 impl super::Package {
-    pub(super) fn acyclic_collector_proof(&self) -> bool {
-        self.collector_proof_kind().is_some()
-    }
-
     // Derive independent leaf classes for otherwise cyclic programs.
     // Every cell starts in CELL_NEW and every later assignment is CELL_SET.
     // Tables start empty. Map.set owns BOTH arguments, Set.add owns the key.
@@ -123,333 +121,6 @@ impl super::Package {
         (cells || tables).then_some((cells, tables))
     }
 
-    // Widgets, bindings, event tables and the display are roots. They may own
-    // heap values, including a bound handler closure, but no heap value can
-    // name one of them. An edge from a root never closes a cycle, so each
-    // proof below still holds. It covers every handler and binding body.
-    pub(super) fn screen_roots(&self) -> bool {
-        use super::native::Import;
-        !self.widgets.is_empty() || !self.bindings.is_empty() || !self.events.is_empty()
-            || self.native_imports.iter()
-                .any(|i| matches!(i, Import::DisplayBrightness | Import::UiBindEvent))
-            || self.hardware.as_ref().is_some_and(|h| h.display.is_some() || h.touch.is_some())
-    }
-
-    // The owner's timer table is a root as well. It owns each callback, but a
-    // program only ever sees the numeric identifier. Storing a callback adds
-    // no edge between heap values, so cells and captures keep their rules.
-    pub(super) fn timer_roots(&self) -> bool {
-        self.functions.iter().any(|f| f.code.iter().any(|op| op.opcode == 46))
-    }
-
-    pub(super) fn collector_proof_kind(&self) -> Option<&'static str> {
-        use super::native::Import;
-        let leaf = |v: &Value| matches!(v, Value::Null | Value::Undefined | Value::Bool(_)
-            | Value::Number(_) | Value::Primitive(..) | Value::String(_));
-        if !matches!(self.identity, super::aot::Identity::Checked(_, true))
-            || self.startup.is_none()
-            || self.functions.is_empty()
-            // Layout descriptors are immutable. Even if STRUCT_NEW falls
-            // back to an ordinary object, its prototype and fields can only
-            // refer to older nodes. A later traced field store needs a
-            // separate proof that it cannot create a reference cycle.
-            || !self.constants().iter().all(|v| leaf(v) || matches!(v, Value::RecordLayout(_) | Value::JsonSchema(_)))
-            || !self.states.iter().all(|s| leaf(&s.initial))
-            || self.on_data.iter().flatten().any(Option::is_some)
-            || !self.hardware.as_ref().is_some_and(|h| {
-                h.audio.is_none() && h.interrupts.is_empty() && h.peripherals.is_empty()
-                    && h.uarts.iter().all(|u| u.on_readable.is_none())
-            })
-            // Match resolved variants, never Import::eq (which compares names).
-            || !self.native_imports.iter().all(|import| {
-                matches!(import, Import::ClockMicroseconds | Import::SchedulerYield
-                    | Import::DisplayBrightness | Import::UiBindEvent)
-            })
-        {
-            return None;
-        }
-        let mut simple = !self.constants().iter().any(|v| matches!(v, Value::JsonSchema(_)));
-        let mut data = true;
-        let mut records = true;
-        let mut descriptors = false;
-        for (id, f) in self.functions.iter().enumerate() {
-            // Startup can own an implicit completion. It is never a register,
-            // and no await, adoption, or user promise is possible here. A
-            // scalar return is retired by Scheduler::prune_promises alone.
-            if (f.is_async && Some(id) != self.startup)
-                || f.is_generator || (Some(id) == self.startup && f.captures != 0)
-                // A receiver is just another input. Only admit synchronous
-                // noncapturing methods whose receiver is an actual parameter.
-                || (f.receives_this && (Some(id) == self.startup || f.captures != 0 || f.arity == 0))
-                || f.rest_index.is_some() || f.fixed.is_some()
-                || f.code.is_empty() || f.code.len() != f.instruction_count {
-                return None;
-            }
-            // All proofs cover whole programs. Mixing the rules at
-            // individual sites would allow an arbitrary write into an array
-            // constructed in a different function.
-            simple = simple && !f.receives_this && f.captures == 0 && f.code.iter().all(|op| match op.opcode {
-                // Scalar core, logging, direct verified calls, clocks,
-                // primitive operations, checkpoints and typed boundaries.
-                0..=18 | 30..=33 | 35 | 48..=49 | 60 | 65..=70 => true,
-                // No source of ordinary arrays, callbacks, cells or user
-                // promises. Views retain only their backing and dense
-                // lists accept only numbers. No store can close a cycle.
-                // Keep an explicit upper bound on the buffer ABI as well.
-                54 => acyclic_buffer(op.b),
-                55 => acyclic_numeric_value(op.b)
-                    || matches!(op.b, 6 | 7 | 12 | 13 | 32..=44 | 96..=115 | 211..=213),
-                72..=73 | 81..=84 => true,
-                74 => (op.c >> 16) & 255 != 13,
-                _ => false,
-            });
-            if records {
-                for op in &f.code {
-                    descriptors |= op.opcode == 55 && matches!(op.b, 20 | 24 | 26..=29 | 218);
-                    if acyclic_data_instruction(self, f, op) { continue; }
-                    data = false;
-                    if !matches!(op.opcode, 39 | 82)
-                        && !(op.opcode == 55 && matches!(op.b, 2 | 6 | 9 | 11 | 20 | 24 | 162 | 168))
-                        && !(op.opcode == 74 && (op.c >> 16) & 255 == 13)
-                    {
-                        records = false;
-                        break;
-                    }
-                }
-            }
-            if !simple && !records { return None; }
-        }
-        if simple { return Some("acyclic-v1"); }
-        let leaf_kind = if descriptors { "acyclic-descriptors-v1" } else { "acyclic-data-v1" };
-        if data { return Some(leaf_kind); }
-        match acyclic_record_graph(self)? {
-            // Constants, copy chains and closed callbacks can prove that
-            // even a dynamically represented store has no outgoing edges.
-            (false, false) => Some(leaf_kind),
-            // Keep the record and descriptor proofs separate. Descriptors
-            // can be installed on a record, including through an alias.
-            _ if descriptors => None,
-            (true, _) => Some("acyclic-storage-v1"),
-            _ => Some("acyclic-records-v1"),
-        }
-    }
-}
-
-// Record origins crossing a control-flow join must agree for every writer,
-// including cold arms, back edges and implicit parameter/catch definitions.
-// A bounded number of rounds propagates copies. Unresolved chains are
-// unknown, never optimistic. A local assignment can still refine a slot
-// until the next alternate entry.
-#[cfg(not(target_os = "espidf"))]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Origin { Unknown, Leaf, Record(usize) }
-
-#[cfg(not(target_os = "espidf"))]
-fn stable_origins(f: &super::Function) -> Option<Vec<Origin>> {
-    use Origin::*;
-    let mut known = vec![Unknown; f.registers];
-    for _ in 0..4 {
-        let mut defs = vec![None; f.registers];
-        defs.get_mut(..f.arity)?.fill(Some(Unknown));
-        for handler in &f.handlers { *defs.get_mut(handler.register)? = Some(Unknown); }
-        for op in &f.code {
-            let Some(dst) = super::writes(op) else { continue; };
-            let source = match op.opcode {
-                0 => Leaf,
-                // A PrimitiveList owns only numeric words.
-                55 if op.b == 219 => Leaf,
-                3 | 69 => *known.get(op.b)?,
-                // acyclic_data_instruction already checked the target
-                // and capture count. No inputs means no outgoing edges.
-                36 if super::arguments(op.c, f.registers)?.is_empty() => Leaf,
-                72 => Record(op.b),
-                _ => Unknown,
-            };
-            let slot = defs.get_mut(dst)?;
-            if *slot.get_or_insert(source) != source { *slot = Some(Unknown); }
-        }
-        let mut changed = false;
-        for (slot, def) in known.iter_mut().zip(defs) {
-            let next = def.unwrap_or(Unknown);
-            changed |= *slot != next;
-            *slot = next;
-        }
-        if !changed { break; }
-    }
-    Some(known)
-}
-
-// Only a verified array, cell, Map or Set can acquire a non-scalar
-// storage edge here. Every target must be a record whose entire reachable
-// subgraph consists of records and leaves. In particular a record cannot
-// point back to any of these containers, even through its prototype.
-#[cfg(not(target_os = "espidf"))]
-fn acyclic_record_graph(package: &super::Package) -> Option<(bool, bool)> {
-    use Origin::*;
-    let mut storage = false;
-    let constants = package.constants();
-    let mut edges = vec![Vec::new(); constants.len()];
-    let mut incoming = vec![0usize; constants.len()];
-    let mut count = 0usize;
-    let mut edge = |owner: usize, value: Origin| -> Option<()> {
-        match value {
-            Leaf => {}
-            Unknown => return None,
-            Record(target) => {
-                if owner == target || count == MAX_EDGES { return None; }
-                count += 1;
-                edges.get_mut(owner)?.push(target);
-                *incoming.get_mut(target)? += 1;
-            }
-        }
-        Some(())
-    };
-    for f in &package.functions {
-        let slots = f.register_reps.as_deref().filter(|r| r.len() == f.registers)?;
-        let mut origins = vec![Unknown; f.registers];
-        let mut entries = vec![false; f.code.len()];
-        for op in &f.code {
-            if matches!(op.opcode, 14 | 15) { *entries.get_mut(op.c)? = true; }
-        }
-        for handler in &f.handlers { *entries.get_mut(handler.catch_pc)? = true; }
-        let stable = if entries.contains(&true) { stable_origins(f)? } else { Vec::new() };
-        for (pc, op) in f.code.iter().enumerate() {
-            if entries[pc] { origins.copy_from_slice(&stable); }
-            let read = |r: usize| match slots.get(r) {
-                Some(rep) if rep.managed() => origins.get(r).copied().unwrap_or(Unknown),
-                Some(_) => Leaf,
-                None => Unknown,
-            };
-            let mut store = |reg| match read(reg) {
-                Record(_) => { storage = true; Some(()) }
-                Leaf => Some(()),
-                Unknown => None,
-            };
-            let result = match op.opcode {
-                // The package predicate allows only scalar or immutable
-                // descriptor constants, none with an application edge.
-                0 => { constants.get(op.b)?; Leaf }
-                3 | 69 => read(op.b),
-                // The capture vector is immutable. Constants and closures
-                // with only leaf inputs cannot point back at the receiver.
-                // A CELL is never a leaf, even when its initial value is.
-                36 if super::arguments(op.c, f.registers)?.all(|r| read(r) == Leaf) => Leaf,
-                72 => {
-                    let Value::RecordLayout(layout) = constants.get(op.b)? else { return None; };
-                    let inputs = super::struct_inputs(op.c, f.registers)?;
-                    if inputs.len() != layout.len() + 1 { return None; }
-                    for input in inputs { edge(op.b, read(input))?; }
-                    Record(op.b)
-                }
-                39 => { store(op.b)?; Unknown }
-                82 => { store(op.c)?; Unknown }
-                55 if op.b == 219 => Leaf,
-                55 if matches!(op.b, 2 | 20 | 24) => {
-                    // Property setters store only their value. Accessor
-                    // descriptors store both callbacks. Never allow a record
-                    // here. In particular a real class stores a reference
-                    // back to the constructor on its own prototype.
-                    let args = super::arguments(op.c, f.registers)?;
-                    if !matches!((op.b, args.len()), (2, 3) | (20, 4 | 6) | (24, 6)) ||
-                        !args.skip(2).take(if op.b == 20 { 2 } else { 1 }).all(|r| read(r) == Leaf)
-                    {
-                        return None;
-                    }
-                    Unknown
-                }
-                55 if matches!(op.b, 6 | 9 | 11 | 162 | 168) => {
-                    let skip = if op.b == 11 { 3 } else { 1 };
-                    let args = super::arguments(op.c, f.registers)?;
-                    if args.len() < skip { return None; }
-                    for source in args.skip(skip) { store(source)?; }
-                    Unknown
-                }
-                74 if (op.c >> 16) & 255 == 13 => {
-                    let source = read(op.a);
-                    if !matches!(source, Leaf) {
-                        let Record(owner) = read(op.b) else { return None; };
-                        edge(owner, source)?;
-                    }
-                    Unknown
-                }
-                _ => Unknown,
-            };
-            if let Some(dst) = super::writes(op) { *origins.get_mut(dst)? = result; }
-        }
-    }
-
-    // Iterative topological elimination also detects cycles spanning cold
-    // branches, different functions and mutually recursive declarations.
-    let mut ready = incoming.iter().enumerate().filter_map(|(i, n)| (*n == 0).then_some(i)).collect::<Vec<_>>();
-    while let Some(owner) = ready.pop() {
-        for &target in &edges[owner] {
-            incoming[target] -= 1;
-            if incoming[target] == 0 { ready.push(target); }
-        }
-    }
-    incoming.iter().all(|n| *n == 0).then_some((storage, count != 0))
-}
-
-// With ordinary containers, new owners may reference only earlier values.
-// A subsequent write must remove an edge or store a verified scalar. This
-// excludes even a single unproved map key, array append or object write.
-#[cfg(not(target_os = "espidf"))]
-fn acyclic_data_instruction(
-    package: &super::Package, f: &super::Function, op: &super::Instruction,
-) -> bool {
-    let Some(slots) = f.register_reps.as_deref().filter(|r| r.len() == f.registers) else {
-        return false;
-    };
-    let leaf = |index: usize| slots.get(index).is_some_and(|r| !r.managed());
-    let stores = |skip| super::arguments(op.c, f.registers)
-        .is_some_and(|range| range.len() >= skip && range.skip(skip).all(leaf));
-    match op.opcode {
-        0..=18 | 23..=28 | 30..=33 | 35 | 48..=53 | 60 | 65..=70 => true,
-        // A closure snapshots existing owners in a fresh immutable capture
-        // vector. A new cell can likewise point only backwards. Exclude
-        // even one dynamic cell write anywhere, including a self-capturing
-        // function assigned after declaration. No promise, bound method,
-        // external callable or generator can enter this program.
-        36 => package.functions.get(op.b).is_some_and(|target| {
-            Some(op.b) != package.startup && !target.is_async && !target.is_generator
-                && super::arguments(op.c, f.registers)
-                    .is_some_and(|args| args.len() == target.captures)
-        }),
-        // Call windows, including an explicit receiver and spread arguments,
-        // introduce no persistent edge. The proof covers every callee.
-        37 | 38 | 40 | 56..=58 => true,
-        // A timer or frame roots its callback and returns a number. The
-        // proof covers the callback body, and no async function has a proof.
-        46 | 47 => true,
-        39 => leaf(op.b),
-        54 => acyclic_buffer(op.b),
-        55 => acyclic_numeric_value(op.b) || match op.b {
-            // set, push/unshift, splice and map/set insertion. Map keys
-            // are also owners. The leading receiver is never stored.
-            2 => (op.c >> 16) == 3 && stores(2),
-            // CLASS allocates a fresh owner pointing to its initializer,
-            // prototype and base. Its only write to an existing prototype
-            // is a scalar tag. DEFINE is proved separately, never implied.
-            26 => super::arguments(op.c, f.registers)
-                .is_some_and(|args| matches!(args.len(), 3 | 4)),
-            27..=29 | 218 => super::arguments(op.c, f.registers)
-                .is_some_and(|args| args.len() == 1),
-            6 | 9 | 162 | 168 => stores(1),
-            11 => stores(3),
-            // Fresh containers, scalar operations, reads, enumeration,
-            // removal and reordering cannot add an edge to an older owner.
-            0..=1 | 3..=5 | 7..=8 | 10 | 12..=16 | 18..=19 | 21 | 23 | 25
-            | 32..=44 | 47..=48 | 64..=79 | 96..=115 | 128..=129 | 132
-            | 160..=161 | 163..=167 | 169..=179 | 208..=217 => true,
-            _ => false,
-        },
-        72..=73 | 81 | 83..=84 => true,
-        // Scalar FIELD_SET enforces its own kind. Traced fields can also
-        // store the receiver itself, so check the source register (a).
-        74 => (op.c >> 16) & 255 != 13 || leaf(op.a),
-        82 => leaf(op.c),
-        _ => false,
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -479,7 +150,7 @@ pub struct MemoryStatistics {
 pub(super) struct State {
     // On the MCU an equivalent proof removes the collector at link time.
     #[cfg(not(target_os = "espidf"))]
-    pub(super) acyclic: bool,
+    pub(super) omission: Omission,
     attempted_at: u64,
     // Low word of the allocation count that ends the quiet window. Below it,
     // and with no request pending, the collection rule cannot start a
@@ -499,7 +170,7 @@ pub(super) struct State {
 type GcResult<T> = Result<T, &'static str>;
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 #[derive(Clone)]
-enum Node {
+pub(super) enum Node {
     Object(Rc<RefCell<values::Object>>),
     Array(Rc<RefCell<values::Array>>),
     Table(Rc<RefCell<collections::Table>>),
@@ -574,7 +245,7 @@ impl Node {
             Callable::IteratorMethod(_) => false,
         }
     }
-    fn value(value: &Value) -> Option<Self> {
+    pub(super) fn value(value: &Value) -> Option<Self> {
         Some(match value {
             #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
             Value::Generator(value) => Self::Generator(value.clone()),
@@ -589,7 +260,7 @@ impl Node {
             _ => return None,
         })
     }
-    fn key(&self) -> (u8, usize) {
+    pub(super) fn key(&self) -> (u8, usize) {
         match self {
             Self::Object(v) => (0, Rc::as_ptr(v) as usize),
             Self::Array(v) => (1, Rc::as_ptr(v) as usize),
@@ -620,7 +291,7 @@ impl Node {
     fn immutable(&self) -> bool {
         matches!(self, Self::Callable(_) | Self::Error(_))
     }
-    fn visit(&self, mut visitor: impl FnMut(Node) -> GcResult<()>) -> GcResult<bool> {
+    pub(super) fn visit(&self, mut visitor: impl FnMut(Node) -> GcResult<()>) -> GcResult<bool> {
         let mut value = |value: &Value| -> GcResult<()> {
             if let Some(node) = Self::value(value) {
                 visitor(node)?;
@@ -1097,8 +768,10 @@ impl NativeState {
     #[inline(always)]
     pub(super) fn gc_quiet(&self) -> bool {
         #[cfg(not(target_os = "espidf"))]
-        if self.gc.acyclic {
-            return true;
+        match self.gc.omission {
+            Omission::Retained => {}
+            Omission::Complete => return true,
+            Omission::Promises => return !self.gc_requested(),
         }
         let requests = self.values.gc_requested.0.get()
             + self.asynchronous.gc_requested.0.get()
@@ -1112,19 +785,16 @@ impl NativeState {
             .wrapping_add(self.generator_gc_stats().1 as u32)
     }
     #[inline(always)]
-    fn gc_requested(&self) -> bool {
-        self.values.gc_requested.0.get()
-            | self.asynchronous.gc_requested.0.get()
-            | self.buffers.gc_requested.0.get() != 0
-    }
-
-    #[inline(always)]
     pub(super) fn collect_cycles_if_needed(&mut self) -> bool {
         !self.gc_quiet() && self.collect_cycles_when_due()
     }
     #[cold]
     #[inline(never)]
     pub(super) fn collect_cycles_when_due(&mut self) -> bool {
+        #[cfg(not(target_os = "espidf"))]
+        if self.gc.omission != Omission::Retained {
+            return self.release_settled_promises();
+        }
         let allocations = self.gc_allocations();
         let count = self.tracked_gc_nodes();
         let containers = self.values.container_slots();
@@ -1185,15 +855,13 @@ impl NativeState {
     }
     pub(super) fn collect_cycles(&mut self) -> CollectionStats {
         #[cfg(not(target_os = "espidf"))]
-        if self.gc.acyclic {
+        if self.gc.omission != Omission::Retained {
             return CollectionStats::default();
         }
         self.gc.quiet_low = self.gc_low_allocations();
         self.gc.attempted_at = self.gc_allocations();
         self.gc.attempts = self.gc.attempts.saturating_add(1);
-        self.values.gc_requested.set(false);
-        self.asynchronous.gc_requested.set(false);
-        self.buffers.gc_requested.set(false);
+        self.clear_gc_requests();
         // Reclaimed cycles lower the exact figure; rescan at the next use.
         self.values.forget_storage_bound();
         let mut graph = Graph::default();
@@ -1229,20 +897,54 @@ impl NativeState {
         stats
     }
 }
-// Only the builder's proven acyclic subset selects this. Preserve
-// lifecycle cleanup and account for ordinary objects and startup.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector",
+    not(feature = "fixed-promise-pressure"))))]
+impl NativeState {
+    #[inline(always)]
+    fn gc_requested(&self) -> bool {
+        self.values.gc_requested.0.get()
+            | self.asynchronous.gc_requested.0.get()
+            | self.buffers.gc_requested.0.get() != 0
+    }
+    fn clear_gc_requests(&mut self) {
+        self.values.gc_requested.set(false);
+        self.asynchronous.gc_requested.set(false);
+        self.buffers.gc_requested.set(false);
+    }
+    // Without a collector, a settled promise that nothing else owns would
+    // keep its value until the next promise replaces it.
+    #[cfg(any(not(target_os = "espidf"), feature = "fixed-promise-pressure"))]
+    #[cold]
+    #[inline(never)]
+    fn release_settled_promises(&mut self) -> bool {
+        self.clear_gc_requests();
+        let released = self.asynchronous.release_settled_promises();
+        if released {
+            self.values.forget_storage_bound();
+        }
+        released
+    }
+}
+// Only the builder selects this, from the complete proof. Lifecycle cleanup
+// and the weak quota registries stay.
 #[cfg(all(target_os = "espidf", feature = "fixed-no-cycle-collector"))]
 impl NativeState {
     #[inline(always)]
     pub(super) fn gc_quiet(&self) -> bool {
+        #[cfg(feature = "fixed-promise-pressure")]
+        return !self.gc_requested();
+        #[cfg(not(feature = "fixed-promise-pressure"))]
         true
     }
     #[inline(always)]
     pub(super) fn collect_cycles_if_needed(&mut self) -> bool {
-        false
+        !self.gc_quiet() && self.collect_cycles_when_due()
     }
     #[inline(always)]
     pub(super) fn collect_cycles_when_due(&mut self) -> bool {
+        #[cfg(feature = "fixed-promise-pressure")]
+        return self.release_settled_promises();
+        #[cfg(not(feature = "fixed-promise-pressure"))]
         false
     }
 }
@@ -1355,9 +1057,14 @@ fn quiet_window_stays_open_until_a_managed_allocation_or_pressure() {
     native.asynchronous.gc_requested.set(false);
     native.buffers.gc_requested.set(true);
     assert!(!native.gc_quiet());
-    native.gc.acyclic = true;
+    // A complete omission ignores pressure. Promises keep the request open.
+    native.gc.omission = Omission::Complete;
     assert!(native.gc_quiet());
-    native.gc.acyclic = false;
+    native.gc.omission = Omission::Promises;
+    assert!(!native.gc_quiet());
+    assert!(!native.collect_cycles_if_needed());
+    assert!(native.gc_quiet());
+    native.gc.omission = Omission::Retained;
     native.buffers.gc_requested.set(false);
     let _promise = native.asynchronous.promise().unwrap();
     assert!(!native.gc_quiet());
