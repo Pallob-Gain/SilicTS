@@ -145,3 +145,56 @@ test('forwarded parameters agree in every executor', { timeout: 600000 }, t => r
 	later(); changed(4, false, 2.5, 'w');
 	for (const line of log) console.log(line);
 `));
+
+test('text loops and single characters agree in every executor', { timeout: 900000 }, t => run(t, `
+	${texts}
+	function reversed(text: string): string { let out = ''; for (const c of text) out = c + out; return out; }
+	function marked(text: string): string { let out = ''; for (let c of text) { if (c === 'b') c = 'B'; out += c + '.'; } return out; }
+	function count(text: string, part: string): i32 { let n = 0; for (const c of text) if (c === part) n++; return n; }
+	// The loop keeps the text it started with.
+	function replaced(text: string): string { let out = ''; for (const c of text) { text = c + text; out += c; } return out + text.length; }
+	function until(text: string): string {
+		let out = '';
+		outer: for (const c of text) { for (const d of 'l,') { if (c === d) continue outer; if (c === 'w') break outer; } out += c; }
+		return out;
+	}
+	function found(text: string): i32 { let at = 0; for (const c of text) { if (c === 'f') return at; at++; } return -1; }
+	function closures(text: string): string { const list: (() => string)[] = []; for (const c of text) list.push(() => c); return list.map(f => f()).join('|'); }
+	for (const text of texts) console.log(reversed(text), marked(text), count(text, 'a'), count(text, 'é'), count(text, '😀'), replaced(text), until(text), found(text), closures(text));
+	// Text without a character of two units can be read by index.
+	function indexed(text: string): string { let out = ''; for (let i = 0; i < text.length; i++) { const c = text[i]; if (c !== 'e') out += c; else out += '_'; } return out; }
+	function at(text: string): string { let out = ''; for (let i = -1; i <= text.length; i++) out += text.charAt(i) + '/'; return out; }
+	for (const text of texts) if (text.length !== 4) console.log(indexed(text), at(text));
+	function codes(from: i32, to: i32): string { let out = ''; for (let i = from; i < to; i++) out += String.fromCharCode(i); return out; }
+	function units(text: string): string { let out = ''; for (let i = 0; i < text.length; i++) out += String.fromCharCode(text.charCodeAt(i) + 1); return out; }
+	console.log(codes(32, 127), codes(120, 136), codes(65536 + 65, 65536 + 70), codes(-65471, -65466).length, units('HAL'), String.fromCharCode(104, 105));
+	const hex = '0123456789abcdef';
+	function byte(value: i32): string { return hex[value >> 4 & 15] + hex.charAt(value & 15); }
+	console.log(byte(0), byte(171), byte(255));
+	// One slot holds a short character, a long text and another character.
+	let mixed = '', trace = '';
+	for (let i = 0; i < 12; i++) { mixed = i % 3 === 0 ? long[i] : i % 3 === 1 ? long + i : 'é'; trace += mixed.length + mixed.slice(0, 1); }
+	console.log(trace);
+	const words = new Map<string, i32>();
+	for (const c of 'a banana') words.set(c, (words.get(c) ?? 0) + 1);
+	for (const [key, n] of words) console.log(key, n);
+	for (const c of 'x' + 1.5) console.log(c);
+	for (const c of '') console.log('never', c);
+	function* spelled(text: string): Generator<string, void, void> { for (const c of text) yield c; }
+	for (const c of spelled('aé😀')) console.log(c);
+	async function later(text: string): Promise<void> { let out = ''; for (const c of text) { await Promise.resolve(); out += c; } console.log(out); }
+	later('späte 😀');
+`, ir => {
+	for (const name of ['uvm_str_next', 'uvm_str_at', 'uvm_str_code']) assert.match(ir, new RegExp(`call i32 @${name}\\(`));
+}));
+
+for (const [name, text, body, trap] of [
+	['a character past the end', 'abc', 'for (let i = 0; i < 5; i++) out += text[i];', 'panic: index 3.0 outside sequence of length 3'],
+	['a character before the start', 'abc', 'for (let i = 1; i > -3; i--) out += text[i];', 'panic: index -1.0 outside sequence of length 3'],
+	['half of a surrogate pair', 'a😀b', 'for (let i = 0; i < text.length; i++) out += text[i];', 'operation produces an unpaired UTF-16 surrogate (unsupported)'],
+	['half of a pair from a code', 'abc', 'for (let i = 0xd7ff; i < 0xd802; i++) out += String.fromCharCode(i);', 'operation produces an unpaired UTF-16 surrogate (unsupported)'],
+]) test(`${name} fails at the same place`, { timeout: 600000 }, t => compareTyped(t, `
+	function read(text: string): string { let out = ''; ${body} return out; }
+	console.log('before');
+	try { console.log(read('${text}')); } catch { console.log('caught'); } finally { console.log('finally'); }
+`, ['before'], () => {}, trap));

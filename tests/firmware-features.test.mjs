@@ -787,6 +787,12 @@ test('fallible machine parsing links only the numeric parser', () => {
 	assert.deepEqual(firmwareComponents(app, { valueOperations: [225] }).cargoFeatures, []);
 });
 
+test('text loops link only the text cursor', () => {
+	const app = firmwareFeatures({ application: { display: null }, nativeImports: [] });
+	for (const op of [236, 237])
+		assert.deepEqual(firmwareComponents(app, { valueOperations: [op] }).cargoFeatures, ['text-cursor']);
+});
+
 test('compact arrays and typed pop keep native number list storage', () => {
 	const app = firmwareFeatures({ application: { display: null }, nativeImports: [] });
 	assert.deepEqual(firmwareComponents(app, {valueOperations: [5, 6, 7]}).cargoFeatures, []);

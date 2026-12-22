@@ -4386,6 +4386,19 @@ pub(super) fn emit(
     };
     let indexes = indexes::plan(program, function, analysis, single && !mixed_reads, produces_index);
     let number_keys = lookup::plan(function, analysis, single && !mixed_reads, produces_index);
+    // A slot that only ever holds one scalar kind owns nothing. Fixed code
+    // writes it in place. Any other destination needs the checked setter.
+    let publish = |out: &mut String, registers: &[usize], pc: usize| {
+        let layout = native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly);
+        let (direct, checked): (Vec<_>, Vec<_>) = registers.iter().copied()
+            .partition(|&r| layout.is_some() && spills::permanent(function, &analysis.kinds, r));
+        if let Some(layout) = layout {
+            spills::write_frame(out, function, &analysis.kinds, &direct, pc, layout);
+        }
+        if !checked.is_empty() || direct.is_empty() {
+            flush(out, &analysis.kinds, &checked, pc);
+        }
+    };
     let unit_indices = if analysis.native_strings && single {
         lookup::unit_indices(function, analysis)
     } else {
@@ -5031,23 +5044,9 @@ pub(super) fn emit(
                 .filter(|&r| Some(r) != direct_input && !insert.is_some_and(|site| site.argument(r))
                     && !constructors.temporary(pc, r)
                     && !indexed_read.is_some_and(|read| read.argument(r))).collect();
-            flush(out, &analysis.kinds, &dirty, pc);
+            publish(out, &dirty, pc);
         } else {
-            // A MOVE can be the last writeback before suspension, even
-            // when the move itself must still execute. Keep its PC, charge
-            // and exact spill set. Bound expansion for ordinary moves.
-            // A direct text join addresses the same slot right afterwards.
-            let direct = match function.blocks[pc].operation {
-                Operation::Value { opcode: 3, .. } =>
-                    analysis.suspends && (staged.redundant(pc) || dirty_at[pc].len() == 1),
-                Operation::Value { opcode: 4 | 17, .. } => direct_strings && dirty_at[pc].len() == 1,
-                _ => false,
-            }
-                && native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly)
-                    .is_some_and(|layout| spills::write_frame(out, function, &analysis.kinds, &dirty_at[pc], pc, layout));
-            if !direct {
-                flush(out, &analysis.kinds, &dirty_at[pc], pc);
-            }
+            publish(out, &dirty_at[pc], pc);
         }
         let gc_hint = polls.hint(pc);
         strips.acquire(out, &strip_input, pc);
@@ -5111,7 +5110,8 @@ pub(super) fn emit(
                 }
                 // Only dedicated ABI entries decode this operand. Never pass
                 // the hint to a generic operation or a package selector.
-                if direct_strings && matches!(opcode, 4 | 17) && string_add::emit(out, function, pc, xtensa, &next, &staged) {
+                if direct_strings && matches!(opcode, 4 | 17 | 55 | 81)
+                    && string_add::emit(out, function, pc, xtensa, &next, &staged, gc_hint) {
                     continue;
                 }
                 let gc_slot = a | gc_hint;

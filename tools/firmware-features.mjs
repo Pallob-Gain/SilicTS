@@ -851,6 +851,7 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 	if (valueOperations.includes(211)) cargoFeatures.push('string-switch');
 	if (valueOperations.includes(212) || valueOperations.includes(213) || valueOperations.includes(219)) cargoFeatures.push('number-lists');
 	if (valueOperations.some(op => op >= 226 && op <= 235)) cargoFeatures.push('numeric-parse');
+	if (valueOperations.some(op => op === 236 || op === 237)) cargoFeatures.push('text-cursor');
 	// Selector 225 is lastIndexOf, independent of the iterator protocol.
 	if (languageFeatures.includes('iterator-protocols') || valueOperations.some(operation => operation >= 220 && operation <= 224)) cargoFeatures.push('iterator-protocols');
 	if (languageFeatures.includes('generators')) cargoFeatures.push('generators');

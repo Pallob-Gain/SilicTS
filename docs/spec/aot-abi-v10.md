@@ -96,6 +96,26 @@ A fixed body can store one pending native operand of a join straight into its
 frame slot. The verifier must prove that this register only ever holds that
 scalar, so no old value needs a release.
 
+### Characters
+
+A fixed body reads one character without a runtime call. `uvm_str_at` serves
+an index and `charAt`, `uvm_str_code` serves `String.fromCharCode` with one
+integer of at most 32 bits, and `uvm_str_next` is one step of a text loop.
+`charCodeAt` reads its unit in place. An index is a UTF-16 position, so the
+first two need a text whose byte and unit counts are equal, or a unit below
+128. Every other input declines before a write, and the checked operation
+repeats the read. The checked operation also reports each trap.
+
+The result always fits inside of its slot. When the slot already holds one
+inline byte, only that byte and the hash change. Its charge is the same and
+it owns nothing. Every writer clears the unused inline bytes. All other old
+values go through the ordinary replacement above.
+
+A native scalar with a permanent frame slot is written there directly before
+a helper that needs the frame. The verifier must prove that the register only
+ever holds this scalar kind. Other slots use the setter, which releases an
+old owner.
+
 ### Results without a register
 
 A synchronous fixed body can end with

@@ -34,6 +34,6 @@ export async function verifyPrelude(record, header, expected, symbols) {
 	const current = await identity(expected);
 	if (record?.abi !== current.abi || record.layoutFingerprint !== current.layoutFingerprint ||
 		record.preludeSha256 !== current.preludeSha256) throw new Error('Native layout or prelude fingerprint mismatch');
-	if (/\b[A-Z]\s+uvm_(?:prelude_\w+|retain|release|sref_(?:retain|release)|sview_(?:of|eq_bytes)|str_eq(?:_lit)?|str_store|str_add|str_integer|fnv1a|units|fmt_[iu](?:32|64))\b/.test(symbols))
+	if (/\b[A-Z]\s+uvm_(?:prelude_\w+|retain|release|sref_(?:retain|release)|sview_(?:of|eq_bytes)|str_eq(?:_lit)?|str_store|str_add|str_at|str_code|str_next|str_integer|fnv1a|units|fmt_[iu](?:32|64))\b/.test(symbols))
 		throw new Error('A native prelude symbol escaped internalization');
 }

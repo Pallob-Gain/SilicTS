@@ -35,6 +35,9 @@ fn fixed_result(instruction: Instruction, constants: &[Value], states: &[Rep]) -
         55 if instruction.b == 211 => Rep::Primitive(1),
         // A bad receiver fails before assignment.
         55 if instruction.b == 218 => Rep::Number,
+        // The steps of a text loop: a UTF-8 length and one character.
+        55 if instruction.b == 236 => Rep::Primitive(6),
+        55 if instruction.b == 237 => Rep::String,
         // Includes native/indirect calls, untyped heap reads, closure
         // cells and yield. None of their payloads are trusted.
         _ => Rep::Dyn,
@@ -67,6 +70,13 @@ fn dependent_result(instruction: Instruction, reps: &[Option<Rep>]) -> Option<Re
             let result = reps[args.start + 1]?;
             return Some(match result {
                 Rep::Number | Rep::Primitive(1..=9) => result,
+                _ => Rep::Dyn,
+            });
+        }
+        // A checked read of a string produces a string of one unit.
+        81 => {
+            return Some(match reps[instruction.b]? {
+                Rep::String => Rep::String,
                 _ => Rep::Dyn,
             });
         }
@@ -157,7 +167,7 @@ fn derive_registers(
                 }
             }
             33 => proof.merge(destination, previous[instruction.b].result),
-            42 => proof.users[instruction.b].push(pc),
+            42 | 81 => proof.users[instruction.b].push(pc),
             // A successful pop produces exactly the checked fallback lane.
             55 if instruction.b == 213 => {
                 let args = arguments(instruction.c, function.registers)

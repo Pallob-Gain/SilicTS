@@ -156,11 +156,20 @@ pub(super) fn refine(f: &Function, a: &mut Analysis, eligible: &[bool]) {
     a.dirty_at = result;
 }
 
-/// At an existing async spill boundary, write the complete dirty set
-/// directly to the frame only when every old physical value is storage-free.
-/// A private native kind alone cannot prove that. Use the
-/// verifier's whole-register fact, which includes earlier definitions,
+/// Whether every value that the slot of a native local ever holds is a
+/// scalar of its own kind. A private native kind alone cannot prove that. Use
+/// the verifier's whole-register fact, which includes earlier definitions,
 /// implicit writes and alternate entries. Exclude argument windows.
+pub(super) fn permanent(f: &Function, kinds: &[Kind], r: usize) -> bool {
+    let kind = match kinds[r] {
+        Kind::UInt32 => Kind::Number,
+        kind => kind,
+    };
+    r >= f.arity && kind.native() && super::verified_kind(f, r) == Some(kind)
+}
+
+/// Write the complete dirty set directly to the frame, only when every slot
+/// is a permanent scalar.
 pub(super) fn write_frame(
     out: &mut String,
     f: &Function,
@@ -169,13 +178,7 @@ pub(super) fn write_frame(
     pc: usize,
     layout: uvm_runtime::kernel::layout::Layout10,
 ) -> bool {
-    if registers.is_empty() || !registers.iter().all(|&r| {
-        let kind = match kinds[r] {
-            Kind::UInt32 => Kind::Number,
-            kind => kind,
-        };
-        r >= f.arity && kind.native() && super::verified_kind(f, r) == Some(kind)
-    }) {
+    if registers.is_empty() || !registers.iter().all(|&r| permanent(f, kinds, r)) {
         return false;
     }
     // No calls or collection points during these writes. Fetch the

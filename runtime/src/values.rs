@@ -332,6 +332,10 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         226..=233 => matches!(count, 1 | 2),
         #[cfg(any(not(target_os = "espidf"), feature = "numeric-parse"))]
         234 | 235 => count == 1,
+        #[cfg(any(not(target_os = "espidf"), feature = "text-cursor"))]
+        236 => count == 1,
+        #[cfg(any(not(target_os = "espidf"), feature = "text-cursor"))]
+        237 => count == 2,
         207 => count == 1,
         208 | 220..=224 => count == 1,
         0
@@ -441,7 +445,7 @@ pub(super) fn needs_storage_budget(op: usize) -> bool {
         1 | 3 | 7 | 8 | 12..=15 | 18 | 19 | 21..=23 | 25 | 27..=29
             | 31..=44 | 46..=48 | 64..=75 | 77..=79 | 96..=115 | 128
             | 130..=131 | 133..=139
-            | 161 | 163..=166 | 169..=172 | 175..=179 | 211 | 213 | 215 | 217 | 218 | 226..=235
+            | 161 | 163..=166 | 169..=172 | 175..=179 | 211 | 213 | 215 | 217 | 218 | 226..=237
     )
 }
 
@@ -1970,6 +1974,8 @@ impl Registry {
             225 => machine_search(op, args)?,
             #[cfg(any(not(target_os = "espidf"), feature = "numeric-parse"))]
             226..=235 => super::primitives::parse_value((op - 225) as u8, args)?,
+            #[cfg(any(not(target_os = "espidf"), feature = "text-cursor"))]
+            236 | 237 => text_cursor(op, args)?,
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-object-new")))]
             0 => self.new_object(
                 match args[0] {
@@ -2879,6 +2885,22 @@ fn unit_at(text: &crate::Str, index: usize) -> Option<u16> {
     } else {
         text.encode_utf16().nth(index)
     }
+}
+
+/// The internal steps of a loop over the characters of a string. Selector
+/// 236 is the UTF-8 length and 237 the character at a byte offset, which
+/// must be a character boundary inside of the text.
+#[cfg(any(not(target_os = "espidf"), feature = "text-cursor"))]
+fn text_cursor(op: usize, args: &[&Value]) -> Result<Value> {
+    let Value::String(text) = args[0] else { return Err("expected a string".into()) };
+    if op == 236 { return Ok(Value::from(text.len() as i32)); }
+    let start = match args[1] {
+        Value::Primitive(6, bits) => bits.unpack(6).integer_index(),
+        _ => None,
+    };
+    let rest = start.and_then(|start| text.get(start..)).unwrap_or("");
+    let character = rest.chars().next().ok_or("expected a character boundary inside of the string")?;
+    Ok(Value::String(rest[..character.len_utf8()].into()))
 }
 
 fn unit_value(unit: u16) -> Result<Value> {
@@ -4012,6 +4034,30 @@ mod tests {
         r.operation(op, &args.iter().collect::<Vec<_>>(), 0)
             .unwrap()
     }
+    #[test]
+    fn a_text_cursor_steps_over_whole_characters() {
+        let mut r = Registry::default();
+        let at = |offset: i32| Value::from(offset);
+        for text in ["", "a", "a\u{e9}\u{65e5}\u{1f600}b", "a longer text with its own record \u{e9}"] {
+            let source = s(text);
+            assert_eq!(run(&mut r, 236, &[source.clone()]), at(text.len() as i32));
+            let mut offset = 0;
+            for c in text.chars() {
+                for inside in 1..c.len_utf8() {
+                    assert!(r.operation(237, &[&source, &at((offset + inside) as i32)], 0).is_err());
+                }
+                assert_eq!(run(&mut r, 237, &[source.clone(), at(offset as i32)]), s(&c.to_string()));
+                offset += c.len_utf8();
+            }
+            for outside in [text.len() as i32, text.len() as i32 + 1, -1, i32::MIN, i32::MAX] {
+                assert!(r.operation(237, &[&source, &at(outside)], 0).is_err());
+            }
+            assert!(r.operation(237, &[&source, &n(0.0)], 0).is_err());
+        }
+        assert!(r.operation(236, &[&n(1.0)], 0).is_err());
+        assert!(r.operation(237, &[&n(1.0), &at(0)], 0).is_err());
+    }
+
     #[test]
     fn mixed_inline_record_keeps_scalar_and_root_in_owner_across_alias_writes() {
         use crate::record_layout::{Layout, LayoutRef};

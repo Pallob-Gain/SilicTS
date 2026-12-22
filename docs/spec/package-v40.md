@@ -126,7 +126,9 @@ The following table overrides the corresponding UVM38 rules.
 | 55 | `b = 164, 170, 175, 176, 177` Map and Set delete, collection type tests | Bool |
 | 55 | `b = 14, 34, 36` array join, typeof, String conversion | String |
 | 55 | `b = 65, 67, 68, 73, 74, 75, 77, 78, 79` charAt, slice, substring, trim, case changes, replace, repeat, fromCharCode | String |
-| 55 | `b = 64, 69` string length, indexOf | `i32` |
+| 55 | `b = 64, 69, 236` string length, indexOf, UTF-8 length | `i32` |
+| 55 | `b = 237` character at a UTF-8 offset | String |
+| 81 | Direct index of a register proven to be a String | String |
 | 55 | `b = 66` charCodeAt | `u16` |
 | 55 | `b = 110, 111` imul, clz32 | `i32` |
 | 55 | `b = 166, 172, 201` Map and Set sizes, RegExp search | `i32` |
@@ -310,3 +312,17 @@ the optional result until a successful presence check. See the
 The source compiler can replace pure literal inputs with the exact constant.
 Dynamic inputs select the numeric parser at link time. The integer path never
 uses a binary64 intermediate. The binary32 path rounds directly to its target.
+
+### Text cursors
+
+Selectors 236 and 237 step through the characters of a string. The compiler
+emits them for `for (const c of text)` when the source has the type `string`.
+No application call names them. The loop holds the string, a byte offset and
+the byte length, so it creates no iterator. It keeps the string it started
+with when the body assigns the variable.
+
+236 takes a string and returns its UTF-8 length as an `i32`. 237 takes a
+string and an `i32` byte offset. It returns the character that starts at this
+offset. An offset outside of the string or inside of a character traps. The
+next offset adds the UTF-8 length of the returned character. Firmware links
+both only with the `text-cursor` feature, which reachable instructions select.

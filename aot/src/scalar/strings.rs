@@ -32,7 +32,8 @@ pub(super) enum Guard { None, Left, Right, Both }
 #[derive(Clone, Copy)]
 pub(super) enum Read {
     Equal { left: usize, right: usize, guard: Guard },
-    Length { input: usize, poll: bool, machine: bool },
+    /// UTF-16 units, or UTF-8 bytes for the text cursor.
+    Length { input: usize, poll: bool, machine: bool, bytes: bool },
     /// Test the live tag of a slot. Bit n of the mask accepts representation
     /// n, and bit 0 every value without a scalar representation.
     Kind { input: usize, mask: usize },
@@ -93,9 +94,11 @@ pub(super) fn read(function: &Function, op: Operation) -> Option<Read> {
             Some(Read::Checked { name: "value_op", b, c }),
         Operation::Value { opcode: 55, b: 64, c, .. }
             if c >> 16 == 1 && tag(c & 0xffff) == Some(3) =>
-            Some(Read::Length { input: c & 0xffff, poll: true, machine }),
+            Some(Read::Length { input: c & 0xffff, poll: true, machine, bytes: false }),
+        Operation::Value { opcode: 55, b: 236, c, .. } if machine && c >> 16 == 1 && tag(c & 0xffff) == Some(3) =>
+            Some(Read::Length { input: c & 0xffff, poll: true, machine, bytes: true }),
         Operation::Value { opcode: 84, b, c: 0, .. } if tag(b) == Some(3) =>
-            Some(Read::Length { input: b, poll: false, machine }),
+            Some(Read::Length { input: b, poll: false, machine, bytes: false }),
         _ => None,
     }
 }
@@ -310,7 +313,7 @@ eq_other_{pc}:
             }
             // `unit` emits this read. It also needs the kind of the index.
             Self::Unit { .. } => unreachable!(),
-            Self::Length { input, poll, machine } => {
+            Self::Length { input, poll, machine, bytes } => {
                 if poll && gc_hint == 0 {
                     out.push_str("  call void @uvm_aot_collect_if_due(ptr %ctx)\n");
                 }
@@ -318,18 +321,25 @@ eq_other_{pc}:
                 let register = slot(out, &label, input, xtensa);
                 let payload = sref(out, &label, &register, xtensa);
                 // v10 inline values store UTF-16 units in the high nibble
-                // of byte zero. An inline word is never a record address.
+                // of byte zero and the byte length in bits 1 to 3. An inline
+                // word is never a record address.
+                let small = if bytes {
+                    format!("  %str_shift_{pc} = lshr i8 %str_first_{pc}, 1\n  %str_nibble_{pc} = and i8 %str_shift_{pc}, 7")
+                } else {
+                    format!("  %str_nibble_{pc} = lshr i8 %str_first_{pc}, 4")
+                };
+                let field = if bytes { 1 } else { 2 };
                 writeln!(out, "  %str_first_{pc} = load i8, ptr {payload}, align 1
   %str_tag_{pc} = and i8 %str_first_{pc}, 1
   %str_short_{pc} = icmp ne i8 %str_tag_{pc}, 0
   br i1 %str_short_{pc}, label %str_inline_{pc}, label %str_record_{pc}
 str_inline_{pc}:
-  %str_nibble_{pc} = lshr i8 %str_first_{pc}, 4
+{small}
   %str_small_{pc} = zext i8 %str_nibble_{pc} to i32
   br label %str_count_{pc}
 str_record_{pc}:
   %str_header_{pc} = load ptr, ptr {payload}, align 4
-  %str_units_ptr_{pc} = getelementptr %uvm_str, ptr %str_header_{pc}, i32 0, i32 2
+  %str_units_ptr_{pc} = getelementptr %uvm_str, ptr %str_header_{pc}, i32 0, i32 {field}
   %str_long_{pc} = load i32, ptr %str_units_ptr_{pc}, align 4
   br label %str_count_{pc}
 str_count_{pc}:
