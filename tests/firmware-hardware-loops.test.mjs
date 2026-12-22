@@ -118,6 +118,10 @@ test('a split loop with two arms moves into its range', () => {
 	assert.ok(result.startsWith('\t.p2align\t2\nf:\n') && result.endsWith('.Lfunc_end3:\n\t.size\tf, .Lfunc_end3-f\n'));
 	assert.deepEqual(layoutHardwareLoops(result), { text: result, joined: 0, skipped: 0 });
 	assert.deepEqual(layoutHardwareLoops(module(arms).replaceAll('\n', '\r\n')).text, result);
+	// Other loops of the function, also very short ones, do not matter.
+	const short = [1, 2, 3, 4].flatMap(n => ['loop a8, .LS' + n, 'addi.n a3, a3, 1', `.LS${n}:`]);
+	assert.deepEqual(arrange([...arms.slice(0, 1), ...short, ...arms.slice(1)]), { joined: 1, skipped: 0,
+		body: [...arrange(arms).body.slice(0, 1), ...short, ...arrange(arms).body.slice(1)] });
 });
 
 test('an early exit leaves a joined loop without another pass', () => {

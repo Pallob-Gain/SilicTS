@@ -118,7 +118,8 @@ function inReach(body) {
 	return code.every(ins => {
 		if (!known(ins.op)) return true;
 		const [first, last] = reach(ins.op), distance = labels.get(target(ins)) - ins.at;
-		return distance - slack >= first && distance + slack <= last;
+		const farthest = distance + Math.sign(distance) * slack;
+		return farthest >= first && farthest <= last;
 	});
 }
 
