@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { findClang } from '../tools/aot.mjs';
 import { analyzeControl, controlJob } from '../tools/board-kit-controls.mjs';
-import { readReference, referenceControls, referenceSuite, referenceSuites, referenceVariants } from '../tools/board-kit-references.mjs';
+import { readReference, referenceControls, referenceSuite, referenceSuites, referenceVariantNames } from '../tools/board-kit-references.mjs';
 
 const directory = mkdtempSync(join(tmpdir(), 'silicts-floors-'));
 test.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -32,7 +32,7 @@ function build(name, variant, defines = []) {
 	return output;
 }
 
-for (const name of Object.keys(referenceSuites)) for (const variant of Object.keys(referenceVariants))
+for (const name of Object.keys(referenceSuites)) for (const variant of referenceVariantNames(name))
 	test(name + ' ' + variant + ' reference verifies 27 rounds of the exact case list', options, () => {
 		const result = spawnSync(build(name, variant), { windowsHide: true, timeout: 30000 });
 		assert.equal(result.status, 0, String(result.stdout).slice(-200));
@@ -43,7 +43,7 @@ for (const name of Object.keys(referenceSuites)) for (const variant of Object.ke
 		assert.throws(() => readReference(result.stdout, name, variant), /instead of CYC 1/);
 	});
 
-for (const name of Object.keys(referenceControls)) for (const variant of Object.keys(referenceVariants))
+for (const name of Object.keys(referenceControls)) for (const variant of referenceVariantNames(name))
 	test(name + ' ' + variant + ' control reference matches the results of the board kit', options, () => {
 		const result = spawnSync(build(name, variant), { windowsHide: true, timeout: 30000 });
 		assert.equal(result.status, 0, String(result.stdout).slice(-200));

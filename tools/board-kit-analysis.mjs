@@ -280,10 +280,10 @@ function renderRoadmap(lines, { byStage, historical, referenced = [], simulated 
 		lines.push('| ' + [stage, met, measured, total, missed.join(', ') || '—', missing.join(', ') || '—'].join(' | ') + ' |');
 	}
 	if (referenced.length) {
-		lines.push('', '### NG1 3× comparisons', '', 'These use the C reference of this report and stay outside all limit counts.',
-			'', '| Case | Candidate / C | Within 3× |', '|---|---:|---|');
+		lines.push('', '### Comparisons with measured C', '', 'These use the C reference of this report and stay outside all limit counts.',
+			'', '| Case | Candidate / C | Goal | Met |', '|---|---:|---:|---|');
 		for (const row of referenced)
-			lines.push('| ' + [row.case, fmt(row.ratio), row.met ? 'yes' : 'no'].join(' | ') + ' |');
+			lines.push('| ' + [row.case, fmt(row.ratio), row.goal, row.met ? 'yes' : 'no'].join(' | ') + ' |');
 	}
 	if (historical.length) {
 		lines.push('', '### NG1 historical 3× comparisons', '',

@@ -53,6 +53,13 @@ test('a simulated C reference never decides whether a stringify limit was met', 
 		const text = renderReport({ board: 'COM46', passed: true, suites: [], gates: [], flags: [], drift: [], diagnostics: {}, controls: {}, roadmap });
 		assert.match(text, /### Simulated C references[\s\S]*excluded from all limit counts[\s\S]*json:json-encode-32B/);
 	}
+	// A C image from the same session replaces the simulation and decides the goal.
+	for (const [cycles, met] of [[1500, true], [1501, false]]) {
+		const roadmap = roadmapCoverage([], { json: { cases: { 'json-encode-32B': { cycles } } } }, { json: { c: { 'json-encode-32B': 1000 } } });
+		assert.deepEqual(roadmap.simulated, []);
+		assert.deepEqual(roadmap.referenced, [{ case: 'json:json-encode-32B', ratio: cycles / 1000, goal: 1.5, met }]);
+		assert.deepEqual(roadmap.byStage, none.byStage);
+	}
 	for (const cycles of [null, 0, NaN])
 		assert.deepEqual(roadmapCoverage([], { json: { cases: { 'json-encode-32B': { cycles } } } }).simulated, []);
 });

@@ -262,7 +262,7 @@ export function analyze(config, dir, separate) {
 		} else if (standalone) report.controls[entry] = analyzeControl(bytes, entry);
 		else report.diagnostics[entry] = analyzeProfile(bytes, entry);
 	}
-	report.roadmap = roadmapCoverage(report.suites, report.controls);
+	report.roadmap = roadmapCoverage(report.suites, report.controls, report.references?.controls);
 	if (data.placement) {
 		const suite = config.suites.find(s => s.name === 'async');
 		report.placement = compareSuite(suite, data.placement);

@@ -18,7 +18,7 @@ import { resolveFirmwareOptions } from './firmware-options.mjs';
 import { firmwareMacroPrefixCmake, firmwarePathPrefixes } from './firmware-paths.mjs';
 import { assertFirmwareOutputPath, prepareFirmwareDirectory } from './firmware-validation.mjs';
 import { validateFirmwareImageHash, validateFirmwareImageIntegrityConfig } from './firmware-package-policy.mjs';
-import { parseReferenceId, referenceId, referenceSuite, referenceSuites, referenceVariants } from './board-kit-references.mjs';
+import { parseReferenceId, referenceId, referenceSuite, referenceSuites, referenceVariantNames } from './board-kit-references.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const floors = join(root, 'examples', 'benchmark', 'floors');
@@ -223,7 +223,7 @@ async function main() {
 		setup: { type: 'boolean' }, jobs: { type: 'string' },
 	} });
 	if (command === 'build') {
-		const pinned = Object.keys(referenceSuites).flatMap(name => Object.keys(referenceVariants).map(variant => name + '-' + variant));
+		const pinned = Object.keys(referenceSuites).flatMap(name => referenceVariantNames(name).map(variant => name + '-' + variant));
 		const ids = rest.length ? rest : pinned;
 		const jobs = Number(values.jobs ?? 4);
 		if (!Number.isInteger(jobs) || jobs < 1 || jobs > 32) throw new Error('--jobs must be within 1..32');

@@ -40,6 +40,9 @@ test('a board reference needs its label, exact rows, cycles and 27 rounds', () =
 		assert.throws(() => analyzeReference(text.replace(from, to), 'async-cpp-int'), undefined, from);
 	assert.throws(() => readReference(text.replaceAll(/CYC .*\r\n/g, ''), 'async', 'cpp-int'), /CYC/);
 	assert.throws(() => analyzeReference(text, 'async-rust'), /Unknown reference/);
+	// The JSON messages have a C port only.
+	assert.deepEqual(referenceJobs(['json']).map(job => job.reference), ['json-c']);
+	assert.throws(() => analyzeReference(text, 'json-cpp-int'), /Unknown reference/);
 });
 
 test('references fill the floor columns and keep forced rows out of every ratio', () => {
@@ -79,7 +82,7 @@ test('references fill the floor columns and keep forced rows out of every ratio'
 	// Seven nearly empty rows count in the first mean only.
 	assert.deepEqual([report.suites[0].floors.c.count, report.suites[0].floors.c.working.count], [25, 18]);
 	assert.match(text, /c ratios for 25 cases .* Without the hoisted cases, whose loops are nearly empty, .* for 18\./);
-	assert.match(text, /NG1 3× comparisons/);
+	assert.match(text, /Comparisons with measured C/);
 	assert.doesNotMatch(text, /Historical C estimate/);
 	assert.match(renderReport({ ...report, references: { ...report.references, sameSession: false } }), /outside this session/);
 });

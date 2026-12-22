@@ -51,6 +51,7 @@ export const referenceControls = {
 	records: { cxx: 'c++17' },
 	'typed-memory': { cxx: 'c++17' },
 	'json-stringify': { cxx: 'c++17' },
+	json: { variants: ['c'] },
 };
 
 export const referenceVariants = {
@@ -59,10 +60,20 @@ export const referenceVariants = {
 	'cpp-double': { column: 'cppDouble', source: '.cpp', defines: ['VARY_DOUBLE_COUNTERS'] },
 };
 
-export function referenceSuite(name, variant) {
+function findSuite(name) {
 	const suite = [referenceSuites, referenceControls].find(list => Object.hasOwn(list, name))?.[name];
 	if (!suite) throw new Error('Unknown reference suite ' + name);
-	if (!Object.hasOwn(referenceVariants, variant)) throw new Error('Unknown reference variant ' + variant);
+	return suite;
+}
+
+// Every port of one suite or control. Most have all three.
+export function referenceVariantNames(name) {
+	return findSuite(name).variants ?? Object.keys(referenceVariants);
+}
+
+export function referenceSuite(name, variant) {
+	const suite = findSuite(name);
+	if (!referenceVariantNames(name).includes(variant)) throw new Error('Unknown reference variant ' + variant);
 	return { ...suite, ...referenceVariants[variant] };
 }
 
@@ -74,7 +85,7 @@ export function referenceId(name, variant) {
 
 export function parseReferenceId(id) {
 	for (const name of [...Object.keys(referenceSuites), ...Object.keys(referenceControls)])
-		for (const variant of Object.keys(referenceVariants)) if (id === name + '-' + variant) return { name, variant };
+		for (const variant of referenceVariantNames(name)) if (id === name + '-' + variant) return { name, variant };
 	throw new Error('Unknown reference ' + id);
 }
 
@@ -110,7 +121,7 @@ export function referenceSource(name, variant) {
 /** Board jobs for every variant of the selected suites and controls. */
 export function referenceJobs(names) {
 	if (!Array.isArray(names) || new Set(names).size !== names.length) throw new Error('Expected unique reference suites');
-	return names.flatMap(name => Object.keys(referenceVariants).map(variant => {
+	return names.flatMap(name => referenceVariantNames(name).map(variant => {
 		const reference = referenceId(name, variant), { cases, forced = [] } = referenceSuite(name, variant);
 		const capture = cases ? { rounds: [2, REFERENCE_ROUNDS], prefix: 'BENCH', timeoutSec: 300,
 			cases: [...cases, ...forced], final: 'ROUNDEND ' + REFERENCE_ROUNDS } : controlJob(name).capture;

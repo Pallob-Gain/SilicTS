@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "label.h"
 
 #ifdef ESP_PLATFORM
 #include "esp_timer.h"
@@ -57,8 +58,10 @@ static span_t start(void) {
 }
 
 static span_t stop(span_t t) {
+	// Both counts include one clock read, as in floor.h.
+	const int64_t end = micros();
 	t.cycles = cycles() - t.cycles;
-	t.us = micros() - t.us;
+	t.us = end - t.us;
 	return t;
 }
 
@@ -290,6 +293,7 @@ int main(void) {
 		{996, "telemetry ", "json-encode-1024B", "json-decode-1024B"},
 		{100, "say \"hi\"\n\tC:\\tmp ", "json-encode-escaped", NULL},
 	};
+	print_label("json");
 	for (int round = 1; round <= 27; ++round) {
 		device_t rows[ROWS];
 		for (size_t i = 0; i < sizeof sizes / sizeof *sizes; ++i) {

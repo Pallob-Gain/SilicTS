@@ -48,15 +48,16 @@ const estimates = { 'byte-scan': 0.018, 'stepped-int16-sum': 0.068, 'pcm-level':
 
 // Typed stringify aims at 1.5 times the C reference in floors/json.c. These
 // cycles per message come from an instruction-level simulation of its speed
-// build, so no board reading can meet or miss a limit derived from them.
-// Move the cases into the table above after a board capture of that program.
+// build, so no board reading can meet or miss a limit derived from them. A
+// session that also runs that program compares with its measured cycles.
+const STRINGIFY_GOAL = 1.5;
 const simulatedReferences = {
 	'json:json-encode-32B': 1532, 'json:json-encode-128B': 2045, 'json:json-encode-1024B': 6410,
 	'json:json-encode-escaped': 5063, 'json:json-encode-literal': 1525,
 };
 
 // Stand-alone controls have one image, so their readings are the candidate.
-export function roadmapCoverage(suites, controls = {}) {
+export function roadmapCoverage(suites, controls = {}, references = {}) {
 	const named = new Map(Object.entries(controls).map(([name, { cases }]) =>
 		[name, Object.fromEntries(Object.entries(cases).map(([key, row]) => [key, { candidate: row }]))]));
 	for (const suite of suites) named.set(suite.name, suite.cases);
@@ -75,7 +76,7 @@ export function roadmapCoverage(suites, controls = {}) {
 	for (const [key, estimateUs] of Object.entries(estimates)) {
 		const row = named.get('main')?.[key], actualUs = row?.candidate.inclusive;
 		const ratio = row?.floors?.c?.candidate;
-		if (Number.isFinite(ratio)) referenced.push({ case: key, ratio, met: ratio <= 3 });
+		if (Number.isFinite(ratio)) referenced.push({ case: key, ratio, goal: 3, met: ratio <= 3 });
 		else if (Number.isFinite(actualUs) && actualUs > 0)
 			historical.push({ case: key, estimateUs, actualUs, ratio: actualUs / estimateUs, met: actualUs <= 3 * estimateUs });
 	}
@@ -83,7 +84,10 @@ export function roadmapCoverage(suites, controls = {}) {
 	for (const [id, reference] of Object.entries(simulatedReferences)) {
 		const [suite, key] = id.split(':');
 		const actual = named.get(suite)?.[key]?.candidate.cycles;
-		if (Number.isFinite(actual) && actual > 0) simulated.push({ case: id, reference, actual, ratio: actual / reference });
+		if (!Number.isFinite(actual) || actual <= 0) continue;
+		const ratio = actual / references[suite]?.c?.[key];
+		if (Number.isFinite(ratio)) referenced.push({ case: id, ratio, goal: STRINGIFY_GOAL, met: ratio <= STRINGIFY_GOAL });
+		else simulated.push({ case: id, reference, actual, ratio: actual / reference });
 	}
 	return { byStage, historical, referenced, simulated };
 }
