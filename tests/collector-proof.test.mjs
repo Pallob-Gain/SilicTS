@@ -49,7 +49,7 @@ const batches = {
 	cells: ['() => int', 100, 'pair(i)'],
 	generators: ['Generator<int, void, void>', 200, 'count(i)'],
 	containers: ['int[][]', 450, 'rows(i)'],
-	text: ['string', 40, "('x' + String(i)).repeat(10000)"],
+	text: ['string', 90, "('x' + String(i)).repeat(10000)"],
 };
 const pressure = Object.entries(batches).map(([name, [type, count, value]]) => `
 async function ${name}Batch(): Promise<(${type})[]> {
