@@ -50,6 +50,19 @@ the host. Keep the host responsive while a session runs.
   widget plans, partial feature records, touch inferred from the board,
   the `legacy-fonts` feature and the unused numeric comparison tool.
   Tests that accepted old manifests now expect a rejection.
+  The uploader also requires the hardware, flash size and storage
+  records.
+- NG10 comparisons. The pinned suites and the board controls have C and
+  C++ ports in `examples/benchmark/floors`, built as minimal ESP-IDF
+  images by `tools/reference-firmware.mjs`. The board kit runs them in
+  the same session and fills the reference columns. The notes in
+  `suites.md` list the rows where SilicTS folds the work; there the
+  plain port folds it too and a forced row shows the full cost. New
+  controls cover JSON rows, records, typed memory and JSON output.
+  Buffer and a silent Music player are accepted workloads. A Wi-Fi
+  Server fixture would need an SDK change. Not yet run on the board.
+- The `--legacy-lowering` option and its emitter path are removed.
+  Emitter output for the pinned suites is byte-identical.
 
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
