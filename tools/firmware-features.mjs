@@ -806,6 +806,75 @@ export function validateFirmwareManifestRecords(manifest, description) {
 	requireRecords(required.filter(name => manifest[name] === undefined));
 }
 
+/**
+ * Every Cargo feature of platforms/esp32s3 for one build, with the verified
+ * selections that the manifest records. `llvm` is the emitted IR of a fixed
+ * image. A VM build has neither IR nor lowering metadata and omits nothing.
+ */
+export function firmwareCargoSelection({ mode = 'aot', profile = 'default', panicSites = 'device', diagnosticFeatures = [],
+	description, features = firmwareFeatures(description), guiWidgets = null, lowering, llvm = '', ownerTurn, asyncHot,
+	nativeLibraries = [], project, policies = [], audioDecoders, videoDecoder }) {
+	const fixed = mode === 'aot';
+	const nativeImports = description.nativeImports ?? [];
+	const cargoFeatures = [...diagnosticFeatures];
+	if (fixed) cargoFeatures.push('fixed-aot');
+	if (panicSites === 'host') cargoFeatures.push('host-panic-sites');
+	if (fixed && description.asyncCheckpoints === true) cargoFeatures.push('async-idle-ack');
+	if (guiWidgets?.canvas2d) cargoFeatures.push('canvas2d');
+	// Native control configuration is decoded only for packages that have one.
+	if (guiWidgets?.nativeControls) cargoFeatures.push('native-controls');
+	cargoFeatures.push(...firmwareComponents(features, { nativeImports, lowering, nativeDataProof: description.nativeDataProof,
+		valueOperations: description.valueOperations ?? [], languageFeatures: description.languageFeatures ?? [],
+		project, policies, audioDecoders, videoDecoder }).cargoFeatures);
+	if (fixed) cargoFeatures.push(...firmwareBlockReuse(profile, cargoFeatures));
+	if (fixed && profile !== 'speed' && cargoFeatures.includes('packed-records') && firmwareUsesScalarPages(llvm)) cargoFeatures.push('scalar-pages');
+	const keepsLists = fixed && firmwareUsesFlashLists(llvm);
+	if (keepsLists) cargoFeatures.push('flash-lists');
+	if (asyncHot) cargoFeatures.push('async-hot-path');
+	cargoFeatures.push(...firmwareFixedObjectFeatures(lowering, description.valueOperations));
+	cargoFeatures.push(...firmwareFixedValueFeatures(lowering, description.valueOperations, description.languageFeatures));
+	const machineLibm = fixed ? firmwareMachineLibm(lowering, description.machineLibm) : undefined;
+	if (machineLibm) cargoFeatures.push(...machineLibm.omitted);
+	const cycleCollector = firmwareCycleCollector(lowering, description, nativeLibraries);
+	cargoFeatures.push(...firmwareCycleCollectorFeatures(cycleCollector));
+	const collectorLeaves = firmwareCollectorLeaves(lowering, description, nativeLibraries);
+	for (const group of collectorLeaves) cargoFeatures.push('fixed-leaf-' + group);
+	// Readers of package sections the verified image proves absent accept only
+	// that absence (runtime/src/fixed_sections.rs).
+	const fixedSections = firmwareFixedSections(lowering, description);
+	cargoFeatures.push(...firmwareFixedSectionFeatures(fixedSections));
+	const ioSelection = firmwareIoSelection(lowering, description, nativeLibraries);
+	const ownerJobs = firmwareOwnerJobs(lowering, description);
+	if (ownerJobs?.timers === false) cargoFeatures.push('fixed-no-timer-jobs');
+	if (ownerJobs?.reactions === false) cargoFeatures.push('fixed-no-reactions');
+	const entryScratch = firmwareEntryScratch(ioSelection, description);
+	if (!entryScratch) cargoFeatures.push('fixed-no-entry-scratch');
+	// Owner-turn paths (native completions, bindings, event callbacks and
+	// instruction counting) are linked only when the verified package or a
+	// console reader can use them.
+	cargoFeatures.push(...firmwareOwnerTurnFeatures(ownerTurn));
+	return { cargoFeatures, keepsLists, machineLibm, cycleCollector, collectorLeaves, fixedSections, ioSelection, ownerJobs, entryScratch };
+}
+
+/** The selections that platforms/esp32s3/build.rs turns into cfg values. Paths of generated sources are separate. */
+export function firmwareRustSelection({ mode = 'aot', features, videoDecoder, selectedDrivers = [], ioSelection }) {
+	const native = kind => selectedDrivers.find(({ driver }) => driver.kind === kind)?.native;
+	const env = {
+		UVM_FIRMWARE_MODE: mode,
+		UVM_FIRMWARE_NETWORK: features.network ? '1' : '0',
+		UVM_FIRMWARE_FILESYSTEM: features.filesystem ? '1' : '0',
+		UVM_FIRMWARE_AUDIO: features.audio ? '1' : '0',
+		UVM_FIRMWARE_VIDEO: videoDecoder?.jpeg ? '1' : '0',
+		UVM_FIRMWARE_TOUCH_DRIVER: features.touchDriver ?? 'none',
+		UVM_FIRMWARE_DISPLAY_DRIVER: features.displayDriver ?? 'none',
+		UVM_FIRMWARE_DISPLAY_SELECTOR: String(native('display')?.selector ?? 0),
+		UVM_FIRMWARE_TOUCH_PROFILE: native('touch')?.profiling ? '1' : '0',
+		UVM_FIRMWARE_APP_PERIPHERALS: ioSelection ? ioSelection.peripherals.join(',') || 'none' : 'all',
+	};
+	for (const kind of ['gpio', 'uart', 'spi', 'i2c']) env['UVM_FIRMWARE_APP_' + kind.toUpperCase()] = ioSelection?.[kind] === false ? '0' : '1';
+	return env;
+}
+
 export function firmwareComponents(features, { arduino = false, usbDfu = false, nativeLibraries = [], nativeImports = [], lowering, nativeDataProof, valueOperations = [], languageFeatures = [], project, policies = [], audioDecoders, videoDecoder } = {}) {
 	// The execution owner sleeps until woken: console, UART and GPIO interrupts,
 	// display transfers, touch, native completions and worker threads all wake it.
