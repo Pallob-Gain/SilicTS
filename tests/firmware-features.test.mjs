@@ -155,6 +155,15 @@ test('owner-turn verification re-derives gates and checks linked code', () => {
 		'4200c5e0 t core::ptr::drop_glue::<uvm_runtime::native_async::data::OwnedData>',
 		'42010ed0 t <core::iter::adapters::chain::Chain<core::slice::iter::Iter<uvm_runtime::native_async::Binding>, core::slice::iter::Iter<uvm_runtime::native_async::Binding>> as core::iter::traits::iterator::Iterator>::find::<uvm_runtime::native::read_imports::{closure#10}>'])
 		assert.throws(() => validateFirmwareOwnerTurn(manifest, description, `${base}\n${symbol}`, disassemble()), /Unused .* linked/);
+	// A synchronous call can return owned data without the bridge.
+	const data = '\n4202b2ec t <uvm_runtime::native_async::data::OwnedData>::measure' +
+		'\n42040890 T <alloc::raw_vec::RawVec<uvm_runtime::native_async::data::OwnedData>>::grow_one';
+	const reading = { ...manifest, nativeData: true };
+	validateFirmwareOwnerTurn(reading, description, base + data, disassemble());
+	for (const symbols of [base + data + '\n' + bridge,
+		base + '\n42040890 T <alloc::raw_vec::RawVec<(uvm_runtime::native_async::OperationId, uvm_runtime::native_async::data::OwnedData)>>::grow_one'])
+		assert.throws(() => validateFirmwareOwnerTurn(reading, description, symbols, disassemble()), /Unused .* linked/);
+	assert.throws(() => validateFirmwareOwnerTurn({ ...manifest, nativeData: false }, description, base + data, disassemble()), /Unused .* linked/);
 	assert.throws(() => validateFirmwareOwnerTurn(manifest, description, base,
 		disassemble({ uvm_aot_account: ' s32i\ta8, a2, 0' })), /must not count instructions/);
 	// Hot paths read control words inline and the owner loop needs no u128 division.

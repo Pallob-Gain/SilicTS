@@ -439,7 +439,11 @@ function linkedSymbol(symbols, pattern) {
 // provider methods. Only the mount identities of owner-local capabilities
 // (`ManagedHandle`, `NativeHandle`, the mount counter and its state) remain
 // in a build without it.
-const nativeAsyncBridge = /\buvm_runtime::native_async::(?!(?:ManagedHandle|NativeHandle|State|next_mount|NEXT_MOUNT)\b)\w|\b(?:native_async_(?:start|poll|cancel)|poll_native_async|cancel_accepted_native_operation)\b/;
+// Synchronous calls such as uvm.resource.info also return owned data, so the
+// data module counts only when the package proves no need for it (nativeData).
+const nativeAsyncBridge = nativeData => new RegExp('\\buvm_runtime::native_async::(?!(?:' + (nativeData ? 'data|' : '') +
+	'ManagedHandle|NativeHandle|State|next_mount|NEXT_MOUNT)\\b)\\w|' +
+	'\\b(?:native_async_(?:start|poll|cancel)|poll_native_async|cancel_accepted_native_operation)\\b');
 // Both are kept out of line so their names show whether they were linked.
 const bindingFlush = /<uvm_runtime::Runtime>::evaluate_bindings\b/;
 const eventDelivery = /<uvm_runtime::Runtime>::event_arguments\b/;
@@ -458,7 +462,7 @@ export function validateFirmwareOwnerTurn(manifest, description, symbols, disass
 		throw new Error('Owner-turn selection disagrees with the verified package');
 	if (typeof symbols !== 'string' || typeof disassemble !== 'function') throw new Error('Owner-turn validation requires linked symbols');
 	for (const [linked, pattern, name] of [
-		[turn.nativeAsync, nativeAsyncBridge, 'asynchronous native completion bridge'],
+		[turn.nativeAsync, nativeAsyncBridge(manifest.nativeData === true), 'asynchronous native completion bridge'],
 		[turn.bindings, bindingFlush, 'reactive binding evaluation'],
 		[turn.events, eventDelivery, 'event callback delivery'],
 	]) {
