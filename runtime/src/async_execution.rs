@@ -1735,24 +1735,21 @@ impl Machine<'_> {
                     return Err(crate::typed::panic::BAD_CELL.into());
                 };
                 let value = get(b)?;
-                let grows = {
-                    let mut payload = cell.borrow_mut();
-                    let grows = value.string_bytes() > payload.string_bytes();
-                    *payload = value;
-                    grows
-                };
-                // The cell already belongs to the registry. Replacing a
-                // scalar or shrinking a payload can't raise either bound.
-                if !grows { return Ok(None); }
-                self.retained_storage = None;
-                self.native.asynchronous.forget_storage_bound();
-                if *self.live_strings
-                        + self.invocation.register_strings
-                        + self.suspended_strings
-                        + self.native.retained_storage_bytes()
-                        > MAX_STRING_STORAGE_BYTES
-                {
-                    return Err("live string storage exceeds 4 MiB".into());
+                let next = value.string_bytes();
+                let old = std::mem::replace(&mut *cell.borrow_mut(), value);
+                let previous = old.string_bytes();
+                drop(old);
+                if next == previous { return Ok(None); }
+                // The cell already belongs to the registry, so both bounds
+                // cover its old payload. Moving them by the exact difference
+                // needs no scan and keeps them upper bounds.
+                self.native.asynchronous.replace_cell_payload(previous, next);
+                self.retained_storage = self.retained_storage
+                    .map(|bytes| bytes.saturating_sub(previous).saturating_add(next));
+                if next > previous {
+                    // Only a total the bounds cannot prove is scanned again.
+                    let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
+                    Self::string_headroom(self.native, &mut self.retained_storage, active)?;
                 }
                 return Ok(None);
             }

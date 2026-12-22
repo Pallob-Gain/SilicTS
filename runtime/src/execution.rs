@@ -5335,7 +5335,7 @@ mod accounting_tests {
     }
 
     #[test]
-    fn cached_accounting_keeps_cell_reads_but_invalidates_cell_writes() {
+    fn cached_accounting_keeps_cell_reads_and_charges_cell_writes() {
         for aot in [false, true] {
             let mut native = NativeState::default();
             let cell = native.asynchronous.cell(Value::Number(17.0)).unwrap();
@@ -5355,9 +5355,10 @@ mod accounting_tests {
                 assert_eq!(status, OK);
                 assert_eq!(machine.registers[2], Some(Value::Number(17.0)));
                 assert_eq!(machine.retained_storage, cached);
-                // A write may retain a new payload and must never keep the bound.
+                // A write may retain a new payload and must charge it at once.
                 assert_eq!(machine.perform::<39>(0, 1, 0), OK);
-                assert!(machine.retained_storage.is_none());
+                assert_eq!(machine.retained_storage, cached.map(|bytes| bytes + 6));
+                assert!(machine.retained_storage >= Some(machine.native.owner_retained_storage_bytes()));
             });
         }
     }
