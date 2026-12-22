@@ -2,7 +2,7 @@
 //! A list is accepted only for allocations whose observable operations are
 //! all known. It has no outgoing application references and cannot form cycles.
 //! The owner keeps counters, never a weak reference per list or per element.
-use crate::{typed::panic, Result, Value};
+use crate::{primitives::Bits, typed::panic, Result, Value};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -15,13 +15,28 @@ const WIDTH: usize = 8;
 // Keep the lane width with the owning Vec. There is no per-item tag,
 // cast to a differently aligned allocation, or conversion through f64.
 // All four types admit every bit pattern, including f32 NaN payloads.
+// Wide lanes promise only word alignment, so the system heap can grow
+// them in place. Native code loads them with the same promise.
 #[derive(Debug)]
 enum Lanes {
     Byte(Vec<Cell<u8>>),
     Half(Vec<Cell<u16>>),
     Single(Vec<Cell<u32>>),
-    Double(Vec<Cell<u64>>),
+    Double(Vec<Cell<Bits>>),
 }
+
+trait Lane: Copy + Default + Into<u64> {
+    fn keep(bits: u64) -> Self;
+}
+macro_rules! lane {
+    ($($ty:ty: $bits:ident => $value:expr),+) => {$(
+        impl Lane for $ty {
+            #[inline(always)]
+            fn keep($bits: u64) -> Self { $value }
+        }
+    )+};
+}
+lane!(u8: bits => bits as u8, u16: bits => bits as u16, u32: bits => bits as u32, Bits: bits => Bits(bits));
 
 // Dispatch once per operation, outside the element loop for bulk work.
 macro_rules! lanes {
@@ -306,7 +321,7 @@ impl List {
             return self.push_bits(bits, registry, other).map(|_| ());
         }
         lanes!(&*self.data.borrow(), v => {
-            v.get(index).ok_or_else(panic::typed_violation)?.set(bits as _);
+            v.get(index).ok_or_else(panic::typed_violation)?.set(Lane::keep(bits));
         });
         Ok(())
     }
@@ -328,7 +343,7 @@ impl List {
         registry.check_growth(WIDTH, other)?;
         lanes!(&mut *data, v => {
             v.try_reserve(1).map_err(|_| "number list allocation failed")?;
-            v.push(Cell::new(bits as _));
+            v.push(Cell::new(Lane::keep(bits)));
         });
         self.owner.bytes.set(self.owner.bytes.get() + WIDTH);
         Ok(data.len())
@@ -364,7 +379,7 @@ impl List {
         let mut data = self.data.borrow_mut();
         lanes!(&mut *data, v => {
             v.try_reserve(items.len()).map_err(|_| "number list allocation failed")?;
-            v.extend(items.iter().map(|item| Cell::new(encode(item).unwrap() as _)));
+            v.extend(items.iter().map(|item| Cell::new(Lane::keep(encode(item).unwrap()))));
         });
         self.owner.bytes.set(self.owner.bytes.get() + bytes);
         Ok(Value::Number(count as f64))

@@ -1,5 +1,5 @@
 // SilicTS packed scalar record layouts. Project license not yet selected.
-use super::{primitives::Primitive, Result, Value};
+use super::{primitives::{Bits, Primitive}, Result, Value};
 use std::rc::Rc;
 
 pub(crate) const MAX_FIELDS: usize = crate::MAX_RECORD_FIELDS;
@@ -244,7 +244,7 @@ fn value_bits(value: &Value, kind: u8) -> Option<u64> {
 #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
 pub(crate) struct JsonFields<'a> {
     fields: &'a [Field],
-    words: &'a [u64],
+    words: &'a [Bits],
     roots: &'a [Value],
 }
 
@@ -287,14 +287,14 @@ impl<'a> JsonFields<'a> {
 #[derive(Debug)]
 pub(crate) struct Packed {
     pub layout: LayoutRef,
-    words: Box<[u64]>,
+    words: Box<[Bits]>,
     initialized: u16,
     key_bytes: u16,
 }
 impl Packed {
     pub fn new(layout: LayoutRef) -> Self {
         assert!(!layout.mixed(), "raw scalar body cannot contain references");
-        let words = vec![0; layout.byte_len() / 8].into_boxed_slice();
+        let words = vec![Bits(0); layout.byte_len() / 8].into_boxed_slice();
         Self {
             layout,
             words,
@@ -311,9 +311,9 @@ impl Packed {
         usize::from(self.key_bytes) + self.len() * 3 * std::mem::size_of::<Value>()
     }
     #[inline(always)]
-    fn read_field(words: &[u64], field: &Field) -> u64 {
+    fn read_field(words: &[Bits], field: &Field) -> u64 {
         // SAFETY: Layout derives natural alignment and bounds every field in
-        // this owned u64-aligned allocation. All bytes start initialized, and
+        // this owned word-aligned allocation. All bytes start initialized, and
         // each integer type accepts every bit pattern. No pointer escapes; no
         // application callback or mutation overlaps this shared borrow.
         unsafe {
@@ -322,12 +322,12 @@ impl Packed {
                 1 | 2 | 12 => u64::from(pointer.read()),
                 3 | 4 => u64::from(pointer.cast::<u16>().read()),
                 5 | 6 | 9 => u64::from(pointer.cast::<u32>().read()),
-                _ => pointer.cast::<u64>().read(),
+                _ => pointer.cast::<Bits>().read().0,
             }
         }
     }
     #[inline(always)]
-    fn write_field(words: &mut [u64], field: &Field, bits: u64) {
+    fn write_field(words: &mut [Bits], field: &Field, bits: u64) {
         // SAFETY: The same checked alignment/bounds invariant as read_field(), with
         // an exclusive owner borrow. Runtime kind/canonical-bit guards precede
         // this method, so narrowing never changes an accepted numeric value.
@@ -340,7 +340,7 @@ impl Packed {
                 1 | 2 | 12 => pointer.write(bits as u8),
                 3 | 4 => pointer.cast::<u16>().write(bits as u16),
                 5 | 6 | 9 => pointer.cast::<u32>().write(bits as u32),
-                _ => pointer.cast::<u64>().write(bits),
+                _ => pointer.cast::<Bits>().write(Bits(bits)),
             }
         }
     }
@@ -451,7 +451,7 @@ enum Payload {
     // Its Value discriminant provides the niche for the allocated variant.
     #[cfg(any(test, all(target_os = "espidf", feature = "rooted-fields",
         feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint")))))]
-    Inline { roots: [Value; 1], words: [u64; 1] },
+    Inline { roots: [Value; 1], words: [Bits; 1] },
     // The lengths fit beside the discriminant, including on 32-bit targets.
     Allocated {
         base: std::ptr::NonNull<std::mem::MaybeUninit<u64>>,
@@ -510,7 +510,7 @@ impl Drop for Payload {
 
 impl Payload {
     #[inline]
-    fn parts(&self) -> (&[u64], &[Value]) {
+    fn parts(&self) -> (&[Bits], &[Value]) {
         match self {
             #[cfg(any(test, all(target_os = "espidf", feature = "rooted-fields",
                 feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint")))))]
@@ -519,7 +519,7 @@ impl Payload {
                 // SAFETY: allocate() initialized both disjoint regions. Their
                 // slices borrow only the lifetime of this shared owner.
                 unsafe {
-                    let start = base.as_ptr().cast::<u64>();
+                    let start = base.as_ptr().cast::<Bits>();
                     let n = usize::from(*words);
                     (std::slice::from_raw_parts(start, n),
                      std::slice::from_raw_parts(start.add(n).cast(), usize::from(*roots)))
@@ -528,7 +528,7 @@ impl Payload {
         }
     }
     #[inline]
-    fn parts_mut(&mut self) -> (&mut [u64], &mut [Value]) {
+    fn parts_mut(&mut self) -> (&mut [Bits], &mut [Value]) {
         match self {
             #[cfg(any(test, all(target_os = "espidf", feature = "rooted-fields",
                 feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint")))))]
@@ -537,7 +537,7 @@ impl Payload {
                 // SAFETY: Same disjoint regions as parts(), with exclusive
                 // access to the owner for both returned lifetimes.
                 unsafe {
-                    let start = base.as_ptr().cast::<u64>();
+                    let start = base.as_ptr().cast::<Bits>();
                     let n = usize::from(*words);
                     (std::slice::from_raw_parts_mut(start, n),
                      std::slice::from_raw_parts_mut(start.add(n).cast(), usize::from(*roots)))
@@ -564,7 +564,7 @@ impl Mixed {
         #[cfg(any(test, all(target_os = "espidf", feature = "rooted-fields",
             feature = "fixed-no-private-slots", not(any(feature = "threading", feature = "bigint")))))]
         if layout.roots == 1 && layout.byte_len() <= 8 {
-            return Self { layout, data: Payload::Inline { words: [0], roots: [Value::Undefined] } };
+            return Self { layout, data: Payload::Inline { words: [Bits(0)], roots: [Value::Undefined] } };
         }
         Self { data: Payload::allocate(&layout), layout }
     }
@@ -591,7 +591,7 @@ impl Mixed {
         Ok(Some(charge))
     }
     #[inline]
-    fn store_scalar(words: &mut [u64], field: &Field, value: &Value) -> bool {
+    fn store_scalar(words: &mut [Bits], field: &Field, value: &Value) -> bool {
         let Some(bits) = value_bits(value, field.kind) else { return false };
         if !canonical_bits(field.kind, bits) { return false; }
         Packed::write_field(words, field, bits);

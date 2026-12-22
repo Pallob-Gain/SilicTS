@@ -4,8 +4,10 @@ use crate::primitives::Bits;
 
 // The insertion identity survives delete/reinsert, clear and widening.
 // One tag per column is sufficient while both columns stay homogeneous.
-#[derive(Debug)]
-#[repr(C)]
+// Rows promise only word alignment. On ESP-IDF that keeps growth on the
+// heap's in-place realloc instead of a new aligned block and a copy.
+#[derive(Clone, Copy, Debug)]
+#[repr(C, packed(4))]
 pub(super) struct Row<T> {
     pub(super) sequence: u64,
     pub(super) key: T,
@@ -15,6 +17,7 @@ pub(super) struct Row<T> {
 pub(super) type Words = Row<u32>;
 pub(super) type WideWords = Row<u64>;
 const _: () = {
+    assert!(std::mem::align_of::<Words>() == 4 && std::mem::align_of::<WideWords>() == 4);
     assert!(std::mem::size_of::<Words>() == 16);
     assert!(std::mem::offset_of!(Words, value) == std::mem::offset_of!(Words, key) + 4);
     assert!(std::mem::size_of::<WideWords>() == 24);

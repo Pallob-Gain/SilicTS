@@ -7,9 +7,17 @@ pub(super) mod machine;
 
 // Slot payloads start at byte four. Always copy the inner word by value,
 // never borrow it as a u64 with stronger alignment.
+// Scalar blocks use this unit too. ESP-IDF's malloc promises four byte
+// alignment. A u64 element selects posix_memalign for every new block and
+// a copy for every growth, without any benefit to 32-bit loads.
 #[repr(C, packed(4))]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Bits(pub u64);
+
+impl From<Bits> for u64 {
+    #[inline]
+    fn from(bits: Bits) -> u64 { bits.0 }
+}
 
 impl Bits {
     #[inline]

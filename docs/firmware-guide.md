@@ -257,6 +257,13 @@ and allocator metadata are additional. Builds with scalar pages also
 cache two scalar layouts to avoid rebuilding descriptors in alternating
 constructors.
 
+Record bodies, dense numeric lists and numeric table rows ask the heap for
+four-byte alignment, even when they hold 64-bit fields. ESP-IDF serves this
+from `malloc` and can grow a list or table with `realloc`. An eight-byte
+request would use the slower aligned allocator and copy on every growth.
+Generated 64-bit loads and stores of these blocks declare the same
+alignment.
+
 A live alias prevents reuse. Reused fields and list elements are initialized
 before access. A list with known length uses an exact capacity. Only an
 empty list with no live siblings can borrow spare capacity for later pushes.

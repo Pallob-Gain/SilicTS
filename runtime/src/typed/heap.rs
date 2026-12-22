@@ -6,9 +6,12 @@
 //! Releasing the last reference immediately returns the logical quota.
 use crate::aot::FixedField as Field;
 use crate::record_layout::{Layout, LayoutRef};
-use crate::{aot, primitives::Primitive, Result, Value};
+use crate::{aot, primitives::{Bits, Primitive}, Result, Value};
 use std::cell::Cell;
 use std::rc::Rc;
+
+// Generated loads and stores of a body promise at most four bytes too.
+const _: () = assert!(std::mem::size_of::<Cell<Bits>>() == 8 && std::mem::align_of::<Cell<Bits>>() == 4);
 
 #[derive(Debug, Default)]
 struct Totals {
@@ -20,23 +23,23 @@ struct Totals {
     live: Cell<usize>,
     // Blocks contain scalar bits only and cannot form ownership cycles.
     #[cfg(feature = "reuse-scalar-block")]
-    spare: std::cell::RefCell<super::reuse::Blocks<Rc<[Cell<u64>]>>>,
+    spare: std::cell::RefCell<super::reuse::Blocks<Rc<[Cell<Bits>]>>>,
 }
 
 impl Totals {
     #[inline]
-    fn words<const PAGE: bool>(&self, count: usize) -> Rc<[Cell<u64>]> {
+    fn words<const PAGE: bool>(&self, count: usize) -> Rc<[Cell<Bits>]> {
         #[cfg(feature = "reuse-scalar-block")]
         if let Some(block) = self.spare.borrow_mut().take(count + 1) {
             // Reused standalone fields can hold arbitrary bits at the
             // page header offsets. Clear them once before publication.
             // A fresh allocation already initializes every word to zero.
             if PAGE {
-                for word in &block[..HEADER_WORDS] { word.set(0); }
+                for word in &block[..HEADER_WORDS] { word.set(Bits(0)); }
             }
             return block;
         }
-        (0..count).map(|_| Cell::new(0)).collect()
+        (0..count).map(|_| Cell::new(Bits(0))).collect()
     }
 }
 
@@ -76,14 +79,14 @@ const HEADER_WORDS: usize = GROUP * std::mem::size_of::<usize>() / 8;
 #[cfg(feature = "scalar-pages")]
 const _: () = {
     assert!(std::mem::size_of::<[usize; GROUP]>() == HEADER_WORDS * 8);
-    assert!(std::mem::align_of::<usize>() <= std::mem::align_of::<u64>());
+    // The Rc's own counters precede the payload and align it for usize.
     assert!(HEADER_WORDS + GROUP * MAX_BATCH_WORDS <= u8::MAX as usize);
 };
 
 #[cfg(feature = "scalar-pages")]
 impl Descriptor {
     #[inline]
-    fn extra_aliases<'a>(&self, words: &'a [Cell<u64>]) -> &'a Cell<usize> {
+    fn extra_aliases<'a>(&self, words: &'a [Cell<Bits>]) -> &'a Cell<usize> {
         const PER_WORD: usize = 8 / std::mem::size_of::<usize>();
         let slot = usize::from(self.slot);
         debug_assert!(usize::from(self.base) >= HEADER_WORDS && slot < GROUP);
@@ -105,7 +108,7 @@ const MAX_SLACK: usize = 8 * 1024;
 #[cfg(feature = "scalar-pages")]
 struct Batch {
     slots: [Rc<Descriptor>; GROUP],
-    current: std::rc::Weak<[Cell<u64>]>,
+    current: std::rc::Weak<[Cell<Bits>]>,
     next: usize,
 }
 
@@ -119,13 +122,13 @@ impl Batch {
                 layout: d.layout.clone(), totals: d.totals.clone(),
                 base: (HEADER_WORDS + index * stride) as u8, slot: index as u8, bytes: d.bytes,
             })),
-            current: std::rc::Weak::<[Cell<u64>; 0]>::new(),
+            current: std::rc::Weak::<[Cell<Bits>; 0]>::new(),
             next: GROUP,
         }
     }
 
     // Check both limits before allocating any descriptors for a new layout.
-    fn page(totals: &Totals, size: usize, partial: bool) -> Option<Rc<[Cell<u64>]>> {
+    fn page(totals: &Totals, size: usize, partial: bool) -> Option<Rc<[Cell<Bits>]>> {
         let slack = (GROUP - 1) * size;
         if totals.unused.get() + slack > 1024
             || totals.reserved_slack.get() + slack > MAX_SLACK
@@ -148,18 +151,18 @@ impl Batch {
         Some(self.start(size, page))
     }
 
-    fn start(&mut self, size: usize, page: Rc<[Cell<u64>]>) -> ObjRef {
+    fn start(&mut self, size: usize, page: Rc<[Cell<Bits>]>) -> ObjRef {
         self.current = Rc::downgrade(&page);
         self.next = 0;
         self.publish(size, page)
     }
 
-    fn publish(&mut self, size: usize, words: Rc<[Cell<u64>]>) -> ObjRef {
+    fn publish(&mut self, size: usize, words: Rc<[Cell<Bits>]>) -> ObjRef {
         let totals = &self.slots[0].totals;
         let descriptor = self.slots[self.next].clone();
         self.next += 1;
         if self.next == GROUP {
-            self.current = std::rc::Weak::<[Cell<u64>; 0]>::new();
+            self.current = std::rc::Weak::<[Cell<Bits>; 0]>::new();
         }
         debug_assert_eq!(descriptor.extra_aliases(&words).get(), 0);
         totals.unused.set(totals.unused.get() - size);
@@ -180,7 +183,7 @@ pub(crate) struct Heap(
 
 #[derive(Debug)]
 pub(crate) struct ObjRef {
-    words: Rc<[Cell<u64>]>,
+    words: Rc<[Cell<Bits>]>,
     descriptor: Rc<Descriptor>,
 }
 
@@ -462,13 +465,14 @@ impl ObjRef {
     fn write(&self, field: &Field, bits: u64) {
         let ptr = self.address(field);
         // SAFETY: Layout computes alignment and bounds, and fields never
-        // cross a word. The owner-local Cell permits interior mutation.
+        // cross a word. A body is only aligned to four bytes, so wide fields
+        // use the packed type. The owner-local Cell permits mutation.
         unsafe {
             match field.kind {
                 1 | 2 | 12 => ptr.write(bits as u8),
                 3 | 4 => ptr.cast::<u16>().write(bits as u16),
                 5 | 6 | 9 => ptr.cast::<u32>().write(bits as u32),
-                _ => ptr.cast::<u64>().write(bits),
+                _ => ptr.cast::<Bits>().write(Bits(bits)),
             }
         }
     }
@@ -488,7 +492,7 @@ impl ObjRef {
                 1 | 2 | 12 => u64::from(ptr.read()),
                 3 | 4 => u64::from(ptr.cast::<u16>().read()),
                 5 | 6 | 9 => u64::from(ptr.cast::<u32>().read()),
-                _ => ptr.cast::<u64>().read(),
+                _ => ptr.cast::<Bits>().read().0,
             }
         };
         Ok(match kind {
@@ -843,7 +847,7 @@ mod tests {
             // number bits. The page must clear its header before use.
             let body = heap.allocate(&wide, &values).unwrap();
             assert_eq!(body.words.as_ptr(), address);
-            assert!(body.words.iter().all(|w| w.get() == (-1.0f64).to_bits()));
+            assert!(body.words.iter().all(|w| w.get().0 == (-1.0f64).to_bits()));
             assert_eq!(heap.bytes(), GROUP * charge(&point) + charge(&wide));
             drop(body);
             assert_eq!(owner.spare.borrow().retained(), count + 1);

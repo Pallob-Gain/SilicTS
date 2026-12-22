@@ -1,5 +1,7 @@
 // SilicTS owner-local small block reuse. Project license not selected.
 // Each pool is owned by one registry. No cross-thread pointers or locks.
+#[cfg(feature = "reuse-scalar-block")]
+use crate::primitives::Bits;
 use std::cell::Cell;
 #[cfg(feature = "reuse-scalar-block")]
 use std::rc::Rc;
@@ -11,7 +13,7 @@ pub(super) trait Block {
 }
 
 #[cfg(feature = "reuse-scalar-block")]
-impl Block for Rc<[Cell<u64>]> {
+impl Block for Rc<[Cell<Bits>]> {
     fn words(&self) -> usize {
         self.len() + 1 // two MCU Rc counters
     }
@@ -166,7 +168,7 @@ mod tests {
     #[test]
     fn mixed_record_releases_keep_the_compatible_body() {
         mixed_releases(
-            |size| (1..size).map(|_| Cell::new(0u64)).collect::<Rc<[_]>>(),
+            |size| (1..size).map(|_| Cell::new(Bits(0))).collect::<Rc<[_]>>(),
             |pool, body| pool.put_clone(&body),
         );
     }
