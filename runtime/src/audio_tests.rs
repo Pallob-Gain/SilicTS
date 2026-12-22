@@ -36,7 +36,7 @@ fn encoded() -> Sections {
     sections(&application())
 }
 #[test]
-fn audio_package_is_identical_in_checked_indexed_and_fixed_native_loaders() {
+fn audio_package_is_identical_in_checked_and_indexed_loaders() {
     let bytes = encoded().bytes();
     let checked = Package::from_bytes(&bytes).unwrap();
     assert_eq!(
@@ -44,22 +44,9 @@ fn audio_package_is_identical_in_checked_indexed_and_fixed_native_loaders() {
         &test_config()
     );
     assert!(checked.font_descriptors().is_empty());
-    let indexed = Package::from_reader(std::io::Cursor::new(bytes.clone())).unwrap();
+    let indexed = Package::from_reader(std::io::Cursor::new(bytes)).unwrap();
     assert_eq!(checked.description_json(), indexed.description_json());
-    let bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-    // SAFETY: these immutable bytes have just passed the full checked parser.
-    let fixed = unsafe {
-        Package::from_fixed_aot_bytes_with_registries(
-            bytes,
-            bytes.len(),
-            crate::crc32(bytes),
-            &[],
-            &[],
-        )
-    }
-    .unwrap();
-    assert_eq!(checked.description_json(), fixed.description_json());
-    assert_eq!(checked.aot_ir().fingerprint, fixed.aot_ir().fingerprint);
+    assert_eq!(checked.aot_ir().fingerprint, indexed.aot_ir().fingerprint);
 }
 #[test]
 fn audio_package_rejects_truncation_forged_wiring_and_missing_selected_metadata() {

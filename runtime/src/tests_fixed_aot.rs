@@ -7,14 +7,6 @@ fn freeze(bytes: Vec<u8>) -> &'static [u8] {
     Box::leak(bytes.into_boxed_slice())
 }
 
-fn fixed(bytes: &'static [u8]) -> Result<Package> {
-    // SAFETY: each positive fixture is checked before this helper is called. The
-    // immutable test allocation lives for the process and has no native imports.
-    unsafe {
-        Package::from_fixed_aot_bytes_with_registries(bytes, bytes.len(), crc32(bytes), &[], &[])
-    }
-}
-
 /// A headless application on a board whose policy describes one GPIO.
 fn policy_sections(available: bool) -> Sections {
     let mut package = tests_v3::serial_package();
@@ -48,90 +40,16 @@ fn resource_package(data: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn fixed_aot_matches_checked_metadata() {
-    for bytes in [
-        encode(&tests::fixture()),
-        encode(&tests_v3::serial_package()),
-        policy_package(true),
-    ] {
-        let checked = Package::from_bytes(&bytes).unwrap();
-        let package = fixed(freeze(bytes)).unwrap();
-        assert_eq!(package.description_json(), checked.description_json());
-        assert_eq!(package.aot_ir().fingerprint, checked.aot_ir().fingerprint);
-    }
+fn every_package_loader_applies_the_hardware_policy() {
+    let bytes = policy_package(false);
+    assert!(Package::from_bytes(&bytes).is_err());
+    assert!(Package::from_reader(std::io::Cursor::new(bytes.clone())).is_err());
+    // The builder derives an image only from a package that passed the policy.
+    assert!(Package::from_bytes_with_fixed_image(bytes, &[], &[]).is_err());
 }
 
 #[test]
-fn fixed_aot_retains_lazy_asset_reads_and_runtime_reset_behavior() {
-    let bytes = freeze(encode(&tests_v5::images()));
-    Package::from_bytes(bytes).unwrap();
-    let package = fixed(bytes).unwrap();
-    assert!(package.assets.items[0].data.is_empty());
-    assert!(package.assets.package_source.is_none());
-    assert_eq!(package.read_asset(0).unwrap(), vec![0, 255, 128, 64]);
-    assert!(package.assets.items[0].data.is_empty());
-    let mut fixed = Runtime::new(package, 100).unwrap();
-    let mut checked = Runtime::new(
-        Package::from_reader(std::io::Cursor::new(bytes)).unwrap(),
-        100,
-    )
-    .unwrap();
-    for command in ["snapshot", "click 2", "reset", "dispose", "reset"] {
-        assert_eq!(
-            without_offsets(&fixed.command(command).unwrap()),
-            without_offsets(&checked.command(command).unwrap())
-        );
-    }
-}
-
-#[test]
-fn fixed_aot_checks_full_byte_identity_before_parsing() {
-    let original = policy_package(true);
-    Package::from_bytes(&original).unwrap();
-    let length = original.len();
-    let checksum = crc32(&original);
-    let bytes = freeze(original.clone());
-    // SAFETY: immutable checked bytes; deliberately incorrect expected identity
-    // must be rejected before the specialized decoder is entered.
-    for (length, checksum) in [(length + 1, checksum), (length, checksum ^ 1)] {
-        assert!(unsafe {
-            Package::from_fixed_aot_bytes_with_registries(bytes, length, checksum, &[], &[])
-        }
-        .unwrap_err()
-        .contains("identity mismatch"));
-    }
-    // A separately well-formed package with repaired self-checksum is still not
-    // the host-validated image selected by the generated registration.
-    let mut other = original;
-    let at = other
-        .windows(16)
-        .position(|window| window == b"fixed-test-board")
-        .unwrap();
-    other[at] = b'm';
-    repair(&mut other);
-    Package::from_bytes(&other).unwrap();
-    assert!(unsafe {
-        Package::from_fixed_aot_bytes_with_registries(freeze(other), length, checksum, &[], &[])
-    }
-    .unwrap_err()
-    .contains("identity mismatch"));
-}
-
-#[test]
-fn fixed_aot_skips_only_hardware_policy_while_safe_loaders_keep_it() {
-    for bytes in [policy_package(false)] {
-        assert!(Package::from_bytes(&bytes).is_err());
-        assert!(Package::from_reader(std::io::Cursor::new(bytes.clone())).is_err());
-        // Internal specialization test only: intentionally do not use the unsafe
-        // public fixed-image entry point or mount invalid hardware fixtures.
-        assert!(
-            Package::from_source::<false>(&mut std::io::Cursor::new(bytes), true, &[], &[]).is_ok()
-        );
-    }
-}
-
-#[test]
-fn fixed_aot_decoder_preserves_bounds_checksums_and_instruction_verification() {
+fn package_loaders_check_bounds_checksums_and_instructions() {
     let valid = policy_package(true);
     let mut corrupt = valid.clone();
     *corrupt.last_mut().unwrap() ^= 1;
@@ -142,10 +60,8 @@ fn fixed_aot_decoder_preserves_bounds_checksums_and_instruction_verification() {
         corrupt,
         encode(&bad_code),
     ] {
-        assert!(
-            Package::from_source::<false>(&mut std::io::Cursor::new(bytes), true, &[], &[])
-                .is_err()
-        );
+        assert!(Package::from_bytes(&bytes).is_err());
+        assert!(Package::from_reader(std::io::Cursor::new(bytes)).is_err());
     }
 }
 
@@ -342,23 +258,6 @@ fn fixed_image_is_rejected_by_every_package_loader_and_accepts_nothing_else() {
         .contains("magic"));
     assert!(
         Package::from_bytes_with_fixed_image(stripped.to_vec(), &[], &[])
-            .unwrap_err()
-            .contains("magic")
-    );
-    // SAFETY: the old fixed loader must reject the image before trusting it.
-    assert!(unsafe {
-        Package::from_fixed_aot_bytes_with_registries(
-            stripped,
-            stripped.len(),
-            crc32(stripped),
-            &[],
-            &[],
-        )
-    }
-    .unwrap_err()
-    .contains("magic"));
-    assert!(
-        Package::from_source::<false>(&mut std::io::Cursor::new(stripped), true, &[], &[])
             .unwrap_err()
             .contains("magic")
     );
@@ -684,7 +583,7 @@ fn fixed_image_resolves_shifted_embedded_assets_and_resources() {
         let stripped = image(&bytes);
         assert!(stripped.len() < bytes.len() + literal_growth(&bytes));
         let package = load_image(stripped, descriptor(&bytes).unwrap()).unwrap();
-        assert!(package.assets.fixed_image && package.assets.fixed_aot);
+        assert!(package.assets.fixed_image);
         assert!(package.assets.package_source.is_none());
         assert!(checked.assets.package_source.is_some());
         for id in 0..checked.asset_descriptors().len() {
@@ -739,9 +638,9 @@ fn compact_fixed_assets_remain_lazy_and_immutable() {
 }
 
 #[test]
-fn fixed_ranges_are_bounded_and_full_packages_keep_asset_checksums() {
+fn linked_ranges_are_bounded_and_indexed_packages_keep_asset_checksums() {
     let bytes = freeze(encode(&tests_v5::images()));
-    let mut package = fixed(bytes).unwrap();
+    let mut package = Package::from_reader(std::io::Cursor::new(bytes)).unwrap();
     let offset = match package.assets.locations[0] {
         Some(assets::Location::Embedded { offset, checksum: Some(_) }) => offset as usize,
         _ => panic!("full package should retain the per-image checksum"),

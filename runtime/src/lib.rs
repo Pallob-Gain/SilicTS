@@ -1267,13 +1267,12 @@ impl Package {
     }
     /// Load one build-validated font without linking the general TrueType validator.
     /// Size checks and immutable byte ownership are always enforced. CRC32 is
-    /// checked for external faces and for packages loaded by
-    /// `from_fixed_aot_bytes_with_registries`; embedded faces of a stripped fixed
-    /// image are linked, builder-verified bytes covered by the bootloader's
-    /// application image hash, so their CRC is not recomputed.
+    /// checked for external faces; embedded faces of a stripped fixed image are
+    /// linked, builder-verified bytes covered by the bootloader's application
+    /// image hash, so their CRC is not recomputed.
     ///
     /// # Safety
-    /// This package must come from an unsafe fixed-AOT loader and every
+    /// This package must come from the unsafe fixed-AOT loader and every
     /// font's exact bytes must already have passed `load_font` in the trusted build.
     /// External asset providers must resolve only that build's frozen, validated
     /// font payloads, retained immutably for the returned owner's lifetime. CRC32
@@ -1359,7 +1358,7 @@ impl Package {
         registry: &'static [native::Binding],
         async_registry: &'static [native_async::Binding],
     ) -> Result<Self> {
-        Self::from_source::<true>(
+        Self::from_source(
             &mut std::io::Cursor::new(bytes),
             false,
             registry,
@@ -1386,45 +1385,8 @@ impl Package {
         async_registry: &'static [native_async::Binding],
     ) -> Result<Self> {
         let mut source = source;
-        let mut package =
-            Self::from_source::<true>(&mut source, true, registry, async_registry)?;
+        let mut package = Self::from_source(&mut source, true, registry, async_registry)?;
         package.assets.package_source = Some(std::cell::RefCell::new(Box::new(source)));
-        Ok(package)
-    }
-
-    /// Load the immutable package linked with one fixed, host-validated AOT image.
-    ///
-    /// General board/resource policy validation is performed by the trusted build
-    /// instead of being linked into this loader. Bounded decoding, bytecode checks,
-    /// lazy asset checks and live-operation validation remain enabled.
-    ///
-    /// # Safety
-    /// The caller must derive these exact bytes and their native registration from
-    /// a package fully accepted by the ordinary checked loader and firmware build
-    /// validation. The bytes and registry must remain immutable and match the
-    /// linked native code and selected board/drivers. `expected_length` and
-    /// `expected_crc32` must be emitted by that trusted build from the complete
-    /// package bytes, including the header; the guard detects corruption or build
-    /// mixups but is not authentication or proof of hardware validity. Never use
-    /// this entry point for downloaded packages or application-supplied data.
-    pub unsafe fn from_fixed_aot_bytes_with_registries(
-        bytes: &'static [u8],
-        expected_length: usize,
-        expected_crc32: u32,
-        registry: &'static [native::Binding],
-        async_registry: &'static [native_async::Binding],
-    ) -> Result<Self> {
-        if bytes.len() != expected_length
-            || bytes.len() > MAX_PACKAGE_BYTES
-            || crc32(bytes) != expected_crc32
-        {
-            return Err("fixed AOT package identity mismatch".into());
-        }
-        let mut package = Self::from_source::<false>(
-            &mut std::io::Cursor::new(bytes), true, registry, async_registry,
-        )?;
-        package.assets.static_package_bytes = Some(bytes);
-        package.assets.fixed_aot = true;
         Ok(package)
     }
 
@@ -1539,18 +1501,17 @@ impl Package {
         )?;
         if let Some(pool) = pool { pool.attach(&mut package.assets); }
         package.assets.static_package_bytes = Some(image);
-        package.assets.fixed_aot = true;
         package.assets.fixed_image = true;
         Ok(package)
     }
 
-    fn from_source<const CHECK_HARDWARE: bool>(
+    fn from_source(
         source: &mut dyn PackageRead,
         indexed_pixels: bool,
         registry: &'static [native::Binding],
         async_registry: &'static [native_async::Binding],
     ) -> Result<Self> {
-        Self::from_execution_source::<CHECK_HARDWARE, true, false, false>(
+        Self::from_execution_source::<true, true, false, false>(
             source,
             indexed_pixels,
             registry,

@@ -137,7 +137,6 @@ pub(super) struct Assets {
     pub worker_pool: Option<&'static dyn super::fixed_constants::WorkerPool>,
     pub fonts: super::fonts::Fonts,
     pub static_package_bytes: Option<&'static [u8]>,
-    pub fixed_aot: bool,
     /// Loaded from a stripped fixed-execution image: embedded payloads carry no
     /// per-payload checksums on the device. External storage keeps its checks.
     pub fixed_image: bool,
