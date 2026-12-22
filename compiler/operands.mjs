@@ -12,6 +12,10 @@ const READS_B = new Set([3, 12, 13, 17, 23, 24, 25, 26, 30, 32, 4, 5, 6, 7, 8, 9
 const READS_C = new Set([4, 5, 6, 7, 8, 9, 10, 11, 31, 56, OP.SEQ_GET, OP.SEQ_SET, OP.SEQ_AT]);
 export const WINDOWS = new Set([33, 35, 36, 40, 41, 53, 54, 55, 57, 58, 59, 61, 64, OP.STRUCT_NEW]);
 
+// VALUE_OP selectors that only read objects or change an array, a Map or a
+// Set. `keeps_bodies` in aot/src/scalar/views.rs has the same list.
+export const VALUE_READS = new Set([1, 3, 5, 6, 7, ...Array.from({ length: 13 }, (_, i) => 32 + i), ...Array.from({ length: 13 }, (_, i) => 160 + i)]);
+
 export const window = c => {
 	const count = c >>> 16;
 	return count ? { base: c & 0xffff, count } : undefined;

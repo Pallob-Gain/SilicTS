@@ -24,6 +24,7 @@ import { CALL_DISCARD, OP, writes, writesA } from './opcodes.mjs';
 import { KNOWN, WINDOWS, reads, rename, window } from './operands.mjs';
 import { discardableResult, indirectEntries, markBoundaries, markBoxes, registerRepresentations, programTypes, stateRepresentations, REP } from './types.mjs';
 import { MACHINE_OP, MACHINE_PACKAGE_VERSION, RECORD_REP, checkMachineOperands, unaryMachineOp } from './numeric-bytecode.mjs';
+import { holdLoopFields } from './loop-fields.mjs';
 import { insertPolls } from './polls.mjs';
 import { fuseStringJoins } from './string-joins.mjs';
 import { foldRecordCopies, forwardOperands } from './scalar-copies.mjs';
@@ -1018,18 +1019,19 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 	}
 	if (typed && enabled) {
 		let proof = programTypes(compiler, { lowerOrdering });
-		if (lowerPrivateCompletions(compiler, proof, info)) {
+		const reproof = () => {
 			info = information(compiler);
 			proof = programTypes(compiler, { lowerOrdering });
-		}
+		};
+		if (lowerPrivateCompletions(compiler, proof, info)) reproof();
+		let held = false;
+		for (const fn of compiler.functions) held = holdLoopFields(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id]) || held;
+		if (held) reproof();
 		let joins = false;
 		for (const fn of compiler.functions) {
 			if (fuseStringJoins(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id], reads)) joins = true;
 		}
-		if (joins) {
-			info = information(compiler);
-			proof = programTypes(compiler, { lowerOrdering });
-		}
+		if (joins) reproof();
 		info.machineReps = proof.registers;
 		let edited = false;
 		for (const fn of compiler.functions) {
