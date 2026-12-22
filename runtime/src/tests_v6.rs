@@ -573,6 +573,20 @@ fn progress_widgets_are_leaves_and_do_not_accept_text_bindings_or_clicks() {
 }
 
 #[test]
+fn unknown_widget_kinds_are_rejected() {
+    for id in [0, 2] {
+        for kind in [18, 255] {
+            let mut package = screens();
+            package.widgets[id].kind = kind;
+            assert_eq!(
+                Package::from_bytes(&encode(&package)).unwrap_err(),
+                "invalid widget kind"
+            );
+        }
+    }
+}
+
+#[test]
 fn embedded_assets_and_plain_widget_snapshots_survive_property_updates() {
     let plain = mount(&fixture()).snapshot_json().unwrap();
     assert!(!plain.contains("\"visible\":") && !plain.contains("\"variant\":"));
