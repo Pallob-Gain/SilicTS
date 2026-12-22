@@ -59,7 +59,7 @@ Ordinary arrays still use managed values, checked indexing, reference counting, 
 
 ## UVM38 operations under ABI v8
 
-[ABI v9](aot-abi-v9.md) uses the same instruction semantics with typed registration for verified UVM38. Use `--legacy-lowering` to request the ABI v8 path.
+[ABI v9](aot-abi-v9.md) uses the same instruction semantics with typed registration for verified packages.
 
 The [UVM38 instructions](package-v38.md#checked-instructions) add the following optional C entry points to [ABI v8](aot-abi-v8.md). Rebuild the runtime and generated code together for packages using them. These operations use the existing opaque context and status values. Rebuild fixed firmware with descriptor version 3. The emitter declares and checks signatures for the additional operations used by the lowered program.
 

@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "label.h"
 
 #ifdef ESP_PLATFORM
 #include "esp_timer.h"
@@ -67,6 +68,7 @@ typedef struct {
 	uint32_t ticks;
 } span_t;
 
+// Read CCOUNT after the timer on both ends, as floor.h does.
 static span_t start(void) {
 	span_t t;
 	t.us = micros();
@@ -75,8 +77,9 @@ static span_t start(void) {
 }
 
 static span_t stop(span_t t) {
+	const clock_us_t end = micros();
 	t.ticks = cycles() - t.ticks;
-	t.us = micros() - t.us;
+	t.us = end - t.us;
 	return t;
 }
 
@@ -161,6 +164,7 @@ int main(void) {
 	static const int budgets[] = {2000, 4000, 8000, 16000};
 	static const int sizes[] = {8, 64, 256};
 	static const int lengths[] = {4, 16, 256};
+	print_label("vary");
 	for (int round = 1; round <= 27; ++round) {
 		const int phase = (round - 1) % 3, slot = (round - 1) % 4;
 		stack_test(round, depths[slot]);

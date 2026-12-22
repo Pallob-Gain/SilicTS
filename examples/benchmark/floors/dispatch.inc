@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "label.h"
 #ifdef ESP_PLATFORM
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -65,6 +66,7 @@ static uint32_t cycles(void) {
 static inline __attribute__((always_inline)) void measure(const message_t *messages, int round, int by_switch) {
 	const char *name = by_switch ? "message-dispatch-switch" : "message-dispatch-if";
 	counter_t cursor = round % 16, sum = 0;
+	// Read CCOUNT after the timer on both ends, as floor.h does.
 	const int64_t start = micros();
 #ifdef ESP_PLATFORM
 	const uint32_t first = cycles();
@@ -78,10 +80,11 @@ static inline __attribute__((always_inline)) void measure(const message_t *messa
 		if (++cursor == 16) cursor = 0;
 	}
 	__asm__ __volatile__("" : : "g"(sum) : "memory");
+	const int64_t end = micros();
 #ifdef ESP_PLATFORM
 	const uint32_t ticks = cycles() - first;
 #endif
-	const int64_t elapsed = micros() - start;
+	const int64_t elapsed = end - start;
 	if (sum != 31968) abort();
 	printf("BENCH %d %s %.9f\n", round, name, elapsed / 768.0);
 #ifdef ESP_PLATFORM
@@ -104,6 +107,7 @@ int main(void) {
 	};
 	message_t messages[16];
 	for (int i = 0; i < 16; ++i) prepare(&messages[i], keys[i]);
+	print_label("dispatch");
 	for (int round = 1; round <= 27; ++round) {
 		measure(messages, round, 0);
 		measure(messages, round, 1);

@@ -32,7 +32,6 @@ struct Options {
     describe_lifetimes: bool,
     fixed_firmware: bool,
     fixed_shape: bool,
-    legacy_lowering: bool,
     ownership_proof: Option<FixedOwnershipProof>,
     ownership_trial: bool,
     validate_fonts: bool,
@@ -105,7 +104,6 @@ fn parse() -> Result<Option<Options>, String> {
     let mut describe_lifetimes = false;
     let mut fixed_firmware = false;
     let mut fixed_shape = false;
-    let mut legacy_lowering = false;
     let mut ownership_proof = None;
     let mut validate_fonts = false;
     let mut asset_root = None;
@@ -134,13 +132,6 @@ fn parse() -> Result<Option<Options>, String> {
                 return Err("duplicate AOT option: --fixed-firmware".into());
             }
             fixed_firmware = true;
-            continue;
-        }
-        if option == "--legacy-lowering" {
-            if legacy_lowering {
-                return Err("duplicate AOT option: --legacy-lowering".into());
-            }
-            legacy_lowering = true;
             continue;
         }
         if option == "--no-instruction-count" {
@@ -240,22 +231,22 @@ fn parse() -> Result<Option<Options>, String> {
     // A trial emitter can only process its one compiled-in board probe.
     // A production proof never grants entry to this path, or vice versa.
     let ownership_trial = cfg!(feature = "ownership-audit")
-        && fixed_firmware && !legacy_lowering && llvm.is_some() && fixed_image.is_some()
+        && fixed_firmware && llvm.is_some() && fixed_image.is_some()
         && ownership_proof.as_ref().is_some_and(|value| value.len() == 64
             && option_env!("SILICTS_D7_TRIAL") == Some(value.as_str()));
     let ownership_proof = FixedOwnershipProof::requested(
         ownership_proof.as_deref().filter(|_| !ownership_trial),
-        llvm.is_some() && (fixed_firmware || fixed_shape) && !legacy_lowering,
+        llvm.is_some() && (fixed_firmware || fixed_shape),
     )?;
     if no_instruction_count
-        && (llvm.is_none() || !(fixed_firmware || fixed_shape) || legacy_lowering || host.is_some())
+        && (llvm.is_none() || !(fixed_firmware || fixed_shape) || host.is_some())
     {
-        return Err("--no-instruction-count requires --emit-llvm with --fixed-firmware or --fixed-shape, and excludes --legacy-lowering and --emit-host".into());
+        return Err("--no-instruction-count requires --emit-llvm with --fixed-firmware or --fixed-shape, and excludes --emit-host".into());
     }
     if loop_report.is_some()
-        && (llvm.is_none() || !(fixed_firmware || fixed_shape) || legacy_lowering)
+        && (llvm.is_none() || !(fixed_firmware || fixed_shape))
     {
-        return Err("--emit-loop-report requires --emit-llvm with --fixed-firmware or --fixed-shape, and excludes --legacy-lowering".into());
+        return Err("--emit-loop-report requires --emit-llvm with --fixed-firmware or --fixed-shape".into());
     }
     if describe_lifetimes
         && (describe || llvm.is_some() || fixed_image.is_some() || host.is_some() || registration.is_some())
@@ -273,8 +264,8 @@ fn parse() -> Result<Option<Options>, String> {
     if asset_root.is_some() && !validate_fonts && !fixed_firmware {
         return Err("--asset-root requires --validate-fonts or --fixed-firmware".into());
     }
-    if layout.is_some() && (llvm.is_none() || legacy_lowering) {
-        return Err("--emit-layout requires --emit-llvm without --legacy-lowering".into());
+    if layout.is_some() && llvm.is_none() {
+        return Err("--emit-layout requires --emit-llvm".into());
     }
     let layout = layout.map(absolute).transpose()?;
     let loop_report = loop_report.map(absolute).transpose()?;
@@ -378,7 +369,6 @@ fn parse() -> Result<Option<Options>, String> {
         describe_lifetimes,
         fixed_firmware,
         fixed_shape,
-        legacy_lowering,
         ownership_proof,
         ownership_trial,
         validate_fonts,
@@ -523,9 +513,7 @@ fn run() -> Result<(), String> {
     if options.llvm.is_none() && options.host.is_none() && options.registration.is_none() {
         return publish_image();
     }
-    let program = if options.legacy_lowering {
-        Program::from_legacy_package(&package)?
-    } else if let Some(proof) = options.ownership_proof {
+    let program = if let Some(proof) = options.ownership_proof {
         Program::from_audited_fixed_package(&package, proof)?
     } else {
         #[cfg(feature = "ownership-audit")]

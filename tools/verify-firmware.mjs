@@ -239,7 +239,7 @@ export async function verifyFirmware(directory,tools) {
 	// Firmware is always checked against its verified package description.
 	{
 		const hostTarget=process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target');
-		const {emitter}=await selectEmitter(hostTarget,manifest.mode==='aot'&&manifest.nativeDispatch==='fast-only'&&!manifest.legacyLowering,manifest);
+		const {emitter}=await selectEmitter(hostTarget,manifest.mode==='aot'&&manifest.nativeDispatch==='fast-only',manifest);
 		const scratch=fixedImage?await mkdtemp(join(tmpdir(),'silicts-fixed-')):undefined;
 		try {
 			const derived=scratch?['--emit-fixed-image',join(scratch,'application.fixed')]:[];
@@ -324,7 +324,7 @@ export async function verifyFirmware(directory,tools) {
 	}
 	if(!nativeAudit)check(manifest.nativeAudit===undefined,'Unexpected native helper audit for firmware without typed AOT');
 	let integerLoops;
-	if(manifest.mode==='aot'&&nativeDispatch==='fast-only'&&aotAbiVersion===TYPED_AOT_ABI_VERSION&&!legacyLowering)integerLoops=await verifyIntegerLoops(directory,manifest,description,symbols);
+	if(manifest.mode==='aot'&&nativeDispatch==='fast-only'&&aotAbiVersion===TYPED_AOT_ABI_VERSION)integerLoops=await verifyIntegerLoops(directory,manifest,description,symbols);
 	else {
 		check(manifest.nativeLayout===undefined,'Unexpected native layout for untyped firmware');
 		check(manifest.integerLoops===undefined,`Integer loop versions require fast-only ABI v${TYPED_AOT_ABI_VERSION} firmware`);

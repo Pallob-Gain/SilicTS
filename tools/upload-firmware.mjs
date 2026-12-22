@@ -5,7 +5,6 @@ import { dirname, resolve, join, basename } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { ensureEspTools } from './setup-esp.mjs';
-import { verifyFirmware } from './verify-firmware.mjs';
 import { assertFirmwareOutputPath } from './firmware-validation.mjs';
 import { firmwareFlashLayout, validateFirmwarePartitionLayout } from './firmware-layout.mjs';
 import { firmwareBoard } from './firmware-boards.mjs';
@@ -58,7 +57,7 @@ async function regularFile(directory, file, maximum) {
 export async function prepareFlashSegments(directory) {
 	directory = resolve(directory);
 	const manifest = JSON.parse((await regularFile(directory, join(directory, 'firmware.json'), 1024 * 1024)).toString('utf8'));
-	if (manifest.format !== 'uvm-firmware-v1' || !Array.isArray(manifest.flashFiles)) throw new Error('Upload requires an ESP32-S3 firmware manifest');
+	if (!['uvm-firmware-v1', 'silicts-reference-v1'].includes(manifest.format) || !Array.isArray(manifest.flashFiles)) throw new Error('Upload requires an ESP32-S3 firmware manifest');
 	const board = firmwareBoard(manifest.hardware ?? manifest.target);
 	const flashBytes = board.firmware.flashSizeMiB * 1024 * 1024;
 	if (manifest.flashSizeMiB !== undefined && manifest.flashSizeMiB !== board.firmware.flashSizeMiB) throw new Error('Firmware flash size disagrees with its board profile');
@@ -127,12 +126,16 @@ export async function uploadFirmware(options, frozen) {
 		const segments = await prepareFlashSegments(directory);
 		// Pinned controls use their own verifier. ABI and prelude identities
 		// must match the revision that actually built each image.
-		let verify = verifyFirmware;
+		// A C or C++ benchmark reference holds no package and has its own check.
+		const { format } = JSON.parse(await readFile(join(directory, 'firmware.json'), 'utf8'));
+		const [tool, check] = format === 'silicts-reference-v1' ? ['reference-firmware.mjs', 'verifyReference'] :
+			['verify-firmware.mjs', 'verifyFirmware'];
+		let tree = root;
 		if (frozen) {
 			const { sourceTree } = await import('./board-kit-images.mjs');
-			const tree = sourceTree(frozen.record.spec);
-			verify = (await import(pathToFileURL(join(tree, 'tools/verify-firmware.mjs')).href)).verifyFirmware;
+			tree = sourceTree(frozen.record.spec);
 		}
+		const { [check]: verify } = await import(pathToFileURL(join(tree, 'tools', tool)).href);
 		const verification = await verify(directory, tools);
 		const args = buildFlashArgs(options, segments);
 		console.log(`Verified ${verification.mode} firmware: ${directory}`);

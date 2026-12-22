@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { parseAot } from '../tools/aot.mjs';
 import { parseFirmware, firmwareRustEnvironment } from '../tools/firmware.mjs';
 import { firmwareBoard, firmwareConsole } from '../tools/firmware-boards.mjs';
 import { resolveFirmwareOptions, validateFirmwareOptions } from '../tools/firmware-options.mjs';
@@ -31,13 +32,9 @@ test('firmware CLI parses defaults and every supported build-option value', () =
 	assert.throws(() => parseFirmware(['out/app.uvm', '--console', 'usb', '--usb-dfu-on-boot', 'enable']), /DFU.*console usb/);
 });
 
-test('firmware CLI accepts legacy lowering only for native AOT generation', () => {
-	assert.equal(parseFirmware(['app.uvm']).legacyLowering, undefined);
-	assert.equal(parseFirmware(['app.uvm', '--legacy-lowering']).legacyLowering, true);
-	assert.equal(parseFirmware(['--legacy-lowering', '--mode', 'aot', 'app.uvm']).legacyLowering, true);
-	assert.throws(() => parseFirmware(['app.uvm', '--legacy-lowering', '--mode', 'vm']), /requires --mode aot/);
-	assert.throws(() => parseFirmware(['app.uvm', '--legacy-lowering', '--legacy-lowering']), /Repeated/);
-	assert.throws(() => parseFirmware(['app.uvm', '--legacy-lowering', 'false']), /Unexpected/);
+test('native build commands have no switch to the untyped ABI', () => {
+	assert.throws(() => parseFirmware(['app.uvm', '--legacy-lowering']), /Unknown firmware option/);
+	assert.throws(() => parseAot(['app.uvm', '--legacy-lowering']), /Unknown AOT option/);
 });
 
 test('firmware CLI rejects invalid, missing and duplicate build options', () => {

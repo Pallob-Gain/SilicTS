@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "label.h"
 
 #ifdef ESP_PLATFORM
 #include "esp_timer.h"
@@ -43,6 +44,7 @@ static uint32_t cycles(void) {
 #endif
 }
 
+// Read CCOUNT after the timer on both ends, as floor.h does.
 static span_t start(void) {
 	span_t t;
 	t.us = micros();
@@ -51,8 +53,9 @@ static span_t start(void) {
 }
 
 static span_t stop(span_t t) {
+	const int64_t end = micros();
 	t.cycles = cycles() - t.cycles;
-	t.us = micros() - t.us;
+	t.us = end - t.us;
 	return t;
 }
 
@@ -116,6 +119,7 @@ void app_main(void) {
 #else
 int main(void) {
 #endif
+	print_label("strings");
 	for (int round = 1; round <= 27; ++round) {
 		comparisons(round);
 		builder(round);

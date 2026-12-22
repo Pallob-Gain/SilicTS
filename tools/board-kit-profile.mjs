@@ -112,8 +112,12 @@ export function workloadMemory(bytes) {
 		.map(line => physicalMemory(line.slice(line.indexOf('Physical memory bytes:'))));
 	check(rows.length >= 2);
 	const min = key => rows.reduce((n, row) => Math.min(n, row[key]), Infinity);
+	// The touch task is the only other task that an accepted workload reports.
+	// None of them links the network, a codec or application threads.
+	const touch = [...text.matchAll(/\bTouch worker minimum_free_stack_bytes=(\d+)/g)].map(match => counter(match[1]));
 	return { samples: rows.length, minInternalFree: min('minimum'), minStackFree: min('stackFree'),
-		minSampledPsramFree: min('psramFree'), finalInternalFree: rows.at(-1).free };
+		minSampledPsramFree: min('psramFree'), finalInternalFree: rows.at(-1).free,
+		minSampledLargestBlock: min('largest'), minTouchStackFree: touch.length ? Math.min(...touch) : null };
 }
 
 export function analyzeProfile(bytes, entry) {

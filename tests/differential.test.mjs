@@ -153,10 +153,6 @@ test('UVM40 differential execution across checked, typed and fixed lowering', { 
 			/@uvm_aot_fn_\d+_strict\(|guard_fallback:|call [^\n]*@uvm_aot_(?:enter_strict|try_get_)/);
 		assert.deepEqual(observe(fixed.output), expected.normal);
 	});
-	await t.test('ABI v8 cannot lower a UVM40 machine-number package', async () => {
-		await assert.rejects(build('legacy', { legacyLowering: true }),
-			/UVM40 machine numbers require typed AOT without --legacy-lowering/);
-	});
 	await t.test('i686 checked, fixed and dual dispatch', t =>
 		checkI686(t, dir, input, clang, manifest.target, runtime, expected));
 });

@@ -5,6 +5,7 @@ import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepareFlashSegments } from './upload-firmware.mjs';
+import { parseReferenceId, referenceSource } from './board-kit-references.mjs';
 
 export const root = fileURLToPath(new URL('../', import.meta.url));
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -48,12 +49,18 @@ export function writeJson(file, value) {
 	writeFileSync(file, JSON.stringify(value, null, '\t') + '\n', { flag: 'wx' });
 }
 
-const sourcePattern = /^examples\/(?:benchmark\/(?:main|extended|async|numeric|async-handoff|async-controls|async-calls|async-native|vary|strings|dispatch|ownership|ng3-internal|ng3-psram|ng4-soak)|(?:widgets|display|smart-hub|timers)\/main)\.ts$/;
-export function validateSource(source) {
+const sourcePattern = /^examples\/(?:benchmark\/(?:main|extended|async|numeric|async-handoff|async-controls|async-calls|async-native|vary|strings|dispatch|json-rows|records|typed-memory|json-stringify|ownership|ng3-internal|ng3-psram|ng4-soak)\.ts|(?:widgets|display|smart-hub|timers|buffer)\/main\.ts|music\/silent\.tsx)$/;
+export function validateSource(source, reference) {
+	if (reference !== undefined) {
+		const { name, variant } = parseReferenceId(reference);
+		requireKit(source === referenceSource(name, variant), 'Reference and source disagree');
+		return;
+	}
 	requireKit(sourcePattern.test(allowed(source)), 'Unsupported board source. Network and audio fixtures must be isolated first.');
 }
 
 export const ownershipSource = 'examples/benchmark/ownership.ts';
+export const silentMusicSource = 'examples/music/silent.tsx';
 
 function ownershipImage(spec) {
 	const trial = spec.name === 'control-only-ownership';
@@ -92,8 +99,26 @@ export function validateManifest(m, spec) {
 	} else requireKit(m.ownershipAudit === undefined, 'Unexpected ownership audit outside the dedicated trial');
 }
 
+// A reference has no package. Its own verifier checks sources and settings.
+async function referenceRecord(folder, spec) {
+	requireKit(!spec.testMode && !spec.profile && !spec.placement, 'References cannot be instrumented');
+	const json = readFileSync(existing(folder, 'firmware.json'));
+	const manifest = JSON.parse(json);
+	requireKit(manifest.format === 'silicts-reference-v1' && manifest.id === spec.reference && manifest.target === spec.target &&
+		manifest.buildOptions?.cpuFrequencyMHz === 240 && manifest.buildOptions.performance?.profile === 'speed' &&
+		manifest.console?.transport === 'usb', 'Reference manifest disagrees with the plan');
+	const segments = await prepareFlashSegments(folder);
+	const flash = segments.map(s => ({ offset: s.offset, hash: sha256(readFileSync(s.file)) }));
+	const binary = sha256(readFileSync(existing(folder, 'firmware.bin')));
+	requireKit(flash.some(s => s.offset === 0x10000 && s.hash === binary) && manifest.sha256['firmware.bin'] === binary,
+		'Reference application changed after the build');
+	return { version: 1, spec, binary, firmware: sha256(json), sources: manifest.sources, flash,
+		cacheKiB: manifest.buildOptions.performance.instructionCacheKiB, trial: null, applicationBytes: manifest.applicationBytes };
+}
+
 export async function imageRecord(folder, spec) {
-	validateSource(spec.source);
+	validateSource(spec.source, spec.reference);
+	if (spec.reference !== undefined) return referenceRecord(folder, spec);
 	const read = name => readFileSync(existing(folder, name));
 	const json = read('firmware.json');
 	const firmware = JSON.parse(json);
@@ -109,13 +134,15 @@ export async function imageRecord(folder, spec) {
 	requireKit(flash.some(s => s.offset === 0x10000 && s.hash === sha256(binary)), 'Application segment differs from firmware.bin');
 	return { version: 1, spec, package: map.packageSha256, binary: sha256(binary), firmware: sha256(json),
 		sourceMap: sha256(sourceMap), flash, cacheKiB: firmware.buildOptions.performance.instructionCacheKiB,
-		trial: firmware.asyncHotPathTrial ?? null,
+		trial: firmware.asyncHotPathTrial ?? null, applicationBytes: binary.length,
 		...(ownershipImage(spec) ? { ownershipAudit: firmware.ownershipAudit } : {}) };
 }
 
 export async function checkImage(folder, spec) {
 	const record = readJson(existing(folder, 'image.json'));
 	const measured = await imageRecord(folder, spec);
+	// Images frozen before their size was recorded remain valid.
+	if (record.applicationBytes === undefined) delete measured.applicationBytes;
 	requireKit(JSON.stringify(record) === JSON.stringify(measured), 'Board image or build configuration changed after verification');
 	return measured;
 }
@@ -127,7 +154,7 @@ export function runTool(command, args, options = {}) {
 // A control may predate this tool. Select its checkout from Git, never from
 // a user-provided path, and keep the freeze in the controller's output tree.
 export function sourceTree(spec) {
-	validateSource(spec.source);
+	validateSource(spec.source, spec.reference);
 	requireKit(typeof spec.commit === 'string' && /^[0-9a-f]{40}$/.test(spec.commit), 'Expected a full board image commit');
 	const git = (cwd, ...args) => runTool('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', ...args],
 		{ cwd, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -154,7 +181,8 @@ export function sourceTree(spec) {
 				'--git-common-dir', 'HEAD').trimEnd().split(/\r?\n/);
 			if (head !== spec.commit || realpathSync(top) !== cwd || realpathSync(repo) !== common) continue;
 			git(cwd, 'ls-files', '--error-unmatch', '--', spec.source, 'tools/silicts.mjs',
-				'tools/firmware.mjs', 'tools/verify-firmware.mjs', 'tools/upload-firmware.mjs');
+				'tools/firmware.mjs', 'tools/verify-firmware.mjs', 'tools/upload-firmware.mjs',
+				...(spec.reference === undefined ? [] : ['tools/reference-firmware.mjs']));
 			if (!git(cwd, 'status', '--porcelain', '--untracked-files=all', '--', ...inputs)) return cwd;
 		} catch {
 			// Missing, inaccessible or invalid checkout. Try another copy of this pin.
@@ -168,11 +196,23 @@ export async function buildImage(parent, spec) {
 	const folder = resolve(parent, key(spec.name));
 	mkdirSync(folder); // Never reuse an older freeze, even after an interrupted build.
 	const image = join(folder, 'device'), pkg = join(folder, 'program.uvm');
+	if (spec.reference !== undefined) {
+		// The references share one ESP-IDF build tree beside their images.
+		runTool(process.execPath, ['tools/reference-firmware.mjs', 'build', spec.reference, '--target', spec.target,
+			'-o', image, '--work', join(resolve(parent), 'build-reference')], { cwd, stdio: 'inherit', env: imageEnvironment(spec, true) });
+		const record = await imageRecord(image, spec);
+		requireKit(sourceTree(spec) === cwd, 'Build inputs or checkout changed during the freeze');
+		writeJson(join(image, 'image.json'), record);
+		return record;
+	}
 	const flags = [pkg, '--console', 'usb', '--performance-profile', 'speed', '-o', image];
 	if (spec.testMode) flags.push('--test-mode');
 	if (spec.profile) flags.push('--profile');
 	const build = ['tools/silicts.mjs', 'build', spec.source, '--target', spec.target, '-o', pkg];
-	if (spec.external) build.push('--assets', 'external');
+	// The bundled track does not fit beside the code in the application partition.
+	const silent = spec.source === silentMusicSource;
+	if (spec.external || silent) build.push('--assets', 'external');
+	if (silent) build.push('--public-dir', 'examples/music/public');
 	const node = (args, firmware = false) => runTool(process.execPath, args, {
 		cwd, stdio: 'inherit', env: imageEnvironment(spec, firmware),
 	});

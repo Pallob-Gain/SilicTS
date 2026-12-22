@@ -3,10 +3,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
-import { bindLibrary, nativeRegistryForProject } from '../tools/libraries.mjs';
+import { bindLibrary } from '../tools/libraries.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { root } from './thread-fixtures.mjs';
 
@@ -70,12 +70,4 @@ console.log(accumulate(right, right), total());`;
 		assert.equal(snapshot.faulted, false, JSON.stringify(snapshot.failure));
 		assert.deepEqual(snapshot.logs, ['0 9 9 10', '31 31']);
 	}
-
-	// Machine numbers require the typed ABI, including for a mixed ABI1/ABI2 library.
-	const { registryTsv } = await nativeRegistryForProject(directory, { directory: file('raw') });
-	const emitter = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target', 'release', 'uvm-aot' + exe);
-	const raw = spawnSync(emitter, [input, '--native-registry', registryTsv, '--legacy-lowering',
-		'--emit-llvm', file('raw.ll')], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
-	assert.equal(raw.status, 1, raw.stderr);
-	assert.match(raw.stderr, /machine numbers require typed AOT/);
 });

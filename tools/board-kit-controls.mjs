@@ -54,7 +54,81 @@ function ownership(round) {
 		'ownership-grouped': grouped };
 }
 
-const checks = { strings, vary, dispatch, ownership };
+function jsonRows(round) {
+	// Only the last of the 32 rows survives the timed loop.
+	const id = round * 32 + 31;
+	const check = Array.from('unit-' + id).reduce((sum, c, i) => sum + c.charCodeAt(0) * (i + 1), id * 2 + 1);
+	return { 'raw-rotated': check, 'raw-ordered': check, 'typed-ordered': check };
+}
+
+function jsonStringify(round) {
+	function check(name) {
+		const texts = Array.from({ length: 32 }, (_, i) => {
+			const id = round * 32 + i;
+			return JSON.stringify({ id, name: name(id), on: i % 2 === 1 });
+		});
+		return Array.from(texts[31]).reduce((sum, c, i) => sum + c.charCodeAt(0) * (i % 8 + 1), texts.join('').length * 1000);
+	}
+	return { 'stringify-plain': check(id => 'unit-' + id), 'stringify-escaped': check(id => 'unit "' + id + '"\n') };
+}
+
+function records(round) {
+	// The last 64 of 512 records remain in the ring, in slot order.
+	const kept = Array.from({ length: 64 }, (_, slot) => {
+		const i = 448 + slot;
+		return { id: i + round, name: 'entry-' + (round * 16 + i % 16), x: i * 2, y: round };
+	});
+	const create = kept.reduce((sum, { id, name, x, y }, i) => sum + id + name.length * (i + 1) + name.charCodeAt(6) + x + y, 0);
+	let read = 0, dispatch = 0;
+	for (let i = 0; i < 1024; i++) {
+		const entry = kept[(round + i * 5) % 64];
+		read += entry.id + entry.name.length + entry.x;
+	}
+	for (let i = 0; i < 1536; i++) {
+		const n = i % 48, k = i % 8;
+		dispatch += [n + round + k, (n + 1) ** 2 - k, (n + round) * 2 + k * 3][(n + Math.floor(n / 4) + round) % 3];
+	}
+	return { 'record-create-nested': create, 'record-read-nested': read, 'interface-dispatch': dispatch };
+}
+
+function typedMemory(round) {
+	const source = Array.from({ length: 1024 }, (_, i) => (i * 31 + round) % 256);
+	const total = () => source.reduce((sum, value, i) => sum + value * (i % 16 + 1), 0);
+	for (let pass = 0; pass < 64; pass++) source[pass * 3] = (pass + round) % 256;
+	const set = total();
+	for (let pass = 0; pass < 8; pass++) source[pass * 5] = (pass * 7 + round) % 256;
+	// The last change precedes the last pass, so the copy holds every change.
+	const copy = total();
+	let sum = 0;
+	for (let pass = 0; pass < 8; pass++) {
+		source[pass * 7] = (pass * 11 + round) % 256;
+		sum += source.reduce((a, b) => a + b, 0);
+	}
+	const steps = Array.from({ length: 512 }, (_, i) => i);
+	// Group the step numbers by key instead of replaying the collection.
+	function updates(factor, offset, size, weight) {
+		let check = 0;
+		for (let key = 0; key < size; key++)
+			check += 1 + weight(key) * steps.filter(i => (i * factor + round * offset) % size === key).reduce((a, b) => a + b, 0);
+		return check;
+	}
+	function repeats(factor, offset, size) {
+		let check = 0;
+		for (let key = 0; key < size; key++)
+			check += 1 + steps.filter(i => (i * factor + round * offset) % size === key).slice(1).reduce((a, b) => a + b, 0);
+		return check;
+	}
+	return {
+		'u8-set-1024': set, 'u8-copy-loop-1024': copy, 'u8-sum-1024': sum,
+		'map-int-update': updates(37, 11, 128, key => key % 8),
+		'set-int-update': repeats(53, 7, 128),
+		'map-string-update': updates(37, 11, 64, key => (round * 64 + key) % 10 % 8),
+		'set-string-update': repeats(53, 7, 64),
+	};
+}
+
+const checks = { strings, vary, dispatch, ownership, records, 'json-rows': jsonRows, 'json-stringify': jsonStringify,
+	'typed-memory': typedMemory };
 export function controlJob(entry) {
 	if (typeof entry !== 'string' || !Object.hasOwn(checks, entry)) throw new Error('Unknown stand-alone control');
 	const name = 'control-only-' + entry;

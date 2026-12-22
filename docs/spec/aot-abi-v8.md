@@ -185,7 +185,7 @@ every strict copy internal and referenced, and the `.fast_only()` registration.
 
 This section records the scalar transfers introduced during the v8 transition.
 The current [ABI v9 emitter](aot-abi-v9.md) uses them for verified UVM38
-and removes speculative restarts. The v8 rollback path uses legacy lowering.
+and removes speculative restarts.
 Rebuild the emitter and runtime together.
 
 - `uvm_aot_enter_scalars(ctx, function, mask, bits, tags)` performs the

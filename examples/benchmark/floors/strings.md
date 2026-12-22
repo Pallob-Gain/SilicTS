@@ -2,7 +2,7 @@
 
 # NG5 string comparisons
 
-[The standalone benchmark](../strings.ts) runs 27 rounds. Each case measures 768 operations including loop overhead. Use rounds 2–26 for medians and verify all seven `CHECK` values per round before comparing `BENCH` microseconds or board `CYC` samples.
+[The standalone benchmark](../strings.ts) runs 27 rounds. Each case measures 768 operations including loop overhead. Use rounds 2–26 for medians and verify all seven `CHECK` values per round before comparing `BENCH` microseconds or board `CYC` samples. `CYC` includes one timer call, as in [the suite references](suites.md).
 
 Build [strings.c](strings.c) or [strings.cpp](strings.cpp) with the shared [strings.inc](strings.inc) as a separate application under the same settings as the [changing-input controls](vary.md). The C++17 double-counter build uses `-DVARY_DOUBLE_COUNTERS`. The C++ library must support floating-point `std::to_chars`. Desktop runs verify checksums only.
 
