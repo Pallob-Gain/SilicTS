@@ -477,7 +477,9 @@ export class ControlFlowLanguage {
 		// A keys(), values() or entries() call written in the loop head has
 		// no other reader. Its receiver and mode start the same cursor.
 		const table = synchronous && !direct && collection.tableLoop(node, target => this.immutableOrigin(target));
-		const source=fn.expression(direct?.receiver ?? table?.receiver ?? node.expression);
+		const fresh = fn.registers;
+		let source=fn.expression(direct?.receiver ?? table?.receiver ?? node.expression);
+		const element = indexed && dense === undefined && !retained ? this.elementRead(node, type) : undefined;
 		let record,start,value,exits,tail,indexing,pair,scalarItem,reduce;
 		const range = !isIn && !direct && this.compiler.generatorLanguage.rangeLoop(fn, node, source);
 		const privateIterator = protocol.privateLoops.get(node);
@@ -486,11 +488,17 @@ export class ControlFlowLanguage {
 			scalarItem = !awaiting;
 		} else if (privateIterator) {
 			({ record, start, value, exits, scalarItem, reduce } = protocol.privateLoop(fn, node, source, privateIterator));
-		} else if (dense !== undefined || retained || indexed && this.compiler.typedHeap?.listLoops.has(node)) {
+		} else if (dense !== undefined || retained || element || indexed && this.compiler.typedHeap?.listLoops.has(node)) {
 			this.compiler.libraryLanguage.use(fn, node);
 			// The proof excludes custom iterators and sparse writes. Re-read the
 			// length after every body, including push, pop and truncation.
-			const counter = listCounter(fn, node, dense ?? (retained && this.compiler.machine ? 6 : undefined));
+			if (element && source < fresh && !this.boundOnce(node.expression)) {
+				// The loop keeps the array that it started with.
+				const copy = fn.register(node);
+				fn.emit(OP.MOVE, copy, source);
+				source = copy;
+			}
+			const counter = listCounter(fn, node, dense ?? (element || retained && this.compiler.machine ? 6 : undefined));
 			const length = fn.register(node), more = fn.register(node);
 			value = fn.register(node);
 			record = { builtin: true };
@@ -500,8 +508,11 @@ export class ControlFlowLanguage {
 			exits = [fn.emit(OP.JUMP_FALSE, more)];
 			if (direct?.key === 'keys') fn.emit(OP.MOVE, value, counter.index);
 			else {
-				fn.emit(OP.SEQ_GET, value, source, counter.index);
-				if (!retained) {
+				fn.emit(element?.absent ? OP.SEQ_AT : OP.SEQ_GET, value, source, counter.index);
+				if (element) {
+					if (element.rep !== undefined) fn.recordScalarRead(value, element.rep);
+					scalarItem = true;
+				} else if (!retained) {
 					fn.emit(OP.UNBOX, value, value, counter.rep, node);
 					scalarItem = true;
 				}
@@ -583,8 +594,8 @@ export class ControlFlowLanguage {
 						if(!ts.isOmittedExpression(item))this.compiler.libraryLanguage.bindPattern(fn,item.name,pair[index],constant,item);
 					});
 				} else {
-					// A dense numeric load or private step already has a stable
-					// scalar for this trip. Only captures need a fresh cell.
+					// An element load or private step already has a stable
+					// value for this trip. Only captures need a fresh cell.
 					if (scalarItem && constant && ts.isIdentifier(declaration.name) &&
 						!this.compiler.asyncLanguage.captured.has(this.compiler.parameterSymbol(declaration.name) ??
 							this.compiler.checker.getSymbolAtLocation(declaration.name))) {
@@ -619,6 +630,65 @@ export class ControlFlowLanguage {
 		fn.emit(OP.JUMP, 0, 0, start);
 		if (tail) exits.push(...tail());
 		for(const jump of exits)fn.patch(jump);for(const jump of loop.breaks)fn.patch(jump);fn.scopes.pop();
+	}
+	/**
+	 * How a loop over a checked array type reads its elements. Each step is
+	 * v.length and v[i], so a hole traps like v[i], except that it reads as
+	 * undefined where the element type has undefined. The result is undefined
+	 * if the source can bring its own iterator or is not checked.
+	 */
+	elementRead(node, type) {
+		const { compiler } = this, { checker, primitiveLanguage } = compiler;
+		if (!compiler.machine || node.flags & ts.NodeFlags.JavaScriptFile ||
+			compiler.collectionLanguage.protocol.protocols) return;
+		const parts = type.isUnion() ? type.types : [type];
+		if (!parts.every(part => checker.isArrayType(part) || checker.isTupleType(part))) return;
+		const elements = parts.map(part => checker.getIndexTypeOfType(part, ts.IndexKind.Number) ??
+			(checker.isArrayType(part) ? checker.getTypeArguments(part)[0] : undefined));
+		if (!elements.every(Boolean)) return;
+		const missing = checker.getUndefinedType();
+		// A type parameter can stand for a type with undefined.
+		const absent = elements.some(item => checker.isTypeAssignableTo(missing,
+			item.flags & ts.TypeFlags.TypeParameter ? checker.getBaseConstraintOfType(item) ?? missing : item));
+		if (absent) return { absent };
+		const reps = new Set(elements.map(item => this.scalarRep(item)));
+		return { absent, rep: reps.size === 1 ? [...reps][0] : undefined };
+	}
+	/** The exact representation of a Boolean or machine scalar type. */
+	scalarRep(type) {
+		const { checker, primitiveLanguage } = this.compiler, kind = primitiveLanguage.typeKind(type);
+		return kind ? kind === 10 ? REP.NUMBER : REP.U8 + kind - 1 : type === checker.getBooleanType() ? REP.BOOL : undefined;
+	}
+	elementScalar(type) {
+		const { checker } = this.compiler;
+		const item = checker.getIndexTypeOfType(type, ts.IndexKind.Number) ??
+			(checker.isArrayType(type) ? checker.getTypeArguments(type)[0] : undefined);
+		return item && this.scalarRep(item);
+	}
+	/** A name with one binding and no assignment keeps its value. */
+	boundOnce(node) {
+		while (ts.isParenthesizedExpression(node) || ts.isSatisfiesExpression(node)) node = node.expression;
+		if (!ts.isIdentifier(node)) return false;
+		const symbol = this.compiler.resolveSymbol(node), decl = symbol?.valueDeclaration;
+		return symbol?.declarations?.length === 1 &&
+			(ts.isVariableDeclaration(decl) || ts.isParameter(decl) || ts.isBindingElement(decl)) &&
+			!this.assignedNames().has(symbol);
+	}
+	assignedNames() {
+		if (this.assigned) return this.assigned;
+		this.assigned = new Set();
+		const visit = node => {
+			if (ts.isIdentifier(node)) {
+				let target = node;
+				while (ts.isParenthesizedExpression(target.parent) || ts.isAsExpression(target.parent) ||
+					ts.isTypeAssertionExpression(target.parent) || ts.isNonNullExpression(target.parent) ||
+					ts.isSatisfiesExpression(target.parent)) target = target.parent;
+				if (ts.isAssignmentTarget(target)) this.assigned.add(this.compiler.resolveSymbol(node));
+			}
+			ts.forEachChild(node, visit);
+		};
+		for (const file of this.compiler.graph.files) visit(file);
+		return this.assigned;
 	}
 	/**
 	 * Synchronous for-of over a value typed as an array. When the value is an

@@ -478,6 +478,10 @@ impl Program {
         self.functions.first().is_some_and(|f| f.bindings.primitive_lists)
     }
 
+    pub(crate) fn compact_lists(&self) -> bool {
+        self.functions.first().is_some_and(|f| f.bindings.compact_lists)
+    }
+
     pub fn from_package(package: &Package) -> Result<Self, String> {
         Self::from_package_with_loans(package, false)
     }

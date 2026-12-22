@@ -34,7 +34,12 @@ fn plan_for(p: &Program, fused: bool, taken: &dyn Fn(usize) -> bool, layout: Opt
     let mut a = Analysis::plain(f);
     for r in [2, 3] { a.kinds[r] = Kind::Number; }
     a.kinds[4] = Kind::Bool;
-    Views::plan(p, f, &a, Context { taken, restored: &|_| false, fused, layout })
+    // Element reads with a native index use r3 in these programs.
+    let opens = p.functions[0].blocks.iter().filter_map(|block| match block.operation {
+        Operation::Value { opcode: 81, a, c: 3, .. } => Some((block.pc, a)),
+        _ => None,
+    }).collect();
+    Views::plan(p, f, &a, Context { taken, restored: &|_| false, fused, layout, opens })
 }
 
 fn held(p: &Program, pc: usize) -> Option<Held> {
@@ -44,6 +49,38 @@ fn held(p: &Program, pc: usize) -> Option<Held> {
 /// Read x, run one operation, then read y of the same register.
 fn between(operation: Operation) -> Program {
     program(vec![op(73, 2, 0, X), operation, op(73, 3, 0, Y), DONE])
+}
+
+#[test]
+fn an_element_read_supplies_the_view_of_every_access_it_reaches() {
+    let read = op(81, 0, 5, 3);
+    let views = plan_with(&program(vec![read, op(73, 2, 0, X), op(73, 3, 0, Y), DONE]), false, &|_| false);
+    assert_eq!((views.sites[&1].held, views.sites[&2].held), (Held::Yes, Held::Yes));
+    assert_eq!(views.opens(0), Some(LAYOUT | 2 << 16));
+
+    // A read between two accesses replaces the record. Only the first asks.
+    let views = plan_with(&between(read), false, &|_| false);
+    assert_eq!((views.sites[&0].held, views.sites[&2].held), (Held::No, Held::Yes));
+    assert_eq!((views.sites[&0].layout, views.opens(1)), (LAYOUT | 1 << 16, Some(LAYOUT | 2 << 16)));
+
+    // Both arms compare the layout that the read asked for.
+    let arms = program(vec![read, Operation::Branch { register: 4, when_false: 4 },
+        op(73, 2, 0, X), Operation::Jump { target: 5 }, op(73, 3, 0, Y), DONE]);
+    let views = plan_with(&arms, false, &|_| false);
+    assert_eq!((views.sites[&2].held, views.sites[&4].held), (Held::Yes, Held::Yes));
+    assert_eq!(views.opens(0), Some(LAYOUT | 2 << 16));
+
+    // No single layout has the fields of both arms, so each arm asks itself.
+    let mut p = arms;
+    p.constants.truncate(LAYOUT);
+    p.constants.push(Constant::RecordLayout(vec![("x".into(), 11)], 0));
+    p.constants.push(Constant::RecordLayout(vec![("a".into(), 11), ("y".into(), 11)], 0));
+    let views = plan_with(&p, false, &|_| false);
+    assert_eq!((views.sites[&2].held, views.sites[&4].held), (Held::No, Held::No));
+    assert_eq!(views.opens(0), None);
+
+    // No access follows this one.
+    assert_eq!(plan_with(&program(vec![op(73, 2, 0, X), op(81, 1, 5, 3), DONE]), false, &|_| false).opens(1), None);
 }
 
 #[test]

@@ -94,7 +94,7 @@ test('a list element that is only a key keeps its native read beside other value
 		assert.doesNotMatch(ir, /call i32 @uvm_aot_(?:map_get|map_get_scalar|set_has|set_has_scalar|map_set)\(ptr %ctx/);
 		assert.deepEqual([calls('sequence_read'), calls('map_get_word'), calls('set_has_word')], [13, 5, 3]);
 		// Only the list of objects and the constructor of a filled Set.
-		assert.deepEqual([calls('seq_get'), calls('set_add')], [1, 1]);
+		assert.deepEqual([calls('seq_get'), calls('seq_get_open'), calls('set_add')], [0, 1, 1]);
 	}));
 
 test('string keys compare by content and scalar results never replace an owned slot unchecked', {

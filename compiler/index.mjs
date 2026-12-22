@@ -2452,11 +2452,14 @@ class FunctionCompiler {
 		const notThrown = this.emit(OP.JUMP_FALSE, isThrow);
 		this.emit(OP.THROW, frame.value);
 		this.patch(notThrown);
-		const isReturn = this.register(node);
-		this.emit(OP.EQ, isReturn, frame.kind, this.loadConstant(2, node));
-		const normal = this.emit(OP.JUMP_FALSE, isReturn);
-		this.returnValue(frame.value);
-		this.patch(normal);
+		// Inside an array callback a return is one of the loop exits below.
+		if (!this.inlineBodies?.length) {
+			const isReturn = this.register(node);
+			this.emit(OP.EQ, isReturn, frame.kind, this.loadConstant(2, node));
+			const normal = this.emit(OP.JUMP_FALSE, isReturn);
+			this.returnValue(frame.value);
+			this.patch(normal);
+		}
 		for (const { tag, loop, kind } of frame.jumps.values()) {
 			const matches = this.register(node);
 			this.emit(OP.EQ, matches, frame.kind, this.loadConstant(tag, node));
@@ -2492,6 +2495,15 @@ class FunctionCompiler {
 			return;
 		}
 		if (ts.isExpressionStatement(node)) { this.discardExpression(node.expression); return; }
+		const inline = ts.isReturnStatement(node) && this.inlineBodies?.at(-1);
+		if (inline) {
+			// The body of an array callback returns to the loop around it.
+			if (inline.returned !== undefined)
+				this.emit(OP.MOVE, inline.returned, node.expression ? this.expression(node.expression) : this.loadConstant(undefined, node));
+			else if (node.expression) this.discardExpression(node.expression);
+			if (node !== inline.last) this.loopJump(inline.loop, 'continues');
+			return;
+		}
 		if (ts.isReturnStatement(node)) {
 			if (node.expression && this.primitiveNumberReturn && this.compiler.primitiveLanguage.kind(node.expression)) this.fail(node.expression, 'Use Number(value) explicitly when returning an ordinary number');
 			this.returnValue(node.expression ? this.expression(node.expression, this.primitiveReturnKind) : this.implicitReturnValue(node)); return;

@@ -4177,7 +4177,7 @@ pub(super) fn emit(
     };
     let byte_loops = if single && !mixed_reads && function.blocks.iter().any(|b|
         matches!(b.operation, Operation::Value { opcode: 54, b: 26 | 27 | 36..=55 | 57..=77, .. }
-            | Operation::Value { opcode: 81 | 82, .. })
+            | Operation::Value { opcode: 81 | 82 | 84, .. })
             || !analysis.pure[b.pc] && matches!(b.operation, Operation::Value { opcode: 60, .. }))
     {
         seq::Loops::analyze(program, function, analysis)
@@ -4207,8 +4207,8 @@ pub(super) fn emit(
                 consumers[pc] |= matches!(strings::read(function, block.operation), Some(strings::Read::Unit { .. }));
             }
             if !analysis.suspends {
-                // An inline range test reads the local as well.
-                for pc in byte_loops.casts() { consumers[pc] = true; }
+                // An inline range test or window access reads the local as well.
+                for pc in byte_loops.consumers() { consumers[pc] = true; }
                 for (pc, store) in direct_stores.iter().enumerate() { consumers[pc] |= store; }
                 for (pc, native) in consumers.iter_mut().enumerate() { *native |= scalar_return(pc).is_some(); }
                 return NativeUses::new(function, &consumers);
@@ -4474,6 +4474,7 @@ pub(super) fn emit(
             fused: stack_pairs.any() || !cursor_steps.is_empty() || !insertion_runs.is_empty()
                 || public_windows.any() || constructors.has_runs(),
             layout: native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly),
+            opens: byte_loops.records(),
         })
     } else {
         views::Views::default()
@@ -4980,6 +4981,7 @@ pub(super) fn emit(
             Operation::Value { opcode: 74, a, .. } if direct_store.is_some() && !from_frame(a) => Some(a),
             Operation::Value { opcode: 74, .. } if direct_store.is_none() => views.input(pc),
             Operation::Value { opcode: 82, .. } => constructors.indexed_store(pc).map(|(index, _)| index),
+            Operation::Value { opcode: 81 | 84, .. } if byte_loops.argument(pc).is_some() => byte_loops.argument(pc),
             Operation::Return { .. } => scalar_return(pc),
             _ => number_keys.get(&pc).or_else(|| unit_indices.get(&pc)).copied(),
         };
@@ -5101,6 +5103,8 @@ pub(super) fn emit(
                     fast_status(out, &status, &status, &next);
                     continue;
                 }
+                if opcode == 81 && byte_loops.read_element(out, pc, views.opens(pc))
+                    || opcode == 84 && byte_loops.push(out, pc, &analysis.kinds) { continue; }
                 let pinned = byte_loops.reuse_operands(out, pc);
                 if opcode == 82 {
                     if byte_loops.list_store(pc) {
