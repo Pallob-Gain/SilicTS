@@ -2575,14 +2575,15 @@ impl Analysis {
                 !matches!(span[0].operation, Operation::Value { c, .. } if c >> 16 == 1))
             { continue; }
             if function.bindings.machine_numbers {
-                // A checked property, at(), or next().value ?? literal may have separate arm
+                // A checked property, at(), map.get() or next().value ?? literal may have separate arm
                 // temporaries. Keep both copies and the original join. Only
                 // the private tag test and exact UNBOX are replaceable.
                 if let Operation::Value { opcode: 3, a: join, b, c: 0 } = span[4].operation {
                     let Some(arm) = function.blocks.get(pc+6..pc+8) else { continue };
                     let Operation::Value { opcode: 70, a: value, b: input, c: tag @ (1 | 2 | 6..=14) } =
                         arm[0].operation else { continue };
-                    if !next_value && (tag >= 6 || !matches!(span[0].operation,
+                    let table = matches!(span[0].operation, Operation::Value { opcode: 55, b: 161, .. });
+                    if !next_value && !table && (tag >= 6 || !matches!(span[0].operation,
                         Operation::Call { .. } | Operation::Value { opcode: 83, .. }))
                     { continue; }
                     let mut slots = [source, flag, destination, value, join];
@@ -4341,7 +4342,7 @@ pub(super) fn emit(
     }
     let strip_input = strips::Context {
         program, function, analysis, kernels, sites: &sites, dirty: dirty_at,
-        windows: &byte_loops, staged: &staged, fields: &field_loops,
+        windows: &byte_loops, staged: &staged, fields: &field_loops, lookups: &dense_lookups,
     };
     let mut strips = if single && !mixed_reads {
         // An integer version clones its nest from the emitted text. Decide
@@ -4649,7 +4650,7 @@ pub(super) fn emit(
             conditional_checkpoint(out, id, start, &start.to_string(), threshold, Some(&stack_pairs));
         }
         strips.enter(out, start);
-        let prologue = out.len();
+        let mut prologue = out.len();
         constructors.releases(out, function, start);
         stack_pairs.emit(out, start, &analysis.kinds);
         if analysis.pure[start] {
@@ -4660,7 +4661,12 @@ pub(super) fn emit(
             }
             if let Some(read) = [5, 6].into_iter().find_map(|offset|
                 analysis.optional_reads.get(&start.checked_sub(offset)?).filter(|r| r.unbox() == offset)) {
+                let entry = out.len();
                 optional_arm(out, start, *read);
+                // A strip reaches this arm only behind a proven exact hit.
+                if entry == prologue && dense_lookups.counted_key(start - read.unbox()).is_some() {
+                    prologue = out.len();
+                }
             }
             plain &= out.len() == prologue;
             let operations = out.len();

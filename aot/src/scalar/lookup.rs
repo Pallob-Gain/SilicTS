@@ -173,6 +173,7 @@ pub(super) fn insertions(f: &Function, a: &Analysis, fixed: bool) -> BTreeMap<us
 pub(super) struct Dense {
     sites: BTreeMap<usize, usize>,
     exits: BTreeMap<usize, usize>,
+    integers: BTreeMap<usize, usize>,
 }
 
 impl Dense {
@@ -188,6 +189,7 @@ impl Dense {
             if let Some(exit) = prove(p, f, analysis, pc, key) {
                 plan.sites.insert(pc, exit);
                 plan.exits.insert(exit, pc);
+                if matches!(analysis.kinds[key], Kind::Primitive(5 | 6)) { plan.integers.insert(pc, key); }
             }
         }
         plan
@@ -195,6 +197,17 @@ impl Dense {
 
     pub(super) fn can_bypass(&self, pc: usize) -> bool {
         self.sites.contains_key(&pc)
+    }
+
+    /// The key slot of a lookup that reads its actual integer key each time.
+    /// Binary64 keys follow a private position instead.
+    pub(super) fn counted_key(&self, pc: usize) -> Option<usize> {
+        self.integers.get(&pc).copied()
+    }
+
+    /// This copy only supplies the receiver of a pinned lookup.
+    pub(super) fn receiver_copy(&self, pc: usize) -> bool {
+        self.sites.contains_key(&(pc + 2))
     }
 
     pub(super) fn entry(&self, out: &mut String) {
@@ -386,10 +399,8 @@ probe_{pc}:
     // Zero means a binary64 payload. Compact rows must advertise exactly
     // the output kind requested by the expression's present arm.
     let result = tag & !uvm_runtime::aot::SCALAR_OPTIONAL;
-    let word = selector == 161 && matches!(result, 1..=6 | 9);
-    let request = if selector == 161 && matches!(result, 1..=9) {
-        selector | (result as usize) << 16
-    } else { selector };
+    let stride = stride(selector, result);
+    let request = if stride.is_some() { selector | (result as usize) << 16 } else { selector };
     // -2 starts a new loop. -1 permanently declines this pass. Only an
     // actual successful first read can pin storage; traps are never replayed.
     writeln!(out, "  %first_{pc} = icmp eq i32 %extent_{pc}, -2
@@ -402,7 +413,6 @@ pin_table_{pc}:
   %n_{pc} = load i32, ptr %shape_{pc}").unwrap();
     // Check the actual stride once. Binary64 can also use general
     // entries, so freeze the stride only for a fixed primitive lane.
-    let stride = (request != selector).then_some(if word { 16 } else { 24 });
     if let Some(bytes) = stride {
         writeln!(out, "  %layout_{pc} = getelementptr i32, ptr %shape_{pc}, i32 1
   %bytes_{pc} = load i32, ptr %layout_{pc}
@@ -440,26 +450,7 @@ dense_miss_{pc}:
   store i1 false, ptr %dirty_{destination}
   br label %pc_{next}
 dense_number_{pc}:", uvm_runtime::aot::SCALAR_NULLISH).unwrap();
-        let stride = match stride {
-            Some(bytes) => bytes.to_string(),
-            None => {
-                writeln!(out, "  %stride_ptr_{pc} = getelementptr i32, ptr %shape_{pc}, i32 1
-  %stride_{pc} = load i32, ptr %stride_ptr_{pc}").unwrap();
-                format!("%stride_{pc}")
-            }
-        };
-        writeln!(out, "  %offset_{pc} = mul i32 %pos_{pc}, {stride}
-  %table_data_{pc} = load ptr, ptr %dense_data_{pc}
-  %address_{pc} = getelementptr i8, ptr %table_data_{pc}, i32 %offset_{pc}").unwrap();
-        if word {
-            writeln!(out, "  %word_{pc} = load i32, ptr %address_{pc}, align 4, !noalias !2
-  %payload_{pc} = zext i32 %word_{pc} to i64").unwrap();
-        } else {
-            writeln!(out, "  %payload_{pc} = load i64, ptr %address_{pc}, align 4, !noalias !2").unwrap();
-        }
-        super::store_bits(out, destination, analysis.kinds[destination],
-            &format!("%payload_{pc}"), &format!("dense_result_{pc}"));
-        out.push_str("  store i32 0, ptr %optional_status\n");
+        load_row(out, pc, destination, analysis.kinds[destination]);
     } else {
         debug_assert_eq!(analysis.kinds[destination], Kind::Bool);
         writeln!(out, "  store i1 %hit_{pc}, ptr %r{destination}").unwrap();
@@ -468,6 +459,53 @@ dense_number_{pc}:", uvm_runtime::aot::SCALAR_NULLISH).unwrap();
   br label %pc_{next}
 lookup_done_{pc}:
   %producer_{pc} = phi i32 [%probe_status_{pc}, %probe_{pc}], [0, %pin_table_{pc}]").unwrap();
+}
+
+/// Row size of a table whose value column has exactly this lane. Other
+/// binary64 values can also use general entries, which report their own.
+fn stride(selector: usize, result: u32) -> Option<u32> {
+    match result {
+        1..=6 | 9 if selector == 161 => Some(16),
+        7 | 8 if selector == 161 => Some(24),
+        _ => None,
+    }
+}
+
+/// Read the value at position `%pos_{pc}`, which is inside the pinned table.
+fn load_row(out: &mut String, pc: usize, destination: usize, kind: Kind) {
+    let stride = stride(161, kind.tag());
+    let bytes = match stride {
+        Some(bytes) => bytes.to_string(),
+        None => {
+            writeln!(out, "  %stride_ptr_{pc} = getelementptr i32, ptr %shape_{pc}, i32 1
+  %stride_{pc} = load i32, ptr %stride_ptr_{pc}").unwrap();
+            format!("%stride_{pc}")
+        }
+    };
+    writeln!(out, "  %offset_{pc} = mul i32 %pos_{pc}, {bytes}
+  %table_data_{pc} = load ptr, ptr %dense_data_{pc}
+  %address_{pc} = getelementptr i8, ptr %table_data_{pc}, i32 %offset_{pc}").unwrap();
+    if stride == Some(16) {
+        writeln!(out, "  %word_{pc} = load i32, ptr %address_{pc}, align 4, !noalias !2
+  %payload_{pc} = zext i32 %word_{pc} to i64").unwrap();
+    } else {
+        writeln!(out, "  %payload_{pc} = load i64, ptr %address_{pc}, align 4, !noalias !2").unwrap();
+    }
+    super::store_bits(out, destination, kind, &format!("%payload_{pc}"), &format!("dense_result_{pc}"));
+    out.push_str("  store i32 0, ptr %optional_status\n");
+}
+
+/// A lookup inside a strip. Its gate has proven that the key is in the table.
+pub(super) fn strip_hit(out: &mut String, pc: usize, operation: Operation, key: usize, analysis: &Analysis) {
+    let Operation::Value { a: destination, b: selector, .. } = operation else { unreachable!() };
+    writeln!(out, "  ; silicts-pc {pc}").unwrap();
+    if selector == 161 {
+        writeln!(out, "  %pos_{pc} = load i32, ptr %r{key}").unwrap();
+        load_row(out, pc, destination, analysis.kinds[destination]);
+    } else {
+        writeln!(out, "  store i1 true, ptr %r{destination}").unwrap();
+    }
+    writeln!(out, "  store i1 false, ptr %dirty_{destination}").unwrap();
 }
 
 #[cfg(test)]

@@ -7,6 +7,7 @@
 //!
 //! - every counted exit test stays true;
 //! - every pinned access whose index is an induction value stays in bounds;
+//! - every pinned Map or Set lookup of an induction value finds its key;
 //! - every operand copy or length read cached by a pin is still cached;
 //! - no conditional checkpoint in the loop becomes due.
 //!
@@ -19,7 +20,7 @@
 //!
 //! A strip contains no runtime call, position store, trap or checkpoint.
 //! Any operation this module does not recognize keeps the ordinary loop.
-use super::{group_cost, group_successors, refs::Staged, seq, Analysis, Kernel, Kind};
+use super::{group_cost, group_successors, lookup, refs::Staged, seq, Analysis, Kernel, Kind};
 use crate::heap::{self, Access};
 use crate::ir::{Function, Operation, Program};
 use crate::loopemit::{definitions, map_names};
@@ -49,6 +50,7 @@ pub(super) struct Context<'a> {
     pub(super) windows: &'a seq::Loops,
     pub(super) staged: &'a Staged,
     pub(super) fields: &'a heap::Loops,
+    pub(super) lookups: &'a lookup::Dense,
 }
 
 /// A wrapping 32-bit sum of the values that registers hold when an
@@ -157,6 +159,8 @@ enum Work {
     Window,
     ReadField(usize),
     StoreField(usize),
+    /// A lookup in a pinned dense table that the gate proves to hit.
+    Lookup { key: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -201,6 +205,8 @@ struct Strip {
     /// i1 slots that must be true, and i32 slots or pointers that must not be zero.
     flags: BTreeSet<String>,
     nonzero: BTreeSet<String>,
+    /// i32 slots that must be greater than zero.
+    positive: BTreeSet<String>,
     pointers: BTreeSet<String>,
     limits: Vec<Limit>,
     /// Accesses whose bound the gate has proven.
@@ -323,6 +329,8 @@ impl Context<'_> {
         };
         let sum = |sum: Option<Sum>| sum.map_or(Fact::Other, Fact::Word);
         let result = match op {
+            // The nullish test of a lookup, which always hits in a strip.
+            Operation::KnownTagTest { .. } if pc > 0 && self.lookups.counted_key(pc - 1).is_some() => Fact::Flag(false),
             _ if self.analysis.omitted[pc].is_some() || !self.analysis.pure[pc] => Fact::Other,
             V { opcode: 3, a, b, c: 0 } if kinds[a] == kinds[b] => facts[b].clone(),
             V { opcode: 0, a, b, .. } => match self.program.constants.get(b) {
@@ -366,6 +374,9 @@ impl Context<'_> {
             let (start, end) = self.analysis.groups[group];
             for pc in start..end {
                 self.transfer(facts, pc);
+            }
+            if let (Work::Lookup { .. }, Operation::Value { a, b: 163 | 169, .. }) = (work, self.operation(start)) {
+                facts[a] = Fact::Flag(true);
             }
         }
     }
@@ -428,6 +439,7 @@ impl Strip {
             members: Vec::new(),
             flags: BTreeSet::new(),
             nonzero: BTreeSet::new(),
+            positive: BTreeSet::new(),
             pointers: BTreeSet::new(),
             limits: Vec::new(),
             proven: BTreeSet::new(),
@@ -479,6 +491,15 @@ impl Strip {
             return Some(Work::Native);
         }
         let clean = |except: Option<usize>| ctx.dirty[start].iter().all(|&r| Some(r) == except);
+        // The first ordinary pass pins the table and keeps its receiver copy.
+        // A negative length means that no table is pinned.
+        if let Some(key) = ctx.lookups.counted_key(start) {
+            self.positive.insert(format!("dense_len_{start}"));
+            return clean(Some(key)).then_some(Work::Lookup { key });
+        }
+        if ctx.lookups.receiver_copy(start) {
+            return clean(None).then_some(Work::Skip);
+        }
         if let Some(bound) = ctx.windows.bound(start) {
             match bound {
                 seq::Bound::Nonzero(slot) => {
@@ -555,6 +576,13 @@ impl Strip {
             // Joins only keep equal facts, so a sum always names register
             // values from the start of this very iteration.
             let before = facts.clone();
+            if let (&Work::Lookup { key }, Some(latch)) = (work, proven) {
+                let Fact::Word(value) = &facts[key] else { return None };
+                let limit = Limit::Index(value.clone(), Step::of(value, latch)?, format!("dense_len_{}", groups[g].0));
+                if !self.limits.contains(&limit) {
+                    self.limits.push(limit);
+                }
+            }
             ctx.apply(&mut facts, g, work);
             let mut follow = |pc: usize, facts: &[Fact]| -> Option<End> {
                 let to = ctx.group_at(pc)?;
@@ -730,6 +758,10 @@ impl Strip {
             writeln!(out, "  %strip_len_{h}_{i} = load i32, ptr %{slot}\n  %strip_open_{h}_{i} = icmp ne i32 %strip_len_{h}_{i}, 0").unwrap();
             ready.push(format!("%strip_open_{h}_{i}"));
         }
+        for (i, slot) in self.positive.iter().enumerate() {
+            writeln!(out, "  %strip_rows_{h}_{i} = load i32, ptr %{slot}\n  %strip_dense_{h}_{i} = icmp sgt i32 %strip_rows_{h}_{i}, 0").unwrap();
+            ready.push(format!("%strip_dense_{h}_{i}"));
+        }
         for (i, slot) in self.pointers.iter().enumerate() {
             writeln!(out, "  %strip_ptr_{h}_{i} = load ptr, ptr %{slot}\n  %strip_held_{h}_{i} = icmp ne ptr %strip_ptr_{h}_{i}, null").unwrap();
             ready.push(format!("%strip_held_{h}_{i}"));
@@ -882,6 +914,7 @@ impl Strip {
                     body.push_str(text);
                 }
                 Work::Skip => {}
+                Work::Lookup { key } => lookup::strip_hit(&mut body, start, ctx.operation(start), key, ctx.analysis),
                 Work::Window => {
                     let missed = ctx.windows.strip_access(&mut body, start, self.proven.contains(&start),
                         self.aligned.get(&start).map_or(1, |&(_, _, width)| width));
