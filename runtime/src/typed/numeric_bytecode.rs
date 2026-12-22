@@ -182,6 +182,7 @@ mod tests {
         verify_program(
             &[f],
             &constants,
+            &[],
             [0],
             &[Signature {
                 inputs: vec![Dyn],
@@ -442,7 +443,7 @@ mod tests {
             };
             let claims = crate::typed::read(&mut reader, &mut functions, &[])?;
             assert_eq!(reader.position, bytes.len());
-            verify_program(&functions, &[], [0], &claims)
+            verify_program(&functions, &[], &[], [0], &claims)
         };
         let fits = op(60, 1, 0, 6 | (19 << 8));
         verify(&payload, fits).unwrap();

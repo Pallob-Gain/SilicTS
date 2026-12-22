@@ -6,12 +6,13 @@ use std::collections::VecDeque;
 // No input from the serialized table participates in this computation. Operand
 // bounds, valid primitive selectors, catch ranges and definite assignment have
 // all been checked by verify_function_full before the proof runs.
-fn fixed_result(instruction: Instruction, constants: &[Value]) -> Rep {
+fn fixed_result(instruction: Instruction, constants: &[Value], states: &[Rep]) -> Rep {
     if let Some(rep) = numeric::result(instruction) {
         return rep;
     }
     match instruction.opcode {
         0 => Rep::of(&constants[instruction.b]),
+        1 => states.get(instruction.b).copied().unwrap_or(Rep::Dyn),
         9..=12 | 20 | 26 | 68 => Rep::Bool,
         69 => Rep::Dyn, // BOX intentionally forgets the source representation.
         72 if instruction.b < Rep::RECORD
@@ -25,7 +26,7 @@ fn fixed_result(instruction: Instruction, constants: &[Value]) -> Rep {
         55 if instruction.b == 211 => Rep::Primitive(1),
         // A bad receiver fails before assignment.
         55 if instruction.b == 218 => Rep::Number,
-        // Includes state, native/indirect calls, untyped heap reads, closure
+        // Includes native/indirect calls, untyped heap reads, closure
         // cells and yield. None of their payloads are trusted.
         _ => Rep::Dyn,
     }
@@ -76,6 +77,16 @@ fn dependent_result(instruction: Instruction, reps: &[Option<Rep>]) -> Option<Re
     })
 }
 
+/// What every read of a state yields. The state starts with this constant, and
+/// STORE_STATE traps before it assigns a value of any other type. A reset
+/// restores the constant. No other operation or host interface writes a state.
+pub(crate) fn state_rep(initial: &Value) -> Rep {
+    match Rep::of(initial) {
+        Rep::Null | Rep::Undefined => Rep::Dyn,
+        rep => rep,
+    }
+}
+
 struct Proof {
     facts: Vec<Option<Rep>>,
     pending: VecDeque<usize>,
@@ -110,6 +121,7 @@ impl Proof {
 fn derive_registers(
     function: &Function,
     constants: &[Value],
+    states: &[Rep],
     inputs: &[Rep],
     previous: &[Signature],
 ) -> Result<Vec<Rep>> {
@@ -157,7 +169,7 @@ fn derive_registers(
             // Successful UNBOX proves exactly the requested tag, even when
             // the operand is opaque. The failed path traps before assignment.
             70 => proof.merge(destination, numeric::decode(instruction.c)?),
-            _ => proof.merge(destination, fixed_result(instruction, constants)),
+            _ => proof.merge(destination, fixed_result(instruction, constants, states)),
         }
     }
     proof.propagate(&function.code);
@@ -227,7 +239,7 @@ fn check_registers(function: &Function, facts: &[Rep]) -> Result<()> {
 
 #[cfg(test)]
 pub(super) fn verify_registers(function: &Function, constants: &[Value]) -> Result<()> {
-    let facts = derive_registers(function, constants, &vec![Rep::Dyn; function.arity], &[])?;
+    let facts = derive_registers(function, constants, &[], &vec![Rep::Dyn; function.arity], &[])?;
     check_registers(function, &facts)
 }
 
@@ -253,6 +265,7 @@ fn scalar_await_rederives_exact_results_and_rejects_forged_claims() {
         verify_program(
             std::slice::from_ref(f),
             &constants,
+            &[],
             [0],
             &[Signature {
                 inputs: vec![],
@@ -290,7 +303,7 @@ fn scalar_await_revisits_cycles_and_conflicting_writes() {
     );
     f.is_async = true;
     let constants = [Value::Bool(true), Value::Number(1.0)];
-    let infer = |f: &Function| derive_registers(f, &constants, &[], &[]).unwrap();
+    let infer = |f: &Function| derive_registers(f, &constants, &[], &[], &[]).unwrap();
     assert_eq!(infer(&f), [Bool, Bool]);
     f.code[0].b = 1;
     assert_eq!(infer(&f), [Number, Number]);
@@ -348,7 +361,7 @@ fn pop_result_is_proven_from_the_verified_fallback_and_requires_two_arguments() 
         instruction(55, 2, 213, 2 << 16),
         instruction(16, 2, 0, 0),
     ], 3);
-    let infer = |f: &Function| derive_registers(f, &constants, &[], &[]);
+    let infer = |f: &Function| derive_registers(f, &constants, &[], &[], &[]);
     assert_eq!(infer(&f).unwrap(), vec![Dyn, Primitive(7), Primitive(7)]);
     f.code.insert(1, instruction(3, 1, 0, 0));
     assert_eq!(infer(&f).unwrap(), vec![Dyn, Dyn, Dyn]);
@@ -426,6 +439,7 @@ impl Evidence {
 fn derive_signatures(
     functions: &[Function],
     constants: &[Value],
+    states: &[Rep],
     external: impl IntoIterator<Item = usize>,
 ) -> Result<Vec<Signature>> {
     let mut opaque: Vec<bool> = functions
@@ -465,7 +479,7 @@ fn derive_signatures(
             })
             .collect();
         for (id, function) in functions.iter().enumerate() {
-            let reps = derive_registers(function, constants, &previous[id].inputs, &previous)?;
+            let reps = derive_registers(function, constants, states, &previous[id].inputs, &previous)?;
             for op in &function.code {
                 match op.opcode {
                     33 if !opaque[op.b] => {
@@ -498,13 +512,14 @@ fn derive_signatures(
 pub(super) fn derive_program(
     functions: &[Function],
     constants: &[Value],
+    states: &[Rep],
     external: impl IntoIterator<Item = usize>,
 ) -> Result<Vec<(Signature, Vec<Rep>)>> {
-    let signatures = derive_signatures(functions, constants, external)?;
+    let signatures = derive_signatures(functions, constants, states, external)?;
     let registers = functions
         .iter()
         .zip(&signatures)
-        .map(|(function, own)| derive_registers(function, constants, &own.inputs, &signatures))
+        .map(|(function, own)| derive_registers(function, constants, states, &own.inputs, &signatures))
         .collect::<Result<Vec<_>>>()?;
     Ok(signatures.into_iter().zip(registers).collect())
 }
@@ -512,10 +527,11 @@ pub(super) fn derive_program(
 pub(crate) fn verify_program(
     functions: &[Function],
     constants: &[Value],
+    states: &[Rep],
     external: impl IntoIterator<Item = usize>,
     claims: &[Signature],
 ) -> Result<()> {
-    let signatures = derive_signatures(functions, constants, external)?;
+    let signatures = derive_signatures(functions, constants, states, external)?;
     for (id, function) in functions.iter().enumerate() {
         if signatures[id] != claims[id] {
             return Err(format!(
@@ -533,7 +549,7 @@ pub(crate) fn verify_program(
                 ));
             }
         }
-        let facts = derive_registers(function, constants, &signatures[id].inputs, &signatures)?;
+        let facts = derive_registers(function, constants, states, &signatures[id].inputs, &signatures)?;
         check_registers(function, &facts)?;
     }
     Ok(())

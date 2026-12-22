@@ -18,7 +18,7 @@ mod liveness;
 mod verify;
 pub(super) use reps::Rep;
 #[cfg(not(target_os = "espidf"))]
-pub(super) use verify::verify_program;
+pub(super) use verify::{state_rep, verify_program};
 #[cfg(all(test, not(target_os = "espidf")))]
 use verify::verify_registers;
 
@@ -162,11 +162,12 @@ pub(super) fn read(
 pub(super) fn contracts(
     functions: &[Function],
     constants: &[crate::Value],
+    states: &[Rep],
     external: impl IntoIterator<Item = usize>,
     proven: bool,
 ) -> Vec<u8> {
     let facts = if proven {
-        verify::derive_program(functions, constants, external).ok()
+        verify::derive_program(functions, constants, states, external).ok()
     } else {
         None
     };

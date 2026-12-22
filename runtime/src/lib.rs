@@ -2474,7 +2474,8 @@ impl Package {
                 Some(&on_data),
                 Some(&hardware),
             );
-            typed::verify_program(&functions, &constants, external, &contracts)?;
+            let kinds: Vec<_> = states.iter().map(|state| typed::state_rep(&state.initial)).collect();
+            typed::verify_program(&functions, &constants, &kinds, external, &contracts)?;
             native::exact::verify_machine_imports(&functions, &native_imports)?;
             for function in &mut functions {
                 function.prepare_final_moves();

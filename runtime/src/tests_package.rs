@@ -853,6 +853,7 @@ pub(crate) fn sections(package: &Package) -> Sections {
         package.on_data.as_deref(),
         Some(&board),
     );
-    *wire.section("types") = typed::contracts(&functions, &constants, external, checked.is_ok());
+    let states: Vec<_> = package.states.iter().map(|state| typed::state_rep(&state.initial)).collect();
+    *wire.section("types") = typed::contracts(&functions, &constants, &states, external, checked.is_ok());
     wire
 }
