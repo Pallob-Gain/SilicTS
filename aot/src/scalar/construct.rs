@@ -21,7 +21,10 @@ struct Store {
 pub(super) struct Constructors {
     sites: BTreeMap<usize, Vec<Store>>,
     markers: BTreeSet<usize>,
+    // The next operation stores the new record in an array.
     array_sites: BTreeSet<usize>,
+    // A superset, including pushes. It only asks for a body on a page.
+    paged: BTreeSet<usize>,
     // SEQ_SET -> (private i32 subscript, consumed scalar owner).
     indexed_stores: BTreeMap<usize, (usize, usize)>,
     retired: BTreeMap<usize, usize>,
@@ -29,6 +32,32 @@ pub(super) struct Constructors {
     emplaced: BTreeMap<usize, usize>,
     runs: BTreeMap<usize, runs::Run>,
     forwarded: BTreeMap<usize, forwards::Read>,
+}
+
+// Whether a new record goes into an array later in the same straight run of
+// code, by an indexed store or a push. This selects only where the body is
+// stored. It never changes a check, a charge or the order of effects.
+fn joins_list(f: &Function, join: &[bool], site: usize, dst: usize) -> bool {
+    use Operation::Value as V;
+    const PUSH: usize = 6;
+    let mut names = BTreeSet::from([dst]);
+    for b in f.blocks.iter().skip(site + 1).take(12) {
+        if join[b.pc] { return false; }
+        match b.operation {
+            V { opcode: 82, c, .. } if names.contains(&c) => return true,
+            V { opcode: 55, b: PUSH, c, .. } => {
+                let first = c & 0xffff;
+                if (first + 1..first + (c >> 16)).any(|r| names.contains(&r)) { return true; }
+            }
+            V { .. } => {}
+            _ => return false,
+        }
+        let copy = matches!(b.operation, V { opcode: 3, b, .. } if names.contains(&b));
+        for r in writes(b.operation).into_iter().flatten() {
+            if copy { names.insert(r); } else { names.remove(&r); }
+        }
+    }
+    false
 }
 
 impl Constructors {
@@ -151,6 +180,9 @@ impl Constructors {
                             }
                         }
                     }
+                    if joins_list(f, &join, pc, dst) {
+                        result.paged.insert(pc);
+                    }
                     result.sites.insert(pc, stores);
                 }
             }
@@ -257,7 +289,7 @@ placed_ok_{pc}:
 reserve_{pc}:").unwrap();
         }
         let allocated = if direct.is_some() { "fallback" } else { "object" };
-        let dst = if self.array_sites.contains(&pc) {
+        let dst = if self.paged.contains(&pc) {
             dst | uvm_runtime::aot::ARRAY_CONSTRUCTION as usize
         } else { dst };
         writeln!(

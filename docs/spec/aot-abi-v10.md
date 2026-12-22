@@ -338,6 +338,27 @@ because a loaned receiver does not own its record.
 The expected layout comes from the constants which declare every accessed
 field. It is a hint. Only the runtime comparison permits an access.
 
+### Record pages
+
+Bit 16 of the destination of `uvm_aot_alloc_scalar` (`ARRAY_CONSTRUCTION`)
+asks for a body on a shared page. The compiler sets it if a later operation
+in the same straight run of code stores the new record in an array or pushes
+it. The bit selects only the place of the body. It proves nothing about the
+owner, so a store may still set `ARRAY_MOVE_SOURCE` only under its own rule.
+
+With `reuse-scalar-block`, a page holds eight bodies of one layout. While it
+has a free slot, a construction which names the same layout constant takes it
+without reading the layout or the allocator. This path reads every quota
+input again: the active strings, the owner's storage bound, external storage,
+the container count and a due collection. It declines without an effect if
+
+* a collection is due, or this record would request one,
+* the record would reach three quarters of the storage quota,
+* a parser holds an exact storage bound, or
+* the destination register still owns a value.
+
+The checked allocation then makes the decision and reports the error.
+
 ## Machine table reads
 
 Typed collection selectors 160–179 have individual native entries. Reads

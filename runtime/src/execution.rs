@@ -1233,7 +1233,6 @@ impl Machine<'_> {
         {
             return None;
         }
-        let Value::RecordLayout(layout) = self.constants.get(layout_id)? else { return None };
         let Value::Array(owner) = self.registers.get(array)?.as_ref()? else { return None };
         // Do not hold a RefMut over the debug accounting scan. Only scalar
         // bodies can be retired here, with no roots, effects or text charge.
@@ -1241,11 +1240,20 @@ impl Machine<'_> {
             return None;
         }
         let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
-        let used = self.native.retained_storage_bound(&mut self.retained_storage);
-        let record = self.native.values.try_reserve_bounded_struct(
-            layout, active.saturating_add(used), true,
-        )?;
-        self.retained_storage = self.retained_storage.map(|n| n + typed::heap::charge(layout));
+        let used = active.saturating_add(self.native.retained_storage_bound(&mut self.retained_storage));
+        #[cfg(feature = "reuse-scalar-block")]
+        let open = self.native.values.try_open_slot(layout_id, used);
+        #[cfg(not(feature = "reuse-scalar-block"))]
+        let open = None;
+        let (record, charge) = match open {
+            Some(record) => record,
+            None => {
+                let Value::RecordLayout(layout) = self.constants.get(layout_id)? else { return None };
+                let record = self.native.values.try_reserve_bounded_struct(layout, used, Some(layout_id))?;
+                (record, typed::heap::charge(layout))
+            }
+        };
+        self.retained_storage = self.retained_storage.map(|n| n + charge);
         // The reservation cannot re-enter the owner. Keep the old record
         // alive through the quota check and allocate a distinct identity.
         let address = record.init_address();
@@ -1284,7 +1292,41 @@ impl Machine<'_> {
     // fixed emitter's stores. The old destination stays live through quota
     // checks, exactly as it does for the interpreter's STRUCT_NEW.
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    #[inline(always)]
     pub(super) fn alloc_scalar(&mut self, dst: usize, layout_id: usize, batch: bool) -> Result<*mut u8> {
+        #[cfg(feature = "reuse-scalar-block")]
+        if batch {
+            if let Some(address) = self.open_scalar(dst, layout_id) { return Ok(address); }
+        }
+        self.admit_scalar(dst, layout_id, batch.then_some(layout_id))
+    }
+
+    // Records that join an array usually find a page with free slots. Decline
+    // before any effect if a collection, a scan or the old destination value
+    // needs attention. The checked path below then decides everything again.
+    #[cfg(feature = "reuse-scalar-block")]
+    #[inline(always)]
+    fn open_scalar(&mut self, dst: usize, layout_id: usize) -> Option<*mut u8> {
+        if self.registers.get(dst)?.is_some() || !self.native.gc_quiet_after(0) { return None; }
+        let bound = self.retained_storage?;
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
+        let used = active.saturating_add(bound + self.native.external_retained_storage_bytes());
+        #[cfg(debug_assertions)]
+        if self.native.values.record_page_open(layout_id) {
+            let Some(Value::RecordLayout(layout)) = self.constants.get(layout_id) else { return None };
+            debug_assert!(self.native.values.record_page_serves(layout));
+        }
+        let (record, charge) = self.native.values.try_open_slot(layout_id, used)?;
+        self.retained_storage = Some(bound + charge);
+        let address = record.init_address();
+        // An empty slot has no text charge and nothing to release.
+        self.registers[dst] = Some(Value::Heap(record));
+        Some(address)
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    #[inline(never)]
+    fn admit_scalar(&mut self, dst: usize, layout_id: usize, batch: Option<usize>) -> Result<*mut u8> {
         let Some(Value::RecordLayout(layout)) = self.constants.get(layout_id) else {
             return Err(typed::panic::typed_violation());
         };

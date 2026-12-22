@@ -158,6 +158,9 @@ struct Batch {
     descriptor: Rc<Descriptor>,
     // The first unpublished slot of the cursor page.
     next: usize,
+    // The layout constant of the last hinted construction. Constants never
+    // change, so it names this descriptor's layout without a comparison.
+    constant: Option<usize>,
 }
 
 #[cfg(feature = "scalar-pages")]
@@ -297,7 +300,7 @@ impl Heap {
 
     // The fixed emitter writes every field before the next service boundary.
     pub(crate) fn reserve(&mut self, layout: &LayoutRef) -> ObjRef {
-        self.reserve_for(layout, false)
+        self.reserve_for(layout, None)
     }
 
     // A full page has no unpublished slots and needs no cursor. Reuse
@@ -330,7 +333,7 @@ impl Heap {
         let page = Batch::page(first, GROUP)?;
         let descriptor = match current {
             Some(batch) => &batch.descriptor,
-            None => &self.2.insert(Batch { descriptor: seed.clone(), next: GROUP }).descriptor,
+            None => &self.2.insert(Batch { descriptor: seed.clone(), next: GROUP, constant: None }).descriptor,
         };
         let totals = &descriptor.totals;
         totals.live.set(totals.live.get() + GROUP);
@@ -343,19 +346,44 @@ impl Heap {
         Some(first)
     }
 
-    pub(crate) fn reserve_for(&mut self, layout: &LayoutRef, _batch: bool) -> ObjRef {
+    /// The charge of one more record with this layout constant, if a page
+    /// for it is open. take_open() then cannot fail or allocate.
+    #[cfg(feature = "reuse-scalar-block")]
+    #[inline(always)]
+    pub(crate) fn open_charge(&self, constant: usize) -> Option<usize> {
+        let batch = self.2.as_ref()?;
+        (batch.constant == Some(constant) && batch.descriptor.totals.cursor.get().is_some())
+            .then(|| batch.descriptor.charge())
+    }
+
+    #[cfg(feature = "reuse-scalar-block")]
+    #[inline(always)]
+    pub(crate) fn take_open(&mut self) -> Option<ObjRef> {
+        self.2.as_mut()?.take()
+    }
+
+    #[cfg(all(feature = "reuse-scalar-block", debug_assertions))]
+    pub(crate) fn opened_for(&self, layout: &LayoutRef) -> bool {
+        self.2.as_ref().is_some_and(|batch| batch.descriptor.layout.same(layout))
+    }
+
+    /// `batch` names the layout constant of a record that joins an array.
+    pub(crate) fn reserve_for(&mut self, layout: &LayoutRef, batch: Option<usize>) -> ObjRef {
         // A grouped page owns its descriptors. Take the common path before
         // touching the independent two-layout cache or cloning a single-slot
         // descriptor. An interleaved layout must not evict a live partial page.
+        #[cfg(not(feature = "scalar-pages"))]
+        let _ = batch;
         #[cfg(feature = "scalar-pages")]
-        let start_batch = cfg!(feature = "reuse-scalar-block") && _batch && match self.2.as_mut() {
-            Some(batch) if batch.descriptor.layout.same(layout) => {
-                if batch.descriptor.totals.live.get() >= WARM_LIVE {
-                    if let Some(value) = batch.take() { return value; }
+        let start_batch = cfg!(feature = "reuse-scalar-block") && batch.is_some() && match self.2.as_mut() {
+            Some(open) if open.descriptor.layout.same(layout) => {
+                if open.descriptor.totals.live.get() >= WARM_LIVE {
+                    open.constant = batch;
+                    if let Some(value) = open.take() { return value; }
                 }
                 false
             }
-            Some(batch) => batch.descriptor.totals.cursor.get().is_none(),
+            Some(open) => open.descriptor.totals.cursor.get().is_none(),
             None => true,
         };
         if self.0.as_ref().is_none_or(|d| !d.layout.same(layout)) {
@@ -380,9 +408,9 @@ impl Heap {
         let count = descriptor.byte_len() / 8;
         #[cfg(feature = "scalar-pages")]
         if start_batch && count <= MAX_BATCH_WORDS && totals.live.get() >= WARM_LIVE {
-            let mut batch = Batch { descriptor: descriptor.clone(), next: GROUP };
-            if let Some(record) = batch.take() {
-                self.2 = Some(batch);
+            let mut open = Batch { descriptor: descriptor.clone(), next: GROUP, constant: batch };
+            if let Some(record) = open.take() {
+                self.2 = Some(open);
                 return record;
             }
         }
@@ -703,8 +731,8 @@ mod tests {
         let shape = |n| LayoutRef::new(Layout::new((0..n).map(|i| (i.to_string(), 11)).collect()).unwrap());
         let point = shape(3);
         let initial: Vec<_> = (0..GROUP).map(|_| heap.reserve(&point)).collect();
-        let a = heap.reserve_for(&point, true);
-        let b = heap.reserve_for(&point, true);
+        let a = heap.reserve_for(&point, Some(0));
+        let b = heap.reserve_for(&point, Some(0));
         assert!(a.block == b.block);
         assert!(!a.same(&b));
         let alias = a.clone();
@@ -728,7 +756,7 @@ mod tests {
         let mut pinned = Vec::new();
         for i in 0..80 {
             let l = if i % 2 == 0 { &wide } else { &point };
-            pinned.push(heap.reserve_for(l, true));
+            pinned.push(heap.reserve_for(l, Some(0)));
             assert!(owner.unused.get() <= 1024);
         }
         assert_eq!(pinned[0].place(), None);
@@ -739,17 +767,17 @@ mod tests {
         assert_eq!(owner.reserved_slack.get(), 0);
 
         // Aliased survivors of a sparse prune hold the waste at its limit.
-        let mut all: Vec<_> = (0..512).map(|_| heap.reserve_for(&point, true)).collect();
+        let mut all: Vec<_> = (0..512).map(|_| heap.reserve_for(&point, Some(0))).collect();
         all.retain(|v| v.place() == Some(0));
         assert!(owner.unused.get() > MAX_UNUSED);
         // Finish the partial page, then stop opening new ones.
-        let fill: Vec<_> = (0..GROUP).map(|_| heap.reserve_for(&point, true)).collect();
+        let fill: Vec<_> = (0..GROUP).map(|_| heap.reserve_for(&point, Some(0))).collect();
         assert_eq!(fill.last().unwrap().place(), None);
         drop(fill);
         // A different layout cannot start another page under pressure.
         // Keep the existing descriptor so it can be reused after release.
         let slots = heap.2.as_ref().unwrap().descriptor.clone();
-        let standalone = heap.reserve_for(&wide, true);
+        let standalone = heap.reserve_for(&wide, Some(0));
         assert_eq!(standalone.place(), None);
         assert!(Rc::ptr_eq(&heap.2.as_ref().unwrap().descriptor, &slots));
         drop(standalone);
@@ -819,7 +847,7 @@ mod tests {
         let size = charge(&layout);
         let mut heap = Heap::default();
         let mut entries = std::array::from_fn(|_| Some(Value::Heap(heap.reserve(&layout))));
-        let partial = heap.reserve_for(&layout, true);
+        let partial = heap.reserve_for(&layout, Some(0));
         let totals = partial.descriptor().totals.clone();
         let old = body(&entries[3]).clone();
         old.access("x", 6, Some(77)).unwrap();
@@ -834,7 +862,7 @@ mod tests {
         }
         assert_eq!(old.access("x", 6, None).unwrap(), Value::primitive(Primitive::new(6, 77).unwrap()));
         assert_eq!((heap.live(), heap.bytes()), (GROUP + 2, (GROUP + 2) * size));
-        let next = heap.reserve_for(&layout, true);
+        let next = heap.reserve_for(&layout, Some(0));
         assert!(partial.block == next.block);
         assert!(!partial.same(&next));
         let retained = body(&entries[3]).clone();
@@ -854,7 +882,7 @@ mod tests {
         let layout = shape();
         let mut heap = Heap::default();
         let mut entries = std::array::from_fn(|_| Some(Value::Heap(heap.reserve(&layout))));
-        let partial = heap.reserve_for(&layout, true);
+        let partial = heap.reserve_for(&layout, Some(0));
         let totals = partial.descriptor().totals.clone();
         let old = entries.clone();
         assert!(heap.try_emplace_run(&shape(), 48, &mut entries).is_none());
@@ -891,7 +919,7 @@ mod tests {
         let mut points = Vec::new();
         let mut aliases = Vec::new();
         for i in 0..256 {
-            let point = heap.reserve_for(&shape, true);
+            let point = heap.reserve_for(&shape, Some(0));
             pages.insert(point.block);
             assert!(point.place().is_some());
             assert_eq!(point.init_address() as usize % std::mem::align_of::<Header>(), 0);
@@ -925,7 +953,7 @@ mod tests {
             let layout = LayoutRef::new(
                 Layout::new((0..fields).map(|i| (i.to_string(), 11)).collect()).unwrap(),
             );
-            let mut all: Vec<_> = (0..count).map(|_| heap.reserve_for(&layout, true)).collect();
+            let mut all: Vec<_> = (0..count).map(|_| heap.reserve_for(&layout, Some(0))).collect();
             let totals = all[0].descriptor().totals.clone();
             // Only the warmup records have blocks of their own.
             assert_eq!(all.iter().filter(|v| v.place().is_none()).count(), WARM_LIVE);
@@ -938,7 +966,7 @@ mod tests {
             assert_eq!(totals.unused.get(), totals.reserved_slack.get());
             // The waste does not grow while the survivors pin it.
             let before = totals.unused.get();
-            let more: Vec<_> = (0..64).map(|_| heap.reserve_for(&layout, true)).collect();
+            let more: Vec<_> = (0..64).map(|_| heap.reserve_for(&layout, Some(0))).collect();
             assert!(totals.unused.get() <= before.max(MAX_UNUSED));
             if before > MAX_UNUSED { assert!(more.iter().all(|v| v.place().is_none())); }
             drop((all, more));
@@ -952,12 +980,12 @@ mod tests {
     fn churn_never_leaves_more_empty_slots_than_the_admitted_slack() {
         let mut heap = Heap::default();
         let layout = LayoutRef::new(Layout::new((0..3).map(|i| (i.to_string(), 11)).collect()).unwrap());
-        let mut all: Vec<_> = (0..4000).map(|_| heap.reserve_for(&layout, true)).collect();
+        let mut all: Vec<_> = (0..4000).map(|_| heap.reserve_for(&layout, Some(0))).collect();
         let totals = all[0].descriptor().totals.clone();
         // Replace one record in 20, spread over all pages.
         for round in 0..50 {
             let at = (round * 37) % 20;
-            for slot in all.iter_mut().skip(at).step_by(20) { *slot = heap.reserve_for(&layout, true); }
+            for slot in all.iter_mut().skip(at).step_by(20) { *slot = heap.reserve_for(&layout, Some(0)); }
             assert!(totals.reserved_slack.get() <= heap.bytes().max(MAX_SLACK));
             assert!(totals.unused.get() <= totals.reserved_slack.get() + charge(&layout));
         }
@@ -980,7 +1008,7 @@ mod tests {
         let values = vec![Some(Value::Number(-1.0)); count];
         let mut ptr = None;
         for _ in 0..64 {
-            let page: Vec<_> = (0..GROUP).map(|_| heap.reserve_for(&point, true)).collect();
+            let page: Vec<_> = (0..GROUP).map(|_| heap.reserve_for(&point, Some(0))).collect();
             let address = page[0].block;
             assert_eq!(*ptr.get_or_insert(address), address);
             assert_eq!(owner.spare.borrow().retained(), 0);
@@ -1021,7 +1049,7 @@ mod tests {
         let probe = heap.disposal_probe();
         let mut groups = Vec::new();
         for slot in 0..GROUP {
-            let value = heap.reserve_for(&layout, true);
+            let value = heap.reserve_for(&layout, Some(0));
             assert_eq!(value.place(), Some(slot));
             value.access("id", 11, Some((slot as f64).to_bits())).unwrap();
             let aliases = vec![value.clone(); slot + 1];
@@ -1049,7 +1077,7 @@ mod tests {
         let point = LayoutRef::new(Layout::new(vec![("x".into(), 11)]).unwrap());
         let warm: Vec<_> = (0..GROUP).map(|_| heap.reserve(&point)).collect();
         let owner = warm[0].descriptor().totals.clone();
-        let partial = heap.reserve_for(&point, true);
+        let partial = heap.reserve_for(&point, Some(0));
         assert_eq!(partial.place(), Some(0));
         let block = partial.block;
         assert_eq!(owner.cursor.get(), Some(block));
@@ -1065,7 +1093,7 @@ mod tests {
         let other = heap.allocate(&wide, &vec![Some(Value::Number(2.5)); count]).unwrap();
         assert_eq!(other.block, block);
         assert_eq!((owner.unused.get(), owner.reserved_slack.get()), (0, 0));
-        let next = heap.reserve_for(&point, true);
+        let next = heap.reserve_for(&point, Some(0));
         assert_eq!(next.place(), Some(0));
         assert_ne!(next.block, block);
         next.access("x", 11, Some(0)).unwrap();
@@ -1083,9 +1111,9 @@ mod tests {
         let shape = |name: &str| LayoutRef::new(Layout::new(vec![(name.into(), 11)]).unwrap());
         let (a, b, c) = (shape("a"), shape("b"), shape("c"));
         let warm: Vec<_> = (0..GROUP).map(|_| heap.reserve(&a)).collect();
-        let first = heap.reserve_for(&a, true);
-        let other = [heap.reserve_for(&b, true), heap.reserve_for(&c, true)];
-        let next = heap.reserve_for(&a, true);
+        let first = heap.reserve_for(&a, Some(0));
+        let other = [heap.reserve_for(&b, Some(0)), heap.reserve_for(&c, Some(0))];
+        let next = heap.reserve_for(&a, Some(0));
         assert!(first.block == next.block);
         assert!(std::ptr::eq(&**heap.0.as_ref().unwrap(), other[1].descriptor()));
         assert!(std::ptr::eq(&**heap.1.as_ref().unwrap(), other[0].descriptor()));
@@ -1105,7 +1133,7 @@ mod tests {
         let mut survivors = Vec::new();
         let mut dense = Vec::new();
         for i in 0..GROUP * 8 {
-            let item = heap.reserve_for(&layout, true);
+            let item = heap.reserve_for(&layout, Some(0));
             let base = item.init_address();
             assert!(item.place().is_some() && addresses.insert(base));
             assert_eq!(item.slot("tick", 2 << 8 | 7), Some(base.wrapping_add(8)));
@@ -1127,7 +1155,7 @@ mod tests {
 
         // Replacing the page cursor must leave retained slot identities intact.
         let other = LayoutRef::new(Layout::new(vec![("different".into(), 11)]).unwrap());
-        drop(heap.reserve_for(&other, true));
+        drop(heap.reserve_for(&other, Some(0)));
         while let Some((i, base, item)) = survivors.pop() {
             assert_eq!(item.init_address(), base);
             assert_eq!(item.access("flag", 12, None).unwrap(), Value::Bool(i % 2 == 1));
