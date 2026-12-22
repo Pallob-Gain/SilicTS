@@ -524,8 +524,8 @@ A `SEQ_GET` whose result is managed uses this helper if its index is a native
 `i32` or `u32`. Bit 31 of `destination` marks a `u32`. The helper stores the
 element in the destination register and reports the traps of `SEQ_GET`. The
 index does not reach the frame. If the register already refers to a record or
-list, a record or list element replaces it without string accounting. `want`
-asks for what the following operations need from the element:
+list and the element has the same representation, only the reference changes.
+`want` asks for what the following operations need from the element:
 
 - zero for nothing;
 - bit 31 and a lane kind for the window of a compact list, as in `a[i][j]`. The

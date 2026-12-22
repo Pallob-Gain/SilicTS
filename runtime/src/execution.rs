@@ -1504,30 +1504,35 @@ impl Machine<'_> {
         stored.map_or_else(|error| self.trap(error), |()| OK)
     }
 
-    /// Move a register from one element of an array to another one. Neither a
-    /// record nor a list has string bytes, so the frame's charge stays.
+    /// Move a register from one element of an array to another one of the same
+    /// variant. Neither a record nor a list has string bytes, so the frame's
+    /// charge stays. Only the reference changes, not the slot around it.
     #[inline]
     fn replace_reference(
         &mut self, destination: usize, receiver: usize, index: i64, want: u32,
     ) -> Option<aot::OpenElement> {
-        let plain = |value: &Value| match value {
-            Value::Object(_) | Value::Array(_) => true,
-            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
-            Value::List(_) | Value::PrimitiveList(_) => true,
-            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-            Value::Heap(_) => true,
-            _ => false,
-        };
         let Some(Value::Array(array)) = self.registers.get(receiver)? else { return None };
         let array = array.borrow();
         let item = array.items.get(usize::try_from(index).ok()?)?.as_ref()?;
-        let old = self.registers.get(destination)?.as_ref();
-        if !plain(item) || !old.map_or(true, plain) { return None; }
         let opened = self.opened(item, want);
-        if let Some(owned) = frame_arena::copy_owner(item, old) {
-            drop(array);
-            self.registers[destination] = Some(owned);
+        macro_rules! replace {
+            ($($(#[$gate:meta])* $kind:ident),*) => {
+                match (item, self.registers.get(destination)?) {
+                    $($(#[$gate])* (Value::$kind(next), Some(Value::$kind(_))) => {
+                        let next = next.clone();
+                        drop(array);
+                        if let Some(Value::$kind(slot)) = &mut self.registers[destination] { *slot = next; }
+                    })*
+                    _ => return None,
+                }
+            };
         }
+        replace!(
+            Object, Array,
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))] List,
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))] PrimitiveList,
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))] Heap
+        );
         Some(opened)
     }
 
