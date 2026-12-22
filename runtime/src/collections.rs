@@ -2066,7 +2066,7 @@ mod tests {
         assert_eq!(len, sequence.len() as u32);
         for (index, n) in sequence.iter().enumerate() {
             // SAFETY: the owner is live and not mutated while reading this window.
-            let bits = unsafe { base.add(index * stride as usize).cast::<f64>().read() }.to_bits();
+            let bits = unsafe { base.add(index * stride as usize).cast::<f64>().read_unaligned() }.to_bits();
             assert_eq!(bits, n.to_bits());
         }
         assert!(dense_window(&m, 169).is_none());
@@ -2724,12 +2724,12 @@ mod tests {
         let (first, count, stride) = dense_window(&owner, 161 | (7 << 16)).unwrap();
         assert_eq!((count, stride), (2, 24));
         // SAFETY: the table remains owned and unmodified for both reads.
-        assert_eq!(unsafe { first.add(stride as usize).cast::<u64>().read() }, values[1]);
+        assert_eq!(unsafe { first.add(stride as usize).cast::<u64>().read_unaligned() }, values[1]);
         let it = run(&mut registry, 173, &[owner.clone(), number(2.)]);
         assert!(cursor_words(&it, false, 8).is_none());
         let (base, len) = cursor_words(&it, false, 7).unwrap();
         assert_eq!(len, 2);
-        assert_eq!(unsafe { base.cast::<u64>().read() }, values[0]);
+        assert_eq!(unsafe { base.cast::<u64>().read_unaligned() }, values[0]);
         // A cursor can still see an insertion before its exhaustion step.
         run(&mut registry, 165, &[owner.clone()]);
         registry.table_set(table, &Value::from(0i32), &Value::from(41u64), 0).unwrap();

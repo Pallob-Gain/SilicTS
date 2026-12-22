@@ -1,20 +1,12 @@
 // SilicTS owner-local small block reuse. Project license not selected.
 // Each pool is owned by one registry. No cross-thread pointers or locks.
+#[cfg(feature = "reuse-list-block")]
 use std::cell::Cell;
-#[cfg(feature = "reuse-scalar-block")]
-use std::rc::Rc;
 
 pub(super) const MAX_WORDS: usize = 256 / 8;
 
 pub(super) trait Block {
     fn words(&self) -> usize;
-}
-
-#[cfg(feature = "reuse-scalar-block")]
-impl Block for Rc<[Cell<u64>]> {
-    fn words(&self) -> usize {
-        self.len() + 1 // two MCU Rc counters
-    }
 }
 
 #[cfg(feature = "reuse-list-block")]
@@ -78,11 +70,8 @@ impl<T: Block> Blocks<T> {
 
     #[cfg(feature = "reuse-scalar-block")]
     #[inline]
-    pub fn put_clone(&mut self, block: &T)
-    where
-        T: Clone,
-    {
-        self.put_with::<true>(block.words(), || block.clone());
+    pub fn put_pair(&mut self, block: T) {
+        self.put_with::<true>(block.words(), || block);
     }
 
     #[inline]
@@ -91,7 +80,7 @@ impl<T: Block> Blocks<T> {
         let keep_recent = if let Some(last) = &self.recent {
             let words = last.words();
             // Pairs of equally sized objects often die together. Keep both
-            // when possible, then avoid cloning or evicting either one during
+            // when possible, then avoid evicting either one during
             // a bulk release of a large array of the same record type.
             if PAIRS && words == size
                 && (size * 2 > MAX_WORDS || self.second.as_ref().is_some_and(|b| b.words() == size))
@@ -166,8 +155,8 @@ mod tests {
     #[test]
     fn mixed_record_releases_keep_the_compatible_body() {
         mixed_releases(
-            |size| (1..size).map(|_| Cell::new(0u64)).collect::<Rc<[_]>>(),
-            |pool, body| pool.put_clone(&body),
+            |size| crate::typed::heap::Raw::new(size - 1),
+            |pool, body| pool.put_pair(body),
         );
     }
 }

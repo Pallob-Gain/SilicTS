@@ -30,6 +30,7 @@ mod string_add;
 mod string_writes;
 mod refs;
 mod aliases;
+mod views;
 
 use crate::ir::{Function, Operation, Program};
 use crate::primitive;
@@ -4128,6 +4129,8 @@ pub(super) fn emit(
         && !function.is_async && analysis.optional_reads.is_empty())
         .then(|| comparison_ids(function, analysis));
     let native_id = |reg: usize| ids.as_ref().is_some_and(|flags| flags[reg]);
+    // A direct field store reads its native local, like scalar arithmetic.
+    let direct_stores = if single && !mixed_reads { views::store_sites(function, analysis) } else { Vec::new() };
     // Managed consumers already see the frame. Only native consumers need
     // a second copy, including reads on loop back edges and in catch blocks.
     let reloads = verified_fixed && function.blocks.iter().any(|block| {
@@ -4143,6 +4146,7 @@ pub(super) fn emit(
                 // An inline range test reads the local as well.
                 let mut consumers = analysis.pure.clone();
                 for pc in byte_loops.casts() { consumers[pc] = true; }
+                for (pc, store) in direct_stores.iter().enumerate() { consumers[pc] |= store; }
                 return NativeUses::new(function, &consumers);
             }
             let mut consumers = analysis.pure.clone();
@@ -4237,7 +4241,7 @@ pub(super) fn emit(
         refs::Staged::default()
     };
     staged.entry(out);
-    constructors.plan_runs(program, function, analysis, &sites, &staged);
+    constructors.plan_runs(program, function, analysis, &sites, dirty_at, &arithmetic);
     // Bound expansion across repeated call sites as well as per projection.
     let mut alias_budget = 256;
     let needs_depth = function.blocks.iter().enumerate().any(|(pc, block)| {
@@ -4381,6 +4385,18 @@ pub(super) fn emit(
                 kernels[target].as_ref().is_some_and(|k| k.branching && k.depth > 1),
             _ => false,
         });
+    let views = if single && !mixed_reads {
+        views::Views::plan(program, function, analysis, views::Context {
+            taken: &|pc| field_loops.at(pc).is_some() || constructors.forwards(pc),
+            restored: &restored,
+            fused: stack_pairs.any() || !cursor_steps.is_empty() || !insertion_runs.is_empty()
+                || public_windows.any() || constructors.has_runs(),
+            layout: native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly),
+        })
+    } else {
+        views::Views::default()
+    };
+    views.entry(out);
     let mut reload = vec![false; analysis.kinds.len()];
     for (pc, block) in function.blocks.iter().enumerate().filter(|(pc, _)| !analysis.pure[*pc]) {
         let (destination, delivered) = match block.operation {
@@ -4650,6 +4666,9 @@ pub(super) fn emit(
         }
         let mut plain = out.len() == prologue;
         staged.invalidate(out, start, end);
+        // A strip may leave this out. It replaces no record: the managed copies
+        // in it are the ones already done, so each view pointer stays exact.
+        views.reset(out, start);
         if let Some(threshold) = sites[group] {
             conditional_checkpoint(out, id, start, &start.to_string(), threshold, Some(&stack_pairs));
         }
@@ -4861,6 +4880,7 @@ pub(super) fn emit(
             // implicitly consumes the frame copy too. Keep the writeback
             // when that slot can be reloaded. Literal restores need none.
             Operation::Value { opcode: 74, a, .. } if direct_store.is_some() && !from_frame(a) => Some(a),
+            Operation::Value { opcode: 74, .. } if direct_store.is_none() => views.input(pc),
             Operation::Value { opcode: 82, .. } => constructors.indexed_store(pc).map(|(index, _)| index),
             _ => number_keys.get(&pc).copied(),
         };
@@ -4971,7 +4991,7 @@ pub(super) fn emit(
                     writeln!(out, "  br label %{next}").unwrap();
                     continue;
                 }
-                if matches!(opcode, 0 | 72) && constructors.emit(out, pc, a, b, &next) {
+                if matches!(opcode, 0 | 3 | 72) && constructors.emit(out, pc, a, b, &next) {
                     continue;
                 }
                 if let Some((index, source)) = constructors.indexed_store(pc) {
@@ -5112,6 +5132,8 @@ pub(super) fn emit(
                 if field_loops.at(pc) == Some(crate::heap::Access::ReuseRead) {
                     crate::heap::reuse_read(out, pc);
                 }
+                // The checked operation below is the fallback of this access.
+                views.emit(out, function, analysis, pc, native_layout);
                 if opcode == 55 && b == 218 && native_id(a) {
                     // Zero is reserved for a trap. The comparison consumes the
                     // returned integer directly, including the full u32 range.

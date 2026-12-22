@@ -44,6 +44,7 @@ export async function compareTyped(t, fixture, expected, inspect, trap, afterBud
 	inspect(await readFile(emitIr, 'utf8'), interpreted[0].failure ?? undefined);
 	await buildAot({ input, output, clang }, { quiet: true, build: false });
 	assert.deepEqual(check(output, ['--budget', '1000000'], expected, trap), interpreted, 'budgeted AOT vs interpreter');
+	assert.deepEqual(check(output, [], expected, trap), interpreted, 'dual AOT vs interpreter');
 	if (afterBudgeted) await afterBudgeted({ input, output, runtime: app.runtime, clang, check, interpreted });
 }
 

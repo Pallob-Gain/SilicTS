@@ -104,6 +104,8 @@ Built-in GPIO imports and UART instructions share the same execution services as
 
 Use a release emitter and the matching runtime when comparing native output. Set `UVM_REQUIRE_LLVM=1` for comparisons so missing LLVM tools fail the test. Keep heavy native suites serial. Use `UVM_TEST_AOT_NO_BUILD=1` only after building both host binaries from the current tree.
 
+To test the record pages of a firmware profile, build the host binaries with its runtime features, for example `--features uvm-runtime/reuse-scalar-block,uvm-runtime/reuse-list-block`, in their own `CARGO_TARGET_DIR`. Pass the JSON messages of that build to `cargoNativeLinkArgs`. Without them the next AOT build can refresh its link metadata with an ordinary Cargo build, which replaces the runtime by one without pages. Compare the hash of `release/libuvm_runtime.rlib` with the recorded build before and after the suites.
+
 For a change to code generation, compare the [escaping-record fixture](../tests/fixtures/escaping-record/main.ts) with the generated IR. The census uses the host target triple and native layout. Inspect the changed helper sites before accepting a new baseline with `node tools/escaping-record-baseline.mjs --update`. Then run the fixture's instruction-budget comparisons. A count of static call sites cannot establish a speedup.
 
 For target timings see [board sessions](profiling-guide.md#board-sessions).

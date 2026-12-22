@@ -117,12 +117,13 @@ define i32 @uvm_aot_fn_1(ptr %ctx) {
 		['_ZN11uvm_runtime6values8Registry13storage_bytes17hdeadbeefE', 64],
 		['_ZN11uvm_runtime6values8Registry18scan_storage_bytes17hdeadbeefE', 48],
 		['_RNvMs1_NtNtCs34o7mpix9yt_11uvm_runtime5typed4heapNtB5_4Heap11reserve_for', 144],
-		['_RNvMNtNtCs34o7mpix9yt_11uvm_runtime5typed4heapNtB2_6Totals5words', 144],
-		['_ZN11uvm_runtime5typed4heap6Totals5words17hfaceE', 80],
+		['_RNvMNtNtCs34o7mpix9yt_11uvm_runtime5typed4heapNtB2_6Totals5block', 96],
+		['_ZN11uvm_runtime5typed4heap6Totals5block17hfaceE', 80],
 		['_ZN11uvm_runtime5typed4heap5Batch4take17hfeedE', 48],
 		['_ZN11uvm_runtime5typed4heap5Batch4page17hfeedE', 64],
-		['_ZN11uvm_runtime5typed4heap5Batch5start17hfeedE', 64],
-		['_ZN11uvm_runtime5typed4heap5Batch7publish17hfeedE', 112],
+		['_ZN11uvm_runtime5typed4heap3Raw3new17hfeedE', 48],
+		['_ZN11uvm_runtime5typed4heap3Raw7publish17hfeedE', 112],
+		['_ZN11uvm_runtime5typed4heap5Batch4slot17hfeedE', 176],
 		['_ZN11uvm_runtime5typed4list6Totals5words17hdeadbeefE', 512],
 		['_ZN11uvm_runtime6values8Registry10room_extra17hdeadbeefE', 512],
 	];
@@ -142,7 +143,7 @@ define i32 @uvm_aot_fn_1(ptr %ctx) {
 		[...frames, ['uvm_aot_try_emplace_run', 96], machine('try_emplace_run', 192),
 			['_ZN11uvm_runtime6values8Registry15try_emplace_run17hdeadbeefE', 64],
 			['_ZN11uvm_runtime5typed4heap4Heap15try_emplace_run17hdeadbeefE', 160],
-			['_ZN11uvm_runtime5typed4heap5Batch3new17hfeedE', 256]]);
+			['_ZN11uvm_runtime5typed4heap5Batch4slot17hdeafE', 256]]);
 	assert.equal(grouped.callPaths.try_emplace_run, 96 + 192 + 64 + 160 + 256);
 	const unused = 'declare ptr @uvm_aot_alloc_scalar(ptr, i32, i32)\n' + llvm.replaceAll('alloc_scalar(', 'alloc_scalar_extra(');
 	assert.deepEqual(measure(unused, frames).callPaths, {});

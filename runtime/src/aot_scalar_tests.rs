@@ -64,6 +64,59 @@ pub(super) fn with_function_machine(
     test(&mut machine);
 }
 
+// Follow the hinted and the plain construction through the same events.
+#[cfg(feature = "reuse-scalar-block")]
+#[test]
+fn constructing_on_an_open_page_keeps_quota_collection_and_failure_order() {
+    use crate::record_layout::{Layout, LayoutRef};
+    let layout = |names: &[&str]| Value::RecordLayout(
+        LayoutRef::new(Layout::new(names.iter().map(|&n| (n.into(), 11)).collect()).unwrap()));
+    let constants: &'static [Value] = Box::leak(Box::new([layout(&["x"]), layout(&["x", "y"]), Value::Null]));
+    let run = |hint: bool| {
+        let mut trace = Vec::new();
+        with_machine(vec![None; 40], 0, |m| {
+            m.constants = constants;
+            let mut paged = 0;
+            for i in 0..36 {
+                let id = usize::from(i % 12 > 8);
+                paged += usize::from(m.native.values.record_page_open(id));
+                if i == 20 { m.retained_storage = None; }
+                if i == 25 { m.native.values.request_collection(); }
+                let address = m.alloc_scalar(i, id, hint).unwrap();
+                unsafe { address.cast::<crate::primitives::Bits>().write(crate::primitives::Bits(i as u64)) };
+                trace.push((m.retained_storage, m.native.values.container_slots(), None));
+            }
+            assert_eq!(paged > 8, hint);
+            // An occupied destination releases its old value after admission.
+            m.registers[36] = Some(Value::String("some text which is long".into()));
+            m.invocation.register_strings = 23;
+            m.alloc_scalar(36, 0, hint).unwrap();
+            trace.push((m.retained_storage, m.invocation.register_strings, None));
+            m.alloc_scalar(36, 0, hint).unwrap();
+            assert_eq!(m.native.values.container_slots(), 37);
+            // Constants which are not layouts, and registers out of range.
+            let wrong = m.alloc_scalar(37, 2, hint).unwrap_err();
+            let missing = m.alloc_scalar(37, 9, hint).unwrap_err();
+            let outside = m.alloc_scalar(99, 0, hint).unwrap_err();
+            trace.push((None, 0, Some([wrong, missing, outside].join("/"))));
+            // The last byte fits. The next record fails and leaves its slot.
+            let used = m.native.retained_storage_bytes();
+            *m.live_strings = MAX_STRING_STORAGE_BYTES - used - 16;
+            m.alloc_scalar(38, 0, hint).unwrap();
+            let error = m.alloc_scalar(39, 0, hint).unwrap_err();
+            assert!(m.registers[39].is_none());
+            trace.push((None, m.native.retained_storage_bytes(), Some(error)));
+            *m.live_strings = 0;
+            for i in 0..36 {
+                let Some(Value::Heap(record)) = &m.registers[i] else { panic!("missing record") };
+                assert_eq!(record.access("x", 11, None).unwrap(), Value::Number(f64::from_bits(i as u64)));
+            }
+        });
+        trace
+    };
+    assert_eq!(run(true), run(false));
+}
+
 #[test]
 fn insertion_owner_hint_never_skips_a_checked_assignment() {
     let raw = unsafe { CompiledProgram::new(0, vec![]) };

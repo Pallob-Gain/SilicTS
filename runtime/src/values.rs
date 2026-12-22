@@ -1087,6 +1087,11 @@ impl Registry {
         }
     }
 
+    #[cfg(all(test, feature = "reuse-scalar-block"))]
+    pub(super) fn request_collection(&self) {
+        self.gc_requested.set(true);
+    }
+
     // Scalar leaves consume container slots without advancing the collection
     // interval. Either a leaf or a tracked allocation can exhaust the headroom
     // estimated at the last GC boundary. Signal the next boundary in both cases.
@@ -1338,7 +1343,7 @@ impl Registry {
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     #[inline]
     pub(super) fn try_reserve_bounded_struct(
-        &mut self, layout: &super::record_layout::LayoutRef, used: usize, batch: bool,
+        &mut self, layout: &super::record_layout::LayoutRef, used: usize, batch: Option<usize>,
     ) -> Option<super::typed::heap::ObjRef> {
         // The owner supplies the full retained upper bound including this
         // registry, registers, and current external queues. One comparison
@@ -1360,6 +1365,43 @@ impl Registry {
         self.bound_growths.set(self.bound_growths.get().saturating_add(1));
         self.note_container_pressure(slots);
         Some(self.heap.reserve_for(layout, batch))
+    }
+
+    #[cfg(all(feature = "reuse-scalar-block", debug_assertions))]
+    pub(super) fn record_page_open(&self, constant: usize) -> bool {
+        self.heap.open_charge(constant).is_some()
+    }
+
+    #[cfg(all(feature = "reuse-scalar-block", debug_assertions))]
+    pub(super) fn record_page_serves(&self, layout: &super::record_layout::LayoutRef) -> bool {
+        self.heap.opened_for(layout)
+    }
+
+    // One more record from a page that is already open. This makes the same
+    // decision as try_reserve_bounded_struct, but needs no layout, allocation
+    // or descriptor. Every quota input is read again. An earlier record on
+    // the page proves nothing about growth elsewhere since then.
+    #[cfg(feature = "reuse-scalar-block")]
+    #[inline(always)]
+    pub(super) fn try_open_slot(
+        &mut self, constant: usize, used: usize,
+    ) -> Option<(super::typed::heap::ObjRef, usize)> {
+        let charge = self.heap.open_charge(constant)?;
+        // The checked path also requests a collection near this limit.
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
+        let limit = super::gc::CONTAINER_PRESSURE - 1;
+        #[cfg(all(target_os = "espidf", feature = "fixed-no-cycle-collector"))]
+        let limit = MAX_CONTAINERS;
+        if used.saturating_add(charge) >= MAX_STRING_STORAGE_BYTES * 3 / 4
+            || self.container_slots() >= limit
+            || self.exact_growth() || self.json_storage_bound.get().is_some()
+        {
+            return None;
+        }
+        debug_assert!(used >= self.scan_storage_bytes());
+        self.storage_bound.set(self.storage_bound.get().map(|n| n.saturating_add(charge)));
+        self.bound_growths.set(self.bound_growths.get().saturating_add(1));
+        Some((self.heap.take_open()?, charge))
     }
 
     #[cfg(feature = "scalar-pages")]
@@ -1391,7 +1433,7 @@ impl Registry {
 
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     pub(super) fn reserve_native_struct(
-        &mut self, layout: &super::record_layout::LayoutRef, other: usize, batch: bool,
+        &mut self, layout: &super::record_layout::LayoutRef, other: usize, batch: Option<usize>,
     ) -> Result<super::typed::heap::ObjRef> {
         self.reserve_struct_quota(layout, other)?;
         Ok(self.heap.reserve_for(layout, batch))
@@ -4029,7 +4071,7 @@ mod tests {
         let cost = OBJECT_BYTES + 9 * VALUE_BYTES + 8 + 4;
         let quota = MAX_STRING_STORAGE_BYTES - cost;
         assert!(r.new_struct(&layout, &Value::Undefined, &init, 0).is_err());
-        assert!(r.reserve_native_struct(&layout, 0, false).is_err());
+        assert!(r.reserve_native_struct(&layout, 0, None).is_err());
         assert!(r.new_struct(&layout, &Value::Null, &init, quota + 1).is_err());
         assert_eq!(r.storage_bytes(), 0);
         let value = r.new_struct(&layout, &Value::Null, &init, quota).unwrap();
@@ -6056,25 +6098,134 @@ mod tests {
         let mut bodies = Vec::new();
         r.storage_scans.set(0);
         for _ in 0..usize::from(BOUND_REFRESH) + 1 {
-            bodies.push(r.try_reserve_bounded_struct(&scalar, used, true).unwrap());
+            bodies.push(r.try_reserve_bounded_struct(&scalar, used, Some(0)).unwrap());
             used += charge;
         }
         assert_eq!(r.storage_scans.get(), 0);
         assert_eq!(r.storage_bound(), used);
         assert!(!r.gc_requested.get());
-        assert!(r.try_reserve_bounded_struct(&mixed, used, true).is_none());
-        assert!(r.try_reserve_bounded_struct(&scalar, usize::MAX, true).is_none());
+        assert!(r.try_reserve_bounded_struct(&mixed, used, Some(0)).is_none());
+        assert!(r.try_reserve_bounded_struct(&scalar, usize::MAX, Some(0)).is_none());
         let pressure = MAX_STRING_STORAGE_BYTES * 3 / 4;
-        assert!(r.try_reserve_bounded_struct(&scalar, pressure - charge, true).is_none());
+        assert!(r.try_reserve_bounded_struct(&scalar, pressure - charge, Some(0)).is_none());
         assert_eq!(r.storage_bound(), used);
         r.check_growth(0, 0).unwrap();
         assert_eq!(r.storage_scans.get(), 1);
         let remaining = MAX_STRING_STORAGE_BYTES - used - charge;
-        assert!(r.reserve_native_struct(&scalar, remaining + 1, true).is_err());
+        assert!(r.reserve_native_struct(&scalar, remaining + 1, Some(0)).is_err());
         assert_eq!(r.storage_bytes(), used);
-        let last = r.reserve_native_struct(&scalar, remaining, true).unwrap();
+        let last = r.reserve_native_struct(&scalar, remaining, Some(0)).unwrap();
         assert!(r.gc_requested.get());
         drop((bodies, last));
+        assert_eq!(r.storage_bytes(), 0);
+    }
+
+    // One registry may use open pages. The other makes every record through
+    // the checked admission. Each decision and each counter must agree.
+    #[cfg(feature = "reuse-scalar-block")]
+    #[test]
+    fn open_pages_make_the_same_decision_as_checked_admission() {
+        use crate::record_layout::{Layout, LayoutRef};
+        let shape = |names: &[&str]| {
+            LayoutRef::new(Layout::new(names.iter().map(|&n| (n.into(), 11)).collect()).unwrap())
+        };
+        let layouts = [shape(&["x"]), shape(&["x", "y"]), shape(&["x", "y", "z"])];
+        let limit = MAX_STRING_STORAGE_BYTES * 3 / 4;
+        let mut pair = [Registry::default(), Registry::default()];
+        let mut records = [Vec::new(), Vec::new()];
+        let mut arrays = [Vec::new(), Vec::new()];
+        let (mut seed, mut opened, mut declined) = (0x2545_f491u32, 0, 0);
+        for step in 0..30_000 {
+            let mut next = |n: u32| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed % n) as usize
+            };
+            let (event, pick, room) = (next(64), next(1 << 16), next(5));
+            let mut seen = Vec::new();
+            for side in 0..2 {
+                let (r, records, arrays) = (&mut pair[side], &mut records[side], &mut arrays[side]);
+                let admitted = match event {
+                    0 => { arrays.push(r.new_array(vec![None; pick % 9], 0).unwrap()); true }
+                    1 => { arrays.clear(); r.prune_objects(); true }
+                    2 => { r.gc_requested.set(false); true }
+                    3 => { r.check_growth(pick % 100, 0).unwrap(); true }
+                    4 => { records.retain({ let mut i = 0; move |_| { i += 1; i % 7 == pick % 7 } }); true }
+                    5..=20 if !records.is_empty() => { records.swap_remove(pick % records.len()); true }
+                    _ => {
+                        // Bursts of one class, like a loop which fills a list.
+                        let id = step / 40 % 3;
+                        let layout = &layouts[id];
+                        let charge = crate::typed::heap::charge(layout);
+                        // Every so often other owners leave only this room.
+                        let used = if event == 63 { limit - charge - 2 + room } else { r.storage_bound() };
+                        let record = if side == 0 { r.try_open_slot(id, used).map(|(record, size)| {
+                            assert_eq!(size, charge);
+                            opened += 1;
+                            record
+                        }) } else { None };
+                        let record = record.or_else(|| {
+                            r.try_reserve_bounded_struct(layout, used, (side == 0).then_some(id))
+                        });
+                        let admitted = record.is_some();
+                        declined += usize::from(!admitted);
+                        if let Some(record) = record {
+                            assert!(record.access("x", 11, Some(step as u64)).is_ok());
+                            assert_eq!(record.slot("z", 11).is_some(), id == 2);
+                            records.push(record);
+                        }
+                        admitted
+                    }
+                };
+                seen.push((admitted, r.storage_bound.get(), r.bound_growths.get(), r.gc_requested.get(),
+                    r.container_slots(), r.heap.live(), r.heap.bytes(), r.allocations));
+            }
+            assert_eq!(seen[0], seen[1], "step {step} event {event}");
+        }
+        assert!(opened > 5_000 && declined > 50, "{opened} opened, {declined} declined");
+        drop((records, arrays));
+        assert_eq!(pair.map(|r| r.heap.bytes()), [0, 0]);
+    }
+
+    #[cfg(feature = "reuse-scalar-block")]
+    #[test]
+    fn an_open_page_stops_at_each_limit_without_a_partial_charge() {
+        use crate::record_layout::{Layout, LayoutRef};
+        let layout = LayoutRef::new(Layout::new(vec![("x".into(), 11)]).unwrap());
+        let charge = crate::typed::heap::charge(&layout);
+        let mut r = Registry::default();
+        let mut live: Vec<_> = (0..5)
+            .map(|_| r.try_reserve_bounded_struct(&layout, r.storage_bound(), Some(3)).unwrap()).collect();
+        let before = |r: &Registry| (r.storage_bound.get(), r.bound_growths.get(), r.heap.live(), r.heap.bytes());
+        let state = before(&r);
+        let limit = MAX_STRING_STORAGE_BYTES * 3 / 4;
+        // Another layout constant, byte pressure and an exact parser bound.
+        assert!(r.try_open_slot(2, r.storage_bound()).is_none());
+        assert!(r.try_open_slot(3, limit - charge).is_none());
+        assert!(r.try_open_slot(3, usize::MAX).is_none());
+        r.json_storage_bound.set(Some(0));
+        assert!(r.try_open_slot(3, r.storage_bound()).is_none());
+        r.json_storage_bound.set(None);
+        r.exact_growth.set(true);
+        assert!(r.try_open_slot(3, r.storage_bound()).is_none());
+        r.exact_growth.set(false);
+        assert_eq!(before(&r), state);
+        live.push(r.try_open_slot(3, limit - charge - 1).unwrap().0);
+        // The record which requests a collection takes the checked path.
+        while r.container_slots() < crate::gc::CONTAINER_PRESSURE - 1 {
+            let used = r.storage_bound();
+            live.push(match r.try_open_slot(3, used) {
+                Some((record, _)) => record,
+                None => r.try_reserve_bounded_struct(&layout, used, Some(3)).unwrap(),
+            });
+            assert!(!r.gc_requested.get());
+        }
+        assert!(r.try_open_slot(3, r.storage_bound()).is_none());
+        assert!(!r.gc_requested.get());
+        live.push(r.try_reserve_bounded_struct(&layout, r.storage_bound(), Some(3)).unwrap());
+        assert!(r.gc_requested.get());
+        drop(live);
         assert_eq!(r.storage_bytes(), 0);
     }
 
@@ -6086,7 +6237,7 @@ mod tests {
         let layout = LayoutRef::new(Layout::new(vec![("x".into(), 6)]).unwrap());
         let mut r = Registry::default();
         let entries = (0..GROUP).map(|_| {
-            let record = r.try_reserve_bounded_struct(&layout, r.storage_bound(), true).unwrap();
+            let record = r.try_reserve_bounded_struct(&layout, r.storage_bound(), Some(0)).unwrap();
             Some(Value::Heap(record))
         }).collect();
         let Value::Array(owner) = r.new_array(entries, 0).unwrap() else { unreachable!() };
@@ -6110,7 +6261,7 @@ mod tests {
 
         let mut roots = Vec::new();
         while r.container_slots() < crate::gc::CONTAINER_PRESSURE - GROUP {
-            roots.push(r.try_reserve_bounded_struct(&layout, r.storage_bound(), false).unwrap());
+            roots.push(r.try_reserve_bounded_struct(&layout, r.storage_bound(), None).unwrap());
         }
         let old = owner.borrow().items.clone();
         let used = r.storage_bytes();
@@ -6127,13 +6278,13 @@ mod tests {
         let mut r = Registry::default();
         let mut bodies = Vec::new();
         for _ in 0..MAX_CONTAINERS {
-            bodies.push(r.try_reserve_bounded_struct(&layout, r.storage_bound(), true).unwrap());
+            bodies.push(r.try_reserve_bounded_struct(&layout, r.storage_bound(), Some(0)).unwrap());
         }
         assert!(r.gc_requested.get());
-        assert!(r.try_reserve_bounded_struct(&layout, r.storage_bound(), true).is_none());
-        assert!(r.reserve_native_struct(&layout, 0, true).unwrap_err().contains("limit exceeded"));
+        assert!(r.try_reserve_bounded_struct(&layout, r.storage_bound(), Some(0)).is_none());
+        assert!(r.reserve_native_struct(&layout, 0, Some(0)).unwrap_err().contains("limit exceeded"));
         drop(bodies.pop());
-        assert!(r.try_reserve_bounded_struct(&layout, r.storage_bound(), true).is_some());
+        assert!(r.try_reserve_bounded_struct(&layout, r.storage_bound(), Some(0)).is_some());
         drop(bodies);
         assert_eq!(r.storage_bytes(), 0);
     }
@@ -6191,7 +6342,7 @@ mod tests {
                 assert_eq!(r.new_struct(&layout, prototype, &init, 0).unwrap_err(), violation);
             }
             assert_eq!(r.new_record(layout.clone(), 0).unwrap_err(), violation);
-            assert_eq!(r.reserve_native_struct(&layout, 0, false).unwrap_err(), violation);
+            assert_eq!(r.reserve_native_struct(&layout, 0, None).unwrap_err(), violation);
             for bad in [None, Some(s("wrong kind"))] {
                 let args = [Some(s("temporary")), bad];
                 assert_eq!(r.new_struct(&layout, &Value::Null, &args, 0).unwrap_err(), violation);

@@ -28,6 +28,8 @@ struct Pair {
 }
 
 impl Pairs {
+    pub(super) fn any(&self) -> bool { !self.starts.is_empty() }
+
     pub(super) fn plan(
         f: &Function, analysis: &Analysis, sites: &[Option<usize>], enabled: bool,
     ) -> Self {

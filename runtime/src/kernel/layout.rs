@@ -105,7 +105,7 @@ pub const fn abi10(pointer_bytes: u32, features: u32) -> Layout10 {
         layout_version: 10,
         pointer_bytes,
         features,
-        // A closed heap object holds a slice Rc and a descriptor Rc. On
+        // A closed heap object points to its body, count and block. On
         // LP64 these three words plus the tag need 32 bytes, not 24.
         stride: if p == 8 { 32 } else if features & BIGINT == 0 { 16 } else { 24 },
         tag_number: 1,

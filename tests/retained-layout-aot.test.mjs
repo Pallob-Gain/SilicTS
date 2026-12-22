@@ -73,7 +73,8 @@ test('bounded pages retain aliased rows, negative guards, partial tails and inst
 		}
 		rows();
 	`, ['2412 19 1 false 19 9 2 9 2 true', '35 34 35'], ir => {
-		assert.equal([...ir.matchAll(/call ptr @uvm_aot_try_emplace_run\(/g)].length, 2);
+		// The last loop carries a local count from one record to the next.
+		assert.equal([...ir.matchAll(/call ptr @uvm_aot_try_emplace_run\(/g)].length, 3);
 		assert.match(ir, /icmp ugt i32 %run_index_/);
 		assert.match(ir, /%run_due_\d+ = icmp ugt i32/);
 	});

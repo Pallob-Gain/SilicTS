@@ -1,0 +1,205 @@
+// SilicTS record view lifetime tests. Project license not selected.
+use super::{Context, Held, Views};
+use crate::ir::{CatchTarget, Function, Operation, Program};
+use crate::scalar::tests::guard_program;
+use crate::scalar::{Analysis, Kind};
+use uvm_runtime::aot::{Constant, SuspendMask, TYPED_ABI_VERSION};
+use uvm_runtime::kernel::layout::{abi10, Layout10};
+
+const X: usize = 1 << 24 | 11 << 16 | 3;
+const Y: usize = 2 << 24 | 11 << 16 | 6;
+const LAYOUT: usize = 7;
+const DONE: Operation = Operation::Return { register: 5 };
+
+const fn op(opcode: u8, a: usize, b: usize, c: usize) -> Operation {
+    Operation::Value { opcode, a, b, c }
+}
+
+/// Records live in r0 and r1. The numbers in r2 and r3 are never boxed.
+fn program(operations: Vec<Operation>) -> Program {
+    let mut p = guard_program(operations, 6, 2);
+    p.abi_version = TYPED_ABI_VERSION;
+    p.constants.push(Constant::String("y".into()));
+    p.constants.push(Constant::RecordLayout(vec![("x".into(), 11), ("y".into(), 11)], 0));
+    p.functions[0].verified_tags = vec![None, None, Some(1), Some(1), Some(2), None];
+    p
+}
+
+fn plan_with(p: &Program, fused: bool, taken: &dyn Fn(usize) -> bool) -> Views {
+    plan_for(p, fused, taken, None)
+}
+
+fn plan_for(p: &Program, fused: bool, taken: &dyn Fn(usize) -> bool, layout: Option<Layout10>) -> Views {
+    let f = &p.functions[0];
+    let mut a = Analysis::plain(f);
+    for r in [2, 3] { a.kinds[r] = Kind::Number; }
+    a.kinds[4] = Kind::Bool;
+    Views::plan(p, f, &a, Context { taken, restored: &|_| false, fused, layout })
+}
+
+fn held(p: &Program, pc: usize) -> Option<Held> {
+    plan_with(p, false, &|_| false).sites.get(&pc).map(|site| site.held)
+}
+
+/// Read x, run one operation, then read y of the same register.
+fn between(operation: Operation) -> Program {
+    program(vec![op(73, 2, 0, X), operation, op(73, 3, 0, Y), DONE])
+}
+
+#[test]
+fn further_fields_reuse_the_view_until_the_slot_can_change() {
+    let p = between(Operation::Poll);
+    let views = plan_with(&p, false, &|_| false);
+    assert_eq!(views.sites[&0].held, Held::No);
+    assert_eq!(views.sites[&2].held, Held::Yes);
+    assert_eq!((views.sites[&0].offset, views.sites[&2].offset), (0, 8));
+    // Both accesses compare the same two leading fields.
+    assert_eq!(views.sites[&0].layout, LAYOUT | 2 << 16);
+    assert_eq!(views.sites[&2].layout, LAYOUT | 2 << 16);
+    assert!(views.resets.is_empty());
+
+    assert_eq!(held(&between(op(3, 5, 0, 0)), 2), Some(Held::Yes)); // a copy
+    assert_eq!(held(&between(op(74, 2, 0, X)), 2), Some(Held::Yes)); // a store
+    assert_eq!(held(&between(op(74, 2, 1, X)), 2), Some(Held::Yes)); // another record
+    for change in [
+        op(3, 0, 1, 0),   // another record in the same register
+        op(3, 5, 0, 1),   // an owned move empties it
+        op(81, 0, 5, 2),  // a fetched element
+        op(82, 5, 2, 0),  // storing the record can move it out
+        op(42, 5, 5, 0),  // a suspension loses native locals
+    ] {
+        assert_eq!(held(&between(change), 2), Some(Held::No), "{change:?}");
+    }
+}
+
+#[test]
+fn an_explicit_release_ends_the_view() {
+    let mut p = between(Operation::Poll);
+    p.functions[0].releases = vec![SuspendMask { pc: 1, first: 0, dead: 1 }];
+    assert_eq!(held(&p, 2), Some(Held::No));
+    p.functions[0].releases = vec![SuspendMask { pc: 1, first: 0, dead: 2 }];
+    assert_eq!(held(&p, 2), Some(Held::Yes));
+}
+
+#[test]
+fn a_view_from_only_some_paths_is_tested_and_cleared() {
+    let mut p = program(vec![
+        Operation::Branch { register: 4, when_false: 2 },
+        op(73, 2, 0, X),
+        op(73, 3, 0, Y),
+        op(3, 0, 1, 0),
+        Operation::Jump { target: 0 },
+    ]);
+    let views = plan_with(&p, false, &|_| false);
+    assert_eq!(views.sites[&2].held, Held::Maybe);
+    // The replacement at 3 must clear the pointer before the next round.
+    assert!(views.resets[&3].contains(&0));
+    // A lowering which skips labels cannot rely on that store.
+    assert_eq!(plan_with(&p, true, &|_| false).sites[&2].held, Held::No);
+    // Without the replacement the back edge still leaves the first round.
+    p.functions[0].blocks[3].operation = Operation::Poll;
+    assert_eq!(held(&p, 2), Some(Held::Maybe));
+}
+
+#[test]
+fn a_handler_sees_the_state_before_the_failed_access() {
+    let mut p = program(vec![
+        op(73, 2, 0, X),
+        DONE,
+        op(73, 3, 0, Y),
+        DONE,
+    ]);
+    p.functions[0].blocks[0].catch = Some(CatchTarget { block: 2, register: 5 });
+    assert_eq!(held(&p, 2), Some(Held::No));
+}
+
+#[test]
+fn unproven_accesses_keep_their_checked_helper() {
+    let sites = |p: &Program| plan_with(p, false, &|_| false).sites.len();
+    let read = |c: usize| program(vec![op(73, 2, 0, c), DONE]);
+    assert_eq!(sites(&read(X)), 1);
+    assert_eq!(sites(&read(2 << 24 | 11 << 16 | 3)), 0); // wrong ordinal
+    assert_eq!(sites(&read(1 << 24 | 12 << 16 | 3)), 0); // wrong kind
+    assert_eq!(sites(&read(11 << 16 | 4)), 0); // not a field name
+    assert_eq!(sites(&read(13 << 16 | 3)), 0); // a managed field
+    // Loop leases keep their own lowering.
+    assert!(plan_with(&read(X), false, &|_| true).sites.is_empty());
+    // No scalar layout declares the field.
+    let mut p = read(X);
+    p.constants[LAYOUT] = Constant::RecordLayout(vec![("x".into(), 11), ("y".into(), 13)], 0);
+    assert_eq!(sites(&p), 0);
+    // The result can also hold another representation.
+    let mut p = read(X);
+    p.functions[0].verified_tags[2] = None;
+    assert_eq!(sites(&p), 0);
+    // A managed reader needs the frame copy, whose layout is unknown here.
+    let mut p = read(X);
+    p.functions[0].blocks[1].operation = Operation::Return { register: 2 };
+    assert_eq!(sites(&p), 0);
+    // A result which replaces its own receiver leaves no record behind.
+    assert_eq!(sites(&program(vec![op(73, 0, 0, X), DONE])), 0);
+}
+
+/// Reads x of r0 and stores it as `total`, which only a record that also
+/// has a string declares.
+const TOTAL: usize = 2 << 24 | 11 << 16 | 8;
+
+fn mixed(operations: Vec<Operation>) -> Program {
+    let mut p = program(operations);
+    p.constants.push(Constant::String("total".into()));
+    p.constants.push(Constant::RecordLayout(vec![("y".into(), 13), ("total".into(), 11)], 0));
+    p
+}
+
+#[test]
+fn a_store_without_a_view_reads_the_frame() {
+    let linked = |p: &Program| plan_for(p, false, &|_| false, Some(abi10(4, 0)));
+    let p = mixed(vec![op(73, 2, 0, X), op(74, 2, 1, TOTAL), DONE]);
+    let views = linked(&p);
+    assert_eq!(views.sites.keys().copied().collect::<Vec<_>>(), [0]);
+    assert!(views.sites[&0].publish);
+    assert_eq!(views.input(1), None);
+    // Without the frame layout the checked read has to write that slot.
+    assert!(plan_with(&p, false, &|_| false).sites.is_empty());
+    // A store which keeps its view still reads the native local.
+    let p = mixed(vec![op(73, 2, 0, X), op(74, 2, 1, X), DONE]);
+    let views = linked(&p);
+    assert!(!views.sites[&0].publish && views.sites[&0].dirty);
+    assert_eq!(views.input(1), Some(2));
+    // Both kinds of store share one value, in either order.
+    let p = mixed(vec![op(73, 2, 0, X), op(74, 2, 1, X), op(74, 2, 5, TOTAL), DONE]);
+    let views = linked(&p);
+    assert!(views.sites[&0].publish && views.sites[&1].publish);
+    let p = mixed(vec![op(73, 2, 0, X), op(74, 2, 5, TOTAL), op(74, 2, 1, X), DONE]);
+    let views = linked(&p);
+    assert!(views.sites[&0].publish && !views.sites[&2].publish);
+    // A later read replaces the stored value and stays native.
+    let p = mixed(vec![op(73, 2, 0, X), op(74, 2, 1, TOTAL), op(73, 2, 0, Y), op(74, 2, 0, X), DONE]);
+    let views = linked(&p);
+    assert!(views.sites[&0].publish && !views.sites[&2].publish);
+}
+
+#[test]
+fn stores_which_no_single_layout_declares_read_the_frame() {
+    // Each field has a scalar layout, but one record cannot have both.
+    let mut p = mixed(vec![op(73, 2, 0, X), op(74, 2, 1, X), op(74, 2, 1, 11 << 16 | 8), DONE]);
+    p.constants[9] = Constant::RecordLayout(vec![("total".into(), 11)], 0);
+    let views = plan_for(&p, false, &|_| false, Some(abi10(4, 0)));
+    assert_eq!(views.sites.keys().copied().collect::<Vec<_>>(), [0]);
+    assert!(views.sites[&0].publish);
+    // Another owner in the register separates the two expectations.
+    p.functions[0].blocks.insert(2, crate::ir::Block { pc: 2, operation: op(3, 1, 5, 0), catch: None });
+    for (pc, block) in p.functions[0].blocks.iter_mut().enumerate() { block.pc = pc; }
+    let views = plan_for(&p, false, &|_| false, Some(abi10(4, 0)));
+    assert_eq!(views.sites.keys().copied().collect::<Vec<_>>(), [0, 1, 3]);
+    assert!(!views.sites[&0].publish);
+}
+
+#[test]
+fn registers_beyond_the_tracked_window_are_declined() {
+    let mut p = between(Operation::Poll);
+    let f: &mut Function = &mut p.functions[0];
+    f.registers = 257;
+    f.verified_tags.resize(257, None);
+    assert!(plan_with(&p, false, &|_| false).sites.is_empty());
+}

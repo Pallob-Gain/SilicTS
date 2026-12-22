@@ -66,7 +66,7 @@ test('native records preserve object behavior while specializing own scalar slot
 	assert.ok(clang, missing);
 	mkdirSync(join(root, 'out'), { recursive: true });
 	const directory = mkdtempSync(join(root, 'out', 'native-records-'));
-	let sequence = 0, build = true;
+	let sequence = 0, build = process.env.UVM_TEST_AOT_NO_BUILD !== '1';
 	async function compile(source, opt = '2') {
 		const id = sequence++, input = join(directory, `${id}.uvm`), ir = join(directory, `${id}.ll`);
 		writeFileSync(input, compileSource(source, { fileName: join(directory, `${id}.ts`), target: 'desktop', packageVersion: 40 }));

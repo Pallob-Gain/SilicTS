@@ -117,14 +117,23 @@ identities with ordinary alias counts in eight occupied scalar slots.
 Generated code initializes the adjacent bodies before any call, trap,
 or observable boundary. The pointer expires after initialization.
 
-The compiler proves a single-entry, ascending signed 32-bit loop, a
-stable target and bound, and private constructor inputs that are literals
-or the index. It excludes catches, side effects, extra releases, and
-interior checks. At the first construction, R instructions remain in
-the iteration. For loop width W the last skipped poll would observe the
-current count plus R + 6W. The group may run only if that poll would
-also proceed without a checkpoint. The emitter charges 1 + 7W and
-resumes at the ordinary final increment. The runtime checks the stride,
+The compiler proves a single-entry, ascending signed 32-bit loop with a
+stable target and bound and a step of one. Everything else in the loop is
+native scalar work which cannot trap. It may compute any scalar field
+value, and it may carry a local from one record to the next. The group
+repeats this work for each record in its original order, so every local
+has its ordinary value afterwards. Calls, managed reads, checked division,
+checked conversions, inner branches, catches, extra releases and interior
+checks exclude the group. So does a local which a skipped operation would
+have written to the frame, unless the loop defines it again before the
+next effect. Managed literals and copies are not repeated, because each
+would assign the value that its register already holds.
+
+At the first construction, R instructions remain in the iteration. For
+loop width W the last skipped poll would observe the current count plus
+R + 6W. The group may run only if that poll would also proceed without a
+checkpoint, so W is at most 35. The emitter charges 1 + 7W and resumes at
+the ordinary final increment. The runtime checks the stride,
 quota, pressure, and each destination before the first replacement.
 A proven complete run can start the first page even if all eight
 destinations share one original identity. The runtime borrows every
@@ -285,8 +294,9 @@ hash starts at byte 8.
 | 7, 8, 9 | P | buffer, backing or view pointer |
 
 Strides are 16 bytes on 32-bit targets without BigInt and 24 with BigInt
-and 32 bytes on the 64-bit host. A closed heap object holds a slice pointer
-and a descriptor pointer, a total of three machine words before the tag.
+and 32 bytes on the 64-bit host. A closed heap object holds pointers to its
+body, its owner count and its block, a total of three machine words before
+the tag. Generated code never reads them.
 Read primitive bits by value. Never form an unaligned
 Rust reference to the inner word. Check the tag before reading a kind unless
 the verifier proved definite assignment and representation. The target compiler checks that an empty slot has a readable first byte
@@ -434,6 +444,57 @@ recorded native text and scalar kernels may appear in a strip, and the emitter
 checks this on the text itself. Budgeted bodies and loops replaced by an integer
 version have no strips. A function that suspends has no windows, so only its
 loops of native scalar work have strips.
+
+### Record views
+
+```c
+uint8_t *uvm_aot_record_view(Context *ctx, uint32_t receiver, uint32_t layout);
+```
+
+The call returns the body of a sealed scalar record or null. It has no
+effect. The low 16 bits of `layout` name a record layout constant and the high
+bits count its leading fields. The record matches when it has this layout, or
+when its own leading fields agree in name, kind and offset. Generated code
+then loads and stores those fields directly at their compile-time offsets,
+with at most four-byte alignment.
+
+The frame slot of the receiver owns the record. A sealed body never moves and
+its layout never changes. The address is valid until the slot is assigned,
+released, moved out or read by an operation other than a field access or a
+plain copy. Suspension and return end it too. Generated code never keeps a
+field value across an effect. Each access retains its charge, position and
+position in the effect order. A null view selects the checked operation,
+which reports the original failure. The D7 trial build does not use views,
+because a loaned receiver does not own its record.
+
+A value loaded through a view can stay out of the frame only while each of its
+consumers reads the native copy. A store consumes that copy when it has a view
+or a loop lease of its own. A store into a record with a string or another
+traced field has neither and reads the frame, so the load writes its slot first.
+
+The expected layout comes from the constants which declare every accessed
+field. It is a hint. Only the runtime comparison permits an access.
+
+### Record pages
+
+Bit 16 of the destination of `uvm_aot_alloc_scalar` (`ARRAY_CONSTRUCTION`)
+asks for a body on a shared page. The compiler sets it if a later operation
+in the same straight run of code stores the new record in an array or pushes
+it. The bit selects only the place of the body. It proves nothing about the
+owner, so a store may still set `ARRAY_MOVE_SOURCE` only under its own rule.
+
+With `reuse-scalar-block`, a page holds eight bodies of one layout. While it
+has a free slot, a construction which names the same layout constant takes it
+without reading the layout or the allocator. This path reads every quota
+input again: the active strings, the owner's storage bound, external storage,
+the container count and a due collection. It declines without an effect if
+
+* a collection is due, or this record would request one,
+* the record would reach three quarters of the storage quota,
+* a parser holds an exact storage bound, or
+* the destination register still owns a value.
+
+The checked allocation then makes the decision and reports the error.
 
 ## Machine table reads
 

@@ -1422,6 +1422,26 @@ pub unsafe extern "C" fn uvm_aot_try_scalar_field(
         .map_or(std::ptr::null(), |slot| slot.cast_const())
 }
 
+/// Return the body of a sealed scalar record, or null. This call has no
+/// effect. `layout` names a record layout constant in its low 16 bits. The
+/// high bits count its leading fields the caller may access. A record with
+/// this very layout matches, and so does one with the same leading fields.
+///
+/// # Safety
+/// Access only those fields, at the offsets and widths of the constant's
+/// layout, with at most four byte alignment. The address lasts while the
+/// receiver register keeps this record: until it is assigned, released,
+/// moved out or passed to an operation that can consume it, or until the
+/// invocation suspends or returns.
+#[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_record_view(
+    ctx: *mut Context, receiver: u32, layout: u32,
+) -> *mut u8 {
+    machine(ctx).record_view(receiver as usize, layout as usize & 0xffff, layout as usize >> 16)
+        .unwrap_or(std::ptr::null_mut())
+}
+
 /// Return dense, writable number slots or a null, empty window for all
 /// other representations. This operation does not allocate or advance the PC.
 /// # Safety

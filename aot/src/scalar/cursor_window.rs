@@ -10,6 +10,8 @@ pub(super) struct Windows {
 }
 
 impl Windows {
+    pub(super) fn any(&self) -> bool { !self.sites.is_empty() }
+
     pub(super) fn plan(p: &Program, f: &Function, a: &Analysis, fixed: bool) -> Self {
         let mut result = Self::default();
         if !fixed || !f.bindings.machine_numbers || f.verified_tags.is_empty()

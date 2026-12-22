@@ -223,7 +223,7 @@ first_field_{pc}:
     .unwrap();
 }
 
-fn storage(kind: u8) -> (&'static str, u32) {
+pub(crate) fn storage(kind: u8) -> (&'static str, u32) {
     match kind {
         1..=10 => (
             crate::primitive::llvm(kind),
