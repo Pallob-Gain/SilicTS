@@ -137,7 +137,6 @@ export class PrimitiveLanguage {
 	}
 	use(node) {
 		if (!this.compiler.sdk) this.compiler.fail(node, 'Native primitive types require a main.ts/tsx bootstrap entry');
-		this.compiler.minimumVersion = Math.max(this.compiler.minimumVersion, 24);
 	}
 	op(fn, kind, op, left, right = 0, node) {
 		this.use(node); const result = fn.register(node);

@@ -30,7 +30,7 @@ export function capturedWidgetEvent(compiler, arrow, widget, arity) {
 		if (callee.receivesThis || callee.restIndex !== 255) compiler.fail(arrow, 'UI callbacks cannot use a dynamic receiver or rest arguments');
 		compiler.events.push({ widget, fn: callee.id });
 		const closure = compiler.asyncLanguage.closure(startup, arrow);
-		const binding = compiler.nativeImport({id:'silicts.ui.bindEvent',version:1,minimumVersion:30}, arrow);
+		const binding = compiler.nativeImport({id:'silicts.ui.bindEvent',version:1}, arrow);
 		startup.callValues(OP.NATIVE_CALL, binding, [startup.loadConstant(widget, arrow), closure], arrow);
 	} finally { startup.componentContext = oldContext; startup.stateSymbols = oldStates; }
 	return true;

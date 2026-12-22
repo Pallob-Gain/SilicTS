@@ -23,6 +23,6 @@ const definitions = [
 	['fsRename', 'rename', ['string', 'string'], 'void'],
 ];
 export const NATIVE_BINDINGS = Object.freeze(definitions.map(([name, id, parameters, result]) => ({
-	source: native, export: name, id: 'silicts.fs.' + id, version: result === 'value' ? 2 : 1, minimumVersion: 21,
+	source: native, export: name, id: 'silicts.fs.' + id, version: result === 'value' ? 2 : 1,
 	parameters, result, asynchronous: true, effect: 'filesystem', handles, hardware: ['drives'],
 })));

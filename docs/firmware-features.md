@@ -116,8 +116,7 @@ paths with a nonzero count:
 | `instructionCount` | `fixed-no-instruction-count` | Instruction counting, which only test-mode snapshots and profiling read; any build that reads console input keeps it |
 
 The fixed loader rejects a package that would need an omitted path, before
-execution. VM builds, legacy lowering and descriptions without the counts keep
-every path. Verification re-derives the selection from the package and checks the
+execution. VM builds and descriptions without the counts keep every path. Verification re-derives the selection from the package and checks the
 linked image: gated paths must be absent (`evaluate_bindings`, `event_arguments`,
 and any `uvm_runtime::native_async::` or `native_async_*` code other than the
 mount identities `ManagedHandle`, `NativeHandle` and the mount counter) and
@@ -146,7 +145,7 @@ out-of-line function, so `verify-firmware` checks it by its Rust name:
 `abs`, `min`, `max`, `sign`, `clz32`, `pow` and `imul` stay in the shared `math`
 helper. A package that uses no selector at all omits that helper too
 (`fixed-no-math`). The fixed loader rejects an omitted selector before
-execution. VM builds, legacy lowering and the desktop runtime keep every group.
+execution. VM builds and the desktop runtime keep every group.
 
 ## Absent configuration sections
 
@@ -241,27 +240,26 @@ and linker evidence. `nativeLibraries` records selected third-party libraries.
 
 `node tools/verify-firmware.mjs OUTPUT_DIRECTORY` compares this feature report with
 the verified package and checks the corresponding linked renderer/network bridge
-symbols. A version-2 `networkSelection` without `httpServer` must link no
+symbols. A `networkSelection` without `httpServer` must link no
 `httpd_*` symbol (unless a project native library may link the server itself), and
-one with it must link `httpd_start`; version-1 manifests always linked the server.
-A version-3 selection must link `ip4_input`, and `ip6_input` and `nd6_tmr` exactly
+one with it must link `httpd_start`.
+It must link `ip4_input`, and `ip6_input` and `nd6_tmr` exactly
 when `ipv6` is set,
 `mbedtls_ssl_handshake_server_step` exactly when `tlsServer` is set (when TLS is
 linked), `httpd_ssl_start` exactly when `httpsServer` is set, and a `wifi_events`
 queue of one-byte state codes (at most 64 bytes in `nm -S`); the resolved
-`sdkconfig.json` must agree. Version-2 manifests linked both TLS roles and IPv6
-and are not rechecked. The C++ runtime policy (`cxxRuntime`) turns exceptions and
+`sdkconfig.json` must agree. The C++ runtime policy (`cxxRuntime`) turns exceptions and
 RTTI off when no selected driver needs them, no native library or Arduino is
 linked and Canvas2D is unused (ThorVG has no declaration yet). A driver needs
 neither when its `esp32s3` sources are all C (the built-in ILI9341, ST7789,
 GC9A01, FT6336G and CST816S drivers, whose manifests and identities stay
 unchanged) or when it declares `cxxRuntime: {exceptions: false, rtti: false}`
 (ES8311); an explicit declaration overrides the source-derived value. With exceptions off, verification rejects a
-linked `__gxx_personality_v0` or `_Unwind_RaiseException`. New manifests also record `guiWidgets` with the selected widget kinds
+linked `__gxx_personality_v0` or `_Unwind_RaiseException`. Manifests also record `guiWidgets` with the selected widget kinds
 and LVGL components. Verification rejects missing selected or unexpectedly linked
 panel, touch and advanced-control constructors (including `lv_arc_create`,
 `lv_bar_create` and `lv_slider_create`), allowing independent native-library
-requirements. For a version-2 `guiWidgets` plan it also requires the RGB565 blend
+requirements. For the `guiWidgets` plan it also requires the RGB565 blend
 target and flex layout, requires the blend targets and `lv_grid_init` that
 `lvglNeededBy` keeps and rejects the others, rejects (without project native
 libraries) `lv_label_set_text_fmt`, and checks that the renderer's

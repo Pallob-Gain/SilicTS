@@ -4,7 +4,7 @@ import test from 'node:test';
 import { firmwareIoSelection } from '../tools/firmware-features.mjs';
 import { validateFirmwareIoSymbols } from '../tools/firmware-symbols.mjs';
 
-const lowering = { aotAbiVersion: 10, legacyLowering: false };
+const lowering = { aotAbiVersion: 10 };
 const describe = (hardware = {}, names = []) => ({
 	application: { boardPolicy: {}, gpios: [], buses: [], ...hardware },
 	nativeImports: names.map(name => ({ name, version: 1 })),
@@ -18,7 +18,7 @@ const symbols = (...names) => names.map(name => '42001000 T ' + name).join('\n')
 test('only a verified fixed image with a closed import table can omit application I/O', () => {
 	const data = describe();
 	assert.deepEqual(firmwareIoSelection(lowering, data, []), headless);
-	for (const input of [undefined, { ...lowering, legacyLowering: true }, { ...lowering, aotAbiVersion: 8 }])
+	for (const input of [undefined, { ...lowering, aotAbiVersion: 8 }])
 		assert.equal(firmwareIoSelection(input, data, []), undefined);
 	for (const input of [{}, { ...data, nativeImports: undefined }, { ...data, nativeImports: [{}] },
 		describe({ peripherals: null }), describe({ peripherals: [{ kind: 'future' }] }),

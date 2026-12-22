@@ -110,7 +110,6 @@ export class AsyncLanguage {
 	}
 	use(fn, node) {
 		if (fn.pure) fn.fail(node, 'Reactive bindings cannot use timers, promises, closures, or clocks');
-		this.compiler.minimumVersion = Math.max(this.compiler.minimumVersion, 10);
 		fn.effectful = true;
 	}
 	global(node, name) { return this.compiler.builtins.isGlobal(node, name); }
@@ -118,7 +117,7 @@ export class AsyncLanguage {
 	isDate(type) { return this.compiler.builtins.isType(type, 'Date'); }
 	isCallable(type) { return (!!this.compiler.collectionLanguage?.protocol?.protocols && !!(type.flags & ts.TypeFlags.Any)) || this.compiler.checker.getSignaturesOfType(type, ts.SignatureKind.Call).length > 0; }
 	promiseOperation(fn,kind,values,node) {
-		this.use(fn,node);this.compiler.minimumVersion=Math.max(this.compiler.minimumVersion,13);
+		this.use(fn,node);
 		return fn.callValues(OP.PROMISE_OP,kind,values,node);
 	}
 	staticSetup(node, seen = new Set()) {
@@ -224,13 +223,12 @@ export class AsyncLanguage {
 		callee.stateSymbols = fn.stateSymbols;
 		callee.async = asyncModifier(declaration);
 		callee.generator = !!declaration.asteriskToken;
-		if(callee.generator){if(callee.async)fn.fail(declaration,'Async generators are not implemented yet');compiler.minimumVersion=Math.max(compiler.minimumVersion,34);}
+		if(callee.generator){if(callee.async)fn.fail(declaration,'Async generators are not implemented yet');}
 		callee.captureThis=captureThis;callee.receivesThis=receivesThis;
 		callee.captureCount = captures.size+Number(captureThis);
 		callee.captureSymbols = [...captures.keys()];
 		const rest=parameters.findIndex(parameter=>parameter.dotDotDotToken);
 		callee.restIndex=rest<0?255:callee.captureCount+Number(receivesThis)+rest;
-		if(receivesThis||captureThis||rest>=0||parameters.some(parameter=>parameter.initializer||parameter.questionToken||!ts.isIdentifier(parameter.name))) compiler.minimumVersion=Math.max(compiler.minimumVersion,13);
 		functions.set(declaration, callee);
 		if (!callee.captureCount && !receivesThis && !callee.async && !callee.generator)
 			callee.parameterDispatch = compiler.classes?.parameterDispatch(declaration);
@@ -355,7 +353,6 @@ export class AsyncLanguage {
 			for (const name of ['requestAnimationFrame', 'cancelAnimationFrame']) if (this.global(expression, name)) {
 				// UVM35: an animation frame is a timer that waits for the host's next display frame.
 				this.use(fn, node);
-				this.compiler.minimumVersion = Math.max(this.compiler.minimumVersion, 35);
 				if (args.length !== 1 || ts.isSpreadElement(args[0])) fn.fail(node, `${name} requires exactly one argument`);
 				if (name === 'cancelAnimationFrame') {
 					fn.emit(OP.CLEAR_TIMER, fn.expression(args[0])); return fn.loadConstant(null, node);

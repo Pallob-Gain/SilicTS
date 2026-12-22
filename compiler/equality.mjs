@@ -9,7 +9,6 @@ import { VALUE, unwrapValue } from './library.mjs';
 export class EqualityLanguage {
 	constructor(library) { this.library = library; this.compiler = library.compiler; this.helpers = new Map(); }
 	op(fn, operation, args, node, mutable = true) {
-		this.compiler.minimumVersion = Math.max(this.compiler.minimumVersion, 32);
 		return this.library.op(fn, operation, args, node, mutable);
 	}
 	call(fn, helper, values, node) {

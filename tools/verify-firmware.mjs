@@ -301,15 +301,15 @@ export async function verifyFirmware(directory,tools) {
 	}
 	validateFirmwareRuntimeExecution(manifest.runtimeExecution,manifest.mode,symbols);
 	const cxxSymbols=validateFirmwareCxxSymbols(symbols,manifest.cxxRuntime);
-	const {nativeDispatch,aotAbiVersion,legacyLowering}=manifest;
+	const {nativeDispatch,aotAbiVersion}=manifest;
 	let aotHelpers,aotReachability,nativeAudit;
-	if(manifest.mode==='aot'||nativeDispatch!==undefined||aotAbiVersion!==undefined||legacyLowering!==undefined) {
+	if(manifest.mode==='aot'||nativeDispatch!==undefined||aotAbiVersion!==undefined) {
 		check(manifest.mode==='aot'&&nativeDispatch==='fast-only','Invalid firmware AOT dispatch metadata');
 		const llvm=await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.ll')),'utf8');
 		const registration=await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.rs')),'utf8');
 		aotHelpers=firmwareAotHelpers(llvm,symbols);
 		validateFirmwareNativeDispatch(nativeDispatch,manifest.mode,{
-			symbols,packageVersion,aotAbiVersion,legacyLowering,llvm,
+			symbols,packageVersion,aotAbiVersion,llvm,
 			directCallsOnly:description.directCallsOnly,registration,
 		});
 		if(aotAbiVersion===TYPED_AOT_ABI_VERSION) {
@@ -404,7 +404,7 @@ export async function verifyFirmware(directory,tools) {
 	if(manifest.nativeLibraries.includes('tft-espi'))check(tftImplementationLinked,'Missing actual upstream TFT_eSPI methods');
 	const info=run(tools.python,['-m','esptool','--chip','esp32s3','image_info',join(directory,'firmware.bin')],tools.env);
 	check(/Checksum:.*\(valid\)/.test(info)&&/Validation Hash:.*\(valid\)/.test(info),'ESP image checksum/hash validation failed');
-	return {directory,audioDecoders,videoDecoder,integerLoops,runtimeExecution:manifest.runtimeExecution,cycleCollector:manifest.cycleCollector,entryScratch:manifest.entryScratch,ownerJobs:manifest.ownerJobs,ownerTurn:manifest.ownerTurn,fixedSections,pathPrefixes,nativeLibraryNeeds:libraryNeeds,nativeData:manifest.nativeData,nativeDispatch,aotAbiVersion,legacyLowering,networkSelection:manifest.networkSelection,cxxRuntime:manifest.cxxRuntime,cxxSymbols,packageValidation,fixedImageBytes:fixedImage?.length,imageIntegrity:packageValidation?.imageIntegrity,hardwareValidators,executionValidators,fontValidation,fontValidators,fontCacheBytesPerInstance,target:board.id,hardware:manifest.hardware,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,threadingLinked,threadStacks:manifest.threadStacks,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,aotHelpers,aotReachability,nativeAudit,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,linkedIo,physicalGpioLinked:linkedIo.gpio,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
+	return {directory,audioDecoders,videoDecoder,integerLoops,runtimeExecution:manifest.runtimeExecution,cycleCollector:manifest.cycleCollector,entryScratch:manifest.entryScratch,ownerJobs:manifest.ownerJobs,ownerTurn:manifest.ownerTurn,fixedSections,pathPrefixes,nativeLibraryNeeds:libraryNeeds,nativeData:manifest.nativeData,nativeDispatch,aotAbiVersion,networkSelection:manifest.networkSelection,cxxRuntime:manifest.cxxRuntime,cxxSymbols,packageValidation,fixedImageBytes:fixedImage?.length,imageIntegrity:packageValidation?.imageIntegrity,hardwareValidators,executionValidators,fontValidation,fontValidators,fontCacheBytesPerInstance,target:board.id,hardware:manifest.hardware,console:manifest.console,buildOptions,features,guiWidgets,driverSymbols,peripheralSymbols,widgetSymbols,usbDfuLinked,threadingLinked,threadStacks:manifest.threadStacks,flashSizeMiB:board.firmware.flashSizeMiB,mode:manifest.mode,architecture:'xtensa',flashLayout:layout.name,networkingLinked,packageSha256:manifest.packageSha256,applicationBytes:image.length,elfBytes:elf.length,mergedBytes:merged.length,externalAssetBytes:externalBytes,externalAssets,aotFunctions,aotHelpers,aotReachability,nativeAudit,nativeFunctions,nativeLibraries:manifest.nativeLibraries,tftImplementationLinked,lvglLinked,guiLinked,linkedIo,physicalGpioLinked:linkedIo.gpio,imageChecksumValid:true,imageHashValid:true,physicalExecutionTested:false};
 }
 // Optional audit of pinned inputs. Do not choose a budget by filename:
 // application paths are arbitrary and benchmarks change over time.

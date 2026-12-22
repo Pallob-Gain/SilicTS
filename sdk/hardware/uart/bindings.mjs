@@ -19,21 +19,21 @@ export function configureUart(value) {
 
 export const RESOURCE_BINDINGS = Object.freeze([
 	{ source: source('./native.d.ts'), export: 'open', collection: 'uarts', handleKind: 'uart', handle: {}, configure: configureUart,
-		materialize: { native: { id: 'uvm.uart.handle', version: 1, minimumVersion: 13 } } },
+		materialize: { native: { id: 'uvm.uart.handle', version: 1 } } },
 ]);
 
 export const NATIVE_BINDINGS = Object.freeze([
-	{ source: source('./native.d.ts'), export: 'read', id: 'uvm.uart.read', version: 1, minimumVersion: 13,
+	{ source: source('./native.d.ts'), export: 'read', id: 'uvm.uart.read', version: 1,
 		parameters: ['uart'], result: 'number|null', effect: 'hardware',
 		methods: [{ source: types, type: 'Uart', member: 'read' }] },
-	{ source: source('./native.d.ts'), export: 'write', id: 'uvm.uart.write', version: 1, minimumVersion: 13,
+	{ source: source('./native.d.ts'), export: 'write', id: 'uvm.uart.write', version: 1,
 		parameters: ['uart', ['number', 'string', 'buffer']], result: 'void', effect: 'hardware',
 		methods: [{ source: types, type: 'Uart', member: 'write' }] },
 ]);
 
 export const STATIC_METHOD_BINDINGS = Object.freeze([
-	{ source: types, type: 'Uart', member: 'read', handleKind: 'uart', opcode: 'SERIAL_READ', parameters: [], result: 'number|null', minimumVersion: 3 },
-	{ source: types, type: 'Uart', member: 'write', handleKind: 'uart', opcode: 'SERIAL_WRITE', parameters: [['number', 'string', 'buffer']], result: 'void', minimumVersion: 3 },
+	{ source: types, type: 'Uart', member: 'read', handleKind: 'uart', opcode: 'SERIAL_READ', parameters: [], result: 'number|null' },
+	{ source: types, type: 'Uart', member: 'write', handleKind: 'uart', opcode: 'SERIAL_WRITE', parameters: [['number', 'string', 'buffer']], result: 'void' },
 ]);
 
 const receive = {
@@ -43,10 +43,10 @@ const receive = {
 export const STATIC_CALLBACK_BINDINGS = Object.freeze([
 	{
 		...receive, member: 'onReadable', parameters: [], functionName: 'serial_readable',
-		callbackField: 'onReadable', minimumVersion: 3,
+		callbackField: 'onReadable',
 	},
 	{
 		...receive, member: 'onData', parameters: [{ type: 'SerialBuffer', opcode: 'SERIAL_DATA' }],
-		functionName: 'serial_data', callbackField: 'onData', table: 'dataCallbacks', indexField: 'uart', minimumVersion: 7,
+		functionName: 'serial_data', callbackField: 'onData', table: 'dataCallbacks', indexField: 'uart',
 	},
 ]);

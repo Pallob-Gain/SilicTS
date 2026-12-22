@@ -39,6 +39,6 @@ const definitions = [
 	['queueSend', 'queue.send', ['threadHandle', 'value'], 'value'],
 ];
 export const NATIVE_BINDINGS = Object.freeze(definitions.map(([name, id, parameters, result]) => ({
-	source: native, export: name, id: 'silicts.thread.' + id, version: 1, minimumVersion: 23,
+	source: native, export: name, id: 'silicts.thread.' + id, version: 1,
 	parameters, result, effect: 'thread', handles,
 })));

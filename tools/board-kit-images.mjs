@@ -92,7 +92,7 @@ export function validateManifest(m, spec) {
 	requireKit(/^[0-9a-f]{64}$/.test(m.packageSha256), 'Missing package digest');
 	if (ownershipImage(spec)) {
 		const audit = m.ownershipAudit;
-		requireKit(m.nativeDispatch === 'fast-only' && !m.legacyLowering && audit?.trial === true &&
+		requireKit(m.nativeDispatch === 'fast-only' && audit?.trial === true &&
 			audit.packageSha256 === m.packageSha256 &&
 			/^[0-9a-f]{64}$/.test(audit.proof) && /^[0-9a-f]{64}$/.test(audit.emitterSha256),
 			'Missing audited ownership trial');

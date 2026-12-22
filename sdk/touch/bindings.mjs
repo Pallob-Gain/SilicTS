@@ -28,7 +28,7 @@ export const SDK_MODULES = Object.freeze({ '@uvm/touch': fileURLToPath(new URL('
 export const RESOURCE_BINDINGS = Object.freeze([
 	{
 		source: fileURLToPath(new URL('./native.d.ts', import.meta.url)), export: 'createTouch',
-		collection: 'touch', singleton: true, handleKind: 'touch', handle: {}, minimumVersion: 16, optionalOptions: true,
+		collection: 'touch', singleton: true, handleKind: 'touch', handle: {}, optionalOptions: true,
 		duplicateMessage: 'Only one application touch controller is supported', configure: configureTouch,
 	},
 ]);

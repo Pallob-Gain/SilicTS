@@ -58,6 +58,6 @@ const definitions = [
 	['wsClose', 'ws.close', ['networkHandle'], 'void'],
 ];
 export const NATIVE_BINDINGS = Object.freeze(definitions.map(([name, id, parameters, result, version]) => ({
-	source: native, export: name, id: 'silicts.' + id, version: version ?? (result === 'value' ? 2 : 1), minimumVersion: 15,
+	source: native, export: name, id: 'silicts.' + id, version: version ?? (result === 'value' ? 2 : 1),
 	parameters, result, asynchronous: true, effect: 'network', handles,
 })));

@@ -117,3 +117,18 @@ test('N1 isolated reference traps identify the exact failing operation in both f
 		}
 	}
 });
+
+test('an asserted literal keeps its inferred integer or float kind', t => {
+	const dir = directory(t), file = join(dir, 'asserted.uvm');
+	const { binary } = compile(`
+		class Level { static readonly table = { low: 5 as const, high: 7 as const }; static step = 9 as const; own = <const>11; }
+		function half(value: int): string { return String(value / 2); }
+		function record() { return { width: 3 as const }; }
+		let later = 13 as const, checked = (15 satisfies int), single = 2.5 as const;
+		const seen = [half(Level.table.low), half(Level.table.high), half(Level.step), half(new Level().own),
+			half(record().width), half(later), half(checked), String(single / 2)];
+		console.log(seen.join(' '));
+	`, 64);
+	writeFileSync(file, binary);
+	assert.deepEqual(execute(runtime, [file]).logs, ['2 3 4 5 1 6 7 1.25']);
+});

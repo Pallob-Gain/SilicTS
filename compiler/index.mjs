@@ -193,15 +193,11 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 	if (soundDiagnostics.length) throwSourceDiagnostics(soundDiagnostics);
 	compiler.machine = new NumericEmission(report, pointer);
 	if (report.adapters.size) compiler.numericAdapters = new NumericAdapters(compiler, report.adapters);
-	compiler.minimumVersion = MACHINE_PACKAGE_VERSION;
 	compiler.sourceMap = new SourceMapCollector(lowered.keys());
 	compiler.prune = prune !== false;
 	compiler.packageVersion = packageVersion;
 	Object.assign(compiler, { closedHelpers, crowdedHelpers });
 	compiler.resources = publicResources(publicDir, assets);
-	if (compiler.resources.length) {
-		compiler.minimumVersion = Math.max(compiler.minimumVersion, 15);
-	}
 	const binary = compiler.compile();
 	const warnings = referenceCycleWarnings(compiler, sdkDirectory);
 	for (const d of numeric) {
@@ -231,8 +227,6 @@ class Compiler {
 	callables = [];
 	nativeImports = [];
 	hardwareRequirements = new Set();
-	minimumVersion = 1;
-	imports = new Set();
 	apiSymbols = new Map();
 	constructor(sourceFile, checker, program, { root: sdkDirectory, numerics }) {
 		this.sourceFile = sourceFile; this.checker = checker; this.program = program;
@@ -266,15 +260,6 @@ class Compiler {
 		throw new Error(`${sourceFile.fileName}:${line + 1}:${character + 1}: ${message}`);
 	}
 	api(node) { return this.apiSymbols.get(this.checker.getSymbolAtLocation(node)); }
-	requireExceptions(node) {
-		this.minimumVersion = Math.max(this.minimumVersion, 4);
-	}
-	requireImages(node) {
-		this.minimumVersion = Math.max(this.minimumVersion, this.imageAssets.mode === 'external' ? 8 : 5);
-	}
-	requireRichWidgets(node) {
-		this.minimumVersion = Math.max(this.minimumVersion, 6);
-	}
 	checkBindingCount(node) {
 		if (this.bindings.length + this.propertyBindings.length > 4096) this.fail(node, 'At most 4096 text and property bindings are supported');
 	}
@@ -285,7 +270,6 @@ class Compiler {
 		this.checkBindingCount(node);
 	}
 	propertyBinding(node, widget, property, type = property === 0 ? 'boolean' : 'number') {
-		this.requireRichWidgets(node);
 		const fn = new FunctionCompiler(this, `${property === 0 ? 'visible' : 'value'}_${widget}`, true);
 		let result;
 		if (type === 'chart') {
@@ -382,9 +366,7 @@ class Compiler {
 		if (Buffer.byteLength(value, 'utf8') > 65536) this.fail(node, 'String exceeds 65536 UTF-8 bytes');
 	}
 	constant(value, node = this.sourceFile) {
-		if (value === undefined) this.minimumVersion = Math.max(this.minimumVersion,13);
 		const languageConstant = value && typeof value === 'object' && (typeof value.bigint === 'string' || value.regexp !== undefined || value.jsonSchema !== undefined || value.recordLayout !== undefined || value.symbol !== undefined);
-		if (languageConstant) this.minimumVersion = Math.max(this.minimumVersion, value.jsonSchema !== undefined || value.classId !== undefined ? 38 : value.recordLayout !== undefined || value.symbol !== undefined ? 34 : 33);
 		if (value !== null && !languageConstant && !isPrimitiveConstant(value) && !['undefined', 'number', 'boolean', 'string'].includes(typeof value)) this.fail(node, 'Package constants and state initializers must be scalar values');
 		if (typeof value === 'number' && !Number.isFinite(value)) this.fail(node, 'Numeric literals must be finite');
 		if (typeof value === 'string') this.checkStringLiteral(value, node);
@@ -393,53 +375,6 @@ class Compiler {
 		if (this.constants.length >= 65535) this.fail(node, 'Too many constants');
 		const id = this.constants.length;
 		this.constants.push(value); this.constantIds.set(key, id); return id;
-	}
-	compile() {
-		let app;
-		for (const statement of this.sourceFile.statements) {
-			if (ts.isImportDeclaration(statement)) {
-				const clause = statement.importClause;
-				if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings) && clause.namedBindings.elements.some(item => (item.propertyName ?? item.name).text === 'Progress'))
-					this.requireRichWidgets(statement);
-				if ((ts.isStringLiteral(statement.moduleSpecifier) && statement.moduleSpecifier.text.endsWith('.png')) ||
-					(clause?.namedBindings && ts.isNamedImports(clause.namedBindings) && clause.namedBindings.elements.some(item => (item.propertyName ?? item.name).text === 'Image')))
-					this.requireImages(statement);
-				const module = ts.isStringLiteral(statement.moduleSpecifier) ? canonicalSdkModule(statement.moduleSpecifier.text) : undefined;
-				if (!['@uvm/ui', '@uvm/core'].includes(module) ||
-					!clause || clause.isTypeOnly || clause.name || !clause.namedBindings || !ts.isNamedImports(clause.namedBindings) || statement.attributes)
-					this.fail(statement, 'Legacy components support named widget/state imports from @silicts/ui or @silicts/core (also @uvm/ui and @uvm/core)');
-				for (const item of clause.namedBindings.elements) {
-					const allowed = module === '@uvm/core' ? ['state'] : ['View', 'Text', 'Button', 'state', 'stateTuple', 'stateObject'];
-					if (item.propertyName || item.isTypeOnly || !allowed.includes(item.name.text))
-						this.fail(item, 'Only unaliased View, Text, Button and state imports are supported');
-					this.imports.add(item.name.text);
-					this.apiSymbols.set(this.checker.getSymbolAtLocation(item.name), { module, name: item.name.text });
-				}
-			} else if (ts.isFunctionDeclaration(statement) && statement.name?.text === 'App' && !app) {
-				if (statement.parameters.length || statement.typeParameters?.length || statement.asteriskToken ||
-					!statement.body || !statement.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.ExportKeyword) ||
-					statement.modifiers.some(modifier => modifier.kind !== ts.SyntaxKind.ExportKeyword))
-					this.fail(statement, 'App must be a synchronous exported function without parameters');
-				app = statement;
-			} else this.fail(statement, 'Only imports and a single exported App function are supported');
-		}
-		if (!app) this.fail(this.sourceFile, 'Expected export function App()');
-		this.component(app);
-		allocateRegisters(this);
-		return encodePackage(this);
-	}
-	component(app) {
-		if (app.parameters.length) this.fail(app, 'Rendered components cannot have parameters');
-		let returnExpression;
-		for (const statement of app.body.statements) {
-			if (returnExpression) this.fail(statement, 'Statements after the App return are unsupported');
-			if (ts.isVariableStatement(statement)) this.stateDeclaration(statement);
-			else if (ts.isReturnStatement(statement) && statement.expression) returnExpression = unwrap(statement.expression);
-			else this.fail(statement, 'App supports const state declarations followed by one JSX return');
-		}
-		if (!returnExpression) this.fail(app, 'App must return a root View');
-		this.widget(returnExpression, 65535);
-		if (this.widgets[0].kind !== 0) this.fail(returnExpression, 'The root widget must be a View');
 	}
 	literal(node) {
 		node = unwrap(node);
@@ -541,9 +476,6 @@ class Compiler {
 		if (!ts.isIdentifier(opening.tagName) || !api || api.module !== '@uvm/ui' || !Object.hasOwn(widgetKinds, api.name) || opening.typeArguments?.length)
 			this.fail(opening, 'Only imported View, Text, Button, Image, Progress and Slider widgets are supported');
 		const kind = widgetKinds[api.name];
-		if (kind === 3) this.requireImages(node);
-		if (kind === 4) this.requireRichWidgets(node);
-		if (kind === 5) { this.requireRichWidgets(node); this.minimumVersion = Math.max(this.minimumVersion, 18); }
 		if (this.widgets.length >= 4096) this.fail(node, 'At most 4096 widgets are supported');
 		const id = this.widgets.length;
 		const widget = { kind, parent, text: this.constant('') };
@@ -557,7 +489,6 @@ class Compiler {
 			if (seen.has(name)) this.fail(attribute, `Duplicate ${name} attribute`);
 			seen.add(name);
 			if ((kind === 2 || kind === 5) && name === 'enabled' && !attribute.initializer) {
-				this.requireRichWidgets(attribute); this.minimumVersion = Math.max(this.minimumVersion, 19);
 				this.constantPropertyBinding(attribute, id, 2, true); continue;
 			}
 			if (kind === 3 && name === 'fit' && attribute.initializer && ts.isStringLiteral(attribute.initializer)) {
@@ -582,7 +513,6 @@ class Compiler {
 			else if (kind === 4 && name === 'variant') progressVariant = this.staticValue(value);
 			else if ((kind === 4 || kind === 5) && name === 'value') this.propertyBinding(value, id, 1);
 			else if ((kind === 2 || kind === 5) && name === 'enabled') {
-				this.minimumVersion = Math.max(this.minimumVersion, 19);
 				this.propertyBinding(value, id, 2, 'boolean');
 			}
 			else if (kind === 0 && name === 'visible') {
@@ -604,7 +534,6 @@ class Compiler {
 			catch (error) { this.fail(imageSource.node, `Cannot compile PNG asset: ${error.message}`); }
 			const natural = this.imageAssets.assets[asset];
 			// Panel-format (RGB565/RGB565A8) asset kinds are UVM36.
-			if (natural.format !== 'rgba8') this.minimumVersion = Math.max(this.minimumVersion, 36);
 			let { width, height } = leafStyle;
 			if (width === undefined && height === undefined) { width = natural.width; height = natural.height; }
 			else if (width === undefined) width = Math.max(1, Math.round(height * natural.width / natural.height));
@@ -661,7 +590,6 @@ class Compiler {
 			if ((kind === 4 || kind === 5) && !['width', 'height', 'color', 'backgroundColor'].includes(key)) this.fail(property, `${kind === 5 ? 'Slider' : 'Progress'} styles support only width, height, color and backgroundColor`);
 			if (!styleKeys.has(key)) this.fail(property, `Unsupported style property ${key}`);
 			if (richStyleKeys.has(key)) {
-				this.requireRichWidgets(property);
 				if (['borderRadius', 'borderWidth', 'borderColor'].includes(key) && ![0, 2].includes(kind))
 					this.fail(property, `${key} is supported only on View and Button`);
 				if (key === 'fontWeight' && ![0, 1, 2].includes(kind)) this.fail(property, 'fontWeight is supported only on View, Text and Button');
@@ -719,7 +647,6 @@ class Compiler {
 	 * and writes into the widget's binary style record.
 	 */
 	styleBinding(node, widget, key, kind) {
-		this.requireRichWidgets(node);
 		const fn = new FunctionCompiler(this, `style_${key}_${widget}`, true);
 		fn.emit(OP.RETURN, this.styleValue(fn, node, key, kind)); fn.finish(false);
 		this.propertyBindings.push({ widget, property: styleBindingCode(key), fn: fn.id });
@@ -989,7 +916,7 @@ class BootstrapCompiler extends Compiler {
 		// synchronous failures and cleanup synchronous even if a later event
 		// handler uses a promise. Nested awaits have their own function.
 		startup.async = startup.instructions.some(([op]) => op === OP.AWAIT);
-		if(this.minimumVersion>=13) for(const fn of this.functions) for(const pc of fn.implicitReturns??[]) fn.instructions[pc][2]=this.constant(undefined);
+		for(const fn of this.functions) for(const pc of fn.implicitReturns??[]) fn.instructions[pc][2]=this.constant(undefined);
 		try {
 			this.application = validateHardwareConfig({ target: this.profile, ...this.sdk.records, hardwareRequirements: [...this.hardwareRequirements] });
 			this.application.boardPolicy = createBoardPolicy(this.profile, this.application);
@@ -1041,7 +968,6 @@ class BootstrapCompiler extends Compiler {
 			if (result !== undefined) return result;
 		}
 		const callee = this.asyncLanguage.function(fn, declaration, node);
-		this.minimumVersion = Math.max(this.minimumVersion, 9);
 		fn.calls.add(callee.id);
 		fn.callSites.push({ function: callee.id, node });
 		const heap = this.machineFields ?? this.typedHeap;
@@ -1300,7 +1226,6 @@ class BootstrapCompiler extends Compiler {
 			catch (error) { this.fail(node, error.message); }
 		}
 		groups.add(binding.exclusiveGroup); this.callbackGroups.set(handle, groups);
-		this.minimumVersion = Math.max(this.minimumVersion, binding.minimumVersion);
 		this.staticCallbacks.push({ binding, handle, callback });
 		return true;
 	}
@@ -1439,7 +1364,6 @@ class BootstrapCompiler extends Compiler {
 		let handle;
 		try { handle = this.sdk.open(binding, value); }
 		catch (error) { this.fail(call, error.message); }
-		this.minimumVersion = Math.max(this.minimumVersion, binding.minimumVersion ?? 1);
 		this.staticResources.set(call, handle);
 		return handle;
 	}
@@ -1457,7 +1381,6 @@ class BootstrapCompiler extends Compiler {
 		if (attachedTouch) this.renderedTouch = true;
 		// Explicit input metadata distinguishes new display-only apps from legacy
 		// packages which enabled onboard touch implicitly with their panel.
-		this.minimumVersion = Math.max(this.minimumVersion, 17);
 		const component = unwrap(call.arguments[0]);
 		if (!ts.isIdentifier(component)) this.fail(component, 'render requires a named component reference');
 		const declaration = this.resolveSymbol(component)?.declarations?.find(ts.isFunctionDeclaration);
@@ -1493,7 +1416,6 @@ class BootstrapCompiler extends Compiler {
 			const handle = this.sdk.resource(value), materialize = this.sdk.materialization(value);
 			if (!materialize) this.fail(node, 'This resource cannot be used as a runtime handle value');
 			if (fn.pure) this.fail(node, 'Reactive bindings cannot access hardware handles');
-			this.minimumVersion = Math.max(this.minimumVersion, materialize.minimumVersion ?? 9);
 			if (materialize.native) return fn.callValues(OP.NATIVE_CALL, this.nativeImport(materialize.native, node), [fn.loadConstant(handle.index, node)], node);
 			const result = fn.register(node); fn.emit(OP[materialize.opcode], result, handle.index); return result;
 		}
@@ -1516,7 +1438,6 @@ class BootstrapCompiler extends Compiler {
 	}
 	boundNativeCall(fn, binding, arguments_, node) {
 		if (fn.pure) this.fail(node, 'Reactive bindings cannot call console.log, log, GPIO or UART APIs');
-		if (binding.asynchronous === true) this.minimumVersion = Math.max(this.minimumVersion, 14);
 		const projected = binding.options ? this.nativeOptions(fn, binding, arguments_, node) : undefined;
 		if (!binding.options && arguments_.length !== binding.parameters.length) this.fail(node, 'Native call argument count does not match its binding');
 		for (let index = 0; !binding.options && index < arguments_.length; index++) {
@@ -1575,8 +1496,6 @@ class BootstrapCompiler extends Compiler {
 			index = this.nativeImports.length;
 			this.nativeImports.push({ name: binding.id, version: binding.version });
 		}
-		this.minimumVersion = Math.max(this.minimumVersion, binding.minimumVersion ?? 9);
-		if ([binding.result, ...(binding.parameters ?? []).flat()].some(type => this.primitiveLanguage.nameKind(type))) this.minimumVersion = Math.max(this.minimumVersion, 24);
 		return index;
 	}
 	nativeOptions(fn, binding, arguments_, node) {
@@ -1641,7 +1560,6 @@ class BootstrapCompiler extends Compiler {
 			if (!this.matchesBindingType(this.checker.getTypeAtLocation(node.arguments[index]), binding.parameters[index]))
 				this.fail(node.arguments[index], `${binding.member} requires ${[binding.parameters[index]].flat().join(', ')} values`);
 		}
-		this.minimumVersion = Math.max(this.minimumVersion, binding.minimumVersion ?? 1);
 		if (binding.result === 'void') {
 			fn.emit(OP[binding.opcode], fn.expression(node.arguments[0]), resource.index);
 			return fn.loadConstant(null, node);
@@ -1713,7 +1631,6 @@ class BootstrapCompiler extends Compiler {
 		if (fn.pure) this.fail(node, 'Reactive bindings cannot call console.log, log, GPIO or UART APIs');
 		const consoleKind = this.consoleKind(node);
 		if (consoleKind) {
-			if (consoleKind === 'error') this.requireExceptions(node);
 			const values = node.arguments.map(argument => {
 				this.assertRuntimeValue(argument);
 				return fn.expression(argument);
@@ -1985,7 +1902,6 @@ class FunctionCompiler {
 	 * A reactive binding cannot throw, so there such an index reads undefined, like an array.
 	 */
 	dynamicState(access, target, value) {
-		if (!this.pure) this.compiler.requireExceptions(target);
 		const position = this.stateIndex(access, target, value !== undefined);
 		// A read leaves its index for the write of a compound assignment that may follow.
 		if (value === undefined) this.stateIndexes.set(target, position);
@@ -2111,7 +2027,6 @@ class FunctionCompiler {
 			this.emit(OP.BUFFER_LENGTH, result, buffer); return result;
 		}
 		if (ts.isPropertyAccessExpression(node) && this.compiler.isErrorType(this.compiler.checker.getTypeAtLocation(node.expression))) {
-			this.compiler.requireExceptions(node);
 			if (node.questionDotToken || !['message', 'name'].includes(node.name.text)) this.fail(node, 'Error values support only read-only message and name properties');
 			const error = this.expression(node.expression);
 			if (!this.compiler.isNativeErrorExpression(node.expression))
@@ -2174,6 +2089,10 @@ class FunctionCompiler {
 			if (primitive !== undefined) return primitive;
 		}
 		this.compiler.libraryLanguage?.checkAssertion(node);
+		// An assertion never changes a value. Its operand keeps the machine
+		// kind and conversions that the source report records for it.
+		if (this.compiler.machine && (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node) || ts.isSatisfiesExpression(node)) &&
+			this.compiler.machine.report.kinds.has(node.expression)) return this.expression(node.expression);
 		node = unwrapValue(node, true);
 		if (ts.isNonNullExpression(node)) {
 			// Optional built-in chains cache a receiver including its assertions.
@@ -2217,7 +2136,6 @@ class FunctionCompiler {
 			if (binaryMemory !== undefined) return binaryMemory;
 			const asynchronous = this.compiler.asyncLanguage?.construct(this, node);
 			if (asynchronous !== undefined) return asynchronous;
-			this.compiler.requireExceptions(node);
 			if (this.pure) this.fail(node, 'Reactive bindings cannot construct Error values');
 			if (!this.compiler.isErrorConstructor(node.expression) || node.typeArguments?.length || (node.arguments?.length ?? 0) > 1 || node.arguments?.some(ts.isSpreadElement))
 				this.fail(node, 'Only new Error() or new Error(string) is supported; aliases, subclasses and cause are unsupported');
@@ -2225,7 +2143,6 @@ class FunctionCompiler {
 			const message = node.arguments?.length ? this.expression(node.arguments[0]) : this.loadConstant('', node);
 			const result = this.register(node); this.emit(OP.NEW_ERROR, result, message); return result;
 		}
-		if (ts.isCallExpression(node) && this.compiler.consoleKind(node) === 'error') this.compiler.requireExceptions(node);
 		if (ts.isCallExpression(node) && this.compiler.nativeCall) return this.compiler.nativeCall(this, node);
 		if (ts.isTemplateExpression(node)) {
 			const literal = constantText(this.compiler, node);
@@ -2300,7 +2217,6 @@ class FunctionCompiler {
 		if(libraryBinary!==undefined) return libraryBinary;
 		const kind = node.operatorToken.kind;
 		if (kind === ts.SyntaxKind.InstanceOfKeyword) {
-			this.compiler.requireExceptions(node);
 			if (!this.compiler.isErrorConstructor(node.right)) this.fail(node, 'instanceof supports only the built-in Error constructor');
 			this.compiler.assertRuntimeValue(node.left);
 			const value = this.expression(node.left), result = this.register(node); this.emit(OP.IS_ERROR, result, value); return result;
@@ -2537,13 +2453,11 @@ class FunctionCompiler {
 		if(ts.isClassDeclaration(node)&&this.compiler.classes){this.compiler.classes.declaration(this,node);return;}
 		if (ts.isBlock(node)) { this.block(node); return; }
 		if (ts.isThrowStatement(node)) {
-			this.compiler.requireExceptions(node);
 			if (this.pure) this.fail(node, 'Reactive bindings cannot throw');
 			this.compiler.assertRuntimeValue(node.expression);
 			this.emit(OP.THROW, this.expression(node.expression)); return;
 		}
 		if (ts.isTryStatement(node)) {
-			this.compiler.requireExceptions(node);
 			if (this.pure) this.fail(node, 'Reactive bindings cannot handle exceptions');
 			if (node.finallyBlock) this.tryFinally(node);
 			else if (node.catchClause) this.tryCatch(node);

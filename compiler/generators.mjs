@@ -388,7 +388,7 @@ export class GeneratorLanguage {
 	yieldValue(fn, value, node) {
 		const { sent, kind } = this.suspend(fn, value, node);
         const abrupt=fn.emit(OP.JUMP_FALSE,this.equal(fn,kind,0,node)),normal=fn.emit(OP.JUMP);fn.patch(abrupt);
-        const returning=fn.emit(OP.JUMP_FALSE,this.equal(fn,kind,2,node));fn.emit(OP.THROW,sent);this.compiler.requireExceptions(node);fn.patch(returning);fn.returnValue(sent);fn.patch(normal);return sent;
+        const returning=fn.emit(OP.JUMP_FALSE,this.equal(fn,kind,2,node));fn.emit(OP.THROW,sent);fn.patch(returning);fn.returnValue(sent);fn.patch(normal);return sent;
     }
     delegate(fn,node){
 		const protocol = this.protocol, source = fn.expression(node.expression);

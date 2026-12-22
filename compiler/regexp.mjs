@@ -219,7 +219,6 @@ export class RegExpLanguage {
 		return type.isUnion() ? type.types.every(member => this.isType(member)) : this.types.has(type.getSymbol());
 	}
 	op(fn, operation, args, node) {
-		this.compiler.minimumVersion = Math.max(this.compiler.minimumVersion, operation >= 200 ? 34 : 33);
 		return this.lib.op(fn, operation, args, node, true);
 	}
 	staticString(input, visited = new Set()) {

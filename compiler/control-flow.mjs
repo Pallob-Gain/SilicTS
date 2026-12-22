@@ -583,7 +583,7 @@ export class ControlFlowLanguage {
 			fn.statement(node.statement);
 		};
 		if(!record.noClose && (awaiting||!record.builtin)){
-			this.compiler.requireExceptions(node);loop.continueFinalizerDepth=fn.finalizers.length+1;
+			loop.continueFinalizerDepth=fn.finalizers.length+1;
 			fn.finallyRegion(node,body,frame=>{
 				// An indexed array has no iterator to close.
 				let skip;

@@ -339,7 +339,7 @@ function describePackage(binary) {
 }
 
 test('owner-turn gates follow paired fixtures of the verified description', () => {
-	const lowering = { aotAbiVersion: 10, legacyLowering: false };
+	const lowering = { aotAbiVersion: 10 };
 	const turns = Object.fromEntries(Object.entries(ownerTurnFixtures).map(([key, [source, fileName]]) =>
 		[key, describePackage(artifact(source, { fileName }).binary).ownerTurn]));
 	assert.deepEqual(turns.idle, { version: 1, bindings: 0, events: 0, asyncImports: 0 });
@@ -369,7 +369,7 @@ const sectionReaders = {
 };
 
 test('fixed section readers follow paired fixtures of the verified description', () => {
-	const lowering = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };
+	const lowering = { mode: 'aot', aotAbiVersion: 10 };
 	const all = Object.keys(sectionReaders);
 	const expected = {
 		idle: all,
@@ -390,7 +390,7 @@ test('fixed section readers follow paired fixtures of the verified description',
 			assert.throws(() => validateFirmwareFixedSections(manifest, description, symbols), sections.omitted.includes(name) ? /Omitted/ : /Missing/, `${key} ${name}`);
 		}
 		// VM and legacy builds read every section.
-		assert.deepEqual(firmwareFixedSections({ ...lowering, legacyLowering: true }, description).omitted, [], key);
+		assert.deepEqual(firmwareFixedSections({ ...lowering, aotAbiVersion: 9 }, description).omitted, [], key);
 		assert.throws(() => validateFirmwareFixedSections({ ...manifest, fixedSections: { version: 1, omitted: [] } }, description, kept), /disagree/, key);
 	}
 });
@@ -400,7 +400,7 @@ test('fixed resource rows require the linked reader and a flash metadata object'
 		version: 1, assets: 0, imageReferences: 0, resources: 1, drives: 0, fontFaces: 0,
 		peripherals: 0, interrupts: 0, widgets: 0, audio: false, touch: false, display: false,
 	} };
-	const lowering = { mode: 'aot', nativeDispatch: 'fast-only', aotAbiVersion: 10, legacyLowering: false, packageValidation: { version: 3 } };
+	const lowering = { mode: 'aot', nativeDispatch: 'fast-only', aotAbiVersion: 10, packageValidation: { version: 3 } };
 	const fixedSections = firmwareFixedSections(lowering, description);
 	const manifest = { ...lowering, fixedSections };
 	const reader = '4205ab98 T <uvm_runtime::fixed_metadata::Linked>::resources';
@@ -424,7 +424,7 @@ test('fixed resource rows require the linked reader and a flash metadata object'
 	assert.deepEqual(validateFirmwareFixedSections(none, empty, symbols), none.fixedSections);
 	assert.throws(() => validateFirmwareFixedSections(none, empty, parser), /Omitted resources/);
 
-	const general = { ...manifest, legacyLowering: true, fixedSections: { version: 1, omitted: [] } };
+	const general = { ...manifest, aotAbiVersion: 9, fixedSections: { version: 1, omitted: [] } };
 	const all = Object.values(sectionReaders).map(name => '42000100 T ' + name).join('\n');
 	const bad = { fixedSections: { ...description.fixedSections, resources: '1' } };
 	assert.deepEqual(validateFirmwareFixedSections({ ...manifest, fixedSections: general.fixedSections }, bad, all), general.fixedSections);
@@ -457,7 +457,7 @@ test('font faces follow paired fixtures of the verified description', () => {
 });
 
 test('collector selection distinguishes closed methods from prototypes and callbacks with back edges', () => {
-	const fixed = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };
+	const fixed = { mode: 'aot', aotAbiVersion: 10 };
 	for (const [source, expected] of [
 		['const x={value:9,read(){return this.value;}}; console.log(x.read());', 'acyclic-descriptors-v1'],
 		['const x={value:()=>2}; console.log(x.value());', 'acyclic-data-v1'],
@@ -473,7 +473,7 @@ test('collector selection distinguishes closed methods from prototypes and callb
 });
 
 test('screen programs omit cycle collection only while every heap write stores a leaf', () => {
-	const fixed = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };
+	const fixed = { mode: 'aot', aotAbiVersion: 10 };
 	const screen = (setup, handler) => `import {render,Button,Text,View,state} from '@silicts/ui';
 		import {createDisplay} from '@silicts/display';
 		const display=createDisplay(); const label=state('ready');
@@ -499,7 +499,7 @@ test('screen programs omit cycle collection only while every heap write stores a
 });
 
 test('timer programs omit cycle collection unless a callback can reach itself', () => {
-	const fixed = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };
+	const fixed = { mode: 'aot', aotAbiVersion: 10 };
 	for (const [source, omitted] of [
 		["let ticks: int = 0; const id = setInterval(() => { ticks++; if (ticks === 3) clearInterval(id); }, 10);", true],
 		["const seen: int[] = []; setTimeout(() => { seen.push(1); }, 1); setTimeout(() => { console.log(seen.length); }, 2);", true],
@@ -523,7 +523,7 @@ test('timer programs omit cycle collection unless a callback can reach itself', 
 });
 
 test('fixed string gates follow the selectors in live helpers and omit unused transformations', () => {
-	const fixed = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };
+	const fixed = { mode: 'aot', aotAbiVersion: 10 };
 	const controls = ['lowercase', 'uppercase', 'split', 'replace'];
 	for (const [expression, expected] of [
 		['input.slice(0, 2)', []],
@@ -543,7 +543,7 @@ test('fixed string gates follow the selectors in live helpers and omit unused tr
 
 // Paired math fixtures: each selector group links its own out-of-line arm.
 test('math groups follow paired fixtures of the verified description', () => {
-	const lowering = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };
+	const lowering = { mode: 'aot', aotAbiVersion: 10 };
 	const math = source => {
 		const description = describePackage(artifact(`const n = Number('2.5'); console.log(${source});`).binary);
 		return [description, firmwareFixedValueFeatures(lowering, description.valueOperations, description.languageFeatures).filter(name => name.startsWith('fixed-no-math'))];
@@ -579,7 +579,7 @@ test('math groups follow paired fixtures of the verified description', () => {
 });
 
 test('machine libm groups follow verified primitive selectors at each width, including cold callees', () => {
-	const lowering = { mode: 'aot', nativeDispatch: 'fast-only', aotAbiVersion: 10, legacyLowering: false };
+	const lowering = { mode: 'aot', nativeDispatch: 'fast-only', aotAbiVersion: 10 };
 	const groups = ['trig', 'exp', 'log', 'pow'];
 	const flags = ['f32', 'f64'].flatMap(width => groups.map(group => 'fixed-no-machine-' + group + '-' + width));
 	const describe = source => describePackage(artifact(source).binary);
@@ -607,7 +607,7 @@ test('machine libm groups follow verified primitive selectors at each width, inc
 	assert.throws(() => validateFirmwareMachineLibm(lowering, mixed, symbols), /selection disagrees/);
 	assert.doesNotThrow(() => validateFirmwareMachineLibm({ mode: 'vm' }, mixed, symbols));
 	assert.equal(firmwareMachineLibm(undefined, mixed.machineLibm), undefined);
-	assert.equal(firmwareMachineLibm({ ...lowering, legacyLowering: true }, mixed.machineLibm), undefined);
+	assert.equal(firmwareMachineLibm({ ...lowering, aotAbiVersion: 9 }, mixed.machineLibm), undefined);
 	for (const proof of [undefined, {}, { version: 2, f32: 0, f64: 0 }, { version: 1, f32: 0 },
 		{ version: 1, f32: 0, f64: 8 }, { version: 1, f32: 0x100000000, f64: 0 }])
 		assert.equal(firmwareMachineLibm(lowering, proof), undefined);
@@ -733,7 +733,7 @@ test('IPv6, LVGL grid and extra blend formats follow paired native-library fixtu
 // The selection records tools/firmware.mjs writes, built from the same
 // derivations, with placeholders where only presence matters.
 function currentFirmwareRecords(description, mode) {
-	const lowering = mode === 'aot' ? { nativeDispatch: 'fast-only', aotAbiVersion: 10, legacyLowering: false } : {};
+	const lowering = mode === 'aot' ? { nativeDispatch: 'fast-only', aotAbiVersion: 10 } : {};
 	const features = firmwareFeatures(description), fixed = mode === 'aot' ? lowering : undefined;
 	const manifest = { mode, nativeLibraries: [], flashLayout: 'reference-4m', console: {}, driverPackages: [],
 		packageValidation: { version: mode === 'aot' ? 3 : 2 }, cxxRuntime: {}, runtimeExecution: 'native-only', ...lowering,

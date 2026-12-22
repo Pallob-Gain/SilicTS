@@ -104,7 +104,7 @@ establish trust for arbitrary input. The builder selects the internal AOT tool's
 `--fixed-firmware` registration mode automatically; no extra firmware option is
 needed.
 
-The repeated general board/hardware validators, including legacy board rules,
+The repeated general board/hardware validators,
 bytecode verification and package checksums can then be omitted from the linked
 MCU image. Bounded image parsing, native ABI/program identity, length/CRC checks
 of external assets, fonts and resources in the separately flashed asset partition,

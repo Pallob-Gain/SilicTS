@@ -38,7 +38,6 @@ export class CollectionLanguage {
 	isResult(type){return this.results.has(type.getSymbol());}
 	iterable(type){return !!this.kind(type)||this.lib.array(type)||this.lib.string(type)||(this.compiler.bufferLanguage.isType(type)&&this.compiler.bufferLanguage.kind(type)<9)||[10,12].includes(this.compiler.bufferLanguage.kind(type));}
 	op(fn,operation,values,node){
-		this.compiler.minimumVersion=Math.max(this.compiler.minimumVersion,14);
 		return this.lib.op(fn,operation,values,node,![COLLECTION.IS_MAP,COLLECTION.IS_SET,COLLECTION.IS_ITERATOR].includes(operation));
 	}
 	iterator(fn,value,mode,node){return this.op(fn,COLLECTION.ITERATOR,[value,fn.loadConstant(mode,node)],node);}
@@ -350,7 +349,7 @@ export class CollectionLanguage {
 			});
 			helper.emit(OP.RETURN,result);
 		}
-		fn.calls.add(helper.id);this.compiler.minimumVersion=Math.max(this.compiler.minimumVersion,14);this.lib.use(fn,node);
+		fn.calls.add(helper.id);this.lib.use(fn,node);
 		return fn.callValues(OP.CALL,helper.id,[input],node);
 	}
 	// A private result can remain a pair of registers through an await or
@@ -493,7 +492,7 @@ export class CollectionLanguage {
 			},true);
 			helper.emit(OP.RETURN,this.lib.undefined(helper,node));
 		}
-		fn.calls.add(helper.id);this.compiler.minimumVersion=Math.max(this.compiler.minimumVersion,14);this.lib.use(fn,node);
+		fn.calls.add(helper.id);this.lib.use(fn,node);
 		return fn.callValues(OP.CALL,helper.id,[object,callback,receiver],node);
 	}
 	binary(fn,node){

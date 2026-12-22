@@ -282,7 +282,7 @@ test('fixed countdown emission requires typed firmware or IR inspection and re-v
 	const inspected = run('--fixed-shape', flag);
 	assert.equal(inspected.status, 0, inspected.stderr);
 	assert.match(await readFile(llvm, 'utf8'), /^; SilicTS checkpoint cadence: countdown$/m);
-	const manifest = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false, consoleInput: false };
+	const manifest = { mode: 'aot', aotAbiVersion: 10, consoleInput: false };
 	const turn = firmwareManifestOwnerTurn(manifest);
 	const report = join(dir, 'application.loops.json');
 	const built = run('--emit-registration', registration, '--fixed-firmware', '--emit-layout', join(dir, layoutHeader), ...firmwareInstructionCountArgs(turn),

@@ -65,11 +65,9 @@ export class BufferLanguage {
 	use(fn, node) {
 		if (fn.pure) fn.fail(node, 'Reactive bindings cannot access mutable binary memory');
 		fn.effectful = true;
-		this.compiler.minimumVersion = Math.max(this.compiler.minimumVersion, 11);
 	}
 	op(fn, code, values, node) {
 		this.use(fn, node);
-		if (code >= 31) this.compiler.minimumVersion = Math.max(this.compiler.minimumVersion, code >= 36 ? 38 : code >= 34 ? 34 : 25);
 		return fn.callValues(OP.BUFFER_OP, code, values, node);
 	}
 	constant(fn, value, node) { return fn.loadConstant(value, node); }
