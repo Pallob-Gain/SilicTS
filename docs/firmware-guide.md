@@ -257,6 +257,11 @@ and allocator metadata are additional. Builds with scalar pages also
 cache two scalar layouts to avoid rebuilding descriptors in alternating
 constructors.
 
+AOT builds on either profile that parse JSON select `reuse-json-block`. The
+owner keeps the header and slots of one released JSON record for the next
+one. The slots never exceed 512 bytes, or 256 bytes if the application only
+uses untyped parsing. No text or value is retained.
+
 A live alias prevents reuse. Reused fields and list elements are initialized
 before access. A list with known length uses an exact capacity. Only an
 empty list with no live siblings can borrow spare capacity for later pushes.

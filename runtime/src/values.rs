@@ -1815,6 +1815,8 @@ impl Registry {
         self.finish_json_turn();
         #[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
         { self.json_shapes = Default::default(); }
+        #[cfg(feature = "reuse-json-block")]
+        { self.json_spare = None; }
         #[cfg(feature = "reuse-list-block")]
         self.lists.clear_spare();
         self.objects.clear();
@@ -5200,6 +5202,33 @@ mod tests {
             previous = next;
         }
         drop((leaf, previous));
+        assert_eq!(registry.storage_bytes(), 0);
+    }
+
+    #[cfg(feature = "reuse-json-block")]
+    #[test]
+    fn json_spare_ends_with_disposal_and_never_keeps_a_large_document() {
+        let mut registry = Registry::default();
+        let retire = |registry: &mut Registry, sample: &str| {
+            let Value::Object(owner) = registry.parse_json(sample, 0).unwrap() else { unreachable!() };
+            registry.recycle_json(owner);
+        };
+        let wide = |fields: usize| {
+            let fields: Vec<_> = (0..fields).map(|i| format!(r#""k{i}":"{}""#, "v".repeat(200))).collect();
+            format!("{{{}}}", fields.join(","))
+        };
+        retire(&mut registry, &wide(100));
+        assert!(registry.json_spare.as_ref().is_none_or(|(_, slots)| slots.capacity() * VALUE_BYTES <= 512));
+        registry.json_spare = None;
+        retire(&mut registry, &wide(2));
+        let (header, slots) = registry.json_spare.as_ref().unwrap();
+        // Neither text nor another owner survives in the retained block.
+        assert!(slots.is_empty() && slots.capacity() * VALUE_BYTES <= 512);
+        assert_eq!((Rc::strong_count(header), Rc::weak_count(header)), (1, 0));
+        assert_eq!(header.borrow().properties.storage_bytes(), 0);
+        let retained = Rc::downgrade(header);
+        registry.clear();
+        assert!(registry.json_spare.is_none() && retained.upgrade().is_none());
         assert_eq!(registry.storage_bytes(), 0);
     }
 

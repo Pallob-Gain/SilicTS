@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { firmwareFeatures, firmwareComponents, firmwareUsesScalarPages, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareOwnerJobs, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, firmwareOwnerTurn, firmwareOwnerTurnFeatures, validateFirmwareOwnerTurn, firmwareInstructionCountArgs, validateFirmwareInstructionCount, validateFirmwareFixedValueSymbols, firmwareFixedMath, MATH_GROUPS, firmwareCycleCollector, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources, platformNeededBy, validateFirmwareNativeLibraryNeeds } from '../tools/firmware-features.mjs';
+import { firmwareFeatures, firmwareComponents, firmwareUsesScalarPages, firmwareBlockReuse, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareOwnerJobs, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, firmwareOwnerTurn, firmwareOwnerTurnFeatures, validateFirmwareOwnerTurn, firmwareInstructionCountArgs, validateFirmwareInstructionCount, validateFirmwareFixedValueSymbols, firmwareFixedMath, MATH_GROUPS, firmwareCycleCollector, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources, platformNeededBy, validateFirmwareNativeLibraryNeeds } from '../tools/firmware-features.mjs';
 import { mergeFirmwareSdkconfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from '../tools/firmware-config.mjs';
 import { firmwareBoard } from '../tools/firmware-boards.mjs';
 
@@ -12,6 +12,15 @@ test('scalar pages require an emitted grouped store, not an IR declaration or a 
 	assert.equal(firmwareUsesScalarPages('; ' + call), false);
 	assert.equal(firmwareUsesScalarPages('  ' + call.replace('_run(', '_scalar(')), false);
 	assert.equal(firmwareUsesScalarPages('entry:\n  ' + call + ', !dbg !522'), true);
+});
+
+test('every profile keeps one released JSON record, and only speed caches other blocks', () => {
+	const all = ['packed-records', 'number-lists', 'json-stringify', 'json-decode'];
+	assert.deepEqual(firmwareBlockReuse('speed', all), ['reuse-scalar-block', 'reuse-list-block', 'reuse-json-block']);
+	assert.deepEqual(firmwareBlockReuse('default', all), ['reuse-json-block']);
+	assert.deepEqual(firmwareBlockReuse('default', ['json-parse']), ['reuse-json-block']);
+	assert.deepEqual(firmwareBlockReuse('default', ['packed-records', 'json-stringify']), []);
+	assert.deepEqual(firmwareBlockReuse('speed', ['json-stringify']), []);
 });
 
 test('wide mixed storage is optional and requires a verified packed layout', () => {
