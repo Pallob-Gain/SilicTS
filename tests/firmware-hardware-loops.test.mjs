@@ -64,8 +64,9 @@ test('the builder pads each misaligned loop until the assembled object is valid'
 	const directory = mkdtempSync(resolve('out', 'hardware-loops-'));
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
 	const assembly = join(directory, 'app.s'), calls = [];
-	// Two loops in one function: the first pad moves the second out of place.
-	const source = 'f:\n\tentry\ta1, 32\n\tnop.n\n\tnop.n\n\tloop\ta3, .L1\n\tnop\n.L1:\n\tnop.n\n\tloop\ta3, .L2\n\tnop\n.L2:\n\tretw.n\n';
+	// Two loops in one function: the pad of the first also aligns the second,
+	// which then loses its own pad. The long nops of LLVM are dropped.
+	const source = 'f:\n\tentry\ta1, 32\n\tmovi.n\ta8, 0\n\tmovi.n\ta9, 0\n\tloop\ta3, .L1\n\tnop\n.L1:\n\tmovi.n\ta8, 1\n\tnop\n\tnop\n\tloop\ta3, .L2\n\tnop\n.L2:\n\tretw.n\n';
 	const compile = args => {
 		calls.push(args);
 		if (args.includes('-S')) writeFileSync(assembly, source);
@@ -84,7 +85,7 @@ test('the builder pads each misaligned loop until the assembled object is valid'
 	};
 	await compileHardwareLoops({ flags: ['-O2'], ir: 'app.ll', assembly, object: 'app.o', compile, disassemble });
 	assert.deepEqual(hardwareLoopFunctions(disassemble()), ['f']);
-	assert.equal(readFileSync(assembly, 'utf8').split('nop.n').length - source.split('nop.n').length, 3);
+	assert.deepEqual(readFileSync(assembly, 'utf8').match(/nop\S*(?=\n\tloop)/g), ['nop.n']);
 	assert.equal(calls.length, 4);
 	assert.ok(calls[0].includes('--disable-xtensa-hwloops=false') && calls.slice(1).every(args => args.includes('-fintegrated-as')));
 	assert.ok(calls.every(args => args[0] === '-O2'));
