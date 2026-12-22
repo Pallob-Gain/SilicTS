@@ -132,10 +132,26 @@ const COUNT_WORDS: usize = GROUP * std::mem::size_of::<usize>() / 8;
 #[cfg(feature = "scalar-pages")]
 const _: () = assert!(std::mem::size_of::<[usize; GROUP]>() == COUNT_WORDS * 8);
 
-// Worst case after a dense array is pruned to one survivor per page.
-// This is a limit on potential waste, never an up-front allocation.
+// A page can keep up to seven empty slots once its other records die, and
+// records never move. These are limits on that waste, never an up-front
+// allocation. Small heaps may risk 8 KiB. Larger ones may risk the bytes of
+// their live records, so that a full page always pays for the next one. A
+// sparse prune then retains no more than the program already used at its
+// peak. While over an eighth of the live bytes is empty, open no new page.
 #[cfg(feature = "scalar-pages")]
 const MAX_SLACK: usize = 8 * 1024;
+#[cfg(feature = "scalar-pages")]
+const MAX_UNUSED: usize = 1024;
+
+#[cfg(feature = "scalar-pages")]
+impl Totals {
+    #[inline]
+    fn admits_slack(&self, slack: usize) -> bool {
+        let live = self.bytes.get();
+        self.unused.get() + slack <= MAX_UNUSED.max(live / 8)
+            && self.reserved_slack.get() + slack <= MAX_SLACK.max(live)
+    }
+}
 
 #[cfg(feature = "scalar-pages")]
 struct Batch {
@@ -152,11 +168,7 @@ impl Batch {
         let size = descriptor.charge();
         debug_assert!(size / 8 - 1 <= MAX_BATCH_WORDS);
         let slack = (GROUP - 1) * size;
-        if totals.unused.get() + slack > 1024
-            || totals.reserved_slack.get() + slack > MAX_SLACK
-        {
-            return None;
-        }
+        if !totals.admits_slack(slack) { return None; }
         let page = totals.block(COUNT_WORDS + GROUP * (size / 8 - 1)).publish(descriptor, live);
         totals.reserved_slack.set(totals.reserved_slack.get() + slack);
         totals.unused.set(totals.unused.get() + (GROUP - live) * size);
@@ -726,9 +738,14 @@ mod tests {
         assert_eq!((heap.live(), heap.bytes(), owner.unused.get()), (0, 0, 0));
         assert_eq!(owner.reserved_slack.get(), 0);
 
+        // Aliased survivors of a sparse prune hold the waste at its limit.
         let mut all: Vec<_> = (0..512).map(|_| heap.reserve_for(&point, true)).collect();
-        assert!(owner.reserved_slack.get() <= MAX_SLACK);
-        assert_eq!(all.last().unwrap().place(), None);
+        all.retain(|v| v.place() == Some(0));
+        assert!(owner.unused.get() > MAX_UNUSED);
+        // Finish the partial page, then stop opening new ones.
+        let fill: Vec<_> = (0..GROUP).map(|_| heap.reserve_for(&point, true)).collect();
+        assert_eq!(fill.last().unwrap().place(), None);
+        drop(fill);
         // A different layout cannot start another page under pressure.
         // Keep the existing descriptor so it can be reused after release.
         let slots = heap.2.as_ref().unwrap().descriptor.clone();
@@ -736,8 +753,6 @@ mod tests {
         assert_eq!(standalone.place(), None);
         assert!(Rc::ptr_eq(&heap.2.as_ref().unwrap().descriptor, &slots));
         drop(standalone);
-        all.retain(|v| v.place() == Some(0));
-        assert!(owner.unused.get() <= MAX_SLACK);
         assert_eq!(owner.unused.get(), all.len() * (GROUP - 1) * 32);
         drop(all);
         assert_eq!((owner.reserved_slack.get(), owner.unused.get()), (0, 0));
@@ -900,6 +915,55 @@ mod tests {
         }
         drop(points);
         assert_eq!((heap.live(), heap.bytes()), (0, 0));
+    }
+
+    #[cfg(feature = "reuse-scalar-block")]
+    #[test]
+    fn retained_records_stay_on_pages_and_a_sparse_prune_has_a_bound() {
+        for (fields, count) in [(1, 256), (1, 390), (1, 1000), (3, 1000), (3, 5000), (6, 1000)] {
+            let mut heap = Heap::default();
+            let layout = LayoutRef::new(
+                Layout::new((0..fields).map(|i| (i.to_string(), 11)).collect()).unwrap(),
+            );
+            let mut all: Vec<_> = (0..count).map(|_| heap.reserve_for(&layout, true)).collect();
+            let totals = all[0].descriptor().totals.clone();
+            // Only the warmup records have blocks of their own.
+            assert_eq!(all.iter().filter(|v| v.place().is_none()).count(), WARM_LIVE);
+            let peak = heap.bytes();
+            assert_eq!(peak, count * charge(&layout));
+            assert!(totals.reserved_slack.get() <= MAX_SLACK.max(peak));
+            all.retain(|v| v.place() == Some(5));
+            assert_eq!(heap.bytes(), all.len() * charge(&layout));
+            assert!(totals.unused.get() <= MAX_SLACK.max(peak));
+            assert_eq!(totals.unused.get(), totals.reserved_slack.get());
+            // The waste does not grow while the survivors pin it.
+            let before = totals.unused.get();
+            let more: Vec<_> = (0..64).map(|_| heap.reserve_for(&layout, true)).collect();
+            assert!(totals.unused.get() <= before.max(MAX_UNUSED));
+            if before > MAX_UNUSED { assert!(more.iter().all(|v| v.place().is_none())); }
+            drop((all, more));
+            assert_eq!((heap.live(), heap.bytes()), (0, 0));
+            assert_eq!((totals.unused.get(), totals.reserved_slack.get()), (0, 0));
+        }
+    }
+
+    #[cfg(feature = "reuse-scalar-block")]
+    #[test]
+    fn churn_never_leaves_more_empty_slots_than_the_admitted_slack() {
+        let mut heap = Heap::default();
+        let layout = LayoutRef::new(Layout::new((0..3).map(|i| (i.to_string(), 11)).collect()).unwrap());
+        let mut all: Vec<_> = (0..4000).map(|_| heap.reserve_for(&layout, true)).collect();
+        let totals = all[0].descriptor().totals.clone();
+        // Replace one record in 20, spread over all pages.
+        for round in 0..50 {
+            let at = (round * 37) % 20;
+            for slot in all.iter_mut().skip(at).step_by(20) { *slot = heap.reserve_for(&layout, true); }
+            assert!(totals.reserved_slack.get() <= heap.bytes().max(MAX_SLACK));
+            assert!(totals.unused.get() <= totals.reserved_slack.get() + charge(&layout));
+        }
+        assert_eq!(heap.live(), 4000);
+        drop(all);
+        assert_eq!((totals.unused.get(), totals.reserved_slack.get(), heap.bytes()), (0, 0, 0));
     }
 
     #[cfg(feature = "reuse-scalar-block")]

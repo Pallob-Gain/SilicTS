@@ -249,6 +249,14 @@ from the system heap. The baseline builder selects `scalar-pages` only
 when the generated code calls the grouped store. Baseline builds release
 the allocation when the last identity on that page dies.
 
+Records never move, so a page can keep empty slots when only some of its
+records die. New pages stop while empty slots take more than 1 KiB and more
+than an eighth of the bytes of live records. The slots that could still
+become empty may reach the larger of 8 KiB and the bytes of live records.
+After a sparse prune the pages can therefore retain at most the storage
+that the records already used at their peak. Records without a page get
+their own allocation. The logical quota never includes empty slots.
+
 The speed profile selects `reuse-scalar-block` with packed records and
 `reuse-list-block` with dense numeric lists. Each cache can retain up to two
 released sizes within its own 256-byte backing limit on ESP32-S3. That
