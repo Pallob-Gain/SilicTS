@@ -599,6 +599,7 @@ export class ControlFlowLanguage {
 					}
 				}
 			}else if(this.compiler.libraryLanguage.assignmentPattern(initializer))this.compiler.libraryLanguage.assignPattern(fn,initializer,value);
+			else if(this.compiler.machine?.report.patternStores.has(ts.skipParentheses(initializer)))this.compiler.libraryLanguage.assignmentElement(fn,initializer,()=>value);
 			else fn.writeTarget(initializer,value);
 			fn.statement(node.statement);
 		};

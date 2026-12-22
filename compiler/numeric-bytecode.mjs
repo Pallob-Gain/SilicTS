@@ -153,6 +153,7 @@ export function checkMachineOperands(code, reps, id) {
 			case OP.FIELD_GET: case OP.FIELD_SET: valid = reg(b) && reg(a) && validField(op, a, b, c, reps); break;
 			default: continue;
 		}
-		if (!valid) throw new Error(`UVM40 numeric operand mismatch in function ${id} at ${pc} (opcode ${op}, a=${a}, b=${b}, c=${c}, left=${reps[b]}, right=${reps[op === OP.PRIMITIVE ? c >>> 16 : c]})`);
+		if (!valid) throw Object.assign(new Error(`UVM40 numeric operand mismatch in function ${id} at ${pc} (opcode ${op}, a=${a}, b=${b}, c=${c}, left=${reps[b]}, right=${reps[op === OP.PRIMITIVE ? c >>> 16 : c]})`),
+			{ operand: { id, pc } });
 	}
 }

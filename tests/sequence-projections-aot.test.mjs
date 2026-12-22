@@ -12,7 +12,9 @@ test('numeric cursors preserve division, remainder and unary minus across privat
 			for (const [k,v] of table) total += k / v;
 			for (const [k,v] of table) total += k % v;
 			const cursor = table.values();
-			let negated: f64 = table.keys().next().value ?? 0;
+			// The step stays one projected call while the total comes from a record.
+			const start: [f64, string] = [table.keys().next().value ?? 0, 'total'];
+			let negated: f64 = start[0];
 			while (true) {
 				const step = cursor.next();
 				if (step.done) break;

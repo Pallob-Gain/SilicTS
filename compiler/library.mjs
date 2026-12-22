@@ -535,20 +535,46 @@ export class LibraryLanguage {
 		if (target?.name) return fn.checkMissing(field.name, fn.expression(target.name));
 		fn.fail(field, 'Cannot resolve shorthand property');
 	}
+	copied(fn, node, item, copy, proven) {
+		const machine = this.compiler.machine, kind = machine.kind(copy.from);
+		if (kind === machine.kind(copy.to)) return item;
+		if (!proven) {
+			const raw = fn.register(node);
+			fn.emit(OP.UNBOX, raw, item, kind ? REP.U8 + kind - 1 : REP.NUMBER, node);
+			item = raw;
+		}
+		return machine.coerce(fn, node, item, copy.from, copy.to, copy.modular && 'wrap');
+	}
+	// Drive numeric copies with a native i32 index. A view read already
+	// proves the element width. General arrays still check dynamic slots.
+	eachNumber(fn, node, source, view, copy, put, prepare) {
+		const buffers = this.compiler.bufferLanguage;
+		const length = view ? buffers.op(fn, 3, [source], node) : fn.register(node);
+		if (!view) fn.emit(OP.SEQ_OP, length, source, 0, node);
+		prepare?.(length);
+		const counter = listCounter(fn, node, 6);
+		const start = fn.instructions.length, more = fn.register(node);
+		counter.test(more, length);
+		const end = fn.emit(OP.JUMP_FALSE, more);
+		if (view) {
+			const kind = this.compiler.machine.kind(copy.from) || 10;
+			put(buffers.op(fn, 57 + kind, [source, counter.index], node), true, counter.index);
+		} else {
+			const item = fn.register(node);
+			fn.emit(OP.SEQ_AT, item, source, counter.index, node);
+			put(item, false, counter.index);
+		}
+		counter.advance();
+		fn.emit(OP.JUMP, 0, 0, start);
+		fn.patch(end);
+	}
 	copyArray(fn, destination, node) {
 		const type = this.compiler.checker.getTypeAtLocation(node.expression);
 		const collections = this.compiler.collectionLanguage, protocols = collections.protocol.protocols;
 		const machine = this.compiler.machine, copy = machine?.report.conversions.get(node);
 		const numeric = copy?.mode === 'copy';
 		const put = (item, proven = false) => {
-			if (numeric && machine.kind(copy.from) !== machine.kind(copy.to)) {
-				if (!proven) {
-					const kind = machine.kind(copy.from), raw = fn.register(node);
-					fn.emit(OP.UNBOX, raw, item, kind ? REP.U8 + kind - 1 : REP.NUMBER, node);
-					item = raw;
-				}
-				item = machine.coerce(fn, node, item, copy.from, copy.to);
-			}
+			if (numeric) item = this.copied(fn, node, item, copy, proven);
 			this.op(fn, VALUE.PUSH, [destination, item], node);
 		};
 		// Short literal spreads cannot escape. Emit their elements in order,
@@ -560,32 +586,14 @@ export class LibraryLanguage {
 			return destination;
 		}
 		const source = fn.expression(node.expression);
-		// Drive numeric spreads with a native i32 index. A view read already
-		// proves the element width. General arrays still check dynamic slots.
-		const buffers = this.compiler.bufferLanguage;
-		const view = numeric && buffers.kind(type) !== undefined;
+		const view = numeric && this.compiler.bufferLanguage.kind(type) !== undefined;
 		if (numeric && !protocols && (view || this.array(type))) {
-			const length = view ? buffers.op(fn, 3, [source], node) : fn.register(node);
-			if (!view) fn.emit(OP.SEQ_OP, length, source, 0, node);
-			const counter = listCounter(fn, node, 6);
-			const start = fn.instructions.length, more = fn.register(node);
-			counter.test(more, length);
-			const end = fn.emit(OP.JUMP_FALSE, more);
-			if (view) {
-				const kind = machine.kind(copy.from) || 10;
-				put(buffers.op(fn, 57 + kind, [source, counter.index], node), true);
-			} else {
-				const item = fn.register(node);
-				fn.emit(OP.SEQ_AT, item, source, counter.index, node);
-				put(item);
-			}
-			counter.advance();
-			fn.emit(OP.JUMP, 0, 0, start);
-			fn.patch(end);
+			this.eachNumber(fn, node, source, view, copy, put);
 			return destination;
 		}
 		if(!this.array(type)||protocols) {
-			if(!collections?.iterable(type)&&!protocols)fn.fail(node,'Spread requires an iterable');
+			if (!collections?.iterable(type) && !protocols) fn.fail(node, type.isUnion()
+				? `A spread reads one type of iterable, not several (${this.typeText(type)}). Narrow the value first` : 'Spread requires an iterable');
 			const record=protocols?collections.protocol.prepare(fn,source,node):{iterator:collections.iterator(fn,source,0,node),builtin:true};
 			collections.protocol.iterate(fn,record,node,value=>put(value));
 			return destination;
@@ -939,10 +947,11 @@ export class LibraryLanguage {
 			// Convert the value already read, never the container or the
 			// reference expression. The default has its own conversion.
 			const present = () => {
-				if (store.mixed) return machine.convertMember(fn, target, value, store.from, store.to, 'mixed');
+				const mode = store.modular && 'wrap';
+				if (store.mixed) return machine.convertMember(fn, target, value, store.from, store.to, 'mixed', mode);
 				const kind = machine.kind(store.from), typed = fn.register(target);
 				fn.emit(OP.UNBOX, typed, value, kind ? REP.U8 + kind - 1 : REP.NUMBER, target);
-				return machine.coerce(fn, target, typed, store.from, store.to);
+				return machine.coerce(fn, target, typed, store.from, store.to, mode);
 			};
 			if (initializer) {
 				const result = fn.register(input), missing = fn.register(input);
@@ -1230,10 +1239,32 @@ export class LibraryLanguage {
 	// Built-in methods are operations, not properties. A call that reads its
 	// method from the value needs an ordinary object in every case.
 	checkMethodOwner(fn, access) {
-		const checker = this.compiler.checker;
-		let type = checker.getNonNullableType(checker.getTypeAtLocation(access.expression));
-		type = checker.getNonNullableType(checker.getBaseConstraintOfType(type) ?? type);
-		if ((type.isUnion() ? type.types : [type]).some(item => !this.object(item) || this.array(item)))
-			fn.fail(access, `${access.name.text} is a built-in operation for some types of this value. Narrow the value before the call, for example with typeof or Array.isArray`);
+		const type = this.receiverType(access);
+		if ((type.isUnion() ? type.types : [type]).some(item => !this.object(item) || this.array(item))) this.failMixed(fn, access, type);
+	}
+	receiverType(access) {
+		const { checker } = this.compiler, type = checker.getNonNullableType(checker.getTypeAtLocation(access.expression));
+		return checker.getNonNullableType(checker.getBaseConstraintOfType(type) ?? type);
+	}
+	typeText(type) { return this.compiler.checker.typeToString(type).replace(/\bnumber\b/g, 'f64'); }
+	failMixed(fn, access, type) {
+		fn.fail(access, `${access.name?.text ?? 'An index'} is a built-in operation for some types of this value (${this.typeText(type)}). Narrow the value first, for example with typeof, Array.isArray or instanceof`);
+	}
+	// A string and an array share their length and index reads. Every other
+	// member of a built-in type is an operation of that one type.
+	checkMember(fn, node) {
+		const access = ts.isCallExpression(node) ? unwrapValue(node.expression) : node;
+		const named = ts.isPropertyAccessExpression(access);
+		if (!named && !ts.isElementAccessExpression(access)) return;
+		const type = this.receiverType(access), { collectionLanguage: collections, bufferLanguage: buffers, checker } = this.compiler;
+		const kinds = new Set((type.isUnion() ? type.types : [type]).map(item => this.string(item) ? 'string' : this.array(item) ? 'array' :
+			item.flags & ts.TypeFlags.BooleanLike ? 'boolean' : checker.isTypeAssignableTo(item, checker.getNumberType()) ? 'number' :
+			collections?.kind(item) ?? (buffers?.isType(item) ? 'buffer' + buffers.kind(item) : undefined)));
+		const shared = [...kinds].every(kind => kind === undefined || kind === 'string' || kind === 'array');
+		if (kinds.size > 1 && !shared) this.failMixed(fn, access, type);
+		if (named || !checker.isTypeAssignableTo(checker.getTypeAtLocation(access.argumentExpression), checker.getStringType()) ||
+			!(shared ? ts.isCallExpression(node) && [...kinds].some(Boolean) : kinds.size)) return;
+		const key = checker.getTypeAtLocation(access.argumentExpression), name = key.isStringLiteral() ? key.value : 'name';
+		fn.fail(access, `A member of a built-in type needs its name after a dot, for example value.${name}`);
 	}
 }

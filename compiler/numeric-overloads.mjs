@@ -1,7 +1,8 @@
 // SilicTS numeric type arguments for an already resolved call. Project license not selected.
 import ts from 'typescript';
-import { projectedArgument } from './numeric-constructors.mjs';
-import { commonType, constantType } from './numeric-rules.mjs';
+import { numericReturns } from './numeric-assignment.mjs';
+import { freshWidths, isMixed, projectedArgument } from './numeric-constructors.mjs';
+import { commonType, constantType, isFloat } from './numeric-rules.mjs';
 
 function constraintPosition(node) {
 	while (ts.isParenthesizedTypeNode(node.parent) || ts.isUnionTypeNode(node.parent)) node = node.parent;
@@ -190,13 +191,13 @@ function checkConstructorStorage(node, signature, tools) {
 		if (p.dotDotDotToken && !ts.isSpreadElement(arg)) check(arg, indexType(formal), indexType(projected));
 		else check(ts.isSpreadElement(arg) ? arg.expression : arg, formal, projected);
 	}
-	const instances = checker.getTypeArguments(instance);
+	const instances = checker.getTypeArguments(instance), names = new Map();
 	if ((byValue.size || fixed.size) && ts.isConstructorDeclaration(decl) && instances.length === parameters.length) {
 		const replacements = [...slots].map((slot, i) => fixed.get(slot) ?? tools.annotated(context[i]) ??
-			projectedArgument(instances[i], byValue.get(slot) ?? new Map(), tools));
+			projectedArgument(instances[i], byValue.get(slot) ?? new Map(), { ...tools, names }));
 		if (replacements.every(Boolean)) {
-			if (replacements.some((kind, i) => kind !== projectedArgument(instances[i], new Map(), tools)))
-				tools.constructorProjections.set(node, { declaration: decl, argumentsText: replacements.join(',') });
+			if (replacements.some((kind, i) => kind !== projectedArgument(instances[i], new Map(), { ...tools, names: new Map() })))
+				tools.constructorProjections.set(node, { declaration: decl, argumentsText: replacements.join(','), names });
 			else if (erased.every(item => item.slot)) return;
 		}
 	}
@@ -233,18 +234,22 @@ export function resolveNumericSignature(node, signature, tools) {
 	}
 	if (ts.isNewExpression(node)) checkConstructorStorage(node, signature, tools);
 	if (!decl.typeParameters?.length) return result;
-	const slots = new Map();
+	const slots = new Map(), exact = new Map(), inferred = checker.getTypeArgumentsForResolvedSignature(signature);
 	for (const [i, param] of decl.typeParameters.entries()) {
 		const explicit = node.typeArguments?.[i];
 		const fixed = explicit && annotated(checker.getTypeFromTypeNode(explicit));
-		slots.set(checker.getTypeAtLocation(param.name), { param, explicit, fixed, values: [], contextual: [] });
+		// T of an int | Item[] is that union, not the width of its number.
+		slots.set(checker.getTypeAtLocation(param.name), { param, explicit, fixed, values: [], contextual: [], mixed: isMixed(inferred?.[i], checker) });
 	}
 	// E.g. the scalar arm of Child<N>. TS widens i32 + 1 and u64 + 1
 	// to number even when only one arm can consume the numeric value.
 	// Keep TS selection for ambiguous or nonnumeric union arguments.
 	function valueSlot(formal, actual) {
 		if (slots.has(formal)) return slots.get(formal);
-		if (!formal?.isUnion() || !checker.isTypeAssignableTo(actual, checker.getNumberType())) return;
+		const rest = (actual.isUnion() ? actual.types : [actual]).filter(item => !checker.isTypeAssignableTo(item, checker.getNumberType()));
+		// { shown ? count + 1 : null } gives null to another arm.
+		if (!formal?.isUnion() || rest.length && (!isMixed(actual, checker) ||
+			!rest.every(type => formal.types.some(arm => !slots.has(arm) && checker.isTypeAssignableTo(type, arm))))) return;
 		const candidates = formal.types.filter(t => admitsNumber(t, checker));
 		if (candidates.length === 1) return slots.get(candidates[0]);
 	}
@@ -276,6 +281,7 @@ export function resolveNumericSignature(node, signature, tools) {
 		}
 		else if (element) container(element, indexType(actual), arg, template, seen);
 		if (formal.target && actual.target && (formal.target === actual.target ||
+			checker.isTupleType(formal) && checker.isTupleType(actual) && formal.target.readonly && formal.target.minLength === actual.target.fixedLength && formal.target.fixedLength === actual.target.fixedLength ||
 			['Map', 'Set'].some(name => builtins?.isType(formal, 'Readonly' + name) && builtins.isType(actual, name)))) {
 			const projected = checker.getTypeArguments(actual);
 			for (const [i, part] of checker.getTypeArguments(formal).entries()) {
@@ -294,6 +300,20 @@ export function resolveNumericSignature(node, signature, tools) {
 	}
 	const parameters = decl.parameters.filter(p => !ts.isIdentifier(p.name) || p.name.text !== 'this');
 	const resolve = owned && holder === 'PromiseConstructor' && decl.name?.text === 'resolve';
+	// new Map([[key, value]]) takes K and V from the written destination,
+	// or from the fresh entries like any other by-value argument.
+	if (owned && holder === 'MapConstructor' && !node.typeArguments && args.length) {
+		const target = writtenCollection(node, 'Map', tools), shown = checker.getTypeArguments(checker.getTypeAtLocation(node));
+		for (const [i, [paramType, slot]] of [...slots].entries()) {
+			const written = target && annotated(checker.getTypeArguments(target)[i]);
+			if (written) slot.fixed = written;
+			else if (!target && checker.isTypeAssignableTo(shown[i], checker.getNumberType())) {
+				const widths = tools.entryWidths(args[0], i);
+				if (widths.length && widths.every(Boolean)) exact.set(paramType, commonType(widths, { pointer }));
+			} else if (!target && slot.mixed) slot.width = tools.mixedWidth(args[0], ['*', i]);
+		}
+	}
+
 	for (const [i, arg] of args.entries()) {
 		const p = parameters[Math.min(i, parameters.length - 1)];
 		if (!p?.type) continue;
@@ -338,8 +358,15 @@ export function resolveNumericSignature(node, signature, tools) {
 	function bind(paramType, slot, kind) {
 		constraint(slot.param, kind, slot.explicit ?? node, tools);
 		for (const arg of slot.values) result.destinations.set(arg, kind);
-		for (const declaration of slot.contextual) tools.contexts.set(declaration, kind);
+		for (const declaration of slot.contextual) {
+			tools.contexts.set(declaration, kind);
+			// Only a constant such as the 0 of reduce(..., 0) chose this width.
+			if (!slot.explicit && !slot.fixed && !isFloat(kind) && ts.isFunctionLike(declaration) && slot.values.length &&
+				slot.values.every(value => !ts.isSpreadElement(value) && typeof term(value) === 'object')) tools.seeded.add(declaration);
+		}
 		if (paramType === returned) result.kind = kind;
+		if (slot.mixed) slot.width = kind;
+		else exact.set(paramType, kind);
 		if (resolve) result.awaited = kind;
 		if (owned && ts.isFunctionDeclaration(decl) && decl.name?.text === 'state') result.state = kind;
 	}
@@ -353,8 +380,16 @@ export function resolveNumericSignature(node, signature, tools) {
 			}
 		}
 		let kind = fixed ?? tools.seeds.get(node)?.get(paramType);
+		// const box: Box<f64> = wrap(1) converts the value for its new container.
+		const written = !kind && !explicit && values.length && (!owned || resolve) && returned !== paramType && writtenParameter(paramType, node, tools);
+		const width = written && annotated(written);
+		// A fraction never becomes an integer inside a new container.
+		if (width && (isFloat(width) || !values.some(value => isFraction(term(value))))) kind = width;
 		if (!kind && !explicit) {
-			const operands = values.map(x => ts.isSpreadElement(x) ? arrayElement(x.expression) : term(x)).filter(Boolean);
+			// ready ? wrap(1) : wrap(0.5) creates one of two containers of one type.
+			const peers = returned === paramType || owned && !resolve ? [] : otherArms(node, tools).filter(arm => ts.isCallExpression(arm) && !arm.typeArguments &&
+				checker.getResolvedSignature(arm)?.declaration === decl).flatMap(arm => values.map(value => arm.arguments[args.indexOf(value)])).filter(Boolean);
+			const operands = [...values, ...peers].map(x => ts.isSpreadElement(x) ? arrayElement(x.expression) : term(x)).filter(Boolean);
 			if (operands.length) kind = commonType(operands.map(t => typeof t === 'string' ? t : constantType(t)), { pointer });
 		}
 		if (kind) bind(paramType, slot, kind);
@@ -366,7 +401,246 @@ export function resolveNumericSignature(node, signature, tools) {
 		const outputs = slot.contextual.filter(ts.isFunctionLike).map(tools.returns).filter(Boolean);
 		if (outputs.length) bind(paramType, slot, commonType(outputs, { pointer }));
 	}
+	if (node.typeArguments) return result;
+	const structure = projectStructure(node, signature, slots, exact, tools);
+	result.structured = structure?.structured;
+	const stored = owned && holder === 'MapConstructor' || resolve;
+	if (stored || !owned && !(decl.flags & ts.NodeFlags.JavaScriptFile)) {
+		projectResult(node, signature, exact, tools, structure?.projected);
+		result.exact = [...slots].map(([paramType, slot]) => exact.get(paramType) ?? (slot.width === 'f64' ? 'f64' : undefined));
+	}
 	return result;
+}
+
+export function writtenCollection(node, name, tools) {
+	const context = writtenContext(node, tools);
+	return context && (context.isUnion() ? context.types : [context]).find(type =>
+		[name, 'Readonly' + name].some(item => tools.builtins?.isType(type, item)));
+}
+
+// The other values of ready ? request : Promise.resolve(2).
+function otherArms(node, { alternatives }) {
+	let top = node;
+	for (let at = node; ; at = at.parent) {
+		const { parent } = at;
+		const chosen = ts.isConditionalExpression(parent) ? parent.condition !== at : ts.isBinaryExpression(parent) &&
+			[ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(parent.operatorToken.kind);
+		if (chosen) top = parent;
+		else if (!ts.isParenthesizedExpression(parent)) return top === node ? [] : alternatives(top).filter(arm => arm !== node);
+	}
+}
+
+// A new container takes the type that the source wrote for its place or for
+// an alternative of it.
+function writtenContext(node, tools) {
+	const { checker } = tools;
+	return placeContext(node, tools) ?? otherArms(node, tools).filter(arm => {
+		if (ts.isCallExpression(arm) || ts.isNewExpression(arm)) {
+			if (arm.typeArguments) return true;
+			const { type, typeParameters } = checker.getResolvedSignature(arm)?.declaration ?? {};
+			return type && !typeParameters && ts.isIdentifier(arm.expression);
+		}
+		return !!tools.symbolOf(arm)?.valueDeclaration?.type;
+	}).map(arm => checker.getTypeAtLocation(arm))[0];
+}
+
+// The contextual type of a new collection, if the source wrote it. The
+// context of a generic call can come from the collection itself.
+function placeContext(node, { checker, contextOf }) {
+	const type = contextOf(node);
+	if (!type) return;
+	for (;;) {
+		const { parent } = node;
+		if (ts.isParenthesizedExpression(parent) || ts.isArrayLiteralExpression(parent) || ts.isObjectLiteralExpression(parent) ||
+			ts.isPropertyAssignment(parent) || ts.isConditionalExpression(parent) && parent.condition !== node ||
+			ts.isBinaryExpression(parent) && parent.right === node && parent.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) node = parent;
+		else if (ts.isVariableDeclaration(parent) || ts.isPropertyDeclaration(parent) || ts.isParameter(parent) ||
+			ts.isAsExpression(parent) || ts.isSatisfiesExpression(parent)) return parent.type && !ts.isConstTypeReference(parent.type) ? type : undefined;
+		else if (ts.isReturnStatement(parent) || ts.isArrowFunction(parent))
+			return ts.findAncestor(parent, ts.isFunctionLike)?.type && type;
+		else if (ts.isCallExpression(parent) || ts.isNewExpression(parent))
+			return parent.typeArguments || !checker.getResolvedSignature(parent)?.declaration?.typeParameters ? type : undefined;
+		else return ts.isBinaryExpression(parent) && parent.right === node ? type : undefined;
+	}
+}
+
+// The part of actual that stands where formal names the type parameter.
+function matchParameter(parameter, formal, actual, node, checker, seen = new Set()) {
+	const match = (formal, actual) => matchParameter(parameter, formal, actual, node, checker, seen);
+	if (formal === parameter) return actual;
+	if (formal && actual && formal.flags & ts.TypeFlags.Conditional) return match(formal.checkType, actual);
+	if (!formal || !actual || seen.has(formal) || !(formal.flags & actual.flags & ts.TypeFlags.Object)) return;
+	seen.add(formal);
+	const [f, a] = [formal, actual].map(type => type.getCallSignatures()[0]?.parameters ?? []);
+	for (const [i, item] of f.entries()) {
+		const found = a[i] && match(...[item, a[i]].map(symbol => checker.getTypeOfSymbolAtLocation(symbol, node)));
+		if (found) return found;
+	}
+	if (formal.target && formal.target === actual.target) {
+		const types = checker.getTypeArguments(actual);
+		for (const [i, item] of checker.getTypeArguments(formal).entries()) {
+			const found = match(item, types[i]);
+			if (found) return found;
+		}
+	} else if (!formal.target) for (const field of formal.getProperties()) {
+		const other = actual.getProperty(field.name);
+		const found = other && match(...[field, other].map(symbol => checker.getTypeOfSymbolAtLocation(symbol, node)));
+		if (found) return found;
+	}
+}
+
+const isFraction = term => typeof term === 'string' ? isFloat(term) : term?.family === 'floating';
+const isStructure = arg => {
+	const value = ts.skipParentheses(arg);
+	return ts.isArrayLiteralExpression(value) || ts.isObjectLiteralExpression(value);
+};
+
+// const row: [int, f64] = keep([1, 0.5]) writes the type of the new literal.
+function writtenInput(parameter, formals, node, tools) {
+	const { checker } = tools, { declaration } = checker.getResolvedSignature(node);
+	const inputs = (node.arguments ?? []).filter((_, i) => {
+		const type = formals[Math.min(i, formals.length - 1)]?.type;
+		const formal = type && nonNull(checker.getTypeFromTypeNode(type));
+		return formal && (formal.isUnion() ? formal.types : [formal]).includes(parameter);
+	});
+	if (!declaration.type || !inputs.length || !inputs.every(isStructure)) return;
+	return writtenParameter(parameter, node, tools);
+}
+
+function writtenParameter(parameter, node, tools) {
+	const { checker } = tools, { declaration } = checker.getResolvedSignature(node);
+	const written = declaration.type && !declaration.typeParameters?.every((_, i) => node.typeArguments?.[i]) && writtenContext(node, tools);
+	if (!written) return;
+	const isPromise = type => tools.builtins?.isType(type, 'Promise');
+	const context = nonNull(written), formal = nonNull(checker.getTypeFromTypeNode(declaration.type));
+	if (formal === parameter) return context.isUnion() && context.types.some(isPromise) ? undefined : context;
+	for (const type of context.isUnion() ? context.types : [context]) {
+		// return Promise.resolve(value) in an async function has the value's type.
+		const found = matchParameter(parameter, isPromise(formal) && !isPromise(type) ? checker.getTypeArguments(formal)[0] : formal, type, node, checker);
+		if (found) return found;
+	}
+}
+
+// The type that an existing function or container already gives T. For
+// render(Page, { count: 3 }) TypeScript prefers the literal and its number.
+function sharedInput(parameter, formals, node, checker) {
+	for (const [i, arg] of (node.arguments ?? []).entries()) {
+		const value = ts.skipParentheses(arg), type = formals[Math.min(i, formals.length - 1)]?.type;
+		if (!type || ts.isSpreadElement(arg) || isStructure(arg) ||
+			ts.isArrowFunction(value) || ts.isFunctionExpression(value)) continue;
+		const formal = nonNull(checker.getTypeFromTypeNode(type));
+		const found = formal !== parameter && matchParameter(parameter, formal, checker.getTypeAtLocation(arg), node, checker);
+		if (found) return found;
+	}
+}
+
+// The widths of the new records in both({ x: count }, { x: 0.5 }), whose
+// parameters name T itself or a container of T. A written destination of
+// the result and the constraint of T fix the type of these records.
+function literalInput(parameter, parameters, node, widths, tools) {
+	const { checker, term, annotated } = tools, rows = [];
+	function collect(value, formal) {
+		value = ts.skipParentheses(value);
+		formal &&= nonNull(formal);
+		if (formal === parameter) return rows.push(value);
+		if (!formal || !(formal.flags & ts.TypeFlags.Object)) return;
+		if (ts.isConditionalExpression(value)) return [value.whenTrue, value.whenFalse].forEach(arm => collect(arm, formal));
+		if (ts.isArrayLiteralExpression(value) && checker.isArrayType(formal))
+			for (const item of value.elements) if (!ts.isSpreadElement(item)) collect(item, checker.getTypeArguments(formal)[0]);
+		if (ts.isObjectLiteralExpression(value)) for (const field of value.properties) {
+			const slot = field.name && ts.isPropertyAssignment(field) && formal.getProperty(field.name.text);
+			if (slot) collect(field.initializer, checker.getTypeOfSymbol(slot));
+		}
+	}
+	for (const [i, arg] of (node.arguments ?? []).entries()) {
+		const last = parameters.at(-1), rest = last?.dotDotDotToken && i >= parameters.length - 1;
+		const { type } = rest ? last : parameters[i] ?? {}, formal = type && checker.getTypeFromTypeNode(type);
+		if (formal && !ts.isSpreadElement(arg)) collect(arg, rest ? checker.isArrayType(formal) ? checker.getTypeArguments(formal)[0] : undefined : formal);
+	}
+	if (!rows.some(isStructure)) return;
+	const written = rows.every(isStructure) && writtenParameter(parameter, node, tools);
+	if (written) return written;
+	if (!rows.every(row => freshWidths(row, widths, { checker, term, annotated }))) return void widths.clear();
+	for (const path of widths.keys()) {
+		const slot = JSON.parse(path).reduce((type, key) => {
+			type &&= checker.getNonNullableType(type);
+			if (!type || type.isUnion()) return;
+			if (key === '*' || typeof key === 'number') return checker.isTupleType(type) || checker.isArrayType(type)
+				? checker.getTypeArguments(type)[key === '*' ? 0 : key] : undefined;
+			const field = type.getProperty(key);
+			return field && checker.getTypeOfSymbol(field);
+		}, checker.getBaseConstraintOfType(parameter));
+		if (slot && annotated(slot)) widths.set(path, [annotated(slot)]);
+	}
+}
+
+// A callback can return a fresh record or tuple as T. Its fields keep the
+// widths of their values, but TypeScript shows a computed one as number.
+function projectStructure(node, signature, slots, exact, tools) {
+	const { checker, annotated, pointer, term, constructorProjections } = tools;
+	const { declaration } = signature, inferred = checker.getTypeArgumentsForResolvedSignature(signature);
+	if (!inferred || !constructorProjections) return;
+	const parameters = declaration.parameters.filter(p => !ts.isIdentifier(p.name) || p.name.text !== 'this');
+	const names = new Map(), replacements = [];
+	let changed = false, structured = false;
+	for (const [i, [parameter, slot]] of [...slots].entries()) {
+		const widths = new Map();
+		for (const [j, arg] of (node.arguments ?? []).entries()) {
+			const fn = ts.skipParentheses(arg), type = parameters[Math.min(j, parameters.length - 1)]?.type;
+			if (!type || fn.type || !(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) || fn.asteriskToken ||
+				fn.flags & ts.NodeFlags.JavaScriptFile) continue;
+			const [callback, ...others] = nonNull(checker.getTypeFromTypeNode(type)).getCallSignatures();
+			if (!callback || others.length) continue;
+			const output = nonNull(callback.getReturnType());
+			if (!(output.isUnionOrIntersection() ? output.types : [output]).includes(parameter)) continue;
+			// The numbers of an async callback are inside Promise<...>.
+			const path = fn.modifiers?.some(item => item.kind === ts.SyntaxKind.AsyncKeyword) ? ['type0'] : [];
+			const mixed = isMixed(inferred[i], checker);
+			for (const value of numericReturns(fn.body)) freshWidths(value, widths, { checker, term, annotated, mixed }, path);
+		}
+		structured ||= widths.size > 0;
+		// { value: count + 1 } | string keeps int in the numeric arm.
+		if (slot.width && !widths.size) widths.set('[]', [slot.width]);
+		const shown = projectedArgument(inferred[i], new Map(), { checker, annotated, pointer, names: new Map() });
+		const shared = !widths.size && !exact.has(parameter) && sharedInput(parameter, parameters, node, checker);
+		const same = shared && checker.isTypeAssignableTo(inferred[i], shared) && (checker.isTypeAssignableTo(shared, inferred[i]) ||
+			node.arguments.some(arg => ts.isObjectLiteralExpression(ts.skipParentheses(arg)) && checker.getTypeAtLocation(arg).symbol === inferred[i].symbol));
+		const open = !shared && !widths.size && !exact.has(parameter);
+		// The receiver of f.apply(null, [1, { x: 2 }]) already gives the types of the list.
+		const written = open && (writtenInput(parameter, parameters, node, tools) ||
+			parameters.length === declaration.parameters.length && literalInput(parameter, parameters, node, widths, tools));
+		const text = projectedArgument(written || (same ? shared : inferred[i]), widths, { checker, annotated, pointer, names });
+		if (!text) return;
+		changed ||= (written || same || widths.size > 0) && text !== shown;
+		replacements.push(exact.get(parameter) ?? text);
+	}
+	if (changed) constructorProjections.set(node, { declaration, argumentsText: replacements.join(','), names });
+	return { structured, projected: { replacements, names } };
+}
+
+// A result such as T[] or { value: T } stores the inferred width of T.
+// TypeScript shows number there. Resolve the call again with that width.
+function projectResult(node, signature, exact, { checker, annotated, pointer, report, constructorProjections }, projected) {
+	const { declaration } = signature;
+	const template = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(declaration));
+	const seen = new Set();
+	const mentions = (type, parameter) => type === parameter || !seen.has(type) && !!seen.add(type) &&
+		(type.isUnionOrIntersection() ? type.types : [
+			...type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type) : [], ...type.aliasTypeArguments ?? [],
+			...type.flags & ts.TypeFlags.Conditional ? [type.checkType] : [],
+			...type.objectFlags & ts.ObjectFlags.Anonymous ? type.getProperties().map(field => checker.getTypeOfSymbol(field)) : [],
+		]).some(item => mentions(item, parameter));
+	const inferred = checker.getTypeArgumentsForResolvedSignature(signature), names = projected?.names ?? new Map();
+	const erased = [...exact].find(([parameter, kind]) => {
+		seen.clear();
+		const shown = inferred?.[declaration.typeParameters.findIndex(p => checker.getTypeAtLocation(p.name) === parameter)];
+		return kind !== 'f64' && shown && annotated(shown) !== kind && nonNull(template) !== parameter && mentions(template, parameter);
+	});
+	if (!erased) return;
+	const replacements = projected?.replacements ?? declaration.typeParameters.map((p, i) => exact.get(checker.getTypeAtLocation(p.name)) ??
+		projectedArgument(inferred[i], new Map(), { checker, annotated, pointer, names }));
+	if (replacements.every(Boolean)) constructorProjections?.set(node, { declaration, argumentsText: replacements.join(','), names });
+	else report(node, 98019, "The result of this call would store '" + erased[1] + "' as 'f64'. Specify the type arguments of the call.");
 }
 
 // A callback result of the same T as a constant seed is a write (§3.1.9).

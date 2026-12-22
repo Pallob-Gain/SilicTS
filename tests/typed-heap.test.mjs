@@ -313,9 +313,9 @@ test('objects needing generic access retain a property table, including aliases 
 		}
 		run();
 	`);
-	// A configuration-only constant folds. Populate ordinary property
-	// tables once, retaining dynamic reads and the assignment helper.
-	assert.deepEqual(prototypes(result), Array(4).fill(REP.NULL));
+	// Configuration-only constants fold, also through a mapped type. Populate
+	// ordinary property tables once, retaining dynamic reads and the assignment helper.
+	assert.deepEqual(prototypes(result), Array(3).fill(REP.NULL));
 	assert.deepEqual(fields(result.all), []);
 	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === 208).length, 0);
 	assert.equal(accesses(result.body('startup'), VALUE.SET).length, 0);
