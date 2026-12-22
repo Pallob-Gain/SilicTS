@@ -3369,6 +3369,7 @@ fn conditional_checkpoint(
     writeln!(out, "  br label %body_{label}\nbody_{label}:").unwrap();
 }
 
+// Never a source of the position: a countdown poll can skip the helper.
 fn checkpoint(out: &mut String, id: usize, pc: usize, suffix: &str) {
     out.push_str("  ; silicts-internal\n");
     writeln!(out, "  %pending_{suffix} = load i32, ptr %pending\n  %checkpoint_{suffix} = call i32 @uvm_aot_checkpoint(ptr %ctx, i32 {id}, i32 {pc}, i32 %pending_{suffix})").unwrap();
@@ -4731,6 +4732,9 @@ pub(super) fn emit(
                         writeln!(out, "  %depth_pending_{pc} = load i32, ptr %pending\n  call void @uvm_aot_account(ptr %ctx, i32 %depth_pending_{pc})\n  %depth_trap_{pc} = call i32 @uvm_aot_call_depth_trap(ptr %ctx, i32 {id}, i32 {pc}) cold\n  ret i32 %depth_trap_{pc}").unwrap();
                     } else {
                         checkpoint(out, id, pc, &format!("depth_{pc}"));
+                        // The prepared call can trap here. A countdown poll
+                        // may skip the helper, so it never sets the position.
+                        writeln!(out, "  store i32 {pc}, ptr %position_pc, !alias.scope !2").unwrap();
                         if single {
                             // Use the ordinary native frames at the limit so
                             // the first failing child reports its exact PC.
@@ -7890,6 +7894,16 @@ mod tests {
         program.functions[0].blocks[1].operation =
             Operation::Call { target: 2, destination: 1, arguments: 1 << 16 };
         assert!(emit(&program).contains("call i32 @uvm_aot_fn_0_strict("));
+        // The typed path prepares an ordinary frame, which can trap. It stores
+        // its own PC after the checkpoint, whose helper a poll may skip.
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        program.functions[2].verified_tags = vec![Some(1), Some(1)];
+        let typed = emit(&program);
+        let limit = typed.split("\nkernel_depth_1:").nth(1).unwrap()
+            .split("@uvm_aot_prepare_call(").next().unwrap();
+        let position = limit.find("  store i32 1, ptr %position_pc, !alias.scope !2\n").unwrap();
+        assert!(limit.find("after_checkpoint_depth_1:").unwrap() < position);
+        assert!(limit.find("call i32 @uvm_aot_set_").is_none_or(|flush| position < flush));
     }
 
     #[test]

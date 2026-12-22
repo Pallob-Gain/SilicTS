@@ -325,6 +325,12 @@ load is monotonic, so it is never moved out of a loop. Counted images always
 call the helper. Every checkpoint branch, in both modes, carries a weight of
 1 to 64 so its call stays out of the loop's straight-line path.
 
+A skipped helper also leaves the position unchanged. No operation may
+therefore take its position from a checkpoint before it. Generated code stores
+the operation's own PC before any helper that reads the position, in both
+modes. This includes a kernel call that takes the ordinary call path at the
+depth limit, right after its checkpoint.
+
 The runtime must republish slots whenever the arena changes. All current
 [helper contracts](../../aot/src/lib.rs) allow position reads and changes
 to retained storage. Any future exception needs a separate proof for each

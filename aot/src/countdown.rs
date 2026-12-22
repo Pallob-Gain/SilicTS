@@ -9,9 +9,11 @@ use uvm_runtime::aot::MAX_CHECKPOINT_INSTRUCTIONS as LIMIT;
 const UNKNOWN: &str = "unrecognized native instruction charge in countdown mode";
 
 // Poll the control word in place. Zero means uvm_aot_checkpoint could only
-// succeed, and with no charges to settle it would then change nothing. Any
-// other value takes the unchanged helper, which reads the reasons itself,
-// stores the site's PC and traps. Monotonic: never hoisted out of a loop.
+// succeed. With no charges to settle, it would then change only the stored
+// position, so the emitter never relies on a checkpoint for one: it stores the
+// PC before any later helper that reads it. Any other value takes the unchanged
+// helper, which reads the reasons itself, stores the site's PC and traps.
+// Monotonic: never hoisted out of a loop.
 fn poll(out: &mut String, call: &str) -> bool {
     let Some(site) = call.trim_start().strip_prefix("%checkpoint_")
         .and_then(|s| s.split_once(" = call i32 @uvm_aot_checkpoint(").map(|(site, _)| site))

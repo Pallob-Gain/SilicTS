@@ -1,12 +1,9 @@
 // SilicTS strip-mined native loops. Project license not selected.
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
-import { buildAot, parseAot } from '../tools/aot.mjs';
-import { compareTyped } from './typed-executors.mjs';
+import { compareCountdown, compareTyped } from './typed-executors.mjs';
 
 // A strip is the text from its gate to its final charge. Nothing in it may
 // need an exact position, call the runtime or poll.
@@ -36,12 +33,8 @@ function run(t, source, count, trap, logs = model(source)) {
 	return compareTyped(t, source, logs, ir => {
 		const found = strips(ir);
 		assert.equal(found.length, count, found.join());
-	}, trap, async ({ input, output, clang, check }) => {
-		// Production firmware counts down and polls in place.
-		const emitIr = join(dirname(input), 'countdown.ll');
-		await buildAot({ ...parseAot([input, '--fixed-shape']), output, clang, emitIr, checkpointCountdown: true }, { quiet: true, build: false });
-		check(output, [], logs, trap);
-		const ir = await readFile(emitIr, 'utf8');
+	}, trap, async app => {
+		const ir = await compareCountdown(app, logs, trap);
 		assert.equal(strips(ir).length, count);
 		if (count) assert.match(ir, /%strip_room_\d+ = sub i32 %strip_pending_\d+, \d+/);
 	});
