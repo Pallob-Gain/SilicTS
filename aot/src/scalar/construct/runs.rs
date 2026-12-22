@@ -52,7 +52,11 @@ impl Constructors {
             let Some(marker) = pc.checked_sub(fields.len() + 1) else {
                 continue;
             };
-            let Some(cmp) = marker.checked_sub(4) else {
+            // The store can name the array's own register. An owner copied
+            // for each row sits between the branch and the index copy.
+            let copied_owner = marker >= 2
+                && matches!(f.blocks[marker - 2].operation, V { opcode: 3, a, .. } if a == array);
+            let Some(cmp) = marker.checked_sub(3 + usize::from(copied_owner)) else {
                 continue;
             };
             // The source compiler may leave an explicit i32 copy in either
@@ -68,7 +72,7 @@ impl Constructors {
                 || fields.len() > 8
                 || exit >= f.blocks.len()
                 || !self.markers.contains(&marker)
-                || !(staged.staged_copy(marker - 2) || staged.redundant(marker - 2))
+                || copied_owner && !(staged.staged_copy(marker - 2) || staged.redundant(marker - 2))
                 || self.retired.get(&(pc + 2)) != Some(&dst)
             {
                 continue;
@@ -111,14 +115,10 @@ impl Constructors {
                 }
                 _ => continue,
             };
-            let V {
-                opcode: 3,
-                a: arr,
-                b: owner,
-                c: 0,
-            } = op(marker - 2)
-            else {
-                continue;
+            let owner = match op(marker - 2) {
+                V { opcode: 3, b, c: 0, .. } if copied_owner => Some(b),
+                _ if copied_owner => continue,
+                _ => None,
             };
             let V {
                 opcode: 3,
@@ -159,7 +159,6 @@ impl Constructors {
                 } else {
                     j != counter
                 }
-                || arr != array
                 || idx != index
                 || add != (one << 16 | 0x106)
                 || !matches!(
@@ -176,12 +175,13 @@ impl Constructors {
             {
                 continue;
             }
+            // The whole body is matched, so distinct registers also prove
+            // that no row replaces the array.
             let mut regs = BTreeSet::new();
-            if ![
-                counter, limit, cond, array, owner, index, base, dst, one, sum,
-            ]
-            .iter()
-            .all(|r| regs.insert(*r))
+            if ![counter, limit, cond, array, index, base, dst, one, sum]
+                .iter()
+                .all(|r| regs.insert(*r))
+                || owner.is_some_and(|r| !regs.insert(r))
                 || test_copy.is_some_and(|r| !regs.insert(r))
                 || (copied_step && !regs.insert(j))
                 || targets.range(head + 1..exit).next().is_some()
