@@ -1257,11 +1257,13 @@ pub(super) fn cursor_numbers(source: &Value, pair: bool) -> Option<(f64, f64)> {
 /// and value pairs, as for `table_rows`. Every refusal precedes the advance:
 /// another lane, exhaustion, or an unread column with an owner. Only for the
 /// last one the error is true and `cursor_entry` can still serve the row.
+/// `KEPT_LANE` counts as unread, since a plain value changes no charge.
 pub(super) fn cursor_row(source: &Value, flags: u16) -> std::result::Result<[u64; 2], bool> {
     let Value::Iterator(cursor) = source else { return Err(false) };
     let mut state = cursor.borrow_mut();
     let (table, values_only) = row_source(&state, flags).ok_or(false)?;
-    let (first, second) = (flags as u8 & 15, flags as u8 >> 4);
+    let unread = |lane: u8| if lane == KEPT_LANE { 0 } else { lane };
+    let (first, second) = (unread(flags as u8 & 15), unread(flags as u8 >> 4));
     let fits = |lane: u8, column: u8| lane == 0 || lane == column;
     let table = table.borrow();
     let i = table.position(&state);
@@ -1313,9 +1315,15 @@ fn row_source(state: &Iterator, flags: u16) -> Option<(&Rc<RefCell<Table>>, bool
 /// Lane of a column that the loop reads as an ordinary value.
 pub(super) const ANY_LANE: u8 = 15;
 
-/// As `cursor_row`, for a row with a column that is not a machine number. An
-/// unread column is not copied. The text of the row must fit into `room`.
-pub(super) fn cursor_entry(source: &Value, flags: u16, room: usize) -> Option<[Option<Value>; 2]> {
+/// Lane of a column that the loop does not read, although its slot keeps the
+/// value until the next step. An owner there stays alive and charged.
+pub(super) const KEPT_LANE: u8 = 14;
+
+/// As `cursor_row`, for a row with a column that is not a machine number. The
+/// text of the row must take less than `room`: the ordinary step charges it
+/// and can request a collection. The caller then reads the columns of the
+/// returned row with `cursor_column`.
+pub(super) fn cursor_entry(source: &Value, flags: u16, room: usize) -> Option<usize> {
     let Value::Iterator(cursor) = source else { return None };
     let mut state = cursor.borrow_mut();
     let (table, values_only) = row_source(&state, flags)?;
@@ -1325,24 +1333,23 @@ pub(super) fn cursor_entry(source: &Value, flags: u16, room: usize) -> Option<[O
     let pair = flags & 0x100 != 0;
     let mut text = table.entries.payload(i, !values_only);
     if pair { text += table.entries.payload(i, false); }
-    if text > room { return None; }
-    let column = |lane: u8, key: bool| {
-        if lane == 0 { return Some(None); }
-        let value = table.entries.read(i, key);
-        let fits = match &value {
-            _ if lane == ANY_LANE => true,
-            Value::Number(_) => lane == 10,
-            Value::Primitive(kind, _) => lane == *kind,
-            _ => false,
-        };
-        fits.then_some(Some(value))
-    };
-    let row = [column(flags as u8 & 15, !values_only)?, if pair { column(flags as u8 >> 4, false)? } else { None }];
+    if text != 0 && text >= room { return None; }
+    let fits = |lane: u8, key: bool| matches!(lane, 0 | KEPT_LANE | ANY_LANE) || table.entries.lane(i, key) == lane;
+    if !fits(flags as u8 & 15, !values_only) || pair && !fits(flags as u8 >> 4, false) { return None; }
     let sequence = table.entries.sequence(i) + 1;
     drop(table);
     state.index = i + 1;
     state.next_sequence = sequence;
-    Some(row)
+    Some(i)
+}
+
+/// One column of the row that `cursor_entry` has just passed.
+pub(super) fn cursor_column(source: &Value, flags: u16, i: usize, second: bool) -> Value {
+    let Value::Iterator(cursor) = source else { return Value::Undefined };
+    let state = cursor.borrow();
+    let Some((table, values_only)) = row_source(&state, flags) else { return Value::Undefined };
+    let value = table.borrow().entries.read(i, !second && !values_only);
+    value
 }
 
 // Repeated short-lived cursors normally release the last registration.

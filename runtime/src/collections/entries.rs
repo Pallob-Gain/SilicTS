@@ -293,6 +293,20 @@ impl Entries {
         }
     }
 
+    /// The kind of a machine number in one column, or zero.
+    #[inline]
+    pub(super) fn lane(&self, i: usize, key: bool) -> u8 {
+        match self {
+            Self::SmallSet(set) => if key { set.keys } else { 0 },
+            Self::General(rows) => match if key { &rows[i].key } else { &rows[i].value } {
+                Value::Number(_) => 10,
+                Value::Primitive(kind, _) => *kind,
+                _ => 0,
+            },
+            Self::Compact { keys, values, .. } | Self::Wide { keys, values, .. } => if key { *keys } else { *values },
+        }
+    }
+
     #[inline]
     pub(super) fn undefined_value(&self, i: usize) -> bool {
         match self {

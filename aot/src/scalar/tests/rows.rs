@@ -155,7 +155,8 @@ fn an_ordinary_iterator_advances_once_per_row_whatever_the_body_does() {
     p.functions[0].blocks[12].operation = op(55, 6, 165, 1 << 16);
     let ir = emit(&p);
     assert!(!ir.contains("call ptr @uvm_aot_table_rows("));
-    // Destinations r7 and r8, then the flag and both raw projections.
+    // Destinations r7 and r8, then the flag and both raw projections. Each
+    // projection has a checked copy, so its slot only ever holds a plain value.
     let call = format!("@uvm_aot_cursor_row(ptr %ctx, i32 {}, i64 {}, ", 3 << 16 | 5 << 9 | 0x166, 0x06_04_05_08_07u64);
     assert_eq!(ir.matches(&call).count(), 1, "{ir}");
     let step = part(&ir, "row_step_5", "ordinary_row_5");
@@ -187,6 +188,14 @@ fn a_step_writes_a_value_that_the_body_reads_to_its_raw_slot() {
     assert!(step.contains(", 5\n") && step.contains("br label %pc_11") && !step.contains("call "), "{step}");
     // Only the word of the checked column has a local.
     assert_eq!(step.matches("%row_raw_").count(), 2, "{step}");
+    // Nothing reads the key, but its slot 4 outlives the step.
+    let mut unread = walk();
+    let f = &mut unread.functions[0];
+    f.blocks[10].operation = op(70, 8, 6, 11);
+    f.blocks[11].operation = i32_op(1, 9, 9, 9);
+    f.blocks[12].operation = i32_op(1, 9, 9, 9);
+    let call = format!("@uvm_aot_cursor_row(ptr %ctx, i32 {}, i64 {}, ", 3 << 16 | 4 << 9 | 0x16e, 0x06_05_08_04u64);
+    assert!(emit(&unread).contains(&call), "{}", emit(&unread));
     // The value takes the slot of the flag, which then can hold an owner.
     let f = &mut p.functions[0];
     f.verified_tags[5] = None;

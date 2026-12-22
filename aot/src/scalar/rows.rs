@@ -20,6 +20,10 @@ const MAX_LOOPS: usize = 8;
 /// an object. The step writes it to the slot of the raw projection.
 const ANY: u32 = 15;
 
+/// Lane of a column that nothing reads although its raw slot outlives the
+/// step. The slot keeps text or an object alive, and charged, until then.
+const KEPT: u32 = 14;
+
 #[derive(Clone, Copy)]
 struct Column {
     pc: usize,
@@ -44,6 +48,8 @@ pub(super) struct Rows {
     fused: Option<(u32, u64)>,
     /// The body reads a raw projection, so the rows cannot be borrowed.
     owned: bool,
+    /// The fused step can write a raw slot that is unknown to be plain.
+    replaces: bool,
 }
 
 /// What one operation of the ordinary step does in a strip.
@@ -160,10 +166,12 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], pc: usize) -> Opti
     let seen = |r: usize| observed(f, &[body, exit], head, r);
     let mut privates = vec![cursor, flag];
     let mut owned = [None; 2];
+    let mut kept = [None; 2];
     for (index, output) in outputs.into_iter().enumerate() {
         let Some(r) = output else { continue };
         if !seen(r) {
             if r != flag { privates.push(r); }
+            if columns[index].is_none() { kept[index] = Some(r); }
         } else if columns[index].is_none() && a.kinds[r] == Kind::Dynamic {
             // The last step writes these slots in the ordinary code, so the
             // exit can read them as well.
@@ -193,18 +201,22 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], pc: usize) -> Opti
     // between its operations.
     let whole = a.groups.binary_search_by_key(&body, |g| g.0).is_ok_and(|end|
         !sites[exit_group + 1..end].iter().any(Option::is_some))
-        && (pc + 1..body).all(|at| at == exit || a.dirty_at[at].is_empty());
+        && (pc + 1..body).all(|at| at == exit || a.dirty_at[at].is_empty())
+        && kept.iter().flatten().all(|&r| a.kinds[r] == Kind::Dynamic);
     let fused = whole.then(|| {
-        // The flag stands in for a column that the loop does not read. The
-        // raw projections follow and keep their earlier plain values.
-        let slot = |index: usize| owned[index].or(columns[index].map(|c| c.destination)).unwrap_or(flag) as u64;
-        let [first, second] = [slot(0), slot(1)];
-        let count = privates.len() as u32 + 1;
-        (lanes | u32::from(pair) << 8 | count << 9 | (cursor as u32) << 16, scratch >> 16 << 16 | second << 8 | first)
+        // The flag stands in for a column without a slot of its own. The
+        // other raw projections follow and keep their earlier plain values.
+        let slot = |index: usize| owned[index].or(kept[index]).or(columns[index].map(|c| c.destination)).unwrap_or(flag);
+        let mut slots = vec![slot(0), slot(1)];
+        slots.extend(privates[1..].iter().filter(|&&r| !kept.contains(&Some(r))));
+        let unread = (0..2).filter(|&i| kept[i].is_some()).fold(0, |lanes, i| lanes | KEPT << (4 * i));
+        (lanes | unread | u32::from(pair) << 8 | (slots.len() as u32) << 9 | (cursor as u32) << 16,
+            slots.iter().rev().fold(0, |word, &r| word << 8 | r as u64))
     });
     Some(Rows {
         create, step: pc, exit, body, scratch, columns, fused,
         owned: owned.iter().any(Option::is_some),
+        replaces: owned.iter().chain(&kept).any(Option::is_some),
         flags: lanes | u32::from(pair) << 8 | (source as u32) << 16,
     })
 }
@@ -245,7 +257,7 @@ row_step_{pc}:", flags | hint as u32, slots as i64).unwrap();
             super::store_bits(out, destination, analysis.kinds[destination], &format!("%row_raw_{at}"), &format!("row_{at}"));
             writeln!(out, "  store i1 false, ptr %dirty_{destination}").unwrap();
         }
-        if self.owned {
+        if self.replaces {
             for &(start, end) in &analysis.groups {
                 if (pc + 1..body).contains(&start) && start != self.exit { forget(out, start, end); }
             }

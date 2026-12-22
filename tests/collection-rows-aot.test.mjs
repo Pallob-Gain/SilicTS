@@ -350,6 +350,84 @@ test('rows with text and objects take one call and give every owner back', { tim
 	});
 });
 
+// The key has no reader, but its slot keeps it alive and charged in the body.
+for (const [kind, source, logs] of [
+	['text', `
+	function fill(map: Map<string, int>, out: string[], text: string) {
+		let total: int = 0;
+		for (const [, value] of map) { total += value; for (let i = 0; i < 3920; i++) out.push(text); }
+		return total;
+	}
+	const map = new Map<string, int>(), out: string[] = [];
+	map.set('k'.repeat(60000), 1);
+	console.log('ready');
+	console.log(fill(map, out, 't'.repeat(1000)));
+	`, ['ready']],
+	['an object', `
+	class Key { pad: string[] = []; }
+	function purge(map: Map<Key, int>): int { map.clear(); return 5; }
+	function walk(map: Map<Key, int>, out: string[], text: string) {
+		let total: int = 0;
+		for (const [, value] of map) { total += value; total += purge(map); for (let i = 0; i < 2500; i++) out.push(text); }
+		return total;
+	}
+	const map = new Map<Key, int>(), out: string[] = [];
+	function setup(map: Map<Key, int>) {
+		const key = new Key();
+		for (let i = 0; i < 40; i++) key.pad.push('p'.repeat(60000));
+		map.set(key, 1);
+	}
+	setup(map);
+	console.log('ready');
+	console.log(walk(map, out, 't'.repeat(1000)));
+	`, ['ready']],
+]) test(`an unread key that holds ${kind} reaches the storage limit like the ordinary step`, { timeout: 360000 }, t => compareTyped(t, source, logs, ir => {
+	assert.equal([...ir.matchAll(/call i32 @uvm_aot_cursor_row\(/g)].length, 1);
+}, 'managed value storage exceeds 4 MiB'));
+
+test('a row with text requests a collection before the body needs the room', { timeout: 360000 }, t => {
+	const source = `
+	class Node { next: Node | undefined = undefined; pad: string[] = []; }
+	function setup(holders: Node[]) {
+		const a = new Node(), b = new Node();
+		a.next = b; b.next = a;
+		for (let i = 0; i < 54; i++) a.pad.push('p'.repeat(60000));
+		holders[0] = a;
+	}
+	function pairs(map: Map<string, int>, holders: Node[], spare: Node, list: f64[]) {
+		let total: int = 0;
+		for (const [key, value] of map) {
+			if (value === 1) holders[0] = spare;
+			else if (value === 2) { const copy = list.slice(); total += copy.length; }
+			total += key.length;
+		}
+		return total;
+	}
+	function keys(set: Set<string>, holders: Node[], spare: Node, list: f64[]) {
+		let total: int = 0, n: int = 0;
+		for (const key of set) {
+			n++;
+			if (n === 1) holders[0] = spare;
+			else if (n === 2) { const copy = list.slice(); total += copy.length; }
+			total += key.length;
+		}
+		return total;
+	}
+	const spare = new Node(), holders: Node[] = [spare], list: f64[] = [];
+	const map = new Map<string, int>(), set = new Set<string>();
+	for (let i = 0; i < 16384; i++) list.push(i);
+	map.set('first', 1); map.set('second', 2); map.set('third', 3);
+	set.add('first'); set.add('second'); set.add('third');
+	setup(holders);
+	console.log(pairs(map, holders, spare, list));
+	setup(holders);
+	console.log(keys(set, holders, spare, list));
+	`;
+	return compareTyped(t, source, ['16400', '16400'], ir => {
+		assert.equal([...ir.matchAll(/call i32 @uvm_aot_cursor_row\(/g)].length, 2);
+	});
+});
+
 // The function exceeds the register limit unless disjoint values join.
 test('a function with many traversals joins slots of one kind and keeps every result', { timeout: 300000 }, t => {
 	const loops = Array.from({ length: 27 }, (_, i) => [

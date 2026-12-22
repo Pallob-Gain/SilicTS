@@ -541,8 +541,10 @@ includes the last step, the separate operations run from the original PC.
 
 A column that the body or the exit reads from its raw slot, such as text or an
 object, can use this step as well. The helper writes the value to that slot and
-adjusts the text charge of the frame. The generated code then clears every
-cached pointer that the skipped operations would have cleared.
+adjusts the text charge of the frame. The same applies to a column that nothing
+reads if its raw slot outlives the step, because the ordinary step keeps the
+value there until the next row. The generated code then clears every cached
+pointer that the skipped operations would have cleared.
 
 ## Machine table reads
 
@@ -675,11 +677,14 @@ SameValueZero equality, including across different integer widths.
   for-of iterator. Bits 0–8 of `flags` are those of `uvm_aot_table_rows`, bits
   9–11 count the slot numbers in `slots`, bits 16–23 name the iterator and bit
   31 is the usual GC hint. The first two slots are the destinations, or any
-  scratch slot for a column that the loop does not read. Lane 15 accepts any
-  value, and its destination may hold an owner. Every other named slot must hold
-  a plain value. `bits` receives one word per numeric column. A row whose text
-  does not fit the storage limit is refused, also for an unread column. Zero
-  refuses and leaves the iterator and all slots unchanged.
+  scratch slot for lane zero: a column that is not projected, or whose slot the
+  step itself reuses. Lane 15 accepts any value. Lane 14 names a raw slot that
+  nothing reads but that outlives the step. Text or an object is written there
+  and a plain value may be omitted. Both destinations may hold an owner. Every
+  other named slot must hold a plain value. `bits` receives one word per numeric
+  column. A row is refused if its text, also that of an unread column, reaches
+  three quarters of the storage limit, where the ordinary step requests a
+  collection. Zero refuses and leaves the iterator and all slots unchanged.
 * `uvm_aot_cursor_window(ctx, slots, count, alias)` takes the cursor slot in
   bits 15–0 and the destination slot in bits 31–16. The last argument
   suggests a second slot. It can replace an owner scan only if there

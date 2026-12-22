@@ -1996,7 +1996,8 @@ impl Machine<'_> {
     /// projections and the exhausted flag, which only that step would read,
     /// keep their earlier plain values. No write here can change an owner or
     /// a charge, so a stable external charge replaces the quota test. Rows
-    /// with other values take `cursor_entry`.
+    /// with other values, or after one that a slot still keeps, take
+    /// `cursor_entry`.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
     pub(super) fn cursor_row(&mut self, flags: u32, slots: u64) -> Option<[u64; 2]> {
         let flags = self.gc_operand(flags as usize) as u32;
@@ -2006,14 +2007,20 @@ impl Machine<'_> {
         // is written for a column that the loop does not read.
         let slots = slots.to_le_bytes();
         let lanes = [flags as u8 & 15, flags as u8 >> 4];
+        let mut owned = false;
         for (i, &reg) in slots.get(..(flags >> 9) as usize & 7)?.iter().enumerate() {
             let slot = self.registers.get(usize::from(reg))?;
-            if !matches!(lanes.get(i), Some(&(0 | collections::ANY_LANE))) && !matches!(slot,
-                None | Some(Value::Number(_) | Value::Bool(_) | Value::Primitive(..) | Value::Null | Value::Undefined))
-            { return None; }
+            let plain = matches!(slot,
+                None | Some(Value::Number(_) | Value::Bool(_) | Value::Primitive(..) | Value::Null | Value::Undefined));
+            match lanes.get(i) {
+                Some(0) => {}
+                Some(&collections::ANY_LANE) => owned = true,
+                Some(&collections::KEPT_LANE) => owned |= !plain,
+                _ => if !plain { return None },
+            }
         }
         let source = (flags >> 16) as u8 as usize;
-        if lanes.contains(&collections::ANY_LANE) { return self.cursor_entry(flags, slots); }
+        if owned { return self.cursor_entry(flags, slots); }
         let row = match collections::cursor_row(self.registers.get(source)?.as_ref()?, flags as u16) {
             Ok(row) => row,
             Err(true) => return self.cursor_entry(flags, slots),
@@ -2021,7 +2028,7 @@ impl Machine<'_> {
         };
         let mut write = |reg: u8, lane: u8, bits: u64| {
             let value = match lane {
-                0 => return,
+                0 | collections::KEPT_LANE => return,
                 10 => Value::Number(f64::from_bits(bits)),
                 kind => Value::Primitive(kind, primitives::Bits(bits)),
             };
@@ -2033,17 +2040,21 @@ impl Machine<'_> {
     }
 
     /// The same step for a row with text or an object. The slots were checked.
-    /// Near a storage limit the ordinary path decides alone.
+    /// Text that reaches the pressure threshold is left to the ordinary path,
+    /// which requests a collection there and alone reports the quota error.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
     fn cursor_entry(&mut self, flags: u32, slots: [u8; 8]) -> Option<[u64; 2]> {
         let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let bound = self.native.retained_storage_bound(&mut self.retained_storage);
-        let room = MAX_STRING_STORAGE_BYTES.checked_sub(active.saturating_add(bound))?;
+        let room = (MAX_STRING_STORAGE_BYTES * 3 / 4).saturating_sub(active.saturating_add(bound));
         let source = (flags >> 16) as u8 as usize;
         let row = collections::cursor_entry(self.registers.get(source)?.as_ref()?, flags as u16, room)?;
         let mut bits = [0; 2];
-        for (i, value) in row.into_iter().enumerate() {
-            let Some(value) = value else { continue };
+        for (i, lane) in [flags as u8 & 15, flags as u8 >> 4].into_iter().enumerate() {
+            if lane == 0 { continue; }
+            // Move each value once, straight to its slot. An unread value
+            // keeps its owner and its charge there, like the ordinary step.
+            let value = collections::cursor_column(self.registers[source].as_ref()?, flags as u16, row, i == 1);
             match &value {
                 Value::Number(n) => bits[i] = n.to_bits(),
                 Value::Primitive(_, word) => bits[i] = word.0,
@@ -5721,6 +5732,9 @@ mod accounting_tests {
             put(m, Value::String("fourth".into()), Value::from(4i32));
             put(m, Value::from(9i32), owner.clone());
             put(m, Value::Bool(true), Value::Number(-0.));
+            put(m, Value::String("x".into()), Value::from(1i32));
+            put(m, Value::from(7i32), Value::from(2i32));
+            put(m, Value::from(8i32), Value::from(3i32));
             m.assign(1, Value::Number(0.)).unwrap();
             m.assign(2, Value::Undefined).unwrap();
             m.build_collection::<173>(3, 0).unwrap();
@@ -5732,17 +5746,18 @@ mod accounting_tests {
             };
             // The value has another lane, and there is no room for the text.
             refused(m, 0x7f);
-            *m.live_strings = MAX_STRING_STORAGE_BYTES - 10;
+            *m.live_strings = MAX_STRING_STORAGE_BYTES * 3 / 4 - m.native.retained_storage_bytes() - 8 - 3;
             refused(m, 0x6f);
-            *m.live_strings = 0;
+            *m.live_strings -= 1;
             assert_eq!(m.cursor_row(0x6f | CURSOR, slots), Some([0, 1]));
             assert_eq!(m.registers[5], Some(Value::String("one".into())));
             assert_eq!(m.registers[7], Some(Value::from(1i32)));
             assert_eq!(m.invocation.register_strings, 3);
-            // An unread text column is neither copied nor charged.
-            assert_eq!(m.cursor_row(0x60 | CURSOR, slots), Some([0, 4]));
-            assert_eq!(m.registers[5], Some(Value::String("one".into())));
-            assert_eq!(m.invocation.register_strings, 3);
+            *m.live_strings = 0;
+            // The slot of an unread column keeps its text, with the charge.
+            assert_eq!(m.cursor_row(0x6e | CURSOR, slots), Some([0, 4]));
+            assert_eq!(m.registers[5], Some(Value::String("fourth".into())));
+            assert_eq!(m.invocation.register_strings, 6);
             let Value::Set(table) = &owner else { unreachable!() };
             let count = std::rc::Rc::strong_count(table);
             assert_eq!(m.cursor_row(0xf6 | CURSOR, slots), None, "slot 5 owns text");
@@ -5754,6 +5769,13 @@ mod accounting_tests {
             assert_eq!(m.cursor_row(0xff | CURSOR, slots), Some([0, (-0f64).to_bits()]));
             assert_eq!(std::rc::Rc::strong_count(table), count);
             assert_eq!(m.registers[5], Some(Value::Bool(true)));
+            // An unread plain key replaces an owner. Otherwise it is omitted.
+            assert_eq!(m.cursor_row(0x6e | CURSOR, slots), Some([0, 1]));
+            assert_eq!(m.invocation.register_strings, 1);
+            assert_eq!(m.cursor_row(0x6e | CURSOR, slots), Some([7, 2]));
+            assert_eq!((&m.registers[5], m.invocation.register_strings), (&Some(Value::from(7i32)), 0));
+            assert_eq!(m.cursor_row(0x6e | CURSOR, slots), Some([0, 3]));
+            assert_eq!(m.registers[5], Some(Value::from(7i32)));
             assert!(m.cursor_row(0xff | CURSOR, slots).is_none());
             m.read_collection::<215>(4, 3, 0).unwrap();
             assert_eq!(m.registers[4], Some(Value::Bool(false)));
