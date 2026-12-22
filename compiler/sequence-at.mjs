@@ -6,13 +6,27 @@ import { REP } from './types.mjs';
 import { optionalIndex } from './optional-chains.mjs';
 import { optionalRead } from './optional-types.mjs';
 
+const sequences = (library, type) => {
+	const owner = library.compiler.checker.getNonNullableType(type);
+	return (owner.isUnion() ? owner.types : [owner]).every(item => library.array(item) || library.string(item));
+};
+
+/** Read one member of an object pattern. { length } is the int that .length
+ * reads. The generic property read would return a binary64 Number. */
+export function patternMember(library, fn, pattern, name, value, key, node) {
+	if (ts.isComputedPropertyName(name) || name.text !== 'length' ||
+		!sequences(library, library.compiler.checker.getTypeAtLocation(pattern))) return library.get(fn, value, key, node);
+	const result = fn.register(node);
+	fn.emit(OP.SEQ_OP, result, value, 0, node);
+	return result;
+}
+
 // Only source-level access to known sequences uses the dense operations.
 // Internal protocol reads and map construction still need absence/holes.
 export function sequenceReference(library, fn, node, type) {
 	const compiler = library.compiler;
 	const string = library.string(type);
-	const owner = compiler.checker.getNonNullableType(type);
-	if (!string && !(owner.isUnion() ? owner.types : [owner]).every(item => library.array(item))) return;
+	if (!sequences(library, type)) return;
 
 	const argument = ts.isElementAccessExpression(node) ? node.argumentExpression : undefined;
 	const key = argument && compiler.checker.getTypeAtLocation(argument);

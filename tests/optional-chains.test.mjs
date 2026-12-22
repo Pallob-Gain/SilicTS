@@ -208,3 +208,12 @@ test('an unsupported or misleading chain is a compile error', () => {
 	assert.throws(() => compile(`class K { n: int = 4; f(): int { return this.n; } } function g(): K | undefined { return new K(); }
 		const h = g()?.['f']; console.log('' + (h !== undefined));`), /this-using method cannot be extracted/);
 });
+
+test('a length read from a pattern or from a string or array is the same int', t => compareTyped(t, `
+	function text(x: boolean): string | undefined { return x ? 'hello' : undefined; }
+	function size({ length }: string): int { return length / 2; }
+	function mixed(x: int): string | int[] | undefined { return x === 0 ? 'abcd' : x === 1 ? [1, 2] : undefined; }
+	const { length: a } = text(true)!, { length: b } = [1, 2, 3, 4], joined: string | int[] = a > 3 ? 'abcd' : [1];
+	console.log(\`\${a / 2} \${a === 5} \${b === 4} \${size('abcd')} \${joined.length / 3}\`);
+	console.log(\`\${mixed(0)?.length === 4} \${(mixed(1)?.length ?? 9) / 2} \${mixed(2)?.length}\`);
+`, ['2 true true 2 1', 'true 1 undefined'], () => {}));

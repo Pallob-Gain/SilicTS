@@ -20,7 +20,7 @@ const typeMasks = new Map([
 import { EqualityLanguage } from './equality.mjs';
 import { BigIntLanguage } from './bigint.mjs';
 import { RegExpLanguage } from './regexp.mjs';
-import { sequenceAt, sequenceReference } from './sequence-at.mjs';
+import { patternMember, sequenceAt, sequenceReference } from './sequence-at.mjs';
 import { machineListSites } from './typed-heap.mjs';
 import { emitNumberCallback, listCounter } from './number-map.mjs';
 import { lowerChain } from './optional-chains.mjs';
@@ -889,7 +889,8 @@ export class LibraryLanguage {
 			} else {
 				const key=object?this.key(fn,item.propertyName??item.name,item):fn.loadConstant(index,item);
 				if(excluded!==undefined)this.op(fn,VALUE.PUSH,[excluded,this.op(fn,this.compiler.collectionLanguage.protocol.protocols?224:VALUE.STRING,[key],item,false)],item);
-				member = projected ? this.op(fn, VALUE.GET, [value, key], item) : this.get(fn, value, key, item);
+				member = projected ? this.op(fn, VALUE.GET, [value, key], item)
+					: object ? patternMember(this, fn, name, item.propertyName ?? item.name, value, key, item) : this.get(fn, value, key, item);
 			}
 			if(item.initializer) member=this.defaultValue(fn,member,item.initializer,item,this.compiler.primitiveLanguage.kind(item.name));
 			this.bindPattern(fn,item.name,member,constant,item);
