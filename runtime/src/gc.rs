@@ -135,6 +135,13 @@ impl super::Package {
             || self.hardware.as_ref().is_some_and(|h| h.display.is_some() || h.touch.is_some())
     }
 
+    // The owner's timer table is a root as well. It owns each callback, but a
+    // program only ever sees the numeric identifier. Storing a callback adds
+    // no edge between heap values, so cells and captures keep their rules.
+    pub(super) fn timer_roots(&self) -> bool {
+        self.functions.iter().any(|f| f.code.iter().any(|op| op.opcode == 46))
+    }
+
     pub(super) fn collector_proof_kind(&self) -> Option<&'static str> {
         use super::native::Import;
         let leaf = |v: &Value| matches!(v, Value::Null | Value::Undefined | Value::Bool(_)
@@ -401,8 +408,8 @@ fn acyclic_data_instruction(
         // A closure snapshots existing owners in a fresh immutable capture
         // vector. A new cell can likewise point only backwards. Exclude
         // even one dynamic cell write anywhere, including a self-capturing
-        // function assigned after declaration. No promise, timer, bound
-        // method, external callable or generator can enter this program.
+        // function assigned after declaration. No promise, bound method,
+        // external callable or generator can enter this program.
         36 => package.functions.get(op.b).is_some_and(|target| {
             Some(op.b) != package.startup && !target.is_async && !target.is_generator
                 && super::arguments(op.c, f.registers)
@@ -411,6 +418,9 @@ fn acyclic_data_instruction(
         // Call windows, including an explicit receiver and spread arguments,
         // introduce no persistent edge. The proof covers every callee.
         37 | 38 | 40 | 56..=58 => true,
+        // A timer or frame roots its callback and returns a number. The
+        // proof covers the callback body, and no async function has a proof.
+        46 | 47 => true,
         39 => leaf(op.b),
         54 => acyclic_buffer(op.b),
         55 => acyclic_numeric_value(op.b) || match op.b {

@@ -266,6 +266,8 @@ export function firmwareCycleCollector(lowering, description, nativeLibraries) {
 		// seen them, so a description from before that rule never matches.
 		(proof.screen === true) !== Boolean(description.widgets.length || hardware.display || hardware.touch ||
 			description.nativeImports.some(item => ['uvm.display.brightness.set', 'silicts.ui.bindEvent'].includes(item?.name))) ||
+		// The timer table is a root too. Its callbacks were part of the proof.
+		(proof.timers === true) !== (description.ownerJobs?.timers === true) ||
 		hardware.interrupts?.length || hardware.peripherals?.length ||
 		hardware.uarts?.some(uart => uart.onReadable != null || uart.onData != null)) return 'retained';
 	return 'omitted-acyclic-v1';

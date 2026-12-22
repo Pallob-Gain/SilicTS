@@ -1498,6 +1498,50 @@ fn gc_screen_roots_keep_every_instruction_rule_and_are_named_in_the_proof() {
 
 #[cfg(not(target_os = "espidf"))]
 #[test]
+fn gc_timer_table_is_a_root_but_a_callback_in_its_own_cell_is_not_proved() {
+    use crate::tests::{function, instruction as op};
+    use crate::typed::Rep::Dyn;
+
+    let mut p = crate::tests_v3::serial_package();
+    p.identity = crate::aot::Identity::Checked(crate::aot::fingerprint, true);
+    p.callables = Some(vec![None; 2]);
+    // r0 is a cell, r1 a closure over it and r2 the timer identifier.
+    let arm = |timer, store: bool| {
+        let mut code = vec![op(37, 0, 65535, 0), op(36, 1, 1, 1 << 16)];
+        if store { code.push(op(39, 0, 1, 0)); }
+        code.extend([timer, op(47, 2, 0, 0), op(16, 2, 0, 0)]);
+        code
+    };
+    let mut callback = function(vec![op(38, 0, 0, 0), op(16, 0, 0, 0)], 1);
+    callback.arity = 1;
+    callback.captures = 1;
+    callback.register_reps = Some(Box::new([Dyn]));
+    p.functions.push(callback);
+    // One timeout, one interval and one animation frame.
+    for mode in 0..3 {
+        p.functions[0] = function(arm(op(46, 2, 1, mode << 16), false), 3);
+        p.functions[0].register_reps = Some(Box::new([Dyn, Dyn, Dyn]));
+        assert_eq!(p.collector_proof_kind(), Some("acyclic-data-v1"), "{mode}");
+        assert!(p.timer_roots());
+        assert!(p.description_json().contains("\"nativeImportCount\":0,\"timers\":true}"));
+        // The cell now owns a closure that captures the cell.
+        p.functions[0] = function(arm(op(46, 2, 1, mode << 16), true), 3);
+        p.functions[0].register_reps = Some(Box::new([Dyn, Dyn, Dyn]));
+        assert_eq!(p.collector_proof_kind(), None, "{mode}");
+    }
+    p.functions[0] = function(arm(op(46, 2, 1, 0), false), 3);
+    p.functions[0].register_reps = Some(Box::new([Dyn, Dyn, Dyn]));
+    p.functions[1].is_async = true;
+    assert_eq!(p.collector_proof_kind(), None);
+    p.functions[1].is_async = false;
+    // Cancellation alone keeps no callback.
+    p.functions[0].code[2] = op(0, 2, 0, 0);
+    assert!(!p.timer_roots());
+    assert!(!p.description_json().contains("\"timers\":true}"));
+}
+
+#[cfg(not(target_os = "espidf"))]
+#[test]
 fn gc_numeric_lists_are_leaves_but_ordinary_arrays_are_not() {
     use crate::tests::{function, instruction as op};
     use crate::typed::Rep::Dyn;
