@@ -179,11 +179,11 @@ test('integer loop versions keep Node values, interpreter instruction counts and
 				assert.ok(!/^-9007199254740991 <= (?:integer|ceil|floor)\(r\d+\)$/.test(fact), `${fn.name}: ${fact}`);
 	// Before, 1 + max(start, 2^31 - 1) <= 2^31 - 1 made this guard always fail.
 	assert.ok(nests(app.report, 'preIncLe')[0].shadows.some(shadow => shadow.endsWith(':i64')));
-	// The deferred-charge checks of integer versions are unlikely branches;
-	// the binary64 fallback keeps the control build's text.
-	const checks = [...app.llvm.matchAll(/^ {2}br i1 %needs_check_\d+\.i, .*$/gm)].map(([line]) => line);
+	// Every deferred-charge check is an unlikely branch, in integer versions
+	// and in the binary64 fallback alike.
+	const checks = [...app.llvm.matchAll(/^ {2}br i1 %needs_check_\w+(?:\.i)?, .*$/gm)].map(([line]) => line);
 	assert.ok(checks.length > 20 && checks.every(line => line.includes('!prof !{!"branch_weights", i32 1, i32 64}')), checks.slice(0, 3).join('\n'));
-	assert.ok(!app.control.includes('branch_weights", i32 1, i32 64'));
+	assert.ok(checks.some(line => line.includes('.i,')) && checks.some(line => !line.includes('.i,')));
 	checkIr(app);
 });
 

@@ -38,11 +38,17 @@ pub(crate) fn acquire_word(word: &AtomicU32) -> u32 {
 
 const CANCELLED: u32 = 1;
 const EXPIRED: u32 = 2;
+/// A thread of the application group failed. Only a reason to take the
+/// checkpoint helper: the group itself holds the failure.
+#[cfg(feature = "threading")]
+const ATTENTION: u32 = 4;
+#[cfg(not(feature = "threading"))]
+const ATTENTION: u32 = 0;
 
 #[derive(Default, Debug)]
 struct Control {
-    /// `CANCELLED | EXPIRED`. One word, so every checkpoint observes both
-    /// flags with a single inline load. Writers update it with a
+    /// `CANCELLED | EXPIRED | ATTENTION`. One word, so every checkpoint
+    /// observes all flags with a single inline load. Writers update it with a
     /// compare-exchange loop (Release), so a cancellation and a watchdog
     /// expiry racing from different threads never overwrite each other.
     flags: AtomicU32,
@@ -89,7 +95,7 @@ impl ExecutionControl {
     pub fn failure(&self) -> Option<&'static str> {
         let flags = acquire_word(&self.0.flags);
         #[cfg(all(target_os = "espidf", feature = "test-control"))]
-        if flags != 0 {
+        if flags & (CANCELLED | EXPIRED) != 0 {
             extern "C" {
                 fn uvm_test_control_observe(address: usize, word: u32);
             }
@@ -124,11 +130,39 @@ impl ExecutionControl {
         self.0.update(0, CANCELLED);
     }
     pub(super) fn clear_watchdog(&self) {
-        self.0.update(0, EXPIRED);
+        self.0.update(0, EXPIRED | ATTENTION);
+    }
+    /// The word native countdown checkpoints poll. Zero means that neither
+    /// `failure` nor the thread group can stop this owner. The address stays
+    /// valid while any clone of this control lives.
+    pub(super) fn poll_word(&self) -> *const AtomicU32 {
+        &self.0.flags
+    }
+    /// Make every countdown checkpoint of this owner take the helper until
+    /// the next reset. A late or stale request costs time only.
+    #[cfg(feature = "threading")]
+    pub(super) fn interrupt(&self) {
+        self.0.update(ATTENTION, 0);
+    }
+    #[cfg(feature = "threading")]
+    pub(super) fn downgrade(&self) -> WeakControl {
+        WeakControl(Arc::downgrade(&self.0))
     }
     /// The watchdog writer: the desktop monitor thread or an owner check.
     pub(crate) fn expire(&self) {
         self.0.update(EXPIRED, 0);
+    }
+}
+
+/// A thread group's reference to one of its owners' controls.
+#[cfg(feature = "threading")]
+#[derive(Debug)]
+pub(super) struct WeakControl(std::sync::Weak<Control>);
+
+#[cfg(feature = "threading")]
+impl WeakControl {
+    pub(super) fn upgrade(&self) -> Option<ExecutionControl> {
+        self.0.upgrade().map(ExecutionControl)
     }
 }
 

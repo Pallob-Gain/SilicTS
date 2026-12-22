@@ -301,16 +301,78 @@ A decline preserves the original operation and its failure position.
 
 | Record | Fields and byte offsets |
 | --- | --- |
-| Invocation | function 0, PC 4, slots 8, base 8+P, reserved 12+P, register string charge 16+P, constants 16+2P |
+| Invocation | function 0, PC 4, slots 8, base 8+P, control word pointer 8+2P, register string charge 8+3P, constants 8+4P |
 | Bytes | header 0, length 8, data 12 |
 | Backing | header 0, length 8, borrow word 12, data pointer 16 |
 | View | header 0, element 8, flags 9, byte offset 12, element count 16, backing pointer 20 or 24, data pointer 24 or 32 |
+
+### Inline checkpoint poll
+
+The control word pointer addresses the owner's 32-bit execution control
+flags. It is set when the runtime publishes the Invocation and does not
+change until that invocation ends. The runtime keeps one rule: the word is
+nonzero whenever `uvm_aot_checkpoint` could fail. Cancellation and watchdog
+expiry set their own bits. A fatal worker failure sets an attention bit in
+the control word of every owner in the thread group, after it has published
+the error. Reset clears the attention bit.
+
+Countdown images (`--no-instruction-count`) load this word at each due
+checkpoint site. Zero skips the helper, because it has no charge to settle
+and could only succeed. Any other value calls the unchanged helper. The
+helper stores the site's position, reads the reasons itself with acquire
+order and traps. A set word with no reason left costs only the call. The
+load is monotonic, so it is never moved out of a loop. Counted images always
+call the helper. Every checkpoint branch, in both modes, carries a weight of
+1 to 64 so its call stays out of the loop's straight-line path.
 
 The runtime must republish slots whenever the arena changes. All current
 [helper contracts](../../aot/src/lib.rs) allow position reads and changes
 to retained storage. Any future exception needs a separate proof for each
 property. Discard cached quota answers at every checkpoint. Keep Rust buffer
 borrows out of generated code, and keep view geometry immutable.
+
+### Loop strips
+
+`aot/src/scalar/strips.rs` lets the fast body run several iterations of one
+innermost loop at a time and charge them together. The ordinary loop stays in
+place and still makes the first acquisition of every window, every trap, every
+checkpoint and every exit. Behind the loop head's checkpoint a gate computes
+the largest n for which all of the following hold in the next n iterations:
+
+- every counted exit test (`i < limit` or `i <= limit` for a growing i32 or
+  u32 counter, the mirrored form for a falling one) stays true;
+- every window access whose index is a linear function of loop counters stays
+  inside that window;
+- every operand copy, length and field that the ordinary loop reuses is already
+  cached and stays cached;
+- the pending charge plus the longest path of n-1 iterations stays within the
+  thresholds of all checkpoint sites in the loop, so the ordinary loop would
+  not poll either.
+
+If n is zero or a condition fails, the ordinary iteration runs. A step must be
+a constant, or an unchanging register that the gate finds in 1 to 65536. The
+gate uses wrapping 32-bit arithmetic on the distance to the limit, so an end
+value next to the integer limits is exact. Where the element width needs it,
+the gate also proves the alignment of the first access and of every step.
+
+The strip repeats the emitted text of the ordinary loop on the same native
+locals. It leaves out the proven tests, position stores and charges. At its end
+it adds n times the cost of the longest path to the pending count. A shorter
+path gives its difference back on the edge where it branches off. An early exit
+(a `break`, a failed data test or a window miss) adds the exact charge of the
+completed iterations and of the finished part of this one, then continues in
+the ordinary group that comes next. This transfer is only allowed at a group
+boundary, where locals, frame and counters are equal to those of the ordinary
+loop. No operation is repeated.
+
+A loop has no strip if any operation in it can call the runtime, allocate,
+suspend, release a register, throw, trap or change a cached window. A window
+access whose bound is not proven keeps its own test. Its miss goes to the
+ordinary access, which then stores the position and reports the exact trap.
+Only recorded native text and scalar kernels may appear in a strip, and the
+emitter checks this on the text itself. Budgeted bodies and loops replaced by
+an integer version have no strips. A function that suspends has no windows, so
+only its loops of native scalar work have strips.
 
 ## Machine table reads
 

@@ -116,7 +116,9 @@ pub struct Invocation {
     pub(super) position: Position,
     pub(super) slots: *mut Option<super::Value>,
     pub(super) base: u32,
-    reserved: u32,
+    /// Word a countdown checkpoint polls. It is nonzero whenever
+    /// `uvm_aot_checkpoint` could fail, and constant for this invocation.
+    pub(super) control: *const std::sync::atomic::AtomicU32,
     pub(super) register_strings: usize,
     pub(super) constants: *const super::Value,
 }
@@ -128,7 +130,7 @@ impl Invocation {
             position: Position::at(function, pc),
             slots: std::ptr::null_mut(),
             base: 0,
-            reserved: 0,
+            control: std::ptr::null(),
             register_strings,
             constants: std::ptr::null(),
         }
@@ -143,7 +145,7 @@ const _: () = {
     assert!(offset_of!(Invocation, position.pc) == L.invocation_pc as usize);
     assert!(offset_of!(Invocation, slots) == L.invocation_slots as usize);
     assert!(offset_of!(Invocation, base) == L.invocation_base as usize);
-    assert!(offset_of!(Invocation, reserved) == L.invocation_reserved as usize);
+    assert!(offset_of!(Invocation, control) == L.invocation_control as usize);
     assert!(offset_of!(Invocation, register_strings) == L.invocation_register_strings as usize);
     assert!(offset_of!(Invocation, constants) == L.invocation_constants as usize);
 };

@@ -239,22 +239,27 @@ fn storage(kind: u8) -> (&'static str, u32) {
 // iterations use the slot acquired by the paired store. Only scalar locals
 // consume this result, so its managed copy is never read.
 pub(crate) fn reload(out: &mut String, pc: usize, store: usize, a: usize, c: usize) {
-    let kind = (c >> 16) as u8;
-    let (ty, align) = storage(kind);
     writeln!(out, "  %source_{pc} = load ptr, ptr %field_ptr_{store}
   %unleased_{pc} = icmp eq ptr %source_{pc}, null
   br i1 %unleased_{pc}, label %checked_field_{pc}, label %read_field_{pc}
-read_field_{pc}:
-  %field_value_{pc} = load {ty}, ptr %source_{pc}, align {align}, !noalias !2").unwrap();
+read_field_{pc}:").unwrap();
+    load_leased(out, pc, a, c);
+    writeln!(out, "  br label %pc_{}
+checked_field_{pc}:", pc + 1).unwrap();
+}
+
+/// Read through `%source_{pc}`, a leased slot that is not null.
+pub(crate) fn load_leased(out: &mut String, pc: usize, a: usize, c: usize) {
+    let kind = (c >> 16) as u8;
+    let (ty, align) = storage(kind);
+    writeln!(out, "  %field_value_{pc} = load {ty}, ptr %source_{pc}, align {align}, !noalias !2").unwrap();
     if kind == 12 {
         writeln!(out, "  %field_flag_{pc} = trunc i8 %field_value_{pc} to i1
   store i1 %field_flag_{pc}, ptr %r{a}").unwrap();
     } else {
         writeln!(out, "  store {ty} %field_value_{pc}, ptr %r{a}").unwrap();
     }
-    writeln!(out, "  store i1 false, ptr %dirty_{a}
-  br label %pc_{}
-checked_field_{pc}:", pc + 1).unwrap();
+    writeln!(out, "  store i1 false, ptr %dirty_{a}").unwrap();
 }
 
 pub(crate) fn scalar_store(
@@ -283,6 +288,12 @@ write_field_{pc}:
   %destination_{pc} = load ptr, ptr %field_ptr_{slot}"
     )
     .unwrap();
+    store_leased(out, pc, a, c, unsigned);
+    writeln!(out, "  br label %pc_{}", pc + 1).unwrap();
+}
+
+/// Write through `%destination_{pc}`, a leased slot that is not null.
+pub(crate) fn store_leased(out: &mut String, pc: usize, a: usize, c: usize, unsigned: bool) {
     let kind = (c >> 16) as u8;
     let (ty, align) = storage(kind);
     if unsigned {
@@ -305,9 +316,7 @@ write_field_{pc}:
     }
     writeln!(
         out,
-        "  store {ty} %stored_{pc}, ptr %destination_{pc}, align {align}, !noalias !2
-  br label %pc_{}",
-        pc + 1
+        "  store {ty} %stored_{pc}, ptr %destination_{pc}, align {align}, !noalias !2"
     )
     .unwrap();
 }

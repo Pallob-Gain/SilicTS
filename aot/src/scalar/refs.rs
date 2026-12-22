@@ -530,6 +530,11 @@ impl Staged {
         }
     }
 
+    /// Copies whose flag any operation in `start..end` clears.
+    pub(super) fn cleared(&self, start: usize, end: usize) -> impl Iterator<Item = usize> + '_ {
+        self.invalidate.range(start..end).flat_map(|(_, consumers)| consumers.iter().copied())
+    }
+
     pub(super) fn skip_repeat(&self, out: &mut String, pc: usize, next: &str, pinned: bool) {
         // A pinned operand uses the window's validity bit instead. The cold
         // copy below still invalidates any dependent staged copies.

@@ -164,12 +164,12 @@ fn scan(text: &str, mut rename: impl FnMut(&str, Role) -> Option<String>) -> Str
     out
 }
 
-fn map_names(text: &str, mut rename: impl FnMut(&str) -> Option<String>) -> String {
+pub(crate) fn map_names(text: &str, mut rename: impl FnMut(&str) -> Option<String>) -> String {
     scan(text, |name, _| rename(name))
 }
 
 /// Local names (labels and SSA values) defined in the text.
-fn definitions(text: &str) -> HashSet<String> {
+pub(crate) fn definitions(text: &str) -> HashSet<String> {
     let mut names = HashSet::new();
     let _ = scan(text, |name, role| {
         if role == Role::Definition {
@@ -1111,34 +1111,6 @@ struct Plan {
     window: bool,
 }
 
-/// Marks each deferred-charge check (`%needs_check_<label>`, true once per
-/// up to 256 charged instructions) unlikely, so the code generator lays the
-/// checkpoint call out of the integer loop's straight-line path. Branch
-/// weights change no value, charge, checkpoint site or PC.
-fn unlikely_checkpoints(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 256);
-    for line in text.split_inclusive('\n') {
-        let (content, newline) = match line.strip_suffix('\n') {
-            Some(content) => (content, "\n"),
-            None => (line, ""),
-        };
-        let checkpoint = content
-            .strip_prefix("  br i1 %needs_check_")
-            .and_then(|rest| rest.split_once(", label %check_"))
-            .is_some_and(|(label, rest)| {
-                rest.strip_prefix(label)
-                    .and_then(|rest| rest.strip_prefix(", label %body_"))
-                    == Some(label)
-            });
-        out.push_str(content);
-        if checkpoint {
-            out.push_str(r#", !prof !{!"branch_weights", i32 1, i32 64}"#);
-        }
-        out.push_str(newline);
-    }
-    out
-}
-
 fn plan(body: &str, layout: &Layout, input: &Input, version: &Version) -> Result<Plan, Reason> {
     let h = version.header;
     // The nest's text runs from the header label to the first block of
@@ -1211,7 +1183,7 @@ fn plan(body: &str, layout: &Layout, input: &Input, version: &Version) -> Result
     }
     text.push_str(&body[cursor..end]);
     // 2. Every other native use of a kept register.
-    let text = unlikely_checkpoints(&drop_dead(rewrite_native(&text, h, &widths)?));
+    let text = drop_dead(rewrite_native(&text, h, &widths)?);
     // An integer version adds, subtracts and compares only in integers,
     // converts only the counted unchanged reads, and leaves less binary64
     // work than the loop it replaces.
@@ -1575,7 +1547,6 @@ pub(crate) fn evaluate_guard(
 
 #[cfg(test)]
 mod tests {
-    use super::unlikely_checkpoints;
 
     #[test]
     fn indexed_reads_take_only_their_own_integer_shadow() {
@@ -1590,25 +1561,5 @@ mod tests {
                 assert_eq!(ir.contains("sext i32 %index_arg_6.iv to i64"), matches!(width, Width::I32));
             }
         }
-    }
-
-    #[test]
-    fn only_deferred_charge_checks_become_unlikely() {
-        let text = "pc_6:\n  %needs_check_6 = icmp ugt i32 %before_6, 231\n  br i1 %needs_check_6, label %check_6, label %body_6\n  br i1 %needs_check_6, label %check_7, label %body_6\n  br i1 %branch_6, label %pc_7, label %pc_9\n  br i1 %needs_check_read_9, label %check_read_9, label %body_read_9";
-        let marked = unlikely_checkpoints(text);
-        let weighted: Vec<&str> = marked
-            .lines()
-            .filter(|line| line.contains("branch_weights"))
-            .collect();
-        assert_eq!(
-            weighted,
-            [
-                r#"  br i1 %needs_check_6, label %check_6, label %body_6, !prof !{!"branch_weights", i32 1, i32 64}"#,
-                r#"  br i1 %needs_check_read_9, label %check_read_9, label %body_read_9, !prof !{!"branch_weights", i32 1, i32 64}"#,
-            ]
-        );
-        // Nothing else changes, including the missing final newline.
-        let unmarked = marked.replace(r#", !prof !{!"branch_weights", i32 1, i32 64}"#, "");
-        assert_eq!(unmarked, text);
     }
 }
