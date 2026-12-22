@@ -488,6 +488,15 @@ export function firmwareUsesScalarPages(llvm) {
 	return /^\s*%[\w.-]+\s*=\s*call ptr @uvm_aot_try_emplace_run\(/m.test(llvm);
 }
 
+// Constant numeric lists stay in the image only on request. Reading them from
+// flash has not been measured on a board yet.
+export function flashListsEnabled(value, mode) {
+	if (value === undefined) return false;
+	if (!['on', 'off'].includes(value)) throw new Error('--flash-lists must be on or off');
+	if (mode !== 'aot') throw new Error('--flash-lists requires --mode aot');
+	return value === 'on';
+}
+
 // The emitter declares this helper, and the registration checks its signature,
 // only if the program has a constant list that nothing can change.
 export function firmwareUsesFlashLists(llvm) {

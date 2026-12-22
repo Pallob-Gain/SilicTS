@@ -350,6 +350,26 @@ fn fixed_shape_rejects_ambiguous_outputs_and_corrupt_packages() {
 }
 
 #[test]
+fn flash_lists_require_one_fixed_build() {
+    let fixture = Fixture::new(&package(None));
+    for options in [
+        vec!["--describe"],
+        vec!["--emit-llvm", "bad.ll"],
+        vec!["--emit-llvm", "bad.ll", "--emit-host", "bad.rs"],
+        vec!["--emit-llvm", "bad.ll", "--fixed-shape", "--flash-lists"],
+    ] {
+        let mut args = vec!["--flash-lists"];
+        args.extend(options);
+        let result = fixture.run(&args);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("--flash-lists"));
+        assert!(!fixture.directory.join("bad.ll").exists());
+    }
+    let result = fixture.run(&["--flash-lists", "--fixed-shape", "--emit-llvm", "good.ll"]);
+    assert!(result.status.success());
+}
+
+#[test]
 fn fixed_image_can_be_derived_alone_or_written_to_an_explicit_path() {
     let bytes = package(Some(7));
     let fixture = Fixture::new(&bytes);

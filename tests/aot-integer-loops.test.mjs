@@ -299,7 +299,7 @@ test('fixed countdown emission requires typed firmware or IR inspection and re-v
 	await assert.rejects(verifyIntegerLoops(dir, { ...manifest, consoleInput: true }), /application\.ll differs/);
 });
 
-async function fixedVerificationFixture(t, source, name = 'values.ts', target) {
+async function fixedVerificationFixture(t, source, name = 'values.ts', target, options = []) {
 	const emitter = firmwareEmitter(t);
 	if (!emitter) return;
 	await mkdir(resolve('out'), { recursive: true });
@@ -312,7 +312,7 @@ async function fixedVerificationFixture(t, source, name = 'values.ts', target) {
 	await writeFile(join(dir, 'native/native-registry.rs'), '');
 	const result = spawnSync(emitter, [packaged, '--emit-llvm', join(dir, 'application.ll'), '--emit-registration', join(dir, 'application.rs'),
 		'--fixed-firmware', '--emit-layout', join(dir, layoutHeader), '--emit-fixed-image', join(dir, 'application.fixed'), ...integerLoopArgs({ report: join(dir, 'application.loops.json'), fixed: true }),
-		'--target-triple', 'xtensa-esp-elf', '--native-registry', join(dir, 'native/native-registry.tsv'), '--native-module', join(dir, 'native/native-registry.rs')],
+		'--target-triple', 'xtensa-esp-elf', '--native-registry', join(dir, 'native/native-registry.tsv'), '--native-module', join(dir, 'native/native-registry.rs'), ...options],
 	{ encoding: 'utf8', windowsHide: true, timeout: 180000 });
 	assert.equal(result.status, 0, result.stderr);
 	const llvm = await readFile(join(dir, 'application.ll'), 'utf8'), text = await readFile(join(dir, 'application.loops.json'), 'utf8');
@@ -321,6 +321,20 @@ async function fixedVerificationFixture(t, source, name = 'values.ts', target) {
 	const manifest = { integerLoops: integerLoopSummary(parsed), nativeLayout: (await buildPrelude(dir, () => {})).nativeLayout };
 	return { dir, manifest, llvm, text };
 }
+
+test('firmware verification re-emits constant lists only if the manifest records them', async t => {
+	const fixture = await fixedVerificationFixture(t, `
+const table: int[] = [${Array.from({ length: 200 }, (_, i) => i * 37 % 101)}];
+function read(index: int): int { return table[index]; }
+console.log(read(1), read(2));
+`, 'lists.ts', undefined, ['--flash-lists']);
+	if (!fixture) return;
+	const { dir, manifest, llvm } = fixture;
+	assert.match(llvm, /call i32 @uvm_aot_list_table\(/);
+	await verifyIntegerLoops(dir, { ...manifest, flashLists: true });
+	await assert.rejects(verifyIntegerLoops(dir, manifest), /application\.(?:ll|rs)|registration/);
+	await assert.rejects(verifyIntegerLoops(dir, { ...manifest, flashLists: false }), /Invalid firmware constant list record/);
+});
 
 // verify-firmware re-emits the verified package with the recorded options and
 // requires the linked IR and report to equal it byte for byte. Modified IR

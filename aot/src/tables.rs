@@ -13,6 +13,9 @@ use uvm_runtime::aot::Constant;
 
 // A shorter literal saves too little to repay its record and helper call.
 const MIN_ELEMENTS: usize = 4;
+// The runtime code that serves such lists costs a fixed amount of flash. Fewer
+// elements than this in the whole program do not repay it.
+const MIN_PROGRAM_ELEMENTS: usize = 64;
 
 /// The literal whose constructor is at `start`. Instructions before `end`
 /// only build it, and no register they write is read from `end` on.
@@ -280,7 +283,8 @@ impl Flow {
     }
 }
 
-/// The literals of each function whose list no instruction can change.
+/// The literals of each function whose list no instruction can change, or
+/// none if they hold too few elements together.
 pub(crate) fn find(program: &Program) -> Vec<Vec<Table>> {
     let functions = &program.functions;
     let mut found: Vec<Vec<Table>> = functions
@@ -421,6 +425,10 @@ pub(crate) fn find(program: &Program) -> Vec<Vec<Table>> {
             let list = base[id] + webs[id].written(table.start, 0);
             flow.find(list) != flow.find(0)
         });
+    }
+    let elements: usize = found.iter().flatten().map(|table| table.words.len()).sum();
+    if elements < MIN_PROGRAM_ELEMENTS {
+        found.iter_mut().for_each(Vec::clear);
     }
     found
 }

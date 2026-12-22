@@ -562,10 +562,15 @@ impl Program {
                 |reg| package.aot_record_layout(id, reg));
         }
         crate::integer::specialize_machine(&mut program);
-        for (function, tables) in crate::tables::find(&program).into_iter().enumerate() {
-            program.functions[function].bindings.tables = tables;
-        }
         Ok(program)
+    }
+
+    /// Fast-only code keeps constant numeric lists in the image if no
+    /// instruction can change them and the program holds enough elements.
+    pub fn keep_constant_lists(&mut self) {
+        for (function, tables) in crate::tables::find(self).into_iter().enumerate() {
+            self.functions[function].bindings.tables = tables;
+        }
     }
 
     /// Construct target-independent control flow from an owned inspection view.

@@ -329,6 +329,20 @@ loops gain, but the added instructions can move other code across cache lines.
 node tools/silicts.mjs firmware out/app.uvm -o out/app-loops --hardware-loops on
 ```
 
+`--flash-lists on` keeps the items of constant numeric lists in flash instead
+of building them in RAM at startup. It applies to literals of four or more
+machine constants whose list nothing in the program can change, except
+`f64[]` ([constant lists](spec/aot-abi-v10.md#constant-lists)). The option is
+off by default and needs AOT mode. It has no effect if these literals hold
+fewer than 64 items together, because the code that serves them would make the
+image larger. Reads from flash can miss the data cache and have not been
+measured on a board, so compare both images there first. The builder prints
+whether it kept any list.
+
+```powershell
+node tools/silicts.mjs firmware out/app.uvm -o out/app-lists --flash-lists on
+```
+
 Both profiles keep ESP-IDF size optimization for other components, preserve
 assertions and leave PSRAM execution disabled. `--opt` independently controls
 LLVM optimization for the application and `--profile` enables timing

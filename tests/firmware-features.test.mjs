@@ -2,9 +2,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { firmwareFeatures, firmwareComponents, firmwareUsesScalarPages, firmwareUsesFlashLists, firmwareBlockReuse, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareOwnerJobs, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, firmwareOwnerTurn, firmwareOwnerTurnFeatures, validateFirmwareOwnerTurn, firmwareInstructionCountArgs, validateFirmwareInstructionCount, validateFirmwareFixedValueSymbols, firmwareFixedMath, MATH_GROUPS, firmwareCycleCollector, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources, platformNeededBy, validateFirmwareNativeLibraryNeeds } from '../tools/firmware-features.mjs';
+import { firmwareFeatures, firmwareComponents, firmwareUsesScalarPages, firmwareUsesFlashLists, flashListsEnabled, firmwareBlockReuse, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareOwnerJobs, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, firmwareOwnerTurn, firmwareOwnerTurnFeatures, validateFirmwareOwnerTurn, firmwareInstructionCountArgs, validateFirmwareInstructionCount, validateFirmwareFixedValueSymbols, firmwareFixedMath, MATH_GROUPS, firmwareCycleCollector, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources, platformNeededBy, validateFirmwareNativeLibraryNeeds } from '../tools/firmware-features.mjs';
 import { mergeFirmwareSdkconfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from '../tools/firmware-config.mjs';
 import { firmwareBoard } from '../tools/firmware-boards.mjs';
+import { parseFirmware } from '../tools/firmware.mjs';
 
 test('scalar pages require an emitted grouped store, not an IR declaration or a string', () => {
 	const call = '%page_74 = call ptr @uvm_aot_try_emplace_run(ptr %ctx, i32 5, i32 0, i32 1, i32 0, i32 16)';
@@ -12,6 +13,14 @@ test('scalar pages require an emitted grouped store, not an IR declaration or a 
 	assert.equal(firmwareUsesScalarPages('; ' + call), false);
 	assert.equal(firmwareUsesScalarPages('  ' + call.replace('_run(', '_scalar(')), false);
 	assert.equal(firmwareUsesScalarPages('entry:\n  ' + call + ', !dbg !522'), true);
+});
+
+test('constant lists in flash are an explicit AOT option', () => {
+	assert.equal(parseFirmware(['a.uvm']).flashLists, undefined);
+	assert.equal(parseFirmware(['a.uvm', '--flash-lists', 'on']).flashLists, 'on');
+	assert.throws(() => parseFirmware(['a.uvm', '--flash-lists', 'auto']), /must be on or off/);
+	assert.throws(() => parseFirmware(['a.uvm', '--flash-lists', 'on', '--mode', 'vm']), /requires --mode aot/);
+	assert.deepEqual([undefined, 'off', 'on'].map(value => flashListsEnabled(value, 'aot')), [false, false, true]);
 });
 
 test('flash lists follow the declaration that the registration also checks', () => {

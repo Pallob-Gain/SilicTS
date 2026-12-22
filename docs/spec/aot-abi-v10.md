@@ -145,11 +145,18 @@ The package format and the budgeted executor are unchanged.
 
 ## Constant lists
 
-Firmware code keeps the elements of a list literal in flash when four or
-more machine constants of one kind follow its `VALUE_OP 219` directly and
-nothing in the program can change that list. The list then borrows its
-elements from the image instead of copying them to RAM. `f64[]` uses a
-different list and is built as before.
+With `uvm-aot --flash-lists` fast-only code keeps the elements of a list
+literal in flash when four or more machine constants of one kind follow its
+`VALUE_OP 219` directly and nothing in the program can change that list. The
+list then borrows its elements from the image instead of copying them to RAM.
+`f64[]` uses a different list and is built as before.
+
+The runtime code for such lists costs a fixed amount of flash. The emitter
+therefore builds every list as before if all these literals of the program
+hold fewer than 64 elements together. The firmware option is off by default,
+because reading the elements from flash has not been measured on a board.
+`flashLists` in `firmware.json` records it, and `verify-firmware` re-emits the
+package with the recorded value.
 
 The proof covers the whole program and uses only verified IR. It follows
 the list through registers, captured cells, closure captures, direct calls

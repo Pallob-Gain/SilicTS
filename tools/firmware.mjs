@@ -23,7 +23,7 @@ import { ensureUsbDfu } from './setup-usb-dfu.mjs';
 import { selectedDriverHeader, driverSnapshot } from '../hardware/drivers.mjs';
 import { firmwarePathPrefixes, firmwarePathPrefixRecord, firmwareMacroPrefixCmake } from './firmware-paths.mjs';
 import { validateFirmwareFontSelection } from './firmware-font-policy.mjs';
-import { firmwareFeatures, firmwareIoSelection, firmwareOwnerJobs, firmwareEntryScratch, firmwareOwnerTurn, firmwareInstructionCountArgs, firmwareOwnerTurnFeatures, firmwareFixedSections, firmwareFixedSectionFeatures, firmwareComponents, firmwareUsesScalarPages, firmwareUsesFlashLists, firmwareBlockReuse, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareMachineLibm, firmwareCycleCollector, firmwareCollectorLeaves, firmwareDriverPackages, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
+import { firmwareFeatures, firmwareIoSelection, firmwareOwnerJobs, firmwareEntryScratch, firmwareOwnerTurn, firmwareInstructionCountArgs, firmwareOwnerTurnFeatures, firmwareFixedSections, firmwareFixedSectionFeatures, firmwareComponents, firmwareUsesScalarPages, firmwareUsesFlashLists, flashListsEnabled, firmwareBlockReuse, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareMachineLibm, firmwareCycleCollector, firmwareCollectorLeaves, firmwareDriverPackages, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
 import { firmwareWidgets, firmwareWidgetHeader } from './firmware-widgets.mjs';
 import { firmwareStorage, firmwareStorageHeader, firmwareStoragePartitionCsv } from './firmware-storage.mjs';
 import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
@@ -83,7 +83,7 @@ function firmwarePanicSites({panicSites='device',mode='aot'}) {
 }
 export function parseFirmware(args) {
 	const options={command:'firmware',mode:'aot',opt:'2',console:'uart',coreDebugLevel:'info',cpuFrequency:'highest',usbDfuOnBoot:false,setup:false,testMode:false,panicSites:'device'};
-	const names={'-o':'output','--output':'output','--target':'target','--mode':'mode','--opt':'opt','--console':'console','--core-debug-level':'coreDebugLevel','--cpu-frequency':'cpuFrequency','--performance-profile':'performanceProfile','--icache':'icache','--usb-dfu-on-boot':'usbDfuOnBoot','--panic-sites':'panicSites','--integer-loops':'integerLoops','--async-hot-path':'asyncHotPath','--hardware-loops':'hardwareLoops'};
+	const names={'-o':'output','--output':'output','--target':'target','--mode':'mode','--opt':'opt','--console':'console','--core-debug-level':'coreDebugLevel','--cpu-frequency':'cpuFrequency','--performance-profile':'performanceProfile','--icache':'icache','--usb-dfu-on-boot':'usbDfuOnBoot','--panic-sites':'panicSites','--integer-loops':'integerLoops','--async-hot-path':'asyncHotPath','--hardware-loops':'hardwareLoops','--flash-lists':'flashLists'};
 	const switches={'--setup':'setup','--profile':'profile','--test-mode':'testMode'};
 	const seen=new Set();
 	for(let index=0;index<args.length;index++) {
@@ -106,6 +106,7 @@ export function parseFirmware(args) {
 		if(options.mode!=='aot')throw new Error('--async-hot-path requires --mode aot');
 	}
 	hardwareLoopsEnabled(options.hardwareLoops,options.mode);
+	flashListsEnabled(options.flashLists,options.mode);
 	if(!['0','1','2','3','s','z'].includes(options.opt))throw new Error('--opt must be 0, 1, 2, 3, s, or z');
 	if(!['uart','usb','none'].includes(options.console))throw new Error('--console must be uart, usb, or none');
 	if(!CORE_DEBUG_LEVELS.includes(options.coreDebugLevel))throw new Error('--core-debug-level must be none, error, warn, info, debug, or verbose');
@@ -233,6 +234,7 @@ export async function buildFirmware(options) {
 	if(!fastOnly&&options.integerLoops!==undefined)throw new Error('--integer-loops requires --mode aot');
 	const integerLoops=fastOnly?integerLoopsEnabled(options.integerLoops):undefined;
 	const hardwareLoops=hardwareLoopsEnabled(options.hardwareLoops,mode);
+	const flashLists=flashListsEnabled(options.flashLists,mode);
 	const panicSites=firmwarePanicSites(options);
 	if(options.target!==undefined)firmwareBoard(options.target);
 	if(!['uart','usb','none'].includes(consoleMode))throw new Error('--console must be uart, usb, or none');
@@ -351,7 +353,7 @@ export async function buildFirmware(options) {
 	if(mode==='aot'||features.threading) {
 		run(emitter,[packaged,'--emit-llvm',ir,
 			...(ownershipAudit?['--ownership-proof',ownershipAudit.proof]:[]),
-			...(typed?['--emit-layout',join(directory,layoutHeader)]:[]),...(mode==='aot'?['--emit-registration',app,'--fixed-firmware','--emit-fixed-image',fixedImage,...firmwareInstructionCountArgs(ownerTurn),...(description.fonts?.length?['--asset-root',fontRoot]:[])]:[]),...(fastOnly?integerLoopArgs({report:loopsFile,enabled:integerLoops,fixed:true}):[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
+			...(typed?['--emit-layout',join(directory,layoutHeader)]:[]),...(mode==='aot'?['--emit-registration',app,'--fixed-firmware','--emit-fixed-image',fixedImage,...firmwareInstructionCountArgs(ownerTurn),...(flashLists?['--flash-lists']:[]),...(description.fonts?.length?['--asset-root',fontRoot]:[])]:[]),...(fastOnly?integerLoopArgs({report:loopsFile,enabled:integerLoops,fixed:true}):[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
 		if(mode==='aot')lowering=await readAotLowering(ir,binary);
 		if(fastOnly)loopReport=readLoopReport(await readFile(loopsFile,'utf8'),{llvm:await readLlvmHeader(ir),enabled:integerLoops});
 		await annotateLlvmFile(ir,sourceMap);
@@ -373,7 +375,8 @@ export async function buildFirmware(options) {
 	if(fastOnly && buildOptions.performance.profile!=='speed' && cargoFeatures.includes('packed-records') && firmwareUsesScalarPages(await readFile(ir,'utf8'))) {
 		cargoFeatures.push('scalar-pages');
 	}
-	if(fastOnly && firmwareUsesFlashLists(await readFile(ir,'utf8')))cargoFeatures.push('flash-lists');
+	const keepsLists=fastOnly && firmwareUsesFlashLists(await readFile(ir,'utf8'));
+	if(keepsLists)cargoFeatures.push('flash-lists');
 	const asyncHot=asyncHotPlacement(options,{fastOnly,llvm:fastOnly?await readFile(ir,'utf8'):''});
 	if(asyncHot)cargoFeatures.push('async-hot-path');
 	cargoFeatures.push(...firmwareFixedObjectFeatures(lowering,description.valueOperations));
@@ -477,6 +480,7 @@ export async function buildFirmware(options) {
 	if(mode==='aot')Object.assign(manifest,{nativeDispatch:'fast-only',nativeLayout:prelude?.nativeLayout},lowering);
 	// verify-firmware re-derives the --no-integer-loops control from application.uvm.
 	if(ownershipAudit)manifest.ownershipAudit=ownershipAudit;
+	if(flashLists)manifest.flashLists=true;
 	if(loopReport)manifest.integerLoops=integerLoopSummary(loopReport);
 	const auditPath=join(directory,helperReportFile);
 	if(typed&&fastOnly) {
@@ -534,6 +538,7 @@ export async function buildFirmware(options) {
 		console.log(`Native audit lists ${irGapSites} IR sites to review (${unexplainedIrSites} without a reason), ${linkedGapSites} linked direct sites (${unexplainedGapSites} without a reason) and ${unresolvedTransfers} unresolved transfers in ${helperReportFile}.`);
 	}
 	if(loopReport)console.log(formatLoopReport(loopReport));
+	if(flashLists)console.log(keepsLists?'Constant numeric lists stay in flash.':'No constant numeric lists are worth keeping in flash.');
 	if(manifest.hardwareLoops)console.log(`Hardware loops: ${manifest.hardwareLoops.loops} in ${Object.keys(manifest.hardwareLoops.functions).length} linked functions.`);
 	console.log(`Board: ${board.id}; console: ${consoleMode}${consoleMode==='uart'?` (UART${consoleConfig.port}, TX${consoleConfig.tx}/RX${consoleConfig.rx}, ${consoleConfig.baudRate} baud)`:''}`);
 	const performance=buildOptions.performance;

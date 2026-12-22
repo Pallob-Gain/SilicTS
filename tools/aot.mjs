@@ -242,6 +242,8 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 		const emitLlvm = ['--emit-llvm', ir, '--target-triple', triple,
 			'--emit-layout', join(scratch, layoutHeader),
 			...(options.fixedShape ? ['--fixed-shape'] : []),
+			// Tests only, like the countdown below.
+			...(options.flashLists ? ['--flash-lists'] : []),
 			...(ownershipAudit ? ['--ownership-proof', ownershipAudit.proof] : []),
 			...integerLoopArgs({ report: fastOnly ? loops : undefined, enabled: integerLoops, fixed: fastOnly }),
 			...nativeArgs];
