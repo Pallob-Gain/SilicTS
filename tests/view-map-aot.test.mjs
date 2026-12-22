@@ -113,9 +113,14 @@ test('manual u32 transforms borrow immutable views and preserve aliasing and che
 		console.log(shortOutput().join(','));
 	`, ['2,4,6,8 10','2,4,8,16 15','3,6'], ir => {
 		assert.match(ir, /load float, ptr %packed_addr_/);
-		assert.equal((ir.match(/call void @uvm_aot_packed_windows\(/g) ?? []).length, 3);
-		assert.equal((ir.match(/store float %write_in_\d+,/g) ?? []).length, 3);
-		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 3);
+		// Three transforms and one sum read a view. The transforms and the
+		// setup loop store through a window of their own. Every loop has a strip.
+		assert.equal((ir.match(/call ptr @uvm_aot_machine_view_window\(/g) ?? []).length, 4);
+		assert.equal((ir.match(/call ptr @uvm_aot_numeric_window\(/g) ?? []).length, 4);
+		assert.equal((ir.match(/^strip_start_\d+:/gm) ?? []).length, 5);
+		for (const suffix of ['', '\\.s'])
+			assert.equal((ir.match(new RegExp('store float %write_in_\\d+' + suffix + ',', 'g')) ?? []).length, 4);
+		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 7);
 	}));
 
 test('a packed transform checks output bounds independently after its first store', t =>
@@ -129,15 +134,17 @@ test('a packed transform checks output bounds independently after its first stor
 		console.log(shortOutput().join(','));
 	`, [], (ir, failure) => {
 		assert.match(ir, /store float %write_in_/);
-		// The identical indices can share a comparison only if the pinned
-		// extent is min(input.length, output.length). A miss still reaches
-		// both checked instructions, and reports the store's actual PC.
-		const bounds = /%output_shorter_(\d+) = icmp ult i32 %len_\1, %len_(\d+)\s+%mix_limit_\1 = select i1 %output_shorter_\1, i32 %len_\1, i32 %len_\2\s+store i32 %mix_limit_\1, ptr %byte_len_\2/.exec(ir);
-		assert.ok(bounds, 'both channels constrain the transform extent');
-		const [, store, read] = bounds;
-		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 1);
+		// The strip gate tests the loop limit and both windows, each with its
+		// own length. Outside the strip both accesses keep their own check, so
+		// a miss reports the actual PC of the store.
+		const read = /%byte_window_(\d+) = call ptr @uvm_aot_machine_view_window\(/.exec(ir)?.[1];
+		const store = /%byte_window_(\d+) = call ptr @uvm_aot_numeric_window\(/.exec(ir)?.[1];
+		assert.ok(read && store, 'both channels have a window');
+		assert.equal((ir.match(/%strip_valid_\d+_[123] = icmp ult i32/g) ?? []).length, 3);
+		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 2);
 		for (const pc of [read, store]) {
-			assert.ok(ir.includes('br i1 %byte_inside_' + read + ', label %byte_load_' + pc + ', label %byte_checked_' + pc));
+			assert.ok(ir.includes('br i1 %byte_inside_' + pc + ', label %byte_load_' + pc + ', label %byte_checked_' + pc));
+			assert.match(ir, new RegExp('%byte_limit_' + pc + ' = load i32, ptr %byte_len_' + pc + '\\b'));
 		}
 		assert.equal(failure.function, 'shortOutput');
 		assert.equal(failure.pc, Number(store));
