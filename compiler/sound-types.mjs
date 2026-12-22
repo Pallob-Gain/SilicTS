@@ -183,6 +183,11 @@ export class SoundTypes {
 		}
 		const symbol = description.type && (this.checker.getPropertyOfType(description.type, name) ?? description.type.getProperties().find(property => property.name === name));
 		if (!symbol) return;
+		if (name === 'length' && this.checker.isTupleType(this.checker.getBaseConstraintOfType(description.type) ?? description.type)) {
+			// The length is an int with a value that TypeScript already knows.
+			const { literal } = this.type(this.checker.getTypeOfPropertyOfType(description.type, name));
+			return { value: { kind: 'native', name: 'i32', ...literal !== undefined && { numericMember: literal } }, readonly: true, symbol };
+		}
 		const declarations = symbol.declarations ?? [], declaration = symbol.valueDeclaration ?? declarations[0] ?? at;
 		const getter = declarations.find(ts.isGetAccessorDeclaration), setter = declarations.find(ts.isSetAccessorDeclaration);
 		let value = this.type(this.checker.getTypeOfPropertyOfType(description.type,name) ?? this.checker.getTypeOfSymbolAtLocation(symbol,at ?? declaration),description.substitutions);
@@ -255,6 +260,7 @@ export class SoundTypes {
 	setElement(node) {
 		const projected = this.machine?.inferredSets?.get(node);
 		if (!projected) return;
+		if (projected.slots) return this.element(this.expression(node.arguments[0]));
 		const value = { kind: 'native', name: projected.name };
 		if (!projected.promise) return value;
 		const [element] = this.checker.getTypeArguments(this.checker.getTypeAtLocation(node));
@@ -289,7 +295,8 @@ export class SoundTypes {
 		for (let index=0;index<(node.typeArguments?.length ?? 0);index++) { const parameter=declaration.typeParameters?.[index]; if(parameter) result.set(this.checker.getTypeAtLocation(parameter), this.type(this.checker.getTypeFromTypeNode(node.typeArguments[index]),outer)); }
 		if (ts.isPropertyAccessExpression(node.expression)) {
 			const receiver = this.expression(node.expression.expression, outer, seen), parameters = declaration.parent?.typeParameters ?? [];
-			parameters.forEach((parameter, index) => { const value = ['array', 'tuple'].includes(receiver.kind) ? this.element(receiver) : receiver.args?.[index]; if (value) result.set(this.checker.getTypeAtLocation(parameter), value); });
+			const isList = item => item.kind === 'union' ? item.items.every(isList) : ['array', 'tuple'].includes(item.kind);
+			parameters.forEach((parameter, index) => { const value = isList(receiver) ? this.element(receiver) : receiver.args?.[index]; if (value) result.set(this.checker.getTypeAtLocation(parameter), value); });
 		}
 		for (let index = 0; index < Math.min(node.arguments?.length ?? 0, parameters.length); index++) {
 			const parameter = parameters[index];
@@ -1024,7 +1031,11 @@ export class SoundTypes {
 	// storage for direct callers and function-value compatibility checks.
 	parameterType(type, parameter) {
 		const receiver = this.machine?.callbackReceivers?.get(parameter);
-		if (receiver) return this.expression(receiver);
+		if (receiver) {
+			const list = this.expression(receiver);
+			// A callback sees a tuple as a list of the union of its slots.
+			return list.kind === 'tuple' ? { kind: 'array', items: [this.element(list)], readonly: true } : list;
+		}
 		if (this.machine && parameter && !parameter.type &&
 			(parameter.initializer || this.machine.callbacks?.has(parameter.parent))) {
 			const kind = this.machine.bindings.get(parameter);
@@ -1070,6 +1081,10 @@ export class SoundTypes {
 			sourceType = this.parameterType(sourceType, a.valueDeclaration);
 			let targetType = this.type(this.checker.getTypeOfSymbolAtLocation(b, b.valueDeclaration ?? b.declarations[0]), targetBindings);
 			if (this.machine && b.valueDeclaration?.initializer) targetType = this.parameterType(targetType, b.valueDeclaration);
+			// [1, 2] as const passes 1 | 2 in the width of its slots.
+			const width = this.machine?.callbacks?.has(a.valueDeclaration?.parent) && this.machine.bindings.get(a.valueDeclaration);
+			if (width && width !== 'f64') targetType = this.union((targetType.kind === 'union' ? targetType.items : [targetType])
+				.map(part => part.kind === 'number' && part.literal !== undefined ? { kind: 'native', name: width } : part));
 			const issue = this.assignable(targetType, sourceType, new Set(state), 'contravariant parameter: ');
 			if (issue) return issue;
 		}

@@ -25,7 +25,7 @@ Evidence: [module analysis](../compiler/modules.mjs), [compiler checks and lower
 | Generic type aliases, conditional/mapped types, type queries | Implemented | Type-only use is checked and erased; resulting runtime operations must be supported. |
 | Named type-only imports and exports | Implemented | Erased after type checking. |
 | `let` and `const` declarations | Implemented | Lexical scope, shared captures, and supported imported module initialization. |
-| Object/array destructuring | Partial | Nested binding and assignment patterns, defaults, object/array rest, computed keys and ordered single evaluation. Array patterns support custom synchronous iterables with iterator cleanup; object rest copies enumerable string and supported Symbol keys. See [iterators](iterators-and-generators.md) and [compatibility tests](../tests/language-compatibility.test.mjs). |
+| Object/array destructuring | Partial | Nested binding and assignment patterns, defaults, object/array rest, computed keys and ordered single evaluation. Object patterns read the properties of built-in values. Array patterns support custom synchronous iterables with iterator cleanup; object rest copies enumerable string and supported Symbol keys. See [iterators](iterators-and-generators.md) and the [compatibility](../tests/language-compatibility.test.mjs) and [pattern tests](../tests/pattern-members.test.mjs). |
 | `var` declarations | Not implemented | Use lexical `let`/`const`. |
 | Type assertions, `satisfies`, non-null assertions | Partial | S1a rejects unsafe representation-changing casts; safe upcasts and proved class narrowing remain supported. Assertions do not validate JSON or create native capabilities. Explicit typed unwrap/panic operations belong to S1b. See [source types](sound-types.md). |
 | `enum`, `const enum` | Implemented | Numeric/string/mixed enums, numeric reverse mappings, computed initializers, merged declarations, local enums and source imports/reexports. Const enum members inline and erase. Ambient runtime enum values require an executable implementation. |
@@ -133,7 +133,7 @@ Evidence: [error guide](error-handling.md), [component composition](modules-guid
 
 | Feature | Status | Current scope or missing work |
 | --- | --- | --- |
-| Explicit throws, catches, rethrows, `finally` | Implemented | Includes cross-function propagation and finalizer ordering for supported completions. |
+| Explicit throws, catches, rethrows, `finally` | Implemented | Includes cross-function propagation, catch patterns and finalizer ordering for supported completions. |
 | Error objects | Partial | `new Error`, read-only name/message, identity, and checks; Promise.any exposes AggregateError errors. No arbitrary built-in error constructors, causes, stacks, mutation, or subclasses. |
 | Catching fatal runtime traps | Not implemented | Current policy deliberately bypasses application `catch/finally` for resource limits and fatal driver/runtime failures; host cleanup still runs. |
 | `console.log` and `console.error` | Partial | Supported values and bounded structured logs. No format placeholders, general object inspection, or other console methods. |

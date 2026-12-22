@@ -20,7 +20,8 @@ const typeMasks = new Map([
 import { EqualityLanguage } from './equality.mjs';
 import { BigIntLanguage } from './bigint.mjs';
 import { RegExpLanguage } from './regexp.mjs';
-import { patternMember, sequenceAt, sequenceReference } from './sequence-at.mjs';
+import { patternMember } from './pattern-members.mjs';
+import { sequenceAt, sequenceReference } from './sequence-at.mjs';
 import { machineListSites } from './typed-heap.mjs';
 import { emitNumberCallback, listCounter } from './number-map.mjs';
 import { lowerChain } from './optional-chains.mjs';
@@ -894,10 +895,12 @@ export class LibraryLanguage {
 				if(object)member=this.copyObject(fn,this.op(fn,VALUE.OBJECT,[fn.loadConstant(null,item)],item),value,item,true,excluded);
 				else member=this.op(fn,VALUE.SLICE,[value,fn.loadConstant(index,item),this.undefined(fn,item)],item);
 			} else {
-				const key=object?this.key(fn,item.propertyName??item.name,item):fn.loadConstant(index,item);
-				if(excluded!==undefined)this.op(fn,VALUE.PUSH,[excluded,this.op(fn,this.compiler.collectionLanguage.protocol.protocols?224:VALUE.STRING,[key],item,false)],item);
-				member = projected ? this.op(fn, VALUE.GET, [value, key], item)
-					: object ? patternMember(this, fn, name, item.propertyName ?? item.name, value, key, item) : this.get(fn, value, key, item);
+				const field=item.propertyName??item.name;
+				let key=!object?fn.loadConstant(index,item):ts.isComputedPropertyName(field)?this.key(fn,field,item):undefined;
+				const named=()=>key??=this.key(fn,field,item);
+				if(excluded!==undefined)this.op(fn,VALUE.PUSH,[excluded,this.op(fn,this.compiler.collectionLanguage.protocol.protocols?224:VALUE.STRING,[named()],item,false)],item);
+				member = projected ? this.op(fn, VALUE.GET, [value, named()], item)
+					: object ? patternMember(this, fn, name, field, value, named, item) : this.get(fn, value, key, item);
 			}
 			if(item.initializer) member=this.defaultValue(fn,member,item.initializer,item,this.compiler.primitiveLanguage.kind(item.name));
 			this.bindPattern(fn,item.name,member,constant,item);
@@ -979,9 +982,10 @@ export class LibraryLanguage {
 					continue;
 				}
 				if(!ts.isPropertyAssignment(property)&&!ts.isShorthandPropertyAssignment(property))fn.fail(property,'Destructuring assignments require properties or a final rest target');
-				const key=this.key(fn,property.name);
-				if(excluded!==undefined)this.op(fn,VALUE.PUSH,[excluded,this.op(fn,this.compiler.collectionLanguage.protocol.protocols?224:VALUE.STRING,[key],property,false)],property);
-				this.assignmentElement(fn,ts.isShorthandPropertyAssignment(property)?property.name:property.initializer,()=>this.get(fn,value,key,property),property.objectAssignmentInitializer);
+				let key=ts.isComputedPropertyName(property.name)?this.key(fn,property.name):undefined;
+				const named=()=>key??=this.key(fn,property.name);
+				if(excluded!==undefined)this.op(fn,VALUE.PUSH,[excluded,this.op(fn,this.compiler.collectionLanguage.protocol.protocols?224:VALUE.STRING,[named()],property,false)],property);
+				this.assignmentElement(fn,ts.isShorthandPropertyAssignment(property)?property.name:property.initializer,()=>patternMember(this,fn,pattern,property.name,value,named,property),property.objectAssignmentInitializer);
 			}
 			return;
 		}
@@ -1240,15 +1244,22 @@ export class LibraryLanguage {
 	// method from the value needs an ordinary object in every case.
 	checkMethodOwner(fn, access) {
 		const type = this.receiverType(access);
-		if ((type.isUnion() ? type.types : [type]).some(item => !this.object(item) || this.array(item))) this.failMixed(fn, access, type);
+		if ((type.isUnion() ? type.types : [type]).some(item => !this.object(item) || this.array(item))) this.failMixed(fn, access, this.typeText(type));
 	}
 	receiverType(access) {
 		const { checker } = this.compiler, type = checker.getNonNullableType(checker.getTypeAtLocation(access.expression));
 		return checker.getNonNullableType(checker.getBaseConstraintOfType(type) ?? type);
 	}
 	typeText(type) { return this.compiler.checker.typeToString(type).replace(/\bnumber\b/g, 'f64'); }
-	failMixed(fn, access, type) {
-		fn.fail(access, `${access.name?.text ?? 'An index'} is a built-in operation for some types of this value (${this.typeText(type)}). Narrow the value first, for example with typeof, Array.isArray or instanceof`);
+	failMixed(fn, access, text, name = access.name?.text ?? 'An index') {
+		fn.fail(access, `${name} is a built-in operation for some types of this value (${text}). Narrow the value first, for example with typeof, Array.isArray or instanceof`);
+	}
+	// The type whose own operations read the members of this value.
+	builtinKind(type) {
+		const { collectionLanguage: collections, bufferLanguage: buffers, checker } = this.compiler;
+		return this.string(type) ? 'string' : this.array(type) ? 'array' :
+			type.flags & ts.TypeFlags.BooleanLike ? 'boolean' : checker.isTypeAssignableTo(type, checker.getNumberType()) ? 'number' :
+			collections?.kind(type) ?? (buffers?.isType(type) ? 'buffer' + buffers.kind(type) : undefined);
 	}
 	// A string and an array share their length and index reads. Every other
 	// member of a built-in type is an operation of that one type.
@@ -1256,12 +1267,10 @@ export class LibraryLanguage {
 		const access = ts.isCallExpression(node) ? unwrapValue(node.expression) : node;
 		const named = ts.isPropertyAccessExpression(access);
 		if (!named && !ts.isElementAccessExpression(access)) return;
-		const type = this.receiverType(access), { collectionLanguage: collections, bufferLanguage: buffers, checker } = this.compiler;
-		const kinds = new Set((type.isUnion() ? type.types : [type]).map(item => this.string(item) ? 'string' : this.array(item) ? 'array' :
-			item.flags & ts.TypeFlags.BooleanLike ? 'boolean' : checker.isTypeAssignableTo(item, checker.getNumberType()) ? 'number' :
-			collections?.kind(item) ?? (buffers?.isType(item) ? 'buffer' + buffers.kind(item) : undefined)));
+		const type = this.receiverType(access), { checker } = this.compiler;
+		const kinds = new Set((type.isUnion() ? type.types : [type]).map(item => this.builtinKind(item)));
 		const shared = [...kinds].every(kind => kind === undefined || kind === 'string' || kind === 'array');
-		if (kinds.size > 1 && !shared) this.failMixed(fn, access, type);
+		if (kinds.size > 1 && !shared) this.failMixed(fn, access, this.typeText(type));
 		if (named || !checker.isTypeAssignableTo(checker.getTypeAtLocation(access.argumentExpression), checker.getStringType()) ||
 			!(shared ? ts.isCallExpression(node) && [...kinds].some(Boolean) : kinds.size)) return;
 		const key = checker.getTypeAtLocation(access.argumentExpression), name = key.isStringLiteral() ? key.value : 'name';

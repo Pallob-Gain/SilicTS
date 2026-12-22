@@ -271,6 +271,8 @@ export function resolveNumericSignature(node, signature, tools) {
 		const top = !seen.size;
 		if (!formal || !actual) return;
 		const slot = slots.get(formal);
+		// A number inside a new literal can still have any width.
+		if (slot && isStructure(arg) && actual === checker.getNumberType()) return;
 		if (slot) return fix(slot, annotated(actual), arg, template);
 		if (!(formal.flags & ts.TypeFlags.Object) || !(actual.flags & ts.TypeFlags.Object) || seen.has(formal)) return;
 		seen.add(formal);
@@ -534,19 +536,24 @@ function sharedInput(parameter, formals, node, checker) {
 	}
 }
 
-// The widths of the new records in both({ x: count }, { x: 0.5 }), whose
-// parameters name T itself or a container of T. A written destination of
-// the result and the constraint of T fix the type of these records.
+// The widths of the new values in both({ x: count }, { x: 0.5 }) or in
+// dict({ list: [1, 2] }), whose parameters name T or a container of T. A
+// written destination of the result and the constraint of T fix the type of
+// these values.
 function literalInput(parameter, parameters, node, widths, tools) {
 	const { checker, term, annotated } = tools, rows = [];
-	function collect(value, formal) {
+	function collect(value, formal, open) {
 		value = ts.skipParentheses(value);
 		formal &&= nonNull(formal);
-		if (formal === parameter) return rows.push(value);
+		// A spread gives some values of the list, so a number next to it proves nothing.
+		if (formal === parameter) return (!open || isStructure(value)) && rows.push(value);
 		if (!formal || !(formal.flags & ts.TypeFlags.Object)) return;
 		if (ts.isConditionalExpression(value)) return [value.whenTrue, value.whenFalse].forEach(arm => collect(arm, formal));
-		if (ts.isArrayLiteralExpression(value) && checker.isArrayType(formal))
-			for (const item of value.elements) if (!ts.isSpreadElement(item)) collect(item, checker.getTypeArguments(formal)[0]);
+		if (ts.isArrayLiteralExpression(value) && (checker.isArrayType(formal) || tools.builtins?.isType(formal, 'Iterable')))
+			for (const item of value.elements) if (!ts.isSpreadElement(item))
+				collect(item, checker.getTypeArguments(formal)[0], value.elements.some(ts.isSpreadElement));
+		if (ts.isArrayLiteralExpression(value) && checker.isTupleType(formal) && !value.elements.some(ts.isSpreadElement))
+			for (const [i, item] of value.elements.entries()) collect(item, checker.getTypeArguments(formal)[i]);
 		if (ts.isObjectLiteralExpression(value)) for (const field of value.properties) {
 			const slot = field.name && ts.isPropertyAssignment(field) && formal.getProperty(field.name.text);
 			if (slot) collect(field.initializer, checker.getTypeOfSymbol(slot));
@@ -557,10 +564,10 @@ function literalInput(parameter, parameters, node, widths, tools) {
 		const { type } = rest ? last : parameters[i] ?? {}, formal = type && checker.getTypeFromTypeNode(type);
 		if (formal && !ts.isSpreadElement(arg)) collect(arg, rest ? checker.isArrayType(formal) ? checker.getTypeArguments(formal)[0] : undefined : formal);
 	}
-	if (!rows.some(isStructure)) return;
+	if (!rows.length) return;
 	const written = rows.every(isStructure) && writtenParameter(parameter, node, tools);
 	if (written) return written;
-	if (!rows.every(row => freshWidths(row, widths, { checker, term, annotated }))) return void widths.clear();
+	if (!rows.every(row => freshWidths(row, widths, { checker, term, annotated, mixed: true }))) return void widths.clear();
 	for (const path of widths.keys()) {
 		const slot = JSON.parse(path).reduce((type, key) => {
 			type &&= checker.getNonNullableType(type);

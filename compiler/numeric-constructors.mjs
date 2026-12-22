@@ -91,6 +91,9 @@ export function freshWidths(value, widths, tools, path = []) {
 	const { checker, term, annotated, sources } = tools;
 	value = ts.skipParentheses(value);
 	while (ts.isAsExpression(value) && ts.isConstTypeReference(value.type)) value = ts.skipParentheses(value.expression);
+	// [1, 2] satisfies f64[] names the slots of the literal.
+	if (ts.isSatisfiesExpression(value) && tools.written)
+		return freshWidths(value.expression, widths, { ...tools, term: item => tools.written(item) ?? term(item) }, path);
 	const next = (item, key) => freshWidths(item, widths, tools, key === undefined ? path : [...path, key]);
 	const add = (path, width) => {
 		const key = JSON.stringify(path);
@@ -209,7 +212,7 @@ function specialize(program, projections) {
 function assertType(node, type) {
 	const { parent } = node, key = Object.keys(parent).find(name => name !== 'parent' && parent[name] === node);
 	const assertion = ts.setTextRange(ts.factory.createAsExpression(node, type), node);
-	Object.assign(assertion, { parent, flags: node.flags });
+	Object.assign(assertion, { parent, flags: node.flags, projected: true });
 	Object.assign(node, { parent: assertion });
 	parent[key] = assertion;
 	return () => {

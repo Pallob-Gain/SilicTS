@@ -46,6 +46,22 @@ iterators and custom `Symbol.iterator` methods. An unfinished iterator is closed
 after a fixed-length pattern or an abrupt binding/default failure; rest consumes
 it to completion. Async protocols are used by `for await...of`, not destructuring.
 
+An object pattern reads a built-in value like an ordinary property access. For
+example, `const { size } = map`, `({ length: n } = 'hello')` and
+`const { byteLength, byteOffset } = view` use the operations of `map.size`,
+`'hello'.length` and the view. This applies to strings, arrays, tuples, Map, Set,
+typed arrays, Buffer, DataView, ArrayBuffer, Error and RegExp values in every
+position of a pattern, including parameters, `for...of` heads and `catch`.
+These forms are source errors:
+
+- a member that is a built-in operation for only some types of a union, such as
+  `size` of `Map | Set`; narrow the value first
+- a rest binding of a built-in value
+- a numeric key on a typed array, such as `const { 0: a } = bytes`; use an array
+  pattern or an index
+- a method, such as `const { get } = map`
+- a namespace or constructor, such as `const { PI } = Math`
+
 Native numeric targets retain their checked conversions and exact primitive
 representation. Convert primitive sources explicitly with `Number(value)` before
 assigning them to ordinary `number` variables.

@@ -173,16 +173,20 @@ export class BufferLanguage {
 			if (node.name.text === 'BYTES_PER_ELEMENT' && staticKind < 9) return this.byteWidth(fn, widths[staticKind], node);
 			fn.fail(node, 'Unsupported binary memory constructor property');
 		}
-		const kind = this.kind(this.compiler.checker.getTypeAtLocation(node.expression));
+		return this.member(fn, this.compiler.checker.getTypeAtLocation(node.expression), node.name.text, node, () => fn.expression(node.expression));
+	}
+	// A pattern has evaluated the view already, so read() supplies it.
+	member(fn, type, name, node, read) {
+		const kind = this.kind(type);
 		if (kind === undefined) return undefined;
-		if (node.name.text === 'BYTES_PER_ELEMENT' && kind === 12) {
-			this.use(fn, node); fn.expression(node.expression);
-			return this.byteWidth(fn, primitiveWidths[this.packedKind(this.compiler.checker.getTypeAtLocation(node.expression), node) - 1], node);
+		if (name === 'BYTES_PER_ELEMENT' && kind === 12) {
+			this.use(fn, node); read();
+			return this.byteWidth(fn, primitiveWidths[this.packedKind(type, node) - 1], node);
 		}
-		if (node.name.text === 'BYTES_PER_ELEMENT' && kind < 9) { this.use(fn, node); fn.expression(node.expression); return this.byteWidth(fn, widths[kind], node); }
-		const op = { length: 3, byteLength: 4, byteOffset: 5, buffer: 6 }[node.name.text];
+		if (name === 'BYTES_PER_ELEMENT' && kind < 9) { this.use(fn, node); read(); return this.byteWidth(fn, widths[kind], node); }
+		const op = { length: 3, byteLength: 4, byteOffset: 5, buffer: 6 }[name];
 		if (op === undefined || (kind === 11 && op !== 4) || (kind === 9 && op === 3)) fn.fail(node, 'Unsupported binary memory property');
-		return this.op(fn, op, [fn.expression(node.expression)], node);
+		return this.op(fn, op, [read()], node);
 	}
 	reference(fn, node) {
 		node = unwrap(node);

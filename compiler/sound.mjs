@@ -296,6 +296,13 @@ class SoundValidator {
 		}
 		this.error(node, SOUND_CODES.unsupported, 'This machine numeric conversion or constant requires runtime support that is not available yet');
 	}
+	// const [a] = [...list, 1]: TypeScript gives such a slot no type.
+	readsSpread(node) {
+		let declaration = this.checker.getSymbolAtLocation(node)?.valueDeclaration;
+		while (declaration && ts.isBindingElement(declaration)) declaration = declaration.parent.parent;
+		const source = declaration?.initializer && ts.isBindingPattern(declaration.name) && ts.skipParentheses(declaration.initializer);
+		return !!source && ts.isArrayLiteralExpression(source) && source.elements.some(ts.isSpreadElement);
+	}
 	visit(node) {
 		const parent = node.parent;
 		if (this.options.numerics === 'machine') this.pendingNumericApi(node);
@@ -312,7 +319,8 @@ class SoundValidator {
 			return;
 		}
 		if (ts.isExpressionNode(node) && !this.isDeclarationName(node) && this.typeAt(node).kind === 'any' && !this.untypedTarget(node) && !(ts.isYieldExpression(node) && ts.isExpressionStatement(node.parent)))
-			this.error(node, SOUND_CODES.any, 'Inferred any is not supported; declare a concrete type or an explicit union');
+			this.error(node, SOUND_CODES.any, this.readsSpread(node) ? 'A pattern cannot read a position after a spread. Store the new list in a variable first, for example const list = [...items]' :
+				'Inferred any is not supported; declare a concrete type or an explicit union');
 		if(ts.isExpressionNode(node) && !this.isDeclarationName(node) && !(ts.isYieldExpression(node) && ts.isExpressionStatement(parent))){const issue=this.types.unknownValue(this.types.expression(node));if(issue)this.error(node,SOUND_CODES.unknown,'Unresolved executable type ('+issue+'): unknown is not supported; provide a concrete type, a resolved generic or an explicit union');}
 		if((ts.isVariableDeclaration(node)||ts.isPropertyDeclaration(node)||ts.isParameter(node)) && node.name){const issue=this.types.unknownValue(this.typeAt(node.name));if(issue)this.error(node.name,SOUND_CODES.unknown,'Unresolved binding type ('+issue+'): unknown is not supported; provide a concrete type, a resolved generic or an explicit union');}
 		if ((ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node) || ts.isParameter(node)) && node.exclamationToken && !isProjectedCatchBinding(node))
@@ -568,6 +576,9 @@ class SoundValidator {
 			if (issue) this.error(target, SOUND_CODES.assignment, context + ': ' + issue);
 			return;
 		}
+		// [[key]] = map throws if the map is empty, before it writes key.
+		if (array && source.kind === 'union')
+			source = this.types.union(source.items.filter(item => item.kind !== 'undefined' && item.kind !== 'null'));
 		const elements = array ? target.elements : target.properties;
 		for (const [index, element] of elements.entries()) {
 			if (ts.isOmittedExpression(element)) continue;
@@ -714,7 +725,8 @@ class SoundValidator {
 				return !owner.type && ts.isCallExpression(owner.parent) && structuredCalls.has(owner.parent);
 			}
 			if (!ts.isParenthesizedExpression(parent) && !ts.isArrayLiteralExpression(parent) && !ts.isObjectLiteralExpression(parent) &&
-				!ts.isPropertyAssignment(parent) && !ts.isConditionalExpression(parent) && !ts.isAsExpression(parent)) return false;
+				!ts.isPropertyAssignment(parent) && !ts.isConditionalExpression(parent) && !ts.isAsExpression(parent) &&
+				!(ts.isBinaryExpression(parent) && ['??', '||', '&&'].includes(ts.tokenToString(parent.operatorToken.kind)))) return false;
 		}
 		return false;
 	}
@@ -1301,7 +1313,8 @@ class SoundValidator {
 	}
 	checkDirectTdz(node) {
 		const declaration = this.types.symbol(node)?.valueDeclaration;
-		if (!declaration || !ts.isVariableDeclaration(declaration) || !(declaration.parent.flags & ts.NodeFlags.BlockScoped)) return;
+		if (!declaration || !ts.isVariableDeclaration(declaration) || isProjectedCatchBinding(declaration) ||
+			!(declaration.parent.flags & ts.NodeFlags.BlockScoped)) return;
 		if (node.getSourceFile() !== declaration.getSourceFile() || functionOwner(node) !== functionOwner(declaration)) return;
 		if (node.getStart() < declaration.getEnd() && !this.insideNestedFunction(node, declaration))
 			this.error(node, SOUND_CODES.initialization, 'Read before initialization; move this access after the declaration');
