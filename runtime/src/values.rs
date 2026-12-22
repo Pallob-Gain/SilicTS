@@ -1197,6 +1197,9 @@ impl Registry {
     #[cfg(feature = "reuse-json-block")]
     const JSON_SPARE_SLOTS: usize =
         if cfg!(any(not(target_os = "espidf"), feature = "json-decode")) { 512 } else { 256 } / VALUE_BYTES;
+    #[cfg(all(test, feature = "reuse-json-block"))]
+    pub(super) fn json_spare_ready(&self) -> bool { self.json_spare.is_some() }
+
     #[cfg(feature = "reuse-json-block")]
     pub(super) fn recycle_json(&mut self, mut object: Rc<RefCell<Object>>) {
         if self.json_spare.is_some()

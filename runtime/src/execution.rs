@@ -440,6 +440,16 @@ impl Machine<'_> {
         Ok(destination)
     }
 
+    /// Store a record in a slot that may hold the last reference to the
+    /// previous JSON result. Only retire that one after validation.
+    #[cfg(feature = "reuse-json-block")]
+    fn replace_record(&mut self, destination: usize, value: Value) -> Result<()> {
+        if let Some(Value::Object(old)) = self.assignment_slot(destination, &value)?.replace(value) {
+            self.native.values.recycle_json(old);
+        }
+        Ok(())
+    }
+
     // The source slot is never read, overwritten or suspended again. Its
     // original byte charge stays in register_strings through frame exit.
     // The destination still incurs the exact same charge and checks as a copy.
@@ -447,8 +457,7 @@ impl Machine<'_> {
         let value = self.registers[source].take().expect("checked move source");
         match self.assignment_slot(destination, &value) {
             Ok(slot) => {
-                // A successful owned move can be the last reference to the
-                // previous JSON result. Only retire it after validation.
+                // This can also drop the last reference to a JSON result.
                 #[cfg(feature = "reuse-json-block")]
                 if matches!(slot, Some(Value::Object(_))) && matches!(value, Value::Object(_)) {
                     if let Some(Value::Object(old)) = slot.replace(value) {
@@ -2944,6 +2953,15 @@ impl Machine<'_> {
                         return Ok(());
                     }
                 }
+                // A receiver copy often outlives its record by one iteration.
+                // Its replacement is then what drops the previous result.
+                #[cfg(feature = "reuse-json-block")]
+                if let (Value::Object(root), Some(Value::Object(old))) = (source, registers[a].as_ref()) {
+                    if Rc::strong_count(old) == 1 && !Rc::ptr_eq(root, old) {
+                        let value = Value::Object(Rc::clone(root));
+                        return self.replace_record(a, value);
+                    }
+                }
                 frame_arena::copy_owner(source, registers[a].as_ref())
             }
             4 => {
@@ -4081,6 +4099,43 @@ mod accounting_tests {
             assert!(matches!(&m.registers[5], Some(Value::Primitive(7, bits)) if bits.0 == wide));
             m.value_operation(5, 7, (1 << 16) | 2).unwrap();
             assert!(matches!(&m.registers[5], Some(Value::Undefined)));
+        });
+    }
+
+    // A receiver copy keeps the previous result alive past the next parse.
+    // Its replacement then retires the record, unless something still holds it.
+    #[cfg(feature = "reuse-json-block")]
+    #[test]
+    fn receiver_copies_retire_the_previous_json_result() {
+        let mut native = NativeState::default();
+        with_accounting_machine(&mut native, &[], |m| {
+            let mut retired = None;
+            let mut kept = Vec::new();
+            for i in 0..12 {
+                m.assign(0, Value::String(format!(r#"{{"id":{i},"name":"n{i}"}}"#).into())).unwrap();
+                assert_eq!(m.json_native::<129>(1, 0, 0), OK);
+                m.operation::<3>(2, 1, aot::MOVE_OWNED).unwrap();
+                let Some(Value::Object(new)) = m.registers[2].clone() else { panic!() };
+                let old = m.registers[3].clone();
+                let address = match &old { Some(Value::Object(old)) => Some(Rc::as_ptr(old)), _ => None };
+                // Every third result escapes and must keep its own contents.
+                let escapes = i % 3 == 0;
+                if escapes { kept.push((i - 1, old.clone())); }
+                drop(old);
+                if let Some(expected) = retired.take() { assert_eq!(Rc::as_ptr(&new), expected); }
+                drop(new);
+                m.operation::<3>(3, 2, 0).unwrap();
+                m.operation::<3>(3, 3, 0).unwrap();
+                m.operation::<3>(3, 2, 0).unwrap();
+                assert_eq!(m.native.values.json_spare_ready(), !escapes);
+                if !escapes { retired = address; }
+                let text = m.native.values.operation(128, &[m.registers[3].as_ref().unwrap()], 0).unwrap();
+                assert_eq!(text, Value::String(format!(r#"{{"id":{i},"name":"n{i}"}}"#).into()));
+            }
+            for (i, value) in kept.into_iter().skip(1) {
+                let text = m.native.values.operation(128, &[value.as_ref().unwrap()], 0).unwrap();
+                assert_eq!(text, Value::String(format!(r#"{{"id":{i},"name":"n{i}"}}"#).into()));
+            }
         });
     }
 
