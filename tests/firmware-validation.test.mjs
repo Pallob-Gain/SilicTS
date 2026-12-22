@@ -165,7 +165,7 @@ test('firmware validates complete native pin ownership and display configuration
 test('firmware distinguishes explicit touch, display-only and omitted touch pin ownership',()=>{
 	const hosyond=()=>({...application(),target:'hosyond-esp32s3-2.8cap',touch:null,
 		buses:[{kind:'spi',port:2,pins:{sck:12,mosi:11,miso:13},frequencyHz:0}],
-		display:{driver:'ili9341',width:240,height:320,connection:{kind:'spi',bus:0,cs:10,dc:46,reset:null,frequencyHz:20000000,mode:0}}});
+		display:{driver:'ili9341',width:240,height:320,rotation:0,connection:{kind:'spi',bus:0,cs:10,dc:46,reset:null,frequencyHz:20000000,mode:0}}});
 	const pins=[15,16,17,18],controllers=[{kind:'i2c',port:0}];
 	assert.doesNotThrow(()=>validateFirmwareHardware({application:hosyond()},{claimedPins:pins,claimedControllers:controllers}));
 	assert.throws(()=>validateFirmwareHardware({application:hosyond()},{claimedPins:[45]}),/conflicts/,'backlight remains display-owned');

@@ -1092,7 +1092,6 @@ mod tests {
             audio: None,
             board_policy: None,
             touch: None,
-            touch_explicit: false,
             target: "desktop".into(),
             chip: "desktop".into(),
             revision: "1".into(),
@@ -1229,14 +1228,15 @@ mod tests {
     }
     #[test]
     fn encoder_descriptor_claims_both_pins_and_shared_controllers() {
+        let policy = crate::tests_package::board_policy(&hardware());
         let good = encoder_hardware();
-        good.validate(0, 2).unwrap();
+        policy.validate(&good, 0, 2).unwrap();
         let mut bad = good.clone();
         bad.peripherals[2].pin_b = Some(4);
-        assert!(bad.validate(0, 2).is_err());
+        assert!(policy.validate(&bad, 0, 2).is_err());
         let mut bad = good.clone();
         bad.peripherals[2].pin_b = None;
-        assert!(bad.validate(0, 2).is_err());
+        assert!(policy.validate(&bad, 0, 2).is_err());
         let mut bad = good.clone();
         bad.peripherals.push(Peripheral {
             pin: 20,
@@ -1244,7 +1244,7 @@ mod tests {
             ..hardware().peripherals[4].clone()
         });
         assert!(
-            bad.validate(0, 2).is_err(),
+            policy.validate(&bad, 0, 2).is_err(),
             "second RMT pair slot is reserved"
         );
         let mut bad = good.clone();
@@ -1253,12 +1253,12 @@ mod tests {
             ..hardware().peripherals[2].clone()
         });
         assert!(
-            bad.validate(0, 2).is_err(),
+            policy.validate(&bad, 0, 2).is_err(),
             "ordinary PCNT shares the encoder unit pool"
         );
         let mut bad = good;
         bad.peripherals[4].frequency = 1234;
-        assert!(bad.validate(0, 2).is_err());
+        assert!(policy.validate(&bad, 0, 2).is_err());
     }
     #[test]
     fn encoder_loopback_counts_signed_x4_edges_and_swapped_phases() {
@@ -1510,26 +1510,27 @@ mod tests {
     }
     #[test]
     fn descriptor_validation_rejects_conflicts_and_unsupported_channels() {
+        let policy = crate::tests_package::board_policy(&hardware());
         let good = hardware();
-        good.validate(0, 2).unwrap();
+        policy.validate(&good, 0, 2).unwrap();
         let mut bad = good.clone();
         bad.peripherals[0].pin = 4;
-        assert!(bad.validate(0, 2).is_err());
+        assert!(policy.validate(&bad, 0, 2).is_err());
         let mut bad = good.clone();
         bad.peripherals[1].channel = 4;
-        assert!(bad.validate(0, 2).is_err());
+        assert!(policy.validate(&bad, 0, 2).is_err());
         let mut bad = good.clone();
         bad.peripherals[1].frequency = 1;
-        assert!(bad.validate(0, 2).is_err());
+        assert!(policy.validate(&bad, 0, 2).is_err());
         let mut bad = good.clone();
         bad.peripherals[3].initial_duty = f64::NAN;
-        assert!(bad.validate(0, 2).is_err());
+        assert!(policy.validate(&bad, 0, 2).is_err());
         let mut bad = good.clone();
         bad.interrupts[0].gpio = 1;
-        assert!(bad.validate(0, 2).is_err());
+        assert!(policy.validate(&bad, 0, 2).is_err());
         let mut bad = good.clone();
         bad.interrupts.push(bad.interrupts[0].clone());
-        assert!(bad.validate(0, 2).is_err());
+        assert!(policy.validate(&bad, 0, 2).is_err());
     }
     #[test]
     fn gpio_edges_filter_debounce_and_bound_pending_work() {

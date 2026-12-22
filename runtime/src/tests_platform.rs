@@ -78,7 +78,6 @@ fn application(throws: bool) -> Package {
         audio: None,
         board_policy: None,
         touch: None,
-        touch_explicit: false,
         peripherals: Vec::new(),
         interrupts: Vec::new(),
         target: "desktop".into(),

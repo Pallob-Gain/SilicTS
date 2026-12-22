@@ -210,8 +210,6 @@ export function selectedDriverHeader(display, board) {
 		UVM_SELECTED_DISPLAY_HEIGHT: driver.geometry.nativeHeight,
 		UVM_SELECTED_DISPLAY_EXACT: Number(driver.geometry.exact),
 		UVM_SELECTED_DISPLAY_REVERSE_AXES: Number(native.reverseAxes ?? false),
-		UVM_SELECTED_DISPLAY_LEGACY_MIRROR_X: Number(native.legacyMirrorX ?? false),
-		UVM_SELECTED_DISPLAY_LEGACY_BGR: Number(native.legacyBgr ?? false),
 		UVM_BOARD_DISPLAY_PORT: spi?.bus.port ?? -1,
 		UVM_BOARD_DISPLAY_SCK: spi?.bus.pins.sck ?? -1,
 		UVM_BOARD_DISPLAY_MOSI: spi?.bus.pins.mosi ?? -1,

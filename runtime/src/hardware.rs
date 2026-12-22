@@ -3,7 +3,6 @@
 
 use super::{add_string_storage, json_string, Reader, Result};
 pub use crate::storage_config::{DriveConfig, DriveConnection, FlashPartition};
-use std::collections::BTreeSet;
 use std::fmt::Write;
 
 #[derive(Clone, Debug)]
@@ -60,11 +59,10 @@ pub struct Display {
     pub width: usize,
     pub height: usize,
     pub connection: Connection,
-    /// Absent for UVM1..16; hosts retain their original orientation policy.
-    pub orientation: Option<DisplayOrientation>,
+    pub orientation: DisplayOrientation,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DisplayOrientation {
     pub rotation: u16,
     /// Native portrait calibration, applied before rotation by the platform.
@@ -84,8 +82,6 @@ pub enum TouchConnection {
         reset: Option<usize>,
         interrupt: Option<usize>,
     },
-    /// Decode-only compatibility for the implicit controller in UVM1..15.
-    LegacyOnboard,
 }
 
 #[derive(Clone, Debug)]
@@ -94,7 +90,7 @@ pub struct Touch {
     pub(crate) fixed_connection: bool,
     pub driver: String,
     pub connection: TouchConnection,
-    /// Raw-controller calibration, before display rotation. Absent in UVM1..19.
+    /// Raw-controller calibration, before display rotation. Identity is absent.
     pub orientation: Option<TouchOrientation>,
 }
 
@@ -111,7 +107,7 @@ pub struct TouchOrientation {
     pub swap_xy: bool,
 }
 
-/// Complete physical configuration for a host, including legacy board defaults.
+/// Complete physical configuration for a host.
 #[derive(Clone, Debug)]
 pub struct ResolvedTouch {
     pub driver: String,
@@ -131,14 +127,12 @@ pub struct Hardware {
     pub gpios: Vec<Gpio>,
     pub display: Option<Display>,
     pub touch: Option<Touch>,
-    /// UVM16 distinguishes an explicit absence from older board-default input.
-    pub touch_explicit: bool,
     pub uarts: Vec<Uart>,
     pub peripherals: Vec<super::peripherals::Peripheral>,
     pub interrupts: Vec<super::peripherals::GpioInterrupt>,
     pub drives: Vec<DriveConfig>,
     pub audio: Option<crate::audio::Config>,
-    /// UVM26 frozen board/driver metadata, parsed only during package loading.
+    /// Frozen board/driver metadata, parsed only during package loading.
     pub board_policy: Option<Box<crate::board_policy::BoardPolicy>>,
 }
 
@@ -147,13 +141,8 @@ fn optional_pin(value: usize) -> Option<usize> {
 }
 
 impl Hardware {
-    pub(super) fn read<const CHECK_HARDWARE: bool>(
-        reader: &mut Reader<'_>,
-        strings: &mut usize,
-        widgets: usize,
-        version: usize,
-        functions: usize,
-    ) -> Result<Self> {
+    /// `read_display_orientation` replaces the default orientation.
+    pub(super) fn read(reader: &mut Reader<'_>, strings: &mut usize) -> Result<Self> {
         let target = reader.string()?;
         let chip = reader.string()?;
         let revision = reader.string()?;
@@ -215,30 +204,28 @@ impl Hardware {
                     width,
                     height,
                     connection,
-                    orientation: None,
+                    orientation: DisplayOrientation::default(),
                 })
             }
             _ => return Err("display presence must be 0 or 1".into()),
         };
         let mut uarts = Vec::new();
-        if version >= 3 {
-            for _ in 0..reader.count(3, "UART resources")? {
-                uarts.push(Uart {
-                    port: reader.u8()?,
-                    tx: reader.u16()?,
-                    rx: reader.u16()?,
-                    baud_rate: reader.u32()?,
-                    data_bits: reader.u8()?,
-                    parity: reader.u8()?,
-                    stop_bits: reader.u8()?,
-                    on_readable: match reader.u16()? {
-                        65535 => None,
-                        function => Some(function),
-                    },
-                });
-            }
+        for _ in 0..reader.count(3, "UART resources")? {
+            uarts.push(Uart {
+                port: reader.u8()?,
+                tx: reader.u16()?,
+                rx: reader.u16()?,
+                baud_rate: reader.u32()?,
+                data_bits: reader.u8()?,
+                parity: reader.u8()?,
+                stop_bits: reader.u8()?,
+                on_readable: match reader.u16()? {
+                    65535 => None,
+                    function => Some(function),
+                },
+            });
         }
-        let mut hardware = Self {
+        Ok(Self {
             target,
             chip,
             revision,
@@ -246,27 +233,13 @@ impl Hardware {
             gpios,
             display,
             touch: None,
-            touch_explicit: version >= 16,
             uarts,
             peripherals: Vec::new(),
             interrupts: Vec::new(),
             drives: Vec::new(),
             audio: None,
             board_policy: None,
-        };
-        if version < 16 && hardware.uses_onboard_display() {
-            add_string_storage(strings, "ft6336g".len())?;
-            hardware.touch = Some(Touch {
-                fixed_connection: false,
-                driver: "ft6336g".into(),
-                connection: TouchConnection::LegacyOnboard,
-                orientation: None,
-            });
-        }
-        if CHECK_HARDWARE && version < 26 {
-            hardware.validate(widgets, functions)?;
-        }
-        Ok(hardware)
+        })
     }
 
     // Out of line so verify-firmware can tell a linked reader from a fixed_sections stub.
@@ -295,17 +268,12 @@ impl Hardware {
             }
             _ => return Err("touch presence must be 0 or 1".into()),
         };
-        self.touch_explicit = true;
         Ok(())
     }
 
     // Out of line so verify-firmware can tell a linked reader from a fixed_sections stub.
     #[cfg_attr(target_os = "espidf", inline(never))]
-    pub(super) fn read_touch_orientation(
-        &mut self,
-        reader: &mut Reader<'_>,
-        generic: bool,
-    ) -> Result<()> {
+    pub(super) fn read_touch_orientation(&mut self, reader: &mut Reader<'_>) -> Result<()> {
         let flags = reader.u8()?;
         if flags & !7 != 0 {
             return Err("touch orientation has reserved flags".into());
@@ -314,15 +282,8 @@ impl Hardware {
             let touch = self
                 .touch
                 .as_mut()
-                .filter(|touch| {
-                    (generic || touch.driver == "ft6336g")
-                        && matches!(touch.connection, TouchConnection::I2c { .. })
-                })
-                .ok_or(if generic {
-                    "touch orientation requires physical I2C touch"
-                } else {
-                    "touch orientation requires physical FT6336G touch"
-                })?;
+                .filter(|touch| matches!(touch.connection, TouchConnection::I2c { .. }))
+                .ok_or("touch orientation requires physical I2C touch")?;
             touch.orientation = Some(TouchOrientation {
                 mirror_x: flags & 1 != 0,
                 mirror_y: flags & 2 != 0,
@@ -351,24 +312,15 @@ impl Hardware {
                     _ => Err("display orientation Boolean must be 0 or 1".into()),
                 }
             }
-            display.orientation = Some(DisplayOrientation {
+            display.orientation = DisplayOrientation {
                 rotation: reader.u16()? as u16,
                 mirror_x: boolean(reader)?,
                 mirror_y: boolean(reader)?,
                 color_order: reader.u8()?,
                 invert_color: boolean(reader)?,
-            });
+            };
         }
         Ok(())
-    }
-
-    fn uses_onboard_display(&self) -> bool {
-        self.target == "hosyond-esp32s3-2.8cap"
-            && self.display.as_ref().is_some_and(|display| {
-                display.driver == "ili9341"
-                    && matches!(&display.connection, Connection::Spi {bus, cs: Some(10), dc: 46, reset: None, ..}
-                        if self.buses.get(*bus).is_some_and(|bus| bus.kind == 0 && bus.port == 2 && bus.pin_a == 12 && bus.pin_b == 11 && bus.pin_c == Some(13)))
-            })
     }
 
     pub fn resolved_touch(&self) -> Result<Option<ResolvedTouch>> {
@@ -377,7 +329,7 @@ impl Hardware {
         };
         match &touch.connection {
             TouchConnection::Virtual
-                if touch.fixed_connection || touch.driver == "virtual"
+                if touch.fixed_connection
                     || self.board_policy.as_ref().is_some_and(|policy| {
                         policy.driver(1).is_some_and(|driver| {
                             driver.transport == 0 && driver.id == touch.driver
@@ -391,7 +343,7 @@ impl Hardware {
                 address,
                 reset,
                 interrupt,
-            } if touch.fixed_connection || touch.driver == "ft6336g" || self.board_policy.is_some() => {
+            } if touch.fixed_connection || self.board_policy.is_some() => {
                 let bus = self
                     .buses
                     .get(*bus)
@@ -407,266 +359,15 @@ impl Hardware {
                     orientation: touch.orientation,
                 }))
             }
-            TouchConnection::LegacyOnboard
-                if !self.touch_explicit
-                    && touch.driver == "ft6336g"
-                    && self.uses_onboard_display() =>
-            {
-                Ok(Some(ResolvedTouch {
-                    driver: touch.driver.clone(),
-                    bus: Bus {
-                        kind: 1,
-                        port: 0,
-                        pin_a: 16,
-                        pin_b: 15,
-                        pin_c: None,
-                        frequency: 400_000,
-                    },
-                    address: 0x38,
-                    reset: Some(18),
-                    interrupt: Some(17),
-                    orientation: None,
-                }))
-            }
             _ => Err("touch driver and connection are incompatible".into()),
         }
     }
 
     pub(super) fn validate(&self, widgets: usize, functions: usize) -> Result<()> {
-        if let Some(policy) = &self.board_policy {
-            return policy.validate(self, widgets, functions);
-        }
-        let desktop = match (
-            self.target.as_str(),
-            self.chip.as_str(),
-            self.revision.as_str(),
-        ) {
-            ("desktop", "desktop", "1") => true,
-            ("uvm-esp32s3-reference", "esp32s3", "1") => false,
-            ("hosyond-esp32s3-2.8cap", "esp32s3", "1") => false,
-            _ => return Err("unsupported target, chip, or board revision".into()),
-        };
-        let mut used_pins = BTreeSet::new();
-        let mut claim_pin = |pin: usize| -> Result<()> {
-            let available = if desktop {
-                pin <= 63
-            } else if self.target == "hosyond-esp32s3-2.8cap" {
-                [
-                    1, 2, 3, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 21, 38, 39, 40, 41, 42, 43, 44,
-                    45, 46, 47, 48,
-                ]
-                .contains(&pin)
-            } else {
-                (pin <= 21 || (38..=48).contains(&pin)) && ![0, 3, 19, 20, 45, 46].contains(&pin)
-            };
-            if !available {
-                return Err(format!(
-                    "GPIO {pin} is unavailable or reserved on {}",
-                    self.target
-                ));
-            }
-            if !used_pins.insert(pin) {
-                return Err(format!("GPIO {pin} is assigned to multiple resources"));
-            }
-            Ok(())
-        };
-        let mut ports = BTreeSet::new();
-        for bus in &self.buses {
-            if !ports.insert((bus.kind, bus.port)) {
-                return Err("duplicate peripheral bus controller".into());
-            }
-            match bus.kind {
-                0 if matches!(bus.port, 2 | 3) && bus.frequency == 0 => {}
-                1 if bus.port <= 1
-                    && bus.pin_c.is_none()
-                    && (1..=1_000_000).contains(&bus.frequency) => {}
-                _ => return Err("invalid SPI/I2C controller or bus configuration".into()),
-            }
-            claim_pin(bus.pin_a)?;
-            claim_pin(bus.pin_b)?;
-            if let Some(pin) = bus.pin_c {
-                claim_pin(pin)?;
-            }
-        }
-        for gpio in &self.gpios {
-            if gpio.direction > 1 || gpio.pull > 2 {
-                return Err("invalid GPIO direction or pull".into());
-            }
-            if gpio.direction == 0 && gpio.initial != (gpio.pull == 1) {
-                return Err("input GPIO initial value must match its pull configuration".into());
-            }
-            if gpio.direction == 1 && gpio.pull != 0 {
-                return Err("output GPIO cannot have an input pull configuration".into());
-            }
-            claim_pin(gpio.pin)?;
-        }
-        for uart in &self.uarts {
-            if uart.port > 2
-                || !(1..=5_000_000).contains(&uart.baud_rate)
-                || !(5..=8).contains(&uart.data_bits)
-                || uart.parity > 2
-                || !matches!(uart.stop_bits, 1 | 2)
-            {
-                return Err("invalid UART controller or serial configuration".into());
-            }
-            if !ports.insert((2, uart.port)) {
-                return Err("duplicate UART controller".into());
-            }
-            if uart
-                .on_readable
-                .is_some_and(|function| function >= functions)
-            {
-                return Err("invalid UART onReadable function".into());
-            }
-            claim_pin(uart.tx)?;
-            claim_pin(uart.rx)?;
-        }
-        for peripheral in &self.peripherals {
-            claim_pin(peripheral.pin)?;
-            if let Some(pin) = peripheral.pin_b {
-                claim_pin(pin)?;
-            }
-        }
-        super::peripherals::validate(self, functions)?;
-        if self.display.is_some() != (widgets != 0) {
-            return Err("display must be present exactly when widgets are present".into());
-        }
-        if let Some(display) = &self.display {
-            if let Some(orientation) = display.orientation {
-                if !matches!(orientation.rotation, 0 | 90 | 180 | 270) {
-                    return Err("display rotation must be 0, 90, 180, or 270 degrees".into());
-                }
-                if orientation.color_order > 1 {
-                    return Err("display color order must be RGB or BGR".into());
-                }
-                let swapped = matches!(orientation.rotation, 90 | 270);
-                let dimensions = match display.driver.as_str() {
-                    "st7789" => {
-                        let (width, height) = if swapped { (320, 240) } else { (240, 320) };
-                        (1..=width).contains(&display.width)
-                            && (1..=height).contains(&display.height)
-                    }
-                    "ili9341" => {
-                        (display.width, display.height)
-                            == if swapped { (320, 240) } else { (240, 320) }
-                    }
-                    "ssd1306" => !swapped,
-                    _ => true,
-                };
-                if !dimensions {
-                    return Err("display dimensions are unsupported for its rotation".into());
-                }
-            }
-            let dimensions = match display.driver.as_str() {
-                "virtual" if desktop => {
-                    (1..=4096).contains(&display.width) && (1..=4096).contains(&display.height)
-                }
-                "st7789" => {
-                    display.width > 0
-                        && display.height > 0
-                        && display.width <= 320
-                        && display.height <= 320
-                        && (display.width <= 240 || display.height <= 240)
-                }
-                "ili9341" => matches!((display.width, display.height), (240, 320) | (320, 240)),
-                "ssd1306" => display.width == 128 && matches!(display.height, 32 | 64),
-                _ => return Err("unsupported display driver for target".into()),
-            };
-            if !dimensions {
-                return Err("display dimensions are unsupported by its driver".into());
-            }
-            match &display.connection {
-                Connection::Virtual if desktop => {}
-                Connection::Spi {
-                    bus,
-                    cs,
-                    dc,
-                    reset,
-                    frequency,
-                    mode,
-                } if matches!(display.driver.as_str(), "st7789" | "ili9341") => {
-                    if self.buses.get(*bus).is_none_or(|bus| bus.kind != 0) {
-                        return Err("display references an invalid SPI bus".into());
-                    }
-                    if !(1..=80_000_000).contains(frequency) || *mode > 3 {
-                        return Err("invalid display SPI frequency or mode".into());
-                    }
-                    if let Some(pin) = cs {
-                        claim_pin(*pin)?;
-                    }
-                    claim_pin(*dc)?;
-                    if let Some(pin) = reset {
-                        claim_pin(*pin)?;
-                    }
-                    if self.uses_onboard_display() {
-                        claim_pin(45)?;
-                    }
-                }
-                Connection::I2c {
-                    bus,
-                    address,
-                    reset,
-                } if display.driver == "ssd1306" => {
-                    if self.buses.get(*bus).is_none_or(|bus| bus.kind != 1) {
-                        return Err("display references an invalid I2C bus".into());
-                    }
-                    if !(0x08..=0x77).contains(address) {
-                        return Err("invalid I2C device address".into());
-                    }
-                    if let Some(pin) = reset {
-                        claim_pin(*pin)?;
-                    }
-                }
-                _ => return Err("display driver and connection are incompatible".into()),
-            }
-        }
-        if let Some(touch) = &self.touch {
-            let display = self.display.as_ref().ok_or("touch requires a display")?;
-            if touch.orientation.is_some_and(|orientation| {
-                orientation.mirror_x || orientation.mirror_y || orientation.swap_xy
-            }) && (touch.driver != "ft6336g"
-                || !matches!(touch.connection, TouchConnection::I2c { .. }))
-            {
-                return Err("touch orientation requires physical FT6336G touch".into());
-            }
-            if touch.driver == "virtual" {
-                if !desktop || !matches!(touch.connection, TouchConnection::Virtual) {
-                    return Err("virtual touch requires desktop and no physical connection".into());
-                }
-            } else {
-                let resolved = self.resolved_touch()?.ok_or("unsupported touch driver")?;
-                if !matches!((display.width, display.height), (240, 320) | (320, 240)) {
-                    return Err("FT6336G touch requires a 240x320 or 320x240 display".into());
-                }
-                if resolved.address != 0x38 || !(1..=400_000).contains(&resolved.bus.frequency) {
-                    return Err(
-                        "FT6336G requires I2C address 0x38 and frequency at most 400000 Hz".into(),
-                    );
-                }
-                if matches!(touch.connection, TouchConnection::LegacyOnboard) {
-                    claim_pin(resolved.bus.pin_a)?;
-                    claim_pin(resolved.bus.pin_b)?;
-                    if !ports.insert((1, resolved.bus.port)) {
-                        return Err("onboard touch requires dedicated I2C0".into());
-                    }
-                }
-                if let Some(pin) = resolved.reset {
-                    claim_pin(pin)?;
-                }
-                if let Some(pin) = resolved.interrupt {
-                    claim_pin(pin)?;
-                }
-            }
-        }
-        crate::storage_config::validate(
-            &self.drives,
-            &self.target,
-            desktop,
-            None,
-            &mut ports,
-            claim_pin,
-        )?;
-        Ok(())
+        self.board_policy
+            .as_ref()
+            .ok_or("board policy is required")?
+            .validate(self, widgets, functions)
     }
 
     pub fn json(&self, output: &mut String, on_data: Option<&[Option<usize>]>) {
@@ -723,11 +424,10 @@ impl Hardware {
         if let Some(display) = &self.display {
             output.push_str("{\"driver\":");
             json_string(output, &display.driver);
-            if let Some(orientation) = display.orientation {
-                let _ = write!(output, ",\"rotation\":{},\"mirrorX\":{},\"mirrorY\":{},\"colorOrder\":\"{}\",\"invertColor\":{}",
-                    orientation.rotation, orientation.mirror_x, orientation.mirror_y,
-                    if orientation.color_order == 0 { "rgb" } else { "bgr" }, orientation.invert_color);
-            }
+            let orientation = display.orientation;
+            let _ = write!(output, ",\"rotation\":{},\"mirrorX\":{},\"mirrorY\":{},\"colorOrder\":\"{}\",\"invertColor\":{}",
+                orientation.rotation, orientation.mirror_x, orientation.mirror_y,
+                if orientation.color_order == 0 { "rgb" } else { "bgr" }, orientation.invert_color);
             let _ = write!(
                 output,
                 ",\"width\":{},\"height\":{},\"connection\":",
@@ -766,44 +466,39 @@ impl Hardware {
         } else {
             output.push_str("null");
         }
-        if self.touch_explicit {
-            output.push_str(",\"touch\":");
-            if let Some(touch) = &self.touch {
-                output.push_str("{\"driver\":");
-                json_string(output, &touch.driver);
-                output.push_str(",\"connection\":");
-                match &touch.connection {
-                    TouchConnection::Virtual => output.push_str("null"),
-                    TouchConnection::I2c {
-                        bus,
-                        address,
-                        reset,
-                        interrupt,
-                    } => {
-                        let _ = write!(
-                            output,
-                            "{{\"kind\":\"i2c\",\"bus\":{bus},\"address\":{address},\"reset\":"
-                        );
-                        pin_json(output, *reset);
-                        output.push_str(",\"interrupt\":");
-                        pin_json(output, *interrupt);
-                        output.push('}');
-                    }
-                    TouchConnection::LegacyOnboard => {
-                        unreachable!("legacy touch cannot be explicit")
-                    }
-                }
-                if let Some(orientation) = touch.orientation {
+        output.push_str(",\"touch\":");
+        if let Some(touch) = &self.touch {
+            output.push_str("{\"driver\":");
+            json_string(output, &touch.driver);
+            output.push_str(",\"connection\":");
+            match &touch.connection {
+                TouchConnection::Virtual => output.push_str("null"),
+                TouchConnection::I2c {
+                    bus,
+                    address,
+                    reset,
+                    interrupt,
+                } => {
                     let _ = write!(
                         output,
-                        ",\"orientation\":{{\"mirrorX\":{},\"mirrorY\":{},\"swapXY\":{}}}",
-                        orientation.mirror_x, orientation.mirror_y, orientation.swap_xy
+                        "{{\"kind\":\"i2c\",\"bus\":{bus},\"address\":{address},\"reset\":"
                     );
+                    pin_json(output, *reset);
+                    output.push_str(",\"interrupt\":");
+                    pin_json(output, *interrupt);
+                    output.push('}');
                 }
-                output.push('}');
-            } else {
-                output.push_str("null");
             }
+            if let Some(orientation) = touch.orientation {
+                let _ = write!(
+                    output,
+                    ",\"orientation\":{{\"mirrorX\":{},\"mirrorY\":{},\"swapXY\":{}}}",
+                    orientation.mirror_x, orientation.mirror_y, orientation.swap_xy
+                );
+            }
+            output.push('}');
+        } else {
+            output.push_str("null");
         }
         if !self.uarts.is_empty() {
             output.push_str(",\"uarts\":[");
@@ -878,7 +573,6 @@ mod tests {
                     interrupt: Some(17),
                 },
             )),
-            touch_explicit: true,
             target: "hosyond-esp32s3-2.8cap".into(),
             chip: "esp32s3".into(),
             revision: "1".into(),
@@ -901,7 +595,7 @@ mod tests {
                 },
             ],
             display: Some(Display {
-                orientation: None,
+                orientation: turned(0),
                 driver: "ili9341".into(),
                 width: 240,
                 height: 320,
@@ -939,7 +633,7 @@ mod tests {
 
     fn virtual_display(width: usize, height: usize) -> Display {
         Display {
-            orientation: None,
+            orientation: turned(0),
             driver: "virtual".into(),
             width,
             height,
@@ -1163,13 +857,13 @@ mod tests {
                 if matches!(rotation, 90 | 270) {
                     (display.width, display.height) = (320, 240);
                 }
-                display.orientation = Some(DisplayOrientation {
+                display.orientation = DisplayOrientation {
                     rotation,
                     mirror_x: true,
                     mirror_y: true,
                     color_order: 1,
                     invert_color: true,
-                });
+                };
                 let expected = (flags != 0).then_some(TouchOrientation {
                     mirror_x: flags & 1 != 0,
                     mirror_y: flags & 2 != 0,
@@ -1184,13 +878,7 @@ mod tests {
                     expected
                 );
                 assert_eq!(
-                    hardware
-                        .display
-                        .as_ref()
-                        .unwrap()
-                        .orientation
-                        .unwrap()
-                        .rotation,
+                    hardware.display.as_ref().unwrap().orientation.rotation,
                     rotation
                 );
                 let description = package.description_json();
@@ -1319,10 +1007,10 @@ mod tests {
                     color_order: (flags >> 2) & 1,
                     invert_color: flags & 8 != 0,
                 };
-                display.orientation = Some(orientation);
+                display.orientation = orientation;
                 let package = both(hardware);
                 let display = package.hardware().unwrap().display.as_ref().unwrap();
-                assert_eq!(display.orientation, Some(orientation));
+                assert_eq!(display.orientation, orientation);
                 let json = package.description_json();
                 assert!(json.contains(&format!("\"rotation\":{rotation},\"mirrorX\":{},\"mirrorY\":{},\"colorOrder\":\"{}\",\"invertColor\":{}",
                     orientation.mirror_x, orientation.mirror_y, if orientation.color_order == 0 { "rgb" } else { "bgr" }, orientation.invert_color)));
@@ -1368,7 +1056,7 @@ mod tests {
         for rotation in [0, 90, 180, 270] {
             let swapped = matches!(rotation, 90 | 270);
             let accepts = |mut hardware: Hardware| {
-                hardware.display.as_mut().unwrap().orientation = Some(turned(rotation));
+                hardware.display.as_mut().unwrap().orientation = turned(rotation);
                 load(hardware).is_ok()
             };
             for (width, height) in [(240, 320), (320, 240)] {
@@ -1405,7 +1093,7 @@ mod tests {
                     address: 0x3c,
                     reset: None,
                 },
-                orientation: None,
+                orientation: turned(0),
             });
             oled.buses.push(Bus {
                 kind: 1,

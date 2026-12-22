@@ -531,13 +531,11 @@ int32_t uvm_display_open(uint32_t driver, uint32_t port, uint32_t width, uint32_
     /* One selected native factory; reject mismatched setup before allocation. */
     if (driver != UVM_SELECTED_DISPLAY_SELECTOR) return ESP_ERR_NOT_SUPPORTED;
     if ((port != 2 && port != 3) || width < 1 || width > 4096 || height < 1 || height > 4096 || mode > 3 || hz == 0 || hz > 40000000 || !valid_pin(sck) || !valid_pin(mosi) || !valid_pin(dc) || (miso >= 0 && !valid_pin(miso)) || (cs >= 0 && !valid_pin(cs)) || (reset >= 0 && !valid_pin(reset))) return ESP_ERR_INVALID_ARG;
-    if ((rotation != -1 && !uvm_rotation_valid(rotation)) || mirrors > 3 || color_order > 1 || invert_color > 1) return ESP_ERR_INVALID_ARG;
-    if (rotation >= 0) {
-        bool swap = rotation == 90 || rotation == 270;
-        uint32_t max_width = swap ? UVM_SELECTED_DISPLAY_HEIGHT : UVM_SELECTED_DISPLAY_WIDTH;
-        uint32_t max_height = swap ? UVM_SELECTED_DISPLAY_WIDTH : UVM_SELECTED_DISPLAY_HEIGHT;
-        if (width > max_width || height > max_height || (UVM_SELECTED_DISPLAY_EXACT && (width != max_width || height != max_height))) return ESP_ERR_INVALID_ARG;
-    }
+    if (!uvm_rotation_valid(rotation) || mirrors > 3 || color_order > 1 || invert_color > 1) return ESP_ERR_INVALID_ARG;
+    bool swap = rotation == 90 || rotation == 270;
+    uint32_t max_width = swap ? UVM_SELECTED_DISPLAY_HEIGHT : UVM_SELECTED_DISPLAY_WIDTH;
+    uint32_t max_height = swap ? UVM_SELECTED_DISPLAY_WIDTH : UVM_SELECTED_DISPLAY_HEIGHT;
+    if (width > max_width || height > max_height || (UVM_SELECTED_DISPLAY_EXACT && (width != max_width || height != max_height))) return ESP_ERR_INVALID_ARG;
     uvm_display_close();
     bool onboard = UVM_BOARD_BACKLIGHT_PIN >= 0 && port == UVM_BOARD_DISPLAY_PORT &&
         sck == UVM_BOARD_DISPLAY_SCK && mosi == UVM_BOARD_DISPLAY_MOSI && miso == UVM_BOARD_DISPLAY_MISO &&
@@ -572,21 +570,15 @@ int32_t uvm_display_open(uint32_t driver, uint32_t port, uint32_t width, uint32_
         .lcd_cmd_bits = 8, .lcd_param_bits = 8,
     };
     error = esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)host, &io, &panel_io);
-    /* The old ILI adapter unconditionally used BGR; keep that only for old
-     * packages. New descriptions carry panel-specific color calibration. */
-    bool bgr = rotation < 0 ? UVM_SELECTED_DISPLAY_LEGACY_BGR : color_order == 1;
-    esp_lcd_panel_dev_config_t device = { .reset_gpio_num = reset, .rgb_ele_order = bgr ? LCD_RGB_ELEMENT_ORDER_BGR : LCD_RGB_ELEMENT_ORDER_RGB, .bits_per_pixel = 16 };
+    esp_lcd_panel_dev_config_t device = { .reset_gpio_num = reset, .rgb_ele_order = color_order == 1 ? LCD_RGB_ELEMENT_ORDER_BGR : LCD_RGB_ELEMENT_ORDER_RGB, .bits_per_pixel = 16 };
     if (error == ESP_OK) error = UVM_SELECTED_PANEL_FACTORY(panel_io, &device, &panel);
     if (error == ESP_OK) error = esp_lcd_panel_reset(panel);
     if (error == ESP_OK) error = esp_lcd_panel_init(panel);
-    if (error == ESP_OK && rotation >= 0) {
+    if (error == ESP_OK) {
         uint8_t axes = uvm_orientation_madctl(rotation, mirrors, UVM_SELECTED_DISPLAY_REVERSE_AXES);
         error = esp_lcd_panel_mirror(panel, (axes & 0x40) != 0, (axes & 0x80) != 0);
         if (error == ESP_OK) error = esp_lcd_panel_swap_xy(panel, (axes & 0x20) != 0);
         if (error == ESP_OK) error = esp_lcd_panel_invert_color(panel, invert_color != 0);
-    } else if (error == ESP_OK) {
-        if (UVM_SELECTED_DISPLAY_LEGACY_MIRROR_X) error = esp_lcd_panel_mirror(panel, width <= height, false);
-        if (error == ESP_OK) error = esp_lcd_panel_swap_xy(panel, width > height);
     }
     if (error == ESP_OK) error = esp_lcd_panel_disp_on_off(panel, true);
     if (error == ESP_OK && onboard) error = gpio_set_level(UVM_BOARD_BACKLIGHT_PIN, 1);

@@ -2052,13 +2052,7 @@ impl Package {
         if startup >= functions.len() {
             return Err("invalid startup function".into());
         }
-        let mut hardware = Hardware::read::<CHECK_HARDWARE>(
-            &mut reader,
-            &mut decoded_strings,
-            widget_count,
-            LATEST_PACKAGE_VERSION,
-            functions.len(),
-        )?;
+        let mut hardware = Hardware::read(&mut reader, &mut decoded_strings)?;
         // Fixed images omit the exception records: the generated descriptor
         // carries the same verified handlers and innermost-handler segments.
         if CHECK_CODE {
@@ -2385,7 +2379,7 @@ impl Package {
                 }
             }
         }
-        fixed_sections::touch_orientation(&mut hardware, &mut reader, true)?;
+        fixed_sections::touch_orientation(&mut hardware, &mut reader)?;
         hardware.drives = fixed_sections::drives(&mut reader, &mut decoded_strings)?;
         // SFXI stores the verified connections themselves. Only the full
         // package carries capabilities, driver hashes and selection limits.

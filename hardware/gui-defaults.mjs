@@ -40,7 +40,7 @@ export function resolveGuiDefaults(board, buses, display, touch, lookup = resolv
 				throw new Error('Touch orientation requires a physical touch controller');
 		} else {
 			const orientation = resolveTouchOrientation(touch.orientation, onboard ? defaults.orientation : undefined);
-			// Keep identity calibration out of older normalized package records.
+			// Identity calibration is not recorded.
 			if (Object.values(orientation).some(Boolean)) touch.orientation = orientation;
 			else delete touch.orientation;
 		}
@@ -84,15 +84,11 @@ export function resolveDisplayDefaults(display, defaults, target) {
 		if (display[key] === undefined)
 			throw new Error(`Display ${key} has no applicable board default for ${target}; specify ${key} in createDisplay`);
 	}
-	// Do not introduce orientation into older package descriptions (UVM1–16).
-	if (Object.hasOwn(display, 'rotation') && display.rotation === undefined)
-		display.rotation = defaults?.rotation;
+	if (display.rotation === undefined) display.rotation = defaults?.rotation;
 }
 
 /** Calibration is in native portrait axes; application dimensions are logical. */
 export function resolveDisplayOrientation(display, calibration = {}, manifest = resolveDriver('display', display.driver)) {
-	// Older package descriptions have no rotation field and retain their ABI.
-	if (!Object.hasOwn(display, 'rotation')) return {};
 	const geometry = manifest.geometry;
 	const fallback = geometry && geometry.nativeHeight > geometry.nativeWidth && display.width > display.height && geometry.rotations.includes(90) ? 90 : 0;
 	const rotation = display.rotation !== undefined ? display.rotation :

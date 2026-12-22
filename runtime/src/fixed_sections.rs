@@ -176,30 +176,20 @@ pub(super) fn touch(
 ) -> Result<()> {
     absent_touch(hardware, reader)
 }
-/// An explicit absence, as the full reader records it.
 #[cfg(any(test, all(target_os = "espidf", feature = "fixed-no-touch")))]
 fn absent_touch(hardware: &mut Hardware, reader: &mut Reader<'_>) -> Result<()> {
     absent_byte(reader, "touch input")?;
     hardware.touch = None;
-    hardware.touch_explicit = true;
     Ok(())
 }
 
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-touch")))]
-pub(super) fn touch_orientation(
-    hardware: &mut Hardware,
-    reader: &mut Reader<'_>,
-    generic: bool,
-) -> Result<()> {
-    hardware.read_touch_orientation(reader, generic)
+pub(super) fn touch_orientation(hardware: &mut Hardware, reader: &mut Reader<'_>) -> Result<()> {
+    hardware.read_touch_orientation(reader)
 }
 /// Without touch the calibration flags must all be clear.
 #[cfg(all(target_os = "espidf", feature = "fixed-no-touch"))]
-pub(super) fn touch_orientation(
-    _hardware: &mut Hardware,
-    reader: &mut Reader<'_>,
-    _generic: bool,
-) -> Result<()> {
+pub(super) fn touch_orientation(_hardware: &mut Hardware, reader: &mut Reader<'_>) -> Result<()> {
     absent_byte(reader, "touch orientation")
 }
 
@@ -267,7 +257,6 @@ mod tests {
             gpios: Vec::new(),
             display: None,
             touch: None,
-            touch_explicit: false,
             uarts: Vec::new(),
             peripherals: Vec::new(),
             interrupts: Vec::new(),
@@ -340,15 +329,13 @@ mod tests {
             },
         );
         assert_eq!(full.unwrap(), stub.unwrap());
-        // Touch absence stays explicit, and its orientation flags are clear.
+        // Without touch the orientation flags are clear.
         let (full, stub) = compare(
             &[0, 0],
             |reader| {
                 let mut hardware = hardware();
                 hardware.read_touch(reader, &mut 0)?;
-                hardware
-                    .read_touch_orientation(reader, true)
-                    .map(|()| hardware)
+                hardware.read_touch_orientation(reader).map(|()| hardware)
             },
             |reader| {
                 let mut hardware = hardware();
@@ -356,9 +343,7 @@ mod tests {
                 absent_byte(reader, "touch orientation").map(|()| hardware)
             },
         );
-        let (full, stub) = (full.unwrap(), stub.unwrap());
-        assert!(full.contains("touch_explicit: true"));
-        assert_eq!(full, stub);
+        assert_eq!(full.unwrap(), stub.unwrap());
         let (full, stub) = compare(
             &[0],
             |reader| {
@@ -434,7 +419,7 @@ mod tests {
             width: 240,
             height: 320,
             connection: crate::hardware::Connection::Virtual,
-            orientation: None,
+            orientation: Default::default(),
         })
     }
 }

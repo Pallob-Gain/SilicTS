@@ -564,9 +564,7 @@ impl BoardPolicy {
             if display.driver != driver.id {
                 return Err("display identity does not match selected driver".into());
             }
-            let orientation = display
-                .orientation
-                .ok_or("display orientation is required by UVM26")?;
+            let orientation = display.orientation;
             if !matches!(orientation.rotation, 0 | 90 | 180 | 270) || orientation.color_order > 1 {
                 return Err("invalid display orientation".into());
             }
@@ -637,7 +635,7 @@ impl BoardPolicy {
             driver.validate_geometry(
                 display.width,
                 display.height,
-                display.orientation.map_or(0, |o| o.rotation),
+                display.orientation.rotation,
             )?;
             match &touch.connection {
                 TouchConnection::Virtual
@@ -751,9 +749,8 @@ impl BoardPolicy {
         }
         crate::storage_config::validate(
             &hardware.drives,
-            &hardware.target,
             desktop,
-            Some(self.flash_size_mib),
+            self.flash_size_mib,
             &mut ports,
             |pin| claim(pin, INPUT | OUTPUT),
         )?;
@@ -978,7 +975,6 @@ mod tests {
             uarts: vec![],
             display: None,
             touch: None,
-            touch_explicit: true,
             peripherals: vec![],
             interrupts: vec![],
             drives: vec![],
@@ -1018,13 +1014,13 @@ mod tests {
                 frequency: 20000000,
                 mode: 0,
             },
-            orientation: Some(DisplayOrientation {
+            orientation: DisplayOrientation {
                 rotation: 90,
                 mirror_x: true,
                 mirror_y: false,
                 color_order: 0,
                 invert_color: true,
-            }),
+            },
         });
         hardware.touch = Some(Touch {
             fixed_connection: false,

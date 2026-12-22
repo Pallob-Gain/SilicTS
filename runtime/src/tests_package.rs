@@ -381,10 +381,9 @@ fn desktop(gui: bool) -> Hardware {
             width: 320,
             height: 240,
             connection: Connection::Virtual,
-            orientation: None,
+            orientation: Default::default(),
         }),
         touch: None,
-        touch_explicit: true,
         uarts: Vec::new(),
         peripherals: Vec::new(),
         interrupts: Vec::new(),
@@ -783,13 +782,7 @@ pub(crate) fn sections(package: &Package) -> Sections {
     let out = wire.section("display");
     out.push(u8::from(board.display.is_some()));
     if let Some(display) = &board.display {
-        let turned = display.orientation.unwrap_or(hardware::DisplayOrientation {
-            rotation: 0,
-            mirror_x: false,
-            mirror_y: false,
-            color_order: 0,
-            invert_color: false,
-        });
+        let turned = display.orientation;
         word(out, turned.rotation.into());
         out.extend_from_slice(&[
             u8::from(turned.mirror_x),

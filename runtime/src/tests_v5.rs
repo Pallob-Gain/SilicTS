@@ -17,7 +17,7 @@ pub(super) fn images() -> Package {
     let mut hardware = serial_package().hardware.unwrap();
     hardware.uarts.clear();
     hardware.display = Some(Display {
-        orientation: None,
+        orientation: Default::default(),
         driver: "virtual".into(),
         width: 240,
         height: 240,

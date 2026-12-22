@@ -35,7 +35,6 @@ pub(super) fn serial_package() -> Package {
         audio: None,
         board_policy: None,
         touch: None,
-        touch_explicit: false,
         peripherals: Vec::new(),
         interrupts: Vec::new(),
         target: "desktop".into(),
@@ -246,7 +245,7 @@ fn one_callback_per_chunk_and_binding_flush_share_the_budget() {
     package.startup = Some(2);
     let mut hardware = serial_package().hardware.unwrap();
     hardware.display = Some(Display {
-        orientation: None,
+        orientation: Default::default(),
         driver: "virtual".into(),
         width: 320,
         height: 240,
@@ -469,7 +468,7 @@ fn uart_configuration_and_all_resource_pin_claims_are_validated() {
         frequency: 100000,
     });
     hardware.display = Some(Display {
-        orientation: None,
+        orientation: Default::default(),
         driver: "ssd1306".into(),
         width: 128,
         height: 64,
@@ -511,7 +510,7 @@ fn serial_instructions_validate_registers_resources_unused_operands_and_purity()
         let mut package = fixture();
         let mut hardware = serial_package().hardware.unwrap();
         hardware.display = Some(Display {
-            orientation: None,
+            orientation: Default::default(),
             driver: "virtual".into(),
             width: 240,
             height: 240,

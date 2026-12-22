@@ -11,7 +11,6 @@ fn desktop(display: bool) -> Hardware {
         audio: None,
         board_policy: None,
         touch: None,
-        touch_explicit: false,
         peripherals: Vec::new(),
         interrupts: Vec::new(),
         target: "desktop".into(),
@@ -34,7 +33,7 @@ fn desktop(display: bool) -> Hardware {
         ],
         uarts: Vec::new(),
         display: display.then(|| Display {
-            orientation: None,
+            orientation: Default::default(),
             driver: "virtual".into(),
             width: 320,
             height: 240,
@@ -99,13 +98,10 @@ fn reference_display() -> Package {
         frequency: 0,
     });
     hardware.display = Some(Display {
-        orientation: Some(DisplayOrientation {
+        orientation: DisplayOrientation {
             rotation: 90,
-            mirror_x: false,
-            mirror_y: false,
-            color_order: 0,
-            invert_color: false,
-        }),
+            ..Default::default()
+        },
         driver: "st7789".into(),
         width: 320,
         height: 240,
@@ -315,7 +311,7 @@ fn reference_spi_and_i2c_metadata_roundtrip() {
         frequency: 400000,
     };
     hardware.display = Some(Display {
-        orientation: None,
+        orientation: Default::default(),
         driver: "ssd1306".into(),
         width: 128,
         height: 64,

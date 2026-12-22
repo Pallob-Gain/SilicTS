@@ -79,7 +79,7 @@ pub(super) fn slider_package() -> Package {
         width: 320,
         height: 240,
         connection: hardware::Connection::Virtual,
-        orientation: None,
+        orientation: Default::default(),
     });
     package.hardware = Some(hardware);
     package

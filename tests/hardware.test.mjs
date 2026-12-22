@@ -55,15 +55,17 @@ test('Hosyond board retains supplied pins and claims its onboard LCD/touch auxil
 	assert.equal(board.firmware.flashSizeMiB, 16);
 	assert.equal(board.pins.DISPLAY_DC, 46);
 	assert.equal(board.pins.DISPLAY_RESET, undefined, 'Shared CHIP_PU must not be exposed as a GPIO reset');
-	const display = { driver: 'ili9341', width: 240, height: 320 };
+	const display = { driver: 'ili9341', width: 240, height: 320, rotation: 0 };
 	const hardware = validateHardwareConfig({ target, display });
 	assert.deepEqual(hardware.buses[0], { kind: 'spi', port: 2, pins: { sck: 12, mosi: 11, miso: 13 }, frequencyHz: 0 });
 	assert.deepEqual(hardware.display.connection, { kind: 'spi', bus: 0, cs: 10, dc: 46, reset: null, frequencyHz: 40000000, mode: 0 });
-	assert.equal(validateHardwareConfig({ target, display: { ...display, width: 320, height: 240 } }).display.width, 320);
+	assert.equal(validateHardwareConfig({ target, display: { ...display, width: 320, height: 240, rotation: 90 } }).display.width, 320);
 	for (const pin of [45, 16, 15, 18, 17]) {
-		assert.throws(() => validateHardwareConfig({ target, display, gpios: [{ pin, direction: 'output' }] }), /conflicts/);
+		assert.throws(() => validateHardwareConfig({ target, display, touch: {}, gpios: [{ pin, direction: 'output' }] }), /conflicts/);
 	}
-	assert.throws(() => validateHardwareConfig({ target, display, buses: [{ kind: 'i2c', port: 0, pins: { sda: 2, scl: 14 } }] }), /dedicated I2C/);
+	assert.throws(() => validateHardwareConfig({ target, display, touch: {}, buses: [{ kind: 'i2c', port: 0, pins: { sda: 2, scl: 14 } }] }), /Default touch wiring conflicts/);
+	for (const touch of [undefined, null])
+		assert.equal(validateHardwareConfig({ target, display, touch, gpios: [{ pin: 16, direction: 'output' }] }).gpios[0].pin, 16, 'Only a requested touch controller claims its pins');
 	assert.throws(() => validateHardwareConfig({ target, display: { ...display, width: 241 } }), /ILI9341/);
 	for (const pin of [0, 19, 20, 35]) {
 		assert.throws(() => validateHardwareConfig({ target, gpios: [{ pin, direction: 'output' }] }), /not exposed|reserved/);
