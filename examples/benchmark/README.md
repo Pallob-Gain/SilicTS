@@ -60,6 +60,22 @@ diagnostic stays separate from the pinned performance suites.
 
 [keys.ts](keys.ts) covers Map and Set keys that the compiler cannot predict. It uses sparse identifiers and names with separate text for each query, at 8 and 64 entries. The order rotates each round. `id-set`, `id-add`, `name-set` and `name-add` build a table and divide by its size. Every other case divides by 512 operations. `map-each`, `set-each` and `name-each` branch in the loop body, so the traversal cannot fold into one sum. Run it with `node tools/board-kit.mjs run <com-port> <firmware-directory> --entry keys --mcu-temperature <C> --gpio22-wire unknown`, which checks every total.
 
+### Isolating table growth
+
+[growth.ts](growth.ts) measures how a Map enlarges its rows, separately from the cost of an insertion. Each `grow` case fills a new table. The matching `refill` case clears that table and inserts the same keys again. A cleared table keeps the memory of its rows, so both cases hash the same keys, rebuild the same index and make the same checks. **Subtract `refill` from `grow` to get the cost of growth per insertion.** The difference also contains the creation of the empty table, divided by its size.
+
+The keys are sparse and come from a list, so the compiler cannot pass a size hint. `words` has 16-byte rows, `doubles` 24-byte rows and `names` general rows that own a string. The sizes 64, 256, 1,024 and 4,096 cover the doubling phase and the bounded steps beyond 32 KiB. Capture it with `--entry growth`.
+
+[growth-memory.ts](growth-memory.ts) runs the same builds and reports bytes. `peak` is the most memory in use at any moment of one build, including the old rows during a copy. `held` is what the finished table still occupies. `internal-block` is the largest free internal block afterwards. `internal` and `external` select internal memory or PSRAM. It reads the heap through a small [native probe](heap/heap.h), which needs a binding first:
+
+```sh
+node tools/silicts.mjs bind examples/benchmark/heap/heap.h --name benchmark-heap --source examples/benchmark/heap/heap.c --language c --target esp32s3 --target host
+```
+
+The binding adds an entry to `uvm.lock.json`. Do not commit it: every checkout without the generated binding would stop building. Capture the image with `--entry growth-memory`. The report labels its values as microseconds, but they are bytes.
+
+To judge the growth policy, compare the normal build with one that reserves only the charged rows. In a scratch checkout replace the value of `desired` in `grow()` of `runtime/src/collections/growth.rs` with `charged` and rebuild both entries. Nothing else may differ. The `refill` times of both builds must agree, which confirms that the control isolates growth. The policy is worthwhile if it saves time at an acceptable `peak` and `held`. Never ship the changed runtime.
+
 ### Inspecting ready awaits
 
 Use [async-handoff.ts](async-handoff.ts) in its own profiling image to isolate adjacent callee and waiter resumes. [The board session guide](../../docs/profiling-guide.md#board-sessions) explains the separate captures and the limits of their timing data.

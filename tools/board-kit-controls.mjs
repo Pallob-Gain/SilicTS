@@ -87,7 +87,26 @@ function keys(round) {
 	return totals;
 }
 
-const checks = { strings, vary, dispatch, ownership, keys };
+function growth() {
+	const totals = {};
+	for (const size of [64, 256, 1024, 4096]) for (const kind of ['words', 'doubles', 'names']) {
+		totals[kind + '-grow-' + size] = size;
+		totals[kind + '-refill-' + size] = size - 1;
+	}
+	return totals;
+}
+
+// The samples of this control are bytes.
+function growthMemory() {
+	const totals = {};
+	for (const size of [64, 256, 1024, 4096]) for (const kind of ['words', 'doubles', 'names']) {
+		for (const part of ['internal-peak', 'internal-held', 'internal-block', 'external-peak', 'external-held'])
+			totals[[kind, size, part].join('-')] = size;
+	}
+	return totals;
+}
+
+const checks = { strings, vary, dispatch, ownership, keys, growth, 'growth-memory': growthMemory };
 export function controlJob(entry) {
 	if (typeof entry !== 'string' || !Object.hasOwn(checks, entry)) throw new Error('Unknown stand-alone control');
 	const name = 'control-only-' + entry;
