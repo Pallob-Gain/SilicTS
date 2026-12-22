@@ -2,6 +2,7 @@
 // One capture of a port in examples/benchmark/floors fills one column of the
 // board report. A capture counts only with the exact case list of its suite.
 import { parseCapture } from './board-kit-analysis.mjs';
+import { analyzeControl, controlJob } from './board-kit-controls.mjs';
 
 export const REFERENCE_ROUNDS = 27;
 const sizes = names => [8, 64, 256].flatMap(size => names.map(name => name + '-' + size));
@@ -33,6 +34,13 @@ export const referenceSuites = {
 	},
 };
 
+// Stand-alone controls print CHECK lines, which board-kit-controls recomputes.
+export const referenceControls = {
+	vary: { cxx: 'c++17' },
+	strings: { cxx: 'c++17' },
+	dispatch: { cxx: 'c++17' },
+};
+
 export const referenceVariants = {
 	c: { column: 'c', source: '.c', defines: [] },
 	'cpp-int': { column: 'cppInt', source: '.cpp', defines: [] },
@@ -40,9 +48,22 @@ export const referenceVariants = {
 };
 
 export function referenceSuite(name, variant) {
-	if (!Object.hasOwn(referenceSuites, name)) throw new Error('Unknown reference suite ' + name);
+	const suite = [referenceSuites, referenceControls].find(list => Object.hasOwn(list, name))?.[name];
+	if (!suite) throw new Error('Unknown reference suite ' + name);
 	if (!Object.hasOwn(referenceVariants, variant)) throw new Error('Unknown reference variant ' + variant);
-	return { ...referenceSuites[name], ...referenceVariants[variant] };
+	return { ...suite, ...referenceVariants[variant] };
+}
+
+// Image and capture names, such as main-cpp-int.
+export function referenceId(name, variant) {
+	referenceSuite(name, variant);
+	return name + '-' + variant;
+}
+
+export function parseReferenceId(id) {
+	for (const name of [...Object.keys(referenceSuites), ...Object.keys(referenceControls)])
+		for (const variant of Object.keys(referenceVariants)) if (id === name + '-' + variant) return { name, variant };
+	throw new Error('Unknown reference ' + id);
 }
 
 // Desktop runs have no cycle counter. They only prove the result checks.
@@ -68,4 +89,53 @@ export function readReference(bytes, name, variant, { desktop = false } = {}) {
 	}
 	if (line !== rows.length) throw new Error('Reference ' + id + ' printed extra samples');
 	return parseCapture(bytes, { name, cases: [...cases, ...forced] });
+}
+
+export function referenceSource(name, variant) {
+	return 'examples/benchmark/floors/' + name + referenceSuite(name, variant).source;
+}
+
+/** Board jobs for every variant of the selected suites and controls. */
+export function referenceJobs(names) {
+	if (!Array.isArray(names) || new Set(names).size !== names.length) throw new Error('Expected unique reference suites');
+	return names.flatMap(name => Object.keys(referenceVariants).map(variant => {
+		const reference = referenceId(name, variant), { cases, forced = [] } = referenceSuite(name, variant);
+		const capture = cases ? { rounds: [2, REFERENCE_ROUNDS], prefix: 'BENCH', timeoutSec: 300,
+			cases: [...cases, ...forced], final: 'ROUNDEND ' + REFERENCE_ROUNDS } : controlJob(name).capture;
+		return { name: 'reference-' + reference, id: 'reference-' + reference, reference, standalone: true,
+			source: referenceSource(name, variant), capture };
+	}));
+}
+
+/** Read one board capture. Controls are checked against the kit's own results. */
+export function analyzeReference(bytes, id) {
+	const { name, variant } = parseReferenceId(id);
+	if (Object.hasOwn(referenceSuites, name)) return readReference(bytes, name, variant);
+	const run = analyzeControl(bytes, name), text = Buffer.from(bytes).toString('utf8');
+	const label = [...text.matchAll(/\bREFERENCE ([^\r\n]+)/g)].map(match => match[1].trim());
+	if (label.length > 1 || (label.length && label[0] !== name + ' ' + variant)) throw new Error('Capture belongs to another reference');
+	if (!/\bCYC 27 /.test(text)) throw new Error('Reference ' + id + ' has no cycle counts');
+	return run;
+}
+
+// Turn captures into the `floors` option of the analysis. `measured` maps each
+// SilicTS suite to one of its runs. A different case set refuses the capture.
+export function referenceFloors(captures, measured) {
+	const floors = {}, forced = {}, controls = {}, reportOnly = {};
+	for (const [id, run] of Object.entries(captures)) {
+		const { name, variant } = parseReferenceId(id), suite = referenceSuite(name, variant);
+		const { column } = suite;
+		if (!suite.cases) {
+			(controls[name] ??= {})[column] = Object.fromEntries(Object.entries(run.cases).map(([key, row]) => [key, row.cycles]));
+			continue;
+		}
+		if (!Object.hasOwn(measured, name)) throw new Error('No SilicTS run for reference ' + id);
+		const cases = Object.keys(measured[name].cases).filter(key => key !== 'round-ms' && !key.endsWith('+forced'));
+		if (cases.length !== suite.cases.length || cases.some(key => !suite.cases.includes(key)))
+			throw new Error('Reference ' + id + ' measures a different case set');
+		for (const key of suite.cases) (floors[column] ??= {})[name + ':' + key] = run.cases[key].cycles;
+		for (const key of suite.forced ?? []) ((forced[name] ??= {})[key] ??= {})[column] = run.cases[key].cycles;
+		if (suite.reportOnly) reportOnly[name] = suite.reportOnly;
+	}
+	return { floors, forced, controls, reportOnly };
 }

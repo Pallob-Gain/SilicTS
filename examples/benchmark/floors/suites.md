@@ -10,9 +10,28 @@ These ports print the case names of [main.ts](../main.ts), [extended.ts](../exte
 | extended | [extended.c](extended.c) | [extended.cpp](extended.cpp), C++20 | adds `-DVARY_DOUBLE_COUNTERS` |
 | async, **report only** | [async.c](async.c) | [async.cpp](async.cpp), C++20 | adds `-DVARY_DOUBLE_COUNTERS` |
 
-Build with `-O2 -fwrapv -ffp-contract=off`. Do not use fast math. [floor.h](floor.h) holds the clock, barriers and output. The integer builds use the widths of the source. The `double` build holds counters, sums, elements, keys and fields in binary64. Bytes, 16-bit samples and the microsecond clock keep their types.
+Build with `-O2 -fwrapv -ffp-contract=off`. Do not use fast math. On ESP-IDF select the GNU dialects of these standards, because its headers use the `asm` keyword. [floor.h](floor.h) holds the clock, barriers and output. The integer builds use the widths of the source. The `double` build holds counters, sums, elements, keys and fields in binary64. Bytes, 16-bit samples and the microsecond clock keep their types.
 
 A run prints `REFERENCE suite variant` once, then 27 rounds of `BENCH` (microseconds) and, on the board, `CYC` (CCOUNT cycles) per operation, each ended by `ROUNDEND`. The SilicTS suites print no check values, so the ports verify every result themselves and abort on a difference. Rounds 2–26 are used. Desktop runs prove the results only.
+
+## Board images
+
+Build in PowerShell. The tool never opens a serial port.
+
+```powershell
+node tools/reference-firmware.mjs build
+node tools/reference-firmware.mjs verify out/reference/main-c --like out/main-device
+```
+
+`build` without names makes the nine images above in `out/reference`, with their flags and SHA-256 values in `manifest.json`. Names such as `main-cpp-int` or `records-c` select single images. `--like` names a finished headless speed image and requires every ESP-IDF option to have the same value. The images use its clock, caches, flash, PSRAM, main task stack and USB console.
+
+In a board session, list the suites or controls under `references` in the board kit configuration. The kit builds the images, captures them beside the SilicTS runs and fills the reference columns. For captures taken by hand, name each file after its image, such as `main-c.log`, and pass the folder:
+
+```powershell
+node tools/board-kit.mjs analyze --config CONFIG.json --session SESSION --references out/reference-captures
+```
+
+The report then says that the captures come from outside the session. A different result, case list or round count refuses the capture.
 
 ## What stays in the loop
 

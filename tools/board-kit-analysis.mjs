@@ -261,8 +261,8 @@ const pair = (a, b) => fmt(a) + ' → ' + fmt(b);
 const spread = item => fmt(item.inclusive) + ' (' + fmt(item.p10) + '–' + fmt(item.p90) + ')';
 const signed = n => Number.isFinite(n) ? (n > 0 ? '+' : '') + fmt(n) : '—';
 const percent = n => Number.isFinite(n) ? signed(n) + '%' : '—';
-function renderRoadmap(lines, { byStage, historical }) {
-	if (!byStage.some(stage => stage.measured) && !historical.length) return;
+function renderRoadmap(lines, { byStage, historical, referenced = [] }) {
+	if (!byStage.some(stage => stage.measured) && !historical.length && !referenced.length) return;
 	lines.push('', '## Original NG timing limits', '',
 		'Candidate cycles are compared independently with each stage’s original limit. ' +
 		'These diagnostics cover timing only and do not change the session verdict.',
@@ -274,6 +274,12 @@ function renderRoadmap(lines, { byStage, historical }) {
 		const missing = rows.filter(row => row.met === null).map(row => row.case);
 		lines.push('| ' + [stage, met, measured, total, missed.join(', ') || '—', missing.join(', ') || '—'].join(' | ') + ' |');
 	}
+	if (referenced.length) {
+		lines.push('', '### NG1 3× comparisons', '', 'These use the C reference of this report and stay outside all limit counts.',
+			'', '| Case | Candidate / C | Within 3× |', '|---|---:|---|');
+		for (const row of referenced)
+			lines.push('| ' + [row.case, fmt(row.ratio), row.met ? 'yes' : 'no'].join(' | ') + ' |');
+	}
 	if (historical.length) {
 		lines.push('', '### NG1 historical 3× comparisons', '',
 			'The C estimates come from an earlier ES3C28P run. These comparisons are excluded from all limit counts.',
@@ -281,6 +287,25 @@ function renderRoadmap(lines, { byStage, historical }) {
 			'|---|---:|---:|---:|---|');
 		for (const row of historical)
 			lines.push('| ' + [row.case, row.actualUs, row.estimateUs, fmt(row.ratio), row.met ? 'yes' : 'no'].join(' | ') + ' |');
+	}
+}
+
+const floorTitles = { c: 'C', cppInt: 'C++ int', cppDouble: 'C++ double', cppTyped: 'Same types', cppTypedClang: 'Same types Clang' };
+function renderReferences(lines, references) {
+	if (!references) return;
+	const { ids, sameSession, forced, reportOnly } = references;
+	lines.push('', '## C and C++ references', '', (sameSession ? 'These images ran in this session on the same board. ' :
+		'**These captures come from outside this session.** ') + 'Every result and case list matched. ' +
+		'Images ' + ids.join(', ') + '.');
+	for (const [name, reason] of Object.entries(reportOnly))
+		lines.push('', 'The ' + name + ' references are **report only**. ' + reason);
+	for (const [name, rows] of Object.entries(forced)) {
+		const columns = floorNames.filter(column => Object.values(rows).some(row => Object.hasOwn(row, column)));
+		lines.push('', 'SilicTS moves the work of these ' + name + ' cases out of its loop. The references repeated it on every iteration ' +
+			'and measured the cycles below, loop included.', '', '| Case | ' + columns.map(column => floorTitles[column]).join(' | ') + ' |',
+			'|---|' + columns.map(() => '---:|').join(''));
+		for (const [key, row] of Object.entries(rows))
+			lines.push('| ' + [key, ...columns.map(column => fmt(row[column]))].join(' | ') + ' |');
 	}
 }
 
@@ -308,14 +333,20 @@ export function renderReport(report) {
 		}
 		if (report.ng3.psram?.workerFailure) lines.push('', 'The worker failure interrupted the owner loop.');
 	}
+	renderReferences(lines, report.references);
 	if (Object.keys(report.controls ?? {}).length) {
+		const measured = report.references?.controls ?? {};
+		const columns = floorNames.filter(column => Object.values(measured).some(item => Object.hasOwn(item, column)));
 		lines.push('', '## Stand-alone controls', '', 'All 27 rounds passed their checksums. Medians use rounds 2–26. ' +
 			'These programs have no NG1 counterpart and do not contribute to the paired comparison.',
-			'', '| Program | Case | µs/op |', '|---|---|---:|');
+			'', '| Program | Case | µs/op |' + columns.map(column => ' ' + floorTitles[column] + ' |').join(''),
+			'|---|---|---:|' + columns.map(() => '---:|').join(''));
 		for (const [name, probe] of Object.entries(report.controls)) {
 			for (const [key, row] of Object.entries(probe.cases))
-				lines.push('| ' + name + ' | ' + key + ' | ' + fmt(row.median) + ' |');
+				lines.push('| ' + [name, key, fmt(row.median), ...columns.map(column =>
+					fmt(row.cycles / measured[name]?.[column]?.[key]))].join(' | ') + ' |');
 		}
+		if (columns.length) lines.push('', 'Reference columns are SilicTS cycles divided by reference cycles.');
 	}
 	if (Object.keys(report.workloadMemory ?? {}).length) {
 		lines.push('', '## Workload memory', '', 'Free bytes, control → candidate. PSRAM minima use periodic samples. These profiles do not measure touch latency.',

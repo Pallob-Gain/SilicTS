@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // SilicTS offline comparisons and controlled board sessions. Project license not selected.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
@@ -10,6 +10,7 @@ import { analyzeSession, asyncPlacementEvidence, attributeCase, checkDrift, comp
 import { allowed, buildImage, checkImage, createFolder, existing, key, output, ownershipSource, readJson, requireKit,
 	root, runTool, sourceTree, sha256, validateSource, writeJson } from './board-kit-images.mjs';
 import { analyzeControl, controlJob } from './board-kit-controls.mjs';
+import { analyzeReference, parseReferenceId, referenceFloors, referenceJobs } from './board-kit-references.mjs';
 import { accountingJobs, analyzeCounts } from './board-kit-counts.mjs';
 import { analyzeNg3, ng3Jobs } from './board-kit-ng3.mjs';
 import { analyzeNg4, ng4Job } from './board-kit-ng4.mjs';
@@ -33,7 +34,7 @@ export function plan(config) {
 	const names = new Set(), images = new Map(), batches = [];
 	const target = board.profile;
 	function add(name, source, commit, options = {}) {
-		validateSource(source);
+		validateSource(source, options.reference);
 		requireKit(!images.has(key(name)), 'Repeated board image');
 		images.set(name, { name, source, commit, target, ...options });
 		return name;
@@ -77,8 +78,16 @@ export function plan(config) {
 	});
 	const probes = [...(config.diagnostics ?? []).map(diagnosticJob),
 		...(config.controls ?? []).flatMap(entry => entry === 'ng3' ? ng3Jobs() :
-			entry === 'ng4' ? ng4Job() : entry === 'counts' ? accountingJobs() : controlJob(entry))];
+			entry === 'ng4' ? ng4Job() : entry === 'counts' ? accountingJobs() : controlJob(entry)),
+		...referenceJobs(config.references ?? [])];
 	for (const job of probes) {
+		if (job.reference) {
+			const { name } = parseReferenceId(job.reference);
+			requireKit(target === 'ES3C28P' && (names.has(name) || config.controls?.includes(name)),
+				'References require ES3C28P and the matching SilicTS suite or control');
+			add(job.name, job.source, config.commits.candidate, { reference: job.reference });
+			continue;
+		}
 		if (job.entry === 'ownership' || job.ng3 || job.ng4 || job.accounting) requireKit(target === 'ES3C28P', 'Control trials require ES3C28P');
 		add(job.name, 'examples/benchmark/' + job.entry + '.ts', config.commits.candidate, { profile: !job.standalone,
 			...(job.ng3 || job.ng4 ? { testMode: true } : {}), ...(job.accounting ? { testMode: true, accounting: true } : {}) });
@@ -162,7 +171,20 @@ function verifiedRun(dir, id, spec) {
 	return { bytes, record };
 }
 
-export function analyze(config, dir) {
+// Captures taken outside the kit, named like main-cpp-int.bin or .log.
+export function readReferences(folder) {
+	const captures = {};
+	for (const file of readdirSync(allowed(folder)).sort()) {
+		const [, id] = /^([a-z][a-z0-9-]*)\.(?:bin|log)$/.exec(file) ?? [];
+		if (!id) continue;
+		requireKit(!Object.hasOwn(captures, id), 'Repeated reference capture ' + id);
+		captures[id] = analyzeReference(raw(existing(folder, file)), id);
+	}
+	requireKit(Object.keys(captures).length, 'No reference captures');
+	return captures;
+}
+
+export function analyze(config, dir, separate) {
 	const { images, batches, probes, workloads } = plan(config);
 	const data = Object.create(null), records = new Map();
 	const seal = readJson(existing(dir, 'session.json'));
@@ -177,7 +199,20 @@ export function analyze(config, dir) {
 		});
 	}
 	for (const batch of batches) data[batch.name] = samples(batch);
-	const report = analyzeSession(config, data);
+	const own = Object.fromEntries(probes.filter(job => job.reference).map(({ name, id, reference }) => {
+		const { bytes, record } = verifiedRun(dir, id, images.get(name));
+		requireKit(seal.images[name].binary === record.binary && isDeepStrictEqual(seal.images[name].spec, images.get(name)),
+			'Wrong reference image');
+		return [reference, analyzeReference(bytes, reference)];
+	}));
+	requireKit(!separate || !Object.keys(own).length, 'This session already has its own references');
+	const captures = separate ?? own;
+	const references = referenceFloors(captures, Object.fromEntries(config.suites.map(({ name }) => [name, data[name][0]])));
+	const floors = Object.fromEntries([...new Set([...Object.keys(config.floors ?? {}), ...Object.keys(references.floors)])]
+		.map(column => [column, { ...config.floors?.[column], ...references.floors[column] }]));
+	const report = analyzeSession({ ...config, floors }, data);
+	if (Object.keys(captures).length) report.references = { ids: Object.keys(captures), sameSession: !separate,
+		forced: references.forced, controls: references.controls, reportOnly: references.reportOnly };
 	report.attribution = {};
 	for (const suite of config.suites) {
 		const flags = report.flags.filter(id => id.startsWith(suite.name + ':'));
@@ -201,7 +236,8 @@ export function analyze(config, dir) {
 			report.workloadMemory[work.name] = { control: pair[0], candidate: pair[1] };
 	}
 	report.controls = {};
-	for (const { name, id, entry, standalone, ng3, ng4, accounting } of probes) {
+	for (const { name, id, entry, standalone, ng3, ng4, accounting, reference } of probes) {
+		if (reference) continue;
 		const { bytes, record } = verifiedRun(dir, id, images.get(name));
 		const image = seal.images[name];
 		requireKit(image.binary === record.binary && image.spec.profile === !standalone && image.spec.source === images.get(name).source,
@@ -365,7 +401,8 @@ async function runSession(config, base, session, referenceOnly = false) {
 				try {
 					const { bytes, file } = record(job, attempt);
 					checkNavigation(bytes, job.capture);
-					const result = job.accounting ? analyzeCounts(bytes, job.entry) :
+					const result = job.reference ? analyzeReference(bytes, job.reference) :
+						job.accounting ? analyzeCounts(bytes, job.entry) :
 						job.ng3 ? analyzeNg3(bytes, job.ng3) :
 						job.ng4 ? analyzeNg4(bytes) :
 						job.standalone ? analyzeControl(bytes, job.entry) :
@@ -424,6 +461,7 @@ async function main() {
 	const { positionals: [command], values } = parseArgs({ allowPositionals: true, options: {
 		config: { type: 'string' }, session: { type: 'string' }, only: { type: 'string' }, legacy: { type: 'string' },
 		format: { type: 'string' }, case: { type: 'string' }, offline: { type: 'boolean' }, evidence: { type: 'string' },
+		references: { type: 'string' },
 	} });
 	if (command === 'reanalyze') {
 		const results = reanalyze(allowed(values.legacy), values.format);
@@ -435,6 +473,7 @@ async function main() {
 	requireKit(!(values.only && command !== 'build'), 'Only build accepts a partial image selection');
 	const config = readJson(values.config);
 	requireKit(!values.evidence || command === 'analyze', 'Evidence needs a finished session');
+	requireKit(!values.references || command === 'analyze', '--references adds separate captures to an analysis');
 	const { images, batches, workloads, probes } = plan(config);
 	const baseName = key(config.freeze);
 	if (command === 'plan') {
@@ -464,7 +503,7 @@ async function main() {
 		console.log(attribution[values.case] ?? 'No confirmed stage');
 		return;
 	}
-	const report = analyze(config, dir);
+	const report = analyze(config, dir, values.references && readReferences(output(values.references)));
 	if (values.evidence) {
 		const meta = readJson(output(values.evidence));
 		const { images: built } = readJson(existing(dir, 'session.json'));

@@ -58,11 +58,14 @@ export function roadmapCoverage(suites) {
 		return { stage, met: rows.filter(row => row.met).length,
 			measured: rows.filter(row => row.actual !== null).length, total: rows.length, rows };
 	});
-	const historical = [];
+	// A C reference measured with the same tools replaces an old estimate.
+	const historical = [], referenced = [];
 	for (const [key, estimateUs] of Object.entries(estimates)) {
-		const actualUs = named.get('main')?.[key]?.candidate.inclusive;
-		if (Number.isFinite(actualUs) && actualUs > 0)
+		const row = named.get('main')?.[key], actualUs = row?.candidate.inclusive;
+		const ratio = row?.floors?.c?.candidate;
+		if (Number.isFinite(ratio)) referenced.push({ case: key, ratio, met: ratio <= 3 });
+		else if (Number.isFinite(actualUs) && actualUs > 0)
 			historical.push({ case: key, estimateUs, actualUs, ratio: actualUs / estimateUs, met: actualUs <= 3 * estimateUs });
 	}
-	return { byStage, historical };
+	return { byStage, historical, referenced };
 }
