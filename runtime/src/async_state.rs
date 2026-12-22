@@ -1070,6 +1070,19 @@ impl Scheduler {
         drop(self.reclaim_promises(false));
     }
 
+    /// Drop every settled promise that only the registry owns. A released
+    /// value can hold the last other reference to an earlier entry.
+    pub(super) fn release_settled_promises(&mut self) -> bool {
+        let count = self.promises.len();
+        loop {
+            let before = self.promises.len();
+            self.prune_promises();
+            if self.promises.len() == before {
+                return before != count;
+            }
+        }
+    }
+
     // Recycle one fulfilled allocation during registration only. A sole
     // registry owner and no weak observers make the old identity invisible.
     fn reclaim_promises(&mut self, reuse: bool) -> Option<Rc<RefCell<Promise>>> {
@@ -1802,6 +1815,9 @@ impl Scheduler {
     }
     pub fn callable(&mut self, c: Callable) -> Result<Value> {
         self.closures.retain(|v| v.strong_count() > 0);
+        if self.closures.len() >= MAX_ASYNC && self.release_settled_promises() {
+            self.closures.retain(|v| v.strong_count() > 0);
+        }
         if self.closures.len() >= MAX_ASYNC {
             return Err("live callback limit exceeded (256)".into());
         }
@@ -1814,6 +1830,9 @@ impl Scheduler {
     }
     pub fn cell(&mut self, value: Value) -> Result<Value> {
         self.cells.retain(|v| v.strong_count() > 0);
+        if self.cells.len() >= MAX_ASYNC && self.release_settled_promises() {
+            self.cells.retain(|v| v.strong_count() > 0);
+        }
         if self.cells.len() >= MAX_ASYNC {
             return Err("live captured variable limit exceeded (256)".into());
         }

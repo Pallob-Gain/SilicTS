@@ -12,78 +12,64 @@ its own collector and asynchronous scheduler.
 
 ## Proving that a collector can be omitted
 
-For verified UVM40 packages the host inspects the full instruction stream,
-including cold functions and resolved native imports. An eligible program
-can hold scalars, sealed numeric records, dense number lists and binary
-views. A view owns its byte backing and no references to other application
-values. All proofs allow typed view reads, byte searches, packed numeric
-lists and scalar parsing. A primitive list owns only numeric words. Search
-and parse operations retain none of their inputs.
+For a verified UVM40 package the host builds one points-to graph of the whole
+program (`runtime/src/gc_proof.rs`). A node is an allocation site: an object,
+array, Map or Set, iterator, captured variable, closure, class, promise,
+generator or error. An edge is a reference that an object of that site can
+hold. The graph covers every reachable instruction, prototype links, captures,
+private state, settlements and thrown values. Call targets come from the same
+graph. Registers of a suspended generator are edges of the generator.
 
-A struct constructor can also create an ordinary object with edges
-to previously constructed objects. Subsequent permitted field writes accept
-only scalars, so those edges cannot form a cycle.
+Widgets, bindings, event tables, timers, state slots and suspended asynchronous
+functions are roots. No value can refer to them, so they are not nodes.
 
-A second whole-program proof, `acyclic-data-v1`, covers JSON trees,
-ordinary arrays, objects, Maps, Sets and their built-in iterators. A newly
-constructed value can point to existing values. Later operations can
-read, reorder or remove edges. Any insertion into an existing owner must
-have an independently verified scalar source. This includes both the
-key and value of a Map. One unresolved store anywhere in the program
-prevents this proof. The compiler cannot combine a function that creates
-an ordinary array with the more permissive dense-list-only store rule.
-Synchronous closures can capture older values in a fresh vector.
-New cells can likewise hold earlier values. Every later cell write must
-store a verified scalar. Assigning a function to a cell it captures keeps
-collection enabled. The verifier also rejects a closure over the startup
-function, mismatched captures, generators, user promises, external
-bindings and peripheral callbacks. A list of numbers is a leaf, so a
-captured variable may hold one.
+The proof uses two facts:
 
-Screen programs can use the same proofs. Widgets, bindings, event tables
-and the display are roots. A bound handler closure is stored only in the
-event table of its mount. No heap value can refer to any of them, so they
-cannot complete a cycle. The description then carries `screen: true` and
-the builder compares it with the declared widgets, display and touch. The
-instruction rules still cover every handler and binding. Audio,
-interrupts, peripherals and serial callbacks keep collection enabled.
+- Only a store into an object that already has an owner can complete a cycle. A
+  constructor input, a capture or an initial value goes into an object that
+  nothing owns yet. A field store counts as an initial value while every path
+  from the allocation used the object only as a receiver.
+- A site that runs at most once in a mount creates a cycle at most once. Startup
+  runs once. A function runs once if its only entry is one instruction outside
+  every loop of a function that runs once. Host callbacks, intervals, recursion
+  and a second call site all repeat. The host reads this from the calls and the
+  control flow, never from names.
 
-Timers and animation frames follow the same rule. The owner's timer table
-is a root that holds each callback, while the program only receives a
-number. No heap value can refer to a table entry. The description carries
-`timers: true` and the builder compares it with the declared timer jobs.
-A callback stored in a cell that it captures is still an unproved cell
-write. A named function that schedules itself is one example. An async
-callback needs promises. Both keep collection enabled.
+The host removes the sites that run once. If no remaining store has its owner
+and its target in one strongly connected component, the program cannot repeat a
+cycle. The common case is a class defined at startup, whose prototype and
+constructor name each other. Such a cycle stays until reset, disposal or panic
+releases every managed value, and it counts toward the storage limits until
+then. A class or a self-referring callback that a program creates repeatedly
+keeps the collector.
 
-A third host proof, `acyclic-records-v1`, also permits assigning one packed
-record to a traced field of another. It tracks allocations and copies within
-each basic block. At a join it retains only origins that agree for every
-definition, including back edges and implicit parameter and exception
-writes. The host then builds a graph of possible edges between layouts
-across all retained functions. Constructor inputs include the prototype and
-all field values. The graph must be acyclic. Unknown stored references,
-unresolved branch inputs and edges back to the same layout keep collection
-enabled.
+An instruction, value operation or native import without a rule keeps the
+collector. So do external libraries, worker threads and packages without
+verified register types. Source names, annotations and `SILICTS_CYCLE` warnings
+have no influence.
 
-The `acyclic-storage-v1` proof also permits storing these records in
-ordinary array slots, Map keys and values, Set entries and cells. The host
-checks all constructor inputs and traced writes, including on cold paths.
-No record in the graph can lead back to a container. A generic property
-assignment cannot use this exception because its receiver may itself be
-a record. These proofs add no graph or traversal to the MCU.
+Run `uvm-aot out/app.uvm --describe-collector` on the build host to see the
+decision. `reasons` names each store that can close a repeated cycle, with the
+function, the instruction index and both allocation sites, or the operation
+that has no rule. `sites` and `single` count the allocation sites and those
+that run once.
 
-The separate `acyclic-descriptors-v1` proof handles property and accessor
-installation when all stored references are proven leaves. A synchronous
-method may read its receiver. A noncapturing callback has no outgoing edge,
-and a copied callback must keep its proof through every possible writer.
-An ordinary class that installs its constructor on its own prototype or a
-closure capturing its own mutable cell retains the collector.
+The desktop makes the same decision at the first mount of a package and skips
+collection. Fixed ABI v10 firmware reports `omitted-acyclic-v1` in
+`firmware.json`. The builder excludes the collector and the verifier checks the
+ELF for leftover collector symbols. Weak registration and the allocation and
+byte quotas still apply.
 
-The desktop skips collection for an owner with this proof. Fixed ABI v10
-firmware can report `omitted-acyclic-v1` in `firmware.json`. The builder
-excludes the collector and the verifier checks the ELF for leftover collector
-symbols. The usual allocation and byte quotas still apply.
+### Settled promises without a collector
+
+The scheduler keeps a settled promise until the next promise is created. Its
+value can hold many objects. A collector releases it early under storage
+pressure, so a program without one must do the same. If the proof finds a
+promise, the policy is `omitted-acyclic-promises-v1` and the firmware also
+selects `fixed-promise-pressure`. A request near the container or byte limit
+then drops the settled promises that nothing else owns, at the point where a
+collection would have run. The limits of 256 captured variables, callbacks and
+generators do this once before they report an error.
 
 ## Inspecting temporary reference copies
 

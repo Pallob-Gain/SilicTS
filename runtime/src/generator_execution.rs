@@ -43,6 +43,7 @@ impl Machine<'_> {
 	fn generator_create(&mut self,function:usize,mut args:GeneratorArguments)->std::result::Result<Value,ExecutionError>{
 		let target=self.functions.get(function).ok_or("invalid generator function")?;
 		if !target.is_generator||target.is_async{return Err("generator call requires a synchronous generator function".into());}
+		if self.native.generators.frames.len()>=generator_state::MAX_GENERATORS{self.native.asynchronous.release_settled_promises();}
 		let other=*self.live_strings+self.invocation.register_strings+self.suspended_strings+self.native.retained_storage_bytes().saturating_sub(self.native.generators.storage_bytes());
 		let owner=self.native.generators.allocate(function,target.registers,other)?;
 		let mut registers=vec![None;target.registers];

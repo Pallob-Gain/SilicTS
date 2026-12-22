@@ -50,6 +50,7 @@ pub(crate) fn root() -> Widget {
 pub(super) fn fixture() -> Package {
     Package {
         identity: aot::Identity::Checked(aot::fingerprint, false),
+        omission: Default::default(),
         fixed_constants: None,
         #[cfg(not(target_os = "espidf"))]
         filesystem_source: None,

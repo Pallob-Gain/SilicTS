@@ -51,7 +51,7 @@ mod snapshot;
 #[path = "values_symbols.rs"]
 mod symbols;
 
-const MAX_CONTAINERS: usize = 1024;
+pub(super) const MAX_CONTAINERS: usize = 1024;
 pub(super) const MAX_ITEMS: usize = 65536;
 const MAX_PROTOTYPES: usize = 64;
 const VALUE_BYTES: usize = std::mem::size_of::<Value>();
@@ -1026,10 +1026,7 @@ impl Registry {
     // One more container changes no admission or collection decision.
     #[cfg(any(not(target_os = "espidf"), all(feature = "json-stringify", feature = "packed-records")))]
     pub(super) fn literal_room(&self) -> bool {
-        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
         let limit = super::gc::CONTAINER_PRESSURE - 1;
-        #[cfg(all(target_os = "espidf", feature = "fixed-no-cycle-collector"))]
-        let limit = MAX_CONTAINERS;
         self.container_slots() < limit
     }
 
@@ -1097,7 +1094,8 @@ impl Registry {
     // estimated at the last GC boundary. Signal the next boundary in both cases.
     #[inline]
     fn note_container_pressure(&self, _slots: usize) {
-        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector",
+            not(feature = "fixed-promise-pressure"))))]
         if _slots >= super::gc::CONTAINER_PRESSURE - 1 {
             self.gc_requested.set(true);
         }
@@ -1109,10 +1107,7 @@ impl Registry {
     // payload bytes, even if we can reuse the registration slot.
     /// Whether another container needs neither a prune nor a collection.
     pub(super) fn spare_slot(&self) -> bool {
-        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
         let threshold = super::gc::CONTAINER_PRESSURE - 1;
-        #[cfg(all(target_os = "espidf", feature = "fixed-no-cycle-collector"))]
-        let threshold = MAX_CONTAINERS;
         self.container_slots() < threshold
     }
 
@@ -1393,10 +1388,7 @@ impl Registry {
     ) -> Option<(super::typed::heap::ObjRef, usize)> {
         let charge = self.heap.open_charge(constant)?;
         // The checked path also requests a collection near this limit.
-        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
         let limit = super::gc::CONTAINER_PRESSURE - 1;
-        #[cfg(all(target_os = "espidf", feature = "fixed-no-cycle-collector"))]
-        let limit = MAX_CONTAINERS;
         if used.saturating_add(charge) >= MAX_STRING_STORAGE_BYTES * 3 / 4
             || self.container_slots() >= limit
             || self.exact_growth() || self.json_storage_bound.get().is_some()
@@ -1425,7 +1417,6 @@ impl Registry {
         }
         let slots = self.container_slots();
         if slots > MAX_CONTAINERS - GROUP { return None; }
-        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
         if slots + GROUP >= super::gc::CONTAINER_PRESSURE { return None; }
         debug_assert!(used >= self.scan_storage_bytes());
         let mut array = owner.try_borrow_mut().ok()?;
@@ -1499,10 +1490,7 @@ impl Registry {
                 // Weak counts overestimate live slots. Below both limits
                 // the exact count cannot change the admission decision.
                 // Prune every 16 slots so temporary headers cannot pile up.
-                #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
                 let threshold = super::gc::CONTAINER_PRESSURE - 1;
-                #[cfg(all(target_os = "espidf", feature = "fixed-no-cycle-collector"))]
-                let threshold = MAX_CONTAINERS;
                 if cfg!(any(not(target_os = "espidf"), feature = "rooted-fields"))
                     && self.objects.len() & 15 != 0 && self.container_slots() < threshold
                 {

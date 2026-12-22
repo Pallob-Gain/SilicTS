@@ -30,7 +30,7 @@ test('verified constant dependencies select BigInt and RegExp without unrelated 
 });
 
 
-test('synchronous captured inputs can omit graph collection but self-capturing cells cannot', () => {
+test('captured inputs can omit graph collection but repeated self-capturing cells cannot', () => {
 	const describe = source => inspect(source, { packageVersion: 40, target: 'ES3C28P' });
 	const safe = describe(`
 		function scale(factor:int) { return (x:int) => x * factor; }
@@ -43,11 +43,10 @@ test('synchronous captured inputs can omit graph collection but self-capturing c
 			again = () => again();
 			return again;
 		}
-		const recurse = loop();
-		console.log(typeof recurse);
+		for (let turn = 0; turn < 3; turn++) console.log(typeof loop());
 	`);
 	const lowering = {aotAbiVersion: 10, legacyLowering: false};
-	assert.equal(safe.collectorProof?.kind, 'acyclic-data-v1');
+	assert.equal(safe.collectorProof?.kind, 'points-to-v1');
 	assert.equal(firmwareCycleCollector(lowering, safe, []), 'omitted-acyclic-v1');
 	assert.equal(cycle.collectorProof, undefined);
 	assert.equal(firmwareCycleCollector(lowering, cycle, []), 'retained');
@@ -57,21 +56,25 @@ test('mixed programs filter only verified scalar cells and scalar collection ent
 	const lowering = {aotAbiVersion: 10, legacyLowering: false};
 	const describe = source => inspect(source, { target: 'ES3C28P' });
 	const cycle = describe(`
-		let again: () => int = () => 0;
-		again = () => again();
 		const counts = new Map<string,int>();
-		counts.set('a', 2);
-		console.log(typeof again, counts.size);
+		function loop() {
+			let again: () => int = () => 0;
+			again = () => again();
+			counts.set('a', 2);
+			return again;
+		}
+		for (let turn = 0; turn < 3; turn++) console.log(typeof loop(), counts.size);
 	`);
 	const keys = describe(`
+		interface Entry { owner: Map<string, Entry> }
 		function run() {
 			let count: int = 0;
 			const inc = () => ++count;
-			const callbacks = new Set<() => int>();
-			callbacks.add(inc);
-			console.log(callbacks.size, inc());
+			const owner = new Map<string, Entry>();
+			owner.set('self', { owner });
+			console.log(owner.size, inc());
 		}
-		run();
+		for (let turn = 0; turn < 3; turn++) run();
 	`);
 	assert.deepEqual(firmwareCollectorLeaves(lowering, cycle, []), ['tables']);
 	assert.deepEqual(firmwareCollectorLeaves(lowering, keys, []), ['cells']);
@@ -100,13 +103,15 @@ test('UVM40 collector proof distinguishes plain telemetry from cyclic collection
 	`);
 	const cyclic = inspectTyped(`
 		interface Box { m:Map<string, Box> }
-		const m = new Map<string, Box>();
-		const box = {m};
-		m.set('test', box);
-		console.log(m.has('test'));
+		for (let turn = 0; turn < 3; turn++) {
+			const m = new Map<string, Box>();
+			const box = {m};
+			m.set('test', box);
+			console.log(m.has('test'));
+		}
 	`);
 	const lowering = { aotAbiVersion: 10, legacyLowering: false };
-	assert.equal(telemetry.collectorProof.kind, 'acyclic-data-v1');
+	assert.equal(telemetry.collectorProof.kind, 'points-to-v1');
 	assert.ok(telemetry.languageFeatures.includes('json-projection'));
 	assert.equal(firmwareCycleCollector(lowering, telemetry, []), 'omitted-acyclic-v1');
 	assert.equal(cyclic.collectorProof, undefined);

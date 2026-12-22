@@ -30,6 +30,7 @@ struct Options {
     async_native_module: Option<PathBuf>,
     describe: bool,
     describe_lifetimes: bool,
+    describe_collector: bool,
     fixed_firmware: bool,
     fixed_shape: bool,
     ownership_proof: Option<FixedOwnershipProof>,
@@ -70,7 +71,7 @@ fn default_triple() -> Result<&'static str, String> {
 }
 
 fn help() {
-    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-layout HEADER.h] [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe | --describe-lifetimes] [--fixed-firmware | --fixed-shape]\n          [--emit-loop-report OUTPUT.json] [--no-integer-loops] [--no-instruction-count]\n          [--emit-fixed-image OUTPUT.fixed] [--validate-fonts] [--asset-root DIRECTORY]\n          [--async-native-registry SIGNATURES.tsv] [--async-native-module BINDINGS.rs]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\n--describe-lifetimes prints proposed UVM40 reference releases as JSON without code generation.\n--emit-loop-report writes the integer loop coverage report (silicts-loop-coverage-v1\nJSON) of the fast-only IR; it requires --fixed-firmware or --fixed-shape.\n--no-integer-loops disables integer loop versions of counted loop nests in fast\nbodies (board A/B control); the report then lists every loop nest as disabled.\n--no-instruction-count uses a checkpoint countdown in fixed ABI v10 LLVM IR.\nIt requires --fixed-firmware without a counter reader or --fixed-shape for IR\ninspection only. It excludes --emit-host.\n--validate-fonts also checks every packaged font payload and its supported TTF profile.\n--asset-root selects the directory containing external assets (default: package parent);\nit requires --validate-fonts or --fixed-firmware.\n--fixed-shape emits fast-only firmware code for host tests. It requires --emit-llvm,\nallows --emit-host and excludes firmware registration and image outputs. The host\nkeeps checked package loading and rejects explicit instruction budgets.\n--fixed-firmware requires --emit-registration and excludes --emit-host; static\nhardware checks run on the host for the exact immutable package. The registration\nembeds the stripped fixed-execution image derived from it (no instruction bytes or\nexception records), written to --emit-fixed-image or, by default, next to the\nregistration with the .fixed extension. Every font payload is validated in this\nmode even without --validate-fonts.\n--emit-fixed-image alone verifies the package and writes only that derived image.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
+    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-layout HEADER.h] [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe | --describe-lifetimes | --describe-collector]\n          [--fixed-firmware | --fixed-shape]\n          [--emit-loop-report OUTPUT.json] [--no-integer-loops] [--no-instruction-count]\n          [--emit-fixed-image OUTPUT.fixed] [--validate-fonts] [--asset-root DIRECTORY]\n          [--async-native-registry SIGNATURES.tsv] [--async-native-module BINDINGS.rs]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\n--describe-lifetimes prints proposed UVM40 reference releases as JSON without code generation.\n--describe-collector prints why the package needs a cycle collector, or that it needs none.\n--emit-loop-report writes the integer loop coverage report (silicts-loop-coverage-v1\nJSON) of the fast-only IR; it requires --fixed-firmware or --fixed-shape.\n--no-integer-loops disables integer loop versions of counted loop nests in fast\nbodies (board A/B control); the report then lists every loop nest as disabled.\n--no-instruction-count uses a checkpoint countdown in fixed ABI v10 LLVM IR.\nIt requires --fixed-firmware without a counter reader or --fixed-shape for IR\ninspection only. It excludes --emit-host.\n--validate-fonts also checks every packaged font payload and its supported TTF profile.\n--asset-root selects the directory containing external assets (default: package parent);\nit requires --validate-fonts or --fixed-firmware.\n--fixed-shape emits fast-only firmware code for host tests. It requires --emit-llvm,\nallows --emit-host and excludes firmware registration and image outputs. The host\nkeeps checked package loading and rejects explicit instruction budgets.\n--fixed-firmware requires --emit-registration and excludes --emit-host; static\nhardware checks run on the host for the exact immutable package. The registration\nembeds the stripped fixed-execution image derived from it (no instruction bytes or\nexception records), written to --emit-fixed-image or, by default, next to the\nregistration with the .fixed extension. Every font payload is validated in this\nmode even without --validate-fonts.\n--emit-fixed-image alone verifies the package and writes only that derived image.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
 }
 
 fn parse() -> Result<Option<Options>, String> {
@@ -102,6 +103,7 @@ fn parse() -> Result<Option<Options>, String> {
     let mut async_native_module = None;
     let mut describe = false;
     let mut describe_lifetimes = false;
+    let mut describe_collector = false;
     let mut fixed_firmware = false;
     let mut fixed_shape = false;
     let mut ownership_proof = None;
@@ -121,6 +123,13 @@ fn parse() -> Result<Option<Options>, String> {
                 return Err("duplicate AOT option: --describe-lifetimes".into());
             }
             describe_lifetimes = true;
+            continue;
+        }
+        if option == "--describe-collector" {
+            if describe_collector {
+                return Err("duplicate AOT option: --describe-collector".into());
+            }
+            describe_collector = true;
             continue;
         }
         if option == "--validate-fonts" && !validate_fonts {
@@ -253,8 +262,14 @@ fn parse() -> Result<Option<Options>, String> {
     {
         return Err("--describe-lifetimes excludes --describe and code generation".into());
     }
-    if llvm.is_none() && !describe && !describe_lifetimes && fixed_image.is_none() {
-        return Err("--emit-llvm, --describe, --describe-lifetimes or --emit-fixed-image is required".into());
+    if describe_collector
+        && (describe || describe_lifetimes || llvm.is_some() || fixed_image.is_some()
+            || host.is_some() || registration.is_some())
+    {
+        return Err("--describe-collector excludes the other descriptions and code generation".into());
+    }
+    if llvm.is_none() && !describe && !describe_lifetimes && !describe_collector && fixed_image.is_none() {
+        return Err("--emit-llvm, --describe, --describe-lifetimes, --describe-collector or --emit-fixed-image is required".into());
     }
     if fixed_firmware && (registration.is_none() || host.is_some()) {
         return Err(
@@ -367,6 +382,7 @@ fn parse() -> Result<Option<Options>, String> {
         async_native_module,
         describe,
         describe_lifetimes,
+        describe_collector,
         fixed_firmware,
         fixed_shape,
         ownership_proof,
@@ -497,6 +513,10 @@ fn run() -> Result<(), String> {
         return package
             .describe_lifetimes(std::io::BufWriter::new(std::io::stdout().lock()))
             .map_err(|error| error.to_string());
+    }
+    if options.describe_collector {
+        println!("{}", package.describe_collector());
+        return Ok(());
     }
     if options.describe {
         println!("{}", package.description_json());
