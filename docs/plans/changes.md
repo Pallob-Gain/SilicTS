@@ -120,6 +120,19 @@ the host. Keep the host responsive while a session runs.
   type. Before, `0 as const` became a 64-bit value, so
   `Thread.Priority.low` failed a runtime check and the thread example
   stopped with a panic.
+- N1. Every step of an optional chain now uses the lowering of the same
+  step without `?.`. Before, `text?.length === 5` was silently false and
+  arithmetic on such a length stopped the program: 202 of 322 compared
+  steps differed. Three programs behave differently on purpose.
+  `const v: int = xs?.[9]` is a compile error if `xs` is never absent,
+  number methods in a chain are a compile error as without it, and
+  `obj?.run!?.()` stops if `obj` is absent.
+- N1. Tuple slots, fields with a constant key and `case` labels use the
+  declared width, so `pair[1] === 0.1` works for an `f64` slot. A
+  comparison that an unknown width would make impossible is an error. So
+  is a built-in method on a union of string and array.
+- NG2 and NG6. Replacing eight records in a list builds no temporary
+  tables of pointers.
 - Repairs after these merges. Three proofs no longer recognized code that
   another branch had changed: a balanced push and pop, native list loops
   with checked element reads, and combined checks at a function entry.
@@ -146,8 +159,10 @@ checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
   proof now accepts a consumed value whose slot is reused. A test compiles
   the board benchmark itself and requires both native loops. A comparison
   of every merged branch with the merged tree shows no other lost path.
-- A Map with text keys or object values still takes that slow path, before
-  and after this work.
+- A Map with text keys or object values took that slow path before and
+  after this work. Its loop now advances with one call per row as well: the
+  helper writes text and objects to the slots that the body reads. The
+  exact quota check stays, and near a limit the separate operations decide.
 - Limits still missed: the first and the short async wait, `for await`,
   small JSON texts, eight-entry Map and Set inserts, `Array.map`, and an
   object that escapes its function. Indexed reads and writes miss by one

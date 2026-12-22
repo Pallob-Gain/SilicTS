@@ -25,12 +25,12 @@ a fix pass before it merges into `dev_claude`.
 | `claude/ng-loops`, `ng-json`, `ng-async`, `ng-props`, `ng-records` | NG1, NG4 to NG9, N1 | Merged |
 | `claude/ng-collections` | NG7, NG2 | Merged |
 | `claude/json-reference` | NG10 | Merged: C and C++ ports, extra controls |
-| `claude/optional-chain` | N1 | Wrong number types of built-in reads inside `?.`; in its fix pass |
+| `claude/optional-chain` | N1 | Merged: `?.` uses the ordinary lowering of each step |
 | `claude/ng-oldrt`, `claude/cleanup` | clean-up | Merged: old formats out of the runtime, tools and compiler |
 | `claude/ng-state` | NG10 | Read state slots inline |
 | `claude/ng-collector` | NG10 | One reachability proof instead of the whole-program collector proofs |
 | `claude/ng-leftovers` | NG10 | Audit reasons, key sort, SoftAP, constant tables, hardware loops |
-| `claude/ng-language` | N1 | Starts after optional-chain: numbers in JavaScript modules, destructured Map entries, numeric SSR children |
+| `claude/ng-language` | N1 | Numbers in JavaScript modules, destructured Map entries, numeric SSR children |
 
 The old-format inventory is the local file `out/claude/analysis/old-formats.json`. Board
 policy versions 1 to 3, JSON schema versions, native binding versions and the external
