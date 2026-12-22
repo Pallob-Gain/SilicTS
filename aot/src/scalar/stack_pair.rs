@@ -41,7 +41,7 @@ impl Pairs {
             matches!(b.operation, Operation::Value { opcode: 84, c, .. } if c >> 16 == 1)
         ).take(16) {
             let Some((pair, header, exit)) = prove(f, analysis, sites, b.pc) else { continue };
-            let first = b.pc - 2;
+            let first = b.pc;
             let group = analysis.groups.partition_point(|&(pc, _)| pc < header);
             for (&(pc, _), site) in analysis.groups[group..].iter().zip(&sites[group..]) {
                 if pc >= exit { break; }
@@ -91,7 +91,7 @@ pair_probe_{pc}:
   store i8 {CACHED}, ptr %pair_state_{pc}
   br i1 %allow_pair_{pc}, label %pair_native_{pc}, label %pair_checked_{pc}
 pair_native_{pc}:
-  ; silicts-pc {}", pc + 1).unwrap();
+  ; silicts-pc {pc}").unwrap();
         if kinds[source] == Kind::UInt32 {
             writeln!(out, "  %stack_index_{pc} = load i32, ptr %r{source}
   %stack_value_{pc} = uitofp i32 %stack_index_{pc} to double").unwrap();
@@ -104,7 +104,7 @@ pair_native_{pc}:
             writeln!(out, "  ; silicts-pc {}
   %stack_saved_{pc} = load {ty}, ptr %r{input}
   store {ty} %stack_saved_{pc}, ptr %r{dest}
-  store i1 true, ptr %dirty_{dest}", pc + 3).unwrap();
+  store i1 true, ptr %dirty_{dest}", pc + 1).unwrap();
         }
         writeln!(out, "  ; silicts-pc {}
   store {} %stack_value_{pc}, ptr %r{result}
@@ -121,12 +121,11 @@ pair_checked_{pc}:
 fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], push: usize) -> Option<(Pair, usize, usize)> {
     use Operation::{Branch, Jump, Poll, Value as V};
     let op = |i: usize| f.blocks.get(i).map(|b| b.operation);
-    let first = push.checked_sub(2)?;
-    let V { opcode: 3, a: receiver, b: owner, c: 0 } = op(first)? else { return None };
-    let V { opcode: 3, a: key, b: source, c: 0 } = op(push - 1)? else { return None };
-    let V { a: length, b, c, .. } = op(push)? else { return None };
+    let V { opcode: 3, a: key, b: source, c: 0 } = op(push.checked_sub(1)?)? else { return None };
+    // The push reads the list in place. A scalar argument cannot replace it.
+    let V { a: length, b: owner, c, .. } = op(push)? else { return None };
     let numeric = |kind: Kind| kind.numeric() || matches!(kind, Kind::Primitive(1..=9));
-    if b != receiver || c != (1 << 16) + key + 1 || !a.pure[push - 1]
+    if c != (1 << 16) + key + 1 || !a.pure[push - 1]
         || !numeric(a.kinds[source]) || a.kinds[source] != a.kinds[key]
     { return None; }
     // A compound assignment snapshots its left operand before pop().
@@ -146,7 +145,7 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], push: usize) -> Op
     if c != (2 << 16) + base || fallback != base + 1 || !a.pure[pop - 1]
         || lane(a.kinds[fallback]) != a.kinds[result] || lane(a.kinds[source]) != a.kinds[result]
         || verified_kind(f, result) != Some(a.kinds[result]) { return None; }
-    let temps = [receiver, key, length, base, fallback, result];
+    let temps = [key, length, base, fallback, result];
     for (i, r) in temps.iter().enumerate() {
         if *r < f.arity || *r == owner || *r == source || temps[..i].contains(r)
             || saved.is_some_and(|(dest, input)| *r == dest || *r == input) { return None; }
@@ -157,13 +156,13 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], push: usize) -> Op
     // The native edge skips the checked groups wholesale. Even when a
     // separate scalar stays dirty across effects, no unrelated frame store
     // may be skipped. Only the private key/default temporaries may flush.
-    if sites[group(first)? + 1..group(end)?].iter().any(Option::is_some)
-        || !a.dirty_at[first].is_empty() || !a.dirty_at[pop - 2].is_empty()
+    if sites[group(push)? + 1..group(end)?].iter().any(Option::is_some)
+        || !a.dirty_at[pop - 2].is_empty()
         || a.dirty_at[push].iter().any(|&r| r != key)
         || a.dirty_at[pop].iter().any(|&r| r != fallback)
     { return None; }
     let back = f.blocks.iter().skip(end).take(64).find(|b|
-        matches!(b.operation, Jump { target } if target < first))?.pc;
+        matches!(b.operation, Jump { target } if target < push))?.pc;
     let Jump { target: start } = op(back)? else { return None };
     let exit = back + 1;
     if back - start > 96 || op(start)? != Poll || group(exit).is_none()
@@ -173,24 +172,24 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], push: usize) -> Op
         let inside = (start..=back).contains(&at);
         if let Jump { target } | Branch { when_false: target, .. } = block.operation {
             if inside {
-                if at != back && (at >= first || target != exit) { return None; }
+                if at != back && (at >= push || target != exit) { return None; }
             } else if (start + 1..=back).contains(&target) { return None; }
         }
         // A captured list can share a function with an externally
         // supplied count. Its checked comparison still runs on every
         // iteration, outside the forwarded region. Neither the simple
         // bound copy nor integer less-than can observe or mutate a list.
-        let checked_bound = at < first && match block.operation {
+        let checked_bound = at < push && match block.operation {
             V { opcode: 3, c: 0, .. } => true,
             V { opcode: 60, c, .. } => matches!(crate::primitive::decode(c), (5 | 6, 13, _)),
             _ => false,
         };
-        if inside && !checked_bound && ![first, push, pop - 2, pop].contains(&at)
+        if inside && !checked_bound && ![push, pop - 2, pop].contains(&at)
             && (!a.pure[at] || !matches!(block.operation, Poll | Jump { .. } | Branch { .. }
                 | V { opcode: 0 | 4..=13 | 60, .. } | V { opcode: 3, c: 0, .. }))
         { return None; }
         for r in writes(block.operation).into_iter().flatten() {
-            if inside && (r == owner || r == receiver && at != first || r == base && at != pop - 2)
+            if inside && (r == owner || r == base && at != pop - 2)
                 || r == key && at != push - 1 || r == length && at != push
                 || r == fallback && at != pop - 1 || r == result && at != pop
             { return None; }
