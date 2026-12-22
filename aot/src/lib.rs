@@ -879,6 +879,41 @@ mod size_tests {
     }
 
     #[test]
+    fn json_results_skip_a_temporary_only_when_the_next_move_owns_it() {
+        use uvm_runtime::aot::{MOVE_LAST_LEAF, MOVE_LAST_STRING, MOVE_OWNED};
+        use Operation::{Branch, Jump, Return, Value};
+        let parse = |a, b| Value { opcode: 55, a, b, c: (2 << 16) | 2 };
+        let copy = |a, b, c| Value { opcode: 3, a, b, c };
+        let end = Return { register: 7 };
+        let check = |ops: &[Operation]| crate::bindings::json_moves(&suspension_fixture(ops, false));
+        for selector in [129, 209, 210] {
+            assert_eq!(check(&[parse(6, selector), copy(7, 6, MOVE_OWNED), end]), [(0, 7)]);
+        }
+        // The variable may be the input itself.
+        assert_eq!(check(&[parse(6, 209), copy(2, 6, MOVE_OWNED), end]), [(0, 2)]);
+        // Other results, and moves that leave the temporary alive.
+        assert!(check(&[parse(6, 128), copy(7, 6, MOVE_OWNED), end]).is_empty());
+        for hint in [0, MOVE_LAST_LEAF, MOVE_LAST_STRING] {
+            assert!(check(&[parse(6, 209), copy(7, 6, hint), end]).is_empty());
+        }
+        assert!(check(&[parse(6, 209), copy(7, 5, MOVE_OWNED), end]).is_empty());
+        assert!(check(&[parse(6, 209), copy(8, 1, 0), copy(7, 6, MOVE_OWNED), end]).is_empty());
+        // Another path can enter the MOVE with a different result.
+        assert!(check(&[parse(6, 209), copy(7, 6, MOVE_OWNED), Jump { target: 1 }]).is_empty());
+        assert!(check(&[parse(6, 209), copy(7, 6, MOVE_OWNED), Branch { register: 1, when_false: 1 }, end]).is_empty());
+        let mut f = suspension_fixture(&[parse(6, 209), copy(7, 6, MOVE_OWNED), copy(8, 1, 0), end], false);
+        assert_eq!(crate::bindings::json_moves(&f), [(0, 7)]);
+        f.blocks[2].catch = Some(ir::CatchTarget { block: 1, register: 9 });
+        assert!(crate::bindings::json_moves(&f).is_empty());
+        // A release between the two keeps its own place in the order.
+        for (pc, kept) in [(0, true), (1, false), (2, true)] {
+            let mut f = suspension_fixture(&[parse(6, 209), copy(7, 6, MOVE_OWNED), end], false);
+            f.releases.push(SuspendMask { pc, first: 0, dead: 1 << 3 });
+            assert_eq!(!crate::bindings::json_moves(&f).is_empty(), kept, "{pc}");
+        }
+    }
+
+    #[test]
     fn physical_suspensions_shift_and_merge_only_on_fixed_output() {
         use uvm_runtime::aot::FixedFunction;
         let source = vec![

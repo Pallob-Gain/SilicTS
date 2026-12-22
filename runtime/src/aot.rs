@@ -2495,6 +2495,9 @@ pub const MOVE_LAST_STRING: usize = 1;
 pub const MOVE_LAST_LEAF: usize = 2;
 /// The source is dead at the successor. Transfer ownership and its charge.
 pub const MOVE_OWNED: usize = 3;
+/// Marks a JSON destination that includes the owned MOVE at the next PC.
+/// Bits 15-0 name its destination, bits 30-16 its source.
+pub const JSON_MOVES: usize = 1 << 31;
 operation!(uvm_aot_move, 3);
 operation!(uvm_aot_add, 4);
 operation!(uvm_aot_sub, 5);

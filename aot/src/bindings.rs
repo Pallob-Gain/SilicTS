@@ -24,6 +24,9 @@ pub(crate) struct Bindings {
     pub stringify: Vec<usize>,
     /// PCs of STRUCT_NEW whose record only the next JSON.stringify reads.
     pub json_literals: Vec<usize>,
+    /// JSON inputs whose result only passes through a temporary. Each pair
+    /// is the PC and the destination of the MOVE that follows it.
+    pub json_moves: Vec<(usize, usize)>,
     pub metadata: Option<([usize; 2], usize, usize)>,
     pub widget_links: Option<Arc<(Vec<(u16, u16, u8)>, Vec<(u16, u16)>)>>,
     /// None for raw, legacy and otherwise unverified program views.
@@ -42,7 +45,7 @@ impl Bindings {
             matches!(block.operation, Operation::Value { opcode: 55, b: 219, .. }));
         Self { machine_numbers: package.aot_machine_numbers(), primitive_lists,
             clock: package.aot_clock_import(), exact: Arc::new(exact), direct_only: false, depth_bound: None,
-            discarded_calls: Vec::new(), stringify: Vec::new(), json_literals: Vec::new(),
+            discarded_calls: Vec::new(), stringify: Vec::new(), json_literals: Vec::new(), json_moves: Vec::new(),
             metadata: package.aot_metadata(), widget_links: package.aot_widget_links().map(Arc::new) }
     }
 
@@ -54,10 +57,47 @@ impl Bindings {
         self.json_literals.binary_search(&pc).is_ok()
     }
 
+    pub fn json_move(&self, pc: usize) -> Option<usize> {
+        self.json_moves.binary_search_by_key(&pc, |&(at, _)| at).ok().map(|i| self.json_moves[i].1)
+    }
+
     pub fn direct(&self, id: usize, window: usize) -> Option<&str> {
         let entry = self.exact.get(&id)?;
         (window >> 16 == entry.binding.parameters.len()).then_some(entry.name.as_str())
     }
+}
+
+/// Instructions that control flow can reach other than by falling through.
+fn jump_targets(function: &crate::ir::Function) -> Vec<bool> {
+    let mut entry = vec![false; function.blocks.len()];
+    for block in &function.blocks {
+        match block.operation {
+            Operation::Jump { target } | Operation::Branch { when_false: target, .. } => entry[target] = true,
+            _ => {}
+        }
+        if let Some(catch) = block.catch { entry[catch.block] = true; }
+    }
+    entry
+}
+
+/// Find JSON inputs whose temporary the next instruction gives up. The
+/// checked ownership of that MOVE proves the temporary dead afterwards.
+/// Nothing may enter or release between the two. The input entries write
+/// their destination last and only on success, so a handler still finds the
+/// previous value of the variable.
+pub(crate) fn json_moves(function: &crate::ir::Function) -> Vec<(usize, usize)> {
+    use Operation::Value;
+    let mut pairs: Vec<_> = function.blocks.windows(2).enumerate().filter_map(|(pc, pair)| {
+        let Value { opcode: 55, a: temporary, b: 129 | 209 | 210, .. } = pair[0].operation else { return None };
+        let Value { opcode: 3, a, b, c: uvm_runtime::aot::MOVE_OWNED } = pair[1].operation else { return None };
+        (b == temporary && a != b && a <= 0xffff && b <= 0x7fff
+            && function.releases_at(pc + 1).next().is_none()).then_some((pc, a))
+    }).collect();
+    if !pairs.is_empty() {
+        let entry = jump_targets(function);
+        pairs.retain(|&(pc, _)| !entry[pc + 1]);
+    }
+    pairs
 }
 
 /// Find records that exist only to be printed by the next instruction. The
@@ -81,14 +121,7 @@ pub(crate) fn json_literals(function: &crate::ir::Function) -> Vec<usize> {
         kept.then_some((pc, record, result))
     }).collect();
     if candidates.is_empty() { return Vec::new(); }
-    let mut entry = vec![false; function.blocks.len()];
-    for block in &function.blocks {
-        match block.operation {
-            Operation::Jump { target } | Operation::Branch { when_false: target, .. } => entry[target] = true,
-            _ => {}
-        }
-        if let Some(catch) = block.catch { entry[catch.block] = true; }
-    }
+    let entry = jump_targets(function);
     candidates.into_iter().filter(|&(pc, record, result)| {
         if entry[pc + 1] { return false; }
         if result == record { return true; }

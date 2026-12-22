@@ -440,6 +440,33 @@ impl Machine<'_> {
         Ok(destination)
     }
 
+    /// Store a JSON result, together with the following owned MOVE if the
+    /// destination names one. Neither store of a value without string bytes
+    /// can fail. Text repeats the MOVE exactly, at its own position.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-parse", feature = "json-decode"))]
+    fn assign_json(&mut self, destination: usize, value: Value) -> Result<()> {
+        if destination & aot::JSON_MOVES == 0 { return self.assign(destination, value); }
+        let (target, temporary) = (destination & 0xffff, destination >> 16 & 0x7fff);
+        let charge = value.string_bytes();
+        if charge != 0 {
+            self.assign(temporary, value)?;
+            self.invocation.position.pc += 1;
+            if let Err(error) = self.transfer_value(target, temporary) {
+                self.account(1); // The emitter has not counted the MOVE yet.
+                return Err(error);
+            }
+            self.invocation.register_strings -= charge;
+            return Ok(());
+        }
+        if let Some(old) = self.registers.get_mut(temporary).and_then(Option::take) {
+            self.invocation.register_strings -= old.string_bytes();
+        }
+        #[cfg(feature = "reuse-json-block")]
+        return self.replace_record(target, value);
+        #[cfg(not(feature = "reuse-json-block"))]
+        self.assign(target, value)
+    }
+
     /// Store a record in a slot that may hold the last reference to the
     /// previous JSON result. Only retire that one after validation.
     #[cfg(feature = "reuse-json-block")]
@@ -2118,7 +2145,7 @@ impl Machine<'_> {
             active + self.native.non_value_storage_bytes()
         };
         match self.native.values.parse_json(text, other) {
-            Ok(value) => self.assign(destination, value),
+            Ok(value) => self.assign_json(destination, value),
             Err(error) => {
                 self.retained_storage = None;
                 Err(error)
@@ -2132,7 +2159,7 @@ impl Machine<'_> {
         let mut linked = true;
         if op == 209 {
             match self.linked_json(source, schema, &mut linked) {
-                Some(Ok(value)) => return match self.assign(destination, value) {
+                Some(Ok(value)) => return match self.assign_json(destination, value) {
                     Ok(()) => OK,
                     Err(error) => self.trap(error),
                 },
@@ -2141,7 +2168,7 @@ impl Machine<'_> {
             }
         }
         match self.decode_json(op, source, schema, linked) {
-            Ok(Some(value)) => match self.assign(destination, value) {
+            Ok(Some(value)) => match self.assign_json(destination, value) {
                 Ok(()) => OK,
                 Err(error) => self.trap(error),
             },
@@ -4137,6 +4164,64 @@ mod accounting_tests {
                 assert_eq!(text, Value::String(format!(r#"{{"id":{i},"name":"n{i}"}}"#).into()));
             }
         });
+    }
+
+    // The merged store against the parse and MOVE it replaces, with every
+    // observable result and the position and count of a failure.
+    #[test]
+    fn merged_json_moves_match_the_two_instructions_they_replace() {
+        let run = |merged: bool, input: &str, stale: &Value, old: &Value, free: Option<usize>| {
+            let mut native = NativeState::default();
+            let mut seen = None;
+            with_accounting_machine(&mut native, &[], |m| {
+                m.assign(0, Value::String(input.into())).unwrap();
+                m.assign(1, stale.clone()).unwrap();
+                m.assign(2, old.clone()).unwrap();
+                m.invocation.position.pc = 7;
+                if let Some(free) = free {
+                    *m.live_strings = MAX_STRING_STORAGE_BYTES - m.invocation.register_strings - free;
+                }
+                let before = m.metrics.instructions;
+                let status = if merged {
+                    m.json_native::<129>(aot::JSON_MOVES | 1 << 16 | 2, 0, 0)
+                } else {
+                    let status = m.json_native::<129>(1, 0, 0);
+                    if status == OK {
+                        // The emitter stores the position, then counts.
+                        m.invocation.position.pc = 8;
+                        let status = m.perform::<3>(2, 1, aot::MOVE_OWNED);
+                        if status != OK { m.account(1); }
+                        status
+                    } else { status }
+                };
+                let pc = if status == OK { 0 } else { m.invocation.position.pc };
+                let error = m.error.take().map(|error| format!("{error:?}"));
+                let value = m.registers[2].clone().unwrap();
+                let text = match &value {
+                    Value::Object(_) | Value::Array(_) => m.native.values.operation(128, &[&value], 0).unwrap(),
+                    other => other.clone(),
+                };
+                seen = Some((status, pc, error, text, m.registers[1].is_none(), m.invocation.register_strings,
+                    m.metrics.instructions - before, m.native.values.storage_bytes()));
+            });
+            seen.unwrap()
+        };
+        let text = |n: usize| Value::String("t".repeat(n).into());
+        let long = format!("\"{}\"", "s".repeat(300));
+        let mut failed_move = false;
+        for input in [r#"{"a":1,"b":"two"}"#, "[1,2]", "true", "null", "7", r#""""#, r#""ab""#, &long, "{", ""] {
+            for stale in [Value::Undefined, text(3), text(400)] {
+                for old in [Value::Undefined, text(2), text(500)] {
+                    for free in [None, Some(100_000), Some(700), Some(350), Some(299), Some(100), Some(0)] {
+                        let expected = run(false, input, &stale, &old, free);
+                        assert_eq!(run(true, input, &stale, &old, free), expected, "{input} {stale:?} {old:?} {free:?}");
+                        failed_move |= expected.0 == TRAP && expected.1 == 8;
+                    }
+                }
+            }
+        }
+        // A text root is counted twice until its MOVE ends.
+        assert!(failed_move);
     }
 
     #[test]

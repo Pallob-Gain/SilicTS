@@ -4309,6 +4309,14 @@ pub(super) fn emit(
             || (opcode == 55 && b == 209))
             && produces(analysis.kinds[a])
     };
+    // Both halves of a pair ask here. Only the generic call of a managed
+    // result can store through its temporary. Bodies with a budget keep the
+    // MOVE, because the budget can end between the two instructions.
+    let merged_move = |pc: usize| {
+        let target = function.bindings.json_move(pc).filter(|_| single && !analysis.buffer_reads[pc])?;
+        let Operation::Value { a, .. } = function.blocks[pc].operation else { return None };
+        (!analysis.kinds[a].native() && !analysis.kinds[target].native()).then_some(target)
+    };
     let indexes = indexes::plan(program, function, analysis, single && !mixed_reads, produces_index);
     let number_keys = lookup::plan(function, analysis, single && !mixed_reads, produces_index);
     let insertions = lookup::insertions(function, analysis, single && !mixed_reads && verified_fixed);
@@ -4929,7 +4937,7 @@ pub(super) fn emit(
             Operation::Value { opcode, a, b, c } => {
                 // Keep the original PC, checkpoint and charge. Only the
                 // redundant owner assignment itself can disappear.
-                if staged.redundant(pc) {
+                if staged.redundant(pc) || pc != 0 && merged_move(pc - 1).is_some() {
                     writeln!(out, "  br label %{next}").unwrap();
                     continue;
                 }
@@ -5179,6 +5187,10 @@ class_ready_{pc}:
                     let slot = if slot == a {
                         crate::native_destination(function, typed, pc, opcode, a, c)
                     } else { slot };
+                    let slot = merged_move(pc).map_or(slot, |target| {
+                        debug_assert_eq!(slot, a);
+                        uvm_runtime::aot::JSON_MOVES | a << 16 | target
+                    });
                     let (name, b, c) = crate::native_operation(
                         function, typed.then_some(program), pc, opcode, b, c,
                     ).unwrap();

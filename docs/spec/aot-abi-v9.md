@@ -501,6 +501,16 @@ select these entries at compile time. The typed parser keeps its exception
 edge, while the recoverable decoder produces a result value. See the
 [compiled field plans](package-v38.md#compiled-field-plans).
 
+If the next instruction is an owned MOVE of that result, fixed code passes
+both destinations in one call. Bit 31 of the destination operand marks this
+form. Bits 15-0 then hold the variable's register and bits 30-16 the
+temporary. The helper clears the temporary and stores the result in the
+variable. The emitter requires a MOVE with no other entry and no release
+before it. It keeps the MOVE's position and charge but makes no second call.
+A failed parse changes neither register. A text result still takes both
+quota checks, the second one at the position of the MOVE. Bodies with an
+instruction budget keep the two calls.
+
 Selector 128 binds `uvm_aot_json_stringify` with the same parameters. The
 schema operand is zero. All encoders write one growing string allocation
 and hand it over as the result.
