@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { nativeDriver } from '../hardware/drivers.mjs';
 import { validateAudioDecoderSelection } from './firmware-audio-decoders.mjs';
 import { validateVideoDecoderSelection } from './firmware-video.mjs';
-import { PLATFORM_NEEDS, SDK_LIBRARY_PREFIX, libraryPlatformNeeds, sdkLibraries } from '../compiler/libraries.mjs';
+import { ARDUINO_NEEDS, PLATFORM_NEEDS, SDK_LIBRARY_PREFIX, libraryPlatformNeeds, sdkLibraries } from '../compiler/libraries.mjs';
 const platformSources = fileURLToPath(new URL('../platforms/esp32s3/main/', import.meta.url));
 
 export function firmwareDriverPackages(features, { project, policies = [] } = {}) {
@@ -118,24 +118,29 @@ export function validateFirmwareFeatures(features, description) {
 // mbedTLS's server role, `httpsServer` (tls.httpListen) esp_https_server. The
 // SDK network API is IPv4-only, so lwIP omits IPv6 unless a linked native
 // library needs it; `ipv6NeededBy` names those libraries (`libraryNeeds` from
-// platformNeededBy's input), which is the reason `ipv6` is true.
+// platformNeededBy's input), which is the reason `ipv6` is true. A linked
+// access point import or a library in `softApNeededBy` keeps the driver's SoftAP.
+const ACCESS_POINT = 'silicts.wifi.startAccessPoint';
 export function firmwareNetworkSelection(features, nativeImports = [], libraryNeeds = []) {
 	const apis = features.networkApis ?? [];
 	const imported = name => nativeImports.some(binding => binding.name === name);
 	const httpsServer = imported('silicts.tls.httpListen');
 	const ipv6NeededBy = platformNeededBy(libraryNeeds, 'lwip-ipv6');
+	const softApNeededBy = platformNeededBy(libraryNeeds, 'wifi-softap');
 	return {
-		version: 3,
+		version: 4,
 		tcp: apis.includes('tcp'),
 		httpServer: apis.includes('http') || apis.includes('ws') || httpsServer,
 		tlsServer: httpsServer || imported('silicts.tls.listen') || imported('silicts.tls.accept'),
 		httpsServer,
 		ipv6: ipv6NeededBy.length > 0,
 		ipv6NeededBy,
+		softAp: imported(ACCESS_POINT) || softApNeededBy.length > 0,
+		softApNeededBy,
 	};
 }
 
-// Platform features that only native libraries may use directly (lwIP IPv6,
+// Platform features that native libraries may use directly (lwIP IPv6, SoftAP,
 // LVGL grid layout, L8/AL88/I1 blending; compiler/libraries.mjs). `libraryNeeds`
 // holds one { id, declared, needs } record per linked library, project or SDK;
 // this returns the ids of the libraries that keep `need`.
@@ -157,9 +162,9 @@ export function validateFirmwareNativeLibraryNeeds(records, nativeLibraries, { s
 		|| JSON.stringify(record.needs) !== JSON.stringify([...record.needs].sort())
 		|| (!record.declared && record.needs.length !== PLATFORM_NEEDS.length)))
 		throw new Error('Native library platform needs disagree with the linked libraries');
-	// The Arduino core may use lwIP's IPv6 API, so the library that links it keeps IPv6.
-	if (arduino && !records.some(record => record.needs.includes('lwip-ipv6')))
-		throw new Error('Firmware links the Arduino core but no native library keeps lwIP IPv6');
+	// The library that links the Arduino core keeps what that core may use.
+	if (arduino && !records.some(record => ARDUINO_NEEDS.every(need => record.needs.includes(need))))
+		throw new Error('Firmware links the Arduino core but no native library keeps ' + ARDUINO_NEEDS.join(' and '));
 	const catalog = records.some(record => record.id.startsWith(SDK_LIBRARY_PREFIX)) ? sdk ?? sdkLibraries() : [];
 	for (const record of records.filter(record => record.id.startsWith(SDK_LIBRARY_PREFIX))) {
 		const library = catalog.find(library => library.id === record.id);
@@ -171,15 +176,17 @@ export function validateFirmwareNativeLibraryNeeds(records, nativeLibraries, { s
 
 // Protocol sdkconfig overlays (platforms/esp32s3), merged in this order after
 // sdkconfig.network.defaults. The IPv4-only overlay omits lwIP's IPv6 unless a
-// linked native library needs it. HTTP server limits configure esp_http_server
+// linked native library needs it, and the station-only overlay omits SoftAP
+// without an access point import. HTTP server limits configure esp_http_server
 // and the HTTPS overlay esp_https_server; neither component exists in the
 // minimal IDF build unless the HTTP server group is selected. The TLS overlay
 // selects a client-only mbedTLS; the TLS server overlay restores both roles.
 export function firmwareNetworkSdkconfigOverlays(features, nativeImports = [], libraryNeeds = []) {
 	if (!features.network) return [];
-	const apis = features.networkApis, { httpServer, tlsServer, httpsServer, ipv6 } = firmwareNetworkSelection(features, nativeImports, libraryNeeds);
+	const apis = features.networkApis, { httpServer, tlsServer, httpsServer, ipv6, softAp } = firmwareNetworkSelection(features, nativeImports, libraryNeeds);
 	return [
 		...(ipv6 ? [] : ['sdkconfig.ipv4-only.defaults']),
+		...(softAp ? [] : ['sdkconfig.station-only.defaults']),
 		...(httpServer ? ['sdkconfig.http-server.defaults'] : []),
 		...(apis.includes('tls') ? ['sdkconfig.tls.defaults'] : []),
 		...(tlsServer ? ['sdkconfig.tls-server.defaults'] : []),
@@ -795,7 +802,7 @@ export function validateFirmwareBaseRecords(manifest) {
 	if (manifest.debug?.pathPrefixes === undefined) missing.push('debug.pathPrefixes');
 	const policy = aot ? 3 : 2;
 	if (manifest.packageValidation !== undefined && manifest.packageValidation?.version !== policy) missing.push('packageValidation version ' + policy);
-	if (manifest.networkSelection !== undefined && manifest.networkSelection?.version !== 3) missing.push('networkSelection version 3');
+	if (manifest.networkSelection !== undefined && manifest.networkSelection?.version !== 4) missing.push('networkSelection version 4');
 	if (manifest.guiWidgets !== undefined && manifest.guiWidgets !== null && manifest.guiWidgets?.version !== 2) missing.push('guiWidgets version 2');
 	requireRecords(missing);
 }
@@ -911,6 +918,7 @@ export function firmwareComponents(features, { arduino = false, usbDfu = false, 
 		sources.push('uvm_network.c');
 		requires.push('esp_wifi', 'esp_netif', 'esp_event', 'nvs_flash', 'lwip');
 	}
+	if (nativeImports.some(binding => binding.name === ACCESS_POINT)) defines.push('UVM_WITH_ACCESS_POINT');
 	if (network.tcp) defines.push('UVM_WITH_TCP');
 	// Request header blocks, async request ownership and the IDF HTTP server
 	// exist only for linked server operations; clients use TCP/TLS streams.

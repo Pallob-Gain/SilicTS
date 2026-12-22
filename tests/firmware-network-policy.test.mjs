@@ -6,6 +6,7 @@ import { validateFirmwareNetworkSelection } from '../tools/firmware-network-poli
 
 // Every version 3 image links lwIP's IPv4 input path.
 const ip4 = '42000000 T ip4_input\n';
+const accessPoint = '42000300 T hostap_init\n42000400 T dhcps_start\n';
 
 test('HTTP sockets remain available without the unused direct TCP SDK adapter', () => {
 	const features = { network: true, networkApis: ['http', 'wifi', 'ws'] };
@@ -16,7 +17,7 @@ test('HTTP sockets remain available without the unused direct TCP SDK adapter', 
 	const tlsFeatures = { network: true, networkApis: ['tls', 'wifi'] };
 	// lwIP's global tcp_connect and the local one inside esp-tls are not the adapter.
 	assert.deepEqual(validateFirmwareNetworkSelection(firmwareNetworkSelection(tlsFeatures), tlsFeatures,
-		ip4 + '42000000 T tcp_connect\n4228f21c t tcp_connect\n42000010 T esp_tls_conn_new_async'), { version: 3, tcp: false, httpServer: false, tlsServer: false, httpsServer: false, ipv6: false, ipv6NeededBy: [] });
+		ip4 + '42000000 T tcp_connect\n4228f21c t tcp_connect\n42000010 T esp_tls_conn_new_async'), { version: 4, tcp: false, httpServer: false, tlsServer: false, httpsServer: false, ipv6: false, ipv6NeededBy: [], softAp: false, softApNeededBy: [] });
 	for (const symbol of ['direct_tcp_listen', 'direct_tcp_connect.constprop.0', 'direct_tcp_operation.isra.0'])
 		assert.throws(() => validateFirmwareNetworkSelection(plan, features, `42000000 t ${symbol}\n42000010 T httpd_start\n`), /unused direct TCP/);
 	// Only symbols count: application bytes may contain an adapter diagnostic's text.
@@ -29,7 +30,7 @@ test('HTTP sockets remain available without the unused direct TCP SDK adapter', 
 test('firmware links the ESP-IDF HTTP server exactly when an HTTP server import is linked', () => {
 	const client = { network: true, networkApis: ['net', 'tls', 'udp', 'wifi'] };
 	const plan = firmwareNetworkSelection(client);
-	assert.deepEqual(plan, { version: 3, tcp: false, httpServer: false, tlsServer: false, httpsServer: false, ipv6: false, ipv6NeededBy: [] });
+	assert.deepEqual(plan, { version: 4, tcp: false, httpServer: false, tlsServer: false, httpsServer: false, ipv6: false, ipv6NeededBy: [], softAp: false, softApNeededBy: [] });
 	assert.deepEqual(validateFirmwareNetworkSelection(plan, client, '42000000 T ip4_input\r\n42000000 T esp_wifi_start\r\n42000010 T uvm_network_submit\r\n'), plan);
 	// Any defined server symbol, global or local, means the server was linked.
 	for (const symbol of ['T httpd_start', 't httpd_accept_conn', 'T httpd_ssl_start', 'T httpd_req_recv'])
@@ -94,11 +95,12 @@ test('IPv6 is omitted without a linked library that needs it and kept, with its 
 		assert.throws(() => validateFirmwareNetworkSelection(plan, features, ip4 + ipv6, { libraryNeeds }), /IPv4-only firmware linked IPv6/);
 	}
 	// Kept: a library declares lwip-ipv6, or declares nothing (it may include lwIP headers).
-	const all = ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6'];
+	const all = ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6', 'wifi-softap'];
 	for (const libraryNeeds of [[{ id: 'mesh-tool', declared: true, needs: ['lwip-ipv6'] }], [{ id: 'mesh-tool', declared: false, needs: all }]]) {
 		const plan = firmwareNetworkSelection(features, [], libraryNeeds);
 		assert.deepEqual([plan.ipv6, plan.ipv6NeededBy], [true, ['mesh-tool']]);
-		assert.deepEqual(validateFirmwareNetworkSelection(plan, features, ip4 + ipv6, { libraryNeeds }), plan);
+		assert.equal(plan.softAp, libraryNeeds[0].needs.includes('wifi-softap'));
+		assert.deepEqual(validateFirmwareNetworkSelection(plan, features, ip4 + ipv6 + (plan.softAp ? accessPoint : ''), { libraryNeeds }), plan);
 		// The positive control: the selected stack must actually be linked.
 		assert.throws(() => validateFirmwareNetworkSelection(plan, features, ip4, { libraryNeeds }), /missing the IPv6 stack needed by mesh-tool/);
 		// The decision is re-derived, never taken from the manifest.
@@ -107,9 +109,26 @@ test('IPv6 is omitted without a linked library that needs it and kept, with its 
 	}
 });
 
+test('access point code is linked exactly when an import or a library selects SoftAP', () => {
+	const features = { network: true, networkApis: ['wifi'] }, station = firmwareNetworkSelection(features);
+	assert.deepEqual(validateFirmwareNetworkSelection(station, features, ip4), station);
+	const nativeImports = [{ name: 'silicts.wifi.startAccessPoint' }], libraryNeeds = [{ id: 'mesh-tool', declared: true, needs: ['wifi-softap'] }];
+	for (const line of accessPoint.trim().split('\n')) {
+		assert.throws(() => validateFirmwareNetworkSelection(station, features, `${ip4}${line}\n`), /Station-only firmware linked access point code/);
+		// A project library cannot bring SoftAP unless it declares the need.
+		assert.throws(() => validateFirmwareNetworkSelection(station, features, `${ip4}${line}\n`, { nativeLibraries: ['mesh-tool'] }), /Station-only/);
+		for (const options of [{ nativeImports }, { libraryNeeds }]) {
+			const plan = firmwareNetworkSelection(features, options.nativeImports, options.libraryNeeds);
+			assert.deepEqual(validateFirmwareNetworkSelection(plan, features, ip4 + accessPoint, options), plan);
+			assert.throws(() => validateFirmwareNetworkSelection(plan, features, ip4 + accessPoint.replace(line + '\n', ''), options), /missing its access point/);
+		}
+	}
+	assert.throws(() => validateFirmwareNetworkSelection({ ...station, softAp: true }, features, ip4 + accessPoint), /selection disagrees/);
+});
+
 test('network selections of earlier builds are rejected', () => {
 	const features = { network: true, networkApis: ['tls', 'wifi'] }, plan = firmwareNetworkSelection(features);
 	assert.deepEqual(validateFirmwareNetworkSelection(plan, features, ip4), plan);
-	for (const old of [undefined, { version: 1, tcp: false }, { version: 2, tcp: false, httpServer: false }, { ...plan, version: 2 }, { ...plan, version: 4 }])
+	for (const old of [undefined, { version: 1, tcp: false }, { version: 2, tcp: false, httpServer: false }, { ...plan, version: 3 }, { ...plan, version: 5 }])
 		assert.throws(() => validateFirmwareNetworkSelection(old, features, ip4), /selection disagrees/);
 });

@@ -1,5 +1,5 @@
 // SilicTS Wi-Fi lifecycle. Project license not selected.
-import { wifiStart, wifiStop, wifiWait } from '../net/native';
+import { wifiStart, wifiStartAccessPoint, wifiStop, wifiWait } from '../net/native';
 import type { InterfaceInfo } from '../net/types';
 export { info } from '../net/index';
 export interface AccessPointOptions { ssid: string; password?: string; channel?: int; maxClients?: int }
@@ -17,7 +17,7 @@ export async function startAccessPoint(options: AccessPointOptions): Promise<Int
 	const maxClients = options.maxClients ?? 4;
 	if (!Number.isFinite(channel) || channel < 1 || channel > 11) throw new Error('AP channel must be 1..11');
 	if (!Number.isFinite(maxClients) || maxClients < 1 || maxClients > 4) throw new Error('AP supports 1..4 clients');
-	return await wifiStart('ap', options.ssid, password, channel, maxClients, 15000, '');
+	return await wifiStartAccessPoint(options.ssid, password, channel, maxClients);
 }
 export async function connect(options: StationOptions): Promise<InterfaceInfo> {
 	const password = options.password ?? '';
@@ -26,7 +26,7 @@ export async function connect(options: StationOptions): Promise<InterfaceInfo> {
 	if (!Number.isFinite(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000) throw new Error('Wi-Fi timeout must be 1..60000 ms');
 	const powerSave = options.powerSave ?? 'minimum';
 	if (powerSave !== 'none' && powerSave !== 'minimum') throw new Error('Wi-Fi powerSave must be none or minimum');
-	return await wifiStart('station', options.ssid, password, 1, 4, timeoutMs, powerSave);
+	return await wifiStart(options.ssid, password, timeoutMs, powerSave);
 }
 export async function stop(): Promise<void> { await wifiStop(); }
 export async function nextEvent(timeoutMs: int = 0): Promise<InterfaceInfo | null> {

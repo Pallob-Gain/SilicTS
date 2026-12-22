@@ -28,6 +28,7 @@ extern "C" {
 /// so workers switch on a number instead of comparing names.
 pub(crate) const OPERATIONS: &[&str] = &[
     "silicts.wifi.start",
+    "silicts.wifi.startAccessPoint",
     "silicts.wifi.stop",
     "silicts.wifi.wait",
     "silicts.net.info",

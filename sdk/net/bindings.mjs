@@ -18,7 +18,8 @@ export const SDK_MODULES = Object.freeze({
 // Value results are typed native data (version 2). Wi-Fi start, TLS setup and
 // HTTP response headers take typed arguments; their JSON forms are gone.
 const definitions = [
-	['wifiStart', 'wifi.start', ['string', 'string', 'string', 'number', 'number', 'number', 'string'], 'value', 3],
+	['wifiStart', 'wifi.start', ['string', 'string', 'number', 'string'], 'value', 4],
+	['wifiStartAccessPoint', 'wifi.startAccessPoint', ['string', 'string', 'number', 'number'], 'value'],
 	['wifiStop', 'wifi.stop', [], 'void'],
 	['wifiWait', 'wifi.wait', ['number'], 'value'],
 	['netInfo', 'net.info', [], 'value'],

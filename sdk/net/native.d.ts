@@ -1,7 +1,9 @@
 // SilicTS trusted async networking declarations. Project license not selected.
 import type { NativeHandle, InterfaceInfo, AddressInfo, HttpRequestInfo } from './types';
-/** powerSave is '' for the default; access points accept only ''. */
-export declare function wifiStart(mode: string, ssid: string, password: string, channel: int, maxClients: int, timeoutMs: int, powerSave: string): Promise<InterfaceInfo>;
+/** Join a network. powerSave is '' for the default. */
+export declare function wifiStart(ssid: string, password: string, timeoutMs: int, powerSave: string): Promise<InterfaceInfo>;
+/** Its import alone keeps the Wi-Fi driver's SoftAP in firmware. */
+export declare function wifiStartAccessPoint(ssid: string, password: string, channel: int, maxClients: int): Promise<InterfaceInfo>;
 export declare function wifiStop(): Promise<void>;
 export declare function wifiWait(timeoutMs: int): Promise<InterfaceInfo | null>;
 export declare function netInfo(): Promise<InterfaceInfo>;

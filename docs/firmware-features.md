@@ -214,7 +214,7 @@ The build prints whether GUI, networking, filesystem and audio are enabled. The 
     "threading": false
   },
   "guiWidgets": null,
-  "networkSelection": { "version": 3, "tcp": false, "httpServer": true, "tlsServer": false, "httpsServer": false, "ipv6": false, "ipv6NeededBy": [] },
+  "networkSelection": { "version": 4, "tcp": false, "httpServer": true, "tlsServer": false, "httpsServer": false, "ipv6": false, "ipv6NeededBy": [], "softAp": false, "softApNeededBy": [] },
   "nativeLibraryNeeds": [],
   "platformComponents": ["driver", "esp_wifi", "esp_http_server"]
 }
@@ -226,14 +226,19 @@ component requirements; it is not a list of every transitive linked component.
 the shared networking group. `networkSelection` records the native transports
 pruned within that group: `tcp` for the direct TCP adapter and
 `httpServer` for the ESP-IDF HTTP server. HTTP and WebSocket clients are TypeScript
-over TCP or TLS streams, so they never select the server. Version 3 adds
-`tlsServer` (a linked `tls.listen`, `tls.accept` or `tls.httpListen`), which
+over TCP or TLS streams, so they never select the server.
+`tlsServer` (a linked `tls.listen`, `tls.accept` or `tls.httpListen`)
 selects mbedTLS's server role (`sdkconfig.tls-server.defaults`); TLS clients get a
 client-only mbedTLS. `httpsServer` (`tls.httpListen`) selects `esp_https_server`.
 The SDK network API is IPv4-only, so lwIP is built without IPv6
 (`sdkconfig.ipv4-only.defaults`, `CONFIG_LWIP_IPV6=n`) and `ipv6` is false. A
 linked native library that declares `lwip-ipv6`, or declares no platform needs,
-keeps lwIP's IPv6; `ipv6NeededBy` lists those libraries. `nativeLibraryNeeds`
+keeps lwIP's IPv6; `ipv6NeededBy` lists those libraries. `softAp` is true when the
+package links `silicts.wifi.startAccessPoint` or a library in `softApNeededBy`
+declares `wifi-softap` (or declares nothing). Every other image is built with
+`sdkconfig.station-only.defaults` (`CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n` and
+`CONFIG_LWIP_DHCPS=n`), so the Wi-Fi driver and wpa_supplicant omit the access
+point and lwIP omits its DHCP server. `nativeLibraryNeeds`
 records each linked library's declaration (`declared: false` when it has none,
 which counts as needing every platform feature). The generated `project/main/CMakeLists.txt`, resolved
 `build/project_description.json`, and `build/uvm_firmware.map` provide further build
@@ -241,16 +246,16 @@ and linker evidence. `nativeLibraries` records selected third-party libraries.
 
 `node tools/verify-firmware.mjs OUTPUT_DIRECTORY` compares this feature report with
 the verified package and checks the corresponding linked renderer/network bridge
-symbols. A version-2 `networkSelection` without `httpServer` must link no
+symbols. A `networkSelection` without `httpServer` must link no
 `httpd_*` symbol (unless a project native library may link the server itself), and
-one with it must link `httpd_start`; version-1 manifests always linked the server.
-A version-3 selection must link `ip4_input`, and `ip6_input` and `nd6_tmr` exactly
-when `ipv6` is set,
+one with it must link `httpd_start`.
+It must link `ip4_input`, `ip6_input` and `nd6_tmr` exactly
+when `ipv6` is set, `hostap_init` and `dhcps_start` exactly when `softAp` is set,
 `mbedtls_ssl_handshake_server_step` exactly when `tlsServer` is set (when TLS is
 linked), `httpd_ssl_start` exactly when `httpsServer` is set, and a `wifi_events`
 queue of one-byte state codes (at most 64 bytes in `nm -S`); the resolved
-`sdkconfig.json` must agree. Version-2 manifests linked both TLS roles and IPv6
-and are not rechecked. The C++ runtime policy (`cxxRuntime`) turns exceptions and
+`sdkconfig.json` must agree. Only version 4 is accepted; rebuild images with
+an older selection. The C++ runtime policy (`cxxRuntime`) turns exceptions and
 RTTI off when no selected driver needs them, no native library or Arduino is
 linked and Canvas2D is unused (ThorVG has no declaration yet). A driver needs
 neither when its `esp32s3` sources are all C (the built-in ILI9341, ST7789,

@@ -1,0 +1,8 @@
+# SilicTS station-only Wi-Fi. Project license not selected.
+# Merged after sdkconfig.network.defaults unless the package links
+# silicts.wifi.startAccessPoint or a linked native library needs SoftAP
+# (platformNeeds "wifi-softap"). The driver and wpa_supplicant then omit the
+# access point: beacons, station association, SAE and WPA authenticators.
+CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
+# The DHCP server only ever serves an access point.
+CONFIG_LWIP_DHCPS=n

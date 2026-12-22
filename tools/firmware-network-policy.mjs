@@ -15,7 +15,8 @@ const WIFI_EVENT_QUEUE_BYTES = 64;
  * lists project library ids). It links mbedTLS's server handshake exactly when a
  * TLS listener is selected, httpd_ssl_start exactly for the HTTPS listener,
  * IPv6 input and neighbour discovery exactly when a native library keeps IPv6
- * (`libraryNeeds`, from validateFirmwareNativeLibraryNeeds), and a Wi-Fi event
+ * (`libraryNeeds`, from validateFirmwareNativeLibraryNeeds), the access point's
+ * authenticator and DHCP server exactly when SoftAP is selected, and a Wi-Fi event
  * queue of one-byte codes (`sizedSymbols` is GNU nm -C -S --defined-only output).
  */
 export function validateFirmwareNetworkSelection(plan, features, symbols, { nativeImports = [], nativeLibraries = [], libraryNeeds = [], sizedSymbols } = {}) {
@@ -45,6 +46,10 @@ export function validateFirmwareNetworkSelection(plan, features, symbols, { nati
 	if (!plan.ipv6 && ipv6) throw new Error('IPv4-only firmware linked IPv6 input or neighbour discovery');
 	if (plan.ipv6 && !(defined(symbols, 'ip6_input') && defined(symbols, 'nd6_tmr')))
 		throw new Error(`Firmware is missing the IPv6 stack needed by ${plan.ipv6NeededBy.join(', ')}`);
+	// The Wi-Fi driver registers hostap_init when it is built with SoftAP, and
+	// esp_netif references dhcps_start when lwIP has its DHCP server.
+	for (const name of ['hostap_init', 'dhcps_start']) if (defined(symbols, name) !== plan.softAp)
+		throw new Error(plan.softAp ? `Firmware is missing its access point (${name})` : `Station-only firmware linked access point code (${name})`);
 	if (features.networkApis.includes('tls')) {
 		const server = defined(symbols, 'mbedtls_ssl_handshake_server_step');
 		if (plan.tlsServer && !server) throw new Error('Firmware is missing its selected TLS server role');
