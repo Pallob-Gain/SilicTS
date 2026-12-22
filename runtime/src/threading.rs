@@ -1715,8 +1715,9 @@ fn run_worker(program: Arc<Program>, graph: Graph, worker: Arc<Worker>, group: A
             functions: program.functions.clone(),
             states: Vec::new(),
             widgets: Vec::new(),
-            bindings: Vec::new(),
-            events: Vec::new(),
+            // Borrowed tables in fixed firmware, vectors in host builds.
+            bindings: Default::default(),
+            events: Default::default(),
             startup: None,
             hardware: None,
             assets,
