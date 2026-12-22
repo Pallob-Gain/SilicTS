@@ -327,3 +327,12 @@ test('completed unreferenced workers are reaped during synchronous spawn loops',
 		console.log('completed');console.log('done');`);
 	assert.deepEqual(result.logs,['completed','done']);
 });
+
+test('named priorities reach the scheduler as integers', async () => {
+	const result = await run(`
+		console.log('low',await Thread.spawn(()=>7,{core:1,priority:Thread.Priority.low}).join());
+		console.log('normal',await Thread.spawn(()=>8,{priority:Thread.Priority.normal}).join());
+		console.log('high',await Thread.spawn(()=>9,{core:0,priority:Thread.Priority.high}).join());
+		console.log('done');`);
+	assert.deepEqual(result.logs,['low 7','normal 8','high 9','done']);
+});

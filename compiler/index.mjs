@@ -2174,6 +2174,10 @@ class FunctionCompiler {
 			if (primitive !== undefined) return primitive;
 		}
 		this.compiler.libraryLanguage?.checkAssertion(node);
+		// An assertion never changes a value. Its operand keeps the machine
+		// kind and conversions that the source report records for it.
+		if (this.compiler.machine && (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node) || ts.isSatisfiesExpression(node)) &&
+			this.compiler.machine.report.kinds.has(node.expression)) return this.expression(node.expression);
 		node = unwrapValue(node, true);
 		if (ts.isNonNullExpression(node)) {
 			// Optional built-in chains cache a receiver including its assertions.
