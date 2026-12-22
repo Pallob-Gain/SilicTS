@@ -25,7 +25,8 @@ function check(executable, args, expected, trap) {
 	return frames.map(({ metrics, failure }) => ({ instructions: metrics.instructions, failure }));
 }
 
-export async function compareTyped(t, fixture, expected, inspect, trap, afterBudgeted) {
+// `fixed` holds options of the fixed build, such as flashLists.
+export async function compareTyped(t, fixture, expected, inspect, trap, afterBudgeted, fixed = {}) {
 	let clang;
 	try { clang = findClang(); } catch (error) {
 		if (process.env.UVM_REQUIRE_LLVM === '1') throw error;
@@ -37,7 +38,7 @@ export async function compareTyped(t, fixture, expected, inspect, trap, afterBud
 	const input = join(dir, 'app.uvm'), emitIr = join(dir, 'app.ll');
 	const output = join(dir, process.platform === 'win32' ? 'app.exe' : 'app.native');
 	await writeFile(input, compileSource(fixture, { fileName: 'fixture.ts' }));
-	const app = await buildAot({ input, output, clang, emitIr, fixedShape: true },
+	const app = await buildAot({ input, output, clang, emitIr, fixedShape: true, ...fixed },
 		{ quiet: true, build: process.env.UVM_TEST_AOT_NO_BUILD !== '1' });
 	const interpreted = check(app.runtime, [input], expected, trap);
 	assert.deepEqual(check(output, [], expected, trap), interpreted, 'fixed AOT vs interpreter');
@@ -45,14 +46,14 @@ export async function compareTyped(t, fixture, expected, inspect, trap, afterBud
 	await buildAot({ input, output, clang }, { quiet: true, build: false });
 	assert.deepEqual(check(output, ['--budget', '1000000'], expected, trap), interpreted, 'budgeted AOT vs interpreter');
 	assert.deepEqual(check(output, [], expected, trap), interpreted, 'dual AOT vs interpreter');
-	if (afterBudgeted) await afterBudgeted({ input, output, runtime: app.runtime, clang, check, interpreted });
+	if (afterBudgeted) await afterBudgeted({ input, output, runtime: app.runtime, clang, check, interpreted, fixed });
 }
 
 // Production firmware counts down and polls in place. Its instruction count
 // lacks native charges. Everything else, including the failure, must agree.
-export async function compareCountdown({ input, output, clang, interpreted }, expected, trap) {
+export async function compareCountdown({ input, output, clang, interpreted, fixed }, expected, trap) {
 	const emitIr = join(dirname(input), 'countdown.ll');
-	await buildAot({ ...parseAot([input, '--fixed-shape']), output, clang, emitIr, checkpointCountdown: true }, { quiet: true, build: false });
+	await buildAot({ ...parseAot([input, '--fixed-shape']), output, clang, emitIr, checkpointCountdown: true, ...fixed }, { quiet: true, build: false });
 	const failures = frames => frames.map(frame => frame.failure);
 	assert.deepEqual(failures(check(output, [], expected, trap)), failures(interpreted), 'countdown AOT vs interpreter');
 	return readFile(emitIr, 'utf8');

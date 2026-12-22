@@ -23,7 +23,7 @@ import { ensureUsbDfu } from './setup-usb-dfu.mjs';
 import { selectedDriverHeader, driverSnapshot } from '../hardware/drivers.mjs';
 import { firmwarePathPrefixes, firmwarePathPrefixRecord, firmwareMacroPrefixCmake } from './firmware-paths.mjs';
 import { validateFirmwareFontSelection } from './firmware-font-policy.mjs';
-import { firmwareFeatures, firmwareIoSelection, firmwareOwnerJobs, firmwareEntryScratch, firmwareOwnerTurn, firmwareInstructionCountArgs, firmwareOwnerTurnFeatures, firmwareFixedSections, firmwareFixedSectionFeatures, firmwareComponents, firmwareUsesScalarPages, firmwareBlockReuse, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareMachineLibm, firmwareCycleCollector, firmwareCycleCollectorFeatures, firmwareCollectorLeaves, firmwareDriverPackages, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
+import { firmwareFeatures, firmwareIoSelection, firmwareOwnerJobs, firmwareEntryScratch, firmwareOwnerTurn, firmwareInstructionCountArgs, firmwareOwnerTurnFeatures, firmwareFixedSections, firmwareFixedSectionFeatures, firmwareComponents, firmwareUsesScalarPages, firmwareUsesFlashLists, flashListsEnabled, firmwareBlockReuse, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareMachineLibm, firmwareCycleCollector, firmwareCycleCollectorFeatures, firmwareCollectorLeaves, firmwareDriverPackages, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
 import { firmwareWidgets, firmwareWidgetHeader } from './firmware-widgets.mjs';
 import { firmwareStorage, firmwareStorageHeader, firmwareStoragePartitionCsv } from './firmware-storage.mjs';
 import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
@@ -35,6 +35,7 @@ import { firmwareVideoDecoder } from './firmware-video.mjs';
 import { prepareVideoCodec } from './video-codec.mjs';
 import { readSourceMap, annotateLlvmFile, packageHash } from './aot-debug.mjs';
 import { buildPrelude, layoutHeader } from './aot-layout.mjs';
+import { compileHardwareLoops, hardwareLoopFunctions, hardwareLoopsEnabled } from './firmware-hardware-loops.mjs';
 import { helperReportFile, inspectNativeAudit, nativeAuditSummary } from './firmware-native-audit.mjs';
 import { expectedAotLowering, readAotLowering, requireCurrentPackage, TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
 import { formatLoopReport, integerLoopArgs, integerLoopsEnabled, integerLoopSummary, readLlvmHeader, readLoopReport } from './aot-integer-loops.mjs';
@@ -82,7 +83,7 @@ function firmwarePanicSites({panicSites='device',mode='aot'}) {
 }
 export function parseFirmware(args) {
 	const options={command:'firmware',mode:'aot',opt:'2',console:'uart',coreDebugLevel:'info',cpuFrequency:'highest',usbDfuOnBoot:false,setup:false,testMode:false,panicSites:'device'};
-	const names={'-o':'output','--output':'output','--target':'target','--mode':'mode','--opt':'opt','--console':'console','--core-debug-level':'coreDebugLevel','--cpu-frequency':'cpuFrequency','--performance-profile':'performanceProfile','--icache':'icache','--usb-dfu-on-boot':'usbDfuOnBoot','--panic-sites':'panicSites','--integer-loops':'integerLoops','--async-hot-path':'asyncHotPath'};
+	const names={'-o':'output','--output':'output','--target':'target','--mode':'mode','--opt':'opt','--console':'console','--core-debug-level':'coreDebugLevel','--cpu-frequency':'cpuFrequency','--performance-profile':'performanceProfile','--icache':'icache','--usb-dfu-on-boot':'usbDfuOnBoot','--panic-sites':'panicSites','--integer-loops':'integerLoops','--async-hot-path':'asyncHotPath','--hardware-loops':'hardwareLoops','--flash-lists':'flashLists'};
 	const switches={'--setup':'setup','--profile':'profile','--test-mode':'testMode'};
 	const seen=new Set();
 	for(let index=0;index<args.length;index++) {
@@ -104,6 +105,8 @@ export function parseFirmware(args) {
 		if(!['flash','iram'].includes(options.asyncHotPath))throw new Error('--async-hot-path must be flash or iram');
 		if(options.mode!=='aot')throw new Error('--async-hot-path requires --mode aot');
 	}
+	hardwareLoopsEnabled(options.hardwareLoops,options.mode);
+	flashListsEnabled(options.flashLists,options.mode);
 	if(!['0','1','2','3','s','z'].includes(options.opt))throw new Error('--opt must be 0, 1, 2, 3, s, or z');
 	if(!['uart','usb','none'].includes(options.console))throw new Error('--console must be uart, usb, or none');
 	if(!CORE_DEBUG_LEVELS.includes(options.coreDebugLevel))throw new Error('--core-debug-level must be none, error, warn, info, debug, or verbose');
@@ -230,6 +233,8 @@ export async function buildFirmware(options) {
 	const fastOnly=mode==='aot';
 	if(!fastOnly&&options.integerLoops!==undefined)throw new Error('--integer-loops requires --mode aot');
 	const integerLoops=fastOnly?integerLoopsEnabled(options.integerLoops):undefined;
+	const hardwareLoops=hardwareLoopsEnabled(options.hardwareLoops,mode);
+	const flashLists=flashListsEnabled(options.flashLists,mode);
 	const panicSites=firmwarePanicSites(options);
 	if(options.target!==undefined)firmwareBoard(options.target);
 	if(!['uart','usb','none'].includes(consoleMode))throw new Error('--console must be uart, usb, or none');
@@ -342,12 +347,13 @@ export async function buildFirmware(options) {
 	// Pick one counter policy for LLVM and Cargo. readAotLowering verifies
 	// the emitter selected this exact ABI before any firmware is linked.
 	const ownerTurn=firmwareOwnerTurn(expectedLowering,description,native.libraries,consoleInput);
-	let lowering,loopReport,prelude;
+	const inspect=(tool,args)=>run(join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,tool+'$1')),args,{env:tools.env,capture:true});
+	let lowering,loopReport,prelude,hardwareLoopNames;
 	const typed=expectedLowering?.aotAbiVersion===TYPED_AOT_ABI_VERSION;
 	if(mode==='aot'||features.threading) {
 		run(emitter,[packaged,'--emit-llvm',ir,
 			...(ownershipAudit?['--ownership-proof',ownershipAudit.proof]:[]),
-			...(typed?['--emit-layout',join(directory,layoutHeader)]:[]),...(mode==='aot'?['--emit-registration',app,'--fixed-firmware','--emit-fixed-image',fixedImage,...firmwareInstructionCountArgs(ownerTurn),...(description.fonts?.length?['--asset-root',fontRoot]:[])]:[]),...(fastOnly?integerLoopArgs({report:loopsFile,enabled:integerLoops,fixed:true}):[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
+			...(typed?['--emit-layout',join(directory,layoutHeader)]:[]),...(mode==='aot'?['--emit-registration',app,'--fixed-firmware','--emit-fixed-image',fixedImage,...firmwareInstructionCountArgs(ownerTurn),...(flashLists?['--flash-lists']:[]),...(description.fonts?.length?['--asset-root',fontRoot]:[])]:[]),...(fastOnly?integerLoopArgs({report:loopsFile,enabled:integerLoops,fixed:true}):[]),'--target-triple','xtensa-esp-elf',...nativeArgs]);
 		if(mode==='aot')lowering=await readAotLowering(ir,binary);
 		if(fastOnly)loopReport=readLoopReport(await readFile(loopsFile,'utf8'),{llvm:await readLlvmHeader(ir),enabled:integerLoops});
 		await annotateLlvmFile(ir,sourceMap);
@@ -355,13 +361,22 @@ export async function buildFirmware(options) {
 		// each AOT function and its literal pool together in larger SDK programs.
 		const targetFlags=['--target=xtensa-esp-elf','-mcpu=esp32s3'];
 		if(typed)prelude=await buildPrelude(directory,args=>run(tools.clang,[...targetFlags,...args],{env:tools.env,capture:true}));
-		run(tools.clang,[...targetFlags,...(prelude?.link??[]),'-Wno-override-module','-ffunction-sections','-fdata-sections',...(features.threading?['-fstack-size-section']:[]),'-x','ir',`-O${opt}`,'-c',ir,'-o',object],{env:tools.env,capture:true});
+		const codeFlags=[...(prelude?.link??[]),'-Wno-override-module','-ffunction-sections','-fdata-sections',...(features.threading?['-fstack-size-section']:[]),`-O${opt}`];
+		const compile=args=>run(tools.clang,[...targetFlags,...args],{env:tools.env,capture:true});
+		if(hardwareLoops) {
+			const assembly=join(directory,'application.s'),disassemble=file=>inspect('objdump',['-d','--no-show-raw-insn',file]);
+			await compileHardwareLoops({flags:codeFlags,ir,assembly,object,compile,disassemble});
+			await unlink(assembly);
+			hardwareLoopNames=hardwareLoopFunctions(disassemble(object));
+		} else compile([...codeFlags,'-x','ir','-c',ir,'-o',object]);
 	}
 	cargoFeatures.push(...firmwareComponents(features,{nativeImports:description.nativeImports??[],lowering,nativeDataProof:description.nativeDataProof,valueOperations:description.valueOperations??[],languageFeatures:description.languageFeatures??[],project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder}).cargoFeatures);
 	if(mode==='aot')cargoFeatures.push(...firmwareBlockReuse(buildOptions.performance.profile,cargoFeatures));
 	if(fastOnly && buildOptions.performance.profile!=='speed' && cargoFeatures.includes('packed-records') && firmwareUsesScalarPages(await readFile(ir,'utf8'))) {
 		cargoFeatures.push('scalar-pages');
 	}
+	const keepsLists=fastOnly && firmwareUsesFlashLists(await readFile(ir,'utf8'));
+	if(keepsLists)cargoFeatures.push('flash-lists');
 	const asyncHot=asyncHotPlacement(options,{fastOnly,llvm:fastOnly?await readFile(ir,'utf8'):''});
 	if(asyncHot)cargoFeatures.push('async-hot-path');
 	cargoFeatures.push(...firmwareFixedObjectFeatures(lowering,description.valueOperations));
@@ -438,7 +453,6 @@ export async function buildFirmware(options) {
 	validateFirmwareImageIntegrityConfig(resolvedConfig,packageValidation);
 	run(tools.cmake,['--build',build,'--parallel','8'],{env:buildEnv});
 	let asyncHotPath;
-	const inspect=(tool,args)=>run(join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,tool+'$1')),args,{env:tools.env,capture:true});
 	if(asyncHot) {
 		// Check the linked group before exporting or merging the image.
 		const symbols=inspect('nm',['-S','--defined-only',join(build,'uvm_firmware.elf')]);
@@ -466,11 +480,13 @@ export async function buildFirmware(options) {
 	if(mode==='aot')Object.assign(manifest,{nativeDispatch:'fast-only',nativeLayout:prelude?.nativeLayout},lowering);
 	// verify-firmware re-derives the --no-integer-loops control from application.uvm.
 	if(ownershipAudit)manifest.ownershipAudit=ownershipAudit;
+	if(flashLists)manifest.flashLists=true;
 	if(loopReport)manifest.integerLoops=integerLoopSummary(loopReport);
 	const auditPath=join(directory,helperReportFile);
 	if(typed&&fastOnly) {
-		const audit=inspectNativeAudit(await readFile(ir,'utf8'),elf,inspect);
+		const audit=inspectNativeAudit(await readFile(ir,'utf8'),elf,inspect,hardwareLoopNames);
 		manifest.nativeAudit=nativeAuditSummary(audit);
+		if(audit.hardwareLoops)manifest.hardwareLoops=audit.hardwareLoops;
 		await writeFile(auditPath,JSON.stringify(audit)+'\n');
 	} else await unlink(auditPath).catch(error=>{if(error.code!=='ENOENT')throw error;});
 	manifest.buildOptions=buildOptions;
@@ -518,10 +534,12 @@ export async function buildFirmware(options) {
 	console.log(`Built ESP32-S3 ${mode} firmware: ${appBin} (${manifest.applicationBytes} bytes). No device was flashed.`);
 	console.log(formatFirmwareSizeReport(manifest.sizeReport));
 	if(manifest.nativeAudit) {
-		const {irGapSites,linkedGapSites,unresolvedTransfers}=manifest.nativeAudit;
-		console.log(`Native audit lists ${irGapSites} IR sites to review, ${linkedGapSites} linked direct sites and ${unresolvedTransfers} unresolved transfers in ${helperReportFile}.`);
+		const {irGapSites,unexplainedIrSites,linkedGapSites,unexplainedGapSites,unresolvedTransfers}=manifest.nativeAudit;
+		console.log(`Native audit lists ${irGapSites} IR sites to review (${unexplainedIrSites} without a reason), ${linkedGapSites} linked direct sites (${unexplainedGapSites} without a reason) and ${unresolvedTransfers} unresolved transfers in ${helperReportFile}.`);
 	}
 	if(loopReport)console.log(formatLoopReport(loopReport));
+	if(flashLists)console.log(keepsLists?'Constant numeric lists stay in flash.':'No constant numeric lists are worth keeping in flash.');
+	if(manifest.hardwareLoops)console.log(`Hardware loops: ${manifest.hardwareLoops.loops} in ${Object.keys(manifest.hardwareLoops.functions).length} linked functions.`);
 	console.log(`Board: ${board.id}; console: ${consoleMode}${consoleMode==='uart'?` (UART${consoleConfig.port}, TX${consoleConfig.tx}/RX${consoleConfig.rx}, ${consoleConfig.baudRate} baud)`:''}`);
 	const performance=buildOptions.performance;
 	console.log(`Performance profile: ${performance.profile}; I-cache: ${performance.instructionCacheKiB} KiB; heap -O${performance.heapOptLevel}; Rust opt-level ${performance.rustOptLevel}`);

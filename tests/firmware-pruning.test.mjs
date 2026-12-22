@@ -685,7 +685,7 @@ test('IPv6, LVGL grid and extra blend formats follow paired native-library fixtu
 		writeFileSync(join(directory, 'uvm.lock.json'), JSON.stringify({ format: 'uvm-libraries-v1', libraries: [{ id: 'panel-tool', manifest: '.uvm/libraries/panel-tool/binding.json', provider: 'local' }] }));
 		return directory;
 	}
-	const all = ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6'];
+	const all = ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6', 'wifi-softap'];
 	const cases = {
 		// The library is installed but not imported, so it is not linked.
 		none: [project('none', []), [], { declared: null, ipv6: false, grid: false, formats: [] }],
@@ -706,8 +706,9 @@ test('IPv6, LVGL grid and extra blend formats follow paired native-library fixtu
 			assert.equal(firmwareNetworkSdkconfigOverlays(features, imports, libraryNeeds).includes('sdkconfig.ipv4-only.defaults'), !expected.ipv6, label);
 			const ip4 = '42000000 T ip4_input\n', ip6 = '42000100 T ip6_input\n42000200 T nd6_tmr\n';
 			const options = { nativeImports: imports, nativeLibraries, libraryNeeds };
-			assert.deepEqual(validateFirmwareNetworkSelection(network, features, ip4 + (expected.ipv6 ? ip6 : ''), options), network, label);
-			assert.throws(() => validateFirmwareNetworkSelection(network, features, ip4 + (expected.ipv6 ? '' : ip6), options), /IPv6/, label);
+			const softAp = network.softAp ? '42000300 T hostap_init\n42000400 T dhcps_start\n' : '';
+			assert.deepEqual(validateFirmwareNetworkSelection(network, features, ip4 + softAp + (expected.ipv6 ? ip6 : ''), options), network, label);
+			assert.throws(() => validateFirmwareNetworkSelection(network, features, ip4 + softAp + (expected.ipv6 ? '' : ip6), options), /IPv6/, label);
 			// LVGL: the generated switches and the linked grid and blend functions.
 			const plan = firmwareWidgets(description, { nativeLibraries, libraryNeeds });
 			assert.deepEqual(validateFirmwareWidgets(plan, description, { nativeLibraries, libraryNeeds }), plan, label);
@@ -763,7 +764,7 @@ test('firmware from a current package must carry every current selection record'
 			assert.throws(() => validateFirmwareManifestRecords({ ...manifest, debug: {} }, description), /debug\.pathPrefixes/, tag);
 			// Older layouts of versioned records skip newer link proofs.
 			assert.throws(() => validateFirmwareManifestRecords({ ...manifest, packageValidation: { version: 1 } }, description), /packageValidation version/, tag);
-			if (manifest.networkSelection) assert.throws(() => validateFirmwareManifestRecords({ ...manifest, networkSelection: { ...manifest.networkSelection, version: 2 } }, description), /networkSelection version 3/, tag);
+			if (manifest.networkSelection) assert.throws(() => validateFirmwareManifestRecords({ ...manifest, networkSelection: { ...manifest.networkSelection, version: 3 } }, description), /networkSelection version 4/, tag);
 			if (manifest.guiWidgets) assert.throws(() => validateFirmwareManifestRecords({ ...manifest, guiWidgets: { ...manifest.guiWidgets, version: 1 } }, description), /guiWidgets version 2/, tag);
 			present[tag] = records;
 			manifestOf[label] = manifest;

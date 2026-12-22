@@ -502,38 +502,44 @@ static void poll_wifi_start(job_t *j) {
     if(wifi_starting && wifi_retry_pending)j->wake_at=wifi_retry_at;
     portEXIT_CRITICAL(&job_mux);
 }
-/* An empty powerSave selects the default; access points accept no other. */
-static int station_power_save(const char *value,bool ap) {
+/* An empty powerSave selects the default. */
+static int station_power_save(const char *value) {
     if(!value)return -1;
-    if(!*value)return WIFI_PS_MIN_MODEM;
-    if(ap)return -1;
-    if(!strcmp(value,"minimum"))return WIFI_PS_MIN_MODEM;
+    if(!*value || !strcmp(value,"minimum"))return WIFI_PS_MIN_MODEM;
     if(!strcmp(value,"none"))return WIFI_PS_NONE;
     return -1;
 }
-static void start_wifi(job_t *j) {
+/* Station startup waits for an address, an access point only for its start event. */
+#define WIFI_AP_TIMEOUT_MS 15000
+/* Typed arguments: ssid, password, then timeoutMs and powerSave for a station,
+ * or channel and maxClients for an access point. */
+static void start_wifi(job_t *j,bool ap) {
     if(cancelled(j))return;
     if(j->phase==1) {poll_wifi_start(j);return;}
     if(wifi_initialized){fail(j,"WiFi already started; stop it before changing configuration");return;}
-    /* Typed arguments: mode, ssid, password, channel, maxClients, timeoutMs, powerSave. */
-    const char *mode=text_arg(j,0),*ssid=text_arg(j,1),*pass=text_arg(j,2);
-    if(!mode||(strcmp(mode,"ap")&&strcmp(mode,"station"))||!ssid||strlen(ssid)<1||strlen(ssid)>32||!pass) { fail(j,"Invalid WiFi mode, SSID, or password");return; }
+    const char *ssid=text_arg(j,0),*pass=text_arg(j,1);
+    if(!ssid||strlen(ssid)<1||strlen(ssid)>32||!pass) { fail(j,"Invalid WiFi SSID or password");return; }
     size_t pass_len=strlen(pass);
     if(pass_len && (pass_len<8 || pass_len>63)){fail(j,"WiFi password must be empty or 8..63 bytes");return;}
-    bool ap=!strcmp(mode,"ap");
-    int power_save=station_power_save(text_arg(j,6),ap);
-    if(power_save<0){fail(j,"WiFi powerSave is station-only and must be none or minimum");return;}
-    double channel=number_arg(j,3),clients=number_arg(j,4),timeout_ms=number_arg(j,5);
-    if(!integer(channel,1,11)||!integer(clients,1,8)){fail(j,"WiFi AP channel must be 1..11 and maxClients 1..8");return;}
-    int ch=(int)channel,limit=(int)clients;
-    if(!integer(timeout_ms,1,60000)){fail(j,"WiFi timeoutMs must be 1..60000");return;}
+    double timeout_ms=WIFI_AP_TIMEOUT_MS;
+    int power_save=0;
+    if(ap) {
+        if(!integer(number_arg(j,2),1,11)||!integer(number_arg(j,3),1,8)){fail(j,"WiFi AP channel must be 1..11 and maxClients 1..8");return;}
+    } else {
+        timeout_ms=number_arg(j,2);power_save=station_power_save(text_arg(j,3));
+        if(!integer(timeout_ms,1,60000)){fail(j,"WiFi timeoutMs must be 1..60000");return;}
+        if(power_save<0){fail(j,"WiFi powerSave must be none or minimum");return;}
+    }
     wifi_ap=ap;
     esp_err_t err=nvs_flash_init();
     /* Never erase application NVS in response to a library initialization error. */
     if(err!=ESP_OK){fail_esp(j,"NVS initialization",err);return;}
     err=esp_netif_init();if(err!=ESP_OK && err!=ESP_ERR_INVALID_STATE){fail_esp(j,"Network interface initialization",err);return;}
     err=esp_event_loop_create_default();if(err==ESP_OK)event_loop_owned=true;else if(err!=ESP_ERR_INVALID_STATE){fail_esp(j,"WiFi event loop",err);return;}
-    wifi_interface=wifi_ap?esp_netif_create_default_wifi_ap():esp_netif_create_default_wifi_sta();
+#ifdef UVM_WITH_ACCESS_POINT
+    if(ap)wifi_interface=esp_netif_create_default_wifi_ap();else
+#endif
+    wifi_interface=esp_netif_create_default_wifi_sta();
     if(!wifi_interface){fail(j,"WiFi interface allocation failed");return;}
     wifi_init_config_t init=WIFI_INIT_CONFIG_DEFAULT();
     memory_diagnostics("before WiFi initialization");
@@ -556,7 +562,7 @@ static void start_wifi(job_t *j) {
     if(err==ESP_OK)err=esp_wifi_set_mode(wifi_ap?WIFI_MODE_AP:WIFI_MODE_STA);
     wifi_config_t config={0};
     snprintf(wifi_ssid,sizeof(wifi_ssid),"%s",ssid);
-    if(wifi_ap){memcpy(config.ap.ssid,ssid,strlen(ssid));config.ap.ssid_len=strlen(ssid);memcpy(config.ap.password,pass,pass_len);config.ap.channel=ch;config.ap.max_connection=limit;config.ap.authmode=pass_len?WIFI_AUTH_WPA2_PSK:WIFI_AUTH_OPEN;}
+    if(wifi_ap){memcpy(config.ap.ssid,ssid,strlen(ssid));config.ap.ssid_len=strlen(ssid);memcpy(config.ap.password,pass,pass_len);config.ap.channel=(int)number_arg(j,2);config.ap.max_connection=(int)number_arg(j,3);config.ap.authmode=pass_len?WIFI_AUTH_WPA2_PSK:WIFI_AUTH_OPEN;}
     else {memcpy(config.sta.ssid,ssid,strlen(ssid));memcpy(config.sta.password,pass,pass_len);}
     if(err==ESP_OK)err=esp_wifi_set_config(wifi_ap?WIFI_IF_AP:WIFI_IF_STA,&config);
     if(err==ESP_OK)err=esp_wifi_start();
@@ -837,7 +843,10 @@ static void step(job_t *j) {
         if(err!=ESP_OK && err!=ESP_ERR_INVALID_STATE){fail_esp(j,"Network stack initialization",err);unlock();return;}
         net_initialized=true;
     }
-    if(op==UVM_NET_WIFI_START)start_wifi(j);
+    if(op==UVM_NET_WIFI_START)start_wifi(j,false);
+#ifdef UVM_WITH_ACCESS_POINT
+    else if(op==UVM_NET_WIFI_START_ACCESS_POINT)start_wifi(j,true);
+#endif
     else if(op==UVM_NET_WIFI_STOP){stop_wifi();push_wifi_event("stopped");void_result(j);}
     else if(op==UVM_NET_INFO)network_info(j,NULL);
     else if(op==UVM_NET_LOOKUP)net_lookup(j);
@@ -887,7 +896,7 @@ static bool cancel_resource(uint64_t id) {
 }
 static bool cancel_job_resources(job_t *j) {
     bool ready=cancel_resource(j->created);
-    if(j->op==UVM_NET_WIFI_START && wifi_owner_token==j->token)stop_wifi();
+    if((j->op==UVM_NET_WIFI_START||j->op==UVM_NET_WIFI_START_ACCESS_POINT) && wifi_owner_token==j->token)stop_wifi();
     if((UVM_NET_IS_HTTP(j->op)||UVM_NET_IS_WS(j->op)||j->op==UVM_NET_TLS_WRITE||j->op==UVM_NET_TLS_CLOSE) && !j->created) {
         const uvm_native_handle *value=uvm_native_handle_arg(arg(j,0));
         if(value)ready=cancel_resource(value->id)&&ready;

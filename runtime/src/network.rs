@@ -28,11 +28,14 @@ macro_rules! binding {
 /// Wi-Fi, TLS and HTTP response setup take typed arguments, never JSON. The
 /// earlier JSON forms are intentionally not accepted.
 pub static BINDINGS: &[Binding] = &[
-    // mode, ssid, password, channel, maxClients, timeoutMs, powerSave ("" = default)
+    // Station: ssid, password, timeoutMs, powerSave ("" = default). A separate
+    // access point import lets firmware omit the driver's SoftAP code.
+    binding!("silicts.wifi.start", 4, [Text, Text, Number, Text], Data),
+    // ssid, password, channel, maxClients
     binding!(
-        "silicts.wifi.start",
-        3,
-        [Text, Text, Text, Number, Number, Number, Text],
+        "silicts.wifi.startAccessPoint",
+        2,
+        [Text, Text, Number, Number],
         Data
     ),
     binding!("silicts.wifi.stop", 1, [], Void),

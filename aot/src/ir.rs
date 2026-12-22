@@ -144,6 +144,16 @@ impl Function {
         self.fuse_join_transfers();
     }
 
+    /// One digit per register for the native audit: a hexadecimal verified
+    /// scalar or string tag, `r` for a checked record and `.` without a proof.
+    pub(crate) fn register_facts(&self) -> String {
+        self.verified_tags.iter().enumerate().map(|(register, tag)| match tag {
+            Some(tag) => char::from_digit(u32::from(*tag), 16).unwrap(),
+            None if self.bindings.records.contains(&register) => 'r',
+            None => '.',
+        }).collect()
+    }
+
     pub(crate) fn releases_at(&self, pc: usize) -> impl Iterator<Item = &aot::SuspendMask> {
         let first = self.releases.partition_point(|row| (row.pc as usize) < pc);
         self.releases[first..].iter().take_while(move |row| row.pc as usize == pc)
@@ -506,6 +516,8 @@ impl Program {
             function.bindings = bindings.clone();
             function.bindings.direct_only = direct_only[id];
             function.bindings.discarded_calls = package.aot_discard_calls(id);
+            function.bindings.records = (0..function.registers)
+                .filter(|&reg| package.aot_record_layout(id, reg).is_some()).collect();
             function.bindings.depth_bound = Some(depths[id]);
             function.releases = package.aot_releases(id).to_vec();
             function.suspensions = package.aot_suspensions(id).to_vec();
@@ -550,6 +562,14 @@ impl Program {
         }
         crate::integer::specialize_machine(&mut program);
         Ok(program)
+    }
+
+    /// Fast-only code keeps constant numeric lists in the image if no
+    /// instruction can change them and the program holds enough elements.
+    pub fn keep_constant_lists(&mut self) {
+        for (function, tables) in crate::tables::find(self).into_iter().enumerate() {
+            self.functions[function].bindings.tables = tables;
+        }
     }
 
     /// Construct target-independent control flow from an owned inspection view.

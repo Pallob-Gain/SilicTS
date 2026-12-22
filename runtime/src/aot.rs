@@ -1489,6 +1489,36 @@ pub unsafe extern "C" fn uvm_aot_lane_list_window(
     words
 }
 
+/// A list literal of machine constants, emitted once per literal.
+#[repr(C)]
+pub struct ListTable {
+    /// Aligned native-order lanes of the element kind.
+    pub words: *const u8,
+    /// PCs of the POLL instructions inside the literal, ascending.
+    pub polls: *const u32,
+    pub length: u32,
+    pub poll_count: u32,
+    /// PC of the list constructor. Its constants and pushes follow in order.
+    pub pc: u32,
+    pub kind: u32,
+}
+
+/// Execute a complete list literal. The list borrows its elements from the
+/// table unless a storage limit is near. The caller charges the instructions
+/// after OK. A failure has charged those that ran and holds the exact PC.
+/// # Safety
+/// `ctx` must be live and `table` must describe the literal at its PC for the
+/// life of the program. The verified program must have no instruction that
+/// can change the list. `value` and `length` must be registers without
+/// storage that are dead after the literal.
+#[cfg(any(not(target_os = "espidf"), feature = "flash-lists"))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_list_table(
+    ctx: *mut Context, table: *const ListTable, list: u32, value: u32, length: u32,
+) -> i32 {
+    machine(ctx).list_table(&*table, list as usize, value as usize, length as usize)
+}
+
 /// Recheck external storage before forwarding a proven neutral list pair.
 /// # Safety
 /// `ctx` must be an active compiled invocation. Generated code establishes

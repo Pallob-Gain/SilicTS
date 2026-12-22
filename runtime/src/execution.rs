@@ -1105,6 +1105,74 @@ impl Machine<'_> {
         list.read_window(kind)
     }
 
+    /// Run a list literal whose elements the image holds in order. Normally
+    /// the list borrows them. Near a storage limit the original instructions
+    /// run one by one instead, with their own PCs, charges and collections.
+    /// # Safety
+    /// See `uvm_aot_list_table`. `value` and `length` are registers without
+    /// storage that nothing reads before their next definition.
+    #[cfg(any(not(target_os = "espidf"), feature = "flash-lists"))]
+    pub(super) unsafe fn list_table(&mut self, table: &aot::ListTable, list: usize, value: usize, length: usize) -> i32 {
+        let (kind, count) = (table.kind as u8, table.length as usize);
+        // The constructor serves an earlier collection request first.
+        if self.native.collect_cycles_if_needed() {
+            self.retained_storage = None;
+        }
+        let other = *self.live_strings
+            + self.invocation.register_strings
+            + self.suspended_strings
+            + self.native.non_value_storage_bytes();
+        if let Some(borrowed) = self.native.values.list_table(kind, table.words, count, other) {
+            self.retained_storage = None;
+            return match self.assign(list, borrowed) {
+                Ok(()) => OK,
+                Err(error) => self.trap(error),
+            };
+        }
+        let polls = if table.poll_count == 0 { &[] } else {
+            std::slice::from_raw_parts(table.polls, table.poll_count as usize)
+        };
+        let status = self.build_list(table, polls, list, value, length);
+        if status != OK {
+            // The caller charges a completed literal, never part of one.
+            self.account(self.invocation.position.pc - table.pc + 1);
+        }
+        status
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "flash-lists"))]
+    unsafe fn build_list(
+        &mut self, table: &aot::ListTable, mut polls: &[u32], list: usize, value: usize, length: usize,
+    ) -> i32 {
+        let (kind, function) = (table.kind as u8, self.function_id);
+        if let Err(error) = self.assign(value, Value::Primitive(kind, primitives::Bits(0))) {
+            return self.trap(error);
+        }
+        let status = self.perform::<55>(list, 219, 1 << 16 | value);
+        if status != OK { return status; }
+        let mut pc = table.pc;
+        for index in 0..table.length as usize {
+            // One constant and one push, each after any polls.
+            for _ in 0..2 {
+                pc += 1;
+                while let Some((_, rest)) = polls.split_first().filter(|(poll, _)| **poll == pc) {
+                    let status = self.checkpoint(function, pc as usize, 0);
+                    if status != OK { return status; }
+                    polls = rest;
+                    pc += 1;
+                }
+            }
+            let word = typed::list::table_word(kind, table.words, index);
+            if let Err(error) = self.assign(value, Value::Primitive(kind, primitives::Bits(word))) {
+                return self.trap(error);
+            }
+            self.set_failure(function, pc as usize);
+            let status = self.perform::<84>(length, list, 1 << 16 | (value + 1));
+            if status != OK { return status; }
+        }
+        OK
+    }
+
     // ABI2 receives a borrowed window containing exactly its verified inputs.
     // Keep opcode 35's collection, thread, quota and trap order on this path.
     #[inline(always)]
@@ -4326,6 +4394,92 @@ mod accounting_tests {
                     assert!(m.operation::<60>(4, 3, 1 | (16 << 8)).is_err());
                 }
             });
+        }
+    }
+
+    #[test]
+    fn constant_lists_match_their_ordinary_construction() {
+        // PCs: 1 constructor, 2 value, 3 push, 4 poll, 5 value, 6 push,
+        // 7 value, 8 push, 9 value, 10 poll, 11 push.
+        const POLLS: [u32; 2] = [4, 10];
+        let run = |kind: u8, words: *const u8, raw: [u64; 4], used: usize, lists: usize, ordinary: bool| {
+            let mut native = NativeState::default();
+            let code = (0..16).map(|_| instruction(16, 0, 0, 0)).collect();
+            let mut result = None;
+            with_function(&mut native, &[], &[], &[function(code, 16)], |m| {
+                let zero = Value::Primitive(kind, primitives::Bits(0));
+                let kept: Vec<_> = (0..lists)
+                    .map(|_| m.native.values.operation(219, &[&zero], 0).unwrap()).collect();
+                m.native.values.gc_requested.set(false);
+                *m.live_strings = used;
+                m.set_failure(0, 1);
+                let status = if ordinary {
+                    m.assign(5, zero).unwrap();
+                    let mut status = m.perform::<55>(3, 219, 1 << 16 | 5);
+                    let mut charged = 1;
+                    for (word, push) in raw.into_iter().zip([3, 6, 8, 11]) {
+                        if status != OK { break; }
+                        m.assign(5, Value::Primitive(kind, primitives::Bits(word))).unwrap();
+                        m.set_failure(0, push);
+                        status = m.perform::<84>(6, 3, 1 << 16 | 6);
+                        charged = push as u32;
+                    }
+                    m.account(charged);
+                    status
+                } else {
+                    let table = aot::ListTable {
+                        words, polls: POLLS.as_ptr(), length: 4, poll_count: 2, pc: 1, kind: kind.into(),
+                    };
+                    // SAFETY: words holds four lanes of the kind for this call.
+                    let status = unsafe { m.list_table(&table, 3, 5, 6) };
+                    if status == OK { m.account(11); }
+                    status
+                };
+                let list = match &m.registers[3] {
+                    Some(Value::PrimitiveList(list)) => Some((0..list.len()).map(|i| format!("{:?}", list.get(i).unwrap())).collect::<Vec<_>>()),
+                    None => None,
+                    other => panic!("expected a list, found {other:?}"),
+                };
+                let window = match &m.registers[3] {
+                    Some(Value::PrimitiveList(list)) => list.read_window(kind.into()).map(|(pointer, _)| pointer),
+                    _ => None,
+                };
+                let position = (status != OK).then(|| m.invocation.position.pc);
+                let requested = m.native.values.gc_requested.get();
+                let (slots, bytes) = (m.native.values.container_slots(), m.native.values.storage_bytes());
+                m.registers[3] = None;
+                let released = (m.native.values.container_slots(), m.native.values.storage_bytes());
+                drop(kept);
+                result = Some(((status, format!("{:?}", m.error), position, m.metrics.instructions, requested,
+                    list, slots, bytes, released), window == Some(words)));
+            });
+            result.unwrap()
+        };
+        let words = [1u32, 0x8000_0000, 7, u32::MAX];
+        let bytes = [1u8, 128, 7, 255];
+        let wide = [1u64, 1 << 63, 7, u64::MAX];
+        let cases: [(u8, *const u8, [u64; 4]); 4] = [
+            (6, words.as_ptr().cast(), words.map(u64::from)),
+            (9, words.as_ptr().cast(), words.map(u64::from)),
+            (2, bytes.as_ptr(), bytes.map(u64::from)),
+            (8, wide.as_ptr().cast(), wide),
+        ];
+        let (limit, list) = (MAX_STRING_STORAGE_BYTES, typed::list::cost(4));
+        for (kind, pointer, raw) in cases {
+            let mut borrowed = 0;
+            // Far from a limit, around the collection threshold, and with
+            // room for only a part of the list.
+            for used in [0, limit * 3 / 4 - list - 1, limit * 3 / 4 - list, limit * 3 / 4, limit - list,
+                limit - list + 1, limit - list + 9, limit - list + 32, limit] {
+                let (table, flash) = run(kind, pointer, raw, used, 0, false);
+                assert_eq!(table, run(kind, pointer, raw, used, 0, true).0, "kind {kind}, {used} bytes used");
+                borrowed += usize::from(flash);
+            }
+            assert_eq!(borrowed, 2);
+        }
+        let (kind, pointer, raw) = cases[0];
+        for lists in gc::CONTAINER_PRESSURE - 3..=gc::CONTAINER_PRESSURE + 1 {
+            assert_eq!(run(kind, pointer, raw, 0, lists, false).0, run(kind, pointer, raw, 0, lists, true).0, "{lists} lists");
         }
     }
 

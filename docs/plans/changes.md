@@ -200,6 +200,25 @@ checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
   no budget. The others use the cached upper bound while the total stays
   below collection pressure, as Map operations do. In `Array.map` over 64
   elements this count was a quarter of all executed instructions.
+- Smaller NG items. Generated code takes its byte order from the target
+  and rejects targets that are not known to be little-endian. Property
+  names use one small sort instead of several standard sorts of about
+  4 KB. Firmware that only joins a Wi-Fi network leaves out SoftAP and
+  the DHCP server (`networkSelection` version 4). A station connection
+  with the reduced configuration has not run on the board.
+- NG10 audit. Every remaining helper call has a reason derived from the
+  verified register facts, or is listed as unexplained (report version
+  3). Main image: 1,308 calls in the IR, 54 of them without a reason,
+  and 1,234 linked calls, 166 without a reason. The IR reasons are
+  unproven kind 483, frame 458, ownership 131, allocation 92, unproven
+  layout 50, shared state 28 and 12 others.
+- Constant numeric lists can stay in flash with `--flash-lists on`. The
+  default is off, and a program needs at least 64 eligible elements.
+  Without that minimum two lists of 24 elements made an image 1,456
+  bytes larger. Break-even is near 55 elements in two lists. The speed
+  of reads from flash has not been measured. An independent review found
+  that values computed before such a list were lost when an async
+  function suspended. That is fixed and has a parity test.
 - Known limit: a typed list that is passed to another function uses general
   storage with 16 bytes per element. The storage proof covers one function.
 - A Map with text keys or object values took that slow path before and

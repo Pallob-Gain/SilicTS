@@ -55,7 +55,7 @@ fn optional_index_read(opcode: u8, b: usize) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Bottom,
     Number,
     UInt32,
@@ -3359,7 +3359,7 @@ fn conditional_checkpoint(
 }
 
 // Never a source of the position: a countdown poll can skip the helper.
-fn checkpoint(out: &mut String, id: usize, pc: usize, suffix: &str) {
+pub(crate) fn checkpoint(out: &mut String, id: usize, pc: usize, suffix: &str) {
     out.push_str("  ; silicts-internal\n");
     writeln!(out, "  %pending_{suffix} = load i32, ptr %pending\n  %checkpoint_{suffix} = call i32 @uvm_aot_checkpoint(ptr %ctx, i32 {id}, i32 {pc}, i32 %pending_{suffix})").unwrap();
     // A failed checkpoint has already settled its own charges.
@@ -3378,7 +3378,7 @@ fn checkpoint(out: &mut String, id: usize, pc: usize, suffix: &str) {
 
 /// Fast-path status edge. Every non-OK status leaves through `%exit`, which
 /// charges the frame's deferred instructions exactly once before returning.
-fn fast_status(out: &mut String, status: &str, suffix: &str, next: &str) {
+pub(crate) fn fast_status(out: &mut String, status: &str, suffix: &str, next: &str) {
     writeln!(out, "  %ok_{suffix} = icmp eq i32 %{status}, 0\n  br i1 %ok_{suffix}, label %{next}, label %fail_{suffix}, !prof !3\nfail_{suffix}:\n  store i32 %{status}, ptr %exit_status\n  br label %exit").unwrap();
 }
 
@@ -3399,7 +3399,10 @@ fn forward_await(out: &mut String, pc: usize, a: usize, b: usize, analysis: &Ana
     writeln!(out, "  store {} {value}, ptr %r{a}\n  store i1 {dirty}, ptr %dirty_{a}\n  br label %pc_{}", kinds[a].llvm(), pc + 1).unwrap();
 }
 
-fn flush(out: &mut String, kinds: &[Kind], registers: &[usize], pc: usize) {
+/// `pc` only names the labels and values of this site.
+pub(crate) fn flush(
+    out: &mut String, kinds: &[Kind], registers: &[usize], pc: impl std::fmt::Display,
+) {
     out.push_str("  ; silicts-internal\n");
     for &register in registers {
         let kind = &kinds[register];
@@ -4677,6 +4680,17 @@ pub(super) fn emit(
         let mut prologue = out.len();
         constructors.releases(out, function, start);
         stack_pairs.emit(out, start, &analysis.kinds);
+        if dispatch == crate::Dispatch::FastOnly {
+            if let Some(table) = function.bindings.tables.iter().find(|table| table.start == start) {
+                let mut resets = String::new();
+                for pc in start + 1..table.end {
+                    byte_loops.reset(&mut resets, pc);
+                    staged.invalidate(&mut resets, pc, pc + 1);
+                    views.reset(&mut resets, pc);
+                }
+                table.emit(out, id, &analysis.kinds, dirty_at, &resets);
+            }
+        }
         if analysis.pure[start] {
             // A Boolean input may be staged in the first native group.
             // Inspect the original roots before any staging instructions.
@@ -6700,7 +6714,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_endian = "little")]
     fn machine_byte_offsets_keep_full_bounds_dynamic_order_and_trap_edges() {
         // The trip count is independent of the byte view. A successful
         // first read alone cannot prove any subsequent offset in range.

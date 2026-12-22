@@ -6,6 +6,7 @@
 
 typedef enum {
     UVM_NET_WIFI_START = 1,
+    UVM_NET_WIFI_START_ACCESS_POINT,
     UVM_NET_WIFI_STOP,
     UVM_NET_WIFI_WAIT,
     UVM_NET_INFO,

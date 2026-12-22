@@ -1131,6 +1131,20 @@ impl Registry {
         self.container_slots() < threshold
     }
 
+    /// Create a list over constant image storage with its ordinary charge.
+    /// None has no effect: any collection request or quota failure belongs to
+    /// one exact instruction of the ordinary construction. The bound may only
+    /// overstate, and that construction then refreshes it.
+    /// # Safety
+    /// See `PrimitiveList::new_table`.
+    #[cfg(any(not(target_os = "espidf"), feature = "flash-lists"))]
+    pub(super) unsafe fn list_table(&mut self, kind: u8, words: *const u8, len: usize, other: usize) -> Option<Value> {
+        use super::typed::list;
+        let used = self.storage_bound().saturating_add(other);
+        (self.spare_slot() && self.charge_reserved_rows(used, list::cost(len), 1))
+            .then(|| Value::PrimitiveList(list::PrimitiveList::new_table(&mut self.lists, kind, words, len)))
+    }
+
     pub(super) fn room_without_new_slot(&mut self, additional: usize, other: usize) -> Result<()> {
         if self.spare_slot() {
             self.check_growth(additional, other)
@@ -2779,14 +2793,14 @@ fn has_own(value: &Value, k: &str) -> Result<bool> {
     feature = "json-stringify"
 ))]
 fn keys(value: &Value) -> Result<Vec<String>> {
+    #[cfg_attr(all(target_os = "espidf", not(feature = "regexp"), not(feature = "iterator-protocols")), allow(unused_mut))]
     let mut keys: Vec<String> = match value {
-        Value::Object(o) => o
-            .borrow()
-            .properties
-            .iter()
-            .filter(|p| p.enumerable)
-            .map(|p| p.key.to_string())
-            .collect(),
+        Value::Object(o) => {
+            let properties = &o.borrow().properties;
+            let keys = properties.iter().filter(|p| p.enumerable).map(|p| p.key);
+            return Ok(super::key_order::names(properties.len(), keys));
+        }
+        // Array and string indices ascend, and no named property is an index.
         Value::Array(a) => a
             .borrow()
             .items
@@ -2816,12 +2830,6 @@ fn keys(value: &Value) -> Result<Vec<String>> {
             );
         }
     }
-    keys.sort_by(|a, b| match (array_index(a), array_index(b)) {
-        (Some(a), Some(b)) => a.cmp(&b),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        _ => std::cmp::Ordering::Equal,
-    });
     Ok(keys)
 }
 #[cfg(any(not(target_os = "espidf"), not(feature = "fixed-no-array-join"), not(feature = "fixed-no-to-string")))]

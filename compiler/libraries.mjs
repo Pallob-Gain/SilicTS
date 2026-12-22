@@ -23,14 +23,18 @@ export function projectLibraryIds(ids) {
 
 /**
  * Platform features a native library may use directly, outside its bindings:
- * lwIP's IPv6 stack, LVGL grid layout and LVGL software blending of L8, AL88
- * and I1 buffers. SilicTS itself needs none of them, so firmware omits each
- * one unless a linked library (project or SDK) needs it. A library declares
+ * lwIP's IPv6 stack, the Wi-Fi driver's SoftAP, LVGL grid layout and LVGL
+ * software blending of L8, AL88 and I1 buffers. Except for SoftAP, which an
+ * access point import also selects, SilicTS itself needs none of them, so
+ * firmware omits each one unless a linked library (project or SDK) needs it.
+ * A library declares
  * what it needs with `platformNeeds` in its binding manifest (from a recipe or
  * `bind --platform-needs`). A library without that declaration may include
- * lwIP or LVGL headers, so it keeps all of them.
+ * lwIP, Wi-Fi or LVGL headers, so it keeps all of them.
  */
-export const PLATFORM_NEEDS = Object.freeze(['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6']);
+export const PLATFORM_NEEDS = Object.freeze(['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6', 'wifi-softap']);
+/** The arduino-esp32 core's network classes may use both. */
+export const ARDUINO_NEEDS = Object.freeze(['lwip-ipv6', 'wifi-softap']);
 
 /** Validate a declaration (undefined when absent); returns the sorted needs or undefined. */
 export function checkPlatformNeeds(declared, owner) {
@@ -42,13 +46,13 @@ export function checkPlatformNeeds(declared, owner) {
 
 /**
  * One linked library's record for firmware selection: undeclared libraries
- * need everything. An Arduino library also links the arduino-esp32 core, whose
- * network classes may use lwIP's IPv6 API, so it always keeps IPv6.
+ * need everything. An Arduino library also links the arduino-esp32 core, so it
+ * always keeps what that core may use.
  */
 export function libraryPlatformNeeds(library) {
 	const declared = checkPlatformNeeds(library.platformNeeds, `Native library ${library.id}`);
 	const needs = new Set(declared ?? PLATFORM_NEEDS);
-	if (library.needsArduino) needs.add('lwip-ipv6');
+	if (library.needsArduino) ARDUINO_NEEDS.forEach(need => needs.add(need));
 	return { id: library.id, declared: declared !== undefined, needs: [...needs].sort() };
 }
 

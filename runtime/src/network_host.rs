@@ -627,22 +627,20 @@ impl Service {
                     Some(Instant::now() + WRITE_TIMEOUT),
                 ))
             }
-            "silicts.wifi.start" => {
-                // mode, ssid, password, channel, maxClients, timeoutMs, powerSave.
-                let mode = text(&args, 0)?;
-                if !matches!(mode, "ap" | "station") {
-                    return Err("Wi-Fi mode must be ap or station".into());
-                }
-                let power_save = text(&args, 6)?;
-                if mode != "station" && !power_save.is_empty() {
-                    return Err("Wi-Fi powerSave is only supported in station mode".into());
-                }
+            "silicts.wifi.start" | "silicts.wifi.startAccessPoint" => {
                 // Match firmware validation without changing host radio settings.
-                if !matches!(power_save, "" | "none" | "minimum") {
+                // Station: timeoutMs, powerSave. Access point: channel, maxClients.
+                let station = name == "silicts.wifi.start";
+                if station && !matches!(text(&args, 3)?, "" | "none" | "minimum") {
                     return Err("Wi-Fi powerSave must be none or minimum".into());
                 }
-                let ssid = text(&args, 1)?;
-                let password = text(&args, 2)?;
+                let limits: &[_] = if station {
+                    &[(2, "timeoutMs", 60000.0)]
+                } else {
+                    &[(2, "channel", 11.0), (3, "maxClients", 8.0)]
+                };
+                let ssid = text(&args, 0)?;
+                let password = text(&args, 1)?;
                 if ssid.is_empty() || ssid.len() > 32 || ssid.contains('\0') {
                     return Err("Wi-Fi SSID requires 1..32 bytes".into());
                 }
@@ -653,17 +651,13 @@ impl Service {
                         "Wi-Fi password requires 8..63 bytes or empty for an open network".into(),
                     );
                 }
-                for (index, key, max) in [
-                    (3, "channel", 13.0),
-                    (4, "maxClients", 8.0),
-                    (5, "timeoutMs", 60000.0),
-                ] {
+                for &(index, key, max) in limits {
                     if !matches!(args.get(index), Some(OwnedValue::Number(n)) if *n >= 1.0 && *n <= max && n.fract() == 0.0)
                     {
                         return Err(format!("Invalid Wi-Fi {key}"));
                     }
                 }
-                self.wifi = Some(wifi_status("connected", mode, ssid));
+                self.wifi = Some(wifi_status("connected", if station { "station" } else { "ap" }, ssid));
                 self.event();
                 ready(OwnedValue::Data(self.wifi.clone().unwrap()))
             }
@@ -2001,20 +1995,10 @@ mod tests {
     #[test]
     fn wifi_station_power_save_is_validated_without_configuring_host_radio() {
         let mut service = Service::default();
-        let wifi = |mode: &str, ssid: &str, password: &str, power: &str| {
-            vec![
-                string(mode),
-                string(ssid),
-                string(password),
-                num(1),
-                num(4),
-                num(15000),
-                string(power),
-            ]
-        };
+        let wifi = |timeout: usize, power: &str| vec![string("SilicTS"), string(""), num(timeout), string(power)];
         for power in ["", "minimum", "none"] {
             let OwnedValue::Data(status) =
-                run(&mut service, "silicts.wifi.start", wifi("station", "SilicTS", "", power))
+                run(&mut service, "silicts.wifi.start", wifi(15000, power))
             else {
                 panic!()
             };
@@ -2024,38 +2008,26 @@ mod tests {
             assert!(!fields.iter().any(|(key, _)| key == "powerSave"));
             run(&mut service, "silicts.wifi.stop", vec![]);
         }
-        for (mode, power) in [("station", "maximum"), ("ap", "none")] {
-            assert!(service
-                .prepare("silicts.wifi.start", wifi(mode, "SilicTS", "", power))
-                .is_err());
+        for (timeout, power) in [(15000, "maximum"), (0, ""), (60001, "")] {
+            assert!(service.prepare("silicts.wifi.start", wifi(timeout, power)).is_err());
         }
-        let mut invalid = wifi("station", "SilicTS", "", "");
-        invalid[3] = num(0);
-        assert!(service.prepare("silicts.wifi.start", invalid).is_err());
     }
 
     #[test]
     fn wifi_simulation_is_explicit_validated_and_event_queue_is_bounded() {
         let mut service = Service::default();
-        let start = |ssid: &str, password: &str| {
-            vec![
-                string("ap"),
-                string(ssid),
-                string(password),
-                num(1),
-                num(4),
-                num(15000),
-                string(""),
-            ]
+        let start = |password: &str, channel: usize, clients: usize| {
+            vec![string("SilicTS \"lab\""), string(password), num(channel), num(clients)]
         };
-        let status = run(&mut service, "silicts.wifi.start", start("SilicTS \"lab\"", "password123"));
+        let status = run(&mut service, "silicts.wifi.startAccessPoint", start("password123", 1, 4));
         let OwnedValue::Data(OwnedData::Object(fields)) = &status else { panic!() };
+        assert!(fields.iter().any(|(key, value)| key == "mode" && *value == OwnedData::String("ap".into())));
         assert!(fields.iter().any(|(key, value)| key == "connected" && *value == OwnedData::Boolean(true)));
         assert!(!fields.iter().any(|(_, value)| *value == OwnedData::String("password123".into())));
         assert_eq!(run(&mut service, "silicts.wifi.wait", vec![num(100)]), status);
-        assert!(service
-            .prepare("silicts.wifi.start", start("x", "short"))
-            .is_err());
+        for invalid in [start("short", 1, 4), start("", 0, 4), start("", 12, 4), start("", 1, 9)] {
+            assert!(service.prepare("silicts.wifi.startAccessPoint", invalid).is_err());
+        }
         for _ in 0..20 {
             run(&mut service, "silicts.wifi.stop", vec![]);
         }

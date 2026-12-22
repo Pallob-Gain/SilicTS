@@ -173,13 +173,13 @@ test('SDK native declarations compile for every package and link only when impor
 });
 
 test('native libraries declare platform needs; undeclared libraries keep every platform feature', async () => {
-	const all = ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6'];
+	const all = ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6', 'wifi-softap'];
 	assert.deepEqual(PLATFORM_NEEDS, all);
 	assert.deepEqual(libraryPlatformNeeds({ id: 'quiet', platformNeeds: [] }), { id: 'quiet', declared: true, needs: [] });
 	assert.deepEqual(libraryPlatformNeeds({ id: 'grid', platformNeeds: ['lvgl-grid', 'lvgl-draw-l8'] }), { id: 'grid', declared: true, needs: ['lvgl-draw-l8', 'lvgl-grid'] });
 	assert.deepEqual(libraryPlatformNeeds({ id: 'legacy' }), { id: 'legacy', declared: false, needs: all });
 	// The Arduino core may use lwIP's IPv6 API whatever the library declares.
-	assert.deepEqual(libraryPlatformNeeds({ id: 'tft', needsArduino: true, platformNeeds: [] }).needs, ['lwip-ipv6']);
+	assert.deepEqual(libraryPlatformNeeds({ id: 'tft', needsArduino: true, platformNeeds: [] }).needs, ['lwip-ipv6', 'wifi-softap']);
 	for (const platformNeeds of ['lwip-ipv6', ['ipv6'], ['lvgl-grid', 'lvgl-grid'], [null]])
 		assert.throws(() => libraryPlatformNeeds({ id: 'bad', platformNeeds }), /platformNeeds must be a list of distinct values/, JSON.stringify(platformNeeds));
 	// The repository's WebSocket framing library includes neither lwIP nor LVGL headers.

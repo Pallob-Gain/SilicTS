@@ -90,6 +90,20 @@ fn lowering_retains_exception_edges_and_original_instruction_positions() {
 }
 
 #[test]
+fn code_is_only_generated_for_little_endian_targets() {
+    // The byte order belongs to the target, never to the compiling host.
+    let program = Program::lower(source(&[(16, 0, 0, 0)])).unwrap();
+    for triple in ["xtensa-esp-elf", "aarch64-apple-darwin", "thumbv7em-none-eabihf", "i686-pc-windows-msvc"] {
+        assert!(emit_llvm(&program, triple).is_ok(), "{triple}");
+    }
+    for triple in ["aarch64_be-none-elf", "armeb-none-eabi", "s390x-unknown-linux-gnu", "powerpc64-unknown-linux-gnu"] {
+        let error = format!("target {triple} is not known to be little-endian");
+        assert_eq!(emit_llvm(&program, triple).unwrap_err(), error);
+        assert_eq!(uvm_aot::emit_fixed_llvm(&program, triple).unwrap_err(), error);
+    }
+}
+
+#[test]
 fn target_and_generated_host_paths_cannot_inject_source() {
     let program = Program::lower(source(&[(16, 0, 0, 0)])).unwrap();
     for triple in ["", "x86_64\"\ndefine", "x86_64 pc", "x86_64/unknown", "λ"] {

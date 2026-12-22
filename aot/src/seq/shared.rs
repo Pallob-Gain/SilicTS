@@ -495,9 +495,7 @@ impl Windows {
         program: &Program, function: &Function, analysis: &Analysis, taken: impl Fn(usize) -> bool,
     ) -> Self {
         let mut result = Self::default();
-        if !function.bindings.machine_numbers || analysis.suspends || !eligible(function)
-            || cfg!(target_endian = "big")
-        { return result; }
+        if !function.bindings.machine_numbers || analysis.suspends || !eligible(function) { return result; }
         let taken = (0..function.blocks.len()).map(taken).collect();
         let plan = Plan::new(program, function, analysis, taken);
         let mut found: BTreeMap<usize, Candidate> = (0..function.blocks.len())

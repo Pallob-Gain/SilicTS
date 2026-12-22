@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { resolve, dirname, join, basename } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { ensureEspTools } from './setup-esp.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
@@ -143,6 +144,7 @@ export async function verifyIntegerLoops(directory,manifest,description,symbols)
 	const summary=manifest.integerLoops;
 	if(summary===undefined)return validateFirmwareIntegerLoops(undefined,{required:true});
 	check(typeof summary?.enabled==='boolean','Invalid firmware integer loop manifest');
+	check([undefined,true].includes(manifest.flashLists),'Invalid firmware constant list record');
 	const sourceMap=manifest.debug?.sourceMap??null;
 	check(sourceMap===null||sourceMap==='application.uvm.map.json','Invalid firmware source map name');
 	const hostTarget=process.env.CARGO_TARGET_DIR?resolve(root,process.env.CARGO_TARGET_DIR):join(root,'target');
@@ -152,7 +154,7 @@ export async function verifyIntegerLoops(directory,manifest,description,symbols)
 	const countArgs=firmwareInstructionCountArgs(firmwareManifestOwnerTurn(manifest,description));
 	const emit=(name,enabled)=>run(emitter,[packaged,'--emit-llvm',join(scratch,name+'.ll'),'--emit-layout',join(scratch,name+'.h'),'--emit-registration',join(scratch,name+'.rs'),
 		...(ownershipAudit?['--ownership-proof',ownershipAudit.proof]:[]),
-		'--fixed-firmware','--emit-fixed-image',join(scratch,name+'.fixed'),...countArgs,...(description?.fonts?.length?['--asset-root',join(directory,'font-validation')]:[]),
+		'--fixed-firmware','--emit-fixed-image',join(scratch,name+'.fixed'),...countArgs,...(manifest.flashLists?['--flash-lists']:[]),...(description?.fonts?.length?['--asset-root',join(directory,'font-validation')]:[]),
 		...integerLoopArgs({report:join(scratch,name+'.json'),enabled,fixed:true}),'--target-triple','xtensa-esp-elf',
 		'--native-registry',join(directory,'native/native-registry.tsv'),'--native-module',join(directory,'native/native-registry.rs')],process.env);
 	try {
@@ -316,12 +318,14 @@ export async function verifyFirmware(directory,tools) {
 			validateFirmwareInstructionCount(firmwareManifestOwnerTurn(manifest,description),llvm,registration);
 			aotReachability=validateLinkedAotReachability(llvm,registration,symbols);
 			const inspect=(tool,args)=>run(join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,tool+'$1')),args,tools.env);
-			const report=inspectNativeAudit(llvm,join(directory,'firmware.elf'),inspect);
+			const loops=manifest.hardwareLoops;
+			const report=inspectNativeAudit(llvm,join(directory,'firmware.elf'),inspect,loops&&Object.keys(loops.functions??{}));
+			check(isDeepStrictEqual(loops,report.hardwareLoops),'Hardware loop record differs from the linked firmware');
 			const saved=await readFile(await assertFirmwareOutputPath(directory,join(directory,helperReportFile)),'utf8');
 			nativeAudit=validateNativeAudit(manifest.nativeAudit,report,saved);
 		}
 	}
-	if(!nativeAudit)check(manifest.nativeAudit===undefined,'Unexpected native helper audit for firmware without typed AOT');
+	if(!nativeAudit)check(manifest.nativeAudit===undefined&&manifest.hardwareLoops===undefined&&manifest.flashLists===undefined,'Unexpected native helper audit for firmware without typed AOT');
 	let integerLoops;
 	if(manifest.mode==='aot'&&nativeDispatch==='fast-only'&&aotAbiVersion===TYPED_AOT_ABI_VERSION)integerLoops=await verifyIntegerLoops(directory,manifest,description,symbols);
 	else {

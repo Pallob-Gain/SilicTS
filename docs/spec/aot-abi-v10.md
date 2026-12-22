@@ -143,6 +143,52 @@ A full page has no unpublished slots and leaves any partial page intact.
 Short tails, partial arrays, and unstable owners retain individual stores.
 The package format and the budgeted executor are unchanged.
 
+## Constant lists
+
+With `uvm-aot --flash-lists` fast-only code keeps the elements of a list
+literal in flash when four or more machine constants of one kind follow its
+`VALUE_OP 219` directly and nothing in the program can change that list. The
+list then borrows its elements from the image instead of copying them to RAM.
+`f64[]` uses a different list and is built as before.
+
+The runtime code for such lists costs a fixed amount of flash. The emitter
+therefore builds every list as before if all these literals of the program
+hold fewer than 64 elements together. The firmware option is off by default,
+because reading the elements from flash has not been measured on a board.
+`flashLists` in `firmware.json` records it, and `verify-firmware` re-emits the
+package with the recorded value.
+
+The proof covers the whole program and uses only verified IR. It follows
+the list through registers, captured cells, closure captures, direct calls
+and returns. Reading an element or the length keeps the proof. Every other
+operation ends it: a store, a push, a comparison, a search, a property or
+module slot, a native call, an exception, a suspension result, or a function
+whose callers are not all known. Loops may then read the elements through
+the ordinary list windows, because no store can use a window of this list.
+
+`uvm_aot_list_table(ctx, table, list, value, length)` runs the complete
+literal. `table` is an immutable `ListTable` record with the elements in
+native order, the PCs of the `POLL` instructions inside the literal, the
+element count, the constructor's PC and the element kind. `value` and
+`length` are registers of the last push. They hold no storage and are dead
+after the literal, like every other register that the literal writes.
+Before the call, generated code writes back every native local that is still
+read later and that an instruction of the literal would have written back.
+Later code, such as a suspension, relies on those frame slots.
+
+The list counts as one container and charges its ordinary 28 bytes plus
+eight per element, although no element is in RAM. Identity, release and
+quota decisions are the same as for a list that owns its elements. The
+helper serves a pending collection first, as the constructor does. If the
+new storage could then request a collection or exceed a limit, the helper
+builds the list from the constants one push at a time. Collections and
+traps thus occur at their original PCs. On success the caller settles its
+earlier charges at a checkpoint and charges the literal's instructions. On
+failure the helper has already charged those that ran.
+
+The builder enables the runtime feature `flash-lists` only when the IR
+declares this helper. The interpreter and budgeted code never use it.
+
 ## Build and verification
 
 [The layout definition](../../runtime/src/kernel/layout.rs) computes byte offsets
@@ -172,8 +218,10 @@ for a cross build. The numeric kind encoding follows the
 
 ## Object ownership
 
-All targets are little endian. The common C header has a 32-bit reference count
-at byte 0, a 16-bit kind at 4 and 16 bits of flags at 6. String, bytes, backing
+All targets are little endian. The emitter takes the byte order from the target
+triple and rejects any other target, whatever the compiling host. The common C
+header has a 32-bit reference count at byte 0, a 16-bit kind at 4 and 16 bits of
+flags at 6. String, bytes, backing
 and view have kinds 1 through 4. Kinds 5 through 15 are reserved. Class IDs
 start at 16. Only string allocation and final release are implemented here.
 
@@ -742,6 +790,13 @@ For each generated body, `pcs` lists emitted helper references. Null marks
 internal code with no source PC. For generic value operations, each entry in
 `selectors` matches the PC at the same index. A null selector is unknown.
 
+With `--hardware-loops on` the report and `firmware.json` also contain
+`hardwareLoops`, the hardware loops of each linked application function.
+The analysis follows the implicit branch at a loop end. It rejects a loop
+whose first instruction crosses a four-byte fetch, whose body can reach the
+end through a call or a write to the loop registers, or that is not
+recorded.
+
 `linkedOffsets` lists resolved transfers relative to the linked body.
 The Xtensa analysis follows literal loads and register copies through
 branches and backedges. It attributes an indirect call only when the
@@ -752,6 +807,50 @@ managed helper references from scalar kernels and adapters. Retained
 helper and Rust runtime sizes count distinct symbol ranges per category.
 Stage and reason labels identify work to review. They cannot establish
 call frequency or whether a guard can be removed.
+
+Before each body the emitter writes `; silicts-registers`, one character
+per register from the host verifier: a hexadecimal scalar or string tag,
+`r` for a checked record and `.` without a proof. The audit derives a
+reason for every helper call to review from its constant operands and these
+facts (`tools/firmware-gap-reasons.mjs`). `reasons` on a function and helper
+pair counts its IR calls by reason. `irReasons` totals the IR calls of the
+module by code:
+
+| Code | Why the call remains |
+| --- | --- |
+| `allocates` | It creates managed storage. |
+| `ownership` | It retains or releases a value proven to own storage. |
+| `traps` | It reports a trap or an application exception. |
+| `polls` | It is a bounded checkpoint, account or depth check. |
+| `suspends` | It changes suspension, scheduling or resumption state. |
+| `frame` | It enters or leaves a frame, or publishes a proven scalar to one. |
+| `shared-state` | It moves a proven value through a captured cell or module slot. |
+| `runtime-structure` | It works on a Map, Set, iterator or date, which has no register fact. |
+| `open-target` | The call target is a value. |
+| `native-import` | It is a platform call or native binding. |
+| `shared-native` | It is shared native code without managed operands. |
+| `unproven-kind rN` | The named registers have no proven kind. |
+| `unproven-layout rN` | Nothing proves the layout or extent behind the named registers. |
+
+A helper name selects a rule. An operand without a proof that the rule needs
+gives an `unproven` code. This includes a sequence or record receiver, the
+value that an access to a proven record reads or stores, and the key of a
+Map or Set operation. No register fact can prove a Map, Set, iterator or
+date, so `runtime-structure` does not say whether the receiver is proven. A
+call that no rule explains counts in `unexplained`. This includes calls whose
+operands are proven scalars that generated code could handle, a scalar field
+of a proven record, and the runtime check of a proven record's storage.
+Verification re-emits the facts and derives the reasons again.
+
+The report counts in two units. `irGapSites` counts the helper calls to
+review in the LLVM module. It equals the sum of `irReasons` plus
+`unexplainedIrSites`. `linkedGapSites` counts the resolved calls in the ELF.
+The two differ because linking removes, copies and adds calls. The top-level
+`unexplained` lists linked calls without a reason by function and helper, and
+`unexplainedGapSites` is their number. Linked copies of one IR call are
+indistinguishable, so one unexplained IR call leaves all linked calls of that
+function and helper unexplained. A linked call that the module does not show
+has only the reason that its helper name gives.
 
 ## Focused checks
 

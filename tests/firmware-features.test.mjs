@@ -2,9 +2,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { firmwareFeatures, firmwareComponents, firmwareUsesScalarPages, firmwareBlockReuse, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareOwnerJobs, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, firmwareOwnerTurn, firmwareOwnerTurnFeatures, validateFirmwareOwnerTurn, firmwareInstructionCountArgs, validateFirmwareInstructionCount, validateFirmwareFixedValueSymbols, firmwareFixedMath, MATH_GROUPS, firmwareCycleCollector, firmwareCycleCollectorFeatures, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources, platformNeededBy, validateFirmwareNativeLibraryNeeds } from '../tools/firmware-features.mjs';
+import { firmwareFeatures, firmwareComponents, firmwareUsesScalarPages, firmwareUsesFlashLists, flashListsEnabled, firmwareBlockReuse, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareOwnerJobs, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, firmwareOwnerTurn, firmwareOwnerTurnFeatures, validateFirmwareOwnerTurn, firmwareInstructionCountArgs, validateFirmwareInstructionCount, validateFirmwareFixedValueSymbols, firmwareFixedMath, MATH_GROUPS, firmwareCycleCollector, firmwareCycleCollectorFeatures, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources, platformNeededBy, validateFirmwareNativeLibraryNeeds } from '../tools/firmware-features.mjs';
 import { mergeFirmwareSdkconfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from '../tools/firmware-config.mjs';
 import { firmwareBoard } from '../tools/firmware-boards.mjs';
+import { parseFirmware } from '../tools/firmware.mjs';
 
 test('scalar pages require an emitted grouped store, not an IR declaration or a string', () => {
 	const call = '%page_74 = call ptr @uvm_aot_try_emplace_run(ptr %ctx, i32 5, i32 0, i32 1, i32 0, i32 16)';
@@ -12,6 +13,21 @@ test('scalar pages require an emitted grouped store, not an IR declaration or a 
 	assert.equal(firmwareUsesScalarPages('; ' + call), false);
 	assert.equal(firmwareUsesScalarPages('  ' + call.replace('_run(', '_scalar(')), false);
 	assert.equal(firmwareUsesScalarPages('entry:\n  ' + call + ', !dbg !522'), true);
+});
+
+test('constant lists in flash are an explicit AOT option', () => {
+	assert.equal(parseFirmware(['a.uvm']).flashLists, undefined);
+	assert.equal(parseFirmware(['a.uvm', '--flash-lists', 'on']).flashLists, 'on');
+	assert.throws(() => parseFirmware(['a.uvm', '--flash-lists', 'auto']), /must be on or off/);
+	assert.throws(() => parseFirmware(['a.uvm', '--flash-lists', 'on', '--mode', 'vm']), /requires --mode aot/);
+	assert.deepEqual([undefined, 'off', 'on'].map(value => flashListsEnabled(value, 'aot')), [false, false, true]);
+});
+
+test('flash lists follow the declaration that the registration also checks', () => {
+	const declaration = 'declare i32 @uvm_aot_list_table(ptr, ptr, i32, i32, i32)';
+	assert.equal(firmwareUsesFlashLists('target triple = "xtensa-esp-elf"\n' + declaration), true);
+	assert.equal(firmwareUsesFlashLists('; ' + declaration), false);
+	assert.equal(firmwareUsesFlashLists(declaration.replace('list_table', 'list_pair_room2')), false);
 });
 
 test('every profile keeps one released JSON record, and only speed caches other blocks', () => {
@@ -277,6 +293,24 @@ test('TLS, UDP and WebSocket resolved settings retain certificate checks, datagr
 	assert.doesNotThrow(() => validateFirmwareProtocolConfig({}, { networkApis: ['tcp', 'wifi'] }, firmwareNetworkSelection({ networkApis: ['tcp', 'wifi'] })));
 });
 
+test('resolved settings and defines keep SoftAP exactly for an access point import or a library that needs it', () => {
+	const features = { network: true, networkApis: ['wifi'] }, imports = [{ name: 'silicts.wifi.startAccessPoint' }];
+	const library = [{ id: 'mesh-tool', declared: true, needs: ['wifi-softap'] }];
+	const station = firmwareNetworkSelection(features, [{ name: 'silicts.wifi.start' }]);
+	assert.deepEqual([station.softAp, station.softApNeededBy], [false, []]);
+	for (const value of [false, undefined])
+		assert.doesNotThrow(() => validateFirmwareProtocolConfig({ LWIP_IPV6: false, ESP_WIFI_SOFTAP_SUPPORT: value, LWIP_DHCPS: value }, features, station));
+	assert.throws(() => validateFirmwareProtocolConfig({ LWIP_IPV6: false, ESP_WIFI_SOFTAP_SUPPORT: true, LWIP_DHCPS: true }, features, station), /omit SoftAP/);
+	for (const [selection, needed] of [[firmwareNetworkSelection(features, imports), []], [firmwareNetworkSelection(features, [], library), ['mesh-tool']]]) {
+		assert.deepEqual([selection.softAp, selection.softApNeededBy], [true, needed]);
+		assert.doesNotThrow(() => validateFirmwareProtocolConfig({ LWIP_IPV6: false, ESP_WIFI_SOFTAP_SUPPORT: true, LWIP_DHCPS: true }, features, selection));
+		assert.throws(() => validateFirmwareProtocolConfig({ LWIP_IPV6: false }, features, selection), /keep SoftAP/);
+	}
+	// The adapter's own access point code follows only its import.
+	const linked = nativeImports => firmwareComponents(firmwareFeatures({ nativeImports }), { nativeImports }).defines.includes('UVM_WITH_ACCESS_POINT');
+	assert.deepEqual([linked(imports), linked([{ name: 'silicts.wifi.start' }])], [true, false]);
+});
+
 test('resolved settings keep mbedTLS client-only without a TLS listener and omit IPv6 unless a library needs it', () => {
 	const network = { network: true, networkApis: ['tls', 'wifi'] };
 	const client = firmwareNetworkSelection(network);
@@ -309,7 +343,7 @@ test('resolved settings keep mbedTLS client-only without a TLS listener and omit
 	const kept = firmwareNetworkSelection(network, [], declared);
 	assert.deepEqual([kept.ipv6, kept.ipv6NeededBy], [true, ['mesh-tool']]);
 	assert.deepEqual(firmwareNetworkSelection(network, [], none).ipv6NeededBy, []);
-	assert.equal(firmwareNetworkSelection(network, [], [{ id: 'legacy', declared: false, needs: ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6'] }]).ipv6, true);
+	assert.equal(firmwareNetworkSelection(network, [], [{ id: 'legacy', declared: false, needs: ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6', 'wifi-softap'] }]).ipv6, true);
 	assert.doesNotThrow(() => validateFirmwareProtocolConfig({ ...config, LWIP_IPV6: true }, network, kept));
 	assert.throws(() => validateFirmwareProtocolConfig(config, network, kept), /keep IPv6 for the native libraries/);
 	const keptText = merged(['sdkconfig.network.defaults', ...firmwareNetworkSdkconfigOverlays(network, [], declared)]);
@@ -318,11 +352,11 @@ test('resolved settings keep mbedTLS client-only without a TLS listener and omit
 });
 
 test('native library platform needs are recorded per library and SDK entries match the catalog', () => {
-	const all = ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6'];
+	const all = ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6', 'wifi-softap'];
 	const undeclared = ['a', 'b'].map(id => ({ id, declared: false, needs: all }));
 	assert.deepEqual(validateFirmwareNativeLibraryNeeds(undeclared, ['b', 'a']), undeclared);
 	assert.deepEqual(validateFirmwareNativeLibraryNeeds([], []), []);
-	const project = [{ id: 'mesh-tool', declared: true, needs: ['lwip-ipv6'] }];
+	const project = [{ id: 'mesh-tool', declared: true, needs: ['lwip-ipv6', 'wifi-softap'] }];
 	assert.deepEqual(validateFirmwareNativeLibraryNeeds(project, ['mesh-tool']), project);
 	for (const records of [undefined, [], [{ id: 'other', declared: true, needs: [] }], [{ id: 'mesh-tool', declared: false, needs: ['lwip-ipv6'] }],
 		[{ id: 'mesh-tool', declared: true, needs: ['lwip-ipv6', 'lvgl-grid'] }], [{ id: 'mesh-tool', declared: true, needs: ['ipv6'] }], [{ ...project[0], extra: 1 }]])
@@ -332,9 +366,10 @@ test('native library platform needs are recorded per library and SDK entries mat
 	assert.deepEqual(validateFirmwareNativeLibraryNeeds(sdk, ['silicts-websocket']), sdk);
 	assert.throws(() => validateFirmwareNativeLibraryNeeds([{ id: 'silicts-websocket', declared: false, needs: all }], ['silicts-websocket']), /disagree with the repository catalog/);
 	assert.throws(() => validateFirmwareNativeLibraryNeeds([{ id: 'silicts-missing', declared: true, needs: [] }], ['silicts-missing']), /disagree with the repository catalog/);
-	// The library that links the Arduino core keeps IPv6.
+	// The library that links the Arduino core keeps IPv6 and SoftAP.
 	assert.deepEqual(validateFirmwareNativeLibraryNeeds(project, ['mesh-tool'], { arduino: true }), project);
-	assert.throws(() => validateFirmwareNativeLibraryNeeds([{ id: 'tft-espi', declared: true, needs: [] }], ['tft-espi'], { arduino: true }), /Arduino core/);
+	for (const needs of [[], ['lwip-ipv6'], ['wifi-softap']])
+		assert.throws(() => validateFirmwareNativeLibraryNeeds([{ id: 'tft-espi', declared: true, needs }], ['tft-espi'], { arduino: true }), /Arduino core/);
 	assert.deepEqual(platformNeededBy([...project, { id: 'a-lib', declared: false, needs: all }], 'lwip-ipv6'), ['a-lib', 'mesh-tool']);
 	assert.deepEqual(platformNeededBy(project, 'lvgl-grid'), []);
 	assert.throws(() => platformNeededBy(project, 'ipv6'), /Invalid native library platform needs/);
@@ -477,7 +512,7 @@ test('linked network bindings select the network group independently of GUI', ()
 		assert.ok(component.sources.includes('uvm_network.c'));
 		// HTTP server operations and WebSocket upgrades of their requests link the server.
 		const server = name === 'http' || name === 'ws';
-		assert.deepEqual(firmwareNetworkSelection(features), { version: 3, tcp: name === 'tcp', httpServer: server, tlsServer: false, httpsServer: false, ipv6: false, ipv6NeededBy: [] });
+		assert.deepEqual(firmwareNetworkSelection(features), { version: 4, tcp: name === 'tcp', httpServer: server, tlsServer: false, httpsServer: false, ipv6: false, ipv6NeededBy: [], softAp: false, softApNeededBy: [] });
 		assert.equal(component.defines.includes('UVM_WITH_TCP'), name === 'tcp');
 		assert.equal(component.defines.includes('UVM_WITH_HTTP_SERVER'), server);
 		assert.equal(component.requires.includes('esp_http_server'), server);
@@ -525,7 +560,7 @@ test('TLS and WebSocket dependencies follow only the linked protocol imports', (
 	assert.ok(https.defines.includes('UVM_WITH_HTTP_SERVER'));
 	assert.ok(https.defines.includes('UVM_WITH_TLS_SERVER'));
 	assert.ok(https.defines.includes('UVM_WITH_HTTPS_SERVER'));
-	assert.deepEqual(firmwareNetworkSelection(firmwareFeatures({ nativeImports: listenImports }), listenImports), { version: 3, tcp: false, httpServer: true, tlsServer: true, httpsServer: true, ipv6: false, ipv6NeededBy: [] });
+	assert.deepEqual(firmwareNetworkSelection(firmwareFeatures({ nativeImports: listenImports }), listenImports), { version: 4, tcp: false, httpServer: true, tlsServer: true, httpsServer: true, ipv6: false, ipv6NeededBy: [], softAp: false, softApNeededBy: [] });
 	const websocket = component('http', 'ws');
 	assert.ok(websocket.requires.includes('mbedtls'));
 	assert.ok(websocket.defines.includes('UVM_WITH_WEBSOCKET'));
@@ -543,23 +578,28 @@ test('TLS and WebSocket dependencies follow only the linked protocol imports', (
 test('protocol sdkconfig overlays follow the selected groups, with server limits only for the HTTP server', () => {
 	const overlays = (...names) => firmwareNetworkSdkconfigOverlays(firmwareFeatures({ nativeImports: names.map(name => ({ name: `silicts.${name}.operation` })) }));
 	// Without a library that needs IPv6, every network image is IPv4-only.
-	const ipv4 = 'sdkconfig.ipv4-only.defaults';
+	// Without an access point import, the driver omits SoftAP too.
+	const ipv4 = 'sdkconfig.ipv4-only.defaults', plain = [ipv4, 'sdkconfig.station-only.defaults'];
 	assert.deepEqual(overlays(), []);
-	assert.deepEqual(overlays('wifi', 'net', 'tcp'), [ipv4]);
-	assert.deepEqual(overlays('wifi', 'net', 'tls', 'udp'), [ipv4, 'sdkconfig.tls.defaults', 'sdkconfig.udp.defaults']);
-	assert.deepEqual(overlays('http', 'wifi'), [ipv4, 'sdkconfig.http-server.defaults']);
-	assert.deepEqual(overlays('http', 'ws'), [ipv4, 'sdkconfig.http-server.defaults', 'sdkconfig.websocket.defaults']);
+	assert.deepEqual(overlays('wifi', 'net', 'tcp'), plain);
+	assert.deepEqual(overlays('wifi', 'net', 'tls', 'udp'), [...plain, 'sdkconfig.tls.defaults', 'sdkconfig.udp.defaults']);
+	assert.deepEqual(overlays('http', 'wifi'), [...plain, 'sdkconfig.http-server.defaults']);
+	assert.deepEqual(overlays('http', 'ws'), [...plain, 'sdkconfig.http-server.defaults', 'sdkconfig.websocket.defaults']);
 	// TLS clients beside an HTTP server need neither the server role nor esp_https_server.
-	assert.deepEqual(overlays('http', 'tls', 'ws'), [ipv4, 'sdkconfig.http-server.defaults', 'sdkconfig.tls.defaults', 'sdkconfig.websocket.defaults']);
+	assert.deepEqual(overlays('http', 'tls', 'ws'), [...plain, 'sdkconfig.http-server.defaults', 'sdkconfig.tls.defaults', 'sdkconfig.websocket.defaults']);
 	const listenImports = [{ name: 'silicts.tls.httpListen' }];
 	assert.deepEqual(firmwareNetworkSdkconfigOverlays(firmwareFeatures({ nativeImports: listenImports }), listenImports),
-		[ipv4, 'sdkconfig.http-server.defaults', 'sdkconfig.tls.defaults', 'sdkconfig.tls-server.defaults', 'sdkconfig.https-server.defaults']);
+		[...plain, 'sdkconfig.http-server.defaults', 'sdkconfig.tls.defaults', 'sdkconfig.tls-server.defaults', 'sdkconfig.https-server.defaults']);
 	const rawImports = [{ name: 'silicts.tls.listen' }];
 	assert.deepEqual(firmwareNetworkSdkconfigOverlays(firmwareFeatures({ nativeImports: rawImports }), rawImports),
-		[ipv4, 'sdkconfig.tls.defaults', 'sdkconfig.tls-server.defaults']);
+		[...plain, 'sdkconfig.tls.defaults', 'sdkconfig.tls-server.defaults']);
+	// An access point import and a library that needs SoftAP both keep it.
+	const accessPoint = [{ name: 'silicts.wifi.startAccessPoint' }], wifi = [{ name: 'silicts.wifi.start' }];
+	assert.deepEqual(firmwareNetworkSdkconfigOverlays(firmwareFeatures({ nativeImports: accessPoint }), accessPoint), [ipv4]);
+	assert.deepEqual(firmwareNetworkSdkconfigOverlays(firmwareFeatures({ nativeImports: wifi }), wifi, [{ id: 'mesh-tool', declared: true, needs: ['wifi-softap'] }]), [ipv4]);
 	// A library that needs IPv6 keeps lwIP's default instead.
 	assert.deepEqual(firmwareNetworkSdkconfigOverlays(firmwareFeatures({ nativeImports: rawImports }), rawImports, [{ id: 'mesh-tool', declared: true, needs: ['lwip-ipv6'] }]),
-		['sdkconfig.tls.defaults', 'sdkconfig.tls-server.defaults']);
+		['sdkconfig.station-only.defaults', 'sdkconfig.tls.defaults', 'sdkconfig.tls-server.defaults']);
 	const directory = new URL('../platforms/esp32s3/', import.meta.url);
 	const settings = name => new Set([...readFileSync(new URL(name, directory), 'utf8').matchAll(/^CONFIG_([A-Z0-9_]+)=/gm)].map(match => match[1]));
 	// Each overlay configures only components its group adds to the minimal build.
@@ -567,6 +607,7 @@ test('protocol sdkconfig overlays follow the selected groups, with server limits
 	assert.deepEqual([...settings('sdkconfig.https-server.defaults')], ['ESP_HTTPS_SERVER_ENABLE']);
 	assert.deepEqual([...settings('sdkconfig.tls-server.defaults')], ['MBEDTLS_TLS_CLIENT_ONLY', 'MBEDTLS_TLS_SERVER_AND_CLIENT']);
 	assert.deepEqual([...settings('sdkconfig.ipv4-only.defaults')], ['LWIP_IPV6']);
+	assert.deepEqual([...settings('sdkconfig.station-only.defaults')], ['ESP_WIFI_SOFTAP_SUPPORT', 'LWIP_DHCPS']);
 	assert.equal(settings('sdkconfig.network.defaults').has('LWIP_IPV6'), false);
 	for (const name of ['sdkconfig.network.defaults', 'sdkconfig.ipv4-only.defaults', 'sdkconfig.tls.defaults', 'sdkconfig.tls-server.defaults', 'sdkconfig.udp.defaults'])
 		assert.ok([...settings(name)].every(key => !key.startsWith('HTTPD_') && !key.startsWith('ESP_HTTPS_SERVER')), name);
@@ -616,7 +657,7 @@ test('direct TCP and HTTP server selection follow imports independently', () => 
 	for (const names of [[], ['wifi'], ['wifi', 'http', 'ws'], ['udp'], ['tls']]) {
 		const selected = feature(names), component = firmwareComponents(selected);
 		const server = names.includes('http');
-		assert.deepEqual(firmwareNetworkSelection(selected), { version: 3, tcp: false, httpServer: server, tlsServer: false, httpsServer: false, ipv6: false, ipv6NeededBy: [] });
+		assert.deepEqual(firmwareNetworkSelection(selected), { version: 4, tcp: false, httpServer: server, tlsServer: false, httpsServer: false, ipv6: false, ipv6NeededBy: [], softAp: false, softApNeededBy: [] });
 		assert.equal(component.defines.includes('UVM_WITH_TCP'), false);
 		assert.equal(component.requires.includes('esp_http_server'), server);
 		if (names.length) assert.ok(component.requires.includes('lwip'));
@@ -624,7 +665,7 @@ test('direct TCP and HTTP server selection follow imports independently', () => 
 	for (const names of [['tcp'], ['wifi', 'tcp'], ['wifi', 'http', 'ws', 'tcp']]) {
 		const selected = feature(names), component = firmwareComponents(selected);
 		const server = names.includes('http');
-		assert.deepEqual(firmwareNetworkSelection(selected), { version: 3, tcp: true, httpServer: server, tlsServer: false, httpsServer: false, ipv6: false, ipv6NeededBy: [] });
+		assert.deepEqual(firmwareNetworkSelection(selected), { version: 4, tcp: true, httpServer: server, tlsServer: false, httpsServer: false, ipv6: false, ipv6NeededBy: [], softAp: false, softApNeededBy: [] });
 		assert.ok(component.defines.includes('UVM_WITH_TCP'));
 		assert.ok(component.requires.includes('lwip'));
 		// A TCP client or server never needs the IDF HTTP server.

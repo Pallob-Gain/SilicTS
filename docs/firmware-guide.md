@@ -309,6 +309,40 @@ records the placement, size and a code fingerprint in `asyncHotPath`, and
 node tools/silicts.mjs firmware out/app.uvm -o out/app-iram --performance-profile speed --async-hot-path iram
 ```
 
+`--hardware-loops on` lets LLVM use the Xtensa zero-overhead loop instructions
+in the application object: the generated functions and the shared native code
+inlined into or retained beside them. The option is off by default, needs AOT
+mode and does not change ESP-IDF, LVGL or the Rust runtime. LLVM converts only
+counted loops without calls, checkpoints or inner hardware loops, and keeps
+every other loop as a branch. ESP-IDF saves the loop registers in each
+interrupt frame. A voluntary task switch does not save them, which is safe
+because it starts with a call. The pinned LLVM does not always align the first loop
+instruction as the processor requires, so the builder adds a `nop.n` before
+such a loop. The builder and `verify-firmware` reject an image in which a path
+from the loop start to its end contains a call or writes the loop registers,
+in which the loop body has no end, or in which a loop is not recorded.
+`hardwareLoops` in `firmware.json` lists the number of loops per linked
+function. Compare both images on the board before choosing the option: small
+loops gain, but the added instructions can move other code across cache lines.
+
+```powershell
+node tools/silicts.mjs firmware out/app.uvm -o out/app-loops --hardware-loops on
+```
+
+`--flash-lists on` keeps the items of constant numeric lists in flash instead
+of building them in RAM at startup. It applies to literals of four or more
+machine constants whose list nothing in the program can change, except
+`f64[]` ([constant lists](spec/aot-abi-v10.md#constant-lists)). The option is
+off by default and needs AOT mode. It has no effect if these literals hold
+fewer than 64 items together, because the code that serves them would make the
+image larger. Reads from flash can miss the data cache and have not been
+measured on a board, so compare both images there first. The builder prints
+whether it kept any list.
+
+```powershell
+node tools/silicts.mjs firmware out/app.uvm -o out/app-lists --flash-lists on
+```
+
 Both profiles keep ESP-IDF size optimization for other components, preserve
 assertions and leave PSRAM execution disabled. `--opt` independently controls
 LLVM optimization for the application and `--profile` enables timing

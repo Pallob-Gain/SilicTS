@@ -237,7 +237,7 @@ impl Mapper {
                 count += 2;
             }
         }
-        points[..count].sort_unstable();
+        super::key_order::sort(&mut points[..count], |a, b| a < b);
         for &(unit, slot) in &points[..count] {
             ranges[slot / 2][slot % 2] = self.point(input, unit, charge)?;
         }

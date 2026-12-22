@@ -76,8 +76,8 @@ export function validateFirmwareMemoryConfig(config, board) {
 }
 
 // `selection` is the manifest's network selection. It decides the HTTP server's
-// sdkconfig overlay, the mbedTLS roles and whether lwIP keeps IPv6 (only for
-// native libraries that need it). Packages without networking have none.
+// sdkconfig overlay, the mbedTLS roles and whether the image keeps lwIP's IPv6
+// and the Wi-Fi driver's SoftAP. Packages without networking have none.
 export function validateFirmwareProtocolConfig(config, features, selection) {
 	if (selection?.httpServer && (config.HTTPD_MAX_REQ_HDR_LEN !== 4096 || config.HTTPD_MAX_URI_LEN !== 1024
 		|| config.HTTPD_QUEUE_WORK_BLOCKING === true)) {
@@ -94,6 +94,10 @@ export function validateFirmwareProtocolConfig(config, features, selection) {
 	if (features.network && config.LWIP_IPV6 !== (selection?.ipv6 === true)) {
 		throw new Error(selection?.ipv6 ? 'Generated network configuration must keep IPv6 for the native libraries that need it'
 			: 'Generated network configuration must omit IPv6 from the IPv4-only network stack');
+	}
+	if (features.network && [config.ESP_WIFI_SOFTAP_SUPPORT, config.LWIP_DHCPS].some(value => Boolean(value) !== (selection?.softAp === true))) {
+		throw new Error(selection?.softAp ? 'Generated network configuration must keep SoftAP for the access point or the native libraries that need it'
+			: 'Generated network configuration must omit SoftAP from station-only firmware');
 	}
 	if (features.networkApis.includes('udp') && (config.LWIP_IP4_FRAG !== true
 		|| config.LWIP_IP4_REASSEMBLY !== true || config.LWIP_IP_REASS_MAX_PBUFS !== 10)) {

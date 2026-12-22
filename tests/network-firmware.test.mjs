@@ -350,8 +350,8 @@ static void wakeup_policy(void) {
     assert(!pending_http_wakeup[0] && pending_http_wakeup[1]==&second_server_token); /* No duplicate loses the other listener's slot. */
     queue_failure=false;retry_http_wakeup();assert(!pending_http_wakeup[0] && !pending_http_wakeup[1]);
 }
-static void station_policy(const char *value,bool ap,int expected) {
-    assert(station_power_save(value,ap)==expected);
+static void station_policy(const char *value,int expected) {
+    assert(station_power_save(value)==expected);
 }
 static unsigned interrupted, completed;
 static int request;
@@ -382,14 +382,11 @@ static void ownership(void) {
 #define framing(block,count,length,expected) assert(uvm_http_validate_request(block,count,length)==(expected))
 int main(void) {
     wakeup_policy();
-    station_policy("",false,WIFI_PS_MIN_MODEM); /* Empty selects the default. */
-    station_policy("",true,WIFI_PS_MIN_MODEM);
-    station_policy("minimum",false,WIFI_PS_MIN_MODEM);
-    station_policy("none",false,WIFI_PS_NONE);
-    station_policy("none",true,-1);
-    station_policy("minimum",true,-1);
-    station_policy("maximum",false,-1);
-    station_policy(NULL,false,-1);
+    station_policy("",WIFI_PS_MIN_MODEM); /* Empty selects the default. */
+    station_policy("minimum",WIFI_PS_MIN_MODEM);
+    station_policy("none",WIFI_PS_NONE);
+    station_policy("maximum",-1);
+    station_policy(NULL,-1);
     ownership();
     const char input[]="Host: 192.168.4.1\0\0Content-Length: 4\0\0X-Example: \tvalue \t\0";
     unsigned pairs=0;
@@ -524,6 +521,22 @@ function preprocessNetwork(groups) {
 		input: networkAdapterSource(), windowsHide: true, encoding: 'utf8', timeout: 10000,
 	});
 }
+
+test('the access point branch exists only with its import, so station firmware can omit SoftAP', {
+	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,
+	timeout: 30000,
+}, () => {
+	assert.ok(!missing, missing);
+	for (const enabled of [false, true]) {
+		const { status, stdout, stderr } = preprocessNetwork(enabled ? ['ACCESS_POINT'] : []);
+		assert.equal(status, 0, stderr);
+		// ESP-IDF declares no access point interface without SoftAP support.
+		assert.equal(/\besp_netif_create_default_wifi_ap\(\)/.test(stdout), enabled);
+		assert.equal(/op==UVM_NET_WIFI_START_ACCESS_POINT\)start_wifi\(j,true\)/.test(stdout), enabled);
+		assert.match(stdout, /op==UVM_NET_WIFI_START\)start_wifi\(j,false\)/);
+		assert.match(stdout, /wifi_interface=esp_netif_create_default_wifi_sta\(\);/);
+	}
+});
 
 test('ESP HTTP server code, state and dispatch are compiled only for the HTTP server group', {
 	skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false,

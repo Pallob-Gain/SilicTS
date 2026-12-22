@@ -2,6 +2,7 @@
 import test from 'node:test';
 import { existsSync, writeFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
+import { gapReason, gapReasons } from '../tools/firmware-gap-reasons.mjs';
 import { firmwareNativeAudit, inspectNativeAudit, nativeAuditSummary, validateNativeAudit } from '../tools/firmware-native-audit.mjs';
 
 const ir = [
@@ -96,7 +97,7 @@ test('site report separates emitted PCs, eliminated symbols, direct and unresolv
 	});
 	const { calls } = report.bodies.uvm_aot_fn_1;
 	assert.deepEqual(calls.uvm_aot_checkpoint.pcs, [null]);
-	assert.deepEqual(calls.uvm_aot_map_get_word, { pcs: [7], linkedOffsets: [3] });
+	assert.deepEqual(calls.uvm_aot_map_get_word, { pcs: [7], linkedOffsets: [3], reasons: { 'runtime-structure': 1 } });
 	assert.deepEqual(calls.uvm_aot_try_get_primitive.pcs, [11]);
 	assert.deepEqual(calls.uvm_aot_value_op.pcs, [null]);
 	assert.deepEqual(calls.uvm_aot_value_op.selectors, [null]);
@@ -107,12 +108,115 @@ test('site report separates emitted PCs, eliminated symbols, direct and unresolv
 	assert.equal(report.helpers.uvm_aot_unused, undefined);
 	assert.equal(report.bodies.uvm_aot_scalar_kernel_3.linkedBytes, null);
 	assert.deepEqual(report.totals, { generatedBytes: 32, helperBytes: 56, rustRuntimeBytes: 10,
-		irGapSites: 3, linkedGapSites: 1, unresolvedTransfers: 1 });
+		irGapSites: 3, unexplainedIrSites: 2, linkedGapSites: 1, unexplainedGapSites: 0, unresolvedTransfers: 1 });
 	const summary = nativeAuditSummary(report);
 	const saved = JSON.stringify(report) + '\n';
 	assert.deepEqual(validateNativeAudit(summary, report, saved), summary);
 	assert.throws(() => validateNativeAudit({ ...summary, irGapSites: 0 }, report, saved), /differs/);
 	assert.throws(() => validateNativeAudit(summary, report, saved.replace('NG7', 'NG6')), /differs/);
+});
+
+test('a remaining helper call is explained by proven register facts, never by its name alone', () => {
+	// r0 i32, r1 string, r2 record, r3 without a proof, r4 boolean.
+	const facts = 'b' + '3' + 'r' + '.' + '2';
+	const why = (name, ...args) => gapReason('uvm_aot_' + name, args, facts);
+	assert.equal(why('move', 3, 1, 0), 'ownership');
+	assert.equal(why('move', 3, 2, 3), 'ownership');
+	assert.equal(why('move', 0, 3, 0), 'unproven-kind r3');
+	assert.equal(why('move', 3, 0, 0), 'unproven-kind r3');
+	// Both sides are proven scalars, so nothing excuses the call.
+	assert.equal(why('move', 0, 0, 0), undefined);
+	assert.equal(why('add', 3, 1, 3), 'unproven-kind r3');
+	assert.equal(why('add', 1, 1, 0), 'allocates');
+	assert.equal(why('add', 0, 0, 0), undefined);
+	assert.equal(why('eq', 4, 3, 3), 'unproven-kind r3');
+	assert.equal(why('condition', 3), 'unproven-kind r3');
+	assert.equal(why('condition', 4), undefined);
+	assert.equal(why('set_primitive', 0, 11, null), 'frame');
+	assert.equal(why('set_primitive', 3, 11, null), 'unproven-kind r3');
+	assert.equal(why('const', 1, 7, 0), 'ownership');
+	assert.equal(why('return_counted', 3, null), 'unproven-kind r3');
+	assert.equal(why('cell_get', 0, 2, 0), 'shared-state');
+	assert.equal(why('cell_get', 3, 2, 0), 'unproven-kind r3');
+	// A proven record explains nothing by itself. The value that the access
+	// reads or stores does, and a scalar field stays open.
+	assert.equal(why('field_get', 0, 3, 4), 'unproven-layout r3');
+	assert.equal(why('field_get', 0, 2, 4), undefined);
+	assert.equal(why('field_get', 1, 2, 4), 'ownership');
+	assert.equal(why('field_get', 3, 2, 4), 'unproven-kind r3');
+	assert.equal(why('field_set', 1, 2, 4), 'ownership');
+	assert.equal(why('field_set', 2, 3, 4), 'unproven-layout r3');
+	assert.equal(why('property_get', 3, 1 << 16 | 2, 0), 'unproven-kind r3');
+	assert.equal(why('property_get', 1, 1 << 16 | 3, 0), 'unproven-layout r3');
+	assert.equal(why('record_view', 2, 7), undefined);
+	assert.equal(why('record_view', 3, 7), 'unproven-layout r3');
+	// Nor does a receiver without a fact, or one that is no record.
+	assert.equal(why('field_get', 1, 9, 4), undefined);
+	assert.equal(why('field_get', 1, 1, 4), undefined);
+	assert.equal(why('seq_get', 0, 3, 0), 'unproven-layout r3');
+	assert.equal(why('seq_get', 0, null, 0), undefined);
+	// These name the receiver in a packed operand, or name more than one.
+	assert.equal(why('try_property_call', 3, 0, 2 << 16 | 2), undefined);
+	assert.equal(why('try_property_call', 0, 1, 2 << 16 | 3), 'unproven-layout r3');
+	assert.equal(why('cursor_row', 3 << 16 | 1, 0), 'unproven-layout r3');
+	assert.equal(why('packed_windows', 2, 3, 0, null), 'unproven-layout r3');
+	assert.equal(why('packed_mix', 3, 2, 3, 0, null), 'unproven-layout r3');
+	// Collections have no fact, so only their key can lack a proof.
+	assert.equal(why('map_get', 0, 3, 1), 'runtime-structure');
+	assert.equal(why('map_get', 0, 2, 3), 'unproven-kind r3');
+	assert.equal(why('map_set', 0, 2, 0), 'unproven-kind r3');
+	assert.equal(why('set_timer', 0, 1, 2 << 16 | 0), 'suspends');
+	assert.equal(why('math_sqrt', 0, 3, 0), 'unproven-kind r3');
+	assert.equal(why('math_imul', 0, 0, 3), 'unproven-kind r3');
+	assert.equal(why('math_imul', 0, 0, 0), 'shared-native');
+	// Release masks select registers from the first one: r1 and r2, then r1 to r3.
+	assert.equal(why('release', 1, 0b11), 'ownership');
+	assert.equal(why('release', 1, 0b111), 'unproven-kind r3');
+	// Opcode 60 packs the kind, the operation and the right register.
+	assert.equal(why('primitive_op', 0, 0, 3 << 16 | 1 << 8 | 6), 'unproven-kind r3');
+	assert.equal(why('primitive_op', 0, 0, 0 << 16 | 1 << 8 | 6), undefined);
+	assert.equal(why('primitive_op', 0, 0, 3 << 16 | 6 << 8 | 6), undefined);
+	assert.equal(why('value_op', 3, 5, 1 << 16 | 3), 'allocates');
+	assert.equal(why('value_op', 3, 66, 1 << 16 | 3), 'unproven-kind r3');
+	assert.equal(why('invoke', 3, 2, 0), 'open-target');
+	assert.equal(why('unheard_of', 3), undefined);
+	// Missing facts or computed operands never justify a call.
+	assert.equal(gapReason('uvm_aot_move', [3, 1, 0], undefined), undefined);
+	assert.equal(why('move', null, 1, 0), 'ownership');
+	assert.equal(why('move', 0, null, 0), undefined);
+	for (const code of ['ownership', 'unproven-kind', 'unproven-layout', 'allocates', 'open-target', 'native-import', 'traps'])
+		assert.ok(gapReasons[code], code);
+});
+
+test('the report groups linked calls by reason and lists unexplained ones by function and helper', () => {
+	const facts = (registers, args = 'i32 1, i32 2, i32 0') => firmwareNativeAudit(ir
+		.replace('define i32 @uvm_aot_fn_1(', `; silicts-registers ${registers}\ndefine i32 @uvm_aot_fn_1(`)
+		.replace('@uvm_aot_map_get_word(ptr %ctx)', `@uvm_aot_move(ptr %ctx, ${args})`),
+	symbols.replace('uvm_aot_map_get_word', 'uvm_aot_move'), () => disassembly.replaceAll('uvm_aot_map_get_word', 'uvm_aot_move'));
+	const owned = facts('.33');
+	assert.deepEqual(owned.bodies.uvm_aot_fn_1.calls.uvm_aot_move,
+		{ pcs: [7], linkedOffsets: [3], reasons: { ownership: 1 } });
+	assert.equal(owned.irReasons.ownership, 1);
+	assert.deepEqual(owned.unexplained, {});
+	assert.deepEqual(facts('.3.').bodies.uvm_aot_fn_1.calls.uvm_aot_move.reasons, { 'unproven-kind r2': 1 });
+	for (const open of [facts('.bb'), facts('.33', 'i32 1, i32 %r, i32 0'), facts('.3')]) {
+		assert.deepEqual(open.unexplained, { uvm_aot_fn_1: { uvm_aot_move: 1 } });
+		assert.equal(open.totals.unexplainedGapSites, 1);
+		assert.equal(open.bodies.uvm_aot_fn_1.calls.uvm_aot_move.unexplained, 1);
+	}
+	// Facts belong to the next body only. The adapter has none of its own.
+	assert.equal(facts('.33').bodies.uvm_aot_scalar_adapter_3.calls.uvm_aot_move, undefined);
+	// Shared code inlined by the linker brings calls without operands.
+	const inlined = name => firmwareNativeAudit(ir, symbols.replace('uvm_aot_map_get_word', name),
+		() => disassembly.replaceAll('uvm_aot_map_get_word', name));
+	assert.deepEqual(inlined('uvm_aot_strings_grow').bodies.uvm_aot_fn_1.calls.uvm_aot_strings_grow,
+		{ pcs: [], linkedOffsets: [3], reasons: { allocates: 1 } });
+	// It has a reason and is linked, but it is no IR site.
+	const { totals, irReasons } = inlined('uvm_aot_strings_grow');
+	assert.equal(totals.linkedGapSites, 1);
+	assert.equal(irReasons.allocates, undefined);
+	assert.equal(Object.values(irReasons).reduce((sum, count) => sum + count, totals.unexplainedIrSites), totals.irGapSites);
+	assert.deepEqual(inlined('uvm_aot_eq').unexplained, { uvm_aot_fn_1: { uvm_aot_eq: 1 } });
 });
 
 test('generic dispatch reports the selector at each PC, including unknowns', () => {
@@ -143,7 +247,7 @@ test('Xtensa loop backedges can invalidate a first-pass call target', () => {
 	const uncertain = loop('l32r a3, 42000104 (42001050 <uvm_machine_sin_f32>)');
 	assert.deepEqual(uncertain.unresolvedOffsets, [6]);
 	assert.deepEqual(uncertain.calls.uvm_aot_map_get_word.linkedOffsets, []);
-	assert.deepEqual(loop('loopnez a2, 4200000f').unresolvedOffsets, [6]);
+	assert.deepEqual(loop('jx a9').unresolvedOffsets, [6, 9]);
 });
 
 test('Xtensa callx attribution follows code addresses through their own spill slots only', () => {

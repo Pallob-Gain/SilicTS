@@ -40,6 +40,7 @@ struct Options {
     loop_report: Option<PathBuf>,
     integer_loops: bool,
     no_instruction_count: bool,
+    flash_lists: bool,
 }
 
 fn default_triple() -> Result<&'static str, String> {
@@ -71,7 +72,7 @@ fn default_triple() -> Result<&'static str, String> {
 }
 
 fn help() {
-    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-layout HEADER.h] [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe | --describe-lifetimes | --describe-collector]\n          [--fixed-firmware | --fixed-shape]\n          [--emit-loop-report OUTPUT.json] [--no-integer-loops] [--no-instruction-count]\n          [--emit-fixed-image OUTPUT.fixed] [--validate-fonts] [--asset-root DIRECTORY]\n          [--async-native-registry SIGNATURES.tsv] [--async-native-module BINDINGS.rs]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\n--describe-lifetimes prints proposed UVM40 reference releases as JSON without code generation.\n--describe-collector prints why the package needs a cycle collector, or that it needs none.\n--emit-loop-report writes the integer loop coverage report (silicts-loop-coverage-v1\nJSON) of the fast-only IR; it requires --fixed-firmware or --fixed-shape.\n--no-integer-loops disables integer loop versions of counted loop nests in fast\nbodies (board A/B control); the report then lists every loop nest as disabled.\n--no-instruction-count uses a checkpoint countdown in fixed ABI v10 LLVM IR.\nIt requires --fixed-firmware without a counter reader or --fixed-shape for IR\ninspection only. It excludes --emit-host.\n--validate-fonts also checks every packaged font payload and its supported TTF profile.\n--asset-root selects the directory containing external assets (default: package parent);\nit requires --validate-fonts or --fixed-firmware.\n--fixed-shape emits fast-only firmware code for host tests. It requires --emit-llvm,\nallows --emit-host and excludes firmware registration and image outputs. The host\nkeeps checked package loading and rejects explicit instruction budgets.\n--fixed-firmware requires --emit-registration and excludes --emit-host; static\nhardware checks run on the host for the exact immutable package. The registration\nembeds the stripped fixed-execution image derived from it (no instruction bytes or\nexception records), written to --emit-fixed-image or, by default, next to the\nregistration with the .fixed extension. Every font payload is validated in this\nmode even without --validate-fonts.\n--emit-fixed-image alone verifies the package and writes only that derived image.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
+    println!("uVM LLVM ahead-of-time compiler\n\n  uvm-aot PACKAGE.uvm --emit-llvm OUTPUT.ll [--emit-layout HEADER.h] [--emit-host OUTPUT.rs]\n          [--emit-registration OUTPUT.rs] [--target-triple TRIPLE]\n          [--host-module MODULE.rs] [--native-registry SIGNATURES.tsv]\n          [--native-module BINDINGS.rs] [--describe | --describe-lifetimes | --describe-collector]\n          [--fixed-firmware | --fixed-shape]\n          [--emit-loop-report OUTPUT.json] [--no-integer-loops] [--no-instruction-count]\n          [--flash-lists] [--emit-fixed-image OUTPUT.fixed] [--validate-fonts] [--asset-root DIRECTORY]\n          [--async-native-registry SIGNATURES.tsv] [--async-native-module BINDINGS.rs]\n\nVerifies the package, lowers all functions into LLVM IR, and optionally emits\na Rust executable host or reusable firmware registration module.\n--describe prints verified package metadata and can be used without --emit-llvm.\n--describe-lifetimes prints proposed UVM40 reference releases as JSON without code generation.\n--describe-collector prints why the package needs a cycle collector, or that it needs none.\n--emit-loop-report writes the integer loop coverage report (silicts-loop-coverage-v1\nJSON) of the fast-only IR; it requires --fixed-firmware or --fixed-shape.\n--no-integer-loops disables integer loop versions of counted loop nests in fast\nbodies (board A/B control); the report then lists every loop nest as disabled.\n--no-instruction-count uses a checkpoint countdown in fixed ABI v10 LLVM IR.\nIt requires --fixed-firmware without a counter reader or --fixed-shape for IR\ninspection only. It excludes --emit-host.\n--flash-lists keeps constant numeric lists that nothing can change in the image.\nIt requires --fixed-firmware or --fixed-shape.\n--validate-fonts also checks every packaged font payload and its supported TTF profile.\n--asset-root selects the directory containing external assets (default: package parent);\nit requires --validate-fonts or --fixed-firmware.\n--fixed-shape emits fast-only firmware code for host tests. It requires --emit-llvm,\nallows --emit-host and excludes firmware registration and image outputs. The host\nkeeps checked package loading and rejects explicit instruction budgets.\n--fixed-firmware requires --emit-registration and excludes --emit-host; static\nhardware checks run on the host for the exact immutable package. The registration\nembeds the stripped fixed-execution image derived from it (no instruction bytes or\nexception records), written to --emit-fixed-image or, by default, next to the\nregistration with the .fixed extension. Every font payload is validated in this\nmode even without --validate-fonts.\n--emit-fixed-image alone verifies the package and writes only that derived image.\nNative library and runtime linking are managed by node tools/silicts.mjs aot or firmware.");
 }
 
 fn parse() -> Result<Option<Options>, String> {
@@ -112,6 +113,7 @@ fn parse() -> Result<Option<Options>, String> {
     let mut loop_report = None;
     let mut integer_loops = true;
     let mut no_instruction_count = false;
+    let mut flash_lists = false;
     while let Some(option) = args.next() {
         let option = option.to_str().ok_or("option must be UTF-8")?;
         if option == "--describe" && !describe {
@@ -148,6 +150,13 @@ fn parse() -> Result<Option<Options>, String> {
                 return Err("duplicate AOT option: --no-instruction-count".into());
             }
             no_instruction_count = true;
+            continue;
+        }
+        if option == "--flash-lists" {
+            if flash_lists {
+                return Err("duplicate AOT option: --flash-lists".into());
+            }
+            flash_lists = true;
             continue;
         }
         if option == "--no-integer-loops" {
@@ -251,6 +260,9 @@ fn parse() -> Result<Option<Options>, String> {
         && (llvm.is_none() || !(fixed_firmware || fixed_shape) || host.is_some())
     {
         return Err("--no-instruction-count requires --emit-llvm with --fixed-firmware or --fixed-shape, and excludes --emit-host".into());
+    }
+    if flash_lists && (llvm.is_none() || !(fixed_firmware || fixed_shape)) {
+        return Err("--flash-lists requires --emit-llvm with --fixed-firmware or --fixed-shape".into());
     }
     if loop_report.is_some()
         && (llvm.is_none() || !(fixed_firmware || fixed_shape))
@@ -392,6 +404,7 @@ fn parse() -> Result<Option<Options>, String> {
         loop_report,
         integer_loops,
         no_instruction_count,
+        flash_lists,
         triple: match triple {
             Some(triple) => triple,
             None => default_triple()?.into(),
@@ -533,7 +546,7 @@ fn run() -> Result<(), String> {
     if options.llvm.is_none() && options.host.is_none() && options.registration.is_none() {
         return publish_image();
     }
-    let program = if let Some(proof) = options.ownership_proof {
+    let mut program = if let Some(proof) = options.ownership_proof {
         Program::from_audited_fixed_package(&package, proof)?
     } else {
         #[cfg(feature = "ownership-audit")]
@@ -555,6 +568,9 @@ fn run() -> Result<(), String> {
     };
     if options.no_instruction_count && program.abi_version != uvm_runtime::aot::TYPED_ABI_VERSION {
         return Err("--no-instruction-count requires typed ABI v10".into());
+    }
+    if options.flash_lists {
+        program.keep_constant_lists();
     }
     // The desktop parity host uses the identical fast-only emitter, with the
     // checked package loader and the firmware's budget restriction.

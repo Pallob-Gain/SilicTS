@@ -168,7 +168,9 @@ rebuilt:
   only as version 2, returning typed native data.
 - Network metadata (`silicts.wifi.wait`, `silicts.net.info` and the TCP, HTTP,
   UDP and TLS `info` calls) is version 2 typed data. `silicts.wifi.start` is
-  version 3 and takes its settings as separate typed arguments;
+  version 4: it only joins a network and takes the SSID, password, timeout and
+  power-save mode as separate typed arguments. `silicts.wifi.startAccessPoint`
+  is version 2 and takes the SSID, password, channel and client limit;
   `silicts.tls.listen`, `silicts.tls.connect`, `silicts.tls.httpListen` and
   `silicts.http.respondStart` are version 2 with typed arguments.
 - `uvm.resource.info` is version 2 typed data.

@@ -12,7 +12,7 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const description = widgets => ({ application: { display: { driver: 'ili9341' } }, widgets });
 const widget = (kind, config = null) => ({ kind, config });
 const basic = description(['View', 'Text', 'Button'].map(kind => widget(kind)));
-const allNeeds = ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6'];
+const allNeeds = ['lvgl-draw-al88', 'lvgl-draw-i1', 'lvgl-draw-l8', 'lvgl-grid', 'lwip-ipv6', 'wifi-softap'];
 const decoder = ['<uvm_lvgl::records::ControlConfig>::decode', 'uvm_lvgl::controls::validate', '<uvm_lvgl::controls::Data>::new'];
 // Functions every version 2 GUI image links: the RGB565 blend target, flex
 // layout and, for native controls, the renderer's configuration decoder.

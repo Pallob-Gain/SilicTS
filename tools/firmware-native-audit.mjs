@@ -1,7 +1,9 @@
 // SilicTS host-side native helper audit. Project license not selected.
 // The IR identifies sites. The ELF independently identifies retained functions
 // and direct call edges after inlining. Neither set measures execution frequency.
-import { collectTransfers } from './firmware-xtensa-transfers.mjs';
+import { gapReason, gapReasons } from './firmware-gap-reasons.mjs';
+import { linkedHardwareLoops } from './firmware-hardware-loops.mjs';
+import { checkHardwareLoops, collectTransfers } from './firmware-xtensa-transfers.mjs';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -25,7 +27,7 @@ function classify(name) {
 		return ['guarded', 'NG6', 'Tag, shape or presence test'];
 	if (/window|packed_mix|list_pair_room|cursor_numbers|table_rows|^private_i32_run$/.test(op))
 		return ['guarded', 'NG7', 'Storage extent, layout or aliasing check'];
-	if (/^(?:view_|buffer_|dataview_|seq|map_|set_(?:new|add|has|delete|clear|size)|cursor_|iterator_|is_(?:map|set|iterator)|collection_callback|machine_length|number_pop)/.test(op))
+	if (/^(?:view_|buffer_|dataview_|seq|list_table|map_|set_(?:new|add|has|delete|clear|size)|cursor_|iterator_|is_(?:map|set|iterator)|collection_callback|machine_length|number_pop)/.test(op))
 		return ['managed', 'NG7', 'Sequence or collection operation through the runtime'];
 	if (/^(?:await|async_|promise_|generator_|resume_pc|set_timer|clear_timer)/.test(op))
 		return ['managed', 'NG8', 'Suspension, scheduling or resumption state'];
@@ -48,15 +50,24 @@ function describe(name) {
 
 function collectIr(llvm) {
 	const bodies = {}, helpers = {};
-	let body, pc;
+	let body, facts, pc;
 	function reference(owner, name) {
 		const item = helpers[name] ??= describe(name);
 		if (owner.scalar && (item.stage || item.kind === 'boundary'))
 			throw new Error('Scalar body ' + owner.symbol + ' references ' + name);
 		return owner.calls[name] ??= { pcs: [], linkedOffsets: [] };
 	}
+	// Record why the call remains. A call without a reason keeps the pair open.
+	function explain(site, name, args) {
+		if (!helpers[name].stage) return;
+		const reason = gapReason(name, args, facts);
+		if (!reason) { site.unexplained = (site.unexplained ?? 0) + 1; return; }
+		(site.reasons ??= {})[reason] = (site.reasons[reason] ?? 0) + 1;
+	}
 	for (const raw of llvm.split('\n')) {
-		if (/^\}/.test(raw)) { body = undefined; continue; }
+		if (/^\}/.test(raw)) { body = facts = undefined; continue; }
+		const registers = /^; silicts-registers (\S*)\s*$/.exec(raw);
+		if (registers) { facts = registers[1]; continue; }
 		const header = /^define\b[^@]*@([\w.$-]+)\(/.exec(raw);
 		if (header) {
 			const match = generated.exec(header[1]);
@@ -88,6 +99,9 @@ function collectIr(llvm) {
 			if (!helper(name)) continue;
 			const site = reference(body, name);
 			site.pcs.push(pc);
+			const operands = /^\(([^()]*)\)/.exec(code.slice(match.index + match[0].length))?.[1] ?? '';
+			explain(site, name, operands.split(',').slice(1)
+				.map(operand => /^\s*i\d+ (-?\d+)$/.exec(operand)?.[1]).map(value => value === undefined ? null : Number(value)));
 			if (name === 'uvm_aot_value_op' || name === 'uvm_aot_value_scalar') {
 				// Operand two is the destination. Operand three selects the operation.
 				const args = code.slice(match.index + match[0].length);
@@ -98,7 +112,11 @@ function collectIr(llvm) {
 	}
 	return { bodies, helpers, linked(owner, name, offset) {
 		if (owner.scalar && /^uvm_aot_fn_/.test(name)) throw new Error('Scalar body calls a frame entry ' + name);
-		if (helper(name)) reference(owner, name).linkedOffsets.push(offset);
+		if (!helper(name)) return;
+		const site = reference(owner, name);
+		site.linkedOffsets.push(offset);
+		// Inlined shared code brings calls that the module does not show.
+		if (!site.pcs.length && !site.reasons && !site.unexplained) explain(site, name, []);
 	} };
 }
 
@@ -114,7 +132,7 @@ function unionBytes(ranges) {
 // Bounded objdump requests avoid reading the entire IDF image or overflowing
 // the host tool's output buffer. Resolve indirect windowed calls only
 // when every incoming path proves the same target.
-function inspectCalls(owners, targets, dump, linked) {
+function inspectCalls(owners, targets, dump, linked, loopFunctions) {
 	const ranges = [...owners.values()].sort((a, b) => a.start - b.start);
 	for (let i = 0; i < ranges.length;) {
 		let next = i + 1;
@@ -134,7 +152,9 @@ function inspectCalls(owners, targets, dump, linked) {
 			lines.get(index).push(line);
 		}
 		for (let j = i; j < next; j++) {
-			const range = ranges[j];
+			const range = ranges[j], [{ symbol }] = range.bodies;
+			if (!loopFunctions.has(symbol) && checkHardwareLoops(lines.get(j) ?? [], symbol))
+				throw new Error('Unrecorded hardware loop in ' + symbol);
 			for (const { at, dest } of collectTransfers(lines.get(j) ?? [], range.start, range.stop)) {
 				const targetsAt = targets.get(dest);
 				for (const body of range.bodies) {
@@ -154,7 +174,8 @@ function inspectCalls(owners, targets, dump, linked) {
 
 // nm -C -S lists aliases separately. Count each byte once per category,
 // and do not attribute an ambiguous target to either aliased helper.
-export function firmwareNativeAudit(llvm, symbols, dump) {
+// `loopFunctions` names the functions built with hardware loops, if any.
+export function firmwareNativeAudit(llvm, symbols, dump, loopFunctions) {
 	const { bodies, helpers, linked } = collectIr(llvm);
 	const owners = new Map(), targets = new Map(), runtime = [], retained = [];
 	for (const line of symbols.split(/\r?\n/)) {
@@ -180,29 +201,46 @@ export function firmwareNativeAudit(llvm, symbols, dump) {
 		owner.bodies.push(body);
 	}
 	if (!owners.size) throw new Error('No linked AOT bodies for native helper audit');
-	inspectCalls(owners, targets, dump, linked);
+	inspectCalls(owners, targets, dump, linked, new Set(loopFunctions));
 	const totals = { generatedBytes: unionBytes([...owners.values()]), helperBytes: unionBytes(retained),
-		rustRuntimeBytes: unionBytes(runtime), irGapSites: 0, linkedGapSites: 0, unresolvedTransfers: 0 };
+		rustRuntimeBytes: unionBytes(runtime), irGapSites: 0, unexplainedIrSites: 0, linkedGapSites: 0, unexplainedGapSites: 0, unresolvedTransfers: 0 };
+	const reasons = {}, unexplained = {};
 	for (const body of Object.values(bodies)) {
-		for (const [name, refs] of Object.entries(body.calls))
-			if (helpers[name].stage) totals.irGapSites += refs.pcs.length;
+		for (const [name, refs] of Object.entries(body.calls)) {
+			// Calls that appear only after linking are not IR sites.
+			if (!helpers[name].stage || !refs.pcs.length) continue;
+			totals.irGapSites += refs.pcs.length;
+			totals.unexplainedIrSites += refs.unexplained ?? 0;
+			for (const [reason, count] of Object.entries(refs.reasons ?? {})) {
+				const [code] = reason.split(' ');
+				reasons[code] = (reasons[code] ?? 0) + count;
+			}
+		}
 	}
 	// A folded alias shares exactly one set of physical transfers.
 	for (const { bodies: [body] } of owners.values()) {
 		totals.unresolvedTransfers += body.unresolvedTransfers;
-		for (const [name, refs] of Object.entries(body.calls))
-			if (helpers[name].stage) totals.linkedGapSites += refs.linkedOffsets.length;
+		for (const [name, refs] of Object.entries(body.calls)) {
+			const count = refs.linkedOffsets.length;
+			if (!helpers[name].stage || !count) continue;
+			totals.linkedGapSites += count;
+			// The linked copies of one IR call are indistinguishable, so one
+			// open call leaves every linked call of the pair unexplained.
+			if (!refs.unexplained) continue;
+			totals.unexplainedGapSites += count;
+			(unexplained[body.symbol] ??= {})[name] = count;
+		}
 	}
-	return { version: 1, totals, helpers, bodies };
+	return { version: 3, totals, irReasons: Object.fromEntries(Object.keys(gapReasons).filter(code => reasons[code]).map(code => [code, reasons[code]])), unexplained, ...(loopFunctions && { hardwareLoops: linkedHardwareLoops(loopFunctions, symbols, dump) }), helpers, bodies };
 }
 
 // The host invokes the same Xtensa tools during construction and verification.
-export function inspectNativeAudit(llvm, elf, inspect) {
+export function inspectNativeAudit(llvm, elf, inspect, loopFunctions) {
 	const symbols = inspect('nm', ['-C', '-S', '--defined-only', elf]);
 	const audit = file => firmwareNativeAudit(llvm, symbols, (start, stop) => inspect('objdump', [
 		'-d', '--no-show-raw-insn', '--start-address=0x' + start.toString(16),
 		'--stop-address=0x' + stop.toString(16), file,
-	]));
+	]), loopFunctions);
 	try {
 		return audit(elf);
 	} catch (error) {

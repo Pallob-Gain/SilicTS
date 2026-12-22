@@ -2071,7 +2071,6 @@ impl Read {
                 let count = if bytes { 3 } else { 2 };
                 let tag = (op - if bytes { 67 } else { 57 }) as u8;
                 if copy.pc <= test || copy.pc + count != pc || args != (count << 16 | receiver)
-                    || cfg!(target_endian = "big") && tag > 2
                     || super::machine_read_kind(54, op, args) != Some(a.kinds[dst])
                 { return None; }
                 let len = if let Some(length) = length {
@@ -2228,7 +2227,6 @@ impl Read {
         let output_kind = a.kinds[value];
         let machine = f.bindings.machine_numbers;
         let written = if machine {
-            if cfg!(target_endian = "big") { return None; }
             Transform::machine_output(code, output_kind)?
         } else {
             match (code, output_kind) {
@@ -3077,7 +3075,6 @@ impl Read {
         let (index_kind, mode) = if machine {
             // As in packed transforms, the compiler already converted the
             // value. A checked setter must still validate and pin the view.
-            if cfg!(target_endian = "big") { return None; }
             let tag = Transform::machine_output(code, kind)?;
             (Kind::Primitive(6), Mode::MachineStore(tag, kind))
         } else {

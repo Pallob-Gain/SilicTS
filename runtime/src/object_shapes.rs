@@ -165,6 +165,7 @@ impl PropertyRef<'_> {
             + self.setter.string_bytes()
     }
 }
+#[derive(Clone)]
 pub(crate) struct Iter<'a> {
     properties: &'a Properties,
     at: usize,

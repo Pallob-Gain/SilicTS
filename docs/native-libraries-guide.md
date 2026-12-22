@@ -96,9 +96,10 @@ Arduino target availability and dependencies come from the recipe. `add arduino`
 ## Platform needs
 
 ESP32-S3 firmware omits platform code that no SilicTS API uses: lwIP's IPv6
-stack, LVGL's grid layout and LVGL's L8, AL88 and I1 blend targets. A native
-library that calls those APIs directly declares them, so the firmware it is
-linked into keeps them:
+stack, LVGL's grid layout and LVGL's L8, AL88 and I1 blend targets. It also
+omits the Wi-Fi driver's SoftAP unless the application starts an access point.
+A native library that calls those APIs directly declares them, so the firmware
+it is linked into keeps them:
 
 ```sh
 node tools/silicts.mjs bind panel.h --target esp32s3 --platform-needs lvgl-grid,lwip-ipv6
@@ -108,6 +109,7 @@ node tools/silicts.mjs bind math.h --target esp32s3 --platform-needs none
 | Need | Keeps |
 | --- | --- |
 | `lwip-ipv6` | lwIP IPv6 (`CONFIG_LWIP_IPV6`), with neighbour discovery and its timers |
+| `wifi-softap` | Wi-Fi access point support (`CONFIG_ESP_WIFI_SOFTAP_SUPPORT`) |
 | `lvgl-grid` | `LV_USE_GRID` |
 | `lvgl-draw-l8` | L8 blending (`LV_DRAW_SW_SUPPORT_L8`), and AL88, which LVGL uses to recolor L8 |
 | `lvgl-draw-al88` | AL88 blending |
@@ -115,16 +117,16 @@ node tools/silicts.mjs bind math.h --target esp32s3 --platform-needs none
 
 `--platform-needs none` (an empty `platformNeeds` list) declares that the
 library needs none of them. The declaration is conservative: a library bound
-without `--platform-needs` declares nothing and keeps all five, because it may
-include lwIP or LVGL headers. A library that links the Arduino core keeps IPv6
-whatever it declares. Arduino recipes declare the list in a `platformNeeds`
+without `--platform-needs` declares nothing and keeps all six, because it may
+include lwIP, Wi-Fi or LVGL headers. A library that links the Arduino core keeps
+IPv6 and SoftAP whatever it declares. Arduino recipes declare the list in a `platformNeeds`
 field. The binding manifest stores the sorted list outside the binding
 identities, so changing it needs a relink but no package rebuild. SDK libraries
 declare it in their committed `binding.json` (the WebSocket framing library
 declares none). `firmware.json` records each linked library's declaration in
 `nativeLibraryNeeds` and names the libraries that keep each feature in
-`networkSelection.ipv6NeededBy` and `guiWidgets.lvglNeededBy`;
-`verify-firmware` re-derives both and checks the linked symbols.
+`networkSelection.ipv6NeededBy`, `networkSelection.softApNeededBy` and
+`guiWidgets.lvglNeededBy`; `verify-firmware` re-derives them and checks the linked symbols.
 
 ## Generated files and reproducibility
 
