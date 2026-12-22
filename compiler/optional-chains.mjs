@@ -107,16 +107,24 @@ export function lowerChain(library, fn, node) {
 		receiver = reference?.object;
 		value = reference ? fn.checkPresent(unwrapValue(base, true), reference.get()) : fn.expression(base);
 	}
-	let result = library.undefined(fn, node), exits = [], hidden = false;
+	const joins = item => ts.isNonNullExpression(item) && !ts.isOptionalChain(item);
+	// A register read after a join needs a value on the absent path as well.
+	let result = library.undefined(fn, node), self = steps.some(joins) ? library.undefined(fn, node) : undefined;
+	let exits = [], hidden = false;
 	for (const [index, step] of steps.entries()) {
 		// In obj?.member!.next the assertion runs only on the present path.
 		// In (obj?.member)! and obj?.member!?.next it also covers an absent obj.
 		if (ts.isNonNullExpression(step)) {
-			if (!ts.isOptionalChain(step)) {
+			if (joins(step)) {
 				fn.emit(OP.MOVE, result, value);
+				if (receiver !== undefined) {
+					fn.emit(OP.MOVE, self, receiver);
+					receiver = self;
+				}
 				for (const exit of exits) fn.patch(exit);
 				value = result;
 				result = library.undefined(fn, node);
+				self = library.undefined(fn, node);
 				exits = [];
 			}
 			fn.checkPresent(step, value);
