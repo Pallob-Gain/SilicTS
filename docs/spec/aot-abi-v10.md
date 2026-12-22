@@ -748,6 +748,38 @@ helper and Rust runtime sizes count distinct symbol ranges per category.
 Stage and reason labels identify work to review. They cannot establish
 call frequency or whether a guard can be removed.
 
+Before each body the emitter writes `; silicts-registers`, one character
+per register from the host verifier: a hexadecimal scalar or string tag,
+`r` for a checked record and `.` without a proof. The audit derives a
+reason for every helper call to review from its constant operands and these
+facts (`tools/firmware-gap-reasons.mjs`). `reasons` on a site counts them
+and the report totals them by code:
+
+| Code | Why the call remains |
+| --- | --- |
+| `allocates` | It creates managed storage. |
+| `ownership` | It retains or releases a value proven to own storage. |
+| `traps` | It reports a trap or an application exception. |
+| `polls` | It is a bounded checkpoint, account or depth check. |
+| `suspends` | It changes suspension, scheduling or resumption state. |
+| `frame` | It enters or leaves a frame, or publishes a proven scalar to one. |
+| `shared-state` | It moves a proven value through a captured cell or module slot. |
+| `runtime-structure` | It works on a Map, Set, iterator or date. |
+| `open-target` | The call target is a value. |
+| `native-import` | It is a platform call or native binding. |
+| `shared-native` | It is shared native code without managed operands. |
+| `unproven-kind rN` | The named registers have no proven kind. |
+| `unproven-layout rN` | Nothing proves the layout or extent behind the named registers. |
+
+A helper name selects a rule, but operands without a proof always give an
+`unproven` code. A call that no rule explains counts in `unexplained`. This
+includes calls whose operands are proven scalars that generated code could
+handle. The report lists linked calls without a reason by function and
+helper, and `unexplainedGapSites` is their number. Linked copies of one IR
+call are indistinguishable, so one unexplained IR call leaves all linked
+calls of that function and helper unexplained. Verification re-emits the
+facts and derives the reasons again.
+
 ## Focused checks
 
 `cargo test -p uvm-runtime --lib -- kernel::` checks allocation limits, final

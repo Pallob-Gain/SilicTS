@@ -1383,6 +1383,10 @@ fn emit_llvm_reporting(
                     analysis.native_strings(program, fast_function, &kernels);
                 }
                 analysis.keep_native_locals(fast_function);
+                if typed && dispatch == Dispatch::FastOnly {
+                    // The audit derives a reason for each helper call from these facts.
+                    writeln!(out, "\n; silicts-registers {}", function.register_facts()).unwrap();
+                }
                 let start = out.len();
                 let strict = scalar::emit(
                     &mut out,

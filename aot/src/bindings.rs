@@ -31,6 +31,8 @@ pub(crate) struct Bindings {
     pub widget_links: Option<Arc<(Vec<(u16, u16, u8)>, Vec<(u16, u16)>)>>,
     /// None for raw, legacy and otherwise unverified program views.
     pub depth_bound: Option<usize>,
+    /// Registers that hold only checked records, for the native audit.
+    pub records: Vec<usize>,
     exact: Arc<BTreeMap<usize, Entry>>,
 }
 
@@ -45,7 +47,7 @@ impl Bindings {
             matches!(block.operation, Operation::Value { opcode: 55, b: 219, .. }));
         Self { machine_numbers: package.aot_machine_numbers(), primitive_lists,
             clock: package.aot_clock_import(), exact: Arc::new(exact), direct_only: false, depth_bound: None,
-            discarded_calls: Vec::new(), stringify: Vec::new(), json_literals: Vec::new(), json_moves: Vec::new(),
+            discarded_calls: Vec::new(), records: Vec::new(), stringify: Vec::new(), json_literals: Vec::new(), json_moves: Vec::new(),
             metadata: package.aot_metadata(), widget_links: package.aot_widget_links().map(Arc::new) }
     }
 

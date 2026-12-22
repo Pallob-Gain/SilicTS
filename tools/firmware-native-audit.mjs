@@ -1,6 +1,7 @@
 // SilicTS host-side native helper audit. Project license not selected.
 // The IR identifies sites. The ELF independently identifies retained functions
 // and direct call edges after inlining. Neither set measures execution frequency.
+import { gapReason, gapReasons } from './firmware-gap-reasons.mjs';
 import { linkedHardwareLoops } from './firmware-hardware-loops.mjs';
 import { checkHardwareLoops, collectTransfers } from './firmware-xtensa-transfers.mjs';
 import { createHash } from 'node:crypto';
@@ -48,16 +49,27 @@ function describe(name) {
 }
 
 function collectIr(llvm) {
-	const bodies = {}, helpers = {};
-	let body, pc;
+	const bodies = {}, helpers = {}, reasons = {};
+	let body, facts, pc;
 	function reference(owner, name) {
 		const item = helpers[name] ??= describe(name);
 		if (owner.scalar && (item.stage || item.kind === 'boundary'))
 			throw new Error('Scalar body ' + owner.symbol + ' references ' + name);
 		return owner.calls[name] ??= { pcs: [], linkedOffsets: [] };
 	}
+	// Record why the call remains. A call without a reason keeps the pair open.
+	function explain(site, name, args) {
+		if (!helpers[name].stage) return;
+		const reason = gapReason(name, args, facts);
+		if (!reason) { site.unexplained = (site.unexplained ?? 0) + 1; return; }
+		(site.reasons ??= {})[reason] = (site.reasons[reason] ?? 0) + 1;
+		const [code] = reason.split(' ');
+		reasons[code] = (reasons[code] ?? 0) + 1;
+	}
 	for (const raw of llvm.split('\n')) {
-		if (/^\}/.test(raw)) { body = undefined; continue; }
+		if (/^\}/.test(raw)) { body = facts = undefined; continue; }
+		const registers = /^; silicts-registers (\S*)\s*$/.exec(raw);
+		if (registers) { facts = registers[1]; continue; }
 		const header = /^define\b[^@]*@([\w.$-]+)\(/.exec(raw);
 		if (header) {
 			const match = generated.exec(header[1]);
@@ -89,6 +101,9 @@ function collectIr(llvm) {
 			if (!helper(name)) continue;
 			const site = reference(body, name);
 			site.pcs.push(pc);
+			const operands = /^\(([^()]*)\)/.exec(code.slice(match.index + match[0].length))?.[1] ?? '';
+			explain(site, name, operands.split(',').slice(1)
+				.map(operand => /^\s*i\d+ (-?\d+)$/.exec(operand)?.[1]).map(value => value === undefined ? null : Number(value)));
 			if (name === 'uvm_aot_value_op' || name === 'uvm_aot_value_scalar') {
 				// Operand two is the destination. Operand three selects the operation.
 				const args = code.slice(match.index + match[0].length);
@@ -97,9 +112,13 @@ function collectIr(llvm) {
 			}
 		}
 	}
-	return { bodies, helpers, linked(owner, name, offset) {
+	return { bodies, helpers, reasons, linked(owner, name, offset) {
 		if (owner.scalar && /^uvm_aot_fn_/.test(name)) throw new Error('Scalar body calls a frame entry ' + name);
-		if (helper(name)) reference(owner, name).linkedOffsets.push(offset);
+		if (!helper(name)) return;
+		const site = reference(owner, name);
+		site.linkedOffsets.push(offset);
+		// Inlined shared code brings calls that the module does not show.
+		if (!site.pcs.length && !site.reasons && !site.unexplained) explain(site, name, []);
 	} };
 }
 
@@ -159,7 +178,7 @@ function inspectCalls(owners, targets, dump, linked, loopFunctions) {
 // and do not attribute an ambiguous target to either aliased helper.
 // `loopFunctions` names the functions built with hardware loops, if any.
 export function firmwareNativeAudit(llvm, symbols, dump, loopFunctions) {
-	const { bodies, helpers, linked } = collectIr(llvm);
+	const { bodies, helpers, reasons, linked } = collectIr(llvm);
 	const owners = new Map(), targets = new Map(), runtime = [], retained = [];
 	for (const line of symbols.split(/\r?\n/)) {
 		const entry = /^\s*([\da-f]+)\s+(?:([\da-f]+)\s+)?[TtWw]\s+(.+?)\s*$/i.exec(line);
@@ -186,7 +205,8 @@ export function firmwareNativeAudit(llvm, symbols, dump, loopFunctions) {
 	if (!owners.size) throw new Error('No linked AOT bodies for native helper audit');
 	inspectCalls(owners, targets, dump, linked, new Set(loopFunctions));
 	const totals = { generatedBytes: unionBytes([...owners.values()]), helperBytes: unionBytes(retained),
-		rustRuntimeBytes: unionBytes(runtime), irGapSites: 0, linkedGapSites: 0, unresolvedTransfers: 0 };
+		rustRuntimeBytes: unionBytes(runtime), irGapSites: 0, linkedGapSites: 0, unexplainedGapSites: 0, unresolvedTransfers: 0 };
+	const unexplained = {};
 	for (const body of Object.values(bodies)) {
 		for (const [name, refs] of Object.entries(body.calls))
 			if (helpers[name].stage) totals.irGapSites += refs.pcs.length;
@@ -194,10 +214,18 @@ export function firmwareNativeAudit(llvm, symbols, dump, loopFunctions) {
 	// A folded alias shares exactly one set of physical transfers.
 	for (const { bodies: [body] } of owners.values()) {
 		totals.unresolvedTransfers += body.unresolvedTransfers;
-		for (const [name, refs] of Object.entries(body.calls))
-			if (helpers[name].stage) totals.linkedGapSites += refs.linkedOffsets.length;
+		for (const [name, refs] of Object.entries(body.calls)) {
+			const count = refs.linkedOffsets.length;
+			if (!helpers[name].stage || !count) continue;
+			totals.linkedGapSites += count;
+			// The linked copies of one IR call are indistinguishable, so one
+			// open call leaves every linked call of the pair unexplained.
+			if (!refs.unexplained) continue;
+			totals.unexplainedGapSites += count;
+			(unexplained[body.symbol] ??= {})[name] = count;
+		}
 	}
-	return { version: 1, totals, ...(loopFunctions && { hardwareLoops: linkedHardwareLoops(loopFunctions, symbols, dump) }), helpers, bodies };
+	return { version: 2, totals, reasons: Object.fromEntries(Object.keys(gapReasons).filter(code => reasons[code]).map(code => [code, reasons[code]])), unexplained, ...(loopFunctions && { hardwareLoops: linkedHardwareLoops(loopFunctions, symbols, dump) }), helpers, bodies };
 }
 
 // The host invokes the same Xtensa tools during construction and verification.
