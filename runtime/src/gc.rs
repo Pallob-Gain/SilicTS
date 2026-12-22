@@ -1067,13 +1067,23 @@ impl NativeState {
         if self.gc.acyclic {
             return true;
         }
-        // Overflow saturates to u64::MAX, which is never inside a quiet
-        // window. Decline immediately instead of materializing that sum.
-        self.values.allocations.checked_add(self.asynchronous.allocations)
-            .and_then(|n| n.checked_add(self.generator_gc_stats().1))
-            .and_then(|n| n.checked_add(additional))
-            .is_some_and(|n| n < self.gc.quiet_until)
-            && !self.gc_requested()
+        let counts = [self.values.allocations, self.asynchronous.allocations, self.generator_gc_stats().1, additional];
+        let high = |n: u64| (n >> 32) as u32;
+        // Every managed operation polls here. While all counters fit one
+        // word, a carry means the sum has already passed the boundary.
+        let quiet = if counts.iter().fold(high(self.gc.quiet_until), |bits, &n| bits | high(n)) == 0 {
+            counts.iter().try_fold(0u32, |sum, &n| sum.checked_add(n as u32))
+                .is_some_and(|n| n < self.gc.quiet_until as u32)
+        } else {
+            self.gc_quiet_wide(counts)
+        };
+        quiet && !self.gc_requested()
+    }
+    // Overflow saturates to u64::MAX, which is never inside a quiet window.
+    #[cold]
+    #[inline(never)]
+    fn gc_quiet_wide(&self, counts: [u64; 4]) -> bool {
+        counts.iter().try_fold(0u64, |sum, &n| sum.checked_add(n)).is_some_and(|n| n < self.gc.quiet_until)
     }
     #[inline(always)]
     fn gc_requested(&self) -> bool {
