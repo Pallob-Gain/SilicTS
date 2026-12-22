@@ -1,6 +1,7 @@
 // SilicTS Xtensa hardware loop checks. Project license not selected.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { parseFirmware } from '../tools/firmware.mjs';
@@ -176,6 +177,19 @@ test('the builder rejects a layout that changes the program', () => {
 	broken('\tj\t.LC\n', '\tj\t.LQ\n', /has an unknown target/);
 	const early = text(split(['.LA:', 'beqz a5, .LE', 'addi.n a2, a2, 1', 'j .LZ']));
 	assert.throws(() => checkLoopLayout(early, early.replace('a5, .LE', 'a5, .LZ'), 'f'), /changed the program/);
+});
+
+const espClang = process.env.UVM_ESP_CLANG || resolve('.cache/llvm/esp/esp-clang/bin/clang' + (process.platform === 'win32' ? '.exe' : ''));
+test('the number formatters keep ordinary loops', {
+	skip: !existsSync(espClang) && process.env.UVM_REQUIRE_ESP_CLANG !== '1' && 'Xtensa clang is not installed',
+}, () => {
+	const result = spawnSync(espClang, ['--target=xtensa-esp-elf', '-mcpu=esp32s3', '-O2', '-ffreestanding', '-Werror', '-mllvm', '--disable-xtensa-hwloops=false',
+		'-DUVM_IMMORTAL=0x80000000u', '-DUVM_HASH_PENDING=1u', '-DUVM_JSON_PLAIN=2u', '-fno-verbose-asm', '-S', resolve('aot/prelude/uvm_prelude.c'), '-o', '-'],
+		{ encoding: 'utf8', windowsHide: true, maxBuffer: 1 << 24 });
+	assert.equal(result.status, 0, result.stderr || String(result.error));
+	const body = name => new RegExp(`^${name}:\\r?\\n([^]*?)^\\s+\\.size`, 'm').exec(result.stdout)[1];
+	assert.match(body('uvm_fnv1a'), /\tloop\t/);
+	for (const name of ['decimal32', 'decimal64', 'fraction_digits']) assert.doesNotMatch(body(name), /\tloop/);
 });
 
 test('the audit records linked hardware loops and rejects unrecorded ones', () => {

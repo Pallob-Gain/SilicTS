@@ -262,30 +262,39 @@ static __attribute__((noinline)) int32_t join_views(void *ctx, uintptr_t *charge
 	return 0;
 }
 
+// A formatter runs at most four passes for one group of digits. The count of
+// a hardware loop takes about ten instructions here and each pass saves only
+// three cycles, so these functions keep their branches.
+#ifdef __XTENSA__
+#define UVM_SHORT_LOOPS __attribute__((target("no-loop")))
+#else
+#define UVM_SHORT_LOOPS
+#endif
+
 // One formatter per used width group, shared across the image. Narrow
 // conversions never reference the wide divisions used by decimal64.
-static __attribute__((noinline)) uint32_t decimal32(uint8_t *buf,
+static __attribute__((noinline)) UVM_SHORT_LOOPS uint32_t decimal32(uint8_t *buf,
 	uint32_t magnitude, uint32_t negative) {
 	if (negative) buf[0] = '-';
 	uint32_t len = negative + uvm_fmt_u32(buf + negative, magnitude);
 	return len;
 }
 
-static __attribute__((noinline)) uint32_t decimal64(uint8_t *buf,
+static __attribute__((noinline)) UVM_SHORT_LOOPS uint32_t decimal64(uint8_t *buf,
 	uint64_t magnitude, uint32_t negative) {
 	if (negative) buf[0] = '-';
 	uint32_t len = negative + uvm_fmt_u64(buf + negative, magnitude);
 	return len;
 }
 
-static inline void digits(uint8_t *out, uint32_t value, uint32_t width);
+static inline UVM_SHORT_LOOPS void digits(uint8_t *out, uint32_t value, uint32_t width);
 
 // A finite dyadic with denominator <= 64 has at most six fractional
 // places. Remove powers of two, then multiply by 5^places. Limit the
 // complete decimal to 7 (f32) or 15 (f64) digits: one last-place step
 // exceeds half an ulp, so no shorter decimal can round to this value.
 // Other fractions use the ordinary shortest-roundtrip formatter.
-static __attribute__((noinline)) uint32_t fraction_digits(uint8_t *buf,
+static __attribute__((noinline)) UVM_SHORT_LOOPS uint32_t fraction_digits(uint8_t *buf,
 	uint32_t whole, uint32_t negative, uint32_t fraction64, int narrow) {
 	static const uint16_t pow5[] = {1, 5, 25, 125, 625, 3125, 15625};
 	static const uint32_t limit[] = {10000000, 1000000, 100000, 10000, 1000, 100, 10};
@@ -408,7 +417,7 @@ UVM_INLINE int32_t uvm_str_integer(void *ctx, uintptr_t *charge, uint8_t *dst,
 
 // The common case needs only 32-bit arithmetic. Decimal chunks beyond
 // 32 bits use at most two wide divisions, not one per digit.
-static inline void digits(uint8_t *out, uint32_t value, uint32_t width) {
+static inline UVM_SHORT_LOOPS void digits(uint8_t *out, uint32_t value, uint32_t width) {
 	// width is positive and includes any required zero padding. Emit
 	// two digits per quotient, and the final one or two without division.
 	static const uint8_t pairs[] =
@@ -424,7 +433,7 @@ static inline void digits(uint8_t *out, uint32_t value, uint32_t width) {
 	else *out = (uint8_t)('0' + value);
 }
 
-UVM_INLINE uint32_t uvm_fmt_u32(uint8_t *out, uint32_t value) {
+UVM_INLINE UVM_SHORT_LOOPS uint32_t uvm_fmt_u32(uint8_t *out, uint32_t value) {
 	uint32_t width;
 	if (value < 10000u) {
 		width = value < 100u ? 1u + (value >= 10u) : 3u + (value >= 1000u);
@@ -443,7 +452,7 @@ UVM_INLINE uint32_t uvm_fmt_i32(uint8_t *out, int32_t value) {
 	return 1 + uvm_fmt_u32(out + 1, 0u - (uint32_t)value);
 }
 
-UVM_INLINE uint32_t uvm_fmt_u64(uint8_t *out, uint64_t value) {
+UVM_INLINE UVM_SHORT_LOOPS uint32_t uvm_fmt_u64(uint8_t *out, uint64_t value) {
 	if (value <= 0xffffffffu) return uvm_fmt_u32(out, (uint32_t)value);
 	const uint32_t base = 1000000000u;
 	uint64_t hi = value / base;
