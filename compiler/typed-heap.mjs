@@ -334,7 +334,10 @@ export function machineListSites(compiler) {
 	}
 
 	// A mapped list takes its kind from the callback, which needs the kind
-	// of its source. Sources come first; a cycle keeps ordinary storage.
+	// of its source. Sources come first. A result can also reach its own
+	// source, as with a helper that filters what it returned before. The
+	// other producers then set the kind, and the callback must keep it. A
+	// longer cycle keeps ordinary storage.
 	const elements = new Map(), active = new Set();
 	function element(site) {
 		if (elements.has(site)) return elements.get(site);
@@ -350,14 +353,20 @@ export function machineListSites(compiler) {
 			const left = operations.get(node)?.left;
 			found.add((ts.isBinaryExpression(node) ? left && machine.kind(left) : output(node)) ?? -1);
 		}
+		const own = [];
 		for (const call of site.results ?? []) {
-			found.add(stored(call) ?? -1);
+			if (flow.value(call.expression.expression) === site) own.push(call);
+			else found.add(stored(call) ?? -1);
 		}
 		// Without a producer an f64 list has only its declared type.
 		if (!found.size && site.typed?.length) found.add(0);
 		active.delete(site);
 		const kind = only(found);
 		elements.set(site, kind >= 0 ? kind : undefined);
+		if (kind >= 0 && !own.every(call => stored(call) === kind)) {
+			for (const call of own) for (const plans of [listMaps, listPredicates]) plans.delete(call);
+			elements.set(site, undefined);
+		}
 		return elements.get(site);
 	}
 	for (const site of flow.sites) {

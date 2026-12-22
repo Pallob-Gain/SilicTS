@@ -95,6 +95,9 @@ checked layout, and `list[i].x` in another function reads the field directly.
 A record with a string or object field keeps an ordinary object, whose fields
 are found by position.
 
+A function may return a filtered or same-kind mapped copy of its own argument
+and still keep the set compact, also if a caller passes the copy back to it.
+
 | Operation | Behavior on the specialized path |
 | --- | --- |
 | `items[i]` | A direct read checks bounds. A store can replace a present item or append at exactly `items.length`. A write beyond that point fails. |
