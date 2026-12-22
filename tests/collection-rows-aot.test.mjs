@@ -268,3 +268,34 @@ test('an effectful body advances its iterator in one call and sees every change 
 	map.set(1, 3); map.set(2, 4);
 	console.log(cleared(map, order), order.length);
 	`, 0));
+
+// The function exceeds the register limit unless disjoint values join.
+test('a function with many traversals joins slots of one kind and keeps every result', { timeout: 300000 }, t => {
+	const loops = Array.from({ length: 27 }, (_, i) => [
+		`for (const [k, v] of a) t += k * ${i + 1} - v;`,
+		`for (const [k, v] of b) { u += v; t ^= k; }`,
+		`for (const v of c) if (v % ${i % 5 + 2} === 0) t += v; else t -= ${i};`,
+		`for (let j: int = ${i % 4}; j < d.length; j++) t += d[j] >> ${i % 3};`,
+		`for (const v of d) t += v & ${i};`,
+		`for (const [k, v] of e) { t += k.length * v; w += k; w = w.slice(0, 9); }`,
+	][i % 6]);
+	const source = `
+		function f(a: Map<int, int>, b: Map<int, f64>, c: Set<int>, d: int[], e: Map<string, int>): string {
+			let t: int = 1, u: f64 = 0, w = '';
+			d.push(6);
+			${loops.join('\n\t\t\t')}
+			return t + ' ' + u + ' ' + w;
+		}
+		const a = new Map<int, int>(), b = new Map<int, f64>(), c = new Set<int>(), d: int[] = [], e = new Map<string, int>();
+		console.log(f(a, b, c, d, e));
+		for (let i = 0; i < 9; i++) { a.set(i, i * i); b.set(i * 7, f64(i) / 4); c.add(i * 5 - 9); d.push(i * 11); e.set('n' + i * i, i); }
+		console.log(f(a, b, c, d, e));
+		a.delete(3); c.add(1000); b.set(2, 0.5);
+		console.log(f(a, b, c, d, e));
+	`;
+	return compareTyped(t, source, model(source), ir => {
+		// The first loops keep their own slots and forms. The unread length
+		// that the push returns does not change how the others are compiled.
+		assert.ok(lent(ir).length >= 3, lent(ir).join());
+	});
+});
