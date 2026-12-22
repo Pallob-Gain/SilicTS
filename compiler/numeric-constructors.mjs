@@ -52,11 +52,11 @@ export function projectedArgument(type, widths, tools) {
 		}
 		if (checker.isArrayType(t)) {
 			const item = project(checker.getTypeArguments(t)[0], [...path, '*']);
-			if (item) return item + '[]';
+			if (item) return t.symbol.name === 'ReadonlyArray' ? '(readonly ' + item + '[])' : item + '[]';
 		} else if (checker.isTupleType(t)) {
 			if (t.target.elementFlags.some(flag => flag !== ts.ElementFlags.Required)) return;
 			const items = checker.getTypeArguments(t).map((item, i) => project(item, [...path, i]));
-			if (items.every(Boolean)) return (t.target.readonly ? 'readonly ' : '') + '[' + items.join(',') + ']';
+			if (items.every(Boolean)) return t.target.readonly ? '(readonly [' + items.join(',') + '])' : '[' + items.join(',') + ']';
 		} else if (t.symbol?.flags & (ts.SymbolFlags.ObjectLiteral | ts.SymbolFlags.TypeLiteral) && !t.getCallSignatures().length &&
 			!t.getConstructSignatures().length && !checker.getIndexInfosOfType(t).length) {
 			const properties = [];
@@ -64,7 +64,10 @@ export function projectedArgument(type, widths, tools) {
 				if (!(field.flags & ts.SymbolFlags.Property) || field.name.startsWith('__@')) return;
 				const value = project(checker.getTypeOfSymbol(field), [...path, field.name]);
 				if (!value) return;
-				const readonly = field.valueDeclaration && ts.getCombinedModifierFlags(field.valueDeclaration) & ts.ModifierFlags.Readonly;
+				// A mapped type such as Readonly<T> decides for itself.
+				const flags = field.links?.checkFlags ?? field.checkFlags ?? 0;
+				const readonly = flags & (ts.CheckFlags.Mapped | ts.CheckFlags.Readonly) ? flags & ts.CheckFlags.Readonly :
+					field.valueDeclaration && ts.getCombinedModifierFlags(field.valueDeclaration) & ts.ModifierFlags.Readonly;
 				properties.push((readonly ? 'readonly ' : '') + JSON.stringify(field.name) + (field.flags & ts.SymbolFlags.Optional ? '?:' : ':') + value);
 			}
 			return '{' + properties.join(';') + '}';

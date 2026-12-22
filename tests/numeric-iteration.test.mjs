@@ -211,6 +211,10 @@ const direct = [
 	['add(keep({ x: 7, l: [n, 7] }).x / 2, keep({ x: 7, l: [n, 7] }).l[1]! / 2);', '3.5 3.5'],
 	['const r = { x: 0.5 }; add(both(r, { x: n })[1]!.x / 2, both({ x: n }, r)[0]!.x / 2);', '2.5 2.5'],
 	['add(new Box({ x: n, y: 0.5 }).v.x / 2, new Box([{ x: n }, { x: 0.5 }]).v[0]!.x / 2);', '2 2.5'],
+	// Values that stay read-only.
+	['const hold = (l: readonly f64[]) => ({ l, k: 0.5 }); const r = hold([7]); add(r.l[0]! / 2, r.k / 2);', '3.5 0.25'],
+	['const p: (readonly [int, f64])[] = [[7, 7]]; const d = [p[0]!]; add(d[0]![0] / 2, d[0]![1] / 2);', '3 3.5'],
+	['const p: readonly (readonly f64[])[] = [[7]]; const d = { p: [...p], k: 0.5 }; add(d.p[0]![0]! / 2, d.k / 2);', '3.5 0.25'],
 	// Fields that have no plain name.
 	['add(...new Store().halves());', '1 0.25 3 1.5'],
 ];
