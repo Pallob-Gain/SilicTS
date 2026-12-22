@@ -1,0 +1,37 @@
+<!-- SilicTS pinned-suite references. Project license not selected. -->
+
+# References for the pinned suites
+
+These ports print the case names of [main.ts](../main.ts), [extended.ts](../extended.ts) and [async.ts](../async.ts), so one capture of each fills a reference column of the board report. The three SilicTS sources are unchanged.
+
+| Suite | C11 | C++, `int` numbers | C++, `double` numbers |
+| --- | --- | --- | --- |
+| main | [main.c](main.c) | [main.cpp](main.cpp), C++17 | adds `-DVARY_DOUBLE_COUNTERS` |
+| extended | [extended.c](extended.c) | [extended.cpp](extended.cpp), C++20 | adds `-DVARY_DOUBLE_COUNTERS` |
+| async, **report only** | [async.c](async.c) | [async.cpp](async.cpp), C++20 | adds `-DVARY_DOUBLE_COUNTERS` |
+
+Build with `-O2 -fwrapv -ffp-contract=off`. Do not use fast math. [floor.h](floor.h) holds the clock, barriers and output. The integer builds use the widths of the source. The `double` build holds counters, sums, elements, keys and fields in binary64. Bytes, 16-bit samples and the microsecond clock keep their types.
+
+A run prints `REFERENCE suite variant` once, then 27 rounds of `BENCH` (microseconds) and, on the board, `CYC` (CCOUNT cycles) per operation, each ended by `ROUNDEND`. The SilicTS suites print no check values, so the ports verify every result themselves and abort on a difference. Rounds 2–26 are used. Desktop runs prove the results only.
+
+## What stays in the loop
+
+Each loop has the operation count of the source. An empty compiler barrier keeps the sum alive, so no loop becomes a formula. GCC does not form a zero-overhead loop around such a barrier, which can cost C one or two cycles per iteration. Loops over 256 elements use one barrier per pass instead, except `array-index-write`.
+
+The plain rows of `main` do what the compiled SilicTS loop does at the commit that added these ports. SilicTS reads and compares the string, stores the field and reads both bytes of `buffer-readInt16LE` on every iteration, and so do the ports. It moves the work of these seven cases out of the loop, and so do the ports:
+
+`class-field-read`, `object-field-read`, `string-concat`, `map-get`, `class-allocation`, `json-parse`, `json-typed`
+
+Their `+forced` rows repeat the operation every time, over `empty-loop+forced`. They have no SilicTS counterpart and enter no ratio. If a later compiler stops hoisting one of the seven, compare it with the forced row.
+
+`extended` has no such rows. Both sides do every operation there.
+
+## Differences from SilicTS
+
+- **Safety.** The ports have no cancellation checkpoints, quotas, reference counts or automatic bounds checks.
+- **Strings.** C strings carry their length and a cached hash. `std::string` stores up to 15 bytes inline and hashes a Map key on every lookup.
+- **Map and Set.** C uses an open-addressed index over dense entries. C++ uses `std::unordered_map` over a vector. Both start empty and grow inside the timer. Neither supports deletion, and iteration ignores changes made during a walk.
+- **Records.** `class-escaping-store` allocates with `malloc` or `std::unique_ptr`. SilicTS also counts references to the shared object that each slot held before.
+- **JSON.** [json.inc](json.inc) reads one flat object of at most eight strings, 32-bit integers, booleans or nulls, and aborts on anything else. It accepts members in any order, repeated keys, whitespace and short escapes, but no `\u`. The previous result is freed inside the timer.
+- **Generator.** C steps a cursor in memory. C++ resumes a coroutine. SilicTS inlines this generator.
+- **Async.** C resumes a state machine and C++ a coroutine, each from a job queue and one turn per item. There are no Promise objects, owner wakes or timers between rounds. `async-first-us` in particular measures only the first turn, while SilicTS includes its owner loop. These rows are lower bounds and cannot support a limit.
