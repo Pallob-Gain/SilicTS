@@ -69,7 +69,7 @@ test('the builder pads each misaligned loop until the assembled object is valid'
 	const assembly = join(directory, 'app.s'), calls = [];
 	// Two loops in one function: the pad of the first also aligns the second,
 	// which then loses its own pad. The long nops of LLVM are dropped.
-	const source = 'f:\n\tentry\ta1, 32\n\tmovi.n\ta8, 0\n\tmovi.n\ta9, 0\n\tloop\ta3, .L1\n\tnop\n.L1:\n\tmovi.n\ta8, 1\n\tnop\n\tnop\n\tloop\ta3, .L2\n\tnop\n.L2:\n\tretw.n\n';
+	const source = '\t.type\tf,@function\nf:\n\tentry\ta1, 32\n\tmovi.n\ta8, 0\n\tmovi.n\ta9, 0\n\tloop\ta3, .L1\n\tnop\n.L1:\n\tmovi.n\ta8, 1\n\tnop\n\tnop\n\tloop\ta3, .L2\n\tnop\n.L2:\n\tretw.n\n.Lfunc_end0:\n';
 	const compile = args => {
 		calls.push(args);
 		if (args.includes('-S')) writeFileSync(assembly, source);
@@ -78,7 +78,7 @@ test('the builder pads each misaligned loop until the assembled object is valid'
 		const lines = [], labels = {};
 		let at = 0;
 		for (const line of readFileSync(assembly, 'utf8').split('\n')) {
-			const label = /^(\S+):/.exec(line)?.[1], [, op, operands = ''] = /^\t(\S+)(?:\t(.*))?/.exec(line) ?? [];
+			const label = /^(\S+):/.exec(line)?.[1], [, op, operands = ''] = /^\t([^\s.]\S*)(?:\t(.*))?/.exec(line) ?? [];
 			if (label) labels[label] = at.toString(16);
 			if (!op) continue;
 			lines.push([at, op, operands]);
@@ -98,10 +98,10 @@ test('the builder pads each misaligned loop until the assembled object is valid'
 
 // Assembly text of a function body. A line without a space ending in a colon is a label.
 const text = lines => lines.map(line => /^\S+:$/.test(line) ? line : '\t' + line.replace(' ', '\t')).join('\n') + '\n';
-const module = lines => `\t.p2align\t2\nf:\n.Lfunc_begin3:\n${text(lines)}.Lfunc_end3:\n\t.size\tf, .Lfunc_end3-f\n`;
+const module = lines => `\t.p2align\t2\n\t.type\tf,@function\nf:\n.Lfunc_begin3:\n${text(lines)}.Lfunc_end3:\n\t.size\tf, .Lfunc_end3-f\n`;
 function arrange(lines) {
 	const { text: result, joined, skipped } = layoutHardwareLoops(module(lines));
-	return { joined, skipped, body: result.split('\n').slice(3, -3).map(line => line.trim().replace('\t', ' ')) };
+	return { joined, skipped, body: result.split('\n').slice(4, -3).map(line => line.trim().replace('\t', ' ')) };
 }
 // LLVM's shape: the block at the loop end follows the loop instruction and
 // the whole body lies outside. An exit goes to the label behind the end label.
@@ -118,9 +118,16 @@ test('a split loop with two arms moves into its range', () => {
 		'.LZ:', '.LE:', '.LQ:', 'retw.n'] });
 	// Text outside the function and a second pass change nothing.
 	const { text: result } = layoutHardwareLoops(module(arms));
-	assert.ok(result.startsWith('\t.p2align\t2\nf:\n') && result.endsWith('.Lfunc_end3:\n\t.size\tf, .Lfunc_end3-f\n'));
+	assert.ok(result.startsWith('\t.p2align\t2\n\t.type\tf,@function\nf:\n') && result.endsWith('.Lfunc_end3:\n\t.size\tf, .Lfunc_end3-f\n'));
 	assert.deepEqual(layoutHardwareLoops(result), { text: result, joined: 0, skipped: 0 });
 	assert.deepEqual(layoutHardwareLoops(module(arms).replaceAll('\n', '\r\n')).text, result);
+	// Without debug information LLVM prints no label at the start of the body.
+	const plain = source => source.replace('.Lfunc_begin3:\n', '');
+	assert.deepEqual(layoutHardwareLoops(plain(module(arms))), { text: plain(result), joined: 1, skipped: 0 });
+	const data = '\t.type\ttable,@object\ntable:\n\t.word\t7\n';
+	assert.deepEqual(layoutHardwareLoops(data + plain(module(arms))).text, data + plain(result));
+	for (const unknown of [plain(module(arms)).replace(',@function', ',@object'), module(arms) + '\tloop\ta9, .LE\n'])
+		assert.throws(() => layoutHardwareLoops(unknown), /outside a known function body/);
 	// Other loops of the function, also very short ones, do not matter.
 	const short = [1, 2, 3, 4].flatMap(n => ['loop a8, .LS' + n, 'addi.n a3, a3, 1', `.LS${n}:`]);
 	assert.deepEqual(arrange([...arms.slice(0, 1), ...short, ...arms.slice(1)]), { joined: 1, skipped: 0,

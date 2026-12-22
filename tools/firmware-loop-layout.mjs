@@ -274,9 +274,12 @@ export function checkLoopLayout(before, after, name) {
  * this step does not support.
  */
 export function layoutHardwareLoops(assembly) {
-	let joined = 0, skipped = 0;
-	const text = assembly.replaceAll('\r\n', '\n').replace(/^(\S+):\n\.Lfunc_begin(\d+):\n([^]*?)^\.Lfunc_end\2:\n/gm, (whole, name, id, body) => {
-		const loops = body.match(/^\tloop/gm)?.length ?? 0, separate = loops ? separateEnds(body) : body;
+	let joined = 0, skipped = 0, found = 0;
+	const source = assembly.replaceAll('\r\n', '\n'), count = text => text.match(/^\s*loop/gm)?.length ?? 0;
+	// LLVM prints the label at the start of a body only with debug information.
+	const text = source.replace(/^(\t\.type\t(\S+),@function\n\2:\n(?:\.Lfunc_begin\d+:\n)?)([^]*?)(?=^\.Lfunc_end\d+:\n)/gm, (whole, head, name, body) => {
+		const loops = count(body), separate = loops ? separateEnds(body) : body;
+		found += loops;
 		let result = separate;
 		for (let index = 0; index < loops; index++) {
 			const changed = joinLoop(result, index);
@@ -287,7 +290,8 @@ export function layoutHardwareLoops(assembly) {
 		}
 		if (result === body) return whole;
 		checkLoopLayout(separate, result, name);
-		return `${name}:\n.Lfunc_begin${id}:\n${result}.Lfunc_end${id}:\n`;
+		return head + result;
 	});
+	if (found !== count(source)) throw new Error('Hardware loop outside a known function body');
 	return { text, joined, skipped };
 }
