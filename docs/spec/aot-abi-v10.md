@@ -730,6 +730,13 @@ For each generated body, `pcs` lists emitted helper references. Null marks
 internal code with no source PC. For generic value operations, each entry in
 `selectors` matches the PC at the same index. A null selector is unknown.
 
+With `--hardware-loops on` the report and `firmware.json` also contain
+`hardwareLoops`, the hardware loops of each linked application function.
+The analysis follows the implicit branch at a loop end. It rejects a loop
+whose first instruction crosses a four-byte fetch, whose body can reach the
+end through a call or a write to the loop registers, or that is not
+recorded.
+
 `linkedOffsets` lists resolved transfers relative to the linked body.
 The Xtensa analysis follows literal loads and register copies through
 branches and backedges. It attributes an indirect call only when the

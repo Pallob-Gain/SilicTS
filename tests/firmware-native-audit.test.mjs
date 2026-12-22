@@ -143,7 +143,7 @@ test('Xtensa loop backedges can invalidate a first-pass call target', () => {
 	const uncertain = loop('l32r a3, 42000104 (42001050 <uvm_machine_sin_f32>)');
 	assert.deepEqual(uncertain.unresolvedOffsets, [6]);
 	assert.deepEqual(uncertain.calls.uvm_aot_map_get_word.linkedOffsets, []);
-	assert.deepEqual(loop('loopnez a2, 4200000f').unresolvedOffsets, [6]);
+	assert.deepEqual(loop('jx a9').unresolvedOffsets, [6, 9]);
 });
 
 test('Xtensa callx attribution follows code addresses through their own spill slots only', () => {

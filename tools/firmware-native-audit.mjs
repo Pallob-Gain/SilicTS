@@ -1,7 +1,8 @@
 // SilicTS host-side native helper audit. Project license not selected.
 // The IR identifies sites. The ELF independently identifies retained functions
 // and direct call edges after inlining. Neither set measures execution frequency.
-import { collectTransfers } from './firmware-xtensa-transfers.mjs';
+import { linkedHardwareLoops } from './firmware-hardware-loops.mjs';
+import { checkHardwareLoops, collectTransfers } from './firmware-xtensa-transfers.mjs';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, rmdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -114,7 +115,7 @@ function unionBytes(ranges) {
 // Bounded objdump requests avoid reading the entire IDF image or overflowing
 // the host tool's output buffer. Resolve indirect windowed calls only
 // when every incoming path proves the same target.
-function inspectCalls(owners, targets, dump, linked) {
+function inspectCalls(owners, targets, dump, linked, loopFunctions) {
 	const ranges = [...owners.values()].sort((a, b) => a.start - b.start);
 	for (let i = 0; i < ranges.length;) {
 		let next = i + 1;
@@ -134,7 +135,9 @@ function inspectCalls(owners, targets, dump, linked) {
 			lines.get(index).push(line);
 		}
 		for (let j = i; j < next; j++) {
-			const range = ranges[j];
+			const range = ranges[j], [{ symbol }] = range.bodies;
+			if (!loopFunctions.has(symbol) && checkHardwareLoops(lines.get(j) ?? [], symbol))
+				throw new Error('Unrecorded hardware loop in ' + symbol);
 			for (const { at, dest } of collectTransfers(lines.get(j) ?? [], range.start, range.stop)) {
 				const targetsAt = targets.get(dest);
 				for (const body of range.bodies) {
@@ -154,7 +157,8 @@ function inspectCalls(owners, targets, dump, linked) {
 
 // nm -C -S lists aliases separately. Count each byte once per category,
 // and do not attribute an ambiguous target to either aliased helper.
-export function firmwareNativeAudit(llvm, symbols, dump) {
+// `loopFunctions` names the functions built with hardware loops, if any.
+export function firmwareNativeAudit(llvm, symbols, dump, loopFunctions) {
 	const { bodies, helpers, linked } = collectIr(llvm);
 	const owners = new Map(), targets = new Map(), runtime = [], retained = [];
 	for (const line of symbols.split(/\r?\n/)) {
@@ -180,7 +184,7 @@ export function firmwareNativeAudit(llvm, symbols, dump) {
 		owner.bodies.push(body);
 	}
 	if (!owners.size) throw new Error('No linked AOT bodies for native helper audit');
-	inspectCalls(owners, targets, dump, linked);
+	inspectCalls(owners, targets, dump, linked, new Set(loopFunctions));
 	const totals = { generatedBytes: unionBytes([...owners.values()]), helperBytes: unionBytes(retained),
 		rustRuntimeBytes: unionBytes(runtime), irGapSites: 0, linkedGapSites: 0, unresolvedTransfers: 0 };
 	for (const body of Object.values(bodies)) {
@@ -193,16 +197,16 @@ export function firmwareNativeAudit(llvm, symbols, dump) {
 		for (const [name, refs] of Object.entries(body.calls))
 			if (helpers[name].stage) totals.linkedGapSites += refs.linkedOffsets.length;
 	}
-	return { version: 1, totals, helpers, bodies };
+	return { version: 1, totals, ...(loopFunctions && { hardwareLoops: linkedHardwareLoops(loopFunctions, symbols, dump) }), helpers, bodies };
 }
 
 // The host invokes the same Xtensa tools during construction and verification.
-export function inspectNativeAudit(llvm, elf, inspect) {
+export function inspectNativeAudit(llvm, elf, inspect, loopFunctions) {
 	const symbols = inspect('nm', ['-C', '-S', '--defined-only', elf]);
 	const audit = file => firmwareNativeAudit(llvm, symbols, (start, stop) => inspect('objdump', [
 		'-d', '--no-show-raw-insn', '--start-address=0x' + start.toString(16),
 		'--stop-address=0x' + stop.toString(16), file,
-	]));
+	]), loopFunctions);
 	try {
 		return audit(elf);
 	} catch (error) {

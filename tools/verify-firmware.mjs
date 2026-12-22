@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { resolve, dirname, join, basename } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { ensureEspTools } from './setup-esp.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
@@ -316,12 +317,14 @@ export async function verifyFirmware(directory,tools) {
 			validateFirmwareInstructionCount(firmwareManifestOwnerTurn(manifest,description),llvm,registration);
 			aotReachability=validateLinkedAotReachability(llvm,registration,symbols);
 			const inspect=(tool,args)=>run(join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,tool+'$1')),args,tools.env);
-			const report=inspectNativeAudit(llvm,join(directory,'firmware.elf'),inspect);
+			const loops=manifest.hardwareLoops;
+			const report=inspectNativeAudit(llvm,join(directory,'firmware.elf'),inspect,loops&&Object.keys(loops.functions??{}));
+			check(isDeepStrictEqual(loops,report.hardwareLoops),'Hardware loop record differs from the linked firmware');
 			const saved=await readFile(await assertFirmwareOutputPath(directory,join(directory,helperReportFile)),'utf8');
 			nativeAudit=validateNativeAudit(manifest.nativeAudit,report,saved);
 		}
 	}
-	if(!nativeAudit)check(manifest.nativeAudit===undefined,'Unexpected native helper audit for firmware without typed AOT');
+	if(!nativeAudit)check(manifest.nativeAudit===undefined&&manifest.hardwareLoops===undefined,'Unexpected native helper audit for firmware without typed AOT');
 	let integerLoops;
 	if(manifest.mode==='aot'&&nativeDispatch==='fast-only'&&aotAbiVersion===TYPED_AOT_ABI_VERSION)integerLoops=await verifyIntegerLoops(directory,manifest,description,symbols);
 	else {

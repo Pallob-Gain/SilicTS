@@ -1,0 +1,92 @@
+// SilicTS zero-overhead loops in the application object. Project license not selected.
+// `--hardware-loops on` lets LLVM lower counted loops without calls to the
+// Xtensa loop option. Only the application object (generated bodies and the
+// inlined or retained prelude) is compiled this way. ESP-IDF saves LBEG, LEND
+// and LCOUNT in every interrupt and task switch frame.
+import { readFile, writeFile } from 'node:fs/promises';
+import { checkHardwareLoops } from './firmware-xtensa-transfers.mjs';
+
+export function hardwareLoopsEnabled(value, mode) {
+	if (value === undefined) return false;
+	if (!['on', 'off'].includes(value)) throw new Error('--hardware-loops must be on or off');
+	if (mode !== 'aot') throw new Error('--hardware-loops requires --mode aot');
+	return value === 'on';
+}
+
+// Function bodies in GNU objdump -d output, in object order.
+function functions(disassembly) {
+	const bodies = [];
+	for (const line of disassembly.split(/\r?\n/)) {
+		const header = /^[\da-f]+ <(.+)>:$/i.exec(line);
+		if (header) bodies.push({ name: header[1], lines: [] });
+		else bodies.at(-1)?.lines.push(line);
+	}
+	return bodies;
+}
+const instruction = /^\s*([\da-f]+):\s+([\w.]+)/i;
+
+// Loops in object order whose first instruction crosses an aligned four-byte
+// fetch. A two-byte nop before the loop always moves it to a valid place.
+function crossing(disassembly) {
+	const found = [];
+	let count = 0;
+	for (const { lines } of functions(disassembly)) {
+		const code = lines.map(line => instruction.exec(line)).filter(Boolean);
+		for (const [i, [, , op]] of code.entries()) if (op.startsWith('loop')) {
+			const [, at, first] = code[i + 1] ?? [];
+			if (at === undefined || parseInt(at, 16) % 4 + (first.endsWith('.n') ? 2 : 3) > 4) found.push(count);
+			count++;
+		}
+	}
+	return { count, found };
+}
+
+/**
+ * Compile the application with hardware loops. The pinned LLVM does not always
+ * align the first loop instruction, so the assembly text gets a `nop.n` where
+ * the assembled object needs one. `compile(args)` runs clang with the target
+ * flags, `disassemble(file)` returns objdump -d text.
+ */
+export async function compileHardwareLoops({ flags, ir, assembly, object, compile, disassemble }) {
+	compile([...flags, '-mllvm', '--disable-xtensa-hwloops=false', '-x', 'ir', '-S', ir, '-o', assembly]);
+	for (let pass = 0; ; pass++) {
+		compile([...flags, '-fintegrated-as', '-x', 'assembler', '-c', assembly, '-o', object]);
+		const { count, found } = crossing(disassemble(object));
+		const text = await readFile(assembly, 'utf8'), starts = [...text.matchAll(/^\tloop\w*\t/gm)];
+		if (starts.length !== count) throw new Error('Hardware loops differ between assembly and object');
+		if (!found.length) return;
+		// Padding one loop moves the later loops of its function.
+		if (pass > count) throw new Error('Cannot align the hardware loops of the application');
+		let result = '', from = 0;
+		for (const loop of found) {
+			result += text.slice(from, starts[loop].index) + '\tnop.n\n';
+			from = starts[loop].index;
+		}
+		await writeFile(assembly, result + text.slice(from));
+	}
+}
+
+/** Names of the functions with hardware loops in an application object. */
+export function hardwareLoopFunctions(disassembly) {
+	return functions(disassembly).filter(({ name, lines }) => checkHardwareLoops(lines, name)).map(({ name }) => name);
+}
+
+/**
+ * Check and count the linked loops of the named functions. `symbols` is GNU
+ * nm -C -S --defined-only output and `dump(start, stop)` disassembles the ELF.
+ * The linker may drop unreferenced functions.
+ */
+export function linkedHardwareLoops(names, symbols, dump) {
+	const wanted = new Set(names), found = new Map();
+	for (const line of symbols.split(/\r?\n/)) {
+		const entry = /^\s*([\da-f]+)\s+([\da-f]+)\s+[TtWw]\s+(.+?)\s*$/i.exec(line);
+		if (!entry || !wanted.has(entry[3])) continue;
+		const start = parseInt(entry[1], 16), lines = dump(start, start + parseInt(entry[2], 16)).split(/\r?\n/);
+		if (!lines.some(line => instruction.test(line))) throw new Error('Missing linked application disassembly');
+		const loops = checkHardwareLoops(lines, entry[3]);
+		if (!loops || found.has(entry[3])) throw new Error('Ambiguous or missing hardware loops in ' + entry[3]);
+		found.set(entry[3], loops);
+	}
+	const functions = Object.fromEntries([...found].sort(([a], [b]) => a < b ? -1 : 1));
+	return { version: 1, loops: Object.values(functions).reduce((sum, count) => sum + count, 0), functions };
+}
