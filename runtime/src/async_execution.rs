@@ -630,23 +630,19 @@ impl Machine<'_> {
         // A resumed owner can repeatedly invoke a producer that only
         // sometimes suspends. Let the caller reuse one small suffix in
         // that case, without raising the cap recursively for child calls.
+        // A joined child can finish in this turn at any width. Its caller is
+        // an owner activation, so let its arena grow up to the recycled size.
         let shared_limit = if self.turn_jobs != 0 && self.resume != 0 && self.base_depth == 0 { 32 } else { 16 };
         let separate = asynchronous && target.registers > shared_limit
-            && !self.registers.fits_child(target.registers) && match target.fixed {
+            && !self.registers.fits_child(target.registers)
+            && !(joined && self.registers.keeps_child(target.registers)) && match target.fixed {
             Some(fixed) => !fixed.suspensions.is_empty(),
             #[cfg(not(target_os = "espidf"))]
             None => !target.suspension_masks.is_empty(),
             #[cfg(target_os = "espidf")]
             None => true,
         };
-        // A verified wide child must park before a normal return.
-        // Prefer an independently transferable allocation even when the
-        // caller already has room. A failed reservation consumes no roots.
-        let mut slots = Vec::new();
-        let dedicated = joined && flags & aot::SUSPENDING_ASYNC_CALL != 0 && target.registers > 32;
-        let shared = if separate || self.registers.is_empty()
-            || dedicated && slots.try_reserve_exact(target.registers).is_ok()
-        {
+        let shared = if separate || self.registers.is_empty() {
             None
         } else {
             self.registers.enter_callback(target.registers).ok()
@@ -655,6 +651,7 @@ impl Machine<'_> {
             let strings = Self::fill_call_registers(target, source, frame, captures, receiver, &mut values);
             (self.take_registers(), strings, Some(caller))
         } else {
+            let mut slots = Vec::new();
             slots.reserve_exact(target.registers);
             slots.resize_with(target.registers, || None);
             let strings = Self::fill_call_registers(
@@ -1890,7 +1887,7 @@ impl Machine<'_> {
                 self.invoke_inputs(callable, receiver, CallbackArgs::Owned(values))?
             }
             41 => {
-                let flags = b & (aot::PRIVATE_ASYNC_CALL | aot::SUSPENDING_ASYNC_CALL);
+                let flags = b & aot::PRIVATE_ASYNC_CALL;
                 let b = b & !flags;
                 let range = input_window(c)?;
                 if !self.functions[b].is_async {
@@ -3416,18 +3413,16 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
             }
             1 => {
                 // A prior synchronous call can leave enough room for a
-                // wide child. Exercise both that suffix and an owned frame.
+                // wide child. Exercise that suffix, one that grows the arena
+                // and the owned frame of a child that would outgrow it.
                 let m = &mut *ctx.cast::<Machine<'_>>();
-                if m.registers.len() == 29 {
+                if m.functions[1].registers == 54 {
                     let Ok((caller, _, _)) = m.registers.enter_callback(96) else { return TRAP; };
                     m.registers.leave(caller);
                     m.publish_invocation();
                 }
-                let flags = if m.functions[1].registers == 47 {
-                    PRIVATE_ASYNC_CALL | SUSPENDING_ASYNC_CALL
-                } else { PRIVATE_ASYNC_CALL };
                 if uvm_aot_tick(ctx, 0, 1) != OK
-                    || uvm_aot_async_call(ctx, 2, flags as u32 | 1, 1 << 16) != OK
+                    || uvm_aot_async_call(ctx, 2, PRIVATE_ASYNC_CALL as u32 | 1, 1 << 16) != OK
                     || uvm_aot_tick(ctx, 0, 2) != OK { return TRAP; }
                 let m = &*ctx.cast::<Machine<'_>>();
                 let jobs = &m.native.asynchronous;
@@ -3480,14 +3475,16 @@ fn private_join_uses_one_identity_until_the_child_needs_a_real_result() {
                 assert_eq!(profile.initial_sites()[2].1, None);
             } else {
                 assert_eq!(profile.initial_sites()[2].1, Some((1, 0)));
-                let (frame, unused) = if matches!(width, 47 | 48) { (separate, shared) } else { (shared, separate) };
+                let (frame, unused) = if width == 47 { (separate, shared) } else { (shared, separate) };
                 assert_eq!((frame.count, frame.later_ticks, unused.count), (1, 0, 0));
                 assert_eq!(frame.width, width as u64);
                 assert_eq!(frame.occupied, if width == 54 { 2 } else { 1 });
                 assert!(frame.capacity >= frame.width);
                 let bytes = if width == 54 {
                     2 * std::mem::size_of::<async_state::SavedSlot>()
-                } else if width > 32 || matches!(&input, Value::String(_)) {
+                } else if width == 48 {
+                    usize::from(matches!(&input, Value::String(_))) * std::mem::size_of::<async_state::SavedSlot>()
+                } else if width == 47 || matches!(&input, Value::String(_)) {
                     width * std::mem::size_of::<Option<Value>>()
                 } else { 0 };
                 assert_eq!(frame.saved_bytes, bytes as u64);
@@ -3544,6 +3541,10 @@ mod joined_turn {
         static TAKEN: Cell<usize> = const { Cell::new(0) };
         static TRACE: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
         static ROOT: RefCell<Option<Rc<RefCell<Value>>>> = const { RefCell::new(None) };
+        // Whether the arena already had room at each call of the caller, and
+        // whether each child then ran in it.
+        static ROOM: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+        static SHARED: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
     }
     const TRAP_NOW: u8 = 250;
     const CANCELLED_AWAIT: usize = 99;
@@ -3567,6 +3568,12 @@ mod joined_turn {
                 TRACE.with_borrow_mut(|trace| trace.push((id, pc, bytes, owners)));
             }
             let mode = MODE.get();
+            if (id, pc) == (1, 0) {
+                SHARED.with_borrow_mut(|frames| frames.push(m.registers.is_child()));
+            } else if id == 0 && i.opcode == 41 {
+                let room = m.registers.fits_child(m.functions[1].registers);
+                ROOM.with_borrow_mut(|calls| calls.push(room));
+            }
             let status = match i.opcode {
                 41 => {
                     let private = mode != Mode::Ordinary && id == 0;
@@ -3708,6 +3715,67 @@ mod joined_turn {
                 }
             }
         }
+    }
+
+    // Await a scalar, then join the same child four times. Return what each
+    // call found and where each child ran.
+    const CALLER: usize = 6;
+    fn child_frames(child: &[crate::Instruction], width: usize, jobs: u16) -> (Vec<bool>, Vec<bool>) {
+        let mut code = vec![op(42, 3, 0, 0)];
+        for _ in 0..4 { code.extend([op(41, 2, 1, 2 << 16), op(42, 3, 2, 0)]); }
+        code.push(op(16, 3, 0, 0));
+        let mut parent = function(code, CALLER);
+        parent.arity = 2;
+        parent.suspension_masks = [2, 4, 6, 8].map(|pc| SuspendMask { pc, first: 0, dead: 1 << 2 }).into();
+        let mut callee = function(child.to_vec(), width);
+        callee.arity = 2;
+        callee.suspension_masks = vec![SuspendMask { pc: 0, first: 0, dead: 1 }].into_boxed_slice();
+        let mut peer = function(vec![op(42, 0, 0, 0), op(16, 0, 0, 0)], 1);
+        peer.arity = 1;
+        let mut package = crate::tests::fixture();
+        package.functions = vec![parent, callee, peer];
+        for f in &mut package.functions { f.is_async = true; f.modern_values = true; }
+        let abi = unsafe { CompiledProgram::new(0, vec![run; 3]) };
+        ROOT.set(Some(Rc::new(RefCell::new(Value::Null))));
+        MODE.set(Mode::Taken);
+        JOBS.set(jobs);
+        TAKEN.set(0);
+        ROOM.with_borrow_mut(Vec::clear);
+        SHARED.with_borrow_mut(Vec::clear);
+        let (mut native, mut metrics) = (NativeState::default(), Metrics::default());
+        execute_arguments(&package.functions, 0, &[Value::Number(7.), Value::Bool(true)], &[], &[],
+            &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi)).unwrap();
+        let mut polls = 0;
+        while !native.asynchronous.tasks.is_empty() {
+            polls += 1;
+            assert!(polls < 32);
+            poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
+        }
+        ROOT.set(None);
+        (ROOM.take(), SHARED.take())
+    }
+
+    #[test]
+    fn a_joined_child_shares_its_callers_arena_up_to_the_recycled_size() {
+        let ready = [op(42, 2, 0, 0), op(16, 2, 0, 0)];
+        let most = Registers::JOB_SLOT_LIMIT - CALLER;
+        for width in [4, 32, 33, 40, most] {
+            // While the caller keeps its turn, only the first call grows
+            // the arena. With one job per turn it parks after every child.
+            let (room, shared) = child_frames(&ready, width, 0);
+            assert_eq!((shared, TAKEN.get()), (vec![true; 4], 4), "{width} slots");
+            assert_eq!(room[1..], [true; 3], "{width} slots");
+            assert_eq!(child_frames(&ready, width, 1).1, [true; 4], "{width} slots");
+        }
+        // No job may pass on a larger arena, so do not grow it.
+        assert_eq!(child_frames(&ready, most + 1, 0), (vec![false; 4], vec![false; 4]));
+        assert_eq!(TAKEN.get(), 4);
+
+        // The operand is pending, so the first child parks out of the arena.
+        // Its peer's Promise keeps the later calls from joining.
+        let waits = [op(41, 3, 2, 1 << 16), op(42, 2, 3, 0), op(16, 2, 0, 0)];
+        let (_, shared) = child_frames(&waits, 40, 0);
+        assert_eq!((shared, TAKEN.get()), (vec![true, false, false, false], 0));
     }
 
     #[test]

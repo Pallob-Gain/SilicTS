@@ -223,6 +223,11 @@ impl Registers {
         self.slots.capacity() - self.slots.len() >= len
     }
 
+    /// The next job may reuse the arena after it has grown for this frame.
+    pub(super) fn keeps_child(&self, len: usize) -> bool {
+        self.slots.len() + len <= Self::JOB_SLOT_LIMIT
+    }
+
     pub(super) fn is_child(&self) -> bool {
         self.base != 0
     }

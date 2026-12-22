@@ -2558,9 +2558,6 @@ operation!(uvm_aot_invoke, 40);
 /// Fixed AOT only. The next instruction awaits the fresh result
 /// and the verifier kills that register at the suspension.
 pub const PRIVATE_ASYNC_CALL: usize = 1 << 31;
-/// Fixed opcode 41 placement hint, valid only alongside PRIVATE_ASYNC_CALL.
-/// The verified wide child crosses an await before any normal return.
-pub const SUSPENDING_ASYNC_CALL: usize = 1 << 30;
 operation!(uvm_aot_async_call, 41);
 /// Private fixed-code operand. A decline must leave the continuation untouched:
 /// the caller still has native locals to spill before the ordinary c=0 await.

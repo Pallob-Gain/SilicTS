@@ -546,7 +546,7 @@ restored register base after every transfer and before any native access.
 
 In a fixed native call to opcode 41, bit 31 of the function operand
 marks an immediately awaited async result. The actual target index
-occupies the low 30 bits. The emitter requires the verified suspension
+occupies the low 31 bits. The emitter requires the verified suspension
 mask to kill the result at that await, including paths back through a
 loop. Neither instruction may have a handler. The bit is internal to
 the generated code. It never appears in a package. A callee need not
@@ -555,15 +555,13 @@ use even if the callee returns synchronously. The stored scalar bits
 survive handoff. Numeric comparison still follows the ordinary floating
 rules, including unequal NaNs and equal positive and negative zero.
 
-Bit 30 is an optional placement hint valid only with bit 31. Only
-fixed fast-only code emits it. A verified async child wider than 32
-slots must reach an await before every reachable normal return, including
-returns along pre-await handler edges. The child can then start in a
-right-sized frame that transfers directly on a ready suspension. A
-failed reservation leaves argument owners intact and still allows a
-shared suffix. The hint grants no permission to skip a suspension,
-release or scheduler check. Vacant parent storage may pass to a child
-only if the entire allocation fits the existing 2 KiB job limit.
+A joined child of any width can return in its caller's turn. It extends
+the caller's register arena if the arena has room or stays within the
+2 KiB limit for an arena that one job may leave to the next. A larger
+child that can suspend gets a right-sized frame of its own. A child that
+parks moves only its live slots out of a shared arena. Vacant parent
+storage may pass to a child only if the entire allocation fits the same
+limit. Placement never changes a suspension, release or scheduler check.
 
 The owner can reserve a single private completion when its own pending
 Promise is the sole registry entry and no other job can observe the
