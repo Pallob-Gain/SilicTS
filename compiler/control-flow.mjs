@@ -630,12 +630,19 @@ export class ControlFlowLanguage {
 		const absent = elements.some(item => checker.isTypeAssignableTo(missing,
 			item.flags & ts.TypeFlags.TypeParameter ? checker.getBaseConstraintOfType(item) ?? missing : item));
 		if (absent) return { absent };
-		const reps = new Set(elements.map(item => {
-			const kind = primitiveLanguage.typeKind(item);
-			return kind ? kind === 10 ? REP.NUMBER : REP.U8 + kind - 1 :
-				item === checker.getBooleanType() ? REP.BOOL : undefined;
-		}));
+		const reps = new Set(elements.map(item => this.scalarRep(item)));
 		return { absent, rep: reps.size === 1 ? [...reps][0] : undefined };
+	}
+	/** The exact representation of a Boolean or machine scalar type. */
+	scalarRep(type) {
+		const { checker, primitiveLanguage } = this.compiler, kind = primitiveLanguage.typeKind(type);
+		return kind ? kind === 10 ? REP.NUMBER : REP.U8 + kind - 1 : type === checker.getBooleanType() ? REP.BOOL : undefined;
+	}
+	elementScalar(type) {
+		const { checker } = this.compiler;
+		const item = checker.getIndexTypeOfType(type, ts.IndexKind.Number) ??
+			(checker.isArrayType(type) ? checker.getTypeArguments(type)[0] : undefined);
+		return item && this.scalarRep(item);
 	}
 	/** A name with one binding and no assignment keeps its value. */
 	boundOnce(node) {

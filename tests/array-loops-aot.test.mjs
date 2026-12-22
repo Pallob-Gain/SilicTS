@@ -126,7 +126,7 @@ test('a loop over a checked array type reads elements by index', () => {
 	assert.ok(!absent.some(isArray));
 	assert.equal(absent.filter(i => i.op === OP.SEQ_AT).length, 1);
 	// An array can carry its own iterator in a program that names the protocol.
-	assert.ok(operations(loop + 'function* one(): Generator<i32, void, void> { yield 1; } for (const x of one()) console.log(x, sum([2]));').some(isArray));
+	assert.ok(operations(loop + 'function* one(): Generator<i32, void, void> { yield 1; } const v: i32[] = [2]; for (const x of one()) console.log(x, sum(v), JSON.stringify(v));').some(isArray));
 	// JavaScript source has no checked element type.
 	assert.ok(operations(`import { join } from './join.js'; console.log(join(['a', 'b']));`,
 		{ 'join.js': '/** @param {string[]} v */ export function join(v) { let s = ""; for (const x of v) s += x; return s; }' }).some(isArray));

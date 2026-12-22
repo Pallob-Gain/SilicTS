@@ -23,6 +23,7 @@ import { RegExpLanguage } from './regexp.mjs';
 import { patternMember, sequenceAt, sequenceReference } from './sequence-at.mjs';
 import { machineListSites } from './typed-heap.mjs';
 import { emitNumberCallback, listCounter } from './number-map.mjs';
+import { emitArrayCallback } from './array-callbacks.mjs';
 import { lowerChain } from './optional-chains.mjs';
 import { optionalRead } from './optional-types.mjs';
 
@@ -770,6 +771,16 @@ export class LibraryLanguage {
 		fn.emit(OP.SEQ_OP, result, object, 0x10000 + value + 1, node);
 		return result;
 	}
+	/** The array that map or filter fills. A filter appends to an empty one. */
+	callbackResult(fn, name, length, node) {
+		const kind = this.machineLists?.lists.get(node);
+		const compact = kind !== undefined || this.compiler.typedHeap?.lists.has(node);
+		const size = compact && name === 'filter' ? fn.loadConstant({ primitive: 6, bits: '0' }, node) : length;
+		const result = kind ? this.op(fn, VALUE.PRIMITIVE_LIST, [fn.loadConstant({ primitive: kind, bits: '0' }, node), size], node, true) :
+			compact ? this.op(fn, VALUE.NUMBER_LIST, [size], node, true) : this.op(fn, VALUE.ARRAY, [], node);
+		if (!compact && name === 'map') this.op(fn, VALUE.SET, [result, fn.loadConstant('length', node), length], node);
+		return result;
+	}
 	arrayCallback(fn, name, object, args, node) {
 		if (name === 'reduce' && (this.machineLists?.listReductions.has(node) || this.compiler.typedHeap?.listReductions.has(node))) {
 			this.use(fn, node);
@@ -791,15 +802,13 @@ export class LibraryLanguage {
 		if (predicate !== undefined || name === 'map' && (this.machineLists?.listMaps.has(node) || this.compiler.typedHeap?.listMaps.has(node))) {
 			const length = fn.register(node);
 			fn.emit(OP.SEQ_OP, length, object, 0);
-			const kind = this.machineLists?.lists.get(node);
-			const compact = kind !== undefined || this.compiler.typedHeap?.lists.has(node);
-			// A filter starts empty and appends only matching elements.
-			const size = compact && name === 'filter' ? fn.loadConstant({ primitive: 6, bits: '0' }, node) : length;
-			const result = kind ? this.op(fn, VALUE.PRIMITIVE_LIST, [fn.loadConstant({ primitive: kind, bits: '0' }, node), size], node, true) :
-				compact ? this.op(fn, VALUE.NUMBER_LIST, [size], node, true) : this.op(fn, VALUE.ARRAY, [], node);
-			if (!compact && name === 'map') this.op(fn, VALUE.SET, [result, fn.loadConstant('length', node), length], node);
-			return emitNumberCallback(fn, object, node, length, result, predicate ?? this.machineLists?.listMaps.get(node));
+			return emitNumberCallback(fn, object, node, length, this.callbackResult(fn, name, length, node),
+				predicate ?? this.machineLists?.listMaps.get(node));
 		}
+		const body = args[0] && ts.skipParentheses(args[0]);
+		const inline = body && this.compiler.asyncLanguage.inlineCall(body) === node;
+		if (inline || this.machineLists?.listCalls.has(node))
+			return emitArrayCallback(this, fn, name, object, node, inline ? body : undefined, this.machineLists?.steady.has(node));
 		if(args.length<1||args.length>2||args.some(ts.isSpreadElement))fn.fail(node,`Array.${name} requires a callback and an optional second argument`);
 		const callback=fn.expression(args[0]),extra=args[1]?fn.expression(args[1]):this.undefined(fn,node);
 		let helper=this.arrayHelpers.get(name);

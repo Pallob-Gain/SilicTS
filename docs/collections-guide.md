@@ -63,11 +63,37 @@ const total = samples.map((x, i) => x * 2 + i)
 console.log(total, alias.at(-1)); // 26 4
 ```
 
-The storage proof requires `const` bindings for the list and each alias. The
-contents can change. An escape to an unknown caller, an unsupported operation
-on any alias, a cast, a non-numeric element or a sparse literal can keep the
-array on general storage. Typed arrays, `PackedArray` and `Buffer` have their
-own representations.
+The storage proof covers the whole program. A list may pass through variables,
+parameters, return values, captures, class fields and object fields:
+
+```ts
+class Buffered {
+    private readonly values: i32[] = [];
+    add(value: i32): void { this.values.push(value); }
+    all(): i32[] { return this.values; }
+}
+function largest(list: i32[]): i32 {
+    let best: i32 = 0;
+    for (const value of list) if (value > best) best = value;
+    return best;
+}
+const input = new Buffered();
+input.add(7);
+console.log(largest(input.all()), largest([3, 9, 4])); // 7 9
+```
+
+All places that can hold the same list form one set. Every literal and result
+that can reach the set must have elements of one numeric type, and every use in
+it must be a supported operation. One other use keeps ordinary storage for the
+whole set. Such uses include `JSON.stringify` and `JSON.parse`, spread, a cast,
+a call whose target is not known, and native or worker calls. Typed arrays,
+`PackedArray` and `Buffer` have their own representations.
+
+Lists of records use the same analysis. If all object literals that can reach
+the set have the same scalar fields in the same order, the records keep one
+checked layout, and `list[i].x` in another function reads the field directly.
+A record with a string or object field keeps an ordinary object, whose fields
+are found by position.
 
 | Operation | Behavior on the specialized path |
 | --- | --- |
@@ -76,12 +102,27 @@ own representations.
 | `items.length` | Assignment can truncate the list. Increasing length to create holes fails. |
 | `push` and `pop` | A single numeric push can take a direct register operand. `items.pop() ?? 0` can combine the pop and literal fallback. |
 | Synchronous `for...of` | The loop reads length again each iteration, so an append or truncation through an alias remains visible. |
-| `map` and `reduce` | Eligible arithmetic arrows run directly in the loop. Each operation snapshots length once. |
+| `forEach`, `map`, `filter`, `find`, `findIndex`, `some`, `every` and `reduce` | An arrow function written in the call runs directly in the loop. Each operation snapshots length once. |
+
+### Array callbacks
+
+An arrow or function expression written directly in one of these calls runs
+inside the calling function, for any array and also with several statements,
+`return` and captured variables. A variable that only such callbacks capture
+stays an ordinary local, so `list.forEach(x => { total += x; })` costs the same
+as a loop. The callback stays a function if it is `async`, a generator or named,
+uses `this` parameters, `arguments`, default, optional or rest parameters,
+contains a function or class declaration or JSX, or is very long. A named
+function passed as the callback is called once per element.
+
+The operation reads the length once. An element that the callback removes
+before its turn is skipped by all methods except `find` and `findIndex`, which
+see `undefined` for it. A same-kind `map` over a compact list still produces a
+compact list if every use of the result allows it.
 
 The [callback analysis](../compiler/number-map.mjs) accepts short expression
 arrows over ordinary numeric parameters and literals using `+`, `-`, `*`,
-`/` and `%`. Compatible `filter`, `some`, `every`, `find` and `findIndex` predicates
-also qualify. Captures and effects can keep normal callback handling.
+`/` and `%`. These run without any call or check per element.
 Seeded reduction evaluates the seed once before reading length and returns
 it unchanged on an empty list. A same-kind seedless reduction starts from
 the first element and still fails on an empty list.

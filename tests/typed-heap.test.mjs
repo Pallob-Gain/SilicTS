@@ -990,7 +990,7 @@ test('dense number map inlines pure arithmetic, snapshots once and sizes a separ
 	await checkOutput(t, result.binary, ['1 23 29 5 8 -1 -2.5 -4', '0']);
 });
 
-test('dense number map preserves ordinary escaping results and excludes callbacks that observe the source', async t => {
+test('dense number map preserves ordinary escaping results and callbacks that change the source', async t => {
 	const result = compile(`
 		const scaled = [1, 2, 3].map((v, i) => v * 10 + i);
 		console.log(scaled.join(','), scaled.length);
@@ -1002,8 +1002,9 @@ test('dense number map preserves ordinary escaping results and excludes callback
 		});
 		console.log(source.length, mapped.length, mapped.join(','));
 	`);
-	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.PRIMITIVE_LIST).length, 1);
-	assert.ok(result.all.some(i => i.op === OP.INVOKE_METHOD));
+	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.PRIMITIVE_LIST).length, 2);
+	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.ARRAY).length, 2);
+	assert.ok(!result.all.some(i => i.op === OP.INVOKE_METHOD));
 	await checkOutput(t, result.binary, ['10,21,32 3', '6 3 2,4,12']);
 });
 
@@ -1016,7 +1017,7 @@ test('dense number map can read the current element through the callback source'
 	await checkOutput(t, result.binary, ['2,4']);
 });
 
-test('dense number map requires a closed source and a bounded capture-free number expression', () => {
+test('number maps keep ordinary results that escape and call a callback that takes a this value', () => {
 	const result = compile(`
 		const offset = 4;
 		const a = [1, 2]; console.log(a.map(x => x + offset).join(','));
@@ -1026,8 +1027,9 @@ test('dense number map requires a closed source and a bounded capture-free numbe
 		const e = [1, 2]; console.log(e.map(x => u8(x)).join(','));
 		const f = [1, 2]; console.log(f.map((x: int): int => x + 1, {}).join(','));
 	`);
-	assert.ok(!result.all.some(i => i.op === OP.VALUE_OP && [VALUE.NUMBER_LIST, VALUE.PRIMITIVE_LIST].includes(i.b)));
-	assert.ok(result.all.some(i => i.op === OP.INVOKE_METHOD));
+	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.PRIMITIVE_LIST).length, 5);
+	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.ARRAY).length, 7);
+	assert.equal(result.all.filter(i => i.op === OP.INVOKE_METHOD).length, 1);
 });
 
 test('compact number storage requires a closed set of array uses, including every alias', () => {
@@ -1035,13 +1037,9 @@ test('compact number storage requires a closed set of array uses, including ever
 	assert.equal(lists('const a: f64[] = [1, 2]; const b = a; b.push(3); console.log(a[0], b.pop());'), 1);
 	for (const source of [
 		'const a: f64[] = [1, 2]; const alias = a; console.log(JSON.stringify(alias));',
-		'const a: f64[] = []; const wrapped = {a}; console.log(wrapped.a.length);',
 		'const a = [1, 2]; const b = a; console.log(b.join(" "));',
-		'const a: f64[] = []; function f(values: f64[]) { values.push(2); } f(a);',
-		'const a: f64[] = []; let b = a; b = [2]; console.log(b[0]);',
 		'const a = ["x", "y"]; console.log(a[0]);',
-		'const a = [1, 2]; console.log(a?.length);',
-		'const a: f64[] = []; function get() { return a; } console.log(get().length);'
+		'const a = [1, 2]; console.log(a?.length);'
 	]) assert.equal(lists(source), 0, source);
 	const { body, all } = inspect(compileFileArtifact('examples/benchmark/main.ts', { packageVersion: 40 }));
 	// Each int list includes a type exemplar. The measured map also supplies the output length.
