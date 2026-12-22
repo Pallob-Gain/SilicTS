@@ -92,6 +92,44 @@ test('captures and arguments share the limit of 32 slots', () => {
 	assert.throws(() => compile(source(29, 4)), /at most 32 parameters and captured variables combined/);
 });
 
+// Helpers with different argument types over the same captured variables. No
+// two argument windows match, so each call needs slots of its own.
+function crowded(helpers) {
+	const captured = Array.from({ length: 8 }, (_, i) => 'v' + i), types = ['i32', 'f64', 'string'], values = ['2', '0.5', "'s'"];
+	const shapes = Array.from({ length: helpers }, (_, i) => [0, 1, 2].map(k => Math.floor(i / 3 ** k) % 3));
+	return `
+		${captured.map((name, i) => `let ${name}: i32 = ${i};`).join(' ')}
+		function apart(by: i32): i32 { v0 += by; return v0; }
+		function other(): i32 { return apart(1) + apart(2); }
+		${shapes.map((shape, i) => `function h${i}(${shape.map((type, k) => `p${k}: ${types[type]}`).join(', ')}): string { ${
+			captured.map(name => name + '++;').join(' ')} return ${[...captured, 'p0', 'p1', 'p2'].join(" + ',' + ")}; }`).join('\n\t\t')}
+		${shapes.map((shape, i) => `console.log(h${i}(${shape.map(type => values[type]).join(', ')}));`).join('\n\t\t')}
+		console.log(other());`;
+}
+const crowdedLogs = helpers => {
+	const logs = Array.from({ length: helpers }, (_, i) => [...Array.from({ length: 8 }, (_, k) => k + i + 1),
+		...[0, 1, 2].map(k => ['2', '0.5', 's'][Math.floor(i / 3 ** k) % 3])].join());
+	return [...logs, String(helpers + 1 + helpers + 3)];
+};
+
+test('a caller that would exceed the register limit keeps closures for its helpers', () => {
+	const few = compile(crowded(9)), many = compile(crowded(27));
+	for (const name of ['h0', 'h8']) {
+		assert.equal(few.uses(name, OP.CALL), 1, name);
+		assert.equal(few.uses(name, OP.CLOSURE), 0, name);
+		assert.equal(many.uses(name, OP.CALL), 0, name);
+		assert.equal(many.uses(name, OP.CLOSURE), 1, name);
+	}
+	// A helper that only another function calls is not affected.
+	assert.equal(many.uses('apart', OP.CALL), 2);
+	assert.equal(many.uses('apart', OP.CLOSURE), 0);
+	// Without helpers to change, the limit is still an error.
+	const lines = Array.from({ length: 260 }, (_, i) => `const n${i} = value + ${i};`);
+	assert.throws(() => compile(`function wide(value: i32): i32 { ${lines.join(' ')} let sum: i32 = 0;
+		for (let i = 0; i < 2; i++) sum += ${lines.map((_, i) => 'n' + i).join(' + ')}; return sum; }\nconsole.log(wide(1));`),
+		/'wide' needs \d+ registers after register allocation; the limit is 256/);
+});
+
 function run(executable, args) {
 	const result = spawnSync(executable, args, { cwd: root, windowsHide: true, encoding: 'latin1', input: 'quit\n', timeout: 20000 });
 	assert.equal(result.error, undefined, result.error?.message);
@@ -149,6 +187,22 @@ test('direct calls read each captured variable like the closure did', async t =>
 		assert.deepEqual(replies.flatMap(state => state.logs), ['y1,7,7', 'z8,8,9 y,z', '20 16 -1 z2 216',
 			'216 z20,0,216', '217 z21,1,217', '219 z22,2,219', 'later 220 z2']);
 	}
+	// Argument windows share slots. With 250 calls every other value does too.
+	for (const calls of [62, 250]) {
+		const replies = await compare(`
+			class Item { label: string = 'q'; count: i32 = 1; }
+			const item = new Item();
+			let log = '', last = '';
+			function put(text: string): string { log = (log.length > 40 ? '' : log) + text + item.count; item.count++; return log; }
+			${Array.from({ length: calls }, () => 'last = put(item.label);').join('\n\t\t\t')}
+			console.log(last, item.count);
+		`);
+		let log = '';
+		for (let i = 1; i <= calls; i++) log = (log.length > 40 ? '' : log) + 'q' + i;
+		assert.deepEqual(replies.flatMap(state => state.logs), [`${log} ${calls + 1}`]);
+	}
+	const closures = await compare(crowded(27));
+	assert.deepEqual(closures.flatMap(state => state.logs), crowdedLogs(27));
 	// A call that runs before the declaration still fails at the callee's
 	// first read, with the same report as through a closure.
 	const early = keep => `

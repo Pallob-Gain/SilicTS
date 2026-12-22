@@ -191,7 +191,9 @@ captures as the leading arguments of `CALL`. A variable that can change is
 passed as its cell, so argument evaluation and the callee see one storage.
 Captures and parameters share the limit of 32 slots. A function that is
 exported, stored or compared, or that has an optional, default or rest
-parameter, keeps its closure and its opaque signature.
+parameter, keeps its closure and its opaque signature. So does every such
+function that is called from a function which would otherwise need more than
+256 registers.
 
 Eligible records and class instances use a fixed field layout. The stored
 width includes conversions at the assignment site, including shorthand

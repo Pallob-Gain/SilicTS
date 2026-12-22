@@ -142,6 +142,9 @@ export function moduleOwner(compiler, root, pending, sites, uses, { inner, outer
 	if (direct) return { direct, copied };
 }
 
+/** Names a module function alike in every compilation of the same sources. */
+export const helperKey = declaration => declaration.getSourceFile().fileName + ':' + declaration.pos;
+
 // Grouped class proofs may cover several independent allocations. Publishing
 // capture and startup plans therefore requires a separate proof per owner.
 // The direct call prefix carries the same rooted reference as a closure.
@@ -220,7 +223,7 @@ export function machineModuleOwners(compiler, uses, copiedCaptures, { inner, out
 		if (!fn || !ts.isFunctionDeclaration(fn) || !ts.isSourceFile(fn.parent) || !fn.body ||
 			!fn.name || fn.asteriskToken || fn.typeParameters || symbol.declarations?.length !== 1 ||
 			fn.modifiers?.some(modifier => modifier.kind !== K.AsyncKeyword) ||
-			compiler.asyncLanguage.namedValues.has(fn) ||
+			compiler.asyncLanguage.namedValues.has(fn) || compiler.closedHelpers.has(helperKey(fn)) ||
 			fn.parent.statements.some(item => ts.isExportDeclaration(item) || ts.isExportAssignment(item)) ||
 			fn.parameters.some(p =>
 				!ts.isIdentifier(p.name) || p.name.text === 'this' || p.initializer || p.questionToken || p.dotDotDotToken)) continue;

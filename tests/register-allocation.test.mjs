@@ -164,6 +164,63 @@ test('scalar argument windows share slots only when a function would exceed the 
 	assert.deepEqual((await execute(runtime, [large.file])).logs, [expected(150), 'done']);
 });
 
+test('calls that pass captured cells and managed values reuse one argument window', async () => {
+	const source = calls => `
+		class Item { label: string = 'q'; count: i32 = 1; }
+		const item = new Item();
+		let log = '', last = '';
+		function put(text: string): string { log = (log.length > 40 ? '' : log) + text + item.count; item.count++; return log; }
+		${Array.from({ length: calls }, () => 'last = put(item.label);').join('\n\t\t')}
+		console.log(last, item.count);
+		console.log('done');`;
+	const slots = calls => compile(source(calls)).counts.find(item => item.name === 'startup').allocated;
+	// Each field read keeps a slot, but no call adds a window of its own.
+	const few = slots(20), many = slots(60);
+	assert.ok(many - few <= 40 && many <= 80, `${few} and ${many}`);
+	const run = async calls => {
+		let log = '';
+		for (let i = 1; i <= calls; i++) log = (log.length > 40 ? '' : log) + 'q' + i;
+		const { file, counts } = compile(source(calls));
+		assert.ok(counts.find(item => item.name === 'startup').allocated <= 256);
+		assert.deepEqual((await execute(runtime, [file])).logs, [`${log} ${calls + 1}`, 'done']);
+	};
+	await run(62);
+	// Here even the field reads have to share slots.
+	await run(300);
+});
+
+test('argument windows of different types never share a slot', async () => {
+	// A slot for two types would lose both, and with them the signatures. The
+	// larger program also shares scalar slots to stay below the limit.
+	for (const rows of [20, 80]) {
+		const source = `
+			interface Point { x: i32; }
+			let seen = 0;
+			function text(value: string): string { seen++; return value + seen; }
+			function point(value: Point): i32 { seen++; return value.x + seen; }
+			function wide(value: f64): f64 { seen++; return value / 2 + seen; }
+			function either(value: string | null): string { seen++; return (value ?? 'none') + seen; }
+			${Array.from({ length: rows }, (_, i) => `console.log(text('t'), point({ x: ${i} }), wide(${i}.5), either(${i % 2 ? 'null' : "'e'"}));`).join('\n\t\t\t')}
+			console.log('done');`;
+		const { file, counts } = compile(source);
+		assert.ok(counts.find(item => item.name === 'startup').allocated <= 256);
+		const binary = readFileSync(file), types = new Map();
+		let at = packageSections(binary).signatures;
+		for (const { name } of counts) {
+			const arity = binary[at];
+			types.set(name, Array.from({ length: arity }, (_, i) => binary.readUInt16LE(at + 4 + 2 * i)));
+			at += 4 + 2 * arity;
+		}
+		assert.deepEqual(types.get('text'), [REP.DYN, REP.STRING]);
+		assert.deepEqual(types.get('wide'), [REP.DYN, REP.NUMBER]);
+		assert.ok(types.get('point')[1] >= 0x8000);
+		const expected = [];
+		let seen = 0;
+		for (let i = 0; i < rows; i++) expected.push([`t${++seen}`, i + ++seen, (i + 0.5) / 2 + ++seen, (i % 2 ? 'none' : 'e') + ++seen].join(' '));
+		assert.deepEqual((await execute(runtime, [file])).logs, [...expected, 'done']);
+	}
+});
+
 test('a function with more than 256 virtual registers compiles after allocation', async () => {
 	// Dynamic temporaries die at the end of each statement and share registers.
 	// Each UVM40 length is an i32 with its own scalar slot. Keep that

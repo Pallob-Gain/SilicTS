@@ -13,6 +13,7 @@ import { callWithCallback } from './private-callbacks.mjs';
 import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
 import { pruneLoweredProgram } from './reachability.mjs';
 import { directProperties } from './direct-properties.mjs';
+import { helperKey } from './module-owners.mjs';
 import { inlineGuardedReference } from './guarded-references.mjs';
 import { inlineLiteralLength } from './literal-length.mjs';
 import { bindTemporary, inlineTemporary } from './temporary-records.mjs';
@@ -80,8 +81,24 @@ function throwSourceDiagnostics(diagnostics) {
 	}).join('\n'));
 }
 
-export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion = MACHINE_PACKAGE_VERSION, numerics = 'machine', sdkDirectory: directory,
-	projectRoot, numericWarnings, warningsAsErrors } = {}) {
+export function compileSourceArtifact(source, options) {
+	// Captures passed as leading arguments make the argument windows of a
+	// caller longer. When one no longer fits its frame, compile once more with
+	// closures for the private helpers it calls. Each round adds a helper.
+	const closed = new Set();
+	for (;;) {
+		const crowded = new Set();
+		try { return compileProgram(source, options, closed, crowded); }
+		catch (error) {
+			const known = closed.size;
+			for (const helper of crowded) closed.add(helper);
+			if (closed.size === known) throw error;
+		}
+	}
+}
+
+function compileProgram(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion = MACHINE_PACKAGE_VERSION, numerics = 'machine', sdkDirectory: directory,
+	projectRoot, numericWarnings, warningsAsErrors } = {}, closedHelpers, crowdedHelpers) {
 	if (packageVersion !== MACHINE_PACKAGE_VERSION)
 		throw new Error(`Package version must be ${MACHINE_PACKAGE_VERSION}. Rebuild from source with the current compiler.`);
 	assets = assetMode(assets);
@@ -180,6 +197,7 @@ export function compileSourceArtifact(source, { fileName = 'app.tsx', files = {}
 	compiler.sourceMap = new SourceMapCollector(lowered.keys());
 	compiler.prune = prune !== false;
 	compiler.packageVersion = packageVersion;
+	Object.assign(compiler, { closedHelpers, crowdedHelpers });
 	compiler.resources = publicResources(publicDir, assets);
 	if (compiler.resources.length) {
 		compiler.minimumVersion = Math.max(compiler.minimumVersion, 15);
@@ -1048,6 +1066,7 @@ class BootstrapCompiler extends Compiler {
 				: callee.captureSymbols.map(symbol => fn.localSymbol(symbol).register);
 			if (callee.moduleInputs) for (const slot of callee.moduleInputs) prefix.push(fn.viewArgument(slot, node));
 			callee.captureCount = 0;
+			if (cells) (fn.directHelpers ??= new Set()).add(helperKey(declaration));
 			const args = callee.recordSignature
 				? this.libraryLanguage.recordArguments(fn, node, callee.recordSignature)
 				: this.libraryLanguage.arguments(fn, node.arguments, declaration, node);

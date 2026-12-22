@@ -22,7 +22,7 @@
 
 import { CALL_DISCARD, OP, writes, writesA } from './opcodes.mjs';
 import { discardableResult, indirectEntries, markBoundaries, markBoxes, registerRepresentations, programTypes, REP } from './types.mjs';
-import { MACHINE_OP, MACHINE_PACKAGE_VERSION, checkMachineOperands, unaryMachineOp } from './numeric-bytecode.mjs';
+import { MACHINE_OP, MACHINE_PACKAGE_VERSION, RECORD_REP, checkMachineOperands, unaryMachineOp } from './numeric-bytecode.mjs';
 import { insertPolls } from './polls.mjs';
 import { fuseStringJoins } from './string-joins.mjs';
 import { foldRecordCopies, forwardOperands } from './scalar-copies.mjs';
@@ -40,6 +40,11 @@ const READS_A = new Set([2, 15, 16, 18, 19, 22, 27, 28, 39, 47, OP.UNWRAP, OP.FI
 const READS_B = new Set([3, 12, 13, 17, 23, 24, 25, 26, 30, 32, 4, 5, 6, 7, 8, 9, 10, 11, 31, 56,
 	38, 39, 40, 42, 43, 44, 45, 46, 50, 51, 52, 57, 58, 60, 63, OP.TAG_TEST, OP.BOX, OP.UNBOX, OP.FIELD_GET, OP.FIELD_SET, OP.SEQ_GET, OP.SEQ_SET, OP.SEQ_AT, OP.SEQ_OP]);
 const READS_C = new Set([4, 5, 6, 7, 8, 9, 10, 11, 31, 56, OP.SEQ_GET, OP.SEQ_SET, OP.SEQ_AT]);
+const DIRECT_CALLS = new Set([OP.CALL, OP.ASYNC_CALL, OP.GENERATOR_CALL]);
+// The field kind of FIELD_GET for a slot that holds any managed value.
+const TRACED_FIELD = 13;
+// The sharing class of `managedArguments`.
+const ARGUMENTS = 255;
 const WINDOWS = new Set([33, 35, 36, 40, 41, 53, 54, 55, 57, 58, 59, 61, 64, OP.STRUCT_NEW]);
 // Instructions with a normal successor and an exceptional edge to the handler.
 const CAUGHT = new Set([33, 40, 42, 43, 56, 57, 58, 61, 64]);
@@ -284,9 +289,11 @@ function defaultTests(code, arity, constants) {
  * one definition is always dynamic with an unknown range, so the register's
  * kind is Dynamic and its range Unknown however many values it holds. A
  * property read or indexed buffer read is typed from its uses, so it is
- * dynamic only while its register has no use requirement.
+ * dynamic only while its register has no use requirement. The read of a traced
+ * record field is dynamic as well, but its slot stays private except as an
+ * argument (`managedArguments`), so it counts only with `fields`.
  */
-function opaqueRegisters(code, registers, constants, info, required, arity) {
+function opaqueRegisters(code, registers, constants, info, required, arity, fields = false) {
 	const opaque = new Uint8Array(registers);
 	const tests = defaultTests(code, arity, constants);
 	for (let changed = true; changed;) {
@@ -300,6 +307,7 @@ function opaqueRegisters(code, registers, constants, info, required, arity) {
 			else if (opcode === 33) result = !info.kernel[b] && (!info.property[b] || !required[a]);
 			else if (guardedIndexRead(opcode, b)) result = !required[a];
 			else if (opcode === OP.BUFFER_OP) result = true;
+			else if (opcode === OP.FIELD_GET) result = fields && c >>> 16 === TRACED_FIELD;
 			else if (scalarWindow(opcode, b)) {
 				// Keep a possible Number result out of unrelated managed slots.
 				// Number and bitwise NOT use one operand. Binary ops use two.
@@ -312,6 +320,26 @@ function opaqueRegisters(code, registers, constants, info, required, arity) {
 		}
 	}
 	return opaque;
+}
+
+/**
+ * Outgoing arguments of direct calls that can only hold managed values. The
+ * call is their sole use and the AOT always types them as dynamic, so no fact
+ * depends on which call sites share the slot. A window reserves all its slots
+ * together: one private member would keep every call site's window apart.
+ */
+function managedArguments(code, registers, reps, constants, info, required, arity) {
+	const passed = new Uint8Array(registers), other = new Uint8Array(registers);
+	for (const instruction of code) {
+		const used = DIRECT_CALLS.has(instruction[0]) ? passed : other;
+		for (const register of reads(instruction)) used[register] = 1;
+	}
+	const dynamic = opaqueRegisters(code, registers, constants, info, required, arity, true);
+	return passed.map((used, register) => {
+		const rep = reps[register];
+		if (!used || other[register] || required[register] || numeric(rep) || rep === REP.BOOL) return 0;
+		return dynamic[register] || rep === REP.STRING || rep === REP.NULL || rep === REP.UNDEFINED || rep >= RECORD_REP ? 1 : 0;
+	});
 }
 
 /**
@@ -335,7 +363,7 @@ function guardedRegisters(code, registers, arity, info) {
  * Allocate one function. Returns the physical register count and the renamed
  * instructions and handler registers, or undefined to keep the virtual layout.
  */
-export function allocateFunction(fn, compiler, info = information(compiler), splitReads = true, tight = false) {
+export function allocateFunction(fn, compiler, info = information(compiler), splitReads = true, tight = 0) {
 	const code = fn.instructions, registers = fn.registers;
 	if (fn.fixedRegisters || registers <= 1 || !code.every(([opcode]) => KNOWN.has(opcode))) return;
 	const handlers = info.handlers.get(fn.id) ?? [];
@@ -422,14 +450,20 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 			}
 		}
 	}
-	// The last resort before the slot limit. Scalars of one representation and
-	// proof round share slots too, also as members of an argument window. That
-	// keeps every type and only gives up facts the AOT derives per slot.
-	if (tight) for (let register = arity; register < registers; register++) {
+	// Before the slot limit scalars of one representation and proof round share
+	// slots too, also as members of an argument window. The last resort does
+	// the same with every value. That keeps every type and only gives up facts
+	// the AOT derives per slot.
+	if (tight === 2) shared.fill(1, arity);
+	else if (tight) for (let register = arity; register < registers; register++) {
 		const rep = reps[register];
 		if (!shared[register] && (numeric(rep) || rep === REP.BOOL)) shared[register] = 1;
 	}
 	for (const handler of handlers) shared[handler.catchRegister] = 0;
+	// A window that would be private shares with others of its kind only. No
+	// other value moves into its slots, where it could lose a native type.
+	const managed = reps ? managedArguments(code, registers, reps, compiler.constants, info, required, arity) : new Uint8Array(registers);
+	for (const handler of handlers) managed[handler.catchRegister] = 0;
 	// Argument windows must stay contiguous: adjacent members of one window
 	// form a unit that is placed as a whole.
 	const joined = new Uint8Array(registers);
@@ -454,14 +488,15 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 	for (let start = fixed; start < registers;) {
 		let end = start;
 		while (joined[end]) end++;
-		let low = Infinity, high = -1, kind = -1, live = false;
+		let low = Infinity, high = -1, kind = -1, live = false, passed = true;
 		for (let register = start; register <= end; register++) {
 			if (!used[register]) continue;
 			live = true;
 			kind = kind === -1 || kind === shared[register] ? shared[register] : 0;
+			if (!managed[register]) passed = false;
 			if (first[register] >= 0) { low = Math.min(low, first[register]); high = Math.max(high, last[register]); }
 		}
-		if (live) units.push({ start, size: end - start + 1, low: low === Infinity ? 0 : low, high: Math.max(high, 0), kind: Math.max(kind, 0) });
+		if (live) units.push({ start, size: end - start + 1, low: low === Infinity ? 0 : low, high: Math.max(high, 0), kind: kind || (passed ? ARGUMENTS : 0) });
 		start = end + 1;
 	}
 	units.sort((left, right) => left.low - right.low || left.start - right.start);
@@ -493,7 +528,7 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 	const count = Math.max(1, busy.length);
 	if (count > MAX_REGISTERS) {
 		if (grouped) return allocateFunction(fn, compiler, info, false);
-		if (info.machineReps && !tight) return allocateFunction(fn, compiler, info, false, true);
+		if (info.machineReps && tight < 2) return allocateFunction(fn, compiler, info, false, tight + 1);
 		// A function that fits only by joining proof rounds may still verify.
 		if (settled) return allocateFunction(fn, compiler, { ...info, settled: undefined }, false, tight);
 	}
@@ -979,6 +1014,7 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 		const { registers, parameters, results, settled } = current;
 		Object.assign(info, { machineReps: registers, parameters, results, settled });
 	}
+	let overflow;
 	for (const fn of compiler.functions) {
 		if (typed) {
 			const { code, boxes } = boundaries[fn.id];
@@ -1009,9 +1045,13 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			for (const [handler, register] of result.handlers) handler.catchRegister = register;
 		}
 		if (fn.registers > MAX_REGISTERS) {
-			const name = compiler.constants[fn.name];
-			compiler.fail(fn.sourceNode ?? compiler.sourceFile, `Function ${typeof name === 'string' && name ? `'${name}' ` : ''}needs ${fn.registers} registers${result ? ' after register allocation' : ''}; the limit is ${MAX_REGISTERS}. Split it into smaller functions.`);
+			overflow ??= { fn, allocated: !!result };
+			for (const helper of fn.directHelpers ?? []) compiler.crowdedHelpers?.add(helper);
 		}
+	}
+	if (overflow) {
+		const { fn, allocated } = overflow, name = compiler.constants[fn.name];
+		compiler.fail(fn.sourceNode ?? compiler.sourceFile, `Function ${typeof name === 'string' && name ? `'${name}' ` : ''}needs ${fn.registers} registers${allocated ? ' after register allocation' : ''}; the limit is ${MAX_REGISTERS}. Split it into smaller functions.`);
 	}
 	if (typed && enabled) {
 		const readers = compiler.functions.map(fn => {
