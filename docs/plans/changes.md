@@ -13,6 +13,37 @@ This file records every change made in the native-performance work so far and ev
 - Raw evidence that lived in the Claude scratch folder (`C:/Users/pallo/AppData/Local/Temp/claude/s/836346528116/scratchpad`) is temporary. Text copies are in [design/phase1-baseline-evidence/](design/phase1-baseline-evidence/) and [design/board-config-evidence/](design/board-config-evidence/). Anything else from the scratch folder is marked "evidence not preserved" below.
 - Historical references to `out/overnight-report.md` point to a local journal. The current checkout does not include it.
 
+## Completion of the NG stages on dev_claude (from 2026-12-22 UTC)
+
+`dev_claude` starts at `a4177d444`, the last commit on `dev_pending`.
+
+**Baseline.** One sealed ES3C28P session on COM46 compared `5d2f11549`
+with `a4177d444` in control/candidate/candidate/control order, with
+historical and repeat checks passed. The candidate meets 32 of the 60 fixed cycle limits:
+NG1 12/14, NG2 6/6, NG3 6/6, NG4 0/4, NG5 2/2, NG6 0/2, NG7 4/15, NG8 0/5,
+NG9 2/5, NG10 0/1. Geometric means are 0.9045 for main (0.99 without
+byte-scan), 0.9728 for extended and 0.9937 for async. Memory minima
+of Timers, Widgets and Smart Hub are identical. Regressions against the
+control: `set-add-8` 8.063 to 11.500 us, `set-for-of-256` 0.285 to
+0.322 us, `map-has-8` 0.203 to 0.221 us. An earlier session lost the
+first async rounds because parallel builds delayed the port open on
+the host. Keep the host responsive while a session runs.
+
+**Landed**
+- NG5. Owned strings request the alignment of their header, 4 bytes on
+  the MCU, instead of 8. ESP-IDF then uses plain `malloc` and `realloc`.
+  Host kernel tests passed. No board timing yet.
+- NG10. The acyclic proofs now accept programs with a screen. Widgets,
+  bindings, handler tables and the display are roots, and no heap value
+  can refer to them. Display and Smart Hub omit the collector and pass
+  firmware verification. Widgets, Timers and the benchmarks still store
+  values that need tracing. See [memory](../memory-stability.md#proving-that-a-collector-can-be-omitted).
+- NG10. The linked audit follows helper addresses through their spill
+  slots. Unresolved transfers fell from 819 to 0 in main and from 309 to
+  0 in extended. A body that stores a function address is now an error.
+- NG5. The native join helper declines two numeric operands. The
+  emitter never produced that form.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and
