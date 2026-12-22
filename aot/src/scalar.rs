@@ -4345,7 +4345,7 @@ pub(super) fn emit(
     let stack_pairs = stack_pair::Pairs::plan(function, analysis, &sites, single && !mixed_reads);
     stack_pairs.entry(out);
     let cursor_steps = cursor::plan(function, analysis, &sites, single && !mixed_reads);
-    let row_loops = rows::plan(function, analysis, &sites, single && !mixed_reads);
+    let [row_loops, row_steps] = rows::plan(function, analysis, &sites, single && !mixed_reads);
     let strip_input = strips::Context {
         program, function, analysis, kernels, sites: &sites, dirty: dirty_at,
         windows: &byte_loops, staged: &staged, fields: &field_loops, lookups: &dense_lookups,
@@ -4371,7 +4371,7 @@ pub(super) fn emit(
     if !cursor_steps.is_empty() {
         out.push_str("  %cursor_data = alloca [3 x double], align 8\n");
     }
-    if !row_loops.is_empty() {
+    if !row_loops.is_empty() || !row_steps.is_empty() {
         out.push_str("  %row_bits = alloca [2 x i64], align 8\n");
     }
     // Index, property and call results are consumed immediately. All three
@@ -4965,8 +4965,14 @@ pub(super) fn emit(
         strips.acquire(out, &strip_input, pc);
         if let Some(step) = cursor_steps.get(&pc) {
             step.emit(out, pc, gc_hint);
-        } else if let Some(rows) = pc.checked_sub(1).and_then(|poll| row_loops.get(&poll)) {
-            rows.fuse(out, gc_hint, analysis);
+        } else if let Some(rows) = pc.checked_sub(1).and_then(|poll| row_loops.get(&poll).or_else(|| row_steps.get(&poll))) {
+            rows.fuse(out, gc_hint, analysis, |out, start, end| {
+                dense_lookups.reset(out, start);
+                public_windows.reset(out, start);
+                byte_loops.reset(out, start);
+                staged.invalidate(out, start, end);
+                views.reset(out, start);
+            });
         }
         writeln!(out, "  %count_{pc} = load i32, ptr %pending\n  %counted_{pc} = add i32 %count_{pc}, 1\n  store i32 %counted_{pc}, ptr %pending").unwrap();
         writeln!(out, "  ; silicts-pc {pc}").unwrap();

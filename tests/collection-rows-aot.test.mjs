@@ -275,6 +275,81 @@ test('an effectful body advances its iterator in one call and sees every change 
 	console.log(cleared(map, order), order.length);
 	`, 0));
 
+// Text and objects move to their slots in the same call as the numbers.
+test('rows with text and objects take one call and give every owner back', { timeout: 360000 }, t => {
+	const source = `
+	class Item { name: string; n: int; constructor(name: string, n: int) { this.name = name; this.n = n; } }
+	function lengths(map: Map<string, int>) {
+		let total: int = 0;
+		for (const [key, value] of map) if (value > 2) total += key.length;
+		return total;
+	}
+	function bump(map: Map<int, Item>) {
+		let total: int = 0;
+		for (const [key, item] of map) { item.n += key; total += item.n; item.n *= 2; total -= item.n & 3; }
+		return total;
+	}
+	function pairs(map: Map<string, Item>, order: string[]) {
+		for (const [key, item] of map) {
+			order.push(key + ':' + item.name + item.n);
+			if (item.n === 3) map.delete(key);
+			if (item.n === 5) map.set('late', new Item(key, 50));
+		}
+		return map.size;
+	}
+	function last(set: Set<string>, stop: string) {
+		let seen = '';
+		for (const name of set) { seen += name; if (name === stop) return seen + '!' + name; }
+		return seen;
+	}
+	function biggest(map: Map<string, Item>) {
+		let best: Item | undefined = undefined;
+		for (const item of map.values()) if (best === undefined || item.n > best.n) best = item;
+		return best === undefined ? 'none' : best.name;
+	}
+	function count(map: Map<string, Item>) {
+		let n: int = 0;
+		for (const [key] of map) n += key.length;
+		for (const [, item] of map) n += item.n;
+		return n;
+	}
+	function cross(outer: Map<string, int>, inner: Map<string, int>) {
+		let total: int = 0;
+		for (const [a, x] of outer) for (const [b, y] of inner) { if (a === b) continue; total = total * 7 % 10007 + x * y; }
+		return total;
+	}
+	function flags(map: Map<string, boolean>, order: string[]) {
+		for (const [key, on] of map) { if (on) order.push(key); else map.set(key, true); }
+		return order.length;
+	}
+	const numbers = new Map<string, int>(), items = new Map<int, Item>(), named = new Map<string, Item>();
+	const names = new Set<string>(), flag = new Map<string, boolean>(), order: string[] = [];
+	console.log(lengths(numbers), bump(items), pairs(named, order), last(names, 'z'), biggest(named), count(named));
+	for (let i = 0; i < 9; i++) {
+		numbers.set('key'.repeat(i % 3) + i, i);
+		items.set(i * 3 - 4, new Item('item' + i, i));
+		named.set('n' + i * i, new Item('name' + i, i));
+		names.add('s' + i % 7);
+		flag.set('f' + i, i % 3 === 0);
+	}
+	for (let pass = 0; pass < 3; pass++) {
+		console.log(lengths(numbers), bump(items), cross(numbers, numbers), last(names, 's' + pass * 3));
+		console.log(pairs(named, order), order.join(','), biggest(named), count(named));
+		order.length = 0;
+		console.log(flags(flag, order), order.join(','));
+		order.length = 0;
+	}
+	names.clear();
+	console.log(last(names, ''), items.size, named.size);
+	`;
+	return compareTyped(t, source, model(source), ir => {
+		assert.equal(lent(ir).length, 0);
+		const steps = [...ir.matchAll(/call i32 @uvm_aot_cursor_row\(/g)].length;
+		// One per loop. Every loop keeps its separate operations as well.
+		assert.equal(steps, 10);
+	});
+});
+
 // The function exceeds the register limit unless disjoint values join.
 test('a function with many traversals joins slots of one kind and keeps every result', { timeout: 300000 }, t => {
 	const loops = Array.from({ length: 27 }, (_, i) => [

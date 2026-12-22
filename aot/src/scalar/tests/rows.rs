@@ -135,8 +135,11 @@ fn every_unproven_step_or_use_keeps_the_iterator() {
         // Some of these bodies have no scalar analysis at all.
         let proven = Analysis::with_kernels(&p, f, &[]).is_some_and(|analysis| {
             let sites = vec![None; analysis.groups.len()];
-            assert!(plan(f, &analysis, &sites, false).is_empty());
-            plan(f, &analysis, &sites, true).len() == 1
+            assert!(plan(f, &analysis, &sites, false).iter().all(BTreeMap::is_empty));
+            let [lent, steps] = plan(f, &analysis, &sites, true);
+            // The body checks a text key itself, from the raw projection.
+            assert_eq!(steps.len(), usize::from(name == "text key"), "{name}");
+            lent.len() == 1
         });
         // The body itself is the strip planner's proof.
         assert_eq!(proven, matches!(name, "control" | "write to the table"), "{name}");
@@ -165,6 +168,34 @@ fn an_ordinary_iterator_advances_once_per_row_whatever_the_body_does() {
     // A raw projection that the body reads needs the ordinary writes.
     p.functions[0].blocks[12].operation = op(3, 6, 4, 0);
     assert!(!emit(&p).contains("call i32 @uvm_aot_cursor_row("));
+}
+
+#[test]
+fn a_step_writes_a_value_that_the_body_reads_to_its_raw_slot() {
+    // for (const [text, v] of map) { text; total += v }
+    let mut p = walk();
+    let f = &mut p.functions[0];
+    f.blocks[10].operation = op(70, 8, 6, 11);
+    f.blocks[11].operation = op(3, 5, 4, 0);
+    let ir = emit(&p);
+    assert!(!ir.contains("call ptr @uvm_aot_table_rows("));
+    // The key keeps slot 4. The value is checked, and its raw slot 6 and the
+    // flag stay plain.
+    let call = format!("@uvm_aot_cursor_row(ptr %ctx, i32 {}, i64 {}, ", 3 << 16 | 4 << 9 | 0x16f, 0x06_05_08_04u64);
+    assert_eq!(ir.matches(&call).count(), 1, "{ir}");
+    let step = part(&ir, "row_step_5", "ordinary_row_5");
+    assert!(step.contains(", 5\n") && step.contains("br label %pc_11") && !step.contains("call "), "{step}");
+    // Only the word of the checked column has a local.
+    assert_eq!(step.matches("%row_raw_").count(), 2, "{step}");
+    // The value takes the slot of the flag, which then can hold an owner.
+    let f = &mut p.functions[0];
+    f.verified_tags[5] = None;
+    f.blocks[9].operation = op(55, 5, 217, CURSOR);
+    f.blocks[10].operation = op(3, 6, 5, 0);
+    f.blocks[11].operation = op(3, 6, 4, 0);
+    f.blocks[12].operation = i32_op(1, 9, 9, 9);
+    let call = format!("@uvm_aot_cursor_row(ptr %ctx, i32 {}, i64 {}, ", 3 << 16 | 2 << 9 | 0x1ff, 0x05_04u64);
+    assert!(emit(&p).contains(&call), "{}", emit(&p));
 }
 
 #[test]

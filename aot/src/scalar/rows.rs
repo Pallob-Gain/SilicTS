@@ -6,14 +6,19 @@
 //! of every projected column and the exact room an iterator would need, then
 //! lends the rows. The strip of the loop reads them. An ordinary iterator
 //! still serves every refusal, so the ordinary loop stays complete. Its step
-//! needs only one call as well, whatever the body does.
+//! needs only one call as well, whatever the body does and whatever a column
+//! holds.
 use super::strips::{charge, LIKELY};
 use super::{verified_kind, Analysis, BTreeMap, Function, Kind, Operation};
 use crate::values::{reads, successors, writes};
 use std::fmt::Write;
 
-/// Loops per function. Each one emits a second copy of its body.
+/// Borrowed traversals per function. Each one emits a second copy of its body.
 const MAX_LOOPS: usize = 8;
+
+/// Lane of a column that the loop reads as an ordinary value, such as text or
+/// an object. The step writes it to the slot of the raw projection.
+const ANY: u32 = 15;
 
 #[derive(Clone, Copy)]
 struct Column {
@@ -37,6 +42,8 @@ pub(super) struct Rows {
     columns: [Option<Column>; 2],
     /// Arguments of the ordinary iterator's fused step, if it has one.
     fused: Option<(u32, u64)>,
+    /// The body reads a raw projection, so the rows cannot be borrowed.
+    owned: bool,
 }
 
 /// What one operation of the ordinary step does in a strip.
@@ -52,10 +59,11 @@ pub(super) enum Step {
     Skip,
 }
 
+/// The loops that can borrow their rows, then those with only a fused step.
 pub(super) fn plan(
     f: &Function, analysis: &Analysis, sites: &[Option<usize>], enabled: bool,
-) -> BTreeMap<usize, Rows> {
-    let mut loops = BTreeMap::new();
+) -> [BTreeMap<usize, Rows>; 2] {
+    let mut loops = [BTreeMap::new(), BTreeMap::new()];
     if !enabled || f.is_async || f.is_generator || analysis.suspends || f.verified_tags.is_empty()
         || f.registers > 256 || !f.handlers.is_empty() || f.blocks.iter().any(|b| b.catch.is_some())
     {
@@ -64,8 +72,8 @@ pub(super) fn plan(
     for block in f.blocks.iter().skip(2) {
         if !matches!(block.operation, Operation::Value { opcode: 55, b: 214 | 216, .. }) { continue; }
         if let Some(rows) = prove(f, analysis, sites, block.pc) {
-            loops.insert(block.pc - 1, rows);
-            if loops.len() == MAX_LOOPS { break; }
+            let lent = !rows.owned && loops[0].len() < MAX_LOOPS;
+            if lent || rows.fused.is_some() { loops[usize::from(!lent)].insert(block.pc - 1, rows); }
         }
     }
     loops
@@ -129,7 +137,8 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], pc: usize) -> Opti
         let lane = match kind {
             Kind::Number => 10,
             Kind::Primitive(kind @ 1..=9) => u32::from(kind),
-            _ => return None,
+            // The check of any other kind belongs to the body.
+            _ => break,
         };
         if a.kinds[destination] != kind || verified_kind(f, destination) != Some(kind) || destination < f.arity
             || columns.iter().flatten().any(|column: &Column| column.destination == destination)
@@ -148,9 +157,25 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], pc: usize) -> Opti
         }
     }
     let exit = pc + 3;
+    let seen = |r: usize| observed(f, &[body, exit], head, r);
     let mut privates = vec![cursor, flag];
-    privates.extend(outputs.into_iter().flatten().filter(|&r| r != flag));
-    if privates.iter().any(|&r| observed(f, &[body, exit], head, r)) { return None; }
+    let mut owned = [None; 2];
+    for (index, output) in outputs.into_iter().enumerate() {
+        let Some(r) = output else { continue };
+        if !seen(r) {
+            if r != flag { privates.push(r); }
+        } else if columns[index].is_none() && a.kinds[r] == Kind::Dynamic {
+            // The last step writes these slots in the ordinary code, so the
+            // exit can read them as well.
+            owned[index] = Some(r);
+            lanes |= ANY << (4 * index);
+        } else {
+            return None;
+        }
+    }
+    // A value in the flag's slot follows the flag and can hold an owner.
+    privates.retain(|&r| r != flag || !owned.contains(&Some(flag)));
+    if privates.iter().any(|&r| seen(r)) { return None; }
     let first_group = a.groups.binary_search_by_key(&pc, |g| g.0).ok()?;
     let exit_group = a.groups.binary_search_by_key(&exit, |g| g.0).ok()?;
     // The last, empty step must not need its own checkpoint. A release in
@@ -172,12 +197,14 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], pc: usize) -> Opti
     let fused = whole.then(|| {
         // The flag stands in for a column that the loop does not read. The
         // raw projections follow and keep their earlier plain values.
-        let [first, second] = columns.map(|c| c.map_or(flag, |c| c.destination) as u64);
+        let slot = |index: usize| owned[index].or(columns[index].map(|c| c.destination)).unwrap_or(flag) as u64;
+        let [first, second] = [slot(0), slot(1)];
         let count = privates.len() as u32 + 1;
         (lanes | u32::from(pair) << 8 | count << 9 | (cursor as u32) << 16, scratch >> 16 << 16 | second << 8 | first)
     });
     Some(Rows {
         create, step: pc, exit, body, scratch, columns, fused,
+        owned: owned.iter().any(Option::is_some),
         flags: lanes | u32::from(pair) << 8 | (source as u32) << 16,
     })
 }
@@ -199,9 +226,12 @@ impl Rows {
         })
     }
 
-    /// Advance the ordinary iterator and read its checked columns in one
-    /// call. Without effect on a refusal, which includes the last step.
-    pub(super) fn fuse(&self, out: &mut String, hint: usize, analysis: &Analysis) {
+    /// Advance the ordinary iterator and read its columns in one call.
+    /// Without effect on a refusal, which includes the last step. `forget`
+    /// clears what the skipped groups would have cleared for a new owner.
+    pub(super) fn fuse(
+        &self, out: &mut String, hint: usize, analysis: &Analysis, forget: impl Fn(&mut String, usize, usize),
+    ) {
         let Some((flags, slots)) = self.fused else { return };
         let (pc, body) = (self.step, self.body);
         writeln!(out, "  %row_status_{pc} = call i32 @uvm_aot_cursor_row(ptr %ctx, i32 {}, i64 {}, ptr %row_bits)
@@ -214,6 +244,11 @@ row_step_{pc}:", flags | hint as u32, slots as i64).unwrap();
   %row_raw_{at} = load i64, ptr %row_from_{at}, align 8, !noalias !2").unwrap();
             super::store_bits(out, destination, analysis.kinds[destination], &format!("%row_raw_{at}"), &format!("row_{at}"));
             writeln!(out, "  store i1 false, ptr %dirty_{destination}").unwrap();
+        }
+        if self.owned {
+            for &(start, end) in &analysis.groups {
+                if (pc + 1..body).contains(&start) && start != self.exit { forget(out, start, end); }
+            }
         }
         // The jump to the exit is the only operation that a step skips.
         writeln!(out, "  %row_before_{pc} = load i32, ptr %pending
