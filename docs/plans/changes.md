@@ -270,6 +270,8 @@ checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
   falls into its end. With many live values LLVM can also load a loop count over a
   value in use. That was seen only in C test programs. Such a function now keeps
   ordinary loops. The layout step also works in builds without a source map.
+  An async function with many `await` expressions stopped the build with the
+  option, because of its jump table. It builds now, also with ordinary loops.
 - Limits still missed: the first and the short async wait, `for await`,
   small JSON texts, eight-entry Map and Set inserts, `Array.map`, and an
   object that escapes its function. Indexed reads and writes miss by one

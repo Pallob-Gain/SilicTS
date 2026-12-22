@@ -272,9 +272,10 @@ test('the number formatters keep ordinary loops', {
 const elfTools = resolve('.cache/esp/tools/tools/xtensa-esp-elf');
 const objdump = (process.env.UVM_ESP_GCC || join(elfTools, existsSync(elfTools) ? readdirSync(elfTools)[0] : '',
 	'xtensa-esp-elf/bin/xtensa-esp32s3-elf-gcc' + (process.platform === 'win32' ? '.exe' : ''))).replace(/gcc(\.exe)?$/, 'objdump$1');
-test('a function whose loop count is overwritten keeps ordinary loops', {
-	skip: !(existsSync(espClang) && existsSync(objdump)) && process.env.UVM_REQUIRE_ESP_CLANG !== '1' && 'The Xtensa tools are not installed',
-}, async t => {
+const xtensa = { skip: !(existsSync(espClang) && existsSync(objdump)) && process.env.UVM_REQUIRE_ESP_CLANG !== '1' && 'The Xtensa tools are not installed' };
+
+// Compile C text to LLVM IR like that of an application and return the options of the loop build.
+function application(t, source) {
 	mkdirSync(resolve('out'), { recursive: true });
 	const directory = mkdtempSync(resolve('out', 'hardware-loops-'));
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -285,11 +286,19 @@ test('a function whose loop count is overwritten keeps ordinary loops', {
 	};
 	const file = name => join(directory, name);
 	const compile = args => run(espClang, ['--target=xtensa-esp-elf', '-mcpu=esp32s3', ...args]);
-	const disassemble = object => run(objdump, ['-d', '--no-show-raw-insn', object]);
+	writeFileSync(file('app.c'), source);
+	compile(['-O2', '-S', '-emit-llvm', file('app.c'), '-o', file('app.ll')]);
+	// Generated code has no target attributes.
+	writeFileSync(file('app.ll'), readFileSync(file('app.ll'), 'utf8').replace(/ "target-(?:cpu|features)"="[^"]*"/g, ''));
+	return { flags: ['-Wno-override-module', '-ffunction-sections', '-O2'], ir: file('app.ll'), assembly: file('app.s'), object: file('app.o'), compile,
+		disassemble: object => run(objdump, ['-d', '--no-show-raw-insn', object]), relocations: object => run(objdump, ['-r', object]) };
+}
+
+test('a function whose loop count is overwritten keeps ordinary loops', xtensa, async t => {
 	// With 13 values alive the inner loop starts with stores of old values. LLVM
 	// puts the reload of its count and the loop in front of them.
 	const p = Array.from({ length: 13 }, (_, i) => 'p' + i);
-	writeFileSync(file('app.c'), `unsigned mix(unsigned *a, unsigned n, unsigned m) {
+	const options = application(t, `unsigned mix(unsigned *a, unsigned n, unsigned m) {
 		unsigned ${p.map((name, i) => `${name} = a[${i + 16}]`).join(', ')};
 		for (unsigned j = 0; j < m; j++) for (unsigned i = 0; i < n; i++) {
 			${p.map((name, i) => i % 3 ? `${name} ^= p${i - 1};` : `${name} += a[${i}] ^ i;`).join(' ')}
@@ -299,15 +308,12 @@ test('a function whose loop count is overwritten keeps ordinary loops', {
 	}
 	unsigned sum(unsigned *a, unsigned n) { unsigned s = 0; while (n--) s += *a++; return s; }
 	`);
-	compile(['-O2', '-S', '-emit-llvm', file('app.c'), '-o', file('app.ll')]);
-	// Generated code has no target attributes.
-	writeFileSync(file('app.ll'), readFileSync(file('app.ll'), 'utf8').replace(/ "target-(?:cpu|features)"="[^"]*"/g, ''));
-	const flags = ['-Wno-override-module', '-ffunction-sections', '-O2'], ir = file('app.ll'), object = file('app.o');
+	const { flags, ir, assembly, object, compile, disassemble } = options;
 	const before = readFileSync(ir, 'utf8');
-	assert.deepEqual(await compileHardwareLoops({ flags, ir, assembly: file('app.s'), object, compile, disassemble }), { joined: 0, skipped: 0, ordinary: ['mix'] });
+	assert.deepEqual(await compileHardwareLoops(options), { joined: 0, skipped: 0, ordinary: ['mix'] });
 	assert.deepEqual(hardwareLoopFunctions(disassemble(object)), ['sum']);
 	assert.equal(readFileSync(ir, 'utf8'), before);
-	assert.equal(existsSync(file('app.s.ll')), false);
+	assert.equal(existsSync(assembly + '.ll'), false);
 	// The other loops are ordinary, exactly as without the option.
 	const body = text => /<mix>:\r?\n([^]*?)\n\s*\n/.exec(text)[1];
 	const loops = body(disassemble(object));
@@ -315,8 +321,25 @@ test('a function whose loop count is overwritten keeps ordinary loops', {
 	assert.equal(loops, body(disassemble(object)));
 	// A function outside the generated code cannot be marked.
 	writeFileSync(ir, before.replaceAll('@mix(', '@"mix"('));
-	await assert.rejects(compileHardwareLoops({ flags, ir, assembly: file('app.s'), object, compile, disassemble }), /cannot compile mix with hardware loops/);
-	assert.equal(existsSync(file('app.s.ll')), false);
+	await assert.rejects(compileHardwareLoops(options), /cannot compile mix with hardware loops/);
+	assert.equal(existsSync(assembly + '.ll'), false);
+});
+
+test('a function behind a jump table keeps its literals in reach', xtensa, async t => {
+	const cases = [...'efghij'];
+	const options = application(t, `void ${cases.map(name => name + '(void)').join(', ')};
+	unsigned table(unsigned x, unsigned *a, unsigned n) {
+		switch (x) { ${cases.map((name, i) => `case ${i}: ${name}(); break;`).join(' ')} }
+		unsigned s = 0; while (n--) s += *a++; return s;
+	}
+	unsigned next(unsigned *a, unsigned n) { unsigned s = 0x12345678; while (n--) s ^= *a++; return s; }
+	`);
+	assert.deepEqual(await compileHardwareLoops(options), { joined: 0, skipped: 0, ordinary: ['table'] });
+	assert.deepEqual(hardwareLoopFunctions(options.disassemble(options.object)), ['next']);
+	// A literal section of read-only data is linked far away from the code.
+	const relocations = options.relocations(options.object);
+	assert.match(relocations, /\.literal\.next/);
+	assert.doesNotMatch(relocations, /\.rodata\S*literal/);
 });
 
 test('the audit records linked hardware loops and rejects unrecorded ones', () => {

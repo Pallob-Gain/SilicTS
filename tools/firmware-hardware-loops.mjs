@@ -81,6 +81,11 @@ export async function compileHardwareLoops({ ir, ...options }) {
 	}
 }
 
+// LLVM prints the literals of a function before its section starts. Behind a
+// jump table the assembler would put them into a section of read-only data,
+// which is linked too far away from the code.
+const literalsInCode = text => text.replace(/^(\t\.literal_position\n(?:\t\.literal .*\n)+)(\t\.section\t\.rodata.*\n\t\.section\t\.text.*\n)/gm, '$2$1');
+
 // Join the split loop bodies in the assembly text and assemble it. The pinned
 // LLVM does not always align the first loop instruction, so the text gets one
 // `nop.n` where the assembled object needs it.
@@ -89,7 +94,7 @@ async function assembleLoops({ flags, ir, assembly, object, compile, disassemble
 	const { text: arranged, joined, skipped, unfit } = layoutHardwareLoops(await readFile(assembly, 'utf8'));
 	if (unfit.length) return { unfit };
 	// LLVM aligns some loops with one or two long nops. One short nop is enough.
-	await writeFile(assembly, arranged.replace(/^(?:\tnop\n)+(?=\tloop\t)/gm, ''));
+	await writeFile(assembly, literalsInCode(arranged).replace(/^(?:\tnop\n)+(?=\tloop\t)/gm, ''));
 	for (let pass = 0; ; pass++) {
 		compile([...flags, '-fintegrated-as', '-x', 'assembler', '-c', assembly, '-o', object]);
 		const { count, found } = crossing(disassemble(object));
