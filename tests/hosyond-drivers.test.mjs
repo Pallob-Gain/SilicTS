@@ -742,12 +742,13 @@ int main(void) {
     assert(open_display(90,4,0,0)==ESP_ERR_INVALID_ARG);clean();
     assert(open_display(90,0,2,0)==ESP_ERR_INVALID_ARG);clean();
     assert(open_display(90,0,0,2)==ESP_ERR_INVALID_ARG);clean();
+    assert(open_display(-1,0,0,0)==ESP_ERR_INVALID_ARG);clean();
     mirror_calls=swap_calls=invert_calls=0;
-    assert(open_display(-1,0,0,0)==ESP_OK);
-    assert(actual_color==LCD_RGB_ELEMENT_ORDER_BGR&&actual_mirrors==0&&actual_swap==1);
+    assert(open_display(90,0,1,0)==ESP_OK);
+    assert(actual_color==LCD_RGB_ELEMENT_ORDER_BGR&&actual_mirrors==0&&actual_swap==1&&actual_invert==0);
     /* Reopening clears the failure; closing sends queued bands before deleting the panel. */
     assert(uvm_display_flush(0,0,2,0,pixels,6)==ESP_OK&&queued_count==1);
-    assert(invert_calls==0);uvm_display_close();clean();
+    assert(invert_calls==1);uvm_display_close();clean();
     assert(draw_calls==14&&sender_tasks==1);
     return 0;
 }
