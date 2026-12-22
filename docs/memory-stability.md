@@ -38,10 +38,31 @@ The proof uses two facts:
 The host removes the sites that run once. If no remaining store has its owner
 and its target in one strongly connected component, the program cannot repeat a
 cycle. The common case is a class defined at startup, whose prototype and
-constructor name each other. Such a cycle stays until reset, disposal or panic
-releases every managed value, and it counts toward the storage limits until
-then. A class or a self-referring callback that a program creates repeatedly
-keeps the collector.
+constructor name each other. A class or a self-referring callback that a
+program creates repeatedly keeps the collector.
+
+### What a cycle made once keeps
+
+Without a collector, a cycle made once stays until reset, disposal or panic
+releases every managed value. Everything that it owns stays too, such as the
+rows of a table that owns itself. All of this counts toward the storage limits.
+The proof therefore also requires that what these cycles own has a small fixed
+size. Together they may keep at most 16 objects from sites that can repeat and
+4 texts or buffers of at most 64 KiB each. Objects from sites that run once do
+not count toward the 16. There is one of each.
+
+The host derives the size from the same graph:
+
+- An object, class or closure keeps at most one value in each named field or
+  capture.
+- An array, Map, Set or object with computed keys has a fixed size only if each
+  instruction that adds an entry runs once. This includes arrays of numbers.
+- A chain of any length, an array that the runtime fills (such as `slice`, a
+  rest parameter or `Promise.all`), decoded data and a buffer without a small
+  constant length have no fixed size.
+
+A tree whose children name their root keeps the collector for this reason,
+even if the program builds it only once.
 
 An instruction, value operation or native import without a rule keeps the
 collector. So do external libraries, worker threads and packages without
@@ -51,8 +72,10 @@ have no influence.
 Run `uvm-aot out/app.uvm --describe-collector` on the build host to see the
 decision. `reasons` names each store that can close a repeated cycle, with the
 function, the instruction index and both allocation sites, or the operation
-that has no rule. `sites` and `single` count the allocation sites and those
-that run once.
+that has no rule. For a cycle made once it names the store and the object whose
+contents have no size limit. `sites` and `single` count the allocation sites
+and those that run once. `kept` counts the `objects` and `texts` from repeated
+sites that such cycles can keep in an accepted program.
 
 The desktop makes the same decision at the first mount of a package and skips
 collection. Fixed ABI v10 firmware reports `omitted-acyclic-v1` in

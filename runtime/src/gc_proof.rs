@@ -14,26 +14,40 @@
 // Its site and target then lie in one component of the graph. A literal also
 // stores fields one by one before its object can be named elsewhere.
 //
-// A site that runs at most once in a mount creates a fixed number of objects.
-// A cycle through one of them is garbage at most once and stays until reset,
-// disposal or panic releases every managed value. Those sites are left out of
-// the graph. The proof holds if no remaining store lies in a component.
+// A site that runs at most once in a mount creates one object. A cycle
+// through it is garbage at most once and stays until reset, disposal or panic
+// releases every managed value. So does everything that the cycle still owns,
+// inside or outside its component. The proof holds if every cycle that a
+// store can complete passes such an object, and all that these cycles own has
+// a small fixed size. Text and other leaves are nodes only for this purpose.
 //
 // Anything without an explicit rule refuses the proof.
 use super::gc::Omission;
 use super::native::Import;
+use super::typed::Rep;
 use super::{arguments, can_throw, struct_inputs, successors, writes, Function, Package, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 type Var = usize;
 type Node = usize;
 type Result<T> = std::result::Result<T, String>;
-/// Holds no object. Every scalar register reads as this variable.
+/// Holds no object, or a value of a small fixed size.
 const NONE: Var = 0;
-/// Every value thrown or used as a rejection reason anywhere.
-const THROWN: Var = 1;
+/// Holds text or another leaf of at most 64 KiB.
+const TEXT: Var = 1;
+/// Holds a leaf without a useful size limit, or a native resource.
+const BYTES: Var = 2;
+/// Every value thrown or used as a rejection reason anywhere. The variables
+/// before it are constant.
+const THROWN: Var = 3;
+/// The first nodes are the built-in methods, text and bytes.
+const SHARED: usize = 3;
 const MAX_NODES: usize = 1 << 14;
 const MAX_VARS: usize = 1 << 20;
+/// What the cycles made once can keep besides the objects of single sites: a
+/// sixteenth of the smallest object limit and of the byte limit.
+const KEPT: Kept = Kept { objects: super::async_state::MAX_ASYNC / 16,
+    texts: super::MAX_STRING_STORAGE_BYTES / super::MAX_STRING_BYTES / 16 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -51,6 +65,8 @@ enum Kind {
     Error,
     /// A fresh acyclic tree of objects and arrays, such as parsed JSON.
     Tree,
+    Text,
+    Bytes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -77,6 +93,11 @@ type Slot = (Place, usize);
 const ANY: usize = 0;
 const ITEM: Slot = (Place::Field, ANY);
 const SETTLED: Slot = (Place::Settled, ANY);
+
+/// One such slot can stand for any number of elements or computed keys.
+fn unnamed((place, name): Slot) -> bool {
+    name == ANY && matches!(place, Place::Field | Place::Getter | Place::Setter | Place::Key | Place::Value)
+}
 
 #[derive(Clone, Debug, Default)]
 struct Set(Vec<u64>);
@@ -165,6 +186,8 @@ enum Effect {
     Copy { to: Var, from: Var },
     Load { to: Var, owner: Var, place: Place, name: Name },
     Store { owner: Var, place: Place, name: Name, value: Var, fresh: bool },
+    /// Add any number of elements to a sequence that nothing owns yet.
+    Fill { to: Var, from: Var },
     /// Copy all fields, or all elements, of one object into another.
     Merge { to: Var, from: Var, fresh: bool },
     Concat { to: Var, from: Var },
@@ -204,6 +227,24 @@ struct Store {
     at: (usize, usize),
 }
 
+/// What dead cycles can keep: objects of repeated sites, and texts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Kept {
+    pub objects: usize,
+    pub texts: usize,
+}
+impl Kept {
+    fn plus(self, other: Self) -> Self {
+        Self { objects: self.objects.saturating_add(other.objects), texts: self.texts.saturating_add(other.texts) }
+    }
+    fn max(self, other: Self) -> Self {
+        Self { objects: self.objects.max(other.objects), texts: self.texts.max(other.texts) }
+    }
+    fn times(self, count: usize) -> Self {
+        Self { objects: self.objects.saturating_mul(count), texts: self.texts.saturating_mul(count) }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct Report {
     /// Why the program keeps the collector. Empty for a complete proof.
@@ -212,6 +253,8 @@ pub(super) struct Report {
     pub promises: bool,
     pub sites: usize,
     pub single: usize,
+    /// What the cycles made once can keep until the mount ends.
+    pub kept: Kept,
 }
 
 struct Proof<'a> {
@@ -233,11 +276,18 @@ struct Proof<'a> {
     raw: Vec<bool>,
     frames: Vec<Vec<Node>>,
     entries: Vec<BTreeSet<Entry>>,
+    /// The functions that run at most once in a mount.
+    single: Vec<bool>,
     states: Vec<Var>,
     symbols: BTreeSet<usize>,
     many: BTreeSet<(usize, usize)>,
+    /// The instructions that add one element or computed key to an object.
+    entries_at: HashMap<Node, BTreeSet<(usize, usize, usize)>>,
+    /// Objects with any other number of elements or computed keys.
+    open: BTreeSet<Node>,
     method: Node,
     at: (usize, usize),
+    effect: usize,
     changed: bool,
     stores: Option<Vec<Store>>,
 }
@@ -255,8 +305,10 @@ impl Package {
     /// The outcome for build tools and people, as JSON.
     pub fn describe_collector(&self) -> String {
         let report = self.collector_report();
-        let mut output = format!("{{\"omitted\":{},\"promises\":{},\"sites\":{},\"single\":{}",
-            report.reasons.is_empty(), report.promises, report.sites, report.single);
+        let mut output = format!(
+            "{{\"omitted\":{},\"promises\":{},\"sites\":{},\"single\":{},\"kept\":{{\"objects\":{},\"texts\":{}}}",
+            report.reasons.is_empty(), report.promises, report.sites, report.single,
+            report.kept.objects, report.kept.texts);
         output.push_str(",\"reasons\":[");
         for (index, reason) in report.reasons.iter().enumerate() {
             if index != 0 { output.push(','); }
@@ -306,7 +358,7 @@ impl<'a> Proof<'a> {
         let count = package.functions.len();
         let mut proof = Self {
             package,
-            sets: vec![Set::default(); 2],
+            sets: vec![Set::default(); THROWN + 1],
             nodes: Vec::new(),
             sites: HashMap::new(),
             slots: HashMap::new(),
@@ -323,15 +375,25 @@ impl<'a> Proof<'a> {
             raw: vec![false; count],
             frames: vec![Vec::new(); count],
             entries: vec![BTreeSet::new(); count],
+            single: Vec::new(),
             states: Vec::new(),
             symbols: BTreeSet::new(),
             many: BTreeSet::new(),
+            entries_at: HashMap::new(),
+            open: BTreeSet::new(),
             method: 0,
             at: (usize::MAX, 0),
+            effect: 0,
             changed: false,
             stores: None,
         };
         proof.method = proof.node((usize::MAX, 0, Part::Result), Kind::Method);
+        for (var, kind) in [(TEXT, Kind::Text), (BYTES, Kind::Bytes)] {
+            let node = proof.node((usize::MAX, var, Part::Result), kind);
+            proof.sets[var] = Set::of(node);
+        }
+        // The runtime throws errors with a message.
+        proof.sets[THROWN] = proof.sets[TEXT].clone();
         for function in &package.functions {
             if function.fixed.is_some() || function.code.is_empty()
                 || function.code.len() != function.instruction_count
@@ -366,6 +428,10 @@ impl<'a> Proof<'a> {
             }
             proof.reach(function);
             proof.entries[function].insert(if index == 0 { Entry::Startup } else { Entry::Repeated });
+            // An event can carry text or serial data.
+            for parameter in proof.parameters[function].clone() {
+                proof.sets[parameter] = proof.sets[TEXT].clone();
+            }
         }
         Ok(proof)
     }
@@ -388,7 +454,9 @@ impl<'a> Proof<'a> {
         self.fields.push(Vec::new());
         self.sites.insert(site, node);
         if kind == Kind::Tree {
-            self.write(node, ITEM, &Set::of(node), true);
+            let mut items = self.sets[TEXT].clone();
+            items.insert(node);
+            self.write(node, ITEM, &items, true);
         }
         node
     }
@@ -419,12 +487,19 @@ impl<'a> Proof<'a> {
     }
 
     fn add(&mut self, to: Var, set: &Set) {
-        if to != NONE && !set.0.is_empty() {
+        if to >= THROWN && !set.0.is_empty() {
             self.changed |= self.sets[to].merge(set);
         }
     }
 
     fn write(&mut self, node: Node, slot: Slot, value: &Set, fresh: bool) {
+        if unnamed(slot) {
+            self.changed |= self.open.insert(node);
+        }
+        self.link(node, slot, value, fresh);
+    }
+
+    fn link(&mut self, node: Node, slot: Slot, value: &Set, fresh: bool) {
         if value.0.is_empty() {
             return;
         }
@@ -689,6 +764,8 @@ impl<'a> Proof<'a> {
         // Only the pending group owns the result array while it is filled.
         let array = self.here(Part::Items, Kind::Array);
         if kind == 4 {
+            // One record for each input.
+            self.many.insert(self.at);
             let thrown = self.sets[THROWN].clone();
             values.merge(&thrown);
             let record = self.here(Part::Record, Kind::Object);
@@ -730,18 +807,40 @@ impl<'a> Proof<'a> {
                 self.add(to, &value);
             }
             Effect::Load { to, owner, place, name } => {
-                let value = self.read(&self.sets[owner], self.slot(place, name));
+                let mut value = self.read(&self.sets[owner], self.slot(place, name));
+                if place == Place::Field {
+                    // A part of a leaf, such as the backing of a view.
+                    value.merge(&self.only(&self.sets[owner], |kind| matches!(kind, Kind::Text | Kind::Bytes)));
+                }
                 self.add(to, &value);
             }
             Effect::Store { owner, place, name, value, fresh } => {
                 let slot = self.slot(place, name);
                 let value = self.sets[value].clone();
                 for node in self.owners(owner, place).iter() {
-                    self.write(node, slot, &value, fresh);
+                    if unnamed(slot) {
+                        let entry = (self.at.0, self.at.1, self.effect);
+                        self.changed |= self.entries_at.entry(node).or_default().insert(entry);
+                    }
+                    self.link(node, slot, &value, fresh);
+                }
+            }
+            Effect::Fill { to, from } => {
+                let value = self.sets[from].clone();
+                for node in self.sets[to].clone().iter() {
+                    self.write(node, ITEM, &value, true);
                 }
             }
             Effect::Merge { to, from, fresh } => {
                 for source in self.sets[from].clone().iter() {
+                    // The indices of a sequence and computed keys are copied.
+                    if self.nodes[source].1 != Kind::Object || self.open.contains(&source)
+                        || self.entries_at.contains_key(&source)
+                    {
+                        for node in self.owners(to, Place::Field).iter() {
+                            self.changed |= self.open.insert(node);
+                        }
+                    }
                     for (slot, field) in self.fields[source].clone() {
                         if slot.0 != Place::Field { continue; }
                         let value = self.sets[field].clone();
@@ -836,9 +935,10 @@ impl<'a> Proof<'a> {
                 self.resume(to, &generators, &value, record);
             }
             Effect::NativePromise { to } => {
-                let tree = self.here(Part::Items, Kind::Tree);
+                let mut value = self.sets[BYTES].clone();
+                value.insert(self.here(Part::Items, Kind::Tree));
                 let promise = self.here(Part::Promise, Kind::Promise);
-                self.settle(promise, &Set::of(tree), false);
+                self.settle(promise, &value, false);
                 self.add(to, &Set::of(promise));
             }
             // A suspended generator owns its registers.
@@ -854,8 +954,8 @@ impl<'a> Proof<'a> {
     fn round(&mut self) {
         for function in 0..self.bodies.len() {
             let Some(body) = self.bodies[function].take() else { continue };
-            for (pc, effect) in &body.effects {
-                self.at = (function, *pc);
+            for (index, (pc, effect)) in body.effects.iter().enumerate() {
+                (self.at, self.effect) = ((function, *pc), index);
                 self.run(effect);
             }
             self.bodies[function] = Some(body);
@@ -889,23 +989,66 @@ impl<'a> Proof<'a> {
                 self.write(node, SETTLED, &thrown, false);
             }
         }
-        let single = self.single_sites();
-        let edges: Vec<Vec<usize>> = (0..self.nodes.len()).map(|node| {
-            if single[node] { return Vec::new(); }
+        self.single = self.single_functions();
+        let single: Vec<_> = (0..self.nodes.len()).map(|node| self.single_site(node)).collect();
+        let graph: Vec<Vec<Node>> = self.fields.iter().map(|fields| {
             let mut targets = Set::default();
-            for (_, field) in &self.fields[node] {
+            for (_, field) in fields {
                 targets.merge(&self.sets[*field]);
             }
-            targets.iter().filter(|target| !single[*target]).collect()
+            targets.iter().collect()
         }).collect();
-        let component = components(&edges);
-        let mut reasons = BTreeSet::new();
+        let repeated: Vec<Vec<Node>> = graph.iter().zip(&single).map(|(targets, once)| {
+            targets.iter().copied().filter(|target| !once && !single[*target]).collect()
+        }).collect();
+        let (component, repeated) = (components(&graph), components(&repeated));
+        // The first store of each component that can close a cycle, unless the
+        // cycle can repeat.
+        let mut closing = BTreeMap::new();
+        let mut found = BTreeSet::new();
         for store in self.stores.take().unwrap_or_default() {
-            if single[store.owner] { continue; }
-            for target in store.value.iter() {
-                if !single[target] && component[target] == component[store.owner] {
-                    reasons.insert((store.at, self.describe(store.owner), self.describe(target)));
+            for target in store.value.iter().filter(|target| component[*target] == component[store.owner]) {
+                let place = (store.at, store.owner, target);
+                if !single[store.owner] && repeated[target] == repeated[store.owner] {
+                    found.insert((place, None));
+                    closing.insert(component[target], None);
+                } else if let Some(first) = closing.entry(component[target]).or_insert(Some(place)) {
+                    *first = place.min(*first);
                 }
+            }
+        }
+        let kept = self.kept(&single, &repeated);
+        let mut owned = Set::default();
+        for (cycle, place) in closing {
+            let Some(place) = place else { continue };
+            let mut reached = Set::default();
+            let mut queue: Vec<_> = (0..graph.len()).filter(|node| component[*node] == cycle).collect();
+            while let Some(node) = queue.pop() {
+                if reached.insert(node) { queue.extend(&graph[node]); }
+            }
+            // Name the object itself rather than one of its owners.
+            let unlimited = reached.iter().filter(|node| kept[*node].is_none())
+                .min_by_key(|node| (self.shallow(*node).is_some(), single[*node], *node));
+            found.extend(unlimited.map(|node| (place, Some(node))));
+            owned.merge(&reached);
+        }
+        let mut reasons: Vec<_> = found.into_iter().map(|((at, owner, target), unlimited)| {
+            let cycle = match unlimited {
+                None => "a repeated cycle".into(),
+                Some(node) => format!("a cycle that keeps {}, whose contents have no size limit", self.describe(node)),
+            };
+            format!("{} can store {} in {} in {cycle}", self.place(at), self.describe(target), self.describe(owner))
+        }).collect();
+        reasons.dedup();
+        let mut total = Kept::default();
+        if reasons.is_empty() {
+            for node in owned.iter().filter(|node| single[*node]) {
+                total = total.plus(kept[node].unwrap_or_default());
+            }
+            if total.objects > KEPT.objects || total.texts > KEPT.texts {
+                reasons.push(format!(
+                    "cycles made once can keep {} objects from repeated sites and {} texts, more than {} and {}",
+                    total.objects, total.texts, KEPT.objects, KEPT.texts));
             }
         }
         Ok(Report {
@@ -913,12 +1056,68 @@ impl<'a> Proof<'a> {
             promises: self.nodes.iter().any(|(_, kind)| *kind == Kind::Promise)
                 || (0..self.reached.len()).any(|id| self.reached[id]
                     && self.package.functions[id].is_async && Some(id) != self.package.startup),
-            sites: self.nodes.len() - 1,
-            single: single.iter().filter(|single| **single).count(),
-            reasons: reasons.into_iter().map(|(at, owner, target)| {
-                format!("{} can store {target} in {owner} in a repeated cycle", self.place(at))
-            }).collect(),
+            sites: self.nodes.len() - SHARED,
+            single: single.iter().filter(|single| **single).count() - SHARED,
+            kept: total,
+            reasons,
         })
+    }
+
+    /// What one object of a site can keep directly, unless it has no fixed
+    /// size. An object of another site counts as one, whatever it owns.
+    fn shallow(&self, node: Node) -> Option<Kept> {
+        self.size(node, |target| (self.nodes[target].1 != Kind::Bytes).then(Kept::default))
+    }
+
+    fn size(&self, node: Node, of: impl Fn(Node) -> Option<Kept>) -> Option<Kept> {
+        let ((function, pc, _), kind) = self.nodes[node];
+        // An instruction that runs once adds one entry in a mount. The
+        // allocation itself adds its own entries to every object.
+        let entries = self.entries_at.get(&node).map_or(Some(0), |entries| {
+            entries.iter().all(|entry| (entry.0, entry.1) == (function, pc) || self.once(entry.0, entry.1))
+                .then_some(entries.len())
+        })?;
+        if self.open.contains(&node) {
+            return None;
+        }
+        let (mut total, mut entry) = (Kept::default(), Kept::default());
+        for (slot, field) in &self.fields[node] {
+            let mut most = Kept::default();
+            for target in self.sets[*field].iter() {
+                most = most.max(of(target)?);
+            }
+            match slot.0 {
+                _ if unnamed(*slot) => entry = entry.max(most),
+                // An object has one private value for each brand.
+                Place::Brand if most.objects != 0 => return None,
+                Place::Frame => {
+                    let Kind::Generator(function) = kind else { return None };
+                    total = total.plus(most.times(self.package.functions[function].registers));
+                }
+                _ => total = total.plus(most),
+            }
+        }
+        Some(total.plus(entry.times(entries)))
+    }
+
+    /// What an object of each site can keep. An object of a single site does
+    /// not count, because the mount creates it only once.
+    fn kept(&self, single: &[bool], repeated: &[usize]) -> Vec<Option<Kept>> {
+        let mut kept = vec![Some(Kept::default()); self.nodes.len()];
+        // Components are numbered from the leaves.
+        let mut order: Vec<_> = (0..self.nodes.len()).filter(|node| !single[*node]).collect();
+        order.sort_by_key(|node| repeated[*node]);
+        for node in order.into_iter().chain((0..self.nodes.len()).filter(|node| single[*node])) {
+            let size = self.size(node, |target| match self.nodes[target].1 {
+                Kind::Text => Some(Kept { objects: 0, texts: 1 }),
+                Kind::Bytes => None,
+                _ if single[target] => Some(Kept::default()),
+                _ if repeated[target] == repeated[node] => None,
+                _ => kept[target],
+            });
+            kept[node] = size.map(|size| size.plus(Kept { objects: usize::from(!single[node]), texts: 0 }));
+        }
+        kept
     }
 
     fn place(&self, (function, pc): (usize, usize)) -> String {
@@ -946,6 +1145,7 @@ impl<'a> Proof<'a> {
             Kind::Generator(_) => "a generator",
             Kind::Error => "an error",
             Kind::Tree => "decoded data",
+            Kind::Text | Kind::Bytes => "data",
         };
         format!("{kind} from {}", self.place((function, pc)))
     }
@@ -974,13 +1174,14 @@ impl<'a> Proof<'a> {
         self.bodies[function].as_ref().is_none_or(|body| body.repeats.get(pc).copied().unwrap_or(true))
     }
 
-    fn single_sites(&self) -> Vec<bool> {
-        let functions = self.single_functions();
-        self.nodes.iter().map(|((function, pc, _), _)| {
-            // The shared built-in method owns nothing.
-            *function == usize::MAX || functions[*function] && !self.repeats(*function, *pc)
-                && !self.many.contains(&(*function, *pc))
-        }).collect()
+    fn once(&self, function: usize, pc: usize) -> bool {
+        self.single[function] && !self.repeats(function, pc) && !self.many.contains(&(function, pc))
+    }
+
+    // A tree is many objects. The shared nodes own nothing.
+    fn single_site(&self, node: Node) -> bool {
+        let ((function, pc, _), kind) = self.nodes[node];
+        node < SHARED || kind != Kind::Tree && self.once(function, pc)
     }
 
     fn build(&mut self, id: usize) -> Result<Body> {
@@ -1130,9 +1331,18 @@ impl<'p, 'a> Builder<'p, 'a> {
         self.function.register_reps.as_ref().is_some_and(|reps| reps[register].managed())
     }
 
+    /// A leaf that any register can hold. A managed register needs `size`.
+    fn constant(&self, register: usize, size: Var) -> Var {
+        match self.function.register_reps.as_ref().map(|reps| reps[register]) {
+            Some(Rep::String) => TEXT,
+            Some(rep) if !rep.managed() => NONE,
+            _ => size,
+        }
+    }
+
     fn initial(&self, register: usize) -> Var {
         self.proof.parameters[self.id].get(register).copied()
-            .filter(|_| self.managed(register)).unwrap_or(NONE)
+            .filter(|_| self.managed(register)).unwrap_or(self.constant(register, NONE))
     }
 
     /// The value a predecessor leaves, unless it only passed it through.
@@ -1192,12 +1402,18 @@ impl<'p, 'a> Builder<'p, 'a> {
     }
 
     fn set(&mut self, register: usize) -> Result<Var> {
-        let value = if self.managed(register) { self.proof.var()? } else { NONE };
+        let value = if self.managed(register) { self.proof.var()? } else { self.constant(register, NONE) };
         self.current.insert(register, value);
-        if value != NONE {
+        if value > THROWN {
             self.owned.push(value);
         }
         Ok(value)
+    }
+
+    /// The instruction produces a leaf of at most this size.
+    fn leaf(&mut self, register: usize, size: Var) {
+        let value = self.constant(register, size);
+        self.current.insert(register, value);
     }
 
     fn effect(&mut self, effect: Effect) {
@@ -1205,7 +1421,9 @@ impl<'p, 'a> Builder<'p, 'a> {
     }
 
     fn store(&mut self, owner: Var, place: Place, name: Name, value: Var, fresh: bool) {
-        if value != NONE {
+        // Another element makes a sequence larger whatever its value is.
+        let named = matches!(name, Name::Slot(name) if !unnamed((place, name)));
+        if value != NONE || !named {
             self.effect(Effect::Store { owner, place, name, value, fresh });
         }
     }
@@ -1224,6 +1442,20 @@ impl<'p, 'a> Builder<'p, 'a> {
         if from != NONE && to != NONE {
             self.effect(Effect::Copy { to, from });
         }
+    }
+
+    /// The number that an earlier instruction of the block left in a register.
+    fn number(&self, mut register: usize) -> Option<f64> {
+        for op in self.function.code[self.starts[self.block]..self.pc].iter().rev() {
+            if op.opcode == 63 && op.c & 65535 == register { return None; }
+            if !writes(op).into_iter().any(|written| written == register) { continue; }
+            match op.opcode {
+                0 => return self.proof.package.constants().get(op.b)?.number().ok(),
+                3 => register = op.b,
+                _ => return None,
+            }
+        }
+        None
     }
 
     fn window(&mut self, window: Option<std::ops::Range<usize>>) -> Result<Vec<Var>> {
@@ -1311,7 +1543,10 @@ impl<'p, 'a> Builder<'p, 'a> {
         self.initialize(&order, &joined, &mut effects);
         if self.function.is_generator {
             let parameters = self.proof.parameters[self.id].iter().copied();
-            effects.extend(self.owned.iter().copied().chain(parameters).chain([THROWN])
+            let text = (0..self.function.registers).any(|register| self.constant(register, NONE) == TEXT);
+            let caught = !self.function.handlers.is_empty();
+            effects.extend(self.owned.iter().copied().chain(parameters)
+                .chain(text.then_some(TEXT)).chain(caught.then_some(THROWN))
                 .map(|value| (0, Effect::Frame { value })));
         }
         Ok(Body { effects, repeats: self.repeats })
@@ -1405,12 +1640,22 @@ impl<'p, 'a> Builder<'p, 'a> {
                 let value = self.get(b)?;
                 self.current.insert(a, value);
             }
-            4..=13 | 17 | 20 | 21 | 23..=26 | 29..=32 | 34 | 48..=53 | 60 | 68 | 70 | 84 => {
-                self.set(a)?;
-            }
+            // Numbers, tests, dates and pin handles have a small fixed size.
+            5..=13 | 20 | 26 | 30 | 31 | 34 | 48..=53 | 60 | 68 | 84 => self.leaf(a, NONE),
+            4 | 17 | 21 | 23..=25 | 29 | 32 | 70 => self.leaf(a, TEXT),
             14 | 15 | 18 | 19 | 22 | 28 | 47 | 62 | 65..=67 => {}
             // Typed memory and views own numeric words only.
-            54 if matches!(b, 0..=55 | 57..=80) => { self.set(a)?; }
+            54 if matches!(b, 0..=55 | 57..=80) => {
+                // An allocation of a constant length. An element has at most
+                // eight bytes.
+                let length = match (b, arguments(c, registers)) {
+                    (0, Some(window)) => self.number(window.start),
+                    (2 | 31, Some(window)) if window.len() > 1 => self.number(window.start + 1).map(|length| length * 8.0),
+                    _ => None,
+                };
+                let small = length.is_some_and(|length| length <= super::MAX_STRING_BYTES as f64);
+                self.leaf(a, if small { TEXT } else { BYTES });
+            }
             16 => {
                 let value = self.get(a)?;
                 self.copy(self.proof.returns[self.id], value);
@@ -1437,13 +1682,13 @@ impl<'p, 'a> Builder<'p, 'a> {
                 let import = self.proof.package.native_imports.get(b).and_then(native_rule);
                 let to = self.set(a)?;
                 match import {
-                    Some(Native::Leaf) => {}
+                    Some(Native::Leaf) => self.leaf(a, BYTES),
                     Some(Native::Tree) => self.effect(Effect::New { to, kind: Kind::Tree }),
                     Some(Native::Promise) => self.effect(Effect::NativePromise { to }),
                     Some(Native::Event) => for callee in arguments {
                         self.effect(Effect::Call(Call {
                             to: NONE, callee: Callee::Value(callee), receiver: NONE,
-                            arguments: Vec::new(), spread: None, repeated: true,
+                            arguments: vec![TEXT; super::MAX_CALL_ARGUMENTS], spread: None, repeated: true,
                         }));
                     },
                     None => return self.refuse(format_args!("native import {b}")),
@@ -1604,7 +1849,7 @@ impl<'p, 'a> Builder<'p, 'a> {
                 self.load(to, values[0], Field, name);
                 // Only text and symbols can name a built-in method.
                 if self.managed(base + 1) || self.proof.keys.contains_key(&values[1])
-                    || matches!(self.function.register_reps.as_ref().unwrap()[base + 1], super::typed::Rep::String)
+                    || matches!(self.function.register_reps.as_ref().unwrap()[base + 1], Rep::String)
                 {
                     self.effect(Effect::Method { to, owner: values[0], name });
                 }
@@ -1613,12 +1858,20 @@ impl<'p, 'a> Builder<'p, 'a> {
                 self.store(values[0], Field, Name::Var(values[1]), values[2], false);
                 self.alias(a, to, values[2]);
             }
-            // Text, numbers, tests, removal and native scalar parsing.
-            3 | 12..=14 | 23 | 25 | 28 | 29 | 32..=44 | 46..=48 | 64..=75 | 77..=79 | 96..=115 | 128
-            | 130 | 131 | 133..=139 | 163..=166 | 169..=172 | 175..=177 | 193 | 201 | 202 | 204 | 206 | 207
-            | 211..=213 | 215 | 218..=223 | 225..=235 | 192 => {}
+            // Numbers, tests, removal and native scalar parsing.
+            3 | 12 | 13 | 23 | 25 | 28 | 29 | 32 | 33 | 35 | 37..=44 | 46..=48 | 64 | 69..=72 | 96..=115
+            | 130 | 134..=139 | 163..=166 | 169..=172 | 175..=177 | 193 | 201 | 211 | 213 | 215 | 218
+            | 220 | 221 | 225..=235 => self.leaf(a, NONE),
+            // Text, errors, expressions and replacement plans.
+            14 | 34 | 36 | 65..=68 | 73..=75 | 77..=79 | 128 | 131 | 133 | 192 | 202 | 204 | 206 | 207
+            | 222 | 223 => self.leaf(a, TEXT),
+            // Lists of numbers.
+            212 | 219 => self.leaf(a, BYTES),
             // Fresh arrays of text, symbols or numbers.
-            4 | 76 | 194..=196 | 200 | 203 | 205 | 224 => array(self),
+            4 | 76 | 194..=196 | 200 | 203 | 205 | 224 => {
+                array(self);
+                self.effect(Effect::Fill { to, from: TEXT });
+            }
             5 => {
                 array(self);
                 for value in values { self.put(to, ITEM, value, true); }
@@ -1700,7 +1953,7 @@ impl Effect {
         if open.is_empty() && !matches!(self, Self::New { .. }) { return false; }
         let mut used = self.clone();
         let mut receiver = NONE;
-        if let Self::Store { owner, .. } | Self::Merge { to: owner, .. } = &mut used {
+        if let Self::Store { owner, .. } | Self::Merge { to: owner, .. } | Self::Fill { to: owner, .. } = &mut used {
             receiver = std::mem::replace(owner, NONE);
         }
         let seen = std::cell::RefCell::new(Vec::new());
@@ -1717,7 +1970,7 @@ impl Effect {
         let mut vars: Vec<&mut Var> = Vec::new();
         match self {
             Self::New { to, .. } | Self::NativePromise { to } => vars.push(to),
-            Self::Copy { to, from } | Self::Merge { to, from, .. } | Self::Concat { to, from }
+            Self::Copy { to, from } | Self::Merge { to, from, .. } | Self::Fill { to, from } | Self::Concat { to, from }
             | Self::Iterator { to, from } | Self::Await { to, from } => vars.extend([to, from]),
             Self::Load { to, owner, name: key, .. } | Self::Method { to, owner, name: key, .. } => {
                 name(key);

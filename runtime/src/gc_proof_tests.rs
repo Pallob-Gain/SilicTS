@@ -204,8 +204,15 @@ fn a_repeated_cycle_through_any_kind_of_edge_keeps_the_collector() {
         let report = package(code.clone(), true).collector_report();
         assert!(!report.reasons.is_empty(), "{name}");
         assert!(report.reasons.iter().all(|reason| reason.ends_with("in a repeated cycle")), "{name}: {:?}", report.reasons);
-        // The same cycle made once can stay until the mount ends.
-        assert_ne!(omission(code.clone(), false), Omission::Retained, "{name}");
+        // The same cycle made once can stay until the mount ends, unless it
+        // owns an array that the runtime fills with any number of elements.
+        let report = package(code.clone(), false).collector_report();
+        let filled = ["slice", "concat", "flattened", "all", "all settled", "any", "rest array", "cursor result",
+            "spread method", "spread call"];
+        if filled.contains(&name) {
+            assert!(report.reasons.iter().all(|reason| reason.ends_with("whose contents have no size limit")), "{name}");
+        }
+        assert_eq!(report.reasons.is_empty(), !filled.contains(&name), "{name}: {:?}", report.reasons);
         // Without its last store the graph has no cycle at all.
         let mut open = code;
         open[store] = op(65, 0, 0, 0);
@@ -274,6 +281,82 @@ fn a_site_runs_once_only_if_nothing_can_start_it_again() {
     p.native_imports = vec![Import::UiBindEvent];
     code(&mut p, 0, vec![op(0, 1, ONE, 0), op(36, 2, STEP, 0), op(35, 3, 0, window(1, 2)), op(16, 0, 0, 0)]);
     assert_eq!(p.collector_omission(), Omission::Retained);
+}
+
+#[test]
+fn a_cycle_made_once_can_keep_only_a_small_fixed_amount() {
+    // After the constants of the package and two lengths.
+    const KEYS: usize = CHILD + 3;
+    // r0 is an object that owns itself, r1 an array and r2 a map. Both belong
+    // to r0. The loop then changes what r0 owns for ever.
+    let report = |before: &[Instruction], turn: &[Instruction]| {
+        let set = |owner, key, value| [op(3, 12, owner, 0), op(0, 13, key, 0), op(3, 14, value, 0),
+            op(55, 11, 2, window(12, 3))];
+        let mut code = [object(0).as_slice(), &set(0, X, 0), &[op(55, 1, 5, 0)], &set(0, CHILD, 1),
+            &[op(55, 2, 160, 0)], &set(0, KEYS, 2), before].concat();
+        let start = code.len();
+        code.push(op(65, 0, 0, 0));
+        code.extend(turn);
+        code.push(op(14, 0, 0, start));
+        let mut p = package(code, false);
+        p.constants.extend([8192.0, 8193.0].map(Value::Number));
+        p.constants.extend((0..20).map(|key| Value::String(format!("k{key}").into())));
+        p.collector_report()
+    };
+    let set = |key, value| [op(3, 3, 0, 0), op(0, 4, KEYS + key, 0), op(3, 5, value, 0), op(55, 6, 2, window(3, 3))];
+    let join = |parts: &[&[Instruction]]| parts.concat();
+    let text = op(55, 7, 36, window(10, 1));
+    let bytes = |length| [op(0, 8, ONE, 0), op(0, 9, length, 0), op(54, 7, 2, window(8, 4))];
+    let fixed: Vec<(&str, Vec<Instruction>, usize, usize)> = vec![
+        ("nothing", vec![], 0, 0),
+        ("one object at a time", join(&[&object(7), &set(1, 7)]), 1, 0),
+        ("an object that owns another", join(&[&object(8), &[op(37, 7, 8, 0)], &set(1, 7)]), 2, 0),
+        ("either of two objects", join(&[&object(7), &set(1, 7), &object(7), &set(1, 7)]), 1, 0),
+        ("the longer of two chains", join(&[&object(8), &[op(37, 7, 8, 0)], &set(1, 7), &object(7), &set(1, 7)]), 2, 0),
+        ("text", join(&[&[text], &set(1, 7)]), 0, 1),
+        ("a buffer of a constant length", join(&[&bytes(CHILD + 1), &set(1, 7)]), 0, 1),
+        ("a closure over text", join(&[&[text, op(36, 7, CALLBACK, window(7, 1))], &set(1, 7)]), 1, 1),
+        ("the first object again", set(1, 0).to_vec(), 0, 0),
+    ];
+    for (name, turn, objects, texts) in fixed {
+        let report = report(&[], &turn);
+        assert_eq!((report.reasons, report.kept), (vec![], Kept { objects, texts }), "{name}");
+    }
+    // Each instruction outside the loop adds one element.
+    let push = |value| [op(3, 3, 1, 0), op(3, 4, value, 0), op(55, 6, 6, window(3, 2))];
+    let twice = report(&join(&[&push(0), &object(7), &push(7)]), &[]);
+    assert_eq!((twice.reasons, twice.kept), (vec![], Kept::default()));
+    let number = op(0, 7, ONE, 0);
+    let unlimited: Vec<(&str, Vec<Instruction>)> = vec![
+        ("elements", join(&[&object(7), &push(7)])),
+        ("numbers", join(&[&[number], &push(7)])),
+        ("indexed numbers", vec![number, op(82, 1, 7, 7)]),
+        ("map entries", vec![number, op(3, 3, 2, 0), op(3, 4, 7, 0), op(3, 5, 7, 0), op(55, 6, 162, window(3, 3))]),
+        ("computed keys", vec![number, op(3, 3, 0, 0), op(3, 4, 7, 0), op(3, 5, 7, 0), op(55, 6, 2, window(3, 3))]),
+        ("a chain", join(&[&object(7), &[op(3, 3, 0, 0), op(0, 4, KEYS + 1, 0), op(55, 8, 1, window(3, 2)), op(3, 3, 7, 0),
+            op(3, 5, 8, 0), op(55, 6, 2, window(3, 3))], &set(1, 7)])),
+        ("a long buffer", join(&[&bytes(CHILD + 2), &set(1, 7)])),
+        ("a buffer of any length", join(&[&[op(0, 8, ONE, 0), op(3, 9, 10, 0), op(54, 7, 2, window(8, 4))], &set(1, 7)])),
+        ("decoded data", join(&[&[op(55, 7, 129, window(10, 1))], &set(1, 7)])),
+        ("a list of numbers", join(&[&[op(55, 7, 212, 0)], &set(1, 7)])),
+        ("private brands", join(&[&object(4), &[op(3, 3, 0, 0), op(0, 5, ONE, 0), op(55, 6, 30, window(3, 3))]])),
+        ("a slice", join(&[&[op(3, 3, 1, 0), op(0, 4, ONE, 0), op(0, 5, ONE, 0), op(55, 7, 10, window(3, 3))], &set(1, 7)])),
+        ("copied keys", join(&[&object(3), &[number, op(3, 4, 7, 0), op(3, 5, 7, 0), op(55, 6, 2, window(3, 3)), op(3, 4, 3, 0),
+            op(3, 3, 0, 0), op(55, 6, 17, window(3, 2))]])),
+    ];
+    for (name, turn) in unlimited {
+        let report = report(&[], &turn);
+        assert_eq!((report.reasons.len(), report.kept), (1, Kept::default()), "{name}: {:?}", report.reasons);
+        assert!(report.reasons[0].ends_with("whose contents have no size limit"), "{name}: {:?}", report.reasons);
+    }
+    // Each named field keeps one object or text.
+    let fill = |count: usize, value: &[Instruction]| report(&[], &(1..=count).flat_map(|key| join(&[value, &set(key, 7)])).collect::<Vec<_>>());
+    for (limit, value) in [(KEPT.objects, object(7).to_vec()), (KEPT.texts, vec![text])] {
+        let accepted = fill(limit, &value);
+        assert_eq!((accepted.reasons.len(), accepted.kept.objects + accepted.kept.texts), (0, limit));
+        let refused = fill(limit + 1, &value).reasons;
+        assert!(refused.len() == 1 && refused[0].contains(&(limit + 1).to_string()), "{refused:?}");
+    }
 }
 
 #[test]

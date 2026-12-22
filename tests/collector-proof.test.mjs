@@ -114,6 +114,80 @@ console.log('done');`);
 	});
 });
 
+// Everything that a cycle made once owns would stay until the mount ends. The
+// second half of each program then needs the storage that the first half used.
+const table = `interface Row { id: int }
+function table(count: int): int { const rows: Row[] = []; for (let i = 0; i < count; i++) rows.push({ id: i }); return rows.length; }`;
+const tree = 'interface Tree { nodes: Leaf[] }\ninterface Leaf { root: Tree; id: int }';
+const onceOnly = {
+	tree: [`${tree}
+function load(): int {
+	const root: Tree = { nodes: [] };
+	for (let i = 0; i < 600; i++) root.nodes.push({ root, id: i });
+	return root.nodes.length;
+}`, 'load()', 600],
+	closures: [`class Bus { handlers: (() => int)[] = []; count: int = 0; add(value: int): void { this.handlers.push(() => this.count + value); } }
+function load(): int { const bus = new Bus(); for (let i = 0; i < 100; i++) bus.add(i); return bus.handlers.length; }
+function later(): int { const all: (() => int)[] = []; for (let i = 0; i < 100; i++) all.push(() => i); return all.length; }`, 'load() + later()', 200],
+	phases: [`${tree}
+function first(): int { const root: Tree = { nodes: [] }; for (let i = 0; i < 600; i++) root.nodes.push({ root, id: i }); return root.nodes.length; }
+function second(): int { const root: Tree = { nodes: [] }; for (let i = 0; i < 600; i++) root.nodes.push({ root, id: i }); return root.nodes.length; }`, 'first() + second()', 1200],
+	// The cycles of the next programs pass only objects that exist once.
+	statics: [`function load(): int {
+	class Cache { static rows: Row[] = []; static add(id: int): void { Cache.rows.push({ id }); } }
+	for (let i = 0; i < 600; i++) Cache.add(i);
+	return Cache.rows.length;
+}`, 'load()', 600],
+	owner: [`interface Page { self: Page | null; rows: Row[] }
+function load(): int {
+	const page: Page = { self: null, rows: [] };
+	page.self = page;
+	for (let i = 0; i < 600; i++) page.rows.push({ id: i });
+	return page.rows.length;
+}`, 'load()', 600],
+	chain: [`interface Link { next: Link | null }
+interface Page { self: Page | null; last: Link | null }
+function load(): int {
+	const page: Page = { self: null, last: null };
+	page.self = page;
+	for (let i = 0; i < 600; i++) page.last = { next: page.last };
+	return 600;
+}`, 'load()', 600],
+};
+
+test('a cycle made once cannot use up the storage limits', { timeout: 300000 }, async t => {
+	const compile = workspace(t);
+	for (const [name, [declarations, call, loaded]] of Object.entries(onceOnly)) await t.test(name, async t => {
+		const { file, policy } = compile(name, `${table}\n${declarations}
+console.log(${call});
+for (let turn = 0; turn < 3; turn++) console.log(table(600));`);
+		const expected = [loaded, 600, 600, 600].map(String);
+		assert.equal(policy, 'retained');
+		assert.deepEqual(interpret(file), expected);
+		if (name !== 'tree') return;
+		if (missing) {
+			assert.notEqual(process.env.UVM_REQUIRE_LLVM, '1', missing);
+			return t.diagnostic(missing);
+		}
+		const output = file.replace(/uvm$/, process.platform === 'win32' ? 'exe' : 'native');
+		await buildAot({ input: file, output, clang }, { quiet: true });
+		assert.deepEqual(logs(run(output, [], '')), expected);
+	});
+	// The cycle keeps one row, one closure and one text at a time.
+	const { file, policy } = compile('small', `${table}
+interface Page { self: Page | null; last: Row | null; text: string; read: (() => int) | null }
+function load(): int {
+	const page: Page = { self: null, last: null, text: '', read: null };
+	page.self = page;
+	for (let i = 0; i < 600; i++) { page.last = { id: i }; page.text = 'row ' + String(i); page.read = () => i; }
+	return page.text.length;
+}
+console.log(load());
+for (let turn = 0; turn < 3; turn++) console.log(table(1000));`);
+	assert.equal(policy, 'omitted-acyclic-v1');
+	assert.deepEqual(interpret(file), ['7', '1000', '1000', '1000']);
+});
+
 test('the description names the store that repeats a cycle', t => {
 	const compile = workspace(t);
 	const describe = source => JSON.parse(run(join(tools, 'uvm-aot' + suffix), [compile('explain', source).file, '--describe-collector']));
@@ -127,7 +201,14 @@ for (let i = 0; i < 3; i++) ring();`);
 const worker = Thread.spawn(() => 'x'); console.log(await worker.join());`);
 	assert.equal(unknown.omitted, false);
 	assert.match(unknown.reasons[0], /^native import silicts\.thread\.\S+ has no ownership rule$/);
-	assert.deepEqual(describe('console.log(1);'), { omitted: true, promises: false, sites: 0, single: 1, reasons: [] });
+	const array = describe(`interface Page { self: Page | null; rows: int[] }
+function load(): void { const page: Page = { self: null, rows: [] }; page.self = page; for (let i = 0; i < 9; i++) page.rows.push(i); }
+load();`);
+	assert.equal(array.omitted, false);
+	assert.deepEqual(array.kept, { objects: 0, texts: 0 });
+	assert.match(array.reasons.join(), /^load@\d+ .* in a cycle that keeps an array from load@\d+ .*, whose contents have no size limit$/);
+	assert.deepEqual(describe('console.log(1);'),
+		{ omitted: true, promises: false, sites: 0, single: 0, kept: { objects: 0, texts: 0 }, reasons: [] });
 	const both = spawnSync(join(tools, 'uvm-aot' + suffix), [compile('both', 'console.log(1);').file, '--describe', '--describe-collector'], { encoding: 'utf8', windowsHide: true });
 	assert.notEqual(both.status, 0);
 	assert.match(both.stderr, /--describe-collector excludes/);
