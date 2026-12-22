@@ -54,7 +54,31 @@ function ownership(round) {
 		'ownership-grouped': grouped };
 }
 
-const checks = { strings, vary, dispatch, ownership };
+// Rebuild the messages of json.ts and floors/json.c from the round number.
+function json(round) {
+	const names = (length, unit) => Array.from({ length: 16 }, (_, i) => {
+		const text = String.fromCharCode(97 + (round + i) % 26);
+		return (text + unit.repeat(Math.floor((length - 1) / unit.length))).padEnd(length, 'z');
+	});
+	const devices = list => list.map((name, i) => ({ id: (round * 16 + i) * 37 - 900, name, on: i % 2 === 1 }));
+	const check = (total, text) => [...text].reduce((sum, c) => Math.imul(sum, 31) + c.charCodeAt(0) | 0, total);
+	const encode = rows => {
+		const texts = Array.from({ length: 64 }, (_, i) => JSON.stringify(rows(i)));
+		return check(texts.reduce((sum, text) => sum + text.length, 0), texts[63]);
+	};
+	const decode = rows => check(4 * rows.reduce((sum, row) => sum + row.id, 0), rows[15].name);
+	const short = names(4, 'unit'), lists = { '32B': short, '128B': names(100, 'sensor-'), '1024B': names(996, 'telemetry ') };
+	const suite = (prefix, run) => Object.entries(lists).map(([size, list]) => [prefix + size, run(devices(list))]);
+	const each = rows => encode(i => rows[i & 15]);
+	return Object.fromEntries([
+		...suite('json-encode-', each),
+		['json-encode-escaped', each(devices(names(100, 'say "hi"\n\tC:\\tmp ')))],
+		['json-encode-literal', encode(i => ({ id: round * 100 + i, name: short[i & 15], on: i % 2 === 1 }))],
+		...suite('json-decode-', decode),
+	]);
+}
+
+const checks = { strings, vary, dispatch, ownership, json };
 export function controlJob(entry) {
 	if (typeof entry !== 'string' || !Object.hasOwn(checks, entry)) throw new Error('Unknown stand-alone control');
 	const name = 'control-only-' + entry;

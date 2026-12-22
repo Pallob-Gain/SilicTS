@@ -39,7 +39,7 @@
 			"placementTrial": true
 		}
 	],
-	"controls": ["vary", "strings", "dispatch"],
+	"controls": ["vary", "strings", "dispatch", "json"],
 	"diagnostics": ["async-handoff", "async-controls", "main"],
 	"noise": {
 		"absoluteUs": 0.1
