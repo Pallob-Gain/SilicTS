@@ -33,6 +33,8 @@ pub(crate) struct Bindings {
     pub depth_bound: Option<usize>,
     /// Registers that hold only checked records, for the native audit.
     pub records: Vec<usize>,
+    /// Constant lists that no instruction of the program can change.
+    pub tables: Vec<crate::tables::Table>,
     exact: Arc<BTreeMap<usize, Entry>>,
 }
 
@@ -47,7 +49,7 @@ impl Bindings {
             matches!(block.operation, Operation::Value { opcode: 55, b: 219, .. }));
         Self { machine_numbers: package.aot_machine_numbers(), primitive_lists,
             clock: package.aot_clock_import(), exact: Arc::new(exact), direct_only: false, depth_bound: None,
-            discarded_calls: Vec::new(), records: Vec::new(), stringify: Vec::new(), json_literals: Vec::new(), json_moves: Vec::new(),
+            discarded_calls: Vec::new(), records: Vec::new(), tables: Vec::new(), stringify: Vec::new(), json_literals: Vec::new(), json_moves: Vec::new(),
             metadata: package.aot_metadata(), widget_links: package.aot_widget_links().map(Arc::new) }
     }
 
@@ -70,7 +72,7 @@ impl Bindings {
 }
 
 /// Instructions that control flow can reach other than by falling through.
-fn jump_targets(function: &crate::ir::Function) -> Vec<bool> {
+pub(crate) fn jump_targets(function: &crate::ir::Function) -> Vec<bool> {
     let mut entry = vec![false; function.blocks.len()];
     for block in &function.blocks {
         match block.operation {

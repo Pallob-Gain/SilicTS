@@ -562,6 +562,9 @@ impl Program {
                 |reg| package.aot_record_layout(id, reg));
         }
         crate::integer::specialize_machine(&mut program);
+        for (function, tables) in crate::tables::find(&program).into_iter().enumerate() {
+            program.functions[function].bindings.tables = tables;
+        }
         Ok(program)
     }
 

@@ -1116,6 +1116,20 @@ impl Registry {
         self.container_slots() < threshold
     }
 
+    /// Create a list over constant image storage with its ordinary charge.
+    /// None has no effect: any collection request or quota failure belongs to
+    /// one exact instruction of the ordinary construction. The bound may only
+    /// overstate, and that construction then refreshes it.
+    /// # Safety
+    /// See `PrimitiveList::new_table`.
+    #[cfg(any(not(target_os = "espidf"), feature = "flash-lists"))]
+    pub(super) unsafe fn list_table(&mut self, kind: u8, words: *const u8, len: usize, other: usize) -> Option<Value> {
+        use super::typed::list;
+        let used = self.storage_bound().saturating_add(other);
+        (self.spare_slot() && self.charge_reserved_rows(used, list::cost(len), 1))
+            .then(|| Value::PrimitiveList(list::PrimitiveList::new_table(&mut self.lists, kind, words, len)))
+    }
+
     pub(super) fn room_without_new_slot(&mut self, additional: usize, other: usize) -> Result<()> {
         if self.spare_slot() {
             self.check_growth(additional, other)

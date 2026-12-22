@@ -488,6 +488,12 @@ export function firmwareUsesScalarPages(llvm) {
 	return /^\s*%[\w.-]+\s*=\s*call ptr @uvm_aot_try_emplace_run\(/m.test(llvm);
 }
 
+// The emitter declares this helper, and the registration checks its signature,
+// only if the program has a constant list that nothing can change.
+export function firmwareUsesFlashLists(llvm) {
+	return /^declare i32 @uvm_aot_list_table\(/m.test(llvm);
+}
+
 // Released blocks that the next allocation of the same kind may take over.
 // Scalar records and dense lists keep theirs on the speed profile only. One
 // JSON record is bounded in values.rs and serves every native build.

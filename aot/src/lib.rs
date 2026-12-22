@@ -15,6 +15,7 @@ mod property;
 mod refs;
 mod scalar;
 mod table_capacity;
+mod tables;
 use scalar::budgeted;
 mod values;
 
@@ -59,7 +60,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
             "packed_window", "numeric_window", "packed_windows", "packed_mix", "number_window",
             "list_pair_room2", "get_number", "value_scalar", "enter_slots", "enter_scalars",
             "finish_call_scalar", "seq_get_scalar", "seq_at_scalar", "buffer_get_scalar",
-            "machine_length_scalar", "lane_list_window", "machine_view_window",
+            "machine_length_scalar", "lane_list_window", "list_table", "machine_view_window",
             "primitive_scalar", "unbox_scalar", "alloc_scalar", "try_emplace_scalar", "try_emplace_run", "scalar_field_slot", "try_scalar_field", "record_view",
             "return_scalar_counted", "field_get_scalar", "dense_window", "json_parse_typed_scalar", "json_literal", "json_record",
             "property_set", "map_set_i32", "set_add_i32", "private_i32_run", "cursor_numbers", "cursor_row", "table_rows", "cursor_window", "class_id", "dataview_get", "view_read", "sequence_read",
@@ -402,6 +403,10 @@ fn uses_clock(program: &Program) -> bool {
     program.functions.iter().any(|f| {
         f.blocks.iter().any(|block| f.clock_binding(block.operation).is_some())
     })
+}
+
+fn uses_tables(program: &Program) -> bool {
+    program.functions.iter().any(|f| !f.bindings.tables.is_empty())
 }
 
 fn checked_triple(triple: &str) -> Result<(), String> {
@@ -1247,6 +1252,9 @@ fn emit_llvm_reporting(
             out.push_str("declare void @uvm_aot_packed_mix(ptr, i32, i32, i32, i32, ptr)\n");
             out.push_str("declare ptr @uvm_aot_number_window(ptr, i32, ptr)\n");
             out.push_str("declare i32 @uvm_aot_list_pair_room2(ptr, i32)\n");
+            if dispatch == Dispatch::FastOnly && uses_tables(program) {
+                out.push_str("declare i32 @uvm_aot_list_table(ptr, ptr, i32, i32, i32)\n");
+            }
             out.push_str("declare i32 @uvm_aot_get_number(ptr, i32, ptr)\n");
             out.push_str("declare i32 @uvm_aot_value_scalar(ptr, i32, i32, i32, i32, ptr)\n");
         }
@@ -1454,6 +1462,12 @@ fn emit_llvm_reporting(
         }
         if out.len() > limit {
             return Err(LLVM_SIZE_ERROR.into());
+        }
+    }
+    for (id, function) in program.functions.iter().enumerate() {
+        for table in &function.bindings.tables {
+            // A body without scalar lowering keeps the original instructions.
+            if out.contains(&format!("ptr {},", table.symbol(id))) { table.data(&mut out, id); }
         }
     }
     if native_bitwise {
@@ -2202,6 +2216,9 @@ fn emit_registration_impl(
         }
         for name in scalar_readers(program) {
             writeln!(out, "const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_{name}_scalar;").unwrap();
+        }
+        if uses_tables(program) {
+            out.push_str("const _: unsafe extern \"C\" fn(*mut Context, *const uvm_runtime::aot::ListTable, u32, u32, u32) -> i32 = uvm_runtime::aot::uvm_aot_list_table;\n");
         }
         if uses_clock(program) {
             out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, *mut i64) -> i32 = uvm_runtime::aot::uvm_aot_clock_i64;\n");

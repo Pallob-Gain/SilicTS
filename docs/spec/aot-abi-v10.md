@@ -143,6 +143,42 @@ A full page has no unpublished slots and leaves any partial page intact.
 Short tails, partial arrays, and unstable owners retain individual stores.
 The package format and the budgeted executor are unchanged.
 
+## Constant lists
+
+Firmware code keeps the elements of a list literal in flash when four or
+more machine constants of one kind follow its `VALUE_OP 219` directly and
+nothing in the program can change that list. The list then borrows its
+elements from the image instead of copying them to RAM. `f64[]` uses a
+different list and is built as before.
+
+The proof covers the whole program and uses only verified IR. It follows
+the list through registers, captured cells, closure captures, direct calls
+and returns. Reading an element or the length keeps the proof. Every other
+operation ends it: a store, a push, a comparison, a search, a property or
+module slot, a native call, an exception, a suspension result, or a function
+whose callers are not all known. Loops may then read the elements through
+the ordinary list windows, because no store can use a window of this list.
+
+`uvm_aot_list_table(ctx, table, list, value, length)` runs the complete
+literal. `table` is an immutable `ListTable` record with the elements in
+native order, the PCs of the `POLL` instructions inside the literal, the
+element count, the constructor's PC and the element kind. `value` and
+`length` are registers of the last push. They hold no storage and are dead
+after the literal, like every other register that the literal writes.
+
+The list counts as one container and charges its ordinary 28 bytes plus
+eight per element, although no element is in RAM. Identity, release and
+quota decisions are the same as for a list that owns its elements. The
+helper serves a pending collection first, as the constructor does. If the
+new storage could then request a collection or exceed a limit, the helper
+builds the list from the constants one push at a time. Collections and
+traps thus occur at their original PCs. On success the caller settles its
+earlier charges at a checkpoint and charges the literal's instructions. On
+failure the helper has already charged those that ran.
+
+The builder enables the runtime feature `flash-lists` only when the IR
+declares this helper. The interpreter and budgeted code never use it.
+
 ## Build and verification
 
 [The layout definition](../../runtime/src/kernel/layout.rs) computes byte offsets

@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { firmwareFeatures, firmwareComponents, firmwareUsesScalarPages, firmwareBlockReuse, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareOwnerJobs, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, firmwareOwnerTurn, firmwareOwnerTurnFeatures, validateFirmwareOwnerTurn, firmwareInstructionCountArgs, validateFirmwareInstructionCount, validateFirmwareFixedValueSymbols, firmwareFixedMath, MATH_GROUPS, firmwareCycleCollector, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources, platformNeededBy, validateFirmwareNativeLibraryNeeds } from '../tools/firmware-features.mjs';
+import { firmwareFeatures, firmwareComponents, firmwareUsesScalarPages, firmwareUsesFlashLists, firmwareBlockReuse, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareOwnerJobs, validateFirmwareOwnerJobs, validateFirmwareEntryScratch, firmwareOwnerTurn, firmwareOwnerTurnFeatures, validateFirmwareOwnerTurn, firmwareInstructionCountArgs, validateFirmwareInstructionCount, validateFirmwareFixedValueSymbols, firmwareFixedMath, MATH_GROUPS, firmwareCycleCollector, validateFirmwareCycleCollector, validateFirmwareNativeData, validateFirmwareFeatures, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareDriverPackages, firmwareTouchProfileSources, platformNeededBy, validateFirmwareNativeLibraryNeeds } from '../tools/firmware-features.mjs';
 import { mergeFirmwareSdkconfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig } from '../tools/firmware-config.mjs';
 import { firmwareBoard } from '../tools/firmware-boards.mjs';
 
@@ -12,6 +12,13 @@ test('scalar pages require an emitted grouped store, not an IR declaration or a 
 	assert.equal(firmwareUsesScalarPages('; ' + call), false);
 	assert.equal(firmwareUsesScalarPages('  ' + call.replace('_run(', '_scalar(')), false);
 	assert.equal(firmwareUsesScalarPages('entry:\n  ' + call + ', !dbg !522'), true);
+});
+
+test('flash lists follow the declaration that the registration also checks', () => {
+	const declaration = 'declare i32 @uvm_aot_list_table(ptr, ptr, i32, i32, i32)';
+	assert.equal(firmwareUsesFlashLists('target triple = "xtensa-esp-elf"\n' + declaration), true);
+	assert.equal(firmwareUsesFlashLists('; ' + declaration), false);
+	assert.equal(firmwareUsesFlashLists(declaration.replace('list_table', 'list_pair_room2')), false);
 });
 
 test('every profile keeps one released JSON record, and only speed caches other blocks', () => {

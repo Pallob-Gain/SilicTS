@@ -46,7 +46,9 @@ Use `i32[]` for growable signed integers or `f64[]` for binary64 values.
 When the compiler proves every use of a dense literal and its aliases,
 the backing uses one, two, four or eight bytes per item according to its type.
 The quota still charges 28 bytes per list and eight per item.
-This applies to a typed empty literal too. The list keeps reference identity
+This applies to a typed empty literal too. Firmware keeps the items of a
+constant literal in flash if the program only reads its items and length
+([constant lists](spec/aot-abi-v10.md#constant-lists)). The list keeps reference identity
 and obeys the managed memory and 65,536 element limits. Its elements cannot
 form reference cycles.
 

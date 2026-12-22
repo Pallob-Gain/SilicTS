@@ -1,0 +1,122 @@
+// SilicTS constant numeric lists in firmware flash. Project license not selected.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { compareCountdown, compareTyped } from './typed-executors.mjs';
+
+// Element values of every literal that the firmware IR keeps in the image.
+function tables(ir) {
+	const words = new Map([...ir.matchAll(/^(@uvm_table_\d+_\d+)_words = internal unnamed_addr constant \[\d+ x i(\d+)\] \[([^\]]*)\]/gm)]
+		.map(([, name, bits, items]) => [name, [Number(bits), ...items.split(', ').map(item => BigInt.asUintN(64, BigInt(item.split(' ')[1])))]]));
+	for (const name of words.keys()) {
+		assert.match(ir, new RegExp(`^${name} = internal unnamed_addr constant \\{ ptr, ptr, i32, i32, i32, i32 \\}`, 'm'));
+		assert.equal(ir.split(`call i32 @uvm_aot_list_table(ptr %ctx, ptr ${name},`).length, 2);
+	}
+	return [...words.values()].map(items => items.map(Number).join(' ')).sort();
+}
+
+test('lists that only hand out elements stay in the image', { timeout: 360000 }, t => compareTyped(t, `
+	const wave: int[] = [3, -1, 4, 1, 5];
+	const small: i8[] = [-128, 127, 0, 1];
+	const half: u16[] = [65535, 1, 2, 3];
+	const single: f32[] = [0.5, -0.0, 1e10, 3];
+	const wide: u64[] = [9007199254740991, 1, 4294967296, 0];
+	function pick(index: int): int { return wave[index]; }
+	function total(): int {
+		let sum = 0;
+		for (let i = 0; i < wave.length; i++) sum += wave[i];
+		for (const item of wave) sum += item;
+		return sum;
+	}
+	const one = (index: int) => single[index];
+	const big = (index: int) => wide[index];
+	function local(index: int): int {
+		const steps: int[] = [10, 20, 30, 40];
+		const alias = steps;
+		return alias[index] + steps.length;
+	}
+	const read = (index: int) => small[index] + half[index];
+	const reads = [read];
+	console.log(pick(1), total(), local(2), reads[0](0), reads[0](1));
+	console.log(one(0), 1 / one(1), one(2), String(big(0)), String(big(2)));
+	let sum = 0;
+	for (let i = 0; i < 300; i++) sum += local(i & 3) + total();
+	console.log(sum);
+	try { pick(5); } catch (error) { console.log('never'); }
+`, ['-1 24 34 65407 128', '0.5 -Infinity 10000000000 9007199254740991 4294967296', '15900'], ir => {
+	assert.deepEqual(tables(ir), [
+		'16 65535 1 2 3', '32 10 20 30 40', '32 1056964608 2147483648 1343554297 1077936128',
+		'32 3 4294967295 4 1 5', '64 9007199254740991 1 4294967296 0', '8 128 127 0 1',
+	].sort());
+}, 'panic: index 5.0 outside sequence of length 5'));
+
+test('long literals keep their charges in loops, handlers and async bodies', { timeout: 360000 }, t => {
+	const long = Array.from({ length: 300 }, (_, i) => i * 919 % 1000), expected = [
+		`${long.reduce((sum, item, i) => sum + item * (i % 7), 0)}`, '1310', '60 caught', '26',
+	];
+	return compareTyped(t, `
+		function weighted(): int {
+			const table: int[] = [${long}];
+			let sum = 0;
+			for (let i = 0; i < table.length; i++) sum += table[i] * (i % 7);
+			return sum;
+		}
+		function nested(rounds: int): int {
+			let sum = 0;
+			for (let round = 0; round < rounds; round++) {
+				const steps: i16[] = [1, 2, 4, 8, 16, 100];
+				for (let i = 0; i < steps.length; i++) sum += steps[i];
+			}
+			return sum;
+		}
+		function guarded(fail: boolean): int {
+			let sum = 0;
+			try {
+				const steps: int[] = [10, 20, 30, 40];
+				for (let i = 0; i < 3; i++) sum += steps[i];
+				if (fail) throw new Error('caught');
+			} catch (error) { console.log(sum, error.message); }
+			return sum;
+		}
+		async function later(): Promise<int> {
+			const steps: int[] = [5, 6, 7, 8];
+			let sum = 0;
+			for (let i = 0; i < 4; i++) { sum += steps[i]; await null; }
+			return sum;
+		}
+		console.log(weighted());
+		console.log(nested(10));
+		guarded(true);
+		later().then(sum => console.log(sum));
+	`, expected, ir => {
+		assert.deepEqual(tables(ir), [`32 ${long.join(' ')}`, '16 1 2 4 8 16 100', '32 10 20 30 40', '32 5 6 7 8'].sort());
+		assert.match(ir, /^@uvm_table_\d+_\d+_polls = internal unnamed_addr constant \[[12] x i32\]/m);
+	}, undefined, app => compareCountdown(app, expected));
+});
+
+test('lists that anything could change are built as before', { timeout: 360000 }, t => compareTyped(t, `
+	const written: int[] = [1, 0, 0, 0];
+	const alias = written;
+	function write(index: int): void { const again = alias; again[index] = 9; }
+	const pushed: int[] = [2, 0, 0, 0];
+	function grow(): int { return pushed.push(1); }
+	const searched: int[] = [3, 0, 0, 0];
+	function find(item: int): boolean { return searched.includes(item); }
+	function own(index: int): int { const list: int[] = [4, 0, 0, 0]; list[index] = 9; return list[0] + list[1]; }
+	function closures(): (() => int)[] {
+		const captured: int[] = [5, 0, 0, 0];
+		return [() => { captured[0] += 1; return captured[0]; }];
+	}
+	const short: int[] = [6, 0, 0];
+	function third(index: int): int { return short[index]; }
+	const mixed: int[] = [7, 0, 0, grow()];
+	function last(index: int): int { return mixed[index]; }
+	write(1);
+	const next = closures()[0];
+	next();
+	console.log(written[1], pushed[4], find(3), find(4), own(1), next(), third(0), last(3));
+`, ['9 1 true false 13 7 6 5'], ir => {
+	assert.deepEqual(tables(ir), []);
+	assert.doesNotMatch(ir, /uvm_aot_list_table/);
+	// Every one of them is a primitive list, so only the proof decides.
+	assert.equal(ir.match(/ = call i32 @uvm_aot_value_op\(ptr %ctx, i32 \d+, i32 219,/g).length, 7);
+}));

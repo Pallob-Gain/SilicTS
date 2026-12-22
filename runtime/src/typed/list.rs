@@ -23,6 +23,27 @@ enum Lanes {
     Half(Vec<Cell<u16>>),
     Single(Vec<Cell<u32>>),
     Double(Vec<Cell<Bits>>),
+    #[cfg(any(not(target_os = "espidf"), feature = "flash-lists"))]
+    Table(Table),
+}
+
+// Elements that stay in the firmware image. The emitter proves that no
+// instruction of the program can change such a list, so changes only trap.
+#[cfg(any(not(target_os = "espidf"), feature = "flash-lists"))]
+#[derive(Debug)]
+struct Table {
+    words: *const u8,
+    len: usize,
+    width: u8,
+}
+
+#[cfg(any(not(target_os = "espidf"), feature = "flash-lists"))]
+impl Table {
+    fn cells<T>(&self) -> &[Cell<T>] {
+        // SAFETY: new_table requires this many aligned lanes of its width,
+        // which nothing writes. A Table never hands out its cells for a store.
+        unsafe { std::slice::from_raw_parts(self.words.cast(), self.len) }
+    }
 }
 
 trait Lane: Copy + Default + Into<u64> {
@@ -46,6 +67,27 @@ macro_rules! lanes {
             Lanes::Half($v) => $body,
             Lanes::Single($v) => $body,
             Lanes::Double($v) => $body,
+            #[cfg(any(not(target_os = "espidf"), feature = "flash-lists"))]
+            Lanes::Table(table) => match table.width {
+                1 => { let $v = table.cells::<u8>(); $body }
+                2 => { let $v = table.cells::<u16>(); $body }
+                4 => { let $v = table.cells::<u32>(); $body }
+                _ => { let $v = table.cells::<Bits>(); $body }
+            },
+        }
+    };
+}
+
+// The same for operations on owned storage only.
+macro_rules! owned {
+    ($lanes:expr, $v:ident => $body:expr, $table:expr) => {
+        match $lanes {
+            Lanes::Byte($v) => $body,
+            Lanes::Half($v) => $body,
+            Lanes::Single($v) => $body,
+            Lanes::Double($v) => $body,
+            #[cfg(any(not(target_os = "espidf"), feature = "flash-lists"))]
+            Lanes::Table(_) => $table,
         }
     };
 }
@@ -75,7 +117,7 @@ impl Lanes {
 
     #[cfg(feature = "reuse-list-block")]
     fn capacity(&self) -> usize {
-        lanes!(self, v => v.capacity())
+        owned!(self, v => v.capacity(), 0)
     }
 
     #[cfg(feature = "reuse-list-block")]
@@ -85,6 +127,8 @@ impl Lanes {
             Self::Half(_) => 2,
             Self::Single(_) => 4,
             Self::Double(_) => 8,
+            #[cfg(any(not(target_os = "espidf"), feature = "flash-lists"))]
+            Self::Table(table) => usize::from(table.width),
         };
         (len * width).div_ceil(WIDTH)
     }
@@ -168,17 +212,21 @@ impl Lists {
                 }
             }
         }
-        lanes!(&mut data, v => {
+        owned!(&mut data, v => {
             v.try_reserve_exact(len).map_err(|_| "number list allocation failed")?;
             v.resize_with(len, Cell::default);
-        });
+        }, unreachable!());
+        Ok(self.publish(data, len))
+    }
+
+    fn publish(&mut self, data: Lanes, len: usize) -> Rc<List> {
         let owner = self.0.get_or_insert_with(Default::default).clone();
         owner.live.set(owner.live.get() + 1);
         owner.bytes.set(owner.bytes.get() + cost(len));
-        Ok(Rc::new(List {
+        Rc::new(List {
             data: RefCell::new(data),
             owner,
-        }))
+        })
     }
 }
 
@@ -202,7 +250,7 @@ impl Drop for List {
         } else if (1..=MAX_SPARE).contains(&data.words_for(data.capacity())) {
             // The last Rc is gone. No live alias or active AOT window can
             // still use the backing. new_list initializes every slot again.
-            lanes!(&mut *data, v => v.clear());
+            owned!(&mut *data, v => v.clear(), ());
             self.owner.spare.borrow_mut().put(std::mem::replace(data, Lanes::empty(10)));
         }
     }
@@ -285,11 +333,11 @@ impl List {
     }
     pub(crate) fn truncate(&self, len: usize) {
         let old = self.len();
-        lanes!(&mut *self.data.borrow_mut(), v => v.truncate(len));
+        owned!(&mut *self.data.borrow_mut(), v => v.truncate(len), unreachable!("constant list"));
         self.release(old - len);
     }
     fn pop_bits(&self) -> Option<u64> {
-        let last = lanes!(&mut *self.data.borrow_mut(), v => u64::from(v.pop()?.get()));
+        let last = owned!(&mut *self.data.borrow_mut(), v => u64::from(v.pop()?.get()), unreachable!("constant list"));
         self.release(1);
         Some(last)
     }
@@ -320,9 +368,9 @@ impl List {
         if index == self.len() {
             return self.push_bits(bits, registry, other).map(|_| ());
         }
-        lanes!(&*self.data.borrow(), v => {
+        owned!(&*self.data.borrow(), v => {
             v.get(index).ok_or_else(panic::typed_violation)?.set(Lane::keep(bits));
-        });
+        }, return Err(panic::typed_violation()));
         Ok(())
     }
     // A register-to-register push avoids an argument slice, dynamic
@@ -341,10 +389,10 @@ impl List {
         }
         // Accounting reads the owner's byte counter, never the borrowed Vec.
         registry.check_growth(WIDTH, other)?;
-        lanes!(&mut *data, v => {
+        owned!(&mut *data, v => {
             v.try_reserve(1).map_err(|_| "number list allocation failed")?;
             v.push(Cell::new(Lane::keep(bits)));
-        });
+        }, return Err(panic::typed_violation()));
         self.owner.bytes.set(self.owner.bytes.get() + WIDTH);
         Ok(data.len())
     }
@@ -377,10 +425,10 @@ impl List {
         let bytes = WIDTH * items.len();
         registry.check_growth(bytes, other)?;
         let mut data = self.data.borrow_mut();
-        lanes!(&mut *data, v => {
+        owned!(&mut *data, v => {
             v.try_reserve(items.len()).map_err(|_| "number list allocation failed")?;
             v.extend(items.iter().map(|item| Cell::new(Lane::keep(encode(item).unwrap()))));
-        });
+        }, return Err(panic::typed_violation()));
         self.owner.bytes.set(self.owner.bytes.get() + bytes);
         Ok(Value::Number(count as f64))
     }
@@ -418,6 +466,19 @@ pub(crate) struct PrimitiveList {
     words: Rc<List>,
 }
 
+/// One element of a constant list.
+/// # Safety
+/// `words` must hold more than `index` aligned native-order lanes of `kind`.
+#[cfg(any(not(target_os = "espidf"), feature = "flash-lists"))]
+pub(crate) unsafe fn table_word(kind: u8, words: *const u8, index: usize) -> u64 {
+    match crate::primitives::width(kind) {
+        Some(8) => words.add(index).read().into(),
+        Some(16) => words.cast::<u16>().add(index).read().into(),
+        Some(32) => words.cast::<u32>().add(index).read().into(),
+        _ => words.cast::<Bits>().add(index).read().0,
+    }
+}
+
 impl PrimitiveList {
     pub(crate) fn new(lists: &mut Lists, exemplar: &Value, len: usize) -> Result<Self> {
         let Value::Primitive(kind @ 1..=9, bits) = exemplar else {
@@ -427,6 +488,18 @@ impl PrimitiveList {
             return Err(panic::typed_violation());
         }
         Ok(Self { kind: *kind, words: lists.allocate(*kind, len)? })
+    }
+
+    /// A list whose elements stay where they are. It counts, charges and
+    /// compares like any other list of the same length.
+    /// # Safety
+    /// `words` must hold `len` aligned native-order lanes of `kind`. They must
+    /// never change and must outlive every list. The program must have no
+    /// instruction that can change the list or write through its window.
+    #[cfg(any(not(target_os = "espidf"), feature = "flash-lists"))]
+    pub(crate) unsafe fn new_table(lists: &mut Lists, kind: u8, words: *const u8, len: usize) -> Self {
+        let width = (crate::primitives::width(kind).unwrap_or(64) / 8) as u8;
+        Self { kind, words: lists.publish(Lanes::Table(Table { words, len, width }), len) }
     }
 
     // A checked kind pins the interpretation of every word. Do not expose
