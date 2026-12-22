@@ -6,7 +6,7 @@ import {join,resolve} from 'node:path';
 import {compileSource} from '../compiler/index.mjs';
 import {startHost} from './network-fixtures.mjs';
 const root=resolve('.');
-const runtime=join(root,'target/debug/uvm-runtime'+(process.platform==='win32'?'.exe':''));
+const runtime=resolve(root,process.env.CARGO_TARGET_DIR??'target','debug/uvm-runtime'+(process.platform==='win32'?'.exe':''));
 async function run(source,expected){
 	await mkdir(join(root,'out'),{recursive:true});
 	const directory=await mkdtemp(join(root,'out/audio-decode-test-'));

@@ -186,7 +186,7 @@ test('a real runtime failure maps its reported function and PC to the failing TS
 	const artifact = compileSourceArtifact(source, { fileName, target: 'desktop' });
 	writeFileSync(fileName, source);
 	const input = join(directory, 'failure.uvm'); writeFileSync(input, artifact.binary);
-	const runtime = resolve('target', 'debug', process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
+	const runtime = resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'debug', process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
 	const run = spawnSync(runtime, [input], { input: 'quit\n', encoding: 'latin1', windowsHide: true, timeout: 10000 });
 	assert.equal(run.error, undefined, run.error?.message);
 	const reply = decodeOutput(run.stdout)[0];

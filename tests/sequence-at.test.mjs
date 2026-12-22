@@ -9,7 +9,7 @@ import ts from 'typescript';
 import { compileSource } from '../compiler/index.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const runtime = join(root, 'target', 'debug', process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
+const runtime = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target', 'debug', process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
 
 function execute(source, expected) {
 	mkdirSync(join(root, 'out'), { recursive: true });

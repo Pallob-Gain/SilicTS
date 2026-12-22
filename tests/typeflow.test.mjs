@@ -9,7 +9,7 @@ import { compileSourceArtifact, compileFileArtifact } from '../compiler/index.mj
 import { decodeOutput } from '../tools/protocol.mjs';
 
 const root = resolve(import.meta.dirname, '..'), output = join(root, 'out');
-const runtime = join(root, 'target/debug', process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
+const runtime = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target', 'debug', process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
 let temporary, sequence = 0;
 before(() => { fs.mkdirSync(output, { recursive: true }); temporary = fs.mkdtempSync(join(output, 'typeflow-')); });
 after(() => { if (temporary) { assert.equal(dirname(resolve(temporary)), output); fs.rmSync(temporary, { recursive: true, force: true }); } });

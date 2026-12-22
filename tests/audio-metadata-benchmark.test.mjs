@@ -25,7 +25,7 @@ test('offline decoder status benchmark preserves queued metadata and complete en
 			await readFile(join(root, 'platforms/desktop-rust/tests/fixtures/audio', name)),
 		);
 	}
-	const host = startHost(join(root, 'target/debug/uvm-runtime' + (process.platform === 'win32' ? '.exe' : '')), [input], root);
+	const host = startHost(resolve(root, process.env.CARGO_TARGET_DIR ?? 'target', 'debug/uvm-runtime' + (process.platform === 'win32' ? '.exe' : '')), [input], root);
 	try {
 		await host.waitLog(line => line === 'metadata-benchmark-complete');
 		for (const format of ['mp3', 'aac']) {

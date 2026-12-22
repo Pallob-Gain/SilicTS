@@ -164,7 +164,11 @@ export async function cargoNativeLinkArgs(target, { messages, quiet = true, buil
 		cache={format:1,runtimeBytes:metadata.size,runtimeMtimeMs:metadata.mtimeMs,paths:cargoNativeLinkPaths(messages)};
 		const temporary=file+'.'+randomUUID()+'.tmp';
 		await writeFile(temporary,JSON.stringify(cache));
-		try { await rename(temporary,file); } finally { await rm(temporary,{force:true}); }
+		// On Windows a parallel build can hold this cache open. It is only a
+		// shortcut, and the paths above are already known here.
+		try { await rename(temporary,file); }
+		catch(error) { if(!['EPERM','EACCES','EBUSY'].includes(error.code))throw error; }
+		finally { await rm(temporary,{force:true}); }
 	} else {
 		try { cache=JSON.parse((await boundedRead(file,1024*1024)).toString('utf8')); }
 		catch { /* Recreate missing/unreadable metadata from the active Cargo graph. */ }
