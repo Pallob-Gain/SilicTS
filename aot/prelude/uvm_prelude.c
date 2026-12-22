@@ -331,9 +331,11 @@ static __attribute__((noinline)) uint32_t binary64_digits(uint8_t *buf, const ui
 	return fraction_digits(buf, (uint32_t)n, bits >> 63, scaled & 63u, 0);
 }
 
-// kind is a verifier-derived compile-time constant. Narrow slots are
-// masked before formatting. Use unsigned negation even for MIN values.
-static inline uint32_t numeric_digits(uint8_t *buf, const uint8_t *src, uint32_t kind) {
+// kind is a verifier-derived compile-time constant. The selector is always
+// inlined, so an image links only the formatters of the kinds it joins.
+// Narrow slots are masked before formatting. Use unsigned negation even
+// for MIN values.
+static UVM_INLINE uint32_t numeric_digits(uint8_t *buf, const uint8_t *src, uint32_t kind) {
 	if (!kind) return binary64_digits(buf, src + 8);
 	if (kind == 9u) return binary32_digits(buf, src);
 	if (kind == 10u) return binary64_digits(buf, src + 4);
@@ -356,7 +358,7 @@ static inline uint32_t numeric_digits(uint8_t *buf, const uint8_t *src, uint32_t
 
 // The digits live only until this join. No intermediate Value, heap string
 // or register charge is needed. Hash a numeric prefix exactly once.
-static inline int numeric_view(uvm_sview *v, uint8_t *buf, const uint8_t *slot, uint32_t kind, int prefix) {
+static UVM_INLINE int numeric_view(uvm_sview *v, uint8_t *buf, const uint8_t *slot, uint32_t kind, int prefix) {
 	uint32_t len = numeric_digits(buf, slot, kind);
 	if (!len) return 0;
 	*v = (uvm_sview){buf, len, len, prefix ? uvm_fnv1a(FNV_SEED, buf, len) : 0, 0};

@@ -88,6 +88,27 @@ test('ABI v10 prelude inlines and agrees with Node strings and integer formattin
 		assert.ok(before.includes(symbol), 'fixture must exercise ' + symbol);
 		assert.ok(!after.includes(symbol), 'expected full inlining of ' + symbol);
 	}
+	// A constant kind links only its own formatter.
+	const formatters = mode => {
+		writeFileSync(join(dir, 'join.ll'), `target triple = "${/^target triple = "(.+)"$/m.exec(before)[1]}"
+declare i32 @uvm_str_add(ptr, ptr, ptr, ptr, ptr, i32)
+define i32 @first(ptr %c, ptr %q, ptr %d, ptr %a, ptr %b) {
+	%r = call i32 @uvm_str_add(ptr %c, ptr %q, ptr %d, ptr %a, ptr %b, i32 ${mode})
+	ret i32 %r
+}
+define i32 @second(ptr %c, ptr %q, ptr %d, ptr %a, ptr %b) {
+	%r = call i32 @uvm_str_add(ptr %c, ptr %q, ptr %d, ptr %a, ptr %b, i32 ${mode})
+	ret i32 %r
+}
+`);
+		cc('-O2', '-Wno-override-module', '-Xclang', '-mlink-builtin-bitcode', '-Xclang', 'prelude.bc', '-S', '-emit-llvm', '-x', 'ir',
+			'join.ll', '-o', 'joined.ll');
+		return [...readFileSync(join(dir, 'joined.ll'), 'utf8').matchAll(/^define .*@(decimal\w+|binary\w+|fraction\w+|numeric\w+)\(/gm)].map(m => m[1]).sort();
+	};
+	assert.deepEqual(formatters(0), []);
+	assert.deepEqual(formatters(6 << 3 | 2), ['decimal32']);
+	assert.deepEqual(formatters(8 << 3 | 1), ['decimal64']);
+	assert.deepEqual(formatters(9 << 3 | 2), ['binary32_digits', 'decimal32', 'fraction_digits']);
 	const exe = join(dir, process.platform === 'win32' ? 'vectors.exe' : 'vectors');
 	cc('-x', 'ir', 'linked.ll', '-o', exe);
 	const numbers = decimals();

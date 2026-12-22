@@ -323,6 +323,8 @@ string publication quota. Kind 0 reads a Number at byte 8. Primitive kinds
 1 through 10 read from byte 4. Signed and unsigned integers use the full
 width. Floats use the same exact short decimal cases as concatenation.
 A decline preserves the original operation and its failure position.
+The kind is a constant at every call and its selection is always inlined.
+An image therefore links only the formatters of the kinds that it converts.
 
 | Record | Fields and byte offsets |
 | --- | --- |
