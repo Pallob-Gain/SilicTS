@@ -186,6 +186,9 @@ pub(super) fn scalar_parts(value: &super::Value) -> (u8, u64) {
         super::Value::Number(n) => (11, n.to_bits()),
         super::Value::Bool(b) => (12, u64::from(*b)),
         super::Value::Primitive(k, bits) => (*k, bits.0),
+/// The kind that `uvm_aot_return_scalar_counted` takes for a function without
+/// a result. Its bits are zero. No scalar adapter uses this value.
+pub const RETURN_UNDEFINED: u32 = 13;
         _ => (0, 0),
     }
 }
@@ -1783,7 +1786,8 @@ pub unsafe extern "C" fn uvm_aot_return_counted(
 /// # Safety
 /// Same accounting contract as uvm_aot_return_counted. The generated
 /// path must preserve all live roots until frame exit and pass canonical
-/// zero-extended bits for the corresponding RawScalar kind.
+/// zero-extended bits for the corresponding RawScalar kind, or
+/// RETURN_UNDEFINED with zero bits.
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_return_scalar_counted(
     ctx: *mut Context,

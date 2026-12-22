@@ -85,6 +85,21 @@ print exact binary fractions with reduced denominator at most 64 when the
 complete decimal fits its conservative digit limit. It uses a stack buffer.
 All other cases keep the source-width shortest-roundtrip formatter.
 
+A fixed body can store one pending native operand of a join straight into its
+frame slot. The verifier must prove that this register only ever holds that
+scalar, so no old value needs a release.
+
+### Results without a register
+
+A synchronous fixed body can end with
+`uvm_aot_return_scalar_counted(ctx, kind, bits, executed)`. It has the same
+accounting as `uvm_aot_return_counted`. The value never enters a managed
+register, so all live roots stay in place until the frame exits. The emitter
+uses it for a result that is a native local with a verified representation.
+Kinds 1 through 12 are the scalar ABI IDs with canonical bits. Kind 13 with
+zero bits is `undefined`, for a `RETURN` that only the `CONST` right before it
+can reach. Every other pair traps.
+
 ## Retained scalar construction
 
 In fixed firmware the emitter can pair an adjacent `STRUCT_NEW` and

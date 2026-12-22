@@ -227,8 +227,8 @@ mod tests {
                 assert!(ir.contains("store i1 %str_bool_1, ptr %r2"));
                 assert!(ir.contains("store double %str_len_3, ptr %r3"));
                 assert!(ir.contains("store double %str_len_5, ptr %r4"));
-                assert_eq!(ir.matches("call i32 @uvm_aot_set_number(").count(), 2);
-                for helper in ["condition", "value_op", "seq_op", "eq", "set_bool"] {
+                assert_eq!(ir.matches("call i32 @uvm_aot_return_scalar_counted(ptr %ctx, i32 11, i64 %result_").count(), 2);
+                for helper in ["condition", "value_op", "seq_op", "eq", "set_bool", "set_number", "return_counted"] {
                     assert!(!ir.contains(&format!("call i32 @uvm_aot_{helper}(")), "{ir}");
                 }
             }

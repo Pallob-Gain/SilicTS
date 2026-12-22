@@ -3730,6 +3730,18 @@ fn store_bits(out: &mut String, destination: usize, kind: Kind, raw: &str, label
             writeln!(out, "  %{label}_number = bitcast i64 {raw} to double").unwrap();
             format!("%{label}_number")
         }
+/// The raw bits that the scalar adapters take for one native value.
+fn scalar_bits(out: &mut String, kind: Kind, value: &str, label: &str) -> String {
+    match kind {
+        Kind::Primitive(kind) => return primitive::to_bits(out, kind, value, label),
+        Kind::Bool => writeln!(out, "  %{label}_bits = zext i1 {value} to i64").unwrap(),
+        Kind::UInt32 => writeln!(out, "  %{label}_number = uitofp i32 {value} to double\n  %{label}_bits = bitcast double %{label}_number to i64").unwrap(),
+        Kind::Number => writeln!(out, "  %{label}_bits = bitcast double {value} to i64").unwrap(),
+        _ => unreachable!(),
+    }
+    format!("%{label}_bits")
+}
+
         Kind::Bool => {
             writeln!(out, "  %{label}_bool = trunc i64 {raw} to i1").unwrap();
             format!("%{label}_bool")
@@ -4124,6 +4136,33 @@ pub(super) fn emit(
     {
         seq::Loops::analyze(program, function, analysis)
     } else {
+    // Such a result is the frame's only escaping value and needs no slot.
+    let scalar_return = |pc: usize| match function.blocks[pc].operation {
+        Operation::Return { register } if single && !mixed_reads && !analysis.suspends
+            && !function.is_async && !function.is_generator
+            && analysis.dirty_at[pc].contains(&register)
+            && verified_kind(function, register) == Some(match analysis.kinds[register] {
+                Kind::UInt32 => Kind::Number,
+                kind => kind,
+            }) => Some(register),
+        _ => None,
+    };
+    // A function without a result ends in one shared literal. The return
+    // helper names that value, so the literal needs no managed register.
+    let void_return = |pc: usize| {
+        let Some(block) = function.blocks.get(pc) else { return false };
+        let Operation::Return { register } = block.operation else { return false };
+        single && !analysis.suspends && !function.is_async && !function.is_generator
+            && pc.checked_sub(1).is_some_and(|load| matches!(function.blocks[load].operation,
+                Operation::Value { opcode: 0, a, b, .. } if a == register
+                    && matches!(program.constants[b], Constant::Undefined)))
+            && !function.blocks.iter().any(|from| from.catch.is_some_and(|catch| catch.block == pc)
+                || match from.operation {
+                    Operation::Jump { target } => target == pc,
+                    Operation::Branch { when_false, .. } => when_false == pc,
+                    _ => false,
+                })
+    };
         seq::Loops::default()
     };
     let ids = (single && !mixed_reads && !function.is_generator && !analysis.suspends
@@ -4155,6 +4194,7 @@ pub(super) fn emit(
                 if let Operation::Value { opcode: 42, a, .. } = block.operation {
                     consumers[block.pc] = analysis.kinds[a].native()
                         && analysis.ready_awaits.get(block.pc) != Some(&uvm_runtime::aot::AWAIT_READY_DISCARD);
+                for (pc, native) in consumers.iter_mut().enumerate() { *native |= scalar_return(pc).is_some(); }
                 } else if let Operation::Value { opcode: 74, a, .. } = block.operation {
                     // A cached field store after reentry can read its source
                     // from the native local even if it has no other uses.
@@ -4896,6 +4936,7 @@ pub(super) fn emit(
             if !discard && dirty.contains(&b) {
                 flush(out, &analysis.kinds, &[b], pc);
             }
+            Operation::Return { .. } => scalar_return(pc),
             // Charge once, even on cancellation. A decline hasn't enqueued a
             // job or changed scheduler order, so only that edge may retry.
             writeln!(out, "  %await_count_{pc} = load i32, ptr %pending\n  %await_one_{pc} = add i32 %await_count_{pc}, 1\n  store i32 %await_one_{pc}, ptr %pending").unwrap();
@@ -4953,8 +4994,13 @@ pub(super) fn emit(
             // A MOVE can be the last writeback before suspension, even
             // when the move itself must still execute. Keep its PC, charge
             // and exact spill set. Bound expansion for ordinary moves.
-            let direct = analysis.suspends && (staged.redundant(pc) || dirty_at[pc].len() == 1)
-                && matches!(function.blocks[pc].operation, Operation::Value { opcode: 3, .. })
+            // A direct text join addresses the same slot right afterwards.
+            let direct = match function.blocks[pc].operation {
+                Operation::Value { opcode: 3, .. } =>
+                    analysis.suspends && (staged.redundant(pc) || dirty_at[pc].len() == 1),
+                Operation::Value { opcode: 4 | 17, .. } => direct_strings && dirty_at[pc].len() == 1,
+                _ => false,
+            }
                 && native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly)
                     .is_some_and(|layout| spills::write_frame(out, function, &analysis.kinds, &dirty_at[pc], pc, layout));
             if !direct {
@@ -4987,7 +5033,7 @@ pub(super) fn emit(
             Operation::Value { opcode, a, b, c } => {
                 // Keep the original PC, checkpoint and charge. Only the
                 // redundant owner assignment itself can disappear.
-                if staged.redundant(pc) || pc != 0 && merged_move(pc - 1).is_some() {
+                if staged.redundant(pc) || pc != 0 && merged_move(pc - 1).is_some() || void_return(pc + 1) {
                     writeln!(out, "  br label %{next}").unwrap();
                     continue;
                 }
@@ -5326,6 +5372,15 @@ class_ready_{pc}:
                     if let Some((parameter, copies, cold_arm)) = projection {
                         let quota_guard = copies != 0;
                         let arguments = function.storage_window(arguments);
+            Operation::Return { .. } if void_return(pc) => writeln!(out, "  %charged_{pc} = load i32, ptr %pending\n  %return_{pc} = call i32 @uvm_aot_return_scalar_counted(ptr %ctx, i32 {}, i64 0, i32 %charged_{pc})\n  ret i32 %return_{pc}",
+                uvm_runtime::aot::RETURN_UNDEFINED).unwrap(),
+            Operation::Return { register } if scalar_return(pc).is_some() => {
+                let kind = analysis.kinds[register];
+                writeln!(out, "  %result_{pc} = load {}, ptr %r{register}", kind.llvm()).unwrap();
+                let bits = scalar_bits(out, kind, &format!("%result_{pc}"), &format!("result_{pc}"));
+                writeln!(out, "  %charged_{pc} = load i32, ptr %pending\n  %return_{pc} = call i32 @uvm_aot_return_scalar_counted(ptr %ctx, i32 {}, i64 {bits}, i32 %charged_{pc})\n  ret i32 %return_{pc}",
+                    if kind == Kind::UInt32 { Kind::Number.tag() } else { kind.tag() }).unwrap();
+            }
                         writeln!(out, "  %forward_{pc} = call i32 @uvm_aot_forward_ref(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments}, i32 {parameter})").unwrap();
                         if quota_guard {
                             writeln!(out, "  %quota_{pc} = icmp eq i32 %forward_{pc}, {}\n  br i1 %quota_{pc}, label %ref_cold_{pc}, label %ref_done_{pc}\nref_done_{pc}:", uvm_runtime::aot::SCALAR_DECLINED).unwrap();

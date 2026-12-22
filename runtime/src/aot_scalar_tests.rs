@@ -811,7 +811,7 @@ fn projected_scalar_return_preserves_bits_charges_and_existing_roots() {
     }
     for (budget, tag, bits, charge, expected) in [
         (1, 11, 0, 1, 0), (0, 11, 0, 257, 0),
-        (0, 12, 2, 3, 3), (0, 1, 256, 2, 2), (0, 13, 0, 1, 1),
+        (0, 12, 2, 3, 3), (0, 1, 256, 2, 2), (0, 13, 1, 1, 1), (0, 14, 0, 1, 1),
     ] {
         with_machine(vec![None], budget, |machine| unsafe {
             let ctx = (machine as *mut Machine<'_>).cast::<Context>();
@@ -847,6 +847,14 @@ fn scalar_completion_publishes_bits_only_after_a_matching_successful_return() {
         with_function_machine(&functions, registers, 0, None, |machine| unsafe {
             let ctx = (machine as *mut Machine<'_>).cast::<Context>();
             let mut bits = 123;
+    let root = Value::String("held".into());
+    with_machine(vec![Some(root.clone())], 0, |machine| unsafe {
+        let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+        assert_eq!(uvm_aot_return_scalar_counted(ctx, RETURN_UNDEFINED, 0, 4), OK);
+        assert_eq!(machine.returned, Some(Value::Undefined));
+        assert_eq!(machine.registers[0], Some(root));
+        assert_eq!(machine.metrics.instructions, 4);
+    });
             assert_eq!(uvm_aot_prepare_call(ctx, 1, 1, 1 << 16), OK);
             assert!(!uvm_aot_enter(ctx, 1, 0).is_null());
             assert_eq!(uvm_aot_return_counted(ctx, 0, 1), OK);

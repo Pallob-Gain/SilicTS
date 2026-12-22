@@ -453,8 +453,9 @@ mod tests {
         assert_eq!(managed(first(), &[end]), (0, 0));
         assert_eq!(managed(first(), &[result]), (1, 0));
         // A new undefined in the same register does not need the first one,
-        // unless a path avoids it. An older null must not stay there.
-        assert_eq!(managed(first(), &[undefined, result]), (1, 0));
+        // unless a path avoids it. An older null must not stay there. The
+        // return names an undefined that is loaded right before it.
+        assert_eq!(managed(first(), &[undefined, result]), (0, 0));
         assert_eq!(managed(first(), &[branch, undefined, result]), (2, 0));
         assert_eq!(managed(vec![null, undefined, copy], &[end]), (2, 0));
         assert_eq!(managed(vec![undefined, copy, null], &[end]), (2, 0));

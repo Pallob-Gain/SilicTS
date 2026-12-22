@@ -228,6 +228,7 @@ impl Machine<'_> {
         if self.tick(function, pc) != OK {
             return TRAP;
         }
+            aot::RETURN_UNDEFINED if bits == 0 => Value::Undefined,
         self.trap(crate::typed::panic::CALL_DEPTH)
     }
 
