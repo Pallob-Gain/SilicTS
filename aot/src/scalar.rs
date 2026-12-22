@@ -4201,15 +4201,18 @@ pub(super) fn emit(
     // preceding managed producers and other suspension entries too.
     let native_uses = (mixed_reads || reloads || (verified_fixed && analysis.suspends))
         .then(|| {
+            let mut consumers = analysis.pure.clone();
+            // An inline character read takes its index from the local.
+            for (pc, block) in function.blocks.iter().enumerate().filter(|_| analysis.native_strings) {
+                consumers[pc] |= matches!(strings::read(function, block.operation), Some(strings::Read::Unit { .. }));
+            }
             if !analysis.suspends {
                 // An inline range test reads the local as well.
-                let mut consumers = analysis.pure.clone();
                 for pc in byte_loops.casts() { consumers[pc] = true; }
                 for (pc, store) in direct_stores.iter().enumerate() { consumers[pc] |= store; }
                 for (pc, native) in consumers.iter_mut().enumerate() { *native |= scalar_return(pc).is_some(); }
                 return NativeUses::new(function, &consumers);
             }
-            let mut consumers = analysis.pure.clone();
             for block in &function.blocks {
                 if let Operation::Value { opcode: 42, a, .. } = block.operation {
                     consumers[block.pc] = analysis.kinds[a].native()

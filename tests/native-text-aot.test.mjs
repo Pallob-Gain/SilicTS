@@ -1,8 +1,15 @@
 // SilicTS native character reads and text predicates. Project license not selected.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
+import { compileSource } from '../compiler/index.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
+import { runtime } from './thread-fixtures.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
 // Node is a third executor for every program without a trap.
@@ -198,3 +205,58 @@ for (const [name, text, body, trap] of [
 	console.log('before');
 	try { console.log(read('${text}')); } catch { console.log('caught'); } finally { console.log('finally'); }
 `, ['before'], () => {}, trap));
+
+// A managed field read leaves its result in the frame. The character read must
+// ask for a native copy of its index.
+test('a class field is the index of a character read', { timeout: 600000 }, t => run(t, `
+	class Counter {
+		private at: i32 = 1;
+		one(): i32 { return 'abcdefghij'.charCodeAt(this.at); }
+		sum(n: i32): i32 { let s: i32 = 0; for (let k: i32 = 0; k < n; k++) { s += 'abcdefghij'.charCodeAt(this.at); this.at += 1; } return s; }
+	}
+	class Place { at: i32 = 1; }
+	async function later(n: i32): Promise<i32> {
+		const place = new Place();
+		let s: i32 = 0;
+		for (let k: i32 = 0; k < n; k++) { await Promise.resolve(); s += 'abcdefghij'.charCodeAt(place.at); place.at += 1; }
+		return s;
+	}
+	function* codes(n: i32): Generator<u16> {
+		const place = new Place();
+		for (let k: i32 = 0; k < n; k++) { yield 'abcdefghij'.charCodeAt(place.at); place.at += 1; }
+	}
+	class Scanner {
+		private at: i32 = 0;
+		constructor(private readonly line: string) {}
+		next(): string {
+			while (this.at < this.line.length && this.line.charCodeAt(this.at) === 32) this.at++;
+			const start = this.at;
+			while (this.at < this.line.length && this.line.charCodeAt(this.at) !== 32) this.at++;
+			return this.line.slice(start, this.at);
+		}
+	}
+	const counter = new Counter();
+	console.log(counter.one(), counter.sum(1), counter.sum(2));
+	const scanner = new Scanner('  set speed  40');
+	for (let word = scanner.next(); word; word = scanner.next()) console.log(word);
+	for (const code of codes(3)) console.log(code);
+	later(3).then(sum => console.log(sum));
+`));
+
+test('a reactive binding can call a helper that loops over a text', async t => {
+	const dir = await mkdtemp(join(tmpdir(), 'silicts-text-binding-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const file = join(dir, 'app.uvm');
+	await writeFile(file, compileSource(`
+		import { createDisplay } from '@silicts/display';
+		import { render, state, Text, View } from '@silicts/ui';
+		const display = createDisplay({ width: 320, height: 240 });
+		const text = state('hello');
+		function measure(s: string): i32 { let n: i32 = 0; for (const c of s) if (c !== 'l') n++; return n; }
+		function Screen() { return <View><Text>Count {measure(text.value)}</Text></View>; }
+		render(Screen, { display });
+	`, { fileName: 'main.tsx' }));
+	const result = spawnSync(runtime, [file], { input: 'quit\n', encoding: 'latin1', timeout: 15000 });
+	assert.equal(result.status, 0, result.stderr);
+	assert.ok(JSON.stringify(decodeOutput(result.stdout)[0].widgets).includes('Count 3'));
+});
