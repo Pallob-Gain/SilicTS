@@ -46,7 +46,7 @@ test('synchronous captured inputs can omit graph collection but self-capturing c
 		const recurse = loop();
 		console.log(typeof recurse);
 	`);
-	const lowering = {aotAbiVersion: 10, legacyLowering: false};
+	const lowering = {aotAbiVersion: 10};
 	assert.equal(safe.collectorProof?.kind, 'acyclic-data-v1');
 	assert.equal(firmwareCycleCollector(lowering, safe, []), 'omitted-acyclic-v1');
 	assert.equal(cycle.collectorProof, undefined);
@@ -54,7 +54,7 @@ test('synchronous captured inputs can omit graph collection but self-capturing c
 });
 
 test('mixed programs filter only verified scalar cells and scalar collection entries', () => {
-	const lowering = {aotAbiVersion: 10, legacyLowering: false};
+	const lowering = {aotAbiVersion: 10};
 	const describe = source => inspect(source, { target: 'ES3C28P' });
 	const cycle = describe(`
 		let again: () => int = () => 0;
@@ -105,7 +105,7 @@ test('UVM40 collector proof distinguishes plain telemetry from cyclic collection
 		m.set('test', box);
 		console.log(m.has('test'));
 	`);
-	const lowering = { aotAbiVersion: 10, legacyLowering: false };
+	const lowering = { aotAbiVersion: 10 };
 	assert.equal(telemetry.collectorProof.kind, 'acyclic-data-v1');
 	assert.ok(telemetry.languageFeatures.includes('json-projection'));
 	assert.equal(firmwareCycleCollector(lowering, telemetry, []), 'omitted-acyclic-v1');

@@ -36,7 +36,7 @@ test('wide mixed storage is optional and requires a verified packed layout', () 
 });
 
 test('fixed owners select timers and explicit reactions independently of awaits', () => {
-	const mode = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };
+	const mode = { mode: 'aot', aotAbiVersion: 10 };
 	for (const timers of [false, true]) for (const reactions of [false, true]) {
 		const ownerJobs = { timers, reactions };
 		const pkg = { asyncCheckpoints: true, ownerJobs };
@@ -52,14 +52,14 @@ test('fixed owners select timers and explicit reactions independently of awaits'
 		}
 		assert.throws(() => validateFirmwareOwnerJobs({ ...mode, ownerJobs: { timers: !timers, reactions } }, pkg, ''), /selection/);
 		assert.equal(firmwareOwnerJobs(undefined, pkg), undefined);
-		assert.equal(firmwareOwnerJobs({ ...mode, legacyLowering: true }, pkg), undefined);
+		assert.equal(firmwareOwnerJobs({ ...mode, aotAbiVersion: 9 }, pkg), undefined);
 	}
 	assert.equal(firmwareOwnerJobs(mode, {}), undefined);
 	assert.equal(firmwareOwnerJobs(mode, { ownerJobs: { timers: false } }), undefined);
 });
 
 test('fixed builds keep synchronous entry storage only with a possible event or binding', () => {
-	const manifest = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false, nativeLibraries: [], entryScratch: false };
+	const manifest = { mode: 'aot', aotAbiVersion: 10, nativeLibraries: [], entryScratch: false };
 	const serial = { onReadable: null, onData: null };
 	const source = {
 		application: { boardPolicy: {}, display: null, gpios: [], buses: [] },
@@ -81,12 +81,12 @@ test('fixed builds keep synchronous entry storage only with a possible event or 
 		validateFirmwareEntryScratch({ ...manifest, entryScratch: true }, info, linked);
 		assert.throws(() => validateFirmwareEntryScratch(manifest, info, ''), /selection/);
 	}
-	for (const config of [{ mode: 'vm' }, { aotAbiVersion: 8 }, { legacyLowering: true }, { nativeLibraries: ['custom'] }])
+	for (const config of [{ mode: 'vm' }, { aotAbiVersion: 8 }, { nativeLibraries: ['custom'] }])
 		assert.throws(() => validateFirmwareEntryScratch({ ...manifest, ...config }, source, ''), /selection/);
 });
 
 test('owner-turn paths follow verified counts, native libraries and console readers', () => {
-	const lowering = { aotAbiVersion: 10, legacyLowering: false };
+	const lowering = { aotAbiVersion: 10 };
 	const counts = (bindings, events, asyncImports) => ({ ownerTurn: { version: 1, bindings, events, asyncImports } });
 	const all = { version: 1, nativeAsync: true, bindings: true, events: true, instructionCount: true };
 	assert.deepEqual(firmwareOwnerTurn(lowering, counts(0, 0, 0), [], false),
@@ -106,7 +106,7 @@ test('owner-turn paths follow verified counts, native libraries and console read
 	for (const [mode, info] of [
 		[lowering, {}], [lowering, { ownerTurn: { version: 2, bindings: 0, events: 0, asyncImports: 0 } }],
 		[lowering, counts(0, -1, 0)], [lowering, counts(0, 0, 0.5)], [lowering, counts('0', 0, 0)],
-		[undefined, counts(0, 0, 0)], [{ ...lowering, legacyLowering: true }, counts(0, 0, 0)], [{ aotAbiVersion: 8, legacyLowering: false }, counts(0, 0, 0)],
+		[undefined, counts(0, 0, 0)], [{ aotAbiVersion: 8 }, counts(0, 0, 0)],
 	]) {
 		const turn = firmwareOwnerTurn(mode, info, [], false);
 		assert.deepEqual({ ...turn, instructionCount: true }, all);
@@ -116,13 +116,13 @@ test('owner-turn paths follow verified counts, native libraries and console read
 });
 
 test('firmware emission and fixed registration omit the count only for typed code without readers', () => {
-	const typed = { aotAbiVersion: 10, legacyLowering: false };
+	const typed = { aotAbiVersion: 10 };
 	const marker = '; SilicTS checkpoint cadence: countdown\n';
 	const account = 'declare i32 @uvm_aot_account(ptr, i32)\n';
 	const registration = count => 'const _: () = assert!(uvm_runtime::aot::INSTRUCTION_COUNT == ' + count + ', "AOT instruction count mismatch");';
 	for (const [mode, consoleInput, counted] of [
 		[typed, false, false], [typed, true, true], [typed, undefined, true], [undefined, false, true],
-		[{ aotAbiVersion: 8, legacyLowering: false }, false, true], [{ ...typed, legacyLowering: true }, false, true],
+		[{ aotAbiVersion: 8 }, false, true],
 	]) {
 		const turn = firmwareOwnerTurn(mode, {}, [], consoleInput);
 		assert.deepEqual(firmwareInstructionCountArgs(turn), counted ? [] : ['--no-instruction-count']);
@@ -135,7 +135,7 @@ test('firmware emission and fixed registration omit the count only for typed cod
 });
 
 test('owner-turn verification re-derives gates and checks linked code', () => {
-	const fixed = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false, nativeLibraries: [], consoleInput: false };
+	const fixed = { mode: 'aot', aotAbiVersion: 10, nativeLibraries: [], consoleInput: false };
 	const description = { ownerTurn: { version: 1, bindings: 0, events: 0, asyncImports: 0 } };
 	const omitted = { version: 1, nativeAsync: false, bindings: false, events: false, instructionCount: false };
 	const manifest = { ...fixed, ownerTurn: omitted };
@@ -200,7 +200,7 @@ test('owner-turn verification re-derives gates and checks linked code', () => {
 });
 
 test('only verified acyclic fixed packages can omit cycle collection', () => {
-	const fixed = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false, nativeLibraries: [], cycleCollector: 'omitted-acyclic-v1' };
+	const fixed = { mode: 'aot', aotAbiVersion: 10, nativeLibraries: [], cycleCollector: 'omitted-acyclic-v1' };
 	const scalar = {
 		collectorProof: { kind: 'acyclic-v1', nativeImportCount: 1 },
 		nativeImports: [{ name: 'uvm.clock.microseconds', version: 1 }],
@@ -273,7 +273,7 @@ test('only verified acyclic fixed packages can omit cycle collection', () => {
 		{ valueOperations: undefined }, { valueOperations: [32, 32] }, { valueOperations: [0] },
 		{ valueOperations: [76] }, { valueOperations: [129] }, { valueOperations: [5, 6, 212] },
 	]) assert.equal(choose({ ...scalar, ...change }), 'retained');
-	for (const change of [{ aotAbiVersion: 8 }, { legacyLowering: true }, { nativeLibraries: ['external'] }])
+	for (const change of [{ aotAbiVersion: 8 }, { nativeLibraries: ['external'] }])
 		assert.equal(choose(scalar, { ...fixed, ...change }), 'retained');
 	assert.equal(firmwareCycleCollector(undefined, scalar, []), 'retained');
 	const clean = '42000100 T uvm_runtime::NativeState::release_managed_values';
@@ -432,7 +432,7 @@ test('SSR snapshot is omitted from unrelated firmware; every build has the event
 });
 
 test('fixed object dispatch is reduced only for verified typed packages with complete selectors', () => {
-	const typed = { aotAbiVersion: 10, legacyLowering: false };
+	const typed = { aotAbiVersion: 10 };
 	const reduced = ['fixed-data-properties'];
 	assert.deepEqual(firmwareFixedObjectFeatures(typed, []), reduced);
 	// Ordinary objects, getter probes, is-object, packed records and lists do
@@ -456,8 +456,8 @@ test('fixed object dispatch is reduced only for verified typed packages with com
 	for (const metadata of [undefined, null, '0', [-1], [65536], [2, 1], [1, 1], new Array(1)]) {
 		assert.deepEqual(firmwareFixedObjectFeatures(typed, metadata), []);
 	}
-	for (const lowering of [undefined, {}, { aotAbiVersion: 8, legacyLowering: false },
-		{ aotAbiVersion: 8, legacyLowering: true }, { aotAbiVersion: 10, legacyLowering: true }]) {
+	for (const lowering of [undefined, {}, { aotAbiVersion: 8 },
+		{ aotAbiVersion: 9 }]) {
 		assert.deepEqual(firmwareFixedObjectFeatures(lowering, []), []);
 	}
 });
@@ -744,7 +744,7 @@ test('firmware never selects runtime simulation inputs, in ordinary or test-mode
 });
 
 test('fixed native metadata follows verified reply types and retains legacy fallbacks', () => {
-	const fixed = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };
+	const fixed = { mode: 'aot', aotAbiVersion: 10 };
 	const withoutData = { version: 1, importCount: 1, required: false };
 	const withData = { ...withoutData, required: true };
 	const selected = (description, lowering) => firmwareComponents(firmwareFeatures(description),
@@ -756,7 +756,7 @@ test('fixed native metadata follows verified reply types and retains legacy fall
 			{ ...withoutData, required: 0 }, withData])
 			assert.equal(selected({ ...app, nativeDataProof: proof }, fixed), true);
 		assert.equal(selected(app), true);
-		assert.equal(selected(app, { aotAbiVersion: 8, legacyLowering: true }), true);
+		assert.equal(selected(app, { aotAbiVersion: 8 }), true);
 		const manifest = { ...fixed, nativeData: false };
 		assert.doesNotThrow(() => validateFirmwareNativeData(manifest, app, '42000000 t uvm_runtime::native_data::OwnedData::into_managed'));
 		assert.throws(() => validateFirmwareNativeData(manifest, { ...app, nativeDataProof: withData }, ''), /disagrees/);
@@ -800,11 +800,11 @@ test('compact arrays and typed pop keep native number list storage', () => {
 	assert.deepEqual(firmwareComponents(app, {valueOperations: [219]}).cargoFeatures, ['number-lists']);
 	assert.deepEqual(firmwareComponents(app, {valueOperations: [224]}).cargoFeatures, ['iterator-protocols']);
 	assert.deepEqual(firmwareComponents(app, {valueOperations: [225]}).cargoFeatures, []);
-	assert.ok(firmwareFixedValueFeatures({ aotAbiVersion: 10, legacyLowering: false }, [225], []).includes('fixed-no-collections'));
+	assert.ok(firmwareFixedValueFeatures({ aotAbiVersion: 10 }, [225], []).includes('fixed-no-collections'));
 });
 
 test('verified value families are independently removed, preserving implicit iterator calls', () => {
-	const fixed = { aotAbiVersion: 10, legacyLowering: false };
+	const fixed = { aotAbiVersion: 10 };
 	const families = [["object-new",0,0],["property-get",1,1],["property-set",2,2],["accessor-probes",18,19],["conversions",34,36],["bitwise",37,43],
 		["array-ends",6,9],["array-transforms",10,16],["property-reflection",3,4],["pow",44,44],["string-methods",64,79],["math",96,115],["collections",160,179]];
 	const all = families.map(([key]) => 'fixed-no-' + key);
@@ -871,12 +871,12 @@ test('verified value families are independently removed, preserving implicit ite
 	for (const [ops, features] of [[[214], []], [[215], []], [[216], []], [[217], []], [[222], []], [[], ['iterator-protocols']]])
 		assert.ok(!firmwareFixedValueFeatures(fixed, ops, features).includes('fixed-no-collections'));
 	for (const metadata of [[undefined, [], []], [fixed, [2, 1], []], [fixed, [], undefined],
-		[{ ...fixed, legacyLowering: true }, [], []], [{ ...fixed, aotAbiVersion: 8 }, [], []]])
+		[{ ...fixed, aotAbiVersion: 8 }, [], []]])
 		assert.deepEqual(firmwareFixedValueFeatures(...metadata), []);
 });
 
 test('field-only images exclude generic access and reflection, dynamic reads retain only the selected operations', () => {
-	const fixed = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };
+	const fixed = { mode: 'aot', aotAbiVersion: 10 };
 	const flags = ops => firmwareFixedValueFeatures(fixed, ops, ['packed-records']);
 	const fields = flags([208]);
 	for (const flag of ['property-get', 'property-set', 'accessor-probes', 'conversions', 'property-reflection'])
@@ -889,7 +889,7 @@ test('field-only images exclude generic access and reflection, dynamic reads ret
 });
 
 test('fixed value verification rejects unused symbols but preserves indirect array and JSON dependencies', () => {
-	const fixed = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };
+	const fixed = { mode: 'aot', aotAbiVersion: 10 };
 	const verify = (name, valueOperations, manifest = fixed) => validateFirmwareFixedValueSymbols(manifest,
 		{ languageFeatures: ['packed-records'], valueOperations }, '42000111 t uvm_runtime::values::' + name + '\r\n');
 	for (const [name, callers] of [
@@ -899,7 +899,7 @@ test('fixed value verification rejects unused symbols but preserves indirect arr
 		assert.throws(() => verify(name, [208]), /Unused fixed value helper/);
 		assert.throws(() => verify(name + '::h112233abcd', [208]), /Unused fixed value helper/);
 		for (const op of callers) assert.doesNotThrow(() => verify(name, [op, 208]));
-		assert.doesNotThrow(() => verify(name, [208], { ...fixed, legacyLowering: true }));
+		assert.doesNotThrow(() => verify(name, [208], { ...fixed, aotAbiVersion: 9 }));
 		assert.doesNotThrow(() => verify(name, [208], { ...fixed, mode: 'vm' }));
 		assert.doesNotThrow(() => verify(name + '_other', [208]));
 	}
@@ -912,7 +912,7 @@ test('fixed value verification rejects unused symbols but preserves indirect arr
 });
 
 test('fixed string methods gate Unicode tables and allocation-heavy helpers independently', () => {
-	const fixed = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };
+	const fixed = { mode: 'aot', aotAbiVersion: 10 };
 	const verify = (valueOperations, names, manifest = fixed) => validateFirmwareFixedValueSymbols(manifest,
 		{ valueOperations, languageFeatures: [] }, names.map(name => '42000111 t uvm_runtime::values::string_' + name + '::h1234').join('\r\n'));
 	const heavy = ['lowercase', 'uppercase', 'split', 'replace'];
@@ -925,13 +925,13 @@ test('fixed string methods gate Unicode tables and allocation-heavy helpers inde
 		assert.throws(() => verify(light, [name]), /Unused fixed value helper/);
 		assert.throws(() => verify([74 + i], []), /Missing string helper/);
 		assert.doesNotThrow(() => verify(light, [name], { ...fixed, mode: 'vm' }));
-		assert.doesNotThrow(() => verify(light, [name], { ...fixed, legacyLowering: true }));
+		assert.doesNotThrow(() => verify(light, [name], { ...fixed, aotAbiVersion: 9 }));
 	}
 	assert.doesNotThrow(() => verify([74, 75, 76, 77], heavy));
 });
 
 test('fixed math groups are separate features checked by their out-of-line Rust names', () => {
-	const fixed = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };
+	const fixed = { mode: 'aot', aotAbiVersion: 10 };
 	const math = ops => firmwareFixedValueFeatures(fixed, ops, []).filter(name => name.startsWith('fixed-no-math'));
 	const groups = MATH_GROUPS.map(([name]) => 'fixed-no-math-' + name);
 	assert.deepEqual(math([]), ['fixed-no-math']);
@@ -943,7 +943,7 @@ test('fixed math groups are separate features checked by their out-of-line Rust 
 		['fixed-no-math-sqrt', 'fixed-no-math-tan', 'fixed-no-math-log', 'fixed-no-math-exp', 'fixed-no-math-parse-float']);
 	assert.deepEqual(math([96, 97, 98, 99, 101, 102, 112, 114, 115]),
 		['fixed-no-math-sqrt', 'fixed-no-math-trig', 'fixed-no-math-tan', 'fixed-no-math-log', 'fixed-no-math-exp']);
-	assert.deepEqual(firmwareFixedMath({ ...fixed, legacyLowering: true }, []), { core: true, groups: MATH_GROUPS.map(([name]) => name) });
+	assert.deepEqual(firmwareFixedMath({ ...fixed, aotAbiVersion: 9 }, []), { core: true, groups: MATH_GROUPS.map(([name]) => name) });
 	const symbols = names => names.map((name, index) => (0x42000100 + index * 16).toString(16) + ' t uvm_runtime::values::' + name).join('\n');
 	const verify = (ops, names, manifest = fixed) => validateFirmwareFixedValueSymbols(manifest, { languageFeatures: [], valueOperations: ops }, symbols(names));
 	assert.doesNotThrow(() => verify([], []));
@@ -955,6 +955,6 @@ test('fixed math groups are separate features checked by their out-of-line Rust 
 	assert.doesNotThrow(() => verify([103, 105, 107, 108, 109, 114, 115], ['math', 'math_sqrt', 'math_trig', 'math_tan', 'math_log', 'math_exp', 'math_parse_int', 'math_parse_float']));
 	assert.throws(() => verify([114], ['math', 'math_parse_int', 'math_parse_float']), /math_parse_float/);
 	// VM and legacy builds keep the whole dispatcher and are not checked.
-	assert.doesNotThrow(() => verify([], ['math', 'math_tan'], { ...fixed, legacyLowering: true }));
+	assert.doesNotThrow(() => verify([], ['math', 'math_tan'], { ...fixed, aotAbiVersion: 9 }));
 	assert.doesNotThrow(() => verify([], ['math', 'math_tan'], { ...fixed, mode: 'vm' }));
 });

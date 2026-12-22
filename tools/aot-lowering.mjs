@@ -20,11 +20,10 @@ export function requireCurrentPackage(binary) {
 
 // The firmware builder needs the ABI before it selects emission options.
 // Confirm that prediction against the emitted module before linking.
-// legacyLowering is a constant that every current manifest verifier requires.
 export function expectedAotLowering(packageVersion) {
 	if (packageVersion !== CURRENT_PACKAGE_VERSION)
 		throw new Error(`Expected a UVM${CURRENT_PACKAGE_VERSION} package. Rebuild from source with the current compiler.`);
-	return { aotAbiVersion: TYPED_AOT_ABI_VERSION, legacyLowering: false };
+	return { aotAbiVersion: TYPED_AOT_ABI_VERSION };
 }
 
 export function aotLoweringMetadata(llvm, packageVersion) {

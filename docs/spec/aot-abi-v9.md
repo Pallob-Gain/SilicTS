@@ -102,7 +102,7 @@ borrow canonical little-endian magnitudes from the image. The sign and
 length accompany the slice. Map and Set can hash and compare it directly.
 Arithmetic and formatting can still require temporary storage.
 The [firmware verifier](../../tools/firmware-package-policy.mjs) checks
-`aotAbiVersion`, `legacyLowering`, the LLVM header, registration and native
+`aotAbiVersion`, the LLVM header, registration and native
 dispatch. Fixed v9 requires one exported `uvm_aot_fn_N` for each function ID.
 There is no budget dispatch, per-instruction tick, duplicate strict body,
 `uvm_aot_enter_strict` transfer or standalone `uvm_aot_try_get_*` call.

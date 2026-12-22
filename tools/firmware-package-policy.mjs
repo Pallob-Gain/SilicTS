@@ -175,7 +175,7 @@ export function firmwareAotHelpers(llvm, symbols) {
  * the runtime rejects mounting with an explicit instruction budget.
  */
 export function validateFirmwareNativeDispatch(dispatch, mode, {
-	llvm, registration, symbols, packageVersion, aotAbiVersion, legacyLowering, directCallsOnly,
+	llvm, registration, symbols, packageVersion, aotAbiVersion, directCallsOnly,
 } = {}) {
 	if (mode !== 'aot' || dispatch !== 'fast-only')
 		throw new Error('Firmware native dispatch policy disagrees with its mode');
@@ -183,74 +183,57 @@ export function validateFirmwareNativeDispatch(dispatch, mode, {
 		throw new Error('Invalid firmware native dispatch inputs');
 	if (/@uvm_aot_fast_enabled\b/.test(llvm) || /^\s*[0-9a-fA-F]+\s+[TtWw]\s+uvm_aot_fast_enabled\s*$/m.test(symbols))
 		throw new Error('Fast-only firmware retained instruction-budget dispatch (uvm_aot_fast_enabled)');
-	// Older v8 manifests have neither lowering field. A typed build must identify
-	// its ABI consistently in the package policy, emitter output and registration.
-	if (aotAbiVersion !== undefined || legacyLowering !== undefined || /^; AOT ABI (?!8,)\d+,/m.test(llvm)) {
-		if (!Number.isInteger(packageVersion) || legacyLowering !== false ||
-			aotLoweringMetadata(llvm, packageVersion).aotAbiVersion !== aotAbiVersion)
-			throw new Error('Inconsistent firmware AOT lowering metadata');
-	}
-	const typed = aotAbiVersion === TYPED_AOT_ABI_VERSION;
-	const compiled = /^ {4}let compiled = unsafe \{ CompiledProgram::new_with_(?:fixed_)?kernels\([^\n()]*\) \}(\.with_typed_features\(([57])\)\?)?\.fast_only\(\);$/m.exec(registration);
+	// The package policy, emitter output and registration must name one ABI.
+	if (!Number.isInteger(packageVersion) || aotLoweringMetadata(llvm, packageVersion).aotAbiVersion !== aotAbiVersion)
+		throw new Error('Inconsistent firmware AOT lowering metadata');
+	const compiled = /^ {4}let compiled = unsafe \{ CompiledProgram::new_with_(?:fixed_)?kernels\([^\n()]*\) \}\.with_typed_features\(([57])\)\?\.fast_only\(\);$/m.exec(registration);
 	if (registration.includes('CompiledProgram::new_with_fixed_kernels(') &&
 		(!/^ {4}let functions: &'static \[NativeFunction\] = &\[$/m.test(registration) ||
 		 !/^ {4}let scalar_kernels: &'static \[Option<&'static ScalarKernel>\] = &\[$/m.test(registration)))
 		throw new Error('Fixed AOT registration must borrow both immutable native call tables');
-	if (typed) {
-		for (const name of ['uvm_aot_try_property_call', 'uvm_aot_try_property_scalar']) {
-			if (new RegExp('^\\s*[0-9a-fA-F]+\\s+[TtWw]\\s+' + name + '\\s*$', 'm').test(symbols) &&
-				!llvm.includes('call i32 @' + name + '('))
-				throw new Error('Fixed AOT retained an unused property kernel ' + name);
-		}
+	for (const name of ['uvm_aot_try_property_call', 'uvm_aot_try_property_scalar']) {
+		if (new RegExp('^\\s*[0-9a-fA-F]+\\s+[TtWw]\\s+' + name + '\\s*$', 'm').test(symbols) &&
+			!llvm.includes('call i32 @' + name + '('))
+			throw new Error('Fixed AOT retained an unused property kernel ' + name);
 	}
 	const heap = /^; AOT feature HEAP$/m.test(llvm);
-	if (typed && heap !== /@uvm_aot_(?:struct_new|field_get|field_set)\b/.test(llvm))
+	if (heap !== /@uvm_aot_(?:struct_new|field_get|field_set)\b/.test(llvm))
 		throw new Error('Typed heap operations disagree with AOT feature metadata');
 	// The fixed image always links native strings (4) alongside TYPED (1).
 	// HEAP (2) remains optional. Raw IR masks 1/3 are not valid registrations.
-	if (!compiled || Boolean(compiled[1]) !== typed || typed !== /^; AOT feature STRINGS$/m.test(llvm) ||
-		(typed && Number(compiled[2]) !== (heap ? 7 : 5)))
+	if (!/^; AOT feature STRINGS$/m.test(llvm) || Number(compiled?.[1]) !== (heap ? 7 : 5))
 		throw new Error('Fast-only firmware registration must declare CompiledProgram::fast_only with matching typed features');
-	if (typed && (/@uvm_aot_(?:try_get_\w+|enter_strict)\b/.test(llvm) ||
-		/^\s*[0-9a-fA-F]+\s+[TtWw]\s+uvm_aot_(?:try_get_\w+|enter_strict|fn_\d+_(?:strict|fast|budgeted))\s*$/m.test(symbols)))
+	if (/@uvm_aot_(?:try_get_\w+|enter_strict)\b/.test(llvm) ||
+		/^\s*[0-9a-fA-F]+\s+[TtWw]\s+uvm_aot_(?:try_get_\w+|enter_strict|fn_\d+_(?:strict|fast|budgeted))\s*$/m.test(symbols))
 		throw new Error(`Fixed AOT ABI v${TYPED_AOT_ABI_VERSION} retained a speculative frame load or strict transfer`);
 	const exported = new Set();
 	for (const body of llvm.split(/^(?=define )/m)) {
 		const header = /^define (internal )?i32 @uvm_aot_fn_(\d+)(_strict|_fast|_budgeted)?\(/.exec(body);
 		if (!header) continue;
 		const [, internal, id, suffix] = header;
-		if (suffix === '_budgeted') throw new Error('Fast-only firmware must not emit budgeted bodies');
-		if (suffix === '_fast') throw new Error('Fast-only firmware must not emit dual-dispatch fast bodies');
-		if (suffix === '_strict') {
-			if (typed) throw new Error(`Fixed AOT ABI v${TYPED_AOT_ABI_VERSION} retained a strict copy of function ${id}`);
-			if (!internal || !llvm.includes(`call i32 @uvm_aot_fn_${id}_strict(ptr %ctx)`))
-				throw new Error(`Fast-only firmware emitted an unreachable strict copy of function ${id}`);
-			continue;
-		}
-		if (typed && exported.has(id)) throw new Error(`Duplicate fixed AOT body for function ${id}`);
+		if (suffix) throw new Error(`Fast-only firmware must not emit a ${suffix.slice(1)} body for function ${id}`);
+		if (exported.has(id)) throw new Error(`Duplicate fixed AOT body for function ${id}`);
 		exported.add(id);
 		if (internal || body.includes('call i32 @uvm_aot_tick('))
 			throw new Error(`Fast-only firmware function ${id} retained per-instruction ticks`);
 	}
 	if (!exported.size) throw new Error('Fast-only firmware has no native functions');
-	if (typed) {
-		const table = [...registration.matchAll(/^ {8}(?:uvm_aot_fn_(\d+),|uvm_direct_only, \/\/ fn (\d+))$/gm)];
-		if (table.length !== exported.size || table.some(([, body, slot], index) => (body ?? slot) !== String(index) || !exported.has(String(index))))
-			throw new Error(`Fixed AOT ABI v${TYPED_AOT_ABI_VERSION} requires one native body per registered function`);
-		// A placeholder is legal only when the checked package proves
-		// every use is a direct call. Keep the full table in checked hosts.
-		if (table.some(([, , slot]) => slot !== undefined)) {
-			const proof = new Set(directCallsOnly);
-			const direct = new Set([...llvm.matchAll(/\bcall i32 @uvm_aot_fn_(\d+)\(/g)].map(m => m[1]));
-			const linked = new Set([...symbols.matchAll(/^[ \t]*[\da-fA-F]+[ \t]+[TtWw][ \t]+uvm_aot_fn_(\d+)[ \t]*\r?$/gm)].map(m => m[1]));
-			if (!registration.includes('CompiledProgram::new_with_fixed_kernels(') ||
-				!registration.includes('unsafe extern "C" fn uvm_direct_only(_: *mut Context) -> i32 { uvm_runtime::aot::TRAP }') ||
-				table.some(([, , slot], id) => (slot !== undefined) !== proof.has(id)))
-				throw new Error('Direct-only slots disagree with verified package entry points');
-			for (const [, , slot] of table) {
-				if (slot !== undefined && !direct.has(slot) && linked.has(slot))
-					throw new Error('Unreferenced direct-only body was linked for function ' + slot);
-			}
+	const table = [...registration.matchAll(/^ {8}(?:uvm_aot_fn_(\d+),|uvm_direct_only, \/\/ fn (\d+))$/gm)];
+	if (table.length !== exported.size || table.some(([, body, slot], index) => (body ?? slot) !== String(index) || !exported.has(String(index))))
+		throw new Error(`Fixed AOT ABI v${TYPED_AOT_ABI_VERSION} requires one native body per registered function`);
+	// A placeholder is legal only when the checked package proves
+	// every use is a direct call. Keep the full table in checked hosts.
+	if (table.some(([, , slot]) => slot !== undefined)) {
+		const proof = new Set(directCallsOnly);
+		const direct = new Set([...llvm.matchAll(/\bcall i32 @uvm_aot_fn_(\d+)\(/g)].map(m => m[1]));
+		const linked = new Set([...symbols.matchAll(/^[ \t]*[\da-fA-F]+[ \t]+[TtWw][ \t]+uvm_aot_fn_(\d+)[ \t]*\r?$/gm)].map(m => m[1]));
+		if (!registration.includes('CompiledProgram::new_with_fixed_kernels(') ||
+			!registration.includes('unsafe extern "C" fn uvm_direct_only(_: *mut Context) -> i32 { uvm_runtime::aot::TRAP }') ||
+			table.some(([, , slot], id) => (slot !== undefined) !== proof.has(id)))
+			throw new Error('Direct-only slots disagree with verified package entry points');
+		for (const [, , slot] of table) {
+			if (slot !== undefined && !direct.has(slot) && linked.has(slot))
+				throw new Error('Unreferenced direct-only body was linked for function ' + slot);
 		}
 	}
 	return dispatch;

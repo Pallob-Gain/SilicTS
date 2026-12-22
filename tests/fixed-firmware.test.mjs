@@ -248,7 +248,7 @@ entry:
 }
 `;
 	const validate = changes => validateFirmwareNativeDispatch('fast-only', 'aot', {
-		registration, llvm, symbols: '', packageVersion: 40, aotAbiVersion: 10, legacyLowering: false, ...changes,
+		registration, llvm, symbols: '', packageVersion: 40, aotAbiVersion: 10, ...changes,
 	});
 	assert.equal(validate({}), 'fast-only');
 	const borrowed = registration.replace('new_with_kernels(', 'new_with_fixed_kernels(');
@@ -280,44 +280,25 @@ entry:
 	assert.throws(() => validate({ symbols: '42000100 t uvm_aot_fn_0_strict\n' }), /strict transfer/);
 	for (const name of ['try_get_number', 'try_get_bool', 'try_get_primitive', 'enter_strict'])
 		assert.throws(() => validate({ llvm: llvm.replace('ret i32 0', `%v = call i32 @uvm_aot_${name}(ptr %ctx)\n  ret i32 %v`) }), /speculative/);
-	assert.throws(() => validate({ llvm: llvm + 'define internal i32 @uvm_aot_fn_0_strict(ptr %ctx) {\n}\n' }), /strict copy/);
+	assert.throws(() => validate({ llvm: llvm + 'define internal i32 @uvm_aot_fn_0_strict(ptr %ctx) {\n}\n' }), /strict body/);
 	assert.throws(() => validate({ llvm: llvm + llvm }), /Duplicate fixed/);
 	assert.throws(() => validate({ registration: registration.replace('uvm_aot_fn_0', 'uvm_aot_fn_1') }), /one native body/);
 	assert.throws(() => validate({ registration: registration.replace('.with_typed_features(5)?', '') }), /typed features/);
 	assert.throws(() => validate({ packageVersion: 37 }), /Expected a UVM40 package/);
 	assert.throws(() => validate({ aotAbiVersion: 8 }), /metadata/);
 	assert.throws(() => validate({ llvm: llvm.replace('ABI 10', 'ABI 9'), aotAbiVersion: 9 }), /Expected AOT ABI 10/);
-	assert.throws(() => validate({ llvm: llvm.replace('ABI 10', 'ABI 9'), aotAbiVersion: undefined, legacyLowering: undefined }), /metadata/);
 	for (const mask of [1, 3])
 		assert.throws(() => validate({ registration: registration.replace('typed_features(5)', 'typed_features(' + mask + ')') }), /typed features/);
-	for (const legacyLowering of [true, undefined])
-		assert.throws(() => validate({ legacyLowering }), /metadata/);
-	const legacy = { packageVersion: 37, registration: registration.replace('.with_typed_features(5)?', ''),
-		llvm: llvm.replace('ABI 10', 'ABI 8').replace('; AOT feature STRINGS\n', ''), aotAbiVersion: 8 };
-	assert.throws(() => validate(legacy), /Expected a UVM40 package/);
-	assert.throws(() => validate({ ...legacy, registration }), /Expected a UVM40 package/);
+	assert.throws(() => validate({ aotAbiVersion: undefined }), /metadata/);
 	assert.throws(() => validate({ llvm: llvm.replace('; AOT feature STRINGS', '') }), /typed features/);
-	assert.throws(() => validate({ ...legacy, llvm: legacy.llvm + '; AOT feature STRINGS\n' }), /Expected a UVM40 package/);
+	// Fixed code never dispatches on, counts or accepts an instruction budget.
+	assert.throws(() => validate({ llvm: 'declare i32 @uvm_aot_fast_enabled(ptr)\n' + llvm }), /uvm_aot_fast_enabled/);
+	assert.throws(() => validate({ symbols: '42000020 T uvm_aot_fast_enabled\n' }), /uvm_aot_fast_enabled/);
+	assert.throws(() => validate({ llvm: llvm.replace('ret i32 0', '%tick_0 = call i32 @uvm_aot_tick(ptr %ctx, i32 0, i32 0)\n  ret i32 0') }), /per-instruction ticks/);
+	assert.throws(() => validate({ llvm: llvm + 'define internal i32 @uvm_aot_fn_0_fast(ptr %ctx) {\n}\n' }), /fast body/);
+	assert.throws(() => validate({ llvm: '; AOT ABI 10,\n; AOT feature STRINGS\n' }), /no native functions/);
+	assert.throws(() => validate({ registration: registration.replace('.fast_only()', '') }), /fast_only/);
+	assert.throws(() => validateFirmwareNativeDispatch('fast-only', 'vm', { llvm, registration, symbols: '' }), /dispatch policy/);
+	assert.throws(() => validateFirmwareNativeDispatch('dual', 'aot', { llvm, registration, symbols: '' }), /dispatch policy/);
 });
 
-test('fixed firmware links fast-only native code without budget dispatch', () => {
-	const registration = '    let compiled = unsafe { CompiledProgram::new_with_kernels(42u64, functions, scalar_kernels, property_kernels) }.fast_only();\n';
-	const fast = 'define i32 @uvm_aot_fn_0(ptr %ctx) strictfp {\nentry:\n  %position = call ptr @uvm_aot_enter(ptr %ctx, i32 0, i32 0)\n  ret i32 0\n}\n';
-	const guarded = 'define i32 @uvm_aot_fn_1(ptr %ctx) strictfp {\nguard_fallback:\n  %fallback = call i32 @uvm_aot_fn_1_strict(ptr %ctx), !dbg !7\n  ret i32 %fallback\n}\n';
-	const strict = 'define internal i32 @uvm_aot_fn_1_strict(ptr %ctx) {\npc_0:\n  %tick_0 = call i32 @uvm_aot_tick(ptr %ctx, i32 1, i32 0)\n  ret i32 0\n}\n';
-	const llvm = `declare i32 @uvm_aot_tick(ptr, i32, i32)\n${fast}${guarded}${strict}`;
-	const symbols = '42000000 T uvm_aot_fn_0\n42000010 T uvm_aot_tick\n';
-	assert.equal(validateFirmwareNativeDispatch('fast-only', 'aot', { llvm, registration, symbols }), 'fast-only');
-	// Dual dispatch, a fast body that ticks, or an unreachable/exported strict copy is rejected.
-	assert.throws(() => validateFirmwareNativeDispatch('fast-only', 'aot', { llvm: `declare i32 @uvm_aot_fast_enabled(ptr)\n${llvm}`, registration, symbols }), /uvm_aot_fast_enabled/);
-	assert.throws(() => validateFirmwareNativeDispatch('fast-only', 'aot', { llvm, registration, symbols: `${symbols}42000020 T uvm_aot_fast_enabled\n` }), /uvm_aot_fast_enabled/);
-	assert.throws(() => validateFirmwareNativeDispatch('fast-only', 'aot', { llvm: llvm.replace('  ret i32 0\n}', '  %tick_0 = call i32 @uvm_aot_tick(ptr %ctx, i32 0, i32 0)\n  ret i32 0\n}'), registration, symbols }), /per-instruction ticks/);
-	assert.throws(() => validateFirmwareNativeDispatch('fast-only', 'aot', { llvm: `${fast}${strict}`, registration, symbols }), /unreachable strict copy/);
-	assert.throws(() => validateFirmwareNativeDispatch('fast-only', 'aot', { llvm: `${fast}${guarded}${strict.replace('internal ', '')}`, registration, symbols }), /unreachable strict copy/);
-	assert.throws(() => validateFirmwareNativeDispatch('fast-only', 'aot', { llvm: `${fast}define internal i32 @uvm_aot_fn_0_fast(ptr %ctx) {\n}\n`, registration, symbols }), /dual-dispatch/);
-	// The registration must make the runtime reject explicit budgets.
-	assert.throws(() => validateFirmwareNativeDispatch('fast-only', 'aot', { llvm, registration: registration.replace('.fast_only()', ''), symbols }), /fast_only/);
-	assert.throws(() => validateFirmwareNativeDispatch('fast-only', 'vm', { llvm, registration, symbols }), /dispatch policy/);
-	assert.throws(() => validateFirmwareNativeDispatch('dual', 'aot', { llvm, registration, symbols }), /dispatch policy/);
-	assert.throws(() => validateFirmwareNativeDispatch('fast-only', 'aot', { llvm: '', registration, symbols }), /no native functions/);
-});

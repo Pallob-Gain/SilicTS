@@ -52,7 +52,7 @@ test('fixed-shape is an explicit host option', () => {
 });
 
 test('AOT manifest matches emitted ABI and verified package version', () => {
-	assert.deepEqual(aotLoweringMetadata('; AOT ABI 10,', 40), { aotAbiVersion: 10, legacyLowering: false });
+	assert.deepEqual(aotLoweringMetadata('; AOT ABI 10,', 40), { aotAbiVersion: 10 });
 	for (const version of [37, 38, 39, 41]) {
 		assert.throws(() => aotLoweringMetadata('; AOT ABI 8,', version), /Expected a UVM40 package/);
 		assert.throws(() => aotLoweringMetadata('; AOT ABI 10,', version), /Expected a UVM40 package/);
@@ -145,7 +145,6 @@ test('fixed-shape host runs checkpoints, traps, resets and rejects budgets', { t
 	const app = await buildAot({ ...parseAot([input, '--fixed-shape']), output, clang, emitIr }, { quiet: true, build: process.env.UVM_TEST_AOT_NO_BUILD !== '1' });
 	assert.equal(app.manifest.nativeDispatch, 'fast-only');
 	assert.equal(app.manifest.aotAbiVersion, 10);
-	assert.equal(app.manifest.legacyLowering, false);
 	const ir = await readFile(emitIr, 'utf8');
 	assert.doesNotMatch(ir, /uvm_aot_fast_enabled/);
 	assert.match(ir, /call i32 @uvm_aot_checkpoint\(/);
