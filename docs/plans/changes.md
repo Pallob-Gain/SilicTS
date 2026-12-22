@@ -276,6 +276,49 @@ checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
   small JSON texts, eight-entry Map and Set inserts, `Array.map`, and an
   object that escapes its function. Indexed reads and writes miss by one
   and two cycles, a local field read by three.
+- List callbacks with a branch, for example `v.filter(x => x > limit && x !== 0)`,
+  stopped the firmware with "invalid native scalar kernel result". Firmware
+  without an instruction counter keeps one countdown per call, and the
+  adapter between the runtime and the callback reported this countdown as a
+  negative charge. The fault is older than `dev_claude`. No test had compared
+  this counting mode. `compareTyped` now runs it for every program, in 60
+  suites, and `tests/branching-callbacks-aot.test.mjs` covers the callbacks.
+
+- Ordinary code. The pinned suites keep their lists, texts and objects inside
+  one function. The new control `examples/benchmark/functions.ts` measures 33
+  loops that pass them to functions, keep state in class fields and share module
+  variables. The board kit computes each result itself, and a C++17 port prints
+  the same values. In the board simulator most of these loops cost 50 to 500
+  times more than the pinned cases before this change.
+- NG5. A fixed body reads one character of a text without a runtime call. This
+  covers an index, `charAt`, `charCodeAt` and `String.fromCharCode` for ASCII
+  texts, and `for (const c of text)` for every text. The loop keeps a byte offset
+  instead of an iterator (selectors 236 and 237, firmware feature
+  `text-cursor`). Text predicates and lookups return proven kinds. A scalar with a
+  permanent frame slot is stored there directly before a helper that needs the
+  frame. Static runtime calls fall from 1,366 to 1,195 in main, from 526 to 465
+  in extended and from 152 to 126 in async.
+- NG3. `Math.sin` and `Math.cos` on `f32` use 32-bit integer arithmetic. The
+  ESP32-S3 has no binary64 unit, so the library functions computed in software.
+  All 2^32 inputs were compared for both functions. The bits are equal, and
+  0.8 percent of the inputs next to a rounding boundary still use the library.
+
+### Second ES3C28P session of the merged tree (2026-12-22)
+
+The control is `a4177d444`, the candidate `d2f01e5a4`. The candidate meets 40
+of the 60 fixed cycle limits.
+
+| Suite | Candidate/control | Examples (us) |
+|---|---:|---|
+| main | 0.359 | string comparison 32.9 cycles, `array.push` and `pop` 27.6 |
+| extended | 0.559 | `for (const [key, value] of map)` 0.46 to 0.16 |
+| async | 0.610 | steady await 1.63 to 0.66, first await 70 to 55 |
+
+Most missed limits are first uses. The board simulator separates executed
+instructions from cache misses. The first `await` runs 342 instructions, but
+they lie on 42 cache lines, and each line costs about 290 cycles from flash.
+`Array.map` needs 10 cycles per element in its loop. Its 208 cold lines cost
+more than the loop over 256 elements. The eight-entry Map insert has 81 lines.
 
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 

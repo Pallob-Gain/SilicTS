@@ -1320,8 +1320,9 @@ These apply to every representation stage.
   - **Drop elision.** Borrow inference and drop placement derived in Rust from the
     checked program, Perceus-style (decision D7). It runs under AddressSanitizer on the
     desktop, a shadow refcount in the checked interpreter, and verifier mutation tests.
-  - **Cycle collector.** Track only types that lie in a cycle of mutable references.
-    Omit the collector when there are none.
+  - **Cycle collector.** Omit the collector unless a store can close a reference cycle
+    repeatedly. One whole-program points-to proof (`points-to-v1`) decides this. It
+    replaced the planned tracking per type.
   - **Link audit.** Fully native functions reference no `Value` operation helpers. The
     builder's gap list ([rules](#rules-for-ng5ng10)) is empty, or each remaining guarded
     or managed site is shown to need a run-time fact.
@@ -1334,11 +1335,9 @@ These apply to every representation stage.
     trap codes and the host maps them to diagnostics. The S2d item M6.2 (no location
     detail) is related; it lands with this or earlier, whenever the user's
     release-profile decision allows it.
-  - **AGENTS.md and specifications:** the per-type collector replaces the rule that
-    `acyclic-v1` and `acyclic-data-v1` each cover a whole package and are never
-    combined per function; amend that AGENTS.md paragraph and
-    `docs/memory-stability.md`. Drop elision (D7) needs its own AGENTS.md rule and ABI
-    text. Generated statics change the fixed-image description in AGENTS.md and the
+  - **AGENTS.md and specifications:** the collector proof is described in AGENTS.md
+    and `docs/memory-stability.md`. Drop elision (D7) has its own AGENTS.md rule and
+    needs ABI text when it is enabled. Generated statics change the fixed-image description in AGENTS.md and the
     AOT ABI document.
   - **Final tests.** The single full `npm.cmd test` and `cargo test --workspace`.
   - **Full board matrix:** benchmarks, Display, Widgets, timers, Smart Hub, Music

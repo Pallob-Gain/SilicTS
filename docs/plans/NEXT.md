@@ -30,8 +30,18 @@ a fix pass before it merges into `dev_claude`.
 | `claude/ng-state` | NG10 | Merged: scalar UI states are read and written inline |
 | `claude/ng-collector` | NG10 | Merged: one points-to proof replaces the whole-program collector proofs |
 | `claude/ng-leftovers` | NG10 | Merged: audit reasons, key sort, station-only Wi-Fi, flash lists and hardware loops as options |
-| `claude/ng-hwloops` | NG1 | In review: contiguous hardware loops. The option stays off until a board arm confirms it |
+| `claude/ng-hwloops` | NG1 | Merged: contiguous hardware loops, off by default |
+| `claude/ng-text` | NG5 | In review: characters and text loops without runtime calls, integer sine |
+| `claude/ng-lists`, `claude/ng-fields` | NG2, NG6, NG7 | In work: lists as parameters, class fields and shared variables |
+| `claude/ng-features` | NG10 | In work: firmware feature selections that did not compile |
 | `claude/ng-language` | N1 | In work: numbers in JavaScript modules, destructured Map entries, mixed unions, numeric SSR children |
+
+**Ordinary code was slow.** The pinned suites keep every list and object inside one
+function. There the compiler proves the most. In the board simulator the same loops
+cost 50 to 500 times more when a list is a parameter, state is a class field or a
+variable is shared by a module: 4,535 cycles per element for `for (const x of list)`
+against 8 in the suite. The three branches above close this gap.
+`examples/benchmark/functions.ts` with its C++ port measures it on the board.
 
 The old-format inventory is the local file `out/claude/analysis/old-formats.json`. Board
 policy versions 1 to 3, JSON schema versions, native binding versions and the external
