@@ -1,5 +1,6 @@
 // SilicTS Slider events and display brightness. Project license not yet selected.
 use super::tests::{encode, fixture, function, instruction};
+use super::tests_package::repair;
 use super::*;
 
 pub(super) fn slider_package() -> Package {
@@ -7,6 +8,7 @@ pub(super) fn slider_package() -> Package {
     package
         .constants
         .extend([Value::Bool(true), Value::String("visible".into())]);
+    package.states[0].initial = Value::from(0);
     package.states.push(State {
         name: "visible".into(),
         initial: Value::Bool(true),
@@ -37,7 +39,7 @@ pub(super) fn slider_package() -> Package {
         kind,
         parent,
         text: Default::default(),
-        style: "{}".into(),
+        style: Default::default(),
         style_revision: 0,
         visible: None,
         progress: None,
@@ -77,50 +79,15 @@ pub(super) fn slider_package() -> Package {
         width: 320,
         height: 240,
         connection: hardware::Connection::Virtual,
-        orientation: None,
+        orientation: Default::default(),
     });
     package.hardware = Some(hardware);
     package
 }
 
-// Independent UVM18 encoder: the production compiler is not used by these tests.
-pub(super) fn bytes(package: &Package) -> Vec<u8> {
-    let mut bytes = encode(package); // UVM9 prefix
-    bytes.extend_from_slice(&(package.functions.len() as u16).to_le_bytes());
-    for function in &package.functions {
-        bytes.extend_from_slice(&[function.captures as u8, u8::from(function.is_async)]);
-    }
-    bytes.extend_from_slice(&[0; 4]); // UVM12 peripheral/interrupt counts
-    bytes.extend_from_slice(&(package.functions.len() as u16).to_le_bytes());
-    for function in &package.functions {
-        bytes.extend_from_slice(&[
-            u8::from(function.receives_this),
-            function.rest_index.unwrap_or(255) as u8,
-        ]);
-    }
-    bytes.extend_from_slice(&[0; 2]); // UVM15 raw resources
-    bytes.push(0); // UVM16 touch absent
-    if package.hardware.as_ref().unwrap().display.is_some() {
-        bytes.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0]); // UVM17 orientation
-    } else {
-        bytes.push(0);
-    }
-    bytes[..4].copy_from_slice(b"UVMI");
-    bytes[4..8].copy_from_slice(&[18, 0, 18, 0]);
-    repair(&mut bytes);
-    bytes
-}
-
-fn repair(bytes: &mut [u8]) {
-    let length = (bytes.len() - 16) as u32;
-    bytes[8..12].copy_from_slice(&length.to_le_bytes());
-    let checksum = crc32(&bytes[16..]);
-    bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
-}
-
 fn mount() -> Runtime {
     Runtime::new(
-        Package::from_bytes(&bytes(&slider_package())).unwrap(),
+        Package::from_bytes(&encode(&slider_package())).unwrap(),
         DEFAULT_BUDGET,
     )
     .unwrap()
@@ -133,10 +100,11 @@ fn slider_dispatches_numeric_value_and_updates_controlled_binding_and_brightness
         .snapshot_json()
         .unwrap()
         .contains("\"displayBrightness\":100"));
-    for value in [0.0, 42.5, 100.0] {
+    for value in [0, 42, 100] {
         let snapshot = runtime.command(&format!("change 2 {value}")).unwrap();
         assert!(!runtime.is_faulted(), "{snapshot}");
-        assert_eq!(runtime.states[0], Value::Number(value));
+        assert_eq!(runtime.states[0], Value::from(value));
+        let value = f64::from(value);
         assert_eq!(runtime.widgets[2].progress.as_ref().unwrap().value, value);
         assert_eq!(runtime.native.display_brightness, Some(value));
         assert!(snapshot.contains("\"kind\":\"Slider\""));
@@ -150,7 +118,7 @@ fn slider_dispatches_numeric_value_and_updates_controlled_binding_and_brightness
     assert!(runtime.command("change 2 50").unwrap().contains("disposed"));
     runtime.command("reset");
     assert_eq!(runtime.native.display_brightness, Some(100.0));
-    assert_eq!(runtime.states[0], Value::Number(0.0));
+    assert_eq!(runtime.states[0], Value::from(0));
 }
 
 #[test]
@@ -162,6 +130,7 @@ fn slider_rejects_invalid_commands_hidden_controls_and_read_only_controls() {
         "change 2 -1",
         "change 2 101",
         "change 2 text",
+        "change 2 42.5",
         "change 0 50",
         "change 999 50",
         "click 2",
@@ -175,17 +144,17 @@ fn slider_rejects_invalid_commands_hidden_controls_and_read_only_controls() {
             "{command}"
         );
         assert!(!runtime.is_faulted());
-        assert_eq!(runtime.states[0], Value::Number(0.0));
+        assert_eq!(runtime.states[0], Value::from(0));
     }
     runtime.command("click 3");
     assert!(runtime.command("change 2 25").unwrap().contains("hidden"));
     runtime.command("click 3");
     runtime.command("change 2 25");
-    assert_eq!(runtime.states[0], Value::Number(25.0));
+    assert_eq!(runtime.states[0], Value::from(25));
     let mut package = slider_package();
     package.events[2] = None;
     let mut runtime = Runtime::new(
-        Package::from_bytes(&bytes(&package)).unwrap(),
+        Package::from_bytes(&encode(&package)).unwrap(),
         DEFAULT_BUDGET,
     )
     .unwrap();
@@ -217,15 +186,9 @@ fn slider_package_requires_descriptor_value_binding_and_exact_callback_shape() {
     ] {
         let mut package = slider_package();
         mutate(&mut package);
-        assert!(Package::from_bytes(&bytes(&package)).is_err());
+        assert!(Package::from_bytes(&encode(&package)).is_err());
     }
-    let mut old = bytes(&slider_package());
-    old[..4].copy_from_slice(b"UVMH");
-    old[4..8].copy_from_slice(&[17, 0, 17, 0]);
-    assert!(Package::from_bytes(&old)
-        .unwrap_err()
-        .contains("widget kind"));
-    let mut extra = bytes(&slider_package());
+    let mut extra = encode(&slider_package());
     extra.push(0);
     repair(&mut extra);
     assert!(Package::from_bytes(&extra).is_err());
@@ -238,7 +201,7 @@ fn slider_value_bindings_and_brightness_imports_remain_strict_and_effectful() {
         package.constants.push(value);
         package.functions[0].code[0] = instruction(0, 0, package.constants.len() - 1, 0);
         let mut runtime = Runtime::new(
-            Package::from_bytes(&bytes(&package)).unwrap(),
+            Package::from_bytes(&encode(&package)).unwrap(),
             DEFAULT_BUDGET,
         )
         .unwrap();
@@ -251,7 +214,7 @@ fn slider_value_bindings_and_brightness_imports_remain_strict_and_effectful() {
         instruction(35, 0, 0, 1 << 16),
         instruction(16, 0, 0, 0),
     ];
-    assert!(Package::from_bytes(&bytes(&package))
+    assert!(Package::from_bytes(&encode(&package))
         .unwrap_err()
         .contains("binding"));
     let mut native = NativeState::default();
@@ -259,7 +222,6 @@ fn slider_value_bindings_and_brightness_imports_remain_strict_and_effectful() {
         native::Import::DisplayBrightness,
         &[&Value::Number(50.0)],
         &mut native,
-        &Assets::default()
     )
     .unwrap_err()
     .contains("configured display"));
@@ -271,13 +233,9 @@ fn slider_value_bindings_and_brightness_imports_remain_strict_and_effectful() {
         Value::Number(-0.1),
         Value::Number(100.1),
     ] {
-        assert!(native::invoke(
-            native::Import::DisplayBrightness,
-            &[&value],
-            &mut native,
-            &Assets::default()
-        )
-        .is_err());
+        assert!(
+            native::invoke(native::Import::DisplayBrightness, &[&value], &mut native,).is_err()
+        );
         assert_eq!(native.display_brightness, Some(100.0));
     }
 }
@@ -318,7 +276,7 @@ fn brightness_platform_failures_panic_and_release_then_reset_reconfigures() {
     }
     let observed = Rc::new(std::cell::RefCell::new(Observed::default()));
     let mut runtime = Runtime::new_platform(
-        Package::from_bytes(&bytes(&slider_package())).unwrap(),
+        Package::from_bytes(&encode(&slider_package())).unwrap(),
         DEFAULT_BUDGET,
         None,
         Box::new(Host(observed.clone())),
@@ -343,14 +301,14 @@ fn asynchronous_slider_callbacks_receive_the_event_value() {
     let mut package = slider_package();
     package.functions[1].is_async = true;
     let mut runtime = Runtime::new(
-        Package::from_bytes(&bytes(&package)).unwrap(),
+        Package::from_bytes(&encode(&package)).unwrap(),
         DEFAULT_BUDGET,
     )
     .unwrap();
-    runtime.command("change 2 67.5");
+    runtime.command("change 2 67");
     assert!(!runtime.is_faulted());
-    assert_eq!(runtime.states[0], Value::Number(67.5));
-    assert_eq!(runtime.native.display_brightness, Some(67.5));
+    assert_eq!(runtime.states[0], Value::from(67));
+    assert_eq!(runtime.native.display_brightness, Some(67.0));
 }
 
 #[test]
@@ -399,7 +357,7 @@ fn slider_native_abi_and_indexed_packages_match_interpreter_commands() {
         checked!(uvm_aot_tick(ctx, 4, 3));
         uvm_aot_return(ctx, 0)
     }
-    let bytes = bytes(&slider_package());
+    let bytes = encode(&slider_package());
     for budget in [1, 4, 8, DEFAULT_BUDGET] {
         let package = Package::from_reader(std::io::Cursor::new(bytes.clone())).unwrap();
         // SAFETY: each native fixture implements exactly the verified instructions above.
@@ -416,6 +374,7 @@ fn slider_native_abi_and_indexed_packages_match_interpreter_commands() {
             interpreted.snapshot_json().unwrap()
         );
         for command in [
+            "change 2 19",
             "change 2 19.5",
             "click 3",
             "change 2 50",

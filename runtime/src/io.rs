@@ -416,7 +416,6 @@ mod tests {
             audio: None,
             board_policy: None,
             touch: None,
-            touch_explicit: false,
             target: "desktop".into(),
             chip: "desktop".into(),
             revision: "1".into(),

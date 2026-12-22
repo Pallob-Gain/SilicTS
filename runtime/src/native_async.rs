@@ -871,7 +871,7 @@ mod tests {
             self.0.borrow_mut().shutdowns += 1;
         }
     }
-    fn encoded(version: u16) -> Vec<u8> {
+    fn encoded() -> Vec<u8> {
         let mut package = crate::tests_v3::serial_package();
         package.functions = vec![function(
             vec![
@@ -896,21 +896,10 @@ mod tests {
         });
         package.callables = Some(vec![None]);
         package.native_imports = vec![native::Import::Async(&BINDINGS[0])];
-        let mut bytes = encode(&package);
-        bytes[..4].copy_from_slice(if version == 14 { b"UVME" } else { b"UVMD" });
-        bytes[4..6].copy_from_slice(&version.to_le_bytes());
-        bytes[6..8].copy_from_slice(&version.to_le_bytes());
-        bytes.extend_from_slice(&[1, 0, 0, 1]); // UVM10: one async, zero-capture function.
-        bytes.extend_from_slice(&[0, 0, 0, 0]); // UVM12: empty peripheral/interrupt tables.
-        bytes.extend_from_slice(&[1, 0, 0, 255]); // UVM13: no receiver/rest.
-        let length = (bytes.len() - 16) as u32;
-        bytes[8..12].copy_from_slice(&length.to_le_bytes());
-        let checksum = crate::crc32(&bytes[16..]);
-        bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
-        bytes
+        encode(&package)
     }
     fn mount(observed: Rc<RefCell<Observed>>, compiled: bool) -> Runtime {
-        let package = Package::from_bytes_with_registries(&encoded(14), &[], &BINDINGS).unwrap();
+        let package = Package::from_bytes_with_registries(&encoded(), &[], &BINDINGS).unwrap();
         let compiled = compiled.then(|| unsafe {
             // This independent native fixture implements the verified function
             // exactly, including tick positions and rejection continuation.
@@ -1063,15 +1052,10 @@ mod tests {
         }
     }
     #[test]
-    fn trusted_registry_is_required_and_older_packages_reject_async_imports() {
-        assert!(Package::from_bytes(&encoded(14))
+    fn trusted_registry_is_required_for_async_imports() {
+        assert!(Package::from_bytes(&encoded())
             .unwrap_err()
             .contains("unsupported native import"));
-        assert!(
-            Package::from_bytes_with_registries(&encoded(13), &[], &BINDINGS)
-                .unwrap_err()
-                .contains("14")
-        );
         static DUPLICATE: [Binding; 2] = [
             Binding {
                 name: "test.async.double",
@@ -1087,7 +1071,7 @@ mod tests {
             },
         ];
         assert!(
-            Package::from_bytes_with_registries(&encoded(14), &[], &DUPLICATE)
+            Package::from_bytes_with_registries(&encoded(), &[], &DUPLICATE)
                 .unwrap_err()
                 .contains("duplicate")
         );
@@ -1098,7 +1082,7 @@ mod tests {
             result: Type::Number,
         }];
         assert!(
-            Package::from_bytes_with_registries(&encoded(14), &[], &RESERVED)
+            Package::from_bytes_with_registries(&encoded(), &[], &RESERVED)
                 .unwrap_err()
                 .contains("descriptor")
         );
@@ -1125,7 +1109,7 @@ mod tests {
         }];
         for registry in [&RESOURCE[..], &NETWORK[..], &FILESYSTEM[..]] {
             assert!(
-                Package::from_bytes_with_registries(&encoded(14), &[], registry)
+                Package::from_bytes_with_registries(&encoded(), &[], registry)
                     .unwrap_err()
                     .contains("descriptor")
             );
@@ -1294,28 +1278,15 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
     #[test]
-    fn handle_descriptors_require_v15_and_are_part_of_native_program_identity() {
+    fn handle_descriptors_are_part_of_native_program_identity() {
         static HANDLE: [Binding; 1] = [Binding {
             name: "test.async.double",
             version: 1,
             parameters: &[Type::Number],
             result: Type::Handle,
         }];
-        assert!(
-            Package::from_bytes_with_registries(&encoded(14), &[], &HANDLE)
-                .unwrap_err()
-                .contains("15")
-        );
-        let original = Package::from_bytes_with_registries(&encoded(14), &[], &BINDINGS).unwrap();
-        let mut bytes = encoded(14);
-        bytes[..4].copy_from_slice(b"UVMF");
-        bytes[4..6].copy_from_slice(&15u16.to_le_bytes());
-        bytes[6..8].copy_from_slice(&15u16.to_le_bytes());
-        bytes.extend_from_slice(&[0, 0]);
-        let length = (bytes.len() - 16) as u32;
-        bytes[8..12].copy_from_slice(&length.to_le_bytes());
-        let checksum = crate::crc32(&bytes[16..]);
-        bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
+        let bytes = encoded();
+        let original = Package::from_bytes_with_registries(&bytes, &[], &BINDINGS).unwrap();
         let handles = Package::from_bytes_with_registries(&bytes, &[], &HANDLE).unwrap();
         assert_ne!(handles.aot_ir().fingerprint, original.aot_ir().fingerprint);
     }
@@ -1815,8 +1786,8 @@ mod tests {
             parameters: &[Type::Data],
             result: Type::Void,
         }];
-        assert!(Package::from_bytes_with_registries(&encoded(14), &[], &OLD).is_err());
-        assert!(Package::from_bytes_with_registries(&encoded(14), &[], &ARGUMENT).is_err());
+        assert!(Package::from_bytes_with_registries(&encoded(), &[], &OLD).is_err());
+        assert!(Package::from_bytes_with_registries(&encoded(), &[], &ARGUMENT).is_err());
     }
 
     thread_local! {

@@ -268,7 +268,7 @@ test('alternate drivers and external wiring cannot inherit onboard geometry', ()
 		const pin=gpio.output();const display=createDisplay();render(App,{display});`), /Resource setup requires exactly one static options object/);
 });
 
-test('missing board geometry is diagnosed and direct defaults retain nested and legacy compatibility', () => {
+test('missing board geometry is diagnosed and omitted rotations take the board default', () => {
 	assert.throws(() => resolveDisplayDefaults({ driver: 'virtual', rotation: undefined }, undefined, 'no-display-board'), /Display width.*no-display-board.*specify width/);
 	assert.throws(() => resolveDisplayDefaults({ driver: 'virtual', rotation: undefined }, { width: 320 }, 'partial-board'), /Display height.*partial-board.*specify height/);
 	const nested = { width: 320, height: 240, orientation: { rotation: 270, mirrorX: true } };
@@ -282,14 +282,12 @@ test('missing board geometry is diagnosed and direct defaults retain nested and 
 	const overridden = { driver: 'ili9341', width: 240, height: 320, rotation: 0 };
 	resolveDisplayDefaults(overridden, { ...nested, rotation: 90 }, 'direct-board');
 	assert.equal(resolveDisplayOrientation(overridden, nested.orientation).rotation, 0);
-	const legacy = { driver: 'ili9341', width: 240, height: 320 };
-	resolveDisplayDefaults(legacy, { ...nested, rotation: 90 }, 'legacy-board');
-	assert.equal(Object.hasOwn(legacy, 'rotation'), false);
-	assert.deepEqual(resolveDisplayOrientation(legacy, nested.orientation), {});
-	const metadata = validateHardwareConfig({ target: hosyond, display: legacy }).display;
-	assert.equal(Object.hasOwn(metadata, 'rotation'), false);
-	assert.equal(Object.hasOwn(metadata, 'mirrorX'), false);
-	assert.deepEqual([metadata.width, metadata.height], [240, 320]);
+	const omitted = { driver: 'ili9341', width: 320, height: 240 };
+	resolveDisplayDefaults(omitted, { ...nested, rotation: 90 }, 'direct-board');
+	assert.equal(omitted.rotation, 90);
+	const metadata = display => validateHardwareConfig({ target: hosyond, display }).display;
+	assert.deepEqual(metadata({ driver: 'ili9341', width: 320, height: 240 }), metadata({ driver: 'ili9341', width: 320, height: 240, rotation: undefined }));
+	assert.throws(() => metadata({ driver: 'ili9341', width: 240, height: 320 }), /logical dimensions/);
 });
 
 test('display owns touch and rotation while legacy render attachment stays compatible', () => {
@@ -394,7 +392,7 @@ test('touch resource identity, ownership, geometry, transport, and defaults are 
 	assert.throws(() => compile(`${display}const touch=createTouch({driver:'ft6336g'});render(App,{display,touch});`, reference), /requires an explicit connection/);
 	assert.throws(() => compile(`const pin=gpio.output({pin:18});${defaults}`), /Touch reset.*conflicts/);
 	assert.throws(() => compile(`const bus=i2c.open({port:'I2C0',pins:{sda:2,scl:14}});${defaults}`), /Default touch wiring conflicts/);
-	const application = { target: hosyond, display: { width: 240, height: 320 }, touch: {} };
+	const application = { target: hosyond, display: { width: 240, height: 320, rotation: 0 }, touch: {} };
 	assert.throws(() => validateHardwareConfig({ ...application, touch: { driver: 'unknown' } }), /Unsupported touch driver/);
 	const physical = { driver: 'ft6336g', connection: { kind: 'i2c', bus: 0, address: 56 } };
 	const buses = [{ kind: 'i2c', port: 0, pins: { sda: 16, scl: 15 }, frequencyHz: 1000000 }];

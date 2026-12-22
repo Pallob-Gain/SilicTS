@@ -656,15 +656,7 @@ impl PlatformHardware for Hardware {
                 return Err("Physical display requires SPI wiring".into());
             };
             let bus = hardware.buses.get(*bus).ok_or("Display bus is missing")?;
-            let (rotation, mirrors, color_order, invert_color) =
-                display.orientation.map_or((-1, 0, 0, 0), |orientation| {
-                    (
-                        i32::from(orientation.rotation),
-                        u32::from(orientation.mirror_x) | (u32::from(orientation.mirror_y) << 1),
-                        u32::from(orientation.color_order),
-                        u32::from(orientation.invert_color),
-                    )
-                });
+            let orientation = display.orientation;
             checked(
                 unsafe {
                     uvm_display_open(
@@ -680,10 +672,10 @@ impl PlatformHardware for Hardware {
                         reset.map_or(-1, |p| p as i32),
                         *frequency as u32,
                         (*mode).into(),
-                        rotation,
-                        mirrors,
-                        color_order,
-                        invert_color,
+                        orientation.rotation.into(),
+                        u32::from(orientation.mirror_x) | (u32::from(orientation.mirror_y) << 1),
+                        orientation.color_order.into(),
+                        orientation.invert_color.into(),
                     )
                 },
                 "Display configure",
@@ -710,8 +702,8 @@ impl PlatformHardware for Hardware {
             let rotation = hardware
                 .display
                 .as_ref()
-                .and_then(|display| display.orientation)
-                .map_or(-1, |orientation| i32::from(orientation.rotation));
+                .map(|display| i32::from(display.orientation.rotation))
+                .ok_or("Physical touch requires a display")?;
             let calibration_flags = touch.orientation.as_ref().map_or(0, |orientation| {
                 u32::from(orientation.mirror_x)
                     | (u32::from(orientation.mirror_y) << 1)

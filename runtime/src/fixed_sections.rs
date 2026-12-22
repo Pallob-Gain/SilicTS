@@ -56,15 +56,13 @@ fn absent_byte(reader: &mut Reader<'_>, label: &str) -> Result<()> {
 pub(super) fn assets<const CHECKED: bool>(
     reader: &mut Reader<'_>,
     widgets: &[Widget],
-    version: usize,
 ) -> Result<Assets> {
-    Assets::read::<CHECKED>(reader, widgets, version)
+    Assets::read::<CHECKED>(reader, widgets)
 }
 #[cfg(all(target_os = "espidf", feature = "fixed-no-assets"))]
 pub(super) fn assets<const CHECKED: bool>(
     reader: &mut Reader<'_>,
     widgets: &[Widget],
-    _version: usize,
 ) -> Result<Assets> {
     absent_assets(reader, widgets)
 }
@@ -116,27 +114,21 @@ pub(super) fn drives(
 pub(super) fn fonts<const CHECKED: bool>(
     reader: &mut Reader<'_>,
     widgets: usize,
-    allow_absent: bool,
 ) -> Result<fonts::Fonts> {
-    fonts::Fonts::read::<CHECKED>(reader, widgets, allow_absent)
+    fonts::Fonts::read::<CHECKED>(reader, widgets)
 }
 #[cfg(all(target_os = "espidf", feature = "fixed-no-fonts"))]
 pub(super) fn fonts<const CHECKED: bool>(
     reader: &mut Reader<'_>,
     widgets: usize,
-    allow_absent: bool,
 ) -> Result<fonts::Fonts> {
-    absent_fonts(reader, widgets, allow_absent)
+    absent_fonts(reader, widgets)
 }
-/// A headless UVM28+ image: no faces and no widget to use them.
+/// A headless image: no faces and no widget to use them.
 #[cfg(any(test, all(target_os = "espidf", feature = "fixed-no-fonts")))]
-fn absent_fonts(
-    reader: &mut Reader<'_>,
-    widgets: usize,
-    allow_absent: bool,
-) -> Result<fonts::Fonts> {
+fn absent_fonts(reader: &mut Reader<'_>, widgets: usize) -> Result<fonts::Fonts> {
     absent(reader, "font faces")?;
-    if widgets != 0 || !allow_absent {
+    if widgets != 0 {
         return Err("font table requires faces and a GUI".into());
     }
     Ok(fonts::Fonts::default())
@@ -159,19 +151,11 @@ pub(super) fn audio(
 }
 
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-peripherals")))]
-pub(super) fn peripherals(
-    reader: &mut Reader<'_>,
-    hardware: &mut Hardware,
-    version: usize,
-) -> Result<()> {
-    super::peripherals::read(reader, hardware, version)
+pub(super) fn peripherals(reader: &mut Reader<'_>, hardware: &mut Hardware) -> Result<()> {
+    super::peripherals::read(reader, hardware)
 }
 #[cfg(all(target_os = "espidf", feature = "fixed-no-peripherals"))]
-pub(super) fn peripherals(
-    reader: &mut Reader<'_>,
-    _hardware: &mut Hardware,
-    _version: usize,
-) -> Result<()> {
+pub(super) fn peripherals(reader: &mut Reader<'_>, _hardware: &mut Hardware) -> Result<()> {
     absent(reader, "peripheral resources")?;
     absent(reader, "GPIO interrupt callbacks")
 }
@@ -192,30 +176,20 @@ pub(super) fn touch(
 ) -> Result<()> {
     absent_touch(hardware, reader)
 }
-/// An explicit absence, as the full reader records it.
 #[cfg(any(test, all(target_os = "espidf", feature = "fixed-no-touch")))]
 fn absent_touch(hardware: &mut Hardware, reader: &mut Reader<'_>) -> Result<()> {
     absent_byte(reader, "touch input")?;
     hardware.touch = None;
-    hardware.touch_explicit = true;
     Ok(())
 }
 
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-touch")))]
-pub(super) fn touch_orientation(
-    hardware: &mut Hardware,
-    reader: &mut Reader<'_>,
-    generic: bool,
-) -> Result<()> {
-    hardware.read_touch_orientation(reader, generic)
+pub(super) fn touch_orientation(hardware: &mut Hardware, reader: &mut Reader<'_>) -> Result<()> {
+    hardware.read_touch_orientation(reader)
 }
 /// Without touch the calibration flags must all be clear.
 #[cfg(all(target_os = "espidf", feature = "fixed-no-touch"))]
-pub(super) fn touch_orientation(
-    _hardware: &mut Hardware,
-    reader: &mut Reader<'_>,
-    _generic: bool,
-) -> Result<()> {
+pub(super) fn touch_orientation(_hardware: &mut Hardware, reader: &mut Reader<'_>) -> Result<()> {
     absent_byte(reader, "touch orientation")
 }
 
@@ -283,7 +257,6 @@ mod tests {
             gpios: Vec::new(),
             display: None,
             touch: None,
-            touch_explicit: false,
             uarts: Vec::new(),
             peripherals: Vec::new(),
             interrupts: Vec::new(),
@@ -313,7 +286,7 @@ mod tests {
         for widgets in [&[][..], &views[..]] {
             let (full, stub) = compare(
                 &[0, 0, 0, 0],
-                |reader| Assets::read::<false>(reader, widgets, 38),
+                |reader| Assets::read::<false>(reader, widgets),
                 |reader| absent_assets(reader, widgets),
             );
             assert_eq!(full.unwrap(), stub.unwrap());
@@ -334,8 +307,8 @@ mod tests {
         assert_eq!(full.unwrap(), stub.unwrap());
         let (full, stub) = compare(
             &[0, 0],
-            |reader| fonts::Fonts::read::<false>(reader, 0, true),
-            |reader| absent_fonts(reader, 0, true),
+            |reader| fonts::Fonts::read::<false>(reader, 0),
+            |reader| absent_fonts(reader, 0),
         );
         assert_eq!(full.unwrap(), stub.unwrap());
         let (full, stub) = compare(
@@ -348,7 +321,7 @@ mod tests {
             &[0, 0, 0, 0],
             |reader| {
                 let mut hardware = hardware();
-                super::super::peripherals::read(reader, &mut hardware, 38).map(|()| hardware)
+                super::super::peripherals::read(reader, &mut hardware).map(|()| hardware)
             },
             |reader| {
                 absent(reader, "peripheral resources")?;
@@ -356,15 +329,13 @@ mod tests {
             },
         );
         assert_eq!(full.unwrap(), stub.unwrap());
-        // Touch absence stays explicit, and its orientation flags are clear.
+        // Without touch the orientation flags are clear.
         let (full, stub) = compare(
             &[0, 0],
             |reader| {
                 let mut hardware = hardware();
                 hardware.read_touch(reader, &mut 0)?;
-                hardware
-                    .read_touch_orientation(reader, true)
-                    .map(|()| hardware)
+                hardware.read_touch_orientation(reader).map(|()| hardware)
             },
             |reader| {
                 let mut hardware = hardware();
@@ -372,9 +343,7 @@ mod tests {
                 absent_byte(reader, "touch orientation").map(|()| hardware)
             },
         );
-        let (full, stub) = (full.unwrap(), stub.unwrap());
-        assert!(full.contains("touch_explicit: true"));
-        assert_eq!(full, stub);
+        assert_eq!(full.unwrap(), stub.unwrap());
         let (full, stub) = compare(
             &[0],
             |reader| {
@@ -416,15 +385,10 @@ mod tests {
             "fixed firmware omits raw resources"
         );
         assert!(
-            rejected(&[1, 0], &|reader| absent_fonts(reader, 0, true).map(drop))
-                .contains("font faces")
+            rejected(&[1, 0], &|reader| absent_fonts(reader, 0).map(drop)).contains("font faces")
         );
         assert!(
-            rejected(&[0, 0], &|reader| absent_fonts(reader, 1, true).map(drop))
-                .contains("requires faces")
-        );
-        assert!(
-            rejected(&[0, 0], &|reader| absent_fonts(reader, 0, false).map(drop))
+            rejected(&[0, 0], &|reader| absent_fonts(reader, 1).map(drop))
                 .contains("requires faces")
         );
         assert!(rejected(&[1], &|reader| absent_byte(reader, "audio wiring")).contains("audio"));
@@ -455,7 +419,7 @@ mod tests {
             width: 240,
             height: 320,
             connection: crate::hardware::Connection::Virtual,
-            orientation: None,
+            orientation: Default::default(),
         })
     }
 }

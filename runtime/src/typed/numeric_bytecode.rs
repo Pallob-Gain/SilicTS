@@ -6,38 +6,34 @@ use crate::{primitives, Result};
 
 pub(crate) const VERSION: usize = 40;
 
-pub(crate) fn constant(version: usize, kind: u8, bits: u64) -> Result<primitives::Primitive> {
-    if version == VERSION && kind == 10 {
+pub(crate) fn constant(kind: u8, bits: u64) -> Result<primitives::Primitive> {
+    if kind == 10 {
         return Err("UVM40 requires f64 constants to use Number".into());
     }
     primitives::Primitive::new(kind, bits)
 }
 
-pub(super) fn decode(version: usize, id: usize) -> Result<Rep> {
-    if version == VERSION && id >= 15 {
+pub(super) fn decode(id: usize) -> Result<Rep> {
+    if id >= 15 {
         return Err(format!("invalid UVM40 representation {id}"));
     }
     Rep::decode(id)
 }
 
 // Callers of instruction_reads, including liveness and suspension, operate
-// only on validated code. No older version admits these new selectors.
+// only on validated code.
 pub(crate) fn unary(selector: usize) -> bool {
     primitives::unary(selector) || matches!(selector, 16..=20 | 26..=36)
 }
 
-pub(crate) fn valid_primitive(version: usize, operand: usize, registers: usize) -> bool {
+pub(crate) fn valid_primitive(operand: usize, registers: usize) -> bool {
     let kind = (operand & 255) as u8;
     let op = (operand >> 8) & 255;
-    let valid = if version == VERSION {
-        // 0 designates Number (f64). 10 is a storage kind only.
-        match op {
-            7..=11 | 15..=19 => (1..=8).contains(&kind),
-            26..=37 => matches!(kind, 0 | 9),
-            _ => kind <= 9 && op <= 25,
-        }
-    } else {
-        primitives::valid_operation(kind, op)
+    // 0 designates Number (f64). 10 is a storage kind only.
+    let valid = match op {
+        7..=11 | 15..=19 => (1..=8).contains(&kind),
+        26..=37 => matches!(kind, 0 | 9),
+        _ => kind <= 9 && op <= 25,
     };
     valid
         && if unary(op) {
@@ -47,11 +43,11 @@ pub(crate) fn valid_primitive(version: usize, operand: usize, registers: usize) 
         }
 }
 
-pub(crate) fn valid_buffer(version: usize, selector: usize, argc: usize) -> bool {
-    match (version, selector) {
-        (VERSION, 58..=67) => argc == 2, // view[index]
-        (VERSION, 68..=77) => argc == 3, // view[offset, little-endian]
-        (VERSION, 78..=80) => matches!(argc, 2 | 3), // search with optional fromIndex
+pub(crate) fn valid_buffer(selector: usize, argc: usize) -> bool {
+    match selector {
+        58..=67 => argc == 2,             // view[index]
+        68..=77 => argc == 3,             // view[offset, little-endian]
+        78..=80 => matches!(argc, 2 | 3), // search with optional fromIndex
         _ => crate::valid_buffer_operation(selector, argc),
     }
 }
@@ -164,7 +160,7 @@ mod tests {
     };
     use Rep::{Bool, Dyn, Number, Primitive as P, String as Str};
 
-    fn check(version: usize, operation: Instruction, args: &[Rep], output: Rep) -> Result<()> {
+    fn check(operation: Instruction, args: &[Rep], output: Rep) -> Result<()> {
         let mut code = Vec::new();
         let mut reps = [Dyn; 5];
         for (index, &arg) in args.iter().enumerate() {
@@ -182,7 +178,7 @@ mod tests {
         f.arity = 1;
         f.register_reps = Some(Box::new(reps));
         let constants = [crate::Value::String("key".into())];
-        verify_function_full(&f, constants.len(), 0, None, version, 1, &[], &[])?;
+        verify_function_full(&f, constants.len(), 0, None, 1, &[], &[])?;
         verify_program(
             &[f],
             &constants,
@@ -191,13 +187,12 @@ mod tests {
                 inputs: vec![Dyn],
                 result: Dyn,
             }],
-            version,
         )
     }
 
     #[test]
-    fn new_selectors_have_exact_results_and_versioned_arity() {
-        let shape = |version, kind: usize, selector: usize, rhs: usize| {
+    fn numeric_selectors_have_exact_results_and_arity() {
+        let shape = |kind: usize, selector: usize, rhs: usize| {
             let f = function(
                 vec![
                     op(0, 1, 0, 0), // r0 deliberately uninitialized
@@ -206,20 +201,17 @@ mod tests {
                 ],
                 3,
             );
-            verify_function_with_hardware(&f, 1, 0, None, version)
+            verify_function_with_hardware(&f, 1, 0, None)
         };
         for selector in 16..=25 {
             let unary = selector <= 20;
             let rhs = usize::from(!unary);
-            shape(VERSION, 6, selector, rhs).unwrap();
-            assert!(shape(38, 6, selector, rhs).is_err());
-            assert!(shape(VERSION, 6, selector, 3).is_err());
+            shape(6, selector, rhs).unwrap();
+            assert!(shape(6, selector, 3).is_err());
             if unary {
-                assert!(shape(VERSION, 6, selector, 1).is_err());
+                assert!(shape(6, selector, 1).is_err());
             } else {
-                assert!(shape(VERSION, 6, selector, 0)
-                    .unwrap_err()
-                    .contains("uninitialized"));
+                assert!(shape(6, selector, 0).unwrap_err().contains("uninitialized"));
             }
             let expected = if matches!(selector, 19 | 23..=25) {
                 Bool
@@ -227,44 +219,40 @@ mod tests {
                 P(6)
             };
             let inst = op(60, 4, 1, 6 | (selector << 8) | ((2 * rhs) << 16));
-            check(VERSION, inst, &[P(6), P(6)], expected).unwrap();
-            assert!(check(VERSION, inst, &[P(6), P(6)], Dyn).is_err());
+            check(inst, &[P(6), P(6)], expected).unwrap();
+            assert!(check(inst, &[P(6), P(6)], Dyn).is_err());
         }
         for kind in [0, 9] {
             for selector in (7..=11).chain(15..=19) {
-                assert!(!valid_primitive(VERSION, kind | (selector << 8), 1));
+                assert!(!valid_primitive(kind | (selector << 8), 1));
             }
         }
         for selector in 26..=36 {
             for (kind, expected, wrong) in [(0, Number, P(9)), (9, P(9), Number)] {
-                shape(VERSION, kind, selector, 0).unwrap();
-                assert!(shape(VERSION, kind, selector, 1).is_err());
-                assert!(shape(38, kind, selector, 0).is_err());
+                shape(kind, selector, 0).unwrap();
+                assert!(shape(kind, selector, 1).is_err());
                 let inst = op(60, 4, 1, kind | (selector << 8));
-                check(VERSION, inst, &[expected], expected).unwrap();
-                check(VERSION, inst, &[Dyn], expected).unwrap();
-                assert!(check(VERSION, inst, &[wrong], expected).is_err());
-                assert!(check(VERSION, inst, &[expected], wrong).is_err());
+                check(inst, &[expected], expected).unwrap();
+                check(inst, &[Dyn], expected).unwrap();
+                assert!(check(inst, &[wrong], expected).is_err());
+                assert!(check(inst, &[expected], wrong).is_err());
             }
-            assert!(!valid_primitive(VERSION, 6 | (selector << 8), 1));
+            assert!(!valid_primitive(6 | (selector << 8), 1));
         }
         for (kind, expected, wrong) in [(0, Number, P(9)), (9, P(9), Number)] {
             // pow requires both registers, including a right operand at r0.
-            shape(VERSION, kind, 37, 1).unwrap();
-            assert!(shape(38, kind, 37, 1).is_err());
-            assert!(shape(VERSION, kind, 37, 0)
-                .unwrap_err()
-                .contains("uninitialized"));
-            assert!(shape(VERSION, kind, 37, 3).is_err());
+            shape(kind, 37, 1).unwrap();
+            assert!(shape(kind, 37, 0).unwrap_err().contains("uninitialized"));
+            assert!(shape(kind, 37, 3).is_err());
             let inst = op(60, 4, 1, kind | (37 << 8) | (2 << 16));
-            check(VERSION, inst, &[expected, expected], expected).unwrap();
-            check(VERSION, inst, &[Dyn, Dyn], expected).unwrap();
-            assert!(check(VERSION, inst, &[expected, wrong], expected).is_err());
-            assert!(check(VERSION, inst, &[wrong, expected], expected).is_err());
-            assert!(check(VERSION, inst, &[expected, expected], wrong).is_err());
+            check(inst, &[expected, expected], expected).unwrap();
+            check(inst, &[Dyn, Dyn], expected).unwrap();
+            assert!(check(inst, &[expected, wrong], expected).is_err());
+            assert!(check(inst, &[wrong, expected], expected).is_err());
+            assert!(check(inst, &[expected, expected], wrong).is_err());
         }
-        assert!(!valid_primitive(VERSION, 6 | (37 << 8), 1));
-        assert!(!valid_primitive(VERSION, 9 | (38 << 8), 1));
+        assert!(!valid_primitive(6 | (37 << 8), 1));
+        assert!(!valid_primitive(9 | (38 << 8), 1));
     }
 
     #[test]
@@ -276,7 +264,6 @@ mod tests {
                 2 << 16
             };
             check(
-                VERSION,
                 op(60, 4, 1, kind | (selector << 8) | right),
                 &[lhs, rhs],
                 expected,
@@ -303,11 +290,19 @@ mod tests {
         for code in [10, 11] {
             let inst = op(code, 4, 1, 2);
             for args in [[P(7), Dyn], [Dyn, P(9)]] {
-                check(VERSION, inst, &args, Bool).unwrap();
-                assert!(check(VERSION, inst, &args, P(9)).is_err());
+                check(inst, &args, Bool).unwrap();
+                assert!(check(inst, &args, P(9)).is_err());
             }
-            for args in [[P(7), P(7)], [P(7), P(9)], [P(9), Number], [Bool, P(7)], [P(9), Str]] {
-                assert!(check(VERSION, inst, &args, Bool).unwrap_err().contains("numeric operand"));
+            for args in [
+                [P(7), P(7)],
+                [P(7), P(9)],
+                [P(9), Number],
+                [Bool, P(7)],
+                [P(9), Str],
+            ] {
+                assert!(check(inst, &args, Bool)
+                    .unwrap_err()
+                    .contains("numeric operand"));
             }
         }
         for code in [4, 5, 6, 7, 8, 13] {
@@ -316,45 +311,41 @@ mod tests {
                 if code == 13 && args[0] == Dyn {
                     continue;
                 }
-                assert!(check(VERSION, inst, &args, Dyn)
+                assert!(check(inst, &args, Dyn)
                     .unwrap_err()
                     .contains("numeric operand"));
             }
         }
         for kind in 1..=9 {
             for args in [[Str, P(kind)], [P(kind), Str]] {
-                check(VERSION, op(4, 4, 1, 2), &args, Str).unwrap();
-                assert!(check(VERSION, op(4, 4, 1, 2), &args, P(kind)).is_err());
-                assert!(check(VERSION, op(5, 4, 1, 2), &args, Dyn).is_err());
+                check(op(4, 4, 1, 2), &args, Str).unwrap();
+                assert!(check(op(4, 4, 1, 2), &args, P(kind)).is_err());
+                assert!(check(op(5, 4, 1, 2), &args, Dyn).is_err());
             }
         }
         for args in [[P(9), Dyn], [P(9), Bool], [P(8), Dyn], [P(8), Bool]] {
-            assert!(check(VERSION, op(4, 4, 1, 2), &args, Dyn).is_err());
+            assert!(check(op(4, 4, 1, 2), &args, Dyn).is_err());
         }
-        check(VERSION, op(9, 4, 1, 2), &[P(1), Number], Bool).unwrap();
+        check(op(9, 4, 1, 2), &[P(1), Number], Bool).unwrap();
     }
 
     #[test]
     fn f64_is_a_storage_kind_not_a_second_runtime_tag() {
-        assert!(constant(VERSION, 10, 0).is_err());
-        constant(38, 10, 0).unwrap();
-        assert!(decode(VERSION, 15).is_err());
-        assert_eq!(decode(38, 15).unwrap(), P(10));
+        assert!(constant(10, 0).is_err());
+        assert!(decode(15).is_err());
         for (inst, rep) in [
             (op(70, 4, 1, 15), P(10)),
             (op(68, 4, 1, 0x8001), Bool),
             (op(60, 4, 1, 10), P(10)),
         ] {
-            check(38, inst, &[Dyn], rep).unwrap();
-            assert!(check(VERSION, inst, &[Dyn], rep).is_err());
+            assert!(check(inst, &[Dyn], rep).is_err());
         }
         let read = op(73, 4, 1, 10 << 16);
-        check(38, read, &[Dyn], P(10)).unwrap();
-        check(VERSION, read, &[Dyn], Number).unwrap();
-        assert!(check(VERSION, read, &[Dyn], P(10)).is_err());
+        check(read, &[Dyn], Number).unwrap();
+        assert!(check(read, &[Dyn], P(10)).is_err());
         let write = op(74, 2, 1, 10 << 16);
-        check(VERSION, write, &[Dyn, Number], Dyn).unwrap();
-        assert!(check(VERSION, write, &[Dyn, P(9)], Dyn).is_err());
+        check(write, &[Dyn, Number], Dyn).unwrap();
+        assert!(check(write, &[Dyn, P(9)], Dyn).is_err());
     }
 
     #[test]
@@ -366,20 +357,19 @@ mod tests {
                 (67 + kind, &[Dyn, P(6), Bool][..]),
             ] {
                 let inst = op(54, 4, selector, 1 | (args.len() << 16));
-                check(VERSION, inst, args, expected).unwrap();
-                assert!(check(38, inst, args, expected).is_err());
-                assert!(check(VERSION, inst, args, Dyn).is_err());
-                assert!(!valid_buffer(VERSION, selector, 5 - args.len()));
+                check(inst, args, expected).unwrap();
+                assert!(check(inst, args, Dyn).is_err());
+                assert!(!valid_buffer(selector, 5 - args.len()));
                 for slot in 0..args.len() {
                     let mut wrong = args.to_vec();
                     wrong[slot] = Number;
-                    assert!(check(VERSION, inst, &wrong, expected).is_err());
+                    assert!(check(inst, &wrong, expected).is_err());
                 }
             }
         }
         let hinted = op(54, 4, 38, 1 | (2 << 16));
-        check(VERSION, hinted, &[Dyn, P(6)], Dyn).unwrap();
-        assert!(check(VERSION, hinted, &[Dyn, P(6)], P(1)).is_err());
+        check(hinted, &[Dyn, P(6)], Dyn).unwrap();
+        assert!(check(hinted, &[Dyn, P(6)], P(1)).is_err());
     }
 
     #[test]
@@ -387,20 +377,19 @@ mod tests {
         for (selector, result) in [(78, Bool), (79, P(6)), (80, P(6))] {
             let inst = op(54, 4, selector, 1 | (3 << 16));
             for needle in [Number, P(7), P(9), Dyn] {
-                check(VERSION, inst, &[Dyn, needle, P(6)], result).unwrap();
+                check(inst, &[Dyn, needle, P(6)], result).unwrap();
             }
-            assert!(check(38, inst, &[Dyn, Number, P(6)], result).is_err());
-            assert!(check(VERSION, inst, &[Dyn, Bool, P(6)], result).is_err());
-            assert!(check(VERSION, inst, &[Dyn, Number, P(7)], result).is_err());
-            assert!(check(VERSION, inst, &[Dyn, Number, P(6)], Number).is_err());
-            assert!(valid_buffer(VERSION, selector, 2));
-            assert!(!valid_buffer(VERSION, selector, 1));
+            assert!(check(inst, &[Dyn, Bool, P(6)], result).is_err());
+            assert!(check(inst, &[Dyn, Number, P(7)], result).is_err());
+            assert!(check(inst, &[Dyn, Number, P(6)], Number).is_err());
+            assert!(valid_buffer(selector, 2));
+            assert!(!valid_buffer(selector, 1));
         }
     }
 
     #[test]
-    fn result_changes_reach_the_independent_proof_only_in_uvm40() {
-        for (inst, prev, expected) in [
+    fn exact_results_reach_the_independent_proof() {
+        for (inst, wrong, expected) in [
             (op(30, 4, 1, 0), Number, P(6)),
             (op(31, 4, 1, 2), Number, P(1)),
             (op(46, 4, 1, 2), Dyn, P(5)),
@@ -413,9 +402,8 @@ mod tests {
             (op(55, 4, 66, 1 | (2 << 16)), Dyn, P(3)),
             (op(84, 4, 1, 0), Number, P(6)),
         ] {
-            check(38, inst, &[Dyn, Dyn], prev).unwrap();
-            check(VERSION, inst, &[Dyn, Dyn], expected).unwrap();
-            assert!(check(VERSION, inst, &[Dyn, Dyn], prev).is_err());
+            check(inst, &[Dyn, Dyn], expected).unwrap();
+            assert!(check(inst, &[Dyn, Dyn], wrong).is_err());
         }
     }
 
@@ -440,7 +428,7 @@ mod tests {
             ];
             for f in &mut functions {
                 f.arity = 1;
-                verify_function_full(f, 0, 0, None, VERSION, 1, &[Some(1); 2], &[])?;
+                verify_function_full(f, 0, 0, None, 1, &[Some(1); 2], &[])?;
             }
             let bytes: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             let mut reader = crate::Reader {
@@ -452,9 +440,9 @@ mod tests {
                 fixed_image: false,
                 checksum: u32::MAX,
             };
-            let claims = crate::typed::read(&mut reader, &mut functions, &[], VERSION)?;
+            let claims = crate::typed::read(&mut reader, &mut functions, &[])?;
             assert_eq!(reader.position, bytes.len());
-            verify_program(&functions, &[], [0], &claims, VERSION)
+            verify_program(&functions, &[], [0], &claims)
         };
         let fits = op(60, 1, 0, 6 | (19 << 8));
         verify(&payload, fits).unwrap();

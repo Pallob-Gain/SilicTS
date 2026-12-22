@@ -112,8 +112,6 @@ test('driver-declared discrete geometry preserves SSD1306 dimensions', () => {
 	for (const height of [32, 64]) assert.equal(validateHardwareConfig({ ...options, display: { ...options.display, height } }).display.height, height);
 	for (const [width, height] of [[64, 64], [128, 17], [32, 128]]) {
 		assert.throws(() => validateHardwareConfig({ ...options, display: { ...options.display, width, height } }), /SSD1306/);
-		const { rotation, ...legacyDisplay } = options.display;
-		assert.throws(() => validateHardwareConfig({ ...options, display: { ...legacyDisplay, width, height } }), /SSD1306/);
 	}
 });
 

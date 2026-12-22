@@ -152,7 +152,6 @@ mod tests {
             native::Import::UiBindEvent,
             &[&Value::Number(2.), value],
             &mut runtime.native,
-            &runtime.package.assets,
         )
     }
     #[test]
@@ -240,7 +239,6 @@ mod tests {
             native::Import::UiBindEvent,
             &[&Value::Number(1.), &cb],
             &mut r.native,
-            &r.package.assets
         )
         .is_err());
         assert!(r.native.ui_events.callback(2).is_none());

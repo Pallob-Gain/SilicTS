@@ -1589,7 +1589,6 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "rustls",
- "serde_json",
  "sha1",
 ]
 

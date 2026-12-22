@@ -147,7 +147,6 @@ mod tests {
     fn mode_changes_preserve_output_latch_and_handle_identity() {
         let mut state = state();
         let handle = Value::Gpio(state.gpio_handles[0].clone());
-        let assets = crate::assets::Assets::default();
         assert!(state
             .gpio_write(0, true)
             .unwrap_err()
@@ -159,7 +158,6 @@ mod tests {
             native::Import::GpioWrite,
             &[&handle, &Value::Bool(true)],
             &mut state,
-            &assets,
         )
         .unwrap();
         state.gpio_set_mode(0, GpioMode::InputPullDown).unwrap();
@@ -167,8 +165,7 @@ mod tests {
         assert!(state.gpio_write(0, false).is_err());
         state.gpio_set_mode(0, GpioMode::OutputOpenDrain).unwrap();
         assert!(state.gpio_values[0]);
-        let mode =
-            native::invoke(native::Import::GpioGetMode, &[&handle], &mut state, &assets).unwrap();
+        let mode = native::invoke(native::Import::GpioGetMode, &[&handle], &mut state).unwrap();
         assert!(matches!(mode, Value::String(value) if value == "output-open-drain"));
         assert!(state.gpio_latches[0]);
     }
@@ -214,15 +211,11 @@ mod tests {
     fn invalid_mode_and_foreign_handles_cannot_change_configuration() {
         let mut state = state();
         let handle = Value::Gpio(state.gpio_handles[0].clone());
-        let assets = crate::assets::Assets::default();
         for mode in [Value::String("invalid".into()), Value::Bool(true)] {
-            assert!(native::invoke(
-                native::Import::GpioSetMode,
-                &[&handle, &mode],
-                &mut state,
-                &assets
-            )
-            .is_err());
+            assert!(
+                native::invoke(native::Import::GpioSetMode, &[&handle, &mode], &mut state,)
+                    .is_err()
+            );
         }
         assert!(state.peripherals.interrupt_enabled(0));
         assert_eq!(state.gpio_modes[0], GpioMode::InputPullUp);
@@ -231,7 +224,6 @@ mod tests {
             native::Import::GpioSetMode,
             &[&foreign, &Value::String("output".into())],
             &mut state,
-            &assets
         )
         .unwrap_err()
         .contains("stale"));

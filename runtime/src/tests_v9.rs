@@ -3,6 +3,7 @@
 use super::hardware::Gpio;
 use super::native::Import;
 use super::tests::{encode, function, instruction};
+use super::tests_package::{repair, sections};
 use super::tests_v3::serial_package;
 use super::tests_v5::images;
 use super::*;
@@ -31,13 +32,6 @@ fn mount(package: &Package, budget: u64) -> Runtime {
     Runtime::new(Package::from_bytes(&encode(package)).unwrap(), budget).unwrap()
 }
 
-fn repair(bytes: &mut [u8]) {
-    let length = (bytes.len() - 16) as u32;
-    bytes[8..12].copy_from_slice(&length.to_le_bytes());
-    let checksum = crc32(&bytes[16..]);
-    bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
-}
-
 fn identity() -> Package {
     package(
         vec![
@@ -55,7 +49,6 @@ fn identity() -> Package {
 fn calls_initialize_parameters_preserve_overlapping_destinations_and_track_helper_reads() {
     let package = identity();
     let bytes = encode(&package);
-    assert_eq!(&bytes[..8], b"UVM9\x09\0\x09\0");
     let metadata = Package::from_bytes(&bytes).unwrap().description_json();
     assert!(metadata.contains("\"callables\":[{\"function\":1,\"arity\":1}]"));
     assert!(metadata.contains("\"nativeImports\":[]"));
@@ -366,23 +359,14 @@ fn native_gpio_imports_use_per_mount_opaque_identities_and_output_permissions() 
     assert_eq!(runtime.native.gpio_values, [true, true]);
     let old = Value::Gpio(runtime.native.gpio_handles[0].clone());
     runtime.command("reset").unwrap();
-    assert!(native::invoke(
-        Import::GpioRead,
-        &[&old],
-        &mut runtime.native,
-        &runtime.package.assets
-    )
-    .unwrap_err()
-    .contains("stale"));
+    assert!(
+        native::invoke(Import::GpioRead, &[&old], &mut runtime.native,)
+            .unwrap_err()
+            .contains("stale")
+    );
     runtime.command("dispose").unwrap();
     assert!(runtime.native.gpio_handles.is_empty());
-    assert!(native::invoke(
-        Import::GpioRead,
-        &[&old],
-        &mut runtime.native,
-        &runtime.package.assets
-    )
-    .is_err());
+    assert!(native::invoke(Import::GpioRead, &[&old], &mut runtime.native,).is_err());
     for (first, value, expected) in [
         (instruction(0, 0, 5, 0), 8, "opaque GPIO handle"),
         (instruction(34, 0, 1, 0), 8, "output handle"),
@@ -433,35 +417,30 @@ fn native_gpio_imports_use_per_mount_opaque_identities_and_output_permissions() 
 }
 
 #[test]
-fn native_import_metadata_and_new_opcodes_reject_malformed_or_legacy_packages() {
+fn native_import_metadata_and_call_opcodes_reject_malformed_packages() {
     let package = gpio_package();
-    let original = encode(&package);
     let mut duplicate = gpio_package();
     duplicate.native_imports.push(Import::GpioRead);
     assert!(Package::from_bytes(&encode(&duplicate))
         .unwrap_err()
         .contains("duplicate native import"));
-    let mut version = original.clone();
-    let end = version.len();
-    version[end - 2..].copy_from_slice(&2u16.to_le_bytes());
-    repair(&mut version);
-    assert!(Package::from_bytes(&version)
+    // Two imports: a length, the name and a version each.
+    let mut wire = sections(&package);
+    let table = wire.section("imports").clone();
+    let end = table.len();
+    wire.section("imports")[end - 2..].copy_from_slice(&2u16.to_le_bytes());
+    assert!(Package::from_bytes(&wire.bytes())
         .unwrap_err()
         .contains("unsupported native import"));
-    let mut name = original.clone();
-    let offset = name
-        .windows(14)
-        .position(|bytes| bytes == b"uvm.gpio.write")
-        .unwrap();
-    name[offset] = b'x';
-    repair(&mut name);
-    assert!(Package::from_bytes(&name)
+    let name = end - 2 - b"uvm.gpio.write".len();
+    *wire.section("imports") = table.clone();
+    wire.section("imports")[name] = b'x';
+    assert!(Package::from_bytes(&wire.bytes())
         .unwrap_err()
         .contains("unsupported native import"));
-    let mut long = original.clone();
-    long[offset - 4..offset].copy_from_slice(&129u32.to_le_bytes());
-    repair(&mut long);
-    assert!(Package::from_bytes(&long)
+    *wire.section("imports") = table;
+    wire.section("imports")[name - 4..name].copy_from_slice(&129u32.to_le_bytes());
+    assert!(Package::from_bytes(&wire.bytes())
         .unwrap_err()
         .contains("128 bytes"));
     for opcode in [33, 34, 35] {
@@ -469,23 +448,14 @@ fn native_import_metadata_and_new_opcodes_reject_malformed_or_legacy_packages() 
         invalid.functions[0].code[0] = instruction(opcode, 0, 65535, 0);
         assert!(Package::from_bytes(&encode(&invalid)).is_err());
     }
-    for version in 1..=8 {
-        let mut old = original.clone();
-        old[3] = b'0' + version;
-        old[4..6].copy_from_slice(&(version as u16).to_le_bytes());
-        old[6..8].copy_from_slice(&(version as u16).to_le_bytes());
-        assert!(Package::from_bytes(&old).is_err());
-    }
-    let valid = encode(&identity());
-    let mut duplicate = valid.clone();
-    let count = duplicate.len() - 7;
-    duplicate[count..count + 2].copy_from_slice(&2u16.to_le_bytes());
-    let record = duplicate[count + 2..count + 5].to_vec();
-    duplicate.splice(count + 5..count + 5, record);
-    repair(&mut duplicate);
-    assert!(Package::from_bytes(&duplicate)
+    let mut duplicate = sections(&identity());
+    let table = duplicate.section("callables");
+    table[..2].copy_from_slice(&2u16.to_le_bytes());
+    table.extend_from_within(2..);
+    assert!(Package::from_bytes(&duplicate.bytes())
         .unwrap_err()
         .contains("duplicate callable"));
+    let valid = encode(&identity());
     for length in 0..valid.len() {
         assert!(Package::from_bytes(&valid[..length]).is_err());
     }

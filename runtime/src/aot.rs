@@ -20,13 +20,13 @@ pub const ABI_VERSION: u32 = 8;
 #[cfg(not(target_os = "espidf"))]
 pub fn valid_machine_primitive(operand: usize, registers: usize) -> bool {
     use crate::typed::numeric_bytecode as n;
-    n::valid_primitive(n::VERSION, operand, registers)
+    n::valid_primitive(operand, registers)
 }
 
 #[cfg(not(target_os = "espidf"))]
 pub fn valid_machine_buffer(selector: usize, argc: usize) -> bool {
     use crate::typed::numeric_bytecode as n;
-    n::valid_buffer(n::VERSION, selector, argc)
+    n::valid_buffer(selector, argc)
 }
 /// Additive registration contract for independently verified typed code.
 /// This feature word is separate from the package's type-section flags.

@@ -269,7 +269,7 @@ fn primitive_byte_access_handles_exact_bits_endianness_and_bounds() {
     .is_err());
 }
 #[test]
-fn packed_operations_are_versioned_and_legacy_constructor_cannot_forge_them() {
+fn packed_operations_verify_and_the_typed_array_constructor_cannot_forge_them() {
     use crate::tests::{function, instruction};
     for (operation, count) in [(31, 4), (32, 4), (33, 5)] {
         let mut code = (0..count)
@@ -278,8 +278,7 @@ fn packed_operations_are_versioned_and_legacy_constructor_cannot_forge_them() {
         code.push(instruction(54, count, operation, count << 16));
         code.push(instruction(16, count, 0, 0));
         let function = function(code, count + 1);
-        assert!(crate::verify_function_full(&function, 1, 0, None, 25, 0, &[], &[]).is_ok());
-        assert!(crate::verify_function_full(&function, 1, 0, None, 24, 0, &[], &[]).is_err());
+        assert!(crate::verify_function_full(&function, 1, 0, None, 0, &[], &[]).is_ok());
     }
     let mut registry = Registry::default();
     for kind in 11..=20 {

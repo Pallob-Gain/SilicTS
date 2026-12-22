@@ -87,7 +87,7 @@ test('public resource compiler rejects unsafe filenames and preserves raw binary
 });
 
 
-test('resource read v2 delivers an owned writable Buffer and v1 packages remain compatible',async()=>{
+test('resource read delivers an owned writable Buffer and only its current binding version loads',async()=>{
 	await mkdir(join(root,'out'),{recursive:true});
 	const directory=await mkdtemp(join(root,'out','resource-owned-')),publicDir=join(directory,'public');await mkdir(publicDir);
 	await writeFile(join(publicDir,'bytes.bin'),Buffer.from([1,2,3,4,5,6]));
@@ -102,12 +102,11 @@ console.log('EOF',read(file.id,6,1).length);try{read(file.id,0,4097);}catch(erro
 	const snapshots=execute(runtime,[input]);
 	assert.deepEqual(snapshots[0].logs,['BUFFER true 513','ALIAS 99 4 2','INDEPENDENT 2 true','EOF 0','BOUND true']);
 	assert.deepEqual(snapshots[1].logs,snapshots[0].logs);assert.ok(snapshots.every(snapshot=>!snapshot.faulted));
-	const legacy=compileSourceArtifact(`import{read}from'@silicts/resources';const bytes=Buffer.from(read(0,0,4));console.log('LEGACY',bytes.toString('hex'));`,{fileName:join(directory,'legacy.ts'),target:'desktop',assets:'embedded',publicDir}).binary;
-	const name=Buffer.from('uvm.resource.read'),position=legacy.indexOf(name);assert.ok(position>=0);assert.equal(legacy.indexOf(name,position+1),-1);
-	const version=position+name.length;assert.equal(legacy.readUInt16LE(version),2);legacy.writeUInt16LE(1,version);legacy.writeUInt32LE(crc32(legacy.subarray(16)),12);
-	const oldInput=join(directory,'legacy.uvm');await writeFile(oldInput,legacy);const old=execute(runtime,[oldInput]);
-	assert.deepEqual(old[0].logs,['LEGACY 01020304']);assert.deepEqual(old[1].logs,old[0].logs);assert.ok(old.every(snapshot=>!snapshot.faulted));
-	legacy.writeUInt16LE(3,version);legacy.writeUInt32LE(crc32(legacy.subarray(16)),12);const unknown=join(directory,'unknown.uvm');await writeFile(unknown,legacy);
-	const rejected=spawnSync(runtime,[unknown,'--inspect'],{cwd:root,windowsHide:true,encoding:'latin1',timeout:10000});
-	assert.equal(rejected.status,1);assert.match(rejected.stderr,/unsupported native import name or version/);
+	const changed=Buffer.from(artifact.binary),name=Buffer.from('uvm.resource.read'),position=changed.indexOf(name);assert.ok(position>=0);assert.equal(changed.indexOf(name,position+1),-1);
+	const version=position+name.length;assert.equal(changed.readUInt16LE(version),2);
+	for(const other of [1,3]){
+		changed.writeUInt16LE(other,version);changed.writeUInt32LE(crc32(changed.subarray(16)),12);const unknown=join(directory,`version-${other}.uvm`);await writeFile(unknown,changed);
+		const rejected=spawnSync(runtime,[unknown,'--inspect'],{cwd:root,windowsHide:true,encoding:'latin1',timeout:10000});
+		assert.equal(rejected.status,1);assert.match(rejected.stderr,/unsupported native import name or version/);
+	}
 });

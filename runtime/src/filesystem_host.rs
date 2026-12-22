@@ -1372,7 +1372,7 @@ mod tests {
             "EEXIST",
         );
         assert!(
-            matches!(fixture.call("silicts.fs.stat", vec![s("/flash/existing")]).unwrap(), OwnedValue::Data(value) if value.legacy_json().contains("\"isDirectory\":true"))
+            matches!(fixture.call("silicts.fs.stat", vec![s("/flash/existing")]).unwrap(), OwnedValue::Data(value) if value.test_json().contains("\"isDirectory\":true"))
         );
         fixture
             .call(

@@ -2,6 +2,7 @@
 // Independently encoded fixtures exercise exception verification and execution.
 use super::hardware::{Connection, Display, Gpio};
 use super::tests::{encode, fixture, function, instruction};
+use super::tests_package::{repair, sections};
 use super::tests_v3::serial_package;
 use super::*;
 
@@ -30,13 +31,6 @@ fn mount(package: &Package) -> Runtime {
         DEFAULT_BUDGET,
     )
     .unwrap()
-}
-
-fn repair_header(bytes: &mut [u8]) {
-    let length = (bytes.len() - 16) as u32;
-    bytes[8..12].copy_from_slice(&length.to_le_bytes());
-    let checksum = crc32(&bytes[16..]);
-    bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
 }
 
 #[test]
@@ -318,7 +312,7 @@ fn click_and_serial_panics_release_outputs_and_reset_can_recover() {
                     kind: 0,
                     parent: None,
                     text: "".into(),
-                    style: "{}".into(),
+                    style: Default::default(),
                     style_revision: 0,
                 },
                 Widget {
@@ -329,13 +323,13 @@ fn click_and_serial_panics_release_outputs_and_reset_can_recover() {
                     kind: 2,
                     parent: Some(0),
                     text: "".into(),
-                    style: "{}".into(),
+                    style: Default::default(),
                     style_revision: 0,
                 },
             ];
             package.events = vec![None, Some(1)];
             package.hardware.as_mut().unwrap().display = Some(Display {
-                orientation: None,
+                orientation: Default::default(),
                 driver: "virtual".into(),
                 width: 240,
                 height: 240,
@@ -381,6 +375,7 @@ fn console_error_is_nonfatal_and_full_log_quota_does_not_hide_panic() {
     let mut code = vec![instruction(0, 0, 8, 0)];
     code.extend((0..256).map(|_| instruction(18, 0, 0, 0)));
     code.push(instruction(27, 0, 0, 0));
+    code.insert(128, instruction(65, 0, 0, 0));
     package.functions[0] = function(code, 1);
     let runtime = mount(&package);
     assert_eq!(runtime.native.logs.len(), 256);
@@ -414,12 +409,13 @@ fn traps_inside_try_are_uncatchable_and_keep_diagnostics() {
     }
     let cyclic = package(
         vec![
+            instruction(65, 0, 0, 0),
             instruction(14, 0, 0, 0),
             instruction(18, 0, 0, 0),
             instruction(16, 0, 0, 0),
         ],
         1,
-        vec![handler(0, 1, 1, 0)],
+        vec![handler(0, 2, 2, 0)],
     );
     let runtime = Runtime::new(Package::from_bytes(&encode(&cyclic)).unwrap(), 5).unwrap();
     assert!(runtime.failure.as_ref().unwrap().message.contains("budget"));
@@ -427,13 +423,14 @@ fn traps_inside_try_are_uncatchable_and_keep_diagnostics() {
     let mut quota = package(
         vec![
             instruction(0, 0, 8, 0),
+            instruction(65, 0, 0, 0),
             instruction(18, 0, 0, 0),
             instruction(14, 0, 0, 1),
             instruction(28, 1, 0, 0),
             instruction(16, 1, 0, 0),
         ],
         2,
-        vec![handler(0, 3, 3, 1)],
+        vec![handler(0, 4, 4, 1)],
     );
     quota.constants[8] = Value::String("x".repeat(65536).into());
     let runtime = mount(&quota);
@@ -531,20 +528,18 @@ fn handler_tables_reject_invalid_ranges_refs_and_excessive_nesting() {
     assert!(Package::from_bytes(&encode(&nested))
         .unwrap_err()
         .contains("too many exception"));
-    let mut bytes = encode(&package_with_empty_error());
     // A declared handler must reference an existing function, even before ranges are decoded.
-    let table = bytes.len() - 2;
-    bytes[table..].copy_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&1u16.to_le_bytes());
-    bytes.extend_from_slice(&[0; 14]);
-    repair_header(&mut bytes);
-    assert!(Package::from_bytes(&bytes)
+    let mut wire = sections(&package_with_empty_error());
+    let table = wire.section("handlers");
+    *table = [1u16, 1].map(u16::to_le_bytes).concat();
+    table.extend_from_slice(&[0; 14]);
+    assert!(Package::from_bytes(&wire.bytes())
         .unwrap_err()
         .contains("handler function"));
 }
 
 #[test]
-fn opcodes_check_version_unused_operands_and_unreachable_references() {
+fn opcodes_check_unused_operands_and_unreachable_references() {
     for opcode in 23..=28 {
         let mut package = package_with_empty_error();
         for bad in [
@@ -558,27 +553,6 @@ fn opcodes_check_version_unused_operands_and_unreachable_references() {
                 .contains("invalid instruction"));
             package.functions[0].code.pop();
         }
-        let mut package = package_with_empty_error();
-        package.functions[0] = function(
-            vec![
-                instruction(0, 0, 0, 0),
-                instruction(opcode, 0, 0, 0),
-                instruction(16, 0, 0, 0),
-            ],
-            1,
-        );
-        let bytes = encode(&package);
-        for version in [2u8, 3] {
-            let mut older = bytes.clone();
-            older.truncate(older.len() - if version == 2 { 4 } else { 2 });
-            older[3] = b'0' + version;
-            older[4] = version;
-            older[6] = version;
-            repair_header(&mut older);
-            assert!(Package::from_bytes(&older)
-                .unwrap_err()
-                .contains("invalid instruction"));
-        }
     }
 }
 
@@ -589,7 +563,7 @@ fn binding_purity_rejects_effects_but_accepts_error_tests_and_properties() {
         let mut hardware = serial_package().hardware.unwrap();
         hardware.uarts.clear();
         hardware.display = Some(Display {
-            orientation: None,
+            orientation: Default::default(),
             driver: "virtual".into(),
             width: 240,
             height: 240,
@@ -619,7 +593,7 @@ fn binding_purity_rejects_effects_but_accepts_error_tests_and_properties() {
 }
 
 #[test]
-fn v4_truncation_and_rechecksummed_mutations_do_not_panic() {
+fn handler_table_truncations_and_mutations_do_not_panic() {
     let package = package(
         vec![
             instruction(0, 0, 8, 0),
@@ -630,14 +604,13 @@ fn v4_truncation_and_rechecksummed_mutations_do_not_panic() {
         vec![handler(0, 2, 2, 1)],
     );
     let bytes = encode(&package);
-    assert_eq!(&bytes[..8], b"UVM4\x04\x00\x04\x00");
     for length in 0..bytes.len() {
         assert!(Package::from_bytes(&bytes[..length]).is_err());
     }
     for position in 16..bytes.len() {
         let mut mutated = bytes.clone();
         mutated[position] ^= 255;
-        repair_header(&mut mutated);
+        repair(&mut mutated);
         let _ = Package::from_bytes(&mutated);
     }
     // Executable exception fixtures may cycle; explicitly opt into a test budget.
@@ -673,7 +646,7 @@ fn binding_result_limit_reports_actual_early_return_location() {
             kind: 1,
             parent: Some(0),
             text: "".into(),
-            style: "{}".into(),
+            style: Default::default(),
             style_revision: 0,
         });
         package.bindings.push(Binding {
@@ -686,7 +659,7 @@ fn binding_result_limit_reports_actual_early_return_location() {
     let mut hardware = serial_package().hardware.unwrap();
     hardware.uarts.clear();
     hardware.display = Some(Display {
-        orientation: None,
+        orientation: Default::default(),
         driver: "virtual".into(),
         width: 240,
         height: 240,

@@ -27,7 +27,7 @@ fn constructor_kind(op: usize, argument: &Value) -> Result<usize> {
         31 if (1..=10).contains(&supplied) => Ok(supplied + 10),
         31 => Err("invalid packed primitive kind".into()),
         _ if supplied <= 10 => Ok(supplied),
-        _ => Err("invalid legacy binary view kind".into()),
+        _ => Err("invalid binary view kind".into()),
     }
 }
 

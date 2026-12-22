@@ -137,7 +137,6 @@ pub(super) struct Assets {
     pub worker_pool: Option<&'static dyn super::fixed_constants::WorkerPool>,
     pub fonts: super::fonts::Fonts,
     pub static_package_bytes: Option<&'static [u8]>,
-    pub fixed_aot: bool,
     /// Loaded from a stripped fixed-execution image: embedded payloads carry no
     /// per-payload checksums on the device. External storage keeps its checks.
     pub fixed_image: bool,
@@ -190,29 +189,22 @@ impl Assets {
     /// unchecksummed. A const keeps the checksum path out of fixed firmware.
     // Out of line so verify-firmware can tell a linked reader from a fixed_sections stub.
     #[cfg_attr(target_os = "espidf", inline(never))]
-    pub fn read<const CHECKED: bool>(
-        reader: &mut Reader<'_>,
-        widgets: &[Widget],
-        version: usize,
-    ) -> Result<Self> {
+    pub fn read<const CHECKED: bool>(reader: &mut Reader<'_>, widgets: &[Widget]) -> Result<Self> {
         let mut items = Vec::new();
         let mut locations = Vec::new();
         let mut embedded_total = 0;
         let mut external_total = 0;
         let mut total = 0;
         for _ in 0..reader.count(MAX_ASSETS, "assets")? {
-            // Bit 0 selects external storage; UVM36 adds pixel formats above it.
+            // Bit 0 selects external storage; the pixel format is above it.
             let kind = reader.u8()?;
             let format = match kind >> 1 {
                 0 => PixelFormat::Rgba8,
-                1 if version >= 36 => PixelFormat::Rgb565,
-                2 if version >= 36 => PixelFormat::Rgb565A8,
+                1 => PixelFormat::Rgb565,
+                2 => PixelFormat::Rgb565A8,
                 _ => return Err("unsupported asset kind".into()),
             };
             let external = kind & 1 == 1;
-            if external && version < 8 {
-                return Err("unsupported asset kind".into());
-            }
             let width = reader.u16()?;
             let height = reader.u16()?;
             let length = reader.u32()?;

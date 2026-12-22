@@ -599,7 +599,7 @@ mod tests {
     fn fixture(mut f: Function, arity: usize) -> Function {
         f.arity = arity;
         prepare_handlers(&mut f).unwrap();
-        verify_function_full(&f, 1, 0, None, 38, arity, &[Some(2)], &[]).unwrap();
+        verify_function_full(&f, 1, 0, None, arity, &[Some(2)], &[]).unwrap();
         f.register_reps = Some(vec![Rep::Dyn; f.registers].into_boxed_slice());
         f
     }
@@ -1078,7 +1078,7 @@ mod tests {
         // A second operand on a unary instruction is invalid even before
         // lifetime analysis. The AOT mutation test checks it independently.
         let malformed = function(vec![copy(), read(), op(60, 2, 2, 0x20606), read(), finish()], 4);
-        let error = verify_function_full(&malformed, 1, 0, None, 38, 1, &[Some(2)], &[]).unwrap_err();
+        let error = verify_function_full(&malformed, 1, 0, None, 1, &[Some(2)], &[]).unwrap_err();
         assert!(error.contains("invalid instruction in test at 2"));
         for bad in [op(60, 2, 0, 0xf06), op(60, 2, 2, 0x605),
                     add(0, 2), add(2, 1), op(60, 2, 2, (2 << 16) | 0x406),
@@ -1111,7 +1111,7 @@ mod tests {
                 f.arity = 1;
                 f.machine_numbers = true;
                 prepare_handlers(&mut f).unwrap();
-                verify_function_full(&f, 1, 0, None, 40, 1, &[Some(2)], &[]).unwrap();
+                verify_function_full(&f, 1, 0, None, 1, &[Some(2)], &[]).unwrap();
                 let mut supported = |input, output| {
                     f.register_reps = Some(Box::new([Rep::Dyn, Rep::Dyn, input, output]));
                     let mut found = Vec::new();

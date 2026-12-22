@@ -2,7 +2,7 @@
 use super::{
     bounds, compare, convert, numeric, operation, signed, Numeric, Primitive, Result, Value,
 };
-use crate::typed::numeric_bytecode::{unary, valid_primitive, VERSION};
+use crate::typed::numeric_bytecode::{unary, valid_primitive};
 use std::cmp::Ordering;
 
 // Keep the low bits of trunc(x) without ever performing an out-of-range
@@ -210,10 +210,7 @@ fn float_math(op: usize, value: &Value, rhs: Option<&Value>) -> Result<Value> {
 }
 
 pub(crate) fn apply(kind: u8, op: usize, left: &Value, rhs: Option<&Value>) -> Result<Value> {
-    if op > 37
-        || !valid_primitive(VERSION, usize::from(kind) | op << 8, 1)
-        || unary(op) != rhs.is_none()
-    {
+    if op > 37 || !valid_primitive(usize::from(kind) | op << 8, 1) || unary(op) != rhs.is_none() {
         return Err("invalid UVM40 primitive operation".into());
     }
     if op == 0 {

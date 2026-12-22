@@ -74,7 +74,7 @@ Use `Buffer.from(received)` to make an independent writable copy. UVM11 also pro
 
 Serial input is a byte stream: a chunk can contain part of a UTF-8 character or several lines. A callback is not a complete-message notification. `toString('utf8')` decodes only that chunk, so it cannot reconstruct a character split between callbacks. Code that needs messages must define its framing. Incoming `onData` bytes are consumed by delivery and are not duplicated in the legacy `read()` queue. Returning without reading every byte still consumes the chunk. GPIO input changes do not invoke callbacks; timers and GPIO interrupts remain future work.
 
-`onData` selects [UVM7](spec/package-v7.md), including when combined with images, UI, or exceptions. Legacy UART entries without `onData` retain [UVM3](spec/package-v3.md), or the higher version required by their exception, image, or retained-UI features. All seven formats remain accepted by the desktop host. Selecting a host serial endpoint does not change the binary format.
+`onData` first appeared in [UVM7](spec/package-v7.md). Every build writes [UVM40](spec/package-v40.md), with or without `onData`, and hosts accept only that format. Selecting a host serial endpoint does not change the binary format.
 
 ## Connect through Windows COM ports
 

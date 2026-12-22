@@ -120,7 +120,6 @@ export function validateHardwareConfig({ target = 'desktop', chip: chipId, revis
 		resolveDisplayDefaults(display, defaults, board.id);
 		const width = integer(display.width, 1, 4096, 'Display width');
 		const height = integer(display.height, 1, 4096, 'Display height');
-		if (!Object.hasOwn(display, 'rotation')) validateLegacyGeometry(manifest, width, height);
 		let connection = display.connection ?? null;
 		if (manifest.transport === 'virtual' && (board.chip !== 'desktop' || connection)) throw new Error('Virtual displays require the desktop target and no physical connection');
 		if (!connection && board.chip !== 'desktop') throw new Error('Hardware displays require a connection');
@@ -154,7 +153,7 @@ export function validateHardwareConfig({ target = 'desktop', chip: chipId, revis
 			if (board.chip !== 'desktop' || touch.connection) throw new Error('Virtual touch requires the desktop target and no physical connection');
 			touch = { driver: manifest.id, connection: null };
 		} else if (manifest.transport === 'i2c') {
-			validateLegacyGeometry(manifest, display.width, display.height);
+			validateTouchGeometry(manifest, display.width, display.height);
 			const connection = touch.connection;
 			if (!connection || connection.kind !== 'i2c') throw new Error(`${manifest.id.toUpperCase()} touch requires an I2C connection`);
 			const bus = buses[integer(connection.bus, 0, buses.length - 1, 'Touch bus')];
@@ -181,7 +180,8 @@ export function validateHardwareConfig({ target = 'desktop', chip: chipId, revis
 	return result;
 }
 
-function validateLegacyGeometry(manifest, width, height) {
+/** A touch panel covers the display in one of its two axis orders. */
+function validateTouchGeometry(manifest, width, height) {
 	const geometry = manifest.geometry;
 	if (!geometry) return;
 	const dimensions = (a, b) => (geometry.exact ? a === geometry.nativeWidth && b === geometry.nativeHeight : a <= geometry.nativeWidth && b <= geometry.nativeHeight) &&

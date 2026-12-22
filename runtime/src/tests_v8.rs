@@ -1,6 +1,7 @@
 // uVM external assets and streaming package tests. No project license selected.
 use super::assets::{Asset, Location};
 use super::tests::{encode, function, instruction};
+use super::tests_package::repair;
 use super::tests_v3::serial_package;
 use super::tests_v5::images;
 use super::*;
@@ -115,7 +116,6 @@ fn streamed_embedded_pixels_are_not_retained_and_reads_detect_changed_source() {
 #[test]
 fn external_assets_load_one_at_a_time_and_validate_exact_bytes_on_every_read() {
     let encoded = encode(&external());
-    assert_eq!(&encoded[..8], b"UVM8\x08\0\x08\0");
     for streamed in [false, true] {
         let mut package = if streamed {
             Package::from_reader(Cursor::new(encoded.clone())).unwrap()
@@ -162,7 +162,7 @@ fn external_assets_load_one_at_a_time_and_validate_exact_bytes_on_every_read() {
 }
 
 #[test]
-fn unsafe_external_paths_unsupported_versions_and_malformed_tables_are_rejected() {
+fn unsafe_external_paths_and_malformed_tables_are_rejected() {
     for invalid in [
         "../private".into(),
         "/assets/file".into(),
@@ -187,19 +187,13 @@ fn unsafe_external_paths_unsupported_versions_and_malformed_tables_are_rejected(
             .contains("external asset path"));
     }
     let original = encode(&external());
-    let mut downgraded = original.clone();
-    downgraded[..8].copy_from_slice(b"UVM7\x07\0\x07\0");
-    assert!(Package::from_bytes(&downgraded)
-        .unwrap_err()
-        .contains("unsupported asset kind"));
     for length in 0..original.len() {
         assert!(Package::from_bytes(&original[..length]).is_err());
     }
     for index in 16..original.len() {
         let mut mutated = original.clone();
         mutated[index] ^= 0xff;
-        let checksum = crc32(&mutated[16..]);
-        mutated[12..16].copy_from_slice(&checksum.to_le_bytes());
+        repair(&mut mutated);
         let _ = Package::from_reader(Cursor::new(mutated));
     }
 }

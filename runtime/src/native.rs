@@ -277,7 +277,6 @@ pub(super) enum Import {
     WatchdogFeed,
     WatchdogStop,
     ResourceInfo,
-    ResourceRead,
     ResourceReadOwned,
     External(&'static Binding),
     Async(&'static super::native_async::Binding),
@@ -340,7 +339,7 @@ impl Import {
             Self::WatchdogFeed => "uvm.watchdog.feed",
             Self::WatchdogStop => "uvm.watchdog.stop",
             Self::ResourceInfo => "uvm.resource.info",
-            Self::ResourceRead | Self::ResourceReadOwned => "uvm.resource.read",
+            Self::ResourceReadOwned => "uvm.resource.read",
             Self::External(binding) => binding.name,
             Self::Async(binding) => binding.name,
             #[cfg(feature = "threading")]
@@ -368,7 +367,7 @@ impl Import {
             Self::SchedulerYield | Self::ClockMicroseconds => 0,
             Self::WatchdogStart | Self::WatchdogFeed | Self::WatchdogStop => 1,
             Self::ResourceInfo => 1,
-            Self::ResourceRead | Self::ResourceReadOwned => 3,
+            Self::ResourceReadOwned => 3,
             Self::External(binding) => binding.parameters.len(),
             Self::Async(binding) => binding.parameters.len(),
             #[cfg(feature = "threading")]
@@ -466,7 +465,6 @@ pub(super) const fn resolve_import(
     builtin!("uvm.watchdog.feed", 1, WatchdogFeed);
     builtin!("uvm.watchdog.stop", 1, WatchdogStop);
     builtin!("uvm.resource.info", 2, ResourceInfo);
-    builtin!("uvm.resource.read", 1, ResourceRead);
     builtin!("uvm.resource.read", 2, ResourceReadOwned);
     #[cfg(feature = "canvas2d")]
     if let Some(op) = super::canvas::Operation::lookup(name, version) { return Ok(Import::Canvas(op)); }
@@ -681,7 +679,6 @@ pub(super) fn invoke(
     import: Import,
     arguments: &[&Value],
     native: &mut NativeState,
-    assets: &super::assets::Assets,
 ) -> Result<Value> {
     if arguments.len() != import.arity() {
         return Err("native call argument count mismatch".into());
@@ -735,9 +732,6 @@ pub(super) fn invoke(
         }
         Import::ResourceInfo => {
             return Err("resource info requires an execution storage budget".into());
-        }
-        Import::ResourceRead => {
-            return Ok(Value::Buffer(Rc::from(read_resource(arguments, assets)?)));
         }
         Import::ResourceReadOwned => {
             return Err("owned resource reads require an execution storage budget".into());

@@ -2,14 +2,11 @@
 use super::{
     element_length, encoded_length, encoding, numeric_bounds, numeric_target, view, View, WIDTHS,
 };
-use crate::{primitives::Primitive, typed::numeric_bytecode::VERSION, Result, Value};
+use crate::{primitives::Primitive, Result, Value};
 
 // A register fact describes the successful result, never the live receiver.
 // Use exact primitive tags even for values that arrived through opaque slots.
-pub(crate) fn numeric_load(version: usize, operation: usize, args: &[&Value]) -> Result<Value> {
-    if version != VERSION {
-        return Err("typed view loads require UVM40".into());
-    }
+pub(crate) fn numeric_load(operation: usize, args: &[&Value]) -> Result<Value> {
     let count = match (operation, args) {
         (3, [receiver]) => element_length(receiver)?,
         (4, [receiver]) => byte_length(receiver)?,
@@ -266,8 +263,7 @@ mod tests {
         let doubles = copy(31, 10);
         let signed = copy(31, 8);
         for (i, bits) in [wide, u64::MAX].into_iter().enumerate() {
-            let load =
-                |v, kind: usize| numeric_load(VERSION, 57 + kind, &[v, &p(6, i as u64)]).unwrap();
+            let load = |v, kind: usize| numeric_load(57 + kind, &[v, &p(6, i as u64)]).unwrap();
             check(load(&bytes, 1), 1, bits & 255);
             check(load(&floats, 9), 9, (bits as f32).to_bits() as u64);
             check(load(&doubles, 10), 10, (bits as f64).to_bits());
@@ -279,7 +275,7 @@ mod tests {
             .numeric_copy(12, &[&signed, &negative, &p(6, 1)], Other::exact(0))
             .unwrap();
         check(
-            numeric_load(VERSION, 65, &[&signed, &p(6, 1)]).unwrap(),
+            numeric_load(65, &[&signed, &p(6, 1)]).unwrap(),
             8,
             (-128i64) as u64,
         );
@@ -386,12 +382,7 @@ mod tests {
         for kind in [0, 1, 2, 10, 11, 12] {
             let bytes = registry.view(backing.clone(), kind, 1, 5).unwrap();
             let search = |op, needle: i32, start: i32| {
-                numeric_load(
-                    VERSION,
-                    op,
-                    &[&bytes, &Value::from(needle), &Value::from(start)],
-                )
-                .unwrap()
+                numeric_load(op, &[&bytes, &Value::from(needle), &Value::from(start)]).unwrap()
             };
             let missed = u32::MAX as u64;
             check(search(79, 34, 0), 6, 1);
@@ -417,7 +408,7 @@ mod tests {
             numeric_store(54, &[&floats, &p(6, i as u64), &p(9, bits)]).unwrap();
         }
         let search = |op, needle: Value, start: Value| {
-            numeric_load(VERSION, op, &[&floats, &needle, &start]).unwrap()
+            numeric_load(op, &[&floats, &needle, &start]).unwrap()
         };
         assert_eq!(
             search(78, Value::Number(f64::NAN), p(6, 0)),
@@ -433,18 +424,14 @@ mod tests {
         check(search(80, p(6, 0), p(6, 50)), 6, 2);
         let bytes = registry.owned(1, 1, Other::exact(0)).unwrap();
         assert_eq!(
-            numeric_load(VERSION, 78, &[&bytes, &p(6, 256)]).unwrap(),
+            numeric_load(78, &[&bytes, &p(6, 256)]).unwrap(),
             Value::Bool(false)
         );
         let words = registry.owned(17, 1, Other::exact(0)).unwrap();
         numeric_store(37, &[&words, &p(6, 0), &p(7, u64::MAX)]).unwrap();
+        check(numeric_load(79, &[&words, &p(7, u64::MAX)]).unwrap(), 6, 0);
         check(
-            numeric_load(VERSION, 79, &[&words, &p(7, u64::MAX)]).unwrap(),
-            6,
-            0,
-        );
-        check(
-            numeric_load(VERSION, 79, &[&words, &Value::Number(u64::MAX as f64)]).unwrap(),
+            numeric_load(79, &[&words, &Value::Number(u64::MAX as f64)]).unwrap(),
             6,
             u32::MAX as u64,
         );
@@ -470,10 +457,10 @@ mod tests {
                     .copy_from_slice(&sample(k).to_le_bytes()[..width]);
             }
             for requested in 1..=10 {
-                let result = numeric_load(VERSION, 57 + requested, &[&view, &p(7, 1)]);
+                let result = numeric_load(57 + requested, &[&view, &p(7, 1)]);
                 if requested == k {
                     check(result.unwrap(), k, sample(k));
-                    assert!(numeric_load(VERSION, 57 + requested, &[&view, &p(1, 2)]).is_err());
+                    assert!(numeric_load(57 + requested, &[&view, &p(1, 2)]).is_err());
                 } else {
                     assert!(
                         result.is_err(),
@@ -489,11 +476,7 @@ mod tests {
         let mut registry = Registry::default();
         let view = registry.copy_bytes(&[9], 1, 0).unwrap();
         for kind in 1..=8 {
-            check(
-                numeric_load(VERSION, 58, &[&view, &p(kind, 0)]).unwrap(),
-                1,
-                9,
-            );
+            check(numeric_load(58, &[&view, &p(kind, 0)]).unwrap(), 1, 9);
         }
         for (index, exact) in [
             (p(2, 255), "-1"),
@@ -501,15 +484,14 @@ mod tests {
             (p(7, u64::MAX), "18446744073709551615"),
             (p(8, 1u64 << 63), "-9223372036854775808"),
         ] {
-            let error = numeric_load(VERSION, 58, &[&view, &index]).unwrap_err();
+            let error = numeric_load(58, &[&view, &index]).unwrap_err();
             assert!(error.contains(exact), "{error}");
         }
         for index in [p(9, 0), Value::Number(0.0), Value::Bool(false)] {
-            assert!(numeric_load(VERSION, 58, &[&view, &index]).is_err());
+            assert!(numeric_load(58, &[&view, &index]).is_err());
         }
-        assert!(numeric_load(VERSION, 58, &[&Value::Null, &p(6, 0)]).is_err());
-        assert!(numeric_load(VERSION, 58, &[&view]).is_err());
-        assert!(numeric_load(38, 58, &[&view, &p(6, 0)]).is_err());
+        assert!(numeric_load(58, &[&Value::Null, &p(6, 0)]).is_err());
+        assert!(numeric_load(58, &[&view]).is_err());
     }
 
     #[test]
@@ -529,21 +511,20 @@ mod tests {
                     }
                     // The last valid read starts at an unaligned byte.
                     backing.bytes.borrow_mut()[3..3 + width].copy_from_slice(&raw[..width]);
-                    let read = |offset| {
-                        numeric_load(VERSION, 67 + k, &[&view, &offset, &Value::Bool(little)])
-                    };
+                    let read =
+                        |offset| numeric_load(67 + k, &[&view, &offset, &Value::Bool(little)]);
                     check(read(p(6, 1)).unwrap(), k, sample(k));
                     for invalid in [p(6, 2), p(6, u32::MAX as u64), p(5, 1), Value::Number(1.0)] {
                         assert!(read(invalid).is_err());
                     }
                 }
                 for invalid in [Value::Null, p(1, 1)] {
-                    assert!(numeric_load(VERSION, 67 + k, &[&view, &p(6, 1), &invalid]).is_err());
+                    assert!(numeric_load(67 + k, &[&view, &p(6, 1), &invalid]).is_err());
                 }
             }
         }
         let array = registry.view(backing, 1, 0, 16).unwrap();
-        assert!(numeric_load(VERSION, 68, &[&array, &p(6, 0), &Value::Bool(false)]).is_err());
+        assert!(numeric_load(68, &[&array, &p(6, 0), &Value::Bool(false)]).is_err());
     }
 
     #[test]
@@ -552,19 +533,18 @@ mod tests {
         let backing = registry.allocate(16, Other::exact(0)).unwrap();
         let array = registry.view(backing, 4, 2, 3).unwrap();
         for (op, n) in [(3, 3), (4, 6), (5, 2)] {
-            check(numeric_load(VERSION, op, &[&array]).unwrap(), 6, n);
+            check(numeric_load(op, &[&array]).unwrap(), 6, n);
             assert!(
                 matches!(registry.operation(op, &[&array], 0), Ok(Value::Number(v)) if v == n as f64)
             );
         }
         check(
-            numeric_load(VERSION, 19, &[&array, &Value::Undefined]).unwrap(),
+            numeric_load(19, &[&array, &Value::Undefined]).unwrap(),
             6,
             6,
         );
         check(
             numeric_load(
-                VERSION,
                 19,
                 &[
                     &Value::String("abc".into()),
@@ -575,7 +555,6 @@ mod tests {
             6,
             6,
         );
-        assert!(numeric_load(38, 3, &[&array]).is_err());
-        assert!(numeric_load(VERSION, 78, &[&array]).is_err());
+        assert!(numeric_load(78, &[&array]).is_err());
     }
 }

@@ -95,7 +95,7 @@ At 0%, the backlight is off while touch remains active; reset recovers full
 brightness. The simulator dims only the display preview, leaving its reset and
 console controls usable. This example now requires [UVM18](../../docs/spec/package-v18.md).
 
-Touch startup failure fails application setup and releases initialized resources. A later I2C read failure disposes the application; a board reset restarts it (test-mode and profiling builds also accept the console `reset` command). Reset/disposal releases the configured touch bus, panel, DMA buffer, and backlight. Older pre-UVM16 Hosyond packages retain implicit onboard touch; rebuilt source must create and pass the touch handle to retain it.
+Touch startup failure fails application setup and releases initialized resources. A later I2C read failure disposes the application; a board reset restarts it (test-mode and profiling builds also accept the console `reset` command). Reset/disposal releases the configured touch bus, panel, DMA buffer, and backlight. To use the onboard touch controller, create a touch handle and pass it to the display.
 
 The profile includes aliases for the documented SDIO, battery ADC, RGB LED data, and amplifier-enable pins. These aliases do **not** implement SD card, battery-voltage calibration, WS2812, ES8311 audio, microphone, or charging-control drivers. No unspecified audio pins were inferred. The BOOT pin remains reserved.
 

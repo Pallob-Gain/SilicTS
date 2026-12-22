@@ -26,8 +26,7 @@ fn uvm40_record_provenance_crosses_direct_calls_and_rejects_forged_layouts() {
         Signature { inputs: vec![], result: Dyn },
         Signature { inputs: vec![Record(0)], result: Record(0) },
     ];
-    let version = super::numeric_bytecode::VERSION;
-    let check = |f: &[crate::Function], c: &[Signature]| verify_program(f, &constants, [0], c, version);
+    let check = |f: &[crate::Function], c: &[Signature]| verify_program(f, &constants, [0], c);
     check(&functions, &claims).unwrap();
     for wrong in [Dyn, Record(1), Number] {
         claims[1].result = wrong;
@@ -37,7 +36,7 @@ fn uvm40_record_provenance_crosses_direct_calls_and_rejects_forged_layouts() {
         assert!(check(&functions, &claims).unwrap_err().contains("representation mismatch"));
         functions[0].register_reps.as_mut().unwrap()[3] = Record(0);
     }
-    assert!(super::numeric_bytecode::decode(version, Record(0).wire_id()).is_err());
+    assert!(super::numeric_bytecode::decode(Record(0).wire_id()).is_err());
 
     // The join is allowed to return null. Even a self-consistent set of
     // forged present-object claims must fail the independent register proof.
@@ -51,7 +50,7 @@ fn uvm40_record_provenance_crosses_direct_calls_and_rejects_forged_layouts() {
 }
 
 #[test]
-fn uvm38_heap_requires_matching_feature_layout_key_and_initialized_registers() {
+fn heap_requires_matching_feature_layout_key_and_initialized_registers() {
     use super::verify_heap_features;
     use crate::{record_layout::Layout, verify_binding, verify_function_with_hardware};
     let layout = Layout::new(vec![("x".into(), 11)]).unwrap();
@@ -75,8 +74,7 @@ fn uvm38_heap_requires_matching_feature_layout_key_and_initialized_registers() {
         assert!(verify(op, 0x101).is_err());
         assert!(verify(op, 0x107).is_err());
         let f = function(vec![load, op, ret], 4);
-        assert!(verify_function_with_hardware(&f, 4, 0, None, 37).is_err());
-        assert!(verify_function_with_hardware(&f, 4, 0, None, 38)
+        assert!(verify_function_with_hardware(&f, 4, 0, None)
             .unwrap_err()
             .contains("uninitialized register"));
         assert_eq!(verify_binding(&f).is_ok(), op.opcode == 73);
@@ -93,7 +91,7 @@ fn uvm38_heap_requires_matching_feature_layout_key_and_initialized_registers() {
     }
     let validate = |op| {
         let code = vec![load, instruction(3, 1, 0, 0), new, op, ret];
-        verify_function_with_hardware(&function(code, 4), 4, 0, None, 38)
+        verify_function_with_hardware(&function(code, 4), 4, 0, None)
     };
     validate(get).unwrap();
     validate(set).unwrap();
@@ -111,7 +109,7 @@ fn uvm38_heap_requires_matching_feature_layout_key_and_initialized_registers() {
 }
 
 #[test]
-fn uvm38_heap_field_proofs_are_derived_from_checked_kinds() {
+fn heap_field_proofs_are_derived_from_checked_kinds() {
     for kind in 1..=12 {
         let operand = kind << 16;
         let mut f = function(
@@ -125,7 +123,7 @@ fn uvm38_heap_field_proofs_are_derived_from_checked_kinds() {
         );
         f.arity = 2;
         let expected = match kind {
-            11 => Rep::Number,
+            10 | 11 => Rep::Number,
             12 => Rep::Bool,
             _ => Rep::Primitive(kind as u8),
         };
@@ -134,7 +132,9 @@ fn uvm38_heap_field_proofs_are_derived_from_checked_kinds() {
         f.register_reps.as_mut().unwrap()[3] = Rep::Dyn;
         assert!(verify_registers(&f, &[]).is_err());
         f.register_reps.as_mut().unwrap()[3] = expected;
-        f.code[2].c = ((kind % 12) + 1) << 16;
+        // Both binary64 kinds are stored from a Number.
+        let other = if kind == 10 { 12 } else { (kind % 12) + 1 };
+        f.code[2].c = other << 16;
         assert!(verify_registers(&f, &[])
             .unwrap_err()
             .contains("heap operand"));
@@ -142,7 +142,7 @@ fn uvm38_heap_field_proofs_are_derived_from_checked_kinds() {
 }
 
 #[test]
-fn uvm38_contract_rounds_are_synchronous_and_bounded() {
+fn contract_rounds_are_synchronous_and_bounded() {
     use Rep::{Dyn, Number};
     // The entry argument propagates right, the final constant propagates
     // left. The fourth round cannot use fresh evidence from the same round.
@@ -172,7 +172,7 @@ fn uvm38_contract_rounds_are_synchronous_and_bounded() {
         functions.push(f);
     }
     let verify =
-        |claims: &[Signature]| verify_program(&functions, &[Value::Number(1.0)], [0], claims, 38);
+        |claims: &[Signature]| verify_program(&functions, &[Value::Number(1.0)], [0], claims);
     verify(&claims).unwrap();
     claims[5].inputs[0] = Number;
     assert!(verify(&claims).unwrap_err().contains("signature mismatch"));
@@ -182,14 +182,14 @@ fn uvm38_contract_rounds_are_synchronous_and_bounded() {
     claims[1].result = Dyn;
     functions[1].register_reps.as_mut().unwrap()[1] = Dyn;
     assert!(
-        verify_program(&functions, &[Value::Number(1.0)], [0], &claims, 38)
+        verify_program(&functions, &[Value::Number(1.0)], [0], &claims)
             .unwrap_err()
             .contains("register representation mismatch")
     );
 }
 
 #[test]
-fn uvm38_contracts_merge_calls_per_slot_and_exclude_dynamic_entries() {
+fn contracts_merge_calls_per_slot_and_exclude_dynamic_entries() {
     use Rep::{Bool, Dyn, Number};
     let mut caller = function(
         vec![
@@ -219,34 +219,32 @@ fn uvm38_contracts_merge_calls_per_slot_and_exclude_dynamic_entries() {
             result: Number,
         },
     ];
-    verify_program(&functions, &constants, [0], &claims, 38).unwrap();
-    assert!(verify_program(&functions, &constants, [0, 1], &claims, 38).is_err());
+    verify_program(&functions, &constants, [0], &claims).unwrap();
+    assert!(verify_program(&functions, &constants, [0, 1], &claims).is_err());
     claims[1] = Signature {
         inputs: vec![Dyn, Dyn],
         result: Dyn,
     };
     functions[0].register_reps.as_mut().unwrap()[4] = Dyn;
     functions[1].register_reps.as_mut().unwrap()[1] = Dyn;
-    verify_program(&functions, &constants, [0, 1], &claims, 38).unwrap();
+    verify_program(&functions, &constants, [0, 1], &claims).unwrap();
     functions[0].code.insert(0, instruction(36, 5, 1, 0));
-    verify_program(&functions, &constants, [0], &claims, 38).unwrap();
+    verify_program(&functions, &constants, [0], &claims).unwrap();
 }
 
 #[test]
-fn uvm38_polls_bound_back_edges_handlers_and_longest_forward_paths() {
+fn polls_bound_back_edges_handlers_and_longest_forward_paths() {
     use crate::verify_function_with_hardware;
     let poll = instruction(65, 0, 0, 0);
     let load = instruction(0, 0, 0, 0);
     let ret = instruction(16, 0, 0, 0);
-    let verify =
-        |code, version| verify_function_with_hardware(&function(code, 1), 1, 0, None, version);
-    assert!(verify(vec![poll, load, ret], 37).is_err());
+    let verify = |code| verify_function_with_hardware(&function(code, 1), 1, 0, None);
     for op in [
         instruction(65, 1, 0, 0),
         instruction(65, 0, 1, 0),
         instruction(65, 0, 0, 1),
     ] {
-        assert!(verify(vec![op, load, ret], 38).is_err());
+        assert!(verify(vec![op, load, ret]).is_err());
     }
     let f = function(vec![poll, load, ret], 1);
     assert_eq!(
@@ -255,23 +253,20 @@ fn uvm38_polls_bound_back_edges_handlers_and_longest_forward_paths() {
     );
     for op in [14, 15] {
         let back = instruction(op, 0, 0, 0);
-        verify(vec![load, back, ret], 37).unwrap();
-        assert!(verify(vec![load, back, ret], 38)
-            .unwrap_err()
-            .contains("POLL"));
-        verify(vec![poll, load, back, ret], 38).unwrap();
+        assert!(verify(vec![load, back, ret]).unwrap_err().contains("POLL"));
+        verify(vec![poll, load, back, ret]).unwrap();
     }
     let mut code = vec![load; 255];
     code.push(ret);
-    verify(code.clone(), 38).unwrap();
+    verify(code.clone()).unwrap();
     code.insert(252, poll); // moves to 253 when the branch is inserted
     code.insert(252, instruction(15, 0, 0, 254)); // skip the only POLL
-    assert!(verify(code.clone(), 38).unwrap_err().contains("distance"));
+    assert!(verify(code.clone()).unwrap_err().contains("distance"));
     code[254] = poll;
-    verify(code, 38).unwrap();
+    verify(code).unwrap();
     let mut unreachable = vec![load; 259];
     unreachable[1] = ret;
-    assert!(verify(unreachable, 38).unwrap_err().contains("distance"));
+    assert!(verify(unreachable).unwrap_err().contains("distance"));
 
     let mut f = function(vec![load, load, instruction(27, 0, 0, 0)], 1);
     f.handlers.push(Handler {
@@ -281,17 +276,17 @@ fn uvm38_polls_bound_back_edges_handlers_and_longest_forward_paths() {
         register: 0,
     });
     crate::prepare_handlers(&mut f).unwrap();
-    assert!(verify_function_with_hardware(&f, 1, 0, None, 38)
+    assert!(verify_function_with_hardware(&f, 1, 0, None)
         .unwrap_err()
         .contains("POLL"));
     f.code[0] = poll;
-    verify_function_with_hardware(&f, 1, 0, None, 38).unwrap();
+    verify_function_with_hardware(&f, 1, 0, None).unwrap();
 }
 
 #[test]
-fn uvm38_fatal_guards_and_sequence_operands_are_verified_before_execution() {
+fn fatal_guards_and_sequence_operands_are_verified_before_execution() {
     use crate::{verify_binding, verify_binding_for, verify_function_with_hardware, Property};
-    let verify = |op, version| {
+    let verify = |op| {
         let f = function(
             vec![
                 instruction(0, 0, 0, 0),
@@ -301,7 +296,7 @@ fn uvm38_fatal_guards_and_sequence_operands_are_verified_before_execution() {
             ],
             3,
         );
-        verify_function_with_hardware(&f, 1, 0, None, version)
+        verify_function_with_hardware(&f, 1, 0, None)
     };
     for op in [
         instruction(66, 3, 0, 0),
@@ -313,8 +308,7 @@ fn uvm38_fatal_guards_and_sequence_operands_are_verified_before_execution() {
         instruction(84, 2, 0, 2),
         instruction(84, 2, 0, 0x10002),
     ] {
-        assert!(verify(op, 37).is_err());
-        verify(op, 38).unwrap();
+        verify(op).unwrap();
     }
     for op in [
         instruction(66, 0, 0, 0),
@@ -329,7 +323,7 @@ fn uvm38_fatal_guards_and_sequence_operands_are_verified_before_execution() {
         instruction(84, 0, 0, 0x10004),
         instruction(84, 0, 0, 0x20001),
     ] {
-        assert!(verify(op, 38).unwrap_err().contains("invalid instruction"));
+        assert!(verify(op).unwrap_err().contains("invalid instruction"));
     }
     for op in [
         instruction(67, 2, 0, 0),
@@ -339,9 +333,7 @@ fn uvm38_fatal_guards_and_sequence_operands_are_verified_before_execution() {
         instruction(84, 0, 1, 3),
         instruction(84, 0, 1, 0x10003),
     ] {
-        assert!(verify(op, 38)
-            .unwrap_err()
-            .contains("uninitialized register"));
+        assert!(verify(op).unwrap_err().contains("uninitialized register"));
     }
     for op in [instruction(82, 0, 1, 1), instruction(84, 0, 1, 2)] {
         let f = function(vec![op, instruction(16, 0, 0, 0)], 2);
@@ -349,11 +341,11 @@ fn uvm38_fatal_guards_and_sequence_operands_are_verified_before_execution() {
         assert!(verify_binding_for(&f, Property::ChartData).is_err());
     }
     let terminal = function(vec![instruction(66, 2, 0, 0)], 1);
-    verify_function_with_hardware(&terminal, 0, 0, None, 38).unwrap();
+    verify_function_with_hardware(&terminal, 0, 0, None).unwrap();
 }
 
 #[test]
-fn uvm38_panic_claims_cannot_turn_dynamic_sequence_reads_into_verified_numbers() {
+fn panic_claims_cannot_turn_dynamic_sequence_reads_into_verified_numbers() {
     let mut f = function(
         vec![
             instruction(81, 2, 0, 1),
@@ -370,7 +362,7 @@ fn uvm38_panic_claims_cannot_turn_dynamic_sequence_reads_into_verified_numbers()
         Rep::Dyn,
         Rep::Dyn,
         Rep::Dyn,
-        Rep::Number,
+        Rep::Primitive(6),
     ]));
     verify_registers(&f, &[]).unwrap();
     for id in 2..4 {
@@ -381,30 +373,29 @@ fn uvm38_panic_claims_cannot_turn_dynamic_sequence_reads_into_verified_numbers()
 }
 
 #[test]
-fn uvm38_boundaries_require_valid_operands_and_initialized_sources() {
+fn boundaries_require_valid_operands_and_initialized_sources() {
     use crate::{verify_binding, verify_function_with_hardware};
-    let verify = |op, version| {
+    let verify = |op| {
         let f = function(
             vec![instruction(0, 0, 0, 0), op, instruction(16, 1, 0, 0)],
             2,
         );
         verify_binding(&f).unwrap();
-        verify_function_with_hardware(&f, 1, 0, None, version)
+        verify_function_with_hardware(&f, 1, 0, None)
     };
-    for (opcode, c) in [(68, 1), (68, 0xffff), (69, 0), (70, 1), (70, 15)] {
+    for (opcode, c) in [(68, 1), (68, 0x7fff), (69, 0), (70, 1), (70, 14)] {
         let op = instruction(opcode, 1, 0, c);
         assert_eq!(crate::writes(&op), Some(1));
         assert_eq!(crate::reads(&op), [Some(0), None]);
-        verify(op, 38).unwrap();
-        assert!(verify(op, 37).is_err());
-        assert!(verify(instruction(opcode, 2, 0, c), 38).is_err());
-        assert!(verify(instruction(opcode, 1, 2, c), 38).is_err());
-        assert!(verify(instruction(opcode, 1, 1, c), 38)
+        verify(op).unwrap();
+        assert!(verify(instruction(opcode, 2, 0, c)).is_err());
+        assert!(verify(instruction(opcode, 1, 2, c)).is_err());
+        assert!(verify(instruction(opcode, 1, 1, c))
             .unwrap_err()
             .contains("uninitialized register"));
     }
-    for (opcode, c) in [(68, 0), (68, 65536), (69, 1), (70, 0), (70, 16), (70, 257)] {
-        assert!(verify(instruction(opcode, 1, 0, c), 38)
+    for (opcode, c) in [(68, 0), (68, 0x8000), (69, 1), (70, 0), (70, 15), (70, 257)] {
+        assert!(verify(instruction(opcode, 1, 0, c))
             .unwrap_err()
             .contains("invalid instruction"));
     }
@@ -424,7 +415,7 @@ fn unchecked_profiling_drops_move_hints_with_their_register_types() {
 }
 
 #[test]
-fn uvm38_box_forgets_exact_facts_and_unbox_establishes_a_new_one() {
+fn box_forgets_exact_facts_and_unbox_establishes_a_new_one() {
     let mut package = crate::tests::fixture();
     assert_eq!(package.aot_register_tag(0, 0), None);
     let mut f = function(
@@ -475,7 +466,7 @@ fn run_boundary(
 }
 
 #[test]
-fn uvm38_tag_test_uses_the_live_value_even_when_boxed_or_aliased() {
+fn tag_test_uses_the_live_value_even_when_boxed_or_aliased() {
     let mut values = vec![
         Value::Buffer(std::rc::Rc::from([1u8, 2])),
         Value::Number(0.0),
@@ -484,12 +475,12 @@ fn uvm38_tag_test_uses_the_live_value_even_when_boxed_or_aliased() {
         Value::Null,
         Value::Undefined,
     ];
-    for kind in 1..=10 {
+    for kind in 1..=9 {
         values.push(Value::primitive(Primitive::new(kind, 1).unwrap()));
     }
     for (tag, value) in values.iter().enumerate() {
         let bit = 1usize << tag;
-        for mask in [bit, 0xffff ^ bit, 0xffff, 1] {
+        for mask in [bit, 0x7fff ^ bit, 0x7fff, 1] {
             let mut f = function(
                 vec![
                     instruction(0, 0, 0, 0),
@@ -527,11 +518,11 @@ fn uvm38_tag_test_uses_the_live_value_even_when_boxed_or_aliased() {
 }
 
 #[test]
-fn uvm38_unbox_mismatch_is_fatal_at_the_original_pc_even_in_profiling_mode() {
+fn unbox_mismatch_is_fatal_at_the_original_pc_even_in_profiling_mode() {
     for (input, tag) in [
-        (Value::Number(1.0), 15),
+        (Value::Number(1.0), 14),
         (
-            Value::primitive(Primitive::new(10, 1.0f64.to_bits()).unwrap()),
+            Value::primitive(Primitive::new(9, 1.0f32.to_bits().into()).unwrap()),
             1,
         ),
         (Value::Null, 5),
@@ -629,7 +620,7 @@ fn typed_evidence_includes_implicit_writes_and_propagates_conflicts() {
 
 #[test]
 fn typed_primitive_width_and_comparison_checks_are_exact() {
-    for kind in 1u8..=10 {
+    for kind in 1u8..=9 {
         let mut f = function(
             vec![
                 instruction(0, 0, 0, 0),
@@ -653,13 +644,16 @@ fn typed_primitive_width_and_comparison_checks_are_exact() {
 fn call_discard_needs_a_dedicated_slot_and_an_immediate_contract() {
     use crate::{verify_function_full, CALL_DISCARD};
     use Rep::{Dyn, Number, String as Text};
-    let version = super::numeric_bytecode::VERSION;
-    let mut caller = function(vec![
-        instruction(0, 0, 0, 0),
-        instruction(33, 1, 1, CALL_DISCARD | (1 << 16)),
-        instruction(16, 0, 0, 0),
-    ], 2);
-    let operands = |f: &crate::Function| verify_function_full(f, 1, 0, None, version, 0, &[None, Some(1)], &[]);
+    let mut caller = function(
+        vec![
+            instruction(0, 0, 0, 0),
+            instruction(33, 1, 1, CALL_DISCARD | (1 << 16)),
+            instruction(16, 0, 0, 0),
+        ],
+        2,
+    );
+    let operands =
+        |f: &crate::Function| verify_function_full(f, 1, 0, None, 0, &[None, Some(1)], &[]);
     operands(&caller).unwrap();
     caller.code[2].a = 1;
     assert!(operands(&caller).unwrap_err().contains("discarded CALL"));
@@ -679,7 +673,7 @@ fn call_discard_needs_a_dedicated_slot_and_an_immediate_contract() {
             Signature { inputs: vec![], result: Dyn },
             Signature { inputs: vec![rep], result: rep },
         ];
-        let result = verify_program(&[caller.clone(), callee.clone()], &[constant], [0], &claims, version);
+        let result = verify_program(&[caller.clone(), callee.clone()], &[constant], [0], &claims);
         if valid {
             result.unwrap();
         } else {

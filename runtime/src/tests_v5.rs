@@ -3,6 +3,7 @@
 use super::assets::{Asset, ImageRef};
 use super::hardware::{Connection, Display};
 use super::tests::{encode, fixture, function, instruction};
+use super::tests_package::{repair, sections};
 use super::tests_v3::serial_package;
 use super::*;
 
@@ -16,7 +17,7 @@ pub(super) fn images() -> Package {
     let mut hardware = serial_package().hardware.unwrap();
     hardware.uarts.clear();
     hardware.display = Some(Display {
-        orientation: None,
+        orientation: Default::default(),
         driver: "virtual".into(),
         width: 240,
         height: 240,
@@ -31,7 +32,7 @@ pub(super) fn images() -> Package {
         kind: 3,
         parent: Some(0),
         text: "".into(),
-        style: "{}".into(),
+        style: Default::default(),
         style_revision: 0,
     });
     package.events.push(None);
@@ -53,31 +54,10 @@ fn mounted(package: &Package) -> Runtime {
     .unwrap()
 }
 
-fn repair_header(bytes: &mut [u8]) {
-    let length = (bytes.len() - 16) as u32;
-    bytes[8..12].copy_from_slice(&length.to_le_bytes());
-    let checksum = crc32(&bytes[16..]);
-    bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
-}
-
-fn asset_offset(bytes: &[u8], package: &Package) -> usize {
-    bytes.len()
-        - 2
-        - package
-            .assets
-            .items
-            .iter()
-            .map(|asset| 9 + asset.data.len())
-            .sum::<usize>()
-        - 2
-        - package.assets.images.iter().flatten().count() * 5
-}
-
 #[test]
 fn image_metadata_and_pixels_roundtrip_without_snapshot_pixel_payloads() {
     let package = images();
     let bytes = encode(&package);
-    assert_eq!(&bytes[..8], b"UVM5\x05\x00\x05\x00");
     let parsed = Package::from_bytes(&bytes).unwrap();
     let metadata =
         "\"assets\":[{\"id\":0,\"kind\":\"rgba8\",\"width\":1,\"height\":1,\"byteLength\":4}]";
@@ -108,7 +88,7 @@ fn reused_assets_and_all_fits_reference_one_immutable_pixel_buffer() {
             kind: 3,
             parent: Some(0),
             text: "".into(),
-            style: "{}".into(),
+            style: Default::default(),
             style_revision: 0,
         });
         package.events.push(None);
@@ -187,11 +167,9 @@ fn assets_validate_format_dimensions_exact_length_and_reference_shape() {
         assert!(Package::from_bytes(&encode(&package)).is_err());
     }
     let package = images();
-    let mut bytes = encode(&package);
-    let offset = asset_offset(&bytes, &package);
-    bytes[offset + 2] = 1;
-    repair_header(&mut bytes);
-    assert!(Package::from_bytes(&bytes)
+    let mut wire = sections(&package);
+    wire.section("assets")[2] = 6;
+    assert!(Package::from_bytes(&wire.bytes())
         .unwrap_err()
         .contains("asset kind"));
     for image in [
@@ -219,20 +197,18 @@ fn assets_validate_format_dimensions_exact_length_and_reference_shape() {
         .unwrap_err()
         .contains("image reference"));
     let package = images();
-    let mut duplicate = encode(&package);
-    let record = duplicate[duplicate.len() - 5..].to_vec();
-    let count = duplicate.len() - 7;
-    duplicate[count..count + 2].copy_from_slice(&2u16.to_le_bytes());
-    duplicate.extend_from_slice(&record);
-    repair_header(&mut duplicate);
-    assert!(Package::from_bytes(&duplicate)
+    // The section ends with a count and one (widget, asset, fit) record.
+    let mut duplicate = sections(&package);
+    let table = duplicate.section("assets");
+    let references = table.len() - 7;
+    table[references..references + 2].copy_from_slice(&2u16.to_le_bytes());
+    table.extend_from_within(references + 2..);
+    assert!(Package::from_bytes(&duplicate.bytes())
         .unwrap_err()
         .contains("duplicate image"));
-    let mut invalid_widget = encode(&package);
-    let len = invalid_widget.len();
-    invalid_widget[len - 5..len - 3].copy_from_slice(&65535u16.to_le_bytes());
-    repair_header(&mut invalid_widget);
-    assert!(Package::from_bytes(&invalid_widget).is_err());
+    let mut invalid_widget = sections(&package);
+    invalid_widget.section("assets")[references + 2..references + 4].copy_from_slice(&[255; 2]);
+    assert!(Package::from_bytes(&invalid_widget.bytes()).is_err());
 }
 
 #[test]
@@ -255,7 +231,7 @@ fn images_cannot_have_text_bindings_click_handlers_or_children() {
     package.events[3] = Some(1);
     assert!(Package::from_bytes(&encode(&package))
         .unwrap_err()
-        .contains("click event"));
+        .contains("widget event"));
     let mut package = images();
     package.widgets.push(Widget {
         visible: None,
@@ -265,7 +241,7 @@ fn images_cannot_have_text_bindings_click_handlers_or_children() {
         kind: 1,
         parent: Some(3),
         text: "".into(),
-        style: "{}".into(),
+        style: Default::default(),
         style_revision: 0,
     });
     package.events.push(None);
@@ -275,31 +251,12 @@ fn images_cannot_have_text_bindings_click_handlers_or_children() {
 }
 
 #[test]
-fn image_kinds_are_rejected_in_old_versions_and_legacy_metadata_is_empty() {
-    let package = images();
-    let bytes = encode(&package);
-    let offset = asset_offset(&bytes, &package);
-    for version in 2u8..=4 {
-        let mut older = bytes[..offset].to_vec();
-        if version < 4 {
-            older.truncate(older.len() - 2);
-        } // handlers
-        if version < 3 {
-            older.truncate(older.len() - 2);
-        } // UARTs
-        older[3] = b'0' + version;
-        older[4] = version;
-        older[6] = version;
-        repair_header(&mut older);
-        assert!(Package::from_bytes(&older)
-            .unwrap_err()
-            .contains("widget kind"));
-    }
-    let mut legacy = mounted(&fixture());
-    assert!(legacy.snapshot_json().unwrap().contains("\"assets\":[]"));
-    assert!(legacy.package.description_json().contains("\"assets\":[]"));
+fn packages_without_images_report_an_empty_asset_list() {
+    let mut runtime = mounted(&fixture());
+    assert!(runtime.snapshot_json().unwrap().contains("\"assets\":[]"));
+    assert!(runtime.package.description_json().contains("\"assets\":[]"));
     assert_eq!(
-        legacy.command("assets").unwrap(),
+        runtime.command("assets").unwrap(),
         "{\"type\":\"assets\",\"assets\":[]}"
     );
 }
@@ -376,7 +333,7 @@ fn current_package_limits_count_the_header_and_bound_the_executable_prefix() {
         bytes.truncate(last);
         bytes.extend_from_slice(&(len as u32).to_le_bytes());
         bytes.resize(size, b'x');
-        repair_header(&mut bytes);
+        repair(&mut bytes);
         assert!(Package::from_bytes(&bytes).unwrap_err().contains(expected));
     }
 
@@ -393,7 +350,7 @@ fn truncated_and_rechecksummed_asset_mutations_never_panic() {
     for position in 16..bytes.len() {
         let mut mutated = bytes.clone();
         mutated[position] ^= 255;
-        repair_header(&mut mutated);
+        repair(&mut mutated);
         let _ = Package::from_bytes(&mutated);
     }
 }

@@ -136,7 +136,7 @@ test('fixed AOT links omit arbitrary hardware validators while retaining operati
 	}
 	assert.deepEqual(validateFirmwareHardwareValidatorSymbols([
 		'42001000 t uvm_runtime::peripherals::validate_rmt',
-		'42001000 t uvm_runtime::Package::from_fixed_aot_bytes_with_registries',
+		'42001000 t uvm_runtime::Package::from_fixed_aot_execution_with_registries',
 		'42001000 T uvm_display_open',
 		'         U uvm_runtime::peripherals::validate',
 	].join('\n'), plan), []);

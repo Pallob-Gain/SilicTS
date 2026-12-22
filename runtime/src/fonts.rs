@@ -120,10 +120,9 @@ impl Fonts {
     pub(super) fn read<const CHECKED: bool>(
         reader: &mut Reader<'_>,
         widgets: usize,
-        allow_absent: bool,
     ) -> Result<Self> {
         let count = reader.count(MAX_FONTS, "font faces")?;
-        if count == 0 && widgets == 0 && allow_absent {
+        if count == 0 && widgets == 0 {
             return Ok(Self::default());
         }
         if count == 0 || widgets == 0 {
@@ -277,7 +276,7 @@ impl Assets {
     }
     /// Caller upholds Package::load_fixed_font's exact trusted-byte contract.
     pub(super) unsafe fn load_fixed_font(&self, id: usize) -> Result<ValidatedFont> {
-        if !self.fixed_aot || self.static_package_bytes.is_none() {
+        if !self.fixed_image || self.static_package_bytes.is_none() {
             return Err("fixed font loading requires an immutable fixed AOT package".into());
         }
         Ok(ValidatedFont(self.font_bytes(id)?))
@@ -392,9 +391,9 @@ mod tests {
             checksum: u32::MAX,
         };
         let fonts = if fixed_image {
-            Fonts::read::<false>(&mut reader, 2, false)
+            Fonts::read::<false>(&mut reader, 2)
         } else {
-            Fonts::read::<true>(&mut reader, 2, false)
+            Fonts::read::<true>(&mut reader, 2)
         }?;
         Ok(Assets {
             fonts,
@@ -578,7 +577,6 @@ mod tests {
         all.extend(&table);
         let all = Box::leak(all.into_boxed_slice());
         assets.static_package_bytes = Some(all);
-        assets.fixed_aot = true;
         assets.fixed_image = true;
         // SAFETY: the immutable fixture models builder-verified linked bytes.
         let loaded = unsafe { assets.load_fixed_font(0) }.unwrap();
@@ -590,7 +588,6 @@ mod tests {
         corrupt[20] ^= 1;
         for (data, accepted) in [(font.clone(), true), (corrupt, false)] {
             let mut assets = decode_image(encoded(&font, true), true, true).unwrap();
-            assets.fixed_aot = true;
             assets.fixed_image = true;
             assets.static_package_bytes = Some(all);
             assets.external_source = Some(Box::new(Provider {
@@ -605,7 +602,7 @@ mod tests {
         }
     }
     #[test]
-    fn font_assets_fixed_path_requires_fixed_identity_and_retains_checksums() {
+    fn font_assets_fixed_path_requires_a_fixed_image() {
         let font = crate::font_validation::tests::fixture();
         validate_font(&font).unwrap();
         let mut bytes = vec![0; 16];
@@ -619,15 +616,15 @@ mod tests {
             .contains("fixed AOT"));
         assets.static_package_bytes = Some(bytes);
         assert!(unsafe { assets.load_fixed_font(0) }.is_err());
-        assets.fixed_aot = true;
+        assets.fixed_image = true;
         // SAFETY: immutable fixture bytes were fully validated above.
         let loaded = unsafe { assets.load_fixed_font(0) }.unwrap();
         assert_eq!(loaded.as_ref(), font);
         assert_eq!(loaded.as_ref().as_ptr(), bytes[28..].as_ptr());
         assert_eq!(loaded.as_ref(), assets.load_font(0).unwrap().as_ref());
+        // Any other package recomputes the CRC of its embedded faces.
         assets.fonts.faces[0].descriptor.checksum ^= 1;
-        assert!(unsafe { assets.load_fixed_font(0) }
-            .unwrap_err()
-            .contains("checksum"));
+        assets.fixed_image = false;
+        assert!(assets.load_font(0).unwrap_err().contains("checksum"));
     }
 }

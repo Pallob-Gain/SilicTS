@@ -37,6 +37,14 @@ pub(super) unsafe extern "C" fn counter_click(ctx: *mut Context) -> i32 {
     uvm_aot_return(ctx, 0)
 }
 
+/// The startup function `encode` appends to a fixture without one.
+pub(super) unsafe extern "C" fn counter_startup(ctx: *mut Context) -> i32 {
+    checked!(uvm_aot_tick(ctx, 2, 0));
+    checked!(uvm_aot_const(ctx, 0, 0, 0));
+    checked!(uvm_aot_tick(ctx, 2, 1));
+    uvm_aot_return(ctx, 0)
+}
+
 fn pair(bytes: &[u8], budget: u64, functions: Vec<NativeFunction>) -> (Runtime, Runtime) {
     let native_package = Package::from_bytes(bytes).unwrap();
     let fingerprint = native_package.aot_ir().fingerprint;
@@ -55,7 +63,11 @@ fn native_counter_preserves_reactivity_budgets_and_disposal_reset() {
         let (mut interpreter, mut native) = pair(
             &bytes,
             budget,
-            vec![counter_binding as NativeFunction, counter_click],
+            vec![
+                counter_binding as NativeFunction,
+                counter_click,
+                counter_startup,
+            ],
         );
         assert_eq!(
             interpreter.snapshot_json().unwrap(),
@@ -156,8 +168,12 @@ fn compiled_code_identity_and_owned_ir_are_checked_before_execution() {
     exported.functions[0].code.clear();
     assert_eq!(package.aot_ir().functions[0].code.len(), 4);
     assert_eq!(package.aot_ir().fingerprint, fingerprint);
-    let wrong_code =
-        unsafe { CompiledProgram::new(fingerprint ^ 1, vec![counter_binding, counter_click]) };
+    let wrong_code = unsafe {
+        CompiledProgram::new(
+            fingerprint ^ 1,
+            vec![counter_binding, counter_click, counter_startup],
+        )
+    };
     assert!(Runtime::new_aot(package, 100, wrong_code).is_err());
     let package = Package::from_bytes(&bytes).unwrap();
     let wrong_count = unsafe { CompiledProgram::new(fingerprint, vec![counter_binding]) };
@@ -167,7 +183,11 @@ fn compiled_code_identity_and_owned_ir_are_checked_before_execution() {
 #[test]
 fn benchmarking_runs_the_same_work_without_serializing_snapshots() {
     let bytes = encode(&fixture());
-    let (mut regular, mut benchmark) = pair(&bytes, 100, vec![counter_binding, counter_click]);
+    let (mut regular, mut benchmark) = pair(
+        &bytes,
+        100,
+        vec![counter_binding, counter_click, counter_startup],
+    );
     for command in ["reset", "click 2", "click 2", "reset"] {
         regular.command(command).unwrap();
         benchmark.benchmark_command(command).unwrap();
