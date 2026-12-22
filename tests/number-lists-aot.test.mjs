@@ -111,7 +111,7 @@ test('dense lists preserve aliasing, iteration growth and last-element reads acr
 	await compareTyped(t, fixture, ['28 164', '8 0 3 21', '24', '28', '8 28 7', '21 4 11 9', '13 0', '-31617 0 98691 -1.5',
 		'writes 2055 8 0', 'offset view 0 515 515 7', 'float 1.25 1.25', 'wrap -1 -1 14'], ir => {
 		assert.match(ir, /call ptr @uvm_aot_lane_list_window\(/);
-		assert.match(ir, /%walk_in_\d+ = icmp ult i32 %walk_i_\d+, %walk_stop_\d+/);
+		assert.match(ir, /^strip_start_\d+:/m);
 		assert.match(ir, /load i32, ptr %list_addr_/);
 		assert.match(ir, /getelementptr i32, ptr %byte_ptr_/);
 		assert.equal((ir.match(/call ptr @uvm_aot_byte_window\(/g) ?? []).length, 3);
@@ -159,10 +159,12 @@ test('counted PackedArray reads retain exact widths, subview offsets and alias e
 		console.log(total_u16(part), mutate(part, part), total_u16(part), total_u16(part.subarray(1, 1)));
 	`;
 	await compareTyped(t, totals + alias, [...cases.map(row => row[3]), '11 22 22 0'], ir => {
-		assert.equal((ir.match(/call ptr @uvm_aot_machine_view_window\(/g) ?? []).length, cases.length);
-		assert.equal((ir.match(/%byte_inside_\d+ = icmp ne i32 %byte_limit_\d+, 0/g) ?? []).length, cases.length);
+		// The mutating loop reads through a window too, beside one for its writes.
+		assert.equal((ir.match(/call ptr @uvm_aot_machine_view_window\(/g) ?? []).length, cases.length + 1);
+		assert.equal((ir.match(/call ptr @uvm_aot_numeric_window\(/g) ?? []).length, 1);
+		assert.equal((ir.match(/%byte_inside_\d+ = icmp ne i32 %byte_limit_\d+, 0/g) ?? []).length, cases.length + 1);
 		assert.deepEqual([...ir.matchAll(/%packed_value_\d+ = load (\w+), ptr %packed_addr_\d+, align 1/g)].map(m => m[1]),
-			['i8', 'i8', 'i16', 'i16', 'i32', 'i32', 'i64', 'i64', 'float', 'double']);
+			['i8', 'i8', 'i16', 'i16', 'i32', 'i32', 'i64', 'i64', 'float', 'double', 'i16']);
 		for (const [, body] of ir.matchAll(/byte_load_\d+:([\s\S]*?)byte_checked_\d+:/g))
 			assert.doesNotMatch(body, /\bcall\b/);
 	});
@@ -201,8 +203,8 @@ test('checked byte reads reuse a view across conditional arithmetic and retain l
 		// The branch selects offsets 1, 5, then 10. Only one byte remains at 10.
 		console.log(jumped(src, 3));
 	`, ['10 0 6 4'], ir => {
-		// A branch before the read can skip acquisition, so skipped stays checked.
-		assert.equal((ir.match(/call ptr @uvm_aot_byte_window\(/g) ?? []).length, 2);
+		// A branch can skip the read, so its window opens at the first one that runs.
+		assert.equal((ir.match(/call ptr @uvm_aot_byte_window\(/g) ?? []).length, 3);
 		assert.match(ir, /%byte_inside_\d+ = icmp ult i32 %byte_index_\d+, %byte_limit_\d+/);
 		assert.match(ir, /%offset_bound_\d+ = sub i32 %offset_bytes_\d+, 1/);
 		assert.equal((ir.match(/%offset_bits_\d+ = load i16, ptr %offset_addr_\d+, align 1/g) ?? []).length, 2);

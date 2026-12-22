@@ -72,7 +72,9 @@ test('fixed typed map pins independent source and result, preserving conversion 
 		// branching or mutating loop must still take the checked path.
 		assert.equal((ir.match(/call void @uvm_aot_packed_windows\(/g) ?? []).length, 6);
 		assert.equal((ir.match(/%view_raw_\d+ = load \w+, ptr %view_ptr_\d+, align 1/g) ?? []).length, 6);
-		assert.equal((ir.match(/%write_ptr_\d+ = getelementptr/g) ?? []).length, 6);
+		// The mutating loop writes through a window of its own.
+		assert.equal((ir.match(/%write_ptr_\d+ = getelementptr/g) ?? []).length, 7);
+		assert.equal((ir.match(/call ptr @uvm_aot_numeric_window\(/g) ?? []).length, 1);
 		assert.match(ir, /store float %write_in_/);
 		assert.match(ir, /store i64 %write_in_/);
 		assert.match(ir, /%whole_(\d+) = fptoui float %bounded_\1 to i32/);
@@ -112,7 +114,7 @@ test('manual u32 transforms borrow immutable views and preserve aliasing and che
 	`, ['2,4,6,8 10','2,4,8,16 15','3,6'], ir => {
 		assert.match(ir, /load float, ptr %packed_addr_/);
 		assert.equal((ir.match(/call void @uvm_aot_packed_windows\(/g) ?? []).length, 3);
-		assert.equal((ir.match(/store float %write_in_/g) ?? []).length, 3);
+		assert.equal((ir.match(/store float %write_in_\d+,/g) ?? []).length, 3);
 		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 3);
 	}));
 

@@ -2,9 +2,9 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { compileSource } from '../compiler/index.mjs';
-import { buildAot, findClang } from '../tools/aot.mjs';
+import { buildAot, findClang, parseAot } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 
 function check(executable, args, expected, trap) {
@@ -43,6 +43,16 @@ export async function compareTyped(t, fixture, expected, inspect, trap, afterBud
 	assert.deepEqual(check(output, [], expected, trap), interpreted, 'fixed AOT vs interpreter');
 	inspect(await readFile(emitIr, 'utf8'), interpreted[0].failure ?? undefined);
 	await buildAot({ input, output, clang }, { quiet: true, build: false });
-	assert.deepEqual(check(output, ['--budget', '100000'], expected, trap), interpreted, 'budgeted AOT vs interpreter');
-	if (afterBudgeted) await afterBudgeted({ input, output, runtime: app.runtime, clang, check });
+	assert.deepEqual(check(output, ['--budget', '1000000'], expected, trap), interpreted, 'budgeted AOT vs interpreter');
+	if (afterBudgeted) await afterBudgeted({ input, output, runtime: app.runtime, clang, check, interpreted });
+}
+
+// Production firmware counts down and polls in place. Its instruction count
+// lacks native charges. Everything else, including the failure, must agree.
+export async function compareCountdown({ input, output, clang, interpreted }, expected, trap) {
+	const emitIr = join(dirname(input), 'countdown.ll');
+	await buildAot({ ...parseAot([input, '--fixed-shape']), output, clang, emitIr, checkpointCountdown: true }, { quiet: true, build: false });
+	const failures = frames => frames.map(frame => frame.failure);
+	assert.deepEqual(failures(check(output, [], expected, trap)), failures(interpreted), 'countdown AOT vs interpreter');
+	return readFile(emitIr, 'utf8');
 }

@@ -23,6 +23,7 @@ mod polls;
 mod resume_slots;
 mod spills;
 mod stack_pair;
+mod strips;
 mod strings;
 mod string_switch;
 mod string_add;
@@ -3353,17 +3354,22 @@ fn check_sites(
         .collect()
 }
 
+/// A checkpoint is due once per up to 256 charged instructions. The weight
+/// lays the poll and its spills out of the loop's straight-line path.
+const CHECK_DUE: &str = r#"!{!"branch_weights", i32 1, i32 64}"#;
+
 fn conditional_checkpoint(
     out: &mut String, id: usize, pc: usize, label: &str, threshold: usize,
     pairs: Option<&stack_pair::Pairs>,
 ) {
-    writeln!(out, "  %before_{label} = load i32, ptr %pending\n  %needs_check_{label} = icmp ugt i32 %before_{label}, {threshold}\n  br i1 %needs_check_{label}, label %check_{label}, label %body_{label}\ncheck_{label}:").unwrap();
+    writeln!(out, "  %before_{label} = load i32, ptr %pending\n  %needs_check_{label} = icmp ugt i32 %before_{label}, {threshold}\n  br i1 %needs_check_{label}, label %check_{label}, label %body_{label}, !prof {CHECK_DUE}\ncheck_{label}:").unwrap();
     checkpoint(out, id, pc, &format!("group_{label}"));
     // Mixed expressions and failed read checks cannot continue a native pair.
     if let Some(pairs) = pairs { pairs.after_checkpoint(out, pc); }
     writeln!(out, "  br label %body_{label}\nbody_{label}:").unwrap();
 }
 
+// Never a source of the position: a countdown poll can skip the helper.
 fn checkpoint(out: &mut String, id: usize, pc: usize, suffix: &str) {
     out.push_str("  ; silicts-internal\n");
     writeln!(out, "  %pending_{suffix} = load i32, ptr %pending\n  %checkpoint_{suffix} = call i32 @uvm_aot_checkpoint(ptr %ctx, i32 {id}, i32 {pc}, i32 %pending_{suffix})").unwrap();
@@ -4123,6 +4129,15 @@ pub(super) fn emit(
         (analysis.property_reads[pc] || analysis.buffer_reads[pc])
             && !analysis.read_checks.contains_key(&(pc + 1)) && !analysis.optional_reads.contains_key(&pc)
     });
+    let byte_loops = if single && !mixed_reads && function.blocks.iter().any(|b|
+        matches!(b.operation, Operation::Value { opcode: 54, b: 26 | 27 | 36..=55 | 57..=77, .. }
+            | Operation::Value { opcode: 81 | 82, .. })
+            || !analysis.pure[b.pc] && matches!(b.operation, Operation::Value { opcode: 60, .. }))
+    {
+        seq::Loops::analyze(program, function, analysis)
+    } else {
+        seq::Loops::default()
+    };
     let ids = (single && !mixed_reads && !function.is_generator && !analysis.suspends
         && !function.is_async && analysis.optional_reads.is_empty())
         .then(|| comparison_ids(function, analysis));
@@ -4139,7 +4154,10 @@ pub(super) fn emit(
     let native_uses = (mixed_reads || reloads || (verified_fixed && analysis.suspends))
         .then(|| {
             if !analysis.suspends {
-                return NativeUses::new(function, &analysis.pure);
+                // An inline range test reads the local as well.
+                let mut consumers = analysis.pure.clone();
+                for pc in byte_loops.casts() { consumers[pc] = true; }
+                return NativeUses::new(function, &consumers);
             }
             let mut consumers = analysis.pure.clone();
             for block in &function.blocks {
@@ -4220,15 +4238,13 @@ pub(super) fn emit(
     if verified_fixed {
         constructors.plan_emplacement(function, analysis, &sites, dirty_at);
     }
-    let byte_loops = if single && !mixed_reads && function.blocks.iter().any(|b|
-        matches!(b.operation, Operation::Value { opcode: 54, b: 26 | 27 | 36..=55 | 57..=77, .. }
-            | Operation::Value { opcode: 81 | 82, .. }))
-    {
-        seq::Loops::analyze(program, function, analysis)
-    } else {
-        seq::Loops::default()
-    };
     byte_loops.entry(out);
+    let mut spilled;
+    let dirty_at = if byte_loops.spills().next().is_some() {
+        spilled = dirty_at.clone();
+        for (pc, register) in byte_loops.spills() { spilled[pc].push(register); }
+        &spilled
+    } else { dirty_at };
     let staged = if single {
         refs::Staged::plan_native(program, function, analysis, direct_strings)
     } else {
@@ -4334,6 +4350,27 @@ pub(super) fn emit(
     for (&pc, window) in &reduction_windows {
         window.entry(out, pc);
     }
+    let strip_input = strips::Context {
+        program, function, analysis, kernels, sites: &sites, dirty: dirty_at,
+        windows: &byte_loops, staged: &staged, fields: &field_loops,
+    };
+    let mut strips = if single && !mixed_reads {
+        // An integer version clones its nest from the emitted text. Decide
+        // without the build's options, so that a control image differs only
+        // in the versions themselves.
+        strips::Strips::plan(&strip_input, || loops.as_deref().map_or_else(Vec::new, |request| {
+            let reps = analysis.loop_reps();
+            let input = crate::intloop::Input { program, function, reps: &reps, kernels: request.kernels, strict: false };
+            let options = crate::intloop::Options { enabled: true, ..request.options };
+            crate::intloop::analyze(&input, &options).into_iter().filter_map(|outcome| match outcome {
+                crate::intloop::Outcome::Versioned(version) => Some((version.header, version.end)),
+                _ => None,
+            }).collect()
+        }))
+    } else {
+        strips::Strips::default()
+    };
+    strips.entry(out);
     if !cursor_steps.is_empty() {
         out.push_str("  %cursor_data = alloca [3 x double], align 8\n");
     }
@@ -4608,18 +4645,22 @@ pub(super) fn emit(
         }
         layout.group(start, group_begin, out.len());
         writeln!(out, "pc_{start}:\n  ; silicts-internal").unwrap();
+        let prologue = out.len();
         dense_lookups.reset(out, start);
         public_windows.reset(out, start);
-        byte_loops.reset_scans(out, start);
+        byte_loops.reset(out, start);
         for (site, run) in &insertion_runs {
             if run.exit == start {
                 writeln!(out, "  store i1 false, ptr %filled_{site}").unwrap();
             }
         }
+        let mut plain = out.len() == prologue;
         staged.invalidate(out, start, end);
         if let Some(threshold) = sites[group] {
             conditional_checkpoint(out, id, start, &start.to_string(), threshold, Some(&stack_pairs));
         }
+        strips.enter(out, start);
+        let prologue = out.len();
         constructors.releases(out, function, start);
         stack_pairs.emit(out, start, &analysis.kinds);
         if analysis.pure[start] {
@@ -4632,6 +4673,8 @@ pub(super) fn emit(
                 analysis.optional_reads.get(&start.checked_sub(offset)?).filter(|r| r.unbox() == offset)) {
                 optional_arm(out, start, *read);
             }
+            plain &= out.len() == prologue;
+            let operations = out.len();
             let count = match function.blocks[start].operation {
                 // The kernel itself adds the executed branch cost. The group
                 // bound used by the checkpoint planner stays conservative.
@@ -4689,6 +4732,9 @@ pub(super) fn emit(
                         writeln!(out, "  %depth_pending_{pc} = load i32, ptr %pending\n  call void @uvm_aot_account(ptr %ctx, i32 %depth_pending_{pc})\n  %depth_trap_{pc} = call i32 @uvm_aot_call_depth_trap(ptr %ctx, i32 {id}, i32 {pc}) cold\n  ret i32 %depth_trap_{pc}").unwrap();
                     } else {
                         checkpoint(out, id, pc, &format!("depth_{pc}"));
+                        // The prepared call can trap here. A countdown poll
+                        // may skip the helper, so it never sets the position.
+                        writeln!(out, "  store i32 {pc}, ptr %position_pc, !alias.scope !2").unwrap();
                         if single {
                             // Use the ordinary native frames at the limit so
                             // the first failing child reports its exact PC.
@@ -4765,6 +4811,7 @@ pub(super) fn emit(
                 );
                 layout.instruction(block.pc, text_start, out.len());
             }
+            if plain { strips.native(start, operations, out.len()); }
             writeln!(out, "  ; silicts-internal\n  %old_count_{start} = load i32, ptr %pending\n  %new_count_{start} = add i32 %old_count_{start}, {count}\n  store i32 %new_count_{start}, ptr %pending").unwrap();
             if matches!(
                 function.blocks[end - 1].operation,
@@ -4774,12 +4821,13 @@ pub(super) fn emit(
             }
             match function.blocks[end - 1].operation {
                 Operation::Jump { target } => writeln!(out, "  br label %pc_{target}").unwrap(),
-                Operation::Branch { .. } if byte_loops.fused_exit(out, function, analysis, group, &sites, &staged) => (),
                 Operation::Branch { register, when_false } => writeln!(out, "  %branch_{start} = load i1, ptr %r{register}\n  br i1 %branch_{start}, label %pc_{end}, label %pc_{when_false}").unwrap(),
                 _ => writeln!(out, "  br label %pc_{end}").unwrap(),
             }
             continue;
         }
+        plain &= out.len() == prologue;
+        if plain { strips.effect(start); }
         let pc = start;
         // In place of a tick: the exact diagnostic PC (read by traps, awaits,
         // yields and inline caches) and, once dirty scalars are written back,
@@ -4793,10 +4841,9 @@ pub(super) fn emit(
         if let Some(window) = reduction_windows.get(&pc) {
             window.resume(out, pc);
         }
-        let access = byte_loops.read(pc);
-        if let Some(read) = access.filter(|read| read.direct_load()) {
-            read.emit(out);
-        }
+        // A pinned access cannot fail. Its hit skips this group, and its miss
+        // reaches the position store below before any flush or helper.
+        byte_loops.emit(out, pc);
         // A cached collection read cannot fail. Its probe emits the PC
         // immediately before entering the checked path. If a frame write
         // might run first it must still have the original diagnostic PC.
@@ -4808,9 +4855,6 @@ pub(super) fn emit(
         };
         if !deferred_read {
             writeln!(out, "  store i32 {pc}, ptr %position_pc, !alias.scope !2").unwrap();
-        }
-        if let Some(read) = access.filter(|read| !read.direct_load()) {
-            read.emit(out);
         }
         byte_loops.reuse_number(out, pc);
         let direct_store = match field_loops.at(pc) {
@@ -4949,11 +4993,11 @@ pub(super) fn emit(
                 }
                 let pinned = byte_loops.reuse_operands(out, pc);
                 if opcode == 82 {
-                    if let Some(write) = byte_loops.read(pc).filter(|write| write.store()) {
+                    if byte_loops.list_store(pc) {
                         let status = format!("store_{pc}");
                         writeln!(out, "  %{status} = call i32 @uvm_aot_seq_set(ptr %ctx, i32 {a}, i32 {b}, i32 {c})").unwrap();
                         fast_status(out, &status, &status, &format!("byte_pin_{pc}"));
-                        write.pin(out);
+                        byte_loops.pin(out, pc);
                         continue;
                     }
                 }
@@ -5007,11 +5051,11 @@ pub(super) fn emit(
                     continue;
                 }
                 if opcode == 54 {
-                    if let Some(write) = byte_loops.read(pc).filter(|w| w.writes_view()) {
+                    if byte_loops.view_store(pc) {
                         let status = format!("view_write_{pc}");
                         writeln!(out, "  %{status} = call i32 @uvm_aot_buffer_op(ptr %ctx, i32 {a}, i32 {b}, i32 {c})").unwrap();
                         fast_status(out, &status, &status, &format!("byte_pin_{pc}"));
-                        write.pin(out);
+                        byte_loops.pin(out, pc);
                         continue;
                     }
                 }
@@ -5130,9 +5174,9 @@ class_ready_{pc}:
                     writeln!(out, "{ready}:").unwrap();
                     produced_bits(out, pc, a, kind);
                     writeln!(out, "  store i1 false, ptr %dirty_{a}").unwrap();
-                    if let Some(read) = access {
+                    if byte_loops.pins(pc) {
                         writeln!(out, "  br label %byte_pin_{pc}").unwrap();
-                        read.pin(out);
+                        byte_loops.pin(out, pc);
                     } else {
                         writeln!(out, "  br label %{next}").unwrap();
                     }
@@ -5236,10 +5280,10 @@ class_ready_{pc}:
                     } else {
                         fast_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &reload);
                     }
-                    if let Some(read) = byte_loops.read(pc) {
+                    if byte_loops.pins(pc) {
                         scalar_reload_after_effect(out, id, pc, a, analysis, &format!("byte_pin_{pc}"),
                             "buffer", delivered, None, next_site);
-                        read.pin(out);
+                        byte_loops.pin(out, pc);
                     } else {
                         scalar_reload_after_effect(out, id, pc, a, analysis, &next, "buffer", delivered, join(), next_site);
                     }
@@ -5343,6 +5387,7 @@ class_ready_{pc}:
         }
     }
     layout.finish(out.len());
+    strips.emit(out, &strip_input);
     unwind.emit(out, fast_status);
     // Keep structural validity for unreachable bytecode fallthrough, just as in
     // the strict emitter. The package verifier rejects reachable fallthrough.
@@ -6523,12 +6568,12 @@ mod tests {
         let plan = |p: &Program| seq::Loops::analyze(p, &p.functions[0], &a);
         let loops = plan(&p);
         let mut code = String::new();
-        loops.reset_scans(&mut code, 2);
+        loops.reset(&mut code, 2);
         assert!(code.is_empty());
         loops.read(6).unwrap().emit(&mut code);
         assert!(code.contains("icmp ult i32 %byte_index_6, %byte_limit_6"));
         assert!(code.contains("load i8, ptr %packed_addr_6, align 1"));
-        loops.reset_scans(&mut code, 11);
+        loops.reset(&mut code, 11);
         assert!(code.contains("store i32 0, ptr %byte_len_6"));
         assert!(code.contains("store i1 false, ptr %byte_seen_6"));
         for (pc, changed) in [
@@ -7849,6 +7894,16 @@ mod tests {
         program.functions[0].blocks[1].operation =
             Operation::Call { target: 2, destination: 1, arguments: 1 << 16 };
         assert!(emit(&program).contains("call i32 @uvm_aot_fn_0_strict("));
+        // The typed path prepares an ordinary frame, which can trap. It stores
+        // its own PC after the checkpoint, whose helper a poll may skip.
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        program.functions[2].verified_tags = vec![Some(1), Some(1)];
+        let typed = emit(&program);
+        let limit = typed.split("\nkernel_depth_1:").nth(1).unwrap()
+            .split("@uvm_aot_prepare_call(").next().unwrap();
+        let position = limit.find("  store i32 1, ptr %position_pc, !alias.scope !2\n").unwrap();
+        assert!(limit.find("after_checkpoint_depth_1:").unwrap() < position);
+        assert!(limit.find("call i32 @uvm_aot_set_").is_none_or(|flush| position < flush));
     }
 
     #[test]

@@ -52,11 +52,11 @@ test('packed mixes preserve overlapping writes, widen inputs and guard a shared 
 		'1,2,3,5,8,13', '5,8,13,21,8,13', '10,16,26,42,8,13',
 		'26,42,68,50', '0', '101,202,303,404', '3,5,7,4', '26,52,84,4',
 	], ir => {
-		// Three equal-index loops plus one shifted channel. The changing
-		// receiver retains the original checked path.
+		// Three equal-index loops plus one shifted channel. The loop with the
+		// changing receiver has shared windows for its other two arrays.
 		assert.equal((ir.match(/call void @uvm_aot_packed_mix\(/g) ?? []).length, 4);
 		assert.equal((ir.match(/%mix_limit_\d+ = select/g) ?? []).length, 3);
-		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 6);
+		assert.equal((ir.match(/%byte_inside_\d+ = icmp ult i32/g) ?? []).length, 8);
 		assert.match(ir, /zext i8 %left_\d+ to i32/);
 		assert.match(ir, /zext i16 %left_\d+ to i32/);
 		assert.match(ir, /store i32 %write_in_/);

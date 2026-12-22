@@ -1,0 +1,258 @@
+// SilicTS shared value window tests. Project license not selected.
+use super::*;
+use crate::ir::Program;
+use crate::scalar::tests::guard_program;
+use uvm_runtime::aot::{Constant, SuspendMask, TYPED_ABI_VERSION};
+
+fn op(opcode: u8, a: usize, b: usize, c: usize) -> Operation {
+    Operation::Value { opcode, a, b, c }
+}
+
+fn i32_op(operation: usize, a: usize, b: usize, rhs: usize) -> Operation {
+    op(60, a, b, 6 | operation << 8 | rhs << 16)
+}
+
+fn typed(blocks: Vec<Operation>, registers: usize, managed: &[usize]) -> Program {
+    let mut p = guard_program(blocks, registers, 3);
+    p.constants = [0, 1].map(|bits| Constant::Primitive { kind: 6, bits }).to_vec();
+    p.abi_version = TYPED_ABI_VERSION;
+    let f = &mut p.functions[0];
+    f.bindings.machine_numbers = true;
+    f.bindings.primitive_lists = true;
+    f.verified_tags = vec![Some(11); registers];
+    for &register in managed { f.verified_tags[register] = None; }
+    f.verified_tags[9] = Some(2);
+    p
+}
+
+/// for (let i = 0; i < n; i++) total += a[i] + b[i]. PC 17 is spare.
+fn lists() -> Program {
+    typed(vec![
+        op(3, 3, 0, 0), op(3, 4, 1, 0), op(0, 5, 0, 0), op(0, 6, 0, 0),
+        Operation::Poll, op(3, 7, 6, 0), op(3, 8, 2, 0), i32_op(13, 9, 7, 8),
+        Operation::Branch { register: 9, when_false: 21 },
+        op(3, 10, 3, 0), op(81, 11, 10, 6), op(70, 11, 11, 11),
+        op(3, 12, 4, 0), op(81, 13, 12, 6), op(70, 13, 13, 11),
+        i32_op(1, 5, 5, 11), i32_op(1, 5, 5, 13), op(0, 14, 0, 0),
+        op(0, 15, 1, 0), i32_op(1, 6, 6, 15), Operation::Jump { target: 4 },
+        Operation::Return { register: 5 },
+    ], 17, &[0, 1, 3, 4, 10, 12, 16])
+}
+
+/// The same loop over two Int32Array values.
+fn views() -> Program {
+    typed(vec![
+        op(3, 3, 0, 0), op(3, 4, 1, 0), op(0, 5, 0, 0), op(0, 6, 0, 0),
+        Operation::Poll, op(3, 7, 6, 0), op(3, 8, 2, 0), i32_op(13, 9, 7, 8),
+        Operation::Branch { register: 9, when_false: 21 },
+        op(3, 10, 3, 0), op(3, 11, 6, 0), op(54, 12, 63, 2 << 16 | 10),
+        op(3, 13, 4, 0), op(3, 14, 6, 0), op(54, 15, 63, 2 << 16 | 13),
+        i32_op(1, 5, 5, 12), i32_op(1, 5, 5, 15), op(0, 16, 0, 0),
+        op(0, 17, 1, 0), i32_op(1, 6, 6, 17), Operation::Jump { target: 4 },
+        Operation::Return { register: 5 },
+    ], 19, &[0, 1, 3, 4, 10, 13, 18])
+}
+
+fn body(p: &Program) -> String {
+    let ir = crate::emit_fixed_llvm(p, "xtensa-esp-elf").unwrap();
+    ir.split("; native lowering").nth(1).unwrap().split("\n}").next().unwrap().into()
+}
+
+/// PCs of the accesses that open a window.
+fn windows(p: &Program) -> Vec<usize> {
+    body(p).lines().filter_map(|line| line.strip_prefix("byte_resolve_")?.strip_suffix(':')?.parse().ok()).collect()
+}
+
+fn changed(mut p: Program, pc: usize, operation: Operation) -> Program {
+    p.functions[0].blocks[pc].operation = operation;
+    p
+}
+
+#[test]
+fn every_access_uses_the_window_of_its_own_value() {
+    let text = body(&lists());
+    assert_eq!(windows(&lists()), [10, 13]);
+    for pc in [10, 13] {
+        assert!(text.contains(&format!("%byte_inside_{pc} = icmp ult i32 %byte_index_{pc}, %byte_limit_{pc}")));
+        assert!(text.contains(&format!("@uvm_aot_lane_list_window(ptr %ctx, i32 {}, i32 6, ptr %window_len)", pc - (pc - 10) / 3)));
+    }
+    assert!(text.contains("strip_start_4:"), "{text}");
+    // The second read of one owner uses the window that the first one opened.
+    let same = changed(lists(), 12, op(3, 12, 3, 0));
+    let text = body(&same);
+    assert!(text.contains("%byte_limit_13 = load i32, ptr %byte_len_10"), "{text}");
+    assert!(text.contains("store i1 true, ptr %byte_seen_10") && !text.contains("%byte_len_13"), "{text}");
+}
+
+#[test]
+fn a_shared_index_is_written_back_by_each_checked_operation() {
+    let text = body(&lists());
+    for pc in [10, 13] {
+        let hit = text.split(&format!("byte_load_{pc}:")).nth(1).unwrap().split("br label").next().unwrap();
+        assert!(hit.trim_end().contains("store i1 true, ptr %dirty_6"), "{hit}");
+        let miss = text.split(&format!("byte_checked_{pc}:")).nth(1).unwrap().split(&format!("pc_{}:", pc + 1)).next().unwrap();
+        let (flush, read) = (miss.find("%dirty_6").unwrap(), miss.find("call i32 @uvm_aot_seq").or(miss.find("@uvm_aot_sequence")).unwrap());
+        assert!(flush < read, "{miss}");
+    }
+    // VALUE_OP reads the frame, and the ordinary plan wrote it back before.
+    let observed = changed(lists(), 17, op(55, 16, 6, 1 << 16 | 6));
+    assert!(windows(&observed).is_empty());
+}
+
+#[test]
+fn an_owner_closes_its_window_when_it_changes() {
+    for owner in [3, 4] {
+        let kept = [10, 13][usize::from(owner == 3)];
+        assert_eq!(windows(&changed(lists(), 17, op(3, owner, 0, 0))), [kept], "assignment");
+        assert_eq!(windows(&changed(lists(), 17, op(3, 16, owner, uvm_runtime::aot::MOVE_OWNED))), [kept], "move");
+        let mut p = lists();
+        p.functions[0].releases.push(SuspendMask { pc: 17, first: 0, dead: 1 << owner });
+        assert_eq!(windows(&p), [kept], "release");
+    }
+    // After the loop the owner may change. The window closes first.
+    let mut p = lists();
+    let f = &mut p.functions[0];
+    f.blocks[3].operation = op(3, 3, 1, 0);
+    f.blocks[2].operation = op(0, 6, 0, 0);
+    let text = body(&p);
+    let group = text.split("\npc_3:").nth(1).unwrap().split("call i32").next().unwrap();
+    assert!(group.contains("store i32 0, ptr %byte_len_10") && group.contains("store i1 false, ptr %byte_seen_10"), "{group}");
+}
+
+#[test]
+fn list_windows_close_at_anything_that_may_move_a_list() {
+    for (name, change) in [
+        ("push", op(84, 14, 16, 1 << 16 | 6)),
+        ("call", Operation::Call { target: 0, destination: 16, arguments: 3 << 16 }),
+        ("value operation", op(55, 16, 6, 1 << 16)),
+        ("store of a managed value", op(82, 3, 6, 16)),
+    ] {
+        assert!(windows(&changed(lists(), 17, change)).is_empty(), "{name}");
+    }
+    // A scalar store through its own window stays in place on a hit. Its
+    // checked form can append, so it closes every list window first.
+    let p = changed(lists(), 17, op(82, 4, 6, 5));
+    assert_eq!(windows(&p), [10, 13, 17]);
+    let text = body(&p);
+    let miss = text.split("byte_checked_17:").nth(1).unwrap().split("call i32 @uvm_aot_seq_set").next().unwrap();
+    for name in [10, 13] {
+        assert!(miss.contains(&format!("store i32 0, ptr %byte_len_{name}")), "{miss}");
+    }
+}
+
+#[test]
+fn view_windows_survive_calls() {
+    assert_eq!(windows(&views()), [11, 14]);
+    let call = Operation::Call { target: 0, destination: 18, arguments: 3 << 16 };
+    let p = changed(views(), 17, call);
+    assert_eq!(windows(&p), [11, 14]);
+    assert!(!body(&p).contains("strip_start_"), "a call needs the ordinary loop");
+    assert_eq!(windows(&changed(views(), 17, op(3, 3, 0, 0))), [14]);
+}
+
+#[test]
+fn accesses_that_cannot_repay_a_window_stay_checked() {
+    // Outside a loop, three accesses are too few and four are enough.
+    let straight = |count: usize| {
+        let mut code = vec![op(3, 3, 0, 0), op(0, 4, 0, 0), op(3, 5, 4, 0), op(3, 6, 3, 0), op(3, 7, 4, 0)];
+        for _ in 0..count { code.extend([op(54, 8, 63, 2 << 16 | 6), i32_op(1, 5, 5, 8)]); }
+        code.push(Operation::Return { register: 5 });
+        typed(code, 10, &[0, 1, 3, 6])
+    };
+    assert!(windows(&straight(3)).is_empty());
+    assert_eq!(windows(&straight(4)), [5, 7, 9, 11]);
+}
+
+#[test]
+fn a_length_is_kept_with_its_value() {
+    let counted = |change: Operation| {
+        let mut p = changed(views(), 5, op(3, 7, 3, 0));
+        let f = &mut p.functions[0];
+        f.verified_tags[7] = None;
+        f.blocks[6].operation = op(54, 8, 3, 1 << 16 | 7);
+        f.blocks[7].operation = i32_op(13, 9, 6, 8);
+        f.blocks[17].operation = change;
+        body(&p)
+    };
+    let text = counted(op(0, 16, 0, 0));
+    assert!(text.contains("%byte_inside_6 = icmp ne i32 %byte_limit_6, 0") && text.contains("strip_start_4:"), "{text}");
+    assert!(text.contains("byte_pin_6:\n  %window_len_6 = load i32, ptr %r8\n  store i32 %window_len_6, ptr %byte_len_6"), "{text}");
+    let text = counted(op(3, 3, 0, 0));
+    assert!(!text.contains("byte_pin_6:"), "{text}");
+}
+
+/// for (let i = 0; i < n; i++) view.setInt32(i, i, true).
+fn writer() -> Program {
+    let mut p = typed(vec![
+        op(3, 3, 0, 0), op(0, 6, 0, 0),
+        Operation::Poll, op(3, 7, 6, 0), op(3, 8, 2, 0), i32_op(13, 9, 7, 8),
+        Operation::Branch { register: 9, when_false: 17 },
+        op(0, 4, 2, 0), op(3, 10, 3, 0), op(0, 11, 3, 0), op(3, 12, 6, 0), op(3, 13, 6, 0), op(3, 14, 4, 0),
+        op(54, 15, 27, 5 << 16 | 10),
+        op(0, 16, 1, 0), i32_op(1, 6, 6, 16), Operation::Jump { target: 2 },
+        Operation::Return { register: 6 },
+    ], 17, &[0, 1, 3, 10, 15]);
+    p.constants.push(Constant::Bool(true));
+    p.constants.push(Constant::Primitive { kind: 6, bits: 5 });
+    for register in [4, 14] { p.functions[0].verified_tags[register] = Some(2); }
+    p
+}
+
+#[test]
+fn a_literal_write_of_its_own_kind_stores_through_a_window() {
+    let text = body(&writer());
+    assert_eq!(windows(&writer()), [13]);
+    assert!(text.contains("@uvm_aot_byte_store_window(ptr %ctx, i32 10, ptr %window_len)"), "{text}");
+    assert!(text.contains("%offset_bound_13_3 = sub i32 %window_len_13, 3"));
+    assert!(text.contains("store i32 %write_in_13, ptr %write_ptr_13, align 1"));
+    assert!(text.contains("strip_start_2:"));
+    let mut big = writer();
+    big.constants[2] = Constant::Bool(false);
+    assert!(body(&big).contains("%write_swap_13 = call i32 @llvm.bswap.i32(i32 %write_in_13)"));
+
+    // Any other element kind converts or checks the value first.
+    for kind in [0, 1, 2, 3, 4, 6, 7, 8, 9] {
+        let mut p = writer();
+        p.constants[3] = Constant::Primitive { kind: 6, bits: kind };
+        assert!(windows(&p).is_empty(), "kind {kind}");
+    }
+    assert!(windows(&changed(writer(), 7, op(3, 4, 1, 0))).is_empty(), "unknown byte order");
+    assert!(windows(&changed(writer(), 9, op(3, 11, 2, 0))).is_empty(), "unknown kind");
+    assert!(windows(&changed(writer(), 17, Operation::Return { register: 15 })).is_empty(), "used result");
+}
+
+/// return i32(u8(n)), or another source and mode.
+fn conversion(tag: u8, mode: usize) -> Program {
+    let mut p = typed(vec![
+        op(60, 5, 2, 1 | mode << 8), op(60, 6, 5, 6), Operation::Return { register: 6 },
+    ], 10, &[0, 1]);
+    p.functions[0].verified_tags[2] = Some(tag);
+    p.functions[0].verified_tags[5] = Some(6);
+    p
+}
+
+#[test]
+fn a_checked_conversion_converts_in_range_values_in_place() {
+    let text = body(&conversion(11, 0));
+    assert!(text.contains("icmp sge i32 %left_0, 0"), "{text}");
+    assert!(text.contains("icmp sle i32 %left_0, 255"));
+    assert!(text.contains("= trunc i32 %left_0 to i8"));
+    let (hit, checked) = text.split_once("byte_checked_0:").unwrap();
+    assert!(!hit.contains("store i32 0, ptr %position_pc"));
+    assert!(checked.contains("store i32 0, ptr %position_pc"));
+    assert!(checked.contains("@uvm_aot_primitive"));
+
+    // An exact conversion declines fractions, a truncating one does not.
+    let exact = body(&conversion(14, 0));
+    assert!(exact.contains("fcmp oge float %left_0, 0x0000000000000000"), "{exact}");
+    assert!(exact.contains("fcmp olt float %left_0, 0x4070000000000000"));
+    assert!(exact.contains("call float @llvm.trunc.f32(float %left_0)"));
+    assert!(exact.contains("= fptoui float %left_0 to i8"));
+    let truncating = body(&conversion(14, 17));
+    assert!(truncating.contains("= fptoui float %left_0 to i8"));
+    assert!(!truncating.contains("@llvm.trunc.f32"));
+
+    // Another checked operation needs the frame copy of the result.
+    let returned = changed(conversion(11, 0), 2, Operation::Return { register: 5 });
+    assert!(!body(&returned).contains("byte_checked_0:"));
+}

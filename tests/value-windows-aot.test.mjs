@@ -1,0 +1,383 @@
+// SilicTS shared value windows. Project license not selected.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+import ts from 'typescript';
+import { compareTyped } from './typed-executors.mjs';
+
+const count = (ir, pattern) => [...ir.matchAll(pattern)].length;
+
+// The fixtures keep every value exact in binary64, so Node is a third executor.
+function model(source) {
+	const logs = [];
+	const { outputText } = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ESNext } });
+	runInNewContext(outputText, {
+		console: { log: (...values) => logs.push(values.join(' ')) }, Buffer,
+		u8: value => value & 255, i8: value => value << 24 >> 24,
+		u16: value => value & 65535, i16: value => value << 16 >> 16, u32: value => value >>> 0,
+		i32: value => value | 0, f32: Math.fround, f64: value => value,
+	});
+	return logs;
+}
+
+const run = (t, source, inspect, trap, logs = model(source)) => compareTyped(t, source, logs, inspect, trap);
+
+test('loops over several buffers and lists keep one window per value', { timeout: 600000 }, t => run(t, `
+	function crc(data: Uint8Array, table: Uint32Array): u32 {
+		let sum: u32 = 0xffffffff;
+		for (let i = 0; i < data.length; i++) sum = (table[(sum ^ data[i]) & 255] ^ (sum >>> 8)) >>> 0;
+		return (sum ^ 0xffffffff) >>> 0;
+	}
+	function gain(input: Int16Array, output: Int16Array, by: i32) {
+		for (let i = 0; i < input.length; i++) {
+			let v: i32 = input[i] * by >> 8;
+			if (v > 32767) v = 32767;
+			if (v < -32768) v = -32768;
+			output[i] = i16(v);
+		}
+	}
+	function mix(a: Float32Array, b: Float32Array, out: Float32Array, g: f32) {
+		for (let i = 0; i < out.length; i++) out[i] = a[i] * g + b[i] * (1 - g);
+	}
+	function fir(input: Float32Array, taps: Float32Array, out: Float32Array) {
+		for (let n = taps.length; n < input.length; n++) {
+			let sum: f32 = 0;
+			for (let k = 0; k < taps.length; k++) sum += taps[k] * input[n - k];
+			out[n] = sum;
+		}
+	}
+	function mask(data: Uint8Array, key: Uint8Array) {
+		for (let i = 0; i < data.length; i++) data[i] = u8(data[i] ^ key[i & 3]);
+	}
+	function leds(out: Uint8Array, count: i32, r: i32, g: i32, b: i32) {
+		for (let i = 0; i < count; i++) {
+			out[i * 3] = u8(g);
+			out[i * 3 + 1] = u8(r);
+			out[i * 3 + 2] = u8(b);
+		}
+	}
+	function multiply(a: Float32Array, b: Float32Array, c: Float32Array, n: i32) {
+		for (let i = 0; i < n; i++)
+			for (let j = 0; j < n; j++) {
+				let sum: f32 = 0;
+				for (let k = 0; k < n; k++) sum += a[i * n + k] * b[k * n + j];
+				c[i * n + j] = sum;
+			}
+	}
+	function clamp(out: Uint8ClampedArray, input: Int16Array) {
+		for (let i = 0; i < out.length; i++) out[i] = input[i];
+	}
+	function samples(buf: Buffer): i32 {
+		let peak: i32 = 0;
+		for (let i = 0; i + 1 < buf.length; i += 2) {
+			const v: i32 = buf.readInt16LE(i);
+			if (v > peak) peak = v; else if (-v > peak) peak = -v;
+		}
+		return peak;
+	}
+	function tone(view: DataView, count: i32, step: i32, little: boolean) {
+		let phase: i32 = 0;
+		for (let i = 0; i < count; i++) {
+			view.setInt16(i * 2, i16((phase & 2047) - 1024), true);
+			phase += step;
+		}
+		// The byte order is not a literal here, so each write stays checked.
+		for (let i = 0; i < count; i += 3) view.setInt16(i * 2, i16(i), little);
+	}
+	function stamp(out: Buffer, rows: i32, seed: i32) {
+		for (let i = 0; i < rows; i++) {
+			const at = i * 16;
+			out.writeUInt8(u8(i & 255), at);
+			out.writeInt8(i8(-(i & 127)), at + 1);
+			out.writeUInt16LE(u16(seed * i & 65535), at + 2);
+			out.writeInt32BE(seed - i * 100003, at + 4);
+			out.writeFloatLE(f32(i) / 4, at + 8);
+			out.writeUInt32LE(u32(i * 65537), at + 12);
+		}
+	}
+	function records(view: DataView, rows: i32): i32 {
+		let sum: i32 = 0;
+		for (let row = 0; row < rows; row++) {
+			const at = row * 8;
+			const tag: i32 = view.getUint8(at), length: i32 = view.getUint16(at + 2, true);
+			const value: i32 = view.getInt32(at + 4, false);
+			sum = (sum * 31 + tag * length + value % 1000) % 1000003;
+		}
+		return sum;
+	}
+	function header(view: DataView, at: i32): i32 {
+		const a: i32 = view.getUint16(at, true), b: i32 = view.getUint16(at + 2, false);
+		const c: i32 = view.getInt32(at + 4, true), d: i32 = view.getUint8(at + 8), e: i32 = view.getInt8(at + 9);
+		return (a + b + d + e + c % 1000) % 65521;
+	}
+	function dot(n: i32): i32 {
+		const a: i32[] = [], b: i32[] = [], c: i32[] = [];
+		for (let i = 0; i < n; i++) { a.push(i % 9); b.push(i % 5 - 2); c.push(0); }
+		let sum: i32 = 0;
+		for (let i = 0; i < n; i++) sum += a[i] * b[n - 1 - i];
+		for (let i = 1; i < n; i++) { c[i] = a[i] + c[i - 1]; a[i] += b[i]; }
+		for (let i = 0; i < n; i++) sum = (sum * 3 + c[i] - a[i]) % 10007;
+		return sum;
+	}
+	const table = new Uint32Array(256);
+	for (let i = 0; i < 256; i++) {
+		let c: u32 = u32(i);
+		for (let k = 0; k < 8; k++) c = ((c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1) >>> 0;
+		table[i] = c;
+	}
+	function fill(count: i32): Float32Array {
+		const out = new Float32Array(count);
+		for (let i = 0; i < count; i++) out[i] = f32(i % 11);
+		return out;
+	}
+	function bytesOf(n: i32) {
+		const bytes = new Uint8Array(n), key = new Uint8Array(4);
+		for (let i = 0; i < n; i++) bytes[i] = u8(i * 7 & 255);
+		key[1] = 9; key[2] = 200;
+		console.log(n, crc(bytes, table));
+		mask(bytes, key);
+		console.log(crc(bytes, table), crc(bytes.subarray(n >> 1), table));
+		const words = new Int16Array(bytes.buffer, 0, n >> 1), louder = new Int16Array(n >> 1);
+		gain(words, louder, 700);
+		gain(louder, louder, 100);
+		const small = new Uint8ClampedArray(n >> 1);
+		clamp(small, louder);
+		console.log(crc(new Uint8Array(louder.buffer), table), small.join('/'));
+		console.log(samples(Buffer.from(louder.buffer)), records(new DataView(bytes.buffer), n >> 3));
+		leds(bytes, n / 3 | 0, 1, 2, 3);
+		console.log(crc(bytes, table), n < 16 ? -1 : header(new DataView(bytes.buffer), n - 10));
+		tone(new DataView(bytes.buffer), n >> 1, 113, true);
+		console.log(crc(bytes, table), crc(bytes.subarray(n >> 2), table));
+		const text = Buffer.alloc(n * 2);
+		stamp(text, n >> 3, 77);
+		console.log(text.toString('hex'));
+	}
+	function floatsOf(n: i32) {
+		const a = fill(n), b = new Float32Array(n), c = new Float32Array(n);
+		for (let i = 0; i < n; i++) b[i] = f32(i % 7 - 3);
+		mix(a, b, c, 0.25);
+		fir(c, a.subarray(0, n >> 2), b);
+		console.log(c.join('/'), b.join('/'));
+		multiply(a, c, b, n < 49 ? n >> 3 : 7);
+		let sum: f32 = 0;
+		for (let i = 0; i < n; i++) sum += b[i];
+		console.log(sum);
+	}
+	for (const n of [0, 1, 2, 7, 12, 13, 16, 31, 40, 300]) {
+		bytesOf(n);
+		floatsOf(n);
+		console.log(dot(n));
+	}
+`, ir => {
+	// Each function resolves a value once, whichever access comes first.
+	assert.equal(count(ir, /^strip_start_\d+:/gm), 16);
+	assert.equal(count(ir, /^byte_resolve_\d+:/gm), 45);
+	assert.equal(count(ir, /call ptr @uvm_aot_byte_store_window\(/g), 7);
+}));
+
+test('windows close before the value or the list storage can change', { timeout: 600000 }, t => run(t, `
+	function swap(a: Uint8Array, b: Uint8Array, n: i32): i32 {
+		let data = a, sum: i32 = 0;
+		for (let round = 0; round < 3; round++) {
+			for (let i = 0; i < n; i++) sum = (sum * 3 + data[i] + data[n - 1 - i]) % 65521;
+			data = round === 0 ? b : a;
+		}
+		return sum;
+	}
+	function toggle(a: Uint8Array, b: Uint8Array, n: i32): i32 {
+		let data = a, sum: i32 = 0;
+		for (let i = 0; i < n; i++) {
+			sum = (sum * 3 + data[i] + a[i]) % 65521;
+			if (i % 5 === 4) data = data === a ? b : a;
+		}
+		return sum;
+	}
+	function append(n: i32, extra: i32): i32 {
+		const list: i32[] = [];
+		for (let i = 0; i < n; i++) list.push(i);
+		// The store runs past the end and moves the list that the reads use.
+		for (let i = 0; i < n; i++) list[n + i - extra] = list[i] + list[n - 1 - i] * 2;
+		let sum: i32 = 0;
+		for (let i = 0; i < list.length; i++) sum = (sum * 7 + list[i]) % 65521;
+		return sum * 1000 + list.length;
+	}
+	function pair(n: i32): i32 {
+		const list: i32[] = [], other: i32[] = [];
+		for (let i = 0; i < n; i++) { list.push(i); other.push(3); }
+		let sum: i32 = 0;
+		for (let i = 0; i < n; i++) {
+			sum = (sum * 5 + list[i] + other[i]) % 65521;
+			if (i === n >> 1) for (let k = 0; k < 40; k++) list.push(k);
+			if (i % 7 === 6) { list.pop(); other.push(i); }
+		}
+		return sum * 1000 + list.length + other.length;
+	}
+	let calls: i32 = 0;
+	let shared: Uint8Array | undefined = undefined;
+	function poke(data: Uint8Array, at: i32): i32 {
+		calls++;
+		shared = undefined;
+		data[at] = u8(data[at] + 1 & 255);
+		return data[at];
+	}
+	function called(data: Uint8Array, n: i32): i32 {
+		let sum: i32 = 0;
+		for (let i = 0; i < n; i++) sum = (sum * 3 + data[i] + poke(data, n - 1 - i) + data[n - 1 - i]) % 65521;
+		return sum;
+	}
+	function nested(data: Uint8Array, depth: i32): i32 {
+		let sum: i32 = 0;
+		for (let i = 0; i < data.length; i++) {
+			sum += data[i];
+			if (depth > 0 && i === 3) sum += nested(data.subarray(1, data.length - 1), depth - 1);
+			sum = (sum + data[data.length - 1 - i] * depth) % 65521;
+		}
+		return sum;
+	}
+	function overlap(data: Uint8Array): i32 {
+		const words = new Uint16Array(data.buffer, 0, data.length >> 1), tail = data.subarray(1);
+		let sum: i32 = 0;
+		for (let i = 0; i < words.length; i++) {
+			words[i] = u8(i * 5 & 255);
+			tail[i] = u8(tail[i] + data[i] & 255);
+			sum = (sum * 3 + words[i] + data[i + 1]) % 65521;
+		}
+		return sum;
+	}
+	for (const n of [0, 1, 4, 13, 14, 26, 60, 200]) {
+		const a = new Uint8Array(n), b = new Uint8Array(n);
+		for (let i = 0; i < n; i++) { a[i] = u8(i & 255); b[i] = u8(255 - i); }
+		shared = a;
+		console.log(n, swap(a, b, n), toggle(a, b, n), append(n, 0), append(n, n >> 1), pair(n));
+		console.log(called(a, n), calls, shared === undefined, nested(a, 2), overlap(a), a.join('/'));
+	}
+`, ir => assert.equal(count(ir, /^byte_resolve_\d+:/gm), 18)));
+
+test('byte offset writes share a window only for values of the stored kind', { timeout: 600000 }, t => run(t, `
+	function put(view: DataView, a: Float32Array, n: i32) {
+		for (let i = 0; i < n; i++) view.setFloat32(i * 4 + 1, a[i], false);
+	}
+	function wide(view: DataView, a: Float64Array, n: i32) {
+		for (let i = 0; i < n; i++) view.setFloat64(i * 8, a[i], true);
+	}
+	function mixed(view: DataView, n: i32) {
+		for (let i = 0; i < n; i++) view.setUint16(i * 2 + 1, u16(view.getUint16(i * 2, true) ^ i), true);
+	}
+	function converted(view: DataView, n: i32) {
+		for (let i = 0; i < n; i++) {
+			view.setUint8(i * 4, i * 77);
+			view.setInt16(i * 4 + 1, 40000 - i * 9000, true);
+			view.setInt8(i * 4 + 3, f32(i) / 2 - 9);
+		}
+	}
+	function back(view: DataView): f32 {
+		let sum: f32 = 0;
+		for (let i = 0; i < 40; i++) {
+			const v = view.getFloat32(i * 4 + 1, false);
+			if (v === v) sum += v; else sum += 1000;
+		}
+		return sum;
+	}
+	const floats = new Float32Array(40), doubles = new Float64Array(40);
+	const buffer = new ArrayBuffer(400), view = new DataView(buffer, 3, 330);
+	for (let i = 0; i < 40; i++) { floats[i] = f32(i) / 2; doubles[i] = f64(i) / 4; }
+	floats[7] = f32(NaN);
+	floats[31] = f32(NaN);
+	doubles[9] = -0.0;
+	put(view, floats, 40);
+	console.log(back(view), view.getFloat32(29, false), view.getFloat32(33, false));
+	mixed(view, 160);
+	console.log(new Uint8Array(buffer).join('/'));
+	wide(view, doubles, 40);
+	console.log(new Uint8Array(buffer).join('/'), 1 / view.getFloat64(72, true));
+	converted(view, 80);
+	console.log(new Uint8Array(buffer).join('/'));
+`, ir => {
+	assert.equal(count(ir, /call ptr @uvm_aot_byte_store_window\(/g), 6);
+	assert.match(ir, /fcmp ord float %write_in_\d+, 0\.0/);
+}));
+
+// In range, so Node's wrapping model converts to the same values.
+test('checked conversions in range stay native and any other value traps in place', { timeout: 600000 }, async t => {
+	const source = last => `
+		function narrow(input: Int32Array, out: Uint8Array): i32 {
+			let sum: i32 = 0;
+			for (let i = 0; i < input.length; i++) {
+				const v = u8(input[i]);
+				out[i] = v;
+				sum += v;
+			}
+			return sum;
+		}
+		function whole(input: Float32Array, out: Int16Array): i32 {
+			let sum: i32 = 0;
+			for (let i = 0; i < input.length; i++) out[i] = i16(input[i]);
+			for (let i = 0; i < out.length; i++) sum += out[i];
+			return sum;
+		}
+		function cut(input: Float64Array): i32 {
+			let sum: i32 = 0;
+			for (let i = 0; i < input.length; i++) sum += i32.trunc(input[i]);
+			return sum;
+		}
+		function signs(n: i32): u32 {
+			let sum: u32 = 0;
+			for (let i = 0; i < n; i++) sum = (sum + u32(i) * 65537) >>> 0;
+			return sum;
+		}
+		const n = 90, words = new Int32Array(n), singles = new Float32Array(n), doubles = new Float64Array(n);
+		for (let i = 0; i < n; i++) {
+			words[i] = i * 2 + 77;
+			singles[i] = f32(i * 731 - 32768);
+			doubles[i] = f64(i * 7 - 300) / 4;
+		}
+		words[3] = 0; words[4] = 255;
+		singles[5] = -0.0; singles[6] = 32767; singles[7] = -32768;
+		const bytes = new Uint8Array(n), halves = new Int16Array(n);
+		console.log(narrow(words, bytes), whole(singles, halves), cut(doubles), signs(n));
+		console.log(bytes.join('/'), halves.join('/'));
+		// The range test declines the first value, which still converts.
+		console.log(cut(new Float64Array([-2147483648.5])), cut(new Float64Array([2147483647.75])));
+		${last}`;
+	const expected = [String([...Array(90)].reduce((sum, _, i) => sum + (i === 3 ? 0 : i === 4 ? 255 : i * 2 + 77), 0))];
+	const logs = model(source('').replaceAll('i32.trunc', 'Math.trunc'));
+	assert.ok(logs[0].startsWith(expected[0] + ' '));
+	const inspect = ir => {
+		assert.equal(count(ir, /^strip_start_\d+:/gm), 5);
+		assert.match(ir, /icmp sle i32 %left_\d+, 255/);
+	};
+	await run(t, source(''), inspect, undefined, logs);
+	for (const [change, trap] of [
+		['words[61] = 256; narrow(words, bytes);', 'primitive integer conversion is out of range'],
+		['singles[63] = 32768; whole(singles, halves);', 'primitive integer conversion is out of range'],
+		['singles[64] = 0.5; whole(singles, halves);', 'primitive integer conversion requires a finite integral value'],
+		['doubles[65] = NaN; cut(doubles);', 'cannot truncate a non-finite value'],
+	]) await run(t, source(change), inspect, trap, logs);
+});
+
+test('the last offset, its successor and negative indices reach the checked operation', { timeout: 600000 }, async t => {
+	const source = last => `
+		function walk(view: DataView, data: Uint8Array, n: i32): i32 {
+			let sum: i32 = 0;
+			for (let i = 0; i < n; i++) sum += view.getInt32(i, true) + view.getUint16(i, false) + data[i];
+			return sum;
+		}
+		function down(data: Uint8Array, from: i32, n: i32): i32 {
+			let sum: i32 = 0;
+			for (let i = from; i > from - n; i--) sum += data[i];
+			return sum;
+		}
+		const data = new Uint8Array(64);
+		for (let i = 0; i < 64; i++) data[i] = u8(i % 3);
+		const view = new DataView(data.buffer, 1, 60);
+		console.log(walk(view, data, 57), down(data, 40, 41));
+		console.log(${last});`;
+	const inspect = ir => {
+		assert.ok(count(ir, /^strip_start_\d+:/gm) >= 1);
+		assert.match(ir, /%offset_bound_\d+_3 = sub i32 %window_len_\d+, 3/);
+	};
+	const log = String(model(source('0'))[0]);
+	await run(t, source('walk(view, data, 58)'), inspect, 'numeric buffer offset is out of bounds', [log]);
+	await run(t, source('walk(view, data.subarray(0, 20), 57)'), inspect, 'panic: index 20 outside sequence of length 20', [log]);
+	await run(t, source('down(data, 40, 42)'), inspect, 'panic: index -1 outside sequence of length 64', [log]);
+});
