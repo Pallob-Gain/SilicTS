@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { compileSourceArtifact, compileFileArtifact } from '../compiler/index.mjs';
-import { OP } from '../compiler/opcodes.mjs';
+import { CALL_DISCARD, OP } from '../compiler/opcodes.mjs';
 import { MACHINE_OP } from '../compiler/numeric-bytecode.mjs';
 import { REP } from '../compiler/types.mjs';
 import { VALUE } from '../compiler/library.mjs';
@@ -1166,13 +1166,11 @@ test('method projections never move a read across an opaque argument or an obser
 		console.log(item.plus(next()),meter.scaled(),reads);`);
 	// The method can be projected only if next() runs before the read.
 	const startup = result.body('startup');
-	const next = startup.find(i => i.op === OP.CLOSURE && i.b === result.id('next'));
+	const next = startup.find(i => i.op === OP.CALL && i.b === result.id('next'));
 	assert.ok(next);
-	const invoke = startup.find(i => i.pc > next.pc && i.op === OP.INVOKE && i.b === next.a);
-	assert.ok(invoke);
 	const reads = startup.filter(i => i.op === OP.FIELD_GET);
 	assert.equal(reads.length, 1);
-	assert.ok(reads[0].pc > invoke.pc);
+	assert.ok(reads[0].pc > next.pc);
 	assert.ok(!directNames(result).includes('Counter_plus'));
 	assert.ok(directNames(result).includes('Meter_scaled'));
 	await checkOutput(t,result.binary,['15 30 1']);
@@ -1393,7 +1391,7 @@ test('a full-width module factory passes one owner to the private consumer', asy
 		change();`);
 	assert.deepEqual(result.body('make').filter(i => i.op === OP.STRUCT_NEW).map(i => i.c >>> 16), [65]);
 	const entry = result.body('startup').find(i => i.op === OP.CALL && i.b === result.id('change'));
-	assert.equal(entry.c >>> 16, 1);
+	assert.equal((entry.c & ~CALL_DISCARD) >>> 16, 1);
 	assert.ok(result.body('change').some(i => i.op === OP.FIELD_SET));
 	assert.ok(!result.body('change').some(i => [OP.CALL, OP.CELL_GET, OP.INVOKE].includes(i.op)));
 	await checkOutput(t, result.binary, ['b 63']);

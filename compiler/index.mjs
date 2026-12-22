@@ -1028,8 +1028,12 @@ class BootstrapCompiler extends Compiler {
 		fn.callSites.push({ function: callee.id, node });
 		const heap = this.machineFields ?? this.typedHeap;
 		const receivers = heap?.moduleReceivers.get(declaration);
-		const cells = heap?.directAsync?.has(declaration) && !callee.captureThis && !callee.recordSignature &&
+		// A suspended frame only takes over module variables that every job
+		// updates through the same cell. A synchronous call can pass whatever
+		// its closure would have captured at this point.
+		const cells = heap?.directCalls?.has(declaration) && !callee.captureThis && !callee.recordSignature &&
 			callee.captureSymbols?.every(symbol => {
+				if (!callee.async) return true;
 				const decl = symbol.valueDeclaration;
 				return decl && ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) &&
 					(decl.parent.flags & ts.NodeFlags.Let) && ts.isVariableStatement(decl.parent.parent) &&

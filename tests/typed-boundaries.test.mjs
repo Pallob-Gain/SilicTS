@@ -150,8 +150,10 @@ test('direct signatures propagate independently and typeof only unboxes exact si
 		assert.ok(!instructions.some(i => i.op === OP.INVOKE && (i.c >>> 16) === 2));
 		assert.ok(!instructions.some(i => i.op === OP.VALUE_OP && [VALUE.ARRAY, VALUE.DEFINE].includes(i.b)));
 	}
+	// Both arguments still run, each with the counter's cell.
+	const mark = functions.findIndex(f => f.name === 'mark');
 	for (const loop of ['copyLoop', 'beforeMutation'])
-		assert.equal(body(loop).filter(i => i.op === OP.INVOKE && (i.c >>> 16) === 0).length, 2);
+		assert.equal(body(loop).filter(i => i.op === OP.CALL && i.b === mark && (i.c >>> 16) === 1).length, 2);
 	assert.equal(body('applyLoop').filter(i => i.op === OP.INVOKE && (i.c >>> 16) === 2).length, 1);
 	// Each check loads the argument into its typed local.
 	assert.deepEqual(body('accumulate').slice(0, 2).map(i => [i.op, i.a, i.b, i.c]),
