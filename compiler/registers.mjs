@@ -454,8 +454,16 @@ export function allocateFunction(fn, compiler, info = information(compiler)) {
 	}
 	if (reps) for (let pc = 0; pc + 1 < code.length; pc++) {
 		const [op, value, selector] = code[pc];
-		if (op !== OP.VALUE_OP || !shared[value]) continue;
+		if (!shared[value]) continue;
 		const next = code[pc + 1];
+		// An indexed read and its in-place check become one native read only in
+		// a slot that nothing else writes. Whether the value has a requirement
+		// does not matter: a collection key or an argument copy has none.
+		if (info.machineReps && guardedIndexRead(op, selector) && next[0] === OP.UNBOX && next[1] === value && next[2] === value && isScalar(next[3])) {
+			shared[value] = 0;
+			continue;
+		}
+		if (op !== OP.VALUE_OP) continue;
 		// Keep a projected decoder's checked and unchecked slots separate
 		// from unrelated lifetimes. The native pass can fuse these only
 		// when neither has a competing definition or release.
