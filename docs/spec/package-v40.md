@@ -182,6 +182,10 @@ compiler can supply an omitted numeric literal default in the call window.
 Supplied arguments must exclude `undefined`. An escaping function, a spread,
 or an effectful default keeps its ordinary parameter initialization.
 
+A required scalar parameter without a proven type is checked once, before the
+body. The `UNBOX` loads it into its local, which has that exact type if every
+other write agrees. The argument slot itself stays opaque.
+
 Eligible records and class instances use a fixed field layout. The stored
 width includes conversions at the assignment site, including shorthand
 properties. Direct member calls require a known receiver and a proven

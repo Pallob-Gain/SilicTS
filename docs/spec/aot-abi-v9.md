@@ -449,6 +449,9 @@ int32_t uvm_aot_primitive_scalar(UvmAotContext *ctx, uint32_t a, uint32_t b,
   default checks for actual `undefined` before choosing the default. A supplied
   value must satisfy its own assertion. A nullable `??` read can instead accept
   either null or undefined.
+- A leading argument assertion may write a fresh local instead of its own slot.
+  The entry then loads the argument once and the assertion becomes a native
+  copy. Its position, charge and failure do not change.
 - The saved PC selects the live native inputs after fulfillment or rejection.
   Verified direct inputs and saved native locals use their established
   representation without checking their tags again. An explicit assertion
