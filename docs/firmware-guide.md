@@ -337,7 +337,9 @@ load the count over a value that the loop still needs. The builder looks for the
 count register in the code that directly follows each loop instruction. If a
 loop is not safe, or a loop or branch may be out of reach, the builder compiles
 that function again with ordinary loops and prints its name. The test is strict,
-so it also catches some valid loops.
+so it also catches some valid loops. A function with a jump table keeps ordinary
+loops too, for example an async function with many `await` expressions, because
+the builder cannot follow the jump.
 
 The number formatters keep ordinary loops. They run at most four passes, and
 computing the count of a hardware loop would cost more than it saves. The

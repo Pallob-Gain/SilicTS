@@ -180,6 +180,9 @@ test('a branch to the last block starts the next pass', () => {
 	const empty = ['entry a1, 32', 'loop a9, .LE', 'beqz a5, .LZ', 'addi.n a2, a2, 1', '.LZ:', '.LE:', '.LQ:', 'retw.n'];
 	assert.deepEqual(arrange(empty).body, ['entry a1, 32', 'loop a9, .LE_end', 'beqz a5, .LZ', 'addi.n a2, a2, 1', '.LZ:', '.LE:', 'nop', '.LE_end:', '.LQ:', 'retw.n']);
 	unchanged(empty.map(line => line.replace('a5, .LZ', 'a5, .LQ')), 0);
+	// The end is also corrected in a body that the layout step cannot read.
+	const unknown = arrange([...empty.slice(0, -1), 'beqz.n a8, .LQ', 'retw.n']);
+	assert.deepEqual([unknown.skipped, unknown.body.slice(5, 7)], [1, ['.LE:', 'nop']]);
 });
 
 test('a function that cannot be assembled with hardware loops is reported', () => {
@@ -194,6 +197,9 @@ test('a function that cannot be assembled with hardware loops is reported', () =
 		'beqi a5, 7, .LQ', ...Array(steps).fill('add a10, a10, a4'), '.LQ:', 'retw.n'];
 	assert.deepEqual([branch(42), branch(43)].map(unfit), [[], ['f']]);
 	assert.deepEqual(unfit(['entry a1, 32', '.LA:', '!loopstart a9, .LA', 'addi.n a2, a2, 1', 'retw.n']), ['f']);
+	// The later checks cannot follow a jump table, for example that of an async function.
+	const table = ['entry a1, 32', 'jx a8', '.LT:', ...loop(1).slice(1)];
+	assert.deepEqual([table, table.filter(line => !/^loop/.test(line))].map(unfit), [['f'], []]);
 });
 
 test('an inner branch is inverted where that removes a jump', () => {
@@ -218,7 +224,7 @@ test('other loop shapes keep their text', () => {
 	unchanged(change('movi.n a10, 0', 'loop a8, .LI', 'addi.n a3, a3, 1', '.LI:', 'nop'), 1);
 	unchanged(change('entry a1, 32', 'entry a1, 32', 'beqz a2, .LB'), 1);
 	unchanged(change('entry a1, 32', 'entry a1, 32', 'beqz a2, .LA'), 1);
-	unchanged(change('retw.n', 'jx a8'), 1);
+	unchanged(change('retw.n', 'beqz.n a8, .LQ', 'retw.n'), 1);
 	// Behind its target a branch is near, in the joined order it is too far away.
 	const near = steps => split(['.LC:', 'add.n a6, a6, a5', 'j .LZ', '.LA:', 'bltu a5, a7, .LC', ...Array(steps).fill('add a10, a10, a4'), 'j .LC']);
 	unchanged(near(43), 1);

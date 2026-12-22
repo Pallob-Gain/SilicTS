@@ -273,9 +273,9 @@ export function checkLoopLayout(before, after, name) {
 /**
  * Correct the ends of the hardware loops in LLVM assembly text, then join the
  * split loops. `joined` counts the joined loops and `skipped` those of a shape
- * this step does not support. `unfit` names the functions that LLVM cannot build
- * with hardware loops: it left a loop pseudo instruction, or a loop or branch is
- * out of reach.
+ * this step does not support. `unfit` names the functions that cannot be built
+ * with hardware loops: LLVM left a loop pseudo instruction, a loop or branch is
+ * out of reach, or the checks cannot follow the jump table of a switch.
  */
 export function layoutHardwareLoops(assembly) {
 	const unfit = [];
@@ -285,7 +285,7 @@ export function layoutHardwareLoops(assembly) {
 	const text = source.replace(/^(\t\.type\t(\S+),@function\n\2:\n(?:\.Lfunc_begin\d+:\n)?)([^]*?)(?=^\.Lfunc_end\d+:\n)/gm, (whole, head, name, body) => {
 		const loops = count(body), separate = loops ? separateEnds(body) : body;
 		found += loops;
-		if (/^\t!loop/m.test(body) || (loops && !inReach(separate))) unfit.push(name);
+		if (/^\t!loop/m.test(body) || (loops && (/^\tjx\t/m.test(body) || !inReach(separate)))) unfit.push(name);
 		let result = separate;
 		for (let index = 0; index < loops; index++) {
 			const changed = joinLoop(result, index);
@@ -295,7 +295,7 @@ export function layoutHardwareLoops(assembly) {
 			} else if (changed === undefined) skipped++;
 		}
 		if (result === body) return whole;
-		checkLoopLayout(separate, result, name);
+		if (result !== separate) checkLoopLayout(separate, result, name);
 		return head + result;
 	});
 	if (found !== count(source)) throw new Error('Hardware loop outside a known function body');

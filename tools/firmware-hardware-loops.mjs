@@ -59,9 +59,9 @@ function withoutLoops(llvm, names) {
  * Compile the application with hardware loops. `compile(args)` runs clang with
  * the target flags, `disassemble(file)` returns objdump -d text. LLVM can
  * replace the count of a loop, see `losesLoopCount`, or emit a loop that cannot
- * be assembled. Such a function is compiled again with ordinary loops. Returns
- * the number of joined loops, of loops with an unsupported shape and the names
- * of these functions.
+ * be assembled or checked. Such a function is compiled again with ordinary
+ * loops. Returns the number of joined loops, of loops with an unsupported shape
+ * and the names of these functions.
  */
 export async function compileHardwareLoops({ ir, ...options }) {
 	const ordinary = new Set(), copy = options.assembly + '.ll';
