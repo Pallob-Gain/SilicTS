@@ -4,6 +4,7 @@ use crate::ir::{CatchTarget, Function, Operation, Program};
 use crate::scalar::tests::guard_program;
 use crate::scalar::{Analysis, Kind};
 use uvm_runtime::aot::{Constant, SuspendMask, TYPED_ABI_VERSION};
+use uvm_runtime::kernel::layout::{abi10, Layout10};
 
 const X: usize = 1 << 24 | 11 << 16 | 3;
 const Y: usize = 2 << 24 | 11 << 16 | 6;
@@ -25,11 +26,15 @@ fn program(operations: Vec<Operation>) -> Program {
 }
 
 fn plan_with(p: &Program, fused: bool, taken: &dyn Fn(usize) -> bool) -> Views {
+    plan_for(p, fused, taken, None)
+}
+
+fn plan_for(p: &Program, fused: bool, taken: &dyn Fn(usize) -> bool, layout: Option<Layout10>) -> Views {
     let f = &p.functions[0];
     let mut a = Analysis::plain(f);
     for r in [2, 3] { a.kinds[r] = Kind::Number; }
     a.kinds[4] = Kind::Bool;
-    Views::plan(p, f, &a, Context { taken, restored: &|_| false, fused, layout: None })
+    Views::plan(p, f, &a, Context { taken, restored: &|_| false, fused, layout })
 }
 
 fn held(p: &Program, pc: usize) -> Option<Held> {
@@ -133,6 +138,61 @@ fn unproven_accesses_keep_their_checked_helper() {
     assert_eq!(sites(&p), 0);
     // A result which replaces its own receiver leaves no record behind.
     assert_eq!(sites(&program(vec![op(73, 0, 0, X), DONE])), 0);
+}
+
+/// Reads x of r0 and stores it as `total`, which only a record that also
+/// has a string declares.
+const TOTAL: usize = 2 << 24 | 11 << 16 | 8;
+
+fn mixed(operations: Vec<Operation>) -> Program {
+    let mut p = program(operations);
+    p.constants.push(Constant::String("total".into()));
+    p.constants.push(Constant::RecordLayout(vec![("y".into(), 13), ("total".into(), 11)], 0));
+    p
+}
+
+#[test]
+fn a_store_without_a_view_reads_the_frame() {
+    let linked = |p: &Program| plan_for(p, false, &|_| false, Some(abi10(4, 0)));
+    let p = mixed(vec![op(73, 2, 0, X), op(74, 2, 1, TOTAL), DONE]);
+    let views = linked(&p);
+    assert_eq!(views.sites.keys().copied().collect::<Vec<_>>(), [0]);
+    assert!(views.sites[&0].publish);
+    assert_eq!(views.input(1), None);
+    // Without the frame layout the checked read has to write that slot.
+    assert!(plan_with(&p, false, &|_| false).sites.is_empty());
+    // A store which keeps its view still reads the native local.
+    let p = mixed(vec![op(73, 2, 0, X), op(74, 2, 1, X), DONE]);
+    let views = linked(&p);
+    assert!(!views.sites[&0].publish && views.sites[&0].dirty);
+    assert_eq!(views.input(1), Some(2));
+    // Both kinds of store share one value, in either order.
+    let p = mixed(vec![op(73, 2, 0, X), op(74, 2, 1, X), op(74, 2, 5, TOTAL), DONE]);
+    let views = linked(&p);
+    assert!(views.sites[&0].publish && views.sites[&1].publish);
+    let p = mixed(vec![op(73, 2, 0, X), op(74, 2, 5, TOTAL), op(74, 2, 1, X), DONE]);
+    let views = linked(&p);
+    assert!(views.sites[&0].publish && !views.sites[&2].publish);
+    // A later read replaces the stored value and stays native.
+    let p = mixed(vec![op(73, 2, 0, X), op(74, 2, 1, TOTAL), op(73, 2, 0, Y), op(74, 2, 0, X), DONE]);
+    let views = linked(&p);
+    assert!(views.sites[&0].publish && !views.sites[&2].publish);
+}
+
+#[test]
+fn stores_which_no_single_layout_declares_read_the_frame() {
+    // Each field has a scalar layout, but one record cannot have both.
+    let mut p = mixed(vec![op(73, 2, 0, X), op(74, 2, 1, X), op(74, 2, 1, 11 << 16 | 8), DONE]);
+    p.constants[9] = Constant::RecordLayout(vec![("total".into(), 11)], 0);
+    let views = plan_for(&p, false, &|_| false, Some(abi10(4, 0)));
+    assert_eq!(views.sites.keys().copied().collect::<Vec<_>>(), [0]);
+    assert!(views.sites[&0].publish);
+    // Another owner in the register separates the two expectations.
+    p.functions[0].blocks.insert(2, crate::ir::Block { pc: 2, operation: op(3, 1, 5, 0), catch: None });
+    for (pc, block) in p.functions[0].blocks.iter_mut().enumerate() { block.pc = pc; }
+    let views = plan_for(&p, false, &|_| false, Some(abi10(4, 0)));
+    assert_eq!(views.sites.keys().copied().collect::<Vec<_>>(), [0, 1, 3]);
+    assert!(!views.sites[&0].publish);
 }
 
 #[test]

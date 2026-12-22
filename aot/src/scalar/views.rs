@@ -69,7 +69,8 @@ fn access(f: &Function, a: &Analysis, pc: usize) -> Option<(usize, usize, usize,
     same.then_some((value, receiver, c, opcode == 74))
 }
 
-/// A direct store consumes the native local. Its producers must keep one.
+/// Stores which may consume the native local. Its producers must keep one.
+/// `Views::plan` decides which of them really do.
 pub(super) fn store_sites(f: &Function, a: &Analysis) -> Vec<bool> {
     (0..f.blocks.len()).map(|pc| access(f, a, pc).is_some_and(|(.., store)| store)).collect()
 }
@@ -120,32 +121,47 @@ fn kills(f: &Function, a: &Analysis, pc: usize, mut visit: impl FnMut(usize)) {
 
 impl Views {
     pub(super) fn plan(p: &Program, f: &Function, a: &Analysis, context: Context<'_>) -> Self {
-        let mut result = Self::default();
-        let n = f.blocks.len();
         // A D7 loan does not own its record. Its audit must also observe
         // each checked read in the runtime.
         if cfg!(feature = "ownership-elision") || f.registers > 256 || f.verified_tags.is_empty() {
-            return result;
+            return Self::default();
         }
-        let stores = store_sites(f, a);
+        // A store without a view (for example into a record which also has a
+        // string) reads its value from the frame, like any other helper. Its
+        // producers must publish. Every round removes a store or ends.
+        let mut stores = store_sites(f, a);
+        loop {
+            let Some(result) = Self::attempt(p, f, a, &context, &stores) else { return Self::default() };
+            let mut settled = true;
+            for (pc, store) in stores.iter_mut().enumerate() {
+                if *store && !result.sites.contains_key(&pc) && !(context.taken)(pc) {
+                    *store = false;
+                    settled = false;
+                }
+            }
+            if settled { return result; }
+        }
+    }
+
+    /// `stores` read the native local. Every other effect reads the frame.
+    fn attempt(p: &Program, f: &Function, a: &Analysis, context: &Context<'_>, stores: &[bool]) -> Option<Self> {
+        let mut result = Self::default();
+        let n = f.blocks.len();
         let managed: Vec<_> = (0..n).map(|pc| !stores[pc] && (!a.pure[pc] || matches!(f.blocks[pc].operation,
             Operation::Call { .. } | Operation::Value { opcode: 70, .. }))).collect();
         let mut sites = BTreeMap::new();
         for pc in 0..n {
             if let Some(site) = access(f, a, pc).filter(|_| !(context.taken)(pc)) { sites.insert(pc, site); }
         }
-        if sites.is_empty() { return result; }
-        let (Some(managed), Some(boxed)) = (NativeUses::new(f, &managed), NativeUses::new(f, &stores)) else {
-            return result;
-        };
+        if sites.is_empty() { return None; }
+        let (managed, boxed) = (NativeUses::new(f, &managed)?, NativeUses::new(f, stores)?);
         let publish = |pc: usize, value: usize| managed.needs(pc + 1, value) || a.suspends && (context.restored)(value);
         sites.retain(|&pc, &mut (value, _, _, store)| store || value >= f.arity
             && verified_kind(f, value) == Some(a.kinds[value])
             && (!publish(pc, value) || context.layout.is_some()));
 
-        let Some(incoming) = flow(f, a, &sites) else { return result };
-        let Some(webs) = webs(f, &sites, &incoming) else { return result };
-        for (leader, members) in webs {
+        let incoming = flow(f, a, &sites)?;
+        for (leader, members) in webs(f, &sites, &incoming)? {
             let Some((layout, offsets)) = witness(p, &sites, &members) else { continue };
             debug_assert!(members.contains(&leader));
             for (&pc, offset) in members.iter().zip(offsets) {
@@ -178,7 +194,7 @@ impl Views {
                 .filter(|&r| has(&killed, r) || state.held(r) == Held::No).collect();
             if !row.is_empty() { result.resets.insert(start, row); }
         }
-        result
+        Some(result)
     }
 
     pub(super) fn entry(&self, out: &mut String) {

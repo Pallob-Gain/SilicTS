@@ -344,6 +344,11 @@ position in the effect order. A null view selects the checked operation,
 which reports the original failure. The D7 trial build does not use views,
 because a loaned receiver does not own its record.
 
+A value loaded through a view can stay out of the frame only while each of its
+consumers reads the native copy. A store consumes that copy when it has a view
+or a loop lease of its own. A store into a record with a string or another
+traced field has neither and reads the frame, so the load writes its slot first.
+
 The expected layout comes from the constants which declare every accessed
 field. It is a hint. Only the runtime comparison permits an access.
 

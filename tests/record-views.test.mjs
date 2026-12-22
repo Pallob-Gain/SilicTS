@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { compareTyped } from './typed-executors.mjs';
 
 const views = ir => (ir.match(/call ptr @uvm_aot_record_view\(/g) ?? []).length;
+const checkedStores = ir => (ir.match(/call i32 @uvm_aot_field_set\(/g) ?? []).length;
 const direct = ir => (ir.match(/^view_fast_\d+:/gm) ?? []).length;
 
 test('one view serves every field width of a fetched record', { timeout: 300000 }, async t => {
@@ -145,5 +146,120 @@ function* walk(): Generator<int, void, void> {
 for (const v of walk()) console.log(v);
 `, ['1', '8', '2', '10', '3', '12'], ir => {
 		assert.ok(direct(ir) >= 2);
+	});
+});
+
+// No all-scalar layout declares these destinations. Their store keeps the
+// ordinary helper, which reads the frame instead of the native local.
+test('a store into a record with a string field sees the first view read', { timeout: 300000 }, async t => {
+	await compareTyped(t, `
+class Point { x: int; constructor(x: int) { this.x = x; } }
+class Total { name: string; total: int; constructor(name: string, total: int) { this.name = name; this.total = total; } }
+const sum = new Total('sum', 0);
+const list: Point[] = [];
+function run(count: int): void {
+	for (let i = 0; i < count; i++) list.push(new Point(i + 100));
+	for (let i = 0; i < count; i++) { const p = list[i]; sum.total = p.x; }
+	console.log(sum.name, sum.total);
+}
+run(7);
+`, ['sum 106'], ir => {
+		assert.ok(direct(ir) >= 1, 'keep the direct read');
+		assert.ok(checkedStores(ir) >= 1);
+	});
+});
+
+test('stores with and without a view share one record read', { timeout: 300000 }, async t => {
+	await compareTyped(t, `
+class Left { x: int; y: int; constructor(x: int, y: int) { this.x = x; this.y = y; } }
+class Right { z: f64; x: int; constructor(z: f64, x: int) { this.z = z; this.x = x; } }
+class Named { name: string; total: int; constructor(name: string) { this.name = name; this.total = 0; } }
+class Wide { n: int; w: f64; big: i64; on: boolean;
+	constructor(n: int, w: f64, big: i64, on: boolean) { this.n = n; this.w = w; this.big = big; this.on = on; } }
+class Mixed { name: string; count: int; real: f64; long: i64; flag: boolean;
+	constructor(name: string, count: int, real: f64, long: i64, flag: boolean) {
+		this.name = name; this.count = count; this.real = real; this.long = long; this.flag = flag; } }
+const named = new Named('kept');
+function union(count: int): void {
+	const list: (Left | Right)[] = [];
+	for (let i = 0; i < count; i++) {
+		if (i % 3 === 0) list.push(new Right(0.5, 500 + i)); else list.push(new Left(100 + i, 1));
+	}
+	for (let i = 0; i < count; i++) { const p = list[i]; named.total = p.x; console.log(named.total); }
+	console.log(named.name);
+}
+const mixed = new Mixed('mixed', 0, 0, i64(0), false);
+function both(count: int): void {
+	const list: Wide[] = [];
+	for (let i = 0; i < count; i++) list.push(new Wide(i * 7 + 1, f64(i) / 4 + 0.125, i64(i + 1) * i64('5000000000'), i % 2 === 1));
+	for (let i = 0; i < count; i++) {
+		const p = list[i], q = list[(i + 2) % count];
+		if (i > 0) { mixed.count = p.n; mixed.real = p.w; mixed.long = p.big; mixed.flag = p.on; }
+		q.n = p.n; q.w = p.w; q.big = p.big; q.on = p.on;
+		console.log(mixed.name, mixed.count, mixed.real, mixed.long, mixed.flag);
+		mixed.count = q.n += 3;
+	}
+	console.log(mixed.count);
+}
+union(7);
+both(3);
+`, ['500', '101', '102', '503', '104', '105', '506', 'kept',
+		'mixed 0 0 0 false', 'mixed 8 0.375 10000000000 true', 'mixed 4 0.125 5000000000 false', '7'], ir => {
+		assert.ok(direct(ir) >= 9, 'keep the direct reads and stores');
+		assert.ok(checkedStores(ir) >= 5, 'mixed records keep the helper');
+	});
+});
+
+test('a handler stores a view read which only the native code held', { timeout: 300000 }, async t => {
+	await compareTyped(t, `
+class Point { x: int; r: f32; constructor(x: int, r: f32) { this.x = x; this.r = r; } }
+class Last { name: string; at: int; gain: f32; constructor(name: string, at: int, gain: f32) { this.name = name; this.at = at; this.gain = gain; } }
+const last = new Last('last', -1, f32(0));
+function run(count: int): void {
+	const list: Point[] = [];
+	for (let i = 0; i < count; i++) list.push(new Point(i + 40, f32(i) * f32(0.5)));
+	for (let i = 0; i < count; i++) {
+		const p = list[i];
+		const twice = p.x * 2;
+		try {
+			last.gain = p.r;
+			if (i % 2 === 1) throw new Error('odd');
+			last.at = p.x;
+		} catch (error) { last.at = twice; last.gain = p.r; }
+		console.log(last.name, last.at, last.gain);
+	}
+}
+run(4);
+`, ['last 40 0', 'last 82 0.5', 'last 42 1', 'last 86 1.5'], ir => {
+		assert.ok(direct(ir) >= 2, 'keep the direct reads');
+		assert.ok(checkedStores(ir) >= 3);
+	});
+});
+
+test('a suspended function stores a view read into a record with a string', { timeout: 300000 }, async t => {
+	await compareTyped(t, `
+class Point { x: int; constructor(x: int) { this.x = x; } }
+class Last { name: string; at: int; constructor(name: string) { this.name = name; this.at = -1; } }
+async function run(count: int): Promise<void> {
+	const last = new Last('last');
+	const list: Point[] = [];
+	for (let i = 0; i < count; i++) list.push(new Point(i + 40));
+	for (let i = 0; i < count; i++) {
+		const p = list[i];
+		const x = p.x;
+		last.at = x;
+		console.log(last.at);
+		const y = p.x + 1;
+		const more = await Promise.resolve(i32(2));
+		last.at = x + more;
+		console.log(last.at, y);
+		last.at = p.x;
+	}
+	console.log(last.name, last.at);
+}
+await run(3);
+`, ['40', '42 41', '41', '43 42', '42', '44 43', 'last 42'], ir => {
+		assert.ok(direct(ir) >= 1);
+		assert.ok(checkedStores(ir) >= 3);
 	});
 });
