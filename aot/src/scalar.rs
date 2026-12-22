@@ -3072,7 +3072,7 @@ impl Analysis {
             if let Operation::Value { opcode, a, .. } = block.operation {
                 deferred[block.pc] |= kinds[a] == clock_kind(function, opcode)
                     && function.clock_binding(block.operation).is_some();
-                deferred[block.pc] |= native_strings && kinds[a].native()
+                deferred[block.pc] |= native_strings && kinds[a].native() && !pure[block.pc]
                     && strings::read(function, block.operation).is_some();
             }
         }

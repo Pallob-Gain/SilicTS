@@ -25,9 +25,13 @@ pub(super) fn sref(out: &mut String, prefix: &str, slot: &str, xtensa: bool) -> 
     format!("%{prefix}_sref")
 }
 
+/// The operands of an equality whose slot tag is still unknown.
+#[derive(Clone, Copy)]
+pub(super) enum Guard { None, Left, Right, Both }
+
 #[derive(Clone, Copy)]
 pub(super) enum Read {
-    Equal { left: usize, right: usize, guard: Option<usize> },
+    Equal { left: usize, right: usize, guard: Guard },
     Length { input: usize, poll: bool, machine: bool },
 }
 
@@ -38,11 +42,14 @@ pub(super) fn read(function: &Function, op: Operation) -> Option<Read> {
     let tag = |r: usize| function.verified_tags.get(r).copied().flatten();
     let machine = function.bindings.machine_numbers;
     match op {
-        Operation::Value { opcode: 9, b, c, .. } => {
+        Operation::Value { opcode: 9, a, b, c } => {
             let guard = match (tag(b), tag(c)) {
-                (Some(3), Some(3)) => None,
-                (Some(3), None) => Some(c),
-                (None, Some(3)) => Some(b),
+                (Some(3), Some(3)) => Guard::None,
+                (Some(3), None) => Guard::Right,
+                (None, Some(3)) => Guard::Left,
+                // Values read from arrays, fields and closures arrive
+                // without a proof. Two tag loads select the same comparison.
+                (None, None) if machine && tag(a) == Some(2) => Guard::Both,
                 _ => return None,
             };
             Some(Read::Equal { left: b, right: c, guard })
@@ -71,8 +78,18 @@ impl Read {
                 let y = format!("eq_r_{pc}");
                 let a = slot(out, &x, left, xtensa);
                 let b = slot(out, &y, right, xtensa);
-                if let Some(reg) = guard {
-                    let dynamic = if reg == left { &a } else { &b };
+                let dynamic = match guard {
+                    Guard::None => None,
+                    Guard::Left => Some(&a),
+                    Guard::Right | Guard::Both => Some(&b),
+                };
+                if let Some(dynamic) = dynamic {
+                    if matches!(guard, Guard::Both) {
+                        writeln!(out, "  %eq_first_{pc} = load i8, ptr {a}, align 1
+  %eq_text_{pc} = icmp eq i8 %eq_first_{pc}, 3
+  br i1 %eq_text_{pc}, label %eq_second_{pc}, label %eq_other_{pc}
+eq_second_{pc}:").unwrap();
+                    }
                     writeln!(out, "  %eq_tag_{pc} = load i8, ptr {dynamic}, align 1
   %eq_string_{pc} = icmp eq i8 %eq_tag_{pc}, 3
   br i1 %eq_string_{pc}, label %eq_fast_{pc}, label %eq_other_{pc}
@@ -266,6 +283,45 @@ mod tests {
             assert_eq!(ir.matches("store i32 0, ptr %position_pc").count(), 1);
             assert!(!ir.contains("guard_fallback"));
             assert!(ir.contains("store i1 %eq_done_0, ptr %r2"));
+        }
+    }
+
+    #[test]
+    fn two_unproven_operands_compare_directly_only_when_both_are_strings() {
+        use Operation::*;
+        let build = |tags: &[Option<u8>], machine: bool| {
+            let mut p = fixture(vec![
+                Value { opcode: 9, a: 2, b: 0, c: 1 },
+                Branch { register: 2, when_false: 3 },
+                Return { register: 0 },
+                Return { register: 1 },
+            ], tags, 2);
+            p.functions[0].bindings.machine_numbers = machine;
+            p
+        };
+        for (width, features) in [(4, 0), (8, BIGINT)] {
+            for fast_only in [false, true] {
+                let ir = linked(&build(&[None, None, Some(2)], true), width, features, fast_only);
+                // Neither payload is addressed before both tags have matched.
+                let first = ir.find("load i8, ptr %eq_l_0_slot").unwrap();
+                let second = ir.find("load i8, ptr %eq_r_0_slot").unwrap();
+                assert!(first < second && second < ir.find("%eq_l_0_sref =").unwrap());
+                assert_eq!(ir.matches("label %eq_other_0").count(), 2);
+                assert_eq!(ir.matches("call i32 @uvm_aot_eq(").count(), 1);
+                assert_eq!(ir.matches("call i32 @uvm_str_eq(").count(), 1);
+                assert!(ir.contains("store i1 %eq_done_0, ptr %r2"));
+                assert!(!ir.contains("@uvm_aot_condition("));
+            }
+        }
+        for (tags, machine) in [
+            ([None, None, None], true),         // shared destination
+            ([None, None, Some(2)], false),     // older numeric model
+            ([None, Some(4), Some(2)], true),   // comparison with null
+            ([Some(0), None, Some(2)], true),   // no such representation
+        ] {
+            let ir = linked(&build(&tags, machine), 4, 0, true);
+            assert!(!ir.contains("@uvm_str_eq("), "{tags:?}");
+            assert!(ir.contains("call i32 @uvm_aot_eq("), "{tags:?}");
         }
     }
 
