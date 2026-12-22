@@ -157,7 +157,7 @@ test('parity requires the live capture and an unmodified, successful, restored s
 	save('session', seal);
 	assert.deepEqual(analyze(c, dir).workloadMemory.widgets.candidate,
 		{ samples: 2, minInternalFree: 61, minStackFree: 31, minSampledPsramFree: 640, finalInternalFree: 88,
-			minSampledLargestBlock: 48, threadStacks: {} });
+			minSampledLargestBlock: 48, minTouchStackFree: null });
 	writeFileSync(join(dir, 'widgets-1.bin'), 'tampered');
 	assert.throws(() => ownershipParity(c, dir, image, bytes), /Capture changed/);
 	writeFileSync(join(dir, 'widgets-1.bin'), snapshots);

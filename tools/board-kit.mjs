@@ -14,7 +14,7 @@ import { analyzeReference, parseReferenceId, referenceFloors, referenceJobs } fr
 import { accountingJobs, analyzeCounts } from './board-kit-counts.mjs';
 import { analyzeNg3, ng3Jobs } from './board-kit-ng3.mjs';
 import { analyzeNg4, ng4Job } from './board-kit-ng4.mjs';
-import { analyzeProfile, diagnosticJob, missedRefills, workloadMemory } from './board-kit-profile.mjs';
+import { analyzeProfile, diagnosticJob, workloadMemory } from './board-kit-profile.mjs';
 import { uploadFirmware } from './upload-firmware.mjs';
 import { withHostLock } from './host-lock.mjs';
 import { decodeOutput } from './protocol.mjs';
@@ -235,13 +235,12 @@ export function analyze(config, dir, separate) {
 			requireKit(seal.images[name].binary === record.binary, 'Workload capture belongs to another image');
 			checkNavigation(bytes, work.capture);
 			return { memory: work.capture.profileIntervalMs ? workloadMemory(bytes) : undefined,
-				applicationBytes: seal.images[name].applicationBytes, missedRefills: seal.images[name].audio ? missedRefills(bytes) : undefined };
+				applicationBytes: seal.images[name].applicationBytes };
 		});
 		const [control, candidate] = pair;
 		if (work.capture.profileIntervalMs)
 			report.workloadMemory[work.name] = { control: control.memory, candidate: candidate.memory };
-		report.workloads[work.name] = Object.fromEntries(['applicationBytes', 'missedRefills']
-			.map(key => [key, { control: control[key], candidate: candidate[key] }]));
+		report.workloads[work.name] = { applicationBytes: { control: control.applicationBytes, candidate: candidate.applicationBytes } };
 	}
 	report.controls = {};
 	for (const { name, id, entry, standalone, ng3, ng4, accounting, reference } of probes) {

@@ -134,15 +134,15 @@ export async function imageRecord(folder, spec) {
 	requireKit(flash.some(s => s.offset === 0x10000 && s.hash === sha256(binary)), 'Application segment differs from firmware.bin');
 	return { version: 1, spec, package: map.packageSha256, binary: sha256(binary), firmware: sha256(json),
 		sourceMap: sha256(sourceMap), flash, cacheKiB: firmware.buildOptions.performance.instructionCacheKiB,
-		trial: firmware.asyncHotPathTrial ?? null, applicationBytes: binary.length, audio: firmware.features?.audio === true,
+		trial: firmware.asyncHotPathTrial ?? null, applicationBytes: binary.length,
 		...(ownershipImage(spec) ? { ownershipAudit: firmware.ownershipAudit } : {}) };
 }
 
 export async function checkImage(folder, spec) {
 	const record = readJson(existing(folder, 'image.json'));
 	const measured = await imageRecord(folder, spec);
-	// Images frozen before these fields were recorded remain valid.
-	for (const field of ['applicationBytes', 'audio']) if (record[field] === undefined) delete measured[field];
+	// Images frozen before their size was recorded remain valid.
+	if (record.applicationBytes === undefined) delete measured.applicationBytes;
 	requireKit(JSON.stringify(record) === JSON.stringify(measured), 'Board image or build configuration changed after verification');
 	return measured;
 }

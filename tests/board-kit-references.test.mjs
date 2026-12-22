@@ -186,10 +186,9 @@ function session(t, references, extra, suites = []) {
 		record(batch.name + '-' + i, name, suite(batch.name, i === 0 || i === 3 ? 4 : 2));
 	const memory = (free, largest) => 'console.info: Physical memory bytes: internal_free=' + free + ' largest=' + largest +
 		' minimum=' + free + ' psram_free=900 main_stack_min_free=70\n';
-	record('timers-0', work.images[0], memory(500, 300) + memory(480, 280), { applicationBytes: 1000, audio: false });
-	record('timers-1', work.images[1], memory(510, 310) + 'console.info: Network worker 0 minimum free stack=640 bytes of 4096\n' +
-		'console.warn: PCM TX missed 2 descriptor refills during playback\nD (9) thread: Finished fn=7 stack=4096 minimum free=1200\n' +
-		'console.warn: PCM TX missed 3 descriptor refills during playback\n' + memory(490, 290), { applicationBytes: 900, audio: true });
+	const touch = bytes => 'console.info: Touch worker minimum_free_stack_bytes=' + bytes + '\n';
+	record('timers-0', work.images[0], memory(500, 300) + memory(480, 280), { applicationBytes: 1000 });
+	record('timers-1', work.images[1], memory(510, 310) + touch(1200) + memory(490, 290) + touch(1184), { applicationBytes: 900 });
 	for (const job of probes) record(job.id, job.name, job.reference?.startsWith('async') ?
 		capture('async', job.reference.slice('async-'.length), () => 48) : dispatch(job.reference));
 	writeFileSync(join(dir, 'session.json'), JSON.stringify(seal));
@@ -220,15 +219,20 @@ test('a session fills suite and control columns from its own references', t => {
 	assert.deepEqual(report.references.ids, ['async-c', 'async-cpp-int', 'async-cpp-double', 'dispatch-c', 'dispatch-cpp-int', 'dispatch-cpp-double']);
 	for (const column of ['c', 'cppInt', 'cppDouble'])
 		assert.deepEqual(report.suites[0].cases['async-first-us'].floors[column], { control: 20, candidate: 10 });
-	assert.deepEqual({ ...report.workloads }, { timers: { applicationBytes: { control: 1000, candidate: 900 },
-		missedRefills: { control: undefined, candidate: 5 } } });
+	assert.deepEqual({ ...report.workloads }, { timers: { applicationBytes: { control: 1000, candidate: 900 } } });
+	assert.equal(report.workloadMemory.timers.control.minTouchStackFree, null);
 	assert.deepEqual(report.workloadMemory.timers.candidate, { samples: 2, minInternalFree: 490, minStackFree: 70,
 		minSampledPsramFree: 900, finalInternalFree: 490, minSampledLargestBlock: 290,
-		threadStacks: { 'network 0': 640, 'thread 7': 1200 } });
+		minTouchStackFree: 1184 });
 	const text = renderReport(report);
 	assert.match(text, /\| dispatch \| message-dispatch-if \| 1 \| 4 \| 4 \| 4 \|/);
-	assert.match(text, /\| timers \| 1000 → 900 \| — → 5 \|/);
-	assert.match(text, /network 0 — → 640, thread 7 — → 1200/);
+	assert.match(text, /^\| timers \| 1000 → 900 \|$/m);
+	assert.match(text, /\| 280 → 290 \| — → 1184 \|$/m);
+	// An image frozen by an older kit has no size. That is no measurement of zero or none.
+	const file = join(dir, 'session.json'), seal = JSON.parse(readFileSync(file, 'utf8'));
+	delete seal.images['work-timers-control'].applicationBytes;
+	writeFileSync(file, JSON.stringify(seal));
+	assert.match(renderReport(analyze(config, dir)), /^\| timers \| not recorded → 900 \|$/m);
 	assert.throws(() => analyze(config, dir, {}), /already has its own/);
 });
 
