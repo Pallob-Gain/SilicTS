@@ -48,6 +48,7 @@ for (const name of Object.keys(referenceControls)) for (const variant of Object.
 		const result = spawnSync(build(name, variant), { windowsHide: true, timeout: 30000 });
 		assert.equal(result.status, 0, String(result.stdout).slice(-200));
 		assert.deepEqual(Object.keys(analyzeControl(result.stdout, name).cases), controlJob(name).capture.cases);
+		assert.deepEqual(String(result.stdout).match(/^REFERENCE .*$/gm).map(line => line.trim()), ['REFERENCE ' + name + ' ' + variant]);
 	});
 
 test('reference case lists match the pinned SilicTS sources', () => {

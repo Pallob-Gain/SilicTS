@@ -112,7 +112,7 @@ test('reference images record the effective compiler flags and every included so
 		assert.throws(() => checkReferenceCommand(command(extra), flags), /disagrees/, extra);
 	assert.throws(() => checkReferenceCommand(command(''), referenceFlags('extended', 'cpp-int')), /disagrees/);
 	assert.deepEqual(Object.keys(await referenceSources('extended', 'c')),
-		['device.inc', 'extended.c', 'extended.inc', 'floor.h', 'json.inc', 'reference_main.c', 'turns.inc']);
+		['device.inc', 'extended.c', 'extended.inc', 'floor.h', 'json.inc', 'label.h', 'reference_main.c', 'turns.inc']);
 	const upload = readFileSync(new URL('../tools/upload-firmware.mjs', import.meta.url), 'utf8');
 	assert.match(upload, /'reference-firmware\.mjs', 'verifyReference'/);
 });
@@ -151,10 +151,21 @@ function session(t, references) {
 }
 
 function dispatch(reference) {
-	return Array.from({ length: 27 }, (_, i) => ['message-dispatch-if', 'message-dispatch-switch'].map(key =>
+	const label = reference ? 'REFERENCE dispatch ' + reference.slice('dispatch-'.length) + '\n' : '';
+	return label + Array.from({ length: 27 }, (_, i) => ['message-dispatch-if', 'message-dispatch-switch'].map(key =>
 		'BENCH ' + (i + 1) + ' ' + key + ' 1\n' + (reference ? 'CYC ' + (i + 1) + ' ' + key + ' 60\n' : '') +
 		'CHECK ' + (i + 1) + ' ' + key + ' 31968\n').join('') + 'ROUNDEND ' + (i + 1) + '\n').join('');
 }
+
+test('a control reference needs exactly one label of its own variant', () => {
+	const text = dispatch('dispatch-cpp-double');
+	assert.equal(analyzeReference(text, 'dispatch-cpp-double').cases['message-dispatch-if'].cycles, 60);
+	assert.throws(() => analyzeReference(text, 'dispatch-c'), /another reference/);
+	const label = text.slice(0, text.indexOf('\n') + 1);
+	// Without its first line the capture fits every variant.
+	for (const bad of [text.slice(label.length), label + text, text.replace(label, 'REFERENCE dispatch\n')])
+		for (const id of ['dispatch-c', 'dispatch-cpp-double']) assert.throws(() => analyzeReference(bad, id), /label/);
+});
 
 test('a session fills suite and control columns from its own references', t => {
 	const { config, dir } = session(t, ['async', 'dispatch']);

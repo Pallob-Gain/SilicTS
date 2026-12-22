@@ -120,8 +120,10 @@ export function analyzeReference(bytes, id) {
 	const { name, variant } = parseReferenceId(id);
 	if (Object.hasOwn(referenceSuites, name)) return readReference(bytes, name, variant);
 	const run = analyzeControl(bytes, name), text = Buffer.from(bytes).toString('utf8');
+	// All variants print the same results. Only the label tells them apart.
 	const label = [...text.matchAll(/\bREFERENCE ([^\r\n]+)/g)].map(match => match[1].trim());
-	if (label.length > 1 || (label.length && label[0] !== name + ' ' + variant)) throw new Error('Capture belongs to another reference');
+	if (label.length !== 1 || label[0] !== name + ' ' + variant)
+		throw new Error('Capture belongs to another reference or lacks its label. Expected REFERENCE ' + name + ' ' + variant);
 	if (!/\bCYC 27 /.test(text)) throw new Error('Reference ' + id + ' has no cycle counts');
 	return run;
 }

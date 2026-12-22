@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "label.h"
 
 #ifdef ESP_PLATFORM
 #include "esp_timer.h"
@@ -118,6 +119,7 @@ void app_main(void) {
 #else
 int main(void) {
 #endif
+	print_label("strings");
 	for (int round = 1; round <= 27; ++round) {
 		comparisons(round);
 		builder(round);

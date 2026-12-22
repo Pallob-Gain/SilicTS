@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "label.h"
 
 #ifdef ESP_PLATFORM
 #include "esp_timer.h"
@@ -163,6 +164,7 @@ int main(void) {
 	static const int budgets[] = {2000, 4000, 8000, 16000};
 	static const int sizes[] = {8, 64, 256};
 	static const int lengths[] = {4, 16, 256};
+	print_label("vary");
 	for (int round = 1; round <= 27; ++round) {
 		const int phase = (round - 1) % 3, slot = (round - 1) % 4;
 		stack_test(round, depths[slot]);

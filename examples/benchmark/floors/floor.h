@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "label.h"
 
 #ifdef ESP_PLATFORM
 #include "esp_timer.h"
@@ -129,14 +130,6 @@ static const char *suite(void);
 static void prepare(void);
 static void run_round(int round);
 
-#ifndef __cplusplus
-#define LANGUAGE "c"
-#elif defined(DOUBLE_NUMBERS)
-#define LANGUAGE "cpp-double"
-#else
-#define LANGUAGE "cpp-int"
-#endif
-
 #ifdef ESP_PLATFORM
 #ifdef __cplusplus
 extern "C"
@@ -145,7 +138,7 @@ void app_main(void) {
 #else
 int main(void) {
 #endif
-	printf("REFERENCE %s %s\n", suite(), LANGUAGE);
+	print_label(suite());
 	prepare();
 	for (int round = 1; round <= ROUNDS; ++round) {
 		run_round(round);

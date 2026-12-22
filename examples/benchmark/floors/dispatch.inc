@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include "label.h"
 #ifdef ESP_PLATFORM
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -106,6 +107,7 @@ int main(void) {
 	};
 	message_t messages[16];
 	for (int i = 0; i < 16; ++i) prepare(&messages[i], keys[i]);
+	print_label("dispatch");
 	for (int round = 1; round <= 27; ++round) {
 		measure(messages, round, 0);
 		measure(messages, round, 1);
