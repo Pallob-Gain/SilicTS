@@ -2,7 +2,7 @@
 
 # JSON comparisons
 
-[The standalone benchmark](../json.ts) and [json.c](json.c) run 27 rounds over the same messages. Use rounds 2–26 for medians and verify all eight `CHECK` values per round before comparing `BENCH` microseconds or board `CYC` samples.
+[The standalone benchmark](../json.ts) and [json.c](json.c) run 27 rounds over the same messages. Use rounds 2 to 26 for medians and verify all eight `CHECK` values per round before comparing `BENCH` microseconds or board `CYC` samples.
 
 Build [json.c](json.c) as a separate ESP-IDF application with `-std=gnu11 -O2`, the generated `sdkconfig` of the speed firmware and `-O2` for the heap component. A desktop C11 build verifies checksums only.
 
