@@ -4316,7 +4316,7 @@ mod tests {
     #[test]
     fn shared_text_unchanged_operations_keep_the_same_storage() {
         let mut r = Registry::default();
-        for input in ["plain", "a\u{1f600}\u{e9}"] {
+        for input in ["plain text", "a\u{1f600}\u{e9}"] {
             let value = s(input);
             for (op, args) in [
                 (36, vec![value.clone()]),

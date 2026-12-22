@@ -270,13 +270,13 @@ mod tests {
             .is_err());
         assert_eq!(registry.allocations, allocations);
         assert_eq!(registry.storage_bytes(), before);
-        let source = Value::String("abc".into());
+        let source = Value::String("abcdefgh".into());
         let result = registry
             .regexp_operation(194, &[&value, &source], 0, || Ok(()))
             .unwrap();
         assert_eq!(get(&result, "index").unwrap(), Value::from(0i32));
         let retained = get(&result, "input").unwrap();
-        assert_eq!(retained, Value::String("abc".into()));
+        assert_eq!(retained, source);
         assert_eq!(
             string(&retained).unwrap().as_ptr(),
             string(&source).unwrap().as_ptr()
