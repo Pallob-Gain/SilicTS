@@ -471,7 +471,11 @@ export class ControlFlowLanguage {
 		const direct = cursor?.key === 'entries' && !collection.entryPattern(node) ? undefined : cursor;
 		const dense = direct?.kind ?? lists?.listLoops.get(node);
 		fn.scopes.push(new Map());
-		const source=fn.expression(direct?.receiver ?? node.expression);
+		const synchronous = collection.compact && !isIn && !awaiting;
+		// A keys(), values() or entries() call written in the loop head has
+		// no other reader. Its receiver and mode start the same cursor.
+		const table = synchronous && !direct && collection.tableLoop(node, target => this.immutableOrigin(target));
+		const source=fn.expression(direct?.receiver ?? table?.receiver ?? node.expression);
 		let record,start,value,exits,tail,indexing,pair,scalarItem,reduce;
 		const range = !isIn && !direct && this.compiler.generatorLanguage.rangeLoop(fn, node, source);
 		const privateIterator = protocol.privateLoops.get(node);
@@ -519,9 +523,7 @@ export class ControlFlowLanguage {
 			fn.patch(enter);
 		} else if(indexed)({record,start,value,exits,tail,indexing}=this.arrayLoop(fn,source,node,type));
 		else{
-			const synchronous=collection.compact&&!isIn&&!awaiting;
-			const table=synchronous&&collection.tableLoop(node,target=>this.immutableOrigin(target));
-			record=isIn||table?{iterator:collection.iterator(fn,source,isIn?4:0,node),builtin:true,awaiting:false}:
+			record=isIn||table?{iterator:collection.iterator(fn,source,isIn?4:table.mode,node),builtin:true,awaiting:false}:
 				protocol.prepare(fn,source,node,awaiting,type);
 			const cursor=synchronous&&record.builtin;
 			const pattern=table?.entries&&collection.entryPattern(node);
@@ -530,7 +532,21 @@ export class ControlFlowLanguage {
 				isIn?collection.next(fn,record.iterator,node):protocol.next(fn,record,node);
 			const enter=fn.emit(OP.JUMP_FALSE,step.done);exits=[fn.emit(OP.JUMP)];fn.patch(enter);
 			value=isIn?collection.value(fn,step.result,node):protocol.value(fn,step,node);
-			if(pattern)pair=[value,collection.op(fn,COLLECTION.CURSOR_VALUE,[record.iterator],node)];
+			if(pattern)pair=pattern.elements.length<2?[value]:[value,collection.op(fn,COLLECTION.CURSOR_VALUE,[record.iterator],node)];
+			if (table && this.compiler.machine && ts.isVariableDeclarationList(node.initializer)) {
+				// Every write to this table was converted to its declared
+				// scalar types. Check the row once, so its uses stay native.
+				const check = (input, target) => {
+					const type = this.compiler.machine.report.kinds.get(target.name);
+					// A nullish member has no scalar kind of its own.
+					if (!type || this.compiler.checker.getTypeAtLocation(target.name).isUnion()) return input;
+					const kind = this.compiler.machine.kind(type), checked = fn.register(target);
+					fn.emit(OP.UNBOX, checked, input, kind ? REP.U8 + kind - 1 : REP.NUMBER, target);
+					return checked;
+				};
+				if (pattern) pair = pair.map((input, index) => check(input, pattern.elements[index]));
+				else value = check(value, node.initializer.declarations[0]);
+			}
 		}
 		const loop=this.loopScope(fn,node);fn.loops.push(loop);
 		const body=()=>{

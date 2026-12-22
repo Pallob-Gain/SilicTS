@@ -49,7 +49,7 @@ export function writeJson(file, value) {
 	writeFileSync(file, JSON.stringify(value, null, '\t') + '\n', { flag: 'wx' });
 }
 
-const sourcePattern = /^examples\/(?:benchmark\/(?:main|extended|async|numeric|async-handoff|async-controls|async-calls|async-native|vary|strings|dispatch|json-rows|records|typed-memory|json-stringify|json|ownership|ng3-internal|ng3-psram|ng4-soak)\.ts|(?:widgets|display|smart-hub|timers|buffer)\/main\.ts|music\/silent\.tsx)$/;
+const sourcePattern = /^examples\/(?:benchmark\/(?:main|extended|async|numeric|async-handoff|async-controls|async-calls|async-native|vary|strings|dispatch|json-rows|records|typed-memory|json-stringify|json|ownership|ng3-internal|ng3-psram|ng4-soak|keys|growth|growth-memory)\.ts|(?:widgets|display|smart-hub|timers|buffer)\/main\.ts|music\/silent\.tsx)$/;
 export function validateSource(source, reference) {
 	if (reference !== undefined) {
 		const { name, variant } = parseReferenceId(reference);

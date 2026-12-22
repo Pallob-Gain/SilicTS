@@ -1400,6 +1400,10 @@ export function machineExpressions(validator, declarations, options) {
 				}
 			}
 		}
+		// Both halves of a table entry have the width their uses see.
+		if (ts.isBindingElement(node) && ts.isIdentifier(node.name) && !node.initializer && !node.dotDotDotToken &&
+			ts.isArrayBindingPattern(node.parent) && ts.isVariableDeclaration(node.parent.parent) &&
+			ts.isForOfStatement(node.parent.parent.parent.parent)) record(node.name, binding(node) ?? annotated(typeAt(node.name)));
 		if (ts.isVariableDeclaration(node) || ts.isParameter(node) || ts.isPropertyDeclaration(node)) {
 			if (!ts.isIdentifier(node.name)) return;
 			const target = binding(node);

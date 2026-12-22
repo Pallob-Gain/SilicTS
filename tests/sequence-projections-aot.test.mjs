@@ -12,12 +12,13 @@ test('numeric cursors preserve division, remainder and unary minus across privat
 			for (const [k,v] of table) total += k / v;
 			for (const [k,v] of table) total += k % v;
 			const cursor = table.values();
+			let negated: f64 = table.keys().next().value ?? 0;
 			while (true) {
 				const step = cursor.next();
 				if (step.done) break;
-				total += -step.value;
+				negated += -step.value;
 			}
-			console.log(total);
+			console.log(total + negated);
 		}
 		cursorNumbers();
 		function numericViews() {
@@ -29,8 +30,10 @@ test('numeric cursors preserve division, remainder and unary minus across privat
 			console.log(p.map((v, i, a) => a[i] - u32(1)).join(','));
 		}
 		numericViews();
-	`, ['2.5', '181', '4294967295,0,1'], ir => {
-		assert.match(ir, /fdiv double %item_\d+_0, %item_\d+_1/);
-		assert.match(ir, /frem double %item_\d+_0, %item_\d+_1/);
+	`, ['11.5', '181', '4294967295,0,1'], ir => {
+		// The closed loops read borrowed rows and keep their arithmetic native.
+		assert.equal(ir.match(/call ptr @uvm_aot_table_rows\(/g).length, 2);
+		assert.match(ir, /fdiv double/);
+		assert.match(ir, /frem double/);
 		assert.match(ir, /fneg double %item_\d+_0/);
 	}));

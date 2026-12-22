@@ -1,6 +1,7 @@
 // SilicTS numeric lookup register proofs. Project license not selected.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { compileSource } from '../compiler/index.mjs';
 import { OP } from '../compiler/opcodes.mjs';
 import { allocateRegisters } from '../compiler/registers.mjs';
 import { registerRepresentations, REP } from '../compiler/types.mjs';
@@ -46,4 +47,20 @@ test('clock samples share a register class independent of unrelated opaque reads
 	assert.equal(fn.instructions[2][1], fn.instructions[5][1]);
 	assert.notEqual(fn.instructions[2][1], fn.instructions[7][1]);
 	assert.notEqual(fn.instructions[3][1], fn.instructions[7][1]);
+});
+
+test('one function or module body can hold 60 traversals of any kind', () => {
+	const loops = {
+		pairs: ['m: Map<int, int>', 'new Map<int, int>()', 'for (const [k, v] of m) t += k * v;'],
+		values: ['m: Map<int, f64>', 'new Map<int, f64>()', 'for (const v of m.values()) if (v > 0) t++;'],
+		words: ['m: Map<string, int>', 'new Map<string, int>()', 'for (const [k, v] of m) t += k.length * v;'],
+		members: ['m: Set<int>', 'new Set<int>()', 'for (const v of m) t += v;'],
+		list: ['m: int[]', '[1]', 'for (const v of m) t += v;'],
+		counted: ['m: int[]', '[1]', 'for (let i: int = 0; i < m.length; i++) t += m[i];'],
+	};
+	for (const [name, [parameter, value, loop]] of Object.entries(loops)) {
+		const body = 'let t: int = 0;\n' + (loop + '\n').repeat(60);
+		compileSource(`function f(${parameter}): int { ${body} return t; }\nconsole.log(f(${value}));`, { fileName: name + '.ts' });
+		compileSource(`const ${parameter} = ${value};\n${body}console.log(t);`, { fileName: name + '-module.ts' });
+	}
 });

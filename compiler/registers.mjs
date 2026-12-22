@@ -26,6 +26,7 @@ import { MACHINE_OP, MACHINE_PACKAGE_VERSION, RECORD_REP, checkMachineOperands, 
 import { insertPolls } from './polls.mjs';
 import { fuseStringJoins } from './string-joins.mjs';
 import { foldRecordCopies, forwardOperands } from './scalar-copies.mjs';
+import { checkCopies, shareArgumentWindows } from './collection-keys.mjs';
 
 export const MAX_REGISTERS = 256;
 export const MAX_VIRTUAL_REGISTERS = 65535;
@@ -43,9 +44,10 @@ const READS_C = new Set([4, 5, 6, 7, 8, 9, 10, 11, 31, 56, OP.SEQ_GET, OP.SEQ_SE
 const DIRECT_CALLS = new Set([OP.CALL, OP.ASYNC_CALL, OP.GENERATOR_CALL]);
 // The field kind of FIELD_GET for a slot that holds any managed value.
 const TRACED_FIELD = 13;
-// The sharing classes of `managedArguments` and `storeSinks`. Each needs a
-// number of its own, above the other classes of `allocateFunction`.
-const ARGUMENTS = 255, SINK = 254;
+// The sharing classes of `managedArguments` and `storeSinks`, and of results
+// without a reader. Each needs a number of its own: `shareArgumentWindows`
+// takes 64 to 191, and the other classes of `allocateFunction` are below 32.
+const ARGUMENTS = 255, SINK = 254, UNREAD = 63;
 const WINDOWS = new Set([33, 35, 36, 40, 41, 53, 54, 55, 57, 58, 59, 61, 64, OP.STRUCT_NEW]);
 // Instructions with a normal successor and an exceptional edge to the handler.
 const CAUGHT = new Set([33, 40, 42, 43, 56, 57, 58, 61, 64]);
@@ -374,10 +376,28 @@ function storeSinks(code) {
 }
 
 /**
+ * Loop depth of the deepest access to each register. The operands of an
+ * iterator count as accesses in the loop that it opens.
+ */
+function accessDepths(code, registers) {
+	const ends = new Map(), change = new Int32Array(code.length + 1), depths = new Uint16Array(registers);
+	for (const [pc, [op, , , target]] of code.entries())
+		if ((op === OP.JUMP || op === OP.JUMP_FALSE) && target <= pc) ends.set(target, pc);
+	for (const [start, end] of ends) { change[start]++; change[end + 1]--; }
+	for (let pc = 0, depth = 0; pc < code.length; pc++) {
+		depth += change[pc];
+		const opens = code[pc][0] === OP.VALUE_OP && code[pc][2] === 173 ? 1 : 0;
+		for (const list of [reads(code[pc]), writes(code[pc])])
+			for (const register of list) depths[register] = Math.max(depths[register], depth + opens);
+	}
+	return depths;
+}
+
+/**
  * Allocate one function. Returns the physical register count and the renamed
  * instructions and handler registers, or undefined to keep the virtual layout.
  */
-export function allocateFunction(fn, compiler, info = information(compiler), splitReads = true, tight = 0) {
+export function allocateFunction(fn, compiler, info = information(compiler)) {
 	const code = fn.instructions, registers = fn.registers;
 	if (fn.fixedRegisters || registers <= 1 || !code.every(([opcode]) => KNOWN.has(opcode))) return;
 	const handlers = info.handlers.get(fn.id) ?? [];
@@ -399,12 +419,23 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 	const shared = new Uint8Array(registers);
 	for (let register = 0; register < registers; register++)
 		shared[register] = !opaque[register] ? 0 : !required[register] ? 1 : guarded[register] ? 0 : 2;
-	let grouped = false;
+	// The classes to fall back to when the function exceeds the register
+	// limit. They also join scalars of one kind, which only costs the range
+	// facts of each, and copies of parameters without a use requirement. A
+	// result that nothing reads, like the length after a push, stays apart: in
+	// the slot of a used value it would look like a native read.
+	const joined = shared.slice(), read = new Uint8Array(registers);
+	const isScalar = rep => numeric(rep) || rep === REP.BOOL;
+	if (reps) {
+		for (const instruction of code) for (const register of reads(instruction)) read[register] = 1;
+		for (let register = 0; register < registers; register++)
+			if (isScalar(reps[register]) || !required[register]) joined[register] = read[register] ? 1 : UNREAD;
+	}
 	// A verified clock sample can stay native, unless a disjoint cell read
 	// or other opaque owner reuses its register. Group samples only in
 	// functions with a loop. This is a placement preference. The AOT still
 	// resolves the linked clock identity and checks every definition.
-	if (splitReads && reps && code.some(([op, , , target], pc) => op === OP.JUMP && target <= pc)) {
+	if (reps && code.some(([op, , , target], pc) => op === OP.JUMP && target <= pc)) {
 		const clock = compiler.nativeImports?.findIndex(b => b.name === 'uvm.clock.microseconds' && b.version === 1);
 		let loopStart = code.length;
 		for (let pc = code.length - 1; pc >= 0; pc--) {
@@ -412,20 +443,14 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 			if (op === OP.JUMP && c <= pc) loopStart = Math.min(loopStart, c);
 			if (c !== 0 || !(op === OP.NATIVE_CALL && b === clock ||
 				op === OP.DATE_NOW || op === OP.MONOTONIC_US)) continue;
-			if (shared[a]) {
-				shared[a] = 6;
-				grouped = true;
-			}
+			if (shared[a]) shared[a] = 6;
 			// Keep the receiving binding independent too. An unrelated use
 			// after the loop would force a managed MOVE on each sample.
 			const next = code[pc + 1];
-			if (pc >= loopStart && next?.[0] === OP.MOVE && next[2] === a && shared[next[1]]) {
-				shared[next[1]] = 7;
-				grouped = true;
-			}
+			if (pc >= loopStart && next?.[0] === OP.MOVE && next[2] === a && shared[next[1]]) shared[next[1]] = 7;
 		}
 	}
-	if (splitReads && reps) for (let pc = 0; pc + 1 < code.length; pc++) {
+	if (reps) for (let pc = 0; pc + 1 < code.length; pc++) {
 		const [op, value, selector] = code[pc];
 		if (op !== OP.VALUE_OP || !shared[value]) continue;
 		const next = code[pc + 1];
@@ -434,7 +459,6 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 		// when neither has a competing definition or release.
 		if (selector === 209 && next[0] === OP.UNBOX && next[2] === value) {
 			shared[value] = 0;
-			grouped = true;
 			continue;
 		}
 		const optional = selector === 1 || selector === 161 || selector === 214 || selector >= 226 && selector <= 235;
@@ -446,52 +470,29 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 		const check = optional && next[0] === OP.TAG_TEST && next[2] === value && next[3] === 48
 			? code[pc + (staged ? 6 : 5)] : selector === 163 || selector === 169 ? next : undefined;
 		if (check?.[0] === OP.UNBOX && check[2] === value &&
-			(check[3] === REP.NUMBER || check[3] === REP.BOOL || info.machineReps && check[3] >= REP.U8)) {
-			shared[value] = 2 + check[3];
-			grouped = true;
-		}
+			(check[3] === REP.NUMBER || check[3] === REP.BOOL || info.machineReps && check[3] >= REP.U8)) shared[value] = 2 + check[3];
 	}
 	// The AOT derives ranges and scalar producer chains per slot. Keep each
-	// proven machine scalar private, including results of direct calls. Under
-	// register pressure retry with same-representation sharing, preserving the
-	// exact call proofs as well as the 256-slot limit.
-	if (splitReads && info.machineReps) {
-		for (let register = 0; register < registers; register++) {
-			const rep = reps[register];
-			if (shared[register] && (numeric(rep) || rep === REP.BOOL)) {
-				shared[register] = 0;
-				grouped = true;
-			}
-		}
+	// proven machine scalar private, including results of direct calls.
+	if (info.machineReps) {
+		for (let register = 0; register < registers; register++) if (isScalar(reps[register])) shared[register] = 0;
+		shareArgumentWindows(fn, reps, shared, first, last);
 	}
 	// A native element store leaves its unread result alone, so that slot must
 	// not hold a value from elsewhere. Such results share one slot of their own.
-	if (splitReads && reps) for (const register of storeSinks(code)) {
-		if (shared[register]) {
-			shared[register] = SINK;
-			grouped = true;
-		}
-	}
-	// Before the slot limit scalars of one representation and proof round share
-	// slots too, also as members of an argument window. The last resort does
-	// the same with every value. That keeps every type and only gives up facts
-	// the AOT derives per slot.
-	if (tight === 2) shared.fill(1, arity);
-	else if (tight) for (let register = arity; register < registers; register++) {
-		const rep = reps[register];
-		if (!shared[register] && (numeric(rep) || rep === REP.BOOL)) shared[register] = 1;
-	}
-	for (const handler of handlers) shared[handler.catchRegister] = 0;
+	if (reps) for (const register of storeSinks(code)) if (shared[register]) shared[register] = SINK;
+	const any = new Uint8Array(registers).fill(1);
+	for (const handler of handlers) for (const classes of [shared, joined, any]) classes[handler.catchRegister] = 0;
 	// A window that would be private shares with others of its kind only. No
 	// other value moves into its slots, where it could lose a native type.
 	const managed = reps ? managedArguments(code, registers, reps, compiler.constants, info, required, arity) : new Uint8Array(registers);
 	for (const handler of handlers) managed[handler.catchRegister] = 0;
 	// Argument windows must stay contiguous: adjacent members of one window
 	// form a unit that is placed as a whole.
-	const joined = new Uint8Array(registers);
+	const adjacent = new Uint8Array(registers);
 	for (const [opcode, , , c] of code) {
 		const args = WINDOWS.has(opcode) ? window(opcode === OP.CALL ? c & ~CALL_DISCARD : c) : undefined;
-		if (args) for (let i = args.base; i < args.base + args.count - 1; i++) joined[i] = 1;
+		if (args) for (let i = args.base; i < args.base + args.count - 1; i++) adjacent[i] = 1;
 	}
 	const used = new Uint8Array(registers);
 	for (let register = 0; register < registers; register++) used[register] = first[register] >= 0 ? 1 : 0;
@@ -500,59 +501,85 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 	let fixed = arity;
 	for (let start = 0; start < registers;) {
 		let end = start;
-		while (joined[end]) end++;
+		while (adjacent[end]) end++;
 		if (start < arity) fixed = Math.max(fixed, end + 1);
 		start = end + 1;
 	}
-	const map = new Int32Array(registers).fill(-1);
-	for (let register = 0; register < fixed; register++) map[register] = register;
 	const units = [];
+	const kindOf = (classes, start, end) => {
+		let kind = -1;
+		for (let register = start; register <= end; register++)
+			if (used[register]) kind = kind === -1 || kind === classes[register] ? classes[register] : 0;
+		return Math.max(kind, 0);
+	};
 	for (let start = fixed; start < registers;) {
 		let end = start;
-		while (joined[end]) end++;
-		let low = Infinity, high = -1, kind = -1, live = false, passed = true;
+		while (adjacent[end]) end++;
+		let low = Infinity, high = -1, live = false, passed = true;
 		for (let register = start; register <= end; register++) {
 			if (!used[register]) continue;
 			live = true;
-			kind = kind === -1 || kind === shared[register] ? shared[register] : 0;
 			if (!managed[register]) passed = false;
 			if (first[register] >= 0) { low = Math.min(low, first[register]); high = Math.max(high, last[register]); }
 		}
-		if (live) units.push({ start, size: end - start + 1, low: low === Infinity ? 0 : low, high: Math.max(high, 0), kind: kind || (passed ? ARGUMENTS : 0) });
+		const own = passed ? ARGUMENTS : 0;
+		if (live) units.push({ start, size: end - start + 1, low: low === Infinity ? 0 : low, high: Math.max(high, 0),
+			kind: kindOf(shared, start, end) || own, joined: kindOf(joined, start, end) || own, any: kindOf(any, start, end) });
 		start = end + 1;
 	}
 	units.sort((left, right) => left.low - right.low || left.start - right.start);
 	// Physical registers keep one class for the whole function. A shared
 	// register records when its current value ends; an own register (class 0)
 	// is never reused.
-	const busy = [], classes = [], physicalReps = [], physicalRounds = [];
-	for (let register = 0; register < fixed; register++) { busy.push(Infinity); classes.push(0); }
-	for (const unit of units) {
-		let base = busy.length;
-		if (unit.kind) {
-			for (let candidate = fixed; candidate < busy.length; candidate++) {
-				let fits = true;
-				for (let i = 0; i < unit.size && candidate + i < busy.length; i++)
-					if (classes[candidate + i] !== unit.kind || !(busy[candidate + i] < unit.low) ||
-						(reps && physicalReps[candidate + i] !== reps[unit.start + i]) ||
-						(settled && physicalRounds[candidate + i] !== settled[unit.start + i])) { fits = false; break; }
-				if (fits) { base = candidate; break; }
+	const place = (kindOf, rounds = settled) => {
+		const map = new Int32Array(registers).fill(-1), busy = [], classes = [], owners = [];
+		for (let register = 0; register < fixed; register++) { map[register] = register; busy.push(Infinity); classes.push(0); }
+		for (const unit of units) {
+			const kind = kindOf(unit);
+			let base = busy.length;
+			if (kind) {
+				for (let candidate = fixed; candidate < busy.length; candidate++) {
+					let fits = true;
+					for (let i = 0; i < unit.size && candidate + i < busy.length; i++) {
+						const owner = owners[candidate + i], register = unit.start + i;
+						if (classes[candidate + i] !== kind || !(busy[candidate + i] < unit.low) ||
+							(reps && reps[owner] !== reps[register]) || (rounds && rounds[owner] !== rounds[register])) { fits = false; break; }
+					}
+					if (fits) { base = candidate; break; }
+				}
+			}
+			for (let i = 0; i < unit.size; i++) {
+				busy[base + i] = kind ? unit.high : Infinity;
+				classes[base + i] = kind;
+				owners[base + i] = unit.start + i;
+				map[unit.start + i] = base + i;
 			}
 		}
-		for (let i = 0; i < unit.size; i++) {
-			busy[base + i] = unit.kind ? unit.high : Infinity;
-			classes[base + i] = unit.kind;
-			if (reps) physicalReps[base + i] = reps[unit.start + i];
-			if (settled) physicalRounds[base + i] = settled[unit.start + i];
-			map[unit.start + i] = base + i;
+		return { map, count: Math.max(1, busy.length) };
+	};
+	let { map, count } = place(unit => unit.kind);
+	if (count > MAX_REGISTERS && reps) {
+		// Give up as few separate slots as the limit allows: straight-line
+		// code first, then the last loops, so the other loops keep their facts.
+		const depths = accessDepths(code, registers), ranked = units.filter(unit => unit.kind !== unit.joined);
+		for (const unit of ranked) {
+			unit.depth = 0;
+			for (let i = 0; i < unit.size; i++) unit.depth = Math.max(unit.depth, depths[unit.start + i]);
 		}
-	}
-	const count = Math.max(1, busy.length);
-	if (count > MAX_REGISTERS) {
-		if (grouped) return allocateFunction(fn, compiler, info, false);
-		if (info.machineReps && tight < 2) return allocateFunction(fn, compiler, info, false, tight + 1);
-		// A function that fits only by joining proof rounds may still verify.
-		if (settled) return allocateFunction(fn, compiler, { ...info, settled: undefined }, false, tight);
+		ranked.sort((left, right) => left.depth - right.depth || right.low - left.low || right.start - left.start);
+		ranked.forEach((unit, rank) => { unit.rank = rank; });
+		const join = limit => place(unit => unit.rank < limit ? unit.joined : unit.kind);
+		let low = 0, high = ranked.length;
+		({ map, count } = join(high));
+		if (count <= MAX_REGISTERS) while (high - low > 1) {
+			const middle = (low + high) >> 1, trial = join(middle);
+			if (trial.count > MAX_REGISTERS) low = middle;
+			else { high = middle; ({ map, count } = trial); }
+		}
+		// Next every value of one type and proof round shares. A function that
+		// fits only by joining proof rounds may still verify.
+		if (count > MAX_REGISTERS) ({ map, count } = place(unit => unit.any));
+		if (count > MAX_REGISTERS) ({ map, count } = place(unit => unit.any, null));
 	}
 	if (count >= registers) return;
 	return {
@@ -1056,6 +1083,7 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 						(fn.readChecks ??= new Map()).set(pc, rep);
 				}
 			}
+			checkCopies(fn, compiler, info, info.handlers.get(fn.id) ?? []);
 		}
 		let result = enabled ? allocateFunction(fn, compiler, info) : undefined;
 		if (typed && enabled) result = splitLookupSum(fn, compiler, info, result?.registers ?? fn.registers, boundaries[fn.id]) ?? result;

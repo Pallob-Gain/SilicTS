@@ -2,6 +2,9 @@
 use super::{entry_capacity, Result, INDEX_AT, MAX_ENTRIES};
 
 const GROWTH_BYTES: usize = 32 * 1024;
+// A reservation this small cannot move the free-memory floor. Skip the
+// platform query: a refused allocation still retries the charged rows.
+const UNQUERIED_BYTES: usize = 256;
 
 // Independent of the quota. A failed speculative reservation must never
 // make an insertion fail if the normal or exact allocation still fits.
@@ -36,7 +39,8 @@ pub(super) fn reserve<T>(rows: &mut Vec<T>, charged: usize, minimum: usize, hint
 fn grow<T>(rows: &mut Vec<T>, charged: usize, minimum: usize, hint: usize) -> Result<()> {
     let size = std::mem::size_of::<T>();
     let desired = target(rows.capacity(), charged, hint, size);
-    let spare = desired > charged && headroom(desired * size, (desired - charged) * size);
+    let spare = desired > charged
+        && (desired * size <= UNQUERIED_BYTES || headroom(desired * size, (desired - charged) * size));
     reserve_rows(charged, minimum, desired, spare, |capacity| {
         rows.try_reserve_exact(capacity - rows.len()).is_ok()
     })

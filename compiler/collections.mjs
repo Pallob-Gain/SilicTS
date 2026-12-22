@@ -113,15 +113,19 @@ export class CollectionLanguage {
 	tableLoop(node,origin){
 		let target=origin(node.expression),method;
 		if(!target)return;
+		const inline=target===unwrapValue(node.expression);
+		let receiver;
 		if(ts.isCallExpression(target)&&!ts.isOptionalChain(target)&&!target.arguments.length&&
 			ts.isPropertyAccessExpression(target.expression)){
 			method=target.expression.name.text;
 			if(!['keys','values','entries'].includes(method))return;
-			target=origin(target.expression.expression);
+			receiver=target.expression.expression;
+			target=origin(receiver);
 		}
 		const kind=this.tableOrigin(target,origin);
 		if(!kind)return;
-		return {entries:method==='entries'||(!method&&kind==='map')};
+		return {entries:method==='entries'||(!method&&kind==='map'),
+			...(method&&inline?{receiver,mode:{keys:1,values:2,entries:3}[method]}:{mode:0})};
 	}
 	// Generic methods can receive values with a different runtime tag
 	// (e.g. a native u8 assigned through an ambient number signature).
@@ -290,13 +294,13 @@ export class CollectionLanguage {
 		fn.patch(reuse);
 		return read.slot;
 	}
-	// Skip the pair array only when an exact builtin creates it and both
+	// Skip the pair array only when an exact builtin creates it and its
 	// components are read before any user code runs. Public entries stay fresh.
 	entryPattern(node){
 		const init=node.initializer;
 		if(!ts.isVariableDeclarationList(init)||init.declarations.length!==1)return;
 		const pattern=init.declarations[0].name;
-		if(!ts.isArrayBindingPattern(pattern)||pattern.elements.length!==2||
+		if(!ts.isArrayBindingPattern(pattern)||![1,2].includes(pattern.elements.length)||
 			!pattern.elements.every(item=>ts.isOmittedExpression(item)||
 				(ts.isIdentifier(item.name)&&!item.initializer&&!item.dotDotDotToken)))return;
 		return pattern;

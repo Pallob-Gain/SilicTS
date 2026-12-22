@@ -62,7 +62,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
             "machine_length_scalar", "lane_list_window", "machine_view_window",
             "primitive_scalar", "unbox_scalar", "alloc_scalar", "try_emplace_scalar", "try_emplace_run", "scalar_field_slot", "try_scalar_field", "record_view",
             "return_scalar_counted", "field_get_scalar", "dense_window", "json_parse_typed_scalar", "json_literal", "json_record",
-            "property_set", "map_set_i32", "set_add_i32", "private_i32_run", "cursor_numbers", "cursor_words", "cursor_window", "class_id", "dataview_get", "view_read", "sequence_read",
+            "property_set", "map_set_i32", "set_add_i32", "private_i32_run", "cursor_numbers", "cursor_row", "table_rows", "cursor_window", "class_id", "dataview_get", "view_read", "sequence_read",
         ].into_iter().map(str::to_owned).collect::<BTreeSet<_>>();
         names.extend((0..=u8::MAX).filter_map(operation_name).map(str::to_owned));
         for selector in 0..=255 {
@@ -1278,7 +1278,8 @@ fn emit_llvm_reporting(
     if typed_operations(program).any(|op| matches!(op, "cursor_key" | "cursor_next")) {
         out.push_str("declare ptr @uvm_aot_cursor_numbers(ptr, i32, i64, ptr)\n");
         out.push_str("declare ptr @uvm_aot_cursor_window(ptr, i32, i32, i32)\n");
-        out.push_str("declare ptr @uvm_aot_cursor_words(ptr, i32, i64, ptr)\n");
+        out.push_str("declare ptr @uvm_aot_table_rows(ptr, i32, i64, ptr)\n");
+        out.push_str("declare i32 @uvm_aot_cursor_row(ptr, i32, i64, ptr)\n");
     }
     primitive::declarations(&mut out);
     if program.machine_numbers() {
@@ -2271,7 +2272,8 @@ fn emit_registration_impl(
     if typed_operations(program).any(|op| matches!(op, "cursor_key" | "cursor_next")) {
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u64, *mut [f64; 3]) -> *mut f64 = uvm_runtime::aot::uvm_aot_cursor_numbers;\n");
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32) -> *const u32 = uvm_runtime::aot::uvm_aot_cursor_window;\n");
-        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u64, *mut u32) -> *const u32 = uvm_runtime::aot::uvm_aot_cursor_words;\n");
+        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u64, *mut [i32; 2]) -> *const u8 = uvm_runtime::aot::uvm_aot_table_rows;\n");
+        out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u64, *mut [u64; 2]) -> i32 = uvm_runtime::aot::uvm_aot_cursor_row;\n");
     }
     if typed_operations(program).any(|op| matches!(op, "map_set" | "set_add")) {
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32) -> i32 = uvm_runtime::aot::uvm_aot_private_i32_run;\n");

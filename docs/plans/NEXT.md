@@ -19,36 +19,34 @@ for a sealed session. The baseline meets 32 of them.
 Work runs in one branch per topic. Each gets an independent adversarial review and
 a fix pass before it merges into `dev_claude`.
 
-| Branch | Stages | Content |
+| Branch | Stages | State |
 |---|---|---|
-| `claude/ng-loops` | NG1, NG7, N1 | Inline checkpoint poll, strip-mined loops, buffer windows |
-| `claude/ng-records` | NG6 | Record allocation, alignment, field loads and reference counts |
-| `claude/ng-props` | NG5, NG6 | Property reads, checked parameters, string accounting |
-| `claude/ng-json` | NG9 | String scanning, shape cache, typed readers and writers |
-| `claude/ng-async` | NG4, NG8 | Suspension, resumption, reactions and timers |
-| `claude/ng-collections` | NG7, NG2 | Map and Set insertion, probes and iteration, growth control |
-| `claude/ng-controls` | NG10 | C and C++ ports, extra controls, full board matrix |
+| `claude/ng-loops`, `ng-json`, `ng-async`, `ng-props`, `ng-records` | NG1, NG4 to NG9, N1 | Merged |
+| `claude/ng-collections` | NG7, NG2 | Merged up to its register limit fix; the review fixes may add commits |
+| `claude/json-reference` | NG10 | Merged: C and C++ ports, extra controls |
+| `claude/optional-chain` | N1 | Wrong number types of built-in reads inside `?.`; in review |
+| `claude/ng-oldrt` | clean-up | Old formats out of the runtime reader and verifier; in its fix pass |
+| `claude/ng-state` | NG10 | Read state slots inline |
+| `claude/ng-collector` | NG10 | One reachability proof instead of the whole-program collector proofs |
+| `claude/ng-leftovers` | NG10 | Audit reasons, key sort, SoftAP, constant tables, hardware loops |
+
+The old-format inventory is the local file `out/claude/analysis/old-formats.json`. Board
+policy versions 1 to 3, JSON schema versions, native binding versions and the external
+C-library ABIs stay, because current builds use them.
 
 After those merge:
 
-0. Remove old-format support. The user decided on 2026-12-21 that only the current
-   package format has to work. The local inventory `out/claude/analysis/old-formats.json`
-   lists each item with a second reader's verdict. Start with the independent items
-   (resource read v1, the whole-package fixed loader, implicit onboard touch, short
-   manifest schemas, `legacy-fonts`). Then rebuild the Rust fixtures as UVM40 and
-   remove the version branches of the reader and verifier with them. Keep board policy
-   versions 1 to 3, JSON schema versions, native binding versions and the external
-   C-library ABIs, which current builds still use.
-1. Read state slots inline. The runtime rejects a state write of a different type,
-   so the declared initial value fixes the kind of a slot. Record the dependency of
-   a binding exactly as the helper does.
-2. Replace the whole-program collector proofs with one graph that admits cycles made
-   once at startup, then track only cycle-capable types. The gate is
-   `cycleCollector: omitted` in the benchmark images.
-3. Give every remaining managed helper site a reason in the linked audit.
+1. Remove what the branches could not touch: the constant manifest field
+   `legacyLowering` and the ABI v8 checks beside it, the `minimumVersion` bookkeeping
+   in the compiler, the unused base `Compiler.compile()`, and the runtime switches
+   `machine_numbers`, `modern_values` and typed identity that are always on.
+2. Recompute the pinned instruction counts in `tools/board-kit-counts.mjs`.
+3. Run a paired ES3C28P session against `a4177d444` with the C references. Compare the
+   default and the speed JSON profile with two link orders, and `--async-hot-path flash`
+   with `iram`. Read the strings and vary suites first, because their images grew.
 4. Evaluate D7 with its receipt. It stays off if the gate fails.
-5. Run a paired ES3C28P session against `a4177d444`, the full NG10 matrix, then
-   `npm test` and `cargo test --workspace` once on the final revision.
+5. Run the full NG10 matrix, the linked audit, then `npm test` and
+   `cargo test --workspace` once on the final revision.
 
 ## Rules that are easy to miss
 

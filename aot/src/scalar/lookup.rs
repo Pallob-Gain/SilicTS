@@ -2,6 +2,41 @@
 use super::{verified_kind, writes, Analysis, BTreeMap, Constant, Function, Kind, Operation, Program};
 use std::fmt::Write;
 
+/// Argument temporaries of keyed operations. Every read of such a slot must
+/// follow its own copy in the same straight-line window, so no other edge,
+/// including the exceptional edge of the operation, can observe the slot.
+/// Several operations may use one slot this way.
+fn temporaries(f: &Function) -> Vec<bool> {
+    let mut reads = vec![0usize; f.registers];
+    let mut defs = vec![0usize; f.registers];
+    let mut paired = vec![0usize; f.registers];
+    let mut target = vec![false; f.blocks.len()];
+    let mut caught = vec![false; f.registers];
+    for block in &f.blocks {
+        match block.operation {
+            Operation::Branch { when_false: to, .. } | Operation::Jump { target: to } => target[to] = true,
+            _ => {}
+        }
+        if let Some(catch) = block.catch {
+            target[catch.block] = true;
+            caught[catch.register] = true;
+        }
+        for reg in writes(block.operation).into_iter().flatten() { defs[reg] += 1; }
+        crate::values::reads(block.operation, |reg| reads[reg] += 1);
+    }
+    for block in &f.blocks {
+        let Operation::Value { opcode: 55, b: 161..=164 | 168..=170, c, .. } = block.operation else { continue };
+        let (first, count, pc) = (c & 0xffff, c >> 16, block.pc);
+        if pc < count || first + count > f.registers || target[pc + 1 - count..=pc].contains(&true) { continue; }
+        for at in 1..count {
+            let slot = first + at;
+            if writes(f.blocks[pc - count + at].operation)[0] == Some(slot) { paired[slot] += 1; }
+        }
+    }
+    (0..f.registers).map(|r| r >= f.arity && !caught[r] && reads[r] > 0
+        && paired[r] == reads[r] && paired[r] == defs[r]).collect()
+}
+
 /// Only suppress a spill for an isolated argument temporary. A numeric
 /// variable with other consumers can still require its frame copy on a
 /// later edge, including the exceptional edge of this very lookup.
@@ -40,25 +75,8 @@ pub(super) fn plan(
     if keys.is_empty() {
         return keys;
     }
-    let mut uses = vec![0u8; function.registers];
-    let mut defs = vec![0u8; function.registers];
-    for block in &function.blocks {
-        match block.operation {
-            Operation::Branch { when_false: target, .. } | Operation::Jump { target } => {
-                keys.remove(&target);
-            }
-            _ => {}
-        }
-        if let Some(catch) = block.catch {
-            keys.remove(&catch.block);
-            defs[catch.register] = u8::MAX;
-        }
-        for reg in writes(block.operation).into_iter().flatten() {
-            defs[reg] = defs[reg].saturating_add(1);
-        }
-        crate::values::reads(block.operation, |reg| uses[reg] = uses[reg].saturating_add(1));
-    }
-    keys.retain(|_, key| uses[*key] == 1 && defs[*key] == 1);
+    let temporary = temporaries(function);
+    keys.retain(|_, key| temporary[*key]);
     keys
 }
 
@@ -125,37 +143,19 @@ pub(super) fn insertions(f: &Function, a: &Analysis, fixed: bool) -> BTreeMap<us
     {
         return sites;
     }
-    let mut uses = vec![0u8; f.registers];
-    let mut defs = vec![0u8; f.registers];
-    let mut target = vec![false; f.blocks.len()];
-    for block in &f.blocks {
-        if block.catch.is_some() { return sites; }
-        match block.operation {
-            Operation::Branch { when_false: to, .. } | Operation::Jump { target: to } => {
-                target[to] = true;
-            }
-            _ => {}
-        }
-        for reg in writes(block.operation).into_iter().flatten() {
-            defs[reg] = defs[reg].saturating_add(1);
-        }
-        crate::values::reads(block.operation, |r| uses[r] = uses[r].saturating_add(1));
-    }
+    if f.blocks.iter().any(|b| b.catch.is_some()) { return sites; }
+    let temporary = temporaries(f);
     for block in &f.blocks {
         let pc = block.pc;
         let Operation::Value { opcode: 55, b: op @ (162 | 168), c, .. } = block.operation
             else { continue };
         let words = if op == 162 { 2 } else { 1 };
         let key = (c & 0xffff) + 1;
-        if c >> 16 != words + 1 || pc < words || key < f.arity || key + words > f.registers
-            || target[pc + 1 - words..=pc].contains(&true)
-        {
-            continue;
-        }
+        if c >> 16 != words + 1 || pc < words || key < f.arity || key + words > f.registers { continue; }
         if (0..words).all(|offset| {
             let i = pc - words + offset;
             let r = key + offset;
-            uses[r] == 1 && defs[r] == 1 && verified_kind(f, r) == Some(Kind::Primitive(6))
+            temporary[r] && verified_kind(f, r) == Some(Kind::Primitive(6))
                 && a.kinds[r] == Kind::Primitive(6) && a.pure[i] && a.dirty_at[pc].contains(&r)
                 && writes(f.blocks[i].operation)[0] == Some(r)
         }) {
@@ -173,6 +173,7 @@ pub(super) fn insertions(f: &Function, a: &Analysis, fixed: bool) -> BTreeMap<us
 pub(super) struct Dense {
     sites: BTreeMap<usize, usize>,
     exits: BTreeMap<usize, usize>,
+    integers: BTreeMap<usize, usize>,
 }
 
 impl Dense {
@@ -188,6 +189,7 @@ impl Dense {
             if let Some(exit) = prove(p, f, analysis, pc, key) {
                 plan.sites.insert(pc, exit);
                 plan.exits.insert(exit, pc);
+                if matches!(analysis.kinds[key], Kind::Primitive(5 | 6)) { plan.integers.insert(pc, key); }
             }
         }
         plan
@@ -195,6 +197,17 @@ impl Dense {
 
     pub(super) fn can_bypass(&self, pc: usize) -> bool {
         self.sites.contains_key(&pc)
+    }
+
+    /// The key slot of a lookup that reads its actual integer key each time.
+    /// Binary64 keys follow a private position instead.
+    pub(super) fn counted_key(&self, pc: usize) -> Option<usize> {
+        self.integers.get(&pc).copied()
+    }
+
+    /// This copy only supplies the receiver of a pinned lookup.
+    pub(super) fn receiver_copy(&self, pc: usize) -> bool {
+        self.sites.contains_key(&(pc + 2))
     }
 
     pub(super) fn entry(&self, out: &mut String) {
@@ -386,10 +399,8 @@ probe_{pc}:
     // Zero means a binary64 payload. Compact rows must advertise exactly
     // the output kind requested by the expression's present arm.
     let result = tag & !uvm_runtime::aot::SCALAR_OPTIONAL;
-    let word = selector == 161 && matches!(result, 1..=6 | 9);
-    let request = if selector == 161 && matches!(result, 1..=9) {
-        selector | (result as usize) << 16
-    } else { selector };
+    let stride = stride(selector, result);
+    let request = if stride.is_some() { selector | (result as usize) << 16 } else { selector };
     // -2 starts a new loop. -1 permanently declines this pass. Only an
     // actual successful first read can pin storage; traps are never replayed.
     writeln!(out, "  %first_{pc} = icmp eq i32 %extent_{pc}, -2
@@ -402,7 +413,6 @@ pin_table_{pc}:
   %n_{pc} = load i32, ptr %shape_{pc}").unwrap();
     // Check the actual stride once. Binary64 can also use general
     // entries, so freeze the stride only for a fixed primitive lane.
-    let stride = (request != selector).then_some(if word { 16 } else { 24 });
     if let Some(bytes) = stride {
         writeln!(out, "  %layout_{pc} = getelementptr i32, ptr %shape_{pc}, i32 1
   %bytes_{pc} = load i32, ptr %layout_{pc}
@@ -440,26 +450,7 @@ dense_miss_{pc}:
   store i1 false, ptr %dirty_{destination}
   br label %pc_{next}
 dense_number_{pc}:", uvm_runtime::aot::SCALAR_NULLISH).unwrap();
-        let stride = match stride {
-            Some(bytes) => bytes.to_string(),
-            None => {
-                writeln!(out, "  %stride_ptr_{pc} = getelementptr i32, ptr %shape_{pc}, i32 1
-  %stride_{pc} = load i32, ptr %stride_ptr_{pc}").unwrap();
-                format!("%stride_{pc}")
-            }
-        };
-        writeln!(out, "  %offset_{pc} = mul i32 %pos_{pc}, {stride}
-  %table_data_{pc} = load ptr, ptr %dense_data_{pc}
-  %address_{pc} = getelementptr i8, ptr %table_data_{pc}, i32 %offset_{pc}").unwrap();
-        if word {
-            writeln!(out, "  %word_{pc} = load i32, ptr %address_{pc}, align 4, !noalias !2
-  %payload_{pc} = zext i32 %word_{pc} to i64").unwrap();
-        } else {
-            writeln!(out, "  %payload_{pc} = load i64, ptr %address_{pc}, align 4, !noalias !2").unwrap();
-        }
-        super::store_bits(out, destination, analysis.kinds[destination],
-            &format!("%payload_{pc}"), &format!("dense_result_{pc}"));
-        out.push_str("  store i32 0, ptr %optional_status\n");
+        load_row(out, pc, destination, analysis.kinds[destination]);
     } else {
         debug_assert_eq!(analysis.kinds[destination], Kind::Bool);
         writeln!(out, "  store i1 %hit_{pc}, ptr %r{destination}").unwrap();
@@ -468,4 +459,98 @@ dense_number_{pc}:", uvm_runtime::aot::SCALAR_NULLISH).unwrap();
   br label %pc_{next}
 lookup_done_{pc}:
   %producer_{pc} = phi i32 [%probe_status_{pc}, %probe_{pc}], [0, %pin_table_{pc}]").unwrap();
+}
+
+/// Row size of a table whose value column has exactly this lane. Other
+/// binary64 values can also use general entries, which report their own.
+fn stride(selector: usize, result: u32) -> Option<u32> {
+    match result {
+        1..=6 | 9 if selector == 161 => Some(16),
+        7 | 8 if selector == 161 => Some(24),
+        _ => None,
+    }
+}
+
+/// Read the value at position `%pos_{pc}`, which is inside the pinned table.
+fn load_row(out: &mut String, pc: usize, destination: usize, kind: Kind) {
+    let stride = stride(161, kind.tag());
+    let bytes = match stride {
+        Some(bytes) => bytes.to_string(),
+        None => {
+            writeln!(out, "  %stride_ptr_{pc} = getelementptr i32, ptr %shape_{pc}, i32 1
+  %stride_{pc} = load i32, ptr %stride_ptr_{pc}").unwrap();
+            format!("%stride_{pc}")
+        }
+    };
+    writeln!(out, "  %offset_{pc} = mul i32 %pos_{pc}, {bytes}
+  %table_data_{pc} = load ptr, ptr %dense_data_{pc}
+  %address_{pc} = getelementptr i8, ptr %table_data_{pc}, i32 %offset_{pc}").unwrap();
+    if stride == Some(16) {
+        writeln!(out, "  %word_{pc} = load i32, ptr %address_{pc}, align 4, !noalias !2
+  %payload_{pc} = zext i32 %word_{pc} to i64").unwrap();
+    } else {
+        writeln!(out, "  %payload_{pc} = load i64, ptr %address_{pc}, align 4, !noalias !2").unwrap();
+    }
+    super::store_bits(out, destination, kind, &format!("%payload_{pc}"), &format!("dense_result_{pc}"));
+    out.push_str("  store i32 0, ptr %optional_status\n");
+}
+
+/// A lookup inside a strip. The gate has pinned the table. For a Map read it
+/// has also proven that the key is present. No other key can be in the table,
+/// so the range test alone answers `has`.
+pub(super) fn strip_read(out: &mut String, pc: usize, operation: Operation, key: usize, analysis: &Analysis) {
+    let Operation::Value { a: destination, b: selector, .. } = operation else { unreachable!() };
+    writeln!(out, "  ; silicts-pc {pc}").unwrap();
+    if selector == 161 {
+        writeln!(out, "  %pos_{pc} = load i32, ptr %r{key}").unwrap();
+        load_row(out, pc, destination, analysis.kinds[destination]);
+    } else {
+        writeln!(out, "  %pos_{pc} = load i32, ptr %r{key}
+  %extent_{pc} = load i32, ptr %dense_len_{pc}
+  %hit_{pc} = icmp ult i32 %pos_{pc}, %extent_{pc}
+  store i1 %hit_{pc}, ptr %r{destination}").unwrap();
+    }
+    writeln!(out, "  store i1 false, ptr %dirty_{destination}").unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{Block, CatchTarget};
+
+    #[test]
+    fn argument_temporaries_reject_every_read_or_write_outside_their_own_window() {
+        use Operation::{Branch, Jump, Return, Value};
+        let copy = |a, b| Value { opcode: 3, a, b, c: 0 };
+        let has = |a| Value { opcode: 55, a, b: 163, c: 2 << 16 | 2 };
+        let ops = [
+            copy(2, 0), copy(3, 1), has(4),
+            Branch { register: 4, when_false: 7 },
+            copy(2, 0), copy(3, 1), has(4),
+            Return { register: 4 },
+        ];
+        for case in 0..8 {
+            let mut f = Function {
+                name: "windows".into(), registers: 6, arity: 2, captures: 0,
+                verified_tags: vec![None; 6], suspensions: vec![], releases: vec![],
+                bindings: Default::default(), is_async: false, is_generator: false,
+                receives_this: false, rest_index: None, modern_values: true, handlers: vec![],
+                blocks: ops.into_iter().enumerate()
+                    .map(|(pc, operation)| Block { pc, operation, catch: None }).collect(),
+            };
+            match case {
+                1 => f.blocks[7].operation = Return { register: 3 },
+                2 => f.blocks[4].operation = copy(3, 1),
+                3 => f.blocks[5].operation = copy(5, 1),
+                4 => f.blocks[3].operation = Branch { register: 4, when_false: 5 },
+                5 => f.blocks[3].operation = Jump { target: 6 },
+                6 => f.blocks[2].catch = Some(CatchTarget { block: 7, register: 3 }),
+                7 => f.blocks[2].catch = Some(CatchTarget { block: 6, register: 5 }),
+                _ => {}
+            }
+            // Two operations may share one key slot. The receiver slot is
+            // not an argument temporary and always keeps its own rules.
+            assert_eq!(temporaries(&f), [false, false, false, case == 0, false, false], "{case}");
+        }
+    }
 }

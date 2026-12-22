@@ -412,6 +412,9 @@ the largest n for which all of the following hold in the next n iterations:
   u32 counter, the mirrored form for a falling one) stays true;
 - every window access whose index is a linear function of loop counters stays
   inside that window;
+- every pinned Map read with such a u32 or i32 key stays inside the table
+  (`uvm_aot_dense_window`). A pinned `has` has no such limit, because each
+  iteration tests its key. Both need at least one pinned row;
 - every operand copy, length and field that the ordinary loop reuses is already
   cached and stays cached;
 - the pending charge plus the longest path of n-1 iterations stays within the
@@ -496,6 +499,46 @@ the container count and a due collection. It declines without an effect if
 
 The checked allocation then makes the decision and reports the error.
 
+### Borrowed table traversals
+
+`aot/src/scalar/rows.rs` runs `for (const x of table)` without an iterator when
+nothing can observe the iterator and the body can neither change a table nor
+leave native code. Verified IR has to show the following:
+
+- the loop is the exact sequence of iterator creation, poll, step, exhausted
+  test, projection and optional exact `UNBOX` checks, with no other entry into
+  that sequence;
+- no path from the body or the exit reads the cursor, its flag or the raw
+  projected slots before the next step writes them;
+- no checkpoint site lies between the poll and the exit, and no release lies in
+  the step. A release at the poll, which retires the argument copy, waits for
+  the end of the traversal;
+- every operation of the body is allowed in a strip and needs no window, field
+  or lookup that an ordinary iteration would have to acquire first.
+
+The creation then asks `uvm_aot_table_rows` for the rows. The helper reads the
+mode and the table from the frame and requires that every projected column has
+exactly the lane that its `UNBOX` checks. It refuses a table with general
+entries, a set with holes, any other source, and any state in which creating an
+iterator would need a prune, a collection or an exact quota test. After a
+refusal the ordinary creation runs with its own checks and errors. After
+success the helper counts one allocation, polls the collector and empties the
+named scratch slots.
+
+The strip of the loop reads the rows. Its gate also limits n by the number of
+rows left. There is no ordinary first iteration. When no rows are left, the
+gate charges the four instructions of the final step, performs the pending
+writebacks and the delayed release, and continues at the exit. An early exit
+from the body does the same before it continues. Charges, checkpoints and their
+thresholds are those of the ordinary loop. The ordinary loop and its iterator
+stay in the function for every refusal.
+
+The ordinary step uses one call where the first three points hold, whatever the
+body does. `uvm_aot_cursor_row` finds the live row again on every step, checks
+the kinds, writes the checked columns to their slots and returns their bits.
+The generated code charges the whole step after that call. On a refusal, which
+includes the last step, the separate operations run from the original PC.
+
 ## Machine table reads
 
 Typed collection selectors 160–179 have individual native entries. Reads
@@ -550,6 +593,10 @@ SameValueZero equality, including across different integer widths.
   reset on each inner exit. For primitive Map values, check the
   returned stride at acquisition. Use 16 or 24 only on a match.
   A dense hit can deliver bits directly to the private native result.
+  A strip contains no fallback lookup. One range check at its gate covers
+  all Map reads, and a read outside the table runs the ordinary iteration.
+  A pinned table holds exactly the keys below its length, so `has` compares
+  the key with that length and also answers a miss.
   A miss must still set the optional status and select the missing arm.
 * `uvm_aot_map_set_i32(ctx, dst, source, key, value, hint)` and
   `uvm_aot_set_add_i32(ctx, dst, source, key, hint)` consume the exact
@@ -608,25 +655,24 @@ SameValueZero equality, including across different integer widths.
   A deletion clears a bit. A nonconsecutive or mixed insertion builds
   the replacement in order before publication. Private dense cursors can
   read these keys at the same 16-byte stride from immutable data.
-* `uvm_aot_cursor_words` accepts the cursor register in bits 0–7, machine
-  kind 0–9 in bits 8–15, a pair flag at bit 16 and the usual GC hint. The low
-  byte of the scratch word counts up to seven following register bytes.
-  An unmatched layout or live scratch owner returns null and count zero.
-  Success borrows the first projected word, with a 16-byte row stride
-  for kinds 1–6 and 9, or 24 bytes for kinds 0, 7 and 8. Map pairs read
-  the adjacent value of the same kind. Only a fresh iterator proven private in
-  a closed reduction qualifies, including a locally bound keys or values
-  cursor. One additional scalar operand may feed the reduction if its exact
-  lane is verified, its native copy is live and no body write or release
-  can affect it. The cursor advances to the end while retaining
-  the source until the ordinary exhaustion operation. No mutation,
-  callback, release or suspension may intervene. Each iteration still
-  visits the original poll and charges the original executed instructions.
-  Copy the acquisition count out of the shared output word immediately.
-  The private countdown uses −1 for an unacquired iterator, positive
-  counts for live rows and zero for ordinary exhaustion. At zero the
-  original cursor operation runs without probing the same window again.
-
+* `uvm_aot_table_rows(ctx, flags, scratch, shape)` lends the rows of a Map or
+  Set to a for-of loop that creates no iterator ([borrowed
+  traversals](#borrowed-table-traversals)). Bits 0–3 and 4–7 of `flags` are
+  the lanes of the projected columns: primitive kinds 1–9, 10 for binary64 and
+  zero for a column that the loop does not read. Bit 8 selects key and value
+  pairs. Bits 16–23 name the first of the two iterator arguments, the source
+  and the mode. The low byte of `scratch` counts the slot numbers in the next
+  bytes. `shape` receives the row count and the row size in bytes. A count of
+  −1 refuses and has no effect. Success returns the address of the first
+  column. The second column follows after half of the row size less 8. An empty
+  table has count zero and any address.
+* `uvm_aot_cursor_row(ctx, flags, slots, bits)` performs a whole step of a
+  for-of iterator. Bits 0–8 of `flags` are those of `uvm_aot_table_rows`, bits
+  9–11 count the slot numbers in `slots`, bits 16–23 name the iterator and bit
+  31 is the usual GC hint. The first two slots are the destinations, or any
+  scratch slot for a column that the loop does not read. Every named slot must
+  hold a plain value. `bits` receives one word per column. Zero refuses and
+  leaves the iterator and all slots unchanged.
 * `uvm_aot_cursor_window(ctx, slots, count, alias)` takes the cursor slot in
   bits 15–0 and the destination slot in bits 31–16. The last argument
   suggests a second slot. It can replace an owner scan only if there

@@ -151,8 +151,60 @@ function json(round) {
 	]);
 }
 
+function keys(round) {
+	const totals = {};
+	for (const size of [8, 64]) {
+		const passes = 512 / size, sum = size * (size - 1) / 2;
+		// The first query counts from its insertion index.
+		const add = (name, check) => totals[name + '-' + size] = check;
+		add('id-set', size);
+		add('id-add', size);
+		add('id-get', passes * sum);
+		add('id-get-miss', 1536);
+		add('id-has', 256);
+		add('id-count', passes);
+		add('name-set', size);
+		add('name-add', size);
+		add('name-get', passes * sum);
+		add('name-has', 256);
+		add('name-count', passes);
+		let length = 0, mixed = 0, even = 0;
+		for (let i = 0; i < size; i++) {
+			const id = ((i * 37 + round) & (size - 1)) * 31 + 100;
+			// name-count adds one per pass to every insertion index.
+			if (i + passes > passes) length += ('sensor-' + id).length;
+			const key = i * 7919 + round;
+			for (let p = 0; p < passes; p++) mixed += i < p ? i : key & 255;
+			if (key % 2 === 0) even++;
+		}
+		add('name-each', passes * length);
+		add('map-each', mixed);
+		add('set-each', passes * even);
+	}
+	return totals;
+}
+
+function growth() {
+	const totals = {};
+	for (const size of [64, 256, 1024, 4096]) for (const kind of ['words', 'doubles', 'names']) {
+		totals[kind + '-grow-' + size] = size;
+		totals[kind + '-refill-' + size] = size - 1;
+	}
+	return totals;
+}
+
+// The samples of this control are bytes.
+function growthMemory() {
+	const totals = {};
+	for (const size of [64, 256, 1024, 4096]) for (const kind of ['words', 'doubles', 'names']) {
+		for (const part of ['internal-peak', 'internal-held', 'internal-block', 'external-peak', 'external-held'])
+			totals[[kind, size, part].join('-')] = size;
+	}
+	return totals;
+}
+
 const checks = { strings, vary, dispatch, ownership, records, 'json-rows': jsonRows, 'json-stringify': jsonStringify,
-	'typed-memory': typedMemory, json };
+	'typed-memory': typedMemory, json, keys, growth, 'growth-memory': growthMemory };
 export function controlJob(entry) {
 	if (typeof entry !== 'string' || !Object.hasOwn(checks, entry)) throw new Error('Unknown stand-alone control');
 	const name = 'control-only-' + entry;

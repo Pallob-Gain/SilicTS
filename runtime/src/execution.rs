@@ -31,6 +31,9 @@ struct SuspendedFrame {
     owner: u8,
 }
 
+// Shares the reservation operand, above its count or register and flag bit.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+const ROW_IS_SET: usize = 1 << 17;
 const RETURN_LOAN: u8 = 1 << aot::CALL_OWNER_BITS;
 const RETURN_TAKE: u8 = RETURN_LOAN >> 1;
 const _: () = assert!(MAX_CALL_ARGUMENTS <= RETURN_TAKE as usize);
@@ -1349,7 +1352,7 @@ impl Machine<'_> {
     #[cfg(feature = "reuse-scalar-block")]
     #[inline(always)]
     fn open_scalar(&mut self, dst: usize, layout_id: usize) -> Option<*mut u8> {
-        if !matches!(self.registers.get(dst), Some(None)) || !self.native.gc_quiet_after(0) { return None; }
+        if !matches!(self.registers.get(dst), Some(None)) || !self.native.gc_quiet() { return None; }
         let bound = self.retained_storage?;
         let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let used = active.saturating_add(bound + self.native.external_retained_storage_bytes());
@@ -1775,11 +1778,21 @@ impl Machine<'_> {
 
     #[inline(always)]
     pub(super) fn fixed_read<const OP: u8, const SELECTOR: usize>(
-        &mut self, dst: usize, window: usize, result: Option<(u32, &mut u64)>,
+        &mut self, dst: usize, window: usize, #[allow(unused_mut)] mut result: Option<(u32, &mut u64)>,
     ) -> i32 {
         #[cfg(feature = "profiling")]
         let sample = if OP == 54 { self.native.profiler.buffer_reads.begin(2) } else { None };
         let dst = self.gc_operand(dst);
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+        if OP == 55 && matches!(SELECTOR, 161 | 163 | 169) && window >> 16 == 2 {
+            let source = window & 0xffff;
+            if let (Some((tag, out)), Ok([Some(owner), Some(key), slot])) =
+                (&mut result, self.registers.get_disjoint_mut([source, source + 1, dst]))
+            {
+                let find = |table: &collections::Table| collections::find_key(table, key);
+                if let Some(status) = Self::flat_lookup::<SELECTOR>(owner, slot, *tag, out, find) { return status; }
+            }
+        }
         #[cfg(feature = "profiling")]
         let checked = sample.as_ref().map(|_| crate::profiling::awaits::Stamp::start());
         let value = self.fixed_read_value::<OP>(SELECTOR, window);
@@ -1944,20 +1957,65 @@ impl Machine<'_> {
         Some(ptr)
     }
 
-    /// Check old scratch owners before borrowing rows for native arithmetic.
-    /// A refusal does not advance the iterator.
+    /// Lend the rows of a proven traversal in place of creating its iterator.
+    /// Every refusal precedes the first effect and leaves the creation, with
+    /// its exact quota and errors, to the ordinary path. Near a limit that
+    /// path decides alone. The slots that an iterator and its steps would
+    /// replace lose their owners here.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
-    pub(super) fn cursor_words(&mut self, flags: usize, scratch: u64) -> Option<(*const u32, u32)> {
-        let flags = self.gc_operand(flags);
-        if flags >> 17 != 0 || !self.native.external_storage_stable() { return None; }
+    pub(super) fn table_rows(&mut self, flags: u32, scratch: u64) -> Option<(*const u8, i32, i32)> {
+        let source = (flags >> 16) as u8 as usize;
+        let rows = collections::table_rows(
+            self.registers.get(source)?.as_ref()?, self.registers.get(source + 1)?.as_ref()?, flags as u16)?;
+        if !self.native.values.spare_slot() { return None; }
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
+        let mut cached = self.retained_storage;
+        if Self::collection_budget(self.native, active, &mut cached, Some(std::mem::size_of::<collections::Iterator>())).is_some() {
+            return None;
+        }
+        self.native.values.allocations += 1;
+        // The first step after a creation polls. The argument slot roots the
+        // table and collection never moves its rows.
+        self.gc_operand(0);
         let bytes = scratch.to_le_bytes();
         for &reg in bytes[1..].get(..usize::from(bytes[0]))? {
+            let reg = usize::from(reg);
+            if !matches!(self.registers.get(reg)?,
+                None | Some(Value::Number(_) | Value::Bool(_) | Value::Primitive(..) | Value::Null | Value::Undefined))
+            { self.assign(reg, Value::Undefined).ok()?; }
+        }
+        Some(rows)
+    }
+
+    /// One whole step of a for-of iterator over a table: advance, project and
+    /// check the kinds. The destinations receive plain values. The raw
+    /// projections and the exhausted flag, which only that step would read,
+    /// keep their earlier plain values. No write here can change an owner or
+    /// a charge, so a stable external charge replaces the quota test.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    pub(super) fn cursor_row(&mut self, flags: u32, slots: u64) -> Option<[u64; 2]> {
+        let flags = self.gc_operand(flags as usize) as u32;
+        if !self.native.external_storage_stable() { return None; }
+        // The destinations lead the list of slots that must hold plain values.
+        let slots = slots.to_le_bytes();
+        for &reg in slots.get(..(flags >> 9) as usize & 7)? {
             if !matches!(self.registers.get(usize::from(reg))?,
                 None | Some(Value::Number(_) | Value::Bool(_) | Value::Primitive(..) | Value::Null | Value::Undefined))
             { return None; }
         }
-        collections::cursor_words(self.registers.get(flags & 255)?.as_ref()?,
-            flags & (1 << 16) != 0, (flags >> 8) as u8)
+        let source = (flags >> 16) as u8 as usize;
+        let row = collections::cursor_row(self.registers.get(source)?.as_ref()?, flags as u16)?;
+        let mut write = |reg: u8, lane: u8, bits: u64| {
+            let value = match lane {
+                0 => return,
+                10 => Value::Number(f64::from_bits(bits)),
+                kind => Value::Primitive(kind, primitives::Bits(bits)),
+            };
+            std::mem::forget(self.registers[usize::from(reg)].replace(value));
+        };
+        write(slots[0], flags as u8 & 15, row[0]);
+        write(slots[1], flags as u8 >> 4, row[1]);
+        Some(row)
     }
 
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
@@ -2003,6 +2061,36 @@ impl Machine<'_> {
         }
     }
 
+    /// Publish a scalar outcome over a slot that holds no owner. Such a write
+    /// changes neither a reference count nor the string charge, so it needs
+    /// none of the checks of a general assignment. Decline before any effect.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    #[inline]
+    fn flat_lookup<const OP: usize>(
+        owner: &Value, slot: &mut Option<Value>, tag: u32, out: &mut u64,
+        find: impl FnOnce(&collections::Table) -> Option<usize>,
+    ) -> Option<i32> {
+        if !matches!(slot, None | Some(Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_) | Value::Primitive(..))) {
+            return None;
+        }
+        let (found, bits) = collections::scalar_lookup::<OP>(owner, find)?;
+        let value = match found {
+            0 => Value::Undefined,
+            11 => Value::Number(f64::from_bits(bits)),
+            12 => Value::Bool(bits != 0),
+            kind => Value::Primitive(kind, primitives::Bits(bits)),
+        };
+        std::mem::forget(slot.replace(value));
+        Some(if u32::from(found) == tag & !aot::SCALAR_OPTIONAL && found != 0 {
+            *out = bits;
+            OK
+        } else if found == 0 && tag & aot::SCALAR_OPTIONAL != 0 {
+            aot::SCALAR_NULLISH
+        } else {
+            aot::SCALAR_MISMATCH
+        })
+    }
+
     // The generated caller proved that this is the final use of a native
     // key temporary. Consume its raw bits without a frame store or f64 cast.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
@@ -2012,6 +2100,12 @@ impl Machine<'_> {
     ) -> i32 {
         let dst = self.gc_operand(dst);
         let kind = flags >> 16;
+        if matches!(kind, 5 | 6) {
+            let find = |table: &collections::Table| collections::find_word(table, kind as u8, bits);
+            if let Some([Some(owner), slot]) = self.registers.get_disjoint_mut([source, dst]).ok() {
+                if let Some(status) = Self::flat_lookup::<OP>(owner, slot, flags & 0xffff, out, find) { return status; }
+            }
+        }
         if !matches!(kind, 1..=6 | 9) {
             return self.trap(typed::panic::BAD_SCALAR_OPERATION);
         }
@@ -2587,36 +2681,6 @@ impl Machine<'_> {
         }
     }
 
-    // First i32 insertion can bypass both transient Value arguments
-    // and the generic probe. A cleared table may have a live iterator
-    // waiting on its next sequence number. Only a fresh table qualifies.
-    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
-    fn first_i32_row(
-        &mut self, dst: usize, source: usize, item: u32, hint: usize, is_set: bool,
-    ) -> Option<Result<()>> {
-        let receiver = self.registers.get(source)?.as_ref()?;
-        let previous = self.registers.get(dst)?.as_ref();
-        let table = match (is_set, receiver) {
-            (false, Value::Map(t)) | (true, Value::Set(t)) => t,
-            _ => return None,
-        };
-        if !table.borrow().fresh() { return None; }
-        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
-        let mut cached = self.retained_storage;
-        let result = self.native.values.start_compact_table(
-            table, 6, if is_set { 0 } else { 6 }, if is_set { 0 } else { item },
-            |growth| Self::collection_budget(self.native, active, &mut cached, growth),
-            || self.table_hint(hint),
-        );
-        self.retained_storage = cached;
-        if result.is_err() { return Some(result); }
-        match (receiver, previous) {
-            (Value::Map(a), Some(Value::Map(b))) | (Value::Set(a), Some(Value::Set(b)))
-                if Rc::ptr_eq(a, b) => Some(Ok(())),
-            _ => Some(self.assign(dst, receiver.clone())),
-        }
-    }
-
     // Each encoded slot must still refer to the receiver. Distinct slot
     // indices account for distinct Rc owners, including the first result.
     // Even one owner outside this frame could observe a cancellation.
@@ -2652,49 +2716,94 @@ impl Machine<'_> {
     pub(super) fn collection_insert_i32<const OP: usize>(
         &mut self, dst: usize, source: usize, key: u32, item: u32, hint: usize,
     ) -> i32 {
-        let flagged = dst & aot::SAME_RECEIVER != 0;
         #[cfg(not(all(target_os = "espidf", feature = "fixed-aot")))]
-        if flagged && !self.compiled.is_some_and(CompiledProgram::typed_native) {
-            return self.trap(crate::typed::panic::BAD_COLLECTION_FLAG);
+        if !self.compiled.is_some_and(CompiledProgram::typed_native) {
+            if dst & aot::SAME_RECEIVER != 0 {
+                return self.trap(crate::typed::panic::BAD_COLLECTION_FLAG);
+            }
+            if dst & aot::GC_FRESH != 0 { return self.insert_i32_checked::<OP>(dst, source, key, item, hint); }
         }
-        let same = cfg!(all(target_os = "espidf", feature = "fixed-aot")) && flagged;
-        let dst = self.gc_operand(dst & !aot::SAME_RECEIVER);
+        let status = self.insert_i32_row(dst, source, key, item, hint | if OP == 168 { ROW_IS_SET } else { 0 });
+        if status != aot::SCALAR_DECLINED { return status; }
+        self.insert_i32_checked::<OP>(dst & !aot::SAME_RECEIVER, source, key, item, hint)
+    }
+
+    // One short body for the repeated insertions of Map and Set, under the
+    // cached storage bound. A refusal changes no row, owner or bound and
+    // leaves a due collection to the checked path, which then performs the
+    // whole insertion once.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    #[inline(never)]
+    fn insert_i32_row(&mut self, dst: usize, source: usize, key: u32, item: u32, hint: usize) -> i32 {
+        if dst & aot::GC_FRESH == 0 && !self.native.gc_quiet() { return aot::SCALAR_DECLINED; }
         // The fixed emitter proves identical owners across every incoming
         // edge. Retain the source slot even then for snapshot fallback.
-        if let Some(cached) = self.retained_storage {
-            let owner = |slot| match (OP, self.registers.get(slot)) {
-                (162, Some(Some(Value::Map(t)))) | (168, Some(Some(Value::Set(t)))) => Some(t),
-                _ => None,
-            };
-            if let Some(table) = owner(source).filter(|table| {
-                same || owner(dst).is_some_and(|prior| Rc::ptr_eq(prior, table))
-            }) {
-                let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
-                let used = active.saturating_add(cached).saturating_add(self.native.external_retained_storage_bytes());
-                if let Some(growth) = table.borrow_mut().insert_reserved_i32(
-                    &self.native.values, used, key, item, OP == 168,
-                ) {
-                    self.retained_storage = Some(cached + growth);
-                    return OK;
-                }
+        let same = cfg!(all(target_os = "espidf", feature = "fixed-aot")) && dst & aot::SAME_RECEIVER != 0;
+        let dst = dst & !(aot::SAME_RECEIVER | aot::GC_FRESH);
+        let Some(cached) = self.retained_storage else { return aot::SCALAR_DECLINED };
+        let is_set = hint & ROW_IS_SET != 0;
+        let owner = |slot: usize| match self.registers.get(slot) {
+            Some(Some(Value::Map(table))) if !is_set => Some(table),
+            Some(Some(Value::Set(table))) if is_set => Some(table),
+            _ => None,
+        };
+        let Some(table) = owner(source) else { return aot::SCALAR_DECLINED };
+        // Repeated mutation returns the same receiver, already published.
+        if same || owner(dst).is_some_and(|prior| Rc::ptr_eq(prior, table)) {
+            let used = *self.live_strings + self.invocation.register_strings + self.suspended_strings
+                + cached + self.native.external_retained_storage_bytes();
+            let Ok(mut rows) = table.try_borrow_mut() else { return aot::SCALAR_DECLINED };
+            if let Some(growth) = rows.append_i32(&self.native.values, used, key, item, is_set) {
+                drop(rows);
+                self.retained_storage = Some(cached + growth);
+                return OK;
             }
         }
-        self.insert_i32_checked::<OP>(dst, source, key, item, hint)
+        self.insert_i32_general(dst, source, key, item, hint)
+    }
+
+    // First rows, physical growth and probed keys, still without a Value.
+    // The caller has polled and found a cached bound and the receiver.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    #[inline(never)]
+    fn insert_i32_general(&mut self, dst: usize, source: usize, key: u32, item: u32, hint: usize) -> i32 {
+        const DECLINED: i32 = aot::SCALAR_DECLINED;
+        let is_set = hint & ROW_IS_SET != 0;
+        let Some(cached) = self.retained_storage else { return DECLINED };
+        let Some(Some(Value::Map(table) | Value::Set(table))) = self.registers.get(source) else { return DECLINED };
+        if dst >= self.registers.len() { return DECLINED; }
+        let used = *self.live_strings + self.invocation.register_strings + self.suspended_strings
+            + cached + self.native.external_retained_storage_bytes();
+        let hint = if key == 0 && table.try_borrow().is_ok_and(|table| table.fresh()) {
+            self.table_hint(hint & !ROW_IS_SET)
+        } else { 0 };
+        let Ok(mut rows) = table.try_borrow_mut() else { return DECLINED };
+        let Some(growth) = rows.insert_i32(&self.native.values, used, key, item, is_set, hint) else { return DECLINED };
+        drop(rows);
+        self.retained_storage = Some(cached + growth);
+        // Publish the receiver after the insertion, like the checked path.
+        if let Some(Value::Map(prior) | Value::Set(prior)) = &self.registers[dst] {
+            if Rc::ptr_eq(prior, table) { return OK; }
+        }
+        let table = Rc::clone(table);
+        let receiver = if is_set { Value::Set(table) } else { Value::Map(table) };
+        match &mut self.registers[dst] {
+            // An empty slot has neither an owner nor a string charge.
+            slot @ None => { std::mem::forget(slot.replace(receiver)); OK }
+            _ => match self.assign(dst, receiver) {
+                Ok(()) => OK,
+                Err(error) => self.trap(error),
+            },
+        }
     }
 
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    #[cold]
     #[inline(never)]
     fn insert_i32_checked<const OP: usize>(
         &mut self, dst: usize, source: usize, key: u32, item: u32, hint: usize,
     ) -> i32 {
-        if key == 0 {
-            if let Some(result) = self.first_i32_row(dst, source, item, hint, OP == 168) {
-                return match result {
-                    Ok(()) => OK,
-                    Err(error) => self.trap(error),
-                };
-            }
-        }
+        let dst = self.gc_operand(dst);
         let key = Value::from(key as i32);
         let item = if OP == 162 { Value::from(item as i32) } else { Value::Undefined };
         match self.build_collection_hint::<OP>(dst, source, hint, Some((&key, &item))) {
@@ -4977,32 +5086,137 @@ mod accounting_tests {
 
     #[test]
     fn first_word_does_not_publish_on_pressure_or_restart_after_clear() {
-        let mut native = NativeState::default();
-        with_constants(&mut native, &[], &[], |m| {
-            for is_set in [false, true] {
+        for (is_set, key) in [false, true].into_iter()
+            .flat_map(|is_set| [0, 1, -1, 12345, i32::MIN, i32::MAX].map(|key| (is_set, key)))
+        {
+            let mut native = NativeState::default();
+            with_constants(&mut native, &[], &[], |m| {
                 if is_set { m.build_collection::<167>(0, 0).unwrap(); }
                 else { m.build_collection::<160>(0, 0).unwrap(); }
+                let flags = 0x10006 | if is_set { ROW_IS_SET } else { 0 };
+                let insert = |m: &mut Machine<'_>| if is_set {
+                    m.collection_insert_i32::<168>(1, 0, key as u32, 0, 0x10006)
+                } else {
+                    m.collection_insert_i32::<162>(1, 0, key as u32, u32::MAX, 0x10006)
+                };
                 m.assign(1, Value::String("kept".into())).unwrap();
                 m.assign(6, Value::from(8i32)).unwrap();
+                m.native.collect_cycles_if_needed();
+                m.native.retained_storage_bound(&mut m.retained_storage);
                 let before = m.native.retained_storage_bytes();
-                *m.live_strings = MAX_STRING_STORAGE_BYTES - before - m.invocation.register_strings;
-                assert!(m.first_i32_row(1, 0, u32::MAX, 0x10006, is_set).unwrap().is_err());
+                // The exact row still fails one byte above the quota.
+                let entry = collections::ROW_CHARGE;
+                let row = entry + m.invocation.register_strings;
+                *m.live_strings = MAX_STRING_STORAGE_BYTES - before - row + 1;
+                assert_eq!(m.insert_i32_row(1, 0, key as u32, u32::MAX, flags), aot::SCALAR_DECLINED);
+                assert_eq!(insert(m), TRAP);
                 assert_eq!(m.registers[1], Some(Value::String("kept".into())));
                 assert_eq!(m.invocation.register_strings, 4);
                 assert_eq!(m.native.retained_storage_bytes(), before);
-                *m.live_strings = 0;
-                m.first_i32_row(1, 0, u32::MAX, 0x10006, is_set).unwrap().unwrap();
+                // The retry may use the last byte, which needs the checked path.
+                *m.live_strings -= 1;
+                assert_eq!(insert(m), OK);
                 assert_eq!(m.registers[0], m.registers[1]);
                 assert_eq!(m.invocation.register_strings, 0);
-                let owner = m.registers[0].as_ref().unwrap();
-                if !is_set {
-                    assert_eq!(collections::lookup::<161>(owner, &Value::from(0i32)).unwrap(), Value::from(-1i32));
-                }
-                let (Value::Map(table) | Value::Set(table)) = owner else { unreachable!() };
+                assert_eq!(m.native.retained_storage_bytes(), before + entry);
+                let owner = m.registers[0].clone().unwrap();
+                let read = |key: i32| if is_set {
+                    collections::lookup::<169>(&owner, &Value::from(key))
+                } else {
+                    collections::lookup::<161>(&owner, &Value::from(key))
+                }.unwrap();
+                assert_eq!(read(key), if is_set { Value::Bool(true) } else { Value::from(-1i32) });
+                assert_eq!(read(key ^ 1), if is_set { Value::Bool(false) } else { Value::Undefined });
+                *m.live_strings = 0;
+                let (Value::Map(table) | Value::Set(table)) = &owner else { unreachable!() };
                 table.borrow_mut().clear_storage();
-                assert!(m.first_i32_row(1, 0, 0, 8, is_set).is_none());
-            }
-        });
+                assert!(!table.borrow().fresh());
+                assert_eq!(m.insert_i32_row(1, 0, key as u32, 0, flags), aot::SCALAR_DECLINED);
+            });
+        }
+    }
+
+    #[test]
+    fn flat_rows_match_the_checked_insertion_for_every_key_order() {
+        // xorshift only picks the scenario; both paths receive the same one.
+        let mut seed = 0x9e37_79b9u32;
+        let mut next = move |n: u32| {
+            seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5;
+            seed % n
+        };
+        for case in 0..240 {
+            let is_set = case % 2 == 1;
+            let shape = case / 2 % 6;
+            let count = 1 + next(70);
+            let keys: Vec<i32> = (0..count).map(|i| match shape {
+                0 => i as i32,
+                1 => i as i32 + 5,
+                2 => (count - i) as i32,
+                3 => next(24) as i32,
+                4 => (next(9) as i32 - 4).wrapping_mul(0x1234_5677),
+                _ => [i32::MIN, -1, 0, 1, i32::MAX, 65535, 65536][next(7) as usize],
+            }).collect();
+            let deletion = next(5);
+            let mut flat = NativeState::default();
+            let mut checked = NativeState::default();
+            let run = |native: &mut NativeState, direct: bool| -> (Vec<(Value, Value)>, usize, usize) {
+                let mut result = None;
+                with_constants(native, &[], &[], |m| {
+                    let mut taken = 0;
+                    if is_set { m.build_collection::<167>(0, 0).unwrap(); }
+                    else { m.build_collection::<160>(0, 0).unwrap(); }
+                    m.native.collect_cycles_if_needed();
+                    for (i, &key) in keys.iter().enumerate() {
+                        let item = (i as u32).wrapping_mul(0x9e37_79b1);
+                        m.native.retained_storage_bound(&mut m.retained_storage);
+                        if direct {
+                            let hint = if is_set { ROW_IS_SET } else { 0 };
+                            taken += usize::from(m.insert_i32_row(2, 0, key as u32, item, hint) == OK);
+                        }
+                        // After the direct attempt this is an overwrite with
+                        // the same value, so both sides stay comparable.
+                        m.assign(4, Value::from(key)).unwrap();
+                        m.assign(5, Value::from(item as i32)).unwrap();
+                        m.assign(3, m.registers[0].clone().unwrap()).unwrap();
+                        if is_set { m.build_collection::<168>(6, 3).unwrap(); }
+                        else { m.build_collection::<162>(6, 3).unwrap(); }
+                        if deletion == 1 && i % 7 == 3 {
+                            m.assign(4, Value::from(keys[i / 2])).unwrap();
+                            let op = m.registers[4].clone().unwrap();
+                            let owner = m.registers[0].clone().unwrap();
+                            let op = if is_set { (170, op) } else { (164, op) };
+                            m.native.values.collection_operation(op.0, &[&owner, &op.1], 0).unwrap();
+                        }
+                        assert!(m.retained_storage.is_none_or(|n| n >= m.native.retained_storage_bytes()));
+                        assert!(!direct || taken == 0 || m.registers[2] == m.registers[0]);
+                    }
+                    let owner = m.registers[0].as_ref().unwrap();
+                    let (Value::Map(table) | Value::Set(table)) = owner else { unreachable!() };
+                    let mut rows = Vec::new();
+                    let bytes = {
+                        let table = table.borrow();
+                        for (key, value) in table.rows() { rows.push((key, value)); }
+                        table.storage_bytes()
+                    };
+                    for (key, value) in &rows {
+                        if is_set {
+                            assert_eq!(collections::lookup::<169>(owner, key).unwrap(), Value::Bool(true));
+                        } else {
+                            assert_eq!(collections::lookup::<161>(owner, key).unwrap(), *value);
+                        }
+                    }
+                    result = Some((rows, bytes, taken));
+                });
+                result.unwrap()
+            };
+            let (rows, bytes, taken) = run(&mut flat, true);
+            let (expected, exact, _) = run(&mut checked, false);
+            assert_eq!(rows, expected, "{keys:?}");
+            assert_eq!(bytes, exact, "{keys:?}");
+            // Without deletions only the insertion that builds an index and
+            // the ones it replaces at a doubling need the checked path.
+            if deletion != 1 { assert!(taken + 5 >= keys.len(), "{taken} of {keys:?}"); }
+        }
     }
 
     #[test]
@@ -5150,6 +5364,62 @@ mod accounting_tests {
             assert!(m.retained_storage.is_some());
             assert!(m.cursor_window(5, 7, 1, 3).is_some());
             assert_eq!(m.registers[7], Some(Value::from(19i32)));
+        });
+    }
+
+    #[test]
+    fn a_table_is_lent_only_while_its_iterator_would_need_no_limit_check() {
+        let mut native = NativeState::default();
+        with_constants(&mut native, &[], &[], |m| {
+            const PAIR: u32 = 0x166;
+            // Slots 3 to 5 stand for the cursor, its flag and a projection.
+            let scratch = u64::from_le_bytes([3, 3, 4, 5, 0, 0, 0, 0]);
+            m.build_collection::<160>(0, 0).unwrap();
+            for key in [-3, 17] {
+                m.assign(1, Value::from(key as i32)).unwrap();
+                m.assign(2, Value::from(99i32)).unwrap();
+                m.build_collection::<162>(6, 0).unwrap();
+            }
+            m.assign(1, Value::Number(0.)).unwrap();
+            // An earlier traversal left its iterator and a text behind.
+            m.build_collection::<173>(3, 0).unwrap();
+            m.assign(4, Value::String("kept".into())).unwrap();
+            m.assign(5, Value::from(8i32)).unwrap();
+            let refused = |m: &mut Machine<'_>, flags: u32| {
+                let count = m.native.values.allocations;
+                assert!(m.table_rows(flags, scratch).is_none());
+                assert_eq!(m.native.values.allocations, count);
+                assert!(matches!(m.registers[3], Some(Value::Iterator(_))));
+                assert_eq!(m.registers[4], Some(Value::String("kept".into())));
+            };
+            refused(m, 0x165);
+            refused(m, PAIR | 3 << 16);
+            refused(m, PAIR | 200 << 16);
+            *m.live_strings = MAX_STRING_STORAGE_BYTES * 3 / 4;
+            refused(m, PAIR);
+            *m.live_strings = 0;
+            let mut keep = Vec::new();
+            while m.native.values.spare_slot() {
+                keep.push(m.native.values.new_table(false, 0).unwrap());
+            }
+            refused(m, PAIR);
+            drop(keep);
+            // Only the ordinary creation prunes the registry.
+            refused(m, PAIR);
+            m.build_collection::<173>(3, 0).unwrap();
+            let count = m.native.values.allocations;
+            let (base, rows, stride) = m.table_rows(PAIR, scratch).unwrap();
+            assert_eq!((rows, stride), (2, 16));
+            assert_eq!(m.native.values.allocations, count + 1);
+            // SAFETY: slot 0 owns the unchanged table.
+            unsafe {
+                assert_eq!(*base.cast::<i32>(), -3);
+                assert_eq!(*base.add(20).cast::<i32>(), 99);
+            }
+            assert_eq!(m.registers[3], Some(Value::Undefined));
+            assert_eq!(m.registers[4], Some(Value::Undefined));
+            assert_eq!(m.registers[5], Some(Value::from(8i32)));
+            assert_eq!(m.invocation.register_strings, 0);
         });
     }
 
@@ -5315,6 +5585,78 @@ mod accounting_tests {
     }
 
     #[test]
+    fn a_fused_row_step_refuses_before_it_advances_and_writes_only_plain_slots() {
+        let mut native = NativeState::default();
+        with_constants(&mut native, &[], &[], |m| {
+            let put = |m: &mut Machine<'_>, key: Value, value: Value| {
+                m.assign(1, key).unwrap();
+                m.assign(2, value).unwrap();
+                m.build_collection::<162>(6, 0).unwrap();
+            };
+            // Cursor 3, exhausted flag 4, destinations 5 and 7.
+            const CURSOR: u32 = 3 << 16 | 3 << 9;
+            const PAIR: u32 = 0x166 | CURSOR;
+            let slots = u64::from_le_bytes([5, 7, 4, 0, 0, 0, 0, 0]);
+            m.build_collection::<160>(0, 0).unwrap();
+            for key in [-3i32, 17, 19, 23] { put(m, Value::from(key), Value::from(key * 2)); }
+            m.assign(1, Value::Number(0.)).unwrap();
+            m.build_collection::<173>(3, 0).unwrap();
+            for held in [4, 5, 7] {
+                m.assign(held, Value::String("held".into())).unwrap();
+                assert!(m.cursor_row(PAIR, slots).is_none());
+                assert_eq!(m.invocation.register_strings, 4);
+                m.assign(held, Value::Undefined).unwrap();
+            }
+            // Another lane, a single column, a slot outside the frame, no iterator.
+            for flags in [0x165 | CURSOR, 0x156 | CURSOR, 6 | CURSOR, PAIR | 200 << 16, 0x166 | 3 << 9] {
+                assert!(m.cursor_row(flags, slots).is_none());
+            }
+            assert!(m.cursor_row(PAIR, slots & !0xff | 200).is_none());
+            *m.live_strings = MAX_STRING_STORAGE_BYTES;
+            assert_eq!(m.cursor_row(PAIR, slots), Some([u64::from(-3i32 as u32), u64::from(-6i32 as u32)]));
+            *m.live_strings = 0;
+            assert_eq!(m.registers[5], Some(Value::from(-3i32)));
+            assert_eq!(m.registers[7], Some(Value::from(-6i32)));
+            assert_eq!(m.registers[4], Some(Value::Undefined));
+            // Each step finds the live row after a deletion, and a new lane
+            // leaves the cursor to the checked step.
+            m.assign(1, Value::from(17i32)).unwrap();
+            m.read_collection::<164>(6, 0, 1).unwrap();
+            assert_eq!(m.cursor_row(PAIR, slots), Some([19, 38]));
+            put(m, Value::from(29i32), Value::Number(0.5));
+            assert_eq!(m.cursor_row(0x106 | CURSOR, slots), Some([23, 0]));
+            assert!(m.cursor_row(PAIR, slots).is_none());
+            assert_eq!(m.cursor_row(0x1a6 | CURSOR, slots), Some([29, 0.5f64.to_bits()]));
+            // Text in a column that nobody reads still has its quota check.
+            put(m, Value::String("key".into()), Value::Number(-0.));
+            assert!(m.cursor_row(0x1a0 | CURSOR, slots).is_none());
+            m.assign(1, Value::String("key".into())).unwrap();
+            m.read_collection::<164>(6, 0, 1).unwrap();
+            assert!(m.cursor_row(0x100 | CURSOR, slots).is_none());
+            m.read_collection::<215>(4, 3, 0).unwrap();
+            assert_eq!(m.registers[4], Some(Value::Bool(false)));
+            m.read_collection::<216>(4, 3, 0).unwrap();
+            m.read_collection::<215>(4, 3, 0).unwrap();
+            assert_eq!(m.registers[4], Some(Value::Bool(true)));
+            put(m, Value::from(31i32), Value::from(1i32));
+            assert!(m.cursor_row(0x100 | CURSOR, slots).is_none());
+            // A small set with a hole serves only its key column.
+            m.build_collection::<167>(0, 0).unwrap();
+            for key in 0..4i32 {
+                m.assign(1, Value::from(key)).unwrap();
+                m.build_collection::<168>(6, 0).unwrap();
+            }
+            m.assign(1, Value::from(1i32)).unwrap();
+            m.read_collection::<170>(6, 0, 1).unwrap();
+            m.assign(1, Value::Number(0.)).unwrap();
+            m.build_collection::<173>(3, 0).unwrap();
+            assert!(m.cursor_row(PAIR, slots).is_none());
+            for key in [0, 2, 3] { assert_eq!(m.cursor_row(6 | CURSOR, slots).unwrap()[0], key); }
+            assert!(m.cursor_row(6 | CURSOR, slots).is_none());
+        });
+    }
+
+    #[test]
     fn collection_scalar_cursor_checks_combined_quota_before_advancing() {
         let mut native = NativeState::default();
         with_constants(&mut native, &[], &[], |m| {
@@ -5395,6 +5737,52 @@ mod accounting_tests {
             assert_eq!(bits, 1);
             assert_eq!(m.registers[0], Some(Value::Bool(true)));
             assert_eq!(m.produce_scalar::<55>(0, 169, 2 << 16, 12, &mut bits), TRAP);
+        });
+    }
+
+    #[test]
+    fn flat_lookups_replace_only_a_scalar_slot_and_otherwise_keep_the_assignment() {
+        let mut native = NativeState::default();
+        with_constants(&mut native, &[], &[], |m| {
+            let (wanted, i32_flags) = (6 | aot::SCALAR_OPTIONAL, 6 << 16);
+            let word = |n: i32| Value::from(n);
+            let mut bits = 0;
+            m.value_operation(0, 160, 0).unwrap(); // new Map()
+            for (key, value) in [(word(-7919), word(41)), (word(12), Value::Undefined), (word(90), Value::Number(2.5)),
+                (Value::String("id".into()), word(-3)), (word(4), Value::String("text".into()))] {
+                m.assign(1, key).unwrap();
+                m.assign(2, value).unwrap();
+                m.value_operation(3, 162, 3 << 16).unwrap();
+            }
+            m.assign(3, Value::Null).unwrap();
+            let charged = m.invocation.register_strings;
+            for (key, expected) in [(-7919, OK), (12, aot::SCALAR_NULLISH), (5, aot::SCALAR_NULLISH), (90, aot::SCALAR_MISMATCH)] {
+                // The old string leaves with its charge on the general path.
+                m.assign(3, Value::String("previous owner".into())).unwrap();
+                for _ in 0..2 {
+                    assert_eq!(m.word_lookup::<161>(3, 0, key as u32, i32_flags | wanted, &mut bits), expected);
+                    assert_eq!(m.invocation.register_strings, charged);
+                    if expected == OK { assert_eq!(bits, 41); }
+                }
+            }
+            assert_eq!(m.registers[3], Some(Value::Number(2.5)));
+            // A string value is published by the general path only.
+            assert_eq!(m.word_lookup::<161>(3, 0, 4, i32_flags | wanted, &mut bits), aot::SCALAR_MISMATCH);
+            assert_eq!(m.registers[3], Some(Value::String("text".into())));
+            assert_eq!(m.invocation.register_strings, charged + 4);
+            m.assign(1, Value::String("id".into())).unwrap();
+            for _ in 0..2 {
+                assert_eq!(m.fixed_read::<55, 161>(3, 2 << 16, Some((wanted, &mut bits))), OK);
+                assert_eq!((bits, &m.registers[3]), (u64::from(-3i32 as u32), &Some(word(-3))));
+                assert_eq!(m.fixed_read::<55, 163>(3, 2 << 16, Some((12, &mut bits))), OK);
+                assert_eq!((bits, &m.registers[3]), (1, &Some(Value::Bool(true))));
+            }
+            // The destination may be the receiver or the key.
+            assert_eq!(m.fixed_read::<55, 163>(1, 2 << 16, Some((12, &mut bits))), OK);
+            assert_eq!(m.registers[1], Some(Value::Bool(true)));
+            assert_eq!(m.word_lookup::<163>(0, 0, 12, i32_flags | 12, &mut bits), OK);
+            assert_eq!(m.registers[0], Some(Value::Bool(true)));
+            assert_eq!(m.word_lookup::<163>(3, 0, 12, i32_flags | 12, &mut bits), TRAP);
         });
     }
 

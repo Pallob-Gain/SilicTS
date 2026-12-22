@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compileSource } from '../compiler/index.mjs';
 import { OP, crc32 } from '../compiler/bytecode.mjs';
+import { MACHINE_OP } from '../compiler/numeric-bytecode.mjs';
 import { REP, registerRepresentations } from '../compiler/types.mjs';
 import { allocateFunction, allocateRegisters } from '../compiler/registers.mjs';
 import { instructionOffset, packageSections } from './package-sections.mjs';
@@ -160,10 +161,93 @@ test('UVM40 preserves private scalar slots and retries with exact-width sharing 
 		return fn;
 	}
 	assert.equal(allocate(4).registers, 4);
-	const compact = allocate(257);
-	assert.equal(compact.registers, 2);
-	const writes = compact.instructions.filter(([op]) => op === OP.GPIO_READ || op === OP.DATE_NOW);
-	for (let i = 0; i < writes.length; i++) assert.equal(writes[i][1], i % 2);
+	for (const count of [257, 300, 4000]) {
+		const compact = allocate(count), kinds = new Map();
+		// Only as many slots are joined as the limit requires.
+		assert.equal(compact.registers, 256);
+		for (const [op, slot] of compact.instructions) if (op === OP.GPIO_READ || op === OP.DATE_NOW) {
+			assert.equal(kinds.get(slot) ?? op, op);
+			kinds.set(slot, op);
+		}
+	}
+});
+
+test('register pressure joins straight-line scalars before those of a loop, and late loops before early ones', () => {
+	const kinds = [REP.I32, REP.F32, REP.U32];
+	// Each block reads one opaque value, checks it and adds a constant to it.
+	// Blocks from `straight` on repeat until the reading is false.
+	function allocate(blocks, straight) {
+		const instructions = [[OP.CONST, 0, 0, 0], [OP.CONST, 1, 1, 0], [OP.CONST, 2, 2, 0]], sums = [];
+		for (let i = 0; i < blocks; i++) {
+			const base = 3 + i * 4, lane = i % 3, kind = kinds[lane] - REP.U8 + 1, head = instructions.length;
+			instructions.push([OP.VALUE_OP, base, 160, 0], [OP.UNBOX, base + 1, base, kinds[lane]],
+				[OP.MOVE, base + 2, base + 1, 0], [OP.LOG, base + 1, 0, 0],
+				[OP.PRIMITIVE, base + 3, base + 2, (lane << 16 | MACHINE_OP.ADD << 8 | kind) >>> 0], [OP.LOG, base + 3, 0, 0]);
+			sums.push([base + 3, instructions.length - 2]);
+			if (i >= straight) instructions.push([OP.JUMP_FALSE, base, 0, head + 8], [OP.JUMP, 0, 0, head]);
+		}
+		instructions.push([OP.RETURN, 0, 0, 0]);
+		const constants = kinds.map(kind => ({ primitive: kind - REP.U8 + 1, bits: '1' }));
+		const fn = { id: 0, registers: 3 + blocks * 4, instructions: instructions.map(ins => [...ins]) };
+		const plan = allocateFunction(fn, { packageVersion: 40, functions: [fn], constants }, {
+			arity: new Map(), handlers: new Map(), kernel: [false], property: [false],
+			machineReps: [registerRepresentations(fn, constants, 0, [], undefined, undefined, 40)],
+		});
+		const reps = registerRepresentations(plan, constants, 0, [], undefined, undefined, 40);
+		const slots = sums.map(([, pc]) => plan.instructions[pc][1]), uses = new Map();
+		slots.forEach((slot, i) => assert.equal(reps[slot], kinds[i % 3], 'one kind in each slot'));
+		for (const [op, slot] of plan.instructions) if (op !== OP.JUMP && op !== OP.LOG && op !== OP.JUMP_FALSE) uses.set(slot, (uses.get(slot) ?? 0) + 1);
+		return { registers: plan.registers, own: slots.map(slot => uses.get(slot) === 1) };
+	}
+	// No pressure: every sum keeps the range of its own definition.
+	const free = allocate(60, 0);
+	assert.ok(free.registers <= 256 && free.own.every(Boolean));
+	// 60 loops still fit when the 60 straight blocks before them join.
+	const mixed = allocate(120, 60);
+	assert.ok(mixed.registers <= 256);
+	assert.ok(mixed.own.slice(60).every(Boolean), 'loops keep their slots');
+	assert.ok(!mixed.own.slice(0, 60).every(Boolean));
+	// Loops alone: a prefix keeps its slots and only the rest joins.
+	const loops = allocate(150, 0), kept = loops.own.indexOf(false);
+	assert.ok(loops.registers <= 256);
+	assert.ok(kept > 60, 'kept ' + kept);
+	assert.ok(loops.own.slice(kept + 3).every(own => !own));
+	assert.ok(allocate(2000, 0).registers <= 256);
+});
+
+test('register pressure never joins live values or a scalar that only a signature proves', () => {
+	const compiler = (fn, more) => ({ packageVersion: 40, functions: [fn, ...more], startup: 0,
+		constants: ['f', { primitive: 6, bits: '1' }], callables: more.map(({ id }) => ({ fn: id, arity: 0 })) });
+	const leaf = { id: 1, name: 0, registers: 1, instructions: [[OP.CONST, 0, 1, 0], [OP.LOG, 0, 0, 0], [OP.RETURN, 0, 0, 0]] };
+	// Results whose kind comes from the callee may be known one proof round
+	// later than local ones, so the two never share a slot.
+	const calls = [];
+	for (let i = 0; i < 280; i++) calls.push([i % 2 ? OP.CALL : OP.CONST, i, 1, 0], [OP.LOG, i, 0, 0]);
+	const fn = { id: 0, name: 0, registers: 281, instructions: [...calls, [OP.CONST, 280, 1, 0], [OP.RETURN, 280, 0, 0]] };
+	allocateRegisters(compiler(fn, [leaf]), { enabled: true, report: false });
+	const results = new Set(), locals = new Set();
+	for (const [op, slot] of fn.instructions) if (op === OP.CALL) results.add(slot); else if (op === OP.CONST) locals.add(slot);
+	assert.ok(fn.registers <= 256 && results.size < 140 && locals.size < 141);
+	for (const slot of results) assert.ok(!locals.has(slot), 'slot ' + slot);
+	// A result without a reader joins its like, not the slot of a used value.
+	const mixed = [];
+	for (let i = 0; i < 300; i++) mixed.push([OP.CONST, i, 1, 0], ...(i % 2 ? [] : [[OP.LOG, i, 0, 0]]));
+	mixed.push([OP.RETURN, 0, 0, 0]);
+	const unread = { id: 0, name: 0, registers: 300, instructions: mixed };
+	allocateRegisters(compiler(unread, []), { enabled: true, report: false });
+	const seen = new Set(mixed.filter(([op]) => op === OP.LOG).map(([, slot]) => slot));
+	assert.ok(unread.registers <= 256 && seen.size > 1);
+	let writes = 0;
+	for (const [op, slot] of unread.instructions) if (op === OP.CONST) writes += seen.has(slot) ? 1 : 0;
+	assert.equal(writes, 150);
+	// 257 values that all stay live cannot be rescued.
+	const live = [];
+	for (let i = 0; i < 257; i++) live.push([OP.CONST, i, 1, 0]);
+	for (let i = 0; i < 257; i++) live.push([OP.LOG, i, 0, 0]);
+	live.push([OP.RETURN, 0, 0, 0]);
+	const wide = { ...compiler({ id: 0, name: 0, registers: 257, instructions: live }, []),
+		fail(node, message) { throw new Error(message); } };
+	assert.throws(() => allocateRegisters(wide, { enabled: true, report: false }), /'f' needs 257 registers/);
 });
 
 test('UVM40 keeps opaque parameter reads until exact machine operands can prove the leaf', () => {
