@@ -37,13 +37,28 @@ The report then says that the captures come from outside the session. A differen
 
 Each loop has the operation count of the source. An empty compiler barrier keeps the sum alive, so no loop becomes a formula. GCC does not form a zero-overhead loop around such a barrier, which can cost C one or two cycles per iteration. Loops over 256 elements use one barrier per pass instead, except `array-index-write`.
 
-The plain rows of `main` do what the compiled SilicTS loop does at the commit that added these ports. SilicTS reads and compares the string, stores the field and reads both bytes of `buffer-readInt16LE` on every iteration, and so do the ports. It moves the work of these seven cases out of the loop, and so do the ports:
+The plain rows do what the compiled SilicTS loops do. This was read from the disassembled SilicTS images of commit `2b8ab33db`. SilicTS reads and compares the string, stores the field and reads both bytes of `buffer-readInt16LE` on every iteration, and so do the ports. It moves the work of these nine cases out of the loop, and so do the ports:
 
-`class-field-read`, `object-field-read`, `string-concat`, `map-get`, `class-allocation`, `json-parse`, `json-typed`
+| Suite | Cases |
+| --- | --- |
+| main | `class-field-read`, `object-field-read`, `string-concat`, `map-get`, `class-allocation`, `json-parse`, `json-typed` |
+| extended | `class-local-read`, `generator-for-of` |
 
-Their `+forced` rows repeat the operation every time, over `empty-loop+forced`. They have no SilicTS counterpart and enter no ratio. If a later compiler stops hoisting one of the seven, compare it with the forced row.
+Their `+forced` rows repeat the operation every time. They have no SilicTS counterpart and enter no ratio. The `main` ones are measured over `empty-loop+forced`.
 
-`extended` has no such rows. Both sides do every operation there.
+- `object-field-read`, `class-local-read` and `generator-for-of` keep only the counter. Their sums come from a formula, so the result check of a plain row proves nothing about its loop. `generator-for-of` takes one turn for four values on both sides.
+- GCC counts the two `extended` loops with integers even in the `double` build, because their length is constant.
+- `json-parse` in SilicTS still asks on every iteration whether the text was parsed, with two runtime calls. The port has no such test.
+
+All other cases do every operation on both sides.
+
+A later compiler can change this. Disassemble the SilicTS images again at each commit that you measure. The source map lists the function of each `uvm_aot_fn_N`, and the timed loop follows the first call of `uvm_aot_clock_i64`:
+
+```powershell
+xtensa-esp32s3-elf-objdump -d --no-show-raw-insn out/extended-device/firmware.elf
+```
+
+If SilicTS repeats the work of one of the nine again, compare it with the forced row.
 
 ## Differences from SilicTS
 
@@ -52,5 +67,5 @@ Their `+forced` rows repeat the operation every time, over `empty-loop+forced`. 
 - **Map and Set.** C uses an open-addressed index over dense entries. C++ uses `std::unordered_map` over a vector. Both start empty and grow inside the timer. Neither supports deletion, and iteration ignores changes made during a walk.
 - **Records.** `class-escaping-store` allocates with `malloc` or `std::unique_ptr`. SilicTS also counts references to the shared object that each slot held before.
 - **JSON.** [json.inc](json.inc) reads one flat object of at most eight strings, 32-bit integers, booleans or nulls, and aborts on anything else. It accepts members in any order, repeated keys, whitespace and short escapes, but no `\u`. The previous result is freed inside the timer.
-- **Generator.** C steps a cursor in memory. C++ resumes a coroutine. SilicTS inlines this generator.
+- **Generator.** SilicTS inlines this generator and adds nothing at run time. The plain row is an empty loop. In the forced row C steps a cursor in memory and C++ resumes a coroutine for each value.
 - **Async.** C resumes a state machine and C++ a coroutine, each from a job queue and one turn per item. There are no Promise objects, owner wakes or timers between rounds. `async-first-us` in particular measures only the first turn, while SilicTS includes its owner loop. These rows are lower bounds and cannot support a limit.

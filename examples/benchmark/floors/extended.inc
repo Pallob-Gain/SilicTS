@@ -7,6 +7,7 @@
 //   map_entries (dense, in insertion order), and the same names with set_.
 #define POINTS 256
 #define PARSES 64
+#define VALUES 128
 
 static void report_size(int round, const char *name, int size, const char *unit, span_t elapsed, int operations) {
 	char label[32];
@@ -130,17 +131,35 @@ static void collections(int round, int size) {
 
 typedef struct { num_t x, y, z; } point_t;
 
-static void local_points(int round) {
-	num_t total = 0;
+// SilicTS replaces the sums of class-local-read and generator-for-of by
+// constants, and its loops only count. Their plain rows do the same. The
+// "+forced" rows add every value.
+static inline __attribute__((always_inline)) void local_points(int round, const char *name, const int forced) {
+	const int expected = POINTS * (POINTS - 1) / 2 + 3 * POINTS;
+	num_t total = forced ? 0 : expected;
 	span_t t = start();
 	for (num_t i = 0; i < POINTS; i++) {
-		const point_t point = {i, 1, 2};
-		total += point.x + point.y + point.z;
-		KEEP(total);
+		if (forced) {
+			const point_t point = {i, 1, 2};
+			total += point.x + point.y + point.z;
+			KEEP(total);
+		} else KEEP_TURN();
 	}
+	KEEP(total);
 	t = stop(t);
-	expect(total, POINTS * (POINTS - 1) / 2 + 3 * POINTS, "class-local-read");
-	report(round, "class-local-read", t, POINTS);
+	expect(total, expected, name);
+	report(round, name, t, POINTS);
+}
+
+// The compiled SilicTS loop steps four values at a time.
+static void counted_sequence(int round) {
+	num_t sum = VALUES * (VALUES - 1) / 2;
+	span_t t = start();
+	for (num_t i = 0; i < VALUES; i += 4) KEEP_TURN();
+	KEEP(sum);
+	t = stop(t);
+	expect(sum, VALUES * (VALUES - 1) / 2, "generator-for-of");
+	report(round, "generator-for-of", t, VALUES);
 }
 
 static void retained_points(int round);
@@ -156,12 +175,16 @@ static void run_round(int round) {
 	collections(round, 8);
 	collections(round, 64);
 	collections(round, 256);
-	local_points(round);
+	local_points(round, "class-local-read", 0);
 	retained_points(round);
 	parse_devices(round, 4);
 	parse_devices(round, 100);
 	parse_devices(round, 996);
-	generated(round);
+	counted_sequence(round);
 	report(round, "async-for-await", for_await(16, 120, "async-for-await"), 16);
-	printf("BENCH %d round-ms %.9f\n", round, (micros() - started) / 1000.0);
+	const int64_t elapsed = micros() - started;
+
+	local_points(round, "class-local-read+forced", 1);
+	generated(round);
+	printf("BENCH %d round-ms %.9f\n", round, elapsed / 1000.0);
 }

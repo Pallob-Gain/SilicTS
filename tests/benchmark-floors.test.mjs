@@ -61,6 +61,13 @@ test('reference case lists match the pinned SilicTS sources', () => {
 			reported(sources[name]).filter(key => key !== 'round-ms').sort(), name);
 	assert.equal(referenceSuites.main.cases.length, 25);
 	assert.equal(referenceSuites.extended.cases.length, 34);
+	// The work that SilicTS moves out of a loop has a plain and a forced row.
+	assert.deepEqual(referenceSuites.extended.hoisted, ['class-local-read', 'generator-for-of']);
+	assert.equal(referenceSuites.main.hoisted.length, 7);
+	for (const { cases, hoisted = [], forced = [] } of Object.values(referenceSuites)) {
+		assert.ok(hoisted.every(key => cases.includes(key)));
+		assert.deepEqual(forced.filter(key => key !== 'empty-loop+forced'), hoisted.map(key => key + '+forced'));
+	}
 	assert.deepEqual([...sources.extended.matchAll(/^\tcollections\((\d+)\)/gm)].map(match => match[1]), ['8', '64', '256']);
 	assert.deepEqual([...sources.extended.matchAll(/^\tparseDevice\((\d+)\)/gm)].map(match => 28 + Number(match[1])), [32, 128, 1024]);
 });

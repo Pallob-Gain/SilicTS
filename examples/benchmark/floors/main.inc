@@ -106,10 +106,15 @@ VARIANT_LOOP(object_field_read) {
 	num_t sum = 0;
 	const span_t t = start();
 	for (num_t i = 0; i < n; i++) {
-		FORCE(target);
-		sum += *target;
-		KEEP(sum);
+		if (forced) {
+			FORCE(target);
+			sum += *target;
+			KEEP(sum);
+		} else KEEP_TURN();
 	}
+	// SilicTS multiplies the field by the count. Its loop has no addition left.
+	if (!forced) sum = *target * n;
+	KEEP(sum);
 	const span_t elapsed = stop(t);
 	expect(sum, 3 * (int64_t)count, "object-field-read");
 	return elapsed;

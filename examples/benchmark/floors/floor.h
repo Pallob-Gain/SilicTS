@@ -39,6 +39,8 @@ typedef float real_t;
 #define KEEP(x) __asm__ __volatile__("" : "+rm"(x))
 #define KEEP_STORED(x) __asm__ __volatile__("" : "+m"(x))
 #define KEEP_MEMORY() __asm__ __volatile__("" : : : "memory")
+// KEEP_TURN keeps an iteration whose work has moved out of the loop.
+#define KEEP_TURN() __asm__ __volatile__("")
 
 typedef struct { int64_t us; uint32_t cycles; } span_t;
 

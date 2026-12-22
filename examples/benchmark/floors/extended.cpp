@@ -122,9 +122,9 @@ static Sequence sequence(num_t limit) {
 static void generated(int round) {
 	num_t sum = 0;
 	span_t t = start();
-	for (const num_t value : sequence(128)) sum += value;
+	for (const num_t value : sequence(VALUES)) sum += value;
 	KEEP(sum);
 	t = stop(t);
-	expect(sum, 8128, "generator-for-of");
-	report(round, "generator-for-of", t, 128);
+	expect(sum, VALUES * (VALUES - 1) / 2, "generator-for-of+forced");
+	report(round, "generator-for-of+forced", t, VALUES);
 }

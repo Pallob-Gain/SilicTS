@@ -141,12 +141,12 @@ static inline int sequence_next(sequence_t *sequence, num_t *value) {
 static void generated(int round) {
 	num_t sum = 0, value;
 	span_t t = start();
-	sequence_t sequence = {0, 128};
+	sequence_t sequence = {0, VALUES};
 	sequence_t *cursor = &sequence;
 	KEEP(cursor);
 	while (sequence_next(cursor, &value)) sum += value;
 	KEEP(sum);
 	t = stop(t);
-	expect(sum, 8128, "generator-for-of");
-	report(round, "generator-for-of", t, 128);
+	expect(sum, VALUES * (VALUES - 1) / 2, "generator-for-of+forced");
+	report(round, "generator-for-of+forced", t, VALUES);
 }

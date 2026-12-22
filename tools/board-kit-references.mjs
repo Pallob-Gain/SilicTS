@@ -6,9 +6,13 @@ import { analyzeControl, controlJob } from './board-kit-controls.mjs';
 
 export const REFERENCE_ROUNDS = 27;
 const sizes = names => [8, 64, 256].flatMap(size => names.map(name => name + '-' + size));
+const repeat = names => names.map(name => name + '+forced');
+const hoistedMain = ['class-field-read', 'object-field-read', 'string-concat', 'map-get', 'class-allocation', 'json-parse', 'json-typed'];
+const hoistedExtended = ['class-local-read', 'generator-for-of'];
 
-// `forced` rows repeat an operation that SilicTS moves out of its loop. They
-// have no SilicTS row, so they never enter a ratio.
+// SilicTS moves the work of the `hoisted` cases out of their loops, and the
+// plain rows do too. The `forced` rows repeat that work on every iteration.
+// They have no SilicTS row, so they never enter a ratio.
 export const referenceSuites = {
 	main: {
 		cases: ['empty-loop', 'direct-call', 'closure-call', 'method-call', 'class-field-read', 'class-field-write',
@@ -16,8 +20,7 @@ export const referenceSuites = {
 			'string-equals', 'string-switch-6', 'string-concat', 'map-get', 'buffer-index-read', 'buffer-readInt16LE',
 			'class-allocation', 'json-parse', 'json-typed', 'array-map-inclusive', 'clock-read',
 			'byte-scan', 'stepped-int16-sum', 'pcm-level'],
-		forced: ['empty-loop', 'class-field-read', 'object-field-read', 'string-concat', 'map-get',
-			'class-allocation', 'json-parse', 'json-typed'].map(name => name + '+forced'),
+		hoisted: hoistedMain, forced: repeat(['empty-loop', ...hoistedMain]),
 		roundTime: true, cxx: 'c++17',
 	},
 	extended: {
@@ -25,6 +28,7 @@ export const referenceSuites = {
 			'class-local-read', 'class-escaping-store',
 			...[32, 128, 1024].flatMap(bytes => ['json-parse-' + bytes + 'B', 'json-typed-' + bytes + 'B']),
 			'generator-for-of', 'async-for-await'],
+		hoisted: hoistedExtended, forced: repeat(hoistedExtended),
 		roundTime: true, cxx: 'c++20',
 	},
 	async: {
