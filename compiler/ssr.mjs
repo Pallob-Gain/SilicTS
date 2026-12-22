@@ -9,6 +9,10 @@ const booleans = new Set('allowfullscreen async autofocus autoplay checked contr
 const urls = new Set(['href', 'src', 'action', 'formaction', 'poster', 'cite', 'background', 'longdesc', 'manifest']);
 const forbiddenAttributes = new Set(['srcdoc', 'dangerouslysetinnerhtml', 'innerhtml', 'style', 'srcset', 'http-equiv']);
 const scalarMethods = new Set(['charAt', 'charCodeAt', 'slice', 'substring', 'indexOf', 'includes', 'startsWith', 'endsWith', 'trim', 'toLowerCase', 'toUpperCase', 'replace', 'toString']);
+const quietOperators = new Set([ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken,
+	ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken,
+	ts.SyntaxKind.LessThanToken, ts.SyntaxKind.LessThanEqualsToken, ts.SyntaxKind.GreaterThanToken, ts.SyntaxKind.GreaterThanEqualsToken,
+	ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken]);
 const mathMethods = new Set(['abs', 'ceil', 'floor', 'round', 'trunc', 'min', 'max', 'sqrt', 'pow']);
 export function isHtmlSource(text) { return marker.test(text); }
 
@@ -181,38 +185,83 @@ export function lowerHtmlSource(text, fileName, readFile) {
 		for (const edit of edits.reverse()) result = result.slice(0, edit.start - start) + edit.value + result.slice(edit.end - start);
 		return result;
 	}
-	function staticChunks(pieces) {
-		const lines = [];
-		let text = '';
-		const flush = () => {
-			if (text) lines.push(`if (${writer}.tryWrite === undefined || !${writer}.tryWrite(${quote(text)})) await ${writer}.write(${quote(text)});`);
+	// Component data is an immutable copy, so only an exception can reveal when
+	// an expression ran. Reading fields and combining scalars cannot throw one.
+	// A checked index, a division, a method or a component can stop rendering.
+	// Those keep their place after all earlier output.
+	function quiet(node) {
+		if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isTypeAssertionExpression(node) || ts.isSatisfiesExpression(node)) return quiet(node.expression);
+		if (ts.isIdentifier(node) || literal(node) !== undefined) return true;
+		if (ts.isPropertyAccessExpression(node)) return quiet(node.expression);
+		if (ts.isTemplateExpression(node)) return node.templateSpans.every(span => quiet(span.expression));
+		if (ts.isConditionalExpression(node)) return quiet(node.condition) && quiet(node.whenTrue) && quiet(node.whenFalse);
+		if (ts.isTypeOfExpression(node)) return quiet(node.expression);
+		if (ts.isPrefixUnaryExpression(node)) return quiet(node.operand);
+		if (ts.isBinaryExpression(node)) return quietOperators.has(node.operatorToken.kind) && quiet(node.left) && quiet(node.right);
+		return ts.isCallExpression(node) && ts.isIdentifier(node.expression) && ['String', 'Number', 'Boolean'].includes(node.expression.text) &&
+			!functions.has(node.expression.text) && !imported.has(node.expression.text) && node.arguments.length === 1 && quiet(node.arguments[0]);
+	}
+	const named = name => `${prefix}${name}`;
+	// Join adjacent static text, short children and attributes in one local
+	// string. It never exceeds a writer chunk, and it is handed over before
+	// anything else runs. Each line carries the number of its dynamic parts.
+	function statements(pieces) {
+		const result = [];
+		let text = '', run;
+		const send = value => `if (${writer}.tryWrite === undefined || !${writer}.tryWrite(${value})) await ${writer}.write(${value});`;
+		const literalText = () => {
+			if (!text) return;
+			if (!run) result.push({ code: send(quote(text)), weight: 1 });
+			else run.code.push(`if (${run.name}.length > ${256 - text.length}) { ${send(run.name)} ${run.name} = ${quote(text)}; } else ${run.name} += ${quote(text)};`);
 			text = '';
 		};
+		const flush = () => {
+			literalText();
+			if (run) result.push({ code: `{ let ${run.name} = ${quote(run.first)};\n${run.code.join('\n')}\n${wait(`${named('write')}(${writer}, ${run.name})`)} }`, weight: run.weight });
+			run = undefined;
+		};
 		for (const piece of pieces) {
-			if (typeof piece === 'string') { flush(); lines.push(piece); continue; }
+			if (typeof piece === 'string') { flush(); result.push({ code: piece, weight: 1 }); continue; }
+			if (piece.raw === undefined) {
+				if (run?.weight === 6) flush();
+				if (run) literalText();
+				else { run = { name: named(`text${chunks++}`), first: text, code: [], weight: 0 }; text = ''; }
+				run.code.push(piece.append(run.name));
+				run.weight++;
+				continue;
+			}
 			// Coalesce across tags, literal attributes, and text before grouping
 			// functions. Constants obey the writer limit without runtime slicing.
 			for (const character of piece.raw) {
-				if (text.length + character.length > 256) flush();
+				if (text.length + character.length > 256) literalText();
 				text += character;
 			}
 		}
 		flush();
-		return lines;
+		return result;
+	}
+	function append(name, value, fits, slow) {
+		const input = named(`value${chunks}`), part = named(`part${chunks++}`);
+		return `{ const ${input} = ${value}; const ${part} = ${fits(input, `${name}.length`)}; if (${part} !== undefined) ${name} += \`\${${part}}\`; else { await ${slow(name, input)}; ${name} = ''; } }`;
 	}
 	function closure(pieces, withWriter = false) {
-		let lines = staticChunks(pieces);
+		let parts = statements(pieces);
 		// Bound registers in each generated function, even for large static pages.
-		while (lines.length > 6) {
+		while (parts.reduce((sum, part) => sum + part.weight, 0) > 6) {
 			const grouped = [];
-			for (let index = 0; index < lines.length; index += 6) {
+			for (let index = 0; index < parts.length;) {
+				const code = [];
+				for (let weight = 0; index < parts.length && weight + parts[index].weight <= 6; index++) {
+					weight += parts[index].weight;
+					code.push(parts[index].code);
+				}
 				const name = `${prefix}chunk${chunks++}`;
-				grouped.push(`{ const ${name} = ${closure(lines.slice(index, index + 6))}; await ${name}(); }`);
+				grouped.push({ code: `{ const ${name} = async () => {\n${code.join('\n')}\n}; await ${name}(); }`, weight: 1 });
 			}
-			lines = grouped;
+			parts = grouped;
 		}
 		const argument = withWriter ? js ? `/** @type {import('@silicts/ssr').Writer} */ ${writer}` : `${writer}: import('@silicts/ssr').Writer` : '';
-		return `async (${argument}) => {\n${lines.join('\n')}\n}`;
+		return `async (${argument}) => {\n${parts.map(part => part.code).join('\n')}\n}`;
 	}
 	function template(node) { return `(${closure(emit(node, 0), true)})`; }
 	function emit(node, depth) {
@@ -225,6 +274,10 @@ export function lowerHtmlSource(text, fileName, readFile) {
 				const constant = literal(node.expression);
 				if (constant !== undefined) {
 					if (constant.value !== null && typeof constant.value !== 'boolean') raw(escape(String(constant.value)));
+				} else if (quiet(node.expression)) {
+					const value = expression(node.expression);
+					lines.push({ append: name => append(name, value, (input, used) => `${prefix}scalar(${input}, ${used})`,
+						(before, input) => `${prefix}ordered(${writer}, ${before}, ${input})`) });
 				} else lines.push(wait(`${prefix}child(${writer}, ${expression(node.expression)})`));
 			}
 			return lines;
@@ -255,7 +308,11 @@ export function lowerHtmlSource(text, fileName, readFile) {
 					: ts.isStringLiteral(property.initializer) ? { value: entities(property.initializer.text, property) }
 					: ts.isJsxExpression(property.initializer) ? literal(property.initializer.expression) : undefined;
 				if (constant !== undefined) raw(staticAttribute(attribute, constant.value, property));
-				else lines.push(wait(`${prefix}attribute(${writer}, ${quote(attribute)}, ${value}, ${booleans.has(attribute)}, ${urls.has(attribute)})`));
+				else if (!urls.has(attribute) && quiet(property.initializer.expression)) {
+					const flag = booleans.has(attribute);
+					lines.push({ append: name => append(name, value, (input, used) => `${prefix}scalarAttribute(${quote(attribute)}, ${input}, ${flag}, ${used})`,
+						(before, input) => `${prefix}orderedAttribute(${writer}, ${before}, ${quote(attribute)}, ${input}, ${flag})`) });
+				} else lines.push(wait(`${prefix}attribute(${writer}, ${quote(attribute)}, ${value}, ${booleans.has(attribute)}, ${urls.has(attribute)})`));
 			}
 		}
 		if (component) {
@@ -269,5 +326,6 @@ export function lowerHtmlSource(text, fileName, readFile) {
 		return lines;
 	}
 	const transformed = expression(source);
-	return `import { child as ${prefix}child, attribute as ${prefix}attribute } from '@silicts/ssr';\n${transformed}`;
+	const helpers = ['child', 'attribute', 'write', 'scalar', 'ordered', 'scalarAttribute', 'orderedAttribute'];
+	return `import { ${helpers.map(name => `${name} as ${prefix}${name}`).join(', ')} } from '@silicts/ssr';\n${transformed}`;
 }

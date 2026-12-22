@@ -80,7 +80,23 @@ test('unsafe literal URLs and invalid literal Boolean attributes fail before com
 	}
 	assert.throws(() => lowerHtmlSource(`/** @jsxImportSource @silicts/ssr */\nexport function App() { return <input disabled="false"/>; }`, 'app.jsx', () => undefined), /Boolean attribute/);
 	const dynamic = lowerHtmlSource(`/** @jsxImportSource @silicts/ssr */\nexport function App(props) { return <a title={props.title} href={props.url}>x</a>; }`, 'app.jsx', () => undefined);
-	assert.match(dynamic, /__silicts_html_attribute\(__silicts_html_writer, "title", props.title/);
+	assert.match(dynamic, /const (\w+) = props\.title; const \w+ = __silicts_html_scalarAttribute\("title", \1, false, \w+\.length\)/);
 	assert.match(dynamic, /__silicts_html_attribute\(__silicts_html_writer, "href", props.url/);
-	assert.ok(dynamic.indexOf('"title", props.title') < dynamic.indexOf('"href", props.url'));
+	assert.ok(dynamic.indexOf('scalarAttribute("title"') < dynamic.indexOf('"href", props.url'));
+});
+
+test('only expressions that cannot throw join a chunk ahead of earlier output', () => {
+	const lower = expression => lowerHtmlSource(`/** @jsxImportSource @silicts/ssr */\nexport function App(props) { return <p>before {${expression}} after</p>; }`, 'app.jsx', () => undefined);
+	for (const expression of ['props.name', 'props.a.b + 1', '`${props.a}: ${props.b}`', "props.on ? 'on' : props.count", 'props.a ?? 0', 'String(props.n)', '-props.n', '!props.on && props.name']) {
+		const lowered = lower(expression);
+		assert.match(lowered, /__silicts_html_scalar\(/, expression);
+		assert.doesNotMatch(lowered, /__silicts_html_child\(/, expression);
+	}
+	for (const expression of ['props.items[0]', 'props.a / props.b', 'props.a % 3', 'props.name.trim()', 'Math.round(props.n)', 'props.name!', 'App2(props)', '<b>x</b>', 'props.on ? <b>x</b> : null', 'String(props.items[1])']) {
+		const lowered = lowerHtmlSource(`/** @jsxImportSource @silicts/ssr */\nfunction App2(props: { name: string }) { return <i>{props.name}</i>; }\nexport function App(props) { return <p>before {${expression}} after</p>; }`, 'app.tsx', () => undefined);
+		const app = lowered.slice(lowered.indexOf('function App('));
+		assert.doesNotMatch(app.replace(/<b>.*/s, ''), /__silicts_html_scalar\(/, expression);
+		// The static prefix is handed over before the expression runs.
+		assert.ok(app.indexOf('tryWrite("<p>before ")') < app.indexOf('__silicts_html_child('), expression);
+	}
 });
