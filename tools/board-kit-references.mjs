@@ -16,6 +16,8 @@ const lowerBound = 'The references resume a small state machine or coroutine fro
 // SilicTS moves the work of the `hoisted` cases out of their loops, and the
 // plain rows do too. The `forced` rows repeat that work on every iteration.
 // They have no SilicTS row, so they never enter a ratio.
+// The images of this commit were disassembled for that.
+const HOISTED_AT = '2b8ab33db';
 export const referenceSuites = {
 	main: {
 		cases: ['empty-loop', 'direct-call', 'closure-call', 'method-call', 'class-field-read', 'class-field-write',
@@ -130,11 +132,26 @@ export function analyzeReference(bytes, id) {
 	return run;
 }
 
+// A plain row of a hoisted case is an empty loop. It fits only while SilicTS
+// still moves the work out. The loop does the work again when it costs more
+// than half of the repeated reference above the empty loop. Loop alignment
+// alone moves these times by up to two cycles.
+function unhoistedCases(name, runs, forced) {
+	const { cases, hoisted = [] } = referenceSuites[name];
+	if (!cases.includes('empty-loop')) return [];
+	return hoisted.filter(key => {
+		const spent = runs.map(run => run.cases[key].cycles - run.cases['empty-loop'].cycles);
+		const repeated = Object.entries(forced[key + '+forced']).map(([column, cycles]) => cycles - forced['empty-loop+forced'][column]);
+		return Math.max(...spent) > Math.max(2, Math.min(...repeated) / 2);
+	});
+}
+
 // Turn captures into the `floors` option of the analysis. `measured` maps each
-// SilicTS suite to one of its runs. A different case set refuses the capture.
-// Report-only rows keep their ratios but enter no mean.
+// SilicTS suite to its runs. A different case set refuses the capture.
+// Report-only rows keep their ratios but enter no mean. A hoisted case loses
+// its ratio when a run shows that SilicTS repeats the work.
 export function referenceFloors(captures, measured) {
-	const floors = {}, forced = {}, controls = {}, reportOnly = {};
+	const floors = {}, forced = {}, controls = {}, reportOnly = {}, hoisted = [], unhoisted = [];
 	for (const [id, run] of Object.entries(captures)) {
 		const { name, variant } = parseReferenceId(id), suite = referenceSuite(name, variant);
 		const { column } = suite;
@@ -143,12 +160,17 @@ export function referenceFloors(captures, measured) {
 			continue;
 		}
 		if (!Object.hasOwn(measured, name)) throw new Error('No SilicTS run for reference ' + id);
-		const cases = Object.keys(measured[name].cases).filter(key => key !== 'round-ms' && !key.endsWith('+forced'));
+		const cases = Object.keys(measured[name][0].cases).filter(key => key !== 'round-ms' && !key.endsWith('+forced'));
 		if (cases.length !== suite.cases.length || cases.some(key => !suite.cases.includes(key)))
 			throw new Error('Reference ' + id + ' measures a different case set');
 		for (const key of suite.cases) (floors[column] ??= {})[name + ':' + key] = run.cases[key].cycles;
 		for (const key of suite.forced ?? []) ((forced[name] ??= {})[key] ??= {})[column] = run.cases[key].cycles;
 		for (const key of suite.reportOnly?.cases ?? []) reportOnly[name + ':' + key] = suite.reportOnly.reason;
 	}
-	return { floors, forced, controls, reportOnly };
+	for (const name of Object.keys(forced)) {
+		hoisted.push(...referenceSuites[name].hoisted.map(key => name + ':' + key));
+		unhoisted.push(...unhoistedCases(name, measured[name], forced[name]).map(key => name + ':' + key));
+	}
+	for (const column of Object.values(floors)) for (const id of unhoisted) delete column[id];
+	return { floors, forced, controls, reportOnly, hoisted, unhoisted, hoistedAt: HOISTED_AT };
 }

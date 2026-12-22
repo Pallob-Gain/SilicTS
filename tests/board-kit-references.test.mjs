@@ -48,10 +48,11 @@ test('references fill the floor columns and keep forced rows out of every ratio'
 	const main = analyzeReference(capture('main', 'c', cycles), 'main-c');
 	assert.equal(main.cases['direct-call'].cycles, 60);
 	assert.equal(main.cases['json-parse+forced'].cycles, 60);
-	const silicts = program('main', key => key === 'round-ms' ? 9 : 0.5);
+	const hoisted = new Set(referenceSuites.main.hoisted);
+	const silicts = program('main', key => key === 'round-ms' ? 9 : hoisted.has(key) ? 0 : 0.5);
 	const slow = program('async', () => 2);
 	const references = referenceFloors({ 'main-c': main, 'async-c': analyzeReference(capture('async', 'c', () => 48), 'async-c') },
-		{ main: silicts, async: slow });
+		{ main: [silicts], async: [slow] });
 	assert.equal(references.floors.c['main:empty-loop'], 10);
 	assert.equal(Object.keys(references.floors.c).length, 28);
 	assert.equal(Object.keys(references.floors.c).some(key => key.includes('forced') || key.includes('round-ms')), false);
@@ -59,7 +60,7 @@ test('references fill the floor columns and keep forced rows out of every ratio'
 
 	const report = analyzeSession({ suites: [{ name: 'main' }, { name: 'async' }], ...references },
 		{ main: [silicts, silicts], async: [slow, slow] });
-	report.references = { ids: ['main-c', 'async-c'], sameSession: true, ...references };
+	report.references = { ids: ['main-c', 'async-c'], sameSession: true, commits: { control: 'b'.repeat(40), candidate: 'a'.repeat(40) }, ...references };
 	const row = report.suites[0].cases['direct-call'];
 	assert.equal(row.floors.c.candidate, 240 / 60);
 	assert.equal(report.suites[1].cases['async-steady-us'].floors.c.candidate, 10);
@@ -72,7 +73,12 @@ test('references fill the floor columns and keep forced rows out of every ratio'
 	assert.equal(report.suites[1].floors.c, undefined);
 	assert.match(text, /references of async:async-first-us, async:async-short-us, async:async-steady-us are \*\*report only\*\*/);
 	assert.match(text, /\| async-steady-us \|.*\| 10 \|.*reference is a lower bound \|/);
-	assert.match(text, /\| json-parse\+forced \| 60 \|/);
+	assert.match(text, /as it did at commit 2b8ab33db\. These images are b{9} and a{9}\./);
+	assert.match(text, /\| json-parse \| 120 \| 120 \| 60 \|/);
+	assert.match(text, /No case costs more than half of the repeated work/);
+	// Seven nearly empty rows count in the first mean only.
+	assert.deepEqual([report.suites[0].floors.c.count, report.suites[0].floors.c.working.count], [25, 18]);
+	assert.match(text, /c ratios for 25 cases .* Without the hoisted cases, whose loops are nearly empty, .* for 18\./);
 	assert.match(text, /NG1 3× comparisons/);
 	assert.doesNotMatch(text, /Historical C estimate/);
 	assert.match(renderReport({ ...report, references: { ...report.references, sameSession: false } }), /outside this session/);
@@ -80,7 +86,7 @@ test('references fill the floor columns and keep forced rows out of every ratio'
 
 test('the async iterator of the extended suite is report only as well', () => {
 	const extended = program('extended', key => key === 'async-for-await' ? 50 : 1);
-	const references = referenceFloors({ 'extended-c': analyzeReference(capture('extended', 'c', () => 60), 'extended-c') }, { extended });
+	const references = referenceFloors({ 'extended-c': analyzeReference(capture('extended', 'c', () => 60), 'extended-c') }, { extended: [extended] });
 	const report = analyzeSession({ suites: [{ name: 'extended' }], ...references }, { extended: [extended, extended] });
 	const [suite] = report.suites;
 	assert.equal(suite.cases['async-for-await'].floors.c.candidate, 200);
@@ -88,12 +94,38 @@ test('the async iterator of the extended suite is report only as well', () => {
 	assert.ok(Math.abs(suite.floors.c.candidate - 4) < 1e-9);
 });
 
+test('a hoisted case that one image repeats loses its ratio and is named', () => {
+	// The forced rows cost 200 cycles above their empty loop, and a field read costs three.
+	const cost = { 'class-field-read+forced': 3, 'object-field-read+forced': 3 };
+	const capture1 = analyzeReference(capture('main', 'c', key => key.startsWith('empty-loop') ? 10 :
+		cost[key] ?? (key.endsWith('+forced') ? 200 : 1)), 'main-c');
+	const run = costs => program('main', key => (key === 'empty-loop' ? 11 : costs[key] ?? 0) / 240);
+	const hoisted = { 'class-field-read': 1.9, 'json-parse': 95, 'object-field-read': -2 };
+	const control = run(hoisted);
+	const compare = candidate => referenceFloors({ 'main-c': capture1 }, { main: [control, candidate, candidate, control] });
+	assert.deepEqual(compare(run(hoisted)).unhoisted, []);
+	const references = compare(run({ ...hoisted, 'class-field-read': 3, 'json-parse': 150 }));
+	assert.deepEqual(references.unhoisted, ['main:class-field-read', 'main:json-parse']);
+	assert.equal(Object.keys(references.floors.c).length, 23);
+	const report = analyzeSession({ suites: [{ name: 'main' }], ...references }, { main: [control, control] });
+	report.references = { ids: ['main-c'], sameSession: true, ...references };
+	assert.equal(report.suites[0].cases['json-parse'].floors.c, undefined);
+	assert.deepEqual([report.suites[0].floors.c.count, report.suites[0].floors.c.working.count], [23, 18]);
+	assert.match(renderReport(report), /\*\*SilicTS repeats the work of class-field-read, json-parse in at least one image\.\*\*/);
+
+	// Without an empty loop in the suite the report must not claim a check.
+	const extended = program('extended', () => 1);
+	const other = referenceFloors({ 'extended-c': analyzeReference(capture('extended', 'c', () => 60), 'extended-c') }, { extended: [extended] });
+	const second = analyzeSession({ suites: [{ name: 'extended' }], ...other }, { extended: [extended, extended] });
+	assert.match(renderReport({ ...second, references: { ids: ['extended-c'], sameSession: true, ...other } }), /these times cannot confirm the assumption/);
+});
+
 test('a reference with another case set is refused', () => {
 	const run = analyzeReference(capture('async', 'c', () => 1), 'async-c');
 	const missing = program('async', () => 1), extra = program('async', () => 1);
 	delete missing.cases['async-short-us'];
 	extra.cases['async-new'] = extra.cases['async-short-us'];
-	for (const suite of [missing, extra]) assert.throws(() => referenceFloors({ 'async-c': run }, { async: suite }), /different case set/);
+	for (const suite of [missing, extra]) assert.throws(() => referenceFloors({ 'async-c': run }, { async: [suite] }), /different case set/);
 	assert.throws(() => referenceFloors({ 'async-c': run }, {}), /No SilicTS run/);
 });
 

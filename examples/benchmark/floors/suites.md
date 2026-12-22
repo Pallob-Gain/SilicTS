@@ -62,7 +62,7 @@ A later compiler can change this. Disassemble the SilicTS images again at each c
 xtensa-esp32s3-elf-objdump -d --no-show-raw-insn out/extended-device/firmware.elf
 ```
 
-If SilicTS repeats the work of one of the nine again, compare it with the forced row.
+The report prints the SilicTS cycles of the nine cases beside the forced rows. It withdraws the ratio of a `main` case that costs more than half of its forced row above the empty loop, and then the forced row is the one to compare with. That check cannot see a single load, and `extended` has no empty loop to check against. Each suite also has a second mean without its hoisted cases, because their loops are nearly empty on both sides.
 
 ## Differences from SilicTS
 

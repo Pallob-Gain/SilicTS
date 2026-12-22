@@ -126,7 +126,7 @@ function sensitivity(keys, cases) {
 }
 
 function compareRuns(suite, runs, options) {
-	const { name } = suite, { aliases, gates = [], frequent = [], floors = {}, reportOnly = {} } = options;
+	const { name } = suite, { aliases, gates = [], frequent = [], floors = {}, reportOnly = {}, hoisted = [] } = options;
 	const threshold = options.noise?.absoluteUs ?? 0.1;
 	if (!Number.isFinite(threshold) || threshold < 0) throw new Error('Invalid absolute timing threshold');
 	if (![2, 4].includes(runs.length)) throw new Error('Expected an AB pair or ABBA');
@@ -173,9 +173,12 @@ function compareRuns(suite, runs, options) {
 	const byFloor = Object.create(null);
 	for (const column of floorNames) {
 		// A lower bound cannot support a mean.
-		const items = Object.values(cases).filter(row => !row.reportOnly).map(row => row.floors[column]).filter(Boolean);
-		if (items.length) byFloor[column] = { count: items.length, control: geometric(items.map(x => x.control)),
-			candidate: geometric(items.map(x => x.candidate)) };
+		const items = Object.entries(cases).filter(([, row]) => !row.reportOnly && row.floors[column]);
+		const means = rows => ({ count: rows.length, control: geometric(rows.map(([, row]) => row.floors[column].control)),
+			candidate: geometric(rows.map(([, row]) => row.floors[column].candidate)) });
+		// Hoisted cases compare two nearly empty loops.
+		const working = items.filter(([key]) => !hoisted.includes(name + ':' + key));
+		if (items.length) byFloor[column] = { ...means(items), working: working.length < items.length ? means(working) : null };
 	}
 	const geomean = geometric(included.map(key => cases[key].ratio));
 	return { name, cpuMhz: runs[0].cpuMhz, paired, geomean, sensitivity: sensitivity(included, cases),
@@ -293,7 +296,27 @@ function renderRoadmap(lines, { byStage, historical, referenced = [] }) {
 }
 
 const floorTitles = { c: 'C', cppInt: 'C++ int', cppDouble: 'C++ double', cppTyped: 'Same types', cppTypedClang: 'Same types Clang' };
-function renderReferences(lines, { references, configuredFloors: { used = [], replaced = [] } = {} }) {
+function renderForced(lines, name, rows, { commits, unhoisted, hoistedAt }, suites) {
+	const columns = floorNames.filter(column => Object.values(rows).some(row => Object.hasOwn(row, column)));
+	const measured = suites.find(suite => suite.name === name)?.cases ?? {};
+	const short = commit => String(commit).slice(0, 9);
+	lines.push('', 'The plain references assume that SilicTS moves the work of these ' + name + ' cases out of its loop, as it did at commit ' +
+		hoistedAt + '.' + (commits ? ' These images are ' + short(commits.control) + ' and ' + short(commits.candidate) + '.' : '') +
+		' The references below repeated the work on every iteration. All values are cycles, loop included.',
+		'', '| Case | SilicTS control | SilicTS candidate | ' + columns.map(column => floorTitles[column] + ' repeated').join(' | ') + ' |',
+		'|---|---:|---:|' + columns.map(() => '---:|').join(''));
+	for (const [key, row] of Object.entries(rows)) {
+		const plain = key.replace('+forced', ''), item = measured[plain];
+		lines.push('| ' + [plain, fmt(item?.control.cycles), fmt(item?.candidate.cycles), ...columns.map(column => fmt(row[column]))].join(' | ') + ' |');
+	}
+	const again = unhoisted.filter(id => id.startsWith(name + ':')).map(id => id.slice(name.length + 1));
+	if (!Object.hasOwn(rows, 'empty-loop+forced')) lines.push('', 'This suite has no empty loop, so these times cannot confirm the assumption. Disassemble the images.');
+	else if (again.length) lines.push('', '**SilicTS repeats the work of ' + again.join(', ') + ' in at least one image.** ' +
+		'It costs more than half of the repeated reference above the empty loop. The plain references do not fit, so these cases have no ratio. Compare them in the table.');
+	else lines.push('', 'No case costs more than half of the repeated work above the empty loop. A single load can still hide in these times.');
+}
+
+function renderReferences(lines, { suites, references, configuredFloors: { used = [], replaced = [] } = {} }) {
 	if (!references && !used.length) return;
 	lines.push('', '## C and C++ references');
 	const titles = columns => columns.map(column => floorTitles[column] ?? column).join(', ');
@@ -308,14 +331,7 @@ function renderReferences(lines, { references, configuredFloors: { used = [], re
 		const ids = Object.keys(reportOnly).filter(id => reportOnly[id] === reason);
 		lines.push('', 'The references of ' + ids.join(', ') + ' are **report only** and enter no mean. ' + reason);
 	}
-	for (const [name, rows] of Object.entries(forced)) {
-		const columns = floorNames.filter(column => Object.values(rows).some(row => Object.hasOwn(row, column)));
-		lines.push('', 'SilicTS moves the work of these ' + name + ' cases out of its loop. The references repeated it on every iteration ' +
-			'and measured the cycles below, loop included.', '', '| Case | ' + columns.map(column => floorTitles[column]).join(' | ') + ' |',
-			'|---|' + columns.map(() => '---:|').join(''));
-		for (const [key, row] of Object.entries(rows))
-			lines.push('| ' + [key, ...columns.map(column => fmt(row[column]))].join(' | ') + ' |');
-	}
+	for (const [name, rows] of Object.entries(forced)) renderForced(lines, name, rows, references, suites);
 }
 
 export function renderReport(report) {
@@ -451,7 +467,9 @@ export function renderReport(report) {
 			' ms (' + signed(row.delta) + ' ms, ' + percent(row.percent) + ').' +
 			(suite.name === 'main' ? ' The adaptive loop changes the amount of work per round.' : ''));
 		for (const [name, floor] of Object.entries(suite.floors))
-			lines.push('', name + ' ratios for ' + floor.count + ' cases ' + pair(floor.control, floor.candidate) + '.');
+			lines.push('', name + ' ratios for ' + floor.count + ' cases ' + pair(floor.control, floor.candidate) + '.' + (floor.working ?
+				' Without the hoisted cases, whose loops are nearly empty, ' + pair(floor.working.control, floor.working.candidate) +
+				' for ' + floor.working.count + '.' : ''));
 		if (Object.values(suite.cases).some(item => item.belowThreshold))
 			lines.push('', '**Small repeated slowdowns** had nonoverlapping p10–p90 ranges in both orders. ' +
 				'At least one increase was within ' + fmt(suite.noiseUs) + ' µs, so the steady regression flag stayed off.');
