@@ -170,8 +170,8 @@ test('loops over several buffers and lists keep one window per value', { timeout
 	}
 `, ir => {
 	// Each function resolves a value once, whichever access comes first.
-	assert.equal(count(ir, /^strip_start_\d+:/gm), 13);
-	assert.equal(count(ir, /^byte_resolve_\d+:/gm), 41);
+	assert.equal(count(ir, /^strip_start_\d+:/gm), 16);
+	assert.equal(count(ir, /^byte_resolve_\d+:/gm), 45);
 	assert.equal(count(ir, /call ptr @uvm_aot_byte_store_window\(/g), 7);
 }));
 
@@ -251,7 +251,7 @@ test('windows close before the value or the list storage can change', { timeout:
 		console.log(n, swap(a, b, n), toggle(a, b, n), append(n, 0), append(n, n >> 1), pair(n));
 		console.log(called(a, n), calls, shared === undefined, nested(a, 2), overlap(a), a.join('/'));
 	}
-`, ir => assert.equal(count(ir, /^byte_resolve_\d+:/gm), 14)));
+`, ir => assert.equal(count(ir, /^byte_resolve_\d+:/gm), 18)));
 
 test('byte offset writes share a window only for values of the stored kind', { timeout: 600000 }, t => run(t, `
 	function put(view: DataView, a: Float32Array, n: i32) {

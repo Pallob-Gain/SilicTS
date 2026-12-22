@@ -331,6 +331,20 @@ function guardedRegisters(code, registers, arity, info) {
 	return guarded;
 }
 
+const SINK = 255;
+/** Results of element stores that no instruction reads or otherwise writes. */
+function storeSinks(code) {
+	const store = ([op, , b]) => op === OP.BUFFER_OP && (b === 27 || b === 37 || b >= 47 && b <= 55 || b === 57);
+	const sinks = new Set(), blocked = new Set();
+	for (const ins of code) {
+		if (store(ins)) sinks.add(ins[1]);
+		else for (const register of writes(ins)) blocked.add(register);
+		for (const register of reads(ins)) blocked.add(register);
+	}
+	for (const register of blocked) sinks.delete(register);
+	return sinks;
+}
+
 /**
  * Allocate one function. Returns the physical register count and the renamed
  * instructions and handler registers, or undefined to keep the virtual layout.
@@ -416,6 +430,14 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 				shared[register] = 0;
 				grouped = true;
 			}
+		}
+	}
+	// A native element store leaves its unread result alone, so that slot must
+	// not hold a value from elsewhere. Such results share one slot of their own.
+	if (splitReads && reps) for (const register of storeSinks(code)) {
+		if (shared[register]) {
+			shared[register] = SINK;
+			grouped = true;
 		}
 	}
 	for (const handler of handlers) shared[handler.catchRegister] = 0;

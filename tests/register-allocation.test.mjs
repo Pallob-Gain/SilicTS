@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { compileSource, compileFileArtifact } from '../compiler/index.mjs';
-import { CALL_DISCARD, OP, REP } from '../compiler/opcodes.mjs';
+import { CALL_DISCARD, OP, REP, writes } from '../compiler/opcodes.mjs';
 import { MACHINE_OP } from '../compiler/numeric-bytecode.mjs';
 import { packageSections } from './package-sections.mjs';
 import { execute, runtime, root } from './thread-fixtures.mjs';
@@ -154,13 +154,14 @@ function bodies(file, counts) {
 	return Array.from({ length: count }, (_, id) => {
 		const length = binary.readUInt32LE(offset + 4);
 		offset += 8;
-		const ops = [], primitive = [], joins = new Set();
+		const ops = [], instructions = [], primitive = [], joins = new Set();
 		const copies = { ri8: 0, ri32: 0 };
 		const rep = slot => binary.readUInt16LE(types + 2 + slot * 2);
 		let discarded = 0;
 		for (let pc = 0; pc < length; pc++, offset += 8) {
 			const op = binary[offset], c = binary.readUInt32LE(offset + 4);
 			ops.push(op);
+			instructions.push([op, binary[offset + 1], binary.readUInt16LE(offset + 2), c]);
 			if (op === OP.MOVE) {
 				const type = rep(binary[offset + 1]);
 				if (type === REP.U8) copies.ri8++;
@@ -178,7 +179,7 @@ function bodies(file, counts) {
 			if (op === OP.CALL && (c & CALL_DISCARD)) discarded++;
 		}
 		types += 2 + binary.readUInt16LE(types) * 2;
-		return { name: counts[id].name, ops, primitive, discarded, joins, copies };
+		return { name: counts[id].name, ops, instructions, primitive, discarded, joins, copies };
 	});
 }
 
@@ -254,6 +255,39 @@ const channel = new Channel({ id: 7 });
 console.log(channel.add(), channel.add(5), channel.describe(), scaled(3), scaled(3, 4), same(), same(1), flag(), flag(true, 'y'), missing(null));
 console.log('done');
 `;
+
+// A native element store never touches its unread result, which therefore must
+// not share a slot with a value whose storage it would keep alive.
+test('unread store results share a slot only with each other', async () => {
+	const { file, counts } = compile(`
+function label(n: int): string { return 'n' + n; }
+function fill(n: int): string {
+	const bytes = new Uint8Array(n), view = new DataView(bytes.buffer);
+	let text = '';
+	for (let i = 0; i < n; i++) { bytes[i] = u8(i * 3); text += label(bytes[i]); }
+	view.setInt16(0, i16(-2), true);
+	return text + bytes.join('.');
+}
+function advance(): string {
+	const buffer = Buffer.alloc(6);
+	const next = buffer.writeInt16LE(i16(-2), 1);
+	return label(next) + buffer.writeUInt8(u8(7), next) + buffer.join('.');
+}
+console.log(fill(5));
+console.log(advance());
+console.log('done');`);
+	const store = ([op, , b]) => op === OP.BUFFER_OP && (b === 27 || b === 37 || b >= 47 && b <= 55 || b === 57);
+	const sinks = name => {
+		const { instructions } = bodies(file, counts).find(body => body.name === name);
+		const results = instructions.filter(store).map(([, result]) => result);
+		const other = new Set(instructions.filter(ins => !store(ins)).flatMap(writes));
+		return { count: results.length, slots: new Set(results).size, shared: results.some(slot => other.has(slot)) };
+	};
+	assert.deepEqual(sinks('fill'), { count: 2, slots: 1, shared: false });
+	// The returned offsets are values like any other.
+	assert.equal(sinks('advance').count, 2);
+	assert.deepEqual((await execute(runtime, [file])).logs, ['n0n3n6n9n12254.255.6.9.12', 'n340.254.255.7.0.0', 'done']);
+});
 
 test('register allocation preserves native code shape and may eliminate moves', { skip: existsSync(emitter) ? false : `${emitter} is not built` }, () => {
 	const cases = [['mixed', { source: mixed }], ['numeric', { source: numeric }], ['guards', { source: guards }],
