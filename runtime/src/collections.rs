@@ -1252,6 +1252,57 @@ pub(super) fn cursor_numbers(source: &Value, pair: bool) -> Option<(f64, f64)> {
     Some(result)
 }
 
+/// Read the live row of a for-of step and advance the cursor. The low byte
+/// of `flags` holds the lanes of the projected columns and bit 8 selects key
+/// and value pairs, as for `table_rows`. Every refusal precedes the advance:
+/// another lane, an unread column that owns text, and exhaustion.
+pub(super) fn cursor_row(source: &Value, flags: u16) -> Option<[u64; 2]> {
+    let Value::Iterator(cursor) = source else { return None };
+    let mut state = cursor.borrow_mut();
+    let (table, values_only) = match (&state.source, state.mode, flags & 0x100 != 0) {
+        (Some(Value::Map(t)), 0 | 3, true) | (Some(Value::Map(t)), 1, false)
+        | (Some(Value::Set(t)), 0..=2, false) => (t, false),
+        (Some(Value::Map(t)), 2, false) => (t, true),
+        _ => return None,
+    };
+    let (first, second) = (flags as u8 & 15, flags as u8 >> 4);
+    let fits = |lane: u8, column: u8| lane == 0 || lane == column;
+    let table = table.borrow();
+    let i = table.position(&state);
+    let (row, sequence) = match &table.entries {
+        Entries::Compact { rows, keys, values } => {
+            let row = rows.get(i)?;
+            if !fits(first, if values_only { *values } else { *keys }) || !fits(second, *values) { return None; }
+            ([u64::from(if values_only { row.value } else { row.key }), u64::from(row.value)], row.sequence)
+        }
+        Entries::Wide { rows, keys, values } => {
+            let row = rows.get(i)?;
+            if !fits(first, if values_only { *values } else { *keys }) || !fits(second, *values) { return None; }
+            ([if values_only { row.value } else { row.key }, row.value], row.sequence)
+        }
+        Entries::SmallSet(set) => {
+            if i >= usize::from(set.len) || !fits(first, set.keys) || second != 0 { return None; }
+            let word = u64::from(set.key(i));
+            ([word, 0], word)
+        }
+        Entries::General(rows) => {
+            let read = |lane: u8, value: &Value| match value {
+                Value::Number(n) if lane == 10 => Some(n.to_bits()),
+                Value::Primitive(kind, bits) if lane == *kind => Some(bits.0),
+                Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_) | Value::Primitive(..) if lane == 0 => Some(0),
+                _ => None,
+            };
+            let row = rows.get(i)?;
+            let value = if flags & 0x100 != 0 { read(second, &row.value)? } else { 0 };
+            ([read(first, if values_only { &row.value } else { &row.key })?, value], row.sequence)
+        }
+    };
+    drop(table);
+    state.index = i + 1;
+    state.next_sequence = sequence + 1;
+    Some(row)
+}
+
 // Repeated short-lived cursors normally release the last registration.
 // Search only the last two slots: the previous iterator may still be live
 // in the destination register until assignment. Removing a dead Weak

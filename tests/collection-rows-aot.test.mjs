@@ -208,3 +208,63 @@ test('a body that can change, leak or observe the traversal keeps its iterator',
 	// The proof cannot see that the source of shared() is an iterator and that
 	// the rows of names() own text. The helper refuses both.
 	`, 2));
+
+test('an effectful body advances its iterator in one call and sees every change to the table', { timeout: 360000 }, t => compare(t, `
+	function drain(map: Map<int, int>, order: int[]) {
+		let total: int = 0;
+		for (const [key, value] of map) {
+			order.push(key);
+			total = total * 3 % 10007 + value;
+			if (key % 4 === 0) map.delete(key + 1);
+			if (key === 6) map.set(100, 7);
+			if (key === 9) { map.delete(100); map.set(100, 8); }
+			if (total === 1) break;
+		}
+		return total;
+	}
+	function grow(set: Set<int>, order: int[]) {
+		for (const key of set) { order.push(key); if (key < 40) set.add(key * 2 + 1); }
+		return set.size;
+	}
+	function ratios(map: Map<f64, f64>, order: f64[]) {
+		let total: f64 = 0;
+		for (const [key, value] of map) { total += key / value; order.push(total); }
+		for (const value of map.values()) order.push(-value);
+		return total;
+	}
+	function wide(map: Map<u8, i64>, order: string[]) {
+		for (const [key, value] of map) order.push(key + '=' + value);
+		for (const key of map.keys()) order.push('' + key);
+		return order.join(',');
+	}
+	function cleared(map: Map<int, int>, order: int[]) {
+		for (const [, value] of map) { order.push(value); if (value === 3) map.clear(); }
+		return map.size;
+	}
+	function names(map: Map<string, int>, order: int[]) {
+		for (const [, value] of map) order.push(value);
+		for (const value of map.values()) order.push(value * 2);
+		return order.length;
+	}
+	const map = new Map<int, int>(), set = new Set<int>([0, 5, 3]);
+	for (let i = 0; i < 20; i++) map.set(i, i * i);
+	const order: int[] = [];
+	console.log(drain(map, order), order.join(','), map.size);
+	console.log(drain(map, order), order.length);
+	console.log(grow(set, order), order.join(','));
+	set.delete(3);
+	console.log(grow(set, order), order.length);
+	const ratio = new Map<f64, f64>(), long = new Map<u8, i64>(), text = new Map<string, int>();
+	for (let i = 1; i < 9; i++) {
+		ratio.set(i * 4.0, 1 << (i % 4));
+		long.set(u8(i * 31), i64(i) * i64(4000000000));
+		text.set('n' + i, i);
+	}
+	const doubles: f64[] = [], strings: string[] = [];
+	console.log(ratios(ratio, doubles), doubles.join(','));
+	console.log(wide(long, strings));
+	order.length = 0;
+	console.log(cleared(map, order), order.join(','), names(text, order), order.join(','));
+	map.set(1, 3); map.set(2, 4);
+	console.log(cleared(map, order), order.length);
+	`, 0));

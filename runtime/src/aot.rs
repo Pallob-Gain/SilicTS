@@ -2894,6 +2894,19 @@ pub unsafe extern "C" fn uvm_aot_table_rows(
     base
 }
 
+/// Advance an iterator and read its scalar columns in one step. Zero refuses
+/// without any effect except a due collection.
+/// # Safety
+/// `ctx` must be active and `bits` point to two writable words. The compiler
+/// proves the slot numbers and that no other operation reads a scratch slot.
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_cursor_row(ctx: *mut Context, flags: u32, slots: u64, bits: *mut [u64; 2]) -> i32 {
+    let row = machine(ctx).cursor_row(flags, slots);
+    if let Some(row) = row { bits.write(row); }
+    i32::from(row.is_some())
+}
+
 /// Borrow a live accumulator for one compiler-proven arithmetic expression.
 /// # Safety
 /// `ctx` must be active. `values` points to three disjoint writable doubles.

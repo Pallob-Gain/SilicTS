@@ -1893,6 +1893,37 @@ impl Machine<'_> {
         Some(rows)
     }
 
+    /// One whole step of a for-of iterator over a table: advance, project and
+    /// check the kinds. The destinations receive plain values. The raw
+    /// projections and the exhausted flag, which only that step would read,
+    /// keep their earlier plain values. No write here can change an owner or
+    /// a charge, so a stable external charge replaces the quota test.
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
+    pub(super) fn cursor_row(&mut self, flags: u32, slots: u64) -> Option<[u64; 2]> {
+        let flags = self.gc_operand(flags as usize) as u32;
+        if !self.native.external_storage_stable() { return None; }
+        // The destinations lead the list of slots that must hold plain values.
+        let slots = slots.to_le_bytes();
+        for &reg in slots.get(..(flags >> 9) as usize & 7)? {
+            if !matches!(self.registers.get(usize::from(reg))?,
+                None | Some(Value::Number(_) | Value::Bool(_) | Value::Primitive(..) | Value::Null | Value::Undefined))
+            { return None; }
+        }
+        let source = (flags >> 16) as u8 as usize;
+        let row = collections::cursor_row(self.registers.get(source)?.as_ref()?, flags as u16)?;
+        let mut write = |reg: u8, lane: u8, bits: u64| {
+            let value = match lane {
+                0 => return,
+                10 => Value::Number(f64::from_bits(bits)),
+                kind => Value::Primitive(kind, primitives::Bits(bits)),
+            };
+            std::mem::forget(self.registers[usize::from(reg)].replace(value));
+        };
+        write(slots[0], flags as u8 & 15, row[0]);
+        write(slots[1], flags as u8 >> 4, row[1]);
+        Some(row)
+    }
+
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
     pub(super) fn cursor_numbers(
         &mut self, slots: u32, scratch: u64, values: &mut [f64; 3],
@@ -5168,6 +5199,78 @@ mod accounting_tests {
             assert_eq!(m.registers[4], Some(Value::Undefined));
             m.read_collection::<215>(4, 3, 0).unwrap();
             assert_eq!(m.registers[4], Some(Value::Bool(true)));
+        });
+    }
+
+    #[test]
+    fn a_fused_row_step_refuses_before_it_advances_and_writes_only_plain_slots() {
+        let mut native = NativeState::default();
+        with_constants(&mut native, &[], &[], |m| {
+            let put = |m: &mut Machine<'_>, key: Value, value: Value| {
+                m.assign(1, key).unwrap();
+                m.assign(2, value).unwrap();
+                m.build_collection::<162>(6, 0).unwrap();
+            };
+            // Cursor 3, exhausted flag 4, destinations 5 and 7.
+            const CURSOR: u32 = 3 << 16 | 3 << 9;
+            const PAIR: u32 = 0x166 | CURSOR;
+            let slots = u64::from_le_bytes([5, 7, 4, 0, 0, 0, 0, 0]);
+            m.build_collection::<160>(0, 0).unwrap();
+            for key in [-3i32, 17, 19, 23] { put(m, Value::from(key), Value::from(key * 2)); }
+            m.assign(1, Value::Number(0.)).unwrap();
+            m.build_collection::<173>(3, 0).unwrap();
+            for held in [4, 5, 7] {
+                m.assign(held, Value::String("held".into())).unwrap();
+                assert!(m.cursor_row(PAIR, slots).is_none());
+                assert_eq!(m.invocation.register_strings, 4);
+                m.assign(held, Value::Undefined).unwrap();
+            }
+            // Another lane, a single column, a slot outside the frame, no iterator.
+            for flags in [0x165 | CURSOR, 0x156 | CURSOR, 6 | CURSOR, PAIR | 200 << 16, 0x166 | 3 << 9] {
+                assert!(m.cursor_row(flags, slots).is_none());
+            }
+            assert!(m.cursor_row(PAIR, slots & !0xff | 200).is_none());
+            *m.live_strings = MAX_STRING_STORAGE_BYTES;
+            assert_eq!(m.cursor_row(PAIR, slots), Some([u64::from(-3i32 as u32), u64::from(-6i32 as u32)]));
+            *m.live_strings = 0;
+            assert_eq!(m.registers[5], Some(Value::from(-3i32)));
+            assert_eq!(m.registers[7], Some(Value::from(-6i32)));
+            assert_eq!(m.registers[4], Some(Value::Undefined));
+            // Each step finds the live row after a deletion, and a new lane
+            // leaves the cursor to the checked step.
+            m.assign(1, Value::from(17i32)).unwrap();
+            m.read_collection::<164>(6, 0, 1).unwrap();
+            assert_eq!(m.cursor_row(PAIR, slots), Some([19, 38]));
+            put(m, Value::from(29i32), Value::Number(0.5));
+            assert_eq!(m.cursor_row(0x106 | CURSOR, slots), Some([23, 0]));
+            assert!(m.cursor_row(PAIR, slots).is_none());
+            assert_eq!(m.cursor_row(0x1a6 | CURSOR, slots), Some([29, 0.5f64.to_bits()]));
+            // Text in a column that nobody reads still has its quota check.
+            put(m, Value::String("key".into()), Value::Number(-0.));
+            assert!(m.cursor_row(0x1a0 | CURSOR, slots).is_none());
+            m.assign(1, Value::String("key".into())).unwrap();
+            m.read_collection::<164>(6, 0, 1).unwrap();
+            assert!(m.cursor_row(0x100 | CURSOR, slots).is_none());
+            m.read_collection::<215>(4, 3, 0).unwrap();
+            assert_eq!(m.registers[4], Some(Value::Bool(false)));
+            m.read_collection::<216>(4, 3, 0).unwrap();
+            m.read_collection::<215>(4, 3, 0).unwrap();
+            assert_eq!(m.registers[4], Some(Value::Bool(true)));
+            put(m, Value::from(31i32), Value::from(1i32));
+            assert!(m.cursor_row(0x100 | CURSOR, slots).is_none());
+            // A small set with a hole serves only its key column.
+            m.build_collection::<167>(0, 0).unwrap();
+            for key in 0..4i32 {
+                m.assign(1, Value::from(key)).unwrap();
+                m.build_collection::<168>(6, 0).unwrap();
+            }
+            m.assign(1, Value::from(1i32)).unwrap();
+            m.read_collection::<170>(6, 0, 1).unwrap();
+            m.assign(1, Value::Number(0.)).unwrap();
+            m.build_collection::<173>(3, 0).unwrap();
+            assert!(m.cursor_row(PAIR, slots).is_none());
+            for key in [0, 2, 3] { assert_eq!(m.cursor_row(6 | CURSOR, slots).unwrap()[0], key); }
+            assert!(m.cursor_row(6 | CURSOR, slots).is_none());
         });
     }
 

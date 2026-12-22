@@ -5,7 +5,8 @@
 //! One helper replaces the iterator creation. It checks the table, the lane
 //! of every projected column and the exact room an iterator would need, then
 //! lends the rows. The strip of the loop reads them. An ordinary iterator
-//! still serves every refusal, so the ordinary loop stays complete.
+//! still serves every refusal, so the ordinary loop stays complete. Its step
+//! needs only one call as well, whatever the body does.
 use super::strips::{charge, LIKELY};
 use super::{verified_kind, Analysis, BTreeMap, Function, Kind, Operation};
 use crate::values::{reads, successors, writes};
@@ -34,6 +35,8 @@ pub(super) struct Rows {
     scratch: u64,
     /// Checked copies of the key or value, in projection order.
     columns: [Option<Column>; 2],
+    /// Arguments of the ordinary iterator's fused step, if it has one.
+    fused: Option<(u32, u64)>,
 }
 
 /// What one operation of the ordinary step does in a strip.
@@ -159,8 +162,20 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], pc: usize) -> Opti
     for (count, &r) in privates.iter().enumerate() {
         scratch |= (r as u64) << (8 * (count + 1));
     }
+    // One call can do all of an ordinary step only if nothing else happens
+    // between its operations.
+    let whole = a.groups.binary_search_by_key(&body, |g| g.0).is_ok_and(|end|
+        !sites[exit_group + 1..end].iter().any(Option::is_some))
+        && (pc + 1..body).all(|at| at == exit || a.dirty_at[at].is_empty());
+    let fused = whole.then(|| {
+        // The flag stands in for a column that the loop does not read. The
+        // raw projections follow and keep their earlier plain values.
+        let [first, second] = columns.map(|c| c.map_or(flag, |c| c.destination) as u64);
+        let count = privates.len() as u32 + 1;
+        (lanes | u32::from(pair) << 8 | count << 9 | (cursor as u32) << 16, scratch >> 16 << 16 | second << 8 | first)
+    });
     Some(Rows {
-        create, step: pc, exit, body, scratch, columns,
+        create, step: pc, exit, body, scratch, columns, fused,
         flags: lanes | u32::from(pair) << 8 | (source as u32) << 16,
     })
 }
@@ -180,6 +195,30 @@ impl Rows {
             4 => return None,
             _ => Step::Skip,
         })
+    }
+
+    /// Advance the ordinary iterator and read its checked columns in one
+    /// call. Without effect on a refusal, which includes the last step.
+    pub(super) fn fuse(&self, out: &mut String, hint: usize, analysis: &Analysis) {
+        let Some((flags, slots)) = self.fused else { return };
+        let (pc, body) = (self.step, self.body);
+        writeln!(out, "  %row_status_{pc} = call i32 @uvm_aot_cursor_row(ptr %ctx, i32 {}, i64 {}, ptr %row_bits)
+  %row_read_{pc} = icmp ne i32 %row_status_{pc}, 0
+  br i1 %row_read_{pc}, label %row_step_{pc}, label %ordinary_row_{pc}{LIKELY}
+row_step_{pc}:", flags | hint as u32, slots as i64).unwrap();
+        for (index, column) in self.columns.iter().enumerate() {
+            let Some(Column { pc: at, destination }) = *column else { continue };
+            writeln!(out, "  %row_from_{at} = getelementptr i64, ptr %row_bits, i32 {index}
+  %row_raw_{at} = load i64, ptr %row_from_{at}, align 8, !noalias !2").unwrap();
+            super::store_bits(out, destination, analysis.kinds[destination], &format!("%row_raw_{at}"), &format!("row_{at}"));
+            writeln!(out, "  store i1 false, ptr %dirty_{destination}").unwrap();
+        }
+        // The jump to the exit is the only operation that a step skips.
+        writeln!(out, "  %row_before_{pc} = load i32, ptr %pending
+  %row_after_{pc} = add i32 %row_before_{pc}, {}
+  store i32 %row_after_{pc}, ptr %pending
+  br label %pc_{body}
+ordinary_row_{pc}:", body - pc - 1).unwrap();
     }
 
     pub(super) fn entry(&self, out: &mut String) {

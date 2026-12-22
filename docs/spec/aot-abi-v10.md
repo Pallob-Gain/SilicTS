@@ -411,6 +411,12 @@ from the body does the same before it continues. Charges, checkpoints and their
 thresholds are those of the ordinary loop. The ordinary loop and its iterator
 stay in the function for every refusal.
 
+The ordinary step uses one call where the first three points hold, whatever the
+body does. `uvm_aot_cursor_row` finds the live row again on every step, checks
+the kinds, writes the checked columns to their slots and returns their bits.
+The generated code charges the whole step after that call. On a refusal, which
+includes the last step, the separate operations run from the original PC.
+
 ## Machine table reads
 
 Typed collection selectors 160–179 have individual native entries. Reads
@@ -538,6 +544,13 @@ SameValueZero equality, including across different integer widths.
   −1 refuses and has no effect. Success returns the address of the first
   column. The second column follows after half of the row size less 8. An empty
   table has count zero and any address.
+* `uvm_aot_cursor_row(ctx, flags, slots, bits)` performs a whole step of a
+  for-of iterator. Bits 0–8 of `flags` are those of `uvm_aot_table_rows`, bits
+  9–11 count the slot numbers in `slots`, bits 16–23 name the iterator and bit
+  31 is the usual GC hint. The first two slots are the destinations, or any
+  scratch slot for a column that the loop does not read. Every named slot must
+  hold a plain value. `bits` receives one word per column. Zero refuses and
+  leaves the iterator and all slots unchanged.
 * `uvm_aot_cursor_window(ctx, slots, count, alias)` takes the cursor slot in
   bits 15–0 and the destination slot in bits 31–16. The last argument
   suggests a second slot. It can replace an owner scan only if there

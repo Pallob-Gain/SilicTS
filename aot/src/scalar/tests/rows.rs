@@ -117,6 +117,27 @@ fn every_unproven_step_or_use_keeps_the_iterator() {
 }
 
 #[test]
+fn an_ordinary_iterator_advances_once_per_row_whatever_the_body_does() {
+    let mut p = walk();
+    p.functions[0].blocks[12].operation = op(55, 6, 165, 1 << 16);
+    let ir = emit(&p);
+    assert!(!ir.contains("call ptr @uvm_aot_table_rows("));
+    // Destinations r7 and r8, then the flag and both raw projections.
+    let call = format!("@uvm_aot_cursor_row(ptr %ctx, i32 {}, i64 {}, ", 3 << 16 | 5 << 9 | 0x166, 0x06_04_05_08_07u64);
+    assert_eq!(ir.matches(&call).count(), 1, "{ir}");
+    let step = part(&ir, "row_step_5", "ordinary_row_5");
+    assert!(step.contains(", 6\n") && step.contains("br label %pc_12") && !step.contains("call "), "{step}");
+    // The complete checked step still serves every refusal.
+    let ordinary = part(&ir, "ordinary_row_5", "pc_12");
+    for name in ["cursor_key", "cursor_done", "cursor_value", "unbox_scalar"] {
+        assert!(ordinary.contains(name), "{name}");
+    }
+    // A raw projection that the body reads needs the ordinary writes.
+    p.functions[0].blocks[12].operation = op(3, 6, 4, 0);
+    assert!(!emit(&p).contains("call i32 @uvm_aot_cursor_row("));
+}
+
+#[test]
 fn releases_inside_the_step_decline_and_a_release_at_the_poll_waits() {
     let set = |pc: u16| {
         let mut p = walk();

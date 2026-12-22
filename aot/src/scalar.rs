@@ -4362,6 +4362,9 @@ pub(super) fn emit(
     if !cursor_steps.is_empty() {
         out.push_str("  %cursor_data = alloca [3 x double], align 8\n");
     }
+    if !row_loops.is_empty() {
+        out.push_str("  %row_bits = alloca [2 x i64], align 8\n");
+    }
     // Index, property and call results are consumed immediately. All three
     // can use the same scratch slot, even on the slow path through a getter.
     let mut scalar_output = analysis.property_reads.iter().any(|&read| read)
@@ -4937,6 +4940,8 @@ pub(super) fn emit(
         strips.acquire(out, &strip_input, pc);
         if let Some(step) = cursor_steps.get(&pc) {
             step.emit(out, pc, gc_hint);
+        } else if let Some(rows) = pc.checked_sub(1).and_then(|poll| row_loops.get(&poll)) {
+            rows.fuse(out, gc_hint, analysis);
         }
         writeln!(out, "  %count_{pc} = load i32, ptr %pending\n  %counted_{pc} = add i32 %count_{pc}, 1\n  store i32 %counted_{pc}, ptr %pending").unwrap();
         writeln!(out, "  ; silicts-pc {pc}").unwrap();
