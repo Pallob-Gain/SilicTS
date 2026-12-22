@@ -1790,11 +1790,11 @@ impl Machine<'_> {
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
         if OP == 55 && matches!(SELECTOR, 161 | 163 | 169) && window >> 16 == 2 {
             let source = window & 0xffff;
-            if let (Some((tag, out)), Ok([Some(owner), Some(key), slot])) =
-                (&mut result, self.registers.get_disjoint_mut([source, source + 1, dst]))
+            if let (Some((tag, out)), Some(Some(owner)), Some(Some(key))) =
+                (&mut result, self.registers.get(source), self.registers.get(source + 1))
             {
-                let find = |table: &collections::Table| collections::find_key(table, key);
-                if let Some(status) = Self::flat_lookup::<SELECTOR>(owner, slot, *tag, out, find) { return status; }
+                let found = collections::scalar_lookup::<SELECTOR>(owner, |table| collections::find_key(table, key));
+                if let Some(status) = found.and_then(|found| self.publish_flat(dst, found, *tag, out)) { return status; }
             }
         }
         #[cfg(feature = "profiling")]
@@ -2103,6 +2103,10 @@ impl Machine<'_> {
     ) -> i32 {
         // Preserve VALUE_OP's collection point before borrowing the receiver.
         let dst = self.gc_operand(dst);
+        if let Some(Some(owner)) = self.registers.get(source) {
+            let found = collections::scalar_lookup::<OP>(owner, |table| collections::find_number(table, key));
+            if let Some(status) = found.and_then(|found| self.publish_flat(dst, found, tag, out)) { return status; }
+        }
         let value = register(&self.registers, source)
             .and_then(|owner| collections::lookup_number::<OP>(owner, key));
         match value {
@@ -2111,19 +2115,18 @@ impl Machine<'_> {
         }
     }
 
-    /// Publish a scalar outcome over a slot that holds no owner. Such a write
-    /// changes neither a reference count nor the string charge, so it needs
-    /// none of the checks of a general assignment. Decline before any effect.
+    /// Publish the outcome of `scalar_lookup` over a slot that holds no owner.
+    /// Such a write changes neither a reference count nor the string charge,
+    /// so it needs none of the checks of a general assignment. The lookup had
+    /// no effect and lent nothing, so the slot may be one of its operands. A
+    /// slot with an owner declines and the general path repeats the lookup.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-collections")))]
     #[inline]
-    fn flat_lookup<const OP: usize>(
-        owner: &Value, slot: &mut Option<Value>, tag: u32, out: &mut u64,
-        find: impl FnOnce(&collections::Table) -> Option<usize>,
-    ) -> Option<i32> {
+    fn publish_flat(&mut self, dst: usize, (found, bits): (u8, u64), tag: u32, out: &mut u64) -> Option<i32> {
+        let slot = self.registers.get_mut(dst)?;
         if !matches!(slot, None | Some(Value::Undefined | Value::Null | Value::Bool(_) | Value::Number(_) | Value::Primitive(..))) {
             return None;
         }
-        let (found, bits) = collections::scalar_lookup::<OP>(owner, find)?;
         let value = match found {
             0 => Value::Undefined,
             11 => Value::Number(f64::from_bits(bits)),
@@ -2151,9 +2154,9 @@ impl Machine<'_> {
         let dst = self.gc_operand(dst);
         let kind = flags >> 16;
         if matches!(kind, 5 | 6) {
-            let find = |table: &collections::Table| collections::find_word(table, kind as u8, bits);
-            if let Some([Some(owner), slot]) = self.registers.get_disjoint_mut([source, dst]).ok() {
-                if let Some(status) = Self::flat_lookup::<OP>(owner, slot, flags & 0xffff, out, find) { return status; }
+            if let Some(Some(owner)) = self.registers.get(source) {
+                let found = collections::scalar_lookup::<OP>(owner, |table| collections::find_word(table, kind as u8, bits));
+                if let Some(status) = found.and_then(|found| self.publish_flat(dst, found, flags & 0xffff, out)) { return status; }
             }
         }
         if !matches!(kind, 1..=6 | 9) {

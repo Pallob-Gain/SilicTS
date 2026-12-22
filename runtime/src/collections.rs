@@ -118,18 +118,46 @@ fn dense_index(bits: u64) -> Option<usize> {
 // routing hint for wide integers. Every hit still checks exact equality.
 const MAGNITUDE: u64 = 0x7fff_ffff_ffff_ffff;
 
-#[inline]
+/// Equal keys of different kinds need one hash. An integer that fits i32 or
+/// u32 hashes as its own 32-bit word, in every kind. The word kinds, which
+/// typed programs use for almost all numeric keys, then need no conversion.
 fn number_hash(bits: u64) -> u32 {
     let magnitude = bits & MAGNITUDE;
     if magnitude == 0 || magnitude > f64::INFINITY.to_bits() {
         return 0;
     }
-    bits as u32 ^ (bits >> 32) as u32
+    word_value(bits).unwrap_or_else(|| fold(bits))
+}
+
+#[inline]
+fn fold(bits: u64) -> u32 { bits as u32 ^ (bits >> 32) as u32 }
+
+/// The word of an integral binary64 value from -2^31 up to 2^32 - 1. Uses the
+/// two halves only: the target has no 64-bit shift.
+#[inline]
+fn word_value(bits: u64) -> Option<u32> {
+    let (high, low) = ((bits >> 32) as u32, bits as u32);
+    let exponent = ((high >> 20) & 0x7ff).wrapping_sub(1023);
+    if exponent > 31 { return None; }
+    let significand = (high & 0xf_ffff) | (1 << 20);
+    let magnitude = if exponent <= 20 {
+        let shift = 20 - exponent;
+        let whole = significand >> shift;
+        if low != 0 || whole << shift != significand { return None; }
+        whole
+    } else {
+        let shift = exponent - 20;
+        if low << shift != 0 { return None; }
+        significand << shift | low >> (32 - shift)
+    };
+    if high >> 31 == 0 { return Some(magnitude); }
+    (magnitude <= 1 << 31).then(|| magnitude.wrapping_neg())
 }
 
 #[inline]
 fn bucket(word: u32, mask: usize) -> usize {
-    // Mix aligned pointers and the high mantissa bits of consecutive integers.
+    // Mix aligned pointers, strided integers and the high mantissa bits of
+    // fractions into the low bits.
     let mixed = (word ^ (word >> 16)).wrapping_mul(0x85eb_ca6b);
     ((mixed ^ (mixed >> 16)) as usize) & mask
 }
@@ -141,38 +169,21 @@ fn bucket(word: u32, mask: usize) -> usize {
 #[inline]
 fn integer_hash(kind: u8, bits: u64) -> u32 {
     let (sign, magnitude) = match kind {
-        1 | 3 | 5 => return word_hash(0, bits as u32),
-        2 | 4 | 6 => {
-            let n = match kind {
-                2 => bits as i8 as i32,
-                4 => bits as i16 as i32,
-                _ => bits as i32,
-            };
-            return word_hash(n >> 31, n.unsigned_abs());
-        }
+        1 | 3 | 5 | 6 => return bits as u32,
+        2 => return bits as i8 as i32 as u32,
+        4 => return bits as i16 as i32 as u32,
         7 => (0, bits),
         _ => {
             let n = bits as i64;
             ((n as u64) & !MAGNITUDE, n.unsigned_abs())
         }
     };
-    if magnitude == 0 { return 0; }
+    if magnitude >> 32 == 0 && (sign == 0 || magnitude <= 1 << 31) { return bits as u32; }
     let zeros = magnitude.leading_zeros();
     let normalized = magnitude << zeros;
     let exponent = (1023 + 63 - zeros) as u64;
     let word = sign | (exponent << 52) | ((normalized << 1) >> 12);
-    number_hash(word) ^ ((normalized as u32 & 0x7ff) << 11)
-}
-
-// Up to 32 bits are always exactly representable. Fold both halves of the
-// binary64 encoding directly, without a 64-bit shift. `sign` is 0 or -1.
-#[inline]
-fn word_hash(sign: i32, magnitude: u32) -> u32 {
-    if magnitude == 0 { return 0; }
-    let zeros = magnitude.leading_zeros();
-    let normalized = magnitude << zeros;
-    let high = (sign as u32 & 0x8000_0000) | ((1023 + 31 - zeros) << 20) | ((normalized << 1) >> 12);
-    high ^ (normalized << 21)
+    fold(word) ^ ((normalized as u32 & 0x7ff) << 11)
 }
 
 fn slot(key: &Value, mask: usize) -> usize {
@@ -311,14 +322,7 @@ impl Table {
     #[inline]
     fn find_word(&self, kind: u8, bits: u32) -> Option<usize> {
         if self.order != KeyOrder::Other { return self.find_index(bits as usize); }
-        let home = |mask| {
-            let word = if kind == 6 {
-                word_hash(bits as i32 >> 31, (bits as i32).unsigned_abs())
-            } else {
-                word_hash(0, bits)
-            };
-            bucket(word, mask)
-        };
+        let home = |mask| bucket(bits, mask);
         match &self.entries {
             Entries::Compact { rows, keys, .. } if *keys == kind => self.probe(home, |i| rows[i].key == bits),
             // Another numeric kind can still hold an equal key.
@@ -576,7 +580,7 @@ impl Table {
             rows.iter().position(|row| row.key == key)
         } else {
             let mask = self.slots.len() - 1;
-            let mut at = bucket(word_hash(key as i32 >> 31, (key as i32).unsigned_abs()), mask);
+            let mut at = bucket(key, mask);
             loop {
                 let index = usize::from(self.slots[at]);
                 // An emptied table may keep its index until the next append.
@@ -936,6 +940,8 @@ pub(super) fn scalar_lookup<const OP: usize>(
 
 #[inline]
 pub(super) fn find_word(table: &Table, kind: u8, bits: u32) -> Option<usize> { table.find_word(kind, bits) }
+#[inline]
+pub(super) fn find_number(table: &Table, key: f64) -> Option<usize> { table.find_number(key) }
 #[inline]
 pub(super) fn find_key(table: &Table, key: &Value) -> Option<usize> { table.find(key) }
 
@@ -3228,6 +3234,30 @@ mod tests {
             }
         }
         assert_ne!(integer_hash(7, u64::MAX), integer_hash(7, u64::MAX - 1));
+    }
+
+    #[test]
+    fn a_binary64_key_reduces_to_a_word_exactly_when_it_is_one() {
+        let limits = -2_147_483_648.0..4_294_967_296.0;
+        let check = |x: f64| {
+            let expected = (x != 0.0 && x.fract() == 0.0 && limits.contains(&x)).then_some(x as i64 as u32);
+            assert_eq!(word_value(x.to_bits()), expected, "{x}");
+        };
+        for exponent in -40..70 {
+            let power = 2f64.powi(exponent);
+            for step in [-3.0, -1.0, -0.5, -2f64.powi(-20), 0.0, 2f64.powi(-20), 0.25, 1.0, 5.0] {
+                for x in [power + step, power * (1.0 + 2f64.powi(-20)), power * 1.75, power * (2.0 - f64::EPSILON)] {
+                    check(x);
+                    check(-x);
+                }
+            }
+        }
+        for x in [0.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MIN_POSITIVE, f64::from_bits(1)] {
+            check(x);
+        }
+        assert_eq!(number_hash((-0.0f64).to_bits()), integer_hash(6, 0));
+        assert_eq!(integer_hash(8, i64::from(i32::MIN) as u64), integer_hash(6, u64::from(i32::MIN as u32)));
+        assert_eq!(integer_hash(7, u64::from(u32::MAX)), integer_hash(5, u64::from(u32::MAX)));
     }
 
     // The direct word and text searches must agree with a plain scan by
