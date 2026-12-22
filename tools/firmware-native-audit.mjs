@@ -49,7 +49,7 @@ function describe(name) {
 }
 
 function collectIr(llvm) {
-	const bodies = {}, helpers = {}, reasons = {};
+	const bodies = {}, helpers = {};
 	let body, facts, pc;
 	function reference(owner, name) {
 		const item = helpers[name] ??= describe(name);
@@ -63,8 +63,6 @@ function collectIr(llvm) {
 		const reason = gapReason(name, args, facts);
 		if (!reason) { site.unexplained = (site.unexplained ?? 0) + 1; return; }
 		(site.reasons ??= {})[reason] = (site.reasons[reason] ?? 0) + 1;
-		const [code] = reason.split(' ');
-		reasons[code] = (reasons[code] ?? 0) + 1;
 	}
 	for (const raw of llvm.split('\n')) {
 		if (/^\}/.test(raw)) { body = facts = undefined; continue; }
@@ -112,7 +110,7 @@ function collectIr(llvm) {
 			}
 		}
 	}
-	return { bodies, helpers, reasons, linked(owner, name, offset) {
+	return { bodies, helpers, linked(owner, name, offset) {
 		if (owner.scalar && /^uvm_aot_fn_/.test(name)) throw new Error('Scalar body calls a frame entry ' + name);
 		if (!helper(name)) return;
 		const site = reference(owner, name);
@@ -178,7 +176,7 @@ function inspectCalls(owners, targets, dump, linked, loopFunctions) {
 // and do not attribute an ambiguous target to either aliased helper.
 // `loopFunctions` names the functions built with hardware loops, if any.
 export function firmwareNativeAudit(llvm, symbols, dump, loopFunctions) {
-	const { bodies, helpers, reasons, linked } = collectIr(llvm);
+	const { bodies, helpers, linked } = collectIr(llvm);
 	const owners = new Map(), targets = new Map(), runtime = [], retained = [];
 	for (const line of symbols.split(/\r?\n/)) {
 		const entry = /^\s*([\da-f]+)\s+(?:([\da-f]+)\s+)?[TtWw]\s+(.+?)\s*$/i.exec(line);
@@ -205,11 +203,19 @@ export function firmwareNativeAudit(llvm, symbols, dump, loopFunctions) {
 	if (!owners.size) throw new Error('No linked AOT bodies for native helper audit');
 	inspectCalls(owners, targets, dump, linked, new Set(loopFunctions));
 	const totals = { generatedBytes: unionBytes([...owners.values()]), helperBytes: unionBytes(retained),
-		rustRuntimeBytes: unionBytes(runtime), irGapSites: 0, linkedGapSites: 0, unexplainedGapSites: 0, unresolvedTransfers: 0 };
-	const unexplained = {};
+		rustRuntimeBytes: unionBytes(runtime), irGapSites: 0, unexplainedIrSites: 0, linkedGapSites: 0, unexplainedGapSites: 0, unresolvedTransfers: 0 };
+	const reasons = {}, unexplained = {};
 	for (const body of Object.values(bodies)) {
-		for (const [name, refs] of Object.entries(body.calls))
-			if (helpers[name].stage) totals.irGapSites += refs.pcs.length;
+		for (const [name, refs] of Object.entries(body.calls)) {
+			// Calls that appear only after linking are not IR sites.
+			if (!helpers[name].stage || !refs.pcs.length) continue;
+			totals.irGapSites += refs.pcs.length;
+			totals.unexplainedIrSites += refs.unexplained ?? 0;
+			for (const [reason, count] of Object.entries(refs.reasons ?? {})) {
+				const [code] = reason.split(' ');
+				reasons[code] = (reasons[code] ?? 0) + count;
+			}
+		}
 	}
 	// A folded alias shares exactly one set of physical transfers.
 	for (const { bodies: [body] } of owners.values()) {
@@ -225,7 +231,7 @@ export function firmwareNativeAudit(llvm, symbols, dump, loopFunctions) {
 			(unexplained[body.symbol] ??= {})[name] = count;
 		}
 	}
-	return { version: 2, totals, reasons: Object.fromEntries(Object.keys(gapReasons).filter(code => reasons[code]).map(code => [code, reasons[code]])), unexplained, ...(loopFunctions && { hardwareLoops: linkedHardwareLoops(loopFunctions, symbols, dump) }), helpers, bodies };
+	return { version: 3, totals, irReasons: Object.fromEntries(Object.keys(gapReasons).filter(code => reasons[code]).map(code => [code, reasons[code]])), unexplained, ...(loopFunctions && { hardwareLoops: linkedHardwareLoops(loopFunctions, symbols, dump) }), helpers, bodies };
 }
 
 // The host invokes the same Xtensa tools during construction and verification.

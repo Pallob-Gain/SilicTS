@@ -791,8 +791,9 @@ Before each body the emitter writes `; silicts-registers`, one character
 per register from the host verifier: a hexadecimal scalar or string tag,
 `r` for a checked record and `.` without a proof. The audit derives a
 reason for every helper call to review from its constant operands and these
-facts (`tools/firmware-gap-reasons.mjs`). `reasons` on a site counts them
-and the report totals them by code:
+facts (`tools/firmware-gap-reasons.mjs`). `reasons` on a function and helper
+pair counts its IR calls by reason. `irReasons` totals the IR calls of the
+module by code:
 
 | Code | Why the call remains |
 | --- | --- |
@@ -817,12 +818,18 @@ Map or Set operation. No register fact can prove a Map, Set, iterator or
 date, so `runtime-structure` does not say whether the receiver is proven. A
 call that no rule explains counts in `unexplained`. This includes calls whose
 operands are proven scalars that generated code could handle, a scalar field
-of a proven record, and the runtime check of a proven record's storage. The
-report lists linked calls without a reason by function and
-helper, and `unexplainedGapSites` is their number. Linked copies of one IR
-call are indistinguishable, so one unexplained IR call leaves all linked
-calls of that function and helper unexplained. Verification re-emits the
-facts and derives the reasons again.
+of a proven record, and the runtime check of a proven record's storage.
+Verification re-emits the facts and derives the reasons again.
+
+The report counts in two units. `irGapSites` counts the helper calls to
+review in the LLVM module. It equals the sum of `irReasons` plus
+`unexplainedIrSites`. `linkedGapSites` counts the resolved calls in the ELF.
+The two differ because linking removes, copies and adds calls. The top-level
+`unexplained` lists linked calls without a reason by function and helper, and
+`unexplainedGapSites` is their number. Linked copies of one IR call are
+indistinguishable, so one unexplained IR call leaves all linked calls of that
+function and helper unexplained. A linked call that the module does not show
+has only the reason that its helper name gives.
 
 ## Focused checks
 

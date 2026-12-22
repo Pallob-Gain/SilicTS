@@ -62,7 +62,9 @@ test('emitted register facts explain the helper calls of a real program', { time
 		assert.equal(report.unexplained[body]?.[name] ?? 0, unexplained ? 1 : 0);
 	}
 	for (const code of ['allocates', 'ownership', 'open-target', 'unproven-kind', 'unproven-layout'])
-		assert.ok(report.reasons[code] > 0, code);
+		assert.ok(report.irReasons[code] > 0, code);
+	assert.equal(Object.values(report.irReasons).reduce((sum, count) => sum + count, report.totals.unexplainedIrSites),
+		report.totals.irGapSites);
 	// The checks above also cover accesses to records that are proven.
 	let current, proven = 0;
 	for (const [, registers, window] of ir.matchAll(/^; silicts-registers (\S*)|call i32 @uvm_aot_property_[gs]et\(ptr %ctx, i32 \d+, i32 (\d+),/gm)) {

@@ -530,8 +530,8 @@ export async function buildFirmware(options) {
 	console.log(`Built ESP32-S3 ${mode} firmware: ${appBin} (${manifest.applicationBytes} bytes). No device was flashed.`);
 	console.log(formatFirmwareSizeReport(manifest.sizeReport));
 	if(manifest.nativeAudit) {
-		const {irGapSites,linkedGapSites,unexplainedGapSites,unresolvedTransfers}=manifest.nativeAudit;
-		console.log(`Native audit lists ${irGapSites} IR sites to review, ${linkedGapSites} linked direct sites (${unexplainedGapSites} without a reason) and ${unresolvedTransfers} unresolved transfers in ${helperReportFile}.`);
+		const {irGapSites,unexplainedIrSites,linkedGapSites,unexplainedGapSites,unresolvedTransfers}=manifest.nativeAudit;
+		console.log(`Native audit lists ${irGapSites} IR sites to review (${unexplainedIrSites} without a reason), ${linkedGapSites} linked direct sites (${unexplainedGapSites} without a reason) and ${unresolvedTransfers} unresolved transfers in ${helperReportFile}.`);
 	}
 	if(loopReport)console.log(formatLoopReport(loopReport));
 	if(manifest.hardwareLoops)console.log(`Hardware loops: ${manifest.hardwareLoops.loops} in ${Object.keys(manifest.hardwareLoops.functions).length} linked functions.`);

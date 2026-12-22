@@ -108,7 +108,7 @@ test('site report separates emitted PCs, eliminated symbols, direct and unresolv
 	assert.equal(report.helpers.uvm_aot_unused, undefined);
 	assert.equal(report.bodies.uvm_aot_scalar_kernel_3.linkedBytes, null);
 	assert.deepEqual(report.totals, { generatedBytes: 32, helperBytes: 56, rustRuntimeBytes: 10,
-		irGapSites: 3, linkedGapSites: 1, unexplainedGapSites: 0, unresolvedTransfers: 1 });
+		irGapSites: 3, unexplainedIrSites: 2, linkedGapSites: 1, unexplainedGapSites: 0, unresolvedTransfers: 1 });
 	const summary = nativeAuditSummary(report);
 	const saved = JSON.stringify(report) + '\n';
 	assert.deepEqual(validateNativeAudit(summary, report, saved), summary);
@@ -196,7 +196,7 @@ test('the report groups linked calls by reason and lists unexplained ones by fun
 	const owned = facts('.33');
 	assert.deepEqual(owned.bodies.uvm_aot_fn_1.calls.uvm_aot_move,
 		{ pcs: [7], linkedOffsets: [3], reasons: { ownership: 1 } });
-	assert.equal(owned.reasons.ownership, 1);
+	assert.equal(owned.irReasons.ownership, 1);
 	assert.deepEqual(owned.unexplained, {});
 	assert.deepEqual(facts('.3.').bodies.uvm_aot_fn_1.calls.uvm_aot_move.reasons, { 'unproven-kind r2': 1 });
 	for (const open of [facts('.bb'), facts('.33', 'i32 1, i32 %r, i32 0'), facts('.3')]) {
@@ -211,6 +211,11 @@ test('the report groups linked calls by reason and lists unexplained ones by fun
 		() => disassembly.replaceAll('uvm_aot_map_get_word', name));
 	assert.deepEqual(inlined('uvm_aot_strings_grow').bodies.uvm_aot_fn_1.calls.uvm_aot_strings_grow,
 		{ pcs: [], linkedOffsets: [3], reasons: { allocates: 1 } });
+	// It has a reason and is linked, but it is no IR site.
+	const { totals, irReasons } = inlined('uvm_aot_strings_grow');
+	assert.equal(totals.linkedGapSites, 1);
+	assert.equal(irReasons.allocates, undefined);
+	assert.equal(Object.values(irReasons).reduce((sum, count) => sum + count, totals.unexplainedIrSites), totals.irGapSites);
 	assert.deepEqual(inlined('uvm_aot_eq').unexplained, { uvm_aot_fn_1: { uvm_aot_eq: 1 } });
 });
 
