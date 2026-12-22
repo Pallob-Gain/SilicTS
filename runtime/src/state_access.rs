@@ -109,6 +109,59 @@ mod tests {
     }
 
     #[test]
+    fn a_package_gives_every_function_the_masks_of_its_entries() {
+        use crate::tests::{fixture, function, instruction};
+        use StateMask::{Absent, Present, Unknown};
+        // The operations that name another function.
+        const CALL: u8 = 33;
+        const CLOSURE: u8 = 36;
+        const ASYNC_CALL: u8 = 41;
+        const GENERATOR: u8 = 61;
+        let bodies: [(&str, &[(u8, usize)], _, _); 15] = [
+            ("0 binding", &[(CALL, 1), (CALL, 5)], Present, Unknown),
+            ("1 binding helper", &[(CALL, 2)], Present, Unknown),
+            ("2 inner binding helper", &[], Present, Unknown),
+            ("3 event", &[(CALL, 4), (CALL, 5)], Absent, Present),
+            ("4 event helper", &[], Absent, Present),
+            ("5 shared helper", &[(CALL, 6)], Unknown, Unknown),
+            ("6 inner shared helper", &[], Unknown, Unknown),
+            ("7 startup", &[(CALL, 8), (CLOSURE, 9), (ASYNC_CALL, 11), (GENERATOR, 12)], Absent, Unknown),
+            ("8 startup helper", &[], Absent, Unknown),
+            ("9 event and closure", &[(CALL, 10)], Unknown, Unknown),
+            ("10 closure helper", &[], Unknown, Unknown),
+            ("11 async target", &[], Unknown, Unknown),
+            ("12 generator target", &[], Unknown, Unknown),
+            ("13 suspending event", &[], Unknown, Unknown),
+            ("14 data handler", &[], Absent, Present),
+        ];
+        let mut package = fixture();
+        package.functions = bodies.iter().map(|(_, targets, ..)| {
+            let mut code: Vec<_> = targets.iter().map(|&(opcode, target)| instruction(opcode, 0, target, 0)).collect();
+            code.push(instruction(16, 0, 0, 0));
+            function(code, 1)
+        }).collect();
+        package.functions[13].is_async = true;
+        package.bindings[0].function = 0;
+        package.events = vec![None, Some(3), Some(9), Some(13)];
+        package.startup = Some(7);
+        package.on_data = Some(vec![None, Some(14)]);
+        let check = |package: &Package, threads: bool| {
+            let found = package.aot_state_access();
+            for (id, ((name, _, reads, writes), found)) in bodies.iter().zip(&found).enumerate() {
+                let worker = threads && (9..=13).contains(&id);
+                assert_eq!(*found, StateAccess { reads: *reads, writes: *writes, worker }, "{name}");
+            }
+        };
+        check(&package, false);
+        // Only a program that starts threads can run a closure in a worker.
+        #[cfg(feature = "threading")]
+        {
+            package.native_imports = vec![crate::native::Import::Thread(crate::threading::Operation::Spawn)];
+            check(&package, true);
+        }
+    }
+
+    #[test]
     fn calls_carry_their_entry_to_every_callee() {
         let edges = [vec![1], vec![2, 1], vec![], vec![2]];
         assert_eq!(reachable(&edges, [0]), [true, true, true, false]);

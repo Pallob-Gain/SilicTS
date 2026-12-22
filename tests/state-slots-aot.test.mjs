@@ -130,6 +130,33 @@ test('loops, calls, closures and resumed bodies record like the interpreter', { 
 	assert.equal(calls(ir, 'load_state') + calls(ir, 'store_state'), 0, ir);
 });
 
+test('a helper records for every entry that calls it', { skip }, async () => {
+	const { frames, ir } = await compare(`import {state,render,View,Text,Button} from '@silicts/ui';
+		import {createDisplay} from '@silicts/display';
+		const count=state(1);const scale=state<f32>(0.5);const steps=state<i64>(0);
+		function sum(times:i32):i32{let total=0;for(let i=0;i<times;i++)total+=count.value;return total;}
+		function label(times:i32):string{return sum(times)+'+'+scale.value;}
+		function add(by:i32):i32{count.value+=by;return sum(2);}
+		function step(times:i32):void{for(let i=0;i<times;i++)steps.value++;}
+		console.log(add(3));
+		[1,2].forEach(times=>{step(times);});
+		const display=createDisplay();render(App,{display});
+		function App(){return <View><Text>{label(3)}</Text><Text>{steps.value}</Text>
+			<Button onClick={()=>console.log(add(4))}>Add</Button>
+			<Button onClick={()=>step(5)}>Step</Button>
+			<Button onClick={()=>{[1,2].forEach(by=>{add(by);console.log(label(by));});}}>Each</Button>
+			<Button onClick={()=>{scale.value*=2;}}>Scale</Button></View>;}`,
+	['click 3', 'click 4', 'click 5', 'click 6', 'reset']);
+	for (const frame of frames) assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
+	assert.deepEqual(frames.map(frame => frame.widgets.slice(1, 3).map(widget => widget.text)),
+		[['12+0.5', '3'], ['24+0.5', '3'], ['24+0.5', '8'], ['33+0.5', '8'], ['33+1', '8'], ['12+0.5', '3']]);
+	assert.deepEqual(frames.map(frame => frame.logs), [['8'], ['16'], [], ['9+0.5', '22+0.5'], [], ['8']]);
+	// Each change reaches the binding that read the state two calls deep. Only
+	// a binding and a closure call label, and the closure has no read mask.
+	assert.deepEqual(refreshed(frames).slice(1, 5), [1, 1, 1, 1]);
+	assert.equal(calls(ir, 'load_state') + calls(ir, 'store_state'), 0, ir);
+});
+
 test('managed states and typed event arguments keep the checked helper', { skip }, async () => {
 	const { frames, ir } = await compare(`import {state,render,View,Text,Button} from '@silicts/ui';
 		import {TextInput,Switch} from '@silicts/widgets';import {createDisplay} from '@silicts/display';
