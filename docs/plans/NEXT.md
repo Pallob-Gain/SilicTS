@@ -27,10 +27,11 @@ a fix pass before it merges into `dev_claude`.
 | `claude/json-reference` | NG10 | Merged: C and C++ ports, extra controls |
 | `claude/optional-chain` | N1 | Merged: `?.` uses the ordinary lowering of each step |
 | `claude/ng-oldrt`, `claude/cleanup` | clean-up | Merged: old formats out of the runtime, tools and compiler |
-| `claude/ng-state` | NG10 | Read state slots inline |
-| `claude/ng-collector` | NG10 | One reachability proof instead of the whole-program collector proofs |
-| `claude/ng-leftovers` | NG10 | Audit reasons, key sort, SoftAP, constant tables, hardware loops |
-| `claude/ng-language` | N1 | Numbers in JavaScript modules, destructured Map entries, numeric SSR children |
+| `claude/ng-state` | NG10 | Merged: scalar UI states are read and written inline |
+| `claude/ng-collector` | NG10 | Merged: one points-to proof replaces the whole-program collector proofs |
+| `claude/ng-leftovers` | NG10 | Merged: audit reasons, key sort, station-only Wi-Fi, flash lists and hardware loops as options |
+| `claude/ng-hwloops` | NG1 | In review: contiguous hardware loops. The option stays off until a board arm confirms it |
+| `claude/ng-language` | N1 | In work: numbers in JavaScript modules, destructured Map entries, mixed unions, numeric SSR children |
 
 The old-format inventory is the local file `out/claude/analysis/old-formats.json`. Board
 policy versions 1 to 3, JSON schema versions, native binding versions and the external
@@ -60,8 +61,10 @@ After those merge:
 - Start firmware builds from PowerShell. ESP-IDF rejects the shell variables of Git Bash.
 - Keep the PC responsive during a board session. When it is saturated, the port opens
   late and the first lines of a short suite are lost.
-- Worktrees link `.cache`, `.uvm` and `node_modules` to the main checkout. Remove the
-  links before deleting a worktree.
+- Worktrees link `.cache`, `.uvm` and `node_modules` to the main checkout. Test trees
+  below a worktree's `out/` can hold the same links. Before deleting a worktree, list its
+  links recursively and remove each one. `git worktree remove --force` follows a nested
+  link and deletes the shared files behind it.
 - The [other rules](README.md#rules-for-whoever-continues) and
   [AGENTS.md](../../AGENTS.md) apply as well.
 
