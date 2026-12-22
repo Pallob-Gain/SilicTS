@@ -31,7 +31,8 @@ function workspace(t) {
 		const file = join(directory, name + '.uvm');
 		writeFileSync(file, compileSource(source, { fileName: join(directory, name + '.ts'), target }));
 		const description = JSON.parse(run(join(tools, 'uvm-aot' + suffix), [file, '--describe']));
-		return { file, policy: firmwareCycleCollector({ aotAbiVersion: 10, legacyLowering: false }, description, []) };
+		return { file, policy: firmwareCycleCollector({ aotAbiVersion: 10, legacyLowering: false }, description, []),
+			imports: description.nativeImports.map(item => item.name) };
 	};
 }
 
@@ -130,4 +131,17 @@ const worker = Thread.spawn(() => 'x'); console.log(await worker.join());`);
 	const both = spawnSync(join(tools, 'uvm-aot' + suffix), [compile('both', 'console.log(1);').file, '--describe', '--describe-collector'], { encoding: 'utf8', windowsHide: true });
 	assert.notEqual(both.status, 0);
 	assert.match(both.stderr, /--describe-collector excludes/);
+});
+
+test('opening files repeatedly needs no collector and selects only the used operations', t => {
+	const compile = workspace(t);
+	const select = body => compile('files', `import { mount, open, stat } from '@silicts/fs';\n${body}`, 'es3c28p');
+	const opened = select(`await mount('flash');
+for (let i = 0; i < 3; i++) { const file = await open('/flash/a'); await file.read(16); await file.close(); }`);
+	assert.equal(opened.policy, 'omitted-acyclic-promises-v1');
+	assert.deepEqual(opened.imports.filter(name => name.startsWith('silicts.fs.')).sort(),
+		['silicts.fs.close', 'silicts.fs.mount', 'silicts.fs.open', 'silicts.fs.read']);
+	// The file class adds nothing while no reachable code constructs it.
+	assert.deepEqual(select("console.log((await stat('/flash/a')).size);").imports, ['silicts.fs.stat']);
+	assert.deepEqual(select('console.log(1);').imports, []);
 });
