@@ -44,7 +44,7 @@ pub(super) fn function(code: Vec<Instruction>, registers: usize) -> Function {
     }
 }
 
-fn root() -> Widget {
+pub(crate) fn root() -> Widget {
     Widget {
         visible: None,
         progress: None,

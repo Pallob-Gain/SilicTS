@@ -1465,6 +1465,61 @@ fn gc_scalar_proof_requires_checked_code_and_resolved_scalar_imports() {
 
 #[cfg(not(target_os = "espidf"))]
 #[test]
+fn gc_screen_roots_keep_every_instruction_rule_and_are_named_in_the_proof() {
+    use crate::native::Import;
+    use crate::tests::{function, instruction as op};
+    use crate::typed::Rep::{Dyn, String as Text};
+
+    let mut p = crate::tests_v3::serial_package();
+    p.identity = crate::aot::Identity::Checked(crate::aot::fingerprint, true);
+    p.callables = Some(vec![None]);
+    p.functions[0] = function(vec![op(39, 0, 1, 0), op(16, 0, 0, 0)], 2);
+    p.functions[0].register_reps = Some(Box::new([Dyn, Text]));
+    assert!(!p.screen_roots());
+    assert!(!p.description_json().contains("\"screen\""));
+
+    p.widgets.push(crate::tests::root());
+    assert_eq!(p.collector_proof_kind(), Some("acyclic-data-v1"));
+    assert!(p.screen_roots());
+    assert!(p.description_json().contains("\"nativeImportCount\":0,\"screen\":true}"));
+    // An unproved cell store still needs tracing on a screen.
+    p.functions[0].register_reps = Some(Box::new([Dyn, Dyn]));
+    assert_eq!(p.collector_proof_kind(), None);
+    p.functions[0].register_reps = Some(Box::new([Dyn, Text]));
+
+    // Handler registration writes only to the mount's own event table.
+    p.widgets.clear();
+    for import in [Import::DisplayBrightness, Import::UiBindEvent] {
+        p.native_imports = vec![import];
+        assert_eq!(p.collector_proof_kind(), Some("acyclic-data-v1"));
+        assert!(p.screen_roots());
+    }
+}
+
+#[cfg(not(target_os = "espidf"))]
+#[test]
+fn gc_numeric_lists_are_leaves_but_ordinary_arrays_are_not() {
+    use crate::tests::{function, instruction as op};
+    use crate::typed::Rep::Dyn;
+
+    let mut p = crate::tests_v3::serial_package();
+    p.identity = crate::aot::Identity::Checked(crate::aot::fingerprint, true);
+    p.callables = Some(vec![None]);
+    // The cell in r0 receives a fresh container from r1.
+    for (selector, proof) in [(219, Some("acyclic-data-v1")), (5, None)] {
+        p.functions[0] = function(vec![op(55, 1, selector, 0), op(39, 0, 1, 0), op(16, 0, 0, 0)], 2);
+        p.functions[0].register_reps = Some(Box::new([Dyn, Dyn]));
+        assert_eq!(p.collector_proof_kind(), proof, "{selector}");
+        // Another definition of the same register crosses a join.
+        p.functions[0] = function(vec![op(55, 1, 219, 0), op(14, 0, 0, 3), op(55, 1, selector, 0),
+            op(39, 0, 1, 0), op(16, 0, 0, 0)], 2);
+        p.functions[0].register_reps = Some(Box::new([Dyn, Dyn]));
+        assert_eq!(p.collector_proof_kind(), proof, "join {selector}");
+    }
+}
+
+#[cfg(not(target_os = "espidf"))]
+#[test]
 fn gc_traced_field_stores_require_a_verified_leaf_source() {
     use crate::tests::{function, instruction as op};
     use crate::typed::Rep::{Dyn, String as Text};

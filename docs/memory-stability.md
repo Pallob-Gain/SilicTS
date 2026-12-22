@@ -37,7 +37,16 @@ New cells can likewise hold earlier values. Every later cell write must
 store a verified scalar. Assigning a function to a cell it captures keeps
 collection enabled. The verifier also rejects a closure over the startup
 function, mismatched captures, generators, user promises, external
-bindings and widget or peripheral callbacks.
+bindings and peripheral callbacks. A list of numbers is a leaf, so a
+captured variable may hold one.
+
+Screen programs can use the same proofs. Widgets, bindings, event tables
+and the display are roots. A bound handler closure is stored only in the
+event table of its mount. No heap value can refer to any of them, so they
+cannot complete a cycle. The description then carries `screen: true` and
+the builder compares it with the declared widgets, display and touch. The
+instruction rules still cover every handler and binding. Timers, audio,
+interrupts, peripherals and serial callbacks keep collection enabled.
 
 A third host proof, `acyclic-records-v1`, also permits assigning one packed
 record to a traced field of another. It tracks allocations and copies within

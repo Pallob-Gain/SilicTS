@@ -261,8 +261,11 @@ export function firmwareCycleCollector(lowering, description, nativeLibraries) {
 			(description.languageFeatures.some(feature => feature.startsWith('json-')) ||
 				description.valueOperations.some(op => op === 209 || op === 210)) ||
 		description.languageFeatures.some(f => f === 'wide-records' || f === 'rooted-fields') && !description.languageFeatures.includes('packed-records') ||
-		!Array.isArray(description.widgets) || description.widgets.length ||
-		!hardware || hardware.display || hardware.touch || hardware.audio ||
+		!Array.isArray(description.widgets) || !hardware || hardware.audio ||
+		// Screen roots only point into the heap. The verified proof must have
+		// seen them, so a description from before that rule never matches.
+		(proof.screen === true) !== Boolean(description.widgets.length || hardware.display || hardware.touch ||
+			description.nativeImports.some(item => ['uvm.display.brightness.set', 'silicts.ui.bindEvent'].includes(item?.name))) ||
 		hardware.interrupts?.length || hardware.peripherals?.length ||
 		hardware.uarts?.some(uart => uart.onReadable != null || uart.onData != null)) return 'retained';
 	return 'omitted-acyclic-v1';

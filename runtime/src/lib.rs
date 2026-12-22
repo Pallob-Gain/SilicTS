@@ -1110,8 +1110,8 @@ impl Package {
         output.push(']');
         #[cfg(not(target_os = "espidf"))]
         if let Some(proof) = self.collector_proof_kind() {
-            let _ = write!(output, ",\"collectorProof\":{{\"kind\":\"{proof}\",\"nativeImportCount\":{}}}",
-                self.native_imports.len());
+            let _ = write!(output, ",\"collectorProof\":{{\"kind\":\"{proof}\",\"nativeImportCount\":{}{}}}",
+                self.native_imports.len(), if self.screen_roots() { ",\"screen\":true" } else { "" });
         }
         #[cfg(not(target_os = "espidf"))]
         if let Some((cells, tables)) = self.collector_leaves() {

@@ -200,6 +200,16 @@ test('only verified acyclic fixed packages can omit cycle collection', () => {
 	assert.equal(choose(data), fixed.cycleCollector);
 	assert.equal(choose({ ...data, collectorProof: scalar.collectorProof }), 'retained');
 	assert.equal(choose({ ...data, languageFeatures: ['json-projection'] }), 'retained');
+	const screen = {
+		...data, collectorProof: { ...data.collectorProof, screen: true },
+		nativeImports: [{ name: 'uvm.display.brightness.set', version: 1 }],
+		application: { display: {}, touch: {} }, widgets: [{}],
+	};
+	assert.equal(choose(screen), fixed.cycleCollector);
+	assert.equal(choose({ ...screen, collectorProof: data.collectorProof }), 'retained');
+	assert.equal(choose({ ...data, collectorProof: screen.collectorProof }), 'retained');
+	for (const application of [{ audio: {} }, { interrupts: [{}] }, { peripherals: [{}] }, { uarts: [{ onData: 0 }] }])
+		assert.equal(choose({ ...screen, application: { ...screen.application, ...application } }), 'retained');
 	const records = {
 		...data, collectorProof: { ...scalar.collectorProof, kind: 'acyclic-records-v1' },
 		languageFeatures: [...data.languageFeatures, 'packed-records', 'rooted-fields'],

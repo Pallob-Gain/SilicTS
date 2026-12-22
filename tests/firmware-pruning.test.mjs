@@ -473,6 +473,32 @@ test('collector selection distinguishes closed methods from prototypes and callb
 	}
 });
 
+test('screen programs omit cycle collection only while every heap write stores a leaf', () => {
+	const fixed = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };
+	const screen = (setup, handler) => `import {render,Button,Text,View,state} from '@silicts/ui';
+		import {createDisplay} from '@silicts/display';
+		const display=createDisplay(); const label=state('ready');
+		${setup}
+		function App(){return <View><Text>{label.value}</Text><Button onClick={()=>{${handler}}}>Go</Button></View>;}
+		render(App,{display});`;
+	for (const [setup, handler, omitted] of [
+		['let presses: int = 0;', 'presses++; label.value=`pressed ${presses}`;', true],
+		// A captured list of numbers is a leaf even inside a dynamic cell.
+		['const seen: int[] = [];', 'seen.push(seen.length); label.value=`${seen.length}`;', true],
+		// A cell that can hold a closure over itself needs tracing.
+		['let again = () => 1; again = () => again();', 'label.value=typeof again;', false],
+		// Object identities stored in an older list can form a ring.
+		['interface Node { next: Node[] } const ring: Node[] = [];', 'const node: Node = { next: ring }; ring.push(node); label.value=`${ring.length}`;', false],
+	]) {
+		const description = describePackage(artifact(screen(setup, handler), { fileName: 'screen.tsx' }).binary);
+		assert.equal(description.collectorProof?.screen, omitted ? true : undefined, setup);
+		assert.equal(firmwareCycleCollector(fixed, description, []), omitted ? 'omitted-acyclic-v1' : 'retained', setup);
+		// A proof that never considered the screen is not evidence for it.
+		if (omitted) assert.equal(firmwareCycleCollector(fixed, { ...description,
+			collectorProof: { ...description.collectorProof, screen: undefined } }, []), 'retained');
+	}
+});
+
 test('fixed string gates follow the selectors in live helpers and omit unused transformations', () => {
 	const fixed = { mode: 'aot', aotAbiVersion: 10, legacyLowering: false };
 	const controls = ['lowercase', 'uppercase', 'split', 'replace'];

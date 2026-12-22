@@ -103,6 +103,18 @@ impl super::Package {
         (cells || tables).then_some((cells, tables))
     }
 
+    // Widgets, bindings, event tables and the display are roots. They may own
+    // heap values, including a bound handler closure, but no heap value can
+    // name one of them. An edge from a root never closes a cycle, so each
+    // proof below still holds. It covers every handler and binding body.
+    pub(super) fn screen_roots(&self) -> bool {
+        use super::native::Import;
+        !self.widgets.is_empty() || !self.bindings.is_empty() || !self.events.is_empty()
+            || self.native_imports.iter()
+                .any(|i| matches!(i, Import::DisplayBrightness | Import::UiBindEvent))
+            || self.hardware.as_ref().is_some_and(|h| h.display.is_some() || h.touch.is_some())
+    }
+
     pub(super) fn collector_proof_kind(&self) -> Option<&'static str> {
         use super::native::Import;
         let leaf = |v: &Value| matches!(v, Value::Null | Value::Undefined | Value::Bool(_)
@@ -116,16 +128,15 @@ impl super::Package {
             // separate proof that it cannot create a reference cycle.
             || !self.constants().iter().all(|v| leaf(v) || matches!(v, Value::RecordLayout(_) | Value::JsonSchema(_)))
             || !self.states.iter().all(|s| leaf(&s.initial))
-            || !self.widgets.is_empty() || !self.bindings.is_empty() || !self.events.is_empty()
             || self.on_data.iter().flatten().any(Option::is_some)
             || !self.hardware.as_ref().is_some_and(|h| {
-                h.display.is_none() && h.touch.is_none() && h.audio.is_none()
-                    && h.interrupts.is_empty() && h.peripherals.is_empty()
+                h.audio.is_none() && h.interrupts.is_empty() && h.peripherals.is_empty()
                     && h.uarts.iter().all(|u| u.on_readable.is_none())
             })
             // Match resolved variants, never Import::eq (which compares names).
             || !self.native_imports.iter().all(|import| {
-                matches!(import, Import::ClockMicroseconds | Import::SchedulerYield)
+                matches!(import, Import::ClockMicroseconds | Import::SchedulerYield
+                    | Import::DisplayBrightness | Import::UiBindEvent)
             })
         {
             return None;
@@ -218,6 +229,8 @@ fn stable_origins(f: &super::Function) -> Option<Vec<Origin>> {
             let Some(dst) = super::writes(op) else { continue; };
             let source = match op.opcode {
                 0 => Leaf,
+                // A PrimitiveList owns only numeric words.
+                55 if op.b == 219 => Leaf,
                 3 | 69 => *known.get(op.b)?,
                 // acyclic_data_instruction already checked the target
                 // and capture count. No inputs means no outgoing edges.
@@ -303,6 +316,7 @@ fn acyclic_record_graph(package: &super::Package) -> Option<(bool, bool)> {
                 }
                 39 => { store(op.b)?; Unknown }
                 82 => { store(op.c)?; Unknown }
+                55 if op.b == 219 => Leaf,
                 55 if matches!(op.b, 2 | 20 | 24) => {
                     // Property setters store only their value. Accessor
                     // descriptors store both callbacks. Never allow a record
