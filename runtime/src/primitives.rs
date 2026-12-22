@@ -162,7 +162,7 @@ impl Primitive {
 // Compare positive IEEE bit patterns so the MCU does not need software
 // double comparisons. Keep both decimal cutoffs in the original precision.
 macro_rules! float_format {
-    ($name:ident, $write_json:ident, $scientific:ident, $ty:ty) => {
+    ($name:ident, $write_json:ident, $scientific:ident, $integral:ident, $ty:ty) => {
         pub(super) fn $name(value: $ty) -> String {
             let magnitude = value.abs().to_bits();
             if ((1e-6 as $ty).to_bits()..(1e21 as $ty).to_bits()).contains(&magnitude) {
@@ -189,18 +189,19 @@ macro_rules! float_format {
 
         // JSON writes straight into its existing allocation. Formatting
         // stays in the source width, including for subnormal binary32.
+        // Integers, with either zero, need no shortest-digit search.
         #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
-        pub(super) fn $write_json(out: &mut String, value: $ty) {
+        pub(super) fn $write_json(out: &mut super::text::json_output::JsonText, value: $ty) {
             use std::fmt::Write;
             let magnitude = value.abs().to_bits();
-            if ((1e-6 as $ty).to_bits()..(1e21 as $ty).to_bits()).contains(&magnitude) {
+            if let Some((negative, n)) = $integral(value) {
+                out.integer(negative, n);
+            } else if ((1e-6 as $ty).to_bits()..(1e21 as $ty).to_bits()).contains(&magnitude) {
                 write!(out, "{value}").unwrap();
-            } else if magnitude == 0 {
-                out.push('0');
             } else if magnitude >= <$ty>::INFINITY.to_bits() {
-                out.push_str("null");
+                out.ascii("null");
             } else {
-                $scientific(out, value);
+                out.ascii(&$name(value));
             }
         }
 
@@ -215,8 +216,20 @@ macro_rules! float_format {
         }
     };
 }
-float_format!(format_f32, json_f32, scientific_f32, f32);
-float_format!(format_f64, json_f64, scientific_f64, f64);
+// The shortest text of an integer is its complete decimal only while every
+// integer of that size is representable, below 2^24 and 2^53.
+#[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+fn integral_f32(value: f32) -> Option<(bool, u64)> {
+    if value.abs() >= 16_777_216.0 { return None; }
+    let n = value as i32;
+    (n as f32 == value).then_some((n < 0, u64::from(n.unsigned_abs())))
+}
+#[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+fn integral_f64(value: f64) -> Option<(bool, u64)> {
+    super::kernel::strings::integral(value.to_bits())
+}
+float_format!(format_f32, json_f32, scientific_f32, integral_f32, f32);
+float_format!(format_f64, json_f64, scientific_f64, integral_f64, f64);
 
 fn numeric(value: &Value) -> Option<Numeric> {
     match value {

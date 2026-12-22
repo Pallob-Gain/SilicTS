@@ -30,6 +30,8 @@ const INVALID: &str = "invalid typed JSON schema";
 #[derive(Debug)]
 pub(crate) struct Schema {
     fixed: Option<&'static linked_json::FixedJsonSchema>,
+    // Input-independent part of flat_growth, or zero without such a bound.
+    flat: usize,
     bytes: Cow<'static, [u8]>,
     nodes: Box<[Node]>,
     storage: usize,
@@ -511,6 +513,7 @@ impl Schema {
         };
         Ok(Self {
             fixed: None,
+            flat: Self::flat_base(&bytes, &nodes),
             bytes,
             nodes,
             storage,
@@ -576,16 +579,36 @@ impl Schema {
     // unescaping UTF-8 can only shorten a string. The same bound covers
     // the slower out-of-order and escaped-key paths and incomplete objects.
     pub(crate) fn flat_growth(&self, input: usize) -> Option<usize> {
-        let Node::Object(object) = self.nodes.last()? else { return None };
         #[cfg(any(not(target_os = "espidf"), feature = "json-projection"))]
         if self.projected() {
+            let Node::Object(object) = self.nodes.last()? else { return None };
             return projection::flat_growth(object, input);
         }
-        let plan = object.direct.as_ref()?;
-        if !matches!(object.fields.first()?.action,
-            Action::Number | Action::Text | Action::Primitive | Action::Bool)
-        { return None; }
-        Some(crate::values::flat_json_charge(object.fields.len(), usize::from(plan.key_bytes) + input.min(MAX_DECODED)))
+        (self.flat != 0).then(|| self.flat + input.min(MAX_DECODED))
+    }
+
+    // Every field and key charge of the bound is known with the schema.
+    fn flat_base(bytes: &[u8], nodes: &[Node]) -> usize {
+        let base = || {
+            let Node::Object(object) = nodes.last()? else { return None };
+            let plan = object.direct.as_ref()?;
+            matches!(object.fields.first()?.action,
+                Action::Number | Action::Text | Action::Primitive | Action::Bool)
+                .then(|| crate::values::flat_json_charge(object.fields.len(), usize::from(plan.key_bytes)))
+        };
+        if bytes[0] == 1 { base().unwrap_or(0) } else { 0 }
+    }
+
+    /// The generated reader alone. It checks the complete input before its
+    /// only publication, whose error is fatal. Nothing means a miss that
+    /// needs the checked decoder.
+    #[inline]
+    pub(crate) fn decode_linked(
+        &self, text: &str, registry: &mut Registry, other: usize,
+    ) -> Option<crate::Result<Value>> {
+        let plan = self.fixed?;
+        if text.len() > self.input_limit() { return None; }
+        plan.decode_ordered(text, self.nodes.last()?, registry, other)
     }
 
     pub(crate) fn projected(&self) -> bool {
@@ -621,12 +644,21 @@ impl Schema {
         std::str::from_utf8(bytes).map_err(|e| error("syntax", e.valid_up_to()))
     }
 
+    #[cfg(test)]
     pub(crate) fn decode(
+        &self, text: &str, registry: &mut Registry, buffers: &mut crate::buffers::Registry, other: &mut usize,
+    ) -> Decoded<Value> {
+        self.decode_with(text, registry, buffers, other, true)
+    }
+
+    /// `linked` is false after decode_linked has already missed this input.
+    pub(crate) fn decode_with(
         &self,
         text: &str,
         registry: &mut Registry,
         _buffers: &mut crate::buffers::Registry,
         other: &mut usize,
+        linked: bool,
     ) -> Decoded<Value> {
         let root = &self.nodes[self.nodes.len() - 1];
         let input_limit = self.input_limit();
@@ -636,10 +668,10 @@ impl Schema {
         // A generated reader validates the full input before its only
         // publication. The one allocation checks the entire charge. Avoid
         // setting up a recursive storage scope for that single operation.
-        if let Some(result) = self.fixed.and_then(|plan| {
-            plan.decode_ordered(text, root, registry, *other)
-        }) {
-            return result;
+        if linked {
+            if let Some(result) = self.decode_linked(text, registry, *other) {
+                return result.map_err(Into::into);
+            }
         }
         self.decode_general(text, root, registry, _buffers, other)
     }

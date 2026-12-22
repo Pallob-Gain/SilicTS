@@ -479,6 +479,18 @@ export function firmwareUsesScalarPages(llvm) {
 	return /^\s*%[\w.-]+\s*=\s*call ptr @uvm_aot_try_emplace_run\(/m.test(llvm);
 }
 
+// Released blocks that the next allocation of the same kind may take over.
+// Scalar records and dense lists keep theirs on the speed profile only. One
+// JSON record is bounded in values.rs and serves every native build.
+export function firmwareBlockReuse(profile, selected) {
+	const speed = profile === 'speed';
+	const blocks = [];
+	if (speed && selected.includes('packed-records')) blocks.push('reuse-scalar-block');
+	if (speed && selected.includes('number-lists')) blocks.push('reuse-list-block');
+	if (selected.includes('json-parse') || selected.includes('json-decode')) blocks.push('reuse-json-block');
+	return blocks;
+}
+
 // readAotLowering verifies the typed ABI against the exact fixed UVM40 package. Its
 // description covers every function, including callbacks and cold branches.
 // Only explicit VALUE_OPs use these descriptor, class and private-slot paths.

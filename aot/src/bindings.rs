@@ -22,6 +22,11 @@ pub(crate) struct Bindings {
     /// AOT-only sink PCs, populated solely by the verified package path.
     pub discarded_calls: Vec<usize>,
     pub stringify: Vec<usize>,
+    /// PCs of STRUCT_NEW whose record only the next JSON.stringify reads.
+    pub json_literals: Vec<usize>,
+    /// JSON inputs whose result only passes through a temporary. Each pair
+    /// is the PC and the destination of the MOVE that follows it.
+    pub json_moves: Vec<(usize, usize)>,
     pub metadata: Option<([usize; 2], usize, usize)>,
     pub widget_links: Option<Arc<(Vec<(u16, u16, u8)>, Vec<(u16, u16)>)>>,
     /// None for raw, legacy and otherwise unverified program views.
@@ -40,7 +45,7 @@ impl Bindings {
             matches!(block.operation, Operation::Value { opcode: 55, b: 219, .. }));
         Self { machine_numbers: package.aot_machine_numbers(), primitive_lists,
             clock: package.aot_clock_import(), exact: Arc::new(exact), direct_only: false, depth_bound: None,
-            discarded_calls: Vec::new(), stringify: Vec::new(),
+            discarded_calls: Vec::new(), stringify: Vec::new(), json_literals: Vec::new(), json_moves: Vec::new(),
             metadata: package.aot_metadata(), widget_links: package.aot_widget_links().map(Arc::new) }
     }
 
@@ -48,10 +53,95 @@ impl Bindings {
         self.discarded_calls.binary_search(&pc).is_ok()
     }
 
+    pub fn json_literal(&self, pc: usize) -> bool {
+        self.json_literals.binary_search(&pc).is_ok()
+    }
+
+    pub fn json_move(&self, pc: usize) -> Option<usize> {
+        self.json_moves.binary_search_by_key(&pc, |&(at, _)| at).ok().map(|i| self.json_moves[i].1)
+    }
+
     pub fn direct(&self, id: usize, window: usize) -> Option<&str> {
         let entry = self.exact.get(&id)?;
         (window >> 16 == entry.binding.parameters.len()).then_some(entry.name.as_str())
     }
+}
+
+/// Instructions that control flow can reach other than by falling through.
+fn jump_targets(function: &crate::ir::Function) -> Vec<bool> {
+    let mut entry = vec![false; function.blocks.len()];
+    for block in &function.blocks {
+        match block.operation {
+            Operation::Jump { target } | Operation::Branch { when_false: target, .. } => entry[target] = true,
+            _ => {}
+        }
+        if let Some(catch) = block.catch { entry[catch.block] = true; }
+    }
+    entry
+}
+
+/// Find JSON inputs whose temporary the next instruction gives up. The
+/// checked ownership of that MOVE proves the temporary dead afterwards.
+/// Nothing may enter or release between the two. The input entries write
+/// their destination last and only on success, so a handler still finds the
+/// previous value of the variable.
+pub(crate) fn json_moves(function: &crate::ir::Function) -> Vec<(usize, usize)> {
+    use Operation::Value;
+    let mut pairs: Vec<_> = function.blocks.windows(2).enumerate().filter_map(|(pc, pair)| {
+        let Value { opcode: 55, a: temporary, b: 129 | 209 | 210, .. } = pair[0].operation else { return None };
+        let Value { opcode: 3, a, b, c: uvm_runtime::aot::MOVE_OWNED } = pair[1].operation else { return None };
+        (b == temporary && a != b && a <= 0xffff && b <= 0x7fff
+            && function.releases_at(pc + 1).next().is_none()).then_some((pc, a))
+    }).collect();
+    if !pairs.is_empty() {
+        let entry = jump_targets(function);
+        pairs.retain(|&(pc, _)| !entry[pc + 1]);
+    }
+    pairs
+}
+
+/// Find records that exist only to be printed by the next instruction. The
+/// pair must be adjacent with a single entry, so nothing can run or suspend
+/// between them, and no path may read the record afterwards. The second half
+/// reads the initializer window again. It must therefore survive the first
+/// one: neither the result slot nor an early release may touch it.
+pub(crate) fn json_literals(function: &crate::ir::Function) -> Vec<usize> {
+    use crate::values::{reads, successors, writes};
+    use Operation::Value;
+    let candidates: Vec<_> = function.blocks.windows(2).enumerate().filter_map(|(pc, pair)| {
+        let Value { opcode: 72, a: record, c: window, .. } = pair[0].operation else { return None };
+        let Value { opcode: 55, a: result, b: 128, c } = pair[1].operation else { return None };
+        let (first, count) = (window & 0xffff, window >> 16);
+        let inputs = first..first + count;
+        if c != 1 << 16 | record || inputs.contains(&record) { return None; }
+        let kept = function.releases_at(pc + 1).all(|row| (0..32).all(|bit| {
+            let register = row.first as usize + bit;
+            row.dead & (1 << bit) == 0 || register != record && !inputs.contains(&register)
+        }));
+        kept.then_some((pc, record, result))
+    }).collect();
+    if candidates.is_empty() { return Vec::new(); }
+    let entry = jump_targets(function);
+    candidates.into_iter().filter(|&(pc, record, result)| {
+        if entry[pc + 1] { return false; }
+        if result == record { return true; }
+        let mut seen = vec![false; function.blocks.len()];
+        let mut work = Vec::new();
+        successors(function, pc + 1, |next| work.push(next));
+        while let Some(at) = work.pop() {
+            if std::mem::replace(&mut seen[at], true) { continue; }
+            let block = &function.blocks[at];
+            let mut read = false;
+            reads(block.operation, |register| read |= register == record);
+            if read { return false; }
+            // A handler can still see the old value of an unfinished write.
+            if let Some(catch) = block.catch { work.push(catch.block); }
+            if !writes(block.operation).contains(&Some(record)) {
+                successors(function, at, |next| work.push(next));
+            }
+        }
+        true
+    }).map(|(pc, _, _)| pc).collect()
 }
 
 /// These host-only hints select which *descriptors* get a writer. They
@@ -98,7 +188,8 @@ pub(crate) fn stringify_layouts(
             match function.blocks[source].operation {
                 Value { opcode: 3, b, .. } => pending.push((source, b, schema)),
                 Value { opcode: 72, b, c, .. } if !schema => {
-                    selected.insert(b);
+                    // A printed literal needs no writer for its own layout.
+                    if !function.bindings.json_literal(source) { selected.insert(b); }
                     // A nested record may itself contain records. The first
                     // value is the prototype, which stringify never emits.
                     let start = c & 0xffff;

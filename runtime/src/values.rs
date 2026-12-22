@@ -190,6 +190,38 @@ pub(super) struct Array {
     #[cfg(any(not(target_os = "espidf"), feature = "regexp", feature = "iterator-protocols"))]
     pub named_properties: Option<Rc<RefCell<Object>>>,
 }
+// Flat shapes that recent untyped JSON produced, most recent first. Every key
+// is literal text without an escape. Weak entries extend no shape's lifetime.
+#[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
+#[derive(Default)]
+struct JsonShapes([Option<Weak<super::object_shapes::Shape>>; 4]);
+
+#[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
+impl JsonShapes {
+    fn promote(&mut self, index: usize) {
+        let entry = self.0[index].take();
+        for i in (0..index).rev() { self.0[i + 1] = self.0[i].take(); }
+        self.0[0] = entry;
+    }
+
+    // Replace the least recently used entry unless this shape is present.
+    // Shapes from the incremental builder may still hold escaped names.
+    fn remember(&mut self, shape: &Rc<super::object_shapes::Shape>, literal: bool) {
+        let present = self.0.iter().position(|entry| entry.as_ref()
+            .is_some_and(|weak| std::ptr::eq(weak.as_ptr(), Rc::as_ptr(shape))));
+        if let Some(index) = present {
+            if index != 0 { self.promote(index); }
+            return;
+        }
+        if !literal && shape.keys().iter().any(|key| key.bytes().any(|b| matches!(b, 0..=31 | b'"' | b'\\'))) {
+            return;
+        }
+        let last = self.0.len() - 1;
+        self.0[last] = Some(Rc::downgrade(shape));
+        self.promote(last);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Registry {
     pub(super) allocations: u64,
@@ -197,7 +229,7 @@ pub(super) struct Registry {
     iterator_methods: Vec<Option<Rc<super::async_state::Callable>>>,
     shapes: Shapes,
     #[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
-    last_json_shape: Option<Weak<super::object_shapes::Shape>>,
+    json_shapes: JsonShapes,
     #[cfg(feature = "reuse-json-block")]
     json_spare: Option<(Rc<RefCell<Object>>, Vec<Value>)>,
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
@@ -991,6 +1023,16 @@ impl Registry {
         slots
     }
 
+    // One more container changes no admission or collection decision.
+    #[cfg(any(not(target_os = "espidf"), all(feature = "json-stringify", feature = "packed-records")))]
+    pub(super) fn literal_room(&self) -> bool {
+        #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
+        let limit = super::gc::CONTAINER_PRESSURE - 1;
+        #[cfg(all(target_os = "espidf", feature = "fixed-no-cycle-collector"))]
+        let limit = MAX_CONTAINERS;
+        self.container_slots() < limit
+    }
+
     pub(super) fn tracked_objects(&self) -> &[Weak<RefCell<Object>>] {
         #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
         if self.scalar_tail != 0 {
@@ -1148,6 +1190,16 @@ impl Registry {
     // registry holds its sole weak reference. Never revive a published weak
     // identity or retain user data between requests. Cap retained capacity
     // independently of input length, even after a very large document.
+    //
+    // One speed-profile spare only. Allow a complete 32-slot typed record on
+    // 16-byte Value targets, even when optional keys were absent.
+    // Raw-JSON-only firmware retains the smaller bound.
+    #[cfg(feature = "reuse-json-block")]
+    const JSON_SPARE_SLOTS: usize =
+        if cfg!(any(not(target_os = "espidf"), feature = "json-decode")) { 512 } else { 256 } / VALUE_BYTES;
+    #[cfg(all(test, feature = "reuse-json-block"))]
+    pub(super) fn json_spare_ready(&self) -> bool { self.json_spare.is_some() }
+
     #[cfg(feature = "reuse-json-block")]
     pub(super) fn recycle_json(&mut self, mut object: Rc<RefCell<Object>>) {
         if self.json_spare.is_some()
@@ -1169,11 +1221,7 @@ impl Registry {
         {
             let Ok(header) = object.try_borrow() else { return };
             let Properties::Shaped { slots, .. } = &header.properties else { return };
-            // One speed-profile spare only. Allow a complete 32-slot typed
-            // record on 16-byte Value targets, even when optional keys were
-            // absent. Raw-JSON-only firmware retains the smaller bound.
-            let max_bytes = if cfg!(any(not(target_os = "espidf"), feature = "json-decode")) { 512 } else { 256 };
-            if slots.capacity() > max_bytes / VALUE_BYTES
+            if slots.capacity() > Self::JSON_SPARE_SLOTS
                 || header.prototype.is_some() || header.constructor.is_some() || !header.private.is_empty()
             { return; }
             #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
@@ -1191,54 +1239,42 @@ impl Registry {
         }
     }
 
-    // The preceding row may have changed shape, been mutated or belong to
-    // unrelated application code. Compare only immutable string bytes in
-    // an own data slot. Keep no previous row or input alive.
+    // One scan decides both the extent and the storage of a field. Only a
+    // remembered long body skips it: equal bytes ahead of a closing quote at
+    // the same length need no second validation.
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
     pub(super) fn json_field_text(
         &mut self, index: usize, input: &str, pos: &mut usize, limit: usize,
     ) -> Option<crate::Str> {
-        // Short tails use the bytewise scanner anyway. Try the inline
-        // representation before touching the previous row. Keep long
-        // cached bodies on the direct comparison path without a prefix scan.
-        if input.len().saturating_sub(*pos) <= 20 {
-            if let Some(text) = crate::Str::json_inline(input, pos, limit) {
-                return Some(text);
-            }
+        if let Some(old) = &self.json_body {
+            if old.json_repeats(input, pos, limit) { return Some(old.clone()); }
         }
-        self.json_field_body(index, input, pos, limit)
+        let (body, units) = crate::Str::json_span(input, pos, limit)?;
+        if body.len() <= 6 { return Some(crate::Str::json_short(body, units)); }
+        Some(self.json_field_body(index, body, units))
     }
 
-    // Keep the shared string scanner and weak-owner lookup out of the
-    // small inline case. An early release can retire the preceding result
-    // before the next decode. One immutable body can survive that gap
-    // within this turn. A hit still checks bytes, delimiters and budget.
+    // The preceding row may have changed shape, been mutated or belong to
+    // unrelated application code. Compare only immutable string bytes in
+    // an own data slot. Keep no previous row or input alive. An early
+    // release can retire that row before the next decode, so one immutable
+    // long body can also survive the gap within this turn. Shorter fields
+    // of the same row leave it in place.
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
     #[inline(never)]
-    fn json_field_body(
-        &mut self, index: usize, input: &str, pos: &mut usize, limit: usize,
-    ) -> Option<crate::Str> {
-        let hint = self.json_body.as_ref();
-        let previous = if hint.is_none() {
-            self.tracked_objects().last().and_then(|object| object.upgrade())
-        } else { None };
+    fn json_field_body(&mut self, index: usize, body: &str, units: u32) -> crate::Str {
+        let previous = self.tracked_objects().last().and_then(|object| object.upgrade());
         let row = previous.as_ref().and_then(|object| object.try_borrow().ok());
-        let candidate = row.as_ref().and_then(|row| {
+        let repeated = row.as_ref().and_then(|row| {
             let Properties::Shaped { slots, .. } = &row.properties else { return None };
             let Value::String(text) = slots.get(index)? else { return None };
-            Some(text)
+            (text.byte_len() == body.len() && text.as_str() == body).then(|| text.clone())
         });
-        let value = crate::Str::json_string_with(input, pos, limit, hint.or(candidate))?;
-        if !hint.is_some_and(|old| old.as_ptr() == value.as_ptr()) {
-            self.remember_json_body(&value);
+        let value = repeated.unwrap_or_else(|| crate::Str::json_owned(body, units));
+        if (64..=1024).contains(&body.len()) && value.plain_json_body() {
+            self.json_body = Some(value.clone());
         }
-        Some(value)
-    }
-
-    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
-    fn remember_json_body(&mut self, value: &crate::Str) {
-        self.json_body = ((64..=1024).contains(&value.byte_len()) && value.plain_json_body())
-            .then(|| value.clone());
+        value
     }
 
     #[inline]
@@ -1254,6 +1290,16 @@ impl Registry {
             if count <= spare.capacity() { return std::mem::take(spare); }
         }
         Vec::with_capacity(count)
+    }
+
+    // A speculative row that did not complete returns its reserved storage.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
+    fn discard_json_slots(&mut self, mut slots: Vec<Value>) {
+        slots.clear();
+        #[cfg(feature = "reuse-json-block")]
+        if let Some((_, spare)) = self.json_spare.as_mut() {
+            if spare.capacity() == 0 && slots.capacity() <= Self::JSON_SPARE_SLOTS { *spare = slots; }
+        }
     }
 
     // Only a complete flat record with validated, unique keys can be
@@ -1768,7 +1814,9 @@ impl Registry {
         self.shapes.clear();
         self.finish_json_turn();
         #[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
-        { self.last_json_shape = None; }
+        { self.json_shapes = Default::default(); }
+        #[cfg(feature = "reuse-json-block")]
+        { self.json_spare = None; }
         #[cfg(feature = "reuse-list-block")]
         self.lists.clear_spare();
         self.objects.clear();
@@ -2467,12 +2515,7 @@ impl Registry {
             96..=115 => math(op, args)?,
             #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
             128 => {
-                let mut text = String::new();
-                if json_value(args[0], &mut text, &mut Vec::new(), 0)? {
-                    Value::String(text.into())
-                } else {
-                    Value::Undefined
-                }
+                stringify(args[0])?
             }
             #[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
             129 => self.parse_json(string(args[0])?, other)?,
@@ -3295,11 +3338,29 @@ fn parse_float(input: &str) -> f64 {
 #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
 #[path = "json_encode.rs"]
 pub(crate) mod json_encode;
+#[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+use super::text::json_output::JsonText;
+
+/// Fixed storage of a record from an object literal, without its strings.
+#[cfg(any(not(target_os = "espidf"), all(feature = "json-stringify", feature = "packed-records")))]
+pub(super) fn literal_charge(layout: &super::record_layout::Layout) -> usize {
+    OBJECT_BYTES + layout.fixed_charge()
+}
+
+#[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+pub(super) fn stringify(value: &Value) -> Result<Value> {
+    let mut text = JsonText::new();
+    Ok(if json_value(value, &mut text, &mut Vec::new(), 0)? {
+        Value::String(text.finish())
+    } else {
+        Value::Undefined
+    })
+}
 
 #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
 fn json_value(
     value: &Value,
-    out: &mut String,
+    out: &mut JsonText,
     seen: &mut Vec<usize>,
     depth: usize,
 ) -> Result<bool> {
@@ -3314,11 +3375,11 @@ fn json_value(
         #[cfg(any(not(target_os="espidf"),feature="iterator-protocols"))]
         Value::Symbol(_) => return Ok(false),
         Value::Undefined | Value::Callable(_) => return Ok(false),
-        Value::Null => out.push_str("null"),
-        Value::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
+        Value::Null => out.ascii("null"),
+        Value::Bool(v) => out.ascii(if *v { "true" } else { "false" }),
         Value::Number(v) => super::primitives::json_f64(out, *v),
         Value::Primitive(k, bits) => json_encode::primitive(out, bits.unpack(*k)),
-        Value::String(v) => super::json_string(out, v),
+        Value::String(v) => out.string(v),
         // Acyclic by construction: no seen-set entry is needed.
         #[cfg(feature = "threading")]
         Value::Frozen(frozen) => frozen.json(out, depth)?,
@@ -3334,7 +3395,7 @@ fn json_value(
             let encoded = false;
             if !encoded {
                 seen.push(id);
-                out.push('{');
+                out.ascii("{");
                 if !json_encode::ordinary(&object.properties, out, seen, depth)? {
                     drop(object);
                     let mut first = true;
@@ -3343,7 +3404,7 @@ fn json_value(
                         json_encode::append(&mut first, &key, &val, out, seen, depth)?;
                     }
                 }
-                out.push('}');
+                out.ascii("}");
                 seen.pop();
             }
         }
@@ -3353,20 +3414,20 @@ fn json_value(
                 return Err("JSON cannot serialize a cyclic value".into());
             }
             seen.push(id);
-            out.push('[');
+            out.ascii("[");
             for (i, v) in a.borrow().items.iter().enumerate() {
                 if i > 0 {
-                    out.push(',');
+                    out.ascii(",");
                 }
                 if let Some(v) = v {
                     if !json_value(v, out, seen, depth + 1)? {
-                        out.push_str("null");
+                        out.ascii("null");
                     }
                 } else {
-                    out.push_str("null");
+                    out.ascii("null");
                 }
             }
-            out.push(']');
+            out.ascii("]");
             seen.pop();
         }
         _ => return Err("JSON supports ordinary objects, arrays, and primitive values".into()),
@@ -3541,10 +3602,21 @@ impl<'a> JsonParser<'a> {
     // the incremental parser's replacement semantics and error priority.
     #[inline(never)]
     fn first_object(&self, registry: &mut Registry, other: usize) -> Option<Result<Value>> {
+        let mut slots = Vec::new();
+        let Some((shape, charge)) = self.first_slots(registry, &mut slots) else {
+            registry.discard_json_slots(slots);
+            return None;
+        };
+        registry.json_shapes.remember(&shape, true);
+        Some(registry.new_json_slots(shape, slots, charge, other))
+    }
+
+    fn first_slots(
+        &self, registry: &mut Registry, slots: &mut Vec<Value>,
+    ) -> Option<(Rc<super::object_shapes::Shape>, usize)> {
         const FIELDS: usize = 8;
         let mut keys = [""; FIELDS];
         let mut cursor = Self { text: self.text, bytes: self.bytes, pos: self.pos };
-        let mut slots = Vec::new();
         let mut charge = 0;
         for i in 0..FIELDS {
             let std::borrow::Cow::Borrowed(key) = cursor.text().ok()? else { return None };
@@ -3555,52 +3627,109 @@ impl<'a> JsonParser<'a> {
             let value = cursor.scalar(byte).ok()?;
             keys[i] = key;
             charge += key.len() + value.string_bytes();
-            if i == 0 { slots = registry.json_slots(4); }
+            if i == 0 { *slots = registry.json_slots(4); }
             slots.push(value);
             if cursor.take(b'}') {
                 cursor.space();
                 if cursor.pos != cursor.bytes.len() { return None; }
                 let shape = registry.shapes.flat_json_shape(keys[..slots.len()].iter().copied())?;
-                registry.last_json_shape = Some(Rc::downgrade(&shape));
-                return Some(registry.new_json_slots(shape, slots, charge, other));
+                return Some((shape, charge));
             }
             if !cursor.take(b',') { return None; }
         }
         None
     }
+
+    // The value position after one literal key. Accept compact separators
+    // together, or consume exactly the normal whitespace grammar. The cached
+    // shape admits only unescaped key bytes, so equality is sufficient.
+    #[inline]
+    fn literal_key(&self, first: bool, key: &str) -> Option<usize> {
+        // Keys are short. A bounded byte loop costs less than a library call
+        // on the MCU, whose input is rarely aligned with the shape's names.
+        #[inline]
+        fn same(left: &[u8], right: &[u8]) -> bool {
+            if left.len() > 16 { return left == right; }
+            left.len() == right.len() && left.iter().zip(right).all(|(a, b)| a == b)
+        }
+        let lead = 2 - usize::from(first);
+        if let Some(span) = self.bytes.get(self.pos..self.pos + key.len() + lead + 2) {
+            if let [body @ .., b'"', b':'] = span {
+                if (first || body[0] == b',') && body[lead - 1] == b'"' {
+                    return same(&body[lead..], key.as_bytes()).then_some(self.pos + span.len());
+                }
+            }
+        }
+        self.spaced_key(first, key)
+    }
+
+    #[inline(never)]
+    fn spaced_key(&self, first: bool, key: &str) -> Option<usize> {
+        let mut cursor = Self { text: self.text, bytes: self.bytes, pos: self.pos };
+        if !first && !cursor.take(b',') || !cursor.take(b'"') { return None; }
+        let end = cursor.pos + key.len();
+        if cursor.bytes.get(cursor.pos..end)? != key.as_bytes() || cursor.bytes.get(end) != Some(&b'"') {
+            return None;
+        }
+        cursor.pos = end + 1;
+        cursor.take(b':').then_some(cursor.pos)
+    }
+
     // Untyped input has no schema. Match a recent flat object's full key
     // sequence before publishing a new object with the same immutable shape.
-    // Nested input, duplicates, reordering, escapes and malformed values keep
+    // Nested input, duplicates, new orders, escapes and malformed values keep
     // their original parser and allocation order on any mismatch.
     fn repeated_object(&mut self, registry: &mut Registry, other: usize, depth: usize) -> Option<Result<Value>> {
         // A child at depth 33 must fail in the ordinary parser, after
         // the same object reservation and key checks as a cold shape.
         if depth >= 32 || registry.exact_growth() { return None; }
-        let shape = registry.last_json_shape.as_ref()?.upgrade()?;
-        let mut cursor = Self { text: self.text, bytes: self.bytes, pos: self.pos };
-        let keys = shape.keys();
         let mut slots = Vec::new();
+        let Some((shape, charge, end)) = self.repeated_slots(registry, &mut slots) else {
+            registry.discard_json_slots(slots);
+            return None;
+        };
+        self.pos = end;
+        Some(registry.new_json_slots(shape, slots, charge, other))
+    }
+
+    // Follow one remembered shape until its next key differs from the input,
+    // then change to another that starts with the same keys. Values already
+    // read stay valid because a slot's position depends only on that prefix.
+    // The original cursor is untouched until a complete shape and its closing
+    // brace match, and shape keys are unique by construction.
+    fn repeated_slots(
+        &self, registry: &mut Registry, slots: &mut Vec<Value>,
+    ) -> Option<(Rc<super::object_shapes::Shape>, usize, usize)> {
+        type Current = (usize, Rc<super::object_shapes::Shape>);
+        // Entries before the current one have already failed at this or an
+        // earlier key, and shapes never change.
+        #[inline(never)]
+        fn other_shape(
+            shapes: &JsonShapes, current: Option<&Current>, index: usize, matches: impl Fn(&[Rc<str>]) -> Option<usize>,
+        ) -> Option<(Current, usize)> {
+            let from = current.map_or(0, |(at, _)| at + 1);
+            for (at, entry) in shapes.0.iter().enumerate().skip(from) {
+                let Some(shape) = entry.as_ref().and_then(Weak::upgrade) else { continue };
+                if current.is_some_and(|(_, old)| shape.keys().get(..index) != old.keys().get(..index)) { continue; }
+                if let Some(pos) = matches(shape.keys()) { return Some(((at, shape), pos)); }
+            }
+            None
+        }
+        let mut cursor = Self { text: self.text, bytes: self.bytes, pos: self.pos };
+        let mut current: Option<Current> = None;
         let mut charge = 0;
-        for (index, key) in keys.iter().enumerate() {
-            // The cached shape admits only literal, unescaped key bytes.
-            // Accept compact separators together, or consume exactly the
-            // normal whitespace grammar. The original cursor is untouched
-            // until the entire ordered shape and closing brace match.
-            if index != 0 && cursor.bytes.get(cursor.pos..cursor.pos + 2) == Some(b",\"") {
-                cursor.pos += 2;
-            } else {
-                if index != 0 && !cursor.take(b',') { return None; }
-                if !cursor.take(b'"') { return None; }
-            }
-            let end = cursor.pos + key.len();
-            if cursor.bytes.get(cursor.pos..end)? != key.as_bytes() { return None; }
-            if cursor.bytes.get(end..end + 2) == Some(b"\":") {
-                cursor.pos = end + 2;
-            } else {
-                if cursor.bytes.get(end) != Some(&b'"') { return None; }
-                cursor.pos = end + 1;
-                if !cursor.take(b':') { return None; }
-            }
+        for index in 0.. {
+            let known = current.as_ref().and_then(|(_, shape)| shape.keys().get(index));
+            cursor.pos = match known.and_then(|key| cursor.literal_key(index == 0, key)) {
+                Some(pos) => pos,
+                None => {
+                    if index != 0 && cursor.take(b'}') { break; }
+                    let (next, pos) = other_shape(&registry.json_shapes, current.as_ref(), index,
+                        |keys| cursor.literal_key(index == 0, keys.get(index)?))?;
+                    current = Some(next);
+                    pos
+                }
+            };
             cursor.space();
             let byte = *cursor.bytes.get(cursor.pos)?;
             if matches!(byte, b'{' | b'[') { return None; }
@@ -3613,17 +3742,19 @@ impl<'a> JsonParser<'a> {
             } else {
                 cursor.scalar(byte).ok()?
             };
-            charge += key.len() + item.string_bytes();
-            if index == 0 {
-                slots = registry.json_slots(keys.len());
-            }
+            let keys = current.as_ref()?.1.keys();
+            charge += keys.get(index)?.len() + item.string_bytes();
+            if index == 0 { *slots = registry.json_slots(keys.len()); }
             slots.push(item);
         }
-        if !cursor.take(b'}') {
-            return None;
+        // The object ended. A shape may still have more keys than the input.
+        if current.as_ref()?.1.keys().len() != slots.len() {
+            let ended = |keys: &[Rc<str>]| (keys.len() == slots.len()).then_some(cursor.pos);
+            current = Some(other_shape(&registry.json_shapes, current.as_ref(), slots.len(), ended)?.0);
         }
-        self.pos = cursor.pos;
-        Some(registry.new_json_slots(shape, slots, charge, other))
+        let (at, shape) = current?;
+        if at != 0 { registry.json_shapes.promote(at); }
+        Some((shape, charge, cursor.pos))
     }
     fn value(&mut self, registry: &mut Registry, other: usize, depth: usize) -> Result<Value> {
         if depth > 32 {
@@ -3667,9 +3798,7 @@ impl<'a> JsonParser<'a> {
                 }
                 if flat {
                     if let Properties::Shaped { shape, .. } = &object.borrow().properties {
-                        if shape.keys().iter().all(|key| !key.bytes().any(|b| matches!(b, 0..=31 | b'"' | b'\\'))) {
-                            registry.last_json_shape = Some(Rc::downgrade(shape));
-                        }
+                        registry.json_shapes.remember(shape, false);
                     }
                 }
                 Ok(value)
@@ -3716,17 +3845,14 @@ impl<'a> JsonParser<'a> {
                 None => Ok(Value::String(self.text()?.as_ref().into())),
             },
             b't' | b'f' | b'n' => {
-                let (token, value) = if byte == b't' {
-                    (&b"true"[..], Value::Bool(true))
-                } else if byte == b'f' {
-                    (&b"false"[..], Value::Bool(false))
-                } else {
-                    (&b"null"[..], Value::Null)
+                // Byte patterns compile to loads instead of a memcmp call.
+                let (len, value) = match self.bytes.get(self.pos..).unwrap_or_default() {
+                    [b't', b'r', b'u', b'e', ..] => (4, Value::Bool(true)),
+                    [b'f', b'a', b'l', b's', b'e', ..] => (5, Value::Bool(false)),
+                    [b'n', b'u', b'l', b'l', ..] => (4, Value::Null),
+                    _ => return Err("invalid JSON token".into()),
                 };
-                if self.bytes.get(self.pos..self.pos + token.len()) != Some(token) {
-                    return Err("invalid JSON token".into());
-                }
-                self.pos += token.len();
+                self.pos += len;
                 Ok(value)
             }
             b'-' | b'0'..=b'9' => {
@@ -5081,6 +5207,33 @@ mod tests {
 
     #[cfg(feature = "reuse-json-block")]
     #[test]
+    fn json_spare_ends_with_disposal_and_never_keeps_a_large_document() {
+        let mut registry = Registry::default();
+        let retire = |registry: &mut Registry, sample: &str| {
+            let Value::Object(owner) = registry.parse_json(sample, 0).unwrap() else { unreachable!() };
+            registry.recycle_json(owner);
+        };
+        let wide = |fields: usize| {
+            let fields: Vec<_> = (0..fields).map(|i| format!(r#""k{i}":"{}""#, "v".repeat(200))).collect();
+            format!("{{{}}}", fields.join(","))
+        };
+        retire(&mut registry, &wide(100));
+        assert!(registry.json_spare.as_ref().is_none_or(|(_, slots)| slots.capacity() * VALUE_BYTES <= 512));
+        registry.json_spare = None;
+        retire(&mut registry, &wide(2));
+        let (header, slots) = registry.json_spare.as_ref().unwrap();
+        // Neither text nor another owner survives in the retained block.
+        assert!(slots.is_empty() && slots.capacity() * VALUE_BYTES <= 512);
+        assert_eq!((Rc::strong_count(header), Rc::weak_count(header)), (1, 0));
+        assert_eq!(header.borrow().properties.storage_bytes(), 0);
+        let retained = Rc::downgrade(header);
+        registry.clear();
+        assert!(registry.json_spare.is_none() && retained.upgrade().is_none());
+        assert_eq!(registry.storage_bytes(), 0);
+    }
+
+    #[cfg(feature = "reuse-json-block")]
+    #[test]
     fn json_spare_reuses_only_unique_unobserved_storage_and_preserves_quota() {
         let mut registry = Registry::default();
         let sample = r#"{"x":"alpha","n":12}"#;
@@ -5139,6 +5292,21 @@ mod tests {
         for _ in 0..2 {
             let text = registry.json_field_text(0, &unicode, &mut 0, 128).unwrap();
             assert_eq!(text.utf16_len(), 64);
+        }
+        // A shorter sibling neither uses nor discards the remembered body,
+        // which must not be the tail of a longer or shorter token.
+        let long = format!("\"{}\"", "z".repeat(80));
+        let body = registry.json_field_text(1, &long, &mut 0, 80).unwrap();
+        for sibling in ["\"\"", "\"id-12\"", "\"unit-1234\""] {
+            let text = registry.json_field_text(0, sibling, &mut 0, 80).unwrap();
+            assert_eq!(format!("\"{}\"", text.as_str()), sibling);
+            assert_eq!(registry.json_field_text(1, &long, &mut 0, 80).unwrap().as_ptr(), body.as_ptr());
+        }
+        for n in [79, 81] {
+            let near = format!("\"{}\"", "z".repeat(n));
+            let text = registry.json_field_text(1, &near, &mut 0, 100).unwrap();
+            assert_eq!(text.as_str(), "z".repeat(n));
+            assert_eq!(text.utf16_len(), n);
         }
         registry.clear();
         assert!(registry.json_body.is_none());
@@ -5289,6 +5457,88 @@ mod tests {
             let observed = warmed.parse_json(next, 0).and_then(|v| warmed.operation(128, &[&v], 0));
             assert_eq!(observed, json_observation(next, 0, false).0, "{next}");
         }
+    }
+
+    // Compare any sequence of remembered shapes with a cold parser: text, key
+    // order, charge and error, including rows that leave a shape halfway.
+    #[test]
+    fn alternating_json_shapes_share_prefixes_without_changing_results() {
+        let rows = [
+            r#"{"id":1,"name":"unit-1","on":true}"#,
+            r#"{"name":"unit-2","on":false,"id":2}"#,
+            r#"{"id":3,"name":"unit-three"}"#,
+            r#"{"id":4,"name":"x","on":null,"extra":"tail-value","more":-2.5}"#,
+            r#"{"id":5,"kind":"event-row"}"#,
+            r#"{"id":6}"#,
+            r#"{"ids":6}"#,
+            " { \"id\" : 7 , \"name\" : \"padded\" , \"on\" : false } ",
+            "{\"id\":7,\"name\" :\"p\",\n\"on\":true}",
+            r#"{"id":8,"name":"twice","id":9}"#,
+            r#"{"id":8,"name":"twice","on":true,"on":"again-and-again"}"#,
+            r#"{"id":10,"na\u006de":"escaped"}"#,
+            r#"{"id":11,"name":{"id":12}}"#,
+            r#"[{"id":1,"name":"abcdefgh"},{"name":"b","id":2},{"id":3},{"id":4,"name":"abcdefgh"}]"#,
+            r#"{"":1,"1":2,"0":3}"#,
+            r#"{"é":1,"id":2}"#,
+            r#"{"id":1,"name":"x","on":tru}"#,
+            r#"{"id":1,"name":"x",}"#,
+            r#"{"id":1 "name":2}"#,
+            r#"{"id":1,"name":"x","on":true"#,
+            r#"{"id":1,"name":"x","on":true}}"#,
+            r#"{"id":1,"name":"\ud800"}"#,
+            r#"{"id":1,,"name":2}"#,
+        ];
+        let cold: Vec<_> = rows.iter().map(|row| {
+            let mut registry = Registry::default();
+            let value = registry.parse_json(row, 0);
+            let bytes = registry.storage_bytes();
+            (value.and_then(|v| registry.operation(128, &[&v], 0)), bytes)
+        }).collect();
+        for first in 0..rows.len() {
+            for second in 0..rows.len() {
+                let mut registry = Registry::default();
+                // Rotate through every row twice, so more shapes than entries
+                // compete and each row also meets its own shape again.
+                let order = [first, second].into_iter().chain((0..2 * rows.len()).map(|i| (first + i * (second + 1)) % rows.len()));
+                for index in order {
+                    let before = registry.storage_bytes();
+                    let value = registry.parse_json(rows[index], 0);
+                    let bytes = registry.storage_bytes() - before;
+                    let text = value.and_then(|v| registry.operation(128, &[&v], 0));
+                    let (expected, charge) = &cold[index];
+                    assert_eq!(&text, expected, "{}", rows[index]);
+                    if text.is_ok() { assert_eq!(bytes, *charge, "{}", rows[index]); }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn remembered_json_shapes_stay_bounded_and_weak() {
+        let mut registry = Registry::default();
+        let row = |i: usize| format!(r#"{{"key{i}":{i}}}"#);
+        for i in 0..6 { drop(registry.parse_json(&row(i), 0).unwrap()); }
+        let ids = |registry: &Registry| registry.json_shapes.0.iter()
+            .map(|entry| entry.as_ref().and_then(Weak::upgrade).map(|shape| shape.keys()[0].to_string()))
+            .collect::<Vec<_>>();
+        let names = |list: [usize; 4]| list.map(|i| Some(format!("key{i}"))).to_vec();
+        assert_eq!(ids(&registry), names([5, 4, 3, 2]));
+        // A hit moves to the front and never adds a second entry.
+        drop(registry.parse_json(&row(3), 0).unwrap());
+        assert_eq!(ids(&registry), names([3, 5, 4, 2]));
+        drop(registry.parse_json(&format!("[{},{}]", row(2), row(3)), 0).unwrap());
+        assert_eq!(ids(&registry), names([3, 2, 5, 4]));
+        // A shape that disappeared is skipped and later replaced.
+        registry.json_shapes.0[0] = Some(Weak::new());
+        let value = registry.parse_json(&row(5), 0).unwrap();
+        assert_eq!(registry.operation(128, &[&value], 0).unwrap().display(), row(5));
+        assert_eq!(ids(&registry)[0], Some("key5".into()));
+        // Escaped names never enter the literal comparison.
+        let escaped = r#"[{"a\"b":1}]"#;
+        for _ in 0..2 { drop(registry.parse_json(escaped, 0).unwrap()); }
+        assert!(!ids(&registry).contains(&Some("a\"b".into())));
+        registry.clear();
+        assert!(registry.json_shapes.0.iter().all(Option::is_none));
     }
 
     #[test]

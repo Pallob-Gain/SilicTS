@@ -272,24 +272,63 @@ const fn metrics(text: &str, mut units: u32, mut hash: u32) -> (u32, u32) {
     }
     (units, hash)
 }
-// Hash short labels eagerly. Longer JSON strings may never become keys,
-// so do not run a dependent FNV chain on their decode path.
-const JSON_EAGER_HASH: usize = 16;
-#[cfg(any(not(target_os = "espidf"), feature = "json-parse", feature = "json-decode"))]
+// Decoded text up to this length fills an inline value, which carries its
+// hash. Longer JSON strings may never become keys, so leave the dependent
+// FNV chain to their first use.
+#[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse", feature = "json-stringify"))]
+const JSON_INLINE: usize = 6;
+#[cfg(any(not(target_os = "espidf"), feature = "json-parse", feature = "json-decode", feature = "json-stringify"))]
 #[path = "json_scan.rs"]
 pub(crate) mod json_scan;
+#[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+#[path = "json_output.rs"]
+pub(crate) mod json_output;
 #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
 mod json_text {
     use super::json_scan::string_flags;
-    use super::{hash_byte, Builder, Str};
-    use super::JSON_EAGER_HASH;
+    use super::Str;
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    use super::{Builder, JSON_INLINE};
+
+    const HI: u32 = 0x8080_8080;
+
+    // Continue a payload whose first bytes, up to pos, are plain ASCII. It
+    // is long or reached another alphabet. Return its closing quote and
+    // UTF-16 length, or nothing at an escape, control byte or missing quote.
+    #[inline(never)]
+    pub(super) fn long_plain(bytes: &[u8], start: usize, mut pos: usize) -> Option<(usize, u32)> {
+        // SAFETY: only complete aligned groups of this immutable slice are
+        // read, and every bit pattern is a valid u32.
+        if let ([], mut words, _) = unsafe { bytes.get(pos..)?.align_to::<u32>() } {
+            // Keep the common ASCII loop free of UTF-16 accounting. Locate
+            // the closing quote inside the group that stops it.
+            while let [a, b, c, d, tail @ ..] = words {
+                let flags = string_flags(*a) | string_flags(*b) | string_flags(*c) | string_flags(*d);
+                if flags & HI != 0 { break; }
+                pos += 16;
+                words = tail;
+            }
+            pos = super::json_scan::ascii_end(bytes, pos);
+            if bytes.get(pos) == Some(&b'"') { return Some((pos, (pos - start) as u32)); }
+        }
+        let mut units = (pos - start) as u32;
+        let (consumed, count) = plain_run(bytes.get(pos..)?);
+        units += count;
+        pos += consumed;
+        loop {
+            match *bytes.get(pos)? {
+                b'"' => return Some((pos, units)),
+                0..=31 | b'\\' => return None,
+                b => units += ((b & 0xc0) != 0x80) as u32 + (b >= 0xf0) as u32,
+            }
+            pos += 1;
+        }
+    }
 
     // Use aligned loads throughout, including text after the first Unicode
     // character. A leading byte contributes one UTF-16 unit (two for a
     // four-byte scalar) regardless of where an aligned group splits it.
-    #[inline(never)]
-    pub(super) fn plain_run(bytes: &[u8]) -> (usize, u32) {
-        const HI: u32 = 0x8080_8080;
+    fn plain_run(bytes: &[u8]) -> (usize, u32) {
         #[inline]
         fn units(word: u32) -> u32 {
             let first = (!word | (word << 1)) & HI;
@@ -307,14 +346,6 @@ mod json_text {
             count += ((byte & 0xc0) != 0x80) as u32 + (byte >= 0xf0) as u32;
         }
         let mut remaining = words;
-        // Keep the common ASCII loop free of UTF-16 accounting or
-        // per-word branches. Restart a suspect group at its first word.
-        while let [a, b, c, d, tail @ ..] = remaining {
-            let flags = string_flags(*a) | string_flags(*b) | string_flags(*c) | string_flags(*d);
-            if flags & HI != 0 { break; }
-            count += 16;
-            remaining = tail;
-        }
         while let [a, b, tail @ ..] = remaining {
             let fa = string_flags(*a);
             let fb = string_flags(*b);
@@ -356,10 +387,9 @@ mod json_text {
             len += 1;
             if len > limit { return None; }
         }
-        if len < JSON_EAGER_HASH || i == len || len > crate::MAX_STRING_BYTES { return None; }
+        if len <= JSON_INLINE || i == len || len > crate::MAX_STRING_BYTES { return None; }
         let mut data = Builder::new(len);
         let body = data.data();
-        let mut hash = super::SEED;
         let mut bytes = input[..i].iter().copied();
         for slot in body.iter_mut() {
             let byte = match bytes.next()? {
@@ -373,12 +403,11 @@ mod json_text {
                 },
                 byte => byte,
             };
-            if len <= JSON_EAGER_HASH { hash = hash_byte(hash, byte); }
             slot.write(byte);
         }
         // SAFETY: both passes agree on the exact length, and only ASCII
         // can be written. The complete payload is initialized.
-        Some((unsafe { data.finish(len as u32, hash, len > JSON_EAGER_HASH) }, i + 1))
+        Some((unsafe { data.finish(len as u32, super::SEED, true) }, i + 1))
     }
 
     // A validated Unicode escape stream has an exact UTF-8 byte count.
@@ -391,8 +420,8 @@ mod json_text {
         // Keep short escaped values in the same inline representation as
         // plain JSON text. Use the validated characters, never the raw
         // escape bytes. A bad predicted width must still fail atomically.
-        if len <= 6 {
-            let mut bytes = [0; 6];
+        if len <= JSON_INLINE {
+            let mut bytes = [0; JSON_INLINE];
             let mut used = 0;
             for ch in chars {
                 let end = used + ch.len_utf8();
@@ -409,15 +438,11 @@ mod json_text {
         let body = data.data();
         let mut used = 0;
         let mut units = 0;
-        let mut hash = super::SEED;
         for ch in chars {
             let mut buffer = [0; 4];
             units += ch.len_utf16();
             for &byte in ch.encode_utf8(&mut buffer).as_bytes() {
                 body.get_mut(used)?.write(byte);
-                if len <= JSON_EAGER_HASH {
-                    hash = hash_byte(hash, byte);
-                }
                 used += 1;
             }
         }
@@ -425,7 +450,7 @@ mod json_text {
             return None;
         }
         // SAFETY: all bytes came from char::encode_utf8 and used == len.
-        Some(unsafe { data.finish(units as u32, hash, len > JSON_EAGER_HASH) })
+        Some(unsafe { data.finish(units as u32, super::SEED, true) })
     }
 }
 
@@ -600,126 +625,87 @@ impl Str {
     // and quota errors use the full decoder at the original source offset.
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
     pub(crate) fn json_string(text: &str, pos: &mut usize, limit: usize) -> Option<Self> {
-        Self::json_string_with(text, pos, limit, None)
-    }
-
-    // Inline bodies need neither a previous owner nor a heap allocation.
-    // The bounded scanner stops at the seventh byte. On every miss it
-    // leaves the cursor untouched for the shared-body or escaped path.
-    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
-    #[inline]
-    pub(crate) fn json_inline(text: &str, pos: &mut usize, limit: usize) -> Option<Self> {
-        let [b'"', tail @ ..] = text.as_bytes().get(*pos..)? else { return None };
-        // Count UTF-16 units and hash while filling the inline payload.
-        // A quote can only occur on a UTF-8 boundary. Never consume a
-        // partial value if the closing quote is out of budget.
-        let mut bytes = [0; 6];
-        let mut units = 0;
-        let mut hash = SEED;
-        for i in 0..=limit.min(bytes.len()) {
-            let b = *tail.get(i)?;
-            match b {
-                b'"' => {
-                    *pos += i + 2;
-                    return Some(Self::inline_body(bytes, i, units, hash));
-                }
-                0..=31 | b'\\' => return None,
-                _ => {
-                    *bytes.get_mut(i)? = b;
-                    units += ((b & 0xc0) != 0x80) as u32 + (b >= 0xf0) as u32;
-                    hash = hash_byte(hash, b);
-                }
-            }
-        }
-        None
-    }
-
-    // A previous row may hold any string. Only the parser's plain-body
-    // proof allows equality to replace another validation pass. Keys,
-    // delimiters, decoded size and the enclosing row are still checked.
-    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
-    #[inline]
-    pub(crate) fn json_string_with(
-        text: &str, pos: &mut usize, limit: usize, previous: Option<&Self>,
-    ) -> Option<Self> {
-        let mut compare = previous;
-        if let Some(old) = previous.filter(|old| old.plain_json_body()) {
-            let len = old.byte_len();
-            if len <= limit {
-                let rest = text.as_bytes().get(*pos..)?;
-                if let Some([b'"', body @ .., b'"']) = rest.get(..len + 2) {
-                    if body == old.as_bytes() {
-                        *pos += len + 2;
-                        return Some(old.clone());
-                    }
-                }
-            }
-            // A mismatch cannot become equal after scanning the same bytes.
-            compare = None;
-        }
-        let (body, units) = Self::json_plain_span(text, pos, limit)?;
-        let len = body.len();
-        if len > 6 {
-            if let Some(old) = compare.filter(|old| old.as_str() == body) {
-                return Some(old.clone());
-            }
-        }
-        let pending = len > JSON_EAGER_HASH;
-        let hash = if pending { SEED } else { body.as_bytes().iter().copied().fold(SEED, hash_byte) };
-        Some(if len <= 6 {
-            Self::short(body, "", units, hash)
+        let (body, units) = Self::json_span(text, pos, limit)?;
+        Some(if body.len() <= JSON_INLINE {
+            Self::json_short(body, units)
         } else {
-            let result = Self::build(body, "", units, hash, pending);
-            // SAFETY: a fresh, non-inline allocation, with no other owner.
-            // The complete body passed json_plain_span at this byte length.
-            unsafe { (*result.ptr()).header.flags |= kernel::JSON_PLAIN; }
-            result
+            Self::json_owned(body, units)
         })
     }
 
+    // The only pass over a payload. Its length decides the storage, so no
+    // work is thrown away. On every miss the cursor stays at the quote.
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+    #[inline]
+    pub(crate) fn json_span<'a>(text: &'a str, pos: &mut usize, limit: usize) -> Option<(&'a str, u32)> {
+        let bytes = text.as_bytes();
+        if bytes.get(*pos) != Some(&b'"') { return None; }
+        let start = *pos + 1;
+        let mut end = json_scan::ascii_end(bytes, start);
+        let mut units = (end - start) as u32;
+        if bytes.get(end) != Some(&b'"') {
+            (end, units) = json_text::long_plain(bytes, start, end)?;
+        }
+        if end - start > limit.min(crate::MAX_STRING_BYTES) { return None; }
+        *pos = end + 1;
+        // SAFETY: both ends are in bounds and adjoin an ASCII quote, so they
+        // are character boundaries of the checked input.
+        Some((unsafe { text.get_unchecked(start..end) }, units))
+    }
+
+    // Hash while filling the inline payload. The span is already validated.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+    #[inline]
+    pub(crate) fn json_short(body: &str, units: u32) -> Self {
+        debug_assert!(body.len() <= JSON_INLINE);
+        let mut bytes = [0; JSON_INLINE];
+        let mut hash = SEED;
+        for (slot, &b) in bytes.iter_mut().zip(body.as_bytes()) {
+            *slot = b;
+            hash = hash_byte(hash, b);
+        }
+        Self::inline_body(bytes, body.len(), units, hash)
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+    pub(crate) fn json_owned(body: &str, units: u32) -> Self {
+        debug_assert!(body.len() > JSON_INLINE);
+        let result = Self::build(body, "", units, SEED, true);
+        // SAFETY: a fresh, non-inline allocation, with no other owner.
+        // The complete body passed json_span at this byte length.
+        unsafe { (*result.ptr()).header.flags |= kernel::JSON_PLAIN; }
+        result
+    }
+
+    // A previous row may hold any string. Only the parser's plain-body
+    // proof allows equality to replace a scan. Test the closing quote at
+    // this length first, so other text usually costs one load. The caller
+    // still checks keys, delimiters and the enclosing row.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+    #[inline]
+    pub(crate) fn json_repeats(&self, text: &str, pos: &mut usize, limit: usize) -> bool {
+        let len = self.byte_len();
+        let Some(rest) = text.as_bytes().get(*pos..) else { return false };
+        if len > limit || rest.get(len + 1) != Some(&b'"') || rest[0] != b'"'
+            || !self.plain_json_body() || rest[1..=len] != *self.as_bytes()
+        { return false; }
+        *pos += len + 2;
+        true
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse", feature = "json-stringify"))]
     #[inline]
     pub(crate) fn plain_json_body(&self) -> bool {
         // SAFETY: only a live header is read. Inline payloads have no header.
         self.inline().is_none() && unsafe { (*self.ptr()).header.flags & kernel::JSON_PLAIN != 0 }
     }
 
-    #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
-    fn json_plain_span<'a>(text: &'a str, pos: &mut usize, limit: usize) -> Option<(&'a str, u32)> {
-        if text.as_bytes().get(*pos) != Some(&b'"') { return None; }
-        let start = *pos + 1;
-        let rest = &text.as_bytes()[start..];
-        let length = rest.len().min(limit.saturating_add(1));
-        let bytes = &rest[..length];
-        let (consumed, mut units) = if bytes.len() >= 20 {
-            json_text::plain_run(bytes)
-        } else {
-            (0, 0)
-        };
-        let bytes = &bytes[consumed..];
-        for (i, &b) in bytes.iter().enumerate() {
-            match b {
-                b'"' => {
-                    let end = start + consumed + i;
-                    let len = end - start;
-                    if len > crate::MAX_STRING_BYTES { return None; }
-                    *pos = end + 1;
-                    return Some((&text[start..end], units));
-                }
-                0..=31 | b'\\' => return None,
-                _ => {
-                    units += ((b & 0xc0) != 0x80) as u32 + (b >= 0xf0) as u32;
-                }
-            }
-        }
-        None
-    }
-
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
     pub(crate) fn json_escaped_ascii(text: &str, pos: &mut usize, limit: usize) -> Option<Self> {
         let input = text.as_bytes().get(*pos..)?;
         // Two quotes and at least one escape in addition to the output.
-        if input.len() < JSON_EAGER_HASH + 3 || input[0] != b'"' { return None; }
+        // Shorter results belong in an inline value.
+        if input.len() < JSON_INLINE + 4 || input[0] != b'"' { return None; }
         let (body, consumed) = json_text::escaped_ascii(&input[1..], limit)?;
         *pos += consumed + 1;
         Some(body)
@@ -1094,18 +1080,26 @@ mod tests {
         for body in ["", "plain", "123456", "é🎵", "中文"] {
             let input = format!("  \"{body}\",0");
             let mut pos = 2;
-            let result = Str::json_inline(&input, &mut pos, body.len()).unwrap();
+            let result = Str::json_string(&input, &mut pos, body.len()).unwrap();
+            assert!(result.inline().is_some());
             assert_eq!(result.as_str(), body);
             assert_eq!(pos, 4 + body.len());
             assert_eq!(result.utf16_len(), body.encode_utf16().count());
             assert_eq!(result.fingerprint(), Str::from(body).fingerprint());
         }
-        for (bad, limit) in [("\"abcdefg\"", 99), ("\"é🎵\"", 5), ("\"a\\n\"", 4),
-            ("\"a\n\"", 4), ("\"no", 2), ("0", 0)] {
+        assert!(Str::json_string("\"abcdefg\"", &mut 0, 99).unwrap().inline().is_none());
+        for (bad, limit) in [("\"abcdefg\"", 6), ("\"é🎵\"", 5), ("\"a\\n\"", 4),
+            ("\"a\n\"", 4), ("\"no", 2), ("0", 0), ("\"", 9)] {
             let mut pos = 1;
-            assert!(Str::json_inline(&format!(" {bad}"), &mut pos, limit).is_none());
+            assert!(Str::json_string(&format!(" {bad}"), &mut pos, limit).is_none());
             assert_eq!(pos, 1);
         }
+    }
+
+    // The registry's order: compare with a remembered body, else scan.
+    fn json_string_with(text: &str, pos: &mut usize, limit: usize, old: &Str) -> Option<Str> {
+        if old.json_repeats(text, pos, limit) { return Some(old.clone()); }
+        Str::json_string(text, pos, limit)
     }
 
     #[test]
@@ -1118,13 +1112,13 @@ mod tests {
         assert!(original.plain_json_body());
         let input = format!("  {token},true");
         let mut pos = 2;
-        let alias = Str::json_string_with(&input, &mut pos, body.len(), Some(&original)).unwrap();
+        let alias = json_string_with(&input, &mut pos, body.len(), &original).unwrap();
         assert_eq!(pos, token.len() + 2);
         assert_eq!(alias.as_ptr(), original.as_ptr());
         for (bad, limit) in [(&token[..token.len()-1], body.len()), (&token[..], body.len()-1),
             (&token[1..], body.len())] {
             let mut at = 0;
-            assert!(Str::json_string_with(bad, &mut at, limit, Some(&alias)).is_none());
+            assert!(json_string_with(bad, &mut at, limit, &alias).is_none());
             assert_eq!(at, 0);
         }
         original.append_into("\\");
@@ -1133,7 +1127,7 @@ mod tests {
         let mut owned = alias;
         assert!(owned.try_rebuild("a corrupt", "\nstring"));
         assert!(!owned.plain_json_body());
-        assert!(Str::json_string_with("\"a corrupt\nstring\"", &mut 0, 100, Some(&owned)).is_none());
+        assert!(json_string_with("\"a corrupt\nstring\"", &mut 0, 100, &owned).is_none());
 
         let mut appended = Str::json_string("\"1234567890123\"", &mut 0, 13).unwrap();
         let ptr = appended.as_ptr();
@@ -1141,26 +1135,26 @@ mod tests {
         assert_eq!(ptr, appended.as_ptr());
         assert!(!appended.plain_json_body());
         let mut at = 0;
-        let short = Str::json_string_with("\"1234567890123\"\"", &mut at, 20, Some(&appended)).unwrap();
+        let short = json_string_with("\"1234567890123\"\"", &mut at, 20, &appended).unwrap();
         assert_eq!(short.as_str(), "1234567890123");
         assert_eq!(at, 15);
         for s in ["quoted\\nstring", "unescaped\u{0001}byte", "a\nnew line"] {
             let previous = Str::from(s);
             assert!(!previous.plain_json_body());
             let mut pos = 0;
-            assert!(Str::json_string_with(&format!("\"{s}\""), &mut pos, s.len(), Some(&previous)).is_none());
+            assert!(json_string_with(&format!("\"{s}\""), &mut pos, s.len(), &previous).is_none());
             assert_eq!(pos, 0);
         }
     }
 
     #[test]
-    fn json_escaped_ascii_starts_at_the_eager_hash_limit() {
-        for len in [15, 16, 17, 32] {
+    fn json_escaped_ascii_leaves_inline_results_to_the_general_path() {
+        for len in [2, 5, 6, 7, 8, 15, 16, 17, 32] {
             let prefix = "a".repeat(len - 1);
             let input = format!(r#""{prefix}\/""#);
             let mut pos = 0;
             let text = Str::json_escaped_ascii(&input, &mut pos, len);
-            if len < JSON_EAGER_HASH {
+            if len <= JSON_INLINE {
                 assert!(text.is_none());
                 assert_eq!(pos, 0);
             } else {
@@ -1251,6 +1245,46 @@ mod tests {
     }
 
     #[test]
+    fn one_scan_matches_the_bytewise_reader_at_every_length_and_alignment() {
+        fn reference(text: &str, pos: usize, limit: usize) -> Option<(&str, u32)> {
+            let rest = text.as_bytes()[pos..].strip_prefix(b"\"")?;
+            let len = rest.iter().position(|b| matches!(b, 0..=31 | b'"' | b'\\'))?;
+            if rest[len] != b'"' || len > limit { return None; }
+            let body = &text[pos + 1..pos + 1 + len];
+            Some((body, body.encode_utf16().count() as u32))
+        }
+        for start in 0..8 {
+            for len in 0..=40 {
+                for special in ["", "\"", "\\", "\u{1f}", "\0", "é", "中", "🎵", "\u{7f}", "#]"] {
+                    for at in 0..=len {
+                        let input = format!("{}\"{}{special}{}\",1", " ".repeat(start), "#".repeat(at), "]".repeat(len - at));
+                        for limit in [len, len + special.len(), at, usize::MAX] {
+                            let mut pos = start;
+                            let got = Str::json_span(&input, &mut pos, limit);
+                            let expected = reference(&input, start, limit);
+                            assert_eq!(got, expected, "{input:?} {limit}");
+                            assert_eq!(pos, expected.map_or(start, |(body, _)| start + body.len() + 2));
+                            let mut pos = start;
+                            let text = Str::json_string(&input, &mut pos, limit);
+                            assert_eq!(text.is_some(), expected.is_some());
+                            if let (Some(text), Some((body, _))) = (text, expected) {
+                                assert_eq!(text.as_str(), body);
+                                assert_eq!(text.inline().is_some(), body.len() <= JSON_INLINE);
+                                // A hash computed on first use equals an eager one.
+                                assert_eq!(text.fingerprint(), Str::from(body).fingerprint());
+                            }
+                        }
+                        // An input that ends inside the payload never matches.
+                        for cut in start + 1..start + 1 + at {
+                            assert!(Str::json_span(&input[..cut], &mut { start }, usize::MAX).is_none());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn json_word_scan_preserves_unicode_lanes_and_limits() {
         for offset in 0..4 {
             for prefix in ["é", "中", "🎵", "aé🎵中"] {
@@ -1282,7 +1316,7 @@ mod tests {
 
     #[test]
     fn deferred_json_hash_matches_every_prefix_boundary_and_real_zero() {
-        for len in (JSON_EAGER_HASH - 6..JSON_EAGER_HASH + 8).chain(58..72) {
+        for len in (0..24).chain(58..72) {
             for end in ["", "ab", "é", "中", "🎵", "🎵hello"] {
                 let body = "a".repeat(len) + end;
                 let input = format!("\"{body}\"");
@@ -1324,7 +1358,7 @@ mod tests {
 
     #[test]
     fn json_long_text_defers_all_hash_work_until_first_key_use() {
-        for n in [16, 17, 18, 33, 100, 996] {
+        for n in [7, 8, 16, 17, 33, 100, 996] {
             let body = "a".repeat(n - 1) + "/";
             let expected = Str::from(body.as_str());
             let plain = format!("\"{body}\"");
@@ -1335,11 +1369,9 @@ mod tests {
                 Str::json_decoded(n, body.chars()).unwrap(),
             ] {
                 assert_eq!(text, expected);
-                assert_eq!(text.ready_hash().is_none(), n > JSON_EAGER_HASH);
-                if n > JSON_EAGER_HASH {
-                    // SAFETY: a long non-inline JSON string owns a live header.
-                    assert_eq!(unsafe { (*text.ptr()).hash }, SEED);
-                }
+                assert_eq!(text.ready_hash(), None);
+                // SAFETY: a long non-inline JSON string owns a live header.
+                assert_eq!(unsafe { (*text.ptr()).hash }, SEED);
                 let joined = text.append("!");
                 assert_eq!(joined.fingerprint(), expected.append("!").fingerprint());
                 assert_eq!(text.fingerprint(), expected.fingerprint());

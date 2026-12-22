@@ -170,10 +170,13 @@ impl Layout {
             json_ordered: Self::json_ordered(fields),
             body_charge: Self::body_charge(fields.len(), keys) as u16 }
     }
+    /// Logical charge of a complete body without its managed values.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+    pub(crate) fn fixed_charge(&self) -> usize { usize::from(self.body_charge) }
     #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
     pub(crate) fn json_capacity(&self) -> usize {
-        // Reserve key bytes, punctuation, and a small decimal per field
-        // without walking keys. Long values can grow the String normally.
+        // Key bytes, punctuation and a small decimal per field, without
+        // walking the keys. Longer values grow the output normally.
         let keys = usize::from(self.body_charge) - Self::body_charge(self.len(), 0);
         keys + 9 * self.len() + 2
     }
@@ -263,9 +266,19 @@ impl<'a> JsonFields<'a> {
     #[inline]
     pub(crate) fn len(&self) -> usize { self.fields.len() }
 
+    // Whether a value can recurse, and the bytes held by the strings.
     #[inline]
-    pub(crate) fn recursive(&self) -> bool {
-        self.roots.iter().any(|v| matches!(v, Value::Object(_) | Value::Array(_)))
+    pub(crate) fn roots(&self) -> (bool, usize) {
+        let mut recursive = false;
+        let mut text = 0;
+        for value in self.roots {
+            match value {
+                Value::String(value) => text += value.byte_len(),
+                Value::Object(_) | Value::Array(_) => recursive = true,
+                _ => {}
+            }
+        }
+        (recursive, text)
     }
 
     #[inline]

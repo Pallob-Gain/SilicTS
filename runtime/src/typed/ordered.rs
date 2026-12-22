@@ -179,7 +179,7 @@ pub(super) enum Reader {
 type OptionalFields = fn(&mut OptionalReader<'_>) -> Option<()>;
 type OptionalDecode = fn(
     &str, &Object, &mut Registry, usize, Option<u8>, OptionalFields,
-) -> Option<Decoded<Value>>;
+) -> Option<crate::Result<Value>>;
 
 pub struct FlatReader<'a> {
     cursor: Cursor<'a>,
@@ -218,14 +218,16 @@ impl<'a> FlatReader<'a> {
         (self.cursor.pos == self.cursor.text.len()).then_some(())
     }
 
+    // The reader stays where it is. Only its slots move into the record.
     fn publish(
-        self, ids: &[u8], cache: &crate::object_shapes::SchemaShape, other: usize,
-    ) -> Option<Decoded<Value>> {
+        &mut self, ids: &[u8], cache: &crate::object_shapes::SchemaShape, other: usize,
+    ) -> Option<crate::Result<Value>> {
         if ids.len() != self.slots.len() { return None; }
-        let registry = self.registry;
-        let keys = ids.iter().map(|&i| self.fields[usize::from(i)].key.as_ref());
-        let shape = registry.schema_shape(cache, keys)?;
-        Some(registry.new_json_slots(shape, self.slots, self.charge, other).map_err(Into::into))
+        let fields = self.fields;
+        let keys = ids.iter().map(|&i| fields[usize::from(i)].key.as_ref());
+        let shape = self.registry.schema_shape(cache, keys)?;
+        let slots = std::mem::take(&mut self.slots);
+        Some(self.registry.new_json_slots(shape, slots, self.charge, other))
     }
 
     // Complete rows check the first key before reserving slots. A scalar
@@ -531,7 +533,7 @@ impl OptionalReader<'_> {
     fn decode(
         text: &str, obj: &Object, registry: &mut Registry, other: usize,
         kept: Option<u8>, read: OptionalFields,
-    ) -> Option<Decoded<Value>> {
+    ) -> Option<crate::Result<Value>> {
         let plan = obj.direct.as_ref()?;
         let capacity = kept.map(|n| usize::from(n).min(2 * usize::from(plan.required_count) + 1));
         let mut reader = OptionalReader {
@@ -539,9 +541,9 @@ impl OptionalReader<'_> {
             started: false, indices: [0; MAX_DIRECT],
         };
         read(&mut reader)?;
-        let mut flat = reader.flat;
+        let flat = &mut reader.flat;
         flat.complete()?;
-        if let Some(scalar) = flat.scalar { return Some(Ok(scalar)); }
+        if let Some(scalar) = flat.scalar.take() { return Some(Ok(scalar)); }
         let ids = reader.indices.get(..flat.slots.len())?;
         // The cached shape is only for complete retained key sets. Different
         // subsets can have equal slot counts and still require distinct keys.
@@ -588,23 +590,25 @@ impl FixedJsonSchema {
         self
     }
 
+    // Nothing means that the input needs the checked decoder. An error is a
+    // failed publication and therefore fatal.
     pub(in crate::typed::decode) fn decode_ordered(
         &self, text: &str, root: &Node, registry: &mut Registry, other: usize,
-    ) -> Option<Decoded<Value>> {
+    ) -> Option<crate::Result<Value>> {
         match self.read.as_ref()? {
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
             Reader::Packed(_) => {
                 let packed = self.ordered_record(text, root)?;
                 Some(registry.allocate_record(
                     crate::object_shapes::Properties::Packed(packed), None, other,
-                ).map_err(Into::into))
+                ))
             }
             Reader::Flat(indices, read) => {
                 let Node::Object(obj) = root else { return None };
                 let mut target = FlatReader::start::<false>(text, obj, indices.map(|ids| ids.len()), registry)?;
                 read(&mut target)?;
                 target.complete()?;
-                if let Some(scalar) = target.scalar { return Some(Ok(scalar)); }
+                if let Some(scalar) = target.scalar.take() { return Some(Ok(scalar)); }
                 let ids = (*indices)?;
                 if let Some(plan) = obj.direct.as_ref() {
                     if ids.len() != usize::from(plan.shape_len) { return None; }

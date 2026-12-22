@@ -11,6 +11,7 @@ import { allowed, buildImage, checkImage, createFolder, existing, key, output, o
 	root, runTool, sourceTree, sha256, validateSource, writeJson } from './board-kit-images.mjs';
 import { analyzeControl, controlJob } from './board-kit-controls.mjs';
 import { analyzeReference, parseReferenceId, referenceFloors, referenceJobs } from './board-kit-references.mjs';
+import { roadmapCoverage } from './board-kit-roadmap.mjs';
 import { accountingJobs, analyzeCounts } from './board-kit-counts.mjs';
 import { analyzeNg3, ng3Jobs } from './board-kit-ng3.mjs';
 import { analyzeNg4, ng4Job } from './board-kit-ng4.mjs';
@@ -261,6 +262,7 @@ export function analyze(config, dir, separate) {
 		} else if (standalone) report.controls[entry] = analyzeControl(bytes, entry);
 		else report.diagnostics[entry] = analyzeProfile(bytes, entry);
 	}
+	report.roadmap = roadmapCoverage(report.suites, report.controls);
 	if (data.placement) {
 		const suite = config.suites.find(s => s.name === 'async');
 		report.placement = compareSuite(suite, data.placement);

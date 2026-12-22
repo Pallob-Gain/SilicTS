@@ -23,7 +23,7 @@ import { ensureUsbDfu } from './setup-usb-dfu.mjs';
 import { selectedDriverHeader, driverSnapshot } from '../hardware/drivers.mjs';
 import { firmwarePathPrefixes, firmwarePathPrefixRecord, firmwareMacroPrefixCmake } from './firmware-paths.mjs';
 import { validateFirmwareFontSelection } from './firmware-font-policy.mjs';
-import { firmwareFeatures, firmwareIoSelection, firmwareOwnerJobs, firmwareEntryScratch, firmwareOwnerTurn, firmwareInstructionCountArgs, firmwareOwnerTurnFeatures, firmwareFixedSections, firmwareFixedSectionFeatures, firmwareComponents, firmwareUsesScalarPages, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareMachineLibm, firmwareCycleCollector, firmwareCollectorLeaves, firmwareDriverPackages, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
+import { firmwareFeatures, firmwareIoSelection, firmwareOwnerJobs, firmwareEntryScratch, firmwareOwnerTurn, firmwareInstructionCountArgs, firmwareOwnerTurnFeatures, firmwareFixedSections, firmwareFixedSectionFeatures, firmwareComponents, firmwareUsesScalarPages, firmwareBlockReuse, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareMachineLibm, firmwareCycleCollector, firmwareCollectorLeaves, firmwareDriverPackages, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
 import { firmwareWidgets, firmwareWidgetHeader } from './firmware-widgets.mjs';
 import { firmwareStorage, firmwareStorageHeader, firmwareStoragePartitionCsv } from './firmware-storage.mjs';
 import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
@@ -356,11 +356,8 @@ export async function buildFirmware(options) {
 		run(tools.clang,[...targetFlags,...(prelude?.link??[]),'-Wno-override-module','-ffunction-sections','-fdata-sections',...(features.threading?['-fstack-size-section']:[]),'-x','ir',`-O${opt}`,'-c',ir,'-o',object],{env:tools.env,capture:true});
 	}
 	cargoFeatures.push(...firmwareComponents(features,{nativeImports:description.nativeImports??[],lowering,nativeDataProof:description.nativeDataProof,valueOperations:description.valueOperations??[],languageFeatures:description.languageFeatures??[],project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder}).cargoFeatures);
-	if(mode==='aot' && buildOptions.performance.profile==='speed') {
-		if(cargoFeatures.includes('packed-records'))cargoFeatures.push('reuse-scalar-block');
-		if(cargoFeatures.includes('number-lists'))cargoFeatures.push('reuse-list-block');
-		if(cargoFeatures.includes('json-parse') || cargoFeatures.includes('json-decode'))cargoFeatures.push('reuse-json-block');
-	} else if(fastOnly && cargoFeatures.includes('packed-records') && firmwareUsesScalarPages(await readFile(ir,'utf8'))) {
+	if(mode==='aot')cargoFeatures.push(...firmwareBlockReuse(buildOptions.performance.profile,cargoFeatures));
+	if(fastOnly && buildOptions.performance.profile!=='speed' && cargoFeatures.includes('packed-records') && firmwareUsesScalarPages(await readFile(ir,'utf8'))) {
 		cargoFeatures.push('scalar-pages');
 	}
 	cargoFeatures.push(...firmwareFixedObjectFeatures(lowering,description.valueOperations));

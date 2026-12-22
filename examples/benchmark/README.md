@@ -60,6 +60,8 @@ Three more controls stay outside the pinned suites. [records.ts](records.ts) sto
 
 [dispatch.ts](dispatch.ts) decodes 16 messages once per round before timing the `if` chain and `switch` over eight distinct message types. Rotate the start at each round. Check for 31,968 in both cases after each set of 768 dispatches. The [C](floors/dispatch.c) and [C++](floors/dispatch.cpp) references use [the string benchmark build settings](floors/strings.md). Their switch selects by first character and confirms the whole key. Treat the per-message timings as additional observations, outside the pinned suites.
 
+[json.ts](json.ts) encodes and decodes one device record of about 32, 128 and 1,024 bytes. The number and the text change with every row and round. Two more cases encode a name full of escapes and an object literal that nothing else reads. Each sample is the time per message over 64 messages. [The C reference](floors/json.md) does the same work and prints the same checks. The goal for typed `JSON.stringify` is at most 1.5 times its cycles. That goal is still open.
+
 ### Inspecting ready awaits
 
 Use [async-handoff.ts](async-handoff.ts) in its own profiling image to isolate adjacent callee and waiter resumes. [The board session guide](../../docs/profiling-guide.md#board-sessions) explains the separate captures and the limits of their timing data.

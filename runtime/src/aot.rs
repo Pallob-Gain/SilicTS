@@ -2497,6 +2497,9 @@ pub const MOVE_LAST_STRING: usize = 1;
 pub const MOVE_LAST_LEAF: usize = 2;
 /// The source is dead at the successor. Transfer ownership and its charge.
 pub const MOVE_OWNED: usize = 3;
+/// Marks a JSON destination that includes the owned MOVE at the next PC.
+/// Bits 15-0 name its destination, bits 30-16 its source.
+pub const JSON_MOVES: usize = 1 << 31;
 operation!(uvm_aot_move, 3);
 operation!(uvm_aot_add, 4);
 operation!(uvm_aot_sub, 5);
@@ -2646,9 +2649,32 @@ macro_rules! json_operation {
     };
 }
 
+json_operation!(uvm_aot_json_stringify, 128, "json-stringify");
 json_operation!(uvm_aot_json_parse, 129, "json-parse");
 json_operation!(uvm_aot_json_parse_typed, 209, "json-decode");
 json_operation!(uvm_aot_json_decode, 210, "json-decode");
+
+/// STRUCT_NEW whose only use is the JSON.stringify at the next PC. Its
+/// operands are those of `uvm_aot_struct_new`. It may omit the record.
+/// # Safety
+/// Only for a verified pair of adjacent instructions without another entry
+/// to the second one. The record must die there, and the initializer window
+/// must stay unchanged until it completes.
+#[cfg(any(not(target_os = "espidf"), all(feature = "json-stringify", feature = "packed-records")))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_json_literal(ctx: *mut Context, dst: u32, layout: u32, window: u32) -> i32 {
+    machine(ctx).json_literal(dst as usize, layout as usize, window as usize)
+}
+
+/// Encode the record or the omitted record's initializers. The low half of
+/// the first operand is the destination, the high half the record register.
+/// # Safety
+/// Must follow `uvm_aot_json_literal` with the same layout and window.
+#[cfg(any(not(target_os = "espidf"), all(feature = "json-stringify", feature = "packed-records")))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_json_record(ctx: *mut Context, registers: u32, layout: u32, window: u32) -> i32 {
+    machine(ctx).json_record(registers as usize, layout as usize, window as usize)
+}
 
 /// Typed projection with an adjacent scalar check. A mismatch leaves
 /// the value available for the original UNBOX at its own source PC.

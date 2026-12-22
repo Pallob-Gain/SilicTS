@@ -442,6 +442,43 @@ impl Machine<'_> {
         Ok(destination)
     }
 
+    /// Store a JSON result, together with the following owned MOVE if the
+    /// destination names one. Neither store of a value without string bytes
+    /// can fail. Text repeats the MOVE exactly, at its own position.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-parse", feature = "json-decode"))]
+    fn assign_json(&mut self, destination: usize, value: Value) -> Result<()> {
+        if destination & aot::JSON_MOVES == 0 { return self.assign(destination, value); }
+        let (target, temporary) = (destination & 0xffff, destination >> 16 & 0x7fff);
+        let charge = value.string_bytes();
+        if charge != 0 {
+            self.assign(temporary, value)?;
+            self.invocation.position.pc += 1;
+            if let Err(error) = self.transfer_value(target, temporary) {
+                self.account(1); // The emitter has not counted the MOVE yet.
+                return Err(error);
+            }
+            self.invocation.register_strings -= charge;
+            return Ok(());
+        }
+        if let Some(old) = self.registers.get_mut(temporary).and_then(Option::take) {
+            self.invocation.register_strings -= old.string_bytes();
+        }
+        #[cfg(feature = "reuse-json-block")]
+        return self.replace_record(target, value);
+        #[cfg(not(feature = "reuse-json-block"))]
+        self.assign(target, value)
+    }
+
+    /// Store a record in a slot that may hold the last reference to the
+    /// previous JSON result. Only retire that one after validation.
+    #[cfg(feature = "reuse-json-block")]
+    fn replace_record(&mut self, destination: usize, value: Value) -> Result<()> {
+        if let Some(Value::Object(old)) = self.assignment_slot(destination, &value)?.replace(value) {
+            self.native.values.recycle_json(old);
+        }
+        Ok(())
+    }
+
     // The source slot is never read, overwritten or suspended again. Its
     // original byte charge stays in register_strings through frame exit.
     // The destination still incurs the exact same charge and checks as a copy.
@@ -449,8 +486,7 @@ impl Machine<'_> {
         let value = self.registers[source].take().expect("checked move source");
         match self.assignment_slot(destination, &value) {
             Ok(slot) => {
-                // A successful owned move can be the last reference to the
-                // previous JSON result. Only retire it after validation.
+                // This can also drop the last reference to a JSON result.
                 #[cfg(feature = "reuse-json-block")]
                 if matches!(slot, Some(Value::Object(_))) && matches!(value, Value::Object(_)) {
                     if let Some(Value::Object(old)) = slot.replace(value) {
@@ -2002,9 +2038,66 @@ impl Machine<'_> {
         self.assign(destination, self.buffer_result(value))
     }
 
+    // STRUCT_NEW whose record has exactly one use, the JSON.stringify that
+    // follows it. Below every quota and collector limit neither instruction
+    // can observe whether the record exists, so leave it out and mark the
+    // slot. Undefined can never be a construction result. In every other
+    // state, build the record with its original checks and errors.
+    #[cfg(any(not(target_os = "espidf"), all(feature = "json-stringify", feature = "packed-records")))]
+    pub(super) fn json_literal(&mut self, destination: usize, layout: usize, window: usize) -> i32 {
+        if !self.json_literal_unobserved(layout, window) {
+            return self.perform::<72>(destination, layout, window);
+        }
+        match self.assign(destination, Value::Undefined) {
+            Ok(()) => OK,
+            Err(error) => self.trap(error),
+        }
+    }
+
+    #[cfg(any(not(target_os = "espidf"), all(feature = "json-stringify", feature = "packed-records")))]
+    fn json_literal_unobserved(&mut self, layout: usize, window: usize) -> bool {
+        let Some(Value::RecordLayout(layout)) = self.constants.get(layout) else { return false };
+        let Some(range) = struct_inputs(window, self.registers.len()) else { return false };
+        // Class instances and prototypes keep the ordinary constructor.
+        let [Some(Value::Null), fields @ ..] = &self.registers[range] else { return false };
+        if layout.class_id != 0 || !layout.json_ordered || fields.len() != layout.len()
+            || fields.iter().any(Option::is_none)
+        { return false; }
+        // The record's own strings are register values as well. Reserve
+        // their full size once for the object and the longest result.
+        let active = *self.live_strings + 2 * self.invocation.register_strings + self.suspended_strings;
+        let growth = values::literal_charge(layout) + MAX_STRING_BYTES;
+        self.native.values.literal_room()
+            && active + growth + self.native.retained_storage_bound(&mut self.retained_storage)
+                < MAX_STRING_STORAGE_BYTES * 3 / 4
+    }
+
+    // The JSON.stringify half. Its operands name the unchanged initializer
+    // window, which stays valid if the record was left out.
+    #[cfg(any(not(target_os = "espidf"), all(feature = "json-stringify", feature = "packed-records")))]
+    pub(super) fn json_record(&mut self, registers: usize, layout: usize, window: usize) -> i32 {
+        if self.native.collect_cycles_if_needed() {
+            self.retained_storage = None;
+        }
+        let (destination, record) = (registers & 0xffff, registers >> 16);
+        let result = match register(&self.registers, record) {
+            Ok(Value::Undefined) => match (self.constants.get(layout), struct_inputs(window, self.registers.len())) {
+                (Some(Value::RecordLayout(layout)), Some(range)) =>
+                    values::json_encode::literal(layout, &self.registers[range.start + 1..range.end]),
+                _ => Err(typed::panic::typed_violation()),
+            },
+            Ok(value) => values::stringify(value),
+            Err(error) => Err(error),
+        };
+        match result.and_then(|value| self.assign(destination, value)) {
+            Ok(()) => OK,
+            Err(error) => self.trap(error),
+        }
+    }
+
     // Direct calls omit the general VALUE_OP argument window. Preserve its
     // collection point before borrowing any register, including on failure.
-    #[cfg(any(not(target_os = "espidf"), feature = "json-parse", feature = "json-decode"))]
+    #[cfg(any(not(target_os = "espidf"), feature = "json-parse", feature = "json-decode", feature = "json-stringify"))]
     #[inline]
     pub(super) fn json_native<const OP: usize>(
         &mut self, destination: usize, input: usize, _schema: usize,
@@ -2019,6 +2112,14 @@ impl Machine<'_> {
         #[cfg(any(not(target_os = "espidf"), feature = "json-parse"))]
         if OP == 129 {
             return match self.json_raw(destination, input) {
+                Ok(()) => OK,
+                Err(error) => self.trap(error),
+            };
+        }
+        #[cfg(any(not(target_os = "espidf"), feature = "json-stringify"))]
+        if OP == 128 {
+            let result = register(&self.registers, input).and_then(values::stringify);
+            return match result.and_then(|value| self.assign(destination, value)) {
                 Ok(()) => OK,
                 Err(error) => self.trap(error),
             };
@@ -2046,7 +2147,7 @@ impl Machine<'_> {
             active + self.native.non_value_storage_bytes()
         };
         match self.native.values.parse_json(text, other) {
-            Ok(value) => self.assign(destination, value),
+            Ok(value) => self.assign_json(destination, value),
             Err(error) => {
                 self.retained_storage = None;
                 Err(error)
@@ -2057,8 +2158,19 @@ impl Machine<'_> {
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
     #[inline]
     fn json_schema(&mut self, destination: usize, op: usize, source: usize, schema: usize) -> i32 {
-        match self.decode_json(op, source, schema) {
-            Ok(Some(value)) => match self.assign(destination, value) {
+        let mut linked = true;
+        if op == 209 {
+            match self.linked_json(source, schema, &mut linked) {
+                Some(Ok(value)) => return match self.assign_json(destination, value) {
+                    Ok(()) => OK,
+                    Err(error) => self.trap(error),
+                },
+                Some(Err(error)) => return self.trap(error),
+                None => {}
+            }
+        }
+        match self.decode_json(op, source, schema, linked) {
+            Ok(Some(value)) => match self.assign_json(destination, value) {
                 Ok(()) => OK,
                 Err(error) => self.trap(error),
             },
@@ -2077,17 +2189,47 @@ impl Machine<'_> {
         if self.native.collect_cycles_if_needed() {
             self.retained_storage = None;
         }
-        match self.decode_json(209, source, schema) {
+        let mut linked = true;
+        match self.linked_json(source, schema, &mut linked) {
+            Some(Ok(value)) => return self.commit_scalar(destination, value, tag, out),
+            Some(Err(error)) => return self.trap(error),
+            None => {}
+        }
+        match self.decode_json(209, source, schema, linked) {
             Ok(Some(value)) => self.commit_scalar(destination, value, tag, out),
             Ok(None) => THROWN,
             Err(error) => self.trap(error),
         }
     }
 
+    /// The usual typed parse. One comparison admits the whole transaction,
+    /// then the generated reader publishes a completely validated result. In
+    /// every other state decode_json starts again at byte zero. It skips the
+    /// reader if this entry has already run it, which `linked` reports.
+    #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
+    #[inline]
+    fn linked_json(&mut self, source: usize, schema: usize, linked: &mut bool) -> Option<Result<Value>> {
+        let Some(Some(Value::String(text))) = self.registers.get(source) else { return None };
+        let schema = self.registers.get(schema)?.as_ref()?.schema(self.assets)?;
+        let growth = schema.flat_growth(text.len())?;
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
+        let bound = self.native.retained_storage_bound(&mut self.retained_storage);
+        if active + bound + growth + MAX_STRING_BYTES >= MAX_STRING_STORAGE_BYTES * 3 / 4 { return None; }
+        *linked = false;
+        let result = schema.decode_linked(text, &mut self.native.values, 0)?;
+        self.retained_storage = match result {
+            Ok(_) => self.retained_storage.map(|bytes| bytes + growth),
+            Err(_) => None,
+        };
+        Some(result)
+    }
+
     // The decoder never re-enters application code. Only a schema or input
     // failure can reach a catch block. Budget failures remain terminal traps.
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
-    fn decode_json(&mut self, op: usize, source: usize, schema: usize) -> Result<Option<Value>> {
+    fn decode_json(
+        &mut self, op: usize, source: usize, schema: usize, linked: bool,
+    ) -> Result<Option<Value>> {
         let input = register(&self.registers, source)?;
         let Some(schema) = register(&self.registers, schema)?.schema(self.assets) else {
             return Err("JSON decoding requires a verified schema".into());
@@ -2115,11 +2257,11 @@ impl Machine<'_> {
         // staging String, callbacks or mutations of the source backing. Drop
         // the borrow before publishing the result, even when slots overlap.
         let result = match input {
-            Value::String(text) => schema.decode(text, registry, &mut self.native.buffers, &mut other),
+            Value::String(text) => schema.decode_with(text, registry, &mut self.native.buffers, &mut other, linked),
             _ if op == 210 => {
                 let bytes = crate::buffers::bytes(input)?;
                 schema.utf8(bytes.as_ref()).and_then(|text| {
-                    schema.decode(text, registry, &mut self.native.buffers, &mut other)
+                    schema.decode_with(text, registry, &mut self.native.buffers, &mut other, linked)
                 })
             }
             _ => return Err("JSON.parse input must be text".into()),
@@ -2838,6 +2980,15 @@ impl Machine<'_> {
                     }
                     if matches!(registers[a].as_ref(), Some(Value::String(old)) if old == text) {
                         return Ok(());
+                    }
+                }
+                // A receiver copy often outlives its record by one iteration.
+                // Its replacement is then what drops the previous result.
+                #[cfg(feature = "reuse-json-block")]
+                if let (Value::Object(root), Some(Value::Object(old))) = (source, registers[a].as_ref()) {
+                    if Rc::strong_count(old) == 1 && !Rc::ptr_eq(root, old) {
+                        let value = Value::Object(Rc::clone(root));
+                        return self.replace_record(a, value);
                     }
                 }
                 frame_arena::copy_owner(source, registers[a].as_ref())
@@ -3978,6 +4129,177 @@ mod accounting_tests {
             m.value_operation(5, 7, (1 << 16) | 2).unwrap();
             assert!(matches!(&m.registers[5], Some(Value::Undefined)));
         });
+    }
+
+    // A receiver copy keeps the previous result alive past the next parse.
+    // Its replacement then retires the record, unless something still holds it.
+    #[cfg(feature = "reuse-json-block")]
+    #[test]
+    fn receiver_copies_retire_the_previous_json_result() {
+        let mut native = NativeState::default();
+        with_accounting_machine(&mut native, &[], |m| {
+            let mut retired = None;
+            let mut kept = Vec::new();
+            for i in 0..12 {
+                m.assign(0, Value::String(format!(r#"{{"id":{i},"name":"n{i}"}}"#).into())).unwrap();
+                assert_eq!(m.json_native::<129>(1, 0, 0), OK);
+                m.operation::<3>(2, 1, aot::MOVE_OWNED).unwrap();
+                let Some(Value::Object(new)) = m.registers[2].clone() else { panic!() };
+                let old = m.registers[3].clone();
+                let address = match &old { Some(Value::Object(old)) => Some(Rc::as_ptr(old)), _ => None };
+                // Every third result escapes and must keep its own contents.
+                let escapes = i % 3 == 0;
+                if escapes { kept.push((i - 1, old.clone())); }
+                drop(old);
+                if let Some(expected) = retired.take() { assert_eq!(Rc::as_ptr(&new), expected); }
+                drop(new);
+                m.operation::<3>(3, 2, 0).unwrap();
+                m.operation::<3>(3, 3, 0).unwrap();
+                m.operation::<3>(3, 2, 0).unwrap();
+                assert_eq!(m.native.values.json_spare_ready(), !escapes);
+                if !escapes { retired = address; }
+                let text = m.native.values.operation(128, &[m.registers[3].as_ref().unwrap()], 0).unwrap();
+                assert_eq!(text, Value::String(format!(r#"{{"id":{i},"name":"n{i}"}}"#).into()));
+            }
+            for (i, value) in kept.into_iter().skip(1) {
+                let text = m.native.values.operation(128, &[value.as_ref().unwrap()], 0).unwrap();
+                assert_eq!(text, Value::String(format!(r#"{{"id":{i},"name":"n{i}"}}"#).into()));
+            }
+        });
+    }
+
+    // The merged store against the parse and MOVE it replaces, with every
+    // observable result and the position and count of a failure.
+    #[test]
+    fn merged_json_moves_match_the_two_instructions_they_replace() {
+        let run = |merged: bool, input: &str, stale: &Value, old: &Value, free: Option<usize>| {
+            let mut native = NativeState::default();
+            let mut seen = None;
+            with_accounting_machine(&mut native, &[], |m| {
+                m.assign(0, Value::String(input.into())).unwrap();
+                m.assign(1, stale.clone()).unwrap();
+                m.assign(2, old.clone()).unwrap();
+                m.invocation.position.pc = 7;
+                if let Some(free) = free {
+                    *m.live_strings = MAX_STRING_STORAGE_BYTES - m.invocation.register_strings - free;
+                }
+                let before = m.metrics.instructions;
+                let status = if merged {
+                    m.json_native::<129>(aot::JSON_MOVES | 1 << 16 | 2, 0, 0)
+                } else {
+                    let status = m.json_native::<129>(1, 0, 0);
+                    if status == OK {
+                        // The emitter stores the position, then counts.
+                        m.invocation.position.pc = 8;
+                        let status = m.perform::<3>(2, 1, aot::MOVE_OWNED);
+                        if status != OK { m.account(1); }
+                        status
+                    } else { status }
+                };
+                let pc = if status == OK { 0 } else { m.invocation.position.pc };
+                let error = m.error.take().map(|error| format!("{error:?}"));
+                let value = m.registers[2].clone().unwrap();
+                let text = match &value {
+                    Value::Object(_) | Value::Array(_) => m.native.values.operation(128, &[&value], 0).unwrap(),
+                    other => other.clone(),
+                };
+                seen = Some((status, pc, error, text, m.registers[1].is_none(), m.invocation.register_strings,
+                    m.metrics.instructions - before, m.native.values.storage_bytes()));
+            });
+            seen.unwrap()
+        };
+        let text = |n: usize| Value::String("t".repeat(n).into());
+        let long = format!("\"{}\"", "s".repeat(300));
+        let mut failed_move = false;
+        for input in [r#"{"a":1,"b":"two"}"#, "[1,2]", "true", "null", "7", r#""""#, r#""ab""#, &long, "{", ""] {
+            for stale in [Value::Undefined, text(3), text(400)] {
+                for old in [Value::Undefined, text(2), text(500)] {
+                    for free in [None, Some(100_000), Some(700), Some(350), Some(299), Some(100), Some(0)] {
+                        let expected = run(false, input, &stale, &old, free);
+                        assert_eq!(run(true, input, &stale, &old, free), expected, "{input} {stale:?} {old:?} {free:?}");
+                        failed_move |= expected.0 == TRAP && expected.1 == 8;
+                    }
+                }
+            }
+        }
+        // A text root is counted twice until its MOVE ends.
+        assert!(failed_move);
+    }
+
+    #[test]
+    fn linked_parse_entry_matches_the_checked_decoder_in_every_state() {
+        use crate::aot::{FixedJsonAction as Action, FixedJsonNode as N, FixedJsonSchema as S};
+        use crate::typed::decode::Schema;
+        static WIRE: &[u8] = &[
+            1,0,4,0, 3,4,1,1, 15,3,0,
+            1,0,b'a',0,0,131, 1,0,b'b',1,1,4, 1,0,b'c',2,2,133,
+        ];
+        static NODES: &[N] = &[
+            N::Text, N::Primitive(1), N::Bool,
+            N::Object { fields: &[
+                S::field("a",0,0,128,Action::Text),
+                S::field("b",1,1,0,Action::Primitive),
+                S::field("c",2,2,128,Action::Bool),
+            ], direct: Some((3,0,1,false)), layout: None },
+        ];
+        static PLAN: S = S::new(WIRE, 0, WIRE.len(), 3, NODES).optional(Some(3), |reader| {
+            reader.field::<13, 1, true, true>()?;
+            reader.field::<1, 1, true, false>()?;
+            reader.field::<12, 1, true, true>()?;
+            Some(())
+        });
+        // Everything a later instruction or the host can observe. The
+        // destination first holds a value that a failure must leave alone.
+        let run = |schema: Schema, input: &Value, live: Option<usize>| {
+            let mut native = NativeState::default();
+            let mut seen = None;
+            with_accounting_machine(&mut native, &[], |m| {
+                m.assign(0, input.clone()).unwrap();
+                m.assign(1, Value::JsonSchema(Rc::new(schema))).unwrap();
+                m.assign(2, Value::String("previous".into())).unwrap();
+                if let Some(free) = live {
+                    *m.live_strings = MAX_STRING_STORAGE_BYTES - m.invocation.register_strings - free;
+                }
+                let status = m.json_schema(2, 209, 0, 1);
+                let error = m.error.take().map(|error| format!("{error:?}"));
+                let value = m.registers[2].clone().unwrap();
+                let text = match &value {
+                    Value::Object(_) => m.native.values.operation(128, &[&value], 0).unwrap(),
+                    other => other.clone(),
+                };
+                let direct = m.linked_json(0, 1, &mut true).is_some();
+                seen = Some((
+                    (status, error, text, m.invocation.register_strings, m.native.values.storage_bytes()),
+                    direct,
+                ));
+            });
+            seen.unwrap()
+        };
+        let text = |text: &str| Value::String(text.into());
+        let long = format!(r#"{{"a":"{}","b":1}}"#, "s".repeat(4000));
+        // Free quota: ample, above and below the admission limit, too small
+        // for the record, and none at all.
+        for live in [None, Some(MAX_STRING_STORAGE_BYTES / 2), Some(100_000), Some(2_000), Some(40), Some(0)] {
+            for (input, linked) in [
+                (text(r#"{"a":"aa","b":1,"c":true}"#), true),
+                (text(r#" { "b" : 2 } "#), true),
+                (text(&long), true),
+                (text(r#"{"c":false,"b":2}"#), false),
+                (text(r#"{"\u0062":2}"#), false),
+                (text(r#"{"b":256}"#), false),
+                (text(r#"{"b":1,"b":2}"#), false),
+                (text(r#"{"a":"s"}"#), false),
+                (text(""), false),
+                (Value::Number(1.), false),
+            ] {
+                let (expected, unlinked) = run(Schema::parse(WIRE).unwrap(), &input, live);
+                let (actual, direct) = run(PLAN.instantiate(), &input, live);
+                assert_eq!(actual, expected, "{input:?} {live:?}");
+                assert!(!unlinked);
+                assert_eq!(direct, linked && live.is_none_or(|free| free > MAX_STRING_STORAGE_BYTES / 4 + 100_000),
+                    "{input:?} {live:?}");
+            }
+        }
     }
 
     #[test]

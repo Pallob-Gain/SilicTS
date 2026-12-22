@@ -5,7 +5,7 @@ use std::borrow::Cow;
 // Integral binary64 below 2^53, including either signed zero. All other
 // cases retain the existing display formatter, including its rounding.
 #[inline]
-fn integral(bits: u64) -> Option<(bool, u64)> {
+pub(crate) fn integral(bits: u64) -> Option<(bool, u64)> {
     if bits << 1 == 0 {
         return Some((false, 0));
     }
@@ -19,7 +19,7 @@ fn integral(bits: u64) -> Option<(bool, u64)> {
     (magnitude << shift == significand).then_some((bits >> 63 != 0, magnitude))
 }
 
-fn decimal(buf: &mut [u8; 24], negative: bool, mut n: u64) -> &str {
+pub(crate) fn decimal(buf: &mut [u8; 24], negative: bool, mut n: u64) -> &str {
     let mut at = buf.len();
     // Keep wide divisions off the 32-bit path. At most two 1e9 chunks
     // precede the leading word, including for u64::MAX.

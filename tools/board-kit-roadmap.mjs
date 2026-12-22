@@ -46,8 +46,20 @@ const limits = {
 // These three estimates are not same-build C references or cycle limits.
 const estimates = { 'byte-scan': 0.018, 'stepped-int16-sum': 0.068, 'pcm-level': 19.8 };
 
-export function roadmapCoverage(suites) {
-	const named = new Map(suites.map(suite => [suite.name, suite.cases]));
+// Typed stringify aims at 1.5 times the C reference in floors/json.c. These
+// cycles per message come from an instruction-level simulation of its speed
+// build, so no board reading can meet or miss a limit derived from them.
+// Move the cases into the table above after a board capture of that program.
+const simulatedReferences = {
+	'json:json-encode-32B': 1532, 'json:json-encode-128B': 2045, 'json:json-encode-1024B': 6410,
+	'json:json-encode-escaped': 5063, 'json:json-encode-literal': 1525,
+};
+
+// Stand-alone controls have one image, so their readings are the candidate.
+export function roadmapCoverage(suites, controls = {}) {
+	const named = new Map(Object.entries(controls).map(([name, { cases }]) =>
+		[name, Object.fromEntries(Object.entries(cases).map(([key, row]) => [key, { candidate: row }]))]));
+	for (const suite of suites) named.set(suite.name, suite.cases);
 	const byStage = Object.entries(limits).map(([stage, targets]) => {
 		const rows = Object.entries(targets).map(([id, limit]) => {
 			const [suite, key] = id.split(':');
@@ -67,5 +79,11 @@ export function roadmapCoverage(suites) {
 		else if (Number.isFinite(actualUs) && actualUs > 0)
 			historical.push({ case: key, estimateUs, actualUs, ratio: actualUs / estimateUs, met: actualUs <= 3 * estimateUs });
 	}
-	return { byStage, historical, referenced };
+	const simulated = [];
+	for (const [id, reference] of Object.entries(simulatedReferences)) {
+		const [suite, key] = id.split(':');
+		const actual = named.get(suite)?.[key]?.candidate.cycles;
+		if (Number.isFinite(actual) && actual > 0) simulated.push({ case: id, reference, actual, ratio: actual / reference });
+	}
+	return { byStage, historical, referenced, simulated };
 }

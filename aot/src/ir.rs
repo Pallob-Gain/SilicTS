@@ -445,8 +445,6 @@ impl Program {
             function.bindings.direct_only = direct_only[id];
             function.bindings.discarded_calls = package.aot_discard_calls(id);
             function.bindings.depth_bound = Some(depths[id]);
-            function.bindings.stringify = crate::bindings::stringify_layouts(function,
-                |reg| package.aot_record_layout(id, reg));
             function.releases = package.aot_releases(id).to_vec();
             function.suspensions = package.aot_suspensions(id).to_vec();
             fold_verified_tags(&mut function.blocks, |reg| function.verified_tags[reg]);
@@ -482,6 +480,10 @@ impl Program {
             }
             local_field_positions(function, &program.constants);
             function.fuse_transfers();
+            function.bindings.json_literals = crate::bindings::json_literals(function);
+            function.bindings.json_moves = crate::bindings::json_moves(function);
+            function.bindings.stringify = crate::bindings::stringify_layouts(function,
+                |reg| package.aot_record_layout(id, reg));
         }
         crate::integer::specialize_machine(&mut program);
         Ok(program)
