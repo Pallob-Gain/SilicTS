@@ -66,6 +66,8 @@ For a constant store or a plain copy the compiler proves the destination
 is fresh or restricted to strings. The owner is retained before the old
 owner is released. Transfers and ambiguous overwrites still use the checked
 operation. Only twelve inline bytes or the pointer word are copied.
+An inline text that is not longer than the inline text it replaces needs
+neither a comparison nor the quota check.
 
 A native join reads both operands before changing a slot. A complete match
 keeps the previous destination. Results up to six bytes can live inline.

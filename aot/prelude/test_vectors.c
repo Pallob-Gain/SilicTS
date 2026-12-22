@@ -217,7 +217,21 @@ static void stores(void) {
 	assert(STORE(short_ref, ~0u, 0) == 0 && charge == 7 && owner->header.rc == 1);
 	assert(STORE(heap, ~0u, 0) == 2 && charge == 7 && owner->header.rc == 1);
 	check_join(&out, "he", 2);
+	// An inline text replaces another one without the runtime until it grows.
+	const uvm_sref other = small(text + 3, 2, 2, uvm_fnv1a(SEED, text + 3, 2));
+	const uvm_sref empty = small(text, 0, 0, SEED);
+	const uvm_sref longer = small(text, 3, 3, uvm_fnv1a(SEED, text, 3));
+	assert(STORE(other, 2, 0) == 0 && charge == 7);
+	check_join(&out, "lo", 2);
+	assert(STORE(longer, 3, 0) == 2 && charge == 7);
+	check_join(&out, "lo", 2);
+	assert(uvm_str_store(&charge, &charge, (uint8_t *)&out, &out.payload, ~0u, 0) == 0 && charge == 7);
+	assert(STORE(empty, 0, 0) == 0 && charge == 5);
+	check_join(&out, "", 0);
 	reject_growth = 0;
+	assert(STORE(longer, ~0u, 0) == 0 && charge == 8);
+	check_join(&out, "hel", 3);
+	assert(STORE(short_ref, ~0u, 0) == 0 && charge == 7);
 	assert(STORE(heap, ~0u, 0) == 0 && charge == 10 && owner->header.rc == 2);
 	uvm_sref_release(&heap);
 	charge -= 5;
