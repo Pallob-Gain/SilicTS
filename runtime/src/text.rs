@@ -275,7 +275,7 @@ const fn metrics(text: &str, mut units: u32, mut hash: u32) -> (u32, u32) {
 // Decoded text up to this length fills an inline value, which carries its
 // hash. Longer JSON strings may never become keys, so leave the dependent
 // FNV chain to their first use.
-#[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
+#[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse", feature = "json-stringify"))]
 const JSON_INLINE: usize = 6;
 #[cfg(any(not(target_os = "espidf"), feature = "json-parse", feature = "json-decode", feature = "json-stringify"))]
 #[path = "json_scan.rs"]
