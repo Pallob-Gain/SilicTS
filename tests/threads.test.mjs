@@ -276,6 +276,19 @@ test('joined worker fields preserve their numeric widths through frozen aliases'
 	assert.deepEqual(result.logs,['42 13 30 8','done']);
 });
 
+test('worker results and shared values have the widths of their written or inferred fields', async () => {
+	const result = await run(`
+		const small=await Thread.spawn<{n:u16}>(()=>{let n=0;n+=70000;return {n};}).join();
+		const made=await Thread.spawn(()=>{let n=7;return {n,list:[n,2],deep:{real:7.0},text:'x'};}).join();
+		const {n,list:[first],deep:{real}}=made;
+		const typed=await Thread.spawn<{v:f64}>(()=>({v:7})).join(),{v}=typed;
+		console.log(small.n===u16(4464),small.n*2,n/2,first/2,real/2,typed.v/2,v/2);
+		const shared=new Shared<{v:f64;l:f64[]}>({v:7,l:[7]}),{l}=shared.value;
+		const signal=new Signal<{v:f64}>();signal.signal({v:7});
+		console.log(shared.value.v/2,l[0]/2,(await signal.next()).v/2);console.log('done');`);
+	assert.deepEqual(result.logs, ['true 8928 3 3 3.5 3.5 3.5', '3.5 3.5 3.5', 'done']);
+});
+
 test('nested workers use the child owner for asynchronous joins', async () => {
 	const result = await run(`
 		const parent=Thread.spawn(async()=>{
