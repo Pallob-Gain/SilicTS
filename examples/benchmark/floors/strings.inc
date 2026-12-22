@@ -43,6 +43,7 @@ static uint32_t cycles(void) {
 #endif
 }
 
+// Read CCOUNT after the timer on both ends, as floor.h does.
 static span_t start(void) {
 	span_t t;
 	t.us = micros();
@@ -51,8 +52,9 @@ static span_t start(void) {
 }
 
 static span_t stop(span_t t) {
+	const int64_t end = micros();
 	t.cycles = cycles() - t.cycles;
-	t.us = micros() - t.us;
+	t.us = end - t.us;
 	return t;
 }
 

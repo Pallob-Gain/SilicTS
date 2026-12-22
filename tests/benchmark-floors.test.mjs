@@ -72,6 +72,14 @@ test('reference case lists match the pinned SilicTS sources', () => {
 	assert.deepEqual([...sources.extended.matchAll(/^\tparseDevice\((\d+)\)/gm)].map(match => 28 + Number(match[1])), [32, 128, 1024]);
 });
 
+test('every harness counts one clock read in its cycles, as a SilicTS span does', () => {
+	for (const file of ['floor.h', 'vary.h', 'strings.inc', 'dispatch.inc']) {
+		const lines = readFileSync(join(floors, file), 'utf8').split(/\r?\n/)
+			.filter(line => /= (?:micros|cycles)\(\)/.test(line)).map(line => /(micros|cycles)\(\)/.exec(line)[1]);
+		assert.deepEqual(lines, ['micros', 'cycles', 'micros', 'cycles'], file);
+	}
+});
+
 test('the pcm-level constant is the exact total of the first 64 calls', () => {
 	const bytes = 1024, data = Buffer.alloc(bytes + 64);
 	for (let i = 0; i < data.length; i += 2) data.writeInt16LE(((i * 977) & 0x7fff) - 16384, i);

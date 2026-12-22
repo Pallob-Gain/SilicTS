@@ -67,6 +67,7 @@ typedef struct {
 	uint32_t ticks;
 } span_t;
 
+// Read CCOUNT after the timer on both ends, as floor.h does.
 static span_t start(void) {
 	span_t t;
 	t.us = micros();
@@ -75,8 +76,9 @@ static span_t start(void) {
 }
 
 static span_t stop(span_t t) {
+	const clock_us_t end = micros();
 	t.ticks = cycles() - t.ticks;
-	t.us = micros() - t.us;
+	t.us = end - t.us;
 	return t;
 }
 

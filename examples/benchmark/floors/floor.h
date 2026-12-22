@@ -68,6 +68,8 @@ static inline uint32_t cycles(void) {
 #endif
 }
 
+// Both counts include one clock read, as the span between two SilicTS clock
+// calls does. Read CCOUNT after the timer on both ends.
 static inline span_t start(void) {
 	span_t t;
 	t.us = micros();
@@ -76,8 +78,9 @@ static inline span_t start(void) {
 }
 
 static inline span_t stop(span_t t) {
+	const int64_t end = micros();
 	t.cycles = cycles() - t.cycles;
-	t.us = micros() - t.us;
+	t.us = end - t.us;
 	return t;
 }
 

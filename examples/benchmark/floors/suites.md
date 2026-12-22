@@ -14,6 +14,8 @@ Build with `-O2 -fwrapv -ffp-contract=off`. Do not use fast math. On ESP-IDF sel
 
 A run prints `REFERENCE suite variant` once, then 27 rounds of `BENCH` (microseconds) and, on the board, `CYC` (CCOUNT cycles) per operation, each ended by `ROUNDEND`. The SilicTS suites print no check values, so the ports verify every result themselves and abort on a difference. Rounds 2–26 are used. Desktop runs prove the results only.
 
+SilicTS prints microseconds only, and the report multiplies them by 240. The time between two of its clock calls contains one clock read. `CYC` therefore starts after the first timer call of a port and ends after the second, so it contains one timer call too. Each side pays for its own clock. A SilicTS read of about 280 cycles adds 2 cycles per value to `generator-for-of` and 35 per operation to `map-set-8`, `set-add-8` and `map-keys-next-8`. SilicTS times also carry the 1 µs step of its clock, which is up to 30 cycles per operation in those three rows.
+
 ## Board images
 
 Build in PowerShell. The tool never opens a serial port.

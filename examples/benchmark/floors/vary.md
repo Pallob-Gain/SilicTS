@@ -12,7 +12,7 @@ For each ESP-IDF comparison use [vary.h](vary.h) with exactly one entry below. T
 | C++ with double data and integer counters | [vary.cpp](vary.cpp) | `-std=c++17` |
 | C++ with double data and counters | [vary.cpp](vary.cpp) | `-std=c++17 -DVARY_DOUBLE_COUNTERS` |
 
-Each reference runs 27 rounds. Compare every `CHECK` to the same round of SilicTS before using a sample. Keep rounds 2–26 and compare matching rotations separately. `BENCH` gives microseconds per operation including loop overhead. On ESP32-S3, `CYC` gives cycles per operation from CCOUNT. Desktop builds omit that counter and the inter-round delay. Use them to verify results only.
+Each reference runs 27 rounds. Compare every `CHECK` to the same round of SilicTS before using a sample. Keep rounds 2–26 and compare matching rotations separately. `BENCH` gives microseconds per operation including loop overhead. On ESP32-S3, `CYC` gives cycles per operation from CCOUNT and includes one timer call, as [the suite references](suites.md) do. Desktop builds omit that counter and the inter-round delay. Use them to verify results only.
 
 - A stack operation includes the varying calculation and one push/pop pair. A compiler barrier keeps the pushed value in memory. A register barrier keeps the string index opaque. Each case performs 1,024 operations with input preparation outside the timer.
 - Clock samples include the terminating deadline check. The checksum reports the budget in microseconds. Preemption can affect this sample.
