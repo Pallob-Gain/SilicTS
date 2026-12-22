@@ -29,7 +29,13 @@ const phase: f64 = Math.sin(0.5);
 
 An integer decimal literal normally defaults to `int` and can widen to `i64`. Binary, octal and hexadecimal literals can also infer unsigned types. A decimal point or exponent selects floating point. A floating expression normally uses `f32`. An explicit `f64` operand or destination can select double precision for a supported Math call. Converting an already rounded `f32` result to `f64` cannot restore lost bits.
 
-Give an ambiguous binding a type at its declaration. For example, use `let gain: f32 = 0` when subsequent writes include fractions. When inference cannot choose a single representation, diagnostic 98016 asks for an annotation. A literal compared with a value takes the width of that value. If the width is unknown, for example with a run-time index into `[int, f64]`, diagnostic 98018 rejects an equality test that could never hold, such as `pair[i] === 0.1`. Write `f64(pair[i]) === 0.1`.
+A new list, tuple, record, Map or Set without a written type stores the width that each of its values already has. For `const rows = [{ id, ratio: id / 2.0 }]` with an `int` `id`, each row holds an `int` and an `f32`. Every element of a list shares one type, chosen by the arithmetic rules. The entries of a Map, Set, list of tuples or generator keep their declared widths in every loop, pattern, callback and copy, including `for ([key, value] of table)` and `for await`. A written destination has priority: `const pair: [int, f64] = make(1, 0.1)` creates the tuple with an `f64` slot when `make` is generic. The same rules cover a nested literal without a name, such as `for (const [x, y] of [[id, 0.5], [3, 4]])`, and the new records that a generic function receives. A tuple written `as const` has one type for each slot.
+
+A value can be a number or something else, for example `int | null` or `string | f32`. Its numeric part keeps its width. A name that can refer to two lists or records needs one numeric type for both. If they differ, the compiler reports the alternative or the default that does not match.
+
+An enum member is a constant and takes the type of its destination, like a literal. A variable of the enum type has the first of `i32`, `u32`, `i64` and `u64` that holds every member, or `f32` if a member has a fraction.
+
+Give an ambiguous binding a type at its declaration. For example, use `let gain: f32 = 0` when subsequent writes include fractions. An integer constant that starts a `reduce` with a fractional result is also ambiguous. Write the seed as `0.0` or give the accumulator a type. When inference cannot choose a single representation, diagnostic 98016 asks for an annotation. A literal compared with a value takes the width of that value. If the width is unknown, for example with a run-time index into `[int, f64]`, diagnostic 98018 rejects an equality test that could never hold, such as `pair[i] === 0.1`. Write `f64(pair[i]) === 0.1`. Arithmetic on such a value is rejected at its source position with the request to declare a type or to convert the value.
 
 The compiler can keep an accumulator in integer form when it can prove the element width. A missing item still needs a fallback or a presence check.
 
@@ -51,6 +57,16 @@ Here the accumulator stays `int`. An ambiguous mix of integers and fractions nee
 - An implicit integer conversion wraps at the destination width. Implicit floating-to-integer conversion truncates and clamps to the target range, with NaN converted to zero. Numeric conversions can produce diagnostics even when the result is well-defined.
 - Use `u8(x)` for a checked conversion, `u8.tryFrom(x)` for a fallible conversion, `u8.wrap(x)` for a deliberate wrap or `u8.saturate(x)` to clamp. The same operations are available on other integer types.
 - For shifts, the promoted left operand determines the result width. Comparisons of signed, unsigned and floating values follow the [numeric rules](plans/design/numeric/spec.md).
+
+## JavaScript modules
+
+A plain JavaScript module has one numeric type, `f64`, and gives the same results as in Node. The compiler converts a machine number where the JavaScript code reads it. This covers a string length, a typed array element, an array index passed to a callback and a value that TypeScript code passes in. In the other direction the rules of JavaScript apply: a store into a typed array wraps or rounds as that array requires, bitwise operators use 32 bits, and an index or string position is converted by the built-in method.
+
+The counter of a loop such as `for (let i = 0; i < list.length; i++)` is an `i32` in the compiled program if nothing else writes it. Loops that start at `list.length - 1` and count down to a constant work the same way. The results do not change.
+
+A container that TypeScript passes to JavaScript keeps its declared element type. An `int[]` still holds integers after `list[0] = 0.5` in JavaScript, and a `Set<int>` compares an `int`. A list that JavaScript creates itself, for example with `list.slice()` or `[...list]`, holds `f64` values. A list with a written machine type cannot be passed as `number[]`. Give the parameter the type `int[]` in its JSDoc comment.
+
+Types come from inference and JSDoc comments. A value without a known type is rejected as `any`. A generator needs a complete `@returns {Generator<number, void, undefined>}` comment. A class can create its fields by assignment in the constructor (see [classes](classes-guide.md)).
 
 ## Reading numeric text
 

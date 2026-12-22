@@ -5,6 +5,7 @@ import { filterBigIntDiagnostics } from './bigint-comparisons.mjs';
 import { installMachineDeclarations } from './numeric-representation.mjs';
 import { inSdkDirectory, selectSdk } from './sdk-selection.mjs';
 import { installExceptionTypeProjection } from './exception-types.mjs';
+import { scriptProgram } from './script-numbers.mjs';
 import { createBuiltinRegistry, rejectTrustedOverrides } from './builtins.mjs';
 import { BindingRegistry } from './bindings.mjs';
 import { installedLibraries, machineLibraryFiles, projectDirectory } from './libraries.mjs';
@@ -54,7 +55,7 @@ export function checkProject(configFile, { sdkOnly = false, virtualFiles = new M
 		entryFile ? [path.resolve(entryFile), ...parsed.fileNames.filter(name => ts.isDeclarationFileName(name))] : parsed.fileNames;
 	// Projects that list only their entry still need the compiler-owned globals.
 	const standard = [path.join(sdk, 'lib/silicts.d.ts'), path.join(sdk, 'primitives.d.ts')];
-	const program = ts.createProgram([...roots, ...standard], options, host);
+	const program = scriptProgram(ts.createProgram([...roots, ...standard], options, host), options, host);
 	const raw = ts.getPreEmitDiagnostics(program);
 	const ordinary = numerics === 'machine' ? filterBigIntDiagnostics(program, raw) : raw;
 	if (ordinary.length && program.getSyntacticDiagnostics().length) return ordinary;
@@ -70,6 +71,7 @@ export function checkProject(configFile, { sdkOnly = false, virtualFiles = new M
 	const diagnostics = ordinary.length ? ordinary : validateSoundTypes(program, {
 		...sound, machineReport: report?.kinds ? report : undefined,
 	});
+	report?.release?.();
 	onReport?.(program, report);
 	return diagnostics.concat(report?.diagnostics ?? []);
 }

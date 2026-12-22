@@ -1,0 +1,309 @@
+// SilicTS plain JavaScript modules against Node. Project license not selected.
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import test from 'node:test';
+import ts from 'typescript';
+import { compareTyped } from './typed-executors.mjs';
+
+// JavaScript has one numeric type. The same module must give the same text
+// in Node, although every length, index and stored element is a machine
+// number here. Each row is a module and what a TypeScript program does with
+// it: one value to print, or statements.
+const S = '/** @param {string} s */ export ', L = '/** @param {number[]} a */ export ', X = '/** @param {number} x */ export ';
+const T = '/** @param {string[]} a */ export ', I = '/** @param {int[]} a */ export ', B = '/** @param {Uint8Array} b */ export ';
+const modules = [
+	['reads, arithmetic and text', [
+		[S + 'function f(s) { return s.length + 1; }',
+			"f('abc')"],
+		[S + 'function f(s) { return s.charCodeAt(0) / 2; }',
+			"f('abc')"],
+		[S + 'function f(s) { return s.slice(0, 1) + s.slice(-1) + s.slice(1.7) + s.substring(NaN, 2); }',
+			"f('abc')"],
+		[S + 'function f(s) { return `${s.length} ${s.length / 2} ${s.indexOf("c")}`; }',
+			"f('abc')"],
+		[S + 'function f(s) { switch (s.length) { case 1: return "one"; case 3: return "three"; default: return "none"; } }',
+			"f('abc') + f('a') + f('')"],
+		[S + 'function f(s) { switch (s.length / 2) { case s.length - 1.5: return "x"; case 0.5: return "half"; default: return "none"; } }',
+			"f('abc') + f('a') + f('')"],
+		[S + 'function f(s) { const n = s.length > 2 ? s.length : 0.5; return n / 2; }',
+			"f('abc') + f('a')"],
+		[S + 'function f(s) { return Math.max(s.length, 2.5) / 2 + Math.floor(s.length / 2) + Math.min(s.length, 1) + Math.abs(-s.length) + Math.sqrt(s.length); }',
+			"f('abc')"],
+		[S + 'function f(s) { return `${s.length === 3} ${s.length == 3} ${s.length !== 3} ${s.length > 2.5} ${s.length <= 2} ${2 < s.length} ${s.length === s.length}`; }',
+			"f('abc')"],
+		[S + 'function f(s) { return String.fromCharCode(s.charCodeAt(0) + 1, 66) + "x".repeat(s.length) + "x".repeat(2.9); }',
+			"f('abc')"],
+		[S + 'function f(s) { return typeof s.length + typeof s; }',
+			"f('abc')"],
+		[S + 'function f(s) { return parseInt(s, 10) / 2 + Number("3") / 2 + parseFloat("1.5"); }',
+			"f('15')"],
+		[S + 'function f(s) { const d = new Date(86400000 + s.length); return d.getTime() / 2 + " " + d.getUTCDate() / 4; }',
+			"f('15')"],
+		[S + 'function f(s) { let r = ""; r += s.length; r = r + s.length + 1; return r + (s.length + 1); }',
+			"f('15')"],
+		[S + 'function f(s) { let i = s.length; let r = 0; while (i--) r += i / 2; do { r++; } while (r < s.length); return r; }',
+			"f('abcd')"],
+		[S + 'function f(s) { let n = 0; outer: for (let i = 0; i < s.length; i++) for (let j = 0; j < s.length; j++) { if (j > i) continue outer; n += j / 2; } return n; }',
+			"f('abcd')"],
+		[S + 'function f(s) { const v = s.length > 2 ? s.length : "none"; return typeof v === "number" ? v / 2 : v; }',
+			"f('abc') + f('a')"],
+		[S + 'function f(s) { let a, b; for (a = 0, b = s.length; a < b; a++, b--); return a / 2 + b; }',
+			"f('abcde')"],
+		[S + 'function f(s) { let n = s.length ** 2; n **= 0.5; return n / 2 + 2 ** -1 + (s.length % 2) + -s.length % 2; }',
+			"f('abcde')"],
+		[S + 'function f(s) { const z = -(s.length - s.length); return 1 / z + " " + Math.max(-0, 0) + " " + (0 === z); }',
+			"f('abcde')"],
+		[S + 'function f(s) { const n = parseInt(s, 10); return `${n === n} ${isNaN(n)} ${n | 0} ${NaN} ${-Infinity} ${Number.isFinite(1 / 0)} ${s.length / 0}`; }',
+			"f('abcde')"],
+		[X + 'function f(x) { return `${Math.round(x)} ${Math.trunc(-x)} ${Math.sign(-x)} ${Math.ceil(x)} ${Math.pow(x, 2)} ${Math.min(x, 1, -0.5)}`; }',
+			'f(2.5)'],
+		[S + 'function f(s) { const n = s.length; switch (true) { case n > 2.5: return "big"; case n > 1: return "mid"; default: return "small"; } }',
+			"f('abc') + f('ab') + f('')"],
+		[S + 'function f(s) { switch (s.length / 10) { case 0.1: return "a"; case 0.2: return "b"; case 0.3: return "c"; default: return "d"; } }',
+			"f('abc') + f('ab') + f('a') + f('')"],
+		[S + 'function f(s) { return BigInt(s.length) * 3n + "" + Number(5n) / 2; }',
+			"f('abc')"],
+		[S + 'function f(s) { let r = 0; const re = /a/g; let m; while ((m = re.exec(s)) !== null) r += m.index / 2 + re.lastIndex / 4; return r + s.search(/b/) / 2; }',
+			"f('aabaa')"],
+	]],
+	['typed arrays and bit operations', [
+		[S + 'function f(s) { const b = new Uint8Array(4); b[0] = 300.7; b[1] = -1; b[2] += 1.7; b[3]++; b[3] = b[3] / 2; return b[0] / 8 + " " + b[1] + " " + b[2] + " " + b[3]; }',
+			"f('abc')"],
+		[S + 'function f(s) { const b = new Uint8Array([200, 100]); let t = 0; for (const c of b) t += c / 2; for (let c of b) { c += 0.5; t += c; } return t; }',
+			"f('abc')"],
+		[S + 'function f(s) { const { length } = s; const [a, b] = new Uint8Array([5, 7]); return length / 2 + a / 2 + b; }',
+			"f('abc')"],
+		[S + 'function f(s) { let n = s.length; n <<= 30; n |= 1; n ^= 5; return n + " " + (~s.length) + " " + (s.length >>> 1) + " " + (-s.length >>> 0) + " " + (s.length & 1); }',
+			"f('abc') + f('a') + f('')"],
+		[X + 'function f(x) { const a = new Float32Array(2); a[0] = x; a[1] = a[0] + 1; const v = a[0]; return v + " " + a[1] / 2; }',
+			'f(0.1)'],
+		[X + 'function f(x) { const v = new DataView(new ArrayBuffer(16)); v.setInt16(0, x); v.setUint8(2, 300); v.setFloat32(4, 0.1); v.setUint32(8, -1, true); return v.getInt16(0) / 2 + " " + v.getUint8(2) + " " + v.getFloat32(4) + " " + v.getUint32(8) + " " + v.byteLength / 3; }',
+			'f(-7)'],
+		[X + 'function f(x) { const b = new Uint8Array(1); const y = b[0] = 300.5; return y + " " + b[0]; }',
+			'f(-7)'],
+		[X + 'function f(x) { const b = new Uint8Array(2); b[0] = 255; const y = b[0]++; const z = ++b[1]; b[0]--; return y / 2 + " " + z / 2 + " " + b[0] + " " + (b[0] -= 256); }',
+			'f(-7)'],
+		[S + 'function f(s) { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0; return h >>> 0; }',
+			"f('hello world')"],
+		[S + 'function f(s) { let h = 0x811c9dc5; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 0x01000193); } return (h >>> 0) + " " + Math.clz32(h) + " " + Math.clz32(-0.5); }',
+			"f('hello world')"],
+		[B + 'function f(b) { let c = ~0; for (const x of b) { c ^= x; for (let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0xedb88320 : c >>> 1; } return ~c >>> 0; }',
+			'f(new Uint8Array([49, 50, 51]))'],
+		['const T = new Uint32Array(256); for (let i = 0; i < 256; i++) { let c = i; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; T[i] = c; }\n/** @param {Uint8Array} b */\nexport function f(b) { let c = -1; for (let i = 0; i < b.length; i++) c = T[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ -1) >>> 0; }',
+			'f(new Uint8Array([49, 50, 51]))'],
+		[S + 'function f(s) { const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; let r = ""; for (let i = 0; i < s.length; i += 3) { const a = s.charCodeAt(i), b = i + 1 < s.length ? s.charCodeAt(i + 1) : 0, c = i + 2 < s.length ? s.charCodeAt(i + 2) : 0; r += A[a >> 2] + A[(a & 3) << 4 | b >> 4] + (i + 1 < s.length ? A[(b & 15) << 2 | c >> 6] : "=") + (i + 2 < s.length ? A[c & 63] : "="); } return r; }',
+			"f('hello')"],
+		[X + 'function f(x) { const v = new Int32Array(2); v[0] = x; v[1] = -x; v[0] += 0.5; const w = new Uint16Array(1); w[0] = -1; w[0]++; const z = new Int8Array(1); z[0] = 200; return `${v[0]} ${v[1]} ${w[0]} ${z[0]} ${v[0] / 3}`; }',
+			'f(4294967299.7)'],
+		[X + 'function f(x) { const v = new Uint8ClampedArray(3); v[0] = x; v[1] = -x; v[2] = 1.5; v[2] += 1; const y = v[0] = 300; return `${v[0]} ${v[1]} ${v[2]} ${y}`; }',
+			'f(255.7)'],
+		[X + 'function f(x) { const v = new Float64Array(3); v[0] = x; v[1] = v[0] / 3; v[2]++; return `${v[0]} ${v[1]} ${v[2]}`; }',
+			'f(0.1)'],
+		['export function f() { const v = new Uint8Array([300.7, -1, 2]); const w = new Int16Array([40000]); const x = new Float32Array([0.1]); return `${v[0]} ${v[1]} ${v[2]} ${w[0]} ${x[0]}`; }',
+			'f()'],
+		[L + 'function f(a) { const v = new Uint8Array(a); const w = new Int16Array(a); v.set([999], 1); return `${v[0]} ${v[1]} ${w[0]} ${v.length / 2}`; }',
+			'f([300.7, -1])'],
+		['export function f() { const v = new Uint8Array(3).fill(300); v.fill(-1, 1, 2); return `${v[0]} ${v[1]} ${v[2]}`; }',
+			'f()'],
+	]],
+	['lists, records, maps and sets', [
+		[L + 'function f(a) { let n = 0; for (let i = 0; i < a.length; i++) n += i; return n; }',
+			'f([1,2,3,4])'],
+		[L + 'function f(a) { return a.map((v, i) => i / 2).join(" "); }',
+			'f([1,2,3,4])'],
+		[S + 'function f(s) {\n/** @type {Map<string, number>} */\nconst m = new Map(); for (const c of s) m.set(c, (m.get(c) ?? 0) + 1); let r = ""; for (const [k, v] of m) r += k + v / 2; return r + m.size / 2; }',
+			"f('abca')"],
+		[S + 'function f(s) { const m = new Map([["a", s.length]]); m.set("b", 0.5); return (m.get("a") ?? 0) / 2 + (m.get("b") ?? 0); }',
+			"f('abc')"],
+		[S + 'function f(s) { const m = new Set([s.length, 0.5]); m.add(7); let t = 0; for (const v of m) t += v / 2; return t + " " + m.has(3) + m.has(0.5) + m.size / 2; }',
+			"f('abc')"],
+		[S + 'function f(s) { return JSON.stringify({ n: s.length, h: s.length / 2, a: [s.length, 1.5] }); }',
+			"f('abc')"],
+		[S + 'function f(s) { const a = [s.length, 1]; a.push(0.5); a[0] /= 2; return a[0] + a[1] + a[2] + a.length / 2; }',
+			"f('abc')"],
+		[S + 'function f(s) { const o = { n: s.length }; o.n /= 2; o.n++; return o.n; }',
+			"f('abc')"],
+		[S + 'function f(s) { return { n: s.length, a: [s.length] }; }',
+			"const o = f('abc'); console.log('' + o.n / 2 + ' ' + o.a[0] / 2);"],
+		[S + 'function f(s) { return s.split(" ").map(w => w.length); }',
+			"const o = f('ab cde'); console.log('' + o[1] / 2);"],
+		[L + 'function f(a) { const v = a.at(-1); if (v === undefined) return -1; return v / 2 + (a.at(9) ?? 0.5); }',
+			'f([1, 3]) + f([])'],
+		[S + 'function f(s) { let r = 0; for (const [i, w] of s.split(" ").entries()) r += i / 2 + w.length; return r; }',
+			"f('ab c d')"],
+		[L + 'function f(a) { return a.push(0.5) / 2 + a.splice(0, 1).length / 4 + a.length / 8; }',
+			'f([1, 2, 3])'],
+		[T + 'function f(a) { return a.map((w, i) => { i += 0.5; i++; return i; }).join(); }',
+			"f(['a', 'b'])"],
+		[I + 'function f(a) { let t = 0; for (let i = 0; i < a.length; i++) t += a[i] / 2; const b = a.slice(); b[0] = 0.5; const c = [...a, 0.25]; c[0] += 0.5; return t + " " + b[0] + " " + a[0] + " " + c.join("|"); }',
+			'const a: int[] = [1, 2, 3]; console.log(f(a));'],
+		['/** @param {Map<string, int>} m */ export function f(m) { let t = 0; for (const [k, v] of m) t += v / 2; for (const v of m.values()) t += v / 4; m.forEach((v, k) => { t += v / 8; }); m.set("z", t * 0 + 7); return t + (m.get("z") ?? 0) / 2; }',
+			"f(new Map<string, int>([['a', 3], ['b', 4]]))"],
+		[T + 'function f(a) { return `${a.some((x, i) => i / 2 > 0.4)} ${a.every(x => x.length > 0.5)} ${a.findIndex(x => x.length === 2)} ${a.filter((x, i) => i % 2 === 0).length / 2}`; }',
+			"f(['aaa', 'b', 'cc'])"],
+		[S + 'function f(s) { let r = 0; for (const c of s) r += c.charCodeAt(0) / 2; for (const [i, c] of [...s].entries()) r += i / 2; return r; }',
+			"f('ab')"],
+		['/** @param {{ s: string, n?: number }} o */ export function f({ s, n = s.length }) { n /= 2; return n + s.length / 4; }',
+			"f({ s: 'abc' })"],
+		['/** @param {{ s: string, n: int }} o */ export function f({ s, n }) { n /= 2; return n + s.length / 4; }',
+			"f({ s: 'abc', n: 5 })"],
+		[L + 'function f(...a) { return a.length / 2 + a[0] / 2; }',
+			'f(5, 6, 7)'],
+		[L + 'function f(a) { const g = (/** @type {number[]} */ ...b) => b.length / 2 + b[1]; return g(...a) + g(1, ...a, a.length); }',
+			'f([5, 6, 7.5])'],
+		[S + 'function f(s) {\n/** @type {[string, number][]} */\nconst a = [["a", s.length], ["b", 0.5]]; let r = ""; for (const [k, v] of a) r += k + v / 2; return r; }',
+			"f('abc')"],
+		['/** @param {{ n: int }} o */ export function f(o) { o.n += 2; o.n++; o.n = o.n * 3; const y = o.n = 7; return y / 2 + o.n / 2; }',
+			"const o: { n: int } = { n: 3 }; console.log('' + f(o) + o.n);"],
+		[I + 'function f(a) { return `${a.includes(2.5)} ${a.includes(2)} ${a.indexOf(3) / 2}`; }',
+			'const a: int[] = [1, 2, 3]; console.log(f(a));'],
+		[I + 'function f(a) { const v = a.pop(); const w = a.shift() ?? 0; return (v ?? 0) / 2 + w / 2 + a.length / 4; }',
+			"const a: int[] = [1, 2, 3]; console.log('' + f(a));"],
+		['/** @param {{ kind: 1, a: int } | { kind: 2, b: int }} o */ export function f(o) { if (o.kind === 1) return o.a / 2; return o.b / 4; }',
+			'f({ kind: 1, a: 3 }) + f({ kind: 2, b: 3 })'],
+		['/** @param {{ n?: int, m: int | null }} o */ export function f(o) { if (o.n !== undefined && o.m !== null) return o.n / 2 + o.m / 2; return (o.n ?? 0.5) + (o.m || 0.25); }',
+			"f({ n: 3, m: 4 }) + ' ' + f({ m: null }) + ' ' + f({ n: 1, m: 0 })"],
+	]],
+	['classes, closures, generators and promises', [
+		['export class C { constructor() { this.n = 0; } inc() { this.n += 0.5; return this.n; } }',
+			"const c = new C(); c.inc(); console.log('' + c.inc() + ' ' + c.n / 4);"],
+		['export class C { n = 0;\n/** @param {string} s */\nadd(s) { this.n += s.length / 2; return this.n; } }',
+			"const c = new C(); c.add('abc'); console.log('' + c.add('a') + ' ' + c.n / 4);"],
+		['/** @param {string} s @param {number} n */ export function f(s, n = s.length) { return n / 2; }',
+			"f('abc') + f('abc', 7)"],
+		[S + 'function f(s) { let n = s.length; const g = () => { n /= 2; return n; }; g(); return g(); }',
+			"f('abc')"],
+		[S + 'async function f(s) { const n = s.length; await Promise.resolve(); return n / 2; }',
+			"await f('abc')"],
+		['/** @param {string} [s] */ export function f(s) { const n = s?.length; if (n === undefined) return "none"; return n / 2 + " " + (s?.length ?? 9) / 2; }',
+			"f('abc') + f()"],
+		['/** @param {number[]} a @param {(v: number) => number} g */ export function f(a, g) { let t = 0; for (const v of a) t += g(v); return t; }',
+			'f([1, 2], v => v / 4)'],
+		['export const n = "abc".length; export const h = n / 2; export let c = 0; export function f() { c += n / 2; return c; }',
+			"console.log('' + f() + f() + n / 2 + h);"],
+		['/** @param {int} n */ export function f(n) { n /= 2; n += 0.25; const g = () => ++n; return g() + n; }',
+			'f(5)'],
+		['export class C {\n/** @type {number[]} */\nitems = []; get size() { return this.items.length; } set first(/** @type {number} */ v) { this.items[0] = v; } static make() { return new C(); } }',
+			"const c = C.make(); c.first = 3.5; console.log('' + c.size / 2 + ' ' + c.items[0]);"],
+		['export function f() { let n = "abc".length; return { up() { n += 0.5; return n; }, get value() { return n / 2; } }; }',
+			"const c = f(); c.up(); console.log('' + c.up() + ' ' + c.value);"],
+		[T + 'async function f(a) { let t = 0; for (const s of a) { t += (await g(s)) / 2; } return t; }\n/** @param {string} s */\nasync function g(s) { return s.length; }',
+			"await f(['abc', 'de'])"],
+		[T + 'async function f(a) { const n = await Promise.all(a.map(async s => s.length)); return n[0] / 2 + n.length / 4; }',
+			"await f(['abc', 'de'])"],
+		['/** @param {string} a */ export function f(a) { return Promise.resolve(a.length).then(n => n / 2); }',
+			"await f('abc')"],
+		['/** @param {string} s @returns {Generator<number, void, undefined>} */ export function* f(s) { for (let i = 0; i < s.length; i++) yield i / 2; yield s.length; }',
+			"let r = ''; for (const v of f('abc')) r += ' ' + v / 2; console.log(r);"],
+		['/** @param {string} s @returns {Generator<[string, number], void, undefined>} */ export function* f(s) { for (let i = 0; i < s.length; i++) yield [s[i], i]; }',
+			"let r = ''; for (const [k, v] of f('abc')) r += k + v / 2; console.log(r);"],
+		[S + 'function f(s) { let n = 0; n ||= s.length; let m = 5; m &&= s.length / 2; return n / 2 + m; }',
+			"f('abc')"],
+		['/** @param {u64} a */ export function f(a) { return a / 2 + 0.5; }',
+			'f(3)'],
+		['/** @param {f32} a */ export function f(a) { a += 0.5; return a / 2; }',
+			'f(0.25)'],
+		[T + 'async function f(a) { const l = a.map(async s => s.length); const n = await l[0]; return n / 2 + l.length / 4; }',
+			"await f(['abc', 'de'])"],
+		[T + 'async function f(a) { const n = await Promise.all(a.map(async s => { return s.length; })); return n[0] / 2 + n.length / 4; }',
+			"await f(['abc', 'de'])"],
+		[T + 'async function f(a) { const [n, m] = await Promise.all([Promise.resolve(a.length), a[0].length]); return n / 4 + m / 2; }',
+			"await f(['abc', 'de'])"],
+		[T + 'async function f(a) { let t = 0; for await (const n of a.map(async s => s.length)) t += n / 2; for await (const n of [Promise.resolve(a.length)]) t += n / 4; return t; }',
+			"await f(['abc', 'de'])"],
+	]],
+];
+
+function program(rows) {
+	const files = {}, imports = [], bodies = [];
+	for (const [i, [library, use]] of rows.entries()) {
+		const names = [...library.matchAll(/export (?:async )?(?:function\*?|class|const|let) (\w+)/g)].map(match => match[1]);
+		const main = use.replace(/\b[a-zA-Z]\b(?!')/g, name => names.includes(name) ? name + i : name);
+		files[`m${i}.js`] = library;
+		imports.push(`import { ${names.map(name => `${name} as ${name}${i}`).join(', ')} } from './m${i}.js';`);
+		bodies.push(`async function run${i}(): Promise<void> { ${main.endsWith(';') ? main : `console.log('${i} ' + ${main});`} }`);
+	}
+	const calls = rows.map((_, i) => `await run${i}();`).join(' ');
+	return { source: `${imports.join('\n')}\n${bodies.join('\n')}\nasync function run(): Promise<void> { ${calls} }\nrun().catch((error: Error) => console.log(error.message));`, files };
+}
+
+async function inNode(t, { source, files }) {
+	await mkdir(resolve('out'), { recursive: true });
+	const dir = await mkdtemp(resolve('out', 'numeric-scripts-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	await writeFile(join(dir, 'package.json'), '{ "type": "module" }');
+	for (const [name, text] of Object.entries(files)) await writeFile(join(dir, name), text);
+	await writeFile(join(dir, 'main.js'), ts.transpile(source, { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext }));
+	return execFileSync(process.execPath, [join(dir, 'main.js')], { encoding: 'utf8' }).trimEnd().split('\n');
+}
+
+for (const [name, rows] of modules) test(`JavaScript ${name} give the results of Node`, async t => {
+	const app = program(rows);
+	return compareTyped(t, app, await inNode(t, app), () => {});
+});
+
+// A counter that its test bounds by a length is an i32 in the program. Every other read
+// of it is a JavaScript number, whatever the body of the loop does.
+const loops = [
+	'let t = 0; for (let i = 0, n = a.length; i < n; i++) { t += a[i] + n / 2; } add(t);',
+	'const n = b.length; for (let i = 0; i < n; ++i) add(b[i] / n + i / 4);',
+	'for (let i = 0; i < a.length && a[i] < 2; i++) add(i / 2);',
+	'for (let i = 0; i < a.length || i < 6; i++) add(i / 2);',
+	'for (let i = 0, j = a.length - 1; i < a.length; i++, j--) add(a[i] * 10 + a[j] + j / 2);',
+	'for (let i = 0, j = a.length - 1; i < j; i++, j--) add(a[i] * 10 + a[j] + j / 2);',
+	'for (let i = a.length - 1; i >= 0; i--) add(a[i] + i / 2);',
+	'const e = new Uint8Array(0); for (let i = e.length - 5; i >= 0; i--) add(i); for (let i = 9; i >= 4; i--) add(i / 2);',
+	'for (let i = 0; i < a.length; i++) { if (i === 1) i += 0.5; add(i); }',
+	'for (let i = 0; i < a.length; i++) { if (i === 1) continue; add(i / 2); }',
+	'\n/** @type {(() => number)[]} */ const fs = []; for (let i = 0; i < a.length; i++) fs.push(() => i / 2); for (const g of fs) add(g());',
+	'for (let i = 0; i < a.length; i++) { const g = () => { i += 0.25; }; g(); add(i); }',
+	'for (let i = 0; i < a.length; i++) for (let j = 0; j < b.length; j++) add(a[i] * b[j] + i / (j + 1));',
+	'for (let i = 0; i < a.length; i++) for (let j = i; j < b.length; j++) add(i / 2 + j / 2);',
+	'for (let i = 0; i < a.length - 1; i++) add(a[i + 1] - a[i]); for (let i = 1; i < a.length; i++) add(a[i] - a[i - 1]);',
+	'for (let i = 0; i < b.length; i++) b[i] = i * 100.7; for (const x of b) add(x);',
+	'for (let i = 0; i < a.length; i++) a[i] = i; for (const x of a) add(x / 2); a[0] = 0.5; add(a[0]);',
+	'for (let i = 0; i < b.length; i++) b[i] += i / 2; for (let i = 0; i < b.length; i++) b[i]++; for (const x of b) add(x);',
+	'for (let i = 0; i < s.length; i++) add(s.charCodeAt(i) / 2 + (s[i] === "b" ? 0.5 : 0));',
+	'let r = ""; for (let i = 0; i < s.length; i++) r += s[i] + i + `${i / 2}`; add(r.length / 2);',
+	'for (let i = 0; i < a.length; i++) { if (a.length < 8) a.push(i / 2); add(a[i]); }',
+	'const o = { 0: "x", 1: "y" }; for (let i = 0; i < 2; i++) add(i in o ? i / 2 : -1);',
+	'const m = new Map([[0, 0.5], [1, 7]]); for (let i = 0; i < m.size; i++) add((m.get(i) ?? 0) / 2);',
+	'const m = new Set([0, 0.5, 2]); for (let i = 0; i < a.length; i++) add(m.has(i) ? i / 2 : m.has(i / 2) ? -1 : -2);',
+	'const half = (/** @type {number} */ x) => { x /= 2; return x; }; for (let i = 0; i < a.length; i++) add(half(i));',
+	'for (let i = 0; i < a.length; i++) { let j = i; j += 0.5; add(j); const { k } = { k: i }; add(k / 2); const [l] = [i]; add(l / 4); }',
+	'for (let i = 0; i < b.length; i++) add((i << 30) + (i >>> 1) + (~i) + (i & 1) + -i / 2 + (i ** 2) + i % 2);',
+	'for (let i = 0; i < a.length; i++) { add(1 / (i * -1)); add(1 / -i); }',
+	'for (let i = 0; i < a.length; i++) { if (i) add(i / 2); add(i ? 1 : 0); add(i || 0.5); add(i && 0.25); }',
+	'for (let i = 0; i < a.length; i++) { if (i < a[i] / 2) add(i); if (i === a.length - 1) add(-1); if (i == 1.0) add(-2); if (a[i] > i) add(-3); }',
+	'for (let i = 0; i < a.length; i++) switch (i) { case 0: add(0.5); break; case a.length - 1: add(9); break; default: add(i / 2); }',
+	'for (let i = 0; i < s.length; i++) add(s.slice(i, i + 2).length / 2 + b.subarray(i).length / 2 + s.indexOf("c", i) / 2);',
+	'for (let i = 0; i < a.length; i++) add(Math.max(i, 1.5) + Math.sqrt(i) + Math.floor(i / 2) + Math.min(i, 1) / 2);',
+	'for (let i = 0; i < a.length; i++) { const n = b.length; for (let j = 0; j < n; j++) add(b[j] / 2); }',
+	'const n = a.length; let m = n; m /= 2; add(m); for (let i = 0; i < n; i++) { add(n / 2); add((n - i) / 2); }',
+	'let n = a.length; for (let i = 0; i < n; i++) { n -= 0.5; add(i / 2 + n); }',
+	'const n = a.length; for (let i = 0; i < n; i++) add(i < n / 2 ? i / 2 : (n > 2 ? n : 0.5) / 4);',
+	'const i32 = 0.5; for (let i = 0; i < a.length; i++) add(i / 2 + i32);',
+	'outer: for (let i = 0; i < a.length; i++) { for (let j = 0; j < b.length; j++) { if (j > i) continue outer; if (i === 2) break outer; add(i / 2 + j / 2); } }',
+	'const l = [...a, ...b]; for (let i = 0; i < l.length; i++) l[i] /= 2; for (let i = 0; i < l.length; i++) add(l[i]);',
+	'for (let i = 0; i < b.length; i++) add((b.at(i + 2) ?? 0.5) / 2);',
+	'for (let i = 0; i < 1; i++) add(JSON.stringify({ i, n: [i, a.length] })?.length ?? 0); for (let i = 0; i < a.length; i++) add(JSON.stringify({ i, n: [i, 0.5] })?.length ?? 0);',
+	'const c = new Float32Array(a.length); for (let i = 0; i < c.length; i++) c[i] = i / 3; for (let i = 0; i < c.length; i++) add(c[i] * 2);',
+	'const d = new DataView(new ArrayBuffer(8)); for (let i = 0; i < d.byteLength; i++) d.setUint8(i, i * 40.5); add(d.getUint16(1) / 2); add(d.byteLength / 3);',
+];
+
+test('JavaScript counted loops give the results of Node', async t => {
+	const app = program(loops.map(body => ['/** @param {number[]} a @param {Uint8Array} b @param {string} s */ export function f(a, b, s) {\n/** @type {number[]} */ const out = []; const add = (/** @type {number} */ x) => { out.push(x); }; ' +
+		body + ' return out.map(x => "" + x).join(" "); }', "f([1, 2.5, 7, 0.5], new Uint8Array([9, 250, 3]), 'abcd')"]));
+	return compareTyped(t, app, await inNode(t, app), () => {});
+});
+
+test('a JavaScript loop over bytes reads them with a native index', t => compareTyped(t, {
+	source: "import { f } from './sum.js'; console.log(String(f(new Uint8Array([9, 250, 3]))));",
+	files: { 'sum.js': '/** @param {Uint8Array} b */ export function f(b) { let t = 0; for (let i = 0, n = b.length; i < n; i++) t = (t + b[i]) | 0; return t; }' },
+}, ['262'], ir => {
+	const [body] = ir.match(/^define i32 @uvm_aot_fn_1\([\s\S]*?^}/m);
+	assert.match(body, /^strip_\d+:/m);
+	assert.doesNotMatch(body, /fcmp o?[lg][te] double/);
+}));

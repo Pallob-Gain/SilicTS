@@ -1,3 +1,4 @@
+import { scriptProgram } from './script-numbers.mjs';
 import { installExceptionTypeProjection, projectedCatchBinding, isProjectedCatchStatement } from './exception-types.mjs';
 import { GeneratorLanguage } from './generators.mjs';
 // uVM prototype compiler. A project license has not yet been selected.
@@ -158,7 +159,7 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 	const sdkFiles = ts.sys.readDirectory(sdkDirectory, ['.d.ts']).filter(file =>
 		path.dirname(path.resolve(file)) === sdkDirectory ||
 		['lib/silicts.d.ts', 'hardware/definitions.d.ts'].includes(path.relative(sdkDirectory, file).replaceAll('\\', '/')));
-	const program = ts.createProgram([fileName, ...sdkFiles], options, host);
+	const program = scriptProgram(ts.createProgram([fileName, ...sdkFiles], options, host), options, host);
 	const diagnostics = filterBigIntDiagnostics(program, ts.getPreEmitDiagnostics(program));
 	// Include machine diagnostics alongside TypeScript semantic errors.
 	if (diagnostics.length && program.getSyntacticDiagnostics().length)
@@ -191,6 +192,7 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 		numerics, machineReport: report,
 		primitiveFile: path.join(sdkDirectory, 'primitives.d.ts'), trustedIntrinsics: compiler.builtins.intrinsics,
 	});
+	report.release?.();
 	for (const diagnostic of numeric)
 		if (diagnostic.category === ts.DiagnosticCategory.Error) soundDiagnostics.push(diagnostic);
 	if (soundDiagnostics.length) throwSourceDiagnostics(soundDiagnostics);
@@ -933,7 +935,13 @@ class BootstrapCompiler extends Compiler {
 		pruneLoweredProgram(this);
 		// An access helper can lose its last call here.
 		if (directProperties(this)) pruneLoweredProgram(this);
-		allocateRegisters(this);
+		try { allocateRegisters(this); } catch (error) {
+			// The proof found a width that the source rules did not. Name the
+			// expression instead of the instruction.
+			const at = error.operand && this.sourceMap?.nearest(error.operand.id, error.operand.pc);
+			if (!at) throw error;
+			throw new Error(`${at.path}:${at.line}:${at.column}: The numeric type of an operand is not known here. Declare the type of the variable, record or callback that supplies it, or convert the value first`, { cause: error });
+		}
 		return encodePackage(this);
 	}
 	component(declaration) { this.components.render(declaration); }

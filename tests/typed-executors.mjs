@@ -36,7 +36,8 @@ export async function compareTyped(t, fixture, expected, inspect, trap, afterBud
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const input = join(dir, 'app.uvm'), emitIr = join(dir, 'app.ll');
 	const output = join(dir, process.platform === 'win32' ? 'app.exe' : 'app.native');
-	await writeFile(input, compileSource(fixture, { fileName: 'fixture.ts' }));
+	const { source, files } = typeof fixture === 'string' ? { source: fixture } : fixture;
+	await writeFile(input, compileSource(source, { fileName: 'fixture.ts', files }));
 	const app = await buildAot({ input, output, clang, emitIr, fixedShape: true },
 		{ quiet: true, build: process.env.UVM_TEST_AOT_NO_BUILD !== '1' });
 	const interpreted = check(app.runtime, [input], expected, trap);

@@ -1,5 +1,6 @@
 // SilicTS compile-time sound-subset validation. Project license not selected.
 import ts from 'typescript';
+import { contextualType } from './contextual-types.mjs';
 import { mixedBigIntOrder } from './bigint-comparisons.mjs';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { SoundTypes } from './sound-types.mjs';
@@ -67,7 +68,13 @@ export function previewMachineTypes(program, options = {}) {
 }
 
 class SoundValidator {
-	constructor(program, options, checker = program.getTypeChecker()) {
+	constructor(program, options, checker = options.machineReport?.checker ?? program.getTypeChecker()) {
+		// Each checker merges the global declarations into its own symbols.
+		if (options.trustedIntrinsics && checker !== program.getTypeChecker()) options = { ...options,
+			trustedIntrinsics: new Map([...options.trustedIntrinsics].map(([symbol, entry]) => {
+				const name = symbol.declarations?.find(item => item.name)?.name;
+				return [name && checker.getSymbolAtLocation(name) || symbol, entry];
+			})) };
 		this.program = program; this.checker = checker; this.options = options;
 		this.types = new SoundTypes(this.checker, options);
 		const errorSymbol=[...(options.trustedIntrinsics?.keys() ?? [])].find(symbol=>symbol.name==='Error' && symbol.declarations?.some(node=>ts.isInterfaceDeclaration(node)));
@@ -304,7 +311,7 @@ class SoundValidator {
 			if (isFunction(node)) this.checkDeclarationContract(node);
 			return;
 		}
-		if (ts.isExpressionNode(node) && !this.isDeclarationName(node) && this.typeAt(node).kind === 'any' && !(ts.isYieldExpression(node) && ts.isExpressionStatement(node.parent)))
+		if (ts.isExpressionNode(node) && !this.isDeclarationName(node) && this.typeAt(node).kind === 'any' && !this.untypedTarget(node) && !(ts.isYieldExpression(node) && ts.isExpressionStatement(node.parent)))
 			this.error(node, SOUND_CODES.any, 'Inferred any is not supported; declare a concrete type or an explicit union');
 		if(ts.isExpressionNode(node) && !this.isDeclarationName(node) && !(ts.isYieldExpression(node) && ts.isExpressionStatement(parent))){const issue=this.types.unknownValue(this.types.expression(node));if(issue)this.error(node,SOUND_CODES.unknown,'Unresolved executable type ('+issue+'): unknown is not supported; provide a concrete type, a resolved generic or an explicit union');}
 		if((ts.isVariableDeclaration(node)||ts.isPropertyDeclaration(node)||ts.isParameter(node)) && node.name){const issue=this.types.unknownValue(this.typeAt(node.name));if(issue)this.error(node.name,SOUND_CODES.unknown,'Unresolved binding type ('+issue+'): unknown is not supported; provide a concrete type, a resolved generic or an explicit union');}
@@ -319,7 +326,14 @@ class SoundValidator {
 			if (this.types.needsReceiver(property?.declaration)) this.error(node, SOUND_CODES.receiver, 'A this-using method cannot be destructured; wrap the receiver call in an arrow');
 		}
 		if(ts.isBindingElement(node)&&node.dotDotDotToken&&ts.isObjectBindingPattern(node.parent)&&(!node.parent.parent.initializer||!this.plainRecord(node.parent.parent.initializer)))this.error(node,SOUND_CODES.unsupported,'Object rest needs a proven plain-record source; copy explicit fields for prototype-bearing values');
-		if (ts.isBindingElement(node) && node.initializer) this.compare(node.initializer, this.typeAt(node.name), node.initializer, 'Destructuring default');
+		if (ts.isBindingElement(node) && node.initializer) {
+			// A numeric binding is a slot of its own. The numeric pass joins the
+			// width of the item with the width of its default.
+			const scalar = type => ['native', 'number', 'undefined'].includes(type.kind) || type.kind === 'union' && type.items.every(scalar);
+			const target = this.typeAt(node.name);
+			if (!this.options.machineReport?.bindings?.has(node) || !scalar(target) || !scalar(this.types.expression(node.initializer)))
+				this.compare(node.initializer, target, node.initializer, 'Destructuring default');
+		}
 		if (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) this.checkAssertion(node);
 		if (ts.isSpreadAssignment(node) && !this.plainRecord(node.expression)) this.error(node,SOUND_CODES.unsupported,'Object spread requires a proven plain record with own data fields; copy explicit fields when the source may have prototype members or accessors');
 		if (ts.isSatisfiesExpression(node)) this.compare(node.expression, this.types.type(this.checker.getTypeFromTypeNode(node.type)), node, 'satisfies');
@@ -332,13 +346,13 @@ class SoundValidator {
 		if (ts.isObjectLiteralExpression(node)) for(const property of node.properties) if(property.name && ts.isComputedPropertyName(property.name)) { const key=this.checker.getTypeAtLocation(property.name.expression); if(!(key.flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral | ts.TypeFlags.UniqueESSymbol))) this.error(property.name,SOUND_CODES.unsupported,'Computed object keys require a known literal key; use an explicitly typed dictionary for dynamic keys'); }
 		if (ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)) {
 			const inferredBinding=ts.isVariableDeclaration(node.parent)&&ts.isBindingPattern(node.parent.name)&&!node.parent.type;
-			const contextual = inferredBinding || ts.isYieldExpression(node.parent) && node.parent.asteriskToken ? undefined : this.checker.getContextualType(node);
+			const contextual = inferredBinding || ts.isYieldExpression(node.parent) && node.parent.asteriskToken ? undefined : contextualType(this.checker, node);
 			// checkCall already compared this literal with the instantiated
 			// Set<T> parameter. TS's original contextual Iterable<number>
 			// predates the constructor's machine-width projection.
 			// A fully resolved numeric pattern checks each copy in
 			// checkWriteTarget. Its TS context can erase the original widths.
-			if (contextual && !this.options.machineReport?.inferredSets?.has(node.parent) &&
+			if (contextual && !this.options.machineReport?.inferredSets?.has(node.parent) && !this.inferredLiteral(node) &&
 				!this.options.machineReport?.patternLiterals?.has(node) &&
 				// The SDK's generic A is inferred from the caller. Compare a fresh
 				// Function.apply list with each actual callee slot in checkCall.
@@ -347,7 +361,7 @@ class SoundValidator {
 				const worker = ts.isObjectLiteralExpression(node) && this.types.inferredWorker(owner);
 				const exact = worker && worker.target.type === contextual ? worker.value :
 					this.options.machineReport && ts.isObjectLiteralExpression(node) &&
-					(contextual.flags & ts.TypeFlags.Any) ? this.arrayPushLiteral(node) : undefined;
+					(this.checker.getContextualType(node)?.flags & ts.TypeFlags.Any) ? this.arrayPushLiteral(node) : undefined;
 				this.compare(node, exact ?? this.types.type(contextual), node, 'Literal');
 			}
 		}
@@ -355,7 +369,7 @@ class SoundValidator {
 			const contextual = this.checker.getContextualType(node.expression);
 			if (contextual) this.compare(node.expression, this.types.type(contextual), node.expression, 'JSX property');
 		}
-		if (ts.isArrayLiteralExpression(node) && node.elements.some(ts.isOmittedExpression))
+		if (ts.isArrayLiteralExpression(node) && node.elements.some(ts.isOmittedExpression) && !ts.isAssignmentTarget(node))
 			this.error(node, SOUND_CODES.holes, 'Sparse array literals are forbidden; initialize every element');
 		if (ts.isDeleteExpression(node) && ts.isElementAccessExpression(node.expression) && this.isArray(node.expression.expression))
 			this.error(node, SOUND_CODES.holes, 'Deleting an array element creates a hole; use splice instead');
@@ -599,7 +613,17 @@ class SoundValidator {
 			if(issue)this.error(expression,SOUND_CODES.assignment,'Automatic iterator call: '+issue);
 		}
 	}
+	// JavaScript declares "let value;" without a type. TypeScript follows the
+	// assigned types, so each read has one and each store accepts any.
+	untypedTarget(node) {
+		if (!(node.flags & ts.NodeFlags.JavaScriptFile) || !ts.isIdentifier(node) || !ts.isBinaryExpression(node.parent) ||
+			node.parent.left !== node || node.parent.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return false;
+		const declaration = this.types.symbol(node)?.valueDeclaration;
+		return !!declaration && ts.isVariableDeclaration(declaration) && !declaration.initializer && !ts.getJSDocType(declaration) &&
+			ts.isVariableStatement(declaration.parent.parent);
+	}
 	checkAssignment(node) {
+		if (this.untypedTarget(node.left)) return;
 		const op = node.operatorToken.kind;
 		const logical = op === ts.SyntaxKind.AmpersandAmpersandEqualsToken || op === ts.SyntaxKind.BarBarEqualsToken || op === ts.SyntaxKind.QuestionQuestionEqualsToken;
 		// Widening the read view cannot change the variable, array slot or
@@ -627,7 +651,7 @@ class SoundValidator {
 			const concat = this.options.machineReport && op === ts.SyntaxKind.PlusEqualsToken && left.kind === 'string' &&
 				(this.checker.getTypeAtLocation(node.left).flags & ts.TypeFlags.StringLike) &&
 				(this.checker.getTypeAtLocation(node).flags & ts.TypeFlags.StringLike);
-			if (!concat && !this.options.machineReport?.operations?.has(node) && (left.kind === 'native' || right.kind === 'native') && (left.kind !== right.kind || left.name !== right.name) && !(left.kind === 'native' && this.types.nativeLiteral(node.right, left.name)))
+			if (!concat && !this.options.machineReport?.operations?.has(node) && !this.options.machineReport?.scriptUpdates.has(node) && (left.kind === 'native' || right.kind === 'native') && (left.kind !== right.kind || left.name !== right.name) && !(left.kind === 'native' && this.types.nativeLiteral(node.right, left.name)))
 				this.error(node, SOUND_CODES.assignment, 'Compound arithmetic requires the same native numeric kind; convert explicitly');
 		}
 		if (ts.isPropertyAccessExpression(node.left) && node.left.name.text === 'length' && this.isArray(node.left.expression)) {
@@ -679,6 +703,21 @@ class SoundValidator {
 		this.error(node, SOUND_CODES.assignment, 'Native arithmetic requires matching numeric kinds or a representable numeric literal; convert ordinary number values explicitly');
 	}
 	isArray(node) { return ['array', 'tuple'].includes(this.types.expression(node).kind); }
+	// The numeric pass takes the type arguments of these calls from the
+	// literal itself. The original context still shows the widened number.
+	inferredLiteral(node) {
+		const { exactCalls, structuredCalls } = this.options.machineReport ?? {};
+		for (let { parent } = node; exactCalls && parent; { parent } = parent) {
+			if (ts.isCallExpression(parent) || ts.isNewExpression(parent)) return exactCalls.has(parent);
+			if (ts.isReturnStatement(parent) || ts.isArrowFunction(parent)) {
+				const owner = ts.findAncestor(parent, ts.isFunctionLike);
+				return !owner.type && ts.isCallExpression(owner.parent) && structuredCalls.has(owner.parent);
+			}
+			if (!ts.isParenthesizedExpression(parent) && !ts.isArrayLiteralExpression(parent) && !ts.isObjectLiteralExpression(parent) &&
+				!ts.isPropertyAssignment(parent) && !ts.isConditionalExpression(parent) && !ts.isAsExpression(parent)) return false;
+		}
+		return false;
+	}
 	expectedReturn(owner) {
 		if (!owner) return;
 		const worker = this.types.inferredWorker(owner);
@@ -728,7 +767,12 @@ class SoundValidator {
 				const choices = nonNull.types.flatMap(type => type.getCallSignatures());
 				if (choices.length === 1) signature = choices[0];
 			}
-			if (signature) { let returned=this.checker.getReturnTypeOfSignature(signature);if(hasModifier(owner,ts.SyntaxKind.AsyncKeyword))returned=this.checker.getPromisedTypeOfPromise(returned) ?? returned;return this.types.type(returned,bindings); }
+			if (signature) {
+				const returned = this.checker.getReturnTypeOfSignature(signature);
+				if (!hasModifier(owner, ts.SyntaxKind.AsyncKeyword)) return this.types.type(returned, bindings);
+				// The type parameter of map(async () => value) holds the promise.
+				return this.types.promiseValue(this.types.type(this.checker.getPromisedTypeOfPromise(returned) ?? returned, bindings));
+			}
 		}
 		const signature = this.checker.getSignatureFromDeclaration(owner);
 		if (!signature) return;

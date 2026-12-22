@@ -119,6 +119,20 @@ export class BufferLanguage {
 		if(!primitiveKind&&node&&!ts.isArrayLiteralExpression(unwrap(node))&&this.compiler.libraryLanguage?.array(this.compiler.checker.getTypeAtLocation(node)))fn.fail(node,'Dynamic ordinary array sources for binary buffers are unsupported; use an array literal or a typed array');
 		return node && ts.isArrayLiteralExpression(unwrap(node)) ? this.literal(fn, unwrap(node), literalKind, unwrap(node).elements, primitiveKind) : this.value(fn, node);
 	}
+	// JavaScript copies a number to an integer view modulo its width. The
+	// runtime copy saturates, so convert each element here.
+	scriptCopy(fn, node, kind) {
+		const copy = this.compiler.machine?.report.conversions.get(node);
+		if (!copy?.modular) return;
+		const source = fn.expression(node), nil = this.constant(fn, null, node);
+		const view = this.kind(this.compiler.checker.getTypeAtLocation(node)) !== undefined;
+		let result;
+		const { libraryLanguage } = this.compiler;
+		libraryLanguage.eachNumber(fn, node, source, view, copy, (item, proven, index) => {
+			this.indexWrite(fn, Object.assign([result, index], { viewKind: kind }), libraryLanguage.copied(fn, node, item, copy, proven), node);
+		}, length => { result = this.op(fn, 2, [this.constant(fn, kind, node), length, nil, nil], node); });
+		return result;
+	}
 	construct(fn, node) {
 		const kind = this.constructorKind(node.expression);
 		if (kind === undefined) return undefined;
@@ -143,6 +157,10 @@ export class BufferLanguage {
 			return this.literal(fn, unwrap(args[0]), kind);
 		}
 		if (kind < 9 && args[0]) this.packedSource(args[0], true);
+		if (args.length === 1) {
+			const copy = this.scriptCopy(fn, args[0], kind);
+			if (copy !== undefined) return copy;
+		}
 		return this.op(fn, 2, [this.constant(fn, kind, node), args[0] ? fn.expression(args[0]) : this.constant(fn, 0, node), this.value(fn, args[1]), this.value(fn, args[2])], node);
 	}
 	byteWidth(fn, width, node) {
@@ -233,6 +251,8 @@ export class BufferLanguage {
 				const args = this.args(fn, node, 1, 1);
 				if (ts.isArrayLiteralExpression(unwrap(args[0]))) return this.literal(fn, unwrap(args[0]), staticKind);
 				this.packedSource(args[0]);
+				const copy = this.scriptCopy(fn, args[0], staticKind);
+				if (copy !== undefined) return copy;
 				return this.op(fn, 2, [this.constant(fn, staticKind, node), fn.expression(args[0]), this.constant(fn, null, node), this.constant(fn, null, node)], node);
 			}
 			if (staticKind !== 10) fn.fail(node, `Unsupported ${names[staticKind]}.${name} operation`);
@@ -310,7 +330,7 @@ export class BufferLanguage {
 				const source = unwrap(args[0]);
 				const input = ts.isArrayLiteralExpression(source)
 					? this.literal(fn, source, kind, source.elements, primitiveKind)
-					: fn.expression(args[0]);
+					: this.scriptCopy(fn, args[0], kind) ?? fn.expression(args[0]);
 				return this.op(fn, 12, [object, input, this.value(fn, args[1])], node);
 			}
 			return this.op(fn, 12, [object, this.source(fn, args[0], 8, primitiveKind), this.value(fn, args[1])], node);
