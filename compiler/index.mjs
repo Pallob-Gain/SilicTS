@@ -2086,6 +2086,7 @@ class FunctionCompiler {
 			this.emit(OP.NOT, result, equal, 0, node);
 			return result;
 		}
+		this.compiler.libraryLanguage?.checkMember(this, node);
 		if (!skipPrimitive && this.compiler.machine) {
 			const adapter = this.compiler.numericAdapters?.nodes.get(ts.skipParentheses(node));
 			if (adapter) return this.compiler.numericAdapters.emit(this, node, adapter);

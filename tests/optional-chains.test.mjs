@@ -332,6 +332,35 @@ test('a built-in method on a mixed value is a compile error with and without a c
 		if (Array.isArray(maybe)) console.log('' + maybe.slice(1).length); console.log('' + v.length + v?.length);`);
 });
 
+test('a member of a union of built-in types names the union, however it is read', () => {
+	const value = `const bytes = new Uint8Array([1, 2]), on: boolean = bytes.length > 1, text: string = on ? 'abc' : 'b', texts: string[] = ['a', 'b'];
+		const either: string | string[] = pick(on), raw: string | Uint8Array = data(on), map: Map<string, int> | Set<string> = table(on), flag: int | boolean = plain(on);
+		function pick(x: boolean): string | string[] { return x ? texts : text; }
+		function data(x: boolean): string | Uint8Array { return x ? bytes : text; }
+		function table(x: boolean): Map<string, int> | Set<string> { return x ? new Map([['a', 1]]) : new Set(['a']); }
+		function plain(x: boolean): int | boolean { return x ? 5 : x; }`;
+	for (const [use, union] of [['either.slice(0, 1)', 'string | string[]'], ["either.includes('a')", 'string | string[]'], ["either.indexOf('a')", 'string | string[]'],
+		['raw.slice(1)', 'string | Uint8Array'], ["map.has('a')", 'Map<string, i32> | Set<string>'], ['map.size', 'Map<string, i32> | Set<string>'], ['flag.toString()', 'i32 | boolean']])
+		assert.throws(() => compile(`${value} console.log('' + ${use});`), error => {
+			assert.match(error.message, /is a built-in operation for some types of this value \(.*\)\. Narrow the value first/, use);
+			for (const arm of union.split(' | ')) assert.ok(error.message.includes(arm.replace(/<.*/, '')), `${use}: ${error.message}`);
+			return true;
+		});
+	assert.throws(() => compile(`${value} console.log([...either].join());`), /A spread reads one type of iterable, not several \(.*string.*\)/);
+	for (const use of ["either['slice'](0, 1)", "text['slice'](1)", "map['has']('a')"])
+		assert.throws(() => compile(`${value} console.log('' + ${use});`), /needs its name after a dot|is a built-in operation for some types/, use);
+});
+
+test('a union of a string and a list works through length, an index and each narrowed type', t => compareTyped(t, `
+	const list: string[] = ['ab', 'c'];
+	function show(v: string | string[]): string {
+		const kept = typeof v === 'string' ? v.slice(0, 1) + v.includes('a') : v.slice(0, 1).join() + v.includes('a');
+		return \`\${v.length} \${v[0]} \${kept} \${Array.isArray(v) ? v.indexOf('c') : v.indexOf('c')}\`;
+	}
+	console.log(show('abc'));
+	console.log(show(list));
+`, ['3 a atrue 2', '2 ab abfalse 1'], () => {}));
+
 test('a length read from a pattern or from a string or array is the same int', t => compareTyped(t, `
 	function text(x: boolean): string | undefined { return x ? 'hello' : undefined; }
 	function size({ length }: string): int { return length / 2; }
