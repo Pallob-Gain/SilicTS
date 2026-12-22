@@ -1,6 +1,7 @@
 // SilicTS changing-key collection controls. Project license not selected.
 // Separate from the pinned suites. Keys are neither consecutive nor known to
-// the compiler. Each timed span covers 512 operations unless it builds a table.
+// the compiler, except in the dense cases, which overwrite consecutive rows.
+// Each timed span covers 512 operations unless it builds a table.
 import { timer } from '@silicts/system';
 
 let round = 0;
@@ -152,12 +153,43 @@ function each(size: int): void {
 	report('set-each', size, timer.getMicroseconds() - start, 512, low);
 }
 
+function replace(size: int): void {
+	// Every write finds its row, so no table grows.
+	const dense = new Map<int, int>();
+	const sparse = new Map<int, int>();
+	const set = new Set<int>();
+	for (let i = 0; i < size; i++) {
+		dense.set(i, 0);
+		sparse.set(i * 7919 + round, 0);
+		set.add(i);
+	}
+	const passes = 512 / size;
+	let start = timer.getMicroseconds();
+	for (let p = 0; p < passes; p++) {
+		for (let i = 0; i < size; i++) dense.set(i, i + p);
+	}
+	report('dense-replace', size, timer.getMicroseconds() - start, 512, (dense.get(size - 1) ?? 0) + dense.size);
+
+	start = timer.getMicroseconds();
+	for (let p = 0; p < passes; p++) {
+		for (let i = 0; i < size; i++) set.add(i);
+	}
+	report('dense-readd', size, timer.getMicroseconds() - start, 512, set.size);
+
+	start = timer.getMicroseconds();
+	for (let p = 0; p < passes; p++) {
+		for (let i = 0; i < size; i++) sparse.set(i * 7919 + round, i + p);
+	}
+	report('id-replace', size, timer.getMicroseconds() - start, 512, (sparse.get(round) ?? 0) + sparse.size);
+}
+
 function runRound(): void {
 	round++;
 	for (const size of [8, 64]) {
 		ids(size);
 		names(size);
 		each(size);
+		replace(size);
 	}
 	console.log('ROUNDEND ' + round);
 	if (round < 27) setTimeout(runRound, 60);
