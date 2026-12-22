@@ -1646,7 +1646,7 @@ mod tests {
         else {
             panic!()
         };
-        let info = info.legacy_json();
+        let info = info.test_json();
         assert!(info.contains(&format!("\"port\":{}", addr.port())));
         let mut peer = connect(addr);
         let socket = token(run(
@@ -1841,7 +1841,7 @@ mod tests {
         else {
             panic!()
         };
-        let info = info.legacy_json();
+        let info = info.test_json();
         assert!(info.contains("/echo?x=1"));
         assert!(info.contains("\"content-length\":\"5\""));
         assert_eq!(

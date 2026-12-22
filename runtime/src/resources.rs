@@ -440,7 +440,7 @@ mod tests {
         };
         assert!(assets
             .resource_info("/app.css")
-            .legacy_json()
+            .test_json()
             .contains("70000"));
         assert_eq!(opens.get(), 0);
         assert_eq!(

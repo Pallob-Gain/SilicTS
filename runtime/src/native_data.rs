@@ -32,7 +32,7 @@ pub enum OwnedData {
 impl OwnedData {
     /// Test-only JSON rendering of typed metadata; no import returns JSON text.
     #[cfg(test)]
-    pub fn legacy_json(&self) -> String {
+    pub fn test_json(&self) -> String {
         fn write(data: &OwnedData, out: &mut String) {
             match data {
                 OwnedData::Null => out.push_str("null"),
@@ -447,7 +447,11 @@ mod tests {
                     status().metadata().into_managed(&mut registry, 0).unwrap()
                 } else {
                     registry
-                        .operation(129, &[&Value::String(status().metadata().legacy_json().into())], 0)
+                        .operation(
+                            129,
+                            &[&Value::String(status().metadata().test_json().into())],
+                            0,
+                        )
                         .unwrap()
                 };
                 std::hint::black_box(result);
@@ -457,7 +461,11 @@ mod tests {
                 status().metadata().into_managed(&mut registry, 0).unwrap()
             } else {
                 registry
-                    .operation(129, &[&Value::String(status().metadata().legacy_json().into())], 0)
+                    .operation(
+                        129,
+                        &[&Value::String(status().metadata().test_json().into())],
+                        0,
+                    )
                     .unwrap()
             };
             output.push(registry.operation(128, &[&result], 0).unwrap());
