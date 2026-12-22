@@ -245,6 +245,11 @@ static void additions(void) {
 	assert(ADD(z, x, y, 0) == -1 && charge == 14);
 	fail_allocation = 0;
 	check_join(&z, "abcabc", 6);
+	// Two numeric sides never form a string addition. Decline unchanged.
+	test_slot digits = {11, {42, {0}}};
+	for (uint32_t kind = 0; kind <= 10; ++kind)
+		assert(ADD(z, digits, digits, (kind << 3) | 3u) == -1 && charge == 14 && !allocations);
+	check_join(&z, "abcabc", 6);
 	assert(ADD(z, x, y, 0) == 0 && charge == 16 && allocations == 1);
 	check_join(&z, "abcgamma", 8);
 	uintptr_t first = z.payload.word;

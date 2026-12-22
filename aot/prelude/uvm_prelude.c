@@ -368,6 +368,8 @@ static inline int numeric_view(uvm_sview *v, uint8_t *buf, const uint8_t *slot, 
 UVM_INLINE int32_t uvm_str_add(void *ctx, uintptr_t *charge, uint8_t *dst,
 	const uint8_t *left, const uint8_t *right, uint32_t mode) {
 	if ((mode & 4u) && dst[0] != 3) return UVM_ADD_DECLINE;
+	// One side is always text, so both sides never share the digit buffer.
+	if ((mode & 3u) == 3u) return UVM_ADD_DECLINE;
 	uvm_sview a, b;
 	uint8_t buf[20];
 	if (mode & 1u) {
