@@ -323,12 +323,9 @@ impl Heap {
         {
             return None;
         }
-        // Borrow every old body before reserving. Keep the discriminant
+        // Check every old body before reserving. Keep the discriminant
         // and drop only ObjRef on replacement, including aliased bodies.
-        use Value::Heap as Body;
-        let [Some(Body(a)), Some(Body(b)), Some(Body(c)), Some(Body(d)),
-             Some(Body(e)), Some(Body(f)), Some(Body(g)), Some(Body(h))] = entries
-        else { return None };
+        if !entries.iter().all(|entry| matches!(entry, Some(Value::Heap(_)))) { return None; }
         let size = first.charge();
         let page = Batch::page(first, GROUP)?;
         let descriptor = match current {
@@ -338,12 +335,17 @@ impl Heap {
         let totals = &descriptor.totals;
         totals.live.set(totals.live.get() + GROUP);
         totals.bytes.set(totals.bytes.get() + GROUP * size);
-        // Every slot has its owner before the first old body can go.
-        // SAFETY: This new page has GROUP live slots of this length.
-        let records: [ObjRef; GROUP] = std::array::from_fn(|slot| unsafe { Batch::slot(page, slot, stride) });
-        let first = records[0].init_address();
-        for (body, record) in [a, b, c, d, e, f, g, h].into_iter().zip(records) { *body = record; }
-        Some(first)
+        for (slot, entry) in entries.iter_mut().enumerate() {
+            // SAFETY: Every entry holds a body, as checked above. This new
+            // page has GROUP live slots of this length and its totals are
+            // complete, so an old body can go before the next slot is named.
+            unsafe {
+                let Some(Value::Heap(body)) = entry else { std::hint::unreachable_unchecked() };
+                *body = Batch::slot(page, slot, stride);
+            }
+        }
+        // SAFETY: The bodies follow the header and the counts of the page.
+        Some(unsafe { page.add(1).cast::<u8>().add(COUNT_WORDS * 8) }.as_ptr())
     }
 
     /// The charge of one more record with this layout constant, if a page
