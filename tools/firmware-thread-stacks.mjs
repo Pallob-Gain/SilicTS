@@ -185,7 +185,7 @@ function applicationFunctions(llvm, frames, mode) {
 // legacy and v0 Rust names and take the largest emitted instance per method.
 function scalarAllocationBytes(runtimeFrames, emplace = false) {
 	const sizes = new Map();
-	const method = /^(?:_ZN|_RNv\w{1,64}_)11uvm_runtime(9execution|6values|5typed4heap)(?:NtB[a-zA-Z0-9]{0,12}_)?(7Machine|8Registry|4Heap|5Batch|6Totals)(\d{1,2})([a-z_]{1,32})(?:17h[a-f0-9]{1,16}E)?(?:\.llvm\.\d{1,20})?$/;
+	const method = /^(?:_ZN|_RNv\w{1,64}_)11uvm_runtime(9execution|6values|5typed4heap)(?:NtB[a-zA-Z0-9]{0,12}_)?(7Machine|8Registry|4Heap|5Batch|6Totals|3Raw)(\d{1,2})([a-z_]{1,32})(?:17h[a-f0-9]{1,16}E)?(?:\.llvm\.\d{1,20})?$/;
 	for (const [symbol, bytes] of runtimeFrames) {
 		const match = symbol.match(method);
 		if (!match || Number(match[3]) !== match[4].length) continue;
@@ -195,19 +195,20 @@ function scalarAllocationBytes(runtimeFrames, emplace = false) {
 	const machine = name => sizes.get('9execution7Machine.' + name) ?? 0;
 	const registry = name => sizes.get('6values8Registry.' + name) ?? 0;
 	const batch = name => sizes.get('5typed4heap5Batch.' + name) ?? 0;
-	// Batch::take can refill from a page and then publish. The page and
-	// publication never overlap. A single allocation goes straight to words.
-	const page = batch('page') + (sizes.get('5typed4heap6Totals.words') ?? 0);
-	const publish = batch('start') + batch('publish');
+	// Finding a block, writing its header and naming a slot never overlap.
+	// A single record skips the batch and goes straight to its block.
+	const raw = name => sizes.get('5typed4heap3Raw.' + name) ?? 0;
+	const block = Math.max((sizes.get('5typed4heap6Totals.block') ?? 0) + raw('new'), raw('publish'));
+	const page = batch('page') + block;
 	const reserve = (sizes.get('5typed4heap4Heap.reserve_for') ?? 0) +
-		Math.max(batch('new'), batch('take') + Math.max(page, publish));
+		Math.max(block, batch('take') + Math.max(page, batch('slot')));
 	// room can call check_growth, which can refresh the storage total.
 	// Quota checking finishes before the body is reserved. The first
 	// attempt, slow retry and final register assignment are alternatives.
 	const quota = registry('reserve_struct_quota') + registry('room') + registry('check_growth') +
 		registry('storage_bytes') + registry('scan_storage_bytes');
 	if (emplace === 'run') return (runtimeFrames.get('uvm_aot_try_emplace_run') ?? 0) + machine('try_emplace_run') +
-		registry('try_emplace_run') + (sizes.get('5typed4heap4Heap.try_emplace_run') ?? 0) + Math.max(batch('new'), page);
+		registry('try_emplace_run') + (sizes.get('5typed4heap4Heap.try_emplace_run') ?? 0) + Math.max(page, batch('slot'));
 	if (emplace) return (runtimeFrames.get('uvm_aot_try_emplace_scalar') ?? 0) + machine('try_emplace_scalar') +
 		registry('try_reserve_bounded_struct') + reserve;
 	return (runtimeFrames.get('uvm_aot_alloc_scalar') ?? 0) + machine('alloc_scalar') + Math.max(
