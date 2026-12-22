@@ -143,6 +143,12 @@ console.log('done');`;
 	assert.throws(() => compile(source, { allocate: false }), /'build' needs \d+ registers; the limit is 256/);
 });
 
+// The native slot of each scalar representation.
+const NATIVE_SLOTS = new Map([[REP.NUMBER, 'rdouble'], [REP.BOOL, 'ri1'], [REP.U8, 'ri8'], [REP.I8, 'ri8'],
+	[REP.U16, 'ri16'], [REP.I16, 'ri16'], [REP.U32, 'ri32'], [REP.I32, 'ri32'], [REP.U64, 'ri64'], [REP.I64, 'ri64'],
+	[REP.F32, 'rfloat'], [REP.F64, 'rdouble']]);
+const ALL_SLOTS = [...new Set(NATIVE_SLOTS.values())];
+
 // UVM40 allocation removes copies, fuses string joins and marks discarded
 // call results. Check the emitted PCs against each actual package.
 function bodies(file, counts) {
@@ -155,16 +161,25 @@ function bodies(file, counts) {
 		const length = binary.readUInt32LE(offset + 4);
 		offset += 8;
 		const ops = [], primitive = [], joins = new Set();
-		const copies = { ri8: 0, ri32: 0 };
+		const copies = {}, strict = {}, checked = new Map();
 		const rep = slot => binary.readUInt16LE(types + 2 + slot * 2);
-		let discarded = 0;
+		let discarded = 0, loaded = 0, opaque = 0;
 		for (let pc = 0; pc < length; pc++, offset += 8) {
 			const op = binary[offset], c = binary.readUInt32LE(offset + 4);
 			ops.push(op);
+			if (op === OP.UNBOX) {
+				checked.set(binary[offset + 1], c);
+				// A leading check that fills a typed local of its own.
+				if (ops.every(op => op === OP.UNBOX) && binary.readUInt16LE(offset + 2) !== binary[offset + 1]) loaded++;
+			}
 			if (op === OP.MOVE) {
-				const type = rep(binary[offset + 1]);
-				if (type === REP.U8) copies.ri8++;
-				if (type === REP.I32) copies.ri32++;
+				// Fast code also keeps opaque copies of a checked argument native.
+				const from = binary.readUInt16LE(offset + 2), type = rep(binary[offset + 1]);
+				const known = type || rep(from) || checked.get(from);
+				checked.set(binary[offset + 1], known);
+				if (type === REP.DYN) opaque++;
+				for (const [count, kind] of [[strict, type], [copies, known]])
+					if (NATIVE_SLOTS.has(kind)) count[NATIVE_SLOTS.get(kind)] = (count[NATIVE_SLOTS.get(kind)] ?? 0) + 1;
 			}
 			// In these fixtures the only removable TEXTs feed the very next
 			// string ADD. Keep all other conversions in the comparison.
@@ -178,7 +193,7 @@ function bodies(file, counts) {
 			if (op === OP.CALL && (c & CALL_DISCARD)) discarded++;
 		}
 		types += 2 + binary.readUInt16LE(types) * 2;
-		return { name: counts[id].name, ops, primitive, discarded, joins, copies };
+		return { name: counts[id].name, ops, primitive, discarded, joins, copies, strict, loaded, opaque };
 	});
 }
 
@@ -274,7 +289,7 @@ test('register allocation preserves native code shape and may eliminate moves', 
 			.map(call => call === 'uvm_aot_finish_call_discard' ? 'uvm_aot_finish_call' : call);
 		// Reusing a managed slot may require dropping its old owner sooner.
 		// Never trade away a scalar operation or increase total helper calls.
-		let extraCalls = 0;
+		let extraCalls = 0, retyped = 0;
 		for (const [fn, allocated] of shapes[0].functions) {
 			const virtual = shapes[1].functions.get(fn);
 			const label = name + ' ' + fn;
@@ -290,8 +305,11 @@ test('register allocation preserves native code shape and may eliminate moves', 
 				const a = allocated.body, v = virtual.body;
 				assert.deepEqual(a.primitive, v.primitive, label);
 				assert.ok(a.ops.length + v.joins.size <= v.ops.length, label);
-				assert.deepEqual(a.ops.filter(op => op !== OP.MOVE),
-					v.ops.filter((op, pc) => op !== OP.MOVE && !v.joins.has(pc)), label);
+				// A parameter local that its check has typed needs no BOX when a
+				// scalar of the same kind is assigned to it.
+				const kept = op => op !== OP.MOVE && !(a.loaded && op === OP.BOX);
+				assert.deepEqual(a.ops.filter(kept), v.ops.filter((op, pc) => kept(op) && !v.joins.has(pc)), label);
+				assert.ok(a.ops.filter(op => op === OP.BOX).length <= v.ops.filter(op => op === OP.BOX).length, label);
 				// Each fused TEXT removes exactly one text helper. The original
 				// ADD, its native arithmetic peers and all other helpers stay.
 				for (const pc of v.joins) {
@@ -301,9 +319,30 @@ test('register allocation preserves native code shape and may eliminate moves', 
 				}
 				// Only scalar copies release a native slot. Managed string copies
 				// may also disappear when the join writes into its final local.
-				for (const [type, before] of Object.entries(v.copies)) {
-					assert.ok(a.copies[type] <= before, label);
-					for (let n = a.copies[type]; n < before; n++) {
+				const copies = budgeted ? 'strict' : 'copies';
+				// Allocation can also give a local a type that its virtual slot
+				// lacks: a parameter loaded by its check, a result or argument
+				// proven along a shorter chain of copies, or an operand read
+				// without its opaque copy. Those bodies have another shape. Fast
+				// code that only loads its parameters loses slots and helpers.
+				const proven = ALL_SLOTS.some(type => (a.strict[type] ?? 0) > (v.strict[type] ?? 0));
+				if (a.loaded || proven || budgeted && a.opaque !== v.opaque) {
+					if (budgeted) continue;
+					retyped++;
+					if (proven && !a.loaded) continue;
+					const calls = operations(allocated), uses = (list, call) => list.filter(name => name === call).length;
+					assert.ok(allocated.allocas.length <= slots.length, label);
+					assert.ok(allocated.lines <= virtual.lines, label);
+					for (const call of new Set(calls)) {
+						const before = uses(expectedCalls, call) + (call === 'uvm_aot_unbox_scalar' ? uses(expectedCalls, 'uvm_aot_unbox') : 0);
+						assert.ok(uses(calls, call) <= before, label + ' ' + call);
+					}
+					continue;
+				}
+				for (const [type, before] of Object.entries(v[copies])) {
+					const kept = a[copies][type] ?? 0;
+					assert.ok(kept <= before, label);
+					for (let n = kept; n < before; n++) {
 						const slot = slots.indexOf(type);
 						assert.ok(slot >= 0, label);
 						slots.splice(slot, 1);
@@ -337,5 +376,7 @@ test('register allocation preserves native code shape and may eliminate moves', 
 			assert.ok(allocated.lines <= virtual.lines + releases, label);
 		}
 		assert.ok(extraCalls <= 0, name + ' added runtime calls');
+		// The exact comparison above must still cover most of the program.
+		assert.ok(retyped * 4 < shapes[0].functions.size, name + ' retyped ' + retyped + ' of ' + shapes[0].functions.size);
 	}
 });

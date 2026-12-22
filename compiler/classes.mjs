@@ -409,6 +409,7 @@ export class ClassLanguage {
 			const values = ordinary.map(parameter => child.register(parameter));
 			if (ts.isMethodDeclaration(node) || ts.isSetAccessorDeclaration(node))
 				compiler.machine?.parameterChecks(child, ordinary.map((parameter, i) => ({ parameter, register: values[i] })));
+			const bound = compiler.machine?.bindInputs(child, node);
 			if (record) {
 				child.classContext = record;
 				child.classStatic = isStatic(node);
@@ -419,6 +420,7 @@ export class ClassLanguage {
 			}
 			for (let index = 0; index < ordinary.length; index++) {
 				const parameter = ordinary[index];
+				if (bound?.has(parameter)) continue;
 				let value = values[index];
 				if (parameter.initializer) value = this.lib.defaultValue(child, value, parameter.initializer, parameter);
 				this.lib.bindPattern(child, parameter.name, value, false, parameter);

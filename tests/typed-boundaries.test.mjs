@@ -153,8 +153,9 @@ test('direct signatures propagate independently and typeof only unboxes exact si
 	for (const loop of ['copyLoop', 'beforeMutation'])
 		assert.equal(body(loop).filter(i => i.op === OP.INVOKE && (i.c >>> 16) === 0).length, 2);
 	assert.equal(body('applyLoop').filter(i => i.op === OP.INVOKE && (i.c >>> 16) === 2).length, 1);
+	// Each check loads the argument into its typed local.
 	assert.deepEqual(body('accumulate').slice(0, 2).map(i => [i.op, i.a, i.b, i.c]),
-		[[OP.UNBOX, 0, 0, REP.NUMBER], [OP.UNBOX, 1, 1, REP.BOOL]]);
+		[[OP.UNBOX, 2, 0, REP.NUMBER], [OP.UNBOX, 3, 1, REP.BOOL]]);
 	// Directly proven parameters need no entry check. In sum, slot zero
 	// holds the captured scaler and only slot one is the numeric argument.
 	for (const name of ['add', 'twice']) assert.notEqual(body(name)[0].op, OP.UNBOX);
@@ -267,12 +268,12 @@ test('async checks use the argument window and never become signature claims', (
 	const method = functions.find(f => f.name.startsWith('Scale_apply_'));
 	assert.equal(method.code[0].op, OP.UNBOX);
 	assert.equal(method.code[0].a, 1); // the receiver occupies slot 0
-	assert.ok(method.code.some((i, pc) => i.op === OP.CALL && method.code[pc + 1]?.op === OP.UNBOX));
+	assert.ok(method.code.some((i, pc) => i.op === OP.VALUE_OP && i.b === VALUE.GET && method.code[pc + 1]?.op === OP.UNBOX));
 	const callback = functions.find(f => f.name.startsWith('callback_') && f.code[0].op === OP.UNBOX &&
 		f.code[0].a === 1 && f.code.some(i => i.op === OP.AWAIT));
 	assert.ok(callback, 'the captured offset precedes the numeric callback parameter');
 	const read = body('read');
-	for (const op of [OP.CALL, OP.SEQ_GET]) {
+	for (const op of [OP.VALUE_OP, OP.SEQ_GET]) {
 		const pc = read.findIndex(i => i.op === op && read[i.pc + 1]?.op === OP.UNBOX);
 		assert.ok(pc > 0);
 		assert.equal(read[pc + 1].a, read[pc].a);

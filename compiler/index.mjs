@@ -924,10 +924,11 @@ class BootstrapCompiler extends Compiler {
 				if (this.machine.loopInput(this, declaration, parameter, captures.size > 0))
 					fn.emit(OP.UNBOX, register, register, REP.NUMBER, parameter);
 			}
+			const bound = this.machine?.bindInputs(fn, declaration);
 			if(capturedThisCell!==undefined){fn.thisRegister=fn.register(declaration);fn.emit(OP.CELL_GET,fn.thisRegister,capturedThisCell);}
 			if(fn.classContext){const environment=fn.localSymbol(fn.classContext.token);if(environment){fn.classEnvironment=fn.register(declaration);fn.emit(OP.CELL_GET,fn.classEnvironment,environment.register);}}
 			for (const [index, { parameter, register }] of parameters.entries()) {
-				if (fn.recordSignature?.params.has(index)) continue;
+				if (fn.recordSignature?.params.has(index) || bound?.has(parameter)) continue;
 				let value = parameter.initializer && !this.machine?.directDefault(this, parameter)
 					? this.libraryLanguage.defaultValue(fn,register,parameter.initializer,parameter) : register;
 				// Indirect array callbacks enter with opaque parameters. Narrow

@@ -159,8 +159,9 @@ fn rep_kind(tag: usize) -> Kind {
     }
 }
 
-/// Only a single-entry prefix of in-place assertions can be discharged by
-/// argument checks. Keep the original order and PCs for charging and failure.
+/// Only a single-entry prefix of assertions on arguments can be discharged by
+/// their loads. Each checks its own argument, in place or into a fresh local.
+/// Keep the original order and PCs for charging and failure.
 fn entry_checks(function: &Function) -> Option<Vec<(usize, usize)>> {
     if function.verified_tags.is_empty() || function.is_generator {
         return None;
@@ -171,12 +172,12 @@ fn entry_checks(function: &Function) -> Option<Vec<(usize, usize)>> {
         // UVM40 encodes machine integers and f32 as reps 6..=14. Both
         // consumers still require exact rep_kind equality before fusion.
         let scalar = matches!(c, 1 | 2) || function.bindings.machine_numbers && matches!(c, 6..=14);
-        if a != b || a >= function.arity || !scalar
-            || checks.last().is_some_and(|&(prev, _)| prev >= a)
+        if (a != b && a < function.arity) || b >= function.arity || !scalar
+            || checks.last().is_some_and(|&(prev, _)| prev >= b)
         {
             return None;
         }
-        checks.push((a, c));
+        checks.push((b, c));
     }
     let n = checks.len();
     if n == 0 || n > MAX_PENDING
@@ -190,6 +191,17 @@ fn entry_checks(function: &Function) -> Option<Vec<(usize, usize)>> {
         return None;
     }
     Some(checks)
+}
+
+/// After the argument loads have performed the prefix, an in-place check has
+/// no effect left and one into a fresh local is only its copy.
+fn discharge_checks(function: &mut Function, count: usize) {
+    for block in &mut function.blocks[..count] {
+        block.operation = match block.operation {
+            Operation::Value { a, b, .. } if a != b => Operation::Value { opcode: 3, a, b, c: 0 },
+            _ => Operation::ProvenUnwrap,
+        };
+    }
 }
 
 /// A guardable, nontrapping scalar call DAG derived only from verified operations.
@@ -369,9 +381,7 @@ fn prove_body(program: &Program, id: usize, kernels: &[Option<Kernel>]) -> Optio
     // direct calls prove the same kinds in call_kind. Keep each assertion in
     // the instruction count and reject any other UNBOX in the body below.
     let checks = entry_checks(function).unwrap_or_default();
-    for block in &mut prefix.blocks[..checks.len()] {
-        block.operation = Operation::ProvenUnwrap;
-    }
+    discharge_checks(&mut prefix, checks.len());
     // A wrapping cast describes its result, never the input width. Use
     // the discharged in-place check as evidence only inside this adapter
     // proof. Every caller checks the exact tag before taking this path.
@@ -1526,11 +1536,13 @@ fn infer_values(
                         55 if b == 209 => evidence.checked_kinds.get(&block.pc).copied().unwrap_or(Kind::Dynamic),
                         68 if evidence.defaults.contains_key(&block.pc) => Kind::Bool,
                         70 if block.pc >= 4 && evidence.defaults.contains_key(&(block.pc - 4)) => rep_kind(c),
-                        // The cold edge of a private async producer checks its
-                        // captured scalar after resuming. Keep the check at its
-                        // original PC. A successful write can rejoin the same
-                        // native induction variable as the ready edge.
-                        70 if proof == Proof::Function && function.is_async
+                        // A check into another register either traps or gives
+                        // it the exact kind, also where the input stays opaque:
+                        // a checked parameter, or the cold edge of a private
+                        // async producer after resuming. Keep the check at its
+                        // original PC. The result can join other definitions
+                        // of the same native local.
+                        70 if proof == Proof::Function
                             && function.bindings.machine_numbers && a != b
                             && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
                             && verified_kind(function, a) == Some(rep_kind(c)) => rep_kind(c),
@@ -2931,9 +2943,7 @@ impl Analysis {
     ) -> Option<(Function, Self)> {
         let checks = entry_checks(function)?;
         let mut fast = function.clone();
-        for block in &mut fast.blocks[..checks.len()] {
-            block.operation = Operation::ProvenUnwrap;
-        }
+        discharge_checks(&mut fast, checks.len());
         let mut analysis = Self::analyze(program, &fast, kernels, &OptionalReads::new(), NumericEvidence::entry(&checks))?;
         if !analysis.supports_entry_checks(&checks) {
             return None;
@@ -9579,6 +9589,65 @@ mod tests {
             }
             assert!(Analysis::fused_entry(&program, &program.functions[0], &[]).is_none(), "{case}");
         }
+    }
+
+    #[test]
+    fn entry_checks_into_fresh_locals_load_them_once_and_reject_other_shapes() {
+        let checked = |edit: &dyn Fn(&mut Function)| {
+            let mut program = guard_program(vec![
+                op(70, 2, 0, 1), op(70, 3, 1, 1), op(6, 4, 2, 3), Operation::Return { register: 4 },
+            ], 5, 2);
+            program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+            let f = &mut program.functions[0];
+            f.bindings.machine_numbers = true;
+            f.verified_tags = vec![None, None, Some(1), Some(1), Some(1)];
+            edit(f);
+            program
+        };
+        let program = checked(&|_| {});
+        let (fast, analysis) = Analysis::fused_entry(&program, &program.functions[0], &[]).expect("checked copies");
+        assert_eq!(analysis.entry_checks, [(0, 1), (1, 1)]);
+        assert_eq!(fast.blocks[0].operation, op(3, 2, 0, 0));
+        assert_eq!(fast.blocks[1].operation, op(3, 3, 1, 0));
+        let fixed = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+        assert!(fixed.contains("@uvm_aot_enter_scalars("));
+        assert!(fixed.contains("fmul double"));
+        // Only the cold replay of a failed check calls the helper.
+        assert_eq!(fixed.matches("call i32 @uvm_aot_unbox(").count(), 2);
+        assert_eq!(fixed.matches("@uvm_aot_unbox(ptr %ctx, i32 0, i32 0, i32 1) cold").count(), 1);
+        assert_eq!(fixed.matches("@uvm_aot_unbox(ptr %ctx, i32 1, i32 1, i32 1) cold").count(), 1);
+
+        for (name, edit) in [
+            ("other argument", &(|f: &mut Function| f.blocks[0].operation = op(70, 1, 0, 1)) as &dyn Fn(&mut Function)),
+            ("repeated argument", &|f| f.blocks[1].operation = op(70, 3, 0, 1)),
+            ("descending order", &|f| {
+                f.blocks[0].operation = op(70, 3, 1, 1);
+                f.blocks[1].operation = op(70, 2, 0, 1);
+            }),
+            ("local input", &|f| f.blocks[1].operation = op(70, 3, 2, 1)),
+            ("text", &|f| f.blocks[1].operation = op(70, 3, 1, 3)),
+            ("re-entered prefix", &|f| f.blocks[3].operation = Operation::Jump { target: 1 }),
+        ] {
+            let program = checked(edit);
+            assert!(Analysis::fused_entry(&program, &program.functions[0], &[]).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn kernels_keep_the_copy_of_a_discharged_entry_check() {
+        let mut p = guard_program(vec![
+            op(70, 1, 0, 11), op(60, 2, 1, 6 | 1 << 8 | 1 << 16), Operation::Return { register: 2 },
+        ], 3, 1);
+        p.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        p.functions[0].bindings.machine_numbers = true;
+        p.functions[0].verified_tags = vec![None, Some(11), Some(11)];
+        let kernel = prove_kernel(&p, 0, &[]).expect("checked copy");
+        assert_eq!(kernel.parameter_tags(), [6]);
+        assert_eq!(kernel.instructions, 3);
+        let fixed = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
+        let body = fixed.split("@uvm_aot_scalar_kernel_0(").nth(1).expect("kernel body");
+        let body = body.split("\n}").next().unwrap();
+        assert!(!body.contains("undef") && !body.contains("poison"), "{body}");
     }
 
     #[test]

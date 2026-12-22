@@ -865,6 +865,30 @@ function protectKernelBudgets(functions, kernel) {
 	}
 }
 
+// The leading copies of checked parameters into their own locals. The copy can
+// itself perform the entry check, which gives the local one exact definition.
+// The argument slot keeps its opaque type, as callers and closures require.
+function checkedBindings(compiler, info, parameters) {
+	const found = [];
+	for (const fn of compiler.functions) {
+		if (!fn.scalarInputs?.length || fn.async || fn.generator || info.kernel[fn.id]) continue;
+		const code = fn.instructions, arity = info.arity.get(fn.id) ?? 0;
+		let end = 0;
+		while (end < code.length && (code[end][0] === OP.MOVE && !code[end][3] || code[end][0] === OP.UNBOX) &&
+			(code[end][1] >= arity || code[end][1] === code[end][2]) && code[end][2] < arity) end++;
+		// Nothing may enter the prologue again, so each check runs once.
+		if (code.some(([op, , , target]) => (op === OP.JUMP || op === OP.JUMP_FALSE) && target < end) ||
+			(info.handlers.get(fn.id) ?? []).some(handler => handler.catchPC < end)) continue;
+		const required = requiredRegisters(code, fn.registers, info.kernel);
+		for (const input of fn.scalarInputs) {
+			if (!required[input.register] || parameters[fn.id][input.register] !== REP.DYN) continue;
+			const copies = code.slice(0, end).filter(([, , source]) => source === input.register);
+			if (copies.length === 1 && copies[0][0] === OP.MOVE) found.push({ fn, input, copy: copies[0] });
+		}
+	}
+	return found;
+}
+
 export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGISTER_ALLOCATION !== '0', report = process.env.SILICTS_REGISTER_REPORT === '1' } = {}) {
 	const typed = typedVersion(compiler.packageVersion);
 	let info = typed || enabled ? information(compiler) : undefined;
@@ -912,9 +936,26 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			simplifyLeaf(fn, compiler, info);
 			edited ||= before !== fn.instructions;
 		}
-		const { registers, parameters, results } = edited ? programTypes(compiler, { lowerOrdering }) : proof;
+		let current = edited ? programTypes(compiler, { lowerOrdering }) : proof;
 		// Copy removal can move a function below the native kernel size limit.
 		if (edited) info = information(compiler);
+		let bindings = checkedBindings(compiler, info, current.parameters);
+		for (const { input, copy } of bindings) { copy[0] = OP.UNBOX; copy[3] = input.rep; }
+		while (bindings.length) {
+			current = programTypes(compiler, { lowerOrdering });
+			// Another write of a different kind leaves the local opaque. Keep
+			// the copy and the ordinary entry check there.
+			const kept = bindings.filter(({ fn, input, copy }) => {
+				if (current.registers[fn.id][copy[1]] === input.rep) return true;
+				copy[0] = OP.MOVE;
+				copy[3] = 0;
+			});
+			if (kept.length === bindings.length) break;
+			bindings = kept;
+			if (!kept.length) current = programTypes(compiler, { lowerOrdering });
+		}
+		for (const { fn, input } of bindings) fn.scalarInputs = fn.scalarInputs.filter(other => other !== input);
+		const { registers, parameters, results } = current;
 		Object.assign(info, { machineReps: registers, parameters, results });
 	}
 	for (const fn of compiler.functions) {
