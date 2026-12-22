@@ -108,6 +108,8 @@ function relocateConstants(program, relocate, tableOperand) {
 			const table = program.switchTableLoads?.get(ins);
 			if (table !== undefined) {
 				ins[2] = tableOperand(table, ins[2]);
+				// The program can be pruned again.
+				program.switchTableLoads.set(ins, relocate(table));
 			} else if (ins[0] === OP.CONST || ins[0] === OP.STRUCT_NEW) {
 				ins[2] = relocate(ins[2]);
 			} else if (ins[0] === OP.FIELD_GET || ins[0] === OP.FIELD_SET) {

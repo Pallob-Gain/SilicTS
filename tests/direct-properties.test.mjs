@@ -27,7 +27,7 @@ function compile(source, options = {}) {
 	};
 	const id = name => sourceMap.functions.find(fn => fn.name === name)?.id;
 	const count = (name, op, b) => code(name).filter(i => i.op === op && i.b === b).length;
-	return { binary, names,
+	return { binary, names, count,
 		// Direct reads and writes, then the ones that still probe for an accessor.
 		access: name => [count(name, OP.VALUE_OP, VALUE.GET), count(name, OP.VALUE_OP, VALUE.SET),
 			count(name, OP.CALL, id('__get_property') ?? -1), count(name, OP.CALL, id('__set_property') ?? -1)] };
@@ -104,6 +104,30 @@ test('a program without accessors reads and writes every kind of value directly'
 	assert.match(ir, /call i32 @uvm_aot_property_get_scalar\(ptr %ctx/);
 	assert.match(ir, /call i32 @uvm_aot_property_set\(ptr %ctx/);
 	assert.doesNotMatch(ir, /uvm_aot_try_property|call i32 @uvm_aot_value_op\(ptr %ctx, i32 \d+, i32 (?:1|2|18|19),/);
+});
+
+test('dropping the access helpers keeps the constant of a string switch table', options, async t => {
+	const names = ['alpha', 'beta', 'gamma', 'delta', 'epsilon', 'zeta'];
+	const app = compile(`
+		function twice(value: int): int { return value * 2; }
+		function total(count: int): int { let sum: int = 0; for (let i = 0; i < count; i++) sum += twice(i); return sum; }
+		console.log(total(5));
+		interface Holder { word: string; seen: int; }
+		const holder = JSON.parse<Holder>('{"word":"gamma","seen":1}');
+		function pick(word: string): int {
+			switch (word) {
+				${names.map((name, i) => `case '${name}': return ${i + 1};`).join('\n\t\t\t\t')}
+				default: return -1;
+			}
+		}
+		for (const word of ['alpha', 'zeta', 'other', holder.word]) { holder.word = word; holder.seen++; console.log(pick(holder.word)); }
+		console.log(holder.seen);
+	`);
+	// Inlining the first function renumbers the constants, including the
+	// table. Dropping the access helpers does so again.
+	for (const name of ['twice', '__get_property', '__set_property']) assert.ok(!app.names.includes(name), name);
+	assert.ok(app.count('pick', OP.VALUE_OP, 211) === 1);
+	await parity(t, 'switch', app, ['20', '1', '6', '-1', '3', '5']);
 });
 
 const point = 'class Point { x:int; label:string; constructor(x:int,label:string){this.x=x;this.label=label;} }\n';
