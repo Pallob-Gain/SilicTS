@@ -31,6 +31,10 @@ pub(crate) struct Bindings {
     pub widget_links: Option<Arc<(Vec<(u16, u16, u8)>, Vec<(u16, u16)>)>>,
     /// None for raw, legacy and otherwise unverified program views.
     pub depth_bound: Option<usize>,
+    /// The constant tag of each closed scalar state.
+    pub state_tags: Arc<[Option<u8>]>,
+    /// Set per function with the entries that can reach it.
+    pub state_access: Option<uvm_runtime::StateAccess>,
     exact: Arc<BTreeMap<usize, Entry>>,
 }
 
@@ -46,6 +50,7 @@ impl Bindings {
         Self { machine_numbers: package.aot_machine_numbers(), primitive_lists,
             clock: package.aot_clock_import(), exact: Arc::new(exact), direct_only: false, depth_bound: None,
             discarded_calls: Vec::new(), stringify: Vec::new(), json_literals: Vec::new(), json_moves: Vec::new(),
+            state_tags: package.aot_state_tags().into(), state_access: None,
             metadata: package.aot_metadata(), widget_links: package.aot_widget_links().map(Arc::new) }
     }
 

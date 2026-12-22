@@ -206,7 +206,7 @@ mod tests {
         let body = |position: &str| {
             format!(
                 "; SilicTS
-%uvm_invocation = type {{ i32, i32, ptr, i32, ptr, i32, ptr }}
+%uvm_invocation = type {{ i32, i32, ptr, i32, ptr, i32, ptr, ptr, ptr, ptr }}
 define i32 @fn(ptr %ctx) {{
 {position}
   %pending_group_6 = load i32, ptr %pending

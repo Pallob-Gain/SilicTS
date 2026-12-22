@@ -1,0 +1,147 @@
+// SilicTS direct UI state access in native code. Project license not selected.
+import test, { after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { compileSource } from '../compiler/index.mjs';
+import { buildAot, findClang, parseAot } from '../tools/aot.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
+
+let clang, missing;
+try { clang = findClang(); } catch (error) { missing = error.message; }
+const skip = missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false;
+mkdirSync(resolve('out'), { recursive: true });
+const directory = mkdtempSync(resolve('out', 'state-slots-'));
+after(() => rmSync(directory, { recursive: true, force: true }));
+let sequence = 0;
+
+function run(executable, args, commands) {
+	const result = spawnSync(executable, args, { input: [...commands, 'quit', ''].join('\n'),
+		encoding: 'latin1', windowsHide: true, timeout: 15000 });
+	assert.ifError(result.error);
+	return { status: result.status, frames: decodeOutput(result.stdout) };
+}
+
+/** Compare every frame of the interpreter with fixed, budgeted, dual and countdown code. */
+async function compare(source, commands) {
+	const base = join(directory, `app-${sequence++}`), input = `${base}.uvm`, output = `${base}.exe`, emitIr = `${base}.ll`;
+	writeFileSync(input, compileSource(source, { fileName: `${base}.tsx`, target: 'desktop' }));
+	const build = process.env.UVM_TEST_AOT_NO_BUILD !== '1' && sequence === 1;
+	const app = await buildAot({ input, output, clang, emitIr, fixedShape: true }, { quiet: true, build });
+	const expected = run(app.runtime, [input], commands);
+	assert.deepEqual(run(output, [], commands), expected, 'fixed AOT');
+	const ir = readFileSync(emitIr, 'utf8');
+	await buildAot({ input, output, clang }, { quiet: true, build: false });
+	assert.deepEqual(run(output, ['--budget', '1000000'], commands), expected, 'budgeted AOT');
+	assert.deepEqual(run(output, [], commands), expected, 'dual AOT');
+	await buildAot({ ...parseAot([input, '--fixed-shape']), output, clang, emitIr, checkpointCountdown: true }, { quiet: true, build: false });
+	// Production code counts down and has no exact native charges.
+	const uncounted = ({ status, frames }) => ({ status, frames: frames.map(frame =>
+		({ ...frame, metrics: { ...frame.metrics, instructions: 0 }, failure: frame.failure && { ...frame.failure, instructions: 0 } })) });
+	assert.deepEqual(uncounted(run(output, [], commands)), uncounted(expected), 'countdown AOT');
+	return { frames: expected.frames, ir };
+}
+
+const app = body => `import {state,render,View,Text,Button} from '@silicts/ui';
+	import {createDisplay} from '@silicts/display';
+	const display=createDisplay();render(App,{display});
+	function App(){${body}}`;
+const calls = (ir, helper) => ir.split(`call i32 @uvm_aot_${helper}(`).length - 1;
+const refreshed = frames => frames.map(frame => frame.metrics.bindingsEvaluated);
+
+test('scalar states refresh their readers exactly once per real change', { skip }, async () => {
+	const { frames, ir } = await compare(app(`
+		const whole=state(0);const flag=state(true);const single=state<f32>(1.5);
+		const wide=state<f64>(0.0);const byte=state<u8>(250);const short=state<i16>(-7);
+		return <View>
+			<Text>{whole.value}</Text><Text>{flag.value?'on':'off'}</Text><Text>{single.value}</Text>
+			<Text>{1.0/wide.value}</Text><Text>{byte.value}</Text><Text>{short.value}</Text>
+			<View visible={short.value<0}/>
+			<Button onClick={()=>{whole.value=whole.value;flag.value=flag.value;byte.value=250;short.value=-7;}}>Same</Button>
+			<Button onClick={()=>{whole.value++;whole.value+=2;}}>Count</Button>
+			<Button onClick={()=>flag.value=!flag.value}>Flag</Button>
+			<Button onClick={()=>single.value=0.0/(single.value-single.value)}>NaN</Button>
+			<Button onClick={()=>wide.value=wide.value*-1.0}>Sign</Button>
+			<Button onClick={()=>{byte.value+=10;short.value=short.value*-1;}}>Narrow</Button>
+			<Button onClick={()=>{whole.value=9;whole.value=3;}}>Return</Button>
+		</View>;`),
+	['click 8', 'click 9', 'click 10', 'click 11', 'click 11', 'click 12', 'click 12', 'click 13', 'click 14', 'reset', 'click 8']);
+	for (const frame of frames) assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
+	const texts = at => frames[at].widgets.slice(1, 7).map(widget => widget.text);
+	assert.deepEqual(texts(0), ['0', 'on', '1.5', 'Infinity', '250', '-7']);
+	assert.deepEqual(texts(8), ['3', 'off', 'NaN', 'Infinity', '4', '7']);
+	assert.deepEqual(texts(10), texts(0));
+	// Equal values, a second NaN and an intermediate change refresh what
+	// the interpreter refreshes. A zero with another sign is a change.
+	assert.equal(refreshed(frames)[1], 0);
+	assert.equal(refreshed(frames)[4], 1);
+	assert.equal(refreshed(frames)[5], 0);
+	assert.deepEqual(refreshed(frames).slice(6, 8), [1, 1]);
+	assert.equal(refreshed(frames)[8], 3);
+	assert.equal(calls(ir, 'load_state'), 0, ir);
+	assert.equal(calls(ir, 'store_state'), 0, ir);
+});
+
+test('every mask word selects its own state', { skip }, async () => {
+	const ids = [0, 31, 32, 63, 64, 95, 96, 129];
+	const { frames, ir } = await compare(app(`
+		${Array.from({ length: 130 }, (_, id) => `const s${id}=state(${id});`).join('')}
+		return <View>${ids.map(id => `<Text>{s${id}.value}</Text>`).join('')}
+			${ids.map(id => `<Button onClick={()=>s${id}.value+=1000}>B</Button>`).join('')}
+			<Button onClick={()=>{${ids.map(id => `s${id}.value--;`).join('')}s1.value++;}}>All</Button>
+		</View>;`),
+	[...ids.map((_, index) => `click ${1 + ids.length + index}`), `click ${1 + 2 * ids.length}`]);
+	const values = [...ids];
+	for (const [index] of ids.entries()) {
+		values[index] += 1000;
+		const frame = frames[index + 1];
+		assert.equal(frame.metrics.bindingsEvaluated, 1);
+		assert.deepEqual(frame.widgets.slice(1, 1 + ids.length).map(widget => widget.text), values.map(String));
+	}
+	assert.equal(frames.at(-1).metrics.bindingsEvaluated, ids.length);
+	assert.equal(calls(ir, 'load_state') + calls(ir, 'store_state'), 0);
+});
+
+test('loops, calls, closures and resumed bodies record like the interpreter', { skip }, async () => {
+	const { frames, ir } = await compare(app(`
+		const sum=state(0);const ready=state(false);const level=state<f64>(0.25);
+		return <View>
+			<Text>{(ready.value?'ready ':'idle ')+sum.value}</Text><Text>{level.value}</Text>
+			<Button onClick={()=>{for(let i=0;i<300;i++){sum.value+=i;if(sum.value>40000)sum.value-=40000;}}}>Loop</Button>
+			<Button onClick={()=>{const add=(by:i32):i32=>{sum.value+=by;return sum.value;};const twice=(by:i32):i32=>add(by)+add(by);console.log(twice(4),sum.value);}}>Calls</Button>
+			<Button onClick={async()=>{sum.value=1;await Promise.resolve();ready.value=true;level.value+=0.5;}}>Async</Button>
+			<Button onClick={()=>{try{sum.value+=1;if(sum.value>0)throw new Error('kept '+sum.value);}catch(error){console.log(error.message);ready.value=false;}}}>Throw</Button>
+			<Button onClick={()=>{let last=0;[1,2,3].forEach(by=>{sum.value+=by;last=sum.value;});console.log(last);}}>Each</Button>
+		</View>;`),
+	['click 3', 'click 4', 'click 5', 'click 6', 'click 7', 'reset', 'click 7']);
+	for (const frame of frames) assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
+	let sum = 0;
+	for (let i = 0; i < 300; i++) { sum += i; if (sum > 40000) sum -= 40000; }
+	assert.equal(frames[1].widgets[1].text, `idle ${sum}`);
+	assert.deepEqual(frames[2].logs, [`${2 * sum + 12} ${sum + 8}`]);
+	// The resumed body settles in a turn of its own.
+	assert.equal(frames[4].widgets[1].text, 'ready 1');
+	assert.equal(frames[4].widgets[2].text, '0.75');
+	assert.deepEqual(frames[5].logs, ['kept 2']);
+	assert.equal(frames[5].widgets[1].text, 'idle 2');
+	assert.equal(frames[6].widgets[1].text, 'idle 8');
+	assert.equal(frames[8].widgets[1].text, 'idle 6');
+	assert.equal(calls(ir, 'load_state') + calls(ir, 'store_state'), 0, ir);
+});
+
+test('managed states and typed event arguments keep the checked helper', { skip }, async () => {
+	const { frames, ir } = await compare(`import {state,render,View,Text,Button} from '@silicts/ui';
+		import {TextInput,Switch} from '@silicts/widgets';import {createDisplay} from '@silicts/display';
+		const display=createDisplay();render(App,{display});
+		function App(){const name=state('Ann');const on=state(false);const id=state<i64>(5);return <View>
+			<TextInput value={name.value} onChange={value=>name.value=value}/>
+			<Switch checked={on.value} onChange={value=>on.value=value}/>
+			<Text>{name.value+' '+on.value+' '+id.value}</Text>
+			<Button onClick={()=>{id.value++;name.value=name.value+'!';}}>Next</Button></View>;}`,
+	['input 1 text Bob', 'input 1 text Bob', 'input 2 true', 'input 2 true', 'click 4', 'reset']);
+	assert.deepEqual(frames.map(frame => frame.widgets[3].text),
+		['Ann false 5', 'Bob false 5', 'Bob false 5', 'Bob true 5', 'Bob true 5', 'Bob! true 6', 'Ann false 5']);
+	assert.deepEqual(refreshed(frames).slice(1, 6), [2, 0, 2, 0, 2]);
+	assert.ok(calls(ir, 'load_state') > 0 && calls(ir, 'store_state') > 0);
+});

@@ -51,7 +51,7 @@ pub fn append_llvm(out: &mut String, layout: Layout10) {
     .unwrap();
     writeln!(
         out,
-        "%uvm_invocation = type {{ i32, i32, ptr, i32, ptr, i{word}, ptr }}"
+        "%uvm_invocation = type {{ i32, i32, ptr, i32, ptr, i{word}, ptr, ptr, ptr, ptr }}"
     )
     .unwrap();
     writeln!(out, "%uvm_slot = type [{} x i8]", layout.stride).unwrap();

@@ -21,6 +21,7 @@ mod insert_run;
 mod polls;
 mod resume_slots;
 mod spills;
+mod states;
 mod stack_pair;
 mod rows;
 mod strips;
@@ -1468,6 +1469,8 @@ fn infer_values(
                 Operation::Value { opcode, a, b, c } => {
                     let result = match opcode {
                         0 => constant_kind(program.constants.get(b)),
+                        1 if evidence.native_strings && proof == Proof::Function =>
+                            states::result(function, a, b).unwrap_or(Kind::Dynamic),
                         9 | 55 | 84 if evidence.native_strings
                             && strings::read(function, block.operation).is_some() => {
                             // Only an always-scalar destination can defer the
@@ -2265,6 +2268,8 @@ fn dirty_flow(
         };
         if pure[pc] || deferred.get(pc).copied().unwrap_or(false) {
             match block.operation {
+                // A state store only reads its local.
+                Operation::Value { opcode: 2, .. } => {}
                 Operation::Value { a, .. } | Operation::Call { destination: a, .. }
                 | Operation::KnownTagTest { destination: a, .. } => {
                     outgoing[a] = true
@@ -2672,7 +2677,8 @@ impl Analysis {
         &mut self, program: &Program, function: &Function, kernels: &[Option<Kernel>],
     ) {
         if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
-            && function.blocks.iter().any(|b| strings::read(function, b.operation).is_some())
+            && (states::present(function)
+                || function.blocks.iter().any(|b| strings::read(function, b.operation).is_some()))
         {
             if let Some(updated) = self.with_contracts(program, function, kernels, true) {
                 *self = updated;
@@ -3037,6 +3043,7 @@ impl Analysis {
                     omitted[block.pc].is_some() || checked_defaults.contains_key(&block.pc)
                         || (block.pc >= 4 && checked_defaults.contains_key(&(block.pc - 4)))
                         || pure(operation, &kinds, program, &nonzero)
+                        || native_strings && states::direct(function, operation, &kinds)
                 }
             })
             .collect();
@@ -3723,13 +3730,6 @@ fn property_scalar_bridge(
 
 // The wire bits are shared by the scalar callback, property and frame ABIs.
 // In particular, a u64 must never take a round trip through a double.
-fn store_bits(out: &mut String, destination: usize, kind: Kind, raw: &str, label: &str) {
-    let value = match kind {
-        Kind::Primitive(kind) => primitive::from_bits(out, kind, raw, label),
-        Kind::Number => {
-            writeln!(out, "  %{label}_number = bitcast i64 {raw} to double").unwrap();
-            format!("%{label}_number")
-        }
 /// The raw bits that the scalar adapters take for one native value.
 fn scalar_bits(out: &mut String, kind: Kind, value: &str, label: &str) -> String {
     match kind {
@@ -3742,6 +3742,13 @@ fn scalar_bits(out: &mut String, kind: Kind, value: &str, label: &str) -> String
     format!("%{label}_bits")
 }
 
+fn store_bits(out: &mut String, destination: usize, kind: Kind, raw: &str, label: &str) {
+    let value = match kind {
+        Kind::Primitive(kind) => primitive::from_bits(out, kind, raw, label),
+        Kind::Number => {
+            writeln!(out, "  %{label}_number = bitcast i64 {raw} to double").unwrap();
+            format!("%{label}_number")
+        }
         Kind::Bool => {
             writeln!(out, "  %{label}_bool = trunc i64 {raw} to i1").unwrap();
             format!("%{label}_bool")
@@ -4129,13 +4136,6 @@ pub(super) fn emit(
         (analysis.property_reads[pc] || analysis.buffer_reads[pc])
             && !analysis.read_checks.contains_key(&(pc + 1)) && !analysis.optional_reads.contains_key(&pc)
     });
-    let byte_loops = if single && !mixed_reads && function.blocks.iter().any(|b|
-        matches!(b.operation, Operation::Value { opcode: 54, b: 26 | 27 | 36..=55 | 57..=77, .. }
-            | Operation::Value { opcode: 81 | 82, .. })
-            || !analysis.pure[b.pc] && matches!(b.operation, Operation::Value { opcode: 60, .. }))
-    {
-        seq::Loops::analyze(program, function, analysis)
-    } else {
     // Such a result is the frame's only escaping value and needs no slot.
     let scalar_return = |pc: usize| match function.blocks[pc].operation {
         Operation::Return { register } if single && !mixed_reads && !analysis.suspends
@@ -4163,6 +4163,13 @@ pub(super) fn emit(
                     _ => false,
                 })
     };
+    let byte_loops = if single && !mixed_reads && function.blocks.iter().any(|b|
+        matches!(b.operation, Operation::Value { opcode: 54, b: 26 | 27 | 36..=55 | 57..=77, .. }
+            | Operation::Value { opcode: 81 | 82, .. })
+            || !analysis.pure[b.pc] && matches!(b.operation, Operation::Value { opcode: 60, .. }))
+    {
+        seq::Loops::analyze(program, function, analysis)
+    } else {
         seq::Loops::default()
     };
     let ids = (single && !mixed_reads && !function.is_generator && !analysis.suspends
@@ -4187,6 +4194,7 @@ pub(super) fn emit(
                 let mut consumers = analysis.pure.clone();
                 for pc in byte_loops.casts() { consumers[pc] = true; }
                 for (pc, store) in direct_stores.iter().enumerate() { consumers[pc] |= store; }
+                for (pc, native) in consumers.iter_mut().enumerate() { *native |= scalar_return(pc).is_some(); }
                 return NativeUses::new(function, &consumers);
             }
             let mut consumers = analysis.pure.clone();
@@ -4194,7 +4202,6 @@ pub(super) fn emit(
                 if let Operation::Value { opcode: 42, a, .. } = block.operation {
                     consumers[block.pc] = analysis.kinds[a].native()
                         && analysis.ready_awaits.get(block.pc) != Some(&uvm_runtime::aot::AWAIT_READY_DISCARD);
-                for (pc, native) in consumers.iter_mut().enumerate() { *native |= scalar_return(pc).is_some(); }
                 } else if let Operation::Value { opcode: 74, a, .. } = block.operation {
                     // A cached field store after reentry can read its source
                     // from the native local even if it has no other uses.
@@ -4261,6 +4268,7 @@ pub(super) fn emit(
         crate::heap::Loops::default()
     };
     field_loops.entry(out);
+    states::entry(out, function, &analysis.pure);
     let mut constructors = if single {
         construct::Constructors::analyze(program, function, analysis)
     } else {
@@ -4851,6 +4859,12 @@ pub(super) fn emit(
                     continue;
                 }
                 let text_start = out.len();
+                if let Some(target) = native_layout {
+                    if states::emit(out, function, block.operation, &analysis.kinds, block.pc, target) {
+                        layout.instruction(block.pc, text_start, out.len());
+                        continue;
+                    }
+                }
                 if block.pc > start && scale_regions.as_ref().is_some_and(|hot| hot[block.pc])
                     && scaling::emit(out, block.pc, function.blocks[block.pc - 1].operation,
                         block.operation, &analysis.kinds, &program.constants)
@@ -4922,6 +4936,7 @@ pub(super) fn emit(
             Operation::Value { opcode: 74, a, .. } if direct_store.is_some() && !from_frame(a) => Some(a),
             Operation::Value { opcode: 74, .. } if direct_store.is_none() => views.input(pc),
             Operation::Value { opcode: 82, .. } => constructors.indexed_store(pc).map(|(index, _)| index),
+            Operation::Return { .. } => scalar_return(pc),
             _ => number_keys.get(&pc).copied(),
         };
         let await_mode = analysis.ready_awaits.get(pc).copied().unwrap_or_default();
@@ -4936,7 +4951,6 @@ pub(super) fn emit(
             if !discard && dirty.contains(&b) {
                 flush(out, &analysis.kinds, &[b], pc);
             }
-            Operation::Return { .. } => scalar_return(pc),
             // Charge once, even on cancellation. A decline hasn't enqueued a
             // job or changed scheduler order, so only that edge may retry.
             writeln!(out, "  %await_count_{pc} = load i32, ptr %pending\n  %await_one_{pc} = add i32 %await_count_{pc}, 1\n  store i32 %await_one_{pc}, ptr %pending").unwrap();
@@ -5358,6 +5372,15 @@ class_ready_{pc}:
             Operation::Branch { register, when_false } => {
                 writeln!(out, "  %condition_{pc} = call i32 @uvm_aot_condition(ptr %ctx, i32 {register})\n  switch i32 %condition_{pc}, label %condition_trap_{pc} [\n    i32 0, label %pc_{when_false}\n    i32 1, label %{next}\n  ]\ncondition_trap_{pc}:\n  store i32 2, ptr %exit_status\n  br label %exit").unwrap();
             }
+            Operation::Return { .. } if void_return(pc) => writeln!(out, "  %charged_{pc} = load i32, ptr %pending\n  %return_{pc} = call i32 @uvm_aot_return_scalar_counted(ptr %ctx, i32 {}, i64 0, i32 %charged_{pc})\n  ret i32 %return_{pc}",
+                uvm_runtime::aot::RETURN_UNDEFINED).unwrap(),
+            Operation::Return { register } if scalar_return(pc).is_some() => {
+                let kind = analysis.kinds[register];
+                writeln!(out, "  %result_{pc} = load {}, ptr %r{register}", kind.llvm()).unwrap();
+                let bits = scalar_bits(out, kind, &format!("%result_{pc}"), &format!("result_{pc}"));
+                writeln!(out, "  %charged_{pc} = load i32, ptr %pending\n  %return_{pc} = call i32 @uvm_aot_return_scalar_counted(ptr %ctx, i32 {}, i64 {bits}, i32 %charged_{pc})\n  ret i32 %return_{pc}",
+                    if kind == Kind::UInt32 { Kind::Number.tag() } else { kind.tag() }).unwrap();
+            }
             Operation::Return { register } => writeln!(out, "  %charged_{pc} = load i32, ptr %pending\n  %return_{pc} = call i32 @uvm_aot_return_counted(ptr %ctx, i32 {register}, i32 %charged_{pc})\n  ret i32 %return_{pc}").unwrap(),
             Operation::Throw { register } => {
                 let register = function.throw_operand(pc, register);
@@ -5372,15 +5395,6 @@ class_ready_{pc}:
                     if let Some((parameter, copies, cold_arm)) = projection {
                         let quota_guard = copies != 0;
                         let arguments = function.storage_window(arguments);
-            Operation::Return { .. } if void_return(pc) => writeln!(out, "  %charged_{pc} = load i32, ptr %pending\n  %return_{pc} = call i32 @uvm_aot_return_scalar_counted(ptr %ctx, i32 {}, i64 0, i32 %charged_{pc})\n  ret i32 %return_{pc}",
-                uvm_runtime::aot::RETURN_UNDEFINED).unwrap(),
-            Operation::Return { register } if scalar_return(pc).is_some() => {
-                let kind = analysis.kinds[register];
-                writeln!(out, "  %result_{pc} = load {}, ptr %r{register}", kind.llvm()).unwrap();
-                let bits = scalar_bits(out, kind, &format!("%result_{pc}"), &format!("result_{pc}"));
-                writeln!(out, "  %charged_{pc} = load i32, ptr %pending\n  %return_{pc} = call i32 @uvm_aot_return_scalar_counted(ptr %ctx, i32 {}, i64 {bits}, i32 %charged_{pc})\n  ret i32 %return_{pc}",
-                    if kind == Kind::UInt32 { Kind::Number.tag() } else { kind.tag() }).unwrap();
-            }
                         writeln!(out, "  %forward_{pc} = call i32 @uvm_aot_forward_ref(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments}, i32 {parameter})").unwrap();
                         if quota_guard {
                             writeln!(out, "  %quota_{pc} = icmp eq i32 %forward_{pc}, {}\n  br i1 %quota_{pc}, label %ref_cold_{pc}, label %ref_done_{pc}\nref_done_{pc}:", uvm_runtime::aot::SCALAR_DECLINED).unwrap();

@@ -326,7 +326,7 @@ A decline preserves the original operation and its failure position.
 
 | Record | Fields and byte offsets |
 | --- | --- |
-| Invocation | function 0, PC 4, slots 8, base 8+P, control word pointer 8+2P, register string charge 8+3P, constants 8+4P |
+| Invocation | function 0, PC 4, slots 8, base 8+P, control word pointer 8+2P, register string charge 8+3P, constants 8+4P, states 8+5P, read mask 8+6P, change mask 8+7P |
 | Bytes | header 0, length 8, data 12 |
 | Backing | header 0, length 8, borrow word 12, data pointer 16 |
 | View | header 0, element 8, flags 9, byte offset 12, element count 16, backing pointer 20 or 24, data pointer 24 or 32 |
@@ -355,6 +355,47 @@ therefore take its position from a checkpoint before it. Generated code stores
 the operation's own PC before any helper that reads the position, in both
 modes. This includes a kernel call that takes the ordinary call path at the
 depth limit, right after its checkpoint.
+
+### Closed scalar states
+
+The states pointer addresses the UI states of the application, in package
+order, with the stride and the payload offsets of a register slot. The read
+mask and the change mask are arrays of 64-bit words with one bit per state.
+A mask is null when the invocation records nothing: only a binding has a read
+mask, and only an event or an owner turn has a change mask. Startup has
+neither. None of the three pointers changes while the invocation lives.
+Generated code reads and writes a mask in little-endian 32-bit halves.
+
+A state is closed if its initial constant is a Number, a Bool or a primitive
+of kind 1 through 9. These are all writers of a state cell:
+
+| Writer | Why the kind stays |
+| --- | --- |
+| Mount and reset | Clone the initial constant |
+| `STORE_STATE` in the interpreter and in `uvm_aot_store_state` | Trap before a write of another type |
+| Generated code | Writes only a native value of the verified kind, and never the tag |
+
+Disposal clears the array and runs no application code after it. Widget input,
+test-mode commands and controlled widgets only pass callback arguments.
+Snapshots only read, and there is no restore. A new writer must keep this rule.
+
+The fixed emitter reads and writes a closed cell inline when the register has
+the same verified representation. A string, a nullable state, a wide integer
+and an argument of unproven kind keep the helper.
+
+- A load sets the state's bit in the read mask, like the helper.
+- A store compares with SameValue. An equal value, including a second NaN,
+  keeps the bits of the cell and the change mask. Zeros of different sign
+  differ. Any other value is stored and sets the change bit.
+
+Neither access can fail, allocate, collect or observe the position. It needs no
+position store and keeps its instruction charge.
+
+The host proves from the direct calls of the verified package which entries
+reach a function. If all of them have the same mask, generated code uses it
+without a test. Otherwise it selects a scratch word for a null mask. Closures
+and suspended bodies always test. A worker owns no states, so a function that a
+worker can enter keeps the helper, which traps there.
 
 The runtime must republish slots whenever the arena changes. All current
 [helper contracts](../../aot/src/lib.rs) allow position reads and changes

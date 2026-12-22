@@ -94,6 +94,9 @@ layout_fields!(
     invocation_control,
     invocation_register_strings,
     invocation_constants,
+    invocation_states,
+    invocation_reads,
+    invocation_writes,
 );
 
 pub const fn abi10(pointer_bytes: u32, features: u32) -> Layout10 {
@@ -155,7 +158,7 @@ pub const fn abi10(pointer_bytes: u32, features: u32) -> Layout10 {
         view_length: 16,
         view_backing,
         view_data: view_backing + p,
-        invocation_size: 8 + 5 * p,
+        invocation_size: 8 + 8 * p,
         invocation_function: 0,
         invocation_pc: 4,
         invocation_slots: 8,
@@ -163,6 +166,9 @@ pub const fn abi10(pointer_bytes: u32, features: u32) -> Layout10 {
         invocation_control: 8 + 2 * p,
         invocation_register_strings: 8 + 3 * p,
         invocation_constants: 8 + 4 * p,
+        invocation_states: 8 + 5 * p,
+        invocation_reads: 8 + 6 * p,
+        invocation_writes: 8 + 7 * p,
     }
 }
 
@@ -264,7 +270,7 @@ mod tests {
         let wide = abi10(4, BIGINT);
         let host = abi10(8, BIGINT);
         assert_eq!((small.stride, wide.stride, host.stride), (16, 24, 32));
-        assert_eq!((small.invocation_size, host.invocation_size), (28, 48));
+        assert_eq!((small.invocation_size, host.invocation_size), (40, 72));
         assert_eq!((small.view_size, host.view_size), (28, 40));
         assert_eq!((small.primitive_kind, host.primitive_bits), (1, 4));
         assert_ne!(small.fingerprint(), wide.fingerprint());
