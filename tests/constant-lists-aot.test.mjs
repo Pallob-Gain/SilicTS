@@ -93,6 +93,79 @@ test('long literals keep their charges in loops, handlers and async bodies', { t
 	}, undefined, app => compareCountdown(app, expected));
 });
 
+// Suspended frames and mixed bodies write native locals back at the next
+// effect, so the literal has to publish the values that outlive it.
+test('numbers computed before a literal survive it', { timeout: 720000 }, async t => {
+	const expected = ['43 21 7 -2.5 true', 'late 3.75 26', '45 5', '2209 26 45', '40 47 6 false', '1060 0.5 true 3'];
+	await compareTyped(t, `
+		function read(i: int): int { return i * 7; }
+		function half(value: int): f64 { return value * 0.5; }
+		async function scaled(y: int): Promise<int> {
+			const x = read(y) + 1;
+			const steps: int[] = [5, 6, 7, 8];
+			await null;
+			return x * 100 + steps[1] + y;
+		}
+		async function mixed(y: int): Promise<int> {
+			const ratio = half(y) + 0.25;
+			const big = read(y) > 40;
+			let sum = y + 12;
+			try {
+				const steps: int[] = [5, 6, 7, 8];
+				await null;
+				sum += steps[2];
+				if (big) throw new Error('late');
+			} catch (error) {
+				await null;
+				console.log(error.message, ratio, sum);
+			}
+			return sum;
+		}
+		async function looped(rounds: int): Promise<int> {
+			let sum = 0;
+			let last = 0;
+			for (let i = 0; i < rounds; i++) {
+				const weight = read(i) + i;
+				const steps: i16[] = [1, 2, 3, 4, 5];
+				await null;
+				sum += weight + steps[i] - i * 5;
+				last = steps[i];
+			}
+			console.log(sum, last);
+			return sum;
+		}
+		function* walk(start: int): Generator<int, void, undefined> {
+			const x = read(start) + 5;
+			const steps: int[] = [5, 6, 7, 8];
+			yield x;
+			yield x + steps[2];
+		}
+		function consumed(start: int): boolean {
+			const base = read(start) * 50;
+			const ratio = half(start - 2);
+			const odd = start % 2 === 1;
+			const steps: u8[] = [1, 2, 3, 4];
+			let sum = 0;
+			for (const item of walk(0)) sum += item * steps[1];
+			sum -= 29;
+			console.log(base + sum + steps[3] + 1, ratio, odd, steps[2]);
+			return odd;
+		}
+		const base = read(3);
+		let level = base * 2 + 1;
+		const ratio = half(-5);
+		const odd = level % 2 === 1;
+		const steps: int[] = [5, 6, 7, 8];
+		await null;
+		console.log(level, base, steps[2], ratio, odd);
+		const results = await Promise.all([scaled(3), mixed(7), looped(5)]);
+		console.log(results[0], results[1], results[2]);
+		const items = walk(5);
+		console.log(items.next().value, items.next().value, steps[1], items.next().done !== true);
+		consumed(3);
+	`, expected, ir => assert.equal(tables(ir).length, 6), undefined, app => compareCountdown(app, expected));
+});
+
 test('lists that anything could change are built as before', { timeout: 360000 }, t => compareTyped(t, `
 	const written: int[] = [1, 0, 0, 0];
 	const alias = written;

@@ -165,6 +165,9 @@ native order, the PCs of the `POLL` instructions inside the literal, the
 element count, the constructor's PC and the element kind. `value` and
 `length` are registers of the last push. They hold no storage and are dead
 after the literal, like every other register that the literal writes.
+Before the call, generated code writes back every native local that is still
+read later and that an instruction of the literal would have written back.
+Later code, such as a suspension, relies on those frame slots.
 
 The list counts as one container and charges its ordinary 28 bytes plus
 eight per element, although no element is in RAM. Identity, release and

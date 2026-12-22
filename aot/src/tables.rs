@@ -26,6 +26,8 @@ pub(crate) struct Table {
     pub polls: Vec<u64>,
     /// The value and result registers of the last push.
     pub scratch: [usize; 2],
+    /// Registers whose value at `end` is still read. None is in `scratch`.
+    pub live: Vec<usize>,
 }
 
 impl Table {
@@ -35,17 +37,40 @@ impl Table {
 
     /// Run the whole literal in one call. The original instructions follow
     /// without a predecessor, so LLVM drops them.
-    /// `resets` holds what those instructions do to borrowed windows.
-    pub fn emit(&self, out: &mut String, function: usize, resets: &str) {
+    /// `dirty_at` is the final writeback plan of the body and `resets` holds
+    /// what the skipped instructions do to borrowed windows.
+    pub fn emit(
+        &self,
+        out: &mut String,
+        function: usize,
+        kinds: &[crate::scalar::Kind],
+        dirty_at: &[Vec<usize>],
+        resets: &str,
+    ) {
         let Self {
             start,
             end,
             list,
             scratch: [value, length],
+            live,
             ..
         } = self;
-        writeln!(out, "  store i32 {start}, ptr %position_pc, !alias.scope !2
-  ; silicts-pc {start}
+        writeln!(
+            out,
+            "  store i32 {start}, ptr %position_pc, !alias.scope !2"
+        )
+        .unwrap();
+        // Later code relies on every writeback planned inside the literal.
+        // A value that ends there leaves its flag clear without a write.
+        let mut planned = dirty_at[*start..*end].concat();
+        planned.sort_unstable();
+        planned.dedup();
+        let (kept, ended): (Vec<_>, Vec<_>) = planned.into_iter().partition(|r| live.contains(r));
+        crate::scalar::flush(out, kinds, &kept, format_args!("table_{start}"));
+        for register in ended {
+            writeln!(out, "  store i1 false, ptr %dirty_{register}").unwrap();
+        }
+        writeln!(out, "  ; silicts-pc {start}
   %table_{start} = call i32 @uvm_aot_list_table(ptr %ctx, ptr {}, i32 {list}, i32 {value}, i32 {length})",
             self.symbol(function)).unwrap();
         let (status, next) = (format!("table_{start}"), format!("table_done_{start}"));
@@ -192,6 +217,9 @@ fn literal(
         words,
         polls,
         scratch: [written[written.len() - 2], written[written.len() - 1]],
+        live: (0..function.registers)
+            .filter(|&register| live.needs(end, register))
+            .collect(),
     })
 }
 

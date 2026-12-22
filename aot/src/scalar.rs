@@ -55,7 +55,7 @@ fn optional_index_read(opcode: u8, b: usize) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Bottom,
     Number,
     UInt32,
@@ -3399,7 +3399,10 @@ fn forward_await(out: &mut String, pc: usize, a: usize, b: usize, analysis: &Ana
     writeln!(out, "  store {} {value}, ptr %r{a}\n  store i1 {dirty}, ptr %dirty_{a}\n  br label %pc_{}", kinds[a].llvm(), pc + 1).unwrap();
 }
 
-fn flush(out: &mut String, kinds: &[Kind], registers: &[usize], pc: usize) {
+/// `pc` only names the labels and values of this site.
+pub(crate) fn flush(
+    out: &mut String, kinds: &[Kind], registers: &[usize], pc: impl std::fmt::Display,
+) {
     out.push_str("  ; silicts-internal\n");
     for &register in registers {
         let kind = &kinds[register];
@@ -4685,7 +4688,7 @@ pub(super) fn emit(
                     staged.invalidate(&mut resets, pc, pc + 1);
                     views.reset(&mut resets, pc);
                 }
-                table.emit(out, id, &resets);
+                table.emit(out, id, &analysis.kinds, dirty_at, &resets);
             }
         }
         if analysis.pure[start] {
