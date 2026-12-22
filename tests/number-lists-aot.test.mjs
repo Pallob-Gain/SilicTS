@@ -122,8 +122,12 @@ test('dense lists preserve aliasing, iteration growth and last-element reads acr
 		assert.match(ir, /%offset_float_\d+ = bitcast i32/);
 		// The returned offset in retainedOffset remains observable.
 		assert.equal((ir.match(/call ptr @uvm_aot_byte_store_window\(/g) ?? []).length, 4);
-		assert.match(ir, /store i8 %raw_byte_\d+_1, ptr %raw_out_\d+_1, align 1/);
-		assert.match(ir, /%raw_f32_\d+ = load float/);
+		// Each write stores its machine value at once, swapped where needed.
+		assert.match(ir, /store i16 %write_in_\d+(\.s)?, ptr %write_ptr_\d+\1, align 1/);
+		assert.match(ir, /store i16 %write_swap_\d+(\.s)?, ptr %write_ptr_\d+\1, align 1/);
+		assert.match(ir, /store i32 %write_bits_\d+(\.s)?, ptr %write_ptr_\d+\1, align 1/);
+		assert.equal(ir.match(/^strip_start_\d+:/gm)?.length, 12);
+		assert.match(ir, /%write_in_\d+ = load float/);
 		assert.doesNotMatch(ir, /%raw_f32_\d+ = fptrunc double/);
 	});
 });

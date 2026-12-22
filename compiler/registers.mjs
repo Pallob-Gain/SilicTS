@@ -245,8 +245,10 @@ const scalarConstant = value => typeof value === 'number' || typeof value === 'b
  * Registers that may have a use requirement (`requirements` in
  * aot/src/scalar.rs, a subset of these): an operand of arithmetic, comparison,
  * NOT, a branch, a PRIMITIVE operation or a possible kernel call, or the source
- * of a MOVE whose destination has one. A register without one keeps an empty
- * requirement however many such values share it.
+ * of a MOVE whose destination has one. A checked copy (`checkCopies`) replaces
+ * such a MOVE and keeps its rule, or the read it checks could share a slot with
+ * a managed value and lose its native form. A register without a requirement
+ * keeps an empty one however many such values share it.
  */
 function requiredRegisters(code, registers, kernel) {
 	const required = new Uint8Array(registers);
@@ -259,7 +261,7 @@ function requiredRegisters(code, registers, kernel) {
 	}
 	for (let changed = true; changed;) {
 		changed = false;
-		for (const [opcode, a, b] of code) if (opcode === 3 && required[a] && !required[b]) { required[b] = 1; changed = true; }
+		for (const [opcode, a, b] of code) if ((opcode === 3 || opcode === OP.UNBOX) && required[a] && !required[b]) { required[b] = 1; changed = true; }
 	}
 	return required;
 }
@@ -993,6 +995,33 @@ function checkedBindings(compiler, info, parameters) {
 	return found;
 }
 
+/**
+ * Run the entry checks first, in parameter order, and then the plain copies of
+ * the other parameters. Copy removal and separate in-place checks can leave
+ * another order, and native code joins only an ordered prefix of checks with
+ * the argument loads. These instructions read arguments and each fills a local
+ * of its own, so their order changes only which check reports first.
+ */
+export function orderEntryChecks(compiler, fn, arity, handlers) {
+	const code = fn.instructions, filled = new Set();
+	let end = 0;
+	for (; end < code.length; end++) {
+		const [op, to, from, c] = code[end];
+		if (from >= arity || filled.has(to) || !(op === OP.UNBOX && (to === from || to >= arity) || op === OP.MOVE && !c && to >= arity)) break;
+		filled.add(to);
+	}
+	const inside = pc => pc > 0 && pc < end;
+	if (code.some(([op, , , target]) => (op === OP.JUMP || op === OP.JUMP_FALSE) && inside(target)) ||
+		handlers.some(h => inside(h.start) || inside(h.end) || h.catchPC < end)) return;
+	const key = pc => code[pc][0] === OP.UNBOX ? code[pc][2] : arity + pc;
+	const order = Array.from({ length: end }, (_, pc) => pc).sort((left, right) => key(left) - key(right) || left - right);
+	if (order.every((from, to) => from === to)) return;
+	fn.instructions = [...order.map(pc => code[pc]), ...code.slice(end)];
+	const positions = compiler.sourceMap?.positions.get(fn.id);
+	if (positions) compiler.sourceMap.positions.set(fn.id, positions
+		.map(entry => entry.pc < end ? { ...entry, pc: order.indexOf(entry.pc) } : entry).sort((left, right) => left.pc - right.pc));
+}
+
 export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGISTER_ALLOCATION !== '0', report = process.env.SILICTS_REGISTER_REPORT === '1' } = {}) {
 	const typed = typedVersion(compiler.packageVersion);
 	let info = typed || enabled ? information(compiler) : undefined;
@@ -1114,6 +1143,7 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 	if (typed) {
 		protectKernelBudgets(compiler.functions, info.kernel);
 		insertPolls(compiler);
+		for (const fn of compiler.functions) orderEntryChecks(compiler, fn, info.arity.get(fn.id) ?? 0, info.handlers.get(fn.id) ?? []);
 	}
 	if (typed && enabled) markDiscardedCalls(compiler, info);
 }

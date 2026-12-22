@@ -4,6 +4,7 @@ import test from 'node:test';
 import { OP } from '../compiler/opcodes.mjs';
 import { REP } from '../compiler/types.mjs';
 import { insertPolls } from '../compiler/polls.mjs';
+import { orderEntryChecks } from '../compiler/registers.mjs';
 import { SourceMapCollector } from '../compiler/source-map.mjs';
 
 const load = [OP.CONST, 1, 0, 0];
@@ -149,4 +150,30 @@ test('the instruction cap counts both entry and read checks even with no added p
 	insertPolls(exact);
 	assert.equal(exact.functions[0].instructions.length, 65536);
 	assert.throws(() => insertPolls(sized(65535)), /65536 instructions/);
+});
+
+test('entry checks run in parameter order before the plain parameter copies', () => {
+	const check = (to, from) => [OP.UNBOX, to, from, REP.NUMBER], copy = (to, from) => [OP.MOVE, to, from, 0];
+	const location = (line, pc) => ({ file: 0, line, column: 1, pc });
+	const compiler = program([check(3, 3), copy(6, 2), check(5, 1), copy(7, 1), check(4, 0), load, done]);
+	const [fn] = compiler.functions;
+	compiler.sourceMap.positions.set(0, [location(3, 0), location(1, 2), location(2, 4), location(9, 5)]);
+	orderEntryChecks(compiler, fn, 4, [{ start: 0, end: 7, catchPC: 5 }]);
+	assert.deepEqual(fn.instructions, [check(4, 0), check(5, 1), check(3, 3), copy(6, 2), copy(7, 1), load, done]);
+	assert.deepEqual(compiler.sourceMap.positions.get(0), [location(2, 0), location(1, 1), location(3, 2), location(9, 5)]);
+
+	// Another entry into the prologue, a repeated local or a use of a local
+	// ends or prevents the change.
+	for (const [code, handlers] of [
+		[[check(5, 1), check(4, 0), [OP.JUMP, 0, 0, 1]], []],
+		[[check(5, 1), check(4, 0), done], [{ start: 1, end: 3, catchPC: 2 }]],
+		[[check(5, 1), check(4, 0), done], [{ start: 0, end: 2, catchPC: 1 }]],
+		[[check(4, 1), check(4, 0), done], []],
+		[[check(5, 1), copy(6, 5), check(4, 0), done], []],
+		[[check(5, 1), [OP.MOVE, 6, 2, 1], check(4, 0), done], []],
+	]) {
+		const other = program(code);
+		orderEntryChecks(other, other.functions[0], 4, handlers);
+		assert.equal(other.functions[0].instructions, code);
+	}
 });
