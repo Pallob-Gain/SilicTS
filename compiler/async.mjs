@@ -382,7 +382,7 @@ export class AsyncLanguage {
 				return this.compiler.libraryLanguage.invoke(fn,fn.expression(expression),args,node);
 			}
 		}
-		if (!ts.isPropertyAccessExpression(expression) || expression.questionDotToken) return;
+		if (!ts.isPropertyAccessExpression(expression)) return;
 		const receiver = expression.expression, name = expression.name.text;
 		if (this.global(receiver, 'Promise')) {
 			this.use(fn, node);

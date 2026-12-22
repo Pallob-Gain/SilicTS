@@ -5,6 +5,7 @@ import { includesBigInt } from './bigint-comparisons.mjs';
 import { closedCalls } from './closed-calls.mjs';
 import { MACHINE_OP as M, MACHINE_PACKAGE_VERSION } from './numeric-bytecode.mjs';
 import { compare, convert, convertConstant, integerLayout, isFloat, machineType, resultType, singleLiteral, typedOperation } from './numeric-rules.mjs';
+import { presentType } from './optional-types.mjs';
 
 const scalars = ['f64', 'u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64', 'f32'];
 const arithmetic = new Map([
@@ -50,7 +51,7 @@ function numericShape(fn, node) {
 function mixedTextRead(fn, operand) {
 	const node = ts.skipParentheses(operand);
 	if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return false;
-	const { checker } = fn.compiler, owner = checker.getTypeAtLocation(node.expression);
+	const { checker } = fn.compiler, owner = presentType(checker, node.expression);
 	const key = ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression;
 	const field = ts.isPropertyAccessExpression(node) || ts.isStringLiteralLike(key) || ts.isNumericLiteral(key)
 		? checker.getPropertyOfType(owner, key.text) : undefined;
@@ -305,6 +306,19 @@ export class NumericEmission {
 		return littleEndian === undefined
 			? fn.callValues(OP.BUFFER_OP, 57 + storage, [receiver, index], node)
 			: fn.callValues(OP.BUFFER_OP, 67 + storage, [receiver, index, littleEndian], node);
+	}
+
+	integerIndex(node) {
+		const type = this.report.conversions.get(node)?.to ?? this.report.kinds.get(node);
+		return type && !isFloat(type) ? type : undefined;
+	}
+
+	// The length is never negative, so the wrapped index only has to be less.
+	insideLength(fn, node, index, length) {
+		const from = this.integerIndex(node);
+		if (!from) return fn.fail(node, 'An optional index requires an integer');
+		const wide = machineType(from, this.pointer).endsWith('64') ? 'u64' : 'u32';
+		return emit(fn, node, this.kind(wide), M.MIXED_LT, this.coerce(fn, node, index, from, wide), length);
 	}
 
 	coerce(fn, node, value, from, to, mode) {

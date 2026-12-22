@@ -9,6 +9,7 @@ import { inferConstantBindings } from './numeric-assignment.mjs';
 import { checkNumericBindings } from './numeric-inference.mjs';
 import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
 import { isProjectedCatchBinding } from './exception-types.mjs';
+import { presentType } from './optional-types.mjs';
 
 export const SOUND_CODES = Object.freeze({
 	any: 98001, assignment: 98002, assertion: 98003, narrowing: 98004, void: 98005,
@@ -177,7 +178,7 @@ class SoundValidator {
 			if (!ts.isPropertyAccessExpression(access) && !ts.isElementAccessExpression(access)) return;
 			const method = this.memberSymbol(access);
 			if (!['call', 'apply'].includes(method?.name) || !this.types.intrinsic(method)) return;
-			const operations = this.checker.getTypeAtLocation(access.expression).getCallSignatures();
+			const operations = presentType(this.checker, access.expression).getCallSignatures();
 			if (!operations.some(operation => this.types.intrinsic(operation.declaration?.name, 'object-assign'))) return;
 			if (method.name === 'call') args = args.slice(1);
 			else {
@@ -841,7 +842,7 @@ class SoundValidator {
 		const element = this.types.element(rest);
 		// Compare the instantiated TS element to the declared receiver first.
 		// The effective view can additionally carry exact machine field widths.
-		const receiver = this.types.type(this.checker.getTypeAtLocation(call.expression.expression));
+		const receiver = this.types.type(presentType(this.checker, call.expression.expression));
 		if (receiver.kind === 'array' && element.kind === 'object' && element.type &&
 			element === this.types.element(receiver)) return this.types.element(array);
 	}
@@ -1138,7 +1139,7 @@ class SoundValidator {
 		if (ts.isPropertyAccessExpression(node)) return this.types.symbol(node.name);
 		const keyType = node.argumentExpression && this.checker.getTypeAtLocation(node.argumentExpression);
 		const name = keyType?.flags & (ts.TypeFlags.StringLiteral|ts.TypeFlags.NumberLiteral) ? String(keyType.value) : node.argumentExpression && (ts.isStringLiteral(node.argumentExpression)||ts.isNumericLiteral(node.argumentExpression)) ? node.argumentExpression.text : undefined;
-		return name === undefined ? undefined : this.checker.getPropertyOfType(this.checker.getTypeAtLocation(node.expression), name);
+		return name === undefined ? undefined : this.checker.getPropertyOfType(presentType(this.checker, node.expression), name);
 	}
 	checkMethodExtraction(node) {
 		if (this.writeTargets.has(node)) return;
@@ -1195,7 +1196,7 @@ class SoundValidator {
 		const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
 		if (!declaration) return;
 		let declared = this.checker.getTypeOfSymbolAtLocation(symbol,declaration);const narrowed=this.checker.getTypeAtLocation(node);
-		if(ts.isIndexSignatureDeclaration(declaration)&&(ts.isPropertyAccessExpression(node)||ts.isElementAccessExpression(node))){const base=this.checker.getTypeAtLocation(node.expression),key=ts.isElementAccessExpression(node)&&node.argumentExpression?this.checker.getTypeAtLocation(node.argumentExpression):undefined,kind=key&&(numericRepresentation(key).like || this.types.nativeKind(key))?ts.IndexKind.Number:ts.IndexKind.String;declared=this.checker.getIndexTypeOfType(base,kind) ?? this.checker.getIndexTypeOfType(base,ts.IndexKind.String) ?? declared;}
+		if(ts.isIndexSignatureDeclaration(declaration)&&(ts.isPropertyAccessExpression(node)||ts.isElementAccessExpression(node))){const base=presentType(this.checker,node.expression),key=ts.isElementAccessExpression(node)&&node.argumentExpression?this.checker.getTypeAtLocation(node.argumentExpression):undefined,kind=key&&(numericRepresentation(key).like || this.types.nativeKind(key))?ts.IndexKind.Number:ts.IndexKind.String;declared=this.checker.getIndexTypeOfType(base,kind) ?? this.checker.getIndexTypeOfType(base,ts.IndexKind.String) ?? declared;}
 		const optionalNarrowed = !!(symbol.flags & ts.SymbolFlags.Optional) && !(narrowed.flags & ts.TypeFlags.Undefined) && !(narrowed.isUnion() && narrowed.types.some(item=>item.flags & ts.TypeFlags.Undefined));
 		if (declared === narrowed && !optionalNarrowed || !this.checker.isTypeAssignableTo(narrowed, declared)) return;
 		let declaredDescription = this.types.type(declared);const narrowDescription = this.types.type(narrowed);

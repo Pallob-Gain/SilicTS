@@ -3,6 +3,7 @@ import ts from 'typescript';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { PrimitiveLanguage } from './primitives.mjs';
 import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
+import { isChainReceiver } from './optional-types.mjs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -547,6 +548,9 @@ export class SoundTypes {
 		if (settled && this.isPromise(result)) {
 			result = { ...result, args: [settled === 'f64' ? { kind: 'number' } : { kind: 'native', name: settled }] };
 		}
+		// A step of an optional chain only runs on a present receiver.
+		if (result.kind === 'union' && isChainReceiver(node))
+			result = this.union(result.items.filter(item => !['null', 'undefined'].includes(item.kind)));
 		this.inProgress.delete(node);
 		if (!bindings.size) this.expressionCache.set(node, result);
 		return result;

@@ -3,6 +3,8 @@ import ts from 'typescript';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { packedCallback } from './packed-callbacks.mjs';
 import { OP } from './bytecode.mjs';
+import { optionalIndex } from './optional-chains.mjs';
+import { optionalRead } from './optional-types.mjs';
 
 const names = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'DataView', 'Buffer', 'ArrayBuffer', 'PackedArray'];
 const widths = [1, 1, 1, 2, 2, 4, 4, 4, 8];
@@ -76,7 +78,7 @@ export class BufferLanguage {
 	value(fn, node) { return node ? fn.expression(node) : this.constant(fn, null, this.compiler.sourceFile); }
 	args(fn, node, min, max, generic = false) {
 		const args = node.arguments ?? [];
-		if (node.questionDotToken || (!generic && node.typeArguments?.length) || args.length < min || args.length > max || args.some(ts.isSpreadElement))
+		if ((!generic && node.typeArguments?.length) || args.length < min || args.length > max || args.some(ts.isSpreadElement))
 			fn.fail(node, `This binary memory operation requires ${min === max ? min : `${min}–${max}`} arguments without spread or generic calls`);
 		return [...args];
 	}
@@ -152,12 +154,11 @@ export class BufferLanguage {
 		if (!ts.isPropertyAccessExpression(node)) return undefined;
 		const staticKind = this.constructorKind(node.expression);
 		if (staticKind !== undefined) {
-			if (node.name.text === 'BYTES_PER_ELEMENT' && staticKind < 9 && !node.questionDotToken) return this.byteWidth(fn, widths[staticKind], node);
+			if (node.name.text === 'BYTES_PER_ELEMENT' && staticKind < 9) return this.byteWidth(fn, widths[staticKind], node);
 			fn.fail(node, 'Unsupported binary memory constructor property');
 		}
 		const kind = this.kind(this.compiler.checker.getTypeAtLocation(node.expression));
 		if (kind === undefined) return undefined;
-		if (node.questionDotToken) fn.fail(node, 'Optional binary memory access is unsupported');
 		if (node.name.text === 'BYTES_PER_ELEMENT' && kind === 12) {
 			this.use(fn, node); fn.expression(node.expression);
 			return this.byteWidth(fn, primitiveWidths[this.packedKind(this.compiler.checker.getTypeAtLocation(node.expression), node) - 1], node);
@@ -172,7 +173,7 @@ export class BufferLanguage {
 		if (!ts.isElementAccessExpression(node)) return undefined;
 		const kind = this.kind(this.compiler.checker.getTypeAtLocation(node.expression));
 		if (kind === undefined) return undefined;
-		if (kind === 9 || kind === 11 || node.questionDotToken || !node.argumentExpression) fn.fail(node, 'Numeric indexing requires a typed array or Buffer');
+		if (kind === 9 || kind === 11 || !node.argumentExpression) fn.fail(node, 'Numeric indexing requires a typed array or Buffer');
 		if (kind === 12) this.packedKind(this.compiler.checker.getTypeAtLocation(node.expression), node);
 		this.use(fn, node); fn.assertType(node.argumentExpression, 'number');
 		// Snapshot the receiver before evaluating an index with side effects.
@@ -187,7 +188,12 @@ export class BufferLanguage {
 		const op = ref.viewKind <= 8 ? 47 + ref.viewKind : ref.viewKind === 10 ? 57 : 37;
 		return this.op(fn, op, [...ref, value], node);
 	}
-	index(fn, node) { const ref = this.reference(fn, node); return ref ? this.indexRead(fn, ref, node) : undefined; }
+	index(fn, node) {
+		const ref = this.reference(fn, node);
+		if (!ref) return;
+		const read = () => this.indexRead(fn, ref, node);
+		return optionalRead(node) ? optionalIndex(fn, node, ref[1], this.op(fn, 3, [ref[0]], node), read) : read();
+	}
 	update(fn, node) {
 		const ref = this.reference(fn, node.operand);
 		if (!ref) return undefined;
@@ -223,7 +229,6 @@ export class BufferLanguage {
 		const staticKind = this.constructorKind(expression.expression), name = expression.name.text;
 		if (staticKind !== undefined) {
 			this.use(fn, node);
-			if (expression.questionDotToken) fn.fail(node, 'Optional binary memory calls are unsupported');
 			if (staticKind === 11 && name === 'isView') { const args = this.args(fn, node, 1, 1); return this.op(fn, 21, args.map(arg => fn.expression(arg)), node); }
 			if (staticKind < 9 && (name === 'of' || name === 'from')) {
 				if (name === 'of') { this.args(fn, node, 0, 65535); return this.literal(fn, node, staticKind, node.arguments); }
@@ -249,7 +254,6 @@ export class BufferLanguage {
 		const kind = this.kind(this.compiler.checker.getTypeAtLocation(expression.expression));
 		if (kind === undefined) return undefined;
 		this.use(fn, node);
-		if (expression.questionDotToken) fn.fail(node, 'Optional binary memory calls are unsupported');
 		const object = fn.expression(expression.expression);
 		if ((kind < 9 || kind === 12) &&
 			(name === 'includes' || name === 'indexOf' || name === 'lastIndexOf')) {

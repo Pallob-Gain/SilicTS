@@ -9,6 +9,7 @@ import { createNumericConstantResolver } from './numeric-constants.mjs';
 import { admitsNumber, checkNumericConstraint, resolveNumericSignature } from './numeric-overloads.mjs';
 import { inferConstantBindings, integralExpression, numericReturns } from './numeric-assignment.mjs';
 import { commonType, constantType, defaultType, isFloat, resultType, underlyingType } from './numeric-rules.mjs';
+import { presentType } from './optional-types.mjs';
 
 const arithmetic = new Set(['+', '-', '*', '/', '%', '**', '<<', '>>', '>>>', '|', '&', '^']);
 const relations = new Set(['<', '>', '<=', '>=', '==', '!=', '===', '!==']);
@@ -33,7 +34,7 @@ export function machineExpressions(validator, declarations, options) {
 	const appliedLists = new Set(), indirectArguments = new Map();
 	const inferredCallbackResults = new WeakMap();
 	const results = new Map(), contexts = new Map(), arrayKinds = new Map(), inProgress = new Set();
-	const typeAt = node => checker.getTypeAtLocation(node);
+	const typeAt = node => presentType(checker, node);
 	const symbolOf = node => types.symbol(node);
 	const report = (node, code, msg) => validator.error(node, code, msg);
 	// A contextual scalar slot can make TS report the whole constraint
@@ -617,7 +618,7 @@ export function machineExpressions(validator, declarations, options) {
 			}
 			return kind;
 		}
-		return annotated(indexType(typeAt(node)));
+		return annotated(indexType(checker.getNonNullableType(typeAt(node))));
 	}
 	const signatureTools = { constructorProjections: options.constructorProjections, checker, annotated, builtins, term, arrayElement, indexType, pointer, report, symbolOf, seeds, contexts, projectedMember, returns, binding };
 	const projected = new Map();

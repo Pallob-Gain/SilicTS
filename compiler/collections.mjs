@@ -14,6 +14,8 @@ export const COLLECTION = Object.freeze({
 	CURSOR_NEXT:214, CURSOR_DONE:215, CURSOR_KEY:216, CURSOR_VALUE:217,
 });
 
+const iteratorSteps='Built-in iterators support next(value?) only; custom iterator protocols are unsupported';
+
 export class CollectionLanguage {
 	constructor(compiler) {
 		this.compiler=compiler;this.helpers=new Map();this.types=new Map();this.results=new Set();
@@ -439,6 +441,7 @@ export class CollectionLanguage {
 		}
 		const kind=this.kind(this.compiler.checker.getTypeAtLocation(node.expression));if(!kind||kind==='protocol')return;
 		if(node.name.text==='size'&&kind!=='iterator')return this.op(fn,kind==='map'?COLLECTION.MAP_SIZE:COLLECTION.SET_SIZE,[fn.expression(node.expression)],node);
+		if(kind==='iterator'&&node.name.text!=='next')fn.fail(node,iteratorSteps);
 		fn.fail(node,'Collection methods require a direct call; only Map/Set size is a readable property');
 	}
 	call(fn,node){
@@ -450,13 +453,12 @@ export class CollectionLanguage {
 			!expression.questionDotToken && node.expression === expression && ts.isIdentifier(receiver))
 			return this.generatorStep(fn, node, receiver);
 		if((!kind&&!iteration)||kind==='protocol')return;
-		if((node.questionDotToken||expression.questionDotToken)&&!fn.expressionValues?.has(unwrapValue(receiver)))fn.fail(node,'Optional collection method calls must use the supported optional-chain path');
 		const args=[...node.arguments];if(args.some(ts.isSpreadElement))fn.fail(node,'Spread collection method arguments are unsupported');
 		const object=kind==='iterator'&&name==='next'&&!args.length?
 			this.cursorReceiver(fn,receiver):fn.expression(receiver);
 		if(iteration){if(args.length)fn.fail(node,`${name} takes no arguments`);return this.iterator(fn,object,{keys:1,values:2,entries:3}[name],node);}
 		if(kind==='iterator'){
-			if(name!=='next'||args.length>1)fn.fail(node,'Built-in iterators support next(value?) only; custom iterator protocols are unsupported');
+			if(name!=='next'||args.length>1)fn.fail(node,iteratorSteps);
 			for(const arg of args)fn.expression(arg);
 			const uses = this.privateReads(fn, node);
 			return uses ? this.bindStep(fn, uses, this.cursor(fn, object, node)) : this.op(fn,COLLECTION.NEXT,[object],node);

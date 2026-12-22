@@ -3,22 +3,25 @@ import ts from 'typescript';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
+import { optionalIndex } from './optional-chains.mjs';
+import { optionalRead } from './optional-types.mjs';
 
 // Only source-level access to known sequences uses the dense operations.
 // Internal protocol reads and map construction still need absence/holes.
 export function sequenceReference(library, fn, node, type) {
 	const compiler = library.compiler;
-	if (node.questionDotToken) return;
 	const string = library.string(type);
 	const owner = compiler.checker.getNonNullableType(type);
 	if (!string && !(owner.isUnion() ? owner.types : [owner]).every(item => library.array(item))) return;
 
 	const argument = ts.isElementAccessExpression(node) ? node.argumentExpression : undefined;
 	const key = argument && compiler.checker.getTypeAtLocation(argument);
+	const optional = optionalRead(node);
 	const length = key ? key.isStringLiteral() && key.value === 'length'
 		: ts.isPropertyAccessExpression(node) && node.name.text === 'length';
 	if (!length) {
-		if (!key) return;
+		// Array elements can be absent inside the length as well.
+		if (!key || optional && !(string && compiler.machine?.integerIndex(argument))) return;
 		const numeric = (key.isUnion() ? key.types : [key]).every(item =>
 			numericRepresentation(item).like || compiler.primitiveLanguage.typeKind(item) ||
 			(item.isStringLiteral() && /^(0|[1-9][0-9]*)$/.test(item.value)));
@@ -42,6 +45,15 @@ export function sequenceReference(library, fn, node, type) {
 	return {
 		object, key: index,
 		get() {
+			if (optional && !length) {
+				const count = fn.register(node);
+				fn.emit(OP.SEQ_OP, count, object, 0);
+				return optionalIndex(fn, node, index, count, () => {
+					const result = fn.register(node);
+					fn.emit(OP.SEQ_GET, result, object, index);
+					return result;
+				});
+			}
 			const result = fn.register(node);
 			fn.emit(length ? OP.SEQ_OP : OP.SEQ_GET, result, object, length ? 0 : index);
 			const kind = library.machineLists?.reads.get(node);

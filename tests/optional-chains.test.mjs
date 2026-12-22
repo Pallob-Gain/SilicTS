@@ -1,0 +1,210 @@
+// SilicTS optional chain lowering checks. Project license not selected.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { writeFile } from 'node:fs/promises';
+import test from 'node:test';
+import { compileSource } from '../compiler/index.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
+import { compareTyped } from './typed-executors.mjs';
+
+const compile = (source, fileName = 'main.ts') => compileSource(source, { fileName });
+
+// Each step runs once after an explicit check and once in a chain. Division
+// exposes a wrong numeric kind, since only an integer kind truncates.
+const members = {
+	sequences: [
+		['string', "'hello'", ['.length / 2', '[1]', '[4].length / 1', '.slice(1).length / 3', ".indexOf('l') / 2", ".split('l').length / 2",
+			".split('l')[1].length / 1", '.replace(/l/g, "x")', '.search(/l/) / 2', '.at(-1)', '.at(9)', '.charCodeAt(0) / 3']],
+		['int[]', '[4, 5, 6]', ['.length / 2', '[1] / 2', '.at(-1)', '.slice(1).length / 2', '.join("-")', '.indexOf(6) / 2',
+			'.map((v: int): int => v * 3)[1] / 2', '.reduce((p: int, v: int): int => p + v, 1) / 3', '.push(7) / 3', '.pop()']],
+		['[int, string]', "[3, 'abc']", ['[0] / 2', '[1].length / 2']],
+		['readonly string[]', "['ab', 'cde']", ['.length / 2', '[1].length / 2']],
+		['Map<int, string>', "new Map<int, string>([[1, 'abc']])", ['.size / 1', '.get(1)', '.get(9)', '.has(1)']],
+		['Set<int>', 'new Set<int>([1, 2, 3])', ['.size / 2', '.has(2)']],
+		['RegExp', '/l+o/', ['.source.length / 3', '.test("hello")', '.exec("hello")!.index / 2']],
+		['RegExpExecArray', "/(l)l/.exec('hello')!", ['.index / 2', '.length / 2', '[0].length / 2']],
+		['Item', "new Item('abc', [1, 2, 3])", ['.name.length / 2', '.items.length / 2', '.items[1] / 2', '.count / 2', '.add(6) / 2',
+			'.self().self().items.length / 2']],
+	],
+	carriers: [
+		['Uint8Array', 'new Uint8Array([4, 5, 6])', ['.length / 2', '.byteLength / 2', '[1] / 2', '.at(9)', '.subarray(1).length / 2',
+			'.indexOf(6) / 2', '.map((v: u8) => v)[1] / 2', '.join("-")', '.buffer.byteLength / 2']],
+		['Float32Array', 'new Float32Array([1.5, 2])', ['.length / 2', '[0] / 2', '.byteLength / 3']],
+		['Float64Array', 'new Float64Array([1.5, 2])', ['.length / 2', '[0] / 2']],
+		['PackedArray<u32>', 'new PackedArray<u32>([1, 7])', ['.length / 2', '[1] / 2']],
+		['Buffer', "Buffer.from('hello')", ['.length / 2', '[0] / 3', '.toString("hex")', '.readUInt16LE(0) / 5']],
+		['ArrayBuffer', 'new ArrayBuffer(9)', ['.byteLength / 2', '.slice(2).byteLength / 2']],
+		['DataView', 'new DataView(new ArrayBuffer(9))', ['.byteLength / 2', '.getInt16(0) / 2']],
+		['Date', 'new Date(86400000)', ['.getTime()', '.getUTCFullYear() / 4', '.toISOString().length / 5']],
+		['Error', "new Error('boom')", ['.message', '.message.length / 3', '.name.length / 2']],
+		['bigint', '12345n', ['.toString().length / 2']],
+	],
+};
+
+function parity(rows) {
+	const functions = rows.map(([type, value, steps], i) => {
+		const plain = steps.map(step => `\${v${step}}`);
+		const chain = steps.map(step => {
+			const [, read, rest] = /^(.*?)( \/ \d+)?$/.exec(step), open = read[0] === '.' ? '?' : '?.';
+			return rest ? `\${(v${open}${read} ?? 0)${rest}}` : `\${v${open}${read}}`;
+		});
+		return `function make${i}(x: boolean): ${type} | undefined { return x ? ${value} : undefined; }
+			function plain${i}(v: ${type}): string { return \`${plain.join(' ')}\`; }
+			function chain${i}(v: ${type} | undefined): string { return \`${chain.join(' ')}\`; }
+			console.log('${i} ' + (plain${i}(make${i}(true)!) === chain${i}(make${i}(true))) + ' ' + chain${i}(make${i}(false)));`;
+	});
+	return `import { Buffer } from '@silicts/buffer';
+		class Item {
+			name: string; items: int[];
+			constructor(name: string, items: int[]) { this.name = name; this.items = items; }
+			get count(): int { return this.items.length; }
+			add(n: int): int { return this.items.length + n; }
+			self(): Item { return this; }
+		}
+		${functions.join('\n')}`;
+}
+
+for (const [name, rows] of Object.entries(members)) test(`${name}: a chain step has the value of the step after a check`, t =>
+	compareTyped(t, parity(rows), rows.map(([, , steps], i) =>
+		`${i} true ${steps.map(step => / \/ \d+$/.test(step) ? '0' : 'undefined').join(' ')}`), () => {}));
+
+// Reactive bindings and received buffers need a host, not a native build.
+async function checkHosts({ input, runtime }) {
+	async function run(source, commands, fileName, status = 0) {
+		await writeFile(input, compile(source, fileName));
+		const result = spawnSync(runtime, [input], { input: `${commands}\nquit\n`, encoding: 'latin1', windowsHide: true, timeout: 15000 });
+		assert.ifError(result.error);
+		assert.equal(result.status, status, result.stderr);
+		return decodeOutput(result.stdout);
+	}
+	const view = `import { state } from '@silicts/core';
+		import { createDisplay } from '@silicts/display';
+		import { View, Text, Button, render } from '@silicts/ui';
+		const display = createDisplay({ width: 320, height: 240 });
+		function text(n: int): string | undefined { return n > 0 ? 'hello' : undefined; }
+		function App() {
+			const n = state(0), s = state('ab');
+			return <View><Button onClick={() => { n.value++; s.value = 'abcdef'; }}>go</Button>
+				<Text>{(text(n.value)?.length ?? 9) / 2}</Text><Text>{text(n.value)?.length === 5 ? 'equal' : 'other'}</Text>
+				<Text>{text(n.value)?.slice(1) ?? 'none'}</Text><Text>{text(n.value)?.[n.value] ?? '-'}</Text><Text>{s.value?.length / 2}</Text></View>;
+		}
+		render(App, { display });`;
+	const [first] = await run(view, '', 'main.tsx');
+	const labels = frame => frame.widgets.filter(widget => widget.kind === 'Text').map(widget => widget.text);
+	assert.deepEqual(labels(first), ['4', 'other', 'none', '-', '1']);
+	const button = first.widgets.find(widget => widget.kind === 'Button');
+	const clicked = await run(view, `click ${button.id}`, 'main.tsx');
+	assert.deepEqual(labels(clicked.at(-1)), ['2', 'equal', 'ello', 'e', '3']);
+
+	const frames = await run(`import { spi, uart } from '@silicts/hardware';
+		const serial = uart.open({ port: 'UART1', pins: { tx: 17, rx: 18 }, baudRate: 115200 });
+		const bus = spi.open({ port: 'SPI2', pins: { sck: 12, mosi: 11, miso: 13 } });
+		serial.onData(input => {
+			const reply = bus.transfer(new Uint8Array([1, 2, 3]), 1000000, 0), none = bus.transfer(new Uint8Array([1]), 1000000, 0);
+			console.log(\`\${reply?.length === 3} \${reply?.[2]} \${reply?.[3]} \${reply?.[-1]} \${(reply?.[0] ?? 1) / 4} \${reply?.toString('hex').length} \${none?.length} \${input?.length === 1}\`);
+		});`, 'spi 2 aabbcc\nserial 1 7f', 'main.ts');
+	assert.deepEqual(frames.flatMap(frame => frame.logs), ['true 204 undefined undefined 42 6 undefined true']);
+
+	// The type of an asserted member has no undefined, whatever follows it.
+	const [asserted] = await run(`function f(x: boolean): { run?: () => int } | undefined { return x ? { run: (): int => 4 } : undefined; }
+		const v: int = f(true)?.run!?.(); console.log('' + v / 2); const w: int = f(false)?.run!?.(); console.log('' + w);`, '', 'main.ts', 1);
+	assert.deepEqual([asserted.logs, asserted.failure?.message], [['2'], 'panic: unwrap of null or undefined']);
+}
+
+// One program covers all contexts, since each native comparison links twice.
+test('a chain keeps kinds, order and effects in conditions, calls, await and yield', t => compareTyped(t, `
+	interface Item { name: string; items: int[]; big: i64 }
+	interface Task { run?: (x: int) => int; next?: Task }
+	interface Scale { by: int; run?(x: int): int }
+	interface Bound { by: int; run?: (this: Bound, x: int) => int }
+	function text(x: boolean): string | undefined { return x ? 'hello' : undefined; }
+	function item(x: boolean): Item | undefined { return x ? { name: 'abc', items: [1, 2], big: 9007199254740993 } : undefined; }
+	function list(x: boolean): string[] | undefined { return x ? ['ab', 'cde'] : undefined; }
+	function task(x: boolean): Task | undefined { return x ? { next: { run: (x: int): int => x * 3 } } : undefined; }
+	function half(n?: int): int { return (n ?? 8) / 2; }
+	function kinds(): void {
+		const a = text(true), b = text(false);
+		if (a?.length === 5) console.log('equal'); else console.log('WRONG');
+		console.log(\`\${a?.length !== 5} \${b?.length === 5} \${b?.length === undefined} \${5 === a?.length} \${a?.length === a?.length}\`);
+		console.log('' + (a?.length ?? 0));
+		switch (a?.length) { case 5: console.log('five'); break; default: console.log('WRONG'); }
+		console.log(\`\${half(a?.length)} \${half(b?.length)} \${a?.length ? 'yes' : 'no'} \${b?.length ? 'yes' : 'no'} \${typeof a?.length} \${typeof b?.length}\`);
+		const wide: f32 | undefined = a?.length; const byte: u8 = a?.length ?? 3; const long: i64 = a?.length ?? 2;
+		console.log(\`\${(wide ?? 0) / 2} \${byte / 2} \${long / 2}\`);
+		console.log(\`\${(item(true)?.name.length ?? 0) / 2} \${item(true)?.items.length! / 2} \${item(false)?.items.length ?? 7} \${item(true)?.big}\`);
+		const table = new Map<int, string>([[1, 'xyz']]);
+		console.log(\`\${table.get(1)?.length === 3} \${table.get(2)?.length === 3} \${(table.get(1)?.length ?? 0) / 2}\`);
+		const pair: [int, string] | undefined = table.size === 1 ? [7, 'ab'] : undefined;
+		console.log(\`\${pair?.length === 2} \${(pair?.length ?? 0) / 2}\`);
+	}
+	function order(): void {
+		let log = '';
+		function rows(x: boolean): int[][] | undefined { log += 'b'; return x ? [[4, 5], [6]] : undefined; }
+		function key(k: int): int { log += k; return k; }
+		const c = rows(true)?.[key(0)][key(1)], d = rows(false)?.[key(0)][key(1)], e = rows(true)?.[key(1)].slice(key(0), key(1)).length;
+		console.log(\`\${(c ?? 0) / 2} \${d === undefined} \${e === 1} \${log}\`);
+		let reads = 0;
+		class Source { get items(): int[] | undefined { reads++; return reads < 3 ? [1, 2, 3, 4, 5] : undefined; } }
+		const source = new Source();
+		console.log(\`\${(source.items?.length ?? 0) / 2} \${(source?.items?.[1] ?? 0) / 2} \${(source.items?.length ?? 8) / 2} \${reads}\`);
+		let numbers: int[] | undefined = [1, 2, 3, 4];
+		function drop(): int { numbers = undefined; return 1; }
+		console.log(\`\${numbers?.slice(drop()).length === 3} \${numbers === undefined}\`);
+		log = '';
+		console.log(\`\${('x' + key(1))?.length / 2} \${log}\`);
+		const scale: Scale = { by: 4, run(x: int): int { return this.by * x; } }, none: Scale = { by: 1 };
+		function pick(x: Scale): Scale { log += 'p'; return x; }
+		console.log(\`\${(pick(scale).run?.(key(3)) ?? 0) / 5} \${pick(none).run?.(key(3))} \${'abc'.slice?.(1).length} \${log}\`);
+	}
+	async function wait(n: int): Promise<int> { return n; }
+	async function run(): Promise<int> {
+		const names = list(true), n = names?.[await wait(1)].length ?? 0, m = names?.slice(await wait(1)).length ?? 9;
+		const absent = list(false)?.slice(await wait(1)).length ?? 7;
+		return n * 100 + m * 10 + absent / 2;
+	}
+	function* generate(): Generator<int, undefined, undefined> { yield (list(true)?.length ?? 0) / 2; yield (list(false)?.length ?? 6) / 4; return undefined; }
+	function calls(): void {
+		for (const value of generate()) console.log('' + value);
+		const names = list(true);
+		console.log('' + names?.map((v: string): int => (names?.length ?? 0) * v.length).join('-'));
+		console.log(\`\${task(true)?.run?.(2)} \${task(true)?.next?.run?.(3)} \${task(true)?.next?.run!(4)} \${(task(true)?.next?.run)!(5)} \${task(false)?.next?.run?.(3)}\`);
+		const bound: Bound = { by: 3, run: function (this: Bound, x: int): int { return this.by * x; } };
+		function find(x: boolean): Bound | undefined { return x ? bound : undefined; }
+		console.log(\`\${find(true)?.run!?.(5)} \${(find(true)?.run)!(5)} \${(find(true)?.run)?.(5)} \${(find(false)?.run)?.(5)} \${bound.run?.(5)}\`);
+	}
+	kinds(); order(); calls();
+	run().then((v: int) => { console.log('' + v); });
+`, ['equal', 'false false true true true', '5', 'five', '2 4 yes no number undefined', '2.5 2 2',
+	'1 1 7 9007199254740993', 'true false 1', 'true 1',
+	'2 true true b01bb101', '2 1 4 3', 'true true', '1 1', '2 undefined 2 1p3p',
+	'1', '1', '4-6', 'undefined 9 12 15 undefined', '15 15 15 undefined 15', '313'], () => {}));
+
+test('an optional index keeps a missing element undefined until a step needs it', t => compareTyped(t, `
+	const wide: i64 = 4294967297, unsigned: u64 = 2, low: i8 = -1, least: int = -2147483648;
+	function bytes(): Uint8Array | undefined { return new Uint8Array([4, 5, 6]); }
+	function list(): int[] | undefined { return [4, 5, 6]; }
+	function text(): string | undefined { return 'abc'; }
+	const a = bytes(), b = list(), c = text();
+	console.log(\`\${a?.[wide]} \${(a?.[unsigned] ?? 0) / 4} \${a?.[low]} \${a?.[least]} \${a?.[3]} \${a?.[2]}\`);
+	console.log(\`\${b?.[wide]} \${(b?.[unsigned] ?? 0) / 4} \${b?.[low]} \${b?.[least]} \${b?.[3]} \${b?.[2]}\`);
+	console.log(\`\${c?.[wide]} \${c?.[unsigned]} \${c?.[low]} \${c?.[least]} \${c?.[3]} \${c?.[3]?.length}\`);
+	const record: Record<string, int> = { one: 9 }, xs: int[] = [7], names: string[] = ['ab'];
+	console.log(\`\${(record?.['six'] ?? 5) / 2} \${(record?.one ?? 4) / 2} \${(xs?.[9] ?? 3) / 2} \${xs?.[9] === undefined} \${xs?.[0] === 7}\`);
+	console.log(\`\${(names?.[9]?.length ?? 6) / 4} \${names?.[0]?.length === 2} \${names?.[0].length / 2} \${names?.[0]!.length / 2}\`);
+	console.log('' + names?.[3].length);
+`, ['undefined 1 undefined undefined undefined 6', 'undefined 1 undefined undefined undefined 6', 'undefined c undefined undefined undefined undefined',
+	'2 4 1 true true', '1 true 1 1'], () => {}, 'panic: index 3.0 outside sequence of length 1', checkHosts));
+
+test('an unsupported or misleading chain is a compile error', () => {
+	const hidden = /type hides a missing element/;
+	assert.throws(() => compile("const xs: int[] = [1]; const v: int = xs?.[9]; console.log('' + v);"), hidden);
+	assert.throws(() => compile("const xs: string[] = ['ab']; const v: int = xs?.[9]?.length; console.log('' + v);"), hidden);
+	assert.throws(() => compile("const r: Record<string, int> = { one: 1 }; const v: int = r?.one; console.log('' + v);"), hidden);
+	const number = 'function f(x: boolean): int | undefined { return x ? 5 : undefined; } const n = f(true);';
+	assert.throws(() => compile(`${number} console.log(n?.toString() ?? 'none');`), /source or static-namespace calls are executable/);
+	assert.throws(() => compile(`import { spi, type SpiBus } from '@silicts/hardware';
+		const bus = spi.open({ port: 'SPI2', pins: { sck: 12, mosi: 11, miso: 13 } });
+		function f(b?: SpiBus): int { return b?.transfer(new Uint8Array([1]), 1000000, 0)?.length ?? 7; } console.log('' + f(bus));`), /opaque SDK hardware handles/);
+	assert.throws(() => compile(`class K { n: int = 4; f(): int { return this.n; } } function g(): K | undefined { return new K(); }
+		const h = g()?.['f']; console.log('' + (h !== undefined));`), /this-using method cannot be extracted/);
+});
