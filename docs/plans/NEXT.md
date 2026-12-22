@@ -31,6 +31,14 @@ a fix pass before it merges into `dev_claude`.
 
 After those merge:
 
+0. Remove old-format support. The user decided on 2026-12-21 that only the current
+   package format has to work. The local inventory `out/claude/analysis/old-formats.json`
+   lists each item with a second reader's verdict. Start with the independent items
+   (resource read v1, the whole-package fixed loader, implicit onboard touch, short
+   manifest schemas, `legacy-fonts`). Then rebuild the Rust fixtures as UVM40 and
+   remove the version branches of the reader and verifier with them. Keep board policy
+   versions 1 to 3, JSON schema versions, native binding versions and the external
+   C-library ABIs, which current builds still use.
 1. Read state slots inline. The runtime rejects a state write of a different type,
    so the declared initial value fixes the kind of a slot. Record the dependency of
    a binding exactly as the helper does.
