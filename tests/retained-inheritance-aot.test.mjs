@@ -77,9 +77,6 @@ test('escaping records preserve alias, super, getter, catch and reentrant reads'
 			assert.deepEqual(observe(output, args), observe(runtime, [input, ...args]), 'budget ' + n);
 		}
 		check(runtime, [input, '--typed-debug'], expected);
-		// Legacy lowering has no machine-number or descriptor contract.
-		await assert.rejects(buildAot({ input, output, clang, legacyLowering: true }, { quiet: true, build: false }),
-			/machine numbers require typed AOT/);
 	});
 });
 

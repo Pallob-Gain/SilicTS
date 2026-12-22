@@ -487,24 +487,10 @@ impl Program {
         Ok(program)
     }
 
-    /// Rollback for a fully verified package. Keep the raw ABI v8 operations
-    /// and identity without deriving optimizations from its type section.
-    pub fn from_legacy_package(package: &Package) -> Result<Self, String> {
-        if package.aot_machine_numbers() {
-            return Err("machine numbers require typed AOT".into());
-        }
-        let mut program = Self::lower(package.aot_ir())?;
-        for (id, function) in program.functions.iter_mut().enumerate() {
-            function.releases = package.aot_releases(id).to_vec();
-            function.suspensions = package.aot_suspensions(id).to_vec();
-        }
-        Ok(program)
-    }
-
     /// Construct target-independent control flow from an owned inspection view.
     /// Structural checks do not reproduce package validation or authenticate the
     /// fingerprint. Executable builds must use an unmodified `from_package`
-    /// or `from_legacy_package` result with its identical source package.
+    /// result with its identical source package.
     pub fn lower(program: aot::Program) -> Result<Self, String> {
         Self::lower_checked(program, false)
     }

@@ -61,5 +61,5 @@ test('AOT target headers, LLVM types and Rust registrations agree on all active 
 	assert.equal(identities.size, 3);
 	assert.match(run(['--emit-llvm', llvm, '--emit-layout', llvm]).stderr, /different files/);
 	assert.match(run(['--emit-llvm', llvm, '--emit-layout', input]).stderr, /different files/);
-	assert.match(run(['--emit-llvm', llvm, '--emit-layout', header, '--legacy-lowering']).stderr, /without --legacy-lowering/);
+	assert.match(run(['--describe', '--emit-layout', header]).stderr, /requires --emit-llvm/);
 });

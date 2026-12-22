@@ -8,7 +8,7 @@ import { encodePackage } from '../compiler/bytecode.mjs';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang, parseAot } from '../tools/aot.mjs';
 import { buildFirmware } from '../tools/firmware.mjs';
-import { aotLoweringArgs, aotLoweringMetadata, requireCurrentPackage } from '../tools/aot-lowering.mjs';
+import { aotLoweringMetadata, requireCurrentPackage } from '../tools/aot-lowering.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 
 test('the package encoder and compiler reject implicit legacy and mismatched program versions', () => {
@@ -51,27 +51,14 @@ test('fixed-shape is an explicit host option', () => {
 	assert.throws(() => parseAot(['app.uvm', '--fixed-shape', '--fixed-firmware']), /Unknown/);
 });
 
-test('legacy lowering is an explicit host switch independent of fixed dispatch', () => {
-	for (const flags of [[], ['--fixed-shape']]) {
-		assert.deepEqual(aotLoweringArgs(parseAot(['app.uvm', ...flags])), []);
-		const parsed = parseAot(['--legacy-lowering', 'app.uvm', ...flags]);
-		assert.deepEqual(aotLoweringArgs(parsed), ['--legacy-lowering']);
-		assert.equal(Boolean(parsed.fixedShape), flags.length > 0);
-	}
-	assert.throws(() => parseAot(['app.uvm', '--legacy-lowering', '--legacy-lowering']), /Repeated/);
-	assert.throws(() => parseAot(['app.uvm', '--legacy-lowering', 'false']), /Unexpected/);
-	assert.throws(() => aotLoweringArgs({ legacyLowering: 'false' }), /boolean/);
-});
-
-test('AOT manifest matches emitted ABI, verified package version and legacy selection', () => {
+test('AOT manifest matches emitted ABI and verified package version', () => {
 	assert.deepEqual(aotLoweringMetadata('; AOT ABI 10,', 40), { aotAbiVersion: 10, legacyLowering: false });
 	for (const version of [37, 38, 39, 41]) {
-		assert.throws(() => aotLoweringMetadata('; AOT ABI 8,', version, true), /Expected a UVM40 package/);
+		assert.throws(() => aotLoweringMetadata('; AOT ABI 8,', version), /Expected a UVM40 package/);
 		assert.throws(() => aotLoweringMetadata('; AOT ABI 10,', version), /Expected a UVM40 package/);
 	}
 	assert.throws(() => aotLoweringMetadata('; AOT ABI 8,', 40), /Expected AOT ABI 10/);
 	assert.throws(() => aotLoweringMetadata('; AOT ABI 9,', 40), /Expected AOT ABI 10/);
-	assert.throws(() => aotLoweringMetadata('; AOT ABI 10,', 40, true), /machine numbers require typed AOT/);
 });
 
 test('fixed native strings preserve aliases, UTF-16 units and reset across slot reuse', { timeout: 240000 }, async t => {

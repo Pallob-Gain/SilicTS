@@ -18,26 +18,18 @@ export function requireCurrentPackage(binary) {
 	return CURRENT_PACKAGE_VERSION;
 }
 
-// Package validation always runs before LLVM emission.
-export function aotLoweringArgs({ legacyLowering = false }, mode = 'aot') {
-	if (typeof legacyLowering !== 'boolean') throw new Error('legacyLowering must be a boolean');
-	if (legacyLowering && mode !== 'aot') throw new Error('--legacy-lowering requires --mode aot');
-	return legacyLowering ? ['--legacy-lowering'] : [];
-}
-
 // The firmware builder needs the ABI before it selects emission options.
 // Confirm that prediction against the emitted module before linking.
-export function expectedAotLowering(packageVersion, legacyLowering = false) {
+// legacyLowering is a constant that every current manifest verifier requires.
+export function expectedAotLowering(packageVersion) {
 	if (packageVersion !== CURRENT_PACKAGE_VERSION)
 		throw new Error(`Expected a UVM${CURRENT_PACKAGE_VERSION} package. Rebuild from source with the current compiler.`);
-	if (legacyLowering)
-		throw new Error('UVM' + packageVersion + ' machine numbers require typed AOT without --legacy-lowering');
 	return { aotAbiVersion: TYPED_AOT_ABI_VERSION, legacyLowering: false };
 }
 
-export function aotLoweringMetadata(llvm, packageVersion, legacyLowering = false) {
+export function aotLoweringMetadata(llvm, packageVersion) {
 	const aotAbiVersion = Number(/^; AOT ABI (\d+),/m.exec(llvm)?.[1]);
-	const metadata = expectedAotLowering(packageVersion, legacyLowering);
+	const metadata = expectedAotLowering(packageVersion);
 	const expected = metadata.aotAbiVersion;
 	if (aotAbiVersion !== expected)
 		throw new Error(`Expected AOT ABI ${expected} in generated LLVM IR for UVM${packageVersion}`);
@@ -47,10 +39,10 @@ export function aotLoweringMetadata(llvm, packageVersion, legacyLowering = false
 }
 
 // Inspect the emitter's own header without loading a large IR file twice.
-export async function readAotLowering(path, binary, options) {
+export async function readAotLowering(path, binary) {
 	const handle = await open(path, 'r');
 	try {
 		const { buffer, bytesRead } = await handle.read(Buffer.alloc(256), 0, 256, 0);
-		return aotLoweringMetadata(buffer.toString('utf8', 0, bytesRead), requireCurrentPackage(binary), options.legacyLowering);
+		return aotLoweringMetadata(buffer.toString('utf8', 0, bytesRead), requireCurrentPackage(binary));
 	} finally { await handle.close(); }
 }

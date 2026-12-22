@@ -5,7 +5,7 @@ import { constants as fsConstants } from 'node:fs';
 import { mkdir, mkdtemp, open, lstat, realpath, readFile, writeFile, rename, unlink, rm, link, stat } from 'node:fs/promises';
 import { readSourceMap, annotateLlvmFile } from './aot-debug.mjs';
 import { buildPrelude, layoutHeader } from './aot-layout.mjs';
-import { aotLoweringArgs, expectedAotLowering, readAotLowering, requireCurrentPackage, TYPED_AOT_ABI_VERSION } from './aot-lowering.mjs';
+import { readAotLowering, requireCurrentPackage } from './aot-lowering.mjs';
 import { formatLoopReport, integerLoopArgs, integerLoopsEnabled, integerLoopSummary, readLlvmHeader, readLoopReport } from './aot-integer-loops.mjs';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -57,10 +57,9 @@ export function parseAot(args) {
 	const seen = new Set();
 	for (let i = 0; i < args.length; i++) {
 		const argument = args[i];
-		if (argument === '--fixed-shape' || argument === '--legacy-lowering') {
-			const key = argument === '--fixed-shape' ? 'fixedShape' : 'legacyLowering';
-			if (result[key]) throw new Error(`Repeated AOT option: ${argument}`);
-			result[key] = true;
+		if (argument === '--fixed-shape') {
+			if (result.fixedShape) throw new Error(`Repeated AOT option: ${argument}`);
+			result.fixedShape = true;
 		} else if (names[argument]) {
 			const key = names[argument];
 			if (seen.has(key)) throw new Error(`Repeated AOT option: ${argument}`);
@@ -76,8 +75,7 @@ export function parseAot(args) {
 	if (!['0', '1', '2', '3', 's', 'z'].includes(result.opt)) throw new Error('AOT optimization must be 0, 1, 2, 3, s, or z');
 	if (result.target && result.target !== 'host') throw new Error('Use --target host for desktop AOT, or the firmware command for an ESP32-S3 ELF and flash image.');
 	if (result.integerLoops !== undefined && !['on', 'off'].includes(result.integerLoops)) throw new Error('--integer-loops must be on or off');
-	if (result.integerLoops !== undefined && result.legacyLowering) throw new Error(`--integer-loops needs ABI v${TYPED_AOT_ABI_VERSION} lowering, without --legacy-lowering`);
-	if (result.loopReport && (!result.fixedShape || result.legacyLowering)) throw new Error('--loop-report needs --fixed-shape without --legacy-lowering');
+	if (result.loopReport && !result.fixedShape) throw new Error('--loop-report needs --fixed-shape');
 	return result;
 }
 
@@ -185,15 +183,13 @@ export async function cargoNativeLinkArgs(target, { messages, quiet = true, buil
 export async function buildAot(options, { build = true, quiet = false } = {}) {
 	if (options.target && options.target !== 'host') throw new Error('Linked AOT executables currently support only the host target');
 	if (options.fixedShape !== undefined && typeof options.fixedShape !== 'boolean') throw new Error('fixedShape must be a boolean');
-	const loweringArgs = aotLoweringArgs(options);
 	// Integer loop versions exist in the fast bodies of typed lowering, both
 	// fast-only and dual. Fast-only builds always record the coverage report;
 	// UVM_AOT_INTEGER_LOOPS=0 or integerLoops off emits the unchanged binary64
 	// loops for A/B comparison.
-	const fastOnly = options.fixedShape === true && !options.legacyLowering;
-	if (options.legacyLowering && options.integerLoops !== undefined) throw new Error(`Integer loop options need ABI v${TYPED_AOT_ABI_VERSION} lowering, without legacyLowering`);
-	if (!fastOnly && options.loopReport !== undefined) throw new Error('The loop report needs fixedShape without legacyLowering');
-	const integerLoops = options.legacyLowering ? undefined : integerLoopsEnabled(options.integerLoops);
+	const fastOnly = options.fixedShape === true;
+	if (!fastOnly && options.loopReport !== undefined) throw new Error('The loop report needs fixedShape');
+	const integerLoops = integerLoopsEnabled(options.integerLoops);
 	const input = resolve(options.input);
 	if (extname(input).toLowerCase() !== '.uvm') throw new Error('aot takes a compiled .uvm package; use build for TypeScript source');
 	const output = resolve(options.output ?? join(dirname(input), `${basename(input, extname(input))}${executableSuffix || '.native'}`));
@@ -204,7 +200,7 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 	const opt = options.opt ?? '2';
 	if (!['0', '1', '2', '3', 's', 'z'].includes(opt)) throw new Error('Invalid AOT optimization level');
 	const binary = await boundedRead(input, 8 * 1024 * 1024);
-	const typed = expectedAotLowering(requireCurrentPackage(binary), options.legacyLowering).aotAbiVersion === TYPED_AOT_ABI_VERSION;
+	requireCurrentPackage(binary);
 	const clang = findClang(options.clang);
 	const llvm = inspectClang(clang);
 	if (llvm.major !== LLVM_MAJOR) throw new Error(`AOT requires LLVM ${LLVM_MAJOR}; found ${llvm.version}`);
@@ -244,19 +240,19 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 		});
 		const nativeArgs = native?.registryRust ? ['--native-registry', native.registryTsv, '--native-module', native.registryRust] : [];
 		run(emitter, [snapshot, '--emit-llvm', ir, '--emit-host', host, '--target-triple', triple,
-			...(typed ? ['--emit-layout', join(scratch, layoutHeader)] : []),
-			...(options.fixedShape ? ['--fixed-shape'] : []), ...loweringArgs,
+			'--emit-layout', join(scratch, layoutHeader),
+			...(options.fixedShape ? ['--fixed-shape'] : []),
 			...(ownershipAudit ? ['--ownership-proof', ownershipAudit.proof] : []),
-			...integerLoopArgs({ report: fastOnly ? loops : undefined, enabled: integerLoops ?? true, fixed: fastOnly, legacyLowering: options.legacyLowering }),
+			...integerLoopArgs({ report: fastOnly ? loops : undefined, enabled: integerLoops, fixed: fastOnly }),
 			...nativeArgs]);
-		const lowering = await readAotLowering(ir, binary, options);
+		const lowering = await readAotLowering(ir, binary);
 		const loopReport = fastOnly ? readLoopReport(await readFile(loops, 'utf8'), { llvm: await readLlvmHeader(ir), enabled: integerLoops }) : undefined;
 		await annotateLlvmFile(ir, sourceMap);
 		const emitted = performance.now();
 		// Clang parses and verifies LLVM IR before optimization and native emission.
 		const targetFlags = ['--target=' + triple];
-		const prelude = typed ? await buildPrelude(scratch, args => run(clang, [...targetFlags, ...args])) : undefined;
-		run(clang, [...targetFlags, '-Wno-override-module', ...(prelude?.link ?? []), '-x', 'ir', `-O${opt}`, '-c', ir, '-o', object]);
+		const prelude = await buildPrelude(scratch, args => run(clang, [...targetFlags, ...args]));
+		run(clang, [...targetFlags, '-Wno-override-module', ...prelude.link, '-x', 'ir', `-O${opt}`, '-c', ir, '-o', object]);
 		const compiled = performance.now();
 		// Host parity tests can reuse the already compiled runtime. Keep the
 		// normal CLI, firmware build and application LLVM optimization intact.
@@ -274,7 +270,7 @@ export async function buildAot(options, { build = true, quiet = false } = {}) {
 		if (JSON.stringify(linkedDescription) !== JSON.stringify(description)) throw new Error('Linked executable package description differs from the verified input');
 		await copyAssets(dirname(input), dirname(output), [...(description.assets ?? []), ...(description.resources ?? []), ...(description.fonts ?? [])]);
 		const manifest = { format: 'uvm-aot-build-v1', backend: 'llvm', target: triple, optimization: opt, llvm,
-			nativeDispatch: options.fixedShape ? 'fast-only' : 'dual', ...lowering, nativeLayout: prelude?.nativeLayout,
+			nativeDispatch: options.fixedShape ? 'fast-only' : 'dual', ...lowering, nativeLayout: prelude.nativeLayout,
 			// Dual builds have no coverage report; record the A/B selection alone.
 			...(loopReport ? { integerLoops: integerLoopSummary(loopReport) } : integerLoops !== undefined ? { integerLoops: { enabled: integerLoops } } : {}),
 			...(linkMode === 'off' ? { testHostLto: false } : {}),

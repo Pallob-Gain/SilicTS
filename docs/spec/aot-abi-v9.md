@@ -8,22 +8,16 @@ at the remaining dynamic boundaries. The simulator still executes the same
 
 ## Selecting the ABI
 
-| Input to AOT | Default | With `--legacy-lowering` |
-| --- | --- | --- |
-| Verified UVM38 | ABI v9 with `FEATURE_TYPED = 1` | ABI v8 |
-
-Build the package once to compare the two firmware paths. Use separate output
-directories so the native object, registration and stripped image stay together.
+Every verified package uses typed registration. Keep the native object,
+registration and stripped image of one build in the same directory.
 
 ```sh
 node tools/silicts.mjs build examples/buffer/main.ts --target uvm-esp32s3-reference -o out/buffer.uvm
 node tools/silicts.mjs firmware out/buffer.uvm --mode aot -o out/buffer-v9
-node tools/silicts.mjs firmware out/buffer.uvm --mode aot --legacy-lowering -o out/buffer-v8
 ```
 
-The rollback switch changes AOT generation only. It also works with
-`node tools/silicts.mjs aot` and the Rust `uvm-aot` CLI. Both paths verify
-the package. Firmware `--mode vm` rejects the switch. Rebuild old packages from source with the current compiler.
+ABI v8 cannot represent machine numbers, so there is no switch back to it.
+Rebuild old packages from source with the current compiler.
 
 ## Registration and identity
 
@@ -35,9 +29,8 @@ identity in the registration. Active application calls remain ABI v9.
   and per-register facts from the checked host loader. It can fold proven
   tag tests, unwraps and exact `UNBOX` checks. An opaque register retains its
   checks. A missing UVM38 proof table is an error. The public inspection view
-  `Package::aot_ir()` stays at v8. `Program::from_legacy_package` lowers that
-  view without scalar specialization from register proofs. Both paths retain
-  the host's verified suspension masks.
+  `Package::aot_ir()` stays at v8. `Program::lower` accepts that view for
+  inspection and raw IR tests.
 - [Generated registration](../../aot/src/lib.rs) checks
   `TYPED_ABI_VERSION == 9` and `FEATURE_TYPED == 1` at compile time and calls
   `.with_typed_features(1)?` for scalar programs or `.with_typed_features(3)?`

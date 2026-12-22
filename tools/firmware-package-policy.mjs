@@ -37,21 +37,12 @@ export function firmwarePackageValidation(mode, bytes, image) {
 		fixedImageBytes: image.length, fixedImageSha256: sha256(image), imageIntegrity: 'bootloader-sha256' };
 }
 
-/** Previously built firmware retains its original, narrower validation policy. */
-function legacyPackageValidation(version, mode, bytes) {
-	const hardware = mode === 'aot' ? 'build-time' : 'load-time', packageBytes = bytes.length, packageCrc32 = crc32(bytes);
-	if (version === 1) return { version, hardware, packageBytes, packageCrc32 };
-	return { version, hardware, execution: hardware, executionMetadata: 'precomputed-sparse-v1', packageBytes, packageCrc32 };
-}
-
 export function validateFirmwarePackageValidation(plan, mode, bytes, image) {
 	if (!['aot', 'vm'].includes(mode) || !Buffer.isBuffer(bytes))
 		throw new Error('Invalid firmware package validation inputs');
-	const legacy = plan?.version === 1 || (plan?.version === 2 && mode === 'aot');
-	if (!legacy && mode === 'aot' && !isFixedImageOf(image, bytes))
+	if (mode === 'aot' && !isFixedImageOf(image, bytes))
 		throw new Error('Fixed AOT image is missing or was not derived from the package bytes');
-	const expected = legacy ? legacyPackageValidation(plan.version, mode, bytes)
-		: firmwarePackageValidation(mode, bytes, mode === 'aot' ? image : undefined);
+	const expected = firmwarePackageValidation(mode, bytes, mode === 'aot' ? image : undefined);
 	if (!plan || Object.keys(plan).length !== Object.keys(expected).length ||
 		Object.entries(expected).some(([key, value]) => plan[key] !== value))
 		throw new Error('Firmware package validation plan disagrees with its mode or package bytes');
@@ -195,8 +186,8 @@ export function validateFirmwareNativeDispatch(dispatch, mode, {
 	// Older v8 manifests have neither lowering field. A typed build must identify
 	// its ABI consistently in the package policy, emitter output and registration.
 	if (aotAbiVersion !== undefined || legacyLowering !== undefined || /^; AOT ABI (?!8,)\d+,/m.test(llvm)) {
-		if (!Number.isInteger(packageVersion) || typeof legacyLowering !== 'boolean' ||
-			aotLoweringMetadata(llvm, packageVersion, legacyLowering).aotAbiVersion !== aotAbiVersion)
+		if (!Number.isInteger(packageVersion) || legacyLowering !== false ||
+			aotLoweringMetadata(llvm, packageVersion).aotAbiVersion !== aotAbiVersion)
 			throw new Error('Inconsistent firmware AOT lowering metadata');
 	}
 	const typed = aotAbiVersion === TYPED_AOT_ABI_VERSION;

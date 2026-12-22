@@ -133,9 +133,6 @@ test('the integer loop switch defaults on and accepts only explicit values', () 
 	// applies, the report (fast-only IR) does not.
 	assert.deepEqual(integerLoopArgs({ fixed: false, enabled: false }), ['--no-integer-loops']);
 	assert.throws(() => integerLoopArgs({ report: 'a.json' }), /fast-only/);
-	assert.deepEqual(integerLoopArgs({ legacyLowering: true }), []);
-	assert.throws(() => integerLoopArgs({ fixed: true, legacyLowering: true, enabled: false }), /legacy-lowering/);
-	assert.throws(() => integerLoopArgs({ fixed: true, legacyLowering: true, report: 'a.json' }), /legacy-lowering/);
 	assert.throws(() => integerLoopArgs({ fixed: true, enabled: 'off' }), /boolean/);
 });
 
@@ -276,7 +273,7 @@ test('fixed countdown emission requires typed firmware or IR inspection and re-v
 	const flag = '--no-instruction-count';
 	assert.throws(() => compileSource('console.log(42);', { packageVersion: 38 }), /Package version must be 40/);
 	await writeFile(input, compileSource(valueFixture, { fileName: join(dir, 'values.ts') }));
-	for (const args of [[], ['--fixed-shape', '--legacy-lowering'], ['--fixed-shape', '--emit-host', join(dir, 'host.rs')], ['--fixed-shape', flag]]) {
+	for (const args of [[], ['--fixed-shape', '--emit-host', join(dir, 'host.rs')], ['--fixed-shape', flag]]) {
 		const rejected = run(flag, ...args);
 		assert.equal(rejected.status, 1);
 		assert.match(rejected.stderr, /--no-instruction-count/);

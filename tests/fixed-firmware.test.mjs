@@ -142,7 +142,7 @@ test('fixed AOT links omit arbitrary hardware validators while retaining operati
 	].join('\n'), plan), []);
 });
 
-test('execution plans preserve legacy firmware but reject weakened current metadata', () => {
+test('execution plans reject weakened and older metadata', () => {
 	const bytes = Buffer.alloc(32, 29), image = strippedImage(bytes), plan = firmwarePackageValidation('aot', bytes, image);
 	assert.equal(plan.version, 3);
 	assert.equal(plan.execution, 'build-time');
@@ -150,14 +150,13 @@ test('execution plans preserve legacy firmware but reject weakened current metad
 	for (const changed of [{ execution: 'load-time' }, { executionMetadata: 'decoded' }, { executionMetadata: 'precomputed-sparse-v1' }, { executionMetadata: 'precomputed-sparse-v2' }, { version: 4 }, { imageIntegrity: 'none' }])
 		assert.throws(() => validateFirmwarePackageValidation({ ...plan, ...changed }, 'aot', bytes, image), /validation plan/);
 	// Firmware built before stripped images embedded the whole package.
-	const { fixedImageBytes, fixedImageSha256, imageIntegrity, ...rest } = plan;
-	const previous = { ...rest, version: 2, executionMetadata: 'precomputed-sparse-v1' };
-	assert.deepEqual(validateFirmwarePackageValidation(previous, 'aot', bytes), previous);
-	assert.throws(() => validateFirmwarePackageValidation({ ...previous, fixedImageBytes }, 'aot', bytes), /validation plan/);
+	const previous = { version: 2, hardware: 'build-time', execution: 'build-time', executionMetadata: 'precomputed-sparse-v1',
+		packageBytes: plan.packageBytes, packageCrc32: plan.packageCrc32 };
+	assert.throws(() => validateFirmwarePackageValidation(previous, 'aot', bytes, image), /validation plan/);
+	assert.throws(() => validateFirmwarePackageValidation(plan, 'aot', bytes), /missing/);
 	const legacy = { version: 1, hardware: plan.hardware, packageBytes: plan.packageBytes, packageCrc32: plan.packageCrc32 };
-	assert.deepEqual(validateFirmwarePackageValidation(legacy, 'aot', bytes), legacy);
-	assert.throws(() => validateFirmwarePackageValidation(legacy, 'vm', bytes), /validation plan/);
-	assert.throws(() => validateFirmwarePackageValidation({ ...legacy, execution: 'build-time' }, 'aot', bytes), /validation plan/);
+	for (const mode of ['aot', 'vm'])
+		assert.throws(() => validateFirmwarePackageValidation(legacy, mode, bytes, image), /validation plan/);
 	const vm = firmwarePackageValidation('vm', bytes);
 	assert.equal(vm.version, 2);
 	assert.equal(vm.execution, 'load-time');
@@ -291,10 +290,10 @@ entry:
 	assert.throws(() => validate({ llvm: llvm.replace('ABI 10', 'ABI 9'), aotAbiVersion: undefined, legacyLowering: undefined }), /metadata/);
 	for (const mask of [1, 3])
 		assert.throws(() => validate({ registration: registration.replace('typed_features(5)', 'typed_features(' + mask + ')') }), /typed features/);
-	assert.throws(() => validate({ legacyLowering: true }), /machine numbers require typed AOT/);
-	assert.throws(() => validate({ legacyLowering: undefined }), /metadata/);
+	for (const legacyLowering of [true, undefined])
+		assert.throws(() => validate({ legacyLowering }), /metadata/);
 	const legacy = { packageVersion: 37, registration: registration.replace('.with_typed_features(5)?', ''),
-		llvm: llvm.replace('ABI 10', 'ABI 8').replace('; AOT feature STRINGS\n', ''), aotAbiVersion: 8, legacyLowering: true };
+		llvm: llvm.replace('ABI 10', 'ABI 8').replace('; AOT feature STRINGS\n', ''), aotAbiVersion: 8 };
 	assert.throws(() => validate(legacy), /Expected a UVM40 package/);
 	assert.throws(() => validate({ ...legacy, registration }), /Expected a UVM40 package/);
 	assert.throws(() => validate({ llvm: llvm.replace('; AOT feature STRINGS', '') }), /typed features/);

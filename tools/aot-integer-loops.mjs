@@ -37,12 +37,10 @@ export function integerLoopsEnabled(option, env = process.env) {
  * uvm-aot arguments. Versions exist in the typed ABI fast bodies (fast-only and
  * dual); the coverage report only for fast-only IR (`fixed`).
  */
-export function integerLoopArgs({ report, enabled = true, fixed = false, legacyLowering = false } = {}) {
+export function integerLoopArgs({ report, enabled = true, fixed = false } = {}) {
 	if (typeof enabled !== 'boolean') throw new Error('integerLoops must be a boolean');
-	if (legacyLowering && (report !== undefined || !enabled))
-		throw new Error(`Integer loop versions need ABI v${TYPED_AOT_ABI_VERSION} lowering, without --legacy-lowering`);
-	if (report !== undefined && (!fixed || legacyLowering))
-		throw new Error(`The integer loop report needs fast-only ABI v${TYPED_AOT_ABI_VERSION} lowering (--fixed-shape or fixed firmware, without --legacy-lowering)`);
+	if (report !== undefined && !fixed)
+		throw new Error(`The integer loop report needs fast-only ABI v${TYPED_AOT_ABI_VERSION} lowering (--fixed-shape or fixed firmware)`);
 	return [...(report === undefined ? [] : ['--emit-loop-report', report]), ...(enabled ? [] : ['--no-integer-loops'])];
 }
 

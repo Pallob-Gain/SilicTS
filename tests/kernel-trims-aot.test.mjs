@@ -139,10 +139,6 @@ test('IEEE scalar operations preserve separate f32 rounding, NaN payloads and si
 		}
 		if (opt === '2') {
 			await checkXtensa(t, dir, input, app.runtime);
-			await assert.rejects(
-				buildAot({ input, output, clang, legacyLowering: true }, { quiet: true, build: false }),
-				/machine numbers require typed AOT without --legacy-lowering/,
-			);
 			await buildAot({ input, output, clang }, { quiet: true, build: false });
 			assert.deepEqual(run(output), expected, 'unbudgeted ABI v10');
 			assert.deepEqual(run(output, ['--budget', '100000']), expected, 'budgeted ABI v10');

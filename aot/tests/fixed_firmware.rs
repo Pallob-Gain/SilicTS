@@ -230,7 +230,7 @@ fn fixed_registration_is_explicit_and_preserves_llvm() {
 }
 
 #[test]
-fn default_machine_package_registers_fixed_firmware_and_rejects_legacy_lowering() {
+fn default_machine_package_registers_fixed_firmware() {
     let fixture = Fixture::new(&package(None));
     let mut command = Command::new("node");
     command.current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".."))
@@ -254,7 +254,6 @@ fn default_machine_package_registers_fixed_firmware_and_rejects_legacy_lowering(
     assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 40);
     assert!(package.aot_machine_numbers());
     assert_eq!(typed.abi_version, 10);
-    assert!(Program::from_legacy_package(&package).is_err());
     let dual = uvm_aot::emit_registration(&typed, &fixture.input, None).unwrap();
     assert!(dual.contains(".with_typed_features(5)?;"));
     assert!(!dual.contains(".fast_only()"));
@@ -282,9 +281,6 @@ fn default_machine_package_registers_fixed_firmware_and_rejects_legacy_lowering(
     let mut wrong = image.clone();
     wrong[4..6].copy_from_slice(&38_u16.to_le_bytes());
     assert!(emit_fixed_registration_with_registries(&typed, &fixture.input, &wrong, None, None).is_err());
-    let mut rollback = args.to_vec();
-    rollback.push("--legacy-lowering");
-    assert!(!fixture.run(&rollback).status.success());
 }
 
 #[test]
