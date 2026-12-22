@@ -3804,6 +3804,7 @@ pub(super) fn execute_bound(
 #[cfg(any(not(target_os = "espidf"), feature = "generators"))]
 include!("generator_execution.rs");
 include!("async_execution.rs");
+include!("property_execution.rs");
 include!("promise_execution.rs");
 #[cfg(test)]
 #[path = "entry_scratch_tests.rs"]

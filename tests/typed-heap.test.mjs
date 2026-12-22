@@ -47,6 +47,7 @@ test('promoted field snapshots survive writes and conditional merges before arit
 	await checkOutput(t, result.binary, ['34 35']);
 });
 
+const accesses = (code, op) => code.filter(i => i.op === OP.VALUE_OP && i.b === op);
 const machine = (op, kind) => i => i.op === OP.PRIMITIVE && (i.c & 0xffff) === (op << 8 | kind);
 const fields = code => code.filter(i => i.op === OP.FIELD_GET || i.op === OP.FIELD_SET);
 
@@ -182,7 +183,7 @@ test('copy-only constructors preserve argument order and prototype, and custom i
 	assert.ok(!code.some(i => i.op === OP.VALUE_OP && [VALUE.IS_PROTOTYPE, VALUE.CLASS_TAG].includes(i.b)));
 	assert.equal(news[0].prototypeRep, REP.UNDEFINED);
 	assert.deepEqual(fields(code).map(i => [i.op, i.c >>> 16]), [[OP.FIELD_GET, 10], [OP.FIELD_GET, 10]]);
-	assert.ok(code.some(i => i.op === OP.CALL && i.b === id('__get_property')));
+	assert.ok(accesses(code, VALUE.GET).length);
 	await checkOutput(t, binary, ['first', 'second', 'true 1 2 3']);
 });
 
@@ -221,7 +222,7 @@ test('accessors, structural parameters and dynamic writes stay general while che
 	`);
 	assert.equal(generic.flags, 0x101);
 	assert.deepEqual(fields(generic.all), []);
-	const { all, binary, body, id } = compile(`
+	const { all, binary, body, names } = compile(`
 		function change(p:{x:f64}) { p.x++; }
 		const first={x:f64(1)}, second={x:f64(2)};
 		const alias=first; change(alias);
@@ -235,8 +236,11 @@ test('accessors, structural parameters and dynamic writes stay general while che
 	assert.deepEqual(fields(body('change')), []);
 	// box.second is a fixed reference slot even though change accepts structural inputs.
 	assert.deepEqual(fields(all).map(i => [i.op, i.c >>> 16]), [[OP.FIELD_GET, 13], [OP.FIELD_SET, 10], [OP.FIELD_GET, 10], [OP.FIELD_GET, 10]]);
-	assert.equal(body('startup').filter(i => i.op === OP.CALL && i.b === id('__get_property')).length, 3);
-	assert.ok(body('startup').some(i => i.op === OP.CALL && i.b === id('__set_property')));
+	// No accessor exists anywhere, so even a computed key needs no probe.
+	assert.equal(accesses(body('startup'), VALUE.GET).length, 3);
+	assert.equal(accesses(body('startup'), VALUE.SET).length, 1);
+	assert.ok(!names.includes('__get_property') && !names.includes('__set_property'));
+	assert.ok(generic.names.includes('__get_property'));
 	await checkOutput(t, generic.binary, ['once', 'once', '3 3']);
 	// replace() rebinds target before the original object's store commits.
 	await checkOutput(t, binary, ['2 3 4 9 3']);
@@ -314,8 +318,8 @@ test('objects needing generic access retain a property table, including aliases 
 	assert.deepEqual(prototypes(result), Array(4).fill(REP.NULL));
 	assert.deepEqual(fields(result.all), []);
 	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === 208).length, 0);
-	assert.equal([...result.body('startup'), ...result.body('run')].filter(i => i.op === OP.VALUE_OP && i.b === VALUE.SET).length, 0);
-	assert.ok(result.body('run').some(i => i.op === OP.CALL && i.b === result.id('__set_property')));
+	assert.equal(accesses(result.body('startup'), VALUE.SET).length, 0);
+	assert.equal(accesses(result.body('run'), VALUE.SET).length, 1);
 	await checkOutput(t, result.binary, ['1 2', '3 5 6 6']);
 });
 
@@ -1540,7 +1544,7 @@ test('retained class layout proof rejects array and element escapes, unverified 
 	for (const name of ['A','B','D']) assert.ok(result.names.includes(name + '_constructor'),name);
 	assert.ok(!result.names.includes('C_constructor'));
 	assert.deepEqual(fields(result.body('work')).map(i => [i.op, i.c >>> 16]), [[OP.FIELD_GET, 10]]);
-	assert.ok(result.body('work').some(i => i.op === OP.CALL && i.b === result.id('__get_property')));
+	assert.ok(accesses(result.body('work'), VALUE.GET).length);
 	await checkOutput(t, result.binary, ['[{"x":1}] {"x":2} 5 4']);
 	const mixed = compile(source.replace('class D { constructor(public x:f64) {} }',
 		'class D { constructor(public y:f64) {} get x():f64 { console.log("read"); return this.y; } set x(v:f64){this.y=v;} }'));

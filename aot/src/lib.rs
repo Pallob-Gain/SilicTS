@@ -62,7 +62,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
             "machine_length_scalar", "lane_list_window", "machine_view_window",
             "primitive_scalar", "unbox_scalar", "alloc_scalar", "try_emplace_scalar", "try_emplace_run", "scalar_field_slot", "try_scalar_field",
             "return_scalar_counted", "field_get_scalar", "dense_window", "json_parse_typed_scalar",
-            "map_set_i32", "set_add_i32", "private_i32_run", "cursor_numbers", "cursor_words", "cursor_window", "class_id", "dataview_get", "view_read", "sequence_read",
+            "property_set", "map_set_i32", "set_add_i32", "private_i32_run", "cursor_numbers", "cursor_words", "cursor_window", "class_id", "dataview_get", "view_read", "sequence_read",
         ].into_iter().map(str::to_owned).collect::<BTreeSet<_>>();
         names.extend((0..=u8::MAX).filter_map(operation_name).map(str::to_owned));
         for selector in 0..=255 {
@@ -213,6 +213,7 @@ fn direct_read_name(opcode: u8, selector: usize) -> Option<&'static str> {
         (54, 44) => "view_get_44",
         (54, 45) => "view_get_45",
         (54, 46) => "view_get_46",
+        (55, 1) => "property_get",
         (55, 211) => "switch_string",
         (55, 213) => "number_pop_or",
         _ => return None,
@@ -305,6 +306,9 @@ fn native_operation<'a>(function: &'a ir::Function, program: Option<&Program>, p
         if let Some(name) = direct_read_name(opcode, b) {
             return Some((name, c, 0));
         }
+        if (opcode, b) == (55, 2) {
+            return Some(("property_set", c, 0));
+        }
     }
     if typed && opcode == 55 {
         if let Some(name) = direct_value_name(b) {
@@ -329,6 +333,8 @@ fn typed_operations(program: &Program) -> impl Iterator<Item = &'static str> {
             if let Operation::Value { opcode, b, .. } = block.operation {
                 if let Some(name) = direct_read_name(opcode, b) {
                     fixed.insert(name);
+                } else if (opcode, b) == (55, 2) {
+                    fixed.insert("property_set");
                 }
             }
         }

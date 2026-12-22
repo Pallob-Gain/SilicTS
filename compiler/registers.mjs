@@ -50,7 +50,7 @@ const catchable = ([op, , b]) => CAUGHT.has(op) || (op === OP.VALUE_OP && b === 
 // buffer reads depend on their operands or callee and are handled separately.
 const OPAQUE = new Set([1, 17, 20, 21, 23, 24, 25, 26, 29, 30, 31, 32, 34, 35, 36, 37, 38,
 	40, 41, 42, 43, 44, 45, 46, 48, 49, 50, 51, 52, 53, 55, 56, 57, 58, 59, 61, 63, 64, OP.STRUCT_NEW, OP.SEQ_AT]);
-const guardedIndexRead = (op, b) => op === OP.SEQ_GET || (op === OP.BUFFER_OP && (b === 3 || b === 7 || b === 26 || b === 36 || (b >= 38 && b <= 46)));
+const guardedIndexRead = (op, b) => op === OP.SEQ_GET || (op === OP.VALUE_OP && b === 1) || (op === OP.BUFFER_OP && (b === 3 || b === 7 || b === 26 || b === 36 || (b >= 38 && b <= 46)));
 // The native proof accepts only forward edges. A conditional body can
 // return early, so its bounds must include calls after its first return.
 // Number(value) and bitwise operations can stay native when their
@@ -391,7 +391,7 @@ export function allocateFunction(fn, compiler, info = information(compiler), spl
 			grouped = true;
 			continue;
 		}
-		const optional = selector === 161 || selector === 214 || selector >= 226 && selector <= 235;
+		const optional = selector === 1 || selector === 161 || selector === 214 || selector >= 226 && selector <= 235;
 		// A cursor projection can stage the literal into the join register
 		// before jumping over the present arm. Keep that arm's result kind
 		// separate from opaque slots too. The AOT still proves both edges

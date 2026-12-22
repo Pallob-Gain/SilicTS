@@ -1252,7 +1252,7 @@ test('forwarding keeps side effects, reordered parameters, mutable fields and ov
 	`;
 	const { targets } = inspect(source);
 	assert.deepEqual(targets('testMeter').sort(), ['Meter_measure','Meter_read','Meter_step','Other_measure']);
-	assert.deepEqual(targets('testMutable'), ['__set_property','Mutable_run']);
+	assert.deepEqual(targets('testMutable'), ['Mutable_run']);
 	await compareTyped(t, source, ['4 13 21'], () => {});
 });
 

@@ -45,11 +45,11 @@ const MAX_BRIDGE_SLOTS: usize = 4096;
 
 fn guarded_index_read(opcode: u8, b: usize) -> bool {
     opcode == 81 || (opcode == 54 && matches!(b, 7 | 36 | 38..=46))
-        || (opcode == 55 && matches!(b, 163 | 169))
+        || (opcode == 55 && matches!(b, 1 | 163 | 169))
 }
 
 fn optional_index_read(opcode: u8, b: usize) -> bool {
-    opcode == 83 || (opcode == 55 && matches!(b, 161 | 214 | 226..=235))
+    opcode == 83 || (opcode == 55 && matches!(b, 1 | 161 | 214 | 226..=235))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2582,7 +2582,8 @@ impl Analysis {
                     let Operation::Value { opcode: 70, a: value, b: input, c: tag @ (1 | 2 | 6..=14) } =
                         arm[0].operation else { continue };
                     if !next_value && (tag >= 6 || !matches!(span[0].operation,
-                        Operation::Call { .. } | Operation::Value { opcode: 83, .. }))
+                        Operation::Call { .. } | Operation::Value { opcode: 83, .. }
+                            | Operation::Value { opcode: 55, b: 1, .. }))
                     { continue; }
                     let mut slots = [source, flag, destination, value, join];
                     slots.sort_unstable();
@@ -2602,7 +2603,7 @@ impl Analysis {
             }
             let Operation::Value { opcode: 70, a, b, c: tag @ (1 | 2 | 6..=14) } = span[5].operation else { continue };
             if tag >= 6 && (!function.bindings.machine_numbers ||
-                !matches!(span[0].operation, Operation::Value { opcode: 55, b: 161 | 214 | 226..=235, .. }))
+                !matches!(span[0].operation, Operation::Value { opcode: 55, b: 1 | 161 | 214 | 226..=235, .. }))
             { continue; }
             if source == flag || source == destination || flag == destination
                 || a != destination || b != source || source < function.arity
@@ -5171,7 +5172,7 @@ class_ready_{pc}:
                     producer_status(out, pc, "value", !matches!(opcode, 60 | 70), optional);
                 } else {
                     let slot = match (opcode, b) {
-                        (55, 160..=179 | 214..=218) => gc_slot,
+                        (55, 2 | 160..=179 | 214..=218) => gc_slot,
                         _ if direct_read.is_some() => gc_slot,
                         _ => a,
                     };

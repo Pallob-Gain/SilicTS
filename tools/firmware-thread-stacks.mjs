@@ -268,6 +268,10 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 		// A value operation may allocate or throw, but has unwound before
 		// another application frame starts. Include its full temporary path.
 		value_op: size('perform') + Math.max(size('value_operation'), size('json_schema')),
+		// A miss in the direct entry falls through to the same operation.
+		property_get: size('property_get') + Math.max(size('value_operation'), size('own_field'), size('commit_scalar') + assign),
+		property_get_scalar: size('property_get') + Math.max(size('value_operation'), size('own_field'), size('commit_scalar') + assign),
+		property_set: size('property_set') + Math.max(size('value_operation'), size('store_own_field') + assign),
 		prepare_call: size('prepare_call') + size('push_frame') + Math.max(checks, size('enter_window')),
 		finish_call: finish,
 		finish_call_discard: finish,

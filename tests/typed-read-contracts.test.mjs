@@ -158,7 +158,8 @@ test('UVM40 checks required reads and checks nullable scalar defaults only on th
 	for (const [name, op, selector, rep = REP.NUMBER] of [
 		['sumField', OP.CALL, getter],
 		['lastRead', OP.CALL, getter],
-		['checkedEnabled', OP.CALL, getter, REP.BOOL],
+		// No accessor can exist under this key, so the read is direct.
+		['checkedEnabled', OP.VALUE_OP, 1, REP.BOOL],
 		['sumArray', OP.SEQ_GET],
 	]) {
 		const code = body(name);
@@ -184,7 +185,8 @@ test('UVM40 checks required reads and checks nullable scalar defaults only on th
 	assert.ok(!enabled.some(i => [OP.UNBOX, OP.CALL].includes(i.op)));
 	assert.ok(!body('sumLoop').some(i => i.op === OP.CALL && i.b === getter));
 	const other = body('optional');
-	assert.equal(other.filter(i => i.op === OP.CALL && i.b === getter).length, 3);
+	assert.equal(other.filter(i => i.op === OP.VALUE_OP && i.b === 1).length, 3);
+	assert.ok(!other.some(i => i.op === OP.CALL && i.b === getter));
 	assert.ok(other.some(i => i.op === OP.SEQ_AT));
 	assert.ok(other.some(i => i.op === OP.BUFFER_OP && i.b === 30));
 	assert.ok(other.some(i => i.op === OP.SEQ_GET));
@@ -283,7 +285,7 @@ test('checked and native loops evaluate getters once and trap at the consuming U
 	}
 	assert.match(fixedBody('scanSpaces'), /%byte_inside_(\d+) = icmp ult i32 %byte_index_\1, %byte_limit_\1/);
 	for (const [name, producer] of [
-		['sumField', 'finish_call_scalar'], ['checkedEnabled', 'finish_call_scalar'],
+		['sumField', 'finish_call_scalar'], ['checkedEnabled', 'property_get_scalar'],
 		['countEnabled', 'field_get_scalar'],
 		['sumArray', 'sequence_read'], ['sumBytes', 'machine_view_window'],
 		['multiply', 'enter_scalars'],
@@ -302,7 +304,8 @@ test('checked and native loops evaluate getters once and trap at the consuming U
 		const body = fixedBody(name);
 		assert.match(body, /optional_trap_/);
 		assert.doesNotMatch(body, /call i32 @uvm_aot_(?:tag_test|condition|try_get_)/);
-		assert.ok(body.includes(name === 'nullableAt' ? '@uvm_aot_sequence_read(' : '@uvm_aot_finish_call_scalar('));
+		const producer = { nullableAt: 'sequence_read', nullableFlag: 'property_get_scalar' }[name] ?? 'finish_call_scalar';
+		assert.ok(body.includes(`@uvm_aot_${producer}(`), name);
 	}
 	for (const name of ['readMixed', 'mixedLoop']) {
 		const mixed = fixedBody(name);

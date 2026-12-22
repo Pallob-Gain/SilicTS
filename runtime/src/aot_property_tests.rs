@@ -293,3 +293,130 @@ fn packed_scalar_bridge_avoids_boxing_and_releases_old_destination_roots() {
         assert!(reference.borrow().properties.is_packed());
     });
 }
+
+/// Prepare the same receiver twice. One machine runs the direct entry and the
+/// other the shared operation, which stays the definition of the result.
+fn against_operation(
+    selector: usize,
+    setup: impl Fn(&mut Machine<'_>),
+) -> (std::result::Result<(), String>, Option<Value>) {
+    let window = if selector == 1 { 2 << 16 } else { 3 << 16 };
+    let finish = |m: &mut Machine<'_>, status: std::result::Result<(), String>| {
+        let result = m.registers[4].take();
+        let stored = m
+            .native
+            .values
+            .operation(1, &[m.registers[0].as_ref().unwrap(), &Value::String("value".into())], 0)
+            .ok();
+        m.retained_storage = None;
+        (status, result, stored, m.native.retained_storage_bytes(), m.metrics.instructions)
+    };
+    let mut direct = None;
+    with_machine(|m| {
+        setup(m);
+        let status = if selector == 1 {
+            m.property_get(4, window, None)
+        } else {
+            m.property_set(4, window)
+        };
+        let status = if status == OK {
+            Ok(())
+        } else {
+            assert_eq!(status, TRAP);
+            match m.error.take() {
+                Some(ExecutionError::Trap(message)) => Err(message.to_string()),
+                _ => panic!("a direct access only traps"),
+            }
+        };
+        if let Some(bound) = m.retained_storage {
+            let exact = m.native.retained_storage_bytes();
+            assert!(bound >= exact, "the owner bound {bound} fell behind {exact}");
+        }
+        direct = Some(finish(m, status));
+    });
+    let direct = direct.unwrap();
+    with_machine(|m| {
+        setup(m);
+        let status = m.value_operation(4, selector, window).map_err(|error| error.to_string());
+        assert_eq!(direct, finish(m, status));
+    });
+    (direct.0, direct.1)
+}
+
+fn change(m: &mut Machine<'_>, selector: usize, values: &[Value]) {
+    let object = m.registers[0].as_ref().unwrap().clone();
+    let inputs: Vec<&Value> = std::iter::once(&object).chain(values).collect();
+    m.native.values.operation(selector, &inputs, 0).unwrap();
+    m.retained_storage = None;
+}
+
+#[test]
+fn direct_property_entries_match_the_shared_operation_on_every_receiver() {
+    let key = || Value::String("value".into());
+    let text = |n: usize| Value::String("x".repeat(n).into());
+    let receivers: [(&str, &dyn Fn(&mut Machine<'_>)); 9] = [
+        ("scalar field", &|_| {}),
+        ("string field", &|m| change(m, 2, &[key(), text(9)])),
+        ("deleted field", &|m| change(m, 25, &[key()])),
+        ("read-only field", &|m| {
+            change(m, 24, &[key(), Value::Number(8.), Value::Bool(false), Value::Bool(true), Value::Bool(true)])
+        }),
+        ("inherited field", &|m| {
+            let base = m.registers[0].as_ref().unwrap().clone();
+            let child = m.native.values.operation(0, &[&base], 0).unwrap();
+            // An allocation outside the machine must drop its cached bound.
+            m.retained_storage = None;
+            m.assign(0, child).unwrap();
+        }),
+        ("missing key", &|m| m.assign(1, Value::String("other".into())).unwrap()),
+        ("null receiver", &|m| m.assign(0, Value::Null).unwrap()),
+        ("undefined receiver", &|m| m.assign(0, Value::Undefined).unwrap()),
+        ("numeric key", &|m| m.assign(1, Value::Number(3.)).unwrap()),
+    ];
+    for (name, receiver) in receivers {
+        eprintln!("{name}");
+        let _ = against_operation(1, receiver);
+        for value in [Value::Bool(true), Value::Number(-0.0), Value::Null, Value::Undefined, text(0), text(40)] {
+
+            let _ = against_operation(2, |m| {
+                receiver(m);
+                m.assign(2, value.clone()).unwrap();
+            });
+        }
+    }
+    assert!(against_operation(2, |m| {
+        change(m, 24, &[key(), Value::Number(8.), Value::Bool(false), Value::Bool(true), Value::Bool(true)])
+    }).0.is_err());
+    assert!(against_operation(1, |m| m.assign(0, Value::Null).unwrap()).0.is_err());
+}
+
+#[test]
+fn direct_property_store_fails_at_the_exact_retained_limit() {
+    for (spare, fits) in [(30, true), (29, false)] {
+        let result = against_operation(2, |m| {
+            change(m, 2, &[Value::String("value".into()), Value::String("y".repeat(10).into())]);
+            m.assign(2, Value::String("x".repeat(40).into())).unwrap();
+            let used = m.native.retained_storage_bytes() + m.invocation.register_strings;
+            // The result register retains the stored text as well.
+            *m.live_strings = MAX_STRING_STORAGE_BYTES - used - spare - 40;
+        });
+        assert_eq!(result.0.is_ok(), fits, "{spare}: {:?}", result.0);
+    }
+}
+
+#[test]
+fn direct_scalar_read_commits_once_and_reports_another_kind_after_the_read() {
+    with_machine(|m| {
+        let mut bits = 0xabab;
+        assert_eq!(m.property_get(4, 2 << 16, Some((11, &mut bits))), OK);
+        assert_eq!(bits, 7f64.to_bits());
+        assert_eq!(m.registers[4], Some(Value::Number(7.)));
+        change(m, 2, &[Value::String("value".into()), Value::String("text".into())]);
+        bits = 0xabab;
+        let outcome = m.property_get(4, 2 << 16, Some((11, &mut bits)));
+        assert!(outcome != OK && outcome != TRAP);
+        assert_eq!(bits, 0xabab);
+        // The completed value stays available. The caller never repeats it.
+        assert_eq!(m.registers[4], Some(Value::String("text".into())));
+    });
+}

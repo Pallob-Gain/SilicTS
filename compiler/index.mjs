@@ -12,6 +12,7 @@ import { machineFieldKind } from './records.mjs';
 import { callWithCallback } from './private-callbacks.mjs';
 import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
 import { pruneLoweredProgram } from './reachability.mjs';
+import { directProperties } from './direct-properties.mjs';
 import { inlineGuardedReference } from './guarded-references.mjs';
 import { inlineLiteralLength } from './literal-length.mjs';
 import { bindTemporary, inlineTemporary } from './temporary-records.mjs';
@@ -979,6 +980,8 @@ class BootstrapCompiler extends Compiler {
 			this.fonts = this.fontAssets.finish(this.widgets, { bold });
 		} catch (error) { this.fail(this.sourceFile, error.message); }
 		pruneLoweredProgram(this);
+		// An access helper can lose its last call here.
+		if (directProperties(this)) pruneLoweredProgram(this);
 		allocateRegisters(this);
 		return encodePackage(this);
 	}
