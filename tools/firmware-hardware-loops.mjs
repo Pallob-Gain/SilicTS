@@ -5,6 +5,7 @@
 // and LCOUNT only in interrupt frames. A voluntary task switch does not, but it
 // starts with a call, and the checks reject a loop that can reach one.
 import { readFile, writeFile } from 'node:fs/promises';
+import { layoutHardwareLoops } from './firmware-loop-layout.mjs';
 import { checkHardwareLoops } from './firmware-xtensa-transfers.mjs';
 
 export function hardwareLoopsEnabled(value, mode) {
@@ -43,19 +44,23 @@ function crossing(disassembly) {
 }
 
 /**
- * Compile the application with hardware loops. The pinned LLVM does not always
- * align the first loop instruction, so the assembly text gets a `nop.n` where
- * the assembled object needs one. `compile(args)` runs clang with the target
- * flags, `disassemble(file)` returns objdump -d text.
+ * Compile the application with hardware loops. Split loop bodies in the
+ * assembly text are joined first. The pinned LLVM does not always align the
+ * first loop instruction, so the text then gets a `nop.n` where the assembled
+ * object needs one. `compile(args)` runs clang with the target flags,
+ * `disassemble(file)` returns objdump -d text. Returns the number of joined
+ * loops and of loops with an unsupported shape.
  */
 export async function compileHardwareLoops({ flags, ir, assembly, object, compile, disassemble }) {
 	compile([...flags, '-mllvm', '--disable-xtensa-hwloops=false', '-x', 'ir', '-S', ir, '-o', assembly]);
+	const { text: arranged, joined, skipped } = layoutHardwareLoops(await readFile(assembly, 'utf8'));
+	if (joined) await writeFile(assembly, arranged);
 	for (let pass = 0; ; pass++) {
 		compile([...flags, '-fintegrated-as', '-x', 'assembler', '-c', assembly, '-o', object]);
 		const { count, found } = crossing(disassemble(object));
 		const text = await readFile(assembly, 'utf8'), starts = [...text.matchAll(/^\tloop\w*\t/gm)];
 		if (starts.length !== count) throw new Error('Hardware loops differ between assembly and object');
-		if (!found.length) return;
+		if (!found.length) return { joined, skipped };
 		// Padding one loop moves the later loops of its function.
 		if (pass > count) throw new Error('Cannot align the hardware loops of the application');
 		let result = '', from = 0;
