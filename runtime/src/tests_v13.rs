@@ -1,36 +1,12 @@
 // SilicTS UVM13 contract validation, independent of the TypeScript encoder.
 // Project license not selected.
 use super::tests::{encode, function, instruction};
+use super::tests_package::sections;
 use super::tests_v3::serial_package;
 use super::*;
 
 fn window(base: usize, count: usize) -> usize {
     base | (count << 16)
-}
-fn repair(bytes: &mut [u8]) {
-    let length = (bytes.len() - 16) as u32;
-    bytes[8..12].copy_from_slice(&length.to_le_bytes());
-    let checksum = crc32(&bytes[16..]);
-    bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
-}
-fn encoded(package: &Package) -> Vec<u8> {
-    let mut bytes = encode(package);
-    bytes[..4].copy_from_slice(b"UVMD");
-    bytes[4..6].copy_from_slice(&13u16.to_le_bytes());
-    bytes[6..8].copy_from_slice(&13u16.to_le_bytes());
-    bytes.extend_from_slice(&(package.functions.len() as u16).to_le_bytes());
-    for f in &package.functions {
-        bytes.push(f.captures as u8);
-        bytes.push(u8::from(f.is_async));
-    }
-    bytes.extend_from_slice(&[0, 0, 0, 0]); // Empty UVM12 peripheral/interrupt tables.
-    bytes.extend_from_slice(&(package.functions.len() as u16).to_le_bytes());
-    for f in &package.functions {
-        bytes.push(u8::from(f.receives_this));
-        bytes.push(f.rest_index.unwrap_or(255) as u8);
-    }
-    repair(&mut bytes);
-    bytes
 }
 fn fixture() -> Package {
     let mut p = serial_package();
@@ -49,25 +25,22 @@ fn fixture() -> Package {
     p
 }
 #[test]
-fn undefined_metadata_and_old_version_rejection() {
+fn undefined_constants_and_receiver_metadata_are_checked() {
     let p = fixture();
-    let bytes = encoded(&p);
+    let bytes = encode(&p);
     let parsed = Package::from_bytes(&bytes).unwrap();
     assert!(matches!(parsed.constants[8], Value::Undefined));
     let runtime = Runtime::new(parsed, 1000).unwrap();
     assert_eq!(runtime.native.logs, vec!["undefined"]);
-    assert!(Package::from_bytes(&encode(&p))
+    // A count, then the receiver flag and the rest index of function 0.
+    let mut invalid = sections(&p);
+    invalid.section("library")[2] = 2;
+    assert!(Package::from_bytes(&invalid.bytes())
         .unwrap_err()
-        .contains("constant tag"));
-    let mut invalid = bytes.clone();
-    let end = invalid.len();
-    invalid[end - 2] = 2;
-    repair(&mut invalid);
-    assert!(Package::from_bytes(&invalid).unwrap_err().contains("flags"));
-    let mut invalid = bytes.clone();
-    invalid[end - 1] = 0;
-    repair(&mut invalid);
-    assert!(Package::from_bytes(&invalid)
+        .contains("flags"));
+    let mut invalid = sections(&p);
+    invalid.section("library")[3] = 0;
+    assert!(Package::from_bytes(&invalid.bytes())
         .unwrap_err()
         .contains("rest parameter"));
     for end in 0..bytes.len() {
@@ -109,7 +82,7 @@ fn method_receiver_and_rest_arrays_are_normalized_before_execution() {
     p.functions[1].receives_this = true;
     p.functions[1].rest_index = Some(2);
     p.callables = Some(vec![None, Some(3)]);
-    let parsed = Package::from_bytes(&encoded(&p)).unwrap();
+    let parsed = Package::from_bytes(&encode(&p)).unwrap();
     assert_eq!(parsed.functions[1].rest_index, Some(2));
     let runtime = Runtime::new(parsed, 1000).unwrap();
     assert!(!runtime.faulted);
@@ -127,7 +100,7 @@ fn value_operations_validate_arity_windows_versions_and_purity() {
         ],
         2,
     );
-    assert!(Package::from_bytes(&encoded(&p)).is_ok());
+    assert!(Package::from_bytes(&encode(&p)).is_ok());
     for (operation, args) in [
         (999, window(0, 1)),
         (40, window(0, 2)),
@@ -143,7 +116,7 @@ fn value_operations_validate_arity_windows_versions_and_purity() {
             ],
             2,
         );
-        assert!(Package::from_bytes(&encoded(&p))
+        assert!(Package::from_bytes(&encode(&p))
             .unwrap_err()
             .contains("instruction"));
     }
@@ -177,11 +150,11 @@ fn invocation_exception_edges_never_initialize_the_destination() {
         catch_pc: 3,
         register: 2,
     });
-    assert!(Package::from_bytes(&encoded(&p))
+    assert!(Package::from_bytes(&encode(&p))
         .unwrap_err()
         .contains("uninitialized"));
     p.functions[0].code[3].a = 2;
-    assert!(Package::from_bytes(&encoded(&p)).is_ok());
+    assert!(Package::from_bytes(&encode(&p)).is_ok());
 }
 
 #[test]
@@ -195,7 +168,7 @@ fn promise_operations_validate_suboperations_arity_and_initialized_arguments() {
         ],
         2,
     );
-    assert!(Package::from_bytes(&encoded(&p)).is_ok());
+    assert!(Package::from_bytes(&encode(&p)).is_ok());
     assert!(verify_binding(&p.functions[0]).is_err());
     for (kind, args) in [
         (0, window(0, 1)),
@@ -205,6 +178,6 @@ fn promise_operations_validate_suboperations_arity_and_initialized_arguments() {
     ] {
         p.functions[0].code[1].b = kind;
         p.functions[0].code[1].c = args;
-        assert!(Package::from_bytes(&encoded(&p)).is_err());
+        assert!(Package::from_bytes(&encode(&p)).is_err());
     }
 }

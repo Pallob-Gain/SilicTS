@@ -555,6 +555,7 @@ mod context {
         use crate::{
             native,
             tests::{function, instruction},
+            tests_package::control::canvas2d,
             Property, Runtime,
         };
 
@@ -563,19 +564,13 @@ mod context {
                 kind: 16,
                 parent: Some(0),
                 text: Default::default(),
-                style: "{}".into(),
+                style: Default::default(),
                 style_revision: 0,
                 visible: None,
                 progress: None,
                 enabled: true,
                 control: Some(
-                    crate::widgets::parse_json(
-                        16,
-                        format!(
-                            r#"{{"mode":"2d","width":160,"height":160,"capacity":{capacity}}}"#
-                        ),
-                    )
-                    .unwrap(),
+                    crate::widgets::parse(16, &canvas2d(capacity as u16, 160, 160)).unwrap(),
                 ),
             }
         }
@@ -836,73 +831,46 @@ mod context {
         }
 
         #[test]
-        fn canvas_context_metadata_rejects_legacy_versions_and_reactive_writers() {
-            let r = runtime(16);
-            let make = |version: u8, with_binding: bool| {
-                let mut p = crate::tests_v18::slider_package();
-                p.widgets = r.package.widgets.clone();
-                p.events = vec![None, None];
-                p.bindings.clear();
-                p.native_imports.clear();
-                if with_binding {
-                    p.bindings.push(crate::Binding {
-                        widget: 1,
-                        function: 0,
-                        property: Property::ChartData,
-                    });
-                }
-                let mut bytes = crate::tests_v18::bytes(&p);
-                let config = r#"{"mode":"2d","width":160,"height":160,"capacity":16}"#;
-                bytes.extend_from_slice(&1u16.to_le_bytes());
-                bytes.extend_from_slice(&1u16.to_le_bytes());
-                bytes.extend_from_slice(&(config.len() as u32).to_le_bytes());
-                bytes.extend_from_slice(config.as_bytes());
-                bytes[..4].copy_from_slice(if version == 30 { b"UVMU" } else { b"UVMT" });
-                bytes[4..8].copy_from_slice(&[version, 0, version, 0]);
-                let length = (bytes.len() - 16) as u32;
-                bytes[8..12].copy_from_slice(&length.to_le_bytes());
-                let crc = crate::crc32(&bytes[16..]);
-                bytes[12..16].copy_from_slice(&crc.to_le_bytes());
-                bytes
-            };
-            assert!(crate::Package::from_bytes(&make(29, false))
-                .unwrap_err()
-                .contains("requires UVM30"));
-            assert!(crate::Package::from_bytes(&make(30, true))
+        fn canvas_context_metadata_rejects_malformed_records_and_reactive_writers() {
+            let mut p = runtime(16).package;
+            p.native_imports.clear();
+            assert!(crate::Package::from_bytes(&crate::tests::encode(&p)).is_ok());
+            p.bindings.push(crate::Binding {
+                widget: 1,
+                function: 0,
+                property: Property::ChartData,
+            });
+            assert!(crate::Package::from_bytes(&crate::tests::encode(&p))
                 .unwrap_err()
                 .contains("reactive data"));
-            for config in [
-                r#"{"mode":"2d","capacity":0}"#,
-                r#"{"mode":"2d","capacity":1025}"#,
-                r#"{"mode":"2d","capacity":1.5}"#,
-                r#"{"mode":"3d","capacity":1}"#,
-                r#"{"mode":null,"capacity":1}"#,
+            let mut unknown_mode = canvas2d(1, 160, 160);
+            unknown_mode[0] = 2;
+            for record in [
+                canvas2d(0, 160, 160),
+                canvas2d(1025, 160, 160),
+                crate::tests_package::control::canvas(0),
+                canvas2d(1, 160, 160)[..6].to_vec(),
+                unknown_mode,
             ] {
-                assert!(crate::widgets::parse_json(16, config.into()).is_err());
+                assert!(crate::widgets::parse(16, &record).is_err());
             }
         }
 
         #[test]
         fn canvas_bitmap_geometry_and_aggregate_storage_are_bounded() {
             for (w, h) in [(0, 1), (1, 0), (1025, 1), (1, 1025), (1024, 1024)] {
-                let config = format!(r#"{{"mode":"2d","capacity":16,"width":{w},"height":{h}}}"#);
-                assert!(crate::widgets::parse_json(16, config).is_err());
+                assert!(crate::widgets::parse(16, &canvas2d(16, w, h)).is_err());
             }
-            let config = r#"{"mode":"2d","capacity":16,"width":1024,"height":512}"#;
             let mut widgets = vec![widget(16); 3];
             for widget in &mut widgets {
                 widget.parent = None;
-                widget.control = Some(crate::widgets::parse_json(16, config.into()).unwrap());
+                widget.control = Some(crate::widgets::parse(16, &canvas2d(16, 1024, 512)).unwrap());
             }
             assert!(crate::widgets::validate_tree(&mut widgets[..2]).is_ok());
             assert!(crate::widgets::validate_tree(&mut widgets)
                 .unwrap_err()
                 .contains("4 MiB"));
-            assert!(crate::widgets::parse_json(
-                16,
-                r#"{"mode":"2d","capacity":16,"width":800,"height":480}"#.into()
-            )
-            .is_ok());
+            assert!(crate::widgets::parse(16, &canvas2d(16, 800, 480)).is_ok());
         }
 
         #[test]

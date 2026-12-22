@@ -1,7 +1,8 @@
 // uVM prototype. Project license has not yet been selected.
 // These fixtures use the unit-test binary writer, independently of the TS compiler.
-use super::hardware::{Bus, Connection, Display, Gpio, Hardware};
+use super::hardware::{Bus, Connection, Display, DisplayOrientation, Gpio, Hardware};
 use super::tests::{encode, fixture, function, instruction};
+use super::tests_package::{board_policy, repair};
 use super::*;
 
 fn desktop(display: bool) -> Hardware {
@@ -98,7 +99,13 @@ fn reference_display() -> Package {
         frequency: 0,
     });
     hardware.display = Some(Display {
-        orientation: None,
+        orientation: Some(DisplayOrientation {
+            rotation: 90,
+            mirror_x: false,
+            mirror_y: false,
+            color_order: 0,
+            invert_color: false,
+        }),
         driver: "st7789".into(),
         width: 320,
         height: 240,
@@ -183,7 +190,7 @@ fn startup_can_update_state_before_first_binding_evaluation() {
 #[test]
 fn startup_reference_and_display_presence_are_required() {
     let mut package = headless();
-    package.startup = None;
+    package.startup = Some(65535);
     assert!(Package::from_bytes(&encode(&package))
         .unwrap_err()
         .contains("startup"));
@@ -200,7 +207,7 @@ fn startup_reference_and_display_presence_are_required() {
 }
 
 #[test]
-fn native_opcodes_validate_operands_and_are_forbidden_in_bindings_and_v1() {
+fn native_opcodes_validate_operands_and_are_forbidden_in_bindings() {
     for bad in [
         instruction(19, 0, 1, 0),
         instruction(20, 0, 99, 0),
@@ -223,11 +230,6 @@ fn native_opcodes_validate_operands_and_are_forbidden_in_bindings_and_v1() {
     assert!(Package::from_bytes(&encode(&package))
         .unwrap_err()
         .contains("binding"));
-    let mut package = fixture();
-    package.functions[1]
-        .code
-        .insert(1, instruction(18, 0, 0, 0));
-    assert!(Package::from_bytes(&encode(&package)).is_err());
 }
 
 #[test]
@@ -246,6 +248,7 @@ fn native_write_type_checked_and_log_limits_bound_startup() {
     package.functions[0] = function(
         vec![
             instruction(0, 0, 2, 0),
+            instruction(65, 0, 0, 0),
             instruction(18, 0, 0, 0),
             instruction(14, 0, 0, 1),
         ],
@@ -360,14 +363,21 @@ fn unavailable_and_multiply_claimed_pins_are_rejected() {
 
 #[test]
 fn bus_driver_target_and_gpio_modes_are_checked() {
+    // The board's policy is fixed before the description is changed.
+    let frozen = |mut package: Package| {
+        let hardware = package.hardware.as_mut().unwrap();
+        hardware.board_policy = Some(Box::new(board_policy(hardware)));
+        assert!(Package::from_bytes(&encode(&package)).is_ok());
+        package
+    };
     let mut invalid = Vec::new();
-    let mut package = reference_display();
+    let mut package = frozen(reference_display());
     package.hardware.as_mut().unwrap().buses[0].port = 0;
     invalid.push(package);
-    let mut package = reference_display();
+    let mut package = frozen(reference_display());
     package.hardware.as_mut().unwrap().buses[0].frequency = 100;
     invalid.push(package);
-    let mut package = reference_display();
+    let mut package = frozen(reference_display());
     package.hardware.as_mut().unwrap().buses.push(Bus {
         kind: 0,
         port: 2,
@@ -377,10 +387,10 @@ fn bus_driver_target_and_gpio_modes_are_checked() {
         frequency: 0,
     });
     invalid.push(package);
-    let mut package = reference_display();
+    let mut package = frozen(reference_display());
     package.hardware.as_mut().unwrap().chip = "desktop".into();
     invalid.push(package);
-    let mut package = reference_display();
+    let mut package = frozen(reference_display());
     package
         .hardware
         .as_mut()
@@ -390,7 +400,7 @@ fn bus_driver_target_and_gpio_modes_are_checked() {
         .unwrap()
         .connection = Connection::Virtual;
     invalid.push(package);
-    let mut package = reference_display();
+    let mut package = frozen(reference_display());
     package
         .hardware
         .as_mut()
@@ -400,7 +410,7 @@ fn bus_driver_target_and_gpio_modes_are_checked() {
         .unwrap()
         .driver = "ssd1306".into();
     invalid.push(package);
-    let mut package = reference_display();
+    let mut package = frozen(reference_display());
     package
         .hardware
         .as_mut()
@@ -410,10 +420,10 @@ fn bus_driver_target_and_gpio_modes_are_checked() {
         .unwrap()
         .width = 321;
     invalid.push(package);
-    let mut package = headless();
+    let mut package = frozen(headless());
     package.hardware.as_mut().unwrap().gpios[0].pull = 1;
     invalid.push(package);
-    let mut package = headless();
+    let mut package = frozen(headless());
     package.hardware.as_mut().unwrap().gpios[1].initial = false;
     invalid.push(package);
     for package in invalid {
@@ -422,7 +432,7 @@ fn bus_driver_target_and_gpio_modes_are_checked() {
 }
 
 #[test]
-fn v2_truncation_and_rechecksummed_mutations_do_not_panic() {
+fn board_metadata_truncations_and_mutations_do_not_panic() {
     let bytes = encode(&reference_display());
     for length in 0..bytes.len() {
         assert!(Package::from_bytes(&bytes[..length]).is_err());
@@ -430,8 +440,7 @@ fn v2_truncation_and_rechecksummed_mutations_do_not_panic() {
     for position in 16..bytes.len() {
         let mut mutated = bytes.clone();
         mutated[position] ^= 255;
-        let crc = crc32(&mutated[16..]);
-        mutated[12..16].copy_from_slice(&crc.to_le_bytes());
+        repair(&mut mutated);
         let _ = Package::from_bytes(&mutated);
     }
 }
@@ -453,7 +462,7 @@ fn async_checkpoint_selection_requires_a_continuation_site() {
 #[test]
 fn inspecting_metadata_does_not_execute_a_cyclic_startup() {
     let mut package = headless();
-    package.functions[0] = function(vec![instruction(14, 0, 0, 0)], 1);
+    package.functions[0] = function(vec![instruction(65, 0, 0, 0), instruction(14, 0, 0, 0)], 1);
     let package = Package::from_bytes(&encode(&package)).unwrap();
     assert!(package
         .description_json()
@@ -464,10 +473,8 @@ fn inspecting_metadata_does_not_execute_a_cyclic_startup() {
         .unwrap()
         .message
         .contains("budget exhausted"));
-    assert_eq!(
-        Package::from_bytes(&encode(&fixture()))
-            .unwrap()
-            .description_json(),
-        "{\"type\":\"package\",\"application\":null,\"valueOperations\":[],\"languageFeatures\":[],\"widgets\":[{\"kind\":\"View\",\"config\":null},{\"kind\":\"Text\",\"config\":null},{\"kind\":\"Button\",\"config\":null}],\"assets\":[]}"
-    );
+    assert!(Package::from_bytes(&encode(&fixture()))
+        .unwrap()
+        .description_json()
+        .contains("\"widgets\":[{\"kind\":\"View\",\"config\":null},{\"kind\":\"Text\",\"config\":null},{\"kind\":\"Button\",\"config\":null}],\"assets\":[],"));
 }

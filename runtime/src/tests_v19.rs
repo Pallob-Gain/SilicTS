@@ -1,5 +1,6 @@
 // SilicTS native control package, event and ABI regressions.
 use super::tests::{function, instruction};
+use super::tests_package::{control, sections};
 use super::*;
 
 fn widget(kind: u8, parent: Option<usize>) -> Widget {
@@ -7,7 +8,7 @@ fn widget(kind: u8, parent: Option<usize>) -> Widget {
         kind,
         parent,
         text: Default::default(),
-        style: "{}".into(),
+        style: Default::default(),
         style_revision: 0,
         visible: None,
         progress: None,
@@ -37,23 +38,18 @@ fn package(kind: u8, value: Value) -> Package {
     }];
     p
 }
-fn bytes(p: &Package, configs: &[(usize, &str)]) -> Vec<u8> {
-    let mut bytes = super::tests_v18::bytes(p);
-    bytes.extend_from_slice(&(configs.len() as u16).to_le_bytes());
+fn bytes(p: &Package, configs: &[(usize, Vec<u8>)]) -> Vec<u8> {
+    let mut wire = sections(p);
+    let table = wire.section("controls");
+    *table = (configs.len() as u16).to_le_bytes().to_vec();
     for (id, config) in configs {
-        bytes.extend_from_slice(&(*id as u16).to_le_bytes());
-        bytes.extend_from_slice(&(config.len() as u32).to_le_bytes());
-        bytes.extend_from_slice(config.as_bytes());
+        table.extend_from_slice(&(*id as u16).to_le_bytes());
+        table.extend_from_slice(&(config.len() as u16).to_le_bytes());
+        table.extend_from_slice(config);
     }
-    bytes[..4].copy_from_slice(b"UVMJ");
-    bytes[4..8].copy_from_slice(&[19, 0, 19, 0]);
-    let len = (bytes.len() - 16) as u32;
-    bytes[8..12].copy_from_slice(&len.to_le_bytes());
-    let checksum = crc32(&bytes[16..]);
-    bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
-    bytes
+    wire.bytes()
 }
-fn mount(p: &Package, configs: &[(usize, &str)]) -> Runtime {
+fn mount(p: &Package, configs: &[(usize, Vec<u8>)]) -> Runtime {
     Runtime::new(
         Package::from_bytes(&bytes(p, configs)).unwrap(),
         DEFAULT_BUDGET,
@@ -61,20 +57,28 @@ fn mount(p: &Package, configs: &[(usize, &str)]) -> Runtime {
     .unwrap()
 }
 
-const TEXT: &str = r#"{"placeholder":"Name","maxLength":12,"password":false,"keyboard":true}"#;
-const OPTIONS: &str = r#"{"options":["One","Two"]}"#;
-const DATE: &str = r#"{"minYear":1900,"maxYear":2100}"#;
-const CHART: &str = r##"{"variant":"line","minimum":0,"maximum":100,"series":[{"name":"A","color":"#ff0000","points":[1,2]}]}"##;
+fn name_field() -> Vec<u8> {
+    control::input("Name", 12, 2)
+}
+fn options() -> Vec<u8> {
+    control::dropdown(&["One", "Two"])
+}
+fn years() -> Vec<u8> {
+    control::pair(1900, 2100)
+}
+fn chart() -> Vec<u8> {
+    control::line_chart(0.0, 100.0, "A", &[1.0, 2.0])
+}
 
 #[test]
 fn description_exposes_verified_widget_configs_without_running_startup() {
     let mut p = package(6, Value::String("old".into()));
     p.functions[p.startup.unwrap()] =
         function(vec![instruction(0, 0, 3, 0), instruction(27, 0, 0, 0)], 1);
-    let verified = Package::from_bytes(&bytes(&p, &[(1, TEXT)])).unwrap();
+    let verified = Package::from_bytes(&bytes(&p, &[(1, name_field())])).unwrap();
     let description = verified.description_json();
     assert!(description.contains(&format!(
-        "\"widgets\":[{{\"kind\":\"View\",\"config\":null}},{{\"kind\":\"TextInput\",\"config\":{TEXT}}}]"
+        "\"widgets\":[{{\"kind\":\"View\",\"config\":null}},{{\"kind\":\"TextInput\",\"config\":{{\"placeholder\":\"Name\",\"maxLength\":12,\"password\":false,\"keyboard\":true}}}}]"
     )));
     assert_eq!(verified.startup, p.startup);
     assert!(Runtime::new(verified, DEFAULT_BUDGET).unwrap().is_faulted());
@@ -86,23 +90,23 @@ fn native_controls_dispatch_owned_typed_events_and_reset() {
         (
             6,
             Value::String("old".into()),
-            TEXT,
+            name_field(),
             "text new name",
             Value::String("new name".into()),
         ),
-        (7, Value::Bool(false), "{}", "true", Value::Bool(true)),
+        (7, Value::Bool(false), Vec::new(), "true", Value::Bool(true)),
         (
             8,
             Value::Bool(false),
-            r#"{"label":"Accept"}"#,
+            control::text("Accept"),
             "true",
             Value::Bool(true),
         ),
-        (9, Value::Number(0.0), OPTIONS, "1", Value::Number(1.0)),
+        (9, Value::from(0), options(), "1", Value::from(1)),
         (
             10,
             Value::String("2000-01-01".into()),
-            DATE,
+            years(),
             "text 2024-02-29",
             Value::String("2024-02-29".into()),
         ),
@@ -131,7 +135,7 @@ fn native_control_input_rejects_wrong_types_ranges_hidden_disabled_and_inactive_
         (
             6,
             Value::String("".into()),
-            TEXT,
+            name_field(),
             vec![
                 "false",
                 r#""too much text here""#,
@@ -139,17 +143,12 @@ fn native_control_input_rejects_wrong_types_ranges_hidden_disabled_and_inactive_
                 r#"{"x":1}"#,
             ],
         ),
-        (7, Value::Bool(false), "{}", vec!["0", "null", "[]"]),
-        (
-            9,
-            Value::Number(0.0),
-            OPTIONS,
-            vec!["-1", "2", "0.5", "true"],
-        ),
+        (7, Value::Bool(false), Vec::new(), vec!["0", "null", "[]"]),
+        (9, Value::from(0), options(), vec!["-1", "2", "0.5", "true"]),
         (
             10,
             Value::String("2000-01-01".into()),
-            DATE,
+            years(),
             vec![
                 r#""1900-02-29""#,
                 r#""2024-02-30""#,
@@ -173,7 +172,7 @@ fn native_control_input_rejects_wrong_types_ranges_hidden_disabled_and_inactive_
         runtime.widgets[0].visible = Some(false);
         assert!(runtime.command("input 1 true").unwrap().contains("hidden"));
     }
-    let mut p = package(14, Value::Number(0.0));
+    let mut p = package(14, Value::from(0));
     p.widgets
         .extend([widget(15, Some(1)), widget(15, Some(1)), widget(7, Some(3))]);
     p.constants.push(Value::Bool(false));
@@ -195,10 +194,10 @@ fn native_control_input_rejects_wrong_types_ranges_hidden_disabled_and_inactive_
     let mut runtime = mount(
         &p,
         &[
-            (1, "{}"),
-            (2, r#"{"title":"First"}"#),
-            (3, r#"{"title":"Second"}"#),
-            (4, "{}"),
+            (1, vec![]),
+            (2, control::text("First")),
+            (3, control::text("Second")),
+            (4, vec![]),
         ],
     );
     assert!(runtime
@@ -221,10 +220,9 @@ fn descriptors_and_callback_metadata_are_strictly_validated() {
     let p = package(7, Value::Bool(false));
     for configs in [
         vec![],
-        vec![(0, "{}")],
-        vec![(1, "{}"), (1, "{}")],
-        vec![(1, r#"{"unknown":1}"#)],
-        vec![(1, "[]")],
+        vec![(0, vec![])],
+        vec![(1, vec![]), (1, vec![])],
+        vec![(1, vec![0])],
     ] {
         assert!(Package::from_bytes(&bytes(&p, &configs)).is_err());
     }
@@ -243,20 +241,20 @@ fn descriptors_and_callback_metadata_are_strictly_validated() {
     ] {
         let mut p = package(7, Value::Bool(false));
         change(&mut p);
-        assert!(Package::from_bytes(&bytes(&p, &[(1, "{}")])).is_err());
+        assert!(Package::from_bytes(&bytes(&p, &[(1, vec![])])).is_err());
     }
     for (kind, config) in [
-        (
-            6,
-            r#"{"placeholder":"","maxLength":1025,"password":false,"keyboard":true}"#,
-        ),
-        (9, r#"{"options":[]}"#),
-        (9, r#"{"options":["line\nbreak"]}"#),
-        (10, r#"{"minYear":2100,"maxYear":1900}"#),
-        (12, r#"{"minimum":100,"maximum":0,"label":""}"#),
-        (13, r#"{"direction":"diagonal"}"#),
+        (6, control::input("", 1025, 2)),
+        (6, control::input("", 12, 4)),
+        (6, name_field()[1..].to_vec()),
+        (9, control::dropdown(&[])),
+        (9, control::dropdown(&["line\nbreak"])),
+        (10, control::pair(2100, 1900)),
+        (12, control::gauge(100.0, 0.0, "")),
+        (12, control::gauge(f64::NAN, 1.0, "")),
+        (13, vec![3]),
     ] {
-        assert!(widgets::parse_json(kind, config.into()).is_err());
+        assert!(widgets::parse(kind, &config).is_err(), "{kind} {config:?}");
     }
 }
 
@@ -268,14 +266,14 @@ fn enabled_and_value_bindings_coexist_and_invalid_values_panic_with_cleanup() {
         function: 0,
         property: Property::Enabled,
     });
-    let mut runtime = mount(&p, &[(1, "{}")]);
+    let mut runtime = mount(&p, &[(1, vec![])]);
     runtime.command("input 1 false");
     assert_eq!(runtime.widgets[1].enabled, false);
     assert!(runtime
         .command("input 1 true")
         .unwrap()
         .contains("disabled"));
-    let mut runtime = mount(&package(7, Value::Number(1.0)), &[(1, "{}")]);
+    let mut runtime = mount(&package(7, Value::Number(1.0)), &[(1, vec![])]);
     assert!(runtime.is_faulted());
     assert!(runtime.widgets.is_empty());
     assert!(runtime.command("input 1 true").unwrap().contains("faulted"));
@@ -299,7 +297,7 @@ fn chart_literal_arrays_are_pure_but_mutating_existing_arrays_is_rejected() {
         ],
         5,
     );
-    let runtime = mount(&p, &[(1, CHART)]);
+    let runtime = mount(&p, &[(1, chart())]);
     assert!(
         !runtime.is_faulted(),
         "{}",
@@ -310,7 +308,7 @@ fn chart_literal_arrays_are_pure_but_mutating_existing_arrays_is_rejected() {
         .unwrap()
         .contains("\"value\":[[10]]"));
     p.functions[0].code[0] = instruction(1, 0, 0, 0);
-    assert!(Package::from_bytes(&bytes(&p, &[(1, CHART)]))
+    assert!(Package::from_bytes(&bytes(&p, &[(1, chart())]))
         .unwrap_err()
         .contains("freshly"));
 }
@@ -345,7 +343,10 @@ fn native_widget_events_share_the_aot_callback_boundary() {
         }
         uvm_aot_return(ctx, 0)
     }
-    let data = bytes(&package(6, Value::String("old".into())), &[(1, TEXT)]);
+    let data = bytes(
+        &package(6, Value::String("old".into())),
+        &[(1, name_field())],
+    );
     let p = Package::from_bytes(&data).unwrap();
     let compiled =
         unsafe { CompiledProgram::new(p.aot_ir().fingerprint, vec![binding, event, startup]) };
@@ -366,14 +367,11 @@ fn native_widget_events_share_the_aot_callback_boundary() {
 #[test]
 fn descriptor_storage_and_native_value_limits_are_bounded() {
     let p = package(7, Value::Bool(false));
-    assert!(Package::from_bytes(&bytes(&p, &[(1, &" ".repeat(8193))]))
+    assert!(Package::from_bytes(&bytes(&p, &[(1, vec![0; 8193])]))
         .unwrap_err()
         .contains("configuration storage limit"));
     let mut p = package(6, Value::String("".into()));
-    let config = format!(
-        r#"{{"placeholder":"{}","maxLength":12,"password":false,"keyboard":true}}"#,
-        "a".repeat(1024)
-    );
+    let config = control::input(&"a".repeat(1024), 12, 2);
     for _ in 1..130 {
         let id = p.widgets.len();
         p.widgets.push(widget(6, Some(0)));
@@ -385,12 +383,12 @@ fn descriptor_storage_and_native_value_limits_are_bounded() {
         });
     }
     let configs: Vec<_> = (1..p.widgets.len())
-        .map(|id| (id, config.as_str()))
+        .map(|id| (id, config.clone()))
         .collect();
     assert!(Package::from_bytes(&bytes(&p, &configs))
         .unwrap_err()
         .contains("configuration storage limit"));
-    let chart = widgets::parse_json(11, CHART.into()).unwrap();
+    let chart = widgets::parse(11, &chart()).unwrap();
     let array = |numbers: Vec<f64>| {
         Value::Array(Rc::new(std::cell::RefCell::new(values::Array {
             items: numbers
@@ -404,21 +402,21 @@ fn descriptor_storage_and_native_value_limits_are_bounded() {
     assert!(chart.value(11, &array(vec![1.0; 257])).is_err());
     assert!(chart.value(11, &array(vec![f64::NAN])).is_err());
     assert!(chart.value(11, &array(vec![f64::INFINITY])).is_err());
-    let input = widgets::parse_json(6, TEXT.into()).unwrap();
+    let input = widgets::parse(6, &name_field()).unwrap();
     assert!(input.value(6, &Value::String("é".repeat(12).into())).is_ok());
     assert!(input.value(6, &Value::String("é".repeat(13).into())).is_err());
 }
 
 #[test]
 fn canvas_descriptor_validates_capacity_and_bounded_command_rows() {
-    assert!(widgets::parse_json(16, r#"{"capacity":0}"#.into())
+    assert!(widgets::parse(16, &control::canvas(0))
         .unwrap_err()
         .contains("capacity"));
-    assert!(widgets::parse_json(16, r#"{"capacity":65}"#.into())
+    assert!(widgets::parse(16, &control::canvas(65))
         .unwrap_err()
         .contains("capacity"));
-    assert!(widgets::parse_json(16, r#"{"capacity":4,"extra":1}"#.into()).is_err());
-    let canvas = widgets::parse_json(16, r#"{"capacity":2}"#.into()).unwrap();
+    assert!(widgets::parse(16, &[control::canvas(4), vec![0]].concat()).is_err());
+    let canvas = widgets::parse(16, &control::canvas(2)).unwrap();
     let numbers = |numbers: Vec<f64>| {
         Value::Array(Rc::new(std::cell::RefCell::new(values::Array {
             items: numbers
@@ -484,10 +482,7 @@ fn gauge_and_scroll_view_are_native_read_only_and_structural_controls() {
     p.events.push(None);
     let mut runtime = mount(
         &p,
-        &[
-            (1, r#"{"minimum":0,"maximum":100,"label":"Speed"}"#),
-            (2, r#"{"direction":"both"}"#),
-        ],
+        &[(1, control::gauge(0.0, 100.0, "Speed")), (2, vec![2])],
     );
     let snapshot = runtime.snapshot_json().unwrap();
     assert!(snapshot.contains("\"kind\":\"Gauge\""));
@@ -560,35 +555,20 @@ fn chart_purity_tracks_aliases_control_flow_and_transitive_calls() {
 }
 
 #[test]
-fn machine_numeric_widget_events_deliver_declared_integer_kind() {
-    let mut slider = Runtime::new(
-        Package::from_bytes(&super::tests_v18::bytes(&super::tests_v18::slider_package())).unwrap(),
-        DEFAULT_BUDGET,
-    ).unwrap();
-    // The independent fixture encoders predate UVM40. Model the current
-    // compiler's int state and callback contract on the mounted controls.
-    let machine_int = |runtime: &mut Runtime| {
-        for function in &mut runtime.package.functions { function.machine_numbers = true; }
-        runtime.states[0] = Value::Primitive(6, primitives::Bits(0));
-    };
-    machine_int(&mut slider);
-    assert!(slider.change(2, 42.5).is_err());
-    slider.change(2, 42.0).unwrap();
-    assert!(!slider.faulted, "{:?}", slider.snapshot_json());
-    assert!(matches!(slider.states[0], Value::Primitive(6, bits) if bits.0 == 42));
-    assert_eq!(slider.native.display_brightness, Some(42.0));
-
-    let mut tabs = package(14, Value::Number(0.0));
+fn numeric_widget_events_deliver_integers_only() {
+    let mut tabs = package(14, Value::from(0));
     tabs.widgets.extend([widget(15, Some(1)), widget(15, Some(1))]);
     tabs.events.extend([None, None]);
-    let mut dropdown = mount(&package(9, Value::Number(0.0)), &[(1, OPTIONS)]);
-    let mut tabs = mount(&tabs, &[
-        (1, "{}"),
-        (2, r#"{"title":"First"}"#),
-        (3, r#"{"title":"Second"}"#),
-    ]);
+    let mut dropdown = mount(&package(9, Value::from(0)), &[(1, options())]);
+    let mut tabs = mount(
+        &tabs,
+        &[
+            (1, vec![]),
+            (2, control::text("First")),
+            (3, control::text("Second")),
+        ],
+    );
     for app in [&mut tabs, &mut dropdown] {
-        machine_int(app);
         assert!(app.input(1, "0.5").is_err());
         app.input(1, "1").unwrap();
         assert!(!app.faulted, "{:?}", app.snapshot_json());

@@ -1,5 +1,6 @@
 // SilicTS fixed-image loader regressions. Project license not yet selected.
 use super::tests::encode;
+use super::tests_package::{repair, sections, Sections};
 use super::*;
 
 fn freeze(bytes: Vec<u8>) -> &'static [u8] {
@@ -14,13 +15,9 @@ fn fixed(bytes: &'static [u8]) -> Result<Package> {
     }
 }
 
-fn policy_package(available: bool) -> Vec<u8> {
-    policy_package_with_resource(available, None)
-}
-
-fn policy_package_with_resource(available: bool, resource: Option<&[u8]>) -> Vec<u8> {
+/// A headless application on a board whose policy describes one GPIO.
+fn policy_sections(available: bool) -> Sections {
     let mut package = tests_v3::serial_package();
-    package.callables = Some(vec![None; package.functions.len()]);
     let hardware = package.hardware.as_mut().unwrap();
     hardware.target = "fixed-test-board".into();
     hardware.chip = "esp32s3".into();
@@ -31,64 +28,27 @@ fn policy_package_with_resource(available: bool, resource: Option<&[u8]>) -> Vec
         initial: false,
         pull: 0,
     });
-    let mut bytes = encode(&package);
-    assert_eq!(&bytes[..4], b"UVM9");
-    bytes.extend_from_slice(&(package.functions.len() as u16).to_le_bytes());
-    for _ in &package.functions {
-        bytes.extend_from_slice(&[0, 0]);
-    }
-    bytes.extend_from_slice(&[0; 4]); // peripherals and interrupts
-    bytes.extend_from_slice(&(package.functions.len() as u16).to_le_bytes());
-    for _ in &package.functions {
-        bytes.extend_from_slice(&[0, 255]);
-    }
-    match resource {
-        None => bytes.extend_from_slice(&[0; 2]), // resources
-        Some(data) => {
-            bytes.extend_from_slice(&1u16.to_le_bytes());
-            for text in ["/payload.bin", "application/octet-stream"] {
-                bytes.extend_from_slice(&(text.len() as u32).to_le_bytes());
-                bytes.extend_from_slice(text.as_bytes());
-            }
-            bytes.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(&crc32(data).to_le_bytes());
-            bytes.push(0); // embedded
-            bytes.extend_from_slice(data);
-        }
-    }
-    bytes.extend_from_slice(&[0, 0]); // touch and display orientation
-    bytes.extend_from_slice(&[0; 2]); // native widgets
-    bytes.push(0); // touch calibration
-    bytes.extend_from_slice(&[0; 2]); // drives
-    bytes.push(1); // policy schema
-    bytes.extend_from_slice(&64u32.to_le_bytes());
-    bytes.extend_from_slice("a".repeat(64).as_bytes());
-    bytes.extend_from_slice(&1u16.to_le_bytes()); // one pin
-    bytes.push(7);
-    bytes.extend_from_slice(&3u16.to_le_bytes()); // input + output
-    bytes.push(u8::from(available));
-    bytes.extend_from_slice(&[2, 2, 3, 2, 0, 1, 3, 0, 1, 2]); // controller sets
-    bytes.push(1);
-    bytes.extend_from_slice(&240u16.to_le_bytes());
-    bytes.extend_from_slice(&[16, 0]); // flash MiB and no console UART
-    bytes.extend_from_slice(&65535u16.to_le_bytes()); // no backlight
-    bytes.extend_from_slice(&[0, 4, 4, 2, 4, 0]); // ADC pins, capacities, drivers
-    bytes[..4].copy_from_slice(b"UVMQ");
-    bytes[4..6].copy_from_slice(&26u16.to_le_bytes());
-    bytes[6..8].copy_from_slice(&26u16.to_le_bytes());
-    repair(&mut bytes);
-    bytes
+    let mut policy = tests_package::board_policy(hardware);
+    policy.pins.retain(|pin| pin.number == 7);
+    policy.pins[0].available = available;
+    policy.adc_pins.clear();
+    hardware.board_policy = Some(Box::new(policy));
+    sections(&package)
 }
 
-fn repair(bytes: &mut [u8]) {
-    let length = (bytes.len() - 16) as u32;
-    let checksum = crc32(&bytes[16..]);
-    bytes[8..12].copy_from_slice(&length.to_le_bytes());
-    bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
+fn policy_package(available: bool) -> Vec<u8> {
+    policy_sections(available).bytes()
+}
+
+fn resource_package(data: &[u8]) -> Vec<u8> {
+    let mut wire = policy_sections(true);
+    *wire.section("resources") =
+        tests_package::resources(&[("/payload.bin", "application/octet-stream", data)]);
+    wire.bytes()
 }
 
 #[test]
-fn fixed_aot_matches_checked_metadata_for_legacy_and_frozen_policy_packages() {
+fn fixed_aot_matches_checked_metadata() {
     for bytes in [
         encode(&tests::fixture()),
         encode(&tests_v3::serial_package()),
@@ -117,7 +77,10 @@ fn fixed_aot_retains_lazy_asset_reads_and_runtime_reset_behavior() {
     )
     .unwrap();
     for command in ["snapshot", "click 2", "reset", "dispose", "reset"] {
-        assert_eq!(fixed.command(command), checked.command(command));
+        assert_eq!(
+            without_offsets(&fixed.command(command).unwrap()),
+            without_offsets(&checked.command(command).unwrap())
+        );
     }
 }
 
@@ -156,15 +119,7 @@ fn fixed_aot_checks_full_byte_identity_before_parsing() {
 
 #[test]
 fn fixed_aot_skips_only_hardware_policy_while_safe_loaders_keep_it() {
-    for mut bytes in [encode(&tests_v3::serial_package()), policy_package(false)] {
-        if &bytes[..4] == b"UVM3" {
-            let at = bytes
-                .windows(7)
-                .position(|window| window == b"desktop")
-                .unwrap();
-            bytes[at..at + 7].copy_from_slice(b"unknown");
-            repair(&mut bytes);
-        }
+    for bytes in [policy_package(false)] {
         assert!(Package::from_bytes(&bytes).is_err());
         assert!(Package::from_reader(std::io::Cursor::new(bytes.clone())).is_err());
         // Internal specialization test only: intentionally do not use the unsafe
@@ -257,6 +212,29 @@ pub(super) fn compact(bytes: &[u8]) -> Result<Package> {
     load_image(image(bytes), descriptor(bytes)?)
 }
 
+/// The checked package without its board policy, which fixed images omit.
+fn without_policy(bytes: &[u8]) -> Package {
+    let mut package = Package::from_bytes(bytes).unwrap();
+    assert!(package
+        .hardware
+        .as_mut()
+        .unwrap()
+        .board_policy
+        .take()
+        .is_some());
+    package
+}
+
+/// Font storage offsets differ, because the image omits earlier sections.
+fn without_offsets(json: &str) -> String {
+    let mut parts = json.split("\"offset\":");
+    let mut out = parts.next().unwrap().to_string();
+    for part in parts {
+        out.push_str(part.trim_start_matches(|digit: char| digit.is_ascii_digit()));
+    }
+    out
+}
+
 /// Checked inspection IR without instruction bytes, which fixed images omit.
 fn without_code(mut program: aot::Program) -> aot::Program {
     for function in &mut program.functions {
@@ -267,25 +245,44 @@ fn without_code(mut program: aot::Program) -> aot::Program {
 
 #[test]
 fn compact_fixed_image_omits_code_and_exception_records() {
-    for bytes in [
-        encode(&tests::fixture()),
-        encode(&tests_v3::serial_package()),
-        encode(&tests_aot::exception_package()),
-        policy_package(true),
-        encode(&tests_v5::images()),
+    for mut wire in [
+        sections(&tests::fixture()),
+        sections(&tests_v3::serial_package()),
+        sections(&tests_aot::exception_package()),
+        policy_sections(true),
+        sections(&tests_v5::images()),
     ] {
-        let checked = Package::from_bytes(&bytes).unwrap();
+        let bytes = wire.bytes();
+        let mut checked = Package::from_bytes(&bytes).unwrap();
         let stripped = image(&bytes);
         let package = load_image(stripped, descriptor(&bytes).unwrap()).unwrap();
         // Keep all operational wiring. The capability table and source
         // fingerprint of the board are only available to the checked loader.
-        let mut checked = checked;
-        let policy_bytes = if checked.hardware.as_mut().and_then(|h| h.board_policy.take()).is_some() {
-            assert!(package.hardware().unwrap().board_policy.is_none());
-            assert!(!stripped.windows(64).any(|bytes| bytes == [b'a'; 64]));
-            98 // Exact encoding of the one-pin fixture above.
-        } else { 0 };
-        assert_eq!(package.description_json(), checked.description_json());
+        assert!(checked
+            .hardware
+            .as_mut()
+            .unwrap()
+            .board_policy
+            .take()
+            .is_some());
+        assert!(package.hardware().unwrap().board_policy.is_none());
+        assert!(!stripped.windows(64).any(|bytes| bytes == [b'a'; 64]));
+        // The builder derives the job, turn and section facts from instructions.
+        let mut description = checked.description_json();
+        for (from, to) in [
+            ("ownerJobs", "valueOperations"),
+            ("collectorProof", "widgets"),
+        ] {
+            let key = |name: &str| description.find(&format!(",\"{name}\":"));
+            if let Some(start) = key(from) {
+                let end = key(to).unwrap();
+                description.replace_range(start..end, "");
+            }
+        }
+        assert_eq!(
+            without_offsets(&package.description_json()),
+            without_offsets(&description)
+        );
         assert_eq!(
             format!("{:?}", package.aot_ir()),
             format!("{:?}", without_code(checked.aot_ir()))
@@ -293,7 +290,7 @@ fn compact_fixed_image_omits_code_and_exception_records() {
         assert_eq!(package.aot_ir().fingerprint, checked.aot_ir().fingerprint);
         // Header: own magic, source version, image version, body length and
         // the source CRC32 (for tools only). The body drops 8 bytes per
-        // instruction and, from UVM4, the exception table.
+        // instruction, the exception table, the board policy and the proofs.
         assert_eq!(&stripped[..4], b"SFXI");
         assert_eq!(&stripped[4..6], &bytes[4..6]);
         assert_eq!(
@@ -306,10 +303,14 @@ fn compact_fixed_image_omits_code_and_exception_records() {
         );
         assert_eq!(&stripped[12..16], &crc32(&bytes).to_le_bytes());
         let instructions: usize = checked.functions.iter().map(|f| f.code.len()).sum();
-        let handlers: usize = checked.functions.iter().map(|f| f.handlers.len()).sum();
-        let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        let exceptions = if version >= 4 { 2 + 16 * handlers } else { 0 };
-        assert_eq!(stripped.len(), bytes.len() + literal_growth(&bytes) - 8 * instructions - exceptions - policy_bytes);
+        let omitted: usize = ["handlers", "policy", "types"]
+            .map(|name| wire.section(name).len())
+            .iter()
+            .sum();
+        assert_eq!(
+            stripped.len(),
+            bytes.len() + literal_growth(&bytes) - 8 * instructions - omitted
+        );
         for (function, checked_function) in package.functions.iter().zip(&checked.functions) {
             assert!(function.code.is_empty());
             assert!(function.handlers.is_empty());
@@ -368,39 +369,10 @@ fn fixed_image_is_rejected_by_every_package_loader_and_accepts_nothing_else() {
         .contains("fixed AOT image magic"));
 }
 
-#[cfg(not(target_os = "espidf"))]
-fn typed_package() -> Vec<u8> {
-    // One headless function, CONST null -> r0 and RETURN r0.
-    let mut bytes = policy_package(true);
-    bytes[..4].copy_from_slice(b"UVMc");
-    bytes[4..6].copy_from_slice(&38u16.to_le_bytes());
-    bytes[6..8].copy_from_slice(&38u16.to_le_bytes());
-    bytes.extend_from_slice(&[0, 0, 0]); // no fonts, no audio
-    bytes.extend_from_slice(&[1, 1, 0, 0, 1, 0, 1, 0, 4, 0]); // TYPED + CONTRACTS, 1 fn, 1 reg, Null
-    bytes.extend_from_slice(&[0, 4, 0, 0]); // startup: no arguments, may fail, opaque result
-    repair(&mut bytes);
-    bytes
-}
-
 #[test]
 #[cfg(not(target_os = "espidf"))]
-fn typed_aot_registration_binds_features_proofs_and_source_version() {
-    check_typed_registration(typed_package(), false);
-}
-
-#[test]
-#[cfg(not(target_os = "espidf"))]
-fn machine_registration_handles_checked_fixed_and_linked_packages() {
-    let mut bytes = typed_package();
-    let prior = Package::from_bytes(&bytes).unwrap().aot_typed_fingerprint();
-    bytes[..8].copy_from_slice(b"UVMe\x28\0\x28\0");
-    repair(&mut bytes);
-    assert_ne!(Package::from_bytes(&bytes).unwrap().aot_typed_fingerprint(), prior);
-    check_typed_registration(bytes, true);
-}
-
-#[cfg(not(target_os = "espidf"))]
-fn check_typed_registration(bytes: Vec<u8>, machine: bool) {
+fn typed_registration_binds_features_and_proofs_of_checked_fixed_and_linked_packages() {
+    let bytes = policy_package(true);
     unsafe extern "C" fn startup(ctx: *mut aot::Context) -> i32 {
         if aot::uvm_aot_tick(ctx, 0, 0) != aot::OK
             || aot::uvm_aot_const(ctx, 0, 7, 0) != aot::OK
@@ -411,16 +383,16 @@ fn check_typed_registration(bytes: Vec<u8>, machine: bool) {
         aot::uvm_aot_return(ctx, 0)
     }
     let mut checked = Package::from_bytes(&bytes).unwrap();
-    assert_eq!(checked.aot_machine_numbers(), machine);
-    let legacy = checked.aot_ir().fingerprint;
+    assert!(checked.aot_machine_numbers());
+    let raw = checked.aot_ir().fingerprint;
     let typed = checked.aot_typed_fingerprint().unwrap();
-    assert_ne!(legacy, typed);
+    assert_ne!(raw, typed);
     // SAFETY: startup implements this fixture's two instructions. Negative
     // cases only check metadata, never invoking a mismatched registration.
     let registration = |fingerprint| unsafe {
         aot::CompiledProgram::new(fingerprint, vec![startup])
     };
-    registration(legacy).validate(&checked).unwrap();
+    registration(raw).validate(&checked).unwrap();
     assert!(registration(typed).validate(&checked).is_err());
     for features in [0, 1, 2, 3, 4, 6, aot::FEATURE_TYPED | aot::FEATURE_STRINGS | 8] {
         assert!(registration(typed).with_typed_features(features).is_err());
@@ -439,7 +411,7 @@ fn check_typed_registration(bytes: Vec<u8>, machine: bool) {
         functions: descriptor(&bytes).unwrap().functions,
     }));
     let stripped = load_image(image(&bytes), metadata).unwrap();
-    assert_eq!(stripped.aot_machine_numbers(), machine);
+    assert!(stripped.aot_machine_numbers());
     assert!(stripped.aot_typed_fingerprint().is_none());
     tagged.validate(&stripped).unwrap();
 
@@ -450,7 +422,7 @@ fn check_typed_registration(bytes: Vec<u8>, machine: bool) {
     let flashed = unsafe {
         Package::from_fixed_aot_with_constants(wire, metadata, &[], &[], pool)
     }.unwrap();
-    assert_eq!(flashed.aot_machine_numbers(), machine);
+    assert!(flashed.aot_machine_numbers());
     assert_eq!(flashed.constants.capacity(), 0);
     assert!(std::ptr::eq(flashed.constants(), pool.linked().values));
     assert_eq!(flashed.constants(), checked.constants());
@@ -464,12 +436,8 @@ fn check_typed_registration(bytes: Vec<u8>, machine: bool) {
     // A changed proof has a different typed fingerprint even with the
     // identical old raw identity. The checked loader would reject the edit.
     checked.functions[0].register_reps.as_mut().unwrap()[0] = typed::Rep::Number;
-    assert_eq!(checked.aot_ir().fingerprint, legacy);
+    assert_eq!(checked.aot_ir().fingerprint, raw);
     assert!(tagged.validate(&checked).is_err());
-    let older = Package::from_bytes(&policy_package(true)).unwrap();
-    assert!(older.aot_typed_fingerprint().is_none());
-    assert!(registration(older.aot_ir().fingerprint)
-        .with_typed_features(aot::FEATURE_TYPED | aot::FEATURE_STRINGS).unwrap().validate(&older).is_err());
 }
 
 #[test]
@@ -494,15 +462,18 @@ fn linked_prefix_skips_state_and_function_rows_in_one_seek() {
         }
     }
 
-    let mut bytes = typed_package();
-    let at = typed_constant_end(&bytes);
-    bytes.splice(at..at + 2, [1, 0, 2, 0, 3, 0]); // state "count" initialized to 0
-    repair(&mut bytes);
+    let mut source = policy_sections(true);
+    *source.section("states") = vec![1, 0, 2, 0, 3, 0]; // state "count" initialized to 0
+    let bytes = source.bytes();
     let wire = image(&bytes);
     let metadata = descriptor(&bytes).unwrap();
     let pool = Box::leak(Box::new(aot::FixedConstants::<8>::from_image(wire, metadata.strings)));
     let checked = Package::from_bytes(&bytes).unwrap();
-    let end = typed_constant_end(&bytes) + literal_growth(&bytes) + 4 + 4 * checked.states.len() + 8 * checked.functions.len();
+    let end = source.offset("states")
+        + literal_growth(&bytes)
+        + 4
+        + 4 * checked.states.len()
+        + 8 * checked.functions.len();
     let mut source = Source(std::io::Cursor::new(wire), end as u64, 0);
     let fixed = Package::from_execution_source::<false, false, true, false>(
         &mut source, true, &[], &[], Some((metadata, wire)), Some(pool.linked()), &[], None,
@@ -518,15 +489,15 @@ fn linked_prefix_skips_state_and_function_rows_in_one_seek() {
 #[test]
 #[cfg(not(target_os = "espidf"))]
 fn typed_loader_rejects_malformed_or_unproven_tables_before_fixed_image_generation() {
-    let bytes = typed_package();
-    let start = bytes.len() - 14;
-    let mut base = bytes[..start].to_vec();
-    base[..4].copy_from_slice(b"UVMb");
-    base[4..6].copy_from_slice(&37u16.to_le_bytes());
-    base[6..8].copy_from_slice(&37u16.to_le_bytes());
-    repair(&mut base);
-    // Only the fixed header's version and source identity differ.
-    assert_eq!(&image(&bytes)[16..], &image(&base)[16..]);
+    let mut wire = policy_sections(true);
+    let bytes = wire.bytes();
+    let start = wire.offset("types");
+    // TYPED + CONTRACTS, one function with one Null register. The startup
+    // contract takes nothing, may fail and has an opaque result.
+    assert_eq!(
+        *wire.section("types"),
+        [1, 1, 0, 0, 1, 0, 1, 0, 4, 0, 0, 4, 0, 0]
+    );
     assert!(compact(&bytes).unwrap().functions[0]
         .register_reps
         .is_none());
@@ -574,7 +545,7 @@ fn typed_loader_rejects_malformed_or_unproven_tables_before_fixed_image_generati
 #[test]
 #[cfg(not(target_os = "espidf"))]
 fn typed_checked_interpreter_detects_post_verification_corruption() {
-    let bytes = typed_package();
+    let bytes = policy_package(true);
     let mut checked = Package::from_bytes(&bytes).unwrap();
     checked.functions[0].register_reps.as_mut().unwrap()[0] = typed::Rep::Number;
     let runtime = Runtime::new(checked, 100).unwrap();
@@ -696,7 +667,7 @@ fn fixed_image_parsing_stays_bounded_without_checksum_passes() {
 
 #[test]
 fn linked_tables_follow_aligned_literals_in_the_final_image() {
-    let bytes = policy_package_with_resource(true, Some(b"linked resource"));
+    let bytes = resource_package(b"linked resource");
     assert!(literal_growth(&bytes) > 0);
     let (package, image) = Package::from_bytes_with_fixed_image(bytes, &[], &[]).unwrap();
     let (starts, imports, resources) = package.aot_metadata().unwrap();
@@ -708,10 +679,7 @@ fn linked_tables_follow_aligned_literals_in_the_final_image() {
 #[test]
 fn fixed_image_resolves_shifted_embedded_assets_and_resources() {
     let payload: Vec<u8> = (0..5000u32).map(|value| (value % 251) as u8).collect();
-    for bytes in [
-        encode(&tests_v5::images()),
-        policy_package_with_resource(true, Some(&payload)),
-    ] {
+    for bytes in [encode(&tests_v5::images()), resource_package(&payload)] {
         let checked = Package::from_reader(std::io::Cursor::new(bytes.clone())).unwrap();
         let stripped = image(&bytes);
         assert!(stripped.len() < bytes.len() + literal_growth(&bytes));
@@ -798,6 +766,7 @@ fn compact_fixed_preserves_native_budgets_exceptions_and_reset() {
                 vec![
                     tests_aot::counter_binding as aot::NativeFunction,
                     tests_aot::counter_click,
+                    tests_aot::counter_startup,
                 ],
             ),
             (
@@ -810,11 +779,11 @@ fn compact_fixed_preserves_native_budgets_exceptions_and_reset() {
             // SAFETY: these independent ABI test functions implement the exact fixture.
             let compiled = unsafe { aot::CompiledProgram::new(identity, callbacks) };
             let mut fixed = Runtime::new_aot(package, budget, compiled).unwrap();
-            let mut checked = Runtime::new(Package::from_bytes(&bytes).unwrap(), budget).unwrap();
+            let mut checked = Runtime::new(without_policy(&bytes), budget).unwrap();
             for command in ["snapshot", "click 2", "reset", "dispose", "reset"] {
                 assert_eq!(
-                    fixed.command(command),
-                    checked.command(command),
+                    without_offsets(&fixed.command(command).unwrap()),
+                    without_offsets(&checked.command(command).unwrap()),
                     "budget {budget}"
                 );
             }
@@ -830,7 +799,11 @@ fn fast_only_registrations_reject_explicit_budgets_before_mounting() {
         unsafe {
             aot::CompiledProgram::new(
                 package.aot_ir().fingerprint,
-                vec![tests_aot::counter_binding, tests_aot::counter_click],
+                vec![
+                    tests_aot::counter_binding,
+                    tests_aot::counter_click,
+                    tests_aot::counter_startup,
+                ],
             )
         }
         .fast_only()
@@ -851,9 +824,12 @@ fn fast_only_registrations_reject_explicit_budgets_before_mounting() {
     let package = compact(&bytes).unwrap();
     let compiled = registration(&package);
     let mut fixed = Runtime::new_aot(package, 0, compiled).unwrap();
-    let mut checked = Runtime::new(Package::from_bytes(&bytes).unwrap(), 0).unwrap();
+    let mut checked = Runtime::new(without_policy(&bytes), 0).unwrap();
     for command in ["snapshot", "click 2", "reset", "dispose", "reset"] {
-        assert_eq!(fixed.command(command), checked.command(command));
+        assert_eq!(
+            without_offsets(&fixed.command(command).unwrap()),
+            without_offsets(&checked.command(command).unwrap())
+        );
     }
 }
 
@@ -937,7 +913,11 @@ fn compact_fixed_rejects_wrong_registration() {
     let wrong = unsafe {
         aot::CompiledProgram::new(
             metadata.fingerprint ^ 1,
-            vec![tests_aot::counter_binding, tests_aot::counter_click],
+            vec![
+                tests_aot::counter_binding,
+                tests_aot::counter_click,
+                tests_aot::counter_startup,
+            ],
         )
     };
     assert!(Runtime::new_aot(valid, 100, wrong)
@@ -991,15 +971,8 @@ fn async_nested_package() -> Vec<u8> {
             register: 2,
         },
     ];
-    package.callables = Some(vec![None]);
-    let mut bytes = encode(&package);
-    bytes.extend_from_slice(&1u16.to_le_bytes()); // one async function descriptor
-    bytes.extend_from_slice(&[0, 1]); // no captures, async
-    bytes[..4].copy_from_slice(b"UVMA");
-    bytes[4..6].copy_from_slice(&10u16.to_le_bytes());
-    bytes[6..8].copy_from_slice(&10u16.to_le_bytes());
-    repair(&mut bytes);
-    bytes
+    package.functions[0].is_async = true;
+    encode(&package)
 }
 
 unsafe extern "C" fn async_nested(ctx: *mut aot::Context) -> i32 {
@@ -1088,14 +1061,20 @@ fn compact_fixed_native_observes_cancellation_and_matching_checkpoint_bounds() {
     let compiled = unsafe {
         aot::CompiledProgram::new(
             package.identity.get(&package),
-            vec![tests_aot::counter_binding, tests_aot::counter_click],
+            vec![
+                tests_aot::counter_binding,
+                tests_aot::counter_click,
+                tests_aot::counter_startup,
+            ],
         )
     };
     let native = Runtime::new_aot_controlled(package, 0, compiled, control.clone()).unwrap();
-    let interpreted =
-        Runtime::new_controlled(Package::from_bytes(&bytes).unwrap(), 0, control).unwrap();
+    let interpreted = Runtime::new_controlled(without_policy(&bytes), 0, control).unwrap();
     assert!(native.is_faulted());
-    assert_eq!(native.snapshot_json(), interpreted.snapshot_json());
+    assert_eq!(
+        without_offsets(&native.snapshot_json().unwrap()),
+        without_offsets(&interpreted.snapshot_json().unwrap())
+    );
 }
 
 #[test]
@@ -1278,81 +1257,67 @@ fn compact_scalar_registration_needs_no_instruction_bytes_and_keeps_descriptor_c
 
 #[test]
 #[cfg(not(target_os = "espidf"))]
-fn machine_f64_field_storage_normalizes_only_in_uvm40() {
-    let package = |machine: bool, get_kind: u16, set_kind: u16| {
-        let mut bytes = typed_package();
-        let end = typed_constant_end(&bytes);
-        let rep = if machine { 1 } else { 15 };
-        if machine {
-            bytes[..8].copy_from_slice(b"UVMe\x28\0\x28\0");
+fn f64_fields_use_number_storage() {
+    let package = |get_kind: usize, set_kind: usize| {
+        use tests::instruction;
+        let mut package = tests_v3::serial_package();
+        // r0 is the null prototype, r1 is f64, r2 is the record and r3 gets
+        // the checked field value. Constant 8 is appended to the wire below.
+        package.functions[0] = tests::function(
+            vec![
+                instruction(0, 0, 7, 0),
+                instruction(0, 1, 5, 0),
+                instruction(72, 2, 8, 2 << 16),
+                instruction(74, 1, 2, set_kind << 16 | 2),
+                instruction(73, 3, 2, get_kind << 16 | 2),
+                instruction(16, 3, 0, 0),
+            ],
+            4,
+        );
+        let mut wire = sections(&package);
+        // The f64 storage kind of a field is 10 on the wire.
+        wire.push_constant(&[8, 1, 10, 5, 0, b'c', b'o', b'u', b'n', b't']);
+        let code = wire.section("functions");
+        for (row, kind) in [(3, set_kind), (4, get_kind)] {
+            let at = code.len() - (6 - row) * 8 + 6;
+            code[at..at + 2].copy_from_slice(&(kind as u16).to_le_bytes());
         }
-        // Replace the startup proof and body. r0 is the null prototype, r1
-        // is f64, r2 is the record and r3 gets the checked field value.
-        bytes.truncate(bytes.len() - 14);
-        let r2 = if machine { [8, 0x80] } else { [0, 0] };
-        bytes.extend_from_slice(&[3, 1, 0, 0, 1, 0, 4, 0, 4, 0, rep, 0, r2[0], r2[1], rep, 0, 0, 4, 0, 0]);
-        let mut body = vec![4, 0, 6, 0, 0, 0];
-        for (op, a, b, lo, hi) in [
-            (0, 0, 7, 0, 0), (0, 1, 9, 0, 0), (72, 2, 8, 0, 2),
-            (74, 1, 2, 2, set_kind), (73, 3, 2, 2, get_kind), (16, 3, 0, 0, 0),
-        ] {
-            body.extend_from_slice(&[op, a, b, 0, lo, 0]);
-            body.extend_from_slice(&hi.to_le_bytes());
-        }
-        // Skip the state and function counts and name, replace two instructions.
-        bytes.splice(end + 6..end + 12 + 16, body);
-        let mut constants = vec![8, 1, 10, 5, 0, b'c', b'o', b'u', b'n', b't'];
-        if machine { constants.push(1); } else { constants.extend_from_slice(&[5, 10]); }
-        constants.extend_from_slice(&1.5f64.to_le_bytes());
-        bytes.splice(end..end, constants);
-        bytes[16..18].copy_from_slice(&10u16.to_le_bytes());
-        repair(&mut bytes);
-        Package::from_bytes(&bytes)
+        // One function, four registers: null, f64, class layout 8 and f64.
+        *wire.section("types") = vec![
+            3, 1, 0, 0, 1, 0, 4, 0, 4, 0, 1, 0, 8, 0x80, 1, 0, 0, 4, 0, 0,
+        ];
+        Package::from_bytes(&wire.bytes())
     };
-    for (machine, expected) in [(true, 11), (false, 10)] {
-        let checked = package(machine, 10, 10).unwrap();
-        let ir = checked.aot_ir();
-        assert!(matches!(&ir.constants[8], aot::Constant::RecordLayout(fields, _) if fields[0].1 == expected));
-        for op in &checked.functions[0].code[3..=4] {
-            assert_eq!(op.c, (usize::from(expected) << 16) | 2);
-        }
-        assert!(!Runtime::new(checked, 100).unwrap().faulted);
+    let checked = package(10, 10).unwrap();
+    let ir = checked.aot_ir();
+    assert!(
+        matches!(&ir.constants[8], aot::Constant::RecordLayout(fields, _) if fields[0].1 == 11)
+    );
+    for op in &checked.functions[0].code[3..=4] {
+        assert_eq!(op.c, (11 << 16) | 2);
     }
-    assert!(package(true, 0x10a, 10).is_err());
-    assert!(package(true, 10, 0x10a).is_err());
+    assert!(!Runtime::new(checked, 100).unwrap().faulted);
+    assert!(package(0x10a, 10).is_err());
+    assert!(package(10, 0x10a).is_err());
 }
 
 #[test]
-fn class_layout_header_rejects_zero_ids_bad_counts_unknown_kinds_and_older_packages() {
-    let reject = |tag: &[u8], older: bool, message: &str| {
-        let mut bytes = typed_package();
-        if older {
-            bytes.truncate(bytes.len() - 14);
-            bytes[..4].copy_from_slice(b"UVMb");
-            bytes[4..6].copy_from_slice(&37u16.to_le_bytes());
-            bytes[6..8].copy_from_slice(&37u16.to_le_bytes());
-            repair(&mut bytes);
-        }
-        // Keep all existing constant indexes by appending to the wire pool.
-        let old = Package::from_bytes(&bytes).unwrap().aot_ir().constants;
-        let end = old.iter().fold(18, |at, literal| at + match literal {
-            aot::Constant::Null | aot::Constant::Undefined => 1,
-            aot::Constant::Number(_) => 9,
-            aot::Constant::Bool(_) => 2,
-            aot::Constant::String(s) => 5 + s.len(),
-            _ => panic!("unexpected fixture constant"),
-        });
-        bytes.splice(end..end, tag.iter().copied());
-        bytes[16..18].copy_from_slice(&((old.len() + 1) as u16).to_le_bytes());
-        repair(&mut bytes);
+fn class_layout_header_rejects_zero_ids_bad_counts_and_unknown_kinds() {
+    for (tag, message) in [
+        (&[8, 0x80][..], "field count"),
+        (&[8, 0xc1], "field count"),
+        (&[8, 0x81, 0, 0, 1, 1, 0, b'a'], "class ID"),
+        (
+            &[8, 0x81, 1, 0, 14, 1, 0, b'a'],
+            "invalid packed record field kind",
+        ),
+    ] {
+        let mut wire = policy_sections(true);
+        wire.push_constant(tag);
+        let bytes = wire.bytes();
         assert!(Package::from_bytes(&bytes).unwrap_err().contains(message));
         assert!(Package::from_bytes_with_fixed_image(bytes, &[], &[]).unwrap_err().contains(message));
-    };
-    reject(&[8, 0x80], false, "field count");
-    reject(&[8, 0xc1], false, "field count");
-    reject(&[8, 0x81, 0, 0, 1, 1, 0, b'a'], false, "class ID");
-    reject(&[8, 0x81, 1, 0, 14, 1, 0, b'a'], false, "invalid packed record field kind");
-    reject(&[8, 0x81, 1, 0, 1, 1, 0, b'a'], true, "require UVM38");
+    }
 }
 
 #[test]
@@ -1365,26 +1330,13 @@ fn fixed_layouts_omit_key_bytes_and_borrow_checked_aligned_offsets() {
     ];
     static SECOND: &[FixedField] = &[FixedField::new("d", 3, 0), FixedField::new("e", 13, 0)];
     static LAYOUTS: &[FixedLayout] = &[FixedLayout::new(FIRST), FixedLayout::with_class(SECOND, 0x12fe)];
-    let mut bytes = typed_package();
-    let ir = Package::from_bytes(&bytes).unwrap().aot_ir();
-    let mut end = 18;
-    for constant in &ir.constants {
-        end += match constant {
-            aot::Constant::Null | aot::Constant::Undefined => 1,
-            aot::Constant::Number(_) => 9,
-            aot::Constant::Bool(_) => 2,
-            aot::Constant::String(s) => 5 + s.len(),
-            _ => panic!("unexpected fixture constant"),
-        };
-    }
-    let layouts = [
-        8, 3, 1, 1, 0, b'a', 11, 1, 0, b'b', 12, 1, 0, b'c',
-        8, 0x82, 0xfe, 0x12, 3, 1, 0, b'd', 13, 1, 0, b'e',
-    ];
-    let old_len = image(&bytes).len();
-    bytes.splice(end..end, layouts);
-    bytes[16..18].copy_from_slice(&((ir.constants.len() + 2) as u16).to_le_bytes());
-    repair(&mut bytes);
+    let mut wire = policy_sections(true);
+    let old_len = image(&wire.bytes()).len();
+    let first = Package::from_bytes(&wire.bytes()).unwrap().constants.len();
+    let end = wire.offset("states");
+    wire.push_constant(&[8, 3, 1, 1, 0, b'a', 11, 1, 0, b'b', 12, 1, 0, b'c']);
+    wire.push_constant(&[8, 0x82, 0xfe, 0x12, 3, 1, 0, b'd', 13, 1, 0, b'e']);
+    let mut bytes = wire.bytes();
     let checked = Package::from_bytes(&bytes).unwrap();
     let stripped = image(&bytes);
     assert_eq!(stripped.len(), old_len + 2); // Only the tags remain.
@@ -1411,7 +1363,7 @@ fn fixed_layouts_omit_key_bytes_and_borrow_checked_aligned_offsets() {
     let fixed = load_image(stripped, registration(LAYOUTS)).unwrap();
     assert_eq!(fixed.aot_ir().constants, checked.aot_ir().constants);
     for (index, linked) in LAYOUTS.iter().enumerate() {
-        let Value::RecordLayout(layout) = &fixed.constants[ir.constants.len() + index] else {
+        let Value::RecordLayout(layout) = &fixed.constants[first + index] else {
             panic!("missing layout");
         };
         assert!(std::ptr::eq(&**layout, &linked.layout));
@@ -1431,8 +1383,11 @@ fn fixed_layouts_omit_key_bytes_and_borrow_checked_aligned_offsets() {
     assert_eq!(flashed.aot_ir().constants, checked.aot_ir().constants);
     assert!(load_image(stripped, registration(&LAYOUTS[..1])).unwrap_err()
         .contains("layout count mismatch"));
-    assert!(load_image(image(&typed_package()), registration(LAYOUTS)).unwrap_err()
-        .contains("layout count mismatch"));
+    assert!(
+        load_image(image(&policy_package(true)), registration(LAYOUTS))
+            .unwrap_err()
+            .contains("layout count mismatch")
+    );
     // A malformed key in the package must still fail on the host.
     bytes[end + 9] = b'a';
     repair(&mut bytes);
@@ -1440,7 +1395,7 @@ fn fixed_layouts_omit_key_bytes_and_borrow_checked_aligned_offsets() {
         .contains("duplicate packed record field"));
 }
 
-// v5 replaces a four-byte length with a four-aligned twenty-byte header.
+// The image replaces a four-byte length with a four-aligned twenty-byte header.
 fn literal_growth(bytes: &[u8]) -> usize {
     let mut at = 18usize;
     let mut growth = 0;
@@ -1461,22 +1416,6 @@ fn literal_growth(bytes: &[u8]) -> usize {
     growth
 }
 
-fn typed_constant_end(bytes: &[u8]) -> usize {
-    let constants = Package::from_bytes(bytes).unwrap().aot_ir().constants;
-    assert_eq!(constants.len(), 8);
-    let mut end = 18;
-    for constant in &constants {
-        end += match constant {
-            aot::Constant::Null | aot::Constant::Undefined => 1,
-            aot::Constant::Number(_) => 9,
-            aot::Constant::Bool(_) => 2,
-            aot::Constant::String(s) => 5 + s.len(),
-            _ => panic!("unexpected fixture constant"),
-        };
-    }
-    end
-}
-
 #[test]
 fn fixed_regexp_uses_one_immutable_table_with_private_match_state() {
     use aot::{FixedRegExp, FixedRegExpOp as Op};
@@ -1484,16 +1423,14 @@ fn fixed_regexp_uses_one_immutable_table_with_private_match_state() {
         "a", 1, 0, 1, &[Op::new(0, 0, 0, 0), Op::new(1, 0, 0, 0)],
         &[std::borrow::Cow::Borrowed(&[(97, 97)])],
     )];
-    let mut bytes = typed_package();
-    let end = typed_constant_end(&bytes);
-    let tag = end + literal_growth(&bytes);
+    let mut source = policy_sections(true);
+    let tag = source.offset("states") + literal_growth(&source.bytes());
     let wire = PATTERNS[0].0.encode();
     let mut row = vec![7];
     row.extend_from_slice(&(wire.len() as u32).to_le_bytes());
     row.extend_from_slice(&wire);
-    bytes.splice(end..end, row);
-    bytes[16..18].copy_from_slice(&9u16.to_le_bytes());
-    repair(&mut bytes);
+    source.push_constant(&row);
+    let bytes = source.bytes();
     let checked = Package::from_bytes(&bytes).unwrap();
     let stripped = image(&bytes);
     assert_eq!(stripped[tag], 7);
@@ -1526,7 +1463,7 @@ fn fixed_regexp_uses_one_immutable_table_with_private_match_state() {
 
 #[test]
 fn checked_owner_job_selection_scans_nested_bodies_separately_from_await() {
-    let mut package = Package::from_bytes(&typed_package()).unwrap();
+    let mut package = Package::from_bytes(&policy_package(true)).unwrap();
     assert!(package.description_json().contains("\"ownerJobs\":{\"timers\":false,\"reactions\":false}"));
     for (opcode, timers, reactions) in [(42, false, false), (46, true, false), (47, false, false), (59, false, true)] {
         package.functions.push(crate::tests::function(vec![crate::tests::instruction(opcode, 0, 0, 0)], 1));
@@ -1538,16 +1475,14 @@ fn checked_owner_job_selection_scans_nested_bodies_separately_from_await() {
 
 #[test]
 fn fixed_schema_wire_points_into_image_and_matches_checked_storage() {
-    let mut bytes = typed_package();
-    let end = typed_constant_end(&bytes);
-    let tag = end + literal_growth(&bytes);
+    let mut source = policy_sections(true);
+    let tag = source.offset("states") + literal_growth(&source.bytes());
     let wire = [1, 0, 2, 0, 8, 2, 0, b'o', b'k', 6, 1, 0, 1, 0, b'x', 0, 0, 0];
-    let mut constant = vec![10];
-    constant.extend_from_slice(&(wire.len() as u32).to_le_bytes());
-    constant.extend_from_slice(&wire);
-    bytes.splice(end..end, constant);
-    bytes[16..18].copy_from_slice(&9u16.to_le_bytes());
-    repair(&mut bytes);
+    let mut row = vec![10];
+    row.extend_from_slice(&(wire.len() as u32).to_le_bytes());
+    row.extend_from_slice(&wire);
+    source.push_constant(&row);
+    let bytes = source.bytes();
     let checked = Package::from_bytes(&bytes).unwrap();
     let linked = image(&bytes);
     let fixed = load_image(linked, descriptor(&bytes).unwrap()).unwrap();
@@ -1614,7 +1549,7 @@ fn fixed_schema_wire_points_into_image_and_matches_checked_storage() {
 
 #[test]
 fn linked_text_borrows_static_records_and_rejects_inconsistent_tables() {
-    let bytes = typed_package();
+    let bytes = policy_package(true);
     let linked = image(&bytes);
     let probe = descriptor(&bytes).unwrap();
     let strings = aot::FixedString::leak_for_probe(linked).unwrap();

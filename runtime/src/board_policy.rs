@@ -1583,50 +1583,20 @@ mod tests {
 #[cfg(test)]
 mod package_tests {
     #[test]
-    fn v26_policy_is_required_and_shared_by_memory_and_indexed_loaders() {
-        use crate::tests::{encode, fixture, function, instruction};
-        let mut package = fixture();
-        package.startup = Some(package.functions.len());
-        package.functions.push(function(
-            vec![instruction(0, 0, 0, 0), instruction(16, 0, 0, 0)],
-            1,
-        ));
-        package.callables = Some(vec![None; package.functions.len()]);
+    fn policy_is_required_and_shared_by_memory_and_indexed_loaders() {
+        let mut package = crate::tests::fixture();
         package.widgets.clear();
         package.bindings.clear();
         package.events.clear();
         let mut hardware = super::tests::hardware();
         hardware.board_policy = None;
         package.hardware = Some(hardware);
-        let mut bytes = encode(&package);
-        assert_eq!(&bytes[..4], b"UVM9");
-        bytes.extend_from_slice(&(package.functions.len() as u16).to_le_bytes());
-        for _ in &package.functions {
-            bytes.extend_from_slice(&[0, 0]);
-        }
-        let interrupt_count_offset = bytes.len() + 2;
-        bytes.extend_from_slice(&[0; 4]); // peripheral/interrupt counts
-        bytes.extend_from_slice(&(package.functions.len() as u16).to_le_bytes());
-        for _ in &package.functions {
-            bytes.extend_from_slice(&[0, 255]);
-        }
-        bytes.extend_from_slice(&[0; 2]); // resources
-        bytes.extend_from_slice(&[0, 0]); // touch/display orientation presence
-        bytes.extend_from_slice(&[0; 2]); // native widgets
-        bytes.push(0); // touch calibration flags
-        bytes.extend_from_slice(&[0; 2]); // drives
-        let policy_start = bytes.len();
-        bytes.extend(super::tests::encoded_policy());
-        fn header(bytes: &mut [u8]) {
-            bytes[..4].copy_from_slice(b"UVMQ");
-            bytes[4..6].copy_from_slice(&26u16.to_le_bytes());
-            bytes[6..8].copy_from_slice(&26u16.to_le_bytes());
-            let length = (bytes.len() - 16) as u32;
-            let crc = crate::crc32(&bytes[16..]);
-            bytes[8..12].copy_from_slice(&length.to_le_bytes());
-            bytes[12..16].copy_from_slice(&crc.to_le_bytes());
-        }
-        header(&mut bytes);
+        let wire = || {
+            let mut wire = crate::tests_package::sections(&package);
+            *wire.section("policy") = super::tests::encoded_policy();
+            wire
+        };
+        let bytes = wire().bytes();
         let memory = crate::Package::from_bytes(&bytes).unwrap();
         let indexed = crate::Package::from_reader(std::io::Cursor::new(bytes.clone())).unwrap();
         assert_eq!(memory.description_json(), indexed.description_json());
@@ -1635,23 +1605,18 @@ mod package_tests {
             memory.hardware().unwrap().target,
             "external-maker/new-board"
         );
-        let mut bad_irq = bytes.clone();
-        bad_irq[interrupt_count_offset..interrupt_count_offset + 2]
-            .copy_from_slice(&1u16.to_le_bytes());
-        bad_irq.splice(
-            interrupt_count_offset + 2..interrupt_count_offset + 2,
-            [0, 0, 255, 255, 1, 0, 0],
-        );
-        header(&mut bad_irq);
-        assert!(crate::Package::from_bytes(&bad_irq)
+        // No peripheral and one interrupt whose function does not exist.
+        let mut bad_irq = wire();
+        *bad_irq.section("peripherals") = vec![0, 0, 1, 0, 0, 0, 255, 255, 1, 0, 0];
+        assert!(crate::Package::from_bytes(&bad_irq.bytes())
             .unwrap_err()
             .contains("interrupt function"));
-        let mut missing = bytes[..policy_start].to_vec();
-        header(&mut missing);
-        assert!(crate::Package::from_bytes(&missing).is_err());
-        let mut surplus = bytes.clone();
+        let mut missing = wire();
+        missing.section("policy").clear();
+        assert!(crate::Package::from_bytes(&missing.bytes()).is_err());
+        let mut surplus = bytes;
         surplus.push(0);
-        header(&mut surplus);
+        crate::tests_package::repair(&mut surplus);
         assert!(crate::Package::from_bytes(&surplus)
             .unwrap_err()
             .contains("trailing"));

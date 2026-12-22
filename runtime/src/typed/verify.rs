@@ -496,6 +496,30 @@ fn derive_signatures(
     Ok(previous)
 }
 
+/// The exact claims `verify_program` accepts, for the unit fixture writer.
+#[cfg(test)]
+pub(super) fn derive_program(
+    functions: &[Function],
+    constants: &[Value],
+    external: impl IntoIterator<Item = usize>,
+) -> Result<Vec<(Signature, Vec<Rep>)>> {
+    let signatures = derive_signatures(functions, constants, external, numeric::VERSION)?;
+    let registers = functions
+        .iter()
+        .zip(&signatures)
+        .map(|(function, own)| {
+            derive_registers(
+                function,
+                constants,
+                &own.inputs,
+                &signatures,
+                numeric::VERSION,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(signatures.into_iter().zip(registers).collect())
+}
+
 pub(crate) fn verify_program(
     functions: &[Function],
     constants: &[Value],

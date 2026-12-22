@@ -95,7 +95,6 @@ fn run(
 fn lowered_finally_preserves_normal_return_and_rethrow_completions() {
     for mode in [3, 5, 9] {
         let package = completion_package(mode, cleanup());
-        assert_eq!(&encode(&package)[..8], b"UVM4\x04\0\x04\0");
         let (result, native, _) = run(&package, DEFAULT_BUDGET);
         assert_eq!(native.logs, ["finally"]);
         match mode {
@@ -189,7 +188,10 @@ fn fatal_traps_bypass_finally_and_cleanup_uses_the_existing_instruction_budget()
         assert_eq!(native.logs.len(), usize::from(budget == 16));
     }
     for mode in [5, 9] {
-        let package = completion_package(mode, vec![instruction(14, 0, 0, 17)]);
+        let package = completion_package(
+            mode,
+            vec![instruction(65, 0, 0, 0), instruction(14, 0, 0, 17)],
+        );
         let (result, native, metrics) = run(&package, 100);
         assert!(matches!(result.unwrap_err().error,
             ExecutionError::Trap(message) if message.contains("budget")));

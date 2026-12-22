@@ -2,6 +2,7 @@
 // Binary fixtures are generated independently of the TypeScript compiler.
 use super::hardware::{Bus, Connection, Display, Gpio, Hardware, Uart};
 use super::tests::{encode, fixture, function, instruction};
+use super::tests_package::repair;
 use super::*;
 
 fn uart() -> Uart {
@@ -53,9 +54,10 @@ fn echo_package() -> Package {
     package.functions.push(function(
         vec![
             instruction(0, 1, 7, 0),
+            instruction(65, 0, 0, 0),
             instruction(21, 0, 0, 0),
             instruction(9, 2, 0, 1),
-            instruction(15, 2, 0, 5),
+            instruction(15, 2, 0, 6),
             instruction(16, 1, 0, 0),
             instruction(22, 0, 0, 0),
             instruction(14, 0, 0, 1),
@@ -95,11 +97,10 @@ fn panic_snapshot(runtime: &mut Runtime, command: &str) -> String {
 #[test]
 fn uart_metadata_roundtrips_and_inspection_does_not_mount() {
     let mut package = echo_package();
-    package.functions[0] = function(vec![instruction(14, 0, 0, 0)], 1);
+    package.functions[0] = function(vec![instruction(65, 0, 0, 0), instruction(14, 0, 0, 0)], 1);
     let bytes = encode(&package);
-    assert_eq!(&bytes[..8], b"UVM3\x03\x00\x03\x00");
     let parsed = Package::from_bytes(&bytes).unwrap();
-    assert!(parsed.description_json().contains("\"uarts\":[{\"port\":1,\"pins\":{\"tx\":17,\"rx\":18},\"baudRate\":115200,\"dataBits\":8,\"parity\":\"none\",\"stopBits\":1,\"onReadable\":1}]"));
+    assert!(parsed.description_json().contains("\"uarts\":[{\"port\":1,\"pins\":{\"tx\":17,\"rx\":18},\"baudRate\":115200,\"dataBits\":8,\"parity\":\"none\",\"stopBits\":1,\"onReadable\":1"));
     assert!(Runtime::new(parsed, 10)
         .unwrap()
         .failure
@@ -134,7 +135,7 @@ fn echo_preserves_every_byte_and_tx_is_per_command() {
         hex.to_lowercase()
     )));
     assert!(reply.contains("\"serial\":[{\"id\":0,\"port\":1,\"rxPending\":0}]"));
-    assert_eq!(runtime.metrics.instructions, 5 * 256 + 5);
+    assert_eq!(runtime.metrics.instructions, 6 * 256 + 6);
     let reply = success(&mut runtime, "snapshot");
     assert!(reply.contains("\"serialTx\":[]"));
     assert_eq!(runtime.native.serial_tx_bytes, 0);
@@ -375,6 +376,7 @@ fn cyclic_readable_handler_faults_without_exposing_earlier_writes() {
         vec![
             instruction(0, 0, 5, 0),
             instruction(22, 0, 0, 0),
+            instruction(65, 0, 0, 0),
             instruction(14, 0, 0, 2),
         ],
         1,
@@ -529,7 +531,7 @@ fn serial_instructions_validate_registers_resources_unused_operands_and_purity()
             .insert(1, instruction(opcode, 0, 0, 0));
         assert!(Package::from_bytes(&encode(&package)).is_err());
         let mut package = serial_package();
-        package.hardware.as_mut().unwrap().uarts.clear(); // Encode v2.
+        package.hardware.as_mut().unwrap().uarts.clear();
         package.functions[0]
             .code
             .insert(1, instruction(opcode, 0, 0, 0));
@@ -538,7 +540,7 @@ fn serial_instructions_validate_registers_resources_unused_operands_and_purity()
 }
 
 #[test]
-fn v3_header_table_lengths_truncations_and_mutations_are_checked() {
+fn serial_package_truncations_and_mutations_are_checked() {
     let bytes = encode(&echo_package());
     for length in 0..bytes.len() {
         assert!(Package::from_bytes(&bytes[..length]).is_err());
@@ -546,43 +548,38 @@ fn v3_header_table_lengths_truncations_and_mutations_are_checked() {
     for position in 16..bytes.len() {
         let mut mutated = bytes.clone();
         mutated[position] ^= 255;
-        let crc = crc32(&mutated[16..]);
-        mutated[12..16].copy_from_slice(&crc.to_le_bytes());
+        repair(&mut mutated);
         let _ = Package::from_bytes(&mutated); // Must never panic on arbitrary descriptors/code.
     }
-    for position in [3, 4, 6] {
-        let mut mutated = bytes.clone();
-        mutated[position] = if position == 3 { b'2' } else { 2 };
-        assert!(Package::from_bytes(&mutated).is_err());
-    }
-    let mut package = serial_package();
-    package.hardware.as_mut().unwrap().uarts.clear();
-    let mut empty_v3 = encode(&package);
-    assert_eq!(&empty_v3[..4], b"UVM2");
-    empty_v3[3] = b'3';
-    empty_v3[4] = 3;
-    empty_v3[6] = 3;
-    empty_v3.extend_from_slice(&[0, 0]);
-    let len = (empty_v3.len() - 16) as u32;
-    empty_v3[8..12].copy_from_slice(&len.to_le_bytes());
-    let crc = crc32(&empty_v3[16..]);
-    empty_v3[12..16].copy_from_slice(&crc.to_le_bytes());
-    assert!(Package::from_bytes(&empty_v3).is_ok());
 }
 
 #[test]
-fn legacy_snapshots_include_empty_serial_fields_without_uart_metadata() {
-    let mut runtime = mounted(&fixture());
-    assert!(success(&mut runtime, "snapshot").contains("\"serial\":[],\"serialTx\":[]"));
+fn packages_of_an_older_format_are_rejected() {
+    let bytes = encode(&echo_package());
+    for (magic, version) in [(b"UVMd", 39u8), (b"UVM9", 9), (b"UVM1", 1)] {
+        let mut old = bytes.clone();
+        old[..4].copy_from_slice(magic);
+        assert!(Package::from_bytes(&old).is_err());
+        old[4..8].copy_from_slice(&[version, 0, version, 0]);
+        assert!(Package::from_bytes(&old).is_err());
+        old[..4].copy_from_slice(&bytes[..4]);
+        assert!(Package::from_bytes(&old)
+            .unwrap_err()
+            .contains("unsupported"));
+    }
+}
+
+#[test]
+fn snapshots_include_empty_serial_fields_without_uarts() {
     let mut package = serial_package();
     package.hardware.as_mut().unwrap().uarts.clear();
-    assert!(!Package::from_bytes(&encode(&package))
-        .unwrap()
-        .description_json()
-        .contains("uarts"));
-    let mut runtime = mounted(&package);
-    assert!(success(&mut runtime, "snapshot").contains("\"serial\":[],\"serialTx\":[]"));
-    assert!(error(&mut runtime, "serial 1 00").contains("declared UART"));
+    for package in [fixture(), package] {
+        let description = Package::from_bytes(&encode(&package)).unwrap();
+        assert!(!description.description_json().contains("uarts"));
+        let mut runtime = mounted(&package);
+        assert!(success(&mut runtime, "snapshot").contains("\"serial\":[],\"serialTx\":[]"));
+        assert!(error(&mut runtime, "serial 1 00").contains("declared UART"));
+    }
 }
 
 #[test]

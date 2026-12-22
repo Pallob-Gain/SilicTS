@@ -6169,17 +6169,13 @@ mod accounting_tests {
                 kind: 16,
                 parent: None,
                 text: Default::default(),
-                style: "{}".into(),
+                style: Default::default(),
                 style_revision: 0,
                 visible: None,
                 progress: None,
                 enabled: true,
                 control: Some(
-                    widgets::parse_json(
-                        16,
-                        r#"{"mode":"2d","width":32,"height":32,"capacity":4}"#.into(),
-                    )
-                    .unwrap(),
+                    widgets::parse(16, &tests_package::control::canvas2d(4, 32, 32)).unwrap(),
                 ),
             }]);
             let imports = [

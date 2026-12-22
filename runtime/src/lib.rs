@@ -5532,6 +5532,9 @@ fn legacy_config(_kind: u8, _config: Vec<u8>) -> Result<widgets::Control> {
 mod tests;
 
 #[cfg(test)]
+mod tests_package;
+
+#[cfg(test)]
 mod tests_v2;
 
 #[cfg(test)]

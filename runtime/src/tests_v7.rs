@@ -1,5 +1,6 @@
 // uVM native serial data events. Project license not yet selected.
 use super::tests::{encode, function, instruction};
+use super::tests_package::{repair, sections};
 use super::tests_v3::serial_package;
 use super::*;
 
@@ -24,13 +25,6 @@ fn mount(package: &Package) -> Runtime {
         100_000,
     )
     .unwrap()
-}
-
-fn repair(bytes: &mut [u8]) {
-    let length = (bytes.len() - 16) as u32;
-    bytes[8..12].copy_from_slice(&length.to_le_bytes());
-    let checksum = crc32(&bytes[16..]);
-    bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
 }
 
 #[test]
@@ -119,7 +113,7 @@ fn buffer_length_index_text_identity_and_catch_preserve_binary_values() {
 }
 
 #[test]
-fn data_and_legacy_uart_modes_are_independent_and_invalid_input_is_atomic() {
+fn data_and_fifo_uart_modes_are_independent_and_invalid_input_is_atomic() {
     let mut package = data_package();
     let mut other = package.hardware.as_ref().unwrap().uarts[0].clone();
     other.port = 2;
@@ -241,10 +235,12 @@ fn on_data_failures_clear_context_tx_and_resources_with_diagnostics() {
         vec![
             instruction(29, 0, 0, 0),
             instruction(22, 0, 0, 0),
+            instruction(65, 0, 0, 0),
             instruction(14, 0, 0, 2),
         ],
         vec![
             instruction(29, 0, 0, 0),
+            instruction(65, 0, 0, 0),
             instruction(22, 0, 0, 0),
             instruction(14, 0, 0, 1),
         ],
@@ -318,35 +314,24 @@ fn buffers_are_not_state_values_and_wrong_operand_types_trap() {
 
 #[test]
 fn on_data_metadata_rejects_duplicates_mixed_callbacks_and_invalid_references() {
-    let valid = encode(&data_package());
+    let with_table = |table: &[u16]| {
+        let mut wire = sections(&data_package());
+        *wire.section("data") = table.iter().flat_map(|word| word.to_le_bytes()).collect();
+        Package::from_bytes(&wire.bytes())
+    };
+    assert!(with_table(&[1, 0, 1]).is_ok());
     for (resource, function) in [(1, 1), (0, 2), (0, 65535)] {
-        let mut bytes = valid.clone();
-        let len = bytes.len();
-        bytes[len - 4..len - 2].copy_from_slice(&(resource as u16).to_le_bytes());
-        bytes[len - 2..].copy_from_slice(&(function as u16).to_le_bytes());
-        repair(&mut bytes);
-        assert!(Package::from_bytes(&bytes).is_err());
+        assert!(with_table(&[1, resource, function]).is_err());
     }
-    let mut duplicate = valid.clone();
-    let len = duplicate.len();
-    duplicate[len - 6..len - 4].copy_from_slice(&2_u16.to_le_bytes());
-    duplicate.extend_from_slice(&[0, 0, 1, 0]);
-    repair(&mut duplicate);
-    assert!(Package::from_bytes(&duplicate)
+    assert!(with_table(&[2, 0, 1, 0, 1])
         .unwrap_err()
         .contains("duplicate"));
+    assert!(with_table(&[4, 0, 1]).unwrap_err().contains("too many"));
     let mut mixed = data_package();
     mixed.hardware.as_mut().unwrap().uarts[0].on_readable = Some(1);
     assert!(Package::from_bytes(&encode(&mixed))
         .unwrap_err()
         .contains("mixed"));
-    let mut excessive = valid;
-    let len = excessive.len();
-    excessive[len - 6..len - 4].copy_from_slice(&4_u16.to_le_bytes());
-    repair(&mut excessive);
-    assert!(Package::from_bytes(&excessive)
-        .unwrap_err()
-        .contains("too many"));
 }
 
 #[test]
@@ -380,7 +365,7 @@ fn event_data_cannot_be_loaded_or_shared_in_unrelated_functions() {
 }
 
 #[test]
-fn new_opcodes_validate_versions_operands_and_definite_initialization() {
+fn buffer_opcodes_validate_operands_and_definite_initialization() {
     let hardware = serial_package().hardware;
     for opcode in [29, 30, 31, 32] {
         let code = function(
@@ -391,12 +376,14 @@ fn new_opcodes_validate_versions_operands_and_definite_initialization() {
             ],
             1,
         );
-        for version in 1..7 {
-            assert!(
-                verify_function_with_hardware(&code, 8, 0, hardware.as_ref(), version).is_err()
-            );
-        }
-        assert!(verify_function_with_hardware(&code, 8, 0, hardware.as_ref(), 7).is_ok());
+        assert!(verify_function_with_hardware(
+            &code,
+            8,
+            0,
+            hardware.as_ref(),
+            LATEST_PACKAGE_VERSION
+        )
+        .is_ok());
     }
     for invalid in [
         instruction(29, 1, 0, 0),
@@ -413,7 +400,8 @@ fn new_opcodes_validate_versions_operands_and_definite_initialization() {
             1,
         );
         assert!(
-            verify_function_with_hardware(&code, 8, 0, hardware.as_ref(), 7).is_err(),
+            verify_function_with_hardware(&code, 8, 0, hardware.as_ref(), LATEST_PACKAGE_VERSION)
+                .is_err(),
             "{invalid:?}"
         );
     }
@@ -422,16 +410,20 @@ fn new_opcodes_validate_versions_operands_and_definite_initialization() {
             vec![instruction(opcode, 0, 0, 0), instruction(16, 0, 0, 0)],
             1,
         );
-        assert!(
-            verify_function_with_hardware(&code, 8, 0, hardware.as_ref(), 7)
-                .unwrap_err()
-                .contains("uninitialized")
-        );
+        assert!(verify_function_with_hardware(
+            &code,
+            8,
+            0,
+            hardware.as_ref(),
+            LATEST_PACKAGE_VERSION
+        )
+        .unwrap_err()
+        .contains("uninitialized"));
     }
 }
 
 #[test]
-fn v7_truncation_mutation_and_version_downgrades_never_panic() {
+fn data_callback_truncations_and_mutations_never_panic() {
     let valid = encode(&data_package());
     for end in 0..valid.len() {
         assert!(Package::from_bytes(&valid[..end]).is_err());
@@ -447,17 +439,7 @@ fn v7_truncation_mutation_and_version_downgrades_never_panic() {
         repair(&mut bytes);
         assert!(std::panic::catch_unwind(|| Package::from_bytes(&bytes)).is_ok());
     }
-    let mut downgraded = valid[..valid.len() - 6].to_vec();
-    downgraded[..8].copy_from_slice(b"UVM6\x06\0\x06\0");
-    repair(&mut downgraded);
-    assert!(Package::from_bytes(&downgraded).is_err());
-    assert!(!Package::from_bytes(&encode(&serial_package()))
-        .unwrap()
-        .description_json()
-        .contains("onData"));
-    let mut no_handler = serial_package();
-    no_handler.on_data = Some(vec![None]);
-    assert!(Package::from_bytes(&encode(&no_handler))
+    assert!(Package::from_bytes(&encode(&serial_package()))
         .unwrap()
         .description_json()
         .contains("\"onData\":null"));

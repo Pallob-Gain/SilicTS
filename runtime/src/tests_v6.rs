@@ -3,6 +3,7 @@
 use super::assets::{Asset, ImageRef};
 use super::hardware::{Connection, Display};
 use super::tests::{encode, fixture, function, instruction};
+use super::tests_package::{repair, sections};
 use super::tests_v3::serial_package;
 use super::*;
 
@@ -11,7 +12,7 @@ fn widget(kind: u8, parent: Option<usize>) -> Widget {
         kind,
         parent,
         text: "".into(),
-        style: "{}".into(),
+        style: Default::default(),
         style_revision: 0,
         visible: None,
         progress: None,
@@ -156,31 +157,6 @@ fn mount(package: &Package) -> Runtime {
         DEFAULT_BUDGET,
     )
     .unwrap()
-}
-
-fn repair_header(bytes: &mut [u8]) {
-    let length = (bytes.len() - 16) as u32;
-    bytes[8..12].copy_from_slice(&length.to_le_bytes());
-    let checksum = crc32(&bytes[16..]);
-    bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
-}
-
-fn suffix_offset(bytes: &[u8], package: &Package) -> usize {
-    bytes.len()
-        - 2
-        - package
-            .widgets
-            .iter()
-            .filter(|widget| widget.progress.is_some())
-            .count()
-            * 3
-        - 2
-        - package
-            .bindings
-            .iter()
-            .filter(|binding| binding.property != Property::Text)
-            .count()
-            * 5
 }
 
 #[test]
@@ -511,14 +487,11 @@ fn property_bindings_validate_kind_root_duplicates_functions_and_purity() {
             .unwrap_err()
             .contains("binding functions"));
     }
-    let package = screens();
-    let mut bytes = encode(&package);
-    let offset = suffix_offset(&bytes, &package);
-    bytes[offset + 4] = 2;
-    repair_header(&mut bytes);
-    assert!(Package::from_bytes(&bytes)
+    let mut wire = sections(&screens());
+    wire.section("properties")[4] = 9;
+    assert!(Package::from_bytes(&wire.bytes())
         .unwrap_err()
-        .contains("property binding kind"));
+        .contains("invalid property binding"));
     let mut package = screens();
     package.bindings.truncate(1);
     package.bindings.extend((0..4096).map(|_| Binding {
@@ -556,21 +529,16 @@ fn progress_descriptors_and_required_value_bindings_are_verified() {
     assert!(Package::from_bytes(&encode(&package))
         .unwrap_err()
         .contains("Progress descriptor"));
-    let package = screens();
-    let mut bytes = encode(&package);
-    let count = bytes.len() - 8;
-    bytes[count..count + 2].copy_from_slice(&3u16.to_le_bytes());
-    let duplicate = bytes[bytes.len() - 3..].to_vec();
-    bytes.extend_from_slice(&duplicate);
-    repair_header(&mut bytes);
-    assert!(Package::from_bytes(&bytes)
+    let mut duplicate = sections(&screens());
+    let table = duplicate.section("progress");
+    table[..2].copy_from_slice(&3u16.to_le_bytes());
+    table.extend_from_within(5..);
+    assert!(Package::from_bytes(&duplicate.bytes())
         .unwrap_err()
         .contains("duplicate Progress"));
-    let mut bytes = encode(&package);
-    let record = bytes.len() - 3;
-    bytes[record..record + 2].copy_from_slice(&65535u16.to_le_bytes());
-    repair_header(&mut bytes);
-    assert!(Package::from_bytes(&bytes)
+    let mut unknown_widget = sections(&screens());
+    unknown_widget.section("progress")[5..7].copy_from_slice(&[255; 2]);
+    assert!(Package::from_bytes(&unknown_widget.bytes())
         .unwrap_err()
         .contains("descriptor widget"));
 }
@@ -595,7 +563,7 @@ fn progress_widgets_are_leaves_and_do_not_accept_text_bindings_or_clicks() {
     package.events[7] = Some(1);
     assert!(Package::from_bytes(&encode(&package))
         .unwrap_err()
-        .contains("click event"));
+        .contains("widget event"));
     let mut package = screens();
     package.widgets.push(widget(1, Some(7)));
     package.events.push(None);
@@ -605,9 +573,9 @@ fn progress_widgets_are_leaves_and_do_not_accept_text_bindings_or_clicks() {
 }
 
 #[test]
-fn v6_retains_embedded_assets_and_old_widget_snapshot_shapes() {
-    let legacy = mount(&fixture()).snapshot_json().unwrap();
-    assert!(!legacy.contains("\"visible\":") && !legacy.contains("\"variant\":"));
+fn embedded_assets_and_plain_widget_snapshots_survive_property_updates() {
+    let plain = mount(&fixture()).snapshot_json().unwrap();
+    assert!(!plain.contains("\"visible\":") && !plain.contains("\"variant\":"));
     let mut package = screens();
     package.widgets.push(widget(3, Some(2)));
     package.events.push(None);
@@ -632,25 +600,15 @@ fn v6_retains_embedded_assets_and_old_widget_snapshot_shapes() {
 }
 
 #[test]
-fn v6_suffix_versions_truncations_and_mutations_are_checked() {
-    let package = screens();
-    let bytes = encode(&package);
-    assert_eq!(&bytes[..8], b"UVM6\x06\x00\x06\x00");
-    let mut older = bytes[..suffix_offset(&bytes, &package)].to_vec();
-    older[3] = b'5';
-    older[4] = 5;
-    older[6] = 5;
-    repair_header(&mut older);
-    assert!(Package::from_bytes(&older)
-        .unwrap_err()
-        .contains("widget kind"));
+fn property_table_truncations_and_mutations_are_checked() {
+    let bytes = encode(&screens());
     for length in 0..bytes.len() {
         assert!(Package::from_bytes(&bytes[..length]).is_err());
     }
     for position in 16..bytes.len() {
         let mut mutated = bytes.clone();
         mutated[position] ^= 255;
-        repair_header(&mut mutated);
+        repair(&mut mutated);
         let _ = Package::from_bytes(&mutated);
     }
 }

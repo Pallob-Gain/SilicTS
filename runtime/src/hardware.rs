@@ -861,25 +861,45 @@ fn pin_json(output: &mut String, pin: Option<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests_package::{encode, sections};
 
+    /// The ES3C28P board with its display and onboard touch.
     fn hosyond() -> Hardware {
         Hardware {
             drives: Vec::new(),
             audio: None,
             board_policy: None,
-            touch: Some(Touch::new("ft6336g".into(), TouchConnection::LegacyOnboard)),
-            touch_explicit: false,
+            touch: Some(Touch::new(
+                "ft6336g".into(),
+                TouchConnection::I2c {
+                    bus: 1,
+                    address: 0x38,
+                    reset: Some(18),
+                    interrupt: Some(17),
+                },
+            )),
+            touch_explicit: true,
             target: "hosyond-esp32s3-2.8cap".into(),
             chip: "esp32s3".into(),
             revision: "1".into(),
-            buses: vec![Bus {
-                kind: 0,
-                port: 2,
-                pin_a: 12,
-                pin_b: 11,
-                pin_c: Some(13),
-                frequency: 0,
-            }],
+            buses: vec![
+                Bus {
+                    kind: 0,
+                    port: 2,
+                    pin_a: 12,
+                    pin_b: 11,
+                    pin_c: Some(13),
+                    frequency: 0,
+                },
+                Bus {
+                    kind: 1,
+                    port: 0,
+                    pin_a: 16,
+                    pin_b: 15,
+                    pin_c: None,
+                    frequency: 400_000,
+                },
+            ],
             display: Some(Display {
                 orientation: None,
                 driver: "ili9341".into(),
@@ -900,21 +920,90 @@ mod tests {
             interrupts: vec![],
         }
     }
+
+    fn without_touch() -> Hardware {
+        let mut hardware = hosyond();
+        hardware.touch = None;
+        hardware.buses.truncate(1);
+        hardware
+    }
+
+    fn desktop(display: Display) -> Hardware {
+        let mut hardware = without_touch();
+        hardware.target = "desktop".into();
+        hardware.chip = "desktop".into();
+        hardware.buses.clear();
+        hardware.display = Some(display);
+        hardware
+    }
+
+    fn virtual_display(width: usize, height: usize) -> Display {
+        Display {
+            orientation: None,
+            driver: "virtual".into(),
+            width,
+            height,
+            connection: Connection::Virtual,
+        }
+    }
+
+    fn output(pin: usize) -> Gpio {
+        Gpio {
+            pin,
+            direction: 1,
+            initial: false,
+            pull: 0,
+        }
+    }
+
+    fn turned(rotation: u16) -> DisplayOrientation {
+        DisplayOrientation {
+            rotation,
+            mirror_x: false,
+            mirror_y: false,
+            color_order: 0,
+            invert_color: false,
+        }
+    }
+
+    fn application(hardware: Hardware) -> crate::Package {
+        let mut package = crate::tests::fixture();
+        if hardware.display.is_none() {
+            package.widgets.clear();
+            package.bindings.clear();
+            package.events.clear();
+        }
+        package.hardware = Some(hardware);
+        package
+    }
+
+    fn load(hardware: Hardware) -> Result<crate::Package> {
+        crate::Package::from_bytes(&encode(&application(hardware)))
+    }
+
+    /// Load the application after replacing one encoded section.
+    fn patched(hardware: Hardware, section: &str, bytes: &[u8]) -> Result<crate::Package> {
+        let mut wire = sections(&application(hardware));
+        *wire.section(section) = bytes.to_vec();
+        crate::Package::from_bytes(&wire.bytes())
+    }
+
+    /// Both loaders must decode the same metadata.
+    fn both(hardware: Hardware) -> crate::Package {
+        let bytes = encode(&application(hardware));
+        let package = crate::Package::from_bytes(&bytes).unwrap();
+        let indexed = crate::Package::from_reader(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(package.description_json(), indexed.description_json());
+        package
+    }
+
     #[test]
-    fn hosyond_package_validator_protects_implicit_touch_and_backlight() {
-        hosyond().validate(1, 0).unwrap();
+    fn onboard_touch_and_backlight_pins_are_reserved() {
+        load(hosyond()).unwrap();
         for pin in [45, 16, 15, 18, 17] {
             let mut value = hosyond();
-            value.gpios.push(Gpio {
-                pin,
-                direction: 1,
-                initial: false,
-                pull: 0,
-            });
-            assert!(value
-                .validate(1, 0)
-                .unwrap_err()
-                .contains("multiple resources"));
+            value.gpios.push(output(pin));
+            assert!(load(value).unwrap_err().contains("multiple resources"));
         }
         let mut value = hosyond();
         value.buses.push(Bus {
@@ -925,25 +1014,23 @@ mod tests {
             pin_c: None,
             frequency: 400_000,
         });
-        assert!(value.validate(1, 0).unwrap_err().contains("dedicated I2C0"));
+        assert!(load(value).unwrap_err().contains("duplicate"));
         let mut value = hosyond();
         value.display.as_mut().unwrap().width = 241;
-        assert!(value.validate(1, 0).unwrap_err().contains("dimensions"));
+        assert!(load(value).unwrap_err().contains("dimensions"));
     }
+
     #[test]
     fn hosyond_and_reference_pin_policies_remain_distinct() {
         let mut value = hosyond();
         value.target = "uvm-esp32s3-reference".into();
-        assert!(value.validate(1, 0).unwrap_err().contains("reserved"));
+        assert!(load(value)
+            .unwrap_err()
+            .contains("GPIO 46 is unavailable, reserved"));
         for pin in [0, 4, 19, 20, 35] {
             let mut value = hosyond();
-            value.gpios.push(Gpio {
-                pin,
-                direction: 1,
-                initial: false,
-                pull: 0,
-            });
-            assert!(value.validate(1, 0).unwrap_err().contains("reserved"));
+            value.gpios.push(output(pin));
+            assert!(load(value).unwrap_err().contains("unavailable, reserved"));
         }
     }
 
@@ -964,108 +1051,11 @@ mod tests {
         bytes
     }
 
-    /// Independent fixture writer: append the successive post-UVM9 sections.
-    fn package_bytes(hardware: Hardware, version: u16, touch: &[u8]) -> Vec<u8> {
-        use crate::tests::{encode, fixture, function, instruction};
-        let mut package = fixture();
-        package.startup = Some(package.functions.len());
-        package.functions.push(function(
-            vec![instruction(0, 0, 0, 0), instruction(16, 0, 0, 0)],
-            1,
-        ));
-        package.callables = Some(vec![None; package.functions.len()]);
-        if hardware.display.is_none() {
-            package.widgets.clear();
-            package.bindings.clear();
-            package.events.clear();
-        }
-        package.hardware = Some(hardware);
-        let mut bytes = encode(&package);
-        assert_eq!(&bytes[..4], b"UVM9");
-        if version >= 10 {
-            bytes.extend_from_slice(&(package.functions.len() as u16).to_le_bytes());
-            for _ in &package.functions {
-                bytes.extend_from_slice(&[0, 0]);
-            }
-        }
-        if version >= 12 {
-            bytes.extend_from_slice(&[0; 4]);
-        }
-        if version >= 13 {
-            bytes.extend_from_slice(&(package.functions.len() as u16).to_le_bytes());
-            for _ in &package.functions {
-                bytes.extend_from_slice(&[0, 255]);
-            }
-        }
-        if version >= 15 {
-            bytes.extend_from_slice(&[0; 2]);
-        }
-        if version >= 16 {
-            bytes.extend_from_slice(touch);
-        }
-        let magic: &[u8] = match version {
-            9 => b"UVM9",
-            15 => b"UVMF",
-            16 => b"UVMG",
-            _ => panic!("unsupported test version"),
-        };
-        bytes[..4].copy_from_slice(magic);
-        bytes[4..6].copy_from_slice(&version.to_le_bytes());
-        bytes[6..8].copy_from_slice(&version.to_le_bytes());
-        let length = bytes.len() - 16;
-        let checksum = crate::crc32(&bytes[16..]);
-        bytes[8..12].copy_from_slice(&(length as u32).to_le_bytes());
-        bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
-        bytes
-    }
-
     #[test]
-    fn legacy_packages_resolve_implicit_touch_without_changing_bus_metadata() {
-        for version in [9, 15] {
-            let package =
-                crate::Package::from_bytes(&package_bytes(hosyond(), version, &[])).unwrap();
-            let hardware = package.hardware().unwrap();
-            assert!(!hardware.touch_explicit);
-            assert_eq!(hardware.buses.len(), 1);
-            let touch = hardware.resolved_touch().unwrap().unwrap();
-            assert_eq!(
-                (
-                    touch.bus.port,
-                    touch.bus.pin_a,
-                    touch.bus.pin_b,
-                    touch.bus.frequency
-                ),
-                (0, 16, 15, 400_000)
-            );
-            assert_eq!(
-                (touch.address, touch.reset, touch.interrupt),
-                (0x38, Some(18), Some(17))
-            );
-            assert!(!package.description_json().contains("\"touch\":"));
-        }
-    }
-
-    #[test]
-    fn v16_disabled_touch_releases_auxiliaries_but_preserves_backlight_and_injected_clicks() {
-        let mut hardware = hosyond();
-        hardware.gpios.push(Gpio {
-            pin: 18,
-            direction: 1,
-            initial: false,
-            pull: 0,
-        });
-        hardware.buses.push(Bus {
-            kind: 1,
-            port: 0,
-            pin_a: 16,
-            pin_b: 15,
-            pin_c: None,
-            frequency: 400_000,
-        });
-        assert!(crate::Package::from_bytes(&package_bytes(hardware.clone(), 15, &[])).is_err());
-        let bytes = package_bytes(hardware.clone(), 16, &[0]);
-        let package = crate::Package::from_bytes(&bytes).unwrap();
-        assert!(package.hardware().unwrap().touch_explicit);
+    fn disabled_touch_releases_auxiliaries_but_preserves_backlight_and_injected_clicks() {
+        let mut hardware = without_touch();
+        hardware.gpios.push(output(18));
+        let package = load(hardware.clone()).unwrap();
         assert!(package
             .hardware()
             .unwrap()
@@ -1077,32 +1067,25 @@ mod tests {
         runtime.command("click 2").unwrap();
         assert_eq!(runtime.widgets[1].text, "Count: 1");
         hardware.gpios[0].pin = 45;
-        assert!(
-            crate::Package::from_bytes(&package_bytes(hardware, 16, &[0]))
-                .unwrap_err()
-                .contains("multiple resources")
-        );
+        assert!(load(hardware).unwrap_err().contains("multiple resources"));
     }
 
     #[test]
-    fn v16_touch_descriptor_roundtrips_in_memory_and_indexed_loaders() {
+    fn touch_descriptor_roundtrips_in_memory_and_indexed_loaders() {
         let mut hardware = hosyond();
-        hardware.buses.push(Bus {
+        hardware.buses[1] = Bus {
             kind: 1,
             port: 1,
             pin_a: 2,
             pin_b: 14,
             pin_c: None,
             frequency: 100_000,
-        });
-        let bytes = package_bytes(
-            hardware,
-            16,
-            &touch_bytes("ft6336g", Some((1, 0x38, None, Some(17)))),
-        );
-        let package = crate::Package::from_bytes(&bytes).unwrap();
-        let indexed = crate::Package::from_reader(std::io::Cursor::new(bytes)).unwrap();
-        assert_eq!(package.description_json(), indexed.description_json());
+        };
+        if let TouchConnection::I2c { reset, .. } = &mut hardware.touch.as_mut().unwrap().connection
+        {
+            *reset = None;
+        }
+        let package = both(hardware);
         let touch = package
             .hardware()
             .unwrap()
@@ -1120,12 +1103,9 @@ mod tests {
         );
         assert_eq!((touch.reset, touch.interrupt), (None, Some(17)));
         assert!(package.description_json().contains("\"touch\":{\"driver\":\"ft6336g\",\"connection\":{\"kind\":\"i2c\",\"bus\":1,\"address\":56,\"reset\":null,\"interrupt\":17}}"));
-        let mut desktop = hosyond();
-        desktop.target = "desktop".into();
-        desktop.chip = "desktop".into();
-        let package =
-            crate::Package::from_bytes(&package_bytes(desktop, 16, &touch_bytes("virtual", None)))
-                .unwrap();
+        let mut simulated = desktop(virtual_display(240, 320));
+        simulated.touch = Some(Touch::new("virtual".into(), TouchConnection::Virtual));
+        let package = load(simulated).unwrap();
         assert!(package
             .hardware()
             .unwrap()
@@ -1138,16 +1118,7 @@ mod tests {
     }
 
     #[test]
-    fn v16_touch_rejects_malformed_descriptors_and_resource_conflicts() {
-        let mut hardware = hosyond();
-        hardware.buses.push(Bus {
-            kind: 1,
-            port: 0,
-            pin_a: 16,
-            pin_b: 15,
-            pin_c: None,
-            frequency: 400_000,
-        });
+    fn touch_rejects_malformed_descriptors_and_resource_conflicts() {
         for touch in [
             vec![],
             vec![2],
@@ -1164,145 +1135,30 @@ mod tests {
             vec![1, 0, 0, 0, 0, 2],
         ] {
             assert!(
-                crate::Package::from_bytes(&package_bytes(hardware.clone(), 16, &touch)).is_err(),
+                patched(hosyond(), "touch", &touch).is_err(),
                 "accepted malformed touch: {touch:?}"
             );
         }
         let valid = touch_bytes("ft6336g", Some((1, 0x38, None, None)));
-        hardware.buses[1].frequency = 400_001;
-        assert!(
-            crate::Package::from_bytes(&package_bytes(hardware, 16, &valid))
-                .unwrap_err()
-                .contains("400000")
-        );
+        patched(hosyond(), "touch", &valid).unwrap();
+        let mut fast = hosyond();
+        fast.buses[1].frequency = 400_001;
+        assert!(load(fast).unwrap_err().contains("touch I2C"));
         let mut small = hosyond();
         small.target = "desktop".into();
         small.chip = "desktop".into();
-        small.display = Some(Display {
-            orientation: None,
-            driver: "virtual".into(),
-            width: 128,
-            height: 64,
-            connection: Connection::Virtual,
-        });
-        small.buses.push(Bus {
-            kind: 1,
-            port: 0,
-            pin_a: 16,
-            pin_b: 15,
-            pin_c: None,
-            frequency: 400_000,
-        });
-        assert!(
-            crate::Package::from_bytes(&package_bytes(small, 16, &valid))
-                .unwrap_err()
-                .contains("240x320")
-        );
+        small.display = Some(virtual_display(128, 64));
+        assert!(load(small).unwrap_err().contains("geometry"));
         let mut no_display = hosyond();
         no_display.display = None;
-        no_display.touch = Some(Touch::new("virtual".into(), TouchConnection::Virtual));
-        assert!(no_display
-            .validate(0, 0)
-            .unwrap_err()
-            .contains("requires a display"));
-    }
-
-    fn orientation_bytes(
-        rotation: u16,
-        mirror_x: u8,
-        mirror_y: u8,
-        color: u8,
-        invert: u8,
-    ) -> Vec<u8> {
-        let [lo, hi] = rotation.to_le_bytes();
-        vec![1, lo, hi, mirror_x, mirror_y, color, invert]
-    }
-
-    fn oriented_package_bytes(hardware: Hardware, orientation: &[u8]) -> Vec<u8> {
-        let mut bytes = package_bytes(hardware, 16, &[0]);
-        bytes.extend_from_slice(orientation);
-        bytes[..4].copy_from_slice(b"UVMH");
-        bytes[4..6].copy_from_slice(&17_u16.to_le_bytes());
-        bytes[6..8].copy_from_slice(&17_u16.to_le_bytes());
-        let length = bytes.len() - 16;
-        let checksum = crate::crc32(&bytes[16..]);
-        bytes[8..12].copy_from_slice(&(length as u32).to_le_bytes());
-        bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
-        bytes
-    }
-
-    fn calibration_hardware() -> Hardware {
-        let mut hardware = hosyond();
-        hardware.buses.push(Bus {
-            kind: 1,
-            port: 0,
-            pin_a: 16,
-            pin_b: 15,
-            pin_c: None,
-            frequency: 400_000,
-        });
-        hardware
-    }
-
-    /// Independent UVM17..20 suffix writer. Deliberately accepts malformed
-    /// calibration bytes so parser tests can keep payload length/CRC valid.
-    fn calibrated_package_bytes(
-        hardware: Hardware,
-        version: u16,
-        touch: &[u8],
-        calibration: &[u8],
-    ) -> Vec<u8> {
-        let orientation = hardware.display.as_ref().map(|display| {
-            display.orientation.unwrap_or(DisplayOrientation {
-                rotation: if display.width > display.height {
-                    90
-                } else {
-                    0
-                },
-                mirror_x: false,
-                mirror_y: false,
-                color_order: 0,
-                invert_color: false,
-            })
-        });
-        let mut bytes = package_bytes(hardware, 16, touch);
-        if let Some(orientation) = orientation {
-            bytes.extend_from_slice(&orientation_bytes(
-                orientation.rotation,
-                u8::from(orientation.mirror_x),
-                u8::from(orientation.mirror_y),
-                orientation.color_order,
-                u8::from(orientation.invert_color),
-            ));
-        } else {
-            bytes.push(0);
-        }
-        if version >= 19 {
-            bytes.extend_from_slice(&[0, 0]); // No native widget descriptors.
-        }
-        bytes.extend_from_slice(calibration);
-        bytes[..4].copy_from_slice(match version {
-            17 => b"UVMH",
-            18 => b"UVMI",
-            19 => b"UVMJ",
-            20 => b"UVMK",
-            _ => panic!("unsupported calibration test version"),
-        });
-        bytes[4..6].copy_from_slice(&version.to_le_bytes());
-        bytes[6..8].copy_from_slice(&version.to_le_bytes());
-        let length = bytes.len() - 16;
-        let checksum = crate::crc32(&bytes[16..]);
-        bytes[8..12].copy_from_slice(&(length as u32).to_le_bytes());
-        bytes[12..16].copy_from_slice(&checksum.to_le_bytes());
-        bytes
+        assert!(load(no_display).unwrap_err().contains("requires a display"));
     }
 
     #[test]
-    fn v20_touch_calibration_roundtrips_all_flags_and_display_rotations() {
-        let touch = touch_bytes("ft6336g", Some((1, 0x38, Some(18), Some(17))));
+    fn touch_calibration_roundtrips_all_flags_and_display_rotations() {
         for rotation in [0, 90, 180, 270] {
             for flags in 0..8_u8 {
-                let mut hardware = calibration_hardware();
+                let mut hardware = hosyond();
                 let display = hardware.display.as_mut().unwrap();
                 if matches!(rotation, 90 | 270) {
                     (display.width, display.height) = (320, 240);
@@ -1314,15 +1170,13 @@ mod tests {
                     color_order: 1,
                     invert_color: true,
                 });
-                let bytes = calibrated_package_bytes(hardware, 20, &touch, &[flags]);
-                let package = crate::Package::from_bytes(&bytes).unwrap();
-                let indexed = crate::Package::from_reader(std::io::Cursor::new(bytes)).unwrap();
-                assert_eq!(package.description_json(), indexed.description_json());
                 let expected = (flags != 0).then_some(TouchOrientation {
                     mirror_x: flags & 1 != 0,
                     mirror_y: flags & 2 != 0,
                     swap_xy: flags & 4 != 0,
                 });
+                hardware.touch.as_mut().unwrap().orientation = expected;
+                let package = both(hardware);
                 let hardware = package.hardware().unwrap();
                 assert_eq!(hardware.touch.as_ref().unwrap().orientation, expected);
                 assert_eq!(
@@ -1339,9 +1193,9 @@ mod tests {
                         .rotation,
                     rotation
                 );
+                let description = package.description_json();
                 let mut runtime = crate::Runtime::new(package, 100).unwrap();
                 let snapshot = runtime.snapshot_json().unwrap();
-                let description = indexed.description_json();
                 if let Some(orientation) = expected {
                     let json = format!(
                         "\"orientation\":{{\"mirrorX\":{},\"mirrorY\":{},\"swapXY\":{}}}",
@@ -1360,128 +1214,26 @@ mod tests {
     }
 
     #[test]
-    fn v20_touch_calibration_rejects_bad_headers_reserved_flags_and_tail() {
-        let touch = touch_bytes("ft6336g", Some((1, 0x38, None, None)));
+    fn touch_calibration_rejects_reserved_flags_and_needs_physical_touch() {
         for flags in [8, 16, 32, 64, 128, 255] {
-            let bytes = calibrated_package_bytes(calibration_hardware(), 20, &touch, &[flags]);
-            assert!(crate::Package::from_bytes(&bytes)
+            assert!(patched(hosyond(), "calibration", &[flags])
                 .unwrap_err()
                 .contains("reserved flags"));
-            assert!(crate::Package::from_reader(std::io::Cursor::new(bytes)).is_err());
         }
-        for (tail, error) in [(&[][..], "truncated"), (&[1, 0][..], "trailing")] {
-            let bytes = calibrated_package_bytes(calibration_hardware(), 20, &touch, tail);
-            assert!(crate::Package::from_bytes(&bytes)
-                .unwrap_err()
-                .contains(error));
-            assert!(crate::Package::from_reader(std::io::Cursor::new(bytes)).is_err());
-        }
-        let bytes = calibrated_package_bytes(calibration_hardware(), 20, &touch, &[1]);
-        for index in [3, 4, 6] {
-            let mut bad = bytes.clone();
-            bad[index] = if index == 3 { b'J' } else { 19 };
-            assert!(crate::Package::from_bytes(&bad)
-                .unwrap_err()
-                .contains("version"));
-        }
-        let mut truncated = bytes.clone();
-        truncated.pop();
-        assert!(crate::Package::from_bytes(&truncated)
-            .unwrap_err()
-            .contains("truncated"));
-        let mut corrupt = bytes;
-        *corrupt.last_mut().unwrap() ^= 1;
-        assert!(crate::Package::from_bytes(&corrupt)
-            .unwrap_err()
-            .contains("checksum"));
-    }
-
-    #[test]
-    fn v20_touch_calibration_requires_physical_touch_but_zero_preserves_old_metadata() {
-        let touch = touch_bytes("ft6336g", Some((1, 0x38, None, None)));
-        for version in [17, 18, 19] {
-            let old = crate::Package::from_bytes(&calibrated_package_bytes(
-                calibration_hardware(),
-                version,
-                &touch,
-                &[],
-            ))
-            .unwrap();
-            let zero = crate::Package::from_bytes(&calibrated_package_bytes(
-                calibration_hardware(),
-                20,
-                &touch,
-                &[0],
-            ))
-            .unwrap();
-            assert_eq!(old.description_json(), zero.description_json());
-            assert_eq!(
-                old.hardware()
-                    .unwrap()
-                    .resolved_touch()
-                    .unwrap()
-                    .unwrap()
-                    .orientation,
-                None
-            );
-            assert!(crate::Package::from_bytes(&calibrated_package_bytes(
-                calibration_hardware(),
-                version,
-                &touch,
-                &[1],
-            ))
-            .unwrap_err()
-            .contains("trailing"));
-        }
-        let mut desktop = calibration_hardware();
-        desktop.target = "desktop".into();
-        desktop.chip = "desktop".into();
-        let virtual_touch = touch_bytes("virtual", None);
-        let mut headless = calibration_hardware();
+        let mut simulated = desktop(virtual_display(240, 320));
+        simulated.touch = Some(Touch::new("virtual".into(), TouchConnection::Virtual));
+        let mut headless = without_touch();
         headless.display = None;
-        for (hardware, touch) in [
-            (calibration_hardware(), vec![0]),
-            (desktop, virtual_touch),
-            (headless, vec![0]),
-        ] {
-            let zero = crate::Package::from_bytes(&calibrated_package_bytes(
-                hardware.clone(),
-                20,
-                &touch,
-                &[0],
-            ))
-            .unwrap();
-            let old = crate::Package::from_bytes(&calibrated_package_bytes(
-                hardware.clone(),
-                19,
-                &touch,
-                &[],
-            ))
-            .unwrap();
-            assert_eq!(zero.description_json(), old.description_json());
-            assert!(crate::Package::from_bytes(&calibrated_package_bytes(
-                hardware,
-                20,
-                &touch,
-                &[1],
-            ))
-            .unwrap_err()
-            .contains("requires physical FT6336G"));
+        for hardware in [without_touch(), simulated, headless] {
+            patched(hardware.clone(), "calibration", &[0]).unwrap();
+            assert!(patched(hardware, "calibration", &[1])
+                .unwrap_err()
+                .contains("requires physical I2C touch"));
         }
-        let mut legacy = hosyond();
-        legacy.touch.as_mut().unwrap().orientation = Some(TouchOrientation {
-            mirror_x: true,
-            mirror_y: false,
-            swap_xy: false,
-        });
-        assert!(legacy
-            .validate(3, 3)
-            .unwrap_err()
-            .contains("requires physical FT6336G"));
     }
 
     #[test]
-    fn v20_touch_calibration_reaches_platform_and_survives_reset_with_cleanup() {
+    fn touch_calibration_reaches_platform_and_survives_reset_with_cleanup() {
         use crate::platform::PlatformHardware;
         use std::{cell::RefCell, rc::Rc};
         #[derive(Default)]
@@ -1520,14 +1272,9 @@ mod tests {
             mirror_y: true,
             swap_xy: true,
         });
-        let touch = touch_bytes("ft6336g", Some((1, 0x38, Some(18), Some(17))));
-        let package = crate::Package::from_bytes(&calibrated_package_bytes(
-            calibration_hardware(),
-            20,
-            &touch,
-            &[7],
-        ))
-        .unwrap();
+        let mut hardware = hosyond();
+        hardware.touch.as_mut().unwrap().orientation = expected;
+        let package = load(hardware).unwrap();
         let observed = Rc::new(RefCell::new(Observations::default()));
         let mut runtime =
             crate::Runtime::new_platform(package, 100, None, Box::new(Host(observed.clone())))
@@ -1557,44 +1304,25 @@ mod tests {
     }
 
     #[test]
-    fn v17_orientation_roundtrips_every_quarter_turn_and_flag_in_both_loaders() {
+    fn orientation_roundtrips_every_quarter_turn_and_flag_in_both_loaders() {
         for rotation in [0, 90, 180, 270] {
             for flags in 0..16_u8 {
                 let mut hardware = hosyond();
                 let display = hardware.display.as_mut().unwrap();
                 if matches!(rotation, 90 | 270) {
-                    display.width = 320;
-                    display.height = 240;
+                    (display.width, display.height) = (320, 240);
                 }
-                let encoded = orientation_bytes(
+                let orientation = DisplayOrientation {
                     rotation,
-                    flags & 1,
-                    (flags >> 1) & 1,
-                    (flags >> 2) & 1,
-                    (flags >> 3) & 1,
-                );
-                let bytes = oriented_package_bytes(hardware, &encoded);
-                let package = crate::Package::from_bytes(&bytes).unwrap();
-                let indexed = crate::Package::from_reader(std::io::Cursor::new(bytes)).unwrap();
-                assert_eq!(package.description_json(), indexed.description_json());
-                let orientation = package
-                    .hardware()
-                    .unwrap()
-                    .display
-                    .as_ref()
-                    .unwrap()
-                    .orientation
-                    .unwrap();
-                assert_eq!(
-                    orientation,
-                    DisplayOrientation {
-                        rotation,
-                        mirror_x: flags & 1 != 0,
-                        mirror_y: flags & 2 != 0,
-                        color_order: (flags >> 2) & 1,
-                        invert_color: flags & 8 != 0,
-                    }
-                );
+                    mirror_x: flags & 1 != 0,
+                    mirror_y: flags & 2 != 0,
+                    color_order: (flags >> 2) & 1,
+                    invert_color: flags & 8 != 0,
+                };
+                display.orientation = Some(orientation);
+                let package = both(hardware);
+                let display = package.hardware().unwrap().display.as_ref().unwrap();
+                assert_eq!(display.orientation, Some(orientation));
                 let json = package.description_json();
                 assert!(json.contains(&format!("\"rotation\":{rotation},\"mirrorX\":{},\"mirrorY\":{},\"colorOrder\":\"{}\",\"invertColor\":{}",
                     orientation.mirror_x, orientation.mirror_y, if orientation.color_order == 0 { "rgb" } else { "bgr" }, orientation.invert_color)));
@@ -1603,91 +1331,51 @@ mod tests {
     }
 
     #[test]
-    fn v17_rejects_malformed_orientation_presence_rotation_flags_and_tail() {
-        let valid = orientation_bytes(0, 0, 0, 0, 0);
-        for length in 0..valid.len() {
-            assert!(crate::Package::from_bytes(&oriented_package_bytes(
-                hosyond(),
-                &valid[..length]
-            ))
-            .is_err());
+    fn malformed_orientation_presence_rotation_and_flags_are_rejected() {
+        fn orientation_bytes(rotation: u16) -> Vec<u8> {
+            let [lo, hi] = rotation.to_le_bytes();
+            vec![1, lo, hi, 0, 0, 0, 0]
         }
+        let valid = orientation_bytes(0);
+        patched(hosyond(), "display", &valid).unwrap();
         for bytes in [
             vec![0],
             vec![2],
             vec![255],
-            orientation_bytes(1, 0, 0, 0, 0),
-            orientation_bytes(360, 0, 0, 0, 0),
+            orientation_bytes(1),
+            orientation_bytes(360),
         ] {
-            assert!(
-                crate::Package::from_bytes(&oriented_package_bytes(hosyond(), &bytes)).is_err()
-            );
+            assert!(patched(hosyond(), "display", &bytes).is_err());
         }
         for index in 3..7 {
             for invalid in [2, 255] {
                 let mut bytes = valid.clone();
                 bytes[index] = invalid;
-                assert!(
-                    crate::Package::from_bytes(&oriented_package_bytes(hosyond(), &bytes)).is_err()
-                );
+                assert!(patched(hosyond(), "display", &bytes).is_err());
             }
         }
-        let mut extra = valid.clone();
-        extra.push(0);
-        assert!(
-            crate::Package::from_bytes(&oriented_package_bytes(hosyond(), &extra))
-                .unwrap_err()
-                .contains("trailing")
-        );
-        let mut headless = hosyond();
+        let mut headless = without_touch();
         headless.display = None;
-        let package =
-            crate::Package::from_bytes(&oriented_package_bytes(headless.clone(), &[0])).unwrap();
+        let package = load(headless.clone()).unwrap();
         assert!(package.hardware().unwrap().display.is_none());
-        assert!(
-            crate::Package::from_bytes(&oriented_package_bytes(headless, &valid))
-                .unwrap_err()
-                .contains("presence")
-        );
+        assert!(patched(headless, "display", &valid)
+            .unwrap_err()
+            .contains("presence"));
     }
 
     #[test]
-    fn v17_rotation_checks_driver_geometry_while_legacy_orientation_remains_absent() {
+    fn rotation_checks_driver_geometry() {
         for rotation in [0, 90, 180, 270] {
             let swapped = matches!(rotation, 90 | 270);
+            let accepts = |mut hardware: Hardware| {
+                hardware.display.as_mut().unwrap().orientation = Some(turned(rotation));
+                load(hardware).is_ok()
+            };
             for (width, height) in [(240, 320), (320, 240)] {
                 let mut hardware = hosyond();
-                hardware.display.as_mut().unwrap().width = width;
-                hardware.display.as_mut().unwrap().height = height;
-                for version in [9, 15, 16] {
-                    let package =
-                        crate::Package::from_bytes(&package_bytes(hardware.clone(), version, &[0]))
-                            .unwrap();
-                    assert!(package
-                        .hardware()
-                        .unwrap()
-                        .display
-                        .as_ref()
-                        .unwrap()
-                        .orientation
-                        .is_none());
-                    let json = package.description_json();
-                    for field in [
-                        "rotation",
-                        "mirrorX",
-                        "mirrorY",
-                        "colorOrder",
-                        "invertColor",
-                    ] {
-                        assert!(!json.contains(&format!("\"{field}\":")));
-                    }
-                }
-                let bytes =
-                    oriented_package_bytes(hardware, &orientation_bytes(rotation, 0, 0, 0, 0));
-                assert_eq!(
-                    crate::Package::from_bytes(&bytes).is_ok(),
-                    (width > height) == swapped
-                );
+                let display = hardware.display.as_mut().unwrap();
+                (display.width, display.height) = (width, height);
+                assert_eq!(accepts(hardware), (width > height) == swapped);
             }
             for (width, height) in [
                 (1, 1),
@@ -1697,37 +1385,18 @@ mod tests {
                 (241, 239),
                 (239, 241),
             ] {
-                let mut hardware = hosyond();
+                let mut hardware = without_touch();
                 let display = hardware.display.as_mut().unwrap();
                 display.driver = "st7789".into();
-                display.width = width;
-                display.height = height;
+                (display.width, display.height) = (width, height);
                 let expected = if swapped {
                     width <= 320 && height <= 240
                 } else {
                     width <= 240 && height <= 320
                 };
-                assert_eq!(
-                    crate::Package::from_bytes(&oriented_package_bytes(
-                        hardware,
-                        &orientation_bytes(rotation, 0, 0, 0, 0)
-                    ))
-                    .is_ok(),
-                    expected
-                );
+                assert_eq!(accepts(hardware), expected);
             }
-            let mut oled = hosyond();
-            oled.target = "desktop".into();
-            oled.chip = "desktop".into();
-            oled.buses = vec![Bus {
-                kind: 1,
-                port: 0,
-                pin_a: 4,
-                pin_b: 5,
-                pin_c: None,
-                frequency: 400_000,
-            }];
-            oled.display = Some(Display {
+            let mut oled = desktop(Display {
                 driver: "ssd1306".into(),
                 width: 128,
                 height: 64,
@@ -1738,30 +1407,16 @@ mod tests {
                 },
                 orientation: None,
             });
-            assert_eq!(
-                crate::Package::from_bytes(&oriented_package_bytes(
-                    oled,
-                    &orientation_bytes(rotation, 0, 0, 0, 0)
-                ))
-                .is_ok(),
-                !swapped
-            );
-            let mut virtual_display = hosyond();
-            virtual_display.target = "desktop".into();
-            virtual_display.chip = "desktop".into();
-            virtual_display.buses.clear();
-            virtual_display.display = Some(Display {
-                driver: "virtual".into(),
-                width: 800,
-                height: 480,
-                connection: Connection::Virtual,
-                orientation: None,
+            oled.buses.push(Bus {
+                kind: 1,
+                port: 0,
+                pin_a: 4,
+                pin_b: 5,
+                pin_c: None,
+                frequency: 400_000,
             });
-            crate::Package::from_bytes(&oriented_package_bytes(
-                virtual_display,
-                &orientation_bytes(rotation, 1, 1, 1, 1),
-            ))
-            .unwrap();
+            assert_eq!(accepts(oled), !swapped);
+            assert!(accepts(desktop(virtual_display(800, 480))));
         }
     }
 }

@@ -157,6 +157,50 @@ pub(super) fn read(
     Ok(())
 }
 
+/// Encode the section `read` accepts for these functions. The claims of code
+/// that is not `proven` are opaque: its loader reports the code error first.
+#[cfg(all(test, not(target_os = "espidf")))]
+pub(super) fn contracts(
+    functions: &[Function],
+    constants: &[crate::Value],
+    external: impl IntoIterator<Item = usize>,
+    proven: bool,
+) -> Vec<u8> {
+    let facts = if proven {
+        verify::derive_program(functions, constants, external).ok()
+    } else {
+        None
+    };
+    let heap = functions
+        .iter()
+        .flat_map(|function| &function.code)
+        .any(|op| matches!(op.opcode, 72..=74));
+    let features = TYPED | CONTRACTS | if heap { HEAP } else { 0 };
+    let mut out = (features as u32).to_le_bytes().to_vec();
+    let mut word = |value: usize| out.extend_from_slice(&(value as u16).to_le_bytes());
+    word(functions.len());
+    for (id, function) in functions.iter().enumerate() {
+        word(function.registers);
+        for slot in 0..function.registers {
+            word(
+                facts
+                    .as_ref()
+                    .map_or(0, |facts| facts[id].1[slot].wire_id()),
+            );
+        }
+    }
+    for (id, function) in functions.iter().enumerate() {
+        let flags = MAY_FAIL | u8::from(function.is_async) | (u8::from(function.is_generator) << 1);
+        word(function.arity | usize::from(flags) << 8);
+        let signature = facts.as_ref().map(|facts| &facts[id].0);
+        word(signature.map_or(0, |signature| signature.result.wire_id()));
+        for slot in 0..function.arity {
+            word(signature.map_or(0, |signature| signature.inputs[slot].wire_id()));
+        }
+    }
+    out
+}
+
 // Operands have been checked. Every cycle must encounter a POLL, so a linear
 // longest-path pass over forward edges suffices. An exception settles work
 // before entering the handler. Examine disconnected code as well.
