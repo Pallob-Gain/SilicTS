@@ -206,3 +206,24 @@ for (let seed = 1; seed <= 4; seed++) test(`random methods agree on every field,
 	const source = program(seed * 6271, 3), logs = model(source);
 	return compareTyped(t, source, logs, () => {}, undefined, result => compareCountdown(result, logs));
 });
+
+// Three buffers fit in the storage quota, six do not. The expanded body must
+// release its own before the next round, as a return would.
+test('an expanded method releases its buffers before the next round', { timeout: 600000 }, t => compareTyped(t, `
+	class Codec {
+		total: i32 = 0;
+		constructor(public size: i32) {}
+		frame(seed: i32): i32 {
+			const a = new Uint8Array(this.size); a[0] = u8.wrap(seed); this.total += a[0];
+			const b = new Uint8Array(this.size); b[0] = u8.wrap(seed); this.total += b[0];
+			const c = new Uint8Array(this.size); c[0] = u8.wrap(seed); this.total += c[0];
+			return a.length + b.length + c.length;
+		}
+	}
+	function run(n: i32): i32 {
+		const codec = new Codec(1000000);
+		let sum = 0;
+		for (let i = 0; i < n; i++) sum += codec.frame(i);
+		return sum + codec.total;
+	}
+	console.log(run(6));`, ['18000045'], () => {}));
