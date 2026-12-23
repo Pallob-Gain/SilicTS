@@ -4299,7 +4299,7 @@ pub(super) fn emit(
         refs::Staged::default()
     };
     staged.entry(out);
-    constructors.plan_runs(program, function, analysis, &sites, dirty_at, &arithmetic);
+    constructors.plan_runs(program, function, analysis, &sites, dirty_at, &arithmetic, (&captured, native_layout));
     // Bound expansion across repeated call sites as well as per projection.
     let mut alias_budget = 256;
     let needs_depth = function.blocks.iter().enumerate().any(|(pc, block)| {

@@ -108,6 +108,36 @@ run(100);
 	});
 });
 
+// Other closures assign the variables, so each loop accesses the variables themselves.
+test('a full page reads and writes captured variables in the order of its records', { timeout: 300000 }, async t => {
+	await compareTyped(t, `
+class P { x: int; y: f64; on: boolean; constructor(x: int, y: f64, on: boolean) { this.x = x; this.y = y; this.on = on; } }
+const list: P[] = [];
+for (let i: int = 0; i < 40; i++) list.push(new P(0, 0, false));
+let scale: int = 1, seed: int = 7, shift: f64 = 0.5, odd: boolean = false;
+function change(): void { scale += 2; shift *= -3; odd = !odd; }
+function show(name: string): void {
+	let x: int = 0, y: f64 = 0, on: int = 0;
+	for (let i: int = 0; i < list.length; i++) { const p = list[i]; x = (x * 31 + p.x) & 0xffffff; y += p.y * i; if (p.on) on += i; }
+	console.log(name, x, y, on, seed, odd);
+}
+function reads(count: int): void { for (let i: int = 0; i < count; i++) list[i] = new P(i * scale, shift, odd); }
+function writes(count: int): void {
+	for (let i: int = 0; i < count; i++) {
+		seed = (seed * 109 + 853) & 0xfff;
+		list[i] = new P(seed, shift, odd);
+		odd = seed > 2000;
+	}
+}
+reads(40); show('reads');
+change(); reads(33); show('reads');
+writes(40); show('writes');
+change(); writes(21); show('writes');
+`, ['reads 981012 390 0 7 false', 'reads 13357044 -666 528 7 true', 'writes 2214548 -1170 389 1279 false', 'writes 9887420 90 343 1876 false'], ir => {
+		assert.equal(runs(ir), 2, 'reads and writes');
+	});
+});
+
 test('a page never crosses an effect, a trap or a loop it cannot count', { timeout: 300000 }, async t => {
 	await compareTyped(t, `
 class P { x: int; y: int; constructor(x: int, y: int) { this.x = x; this.y = y; } }

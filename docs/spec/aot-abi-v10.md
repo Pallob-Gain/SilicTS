@@ -145,7 +145,8 @@ or observable boundary. The pointer expires after initialization.
 The compiler proves a single-entry, ascending signed 32-bit loop with a
 stable target and bound and a step of one. Everything else in the loop is
 native scalar work which cannot trap. It may compute any scalar field
-value, and it may carry a local from one record to the next. The group
+value, and it may carry a local from one record to the next. It may also
+access [captured variables](#captured-variables) inline. The group
 repeats this work for each record in its original order, so every local
 has its ordinary value afterwards. Calls, managed reads, checked division,
 checked conversions, inner branches, catches, extra releases and interior
