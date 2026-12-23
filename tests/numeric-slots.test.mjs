@@ -80,6 +80,44 @@ test('a case literal takes the width of the switch value', t => compareTyped(t, 
 	row.n = 1;
 `, ['tenth minus three huge none tenth tenth large', 'most wide wide low byte seven', 'tenthtextabsentnone', 'field', 'slot'], () => {}));
 
+test('a conditional literal and the literal value of a switch take the width of the other side', t => compareTyped(t, `
+	const hit = (x: f64, first: boolean): string => {
+		let text = '';
+		text += x === (first ? 0.1 : 0.2); text += (first ? 0.1 : 0.2) == x; text += x < (first ? 0.1 : 0.2);
+		text += x * (first ? 0.1 : first === false ? 0.2 : 7);
+		switch (0.1) { case x: text += ' hit'; break; default: text += ' miss'; }
+		switch (first ? 0.1 : 0.2) { case x: text += ' hit'; break; default: text += ' miss'; }
+		switch (x) { case first ? 0.1 : 0.2: text += ' hit'; break; default: text += ' miss'; }
+		return text;
+	};
+	const single = (x: f32): string => { switch (0.1) { case x: return 'hit'; default: return 'miss'; } };
+	const part = (x: int): f64 => x * (x > 1 ? 0.5 : 0.25);
+	console.log(hit(0.1, true));
+	console.log(hit(0.2, false));
+	console.log(single(0.1) + ' ' + single(0.2) + ' ' + part(3));
+`, ['truetruefalse0.010000000000000002 hit hit hit', 'truetruefalse0.04000000000000001 miss hit hit', 'hit miss 1.5'], () => {}));
+
+test('a union of literals stores all its values in one type', t => compareTyped(t, `
+	type Gain = 0.5 | 5;
+	class Mixer { constructor(public gain: Gain) {} set(gain: Gain): f64 { return gain / 2 + this.gain / 2; } }
+	function pick(high: boolean): Gain { if (high) return 5; return 0.5; }
+	function half(gain: Gain): f64 { return gain === 5 ? 2.5 : gain / 2; }
+	function large(x: 1 | 4000000000): boolean { return x === 1; }
+	function optional(gain: Gain = 5, more?: Gain): f64 { return gain / 2 + (more ?? 0); }
+	const mixer = new Mixer(5), list: Gain[] = [5, 0.5];
+	list.push(5);
+	const next: Gain = pick(true);
+	console.log([half(5), half(0.5), pick(true) / 2, pick(false) / 2, next / 2, mixer.set(5), mixer.gain / 2, list[2]! / 2].join(' '));
+	console.log([large(1), large(4000000000), optional(), optional(0.5, 5), list.includes(5)].join(' '));
+	function each(use: (gain: Gain) => void): void { use(5); use(0.5); }
+	each((gain: Gain) => { console.log(String(gain === 5) + gain); });
+`, ['2.5 0.25 2.5 0.25 2.5 5 2.5 2.5', 'true false 2.5 5.25 true', 'true5', 'false0.5'], () => {}));
+
+test('a literal switch value needs one floating type for its cases', () => {
+	assert.throws(() => compileSource("const f = (x: f32, y: f64): string => { switch (0.1) { case x: return 'x'; case y: return 'y'; default: return ''; } }; console.log(f(0.1, 0.1));",
+		{ fileName: 'main.ts' }), /The cases have different floating types/);
+});
+
 test('an equality test that can never hold for an unknown width is a compile error', () => {
 	const compile = source => compileSource(`${values} row.n = 1; const at: int = seven - 6, slots: [int, u64] = [7, most], map = new Map<int, f64>([[1, 0.1]]);
 		function duo<A, B>(a: A, b: B): [A, B] { const made: [A, B] = [a, b]; return made; }
