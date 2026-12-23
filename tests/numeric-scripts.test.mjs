@@ -214,6 +214,33 @@ const modules = [
 		[T + 'async function f(a) { let t = 0; for await (const n of a.map(async s => s.length)) t += n / 2; for await (const n of [Promise.resolve(a.length)]) t += n / 4; return t; }',
 			"await f(['abc', 'de'])"],
 	]],
+	['literals in generic calls', [
+		[S + 'function f(s) { return [JSON.stringify([s.length]), JSON.stringify({ a: [s.length], b: { c: s.length } }), JSON.stringify([[s.length, 0.5]])].join(); }',
+			"f('ab')"],
+		[S + 'async function f(s) { const l = await Promise.resolve([s.length]); l.push(0.5); const m = new Map([["a", [s.length]]]); const k = m.get("a") ?? []; k.push(0.25); return l.join() + k.join(); }',
+			"await f('ab')"],
+	]],
+	// A pattern leaves the elements that a short list does not have undefined.
+	['patterns over short lists', [
+		...['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64', 'f32', 'f64'].map(kind => [
+			`/** @param {number} [x] */ function half(x) { return x === undefined ? "none" : "" + x / 2; }\n/** @param {${kind}[]} a */ function g([x, y]) { return half(x) + half(y); }\n` +
+				`/** @param {${kind}[]} a @param {Map<string, ${kind}[]>} m */ export function f(a, m) { let r = g(a); const [x, y] = a; r += x / 2 + (y === undefined ? "none" : "" + y / 2); ` +
+				'r += `${y}` + (y ? "yes" : "no") + (y == null); for (const [k, [p, q]] of m) r += k + p / 2 + half(q); return r; }',
+			`const m = new Map<string, ${kind}[]>([['a', [3]], ['b', [5, 7]]]); console.log(f([1], m) + f([2, 9], m));`]),
+		...['Uint8', 'Int8', 'Uint16', 'Int16', 'Uint32', 'Int32', 'Float32', 'Float64'].map(kind => [
+			`/** @param {${kind}Array} b */ export function f(b) { const [x, y] = b; return "" + x / 2 + (y === undefined ? "none" : "" + y / 2); }`,
+			`f(new ${kind}Array([1])) + f(new ${kind}Array([1, 3]))`]),
+		['/** @param {int[][]} a */ export function f(a) { let r = ""; for (const [x, y] of a) r += x / 2 + (y === undefined ? "none" : "" + y / 2); for (let [x, y] of a) { x /= 2; if (y !== undefined) y /= 2; r += x + "," + y; } return r + a.map(([x, y]) => y === undefined ? "none" : "" + y / 2).join(); }',
+			'f([[1], [1, 3]])'],
+		['/** @param {int[]} p */ export function f([a, b]) { a /= 2; if (b === undefined) b = 0.25; b /= 2; return a + "," + b; }',
+			'f([1]) + f([1, 3])'],
+		['/** @param {{ p: int[], q: int[][] }} o */ export function f({ p: [a, b], q: [[c, d]] }) { return [a, b, c, d].map(x => x === undefined).join() + a / 2 + c / 2; }',
+			'f({ p: [1, 2], q: [[3, 4]] })'],
+		[I + 'function f(a) { let x = 0.5, y = 0.5; [x, y] = a; let r = x / 2 + `${y}`; [x, y] = [y, x]; r += `${x} ${y}`; const [z, ...w] = a; return r + z / 2 + w.length + w.map(v => v / 2).join(); }',
+			'f([1]) + f([1, 3])'],
+		['/** @param {Set<int>} s */ export function f(s) { const [x, y] = s; return "" + x / 2 + (y === undefined ? "none" : "" + y / 2); }',
+			'f(new Set<int>([1])) + f(new Set<int>([1, 3]))'],
+	]],
 	// The callback of an integer view gives a number that the view reduces
 	// modulo its width. A fold and a joined list hold any number.
 	['element maps, folds and joined lists', [

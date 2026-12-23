@@ -892,7 +892,7 @@ export class NumericEmission {
 		if (literal !== undefined && !kept && (mode !== 'checked' || literal === (literal | 0)))
 			return load(fn, node, this.kind(boundary.to), convert({ kind: 'f64', value: literal }, boundary.to, this.pointer, mode).value);
 		const source = value ?? fn.expression(node, 0, true);
-		const shape = this.foldedAttempts.get(ts.skipParentheses(node)) ?? numericShape(fn, node);
+		const shape = this.foldedAttempts.get(ts.skipParentheses(node)) ?? (boundary.optional ? 'optional' : numericShape(fn, node));
 		if (kept) this.scriptStored.set(node, source);
 		return this.convertMember(fn, node, source, kind, boundary.to, shape, mode);
 	}

@@ -820,7 +820,8 @@ export function machineExpressions(validator, declarations, options) {
 			if (!known) continue;
 			if (source && !conversions.has(source)) convert(source, known);
 			const actual = source ? typeAt(source) : member;
-			const mixed = actual?.isUnion() && actual.types.some(t => !numeric(t) && !types.nativeKind(t) &&
+			// A JavaScript binding can hold the undefined of a missing element.
+			const mixed = js(leaf) && (known === to || array && !source && !field && !fallback) || actual?.isUnion() && actual.types.some(t => !numeric(t) && !types.nativeKind(t) &&
 				!(fallback && (t.flags & ts.TypeFlags.Undefined)));
 			patternStores.set(leaf, { from: known, to, source, mixed, clamp: clampStore, ...modularStore(leaf) });
 			if (source && !mixed) { proved++; copied = true; }
@@ -1657,6 +1658,13 @@ export function machineExpressions(validator, declarations, options) {
 		if (js(node)) return script(node);
 		return source(node, destination);
 	}
+	// const [x, y] = [1] leaves y undefined in JavaScript, although its type
+	// names an element.
+	function isAbsent(decl) {
+		if (!decl || !ts.isBindingElement(decl) || !ts.isArrayBindingPattern(decl.parent) || decl.dotDotDotToken || decl.initializer) return false;
+		const list = checker.getNonNullableType(typeAt(decl.parent));
+		return !checker.isTupleType(list) || !(list.target.elementFlags[decl.parent.elements.indexOf(decl)] & ts.ElementFlags.Required);
+	}
 	// The dialect is per file. JavaScript operators work on binary64, so only
 	// reads, calls and stores of machine values need the rules of TS source.
 	function script(node) {
@@ -1673,7 +1681,7 @@ export function machineExpressions(validator, declarations, options) {
 			}
 			// An object can share the union. Its narrowed read converts.
 			if (!from || width && width !== 'f64') return from;
-			if (from !== 'f64') conversions.set(node.expression, { to: 'f64' });
+			if (from !== 'f64') conversions.set(node.expression, { to: 'f64', ...(isAbsent(symbolOf(node.expression)?.valueDeclaration) && { optional: true }) });
 			return 'f64';
 		}
 		if (ts.isNumericLiteral(node)) return 'f64';
