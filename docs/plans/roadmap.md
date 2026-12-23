@@ -50,6 +50,31 @@ default and speed profiles, changing JSON rows and grouped allocation.
 Keep these results separate from the ES3C28P gate. The ownership
 decision and all absolute limits remain unchanged.
 
+### Measured status on dev_claude (2026-12-23)
+
+The [final session](changes.md#final-es3c28p-session-2026-12-23) compares the
+finished tree with `a4177d444` on the ES3C28P. All stages are implemented. Over
+64 cases the tree takes 0.439 of the control's time and 0.096 of `4908aadab`. It
+takes 1.76 times the C reference, 1.10 with the workload weights. No case is
+slower. Gate rule 12 applies to the limits that are still missed.
+
+| Stage | Implemented | Fixed limits met |
+| --- | --- | ---: |
+| NG1 | Integer loop versions, counted loops over parameters, optional hardware loops | 14 of 14 |
+| NG2 | Bounded table growth on the platform heap, measured on its own | 6 of 6 |
+| NG3 | Checked divisions and numbers in place, no loop checks where a proof exists | 6 of 6 |
+| NG4 | Joined children, the ready path as one linked group | 1 of 4 |
+| NG5 | Characters, text loops and comparisons without runtime calls | 2 of 2 |
+| NG6 | Direct fields for records and constructed objects across the program | 1 of 2 |
+| NG7 | Lists, rows, Maps and Sets as parameters, class fields and module variables | 8 of 15 |
+| NG8 | Continuations in native code, ready awaits without a job | 1 of 5 |
+| NG9 | Schema readers and writers, compile-time records | 2 of 5 |
+| NG10 | Collector proof, inline UI states, link audit, old formats removed. D7 stays off. | 0 of 1 |
+
+NG4 and NG8 share cases. The table above is for the await path in flash.
+[Internal RAM](changes.md#the-ready-await-path-in-internal-ram-2026-12-23) is the
+default since then.
+
 ### Measured status after session 81 (2026-12-21 UTC)
 
 Use the [paired measurements](native-integration-results.md#private-insertions-and-json-fields)

@@ -109,7 +109,7 @@ Ask before deciding; do not guess. The full list, with context, is in [roadmap.m
 - **f4:** the free-heap floor below which the builder falls back to the 16 KB I-cache, and whether the voice assistant gets Rust O2 now or after the S1c flash cuts.
 - **Silent ESP-IDF assertions** (`ASSERTIONS_SILENT`): flash and RAM against assert diagnostics.
 - **Interim dynamic-path items** (#7a, lean INVOKE, #1b): whether to do any, given the typed route.
-- **NG decision D7** ([table](roadmap.md#decisions-for-the-ng-stages)): derived drop elision, deferred by the user to wave 5 (before NG10). D1 to D6 are decided, with conditions; the stages run in [batched waves](roadmap.md#execution-order-from-2026-12-14-ng1-to-ng10).
+- **NG decisions** ([table](roadmap.md#decisions-for-the-ng-stages)): D1 to D7 are decided. Drop elision (D7) was evaluated and stays off. The stages ran in [batched waves](roadmap.md#execution-order-from-2026-12-14-ng1-to-ng10).
 
 The design's §14 item 1 (flash before RAM) is settled by the priority order: correctness, then performance, then RAM, then flash.
 
@@ -194,9 +194,8 @@ See [NEXT.md](NEXT.md) for the current handoff and [the ES3C28P measurements](es
 | S1c typed native generation | main checkout | ABI v9 for verified UVM38, one fixed body per function, ES3C28P checks complete | [ABI](../spec/aot-abi-v9.md) and [measurements](es3c28p-typed-checks.md#s1c-typed-native-firmware) |
 | ESP32-S3 builder settings | main checkout | `--performance-profile speed` and `--icache` ready for manual selection | [guide](../firmware-guide.md#firmware-performance-profiles) |
 | S2d linked-image removals (size-audit mechanisms M1 to M6) | committed | Landed in `a9794e9fe` and accepted on the board. Open: M4.2 and M5.1 need a measurement. M4.3 and M6.2/M6.3 await a decision | [changes](changes.md#s2d-linked-image-removals) |
-| NG1–NG3, NG5, N1 | committed | In use as UVM40 with ABI v10. Limits met in the baseline: NG1 12 of 14, NG2 6 of 6, NG3 6 of 6, NG5 2 of 2 | [baseline](changes.md#completion-of-the-ng-stages-on-dev_claude-from-2026-12-22-utc) |
-| NG4, NG6–NG9 | committed, over their limits | Limits met in the baseline: NG4 0 of 4, NG6 0 of 2, NG7 4 of 15, NG8 0 of 5, NG9 2 of 5. Completion is in progress on `dev_claude` | [current work](NEXT.md#start-here-on-dev_claude) |
-| NG10 | in progress | Collector omission for screen programs and the linked audit landed. The full matrix, D7 receipt and final test runs are open | [current work](NEXT.md#start-here-on-dev_claude) |
+| NG1–NG3, NG5, N1 | committed on `dev_claude` | Complete. All 28 fixed cycle limits of these stages are met. | [status per stage](roadmap.md#measured-status-on-dev_claude-2026-12-23) |
+| NG4, NG6–NG10 | committed on `dev_claude` | Implemented and faster than before in every measured case. 13 of 32 fixed cycle limits are met. The user accepts the missed ones. D7 is evaluated and stays off. | [final session](changes.md#final-es3c28p-session-2026-12-23) |
 
 The [combined workspace run and focused reruns](changes.md#combined-native-path-verification) and [paired ES3C28P measurements](es3c28p-typed-checks.md#paired-native-paths-on-es3c28p) record the current results. Live Wi-Fi behavior and audio headroom after association remain open. Use the existing baseline profile by default until the RAM threshold for automatic selection is agreed.
 

@@ -14,8 +14,10 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 local and unpushed. It completes the remaining NG and N1 work.
 [changes.md](changes.md#completion-of-the-ng-stages-on-dev_claude-from-2026-12-22-utc)
 records what landed. `node tools/board-kit.mjs analyze` prints all 60 cycle limits
-for a sealed session. The baseline meets 32 of them, the merged tree 40
-([first session](changes.md#first-es3c28p-session-of-the-merged-tree-2026-12-22)).
+for a sealed session. The baseline meets 32 of them, the finished tree 41
+([final session](changes.md#final-es3c28p-session-2026-12-23)). The
+[status per stage](roadmap.md#measured-status-on-dev_claude-2026-12-23) is in the
+roadmap.
 
 Work runs in one branch per topic. Each gets an independent adversarial review and
 a fix pass before it merges into `dev_claude`.
@@ -57,18 +59,15 @@ The old-format inventory is the local file `out/claude/analysis/old-formats.json
 policy versions 1 to 3, JSON schema versions, native binding versions and the external
 C-library ABIs stay, because current builds use them.
 
-After those merge:
+What is left:
 
-1. Nothing is left of the old package formats except `machine_numbers`. Release code
-   treats it as always true. The untyped mode serves only unit tests and the raw IR API.
-2. Recompute the pinned instruction counts in `tools/board-kit-counts.mjs`.
-3. Run the final paired ES3C28P session against `a4177d444` with the C references.
-   Compare the default and the speed JSON profile with two link orders, and
-   `--async-hot-path flash` with `iram`. Before it, compare the generated code of every
-   merged branch with the merged tree. A lost native path fails no test.
-4. D7 is evaluated and stays off. Almost no copies are left for it to remove.
-5. Run the full NG10 matrix, the linked audit, then `npm test` and
-   `cargo test --workspace` once on the final revision.
+1. The untyped mode of the Rust crates (`machine_numbers`) serves only unit tests and
+   the raw IR API. Release code treats it as always true.
+2. D7 is evaluated and stays off. Almost no copies are left for it to remove.
+3. The [missed cycle limits](changes.md#final-es3c28p-session-2026-12-23). Most are first
+   uses that read cold code from flash. The user accepts them when the case is faster
+   than before.
+4. The known gaps below.
 
 ## Known gaps
 
