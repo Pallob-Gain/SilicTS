@@ -1463,8 +1463,11 @@ class BootstrapCompiler extends Compiler {
 		if(ts.isIdentifier(node)) {
 			const target=this.resolveSymbol(node)?.valueDeclaration;
 			if(this.graph.namespaces.has(target))this.fail(node,'Runtime or optional access to static SDK function namespaces is unsupported');
-			if(target&&ts.isVariableDeclaration(target)&&this.builtins.isOwnedSource(target.getSourceFile()))
-				this.fail(node,`${node.text} is not a value. Name its member directly, for example ${node.text}.${this.checker.getPropertiesOfType(this.checker.getTypeAtLocation(node))[0]?.name??'member'}`);
+			if(target&&ts.isVariableDeclaration(target)&&this.builtins.isOwnedSource(target.getSourceFile())) {
+				// A compiled asset has only its brand and is a configuration value.
+				const member=this.checker.getPropertiesOfType(this.checker.getTypeAtLocation(node)).find(property=>!property.name.startsWith('__'));
+				if(member)this.fail(node,`${node.text} is not a value. Name its member directly, for example ${node.text}.${member.name}`);
+			}
 		}
 		if (this.isStaticHandle(node)) {
 			const value = this.handles.get(this.resolveSymbol(node));
