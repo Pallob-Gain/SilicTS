@@ -571,6 +571,14 @@ stays, and NG2 is complete.
 The first run of this session stopped because the kit expected six instructions
 more from the PSRAM control probe. The interpreter agrees with the board.
 
+### Workers that name a priority (2026-12-23)
+
+`examples/thread` stopped on the board and in the interpreter with "thread data
+must be a scalar". `Thread.Priority` had become a record with direct fields. A
+worker that calls `Thread.sleep` or `Thread.yield` gets a copy of the class, and
+that copy holds ordinary objects only. Static fields of the thread classes now
+stay ordinary. No test had used a priority and `Thread` in one worker program.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and

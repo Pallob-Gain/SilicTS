@@ -21,6 +21,10 @@ export class CallbackContracts {
 			this.contracts.set(method, { ...descriptor, transferable });
 		}
 	}
+	/** Whether a worker can capture the constructor of this class. */
+	carries(node) {
+		return [...this.contracts.values()].some(contract => contract.transferable.has(node));
+	}
 	validate(node) {
 		const contract = this.contracts.get(this.compiler.checker.getResolvedSignature(node)?.declaration);
 		if (!contract) return;

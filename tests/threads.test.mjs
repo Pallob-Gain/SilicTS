@@ -341,6 +341,14 @@ test('completed unreferenced workers are reaped during synchronous spawn loops',
 	assert.deepEqual(result.logs,['completed','done']);
 });
 
+test('a worker can use Thread in a program that names a priority', async () => {
+	const result = await run(`
+		const low=await Thread.spawn(()=>{Thread.yield();Thread.sleep(1);return 7;},{priority:Thread.Priority.low}).join();
+		const nested=await Thread.spawn(async()=>await Thread.spawn(()=>Thread.shouldStop()?0:8,{priority:Thread.Priority.high}).join()).join();
+		console.log(low,nested);console.log('done');`);
+	assert.deepEqual(result.logs,['7 8','done']);
+});
+
 test('named priorities reach the scheduler as integers', async () => {
 	const result = await run(`
 		console.log('low',await Thread.spawn(()=>7,{core:1,priority:Thread.Priority.low}).join());

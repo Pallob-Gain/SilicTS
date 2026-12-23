@@ -503,10 +503,14 @@ export function containerFlow(compiler) {
 		const make = constructorOf(node);
 		if (make) join(site.child('new'), functionSite(make));
 		if (decorated(node)) site.setOpen();
+		// A worker gets a copy of an SDK class that it names, with its static
+		// fields. That copy holds ordinary objects and arrays only.
+		const carried = compiler.callbackContracts?.carries(node);
 		for (const item of node.members) {
 			if (ts.isConstructorDeclaration(item) || ts.isSemicolonClassElement(item) || ts.isClassStaticBlockDeclaration(item)) continue;
 			if (decorated(item)) site.setOpen();
 			visitMember(isStatic(item) ? site : instance, item);
+			if (carried && isStatic(item) && ts.isPropertyDeclaration(item) && item.initializer) open(item.initializer);
 		}
 	}
 	function visitCall(node) {
