@@ -609,7 +609,8 @@ export class ControlFlowLanguage {
 						if (item && !item.cell) item.classTag = this.compiler.classes.classTag(fn, declaration.name, item.register, declaration);
 					}
 				}
-			}else if(this.compiler.libraryLanguage.assignmentPattern(initializer))this.compiler.libraryLanguage.assignPattern(fn,initializer,value);
+			}else if(this.compiler.libraryLanguage.assignmentPattern(initializer))
+				this.compiler.libraryLanguage.assignPattern(fn,initializer,value,this.compiler.libraryLanguage.iterated(node.expression,awaiting));
 			else if(this.compiler.machine?.report.patternStores.has(ts.skipParentheses(initializer)))this.compiler.libraryLanguage.assignmentElement(fn,initializer,()=>value);
 			else fn.writeTarget(initializer,value);
 			fn.statement(node.statement);

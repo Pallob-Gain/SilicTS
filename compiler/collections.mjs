@@ -335,9 +335,12 @@ export class CollectionLanguage {
 			return result;
 		}
 		const input=args[0]?fn.expression(args[0]):this.lib.undefined(fn,node);
-		let helper=this.helpers.get(`construct_${kind}`);
+		// A JavaScript copy of machine numbers stores binary64 values.
+		const machine=this.compiler.machine,copies=machine?.report.scriptCopies.get(node)??[],form=['construct',kind,...copies.map(from=>from??'')].join('_');
+		const copied=(fn,value,from)=>from&&from!=='f64'?machine.convertMember(fn,node,value,from,'f64','optional'):value;
+		let helper=this.helpers.get(form);
 		if(!helper){
-			helper=this.compiler.makeFunction(`__construct_${kind}`);this.helpers.set(`construct_${kind}`,helper);
+			helper=this.compiler.makeFunction(`__${form}`);this.helpers.set(form,helper);
 			const source=helper.register(node);this.compiler.callables.push({fn:helper.id,arity:1});
 			const result=this.op(helper,kind==='map'?COLLECTION.MAP_NEW:COLLECTION.SET_NEW,[],node);
 			const nil=this.lib.op(helper,VALUE.NULLISH,[source],node,false),present=helper.emit(OP.JUMP_FALSE,nil);helper.emit(OP.RETURN,result);helper.patch(present);
@@ -346,8 +349,8 @@ export class CollectionLanguage {
 				if(kind==='map'){
 					this.op(helper,COLLECTION.REQUIRE_ENTRY,[value],node);
 					const key=this.lib.get(helper,value,helper.loadConstant(0,node),node),entry=this.lib.get(helper,value,helper.loadConstant(1,node),node);
-					this.op(helper,COLLECTION.MAP_SET,[result,key,entry],node);
-				}else this.op(helper,COLLECTION.SET_ADD,[result,value],node);
+					this.op(helper,COLLECTION.MAP_SET,[result,copied(helper,key,copies[0]),copied(helper,entry,copies[1])],node);
+				}else this.op(helper,COLLECTION.SET_ADD,[result,copied(helper,value,copies[0])],node);
 			});
 			helper.emit(OP.RETURN,result);
 		}

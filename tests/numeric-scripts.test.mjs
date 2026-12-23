@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import ts from 'typescript';
+import { compileSource } from '../compiler/index.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
 // JavaScript has one numeric type. The same module must give the same text
@@ -214,6 +215,90 @@ const modules = [
 		[T + 'async function f(a) { let t = 0; for await (const n of a.map(async s => s.length)) t += n / 2; for await (const n of [Promise.resolve(a.length)]) t += n / 4; return t; }',
 			"await f(['abc', 'de'])"],
 	]],
+	// A default runs before the copy that the function writes. It reads the
+	// received value.
+	['defaults that name a written value', [
+		['/** @param {{ a: int, b?: int }} o */ export function f(o) { let { a, b = a } = o; a /= 2; return a + b; }',
+			"f({ a: 3 }) + ' ' + f({ a: 3, b: 5 })"],
+		['/** @param {{ a: int, b?: int }} o */ export function f({ a, b = a }) { a /= 2; b /= 4; return a + b; }',
+			"f({ a: 3 }) + ' ' + f({ a: 3, b: 5 })"],
+		['/** @param {{ a: int, b?: int }[]} l */ export function f(l) { let r = ""; for (let { a, b = a } of l) { a /= 2; r += a + b + " "; } return r + l.map(({ a, b = a }) => { a /= 2; return a + b; }).join(); }',
+			'f([{ a: 3 }, { a: 3, b: 5 }])'],
+		['/** @param {int[]} l */ export function f(l) { let [a, b = a] = l; a /= 2; return a + b; }',
+			"f([3]) + ' ' + f([3, 5])"],
+		['/** @param {{ a: int, b?: number, q: { c?: int, t?: string } }} o */ export function f({ a, b = a / 2, q: { c = a, t = `${a}` } }) { a /= 2; return a + b + c + t; }',
+			"f({ a: 3, q: {} }) + ' ' + f({ a: 3, b: 0.25, q: { c: 1, t: 'x' } })"],
+		// The parameter of an inner function has the same name.
+		['/** @param {int} n */ export function f(n, m = n * 2, g = (/** @type {number} */ n) => n) { n += 0.5; return n + m + g(7); }',
+			'f(1)'],
+		['/** @param {int} a @param {int} [b] */ export function f(a, b = a) { a /= 2; b /= 4; return a + b; }',
+			"f(3) + ' ' + f(3, 5)"],
+		['const k = 10;\n/** @param {{ a?: int, b?: u8, c?: int }} o */ export function f(o) { let { a = 4, b = o.c ? 200 : 7, c = k } = o; a /= 8; return a + b / 16 + c / 4; }',
+			"f({ a: 3 }) + ' ' + f({ b: 1, c: 2 })"],
+	]],
+	['lengths in patterns', [
+		['/** @param {string} s @param {number[]} a @param {Uint8Array} b @param {Map<string, Set<string>>} m */ export function f(s, a, b, m) { let n = 0, k = "", r = ""; const o = { n: 0 }; ({ length: n } = s); r += n / 2; ({ length: n } = a); r += n / 2; ({ length: n } = b); r += n / 2; ({ size: n } = m); r += n / 2; ' +
+			'for ({ length: n } of ["ab", "cde"]) r += n / 2; for ([k, { size: n }] of m) r += k + n / 2; ({ length: o.n } = s); r += o.n / 2; for (const [k, { size }] of m) r += k + size / 2; const { byteLength, length: l } = b, { size } = m; return r + byteLength / 2 + l / 2 + size / 2; }',
+			"f('abc', [1], new Uint8Array(3), new Map<string, Set<string>>([['a', new Set<string>(['b'])]]))"],
+	]],
+	['literals in generic calls', [
+		[S + 'function f(s) { return [JSON.stringify([s.length]), JSON.stringify({ a: [s.length], b: { c: s.length } }), JSON.stringify([[s.length, 0.5]])].join(); }',
+			"f('ab')"],
+		[S + 'async function f(s) { const l = await Promise.resolve([s.length]); l.push(0.5); const m = new Map([["a", [s.length]]]); const k = m.get("a") ?? []; k.push(0.25); return l.join() + k.join(); }',
+			"await f('ab')"],
+	]],
+	// A pattern leaves the elements that a short list does not have undefined.
+	['patterns over short lists', [
+		...['u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64', 'f32', 'f64'].map(kind => [
+			`/** @param {number} [x] */ function half(x) { return x === undefined ? "none" : "" + x / 2; }\n/** @param {${kind}[]} a */ function g([x, y]) { return half(x) + half(y); }\n` +
+				`/** @param {${kind}[]} a @param {Map<string, ${kind}[]>} m */ export function f(a, m) { let r = g(a); const [x, y] = a; r += x / 2 + (y === undefined ? "none" : "" + y / 2); ` +
+				'r += `${y}` + (y ? "yes" : "no") + (y == null); for (const [k, [p, q]] of m) r += k + p / 2 + half(q); return r; }',
+			`const m = new Map<string, ${kind}[]>([['a', [3]], ['b', [5, 7]]]); console.log(f([1], m) + f([2, 9], m));`]),
+		...['Uint8', 'Int8', 'Uint16', 'Int16', 'Uint32', 'Int32', 'Float32', 'Float64'].map(kind => [
+			`/** @param {${kind}Array} b */ export function f(b) { const [x, y] = b; return "" + x / 2 + (y === undefined ? "none" : "" + y / 2); }`,
+			`f(new ${kind}Array([1])) + f(new ${kind}Array([1, 3]))`]),
+		['/** @param {int[][]} a */ export function f(a) { let r = ""; for (const [x, y] of a) r += x / 2 + (y === undefined ? "none" : "" + y / 2); for (let [x, y] of a) { x /= 2; if (y !== undefined) y /= 2; r += x + "," + y; } return r + a.map(([x, y]) => y === undefined ? "none" : "" + y / 2).join(); }',
+			'f([[1], [1, 3]])'],
+		['/** @param {int[]} p */ export function f([a, b]) { a /= 2; if (b === undefined) b = 0.25; b /= 2; return a + "," + b; }',
+			'f([1]) + f([1, 3])'],
+		['/** @param {{ p: int[], q: int[][] }} o */ export function f({ p: [a, b], q: [[c, d]] }) { return [a, b, c, d].map(x => x === undefined).join() + a / 2 + c / 2; }',
+			'f({ p: [1, 2], q: [[3, 4]] })'],
+		[I + 'function f(a) { let x = 0.5, y = 0.5; [x, y] = a; let r = x / 2 + `${y}`; [x, y] = [y, x]; r += `${x} ${y}`; const [z, ...w] = a; return r + z / 2 + w.length + w.map(v => v / 2).join(); }',
+			'f([1]) + f([1, 3])'],
+		['/** @param {Set<int>} s */ export function f(s) { const [x, y] = s; return "" + x / 2 + (y === undefined ? "none" : "" + y / 2); }',
+			'f(new Set<int>([1])) + f(new Set<int>([1, 3]))'],
+	]],
+	// A fraction, a NaN and a number outside the key type equal no key.
+	['keys of machine collections', [
+		['/** @param {Map<int, int>} m */ export function f(m) { return [1.5, NaN, 2, -0, 1e300, 2 ** 31, Infinity].map(k => m.has(k) + " " + m.get(k) + " " + m.delete(k)).join() + m.has(1.5) + m.get(-1) + m.size; }',
+			'f(new Map<int, int>([[1, 10], [2, 20], [-1, 5], [0, 3]]))'],
+		['/** @param {Set<int>} s */ export function f(s) { s.add(-0); s.add(3); const k = 4; s.add(k); s.add(k + 1); return [s.has(2.5), s.has(-0), s.has(k), s.has(k / 2), s.delete(1.5), s.delete(-0), s.size].join(); }',
+			'f(new Set<int>([1, 2]))'],
+		['/** @param {Set<u8>} a @param {Set<i64>} b @param {Set<u32>} c @param {Set<i8>} d @param {Map<u64, string>} e */ export function f(a, b, c, d, e) { return [a.has(256), a.has(255), a.has(-1), b.has(9007199254740992), b.has(9007199254740994), b.has(2 ** 63), b.has(-(2 ** 63)), c.has(4294967296), c.has(4294967295), c.has(0.1), d.has(-129), d.has(-128), d.has(128), d.has(300), e.has(-1), e.get(5), e.get(5.5), e.has(2 ** 64)].join(); }',
+			"f(new Set<u8>([0, 255]), new Set<i64>([9007199254740992]), new Set<u32>([4294967295, 0]), new Set<i8>([-128, 0, 44]), new Map<u64, string>([[5, 'a'], [0, 'b']]))"],
+		['/** @param {Map<int | string, int>} m @param {number | string} k */ export function f(m, k) { return [m.has(k), m.get(k), m.has("a"), m.get(1.5), m.delete(k), m.size].join(); }',
+			"const l: (f64 | string)[] = [1, 1.5, 'a']; for (const k of l) console.log(f(new Map<int | string, int>([[1, 2], ['a', 3]]), k));"],
+		['/** @param {Map<int | undefined, int>} m @param {number} [k] */ export function f(m, k) { return [m.has(k), m.get(k), m.get(undefined), m.has(0.5)].join(); }',
+			'f(new Map<int | undefined, int>([[1, 2], [undefined, 3]]), 1) + f(new Map<int | undefined, int>([[1, 2], [undefined, 3]]))'],
+		['/** @param {Set<int>} s @param {Map<int, int>} m */ export function f(s, m) { let n = 0; for (let i = 0; i < 5; i += 0.5) if (s.has(i)) n++; for (let i = 0; i < 5; i++) if (s.has(i)) n += 10; for (let i = 0; i < 3; i += 0.5) n += m.get(i) ?? 0.25; return n; }',
+			'f(new Set<int>([1, 2]), new Map<int, int>([[1, 3], [2, 5]]))'],
+	]],
+	// A Map or a Set that JavaScript creates can store any number.
+	['copies of machine collections', [
+		['/** @param {Map<string, int>} m @param {Set<int>} s */ export function f(m, s) { const c = new Map(m), d = new Set(s); c.set("a", 0.5); d.add(0.5); return [c.get("a"), m.get("a"), [...d].join(), s.size].join(); }',
+			"f(new Map<string, int>([['a', 1]]), new Set<int>([1]))"],
+		['/** @param {Map<int, int>} m @param {int[]} l @param {Uint8Array} b */ export function f(m, l, b) { const a = new Map(m), c = new Map([...m]), d = new Set(m.keys()), e = new Set(m.values()), g = new Map(m.entries()), h = new Set(b), i = new Set(l), j = new Map(l.entries()), k = new Set(l.slice()); ' +
+			'a.set(0.5, 2); c.set(1.5, 0.25); d.add(0.5); e.add(2.5); g.set(0.25, 0.75); h.add(0.5); i.add(0.5); j.set(0.5, 0.25); k.add(0.5); return [[...a].join(), [...c].join(), [...d].join(), [...e].join(), [...g].join(), [...h].join(), [...i].join(), [...j].join(), [...k].join()].join(" "); }',
+			'f(new Map<int, int>([[1, 10]]), [3, 4], new Uint8Array([1, 7]))'],
+		['/** @param {Map<string, int | undefined>} m @param {Set<int | string>} s */ export function f(m, s) { const c = new Map(m), d = new Set(s); c.set("z", 0.5); c.set("y", undefined); d.add(0.5); d.add("q"); return [...c].join() + [...d].join(); }',
+			"f(new Map<string, int | undefined>([['a', 1], ['b', undefined]]), new Set<int | string>([1, 'x']))"],
+		['/** @typedef {{ n: int }} P */\n/** @param {Map<int, P>} m @param {Map<int, int[]>} l @param {Map<int, Map<int, int>>} d */ export function f(m, l, d) { const a = new Map(m), b = new Map(l), c = new Map(d);\n/** @type {P} */\nconst p = { n: 3 }; a.set(0.5, p); a.set(1, p); b.set(0.5, [7]); return [a.get(0.5)?.n, m.get(1)?.n, a.size, b.size, (c.get(1)?.get(2) ?? 0) / 2].join(); }',
+			'f(new Map<int, { n: int }>([[1, { n: 1 }]]), new Map<int, int[]>([[1, [1]]]), new Map<int, Map<int, int>>([[1, new Map<int, int>([[2, 3]])]]))'],
+		['export class C {\n/** @param {Set<int>} s */\nconstructor(s) { this.s = new Set(s); this.m = new Map([[1, s.size]]); } add() { this.s.add(0.5); this.m.set(0.5, 0.25); return [...this.s].join() + [...this.m].join(); } }',
+			'const c = new C(new Set<int>([1])); console.log(c.add());'],
+		[I + 'function f(a) {\n/** @type {Set<int>} */\nconst s = new Set(a);\n/** @type {Set<number>} */\nconst d = new Set(a); d.add(0.5); return s.size + d.size; }',
+			'f([1, 2])'],
+	]],
 	// The callback of an integer view gives a number that the view reduces
 	// modulo its width. A fold and a joined list hold any number.
 	['element maps, folds and joined lists', [
@@ -321,6 +406,40 @@ const loops = [
 	'const c = new Float32Array(a.length); for (let i = 0; i < c.length; i++) c[i] = i / 3; for (let i = 0; i < c.length; i++) add(c[i] * 2);',
 	'const d = new DataView(new ArrayBuffer(8)); for (let i = 0; i < d.byteLength; i++) d.setUint8(i, i * 40.5); add(d.getUint16(1) / 2); add(d.byteLength / 3);',
 ];
+
+test('a JavaScript default does not lose a fraction or the written value', () => {
+	const rejects = ([source, value], message) => assert.throws(() => compileSource(`import { f } from './lib.js'; console.log(String(f(${value})));`,
+		{ fileName: 'main.ts', files: { 'lib.js': source } }), message);
+	for (const row of [
+		['/** @param {int} n */ export function f(n, g = () => n) { n += 0.5; return g(); }', '1'],
+		['/** @param {int} n */ export function f(n, m = n++) { n += 0.5; return n + m; }', '1'],
+		['/** @param {{ a: int, g?: () => number }} o */ export function f({ a, g = () => a }) { a /= 2; return a + g(); }', '{ a: 3 }'],
+	]) rejects(row, /A default value captures or assigns [an], which this code also assigns/);
+	for (const row of [
+		['/** @param {int} [n] */ export function f(n = 0.5) { return n / 2; }', ''],
+		['/** @param {{ b?: int }} o */ export function f({ b = 0.5 }) { return b / 2; }', '{}'],
+		['/** @param {{ a: u32, b?: int }} o */ export function f({ a, b = a }) { return a + b; }', '{ a: 3 }'],
+	]) rejects(row, /This default can have a value that i32 cannot store/);
+});
+
+test('a JavaScript copy of an inferred TypeScript collection can store a fraction', t => compareTyped(t, {
+	source: "import { f } from './copy.js'; console.log(f());",
+	files: {
+		'data.ts': 'export const list = [1, 2], map = new Map([[1, 2]]), set = new Set([1, 2]);',
+		'copy.js': 'import { list, map, set } from "./data.js"; export function f() { const a = new Set(list), b = new Map(map), c = new Set(set); a.add(0.5); b.set(0.5, 0.25); c.add(0.5); return [[...a].join(), [...b].join(), [...c].join()].join(" "); }',
+	},
+}, ['1,2,0.5 1,2,0.5,0.25 1,2,0.5'], () => {}));
+
+const integral = 'primitive integer conversion requires a finite integral value';
+for (const [name, type, value, use, trap] of [
+	['set', 'Set<int>', 'new Set<int>([1])', 's.add(2.5)', integral],
+	['small set', 'Set<u8>', 'new Set<u8>([1])', 's.add(256)', 'primitive integer conversion is out of range'],
+	['map', 'Map<int, int>', 'new Map<int, int>([[1, 1]])', 's.set(NaN, 1)', integral],
+])
+	test(`a JavaScript key that the ${name} cannot hold stops the program`, t => compareTyped(t, {
+		source: `import { f } from './add.js'; console.log(f(${value}, true)); console.log(f(${value}, false));`,
+		files: { 'add.js': `/** @param {${type}} s @param {boolean} fits */ export function f(s, fits) { if (!fits) ${use}; return "" + s.size; }` },
+	}, ['1'], () => {}, trap));
 
 test('JavaScript counted loops give the results of Node', async t => {
 	const app = program(loops.map(body => ['/** @param {number[]} a @param {Uint8Array} b @param {string} s */ export function f(a, b, s) {\n/** @type {number[]} */ const out = []; const add = (/** @type {number} */ x) => { out.push(x); }; ' +

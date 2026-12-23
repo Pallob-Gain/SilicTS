@@ -9,11 +9,13 @@ import ts from 'typescript';
 // numeric checker records the one conversion on the read inside them.
 const F = ts.factory, T = ts.TypeFlags;
 const isScript = file => !file.isDeclarationFile && !!(file.flags & ts.NodeFlags.JavaScriptFile);
-const casts = new WeakSet(), copies = new WeakSet(), counters = new WeakSet(), counting = new WeakSet();
+const casts = new WeakSet(), copies = new WeakSet(), counters = new WeakSet(), counting = new WeakSet(), problems = new WeakMap();
 /** Parentheses around a read whose value a JavaScript program sees as f64. */
 export const isScriptRead = node => casts.has(node);
 /** The test or the step of a loop that counts in i32 with the same results. */
 export const isCounting = node => counting.has(node);
+/** The names in a script that the projection cannot give one f64 variable. */
+export const scriptProblems = file => problems.get(file) ?? [];
 
 const key = node => node.kind + ':' + node.pos + ':' + node.end;
 const isUpdate = node => (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
@@ -53,9 +55,10 @@ const arms = type => type.isUnion() ? type.types : [type];
 
 // The type that JavaScript sees, as syntax, or undefined when a machine
 // number shares a union with an object. A later narrowed read converts.
-function castType(type) {
+function castType(type, present) {
 	const texts = new Set();
 	for (const arm of arms(type)) {
+		if (present && arm.flags & T.Undefined) continue;
 		if (isBranded(arm) || arm.flags & T.NumberLike) texts.add('number');
 		else if (arm.isStringLiteral()) texts.add(JSON.stringify(arm.value));
 		else if (arm.flags & T.String) texts.add('string');
@@ -153,7 +156,7 @@ function assignedFields(node, checker) {
 }
 
 function scan(file, checker) {
-	const reads = new Map(), writes = new Map(), shadows = new Map(), fields = new Map();
+	const reads = new Map(), writes = new Map(), shadows = new Map(), fields = new Map(), uses = new Map(), errors = new Map();
 	const declaration = node => {
 		let symbol = checker.getSymbolAtLocation(node);
 		if (symbol?.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
@@ -232,10 +235,30 @@ function scan(file, checker) {
 		if (!ts.isIdentifier(decl.name) || decl.dotDotDotToken || !(received(decl) || ts.isParameter(decl))) continue;
 		const type = checker.getTypeAtLocation(decl.name);
 		if (!arms(type).some(arm => isBranded(arm) || received(decl) && arm.flags & T.NumberLike)) continue;
-		const text = castType(type);
-		if (text !== undefined) shadows.set(key(decl), text);
+		const text = castType(type, !!decl.initializer);
+		if (text === undefined) continue;
+		// A default beside the received value runs before the copy exists. It
+		// can read the received value. A function in it would keep that value,
+		// while the program goes on with the copy.
+		let root = decl;
+		while (ts.isBindingElement(root)) root = root.parent.parent;
+		const found = [];
+		let problem;
+		for (const part of ts.isParameter(root) ? root.parent.parameters : [root.name]) (function visit(child, inner) {
+			if (ts.isIdentifier(child) && child !== decl.name && (ts.isShorthandPropertyAssignment(child.parent)
+				? checker.getShorthandAssignmentValueSymbol(child.parent)?.valueDeclaration : declaration(child)) === decl) {
+				if (inner || isTarget(child)) problem ??= child;
+				found.push(child);
+			}
+			ts.forEachChild(child, next => visit(next, inner || ts.isFunctionLike(child) || ts.isClassLike(child)));
+		})(part, false);
+		if (problem) errors.set(key(problem), decl.name.text);
+		else {
+			for (const use of found) uses.set(key(use), key(decl));
+			shadows.set(key(decl), text);
+		}
 	}
-	return { reads, shadows, fields, types, steps };
+	return { reads, shadows, fields, types, steps, uses, errors };
 }
 
 function place(node, parent, range, file) {
@@ -254,7 +277,8 @@ function replaceChild(parent, node, next) {
 	}
 }
 
-function project(file, { reads, shadows, fields, types: counted, steps }) {
+function project(file, { reads, shadows, fields, types: counted, steps, uses, errors }) {
+	problems.set(file, []);
 	const types = ts.createSourceFile('cast.ts', [...new Set([...reads.values(), ...shadows.values()])].filter(Boolean)
 		.map(text => 'type _ = ' + text + ';').join('\n'), ts.ScriptTarget.Latest, false);
 	const syntax = new Map(types.statements.map(statement => [statement.type.getText(types), statement.type]));
@@ -298,6 +322,7 @@ function project(file, { reads, shadows, fields, types: counted, steps }) {
 		if (ts.isVariableDeclaration(node) && counted.has(key(node))) countIn(node);
 		if ((ts.isBinaryExpression(node) || isUpdate(node)) && steps.has(key(node))) counting.add(node);
 	}
+	for (const node of nodes) if (ts.isIdentifier(node) && errors.has(key(node))) problems.get(file).push(node);
 	for (const node of nodes) {
 		const text = isRead(node) ? reads.get(key(node)) : undefined;
 		if (text === undefined || isTarget(node) || ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) continue;
@@ -368,14 +393,14 @@ function project(file, { reads, shadows, fields, types: counted, steps }) {
 			block.statements = ts.setTextRange(F.createNodeArray([statement(block), inner]), inner);
 			return block;
 		};
+		// A default in the same pattern or parameter list names the original.
+		for (const part of ts.isParameter(root) ? root.parent.parameters : [root.name]) (function rename(child) {
+			if (ts.isIdentifier(child) && ts.isExpressionNode(child) && uses.get(key(child)) === key(node))
+				replaceChild(child.parent, child, identifier(hidden, child, child.parent));
+			else ts.forEachChild(child, rename);
+		})(part);
 		if (ts.isParameter(root)) {
 			const owner = root.parent;
-			// A default of a later parameter still names the original.
-			for (const parameter of owner.parameters) (function rename(child) {
-				if (ts.isIdentifier(child) && child !== node.propertyName && child.text === name.text && ts.isExpressionNode(child))
-					replaceChild(child.parent, child, identifier(hidden, child, child.parent));
-				else ts.forEachChild(child, rename);
-			})(parameter);
 			if (!ts.isBlock(owner.body)) {
 				const { body } = owner;
 				const result = place(F.createReturnStatement(body), owner, body, file);
@@ -403,13 +428,13 @@ function project(file, { reads, shadows, fields, types: counted, steps }) {
 export function scriptProgram(program, options, host) {
 	const files = program.getSourceFiles().filter(isScript).map(file => file.fileName);
 	if (!files.length) return program;
-	const plans = new Map(files.map(file => [file, { reads: new Map(), shadows: new Map(), fields: new Map(), types: new Set(), steps: new Set() }]));
+	const plans = new Map(files.map(file => [file, { reads: new Map(), shadows: new Map(), fields: new Map(), uses: new Map(), errors: new Map(), types: new Set(), steps: new Set() }]));
 	for (let round = 0; round < 8; round++) {
 		const checker = program.getTypeChecker();
 		let changed = false;
 		for (const name of files) {
 			const plan = plans.get(name), next = scan(program.getSourceFile(name), checker);
-			for (const part of ['reads', 'shadows', 'fields']) for (const [node, text] of next[part]) {
+			for (const part of ['reads', 'shadows', 'fields', 'uses', 'errors']) for (const [node, text] of next[part]) {
 				if (plan[part].has(node)) continue;
 				plan[part].set(node, text);
 				changed = true;

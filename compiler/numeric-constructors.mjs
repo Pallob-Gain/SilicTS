@@ -1,6 +1,7 @@
 // SilicTS generic class inference for the numeric source checker. Project license not selected.
 import ts from 'typescript';
 import { commonType, underlyingType } from './numeric-rules.mjs';
+import { isScriptRead } from './script-numbers.mjs';
 
 // Integer constants of one slot need the first type that holds them all.
 export const joinWidths = (items, pointer) => items.every(item => typeof item !== 'string' && item.family !== 'floating')
@@ -17,7 +18,7 @@ export function projectedArgument(type, widths, tools) {
 	function named(t, path) {
 		const symbol = t.aliasSymbol ?? t.symbol;
 		const decl = symbol?.declarations?.find(d => d.name && ts.isIdentifier(d.name) && (ts.isClassLike(d) || ts.isInterfaceDeclaration(d) ||
-			ts.isTypeAliasDeclaration(d) || ts.isEnumDeclaration(d) || ts.isTypeParameterDeclaration(d)));
+			ts.isTypeAliasDeclaration(d) || ts.isJSDocTypedefTag(d) || ts.isEnumDeclaration(d) || ts.isTypeParameterDeclaration(d)));
 		if (!decl || !names || !t.aliasSymbol && t.flags & ts.TypeFlags.Object && !(t.objectFlags & (ts.ObjectFlags.ClassOrInterface | ts.ObjectFlags.Reference))) return;
 		const args = t.aliasSymbol ? t.aliasTypeArguments ?? [] : t.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(t) : [];
 		const count = decl.typeParameters?.length ?? 0;
@@ -107,7 +108,8 @@ export function isMixed(type, checker) {
 // container keeps the exact slots of its own type. It is listed in sources.
 export function freshWidths(value, widths, tools, path = []) {
 	const { checker, term, annotated, sources } = tools;
-	value = ts.skipParentheses(value);
+	// The parentheses around a JavaScript read give its number, not its slot.
+	while (ts.isParenthesizedExpression(value) && !(isScriptRead(value) && !ts.isArrayLiteralExpression(value.expression))) value = value.expression;
 	while (ts.isAsExpression(value) && ts.isConstTypeReference(value.type)) value = ts.skipParentheses(value.expression);
 	// [1, 2] satisfies f64[] names the slots of the literal.
 	if (ts.isSatisfiesExpression(value) && tools.written)

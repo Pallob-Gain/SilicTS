@@ -889,12 +889,29 @@ export class NumericEmission {
 		const mode = boundary.modular ? 'wrap' : boundary.exact ? 'checked' : undefined;
 		const kept = this.report.scriptValues.has(node.parent);
 		const literal = value === undefined && node.flags & ts.NodeFlags.JavaScriptFile ? scriptLiteral(node) : undefined;
-		if (literal !== undefined && !kept && (mode !== 'checked' || literal === (literal | 0)))
-			return load(fn, node, this.kind(boundary.to), convert({ kind: 'f64', value: literal }, boundary.to, this.pointer, mode).value);
+		const constant = literal !== undefined && !kept &&
+			convert({ kind: 'f64', value: literal }, boundary.to, this.pointer, boundary.exact || boundary.key ? 'tryFrom' : mode);
+		if (constant) return load(fn, node, this.kind(boundary.to), constant.value);
 		const source = value ?? fn.expression(node, 0, true);
-		const shape = this.foldedAttempts.get(ts.skipParentheses(node)) ?? numericShape(fn, node);
+		const shape = this.foldedAttempts.get(ts.skipParentheses(node)) ?? (boundary.optional ? 'optional' : numericShape(fn, node));
 		if (kept) this.scriptStored.set(node, source);
+		if (boundary.key) return this.lookupKey(fn, node, source, kind, boundary.to);
 		return this.convertMember(fn, node, source, kind, boundary.to, shape, mode);
+	}
+
+	// A number that the key type cannot hold equals no key of the container.
+	// Look it up unchanged. The runtime compares the kinds of both keys.
+	lookupKey(fn, node, source, kind, to) {
+		const numeric = fn.register(node), result = fn.register(node);
+		fn.emit(OP.MOVE, result, source);
+		fn.emit(OP.TAG_TEST, numeric, source, 1 << scalarRep(this.kind(kind)), node);
+		const other = fn.emit(OP.JUMP_FALSE, numeric);
+		const typed = presentValue(fn, node, source, this.kind(kind));
+		const misfit = fn.emit(OP.JUMP_FALSE, emit(fn, node, this.kind(to), M.FITS, typed));
+		fn.emit(OP.MOVE, result, emit(fn, node, this.kind(to), M.CONVERT, typed));
+		fn.patch(misfit);
+		fn.patch(other);
+		return result;
 	}
 
 	convertMember(fn, node, source, kind, to, shape, mode) {
