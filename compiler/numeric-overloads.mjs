@@ -453,7 +453,8 @@ function writtenContext(node, tools) {
 
 // The contextual type of a new collection, if the source wrote it. The
 // context of a generic call can come from the collection itself.
-function placeContext(node, { checker, contextOf }) {
+function placeContext(node, tools) {
+	const { checker, contextOf } = tools;
 	const type = contextOf(node);
 	if (!type) return;
 	for (;;) {
@@ -466,7 +467,8 @@ function placeContext(node, { checker, contextOf }) {
 		else if (ts.isReturnStatement(parent) || ts.isArrowFunction(parent))
 			return ts.findAncestor(parent, ts.isFunctionLike)?.type && type;
 		else if (ts.isCallExpression(parent) || ts.isNewExpression(parent))
-			return parent.typeArguments || !checker.getResolvedSignature(parent)?.declaration?.typeParameters ? type : undefined;
+			return parent.typeArguments || !checker.getResolvedSignature(parent)?.declaration?.typeParameters ||
+				['Map', 'Set'].some(name => ts.isNewExpression(parent) && writtenCollection(parent, name, tools)) ? type : undefined;
 		else return ts.isBinaryExpression(parent) && parent.right === node ? type : undefined;
 	}
 }
@@ -665,13 +667,13 @@ function projectResult(node, signature, slots, exact, { checker, annotated, poin
 	const erased = [...exact].find(([parameter, kind]) => {
 		seen.clear();
 		const shown = inferred?.[declaration.typeParameters.findIndex(p => checker.getTypeAtLocation(p.name) === parameter)];
-		return kind !== 'f64' && shown && annotated(shown) !== kind && nonNull(template) !== parameter && mentions(template, parameter);
+		return shown && annotated(shown) !== kind && (kind !== 'f64' || annotated(shown)) && nonNull(template) !== parameter && mentions(template, parameter);
 	});
 	if (!erased) return;
 	const replacements = projected?.replacements ?? [...slots].map(([parameter, slot], i) => !slot.named && exact.get(parameter) ||
 		projectedArgument(inferred[i], new Map(), { checker, annotated, pointer, names }));
 	if (replacements.every(Boolean)) constructorProjections?.set(node, { declaration, argumentsText: replacements.join(','), names });
-	else report(node, 98019, "The result of this call would store '" + erased[1] + "' as 'f64'. Specify the type arguments of the call.");
+	else report(node, 98019, "The result of this call needs '" + erased[1] + "'. Specify the type arguments of the call.");
 }
 
 // A callback result of the same T as a constant seed is a write (§3.1.9).

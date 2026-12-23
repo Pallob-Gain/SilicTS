@@ -1,5 +1,6 @@
 // SilicTS number view of plain JavaScript sources. Project license not selected.
 import ts from 'typescript';
+import { eachValue, fits, pairLiterals } from './literal-types.mjs';
 
 // A JavaScript program knows one numeric type. Its reads of machine values
 // (a string length, a typed array element, a TypeScript result) become f64
@@ -16,7 +17,8 @@ export const isScriptRead = node => casts.has(node);
 export const isCounting = node => counting.has(node);
 /** A field that a constructor creates by assignment. */
 export const isCreatedField = node => created.has(node);
-/** The names in a script that the projection cannot give one f64 variable. */
+/** The places in a script that the projection cannot give one numeric type,
+ * as { node, text } with the text of the source error. */
 export const scriptProblems = file => problems.get(file) ?? [];
 
 const key = node => node.kind + ':' + node.pos + ':' + node.end;
@@ -27,7 +29,7 @@ const isRead = node => ts.isIdentifier(node) || ts.isPropertyAccessExpression(no
 	ts.isCallExpression(node) || ts.isAwaitExpression(node) || ts.isYieldExpression(node) || ts.isArrayLiteralExpression(node);
 
 // A stored place, not a read. Destructuring targets nest in literals.
-function isTarget(node) {
+export function isTarget(node) {
 	let { parent } = node;
 	while (ts.isParenthesizedExpression(parent)) {
 		node = parent;
@@ -54,6 +56,24 @@ function isUnused(node) {
 const byteViews = /^(?:Uint(?:8|16|32)|Uint8Clamped|Int(?:8|16|32)|Float(?:32|64)|Packed)Array$/;
 const isBranded = type => type.isIntersection() && type.types.some(item => item.flags & T.NumberLike);
 const arms = type => type.isUnion() ? type.types : [type];
+const storesMachine = (checker, type, seen = new Set()) => arms(type).some(arm => {
+	if (isBranded(arm) || seen.has(arm) || !(arm.flags & T.Object)) return isBranded(arm);
+	seen.add(arm);
+	return (checker.isArrayType(arm) || checker.isTupleType(arm) ? checker.getTypeArguments(arm) : arm.getProperties().map(field => checker.getTypeOfSymbol(field)))
+		.some(item => storesMachine(checker, item, seen));
+});
+
+// The least and the greatest value of a machine integer type.
+function rangeOf(kind) {
+	const [, sign, size] = /^([iu])(8|16|32|64|size)$/.exec(kind) ?? [];
+	const bits = size === 'size' ? 32 : +size;
+	return sign === 'i' ? [-(2 ** (bits - 1)), 2 ** (bits - 1) - 1] : sign ? [0, 2 ** bits - 1] : undefined;
+}
+function holdsNumber(slot, value) {
+	if (slot === 'f32') return Object.is(Math.fround(value), value);
+	const range = rangeOf(slot);
+	return !!range && Number.isInteger(value) && !Object.is(value, -0) && value >= range[0] && value <= range[1];
+}
 
 // The type that JavaScript sees, as syntax, or undefined when a machine
 // number shares a union with an object. A later narrowed read converts.
@@ -71,6 +91,26 @@ function castType(type, present) {
 		else return;
 	}
 	return [...texts].join(' | ');
+}
+
+// A container type with its machine numbers, as syntax.
+function storedType(checker, type, depth = 0) {
+	if (depth > 8) return;
+	const texts = arms(type).map(arm => {
+		if (isBranded(arm)) return arm.aliasSymbol?.name;
+		if (!(arm.flags & T.Object)) return castType(arm);
+		const list = checker.isArrayType(arm), tuple = checker.isTupleType(arm);
+		if (list || tuple) {
+			const items = checker.getTypeArguments(arm).map(item => storedType(checker, item, depth + 1));
+			return items.every(Boolean) ? list ? '(' + items[0] + ')[]' : '[' + items.join(', ') + ']' : undefined;
+		}
+		const fields = arm.getProperties().map(field => {
+			const text = storedType(checker, checker.getTypeOfSymbol(field), depth + 1);
+			return text && JSON.stringify(field.name) + (field.flags & ts.SymbolFlags.Optional ? '?: ' : ': ') + text;
+		});
+		return fields.length && fields.every(Boolean) && !arm.getCallSignatures().length ? '{ ' + fields.join('; ') + ' }' : undefined;
+	});
+	return texts.every(Boolean) ? [...new Set(texts)].join(' | ') : undefined;
 }
 
 // Calls that build a new Array from existing elements. JavaScript may store
@@ -159,7 +199,7 @@ function assignedFields(node, checker) {
 }
 
 function scan(file, checker) {
-	const reads = new Map(), writes = new Map(), shadows = new Map(), fields = new Map(), fieldTypes = new Map(), uses = new Map(), errors = new Map();
+	const reads = new Map(), writes = new Map(), shadows = new Map(), fields = new Map(), fieldTypes = new Map(), uses = new Map(), errors = new Map(), literals = new Map();
 	const declaration = node => {
 		let symbol = checker.getSymbolAtLocation(node);
 		if (symbol?.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
@@ -203,6 +243,37 @@ function scan(file, checker) {
 		const { parent } = node, call = ts.isPropertyAccessExpression(parent) && parent.expression === node ? parent.parent : parent;
 		return builds(call, joining) && (call === parent || call.expression === parent) ? call : undefined;
 	};
+	// Whether a machine slot holds every number that a value can have.
+	function holdsExactly(value, slot) {
+		if (ts.isParenthesizedExpression(value)) return holdsExactly(value.expression, slot);
+		if (ts.isConditionalExpression(value)) return holdsExactly(value.whenTrue, slot) && holdsExactly(value.whenFalse, slot);
+		const minus = ts.isPrefixUnaryExpression(value) && value.operator === ts.SyntaxKind.MinusToken, digits = minus ? value.operand : value;
+		if (ts.isNumericLiteral(digits)) return holdsNumber(slot, minus ? -digits.text : +digits.text);
+		const decl = ts.isIdentifier(value) && (ts.isShorthandPropertyAssignment(value.parent)
+			? checker.getShorthandAssignmentValueSymbol(value.parent)?.valueDeclaration : declaration(value));
+		// A default in a pattern still reads the received value.
+		if (decl && writes.has(decl) && !(ts.isBindingElement(decl) && ts.findAncestor(value, node => node === decl.parent))) return false;
+		const kind = arms(checker.getNonNullableType(checker.getTypeAtLocation(value))).find(isBranded)?.aliasSymbol?.name;
+		if (kind) return kind === slot || rangeOf(kind)?.every(end => holdsNumber(slot, end));
+		return !!decl && ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) && !!decl.initializer && holdsExactly(decl.initializer, slot);
+	}
+	// A new literal beside a declared container stores the same types.
+	(function visit(node) {
+		ts.forEachChild(node, visit);
+		const context = !ts.isBindingElement(node) && !ts.isFunctionLike(node) && ts.isExpression(node) && checker.getContextualType(node);
+		if (context && !(context.flags & T.Any)) return;
+		pairLiterals(node, checker, (literal, type) => {
+			if (!storesMachine(checker, type)) return false;
+			const text = fits(literal, type, checker) && storedType(checker, type), problem = eachValue(literal, type, checker, (item, slot) => {
+				const isNumber = checker.isTypeAssignableTo(checker.getNonNullableType(checker.getTypeAtLocation(item)), checker.getNumberType());
+				return isBranded(slot) && isNumber && !holdsExactly(item, slot.aliasSymbol?.name) && { item, kind: slot.aliasSymbol?.name };
+			});
+			if (problem) errors.set(key(problem.item), 'The value beside this literal stores ' + problem.kind +
+				', which cannot hold every number that this expression can have. Write the type of the literal in a JSDoc comment.');
+			else if (text) literals.set(key(literal), text);
+			return !!text || !!problem;
+		});
+	})(file);
 	(function visit(node) {
 		ts.forEachChild(node, visit);
 		if (ts.isClassLike(node)) for (const [name, target] of assignedFields(node, checker)) {
@@ -216,6 +287,7 @@ function scan(file, checker) {
 		if (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) return;
 		if (isTarget(node) || isUnused(node) || ts.isOptionalChain(node.parent) && node.parent.expression === node) return;
 		const type = checker.getTypeAtLocation(node);
+		if (literals.has(key(node))) return;
 		if (ts.isArrayLiteralExpression(node) || checker.isArrayType(type)) {
 			if (!checker.isArrayType(type)) return;
 			const [element] = checker.getTypeArguments(type);
@@ -260,13 +332,14 @@ function scan(file, checker) {
 			}
 			ts.forEachChild(child, next => visit(next, inner || ts.isFunctionLike(child) || ts.isClassLike(child)));
 		})(part, false);
-		if (problem) errors.set(key(problem), decl.name.text);
+		if (problem) errors.set(key(problem), 'A default value captures or assigns ' + decl.name.text +
+			', which this code also assigns. Keep ' + decl.name.text + ' unchanged and assign to a new variable.');
 		else {
 			for (const use of found) uses.set(key(use), key(decl));
 			shadows.set(key(decl), text);
 		}
 	}
-	return { reads, shadows, fields, fieldTypes, types, steps, uses, errors };
+	return { reads, shadows, fields, fieldTypes, literals, types, steps, uses, errors };
 }
 
 function place(node, parent, range, file) {
@@ -285,14 +358,18 @@ function replaceChild(parent, node, next) {
 	}
 }
 
-function project(file, { reads, shadows, fields, fieldTypes, types: counted, steps, uses, errors }) {
+function project(file, { reads, shadows, fields, fieldTypes, literals, types: counted, steps, uses, errors }) {
 	problems.set(file, []);
-	const types = ts.createSourceFile('cast.ts', [...new Set([...reads.values(), ...shadows.values(), ...fieldTypes.values()])].filter(Boolean)
+	const types = ts.createSourceFile('cast.ts', [...new Set([...reads.values(), ...shadows.values(), ...fieldTypes.values(), ...literals.values()])].filter(Boolean)
 		.map(text => 'type _ = ' + text + ';').join('\n'), ts.ScriptTarget.Latest, false);
 	const syntax = new Map(types.statements.map(statement => [statement.type.getText(types), statement.type]));
 	const copyType = node => ts.isUnionTypeNode(node) ? F.createUnionTypeNode(node.types.map(copyType))
 		: ts.isParenthesizedTypeNode(node) ? F.createParenthesizedType(copyType(node.type))
 			: ts.isArrayTypeNode(node) ? F.createArrayTypeNode(copyType(node.elementType))
+			: ts.isTupleTypeNode(node) ? F.createTupleTypeNode(node.elements.map(copyType))
+			: ts.isTypeReferenceNode(node) ? F.createTypeReferenceNode(node.typeName.text)
+			: ts.isTypeLiteralNode(node) ? F.createTypeLiteralNode(node.members.map(field => F.createPropertySignature(undefined,
+				F.createStringLiteral(field.name.text), field.questionToken && F.createToken(ts.SyntaxKind.QuestionToken), copyType(field.type))))
 				: ts.isLiteralTypeNode(node) ? F.createLiteralTypeNode(node.literal.kind === ts.SyntaxKind.NullKeyword
 					? F.createNull() : F.createStringLiteral(node.literal.text))
 					: F.createKeywordTypeNode(node.kind);
@@ -303,7 +380,7 @@ function project(file, { reads, shadows, fields, fieldTypes, types: counted, ste
 	function read(node, text, parent = node.parent) {
 		const cast = place(F.createParenthesizedExpression(node), parent, node, file);
 		cast.expression = node;
-		casts.add(cast);
+		if (!literals.has(key(node))) casts.add(cast);
 		if (text) {
 			const type = F.createJSDocTypeExpression(copyType(syntax.get(text)));
 			const doc = F.createJSDocComment(undefined, [F.createJSDocTypeTag(undefined, type)]);
@@ -330,9 +407,11 @@ function project(file, { reads, shadows, fields, fieldTypes, types: counted, ste
 		if (ts.isVariableDeclaration(node) && counted.has(key(node))) countIn(node);
 		if ((ts.isBinaryExpression(node) || isUpdate(node)) && steps.has(key(node))) counting.add(node);
 	}
-	for (const node of nodes) if (ts.isIdentifier(node) && errors.has(key(node))) problems.get(file).push(node);
+	for (const node of nodes) if (errors.has(key(node))) problems.get(file).push({ node, text: errors.get(key(node)) });
 	for (const node of nodes) {
-		const text = isRead(node) ? reads.get(key(node)) : undefined;
+		const stored = ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node) ? literals.get(key(node)) : undefined;
+		if (stored) replaceChild(node.parent, node, read(node, stored));
+		const text = isRead(node) && !stored ? reads.get(key(node)) : undefined;
 		if (text === undefined || isTarget(node) || ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) continue;
 		const { parent } = node;
 		if (ts.isShorthandPropertyAssignment(parent)) {
@@ -445,18 +524,20 @@ function project(file, { reads, shadows, fields, fieldTypes, types: counted, ste
 export function scriptProgram(program, options, host) {
 	const files = program.getSourceFiles().filter(isScript).map(file => file.fileName);
 	if (!files.length) return program;
-	const plans = new Map(files.map(file => [file, { reads: new Map(), shadows: new Map(), fields: new Map(), fieldTypes: new Map(), uses: new Map(), errors: new Map(), types: new Set(), steps: new Set() }]));
+	const plans = new Map(files.map(file => [file, { reads: new Map(), shadows: new Map(), fields: new Map(), fieldTypes: new Map(), literals: new Map(), uses: new Map(), errors: new Map(), types: new Set(), steps: new Set() }]));
 	for (let round = 0; round < 8; round++) {
 		const checker = program.getTypeChecker();
 		let changed = false;
 		for (const name of files) {
 			const plan = plans.get(name), next = scan(program.getSourceFile(name), checker);
-			for (const part of ['reads', 'shadows', 'fields', 'fieldTypes', 'uses', 'errors']) for (const [node, text] of next[part]) {
+			// Reads of a literal depend on its type. Plan them in the next round.
+			const waits = [...next.literals.keys()].some(node => !plan.literals.has(node));
+			for (const part of waits ? ['literals'] : ['reads', 'shadows', 'fields', 'fieldTypes', 'literals', 'uses', 'errors']) for (const [node, text] of next[part]) {
 				if (plan[part].has(node)) continue;
 				plan[part].set(node, text);
 				changed = true;
 			}
-			for (const part of ['types', 'steps']) for (const node of next[part]) {
+			for (const part of waits ? [] : ['types', 'steps']) for (const node of next[part]) {
 				changed ||= !plan[part].has(node);
 				plan[part].add(node);
 			}

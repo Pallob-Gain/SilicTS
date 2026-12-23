@@ -3,9 +3,13 @@ import ts from 'typescript';
 import { commonType, underlyingType } from './numeric-rules.mjs';
 import { isScriptRead } from './script-numbers.mjs';
 
-// Integer constants of one slot need the first type that holds them all.
-export const joinWidths = (items, pointer) => items.every(item => typeof item !== 'string' && item.family !== 'floating')
-	? underlyingType(items) : commonType(items, { pointer });
+// Integer constants of one slot need the first type that holds them all. The
+// slot of an existing container keeps its type. New literals take that type.
+export function joinWidths(items, pointer) {
+	const held = items.flatMap(item => item.held ?? []);
+	if (held.length) items = held;
+	return items.every(item => typeof item !== 'string' && item.family !== 'floating') ? underlyingType(items) : commonType(items, { pointer });
+}
 
 // Only anonymous data literals can be re-created structurally. Never
 // manufacture a replacement for a class, alias, method or index signature.
@@ -130,13 +134,14 @@ export function freshWidths(value, widths, tools, path = []) {
 		if (width) widths.set(key, [...widths.get(key) ?? [], width]);
 	};
 	const seen = new Set();
-	function slots(type, path) {
+	// The elements of a spread are copied. Every deeper container is shared.
+	function slots(type, path, copied = false) {
 		type = checker.getNonNullableType(type);
 		const width = annotated(type);
-		if (width) return add(path, width);
+		if (width) return add(path, copied ? width : { held: width });
 		if (seen.has(type) || path.length > 32 || type.aliasSymbol) return;
 		seen.add(type);
-		if (type.isUnion()) for (const item of type.types) slots(item, path);
+		if (type.isUnion()) for (const item of type.types) slots(item, path, copied);
 		else if (checker.isArrayType(type)) slots(checker.getTypeArguments(type)[0], [...path, '*']);
 		else if (checker.isTupleType(type)) checker.getTypeArguments(type).forEach((item, i) => slots(item, [...path, i]));
 		else if (type.symbol?.flags & (ts.SymbolFlags.ObjectLiteral | ts.SymbolFlags.TypeLiteral))
@@ -154,7 +159,7 @@ export function freshWidths(value, widths, tools, path = []) {
 			sources.push(field.expression);
 			const later = new Set(value.properties.slice(i + 1).map(item => item.name?.text));
 			for (const item of checker.getTypeAtLocation(field.expression).getProperties())
-				if (!later.has(item.name)) slots(checker.getTypeOfSymbol(item), [...path, item.name]);
+				if (!later.has(item.name)) slots(checker.getTypeOfSymbol(item), [...path, item.name], true);
 			return value.properties.slice(i + 1).every(item => !ts.isSpreadAssignment(item));
 		}
 		return (ts.isPropertyAssignment(field) || ts.isShorthandPropertyAssignment(field)) &&
@@ -169,7 +174,7 @@ export function freshWidths(value, widths, tools, path = []) {
 			const type = checker.getNonNullableType(checker.getTypeAtLocation(item.expression));
 			sources.push(item.expression);
 			if (!checker.isArrayType(type)) return false;
-			slots(type, path);
+			slots(checker.getTypeArguments(type)[0], [...path, '*'], true);
 			return true;
 		});
 	}
@@ -181,6 +186,10 @@ export function freshWidths(value, widths, tools, path = []) {
 	}
 	return true;
 }
+
+/** Whether a type annotation comes from inference and not from the source. */
+export const isProjected = type => projectedTypes.has(type);
+const projectedTypes = new WeakSet();
 
 // Reuse TS's substitution of a resolved constructor through every alias,
 // member, callback and return type. The separate checker owns its inference
@@ -221,6 +230,7 @@ function specialize(program, projections, failed) {
 	[...projections].forEach(([node, projection], i) => {
 		if (projection.declaration) return;
 		const type = sites[i].elements[0];
+		projectedTypes.add(type);
 		if (projection.undeclared) projection.undo = assertType(node, type);
 		else node.type = type;
 	});

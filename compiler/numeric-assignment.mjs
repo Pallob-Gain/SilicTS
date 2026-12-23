@@ -118,7 +118,7 @@ export function inferAssignedKinds(bindings, { constant, typeOf, integralByForm 
 						continue;
 					}
 					const kind = write.projected ?? typeOf(node, read, pointer);
-					if (!kind) reject(node, 'A write has no resolved numeric type');
+					if (!kind) reject(node, 'A write has no resolved numeric type. Declare the type of the variable');
 					if (kind !== 'open') storageType(kind);
 					if (floating) {
 						if (kind === 'f64' || (kind === 'f32' && floatKind === 'open')) floatKind = kind;
