@@ -175,7 +175,9 @@ pub(super) fn write_frame(
     f: &Function,
     kinds: &[Kind],
     registers: &[usize],
-    pc: usize,
+    // One instruction can write back on its direct and on its general path.
+    // Each of them needs its own names.
+    site: impl std::fmt::Display,
     layout: uvm_runtime::kernel::layout::Layout10,
 ) -> bool {
     if registers.is_empty() || !registers.iter().all(|&r| permanent(f, kinds, r)) {
@@ -185,10 +187,10 @@ pub(super) fn write_frame(
     // current arena and its logical base once at this boundary.
     // A clean local can be uninitialized on a join. Only load dirty ones.
     out.push_str("  ; silicts-internal\n");
-    let frame = super::strings::slot(out, &format!("spill_{pc}"), 0, layout.pointer_bytes == 4);
+    let frame = super::strings::slot(out, &format!("spill_{site}"), 0, layout.pointer_bytes == 4);
     for &r in registers {
         let kind = kinds[r];
-        let p = format!("spill_{pc}_{r}");
+        let p = format!("spill_{site}_{r}");
         writeln!(out, "  %{p}_dirty = load i1, ptr %dirty_{r}
   br i1 %{p}_dirty, label %{p}_write, label %{p}_done
 {p}_write:

@@ -344,7 +344,7 @@ view_fast_{pc}:
             if site.publish {
                 // The slot only ever holds this scalar kind. Replacing it
                 // cannot release an owner or change a quota.
-                let written = spills::write_frame(out, f, &a.kinds, &[value], pc, native.unwrap());
+                let written = spills::write_frame(out, f, &a.kinds, &[value], format_args!("view_{pc}"), native.unwrap());
                 debug_assert!(written);
             }
         }

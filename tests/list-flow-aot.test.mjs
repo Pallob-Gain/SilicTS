@@ -94,7 +94,8 @@ test('a list keeps compact storage through every place that holds it', () => {
 		['function f(v: i32[]): i32 { return v[0]; } console.log(f([1]), f([2, 3]));', 2],
 		['function f(): f32[] { return [1, 2]; } const v = f(); v[0] = 3; console.log(v[0]);', 1],
 		['let v: i32[] = [1]; function f(): void { v = [2, 3]; } f(); console.log(v.length);', 2],
-		['class A { private readonly v: i32[] = []; add(x: i32): i32 { return this.v.push(x); } } console.log(new A().add(1));', 1],
+		// One in the instance built in place, one in the constructor itself.
+		['class A { private readonly v: i32[] = []; add(x: i32): i32 { return this.v.push(x); } } console.log(new A().add(1));', 2],
 		['const r = { v: [1, 2] }; function f(): i32 { r.v[1] = 3; return r.v[1]; } console.log(f());', 1],
 		['const v: i32[] = [1]; const f = (): i32 => v.push(2); console.log(f(), f());', 1],
 		['function f<T>(v: T[]): i32 { return v.length; } console.log(f<i32>([1]), f<boolean>([true]));', 0],
