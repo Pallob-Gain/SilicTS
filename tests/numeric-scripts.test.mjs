@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import ts from 'typescript';
+import { compileSource } from '../compiler/index.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
 // JavaScript has one numeric type. The same module must give the same text
@@ -214,6 +215,27 @@ const modules = [
 		[T + 'async function f(a) { let t = 0; for await (const n of a.map(async s => s.length)) t += n / 2; for await (const n of [Promise.resolve(a.length)]) t += n / 4; return t; }',
 			"await f(['abc', 'de'])"],
 	]],
+	// A default runs before the copy that the function writes. It reads the
+	// received value.
+	['defaults that name a written value', [
+		['/** @param {{ a: int, b?: int }} o */ export function f(o) { let { a, b = a } = o; a /= 2; return a + b; }',
+			"f({ a: 3 }) + ' ' + f({ a: 3, b: 5 })"],
+		['/** @param {{ a: int, b?: int }} o */ export function f({ a, b = a }) { a /= 2; b /= 4; return a + b; }',
+			"f({ a: 3 }) + ' ' + f({ a: 3, b: 5 })"],
+		['/** @param {{ a: int, b?: int }[]} l */ export function f(l) { let r = ""; for (let { a, b = a } of l) { a /= 2; r += a + b + " "; } return r + l.map(({ a, b = a }) => { a /= 2; return a + b; }).join(); }',
+			'f([{ a: 3 }, { a: 3, b: 5 }])'],
+		['/** @param {int[]} l */ export function f(l) { let [a, b = a] = l; a /= 2; return a + b; }',
+			"f([3]) + ' ' + f([3, 5])"],
+		['/** @param {{ a: int, b?: number, q: { c?: int, t?: string } }} o */ export function f({ a, b = a / 2, q: { c = a, t = `${a}` } }) { a /= 2; return a + b + c + t; }',
+			"f({ a: 3, q: {} }) + ' ' + f({ a: 3, b: 0.25, q: { c: 1, t: 'x' } })"],
+		// The parameter of an inner function has the same name.
+		['/** @param {int} n */ export function f(n, m = n * 2, g = (/** @type {number} */ n) => n) { n += 0.5; return n + m + g(7); }',
+			'f(1)'],
+		['/** @param {int} a @param {int} [b] */ export function f(a, b = a) { a /= 2; b /= 4; return a + b; }',
+			"f(3) + ' ' + f(3, 5)"],
+		['const k = 10;\n/** @param {{ a?: int, b?: u8, c?: int }} o */ export function f(o) { let { a = 4, b = o.c ? 200 : 7, c = k } = o; a /= 8; return a + b / 16 + c / 4; }',
+			"f({ a: 3 }) + ' ' + f({ b: 1, c: 2 })"],
+	]],
 	['lengths in patterns', [
 		['/** @param {string} s @param {number[]} a @param {Uint8Array} b @param {Map<string, Set<string>>} m */ export function f(s, a, b, m) { let n = 0, k = "", r = ""; const o = { n: 0 }; ({ length: n } = s); r += n / 2; ({ length: n } = a); r += n / 2; ({ length: n } = b); r += n / 2; ({ size: n } = m); r += n / 2; ' +
 			'for ({ length: n } of ["ab", "cde"]) r += n / 2; for ([k, { size: n }] of m) r += k + n / 2; ({ length: o.n } = s); r += o.n / 2; for (const [k, { size }] of m) r += k + size / 2; const { byteLength, length: l } = b, { size } = m; return r + byteLength / 2 + l / 2 + size / 2; }',
@@ -384,6 +406,21 @@ const loops = [
 	'const c = new Float32Array(a.length); for (let i = 0; i < c.length; i++) c[i] = i / 3; for (let i = 0; i < c.length; i++) add(c[i] * 2);',
 	'const d = new DataView(new ArrayBuffer(8)); for (let i = 0; i < d.byteLength; i++) d.setUint8(i, i * 40.5); add(d.getUint16(1) / 2); add(d.byteLength / 3);',
 ];
+
+test('a JavaScript default does not lose a fraction or the written value', () => {
+	const rejects = ([source, value], message) => assert.throws(() => compileSource(`import { f } from './lib.js'; console.log(String(f(${value})));`,
+		{ fileName: 'main.ts', files: { 'lib.js': source } }), message);
+	for (const row of [
+		['/** @param {int} n */ export function f(n, g = () => n) { n += 0.5; return g(); }', '1'],
+		['/** @param {int} n */ export function f(n, m = n++) { n += 0.5; return n + m; }', '1'],
+		['/** @param {{ a: int, g?: () => number }} o */ export function f({ a, g = () => a }) { a /= 2; return a + g(); }', '{ a: 3 }'],
+	]) rejects(row, /A default value captures or assigns [an], which this code also assigns/);
+	for (const row of [
+		['/** @param {int} [n] */ export function f(n = 0.5) { return n / 2; }', ''],
+		['/** @param {{ b?: int }} o */ export function f({ b = 0.5 }) { return b / 2; }', '{}'],
+		['/** @param {{ a: u32, b?: int }} o */ export function f({ a, b = a }) { return a + b; }', '{ a: 3 }'],
+	]) rejects(row, /This default can have a value that i32 cannot store/);
+});
 
 test('a JavaScript copy of an inferred TypeScript collection can store a fraction', t => compareTyped(t, {
 	source: "import { f } from './copy.js'; console.log(f());",

@@ -9,10 +9,10 @@ import { createNumericConstantResolver } from './numeric-constants.mjs';
 import { admitsNumber, checkNumericConstraint, resolveNumericSignature, writtenCollection } from './numeric-overloads.mjs';
 import { inferConstantBindings, integralExpression, numericReturns } from './numeric-assignment.mjs';
 import { freshWidths, isMixed, joinWidths, projectedArgument } from './numeric-constructors.mjs';
-import { commonType, constantType, defaultType, isFloat, resultType, underlyingType } from './numeric-rules.mjs';
+import { commonType, constantType, defaultType, holds, isFloat, resultType, underlyingType } from './numeric-rules.mjs';
 import { contextualType } from './contextual-types.mjs';
 import { presentType } from './optional-types.mjs';
-import { isCounting, isScriptRead } from './script-numbers.mjs';
+import { isCounting, isScriptRead, scriptProblems } from './script-numbers.mjs';
 
 const arithmetic = new Set(['+', '-', '*', '/', '%', '**', '<<', '>>', '>>>', '|', '&', '^']);
 const relations = new Set(['<', '>', '<=', '>=', '==', '!=', '===', '!==']);
@@ -233,6 +233,29 @@ export function machineExpressions(validator, declarations, options) {
 			if (ts.isPropertyAccessExpression(callee) && symbolOf(unwrap(callee.expression)) === math)
 				return callee.name.text;
 		}, arm => expression(arm));
+	}
+	// The value of a JavaScript literal or of a const that names one.
+	function scriptConstant(node) {
+		while (ts.isParenthesizedExpression(node)) node = node.expression;
+		if (ts.isNumericLiteral(node)) return Number(node.text);
+		if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.MinusToken) {
+			const value = scriptConstant(node.operand);
+			return value === undefined ? undefined : -value;
+		}
+		const decl = ts.isIdentifier(node) ? symbolOf(node)?.valueDeclaration : undefined;
+		return decl && js(decl) && ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) && decl.initializer && !ts.getJSDocType(decl) &&
+			decl.parent.flags & ts.NodeFlags.Const ? scriptConstant(decl.initializer) : undefined;
+	}
+	// A default of a JavaScript pattern, such as { a, b = a }, whose value the
+	// integer slot stores exactly.
+	function fitsSlot(node, to) {
+		while (ts.isParenthesizedExpression(node)) node = node.expression;
+		if (isFloat(to)) return true;
+		if (ts.isConditionalExpression(node)) return fitsSlot(node.whenTrue, to) && fitsSlot(node.whenFalse, to);
+		const value = scriptConstant(node);
+		if (value !== undefined) return !Object.is(value, -0) && holds(to, { value }, pointer);
+		const from = expression(node);
+		return from && !isFloat(from) ? holds(to, from, pointer) : !fractionalWrite(node);
 	}
 	function record(node, kind) {
 		if (kind && kind !== 'bool') kinds.set(node, kind);
@@ -2068,14 +2091,19 @@ export function machineExpressions(validator, declarations, options) {
 				'The numeric type of this slot is not known here, so its default has no type. Declare the type of the value that this pattern reads.');
 			if (target) {
 				bindings.set(node, target);
-				if (js(node) && !isFloat(target) && fractionalWrite(node.initializer)) report(node.initializer, 98019,
-					'This default can have a fraction, but the slot stores ' + target + '. Read the slot first, then replace undefined.');
+				if (js(node) && !fitsSlot(node.initializer, target)) report(node.initializer, 98019,
+					'This default can have a value that ' + target + ' cannot store. Read the slot first, then replace undefined.');
 				convert(node.initializer, target);
 			}
 		}
 		if (ts.isVariableDeclaration(node) || ts.isParameter(node) || ts.isPropertyDeclaration(node)) {
 			declareLiteral(node);
 			if (ts.isBindingPattern(node.name)) return;
+			if (ts.isParameter(node) && js(node) && node.initializer) {
+				const to = binding(node);
+				if (to && !fitsSlot(node.initializer, to)) report(node.initializer, 98019,
+					'This default can have a value that ' + to + ' cannot store. Give the parameter the type number.');
+			}
 			const target = binding(node);
 			if (target) {
 				bindings.set(node, target);
@@ -2225,6 +2253,8 @@ export function machineExpressions(validator, declarations, options) {
 	for (const file of validator.files) {
 		if (builtins?.isOwnedSource(file) || file.isDeclarationFile && /(?:^|[\\/])node_modules[\\/]/.test(file.fileName)) continue;
 		walk(file);
+		for (const node of scriptProblems(file)) report(node, 98019, 'A default value captures or assigns ' + node.text +
+			', which this code also assigns. Keep ' + node.text + ' unchanged and assign to a new variable.');
 	}
 	declareLiterals();
 	const facts = new Map();

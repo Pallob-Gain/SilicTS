@@ -40,6 +40,13 @@ function layout(type, pointer) {
 	return integerLayout(bits(type, pointer), storageType(type)[0] === 'i');
 }
 
+/** Whether an integer type stores every value of another integer type, or a constant. */
+export function holds(type, value, pointer) {
+	const outer = layout(type, pointer);
+	if (typeof value === 'string') return !isFloat(value) && contains(outer, layout(value, pointer));
+	return Number.isInteger(Number(value.value)) && fits(outer, BigInt(value.value));
+}
+
 export function promote(type) {
 	const t = storageType(type);
 	return ['i8', 'u8', 'i16', 'u16'].includes(t) ? 'i32' : t;

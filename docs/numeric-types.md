@@ -66,6 +66,11 @@ The counter of a loop such as `for (let i = 0; i < list.length; i++)` is an `i32
 
 A container that TypeScript passes to JavaScript keeps its declared element type. An `int[]` still holds integers after `list[0] = 0.5` in JavaScript. A lookup in a `Map<int, V>` or `Set<int>` finds nothing for a fraction, NaN or a number outside the key type, as in Node. To add such a key stops the program, because the container cannot store it. A container that JavaScript creates itself, for example with `list.slice()`, `[...list]`, `new Map(map)` or `new Set(set)`, holds `f64` values, and `list.concat(0.5)` keeps the fraction. `reduce` without an initial value also computes in `f64`. A list with a written machine type cannot be passed as `number[]`. Give the parameter the type `int[]` in its JSDoc comment.
 
+JavaScript code can assign any number to a parameter or a destructured name. Two forms with a default value are source errors:
+
+- A function in the default captures the name and the code also assigns it, as in `f(n, get = () => n) { n += 0.5; }`. Assign to a new variable instead.
+- The default can have a value that the declared integer type cannot store, as in `const { rate = 0.5 } = options` with `rate?: int`. Read the slot first, then replace `undefined`.
+
 Types come from inference and JSDoc comments. A value without a known type is rejected as `any`. A generator needs a complete `@returns {Generator<number, void, undefined>}` comment. A class can create its fields by assignment in the constructor (see [classes](classes-guide.md)).
 
 ## Reading numeric text
