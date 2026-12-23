@@ -541,6 +541,7 @@ export class LibraryLanguage {
 	copied(fn, node, item, copy, proven) {
 		const machine = this.compiler.machine, kind = machine.kind(copy.from);
 		if (kind === machine.kind(copy.to)) return item;
+		if (copy.mixed) return machine.convertMember(fn, node, item, copy.from, copy.to, 'optional', copy.modular && 'wrap');
 		if (!proven) {
 			const raw = fn.register(node);
 			fn.emit(OP.UNBOX, raw, item, kind ? REP.U8 + kind - 1 : REP.NUMBER, node);
@@ -822,9 +823,11 @@ export class LibraryLanguage {
 			return emitArrayCallback(this, fn, name, object, node, inline ? body : undefined, this.machineLists?.steady.has(node));
 		if(args.length<1||args.length>2||args.some(ts.isSpreadElement))fn.fail(node,`Array.${name} requires a callback and an optional second argument`);
 		const callback=fn.expression(args[0]),extra=args[1]?fn.expression(args[1]):this.undefined(fn,node);
-		let helper=this.arrayHelpers.get(name);
+		// JavaScript folds a list of machine numbers in binary64.
+		const element=this.compiler.machine?.report.scriptCalls.get(node),key=element?`${name}_${element}`:name;
+		let helper=this.arrayHelpers.get(key);
 		if(!helper) {
-			helper=this.compiler.makeFunction(`__array_${name}`);this.arrayHelpers.set(name,helper);
+			helper=this.compiler.makeFunction(`__array_${key}`);this.arrayHelpers.set(key,helper);
 			const array=helper.register(node),operation=helper.register(node),context=helper.register(node),provided=helper.register(node);
 			this.compiler.callables.push({fn:helper.id,arity:4});
 			const machine = this.compiler.machine;
@@ -842,7 +845,7 @@ export class LibraryLanguage {
 			if(reduce) {
 				const first=helper.emit(OP.JUMP_FALSE,seen);
 				const next=helper.callValues(OP.INVOKE,operation,[result,value,index,array],node);helper.emit(OP.MOVE,result,next);const advance=helper.emit(OP.JUMP);
-				helper.patch(first);helper.emit(OP.MOVE,result,value);helper.emit(OP.CONST,seen,this.compiler.constant(true));helper.patch(advance);
+				helper.patch(first);helper.emit(OP.MOVE,result,element?this.copied(helper,node,value,{from:element,to:'f64'}):value);helper.emit(OP.CONST,seen,this.compiler.constant(true));helper.patch(advance);
 			} else {
 				const returned=helper.callValues(OP.INVOKE_METHOD,operation,[context,value,index,array],node);
 				if(name==='map')this.set(helper,result,index,returned,node);

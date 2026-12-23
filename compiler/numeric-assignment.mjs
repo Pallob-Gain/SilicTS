@@ -599,14 +599,14 @@ function indexReductions(validator, options, groups, files, keyOf, aliases, proj
 			receiver.nativeOrigin || ['tuple', 'array'].includes(receiver.kind) ? types.element(receiver) : undefined;
 		// f64 has the checker's number shape. Accept it only with a
 		// verified Float64Array or PackedArray storage declaration.
-		if (element?.kind !== 'native') {
+		if (element?.kind !== 'native' && !options.enumWidth?.(element?.type)) {
 			if (element?.kind !== 'number' || !['Float64Array', 'PackedArray'].includes(receiver.nativeOrigin)) return;
 			const current = callback.parameters[1];
 			if (current && ts.isIdentifier(current.name) && !current.type && !current.initializer &&
 				!current.dotDotDotToken && !ts.getJSDocType(current)) options.contexts?.set(current, 'f64');
 		}
 		const initial = options.constant(seed);
-		if (!initial) return;
+		if (!initial || options.enumWidth?.(checker.getTypeAtLocation(param))) return;
 		const writes = [];
 		collectReturns(callback, param, writes);
 		if (!writes.length) return;
@@ -650,6 +650,8 @@ export function inferConstantBindings(validator, declarations, options) {
 		if (!ts.isPropertyDeclaration(d) &&
 			!(ts.isVariableDeclaration(d) && ts.isVariableDeclarationList(d.parent)
 				&& !(d.parent.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using)))) continue;
+		// The enum itself is the type of let mode = Mode.Idle.
+		if (options.enumWidth?.(validator.checker.getTypeAtLocation(d.name))) continue;
 		const initial = options.constant(d.initializer);
 		if (!initial && (d.initializer || !ts.isVariableDeclaration(d))) continue;
 		files.add(d.getSourceFile());

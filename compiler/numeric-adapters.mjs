@@ -26,7 +26,7 @@ export function numericAdapter(node, declaration, source, target, ephemeral, too
 	const parameter = p => checker.getTypeOfSymbolAtLocation(p, node);
 	const plain = p => !(p.flags & ts.SymbolFlags.Optional) && !p.valueDeclaration?.dotDotDotToken && !p.valueDeclaration?.initializer;
 	if (!called.parameters.every(plain) || !expected.parameters.every(plain)) return;
-	const scalar = t => !t.isUnion() && annotated(t);
+	const scalar = t => (!t.isUnion() || t.flags & ts.TypeFlags.EnumLike) && annotated(t);
 	const inputs = [], identity = [];
 	for (const [index, formal] of expected.parameters.entries()) {
 		const supplied = parameter(formal), from = tools.slots?.inputs[index] ?? scalar(supplied);

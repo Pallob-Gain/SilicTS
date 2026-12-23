@@ -3,7 +3,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import ts from 'typescript';
 import { compileSource } from '../compiler/index.mjs';
-import { compareTyped } from './typed-executors.mjs';
+import { compareTyped as compare } from './typed-executors.mjs';
+
+// The types of a chain settle in several rounds. No round may lose the types
+// of the rest of the program, so every program here also holds a chain.
+const chain = '\nconst links = [{ y: 7.5 }], chain = links.map(x => ({ x, y: 5 })).map(x => ({ x, z: 1 }));';
+const compareTyped = (t, source, ...rest) => compare(t, source + chain, ...rest);
 
 // Every value is exact in its type, so that Node prints the same text.
 const values = { int: ['5', '-3'], u8: ['250', '7'], i64: ['5', '-9'], u64: ['5', '9'], f32: ['2.5', '0.75'], f64: ['2.5', '0.1'], string: ["'a'", "'b'"] };
@@ -234,6 +239,19 @@ test('a new nested literal keeps one storage type for each slot, wherever it is 
 	${direct.map((_, i) => `console.log('${i}: ' + read${i}(5, 0.1));`).join('\n')}
 `, direct.map(([, expected], i) => `${i}: ${expected}`), () => {}));
 
+test('a chain of generic calls settles without changing other inferred types', t => compareTyped(t, `
+	const n: int = 5, given: i64[] = [5, 6], points = [{ x: 1.5, y: 2 }];
+	const seen = new Set([1, 2]), table = new Map([['a', 1], ['b', 2]]), wide = n > 3 ? given : [n, 5];
+	const one = points.map(p => ({ p, id: 1 })), two = one.map(x => ({ x, k: 0.5 }));
+	const three = two.map(x => ({ x, u: given[0]! })), four = three.map(x => [x, x]).map(l => l[1]!.u);
+	for (const x of seen) console.log('' + x / 2);
+	for (const [k, v] of table) console.log(k + v / 2);
+	for (const x of wide) console.log('' + x / 2);
+	for (const { x, u } of three) console.log(\`\${x.x.p.x / 2} \${x.x.p.y / 4} \${x.x.id / 2} \${x.k / 2} \${u / 2}\`);
+	const long: i64 = four[0]!, halves: i64[] = four.filter(x => x > 0).map(x => x / 2);
+	console.log(\`\${long / 2} \${halves[0]!}\`);
+`, ['0', '1', 'a0', 'b1', '2', '3', '0.75 0 0 0.25 2', '2 2'], () => {}));
+
 test('a new container has the numeric type of its alternative', t => compareTyped(t, `
 	function wrap<T>(x: T): { x: T } { return { x }; }
 	function settled(late: boolean): Promise<f64> { return late ? Promise.reject<f64>(new Error('late')) : Promise.resolve(2); }
@@ -270,6 +288,63 @@ test('fields of mapped and union types keep their written widths', t => compareT
 	const list: Record<'a' | 'b', f64>[] = [{ a: 7, b: 1 }];
 	for (const { a } of list) console.log(String(a / 2 + list[0]!.b / 2));
 `, ['3.5 3 3.5 3.5 3.5 1.5 3.5 3.5', '3.5 3.5 3.5', '3.75 3', '4'], () => {}));
+
+// An enum is a type of its own, stored in the machine type that holds all of its
+// members. first and last are the smallest and the largest member.
+const enums = { implicit: 'First, Last', plain: 'First = 1, Last = 2', single: 'First = 3', wide: 'First = -1, Last = 4000000000', unsigned: 'First = 1, Last = 4294967295', real: 'First = 0.5, Last = 2' };
+const handlers = [
+	'for (const x of l.map(x => x)) add(x);', 'for (const x of l.map(x => `<${x}>`)) add(x);', 'for (const { x, n } of l.map(x => ({ x, n: 6 }))) add(x === last ? n / 2 : x);',
+	'const m = l.map(x => x), same: E[] = m; same.push(last); add(m[m.length - 1]!);', 'const m = l.map(x => first); m.push(last); add(m[m.length - 1]!);',
+	'add(l.filter(x => x === last).length); add(l.filter(x => x !== last).at(0) ?? -5);', 'l.forEach(x => { add(x); }); l.forEach((x, i, all) => { add(all[i] === x); });',
+	'add(l.some(x => x === last)); add(l.every(x => x === last));', 'add(l.find(x => x === last)!); add(l.findIndex(x => x === last));',
+	'add(l.reduce((n, x) => n + (x === last ? 1 : 0), 0)); add(l.reduce((_, x) => x)); add(l.reduce((_, x) => x, first));',
+	'new Set(l).forEach(x => { add(x); }); new Set<E>(l).forEach((x, y, all) => { add(all.has(y)); });', 'const s = new Set([first]); s.add(last); s.forEach(x => { add(x); });',
+	'const m = new Map([[first, last]]); m.set(last, first); m.forEach((v, k) => { add(v); add(k); });', 'const m = new Map<E, E>([[last, first]]); m.forEach((v, k, all) => { add(all.get(k) === v); });',
+	'add(both(l, x => x)[0]!); add(both(l, x => x === last)[0]!); const { v } = hold(last), box: { v: E } = hold(pick()); add(v); add(box.v);',
+	'add(l.map(same)[0]!); add(l.filter(isLast).length); add(l.map(half)[0]!);', 'let e = pick(); const next = () => e; e = last; add(next()); const list = [pick()]; list.push(last); add(list[1]!);',
+	'const t = [pick(), last] as const; add(t[0]); add(t[1]); const { a = first } = given(); add(a);',
+];
+
+for (const [name, members] of Object.entries(enums)) test(`callbacks over the values of an enum keep its type (${name})`, t => {
+	const source = `
+	enum E { ${members} }
+	const first = E.First, last = E.${name === 'single' ? 'First' : 'Last'};
+	const pick = () => E.First, same = (x: E): E => x, isLast = (x: E): boolean => x === last, half = (x: f64): f64 => x / 2, given = (): { a?: E } => ({});
+	function both<T, U>(l: T[], f: (x: T) => U): U[] { return [f(l[0]!), f(l[1]!)]; }
+	function hold<T>(v: T): { v: T } { return { v }; }
+	${handlers.map((body, i) => `function use${i}(l: E[]): string { const out: string[] = []; const add = (x: string | boolean | f64): void => { out.push('' + x); }; ${body} return out.join(' '); }`).join('\n')}
+	${handlers.map((_, i) => `console.log('${i}: ' + use${i}([first, last]));`).join('\n')}`;
+	return compareTyped(t, source, inNode(source), () => {});
+});
+
+test('a settled enum value keeps the type of its enum', t => compareTyped(t, `
+	enum E { First = -1, Last = 4000000000 }
+	const late = async (last: boolean) => last ? E.Last : E.First, given: Promise<E> = Promise.resolve(E.First);
+	async function run(): Promise<void> {
+		await given.then(x => { console.log(String(x)); });
+		await late(true).then(x => { console.log(String(x)); });
+		const same: Promise<E> = given.then(x => x), next: E = await late(true);
+		const [a, b] = await Promise.all([late(true), same]), all = await Promise.all([1, 2].map(x => late(x > 1)));
+		all.push(b);
+		console.log([await same, next, a, all[1]!, all[2]!].join(' '));
+	}
+	run().catch((error: Error) => console.log(error.message));
+`, ['-1', '4000000000', '-1 4000000000 4000000000 4000000000 -1'], () => {}));
+
+test('a copy of a list with other members converts its numbers only', t => compareTyped(t, `
+	const list: (int | undefined | string)[] = [1, undefined, 'a'];
+	const copy: (f64 | undefined | string)[] = [...list, 0.5];
+	let text = '';
+	for (const x of copy) text += typeof x === 'number' ? x / 2 : String(x);
+	console.log(text + Uint8ClampedArray.of(300, -5, 1.5, 2.5).join());
+`, ['0.5undefineda0.25255,0,2,2'], () => {}));
+
+test('a container of a machine type is no container of an enum', () => {
+	const fails = (source, code) => assert.throws(() => compileSource('enum E { A = 1, B } ' + source, { fileName: 'app.ts' }), code);
+	fails('const l: int[] = [1], e: E[] = l; console.log(String(e[0]));', /app\.ts:1:\d+: .*i32 cannot become E/);
+	fails('const l: E[] = [E.A], n: int[] = l; n.push(7); console.log(String(l[1]));', /app\.ts:1:\d+: .*i32 cannot become E/);
+	fails('const l: E[] = [E.A], n: int[] = l.map(x => x); console.log(String(n[0]));', /app\.ts:1:\d+: .*i32 cannot become E/);
+});
 
 test('a list default and a value of another storage type are reported at the default', () => {
 	assert.throws(() => compileSource('function f(n: int): void { const { l = [0.5] } = n > 3 ? { l: [1] } : {}; console.log(String(l[0]! / 2)); } f(5);'),

@@ -39,6 +39,7 @@ export function machineExpressions(validator, declarations, options) {
 	const patternStores = new Map(), patternLiterals = new Set(), patternTargets = new Set();
 	const callbacks = new Set(), callbackReceivers = new Map(), scalarIntrinsics = new WeakSet(), inferredSets = new Map();
 	const appliedLists = new Set(), indirectArguments = new Map(), scriptValues = new Set(), scriptUpdates = new Map();
+	const scriptCalls = new Map(), scriptCopies = new Map();
 	const inferredCallbackResults = new WeakMap(), exactCalls = new Map(), structuredCalls = new Set();
 	const results = new Map(), contexts = new Map(), arrayKinds = new Map(), inProgress = new Set();
 	let solved = false;
@@ -85,6 +86,11 @@ export function machineExpressions(validator, declarations, options) {
 			const members = new Set(type.types.map(annotated).filter(Boolean));
 			if (members.size === 1) return [...members][0];
 		}
+	}
+	// One member can fit a smaller type than the enum that names it.
+	function enumWidth(type) {
+		type &&= checker.getNonNullableType(type);
+		return type?.flags & ts.TypeFlags.EnumLike ? annotated(type) : undefined;
 	}
 	// §19: a number in a JavaScript source is binary64 unless JSDoc or an
 	// SDK declaration names a machine kind.
@@ -177,6 +183,8 @@ export function machineExpressions(validator, declarations, options) {
 			checker.isArrayType(typeAt(prop.expression))) return integerArrayWidth(prop.expression);
 	}
 	function leaf(node) {
+		const own = enumWidth(typeAt(node));
+		if (own) return own;
 		if (ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node)) {
 			const key = ts.isPropertyAccessExpression(node) ? node.name : unwrap(node.argumentExpression);
 			const kind = dictionaryWidth(node) ?? lengthWidth(typeAt(node.expression), key?.text);
@@ -214,7 +222,7 @@ export function machineExpressions(validator, declarations, options) {
 	}
 	const seeds = new Map();
 	const bindings = guarded(undefined, () => inferConstantBindings(validator, declarations, {
-		constant, builtins, typeOf: leaf, removedIntegerWidth, inferUninitialized: true, contexts, seeds,
+		constant, builtins, typeOf: leaf, removedIntegerWidth, enumWidth, inferUninitialized: true, contexts, seeds,
 	})) ?? new Map();
 	solved = true;
 	function fractionalWrite(node) {
@@ -268,6 +276,11 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		if (results.has(decl)) return results.get(decl);
 		results.set(decl, undefined);
+		const shown = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(decl)), own = enumWidth(checker.getPromisedTypeOfPromise(shown) ?? shown);
+		if (own) {
+			results.set(decl, own);
+			return own;
+		}
 		const variants = numericReturns(decl.body).map(n => term(n)).filter(Boolean);
 		const result = variants.length ? commonType(variants.map(t => typeof t === 'string' ? t : constantType(t)), { pointer }) : undefined;
 		results.set(decl, result);
@@ -663,6 +676,10 @@ export function machineExpressions(validator, declarations, options) {
 	function joined(nodes, destination, op) {
 		const param = nodes.find(parameterValue);
 		if (param && nodes.some(n => numeric(typeAt(n)) || types.nativeKind(typeAt(n)))) return genericError(param);
+		if (!destination) {
+			const [width, ...others] = nodes.map(n => enumWidth(typeAt(n)));
+			if (others.every(item => item === width)) destination = width;
+		}
 		const arms = nodes.map(n => term(n, destination)).filter(Boolean);
 		if (!arms.length) return;
 		const result = commonType(arms, { destination, pointer, op });
@@ -775,6 +792,11 @@ export function machineExpressions(validator, declarations, options) {
 		return field && !ts.isFunctionLike(field) ? declared(field) : undefined;
 	}
 	const mixes = type => type.isUnion() && type.types.some(t => !numeric(t) && !types.nativeKind(t));
+	// Another member of the element type is copied unchanged.
+	function copyElements(item, list, from, to) {
+		const type = checker.getNonNullableType(typeAt(list)), element = indexType(type) ?? (isCollection(type) ? typeArguments(type)[0] : undefined);
+		conversions.set(item, { mode: 'copy', from, to, ...(element && mixes(element) && { mixed: true }) });
+	}
 	// rows finds the width of a slot in the values of a loop, where no
 	// single expression supplies the pattern.
 	function patternPlan(target, receiver, type, entry, rows, path = []) {
@@ -1116,9 +1138,9 @@ export function machineExpressions(validator, declarations, options) {
 			if (own) {
 				arrayKinds.set(node, undefined);
 				const slots = node.elements.map(item => {
-					const value = term(item), width = value && (typeof value === 'string' ? value :
+					const value = term(item), width = enumWidth(typeAt(item)) ?? (value && (typeof value === 'string' ? value :
 						// A const assertion gives the slot a literal type, which holds uint as well.
-						value.family !== 'floating' && isConst(node) ? underlyingType([value]) : constantType(value));
+						value.family !== 'floating' && isConst(node) ? underlyingType([value]) : constantType(value)));
 					if (width) convert(item, width);
 					return width;
 				});
@@ -1126,7 +1148,7 @@ export function machineExpressions(validator, declarations, options) {
 				arrayKinds.set(node, common);
 				return common;
 			}
-			const to = context ? tupleSlot(indexType(context)) : undefined;
+			const to = context && tupleSlot(indexType(context)) || (js(node) ? undefined : enumWidth(indexType(typeAt(node))));
 			// An element copied from a spread contributes its actual storage
 			// kind to the common type. Break cycles in self-referential input.
 			arrayKinds.set(node, undefined);
@@ -1139,7 +1161,7 @@ export function machineExpressions(validator, declarations, options) {
 			if (kind) for (const item of node.elements) {
 				if (ts.isSpreadElement(item)) {
 					const from = arrayElement(item.expression);
-					if (from) conversions.set(item, { mode: 'copy', from, to: kind });
+					if (from) copyElements(item, item.expression, from, kind);
 				} else if (!ts.isOmittedExpression(item)) convert(item, kind);
 			}
 			return kind;
@@ -1157,7 +1179,7 @@ export function machineExpressions(validator, declarations, options) {
 		if (!width) return arrayElement(list);
 		if (!arrayKinds.has(list)) for (const item of list.elements) {
 			const from = ts.isSpreadElement(item) && loopWidth(item.expression);
-			if (from) conversions.set(item, { mode: 'copy', from, to: width });
+			if (from) copyElements(item, item.expression, from, width);
 			else if (!ts.isSpreadElement(item) && !ts.isOmittedExpression(item)) convert(item, width);
 		}
 		arrayKinds.set(list, width);
@@ -1188,7 +1210,7 @@ export function machineExpressions(validator, declarations, options) {
 	// Callbacks whose result type comes only from an integer constant. A
 	// fraction that they return is a floating write to that constant's slot.
 	const seeded = new Set();
-	const signatureTools = { constructorProjections: options.constructorProjections, contextOf, alternatives, entryWidths, mixedWidth, seeded, checker, annotated, builtins, term, arrayElement, indexType, pointer, report, symbolOf, seeds, contexts, projectedMember, returns, binding };
+	const signatureTools = { constructorProjections: options.constructorProjections, contextOf, alternatives, entryWidths, mixedWidth, seeded, checker, annotated, builtins, term, arrayElement, indexType, pointer, report, symbolOf, seeds, contexts, projectedMember, returns, binding, enumWidth };
 	const projected = new Map();
 	function projectedMember(node, member) {
 		const seen = new Set();
@@ -1522,8 +1544,8 @@ export function machineExpressions(validator, declarations, options) {
 					// the accumulator and the callback returns the same T.
 					if (name === 'reduce' && args.length === 1 && !arrayCallback.type &&
 						!arrayCallback.parameters[0].type) {
-						contexts.set(arrayCallback.parameters[0], width);
-						contexts.set(arrayCallback, width);
+						contexts.set(arrayCallback.parameters[0], js(node) ? 'f64' : width);
+						contexts.set(arrayCallback, js(node) ? 'f64' : width);
 					}
 				}
 			}
@@ -1603,7 +1625,13 @@ export function machineExpressions(validator, declarations, options) {
 			indexType(typeAt(prop.expression))?.flags === ts.TypeFlags.Number ? arrayElement(prop.expression) : undefined;
 		const reduction = ordinaryCallback && name === 'reduce'
 			? (args.length === 1 ? width : resolved.destinations.get(args[1])) : undefined;
-		const slots = width || reduction ? {
+		// JavaScript folds from the first element, and maps an integer view, in
+		// binary64. The fold widens that element and the view wraps each result.
+		const folds = js(node) && owned && prop && name === 'reduce' && args.length === 1;
+		const scripted = folds || js(node) && owned && prop && name === 'map' && modular(node, prop.expression)
+			? arrayElement(prop.expression) : undefined;
+		if (scripted && scripted !== 'f64') scriptCalls.set(node, scripted);
+		const slots = scripted ? { inputs: folds ? ['f64', scripted] : [scripted], output: 'f64' } : width || reduction ? {
 			inputs: name === 'reduce' ? [reduction, width] : [width],
 			output: name === 'map' ? arrayKinds.get(node) : reduction,
 		} : undefined;
@@ -1639,7 +1667,8 @@ export function machineExpressions(validator, declarations, options) {
 			const j = Math.min(i, params.length - 1), p = params[j];
 			if (!p) continue;
 			if (i === 0 && conversions.get(arg)?.mode === 'copy') continue;
-			if (i === 0 && owned && name === 'fill' && decl.parent?.name?.text === 'Uint8ClampedArray') {
+			if (owned && (i === 0 && name === 'fill' && decl.parent?.name?.text === 'Uint8ClampedArray' ||
+				name === 'of' && decl.parent?.name?.text === 'Uint8ClampedArrayConstructor')) {
 				clamp(arg);
 				continue;
 			}
@@ -1660,12 +1689,13 @@ export function machineExpressions(validator, declarations, options) {
 			const store = name === 'fill' ? i === 0 : name !== 'splice' || i >= 2;
 			// JavaScript reduces stored bytes and character codes modulo.
 			const wraps = js(arg) && owned && prop && (name === 'fill' ? i === 0 && modular(arg, prop.expression)
+				: name === 'of' ? byteView.test(typeAt(node).symbol?.name) && { modular: true }
 				: name.startsWith('set') ? i === 1 && modular(arg, prop.expression)
 					: name === 'fromCharCode' ? { modular: true } : undefined) || undefined;
 			const to = dateValue ? 'f64' : (store && itemWidth || resolved.destinations.get(arg)) ?? annotated(type);
 			if (to && formal?.dotDotDotToken && ts.isSpreadElement(arg)) {
 				const from = arrayElement(arg.expression);
-				if (from) conversions.set(arg, { mode: 'copy', from, to });
+				if (from) copyElements(arg, arg.expression, from, to);
 			} else if (formal?.initializer && !formal.type) {
 				convertDefault(formal, arg);
 			} else if (to) convert(arg, to, wraps);
@@ -1683,6 +1713,7 @@ export function machineExpressions(validator, declarations, options) {
 			if (removed) return removed;
 		}
 		if (picks && slotted.width) return slotted.width;
+		if (folds && scripted) return 'f64';
 		if (resolved.kind) return resolved.kind;
 		if (reduction) return reduction;
 		if (inline && name === 'reduce' && args.length === 1 && contexts.has(arrayCallback))
@@ -1916,18 +1947,19 @@ export function machineExpressions(validator, declarations, options) {
 				? returns(decl) : undefined;
 			if (inferred && !contexts.has(node)) inferredCallbackResults.set(node, inferred);
 			const result = slots?.output ?? inferred ?? annotated(callback.getReturnType());
-			const explicitResult = node.type && checker.getTypeFromTypeNode(node.type);
+			const written = node.type ?? jsdocType(node), explicitResult = written && checker.getTypeFromTypeNode(written);
 			let differs = explicitResult && ((slots?.output && annotated(explicitResult) !== result) ||
 				mismatch(explicitResult, callback.getReturnType(), node));
 			// A clamped destination rounds the result once, at the store.
-			if (result && !clampedMap && !node.type && !contexts.has(node)) contexts.set(node, result);
+			if (result && !clampedMap && !written && !contexts.has(node)) contexts.set(node, result);
 			for (const [i, p] of node.parameters.entries()) {
 				const formal = callback.parameters[i];
 				if (!formal) continue;
 				const type = checker.getTypeOfSymbolAtLocation(formal, node);
 				const width = slots?.inputs[i] ?? annotated(type);
-				if (p.type) {
-					const explicit = checker.getTypeFromTypeNode(p.type);
+				const own = p.type ?? jsdocType(p);
+				if (own) {
+					const explicit = checker.getTypeFromTypeNode(own);
 					differs ||= (slots?.inputs[i] && annotated(explicit) !== width) || mismatch(explicit, type, p);
 				} else if (width && !contexts.has(p)) contexts.set(p, width);
 			}
@@ -2248,5 +2280,5 @@ export function machineExpressions(validator, declarations, options) {
 			validator.diagnostics.push(...analysis.diagnostics);
 		}
 	}
-	return { exactCalls, structuredCalls, inferredCallbackResults, appliedLists, indirectArguments, scriptValues, scriptUpdates, bindings, kinds, conversions, casts, operations, adapters, patternStores, patternLiterals, projected, callbacks, callbackReceivers, inferredSets, scalarIntrinsics, facts, constant, diagnostics: validator.diagnostics };
+	return { exactCalls, structuredCalls, inferredCallbackResults, appliedLists, indirectArguments, scriptValues, scriptUpdates, scriptCalls, scriptCopies, bindings, kinds, conversions, casts, operations, adapters, patternStores, patternLiterals, projected, callbacks, callbackReceivers, inferredSets, scalarIntrinsics, facts, constant, enumWidth, diagnostics: validator.diagnostics };
 }

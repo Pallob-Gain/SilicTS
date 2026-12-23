@@ -310,7 +310,8 @@ export function machineListSites(compiler) {
 	}
 	function numeric(call, kind) {
 		const name = call.expression.name.text, reduce = name === 'reduce', map = name === 'map';
-		if (kind === undefined || name === 'forEach') return;
+		// JavaScript stores the binary64 result of this callback as the view does.
+		if (kind === undefined || name === 'forEach' || machine.report.scriptCalls.has(call)) return;
 		const node = reduce ? kinds.get(call) : undefined, own = map ? typedKind(call) : undefined;
 		const target = reduce ? node && machine.kind(node) : map ? own ?? 0 : kind;
 		if (target === undefined || target < 0) return;
@@ -329,7 +330,7 @@ export function machineListSites(compiler) {
 		if (known !== undefined || call.expression.name.text === 'filter') return known ?? kind;
 		// A map that skips a removed element leaves a hole in its result.
 		const body = ts.skipParentheses(call.arguments[0]);
-		if (!fixed(source) || compiler.asyncLanguage.inlineCall(body) !== call) return;
+		if (!fixed(source) || machine.report.scriptCalls.has(call) || compiler.asyncLanguage.inlineCall(body) !== call) return;
 		return only(new Set(returnedValues(body)?.map(output)));
 	}
 

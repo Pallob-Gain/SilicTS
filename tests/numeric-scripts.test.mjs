@@ -214,6 +214,35 @@ const modules = [
 		[T + 'async function f(a) { let t = 0; for await (const n of a.map(async s => s.length)) t += n / 2; for await (const n of [Promise.resolve(a.length)]) t += n / 4; return t; }',
 			"await f(['abc', 'de'])"],
 	]],
+	// The callback of an integer view gives a number that the view reduces
+	// modulo its width. A fold and a joined list hold any number.
+	['element maps, folds and joined lists', [
+		...['Int8', 'Uint8', 'Int16', 'Uint16', 'Int32', 'Uint32', 'Uint8Clamped', 'Float32', 'Float64'].map(kind => [
+			`export function f() { const b = new ${kind}Array([100, 7]); const g = (/** @type {number} */ x) => x * 3e7; ` +
+				`return [b.map(x => x * 200), b.map(x => x - 101), b.map(x => ~x), b.map(x => x << 9), b.map(x => x / 8), b.map((x, i, all) => { x += 0.5; return -x * all.length; }), b.map(g), b.map(() => NaN), ` +
+				`${kind}Array.of(300, -300, 70000.7, -1, 3e9, 2.5, NaN), ${kind}Array.from([300, -1.5])].map(v => v.join()).join(" "); }`,
+			'f()']),
+		['/** @param {number} n */ export function f(n) { return Uint8Array.of(n, n * 2, -n).join() + Int16Array.of(n * 300).join(); }',
+			'f(200)'],
+		[B + 'function f(b) { return b.map(x => x * 2).map(x => x + 200).filter(x => x > 10).reduce((a, x) => a + x); }',
+			'f(new Uint8Array([200, 7]))'],
+		[B + 'function f(b) { return b.map(/** @param {number} x @returns {number} */ x => x * 2.5).join(); }',
+			'f(new Uint8Array([200, 7]))'],
+		[I + 'function f(a) { const g = (/** @type {number} */ s, /** @type {number} */ x) => s + x / 2; return [a.reduce(g), a.slice(2).reduce(g), a.reduce((s, x) => s), a.reduce((s, x) => { s += x / 4; return s; }), a.reduce((s, x, i, all) => s + all[i] * i / 4)].join(); }',
+			'f([1, 2, 3])'],
+		[B + 'function f(b) { const g = (/** @type {number} */ s, /** @type {number} */ x) => s + x / 2; return [b.reduce(g), b.reduce((s, x) => s + x), b.reduce((s, x, i, all) => s * all.length + x * i), b.subarray(1).reduce(g) / 2, b.reduce((s, x) => s + x, 0.5)].join(); }',
+			'f(new Uint8Array([200, 101]))'],
+		['export function f() { return new Int16Array([30000, 30000]).reduce((a, x) => a + x) + " " + new Float32Array([0.5, 0.25]).reduce((a, x) => a + x / 3) + " " + new Uint32Array([4294967295, 4294967295]).reduce((a, x) => a + x); }',
+			'f()'],
+		['/** @param {u8[]} a @param {f32[]} b @param {string[]} c */ export function f(a, b, c) { return a.reduce((s, x) => s + x) + " " + b.reduce((s, x) => s + x / 3) + c.reduce((s, x) => s + x); }',
+			"f([200, 100], [0.5, 0.25], ['a', 'b'])"],
+		['/** @param {int[]} a @param {number[]} b @param {readonly int[]} c */ export function f(a, b, c) { return [a.concat([0.5]), a.concat(0.5), a.concat(a), a.concat(a, [2.5], 7.5), a.concat(), a.concat(b), b.concat(a), b.concat(a, 0.5), c.concat(a.length / 4), a.slice(1).concat(b, a.slice(0, 1)), [0.5].concat(a)].map(v => v.join()).join(" ") + a.concat(b).length / 4; }',
+			'f([1, 2], [0.5], [7])'],
+		[I + 'function f(a) { const b = a.concat(3); b[0] = 0.5; const c = a.concat(a); c.push(0.75); return [b, c].map(v => v.join()).join(" ") + a.join(); }',
+			'f([1, 2])'],
+		['/** @param {(int | undefined)[]} a @param {(int | string)[]} b */ export function f(a, b) { return a.concat(0.5, undefined).join() + [...a, 0.5].join() + b.slice(1).concat(0.25).join(); }',
+			"f([1, undefined], [2, 3, 'x'])"],
+	]],
 ];
 
 function program(rows) {

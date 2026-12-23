@@ -70,7 +70,8 @@ function castType(type) {
 
 // Calls that build a new Array from existing elements. JavaScript may store
 // any number in the result, so it receives binary64 copies.
-const copying = new Set(['slice', 'splice', 'filter', 'concat', 'flat', 'from', 'of', 'toSorted', 'toReversed', 'toSpliced', 'with', 'values']);
+const copying = new Set(['slice', 'splice', 'filter', 'flat', 'from', 'of', 'toSorted', 'toReversed', 'toSpliced', 'with', 'values']);
+const joining = new Set(['concat']);
 
 // for (let i = 0; i < list.length; i++) can count in i32. The test bounds the
 // counter by an int before each step, and nothing else writes it. Counting
@@ -185,6 +186,17 @@ function scan(file, checker) {
 		return checker.isArrayType(list) || !!(list.flags & T.StringLike) || byteViews.test(list.symbol?.name) &&
 			list.symbol.declarations.every(item => item.getSourceFile().isDeclarationFile);
 	}
+	const builds = (node, names) => {
+		const callee = ts.isCallExpression(node) && ts.skipParentheses(node.expression);
+		return !!callee && ts.isPropertyAccessExpression(callee) && names.has(callee.name.text) &&
+			['Array', 'ReadonlyArray', 'ArrayConstructor', 'ObjectConstructor'].includes(checker.getResolvedSignature(node)?.declaration?.parent?.name?.text);
+	};
+	// The call whose list also takes the elements of this one. Another part of
+	// it can have a fraction, so each list is copied before the call.
+	const joined = node => {
+		const { parent } = node, call = ts.isPropertyAccessExpression(parent) && parent.expression === node ? parent.parent : parent;
+		return builds(call, joining) && (call === parent || call.expression === parent) ? call : undefined;
+	};
 	(function visit(node) {
 		ts.forEachChild(node, visit);
 		if (ts.isClassLike(node)) for (const [name, target] of assignedFields(node, checker)) fields.set(target, name);
@@ -197,14 +209,10 @@ function scan(file, checker) {
 			if (!checker.isArrayType(type)) return;
 			const [element] = checker.getTypeArguments(type);
 			if (!arms(element).some(isBranded)) return;
-			if (!ts.isArrayLiteralExpression(node)) {
-				const callee = ts.isCallExpression(node) && ts.skipParentheses(node.expression);
-				const owner = callee && checker.getResolvedSignature(node)?.declaration?.parent;
-				if (!callee || !ts.isPropertyAccessExpression(callee) || !copying.has(callee.name.text) ||
-					!['Array', 'ReadonlyArray', 'ArrayConstructor', 'ObjectConstructor'].includes(owner?.name?.text)) return;
-			}
+			const joint = ts.isArrayLiteralExpression(node) ? undefined : joined(node);
+			if (!joint && !ts.isArrayLiteralExpression(node) && !builds(node, copying)) return;
 			// A declared machine array keeps its elements.
-			const context = checker.getContextualType(node), index = context && checker.getIndexTypeOfType(context, ts.IndexKind.Number);
+			const context = checker.getContextualType(joint ?? node), index = context && checker.getIndexTypeOfType(context, ts.IndexKind.Number);
 			if (index && arms(index).some(isBranded)) return;
 			const text = castType(element);
 			if (text) reads.set(key(node), '(' + text + ')[]');
@@ -301,7 +309,7 @@ function project(file, { reads, shadows, fields, types: counted, steps }) {
 			field.initializer = read(value, text, field);
 			node.parent = field;
 			replaceChild(parent.parent, parent, field);
-		} else if (text.endsWith('[]') && ts.isCallExpression(node)) {
+		} else if (text.endsWith('[]') && !ts.isArrayLiteralExpression(node)) {
 			// The copy is a fresh list of binary64 elements.
 			const list = place(F.createArrayLiteralExpression(), parent, node, file);
 			const spread = place(F.createSpreadElement(node), list, node, file);

@@ -193,8 +193,11 @@ function checkConstructorStorage(node, signature, tools) {
 	}
 	const instances = checker.getTypeArguments(instance), names = new Map();
 	if ((byValue.size || fixed.size) && ts.isConstructorDeclaration(decl) && instances.length === parameters.length) {
-		const replacements = [...slots].map((slot, i) => fixed.get(slot) ?? tools.annotated(context[i]) ??
-			projectedArgument(instances[i], byValue.get(slot) ?? new Map(), { ...tools, names }));
+		const replacements = [...slots].map((slot, i) => {
+			const type = context[i] ?? instances[i], width = fixed.get(slot) ?? tools.annotated(context[i]);
+			const named = tools.enumWidth(type) && (!width || width === tools.enumWidth(type));
+			return !named && width || projectedArgument(named ? type : instances[i], byValue.get(slot) ?? new Map(), { ...tools, names });
+		});
 		if (replacements.every(Boolean)) {
 			if (replacements.some((kind, i) => kind !== projectedArgument(instances[i], new Map(), { ...tools, names: new Map() })))
 				tools.constructorProjections.set(node, { declaration: decl, argumentsText: replacements.join(','), names });
@@ -209,7 +212,7 @@ function checkConstructorStorage(node, signature, tools) {
 // projection makes machine scalars freely assignable, so §3.1.9 must solve
 // numeric substitutions independently, even if TS picked a wider T.
 export function resolveNumericSignature(node, signature, tools) {
-	const { checker, annotated, builtins, term, arrayElement, indexType, pointer, report } = tools;
+	const { checker, annotated, builtins, term, arrayElement, indexType, pointer, report, enumWidth } = tools;
 	const decl = signature.declaration;
 	const args = node.arguments ?? [];
 	const result = { destinations: new Map(), storage: new Map() };
@@ -239,7 +242,7 @@ export function resolveNumericSignature(node, signature, tools) {
 		const explicit = node.typeArguments?.[i];
 		const fixed = explicit && annotated(checker.getTypeFromTypeNode(explicit));
 		// T of an int | Item[] is that union, not the width of its number.
-		slots.set(checker.getTypeAtLocation(param.name), { param, explicit, fixed, values: [], contextual: [], mixed: isMixed(inferred?.[i], checker) });
+		slots.set(checker.getTypeAtLocation(param.name), { param, index: i, explicit, fixed, values: [], contextual: [], mixed: isMixed(inferred?.[i], checker) });
 	}
 	// E.g. the scalar arm of Child<N>. TS widens i32 + 1 and u64 + 1
 	// to number even when only one arm can consume the numeric value.
@@ -311,7 +314,8 @@ export function resolveNumericSignature(node, signature, tools) {
 			if (written) slot.fixed = written;
 			else if (!target && checker.isTypeAssignableTo(shown[i], checker.getNumberType())) {
 				const widths = tools.entryWidths(args[0], i);
-				if (widths.length && widths.every(Boolean)) exact.set(paramType, commonType(widths, { pointer }));
+				slot.named = !!enumWidth(shown[i]);
+				if (widths.length && widths.every(Boolean)) exact.set(paramType, enumWidth(shown[i]) ?? commonType(widths, { pointer }));
 			} else if (!target && slot.mixed) slot.width = tools.mixedWidth(args[0], ['*', i]);
 		}
 	}
@@ -367,6 +371,7 @@ export function resolveNumericSignature(node, signature, tools) {
 				slot.values.every(value => !ts.isSpreadElement(value) && typeof term(value) === 'object')) tools.seeded.add(declaration);
 		}
 		if (paramType === returned) result.kind = kind;
+		slot.named = !slot.explicit && enumWidth(inferred?.[slot.index]) === kind;
 		if (slot.mixed) slot.width = kind;
 		else exact.set(paramType, kind);
 		if (resolve) result.awaited = kind;
@@ -392,7 +397,7 @@ export function resolveNumericSignature(node, signature, tools) {
 			const peers = returned === paramType || owned && !resolve ? [] : otherArms(node, tools).filter(arm => ts.isCallExpression(arm) && !arm.typeArguments &&
 				checker.getResolvedSignature(arm)?.declaration === decl).flatMap(arm => values.map(value => arm.arguments[args.indexOf(value)])).filter(Boolean);
 			const operands = [...values, ...peers].map(x => ts.isSpreadElement(x) ? arrayElement(x.expression) : term(x)).filter(Boolean);
-			if (operands.length) kind = commonType(operands.map(t => typeof t === 'string' ? t : constantType(t)), { pointer });
+			if (operands.length) kind = enumWidth(inferred?.[slot.index]) ?? commonType(operands.map(t => typeof t === 'string' ? t : constantType(t)), { pointer });
 		}
 		if (kind) bind(paramType, slot, kind);
 		else if (!explicit) pending.push([paramType, slot]);
@@ -408,7 +413,7 @@ export function resolveNumericSignature(node, signature, tools) {
 	result.structured = structure?.structured;
 	const stored = owned && holder === 'MapConstructor' || resolve;
 	if (stored || !owned && !(decl.flags & ts.NodeFlags.JavaScriptFile)) {
-		projectResult(node, signature, exact, tools, structure?.projected);
+		projectResult(node, signature, slots, exact, tools, structure?.projected);
 		result.exact = [...slots].map(([paramType, slot]) => exact.get(paramType) ?? (slot.width === 'f64' ? 'f64' : undefined));
 	}
 	return result;
@@ -619,7 +624,7 @@ function projectStructure(node, signature, slots, exact, tools) {
 		const text = projectedArgument(written || (same ? shared : inferred[i]), widths, { checker, annotated, pointer, names });
 		if (!text) return;
 		changed ||= (written || same || widths.size > 0) && text !== shown;
-		replacements.push(exact.get(parameter) ?? text);
+		replacements.push(!slot.named && exact.get(parameter) || text);
 	}
 	if (changed) constructorProjections.set(node, { declaration, argumentsText: replacements.join(','), names });
 	return { structured, projected: { replacements, names } };
@@ -627,7 +632,7 @@ function projectStructure(node, signature, slots, exact, tools) {
 
 // A result such as T[] or { value: T } stores the inferred width of T.
 // TypeScript shows number there. Resolve the call again with that width.
-function projectResult(node, signature, exact, { checker, annotated, pointer, report, constructorProjections }, projected) {
+function projectResult(node, signature, slots, exact, { checker, annotated, pointer, report, constructorProjections }, projected) {
 	const { declaration } = signature;
 	const template = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(declaration));
 	const seen = new Set();
@@ -644,7 +649,7 @@ function projectResult(node, signature, exact, { checker, annotated, pointer, re
 		return kind !== 'f64' && shown && annotated(shown) !== kind && nonNull(template) !== parameter && mentions(template, parameter);
 	});
 	if (!erased) return;
-	const replacements = projected?.replacements ?? declaration.typeParameters.map((p, i) => exact.get(checker.getTypeAtLocation(p.name)) ??
+	const replacements = projected?.replacements ?? [...slots].map(([parameter, slot], i) => !slot.named && exact.get(parameter) ||
 		projectedArgument(inferred[i], new Map(), { checker, annotated, pointer, names }));
 	if (replacements.every(Boolean)) constructorProjections?.set(node, { declaration, argumentsText: replacements.join(','), names });
 	else report(node, 98019, "The result of this call would store '" + erased[1] + "' as 'f64'. Specify the type arguments of the call.");
@@ -653,7 +658,7 @@ function projectResult(node, signature, exact, { checker, annotated, pointer, re
 // A callback result of the same T as a constant seed is a write (§3.1.9).
 // Match the declared type parameters before TS instantiates T as number.
 // Any other shared input fixing T must take priority over this rule.
-export function numericSeeds(node, { checker, builtins, constant }) {
+export function numericSeeds(node, { checker, builtins, constant, enumWidth }) {
 	if (node.typeArguments || node.questionDotToken || !node.arguments.some(arg =>
 		ts.isArrowFunction(ts.skipParentheses(arg)) || ts.isFunctionExpression(ts.skipParentheses(arg)))) return [];
 	const decl = checker.getResolvedSignature(node)?.declaration;
@@ -663,6 +668,7 @@ export function numericSeeds(node, { checker, builtins, constant }) {
 	for (const parameter of decl.typeParameters) {
 		const type = checker.getTypeAtLocation(parameter.name);
 		const sources = [], callbacks = [], params = [];
+		if (enumWidth?.(checker.getTypeArgumentsForResolvedSignature(checker.getResolvedSignature(node))?.[decl.typeParameters.indexOf(parameter)])) continue;
 		function mentions(node) {
 			if (ts.isTypeReferenceNode(node) && checker.getTypeFromTypeNode(node) === type) return true;
 			return ts.forEachChild(node, mentions);
