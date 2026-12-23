@@ -1,7 +1,8 @@
 // SilicTS compile-time effective types and sound assignability. Project license not selected.
 import ts from 'typescript';
-import { contextualType } from './contextual-types.mjs';
+import { contextualType, targetType } from './contextual-types.mjs';
 import { numericRepresentation } from './numeric-representation.mjs';
+import { underlyingType } from './numeric-rules.mjs';
 import { PrimitiveLanguage } from './primitives.mjs';
 import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
 import { isChainReceiver } from './optional-types.mjs';
@@ -15,6 +16,15 @@ const arithmetic = new Set([ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, t
 	ts.SyntaxKind.CaretToken, ts.SyntaxKind.LessThanLessThanToken, ts.SyntaxKind.GreaterThanGreaterThanToken]);
 const readonly = declaration => declaration?.modifiers?.some(item => item.kind === ts.SyntaxKind.ReadonlyKeyword) ?? false;
 const unwrap = node => { while (node && ts.isParenthesizedExpression(node) && !isScriptRead(node)) node = node.expression; return node; };
+// [1, 0.5] as const satisfies readonly [int, f64] keeps 1 as its type.
+function keepsLiteral(node) {
+	const above = test => { do node = node.parent; while (test(node)); return node; };
+	const assertion = above(item => ts.isParenthesizedExpression(item) || ts.isArrayLiteralExpression(item) ||
+		ts.isObjectLiteralExpression(item) || ts.isPropertyAssignment(item));
+	return ts.isAsExpression(assertion) && ts.isConstTypeReference(assertion.type) &&
+		!!above(item => ts.isParenthesizedExpression(item) || ts.isSatisfiesExpression(item)).projected;
+}
+const stores = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken]);
 const normalPath = path => resolve(path).replace(/\\/g, '/').toLowerCase();
 
 export class SoundTypes {
@@ -289,7 +299,7 @@ export class SoundTypes {
 		return result;
 	}
 	inferredBindings(node, outer, seen) {
-		const declaration = this.checker.getResolvedSignature(node)?.declaration, result = new Map(outer);
+		const declaration = this.checker.getResolvedSignature(node)?.declaration, result = new Map(outer), stored = new Map();
 		if (!declaration) return result;
 		const setKind = this.setElement(node);
 		if (setKind && declaration.typeParameters?.length === 1) {
@@ -303,7 +313,7 @@ export class SoundTypes {
 		if (ts.isPropertyAccessExpression(node.expression)) {
 			const receiver = this.expression(node.expression.expression, outer, seen), parameters = declaration.parent?.typeParameters ?? [];
 			const isList = item => item.kind === 'union' ? item.items.every(isList) : ['array', 'tuple'].includes(item.kind);
-			parameters.forEach((parameter, index) => { const value = isList(receiver) ? this.element(receiver) : receiver.args?.[index]; if (value) result.set(this.checker.getTypeAtLocation(parameter), value); });
+			parameters.forEach((parameter, index) => { const value = isList(receiver) ? this.element(receiver) : receiver.args?.[index]; if (!value) return; const key = this.checker.getTypeAtLocation(parameter); result.set(key, value); if (this.machine && ['native', 'number'].includes(value.kind)) stored.set(key, value); });
 		}
 		for (let index = 0; index < Math.min(node.arguments?.length ?? 0, parameters.length); index++) {
 			const parameter = parameters[index];
@@ -353,6 +363,12 @@ export class SoundTypes {
 				if (!result.has(key) && parameter.default)
 					result.set(key, this.type(this.checker.getTypeFromTypeNode(parameter.default), result));
 			}
+		}
+		// list.push(value) stores the number type of the list. The type of the
+		// argument cannot widen it. A constant such as 5 has no other storage.
+		for (const [key, value] of stored) {
+			const given = result.get(key), items = given.kind === 'union' ? given.items : [given];
+			if (!items.every(item => item === value || item.kind === 'number' && item.literal !== undefined)) result.set(key, value);
 		}
 		return result;
 	}
@@ -439,7 +455,8 @@ export class SoundTypes {
 			const stored = part => {
 				if (part.kind !== 'number' && part.kind !== 'native') return part;
 				const value = this.stored(part, boundary.to);
-				if (part.literal !== undefined && this.contextualLiteral(part, this.checker.getContextualType(node)))
+				if (part.literal !== undefined && (this.contextualLiteral(part, this.checker.getContextualType(node)) ||
+					keepsLiteral(node) && underlyingType([this.machine.constant(node)]) === boundary.to))
 					value.numericMember = part.literal;
 				return value;
 			};
@@ -527,6 +544,12 @@ export class SoundTypes {
 			const object = this.expression(node.expression, bindings, seen);
 			if (['array', 'tuple'].includes(object.kind)) result = this.element(object, ts.isNumericLiteral(node.argumentExpression) ? Number(node.argumentExpression.text) : undefined);
 			else if (ts.isStringLiteral(node.argumentExpression)) result = this.property(object, node.argumentExpression.text, node)?.value ?? checked;
+		} else if (this.storesLiteral(node, bindings, seen)) {
+			// The target of list = [1, 2] fixed the storage of the new list.
+			const items = item => item.kind === 'union' ? item.items : [item], empty = item => ['null', 'undefined'].includes(item.kind);
+			const target = items(this.expression(node.left, bindings, seen)).filter(item => !empty(item));
+			result = this.narrowEffective(this.union([...target.length ? target : items(this.type(targetType(this.checker, node.left), bindings)).filter(item => !empty(item)),
+				...items(this.expression(node.right, bindings, seen)).filter(empty)]), checked);
 		} else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.CommaToken) result=this.expression(node.right,bindings,seen);
 		else if (ts.isBinaryExpression(node) && [ts.SyntaxKind.BarBarToken,ts.SyntaxKind.AmpersandAmpersandToken,ts.SyntaxKind.QuestionQuestionToken].includes(node.operatorToken.kind)) {
 			const left=this.expression(node.left,bindings,seen), parts=left.kind==='union'?left.items:[left];
@@ -802,6 +825,12 @@ export class SoundTypes {
 		if(!value||seen.has(value))return false;seen.add(value);
 		return value.kind==='native'||value.nativeOrigin===null||[...(value.items??[]),...(value.args??[]),...[...(value.fields?.values()??[])].map(field=>field.value)].some(item=>this.needsEffective(item,seen));
 	}
+	storesLiteral(node, bindings, seen) {
+		if (!this.machine || !ts.isBinaryExpression(node) || !stores.has(node.operatorToken.kind) || ts.isArrayLiteralExpression(node.left) ||
+			ts.isObjectLiteralExpression(node.left)) return false;
+		const value = this.expression(node.right, bindings, seen);
+		return (value.kind === 'union' ? value.items : [value]).some(item => item.fresh);
+	}
 	containsNative(value, seen = new Set()) {
 		if (!value || seen.has(value)) return false; seen.add(value);
 		return Object.hasOwn(value, 'nativeOrigin') || value.kind === 'native' || [...(value.items ?? []), ...(value.args ?? []), ...[...(value.fields?.values() ?? [])].map(field => field.value)].some(item => this.containsNative(item, seen));
@@ -940,6 +969,8 @@ export class SoundTypes {
 			}
 			return;
 		}
+		const operation = this.operation(source, target);
+		if (operation) return path + operation;
 		if (source.kind !== 'object' || target.kind !== 'object') {
 			if (source.type && target.type && this.checker.isTypeAssignableTo(source.type, target.type)) return;
 			if (source.kind === target.kind && (target.literal === undefined || source.literal === target.literal)) return;
@@ -1035,6 +1066,16 @@ export class SoundTypes {
 			}
 		}
 		return;
+	}
+	// A string, a Map and other built-in values have no stored fields. Code that
+	// has only the record type { size: int } would read one.
+	operation(source, target) {
+		if (target.kind !== 'object' || target.nativeOrigin || target.classType || this.trustedIntrinsics.has(target.symbol)) return;
+		const origin = source.nativeOrigin ?? (source.kind === 'native' ? source.name : ['string', 'number', 'boolean'].includes(source.kind) ? source.kind : undefined);
+		if (!origin || /(?:Iterator|Generator)$/.test(origin)) return;
+		const member = target.type?.getProperties().find(item => !item.name.startsWith('__@') && this.property(source, item.name) &&
+			(origin !== 'RegExp' || fixedMember(item)));
+		if (member) return member.name + ' is a built-in operation of ' + origin.replace(/^sdk:/, '') + ', not a field that a record type can read. Declare the built-in type, or pass a record that holds the value';
 	}
 	// TypeScript widens numeric defaults to number. Use the same inferred
 	// storage for direct callers and function-value compatibility checks.

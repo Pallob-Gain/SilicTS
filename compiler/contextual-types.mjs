@@ -5,7 +5,10 @@ import ts from 'typescript';
  * array is an int, so TypeScript finds only `any` for a literal in a rest
  * argument such as list.push([1, 2]). Read the declared element instead. */
 export function contextualType(checker, node) {
-	const type = checker.getContextualType(node), { parent } = node;
+	const shown = checker.getContextualType(node), { parent } = node;
+	// After list = undefined, TypeScript knows only undefined for list ??= [1].
+	const type = shown && shown.flags & ts.TypeFlags.Nullable ? undefined : shown;
+	if (!type && ts.isBinaryExpression(parent) && parent.right === node && isLogicalAssignment(parent)) return targetType(checker, parent.left);
 	// const { a } = { a: 1 } declares nothing: the pattern reads the literal.
 	const holder = ts.isPropertyAssignment(parent) || ts.isShorthandPropertyAssignment(parent) ? parent.parent :
 		ts.isArrayLiteralExpression(parent) ? parent : undefined;
@@ -28,6 +31,19 @@ export function contextualType(checker, node) {
 	const rest = parameters.at(-1), declaration = rest?.valueDeclaration;
 	if (index < parameters.length - 1 || !declaration || !ts.isParameter(declaration) || !declaration.dotDotDotToken) return type;
 	return slot(checker, checker.getTypeOfSymbolAtLocation(rest, parent), index - parameters.length + 1) ?? type;
+}
+
+const isLogicalAssignment = node => [ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken,
+	ts.SyntaxKind.AmpersandAmpersandEqualsToken].includes(node.operatorToken.kind);
+
+/** The type that an assignment target can hold, not the type of its current value. */
+export function targetType(checker, node) {
+	node = ts.skipParentheses(node);
+	const property = ts.isPropertyAccessExpression(node), symbol = (property || ts.isIdentifier(node)) && checker.getSymbolAtLocation(property ? node.name : node);
+	const type = symbol && checker.getTypeOfSymbol(symbol);
+	if (type && !(type.flags & ts.TypeFlags.Any)) return type;
+	const owner = ts.isElementAccessExpression(node) && checker.getNonNullableType(checker.getTypeAtLocation(node.expression));
+	return owner && checker.isArrayType(owner) ? checker.getTypeArguments(owner)[0] : checker.getTypeAtLocation(node);
 }
 
 function slot(checker, type, index) {

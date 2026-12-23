@@ -1,6 +1,7 @@
 // SilicTS machine-numeric assignment analysis (S3.2 and A.3). Project license not selected.
 import ts from 'typescript';
 import { numericSeeds } from './numeric-overloads.mjs';
+import { indexedType, isInferredField, slotSource } from './pattern-members.mjs';
 import { commonType, constantType, resultType, defaultType, isFloat, machineType, promote, storageType, typeFact } from './numeric-rules.mjs';
 
 const ladder = ['i32', 'u32', 'i64', 'u64'];
@@ -373,15 +374,26 @@ function expressionRules(validator, options) {
 					?? types.nativeKind(checker.getTypeAtLocation(expr));
 				if (direct) return direct;
 				if (ts.isIdentifier(expr) || ts.isPropertyAccessExpression(expr)) {
-					const symbol = types.symbol(expr);
+					const symbol = ts.isShorthandPropertyAssignment(expr.parent) ? checker.getShorthandAssignmentValueSymbol(expr.parent) : types.symbol(expr);
 					const getter = symbol?.declarations?.find(ts.isGetAccessorDeclaration);
-					if (getter && ts.isPropertyAccessExpression(expr)) {
+					if (getter && (ts.isPropertyAccessExpression(expr) || expr.parent === getter)) {
 						// A getter contributes its return value, just like a zero-argument
 						// method. Reuse the same recursion guard and numeric join.
 						return getter.type ? (checker.getTypeAtLocation(expr).flags === ts.TypeFlags.Number ? 'f64' : undefined) :
 							inferredCall(expr, getter);
 					}
 					const decl = symbol?.valueDeclaration;
+					// const [a, b] = [1, count] stores the default type of 1 and the type of count.
+					const source = decl && ts.isIdentifier(expr) && slotSource(checker, decl);
+					if (source) {
+						const kind = infer(source);
+						return kind && (typeof kind === 'string' ? kind : constantType(kind));
+					}
+					// The name of a field stands for its value here.
+					if (decl?.name === expr && ts.isPropertyDeclaration(decl) && decl.initializer) {
+						const kind = infer(decl.initializer);
+						return kind && (typeof kind === 'string' ? kind : constantType(kind));
+					}
 					if (decl && ts.isParameter(decl) && !decl.type && !decl.initializer)
 						return reactionParameter(decl);
 					if (decl?.initializer && !decl.type && !ts.getJSDocType(decl) && decl.getSourceFile() === expr.getSourceFile()) {
@@ -459,6 +471,9 @@ function projectAssignments(validator, write, keyOf) {
 	function child(expr, source, array, key, node) {
 		if (key === undefined || (!expr && !source)) return {};
 		expr = unparen(expr);
+		// ({ 0: value } = list) reads an element like [value] = list.
+		if (!array && /^\d+$/.test(key) && (expr ? !!indexedType(validator.checker, validator.checker.getTypeAtLocation(expr), key, node) :
+			['array', 'tuple'].includes(source.kind))) [array, key] = [true, +key];
 		if (expr && array && ts.isArrayLiteralExpression(expr)) {
 			if (expr.elements.slice(0, key + 1).some(ts.isSpreadElement)) return {};
 			const item = expr.elements[key];
@@ -476,6 +491,8 @@ function projectAssignments(validator, write, keyOf) {
 			}
 			return { expr: item.initializer ?? item.name };
 		}
+		const field = expr && !array && validator.checker.getPropertyOfType(validator.checker.getTypeAtLocation(expr), key)?.valueDeclaration;
+		if (field && isInferredField(field)) return { expr: field.name };
 		let value = source ?? storageProjection(validator, expr);
 		// TypeScript has already required a source that is present here.
 		if (value.kind === 'union') value = types.union(value.items.filter(item => !['null', 'undefined'].includes(item.kind)));

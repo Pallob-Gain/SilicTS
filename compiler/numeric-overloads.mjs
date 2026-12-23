@@ -483,7 +483,7 @@ function matchParameter(parameter, formal, actual, node, checker, seen = new Set
 		const found = a[i] && match(...[item, a[i]].map(symbol => checker.getTypeOfSymbolAtLocation(symbol, node)));
 		if (found) return found;
 	}
-	if (formal.target && formal.target === actual.target) {
+	if (formal.target && (formal.target === actual.target || checker.isArrayType(formal) && checker.isArrayType(actual))) {
 		const types = checker.getTypeArguments(actual);
 		for (const [i, item] of checker.getTypeArguments(formal).entries()) {
 			const found = match(item, types[i]);
@@ -501,6 +501,15 @@ const isStructure = arg => {
 	const value = ts.skipParentheses(arg);
 	return ts.isArrayLiteralExpression(value) || ts.isObjectLiteralExpression(value);
 };
+
+// The values that a ? b : c, a ?? b and a || b can have.
+function armsOf(value) {
+	value = ts.skipParentheses(value);
+	while (ts.isNonNullExpression(value)) value = ts.skipParentheses(value.expression);
+	const arms = ts.isConditionalExpression(value) ? [value.whenTrue, value.whenFalse] :
+		ts.isBinaryExpression(value) && ['??', '||'].includes(ts.tokenToString(value.operatorToken.kind)) ? [value.left, value.right] : undefined;
+	return arms ? arms.flatMap(armsOf) : [value];
+}
 
 // const row: [int, f64] = keep([1, 0.5]) writes the type of the new literal.
 function writtenInput(parameter, formals, node, tools) {
@@ -533,7 +542,7 @@ function writtenParameter(parameter, node, tools) {
 function sharedInput(parameter, formals, node, checker) {
 	for (const [i, arg] of (node.arguments ?? []).entries()) {
 		const value = ts.skipParentheses(arg), type = formals[Math.min(i, formals.length - 1)]?.type;
-		if (!type || ts.isSpreadElement(arg) || isStructure(arg) ||
+		if (!type || ts.isSpreadElement(arg) || armsOf(arg).some(isStructure) ||
 			ts.isArrowFunction(value) || ts.isFunctionExpression(value)) continue;
 		const formal = nonNull(checker.getTypeFromTypeNode(type));
 		const found = formal !== parameter && matchParameter(parameter, formal, checker.getTypeAtLocation(arg), node, checker);
@@ -547,13 +556,23 @@ function sharedInput(parameter, formals, node, checker) {
 // these values.
 function literalInput(parameter, parameters, node, widths, tools) {
 	const { checker, term, annotated } = tools, rows = [];
+	let existing, shared = false;
 	function collect(value, formal, open) {
-		value = ts.skipParentheses(value);
 		formal &&= nonNull(formal);
 		// A spread gives some values of the list, so a number next to it proves nothing.
-		if (formal === parameter) return (!open || isStructure(value)) && rows.push(value);
+		if (formal === parameter) return (!open || isStructure(value)) && rows.push(ts.skipParentheses(value));
 		if (!formal || !(formal.flags & ts.TypeFlags.Object)) return;
-		if (ts.isConditionalExpression(value)) return [value.whenTrue, value.whenFalse].forEach(arm => collect(arm, formal));
+		const arms = armsOf(value);
+		value = arms[0];
+		if (arms.length > 1) return arms.forEach(arm => {
+			const type = checker.getNonNullableType(checker.getTypeAtLocation(arm));
+			if (type.flags & ts.TypeFlags.Never) return;
+			collect(arm, formal);
+			if (isStructure(arm)) return;
+			// first(on ? rows : [{ v: 5 }]) copies the existing rows.
+			shared = true;
+			existing ??= matchParameter(parameter, formal, type, node, checker);
+		});
 		if (ts.isArrayLiteralExpression(value) && (checker.isArrayType(formal) || tools.builtins?.isType(formal, 'Iterable')))
 			for (const item of value.elements) if (!ts.isSpreadElement(item))
 				collect(item, checker.getTypeArguments(formal)[0], value.elements.some(ts.isSpreadElement));
@@ -569,8 +588,8 @@ function literalInput(parameter, parameters, node, widths, tools) {
 		const { type } = rest ? last : parameters[i] ?? {}, formal = type && checker.getTypeFromTypeNode(type);
 		if (formal && !ts.isSpreadElement(arg)) collect(arg, rest ? checker.isArrayType(formal) ? checker.getTypeArguments(formal)[0] : undefined : formal);
 	}
-	if (!rows.length) return;
-	const written = rows.every(isStructure) && writtenParameter(parameter, node, tools);
+	if (shared || !rows.length) return existing;
+	const written = rows.every(row => isStructure(row) === isStructure(rows[0])) && writtenParameter(parameter, node, tools);
 	if (written) return written;
 	if (!rows.every(row => freshWidths(row, widths, { checker, term, annotated, mixed: true }))) return void widths.clear();
 	for (const path of widths.keys()) {

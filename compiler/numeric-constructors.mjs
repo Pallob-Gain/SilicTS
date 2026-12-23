@@ -51,6 +51,12 @@ export function projectedArgument(type, widths, tools) {
 		if (t.aliasSymbol && !(t.isUnion() ? checker.isTypeAssignableTo(t, checker.getNumberType()) : annotated(t))) return named(t, path);
 		// A union can hold one width beside other values. Project each arm.
 		const numeric = checker.isTypeAssignableTo(t, checker.getNumberType()) && annotated(t);
+		if (!numeric && t.flags & ts.TypeFlags.NumberLiteral && tools.literalWidth) {
+			// [5, 6] as const satisfies readonly f64[] stores no int in its slots.
+			const key = JSON.stringify(path), width = widths.has(key) && joinWidths(widths.get(key), pointer);
+			if (width) used.add(key);
+			return width && width !== tools.literalWidth(t) ? width : String(t.value);
+		}
 		if (numeric || t.flags & ts.TypeFlags.NumberLiteral && !tools.exact) {
 			const key = JSON.stringify(path), matches = widths.get(key);
 			if (matches) used.add(key);
@@ -71,7 +77,7 @@ export function projectedArgument(type, widths, tools) {
 		}
 		if (checker.isArrayType(t)) {
 			const item = project(checker.getTypeArguments(t)[0], [...path, '*']);
-			if (item) return t.symbol.name === 'ReadonlyArray' ? '(readonly ' + item + '[])' : item + '[]';
+			if (item) return t.symbol?.name === 'ReadonlyArray' ? '(readonly ' + item + '[])' : item + '[]';
 		} else if (checker.isTupleType(t)) {
 			if (t.target.elementFlags.some(flag => flag !== ts.ElementFlags.Required)) return;
 			const items = checker.getTypeArguments(t).map((item, i) => project(item, [...path, i]));
@@ -109,11 +115,15 @@ export function isMixed(type, checker) {
 export function freshWidths(value, widths, tools, path = []) {
 	const { checker, term, annotated, sources } = tools;
 	// The parentheses around a JavaScript read give its number, not its slot.
-	while (ts.isParenthesizedExpression(value) && !(isScriptRead(value) && !ts.isArrayLiteralExpression(value.expression))) value = value.expression;
-	while (ts.isAsExpression(value) && ts.isConstTypeReference(value.type)) value = ts.skipParentheses(value.expression);
-	// [1, 2] satisfies f64[] names the slots of the literal.
-	if (ts.isSatisfiesExpression(value) && tools.written)
-		return freshWidths(value.expression, widths, { ...tools, term: item => tools.written(item) ?? term(item) }, path);
+	const open = item => {
+		while (ts.isParenthesizedExpression(item) && !(isScriptRead(item) && !ts.isArrayLiteralExpression(item.expression))) item = item.expression;
+		return item;
+	};
+	value = open(value);
+	while (ts.isAsExpression(value) && ts.isConstTypeReference(value.type) || ts.isNonNullExpression(value)) value = open(value.expression);
+	// [1, 2] satisfies f64[] and the target of list = [1, 2] name the slots of the literal.
+	const written = item => freshWidths(item, widths, tools.written ? { ...tools, term: item => tools.written(item) ?? term(item) } : tools, path);
+	if (ts.isSatisfiesExpression(value) && tools.written) return written(value.expression);
 	const next = (item, key) => freshWidths(item, widths, tools, key === undefined ? path : [...path, key]);
 	const add = (path, width) => {
 		const key = JSON.stringify(path);
@@ -134,10 +144,10 @@ export function freshWidths(value, widths, tools, path = []) {
 		seen.delete(type);
 	}
 	if (ts.isConditionalExpression(value)) return next(value.whenTrue) && next(value.whenFalse);
-	const choice = ts.isBinaryExpression(value) && value.operatorToken.kind;
-	if ([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken].includes(choice) &&
+	const choice = ts.isBinaryExpression(value) && ts.tokenToString(value.operatorToken.kind);
+	if (['??', '||', '&&', '=', '??=', '||=', '&&='].includes(choice) &&
 		!checker.isTypeAssignableTo(checker.getNonNullableType(checker.getTypeAtLocation(value)), checker.getNumberType()))
-		return (choice === ts.SyntaxKind.AmpersandAmpersandToken || next(value.left)) && next(value.right);
+		return (['&&', '=', '&&='].includes(choice) || next(value.left)) && (choice.endsWith('=') ? written : next)(value.right);
 	if (ts.isObjectLiteralExpression(value)) return value.properties.every((field, i) => {
 		if (ts.isSpreadAssignment(field)) {
 			if (!sources) return false;
@@ -182,15 +192,17 @@ function specialize(program, projections, failed) {
 	const host = ts.createCompilerHost(options);
 	let path = program.getCurrentDirectory().replaceAll('\\', '/') + '/__silicts_numeric_projections.d.ts';
 	while (program.getSourceFile(path)) path = path.replace('.d.ts', '_.d.ts');
+	// TypeScript gives equal types in an alias different identities.
 	const source = [...projections.values()].map(({ argumentsText }, i) =>
-		'export type Site' + i + ' = [' + argumentsText + '];').join('\n');
-	const types = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true), sites = [...projections.keys()];
-	for (const { start } of types.parseDiagnostics) failed.add(sites[types.getLineAndCharacterOfPosition(start).line]);
+		'export const Site' + i + ': [' + argumentsText + '];').join('\n');
+	const types = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true), nodes = [...projections.keys()];
+	for (const { start } of types.parseDiagnostics) failed.add(nodes[types.getLineAndCharacterOfPosition(start).line]);
 	if (failed.size) return;
 	// Reuse the original in-memory module graph, including virtual modules.
 	host.getSourceFile = file => file === path ? types : program.getSourceFile(file);
 	host.fileExists = file => !!host.getSourceFile(file);
 	host.resolveModuleNameLiterals = imports => imports.map(item => program.getResolvedModuleFromModuleSpecifier(item));
+	const sites = types.statements.map(item => item.declarationList.declarations[0].type);
 	const shadow = ts.createProgram([...program.getRootFileNames(), path], options, host);
 	const checker = shadow.getTypeChecker();
 	// The binder has set all parents. Move each placeholder into the scope
@@ -203,12 +215,12 @@ function specialize(program, projections, failed) {
 			holder[key].parent = ts.isEnumDeclaration(decl) ? decl.parent : decl;
 		}
 		ts.forEachChild(node, visit);
-	})(types.statements[i].type));
+	})(sites[i]));
 	const originals = new Map();
 	// These declarations keep their exact type until the caller releases it.
 	[...projections].forEach(([node, projection], i) => {
 		if (projection.declaration) return;
-		const type = types.statements[i].type.elements[0];
+		const type = sites[i].elements[0];
 		if (projection.undeclared) projection.undo = assertType(node, type);
 		else node.type = type;
 	});
@@ -218,7 +230,7 @@ function specialize(program, projections, failed) {
 		[...projections].forEach(([node, { declaration }], i) => {
 			if (!declaration) return;
 			originals.set(node, node.typeArguments);
-			node.typeArguments = types.statements[i].type.elements;
+			node.typeArguments = sites[i].elements;
 		});
 		for (const node of originals.keys()) {
 			if (checker.getResolvedSignature(node)?.declaration !== projections.get(node).declaration) failed.add(node);
@@ -232,13 +244,17 @@ function specialize(program, projections, failed) {
 // Read a literal that no declaration holds, as in for (const x of [...]),
 // like literal as T. The returned function removes the assertion again.
 function assertType(node, type) {
-	const { parent } = node, key = Object.keys(parent).find(name => name !== 'parent' && parent[name] === node);
+	const { parent } = node;
+	// The arguments of a call and the elements of a list are arrays.
+	const holder = Object.keys(parent).filter(name => name !== 'parent').map(name => parent[name])
+		.find(item => Array.isArray(item) && item.includes(node)) ?? parent;
+	const key = Object.keys(holder).find(name => name !== 'parent' && holder[name] === node);
 	const assertion = ts.setTextRange(ts.factory.createAsExpression(node, type), node);
 	Object.assign(assertion, { parent, flags: node.flags, projected: true });
 	Object.assign(node, { parent: assertion });
-	parent[key] = assertion;
+	holder[key] = assertion;
 	return () => {
-		parent[key] = node;
+		holder[key] = node;
 		node.parent = parent;
 	};
 }

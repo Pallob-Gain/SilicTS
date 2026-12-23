@@ -299,6 +299,13 @@ class SoundValidator {
 		}
 		this.error(node, SOUND_CODES.unsupported, 'This machine numeric conversion or constant requires runtime support that is not available yet');
 	}
+	// { ...(on ? { a: 1 } : {}), b: 2 }: TypeScript expects b in the inner
+	// literals, too. The check of the outer literal covers their fields.
+	isSpread(node) {
+		let { parent } = node;
+		while (ts.isParenthesizedExpression(parent) || ts.isConditionalExpression(parent) || ts.isBinaryExpression(parent)) ({ parent } = parent);
+		return ts.isSpreadAssignment(parent);
+	}
 	// const [a] = [...list, 1]: TypeScript gives such a slot no type.
 	readsSpread(node) {
 		let declaration = this.checker.getSymbolAtLocation(node)?.valueDeclaration;
@@ -357,7 +364,7 @@ class SoundValidator {
 		if (ts.isObjectLiteralExpression(node)) for(const property of node.properties) if(property.name && ts.isComputedPropertyName(property.name)) { const key=this.checker.getTypeAtLocation(property.name.expression); if(!(key.flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral | ts.TypeFlags.UniqueESSymbol))) this.error(property.name,SOUND_CODES.unsupported,'Computed object keys require a known literal key; use an explicitly typed dictionary for dynamic keys'); }
 		if (ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)) {
 			const inferredBinding=ts.isVariableDeclaration(node.parent)&&ts.isBindingPattern(node.parent.name)&&!node.parent.type;
-			const contextual = inferredBinding || ts.isYieldExpression(node.parent) && node.parent.asteriskToken ? undefined : contextualType(this.checker, node);
+			const contextual = inferredBinding || this.isSpread(node) || ts.isYieldExpression(node.parent) && node.parent.asteriskToken ? undefined : contextualType(this.checker, node);
 			// checkCall already compared this literal with the instantiated
 			// Set<T> parameter. TS's original contextual Iterable<number>
 			// predates the constructor's machine-width projection.
@@ -728,7 +735,7 @@ class SoundValidator {
 				return !owner.type && ts.isCallExpression(owner.parent) && structuredCalls.has(owner.parent);
 			}
 			if (!ts.isParenthesizedExpression(parent) && !ts.isArrayLiteralExpression(parent) && !ts.isObjectLiteralExpression(parent) &&
-				!ts.isPropertyAssignment(parent) && !ts.isConditionalExpression(parent) && !ts.isAsExpression(parent) &&
+				!ts.isPropertyAssignment(parent) && !ts.isConditionalExpression(parent) && !ts.isAsExpression(parent) && !ts.isNonNullExpression(parent) &&
 				!(ts.isBinaryExpression(parent) && ['??', '||', '&&'].includes(ts.tokenToString(parent.operatorToken.kind)))) return false;
 		}
 		return false;

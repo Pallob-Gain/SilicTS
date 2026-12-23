@@ -52,15 +52,28 @@ example, `const { size } = map`, `({ length: n } = 'hello')` and
 `'hello'.length` and the view. This applies to strings, arrays, tuples, Map, Set,
 typed arrays, Buffer, DataView, ArrayBuffer, Error and RegExp values in every
 position of a pattern, including parameters, `for...of` heads and `catch`.
+A numeric key of a list, as in `({ 0: first } = list)`, reads that element and
+converts it like `first = list[0]`.
+A pattern can also read number, string and Boolean fields of a record that
+configures a resource, as in `const { gain } = config` beside
+`gpio.output({ pin: config.led, initial: false })`. The program must not change
+or pass on such a record.
 These forms are source errors:
 
 - a member that is a built-in operation for only some types of a union, such as
-  `size` of `Map | Set`; narrow the value first
+  `size` of `Map | Set`, or `length` of `string | { length: int }`; narrow the
+  value first
 - a rest binding of a built-in value
 - a numeric key on a typed array, such as `const { 0: a } = bytes`; use an array
   pattern or an index
 - a method, such as `const { get } = map`
 - a namespace or constructor, such as `const { PI } = Math`
+
+The first rule also applies to ordinary access. A built-in value does not match
+a record type that has one of its members: a function with the parameter
+`{ readonly size: int }` accepts a class instance or a record, but not a Map.
+Declare the parameter as `ReadonlyMap`, or pass `{ size: map.size }`. Protocol
+types such as `Iterable<T>` accept every value that implements them.
 
 Native numeric targets retain their checked conversions and exact primitive
 representation. Convert primitive sources explicitly with `Number(value)` before
