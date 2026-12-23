@@ -15,6 +15,9 @@ const names = `
 	const third = (x: f64): f64 => x / 3, half = (x: f32): f32 => x / 2;
 	class Up { v: f64; constructor(x: f64) { this.v = x; } } class Down { v: f64; constructor(x: int) { this.v = x; } }
 	class Tall { v: f64; h = 1; constructor(x: f64) { this.v = x; } } class Wide { v: f64; w = 1; constructor(x: int) { this.v = x; } }
+	const one: Box<int> = new Box(1), part: Box<f32> = new Box(0.5), exact: Box<f64> = new Box(0.1), few: Map<string, int> = new Map([['k', 1]]);
+	class Real { v: f64 = 0; set at(x: f64) { this.v = x; } } class Whole { v: int = 0; w = 1; set at(x: int) { this.v = x; } }
+	const either: Real | Whole = on ? new Real() : new Whole(); type Values = { v?: int } | { v?: f64; w: int }; const values: { v?: int } = { v: 5 };
 `;
 const differs = /The alternatives store different numeric types/, unlike = /The functions that this call can reach have different numeric types/;
 for (const [name, message, programs] of [
@@ -36,6 +39,16 @@ for (const [name, message, programs] of [
 		'const l = [...pairs, ...new Map<string, int>([["b", 5]])]; console.log(l[1][1] / 3);',
 		'const l = [...new Set([real]), ...wholes]; console.log(l[1].v / 3);',
 	]],
+		'const l = [...[{ w: set }], ...[{ w: on ? new Set([5.0]) : new Set([5]) }]]; console.log([...l[1].w][0] / 3);',
+		'const l = [...[[on ? one : part]], ...[[exact]]]; console.log(l[0][0].v / 3);',
+	]],
+	// A list or record whose values already have two types is not one of them.
+	['a value that already holds two types and its neighbour', differs, [
+		'const a = [one, part], b = [exact], l = [a, b]; console.log(l[0][0].v / 3);',
+		'const a = [one, part], b = [exact], l = on ? b : a; console.log(l[0].v / 3);',
+		"const a = [few, small], b = [map]; for (const l of [a, b]) for (const m of l) console.log(m.get('k')! / 3);",
+		"const a = { q: [few, small] }, b = { q: [map] }; for (const l of [a, b]) for (const m of l.q) console.log(m.get('k')! / 3);",
+		'const f = (q: boolean) => { if (q) return [exact]; return [one, part]; }; console.log(f(false)[0].v / 3);',
 	['the results of a function', differs, [
 		'function f(q: boolean) { if (q) return real; return whole; } console.log(f(false).v / 3);',
 		'const f = (q: boolean) => { if (q) return real; return whole; }; console.log(f(false).v / 3);',
@@ -108,7 +121,7 @@ test('a new container takes the numeric type of the container beside it', t => c
 		s.add(3); for (const y of s) console.log(read(x), y / 2);
 	}
 	run().catch((error: Error) => console.log(error.message));
-`, ['0.5 0.5 0.5 0.5 0.5', '0.5 0.5 0.5 0.5', '0.5', '0 0.5', '0.5 1.5'], () => {}));
+`, ['2 3.5 2 4 2.5 true 1.5', '0.5 0.5 0.5 0.5 0.5', '0.5 0.5 0.5 0.5', '0.5', '0 0.5', '0.5 1.5'], () => {}));
 
 test('a nested collection finds the exact type of every number inside it', t => compareTyped(t, `
 	const d: f64 = 0.1;
@@ -120,3 +133,12 @@ test('a nested collection finds the exact type of every number inside it', t => 
 	const pair = new Pair(1, new Pair(3, d));
 	console.log(pair.v.k / 2, pair.v.v / 3);
 `, ['0 0.5 0.03333333333333333', '0 0.5 0.03333333333333333', '1 1 0.03333333333333333', '1 0.03333333333333333'], () => {}));
+	// A missing value that ??, || or ! removes does not count as an alternative.
+	function present(): void {
+		const no = !on, v: { a: int[] } = { a: [4] }, r: { a: f32[] } = { a: [4] }, l: int[][] = [[4]], n: { a: { b: f64 }[] | null } = { a: null };
+		const w = on ? v : { a: (no ? [5] : undefined) ?? [6] }, x = on ? r : { a: (on ? [5] : undefined) || [7] };
+		const y = on ? l : [(no ? [5] : undefined) ?? [6]], z = on ? v : { a: (no ? [9] : undefined)! };
+		const o = [n, { a: [(on ? { b: 7 } : undefined) ?? { b: 5 }] }, { a: null }], u = on ? n : { a: no ? [{ b: 3 }] : null };
+		console.log(w.a[0] / 2, x.a[0] / 2, y[0][0] / 2, z.a[0] / 2, (o[1].a ?? [])[0].b / 2, o[2].a === null, (u.a ?? [])[0].b / 2);
+	}
+	present();

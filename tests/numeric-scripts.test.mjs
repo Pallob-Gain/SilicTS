@@ -518,6 +518,9 @@ test('a JavaScript literal beside a declared container holds only numbers of its
 		'let a = o.a; a /= 2; const { b = { a } } = o; return b.a;', 'const b = o.b ?? { a: 5000000000 }; return b.a;'])
 		assert.throws(() => compileSource(main, lib(body)), /The value beside this literal stores i32, which cannot hold every number/, body);
 	compileSource(main, lib('const b = o.b ??\n/** @type {{ a: int }} */ ({ a: x }); return b.a;'));
+	// A missing value is not a number that the slot has to hold.
+	compileSource("import { f } from './lib.js'; console.log(String(f({})));", { fileName: 'main.ts', files: {
+		'lib.js': '/** @param {{ b?: { c?: int | null } }} o */ export function f(o) { const b = o.b ?? { c: undefined }, d = o.b ?? { c: null }; return b.c === d.c; }' } });
 });
 
 test('a script cannot read two declared containers of different types as one', () => {

@@ -34,7 +34,9 @@ export function alternatives(node) {
 const nameOf = name => ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name) ? name.text : undefined;
 const keyOf = node => ts.isArrayBindingPattern(node.parent) ? String(node.parent.elements.indexOf(node)) : nameOf(node.propertyName ?? node.name);
 const parts = (checker, type) => !type ? [] : (type = checker.getNonNullableType(type)).isUnion() ? type.types : [type];
-const isNumber = (checker, type) => checker.isTypeAssignableTo(checker.getNonNullableType(type), checker.getNumberType());
+/** Whether a type is a number, perhaps beside null or undefined. */
+export const isNumber = (checker, type) => !((type = checker.getNonNullableType(type)).flags & ts.TypeFlags.Never) &&
+	checker.isTypeAssignableTo(type, checker.getNumberType());
 
 /**
  * yes ? pair : [n, n], [record, { x: 1 }] and let { size = { x: 1 } } = options
@@ -43,12 +45,12 @@ const isNumber = (checker, type) => checker.isTypeAssignableTo(checker.getNonNul
  */
 export function pairLiterals(node, checker, found) {
 	const typeAt = value => checker.getTypeAtLocation(value);
-	function pair(values, declared = []) {
-		const items = values.filter(value => !ts.isOmittedExpression(value)).flatMap(alternatives);
 	const element = (source, at) => {
 		const list = checker.getNonNullableType(typeAt(source));
 		return { source, type: checker.getIndexTypeOfType(list, ts.IndexKind.Number) ?? elementType(checker, list, 0, at) };
 	};
+	function pair(values, declared = []) {
+		const items = values.filter(value => !ts.isOmittedExpression(value)).flatMap(alternatives);
 		const literals = items.filter(isLiteral), others = items.filter(item => !isLiteral(item))
 			.map(item => ts.isSpreadElement(item) ? element(item.expression, item) : { source: item, type: typeAt(item) })
 			.concat(declared).filter(({ type }) => parts(checker, type).some(part => part.flags & ts.TypeFlags.Object));
@@ -78,8 +80,6 @@ export function pairLiterals(node, checker, found) {
 			return !slot ? [] : ts.isObjectLiteralElement(slot) ? slot.initializer ?? slot.name : slot;
 		});
 	}
-	if (ts.isConditionalExpression(node) || isChoice(node)) pair([node]);
-	else if (ts.isArrayLiteralExpression(node)) { if (node.elements.length > 1 && !isTarget(node)) pair([...node.elements]); }
 	// new Map([...groups, [key, [1]]]) in a script stores the values of its
 	// entries in one slot. A number in a slot converts and needs no neighbour.
 	function pairEntries(node) {
@@ -98,8 +98,10 @@ export function pairLiterals(node, checker, found) {
 		}
 		slots.forEach((values, i) => pair(values, declared[i]));
 	}
-	else if (ts.isBindingElement(node)) {
+	if (ts.isConditionalExpression(node) || isChoice(node)) pair([node]);
 	else if (ts.isNewExpression(node)) { if (node.flags & ts.NodeFlags.JavaScriptFile && node.arguments?.length === 1) pairEntries(node); }
+	else if (ts.isArrayLiteralExpression(node)) { if (node.elements.length > 1 && !isTarget(node)) pair([...node.elements]); }
+	else if (ts.isBindingElement(node)) {
 		if (!node.initializer || !alternatives(node.initializer).some(isLiteral)) return;
 		const { parent } = node, values = read(node), key = keyOf(node);
 		if (values.length) return pair([node.initializer, ...values]);
@@ -130,10 +132,12 @@ export function eachValue(value, type, checker, visit) {
 
 /** Whether a container type names every value of a new literal and holds it. */
 export function fits(value, type, checker) {
-	const typeAt = node => checker.getTypeAtLocation(node);
+	const typeAt = node => checker.getTypeAtLocation(node), whole = typeAt(value), present = checker.getNonNullableType(whole) === whole;
 	return alternatives(value).every(item => {
-		if (!isLiteral(item)) return isNumber(checker, typeAt(item)) ? parts(checker, type).some(part => isNumber(checker, part)) :
-			checker.isTypeAssignableTo(typeAt(item), type);
+		// (ready ? [1] : undefined) ?? [2] drops the missing value of its left side.
+		const own = present ? checker.getNonNullableType(typeAt(item)) : typeAt(item);
+		if (!isLiteral(item)) return isNumber(checker, own) ? parts(checker, type).some(part => isNumber(checker, part)) :
+			checker.isTypeAssignableTo(own, type);
 		return parts(checker, type).some(part => {
 			if (ts.isArrayLiteralExpression(item)) {
 				const [element] = checker.isArrayType(part) ? checker.getTypeArguments(part) : [];

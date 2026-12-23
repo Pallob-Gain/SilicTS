@@ -2083,16 +2083,25 @@ export function machineExpressions(validator, declarations, options) {
 		if (!source || !target || source === target) return;
 		const a = annotated(source), b = annotated(target);
 		if (a || b) return a && b && a !== b ? 98019 : undefined;
+		// Each type of a union needs one type through which it can be read.
+		if (source.isUnion() || target.isUnion())
+			return objectParts(source).some(part => isUnread(part, target, at, seen)) ? 98019 : undefined;
 		if (!(source.flags & ts.TypeFlags.Object) || !(target.flags & ts.TypeFlags.Object)) return;
-		if (seen.get(source)?.has(target)) return;
-		if (!seen.has(source)) seen.set(source, new Set());
-		seen.get(source).add(target);
+		if (!seen.has(source)) seen.set(source, new Map());
+		const known = seen.get(source);
+		if (!known.has(target)) {
+			known.set(target, undefined);
+			known.set(target, structureMismatch(source, target, at, seen));
+		}
+		return known.get(target);
+	}
+	function structureMismatch(source, target, at, seen) {
 		for (const kind of [ts.SignatureKind.Call, ts.SignatureKind.Construct]) for (const ref of checker.getSignaturesOfType(target, kind)) {
 			const own = checker.getSignaturesOfType(source, kind), actual = own.find(sig => sig.parameters.length === ref.parameters.length) ?? own[0];
 			if (!actual) continue;
 			for (const [i, p] of actual.parameters.entries()) {
 				if (!ref.parameters[i]) continue;
-				if (memberMismatch(p, ref.parameters[i], at, seen)) return 98020;
+				if (memberMismatch(ref.parameters[i], p, at, seen)) return 98020;
 			}
 			if (resultMismatch(actual, ref, at, seen)) return 98020;
 		}
@@ -2435,12 +2444,12 @@ export function machineExpressions(validator, declarations, options) {
 	}
 	// TypeScript merges int[] and f32[] into one of them, because both hold
 	// numbers. A read through the merged type would use the wrong width.
+	function isUnread(type, shown, node, seen) {
+		const found = readers(type, shown);
+		return found.length > 0 && found.every(reader => mismatch(type, reader, node, seen));
+	}
 	function checkShared(node, type, shown) {
-		const differs = part => {
-			const found = readers(part, shown);
-			return found.length && found.every(reader => mismatch(part, reader, node));
-		};
-		if (objectParts(type).some(differs)) report(node, 98019, unlike);
+		if (objectParts(type).some(part => isUnread(part, shown, node))) report(node, 98019, unlike);
 	}
 	function checkAlternatives(nodes, shown) {
 		if (!objectParts(shown).length) return;
