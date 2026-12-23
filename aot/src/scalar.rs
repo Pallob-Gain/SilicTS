@@ -31,6 +31,7 @@ mod strings;
 mod string_switch;
 mod string_add;
 mod string_writes;
+mod unboxed;
 mod refs;
 mod aliases;
 mod views;
@@ -4395,6 +4396,10 @@ pub(super) fn emit(
     };
     let indexes = indexes::plan(program, function, analysis, single && !mixed_reads, produces_index);
     let number_keys = lookup::plan(function, analysis, single && !mixed_reads, produces_index);
+    // A mixed read can continue in the strict copy, which reads every slot.
+    let checked_slots = native_layout.filter(|_| single && !mixed_reads && dispatch == crate::Dispatch::FastOnly
+        && function.blocks.iter().any(|b| matches!(b.operation, Operation::Value { opcode: 70, .. })))
+        .map(|layout| (layout, unboxed::frame_uses(function, analysis)));
     // A slot that only ever holds one scalar kind owns nothing. Fixed code
     // writes it in place. Any other destination needs the checked setter.
     let publish = |out: &mut String, registers: &[usize], pc: usize| {
@@ -5316,6 +5321,12 @@ class_ready_{pc}:
                 let delivered = produces_index(pc, opcode, a, b)
                     || (matches!(opcode, 60 | 70) && needs_copy(pc, a) && produces(analysis.kinds[a]));
                 if delivered {
+                    if let Some((layout, uses)) = checked_slots.as_ref().filter(|_| opcode == 70) {
+                        let needed = restored(a) || uses.as_ref().is_none_or(|uses| uses.needs(pc + 1, a));
+                        if unboxed::direct(function, analysis, b, a, needed) {
+                            unboxed::emit(out, function, analysis, pc, b, a, needed, *layout, &next);
+                        }
+                    }
                     let name = match opcode {
                         60 => "primitive_scalar",
                         70 => "unbox_scalar",
