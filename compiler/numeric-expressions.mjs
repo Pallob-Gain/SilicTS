@@ -86,11 +86,8 @@ export function machineExpressions(validator, declarations, options) {
 	const typeArguments = type => type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type) : [];
 	const samePair = (type, args) => args.length === 2 && checker.isTupleType(type) &&
 		typeArguments(type).length === 2 && typeArguments(type).every((item, i) => item === args[i]);
-	const mixed = new Set(), conflicts = new Map();
-	const report = (node, code, msg) => {
-		if (code === 98019) mixed.add(node);
-		validator.error(node, code, msg);
-	};
+	const conflicts = new Map();
+	const report = (node, code, msg) => validator.error(node, code, msg);
 	// A contextual scalar slot can make TS report the whole constraint
 	// instead of T. Keep the actual parameter identity for 98026.
 	function numericParameter(type) {
@@ -2923,5 +2920,5 @@ export function machineExpressions(validator, declarations, options) {
 		validator.diagnostics.length = known;
 		return width;
 	}
-	return { exactCalls, structuredCalls, inferredCallbackResults, appliedLists, indirectArguments, scriptValues, scriptUpdates, scriptCalls, scriptCopies, bindings, kinds, conversions, casts, operations, adapters, patternStores, patternLiterals, projected, callbacks, callbackReceivers, inferredSets, scalarIntrinsics, facts, constant, enumWidth, elementWidth: storedElement, mixed: [...mixed, ...[...conflicts.values()].flat().map(item => item.node)], diagnostics: validator.diagnostics };
+	return { exactCalls, structuredCalls, inferredCallbackResults, appliedLists, indirectArguments, scriptValues, scriptUpdates, scriptCalls, scriptCopies, bindings, kinds, conversions, casts, operations, adapters, patternStores, patternLiterals, projected, callbacks, callbackReceivers, inferredSets, scalarIntrinsics, facts, constant, enumWidth, elementWidth: storedElement, mixed: [...conflicts.values()].flat().map(item => item.node), diagnostics: validator.diagnostics };
 }

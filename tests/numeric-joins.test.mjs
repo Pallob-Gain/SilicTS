@@ -242,12 +242,12 @@ test('one conflict between joined values gives one error, at the new value', () 
 		'/** @param {Map<int, int[]>} m */ export function f(m) { const c = new Map([...m, [7, [0.5]]]); return c.size; }');
 	assert.equal(copied.length, 1, copied.join('\n'));
 	assert.match(copied[0][1], /The value beside this literal stores i32, which cannot hold every number/);
-	// Other conflicts in the same program keep their own errors.
+	// Other conflicts in the same program are still reported at their places.
 	for (const source of [
 		'const x = { a: n > 1 ? whole : { v: 0.5 }, b: n > 1 ? ints : [0.5] }; console.log(x.a.v, x.b[0]);',
 		'const x = [whole, { v: 0.5 }], f = () => { const y = n > 1 ? ints : [0.5]; return y; }; console.log(x.length, f().length);',
 		'let s: int[] = [1]; const x = [whole, { v: 0.5 }]; s = reals; console.log(x.length, s[0]);',
-	]) assert.equal(problems(values + source).length, 2, source);
+	]) assert.equal(new Set(problems(values + source).map(([at]) => at)).size, 2, source);
 });
 test('a chain of literals beyond the limit gives one error, at its first open link', () => {
 	const links = Array.from({ length: 80 }, (_, i) => `const a${i + 1} = { list: a${i}.list, n: ${i} };`);

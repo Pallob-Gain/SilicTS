@@ -113,8 +113,8 @@ class SoundValidator {
 		const issue = this.types.assignable(source, target);
 		if (issue) this.error(at, SOUND_CODES.assignment, (message ? message + ': ' : '') + issue);
 	}
-	// The numeric checker names the value that has another number type. Its
-	// error stops the build, so do not repeat it for the expression around it.
+	// The numeric checker names the joined value that has another number type.
+	// Its error stops the build. Do not repeat it for the expression around it.
 	isReported(node) {
 		return !!this.options.machineReport?.mixed?.some(value => !!ts.findAncestor(value, item => item === node));
 	}
