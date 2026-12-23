@@ -243,11 +243,14 @@ test('one conflict between joined values gives one error, at the new value', () 
 	assert.equal(copied.length, 1, copied.join('\n'));
 	assert.match(copied[0][1], /The value beside this literal stores i32, which cannot hold every number/);
 	// Other conflicts in the same program are still reported at their places.
-	for (const source of [
-		'const x = { a: n > 1 ? whole : { v: 0.5 }, b: n > 1 ? ints : [0.5] }; console.log(x.a.v, x.b[0]);',
-		'const x = [whole, { v: 0.5 }], f = () => { const y = n > 1 ? ints : [0.5]; return y; }; console.log(x.length, f().length);',
-		'let s: int[] = [1]; const x = [whole, { v: 0.5 }]; s = reals; console.log(x.length, s[0]);',
-	]) assert.equal(new Set(problems(values + source).map(([at]) => at)).size, 2, source);
+	for (const [source, ...places] of [
+		['const x = { a: n > 1 ? whole : { v: 0.5 }, b: n > 1 ? ints : [0.5] }; console.log(x.a.v, x.b[0]);', '0.5 }', '0.5]'],
+		['const x = [whole, { v: 0.5 }], f = () => { const y = n > 1 ? ints : [0.5]; return y; }; console.log(x.length, f().length);', '0.5 }', '0.5]'],
+		['let s: int[] = [1]; const x = [whole, { v: 0.5 }]; s = reals; console.log(x.length, s[0]);', '0.5 }', 'reals'],
+	]) {
+		const found = problems(values + source);
+		for (const place of places) assert.equal(found.some(([at]) => at.startsWith(place)), true, source + ' does not report ' + place);
+	}
 });
 test('a chain of literals beyond the limit gives one error, at its first open link', () => {
 	const links = Array.from({ length: 80 }, (_, i) => `const a${i + 1} = { list: a${i}.list, n: ${i} };`);
