@@ -325,7 +325,7 @@ export function machineExpressions(validator, declarations, options) {
 			if (field) return field;
 		}
 		const member = checker.getPropertyOfType(checker.getNonNullableType(typeAt(base)), key);
-		const decl = member?.valueDeclaration;
+		const decl = member?.declarations?.find(ts.isGetAccessorDeclaration) ?? member?.valueDeclaration;
 		if (member && !decl) return derivedMember(base, key, node, member);
 		// Literal indexing resolves the same accessor as dot syntax. Its
 		// inferred result (including f64) survives TypeScript's widening.
@@ -1815,7 +1815,9 @@ export function machineExpressions(validator, declarations, options) {
 					types.nativeKind(checker.getNonNullableType(typeAt(node)));
 				if (kind) return kind;
 			}
-			const symbol = symbolOf(node), decl = symbol?.valueDeclaration;
+			// A read of an accessor pair has the type of its getter, whichever
+			// of the two comes first.
+			const symbol = symbolOf(node), decl = symbol?.declarations?.find(ts.isGetAccessorDeclaration) ?? symbol?.valueDeclaration;
 			if (symbol && !decl && ts.isPropertyAccessExpression(node)) {
 				const width = derivedMember(node.expression, node.name.text, node, symbol);
 				if (width) return width;
@@ -2063,6 +2065,13 @@ export function machineExpressions(validator, declarations, options) {
 					if (code) report(member.name, code, 'Inherited and implemented members must keep their numeric storage and signatures.');
 				}
 			}
+		}
+		// c.v += 1 reads one of them and writes the other.
+		if (ts.isSetAccessorDeclaration(node) && node.parameters.length) {
+			const getter = node.symbol?.declarations?.find(ts.isGetAccessorDeclaration);
+			const read = getter && returns(getter), written = binding(node.parameters[0]);
+			if (read && written && read !== written) report(node.name, 98019,
+				'The getter returns ' + read + ' and the setter takes ' + written + '. Give both one numeric type.');
 		}
 		// Both halves of a table entry have the width their uses see.
 		if (ts.isBindingElement(node) && ts.isIdentifier(node.name) && !node.initializer && !node.dotDotDotToken &&
