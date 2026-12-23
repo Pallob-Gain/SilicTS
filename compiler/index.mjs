@@ -723,6 +723,7 @@ class BootstrapCompiler extends Compiler {
 	staticCallbacks = [];
 	callbackGroups = new WeakMap();
 	startupLocals = new Set();
+	readOnlyRecords = new Map();
 	renderedComponent = null;
 	renderedTouch = false;
 	constructor(sourceFile, checker, program, target = 'desktop', assets = 'embedded', catalog = selectSdk()) {
@@ -1193,6 +1194,37 @@ class BootstrapCompiler extends Compiler {
 		for(const source of this.graph.files)visit(source);
 		return safe;
 	}
+	/** A record that the program reads at startup, but only field by field, keeps the values of its literal. */
+	isReadOnly(declaration) {
+		if (this.readOnlyRecords.has(declaration)) return this.readOnlyRecords.get(declaration);
+		const symbol = this.resolveSymbol(declaration.name), object = node => this.libraryLanguage.object(this.checker.getTypeAtLocation(node));
+		const scalars = pattern => ts.isObjectBindingPattern(pattern) && pattern.elements.every(item => !item.dotDotDotToken &&
+			(ts.isIdentifier(item.name) ? !object(item.name) : scalars(item.name)));
+		const reads = node => {
+			while (ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node) node = node.parent;
+			const { parent } = node;
+			if (object(node)) return ts.isVariableDeclaration(parent) && parent.initializer === node && scalars(parent.name) || inResource(node);
+			return !ts.isCallExpression(parent) || parent.expression !== node ? !this.writesTo(node) : false;
+		};
+		const inResource = node => {
+			for (let { parent } = node; parent && !ts.isStatement(parent); parent = parent.parent)
+				if (ts.isCallExpression(parent) && this.resourceCall(parent)) return true;
+			return false;
+		};
+		const visit = node => !ts.isTypeNode(node) && !ts.isImportDeclaration(node) && !ts.isExportDeclaration(node) &&
+			(ts.isIdentifier(node) && node !== declaration.name && this.resolveSymbol(node) === symbol && !reads(node) ||
+			!!ts.forEachChild(node, visit));
+		const result = !!(declaration.parent.flags & ts.NodeFlags.Const) && ts.isIdentifier(declaration.name) &&
+			this.staticShape(declaration.initializer) && !this.graph.files.some(visit);
+		this.readOnlyRecords.set(declaration, result);
+		return result;
+	}
+	writesTo(node) {
+		let { parent } = node;
+		while (ts.isParenthesizedExpression(parent)) [node, parent] = [parent, parent.parent];
+		return ts.isDeleteExpression(parent) || ts.isAssignmentTarget(node) || ts.isPostfixUnaryExpression(parent) ||
+			ts.isPrefixUnaryExpression(parent) && [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(parent.operator);
+	}
 	staticReceiver(expression, binding) {
 		const handle = ts.isIdentifier(expression.expression) ? this.handles.get(this.resolveSymbol(expression.expression)) : undefined;
 		const resource = this.sdk.resource(handle, binding.handleKind);
@@ -1311,16 +1343,17 @@ class BootstrapCompiler extends Compiler {
 				this.fail(node, 'A state group is not a value: read an element (group[i].value), a field (group.name.value) or group.length, or map it in JSX');
 			const declaration = this.graph.constants.get(symbol);
 			if (!declaration) this.fail(node, 'Configuration requires a const literal or a declared resource handle');
-			if (this.libraryLanguage?.object(this.checker.getTypeAtLocation(node)) &&
-				(this.startupLocals.has(symbol) || (probe && !this.staticConfiguration(declaration))))
-				this.fail(node, 'Static configuration cannot read a mutable runtime object');
+			const runtime = this.libraryLanguage?.object(this.checker.getTypeAtLocation(node)) &&
+				(this.startupLocals.has(symbol) || (probe && !this.staticConfiguration(declaration)));
+			if (runtime && !this.isReadOnly(declaration))
+				this.fail(node, `Static configuration cannot read a mutable runtime object. The program changes ${node.text} or uses it as an ordinary value. Only read its fields by name, or keep the configuration in a record of its own`);
 			if (this.readingConstants.has(symbol)) this.fail(node, 'Circular static configuration constants are unsupported');
 			this.readingConstants.add(symbol);
 			try {
 				const value = this.staticValue(declaration.initializer, probe);
 				// A finite comparison may read a non-finite intermediate. Never
 				// make that intermediate look like an encodable package constant.
-				if (!probe && (typeof value !== 'number' || Number.isFinite(value))) this.staticValues.set(symbol, value);
+				if (!probe && !runtime && (typeof value !== 'number' || Number.isFinite(value))) this.staticValues.set(symbol, value);
 				return value;
 			} finally { this.readingConstants.delete(symbol); }
 		}

@@ -231,6 +231,22 @@ test('a computed key with a false JSDoc type stops before the read', t => compar
 `, files: { 'key.js': "/** @param {string} name @returns {'size'} */\nexport function key(name) { return /** @type {'size'} */ (name); }\n" } },
 ['1'], (_, failure) => assert.ok(failure), 'panic: reached unreachable code'));
 
+test('a pattern can read the fields of a record that also configures a resource', t => {
+	const use = "import { gpio } from '@silicts/hardware'; const cfg = { led: 7, gain: 3, row: { x: 5 } }; const led = gpio.output({ pin: cfg.led, initial: false });";
+	for (const change of ['cfg.gain = 9;', 'cfg.gain++;', '[cfg.gain] = [9];', 'const { row } = cfg; row.x = 4;', 'const { gain, ...rest } = cfg; rest.led = 4;', 'const alias = { cfg }; alias.cfg.led = 1;'])
+		assert.throws(() => compileSource(use + change, { fileName: 'fixture.ts' }), /1:122: Static configuration cannot read a mutable runtime object.*changes cfg or uses it/, change);
+	return compareTyped(t, `
+		import { gpio } from '@silicts/hardware';
+		const cfg = { led: 7, gain: 3, row: { x: 5 } };
+		const { gain } = cfg;
+		const led = gpio.output({ pin: cfg.led, initial: false });
+		const { led: pin, row: { x } } = cfg;
+		function show(): void { const { gain: g = 1 } = cfg; console.log(g / 2, cfg.led); }
+		show();
+		console.log(gain, pin / 2, x / 2);
+	`, ['1 7', '3 3 2'], () => {});
+});
+
 test('a record type cannot read the operation of a built-in value', t => {
 	const compile = source => compileSource(source, { fileName: 'fixture.ts' });
 	const lengths = '{ readonly length: i32 }', sizes = '{ readonly size: i32 }';

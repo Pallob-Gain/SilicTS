@@ -54,6 +54,10 @@ typed arrays, Buffer, DataView, ArrayBuffer, Error and RegExp values in every
 position of a pattern, including parameters, `for...of` heads and `catch`.
 A numeric key of a list, as in `({ 0: first } = list)`, reads that element and
 converts it like `first = list[0]`.
+A pattern can also read number, string and Boolean fields of a record that
+configures a resource, as in `const { gain } = config` beside
+`gpio.output({ pin: config.led, initial: false })`. The program must not change
+or pass on such a record.
 These forms are source errors:
 
 - a member that is a built-in operation for only some types of a union, such as
