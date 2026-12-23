@@ -1336,10 +1336,11 @@ export function machineExpressions(validator, declarations, options) {
 		const args = node.arguments ?? [];
 		const prop = ts.isPropertyAccessExpression(callee) && callee;
 		const name = prop && prop.name.text;
+		const copied = ts.isNewExpression(node) && js(node) && args.length === 1 && scriptCopy(node, decl, args[0]);
 		// In new Set([1, 2]), TypeScript widens the element to number.
 		// Resolve the constructor with the machine width before checking
 		// consumers, so aliases, .add() and .has() agree on the same type.
-		if (ts.isNewExpression(node) && args.length === 1 && !node.typeArguments?.length &&
+		if (!copied && ts.isNewExpression(node) && args.length === 1 && !node.typeArguments?.length &&
 			decl?.parent?.name?.text === 'SetConstructor' && builtins?.isOwnedSource(decl.getSourceFile()) &&
 			builtins.isType(typeAt(node), 'Set')) {
 			const type = checker.getTypeArguments(typeAt(node))[0], list = unwrap(args[0]);
@@ -1499,6 +1500,7 @@ export function machineExpressions(validator, declarations, options) {
 			return kind;
 		}
 		const resolved = resolveNumericSignature(node, signature, signatureTools);
+		if (copied) options.constructorProjections?.set(node, copied);
 		if (resolved.exact?.some(Boolean)) exactCalls.set(node, resolved.exact);
 		if (resolved.structured) structuredCalls.add(node);
 		const indirect = holder === 'Function' && (name === 'call' || name === 'apply') &&
@@ -1599,7 +1601,7 @@ export function machineExpressions(validator, declarations, options) {
 			if (indirect && (i > 0 || indirect.receiverType)) continue;
 			const j = Math.min(i, params.length - 1), p = params[j];
 			if (!p) continue;
-			if (i === 0 && conversions.get(arg)?.mode === 'copy') continue;
+			if (i === 0 && (conversions.get(arg)?.mode === 'copy' || copied)) continue;
 			if (owned && (i === 0 && name === 'fill' && decl.parent?.name?.text === 'Uint8ClampedArray' ||
 				name === 'of' && decl.parent?.name?.text === 'Uint8ClampedArrayConstructor')) {
 				clamp(arg);
@@ -1626,12 +1628,16 @@ export function machineExpressions(validator, declarations, options) {
 				: name.startsWith('set') ? i === 1 && modular(arg, prop.expression)
 					: name === 'fromCharCode' ? { modular: true } : undefined) || undefined;
 			const to = dateValue ? 'f64' : (store && itemWidth || resolved.destinations.get(arg)) ?? annotated(type);
+			// A JavaScript key that the container cannot hold is missing there.
+			// To add it stops the program.
+			const keyed = js(arg) && owned && prop && i === 0 && ['Map', 'ReadonlyMap', 'Set', 'ReadonlySet'].includes(holder) && to && !isFloat(to)
+				? ['get', 'has', 'delete'].includes(name) ? { key: true } : ['set', 'add'].includes(name) && { exact: true } : undefined;
 			if (to && formal?.dotDotDotToken && ts.isSpreadElement(arg)) {
 				const from = arrayElement(arg.expression);
 				if (from) copyElements(arg, arg.expression, from, to);
 			} else if (formal?.initializer && !formal.type) {
 				convertDefault(formal, arg);
-			} else if (to) convert(arg, to, wraps);
+			} else if (to) convert(arg, to, keyed || wraps);
 			else {
 				const immediate = i === 0 && owned && prop &&
 					['map','filter','reduce','forEach','some','every','find','findIndex'].includes(name) &&
@@ -1653,6 +1659,32 @@ export function machineExpressions(validator, declarations, options) {
 		if (decl?.body && !decl.type && !js(decl)) return returns(decl);
 		if (decl && js(decl)) return returns(decl) ?? scriptWidth(signature.getReturnType());
 		return annotated(signature.getReturnType());
+	}
+	// new Map(entries) and new Set(values) in JavaScript create a container that
+	// can store any number, like [...list]. The constructor converts each value.
+	function scriptCopy(node, decl, input) {
+		const map = decl?.parent?.name?.text === 'MapConstructor';
+		if (!map && decl?.parent?.name?.text !== 'SetConstructor' || !builtins?.isOwnedSource(decl.getSourceFile())) return;
+		const context = contextOf(node), declared = context && (context.isUnion() ? context.types : [context]).flatMap(typeArguments);
+		if (declared?.some(type => types.nativeKind(checker.getNonNullableType(type)))) return;
+		const source = checker.getNonNullableType(typeAt(input));
+		const value = isMap(source) ? undefined : isCollection(source) || isProtocol(source) || builtins.isType(source, 'ArrayIterator')
+			? typeArguments(source)[0] : indexType(source);
+		const parts = !map ? [value] : isMap(source) ? typeArguments(source) : value && checker.isTupleType(value) ? checker.getTypeArguments(value) : [];
+		const from = parts.map(part => (part && annotated(part)) ?? (map ? undefined : loopWidth(input)));
+		if (!from.some(kind => kind && kind !== 'f64')) return;
+		const names = new Map(), texts = typeArguments(typeAt(node)).map((type, i) => {
+			if (!from[i]) return projectedArgument(type, new Map(), { checker, annotated, pointer, names });
+			const others = (type.isUnion() ? type.types : [type]).filter(part => !annotated(part));
+			return ['f64', ...others.map(part => projectedArgument(part, new Map(), { checker, annotated, pointer, names }))]
+				.reduce((text, part) => text && part && text + '|' + part);
+		});
+		if (texts.length !== from.length || !texts.every(Boolean)) {
+			report(node, 98019, 'This copy would keep the integer type of its source, which cannot store every JavaScript number. Add the values one by one.');
+			return;
+		}
+		scriptCopies.set(node, from);
+		return { declaration: decl, argumentsText: texts.join(','), names };
 	}
 	function infer(node, destination) {
 		if (js(node)) return script(node);

@@ -968,8 +968,8 @@ class SoundValidator {
 					else if (!declaration?.dotDotDotToken) this.error(argument, SOUND_CODES.unsupported, 'A spread call needs a tuple or a matching rest parameter');
 					else { const issue = this.types.assignable(this.types.spreadItem(argument, this.types.element(source)), target); if (issue) this.error(argument, SOUND_CODES.assignment, 'Spread argument: ' + issue); }
 				} else if (!this.options.machineReport?.adapters?.has(ts.skipParentheses(argument)) &&
-					// The numeric pass matched this callback with its binary64 slots.
-					!(index === 0 && this.options.machineReport?.scriptCalls?.has(node))) {
+					// The numeric pass converts the binary64 slots of this callback or copy.
+					!(index === 0 && (this.options.machineReport?.scriptCalls?.has(node) || this.options.machineReport?.scriptCopies?.has(node)))) {
 					this.compare(argument, target, argument, 'Argument');
 				}
 			}

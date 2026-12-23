@@ -18,7 +18,7 @@ export function projectedArgument(type, widths, tools) {
 	function named(t, path) {
 		const symbol = t.aliasSymbol ?? t.symbol;
 		const decl = symbol?.declarations?.find(d => d.name && ts.isIdentifier(d.name) && (ts.isClassLike(d) || ts.isInterfaceDeclaration(d) ||
-			ts.isTypeAliasDeclaration(d) || ts.isEnumDeclaration(d) || ts.isTypeParameterDeclaration(d)));
+			ts.isTypeAliasDeclaration(d) || ts.isJSDocTypedefTag(d) || ts.isEnumDeclaration(d) || ts.isTypeParameterDeclaration(d)));
 		if (!decl || !names || !t.aliasSymbol && t.flags & ts.TypeFlags.Object && !(t.objectFlags & (ts.ObjectFlags.ClassOrInterface | ts.ObjectFlags.Reference))) return;
 		const args = t.aliasSymbol ? t.aliasTypeArguments ?? [] : t.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(t) : [];
 		const count = decl.typeParameters?.length ?? 0;
