@@ -725,7 +725,7 @@ class SoundValidator {
 				return !owner.type && ts.isCallExpression(owner.parent) && structuredCalls.has(owner.parent);
 			}
 			if (!ts.isParenthesizedExpression(parent) && !ts.isArrayLiteralExpression(parent) && !ts.isObjectLiteralExpression(parent) &&
-				!ts.isPropertyAssignment(parent) && !ts.isConditionalExpression(parent) && !ts.isAsExpression(parent) &&
+				!ts.isPropertyAssignment(parent) && !ts.isConditionalExpression(parent) && !ts.isAsExpression(parent) && !ts.isNonNullExpression(parent) &&
 				!(ts.isBinaryExpression(parent) && ['??', '||', '&&'].includes(ts.tokenToString(parent.operatorToken.kind)))) return false;
 		}
 		return false;

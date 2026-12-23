@@ -1,7 +1,8 @@
 // SilicTS compile-time effective types and sound assignability. Project license not selected.
 import ts from 'typescript';
-import { contextualType } from './contextual-types.mjs';
+import { contextualType, targetType } from './contextual-types.mjs';
 import { numericRepresentation } from './numeric-representation.mjs';
+import { underlyingType } from './numeric-rules.mjs';
 import { PrimitiveLanguage } from './primitives.mjs';
 import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
 import { isChainReceiver } from './optional-types.mjs';
@@ -15,6 +16,15 @@ const arithmetic = new Set([ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, t
 	ts.SyntaxKind.CaretToken, ts.SyntaxKind.LessThanLessThanToken, ts.SyntaxKind.GreaterThanGreaterThanToken]);
 const readonly = declaration => declaration?.modifiers?.some(item => item.kind === ts.SyntaxKind.ReadonlyKeyword) ?? false;
 const unwrap = node => { while (node && ts.isParenthesizedExpression(node) && !isScriptRead(node)) node = node.expression; return node; };
+// [1, 0.5] as const satisfies readonly [int, f64] keeps 1 as its type.
+function keepsLiteral(node) {
+	const above = test => { do node = node.parent; while (test(node)); return node; };
+	const assertion = above(item => ts.isParenthesizedExpression(item) || ts.isArrayLiteralExpression(item) ||
+		ts.isObjectLiteralExpression(item) || ts.isPropertyAssignment(item));
+	return ts.isAsExpression(assertion) && ts.isConstTypeReference(assertion.type) &&
+		!!above(item => ts.isParenthesizedExpression(item) || ts.isSatisfiesExpression(item)).projected;
+}
+const stores = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken]);
 const normalPath = path => resolve(path).replace(/\\/g, '/').toLowerCase();
 
 export class SoundTypes {
@@ -432,7 +442,8 @@ export class SoundTypes {
 			const stored = part => {
 				if (part.kind !== 'number' && part.kind !== 'native') return part;
 				const value = boundary.to === 'f64' ? { kind: 'number' } : { kind: 'native', name: boundary.to };
-				if (part.literal !== undefined && this.contextualLiteral(part, this.checker.getContextualType(node)))
+				if (part.literal !== undefined && (this.contextualLiteral(part, this.checker.getContextualType(node)) ||
+					keepsLiteral(node) && underlyingType([this.machine.constant(node)]) === boundary.to))
 					value.numericMember = part.literal;
 				return value;
 			};
@@ -520,6 +531,12 @@ export class SoundTypes {
 			const object = this.expression(node.expression, bindings, seen);
 			if (['array', 'tuple'].includes(object.kind)) result = this.element(object, ts.isNumericLiteral(node.argumentExpression) ? Number(node.argumentExpression.text) : undefined);
 			else if (ts.isStringLiteral(node.argumentExpression)) result = this.property(object, node.argumentExpression.text, node)?.value ?? checked;
+		} else if (this.storesLiteral(node, bindings, seen)) {
+			// The target of list = [1, 2] fixed the storage of the new list.
+			const items = item => item.kind === 'union' ? item.items : [item], empty = item => ['null', 'undefined'].includes(item.kind);
+			const target = items(this.expression(node.left, bindings, seen)).filter(item => !empty(item));
+			result = this.narrowEffective(this.union([...target.length ? target : items(this.type(targetType(this.checker, node.left), bindings)).filter(item => !empty(item)),
+				...items(this.expression(node.right, bindings, seen)).filter(empty)]), checked);
 		} else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.CommaToken) result=this.expression(node.right,bindings,seen);
 		else if (ts.isBinaryExpression(node) && [ts.SyntaxKind.BarBarToken,ts.SyntaxKind.AmpersandAmpersandToken,ts.SyntaxKind.QuestionQuestionToken].includes(node.operatorToken.kind)) {
 			const left=this.expression(node.left,bindings,seen), parts=left.kind==='union'?left.items:[left];
@@ -794,6 +811,12 @@ export class SoundTypes {
 	needsEffective(value, seen=new Set()) {
 		if(!value||seen.has(value))return false;seen.add(value);
 		return value.kind==='native'||value.nativeOrigin===null||[...(value.items??[]),...(value.args??[]),...[...(value.fields?.values()??[])].map(field=>field.value)].some(item=>this.needsEffective(item,seen));
+	}
+	storesLiteral(node, bindings, seen) {
+		if (!this.machine || !ts.isBinaryExpression(node) || !stores.has(node.operatorToken.kind) || ts.isArrayLiteralExpression(node.left) ||
+			ts.isObjectLiteralExpression(node.left)) return false;
+		const value = this.expression(node.right, bindings, seen);
+		return (value.kind === 'union' ? value.items : [value]).some(item => item.fresh);
 	}
 	containsNative(value, seen = new Set()) {
 		if (!value || seen.has(value)) return false; seen.add(value);

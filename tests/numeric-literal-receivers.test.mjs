@@ -12,6 +12,10 @@ const kinds = [
 	{ name: 'i64 variables', type: 'i64', items: ['w', '6', '9'], values: [5000000001, 6, 9], whole: true },
 	{ name: 'f32 constants', type: 'f32', items: ['5.5', '6', '9'], values: [5.5, 6, 9] },
 	{ name: 'f64 variables', type: 'f64', items: ['d', '6', '9'], values: [0.1, 6, 9] },
+	// Only the written type names these slots. Every item is narrower.
+	{ name: 'int variables stored as f64', type: 'f64', items: ['n', 'n + 1', 'n + 4'], values: [5, 6, 9], written: true },
+	{ name: 'bytes stored as f32', type: 'f32', items: ['b', 'c', 'e'], values: [5, 6, 9], written: true },
+	{ name: 'bytes stored as i32', type: 'i32', items: ['b', 'c', 'e'], values: [5, 6, 9], whole: true, written: true },
 ];
 // Each form gives the source of a receiver with the same items.
 const receivers = {
@@ -22,6 +26,9 @@ const receivers = {
 	fallback: ({ items, type }) => `((n < 1 ? [${items[1]}] : undefined) ?? [${items}] satisfies ${type}[])`,
 	spread: ({ items }) => `[...[${items.slice(0, 2)}], ${items[2]}]`,
 	nested: ({ items }) => `[[${items}], [${items}]].at(1)!`,
+	assigned: ({ items }) => `(cell.list = [${items}])`,
+	present: ({ items }) => `(n > 1 ? [${items}] : undefined)!`,
+	stored: ({ items }) => `(cell.list ??= [${items}])`,
 };
 const sum = list => list.reduce((a, b) => a + b);
 // The source of one read, an independent model of its result, and a
@@ -71,25 +78,26 @@ function generate(kind, forms) {
 	for (const form of forms) {
 		const list = receivers[form](kind);
 		for (const [i, [code, model]] of reads.entries()) {
-			lines.push(`function ${form}${i}(): void { console.log(${code(list)}); }`, `${form}${i}();`);
+			lines.push(`function ${form}${i}(): void { cell.list = undefined; console.log(${code(list)}); }`, `${form}${i}();`);
 			expected.push(String(model(values, half)));
 		}
 		for (const [i, [code, model, rejected]] of loops.entries()) if (form !== rejected) {
-			lines.push(`function ${form}Loop${i}(): void { let out = ''; ${code(list)} console.log(out); }`, `${form}Loop${i}();`);
+			lines.push(`function ${form}Loop${i}(): void { let out = ''; cell.list = undefined; ${code(list)} console.log(out); }`, `${form}Loop${i}();`);
 			expected.push(' ' + model(values, half).join(' '));
 		}
 	}
 	return { expected, source: `
-		const n: i32 = 5, w: i64 = 5000000001, d: f64 = 0.1;
+		const n: i32 = 5, w: i64 = 5000000001, d: f64 = 0.1, b: u8 = 5, c: u8 = 6, e: u8 = 9;
+		const cell: { list: ${type}[] | undefined } = { list: undefined };
 		function total(list: readonly ${type}[]): ${type} { let s: ${type} = 0; for (const x of list) s += x; return s; }
 		function first<T>(list: readonly T[]): T { return list[0]; }
 		${lines.join('\n')}` };
 }
 
-const forms = Object.keys(receivers);
+const forms = Object.keys(receivers).slice(1);
 for (const [i, kind] of kinds.entries()) test(`a direct literal of ${kind.name} has one element type in every form`, t => {
 	// Every kind runs plain receivers. The other forms alternate, so each one meets int, real and 64-bit items.
-	const { source, expected } = generate(kind, ['plain', forms[1 + i], forms[1 + (i + 3) % 6]]);
+	const { source, expected } = generate(kind, kind.written ? ['satisfies', 'assigned'] : ['plain', ...[0, 3, 6].map(step => forms[(i + step) % forms.length])]);
 	return compareTyped(t, source, expected, () => {});
 });
 
@@ -136,6 +144,37 @@ test('nested literals in collections, generic calls and loops keep the width of 
 	switch ([5, 6].at(0)) { case 5: console.log('five'); break; default: console.log('other'); }
 `, ['3 3 2 2.75', '2', '3', '2 2.5 1 2', '2 2.75 2 2.75', '2 0.25 2.5 2.5', '2 2.5', '2.5', '2', '3', '3', '4', '5 5.5 1', 'real bound', 'five'], () => {}));
 
+test('a literal that satisfies a type stores its values in the slots of that type', t => compareTyped(t, `
+	const n: i32 = 5, b: u8 = 5, d: f64 = 5;
+	const table = [['a', 5], ['b', 6]] satisfies [string, i32][], pair = [5, 6] satisfies [i32, i32], mixed = [5, 6] satisfies [i32, f64];
+	for (const [name, v] of table) console.log(name, v / 4);
+	console.log(pair[0] + pair[1], mixed[0] / 4, mixed[1] / 4, ([5, 6] satisfies [i32, f64])[1] / 4);
+	const config = { size: [320, 240] } satisfies { size: [i32, i32] };
+	function result() { return [5, 6] satisfies [i32, f64]; }
+	class Holder { slots = [5, n] satisfies [i32, f64]; rows = [[n, 6]] satisfies f64[][]; }
+	const held = new Holder();
+	console.log(config.size[0] / 3, config.size[1], result()[0] / 4, result()[1] / 4, held.slots[1] / 4, held.rows[0][0] / 4);
+	const chosen = n > 1 ? [7, 5] satisfies [i32, f64] : [7, n] satisfies [i32, f64];
+	console.log(chosen[1] / 4, ([[5, 6]] satisfies i32[][]).at(0)!.at(1)! / 4, new Map([['a', 5]] satisfies [string, i32][]).get('a')! / 4);
+	const list = [n] satisfies f64[], record = { v: n, tags: ['x'] } satisfies { v: f64; tags: string[] };
+	console.log(list[0] / 4, record.v / 4, record.tags[0], ({ v: b } satisfies { v: f32 }).v / 4, [...[n, n] satisfies f64[]][0] / 4);
+	for (const [k, x] of [['a', n]] satisfies [string, f64][]) console.log(k, x / 4);
+	const passed = (l: [i32, f64]): f64 => l[1] / 4;
+	console.log(passed([5, n] satisfies [i32, f64]), [[7, d] satisfies [i32, f64]][0][1] / 4);
+	console.log(([5, 6] as const satisfies readonly f64[]).at(-1)! / 4, ([5, 6] as const satisfies readonly u8[])[1] / 4);
+	const fixed = [5, 6] as const satisfies readonly f32[], [first, second] = fixed;
+	for (const x of fixed) console.log(x / 4);
+	console.log(first / 4, second / 4, [...fixed][1] / 4, fixed[0] / 4);
+`, ['a 1', 'b 1', '11 1 1.5 1.5', '106 240 1 1.5 1.25 1.25', '1.25 1 1', '1.25 1.25 x 1.25 1.25', 'a 1.25', '1.25 1.25', '1.5 1', '1.25', '1.5', '1.25 1.5 1.5 1.25'], () => {}));
+
+test('optional access reads a choice between a new literal and undefined or null', t => compareTyped(t, `
+	const n: i32 = 5, on = n > 1;
+	console.log((on ? [5, 6] : undefined)?.map(x => x / 4).join(), (on ? [5, 6] : undefined)?.[1], (on ? [5, 6] : null)?.length);
+	console.log(((on ? [n, 6] : null)?.[0] ?? 0) / 4, ((on ? [5, 6] : undefined)?.at(1) ?? 0) / 4);
+	console.log((on ? { a: 5, b: 'x' } : undefined)?.b, ((on ? { a: 5 } : null)?.a ?? 0) / 4, (on ? { a: { b: [5] } } : null)?.a.b.at(0));
+	console.log((on ? undefined : [5, 6])?.[1], (on ? null : [5])?.at(0), (on ? undefined : { a: 5 })?.a, (on ? null : { a: 'x' })?.a);
+`, ['1,1 6 2', '1 1', 'x 1 5', 'undefined undefined undefined undefined'], () => {}));
+
 test('an accumulator without a written type takes the width of a const list', t => compareTyped(t, `
 	const L = [5, 6] as const, ones: (1 | 2)[] = [1, 2], [a, b] = [5, 6] as const;
 	let direct = 0, alias = 0, set = 0, union = 0, pattern = 0;
@@ -146,6 +185,27 @@ test('an accumulator without a written type takes the width of a const list', t 
 	pattern += a + b;
 	console.log(direct / 4, alias / 2, set / 4, union / 2, pattern / 2);
 `, ['4 5 4 1 5'], () => {}));
+
+test('an assignment and a non-null assertion read the new literal that they hold', t => compareTyped(t, `
+	const n: i32 = 5, on = n > 1;
+	function first<T>(l: readonly T[]): T { return l[0]; }
+	for (const x of (on ? [5, 6] : undefined)!) console.log(x / 4);
+	console.log((on ? [5, 6] : undefined)![1] / 4, [...(on ? [5, 6] : null)!][1] / 4, [5, 6]!.at(-1)! / 4, first((on ? [5, 6] : undefined)!) / 4);
+	let list: i32[] = [], reals: f64[] = [], late: f32[] | undefined, tuple: [string, f64] = ['a', 1];
+	console.log((list = [5, 6])[1] / 4, (late ??= [5, 6]).at(-1)! / 4, (reals = [n, 6])[0] / 4, (reals = on ? [n] : [7]).at(0)! / 4, (tuple = ['b', n])[1] / 4);
+	const cell: { v?: { w: f64 } } = {};
+	const stored = cell.v ??= { w: n };
+	console.log(stored.w / 4, (tuple = ['c', n]).at(1), first((on ? [[5, 6]] : undefined) ?? [[7]]).at(0)! / 4);
+`, ['1', '1', '1 1 1 1', '1 1.5 1.25 1.25 1.25', '1.25 5 1'], () => {}));
+
+test('a literal keeps the storage of its value unless its slot is converted', () => {
+	const compile = source => compileSource('const n: i32 = 5, u: u8 = 5; ' + source, { fileName: 'fixture.ts' });
+	assert.throws(() => compile('let l: f64[] = (0, [n]) as f64[];'), /./);
+	assert.throws(() => compile('let z: i32[] = []; const y: f64[] = (z = [5]); console.log(y);'), /cannot become f64|storage types differ/);
+	assert.throws(() => compile('let z: i32[] = [], y: f64[] = []; console.log((n > 1 ? (z = [5]) : (y = [6])).at(0));'), /cannot become f64|different numeric types/);
+	// A function has no type text here, so the slot cannot be converted for its readers.
+	assert.throws(() => compile('const o = { v: u, f: () => 1 } satisfies { v: f64; f: () => i32 }; console.log(o.v / 4);'), /This slot stores f64, but its value has another numeric type/);
+});
 
 test('a new Set and a generic call take the element type of their written destination', t => compareTyped(t, `
 	const n: i32 = 5;
