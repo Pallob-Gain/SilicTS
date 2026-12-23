@@ -652,19 +652,24 @@ export class ControlFlowLanguage {
 		const absent = elements.some(item => checker.isTypeAssignableTo(missing,
 			item.flags & ts.TypeFlags.TypeParameter ? checker.getBaseConstraintOfType(item) ?? missing : item));
 		if (absent) return { absent };
-		const reps = new Set(elements.map(item => this.scalarRep(item)));
+		const reps = new Set(elements.map(item => this.scalarRep(item, node.expression)));
 		return { absent, rep: reps.size === 1 ? [...reps][0] : undefined };
 	}
-	/** The exact representation of a Boolean or machine scalar type. */
-	scalarRep(type) {
-		const { checker, primitiveLanguage } = this.compiler, kind = primitiveLanguage.typeKind(type);
+	/**
+	 * The exact representation of a Boolean or machine scalar type. The number
+	 * rules decide what a new list stores: ([byte] satisfies f32[]) holds f32,
+	 * while TypeScript still shows the type of the byte.
+	 */
+	scalarRep(type, list) {
+		const { checker, machine, primitiveLanguage } = this.compiler, shown = primitiveLanguage.typeKind(type);
+		const stored = shown && list && machine?.report.elementWidth(list), kind = stored ? machine.kind(stored) || 10 : shown;
 		return kind ? kind === 10 ? REP.NUMBER : REP.U8 + kind - 1 : type === checker.getBooleanType() ? REP.BOOL : undefined;
 	}
-	elementScalar(type) {
-		const { checker } = this.compiler;
+	elementScalar(list) {
+		const { checker } = this.compiler, type = checker.getTypeAtLocation(list);
 		const item = checker.getIndexTypeOfType(type, ts.IndexKind.Number) ??
 			(checker.isArrayType(type) ? checker.getTypeArguments(type)[0] : undefined);
-		return item && this.scalarRep(item);
+		return item && this.scalarRep(item, list);
 	}
 	/** A name with one binding and no assignment keeps its value. */
 	boundOnce(node) {

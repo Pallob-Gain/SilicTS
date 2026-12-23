@@ -102,7 +102,7 @@ export function emitArrayCallback(lib, fn, name, object, node, body, steady) {
 		fn.emit(OP.MOVE, result, fn.loadConstant(name === 'find' ? undefined :
 			name === 'findIndex' ? { primitive: 6, bits: '4294967295' } : name === 'every', node));
 	}
-	const element = compiler.controlFlowLanguage.elementScalar(compiler.checker.getTypeAtLocation(node.expression.expression));
+	const element = compiler.controlFlowLanguage.elementScalar(node.expression.expression);
 	const read = target => {
 		fn.emit(search && !steady ? OP.SEQ_AT : OP.SEQ_GET, target, object, index, node);
 		if (element !== undefined) fn.recordScalarRead(target, element);
