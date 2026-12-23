@@ -1375,6 +1375,15 @@ export function machineExpressions(validator, declarations, options) {
 		const prop = ts.isPropertyAccessExpression(callee) && callee;
 		const name = prop && prop.name.text;
 		const copied = ts.isNewExpression(node) && js(node) && args.length === 1 && scriptCopy(node, decl, args[0]);
+		// const table: Map<string, Set<f64>> = new Map([['a', new Set([1])]])
+		// writes the types of every new container in the entries.
+		const collection = ts.isNewExpression(node) && !js(node) && args.length === 1 && !node.typeArguments?.length &&
+			builtins?.isOwnedSource(decl?.getSourceFile()) && /^(Map|Set)Constructor$/.exec(decl.parent?.name?.text)?.[1];
+		const place = collection && writtenCollection(node, collection, signatureTools);
+		if (place && !typeArguments(place).every(type => annotated(type))) {
+			const names = new Map(), texts = typeArguments(place).map(type => projectedArgument(type, new Map(), { checker, annotated, pointer, exact: true, names }));
+			if (texts.every(Boolean)) options.constructorProjections?.set(node, { declaration: decl, argumentsText: texts.join(','), names });
+		}
 		// In new Set([1, 2]), TypeScript widens the element to number.
 		// Resolve the constructor with the machine width before checking
 		// consumers, so aliases, .add() and .has() agree on the same type.
@@ -1394,7 +1403,9 @@ export function machineExpressions(validator, declarations, options) {
 						inferredSets.set(node, { name: payload, promise: true });
 				}
 			}
-			if (literal && !written && isMixed(type, checker)) {
+			if (written && annotated(typeArguments(written)[0]) === 'f64' && annotated(type) !== 'f64') {
+				options.constructorProjections?.set(node, { declaration: decl, argumentsText: 'f64' });
+			} else if (literal && !written && isMixed(type, checker)) {
 				const width = mixedWidth(list, ['*']), names = new Map(), tools = { checker, annotated, pointer };
 				const text = width && projectedArgument(type, new Map([['[]', [width]]]), { ...tools, names });
 				if (text && text !== projectedArgument(type, new Map(), { ...tools, names: new Map() }))

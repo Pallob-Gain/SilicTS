@@ -295,6 +295,30 @@ test('a literal that cannot join the container beside it is a compile error', ()
 	compileSource(start + 'const l: { x: int }[] = [half, { x: big }]; console.log(String(l[1]!.x));', { fileName: 'main.ts' });
 });
 
+test('nested containers in a new Map or Set have the types of a written destination', t => compareTyped(t, `
+	interface Step { x: f64; y?: i64 }
+	const out: string[] = [];
+	const add = (...values: string[]): void => { for (const value of values) out.push(value); };
+	let n: int = 5;
+	const rows: Set<int[]> = new Set([[1, 3], [n]]), pairs: Set<[int, f64]> = new Set([[1, 3], [n, 1]]);
+	for (const row of rows) add('' + row[0]! / 2);
+	for (const [x, y] of pairs) add('' + (x / 2 + y / 2));
+	const groups: Map<string, Set<f64>> = new Map([['a', new Set([1, 3])]]), tables: Map<string, Map<int, f64>> = new Map([['a', new Map([[1, 3]])], ['b', new Map()]]);
+	groups.get('a')!.add(0.1); tables.get('b')!.set(2, 0.1);
+	add(groups.get('a')!.has(0.1) + ' ' + groups.get('a')!.has(3), '' + tables.get('a')!.get(1)! / 2 + tables.get('b')!.get(2)!);
+	const sets: Set<Set<f64>> = new Set([new Set([1, 3])]), maps: Set<Map<int, f64>> = new Set([new Map([[1, 3]])]);
+	for (const set of sets) for (const x of set) add('' + x / 2);
+	for (const map of maps) add('' + map.get(1)! / 2);
+	const deep: Map<string, Map<int, Set<f64>>> = new Map([['a', new Map([[1, new Set([n])]])]]);
+	for (const x of deep.get('a')!.get(1)!) add('' + x / 2);
+	const steps: Map<string, Step> = new Map([['a', { x: 1 }], ['b', { x: n, y: 4 }]]), handlers: Map<string, (x: f64) => f64> = new Map([['a', x => x / 2]]);
+	add('' + steps.get('b')!.x / 2 + steps.get('b')!.y!, '' + handlers.get('a')!(n));
+	function total(table: Map<int, { n: f64 }>, all: ReadonlySet<readonly f64[]>): f64 { let sum: f64 = table.get(1)!.n / 2; for (const [x] of all) sum += x! / 2; return sum; }
+	function make(): Map<string, f64[]> { return new Map([['a', [n]]]); }
+	add('' + total(new Map([[1, { n: 1 }]]), new Set([[n]])), '' + make().get('a')![0]! / 2);
+	console.log(out.join('|'));
+`, ['0|2|1.5|2.5|true true|1.50.1|0.5|1.5|1.5|2.5|2.54|2.5|3|2.5'], () => {}));
+
 test('a new container has the numeric type of its alternative', t => compareTyped(t, `
 	function wrap<T>(x: T): { x: T } { return { x }; }
 	function settled(late: boolean): Promise<f64> { return late ? Promise.reject<f64>(new Error('late')) : Promise.resolve(2); }

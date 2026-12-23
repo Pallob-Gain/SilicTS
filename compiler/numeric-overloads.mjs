@@ -451,7 +451,8 @@ function writtenContext(node, tools) {
 
 // The contextual type of a new collection, if the source wrote it. The
 // context of a generic call can come from the collection itself.
-function placeContext(node, { checker, contextOf }) {
+function placeContext(node, tools) {
+	const { checker, contextOf } = tools;
 	const type = contextOf(node);
 	if (!type) return;
 	for (;;) {
@@ -464,7 +465,8 @@ function placeContext(node, { checker, contextOf }) {
 		else if (ts.isReturnStatement(parent) || ts.isArrowFunction(parent))
 			return ts.findAncestor(parent, ts.isFunctionLike)?.type && type;
 		else if (ts.isCallExpression(parent) || ts.isNewExpression(parent))
-			return parent.typeArguments || !checker.getResolvedSignature(parent)?.declaration?.typeParameters ? type : undefined;
+			return parent.typeArguments || !checker.getResolvedSignature(parent)?.declaration?.typeParameters ||
+				['Map', 'Set'].some(name => ts.isNewExpression(parent) && writtenCollection(parent, name, tools)) ? type : undefined;
 		else return ts.isBinaryExpression(parent) && parent.right === node ? type : undefined;
 	}
 }
