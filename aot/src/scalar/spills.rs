@@ -214,6 +214,21 @@ pub(super) fn load_bool(
     Some(format!("%flag_{pc}"))
 }
 
+/// Copy a scalar that the runtime has just left in the frame to its local.
+/// The verifier proves the tag of the result, so nothing is tested again.
+pub(super) fn load_result(out: &mut String, kind: Kind, r: usize, pc: usize, layout: uvm_runtime::kernel::layout::Layout10) {
+    let (offset, ty, align) = match kind {
+        Kind::Number => (layout.number_offset, "i64", 4),
+        Kind::Bool => (layout.bool_offset, "i8", 1),
+        _ => (layout.primitive_bits, "i64", 4),
+    };
+    let slot = super::strings::slot(out, &format!("result_{pc}"), r, layout.pointer_bytes == 4);
+    writeln!(out, "  %result_{pc}_at = getelementptr i8, ptr {slot}, i32 {offset}
+  %result_{pc}_{} = load {ty}, ptr %result_{pc}_at, align {align}", if kind == Kind::Bool { "byte" } else { "raw" }).unwrap();
+    if kind == Kind::Bool { writeln!(out, "  %result_{pc}_raw = zext i8 %result_{pc}_byte to i64").unwrap(); }
+    super::store_bits(out, r, kind, &format!("%result_{pc}_raw"), &format!("result_{pc}_value"));
+}
+
 /// Write the complete dirty set directly to the frame, only when every slot
 /// is a permanent scalar.
 pub(super) fn write_frame(
