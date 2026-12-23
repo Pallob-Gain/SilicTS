@@ -186,9 +186,14 @@ test('a new container keeps its own numbers as an argument of a constructor or a
 	const int: Box<Set<int>> = new Box(new Set([5])), real: Box<Set<f64>> = new Box(new Set([5])), list: Box<Set<f64>[]> = new Box([new Set([5])]);
 	const own: Set<f64> = id(new Set([5])), sets: Set<f64>[] = [];
 	console.log(whole(int.value), sum(real.value), sum(list.value[0]!), sum(own), sum(put(sets, new Set([5]))[0]!), sum(new Tagged(1, new Set([5])).items), tag(1, new Set([5])));
+	// Each argument of (...items: T[]) is one T. Those of console.log can all differ.
+	function all<T>(...items: T[]): T[] { return items; }
+	const words: string[] = ['a', 'b'], mixed: Set<f64>[] = all(new Set([5]));
+	console.log(sum(mixed[0]!), sum(all(own, new Set([5]))[1]!), whole(all(new Set([5]))[0]!));
+	console.log(words.length, words.reduce((a, x) => a + x, '<'), [...new Set([5])].map(x => x / 2)[0]);
 	const later: Promise<Set<f64>> = Promise.resolve(new Set([5]));
 	later.then(s => { console.log(sum(s)); });
-`, ['2 2 2', '2 2.5 2.5 2.5 2.5 2.5 2.5', '2.5'], () => {}));
+`, ['2 2 2', '2 2.5 2.5 2.5 2.5 2.5 2.5', '2.5 2.5 2', '2 <ab 2', '2.5'], () => {}));
 
 test('a nested collection finds the exact type of every number inside it', t => compareTyped(t, `
 	const d: f64 = 0.1;

@@ -559,12 +559,18 @@ function writtenArgument(call, arg, type, path, tools) {
 		checker.getSignatureFromDeclaration(declaration);
 	if (!template?.typeParameters) return type;
 	const parts = type => (type &&= nonNull(type))?.isUnion() ? type.types : [type], isPromise = type => tools.builtins?.isType(type, 'Promise');
+	// An argument of (...values: T[]) is one T. An argument of (...values: T)
+	// is only a part of T, so it says nothing about the others.
 	const formsOf = value => {
-		const slot = template.parameters[Math.min(call.arguments.indexOf(value), template.parameters.length - 1)];
-		return parts(slot && checker.getTypeOfSymbolAtLocation(slot, call));
+		const last = template.parameters.length - 1, at = Math.min(call.arguments.indexOf(value), last);
+		const slot = template.parameters[at], type = slot && checker.getTypeOfSymbolAtLocation(slot, call);
+		if (at < last || !slot?.valueDeclaration?.dotDotDotToken) return parts(type);
+		return checker.isArrayType(type) ? parts(checker.getTypeArguments(type)[0]) : [];
 	};
 	const match = (item, forms, actual) => forms.map(form => matchParameter(item, form, actual ?? form, call, checker)).find(Boolean);
-	const forms = formsOf(arg), used = template.typeParameters.filter(item => !forms[0] || match(item, forms));
+	const forms = formsOf(arg);
+	if (!forms.length) return;
+	const used = template.typeParameters.filter(item => !forms[0] || match(item, forms));
 	if (!used.length) return type;
 	const written = writtenContext(call, tools), [result] = parts(template.getReturnType());
 	const given = used.map(item => {
