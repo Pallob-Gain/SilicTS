@@ -1886,6 +1886,9 @@ export function machineExpressions(validator, declarations, options) {
 			return kinds.size ? [...kinds] : undefined;
 		});
 		if (!from.some(Boolean)) return;
+		// Only a number converts. A container in a slot is stored as it is.
+		const shown = typeArguments(typeAt(node)), items = sources.length > 1 ? list.elements : [input];
+		sources.forEach((parts, at) => parts.forEach((type, i) => checkShared(items[at], type, shown[i])));
 		const names = new Map(), texts = typeArguments(typeAt(node)).map((type, i) => {
 			if (!from[i]) return projectedArgument(type, new Map(), { checker, annotated, pointer, names });
 			const others = (type.isUnion() ? type.types : [type]).filter(part => !annotated(part));
@@ -2390,11 +2393,10 @@ export function machineExpressions(validator, declarations, options) {
 		if (!js(node) && alternatives(node).some(isLiteral)) arrayElement(node);
 		checkAlternatives([node], typeAt(node));
 	}
-	// new Map([...counts, [0.5, 1]]) in a script converts every entry.
-	function isCopied(node) {
-		while (ts.isParenthesizedExpression(node) || ts.isArrayLiteralExpression(node)) node = node.parent;
-		return scriptCopies.has(node);
-	}
+	const holder = node => ts.isParenthesizedExpression(node.parent) ? holder(node.parent) : node.parent;
+	// new Map([...counts, [0.5, 1]]) in a script converts the numbers of every entry.
+	const isCopied = list => scriptCopies.has(holder(list));
+	const isEntry = item => ts.isArrayLiteralExpression(holder(item)) && scriptCopies.get(holder(holder(item)))?.length === 2;
 	// The elements of [a, b] and [...a, ...b] share one type too.
 	function checkElements(list) {
 		if (patternTargets.has(list) || isCopied(list) || checker.isTupleType(typeAt(list))) return;
@@ -2631,7 +2633,7 @@ export function machineExpressions(validator, declarations, options) {
 	// Report it where TypeScript shows only one of the two types.
 	function checkBesides() {
 		for (const [literal, type] of besides) {
-			if (isCopied(literal)) continue;
+			if (isEntry(literal)) continue;
 			const own = typeAt(literal);
 			if (!checker.isTypeAssignableTo(own, type) && !checker.isTypeAssignableTo(type, own)) continue;
 			const item = eachValue(literal, type, checker, (item, slot) => {

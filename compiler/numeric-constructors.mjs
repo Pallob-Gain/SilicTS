@@ -127,9 +127,9 @@ export function isMixed(type, checker) {
 const isWidened = type => type.flags === ts.TypeFlags.Number;
 
 // The value in parentheses. Those around a JavaScript read give its number,
-// not its slot.
+// not its slot. A JSDoc cast declares the slots of its value.
 export function openValue(node) {
-	while (ts.isParenthesizedExpression(node) && !(isScriptRead(node) && !ts.isArrayLiteralExpression(node.expression))) node = node.expression;
+	while (ts.isParenthesizedExpression(node) && !(isScriptRead(node) ? !ts.isArrayLiteralExpression(node.expression) : ts.isJSDocTypeAssertion(node))) node = node.expression;
 	return node;
 }
 

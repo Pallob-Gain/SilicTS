@@ -45,11 +45,13 @@ export function pairLiterals(node, checker, found) {
 	const typeAt = value => checker.getTypeAtLocation(value);
 	function pair(values, declared = []) {
 		const items = values.filter(value => !ts.isOmittedExpression(value)).flatMap(alternatives);
-		const literals = items.filter(isLiteral), others = items.filter(item => !isLiteral(item)).map(item => {
-			if (!ts.isSpreadElement(item)) return { source: item, type: typeAt(item) };
-			const list = checker.getNonNullableType(typeAt(item.expression));
-			return { source: item.expression, type: checker.getIndexTypeOfType(list, ts.IndexKind.Number) ?? elementType(checker, list, 0, item) };
-		}).concat(declared).filter(({ type }) => parts(checker, type).some(part => part.flags & ts.TypeFlags.Object));
+	const element = (source, at) => {
+		const list = checker.getNonNullableType(typeAt(source));
+		return { source, type: checker.getIndexTypeOfType(list, ts.IndexKind.Number) ?? elementType(checker, list, 0, at) };
+	};
+		const literals = items.filter(isLiteral), others = items.filter(item => !isLiteral(item))
+			.map(item => ts.isSpreadElement(item) ? element(item.expression, item) : { source: item, type: typeAt(item) })
+			.concat(declared).filter(({ type }) => parts(checker, type).some(part => part.flags & ts.TypeFlags.Object));
 		if (others.length) for (const literal of literals) others.some(({ source, type }) => found(literal, checker.getNonNullableType(type), source));
 		else if (literals.length > 1) {
 			// New literals share the slots of their elements and properties.
@@ -78,7 +80,26 @@ export function pairLiterals(node, checker, found) {
 	}
 	if (ts.isConditionalExpression(node) || isChoice(node)) pair([node]);
 	else if (ts.isArrayLiteralExpression(node)) { if (node.elements.length > 1 && !isTarget(node)) pair([...node.elements]); }
+	// new Map([...groups, [key, [1]]]) in a script stores the values of its
+	// entries in one slot. A number in a slot converts and needs no neighbour.
+	function pairEntries(node) {
+		const name = node.expression.text, owner = typeAt(node).symbol;
+		if (name !== 'Map' && name !== 'Set' || owner?.name !== name || !owner.declarations.every(decl => decl.getSourceFile().isDeclarationFile)) return;
+		const slots = [[], []], declared = [[], []];
+		const add = ({ source, type }) => parts(checker, type).filter(part => checker.isTupleType(part))
+			.forEach(part => checker.getTypeArguments(part).slice(0, 2).forEach((type, i) => declared[i].push({ source, type })));
+		for (const list of alternatives(node.arguments[0])) {
+			if (name === 'Set') slots[0].push(...ts.isArrayLiteralExpression(list) ? list.elements : []);
+			else if (!ts.isArrayLiteralExpression(list)) add(element(list, list));
+			else for (const item of list.elements.flatMap(alternatives)) {
+				if (ts.isArrayLiteralExpression(item)) item.elements.slice(0, 2).forEach((value, i) => slots[i].push(value));
+				else add(ts.isSpreadElement(item) ? element(item.expression, item) : { source: item, type: typeAt(item) });
+			}
+		}
+		slots.forEach((values, i) => pair(values, declared[i]));
+	}
 	else if (ts.isBindingElement(node)) {
+	else if (ts.isNewExpression(node)) { if (node.flags & ts.NodeFlags.JavaScriptFile && node.arguments?.length === 1) pairEntries(node); }
 		if (!node.initializer || !alternatives(node.initializer).some(isLiteral)) return;
 		const { parent } = node, values = read(node), key = keyOf(node);
 		if (values.length) return pair([node.initializer, ...values]);
