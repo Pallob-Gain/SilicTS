@@ -358,7 +358,7 @@ export class LibraryLanguage {
 		this.use(fn, node);
 		// A mutable binding still needs a snapshot before the RHS runs.
 		const receiver = node.expression;
-		const local = ts.isIdentifier(receiver) && !fn.expressionValues?.has(receiver) && fn.local(receiver);
+		const local = ts.isIdentifier(receiver) && fn.plainRead(receiver) && fn.local(receiver);
 		const object = local && local.mutable === false && !local.cell ? local.register : fn.expression(receiver);
 		const descriptor = (field.kind << 16) | this.compiler.constant(field.key, node);
 		return {

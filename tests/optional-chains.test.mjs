@@ -299,6 +299,17 @@ test('a variable that holds a missing element is checked where the element is ne
 	console.log(miss.t);
 `, ['x 3 none'], () => {}, 'panic: unwrap of null or undefined'));
 
+// Each literal has one known shape, so the access itself is a record field.
+test('a missing record or list panics as an unwrap before a direct access', async t => {
+	for (const use of ['console.log(point.x);', 'point.x += 3;', 'console.log(row[0]);', 'row.push(1);', 'for (const v of row) console.log(v);'])
+		await compareTyped(t, `
+			const points: { x: f64 }[] = [{ x: 1 }], grid: i32[][] = [[1, 2]];
+			const point: { x: f64 } | undefined = points?.[4], row: i32[] | undefined = grid?.[4];
+			console.log(points[0].x, grid[0][1]);
+			${use}
+		`, ['1 2'], () => {}, 'panic: unwrap of null or undefined');
+});
+
 test('an unsupported or misleading chain is a compile error', () => {
 	const hidden = /type hides a missing element/;
 	assert.throws(() => compile("const xs: int[] = [1]; const v: int = xs?.[9]; console.log('' + v);"), hidden);

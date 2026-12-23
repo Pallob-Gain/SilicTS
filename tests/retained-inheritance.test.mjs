@@ -184,5 +184,6 @@ test('one escaping conditional producer keeps the ordinary prototype', async t =
 		}
 		select(false,new Scaled(4)); select(true,new Base(7));
 	`, ['40','1'], 'select');
-	assert.equal(count(OP.SEQ_OP),0);
+	assert.equal(count(OP.VALUE_OP, VALUE.CLASS_TAG),0);
+	assert.equal(count(OP.INVOKE_METHOD),1);
 });

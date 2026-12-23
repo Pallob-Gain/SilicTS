@@ -119,7 +119,9 @@ const source = `
 	console.log(sumLoop(list), wide(new PackedArray<u64>([u64('9007199254740993')])));
 	console.log(optional({ mixed: null, caption: '*' }, list, bytes, 'ab'));
 	console.log(countEnabled({ enabled: true }), countEnabled({ enabled: false }), apply(multiply));
-	if (checkedEnabled([{ enabled: false }][0]) !== 0) throw new Error('wrong flag');
+	// JSON.stringify ends the record proof, which would make this read a field.
+	const flags = [{ enabled: false }];
+	if (JSON.stringify(flags) === undefined || checkedEnabled(flags[0]) !== 0) throw new Error('wrong flag');
 	const variants = [new Varying(), new Varying()];
 	const mixed = variants[0];
 	console.log(readMixed(mixed), mixed.n);
@@ -185,7 +187,9 @@ test('UVM40 checks required reads and checks nullable scalar defaults only on th
 	assert.ok(!enabled.some(i => [OP.UNBOX, OP.CALL].includes(i.op)));
 	assert.ok(!body('sumLoop').some(i => i.op === OP.CALL && i.b === getter));
 	const other = body('optional');
-	assert.equal(other.filter(i => i.op === OP.VALUE_OP && i.b === 1).length, 3);
+	// The only literal has `mixed` and `caption`, but no `maybe`.
+	assert.equal(other.filter(i => i.op === OP.VALUE_OP && i.b === 1).length, 1);
+	assert.deepEqual(other.filter(i => i.op === OP.FIELD_GET).map(i => i.c >>> 16), [13, 13]);
 	assert.ok(!other.some(i => i.op === OP.CALL && i.b === getter));
 	assert.ok(other.some(i => i.op === OP.SEQ_AT));
 	assert.ok(other.some(i => i.op === OP.BUFFER_OP && i.b === 30));
