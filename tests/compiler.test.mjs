@@ -339,7 +339,8 @@ test('console arguments preserve left-to-right effects and are evaluated exactly
 		console.log(count.value++, count.value++, count.value);`, { fileName: 'main.ts' }));
 	const instructions = output.functions[output.startup].instructions;
 	assert.deepEqual(instructions.filter(instruction => [1, 2, 18].includes(instruction[0])).map(instruction => instruction[0]), [1, 2, 1, 2, 1, 18]);
-	assert.equal(instructions.filter(instruction => instruction[0] === 17).length, 3);
+	// A proven number joins the text without a conversion of its own.
+	assert.equal(instructions.filter(instruction => instruction[0] === 17).length, 0);
 });
 
 test('console rejects unsupported methods and native call syntax', () => {
