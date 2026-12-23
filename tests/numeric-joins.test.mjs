@@ -20,6 +20,7 @@ const names = `
 	const either: Real | Whole = on ? new Real() : new Whole(); type Values = { v?: int } | { v?: f64; w: int }; const values: { v?: int } = { v: 5 };
 `;
 const differs = /The alternatives store different numeric types/, unlike = /The functions that this call can reach have different numeric types/;
+const slots = /The slots that this assignment can reach have different numeric types/, split = /This value can have different numeric types/;
 for (const [name, message, programs] of [
 	['the elements of a list', differs, [
 		"const l = [map, small]; console.log(l[1].get('k')! / 3);",
@@ -38,7 +39,6 @@ for (const [name, message, programs] of [
 		"const l = [...[map], ...[small]]; console.log(l[1].get('k')! / 3);",
 		'const l = [...pairs, ...new Map<string, int>([["b", 5]])]; console.log(l[1][1] / 3);',
 		'const l = [...new Set([real]), ...wholes]; console.log(l[1].v / 3);',
-	]],
 		'const l = [...[{ w: set }], ...[{ w: on ? new Set([5.0]) : new Set([5]) }]]; console.log([...l[1].w][0] / 3);',
 		'const l = [...[[on ? one : part]], ...[[exact]]]; console.log(l[0][0].v / 3);',
 	]],
@@ -49,6 +49,7 @@ for (const [name, message, programs] of [
 		"const a = [few, small], b = [map]; for (const l of [a, b]) for (const m of l) console.log(m.get('k')! / 3);",
 		"const a = { q: [few, small] }, b = { q: [map] }; for (const l of [a, b]) for (const m of l.q) console.log(m.get('k')! / 3);",
 		'const f = (q: boolean) => { if (q) return [exact]; return [one, part]; }; console.log(f(false)[0].v / 3);',
+	]],
 	['the results of a function', differs, [
 		'function f(q: boolean) { if (q) return real; return whole; } console.log(f(false).v / 3);',
 		'const f = (q: boolean) => { if (q) return real; return whole; }; console.log(f(false).v / 3);',
@@ -68,6 +69,27 @@ for (const [name, message, programs] of [
 		'const f = on ? third : half; console.log(f(0.1) / 3);',
 		'const C = on ? Tall : Wide; console.log(new C(1).v / 3);',
 		'for (const C of [Tall, Wide]) console.log(new C(1).v / 3);',
+		"for (const m of [few, small]) m.set('z', 0.5); console.log(few.get('z')! + 1);",
+		"function f(m: Map<string, int> | Map<string, f64>): f64 { return m.get('k')! / 2; } console.log(f(few));",
+		"function f(m: Map<string, int> | Map<string, f64>): f64 { const v = m.get('k'); return v === undefined ? 0 : v / 2; } console.log(f(few));",
+		"function f(m: Map<string, int> | Map<string, f64>): void { for (const v of m.values()) console.log(v / 2); } f(few);",
+		"function f(m: Map<string, int> | Map<string, f64>): void { m.forEach(v => { console.log(v / 2); }); } f(few);",
+		"function f(m: Map<string, int[]> | Map<string, f64[]>): void { m.set('q', [0.5]); } f(new Map());",
+		'function f(s: Set<int> | Set<f64>): void { s.add(0.5); } f(ints);',
+		'function f(m: Map<int, int> | Map<f64, int>, k: f64): boolean { return m.has(k); } console.log(f(new Map<int, int>([[1, 1]]), 1.5));',
+	]],
+	['the slots that one assignment can reach', slots, [
+		'const k: int = 5; either.at = k; console.log(either.v);',
+		'const k: int = 5; either.v = k; console.log(either.v);',
+		'either.v++;', 'either.v += 0.5;', "either['v'] = 1;", '[either.v] = [0.5];', '({ q: either.v } = { q: 0.5 });',
+		'function f(l: int[] | f64[]): void { l[0] = 0.5; } const l: int[] = [1]; f(l); console.log(l[0] + 1);',
+		"function f(o: Record<string, int> | Record<string, f64>): void { o['a'] = 0.5; } f({ a: 1 });",
+		'function f(o: { a: { v: int } } | { a: { v: f64 }; b: int }): void { o.a = { v: 0.5 }; o.a.v = 0.5; } f({ a: whole });',
+		'function f<T extends Real | Whole>(o: T): void { o.v = 0.5; } f(either);',
+	]],
+	['a value and its default', split, [
+		'function f(o: Values): void { console.log((o.v ?? 0) / 2); } f(values);',
+		'function f(o: Values): f64 { return o.v ?? 0; } console.log(f(values) / 2);',
 	]],
 ])
 	test(`${name} need one numeric type`, () => {
@@ -92,6 +114,16 @@ test('joined containers of one numeric type keep their numbers', t => compareTyp
 		show(on ? right : left);
 		for (const x of [inline, right]) { if (x.k === 'a') console.log(x.v / 2); else console.log(x.v / 2); }
 	}
+	// A store or a call through a union needs only the slots that it uses.
+	function shared(): void {
+		class A { n: int = 1; s = 'a'; } class B { n: f64 = 1; w = 2; s = 'b'; }
+		const l: (A | B)[] = [new A(), new B()]; for (const x of l) { x.s += 'x'; if (x instanceof A) x.n = 3; else x.n = 0.5; }
+		console.log(l.map(x => x instanceof A ? \`\${x.s}\${x.n / 2}\` : \`\${x.s}\${x.n / 2}\`).join());
+		const keys = (m: Map<int, int> | Map<int, f64>): string => { let t = ''; for (const k of m.keys()) t += k; m.forEach(() => { t += '.'; }); return t; };
+		const drop = (m: Map<int, int> | Map<int, f64>): int => { m.delete(2); return m.has(1) ? m.size : -1; };
+		const found = (s: Set<int> | Set<f64>): boolean => s.has(1);
+		console.log(keys(new Map<int, f64>([[1, 0.5], [2, 1]])), drop(new Map<int, int>([[1, 1], [2, 2]])), found(new Set<int>([1])), found(new Set<f64>([0.5, 1])));
+	}
 	function calls(): void {
 		class A { v() { return 2; } } class B { w = 1; v() { return 4; } }
 		for (const x of [new A(), new B()]) console.log(x.v() / 4);
@@ -99,8 +131,8 @@ test('joined containers of one numeric type keep their numbers', t => compareTyp
 		const same: { v: int } = { v: 3 }, o: { x?: { v: int } } = { x: { v: 9 } }, { x: { v } = same } = o;
 		console.log(v / 2);
 	}
-	lists(); unions(); calls();
-`, ['0.05', '0.5', '3 2 0.05 2 0.05 2', 'a1,b5', '0 0.5', '0.25', '0 0.5', '1', '0.25', '0', '1', '2', '2', '4'], () => {}));
+	lists(); unions(); shared(); calls();
+`, ['0.05', '0.5', '3 2 0.05 2 0.05 2', 'a1,b5', '0 0.5', '0.25', '0 0.5', '1', '0.25', 'ax1,bx0.25', '12.. 1 true true', '0', '1', '2', '2', '4'], () => {}));
 
 test('a new container takes the numeric type of the container beside it', t => compareTyped(t, `
 	const on: boolean = [1].length > 3, map: Map<string, f64> = new Map([['k', 0.1]]), set: Set<f64> = new Set([0.1]), bytes: Set<u8> = new Set([1]);
@@ -120,6 +152,15 @@ test('a new container takes the numeric type of the container beside it', t => c
 		const { x = new Map([['k', 1]]), s = new Set() } = options;
 		s.add(3); for (const y of s) console.log(read(x), y / 2);
 	}
+	// A missing value that ??, || or ! removes does not count as an alternative.
+	function present(): void {
+		const no = !on, v: { a: int[] } = { a: [4] }, r: { a: f32[] } = { a: [4] }, l: int[][] = [[4]], n: { a: { b: f64 }[] | null } = { a: null };
+		const w = on ? v : { a: (no ? [5] : undefined) ?? [6] }, x = on ? r : { a: (on ? [5] : undefined) || [7] };
+		const y = on ? l : [(no ? [5] : undefined) ?? [6]], z = on ? v : { a: (no ? [9] : undefined)! };
+		const o = [n, { a: [(on ? { b: 7 } : undefined) ?? { b: 5 }] }, { a: null }], u = on ? n : { a: no ? [{ b: 3 }] : null };
+		console.log(w.a[0] / 2, x.a[0] / 2, y[0][0] / 2, z.a[0] / 2, (o[1].a ?? [])[0].b / 2, o[2].a === null, (u.a ?? [])[0].b / 2);
+	}
+	present();
 	run().catch((error: Error) => console.log(error.message));
 `, ['2 3.5 2 4 2.5 true 1.5', '0.5 0.5 0.5 0.5 0.5', '0.5 0.5 0.5 0.5', '0.5', '0 0.5', '0.5 1.5'], () => {}));
 
@@ -133,12 +174,3 @@ test('a nested collection finds the exact type of every number inside it', t => 
 	const pair = new Pair(1, new Pair(3, d));
 	console.log(pair.v.k / 2, pair.v.v / 3);
 `, ['0 0.5 0.03333333333333333', '0 0.5 0.03333333333333333', '1 1 0.03333333333333333', '1 0.03333333333333333'], () => {}));
-	// A missing value that ??, || or ! removes does not count as an alternative.
-	function present(): void {
-		const no = !on, v: { a: int[] } = { a: [4] }, r: { a: f32[] } = { a: [4] }, l: int[][] = [[4]], n: { a: { b: f64 }[] | null } = { a: null };
-		const w = on ? v : { a: (no ? [5] : undefined) ?? [6] }, x = on ? r : { a: (on ? [5] : undefined) || [7] };
-		const y = on ? l : [(no ? [5] : undefined) ?? [6]], z = on ? v : { a: (no ? [9] : undefined)! };
-		const o = [n, { a: [(on ? { b: 7 } : undefined) ?? { b: 5 }] }, { a: null }], u = on ? n : { a: no ? [{ b: 3 }] : null };
-		console.log(w.a[0] / 2, x.a[0] / 2, y[0][0] / 2, z.a[0] / 2, (o[1].a ?? [])[0].b / 2, o[2].a === null, (u.a ?? [])[0].b / 2);
-	}
-	present();

@@ -14,7 +14,7 @@ import { commonType, constantType, defaultType, holds, isFloat, resultType, unde
 import { contextualType, targetType } from './contextual-types.mjs';
 import { presentType } from './optional-types.mjs';
 import { elementType, indexedType, isInferredField, patternTypes } from './pattern-members.mjs';
-import { isCounting, isScriptRead, scriptProblems } from './script-numbers.mjs';
+import { isCounting, isScriptRead, isTarget, scriptProblems } from './script-numbers.mjs';
 
 const arithmetic = new Set(['+', '-', '*', '/', '%', '**', '<<', '>>', '>>>', '|', '&', '^']);
 const mixedSlots = 'The slots of this tuple have different numeric types. Read them by position or declare one element type, for example f64[].';
@@ -768,11 +768,18 @@ export function machineExpressions(validator, declarations, options) {
 			const [width, ...others] = nodes.map(n => enumWidth(typeAt(n)));
 			if (others.every(item => item === width)) destination = width;
 		}
+		const split = nodes.find(n => !term(n, destination) && isSplit(typeAt(n)));
+		if (split) return report(split, 98019, 'This value can have different numeric types. Narrow it first or give each of its sources the same type.');
 		const arms = nodes.map(n => term(n, destination)).filter(Boolean);
 		if (!arms.length) return;
 		const result = commonType(arms, { destination, pointer, op });
 		for (const node of nodes) convert(node, result, { mode: 'common' });
 		return result;
+	}
+	// The v of { v: int } | { v: f64 } has no single width.
+	function isSplit(type) {
+		type = checker.getNonNullableType(type);
+		return type.isUnion() && new Set(type.types.map(annotated).filter(Boolean)).size > 1;
 	}
 	// flag ? 0.1 : 0.2 is as untyped as 0.1. The other operand gives its width.
 	function isUntyped(node) {
@@ -1682,12 +1689,13 @@ export function machineExpressions(validator, declarations, options) {
 			return kind;
 		}
 		// shape.area() can run a method of each class in Circle | Square.
-		const target = checker.getNonNullableType(typeAt(node.expression)), [reached, ...others] = target.isUnion() ? target.types.filter(type => {
-			const [own] = ts.isNewExpression(node) ? type.getConstructSignatures() : type.getCallSignatures();
-			return own && !builtins?.isOwnedSource(own.declaration?.getSourceFile());
-		}) : [];
-		if (others.some(type => mismatch(type, reached, node)))
-			return report(node, 98020, 'The functions that this call can reach have different numeric types. Give them the same signature.');
+		const target = checker.getNonNullableType(typeAt(node.expression)), reached = (target.isUnion() ? target.types : [])
+			.map(type => ({ type, own: (ts.isNewExpression(node) ? type.getConstructSignatures() : type.getCallSignatures())[0] })).filter(item => item.own);
+		const isBuiltin = ({ own }) => !!builtins?.isOwnedSource(own.declaration?.getSourceFile());
+		const [first, ...others] = reached.filter(item => !isBuiltin(item)), [method, ...methods] = reached.filter(isBuiltin);
+		const unlike = others.some(({ type }) => mismatch(type, first.type, node)) ? 'Give them the same signature.' :
+			methods.some(({ own }) => differs(own, method.own, args, name)) && 'Narrow the value first or give its types the same numbers.';
+		if (unlike) return report(node, 98020, 'The functions that this call can reach have different numeric types. ' + unlike);
 		const resolved = resolveNumericSignature(node, signature, signatureTools);
 		// The written type wins over the types that the values show.
 		if (copied || placed) options.constructorProjections?.set(node, copied || placed);
@@ -1860,6 +1868,27 @@ export function machineExpressions(validator, declarations, options) {
 		if (decl && js(decl)) return returns(decl) ?? scriptWidth(signature.getReturnType());
 		return annotated(signature.getReturnType()) ?? (decl?.body && !namesParameter(decl.type, decl) ? literalKind(signature.getReturnType()) : undefined);
 	}
+	// Whether set() or get() of Map<string, int> | Map<string, f64> takes or
+	// returns different numbers. TypeScript shows only one of the two results.
+	function differs(own, other, args, name) {
+		const typeOf = slot => checker.getNonNullableType(checker.getTypeOfSymbol(slot));
+		if (resultMismatch(own, other, other.declaration)) return true;
+		if (args.some(ts.isSpreadElement)) return own.parameters.some((slot, i) => other.parameters[i] && memberMismatch(slot, other.parameters[i], args[0]));
+		return args.some((arg, i) => {
+			const slots = [own.parameters[i], other.parameters[i]], callback = unwrap(arg);
+			if (!slots.every(Boolean)) return false;
+			// A callback reads only the parameters that it declares.
+			if (ts.isArrowFunction(callback) || ts.isFunctionExpression(callback)) {
+				const [left, right] = slots.map(slot => typeOf(slot).getCallSignatures()[0]?.parameters ?? []);
+				return callback.parameters.some((_, k) => left[k] && right[k] && memberMismatch(left[k], right[k], arg));
+			}
+			// has(1) finds the same key in a set of int and in one of f64.
+			const key = ['has', 'get', 'delete'].includes(name) && constant(arg);
+			return !!memberMismatch(...slots, arg) && !(key && slots.every(slot => holdsKey(annotated(typeOf(slot)), key)));
+		});
+	}
+	// Every floating type stores each i16 exactly.
+	const holdsKey = (width, key) => !!width && holds(isFloat(width) ? 'i16' : width, key, pointer);
 	// new Map(entries) and new Set(values) in JavaScript create a container that
 	// can store any number, like [...list]. The constructor converts each value.
 	// Each slot lists the machine types that its sources store.
@@ -2356,6 +2385,7 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		if (ts.isYieldExpression(node) && !node.asteriskToken && node.expression)
 			convert(node.expression, generatorChannel(ts.findAncestor(node, ts.isFunctionLike), 0));
+		if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && isTarget(node)) checkTarget(node);
 		if (ts.isConditionalExpression(node) || ts.isBinaryExpression(node) && choice.has(ts.tokenToString(node.operatorToken.kind))) checkJoin(node);
 		if (ts.isArrayLiteralExpression(node)) checkElements(node);
 		if (ts.isFunctionLike(node)) checkResults(node);
@@ -2406,6 +2436,20 @@ export function machineExpressions(validator, declarations, options) {
 	// new Map([...counts, [0.5, 1]]) in a script converts the numbers of every entry.
 	const isCopied = list => scriptCopies.has(holder(list));
 	const isEntry = item => ts.isArrayLiteralExpression(holder(item)) && scriptCopies.get(holder(holder(item)))?.length === 2;
+	// A store through a union writes to one of its types. The value converts
+	// once, so the slot needs the same numeric type in each of them.
+	function checkTarget(node) {
+		let owner = typeAt(node.expression);
+		owner = checker.getNonNullableType(checker.getBaseConstraintOfType(owner) ?? owner);
+		if (!owner.isUnion()) return;
+		const name = ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression;
+		const key = ts.isIdentifier(name) && name !== node.name ? undefined : patternKey(name);
+		const field = type => key !== undefined && checker.getPropertyOfType(type, key);
+		const element = type => checker.getIndexTypeOfType(type, ts.IndexKind.String) ?? indexType(type);
+		const [first, ...others] = owner.types;
+		if (others.some(type => field(type) && field(first) ? memberMismatch(field(type), field(first), node) : mismatch(element(type), element(first), node)))
+			report(node, 98020, 'The slots that this assignment can reach have different numeric types. Narrow the value first or give them the same type.');
+	}
 	// The elements of [a, b] and [...a, ...b] share one type too.
 	function checkElements(list) {
 		if (patternTargets.has(list) || isCopied(list) || checker.isTupleType(typeAt(list))) return;
