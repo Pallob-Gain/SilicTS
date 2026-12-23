@@ -60,11 +60,11 @@ Here the accumulator stays `int`. An ambiguous mix of integers and fractions nee
 
 ## JavaScript modules
 
-A plain JavaScript module has one numeric type, `f64`, and gives the same results as in Node. The compiler converts a machine number where the JavaScript code reads it. This covers a string length, a typed array element, an array index passed to a callback and a value that TypeScript code passes in. In the other direction the rules of JavaScript apply: a store into a typed array wraps or rounds as that array requires, bitwise operators use 32 bits, and an index or string position is converted by the built-in method.
+A plain JavaScript module has one numeric type, `f64`, and gives the same results as in Node. The compiler converts a machine number where the JavaScript code reads it. This covers a string length, a typed array element, an array index passed to a callback and a value that TypeScript code passes in. In the other direction the rules of JavaScript apply: a store into a typed array, also by its `map` and `of`, wraps or rounds as that array requires, bitwise operators use 32 bits, and an index or string position is converted by the built-in method.
 
 The counter of a loop such as `for (let i = 0; i < list.length; i++)` is an `i32` in the compiled program if nothing else writes it. Loops that start at `list.length - 1` and count down to a constant work the same way. The results do not change.
 
-A container that TypeScript passes to JavaScript keeps its declared element type. An `int[]` still holds integers after `list[0] = 0.5` in JavaScript, and a `Set<int>` compares an `int`. A list that JavaScript creates itself, for example with `list.slice()` or `[...list]`, holds `f64` values. A list with a written machine type cannot be passed as `number[]`. Give the parameter the type `int[]` in its JSDoc comment.
+A container that TypeScript passes to JavaScript keeps its declared element type. An `int[]` still holds integers after `list[0] = 0.5` in JavaScript, and a `Set<int>` compares an `int`. A list that JavaScript creates itself, for example with `list.slice()` or `[...list]`, holds `f64` values, and `list.concat(0.5)` keeps the fraction. `reduce` without an initial value also computes in `f64`. A list with a written machine type cannot be passed as `number[]`. Give the parameter the type `int[]` in its JSDoc comment.
 
 Types come from inference and JSDoc comments. A value without a known type is rejected as `any`. A generator needs a complete `@returns {Generator<number, void, undefined>}` comment. A class can create its fields by assignment in the constructor (see [classes](classes-guide.md)).
 

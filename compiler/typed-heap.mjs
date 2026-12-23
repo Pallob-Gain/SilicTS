@@ -320,6 +320,7 @@ export function machineListSites(compiler) {
 	}
 	function callback(call, kind) {
 		const name = call.expression.name.text, reduce = name === 'reduce', map = name === 'map';
+		if (machine.report.scriptCalls.has(call)) return false;
 		const result = reduce ? machine.report.kinds.get(call) : undefined;
 		const target = reduce ? result && machine.kind(result) : map ? listKind(call) : kind;
 		if (target === undefined) return false;

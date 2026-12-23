@@ -331,6 +331,14 @@ test('a settled enum value keeps the type of its enum', t => compareTyped(t, `
 	run().catch((error: Error) => console.log(error.message));
 `, ['-1', '4000000000', '-1 4000000000 4000000000 4000000000 -1'], () => {}));
 
+test('a copy of a list with other members converts its numbers only', t => compareTyped(t, `
+	const list: (int | undefined | string)[] = [1, undefined, 'a'];
+	const copy: (f64 | undefined | string)[] = [...list, 0.5];
+	let text = '';
+	for (const x of copy) text += typeof x === 'number' ? x / 2 : String(x);
+	console.log(text + Uint8ClampedArray.of(300, -5, 1.5, 2.5).join());
+`, ['0.5undefineda0.25255,0,2,2'], () => {}));
+
 test('a container of a machine type is no container of an enum', () => {
 	const fails = (source, code) => assert.throws(() => compileSource('enum E { A = 1, B } ' + source, { fileName: 'app.ts' }), code);
 	fails('const l: int[] = [1], e: E[] = l; console.log(String(e[0]));', /app\.ts:1:\d+: .*i32 cannot become E/);

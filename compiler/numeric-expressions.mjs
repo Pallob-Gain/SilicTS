@@ -37,6 +37,7 @@ export function machineExpressions(validator, declarations, options) {
 	const patternStores = new Map(), patternLiterals = new Set(), patternTargets = new Set();
 	const callbacks = new Set(), callbackReceivers = new Map(), scalarIntrinsics = new WeakSet(), inferredSets = new Map();
 	const appliedLists = new Set(), indirectArguments = new Map(), scriptValues = new Set(), scriptUpdates = new Map();
+	const scriptCalls = new Map(), scriptCopies = new Map();
 	const inferredCallbackResults = new WeakMap(), exactCalls = new Map(), structuredCalls = new Set();
 	const results = new Map(), contexts = new Map(), arrayKinds = new Map(), inProgress = new Set();
 	let solved = false;
@@ -750,6 +751,11 @@ export function machineExpressions(validator, declarations, options) {
 		return field && !ts.isFunctionLike(field) ? declared(field) : undefined;
 	}
 	const mixes = type => type.isUnion() && type.types.some(t => !numeric(t) && !types.nativeKind(t));
+	// Another member of the element type is copied unchanged.
+	function copyElements(item, list, from, to) {
+		const type = checker.getNonNullableType(typeAt(list)), element = indexType(type) ?? (isCollection(type) ? typeArguments(type)[0] : undefined);
+		conversions.set(item, { mode: 'copy', from, to, ...(element && mixes(element) && { mixed: true }) });
+	}
 	// rows finds the width of a slot in the values of a loop, where no
 	// single expression supplies the pattern.
 	function patternPlan(target, receiver, type, entry, rows, path = []) {
@@ -1091,7 +1097,7 @@ export function machineExpressions(validator, declarations, options) {
 			if (kind) for (const item of node.elements) {
 				if (ts.isSpreadElement(item)) {
 					const from = arrayElement(item.expression);
-					if (from) conversions.set(item, { mode: 'copy', from, to: kind });
+					if (from) copyElements(item, item.expression, from, kind);
 				} else if (!ts.isOmittedExpression(item)) convert(item, kind);
 			}
 			return kind;
@@ -1112,7 +1118,7 @@ export function machineExpressions(validator, declarations, options) {
 		if (!width) return arrayElement(list);
 		if (!arrayKinds.has(list)) for (const item of list.elements) {
 			const from = ts.isSpreadElement(item) && loopWidth(item.expression);
-			if (from) conversions.set(item, { mode: 'copy', from, to: width });
+			if (from) copyElements(item, item.expression, from, width);
 			else if (!ts.isSpreadElement(item) && !ts.isOmittedExpression(item)) convert(item, width);
 		}
 		arrayKinds.set(list, width);
@@ -1474,8 +1480,8 @@ export function machineExpressions(validator, declarations, options) {
 					// the accumulator and the callback returns the same T.
 					if (name === 'reduce' && args.length === 1 && !arrayCallback.type &&
 						!arrayCallback.parameters[0].type) {
-						contexts.set(arrayCallback.parameters[0], width);
-						contexts.set(arrayCallback, width);
+						contexts.set(arrayCallback.parameters[0], js(node) ? 'f64' : width);
+						contexts.set(arrayCallback, js(node) ? 'f64' : width);
 					}
 				}
 			}
@@ -1555,7 +1561,13 @@ export function machineExpressions(validator, declarations, options) {
 			? arrayElement(prop.expression) : undefined;
 		const reduction = ordinaryCallback && name === 'reduce'
 			? (args.length === 1 ? width : resolved.destinations.get(args[1])) : undefined;
-		const slots = width || reduction ? {
+		// JavaScript folds from the first element, and maps an integer view, in
+		// binary64. The fold widens that element and the view wraps each result.
+		const folds = js(node) && owned && prop && name === 'reduce' && args.length === 1;
+		const scripted = folds || js(node) && owned && prop && name === 'map' && modular(node, prop.expression)
+			? arrayElement(prop.expression) : undefined;
+		if (scripted && scripted !== 'f64') scriptCalls.set(node, scripted);
+		const slots = scripted ? { inputs: folds ? ['f64', scripted] : [scripted], output: 'f64' } : width || reduction ? {
 			inputs: name === 'reduce' ? [reduction, width] : [width],
 			output: name === 'map' ? arrayKinds.get(node) : reduction,
 		} : undefined;
@@ -1587,7 +1599,8 @@ export function machineExpressions(validator, declarations, options) {
 			const j = Math.min(i, params.length - 1), p = params[j];
 			if (!p) continue;
 			if (i === 0 && conversions.get(arg)?.mode === 'copy') continue;
-			if (i === 0 && owned && name === 'fill' && decl.parent?.name?.text === 'Uint8ClampedArray') {
+			if (owned && (i === 0 && name === 'fill' && decl.parent?.name?.text === 'Uint8ClampedArray' ||
+				name === 'of' && decl.parent?.name?.text === 'Uint8ClampedArrayConstructor')) {
 				clamp(arg);
 				continue;
 			}
@@ -1608,12 +1621,13 @@ export function machineExpressions(validator, declarations, options) {
 			const store = name === 'fill' ? i === 0 : name !== 'splice' || i >= 2;
 			// JavaScript reduces stored bytes and character codes modulo.
 			const wraps = js(arg) && owned && prop && (name === 'fill' ? i === 0 && modular(arg, prop.expression)
+				: name === 'of' ? byteView.test(typeAt(node).symbol?.name) && { modular: true }
 				: name.startsWith('set') ? i === 1 && modular(arg, prop.expression)
 					: name === 'fromCharCode' ? { modular: true } : undefined) || undefined;
 			const to = dateValue ? 'f64' : (store && itemWidth || resolved.destinations.get(arg)) ?? annotated(type);
 			if (to && formal?.dotDotDotToken && ts.isSpreadElement(arg)) {
 				const from = arrayElement(arg.expression);
-				if (from) conversions.set(arg, { mode: 'copy', from, to });
+				if (from) copyElements(arg, arg.expression, from, to);
 			} else if (formal?.initializer && !formal.type) {
 				convertDefault(formal, arg);
 			} else if (to) convert(arg, to, wraps);
@@ -1630,6 +1644,7 @@ export function machineExpressions(validator, declarations, options) {
 			const removed = removedIntegerWidth(node);
 			if (removed) return removed;
 		}
+		if (folds && scripted) return 'f64';
 		if (resolved.kind) return resolved.kind;
 		if (reduction) return reduction;
 		if (inline && name === 'reduce' && args.length === 1 && contexts.has(arrayCallback))
@@ -1863,18 +1878,19 @@ export function machineExpressions(validator, declarations, options) {
 				? returns(decl) : undefined;
 			if (inferred && !contexts.has(node)) inferredCallbackResults.set(node, inferred);
 			const result = slots?.output ?? inferred ?? annotated(callback.getReturnType());
-			const explicitResult = node.type && checker.getTypeFromTypeNode(node.type);
+			const written = node.type ?? jsdocType(node), explicitResult = written && checker.getTypeFromTypeNode(written);
 			let differs = explicitResult && ((slots?.output && annotated(explicitResult) !== result) ||
 				mismatch(explicitResult, callback.getReturnType(), node));
 			// A clamped destination rounds the result once, at the store.
-			if (result && !clampedMap && !node.type && !contexts.has(node)) contexts.set(node, result);
+			if (result && !clampedMap && !written && !contexts.has(node)) contexts.set(node, result);
 			for (const [i, p] of node.parameters.entries()) {
 				const formal = callback.parameters[i];
 				if (!formal) continue;
 				const type = checker.getTypeOfSymbolAtLocation(formal, node);
 				const width = slots?.inputs[i] ?? annotated(type);
-				if (p.type) {
-					const explicit = checker.getTypeFromTypeNode(p.type);
+				const own = p.type ?? jsdocType(p);
+				if (own) {
+					const explicit = checker.getTypeFromTypeNode(own);
 					differs ||= (slots?.inputs[i] && annotated(explicit) !== width) || mismatch(explicit, type, p);
 				} else if (width && !contexts.has(p)) contexts.set(p, width);
 			}
@@ -2183,5 +2199,5 @@ export function machineExpressions(validator, declarations, options) {
 			validator.diagnostics.push(...analysis.diagnostics);
 		}
 	}
-	return { exactCalls, structuredCalls, inferredCallbackResults, appliedLists, indirectArguments, scriptValues, scriptUpdates, bindings, kinds, conversions, casts, operations, adapters, patternStores, patternLiterals, projected, callbacks, callbackReceivers, inferredSets, scalarIntrinsics, facts, constant, enumWidth, diagnostics: validator.diagnostics };
+	return { exactCalls, structuredCalls, inferredCallbackResults, appliedLists, indirectArguments, scriptValues, scriptUpdates, scriptCalls, scriptCopies, bindings, kinds, conversions, casts, operations, adapters, patternStores, patternLiterals, projected, callbacks, callbackReceivers, inferredSets, scalarIntrinsics, facts, constant, enumWidth, diagnostics: validator.diagnostics };
 }
