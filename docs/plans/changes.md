@@ -199,6 +199,10 @@ the host. Keep the host responsive while a session runs.
   walk took a third of the time of `list.push` and stopped the program for about a
   millisecond per thousand records. The quota rules are the same: the bound never
   understates, and it is refreshed before it reaches the pressure threshold.
+- NG4. A program with threads called an atomic library function in every
+  steady `await`, to read the shared payload counter of its thread group.
+  `verify-firmware` rejected such firmware. The counter is one 32-bit word now
+  and is read inline, like the other control words.
 - NG3, N1. A variable declared without a value, for example `let z: i32;`, has
   the type of its later assignments. Its first `undefined` made it untyped, so
   every read had a check. `compiler/unread-starts.mjs` separates that store if
