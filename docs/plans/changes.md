@@ -199,6 +199,14 @@ the host. Keep the host responsive while a session runs.
   walk took a third of the time of `list.push` and stopped the program for about a
   millisecond per thousand records. The quota rules are the same: the bound never
   understates, and it is refreshed before it reaches the pressure threshold.
+- NG3, N1. A variable declared without a value, for example `let z: i32;`, has
+  the type of its later assignments. Its first `undefined` made it untyped, so
+  every read had a check. `compiler/unread-starts.mjs` separates that store if
+  no path reads it. An exhaustive `switch` keeps its extra path and the check.
+- NG3. The results of `Number(x)`, `Math` functions, `parseInt` and
+  `parseFloat` are proven Numbers ([table](../spec/package-v40.md)). The check
+  pass no longer tests a list element twice. Both gaps came from the merge of
+  the check pass and removed some native callees and one loop strip.
 - `list.splice(start)` removed nothing. It now removes every element from `start`
   on, like in JavaScript. An explicit `undefined` count still removes none.
 - N1. A number written through a setter without a getter kept the type of the

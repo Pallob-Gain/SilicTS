@@ -31,6 +31,7 @@ import { foldRecordCopies, forwardOperands } from './scalar-copies.mjs';
 import { argumentSources, checkCopies, shareArgumentWindows } from './collection-keys.mjs';
 import { cellView } from './cells.mjs';
 import { checkOperands } from './checked-operands.mjs';
+import { dropUnreadStarts } from './unread-starts.mjs';
 
 export const MAX_REGISTERS = 256;
 export const MAX_VIRTUAL_REGISTERS = 65535;
@@ -1007,6 +1008,12 @@ export function orderEntryChecks(compiler, fn, arity, handlers) {
 export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGISTER_ALLOCATION !== '0', report = process.env.SILICTS_REGISTER_REPORT === '1' } = {}) {
 	const typed = typedVersion(compiler.packageVersion);
 	let info = typed || enabled ? information(compiler) : undefined;
+	if (typed) {
+		let dropped = false;
+		for (const fn of compiler.functions)
+			dropped = dropUnreadStarts(fn, compiler.constants, info.arity.get(fn.id) ?? 0, info.handlers.get(fn.id) ?? []) || dropped;
+		if (dropped) info = information(compiler);
+	}
 	const boundaries = typed && compiler.functions.map(fn => ({
 		code: fn.instructions,
 		boxes: markBoundaries(fn, compiler.constants, info.arity.get(fn.id) ?? 0, info.handlers.get(fn.id) ?? [], info.states),

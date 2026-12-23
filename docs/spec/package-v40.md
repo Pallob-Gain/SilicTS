@@ -131,6 +131,7 @@ The following table overrides the corresponding UVM38 rules.
 | 81 | Direct index of a register proven to be a String | String |
 | 55 | `b = 66` charCodeAt | `u16` |
 | 55 | `b = 110, 111` imul, clz32 | `i32` |
+| 55 | `b = 35, 96..109, 114, 115` Number conversion, the other Math functions, parseInt, parseFloat | Number |
 | 55 | `b = 166, 172, 201` Map and Set sizes, RegExp search | `i32` |
 | 73 | Field storage kind 10 | Number |
 

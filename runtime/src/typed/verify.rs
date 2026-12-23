@@ -31,6 +31,9 @@ fn fixed_result(instruction: Instruction, constants: &[Value], states: &[Rep]) -
         // Join, typeof, String conversion, charAt, slices, trims, case
         // changes, replace, repeat and fromCharCode create text or fail.
         55 if matches!(instruction.b, 14 | 34 | 36 | 65 | 67 | 68 | 73..=75 | 77..=79) => Rep::String,
+        // Number(x), the Math functions, parseInt and parseFloat produce a
+        // binary64 value or fail.
+        55 if matches!(instruction.b, 35 | 96..=109 | 114 | 115) => Rep::Number,
         // String switch returns a checked u8 ordinal, including 255 for a miss.
         55 if instruction.b == 211 => Rep::Primitive(1),
         // A bad receiver fails before assignment.
