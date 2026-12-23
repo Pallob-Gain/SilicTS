@@ -358,8 +358,11 @@ export class SoundTypes {
 			}
 		}
 		// list.push(value) stores the number type of the list. The type of the
-		// argument cannot widen it.
-		for (const [key, value] of stored) result.set(key, value);
+		// argument cannot widen it. A constant such as 5 has no other storage.
+		for (const [key, value] of stored) {
+			const given = result.get(key), items = given.kind === 'union' ? given.items : [given];
+			if (!items.every(item => item === value || item.kind === 'number' && item.literal !== undefined)) result.set(key, value);
+		}
 		return result;
 	}
 	returns(declaration, bindings = new Map(), seen = new Set()) {

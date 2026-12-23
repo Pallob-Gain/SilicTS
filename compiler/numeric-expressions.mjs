@@ -413,6 +413,10 @@ export function machineExpressions(validator, declarations, options) {
 		const present = checker.getNonNullableType(type), owner = checker.getBaseConstraintOfType(present) ?? present;
 		return isTuples(checker.getNonNullableType(owner)) ? 'i32' : undefined;
 	}
+	// number, or constants such as 5 | 6. Neither names a machine type.
+	function isPlainNumber(type) {
+		return !!type && (type.flags === ts.TypeFlags.Number || !annotated(type) && checker.isTypeAssignableTo(type, checker.getNumberType()));
+	}
 	function isTuples(type) {
 		return (type.isUnion() ? type.types : [type]).every(item => checker.isTupleType(item));
 	}
@@ -1667,7 +1671,7 @@ export function machineExpressions(validator, declarations, options) {
 		// number[]. A push must use the width of the existing elements or
 		// later reads through aliases and live cursors will see mixed tags.
 		const itemWidth = holder === 'Array' && prop && ['push','unshift','splice','fill'].includes(name) &&
-			checker.isArrayType(typeAt(prop.expression)) && indexType(typeAt(prop.expression))?.flags === ts.TypeFlags.Number
+			checker.isArrayType(typeAt(prop.expression)) && isPlainNumber(indexType(typeAt(prop.expression)))
 			? arrayElement(prop.expression) : undefined;
 		for (const [i, arg] of args.entries()) {
 			if (indirect && (i > 0 || indirect.receiverType)) continue;
