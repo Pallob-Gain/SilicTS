@@ -11,6 +11,8 @@ import { OP, encodePackage } from './bytecode.mjs';
 import { REP } from './types.mjs';
 import { machineFieldKind } from './records.mjs';
 import { callWithCallback } from './private-callbacks.mjs';
+import { captureValues } from './captures.mjs';
+import { inlineMethods } from './method-inlining.mjs';
 import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
 import { pruneLoweredProgram } from './reachability.mjs';
 import { directProperties } from './direct-properties.mjs';
@@ -935,6 +937,9 @@ class BootstrapCompiler extends Compiler {
 		pruneLoweredProgram(this);
 		// An access helper can lose its last call here.
 		if (directProperties(this)) pruneLoweredProgram(this);
+		captureValues(this);
+		// An expanded method can lose its last call.
+		if (inlineMethods(this)) pruneLoweredProgram(this);
 		try { allocateRegisters(this); } catch (error) {
 			// The proof found a width that the source rules did not. Name the
 			// expression instead of the instruction.

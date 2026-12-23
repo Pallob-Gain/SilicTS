@@ -53,6 +53,9 @@ pub const CLOCK_POLL: u32 = 2;
 pub const FEATURE_TYPED: u32 = 1;
 pub const FEATURE_HEAP: u32 = 1 << 1;
 pub const FEATURE_STRINGS: u32 = 1 << 2;
+/// The caller of `uvm_aot_record_view` drops the address before any operation
+/// that can replace the body of an ordinary object.
+pub const RECORD_VIEW_OPEN: u32 = 1 << 24;
 const TYPED_STRINGS: u32 = FEATURE_TYPED | FEATURE_STRINGS;
 const TYPED_HEAP: u32 = TYPED_STRINGS | FEATURE_HEAP;
 pub const PANIC_UNWRAP: u8 = super::typed::panic::UNWRAP;
@@ -1434,24 +1437,27 @@ pub unsafe extern "C" fn uvm_aot_try_scalar_field(
         .map_or(std::ptr::null(), |slot| slot.cast_const())
 }
 
-/// Return the body of a sealed scalar record, or null. This call has no
-/// effect. `layout` names a record layout constant in its low 16 bits. The
-/// high bits count its leading fields the caller may access. A record with
+/// Return the scalar words of a record, or null. This call has no effect.
+/// `layout` names a record layout constant in its low 16 bits. The next
+/// eight bits count its leading fields the caller may access. A record with
 /// this very layout matches, and so does one with the same leading fields.
+/// Only `RECORD_VIEW_OPEN` also admits an ordinary object, whose fields must
+/// still be in their packed body.
 ///
 /// # Safety
-/// Access only those fields, at the offsets and widths of the constant's
-/// layout, with at most four byte alignment. The address lasts while the
-/// receiver register keeps this record: until it is assigned, released,
-/// moved out or passed to an operation that can consume it, or until the
-/// invocation suspends or returns.
+/// Access only the scalar fields among those, at the offsets and widths of
+/// the constant's layout, with at most four byte alignment. The address lasts
+/// while the receiver register keeps this record: until it is assigned,
+/// released, moved out or passed to an operation that can consume it, or
+/// until the invocation suspends or returns. With `RECORD_VIEW_OPEN` it also
+/// ends at every operation that can add, remove or redefine a property of any
+/// object, which includes each call of application code.
 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_record_view(
     ctx: *mut Context, receiver: u32, layout: u32,
 ) -> *mut u8 {
-    machine(ctx).record_view(receiver as usize, layout as usize & 0xffff, layout as usize >> 16)
-        .unwrap_or(std::ptr::null_mut())
+    machine(ctx).record_view(receiver as usize, layout).unwrap_or(std::ptr::null_mut())
 }
 
 /// Return dense, writable number slots or a null, empty window for all
@@ -1524,7 +1530,7 @@ pub const OPEN_UNSIGNED: u32 = 1 << 31;
 
 /// SEQ_GET with a native index. After OK the destination register holds the
 /// element, and `out` a view of it as `uvm_aot_record_view` gives for the
-/// layout in `want`, or a window as `uvm_aot_lane_list_window` or
+/// layout in `want` (with or without `RECORD_VIEW_OPEN`), or a window as `uvm_aot_lane_list_window` or
 /// `uvm_aot_number_window` gives. `want` zero asks for neither.
 /// # Safety
 /// `out` must be aligned and writable. The rules of those windows apply to

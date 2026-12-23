@@ -66,6 +66,9 @@ For a constant store or a plain copy the compiler proves the destination
 is fresh or restricted to strings. The owner is retained before the old
 owner is released. Transfers and ambiguous overwrites still use the checked
 operation. Only twelve inline bytes or the pointer word are copied.
+A store of the record that the slot already holds changes nothing. Any other
+text replaces the reference without a comparison. Only a longer text needs
+the quota check.
 
 A native join reads both operands before changing a slot. A complete match
 keeps the previous destination. Results up to six bytes can live inline.
@@ -468,6 +471,36 @@ a nullable state and an argument of unproven kind keep the helper.
 Neither access can fail, allocate, collect or observe the position. It needs no
 position store and keeps its instruction charge.
 
+### Captured variables
+
+A slot that holds a captured variable has a pointer at offset P. It addresses
+the value of the variable, which has the layout of a register slot. The slot
+owns the variable, so the pointer is valid until the slot changes. The
+[verified type](package-v40.md#captured-variables) names every write of the
+variable. These are all writers:
+
+| Writer | Why the type stays |
+| --- | --- |
+| `CELL` and `CELL_SET` in the interpreter and in their helpers | Every stored value takes part in the proof |
+| Generated code | Writes only a native value of the verified type, and never the tag |
+| The collector and the final cleanup | Clear only variables that no code can reach any more |
+
+Variables never cross threads. A new writer must keep this rule.
+
+The fixed emitter reads and writes the payload inline if the type is Number,
+Bool or a primitive of kind 1 through 9, and no access in the program can come
+before the first write. Code that can meet the unwritten variable keeps the
+helper and its trap. Every access goes to memory. Calls, suspensions and other
+closures therefore see the same values as with the helper. A function loads the
+pointer of a captured parameter once at its entry if a loop uses it and no
+instruction replaces the parameter.
+
+`uvm_str_store` reads a string variable like a register slot.
+`uvm_str_assign(value, source)` replaces the text of a string variable by one
+that is not longer. The storage bounds of the owner cover the old text, so they
+stay valid upper bounds. For a longer text it returns zero without any effect,
+and the caller continues with `uvm_aot_cell_set`.
+
 The host proves from the direct calls of the verified package which entries
 reach a function. If all of them have the same mask, generated code uses it
 without a test. Otherwise it selects a scratch word for a null mask. Closures
@@ -637,26 +670,42 @@ loops of native scalar work have strips.
 uint8_t *uvm_aot_record_view(Context *ctx, uint32_t receiver, uint32_t layout);
 ```
 
-The call returns the body of a sealed scalar record or null. It has no
-effect. The low 16 bits of `layout` name a record layout constant and the high
-bits count its leading fields. The record matches when it has this layout, or
-when its own leading fields agree in name, kind and offset. Generated code
-then loads and stores those fields directly at their compile-time offsets,
-with at most four-byte alignment.
+The call returns the scalar words of a record or null. It has no effect. The
+low 16 bits of `layout` name a record layout constant and the next eight bits
+count its leading fields. The record matches when it has this layout, or when
+its own leading fields agree in name, kind and offset. Generated code then
+loads and stores the scalar fields among them directly at their compile-time
+offsets, with at most four-byte alignment. A reference is never part of the
+scalar words.
 
 The frame slot of the receiver owns the record. A sealed body never moves and
 its layout never changes. The address is valid until the slot is assigned,
 released, moved out or read by an operation other than a field access or a
-plain copy. Suspension and return end it too. Generated code never keeps a
-field value across an effect. Each access retains its charge, position and
-position in the effect order. A null view selects the checked operation,
-which reports the original failure. The D7 trial build does not use views,
-because a loaned receiver does not own its record.
+plain copy. Suspension and return end it too.
+
+An ordinary object can hold its fields in the same packed form. A new, deleted
+or redefined property replaces that body, through any alias. Bit 24
+(`RECORD_VIEW_OPEN`) admits such an object if its declared leading fields are
+initialized in their packed form. With this bit the address also ends at every
+operation that is not known to leave all objects in their present form. The
+known operations are native scalar work, `POLL`, copies, state and captured
+variable access, field and element access, typed-array operations, record
+construction and the property reads, array and Map operations that
+`keeps_bodies` in `aot/src/scalar/views.rs` lists. Each call, property write
+and native library ends it. A new operation stays outside this list until its
+effect on objects is known. The emitter uses the bit only for a receiver whose
+layout the program also builds with a prototype. Without the bit the call
+admits sealed records only, so a missing bit costs speed and never safety.
+
+Generated code never keeps a field value across an effect. Each access retains
+its charge, position and place in the effect order. A null view selects the
+checked operation, which reports the original failure. The D7 trial build does
+not use views, because a loaned receiver does not own its record.
 
 A value loaded through a view can stay out of the frame only while each of its
 consumers reads the native copy. A store consumes that copy when it has a view
-or a loop lease of its own. A store into a record with a string or another
-traced field has neither and reads the frame, so the load writes its slot first.
+or a loop lease of its own. A store without either reads the frame, so the load
+writes its slot first.
 
 The expected layout comes from the constants which declare every accessed
 field. It is a hint. Only the runtime comparison permits an access.

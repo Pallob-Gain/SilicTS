@@ -8,11 +8,17 @@
 //! values are always read from memory again. The expected layout is only a
 //! hint. A null view sends every access through its checked helper, with the
 //! original PC, trap and charge.
+//!
+//! An ordinary object can keep its fields in the same packed form. A write of
+//! an undeclared property through any alias replaces that body. A receiver
+//! whose layout is also built with a prototype therefore uses an open view,
+//! which ends at every operation that is not known to leave all objects in
+//! their present form.
 use super::{field_kind, spills, verified_kind, Analysis, Constant, Function, Kind, NativeUses, Operation, Program};
 use crate::values::{reads, successors, writes};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write;
-use uvm_runtime::aot::FixedLayout;
+use uvm_runtime::aot::{FixedLayout, RECORD_VIEW_OPEN};
 use uvm_runtime::kernel::layout::Layout10;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -106,9 +112,22 @@ impl State {
     }
 }
 
+/// Operations which neither run application code nor add, remove or redefine
+/// a property of an object that already exists.
+fn keeps_bodies(a: &Analysis, operation: Operation, pc: usize) -> bool {
+    match operation {
+        Operation::Value { opcode: 55, b: selector, .. } =>
+            matches!(selector, 1 | 3 | 5..=7 | 32..=44 | 160..=172) || a.pure[pc],
+        Operation::Value { opcode, .. } => matches!(opcode,
+            0..=13 | 17 | 30..=32 | 37..=39 | 54 | 60 | 67..=70 | 72..=74 | 81..=84) || a.pure[pc],
+        Operation::Call { .. } => a.pure[pc],
+        _ => true,
+    }
+}
+
 /// Registers whose slot can stop owning its record at this instruction.
 /// Field accesses and plain copies only borrow the slot.
-fn kills(f: &Function, a: &Analysis, pc: usize, mut visit: impl FnMut(usize)) {
+fn kills(f: &Function, a: &Analysis, open: &BTreeSet<usize>, pc: usize, mut visit: impl FnMut(usize)) {
     for row in f.releases_at(pc) {
         let mut bits = row.dead;
         while bits != 0 {
@@ -122,6 +141,26 @@ fn kills(f: &Function, a: &Analysis, pc: usize, mut visit: impl FnMut(usize)) {
     if !borrows { reads(operation, &mut visit); }
     for r in writes(operation).into_iter().flatten() { visit(r); }
     if let Some(catch) = f.blocks[pc].catch { visit(catch.register); }
+    if !open.is_empty() && !keeps_bodies(a, operation, pc) { open.iter().copied().for_each(visit); }
+}
+
+/// Receivers whose record can be an ordinary object. The choice only decides
+/// which records a view admits. The runtime checks each one.
+fn open_receivers(p: &Program, f: &Function, sites: &BTreeMap<usize, Site>) -> BTreeSet<usize> {
+    let open = &f.bindings.open_layouts;
+    if open.is_empty() { return BTreeSet::new(); }
+    let mut accesses: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (&pc, &(_, receiver, ..)) in sites { accesses.entry(receiver).or_default().push(pc); }
+    accesses.into_iter().filter(|(receiver, members)| match f.bindings.record_layouts.get(*receiver) {
+        Some(&Some(layout)) => open.contains(&layout),
+        // An unknown record keeps the longer view if a sealed one can match.
+        _ => witness(p, sites, members, |_, fields| scalar_only(fields)).is_none()
+            && witness(p, sites, members, |id, _| open.contains(&id)).is_some(),
+    }).map(|(receiver, _)| receiver).collect()
+}
+
+fn scalar_only(fields: &[(String, u8)]) -> bool {
+    fields.iter().all(|(_, kind)| (1..=12).contains(kind))
 }
 
 impl Views {
@@ -165,21 +204,33 @@ impl Views {
             && verified_kind(f, value) == Some(a.kinds[value])
             && (!publish(pc, value) || context.layout.is_some()));
 
+        let open = open_receivers(p, f, &sites);
+        // One layout for all accesses which can share a pointer.
+        let find = |members: &[usize]| {
+            let accesses: Vec<_> = members.iter().copied().filter(|pc| sites.contains_key(pc)).collect();
+            let receiver = sites[accesses.first()?].1;
+            if !open.contains(&receiver) {
+                return witness(p, &sites, &accesses, |_, fields| scalar_only(fields));
+            }
+            let known = f.bindings.record_layouts.get(receiver).copied().flatten();
+            witness(p, &sites, &accesses, |id, _| known.map_or(f.bindings.open_layouts.contains(&id), |own| own == id))
+                .map(|(layout, offsets)| (layout | RECORD_VIEW_OPEN as usize, offsets))
+        };
         // An element read serves all accesses it reaches, or none.
         let mut opens = context.opens.clone();
         let (incoming, webs) = loop {
-            let incoming = flow(f, a, &sites, &opens)?;
+            let incoming = flow(f, a, &open, &sites, &opens)?;
             let webs = webs(f, &sites, &opens, &incoming)?;
             let before = opens.len();
             for members in webs.values() {
-                if members.iter().any(|pc| opens.contains_key(pc)) && witness(p, &sites, members).is_none() {
+                if members.iter().any(|pc| opens.contains_key(pc)) && find(members).is_none() {
                     opens.retain(|pc, _| !members.contains(pc));
                 }
             }
             if opens.len() == before { break (incoming, webs); }
         };
         for (leader, members) in webs {
-            let Some((layout, offsets)) = witness(p, &sites, &members) else { continue };
+            let Some((layout, offsets)) = find(&members) else { continue };
             debug_assert!(members.contains(&leader));
             for &pc in members.iter().filter(|pc| opens.contains_key(pc)) { result.opens.insert(pc, layout); }
             for (&pc, offset) in members.iter().filter(|pc| sites.contains_key(pc)).zip(offsets) {
@@ -206,7 +257,7 @@ impl Views {
         conditional.dedup();
         for &(start, end) in &a.groups {
             let mut killed = Slots::default();
-            for pc in start..end { kills(f, a, pc, |r| if r < f.registers { add(&mut killed, r) }); }
+            for pc in start..end { kills(f, a, &open, pc, |r| if r < f.registers { add(&mut killed, r) }); }
             let state = incoming[start].unwrap_or_default();
             let row: Vec<_> = conditional.iter().copied()
                 .filter(|&r| has(&killed, r) || state.held(r) == Held::No).collect();
@@ -307,7 +358,7 @@ view_fast_{pc}:
 type Site = (usize, usize, usize, bool);
 
 fn flow(
-    f: &Function, a: &Analysis, sites: &BTreeMap<usize, Site>, opens: &BTreeMap<usize, usize>,
+    f: &Function, a: &Analysis, open: &BTreeSet<usize>, sites: &BTreeMap<usize, Site>, opens: &BTreeMap<usize, usize>,
 ) -> Option<Vec<Option<State>>> {
     let n = f.blocks.len();
     let mut incoming: Vec<Option<State>> = vec![None; n];
@@ -323,7 +374,7 @@ fn flow(
         queued[pc] = false;
         budget = budget.checked_sub(1)?;
         let mut state = incoming[pc].unwrap();
-        kills(f, a, pc, |r| if r < f.registers { state.kill(r) });
+        kills(f, a, open, pc, |r| if r < f.registers { state.kill(r) });
         // A resumed invocation starts with empty native locals.
         if matches!(f.blocks[pc].operation, Operation::Value { opcode: 42 | 62..=64, .. }) {
             state = State::default();
@@ -386,15 +437,16 @@ fn webs(
     Some(result)
 }
 
-/// The smallest scalar layout which declares every accessed field. The
+/// The smallest admitted layout which declares every accessed field. The
 /// runtime compares the whole layout first, then just the fields up to the
 /// last one used here, so another class with the same prefix also matches.
-fn witness(p: &Program, sites: &BTreeMap<usize, Site>, members: &[usize]) -> Option<(usize, Vec<u16>)> {
-    let accesses: Vec<_> = members.iter().filter(|pc| sites.contains_key(pc)).collect();
+fn witness(
+    p: &Program, sites: &BTreeMap<usize, Site>, accesses: &[usize], admits: impl Fn(usize, &[(String, u8)]) -> bool,
+) -> Option<(usize, Vec<u16>)> {
     let mut best: Option<(usize, usize, Vec<u16>)> = None;
     for (id, constant) in p.constants.iter().enumerate().take(1 << 16) {
         let Constant::RecordLayout(fields, _) = constant else { continue };
-        if fields.iter().any(|(_, kind)| !(1..=12).contains(kind))
+        if !admits(id, fields)
             || best.as_ref().is_some_and(|(size, ..)| *size <= fields.len()) { continue; }
         let index = |pc: &usize| {
             let (_, _, c, _) = sites[pc];
@@ -402,7 +454,7 @@ fn witness(p: &Program, sites: &BTreeMap<usize, Site>, members: &[usize]) -> Opt
             let i = fields.iter().position(|(name, kind)| name == key && *kind == (c >> 16) as u8)?;
             (c >> 24 == 0 || c >> 24 == i + 1).then_some(i)
         };
-        let Some(used) = accesses.iter().copied().map(index).collect::<Option<Vec<_>>>() else { continue };
+        let Some(used) = accesses.iter().map(index).collect::<Option<Vec<_>>>() else { continue };
         let Ok(offsets) = FixedLayout::offsets(fields) else { continue };
         let count = used.iter().max()? + 1;
         best = Some((fields.len(), id | count << 16, used.iter().map(|&i| offsets[i]).collect()));

@@ -400,7 +400,7 @@ test('module consumers reuse immutable argument slots through immediate local al
 	await checkOutput(t, result.binary, ['11 14 3 6']);
 });
 
-test('escaped functions keep closure identity while replacement and observable aliases keep cells', async t => {
+test('escaped functions keep closure identity and only a replaced variable keeps its cell', async t => {
 	const result = compile(`
 		class Counter { constructor(public x:f64) {} }
 		let current=new Counter(2);
@@ -418,8 +418,12 @@ test('escaped functions keep closure identity while replacement and observable a
 	`);
 	assert.ok(!result.body('next').some(i => i.op === OP.CELL_GET));
 	assert.ok(result.body('next').some(i => i.op === OP.FIELD_SET));
-	for (const name of ['update', 'same', 'capture', 'replace'])
-		assert.ok(result.body(name).some(i => i.op === OP.CELL_GET), name);
+	assert.ok(result.body('update').some(i => i.op === OP.CELL_GET));
+	// The local of a hoisted function is assigned after its closure exists.
+	assert.ok(result.body('read').some(i => i.op === OP.CELL_GET));
+	// A constant reaches a function as the same object that its aliases hold.
+	for (const name of ['same', 'capture', 'replace'])
+		assert.ok(!result.body(name).some(i => i.op === OP.CELL_GET), name);
 	await checkOutput(t, result.binary, ['3 5 10', '21 6 true 10', '6 7 11 6']);
 	assert.throws(() => compile(`
 		class Counter { constructor(public x:f64) {} }
@@ -1654,8 +1658,8 @@ test('copied captures preserve mixed writes, later initialization, nested enviro
 		const add=mixed(), read=after(), twice=nested(), again=twice(), values=loop();
 		console.log(add(1),add(2),read(),again(),values[0](),values[1](),values[2]());`);
 	assert.equal(result.body('mixed').filter(i => i.op === OP.CELL).length, 1);
-	for (const name of ['after','nested']) assert.ok(result.body(name).some(i => i.op === OP.CELL), name);
-	assert.ok(!result.body('loop').some(i => i.op === OP.CELL));
+	assert.ok(result.body('after').some(i => i.op === OP.CELL));
+	for (const name of ['nested', 'loop']) assert.ok(!result.body(name).some(i => i.op === OP.CELL), name);
 	await checkOutput(t, result.binary, ['3 9 8 11 0 1 2']);
 });
 

@@ -190,6 +190,14 @@ impl Layout {
     pub fn fields(&self) -> &[Field] {
         &self.fields
     }
+    /// Offsets depend only on the kinds of the preceding fields. Another
+    /// layout with the same leading fields therefore has them in place too.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    pub(crate) fn starts_like(&self, expected: &Self, fields: usize) -> bool {
+        if std::ptr::eq(self, expected) { return true; }
+        let (Some(own), Some(other)) = (self.fields.get(..fields), expected.fields.get(..fields)) else { return false };
+        own.iter().zip(other).all(|(a, b)| a.kind == b.kind && a.offset == b.offset && a.key == b.key)
+    }
     pub fn len(&self) -> usize {
         self.fields.len()
     }
@@ -411,6 +419,10 @@ impl Packed {
         if !self.scalar_kind_at(index, kind) { return None; }
         let offset = usize::from(self.layout.fields[index].offset);
         Some(self.words.as_mut_ptr().cast::<u8>().wrapping_add(offset))
+    }
+    /// The scalar words, if the leading fields are initialized and in place.
+    pub(crate) fn view(&mut self, expected: &Layout, fields: usize) -> Option<*mut u8> {
+        (fields <= self.len() && self.layout.starts_like(expected, fields)).then(|| self.words.as_mut_ptr().cast())
     }
     pub fn scalar_kind_at(&self, index: usize, kind: u8) -> bool {
         index < self.len() && self.layout.fields[index].kind == kind
@@ -677,6 +689,11 @@ impl Mixed {
         Packed::write_field(self.data.parts_mut().0, field, bits);
         true
     }
+    /// The scalar words, if the leading fields are in place. A constructed
+    /// body has every field.
+    pub(crate) fn view(&mut self, expected: &Layout, fields: usize) -> Option<*mut u8> {
+        self.layout.starts_like(expected, fields).then(|| self.data.parts_mut().0.as_mut_ptr().cast())
+    }
     pub(crate) fn scalar_slot(&mut self, index: usize, kind: u8) -> Option<*mut u8> {
         if !self.scalar_kind_at(index, kind) { return None; }
         let offset = self.layout.fields[index].offset as usize;
@@ -687,6 +704,30 @@ impl Mixed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_view_needs_initialized_leading_fields_in_place() {
+        let layout = |fields: &[(&str, u8)]| {
+            LayoutRef::new(Layout::new(fields.iter().map(|&(k, kind)| (k.into(), kind)).collect()).unwrap())
+        };
+        let own = layout(&[("a", 1), ("b", 6)]);
+        let mut body = Packed::new(own.clone());
+        assert!(body.push("a", &Value::primitive(Primitive { kind: 1, bits: 7 })));
+        assert_eq!(body.view(&own, 2), None);
+        assert_eq!(body.view(&own, 1), body.scalar_slot(0, 1));
+        assert!(body.push("b", &Value::primitive(Primitive { kind: 6, bits: 9 })));
+        assert_eq!(body.view(&own, 2).map(|base| base.wrapping_add(4)), body.scalar_slot(1, 6));
+        assert_eq!(body.view(&layout(&[("a", 1), ("c", 6)]), 2), None);
+
+        // Inline and allocated bodies. A reference has no scalar offset.
+        for fields in [vec![("a", 6), ("r", 13)], vec![("a", 6), ("r", 13), ("s", 13), ("b", 11)]] {
+            let own = layout(&fields);
+            let mut body = Mixed::new(own.clone());
+            assert_eq!(body.view(&own, fields.len()), body.scalar_slot(0, 6));
+            assert_eq!(body.view(&layout(&[("a", 6), ("r", 11)]), 2), None);
+            assert_eq!(body.view(&layout(&[("a", 6), ("r", 13)]), 2), body.scalar_slot(0, 6));
+        }
+    }
+
     #[test]
     fn aligned_layout_preserves_exact_scalar_bits() {
         let fields = [

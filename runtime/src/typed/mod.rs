@@ -13,6 +13,8 @@ pub(crate) mod panic;
 mod reuse;
 mod reps;
 #[cfg(not(target_os = "espidf"))]
+pub(crate) mod cells;
+#[cfg(not(target_os = "espidf"))]
 mod liveness;
 #[cfg(not(target_os = "espidf"))]
 mod verify;

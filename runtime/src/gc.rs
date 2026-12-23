@@ -3,6 +3,7 @@
 // subtracts known owning edges from Rc counts; every outside owner is a root.
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 use super::object_shapes::LocalMap;
+use super::variable::CellRef;
 use super::{ErrorValue, NativeState, Runtime, Value};
 #[cfg(not(all(target_os = "espidf", feature = "fixed-no-cycle-collector")))]
 use super::{async_state, collections, values};
@@ -175,7 +176,7 @@ pub(super) enum Node {
     Array(Rc<RefCell<values::Array>>),
     Table(Rc<RefCell<collections::Table>>),
     Iterator(Rc<RefCell<collections::Iterator>>),
-    Cell(Rc<RefCell<Value>>),
+    Cell(CellRef),
     Callable(Rc<async_state::Callable>),
     Promise(Rc<RefCell<async_state::Promise>>),
     Error(Rc<ErrorValue>),
@@ -266,7 +267,7 @@ impl Node {
             Self::Array(v) => (1, Rc::as_ptr(v) as usize),
             Self::Table(v) => (2, Rc::as_ptr(v) as usize),
             Self::Iterator(v) => (3, Rc::as_ptr(v) as usize),
-            Self::Cell(v) => (4, Rc::as_ptr(v) as usize),
+            Self::Cell(v) => (4, CellRef::as_ptr(v) as usize),
             Self::Callable(v) => (5, Rc::as_ptr(v) as usize),
             Self::Promise(v) => (6, Rc::as_ptr(v) as usize),
             Self::Error(v) => (7, Rc::as_ptr(v) as usize),
@@ -280,7 +281,7 @@ impl Node {
             Self::Array(v) => Rc::strong_count(v),
             Self::Table(v) => Rc::strong_count(v),
             Self::Iterator(v) => Rc::strong_count(v),
-            Self::Cell(v) => Rc::strong_count(v),
+            Self::Cell(v) => CellRef::strong_count(v),
             Self::Callable(v) => Rc::strong_count(v),
             Self::Promise(v) => Rc::strong_count(v),
             Self::Error(v) => Rc::strong_count(v),
@@ -600,7 +601,7 @@ impl Graph {
             .asynchronous
             .cells
             .iter()
-            .filter_map(std::rc::Weak::upgrade)
+            .filter_map(CellRef::upgrade)
         {
             if Node::LEAF_CELLS {
                 if node.try_borrow_mut().is_err() { return Err("managed value is borrowed"); }

@@ -1194,7 +1194,7 @@ impl Graph {
         let key = match value {
             Value::Object(v) => Some((1, Rc::as_ptr(v) as usize)),
             Value::Array(v) => Some((2, Rc::as_ptr(v) as usize)),
-            Value::Cell(v) => Some((3, Rc::as_ptr(v) as usize)),
+            Value::Cell(v) => Some((3, crate::variable::CellRef::as_ptr(v) as usize)),
             Value::Callable(v) => Some((4, Rc::as_ptr(v) as usize)),
             _ => None,
         };

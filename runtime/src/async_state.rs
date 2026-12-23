@@ -1,4 +1,5 @@
 // uVM managed async jobs and timers. Project license not selected.
+use super::variable::{CellRef, Variable};
 use super::{Result, Value};
 #[cfg(feature = "profiling")]
 use super::profiling::awaits::{AwaitProfile, Outcome, Phase, Stamp};
@@ -36,8 +37,8 @@ pub(super) enum Callable {
     // beside the function id without growing the existing header.
     Cells {
         function: usize,
-        first: Rc<RefCell<Value>>,
-        second: Option<Rc<RefCell<Value>>>,
+        first: CellRef,
+        second: Option<CellRef>,
     },
     Function {
         function: usize,
@@ -311,7 +312,7 @@ pub(super) enum SavedSlot {
     U16(u8, u8, u8, [u16; LANE_BYTES / 2]),
     U32(u8, u8, u8, [u32; LANE_BYTES / 4]),
     U64(u8, u8, u8, [u64; LANE_BYTES / 8]),
-    Cell(u8, RefLane<RefCell<Value>>),
+    Cell(u8, [Option<CellRef>; LANE_REFS]),
     Object(u8, RefLane<RefCell<super::values::Object>>),
     Array(u8, RefLane<RefCell<super::values::Array>>),
     Callable(u8, RefLane<Callable>),
@@ -429,8 +430,8 @@ impl SavedSlot {
                 *item = Some(restore_scalar(kind, bits));
             }
         }
-        fn roots<T>(
-            registers: &mut [Option<Value>], first: u8, data: RefLane<T>, wrap: fn(Rc<T>) -> Value,
+        fn roots<R>(
+            registers: &mut [Option<Value>], first: u8, data: [Option<R>; LANE_REFS], wrap: fn(R) -> Value,
         ) {
             for (slot, root) in registers[first as usize..].iter_mut().zip(data.into_iter().flatten()) {
                 *slot = Some(wrap(root));
@@ -1046,7 +1047,7 @@ pub(super) struct Scheduler {
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-reactions")))]
     pub reactions: VecDeque<Reaction>,
     pub promises: Vec<Rc<RefCell<Promise>>>,
-    pub cells: Vec<Weak<RefCell<Value>>>,
+    pub cells: Vec<Weak<Variable>>,
     pub closures: Vec<Weak<Callable>>,
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
     next_timer: u64,
@@ -1196,7 +1197,7 @@ impl Scheduler {
         // as traversing all registry roots with a visited set, without allocating
         // and hashing a temporary graph on every instruction's quota check.
         let mut bytes = 0;
-        for c in self.cells.iter().filter_map(Weak::upgrade) {
+        for c in self.cells.iter().filter_map(CellRef::upgrade) {
             bytes += c.borrow().string_bytes();
         }
         for c in self.closures.iter().filter_map(Weak::upgrade) {
@@ -1837,8 +1838,8 @@ impl Scheduler {
             return Err("live captured variable limit exceeded (256)".into());
         }
         let bound = self.cached_storage_bound().map(|bytes| bytes.saturating_add(value.string_bytes()));
-        let c = Rc::new(RefCell::new(value));
-        self.cells.push(Rc::downgrade(&c));
+        let c = CellRef::new(value);
+        self.cells.push(CellRef::downgrade(&c));
         self.allocations = self.allocations.saturating_add(1);
         self.publish_storage_bound(bound);
         Ok(Value::Cell(c))
@@ -2190,7 +2191,7 @@ impl Drop for Scheduler {
     fn drop(&mut self) {
         // Root every live cell before severing captures, so cleanup of a deep
         // captured-cell chain does not recursively cascade through its owners.
-        let cells: Vec<_> = self.cells.iter().filter_map(Weak::upgrade).collect();
+        let cells: Vec<_> = self.cells.iter().filter_map(CellRef::upgrade).collect();
         for cell in &cells {
             *cell.borrow_mut() = Value::Null;
         }
@@ -2665,9 +2666,9 @@ mod tests {
         assert!(matches!(Callable::closure(1, &wide), Callable::Function { .. }));
         let empty = Callable::closure(2, &[]);
         assert!(matches!(empty, Callable::Function { captures, .. } if captures.capacity() == 0));
-        let cell = Rc::new(RefCell::new(Value::Bool(false)));
+        let cell = CellRef::new(Value::Bool(false));
         let shared = Callable::closure(2, &[Some(Value::Cell(cell.clone()))]);
-        assert!(matches!(&shared, Callable::Cells { first, second: None, .. } if Rc::ptr_eq(first, &cell)));
+        assert!(matches!(&shared, Callable::Cells { first, second: None, .. } if CellRef::ptr_eq(first, &cell)));
         assert_eq!(shared.signature(), Some((2, 1)));
         let pair = Callable::closure(3, &[Some(Value::Cell(cell.clone())), Some(Value::Cell(cell.clone()))]);
         assert_eq!(pair.signature(), Some((3, 2)));
@@ -2675,7 +2676,7 @@ mod tests {
         let (_, captures) = pair.function(&mut slots).unwrap();
         *cell.borrow_mut() = Value::Bool(true);
         for capture in captures {
-            assert!(matches!(capture, Value::Cell(c) if Rc::ptr_eq(c, &cell) && *c.borrow() == Value::Bool(true)));
+            assert!(matches!(capture, Value::Cell(c) if CellRef::ptr_eq(c, &cell) && *c.borrow() == Value::Bool(true)));
         }
         let make = || Callable::closure(2, &[Some(Value::Number(42.))]);
         let mut roots: Vec<_> = (0..MAX_ASYNC).map(|_| owner.callable(make()).unwrap()).collect();
@@ -2689,7 +2690,7 @@ mod tests {
 
     #[test]
     fn sparse_frames_retain_aliases_and_distinguish_holes_from_undefined() {
-        let cell = Rc::new(RefCell::new(Value::Null));
+        let cell = CellRef::new(Value::Null);
         let mut registers = vec![None; 256];
         registers[0] = Some(Value::Cell(cell.clone()));
         registers[1] = Some(Value::Cell(cell.clone()));
@@ -2702,27 +2703,27 @@ mod tests {
         };
         assert_eq!((*last, *bytes, slots.len()), (255, 5, 4));
         assert!(matches!(&slots[0], SavedSlot::Cell(0, _)));
-        assert_eq!(Rc::strong_count(&cell), 3);
+        assert_eq!(CellRef::strong_count(&cell), 3);
         assert_eq!(saved.ordinary_values().map(Value::string_bytes).sum::<usize>(), 5);
         let restored = saved.restore().unwrap();
         assert_eq!(restored.len(), 256);
         for (i, slot) in restored.iter().enumerate() {
             match i {
-                0 | 1 => assert!(matches!(slot, Some(Value::Cell(c)) if Rc::ptr_eq(c, &cell))),
+                0 | 1 => assert!(matches!(slot, Some(Value::Cell(c)) if CellRef::ptr_eq(c, &cell))),
                 2..=86 | 254..=255 => assert!(matches!(slot, Some(Value::Undefined))),
                 88 => assert!(matches!(slot, Some(Value::String(s)) if s == "saved")),
                 _ => assert!(slot.is_none()),
             }
         }
         drop(restored);
-        assert_eq!(Rc::strong_count(&cell), 1);
+        assert_eq!(CellRef::strong_count(&cell), 1);
     }
 
     #[test]
     fn numeric_lanes_restore_exact_tags_bits_holes_and_roots() {
         use crate::primitives::Primitive;
         let mut registers = vec![None; 256];
-        let cell = Rc::new(RefCell::new(Value::Null));
+        let cell = CellRef::new(Value::Null);
         registers[0] = Some(Value::Cell(cell.clone()));
         registers[1..10].fill(Some(Value::Bool(false)));
         registers[2] = Some(Value::Bool(true));
@@ -2754,12 +2755,12 @@ mod tests {
         assert!(slots.iter().any(|s| matches!(s, SavedSlot::U64(..))));
         assert_eq!(saved.ordinary_values().map(Value::string_bytes).sum::<usize>(), 5);
         assert_eq!(saved.ordinary_values().filter(|v| matches!(v, Value::Cell(_))).count(), 2);
-        assert_eq!(Rc::strong_count(&cell), 5);
+        assert_eq!(CellRef::strong_count(&cell), 5);
         let restored = saved.restore().unwrap();
         assert_eq!(restored.len(), registers.len());
         for (index, (a, b)) in registers.iter().zip(&restored).enumerate() {
             match (a, b) {
-                (Some(Value::Cell(a)), Some(Value::Cell(b))) => assert!(Rc::ptr_eq(a, b)),
+                (Some(Value::Cell(a)), Some(Value::Cell(b))) => assert!(CellRef::ptr_eq(a, b)),
                 (Some(a), Some(b)) if crate::aot::scalar_parts(a).0 != 0 => {
                     assert_eq!(crate::aot::scalar_parts(a), crate::aot::scalar_parts(b), "r{index}");
                 }
@@ -2844,7 +2845,7 @@ mod tests {
             assert_eq!(resumed.as_ptr(), ptr);
             identical(&resumed, &slots);
             slots[2] = Some(Value::Bool(false));
-            let owner = Rc::new(RefCell::new(Value::Undefined));
+            let owner = CellRef::new(Value::Undefined);
             for other in [Value::Cell(owner.clone()), Value::String("owned".into()), Value::Null,
                 restore_scalar(7, 0), Value::primitive(Primitive { kind: 1, bits: 256 })]
             {
@@ -2852,7 +2853,7 @@ mod tests {
                 assert!(SavedRegisters::try_words(&slots).is_none());
                 identical(&SavedRegisters::save(slots.clone(), true).restore().unwrap(), &slots);
             }
-            assert_eq!(Rc::strong_count(&owner), 1);
+            assert_eq!(crate::variable::CellRef::strong_count(&owner), 1);
         }
     }
 
@@ -2891,7 +2892,7 @@ mod tests {
     fn graph_storage_bytes(s: &Scheduler) -> usize {
         use std::collections::HashSet;
         let mut roots = Vec::new();
-        roots.extend(s.cells.iter().filter_map(Weak::upgrade).map(Value::Cell));
+        roots.extend(s.cells.iter().filter_map(CellRef::upgrade).map(Value::Cell));
         roots.extend(
             s.closures
                 .iter()
@@ -2944,7 +2945,7 @@ mod tests {
         while let Some(value) = roots.pop() {
             match value {
                 Value::Cell(cell) => {
-                    if seen.insert((0, Rc::as_ptr(&cell) as usize)) {
+                    if seen.insert((0, CellRef::as_ptr(&cell) as usize)) {
                         roots.push(cell.borrow().clone());
                     }
                 }
@@ -3910,7 +3911,7 @@ mod tests {
         let Value::Cell(c) = s.cell(Value::Null).unwrap() else {
             unreachable!()
         };
-        let weak = Rc::downgrade(&c);
+        let weak = crate::variable::CellRef::downgrade(&c);
         let callback = s
             .callable(Callable::Function {
                 function: 0,

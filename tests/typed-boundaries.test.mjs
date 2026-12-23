@@ -102,7 +102,7 @@ test('closure producers prove only the immutable scalar prefix, independently of
 	}
 });
 
-test('mutable, early, nested, hoisted and mixed captures retain their shared cells', () => {
+test('mutable, early and hoisted captures retain their shared cells', () => {
 	const { binary, functions, body } = compile(`
 		function mutable() { let n = 0; const callback = () => ++n; n++; return callback; }
 		function delayed(input: int) { const callback = () => n; const n = input; return callback; }
@@ -112,14 +112,16 @@ test('mutable, early, nested, hoisted and mixed captures retain their shared cel
 		const m = mutable(), d = delayed(4), n = nested(5), r = n(), h = hoisted(7), u = mixed(8);
 		console.log(m(), d(), r(), h(), u());
 	`);
-	for (const name of ['mutable', 'delayed', 'nested', 'hoisted', 'mixed']) {
+	for (const name of ['mutable', 'delayed', 'hoisted']) {
 		const code = body(name), closure = code.find(i => i.op === OP.CLOSURE);
 		assert.ok(code.some(i => i.op === OP.CELL), name);
 		assert.equal(closure.c >>> 16, 1, name);
 		const target = functions[closure.b];
 		assert.equal(binary.readUInt16LE(target.signature + 4), REP.DYN, name);
-		if (name !== 'nested') assert.ok(target.code.some(i => i.op === OP.CELL_GET), name);
+		assert.ok(target.code.some(i => i.op === OP.CELL_GET), name);
 	}
+	// A constant that is assigned before its closure exists is passed as a value.
+	for (const name of ['nested', 'mixed']) assert.ok(!body(name).some(i => i.op === OP.CELL), name);
 });
 
 test('async checks use the argument window and never become signature claims', () => {

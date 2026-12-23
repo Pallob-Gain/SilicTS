@@ -301,7 +301,7 @@ test('private constant views pass a live backing through nested direct calls and
 	assert.ok(has(OP.CALL, 'run').length);
 });
 
-test('replaceable, late and oversized views keep shared capture cells', t => {
+test('replaceable and late views keep shared capture cells', t => {
 	const has = check(t, `
 		let live = new Uint8Array([2]);
 		const large = new Uint8Array(257);
@@ -314,5 +314,6 @@ test('replaceable, late and oversized views keep shared capture cells', t => {
 		large[0] = 1;
 		console.log(read());
 	`, ['7 9', '16']);
-	assert.equal(has(OP.CELL_GET,'read').length, 3);
+	// The constant large view passes as a value, although its elements change.
+	assert.equal(has(OP.CELL_GET,'read').length, 2);
 });

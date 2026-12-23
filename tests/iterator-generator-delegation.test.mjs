@@ -237,7 +237,9 @@ test('escaping relays keep their own cursor and inline private ranges and plain 
 	assert.equal(f.get('resume').filter(op => op === OP.GENERATOR_RESUME).length, 2);
 	assert.ok(!f.get('consume').includes(OP.GENERATOR_CALL));
 	assert.ok(f.get('consume').includes(OP.POLL));
-	assert.ok(f.get('sync').includes(OP.CELL)); // Per-item callback captures.
+	// Each callback takes the constants of its item as values.
+	assert.ok(f.get('sync').includes(OP.CLOSURE));
+	assert.ok(!f.get('sync').includes(OP.CELL));
 	assert.ok(!f.get('adapted').includes(OP.INVOKE_METHOD));
 	// Two turns on every step and one on abrupt close without return().
 	assert.equal(f.get('adapted').filter(op => op === OP.AWAIT).length, 3);

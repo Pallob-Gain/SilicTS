@@ -86,6 +86,8 @@ layout_fields!(
     view_length,
     view_backing,
     view_data,
+    cell_offset,
+    cell_value,
     invocation_size,
     invocation_function,
     invocation_pc,
@@ -158,6 +160,9 @@ pub const fn abi10(pointer_bytes: u32, features: u32) -> Layout10 {
         view_length: 16,
         view_backing,
         view_data: view_backing + p,
+        // A slot with a captured variable points at its value.
+        cell_offset: p,
+        cell_value: 0,
         invocation_size: 8 + 8 * p,
         invocation_function: 0,
         invocation_pc: 4,
@@ -240,6 +245,8 @@ const _: () = {
     assert!(offset_of!(Payload<f64>, 1) == TARGET.number_offset as usize);
     assert!(offset_of!(Payload<bool>, 1) == TARGET.bool_offset as usize);
     assert!(offset_of!(Payload<crate::text::Str>, 1) == TARGET.string_offset as usize);
+    assert!(offset_of!(Payload<crate::variable::CellRef>, 1) == TARGET.cell_offset as usize);
+    assert!(crate::variable::VALUE_OFFSET == TARGET.cell_value as usize);
     assert!(offset_of!(Primitive, 1) == TARGET.primitive_kind as usize);
     assert!(offset_of!(Primitive, 2) == TARGET.primitive_bits as usize);
     assert!(size_of::<Bits>() == 8 && align_of::<Bits>() == 4);

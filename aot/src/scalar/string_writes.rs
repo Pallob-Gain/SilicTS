@@ -1,9 +1,10 @@
 // SilicTS fixed-package native string writes. Project license not selected.
-use super::{fast_status, strings, Function, Operation, Program};
+use super::{cells, fast_status, strings, Function, Operation, Program};
 use crate::values::{successors, writes};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use uvm_runtime::aot::{Constant, TYPED_ABI_VERSION};
+use uvm_runtime::kernel::layout::Layout10;
 
 #[derive(Default)]
 pub(super) struct Writes(BTreeMap<usize, Store>);
@@ -18,6 +19,8 @@ struct Store {
 enum Source {
     Constant { index: usize, len: usize },
     Slot(usize),
+    /// A captured variable that is a string on every path.
+    Variable(usize),
 }
 
 impl Writes {
@@ -56,7 +59,7 @@ impl Writes {
                 // particular a String MOVE can overwrite a dynamic root.
                 // Retain the checked helper for that case, for lent caller
                 // arguments and for transfers with special charge semantics.
-                if matches!(opcode, 0 | 3) && a >= f.arity {
+                if matches!(opcode, 0 | 3 | 38) && a >= f.arity {
                     let fresh = single_entry && pc >= loop_end && !used[a];
                     if fresh || string(a) {
                         let source = match opcode {
@@ -66,6 +69,7 @@ impl Writes {
                                 _ => None,
                             },
                             3 if c == 0 && a != b && string(b) => Some(Source::Slot(b)),
+                            38 if cells::string(f, b) => Some(Source::Variable(b)),
                             _ => None,
                         };
                         if let Some(source) = source {
@@ -81,15 +85,31 @@ impl Writes {
         plan
     }
 
-    pub(super) fn emit(&self, out: &mut String, pc: usize, xtensa: bool, next: &str) -> bool {
+    pub(super) fn emit(&self, out: &mut String, pc: usize, target: Layout10, next: &str) -> bool {
         let Some(store) = self.0.get(&pc) else { return false };
-        store.emit(out, &format!("str_store_{pc}"), xtensa, next);
+        store.emit(out, &format!("str_store_{pc}"), target, next);
         true
     }
 }
 
+/// Replace the text of a captured variable. Storage bounds cover the old
+/// text, so only a longer one needs the runtime. The caller emits its call.
+pub(super) fn assign(out: &mut String, f: &Function, pc: usize, cell: usize, value: usize, target: Layout10, next: &str) {
+    if !cells::string(f, cell) || f.verified_tags.get(value) != Some(&Some(3)) { return; }
+    let xtensa = target.pointer_bytes == 4;
+    let p = format!("str_assign_{pc}");
+    let base = cells::handle(out, &p, cell, target);
+    let source = strings::slot(out, &format!("{p}_src"), value, xtensa);
+    let source = strings::sref(out, &format!("{p}_src"), &source, xtensa);
+    writeln!(out, "  %{p}_done = call i32 @uvm_str_assign(ptr {base}, ptr {source})
+  %{p}_kept = icmp ne i32 %{p}_done, 0
+  br i1 %{p}_kept, label %{next}, label %{p}_longer
+{p}_longer:").unwrap();
+}
+
 impl Source {
-    fn reference(self, out: &mut String, label: &str, xtensa: bool) -> String {
+    fn reference(self, out: &mut String, label: &str, target: Layout10) -> String {
+        let xtensa = target.pointer_bytes == 4;
         let slot = match self {
             Self::Constant { index, .. } => {
                 writeln!(out, "  %{label}_pool = getelementptr %uvm_invocation, ptr %position, i32 0, i32 6
@@ -98,18 +118,19 @@ impl Source {
                 format!("%{label}_literal")
             }
             Self::Slot(index) => strings::slot(out, label, index, xtensa),
+            Self::Variable(index) => cells::handle(out, label, index, target),
         };
         strings::sref(out, label, &slot, xtensa)
     }
 }
 
 impl Store {
-    fn emit(&self, out: &mut String, p: &str, xtensa: bool, next: &str) {
-        let src = self.source.reference(out, &format!("{p}_src"), xtensa);
-        let dst = strings::slot(out, &format!("{p}_dst"), self.dst, xtensa);
+    fn emit(&self, out: &mut String, p: &str, target: Layout10, next: &str) {
+        let src = self.source.reference(out, &format!("{p}_src"), target);
+        let dst = strings::slot(out, &format!("{p}_dst"), self.dst, target.pointer_bytes == 4);
         let length = match self.source {
             Source::Constant { len, .. } => len.to_string(),
-            Source::Slot(_) => "-1".to_string(),
+            Source::Slot(_) | Source::Variable(_) => "-1".to_string(),
         };
         // CONST and MOVE have no collection point. Keep the original stage
         // check, PC and charge, and propagate an exact quota trap once.

@@ -1,5 +1,5 @@
 // SilicTS synchronous call-frame storage. Project license not selected.
-use super::{Result, Value};
+use super::{variable::CellRef, Result, Value};
 use std::rc::Rc;
 
 /// Retain only when the destination does not already own this identity.
@@ -17,7 +17,10 @@ pub(super) fn copy_owner(value: &Value, old: Option<&Value>) -> Option<Value> {
         };
     }
     match value {
-        Value::Cell(root) => retain!(Cell, root),
+        Value::Cell(root) => match old {
+            Some(Value::Cell(prior)) if CellRef::ptr_eq(root, prior) => None,
+            _ => Some(Value::Cell(root.clone())),
+        },
         Value::Object(root) => retain!(Object, root),
         Value::Array(root) => retain!(Array, root),
         Value::Buffer(root) => retain!(Buffer, root),
@@ -291,7 +294,7 @@ mod tests {
     #[test]
     fn async_child_private_ready_reuses_a_vacant_parent_arena() {
         use crate::async_state::SavedRegisters;
-        let cell = Rc::new(std::cell::RefCell::new(Value::Bool(true)));
+        let cell = crate::variable::CellRef::new(Value::Bool(true));
         let oversized = Registers::from(Vec::with_capacity(388));
         assert!(!oversized.can_recycle_for(54));
         let mut registers = Registers::from(Vec::with_capacity(63));
@@ -313,23 +316,23 @@ mod tests {
         assert!(matches!(&parent, SavedRegisters::Sparse { slots, .. } if slots.len() == 3));
         assert!(registers.can_recycle_for(54));
         registers.discard_packed();
-        assert_eq!(Rc::strong_count(&cell), 4);
+        assert_eq!(crate::variable::CellRef::strong_count(&cell), 4);
         let mut spare = registers.into_empty();
         assert_eq!(spare.capacity(), 63);
         let ptr = spare.as_ptr();
         let (mut child, bytes) = child.resume_into(&mut [], &mut spare).unwrap();
         assert_eq!((child.as_ptr(), child.len(), bytes), (ptr, 54, 5));
-        assert!(matches!(&child[0], Some(Value::Cell(v)) if Rc::ptr_eq(v, &cell)));
+        assert!(matches!(&child[0], Some(Value::Cell(v)) if crate::variable::CellRef::ptr_eq(v, &cell)));
         assert_eq!(child[34], Some(Value::Number(34.)));
         assert!(child[37].is_none() && child[53].is_none());
         child.clear();
-        assert_eq!(Rc::strong_count(&cell), 3);
+        assert_eq!(crate::variable::CellRef::strong_count(&cell), 3);
         let (parent, bytes) = parent.resume_into(&mut [(1, Value::Bool(false))], &mut child).unwrap();
         assert_eq!((parent.as_ptr(), parent.len(), bytes), (ptr, 9, 0));
-        assert_eq!(Rc::strong_count(&cell), 2);
+        assert_eq!(crate::variable::CellRef::strong_count(&cell), 2);
         assert!(matches!(parent[6], Some(Value::Number(x)) if x.to_bits() == (-0.0f64).to_bits()));
         drop(parent);
-        assert_eq!(Rc::strong_count(&cell), 1);
+        assert_eq!(crate::variable::CellRef::strong_count(&cell), 1);
     }
 
     #[test]
@@ -360,7 +363,7 @@ mod tests {
     #[cfg(panic = "unwind")]
     #[test]
     fn unwind_drops_all_active_frames_even_without_explicit_leave() {
-        let root = std::rc::Rc::new(std::cell::RefCell::new(Value::Null));
+        let root = crate::variable::CellRef::new(Value::Null);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut regs = Registers::from(vec![Some(Value::Cell(root.clone()))]);
             regs.enter(0..1, 5, false).unwrap();
@@ -368,12 +371,12 @@ mod tests {
             panic!("interrupt nested calls");
         }));
         assert!(result.is_err());
-        assert_eq!(std::rc::Rc::strong_count(&root), 1);
+        assert_eq!(crate::variable::CellRef::strong_count(&root), 1);
     }
 
     #[test]
     fn middle_window_lends_roots_through_nested_borrow_and_failure() {
-        let root = std::rc::Rc::new(std::cell::RefCell::new(Value::Null));
+        let root = crate::variable::CellRef::new(Value::Null);
         let mut regs = Registers::from(vec![Some(Value::Bool(false)), Some(Value::Cell(root.clone())),
             Some(Value::Number(17.)), Some(Value::Bool(true))]);
         assert!(regs.enter(1..3, usize::MAX, true).is_err());
@@ -382,38 +385,38 @@ mod tests {
         assert!(outer.borrows(1));
         assert!(!outer.borrows(2));
         let nested = regs.enter(0..1, 256, true).unwrap();
-        assert_eq!(std::rc::Rc::strong_count(&root), 2);
-        assert!(matches!(&regs[0], Some(Value::Cell(c)) if std::rc::Rc::ptr_eq(c, &root)));
+        assert_eq!(crate::variable::CellRef::strong_count(&root), 2);
+        assert!(matches!(&regs[0], Some(Value::Cell(c)) if crate::variable::CellRef::ptr_eq(c, &root)));
         regs.leave(nested);
         assert_eq!(regs[1], Some(Value::Number(17.)));
         regs.leave(outer);
         assert_eq!(regs[0], Some(Value::Bool(false)));
-        assert!(matches!(&regs[1], Some(Value::Cell(c)) if std::rc::Rc::ptr_eq(c, &root)));
+        assert!(matches!(&regs[1], Some(Value::Cell(c)) if crate::variable::CellRef::ptr_eq(c, &root)));
         assert_eq!(regs[2], Some(Value::Number(17.)));
         assert_eq!(regs[3], Some(Value::Bool(true)));
         drop(regs);
-        assert_eq!(std::rc::Rc::strong_count(&root), 1);
+        assert_eq!(crate::variable::CellRef::strong_count(&root), 1);
     }
 
     #[test]
     fn borrowed_suffix_keeps_one_root_across_nested_growth_and_exit() {
-        let cell = std::rc::Rc::new(std::cell::RefCell::new(Value::Null));
+        let cell = crate::variable::CellRef::new(Value::Null);
         let mut regs = Registers::from(vec![None, Some(Value::Cell(cell.clone()))]);
         let outer = regs.enter(1..2, 4, true).unwrap();
         assert_eq!(regs.slots.len(), 5);
-        assert_eq!(std::rc::Rc::strong_count(&cell), 2);
+        assert_eq!(crate::variable::CellRef::strong_count(&cell), 2);
         let inner = regs.enter(0..1, 256, false).unwrap();
-        assert_eq!(std::rc::Rc::strong_count(&cell), 3);
+        assert_eq!(crate::variable::CellRef::strong_count(&cell), 3);
         regs.leave(inner);
         regs.leave(outer);
         assert_eq!(regs.len(), 2);
-        assert!(matches!(&regs[1], Some(Value::Cell(v)) if std::rc::Rc::ptr_eq(v, &cell)));
-        assert_eq!(std::rc::Rc::strong_count(&cell), 2);
+        assert!(matches!(&regs[1], Some(Value::Cell(v)) if crate::variable::CellRef::ptr_eq(v, &cell)));
+        assert_eq!(crate::variable::CellRef::strong_count(&cell), 2);
     }
 
     #[test]
     fn callback_windows_reuse_capacity_and_preserve_a_borrowed_parent() {
-        let root = std::rc::Rc::new(std::cell::RefCell::new(Value::Number(17.)));
+        let root = crate::variable::CellRef::new(Value::Number(17.));
         let mut regs = Registers::from(vec![None, Some(Value::Cell(root.clone())), None]);
         let parent = regs.enter(1..2, 4, true).unwrap();
         assert!(regs.enter_callback(usize::MAX).is_err());
@@ -426,16 +429,16 @@ mod tests {
             frame[3] = source[0].clone();
             let (inner, source, frame) = regs.enter_callback(20).unwrap();
             frame[0] = source[3].clone();
-            assert_eq!(std::rc::Rc::strong_count(&root), 4);
+            assert_eq!(crate::variable::CellRef::strong_count(&root), 4);
             regs.leave(inner);
             regs.leave(caller);
-            assert_eq!(std::rc::Rc::strong_count(&root), 2);
+            assert_eq!(crate::variable::CellRef::strong_count(&root), 2);
             assert_eq!(regs.len(), 4);
             let ptr = regs.slots.as_ptr();
             assert_eq!(*allocation.get_or_insert(ptr), ptr);
         }
         regs.leave(parent);
-        assert!(matches!(&regs[1], Some(Value::Cell(c)) if std::rc::Rc::ptr_eq(c, &root)));
+        assert!(matches!(&regs[1], Some(Value::Cell(c)) if crate::variable::CellRef::ptr_eq(c, &root)));
     }
 
     #[test]

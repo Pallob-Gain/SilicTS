@@ -211,13 +211,32 @@ static void stores(void) {
 	assert(STORE(heap, ~0u, 1) == 0 && charge == 10 && owner->header.rc == 2);
 	check_join(&out, "hello", 5);
 	const uvm_sref same = small(text, 5, 5, hash);
-	assert(STORE(same, ~0u, 0) == 0 && charge == 10 && out.payload.word == heap.word);
+	assert(STORE(heap, ~0u, 0) == 0 && charge == 10 && owner->header.rc == 2);
+	// An equal text in another place replaces the reference at no charge.
+	reject_growth = 1;
+	assert(STORE(same, ~0u, 0) == 0 && charge == 10 && owner->header.rc == 1);
+	check_join(&out, "hello", 5);
+	reject_growth = 0;
 	const uvm_sref short_ref = small(text, 2, 2, uvm_fnv1a(SEED, text, 2));
 	reject_growth = 1;
 	assert(STORE(short_ref, ~0u, 0) == 0 && charge == 7 && owner->header.rc == 1);
 	assert(STORE(heap, ~0u, 0) == 2 && charge == 7 && owner->header.rc == 1);
 	check_join(&out, "he", 2);
+	// A text needs the runtime only if it is longer than the one it replaces.
+	const uvm_sref other = small(text + 3, 2, 2, uvm_fnv1a(SEED, text + 3, 2));
+	const uvm_sref empty = small(text, 0, 0, SEED);
+	const uvm_sref longer = small(text, 3, 3, uvm_fnv1a(SEED, text, 3));
+	assert(STORE(other, 2, 0) == 0 && charge == 7);
+	check_join(&out, "lo", 2);
+	assert(STORE(longer, 3, 0) == 2 && charge == 7);
+	check_join(&out, "lo", 2);
+	assert(uvm_str_store(&charge, &charge, (uint8_t *)&out, &out.payload, ~0u, 0) == 0 && charge == 7);
+	assert(STORE(empty, 0, 0) == 0 && charge == 5);
+	check_join(&out, "", 0);
 	reject_growth = 0;
+	assert(STORE(longer, ~0u, 0) == 0 && charge == 8);
+	check_join(&out, "hel", 3);
+	assert(STORE(short_ref, ~0u, 0) == 0 && charge == 7);
 	assert(STORE(heap, ~0u, 0) == 0 && charge == 10 && owner->header.rc == 2);
 	uvm_sref_release(&heap);
 	charge -= 5;
@@ -227,6 +246,21 @@ static void stores(void) {
 	check_join(&out, "gamma", 5);
 	assert(literal.header.rc == UVM_IMMORTAL);
 #undef STORE
+	uvm_sref second = record(text, 5, 5, hash, 0);
+	owner = (uvm_str *)second.word;
+	assert(uvm_str_assign((uint8_t *)&out, &second) == 1 && owner->header.rc == 2);
+	check_join(&out, "hello", 5);
+	assert(uvm_str_assign((uint8_t *)&out, &out.payload) == 1 && owner->header.rc == 2);
+	assert(uvm_str_assign((uint8_t *)&out, &short_ref) == 1 && owner->header.rc == 1);
+	check_join(&out, "he", 2);
+	assert(uvm_str_assign((uint8_t *)&out, &second) == 0 && owner->header.rc == 1);
+	check_join(&out, "he", 2);
+	expected_free = owner;
+	expected_flags = owner->header.flags;
+	uvm_sref_release(&second);
+	assert(!expected_free);
+	out.tag = 16;
+	assert(uvm_str_assign((uint8_t *)&out, &short_ref) == 0 && out.tag == 16);
 }
 
 static void additions(void) {

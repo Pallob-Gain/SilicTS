@@ -1550,25 +1550,41 @@ impl Machine<'_> {
             Value::PrimitiveList(list) if want & aot::OPEN_LANES != 0 => list.read_window(want & 0xff)
                 .map_or(aot::OpenElement::NONE, |(address, length)| aot::OpenElement { address: address.cast_mut(), length }),
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
-            Value::Heap(record) if want & aot::OPEN_LANES == 0 => {
-                let Some(Value::RecordLayout(layout)) = self.constants.get(want as usize & 0xffff) else {
-                    return aot::OpenElement::NONE;
-                };
-                let address = record.view(layout, want as usize >> 16).unwrap_or(std::ptr::null_mut());
+            Value::Heap(_) | Value::Object(_) if want & aot::OPEN_LANES == 0 => {
+                let address = self.record_body(value, want).unwrap_or(std::ptr::null_mut());
                 aot::OpenElement { address, length: 0 }
             }
             _ => aot::OpenElement::NONE,
         }
     }
 
-    // The register owns the record, so its body outlives every operation
-    // which leaves this slot alone. See uvm_aot_record_view.
+    // The register owns the record, so a sealed body outlives every operation
+    // which leaves this slot alone. An ordinary object can replace its body
+    // at any write of a property. `open` states that the caller drops the
+    // address there. See uvm_aot_record_view.
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     #[inline]
-    pub(super) fn record_view(&self, receiver: usize, layout: usize, fields: usize) -> Option<*mut u8> {
-        let Some(Some(Value::Heap(record))) = self.registers.get(receiver) else { return None };
-        let Value::RecordLayout(layout) = self.constants.get(layout)? else { return None };
-        record.view(layout, fields)
+    pub(super) fn record_view(&self, receiver: usize, want: u32) -> Option<*mut u8> {
+        self.record_body(self.registers.get(receiver)?.as_ref()?, want)
+    }
+
+    /// The fields of a record with the layout that `want` names. Its bits are
+    /// the layout constant, the number of fields to compare and RECORD_VIEW_OPEN.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    #[inline]
+    fn record_body(&self, record: &Value, want: u32) -> Option<*mut u8> {
+        use crate::object_shapes::Properties;
+        let Value::RecordLayout(layout) = self.constants.get(want as usize & 0xffff)? else { return None };
+        let fields = (want >> 16 & 0xff) as usize;
+        match record {
+            Value::Heap(record) => record.view(layout, fields),
+            Value::Object(object) if want & aot::RECORD_VIEW_OPEN != 0 => match &mut object.try_borrow_mut().ok()?.properties {
+                Properties::Packed(body) => body.view(layout, fields),
+                Properties::Mixed(body) => body.view(layout, fields),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     // A successful lease is scoped to a native region with an invariant
@@ -4125,7 +4141,7 @@ fn immediate_callback_input(value: &Value) -> Option<Value> {
         Value::Number(n) => Value::Number(*n),
         Value::Bool(b) => Value::Bool(*b),
         Value::Primitive(k, bits) => Value::Primitive(*k, *bits),
-        Value::Cell(cell) => Value::Cell(Rc::clone(cell)),
+        Value::Cell(cell) => Value::Cell(cell.clone()),
         _ => return None,
     })
 }
@@ -4824,24 +4840,24 @@ mod accounting_tests {
             for hint in [aot::MOVE_LAST_LEAF, aot::MOVE_LAST_STRING] {
                 let mut native = NativeState::default();
                 with_function(&mut native, &[], &[], &functions, |m| {
-                    let root = Rc::new(std::cell::RefCell::new(Value::Number(1.)));
+                    let root = crate::variable::CellRef::new(Value::Number(1.));
                     let held = Value::String("held".into());
                     m.assign(first, Value::Cell(root.clone())).unwrap();
                     m.assign(first + 1, held.clone()).unwrap();
                     let window = aot::BORROW_SUFFIX | (2 << 16) | first;
                     m.push_frame(1, 0, window).unwrap();
-                    assert_eq!(Rc::strong_count(&root), 2);
+                    assert_eq!(crate::variable::CellRef::strong_count(&root), 2);
                     assert_eq!(m.perform::<3>(2, 1, hint), OK);
                     assert_eq!(m.registers[1].as_ref(), Some(&held));
                     assert_eq!(m.invocation.register_strings, 8);
                     assert_eq!(m.return_value(0), OK);
                     assert_eq!(m.finish_call(OK), OK);
-                    assert_eq!(Rc::strong_count(&root), 3);
+                    assert_eq!(crate::variable::CellRef::strong_count(&root), 3);
                     assert_eq!(m.registers[first + 1].as_ref(), Some(&held));
                     m.push_frame(1, first, window).unwrap();
                     assert_eq!(m.return_value(1), OK);
                     assert_eq!(m.finish_call(OK), OK);
-                    assert_eq!(Rc::strong_count(&root), 2);
+                    assert_eq!(crate::variable::CellRef::strong_count(&root), 2);
                     assert_eq!(m.registers[first].as_ref(), Some(&held));
                     assert_eq!((m.invocation.register_strings, m.suspended_strings), (8, 0));
                     *m.live_strings = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes() - 16;
@@ -5253,22 +5269,22 @@ mod accounting_tests {
         child.arity = 2;
         let functions = [function(vec![instruction(16, 0, 0, 0)], 16), child];
         let mut native = NativeState::default();
-        let root = Rc::new(std::cell::RefCell::new(Value::Number(1.)));
+        let root = crate::variable::CellRef::new(Value::Number(1.));
         with_function(&mut native, &[], &[], &functions, |m| {
             m.assign(14, Value::Cell(root.clone())).unwrap();
             m.assign(15, Value::String("held".into())).unwrap();
             let window = aot::BORROW_SUFFIX | (2 << 16) | 14;
             m.push_frame(1, 14, window).unwrap();
-            assert_eq!(Rc::strong_count(&root), 2);
+            assert_eq!(crate::variable::CellRef::strong_count(&root), 2);
             assert_eq!((m.invocation.register_strings, m.suspended_strings), (4, 4));
             assert_eq!(m.throw_value(1), THROWN);
             assert_eq!(m.finish_call(THROWN), THROWN);
             assert_eq!(m.catch_value(2), OK);
             assert_eq!((m.invocation.register_strings, m.suspended_strings), (8, 0));
-            assert!(matches!(&m.registers[14], Some(Value::Cell(c)) if Rc::ptr_eq(c, &root)));
+            assert!(matches!(&m.registers[14], Some(Value::Cell(c)) if crate::variable::CellRef::ptr_eq(c, &root)));
             assert_eq!(m.registers[15], Some(Value::String("held".into())));
         });
-        assert_eq!(Rc::strong_count(&root), 1);
+        assert_eq!(crate::variable::CellRef::strong_count(&root), 1);
     }
 
     #[test]
@@ -5289,13 +5305,13 @@ mod accounting_tests {
         too_large.registers = usize::MAX;
         let functions = [function(vec![ret()], 16), sync, child, too_large];
         let mut native = NativeState::default();
-        let root = Rc::new(std::cell::RefCell::new(Value::Number(1.)));
+        let root = crate::variable::CellRef::new(Value::Number(1.));
         with_function(&mut native, &[], &[], &functions, |m| {
             m.assign(0, Value::Cell(root.clone())).unwrap();
             m.assign(1, Value::String("held".into())).unwrap();
             assert_eq!(m.push_frame(3, 0, args).unwrap_err(), "call frame allocation failed");
             assert_eq!((m.call_depth(), m.registers.len(), m.invocation.register_strings), (1, 16, 4));
-            assert_eq!(Rc::strong_count(&root), 2);
+            assert_eq!(crate::variable::CellRef::strong_count(&root), 2);
 
             m.push_frame(1, 0, args).unwrap();
             let values = m.registers[..2].iter().flatten().cloned().collect();
@@ -5306,13 +5322,13 @@ mod accounting_tests {
             assert_eq!(m.catch_value(2), OK);
             assert_eq!((m.call_depth(), m.registers.len(), m.suspended_strings), (1, 16, 0));
             assert_eq!(m.invocation.register_strings, 8);
-            assert!(matches!(&m.registers[0], Some(Value::Cell(c)) if Rc::ptr_eq(c, &root)));
+            assert!(matches!(&m.registers[0], Some(Value::Cell(c)) if crate::variable::CellRef::ptr_eq(c, &root)));
             let task = m.native.asynchronous.tasks.pop_front().unwrap();
             let saved = task.registers.restore().unwrap();
             assert_eq!(saved.len(), 3);
-            assert!(matches!(&saved[0], Some(Value::Cell(c)) if Rc::ptr_eq(c, &root)));
+            assert!(matches!(&saved[0], Some(Value::Cell(c)) if crate::variable::CellRef::ptr_eq(c, &root)));
         });
-        assert_eq!(Rc::strong_count(&root), 1);
+        assert_eq!(crate::variable::CellRef::strong_count(&root), 1);
     }
 
     #[test]
@@ -6367,13 +6383,17 @@ mod accounting_tests {
             let lanes = machine.registers[4].clone().unwrap();
             let fields = [Some(word(6, 1)), Some(word(9, 0))];
             let record = machine.native.values.new_struct(&layout, &Value::Undefined, &fields, 0).unwrap();
-            let priors = [lanes.clone(), record.clone(), machine.native.values.new_array(Vec::new(), 0).unwrap()];
-            let items = vec![Some(lanes), Some(record), Some(Value::String("text".into())), None];
+            // An ordinary object can have the same fields. Only an open view admits it.
+            let plain = machine.native.values.new_struct(&layout, &Value::Null, &fields, 0).unwrap();
+            assert!(matches!((&record, &plain), (Value::Heap(_), Value::Object(_))));
+            const OPEN: u32 = 2 << 16 | aot::RECORD_VIEW_OPEN;
+            let priors = [lanes.clone(), record.clone(), plain.clone(), machine.native.values.new_array(Vec::new(), 0).unwrap()];
+            let items = vec![Some(lanes), Some(record), Some(Value::String("text".into())), None, Some(plain)];
             let list = machine.native.values.new_array(items, 0).unwrap();
             machine.assign(0, list).unwrap();
             let mut out = aot::OpenElement { address: std::ptr::null_mut(), length: 1 };
-            for index in [0u32, 1, 2, 3, 4, u32::MAX, 1 << 31] {
-                for (kind, prior) in [5u8, 6].into_iter().flat_map(|kind| (0..5).map(move |prior| (kind, prior))) {
+            for index in [0u32, 1, 2, 3, 4, 5, u32::MAX, 1 << 31] {
+                for (kind, prior) in [5u8, 6].into_iter().flat_map(|kind| (0..6).map(move |prior| (kind, prior))) {
                     // The slot is empty, holds text or a reference, or the element itself.
                     let prior = match prior {
                         0 => Value::Undefined,
@@ -6387,7 +6407,7 @@ mod accounting_tests {
                     let status = machine.perform::<81>(2, 0, 1);
                     let failure = machine.error.take();
                     let charge = machine.invocation.register_strings as isize - before as isize;
-                    for want in [0, 2 << 16, aot::OPEN_LANES | 6, aot::OPEN_LANES | 9, aot::OPEN_LANES | 10] {
+                    for want in [0, 2 << 16, OPEN, aot::OPEN_LANES | 6, aot::OPEN_LANES | 9, aot::OPEN_LANES | 10] {
                         machine.assign(3, prior.clone()).unwrap();
                         let before = machine.invocation.register_strings;
                         let flag = if kind == 5 { aot::OPEN_UNSIGNED } else { 0 };
@@ -6399,7 +6419,10 @@ mod accounting_tests {
                             _ => 0,
                         };
                         assert_eq!(out.length, found);
-                        assert_eq!(out.address.is_null(), found == 0 && (index, want) != (1, 2 << 16), "{index} {want}");
+                        let record = matches!((index, want), (1, 0x2_0000 | OPEN) | (4, OPEN));
+                        assert_eq!(out.address.is_null(), found == 0 && !record, "{index} {want}");
+                        // The address is the one a separate view gives.
+                        if record { assert_eq!(machine.record_view(3, want), Some(out.address)); }
                         assert_eq!(machine.invocation.register_strings as isize - before as isize, charge);
                         // A trap stores nothing. Any other result is the same value.
                         assert_eq!(machine.registers[3], machine.registers[2]);

@@ -40,7 +40,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
     use std::sync::OnceLock;
     let conservative = (PositionEffect::Reads, StorageEffect::NonNeutral);
     if matches!(name, "uvm_kernel_alloc_str" | "uvm_kernel_free" |
-        "uvm_str_store" | "uvm_sref_retain" | "uvm_sref_release" | "uvm_str_add" | "uvm_str_integer" |
+        "uvm_str_store" | "uvm_str_assign" | "uvm_sref_retain" | "uvm_sref_release" | "uvm_str_add" | "uvm_str_integer" |
         "uvm_str_at" | "uvm_str_code" | "uvm_str_next" |
         "uvm_sview_of" | "uvm_fnv1a" | "uvm_sview_eq_bytes" | "uvm_str_eq" | "uvm_str_eq_lit") {
         return Some(conservative);
@@ -1206,6 +1206,7 @@ fn emit_llvm_reporting(
         out.push_str("declare void @uvm_sref_retain(ptr)\ndeclare void @uvm_sref_release(ptr)\n");
         out.push_str("declare void @llvm.memcpy.p0.p0.i32(ptr, ptr, i32, i1 immarg)\n");
         out.push_str("declare i32 @uvm_str_store(ptr, ptr, ptr, ptr, i32, i32)\n");
+        out.push_str("declare i32 @uvm_str_assign(ptr, ptr)\n");
         out.push_str("declare i32 @uvm_str_add(ptr, ptr, ptr, ptr, ptr, i32)\n");
         out.push_str("declare i32 @uvm_str_integer(ptr, ptr, ptr, ptr, i32)\n");
         out.push_str("declare i32 @uvm_str_at(ptr, ptr, ptr, ptr, i32)\ndeclare i32 @uvm_str_code(ptr, ptr, ptr, i32)\n");

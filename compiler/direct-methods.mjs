@@ -5,6 +5,7 @@ import { closedCalls } from './closed-calls.mjs';
 import { assignedReceiver, receiverChoice, MAX_RECEIVER_TABLES } from './class-choices.mjs';
 import { parameterChoices, reserveClassDispatch } from './receiver-tables.mjs';
 import { classTags } from './class-tags.mjs';
+import { ownMethods } from './own-methods.mjs';
 
 const has = (node, kind) => node.modifiers?.some(m => m.kind === kind);
 const decorated = node => ts.canHaveDecorators(node) && ts.getDecorators(node)?.length;
@@ -405,6 +406,7 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 		literals.set(expr, ok);
 		return ok;
 	}
+	const ownMember = ownMethods(compiler, records, declaration, layout, numericKeyProducer);
 	let arbitraryKeys = false, numericKeys = false;
 	function writeKey(key) {
 		// A selector's declared literal type can disagree with its value
@@ -442,7 +444,7 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 			const members = name && !ts.isOptionalChain(node) && (base ? superMethods(node.expression) : origin(node.expression));
 			const assigned = name && !base && !ts.isOptionalChain(node) && !members?.has(name) && assignedChoice(node, name);
 			const member = name && !ts.isOptionalChain(node) &&
-				(members?.get(name) ?? assigned?.common ?? (!base && guarded(node.expression, name, members)));
+				(members?.get(name) ?? ownMember(node) ?? assigned?.common ?? (!base && guarded(node.expression, name, members)));
 			// A proven setter call cannot install an own field. All writes
 			// through unknown views still invalidate the key for everyone.
 			const assigning = ts.isAssignmentTarget(target);

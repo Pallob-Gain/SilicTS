@@ -171,14 +171,14 @@ test('reused local arrows lift immutable scalars and forward live cells to one c
 		assert.ok(body(name).some(i => i.op === OP.CLOSURE), name);
 		assert.ok(body(name).some(i => i.op === OP.INVOKE), name);
 	}
-	for (const [name, sites, arity] of [['convert',1,2], ['mixed',3,3]]) {
+	for (const [name, sites, arity] of [['mixed',3,3]]) {
 		assert.ok(body(name).some(i => i.op === OP.CELL), name);
 		assert.ok(!body(name).some(i => [OP.CLOSURE, OP.INVOKE].includes(i.op)), name);
 		const calls = body(name).filter(i => i.op === OP.CALL);
 		assert.equal(calls.length, sites);
 		assert.ok(calls.every(i => (i.c >>> 16) === arity), name);
 	}
-	for (const [name, sites, arity] of [['costly',1,2], ['broad',3,2], ['shadow',1,4]]) {
+	for (const [name, sites, arity] of [['convert',1,2], ['costly',1,2], ['broad',3,2], ['shadow',1,4]]) {
 		assert.ok(!body(name).some(i => [OP.CELL, OP.CLOSURE, OP.INVOKE].includes(i.op)), name);
 		const calls = body(name).filter(i => i.op === OP.CALL);
 		assert.equal(calls.length, sites);
@@ -208,7 +208,10 @@ test('direct cell prefixes preserve argument mutations, secondary observers and 
 	assert.equal(code.filter(i => i.op === OP.CLOSURE).length, 1);
 	const calls = code.filter(i => i.op === OP.CALL);
 	assert.equal(calls.length, 3);
-	assert.ok(calls.every(i => (i.c >>> 16) === 3));
+	// Both variables change after the closures exist, so they stay in cells.
+	assert.equal(code.filter(i => i.op === OP.CELL).length, 2);
+	// The high bit marks the unused scalar result of the last call.
+	assert.ok(calls.every(i => (i.c >>> 16 & 0x7fff) === 3));
 	await check(t, binary, 'caught 6 12 12', '9');
 });
 
