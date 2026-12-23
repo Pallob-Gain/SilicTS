@@ -148,6 +148,7 @@ test('an open edge, accessor, dynamic key or leaked alias invalidates the whole 
 	};
 	checked(source);
 	checked(source.replace('square(b)', 'square(a)').replace('const a={x:f64(2)};', 'const a={x:f64(2)}; const escaped=new Set<P>([a]); console.log(escaped.size);'));
+	checked(source.replace('square(b)', 'square(a)').replace('const a={x:f64(2)};', 'const a={x:f64(2)}; const escaped=JSON.stringify([a]);'));
 	checked(source.replace('square(b)', 'square(a)').replace('const a={x:f64(2)};',
 		"const a:{x:f64;[k:string]:f64}={x:2}; const key:string='x'; a[key]=7;"));
 	await compareTyped(t, source, ['getter','4 16'], () => {});
