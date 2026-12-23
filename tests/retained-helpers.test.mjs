@@ -230,7 +230,11 @@ test('an own data field on one root cannot substitute for a getter on another ro
 	run();
 	`, ['get','115']);
 	assert.ok(names.some(name => name.startsWith('Hidden_extra_')));
-	assert.equal(count('run', OP.CALL), 2);
+	// The loop tests the class for the call and for instanceof, and holds both
+	// bodies. One reads the field and the other contains the getter with its log.
+	assert.equal(count('run', OP.VALUE_OP, VALUE.CLASS_TAG), 2);
+	assert.equal(count('run', OP.CALL), 0);
+	assert.equal(count('run', OP.LOG), 2);
 });
 
 test('equal private spellings on separate roots retain their original brands', async t => {

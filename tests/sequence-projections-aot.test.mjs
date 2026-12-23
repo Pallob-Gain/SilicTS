@@ -37,5 +37,6 @@ test('numeric cursors preserve division, remainder and unary minus across privat
 		assert.equal(ir.match(/call ptr @uvm_aot_table_rows\(/g).length, 2);
 		assert.match(ir, /fdiv double/);
 		assert.match(ir, /frem double/);
-		assert.match(ir, /fneg double %item_\d+_0/);
+		// The value passes one check of its kind before the native negation.
+		assert.match(ir, /fneg double %(?:item_\d+_0|left_\d+)/);
 	}));
