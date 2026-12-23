@@ -113,6 +113,22 @@ test('a union of literals stores all its values in one type', t => compareTyped(
 	each((gain: Gain) => { console.log(String(gain === 5) + gain); });
 `, ['2.5 0.25 2.5 0.25 2.5 5 2.5 2.5', 'true false 2.5 5.25 true', 'true5', 'false0.5'], () => {}));
 
+test('a new record takes the numbers of the union member that its other fields select', t => compareTyped(t, `
+	type Level = { kind: 'step'; at: int } | { kind: 'ratio' | 'rate'; at: f64; list?: f64[] };
+	const on: boolean = [1].length > 0, step: { kind: 'step'; at: int } = { kind: 'step', at: 3 };
+	const half = (x: Level): f64 => x.kind === 'step' ? x.at / 2 : x.at / 2;
+	const written: Level = { kind: 'ratio' as const, at: 5 }, chosen = (): Level => ({ kind: on ? 'ratio' : 'rate', at: 5 });
+	const base = { kind: 'rate' as const }, copied: Level = { ...base, at: 5 }, whole: Level = { kind: 'step' as const, at: 5 };
+	console.log(half(written), half(chosen()), half(copied), half(whole), half({ kind: 'rate' as const, at: 7, list: [1] }));
+	for (const x of [step, { kind: 'ratio' as const, at: 0.5 }]) console.log(x.kind, half(x.kind === 'step' ? x : { kind: x.kind, at: x.at }));
+	const other = on ? { kind: 'rate' as const, at: 0.5 } : step;
+	console.log(other.at);
+	// The type of any other field can select the member too.
+	type Named = { at: int; name: string } | { at: f64; name: boolean };
+	const named: Named[] = [{ at: 5, name: 'a' }, { at: 5, name: on }];
+	for (const x of named) if (typeof x.name === 'string') console.log(x.at / 2); else console.log(x.at / 2);
+`, ['2.5 2.5 2.5 2 3.5', 'step 1', 'ratio 0.25', '0.5', '2', '2.5'], () => {}));
+
 test('a literal switch value needs one floating type for its cases', () => {
 	assert.throws(() => compileSource("const f = (x: f32, y: f64): string => { switch (0.1) { case x: return 'x'; case y: return 'y'; default: return ''; } }; console.log(f(0.1, 0.1));",
 		{ fileName: 'main.ts' }), /The cases have different floating types/);

@@ -54,7 +54,32 @@ export function machineExpressions(validator, declarations, options) {
 	let solved = false;
 	const typeAt = node => presentType(checker, node);
 	const symbolOf = node => types.symbol(node);
-	const contextOf = node => contextualType(checker, node);
+	const contextOf = node => {
+		const type = contextualType(checker, node);
+		return type?.isUnion() ? chosenContext(node) ?? type : type;
+	};
+	// TypeScript selects the member of a union by { kind: 'on', level: 1 }, but
+	// not by { kind: 'on' as const, level: 1 } or by the names of its fields.
+	function chosenContext(node) {
+		const { parent } = node, field = ts.isPropertyAssignment(parent) && patternKey(parent.name);
+		if (ts.isParenthesizedExpression(parent) || ts.isConditionalExpression(parent) && parent.condition !== node) return chosenContext(parent);
+		if (field === false || field === undefined) {
+			const owner = ts.isArrayLiteralExpression(parent) && chosenContext(parent), type = owner && checker.getNonNullableType(owner);
+			return !type ? undefined : checker.isTupleType(type) ? checker.getTypeArguments(type)[parent.elements.indexOf(node)] : indexType(type);
+		}
+		const literal = parent.parent, owner = contextOf(literal), members = owner ? objectParts(owner) : [], own = members.length && typeAt(literal);
+		if (!own) return;
+		const slotOf = (type, name) => {
+			const slot = checker.getPropertyOfType(type, name);
+			return slot ? checker.getTypeOfSymbol(slot) : checker.getIndexTypeOfType(type, ts.IndexKind.String);
+		};
+		const chosen = members.filter(member => own.getProperties().every(({ name }) => {
+			const given = slotOf(own, name), slot = slotOf(member, name);
+			return slot && (name === field || hidesNumber(given) || checker.isTypeAssignableTo(given, slot));
+		}) && member.getProperties().every(item => item.flags & ts.SymbolFlags.Optional || checker.getPropertyOfType(own, item.name)));
+		if (!chosen.length || chosen.length === members.length && owner === contextualType(checker, literal)) return;
+		return checker.getUnionType(chosen.map(member => slotOf(member, field)));
+	}
 	const isCollection = type => ['Map', 'ReadonlyMap', 'Set', 'ReadonlySet', 'MapIterator', 'SetIterator'].some(name => builtins?.isType(type, name));
 	const isProtocol = type => ['Generator', 'Iterable', 'IterableIterator', 'Iterator', 'IteratorObject', 'IterableCursor'].some(name => builtins?.isType(type, name));
 	const isMap = type => builtins?.isType(type, 'Map') || builtins?.isType(type, 'ReadonlyMap');
