@@ -161,8 +161,18 @@ test('a new container takes the numeric type of the container beside it', t => c
 		console.log(w.a[0] / 2, x.a[0] / 2, y[0][0] / 2, z.a[0] / 2, (o[1].a ?? [])[0].b / 2, o[2].a === null, (u.a ?? [])[0].b / 2);
 	}
 	present();
+	// The other value can be a part of a declared list, record or collection.
+	function parts(l: Map<string, f64>[], g: Map<string, Set<f64>>, o: { m: Map<string, f64> }[]): void {
+		const m = l[0], [n] = l, one = new Map([['k', 5]]), made = m.size ? m : new Map([['k', 5]]);
+		console.log(read([m, new Map([['k', 5]])][1]), read([new Map([['k', 5]]), l[0]][0]), read(made), read(n.size ? n : new Map([['k', 5]])), one.get('k')! / 2);
+		for (const x of l) console.log(read([x, new Map([['k', 5]])][1]), read(l.map(y => y.size ? y : new Map([['k', 5]]))[0]));
+		for (const { m } of o) console.log(read([m, new Map([['k', 5]])][1]));
+		for (const x of g.get('a') ?? new Set([5])) console.log(x / 2);
+		const s: Set<f64> = (on ? undefined : new Set([5]))!; for (const x of s) console.log(x / 2);
+	}
+	parts([new Map()], new Map(), [{ m: new Map() }]);
 	run().catch((error: Error) => console.log(error.message));
-`, ['2 3.5 2 4 2.5 true 1.5', '0.5 0.5 0.5 0.5 0.5', '0.5 0.5 0.5 0.5', '0.5', '0 0.5', '0.5 1.5'], () => {}));
+`, ['2 3.5 2 4 2.5 true 1.5', '2.5 2.5 2.5 2.5 2', '2.5 2.5', '2.5', '2.5', '2.5', '0.5 0.5 0.5 0.5 0.5', '0.5 0.5 0.5 0.5', '0.5', '0 0.5', '0.5 1.5'], () => {}));
 
 test('a nested collection finds the exact type of every number inside it', t => compareTyped(t, `
 	const d: f64 = 0.1;

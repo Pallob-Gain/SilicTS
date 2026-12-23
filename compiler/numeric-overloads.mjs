@@ -446,14 +446,36 @@ function writtenContext(node, tools) {
 // other elements of [a, b] and the other results of a function. The path of
 // { totals: new Map() } leads to the same slot in each of them.
 function writtenBeside(node, tools) {
-	const { checker, alternatives } = tools;
+	const { checker, alternatives } = tools, seen = new Set();
+	// Whether a written type names the numbers of a value. This can be the type
+	// of the list, record or collection that the program reads the value from.
 	const isWritten = value => {
+		value = ts.skipOuterExpressions(value, ts.OuterExpressionKinds.Parentheses | ts.OuterExpressionKinds.NonNullAssertions);
 		if (ts.isCallExpression(value) || ts.isNewExpression(value)) {
 			if (value.typeArguments) return true;
-			const { type, typeParameters } = checker.getResolvedSignature(value)?.declaration ?? {};
-			return type && !typeParameters && ts.isIdentifier(value.expression);
+			const { type, typeParameters } = checker.getResolvedSignature(value)?.declaration ?? {}, { expression } = value;
+			return !!type && !typeParameters && (ts.isIdentifier(expression) || ts.isPropertyAccessExpression(expression) && isWritten(expression.expression));
 		}
-		return !!tools.symbolOf(value)?.valueDeclaration?.type;
+		if (ts.isElementAccessExpression(value)) return isWritten(value.expression);
+		const decl = tools.symbolOf(value)?.valueDeclaration;
+		return !!decl && isDeclared(decl);
+	};
+	const isDeclared = decl => {
+		if (decl.type || seen.has(decl)) return !!decl.type;
+		seen.add(decl);
+		if (ts.isBindingElement(decl)) return !decl.initializer && isDeclared(decl.parent.parent);
+		if (ts.isShorthandPropertyAssignment(decl)) decl = checker.getShorthandAssignmentValueSymbol(decl)?.valueDeclaration ?? decl;
+		if (decl.type) return true;
+		const loop = ts.isVariableDeclaration(decl) && ts.isForOfStatement(decl.parent.parent) && decl.parent.parent;
+		return loop ? isWritten(loop.expression) : decl.initializer ? isWritten(decl.initializer) : ts.isParameter(decl) && receivesElement(decl);
+	};
+	// The x of list.map(x => ...) is an element of the list.
+	const receivesElement = ({ parent: fn, name }) => {
+		const call = fn.parent, method = ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression) && call.expression;
+		const declaration = method && checker.getResolvedSignature(call)?.declaration, type = declaration?.parameters?.[call.arguments.indexOf(fn)]?.type;
+		const slot = type && ts.isFunctionTypeNode(type) && type.parameters.filter(item => item.name.text !== 'this')[fn.parameters.findIndex(item => item.name === name)]?.type;
+		// reduce<U> gives its first parameter the type of another value.
+		return !!slot && ts.isTypeReferenceNode(slot) && !declaration.typeParameters?.some(item => item.name.text === slot.typeName.text) && isWritten(method.expression);
 	};
 	function find(value, path) {
 		if (ts.isSpreadElement(value)) return find(value.expression, ['*', ...path]);
@@ -485,7 +507,7 @@ function writtenBeside(node, tools) {
 		else if (ts.isReturnStatement(parent) || ts.isArrowFunction(parent)) {
 			values = numericReturns(ts.findAncestor(parent, ts.isFunctionLike).body);
 			last = true;
-		} else if (!ts.isParenthesizedExpression(parent) && !ts.isObjectLiteralExpression(parent)) return;
+		} else if (!ts.isParenthesizedExpression(parent) && !ts.isNonNullExpression(parent) && !ts.isObjectLiteralExpression(parent)) return;
 		for (const value of values) {
 			const found = value !== at && find(value, path);
 			if (found) return found;
@@ -509,8 +531,8 @@ function placeContext(node, tools) {
 	if (!type) return;
 	for (;;) {
 		const { parent } = node;
-		if (ts.isParenthesizedExpression(parent) || ts.isArrayLiteralExpression(parent) || ts.isObjectLiteralExpression(parent) ||
-			ts.isPropertyAssignment(parent) || ts.isConditionalExpression(parent) && parent.condition !== node ||
+		if (ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent) || ts.isArrayLiteralExpression(parent) ||
+			ts.isObjectLiteralExpression(parent) || ts.isPropertyAssignment(parent) || ts.isConditionalExpression(parent) && parent.condition !== node ||
 			isChoice(parent, node)) node = parent;
 		else if (ts.isVariableDeclaration(parent) || ts.isPropertyDeclaration(parent) || ts.isParameter(parent) ||
 			ts.isAsExpression(parent) || ts.isSatisfiesExpression(parent)) return parent.type && !ts.isConstTypeReference(parent.type) ? type : undefined;
