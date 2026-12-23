@@ -25,8 +25,11 @@ const key = node => node.kind + ':' + node.pos + ':' + node.end;
 const isUpdate = node => (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
 	(node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken);
 const isAssignment = node => ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind);
-const isRead = node => ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) ||
-	ts.isCallExpression(node) || ts.isAwaitExpression(node) || ts.isYieldExpression(node) || ts.isArrayLiteralExpression(node);
+// The name of a tag is an expression in the syntax tree. It holds no number, and
+// a question for the type of <p> would leave an error in the checker.
+const isTag = node => (ts.isJsxOpeningElement(node.parent) || ts.isJsxClosingElement(node.parent) || ts.isJsxSelfClosingElement(node.parent)) && node.parent.tagName === node;
+const isRead = node => (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) ||
+	ts.isCallExpression(node) || ts.isAwaitExpression(node) || ts.isYieldExpression(node) || ts.isArrayLiteralExpression(node)) && !isTag(node);
 
 // A stored place, not a read. Destructuring targets nest in literals.
 export function isTarget(node) {

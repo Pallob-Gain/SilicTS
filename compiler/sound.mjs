@@ -395,7 +395,10 @@ class SoundValidator {
 		}
 		if (ts.isJsxExpression(node) && node.expression) {
 			const contextual = this.checker.getContextualType(node.expression);
-			if (contextual) this.compare(node.expression, this.types.type(contextual), node.expression, 'JSX property');
+			const target = contextual && this.types.type(contextual);
+			// Text between tags can be a number of any type. The compiler converts it.
+			const text = ts.isJsxElement(node.parent) && ['native', 'number'].includes(this.typeAt(node.expression).kind) && target?.kind === 'union' && target.items.some(item => item.kind === 'native');
+			if (target && !text) this.compare(node.expression, target, node.expression, 'JSX property');
 		}
 		if (ts.isArrayLiteralExpression(node) && node.elements.some(ts.isOmittedExpression) && !ts.isAssignmentTarget(node))
 			this.error(node, SOUND_CODES.holes, 'Sparse array literals are forbidden; initialize every element');

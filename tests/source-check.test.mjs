@@ -37,3 +37,15 @@ test('project checker shares concrete catch typing in TS and JS', () => {
 	 assert.ok(check('try { throw 123; } catch (error) {}', {}, extension).some(d => d.code === 98015));
 	}
 });
+test('project checker accepts the tags of a web page in JavaScript', () => {
+	const file = path.resolve('examples/tags.jsx'), source = `/** @jsxImportSource @silicts/ssr */
+/** @param {{ name: string }} props */
+function Row(props) { return <p class="row">{props.name}<br /></p>; }
+/** @param {{ items: string[] }} props */
+export function Page(props) { return <main id="page"><Row name={props.items[0]} /><span>{props.items.length}</span></main>; }
+`;
+	const messages = text => checkProject('tsconfig.json', { entryFile: file, virtualFiles: new Map([[file, text]]) })
+		.filter(d => d.file && path.resolve(d.file.fileName) === file).map(d => d.messageText);
+	assert.deepEqual(messages(source), []);
+	assert.equal(messages(source.replace('props.items.length', 'props')).length, 1);
+});
