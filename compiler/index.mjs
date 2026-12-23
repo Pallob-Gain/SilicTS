@@ -192,7 +192,7 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 		throw new Error('UVM40 requires the SilicTS numeric declarations');
 	}
 	const soundDiagnostics = diagnostics.length ? diagnostics : validateSoundTypes(program, {
-		numerics, machineReport: report,
+		numerics, machineReport: report, guards: compiler.presentSteps.guards,
 		primitiveFile: path.join(sdkDirectory, 'primitives.d.ts'), trustedIntrinsics: compiler.builtins.intrinsics,
 	});
 	report.release?.();

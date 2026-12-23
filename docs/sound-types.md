@@ -120,6 +120,36 @@ or its fields. After suspending, retain a snapshot only when that is the intende
 behavior. If the operation needs the latest state, read and validate a new
 snapshot after the suspension.
 
+A test may read the value again without a copy. Conditions, `===`, `!==`,
+`typeof`, `!`, `switch` and the left side of `??` and `||` always look at the
+value that is there, although TypeScript still shows the type from before the
+call:
+
+```ts
+class Pump {
+  level: i32 | undefined = 3;
+  update(): void { this.level = undefined; }
+  report(): i32 {
+    if (this.level === undefined) return 0;
+    this.update();
+    return this.level ?? -1; // -1
+  }
+}
+```
+
+The compiler reports every other use, such as `this.level + 1` or
+`this.level && other`, because its result has the wrong type. A call later in
+the body of a loop also counts, since the next pass reads the value after it.
+Calls of `console`, `Math`, strings, lists, Maps and Sets with plain values run
+no application code, so a narrowed field keeps its type across them.
+
+## Declare names of a `switch` where they are used
+
+A clause of a `switch` can run without the clause before it. A `let`, `const`,
+`class` or `enum` declared directly in one clause cannot be used in a later one,
+not even in a closure. Declare it before the `switch`, or give each clause its
+own block.
+
 ## Mutable storage must keep its element and field types
 
 Mutable fields, array elements and index signatures are invariant. A writable

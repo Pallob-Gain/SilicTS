@@ -535,7 +535,7 @@ export class SoundTypes {
 			result = { ...shape, kind: shape.kind === 'tuple' ? 'tuple' : 'array', items: shape.kind === 'tuple' ? items : [this.union(items)], fresh: true };
 		} else if (ts.isPropertyAccessExpression(node)) {
 			const property = this.property(this.expression(node.expression, bindings, seen), node.name.text, node)?.value;
-			result = property && this.containsNative(property) ? property : checked;
+			result = property && this.containsNative(property) ? this.narrowEffective(property, checked) : checked;
 			// Preserve an exact contextual member (e.g. Thread.Priority.low)
 			// alongside its storage width, as for an identifier above.
 			if (this.machine && result.kind === 'native' && this.contextualLiteral(checked, contextual))

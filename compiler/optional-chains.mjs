@@ -2,6 +2,7 @@
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
 import { unwrapValue, VALUE } from './library.mjs';
+import { guardType } from './narrowing.mjs';
 import { chainStep, isAccess } from './optional-types.mjs';
 
 /** The steps whose receiver has already been checked for null and undefined.
@@ -13,11 +14,15 @@ import { chainStep, isAccess } from './optional-types.mjs';
 export class PresentSteps {
 	#steps = new Set();
 	#types = new Set();
+	// Guards whose narrowing is out of date, with the read they test.
+	guards = new Map();
 	missing = { values: new Set(), checked: new Set(), leaks: new Set() };
 	overlay(checker) {
 		const view = Object.create(checker);
 		view.getTypeAtLocation = node => {
 			const type = checker.getTypeAtLocation(node);
+			const guard = this.guards.get(node);
+			if (guard) return guardType(checker, guard);
 			if (this.#types.has(node)) return checker.getNonNullableType(type);
 			return this.missing.values.has(node) ? checker.getNullableType(type, ts.TypeFlags.Undefined) : type;
 		};

@@ -375,6 +375,10 @@ export function containerFlow(compiler) {
 			if (name === 'pop') source.add('shrinks', call);
 			if (!plain) source.setGeneral();
 			else if (name === 'pop' && !args.length) source.add('pops', call);
+		} else if (name === 'join') {
+			// The text of an element can come from a method of its own.
+			source.element.setOpen();
+			source.setGeneral();
 		} else if (cursors.has(name)) {
 			// A cursor keeps the array itself. Its items are not followed.
 			source.element.setOpen();

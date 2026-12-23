@@ -601,6 +601,37 @@ fields, so a program with many sites grows by about 1 KB per site. Speed comes
 first here. The 58 example and benchmark packages did not change, and 932
 random class programs match Node.
 
+### Review of the late corrections (2026-12-23)
+
+The review of the four late corrections found eight points. All are fixed:
+
+- Tests of a value after a call used the narrowed TypeScript type. `best ?? -1`
+  gave -1 although a callback had set `best`, and `this.ready && n > 2` stopped
+  the program. The first correction rejected some of these forms and missed
+  others. `compiler/narrowing.mjs` now finds every read whose narrowing can be
+  out of date and gives the code generator the declared type of a test.
+- The same check follows the back edge of a loop, and it covers elements,
+  tuples, record keys and unions without `undefined`.
+- A test after an assignment to the same field is accepted again. A narrowed
+  field also keeps its type across `console.log(text)`, `list.push(1)` and other
+  built-in calls that run no application code.
+- The rule for names of another `switch` clause covers classes, enumerations,
+  patterns and closures.
+- A loop over a Map or Set kept the values of an expanded method until the next
+  key was read. They now go before the jump back. Near the 4 MiB limit the
+  expanded and the ordinary form leave the same free storage in four programs.
+  Before, the expanded form had 120 to 180 KB less in three of them.
+
+Two older faults came up on the way. `typeof this.v === 'string'` did not narrow
+a field of type `i32 | string`. A program with `list.join()` lost the fast form
+of `map` over that list, because the call hid the list from the whole-program
+proof (14 strips instead of 13 in `loop-strips-aot`).
+
+956 random programs with expanded methods match Node. Of 400 combinations of
+tests, types and places, 352 match Node and 48 with `value && other` are source
+errors. The 33 example and benchmark packages that compile for the ES3C28P are
+unchanged.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and

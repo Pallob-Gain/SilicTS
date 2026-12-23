@@ -9,6 +9,7 @@ import { withNumericConstructors } from './numeric-constructors.mjs';
 import { inferConstantBindings } from './numeric-assignment.mjs';
 import { checkNumericBindings } from './numeric-inference.mjs';
 import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
+import { NarrowingCheck, declaredRead } from './narrowing.mjs';
 import { isProjectedCatchBinding } from './exception-types.mjs';
 import { presentType } from './optional-types.mjs';
 import { isCreatedField } from './script-numbers.mjs';
@@ -51,7 +52,9 @@ const walk = (node, callback) => { callback(node); ts.forEachChild(node, child =
  * Indexed-access/non-null traps belong to S1b; this pass adds no runtime guards.
  */
 export function validateSoundTypes(program, options = {}) {
-	return new SoundValidator(program, options).run();
+	const validator = new SoundValidator(program, options), diagnostics = validator.run();
+	for (const [node, read] of validator.narrowing.retested) options.guards?.set(node, read);
+	return diagnostics;
 }
 
 // Internal N1 query. Reuse the exact same writes as validation, but never
@@ -88,6 +91,7 @@ class SoundValidator {
 		this.writeTargets = new WeakSet();
 		this.assertedWrites = new WeakMap();
 		this.widenedSelectors = new Set();
+		this.narrowing = new NarrowingCheck(this);
 	}
 	error(node, code, message) {
 		if (!node) return;
@@ -1265,25 +1269,6 @@ class SoundValidator {
 		if (ts.isBinaryExpression(parent) && [ts.SyntaxKind.EqualsEqualsEqualsToken,ts.SyntaxKind.ExclamationEqualsEqualsToken,ts.SyntaxKind.EqualsEqualsToken,ts.SyntaxKind.ExclamationEqualsToken].includes(parent.operatorToken.kind)) { const other = parent.left === current ? parent.right : parent.left; return ts.isLiteralExpression(other) || [ts.SyntaxKind.NullKeyword,ts.SyntaxKind.TrueKeyword,ts.SyntaxKind.FalseKeyword].includes(other.kind) || ts.isIdentifier(other) && other.text === 'undefined'; }
 		return ts.isBinaryExpression(parent) && [ts.SyntaxKind.AmpersandAmpersandToken,ts.SyntaxKind.BarBarToken,ts.SyntaxKind.QuestionQuestionToken].includes(parent.operatorToken.kind) && parent.left === current;
 	}
-	/**
-	 * A guard usually tests its value again. One on a number or Boolean takes
-	 * the narrowed type instead, which lost `undefined` or `null` before.
-	 */
-	guardUsesNarrowing(node, symbol, declared, narrowed) {
-		const items = type => type.isUnion() ? type.types : [type], empty = ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void;
-		if (items(narrowed).some(item => item.flags & empty) ||
-			!(symbol.flags & ts.SymbolFlags.Optional) && !items(declared).some(item => item.flags & empty)) return false;
-		const boolean = items(narrowed).every(item => item.flags & ts.TypeFlags.BooleanLike);
-		if (!boolean && !items(narrowed).every(item => item.flags & ts.TypeFlags.NumberLike || this.types.nativeKind(item))) return false;
-		let current = node, parent = node.parent;
-		while (ts.isParenthesizedExpression(parent) || ts.isPrefixUnaryExpression(parent)) { current = parent; parent = parent.parent; }
-		if (ts.isTypeOfExpression(parent)) return false;
-		if (!ts.isBinaryExpression(parent)) return boolean;
-		const other = parent.left === current ? parent.right : parent.left, operator = parent.operatorToken.kind;
-		if ([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken].includes(operator))
-			return !boolean && other.kind !== ts.SyntaxKind.NullKeyword && !(ts.isIdentifier(other) && other.text === 'undefined');
-		return !boolean || operator === ts.SyntaxKind.BarBarToken;
-	}
 	checkNarrowing(node) {
 		if (this.isDeclarationName(node)) return;
 		// In { source: local }, source names a property. A computed [source]
@@ -1291,15 +1276,13 @@ class SoundValidator {
 		if (ts.isIdentifier(node) && ts.isBindingElement(node.parent) && node.parent.propertyName === node) return;
 		if(isWrite(node.parent)&&node.parent.operatorToken.kind===ts.SyntaxKind.EqualsToken&&node.parent.left===node || ts.isDeleteExpression(node.parent)&&node.parent.expression===node)return;
 		for(let parent=node.parent;parent;parent=parent.parent) { if(ts.isHeritageClause(parent)) return; if(ts.isStatement(parent) || isFunction(parent)) break; }
-		const symbol = this.types.symbol(ts.isPropertyAccessExpression(node) ? node.name : node);
-		const declaration = symbol?.valueDeclaration ?? symbol?.declarations?.[0];
-		if (!declaration) return;
-		let declared = this.checker.getTypeOfSymbolAtLocation(symbol,declaration);const narrowed=this.checker.getTypeAtLocation(node);
-		if(ts.isIndexSignatureDeclaration(declaration)&&(ts.isPropertyAccessExpression(node)||ts.isElementAccessExpression(node))){const base=presentType(this.checker,node.expression),key=ts.isElementAccessExpression(node)&&node.argumentExpression?this.checker.getTypeAtLocation(node.argumentExpression):undefined,kind=key&&(numericRepresentation(key).like || this.types.nativeKind(key))?ts.IndexKind.Number:ts.IndexKind.String;declared=this.checker.getIndexTypeOfType(base,kind) ?? this.checker.getIndexTypeOfType(base,ts.IndexKind.String) ?? declared;}
-		const optionalNarrowed = !!(symbol.flags & ts.SymbolFlags.Optional) && !(narrowed.flags & ts.TypeFlags.Undefined) && !(narrowed.isUnion() && narrowed.types.some(item=>item.flags & ts.TypeFlags.Undefined));
+		const read = declaredRead(this.checker, node), { symbol, declaration, type: declared } = read;
+		if (!declared) return;
+		const narrowed = this.checker.getTypeAtLocation(node);
+		const optionalNarrowed = !!(symbol?.flags & ts.SymbolFlags.Optional) && !(narrowed.flags & ts.TypeFlags.Undefined) && !(narrowed.isUnion() && narrowed.types.some(item=>item.flags & ts.TypeFlags.Undefined));
 		if (declared === narrowed && !optionalNarrowed || !this.checker.isTypeAssignableTo(narrowed, declared)) return;
 		let declaredDescription = this.types.type(declared);const narrowDescription = this.types.type(narrowed);
-		if(symbol.flags & ts.SymbolFlags.Optional)declaredDescription=this.types.union([declaredDescription,{kind:'undefined'}]);
+		if(symbol?.flags & ts.SymbolFlags.Optional)declaredDescription=this.types.union([declaredDescription,{kind:'undefined'}]);
 		if(!this.types.assignable(declaredDescription,narrowDescription) && !this.types.assignable(narrowDescription,declaredDescription))return;
 		if(ts.isVariableDeclaration(node.parent)&&node.parent.initializer===node&&node.parent.type&&!this.types.assignable(declaredDescription,this.types.type(this.checker.getTypeFromTypeNode(node.parent.type))))return;
 		const possibleNative=value=>value.kind==='unknown'||value.kind==='native'||value.kind==='parameter'&&possibleNative(value.constraint)||value.kind==='union'&&value.items.some(possibleNative);
@@ -1309,63 +1292,33 @@ class SoundValidator {
 				this.types.intrinsic(parent.expression, 'number-conversion');
 			if (!explicit) this.error(node, SOUND_CODES.narrowing, 'typeof number includes native numeric kinds; convert with Number(value) before using ordinary number');
 		}
-		if (symbol.declarations?.some(ts.isGetAccessorDeclaration))
+		if (symbol?.declarations?.some(ts.isGetAccessorDeclaration))
 			this.error(node, SOUND_CODES.narrowing, 'Getter results cannot be narrowed across reads; bind the result to a const first');
 		const property = ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node);
 		const writes = this.assignments.get(symbol) ?? [];
-		const closureMutable = writes.some(write => functionOwner(write) !== functionOwner(declaration));
+		const closureMutable = !property && writes.some(write => functionOwner(write) !== functionOwner(declaration));
 		if (!property && !closureMutable && (ts.isParameter(declaration) || ts.isVariableDeclaration(declaration))) return;
-		if (this.isFreshGuardRead(node) && !this.guardUsesNarrowing(node, symbol, declared, narrowed)) return;
-		const owner = functionOwner(node), scope = owner?.body ?? node.getSourceFile(), end = node.getStart();
-		let start = declaration.getSourceFile() === node.getSourceFile() && declaration.getEnd() < end ? declaration.getEnd() : scope.getStart();
-		const rootSymbol=expression=>{while(ts.isPropertyAccessExpression(expression)||ts.isElementAccessExpression(expression))expression=expression.expression;return ts.isIdentifier(expression)?this.types.symbol(expression):expression.kind===ts.SyntaxKind.ThisKeyword?'this':expression;};
-		const matches = candidate => candidate.getText() === node.getText() && functionOwner(candidate) === owner && rootSymbol(candidate)===rootSymbol(node);
-		const contains = candidate => { let found = false; walk(candidate, child => { if (matches(child)) found = true; }); return found; };
-		const abrupt = statement => statement && (ts.isReturnStatement(statement) || ts.isThrowStatement(statement) || ts.isBlock(statement) && abrupt(statement.statements.at(-1)));
-		const dominates = candidate => {
-			for (let control = candidate.parent; control && control !== scope; control = control.parent) {
-				if (!ts.isIfStatement(control) && !ts.isWhileStatement(control) && !ts.isConditionalExpression(control)) continue;
-				const condition = ts.isConditionalExpression(control) ? control.condition : control.expression;
-				if (candidate.getStart() < condition.getStart() || candidate.getEnd() > condition.getEnd()) continue;
-				if (control.getStart() < end && control.getEnd() > end) return true;
-				if (ts.isIfStatement(control) && (abrupt(control.thenStatement) || abrupt(control.elseStatement))) { for(let ancestor=node.parent;ancestor;ancestor=ancestor.parent) if(ancestor===control.parent) return true; }
-				return false;
-			}
-			return false;
-		};
-		walk(scope, candidate => {
-			if (candidate.getEnd() >= end || functionOwner(candidate) !== owner) return;
-			if (ts.isBinaryExpression(candidate) && [ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken, ts.SyntaxKind.InstanceOfKeyword].includes(candidate.operatorToken.kind) && contains(candidate) && dominates(candidate)) start = Math.max(start, candidate.getEnd());
-			if ((ts.isIfStatement(candidate.parent) || ts.isWhileStatement(candidate.parent) || ts.isConditionalExpression(candidate.parent)) && candidate.parent.expression === candidate && contains(candidate) && !ts.isBinaryExpression(candidate)) start = Math.max(start, candidate.getEnd());
-		});
-		let invalidated = false;
-		walk(scope, candidate => {
-			if (candidate.getStart() < start || candidate.getEnd() > end || functionOwner(candidate) !== owner || this.exclusiveBranch(candidate,node)) return;
-			if (ts.isCallExpression(candidate) || ts.isAwaitExpression(candidate) || ts.isYieldExpression(candidate) || isWrite(candidate) || ts.isDeleteExpression(candidate) || ts.isForOfStatement(candidate) || ts.isForInStatement(candidate) || (ts.isPrefixUnaryExpression(candidate) || ts.isPostfixUnaryExpression(candidate)) && [ts.SyntaxKind.PlusPlusToken,ts.SyntaxKind.MinusMinusToken].includes(candidate.operator)) invalidated = true;
-			if ((ts.isPropertyAccessExpression(candidate) || ts.isElementAccessExpression(candidate)) && this.memberSymbol(candidate)?.declarations?.some(ts.isGetAccessorDeclaration)) invalidated = true;
-		});
-		if (invalidated) this.error(node, SOUND_CODES.narrowing, 'This narrowing is invalid after a call, await, yield or store; bind it to a const first');
-	}
-	exclusiveBranch(candidate,node) {
-		const inside=(value,branch)=>branch&&value.getStart()>=branch.getStart()&&value.getEnd()<=branch.getEnd();
-		for(let ancestor=node.parent;ancestor;ancestor=ancestor.parent){
-			const left=ts.isConditionalExpression(ancestor)?ancestor.whenTrue:ts.isIfStatement(ancestor)?ancestor.thenStatement:undefined,right=ts.isConditionalExpression(ancestor)?ancestor.whenFalse:ts.isIfStatement(ancestor)?ancestor.elseStatement:undefined;
-			if(left&&right&&(inside(node,left)&&inside(candidate,right)||inside(node,right)&&inside(candidate,left)))return true;
-		}
-		return false;
+		if (this.narrowing.outdated(node, read, narrowed) && !this.narrowing.retest(node, read))
+			this.error(node, SOUND_CODES.narrowing, 'This narrowing is invalid after a call, await, yield or store; bind it to a const first');
 	}
 	checkDirectTdz(node) {
 		const declaration = this.types.symbol(node)?.valueDeclaration;
+		if (declaration) this.checkClauseScope(node, declaration);
 		if (!declaration || !ts.isVariableDeclaration(declaration) || isProjectedCatchBinding(declaration) ||
 			!(declaration.parent.flags & ts.NodeFlags.BlockScoped)) return;
 		if (node.getSourceFile() !== declaration.getSourceFile() || functionOwner(node) !== functionOwner(declaration)) return;
 		if (node.getStart() < declaration.getEnd() && !this.insideNestedFunction(node, declaration))
 			this.error(node, SOUND_CODES.initialization, 'Read before initialization; move this access after the declaration');
-		// A switch can enter a clause without passing the declaration in an
-		// earlier one. TypeScript only reports the reads.
-		const clause = declaration.parent.parent.parent;
-		if ((ts.isCaseClause(clause) || ts.isDefaultClause(clause)) && node.getStart() > clause.getEnd() && !this.insideNestedFunction(node, clause.parent))
-			this.error(node, SOUND_CODES.initialization, 'This switch clause can run before the declaration; declare the variable before the switch or in a block of its own clause');
+	}
+	// A switch can enter a clause without passing the declaration in an
+	// earlier one. TypeScript only reports direct reads.
+	checkClauseScope(node, declaration) {
+		if (ts.isBindingElement(declaration)) declaration = ts.walkUpBindingElementsAndPatterns(declaration);
+		const variable = ts.isVariableDeclaration(declaration) && !isProjectedCatchBinding(declaration) && !!(declaration.parent.flags & ts.NodeFlags.BlockScoped);
+		if (!variable && !ts.isClassDeclaration(declaration) && !ts.isEnumDeclaration(declaration)) return;
+		const clause = variable ? declaration.parent.parent.parent : declaration.parent;
+		if (clause && ts.isCaseOrDefaultClause(clause) && node.getSourceFile() === clause.getSourceFile() && node.getStart() > clause.getEnd())
+			this.error(node, SOUND_CODES.initialization, 'This switch clause can run before the declaration; declare the name before the switch or in a block of its own clause');
 	}
 	insideNestedFunction(node, ancestor) {
 		for (let parent = node.parent; parent && parent !== ancestor; parent = parent.parent) if (isFunction(parent)) return true;

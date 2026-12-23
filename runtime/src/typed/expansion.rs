@@ -52,6 +52,17 @@ fn forget(state: &mut [u16], r: usize) {
     }
 }
 
+/// The register that stands for the value in `r`.
+fn root(state: &[u16], mut r: usize) -> usize {
+    for _ in 0..state.len() {
+        if state[r] >= INSIDE {
+            break;
+        }
+        r = usize::from(state[r]);
+    }
+    r
+}
+
 /// Whether a release of `r` could free something: no register which outlives
 /// the instruction and no stored reference is known to keep the value.
 fn owed(state: &[u16], mut r: usize, live: &Registers) -> bool {
@@ -113,9 +124,8 @@ fn steps(f: &Function) -> Vec<usize> {
             let step = &f.code[pc];
             step.opcode == 55
                 && matches!(step.b, 214 | 216)
-                && op(pc - 2).is_some_and(|op| {
-                    op.opcode == 55 && op.b == 173 && step.c == (1 << 16 | op.a)
-                })
+                && op(pc - 2)
+                    .is_some_and(|op| op.opcode == 55 && op.b == 173 && step.c == (1 << 16 | op.a))
                 && op(pc - 1).is_some_and(|op| op.opcode == 65)
                 && op(pc + 1).is_some_and(|op| op.opcode == 55 && op.b == 215 && op.c == step.c)
         })
@@ -179,26 +189,55 @@ impl Plan<'_> {
         }
     }
 
+    /// The registers that the next step of a table loop fills, for a jump back
+    /// to such a step. Each value can be text, which is charged there.
+    fn next_step(&self, pc: usize) -> Option<Registers> {
+        if !matches!(self.f.code[pc].opcode, 14 | 15) {
+            return None;
+        }
+        let step = successors(self.f, pc)
+            .into_iter()
+            .flatten()
+            .map(|poll| poll + 1)
+            .find(|step| self.steps.binary_search(step).is_ok())?;
+        let mut filled = EMPTY;
+        for (at, op) in self.f.code.iter().enumerate().skip(step).take(4) {
+            if op.opcode == 55 && matches!(op.b, 214..=217) && op.c == self.f.code[step].c {
+                filled = union(filled, definitions(self.f, at, 0));
+            }
+        }
+        for (word, references) in filled.iter_mut().zip(self.proof.references) {
+            *word &= references;
+        }
+        (filled != EMPTY).then_some(filled)
+    }
+
     /// The dead registers to release before the instruction.
     fn dead(&self, pc: usize, state: &[u16]) -> Registers {
         let mut dead = EMPTY;
         let op = &self.f.code[pc];
         let free = matches!(op.opcode, 3 | 69) && state[op.b] == ABSENT;
-        // What the last pass left goes with the next allocation or text of
-        // the body. The function without the expanded method keeps it too.
+        // The step itself has to stay whole. What the last pass left goes
+        // before the jump back to it.
         let step = self.steps.partition_point(|&step| step <= pc);
         let step = step > 0
             && op.opcode == 55
             && matches!(op.b, 214..=217)
             && op.c == self.f.code[self.steps[step - 1]].c;
-        if !free && !step && self.observes(op) {
+        let next = self.next_step(pc);
+        if !free && !step && (next.is_some() || self.observes(op)) {
             let live = through::<false>(self.f, pc, &self.proof.before);
             // New text can use the storage of the text it replaces.
             let reused: Registers =
                 std::array::from_fn(|i| definitions(self.f, pc, 0)[i] & self.text[i]);
             let kept = union(self.proof.before[pc], reused);
+            // The next step replaces its registers, and a copy of one of them
+            // is what the function without the expanded method keeps too.
+            let next = next.unwrap_or(EMPTY);
+            let replaced =
+                |r| (0..state.len()).any(|n| has(&next, n) && root(state, n) == root(state, r));
             for r in 0..state.len() {
-                if !has(&kept, r) && owed(state, r, &live) {
+                if !has(&kept, r) && !replaced(r) && owed(state, r, &live) {
                     set_bit(&mut dead, r);
                 }
             }
@@ -543,7 +582,8 @@ mod tests {
 
     #[test]
     fn the_steps_of_a_table_loop_have_no_releases() {
-        let value = |a, selector, first: usize, count: usize| op(55, a, selector, count << 16 | first);
+        let value =
+            |a, selector, first: usize, count: usize| op(55, a, selector, count << 16 | first);
         // An outer loop reads every value of a table in r0 on each pass.
         let code = |allocation: Option<Instruction>| {
             let mut code = vec![
@@ -579,12 +619,46 @@ mod tests {
         // gone.
         assert_eq!(
             rows(code(Some(op(54, 9, 1, 1 << 16 | 1))), 10, &[1, 2, 4], true),
-            [
-                (5, 1 << 5 | 1 << 6 | 1 << 8),
-                (12, 1 << 8),
-                (13, 1 << 9)
-            ]
+            [(5, 1 << 5 | 1 << 6 | 1 << 8), (12, 1 << 8), (13, 1 << 9)]
         );
+    }
+
+    #[test]
+    fn a_table_loop_over_text_releases_before_the_next_step() {
+        let value =
+            |a, selector, first: usize, count: usize| op(55, a, selector, count << 16 | first);
+        let rows = |body: Instruction| {
+            let code = vec![
+                op(3, 1, 0, 0),
+                op(0, 2, 0, 0),
+                value(3, 173, 1, 2),
+                op(65, 0, 0, 0),
+                value(4, 214, 3, 1),
+                value(5, 215, 3, 1),
+                op(15, 5, 0, 8),
+                op(14, 0, 0, 10),
+                body,
+                op(14, 0, 0, 3),
+                op(16, 2, 0, 0),
+            ];
+            let mut f = function(code, 7);
+            f.arity = 1;
+            f.expanded = true;
+            let rep = |r| match r {
+                2 | 5 => Rep::Number,
+                4 => Rep::String,
+                _ => Rep::Dyn,
+            };
+            f.register_reps = Some((0..7).map(rep).collect());
+            f.prepare_releases();
+            release_expanded(std::slice::from_mut(&mut f), &[Value::Number(8.0)]);
+            let rows = f.releases.iter().filter(|row| (4..10).contains(&row.pc));
+            rows.map(|row| (row.pc, row.dead)).collect::<Vec<_>>()
+        };
+        // The list of the body goes in front of the jump. The next text replaces the
+        // last one, so that stays there.
+        assert_eq!(rows(op(54, 6, 2, 1 << 16 | 2)), [(8, 1 << 4), (9, 1 << 6)]);
+        assert_eq!(rows(op(3, 2, 2, 0)), []);
     }
 
     #[test]

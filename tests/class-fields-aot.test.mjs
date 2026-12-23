@@ -266,6 +266,31 @@ test('an expanded method releases its buffers before the next round', { timeout:
 	}
 	console.log(run(6));`, ['18000045'], () => {}));
 
+// The next key is long text, which no longer fits beside the buffer of the last round.
+test('an expanded method releases its buffer before the next step of a table loop', { timeout: 600000 }, t => compareTyped(t, `
+	class Work {
+		size: i32 = 0;
+		run(n: i32): void { const a = new Uint8Array(n); a[0] = 1; this.size += a.length; }
+	}
+	let long = 'x';
+	for (let i = 0; i < 16; i++) long += long;
+	const pads = [new Uint8Array(1000000), new Uint8Array(1000000), new Uint8Array(1000000), new Uint8Array(540000)];
+	function keys(names: Set<string>): i32 {
+		const work = new Work();
+		let n: i32 = 0;
+		for (const name of names) { if (name.length < 5) work.run(360000); n += name.length; }
+		return n + work.size;
+	}
+	function pairs(names: Map<string, string>): i32 {
+		const work = new Work();
+		let n: i32 = 0;
+		for (const [name, text] of names) { if (name.length < 5) work.run(300000); n += name.length + text.length; }
+		return n + work.size;
+	}
+	console.log(keys(new Set<string>(['s', long.slice(0, 60000), 'r'])), pads.length);
+	console.log(pairs(new Map<string, string>([['s', 't'], [long.slice(0, 50000), long.slice(0, 50001)], ['r', 's']])));`,
+	['780002 4', '700005'], () => {}));
+
 // Each part needs its own dead references gone. The method of the first two
 // replaced a buffer after loading it, which left the old one to the register.
 test('an expanded method keeps nothing alive after its last use', { timeout: 600000 }, t => compareTyped(t, `
