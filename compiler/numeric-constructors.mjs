@@ -3,9 +3,13 @@ import ts from 'typescript';
 import { commonType, underlyingType } from './numeric-rules.mjs';
 import { isScriptRead } from './script-numbers.mjs';
 
-// Integer constants of one slot need the first type that holds them all.
-export const joinWidths = (items, pointer) => items.every(item => typeof item !== 'string' && item.family !== 'floating')
-	? underlyingType(items) : commonType(items, { pointer });
+// Integer constants of one slot need the first type that holds them all. The
+// slot of an existing container keeps its type. New literals take that type.
+export function joinWidths(items, pointer) {
+	const held = items.flatMap(item => item.held ?? []);
+	if (held.length) items = held;
+	return items.every(item => typeof item !== 'string' && item.family !== 'floating') ? underlyingType(items) : commonType(items, { pointer });
+}
 
 // Only anonymous data literals can be re-created structurally. Never
 // manufacture a replacement for a class, alias, method or index signature.
@@ -117,13 +121,14 @@ export function freshWidths(value, widths, tools, path = []) {
 		if (width) widths.set(key, [...widths.get(key) ?? [], width]);
 	};
 	const seen = new Set();
-	function slots(type, path) {
+	// The elements of a spread are copied. Every deeper container is shared.
+	function slots(type, path, copied = false) {
 		type = checker.getNonNullableType(type);
 		const width = annotated(type);
-		if (width) return add(path, width);
+		if (width) return add(path, copied ? width : { held: width });
 		if (seen.has(type) || path.length > 32 || type.aliasSymbol) return;
 		seen.add(type);
-		if (type.isUnion()) for (const item of type.types) slots(item, path);
+		if (type.isUnion()) for (const item of type.types) slots(item, path, copied);
 		else if (checker.isArrayType(type)) slots(checker.getTypeArguments(type)[0], [...path, '*']);
 		else if (checker.isTupleType(type)) checker.getTypeArguments(type).forEach((item, i) => slots(item, [...path, i]));
 		else if (type.symbol?.flags & (ts.SymbolFlags.ObjectLiteral | ts.SymbolFlags.TypeLiteral))
@@ -141,7 +146,7 @@ export function freshWidths(value, widths, tools, path = []) {
 			sources.push(field.expression);
 			const later = new Set(value.properties.slice(i + 1).map(item => item.name?.text));
 			for (const item of checker.getTypeAtLocation(field.expression).getProperties())
-				if (!later.has(item.name)) slots(checker.getTypeOfSymbol(item), [...path, item.name]);
+				if (!later.has(item.name)) slots(checker.getTypeOfSymbol(item), [...path, item.name], true);
 			return value.properties.slice(i + 1).every(item => !ts.isSpreadAssignment(item));
 		}
 		return (ts.isPropertyAssignment(field) || ts.isShorthandPropertyAssignment(field)) &&
@@ -156,7 +161,7 @@ export function freshWidths(value, widths, tools, path = []) {
 			const type = checker.getNonNullableType(checker.getTypeAtLocation(item.expression));
 			sources.push(item.expression);
 			if (!checker.isArrayType(type)) return false;
-			slots(type, path);
+			slots(checker.getTypeArguments(type)[0], [...path, '*'], true);
 			return true;
 		});
 	}
@@ -169,6 +174,10 @@ export function freshWidths(value, widths, tools, path = []) {
 	return true;
 }
 
+/** Whether a type annotation comes from inference and not from the source. */
+export const isProjected = type => projectedTypes.has(type);
+const projectedTypes = new WeakSet();
+
 // Reuse TS's substitution of a resolved constructor through every alias,
 // member, callback and return type. The separate checker owns its inference
 // cache. Its type arguments are bound in a private module, outside any
@@ -179,8 +188,10 @@ function specialize(program, projections, failed) {
 	const host = ts.createCompilerHost(options);
 	let path = program.getCurrentDirectory().replaceAll('\\', '/') + '/__silicts_numeric_projections.d.ts';
 	while (program.getSourceFile(path)) path = path.replace('.d.ts', '_.d.ts');
+	// A list or tuple written directly in an alias gets a type of its own.
+	// Inside a member it is the same type as every other [i32, f64].
 	const source = [...projections.values()].map(({ argumentsText }, i) =>
-		'export type Site' + i + ' = [' + argumentsText + '];').join('\n');
+		'export type Site' + i + ' = { types: [' + argumentsText + '] };').join('\n');
 	const types = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true), sites = [...projections.keys()];
 	for (const { start } of types.parseDiagnostics) failed.add(sites[types.getLineAndCharacterOfPosition(start).line]);
 	if (failed.size) return;
@@ -192,6 +203,7 @@ function specialize(program, projections, failed) {
 	const checker = shadow.getTypeChecker();
 	// The binder has set all parents. Move each placeholder into the scope
 	// that declares its type.
+	const written = i => types.statements[i].type.members[0].type;
 	[...projections.values()].forEach(({ names }, i) => (function visit(node) {
 		const holder = ts.isTypeReferenceNode(node) && (ts.isQualifiedName(node.typeName) ? node.typeName : node);
 		const key = holder === node ? 'typeName' : 'left', decl = holder && names?.get(holder[key].text);
@@ -200,12 +212,13 @@ function specialize(program, projections, failed) {
 			holder[key].parent = ts.isEnumDeclaration(decl) ? decl.parent : decl;
 		}
 		ts.forEachChild(node, visit);
-	})(types.statements[i].type));
+	})(written(i)));
 	const originals = new Map();
 	// These declarations keep their exact type until the caller releases it.
 	[...projections].forEach(([node, projection], i) => {
 		if (projection.declaration) return;
-		const type = types.statements[i].type.elements[0];
+		const type = written(i).elements[0];
+		projectedTypes.add(type);
 		if (projection.undeclared) projection.undo = assertType(node, type);
 		else node.type = type;
 	});
@@ -215,7 +228,7 @@ function specialize(program, projections, failed) {
 		[...projections].forEach(([node, { declaration }], i) => {
 			if (!declaration) return;
 			originals.set(node, node.typeArguments);
-			node.typeArguments = types.statements[i].type.elements;
+			node.typeArguments = written(i).elements;
 		});
 		for (const node of originals.keys()) {
 			if (checker.getResolvedSignature(node)?.declaration !== projections.get(node).declaration) failed.add(node);
@@ -229,14 +242,15 @@ function specialize(program, projections, failed) {
 // Read a literal that no declaration holds, as in for (const x of [...]),
 // like literal as T. The returned function removes the assertion again.
 function assertType(node, type) {
-	const { parent } = node, key = Object.keys(parent).find(name => name !== 'parent' && parent[name] === node);
+	const list = ts.isArrayLiteralExpression(node.parent) ? node.parent.elements : undefined, parent = list ?? node.parent;
+	const key = list ? list.indexOf(node) : Object.keys(parent).find(name => name !== 'parent' && parent[name] === node);
 	const assertion = ts.setTextRange(ts.factory.createAsExpression(node, type), node);
-	Object.assign(assertion, { parent, flags: node.flags });
+	Object.assign(assertion, { parent: node.parent, flags: node.flags });
 	Object.assign(node, { parent: assertion });
 	parent[key] = assertion;
 	return () => {
 		parent[key] = node;
-		node.parent = parent;
+		node.parent = assertion.parent;
 	};
 }
 

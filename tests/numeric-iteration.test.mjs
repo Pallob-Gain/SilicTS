@@ -252,6 +252,49 @@ test('a chain of generic calls settles without changing other inferred types', t
 	console.log(\`\${long / 2} \${halves[0]!}\`);
 `, ['0', '1', 'a0', 'b1', '2', '3', '0.75 0 0 0.25 2', '2 2'], () => {}));
 
+test('a new literal has the declared type of a container beside it', t => compareTyped(t, `
+	interface Path { start: f64; points: { x: f64 }[] }
+	const out: string[] = [];
+	const add = (...values: string[]): void => { for (const value of values) out.push(value); };
+	let n: int = 5;
+	const yes = n > 1;
+	const pair: [int, f64] = [7, 1.5], path: Path = { start: 1, points: [{ x: 1 }] }, wide: i64[] = [5, 6];
+	const first = yes ? pair : [n, n], second = !yes ? pair : [n, n];
+	const [a, b] = second;
+	add(\`\${first[1]} \${second[1] / 2} \${a / 2} \${b / 2} \${(!yes ? pair : [n, n])[1] / 2}\`);
+	const paths = [path, { start: 3, points: [{ x: n }, { x: 7.5 }] }, { start: n, points: [] }];
+	for (const { start, points } of paths) add(\`\${start / 2} \${points.map(point => point.x / 2).join()}\`);
+	const either = !yes ? path : { start: n, points: [{ x: n }] };
+	add(\`\${either.start / 2} \${either.points[0]!.x / 2} \${(!yes ? wide : [n, 5])[0]! / 2}\`);
+	function choose(old: boolean) { if (old) return path; return { start: n, points: [{ x: 3 }] }; }
+	add(\`\${choose(false).start / 2} \${choose(false).points[0]!.x / 2} \${choose(true).start / 2}\`);
+	const kept = { x: 5 }, named = new Map([['a', kept], ['b', { x: 1 }]]);
+	add(\`\${named.get('a')!.x / 2} \${named.get('b')!.x}\`);
+	const read = (options: { size: f64, area?: { x: f32, y: i64 }[] }) => { const { size, area = [{ x: 5, y: 5 }] } = options; return area[0]!.x / 2 + size; };
+	add(String(read({ size: 0.25 })));
+	console.log(out.join('|'));
+`, ['1.5 2.5 2 2.5 2.5|0.5 0.5|1.5 2.5,3.75|2.5 |2.5 2.5 2|2.5 1.5 0.5|2 1|2.75'], () => {}));
+
+test('a new literal takes the small integer type of its alternative', t => compareTyped(t, ['u8', 'i8', 'u16', 'i16'].map(kind => `{
+	const options: { list: ${kind}[], size?: { x: ${kind}, y: ${kind} } } = { list: [7] };
+	const go = (old: boolean): string => { const list = old ? options.list : [1, 100]; let text = ''; for (const x of list) text += x; return text; };
+	const size = options.size ?? { x: 0, y: 3 }, both = [options.list, [1, 2]];
+	const back = (old: boolean) => old ? options.list : [1, 2];
+	back(false).push(-1);
+	size.x -= 1;
+	console.log(go(true) + ' ' + go(false) + ' ' + size.x + size.y + ' ' + both[1]![1]! / 2 + ' ' + back(false)[1]!);
+}`).join('\n'), ['7 1100 2553 1 2', '7 1100 -13 1 2', '7 1100 655353 1 2', '7 1100 -13 1 2'], () => {}));
+
+test('a literal that cannot join the container beside it is a compile error', () => {
+	const start = 'let n: int = 300; let big: i64 = 5; const yes = n > 1; const bytes: u8[] = [1], half: { x: int, f?: () => int } = { x: 1 };';
+	for (const use of ['const l = yes ? bytes : [n]; console.log(String(l[0]!));', 'const l = [bytes, [300]]; console.log(String(l[1]![0]!));',
+		'const l = [half, { x: 0.5 }]; console.log(String(l[1]!.x));', 'const l = yes ? half : { x: big }; console.log(String(l.x));',
+		'const o: { x: f64, f: () => int } = { x: 1, f: () => 1 }; const l = yes ? o : { x: 5, f: () => 2 }; console.log(String(l.x));',
+		'class P { x: f64 = 1; } const l = yes ? new P() : { x: 5 }; console.log(String(l.x));'])
+		assert.throws(() => compileSource(start + use, { fileName: 'main.ts' }), /The alternatives store different numeric types/, use);
+	compileSource(start + 'const l: { x: int }[] = [half, { x: big }]; console.log(String(l[1]!.x));', { fileName: 'main.ts' });
+});
+
 test('a new container has the numeric type of its alternative', t => compareTyped(t, `
 	function wrap<T>(x: T): { x: T } { return { x }; }
 	function settled(late: boolean): Promise<f64> { return late ? Promise.reject<f64>(new Error('late')) : Promise.resolve(2); }

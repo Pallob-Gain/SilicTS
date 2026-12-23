@@ -8,7 +8,8 @@ import { numericAdapter } from './numeric-adapters.mjs';
 import { createNumericConstantResolver } from './numeric-constants.mjs';
 import { admitsNumber, checkNumericConstraint, resolveNumericSignature, writtenCollection } from './numeric-overloads.mjs';
 import { inferConstantBindings, integralExpression, numericReturns } from './numeric-assignment.mjs';
-import { freshWidths, isMixed, joinWidths, projectedArgument } from './numeric-constructors.mjs';
+import { alternatives, eachValue, fits, isLiteral, pairLiterals } from './literal-types.mjs';
+import { freshWidths, isMixed, isProjected, joinWidths, projectedArgument } from './numeric-constructors.mjs';
 import { commonType, constantType, defaultType, holds, isFloat, resultType, underlyingType } from './numeric-rules.mjs';
 import { contextualType } from './contextual-types.mjs';
 import { presentType } from './optional-types.mjs';
@@ -961,14 +962,6 @@ export function machineExpressions(validator, declarations, options) {
 		const [kind] = kinds;
 		rowKinds.set(declaration, kind);
 		return kind;
-	}
-	const isLiteral = node => ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node);
-	// The values that a?b:c, a??b, a||b or a&&b can have.
-	function alternatives(node) {
-		node = unwrap(node);
-		if (ts.isConditionalExpression(node)) return [node.whenTrue, node.whenFalse].flatMap(alternatives);
-		const op = ts.isBinaryExpression(node) && ts.tokenToString(node.operatorToken.kind);
-		return op === '&&' ? alternatives(node.right) : choice.has(op) ? [node.left, node.right].flatMap(alternatives) : [node];
 	}
 	// Alternative arrays need one element width. A literal has no aliases
 	// yet, so it takes the width of an existing array.
@@ -2229,7 +2222,7 @@ export function machineExpressions(validator, declarations, options) {
 		const widths = new Map(settles ? [['[]', [settles]]] : []), names = new Map(), sources = [];
 		if (!values.every(value => freshWidths(value, widths, { checker, term, annotated, sources }))) return;
 		// Nothing changes if TypeScript's number is the type of every value.
-		if ([...widths.values()].every(items => items.every(item => item === 'f64'))) return;
+		if ([...widths.values()].every(items => items.every(item => (item.held ?? item) === 'f64'))) return;
 		const text = projectedArgument(type, widths, { checker, annotated, pointer, exact: true, names });
 		if (text) inferredLiterals.set(node, { sources, projection: { argumentsText: promised ? 'Promise<' + text + '>' : text, names, undeclared } });
 	}
@@ -2240,6 +2233,85 @@ export function machineExpressions(validator, declarations, options) {
 		const rows = alternatives(node).filter(ts.isArrayLiteralExpression).flatMap(list => [...list.elements]);
 		if (rows.some(row => !ts.isOmittedExpression(row) && alternatives(row).some(isLiteral)))
 			projectLiteral(node, [node], typeAt(node), undefined, undefined, true);
+	}
+	// A literal beside an existing container is written as the type of the
+	// other. The types cannot show what it stores when TypeScript drops its own.
+	const besides = [];
+	const unlike = 'The alternatives store different numeric types. Give them the same declared type.';
+	function adopt(node) {
+		const written = ts.isExpression(node) && isWritten(node);
+		pairLiterals(node, checker, (literal, type, source) => {
+			if (!isExact(type, source)) return false;
+			besides.push([literal, type]);
+			// The plan of a script has already written the types of its literals.
+			if (js(literal) || !options.constructorProjections || !fits(literal, type, checker)) return false;
+			const lost = !written && eachValue(literal, type, checker, (item, slot) => annotated(slot) && !keeps(item, annotated(slot)) && item);
+			if (lost) return report(lost, 98019, unlike), true;
+			const names = new Map(), text = projectedArgument(type, new Map(), { checker, annotated, pointer, exact: true, names });
+			if (text) inferredLiterals.set(literal, { sources: [source], projection: { argumentsText: text, names, undeclared: true } });
+			return !!text;
+		});
+	}
+	// Whether a value joins a slot of this type without changing the type.
+	function keeps(value, slot) {
+		const c = constant(value), kind = c ? undefined : expression(value);
+		if (c) return isFloat(slot) || c.family !== 'floating' && holds(slot, c, pointer);
+		return !kind || kind === slot || !isFloat(kind) && !isFloat(slot) && holds(slot, kind, pointer) || commonType([kind, slot], { pointer }) === slot;
+	}
+	// A declared type around the value converts its numbers. An inferred one,
+	// such as the parameter T of a call, only repeats the types of the value.
+	function isWritten(node) {
+		const { parent } = node;
+		if (ts.isAsExpression(parent) || ts.isSatisfiesExpression(parent)) return !isProjected(parent.type);
+		if (ts.isCallExpression(parent) || ts.isNewExpression(parent)) {
+			const { declaration } = checker.getResolvedSignature(parent) ?? {};
+			const parameters = declaration?.parameters?.filter(item => !ts.isIdentifier(item.name) || item.name.text !== 'this') ?? [];
+			const type = parameters[Math.min(parent.arguments?.indexOf(node) ?? 0, parameters.length - 1)]?.type;
+			return !type || !namesParameter(type, declaration);
+		}
+		if (ts.isReturnStatement(parent) || ts.isArrowFunction(parent)) {
+			const fn = ts.findAncestor(parent, ts.isFunctionLike);
+			return fn.type ? !isProjected(fn.type) : !!contextOf(fn) && isWritten(fn);
+		}
+		if (parent.initializer === node && !ts.isPropertyAssignment(parent)) return !!parent.type && !isProjected(parent.type);
+		return ts.isParenthesizedExpression(parent) || ts.isConditionalExpression(parent) || ts.isArrayLiteralExpression(parent) ||
+			ts.isObjectLiteralExpression(parent) || ts.isPropertyAssignment(parent) || ts.isSpreadElement(parent) ||
+			ts.isBinaryExpression(parent) && choice.has(ts.tokenToString(parent.operatorToken.kind)) ? isWritten(parent) : !!contextOf(node);
+	}
+	function namesParameter(type, declaration) {
+		return ts.isTypeReferenceNode(type) && declaration.typeParameters?.some(item => item === symbolOf(type.typeName)?.declarations?.[0]) ||
+			!!ts.forEachChild(type, child => namesParameter(child, declaration));
+	}
+	// Whether a type names the width of all its numbers. TypeScript shows
+	// number for f64 and for every width that it has inferred.
+	function isExact(type, node, seen = new Set()) {
+		type = checker.getNonNullableType(type);
+		if (type.isUnion()) return type.types.every(item => isExact(item, node, seen));
+		if (!(type.flags & ts.TypeFlags.Object) || seen.has(type) || js(node)) return true;
+		seen.add(type);
+		const list = checker.isArrayType(type), items = list || checker.isTupleType(type) ? checker.getTypeArguments(type) : undefined;
+		if (items) return items.every((item, i) => checker.getNonNullableType(item).flags !== ts.TypeFlags.Number ? isExact(item, node, seen) :
+			list && arrayElement(node) === 'f64' || slotWidth(node, type, String(i)) === 'f64');
+		return !(type.symbol?.flags & (ts.SymbolFlags.ObjectLiteral | ts.SymbolFlags.Class)) || type.getProperties().every(field => {
+			const item = checker.getNonNullableType(checker.getTypeOfSymbol(field)), decl = field.valueDeclaration;
+			if (decl?.type || decl && (ts.isMethodDeclaration(decl) || ts.isAccessor(decl))) return true;
+			const width = item.flags === ts.TypeFlags.Number && (decl && ts.isPropertyDeclaration(decl) ? binding(decl) : inferredMember(field));
+			return width === false ? isExact(item, decl?.initializer ?? node, seen) : width === 'f64';
+		});
+	}
+	const parts = type => (type = checker.getNonNullableType(type)).isUnion() ? type.types : [type];
+	// A literal beside a container of another shape keeps its own storage.
+	// Report it where TypeScript shows only one of the two types.
+	function checkBesides() {
+		for (const [literal, type] of besides) {
+			const own = typeAt(literal);
+			if (!checker.isTypeAssignableTo(own, type) && !checker.isTypeAssignableTo(type, own)) continue;
+			const item = eachValue(literal, type, checker, (item, slot) => {
+				const width = annotated(slot), stored = conversions.get(item)?.to ?? kinds.get(item);
+				return width && stored && width !== stored && item;
+			});
+			if (item) report(item, 98019, unlike);
+		}
 	}
 	// A literal that copies or holds another container needs the exact type
 	// of that container, which this round can still be finding.
@@ -2257,14 +2329,15 @@ export function machineExpressions(validator, declarations, options) {
 	}
 	function walk(node) {
 		guarded(node, () => check(node));
+		adopt(node);
 		ts.forEachChild(node, walk);
 	}
 	for (const file of validator.files) {
 		if (builtins?.isOwnedSource(file) || file.isDeclarationFile && /(?:^|[\\/])node_modules[\\/]/.test(file.fileName)) continue;
 		walk(file);
-		for (const node of scriptProblems(file)) report(node, 98019, 'A default value captures or assigns ' + node.text +
-			', which this code also assigns. Keep ' + node.text + ' unchanged and assign to a new variable.');
+		for (const { node, text } of scriptProblems(file)) report(node, 98019, text);
 	}
+	checkBesides();
 	declareLiterals();
 	const facts = new Map();
 	if (!validator.diagnostics.length && options.ranges !== false) {

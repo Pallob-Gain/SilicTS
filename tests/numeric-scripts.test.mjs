@@ -215,6 +215,14 @@ const modules = [
 		[T + 'async function f(a) { let t = 0; for await (const n of a.map(async s => s.length)) t += n / 2; for await (const n of [Promise.resolve(a.length)]) t += n / 4; return t; }',
 			"await f(['abc', 'de'])"],
 	]],
+	['new literals beside declared containers', [
+		[`/** @param {{ a: int, b?: { a: int } }} o */\nexport function f(o) { let { a, b = { a } } = o; const c = o.b ?? { a: 5 }, l = [o, { a: 7 }]; return a / 2 + b.a / 2 + c.a / 2 + l[1].a / 2; }`,
+			`console.log('' + f({ a: 3 }) + ' ' + f({ a: 3, b: { a: 1 } }));`],
+		[`/** @param {{ a?: int[], t?: [int, number], s?: { p: { x: u8 }[] } }} o @param {string} s */\nexport function f(o, s) { const l = o.a || [s.length], { t = [s.length, 0.5] } = o, p = o.s ?? { p: [{ x: 255 }] }; let b = 1; b += l[0]; return b / 2 + t[1] / 2 + p.p[0].x / 2; }`,
+			`console.log('' + f({}, 'abc') + ' ' + f({ a: [2], t: [1, 1], s: { p: [{ x: 1 }] } }, ''));`],
+		[`/** @param {int[]} v @param {boolean} b */\nexport function f(v, b) { const r = b ? v : [7]; r.push(5); return r.map(x => x / 2).join(); }`,
+			`console.log('' + f([3], true) + ' ' + f([3], false));`],
+	]],
 	['fields that a constructor creates', [
 		['export class C { constructor() { this.count = 0; } reset() { this.count = 0; return this.count; } inc() { this.count = this.count + 1; return this.count / 2; } }',
 			"const c = new C(); console.log('' + c.inc() + c.reset() + c.inc());"],
@@ -436,6 +444,15 @@ test('a JavaScript default does not lose a fraction or the written value', () =>
 		['/** @param {{ b?: int }} o */ export function f({ b = 0.5 }) { return b / 2; }', '{}'],
 		['/** @param {{ a: u32, b?: int }} o */ export function f({ a, b = a }) { return a + b; }', '{ a: 3 }'],
 	]) rejects(row, /This default can have a value that i32 cannot store/);
+});
+
+test('a JavaScript literal beside a declared container holds only numbers of its type', () => {
+	const lib = body => ({ fileName: 'main.ts', files: { 'lib.js': '/** @param {{ a: int, b?: { a: int } }} o @param {number} x */\nexport function f(o, x) { ' + body + ' }' } });
+	const main = "import { f } from './lib.js'; console.log(String(f({ a: 1 }, 0.5)));";
+	for (const body of ['const b = o.b ?? { a: 0.5 }; return b.a;', 'const b = o.b ?? { a: x }; return b.a;', 'const l = [o, { a: o.a / 2 }]; return l[1].a;',
+		'let a = o.a; a /= 2; const { b = { a } } = o; return b.a;', 'const b = o.b ?? { a: 5000000000 }; return b.a;'])
+		assert.throws(() => compileSource(main, lib(body)), /The value beside this literal stores i32, which cannot hold every number/, body);
+	compileSource(main, lib('const b = o.b ??\n/** @type {{ a: int }} */ ({ a: x }); return b.a;'));
 });
 
 test('a JavaScript constructor creates its fields in one order', () => {
