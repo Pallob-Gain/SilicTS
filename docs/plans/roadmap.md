@@ -60,7 +60,7 @@ subset of the first run. They cannot establish a new combined result.
 | Stage | Implementation and remaining evidence |
 | --- | --- |
 | NG1 | Keep the accepted integer loop baseline and the guarded fallback for unproven ranges. |
-| NG2 | Keep bounded table growth on the standard IDF heap. The collection checks combine growth and insertion, so they do not isolate growth under memory pressure. |
+| NG2 | Keep bounded table growth on the standard IDF heap. The [separate growth measurement](changes.md#map-and-set-growth-on-its-own-2026-12-23) of 2026-12-23 accepts it. |
 | NG3 | Four selected checks passed. The builder now separates push, unshift, splice and join dependencies. Linked sites still need attribution before removing more paths. |
 | NG4 | The first timer await took 70 → 68 µs in session 79. Short and steady waits were within 0.1 µs. Their absolute limits remain open. |
 | NG5 | Both fixed-string checks passed. Measure variable text and formatting separately. |
@@ -291,7 +291,7 @@ Efforts, board gates and expected effects (est.) for each stage are in
 | Stage | Content | Implementation status through 2026-12-18 | Main original work it carries |
 |---|---|---|---|
 | NG1 | Integer loop nests in the AOT. Complete compile-time proof where possible, a guarded integer version selected at the preheader only where proof is insufficient. Changes AGENTS.md (one body per registration, the permitted internal functions, the full-test sentence) and adds an integer-loop section to the AOT ABI v9 document. | Accepted on local `dev` after the [ES3C28P checks](design/wave1-es3c28p.md#ng1-alone). Main 0.3903, extended 0.9581, async 1.0038 (identical code). Guarded simple boxed fills now keep one loop. Track the 1 KiB raw JSON placement cost and the remaining cycle gaps. After N1 the integer versions serve `f64` code and JavaScript libraries. | Packed loop and overflow candidates; bounds hoisting across stable windows |
-| NG2 | Map and Set capacity growth on the ESP-IDF system heap | [D2 revised on 2026-12-15](design/ng2-system-heap.md). Retire the custom allocator. Defer the isolated release comparison to wave 6, immediately before the combined suites. | Container growth and short-lived memory peaks |
+| NG2 | Map and Set capacity growth on the ESP-IDF system heap | [D2 revised on 2026-12-15](design/ng2-system-heap.md). Retire the custom allocator. The [isolated comparison](changes.md#map-and-set-growth-on-its-own-2026-12-23) ran on 2026-12-23 in both orders. The extended suite takes 0.894 of the time and the lowest free internal RAM does not get worse by more than 1 KB. Accepted. | Container growth and short-lived memory peaks |
 | NG3 | Kernel-path trims and codegen hygiene: collector polls, checkpoint cadence, `i64` clock, string-equality fast path, `strictfp`, cold traps, position-record alias scope. M1.4 requires measurements before changing the position rule. | Verified the measured cursor PC change, six original speed gates, exact counts, worker and control probes in [session 53](#ng3-hardware-results-2026-12-18). Changing inputs and two integrated limits remain open. See the [revised scope](design/numeric/waves.md#33-ng3). | Size-audit M1.1 for scalars, M1.3 and M1.4 |
 | NG4 | Ready awaits and scheduler bookkeeping | [Combined NG8 and NG4 results](native-integration-results.md#ng8-and-ng4-combined-implementation). Reset, watchdog, offline worker, UI and muted Music checks ran. Warm and short stream regressions, four cycle goals and PCM underrun visibility remain open. | S4 suspension and microtask order |
 | NG5 | One documented `repr(C)` object model and native strings. AOT ABI v10: a new specification, and the AGENTS.md references to ABI v9 and to unexposed managed-value layouts change (decision D5). | String and literal projections and checked view windows ported. Board timing and the scope of remaining dynamic tables are open. | S2a header layout and the unified heap; string joins; literal-union ordinals; composite constant tables |
@@ -332,12 +332,12 @@ be attributed to the change of types and not to NG6 or NG7.
 
 | Wave | Stages | Decisions |
 |---|---|---|
-| 1 | NG1 accepted on local dev. The pool is retired. Evaluate table growth separately on the standard heap without holding wave 2 for the allocator experiment. | D1, revised D2 |
+| 1 | NG1 accepted on local dev. The pool is retired. Table growth was measured separately on 2026-12-23 and accepted. | D1, revised D2 |
 | 2 | NG3, NG4 and NG5 steps A to D (the escaping mixed-record fixture lands first). The user deferred T1 and its dependent link cache. Compiler speed work is outside the critical path. Keep all correctness, optimization and board checks. In parallel, N1 steps 0 to 5, 7a and 8: reference kit, rules, declarations, checker, range warnings, generated SDK copy, and the UVM39 format behind an internal switch. | D3, D4, D5 |
 | 3 | The rest of N1: runtime, lowering, AOT operations and range proofs, fast paths and dense lists for native kinds, loop blocks, the change of all sources, the editor plugin, and removal of dead paths. With it NG5-F (buffer and view headers) and direct typed-array, Buffer and DataView loads. The loops of `level()`, `pcmLevel`, `stepped-int16-sum` and `byte-scan` are gated here. | D8 |
 | 4 | NG6 (UVM40), then NG7: lists in the width of their element type, typed Map and Set after native records; NG5-E and NG5-G. | D6 |
 | 5 | NG8 and NG9 | none |
-| 6 | NG10, then the isolated Map and Set growth check, then the single full test run and the full board matrix | D7 |
+| 6 | NG10, the isolated Map and Set growth check (done on 2026-12-23), then the single full test run and the full board matrix | D7: evaluated, stays off |
 
 The reasons and the merge order are in [waves.md](design/numeric/waves.md).
 
