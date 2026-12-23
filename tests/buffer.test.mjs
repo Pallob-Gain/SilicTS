@@ -123,7 +123,7 @@ test('unsupported binary-memory operations and transitive mutable bindings fail 
 	assert.throws(() => compile(`const b=new BigInt64Array(4);`), /Cannot find name.*BigInt64Array/);
 	compare(`const Buffer={alloc:()=>1};console.log(Buffer.alloc());`);
 	assert.throws(() => compile(`function fill(offsetOrEncoding:i32|'utf8'){Buffer.alloc(4).fill('x',offsetOrEncoding);}fill(1);`), /statically known string or numeric/);
-	assert.throws(() => compile(`interface Forged {readonly length:i32;readonly [index:i32]:u8;}function size(value:Forged){return value.length;}console.log(size(new Uint8Array(4)));`), /opaque|binary|interface|Runtime function values/i);
+	assert.throws(() => compile(`interface Forged {readonly length:i32;readonly [index:i32]:u8;}function size(value:Forged){return value.length;}console.log(size(new Uint8Array(4)));`), /length is a built-in operation of Uint8Array/);
 	const ui = `import {createDisplay} from '@uvm/display';import {render,View,Text} from '@uvm/ui';
 		function read():u8{const b=new Uint8Array(1);return b[0];}
 		function App(){return <View><Text>{read()}</Text></View>;}const display=createDisplay({driver:'virtual',width:10,height:10});render(App,{display});`;

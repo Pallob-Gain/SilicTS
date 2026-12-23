@@ -134,7 +134,7 @@ test('multiple owners of one class keep separate fields and one verified method 
 	assert.deepEqual(fields(OP.FIELD_SET, /^Counter_step_/), [1]);
 });
 
-test('closed pair aliases keep native slots while escaped receivers retain ordinary property semantics', () => {
+test('closed pair aliases and instances that return themselves keep native slots', () => {
 	const fields = compile(`
 		interface Pair {x:i32; y:i32;}
 		function sum(p:Pair):i32 {return p.x+p.y;}
@@ -150,12 +150,12 @@ test('closed pair aliases keep native slots while escaped receivers retain ordin
 		other.x++;
 		console.log(sum(a),sum(b),box.read());
 	`, ['3 8 8']);
-	assert.deepEqual(fields(OP.FIELD_GET, /^startup$/), [6, 6, 6, 6, 6]);
-	assert.deepEqual(fields(OP.FIELD_SET, /^startup$/), [6]);
+	assert.deepEqual(fields(OP.FIELD_GET, /^startup$/), [6, 6, 6, 6, 6, 6]);
+	assert.deepEqual(fields(OP.FIELD_SET, /^startup$/), [6, 6]);
 	// Both inputs already have the exact representation at the call.
 	assert.deepEqual(fields(OP.UNBOX, /^sum$/), []);
 	assert.deepEqual(fields(OP.PRIMITIVE, /^sum$/), [(MACHINE_OP.ADD << 8) | 6]);
-	assert.deepEqual(fields(OP.FIELD_GET, /^Box_/), []);
+	assert.deepEqual(fields(OP.FIELD_GET, /^Box_/), [6]);
 	assert.deepEqual(fields(OP.FIELD_SET, /^Box_/), []);
 	const calls = fields.calls('startup');
 	assert.deepEqual(calls.map(name => name.replace(/_\d+$/, '')),

@@ -1,6 +1,7 @@
 // SilicTS retained instance arguments and conditional aliases. Project license not selected.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -8,7 +9,7 @@ import { compileSourceArtifact } from '../compiler/index.mjs';
 import { VALUE } from '../compiler/library.mjs';
 import { OP } from '../compiler/opcodes.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
-import { instructionOffset } from './package-sections.mjs';
+import { instructionOffset, patchInstruction } from './package-sections.mjs';
 
 // Compare unpruned and production builds on the same input and reset.
 async function compare(t, source, expected) {
@@ -43,7 +44,17 @@ async function compare(t, source, expected) {
 			}
 			return total;
 		}
-		return { names: functions.map(f => f.name), count };
+		// Store the receiver itself through the first direct field store of `name`.
+		function storeWrongKind(name) {
+			const id = functions.find(f => f.name === name).id, start = instructionOffset(binary, id);
+			const pc = Array.from({ length: binary.readUInt32LE(start - 4) }, (_, i) => i).find(i => binary[start + i * 8] === OP.FIELD_SET);
+			const at = start + pc * 8, receiver = binary.readUInt16LE(at + 2);
+			writeFileSync(input, patchInstruction(binary, id, pc, [OP.FIELD_SET, receiver, receiver, binary.readUInt32LE(at + 4)]));
+			const run = spawnSync(runtime, [input], { input: 'quit\n', encoding: 'latin1', timeout: 10000, windowsHide: true });
+			const { function: where, pc: failed, message } = decodeOutput(run.stdout)[0].failure;
+			assert.deepEqual([where, failed, message], [name, pc, 'panic: typed violation']);
+		}
+		return { names: functions.map(f => f.name), count, storeWrongKind };
 	}
 }
 
@@ -123,13 +134,14 @@ test('verified helper operands and retained data fields preserve numeric stores'
 	assert.equal(count('advance', OP.INVOKE_METHOD) + count('advance', OP.CALL), 0);
 });
 
-test('an integer annotation alone cannot justify a store through a retained parameter', async t => {
-	const { names, count } = await compare(t, family + `
+test('a direct store through a retained parameter still checks the kind of its value', async t => {
+	const { names, count, storeWrongKind } = await compare(t, family + `
 	function supply():int {console.log('effect');return 4;}
 	` + updating.replace('advance(x,4)', 'advance(x,supply())'), ['effect','effect','158 10 11']);
 	assert.ok(names.some(name => name.includes('_definition')));
 	assert.equal(count('advance', OP.CALL), 2);
-	assert.equal(count('advance', OP.FIELD_SET, 6), 0);
+	assert.equal(count('advance', OP.FIELD_SET), 2);
+	storeWrongKind('advance');
 });
 
 test('module arrays pass their elements to a closed consumer across repeated calls', async t => {
@@ -302,5 +314,5 @@ test('capturing a helper alias keeps the prototype and observes later mutations'
 	run();
 	`, ['8 true','20 true']);
 	assert.ok(names.some(name => name.includes('_definition')));
-	assert.equal(count('run', OP.FIELD_SET), 0);
+	assert.equal(count('run', OP.FIELD_SET), 1);
 });
