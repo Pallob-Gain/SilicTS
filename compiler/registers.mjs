@@ -30,6 +30,7 @@ import { fuseStringJoins } from './string-joins.mjs';
 import { foldRecordCopies, forwardOperands } from './scalar-copies.mjs';
 import { argumentSources, checkCopies, shareArgumentWindows } from './collection-keys.mjs';
 import { cellView } from './cells.mjs';
+import { checkOperands } from './checked-operands.mjs';
 
 export const MAX_REGISTERS = 256;
 export const MAX_VIRTUAL_REGISTERS = 65535;
@@ -1024,6 +1025,12 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			proof = programTypes(compiler, { lowerOrdering });
 		};
 		if (lowerPrivateCompletions(compiler, proof, info)) reproof();
+		let checked = false;
+		for (const fn of compiler.functions) {
+			const n = info.arity.get(fn.id) ?? 0, handlers = info.handlers.get(fn.id) ?? [];
+			checked = checkOperands(compiler, fn, proof.registers[fn.id], n, handlers, boundaries[fn.id]) || checked;
+		}
+		if (checked) reproof();
 		let held = false;
 		for (const fn of compiler.functions) held = holdLoopFields(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id]) || held;
 		if (held) reproof();

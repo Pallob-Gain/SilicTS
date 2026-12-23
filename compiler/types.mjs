@@ -6,7 +6,7 @@ import { MACHINE_PACKAGE_VERSION, RECORD_REP, machineResult, checkMachineInputs,
 export { REP } from './opcodes.mjs';
 const UNSEEN = RECORD_REP - 1; // outside the wire scalar and record ranges
 
-function constantRep(value) {
+export function constantRep(value) {
 	if (value === null) return REP.NULL;
 	switch (typeof value) {
 		case 'undefined': return REP.UNDEFINED;

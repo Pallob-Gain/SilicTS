@@ -22,7 +22,7 @@ export const unaryMachineOp = op => op === M.CONVERT || op === M.NEG || (op >= M
 const integer = rep => rep >= REP.U8 && rep <= REP.I64;
 const native = rep => rep >= REP.U8 && rep <= REP.F32;
 const numeric = rep => rep === REP.NUMBER || native(rep);
-const scalarRep = kind => kind === 0 ? REP.NUMBER : REP.U8 + kind - 1;
+export const scalarRep = kind => kind === 0 ? REP.NUMBER : REP.U8 + kind - 1;
 const storageRep = kind => kind === 10 ? REP.NUMBER : scalarRep(kind);
 
 // Check destinations before fixed-point inference. An out-of-range write

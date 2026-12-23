@@ -1,0 +1,113 @@
+// SilicTS typed copies of number operands. Project license not selected.
+import { OP, REP, writes } from './opcodes.mjs';
+import { reads } from './operands.mjs';
+import { MACHINE_OP as M, scalarRep, unaryMachineOp } from './numeric-bytecode.mjs';
+import { constantRep } from './types.mjs';
+
+const REGISTER_LIMIT = 4096, PATH_LIMIT = 16;
+const PLAIN = new Set([OP.CONST, OP.MOVE, OP.UNBOX, OP.PRIMITIVE, OP.POLL]);
+const jumps = op => op === OP.JUMP || op === OP.JUMP_FALSE;
+
+/** The operands that must have the kind of the operation, as registers. */
+function operands([op, , left, c]) {
+	const selector = c >>> 8 & 255;
+	if (op !== OP.PRIMITIVE || selector === M.CONVERT || selector >= M.WRAP && selector <= M.FITS ||
+		selector >= M.MIXED_EQ && selector <= M.MIXED_LE) return [];
+	return unaryMachineOp(selector) || selector === M.SHL || selector === M.SHR ? [left] : [left, c >>> 16];
+}
+
+/**
+ * A copy whose only readers are operations on one machine kind. Each writer
+ * must supply that kind, or copy an untyped value that the first operation
+ * after it would check. Checking the copy then stops the same programs.
+ */
+function checkCopies(fn, reps, arity, constants, excluded) {
+	const code = fn.instructions, uses = new Map(), definitions = new Map();
+	for (const [pc, instruction] of code.entries()) {
+		const typed = operands(instruction), rep = scalarRep(instruction[3] & 255);
+		const shift = typed.length === 1 && instruction[3] >>> 16;
+		for (const register of reads(instruction)) {
+			const want = typed.includes(register) && !(shift === register && typed[0] !== register) ? rep : REP.DYN;
+			uses.set(register, (uses.get(register) ?? want) === want ? want : REP.DYN);
+		}
+		for (const register of writes(instruction))
+			definitions.set(register, [...definitions.get(register) ?? [], pc]);
+	}
+	// Follow the one path from the copy to its first reader. Nothing with an
+	// effect may run in between.
+	const reaches = (pc, register) => {
+		for (let at = pc + 1, steps = 0; at < code.length && steps < PATH_LIMIT; steps++) {
+			const instruction = code[at], [op, , , target] = instruction;
+			if (reads(instruction).includes(register)) return true;
+			if (op === OP.JUMP) { at = target; continue; }
+			if (!PLAIN.has(op) || writes(instruction).includes(register)) return false;
+			at++;
+		}
+		return false;
+	};
+	let changed = false;
+	for (const [register, want] of uses) {
+		const writers = definitions.get(register) ?? [];
+		if (want === REP.DYN || register < arity || excluded.has(register) || reps[register] !== REP.DYN) continue;
+		const open = writers.filter(pc => {
+			const [op, , b] = code[pc];
+			return (op === OP.MOVE ? reps[b] : op === OP.CONST ? constantRep(constants[b]) : undefined) !== want;
+		});
+		if (!open.length || !open.every(pc => code[pc][0] === OP.MOVE && !code[pc][3] && reps[code[pc][2]] === REP.DYN &&
+			reaches(pc, register))) continue;
+		for (const pc of open) code[pc] = [OP.UNBOX, register, code[pc][2], want];
+		reps[register] = want;
+		changed = true;
+	}
+	return changed;
+}
+
+/**
+ * A value of type `T | undefined` stays untyped after its test, and so do some
+ * call results. An operation with such an operand leaves native code, and the
+ * runtime checks the operand there. Check it in an instruction of its own, so
+ * the operation itself stays native. A value of another kind stops the program
+ * in both forms, before any effect. The verifier proves every type again.
+ */
+export function checkOperands(compiler, fn, reps, arity, handlers, boundary) {
+	// A declared parameter and a list element get their own check later, which
+	// also covers their copies.
+	const declared = new Set([...(fn.scalarInputs ?? []).map(input => input.register), ...(fn.scalarReads ?? []).map(read => read.value)]);
+	const code = fn.instructions, kinds = [...reps], start = new Uint32Array(code.length + 1), next = [];
+	for (const [op, dst, src] of code) if (op === OP.MOVE && declared.has(src)) declared.add(dst);
+	const changed = checkCopies(fn, kinds, arity, compiler.constants, new Set([...declared, ...handlers.map(h => h.catchRegister)]));
+	for (const [pc, instruction] of code.entries()) {
+		const checks = new Map(), want = scalarRep(instruction[3] & 255);
+		for (const register of operands(instruction)) {
+			if (kinds[register] !== REP.DYN || declared.has(register) || checks.has(register) || fn.registers >= REGISTER_LIMIT) continue;
+			checks.set(register, fn.registers++);
+			next.push([OP.UNBOX, checks.get(register), register, want]);
+		}
+		start[pc] = next.length - checks.size;
+		if (checks.size) {
+			const [, , left, c] = instruction, right = c >>> 16;
+			instruction[2] = checks.get(left) ?? left;
+			if (operands([OP.PRIMITIVE, 0, left, c]).length === 2) instruction[3] = ((checks.get(right) ?? right) << 16 | c & 0xffff) >>> 0;
+		}
+		next.push(instruction);
+	}
+	start[code.length] = next.length;
+	if (next.length === code.length) return changed;
+	for (const instruction of next) if (jumps(instruction[0])) instruction[3] = start[instruction[3]];
+	fn.instructions = next;
+	for (const handler of handlers) {
+		handler.start = start[handler.start];
+		handler.end = start[handler.end];
+		handler.catchPC = start[handler.catchPC];
+	}
+	// The operation itself now follows its checks.
+	const own = pc => start[pc + 1] - 1;
+	if (boundary.code === code) {
+		boundary.code = next;
+		boundary.boxes = boundary.boxes.map(own);
+	}
+	if (fn.implicitReturns) fn.implicitReturns = fn.implicitReturns.map(own);
+	if (fn.scalarReads) fn.scalarReads = fn.scalarReads.map(read => ({ ...read, pc: own(read.pc) }));
+	compiler.sourceMap?.remapPCs(fn.id, start);
+	return true;
+}

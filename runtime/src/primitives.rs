@@ -527,7 +527,7 @@ pub(super) fn operation(kind: u8, op: usize, left: &Value, right: Option<&Value>
     if matches!(op, 12..=14) {
         let order = match kind {
             2 | 4 | 6 | 8 => Some(left.signed().cmp(&right.signed())),
-            1 | 3 | 5 | 7 => Some(left.bits.cmp(&right.bits)),
+            1 | 3 | 5 | 7 => Some({ left.bits }.cmp(&{ right.bits })),
             _ => left.float().partial_cmp(&right.float()),
         };
         return Ok(Value::Bool(match op {
