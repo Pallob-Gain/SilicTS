@@ -216,6 +216,10 @@ the host. Keep the host responsive while a session runs.
   function within one register of the limit no longer compiled. A number that a closure
   reads before its first assignment stops the program with `typed violation`. It said
   `primitive numeric kind mismatch` before.
+- NG2. A list that can be the same value as a tuple or an array pattern's literal, such
+  as `const [row] = on ? list : [{ name: 'none' }]`, claimed one record layout for
+  both and stopped the program. It keeps general records now. `list.concat([{ ... }])`
+  with a new record compiles.
 - `list.splice(start)` removed nothing. It now removes every element from `start`
   on, like in JavaScript. An explicit `undefined` count still removes none.
 - N1. A number written through a setter without a getter kept the type of the

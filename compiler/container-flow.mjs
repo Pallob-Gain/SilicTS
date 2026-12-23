@@ -256,7 +256,9 @@ export function containerFlow(compiler) {
 		if (ts.isArrayLiteralExpression(node)) {
 			const site = fresh();
 			if (arrayType(typeOf(node))) site.add('literals', node);
-			else site.setGeneral();
+			// The slots of a tuple have no common element. A list that meets
+			// the literal must not claim a layout for them.
+			else site.setOpen();
 			return site;
 		}
 		if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) return functionSite(node);

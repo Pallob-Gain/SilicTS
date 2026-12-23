@@ -52,5 +52,7 @@ function slot(checker, type, index) {
 	if (checker.isArrayType(type)) return checker.getTypeArguments(type)[0];
 	if (checker.isTupleType(type)) return checker.getTypeArguments(type)[index];
 	// ConcatArray<T> and other lists declare the element as an index type.
-	return checker.getIndexInfosOfType(type)[0]?.type;
+	// Only one arm of T | ConcatArray<T> does.
+	const element = part => checker.getIndexInfosOfType(part)[0]?.type;
+	return element(type) ?? (type.isUnion() ? type.types.map(element).find(Boolean) : undefined);
 }

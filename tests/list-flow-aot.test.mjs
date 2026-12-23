@@ -331,3 +331,27 @@ test('element loops ask the runtime at most once per step', { timeout: 300_000 }
 		}
 	}, 'panic: index 7.0 outside sequence of length 7');
 });
+
+// A tuple has no common element, so a list that can be one keeps general records.
+test('a list can meet a tuple, and a new record can join a list', { timeout: 300_000 }, async t => {
+	const source = `
+interface Row { name: string; count?: i32 }
+function first(list: Row[], on: boolean): string { const [row] = on ? list : [{ name: 'none' }]; return row.name + String(row.count ?? -1); }
+console.log(first([{ name: 'x', count: 3 }], true), first([], false));
+const list: Row[] = [{ name: 'a', count: 5 }], pair: [Row, Row] = [{ name: 'p' }, { name: 'q', count: 7 }];
+const both: Row[][] = [list, list.length > 3 ? list : pair];
+let text = '';
+for (const rows of both) for (const row of rows) text += row.name + String(row.count ?? 0) + ' ';
+const frozen: readonly Row[] = list.length > 3 ? list : [{ name: 'c' }] as const;
+const written: Row[] = list.length > 3 ? list : [{ name: 's' }] satisfies [Row];
+console.log(text, frozen[0].name, written[0].name);
+const numbers: i32[] = [4, 5], slots: [i32, i32] = [7, 8], chosen: i32[] = numbers.length > 3 ? numbers : slots;
+let sum: i32 = 0;
+for (const x of chosen) sum += x;
+console.log(sum, numbers[1] + chosen[1]);
+const joined = list.concat([{ name: 'n' }, { name: 'm', count: 1 }], { name: 'o' });
+const [, second] = list.concat([{ name: 'z', count: 9 }]);
+console.log(joined.length, joined[2].count ?? 0, joined[3].name, second.name, second.count ?? 0, list.concat([{ name: 'i' }])[1].name);
+`;
+	await compareTyped(t, source, nodeLogs(source), () => {});
+});
