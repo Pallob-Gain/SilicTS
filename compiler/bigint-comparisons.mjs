@@ -24,16 +24,22 @@ export function mixedBigIntOrder(checker, node) {
 	return order.has(node.operatorToken.kind) && mixed(checker, node);
 }
 
+// The compiler adds declarations to a catch clause that have no text of their
+// own. ts.getTokenAtPosition rejects such a clause, so search the tree itself.
+function comparisonAt(node, start, end, file) {
+	if (node.pos > start || node.end < end) return undefined;
+	if (node.end === end && ts.isBinaryExpression(node) && node.getStart(file) === start) return node;
+	return ts.forEachChild(node, child => comparisonAt(child, start, end, file));
+}
+
 // TS2367 also fires for the loose comparison specified in section 18. Exempt
 // only the diagnosed == or != expression, never === or an enclosing test.
 export function filterBigIntDiagnostics(program, diagnostics) {
 	return diagnostics.filter(d => {
 		if (d.code !== 2367 || !d.file || d.start === undefined || !d.length) return true;
-		for (let n = ts.getTokenAtPosition(d.file, d.start); n && n.getStart() === d.start; n = n.parent) {
-			if (n.end !== d.start + d.length || !ts.isBinaryExpression(n)) continue;
-			return (n.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsToken &&
-				n.operatorToken.kind !== ts.SyntaxKind.ExclamationEqualsToken) || !mixed(program.getTypeChecker(), n);
-		}
-		return true;
+		const comparison = comparisonAt(d.file, d.start, d.start + d.length, d.file);
+		if (!comparison) return true;
+		return (comparison.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsToken &&
+			comparison.operatorToken.kind !== ts.SyntaxKind.ExclamationEqualsToken) || !mixed(program.getTypeChecker(), comparison);
 	});
 }

@@ -173,6 +173,16 @@ test('BigInt methods require narrowing mixed numeric union receivers', () => {
 	for(const method of ['toString','valueOf']) assert.throws(()=>compile(`function report(value:int|bigint){value.${method}();}report(42);report(42n);`),/Narrow the receiver to bigint/);
 	assert.deepEqual(logs(run(runtime,[compile(`function report(value:1n|2n){console.log(value.toString(),value.valueOf());}report(1n);report(2n);function narrowed(value:int|bigint){if(typeof value==='bigint')console.log(value.toString(),value.valueOf());else console.log(String(value));}narrowed(42);narrowed(42n);`).input])),['1 1','2 2','42','42 42']);
 });
+test('comparisons inside a catch clause keep their source diagnostics', () => {
+	const compare = (condition, clause = 'catch (error)') => () => compileSource(
+		`function f(kind: 'a' | 'b'): void { try { console.log(kind); } ${clause} { if (${condition}) console.log('x'); } }\nf('a');`);
+	assert.throws(compare('error.message === 3'), /:1:\d+: This comparison appears to be unintentional/);
+	assert.throws(compare("kind === 'c'"), /:1:\d+: This comparison appears to be unintentional/);
+	assert.throws(compare("kind === 'c'", 'catch'), /:1:\d+: This comparison appears to be unintentional/);
+	assert.throws(compare('1n === error.message.length'), /:1:\d+: This comparison appears to be unintentional/);
+	assert.doesNotThrow(compare('1n == error.message.length'));
+});
+
 test('BigInt literals and operations are versioned and bounded during compilation', () => {
 	assert.throws(() => compile(`console.log(0x1${'0'.repeat(1024)}n);`), /4096-bit resource limit/);
 	assert.throws(() => compile('console.log(+1n);'), /Unary \+ is not defined for BigInt|cannot be applied to type/);
