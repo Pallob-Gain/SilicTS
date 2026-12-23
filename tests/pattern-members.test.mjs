@@ -106,6 +106,41 @@ test('nested patterns read every iterable and convert each number to its target'
 	const { buffer: { byteLength } } = new Uint8Array(4); console.log(byteLength / 3);
 `, ['k 2', 'k 0.5', 'k 2', 'a 0.375', 'b 2', '0 0.375', '0.375', '0.5', '0.25', '0.5', '2', '3', '2', '0 abc 2', '1'], () => {}));
 
+test('an assignment pattern reads a numeric key like an index', t => compareTyped(t, `
+	let x: f64 = 0, y: f64 = 0, n = 0, small: u8 = 0;
+	const ints: i32[] = [25], rows: i32[][] = [[25]], records: { v: i32 }[] = [{ v: 25 }], sets = [new Set([25])];
+	const fresh = [25, 3], tuple = [25, 'a'] as const, item: i32 = 9;
+	({ 0: x } = ints); console.log(x / 4);
+	({ 0: [x] } = rows); console.log(x / 4);
+	({ 0: { v: x } } = records); console.log(x / 4);
+	({ 0: { size: x } } = sets); console.log(x / 4);
+	({ 1: x } = fresh); console.log(x / 4);
+	({ 0: x } = tuple); console.log(x / 4);
+	({ 0: x, 1: y } = [item, 3]); console.log(x / 4, y / 4);
+	({ 0: { 0: x }, length: y } = [[5]]); console.log(x / 4, y / 4);
+	({ 0: n } = ints); console.log(n / 4);
+	({ 0: small } = [300, item]); console.log(small);
+	({ 3: x = item } = ints); console.log(x / 4);
+	for ({ 0: x } of rows) console.log(x / 4);
+`, ['6.25', '6.25', '6.25', '0.25', '0.75', '6.25', '2.25 0.75', '1.25 0.25', '6', '44', '2.25', '6.25'], () => {}));
+
+test('an assignment pattern takes the elements of an iterable from its cursor', t => compareTyped(t, `
+	class Cursor<K> {
+		private i = 0;
+		constructor(readonly name: K) {}
+		next(): IteratorResult<Set<i32>> { return this.i++ < 2 ? { done: false, value: new Set([1, 2]) } : { done: true, value: undefined }; }
+	}
+	class Sets { [Symbol.iterator](): Cursor<string> { return new Cursor('sets'); } }
+	class Ready { private i = 0; next() { return { done: this.i++ > 1, value: { v: 25, l: [5] } }; } }
+	class Records { [Symbol.iterator](): Ready { return new Ready(); } }
+	let n = 0, x: f64 = 0, y: f64 = 0;
+	[{ size: n }] = new Sets(); console.log(n / 2);
+	[, { size: x }] = new Sets(); console.log(x / 4);
+	[{ v: x, l: [y] }] = new Records(); console.log(x / 4, y / 4);
+	const read = <T extends Iterable<Set<i32>>>(sets: T): void => { [{ size: x }] = sets; };
+	read(new Sets()); console.log(x / 4);
+`, ['1', '0.5', '6.25 1.25', '0.5'], () => {}));
+
 test('an inferred accumulator reads a pattern slot with the width of its source', t => compareTyped(t, { source: `
 	import { size } from './size.js';
 	const wide: i64 = 5000000001, byte: u8 = 5, on = byte > 4;

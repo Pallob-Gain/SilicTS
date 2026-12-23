@@ -12,7 +12,7 @@ import { freshWidths, isMixed, joinWidths, projectedArgument } from './numeric-c
 import { commonType, constantType, defaultType, isFloat, resultType, underlyingType } from './numeric-rules.mjs';
 import { contextualType, targetType } from './contextual-types.mjs';
 import { presentType } from './optional-types.mjs';
-import { elementType, isInferredField } from './pattern-members.mjs';
+import { elementType, indexedType, isInferredField } from './pattern-members.mjs';
 import { isCounting, isScriptRead } from './script-numbers.mjs';
 
 const arithmetic = new Set(['+', '-', '*', '/', '%', '**', '<<', '>>', '>>>', '|', '&', '^']);
@@ -792,8 +792,8 @@ export function machineExpressions(validator, declarations, options) {
 		const array = ts.isArrayLiteralExpression(target);
 		patternTargets.add(target);
 		if (array) arrayKinds.set(target, undefined);
-		const literal = receiver && (array ? ts.isArrayLiteralExpression(receiver) : ts.isObjectLiteralExpression(receiver));
-		const positional = literal && array && !receiver.elements.some(ts.isSpreadElement);
+		const literal = receiver && (array ? ts.isArrayLiteralExpression(receiver) : isLiteral(receiver));
+		const positional = literal && ts.isArrayLiteralExpression(receiver) && !receiver.elements.some(ts.isSpreadElement);
 		let proved = 0, copied = false;
 		if (positional) arrayKinds.set(receiver, undefined);
 		const slots = array ? target.elements : target.properties;
@@ -809,13 +809,15 @@ export function machineExpressions(validator, declarations, options) {
 				leaf = unwrap(leaf.left);
 			}
 			const field = type && checker.getPropertyOfType(type, key);
+			// ({ 0: value } = list) reads an element like [value] = list.
+			const indexed = array || type && /^\d+$/.test(key) && (isTuples(type) || !field && !!indexedType(checker, type, key, slot));
 			const member = entry ? entry[key] : field ? checker.getTypeOfSymbolAtLocation(field, slot) : type &&
-				(array ? indexType(type) ?? elementType(checker, type, index, slot) : checker.getIndexTypeOfType(type, ts.IndexKind.String));
-			const item = positional ? receiver.elements[index] : literal && !array && !receiver.properties.some(ts.isSpreadAssignment)
-				? receiver.properties.find(p => patternKey(p.name) === key) : undefined;
+				(indexed ? indexType(type) ?? elementType(checker, type, key, slot) : checker.getIndexTypeOfType(type, ts.IndexKind.String));
+			const item = positional ? indexed ? receiver.elements[key] : undefined : literal && !array && ts.isObjectLiteralExpression(receiver) &&
+				!receiver.properties.some(ts.isSpreadAssignment) ? receiver.properties.find(p => patternKey(p.name) === key) : undefined;
 			const source = !item || ts.isOmittedExpression(item) ? undefined :
-				array ? item : ts.isPropertyAssignment(item) ? item.initializer : ts.isShorthandPropertyAssignment(item) ? item.name : undefined;
-			const step = [...path, !array ? key : type && isTuples(type) ? index : '*'];
+				indexed ? item : ts.isPropertyAssignment(item) ? item.initializer : ts.isShorthandPropertyAssignment(item) ? item.name : undefined;
+			const step = [...path, !indexed ? key : type && isTuples(type) ? +key : '*'];
 			if (pattern(leaf)) {
 				// The written type of a field names every slot below it.
 				const { valueDeclaration: owner } = field ?? {}, written = owner?.type && !ts.isFunctionLike(owner) && !js(owner);
@@ -842,9 +844,9 @@ export function machineExpressions(validator, declarations, options) {
 			const from = source ? ts.isShorthandPropertyAssignment(item)
 				? binding(checker.getShorthandAssignmentValueSymbol(item)?.valueDeclaration) ?? expression(source)
 				: expression(source, to)
-				: array ? (field ? tupleSlot(member) : receiver && arrayElement(receiver)) ?? annotated(member)
+				: indexed ? (field ? tupleSlot(member) : receiver && arrayElement(receiver)) ?? annotated(member)
 				: lengthWidth(type, key) ?? inferredMember(field) ?? binding(field?.valueDeclaration) ?? annotated(member);
-			const known = !source && array && rows && from === 'f64' ? rows(type, key, step) : from;
+			const known = !source && indexed && rows && from === 'f64' ? rows(type, key, step) : from;
 			if (from && !known) report(leaf, 98019,
 				'The numeric type of this slot is not known here. Declare the type of the value that this pattern reads.');
 			if (!known) continue;

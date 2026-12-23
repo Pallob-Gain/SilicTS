@@ -47,20 +47,36 @@ function constValue(node) {
 	return node;
 }
 
-// [{ size }] = sets reads its pattern from an element of any iterable.
+/** The element that ({ 0: value } = list) reads, or undefined for a record. */
+export function indexedType(checker, type, name, node) {
+	if (!/^\d+$/.test(name)) return;
+	const slot = checker.isTupleType(type) && checker.getPropertyOfType(type, name);
+	return slot ? checker.getTypeOfSymbolAtLocation(slot, node) :
+		checker.getIndexInfosOfType(type).find(info => !(info.keyType.flags & ts.TypeFlags.StringLike))?.type;
+}
+
+// [{ size }] = sets reads its pattern from an element of any iterable. A
+// class can return its own cursor, so only next() states the element.
 export function elementType(checker, type, index, node) {
-	const slot = checker.isTupleType(type) && checker.getPropertyOfType(type, String(index));
-	if (slot) return checker.getTypeOfSymbolAtLocation(slot, node);
-	const element = checker.getIndexTypeOfType(type, ts.IndexKind.Number);
+	const element = indexedType(checker, type, String(index), node);
 	if (element) return element;
-	const method = checker.getPropertiesOfType(type).find(item => String(item.escapedName).startsWith('__@iterator'));
-	const cursor = method && checker.getTypeOfSymbolAtLocation(method, node).getCallSignatures()[0]?.getReturnType();
-	return cursor?.target ? checker.getTypeArguments(cursor)[0] : undefined;
+	const result = (owner, name) => {
+		const method = owner && checker.getPropertiesOfType(owner).find(item => name(String(item.escapedName)));
+		return method && checker.getTypeOfSymbolAtLocation(method, node).getCallSignatures()[0]?.getReturnType();
+	};
+	const next = result(result(type, name => name.startsWith('__@iterator')), name => name === 'next');
+	const values = (next?.isUnion() ? next.types : next ? [next] : []).flatMap(item => {
+		const done = item.getProperty('done'), value = item.getProperty('value');
+		const ends = done && checker.typeToString(checker.getTypeOfSymbolAtLocation(done, node)) === 'true';
+		return value && !ends ? [checker.getTypeOfSymbolAtLocation(value, node)] : [];
+	});
+	return values.length ? checker.getUnionType(values) : undefined;
 }
 
 /** Every type of value that this pattern can receive. TypeScript names the
  * source of a binding pattern. A nested assignment pattern takes a member of
- * the outer source, or its own default. */
+ * the outer source, or its own default. The result is undefined if one of
+ * these members has no known type. */
 export function patternTypes(checker, pattern) {
 	if (!isLiteral(pattern)) return constituents(checker, checker.getTypeAtLocation(pattern));
 	const types = [];
@@ -73,12 +89,20 @@ export function patternTypes(checker, pattern) {
 	const { parent } = slot;
 	if (ts.isForOfStatement(parent)) return constituents(checker, checker.getTypeOfAssignmentPattern(pattern));
 	const name = ts.isPropertyAssignment(parent) ? memberName(checker, parent.name) : undefined;
-	for (const type of patternTypes(checker, ts.isPropertyAssignment(parent) ? parent.parent : parent)) {
+	const sources = patternTypes(checker, ts.isPropertyAssignment(parent) ? parent.parent : parent);
+	for (const type of sources ?? [undefined]) {
+		if (!type) return;
+		if (type.flags & ts.TypeFlags.Any) {
+			types.push(type);
+			continue;
+		}
 		const field = name !== undefined && checker.getPropertyOfType(type, name);
-		const member = field ? checker.getTypeOfSymbolAtLocation(field, pattern) :
-			ts.isPropertyAssignment(parent) ? checker.getIndexTypeOfType(type, ts.IndexKind.String) :
-				elementType(checker, type, parent.elements.indexOf(slot), pattern);
+		const member = field ? checker.getTypeOfSymbolAtLocation(field, pattern) : !ts.isPropertyAssignment(parent) ?
+			elementType(checker, type, parent.elements.indexOf(slot), pattern) :
+			indexedType(checker, type, name, pattern) ?? checker.getIndexTypeOfType(type, ts.IndexKind.String);
 		if (member) types.push(...constituents(checker, member));
+		// A shorter tuple holds undefined here, so only the default is read.
+		else if (!checker.isTupleType(type)) return;
 	}
 	return types;
 }
@@ -93,9 +117,10 @@ export function patternMember(library, fn, pattern, name, value, key, node) {
 			compiler.isSerialBufferType(type) || compiler.isNativeHandleType(type) || compiler.asyncLanguage.isDate(type) ||
 			compiler.asyncLanguage.isPromise(type) || type.getCallSignatures().length ? 'opaque' : undefined);
 	};
+	if (!types?.length) fn.fail(node, 'The type of the value that this pattern reads is not known here. Store the value in a variable with a written type first');
 	const kinds = new Set(types.map(kindOf));
 	const named = memberName(checker, name);
-	const sequence = types.length && [...kinds].every(kind => kind === 'string' || kind === 'array');
+	const sequence = [...kinds].every(kind => kind === 'string' || kind === 'array');
 	const special = [...kinds].some(kind => kind !== undefined && kind !== 'string' && kind !== 'array');
 	if (!special && !(sequence && named === 'length')) return library.get(fn, value, key(), node);
 	if (kinds.size > 1 && !sequence) library.failMixed(fn, node, types.map(type => library.typeText(type)).join(' | '), named);

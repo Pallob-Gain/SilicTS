@@ -1,7 +1,7 @@
 // SilicTS machine-numeric assignment analysis (S3.2 and A.3). Project license not selected.
 import ts from 'typescript';
 import { numericSeeds } from './numeric-overloads.mjs';
-import { isInferredField, slotSource } from './pattern-members.mjs';
+import { indexedType, isInferredField, slotSource } from './pattern-members.mjs';
 import { commonType, constantType, resultType, defaultType, isFloat, machineType, promote, storageType, typeFact } from './numeric-rules.mjs';
 
 const ladder = ['i32', 'u32', 'i64', 'u64'];
@@ -471,6 +471,9 @@ function projectAssignments(validator, write, keyOf) {
 	function child(expr, source, array, key, node) {
 		if (key === undefined || (!expr && !source)) return {};
 		expr = unparen(expr);
+		// ({ 0: value } = list) reads an element like [value] = list.
+		if (!array && /^\d+$/.test(key) && (expr ? !!indexedType(validator.checker, validator.checker.getTypeAtLocation(expr), key, node) :
+			['array', 'tuple'].includes(source.kind))) [array, key] = [true, +key];
 		if (expr && array && ts.isArrayLiteralExpression(expr)) {
 			if (expr.elements.slice(0, key + 1).some(ts.isSpreadElement)) return {};
 			const item = expr.elements[key];
