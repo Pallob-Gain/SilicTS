@@ -1,6 +1,7 @@
 // SilicTS types of new literals beside existing containers. Project license not selected.
 import ts from 'typescript';
 import { numericReturns } from './numeric-assignment.mjs';
+import { elementType } from './pattern-members.mjs';
 import { isScriptRead, isTarget } from './script-numbers.mjs';
 
 const choice = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken]);
@@ -32,7 +33,7 @@ export function alternatives(node) {
 /** The static name of a property or of a pattern element. */
 const nameOf = name => ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name) ? name.text : undefined;
 const keyOf = node => ts.isArrayBindingPattern(node.parent) ? String(node.parent.elements.indexOf(node)) : nameOf(node.propertyName ?? node.name);
-const parts = (checker, type) => (type = checker.getNonNullableType(type)).isUnion() ? type.types : [type];
+const parts = (checker, type) => !type ? [] : (type = checker.getNonNullableType(type)).isUnion() ? type.types : [type];
 const isNumber = (checker, type) => checker.isTypeAssignableTo(checker.getNonNullableType(type), checker.getNumberType());
 
 /**
@@ -47,7 +48,7 @@ export function pairLiterals(node, checker, found) {
 		const literals = items.filter(isLiteral), others = items.filter(item => !isLiteral(item)).map(item => {
 			if (!ts.isSpreadElement(item)) return { source: item, type: typeAt(item) };
 			const list = checker.getNonNullableType(typeAt(item.expression));
-			return { source: item.expression, type: checker.isArrayType(list) ? checker.getTypeArguments(list)[0] : list };
+			return { source: item.expression, type: checker.getIndexTypeOfType(list, ts.IndexKind.Number) ?? elementType(checker, list, 0, item) };
 		}).concat(declared).filter(({ type }) => parts(checker, type).some(part => part.flags & ts.TypeFlags.Object));
 		if (others.length) for (const literal of literals) others.some(({ source, type }) => found(literal, checker.getNonNullableType(type), source));
 		else if (literals.length > 1) {

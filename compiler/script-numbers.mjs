@@ -199,7 +199,7 @@ function assignedFields(node, checker) {
 }
 
 function scan(file, checker) {
-	const reads = new Map(), writes = new Map(), shadows = new Map(), fields = new Map(), fieldTypes = new Map(), uses = new Map(), errors = new Map(), literals = new Map();
+	const reads = new Map(), writes = new Map(), shadows = new Map(), fields = new Map(), fieldTypes = new Map(), uses = new Map(), errors = new Map(), literals = new Map(), misfits = new Map();
 	const declaration = node => {
 		let symbol = checker.getSymbolAtLocation(node);
 		if (symbol?.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
@@ -268,8 +268,12 @@ function scan(file, checker) {
 				const isNumber = checker.isTypeAssignableTo(checker.getNonNullableType(checker.getTypeAtLocation(item)), checker.getNumberType());
 				return isBranded(slot) && isNumber && !holdsExactly(item, slot.aliasSymbol?.name) && { item, kind: slot.aliasSymbol?.name };
 			});
-			if (problem) errors.set(key(problem.item), 'The value beside this literal stores ' + problem.kind +
-				', which cannot hold every number that this expression can have. Write the type of the literal in a JSDoc comment.');
+			if (problem) {
+				let { item } = problem;
+				while (casts.has(item)) item = item.expression;
+				misfits.set(key(item), 'The value beside this literal stores ' + problem.kind +
+					', which cannot hold every number that this expression can have. Write the type of the literal in a JSDoc comment.');
+			}
 			else if (text) literals.set(key(literal), text);
 			return !!text || !!problem;
 		});
@@ -339,7 +343,7 @@ function scan(file, checker) {
 			shadows.set(key(decl), text);
 		}
 	}
-	return { reads, shadows, fields, fieldTypes, literals, types, steps, uses, errors };
+	return { reads, shadows, fields, fieldTypes, literals, types, steps, uses, errors, misfits };
 }
 
 function place(node, parent, range, file) {
@@ -358,7 +362,7 @@ function replaceChild(parent, node, next) {
 	}
 }
 
-function project(file, { reads, shadows, fields, fieldTypes, literals, types: counted, steps, uses, errors }) {
+function project(file, { reads, shadows, fields, fieldTypes, literals, types: counted, steps, uses, errors, misfits }) {
 	problems.set(file, []);
 	const types = ts.createSourceFile('cast.ts', [...new Set([...reads.values(), ...shadows.values(), ...fieldTypes.values(), ...literals.values()])].filter(Boolean)
 		.map(text => 'type _ = ' + text + ';').join('\n'), ts.ScriptTarget.Latest, false);
@@ -407,7 +411,10 @@ function project(file, { reads, shadows, fields, fieldTypes, literals, types: co
 		if (ts.isVariableDeclaration(node) && counted.has(key(node))) countIn(node);
 		if ((ts.isBinaryExpression(node) || isUpdate(node)) && steps.has(key(node))) counting.add(node);
 	}
-	for (const node of nodes) if (errors.has(key(node))) problems.get(file).push({ node, text: errors.get(key(node)) });
+	for (const node of nodes) {
+		const text = errors.get(key(node)) ?? misfits.get(key(node));
+		if (text) problems.get(file).push({ node, text });
+	}
 	for (const node of nodes) {
 		const stored = ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node) ? literals.get(key(node)) : undefined;
 		if (stored) replaceChild(node.parent, node, read(node, stored));
@@ -524,25 +531,22 @@ function project(file, { reads, shadows, fields, fieldTypes, literals, types: co
 export function scriptProgram(program, options, host) {
 	const files = program.getSourceFiles().filter(isScript).map(file => file.fileName);
 	if (!files.length) return program;
-	const plans = new Map(files.map(file => [file, { reads: new Map(), shadows: new Map(), fields: new Map(), fieldTypes: new Map(), literals: new Map(), uses: new Map(), errors: new Map(), types: new Set(), steps: new Set() }]));
-	for (let round = 0; round < 8; round++) {
-		const checker = program.getTypeChecker();
-		let changed = false;
-		for (const name of files) {
-			const plan = plans.get(name), next = scan(program.getSourceFile(name), checker);
-			// Reads of a literal depend on its type. Plan them in the next round.
-			const waits = [...next.literals.keys()].some(node => !plan.literals.has(node));
-			for (const part of waits ? ['literals'] : ['reads', 'shadows', 'fields', 'fieldTypes', 'literals', 'uses', 'errors']) for (const [node, text] of next[part]) {
-				if (plan[part].has(node)) continue;
-				plan[part].set(node, text);
-				changed = true;
-			}
-			for (const part of waits ? [] : ['types', 'steps']) for (const node of next[part]) {
-				changed ||= !plan[part].has(node);
-				plan[part].add(node);
-			}
+	const parts = ['reads', 'shadows', 'fields', 'fieldTypes', 'uses', 'errors', 'types', 'steps'];
+	const plans = new Map(files.map(file => [file, Object.fromEntries([...parts, 'literals', 'misfits'].map(part => [part, new Map()]))]));
+	for (let round = 0; round < 32; round++) {
+		const checker = program.getTypeChecker(), found = new Map(files.map(file => [file, scan(program.getSourceFile(file), checker)]));
+		const add = (...parts) => files.flatMap(file => parts.flatMap(part => [...found.get(file)[part]].map(item => {
+			const [node, text] = Array.isArray(item) ? item : [item, true], plan = plans.get(file)[part];
+			return !plan.has(node) && plan.set(node, text);
+		}))).some(Boolean);
+		// A record that a script makes from s.length holds binary64 numbers, but
+		// its type shows them only after the reads are converted. A new literal
+		// takes its types from the values beside it, so it waits for them. Each
+		// other plan can depend on that literal and starts again.
+		if (!add(...parts)) {
+			if (add('literals')) for (const plan of plans.values()) for (const part of parts) plan[part].clear();
+			else if (!add('misfits')) return program;
 		}
-		if (!changed) return program;
 		const previous = program;
 		program = ts.createProgram(program.getRootFileNames(), options, { ...host,
 			getSourceFile: (name, ...rest) => plans.has(name) ? project(host.getSourceFile(name, ...rest), plans.get(name))

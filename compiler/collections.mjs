@@ -336,8 +336,8 @@ export class CollectionLanguage {
 		}
 		const input=args[0]?fn.expression(args[0]):this.lib.undefined(fn,node);
 		// A JavaScript copy of machine numbers stores binary64 values.
-		const machine=this.compiler.machine,copies=machine?.report.scriptCopies.get(node)??[],form=['construct',kind,...copies.map(from=>from??'')].join('_');
-		const copied=(fn,value,from)=>from&&from!=='f64'?machine.convertMember(fn,node,value,from,'f64','optional'):value;
+		const machine=this.compiler.machine,copies=machine?.report.scriptCopies.get(node)??[],form=['construct',kind,...copies.map(from=>from?.join('+')??'')].join('_');
+		const copied=(fn,value,from=[])=>from.reduce((value,kind)=>machine.convertMember(fn,node,value,kind,'f64','optional'),value);
 		let helper=this.helpers.get(form);
 		if(!helper){
 			helper=this.compiler.makeFunction(`__${form}`);this.helpers.set(form,helper);

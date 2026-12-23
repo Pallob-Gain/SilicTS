@@ -1855,17 +1855,30 @@ export function machineExpressions(validator, declarations, options) {
 	}
 	// new Map(entries) and new Set(values) in JavaScript create a container that
 	// can store any number, like [...list]. The constructor converts each value.
+	// Each slot lists the machine types that its sources store.
 	function scriptCopy(node, decl, input) {
 		const map = decl?.parent?.name?.text === 'MapConstructor';
 		if (!map && decl?.parent?.name?.text !== 'SetConstructor' || !builtins?.isOwnedSource(decl.getSourceFile())) return;
 		const context = contextOf(node), declared = context && (context.isUnion() ? context.types : [context]).flatMap(typeArguments);
 		if (declared?.some(type => types.nativeKind(checker.getNonNullableType(type)))) return;
-		const source = checker.getNonNullableType(typeAt(input));
-		const value = isMap(source) ? undefined : isCollection(source) || isProtocol(source) || builtins.isType(source, 'ArrayIterator')
-			? typeArguments(source)[0] : indexType(source);
-		const parts = !map ? [value] : isMap(source) ? typeArguments(source) : value && checker.isTupleType(value) ? checker.getTypeArguments(value) : [];
-		const from = parts.map(part => (part && annotated(part)) ?? (map ? undefined : loopWidth(input)));
-		if (!from.some(kind => kind && kind !== 'f64')) return;
+		// The slots that one value of an iterable gives to the container.
+		const slots = type => !map ? [type] : type && checker.isTupleType(type) ? checker.getTypeArguments(type) : [];
+		const entries = list => {
+			const source = checker.getNonNullableType(typeAt(list));
+			return map && isMap(source) ? typeArguments(source) : slots(isCollection(source) || isProtocol(source) || builtins.isType(source, 'ArrayIterator')
+				? typeArguments(source)[0] : indexType(source));
+		};
+		const list = ts.skipParentheses(input);
+		// new Map([...counts, [0.5, 1]]) can take its entries from several sources.
+		const sources = map && ts.isArrayLiteralExpression(list) ? list.elements.map(item =>
+			ts.isSpreadElement(item) ? entries(item.expression) : slots(checker.getNonNullableType(typeAt(item)))) : [entries(input)];
+		const from = Array.from({ length: Math.max(...sources.map(parts => parts.length), 0) }, (_, i) => {
+			const kinds = new Set(sources.map(parts => (parts[i] && annotated(checker.getNonNullableType(parts[i]))) ?? (map ? undefined : loopWidth(input))));
+			kinds.delete('f64');
+			kinds.delete(undefined);
+			return kinds.size ? [...kinds] : undefined;
+		});
+		if (!from.some(Boolean)) return;
 		const names = new Map(), texts = typeArguments(typeAt(node)).map((type, i) => {
 			if (!from[i]) return projectedArgument(type, new Map(), { checker, annotated, pointer, names });
 			const others = (type.isUnion() ? type.types : [type]).filter(part => !annotated(part));
@@ -2363,6 +2376,11 @@ export function machineExpressions(validator, declarations, options) {
 			}
 		}
 	}
+	// new Map([...counts, [0.5, 1]]) in a script converts every entry.
+	function isCopied(node) {
+		while (ts.isParenthesizedExpression(node) || ts.isArrayLiteralExpression(node)) node = node.parent;
+		return scriptCopies.has(node);
+	}
 	// TypeScript merges int[] and f32[] into one of them, because both hold
 	// numbers. A read through the merged type would use the wrong width.
 	function checkJoin(node) {
@@ -2548,6 +2566,7 @@ export function machineExpressions(validator, declarations, options) {
 	// Report it where TypeScript shows only one of the two types.
 	function checkBesides() {
 		for (const [literal, type] of besides) {
+			if (isCopied(literal)) continue;
 			const own = typeAt(literal);
 			if (!checker.isTypeAssignableTo(own, type) && !checker.isTypeAssignableTo(type, own)) continue;
 			const item = eachValue(literal, type, checker, (item, slot) => {

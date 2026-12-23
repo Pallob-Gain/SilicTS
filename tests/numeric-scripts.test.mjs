@@ -226,6 +226,8 @@ const modules = [
 			`console.log('' + f({}, 'abc') + ' ' + f({ a: [2], t: [1, 1], s: { p: [{ x: 1 }] } }, ''));`],
 		[`/** @param {int[]} v @param {boolean} b */\nexport function f(v, b) { const r = b ? v : [7]; r.push(5); return r.map(x => x / 2).join(); }`,
 			`console.log('' + f([3], true) + ' ' + f([3], false));`],
+		['export class C {\n/** @param {int[]} v @param {boolean} b */\nconstructor(v, b) { this.l = b ? v : [7]; } f() { this.l.push(5); return this.l.map(x => x / 2).join(); } }',
+			"console.log(new C([3], true).f() + ' ' + new C([3], false).f());"],
 	]],
 	['fields that a constructor creates', [
 		['export class C { constructor() { this.count = 0; } reset() { this.count = 0; return this.count; } inc() { this.count = this.count + 1; return this.count / 2; } }',
