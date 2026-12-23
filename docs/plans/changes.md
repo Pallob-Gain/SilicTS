@@ -173,6 +173,24 @@ the host. Keep the host responsive while a session runs.
   covers both programs and also works without the ESP tools. Programs with
   audio and the link with the C sources were not checked. See
   [omitted code](../firmware-features.md#conditions-of-omitted-code).
+- NG5 search. `indexOf`, `includes`, `split` and `replace` scan for a short
+  text directly. Positions and number conversions no longer use 128-bit
+  arithmetic, which the board does in software.
+- NG2 and NG6 across functions. A list keeps its element type as a parameter,
+  a result, a class field and a shared variable. Class fields and shared
+  variables of one scalar type are read and written inline. Callbacks of
+  `map`, `filter`, `reduce`, `find`, `some` and `forEach` run in the loop.
+- Shared variables. The first native write to a variable without a value left
+  its type unset, and a later general read stopped the program. The variable
+  now starts with its verified type.
+- Values that can be absent. After `x !== undefined` a number stayed untyped
+  and its arithmetic ran in the runtime at about 1,000 cycles per operation.
+  `compiler/checked-operands.mjs` now checks such an operand once, in an
+  instruction of its own, and native code compares the tag in place. See
+  [checked values](../spec/aot-abi-v10.md#checked-values).
+- Merging these branches found one more defect. A field read that writes its
+  result back on its direct and on its general path gave both the same name,
+  and LLVM rejected the function.
 
 ### First ES3C28P session of the merged tree (2026-12-22)
 
@@ -310,12 +328,13 @@ checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
 - NG5. A fixed body reads one character of a text without a runtime call. This
   covers an index, `charAt`, `charCodeAt` and `String.fromCharCode` for ASCII
   texts, and `for (const c of text)` for every text. The type of the text must
-  be proven. A text in a shared variable has no proven type yet, so such a loop
-  keeps the general call. The loop keeps a byte offset
+  be proven, also for a shared variable. The loop keeps a byte offset
   instead of an iterator (selectors 236 and 237, firmware feature
   `text-cursor`). Text predicates and lookups return proven kinds. A scalar with a
   permanent frame slot is stored there directly before a helper that needs the
-  frame. Static runtime calls fall from 1,366 to 1,195 in main, from 526 to 465
+  frame. The review found that a character read could use an index that was
+  written only to the frame. `tests/native-locals.mjs` now checks every compared
+  program for a native value that no path wrote. Static runtime calls fall from 1,366 to 1,195 in main, from 526 to 465
   in extended and from 152 to 126 in async.
 - NG3. `Math.sin` and `Math.cos` on `f32` use 32-bit integer arithmetic. The
   ESP32-S3 has no binary64 unit, so the library functions computed in software.

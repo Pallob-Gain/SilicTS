@@ -482,10 +482,18 @@ variable. These are all writers:
 | Writer | Why the type stays |
 | --- | --- |
 | `CELL` and `CELL_SET` in the interpreter and in their helpers | Every stored value takes part in the proof |
+| `CELL` without a value | Writes the verified type with a zero payload, see below |
 | Generated code | Writes only a native value of the verified type, and never the tag |
 | The collector and the final cleanup | Clear only variables that no code can reach any more |
 
 Variables never cross threads. A new writer must keep this rule.
+
+`CELL` with source 65535 creates a variable that has no value yet. Its third
+operand is 0 or the verified register type of a Number, a Bool or a primitive.
+With a type, the variable starts as a zero of that type. The first native
+write changes only the payload, so a later general read still finds the type.
+The native lowering sets this operand from the verified cell type and accepts
+no other value. Packages always contain 0.
 
 The fixed emitter reads and writes the payload inline if the type is Number,
 Bool or a primitive of kind 1 through 9, and no access in the program can come
@@ -506,6 +514,16 @@ reach a function. If all of them have the same mask, generated code uses it
 without a test. Otherwise it selects a scratch word for a null mask. Closures
 and suspended bodies always test. A worker owns no states, so a function that a
 worker can enter keeps the helper, which traps there.
+
+### Checked values
+
+`UNBOX` compares the tag of an untyped register with one kind. Fixed code does
+this inline: it loads the tag, for a primitive also its kind, and then the
+payload. It writes the destination slot only if an operation can read the value
+there, and only if that slot never owns a reference. In every other case, and
+for a value of another kind, it calls `uvm_aot_unbox_scalar`. That helper
+reports the trap at the same position. A body with a mixed read that can
+continue in its strict copy always uses the helper.
 
 The runtime must republish slots whenever the arena changes. All current
 [helper contracts](../../aot/src/lib.rs) allow position reads and changes
