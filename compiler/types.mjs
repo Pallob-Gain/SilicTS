@@ -32,6 +32,8 @@ export function stateRepresentations({ states = [], constants }) {
 // Map and Set has() keep their exact check, which selects the native lookup.
 const predicates = new Set([3, 28, 29, 33, 47, 48, 70, 71, 72, 112, 113, 164, 170, 175, 176, 177]);
 const texts = new Set([14, 34, 36, 65, 67, 68, 73, 74, 75, 77, 78, 79, 237]);
+// Number(x), the Math functions, parseInt and parseFloat.
+const numbers = new Set([35, 64, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 114, 115, 218]);
 
 function directResult([opcode, , b, c], constants, states) {
 	switch (opcode) {
@@ -46,7 +48,7 @@ function directResult([opcode, , b, c], constants, states) {
 			if (b === 211) return REP.U8;
 			if (b === 236) return REP.I32;
 			// Only successful string length reads produce a destination.
-			return b === 64 || b === 218 ? REP.NUMBER : REP.DYN;
+			return numbers.has(b) ? REP.NUMBER : REP.DYN;
 		case OP.FIELD_GET: {
 			const kind = c >>> 16;
 			return kind === 13 ? REP.DYN : kind === 11 ? REP.NUMBER : kind === 12 ? REP.BOOL : REP.U8 + kind - 1;

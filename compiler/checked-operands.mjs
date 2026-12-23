@@ -63,6 +63,27 @@ function checkCopies(fn, reps, arity, constants, excluded) {
 }
 
 /**
+ * Registers that hold only checked values. A read such as `list[i]` stores an
+ * untyped value and the next instruction checks it in place. No other
+ * instruction can see it before that check, and a failed check runs no handler.
+ */
+function checkedReads(code, reps, arity, handlers) {
+	const kinds = new Map(), entries = new Set(handlers.map(handler => handler.catchPC));
+	for (const [op, , , target] of code) if (jumps(op)) entries.add(target);
+	for (const [pc, instruction] of code.entries()) {
+		const next = code[pc + 1];
+		for (const register of writes(instruction)) {
+			if (register < arity || reps[register] !== REP.DYN) continue;
+			const kind = instruction[0] === OP.UNBOX ? instruction[3] :
+				next?.[0] === OP.UNBOX && next[1] === register && next[2] === register && !entries.has(pc + 1) ? next[3] : REP.DYN;
+			kinds.set(register, (kinds.get(register) ?? kind) === kind ? kind : REP.DYN);
+		}
+	}
+	for (const { catchRegister } of handlers) kinds.delete(catchRegister);
+	return [...kinds].filter(([, kind]) => kind !== REP.DYN);
+}
+
+/**
  * A value of type `T | undefined` stays untyped after its test, and so do some
  * call results. An operation with such an operand leaves native code, and the
  * runtime checks the operand there. Check it in an instruction of its own, so
@@ -75,6 +96,7 @@ export function checkOperands(compiler, fn, reps, arity, handlers, boundary) {
 	const declared = new Set([...(fn.scalarInputs ?? []).map(input => input.register), ...(fn.scalarReads ?? []).map(read => read.value)]);
 	const code = fn.instructions, kinds = [...reps], start = new Uint32Array(code.length + 1), next = [];
 	for (const [op, dst, src] of code) if (op === OP.MOVE && declared.has(src)) declared.add(dst);
+	for (const [register, kind] of checkedReads(code, reps, arity, handlers)) kinds[register] = kind;
 	const changed = checkCopies(fn, kinds, arity, compiler.constants, new Set([...declared, ...handlers.map(h => h.catchRegister)]));
 	for (const [pc, instruction] of code.entries()) {
 		const checks = new Map(), want = scalarRep(instruction[3] & 255);

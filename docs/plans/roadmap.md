@@ -2277,6 +2277,7 @@ Adopted on 2026-12-14: the user's rule, with the acceptance points of the extern
 9. **Priority:** execution speed, then RAM, then flash. Record responsiveness and audio underruns first; minimum free internal RAM, peak PSRAM and per-thread stack headroom second; flash, including external assets, third. Report unmeasured items explicitly.
 10. **Default-cache timing** is reported but not gated. Layout alone moves closure, method, class-field, for-of, json and class-allocation by up to about ±60% on the 16 KB cache. Even on I32 builds, about ±5-10% layout noise remains on json, for-of, method and class-allocation, so re-run once if a case moves within that band.
 11. **Counter build** (optional, profiling only), for a code change whose timing is ambiguous.
+12. **Absolute limits (user decision, 2026-12-22).** The goal remains the speed of C or C++. A missed absolute cycle limit does not block a stage if the case is faster than the control or near its limit. Report every missed limit with its cause. Rules 2 and 4 on regressions are unchanged.
    - It uses [design/board-evidence/hotspot.c](design/board-evidence/hotspot.c) and `worktree-instrumentation.diff`.
    - It records instructions/op, allocations/op, I-stall % and calls/op.
    - Judge its counts like the timing: overall, with any large increase in a frequently executed operation explained.
