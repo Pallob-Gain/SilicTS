@@ -1742,6 +1742,10 @@ class FunctionCompiler {
 		if (this.compiler.presentSteps.missing.checked.has(node)) this.emit(OP.UNWRAP, value, 0, 0, node);
 		return value;
 	}
+	/** Whether a read of this variable can use its register without an evaluation. */
+	plainRead(node) {
+		return !this.expressionValues?.has(node) && !this.compiler.presentSteps.missing.checked.has(node);
+	}
 	call(opcode, target, arguments_, node) {
 		const values = arguments_.map(argument => this.expression(argument));
 		return this.callValues(opcode, target, values, node);

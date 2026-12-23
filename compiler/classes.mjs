@@ -1292,7 +1292,7 @@ export class ClassLanguage {
 			// The owning data field cannot be an accessor. A promoted local
 			// already has a rooted register and no materialized receiver.
 			const local = fn.local(node.expression);
-			const object = local && !local.cell && !local.mutable && !fn.expressionValues?.has(node.expression)
+			const object = local && !local.cell && !local.mutable && fn.plainRead(node.expression)
 				? local.register : fn.expression(node.expression);
 			if (managed.rooted) {
 				const operand = (13 << 16) | this.compiler.constant(managed.key, node);
