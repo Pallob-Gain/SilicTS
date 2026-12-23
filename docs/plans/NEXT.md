@@ -70,6 +70,26 @@ After those merge:
 5. Run the full NG10 matrix, the linked audit, then `npm test` and
    `cargo test --workspace` once on the final revision.
 
+## Known gaps
+
+None of these blocks a stage. Each is a task of its own.
+
+- **Library.** Strings lack `<` and `>=`, `lastIndexOf`, `padStart` and `padEnd`.
+  Numbers lack `toFixed` and `Number.isInteger`. `Array.sort` and `RangeError`
+  do not exist.
+- **Source forms that are still errors.** `map(Number)`, `map(String)` and
+  `filter(Boolean)`; the `size` of a value that can be a Map or a Set; a direct
+  call of a returned function, `f(3)(9)`; `value && other` as a value after a
+  call that can change `value`. An accumulator that takes an `f64` from a nested
+  list needs a written type.
+- **Slower paths.** A class with `#private` members, or with a constructor that
+  does more than set fields, uses the ordinary property access. Each `new` with
+  direct fields repeats the construction inline, about 1 KB of package per site
+  for a large class.
+- **Limit.** A program can hold at most 1,024 ordinary containers at a time.
+- **Not measured on the board.** The Wi-Fi build without SoftAP and the separate
+  effect of hardware loops, which stay off by default.
+
 ## Rules that are easy to miss
 
 - Local commits are approved for this work, always without an attribution line.
