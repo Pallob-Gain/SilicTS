@@ -34,9 +34,9 @@ a fix pass before it merges into `dev_claude`.
 | `claude/ng-text` | NG5 | Merged: characters and text loops without runtime calls, integer sine |
 | `claude/ng-features` | NG10 | Merged: firmware feature selections that did not compile |
 | `claude/ng-lists`, `claude/ng-fields` | NG2, NG6, NG7 | In `claude/ng-strings`: lists as parameters, class fields and shared variables. Review and fixes open |
-| `claude/ng-language` | N1 | In `claude/ng-strings`: JavaScript numbers, Map entries, mixed unions, numeric SSR children. Fixes open |
+| `claude/ng-language` | N1 | In `claude/ng-strings`: JavaScript numbers, Map entries, mixed unions, numeric SSR children. Reviewed and fixed |
 | `claude/ng-patterns` | N1 | In `claude/ng-strings`: exact kinds of literals and destructured built-in values. Fixes open |
-| `claude/ng-rows` | NG2, NG7 | In `claude/ng-strings`: lists of records, `push`, `splice` without a count |
+| `claude/ng-rows` | NG2, NG7, NG10 | In `claude/ng-strings`: lists of records and optional values, `push`, `splice` without a count, scalar copies in functions that suspend |
 | `claude/ng-strings` | NG5, NG7 | The combined tree. It adds short string searches and the in-place check of untyped numbers. It merges into `claude/integrate`, then `dev_claude` |
 
 **Ordinary code was slow.** The pinned suites keep every list and object inside one

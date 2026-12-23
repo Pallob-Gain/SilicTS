@@ -951,6 +951,18 @@ impl fmt::Display for Str {
         f.write_str(self.as_str())
     }
 }
+impl Str {
+    /// Both values are the same reference or the same inline text. Two texts
+    /// of equal content in different records are not.
+    #[inline]
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        match (self.inline(), other.inline()) {
+            (None, None) => self.ptr() == other.ptr(),
+            (Some(left), Some(right)) => (left.lengths, left.bytes) == (right.lengths, right.bytes),
+            _ => false,
+        }
+    }
+}
 impl PartialEq for Str {
     fn eq(&self, other: &Self) -> bool {
         if self.ptr() == other.ptr() && self.inline().is_none() { return true; }

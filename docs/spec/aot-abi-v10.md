@@ -592,11 +592,13 @@ int32_t uvm_aot_seq_get_open(Context *ctx, uint32_t destination, uint32_t receiv
                              uint32_t index, uint32_t want, OpenElement *out);
 ```
 
-A `SEQ_GET` whose result is managed uses this helper if its index is a native
-`i32` or `u32`. Bit 31 of `destination` marks a `u32`. The helper stores the
-element in the destination register and reports the traps of `SEQ_GET`. The
-index does not reach the frame. If the register already refers to a record or
-list and the element has the same representation, only the reference changes.
+A `SEQ_GET` or `SEQ_AT` whose result is managed uses this helper if its index is a
+native `i32` or `u32`. Bit 31 of `destination` marks a `u32` and bit 30 a `SEQ_AT`,
+which never opens a view or a window. The helper stores the element in the
+destination register and reports the traps of the operation. The index does not
+reach the frame. If the register already refers to a record or list and the element
+has the same representation, only the reference changes. A text over a text also
+changes the string charge of the frame. A scalar over a scalar changes neither.
 `want` asks for what the following operations need from the element:
 
 - zero for nothing;

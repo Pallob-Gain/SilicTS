@@ -4183,7 +4183,7 @@ pub(super) fn emit(
     };
     let byte_loops = if single && !mixed_reads && function.blocks.iter().any(|b|
         matches!(b.operation, Operation::Value { opcode: 54, b: 26 | 27 | 36..=55 | 57..=77, .. }
-            | Operation::Value { opcode: 81 | 82 | 84, .. })
+            | Operation::Value { opcode: 81..=84, .. })
             || !analysis.pure[b.pc] && matches!(b.operation, Operation::Value { opcode: 60, .. }))
     {
         seq::Loops::analyze(program, function, analysis)
@@ -4995,7 +4995,7 @@ pub(super) fn emit(
             Operation::Value { opcode: 74, a, .. } if direct_store.is_some() && !from_frame(a) => Some(a),
             Operation::Value { opcode: 74, .. } if direct_store.is_none() => views.input(pc),
             Operation::Value { opcode: 82, .. } => constructors.indexed_store(pc).map(|(index, _)| index),
-            Operation::Value { opcode: 81 | 84, .. } if byte_loops.argument(pc).is_some() => byte_loops.argument(pc),
+            Operation::Value { opcode: 81 | 83 | 84, .. } if byte_loops.argument(pc).is_some() => byte_loops.argument(pc),
             Operation::Return { .. } => scalar_return(pc),
             _ => number_keys.get(&pc).or_else(|| unit_indices.get(&pc)).copied(),
         };
@@ -5117,7 +5117,7 @@ pub(super) fn emit(
                     fast_status(out, &status, &status, &next);
                     continue;
                 }
-                if opcode == 81 && byte_loops.read_element(out, pc, views.opens(pc))
+                if matches!(opcode, 81 | 83) && byte_loops.read_element(out, pc, views.opens(pc))
                     || opcode == 84 && byte_loops.push(out, pc, &analysis.kinds) { continue; }
                 let pinned = byte_loops.reuse_operands(out, pc);
                 if opcode == 82 {
@@ -5137,6 +5137,13 @@ pub(super) fn emit(
                 }
                 let gc_slot = a | gc_hint;
                 if analysis.native_strings {
+                    // The register holds null or undefined whenever it holds a
+                    // value, so its slot owns nothing. The tag is all of it.
+                    if let (0, Some(tag @ (4 | 5))) = (opcode, function.verified_tags[a]) {
+                        let slot = strings::slot(out, &format!("empty_{pc}"), a, xtensa);
+                        writeln!(out, "  store i8 {tag}, ptr {slot}, align 1\n  br label %{next}").unwrap();
+                        continue;
+                    }
                     if let Some(strings::Read::Unit { text, index, c }) = strings::read(function, block.operation) {
                         strings::unit(out, pc, a, &analysis.kinds, (text, index, c), direct_input == Some(index),
                             gc_hint, xtensa, &next);

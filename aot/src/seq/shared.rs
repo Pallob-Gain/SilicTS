@@ -22,7 +22,7 @@ use crate::scalar::{machine, machine_read_kind, rep_kind, Analysis, Kind};
 use crate::values::{reads, writes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-use uvm_runtime::aot::{Constant, OPEN_LANES, OPEN_UNSIGNED, TRANSFORM_NUMERIC};
+use uvm_runtime::aot::{Constant, OPEN_LANES, OPEN_OPTIONAL, OPEN_UNSIGNED, TRANSFORM_NUMERIC};
 
 /// Limits on the code and native locals added to one function.
 const MAX_SITES: usize = 24;
@@ -156,6 +156,8 @@ struct Element {
     receiver: usize,
     index: usize,
     unsigned: bool,
+    /// SEQ_AT. The result can be undefined, so it opens neither a record nor a window.
+    optional: bool,
     /// The list window on the element with its lane kind, and the length window.
     lanes: Option<(usize, u8, Option<usize>)>,
 }
@@ -548,7 +550,7 @@ impl<'a> Plan<'a> {
     }
 
     fn managed_element(&self, pc: usize, spills: &mut BTreeSet<(usize, usize)>) -> Option<Element> {
-        let Operation::Value { opcode: 81, a: destination, b: receiver, c: index } = self.operation(pc) else { return None };
+        let Operation::Value { opcode: opcode @ (81 | 83), a: destination, b: receiver, c: index } = self.operation(pc) else { return None };
         let a = self.analysis;
         let unsigned = matches!(a.kinds[index], Kind::UInt32 | Kind::Primitive(5));
         // Text has its own inline character read.
@@ -560,7 +562,7 @@ impl<'a> Plan<'a> {
         let (mut keep, mut written) = (Vec::new(), Vec::new());
         if !self.written_back(pc, index, &mut keep, &mut written) { return None; }
         spills.extend(written);
-        Some(Element { destination, receiver, index, unsigned, lanes: None })
+        Some(Element { destination, receiver, index, unsigned, optional: opcode == 83, lanes: None })
     }
 
     fn push(&self, pc: usize, spills: &mut BTreeSet<(usize, usize)>) -> Option<Push> {
@@ -611,7 +613,7 @@ impl<'a> Plan<'a> {
 fn keeps_lists(operation: Operation) -> bool {
     use Operation::Value as V;
     matches!(operation,
-        V { opcode: 0..=13 | 17 | 37..=39 | 48 | 49 | 60 | 67..=70 | 72..=74 | 81, .. } | V { opcode: 84, c: 0, .. }
+        V { opcode: 0..=13 | 17 | 37..=39 | 48 | 49 | 60 | 67..=70 | 72..=74 | 81 | 83, .. } | V { opcode: 84, c: 0, .. }
         | V { opcode: 55, b: 1 | 3 | 5 | 32..=44 | 160..=173 | 175..=177 | 214..=217, .. }
         | V { opcode: 54, b: 3 | 4 | 27 | 37 | 47..=55 | 57..=77, .. }
         | Operation::Branch { .. } | Operation::Jump { .. } | Operation::Poll
@@ -671,7 +673,7 @@ impl Windows {
                 && keyed.iter().any(|&(other, class)| other == owner && matches!(class, Class::List(_)));
             let elements = &result.elements;
             let open = |pc: usize| innermost(pc).is_some_and(|(head, latch)| closing.range(head..=latch)
-                .all(|at| opened && elements.get(at).is_some_and(|element| element.destination == owner)));
+                .all(|at| opened && elements.get(at).is_some_and(|element| !element.optional && element.destination == owner)));
             let of = |site: &Candidate| (site.owner, site.class) == (owner, class);
             let mut hot = 0;
             let mut straight = 0;
@@ -706,7 +708,7 @@ impl Windows {
                 result.closes.entry(analysis.groups[group].0).or_default().insert(index);
             }
         }
-        for element in result.elements.values_mut() {
+        for element in result.elements.values_mut().filter(|element| !element.optional) {
             let on = |wanted: fn(Class) -> bool| result.windows.iter()
                 .position(|window| window.owner == element.destination && wanted(window.class));
             let Some(list) = on(|class| matches!(class, Class::List(_))) else { continue };
@@ -775,15 +777,15 @@ impl Windows {
 
     /// Element reads that can also open a record, with its register.
     pub(super) fn records(&self) -> BTreeMap<usize, usize> {
-        self.elements.iter().filter(|(_, element)| element.lanes.is_none())
+        self.elements.iter().filter(|(_, element)| element.lanes.is_none() && !element.optional)
             .map(|(&pc, element)| (pc, element.destination)).collect()
     }
 
     /// The checked element read at `pc`. A success continues at the next PC.
     pub(super) fn read_element(&self, out: &mut String, pc: usize, layout: Option<usize>) -> bool {
-        let Some(&Element { destination, receiver, index, unsigned, lanes }) = self.elements.get(&pc) else { return false };
+        let Some(&Element { destination, receiver, index, unsigned, optional, lanes }) = self.elements.get(&pc) else { return false };
         let want = lanes.map_or(layout.unwrap_or(0) as u32, |(_, kind, _)| OPEN_LANES | u32::from(kind));
-        let target = destination as u32 | if unsigned { OPEN_UNSIGNED } else { 0 };
+        let target = destination as u32 | if unsigned { OPEN_UNSIGNED } else { 0 } | if optional { OPEN_OPTIONAL } else { 0 };
         let next = if want == 0 { format!("pc_{}", pc + 1) } else { format!("element_open_{pc}") };
         writeln!(out, "  %element_at_{pc} = load i32, ptr %r{index}
   %element_{pc} = call i32 @uvm_aot_seq_get_open(ptr %ctx, i32 {target}, i32 {receiver}, i32 %element_at_{pc}, i32 {want}, ptr %element)").unwrap();

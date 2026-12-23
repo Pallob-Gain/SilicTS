@@ -382,6 +382,18 @@ checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
   ESP32-S3 has no binary64 unit, so the library functions computed in software.
   All 2^32 inputs were compared for both functions. The bits are equal, and
   0.8 percent of the inputs next to a rounding boundary still use the library.
+- NG2. A loop over a list of optional values, such as `(i32 | undefined)[]`,
+  reads each element and the length without the general path. The read uses the
+  helper for opened elements (`OPEN_OPTIONAL`), the length stays in a native
+  local, and a store of `undefined` or `null` is one inline write. The loop
+  now makes one runtime call per element instead of three. A new text replaces a text in
+  the same register without the general assignment, and a copy compares
+  references instead of characters.
+- N1. A loop or an inlined callback over a new list used the element type that
+  TypeScript shows. In `[a, b] satisfies f32[]` with two bytes the list holds
+  `f32`, so the compiler rejected the program. The fault appeared only
+  after the list and pattern branches were merged. Every receiver form is now
+  tried with every number type.
 
 ### Ordinary code in the board simulator (2026-12-22)
 

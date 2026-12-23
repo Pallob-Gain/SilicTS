@@ -373,6 +373,65 @@ test('the length of a list of records is kept until the list can change', { time
 	assert.ok(windows >= 1 && calls >= 1, `${windows} windows, ${calls} calls`);
 }));
 
+test('optional elements and texts replace their register in place', { timeout: 600000 }, t => run(t, `
+	type Cell = i32 | string | boolean | null | undefined;
+	function known(list: (i32 | undefined)[]): i32 {
+		let sum: i32 = 0;
+		for (const x of list) sum += x === undefined ? 1000 : x;
+		return sum;
+	}
+	function back(list: (i32 | undefined)[], from: i32): string {
+		let text = '';
+		for (let i = from; i > -9; i--) { const x = list.at(i); text += x === undefined ? '-' : String(x); }
+		return text;
+	}
+	function kinds(list: Cell[]): string {
+		let text = '';
+		for (let i = 0; i < list.length + 2; i++) {
+			const x = list.at(i);
+			if (x === undefined) text += 'u';
+			else if (x === null) text += 'n';
+			else if (typeof x === 'string') text += x + x.length;
+			else if (typeof x === 'boolean') text += x ? 't' : 'f';
+			else text += x + 1;
+		}
+		return text;
+	}
+	function shrink(list: (i32 | undefined)[]): string {
+		let text = '';
+		for (const x of list) {
+			text += x === undefined ? 'u' : String(x);
+			if (x === 2) list.splice(3);
+			if (x === 1) list.push(undefined, 9);
+		}
+		return text + list.length;
+	}
+	function lookup(words: string[], table: Map<string, i32>): i32 {
+		let sum: i32 = 0;
+		for (let r = 0; r < 3; r++) for (const word of words) { const copy = word; sum = sum * 3 + (table.get(copy) ?? 5) & 0xffff; }
+		return sum;
+	}
+	function longest(words: string[]): string {
+		let best = '', previous = '';
+		for (const word of words) { if (word.length > best.length) best = word; else if (word === previous) best += '=' + word; previous = word; }
+		return best + '|' + previous;
+	}
+	const list: (i32 | undefined)[] = [1, undefined, 3, -4, undefined, 6];
+	console.log(String(known(list)), String(known([])), back(list, 8), back([], 1));
+	console.log(kinds([7, 'inline', null, 'a text with its own record', undefined, true, 'x', '', false, 12, 'a text with its own record']));
+	console.log(shrink([1, 2, 3, 4]), shrink([undefined, 2]), shrink([2, 1, 1, 1]));
+	const words = ['a', 'bb', 'a name that needs a record', 'another name that needs one', '', 'bb', 'bb', 'a longer name that also needs a record', 'a'];
+	const table = new Map<string, i32>();
+	for (let i = 0; i < words.length; i += 2) table.set(words[i], i);
+	console.log(String(lookup(words, table)), longest(words), longest(words.slice(4, 7)));
+`, ir => {
+	const body = ir.slice(ir.indexOf('define'));
+	// The length of a list of optional values has a window as well.
+	assert.ok(count(body, /%byte_limit_\d+ = load i32/g) >= 3);
+	assert.equal(count(body, /call i32 @uvm_aot_seq_at\(/g), 0);
+	assert.ok(count(body, /store i8 5, ptr %empty_\d+_slot/g) >= 2);
+}));
+
 test('byte offset writes share a window only for values of the stored kind', { timeout: 600000 }, t => run(t, `
 	function put(view: DataView, a: Float32Array, n: i32) {
 		for (let i = 0; i < n; i++) view.setFloat32(i * 4 + 1, a[i], false);
