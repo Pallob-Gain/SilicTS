@@ -560,7 +560,8 @@ invalidate it:
   that can run code. The checked path of an indexed list write closes them too,
   because it can append through an alias. Map, Set, cursor, cell and record
   operations keep the windows open: they store or drop references to lists, and
-  the owning register holds its own.
+  the owning register holds its own. Operators, conversions to text and property
+  reads keep them open too, because they run no application code.
 - A push or length write to another list keeps them open too. The planner proves
   this only for a list that the function made itself, with `VALUE_OP` 212 or 219.
   Every definition of the pushed register must lead back to such constructors

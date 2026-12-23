@@ -188,6 +188,15 @@ the host. Keep the host responsive while a session runs.
   `compiler/checked-operands.mjs` now checks such an operand once, in an
   instruction of its own, and native code compares the tag in place. See
   [checked values](../spec/aot-abi-v10.md#checked-values).
+- NG2, NG7. Loops over lists of records do less work in the runtime. The length of
+  a list stays in a native local across comparisons, conversions to text and
+  property reads. Before, one string comparison in the body made
+  `for (const p of items)` ask for the length on every turn. An element read checks
+  its two registers once and changes nothing if the register already owns that
+  element, as in the inner loop of `grid[y][x]`. A text field replaces the text of
+  its register in place.
+- `list.splice(start)` removed nothing. It now removes every element from `start`
+  on, like in JavaScript. An explicit `undefined` count still removes none.
 - N1. A number written through a setter without a getter kept the type of the
   value, so `gauge.level = 0.1` stored an `f32` in an `f64` field and stopped the
   program. Every write now converts to the parameter type of the setter. A
