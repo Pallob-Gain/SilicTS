@@ -868,9 +868,11 @@ export function machineExpressions(validator, declarations, options) {
 			const [width, ...others] = nodes.map(n => enumWidth(typeAt(n)));
 			if (others.every(item => item === width)) destination = width;
 		}
-		const split = nodes.find(n => !term(n, destination) && isSplit(typeAt(n)));
+		// Read each operand once. A second read of a || b || c would double the
+		// work at every level, because only a number leaves a cached result.
+		const terms = nodes.map(n => term(n, destination)), split = nodes.find((n, i) => !terms[i] && isSplit(typeAt(n)));
 		if (split) return report(split, 98019, 'This value can have different numeric types. Narrow it first or give each of its sources the same type.');
-		const arms = nodes.map(n => term(n, destination)).filter(Boolean);
+		const arms = terms.filter(Boolean);
 		if (!arms.length) return;
 		const result = commonType(arms, { destination, pointer, op });
 		for (const node of nodes) convert(node, result, { mode: 'common' });

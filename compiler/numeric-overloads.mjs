@@ -420,7 +420,10 @@ export function resolveNumericSignature(node, signature, tools) {
 }
 
 export function writtenCollection(node, name, tools) {
-	const context = writtenContext(node, tools);
+	return collectionOf(writtenContext(node, tools), name, tools);
+}
+
+function collectionOf(context, name, tools) {
 	return context && (context.isUnion() ? context.types : [context]).find(type =>
 		[name, 'Readonly' + name].some(item => tools.builtins?.isType(type, item)));
 }
@@ -542,9 +545,13 @@ function placeContext(node, tools) {
 			ts.isAsExpression(parent) || ts.isSatisfiesExpression(parent)) return parent.type && !ts.isConstTypeReference(parent.type) ? type : undefined;
 		else if (ts.isReturnStatement(parent) || ts.isArrowFunction(parent))
 			return ts.findAncestor(parent, ts.isFunctionLike)?.type && type;
-		else if (ts.isCallExpression(parent) || ts.isNewExpression(parent))
-			return parent.typeArguments || ['Map', 'Set'].some(name => ts.isNewExpression(parent) && writtenCollection(parent, name, tools)) ? type :
-				writtenArgument(parent, node, type, path, tools);
+		else if (ts.isCallExpression(parent) || ts.isNewExpression(parent)) {
+			if (parent.typeArguments) return type;
+			// Walk outwards once. Nested calls would repeat a second walk at every level.
+			const written = writtenContext(parent, tools);
+			return ts.isNewExpression(parent) && ['Map', 'Set'].some(name => collectionOf(written, name, tools)) ? type :
+				writtenArgument(parent, node, type, path, written, tools);
+		}
 		else return ts.isBinaryExpression(parent) && parent.right === node ? type : undefined;
 	}
 }
@@ -552,7 +559,7 @@ function placeContext(node, tools) {
 // The type of a part of an argument, if the source wrote it. T of new Box(item)
 // and wrap(item) comes from the argument, unless const box: Box<f64> declares
 // the result.
-function writtenArgument(call, arg, type, path, tools) {
+function writtenArgument(call, arg, type, path, written, tools) {
 	const { checker } = tools, { declaration } = checker.getResolvedSignature(call) ?? {};
 	if (!declaration) return type;
 	const template = ts.isNewExpression(call) ? checker.getTypeAtLocation(call.expression).getConstructSignatures().find(item => item.declaration === declaration) :
@@ -572,7 +579,7 @@ function writtenArgument(call, arg, type, path, tools) {
 	if (!forms.length) return;
 	const used = template.typeParameters.filter(item => !forms[0] || match(item, forms));
 	if (!used.length) return type;
-	const written = writtenContext(call, tools), [result] = parts(template.getReturnType());
+	const [result] = parts(template.getReturnType());
 	const given = used.map(item => {
 		// return Promise.resolve(value) in an async function has the value's type.
 		const found = written && parts(written).map(type => match(item, [isPromise(result) && !isPromise(type) ? checker.getTypeArguments(result)[0] : result], type)).find(Boolean);

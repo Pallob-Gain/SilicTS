@@ -1,5 +1,6 @@
 // SilicTS declared widths of tuple slots, constant keys and case values. Project license not selected.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import { compileSource } from '../compiler/index.mjs';
 import { compareTyped } from './typed-executors.mjs';
@@ -267,6 +268,22 @@ test('the result of a generic call has the exact type of each argument', t => co
 	each(m => { console.log(m / 2, m / 2.0); });
 `, ['1 1 0.5 0.03333333333333333', '0.03333333333333333 0', '0.5 0 0.03333333333333333', '0.5', '2 2.5'], () => {}));
 
+// A check that reads each part twice doubles its work at every level. These
+// programs would then need hours, so a process with a deadline compiles them.
+test('deep expressions compile in one pass over their parts', () => {
+	const nest = (count, wrap, value) => Array.from({ length: count }).reduce(wrap, value);
+	const sources = [
+		`function known(s: string): boolean { return ${Array.from({ length: 60 }, (_, i) => `s === 'k${i}'`).join(' || ')}; } console.log(known('k1'));`,
+		`class Box<T> { constructor(readonly v: T) {} } const x = ${nest(24, s => `new Box(${s})`, 'new Set([5])')}; console.log(1);`,
+		`const x = ${nest(20, s => `new Map([[1, ${s}]])`, '5')}; console.log(x.size);`,
+		`const x = ${nest(24, s => `new Set([${s}])`, '5')}; console.log(x.size);`,
+	];
+	for (const source of sources) {
+		const code = `import { compileSource } from ${JSON.stringify(new URL('../compiler/index.mjs', import.meta.url).href)}; compileSource(${JSON.stringify(source)}, { fileName: 'main.ts' });`;
+		const result = spawnSync(process.execPath, ['--input-type=module', '-e', code], { encoding: 'utf8', timeout: 90_000, windowsHide: true });
+		assert.equal(result.status, 0, source.slice(0, 80) + '\n' + (result.error ?? result.stderr));
+	}
+});
 test('a tuple in a class never lends its first numbers to a later call', async t => {
 	const holder = `
 		let n: int = 4;
