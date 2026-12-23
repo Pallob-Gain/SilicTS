@@ -147,6 +147,20 @@ test('an accumulator without a written type takes the width of a const list', t 
 	console.log(direct / 4, alias / 2, set / 4, union / 2, pattern / 2);
 `, ['4 5 4 1 5'], () => {}));
 
+test('a new Set and a generic call take the element type of their written destination', t => compareTyped(t, `
+	const n: i32 = 5;
+	function first<T>(l: readonly T[]): T { return l[0]; }
+	class Holder { items: Set<f64> = new Set([5]); }
+	function make(): Set<f32> { return new Set([5, n]); }
+	let late: Set<f64> = new Set();
+	late = new Set([n]);
+	const all: Set<f64> = new Set([5]), bytes: Set<u8> = new Set([5]), rows: { v: f64 }[] = [{ v: 5 }];
+	for (const list of [all, late, new Holder().items]) for (const x of list) console.log(x / 4);
+	for (const x of make()) console.log(x / 4);
+	for (const x of bytes) console.log(x / 4);
+	console.log(first((n > 9 ? rows : undefined) ?? [{ v: n }]).v / 4, first(n > 1 ? rows : [{ v: 5 }]).v / 4);
+`, ['1.25', '1.25', '1.25', '1.25', '1', '1.25 1.25'], () => {}));
+
 test('a literal argument converts to the element type, but its own slots must agree', () => {
 	const compile = source => compileSource(source, { fileName: 'fixture.ts' });
 	const slots = /slots of this tuple have different numeric types/;
