@@ -353,7 +353,7 @@ export function machineListSites(compiler) {
 		size = filled.size;
 		for (const site of filled) if (![...site.results ?? [], ...site.slices ?? []].every(fills)) filled.delete(site);
 	}
-	/** The kind of the elements that map or filter stores. */
+	/** The kind of the elements that map or filter stores in any list. */
 	function stored(call) {
 		const source = flow.value(call.expression.expression), kind = element(source), known = numeric(call, kind);
 		if (known !== undefined || call.expression.name.text === 'filter') return known ?? kind;
@@ -404,6 +404,7 @@ export function machineListSites(compiler) {
 		}
 		return elements.get(site);
 	}
+	const compact = new Map();
 	for (const site of flow.sites) {
 		if (filled.has(site)) for (const call of site.calls ?? []) {
 			dense.add(call);
@@ -414,12 +415,21 @@ export function machineListSites(compiler) {
 		// The callback reads each element with an exact check, so it runs
 		// in the caller for any storage of the receiver.
 		for (const call of site.calls ?? []) if (!listMaps.has(call) && !listPredicates.has(call)) numeric(call, kind);
-		const compact = !site.open && !site.general && !site.accesses && !site.records && !site.instances &&
+		if (!site.open && !site.general && !site.accesses && !site.records && !site.instances &&
 			!!(site.literals || site.results) && (site.reads ?? []).every(access => {
 			const read = kinds.get(access);
 			return read ? machine.kind(read) === kind : output(access.argumentExpression) !== undefined;
-		}) && (site.copies ?? []).every(node => machine.kind(conversions.get(node).from) === kind);
-		if (!compact) continue;
+		}) && (site.copies ?? []).every(node => machine.kind(conversions.get(node).from) === kind)) compact.set(site, kind);
+	}
+	// Only a loop in the caller fills a compact list. Any other callback of
+	// an ordinary receiver runs in a library function, whose result is ordinary.
+	const inCaller = call => listMaps.has(call) || listPredicates.has(call) || compact.has(flow.value(call.expression.expression)) ||
+		compiler.asyncLanguage.inlineCall(ts.skipParentheses(call.arguments[0])) === call;
+	for (let size; size !== compact.size;) {
+		size = compact.size;
+		for (const site of compact.keys()) if (!(site.results ?? []).every(inCaller)) compact.delete(site);
+	}
+	for (const [site, kind] of compact) {
 		for (const node of [...site.literals ?? [], ...site.results ?? []]) lists.set(node, kind);
 		for (const call of site.calls ?? []) listCalls.add(call);
 		for (const loop of site.loops ?? []) listLoops.set(loop, kind);
