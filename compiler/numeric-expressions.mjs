@@ -2324,7 +2324,7 @@ export function machineExpressions(validator, declarations, options) {
 			}
 		}
 		if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-			!pattern(node.left) && !expression(node.left)) matchStorage(node.right, typeAt(node.left));
+			!pattern(node.left) && !expression(node.left) && !setterWidth(node.left)) matchStorage(node.right, typeAt(node.left));
 		if (ts.isExpressionNode(node) && !ts.isDeclarationName(node) &&
 			!(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node)) expression(node);
 		if (ts.isParameter(node) && node.initializer && !node.type) {

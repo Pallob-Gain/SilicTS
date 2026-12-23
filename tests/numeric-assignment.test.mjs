@@ -10,6 +10,8 @@ import { createNumericConstantResolver } from '../compiler/numeric-constants.mjs
 import { createBuiltinRegistry, sdkDirectory } from '../compiler/builtins.mjs';
 import { bitOperands, numericWrite, inferAssignedKinds } from '../compiler/numeric-assignment.mjs';
 import { literal } from '../compiler/numeric-rules.mjs';
+import { compileSource } from '../compiler/index.mjs';
+import { compareTyped } from './typed-executors.mjs';
 
 function expression(text) {
 	const file = ts.createSourceFile('entry.ts', text, ts.ScriptTarget.ESNext, true);
@@ -256,4 +258,33 @@ test('generated typed-array declarations feed checksum, filter and reduction wid
 	]) assert.deepEqual(infer(body), [['h', expected]], body);
 	for (const seed of ['-1', '~0']) assert.throws(() => infer('let h = ' + seed + '; h = (h >>> 8) ^ words[i];'), { code: 98016 });
 	assert.throws(() => infer('return samples.reduce((h, x) => h + x, 0);'), { code: 98016 });
+});
+
+test('an assignment to a setter without a getter converts its number', async t => {
+	await compareTyped(t, `
+		let last: f64 = 0;
+		const gauge = { set at(x: f64) { last = x; } };
+		class Meter {
+			static top: f64 = 0;
+			static set max(x: f64) { Meter.top = x; }
+			held: f64 = 0;
+			set at(x: f64) { this.held = x; }
+			set maybe(x: f64 | undefined) { this.held = x ?? 0.5; }
+			set small(x: f32) { this.held = x; }
+			put(k: int): void { this.at = k; }
+		}
+		const five: int = 5, byte: u8 = 200, real: f32 = 0.7, meter = new Meter();
+		gauge.at = five; Meter.max = byte;
+		console.log(last / 2, Meter.top / 3);
+		meter.at = five; console.log(meter.held / 2);
+		meter.at = real; console.log(meter.held / 2);
+		meter.put(7); console.log(meter.held / 2);
+		meter.small = five; console.log(meter.held / 2);
+		let some: int | undefined = byte > 3 ? 5 : undefined;
+		meter.maybe = some; console.log(meter.held / 2);
+		some = undefined; meter.maybe = some; console.log(meter.held);
+	`, ['2.5 66.66666666666667', '2.5', '0.3499999940395355', '3.5', '2.5', '2.5', '0.5'], () => {});
+	// A list keeps its storage, so the setter needs the exact element type.
+	assert.throws(() => compileSource('class M { held: f64[] = []; set all(x: f64[]) { this.held = x; } } const m = new M(), k: int[] = [5]; m.all = k; console.log(m.held[0] / 2);',
+		{ fileName: 'fixture.ts' }), /i32 cannot become f64/);
 });
