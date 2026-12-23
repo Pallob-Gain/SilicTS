@@ -114,6 +114,11 @@ inline byte, only that byte and the hash change. Its charge is the same and
 it owns nothing. Every writer clears the unused inline bytes. All other old
 values go through the ordinary replacement above.
 
+A value operation, native call or buffer operation can have a verified scalar
+result without a scalar entry point. If native code needs that kind, it loads the
+result from the frame slot after the call has returned OK. The verified tag is not
+tested again. Iterator steps and operations that can unwind or suspend are excluded.
+
 A native scalar with a permanent frame slot is written there directly before
 a helper that needs the frame. The verifier must prove that the register only
 ever holds this scalar kind. Other slots use the setter, which releases an

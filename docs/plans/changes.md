@@ -208,7 +208,9 @@ the host. Keep the host responsive while a session runs.
   every read had a check. `compiler/unread-starts.mjs` separates that store if
   no path reads it. An exhaustive `switch` keeps its extra path and the check.
 - NG3. The results of `Number(x)`, `Math` functions, `parseInt` and
-  `parseFloat` are proven Numbers ([table](../spec/package-v40.md)). The check
+  `parseFloat` are proven Numbers ([table](../spec/package-v40.md)). Native code
+  reads such a result once from its register. Before, `sum += parseInt(x)` called
+  the runtime for the addition as well. The check
   pass no longer tests a list element twice. Both gaps came from the merge of
   the check pass and removed some native callees and one loop strip.
 - N1. An independent review of these passes found no wrong value. It found two edge
