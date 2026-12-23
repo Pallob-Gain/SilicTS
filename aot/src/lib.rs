@@ -1219,7 +1219,8 @@ fn emit_llvm_reporting(
     if !typed {
         out.push_str("declare i32 @uvm_aot_enter_strict(ptr, i32)\n");
     }
-    if !typed || dispatch == Dispatch::Dual {
+    // Without the target layout, fixed code reloads an exact result through these.
+    if !typed || dispatch == Dispatch::Dual || native_layout.is_none() {
         out.push_str("declare i32 @uvm_aot_try_get_number(ptr, i32, ptr)\ndeclare i32 @uvm_aot_try_get_bool(ptr, i32, ptr)\ndeclare i32 @uvm_aot_try_get_primitive(ptr, i32, i32, ptr)\n");
     }
     out.push_str("declare i32 @uvm_aot_checkpoint(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_set_number(ptr, i32, double)\ndeclare i32 @uvm_aot_set_bool(ptr, i32, i32)\ndeclare i32 @uvm_aot_is_undefined(ptr, i32)\ndeclare i32 @uvm_aot_set_primitive(ptr, i32, i32, i64)\n");
