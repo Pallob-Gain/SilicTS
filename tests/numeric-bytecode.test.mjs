@@ -226,7 +226,7 @@ test('clock, time field, size and character result rules select only the contrac
 		assert.equal(tag(OP.VALUE_OP, selector), REP.I32);
 	for (const selector of [3, 4, 5, 19]) assert.equal(tag(OP.BUFFER_OP, selector), REP.I32);
 	assert.equal(tag(OP.VALUE_OP, 66), REP.U16);
-	assert.equal(tag(OP.VALUE_OP, 65), REP.DYN);
+	assert.equal(tag(OP.VALUE_OP, 65), REP.STRING);
 	assert.equal(derive([[OP.VALUE_OP, 1, 64, 1 << 16]], [], 38)[1], REP.NUMBER);
 });
 
