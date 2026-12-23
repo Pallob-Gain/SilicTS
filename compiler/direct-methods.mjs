@@ -109,6 +109,8 @@ export function declaredClassMembers(node, base) {
 		}
 		if (ts.isSemicolonClassElement(member) || ts.isClassStaticBlockDeclaration(member) ||
 			has(member, ts.SyntaxKind.StaticKeyword)) continue;
+		// An abstract member declares a type. The object never has it.
+		if (has(member, ts.SyntaxKind.AbstractKeyword)) continue;
 		if (!member.name || ts.isComputedPropertyName(member.name)) return;
 		if (ts.isPrivateIdentifier(member.name)) continue;
 		const key = member.name.text;

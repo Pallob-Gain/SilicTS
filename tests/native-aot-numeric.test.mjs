@@ -106,8 +106,10 @@ test('fixed UVM40 resumes restore only live scalar inputs after fulfillment and 
 			}
 		}
 		const gauge = new Gauge();
-		// The indexed receiver keeps the checked property read after await.
+		// Listing its fields opens the class. The indexed receiver then keeps
+		// the checked property read after await.
 		const gauges = [gauge];
+		console.log(Object.keys(gauge).join());
 		console.log(await sample(gauges[0], 3));
 		console.log(await sample(gauges[0], 4));
 		console.log(gauge.count);
@@ -118,7 +120,7 @@ test('fixed UVM40 resumes restore only live scalar inputs after fulfillment and 
 	const app = await buildAot({ input, output: join(directory, 'resume' + suffix), clang, emitIr,
 		fixedShape: true }, { quiet: true });
 	const expected = await completeAsync(app.runtime, [input]);
-	assert.deepEqual(expected, ['21', 'second read', '-4', '2', '12.75', 'rejected', '13.75', 'done']);
+	assert.deepEqual(expected, ['count', '21', 'second read', '-4', '2', '12.75', 'rejected', '13.75', 'done']);
 	assert.deepEqual(await completeAsync(app.output, []), expected);
 	const ir = await readFile(emitIr, 'utf8');
 	assert.match(ir, /%initialized_\d+ = icmp eq i32 %resume_pc,/);

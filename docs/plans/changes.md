@@ -465,6 +465,16 @@ checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
   initializer (`levels: i32[] = [1, 2]`) or in the constructor
   (`this.items = [a, b]`). Before, only an empty list kept them and every other
   such class used property lookups.
+- NG4. Class instances keep direct fields wherever the program holds them: in
+  variables, lists, records, Maps, Sets, results and fields of each other. Before,
+  an instance lost them as soon as it left the function that made it, and every
+  access was a property lookup. The proof (`compiler/instance-fields.mjs`) looks at
+  all values that can meet in one place. Each needs a class whose constructor only
+  sets its fields, from its parameters or with new instances and containers. Base
+  classes may compute their arguments. Every store has to keep the kind of its
+  field, and a method may only be called. A place that is enumerated, matched by a
+  pattern or read with a computed key keeps property access. 240 random class
+  programs match Node.
 - NG3. A `switch` on a number compares in native code. Each `case` label called
   the runtime, while the same test written as `if (k === 1)` did not. A literal
   label takes the type of the switch value when it keeps its exact value. Labels

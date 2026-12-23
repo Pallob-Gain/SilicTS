@@ -261,9 +261,14 @@ test('mixed record loans retain fresh field reads across callbacks and caller al
 	const proved = instructions(machineFixture);
 	assert.equal(proved('visit', OP.FIELD_GET).length, 2);
 	assert.equal(proved('mutation', OP.FIELD_SET).length, 1);
-	// A second invocation is outside the single-borrow proof. A family
-	// cannot acquire a scalar slot contract from its TS declaration alone.
-	const generic = instructions(machineFixture.replace('callback(target);', 'callback(target); callback(target);'));
+	// A second invocation is outside the single-borrow proof, but the whole
+	// program only uses the fields of the class.
+	const twice = instructions(machineFixture.replace('callback(target);', 'callback(target); callback(target);'));
+	assert.equal(twice('visit', OP.FIELD_GET).length, 2);
+	assert.equal(twice('mutation', OP.FIELD_SET).length, 1);
+	// A family cannot acquire a scalar slot contract from its TS declaration
+	// alone. Here something else can see the objects.
+	const generic = instructions(machineFixture.replace('callback(target);', 'callback(target); callback(target); Object.keys(target);'));
 	assert.equal(generic('visit', OP.FIELD_GET).length, 0);
 	assert.equal(generic('mutation', OP.FIELD_SET).length, 0);
 });

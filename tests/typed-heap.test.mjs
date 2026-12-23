@@ -1583,7 +1583,8 @@ test('retained class values keep aliases live across reentrant writes and opaque
 		}
 		work();console.log(run(),opaque());`);
 	for (const name of ['Counter','Track','Reading']) assert.ok(result.names.includes(name + '_constructor'),name);
-	for (const name of ['work','run','opaque']) assert.deepEqual(fields(result.body(name)), []);
+	// Every read is made again after a call or a write through an alias.
+	assert.deepEqual(['work','run','opaque'].map(name => fields(result.body(name)).length), [4, 1, 2]);
 	await checkOutput(t, result.binary, ['4 8', '2 4']);
 });
 
