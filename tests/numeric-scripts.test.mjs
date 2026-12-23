@@ -358,6 +358,56 @@ const modules = [
 		['/** @param {(int | undefined)[]} a @param {(int | string)[]} b */ export function f(a, b) { return a.concat(0.5, undefined).join() + [...a, 0.5].join() + b.slice(1).concat(0.25).join(); }',
 			"f([1, undefined], [2, 3, 'x'])"],
 	]],
+	// A record that a script makes from a machine number holds a binary64 copy.
+	['values beside new records and lists', [
+		['/** @param {string} s @param {boolean} on */ export function f(s, on) { const size = { w: s.length }; const box = on ? size : { w: 0 }; return box.w / 2; }',
+			"f('abc', true) + ' ' + f('abc', false)"],
+		['/** @param {string} s @param {boolean} on */ export function f(s, on) { const size = { w: s.length }; const l = [size, { w: 0 }]; return l[on ? 0 : 1].w / 2; }',
+			"f('abc', true) + ' ' + f('abc', false)"],
+		['/** @param {string} s @param {boolean} on */ export function f(s, on) { const size = on ? { w: s.length } : undefined; const box = size ?? { w: 0 }; return box.w / 2; }',
+			"f('abc', true) + ' ' + f('abc', false)"],
+		['/** @param {string} s @param {boolean} on */ export function f(s, on) { const o = { size: { w: s.length }, l: [s.length] }; const box = on ? o.size : { w: 0 }; const q = on ? o.l : [0]; return (box.w + q[0]) / 4; }',
+			"f('abc', true) + ' ' + f('abc', false)"],
+		['/** @param {string} s @param {boolean} on */ export function f(s, on) { let size = { w: s.length }; if (!on) size = { w: 0 }; const box = size ?? { w: 1 }; box.w += 0.25; return box.w / 2; }',
+			"f('abc', true) + ' ' + f('abc', false)"],
+		['/** @param {string} s @param {boolean} on */ export function f(s, on) { const { size } = { size: { w: s.length } }; const [box] = [on ? size : { w: 0 }]; return box.w / 2; }',
+			"f('abc', true) + ' ' + f('abc', false)"],
+		['/** @param {string} s @param {boolean} on */ export function f(s, on) { const o = on ? { size: { w: s.length } } : {}; const { size = { w: 0 } } = o; return size.w / 2; }',
+			"f('abc', true) + ' ' + f('abc', false)"],
+		['/** @param {string} s @param {boolean} on */ export function f(s, on) { let r = 0; for (const size of [{ w: s.length }]) { const box = on ? size : { w: 0 }; r = box.w / 2; } return r; }',
+			"f('abc', true) + ' ' + f('abc', false)"],
+		['/** @param {string} s @param {boolean} on */ export function f(s, on) { const l = [s].map(x => ({ w: x.length })); const box = on ? l[0] : { w: 0 }; return box.w / 2; }',
+			"f('abc', true) + ' ' + f('abc', false)"],
+		['/** @param {string} s @param {boolean} on */ export function f(s, on) { const m = new Map([["k", { w: s.length }]]); const box = on ? m.get("k") : { w: 0 }; return (box?.w ?? 0) / 2; }',
+			"f('abc', true) + ' ' + f('abc', false)"],
+		['/** @param {string} s @param {boolean} on */ export function f(s, on) { const a = { v: s.length }, b = { v: 0.5 }; const l = [a, b]; return l[on ? 0 : 1].v / 2; }',
+			"f('abc', true) + ' ' + f('abc', false)"],
+		['/** @param {string} s @param {boolean} on */ function g(s, on) { const size = { w: s.length }; if (on) return size; return { w: 0 }; }\n/** @param {string} s @param {boolean} on */ export function f(s, on) { return g(s, on).w / 2; }',
+			"f('abc', true) + ' ' + f('abc', false)"],
+		['/** @param {string} s */ function g(s) { return { w: s.length }; }\n/** @param {string} s @param {boolean} on */ export function f(s, on) { const box = on ? g(s) : { w: 0 }; return box.w / 2; }',
+			"f('abc', true) + ' ' + f('abc', false)"],
+		['class A {\n/** @param {string} s */\nconstructor(s) { this.size = { w: s.length }; } }\n/** @param {string} s @param {boolean} on */ export function f(s, on) { const a = new A(s); const box = on ? a.size : { w: 0 }; return box.w / 2; }',
+			"f('abc', true) + ' ' + f('abc', false)"],
+		['/** @param {int[]} a @param {number} x @param {boolean} on */ export function f(a, x, on) { const l = on ? a.slice() : [x]; return l[0]; }',
+			'f([4, 7], 0.7, true) + " " + f([4, 7], 0.7, false)'],
+		['/** @param {int[]} a @param {number} x @param {boolean} on */ export function f(a, x, on) { const l = (on ? a.filter(e => e > 1) : undefined) ?? [x]; return l[0]; }',
+			'f([4, 7], 0.7, true) + " " + f([4, 7], 0.7, false)'],
+		['/** @param {int[]} a @param {number} x @param {boolean} on */ export function f(a, x, on) { const r = [{ a: a.length }]; const k = on ? r : [{ a: x }]; return k[0].a / 4; }',
+			'f([4, 7], 0.7, true) + " " + f([4, 7], 0.7, false)'],
+		['/** @param {int[]} a @param {number[]} d @param {boolean} on */ export function f(a, d, on) { const k = on ? [...a] : d; k.push(0.5); return k.join() + a.length; }',
+			'f([4, 7], [0.7], true) + " " + f([4, 7], [0.7], false)'],
+	]],
+	// Every entry of the new container is a binary64 copy, whatever stores it.
+	['collections from several sources', [
+		['/** @param {Map<int, int>} m */ export function f(m) { const c = new Map([...m, [3, 4]]), d = new Map([...m.entries(), [0.5, 0.75]]); d.set(1.5, 0.25); return [...c].join() + " " + [...d].join() + " " + (d.get(1) ?? 0) / 2; }',
+			'f(new Map<int, int>([[1, 5]]))'],
+		['/** @param {Map<int, u8>} m @param {Map<u8, f32>} n @param {[int, int]} p */ export function f(m, n, p) { const c = new Map([...m, ...n, [0.5, 0.75], p]); return [...c].join() + " " + (c.get(1) ?? 0) / 2; }',
+			'f(new Map<int, u8>([[1, 5]]), new Map<u8, f32>([[2, 0.75], [1, 7]]), [9, 3])'],
+		['/** @param {Map<string, int>} m @param {Set<int>} s */ export function f(m, s) { const c = new Map([...m, ["b", 0.5]]), d = new Set([...s, 0.5]); return [...c].join() + [...d].map(x => x / 2).join(); }',
+			"f(new Map<string, int>([['a', 5]]), new Set<int>([5]))"],
+		[B + 'function f(b) { const s = new Set([b.length]), t = new Set([[0.5, b.length].length, [b.length, 1][0]]), m = new Map([[1, [0.5, b.length, 3].length]]); let n = s.size; for (const x of t) n += x / 4; for (const [, x] of m) n += x / 8; return n; }',
+			'f(new Uint8Array(3))'],
+	]],
 ];
 
 function program(rows) {
@@ -459,6 +509,17 @@ test('a JavaScript literal beside a declared container holds only numbers of its
 		'let a = o.a; a /= 2; const { b = { a } } = o; return b.a;', 'const b = o.b ?? { a: 5000000000 }; return b.a;'])
 		assert.throws(() => compileSource(main, lib(body)), /The value beside this literal stores i32, which cannot hold every number/, body);
 	compileSource(main, lib('const b = o.b ??\n/** @type {{ a: int }} */ ({ a: x }); return b.a;'));
+});
+
+test('a script cannot read two declared containers of different types as one', () => {
+	for (const body of [
+		'const l = on ? a : d; return l[0] / 2;',
+		'const l = (on ? undefined : d) ?? a; return l[0] / 2;',
+		'const l = [a, d]; return l[on ? 0 : 1][0] / 2;',
+		'const g = () => { if (on) return a; return d; }; return g()[0] / 2;',
+		'const o = { x: a }; const { x = d } = on ? {} : o; return x[0] / 2;',
+	]) assert.throws(() => compileSource("import { f } from './lib.js'; console.log(String(f([1], [0.5], true)));", { fileName: 'main.ts', files: {
+		'lib.js': '/** @param {int[]} a @param {number[]} d @param {boolean} on */ export function f(a, d, on) { ' + body + ' }' } }), /The alternatives store different numeric types/, body);
 });
 
 test('a JavaScript constructor creates its fields in one order', () => {

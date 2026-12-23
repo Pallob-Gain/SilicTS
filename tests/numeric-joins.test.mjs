@@ -1,6 +1,93 @@
 // SilicTS containers that one expression or function joins. Project license not selected.
+import assert from 'node:assert/strict';
 import test from 'node:test';
+import { compileSource } from '../compiler/index.mjs';
 import { compareTyped } from './typed-executors.mjs';
+
+// TypeScript shows one of the types for a value that can be either container,
+// because both hold numbers. The program would read the other with that type.
+const names = `
+	class Box<T> { constructor(readonly v: T) {} }
+	const on: boolean = [1].length > 3, tenth: f64 = 0.1;
+	const map: Map<string, f64> = new Map([['k', 0.1]]), small: Map<string, f32> = new Map([['k', 0.7]]), set: Set<f64> = new Set([0.1]), ints: Set<int> = new Set([1]);
+	const real: { v: f64 } = { v: 0.1 }, whole: { v: int } = { v: 1 }, reals: { v: f64 }[] = [real], wholes: { v: int }[] = [whole], pairs: [string, f64][] = [['a', 1]];
+	const later: Promise<f64> = Promise.resolve(0.1), soon: Promise<int> = Promise.resolve(1);
+	const third = (x: f64): f64 => x / 3, half = (x: f32): f32 => x / 2;
+	class Up { v: f64; constructor(x: f64) { this.v = x; } } class Down { v: f64; constructor(x: int) { this.v = x; } }
+	class Tall { v: f64; h = 1; constructor(x: f64) { this.v = x; } } class Wide { v: f64; w = 1; constructor(x: int) { this.v = x; } }
+`;
+const differs = /The alternatives store different numeric types/, unlike = /The functions that this call can reach have different numeric types/;
+for (const [name, message, programs] of [
+	['the elements of a list', differs, [
+		"const l = [map, small]; console.log(l[1].get('k')! / 3);",
+		'const l = [new Box(tenth), new Box(1)]; console.log(l[1].v / 3);',
+		'const l = [set, ints]; for (const s of l) for (const x of s) console.log(x / 3);',
+		'const l = [later, soon]; async function f(): Promise<void> { console.log((await l[1]) / 3); } f();',
+		'const l = [map.values(), small.values()]; for (const x of l[1]) console.log(x / 3);',
+		'const l = [Up, Down]; console.log(new l[1](1).v / 3);',
+		'const l = [{ r: map }, { r: small }]; for (const x of l) console.log(x.r.get("k")! / 3);',
+		'const l = [{ ...real }, on ? real : whole]; console.log(l[1].v / 3);',
+		'const l = [real, { v: 1 }, whole]; console.log(l[1].v / 3);',
+		"const m = new Map([['a', map], ['b', small]]); for (const [, x] of m) console.log(x.get('k')! / 3);",
+	]],
+	['the spreads of a list', differs, [
+		'const l = [...reals, ...wholes]; console.log(l[1].v / 3);',
+		"const l = [...[map], ...[small]]; console.log(l[1].get('k')! / 3);",
+		'const l = [...pairs, ...new Map<string, int>([["b", 5]])]; console.log(l[1][1] / 3);',
+		'const l = [...new Set([real]), ...wholes]; console.log(l[1].v / 3);',
+	]],
+	['the results of a function', differs, [
+		'function f(q: boolean) { if (q) return real; return whole; } console.log(f(false).v / 3);',
+		'const f = (q: boolean) => { if (q) return real; return whole; }; console.log(f(false).v / 3);',
+		'async function f(q: boolean) { if (q) return real; return whole; } f(false).then(x => { console.log(x.v / 3); });',
+		"function f(q: boolean) { if (q) return { r: map }; return { r: small }; } console.log(f(false).r.get('k')! / 3);",
+		'const l = [1, 2].map(x => { if (x > 1) return real; return whole; }); console.log(l[0].v / 3);',
+		'class C { get r() { if (on) return real; return whole; } } console.log(new C().r.v / 3);',
+	]],
+	['a default of a pattern and its slot', differs, [
+		"const o: { x?: Map<string, f32> } = { x: small }; const { x = map } = o; console.log(x.get('k')! / 3);",
+		'const o: { x?: { v: int } } = { x: whole }; const { x = real } = o; console.log(x.v / 3);',
+		"const l: (Map<string, f32> | undefined)[] = [small]; const [x = map] = l; console.log(x.get('k')! / 3);",
+		"function f({ x = map }: { x?: Map<string, f32> }) { return x.get('k')! / 3; } console.log(f({ x: small }));",
+	]],
+	['the functions and classes that one call can run', unlike, [
+		'const l = [third, half]; console.log(l[1](0.1));',
+		'const f = on ? third : half; console.log(f(0.1) / 3);',
+		'const C = on ? Tall : Wide; console.log(new C(1).v / 3);',
+		'for (const C of [Tall, Wide]) console.log(new C(1).v / 3);',
+	]],
+])
+	test(`${name} need one numeric type`, () => {
+		for (const program of programs) assert.throws(() => compileSource(names + program, { fileName: 'fixture.ts' }), message, program);
+	});
+
+test('joined containers of one numeric type keep their numbers', t => compareTyped(t, `
+	type Left = { k: 'a'; v: int }; type Right = { k: 'b'; v: f64 };
+	const on: boolean = [1].length > 3, a: { v: f64 } = { v: 0.1 }, b: { v: f64 } = { v: 1 }, whole: { v: int } = { v: 5 };
+	const left: Left = { k: 'a', v: 1 }, right: Right = { k: 'b', v: 0.5 }, inline: { k: 'a'; v: int } = { k: 'a', v: 3 };
+	function show(x: Left | Right): void { if (x.k === 'a') console.log(x.v / 2, x.v / 2.0); else console.log(x.v / 2); }
+	function lists(): void {
+		const l = [a, b], made = { v: 7 }, both = [made, whole], t = [a, whole] as const, [x, y] = [a, whole];
+		for (const item of l) console.log(item.v / 2);
+		console.log(both[0].v / 2, both[1].v / 2, t[0].v / 2, t[1].v / 2, x.v / 2, y.v / 2);
+		const pairs: [string, int][] = [['a', 1]], more: Map<string, int> = new Map([['b', 5]]), all = [...pairs, ...more];
+		console.log(all.map(([k, v]) => \`\${k}\${v}\`).join());
+	}
+	// Each arm of a union has its own numbers.
+	function unions(): void {
+		for (const x of [left, right]) show(x);
+		show(on ? right : left);
+		for (const x of [inline, right]) { if (x.k === 'a') console.log(x.v / 2); else console.log(x.v / 2); }
+	}
+	function calls(): void {
+		class A { v() { return 2; } } class B { w = 1; v() { return 4; } }
+		for (const x of [new A(), new B()]) console.log(x.v() / 4);
+		for (const f of [(x: int) => x + 1, (x: int): int => x]) console.log(f(4) / 2);
+		const same: { v: int } = { v: 3 }, o: { x?: { v: int } } = { x: { v: 9 } }, { x: { v } = same } = o;
+		console.log(v / 2);
+	}
+	lists(); unions(); calls();
+`, ['0.05', '0.5', '3 2 0.05 2 0.05 2', 'a1,b5', '0 0.5', '0.25', '0 0.5', '1', '0.25', '0', '1', '2', '2', '4'], () => {}));
 
 test('a new container takes the numeric type of the container beside it', t => compareTyped(t, `
 	const on: boolean = [1].length > 3, map: Map<string, f64> = new Map([['k', 0.1]]), set: Set<f64> = new Set([0.1]), bytes: Set<u8> = new Set([1]);

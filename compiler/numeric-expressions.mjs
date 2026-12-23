@@ -13,7 +13,7 @@ import { freshWidths, isMixed, isProjected, joinWidths, projectedArgument } from
 import { commonType, constantType, defaultType, holds, isFloat, resultType, underlyingType } from './numeric-rules.mjs';
 import { contextualType, targetType } from './contextual-types.mjs';
 import { presentType } from './optional-types.mjs';
-import { elementType, indexedType, isInferredField } from './pattern-members.mjs';
+import { elementType, indexedType, isInferredField, patternTypes } from './pattern-members.mjs';
 import { isCounting, isScriptRead, scriptProblems } from './script-numbers.mjs';
 
 const arithmetic = new Set(['+', '-', '*', '/', '%', '**', '<<', '>>', '>>>', '|', '&', '^']);
@@ -1681,6 +1681,13 @@ export function machineExpressions(validator, declarations, options) {
 			convert(args[1], kind);
 			return kind;
 		}
+		// shape.area() can run a method of each class in Circle | Square.
+		const target = checker.getNonNullableType(typeAt(node.expression)), [reached, ...others] = target.isUnion() ? target.types.filter(type => {
+			const [own] = ts.isNewExpression(node) ? type.getConstructSignatures() : type.getCallSignatures();
+			return own && !builtins?.isOwnedSource(own.declaration?.getSourceFile());
+		}) : [];
+		if (others.some(type => mismatch(type, reached, node)))
+			return report(node, 98020, 'The functions that this call can reach have different numeric types. Give them the same signature.');
 		const resolved = resolveNumericSignature(node, signature, signatureTools);
 		// The written type wins over the types that the values show.
 		if (copied || placed) options.constructorProjections?.set(node, copied || placed);
@@ -2077,9 +2084,8 @@ export function machineExpressions(validator, declarations, options) {
 		if (seen.get(source)?.has(target)) return;
 		if (!seen.has(source)) seen.set(source, new Set());
 		seen.get(source).add(target);
-		const s = source.getCallSignatures(), t = target.getCallSignatures();
-		for (const ref of t) {
-			const actual = s.find(sig => sig.parameters.length === ref.parameters.length) ?? s[0];
+		for (const kind of [ts.SignatureKind.Call, ts.SignatureKind.Construct]) for (const ref of checker.getSignaturesOfType(target, kind)) {
+			const own = checker.getSignaturesOfType(source, kind), actual = own.find(sig => sig.parameters.length === ref.parameters.length) ?? own[0];
 			if (!actual) continue;
 			for (const [i, p] of actual.parameters.entries()) {
 				if (!ref.parameters[i]) continue;
@@ -2339,6 +2345,9 @@ export function machineExpressions(validator, declarations, options) {
 		if (ts.isYieldExpression(node) && !node.asteriskToken && node.expression)
 			convert(node.expression, generatorChannel(ts.findAncestor(node, ts.isFunctionLike), 0));
 		if (ts.isConditionalExpression(node) || ts.isBinaryExpression(node) && choice.has(ts.tokenToString(node.operatorToken.kind))) checkJoin(node);
+		if (ts.isArrayLiteralExpression(node)) checkElements(node);
+		if (ts.isFunctionLike(node)) checkResults(node);
+		if (ts.isBindingElement(node) && node.initializer) checkDefault(node);
 		if (ts.isForOfStatement(node) && !ts.isVariableDeclarationList(node.initializer)) loopStore(node);
 		if (ts.isFunctionLike(node)) declareLiteral(node);
 		if (ts.isForOfStatement(node) || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) || ts.isSpreadElement(node)) {
@@ -2376,25 +2385,81 @@ export function machineExpressions(validator, declarations, options) {
 			}
 		}
 	}
+	function checkJoin(node) {
+		// A fresh literal takes the storage of the other alternative.
+		if (!js(node) && alternatives(node).some(isLiteral)) arrayElement(node);
+		checkAlternatives([node], typeAt(node));
+	}
 	// new Map([...counts, [0.5, 1]]) in a script converts every entry.
 	function isCopied(node) {
 		while (ts.isParenthesizedExpression(node) || ts.isArrayLiteralExpression(node)) node = node.parent;
 		return scriptCopies.has(node);
 	}
+	// The elements of [a, b] and [...a, ...b] share one type too.
+	function checkElements(list) {
+		if (patternTargets.has(list) || isCopied(list) || checker.isTupleType(typeAt(list))) return;
+		const context = contextOf(list), written = context && indexType(checker.getNonNullableType(context));
+		checkAlternatives(list.elements, objectParts(written).length ? written : indexType(typeAt(list)));
+	}
+	// So do the results of a function without a written type.
+	function checkResults(decl) {
+		if (decl.type || jsdocType(decl) || !decl.body || decl.asteriskToken || ts.isConstructorDeclaration(decl)) return;
+		const result = signature => {
+			const type = signature?.getReturnType();
+			return type && (checker.getPromisedTypeOfPromise(type) ?? type);
+		};
+		const context = ts.isExpressionNode(decl) ? contextOf(decl) : undefined, written = context && result(checker.getNonNullableType(context).getCallSignatures()[0]);
+		if (!(written && written.flags & ts.TypeFlags.Void))
+			checkAlternatives(numericReturns(decl.body), objectParts(written).length ? written : result(checker.getSignatureFromDeclaration(decl)));
+	}
+	// const { size = small } = options reads one of two values.
+	function checkDefault(slot) {
+		const shown = typeAt(slot.name), key = patternKey(slot.propertyName ?? slot.name);
+		checkAlternatives([slot.initializer], shown);
+		for (const type of objectParts(shown).length && patternTypes(checker, slot.parent) || []) {
+			const field = ts.isObjectBindingPattern(slot.parent) && key !== undefined && checker.getPropertyOfType(type, key);
+			checkShared(slot.initializer, field ? checker.getTypeOfSymbol(field) : elementType(checker, type, slot.parent.elements.indexOf(slot), slot), shown);
+		}
+	}
+	function objectParts(type) {
+		if (!type) return [];
+		type = checker.getNonNullableType(type);
+		return (type.isUnion() ? type.types : [type]).filter(part => part.flags & ts.TypeFlags.Object);
+	}
+	// The other types through which a value of this type can be read as shown.
+	function readers(type, shown) {
+		const parts = objectParts(shown);
+		return parts.includes(type) ? [] : parts.filter(part => checker.isTypeAssignableTo(type, part));
+	}
 	// TypeScript merges int[] and f32[] into one of them, because both hold
 	// numbers. A read through the merged type would use the wrong width.
-	function checkJoin(node) {
-		const result = checker.getNonNullableType(typeAt(node)), members = result.isUnion() ? result.types : [result];
-		if (js(node) || numeric(result) || annotated(result)) return;
-		const arms = alternatives(node);
-		// A fresh literal takes the storage of the other alternative.
-		if (arms.some(isLiteral)) return arrayElement(node);
-		for (const arm of arms) {
-			const type = checker.getNonNullableType(typeAt(arm));
-			for (const part of type.isUnion() ? type.types : [type]) {
-				if (!(part.flags & ts.TypeFlags.Object) || members.includes(part)) continue;
-				if (members.every(member => !(member.flags & ts.TypeFlags.Object) || mismatch(part, member, arm)))
-					return report(arm, 98019, 'The alternatives store different numeric types. Give them the same declared type.');
+	function checkShared(node, type, shown) {
+		const differs = part => {
+			const found = readers(part, shown);
+			return found.length && found.every(reader => mismatch(part, reader, node));
+		};
+		if (objectParts(type).some(differs)) report(node, 98019, unlike);
+	}
+	function checkAlternatives(nodes, shown) {
+		if (!objectParts(shown).length) return;
+		const slot = (type, key) => {
+			const field = checker.getPropertyOfType(type, key);
+			return field && checker.getTypeOfSymbol(field);
+		};
+		for (const node of nodes) for (const arm of alternatives(ts.isSpreadElement(node) ? node.expression : node)) {
+			const type = checker.getNonNullableType(assigns(arm) && isFresh(arm) ? targetType(checker, arm.left) : typeAt(arm));
+			if (ts.isSpreadElement(node)) {
+				if (checker.isTupleType(type)) for (const item of typeArguments(type)) checkShared(node, item, shown);
+				else checkShared(node, elementType(checker, type, 0, node), shown);
+			} else if (!isLiteral(arm)) checkShared(arm, type, shown);
+			// The slots of a new literal can hold existing values.
+			else for (const reader of readers(type, shown)) {
+				if (ts.isArrayLiteralExpression(arm)) arm.elements.forEach((item, i) => checkAlternatives([item], slot(reader, String(i)) ?? indexType(reader)));
+				else for (const field of checker.getPropertiesOfType(type)) {
+					const own = arm.properties.findLast(item => patternKey(item.name) === field.name), target = slot(reader, field.name);
+					if (own) checkAlternatives([own.initializer ?? own.name], target);
+					else checkShared(arm, checker.getTypeOfSymbol(field), target);
+				}
 			}
 		}
 	}
