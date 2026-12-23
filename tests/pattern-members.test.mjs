@@ -186,6 +186,26 @@ test('a catch clause can destructure the caught error', t => compareTyped(t, `
 	g();
 `, ['bad Error 3', 'bad', '1', 'bad!', 'empty', 'finally', 'a', 'ab', 'later'], () => {}));
 
+test('a catch pattern cannot see the names of its block', t => {
+	const compile = body => compileSource(`try { throw new Error('a'); } catch ({ message }) { ${body} }`, { fileName: 'fixture.ts' });
+	assert.throws(() => compile("const message = 'b'; console.log(message);"), /Cannot redeclare block-scoped variable 'message'/);
+	assert.throws(() => compile('function message(): void {}'), /Duplicate identifier 'message'/);
+	return compareTyped(t, `
+		let saved: () => string = () => '';
+		const q = 'outer', __silictsCaught = 'user';
+		function key(read: () => string): 'message' { saved = read; return 'message'; }
+		function fail(text: string): void { throw new Error(text); }
+		try { fail('a'); } catch ({ [key(() => q)]: m }) { const q = 'inner'; console.log(m, q, saved()); }
+		try { fail('b'); } catch ({ message: m = q }) { let q = 'inner'; q += m; console.log(q); }
+		try { fail('c'); } catch ({ message }) { console.log(__silictsCaught, late()); function late(): string { return message; } }
+		const reads: (() => string)[] = [];
+		for (const i of [1, 2, 3]) {
+			try { fail('d' + i); } catch ({ message }) { if (i === 2) continue; const text = message + '!'; reads.push(() => text + message); }
+		}
+		console.log(reads.map(read => read()).join());
+	`, ['a inner outer', 'innerb', 'user c', 'd1!d1,d3!d3'], () => {});
+});
+
 test('a pattern reads a record that a module declares', t => compareTyped(t, `
 	const r = { w: 3, h: 4 }, words = { a: 'a', b: true }, deep = { a: { w: 3 }, h: 4 };
 	const { w, h } = r;

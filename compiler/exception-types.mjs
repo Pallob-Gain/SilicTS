@@ -10,6 +10,22 @@ export function projectedCatchBinding(clause) { return bindings.get(clause); }
 export function isProjectedCatchBinding(node) { return declarations.has(node); }
 export function isProjectedCatchStatement(node) { return statements.has(node); }
 
+// Every name that a pattern or the statements of one block declare.
+function boundNames(name, names = new Set()) {
+	if (!name) return names;
+	if (ts.isIdentifier(name)) names.add(name.text);
+	else for (const item of name.elements) if (!ts.isOmittedExpression(item)) boundNames(item.name, names);
+	return names;
+}
+function declaredNames(statements) {
+	const names = new Set();
+	for (const item of statements) {
+		if (ts.isVariableStatement(item)) for (const decl of item.declarationList.declarations) boundNames(decl.name, names);
+		else if (ts.isFunctionDeclaration(item) || ts.isClassDeclaration(item) || ts.isEnumDeclaration(item)) boundNames(item.name, names);
+	}
+	return names;
+}
+
 // TypeScript reserves catch annotations for any/unknown. A compiler-owned local
 // gives the checker the concrete Error protocol without either type. The
 // firmware compiler binds this symbol directly to its existing caught register;
@@ -26,7 +42,8 @@ export function projectExceptionTypes(source) {
 		if (!original || original.type) return;
 		// catch ({ message }) reads its pattern from a hidden binding.
 		const pattern = ts.isIdentifier(original.name) ? undefined : original.name;
-		const name = pattern ? '__silictsCaught' : original.name.text;
+		let name = pattern ? '__silictsCaught' : original.name.text;
+		if (pattern) while (source.identifiers.has(name)) name += '_';
 		const readonly = () => [ts.factory.createModifier(ts.SyntaxKind.ReadonlyKeyword)];
 		const type = ts.factory.createTypeLiteralNode(['name','message'].map(name =>
 			ts.factory.createPropertySignature(readonly(), name, undefined, ts.factory.createKeywordTypeNode(ts.SyntaxKind.StringKeyword))));
@@ -51,7 +68,17 @@ export function projectExceptionTypes(source) {
 		for(const doc of statement.jsDoc ?? [])locate(doc,statement);
 		bindings.set(node, declaration); declarations.add(declaration); statements.add(statement);
 		node.variableDeclaration = undefined;
-		node.block.statements = ts.factory.createNodeArray([statement, ...copies ? [copies] : [], ...node.block.statements]);
+		const { statements: body } = node.block, names = declaredNames(body);
+		// A key or default of the pattern cannot see what the block declares.
+		// Without a block of its own, a second declaration of a name stays an error.
+		if (pattern && ![...boundNames(pattern)].some(name => names.has(name))) {
+			const inner = ts.factory.createBlock(body, true);
+			inner.parent = node.block;
+			inner.flags = node.block.flags;
+			ts.setTextRange(inner, node.block);
+			for (const item of body) item.parent = inner;
+			node.block.statements = ts.factory.createNodeArray([statement, copies, inner]);
+		} else node.block.statements = ts.factory.createNodeArray([statement, ...copies ? [copies] : [], ...body]);
 	};
 	visit(source);
 	return source;
