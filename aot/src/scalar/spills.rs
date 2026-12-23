@@ -168,6 +168,52 @@ pub(super) fn permanent(f: &Function, kinds: &[Kind], r: usize) -> bool {
     r >= f.arity && kind.native() && super::verified_kind(f, r) == Some(kind)
 }
 
+/// The one tag of every value that the frame slot of `r` holds, if the slot
+/// can hold only scalars and no native local has a newer value.
+fn frame_scalar(f: &Function, kinds: &[Kind], r: usize) -> Option<u8> {
+    if r < f.arity || kinds[r].native() { return None; }
+    f.verified_tags.get(r).copied().flatten().filter(|&tag| tag != 3)
+}
+
+/// MOVE between two scalar slots of the frame, as in a function that
+/// suspends. Neither slot owns anything, and the source always has a value.
+pub(super) fn copy_slot(
+    out: &mut String, f: &Function, kinds: &[Kind], (to, from): (usize, usize), pc: usize,
+    layout: uvm_runtime::kernel::layout::Layout10,
+) -> bool {
+    let Some(tag) = frame_scalar(f, kinds, to).filter(|&tag| frame_scalar(f, kinds, from) == Some(tag)) else { return false };
+    let frame = super::strings::slot(out, &format!("copy_{pc}"), 0, layout.pointer_bytes == 4);
+    let (tag, fields) = match tag {
+        1 => (layout.tag_number, vec![(layout.number_offset, "i64", 4)]),
+        2 => (layout.tag_bool, vec![(layout.bool_offset, "i8", 1)]),
+        4 => (layout.tag_null, Vec::new()),
+        5 => (layout.tag_undefined, Vec::new()),
+        _ => (layout.tag_primitive, vec![(layout.primitive_kind, "i8", 1), (layout.primitive_bits, "i64", 4)]),
+    };
+    writeln!(out, "  %copy_{pc}_to = getelementptr %uvm_slot, ptr {frame}, i32 {to}
+  %copy_{pc}_from = getelementptr %uvm_slot, ptr {frame}, i32 {from}").unwrap();
+    for (offset, ty, align) in fields {
+        writeln!(out, "  %copy_{pc}_from_{offset} = getelementptr i8, ptr %copy_{pc}_from, i32 {offset}
+  %copy_{pc}_value_{offset} = load {ty}, ptr %copy_{pc}_from_{offset}, align {align}
+  %copy_{pc}_to_{offset} = getelementptr i8, ptr %copy_{pc}_to, i32 {offset}
+  store {ty} %copy_{pc}_value_{offset}, ptr %copy_{pc}_to_{offset}, align {align}").unwrap();
+    }
+    writeln!(out, "  store i8 {tag}, ptr %copy_{pc}_to, align 4").unwrap();
+    true
+}
+
+/// The value of a Boolean slot of the frame as an i1.
+pub(super) fn load_bool(
+    out: &mut String, f: &Function, kinds: &[Kind], r: usize, pc: usize, layout: uvm_runtime::kernel::layout::Layout10,
+) -> Option<String> {
+    frame_scalar(f, kinds, r).filter(|&tag| tag == 2)?;
+    let slot = super::strings::slot(out, &format!("flag_{pc}"), r, layout.pointer_bytes == 4);
+    writeln!(out, "  %flag_{pc}_at = getelementptr i8, ptr {slot}, i32 {}
+  %flag_{pc}_byte = load i8, ptr %flag_{pc}_at, align 1
+  %flag_{pc} = icmp ne i8 %flag_{pc}_byte, 0", layout.bool_offset).unwrap();
+    Some(format!("%flag_{pc}"))
+}
+
 /// Write the complete dirty set directly to the frame, only when every slot
 /// is a permanent scalar.
 pub(super) fn write_frame(
@@ -175,7 +221,9 @@ pub(super) fn write_frame(
     f: &Function,
     kinds: &[Kind],
     registers: &[usize],
-    pc: usize,
+    // One instruction can write back on its direct and on its general path.
+    // Each of them needs its own names.
+    site: impl std::fmt::Display,
     layout: uvm_runtime::kernel::layout::Layout10,
 ) -> bool {
     if registers.is_empty() || !registers.iter().all(|&r| permanent(f, kinds, r)) {
@@ -185,10 +233,10 @@ pub(super) fn write_frame(
     // current arena and its logical base once at this boundary.
     // A clean local can be uninitialized on a join. Only load dirty ones.
     out.push_str("  ; silicts-internal\n");
-    let frame = super::strings::slot(out, &format!("spill_{pc}"), 0, layout.pointer_bytes == 4);
+    let frame = super::strings::slot(out, &format!("spill_{site}"), 0, layout.pointer_bytes == 4);
     for &r in registers {
         let kind = kinds[r];
-        let p = format!("spill_{pc}_{r}");
+        let p = format!("spill_{site}_{r}");
         writeln!(out, "  %{p}_dirty = load i1, ptr %dirty_{r}
   br i1 %{p}_dirty, label %{p}_write, label %{p}_done
 {p}_write:
@@ -315,6 +363,47 @@ mod tests {
         let ir = crate::emit_linked_llvm(&p, "xtensa-esp-elf", true, true, false, abi10(4, 0)).unwrap().0;
         assert!(!ir.contains("%spill_2_slots_ptr"));
         assert!(ir.find("%flushed_status_2_0").unwrap() < ir.find("%flushed_status_2_1").unwrap());
+    }
+
+    #[test]
+    fn a_scalar_copy_in_the_frame_needs_one_exact_tag_for_both_slots() {
+        let mut p = guard_program(vec![Operation::Return { register: 0 }], 9, 1);
+        let f = &mut p.functions[0];
+        f.verified_tags = vec![Some(1), Some(1), Some(1), Some(2), Some(2), Some(13), Some(13), Some(5), Some(5)];
+        let mut kinds = [Kind::Dynamic; 9];
+        let copy = |f: &Function, kinds: &[Kind], to, from| {
+            let mut ir = String::new();
+            let copied = copy_slot(&mut ir, f, kinds, (to, from), 7, abi10(4, 0));
+            assert_eq!(copied, !ir.is_empty());
+            assert!(!ir.contains("call "));
+            copied.then_some(ir)
+        };
+        let number = copy(f, &kinds, 1, 2).unwrap();
+        assert!(number.contains("load i64, ptr %copy_7_from_8, align 4") && number.contains("store i8 1, ptr %copy_7_to, align 4"));
+        assert!(copy(f, &kinds, 3, 4).unwrap().contains("store i8 %copy_7_value_1, ptr %copy_7_to_1, align 1"));
+        let wide = copy(f, &kinds, 5, 6).unwrap();
+        // The kind of the integer and all its bits.
+        assert!(wide.contains("load i8, ptr %copy_7_from_1") && wide.contains("load i64, ptr %copy_7_from_4, align 4"));
+        assert!(wide.contains("store i8 6, ptr %copy_7_to, align 4"));
+        let missing = copy(f, &kinds, 7, 8).unwrap();
+        assert!(missing.contains("store i8 5, ptr %copy_7_to") && !missing.contains("load i8") && !missing.contains("load i64"));
+        // An argument, another kind and a value that lives in a native local.
+        for (to, from) in [(1, 0), (0, 1), (1, 3), (7, 1)] { assert!(copy(f, &kinds, to, from).is_none()); }
+        kinds[2] = Kind::Number;
+        assert!(copy(f, &kinds, 1, 2).is_none() && copy(f, &kinds, 2, 1).is_none());
+        // Text and records own storage. Other slots have no exact tag.
+        for tag in [Some(3), None] {
+            f.verified_tags[3] = tag;
+            f.verified_tags[4] = tag;
+            assert!(copy(f, &kinds, 3, 4).is_none());
+            assert!(load_bool(&mut String::new(), f, &kinds, 3, 7, abi10(4, 0)).is_none());
+        }
+        f.verified_tags[3] = Some(2);
+        let mut ir = String::new();
+        assert_eq!(load_bool(&mut ir, f, &kinds, 3, 7, abi10(8, 0)).as_deref(), Some("%flag_7"));
+        assert!(ir.contains("getelementptr i8, ptr %flag_7_slot, i32 1") && !ir.contains("call "));
+        kinds[3] = Kind::Bool;
+        assert!(load_bool(&mut ir, f, &kinds, 3, 7, abi10(4, 0)).is_none());
     }
 
     #[test]

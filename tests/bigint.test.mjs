@@ -170,7 +170,7 @@ test('dynamic increment preserves native primitive width and wrapping', () => {
 	`).input])), ['255 0 1', '18446744073709551615 0']);
 });
 test('BigInt methods require narrowing mixed numeric union receivers', () => {
-	for(const method of ['toString','valueOf']) assert.throws(()=>compile(`function report(value:int|bigint){value.${method}();}report(42);report(42n);`),/Narrow the receiver to bigint/);
+	for(const method of ['toString','valueOf']) assert.throws(()=>compile(`function report(value:int|bigint){value.${method}();}report(42);report(42n);`),/built-in operation for some types of this value \(bigint \| i32\)\. Narrow the value first/);
 	assert.deepEqual(logs(run(runtime,[compile(`function report(value:1n|2n){console.log(value.toString(),value.valueOf());}report(1n);report(2n);function narrowed(value:int|bigint){if(typeof value==='bigint')console.log(value.toString(),value.valueOf());else console.log(String(value));}narrowed(42);narrowed(42n);`).input])),['1 1','2 2','42','42 42']);
 });
 test('comparisons inside a catch clause keep their source diagnostics', () => {

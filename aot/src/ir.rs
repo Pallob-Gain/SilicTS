@@ -478,6 +478,10 @@ impl Program {
         self.functions.first().is_some_and(|f| f.bindings.primitive_lists)
     }
 
+    pub(crate) fn compact_lists(&self) -> bool {
+        self.functions.first().is_some_and(|f| f.bindings.compact_lists)
+    }
+
     pub fn from_package(package: &Package) -> Result<Self, String> {
         Self::from_package_with_loans(package, false)
     }
@@ -504,6 +508,7 @@ impl Program {
         let direct_only = package.aot_direct_only();
         let depths = package.aot_depth_bounds();
         let states = package.aot_state_access();
+        let mut cells = package.aot_cell_tags();
         let positions = field_positions(&program.constants);
         // Only an immutable, fully verified package can supply presence facts.
         // Never trust source assertions, speculative scalar kinds or edited IR.
@@ -517,10 +522,13 @@ impl Program {
             function.bindings = bindings.clone();
             function.bindings.direct_only = direct_only[id];
             function.bindings.discarded_calls = package.aot_discard_calls(id);
+            function.bindings.record_layouts = (0..function.registers)
+                .map(|reg| package.aot_record_layout(id, reg)).collect();
             function.bindings.records = (0..function.registers)
-                .filter(|&reg| package.aot_record_layout(id, reg).is_some()).collect();
+                .filter(|&reg| function.bindings.record_layouts[reg].is_some()).collect();
             function.bindings.depth_bound = Some(depths[id]);
             function.bindings.state_access = Some(states[id]);
+            function.bindings.cell_tags = std::mem::take(&mut cells[id]);
             function.releases = package.aot_releases(id).to_vec();
             function.suspensions = package.aot_suspensions(id).to_vec();
             fold_verified_tags(&mut function.blocks, |reg| function.verified_tags[reg]);
@@ -528,6 +536,9 @@ impl Program {
             for block in &mut function.blocks {
                 if let Operation::Value { opcode: 3, c, .. } = &mut block.operation {
                     *c = package.aot_move_operand(id, block.pc);
+                }
+                if let Operation::Value { opcode: 37, a, b: 65535, c } = &mut block.operation {
+                    *c = crate::scalar::empty_variable(&function.bindings.cell_tags, *a);
                 }
                 if let Operation::Value { opcode: 73 | 74, b, c, .. } = &mut block.operation {
                     if let aot::Constant::String(key) = &program.constants[*c & 0xffff] {
@@ -562,6 +573,8 @@ impl Program {
             function.bindings.stringify = crate::bindings::stringify_layouts(function,
                 |reg| package.aot_record_layout(id, reg));
         }
+        let open = std::sync::Arc::new(crate::bindings::open_layouts(&program));
+        for function in &mut program.functions { function.bindings.open_layouts = open.clone(); }
         crate::integer::specialize_machine(&mut program);
         Ok(program)
     }
@@ -860,7 +873,12 @@ impl Program {
                         if opcode == 42 && !function.is_async {
                             return Err("AOT await requires an async function".into());
                         }
-                        if matches!(opcode, 37..=39 | 42..=45 | 50 | 52) && c != 0 {
+                        // Only the verified package proves the type of a new
+                        // variable that has no value yet.
+                        let empty = if opcode == 37 && b == u16::MAX as usize {
+                            crate::scalar::empty_variable(&function.bindings.cell_tags, a)
+                        } else { 0 };
+                        if matches!(opcode, 37..=39 | 42..=45 | 50 | 52) && c != empty && c != 0 {
                             return Err("invalid AOT reserved operand".into());
                         }
                         if opcode == 68 && !(1..=u16::MAX as usize).contains(&c) {

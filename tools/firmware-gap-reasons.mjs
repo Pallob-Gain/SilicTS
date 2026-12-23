@@ -1,15 +1,19 @@
 // SilicTS reasons for linked native support calls. Project license not selected.
-// A reason follows from a call's constant operands and the register facts the
-// verifier proved for its function (`; silicts-registers` in the firmware IR,
-// which verify-firmware re-emits). A missing proof is its own reason and names
+// A reason follows from a call's constant operands, the register facts the
+// verifier proved for its function and the registers that the emitted body
+// keeps in native locals (`; silicts-registers` in the firmware IR, which
+// verify-firmware re-emits). A missing proof is its own reason and names
 // the registers. A call that no rule explains stays visible as unexplained.
 export const gapReasons = Object.freeze({
 	allocates: 'Creates managed storage',
-	frame: 'Enters, leaves or publishes a proven scalar to a runtime-owned frame',
+	'checked-access': 'Checked path behind an inline access, for a record that left its compact layout, or the one read whose value a loop reuses',
+	'checked-number': 'Checks a conversion or a divisor that no proof covers',
+	frame: 'Enters or leaves a runtime-owned frame, or works on a proven scalar whose only copy is in one',
 	'native-import': 'Platform interaction or native binding',
 	'open-target': 'The call target is a value',
 	ownership: 'Retains or releases a value proven to own storage',
-	polls: 'Bounded checkpoint, instruction account or call depth',
+	polls: 'Bounded checkpoint, instruction account, storage allowance or call depth',
+	resolves: 'Finds the storage of a proven record once for the inline accesses that follow',
 	'runtime-structure': 'Works on a collection, iterator or date, which has no register fact',
 	'shared-native': 'Shared native code without managed operands',
 	'shared-state': 'Moves a proven value through a captured cell or module slot',
@@ -39,7 +43,7 @@ const newValue = new Set([0, 4, 5, 212, 219]);
 // gives `frame`, except when both sides of a copy are proven scalars. With a
 // `layout` the value is the one that a record access reads or stores.
 const rules = [
-	[/^(?:checkpoint|tick|account|call_depth|collect_if_due)$/, () => ({ reason: 'polls' })],
+	[/^(?:checkpoint|tick|account|call_depth|collect_if_due|list_pair_room2)$/, () => ({ reason: 'polls' })],
 	[/^(?:throw|catch|panic|call_depth_trap)$/, () => ({ reason: 'traps' })],
 	[/^(?:abi2_\d+|gpio_\w+|serial_\w+|clock_i64|monotonic_us|date_now|log(?:_error)?|native_call)$/, () => ({ reason: 'native-import' })],
 	[/^(?:move)$/, (dst, src) => ({ value: [src], target: dst })],
@@ -59,7 +63,9 @@ const rules = [
 	[/^(?:not|neg)$/, (dst, value) => ({ kinds: [value] })],
 	[/^(?:condition|is_undefined|register_initialized|unwrap|class_id)$/, value => ({ kinds: [value] })],
 	[/^(?:unbox(?:_scalar)?|tag_test|is_error|error_\w+)$/, (dst, value) => ({ kinds: [value] })],
-	[/^primitive_(?:op|scalar)$/, (dst, left, c) => ({ kinds: unary(c >>> 8 & 255) ? [left] : [left, c >>> 16] })],
+	[/^primitive_(?:op|scalar)$/, (dst, left, c) => ({ kinds: unary(c >>> 8 & 255) ? [left] : [left, c >>> 16],
+		// CONVERT, DIV and MOD can trap.
+		checks: [0, 4, 5].includes(c >>> 8 & 255) })],
 	[/^math_(?:imul|parse_int)$/, (dst, left, right) => ({ kinds: [left, right], reason: 'shared-native' })],
 	[/^math_\w+$/, (dst, value) => ({ kinds: [value], reason: 'shared-native' })],
 	[/^switch_string(?:_scalar)?$/, (dst, c) => ({ kinds: [slot(c)] })],
@@ -67,10 +73,10 @@ const rules = [
 	[/^field_set$/, (src, receiver) => ({ layout: [receiver], value: [src] })],
 	[/^(?:property_get|property_get_scalar)$/, (dst, c) => ({ layout: [slot(c)], value: [slot(dst)] })],
 	[/^property_set$/, (dst, c) => ({ layout: [slot(c)], value: [slot(c, 2)] })],
-	[/^(?:record_view|scalar_field_slot|try_scalar_field)$/, receiver => ({ layout: [receiver] })],
+	[/^(?:record_view|scalar_field_slot|try_scalar_field)$/, receiver => ({ layout: [receiver], reason: 'resolves' })],
 	[/^(?:try_field_call|try_length_call|try_property_(?:call|scalar))$/, (callee, dst, c) => ({ layout: [slot(c)], value: [slot(dst)] })],
-	[/^seq_(?:get|at|op)(?:_scalar)?$/, (dst, receiver) => ({ layout: [receiver] })],
-	[/^seq_set$/, receiver => ({ layout: [receiver] })],
+	[/^seq_(?:(?:get|at|op)(?:_scalar)?|get_open)$/, (dst, receiver) => ({ layout: [receiver] })],
+	[/^(?:seq_set|seq_push_bits)$/, receiver => ({ layout: [receiver] })],
 	[/^(?:sequence_read|view_read|dataview_get)(?:_number)?$/, receiver => ({ layout: [receiver] })],
 	[/^(?:buffer_op|buffer_get_scalar)$/, (dst, selector, c) => newBuffer.has(selector) ? { reason: 'allocates' } : { layout: [slot(c)] }],
 	[/^(?:view_\w+|dataview_\w+|machine_length_scalar|buffer_\w+|number_pop_or(?:_scalar)?)$/, (dst, c) => ({ layout: [slot(c)] })],
@@ -88,27 +94,31 @@ const rules = [
 	[/^invoke\w*$/, () => ({ reason: 'open-target' })],
 	[/^(?:value_op|value_scalar)$/, (dst, selector, c) => newValue.has(selector) ? { reason: 'allocates' } : { kinds: window(c) }],
 ];
-const native = [[/^uvm_(?:sref_\w+|str_store|kernel_free)$/, 'ownership'], [/^uvm_(?:str_add|str_integer|kernel_alloc\w*)$/, 'allocates'],
+const native = [[/^uvm_(?:sref_\w+|str_store|str_assign|kernel_free)$/, 'ownership'], [/^uvm_(?:str_add|str_integer|kernel_alloc\w*)$/, 'allocates'],
 	[/^uvm_(?:machine_\w+|str_eq\w*|sview_\w+|fnv1a)$/, 'shared-native']];
 
 /**
  * The reason for one call, such as 'ownership' or 'unproven-kind r3 r7', or
  * undefined. `args` holds the constant operands after the context, or null
  * for a computed one. `facts` has one character per register: a hexadecimal
- * scalar or string tag, `r` for a record and `.` without a proof.
+ * scalar or string tag, `r` for a record and `.` without a proof. `locals`
+ * has `n` for each register that the body keeps in a native local. `label` is
+ * the emitted block with the call.
  */
-export function gapReason(name, args, facts = '') {
+export function gapReason(name, args, facts = '', locals = '', label = '') {
 	const op = /^uvm_aot_(\w+)$/.exec(name)?.[1];
 	if (!op) return native.find(([pattern]) => pattern.test(name))?.[1];
 	const rule = rules.find(([pattern]) => pattern.test(op));
 	if (!rule) return;
-	const { value, target, kinds = [], layout, text, reason } = rule[1](...args.map(arg => arg ?? NaN));
+	const { value, target, kinds = [], layout, text, reason, checks } = rule[1](...args.map(arg => arg ?? NaN));
 	const fact = register => facts[register];
 	const missing = (code, registers) => code + [...new Set(registers)].map(register => ' r' + register).join('');
 	if (layout) {
 		const open = layout.filter(register => fact(register) === '.');
 		if (open.length) return missing('unproven-layout', open);
-		if (!value || layout.some(register => fact(register) !== 'r')) return;
+		if (layout.some(register => fact(register) !== 'r')) return;
+		if (!value) return reason;
+		if (/^(?:view_checked|first_field)_\d+$/.test(label)) return 'checked-access';
 	}
 	if (value) {
 		const open = value.filter(register => fact(register) === '.');
@@ -124,5 +134,7 @@ export function gapReason(name, args, facts = '') {
 	if (open.length) return missing('unproven-kind', open);
 	if (kinds.some(register => fact(register) === undefined)) return;
 	if (text && !text.some(register => fact(register) === '3')) return;
-	return reason;
+	if (reason || !kinds.length || kinds.some(register => fact(register) === '3')) return reason;
+	if (kinds.some(register => locals[register] === '.')) return 'frame';
+	return checks ? 'checked-number' : undefined;
 }

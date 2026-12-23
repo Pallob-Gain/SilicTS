@@ -140,13 +140,13 @@ static inline void copy_string(uint8_t *dst, const uvm_sref *src, int live) {
 	dst[0] = 3;
 }
 
-// Keep one copy of the full overwrite path per image. Equality can keep
-// an existing owner, including an equal string with a pending hash.
+// Keep one copy of the full overwrite path per image. Only the same record
+// keeps its owner. Comparing the text costs more than replacing a reference.
 static __attribute__((noinline)) int32_t replace_string(void *ctx, uintptr_t *charge, uint8_t *dst,
 	const uvm_sref *src, uint32_t len) {
 	int live = dst[0] == 3;
 	const uvm_sref *target = payload(dst);
-	if (live && uvm_str_eq(src, target)) return 0;
+	if (live && !(src->word & 1u) && src->word == target->word) return 0;
 	if (len == ~0u) len = byte_count(src);
 	uintptr_t before = *charge;
 	uintptr_t next = before - (live ? byte_count(target) : 0) + len;
@@ -171,6 +171,18 @@ UVM_INLINE int32_t uvm_str_store(void *ctx, uintptr_t *charge, uint8_t *dst,
 	}
 	copy_string(dst, src, 0);
 	return 0;
+}
+
+// The storage bounds of a heap slot already cover its old text. A text that is
+// not longer keeps them valid, so only growth needs the runtime.
+static __attribute__((noinline)) uint32_t assign_string(uint8_t *dst, const uvm_sref *src) {
+	if (dst[0] != 3 || byte_count(src) > byte_count(payload(dst))) return 0;
+	copy_string(dst, src, 1);
+	return 1;
+}
+
+UVM_INLINE uint32_t uvm_str_assign(uint8_t *dst, const uvm_sref *src) {
+	return assign_string(dst, src);
 }
 
 // Keep the allocation and ownership transitions shared across ADD sites.

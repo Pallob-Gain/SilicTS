@@ -11,28 +11,19 @@ const sequences = (library, type) => {
 	return (owner.isUnion() ? owner.types : [owner]).every(item => library.array(item) || library.string(item));
 };
 
-/** Read one member of an object pattern. { length } is the int that .length
- * reads. The generic property read would return a binary64 Number. */
-export function patternMember(library, fn, pattern, name, value, key, node) {
-	if (ts.isComputedPropertyName(name) || name.text !== 'length' ||
-		!sequences(library, library.compiler.checker.getTypeAtLocation(pattern))) return library.get(fn, value, key, node);
-	const result = fn.register(node);
-	fn.emit(OP.SEQ_OP, result, value, 0, node);
-	return result;
-}
-
 // Only source-level access to known sequences uses the dense operations.
 // Internal protocol reads and map construction still need absence/holes.
 export function sequenceReference(library, fn, node, type) {
 	const compiler = library.compiler;
-	const string = library.string(type);
-	if (!sequences(library, type)) return;
-
 	const argument = ts.isElementAccessExpression(node) ? node.argumentExpression : undefined;
 	const key = argument && compiler.checker.getTypeAtLocation(argument);
 	const optional = optionalRead(node);
 	const length = key ? key.isStringLiteral() && key.value === 'length'
 		: ts.isPropertyAccessExpression(node) && node.name.text === 'length';
+	// T extends i32[] has the length operation of its constraint.
+	if (length) type = compiler.checker.getBaseConstraintOfType(type) ?? type;
+	const string = library.string(type);
+	if (!sequences(library, type)) return;
 	if (!length) {
 		// Array elements can be absent inside the length as well.
 		if (!key || optional && !(string && compiler.machine?.integerIndex(argument))) return;

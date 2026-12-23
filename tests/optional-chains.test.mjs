@@ -299,6 +299,17 @@ test('a variable that holds a missing element is checked where the element is ne
 	console.log(miss.t);
 `, ['x 3 none'], () => {}, 'panic: unwrap of null or undefined'));
 
+// Each literal has one known shape, so the access itself is a record field.
+test('a missing record or list panics as an unwrap before a direct access', async t => {
+	for (const use of ['console.log(point.x);', 'point.x += 3;', 'console.log(row[0]);', 'row.push(1);', 'for (const v of row) console.log(v);'])
+		await compareTyped(t, `
+			const points: { x: f64 }[] = [{ x: 1 }], grid: i32[][] = [[1, 2]];
+			const point: { x: f64 } | undefined = points?.[4], row: i32[] | undefined = grid?.[4];
+			console.log(points[0].x, grid[0][1]);
+			${use}
+		`, ['1 2'], () => {}, 'panic: unwrap of null or undefined');
+});
+
 test('an unsupported or misleading chain is a compile error', () => {
 	const hidden = /type hides a missing element/;
 	assert.throws(() => compile("const xs: int[] = [1]; const v: int = xs?.[9]; console.log('' + v);"), hidden);
@@ -331,6 +342,35 @@ test('a built-in method on a mixed value is a compile error with and without a c
 	compile(`${value} if (typeof v === 'string') console.log(v.slice(1)); else console.log('' + v.slice(1).length + v?.slice(1).length);
 		if (Array.isArray(maybe)) console.log('' + maybe.slice(1).length); console.log('' + v.length + v?.length);`);
 });
+
+test('a member of a union of built-in types names the union, however it is read', () => {
+	const value = `const bytes = new Uint8Array([1, 2]), on: boolean = bytes.length > 1, text: string = on ? 'abc' : 'b', texts: string[] = ['a', 'b'];
+		const either: string | string[] = pick(on), raw: string | Uint8Array = data(on), map: Map<string, int> | Set<string> = table(on), flag: int | boolean = plain(on);
+		function pick(x: boolean): string | string[] { return x ? texts : text; }
+		function data(x: boolean): string | Uint8Array { return x ? bytes : text; }
+		function table(x: boolean): Map<string, int> | Set<string> { return x ? new Map([['a', 1]]) : new Set(['a']); }
+		function plain(x: boolean): int | boolean { return x ? 5 : x; }`;
+	for (const [use, union] of [['either.slice(0, 1)', 'string | string[]'], ["either.includes('a')", 'string | string[]'], ["either.indexOf('a')", 'string | string[]'],
+		['raw.slice(1)', 'string | Uint8Array'], ["map.has('a')", 'Map<string, i32> | Set<string>'], ['map.size', 'Map<string, i32> | Set<string>'], ['flag.toString()', 'i32 | boolean']])
+		assert.throws(() => compile(`${value} console.log('' + ${use});`), error => {
+			assert.match(error.message, /is a built-in operation for some types of this value \(.*\)\. Narrow the value first/, use);
+			for (const arm of union.split(' | ')) assert.ok(error.message.includes(arm.replace(/<.*/, '')), `${use}: ${error.message}`);
+			return true;
+		});
+	assert.throws(() => compile(`${value} console.log([...either].join());`), /A spread reads one type of iterable, not several \(.*string.*\)/);
+	for (const use of ["either['slice'](0, 1)", "text['slice'](1)", "map['has']('a')"])
+		assert.throws(() => compile(`${value} console.log('' + ${use});`), /needs its name after a dot|is a built-in operation for some types/, use);
+});
+
+test('a union of a string and a list works through length, an index and each narrowed type', t => compareTyped(t, `
+	const list: string[] = ['ab', 'c'];
+	function show(v: string | string[]): string {
+		const kept = typeof v === 'string' ? v.slice(0, 1) + v.includes('a') : v.slice(0, 1).join() + v.includes('a');
+		return \`\${v.length} \${v[0]} \${kept} \${Array.isArray(v) ? v.indexOf('c') : v.indexOf('c')}\`;
+	}
+	console.log(show('abc'));
+	console.log(show(list));
+`, ['3 a atrue 2', '2 ab abfalse 1'], () => {}));
 
 test('a length read from a pattern or from a string or array is the same int', t => compareTyped(t, `
 	function text(x: boolean): string | undefined { return x ? 'hello' : undefined; }

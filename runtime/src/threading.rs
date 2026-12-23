@@ -535,14 +535,16 @@ impl Drop for Handle {
                 .get_mut()
                 .unwrap_or_else(|e| e.into_inner())
                 .bytes();
-            group.bytes.fetch_sub(size, Ordering::AcqRel);
+            group.bytes.fetch_sub(size as u32, Ordering::AcqRel);
         }
     }
 }
 struct Group {
     closed: AtomicBool,
     next: AtomicUsize,
-    bytes: AtomicUsize,
+    /// Shared payload bytes, at most `MAX_SHARED_BYTES`. A quota check of the
+    /// owner reads this word at every admitted wait.
+    bytes: AtomicU32,
     handles: Mutex<Vec<Weak<Handle>>>,
     workers: Mutex<Vec<Weak<Worker>>>,
     logs: Mutex<VecDeque<(&'static str, String)>>,
@@ -567,7 +569,7 @@ impl Group {
         Self {
             closed: AtomicBool::new(false),
             next: AtomicUsize::new(1),
-            bytes: AtomicUsize::new(0),
+            bytes: AtomicU32::new(0),
             handles: Mutex::new(Vec::new()),
             workers: Mutex::new(Vec::new()),
             logs: Mutex::new(VecDeque::new()),
@@ -614,13 +616,17 @@ impl Group {
             wake();
         }
     }
+    fn held(&self) -> usize {
+        crate::system::acquire_word(&self.bytes) as usize
+    }
     fn resize(&self, old: usize, new: usize) -> Result<()> {
         self.bytes
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |bytes| {
-                bytes
+                (bytes as usize)
                     .checked_sub(old)
                     .and_then(|v| v.checked_add(new))
                     .filter(|v| *v <= MAX_SHARED_BYTES)
+                    .map(|v| v as u32)
             })
             .map(|_| ())
             .map_err(|_| "shared thread payload exceeds 65536 bytes".into())
@@ -831,7 +837,7 @@ impl State {
     pub fn storage_bytes(&self) -> usize {
         self.group
             .as_ref()
-            .map_or(0, |g| g.bytes.load(Ordering::Acquire))
+            .map_or(0, |g| g.held())
     }
     pub fn pending(&self) -> bool {
         // A wait nothing can complete (no live worker, nothing queued) must not
@@ -1194,7 +1200,7 @@ impl Graph {
         let key = match value {
             Value::Object(v) => Some((1, Rc::as_ptr(v) as usize)),
             Value::Array(v) => Some((2, Rc::as_ptr(v) as usize)),
-            Value::Cell(v) => Some((3, Rc::as_ptr(v) as usize)),
+            Value::Cell(v) => Some((3, crate::variable::CellRef::as_ptr(v) as usize)),
             Value::Callable(v) => Some((4, Rc::as_ptr(v) as usize)),
             _ => None,
         };
@@ -2615,10 +2621,10 @@ mod tests {
                 &group,
             );
             native.threading.children.push(worker);
-            assert_eq!(group.bytes.load(Ordering::Acquire), MAX_DATA);
+            assert_eq!(group.held(), MAX_DATA);
             native.threading.retire_children();
             assert!(native.threading.children.is_empty());
-            assert_eq!(group.bytes.load(Ordering::Acquire), 0);
+            assert_eq!(group.held(), 0);
         }
     }
 
@@ -2634,13 +2640,13 @@ mod tests {
             );
             workers.push(worker);
         }
-        assert_eq!(group.bytes.load(Ordering::Acquire), MAX_SHARED_BYTES);
+        assert_eq!(group.held(), MAX_SHARED_BYTES);
         assert!(matches!(
             *workers[16].outcome.lock().unwrap(),
             Some(Outcome::Fatal(_))
         ));
         drop(workers);
-        assert_eq!(group.bytes.load(Ordering::Acquire), 0);
+        assert_eq!(group.held(), 0);
     }
 
     #[test]
@@ -2708,7 +2714,7 @@ mod tests {
                 .unwrap(),
             );
         }
-        assert_eq!(group.bytes.load(Ordering::Acquire), MAX_SHARED_BYTES);
+        assert_eq!(group.held(), MAX_SHARED_BYTES);
         assert!(invoke(
             Operation::SharedCreate,
             &[Value::String("x".into())],
@@ -2721,9 +2727,9 @@ mod tests {
             &mut native,
         )
         .unwrap();
-        assert_eq!(group.bytes.load(Ordering::Acquire), MAX_SHARED_BYTES - 4096);
+        assert_eq!(group.held(), MAX_SHARED_BYTES - 4096);
         drop(handles);
-        assert_eq!(group.bytes.load(Ordering::Acquire), 0);
+        assert_eq!(group.held(), 0);
     }
 
     #[test]
@@ -2758,7 +2764,7 @@ mod tests {
             Value::Bool(false)
         );
         invoke(Operation::QueueClose, &[queue.clone()], &mut native).unwrap();
-        assert_eq!(group.bytes.load(Ordering::Acquire), 5);
+        assert_eq!(group.held(), 5);
         let first = invoke(
             Operation::QueuePop,
             &[queue.clone(), Value::Number(0.)],
@@ -2772,7 +2778,7 @@ mod tests {
             first.borrow().items,
             vec![Some(Value::Bool(true)), Some(Value::String("first".into()))]
         );
-        assert_eq!(group.bytes.load(Ordering::Acquire), 0);
+        assert_eq!(group.held(), 0);
         let last = invoke(
             Operation::QueuePop,
             &[queue, Value::Number(-1.)],

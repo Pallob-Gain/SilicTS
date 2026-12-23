@@ -330,8 +330,13 @@ export class RegExpLanguage {
 		return { get: () => this.op(fn, REGEXP.GET, [object, key], node), set: value => this.op(fn, REGEXP.SET, [object, value], node) };
 	}
 	property(fn, node) {
-		if (!ts.isPropertyAccessExpression(node) || !this.isType(this.compiler.checker.getTypeAtLocation(node.expression))) return;
-		if (!['lastIndex', 'source', 'flags', 'global', 'ignoreCase', 'multiline', 'dotAll', 'sticky', 'unicode', 'unicodeSets', 'hasIndices'].includes(node.name.text)) fn.fail(node, 'RegExp methods require a direct call');
-		return this.op(fn, REGEXP.GET, [fn.expression(node.expression), fn.loadConstant(node.name.text, node)], node);
+		if (!ts.isPropertyAccessExpression(node)) return;
+		return this.member(fn, this.compiler.checker.getTypeAtLocation(node.expression), node.name.text, node, () => fn.expression(node.expression));
+	}
+	// A pattern has evaluated the expression already, so read() supplies it.
+	member(fn, type, name, node, read) {
+		if (!this.isType(type)) return;
+		if (!['lastIndex', 'source', 'flags', 'global', 'ignoreCase', 'multiline', 'dotAll', 'sticky', 'unicode', 'unicodeSets', 'hasIndices'].includes(name)) fn.fail(node, 'RegExp methods require a direct call');
+		return this.op(fn, REGEXP.GET, [read(), fn.loadConstant(name, node)], node);
 	}
 }

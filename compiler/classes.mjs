@@ -3,6 +3,7 @@ import ts from 'typescript';
 import { compiledNode } from './reachability.mjs';
 import { OP } from './bytecode.mjs';
 import { REP } from './opcodes.mjs';
+import { inputOrder, inputValues } from './class-layouts.mjs';
 import { VALUE, unwrapValue } from './library.mjs';
 import { emitReceiverChoice, dispatchChoice, dispatchBranches } from './class-choices.mjs';
 import { prepareReceiverTables } from './receiver-tables.mjs';
@@ -991,8 +992,8 @@ export class ClassLanguage {
 		if (extra > 16) return false;
 		fn.moduleExtraSlots = extra;
 		const slots = new Map();
-		for (const [index, key] of keys.entries()) {
-			const source = literal ? node.properties[index] : heap.inputs.get(node)[index];
+		for (const index of literal ? keys.keys() : inputOrder(fn, heap.inputs.get(node))) {
+			const key = keys[index], source = literal ? node.properties[index] : heap.inputs.get(node)[index];
 			const value = literal && ts.isShorthandPropertyAssignment(source)
 				? this.lib.shorthand(fn, source) : fn.expression(literal ? source.initializer : source);
 			if (!used.has(key)) continue; // Preserve even an unread initializer's effects.
@@ -1078,7 +1079,7 @@ export class ClassLanguage {
 				const sealed = proven.sealed.has(node);
 				const prototype = fn.loadConstant(sealed ? undefined : null, node);
 				const inputs = proven.inputs.get(node) ?? node.arguments;
-				return this.lib.struct(fn, node, closed, prototype, inputs.map(arg => fn.expression(arg)));
+				return this.lib.struct(fn, node, closed, prototype, inputValues(fn, inputs, arg => fn.expression(arg)));
 			}
 			// Operation 27 accepts only a class, whose own prototype property is a
 			// non-configurable, non-writable data property (operation 26), so it is
@@ -1100,7 +1101,7 @@ export class ClassLanguage {
 				// The body only copies the arguments in source order.
 				const prototype = this.windowOp(fn, VALUE.GET, [constructor, { constant: 'prototype' }], node);
 				const inputs = defaults?.inputs ?? heap.inputs.get(node);
-				return this.lib.struct(fn, node, layout, prototype, inputs.map(arg =>
+				return this.lib.struct(fn, node, layout, prototype, inputValues(fn, inputs, arg =>
 					arg === undefined ? this.undef(fn, node) : fn.expression(arg)));
 			}
 			const copies = record?.inlineCopies;
@@ -1292,7 +1293,7 @@ export class ClassLanguage {
 			// The owning data field cannot be an accessor. A promoted local
 			// already has a rooted register and no materialized receiver.
 			const local = fn.local(node.expression);
-			const object = local && !local.cell && !local.mutable && !fn.expressionValues?.has(node.expression)
+			const object = local && !local.cell && !local.mutable && fn.plainRead(node.expression)
 				? local.register : fn.expression(node.expression);
 			if (managed.rooted) {
 				const operand = (13 << 16) | this.compiler.constant(managed.key, node);

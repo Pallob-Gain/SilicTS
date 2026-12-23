@@ -1,0 +1,235 @@
+// SilicTS class fields and methods in native loops. Project license not selected.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+import ts from 'typescript';
+import { compareCountdown, compareTyped } from './typed-executors.mjs';
+
+function model(source) {
+	const logs = [];
+	const { outputText } = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ESNext } });
+	runInNewContext(outputText, {
+		console: { log: (...values) => logs.push(values.join(' ')) },
+		i32: value => value | 0, f32: Math.fround, f64: value => value,
+	});
+	return logs;
+}
+const calls = (body, name) => body.split(`@uvm_aot_${name}(`).length - 1;
+/** The native bodies that contain a loop, which is where a method is expanded. */
+const functions = ir => ir.split(/^define /m).slice(1);
+
+test('a method of a module constant runs on native values', { timeout: 600000 }, t => {
+	const source = `
+		class Filter {
+			private sum: f32 = 0; private last: f32 = 0; private steps = 0;
+			constructor(readonly gain: f32, readonly rate: f32) {}
+			step(error: f32, dt: f32): f32 {
+				this.sum = f32(this.sum + f32(error * dt));
+				const out = f32(f32(this.gain * error) + f32(this.rate * this.sum));
+				this.last = error; this.steps++;
+				if (out > 40) return 40;
+				return out;
+			}
+			show() { console.log(f64(this.sum), f64(this.last), this.steps); }
+		}
+		const filter = new Filter(1.5, 0.25);
+		function run(n: i32): f32 { let all: f32 = 0; for (let i = 0; i < n; i++) all = f32(all * 0.5 + filter.step(f32(i) * 0.5, 0.125)); return all; }
+		console.log(f64(run(200))); filter.show(); console.log(f64(run(3))); filter.show();
+	`;
+	return compareTyped(t, source, model(source), ir => {
+		const loops = functions(ir).filter(body => calls(body, 'record_view') && calls(body, 'checkpoint'));
+		assert(loops.length);
+		// One view serves every field, and no call is left.
+		for (const body of loops) {
+			assert.equal(calls(body, 'record_view'), 1);
+			assert.equal(calls(body, 'prepare_call'), 0);
+		}
+	}, undefined, result => compareCountdown(result, model(source)));
+});
+
+test('a class with a buffer and scalars keeps fixed slots', { timeout: 600000 }, t => {
+	const source = `
+		class Ring {
+			private readonly data = new Int16Array(16); private head = 0; private size = 0;
+			push(v: i32): void { this.data[this.head] = v; this.head = (this.head + 1) % 16; if (this.size < 16) this.size++; }
+			total(): i32 { let s = 0; for (let i = 0; i < this.size; i++) s += this.data[i]; return s; }
+		}
+		class Log {
+			private readonly names: string[] = []; private readonly seen = new Map<i32, i32>(); private last = 'none';
+			add(id: i32, name: string): void { this.names.push(name); this.seen.set(id, this.names.length); this.last = name; }
+			show(): void { console.log(this.names.join(','), this.seen.size, this.seen.get(3) ?? -1, this.last); }
+		}
+		const one = new Ring(), two = new Ring(), log = new Log(), other = new Log();
+		function fill(ring: Ring, n: i32) { for (let i = 0; i < n; i++) ring.push(i * 3); }
+		for (let i = 0; i < 40; i++) one.push(i * 1000);
+		fill(two, 5); console.log(one.total(), two.total());
+		for (let i = 0; i < 5; i++) { log.add(i, 'n' + String(i)); if (i % 2 === 0) other.add(i, 'm'); }
+		log.show(); other.show(); fill(one, 3); console.log(one.total(), two.total());
+	`;
+	return compareTyped(t, source, model(source), ir => {
+		assert.match(ir, /@uvm_aot_record_view\(/);
+		assert(!functions(ir).some(body => calls(body, 'property_get_scalar') + calls(body, 'property_set')));
+	}, undefined, result => compareCountdown(result, model(source)));
+});
+
+test('arguments run before the containers of a new instance', { timeout: 600000 }, t => {
+	const source = `
+		let turn = 0;
+		function next(name: string): i32 { console.log(name, turn); if (turn === 3) throw new Error('stop'); return turn++; }
+		class Pair { readonly data = new Uint8Array(4); left: i32; right: i32;
+			constructor(left: i32, right: i32) { this.left = left; this.right = right; } }
+		const pairs: Pair[] = [];
+		try { for (let i = 0; i < 4; i++) pairs.push(new Pair(next('left'), next('right'))); } catch (error) { console.log(error.message); }
+		for (const pair of pairs) { pair.data[pair.left] = 7; console.log(pair.left, pair.right, pair.data.join('')); }
+	`;
+	return compareTyped(t, source, model(source), () => {}, undefined, result => compareCountdown(result, model(source)));
+});
+
+test('a constructor computes fields from its parameters', { timeout: 600000 }, t => {
+	const source = `
+		class Window {
+			private readonly data: Float32Array; private at: i32 = 0; private sum: f32 = 0; readonly last: i32;
+			constructor(readonly size: i32, scale: f32) { this.data = new Float32Array(size * 2); this.last = size - 1; this.sum = scale * 2; }
+			add(v: f32): f32 { this.sum = f32(this.sum + v); this.data[this.at] = v; this.at = this.at === this.last ? 0 : this.at + 1; return this.sum; }
+			show(): void { console.log(this.at, f64(this.sum), this.data.join(','), this.size, this.last); }
+		}
+		class Flag {
+			on = false; level: i32 = 7; name = 'none';
+			constructor(level: i32, name: string) { this.on = level > 3; this.level = level > 3 ? level : -level; this.name = name; }
+			flip(): i32 { this.on = !this.on; this.level++; return this.on ? this.level : 0; }
+		}
+		class Ratio { readonly half: i32; count: i32 = 0; constructor(a: i32, b: i32) { this.half = i32(a / b); } step(): i32 { this.count++; return this.half * this.count; } }
+		let turn = 0;
+		function next(name: string): i32 { console.log(name, turn); if (turn === 5) throw new Error('stop'); return turn++; }
+		const wide = new Window(3, 0.5), narrow = new Window(2, 1);
+		let all: f32 = 0;
+		for (let i = 0; i < 9; i++) { all = f32(all + wide.add(f32(i))); narrow.add(1); }
+		console.log(f64(all)); wide.show(); narrow.show();
+		const first = new Flag(next('level') + 5, 'five'), second = new Flag(next('level'), 'two');
+		let score = 0;
+		for (let i = 0; i < 5; i++) score += first.flip() * 10 + second.flip();
+		console.log(score, first.on, first.name, second.level, second.name);
+		function ratio(a: i32): i32 { let sum = 0; const r = new Ratio(a * 6, next('ratio')); for (let i = 0; i < 4; i++) sum += r.step(); return sum; }
+		try { console.log(ratio(4)); console.log(ratio(5)); console.log(ratio(6)); console.log(ratio(7)); } catch (error) { console.log(error.message); }
+	`;
+	return compareTyped(t, source, model(source), ir => {
+		// Only the three constructor functions write by key. Nothing calls them.
+		const bodies = functions(ir), keyed = bodies.filter(body => calls(body, 'property_get_scalar') + calls(body, 'property_set'));
+		assert.equal(keyed.length, 3);
+		for (const body of keyed) {
+			const name = /@uvm_aot_fn_\d+\(/.exec(body)[0];
+			assert(bodies.every(other => other === body || !other.includes(name)));
+		}
+	}, undefined, result => compareCountdown(result, model(source)));
+});
+
+test('a new property replaces the body behind a view', { timeout: 600000 }, t => {
+	const source = `
+		interface Point { x: f64; y: f64; note?: f64; }
+		class Cell { value: f64 = 1; weight: f64 = 2; grow(by: f64): f64 { this.value += by * this.weight; return this.value; } }
+		function walk(point: Point, alias: Point, n: i32): f64 {
+			let all: f64 = 0;
+			for (let i = 0; i < n; i++) { all += point.x; if (i === 3) alias.note = 9; point.x += 2; all += point.x * point.y; }
+			return all + (point.note ?? 0);
+		}
+		const point: Point = { x: 1, y: 3 }, still: Point = { x: 1, y: 3 };
+		console.log(walk(point, point, 8), point.x, point.note ?? -1);
+		console.log(walk(still, { x: 0, y: 0 }, 8), still.x, still.note ?? -1);
+		const cells = [new Cell(), new Cell()];
+		let all: f64 = 0;
+		for (let i = 0; i < 20; i++) { const cell = cells[i % 2]; all += cell.grow(f64(i)); if (i === 7) cells[0] = new Cell(); }
+		console.log(all, cells[0].value, cells[1].value);
+	`;
+	return compareTyped(t, source, model(source), () => {}, undefined, result => compareCountdown(result, model(source)));
+});
+
+function random(seed) {
+	let state = seed >>> 0;
+	return bound => {
+		state = Math.imul(state ^ state >>> 15, 0x2c1b3c6d) + 0x9e3779b9 >>> 0;
+		return ((state ^ state >>> 13) >>> 0) % bound;
+	};
+}
+
+/** Two related classes whose methods use every kind of field, and loops which call them. */
+function program(seed, methods) {
+	const next = random(seed), pick = list => list[next(list.length)], texts = ['idle', 'run', 'a longer text for the heap', '', 'x\u00e9'];
+	let ints = ['a', 'b', 'scale'], floats = ['f'], id = 0;
+	const int = (depth = 0) => depth > 2 || next(3) === 0 ? pick([...ints.map(name => `this.${name}`), 'n', String(next(9))]) : pick([
+		() => `(${int(depth + 1)} + ${int(depth + 1)}) % 1009`, () => `(${int(depth + 1)} * ${next(7)} - ${int(depth + 1)}) % 997`,
+		() => `(${bool(depth + 1)} ? ${int(depth + 1)} : ${int(depth + 1)})`, () => 'this.name.length', () => 'this.items.length',
+		() => `this.data[${slot()}]`, () => `(this.seen.get(${next(6)}) ?? ${next(5)})`])();
+	const slot = () => `((${int(2)}) % 16 + 16) % 16`;
+	const bool = depth => pick([() => `${int(depth)} < ${int(depth)}`, () => 'this.on', () => '!this.on', () => `is(this.name, '${pick(texts)}')`])();
+	const float = () => pick([() => `f32(${int(1)}) / 4`, () => `f32(this.${pick(floats)} * 0.5)`, () => `f32(this.${pick(floats)} - f32(this.${pick(floats)} * 0.25))`])();
+	const target = () => pick(ints.filter(name => name !== 'scale'));
+	const assign = () => pick([
+		() => `this.${target()} = ${int()};`, () => `this.${target()} = (this.${target()} + ${int()}) % 503;`, () => `this.${pick(floats)} = ${float()};`,
+		() => `this.on = ${bool(0)};`, () => `this.name = '${pick(texts)}';`, () => `this.data[${slot()}] = (${int()}) % 3001;`,
+		() => `if (this.items.length < 40) this.items.push(${int()});`, () => `this.seen.set(${next(6)}, ${int()});`,
+	])();
+	const block = (depth, lower) => Array.from({ length: 1 + next(3) }, () => statement(depth + 1, lower)).join('\n');
+	const statement = (depth, lower) => {
+		if (depth > 2 || next(3) === 0) return assign();
+		const name = id++;
+		return pick([
+			() => `const c${name} = ${bool(0)}; if (c${name}) { ${block(depth, lower)} } else { ${block(depth, lower)} }`,
+			() => `for (let i${name} = 0; i${name} < ${2 + next(4)}; i${name}++) { ${assign()} ${block(depth, lower)} }`,
+			() => `try { ${block(depth, lower)} const c${name} = ${bool(0)}; if (c${name}) throw new Error('e${name}'); ${assign()} } catch (error) { this.name = error.message; ${assign()} } finally { ${assign()} }`,
+			() => `const c${name} = ${bool(1)}; if (c${name}) return ${int()};`,
+			() => lower ? `this.${target()} = this.m${next(lower)}(${int()}) % 709;` : assign(),
+			() => lower ? `for (let k${name} = 0; k${name} < 3; k${name}++) this.${target()} = (this.${target()} + this.m${next(lower)}(k${name})) % 709;` : assign(),
+		])();
+	};
+	const method = (name, lower) => `${name}(n: i32): i32 { ${Array.from({ length: 1 + next(3) }, () => statement(0, lower)).join('\n')} return ${int()}; }`;
+	const base = Array.from({ length: methods }, (_, at) => method(`m${at}`, at)).join('\n');
+	ints = [...ints, 'c'];
+	floats = [...floats, 'g'];
+	const child = [method('extra', methods), ...next(2) ? [`override ${method(`m${methods - 1}`, methods - 1)}`] : []].join('\n');
+	const call = receiver => `(all + ${receiver}.m${next(methods)}(i)) % 1009`;
+	// Without a derived class every method knows the exact form of its object.
+	const alone = seed % 2 === 0;
+	return `${alone ? 'function is(left: string, right: string): boolean { return left === right; }' : 'const is = (left: string, right: string): boolean => left === right;'}
+	class Base {
+		protected a = 1; protected f: f32 = 2; protected on = true; protected name = 'idle';
+		protected readonly data = new Int16Array(16); protected b = 4; protected readonly items: i32[] = []; protected readonly seen = new Map<i32, i32>();
+		${alone ? 'protected readonly limit: i32; constructor(readonly scale: i32) { this.limit = scale * 2 + 1; this.b = scale > 4 ? scale : -scale; }' : 'constructor(readonly scale: i32) {}'}
+		${base}
+		show(from: string): void { console.log(from, this.a, this.b, f64(this.f), this.on, this.name, this.data.join('.'), this.items.join('.'), this.seen.size${alone ? ', this.limit' : ''}); }
+	}
+	${alone ? '' : `class Child extends Base { protected c = 5; protected g: f32 = 0.5; ${child} }`}
+	const one = new Base(3), two = new ${alone ? 'Base' : 'Child'}(5), three = new Base(7)${alone ? '' : ', many = [one, three, one]'};
+	function drive(target: Base, n: i32): i32 { let all = 0; for (let i = 0; i < n; i++) all = ${call('target')}; return all; }
+	function fixed(n: i32): i32 { let all = 0; for (let i = 0; i < n; i++) { all = ${call('one')}; all = ${call('two')}; all = (all + two.${alone ? 'm0' : 'extra'}(i)) % 1009; } return all; }
+	for (let round = 0; round < 4; round++) {
+		console.log(fixed(3 + round), drive(one, 4), drive(two, 3));
+		${alone ? `console.log(one.m${methods - 1}(round), three.m${methods - 1}(round));` : `for (const item of many) console.log(item.m${methods - 1}(round));`}
+		one.show('one'); two.show('two'); three.show('three');
+	}`;
+}
+
+for (let seed = 1; seed <= 4; seed++) test(`random methods agree on every field, seed ${seed}`, { timeout: 600000 }, t => {
+	const source = program(seed * 6271, 3), logs = model(source);
+	return compareTyped(t, source, logs, () => {}, undefined, result => compareCountdown(result, logs));
+});
+
+// Three buffers fit in the storage quota, six do not. The expanded body must
+// release its own before the next round, as a return would.
+test('an expanded method releases its buffers before the next round', { timeout: 600000 }, t => compareTyped(t, `
+	class Codec {
+		total: i32 = 0;
+		constructor(public size: i32) {}
+		frame(seed: i32): i32 {
+			const a = new Uint8Array(this.size); a[0] = u8.wrap(seed); this.total += a[0];
+			const b = new Uint8Array(this.size); b[0] = u8.wrap(seed); this.total += b[0];
+			const c = new Uint8Array(this.size); c[0] = u8.wrap(seed); this.total += c[0];
+			return a.length + b.length + c.length;
+		}
+	}
+	function run(n: i32): i32 {
+		const codec = new Codec(1000000);
+		let sum = 0;
+		for (let i = 0; i < n; i++) sum += codec.frame(i);
+		return sum + codec.total;
+	}
+	console.log(run(6));`, ['18000045'], () => {}));

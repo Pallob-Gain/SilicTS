@@ -40,7 +40,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
     use std::sync::OnceLock;
     let conservative = (PositionEffect::Reads, StorageEffect::NonNeutral);
     if matches!(name, "uvm_kernel_alloc_str" | "uvm_kernel_free" |
-        "uvm_str_store" | "uvm_sref_retain" | "uvm_sref_release" | "uvm_str_add" | "uvm_str_integer" |
+        "uvm_str_store" | "uvm_str_assign" | "uvm_sref_retain" | "uvm_sref_release" | "uvm_str_add" | "uvm_str_integer" |
         "uvm_str_at" | "uvm_str_code" | "uvm_str_next" |
         "uvm_sview_of" | "uvm_fnv1a" | "uvm_sview_eq_bytes" | "uvm_str_eq" | "uvm_str_eq_lit") {
         return Some(conservative);
@@ -61,7 +61,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
             "packed_window", "numeric_window", "packed_windows", "packed_mix", "number_window",
             "list_pair_room2", "get_number", "value_scalar", "enter_slots", "enter_scalars",
             "finish_call_scalar", "seq_get_scalar", "seq_at_scalar", "buffer_get_scalar",
-            "machine_length_scalar", "lane_list_window", "list_table", "machine_view_window",
+            "machine_length_scalar", "seq_get_open", "seq_push_bits", "lane_list_window", "list_table", "machine_view_window",
             "primitive_scalar", "unbox_scalar", "alloc_scalar", "try_emplace_scalar", "try_emplace_run", "scalar_field_slot", "try_scalar_field", "record_view",
             "return_scalar_counted", "field_get_scalar", "dense_window", "json_parse_typed_scalar", "json_literal", "json_record",
             "property_set", "map_set_i32", "set_add_i32", "private_i32_run", "cursor_numbers", "cursor_row", "table_rows", "cursor_window", "class_id", "dataview_get", "view_read", "sequence_read",
@@ -1206,6 +1206,7 @@ fn emit_llvm_reporting(
         out.push_str("declare void @uvm_sref_retain(ptr)\ndeclare void @uvm_sref_release(ptr)\n");
         out.push_str("declare void @llvm.memcpy.p0.p0.i32(ptr, ptr, i32, i1 immarg)\n");
         out.push_str("declare i32 @uvm_str_store(ptr, ptr, ptr, ptr, i32, i32)\n");
+        out.push_str("declare i32 @uvm_str_assign(ptr, ptr)\n");
         out.push_str("declare i32 @uvm_str_add(ptr, ptr, ptr, ptr, ptr, i32)\n");
         out.push_str("declare i32 @uvm_str_integer(ptr, ptr, ptr, ptr, i32)\n");
         out.push_str("declare i32 @uvm_str_at(ptr, ptr, ptr, ptr, i32)\ndeclare i32 @uvm_str_code(ptr, ptr, ptr, i32)\n");
@@ -1301,7 +1302,11 @@ fn emit_llvm_reporting(
         if program.primitive_lists() {
             out.push_str("declare ptr @uvm_aot_lane_list_window(ptr, i32, i32, ptr)\n");
         }
+        if program.compact_lists() {
+            out.push_str("declare i32 @uvm_aot_seq_push_bits(ptr, i32, i32, i64)\n");
+        }
         out.push_str("declare ptr @uvm_aot_machine_view_window(ptr, i32, i32, ptr)\n");
+        out.push_str("declare i32 @uvm_aot_seq_get_open(ptr, i32, i32, i32, i32, ptr)\n");
     }
     let operations = (0..=64).filter_map(operation_name).chain(typed_operations(program));
     for name in operations {
@@ -1398,7 +1403,7 @@ fn emit_llvm_reporting(
                 analysis.keep_native_locals(fast_function);
                 if typed && dispatch == Dispatch::FastOnly {
                     // The audit derives a reason for each helper call from these facts.
-                    writeln!(out, "\n; silicts-registers {}", function.register_facts()).unwrap();
+                    writeln!(out, "\n; silicts-registers {} {}", function.register_facts(), analysis.native_locals()).unwrap();
                 }
                 let start = out.len();
                 let strict = scalar::emit(
@@ -2240,8 +2245,12 @@ fn emit_registration_impl(
         if program.machine_numbers() {
             out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, *mut u64) -> i32 = uvm_runtime::aot::uvm_aot_machine_length_scalar;\n");
             out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u32) -> *const u8 = uvm_runtime::aot::uvm_aot_machine_view_window;\n");
+            out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u32, u32, *mut uvm_runtime::aot::OpenElement) -> i32 = uvm_runtime::aot::uvm_aot_seq_get_open;\n");
             if program.primitive_lists() {
                 out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, *mut u32) -> *const u8 = uvm_runtime::aot::uvm_aot_lane_list_window;\n");
+            }
+            if program.compact_lists() {
+                out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32, u64) -> i32 = uvm_runtime::aot::uvm_aot_seq_push_bits;\n");
             }
         }
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u64, u32) -> i32 = uvm_runtime::aot::uvm_aot_return_scalar_counted;\n");

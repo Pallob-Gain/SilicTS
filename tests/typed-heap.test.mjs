@@ -164,27 +164,28 @@ test('copy planning keeps reordered super calls, decorated classes, optional inp
 	await checkOutput(t, result.binary, ['2 1 1 7 12 1']);
 });
 
-test('copy-only constructors preserve argument order and prototype, and custom initialization stays general', async t => {
+test('constructors that copy or compute preserve argument order and prototype, and one with effects stays general', async t => {
 	const { body, id, binary } = compile(`
 		class Pair { a:f64; b:f64; constructor(a:f64,b:f64){this.a=a;this.b=b;} }
 		class Other { n:f64; constructor(n:f64){this.n=n+1;} }
+		class Custom { n:f64; constructor(n:f64){console.log('custom');this.n=n;} }
 		function first(){console.log('first');return 1;}
 		function second(){console.log('second');return 2;}
 		const pair=new Pair(first(),second());
 		const other=new Other(2);
-		console.log(pair instanceof Pair, pair.a, pair.b, other.n);
+		const custom=new Custom(4);
+		console.log(pair instanceof Pair, pair.a, pair.b, other.n, custom.n);
 	`);
 	const code = body('startup'), news = code.filter(i => i.op === OP.STRUCT_NEW);
-	assert.equal(news.length, 1);
-	assert.equal(news[0].c >>> 16, 3);
+	assert.deepEqual(news.map(i => i.c >>> 16), [3, 2]);
 	const calls = code.filter(i => i.op === OP.CALL && [id('first'), id('second')].includes(i.b));
 	assert.deepEqual(calls.map(i => i.b), [id('first'), id('second')]);
 	assert.ok(calls[1].pc < news[0].pc);
 	assert.ok(!code.some(i => i.op === OP.VALUE_OP && [VALUE.IS_PROTOTYPE, VALUE.CLASS_TAG].includes(i.b)));
 	assert.equal(news[0].prototypeRep, REP.UNDEFINED);
-	assert.deepEqual(fields(code).map(i => [i.op, i.c >>> 16]), [[OP.FIELD_GET, 10], [OP.FIELD_GET, 10]]);
+	assert.deepEqual(fields(code).map(i => [i.op, i.c >>> 16]), Array(3).fill([OP.FIELD_GET, 10]));
 	assert.ok(accesses(code, VALUE.GET).length);
-	await checkOutput(t, binary, ['first', 'second', 'true 1 2 3']);
+	await checkOutput(t, binary, ['first', 'second', 'custom', 'true 1 2 3 4']);
 });
 
 test('fixed-width construction bypasses a conversion only for a proven producer', async t => {
@@ -213,7 +214,7 @@ test('fixed-width construction bypasses a conversion only for a proven producer'
 	await checkOutput(t, binary, ['1 2 1']);
 });
 
-test('accessors, structural parameters and dynamic writes stay general while checked replacement snapshots the receiver', async t => {
+test('accessors and dynamic writes stay general while checked replacement snapshots the receiver', async t => {
 	const generic = compile(`
 		interface Shape { readonly x:f64; }
 		function read(p:Shape){return p.x;}
@@ -233,11 +234,12 @@ test('accessors, structural parameters and dynamic writes stay general while che
 		target.x=replace();
 		console.log(first.x, second.x, dynamic.x, target.x, old.x);
 	`);
-	assert.deepEqual(fields(body('change')), []);
-	// box.second is a fixed reference slot even though change accepts structural inputs.
-	assert.deepEqual(fields(all).map(i => [i.op, i.c >>> 16]), [[OP.FIELD_GET, 13], [OP.FIELD_SET, 10], [OP.FIELD_GET, 10], [OP.FIELD_GET, 10]]);
-	// No accessor exists anywhere, so even a computed key needs no probe.
-	assert.equal(accesses(body('startup'), VALUE.GET).length, 3);
+	// Only two literals of one shape can reach the structural parameter.
+	assert.deepEqual(fields(body('change')).map(i => [i.op, i.c >>> 16]), [[OP.FIELD_GET, 10], [OP.FIELD_SET, 10]]);
+	assert.deepEqual(fields(body('startup')).map(i => [i.op, i.c >>> 16]), [[OP.FIELD_GET, 13], [OP.FIELD_SET, 10], ...Array(4).fill([OP.FIELD_GET, 10])]);
+	// Only the object with a computed key keeps a generic read. No accessor
+	// exists anywhere, so even that key needs no probe.
+	assert.equal(accesses(body('startup'), VALUE.GET).length, 1);
 	assert.equal(accesses(body('startup'), VALUE.SET).length, 1);
 	assert.ok(!names.includes('__get_property') && !names.includes('__set_property'));
 	assert.ok(generic.names.includes('__get_property'));
@@ -313,10 +315,11 @@ test('objects needing generic access retain a property table, including aliases 
 		}
 		run();
 	`);
-	// A configuration-only constant folds. Populate ordinary property
-	// tables once, retaining dynamic reads and the assignment helper.
-	assert.deepEqual(prototypes(result), Array(4).fill(REP.NULL));
-	assert.deepEqual(fields(result.all), []);
+	// Configuration-only constants fold, also through a mapped type. Populate
+	// ordinary property tables once, retaining dynamic reads and the assignment
+	// helper. The plain read beside the optional one names a field of its only literal.
+	assert.deepEqual(prototypes(result), Array(3).fill(REP.NULL));
+	assert.deepEqual(fields(result.all).map(i => i.op), [OP.FIELD_GET]);
 	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === 208).length, 0);
 	assert.equal(accesses(result.body('startup'), VALUE.SET).length, 0);
 	assert.equal(accesses(result.body('run'), VALUE.SET).length, 1);
@@ -339,7 +342,7 @@ test('optional chains consume every receiver step but leave independent argument
 		const read=(value:f64) => value;
 		console.log(left.x?.toUpperCase(), right['y'].toLowerCase?.(), read?.(folded.n));
 	`);
-	assert.deepEqual(prototypes(text), []);
+	assert.deepEqual(prototypes(text), [REP.NULL, REP.NULL]);
 	await checkOutput(t, text.binary, ['ABC xyz 4']);
 });
 
@@ -398,7 +401,7 @@ test('module consumers reuse immutable argument slots through immediate local al
 	await checkOutput(t, result.binary, ['11 14 3 6']);
 });
 
-test('escaped functions keep closure identity while replacement and observable aliases keep cells', async t => {
+test('escaped functions keep closure identity and only a replaced variable keeps its cell', async t => {
 	const result = compile(`
 		class Counter { constructor(public x:f64) {} }
 		let current=new Counter(2);
@@ -416,8 +419,12 @@ test('escaped functions keep closure identity while replacement and observable a
 	`);
 	assert.ok(!result.body('next').some(i => i.op === OP.CELL_GET));
 	assert.ok(result.body('next').some(i => i.op === OP.FIELD_SET));
-	for (const name of ['update', 'same', 'capture', 'replace'])
-		assert.ok(result.body(name).some(i => i.op === OP.CELL_GET), name);
+	assert.ok(result.body('update').some(i => i.op === OP.CELL_GET));
+	// The local of a hoisted function is assigned after its closure exists.
+	assert.ok(result.body('read').some(i => i.op === OP.CELL_GET));
+	// A constant reaches a function as the same object that its aliases hold.
+	for (const name of ['same', 'capture', 'replace'])
+		assert.ok(!result.body(name).some(i => i.op === OP.CELL_GET), name);
 	await checkOutput(t, result.binary, ['3 5 10', '21 6 true 10', '6 7 11 6']);
 	assert.throws(() => compile(`
 		class Counter { constructor(public x:f64) {} }
@@ -990,7 +997,7 @@ test('dense number map inlines pure arithmetic, snapshots once and sizes a separ
 	await checkOutput(t, result.binary, ['1 23 29 5 8 -1 -2.5 -4', '0']);
 });
 
-test('dense number map preserves ordinary escaping results and excludes callbacks that observe the source', async t => {
+test('dense number map preserves ordinary escaping results and callbacks that change the source', async t => {
 	const result = compile(`
 		const scaled = [1, 2, 3].map((v, i) => v * 10 + i);
 		console.log(scaled.join(','), scaled.length);
@@ -1002,8 +1009,9 @@ test('dense number map preserves ordinary escaping results and excludes callback
 		});
 		console.log(source.length, mapped.length, mapped.join(','));
 	`);
-	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.PRIMITIVE_LIST).length, 1);
-	assert.ok(result.all.some(i => i.op === OP.INVOKE_METHOD));
+	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.PRIMITIVE_LIST).length, 2);
+	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.ARRAY).length, 2);
+	assert.ok(!result.all.some(i => i.op === OP.INVOKE_METHOD));
 	await checkOutput(t, result.binary, ['10,21,32 3', '6 3 2,4,12']);
 });
 
@@ -1016,7 +1024,7 @@ test('dense number map can read the current element through the callback source'
 	await checkOutput(t, result.binary, ['2,4']);
 });
 
-test('dense number map requires a closed source and a bounded capture-free number expression', () => {
+test('number maps keep ordinary results that escape and call a callback that takes a this value', () => {
 	const result = compile(`
 		const offset = 4;
 		const a = [1, 2]; console.log(a.map(x => x + offset).join(','));
@@ -1026,8 +1034,9 @@ test('dense number map requires a closed source and a bounded capture-free numbe
 		const e = [1, 2]; console.log(e.map(x => u8(x)).join(','));
 		const f = [1, 2]; console.log(f.map((x: int): int => x + 1, {}).join(','));
 	`);
-	assert.ok(!result.all.some(i => i.op === OP.VALUE_OP && [VALUE.NUMBER_LIST, VALUE.PRIMITIVE_LIST].includes(i.b)));
-	assert.ok(result.all.some(i => i.op === OP.INVOKE_METHOD));
+	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.PRIMITIVE_LIST).length, 5);
+	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.ARRAY).length, 7);
+	assert.equal(result.all.filter(i => i.op === OP.INVOKE_METHOD).length, 1);
 });
 
 test('compact number storage requires a closed set of array uses, including every alias', () => {
@@ -1035,13 +1044,11 @@ test('compact number storage requires a closed set of array uses, including ever
 	assert.equal(lists('const a: f64[] = [1, 2]; const b = a; b.push(3); console.log(a[0], b.pop());'), 1);
 	for (const source of [
 		'const a: f64[] = [1, 2]; const alias = a; console.log(JSON.stringify(alias));',
-		'const a: f64[] = []; const wrapped = {a}; console.log(wrapped.a.length);',
 		'const a = [1, 2]; const b = a; console.log(b.join(" "));',
-		'const a: f64[] = []; function f(values: f64[]) { values.push(2); } f(a);',
-		'const a: f64[] = []; let b = a; b = [2]; console.log(b[0]);',
 		'const a = ["x", "y"]; console.log(a[0]);',
 		'const a = [1, 2]; console.log(a?.length);',
-		'const a: f64[] = []; function get() { return a; } console.log(get().length);'
+		'const a: f64[] = [1, 2]; console.log(a[Symbol.iterator]().next().value);',
+		"const a: f64[] = [1, 2]; const key: 0 | 'length' = a.length > 1 ? 0 : 'length'; console.log(a[key]);"
 	]) assert.equal(lists(source), 0, source);
 	const { body, all } = inspect(compileFileArtifact('examples/benchmark/main.ts', { packageVersion: 40 }));
 	// Each int list includes a type exemplar. The measured map also supplies the output length.
@@ -1654,8 +1661,8 @@ test('copied captures preserve mixed writes, later initialization, nested enviro
 		const add=mixed(), read=after(), twice=nested(), again=twice(), values=loop();
 		console.log(add(1),add(2),read(),again(),values[0](),values[1](),values[2]());`);
 	assert.equal(result.body('mixed').filter(i => i.op === OP.CELL).length, 1);
-	for (const name of ['after','nested']) assert.ok(result.body(name).some(i => i.op === OP.CELL), name);
-	assert.ok(!result.body('loop').some(i => i.op === OP.CELL));
+	assert.ok(result.body('after').some(i => i.op === OP.CELL));
+	for (const name of ['nested', 'loop']) assert.ok(!result.body(name).some(i => i.op === OP.CELL), name);
 	await checkOutput(t, result.binary, ['3 9 8 11 0 1 2']);
 });
 

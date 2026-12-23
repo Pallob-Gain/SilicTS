@@ -18,7 +18,9 @@ class DoubleCounter extends Counter {
 }
 ```
 
-Base fields initialize before the constructor body; derived fields initialize after `super()`. Parameter properties follow ES2022 ordering: their keys come before the other fields, but they receive their values only after the field initializers have run, and the parameter itself remains an ordinary local of the constructor. An extracted method uses its call receiver; an arrow field/callback retains lexical `this`.
+A constructor can read a data field that it has already set. Set all fields before you call a method or pass `this` on. Base fields initialize before the constructor body; derived fields initialize after `super()`. Parameter properties follow ES2022 ordering: their keys come before the other fields, but they receive their values only after the field initializers have run, and the parameter itself remains an ordinary local of the constructor. An extracted method uses its call receiver; an arrow field/callback retains lexical `this`.
+
+A JavaScript class can create a field by assigning `this.name` in its constructor. The compiler declares these fields with the type that TypeScript infers from the constructor, so every instance has a fixed layout. Methods can assign another value of that type. When inference finds no type, for example for `this.items = []`, write the type in a JSDoc comment on that assignment. Every path through the constructor must assign each field, and both branches of an `if` statement must create the fields in the same order. A method that overrides an inherited one needs an `@override` comment. Numbers in such a class are `f64`, as in every [JavaScript module](numeric-types.md#javascript-modules).
 
 `#private` fields, methods, and accessors use identity brands, stay absent from `Object.keys`, and are not inherited through prototype lookup. TypeScript `private`/`protected` provide compile-time checks and are distinct from branded storage.
 
@@ -28,11 +30,39 @@ When a class needs a runtime definition and has no decorators, the compiler emit
 
 A file-local class that only copies proven scalar arguments into fields can use a fixed layout. If every use is accounted for, the compiler can omit the class definition, prototype and constructor closure. A private field may qualify when its getter or zero-argument method simply returns the field and any setter simply stores its argument. The [private scalar example](object-layout-guide.md#private-scalar-slots-and-accessors) shows how these reads and writes become field operations.
 
+A field initializer can also create an empty container: `[]`, `new Map()`, `new Set()` or a typed array with a literal length up to 65535. The field then has a fixed slot beside the scalar fields. Each construction creates its own container, after the arguments of the call and in the order of the fields.
+
+```ts
+class Ring {
+	private readonly data = new Int16Array(64);
+	private head = 0;
+	push(value: i32) { this.data[this.head] = value; this.head = (this.head + 1) % 64; }
+}
+```
+
+The constructor can compute a field from its parameters, for example `this.data = new Float32Array(size)` or `this.last = size - 1`. Each statement must assign one field of `this` once, and its value can use only parameters, literals, numeric operators, numeric conversions, `Math` and a new typed array. The values are computed where the object is created, after the arguments. An error still has the source position in the constructor. A constructor that reads other variables, calls a function or uses `this` in another way gives the object ordinary properties.
+
+An exported class has the same layout in every module that imports it by name. If a module also imports it through a namespace (`import * as`), its objects have ordinary properties. A class with derived classes also keeps ordinary property access in its own methods.
+
 The compiler checks all uses before removing a definition. An observable prototype, custom initialization, inheritance, decoration or an escaping instance can keep the class. A class that keeps its definition may still benefit from direct calls.
 
 ## Direct calls in UVM38
 
 When the compiler can trace a receiver to a concrete construction, it can call its method, getter or setter directly. A `const` alias or an interface view can preserve that evidence. Lookup follows the actual class hierarchy, including overrides. A derived getter shadows the complete base descriptor, even if the derived class has no setter. A compound update evaluates the receiver, getter, right-hand side and setter in order.
+
+The compiler expands a small method at a direct call in a loop. The method must
+be synchronous, capture nothing and contain no `try`. Its scalar arguments and
+result then stay native, and all accesses to one receiver share one check. A
+failure keeps the source position of the method and reaches the handler of the
+caller. A field that holds a reference is loaded once before a loop when no
+operation in the loop can write that field or run other application code.
+
+Inside a method, `this.other()` is a direct call if every class derived from
+this one has the same `other`. The program must also never read the calling
+method without a call, use a key that is not known or use reflection, because
+the method could then receive another object. In other programs it is an
+ordinary lookup. A method that captures a module variable also keeps the
+ordinary lookup.
 
 An `instanceof` check is optional. Calling `meter.read()` through a base type
 selects the nearest implementation on the actual object's inheritance

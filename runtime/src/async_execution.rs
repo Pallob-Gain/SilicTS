@@ -1802,7 +1802,7 @@ impl Machine<'_> {
                 self.native.asynchronous.callable(closure)?
             }
             37 => self.native.asynchronous.cell(if b == 65535 {
-                Value::Uninitialized
+                crate::aot::empty_variable(c)
             } else {
                 get(b)?
             })?,
@@ -2942,14 +2942,14 @@ fn owner_job_keeps_one_reference_per_mutable_capture_until_frame_release() {
     let mut target = function(vec![instruction(16, 2, 0, 0)], 4);
     target.arity = 3;
     target.captures = 2;
-    let cell = Rc::new(std::cell::RefCell::new(Value::Bool(false)));
+    let cell = crate::variable::CellRef::new(Value::Bool(false));
     let root = async_state::Callable::Cells {
         function: 0, first: cell.clone(), second: Some(cell.clone()),
     };
     let mut args = [Value::String("arg".into())];
     let mut slots = Vec::new();
     assert_eq!(Machine::fill_job_slots(&target, &root, false, &mut args, &mut slots), 3);
-    assert_eq!(Rc::strong_count(&cell), 5);
+    assert_eq!(crate::variable::CellRef::strong_count(&cell), 5);
     assert!(matches!(args[0], Value::Undefined));
     assert!(matches!(&slots[2], Some(Value::String(s)) if s.as_str() == "arg"));
     assert!(slots[3].is_none());
@@ -2959,7 +2959,7 @@ fn owner_job_keeps_one_reference_per_mutable_capture_until_frame_release() {
     }
     assert!(matches!(&slots[1], Some(Value::Cell(second)) if matches!(*second.borrow(), Value::Bool(true))));
     slots.clear();
-    assert_eq!(Rc::strong_count(&cell), 1);
+    assert_eq!(crate::variable::CellRef::strong_count(&cell), 1);
 }
 
 #[cfg(test)]
@@ -3498,7 +3498,7 @@ mod joined_turn {
         static JOBS: Cell<u16> = const { Cell::new(0) };
         static TAKEN: Cell<usize> = const { Cell::new(0) };
         static TRACE: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
-        static ROOT: RefCell<Option<Rc<RefCell<Value>>>> = const { RefCell::new(None) };
+        static ROOT: RefCell<Option<crate::variable::CellRef>> = const { RefCell::new(None) };
         // Whether the arena already had room at each call of the caller, and
         // whether each child then ran in it.
         static ROOM: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
@@ -3522,7 +3522,7 @@ mod joined_turn {
             if (id, pc) != (0, 2) {
                 let bytes = *m.live_strings + m.invocation.register_strings + m.suspended_strings
                     + m.native.retained_storage_bytes();
-                let owners = ROOT.with_borrow(|root| Rc::strong_count(root.as_ref().unwrap()));
+                let owners = ROOT.with_borrow(|root| crate::variable::CellRef::strong_count(root.as_ref().unwrap()));
                 TRACE.with_borrow_mut(|trace| trace.push((id, pc, bytes, owners)));
             }
             let mode = MODE.get();
@@ -3591,7 +3591,7 @@ mod joined_turn {
         for f in &mut package.functions { f.is_async = true; }
         let abi = unsafe { CompiledProgram::new(0, vec![run; 3]) };
 
-        let root = Rc::new(RefCell::new(Value::Null));
+        let root = crate::variable::CellRef::new(Value::Null);
         ROOT.set(Some(root.clone()));
         MODE.set(mode);
         JOBS.set(jobs);
@@ -3630,7 +3630,7 @@ mod joined_turn {
         Outcome {
             trace: TRACE.take(), polls, failure,
             settled: completion.map(|p| format!("{:?}", async_state::settlement(&p))),
-            instructions: metrics.instructions, clock, allocations, owners: Rc::strong_count(&root),
+            instructions: metrics.instructions, clock, allocations, owners: crate::variable::CellRef::strong_count(&root),
         }
     }
 
@@ -3694,7 +3694,7 @@ mod joined_turn {
         package.functions = vec![parent, callee, peer];
         for f in &mut package.functions { f.is_async = true; }
         let abi = unsafe { CompiledProgram::new(0, vec![run; 3]) };
-        ROOT.set(Some(Rc::new(RefCell::new(Value::Null))));
+        ROOT.set(Some(crate::variable::CellRef::new(Value::Null)));
         MODE.set(Mode::Taken);
         JOBS.set(jobs);
         TAKEN.set(0);

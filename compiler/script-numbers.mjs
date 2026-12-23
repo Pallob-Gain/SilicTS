@@ -1,0 +1,553 @@
+// SilicTS number view of plain JavaScript sources. Project license not selected.
+import ts from 'typescript';
+import { eachValue, fits, pairLiterals } from './literal-types.mjs';
+
+// A JavaScript program knows one numeric type. Its reads of machine values
+// (a string length, a typed array element, a TypeScript result) become f64
+// where the program reads them. The projection makes that visible to the type
+// checker: each such read is placed in parentheses with a JSDoc number cast.
+// They cover the original source range, so positions stay exact, and the
+// numeric checker records the one conversion on the read inside them.
+const F = ts.factory, T = ts.TypeFlags;
+const isScript = file => !file.isDeclarationFile && !!(file.flags & ts.NodeFlags.JavaScriptFile);
+const casts = new WeakSet(), copies = new WeakSet(), counters = new WeakSet(), counting = new WeakSet(), problems = new WeakMap(), created = new WeakSet();
+/** Parentheses around a read whose value a JavaScript program sees as f64. */
+export const isScriptRead = node => casts.has(node);
+/** The test or the step of a loop that counts in i32 with the same results. */
+export const isCounting = node => counting.has(node);
+/** A field that a constructor creates by assignment. */
+export const isCreatedField = node => created.has(node);
+/** The places in a script that the projection cannot give one numeric type,
+ * as { node, text } with the text of the source error. */
+export const scriptProblems = file => problems.get(file) ?? [];
+
+const key = node => node.kind + ':' + node.pos + ':' + node.end;
+const isUpdate = node => (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) &&
+	(node.operator === ts.SyntaxKind.PlusPlusToken || node.operator === ts.SyntaxKind.MinusMinusToken);
+const isAssignment = node => ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind);
+const isRead = node => ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) ||
+	ts.isCallExpression(node) || ts.isAwaitExpression(node) || ts.isYieldExpression(node) || ts.isArrayLiteralExpression(node);
+
+// A stored place, not a read. Destructuring targets nest in literals.
+export function isTarget(node) {
+	let { parent } = node;
+	while (ts.isParenthesizedExpression(parent)) {
+		node = parent;
+		parent = node.parent;
+	}
+	if (isUpdate(parent) || ts.isDeleteExpression(parent)) return true;
+	if (isAssignment(parent)) return parent.left === node;
+	if (ts.isForInStatement(parent) || ts.isForOfStatement(parent)) return parent.initializer === node;
+	if (ts.isPropertyAssignment(parent)) return parent.initializer === node && isTarget(parent.parent);
+	if (ts.isShorthandPropertyAssignment(parent)) return parent.name === node && isTarget(parent.parent);
+	return (ts.isSpreadElement(parent) || ts.isSpreadAssignment(parent) || ts.isArrayLiteralExpression(parent)) && isTarget(parent);
+}
+
+// Nothing observes the number, or only whether it is present or zero.
+function isUnused(node) {
+	const { parent } = node;
+	if (ts.isExpressionStatement(parent) || ts.isTypeOfExpression(parent) || ts.isVoidExpression(parent)) return true;
+	if (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) return parent.expression === node;
+	if (ts.isForStatement(parent)) return true;
+	if (ts.isConditionalExpression(parent)) return parent.condition === node;
+	return ts.isPrefixUnaryExpression(parent) && parent.operator === ts.SyntaxKind.ExclamationToken;
+}
+
+const byteViews = /^(?:Uint(?:8|16|32)|Uint8Clamped|Int(?:8|16|32)|Float(?:32|64)|Packed)Array$/;
+const isBranded = type => type.isIntersection() && type.types.some(item => item.flags & T.NumberLike);
+const arms = type => type.isUnion() ? type.types : [type];
+const storesMachine = (checker, type, seen = new Set()) => arms(type).some(arm => {
+	if (isBranded(arm) || seen.has(arm) || !(arm.flags & T.Object)) return isBranded(arm);
+	seen.add(arm);
+	return (checker.isArrayType(arm) || checker.isTupleType(arm) ? checker.getTypeArguments(arm) : arm.getProperties().map(field => checker.getTypeOfSymbol(field)))
+		.some(item => storesMachine(checker, item, seen));
+});
+
+// The least and the greatest value of a machine integer type.
+function rangeOf(kind) {
+	const [, sign, size] = /^([iu])(8|16|32|64|size)$/.exec(kind) ?? [];
+	const bits = size === 'size' ? 32 : +size;
+	return sign === 'i' ? [-(2 ** (bits - 1)), 2 ** (bits - 1) - 1] : sign ? [0, 2 ** bits - 1] : undefined;
+}
+function holdsNumber(slot, value) {
+	if (slot === 'f32') return Object.is(Math.fround(value), value);
+	const range = rangeOf(slot);
+	return !!range && Number.isInteger(value) && !Object.is(value, -0) && value >= range[0] && value <= range[1];
+}
+
+// The type that JavaScript sees, as syntax, or undefined when a machine
+// number shares a union with an object. A later narrowed read converts.
+function castType(type, present) {
+	const texts = new Set();
+	for (const arm of arms(type)) {
+		if (present && arm.flags & T.Undefined) continue;
+		if (isBranded(arm) || arm.flags & T.NumberLike) texts.add('number');
+		else if (arm.isStringLiteral()) texts.add(JSON.stringify(arm.value));
+		else if (arm.flags & T.String) texts.add('string');
+		else if (arm.flags & T.BooleanLike) texts.add('boolean');
+		else if (arm.flags & T.BigIntLike) texts.add('bigint');
+		else if (arm.flags & T.Null) texts.add('null');
+		else if (arm.flags & (T.Undefined | T.Void)) texts.add('undefined');
+		else return;
+	}
+	return [...texts].join(' | ');
+}
+
+// A container type with its machine numbers, as syntax.
+function storedType(checker, type, depth = 0) {
+	if (depth > 8) return;
+	const texts = arms(type).map(arm => {
+		if (isBranded(arm)) return arm.aliasSymbol?.name;
+		if (!(arm.flags & T.Object)) return castType(arm);
+		const list = checker.isArrayType(arm), tuple = checker.isTupleType(arm);
+		if (list || tuple) {
+			const items = checker.getTypeArguments(arm).map(item => storedType(checker, item, depth + 1));
+			return items.every(Boolean) ? list ? '(' + items[0] + ')[]' : '[' + items.join(', ') + ']' : undefined;
+		}
+		const fields = arm.getProperties().map(field => {
+			const text = storedType(checker, checker.getTypeOfSymbol(field), depth + 1);
+			return text && JSON.stringify(field.name) + (field.flags & ts.SymbolFlags.Optional ? '?: ' : ': ') + text;
+		});
+		return fields.length && fields.every(Boolean) && !arm.getCallSignatures().length ? '{ ' + fields.join('; ') + ' }' : undefined;
+	});
+	return texts.every(Boolean) ? [...new Set(texts)].join(' | ') : undefined;
+}
+
+// Calls that build a new Array from existing elements. JavaScript may store
+// any number in the result, so it receives binary64 copies.
+const copying = new Set(['slice', 'splice', 'filter', 'flat', 'from', 'of', 'toSorted', 'toReversed', 'toSpliced', 'with', 'values']);
+const joining = new Set(['concat']);
+
+// for (let i = 0; i < list.length; i++) can count in i32. The test bounds the
+// counter by an int before each step, and nothing else writes it. Counting
+// down ends at a constant. All other reads of the counter still give f64.
+const counts = new Set(['length', 'byteLength', 'size']);
+const isSmall = node => ts.isNumericLiteral(node) && /^\d+$/.test(node.text) && Number(node.text) < 2 ** 31;
+const parts = (node, token) => ts.isBinaryExpression(node) && node.operatorToken.kind === token
+	? [...parts(node.left, token), ...parts(node.right, token)] : [node];
+function findCounters(file, checker, declaration, writes) {
+	const types = new Set(), steps = new Set(), exact = new Set();
+	const result = { types, steps, exact };
+	if (file.identifiers?.has('i32')) return result;
+	const isOpen = decl => decl && ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) && decl.initializer &&
+		(counters.has(decl) || !ts.getJSDocType(decl)) && decl.parent.parent.parent !== file;
+	const isCount = node => ts.isPropertyAccessExpression(node) && counts.has(node.name.text) && !ts.isOptionalChain(node) &&
+		isBranded(checker.getTypeAtLocation(node)) && !!declaration(node)?.getSourceFile().isDeclarationFile;
+	// const n = list.length names the bound.
+	const alias = node => {
+		const decl = ts.isIdentifier(node) ? declaration(node) : undefined;
+		return isOpen(decl) && decl.parent.flags & ts.NodeFlags.BlockScoped && !writes.has(decl) && isCount(decl.initializer) ? decl : undefined;
+	};
+	function bound(node) {
+		const decl = alias(node);
+		if (!decl && !isCount(node)) return false;
+		if (decl) {
+			types.add(key(decl));
+			exact.add(key(decl.initializer));
+		}
+		return true;
+	}
+	(function visit(node) {
+		ts.forEachChild(node, visit);
+		if (!ts.isForStatement(node) || !node.condition || !node.incrementor || !node.initializer ||
+			!ts.isVariableDeclarationList(node.initializer) || !(node.initializer.flags & ts.NodeFlags.Let)) return;
+		for (const step of parts(node.incrementor, ts.SyntaxKind.CommaToken)) {
+			const decl = isUpdate(step) && ts.isIdentifier(step.operand) ? declaration(step.operand) : undefined;
+			if (decl?.parent !== node.initializer || !isOpen(decl) || writes.get(decl)?.length !== 1) continue;
+			const up = step.operator === ts.SyntaxKind.PlusPlusToken, { initializer } = decl;
+			const last = !up && ts.isBinaryExpression(initializer) && initializer.operatorToken.kind === ts.SyntaxKind.MinusToken &&
+				isSmall(initializer.right) && (isCount(initializer.left) || alias(initializer.left));
+			if (!isSmall(initializer) && !last) continue;
+			const isCounter = item => ts.isIdentifier(item) && declaration(item) === decl;
+			const test = parts(node.condition, ts.SyntaxKind.AmpersandAmpersandToken).find(item => {
+				if (!ts.isBinaryExpression(item)) return false;
+				const { left, right, operatorToken: { kind } } = item;
+				if (!up) return isCounter(left) && isSmall(right) &&
+					(kind === ts.SyntaxKind.GreaterThanToken || kind === ts.SyntaxKind.GreaterThanEqualsToken);
+				return kind === ts.SyntaxKind.LessThanToken && isCounter(left) && bound(right) ||
+					kind === ts.SyntaxKind.GreaterThanToken && isCounter(right) && bound(left);
+			});
+			if (!test) continue;
+			types.add(key(decl));
+			for (const item of [test, step]) steps.add(key(item));
+			for (const item of [test.left, test.right]) exact.add(key(item));
+		}
+	})(file);
+	return result;
+}
+
+// A class can create its fields by assignment in the constructor. TypeScript
+// infers their types. Declare them, so that each instance has a fixed layout.
+function assignedFields(node, checker) {
+	const constructor = node.members.find(member => ts.isConstructorDeclaration(member) && member.body);
+	const names = new Map();
+	if (!constructor) return names;
+	const type = checker.getTypeAtLocation(node), bases = type.isClassOrInterface() ? checker.getBaseTypes(type) : [];
+	(function visit(child) {
+		if (ts.isFunctionLike(child) && !ts.isArrowFunction(child) || ts.isClassLike(child)) return;
+		// this.a = this.b = 0 creates b first.
+		ts.forEachChild(child, visit);
+		if (isAssignment(child) && child.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(child.left) &&
+			child.left.expression.kind === ts.SyntaxKind.ThisKeyword && ts.isIdentifier(child.left.name)) {
+			const name = child.left.name.text;
+			if (!names.has(name) && !node.members.some(member => member.name && ts.isIdentifier(member.name) &&
+				member.name.text === name && !ts.isStatic(member)) &&
+				!bases.some(base => checker.getPropertyOfType(base, name))) names.set(name, child.left);
+		}
+	})(constructor.body);
+	return names;
+}
+
+function scan(file, checker) {
+	const reads = new Map(), writes = new Map(), shadows = new Map(), fields = new Map(), fieldTypes = new Map(), uses = new Map(), errors = new Map(), literals = new Map();
+	const declaration = node => {
+		let symbol = checker.getSymbolAtLocation(node);
+		if (symbol?.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+		return symbol?.valueDeclaration;
+	};
+	const inScript = decl => !!decl && isScript(decl.getSourceFile());
+	const loopVariable = decl => ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent) && ts.isForOfStatement(decl.parent.parent);
+	// These receive a value whose machine kind can hide behind a widened
+	// "number": an element, a callback argument or a TypeScript result.
+	const received = decl => ts.isBindingElement(decl) || loopVariable(decl) ||
+		ts.isParameter(decl) && !decl.initializer && !ts.getJSDocType(decl);
+	function known(node, decl) {
+		if (ts.isElementAccessExpression(node) || ts.isAwaitExpression(node) || ts.isYieldExpression(node)) return false;
+		if (ts.isCallExpression(node)) return inScript(checker.getResolvedSignature(node)?.declaration);
+		return inScript(decl) && !received(decl);
+	}
+	(function visit(node) {
+		ts.forEachChild(node, visit);
+		if (!ts.isIdentifier(node) || !isTarget(node)) return;
+		const decl = ts.isShorthandPropertyAssignment(node.parent)
+			? checker.getShorthandAssignmentValueSymbol(node.parent)?.valueDeclaration : declaration(node);
+		if (decl && decl.getSourceFile() === file) writes.set(decl, [...writes.get(decl) ?? [], node]);
+	})(file);
+	const { types, steps, exact } = findCounters(file, checker, declaration, writes);
+	// A counter indexes a built-in list or a string directly.
+	function indexes(node) {
+		const { parent } = node, decl = ts.isIdentifier(node) && ts.isElementAccessExpression(parent) && parent.argumentExpression === node && declaration(node);
+		if (!decl || !types.has(key(decl))) return false;
+		const list = checker.getNonNullableType(checker.getTypeAtLocation(parent.expression));
+		return checker.isArrayType(list) || !!(list.flags & T.StringLike) || byteViews.test(list.symbol?.name) &&
+			list.symbol.declarations.every(item => item.getSourceFile().isDeclarationFile);
+	}
+	const builds = (node, names) => {
+		const callee = ts.isCallExpression(node) && ts.skipParentheses(node.expression);
+		return !!callee && ts.isPropertyAccessExpression(callee) && names.has(callee.name.text) &&
+			['Array', 'ReadonlyArray', 'ArrayConstructor', 'ObjectConstructor'].includes(checker.getResolvedSignature(node)?.declaration?.parent?.name?.text);
+	};
+	// The call whose list also takes the elements of this one. Another part of
+	// it can have a fraction, so each list is copied before the call.
+	const joined = node => {
+		const { parent } = node, call = ts.isPropertyAccessExpression(parent) && parent.expression === node ? parent.parent : parent;
+		return builds(call, joining) && (call === parent || call.expression === parent) ? call : undefined;
+	};
+	// Whether a machine slot holds every number that a value can have.
+	function holdsExactly(value, slot) {
+		if (ts.isParenthesizedExpression(value)) return holdsExactly(value.expression, slot);
+		if (ts.isConditionalExpression(value)) return holdsExactly(value.whenTrue, slot) && holdsExactly(value.whenFalse, slot);
+		const minus = ts.isPrefixUnaryExpression(value) && value.operator === ts.SyntaxKind.MinusToken, digits = minus ? value.operand : value;
+		if (ts.isNumericLiteral(digits)) return holdsNumber(slot, minus ? -digits.text : +digits.text);
+		const decl = ts.isIdentifier(value) && (ts.isShorthandPropertyAssignment(value.parent)
+			? checker.getShorthandAssignmentValueSymbol(value.parent)?.valueDeclaration : declaration(value));
+		// A default in a pattern still reads the received value.
+		if (decl && writes.has(decl) && !(ts.isBindingElement(decl) && ts.findAncestor(value, node => node === decl.parent))) return false;
+		const kind = arms(checker.getNonNullableType(checker.getTypeAtLocation(value))).find(isBranded)?.aliasSymbol?.name;
+		if (kind) return kind === slot || rangeOf(kind)?.every(end => holdsNumber(slot, end));
+		return !!decl && ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) && !!decl.initializer && holdsExactly(decl.initializer, slot);
+	}
+	// A new literal beside a declared container stores the same types.
+	(function visit(node) {
+		ts.forEachChild(node, visit);
+		const context = !ts.isBindingElement(node) && !ts.isFunctionLike(node) && ts.isExpression(node) && checker.getContextualType(node);
+		if (context && !(context.flags & T.Any)) return;
+		pairLiterals(node, checker, (literal, type) => {
+			if (!storesMachine(checker, type)) return false;
+			const text = fits(literal, type, checker) && storedType(checker, type), problem = eachValue(literal, type, checker, (item, slot) => {
+				const isNumber = checker.isTypeAssignableTo(checker.getNonNullableType(checker.getTypeAtLocation(item)), checker.getNumberType());
+				return isBranded(slot) && isNumber && !holdsExactly(item, slot.aliasSymbol?.name) && { item, kind: slot.aliasSymbol?.name };
+			});
+			if (problem) errors.set(key(problem.item), 'The value beside this literal stores ' + problem.kind +
+				', which cannot hold every number that this expression can have. Write the type of the literal in a JSDoc comment.');
+			else if (text) literals.set(key(literal), text);
+			return !!text || !!problem;
+		});
+	})(file);
+	(function visit(node) {
+		ts.forEachChild(node, visit);
+		if (ts.isClassLike(node)) for (const [name, target] of assignedFields(node, checker)) {
+			fields.set(key(target), name);
+			const statement = target.parent.parent, typed = ts.isExpressionStatement(statement) && ts.getJSDocTypeTag(statement);
+			const text = typed ? undefined : castType(checker.getTypeOfPropertyOfType(checker.getTypeAtLocation(node), name) ?? checker.getAnyType());
+			if (text) fieldTypes.set(key(target), text);
+		}
+		if (ts.isIdentifier(node) && isTarget(node) || exact.has(key(node)) || indexes(node)) return;
+		if (!isRead(node) || casts.has(node.parent) || copies.has(node.parent) || !(ts.isExpressionNode(node) || ts.isShorthandPropertyAssignment(node.parent))) return;
+		if (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) return;
+		if (isTarget(node) || isUnused(node) || ts.isOptionalChain(node.parent) && node.parent.expression === node) return;
+		const type = checker.getTypeAtLocation(node);
+		if (literals.has(key(node))) return;
+		if (ts.isArrayLiteralExpression(node) || checker.isArrayType(type)) {
+			if (!checker.isArrayType(type)) return;
+			const [element] = checker.getTypeArguments(type);
+			if (!arms(element).some(isBranded)) return;
+			const joint = ts.isArrayLiteralExpression(node) ? undefined : joined(node);
+			if (!joint && !ts.isArrayLiteralExpression(node) && !builds(node, copying)) return;
+			// A declared machine array keeps its elements.
+			const context = checker.getContextualType(joint ?? node), index = context && checker.getIndexTypeOfType(context, ts.IndexKind.Number);
+			if (index && arms(index).some(isBranded)) return;
+			const text = castType(element);
+			if (text) reads.set(key(node), '(' + text + ')[]');
+			return;
+		}
+		const native = arms(type).some(isBranded);
+		if (!native && !arms(type).some(arm => arm.flags & T.NumberLike)) return;
+		const decl = ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) ? ts.isShorthandPropertyAssignment(node.parent)
+			? checker.getShorthandAssignmentValueSymbol(node.parent)?.valueDeclaration : declaration(node) : undefined;
+		if (!native && known(node, decl)) return;
+		const text = native ? castType(type) : '';
+		if (text !== undefined) reads.set(key(node), text);
+	})(file);
+	// The program may store a fraction in a received value. Copy it to a
+	// binary64 variable of the same name first.
+	for (const decl of writes.keys()) {
+		if (!ts.isIdentifier(decl.name) || decl.dotDotDotToken || !(received(decl) || ts.isParameter(decl))) continue;
+		const type = checker.getTypeAtLocation(decl.name);
+		if (!arms(type).some(arm => isBranded(arm) || received(decl) && arm.flags & T.NumberLike)) continue;
+		const text = castType(type, !!decl.initializer);
+		if (text === undefined) continue;
+		// A default beside the received value runs before the copy exists. It
+		// can read the received value. A function in it would keep that value,
+		// while the program goes on with the copy.
+		let root = decl;
+		while (ts.isBindingElement(root)) root = root.parent.parent;
+		const found = [];
+		let problem;
+		for (const part of ts.isParameter(root) ? root.parent.parameters : [root.name]) (function visit(child, inner) {
+			if (ts.isIdentifier(child) && child !== decl.name && (ts.isShorthandPropertyAssignment(child.parent)
+				? checker.getShorthandAssignmentValueSymbol(child.parent)?.valueDeclaration : declaration(child)) === decl) {
+				if (inner || isTarget(child)) problem ??= child;
+				found.push(child);
+			}
+			ts.forEachChild(child, next => visit(next, inner || ts.isFunctionLike(child) || ts.isClassLike(child)));
+		})(part, false);
+		if (problem) errors.set(key(problem), 'A default value captures or assigns ' + decl.name.text +
+			', which this code also assigns. Keep ' + decl.name.text + ' unchanged and assign to a new variable.');
+		else {
+			for (const use of found) uses.set(key(use), key(decl));
+			shadows.set(key(decl), text);
+		}
+	}
+	return { reads, shadows, fields, fieldTypes, literals, types, steps, uses, errors };
+}
+
+function place(node, parent, range, file) {
+	node.parent = parent;
+	node.flags = node.flags & ~ts.NodeFlags.Synthesized | file.flags & ts.NodeFlags.JavaScriptFile;
+	ts.setTextRange(node, range);
+	return node;
+}
+
+function replaceChild(parent, node, next) {
+	for (const name of Object.keys(parent)) {
+		const value = parent[name];
+		if (name === 'parent') continue;
+		if (value === node) parent[name] = next;
+		else if (Array.isArray(value) && value.includes(node)) value[value.indexOf(node)] = next;
+	}
+}
+
+function project(file, { reads, shadows, fields, fieldTypes, literals, types: counted, steps, uses, errors }) {
+	problems.set(file, []);
+	const types = ts.createSourceFile('cast.ts', [...new Set([...reads.values(), ...shadows.values(), ...fieldTypes.values(), ...literals.values()])].filter(Boolean)
+		.map(text => 'type _ = ' + text + ';').join('\n'), ts.ScriptTarget.Latest, false);
+	const syntax = new Map(types.statements.map(statement => [statement.type.getText(types), statement.type]));
+	const copyType = node => ts.isUnionTypeNode(node) ? F.createUnionTypeNode(node.types.map(copyType))
+		: ts.isParenthesizedTypeNode(node) ? F.createParenthesizedType(copyType(node.type))
+			: ts.isArrayTypeNode(node) ? F.createArrayTypeNode(copyType(node.elementType))
+			: ts.isTupleTypeNode(node) ? F.createTupleTypeNode(node.elements.map(copyType))
+			: ts.isTypeReferenceNode(node) ? F.createTypeReferenceNode(node.typeName.text)
+			: ts.isTypeLiteralNode(node) ? F.createTypeLiteralNode(node.members.map(field => F.createPropertySignature(undefined,
+				F.createStringLiteral(field.name.text), field.questionToken && F.createToken(ts.SyntaxKind.QuestionToken), copyType(field.type))))
+				: ts.isLiteralTypeNode(node) ? F.createLiteralTypeNode(node.literal.kind === ts.SyntaxKind.NullKeyword
+					? F.createNull() : F.createStringLiteral(node.literal.text))
+					: F.createKeywordTypeNode(node.kind);
+	const locate = (node, parent, range) => {
+		place(node, parent, range, file);
+		ts.forEachChild(node, child => { locate(child, node, range); });
+	};
+	function read(node, text, parent = node.parent) {
+		const cast = place(F.createParenthesizedExpression(node), parent, node, file);
+		cast.expression = node;
+		if (!literals.has(key(node))) casts.add(cast);
+		if (text) {
+			const type = F.createJSDocTypeExpression(copyType(syntax.get(text)));
+			const doc = F.createJSDocComment(undefined, [F.createJSDocTypeTag(undefined, type)]);
+			locate(doc, cast, node);
+			cast.jsDoc = [doc];
+		}
+		node.parent = cast;
+		return cast;
+	}
+	function countIn(decl) {
+		const type = F.createJSDocTypeExpression(F.createTypeReferenceNode('i32'));
+		const doc = F.createJSDocComment(undefined, [F.createJSDocTypeTag(undefined, type)]);
+		locate(doc, decl, decl.name);
+		decl.jsDoc = [doc];
+		counters.add(decl);
+	}
+	const identifier = (text, range, parent) => place(F.createIdentifier(text), parent, range, file);
+	const nodes = [];
+	(function visit(node) {
+		ts.forEachChild(node, visit);
+		nodes.push(node);
+	})(file);
+	for (const node of nodes) {
+		if (ts.isVariableDeclaration(node) && counted.has(key(node))) countIn(node);
+		if ((ts.isBinaryExpression(node) || isUpdate(node)) && steps.has(key(node))) counting.add(node);
+	}
+	for (const node of nodes) if (errors.has(key(node))) problems.get(file).push({ node, text: errors.get(key(node)) });
+	for (const node of nodes) {
+		const stored = ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node) ? literals.get(key(node)) : undefined;
+		if (stored) replaceChild(node.parent, node, read(node, stored));
+		const text = isRead(node) && !stored ? reads.get(key(node)) : undefined;
+		if (text === undefined || isTarget(node) || ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) continue;
+		const { parent } = node;
+		if (ts.isShorthandPropertyAssignment(parent)) {
+			const field = place(F.createPropertyAssignment(node, node), parent.parent, parent, file);
+			const value = identifier(node.text, node, field);
+			field.name = node;
+			field.initializer = read(value, text, field);
+			node.parent = field;
+			replaceChild(parent.parent, parent, field);
+		} else if (text.endsWith('[]') && !ts.isArrayLiteralExpression(node)) {
+			// The copy is a fresh list of binary64 elements.
+			const list = place(F.createArrayLiteralExpression(), parent, node, file);
+			const spread = place(F.createSpreadElement(node), list, node, file);
+			copies.add(spread);
+			spread.expression = node;
+			node.parent = spread;
+			list.elements = ts.setTextRange(F.createNodeArray([spread]), node);
+			replaceChild(parent, node, read(list, text));
+		} else if (ts.isExpressionNode(node)) replaceChild(parent, node, read(node, text));
+	}
+	const targets = new Map(nodes.filter(node => ts.isPropertyAccessExpression(node) && isTarget(node)).map(node => [key(node), node]));
+	for (const [target, name] of fields) {
+		const node = targets.get(target);
+		const owner = ts.findAncestor(node, ts.isClassLike), statement = node.parent.parent;
+		const field = place(F.createPropertyDeclaration(undefined, name), owner, node, file);
+		field.name = identifier(name, node.name, field);
+		created.add(field);
+		const type = fieldTypes.get(key(node));
+		if (type) {
+			const doc = F.createJSDocComment(undefined, [F.createJSDocTypeTag(undefined, F.createJSDocTypeExpression(copyType(syntax.get(type))))]);
+			locate(doc, field, node);
+			field.jsDoc = [doc];
+		} else if (ts.isExpressionStatement(statement) && statement.jsDoc) {
+			field.jsDoc = statement.jsDoc;
+			for (const doc of field.jsDoc) doc.parent = field;
+			statement.jsDoc = undefined;
+		}
+		// Bind the fields before the assignments that would declare them. They
+		// follow the fields of the class body, like their values at run time.
+		const { members } = owner, isPlain = member => !member.modifiers?.some(ts.isDecorator) && !(member.name && ts.isComputedPropertyName(member.name));
+		const first = member => ts.isPropertyDeclaration(member) || ts.isClassStaticBlockDeclaration(member);
+		const at = members.every(isPlain) ? 0 : members.findLastIndex(first) + 1;
+		owner.members = ts.setTextRange(F.createNodeArray([...members.slice(0, at), ...members.slice(at).filter(first), field,
+			...members.slice(at).filter(member => !first(member))]), members);
+	}
+	let count = 0;
+	for (const node of nodes) {
+		const text = ts.isParameter(node) || ts.isVariableDeclaration(node) || ts.isBindingElement(node) ? shadows.get(key(node)) : undefined;
+		if (text === undefined) continue;
+		const { name } = node, hidden = name.text + '$' + count++;
+		let root = node;
+		while (ts.isBindingElement(root)) root = root.parent.parent;
+		const tags = ts.isParameter(node) ? ts.getJSDocParameterTags(node) : [];
+		if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent) && !node.propertyName) {
+			node.propertyName = name;
+			node.name = identifier(hidden, name, node);
+		} else node.name = identifier(hidden, name, node);
+		for (const tag of tags) if (ts.isIdentifier(tag.name)) tag.name = identifier(hidden, tag.name, tag);
+		const copy = parent => {
+			const variable = place(F.createVariableDeclaration(name.text), parent, name, file);
+			variable.name = identifier(name.text, name, variable);
+			variable.initializer = read(identifier(hidden, name, variable), text, variable);
+			return variable;
+		};
+		const statement = parent => {
+			const list = F.createVariableDeclarationList([], ts.NodeFlags.Let);
+			const result = place(F.createVariableStatement(undefined, list), parent, name, file);
+			place(list, result, name, file);
+			list.declarations = ts.setTextRange(F.createNodeArray([copy(list)]), name);
+			return result;
+		};
+		const enclose = (parent, inner) => {
+			const block = place(F.createBlock([], true), parent, inner, file);
+			inner.parent = block;
+			block.statements = ts.setTextRange(F.createNodeArray([statement(block), inner]), inner);
+			return block;
+		};
+		// A default in the same pattern or parameter list names the original.
+		for (const part of ts.isParameter(root) ? root.parent.parameters : [root.name]) (function rename(child) {
+			if (ts.isIdentifier(child) && ts.isExpressionNode(child) && uses.get(key(child)) === key(node))
+				replaceChild(child.parent, child, identifier(hidden, child, child.parent));
+			else ts.forEachChild(child, rename);
+		})(part);
+		if (ts.isParameter(root)) {
+			const owner = root.parent;
+			if (!ts.isBlock(owner.body)) {
+				const { body } = owner;
+				const result = place(F.createReturnStatement(body), owner, body, file);
+				result.expression = body;
+				body.parent = result;
+				owner.body = enclose(owner, result);
+			} else owner.body.statements = ts.setTextRange(
+				F.createNodeArray([statement(owner.body), ...owner.body.statements]), owner.body.statements);
+		} else if (ts.isForOfStatement(root.parent.parent)) {
+			const loop = root.parent.parent;
+			loop.statement = enclose(loop, loop.statement);
+		} else {
+			const list = root.parent, at = list.declarations.indexOf(root) + 1;
+			list.declarations = ts.setTextRange(F.createNodeArray([
+				...list.declarations.slice(0, at), copy(list), ...list.declarations.slice(at)]), list.declarations);
+		}
+	}
+	return file;
+}
+
+/**
+ * Give every plain JavaScript source of a program its binary64 view. A wrapped
+ * read can settle the type of another one, so repeat until none is new.
+ */
+export function scriptProgram(program, options, host) {
+	const files = program.getSourceFiles().filter(isScript).map(file => file.fileName);
+	if (!files.length) return program;
+	const plans = new Map(files.map(file => [file, { reads: new Map(), shadows: new Map(), fields: new Map(), fieldTypes: new Map(), literals: new Map(), uses: new Map(), errors: new Map(), types: new Set(), steps: new Set() }]));
+	for (let round = 0; round < 8; round++) {
+		const checker = program.getTypeChecker();
+		let changed = false;
+		for (const name of files) {
+			const plan = plans.get(name), next = scan(program.getSourceFile(name), checker);
+			// Reads of a literal depend on its type. Plan them in the next round.
+			const waits = [...next.literals.keys()].some(node => !plan.literals.has(node));
+			for (const part of waits ? ['literals'] : ['reads', 'shadows', 'fields', 'fieldTypes', 'literals', 'uses', 'errors']) for (const [node, text] of next[part]) {
+				if (plan[part].has(node)) continue;
+				plan[part].set(node, text);
+				changed = true;
+			}
+			for (const part of waits ? [] : ['types', 'steps']) for (const node of next[part]) {
+				changed ||= !plan[part].has(node);
+				plan[part].add(node);
+			}
+		}
+		if (!changed) return program;
+		const previous = program;
+		program = ts.createProgram(program.getRootFileNames(), options, { ...host,
+			getSourceFile: (name, ...rest) => plans.has(name) ? project(host.getSourceFile(name, ...rest), plans.get(name))
+				: previous.getSourceFile(name) ?? host.getSourceFile(name, ...rest),
+		}, previous);
+	}
+	return program;
+}

@@ -201,12 +201,15 @@ for (let i = 0; i < 3; i++) ring();`);
 const worker = Thread.spawn(() => 'x'); console.log(await worker.join());`);
 	assert.equal(unknown.omitted, false);
 	assert.match(unknown.reasons[0], /^native import silicts\.thread\.\S+ has no ownership rule$/);
-	const array = describe(`interface Page { self: Page | null; rows: int[] }
-function load(): void { const page: Page = { self: null, rows: [] }; page.self = page; for (let i = 0; i < 9; i++) page.rows.push(i); }
+	// A compact list has no references and counts as bytes of its record.
+	for (const [type, item, owner] of [['string', "'row ' + i", 'an array'], ['int', 'i', 'an object']]) {
+		const array = describe(`interface Page { self: Page | null; rows: ${type}[] }
+function load(): void { const page: Page = { self: null, rows: [] }; page.self = page; for (let i = 0; i < 9; i++) page.rows.push(${item}); }
 load();`);
-	assert.equal(array.omitted, false);
-	assert.deepEqual(array.kept, { objects: 0, texts: 0 });
-	assert.match(array.reasons.join(), /^load@\d+ .* in a cycle that keeps an array from load@\d+ .*, whose contents have no size limit$/);
+		assert.equal(array.omitted, false);
+		assert.deepEqual(array.kept, { objects: 0, texts: 0 });
+		assert.match(array.reasons.join(), new RegExp(`^load@\\d+ .* in a cycle that keeps ${owner} from load@\\d+ .*, whose contents have no size limit$`));
+	}
 	assert.deepEqual(describe('console.log(1);'),
 		{ omitted: true, promises: false, sites: 0, single: 0, kept: { objects: 0, texts: 0 }, reasons: [] });
 	const both = spawnSync(join(tools, 'uvm-aot' + suffix), [compile('both', 'console.log(1);').file, '--describe', '--describe-collector'], { encoding: 'utf8', windowsHide: true });

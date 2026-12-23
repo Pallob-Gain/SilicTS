@@ -99,11 +99,27 @@ impl Primitive {
         }
     }
     fn integer(self) -> i128 {
-        if signed(self.kind) {
-            let shift = 64 - width(self.kind).unwrap();
-            ((self.bits << shift) as i64 >> shift) as i128
-        } else {
-            self.bits as i128
+        match self.kind {
+            2 | 4 | 6 | 8 => self.signed() as i128,
+            _ => self.bits as i128,
+        }
+    }
+    /// The value of a signed kind.
+    fn signed(self) -> i64 {
+        match self.kind {
+            2 => self.bits as i8 as i64,
+            4 => self.bits as i16 as i64,
+            6 => self.bits as i32 as i64,
+            _ => self.bits as i64,
+        }
+    }
+    /// The value of an integer kind of at most 32 bits.
+    #[inline]
+    pub fn narrow(self) -> Option<i64> {
+        match self.kind {
+            1 | 3 | 5 => Some(self.bits as u32 as i64),
+            2 | 4 | 6 => Some(self.signed()),
+            _ => None,
         }
     }
     /// Nonnegative integer index. Callers handle floats, relative indices and
@@ -124,12 +140,22 @@ impl Primitive {
         match self.kind {
             9 => f32::from_bits(self.bits as u32) as f64,
             10 => f64::from_bits(self.bits),
-            _ => self.integer() as f64,
+            1 | 3 | 5 => f64::from(self.bits as u32),
+            7 => self.bits as f64,
+            8 => self.bits as i64 as f64,
+            _ => f64::from(self.signed() as i32),
         }
     }
     pub fn lossless_number(self) -> Result<f64> {
         let value = self.float();
-        if self.kind <= 8 && value as i128 != self.integer() {
+        // A double holds every 32-bit integer, and a wider one whose
+        // significant bits span at most 53 places.
+        let magnitude = match self.kind {
+            7 => self.bits,
+            8 => (self.bits as i64).unsigned_abs(),
+            _ => 0,
+        };
+        if magnitude != 0 && 64 - magnitude.leading_zeros() - magnitude.trailing_zeros() > 53 {
             return Err("primitive integer cannot cross a number boundary without precision loss; use an explicit Number conversion".into());
         }
         Ok(value)
@@ -247,6 +273,31 @@ fn numeric(value: &Value) -> Option<Numeric> {
         _ => None,
     }
 }
+/// The value without its fraction, and whether it had none. Software routines
+/// for 128-bit conversion and for the fraction cost the MCU hundreds of
+/// instructions, so this works on the bits. A magnitude from 2^64 on, beyond
+/// every machine kind, becomes the largest one. NaN becomes zero.
+pub(super) fn whole(x: f64) -> (i128, bool) {
+    let bits = x.to_bits();
+    let exponent = (bits >> 52) as u32 & 0x7ff;
+    let fraction = bits & ((1 << 52) - 1);
+    if exponent < 1023 {
+        return (0, bits << 1 == 0);
+    }
+    if exponent == 0x7ff && fraction != 0 {
+        return (0, false);
+    }
+    let significand = fraction | 1 << 52;
+    let (magnitude, exact) = match exponent - 1023 {
+        shift @ 0..=52 => {
+            let magnitude = significand >> (52 - shift);
+            (magnitude as i128, magnitude << (52 - shift) == significand)
+        }
+        shift @ 53..=63 => ((significand << (shift - 52)) as i128, true),
+        _ => (i128::MAX, exponent != 0x7ff),
+    };
+    (if bits >> 63 != 0 { -magnitude } else { magnitude }, exact)
+}
 enum Numeric {
     Integer(i128),
     Float(f64),
@@ -257,7 +308,7 @@ fn float_integer(float: f64, integer: i128) -> Option<Ordering> {
     }
     // Primitive integer magnitudes are at most 2^64. Saturating this conversion
     // to i128 therefore preserves ordering even for enormous ordinary numbers.
-    match (float as i128).cmp(&integer) {
+    match whole(float).0.cmp(&integer) {
         Ordering::Equal => float.fract().partial_cmp(&0.0),
         order => Some(order),
     }
@@ -278,11 +329,16 @@ pub(super) fn is_nan(value: &Value) -> bool {
 }
 
 fn bounds(kind: u8) -> (i128, i128) {
-    let width = width(kind).unwrap();
-    if signed(kind) {
-        (-(1i128 << (width - 1)), (1i128 << (width - 1)) - 1)
-    } else {
-        (0, (1i128 << width) - 1)
+    match kind {
+        1 => (0, u8::MAX as i128),
+        2 => (i8::MIN as i128, i8::MAX as i128),
+        3 => (0, u16::MAX as i128),
+        4 => (i16::MIN as i128, i16::MAX as i128),
+        5 => (0, u32::MAX as i128),
+        6 => (i32::MIN as i128, i32::MAX as i128),
+        7 => (0, u64::MAX as i128),
+        8 => (i64::MIN as i128, i64::MAX as i128),
+        _ => unreachable!("a machine integer kind"),
     }
 }
 // An unrepresentable search needle is a normal miss. Check it without
@@ -298,8 +354,11 @@ pub(super) fn search_integer_bits(kind: u8, needle: &Value) -> Option<u64> {
     }
     let n = match numeric(needle)? {
         Numeric::Integer(n) => n,
-        Numeric::Float(x) if x.is_finite() && x.fract() == 0.0 => x as i128,
-        Numeric::Float(_) => return None,
+        Numeric::Float(x) => {
+            let (n, exact) = whole(x);
+            if !exact { return None; }
+            n
+        }
     };
     let (min, max) = bounds(kind);
     (min..=max).contains(&n).then(|| Primitive::wrapped(kind, n as u64).bits)
@@ -425,10 +484,10 @@ pub(super) fn convert(kind: u8, value: &Value) -> Result<Primitive> {
     Ok(Primitive::wrapped(kind, integer as u64))
 }
 fn checked_float_integer(number: f64, min: i128, max: i128) -> Result<i128> {
-    if !number.is_finite() || number.fract() != 0.0 {
+    let (integer, exact) = whole(number);
+    if !exact {
         return Err("primitive integer conversion requires a finite integral value".into());
     }
-    let integer = number as i128;
     if integer < min || integer > max {
         return Err("primitive integer conversion is out of range".into());
     }
@@ -466,7 +525,11 @@ pub(super) fn operation(kind: u8, op: usize, left: &Value, right: Option<&Value>
         rhs.unpack(kind)
     };
     if matches!(op, 12..=14) {
-        let order = compare(&Value::primitive(left), &Value::primitive(right));
+        let order = match kind {
+            2 | 4 | 6 | 8 => Some(left.signed().cmp(&right.signed())),
+            1 | 3 | 5 | 7 => Some({ left.bits }.cmp(&{ right.bits })),
+            _ => left.float().partial_cmp(&right.float()),
+        };
         return Ok(Value::Bool(match op {
             12 => order == Some(Ordering::Equal),
             13 => order == Some(Ordering::Less),
@@ -519,7 +582,7 @@ pub(super) fn operation(kind: u8, op: usize, left: &Value, right: Option<&Value>
         10 => a.wrapping_shl(shift),
         11 => {
             if signed(kind) {
-                (left.integer() >> shift) as u64
+                (left.signed() >> shift) as u64
             } else {
                 a >> shift
             }
@@ -529,13 +592,17 @@ pub(super) fn operation(kind: u8, op: usize, left: &Value, right: Option<&Value>
             if b == 0 {
                 return Err("primitive integer division by zero".into());
             }
-            let a = left.integer();
-            let b = right.integer();
-            // i128 intermediates define narrow signed MIN/-1 without overflow.
-            if op == 4 {
-                (a / b) as u64
-            } else {
-                (a % b) as u64
+            // The wrapping forms define signed MIN / -1. Kinds of at most 32
+            // bits divide in one hardware instruction.
+            match (kind, op) {
+                (7, 4) => a / b,
+                (7, _) => a % b,
+                (8, 4) => left.signed().wrapping_div(right.signed()) as u64,
+                (8, _) => left.signed().wrapping_rem(right.signed()) as u64,
+                (2 | 4 | 6, 4) => (left.signed() as i32).wrapping_div(right.signed() as i32) as u64,
+                (2 | 4 | 6, _) => (left.signed() as i32).wrapping_rem(right.signed() as i32) as u64,
+                (_, 4) => u64::from(a as u32 / b as u32),
+                _ => u64::from(a as u32 % b as u32),
             }
         }
         _ => unreachable!(),
@@ -594,6 +661,51 @@ mod tests {
             compare(&max, &Value::Number(18446744073709551616.)),
             Some(Ordering::Less)
         );
+    }
+    #[test]
+    fn conversions_agree_with_wide_arithmetic() {
+        let mut numbers = vec![0.0, 0.5, f64::MIN_POSITIVE, f64::from_bits(1), f64::MAX, f64::INFINITY, f64::NAN];
+        for power in 0..=70 {
+            let n = 2f64.powi(power);
+            numbers.extend([n, n + 1.0, n - 1.0, n + 0.5, n - 0.5, f64::from_bits(n.to_bits() - 1), f64::from_bits(n.to_bits() + 1)]);
+        }
+        for n in numbers.iter().flat_map(|&n| [n, -n]) {
+            let (integer, exact) = whole(n);
+            assert_eq!(exact, n.is_finite() && n.fract() == 0.0, "{n}");
+            if n.abs() < 2f64.powi(64) || n.is_nan() {
+                assert_eq!(integer, n as i128, "{n}");
+            } else {
+                assert_eq!(integer, if n < 0.0 { -i128::MAX } else { i128::MAX }, "{n}");
+            }
+        }
+        for kind in 1..=8 {
+            let bits = width(kind).unwrap();
+            let (min, max) = bounds(kind);
+            assert_eq!(max - min, (1i128 << bits) - 1);
+            assert_eq!(min, if signed(kind) { -(1i128 << (bits - 1)) } else { 0 });
+            let mut values = vec![min, max, min + 1, max - 1];
+            for power in 0..bits {
+                values.extend([1i128 << power, (1 << power) + 1, (1 << power) - 1, -(1 << power), 1 - (1 << power)]);
+            }
+            values.retain(|n| (min..=max).contains(n));
+            let exact = |n: i128| Primitive::wrapped(kind, n as u64);
+            for &n in &values {
+                let p = exact(n);
+                assert_eq!(p.integer(), n);
+                assert_eq!(p.narrow(), (bits <= 32).then_some(n as i64));
+                assert_eq!(p.float(), n as f64);
+                assert_eq!(p.lossless_number().ok(), (n as f64 as i128 == n).then_some(n as f64), "{n}");
+                for &m in &values {
+                    let run = |op| operation(kind, op, &Value::primitive(p), Some(&Value::primitive(exact(m))));
+                    assert_eq!(run(12).unwrap(), Value::Bool(n == m));
+                    assert_eq!(run(13).unwrap(), Value::Bool(n < m));
+                    assert_eq!(run(14).unwrap(), Value::Bool(n <= m));
+                    if m == 0 { continue; }
+                    assert_eq!(run(4).unwrap(), Value::primitive(exact(n / m)), "{n} / {m}");
+                    assert_eq!(run(5).unwrap(), Value::primitive(exact(n % m)), "{n} % {m}");
+                }
+            }
+        }
     }
     #[test]
     fn widths_wrap_and_signed_division_is_defined() {

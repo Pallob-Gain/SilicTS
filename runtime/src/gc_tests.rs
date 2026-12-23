@@ -752,7 +752,7 @@ fn gc_async_payload_pressure_requires_growth_or_a_new_allocation() {
 
 struct TeardownProbes {
     array: Weak<RefCell<values::Array>>,
-    cell: Weak<RefCell<Value>>,
+    cell: Weak<crate::variable::Variable>,
     callback: Weak<async_state::Callable>,
     promise: Weak<RefCell<async_state::Promise>>,
     error: Weak<ErrorValue>,
@@ -799,7 +799,7 @@ fn oversized_teardown_cycle(native: &mut NativeState) -> TeardownProbes {
     };
     let probes = TeardownProbes {
         array: Rc::downgrade(&array),
-        cell: Rc::downgrade(cell),
+        cell: crate::variable::CellRef::downgrade(cell),
         callback: Rc::downgrade(callback),
         promise: Rc::downgrade(&promise),
         error: Rc::downgrade(error),
@@ -938,7 +938,7 @@ fn gc_inline_captures_count_duplicate_cell_owners_and_defer_borrows() {
     let callback = native.asynchronous.callable(closure).unwrap();
     let Value::Cell(held) = cell else { unreachable!() };
     *held.borrow_mut() = callback;
-    let weak = Rc::downgrade(&held);
+    let weak = crate::variable::CellRef::downgrade(&held);
     assert_eq!(collect(&mut native).reclaimed_nodes, 0);
     let guard = held.borrow_mut();
     assert!(native.collect_cycles().deferred);

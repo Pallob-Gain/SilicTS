@@ -180,7 +180,11 @@ export function createBuiltinRegistry(program, { sdk = sdkDirectory, standardLib
 			if (name === 'undefined') return !!symbol && !symbol.declarations?.length;
 			return !!symbol && symbol === values.get(name);
 		},
-		isType: (type, name) => !!type && resolve(type.getSymbol()) === types.get(name) && types.has(name),
+		// Another checker of the same sources can merge its own symbol.
+		isType: (type, name) => {
+			const symbol = types.has(name) && resolve(type?.getSymbol());
+			return !!symbol && (symbol === types.get(name) || symbol.declarations?.[0] === types.get(name).declarations[0]);
+		},
 		value: name => values.get(name),
 		type: name => types.get(name),
 	};

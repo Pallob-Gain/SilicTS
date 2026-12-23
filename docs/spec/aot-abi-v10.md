@@ -66,6 +66,9 @@ For a constant store or a plain copy the compiler proves the destination
 is fresh or restricted to strings. The owner is retained before the old
 owner is released. Transfers and ambiguous overwrites still use the checked
 operation. Only twelve inline bytes or the pointer word are copied.
+A store of the record that the slot already holds changes nothing. Any other
+text replaces the reference without a comparison. Only a longer text needs
+the quota check.
 
 A native join reads both operands before changing a slot. A complete match
 keeps the previous destination. Results up to six bytes can live inline.
@@ -468,11 +471,59 @@ a nullable state and an argument of unproven kind keep the helper.
 Neither access can fail, allocate, collect or observe the position. It needs no
 position store and keeps its instruction charge.
 
+### Captured variables
+
+A slot that holds a captured variable has a pointer at offset P. It addresses
+the value of the variable, which has the layout of a register slot. The slot
+owns the variable, so the pointer is valid until the slot changes. The
+[verified type](package-v40.md#captured-variables) names every write of the
+variable. These are all writers:
+
+| Writer | Why the type stays |
+| --- | --- |
+| `CELL` and `CELL_SET` in the interpreter and in their helpers | Every stored value takes part in the proof |
+| `CELL` without a value | Writes the verified type with a zero payload, see below |
+| Generated code | Writes only a native value of the verified type, and never the tag |
+| The collector and the final cleanup | Clear only variables that no code can reach any more |
+
+Variables never cross threads. A new writer must keep this rule.
+
+`CELL` with source 65535 creates a variable that has no value yet. Its third
+operand is 0 or the verified register type of a Number, a Bool or a primitive.
+With a type, the variable starts as a zero of that type. The first native
+write changes only the payload, so a later general read still finds the type.
+The native lowering sets this operand from the verified cell type and accepts
+no other value. Packages always contain 0.
+
+The fixed emitter reads and writes the payload inline if the type is Number,
+Bool or a primitive of kind 1 through 9, and no access in the program can come
+before the first write. Code that can meet the unwritten variable keeps the
+helper and its trap. Every access goes to memory. Calls, suspensions and other
+closures therefore see the same values as with the helper. A function loads the
+pointer of a captured parameter once at its entry if a loop uses it and no
+instruction replaces the parameter.
+
+`uvm_str_store` reads a string variable like a register slot.
+`uvm_str_assign(value, source)` replaces the text of a string variable by one
+that is not longer. The storage bounds of the owner cover the old text, so they
+stay valid upper bounds. For a longer text it returns zero without any effect,
+and the caller continues with `uvm_aot_cell_set`.
+
 The host proves from the direct calls of the verified package which entries
 reach a function. If all of them have the same mask, generated code uses it
 without a test. Otherwise it selects a scratch word for a null mask. Closures
 and suspended bodies always test. A worker owns no states, so a function that a
 worker can enter keeps the helper, which traps there.
+
+### Checked values
+
+`UNBOX` compares the tag of an untyped register with one kind. Fixed code does
+this inline: it loads the tag, for a primitive also its kind, and then the
+payload. It writes the destination slot only if an operation can read the value
+there, and only if that slot never owns a reference. In every other case, and
+for a value of another kind, it calls `uvm_aot_unbox_scalar`. That helper
+reports the trap at the same position. A body with a mixed read that can
+continue in its strict copy always uses the helper.
 
 The runtime must republish slots whenever the arena changes. All current
 [helper contracts](../../aot/src/lib.rs) allow position reads and changes
@@ -509,7 +560,14 @@ invalidate it:
   that can run code. The checked path of an indexed list write closes them too,
   because it can append through an alias. Map, Set, cursor, cell and record
   operations keep the windows open: they store or drop references to lists, and
-  the owning register holds its own.
+  the owning register holds its own. Operators, conversions to text and property
+  reads keep them open too, because they run no application code.
+- A push or length write to another list keeps them open too. The planner proves
+  this only for a list that the function made itself, with `VALUE_OP` 212 or 219.
+  Every definition of the pushed register must lead back to such constructors
+  through moves, and none of them to the owner. If the owner can also hold a
+  value from elsewhere, only moves, accesses through the new list and `RETURN`
+  may read a register that holds it.
 
 The storage of a byte view never moves or changes size while a view of it is
 alive. Calls and writes through aliases therefore keep view windows open, and
@@ -522,7 +580,51 @@ position and charges one instruction. A miss runs the unchanged checked
 operation at its own PC, which reports traps and opens a closed window once. A
 declined window stays closed until the next operation that would close it. A hit
 leaves its operands in native locals only. If another checked operation reads
-one of them from the frame, that operation writes it back itself.
+one of them from the frame, that operation writes it back itself. An index or a
+stored or pushed value may come from a checked element read, as in
+`v[j + 1] = v[j]`.
+
+### Element reads
+
+```c
+typedef struct { uint8_t *address; uint32_t length; } OpenElement;
+int32_t uvm_aot_seq_get_open(Context *ctx, uint32_t destination, uint32_t receiver,
+                             uint32_t index, uint32_t want, OpenElement *out);
+```
+
+A `SEQ_GET` or `SEQ_AT` whose result is managed uses this helper if its index is a
+native `i32` or `u32`. Bit 31 of `destination` marks a `u32` and bit 30 a `SEQ_AT`,
+which never opens a view or a window. The helper stores the element in the
+destination register and reports the traps of the operation. The index does not
+reach the frame. If the register already refers to a record or list and the element
+has the same representation, only the reference changes. A text over a text also
+changes the string charge of the frame. A scalar over a scalar changes neither.
+`want` asks for what the following operations need from the element:
+
+- zero for nothing;
+- bit 31 and a lane kind for the window of a compact list, as in `a[i][j]`. The
+  window belongs to the destination register, and its rules are the ones above;
+- otherwise a layout and field count as for a [record view](#record-views), as in
+  `v[i].x`.
+
+`out` holds a null address and zero length if the element does not match. The
+later accesses then run their checked operations. A loop that replaces the owner
+of a list window only by such reads may keep the window, because each read opens
+it again without another call.
+
+### Pushes of native values
+
+```c
+int32_t uvm_aot_seq_push_bits(Context *ctx, uint32_t receiver, uint32_t kind, uint64_t bits);
+```
+
+A `SEQ_OP` push uses this helper if its value is a native local and no
+instruction reads the new length. `kind` is the machine kind of the value, with
+10 for a Number, and `bits` holds it as in the other scalar helpers. The helper
+collects, charges storage and reports traps like `SEQ_OP`, including the trap
+for a list of another kind. Neither the value nor the length reaches the frame.
+A function with a fused push and pop pair keeps `SEQ_OP`. The runtime has the
+helper with its other compact list operations.
 
 ### Checked integer conversions
 
@@ -589,26 +691,42 @@ loops of native scalar work have strips.
 uint8_t *uvm_aot_record_view(Context *ctx, uint32_t receiver, uint32_t layout);
 ```
 
-The call returns the body of a sealed scalar record or null. It has no
-effect. The low 16 bits of `layout` name a record layout constant and the high
-bits count its leading fields. The record matches when it has this layout, or
-when its own leading fields agree in name, kind and offset. Generated code
-then loads and stores those fields directly at their compile-time offsets,
-with at most four-byte alignment.
+The call returns the scalar words of a record or null. It has no effect. The
+low 16 bits of `layout` name a record layout constant and the next eight bits
+count its leading fields. The record matches when it has this layout, or when
+its own leading fields agree in name, kind and offset. Generated code then
+loads and stores the scalar fields among them directly at their compile-time
+offsets, with at most four-byte alignment. A reference is never part of the
+scalar words.
 
 The frame slot of the receiver owns the record. A sealed body never moves and
 its layout never changes. The address is valid until the slot is assigned,
 released, moved out or read by an operation other than a field access or a
-plain copy. Suspension and return end it too. Generated code never keeps a
-field value across an effect. Each access retains its charge, position and
-position in the effect order. A null view selects the checked operation,
-which reports the original failure. The D7 trial build does not use views,
-because a loaned receiver does not own its record.
+plain copy. Suspension and return end it too.
+
+An ordinary object can hold its fields in the same packed form. A new, deleted
+or redefined property replaces that body, through any alias. Bit 24
+(`RECORD_VIEW_OPEN`) admits such an object if its declared leading fields are
+initialized in their packed form. With this bit the address also ends at every
+operation that is not known to leave all objects in their present form. The
+known operations are native scalar work, `POLL`, copies, state and captured
+variable access, field and element access, typed-array operations, record
+construction and the property reads, array and Map operations that
+`keeps_bodies` in `aot/src/scalar/views.rs` lists. Each call, property write
+and native library ends it. A new operation stays outside this list until its
+effect on objects is known. The emitter uses the bit only for a receiver whose
+layout the program also builds with a prototype. Without the bit the call
+admits sealed records only, so a missing bit costs speed and never safety.
+
+Generated code never keeps a field value across an effect. Each access retains
+its charge, position and place in the effect order. A null view selects the
+checked operation, which reports the original failure. The D7 trial build does
+not use views, because a loaned receiver does not own its record.
 
 A value loaded through a view can stay out of the frame only while each of its
 consumers reads the native copy. A store consumes that copy when it has a view
-or a loop lease of its own. A store into a record with a string or another
-traced field has neither and reads the frame, so the load writes its slot first.
+or a loop lease of its own. A store without either reads the frame, so the load
+writes its slot first.
 
 The expected layout comes from the constants which declare every accessed
 field. It is a hint. Only the runtime comparison permits an access.
@@ -900,7 +1018,8 @@ call frequency or whether a guard can be removed.
 
 Before each body the emitter writes `; silicts-registers`, one character
 per register from the host verifier: a hexadecimal scalar or string tag,
-`r` for a checked record and `.` without a proof. The audit derives a
+`r` for a checked record and `.` without a proof. A second word has `n` for
+each register that the body keeps in a native local. The audit derives a
 reason for every helper call to review from its constant operands and these
 facts (`tools/firmware-gap-reasons.mjs`). `reasons` on a function and helper
 pair counts its IR calls by reason. `irReasons` totals the IR calls of the
@@ -911,9 +1030,12 @@ module by code:
 | `allocates` | It creates managed storage. |
 | `ownership` | It retains or releases a value proven to own storage. |
 | `traps` | It reports a trap or an application exception. |
-| `polls` | It is a bounded checkpoint, account or depth check. |
+| `polls` | It is a bounded checkpoint, account, storage allowance or depth check. |
+| `resolves` | It finds the storage of a proven record once for the inline accesses that follow. |
+| `checked-access` | It is the checked path behind an inline access, for a record that left its compact layout, or the one read whose value a loop reuses. |
+| `checked-number` | It checks a conversion or a divisor that no proof covers. |
 | `suspends` | It changes suspension, scheduling or resumption state. |
-| `frame` | It enters or leaves a frame, or publishes a proven scalar to one. |
+| `frame` | It enters or leaves a frame, or works on a proven scalar whose only copy is in one. |
 | `shared-state` | It moves a proven value through a captured cell or module slot. |
 | `runtime-structure` | It works on a Map, Set, iterator or date, which has no register fact. |
 | `open-target` | The call target is a value. |

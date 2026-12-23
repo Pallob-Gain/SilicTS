@@ -1,3 +1,4 @@
+import { scriptProgram } from './script-numbers.mjs';
 import { installExceptionTypeProjection, projectedCatchBinding, isProjectedCatchStatement } from './exception-types.mjs';
 import { GeneratorLanguage } from './generators.mjs';
 // uVM prototype compiler. A project license has not yet been selected.
@@ -10,6 +11,8 @@ import { OP, encodePackage } from './bytecode.mjs';
 import { REP } from './types.mjs';
 import { machineFieldKind } from './records.mjs';
 import { callWithCallback } from './private-callbacks.mjs';
+import { captureValues } from './captures.mjs';
+import { inlineMethods } from './method-inlining.mjs';
 import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
 import { pruneLoweredProgram } from './reachability.mjs';
 import { directProperties } from './direct-properties.mjs';
@@ -158,7 +161,7 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 	const sdkFiles = ts.sys.readDirectory(sdkDirectory, ['.d.ts']).filter(file =>
 		path.dirname(path.resolve(file)) === sdkDirectory ||
 		['lib/silicts.d.ts', 'hardware/definitions.d.ts'].includes(path.relative(sdkDirectory, file).replaceAll('\\', '/')));
-	const program = ts.createProgram([fileName, ...sdkFiles], options, host);
+	const program = scriptProgram(ts.createProgram([fileName, ...sdkFiles], options, host), options, host);
 	const diagnostics = filterBigIntDiagnostics(program, ts.getPreEmitDiagnostics(program));
 	// Include machine diagnostics alongside TypeScript semantic errors.
 	if (diagnostics.length && program.getSyntacticDiagnostics().length)
@@ -191,6 +194,7 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 		numerics, machineReport: report,
 		primitiveFile: path.join(sdkDirectory, 'primitives.d.ts'), trustedIntrinsics: compiler.builtins.intrinsics,
 	});
+	report.release?.();
 	for (const diagnostic of numeric)
 		if (diagnostic.category === ts.DiagnosticCategory.Error) soundDiagnostics.push(diagnostic);
 	if (soundDiagnostics.length) throwSourceDiagnostics(soundDiagnostics);
@@ -721,6 +725,7 @@ class BootstrapCompiler extends Compiler {
 	staticCallbacks = [];
 	callbackGroups = new WeakMap();
 	startupLocals = new Set();
+	readOnlyRecords = new Map();
 	renderedComponent = null;
 	renderedTouch = false;
 	constructor(sourceFile, checker, program, target = 'desktop', assets = 'embedded', catalog = selectSdk()) {
@@ -933,7 +938,16 @@ class BootstrapCompiler extends Compiler {
 		pruneLoweredProgram(this);
 		// An access helper can lose its last call here.
 		if (directProperties(this)) pruneLoweredProgram(this);
-		allocateRegisters(this);
+		captureValues(this);
+		// An expanded method can lose its last call.
+		if (inlineMethods(this)) pruneLoweredProgram(this);
+		try { allocateRegisters(this); } catch (error) {
+			// The proof found a width that the source rules did not. Name the
+			// expression instead of the instruction.
+			const at = error.operand && this.sourceMap?.nearest(error.operand.id, error.operand.pc);
+			if (!at) throw error;
+			throw new Error(`${at.path}:${at.line}:${at.column}: The numeric type of an operand is not known here. Declare the type of the variable, record or callback that supplies it, or convert the value first`, { cause: error });
+		}
 		return encodePackage(this);
 	}
 	component(declaration) { this.components.render(declaration); }
@@ -1160,7 +1174,8 @@ class BootstrapCompiler extends Compiler {
 	}
 	staticConfiguration(declaration, seen = new Set()) {
 		if(seen.has(declaration))return true;
-		if(!declaration.initializer||!this.staticShape(declaration.initializer))return false;
+		// A pattern reads its source at startup.
+		if(!ts.isIdentifier(declaration.name)||!declaration.initializer||!this.staticShape(declaration.initializer))return false;
 		const next=new Set(seen);next.add(declaration);
 		const symbol=this.checker.getSymbolAtLocation(declaration.name);let safe=true;
 		const visit=node=>{
@@ -1183,6 +1198,37 @@ class BootstrapCompiler extends Compiler {
 		};
 		for(const source of this.graph.files)visit(source);
 		return safe;
+	}
+	/** A record that the program reads at startup, but only field by field, keeps the values of its literal. */
+	isReadOnly(declaration) {
+		if (this.readOnlyRecords.has(declaration)) return this.readOnlyRecords.get(declaration);
+		const symbol = this.resolveSymbol(declaration.name), object = node => this.libraryLanguage.object(this.checker.getTypeAtLocation(node));
+		const scalars = pattern => ts.isObjectBindingPattern(pattern) && pattern.elements.every(item => !item.dotDotDotToken &&
+			(ts.isIdentifier(item.name) ? !object(item.name) : scalars(item.name)));
+		const reads = node => {
+			while (ts.isPropertyAccessExpression(node.parent) && node.parent.expression === node) node = node.parent;
+			const { parent } = node;
+			if (object(node)) return ts.isVariableDeclaration(parent) && parent.initializer === node && scalars(parent.name) || inResource(node);
+			return !ts.isCallExpression(parent) || parent.expression !== node ? !this.writesTo(node) : false;
+		};
+		const inResource = node => {
+			for (let { parent } = node; parent && !ts.isStatement(parent) && !ts.isFunctionLike(parent); parent = parent.parent)
+				if (ts.isCallExpression(parent) && this.resourceCall(parent)) return true;
+			return false;
+		};
+		const visit = node => !ts.isTypeNode(node) && !ts.isImportDeclaration(node) && !ts.isExportDeclaration(node) &&
+			(ts.isIdentifier(node) && node !== declaration.name && this.resolveSymbol(node) === symbol && !reads(node) ||
+			!!ts.forEachChild(node, visit));
+		const result = !!(declaration.parent.flags & ts.NodeFlags.Const) && ts.isIdentifier(declaration.name) &&
+			this.staticShape(declaration.initializer) && !this.graph.files.some(visit);
+		this.readOnlyRecords.set(declaration, result);
+		return result;
+	}
+	writesTo(node) {
+		let { parent } = node;
+		while (ts.isParenthesizedExpression(parent)) [node, parent] = [parent, parent.parent];
+		return ts.isDeleteExpression(parent) || ts.isAssignmentTarget(node) || ts.isPostfixUnaryExpression(parent) ||
+			ts.isPrefixUnaryExpression(parent) && [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(parent.operator);
 	}
 	staticReceiver(expression, binding) {
 		const handle = ts.isIdentifier(expression.expression) ? this.handles.get(this.resolveSymbol(expression.expression)) : undefined;
@@ -1302,16 +1348,17 @@ class BootstrapCompiler extends Compiler {
 				this.fail(node, 'A state group is not a value: read an element (group[i].value), a field (group.name.value) or group.length, or map it in JSX');
 			const declaration = this.graph.constants.get(symbol);
 			if (!declaration) this.fail(node, 'Configuration requires a const literal or a declared resource handle');
-			if (this.libraryLanguage?.object(this.checker.getTypeAtLocation(node)) &&
-				(this.startupLocals.has(symbol) || (probe && !this.staticConfiguration(declaration))))
-				this.fail(node, 'Static configuration cannot read a mutable runtime object');
+			const runtime = this.libraryLanguage?.object(this.checker.getTypeAtLocation(node)) &&
+				(this.startupLocals.has(symbol) || (probe && !this.staticConfiguration(declaration)));
+			if (runtime && !this.isReadOnly(declaration))
+				this.fail(node, `Static configuration cannot read a mutable runtime object. The program changes ${node.text} or uses it as an ordinary value. Only read its fields by name, or keep the configuration in a record of its own`);
 			if (this.readingConstants.has(symbol)) this.fail(node, 'Circular static configuration constants are unsupported');
 			this.readingConstants.add(symbol);
 			try {
 				const value = this.staticValue(declaration.initializer, probe);
 				// A finite comparison may read a non-finite intermediate. Never
 				// make that intermediate look like an encodable package constant.
-				if (!probe && (typeof value !== 'number' || Number.isFinite(value))) this.staticValues.set(symbol, value);
+				if (!probe && !runtime && (typeof value !== 'number' || Number.isFinite(value))) this.staticValues.set(symbol, value);
 				return value;
 			} finally { this.readingConstants.delete(symbol); }
 		}
@@ -1415,6 +1462,8 @@ class BootstrapCompiler extends Compiler {
 		if(ts.isIdentifier(node)) {
 			const target=this.resolveSymbol(node)?.valueDeclaration;
 			if(this.graph.namespaces.has(target))this.fail(node,'Runtime or optional access to static SDK function namespaces is unsupported');
+			if(target&&ts.isVariableDeclaration(target)&&this.builtins.isOwnedSource(target.getSourceFile()))
+				this.fail(node,`${node.text} is not a value. Name its member directly, for example ${node.text}.${this.checker.getPropertiesOfType(this.checker.getTypeAtLocation(node))[0]?.name??'member'}`);
 		}
 		if (this.isStaticHandle(node)) {
 			const value = this.handles.get(this.resolveSymbol(node));
@@ -1742,6 +1791,10 @@ class FunctionCompiler {
 		if (this.compiler.presentSteps.missing.checked.has(node)) this.emit(OP.UNWRAP, value, 0, 0, node);
 		return value;
 	}
+	/** Whether a read of this variable can use its register without an evaluation. */
+	plainRead(node) {
+		return !this.expressionValues?.has(node) && !this.compiler.presentSteps.missing.checked.has(node);
+	}
 	call(opcode, target, arguments_, node) {
 		const values = arguments_.map(argument => this.expression(argument));
 		return this.callValues(opcode, target, values, node);
@@ -2029,10 +2082,7 @@ class FunctionCompiler {
 		if(libraryValue!==undefined) return libraryValue;
 		if (ts.isIdentifier(node)) { const local = this.local(node); if (local) { const result = this.register(node); this.emit(local.cell ? OP.CELL_GET : OP.MOVE, result, local.register); return result; } }
 		if (ts.isPropertyAccessExpression(node) && this.compiler.isSerialBufferType(this.compiler.checker.getTypeAtLocation(node.expression))) {
-			if (!['length', 'byteLength'].includes(node.name.text))
-				this.fail(node, 'SerialBuffer supports only read-only length and byteLength properties, numeric indexing, and toString calls');
-			const buffer = this.expression(node.expression), result = this.register(node);
-			this.emit(OP.BUFFER_LENGTH, result, buffer); return result;
+			return this.serialMember(node.name.text, node, () => this.expression(node.expression));
 		}
 		if (ts.isPropertyAccessExpression(node) && this.compiler.isErrorType(this.compiler.checker.getTypeAtLocation(node.expression))) {
 			if (!['message', 'name'].includes(node.name.text)) this.fail(node, 'Error values support only read-only message and name properties');
@@ -2046,6 +2096,13 @@ class FunctionCompiler {
 		if (this.compiler.runtimeRead) return this.compiler.runtimeRead(this, node);
 		if (this.compiler.staticRead) return this.loadConstant(this.compiler.staticRead(node), node);
 		this.fail(node, 'Only local scalar variables and state.value can be read');
+	}
+	serialMember(name, node, read) {
+		if (!['length', 'byteLength'].includes(name))
+			this.fail(node, 'SerialBuffer supports only read-only length and byteLength properties, numeric indexing, and toString calls');
+		const buffer = read(), result = this.register(node);
+		this.emit(OP.BUFFER_LENGTH, result, buffer);
+		return result;
 	}
 	writeTarget(node, value) {
 		if (this.pure) this.fail(node, 'Reactive bindings cannot modify state or local variables');
@@ -2086,6 +2143,7 @@ class FunctionCompiler {
 			this.emit(OP.NOT, result, equal, 0, node);
 			return result;
 		}
+		this.compiler.libraryLanguage?.checkMember(this, node);
 		if (!skipPrimitive && this.compiler.machine) {
 			const adapter = this.compiler.numericAdapters?.nodes.get(ts.skipParentheses(node));
 			if (adapter) return this.compiler.numericAdapters.emit(this, node, adapter);
@@ -2316,11 +2374,13 @@ class FunctionCompiler {
 			this.discardExpression(node.left); this.discardExpression(node.right);
 		} else this.expression(node);
 	}
-	loopJump(loop, kind) {
+	// A return from an array callback takes its value to the loop.
+	loopJump(loop, kind, value) {
 		// Only leave finalizers entered inside this loop. A continue within a
 		// loop enclosed by a try must not prematurely run that try's finally.
 		const depth = kind === 'continues' ? loop.continueFinalizerDepth ?? loop.finalizerDepth : loop.finalizerDepth;
 		const frame = this.finalizers.length > depth ? this.finalizers.at(-1) : undefined;
+		if (value !== undefined) this.emit(OP.MOVE, frame ? frame.value : loop.returned, value);
 		if (!frame) { loop[kind].push(this.emit(OP.JUMP)); return; }
 		let completion = frame.jumps.get(loop[kind]);
 		if (!completion) {
@@ -2378,7 +2438,6 @@ class FunctionCompiler {
 	}
 	tryCatch(node) {
 		const variable = projectedCatchBinding(node.catchClause) ?? node.catchClause.variableDeclaration;
-		if (variable && !ts.isIdentifier(variable.name)) this.fail(variable, 'Catch bindings require a simple name');
 		const handler = this.beginHandler(node, this.register(node));
 		this.block(node.tryBlock);
 		this.tryDepth--;
@@ -2437,16 +2496,19 @@ class FunctionCompiler {
 		const notThrown = this.emit(OP.JUMP_FALSE, isThrow);
 		this.emit(OP.THROW, frame.value);
 		this.patch(notThrown);
-		const isReturn = this.register(node);
-		this.emit(OP.EQ, isReturn, frame.kind, this.loadConstant(2, node));
-		const normal = this.emit(OP.JUMP_FALSE, isReturn);
-		this.returnValue(frame.value);
-		this.patch(normal);
+		// Inside an array callback a return is one of the loop exits below.
+		if (!this.inlineBodies?.length) {
+			const isReturn = this.register(node);
+			this.emit(OP.EQ, isReturn, frame.kind, this.loadConstant(2, node));
+			const normal = this.emit(OP.JUMP_FALSE, isReturn);
+			this.returnValue(frame.value);
+			this.patch(normal);
+		}
 		for (const { tag, loop, kind } of frame.jumps.values()) {
 			const matches = this.register(node);
 			this.emit(OP.EQ, matches, frame.kind, this.loadConstant(tag, node));
 			const next = this.emit(OP.JUMP_FALSE, matches);
-			this.loopJump(loop, kind);
+			this.loopJump(loop, kind, loop.returned === undefined ? undefined : frame.value);
 			this.patch(next);
 		}
 	}
@@ -2477,6 +2539,17 @@ class FunctionCompiler {
 			return;
 		}
 		if (ts.isExpressionStatement(node)) { this.discardExpression(node.expression); return; }
+		const inline = ts.isReturnStatement(node) && this.inlineBodies?.at(-1);
+		if (inline) {
+			// The body of an array callback returns to the loop around it.
+			const { loop, last } = inline;
+			let value;
+			if (loop.returned !== undefined) value = node.expression ? this.expression(node.expression) : this.loadConstant(undefined, node);
+			else if (node.expression) this.discardExpression(node.expression);
+			if (node !== last) this.loopJump(loop, 'continues', value);
+			else if (value !== undefined) this.emit(OP.MOVE, loop.returned, value);
+			return;
+		}
 		if (ts.isReturnStatement(node)) {
 			if (node.expression && this.primitiveNumberReturn && this.compiler.primitiveLanguage.kind(node.expression)) this.fail(node.expression, 'Use Number(value) explicitly when returning an ordinary number');
 			this.returnValue(node.expression ? this.expression(node.expression, this.primitiveReturnKind) : this.implicitReturnValue(node)); return;

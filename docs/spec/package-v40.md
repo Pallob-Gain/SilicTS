@@ -131,6 +131,7 @@ The following table overrides the corresponding UVM38 rules.
 | 81 | Direct index of a register proven to be a String | String |
 | 55 | `b = 66` charCodeAt | `u16` |
 | 55 | `b = 110, 111` imul, clz32 | `i32` |
+| 55 | `b = 35, 96..109, 114, 115` Number conversion, the other Math functions, parseInt, parseFloat | Number |
 | 55 | `b = 166, 172, 201` Map and Set sizes, RegExp search | `i32` |
 | 73 | Field storage kind 10 | Number |
 
@@ -158,7 +159,7 @@ Earlier load selectors 7, 26, 32, 36 and 38–46 remain dynamic. Their runtime o
 
 A closed list of `f64` uses `VALUE_OP 212`. Selector 219 constructs a list of one of the other nine kinds from a positive-zero exemplar of that kind and an optional preallocated length. The compiler supplies an `i32` count. The runtime checks the exemplar, length, allocation quota and element kind on writes. A slot stores the element's native 1, 2, 4 or 8 bytes. Managed quotas still charge 28 bytes per list plus eight per element. An alias retains the same backing and element kind. Binary64-only AOT windows cannot borrow these other lists.
 
-The compiler recognizes eligible local array literals, indexed reads and writes, push, for-of, selected callbacks, searches and synchronous copies into a view. Escaped arrays keep general storage.
+The compiler decides this for the whole program. All variables, parameters, results, captures and fields that can hold the same array form one set. The set is compact if every producer makes elements of one machine kind and every use is an indexed read or write, length, push, pop, truncation, for-of, a callback method, a search, a synchronous copy into a view or a [numeric spread](#numeric-spreads). Any other use keeps general storage for the whole set. The package does not record the proof. A loader checks the element kind of each write, and an indexed read keeps its exact check in the bytecode.
 
 ### Search
 
@@ -288,6 +289,33 @@ both derive the fact from the state table and the constant pool, never from
 the declared type. This rule supersedes the older dynamic result for this
 opcode. The wire format stays the same. Rebuild affected packages, because the
 verifier checks exact claims.
+
+## Captured variables
+
+A `CELL` holds one captured variable. The compiler and the verifier find the
+registers that can hold the same cell: `MOVE` copies it, and direct calls,
+async calls, generators and closures pass it in a window. All registers that
+these steps connect form one class. A class is closed if its cells are only
+created by `CELL`, copied, passed, read by `CELL_GET` and written by
+`CELL_SET`. An argument from the host, a caught error, an indirect call and a
+missing argument leave the class open.
+
+All writes of a closed class are known. A `CELL_GET` from it has the join of
+the types that `CELL` and `CELL_SET` store. A variable that can hold null or
+undefined keeps `Dyn`, and so does an open class. The result is the least
+solution over the whole program, inside each of the four rounds of the
+signature proof. A register that holds a cell shares its slot only with cells
+of the same type.
+
+A read before the first write still traps. The type describes the value of a
+successful read.
+
+The compiler passes the value itself, without a cell, if every use of the
+variable follows its only assignment. Such a capture has the type of its value.
+
+This rule supersedes the older dynamic result of `CELL_GET`. The wire format
+stays the same. Rebuild affected packages, because the verifier checks exact
+claims.
 
 ## Implementation boundary
 

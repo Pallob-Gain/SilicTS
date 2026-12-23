@@ -19,22 +19,22 @@ const TAKE_MIXED: usize = MIXED | aot::CALL_TAKE_MIXED;
 fn mixed_loans_keep_exact_owners_through_nested_return_throw_and_trap() {
     for first in [2, 13] {
         for status in [OK, THROWN, TRAP] {
-            let lent = Rc::new(std::cell::RefCell::new(Value::Null));
-            let copied = Rc::new(std::cell::RefCell::new(Value::Bool(true)));
+            let lent = crate::variable::CellRef::new(Value::Null);
+            let copied = crate::variable::CellRef::new(Value::Bool(true));
             with_frames(|m| {
                 m.assign(first, Value::Cell(lent.clone())).unwrap();
                 m.assign(first + 1, Value::Cell(copied.clone())).unwrap();
                 m.assign(first + 2, Value::String("paid".into())).unwrap();
                 m.push_frame(1, 0, MIXED | first).unwrap();
                 assert_eq!((m.invocation.register_strings, m.suspended_strings), (4, 4));
-                assert_eq!((Rc::strong_count(&lent), Rc::strong_count(&copied)), (2, 3));
+                assert_eq!((crate::variable::CellRef::strong_count(&lent), crate::variable::CellRef::strong_count(&copied)), (2, 3));
                 m.assign(1, Value::Null).unwrap();
-                assert_eq!(Rc::strong_count(&copied), 2);
+                assert_eq!(crate::variable::CellRef::strong_count(&copied), 2);
                 m.push_frame(1, 255, ARGS | aot::BORROW_SUFFIX).unwrap();
-                assert_eq!(Rc::strong_count(&lent), 2);
+                assert_eq!(crate::variable::CellRef::strong_count(&lent), 2);
                 assert_eq!(m.return_value(0), OK);
                 assert_eq!(m.finish_call(OK), OK);
-                assert_eq!(Rc::strong_count(&lent), 3);
+                assert_eq!(crate::variable::CellRef::strong_count(&lent), 3);
                 assert_eq!(m.registers[255], m.registers[0]);
                 let result = match status {
                     OK => m.return_value(2),
@@ -45,16 +45,16 @@ fn mixed_loans_keep_exact_owners_through_nested_return_throw_and_trap() {
                 assert!(m.suspended.is_empty());
                 assert_eq!(m.suspended_strings, 0);
                 assert_eq!(m.invocation.register_strings, if status == OK { 8 } else { 4 });
-                assert_eq!(Rc::strong_count(&lent), if status == THROWN { 3 } else { 2 });
-                assert!(matches!(&m.registers[first], Some(Value::Cell(c)) if Rc::ptr_eq(c, &lent)));
-                assert!(matches!(&m.registers[first + 1], Some(Value::Cell(c)) if Rc::ptr_eq(c, &copied)));
+                assert_eq!(crate::variable::CellRef::strong_count(&lent), if status == THROWN { 3 } else { 2 });
+                assert!(matches!(&m.registers[first], Some(Value::Cell(c)) if crate::variable::CellRef::ptr_eq(c, &lent)));
+                assert!(matches!(&m.registers[first + 1], Some(Value::Cell(c)) if crate::variable::CellRef::ptr_eq(c, &copied)));
                 assert_eq!(m.registers[first + 2], Some(Value::String("paid".into())));
                 if status == THROWN {
                     assert_eq!(m.catch_value(0), OK);
                     assert_eq!(m.registers[0], m.registers[first]);
                 }
             });
-            assert_eq!((Rc::strong_count(&lent), Rc::strong_count(&copied)), (1, 1));
+            assert_eq!((crate::variable::CellRef::strong_count(&lent), crate::variable::CellRef::strong_count(&copied)), (1, 1));
         }
     }
 }
@@ -199,23 +199,23 @@ fn sparse_window_validation_precedes_ownership_changes() {
 fn escaping_throw_transfers_an_owned_root_but_preserves_loans_and_caught_sources() {
     for loan in [false, true] {
         for hint in [0, aot::THROW_ESCAPE] {
-            let root = Rc::new(std::cell::RefCell::new(Value::Null));
+            let root = crate::variable::CellRef::new(Value::Null);
             with_frames(|m| {
                 for slot in 0..2 { m.assign(slot, Value::Null).unwrap(); }
                 m.assign(2, Value::Cell(root.clone())).unwrap();
                 let window = if loan { TAKE } else { ARGS };
                 m.push_frame(1, 3, window).unwrap();
-                let owners = Rc::strong_count(&root);
+                let owners = crate::variable::CellRef::strong_count(&root);
                 assert_eq!(m.throw_value(2 | hint), THROWN);
                 let must_copy = loan || hint == 0;
                 assert_eq!(m.registers[2].is_some(), must_copy);
-                assert_eq!(Rc::strong_count(&root), owners + usize::from(must_copy));
+                assert_eq!(crate::variable::CellRef::strong_count(&root), owners + usize::from(must_copy));
                 assert_eq!(m.finish_call(THROWN), THROWN);
                 assert_eq!(m.catch_value(3), OK);
                 assert_eq!(m.registers[2], m.registers[3]);
-                assert_eq!(Rc::strong_count(&root), 3);
+                assert_eq!(crate::variable::CellRef::strong_count(&root), 3);
                 m.release_slots(0, 0b1100);
-                assert_eq!(Rc::strong_count(&root), 1);
+                assert_eq!(crate::variable::CellRef::strong_count(&root), 1);
             });
         }
     }
@@ -223,22 +223,22 @@ fn escaping_throw_transfers_an_owned_root_but_preserves_loans_and_caught_sources
 
 #[test]
 fn same_owner_move_skips_a_retain_but_distinct_equal_cells_still_replace() {
-    let root = Rc::new(std::cell::RefCell::new(Value::Null));
-    let other = Rc::new(std::cell::RefCell::new(Value::Null));
+    let root = crate::variable::CellRef::new(Value::Null);
+    let other = crate::variable::CellRef::new(Value::Null);
     with_frames(|m| {
         m.assign(0, Value::Cell(root.clone())).unwrap();
         m.assign(1, Value::Cell(other.clone())).unwrap();
         assert_eq!(m.perform::<3>(1, 0, 0), OK);
-        assert_eq!(Rc::strong_count(&other), 1);
-        assert_eq!(Rc::strong_count(&root), 3);
+        assert_eq!(crate::variable::CellRef::strong_count(&other), 1);
+        assert_eq!(crate::variable::CellRef::strong_count(&root), 3);
         let value = m.registers[0].as_ref().unwrap();
         assert!(frame_arena::copy_owner(value, m.registers[1].as_ref()).is_none());
         assert_eq!(m.perform::<3>(1, 0, 0), OK);
         assert_eq!(m.perform::<3>(1, 0, aot::MOVE_OWNED), OK);
         assert!(m.registers[0].is_none());
-        assert_eq!(Rc::strong_count(&root), 2);
+        assert_eq!(crate::variable::CellRef::strong_count(&root), 2);
         m.release_slots(0, 3);
-        assert_eq!(Rc::strong_count(&root), 1);
+        assert_eq!(crate::variable::CellRef::strong_count(&root), 1);
     });
 }
 

@@ -39,6 +39,11 @@ export class SourceMapCollector {
 		}
 		this.positions.set(id, updated);
 	}
+	// The source of an instruction, or of the last one before it that has any.
+	nearest(id,pc){
+		const at=(this.positions.get(id)??[]).filter(entry=>entry.pc<=pc).sort((a,b)=>b.pc-a.pc)[0];
+		return at&&{...at,path:this.files[at.file].originalPath??this.files[at.file].path};
+	}
 	finish(compiler,binary){
 		return {format:'silicts-source-map-v1',packageSha256:hash(binary),files:this.files,
 			functions:compiler.functions.map(fn=>({id:fn.id,name:compiler.constants[fn.name],positions:this.positions.get(fn.id)??[]}))};

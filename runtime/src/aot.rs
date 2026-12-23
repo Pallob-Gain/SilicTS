@@ -53,6 +53,9 @@ pub const CLOCK_POLL: u32 = 2;
 pub const FEATURE_TYPED: u32 = 1;
 pub const FEATURE_HEAP: u32 = 1 << 1;
 pub const FEATURE_STRINGS: u32 = 1 << 2;
+/// The caller of `uvm_aot_record_view` drops the address before any operation
+/// that can replace the body of an ordinary object.
+pub const RECORD_VIEW_OPEN: u32 = 1 << 24;
 const TYPED_STRINGS: u32 = FEATURE_TYPED | FEATURE_STRINGS;
 const TYPED_HEAP: u32 = TYPED_STRINGS | FEATURE_HEAP;
 pub const PANIC_UNWRAP: u8 = super::typed::panic::UNWRAP;
@@ -1434,24 +1437,27 @@ pub unsafe extern "C" fn uvm_aot_try_scalar_field(
         .map_or(std::ptr::null(), |slot| slot.cast_const())
 }
 
-/// Return the body of a sealed scalar record, or null. This call has no
-/// effect. `layout` names a record layout constant in its low 16 bits. The
-/// high bits count its leading fields the caller may access. A record with
+/// Return the scalar words of a record, or null. This call has no effect.
+/// `layout` names a record layout constant in its low 16 bits. The next
+/// eight bits count its leading fields the caller may access. A record with
 /// this very layout matches, and so does one with the same leading fields.
+/// Only `RECORD_VIEW_OPEN` also admits an ordinary object, whose fields must
+/// still be in their packed body.
 ///
 /// # Safety
-/// Access only those fields, at the offsets and widths of the constant's
-/// layout, with at most four byte alignment. The address lasts while the
-/// receiver register keeps this record: until it is assigned, released,
-/// moved out or passed to an operation that can consume it, or until the
-/// invocation suspends or returns.
+/// Access only the scalar fields among those, at the offsets and widths of
+/// the constant's layout, with at most four byte alignment. The address lasts
+/// while the receiver register keeps this record: until it is assigned,
+/// released, moved out or passed to an operation that can consume it, or
+/// until the invocation suspends or returns. With `RECORD_VIEW_OPEN` it also
+/// ends at every operation that can add, remove or redefine a property of any
+/// object, which includes each call of application code.
 #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
 #[no_mangle]
 pub unsafe extern "C" fn uvm_aot_record_view(
     ctx: *mut Context, receiver: u32, layout: u32,
 ) -> *mut u8 {
-    machine(ctx).record_view(receiver as usize, layout as usize & 0xffff, layout as usize >> 16)
-        .unwrap_or(std::ptr::null_mut())
+    machine(ctx).record_view(receiver as usize, layout).unwrap_or(std::ptr::null_mut())
 }
 
 /// Return dense, writable number slots or a null, empty window for all
@@ -1504,6 +1510,55 @@ pub unsafe extern "C" fn uvm_aot_lane_list_window(
         .unwrap_or((std::ptr::null(), 0));
     length.write(count);
     words
+}
+
+/// What `uvm_aot_seq_get_open` found in the element that it stored.
+#[repr(C)]
+pub struct OpenElement {
+    /// The body of a record or the lanes of a list. Null without a match.
+    pub address: *mut u8,
+    /// The number of lanes. Zero without a match and for a record.
+    pub length: u32,
+}
+impl OpenElement {
+    pub(crate) const NONE: Self = Self { address: std::ptr::null_mut(), length: 0 };
+}
+/// Asks for a list of the lane kind in the low byte instead of a layout.
+pub const OPEN_LANES: u32 = 1 << 31;
+/// Marks a destination whose index is a u32 and not an i32.
+pub const OPEN_UNSIGNED: u32 = 1 << 31;
+/// Marks a destination of SEQ_AT, which counts a negative index from the end
+/// and gives undefined where the list has no element.
+pub const OPEN_OPTIONAL: u32 = 1 << 30;
+
+/// SEQ_GET or SEQ_AT with a native index. After OK the destination register holds the
+/// element, and `out` a view of it as `uvm_aot_record_view` gives for the
+/// layout in `want` (with or without `RECORD_VIEW_OPEN`), or a window as `uvm_aot_lane_list_window` or
+/// `uvm_aot_number_window` gives. `want` zero asks for neither.
+/// # Safety
+/// `out` must be aligned and writable. The rules of those windows apply to
+/// its contents, with the destination register as the owner.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_seq_get_open(
+    ctx: *mut Context, destination: u32, receiver: u32, index: u32, want: u32, out: *mut OpenElement,
+) -> i32 {
+    let index = if destination & OPEN_UNSIGNED != 0 { i64::from(index) } else { i64::from(index as i32) };
+    let register = (destination & !(OPEN_UNSIGNED | OPEN_OPTIONAL)) as usize;
+    machine(ctx).open_element(register, receiver as usize, (index, destination & OPEN_OPTIONAL != 0), want, &mut *out)
+}
+
+/// SEQ_OP push of a native value whose result is never read. `bits` has the
+/// element kind `kind`, where 10 is a Number.
+/// # Safety
+/// The verified operation must push a value of this kind.
+#[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_seq_push_bits(ctx: *mut Context, receiver: u32, kind: u32, bits: u64) -> i32 {
+    let value = match kind {
+        10 => super::Value::Number(f64::from_bits(bits)),
+        kind => super::Value::primitive(super::primitives::Primitive { kind: kind as u8, bits }),
+    };
+    machine(ctx).push_bits(receiver as usize, &value)
 }
 
 /// A list literal of machine constants, emitted once per literal.
@@ -2442,6 +2497,20 @@ pub fn index_flags(destination: usize, tag: u32, kind: u8, little: bool, index_k
         | u32::from(index_kind) << 24
 }
 
+/// Keep wide indices exact, including high-bit u64. Only signed i64 may name
+/// a negative relative position. Narrow arguments arrive extended, with the
+/// same diagnostics as an exact Number.
+#[inline]
+pub(super) fn index_value(index: i64, kind: u8) -> super::Value {
+    if matches!(kind, 7 | 8) {
+        super::Value::primitive(super::primitives::Primitive { kind, bits: index as u64 })
+    } else if let Ok(n) = u32::try_from(index) {
+        super::Value::primitive(super::primitives::Primitive { kind: 5, bits: u64::from(n) })
+    } else {
+        super::Value::Number(index as f64)
+    }
+}
+
 macro_rules! index_reads {
     ($opcode:literal, $int:ident, $float:ident) => {
         /// # Safety
@@ -2452,18 +2521,7 @@ macro_rules! index_reads {
         pub unsafe extern "C" fn $int(
             ctx: *mut Context, receiver: u32, index: i64, flags: u32, out: *mut u64,
         ) -> i32 {
-            // Keep wide indices exact, including high-bit u64. Only signed i64
-            // may name a negative relative position. Narrow arguments arrive
-            // extended, with the same diagnostics as an exact Number.
-            let kind = (flags >> 24) as u8;
-            let value = if matches!(kind, 7 | 8) {
-                super::Value::primitive(super::primitives::Primitive { kind, bits: index as u64 })
-            } else if let Ok(n) = u32::try_from(index) {
-                super::Value::primitive(super::primitives::Primitive { kind: 5, bits: u64::from(n) })
-            } else {
-                super::Value::Number(index as f64)
-            };
-            indexed_result::<$opcode>(ctx, receiver, value, flags, out)
+            indexed_result::<$opcode>(ctx, receiver, index_value(index, (flags >> 24) as u8), flags, out)
         }
 
         /// # Safety
@@ -2599,6 +2657,19 @@ pub const MOVE_LAST_STRING: usize = 1;
 pub const MOVE_LAST_LEAF: usize = 2;
 /// The source is dead at the successor. Transfer ownership and its charge.
 pub const MOVE_OWNED: usize = 3;
+/// What CELL stores for a variable without a value. The operand is private to
+/// native code, like that of MOVE: a package keeps zero. Native code passes the
+/// slot tag that all writes of a closed variable share. Its first direct write
+/// then stores the payload alone, and every later helper finds a whole value.
+/// The checked host loader proves that no access precedes that write.
+pub(crate) fn empty_variable(tag: usize) -> super::Value {
+    match tag {
+        0 => super::Value::Uninitialized,
+        1 => super::Value::Number(0.0),
+        2 => super::Value::Bool(false),
+        tag => super::Value::primitive(super::primitives::Primitive { kind: (tag - 5) as u8, bits: 0 }),
+    }
+}
 /// Marks a JSON destination that includes the owned MOVE at the next PC.
 /// Bits 15-0 name its destination, bits 30-16 its source.
 pub const JSON_MOVES: usize = 1 << 31;

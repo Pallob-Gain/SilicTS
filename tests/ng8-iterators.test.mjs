@@ -226,8 +226,10 @@ test('native private steps preserve peer turns, rejection, finally and reset acr
 		'yield 0', 'peer', 'producer turn', 'stopped 1', 'end 1',
 	], ir => {
 		assert.match(ir, /call i32 @uvm_aot_async_call\(/);
-		assert.match(ir, /call i32 @uvm_aot_unbox_scalar\(/);
-		assert.doesNotMatch(ir, /call i32 @uvm_aot_try_get_primitive\(/);
+		// The captured variables have proven kinds. Other
+		// operands are checked in place, and a call only reports a mismatch.
+		assert.doesNotMatch(ir, /call i32 @uvm_aot_(?:cell_get|try_get_primitive)\(/);
+		assert.equal(ir.match(/call i32 @uvm_aot_unbox_scalar\(/g)?.length, ir.match(/^unbox_call_\d+:/gm)?.length);
 		assert.match(ir, /call i32 @uvm_aot_await\(/);
 	}));
 

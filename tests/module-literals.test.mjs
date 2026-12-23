@@ -104,7 +104,8 @@ test('module folding preserves getter order, lexical shadowing and later capture
 		show();
 		console.log('done');
 	`);
-	assert.ok(body('show').includes(OP.CELL_GET));
+	// The result of the getter never changes, so it arrives as a value.
+	assert.ok(!body('show').includes(OP.CELL_GET));
 	await check(t, binary, ['read','4 7 8']);
 });
 
@@ -171,7 +172,7 @@ test('module object reads use lexical identity and keep aliases, indirect writes
 	assert.deepEqual(body('stable'), [OP.CONST, OP.RETURN]);
 	assert.deepEqual(body('effect'), [OP.FIELD_GET, OP.RETURN], 'Read the updated field via its native record argument');
 	for (const name of ['live', 'destructured', 'computed', 'passed'])
-		assert.ok(body(name).includes(OP.CELL_GET), name);
+		assert.ok(body(name).some(op => op === OP.VALUE_OP || op === OP.FIELD_GET), name);
 	await check(t, binary, ['5 4 16 17 18 9 9 20']);
 });
 
@@ -182,7 +183,8 @@ test('module data folding preserves getters, effect order, TDZ and primitive con
 		console.log(read(), read());
 		console.log('done');
 	`);
-	assert.ok(body('read').includes(OP.CELL_GET));
+	// Every read still calls the property access, which runs the getter.
+	assert.ok(body('read').includes(OP.CALL));
 	await check(t, binary, ['getter', 'getter', '4 4']);
 	assert.throws(() => compile('read(); const cfg = { rate: 2 }; function read() { return cfg.rate; }'), /before initialization/);
 	const bad = compile("const cfg = { rate: u8(256) }; console.log(cfg.rate);console.log('done');");

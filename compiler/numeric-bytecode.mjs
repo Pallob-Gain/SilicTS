@@ -22,7 +22,7 @@ export const unaryMachineOp = op => op === M.CONVERT || op === M.NEG || (op >= M
 const integer = rep => rep >= REP.U8 && rep <= REP.I64;
 const native = rep => rep >= REP.U8 && rep <= REP.F32;
 const numeric = rep => rep === REP.NUMBER || native(rep);
-const scalarRep = kind => kind === 0 ? REP.NUMBER : REP.U8 + kind - 1;
+export const scalarRep = kind => kind === 0 ? REP.NUMBER : REP.U8 + kind - 1;
 const storageRep = kind => kind === 10 ? REP.NUMBER : scalarRep(kind);
 
 // Check destinations before fixed-point inference. An out-of-range write
@@ -153,6 +153,7 @@ export function checkMachineOperands(code, reps, id) {
 			case OP.FIELD_GET: case OP.FIELD_SET: valid = reg(b) && reg(a) && validField(op, a, b, c, reps); break;
 			default: continue;
 		}
-		if (!valid) throw new Error(`UVM40 numeric operand mismatch in function ${id} at ${pc} (opcode ${op}, a=${a}, b=${b}, c=${c}, left=${reps[b]}, right=${reps[op === OP.PRIMITIVE ? c >>> 16 : c]})`);
+		if (!valid) throw Object.assign(new Error(`UVM40 numeric operand mismatch in function ${id} at ${pc} (opcode ${op}, a=${a}, b=${b}, c=${c}, left=${reps[b]}, right=${reps[op === OP.PRIMITIVE ? c >>> 16 : c]})`),
+			{ operand: { id, pc } });
 	}
 }

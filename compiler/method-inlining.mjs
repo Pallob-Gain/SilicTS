@@ -1,0 +1,192 @@
+// SilicTS inline expansion of direct method calls. Project license not selected.
+import { OP, writes } from './opcodes.mjs';
+import { WINDOWS, reads, rename, window } from './operands.mjs';
+
+const BODY_LIMIT = 80, GROWTH_LIMIT = 600, REGISTER_LIMIT = 224, DEPTH_LIMIT = 4;
+// These operations belong to the activation they run in.
+const ACTIVATION = new Set([OP.AWAIT, OP.GENERATOR_START, OP.GENERATOR_YIELD]);
+
+const jumps = op => op === OP.JUMP || op === OP.JUMP_FALSE;
+
+function describe(fn, arity, handlers) {
+	if (!fn.receivesThis || fn.async || fn.generator || fn.fixedRegisters || (fn.restIndex ?? 255) !== 255 || handlers.length ||
+		fn.captureCount || !arity || fn.instructions.length > BODY_LIMIT || fn.instructions.some(([op]) => ACTIVATION.has(op))) return;
+	const written = new Set(), windowed = new Set();
+	for (const instruction of fn.instructions) {
+		for (const register of writes(instruction)) written.add(register);
+		// A window needs neighbouring registers, so its members keep their own.
+		const range = WINDOWS.has(instruction[0]) && window(instruction[3]);
+		for (let i = 0; i < (range?.count ?? 0); i++) windowed.add(range.base + i);
+	}
+	// The entry checks of the parameters. A call site can use the proof of
+	// its own argument instead.
+	const checks = new Map((fn.scalarInputs ?? []).map(({ register, rep }) => [register, rep]));
+	return { fn, arity, checks, windowed, written };
+}
+
+/** Registers of the loops of a function: every pc between a jump back and its target. */
+function loopPCs(code) {
+	const inside = new Uint8Array(code.length);
+	for (const [pc, [op, , , target]] of code.entries()) if (jumps(op) && target <= pc) inside.fill(1, target, pc + 1);
+	return inside;
+}
+
+/**
+ * Expand small methods at their direct calls in loops. The body then works on
+ * the caller's registers: arguments and the result keep their types, and field
+ * accesses of one receiver share their checks. All effects keep their order.
+ * Only a body that cannot suspend or catch is expanded, so a failure reaches
+ * the same handler. Its source position stays that of the method.
+ * Returns whether any call was expanded.
+ */
+export function inlineMethods(compiler) {
+	const { functions } = compiler;
+	const arity = new Map((compiler.callables ?? []).map(item => [item.fn, item.arity]));
+	const handlers = new Map();
+	for (const handler of compiler.handlers ?? []) {
+		if (!handlers.has(handler.function)) handlers.set(handler.function, []);
+		handlers.get(handler.function).push(handler);
+	}
+	const bodies = functions.map(fn => describe(fn, arity.get(fn.id) ?? 0, handlers.get(fn.id) ?? []));
+	if (!bodies.some(Boolean)) return false;
+	let expanded = false;
+	// Expand from the original bodies, whatever happens to a method itself.
+	const originals = bodies.map((body, id) => body && {
+		...body, code: functions[id].instructions.map(instruction => [...instruction]), registers: functions[id].registers,
+		scalarReads: (functions[id].scalarReads ?? []).filter(({ pc, op }) => functions[id].instructions[pc] === op),
+		argumentChecks: new Set([...functions[id].instructions.entries()].filter(([, ins]) => functions[id].inlineArgumentChecks?.has(ins)).map(([pc]) => pc)),
+		positions: compiler.sourceMap?.positions.get(id),
+	});
+	for (const fn of functions) {
+		if (fn.async || fn.generator || fn.fixedRegisters) continue;
+		let growth = 0;
+		// The methods an instruction came from. A method never enters itself.
+		let origin = fn.instructions.map(() => []);
+		for (;;) {
+			const inside = loopPCs(fn.instructions);
+			const pc = fn.instructions.findIndex(([op, , target], at) => op === OP.CALL && inside[at] && originals[target] &&
+				target !== fn.id && origin[at].length < DEPTH_LIMIT && !origin[at].includes(target) &&
+				growth + originals[target].code.length <= GROWTH_LIMIT &&
+				fn.registers + originals[target].registers + 1 <= REGISTER_LIMIT);
+			if (pc < 0) break;
+			const body = originals[fn.instructions[pc][2]];
+			growth += body.code.length;
+			expanded = true;
+			origin = expand(compiler, fn, pc, body, handlers.get(fn.id) ?? [], origin);
+		}
+	}
+	return expanded;
+}
+
+/** Follow copies back to a register that keeps the value until the call. `passed` collects the copies. */
+function sourceOf(code, entries, pc, register, passed) {
+	passed.add(register);
+	const changed = new Set();
+	for (let at = pc - 1; at >= 0 && !entries.has(at + 1); at--) {
+		const instruction = code[at], [op, a, b, transfer] = instruction;
+		if (a === register && op === OP.MOVE && !transfer && !changed.has(b)) passed.add(register = b);
+		else if (writes(instruction).includes(register)) break;
+		for (const written of writes(instruction)) changed.add(written);
+	}
+	return register;
+}
+
+function expand(compiler, fn, call, body, handlers, origin) {
+	const code = fn.instructions, [, result, target, c] = code[call];
+	const args = window(c), base = fn.registers;
+	const entries = new Set(handlers.flatMap(handler => [handler.start, handler.end, handler.catchPC]));
+	for (const [op, , , to] of code) if (jumps(op)) entries.add(to);
+	const map = Array.from({ length: body.registers }, (_, register) => base + register), prefix = [], passed = new Set();
+	fn.registers += body.registers + 1;
+	for (let i = 0; i < body.arity; i++) {
+		const register = args.base + i, source = sourceOf(code, entries, call, register, passed), check = body.checks.get(i);
+		const kept = body.windowed.has(i) || body.written.has(i) && check === undefined;
+		if (check !== undefined) {
+			const instruction = [OP.UNBOX, map[i], source, check];
+			(fn.inlineArgumentChecks ??= new Set()).add(instruction);
+			prefix.push(instruction);
+		} else if (kept) prefix.push([OP.MOVE, map[i], source, 0]);
+		else map[i] = source;
+	}
+	const used = code.some((instruction, pc) => pc !== call && reads(instruction).includes(result));
+	const joined = base + body.registers, inlined = [], from = [], reached = [];
+	const first = call + prefix.length;
+	// A return leaves the body. Its last one simply continues.
+	const start = [];
+	let size = 0;
+	for (const [pc, [op]] of body.code.entries()) {
+		start.push(size);
+		size += op === OP.RETURN ? Number(used) + Number(pc !== body.code.length - 1) : 1;
+	}
+	start.push(size);
+	const end = first + size;
+	for (const [pc, instruction] of body.code.entries()) {
+		const [op, value] = instruction;
+		const emit = next => { inlined.push(next); from.push(pc); };
+		if (op === OP.RETURN) {
+			if (used) emit([OP.MOVE, joined, map[value], 0]);
+			if (pc !== body.code.length - 1) emit([OP.JUMP, 0, 0, end]);
+			continue;
+		}
+		const next = rename(instruction, map);
+		if (jumps(op)) next[3] = first + start[instruction[3]];
+		if (body.argumentChecks.has(pc)) (fn.inlineArgumentChecks ??= new Set()).add(next);
+		reached.push([pc, next]);
+		emit(next);
+	}
+	const tail = used ? [[OP.MOVE, result, joined, 0]] : [];
+	const added = [...prefix, ...inlined, ...tail], shift = added.length - 1;
+	const position = pc => pc <= call ? pc : pc + shift;
+	for (const [at, instruction] of code.entries()) if (jumps(instruction[0]) && at !== call) instruction[3] = position(instruction[3]);
+	for (const handler of handlers) {
+		handler.start = position(handler.start);
+		handler.end = position(handler.end);
+		handler.catchPC = position(handler.catchPC);
+	}
+	const reading = (fn.scalarReads ?? []).filter(({ pc, op }) => code[pc] === op).map(read => read.pc === call
+		? tail.length ? { ...read, pc: call + shift, op: tail[0] } : undefined : { ...read, pc: position(read.pc) }).filter(Boolean);
+	const copies = new Map(reached);
+	for (const read of body.scalarReads)
+		if (copies.has(read.pc)) reading.push({ ...read, pc: first + start[read.pc], op: copies.get(read.pc), value: map[read.value] });
+	fn.scalarReads = reading.length ? reading : undefined;
+	fn.implicitReturns = fn.implicitReturns?.map(position);
+	moveSources(compiler, fn, call, shift, prefix.length, from, body.positions, tail.length);
+	fn.instructions = [...code.slice(0, call), ...added, ...code.slice(call + 1)];
+	const chain = [...origin[call], target];
+	return dropUnused(compiler, fn, handlers, register => register >= base || passed.has(register),
+		[...origin.slice(0, call), ...added.map(() => chain), ...origin.slice(call + 1)]);
+}
+
+/** Give each expanded instruction the position of its original. */
+function moveSources(compiler, fn, call, shift, prefix, from, positions, tail) {
+	const map = compiler.sourceMap;
+	if (!map) return;
+	const own = map.positions.get(fn.id) ?? [], site = own.find(entry => entry.pc === call), byPC = new Map();
+	for (const entry of positions ?? []) if (!byPC.has(entry.pc)) byPC.set(entry.pc, entry);
+	const result = own.filter(entry => entry.pc < call);
+	const add = (pc, entry) => { if (entry) result.push({ ...entry, pc }); };
+	for (let i = 0; i < prefix; i++) add(call + i, site);
+	for (const [i, pc] of from.entries()) add(call + prefix + i, byPC.get(pc) ?? site);
+	for (let i = 0; i < tail; i++) add(call + shift, site);
+	for (const entry of own) if (entry.pc > call) result.push({ ...entry, pc: entry.pc + shift });
+	map.positions.set(fn.id, result);
+}
+
+/** Remove the copies and constants that only the call would have read. */
+function dropUnused(compiler, fn, handlers, mine, origin) {
+	for (;;) {
+		const used = new Set(fn.instructions.flatMap(reads)), remove = new Set();
+		for (const [pc, [op, a, , transfer]] of fn.instructions.entries())
+			if ((op === OP.CONST || op === OP.MOVE && !transfer) && mine(a) && !used.has(a)) remove.add(pc);
+		if (!remove.size) return origin;
+		const positions = new Uint32Array(fn.instructions.length + 1);
+		for (let pc = 0; pc < fn.instructions.length; pc++) positions[pc + 1] = positions[pc] + !remove.has(pc);
+		for (const instruction of fn.instructions) if (jumps(instruction[0])) instruction[3] = positions[instruction[3]];
+		for (const handler of handlers) for (const key of ['start', 'end', 'catchPC']) handler[key] = positions[handler[key]];
+		fn.instructions = fn.instructions.filter((_, pc) => !remove.has(pc));
+		if (fn.implicitReturns) fn.implicitReturns = fn.implicitReturns.filter(pc => !remove.has(pc)).map(pc => positions[pc]);
+		if (fn.scalarReads) fn.scalarReads = fn.scalarReads.filter(read => !remove.has(read.pc)).map(read => ({ ...read, pc: positions[read.pc] }));
+		compiler.sourceMap?.remapPCs(fn.id, positions);
+		origin = origin.filter((_, pc) => !remove.has(pc));
+	}
+}

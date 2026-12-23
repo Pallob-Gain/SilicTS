@@ -539,17 +539,8 @@ impl ObjRef {
         debug_assert!(offset < self.descriptor().byte_len());
         self.init_address().wrapping_add(offset)
     }
-    // Offsets depend only on the kinds of the preceding fields. Another
-    // layout with the same leading fields therefore has them in place too.
     pub(crate) fn view(&self, expected: &LayoutRef, fields: usize) -> Option<*mut u8> {
-        let layout = &self.descriptor().layout;
-        if !layout.same(expected) {
-            let (own, other) = (layout.fields().get(..fields)?, expected.fields().get(..fields)?);
-            if !own.iter().zip(other).all(|(a, b)| a.kind == b.kind && a.offset == b.offset && a.key == b.key) {
-                return None;
-            }
-        }
-        Some(self.init_address())
+        self.descriptor().layout.starts_like(expected, fields).then(|| self.init_address())
     }
     // AOT can keep this pointer only for an effect-free region with a live,
     // invariant receiver. A field cannot change its offset, width or kind.

@@ -98,7 +98,9 @@ test('shared payload types accept plain data, interfaces and tuples but reject f
 test('inferred worker widths do not override explicit contracts or queue element types', () => {
 	const sdk = "import { Thread, SignalQueue } from '@silicts/thread';";
 	assert.throws(() => compile(sdk + 'Thread.spawn<Promise<f64>>(async()=>i32(6));'), /disjoint|Numeric storage types differ/);
-	assert.throws(() => compile(sdk + 'Thread.spawn<{seconds:u16}>(()=>{let seconds=0;return {seconds};});'), /i32 cannot become u16/);
+	// A field of a new record converts to its explicit type. An existing function keeps its result.
+	assert.doesNotThrow(() => compile(sdk + 'Thread.spawn<{seconds:u16}>(()=>{let seconds=0;return {seconds};});'));
+	assert.throws(() => compile(sdk + 'const count=()=>{let seconds=0;return {seconds};};Thread.spawn<{seconds:u16}>(count);'), /i32 cannot become u16/);
 	assert.throws(() => compile(sdk + 'Thread.spawn(()=>0,{priority:Thread.Priority.low+3});'), /not assignable/);
 	assert.throws(() => compile(sdk + 'const q=SignalQueue.create<int[]>({capacity:1});const wrong:u32[]=[u32(2)];await q.send(wrong);'), /u32 cannot become i32|cannot change its numeric element type/);
 	assert.throws(() => compile(sdk + 'const w=Thread.spawn(()=>{let n=1;return {n};});const copy=await w.join();copy.n=2;'), /read-only/);

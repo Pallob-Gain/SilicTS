@@ -1,11 +1,12 @@
 // SilicTS register representations for UVM40. Project license not selected.
 import { CALL_DISCARD, OP, REP, writes } from './opcodes.mjs';
+import { capturedCells, solveCells } from './cells.mjs';
 import { MACHINE_PACKAGE_VERSION, RECORD_REP, machineResult, checkMachineInputs, checkMachineOperands } from './numeric-bytecode.mjs';
 
 export { REP } from './opcodes.mjs';
 const UNSEEN = RECORD_REP - 1; // outside the wire scalar and record ranges
 
-function constantRep(value) {
+export function constantRep(value) {
 	if (value === null) return REP.NULL;
 	switch (typeof value) {
 		case 'undefined': return REP.UNDEFINED;
@@ -31,6 +32,8 @@ export function stateRepresentations({ states = [], constants }) {
 // Map and Set has() keep their exact check, which selects the native lookup.
 const predicates = new Set([3, 28, 29, 33, 47, 48, 70, 71, 72, 112, 113, 164, 170, 175, 176, 177]);
 const texts = new Set([14, 34, 36, 65, 67, 68, 73, 74, 75, 77, 78, 79, 237]);
+// Number(x), the Math functions, parseInt and parseFloat.
+const numbers = new Set([35, 64, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 114, 115, 218]);
 
 function directResult([opcode, , b, c], constants, states) {
 	switch (opcode) {
@@ -45,7 +48,7 @@ function directResult([opcode, , b, c], constants, states) {
 			if (b === 211) return REP.U8;
 			if (b === 236) return REP.I32;
 			// Only successful string length reads produce a destination.
-			return b === 64 || b === 218 ? REP.NUMBER : REP.DYN;
+			return numbers.has(b) ? REP.NUMBER : REP.DYN;
 		case OP.FIELD_GET: {
 			const kind = c >>> 16;
 			return kind === 13 ? REP.DYN : kind === 11 ? REP.NUMBER : kind === 12 ? REP.BOOL : REP.U8 + kind - 1;
@@ -97,8 +100,9 @@ function dependentResult([opcode, , b, c], reps) {
 /** Compute one conservative representation over every write to each slot.
  * The worklist includes back edges, disjoint lifetimes, unreachable writes and
  * implicit call/catch/resume inputs. Each slot changes at most twice.
+ * `cells` types the captured variables of this function (`solveCells`).
  */
-export function registerRepresentations(fn, constants, arity, handlers, parameters, results, version = 38, states = undefined) {
+export function registerRepresentations(fn, constants, arity, handlers, parameters, results, version = 38, states = undefined, cells = undefined) {
 	const count = Math.max(fn.registers, 1);
 	const reps = new Uint16Array(count).fill(UNSEEN);
 	const dependents = new Array(count), pending = [];
@@ -132,7 +136,8 @@ export function registerRepresentations(fn, constants, arity, handlers, paramete
 					Array.isArray(constants[b]?.recordLayout)) {
 					merge(destination, RECORD_REP | b);
 				} else {
-					const specific = version === MACHINE_PACKAGE_VERSION ? machineResult(instruction) : undefined;
+					const specific = version !== MACHINE_PACKAGE_VERSION ? undefined :
+						opcode === OP.CELL_GET && cells?.of[b] >= 0 ? cells.kinds[cells.of[b]] : machineResult(instruction);
 					merge(destination, opcode === OP.CALL && results ? results[b] : specific ?? directResult(instruction, constants, states));
 				}
 			}
@@ -145,6 +150,7 @@ export function registerRepresentations(fn, constants, arity, handlers, paramete
 		}
 	}
 	propagate();
+	if (cells?.final === false) return reps;
 	// A function may only be called with a missing optional argument.
 	// Its assertion traps before the numeric use, so there is no concrete
 	// value to propagate through the assertion. Keep the runtime check.
@@ -203,18 +209,24 @@ function mergeRep(a, b) {
 	return a === UNSEEN || a === b ? b : REP.DYN;
 }
 
+// The functions that the host itself can start.
+export function hostEntries(program) {
+	const entries = new Set([program.startup]);
+	for (const list of [program.bindings, program.events, program.propertyBindings, program.dataCallbacks]) {
+		for (const entry of list ?? []) entries.add(entry.fn);
+	}
+	for (const uart of program.application?.uarts ?? []) {
+		entries.add(uart.onReadable);
+		entries.add(uart.onData);
+	}
+	for (const pin of program.application?.gpios ?? []) entries.add(pin.onChange);
+	return entries;
+}
+
 // Never specialize an entry point that may also be called from outside
 // the visible set of direct calls, or through a saved callable.
 export function indirectEntries(program, privateAsync = false) {
-	const excluded = new Set([program.startup]);
-	for (const list of [program.bindings, program.events, program.propertyBindings, program.dataCallbacks]) {
-		for (const entry of list ?? []) excluded.add(entry.fn);
-	}
-	for (const uart of program.application?.uarts ?? []) {
-		excluded.add(uart.onReadable);
-		excluded.add(uart.onData);
-	}
-	for (const pin of program.application?.gpios ?? []) excluded.add(pin.onChange);
+	const excluded = hostEntries(program);
 	for (const [id, fn] of program.functions.entries()) {
 		if ((!privateAsync && fn.async) || fn.generator || fn.captureCount || fn.receivesThis || (fn.restIndex ?? 255) !== 255) excluded.add(id);
 		for (const [op, , b] of fn.instructions) {
@@ -238,7 +250,9 @@ export function programTypes(program, { lowerOrdering } = {}) {
 	for (const handler of program.handlers ?? []) handlers[handler.function].push(handler);
 	const excluded = indirectEntries(program), states = stateRepresentations(program);
 	let parameters = arity.map(n => new Uint16Array(n)), results = new Uint16Array(functions.length);
-	const analyze = (fn, id) => registerRepresentations(fn, constants, arity[id], handlers[id], parameters[id], results, packageVersion, states);
+	const cells = packageVersion === MACHINE_PACKAGE_VERSION ? capturedCells(functions, arity, handlers, hostEntries(program)) : undefined;
+	const solve = () => solveCells(functions, cells, UNSEEN, (id, view) =>
+		registerRepresentations(functions[id], constants, arity[id], handlers[id], parameters[id], results, packageVersion, states, view));
 	// The first round from which each register keeps its final type. Registers
 	// with different rounds must not share a slot: the merged slot could delay
 	// a result past the last round or make its proof depend on itself.
@@ -246,12 +260,11 @@ export function programTypes(program, { lowerOrdering } = {}) {
 	// A bounded proof depth keeps host verification linear even on cyclic
 	// graphs. Round N reads only round N-1. A cycle cannot prove itself.
 	for (let round = 0; round < 4; ++round) {
-		const current = [];
+		const current = solve();
 		const inputs = arity.map(n => new Uint16Array(n).fill(UNSEEN));
 		const outputs = new Uint16Array(functions.length).fill(UNSEEN);
 		for (const [id, fn] of functions.entries()) {
-			const reps = analyze(fn, id);
-			current.push(reps);
+			const reps = current.registers[id];
 			for (const [op, a, b, c] of fn.instructions) {
 				if (op === OP.RETURN) outputs[id] = mergeRep(outputs[id], reps[a]);
 				// CLOSURE supplies the verified capture prefix. Its callers
@@ -271,10 +284,12 @@ export function programTypes(program, { lowerOrdering } = {}) {
 		results = outputs;
 		rounds.push(current);
 	}
-	const registers = functions.map(analyze);
-	for (const [round, current] of rounds.entries())
-		for (const [id, reps] of current.entries())
+	const { registers, kinds } = solve(), settledCells = new Uint8Array(kinds.length);
+	for (const [round, current] of rounds.entries()) {
+		for (const [id, reps] of current.registers.entries())
 			for (let r = 0; r < reps.length; r++) if (reps[r] !== registers[id][r]) settled[id][r] = round + 1;
+		for (let cell = 0; cell < kinds.length; cell++) if (current.kinds[cell] !== kinds[cell]) settledCells[cell] = round + 1;
+	}
 	// Check only the final proof. Intermediate rounds start with opaque
 	// parameters and results. A source annotation is never a wire guarantee.
 	if (packageVersion === MACHINE_PACKAGE_VERSION) {
@@ -289,7 +304,7 @@ export function programTypes(program, { lowerOrdering } = {}) {
 					throw new Error('Discarded CALL needs an immediate return in function ' + id);
 		}
 	}
-	return { registers, parameters, results, settled };
+	return { registers, parameters, results, settled, cells: cells && { of: cells.of, kinds, settled: settledCells } };
 }
 
 export function writeRegisterTypes(writer, program) {

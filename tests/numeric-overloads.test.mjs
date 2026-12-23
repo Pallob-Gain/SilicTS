@@ -1,6 +1,7 @@
 // SilicTS generic machine types and SDK signatures. Project license not selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { compileSource } from '../compiler/index.mjs';
 import { check, checkFiles } from './helpers/numeric-machine.mjs';
 
 test('generic calls use the TS overload and the common type of by-value arguments', () => {
@@ -156,11 +157,14 @@ test('an arbitrary conditional wrapper cannot claim the unchanged scalar layout'
 	const base = 'type Leaf<T>=T extends object?{[K in keyof T]:Leaf<T[K]>}:T;' +
 		'class Cell<T>{constructor(public value:Leaf<T>){}} declare const high:u64;' +
 		'const next=high+1;const alias=next;const C=Cell;';
-	for (const call of ['new C(alias)', 'new Cell({next})', 'new C([high+1])','const data={n:next};new Cell({...data})']) {
+	for (const call of ['new C(alias)', 'new Cell({next})', 'new C([high+1])']) {
 		const r = check(base + call + ';');
 		assert.deepEqual(r.codes, [98019], call);
 		assert.match(r.diagnostics[0].messageText, /u64.*f64.*constructor type argument/);
 	}
+	// The declared field is known to be u64 here, and the wrapper maps it.
+	assert.throws(() => compileSource(base.replace('declare const high:u64', 'const high:u64=5') + 'const data={n:next};new Cell({...data});', { fileName: 'main.ts' }),
+		/u64 cannot become a type mapped from u64/);
 });
 
 test('structural aliases, generic classes and forwarded bounds retain storage constraints', () => {

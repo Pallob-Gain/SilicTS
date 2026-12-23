@@ -70,13 +70,13 @@ export function createNumericConstantResolver(checker, { builtins, onWarning } =
 		return symbolAt(member);
 	}
 
-	function binding(node) {
+	function binding(node, script = false) {
 		const symbol = reference(node);
 		if (!symbol) return undefined;
 		const global = globals.get(symbol);
 		if (global) return literal(global);
 		const declaration = symbol.valueDeclaration;
-		if (!declaration) return undefined;
+		if (!declaration || script && !ts.isPropertySignature(declaration)) return undefined;
 		if (ts.isVariableDeclaration(declaration) || ts.isEnumMember(declaration)) return read(declaration);
 		if (math && ts.isPropertySignature(declaration) && builtins.isStandardSource(declaration.getSourceFile())
 			&& symbolAt(declaration.parent.name) === math) return literal('Math.' + symbol.name);
@@ -179,8 +179,11 @@ export function createNumericConstantResolver(checker, { builtins, onWarning } =
 
 	function read(node) {
 		// Plain JavaScript always uses ECMAScript arithmetic, even through
-		// an import into TypeScript. Its values are typed f64 (§19).
-		if (!node || node.pos < 0 || node.flags & ts.NodeFlags.JavaScriptFile) return undefined;
+		// an import into TypeScript. Its values are typed f64 (§19). Only
+		// the standard constants resolve there, for example Math.PI.
+		if (!node || node.pos < 0) return undefined;
+		if (node.flags & ts.NodeFlags.JavaScriptFile)
+			return ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) ? binding(node, true) : undefined;
 		if (cache.has(node)) return cache.get(node);
 		// Recursive const and enum references do not establish a value.
 		cache.set(node, undefined);

@@ -119,7 +119,9 @@ const source = `
 	console.log(sumLoop(list), wide(new PackedArray<u64>([u64('9007199254740993')])));
 	console.log(optional({ mixed: null, caption: '*' }, list, bytes, 'ab'));
 	console.log(countEnabled({ enabled: true }), countEnabled({ enabled: false }), apply(multiply));
-	if (checkedEnabled([{ enabled: false }][0]) !== 0) throw new Error('wrong flag');
+	// JSON.stringify ends the record proof, which would make this read a field.
+	const flags = [{ enabled: false }];
+	if (JSON.stringify(flags) === undefined || checkedEnabled(flags[0]) !== 0) throw new Error('wrong flag');
 	const variants = [new Varying(), new Varying()];
 	const mixed = variants[0];
 	console.log(readMixed(mixed), mixed.n);
@@ -185,7 +187,9 @@ test('UVM40 checks required reads and checks nullable scalar defaults only on th
 	assert.ok(!enabled.some(i => [OP.UNBOX, OP.CALL].includes(i.op)));
 	assert.ok(!body('sumLoop').some(i => i.op === OP.CALL && i.b === getter));
 	const other = body('optional');
-	assert.equal(other.filter(i => i.op === OP.VALUE_OP && i.b === 1).length, 3);
+	// The only literal has `mixed` and `caption`, but no `maybe`.
+	assert.equal(other.filter(i => i.op === OP.VALUE_OP && i.b === 1).length, 1);
+	assert.deepEqual(other.filter(i => i.op === OP.FIELD_GET).map(i => i.c >>> 16), [13, 13]);
 	assert.ok(!other.some(i => i.op === OP.CALL && i.b === getter));
 	assert.ok(other.some(i => i.op === OP.SEQ_AT));
 	assert.ok(other.some(i => i.op === OP.BUFFER_OP && i.b === 30));
@@ -217,14 +221,22 @@ test('UVM40 checks required reads and checks nullable scalar defaults only on th
 	// The compiler can devirtualize both calls to Varying.amount. The second
 	// result still needs its own dynamic addition, with no replay or UNBOX.
 	assert.ok(Number.isInteger(varyingGetter));
-	for (const name of ['readMixed', 'mixedLoop']) {
-		const mixed = body(name);
-		const calls = mixed.filter(i => i.op === OP.CALL && i.b === varyingGetter);
-		assert.equal(calls.length, 2, name);
-		assert.ok(mixed.slice(calls[0].pc + 1, calls[1].pc).some(i => i.op === OP.TAG_TEST), name);
-		assert.ok(mixed.slice(calls[1].pc + 1).some(i => i.op === OP.ADD && i.b === calls[1].a), name);
-		assert.ok(!mixed.some(i => i.op === OP.UNBOX), name);
-	}
+	const mixed = body('readMixed');
+	const calls = mixed.filter(i => i.op === OP.CALL && i.b === varyingGetter);
+	assert.equal(calls.length, 2);
+	assert.ok(mixed.slice(calls[0].pc + 1, calls[1].pc).some(i => i.op === OP.TAG_TEST));
+	assert.ok(mixed.slice(calls[1].pc + 1).some(i => i.op === OP.ADD && i.b === calls[1].a));
+	assert.ok(!mixed.some(i => i.op === OP.UNBOX));
+	// In a loop the body of the getter stands at each read. It counts once per
+	// read, and only the first result reaches the test.
+	const loop = body('mixedLoop'), counts = loop.filter(i => i.op === OP.VALUE_OP && i.b === 2);
+	assert.equal(counts.length, 2);
+	assert.ok(!loop.some(i => i.op === OP.CALL));
+	const tests = loop.filter(i => i.op === OP.TAG_TEST), adds = loop.filter(i => i.op === OP.ADD);
+	assert.equal(tests.length, 1);
+	assert.ok(counts[0].pc < tests[0].pc && tests[0].pc < counts[1].pc && counts[1].pc < adds[0].pc);
+	assert.notEqual(adds[0].b, tests[0].b);
+	assert.ok(loop.filter(i => i.op === OP.UNBOX).every(i => i.c === REP.I32), 'only the counter has a declared kind');
 	assert.throws(() => compile(37), /Package version must be 40/);
 });
 
@@ -307,12 +319,14 @@ test('checked and native loops evaluate getters once and trap at the consuming U
 		const producer = { nullableAt: 'sequence_read', nullableFlag: 'property_get_scalar' }[name] ?? 'finish_call_scalar';
 		assert.ok(body.includes(`@uvm_aot_${producer}(`), name);
 	}
-	for (const name of ['readMixed', 'mixedLoop']) {
+	for (const [name, calls] of [['readMixed', 2], ['mixedLoop', 0]]) {
 		const mixed = fixedBody(name);
-		assert.equal(mixed.split(`call i32 @uvm_aot_fn_${varyingGetter}(ptr %ctx)`).length - 1, 2, name);
+		assert.equal(mixed.split(`call i32 @uvm_aot_fn_${varyingGetter}(ptr %ctx)`).length - 1, calls, name);
 		assert.match(mixed, /call i32 @uvm_aot_add\(/, name);
-		assert.doesNotMatch(mixed, /read_trap_|call i32 @uvm_aot_unbox\(/, name);
+		// Only the counter of the expanded getter has a check, on its cold path.
+		assert.doesNotMatch(mixed, /(?<!%read_error_\d+ = )call i32 @uvm_aot_unbox\(/, name);
 	}
+	assert.doesNotMatch(fixedBody('readMixed'), /read_trap_|read_error_/);
 	const normal = frame(runtime, [original]);
 	assert.equal(normal.faulted, false);
 	assert.deepEqual(normal.logs, [...prefix, 'numeric getter', '7']);

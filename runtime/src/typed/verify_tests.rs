@@ -589,6 +589,37 @@ fn a_state_load_has_the_representation_of_the_initial_value() {
     verify_program(&[f], &[], &states, [0], &[Signature { inputs: vec![], result: Dyn }]).unwrap();
 }
 
+// The proof lets native code read the payload without a check. Compare it with
+// what the runtime returns for every kind of operand.
+#[test]
+fn conversions_and_math_results_are_numbers_or_failures() {
+    let values = [Value::Number(-0.0), Value::Number(f64::NAN), Value::Number(37.5), Value::Bool(true), Value::Null,
+        Value::Undefined, Value::String(" 12px".into()), Value::String("0x1f".into()), Value::String("".into()),
+        Value::primitive(Primitive::new(8, u64::MAX).unwrap()), Value::primitive(Primitive::new(1, 200).unwrap()),
+        Value::BigInt(crate::bigint::BigInt::parse("-7").unwrap())];
+    let mut registry = crate::values::Registry::default();
+    let mut results = 0;
+    for selector in [35].into_iter().chain(96..=109).chain([114, 115]) {
+        let operands = 1 + usize::from(matches!(selector, 101 | 102));
+        for value in &values {
+            let args = [value, &values[2]];
+            if let Ok(result) = registry.operation(selector, &args[..operands], 0) {
+                assert_eq!(Rep::of(&result), Rep::Number, "{selector} of {value:?}");
+                results += 1;
+            }
+        }
+        let mut f = function(vec![instruction(55, 1, selector, 1 << 16), instruction(16, 1, 0, 0)], 2);
+        f.arity = 1;
+        f.register_reps = Some(Box::new([Rep::Dyn, Rep::Number]));
+        verify_registers(&f, &[]).unwrap();
+        for wrong in [Rep::Dyn, Rep::Bool, Rep::Primitive(9)] {
+            f.register_reps.as_mut().unwrap()[1] = wrong;
+            assert!(verify_registers(&f, &[]).is_err(), "{selector}");
+        }
+    }
+    assert!(results > 60, "{results}");
+}
+
 #[test]
 fn typed_arithmetic_reaches_a_fixed_point_and_rejects_false_or_weakened_claims() {
     let mut f = function(

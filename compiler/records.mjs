@@ -41,6 +41,15 @@ export function machineFieldKind(compiler, node, stored = true) {
 	return kind >= 0 ? kind || 10 : 0;
 }
 
+// A plain read has the kind of its field. An explicit conversion around it,
+// such as f64(this.sum), runs later on the value that was read.
+export function machineReadKind(compiler, node) {
+	const { checker, machine } = compiler, type = checker.getTypeAtLocation(node), input = machine.report.kinds.get(node);
+	if (type.flags & ts.TypeFlags.BooleanLike) return 12;
+	const kind = input && checker.isTypeAssignableTo(type, checker.getNumberType()) ? machine.kind(input) : -1;
+	return kind >= 0 ? kind || 10 : 0;
+}
+
 export function recordLayout(compiler, node, allowMixed = false, shared = compiler.typedHeap?.sharedRecords) {
 	const fields = recordFields(compiler, node, allowMixed, !!compiler.machine || shared?.has(node), false);
 	return fields && reserveLayout(compiler, fields);
