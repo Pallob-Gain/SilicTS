@@ -2374,11 +2374,13 @@ class FunctionCompiler {
 			this.discardExpression(node.left); this.discardExpression(node.right);
 		} else this.expression(node);
 	}
-	loopJump(loop, kind) {
+	// A return from an array callback takes its value to the loop.
+	loopJump(loop, kind, value) {
 		// Only leave finalizers entered inside this loop. A continue within a
 		// loop enclosed by a try must not prematurely run that try's finally.
 		const depth = kind === 'continues' ? loop.continueFinalizerDepth ?? loop.finalizerDepth : loop.finalizerDepth;
 		const frame = this.finalizers.length > depth ? this.finalizers.at(-1) : undefined;
+		if (value !== undefined) this.emit(OP.MOVE, frame ? frame.value : loop.returned, value);
 		if (!frame) { loop[kind].push(this.emit(OP.JUMP)); return; }
 		let completion = frame.jumps.get(loop[kind]);
 		if (!completion) {
@@ -2506,7 +2508,7 @@ class FunctionCompiler {
 			const matches = this.register(node);
 			this.emit(OP.EQ, matches, frame.kind, this.loadConstant(tag, node));
 			const next = this.emit(OP.JUMP_FALSE, matches);
-			this.loopJump(loop, kind);
+			this.loopJump(loop, kind, loop.returned === undefined ? undefined : frame.value);
 			this.patch(next);
 		}
 	}
@@ -2540,10 +2542,12 @@ class FunctionCompiler {
 		const inline = ts.isReturnStatement(node) && this.inlineBodies?.at(-1);
 		if (inline) {
 			// The body of an array callback returns to the loop around it.
-			if (inline.returned !== undefined)
-				this.emit(OP.MOVE, inline.returned, node.expression ? this.expression(node.expression) : this.loadConstant(undefined, node));
+			const { loop, last } = inline;
+			let value;
+			if (loop.returned !== undefined) value = node.expression ? this.expression(node.expression) : this.loadConstant(undefined, node);
 			else if (node.expression) this.discardExpression(node.expression);
-			if (node !== inline.last) this.loopJump(inline.loop, 'continues');
+			if (node !== last) this.loopJump(loop, 'continues', value);
+			else if (value !== undefined) this.emit(OP.MOVE, loop.returned, value);
 			return;
 		}
 		if (ts.isReturnStatement(node)) {

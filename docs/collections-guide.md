@@ -30,7 +30,7 @@ for (const [name, value] of samples) {
 
 String iteration yields Unicode code points. String indexing still uses UTF-16 code units. Ordinary sparse array iteration yields `undefined` for holes. Array length changes and collection mutations are observed as iteration progresses. Once an iterator reports `done: true`, adding data does not restart it.
 
-In TypeScript source, a synchronous `for...of` whose source is typed as an array or tuple runs as `v.length` and `v[i]` steps, also over a received frozen array. Each step reads the length again and then the element, so no iterator object or result is allocated. The source is evaluated once, so reassigning the variable inside the loop does not change what is iterated. A scalar element has the same exact-kind check as `v[i]`. Source rules prevent holes. If a value still has one, the loop yields `undefined` where the element type includes it and otherwise traps like `v[i]`. A value that is not an array traps.
+In TypeScript source, a synchronous `for...of` whose source is typed as an array or tuple runs as `v.length` and `v[i]` steps, also over a received frozen array. Each step reads the length again and then the element, so no iterator object or result is allocated. The source is evaluated once, so reassigning the variable inside the loop does not change what is iterated. A scalar element has the same exact-kind check as `v[i]`. Only a `map` whose callback removes elements can leave a [hole](#array-callbacks). There the loop yields `undefined` if the element type includes it, and otherwise traps like `v[i]`, so the loop variable always has a value of its type. A value that is not an array traps.
 
 JavaScript source, and a program that defines generators or uses `Symbol.iterator`/`Symbol.asyncIterator`, test the value first. An array is indexed in the same way, except that its own `Symbol.iterator` property keeps that iterator and its cleanup. Any other value uses the ordinary iterator steps. `for await...of` is unchanged.
 
@@ -84,10 +84,16 @@ console.log(largest(input.all()), largest([3, 9, 4])); // 7 9
 
 All places that can hold the same list form one set. Every literal and result
 that can reach the set must have elements of one numeric type, and every use in
-it must be a supported operation. One other use keeps ordinary storage for the
-whole set. Such uses include `JSON.stringify` and `JSON.parse`, spread, a cast,
-a call whose target is not known, and native or worker calls. Typed arrays,
-`PackedArray` and `Buffer` have their own representations.
+it must be a supported operation. A spread into a numeric array literal, such as
+`[...list, 2]`, or into numeric rest arguments copies the elements, so the
+source stays compact. The new array of the literal is a list of its own, with
+its own proof.
+
+One other use keeps ordinary storage for the whole set. Such uses include
+`JSON.stringify` and `JSON.parse`, `join`, `slice`, array destructuring, storage
+in a `Map` or `Set`, a call whose target is not known, and native or worker
+calls. A literal that spreads a `Set` or another iterable also makes an ordinary
+array. Typed arrays, `PackedArray` and `Buffer` have their own representations.
 
 Lists of records use the same analysis. If all object literals that can reach
 the set have the same scalar fields in the same order, the records keep one
@@ -120,8 +126,14 @@ function passed as the callback is called once per element.
 
 The operation reads the length once. An element that the callback removes
 before its turn is skipped by all methods except `find` and `findIndex`, which
-see `undefined` for it. A same-kind `map` over a compact list still produces a
-compact list if every use of the result allows it.
+see `undefined` for it. `map` leaves a hole in its result at the position of a
+skipped element. The callback methods treat a hole in the same way, whether the
+callback is an arrow or a named function. No other operation creates a hole:
+the source rules and the checked writes prevent it. The loop has no test for
+holes if the storage proof shows that the array cannot have one.
+
+A same-kind `map` over a compact list still produces a compact list if its
+callback cannot remove elements and every use of the result allows it.
 
 The [callback analysis](../compiler/number-map.mjs) accepts short expression
 arrows over ordinary numeric parameters and literals using `+`, `-`, `*`,

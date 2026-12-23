@@ -14,7 +14,7 @@ const searches = new Set(['indexOf', 'lastIndexOf', 'includes']);
 const cursors = new Set(['keys', 'values', 'entries']);
 // Facts that a site collects: producers first, then uses.
 const lists = ['literals', 'results', 'records', 'instances', 'stores', 'typed', 'loops', 'reads', 'pushes', 'pops',
-	'calls', 'cursors', 'copies', 'updates', 'accesses', 'shrinks'];
+	'calls', 'cursors', 'copies', 'updates', 'accesses', 'shrinks', 'slices'];
 // Their own parent decides what these do with the expression inside.
 const passive = new Set([K.PropertyAssignment, K.ShorthandPropertyAssignment, K.SpreadAssignment, K.SpreadElement, K.Parameter,
 	K.BindingElement, K.PropertyDeclaration, K.ExpressionWithTypeArguments, K.LabeledStatement, K.ExpressionStatement,
@@ -307,6 +307,7 @@ export function containerFlow(compiler) {
 			join(site.element, source.element);
 		} else if (name === 'slice' || name === 'splice') {
 			site.setGeneral();
+			site.add('slices', call);
 			join(site.element, source.element);
 		} else if (['sort', 'reverse', 'fill'].includes(name)) return source;
 		else if (['pop', 'shift', 'at', 'find'].includes(name)) return source.element;
@@ -641,5 +642,6 @@ export function containerFlow(compiler) {
 		sites.add(site);
 		pending.push(...site.children?.values() ?? []);
 	}
-	return { sites, value: node => values.get(node)?.find(), unwrap, outermost };
+	return { sites, value: node => values.get(node)?.find(), unwrap, outermost,
+		scalar: node => scalarType(typeOf(node)), array: node => !!arrayType(typeOf(node)) };
 }

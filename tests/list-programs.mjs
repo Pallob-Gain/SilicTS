@@ -162,6 +162,83 @@ export function recordProgram(seed) {
 	return source;
 }
 
+/** Callbacks that leave through every kind of statement, over arrays that can lose elements. */
+export function callbackProgram(seed) {
+	const { random, pick } = choices(seed);
+	const text = random(2) === 0, kind = text ? 'string' : 'i32', generators = random(3) === 0, outside = random(2) === 0;
+	const literal = () => text ? `'${'abcde'.slice(0, random(4) + 1)}'` : `${random(9)}`;
+	const list = () => `[${Array.from({ length: random(5) + 1 }, literal).join(', ')}]`;
+	const made = () => !outside || random(2) ? list() : `JSON.parse<${kind}[]>('${list().replaceAll("'", '"')}')`;
+	const number = name => text ? `${name}.length` : name;
+	let names = 0;
+	const fresh = prefix => `${prefix}_${names++}`;
+
+	// `result` writes the value of one return. `loop` allows break and continue.
+	function statement(scope, depth) {
+		const { x, i, result, loop } = scope, y = fresh('y'), k = fresh('k');
+		const test = () => pick([`${number(x)} > ${random(6)}`, `${i} === ${random(4)}`, `(${i} + ${number(x)}) % 2 === 0`, `seen.length % 3 === ${random(3)}`]);
+		const block = (inner = scope, n = random(2) + 1) => Array.from({ length: n }, () => statement(inner, depth - 1)).join(' ');
+		const simple = [
+			() => `seen += '${pick(['p', 'q', 'r'])}';`,
+			() => `seen += ${i};`,
+			() => `if (${test()}) ${result()}`,
+			() => `if (${test()}) { ${result()} } else seen += '-';`,
+			() => scope.shrinks ? `if (${test()} && v.length > 1) v.pop();` : `if (v.length < 9) v.push(${literal()});`,
+			...loop ? [() => `if (${test()}) ${pick(['break;', 'continue;'])}`] : [],
+		];
+		if (depth <= 0) return pick(simple)();
+		return pick([...simple,
+			() => `if (${test()}) { ${block()} } else { ${block()} }`,
+			() => `try { ${block()} } finally { seen += 'f'; ${random(3) ? '' : block({ ...scope, loop: false }, 1)} }`,
+			() => `try { ${block()} if (${test()}) throw new Error('${pick(['s', 't'])}'); } catch (error) { seen += error.message; ${block()} }`,
+			() => `for (const ${y} of w) { ${block({ ...scope, x: y, loop: true })} }`,
+			() => `for (const ${y} of ${generators ? `upto(${random(3) + 1})` : 'w'}) { try { ${block({ ...scope, loop: true })} } finally { seen += '${pick(['g', 'h'])}'; } }`,
+			() => `for (let ${k}: i32 = 0; ${k} < ${random(3) + 1}; ${k}++) { ${block({ ...scope, i: k, loop: true })} }`,
+			() => `let ${k}: i32 = 0; while (true) { ${k}++; if (${k} > ${random(3) + 1}) ${pick(['break;', result()])} ${block()} }`,
+			() => `switch (${i} % 3) { case 0: ${block()} break; case 1: { ${result()} } default: ${block()} }`,
+			() => `w.forEach((${y}, ${k}) => { ${block({ x: y, i: k, result: () => 'return;' })} });`,
+			() => `if (w.some((${y}, ${k}) => { ${block({ x: y, i: k, result: () => `return ${number(y)} > ${random(6)};` })} return false; })) seen += 's';`,
+		])();
+	}
+	function body(result, shrinks) {
+		const scope = { x: 'x', i: 'i', result, shrinks }, k = fresh('k');
+		const first = Array.from({ length: random(3) + 1 }, () => statement(scope, 2)).join('\n\t\t');
+		return `${first}\n\t\t${pick([result, result,
+			() => `try { ${statement(scope, 1)} ${result()} } finally { seen += 'z'; }`,
+			() => `let ${k}: i32 = 0; while (true) { ${k}++; ${statement({ ...scope, i: k }, 1)} if (${k} > ${random(4)}) ${result()} }`,
+			() => `let ${k}: i32 = 0; do { ${k}++; if (${k} > ${random(4)}) { ${result()} } } while (true);`,
+			() => `if (i > ${random(3)}) { ${result()} } else { ${result()} }`,
+			() => `for (;;) { try { ${result()} } finally { seen += 'l'; } }`,
+		])()}`;
+	}
+	const flag = () => `return ${pick([`${number('x')} > ${random(6)}`, `i !== ${random(4)}`, 'seen.length % 2 === 0'])};`;
+	const same = () => `return ${pick(['x', literal(), text ? "x + '!'" : 'x + i'])};`;
+	let source = `
+		let seen = '';
+		${generators ? 'function* upto(n: i32): Generator<i32, void, void> { try { for (let i: i32 = 0; i < n; i++) yield i; } finally { seen += \'u\'; } }' : ''}
+		function show(v: ${kind}[]): string { let s = v.length + ':'; v.forEach((x, i) => { s += i + '=' + x + ' '; }); return s; }
+	`;
+	const steps = 5;
+	for (let n = 0; n < steps; n++) {
+		const parts = Array.from({ length: 3 }, () => pick([
+			() => `v.forEach((x, i) => {\n\t\t${body(() => 'return;', true)}\n\t});`,
+			() => `{ const m = v.map((x, i): ${kind} => {\n\t\t${body(same, true)}\n\t}); out += show(m); v = m; }`,
+			() => `out += show(v.filter((x, i) => {\n\t\t${body(flag, true)}\n\t}));`,
+			() => `out += v.some((x, i) => {\n\t\t${body(flag, true)}\n\t}) + ' ';`,
+			() => `out += v.every((x, i) => {\n\t\t${body(flag, true)}\n\t}) + ' ';`,
+			() => `out += v.reduce((a, x, i): i32 => {\n\t\t${body(() => `return ${pick(['a', `(a * 3 + ${number('x')}) % 1009`, 'a + i'])};`, true)}\n\t}, i32(${random(5)})) + ' ';`,
+			() => `if (v.length > 0) out += v.reduce((a, x, i) => {\n\t\t${body(() => `return ${pick(['a', 'x'])};`, true)}\n\t}) + ' ';`,
+			// These two also visit an element that is missing.
+			() => `if (whole(v)) out += String(v.find((x, i) => {\n\t\t${body(flag)}\n\t})) + ' ';`,
+			() => `if (whole(v)) out += v.findIndex((x, i) => {\n\t\t${body(flag)}\n\t}) + ' ';`,
+		])()).join('\n\t');
+		source += `function step${n}(v: ${kind}[], w: ${kind}[]): string {\n\tlet out = '';\n\t${parts}\n\treturn out + show(v);\n}\n`;
+	}
+	source += `function whole(v: ${kind}[]): boolean { let n: i32 = 0; v.forEach(x => { n++; }); return n === v.length; }\n`;
+	for (let n = 0; n < 6; n++) source += `seen = ''; console.log(step${n % steps}(${made()}, ${made()}), seen);\n`;
+	return source;
+}
+
 /** What Node logs for a program whose values stay exact in binary64. */
 export function nodeLogs(source) {
 	const logs = [], same = x => x, whole = Math.trunc;

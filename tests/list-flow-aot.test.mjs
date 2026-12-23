@@ -5,7 +5,7 @@ import { compileSourceArtifact } from '../compiler/index.mjs';
 import { OP } from '../compiler/opcodes.mjs';
 import { VALUE } from '../compiler/library.mjs';
 import { instructionOffset } from './package-sections.mjs';
-import { listProgram, nodeLogs, recordProgram } from './list-programs.mjs';
+import { callbackProgram, listProgram, nodeLogs, recordProgram } from './list-programs.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
 const fixture = `
@@ -145,7 +145,105 @@ test('an array callback runs inside its caller', () => {
 test('lists and callbacks match Node, the interpreter and LLVM', { timeout: 300_000 }, t =>
 	compareTyped(t, fixture, nodeLogs(fixture), () => {}));
 
-for (const [make, seeds] of [[listProgram, [3, 11, 29]], [recordProgram, [2, 7, 13]]]) for (const seed of seeds) {
+// The verifier follows both ends of a finally and the exit of an endless
+// loop. The result of the callback must have a value on each such path.
+const exits = `
+function doubled(v: i32[]): i32[] { return v.map(x => { try { if (x === 2) return 50; } finally { log += 'f'; } return x; }); }
+function stepped(v: i32[]): i32[] { return v.map(x => { let n = x; while (true) { n += 3; if (n > 9) return n; } }); }
+function nested(v: i32[]): i32[] {
+	return v.map(x => {
+		try {
+			try { if (x === 1) return x * 7; if (x === 2) throw new Error('two'); }
+			finally { log += 'i'; if (x === 3) return 33; }
+		} catch (error) { log += error.message; return 22; }
+		finally { log += 'o'; }
+		return x;
+	});
+}
+function kept(v: i32[]): i32[] { return v.filter(x => { let n = x; do { n += 3; if (n > 9) return n === 10; } while (true); }); }
+function found(v: i32[]): i32 { return v.find(x => { for (const y of v) { try { if (y === 2) return x === y; } finally { log += y; } } return false; }) ?? -1; }
+function placed(v: string[]): i32 { return v.findIndex(x => { for (;;) { try { return x === 'c'; } finally { log += x; } } }); }
+function any(v: i32[]): boolean { return v.some(x => { if (true) return x > 2; }); }
+function all(v: i32[]): boolean { return v.every(x => { outer: while (true) { for (const y of v) { if (y > x) continue outer; if (y === x) return x < 3; } } }); }
+function folded(v: i32[]): i32 { return v.reduce((a, x) => { try { if (x === 2) return a * 5; } finally { log += a; } return a + x; }); }
+function joined(v: string[]): string { return v.reduce((a, x) => { switch (x) { case 'b': try { return a; } finally { log += '!'; } default: return a + x; } }, '<'); }
+let log = '';
+const v: i32[] = [1, 2, 3, 4], s = ['a', 'b', 'c'];
+console.log(doubled(v).join(), stepped(v).join(), nested(v).join(), kept(v).join(), log); log = '';
+console.log(found(v), placed(s), any(v), all(v), folded(v), joined(s), log);
+`;
+const generated = `
+function* upto(n: i32): Generator<i32, void, void> { try { for (let i: i32 = 0; i < n; i++) yield i; } finally { log += 'u'; } }
+let log = '';
+const v: i32[] = [1, 2, 3];
+console.log(v.map(x => { for (const y of upto(9)) { if (y > x) return y * 2; } return x; }).join(),
+	v.filter(x => { for (const y of upto(9)) { try { if (y > x) return y > 2; } finally { log += y; } } return false; }).join(),
+	v.find(x => { for (const y of upto(2)) if (y === x) return true; return false; }),
+	v.some(x => { for (const y of upto(3)) { if (y === 2) return x === y; } return false; }),
+	v.reduce((a, x) => { for (const y of upto(4)) if (y === x) return a + y; return a; }, 10), log);
+`;
+for (const [name, source] of [['a finally or an endless loop', exits], ['a generator loop', generated]]) {
+	test(`a callback inside its caller returns out of ${name}`, { timeout: 300_000 }, t =>
+		compareTyped(t, source, nodeLogs(source), () => {}));
+}
+
+// A map leaves a hole where its callback removed an element. Every callback
+// method except find and findIndex skips it, inlined or not.
+const holes = `
+function short(): string[] { const v = ['a', 'b', 'c']; return v.map((x, i) => { if (i === 0) v.pop(); return x + 1; }); }
+function count(v: string[]): i32 { let n: i32 = 0; v.forEach(x => { n++; }); return n; }
+class Queue {
+	private readonly items: i32[] = [4, 5, 6];
+	private take(x: i32): i32 { this.items.pop(); return x; }
+	all(): i32[] { return this.items.map(x => this.take(x)); }
+}
+const w = short();
+function add(x: string): void { named++; }
+let named: i32 = 0; w.forEach(add);
+console.log(w.length, count(w), count(['x']), named);
+console.log(w.filter(x => x !== 'q').length, w.some(x => { return x.length === 0; }), w.every(x => { return x.length === 2; }), w.reduce((a, x) => { return a + x; }, '<'));
+console.log(count(w.map(x => x + '!')), w.map(x => x.length).reduce((a, x) => a + x), count(w.slice(1)), w.findIndex(x => { return x === undefined; }));
+const items = new Queue().all(), more = items.map(x => x * 2);
+let sum: i32 = 0; items.forEach(x => { sum += x; }); more.forEach(x => { sum += x; });
+console.log(items.length, more.length, sum, items.reduce((a, x) => a + x));
+// The first element that exists starts a reduction without a seed.
+w.shift(); w.push('z'); w.shift(); console.log(w.length, w.reduce((a, x) => a + x));
+w.pop(); try { w.reduce((a, x) => a + x); } catch (error) { console.log(error.message); }
+// A stored undefined is an element. The loop does not tell it from a hole.
+const u: (string | undefined)[] = ['a', undefined, 'c'], k = u.map((x, i) => { if (i === 0) u.pop(); return x; });
+let seen: i32 = 0; k.forEach(x => { seen++; }); for (const x of k) seen += x === undefined ? 10 : 100;
+console.log(k.length, seen);
+const open = JSON.parse<i32[]>('[1,2,3]'), held = open.map((x, i) => { if (i === 0) open.pop(); return x; });
+let total: i32 = 0; held.forEach(x => { total += x; }); console.log(held.length, total, held.reduce((a, x) => a + x));
+`;
+test('array callbacks skip the holes that a map leaves', { timeout: 300_000 }, t =>
+	compareTyped(t, holes, nodeLogs(holes), () => {}));
+
+test('only an array that can have a hole is tested for one', () => {
+	const tests = source => value(operations(source), VALUE.HAS);
+	const each = 'let n: i32 = 0; w.forEach(x => { n++; }); console.log(n);';
+	assert.equal(tests(`const v = ['a', 'b']; const w = v.map(x => { return x + 1; }); ${each}`), 0);
+	assert.equal(tests(`const v: i32[] = [1, 2]; v.pop(); const w = v.map(x => x + v.length); ${each}`), 0);
+	assert.equal(tests(`const v = ['a', 'b']; v.pop(); const w = v.filter(x => { v.pop(); return x !== 'a'; }); ${each}`), 0);
+	assert.equal(tests(`const v = ['a', 'b']; const w = v.map(x => { v.pop(); return x; }); ${each}`), 1);
+	assert.equal(tests(`const v = ['a', 'b']; const w = v.map(x => { v.pop(); return x; }).slice(1); ${each}`), 1);
+	// The hole of one array reaches every array made from it.
+	assert.equal(tests(`const v = ['a', 'b']; const m = v.map(x => { v.pop(); return x; }), w = m.map(x => x.length); ${each}`), 2);
+});
+
+// The loop reads v[i], which has no value of the element type to return.
+// A program with a generator tests for an own iterator first.
+for (const [name, generator] of [['', ''], [' beside a generator', 'function* one(): Generator<i32, void, void> { yield 1; } for (const x of one()) n += x - 1;']]) {
+	test(`a loop over a hole${name} traps where the element type excludes undefined`, { timeout: 300_000 }, t =>
+		compareTyped(t, `const v = ['a', 'b', 'c']; const w = v.map((x, i) => { if (i === 0) v.pop(); return x; });
+			let n: i32 = 0; w.forEach(x => { n++; }); ${generator} console.log(w.length, n);
+			const u: (string | undefined)[] = ['a', 'b'], k = u.map(x => { u.pop(); return x; });
+			for (const x of k) console.log(x ?? 'none');
+			try { for (const x of w) console.log(x); } catch (error) { console.log('caught'); }`,
+		['3 2', 'a', 'none', 'a', 'b'], () => {}, 'panic: index 2.0 outside sequence of length 3'));
+}
+
+for (const [make, seeds] of [[listProgram, [3, 11, 29]], [recordProgram, [2, 7, 13]], [callbackProgram, [1, 10, 13]]]) for (const seed of seeds) {
 	test(`${make.name} ${seed} matches Node, the interpreter and LLVM`, { timeout: 300_000 }, t => {
 		const source = make(seed);
 		return compareTyped(t, source, nodeLogs(source), () => {});

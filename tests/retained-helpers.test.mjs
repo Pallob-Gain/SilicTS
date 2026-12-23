@@ -128,7 +128,7 @@ test('an integer annotation alone cannot justify a store through a retained para
 	function supply():int {console.log('effect');return 4;}
 	` + updating.replace('advance(x,4)', 'advance(x,supply())'), ['effect','effect','158 10 11']);
 	assert.ok(names.some(name => name.includes('_definition')));
-	assert.equal(count('run', OP.VALUE_OP, VALUE.CLASS_TAG), 0);
+	assert.equal(count('advance', OP.CALL), 2);
 	assert.equal(count('advance', OP.FIELD_SET, 6), 0);
 });
 
@@ -268,7 +268,8 @@ test('a conditional external input blocks specialization of the entire retained 
 	run(true,new Remote(5,'outside'));run(false,new Remote(5,'outside'));
 	`, ['30','43']);
 	assert.ok(names.some(name => name.includes('_definition')));
-	assert.equal(count('run', OP.VALUE_OP, VALUE.CLASS_TAG), 0);
+	assert.equal(count('score', OP.VALUE_OP, VALUE.CLASS_TAG), 0);
+	assert.equal(count('score', OP.INVOKE_METHOD), 1);
 });
 
 test('an additional independent caller keeps the shared method table', async t => {
@@ -283,7 +284,8 @@ test('an additional independent caller keeps the shared method table', async t =
 	run(); console.log(score(new Remote(5,'outside')));
 	`, ['123','120']);
 	assert.ok(names.some(name => name.includes('_definition')));
-	assert.equal(count('run', OP.VALUE_OP, VALUE.CLASS_TAG), 0);
+	assert.equal(count('score', OP.VALUE_OP, VALUE.CLASS_TAG), 0);
+	assert.equal(count('score', OP.INVOKE_METHOD), 1);
 });
 
 test('capturing a helper alias keeps the prototype and observes later mutations', async t => {
@@ -300,5 +302,5 @@ test('capturing a helper alias keeps the prototype and observes later mutations'
 	run();
 	`, ['8 true','20 true']);
 	assert.ok(names.some(name => name.includes('_definition')));
-	assert.equal(count('run', OP.VALUE_OP, VALUE.CLASS_TAG), 0);
+	assert.equal(count('run', OP.FIELD_SET), 0);
 });
