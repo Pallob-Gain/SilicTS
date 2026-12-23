@@ -116,11 +116,11 @@ test('a const assertion keeps its slots and reads them as one list when they agr
 	console.log(l.at(1)! / 4, l.map(x => x / 2).join());
 	for (const [a, b] of [[5, 6], [7, 8]] as const) console.log(a / 2, b / 4);
 	// A constant that is added has the type of the list.
-	const copy = t.slice(), whole = [1.0, 2.0] as const, reals = whole.slice(), items = new Set(t);
-	copy.push(5); copy.unshift(t[1]); reals.push(1); items.add(5);
+	const copy = t.slice(), whole = [12.0, 13.0] as const, reals = whole.slice(), items = new Set(t);
+	copy.push(5); copy.unshift(t[1]); reals.push(13); items.add(5);
 	for (const x of t) copy.push(x);
-	console.log(copy.join(), copy[3] / 2, copy[0] / 4, reals[2] / 2, items.size);
-`, ['1 2.75 2,3 1', '5 1 true 1', '2 1', '2', '3', '2000000000 0', '1 3', '0 0,1', '2 1', '3 2', '6,5,6,5,5,6 2 1 0.5 2'], () => {}));
+	console.log(copy.join(), copy[3] / 2, copy[0] / 4, reals[2] / 4, items.size);
+`, ['1 2.75 2,3 1', '5 1 true 1', '2 1', '2', '3', '2000000000 0', '1 3', '0 0,1', '2 1', '3 2', '6,5,6,5,5,6 2 1 3.25 2'], () => {}));
 
 test('nested literals in collections, generic calls and loops keep the width of their values', t => compareTyped(t, `
 	const n: i32 = 9;
