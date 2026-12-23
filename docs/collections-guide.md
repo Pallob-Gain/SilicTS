@@ -84,10 +84,16 @@ console.log(largest(input.all()), largest([3, 9, 4])); // 7 9
 
 All places that can hold the same list form one set. Every literal and result
 that can reach the set must have elements of one numeric type, and every use in
-it must be a supported operation. One other use keeps ordinary storage for the
-whole set. Such uses include `JSON.stringify` and `JSON.parse`, spread, a cast,
-a call whose target is not known, and native or worker calls. Typed arrays,
-`PackedArray` and `Buffer` have their own representations.
+it must be a supported operation. A spread into a numeric array literal, such as
+`[...list, 2]`, or into numeric rest arguments copies the elements, so the
+source stays compact. The new array of the literal is a list of its own, with
+its own proof.
+
+One other use keeps ordinary storage for the whole set. Such uses include
+`JSON.stringify` and `JSON.parse`, `join`, `slice`, array destructuring, storage
+in a `Map` or `Set`, a call whose target is not known, and native or worker
+calls. A literal that spreads a `Set` or another iterable also makes an ordinary
+array. Typed arrays, `PackedArray` and `Buffer` have their own representations.
 
 Lists of records use the same analysis. If all object literals that can reach
 the set have the same scalar fields in the same order, the records keep one
