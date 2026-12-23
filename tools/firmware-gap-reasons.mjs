@@ -83,7 +83,8 @@ const rules = [
 	[/^seq_(?:(?:get|at|op)(?:_scalar)?|get_open)$/, (dst, receiver) => ({ layout: [receiver], read: true })],
 	[/^(?:seq_set|seq_push_bits)$/, receiver => ({ layout: [receiver] })],
 	[/^(?:sequence_read|view_read|dataview_get)(?:_number)?$/, receiver => ({ layout: [receiver] })],
-	[/^(?:buffer_op|buffer_get_scalar)$/, (dst, selector, c) => newBuffer.has(selector) ? { reason: 'allocates' } : { layout: [slot(c)] }],
+	// Buffer.byteLength (19) also takes text.
+	[/^(?:buffer_op|buffer_get_scalar)$/, (dst, selector, c) => newBuffer.has(selector) ? { reason: 'allocates' } : { layout: [slot(c)], read: selector === 19 }],
 	[/^(?:view_\w+|dataview_\w+|machine_length_scalar|buffer_\w+|number_pop_or(?:_scalar)?)$/, (dst, c) => ({ layout: [slot(c)] })],
 	[/^cursor_window$/, slots => ({ layout: [slot(slots)] })],
 	[/^cursor_numbers$/, slots => ({ layout: [bits(slots, 0, 0xff)] })],

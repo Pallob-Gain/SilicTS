@@ -145,6 +145,10 @@ test('a remaining helper call is explained by proven register facts, never by it
 	assert.equal(why('field_get', 1, 2, 4), 'ownership');
 	assert.equal(why('field_get', 3, 2, 4), 'unproven-kind r3');
 	assert.equal(why('field_set', 1, 2, 4), 'ownership');
+	// Buffer.byteLength counts the bytes of a text or a view.
+	assert.equal(why('buffer_op', 0, 19, 2 << 16 | 1), 'text');
+	assert.equal(why('buffer_op', 0, 19, 2 << 16 | 3), 'unproven-layout r3');
+	assert.equal(why('buffer_op', 0, 20, 1 << 16 | 1), undefined);
 	assert.equal(why('field_set', 2, 3, 4), 'unproven-layout r3');
 	assert.equal(why('property_get', 3, 1 << 16 | 2, 0), 'unproven-kind r3');
 	assert.equal(why('property_get', 1, 1 << 16 | 3, 0), 'unproven-layout r3');
