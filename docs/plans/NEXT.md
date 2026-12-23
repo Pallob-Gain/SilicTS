@@ -34,12 +34,15 @@ a fix pass before it merges into `dev_claude`.
 | `claude/ng-text` | NG5 | Merged: characters and text loops without runtime calls, integer sine |
 | `claude/ng-features` | NG10 | Merged: firmware feature selections that did not compile |
 | `claude/ng-lists`, `claude/ng-fields` | NG2, NG6, NG7 | Merged: lists as parameters, class fields, small methods and shared variables. |
-| `claude/ng-language` | N1 | Merged: JavaScript numbers, Map entries, mixed unions, numeric SSR children. The findings of the last review are being fixed on `claude/ng-rules` |
+| `claude/ng-language` | N1 | Merged: JavaScript numbers, Map entries, mixed unions, numeric SSR children. Later findings are fixed on `claude/ng-rules` |
 | `claude/ng-patterns` | N1 | Merged: exact kinds of literals and destructured built-in values |
 | `claude/ng-rows` | NG2, NG7, NG10 | Merged: lists of records and optional values, `push`, `splice` without a count, scalar copies in functions that suspend |
 | `claude/ng-strings` | NG5, NG7 | Merged: short string searches and the in-place check of untyped numbers |
 | `claude/ng-results` | NG7, NG10 | Merged: the field fixes, exact results of runtime calls in native code, a smaller step from record to record, native `case` labels |
-| `claude/ng-rules` | N1 | In work: seven findings of the number-rule review |
+| `claude/late-fixes`, `claude/ng-checked` | NG3, NG10 | Merged: checked divisions in place, tests of a value after a call (`compiler/narrowing.mjs`), releases of expanded methods |
+| `claude/ng-constructors` | NG4, NG6 | Merged: direct fields for constructed objects across the program |
+| `claude/ng-rules` | N1 | First seven findings merged. The findings of the check that followed are in work |
+| `claude/growth-candidate`, `claude/growth-control` | NG2 | Measurement only: table growth on and off. Never merge them |
 
 **Ordinary code was slow.** The pinned suites keep every list and object inside one
 function. There the compiler proves the most. In the board simulator the same loops
