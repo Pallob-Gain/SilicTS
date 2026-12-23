@@ -22,6 +22,7 @@ mod polls;
 mod resume_slots;
 mod spills;
 mod cells;
+pub(crate) use cells::empty as empty_variable;
 mod states;
 mod stack_pair;
 mod rows;

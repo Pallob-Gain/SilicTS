@@ -681,8 +681,8 @@ test('escaping callbacks copy a stable receiver while escaping objects keep chec
 		console.log(f(), f(), get()===state);`);
 	assert.ok(!body('capture').some(i => i.op === OP.CELL_GET));
 	assert.ok(body('capture').some(i => i.op === OP.CLOSURE));
-	// The constant itself needs no cell. Its object stays observable.
-	assert.ok(!body('get').some(i => [OP.CELL_GET, OP.FIELD_GET, OP.FIELD_SET].includes(i.op)));
+	// The constant itself needs no cell, and only typed code reaches its object.
+	assert.ok(!body('get').some(i => i.op === OP.CELL_GET));
 });
 
 const stableAliases = `

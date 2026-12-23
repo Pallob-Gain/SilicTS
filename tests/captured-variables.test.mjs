@@ -78,6 +78,25 @@ function model(source) {
 	return logs;
 }
 
+test('a general read finds the type of a variable whose first write was native', { timeout: 600000 }, t => {
+	// The operand of each addition shares its register with values of other
+	// types, so the read goes through the runtime.
+	const kinds = [['i32', '0', '1'], ['u8', '0', '1'], ['i64', '0', '1'], ['f32', '0.5', '0.25'], ['f64', '0.5', '0.25'], ['boolean', 'shared0 > 90', '']];
+	const parts = kinds.map(([kind, first, step], k) => `
+		let shared${k}: ${kind} = ${first};
+		class Item${k} {
+			constructor(public id: i32, public label: string = 'none') {
+				${step ? `shared${k} += ${step};` : `shared${k} = !shared${k};`}
+				if (id < 0) throw new Error('rejected' + ${k});
+			}
+		}
+		const first${k} = new Item${k}(1), second${k} = new Item${k}(2, 'given');
+		try { new Item${k}(-1); } catch (error) { console.log(error.message); }
+		console.log(shared${k}, first${k}.label, second${k}.label);`);
+	const last = ['3', '3', '3', '1.25', '1.25', 'true'];
+	return compareTyped(t, parts.join(''), kinds.flatMap((_, k) => [`rejected${k}`, `${last[k]} none given`]), () => {});
+});
+
 test('loops use shared scalars without runtime calls', { timeout: 600000 }, t => {
 	const source = `
 		let total = 0, scale: f32 = 1, on = false, wide: f64 = 0.5, small: u8 = 3, long: i64 = 1;

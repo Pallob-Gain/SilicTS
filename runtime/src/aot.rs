@@ -2654,6 +2654,19 @@ pub const MOVE_LAST_STRING: usize = 1;
 pub const MOVE_LAST_LEAF: usize = 2;
 /// The source is dead at the successor. Transfer ownership and its charge.
 pub const MOVE_OWNED: usize = 3;
+/// What CELL stores for a variable without a value. The operand is private to
+/// native code, like that of MOVE: a package keeps zero. Native code passes the
+/// slot tag that all writes of a closed variable share. Its first direct write
+/// then stores the payload alone, and every later helper finds a whole value.
+/// The checked host loader proves that no access precedes that write.
+pub(crate) fn empty_variable(tag: usize) -> super::Value {
+    match tag {
+        0 => super::Value::Uninitialized,
+        1 => super::Value::Number(0.0),
+        2 => super::Value::Bool(false),
+        tag => super::Value::primitive(super::primitives::Primitive { kind: (tag - 5) as u8, bits: 0 }),
+    }
+}
 /// Marks a JSON destination that includes the owned MOVE at the next PC.
 /// Bits 15-0 name its destination, bits 30-16 its source.
 pub const JSON_MOVES: usize = 1 << 31;
