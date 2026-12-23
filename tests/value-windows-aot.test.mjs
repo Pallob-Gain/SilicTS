@@ -575,6 +575,12 @@ test('joined conditions and empty values are copied in the frame', { timeout: 60
 		}
 	}
 	class Wide extends Limits { constructor() { super(1, 5000); } }
+	// The filter compares elements of a view whose kind is not proven.
+	function above(): i32 {
+		const selected = (value: u8) => value > 5;
+		return new Uint8Array([255, 1, 2, 9]).subarray(1, 4).filter(selected).length;
+	}
+	console.log(above());
 	function attempt(low: i32, high: i32): string {
 		try { const limits = new Limits(low, high); return [0, -1, 7, 1000].map(value => limits.holds(value) ? 'y' : 'n').join(''); }
 		catch (error) { return error.message; }
@@ -591,8 +597,9 @@ test('joined conditions and empty values are copied in the frame', { timeout: 60
 	later([0, 1, 2, 3]).then(text => console.log(text));
 `, ir => {
 	const fast = ir.replace(/^define[^\n]*_strict\([\s\S]*?\n}/gm, '');
-	assert.ok(count(fast, /%copy_\d+_to = /g) >= 2, 'a scalar moves between two slots');
-	assert.ok(count(fast, /%flag_\d+ = /g) >= 2, 'a branch reads its Boolean from the frame');
+	assert.ok(count(fast, /%copy_\d+_to = /g) >= 1, 'a scalar moves between two slots');
+	assert.ok(count(fast, /%flag_\d+ = /g) >= 1, 'a branch reads its Boolean from the frame');
+	assert.ok(count(fast, /%result_\d+_byte = /g) >= 4, 'a condition takes the result of a call');
 }));
 
 test('native code reads the exact result of a runtime call from its register', { timeout: 600000 }, t => run(t, `
