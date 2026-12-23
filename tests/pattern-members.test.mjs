@@ -106,6 +106,37 @@ test('nested patterns read every iterable and convert each number to its target'
 	const { buffer: { byteLength } } = new Uint8Array(4); console.log(byteLength / 3);
 `, ['k 2', 'k 0.5', 'k 2', 'a 0.375', 'b 2', '0 0.375', '0.375', '0.5', '0.25', '0.5', '2', '3', '2', '0 abc 2', '1'], () => {}));
 
+test('an inferred accumulator reads a pattern slot with the width of its source', t => compareTyped(t, { source: `
+	import { size } from './size.js';
+	const wide: i64 = 5000000001, byte: u8 = 5, on = byte > 4;
+	class Item { n = 5; w = wide; static s = 6; get g() { return 7; } constructor(readonly p = 8) {} }
+	class Child extends Item {}
+	function area(): i32 { const { w, h } = { w: 3, h: 4 }; let s = 0; s += w * h; return s; }
+	const [a, b] = [1, 0.5], [x, { y: [z] }] = [wide, { y: [byte] }], { w } = on ? { w: 3 } : { w: 5 }, { w: c } = { w: 3 } as const;
+	const { n, w: long, g, p } = new Item(), { s } = Item, { n: inner } = new Child(), { w: width, h: height } = size, { 0: first } = [9, 4];
+	let ints = 0, longs = 0, real = 0.5, member = 0, result = 0;
+	ints += a + z + w + c + n + g + p + s + inner; longs += x + long; real += b;
+	({ n: member } = new Item()); result += width * height + first;
+	console.log(area() / 5, ints / 2, longs / 4, real, member / 2, result / 2);
+	console.log(n / 2, g / 2, p / 3, s / 4, inner / 2, long / 2);
+`, files: { 'size.ts': 'export const size = { w: 3, h: 4 } as const;' } }, ['2 21 2500000000 1 2 10', '2 3 2 1 2 2500000000'], () => {}));
+
+test('a parameter pattern has the slots that its defaults declare', t => compareTyped(t, `
+	const count: i64 = 7, on = count > 1;
+	function area({ w, h } = { w: 3, h: 4 }) { return w * h; }
+	function mix([a, b] = [3, 0.5]) { return a / 2 + b; }
+	function part({ w = 1, h = 2 } = {}): i32 { return w * h; }
+	function deep({ a: { w }, l: [x] } = { a: { w: 3 }, l: [count] }) { return w / 2 + x / 2; }
+	function either({ w } = on ? { w: 3 } : { w: 5 }) { return w / 2; }
+	class Box { constructor({ w } = { w: 3 }) { console.log(w / 2); } size([w] = [3]): i32 { return w / 2; } }
+	let sum = 0;
+	const add = ([a, b] = [1, 2]): void => { sum += a * b; };
+	add(); add([3, 4]);
+	console.log(area() / 5, area({ w: 1, h: 2 }) / 4, mix(), mix([5, 1]), part(), part({ w: 5 }));
+	console.log(deep(), deep({ a: { w: 5 }, l: [9] }), either(), either({ w: 5 }), sum / 4);
+	console.log(new Box().size(), new Box({ w: 5 }).size([5]));
+`, ['2 0 1.5 3 2 10', '4 6 1 2 3', '1', '2', '1 2'], () => {}));
+
 test('a catch clause can destructure the caught error', t => compareTyped(t, `
 	let saved = (): string => 'x';
 	try { throw new Error('bad'); } catch ({ message, name }) { console.log(message, name, message.length); saved = () => message; }

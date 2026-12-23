@@ -12,7 +12,7 @@ import { freshWidths, isMixed, joinWidths, projectedArgument } from './numeric-c
 import { commonType, constantType, defaultType, isFloat, resultType, underlyingType } from './numeric-rules.mjs';
 import { contextualType, targetType } from './contextual-types.mjs';
 import { presentType } from './optional-types.mjs';
-import { elementType } from './pattern-members.mjs';
+import { elementType, isInferredField } from './pattern-members.mjs';
 import { isCounting, isScriptRead } from './script-numbers.mjs';
 
 const arithmetic = new Set(['+', '-', '*', '/', '%', '**', '<<', '>>', '>>>', '|', '&', '^']);
@@ -41,7 +41,13 @@ export function machineExpressions(validator, declarations, options) {
 	const appliedLists = new Set(), indirectArguments = new Map(), scriptValues = new Set(), scriptUpdates = new Map();
 	const inferredCallbackResults = new WeakMap(), exactCalls = new Map(), structuredCalls = new Set();
 	// The write solver asks for widths before the declarations below run.
+	// Keep every value that a width rule can read above the solver.
 	let asserted;
+	const resolving = new Set(), rowKinds = new Map(), projected = new Map();
+	// Callbacks whose result type comes only from an integer constant. A
+	// fraction that they return is a floating write to that constant's slot.
+	const seeded = new Set();
+	const byteView = /^(?:Uint(?:8|16|32)|Int(?:8|16|32)|Packed)Array$/;
 	const results = new Map(), contexts = new Map(), arrayKinds = new Map(), inProgress = new Set();
 	let solved = false;
 	const typeAt = node => presentType(checker, node);
@@ -532,7 +538,6 @@ export function machineExpressions(validator, declarations, options) {
 		const name = decl.name ?? (ts.isBinaryExpression(decl) ? decl.left : undefined);
 		return name && !ts.isComputedPropertyName(name) ? scriptWidth(typeAt(name)) : undefined;
 	}
-	const resolving = new Set();
 	function binding(decl) {
 		if (!decl) return;
 		if (bindings.has(decl)) return bindings.get(decl);
@@ -631,6 +636,11 @@ export function machineExpressions(validator, declarations, options) {
 				const width = annotated(checker.getNonNullableType(checker.getTypeOfSymbol(member)));
 				if (width) return width;
 			}
+			// const { count } = counter reads the field like counter.count.
+			if (source && isInferredField(source)) {
+				const width = binding(source);
+				if (width) return width;
+			}
 		}
 		if (ts.isBindingElement(decl) && !decl.dotDotDotToken && ts.isArrayBindingPattern(decl.parent)) {
 			const index = decl.parent.elements.indexOf(decl), holder = decl.parent.parent;
@@ -725,7 +735,6 @@ export function machineExpressions(validator, declarations, options) {
 	}
 	// JavaScript stores a number in an integer view modulo its width. TS
 	// source follows the assignment rule of the language and saturates.
-	const byteView = /^(?:Uint(?:8|16|32)|Int(?:8|16|32)|Packed)Array$/;
 	function modular(node, owner) {
 		if (!js(node)) return;
 		const symbol = checker.getNonNullableType(typeAt(owner)).getSymbol();
@@ -776,7 +785,7 @@ export function machineExpressions(validator, declarations, options) {
 		const field = owner && key !== undefined && checker.getPropertyOfType(checker.getNonNullableType(owner), key)?.valueDeclaration;
 		return field && !ts.isFunctionLike(field) ? declared(field) : undefined;
 	}
-	const mixes = type => type.isUnion() && type.types.some(t => !numeric(t) && !types.nativeKind(t));
+	function mixes(type) { return type.isUnion() && type.types.some(t => !numeric(t) && !types.nativeKind(t)); }
 	// rows finds the width of a slot in the values of a loop, where no
 	// single expression supplies the pattern.
 	function patternPlan(target, receiver, type, entry, rows, path = []) {
@@ -934,7 +943,6 @@ export function machineExpressions(validator, declarations, options) {
 	// For an inferred matrix, TS presents each row as number[] even when
 	// every fresh literal row stores i32. Follow a const binding only when
 	// the matrix itself is consumed exclusively by for-of statements.
-	const rowKinds = new Map();
 	function rowElement(declaration) {
 		if (!declaration || !ts.isVariableDeclaration(declaration) || declaration.type ||
 			!(declaration.parent.flags & ts.NodeFlags.Const) || !ts.isForOfStatement(declaration.parent.parent)) return;
@@ -959,7 +967,7 @@ export function machineExpressions(validator, declarations, options) {
 		rowKinds.set(declaration, kind);
 		return kind;
 	}
-	const isLiteral = node => ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node);
+	function isLiteral(node) { return ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node); }
 	// A pattern hides that TypeScript made the tuple of a const assertion.
 	function isConst(node) {
 		if (typeAt(node).target?.readonly) return true;
@@ -967,10 +975,12 @@ export function machineExpressions(validator, declarations, options) {
 		return ts.isAsExpression(node.parent) && ts.isConstTypeReference(node.parent.type) ||
 			ts.isArrayLiteralExpression(node.parent) && isConst(node.parent);
 	}
-	const assigns = node => ts.isBinaryExpression(node) && !js(node) && !pattern(node.left) &&
-		['=', '??=', '||=', '&&='].includes(ts.tokenToString(node.operatorToken.kind));
+	function assigns(node) {
+		return ts.isBinaryExpression(node) && !js(node) && !pattern(node.left) &&
+			['=', '??=', '||=', '&&='].includes(ts.tokenToString(node.operatorToken.kind));
+	}
 	// (list = [1, 2]).at(-1) reads the new literal that it has just stored.
-	const isFresh = node => isLiteral(node) || assigns(node) && alternatives(node.right).some(isFresh);
+	function isFresh(node) { return isLiteral(node) || assigns(node) && alternatives(node.right).some(isFresh); }
 	// The values that a?b:c, a??b, a||b or a&&b can have.
 	function alternatives(node) {
 		node = unwrap(node);
@@ -1195,11 +1205,7 @@ export function machineExpressions(validator, declarations, options) {
 		const found = widths.get(JSON.stringify(path));
 		return found && joinWidths(found, pointer);
 	}
-	// Callbacks whose result type comes only from an integer constant. A
-	// fraction that they return is a floating write to that constant's slot.
-	const seeded = new Set();
 	const signatureTools = { constructorProjections: options.constructorProjections, contextOf, entryWidths, mixedWidth, seeded, checker, annotated, builtins, term, arrayElement, indexType, pointer, report, symbolOf, seeds, contexts, projectedMember, returns, binding };
-	const projected = new Map();
 	function projectedMember(node, member) {
 		const seen = new Set();
 		for (;;) {
@@ -2189,6 +2195,7 @@ export function machineExpressions(validator, declarations, options) {
 	}
 	function declareLiteral(node) {
 		if (!options.constructorProjections || node.type || js(node) || node.asteriskToken) return;
+		if (ts.isParameter(node) && ts.isBindingPattern(node.name)) return declareInput(node);
 		const fn = ts.isFunctionLike(node), values = fn ? node.body && !contextOf(node) ? numericReturns(node.body) : [] :
 			node.initializer && (!ts.isBindingPattern(node.name) || !lacksDefault(node.name, node.initializer) &&
 				(alternatives(node.initializer).length > 1 || holdsLiteral(node.initializer))) ? [node.initializer] : [];
@@ -2199,6 +2206,22 @@ export function machineExpressions(validator, declarations, options) {
 			checker.getTypeAtLocation(ts.isBindingPattern(node.name) ? node.initializer : ts.isIdentifier(node.name) ? node.name : node);
 		const settled = async ? checker.getPromisedTypeOfPromise(result) : undefined;
 		projectLiteral(node, literal ? values : [], settled ?? result, settles, settled);
+	}
+	// function f({ w, h = 1 } = { w: 3 }) declares w and h by its defaults, for
+	// every caller. A new literal of a call converts to these slots.
+	function declareInput(node) {
+		if (!node.initializer || !alternatives(node.initializer).some(isFresh) || contextOf(node.initializer) || contextOf(node.parent)) return;
+		const widths = new Map(), names = new Map(), sources = [], tools = { checker, term, annotated, sources, written: literalSlot };
+		const defaults = (name, path) => name.elements.every((item, i) => {
+			if (ts.isOmittedExpression(item)) return true;
+			const key = ts.isArrayBindingPattern(name) ? i : patternKey(item.propertyName ?? item.name);
+			return key !== undefined && !item.dotDotDotToken && (!item.initializer || freshWidths(item.initializer, widths, tools, [...path, key])) &&
+				(!ts.isBindingPattern(item.name) || defaults(item.name, [...path, key]));
+		});
+		if (!freshWidths(node.initializer, widths, tools) || !defaults(node.name, [])) return;
+		if ([...widths.values()].every(items => items.every(item => item === 'f64'))) return;
+		const text = projectedArgument(checker.getTypeAtLocation(node), widths, { checker, annotated, pointer, exact: true, names });
+		if (text) inferredLiterals.set(node, { sources, values: [node.initializer], projection: { argumentsText: text, names } });
 	}
 	// const [count, list] = [1, [2, 3]] copies the reference of a new list.
 	function holdsLiteral(value) {

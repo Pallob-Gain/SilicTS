@@ -1,6 +1,7 @@
 // SilicTS members read by destructuring patterns. Project license not selected.
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
+import { contextualType } from './contextual-types.mjs';
 
 const isLiteral = node => ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node);
 
@@ -15,6 +16,35 @@ export function memberName(checker, name) {
 	if (!ts.isComputedPropertyName(name)) return name.text;
 	const key = checker.getTypeAtLocation(name.expression);
 	return key.isStringLiteral() || key.isNumberLiteral() ? String(key.value) : undefined;
+}
+
+/** The value that a slot of a binding pattern takes: an expression of a new
+ * literal, or the name of a field that a class declares without a type. */
+export function slotSource(checker, slot) {
+	if (!ts.isBindingElement(slot) || slot.dotDotDotToken) return;
+	const pattern = slot.parent, holder = pattern.parent;
+	const name = ts.isArrayBindingPattern(pattern) ? String(pattern.elements.indexOf(slot)) : memberName(checker, slot.propertyName ?? slot.name);
+	if (/^\d+$/.test(name)) {
+		const list = ts.isBindingElement(holder) ? slotSource(checker, holder) : !holder.type && holder.initializer;
+		const literal = list && constValue(list), item = literal && ts.isArrayLiteralExpression(literal) &&
+			!literal.elements.some(ts.isSpreadElement) && literal.elements[name];
+		return item && !ts.isOmittedExpression(item) ? item : undefined;
+	}
+	const owner = checker.getNonNullableType(checker.getTypeAtLocation(pattern));
+	const field = name !== undefined && checker.getPropertyOfType(owner, name)?.valueDeclaration;
+	if (!field || field.flags & ts.NodeFlags.JavaScriptFile) return;
+	if (isInferredField(field)) return field.name;
+	if (contextualType(checker, field.parent)) return;
+	return ts.isPropertyAssignment(field) ? field.initializer : ts.isShorthandPropertyAssignment(field) ? field.name : undefined;
+}
+
+/** A field, a getter or a constructor property without a written type. */
+export const isInferredField = node => !node.type && ts.isIdentifier(node.name ?? node) &&
+	(ts.isPropertyDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isParameter(node));
+
+function constValue(node) {
+	while (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) && ts.isConstTypeReference(node.type)) node = node.expression;
+	return node;
 }
 
 // [{ size }] = sets reads its pattern from an element of any iterable.
