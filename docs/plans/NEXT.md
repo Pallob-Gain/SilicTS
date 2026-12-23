@@ -14,7 +14,7 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 local and unpushed. It completes the remaining NG and N1 work.
 [changes.md](changes.md#completion-of-the-ng-stages-on-dev_claude-from-2026-12-22-utc)
 records what landed. `node tools/board-kit.mjs analyze` prints all 60 cycle limits
-for a sealed session. The baseline meets 32 of them, the finished tree 41
+for a sealed session. The baseline meets 32 of them, the finished tree 44
 ([final session](changes.md#final-es3c28p-session-2026-12-23)). The
 [status per stage](roadmap.md#measured-status-on-dev_claude-2026-12-23) is in the
 roadmap.

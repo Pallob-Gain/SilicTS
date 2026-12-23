@@ -755,6 +755,45 @@ the group is larger than 4 KiB or when the image leaves too little internal RAM.
 Applications with networking or threads start in flash.
 `--async-hot-path flash|iram` fixes the place.
 
+A second session measured the extended and async suites with this default. The
+candidate is `5c400d66a`, the control again `a4177d444`. No case is slower.
+
+| | Path in flash | Internal RAM |
+|---|---:|---:|
+| extended, candidate/control | 0.533 | 0.521 |
+| async, candidate/control | 0.599 | 0.316 |
+| all 64 cases, candidate/control | 0.439 | 0.420 |
+| all 64 cases, candidate/C | 1.76 | 1.68 |
+| all cases with the workload weights, candidate/C | 1.10 | 1.01 |
+| fixed cycle limits met | 41 of 60 | 44 of 60 |
+
+The rows for all cases take the main suite from the first session. NG4 now meets
+its four limits: the first `await` costs 4,320 cycles, a short one 360, `for await`
+1,523. The stricter limits of NG8 stay open: 1,900, 210 and 500.
+
+A build of the timers example with `--profile` needs 4,412 bytes and shows the way
+back: the builder prints the reason and links the group in flash.
+
+### Full test runs (2026-12-23)
+
+`cargo test --workspace` passes with 1,795 tests, 5 ignored. All 375 JavaScript
+test files ran on `f159a62fd`. Ten failed:
+
+- Six expected an older message or an older count of slow accesses. Each count
+  was checked against the generated code before the test changed.
+- `differential` found a missing declaration. `uvm-aot` without a target layout
+  emitted a call to a reload helper that it never declared. Firmware always passes
+  the layout and was not affected.
+- `fonts` found a message that named an internal member.
+- `numeric-editor` passes only in the main checkout, because it opens the workspace
+  of the editor.
+- `numeric-state-bindings` found a lost check. The change for numbers between tags
+  accepted a forged conditional type. The rule now reads the type of the expression
+  itself, and a new test covers numbers of every type as text.
+
+The final revision passes these files, all suites that the fixes touch and the
+`uvm-aot` tests.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and

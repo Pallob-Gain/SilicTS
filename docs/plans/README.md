@@ -195,7 +195,7 @@ See [NEXT.md](NEXT.md) for the current handoff and [the ES3C28P measurements](es
 | ESP32-S3 builder settings | main checkout | `--performance-profile speed` and `--icache` ready for manual selection | [guide](../firmware-guide.md#firmware-performance-profiles) |
 | S2d linked-image removals (size-audit mechanisms M1 to M6) | committed | Landed in `a9794e9fe` and accepted on the board. Open: M4.2 and M5.1 need a measurement. M4.3 and M6.2/M6.3 await a decision | [changes](changes.md#s2d-linked-image-removals) |
 | NG1–NG3, NG5, N1 | committed on `dev_claude` | Complete. All 28 fixed cycle limits of these stages are met. | [status per stage](roadmap.md#measured-status-on-dev_claude-2026-12-23) |
-| NG4, NG6–NG10 | committed on `dev_claude` | Implemented and faster than before in every measured case. 13 of 32 fixed cycle limits are met. The user accepts the missed ones. D7 is evaluated and stays off. | [final session](changes.md#final-es3c28p-session-2026-12-23) |
+| NG4, NG6–NG10 | committed on `dev_claude` | Implemented and faster than before in every measured case. 16 of 32 fixed cycle limits are met. The user accepts the missed ones. D7 is evaluated and stays off. | [final session](changes.md#final-es3c28p-session-2026-12-23) |
 
 The [combined workspace run and focused reruns](changes.md#combined-native-path-verification) and [paired ES3C28P measurements](es3c28p-typed-checks.md#paired-native-paths-on-es3c28p) record the current results. Live Wi-Fi behavior and audio headroom after association remain open. Use the existing baseline profile by default until the RAM threshold for automatic selection is agreed.
 
