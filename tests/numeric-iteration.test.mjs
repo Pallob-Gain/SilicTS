@@ -430,3 +430,40 @@ test('a list default and a value of another storage type are reported at the def
 	assert.throws(() => compileSource('function f(n: int): void { const { l = [0.5] } = n > 3 ? { l: [1] } : {}; console.log(String(l[0]! / 2)); } f(5);'),
 		/app\.tsx:1:40: A list default and the value that it replaces need one declared numeric type\. Declare the type/);
 });
+
+// The pattern or the loop names a list that already stores its numbers.
+test('a new container that holds or copies a bound list has its element type', t => compareTyped(t, `
+	const u: int[] = [4, 3], v: f32[] = [0.1], w: i64 = 9, wide: i64[] = [10];
+	function rows() { return [[u.length + 7], u]; }
+	class Table { rows = [[u.length + 7], u]; }
+	function list(): void {
+		const [e] = [[u.length + 7], u], [f] = rows(), [g] = new Table().rows, [, h] = [[0.3], v], held = { l: e, x: 1 }, both = [e, [23]], alias = e;
+		console.log([...e, 2][0] / 4, held.l[0] / 4, held.x, both[0][0] / 4, both[1][0] / 4, [...alias, 2][0] / 4);
+		console.log([...f, 2][0] / 4, [g, [23]][1][0] / 4, [...h, 1][0], [...h, 1][0] / 3);
+		const [first] = [w + 1, ...wide]; console.log(first / 3);
+	}
+	function loops(): void {
+		for (const e of [[0.3], v]) { const l = [...e, 1]; if (e === v) console.log(l[0], l[0] / 3); }
+		for (const [e] of [[[u.length + 7]], [u]]) { const o = { l: [...e, 6], k: [e, [7]] }; console.log(o.l[0] / 4, o.k[1][0] / 4); }
+		for (const [k, e] of new Map([['a', [0.3]], ['b', v]])) { const l = [...e, 1]; if (k === 'b') console.log(l[0], l[0] / 3); }
+		for (const [i, e] of rows().entries()) { const l = [...e, 11]; if (!i) console.log(l[0] / 4, l[1] / 4); }
+	}
+	function callbacks(): void {
+		const all: int[][] = [[9], [4]], some: f32[][] = [[0.1], [4]];
+		const ends = all.map(e => [...e, 2]), deep = all.map(e => ({ l: [...e, 2] })), small = some.map(e => [...e, 2]);
+		console.log(ends[0][0] / 4, ends[1][1] / 4, deep[1].l[0] / 4, small[0][0], small[0][0] / 3);
+		rows().forEach(e => { const o = { l: e, x: [2] }; console.log(o.l[0] / 4, o.x[0] / 4); });
+	}
+	list(); loops(); callbacks();
+`, ['2 2 1 2 5 2', '2 5 0.1 0.033333335', '3', '0.1 0.033333335', '2 1', '1 1', '0.1 0.033333335', '2 2', '2 0 1 0.1 0.033333335', '2 0', '1 0'], () => {}));
+
+test('an accumulator that a callback creates again keeps the numbers of its seed', t => compareTyped(t, `
+	const u: int[] = [9, 4], d: f64 = 0.1;
+	function fold<A>(n: int, step: (a: A) => A, seed: A): A { let a = seed; for (let i = 0; i < n; i++) a = step(a); return a; }
+	const front = u.reduce((a, e) => [e, ...a], [0.5]), back = u.reduce((a, e) => [...a, e], [23]), real = u.reduce((a, e) => [...a, e], [d]);
+	console.log(front[1] / 4.5, front[2], back[0] / 4, back[1] / 4, real[0], real[1] / 2);
+	const both = u.reduce(({ s, l }, e) => ({ s: s + e, l: [...l, e] }), { s: 11, l: [23] });
+	console.log(both.l[0] / 4, both.l[1] / 4, both.s / 4);
+	const ints = fold(2, a => [...a, 21], [23]), reals = fold(2, a => [...a, 0.5], [23]);
+	console.log(ints[0] / 4, ints[1] / 4, reals[0] / 2, reals[1]);
+`, ['2 0.5 5 2 0.1 4.5', '5 2 6', '5 5 11.5 0.5'], () => {}));

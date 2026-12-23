@@ -64,9 +64,9 @@ export function previewAssignmentKinds(program, options) {
 // Internal checker view for the source migration. Lowering still rejects
 // unimplemented machine APIs until the matching runtime is available.
 export function previewMachineTypes(program, options = {}) {
-	return withNumericConstructors(program, (checker, constructorProjections) => {
+	return withNumericConstructors(program, (checker, constructorProjections, rounds) => {
 		const validator = new SoundValidator(program, { trustedIntrinsics: options.builtins?.intrinsics, ...options }, checker);
-		return machineExpressions(validator, validator.indexWrites(), { ...options, constructorProjections });
+		return machineExpressions(validator, validator.indexWrites(), { ...options, constructorProjections, ...rounds });
 	});
 }
 

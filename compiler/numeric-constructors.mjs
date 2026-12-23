@@ -1,15 +1,20 @@
 // SilicTS generic class inference for the numeric source checker. Project license not selected.
 import ts from 'typescript';
-import { commonType, underlyingType } from './numeric-rules.mjs';
+import { commonType, isFloat, underlyingType } from './numeric-rules.mjs';
 import { isScriptRead } from './script-numbers.mjs';
 
 // Integer constants of one slot need the first type that holds them all. The
-// slot of an existing container keeps its type. New literals take that type.
+// slot of an existing container keeps its type. New literals take that type,
+// but a fraction never becomes an integer. It keeps its own type, and the check
+// of the existing container reports the difference.
 export function joinWidths(items, pointer) {
 	const held = items.flatMap(item => item.held ?? []);
-	if (held.length) items = held;
+	if (held.length && (held.some(isFloat) || !items.some(isFraction))) items = held;
+	else items = items.map(item => item.held ?? item);
 	return items.every(item => typeof item !== 'string' && item.family !== 'floating') ? underlyingType(items) : commonType(items, { pointer });
 }
+
+export const isFraction = item => typeof item === 'string' ? isFloat(item) : item?.family === 'floating';
 
 // Only anonymous data literals can be re-created structurally. Never
 // manufacture a replacement for a class, alias, method or index signature.
@@ -48,7 +53,10 @@ export function projectedArgument(type, widths, tools) {
 		}
 		return [...parts].join('|');
 	}
-	function project(t, path) {
+	const isRecord = t => !!(t.symbol?.flags & (ts.SymbolFlags.ObjectLiteral | ts.SymbolFlags.TypeLiteral)) && !t.getCallSignatures().length &&
+		!t.getConstructSignatures().length && !checker.getIndexInfosOfType(t).length;
+	// The arms { kind: 'a', v: int } | { kind: 'b', v: f64 } have their own slots.
+	function project(t, path, apart = false) {
 		if (!t || path.length > 32) return;
 		const members = (t.isUnion() ? t.types : [t]).filter(item => item.flags & ts.TypeFlags.EnumLike && annotated(item));
 		if (members.length && (!t.isUnion() || members.length === t.types.length)) return enumeration(members, path);
@@ -64,6 +72,7 @@ export function projectedArgument(type, widths, tools) {
 		if (numeric || t.flags & ts.TypeFlags.NumberLiteral && !tools.exact) {
 			const key = JSON.stringify(path), matches = widths.get(key);
 			if (matches) used.add(key);
+			if (apart && numeric && numeric !== 'f64' && matches?.some(item => item.held === numeric)) return numeric;
 			return matches ? joinWidths(matches, pointer) : numeric;
 		}
 		if (t.flags & ts.TypeFlags.String) return 'string';
@@ -75,23 +84,23 @@ export function projectedArgument(type, widths, tools) {
 		if (t.isUnion() && !(t.flags & ts.TypeFlags.EnumLike)) {
 			// TS normalizes the records of one literal into a union. They
 			// still share the slots of that literal.
-			const items = t.types.filter(item => !members.includes(item)).map(item => project(item, path));
+			const items = t.types.filter(item => !members.includes(item)).map((item, _, arms) => project(item, path,
+				!!(item.flags & ts.TypeFlags.Object) && (apart || arms.filter(isRecord).length > 1)));
 			if (members.length) items.push(enumeration(members, path));
 			return items.every(Boolean) ? '(' + [...new Set(items)].join('|') + ')' : undefined;
 		}
 		if (checker.isArrayType(t)) {
-			const item = project(checker.getTypeArguments(t)[0], [...path, '*']);
+			const item = project(checker.getTypeArguments(t)[0], [...path, '*'], apart);
 			if (item) return t.symbol?.name === 'ReadonlyArray' ? '(readonly ' + item + '[])' : item + '[]';
 		} else if (checker.isTupleType(t)) {
 			if (t.target.elementFlags.some(flag => flag !== ts.ElementFlags.Required)) return;
-			const items = checker.getTypeArguments(t).map((item, i) => project(item, [...path, i]));
+			const items = checker.getTypeArguments(t).map((item, i) => project(item, [...path, i], apart));
 			if (items.every(Boolean)) return t.target.readonly ? '(readonly [' + items.join(',') + '])' : '[' + items.join(',') + ']';
-		} else if (t.symbol?.flags & (ts.SymbolFlags.ObjectLiteral | ts.SymbolFlags.TypeLiteral) && !t.getCallSignatures().length &&
-			!t.getConstructSignatures().length && !checker.getIndexInfosOfType(t).length) {
+		} else if (isRecord(t)) {
 			const properties = [];
 			for (const field of t.getProperties()) {
 				if (!(field.flags & ts.SymbolFlags.Property) || field.name.startsWith('__@')) return;
-				const value = project(checker.getTypeOfSymbol(field), [...path, field.name]);
+				const value = project(checker.getTypeOfSymbol(field), [...path, field.name], apart);
 				if (!value) return;
 				// A mapped type such as Readonly<T> decides for itself.
 				const flags = field.links?.checkFlags ?? field.checkFlags ?? 0;
@@ -114,17 +123,24 @@ export function isMixed(type, checker) {
 	return count > 0 && count < type.types.length;
 }
 
+// TypeScript shows number for f64 and for every width that it has widened.
+const isWidened = type => type.flags === ts.TypeFlags.Number;
+
+// The value in parentheses. Those around a JavaScript read give its number,
+// not its slot.
+export function openValue(node) {
+	while (ts.isParenthesizedExpression(node) && !(isScriptRead(node) && !ts.isArrayLiteralExpression(node.expression))) node = node.expression;
+	return node;
+}
+
 // The widths of the numbers in a fresh literal, by their path. An aliased
 // container keeps the exact slots of its own type. It is listed in sources.
+// follows(item) is true for a container whose own type is still open, and false
+// for a value that says nothing yet.
 export function freshWidths(value, widths, tools, path = []) {
-	const { checker, term, annotated, sources } = tools;
-	// The parentheses around a JavaScript read give its number, not its slot.
-	const open = item => {
-		while (ts.isParenthesizedExpression(item) && !(isScriptRead(item) && !ts.isArrayLiteralExpression(item.expression))) item = item.expression;
-		return item;
-	};
-	value = open(value);
-	while (ts.isAsExpression(value) && ts.isConstTypeReference(value.type) || ts.isNonNullExpression(value)) value = open(value.expression);
+	const { checker, term, annotated, sources, follows } = tools;
+	value = openValue(value);
+	while (ts.isAsExpression(value) && ts.isConstTypeReference(value.type) || ts.isNonNullExpression(value)) value = openValue(value.expression);
 	// [1, 2] satisfies f64[] and the target of list = [1, 2] name the slots of the literal.
 	const written = item => freshWidths(item, widths, tools.written ? { ...tools, term: item => tools.written(item) ?? term(item) } : tools, path);
 	if (ts.isSatisfiesExpression(value) && tools.written) return written(value.expression);
@@ -134,18 +150,19 @@ export function freshWidths(value, widths, tools, path = []) {
 		if (width) widths.set(key, [...widths.get(key) ?? [], width]);
 	};
 	const seen = new Set();
-	// The elements of a spread are copied. Every deeper container is shared.
-	function slots(type, path, copied = false) {
+	// The elements of a spread are copied. Every deeper container is shared,
+	// and its type is fixed unless the literal decides it (`open`).
+	function slots(type, path, copied = false, open = false) {
 		type = checker.getNonNullableType(type);
 		const width = annotated(type);
-		if (width) return add(path, copied ? width : { held: width });
+		if (width) return add(path, copied || open ? width : { held: width });
 		if (seen.has(type) || path.length > 32 || type.aliasSymbol) return;
 		seen.add(type);
-		if (type.isUnion()) for (const item of type.types) slots(item, path, copied);
-		else if (checker.isArrayType(type)) slots(checker.getTypeArguments(type)[0], [...path, '*']);
-		else if (checker.isTupleType(type)) checker.getTypeArguments(type).forEach((item, i) => slots(item, [...path, i]));
+		if (type.isUnion()) for (const item of type.types) slots(item, path, copied, open);
+		else if (checker.isArrayType(type)) slots(checker.getTypeArguments(type)[0], [...path, '*'], false, open);
+		else if (checker.isTupleType(type)) checker.getTypeArguments(type).forEach((item, i) => slots(item, [...path, i], false, open));
 		else if (type.symbol?.flags & (ts.SymbolFlags.ObjectLiteral | ts.SymbolFlags.TypeLiteral))
-			for (const field of type.getProperties()) slots(checker.getTypeOfSymbol(field), [...path, field.name]);
+			for (const field of type.getProperties()) slots(checker.getTypeOfSymbol(field), [...path, field.name], false, open);
 		seen.delete(type);
 	}
 	if (ts.isConditionalExpression(value)) return next(value.whenTrue) && next(value.whenFalse);
@@ -157,9 +174,10 @@ export function freshWidths(value, widths, tools, path = []) {
 		if (ts.isSpreadAssignment(field)) {
 			if (!sources) return false;
 			sources.push(field.expression);
+			if (follows?.(field.expression) === false) return true;
 			const later = new Set(value.properties.slice(i + 1).map(item => item.name?.text));
 			for (const item of checker.getTypeAtLocation(field.expression).getProperties())
-				if (!later.has(item.name)) slots(checker.getTypeOfSymbol(item), [...path, item.name], true);
+				if (!later.has(item.name)) slots(checker.getTypeOfSymbol(item), [...path, item.name], true, follows?.(field.expression));
 			return value.properties.slice(i + 1).every(item => !ts.isSpreadAssignment(item));
 		}
 		return (ts.isPropertyAssignment(field) || ts.isShorthandPropertyAssignment(field)) &&
@@ -174,15 +192,22 @@ export function freshWidths(value, widths, tools, path = []) {
 			const type = checker.getNonNullableType(checker.getTypeAtLocation(item.expression));
 			sources.push(item.expression);
 			if (!checker.isArrayType(type)) return false;
-			slots(checker.getTypeArguments(type)[0], [...path, '*'], true);
+			if (follows?.(item.expression) === false) return true;
+			const [element] = checker.getTypeArguments(type), width = isWidened(element) && tools.arrayElement?.(item.expression);
+			if (width) add([...path, '*'], width);
+			else slots(element, [...path, '*'], true, follows?.(item.expression));
 			return true;
 		});
 	}
 	const type = checker.getNonNullableType(checker.getTypeAtLocation(value));
+	const followed = follows?.(value);
+	if (followed === false) return true;
 	if (checker.isTypeAssignableTo(type, checker.getNumberType())) { if (path.length || tools.mixed) add(path, term(value)); }
 	else if (type.flags & (ts.TypeFlags.Object | ts.TypeFlags.Union)) {
 		sources?.push(value);
-		slots(type, path);
+		const width = checker.isArrayType(type) && isWidened(checker.getTypeArguments(type)[0]) && tools.arrayElement?.(value);
+		if (width) add([...path, '*'], followed ? width : { held: width });
+		else slots(type, path, false, followed);
 	}
 	return true;
 }
@@ -280,8 +305,9 @@ export function withNumericConstructors(program, check) {
 		return failed.has(node) || previous?.argumentsText === argumentsText &&
 			[...names ?? []].every(([name, decl]) => previous.names?.get(name) === decl);
 	};
+	const rounds = { isSettled, hasProjection: node => projections.has(node) };
 	const discover = checker => {
-		const pending = new Map(), result = check(checker, pending);
+		const pending = new Map(), result = check(checker, pending, rounds);
 		for (const [node, projection] of pending) if (isSettled(node, projection)) pending.delete(node);
 		return { result, pending };
 	};

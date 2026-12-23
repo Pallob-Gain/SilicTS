@@ -288,10 +288,11 @@ export function machineListSites(compiler) {
 	const flow = result.flow = containerFlow(compiler);
 	if (!flow) return result;
 
+	const elementType = node => checker.getTypeArguments(checker.getNonNullableType(checker.getTypeAtLocation(node)))[0];
 	// The kind of one element, undefined for a type that leaves it open
 	// (a type parameter or an inferred number) and -1 for any other element.
 	function typedKind(node) {
-		const element = checker.getTypeArguments(checker.getNonNullableType(checker.getTypeAtLocation(node)))[0];
+		const element = elementType(node);
 		const storage = primitiveLanguage.typeKind(element);
 		if (storage) return storage === 10 ? 0 : storage;
 		return element.flags & (ts.TypeFlags.Number | ts.TypeFlags.TypeParameter | ts.TypeFlags.Never) ? undefined : -1;
@@ -389,8 +390,12 @@ export function machineListSites(compiler) {
 			if (flow.value(call.expression.expression) === site) own.push(call);
 			else found.add(stored(call) ?? -1);
 		}
-		// Without a producer an f64 list has only its declared type.
-		if (!found.size && site.typed?.length) found.add(0);
+		// Without a producer the type of the list decides. TypeScript shows
+		// number for f64 and for an inferred width, so ask the number rules.
+		if (!found.size) for (const node of site.typed ?? []) {
+			if (elementType(node).flags & ts.TypeFlags.Number) found.add(machine.kind(machine.report.elementWidth(node)));
+		}
+		if (!found.size && site.typed?.length) found.add(site.open ? -1 : 0);
 		active.delete(site);
 		const kind = only(found);
 		elements.set(site, kind >= 0 ? kind : undefined);

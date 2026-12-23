@@ -247,3 +247,41 @@ test('a default for a slot of unknown type is a compile error', () => {
 	for (const source of ['const f = ({ a = 7 }) => "" + a / 2; const v: f64 = 2.5; console.log(f({ a: v }));'])
 		assert.throws(() => compileSource(source, { fileName: 'main.ts' }), /numeric type of this slot is not known here/, source);
 });
+
+// The Map and Set below need several rounds to find their types. That must not
+// stop the search for the types of the literals beside them.
+test('a new literal takes its slots whatever other containers the program creates', t => compareTyped(t, {
+	source: `
+		import { copy } from './copy.js';
+		const n: int = 5, m: int = 7, table: Map<string, f32[]> = new Map([['k', [m]]]);
+		const groups: Map<string, Set<f64>> = new Map([['a', new Set([1, 3])]]);
+		const rows: { a: f32 }[] = [{ a: 3 }], more = [{ a: n + 1 }, ...rows];
+		console.log(table.get('k')![0] / 3, more[0].a / 4, groups.get('a')!.size);
+		const { a } = ({ a: { a: m }, c: new Map([[1, m]]) } satisfies { a: { a: f32 }; c: Map<int, int> });
+		console.log(a.a / 3, copy(new Map([[1, 2]])));
+	`,
+	files: { 'copy.js': '/** @param {Map<int, int>} m */ export function copy(m) { const c = new Map(m); c.set(0.5, 0.25); return c.size; }' },
+}, ['2.3333333 1.5 2', '2.3333333 2'], () => {}));
+
+test('the result of a generic call has the exact type of each argument', t => compareTyped(t, `
+	function pairOf<A, B>(a: A, b: B): [A, B] { return [a, b]; }
+	const d: f64 = 0.1, n: int = [1].length, on: boolean = n > 0;
+	const reals = pairOf([1.5, 0.25], 'x'), [ints] = pairOf([5, 6], 'x'), deep = pairOf([{ a: [1.5] }], 'x'), wide = pairOf([d], 'x');
+	console.log(reals[0].filter(x => x > 1).length, ints.filter(x => x > 5).map(x => x / 4)[0], deep[0][0].a.filter(x => x > 1)[0] / 3, wide[0].filter(x => x < 1)[0] / 3);
+	console.log(pairOf('x', d)[1] / 3, pairOf(n, 'x')[0] / 2);
+	const nested = new Map([[1, new Map([[1, d]])]]);
+	for (const [k, v] of nested.get(1)!) console.log(k / 2.0, k / 2, v / 3);
+	const table: Map<string, f64> = (on ? new Map([['k', n + 1]]) : undefined) ?? new Map([['k', d]]);
+	console.log(table.get('k')! / 4);
+	function each(run: (m: 1 | 5) => void): void { run(5); }
+	each(m => { console.log(m / 2, m / 2.0); });
+`, ['1 1 0.5 0.03333333333333333', '0.03333333333333333 0', '0.5 0 0.03333333333333333', '0.5', '2 2.5'], () => {}));
+
+test('a slot before a spread has the type of its own value', t => compareTyped(t, `
+	const w: i64 = 9, wide: i64[] = [10], n: int = 3, small: f32[] = [10], d: f64 = 0.1, words: string[] = ['a'];
+	const [a] = [w + 1, ...wide], [b, c] = [n, 1.5, ...small], [e] = [d, ...wide], [g] = [n, ...words], [first, ...rest] = [n, 1.5, ...small];
+	console.log(a / 3, b / 2, c / 2, e / 2, g / 2, first / 2, rest.length);
+	const kept = [n, ...small] as const, [slot] = kept;
+	console.log(kept[0] / 2, slot / 2);
+	for (const [x] of [[w + 1, ...wide]]) console.log(x / 3);
+`, ['3 1 0.75 0.05 1 1 2', '1 1', '3'], () => {}));
