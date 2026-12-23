@@ -846,24 +846,32 @@ export class SoundTypes {
 		return description.kind === 'object' && this.trustedIntrinsics.get(description.symbol)?.kind === 'promise';
 	}
 
-	unknownValue(description, seen=new Set(), path='') {
+	unknownValue(description, seen=new Set(), path='', open=new Map()) {
 		if(!description || seen.has(description))return;seen.add(description);
 		if(description.kind==='unknown')return path || 'value';
 		// Type variables and unresolved conditional analysis remain symbolic until
 		// a use instantiates them; they do not establish a catch-all value type.
 		if(description.kind==='parameter' || description.kind==='unresolved')return;
-		for(const [index,item]of (description.items ?? description.args ?? []).entries()){const issue=this.unknownValue(item,seen,path+'type argument '+(index+1)+': ');if(issue)return issue;}
+		const inner=(value,label)=>this.unknownValue(value,seen,path+label,open);
+		for(const [index,item]of (description.items ?? description.args ?? []).entries()){const issue=inner(item,'type argument '+(index+1)+': ');if(issue)return issue;}
 		if(description.kind!=='object')return;
 		if(description.nativeOrigin || this.isPromise(description))return;
-		for(const signature of [...(description.type?.getCallSignatures() ?? []),...(description.type?.getConstructSignatures() ?? [])]){
-			for(const parameter of signature.parameters){const type=this.type(this.checker.getTypeOfSymbolAtLocation(parameter,parameter.valueDeclaration ?? parameter.declarations?.[0]),description.substitutions);const issue=this.unknownValue(type,seen,path+'parameter '+parameter.name+': ');if(issue)return issue;}
-			const issue=this.unknownValue(this.type(this.checker.getReturnTypeOfSignature(signature),description.substitutions),seen,path+'return: ');if(issue)return issue;
-		}
-		for(const index of description.type ? this.checker.getIndexInfosOfType(description.type):[]){const issue=this.unknownValue(this.type(index.type,description.substitutions),seen,path+'index value: ');if(issue)return issue;}
-		for(const name of new Set([...(description.type?.getProperties().map(property=>property.name) ?? []),...(description.fields?.keys() ?? [])])){
-			const field=this.property(description,name);if(!field)continue;
-			const issue=this.unknownValue(field.value,seen,path+name+': ');if(issue)return issue;
-		}
+		// A method of Box<T> can return Box<U> or Box<Box<T>>. Every such type has the
+		// same members, and its arguments were checked above.
+		const depth=open.get(description.symbol) ?? 0;
+		if(description.args?.length && depth>=3)return;
+		open.set(description.symbol,depth+1);
+		try{
+			for(const signature of [...(description.type?.getCallSignatures() ?? []),...(description.type?.getConstructSignatures() ?? [])]){
+				for(const parameter of signature.parameters){const type=this.type(this.checker.getTypeOfSymbolAtLocation(parameter,parameter.valueDeclaration ?? parameter.declarations?.[0]),description.substitutions);const issue=inner(type,'parameter '+parameter.name+': ');if(issue)return issue;}
+				const issue=inner(this.type(this.checker.getReturnTypeOfSignature(signature),description.substitutions),'return: ');if(issue)return issue;
+			}
+			for(const index of description.type ? this.checker.getIndexInfosOfType(description.type):[]){const issue=inner(this.type(index.type,description.substitutions),'index value: ');if(issue)return issue;}
+			for(const name of new Set([...(description.type?.getProperties().map(property=>property.name) ?? []),...(description.fields?.keys() ?? [])])){
+				const field=this.property(description,name);if(!field)continue;
+				const issue=inner(field.value,name+': ');if(issue)return issue;
+			}
+		}finally{open.set(description.symbol,depth);}
 	}
 	label(description) {
 		if (description.kind === 'native') return description.enumeration ? this.checker.typeToString(description.enumeration) : description.name;

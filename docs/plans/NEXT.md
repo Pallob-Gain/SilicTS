@@ -41,7 +41,7 @@ a fix pass before it merges into `dev_claude`.
 | `claude/ng-results` | NG7, NG10 | Merged: the field fixes, exact results of runtime calls in native code, a smaller step from record to record, native `case` labels |
 | `claude/late-fixes`, `claude/ng-checked` | NG3, NG10 | Merged: checked divisions in place, tests of a value after a call (`compiler/narrowing.mjs`), releases of expanded methods |
 | `claude/ng-constructors` | NG4, NG6 | Merged: direct fields for constructed objects across the program |
-| `claude/ng-rules` | N1 | First seven findings merged. The findings of the check that followed are in work |
+| `claude/ng-rules` | N1 | Merged: one stored number type for joined containers, scripts, setters and generic results |
 | `claude/growth-candidate`, `claude/growth-control` | NG2 | Measurement only: table growth on and off. Never merge them |
 
 **Ordinary code was slow.** The pinned suites keep every list and object inside one

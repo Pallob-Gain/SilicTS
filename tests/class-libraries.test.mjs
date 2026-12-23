@@ -390,6 +390,31 @@ test('undecorated class construction runs no decorator bookkeeping', () => {
 	const perConstruction = (point(10) - point(0) - (loop(10) - loop(0))) / 10;
 	assert.ok(perConstruction > 0 && perConstruction <= 100, `new Point executed ${perConstruction} instructions`);
 });
+// Box<T> leads to Box<U>, Box<Box<T>> and Box<T[]>, so the types have no end.
+test('a generic class can return itself with another type argument', () => compare(`
+	class Box<T> {
+		constructor(readonly v: T) {}
+		map<U>(f: (v: T) => U): Box<U> { return new Box<U>(f(this.v)); }
+		wrap(): Box<Box<T>> { return new Box<Box<T>>(this); }
+		list(): Box<T[]> { return new Box<T[]>([this.v]); }
+	}
+	class Query<T> {
+		constructor(private items: T[]) {}
+		map<U>(f: (v: T) => U): Query<U> { return new Query<U>(this.items.map(f)); }
+		filter(f: (v: T) => boolean): Query<T> { return new Query<T>(this.items.filter(f)); }
+		pairs(): Query<[T, int]> { return new Query<[T, int]>(this.items.map((v, i) => [v, i])); }
+		all(): T[] { return this.items; }
+	}
+	const box = new Box(3);
+	console.log(box.map(x => 'a' + x).v, box.wrap().v.v, box.list().map(l => l.length).v);
+	console.log(new Query([1, 2, 3]).filter(x => x > 1).map(x => 'n' + x).pairs().map(p => p[0] + p[1]).all().join());
+`));
+
+test('an unknown type argument inside such a class is an error', () => reject(`
+	class Box<T> { constructor(readonly v: T) {} odd(): Box<unknown> { return new Box<unknown>(1); } }
+	console.log(new Box(3).v);
+`, /unknown is not supported/));
+
 test('decorators cannot use any as an unchecked contract', () => reject(`
 	function observe(value:any,context:{readonly kind:string}){console.log(context.kind);}
 	@observe class Item {}

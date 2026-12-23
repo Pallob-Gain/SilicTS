@@ -658,6 +658,35 @@ hidden calls match Node, with 32,000 accepted uses. The programs of the review
 are in `tests/narrowing-flow.test.mjs`. Compile time and the 33 packages are
 unchanged.
 
+### Second review of the number rules (2026-12-23)
+
+Two more reviews of the merged number rules found 17 points. All are fixed. No
+package of an example or a benchmark changed. The larger ones:
+
+- Containers with different number types could join in lists, spreads, function
+  results, pattern defaults and calls through a union. The program then stopped
+  at run time. The compiler now reports the value or the call, once.
+- JavaScript modules: a new record beside a record made from a machine number,
+  and `new Map([...map, [key, list]])`, stopped the program. The plan of a script
+  now settles every read before it types a new literal.
+- `filter()` with a named function gave a list that stopped at the next `push`.
+- Valid programs that were errors now compile: assignment to a setter without a
+  getter, results of generic calls with tuples, a new list beside an element of a
+  declared list, and long chains of values.
+
+Accepted changes in behaviour: a script cannot join two containers that were
+declared with different number types, and `new Box(new Set([5]))` holds `int`.
+
+On the merged tree, 2,030 random programs that join containers in lists, spreads,
+calls and choices either match Node or have a warning that names the lost
+fraction or sign. A generic class whose method returns its own class with another
+type argument (`map<U>(): Box<U>`) no longer overflows the stack of the compiler.
+Commit fce1f8dca does not parse on its own. Skip it in a bisect.
+
+Three forms still need a written type: a parameter pattern whose default holds a
+spread, a loop over `[n, ...list] as const`, and `f64` places of an `as const`
+tuple in a class, list or interface of `T`.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and

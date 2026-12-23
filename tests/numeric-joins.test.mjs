@@ -216,6 +216,14 @@ function problems(source, script) {
 	}
 	return [];
 }
+test('a new list of records with a missing field joins a declared list', t => compareTyped(t, `
+	interface R { a: string; b?: string }
+	const z = [1];
+	function keep(l: R[]): R[] { return l; }
+	const [first] = z.length > 3 ? keep([{ a: 'q', b: 'bb' }]) : [{ a: 'p' + z.length, b: undefined }, { a: 'r', b: 'bb' }];
+	const list = z.length > 0 ? keep([{ a: 'q', b: 'bb' }]) : [{ a: 'p' + z.length, b: undefined }, { a: 'r', b: 'bb' }];
+	console.log(first.a + (first.b ?? '-'), list[0].a + (list[0].b ?? '-'));
+`, ['p1- qbb'], () => {}));
 test('one conflict between joined values gives one error, at the new value', () => {
 	const values = 'let n: int = 4; const d: f64 = 0.1; const whole = { v: n + 1 }, half = { v: d }, ints = [n + 1], reals = [d];\n';
 	for (const [source, at] of [
