@@ -258,6 +258,24 @@ checked conversions and divisions (`checked-number`). The emitted main, extended
 async benchmark programs have no unexplained call. The first board image of the
 merged tree had 244 of 1,728.
 
+**NG10: D7 stays off.** The merged tree leaves almost nothing for it to remove.
+`uvm-aot --describe-lifetimes` lists the copies that a loan could replace. The
+whole main suite has 7 of them and each runs once, before a loop. The controls in
+`functions.ts` have 2. The extended, async and record programs, Smart Hub, Widgets
+and the thread example have none. In the board simulator, reference counts and
+releases take 0.59% of the main suite. The gate of the analysis allows 2% in
+three cases:
+
+| Case | Share |
+|---|---|
+| `map-set-256` | 0.0% |
+| `class-escaping-store` | 1.5% |
+| `json-parse-1024B` | 3.8% |
+
+The JSON case frees records that die in every round. A loan cannot remove that
+work. The safety checks still pass (5 loans, shadow counts and AddressSanitizer in
+11 starts per executable), so a later program with more candidates can try it.
+
 ### First ES3C28P session of the merged tree (2026-12-22)
 
 The control is `a4177d444`, the candidate `bb2673c20`. All images ran on

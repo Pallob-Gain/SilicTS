@@ -63,7 +63,7 @@ After those merge:
    Compare the default and the speed JSON profile with two link orders, and
    `--async-hot-path flash` with `iram`. Before it, compare the generated code of every
    merged branch with the merged tree. A lost native path fails no test.
-4. Evaluate D7 with its receipt. It stays off if the gate fails.
+4. D7 is evaluated and stays off. Almost no copies are left for it to remove.
 5. Run the full NG10 matrix, the linked audit, then `npm test` and
    `cargo test --workspace` once on the final revision.
 
