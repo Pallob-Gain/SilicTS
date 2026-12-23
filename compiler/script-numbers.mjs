@@ -533,7 +533,9 @@ export function scriptProgram(program, options, host) {
 	if (!files.length) return program;
 	const parts = ['reads', 'shadows', 'fields', 'fieldTypes', 'uses', 'errors', 'types', 'steps'];
 	const plans = new Map(files.map(file => [file, Object.fromEntries([...parts, 'literals', 'misfits'].map(part => [part, new Map()]))]));
-	for (let round = 0; round < 32; round++) {
+	// A round without a new plan returns the program. Every other round adds
+	// one, and only a new literal clears plans, so the rounds end.
+	for (;;) {
 		const checker = program.getTypeChecker(), found = new Map(files.map(file => [file, scan(program.getSourceFile(file), checker)]));
 		const add = (...parts) => files.flatMap(file => parts.flatMap(part => [...found.get(file)[part]].map(item => {
 			const [node, text] = Array.isArray(item) ? item : [item, true], plan = plans.get(file)[part];
@@ -553,5 +555,4 @@ export function scriptProgram(program, options, host) {
 				: previous.getSourceFile(name) ?? host.getSourceFile(name, ...rest),
 		}, previous);
 	}
-	return program;
 }

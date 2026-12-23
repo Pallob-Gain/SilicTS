@@ -536,6 +536,16 @@ test('a JavaScript copy of an inferred TypeScript collection can store a fractio
 	},
 }, ['1,2,0.5 1,2,0.5,0.25 1,2,0.5'], () => {}));
 
+// Each literal of the chain gets its type from the one before it, so planning
+// needs a round for every link. The other function must not lose its fraction.
+test('a long chain of JavaScript literals leaves every number of the module planned', async t => {
+	const links = Array.from({ length: 24 }, (_, i) => `const a${i + 1} = on ? a${i} : { x: ${i} };`).join(' ');
+	const app = program([[`/** @param {{ x: int }} o @param {boolean} on */ export function f(o, on) { const a0 = o; ${links} return a24.x / 2; }
+/** @param {string} s */ export function g(s) { let n = s.length; if (n) n = 0.5; const l = [s.length]; l.push(0.25); return n + l[1]; }`,
+	"f({ x: 5 }, true) + ' ' + f({ x: 5 }, false) + ' ' + g('abc')"]]);
+	return compareTyped(t, app, await inNode(t, app), () => {});
+});
+
 const integral = 'primitive integer conversion requires a finite integral value';
 for (const [name, type, value, use, trap] of [
 	['set', 'Set<int>', 'new Set<int>([1])', 's.add(2.5)', integral],
