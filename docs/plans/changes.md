@@ -418,6 +418,23 @@ checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
   `f32`, so the compiler rejected the program. The fault appeared only
   after the list and pattern branches were merged. Every receiver form is now
   tried with every number type.
+- NG6. State in class fields. Small methods of a proven class run inside their
+  caller and read and write fields directly. A return used to drop what a method
+  held. The expanded body left it in registers of the caller, so replaced buffers
+  counted toward the 4 MiB limit and programs near it stopped. Bit 3 of the
+  signature flags now marks such functions, and the host plans early releases.
+  Packages must be rebuilt. Setter calls in a constructor were lost when the
+  field looked unused. They stay now.
+- NG2. A callback that returned out of `finally`, `while (true)` or a generator
+  loop produced a package that the loader rejected. Callback loops stopped at the
+  hole that an `Array.map` can leave, and now skip it. Both only affected callbacks
+  that run inside their caller.
+- NG2. A list that can also be a tuple stopped with a layout trap when it held new
+  records. Such records keep the general form. The review of the number rules
+  found this fault and `concat` with a new record.
+- NG10. `MOVE` between two scalar slots and a branch on a Boolean in the frame are
+  inline. The exact result of a runtime call is read from its register instead of
+  going through the general arithmetic. The audit has a reason for every call.
 - NG3. A `switch` on a number compares in native code. Each `case` label called
   the runtime, while the same test written as `if (k === 1)` did not. A literal
   label takes the type of the switch value when it keeps its exact value. Labels

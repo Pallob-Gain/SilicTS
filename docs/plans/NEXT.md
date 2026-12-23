@@ -46,7 +46,7 @@ function. There the compiler proves the most. In the board simulator the same lo
 cost 50 to 500 times more when a list is a parameter, state is a class field or a
 variable is shared by a module: 4,535 cycles per element for `for (const x of list)`
 against 8 in the suite. The last branches above close most of this gap: the geometric
-mean of 33 such loops falls to 0.094 of the earlier value
+mean of 33 such loops falls to 0.092 of the earlier value
 ([table](changes.md#ordinary-code-in-the-board-simulator-2026-12-22)).
 `examples/benchmark/functions.ts` with its C++ port measures it on the board.
 
