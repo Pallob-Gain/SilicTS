@@ -57,9 +57,12 @@ pub(super) const MAX_CONTAINERS: usize = 1024;
 pub(super) const MAX_ITEMS: usize = 65536;
 const MAX_PROTOTYPES: usize = 64;
 const VALUE_BYTES: usize = std::mem::size_of::<Value>();
-/// Growths decided from the storage bound before an exact rescan. Bounded scans
-/// stay O(1) amortized while any undeclared growth is still corrected promptly.
-const BOUND_REFRESH: u16 = 512;
+/// Growths decided from the storage bound before an exact rescan. The bound
+/// never understates, and a bound near the pressure threshold is refreshed at
+/// once. This is only a net for a growth that no one declared, which debug
+/// builds report. A scan visits every container and takes a millisecond with
+/// a thousand of them, so a program must not meet it often.
+const BOUND_REFRESH: u16 = 8192;
 
 #[derive(Clone, Debug)]
 pub(super) struct Property {
@@ -6234,7 +6237,8 @@ mod tests {
         let mut used = r.storage_bound();
         let mut bodies = Vec::new();
         r.storage_scans.set(0);
-        for _ in 0..usize::from(BOUND_REFRESH) + 1 {
+        r.bound_growths.set(BOUND_REFRESH - 512);
+        for _ in 0..512 + 1 {
             bodies.push(r.try_reserve_bounded_struct(&scalar, used, Some(0)).unwrap());
             used += charge;
         }
@@ -6552,9 +6556,10 @@ mod tests {
         let mut registry = Registry::default();
         let layout = crate::record_layout::LayoutRef::new(crate::record_layout::Layout::new(vec![("x".into(), 11)]).unwrap());
         let charge = crate::typed::heap::charge(&layout);
-        let count = usize::from(BOUND_REFRESH);
+        let count = 512;
         let array = registry.new_array(vec![Some(n(0.0)); count], 0).unwrap();
         let base = registry.storage_bytes();
+        registry.bound_growths.set(BOUND_REFRESH - 512);
         registry.storage_scans.set(0);
         for i in 0..count {
             let point = registry

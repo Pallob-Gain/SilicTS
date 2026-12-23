@@ -195,6 +195,10 @@ the host. Keep the host responsive while a session runs.
   its two registers once and changes nothing if the register already owns that
   element, as in the inner loop of `grid[y][x]`. A text field replaces the text of
   its register in place.
+- NG2. Storage accounting walks the heap once in 8,192 growths instead of 512. The
+  walk took a third of the time of `list.push` and stopped the program for about a
+  millisecond per thousand records. The quota rules are the same: the bound never
+  understates, and it is refreshed before it reaches the pressure threshold.
 - `list.splice(start)` removed nothing. It now removes every element from `start`
   on, like in JavaScript. An explicit `undefined` count still removes none.
 - N1. A number written through a setter without a getter kept the type of the
