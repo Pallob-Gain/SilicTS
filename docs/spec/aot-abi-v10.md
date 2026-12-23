@@ -350,6 +350,30 @@ system heap. Flash records require four-byte alignment, heap records eight.
   A matching hash still requires a byte comparison. The borrowed view of
   inline text expires as soon as the slot moves or changes.
 
+### Releases of expanded methods
+
+A return drops the references of a frame. A method body
+[expanded in its caller](package-v40.md#expanded-methods) has no frame, so the
+host plans extra release rows for the marked function in
+[expansion.rs](../../runtime/src/typed/expansion.rs). The interpreter and the
+native code use the same rows, and the storage quota sees the same values.
+
+A row lists dead registers. It stands before the next instruction that can
+allocate, charge text or run other code. An operation that the planner does not
+list counts as one. A register needs no release if
+
+- the value belongs to an input slot that is never written,
+- a register that stays live after the instruction holds the same value,
+- or the value was loaded from an object that is kept in one of these ways and
+  no reference was stored since the load.
+
+Text registers are charged one by one, so a copy does not count for them. New
+text can reuse the storage of the text in its own destination, which is
+therefore not released first. Constants of at most 64 bytes stay.
+
+A dead value from before a loop is released once, in front of the loop. A loop
+without an instruction of the kind above contains no added release.
+
 ## Direct-access layouts
 
 Let P be pointer bytes. A string reference has a pointer-sized word and

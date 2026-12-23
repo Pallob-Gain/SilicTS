@@ -506,6 +506,9 @@ struct Function {
     suspension_masks: Box<[aot::SuspendMask]>,
     #[cfg(not(target_os = "espidf"))]
     releases: Box<[aot::SuspendMask]>,
+    // Contains the bodies of methods, whose references need an early release.
+    #[cfg(not(target_os = "espidf"))]
+    expanded: bool,
     // Empty for fixed-execution images, which carry no instruction bytes.
     code: Vec<Instruction>,
     // Native checkpoints use this count directly; fixed images keep only it.
@@ -1895,6 +1898,8 @@ impl Package {
                 suspension_masks: Box::default(),
                 #[cfg(not(target_os = "espidf"))]
                 releases: Box::default(),
+                #[cfg(not(target_os = "espidf"))]
+                expanded: false,
                 code,
                 instruction_count: count,
                 fixed: metadata,
@@ -2492,6 +2497,7 @@ impl Package {
                 function.prepare_suspensions();
                 function.prepare_releases();
             }
+            typed::release_expanded(&mut functions, &constants);
         }
         Ok(Self {
             identity: if CHECK_CODE {

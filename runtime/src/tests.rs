@@ -24,6 +24,7 @@ pub(super) fn function(code: Vec<Instruction>, registers: usize) -> Function {
         final_moves: Box::default(),
         suspension_masks: Box::default(),
         releases: Box::default(),
+        expanded: false,
         handler_at: vec![None; code.len()],
         handlers: Vec::new(),
         instruction_count: code.len(),

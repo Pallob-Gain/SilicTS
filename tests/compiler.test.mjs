@@ -135,7 +135,7 @@ function decode(buffer) {
 	}
 	for (const { registers } of functions) {
 		const arity = u8(), flags = u8();
-		assert.ok(arity <= registers && (flags & ~7) === 0, 'Bounded function signature');
+		assert.ok(arity <= registers && (flags & ~7) === 0 || flags === 12, 'Bounded function signature');
 		rep();
 		for (let slot = 0; slot < arity; slot++) rep();
 	}

@@ -15,10 +15,14 @@ mod reps;
 #[cfg(not(target_os = "espidf"))]
 pub(crate) mod cells;
 #[cfg(not(target_os = "espidf"))]
+mod expansion;
+#[cfg(not(target_os = "espidf"))]
 mod liveness;
 #[cfg(not(target_os = "espidf"))]
 mod verify;
 pub(super) use reps::Rep;
+#[cfg(not(target_os = "espidf"))]
+pub(super) use expansion::release_expanded;
 #[cfg(not(target_os = "espidf"))]
 pub(super) use verify::{state_rep, verify_program};
 #[cfg(all(test, not(target_os = "espidf")))]
@@ -28,6 +32,7 @@ const TYPED: usize = 1;
 const HEAP: usize = 2;
 const CONTRACTS: usize = 1 << 8;
 const MAY_FAIL: u8 = 4;
+const EXPANDED: u8 = 8;
 
 // Signatures live only until independent program verification finishes.
 #[cfg(not(target_os = "espidf"))]
@@ -132,9 +137,16 @@ pub(super) fn read(
     #[cfg(not(target_os = "espidf"))]
     let mut signatures = Vec::with_capacity(functions.len());
     for function in functions {
-        let flags = MAY_FAIL | u8::from(function.is_async) | (u8::from(function.is_generator) << 1);
-        if usize::from(reader.u8()?) != function.arity || reader.u8()? != flags {
+        let suspends = u8::from(function.is_async) | (u8::from(function.is_generator) << 1);
+        let (arity, flags) = (usize::from(reader.u8()?), reader.u8()?);
+        // No method is expanded in a function which can suspend.
+        let expanded = flags & EXPANDED != 0 && suspends == 0;
+        if arity != function.arity || flags != MAY_FAIL | suspends | (u8::from(expanded) << 3) {
             return Err("invalid UVM40 signature arity or flags".into());
+        }
+        #[cfg(not(target_os = "espidf"))]
+        {
+            function.expanded = expanded;
         }
         let result = decode(reader.u16()?)?;
         #[cfg(not(target_os = "espidf"))]
@@ -192,7 +204,8 @@ pub(super) fn contracts(
         }
     }
     for (id, function) in functions.iter().enumerate() {
-        let flags = MAY_FAIL | u8::from(function.is_async) | (u8::from(function.is_generator) << 1);
+        let flags = MAY_FAIL | u8::from(function.is_async) | (u8::from(function.is_generator) << 1)
+            | (u8::from(function.expanded) << 3);
         word(function.arity | usize::from(flags) << 8);
         let signature = facts.as_ref().map(|facts| &facts[id].0);
         word(signature.map_or(0, |signature| signature.result.wire_id()));

@@ -5,17 +5,17 @@ use crate::{
 };
 use std::io::{self, Write};
 
-const EMPTY: Registers = [0; 4];
+pub(super) const EMPTY: Registers = [0; 4];
 
-fn difference(left: Registers, right: Registers) -> Registers {
+pub(super) fn difference(left: Registers, right: Registers) -> Registers {
     std::array::from_fn(|i| left[i] & !right[i])
 }
 
-fn union(left: Registers, right: Registers) -> Registers {
+pub(super) fn union(left: Registers, right: Registers) -> Registers {
     std::array::from_fn(|i| left[i] | right[i])
 }
 
-fn definitions(f: &Function, pc: usize, edge: usize) -> Registers {
+pub(super) fn definitions(f: &Function, pc: usize, edge: usize) -> Registers {
     let mut mask = EMPTY;
     for slot in edge_writes(f, pc, edge).into_iter().flatten() {
         set_bit(&mut mask, slot);
@@ -26,7 +26,7 @@ fn definitions(f: &Function, pc: usize, edge: usize) -> Registers {
 // One transfer per actual edge. On a failed call or rejected await the old
 // result register can still be read in the handler. Neither the success write
 // nor the catch write can be applied to the other edge.
-fn through<const TOUCHES: bool>(f: &Function, pc: usize, live: &[Registers]) -> Registers {
+pub(super) fn through<const TOUCHES: bool>(f: &Function, pc: usize, live: &[Registers]) -> Registers {
     let mut across = EMPTY;
     for (edge, target) in successors(f, pc).into_iter().enumerate() {
         if let Some(next) = target {
@@ -146,11 +146,16 @@ impl Function {
                 }
             }
         }
+        let references = proof.references;
+        self.set_releases(&masks, &references);
+    }
+
+    pub(super) fn set_releases(&mut self, masks: &[Registers], references: &Registers) {
         let mut rows = Vec::new();
         for (pc, mask) in masks.iter().enumerate() {
             for (i, &word) in mask.iter().enumerate() {
                 for shift in [0, 32] {
-                    let dead = ((word & proof.references[i]) >> shift) as u32;
+                    let dead = ((word & references[i]) >> shift) as u32;
                     if dead != 0 {
                         rows.push(crate::aot::SuspendMask {
                             pc: pc as u16, first: (i * 64 + shift) as u8, dead,
@@ -325,15 +330,15 @@ fn total_setup(f: &Function, op: &crate::Instruction) -> bool {
 
 // One verified function at a time. The output is sparse and streamed, never
 // accumulated for all 4096 functions. No liveness data enters the package.
-struct Proof<'a> {
+pub(super) struct Proof<'a> {
     f: &'a Function,
-    reachable: Vec<bool>,
-    before: Vec<Registers>,
-    references: Registers,
+    pub(super) reachable: Vec<bool>,
+    pub(super) before: Vec<Registers>,
+    pub(super) references: Registers,
 }
 
 impl<'a> Proof<'a> {
-    fn compute(f: &'a Function) -> Self {
+    pub(super) fn compute(f: &'a Function) -> Self {
         let (reachable, before) = analyze::<false>(f);
         let mut references = EMPTY;
         let reps = f.register_reps.as_ref().expect("verified typed function");

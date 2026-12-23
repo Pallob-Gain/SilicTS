@@ -265,3 +265,84 @@ test('an expanded method releases its buffers before the next round', { timeout:
 		return sum + codec.total;
 	}
 	console.log(run(6));`, ['18000045'], () => {}));
+
+// Each part needs its own dead references gone. The method of the first two
+// replaced a buffer after loading it, which left the old one to the register.
+test('an expanded method keeps nothing alive after its last use', { timeout: 600000 }, t => compareTyped(t, `
+	class Frame {
+		a = new Uint8Array(4); b = new Uint8Array(4); count: i32 = 0;
+		fill(size: i32): void { this.a = new Uint8Array(size); this.b = new Uint8Array(size); this.count++; }
+		drop(): i32 { const a = this.a, b = this.b; this.a = new Uint8Array(1); this.b = new Uint8Array(1); this.count++; return a.length + b.length; }
+		first(): i32 { return this.a[0] + this.b[0] + this.a.length; }
+		take(): Uint8Array { const a = this.a; this.a = new Uint8Array(1); return a; }
+	}
+	const frame = new Frame();
+	function work(size: i32): i32 { const x = new Uint8Array(size), y = new Uint8Array(size), z = new Uint8Array(size); return x.length + y.length + z.length; }
+	function after(n: i32): i32 {
+		let sum = 0;
+		for (let i = 0; i < n; i++) { frame.fill(1000000); sum += frame.drop(); }
+		const x = new Uint8Array(1000000), y = new Uint8Array(1000000), z = new Uint8Array(1000000);
+		return sum + x.length + y.length + z.length;
+	}
+	function during(n: i32): i32 {
+		let sum = 0;
+		for (let i = 0; i < n; i++) { frame.fill(1000000); sum += frame.drop(); sum += work(1000000); }
+		return sum;
+	}
+	function read(n: i32): i32 {
+		let sum = 0;
+		for (let i = 0; i < n; i++) { frame.fill(900000); sum += frame.first(); frame.drop(); sum += work(1000000); }
+		return sum;
+	}
+	function taken(n: i32): i32 {
+		let sum = 0;
+		for (let i = 0; i < n; i++) { frame.fill(900000); const a = frame.take(); sum += a.length; frame.fill(900000); sum += a[0]; frame.fill(1); sum += work(1000000); }
+		return sum;
+	}
+	const slots: (Uint8Array | i32)[] = [0, 0];
+	class Pool {
+		used: i32 = 0;
+		put(at: i32, size: i32): void { slots[at] = new Uint8Array(size); this.used++; }
+		free(at: i32): i32 { const slot = slots[at]; slots[at] = 0; this.used--; return typeof slot === 'number' ? 0 : slot.length; }
+	}
+	function pooled(n: i32): i32 {
+		const pool = new Pool();
+		let sum = 0;
+		for (let i = 0; i < n; i++) { pool.put(0, 1000000); pool.put(1, 1000000); sum += pool.free(0) + pool.free(1); sum += work(1000000); }
+		return sum + pool.used;
+	}
+	class Texts {
+		size: i32 = 0;
+		build(seed: string): void {
+			const a = seed + 'a', b = seed + 'b', c = seed + 'c', d = seed + 'd', e = seed + 'e', f = seed + 'f';
+			this.size += a.length + b.length + c.length + d.length + e.length + f.length;
+		}
+	}
+	function strings(n: i32): i32 {
+		let long = 'x';
+		for (let i = 0; i < 16; i++) long += long;
+		const texts = new Texts(), seed = long.slice(0, 60000);
+		const x = new Uint8Array(1000000), y = new Uint8Array(1000000), z = new Uint8Array(1000000), w = new Uint8Array(300000);
+		for (let i = 0; i < n; i++) { texts.build(seed); texts.build(seed); texts.build(seed); texts.build(seed); }
+		return texts.size + x.length + y.length + z.length + w.length;
+	}
+	console.log(after(1)); console.log(during(3)); console.log(read(2)); console.log(taken(2)); console.log(pooled(2)); console.log(strings(2));`,
+['5000000', '15000000', '7800000', '7800000', '10000000', '6180048'], () => {}));
+
+test('a loop over expanded methods releases nothing if it does not allocate', { timeout: 600000 }, t => compareTyped(t, `
+	class Track {
+		at: i32 = 0; readonly points = new Int32Array(16); readonly seen = new Uint8Array(16);
+		put(value: i32): void { this.points[this.at] = value; this.seen[this.at] = 1; this.at = (this.at + 1) % 16; }
+		sum(): i32 { return this.points[this.at] + this.seen[this.at]; }
+	}
+	const one = new Track(), two = new Track();
+	function run(n: i32): i32 {
+		let all = 0;
+		for (let i = 0; i < n; i++) { one.put(i); two.put(all); all = (all + one.sum() * 3 + two.sum()) % 1009; }
+		return all;
+	}
+	console.log(run(40));`, ['531'], ir => {
+	const loops = functions(ir).filter(body => calls(body, 'checkpoint'));
+	assert.equal(loops.length, 1);
+	assert.equal(calls(loops[0], 'release'), 0);
+}));

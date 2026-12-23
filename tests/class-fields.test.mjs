@@ -6,11 +6,11 @@ import { OP } from '../compiler/opcodes.mjs';
 import { validateSourceMap } from '../tools/aot-debug.mjs';
 import { packageSections } from './package-sections.mjs';
 
-/** The instructions of each named function. */
+/** The instructions and signature flags of each named function. */
 function compile(source, files = {}) {
 	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'app.ts', files }), map = validateSourceMap(sourceMap, binary);
-	const { functions } = packageSections(binary), found = [];
-	let at = functions + 2;
+	const { functions, signatures } = packageSections(binary), found = [];
+	let at = functions + 2, signature = signatures;
 	for (let id = 0; id < binary.readUInt16LE(functions); id++) {
 		const count = binary.readUInt32LE(at + 4);
 		found.push({ ...map.functions[id], code: Array.from({ length: count }, (_, pc) => {
@@ -18,6 +18,10 @@ function compile(source, files = {}) {
 			return [binary[from], binary[from + 1], binary.readUInt16LE(from + 2), binary.readUInt32LE(from + 4)];
 		}) });
 		at += 8 + count * 8;
+	}
+	for (const fn of found) {
+		fn.flags = binary[signature + 1];
+		signature += 4 + binary[signature] * 2;
 	}
 	return name => found.find(fn => fn.name === name || fn.name.startsWith(`${name}_`));
 }
@@ -33,6 +37,10 @@ test('a small method is expanded at a direct call in a loop', () => {
 	// Several returns and a discarded result.
 	assert.equal(count(counter('add(by: i32): i32 { if (by > 3) return this.step; this.count += by; return this.count; }',
 		loop('all += counter.add(i); counter.add(all);')), OP.CALL), 0);
+	// Bit 3 marks the caller, which now has to release what the method held.
+	const store = 'data = new Uint8Array(4); add(by: i32): i32 { this.data[by & 3] = 1; this.count += by; return this.count; }';
+	assert.equal(counter(store, loop('all += counter.add(i);')).flags, 12);
+	assert.equal(counter(store, 'function run(n: i32): i32 { return counter.add(n); }').flags, 4);
 });
 
 test('other methods keep their own frame', () => {
