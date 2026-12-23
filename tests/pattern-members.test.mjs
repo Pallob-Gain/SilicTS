@@ -231,6 +231,34 @@ test('a computed key with a false JSDoc type stops before the read', t => compar
 `, files: { 'key.js': "/** @param {string} name @returns {'size'} */\nexport function key(name) { return /** @type {'size'} */ (name); }\n" } },
 ['1'], (_, failure) => assert.ok(failure), 'panic: reached unreachable code'));
 
+test('a record type cannot read the operation of a built-in value', t => {
+	const compile = source => compileSource(source, { fileName: 'fixture.ts' });
+	const lengths = '{ readonly length: i32 }', sizes = '{ readonly size: i32 }';
+	for (const read of ['return x.length / 2;', 'const { length } = x; return length / 2;', 'let n = 0; ({ length: n } = x); return n / 2;'])
+		for (const type of ['string', 'i32[]', '[i32, i32]']) assert.throws(() => compile(
+			`function f(x: ${type} | ${lengths}): i32 { ${read} } console.log(f({ length: 5 }));`), /length is a built-in operation for some types/, type + read);
+	for (const [source, message] of [
+		[`function f(x: ${lengths}): i32 { return x.length; } f('abc');`, /length is a built-in operation of string/],
+		[`function f({ size }: ${sizes}): i32 { return size; } f(new Map([[1, 2]]));`, /size is a built-in operation of Map/],
+		[`function f<T extends ${sizes}>(x: T): i32 { return x.size; } f(new Set([1]));`, /size is a built-in operation of Set/],
+		[`const x: ${sizes} = new Set([1]); console.log(x.size);`, /size is a built-in operation of Set/],
+		["const x: { trim(): string } = ' a '; console.log(x.trim());", /trim is a built-in operation of string/],
+		['const x: { readonly byteLength: i32 } = new ArrayBuffer(3); console.log(x.byteLength);', /byteLength is a built-in operation of ArrayBuffer/],
+	]) assert.throws(() => compile(source), message, source);
+	return compareTyped(t, `
+		interface Sized { readonly size: i32 }
+		class Box implements Sized { readonly size = 6; }
+		function half(x: Sized): i32 { return x.size / 2; }
+		function count(x: string | i32[] | { readonly length: i32 }): i32 {
+			if (typeof x === 'string' || Array.isArray(x)) return x.length / 2;
+			return x.length * 2;
+		}
+		const items: Iterable<i32> = new Set([1, 2]);
+		console.log(half(new Box()), half({ size: new Map([[1, 2], [3, 4]]).size }), [...items].length / 2);
+		console.log(count('abcd'), count([1, 2, 3]), count({ length: 5 }));
+	`, ['3 1 1', '2 1 10'], () => {});
+});
+
 test('a pattern that cannot read its source has a source error', () => {
 	const compile = source => compileSource(source, { fileName: 'fixture.ts' });
 	for (const [source, message] of [

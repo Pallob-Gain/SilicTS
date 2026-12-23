@@ -122,7 +122,8 @@ export function patternMember(library, fn, pattern, name, value, key, node) {
 	const named = memberName(checker, name);
 	const sequence = [...kinds].every(kind => kind === 'string' || kind === 'array');
 	const special = [...kinds].some(kind => kind !== undefined && kind !== 'string' && kind !== 'array');
-	if (!special && !(sequence && named === 'length')) return library.get(fn, value, key(), node);
+	const mixed = kinds.size > 1 && library.mixesLength(node, named, kinds);
+	if (!special && !mixed && !(sequence && named === 'length')) return library.get(fn, value, key(), node);
 	if (kinds.size > 1 && !sequence) library.failMixed(fn, node, types.map(type => library.typeText(type)).join(' | '), named);
 	if (named === undefined) fn.fail(name, 'A pattern can read a member of a built-in value only by a literal name');
 	// A cast can hide a key that differs from its type.

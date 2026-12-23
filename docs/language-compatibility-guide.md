@@ -57,12 +57,19 @@ converts it like `first = list[0]`.
 These forms are source errors:
 
 - a member that is a built-in operation for only some types of a union, such as
-  `size` of `Map | Set`; narrow the value first
+  `size` of `Map | Set`, or `length` of `string | { length: int }`; narrow the
+  value first
 - a rest binding of a built-in value
 - a numeric key on a typed array, such as `const { 0: a } = bytes`; use an array
   pattern or an index
 - a method, such as `const { get } = map`
 - a namespace or constructor, such as `const { PI } = Math`
+
+The first rule also applies to ordinary access. A built-in value does not match
+a record type that has one of its members: a function with the parameter
+`{ readonly size: int }` accepts a class instance or a record, but not a Map.
+Declare the parameter as `ReadonlyMap`, or pass `{ size: map.size }`. Protocol
+types such as `Iterable<T>` accept every value that implements them.
 
 Native numeric targets retain their checked conversions and exact primitive
 representation. Convert primitive sources explicitly with `Number(value)` before

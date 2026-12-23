@@ -1260,6 +1260,11 @@ export class LibraryLanguage {
 			type.flags & ts.TypeFlags.BooleanLike ? 'boolean' : checker.isTypeAssignableTo(type, checker.getNumberType()) ? 'number' :
 			collections?.kind(type) ?? (buffers?.isType(type) ? 'buffer' + buffers.kind(type) : undefined);
 	}
+	// The length of a string or list is an int that the operation creates. A
+	// record can store its length with another type.
+	mixesLength(node, name, kinds) {
+		return name === 'length' && kinds.has(undefined) && !(node.flags & ts.NodeFlags.JavaScriptFile);
+	}
 	// A string and an array share their length and index reads. Every other
 	// member of a built-in type is an operation of that one type.
 	checkMember(fn, node) {
@@ -1269,7 +1274,7 @@ export class LibraryLanguage {
 		const type = this.receiverType(access), { checker } = this.compiler;
 		const kinds = new Set((type.isUnion() ? type.types : [type]).map(item => this.builtinKind(item)));
 		const shared = [...kinds].every(kind => kind === undefined || kind === 'string' || kind === 'array');
-		if (kinds.size > 1 && !shared) this.failMixed(fn, access, this.typeText(type));
+		if (kinds.size > 1 && (!shared || named && this.mixesLength(access, access.name.text, kinds))) this.failMixed(fn, access, this.typeText(type));
 		if (named || !checker.isTypeAssignableTo(checker.getTypeAtLocation(access.argumentExpression), checker.getStringType()) ||
 			!(shared ? ts.isCallExpression(node) && [...kinds].some(Boolean) : kinds.size)) return;
 		const key = checker.getTypeAtLocation(access.argumentExpression), name = key.isStringLiteral() ? key.value : 'name';

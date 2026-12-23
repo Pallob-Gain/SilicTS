@@ -954,6 +954,8 @@ export class SoundTypes {
 			}
 			return;
 		}
+		const operation = this.operation(source, target);
+		if (operation) return path + operation;
 		if (source.kind !== 'object' || target.kind !== 'object') {
 			if (source.type && target.type && this.checker.isTypeAssignableTo(source.type, target.type)) return;
 			if (source.kind === target.kind && (target.literal === undefined || source.literal === target.literal)) return;
@@ -1049,6 +1051,16 @@ export class SoundTypes {
 			}
 		}
 		return;
+	}
+	// A string, a Map and other built-in values have no stored fields. Code that
+	// has only the record type { size: int } would read one.
+	operation(source, target) {
+		if (target.kind !== 'object' || target.nativeOrigin || target.classType || this.trustedIntrinsics.has(target.symbol)) return;
+		const origin = source.nativeOrigin ?? (source.kind === 'native' ? source.name : ['string', 'number', 'boolean'].includes(source.kind) ? source.kind : undefined);
+		if (!origin || /(?:Iterator|Generator)$/.test(origin)) return;
+		const member = target.type?.getProperties().find(item => !item.name.startsWith('__@') && this.property(source, item.name) &&
+			(origin !== 'RegExp' || fixedMember(item)));
+		if (member) return member.name + ' is a built-in operation of ' + origin.replace(/^sdk:/, '') + ', not a field that a record type can read. Declare the built-in type, or pass a record that holds the value';
 	}
 	// TypeScript widens numeric defaults to number. Use the same inferred
 	// storage for direct callers and function-value compatibility checks.
