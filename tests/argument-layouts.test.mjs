@@ -143,7 +143,8 @@ test('an open edge, accessor, dynamic key or leaked alias invalidates the whole 
 		console.log(square(a),square(b));`;
 	const checked = text => {
 		const body = instructions(compile(text), 'square').map(i => i.op);
-		assert.ok(body.includes(OP.VALUE_OP) && !body.includes(OP.FIELD_GET), text);
+		// The read goes through a helper function or the general property read.
+		assert.ok((body.includes(OP.VALUE_OP) || body.includes(OP.CALL)) && !body.includes(OP.FIELD_GET), text);
 	};
 	checked(source);
 	checked(source.replace('square(b)', 'square(a)').replace('const a={x:f64(2)};', 'const a={x:f64(2)}; const escaped=new Set<P>([a]); console.log(escaped.size);'));

@@ -43,7 +43,8 @@ function run(t, source, count, trap, logs = model(source)) {
 const lengths = 'const lengths: i32[] = [0, 1, 2, 3, 12, 13, 14, 15, 16, 17, 27, 28, 40, 130];';
 
 // `join` keeps the source lists ordinary arrays. The inline callback of
-// `map` is one of the strips with either storage.
+// `map` is one of the strips with either storage, and so are both loops that
+// fill the module arrays.
 for (const [storage, use] of [['compact', ''], ['ordinary', 'if (n < 0) console.log(list.join());']])
 test(`counted ${storage} list, byte and offset walks run in strips at every length`, { timeout: 600000 }, t => run(t, `
 	function fill(list: i32[], n: i32) {
@@ -126,7 +127,7 @@ test(`counted ${storage} list, byte and offset walks run in strips at every leng
 	}
 	ramp(wide, 100);
 	console.log(bytes(data, 100), words(word, 200));
-`, 13));
+`, 14));
 
 test('exits, wraps and leased fields leave a strip at the exact iteration and charge', { timeout: 600000 }, t => run(t, `
 	function clamp(value: i32): i32 {

@@ -518,7 +518,10 @@ test('register allocation preserves native code shape and may eliminate moves', 
 				if (scaled) assert.deepEqual(allocated.native, ['mul i32 %left_pc, %right_pc'], label);
 				assert.deepEqual(allocated.native, virtual.native, label);
 				assert.deepEqual(allocated.allocas, slots, label);
-				assert.deepEqual(operations(allocated), expectedCalls, label);
+				// Copies of one receiver in a shared slot also share its view.
+				const view = 'uvm_aot_record_view', others = calls => calls.filter(call => call !== view);
+				assert.deepEqual(others(operations(allocated)), others(expectedCalls), label);
+				assert.ok(count(allocated, view) <= count(virtual, view), label);
 			}
 			for (const call of ['uvm_aot_move', 'uvm_aot_const'])
 				assert.ok(count(allocated, call) <= count(virtual, call), label + ' ' + call);

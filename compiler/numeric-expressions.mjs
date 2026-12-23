@@ -835,7 +835,7 @@ export function machineExpressions(validator, declarations, options) {
 			}
 			const to = ts.isShorthandPropertyAssignment(slot)
 				? binding(checker.getShorthandAssignmentValueSymbol(slot)?.valueDeclaration) ?? expression(leaf)
-				: expression(leaf);
+				: setterWidth(leaf) ?? expression(leaf);
 			if (!to) {
 				// Another value is copied unchanged. The soundness checker still
 				// compares the storage of a container with that of its target.
@@ -877,7 +877,7 @@ export function machineExpressions(validator, declarations, options) {
 		const source = unwrap(iterable), fresh = isLiteral(source);
 		const rows = js(iterable) ? undefined : (row, key, path) => fresh && mixedWidth(source, ['*', ...path]) || slotWidth(iterable, row, key);
 		if (pattern(target)) return patternPlan(target, undefined, value && checker.getNonNullableType(value), entry, entry ? undefined : rows);
-		const to = expression(target), from = awaitModifier && settledElements(iterable) || loopWidth(iterable) || annotated(value);
+		const to = setterWidth(target) ?? expression(target), from = awaitModifier && settledElements(iterable) || loopWidth(iterable) || annotated(value);
 		if (!to || !from || !value) return;
 		patternStores.set(target, { from, to, mixed: mixes(value), clamp: clampedStore(target), ...modularStore(target) });
 	}
@@ -890,14 +890,14 @@ export function machineExpressions(validator, declarations, options) {
 			return;
 		}
 		if (op === '=' || op === '??=' || op === '||=' || op === '&&=') {
-			const target = expression(left) ?? ((ts.isElementAccessExpression(left) || ts.isPropertyAccessExpression(left))
+			const read = expression(left), target = setterWidth(left) ?? read ?? ((ts.isElementAccessExpression(left) || ts.isPropertyAccessExpression(left))
 				? dictionaryWidth(left, true) : undefined);
 			if (target && clampedStore(left)) clamp(right);
 			else convert(right, target, modularStore(left));
 			return js(node) ? scriptStore(node, target) : target;
 		}
 		if (op?.endsWith('=') && arithmetic.has(op.slice(0, -1))) {
-			const target = expression(left);
+			const target = updatedWidth(left);
 			if (js(node)) return scriptUpdate(node, target, left);
 			const from = compute(node, op.slice(0, -1), left, right, target);
 			if (target && from) conversions.set(node, { to: target, from, writeBack: true, ...(clampedStore(left) && { mode: 'clamp' }) });
@@ -906,6 +906,21 @@ export function machineExpressions(validator, declarations, options) {
 		if (!arithmetic.has(op) && !relations.has(op)) return;
 		if (op === '+' && typeAt(node).flags & ts.TypeFlags.StringLike) return;
 		return compute(node, op, left, right, destination);
+	}
+	/** A write to an accessor stores the type of its setter's parameter. */
+	function setterWidth(node) {
+		node = unwrap(node);
+		if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return;
+		const symbol = symbolOf(ts.isPropertyAccessExpression(node) ? node : unwrap(node.argumentExpression));
+		const slot = symbol?.declarations?.find(ts.isSetAccessorDeclaration)?.parameters[0];
+		return slot && (binding(slot) ?? annotated(typeAt(node)));
+	}
+	/** The one type that a += b or a++ reads and stores. */
+	function updatedWidth(node) {
+		const read = expression(node), to = setterWidth(node);
+		if (read && to && read !== to) report(node, 98019,
+			'The getter returns ' + read + ' and the setter takes ' + to + '. Read the value first, then assign the new one.');
+		return to ?? read;
 	}
 	// An assignment in JavaScript has the value of its right side, which
 	// the store may round. Keep that value where the program reads it.
@@ -1787,7 +1802,7 @@ export function machineExpressions(validator, declarations, options) {
 		if (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) {
 			const op = ts.tokenToString(node.operator);
 			if (op === '++' || op === '--') {
-				const to = expression(node.operand);
+				const to = updatedWidth(node.operand);
 				if (to) conversions.set(node, { to, from: resultType(op[0], to, 'i32', pointer), writeBack: true,
 					...(clampedStore(node.operand) && { mode: 'clamp' }) });
 				return to;
@@ -1821,7 +1836,7 @@ export function machineExpressions(validator, declarations, options) {
 					types.nativeKind(checker.getNonNullableType(typeAt(node)));
 				if (kind) return kind;
 			}
-			const symbol = symbolOf(node), decl = symbol?.valueDeclaration;
+			const symbol = symbolOf(node), decl = symbol?.declarations?.find(ts.isGetAccessorDeclaration) ?? symbol?.valueDeclaration;
 			if (symbol && !decl && ts.isPropertyAccessExpression(node)) {
 				const width = derivedMember(node.expression, node.name.text, node, symbol);
 				if (width) return width;

@@ -111,7 +111,10 @@ export function emitArrayCallback(lib, fn, name, object, node, body, steady) {
 	if (reduce && extra === undefined) {
 		counter.test(more, length);
 		empty = fn.emit(OP.JUMP_FALSE, more);
-		read(result);
+		// JavaScript folds a list of machine numbers in binary64.
+		const from = compiler.machine?.report.scriptCalls.get(node), first = from ? fn.register(node) : result;
+		read(first);
+		if (from) fn.emit(OP.MOVE, result, lib.copied(fn, node, first, { from, to: 'f64' }), 0, node);
 		counter.advance();
 	}
 	const start = fn.instructions.length, exits = [];

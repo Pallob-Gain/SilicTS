@@ -188,6 +188,11 @@ the host. Keep the host responsive while a session runs.
   `compiler/checked-operands.mjs` now checks such an operand once, in an
   instruction of its own, and native code compares the tag in place. See
   [checked values](../spec/aot-abi-v10.md#checked-values).
+- N1. A number written through a setter without a getter kept the type of the
+  value, so `gauge.level = 0.1` stored an `f32` in an `f64` field and stopped the
+  program. Every write now converts to the parameter type of the setter. An
+  update such as `a.level += 1` is a compile error if the getter and the setter
+  have different types.
 - Merging these branches found one more defect. A field read that writes its
   result back on its direct and on its general path gave both the same name,
   and LLVM rejected the function.
