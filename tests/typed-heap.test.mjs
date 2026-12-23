@@ -164,27 +164,28 @@ test('copy planning keeps reordered super calls, decorated classes, optional inp
 	await checkOutput(t, result.binary, ['2 1 1 7 12 1']);
 });
 
-test('copy-only constructors preserve argument order and prototype, and custom initialization stays general', async t => {
+test('constructors that copy or compute preserve argument order and prototype, and one with effects stays general', async t => {
 	const { body, id, binary } = compile(`
 		class Pair { a:f64; b:f64; constructor(a:f64,b:f64){this.a=a;this.b=b;} }
 		class Other { n:f64; constructor(n:f64){this.n=n+1;} }
+		class Custom { n:f64; constructor(n:f64){console.log('custom');this.n=n;} }
 		function first(){console.log('first');return 1;}
 		function second(){console.log('second');return 2;}
 		const pair=new Pair(first(),second());
 		const other=new Other(2);
-		console.log(pair instanceof Pair, pair.a, pair.b, other.n);
+		const custom=new Custom(4);
+		console.log(pair instanceof Pair, pair.a, pair.b, other.n, custom.n);
 	`);
 	const code = body('startup'), news = code.filter(i => i.op === OP.STRUCT_NEW);
-	assert.equal(news.length, 1);
-	assert.equal(news[0].c >>> 16, 3);
+	assert.deepEqual(news.map(i => i.c >>> 16), [3, 2]);
 	const calls = code.filter(i => i.op === OP.CALL && [id('first'), id('second')].includes(i.b));
 	assert.deepEqual(calls.map(i => i.b), [id('first'), id('second')]);
 	assert.ok(calls[1].pc < news[0].pc);
 	assert.ok(!code.some(i => i.op === OP.VALUE_OP && [VALUE.IS_PROTOTYPE, VALUE.CLASS_TAG].includes(i.b)));
 	assert.equal(news[0].prototypeRep, REP.UNDEFINED);
-	assert.deepEqual(fields(code).map(i => [i.op, i.c >>> 16]), [[OP.FIELD_GET, 10], [OP.FIELD_GET, 10]]);
+	assert.deepEqual(fields(code).map(i => [i.op, i.c >>> 16]), Array(3).fill([OP.FIELD_GET, 10]));
 	assert.ok(accesses(code, VALUE.GET).length);
-	await checkOutput(t, binary, ['first', 'second', 'true 1 2 3']);
+	await checkOutput(t, binary, ['first', 'second', 'custom', 'true 1 2 3 4']);
 });
 
 test('fixed-width construction bypasses a conversion only for a proven producer', async t => {
