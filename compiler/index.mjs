@@ -1207,7 +1207,7 @@ class BootstrapCompiler extends Compiler {
 			return !ts.isCallExpression(parent) || parent.expression !== node ? !this.writesTo(node) : false;
 		};
 		const inResource = node => {
-			for (let { parent } = node; parent && !ts.isStatement(parent); parent = parent.parent)
+			for (let { parent } = node; parent && !ts.isStatement(parent) && !ts.isFunctionLike(parent); parent = parent.parent)
 				if (ts.isCallExpression(parent) && this.resourceCall(parent)) return true;
 			return false;
 		};
