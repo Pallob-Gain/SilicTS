@@ -1041,7 +1041,9 @@ test('compact number storage requires a closed set of array uses, including ever
 		'const a: f64[] = [1, 2]; const alias = a; console.log(JSON.stringify(alias));',
 		'const a = [1, 2]; const b = a; console.log(b.join(" "));',
 		'const a = ["x", "y"]; console.log(a[0]);',
-		'const a = [1, 2]; console.log(a?.length);'
+		'const a = [1, 2]; console.log(a?.length);',
+		'const a: f64[] = [1, 2]; console.log(a[Symbol.iterator]().next().value);',
+		"const a: f64[] = [1, 2]; const key: 0 | 'length' = a.length > 1 ? 0 : 'length'; console.log(a[key]);"
 	]) assert.equal(lists(source), 0, source);
 	const { body, all } = inspect(compileFileArtifact('examples/benchmark/main.ts', { packageVersion: 40 }));
 	// Each int list includes a type exemplar. The measured map also supplies the output length.

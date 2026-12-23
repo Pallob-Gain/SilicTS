@@ -120,6 +120,9 @@ export function containerFlow(compiler) {
 	const typeOf = node => checker.getTypeAtLocation(node);
 	const scalarType = type => type.isUnion() ? type.types.every(scalarType) :
 		!!(type.flags & scalarFlags) || !!compiler.primitiveLanguage.typeKind(type);
+	// Any other key, such as a name or Symbol.iterator, can select a method.
+	const indexType = type => type.isUnion() ? type.types.every(indexType) :
+		!!(type.flags & ts.TypeFlags.NumberLike) || !!compiler.primitiveLanguage.typeKind(type);
 	const arrayType = type => {
 		type = checker.getNonNullableType(type);
 		return checker.isArrayType(type) ? type : undefined;
@@ -490,7 +493,9 @@ export function containerFlow(compiler) {
 		value(node);
 		for (const [index, arg] of args.entries()) {
 			if (ts.isSpreadElement(arg)) {
-				open(arg.expression);
+				const source = value(arg.expression);
+				if (compiler.machine.report.conversions.get(arg)?.mode === 'copy') source?.add('copies', arg);
+				else source?.setOpen();
 				target.setOpen();
 				continue;
 			}
@@ -515,8 +520,7 @@ export function containerFlow(compiler) {
 				} else if (!ts.isCallExpression(parent) || unwrap(parent.expression) !== node) receiver.setOpen();
 				return;
 			}
-			const index = node.argumentExpression;
-			if (!scalarType(typeOf(index)) || typeOf(index).flags & ts.TypeFlags.StringLike) return receiver.setOpen();
+			if (!indexType(typeOf(node.argumentExpression))) return receiver.setOpen();
 			if (chain) receiver.setGeneral();
 			receiver.add('reads', node);
 			return;
