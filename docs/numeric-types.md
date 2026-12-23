@@ -52,6 +52,12 @@ total += counts.get('ready') ?? 0;
 
 Here the accumulator stays `int`. An ambiguous mix of integers and fractions needs a declared type.
 
+The compiler rejects these forms:
+
+- `let total = 0.0; for (const row of rows) total += row[0]!` with an `f64[][]`, or a write of an `f64` callback parameter. The type of `total` does not follow from such a write. Declare `let total: f64 = 0`.
+- `parts.map(Number)`, `values.map(String)` and `values.filter(Boolean)`. Pass a function, such as `part => Number(part)`.
+- `length` or `size` of a value that can be two kinds of container, such as `Uint8Array | Int16Array` or `Map<string, int> | Set<string>`. Test for each kind with `instanceof` first. For two kinds of typed array, `const { length } = bytes` also works.
+
 ## Arithmetic and conversions
 
 - Integer division truncates toward zero. `3 / 2` is `1`. Use a floating operand such as `3.0 / 2` for a fractional result.

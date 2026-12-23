@@ -295,6 +295,19 @@ test('a literal that cannot join the container beside it is a compile error', ()
 	compileSource(start + 'const l: { x: int }[] = [half, { x: big }]; console.log(String(l[1]!.x));', { fileName: 'main.ts' });
 });
 
+test('a new generic result stores an integer argument as the f64 of its destination', t => compareTyped(t, `
+	class Box<T> { constructor(public v: T) {} }
+	function wrap<T>(value: T): Box<T> { return new Box(value); }
+	function list<T>(value: T): T[] { return [value]; }
+	let n: int = 5;
+	const wide: i64 = 7, box: Box<f64> = wrap(n), values: f64[] = list(wide), given: Promise<f64> = Promise.resolve(n);
+	box.v += 0.5; values.push(0.1);
+	console.log(box.v + ' ' + values[0]! / 2 + ' ' + values[1]!);
+	async function read(request?: Promise<f64>) { return await (request ?? Promise.resolve(n)); }
+	async function main() { console.log((await given) / 2 + ' ' + (await read()) / 2 + ' ' + (await read(Promise.resolve(0.1)))); }
+	main().catch(() => {});
+`, ['5.5 3.5 0.1', '2.5 2.5 0.1'], () => {}));
+
 test('nested containers in a new Map or Set have the types of a written destination', t => compareTyped(t, `
 	interface Step { x: f64; y?: i64 }
 	const out: string[] = [];

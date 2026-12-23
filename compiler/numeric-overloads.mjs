@@ -641,13 +641,13 @@ function projectResult(node, signature, slots, exact, { checker, annotated, poin
 	const erased = [...exact].find(([parameter, kind]) => {
 		seen.clear();
 		const shown = inferred?.[declaration.typeParameters.findIndex(p => checker.getTypeAtLocation(p.name) === parameter)];
-		return kind !== 'f64' && shown && annotated(shown) !== kind && nonNull(template) !== parameter && mentions(template, parameter);
+		return shown && annotated(shown) !== kind && (kind !== 'f64' || annotated(shown)) && nonNull(template) !== parameter && mentions(template, parameter);
 	});
 	if (!erased) return;
 	const replacements = projected?.replacements ?? [...slots].map(([parameter, slot], i) => !slot.named && exact.get(parameter) ||
 		projectedArgument(inferred[i], new Map(), { checker, annotated, pointer, names }));
 	if (replacements.every(Boolean)) constructorProjections?.set(node, { declaration, argumentsText: replacements.join(','), names });
-	else report(node, 98019, "The result of this call would store '" + erased[1] + "' as 'f64'. Specify the type arguments of the call.");
+	else report(node, 98019, "The result of this call needs '" + erased[1] + "'. Specify the type arguments of the call.");
 }
 
 // A callback result of the same T as a constant seed is a write (§3.1.9).
