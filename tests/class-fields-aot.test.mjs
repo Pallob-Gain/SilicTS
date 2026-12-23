@@ -123,6 +123,38 @@ test('a constructor computes fields from its parameters', { timeout: 600000 }, t
 	}, undefined, result => compareCountdown(result, model(source)));
 });
 
+test('a constructor keeps every effect that is not the store of a field', { timeout: 600000 }, t => {
+	const source = `
+		class Parameter { private kept: i32 = 0; constructor(v: i32) { this.value = v; } set value(v: i32) { this.kept = v * 2; } get value(): i32 { return this.kept; } }
+		class Literal { a: i32 = 0; b: i32; constructor(v: i32) { this.b = v; this.mode = 3; } set mode(v: i32) { this.a = v * 10; } }
+		class WriteOnly { a: i32; constructor(v: i32) { this.a = v; this.flag = true; } set flag(v: boolean) { console.log('flag', v); } }
+		class Both { a: i32 = 0; b: i32; constructor(v: i32, w: i32) { this.b = v; this.mode = w; } set mode(v: i32) { this.a = v * 10; } get mode(): i32 { return this.a / 10; } }
+		function say(v: i32): i32 { console.log('say', v); return v; }
+		class Unread { a: i32; private unread: i32; constructor(v: i32) { this.a = v * 2; this.unread = say(v); } }
+		function all(v: i32): void {
+			const parameter = new Parameter(v), literal = new Literal(v), only = new WriteOnly(v), both = new Both(v, v + 1), unread = new Unread(v);
+			console.log(parameter.value, literal.a, literal.b, only.a, both.a, both.b, both.mode, unread.a);
+		}
+		all(5); all(-2);
+	`;
+	return compareTyped(t, source, model(source), () => {}, undefined, result => compareCountdown(result, model(source)));
+});
+
+test('an argument keeps its value when a later one assigns its variable', { timeout: 600000 }, t => {
+	const source = `
+		class Sum { all: i32 = 0; count: i32 = 0; add(a: i32, b: i32): i32 { this.count++; this.all += a * 10 + b; return this.all; } }
+		function run(n: i32): void {
+			const sum = new Sum();
+			let x: i32 = 1;
+			for (let i: i32 = 0; i < n; i++) { sum.add(x, (x = x + 1)); sum.add(i, x++); sum.add(x, sum.add(x, 1) & 7); }
+			console.log(sum.all, sum.count, x);
+		}
+		run(5); run(0);
+	`;
+	return compareTyped(t, source, model(source), ir => assert(functions(ir).some(body => calls(body, 'checkpoint') && !calls(body, 'prepare_call'))),
+		undefined, result => compareCountdown(result, model(source)));
+});
+
 test('a new property replaces the body behind a view', { timeout: 600000 }, t => {
 	const source = `
 		interface Point { x: f64; y: f64; note?: f64; }
@@ -233,3 +265,84 @@ test('an expanded method releases its buffers before the next round', { timeout:
 		return sum + codec.total;
 	}
 	console.log(run(6));`, ['18000045'], () => {}));
+
+// Each part needs its own dead references gone. The method of the first two
+// replaced a buffer after loading it, which left the old one to the register.
+test('an expanded method keeps nothing alive after its last use', { timeout: 600000 }, t => compareTyped(t, `
+	class Frame {
+		a = new Uint8Array(4); b = new Uint8Array(4); count: i32 = 0;
+		fill(size: i32): void { this.a = new Uint8Array(size); this.b = new Uint8Array(size); this.count++; }
+		drop(): i32 { const a = this.a, b = this.b; this.a = new Uint8Array(1); this.b = new Uint8Array(1); this.count++; return a.length + b.length; }
+		first(): i32 { return this.a[0] + this.b[0] + this.a.length; }
+		take(): Uint8Array { const a = this.a; this.a = new Uint8Array(1); return a; }
+	}
+	const frame = new Frame();
+	function work(size: i32): i32 { const x = new Uint8Array(size), y = new Uint8Array(size), z = new Uint8Array(size); return x.length + y.length + z.length; }
+	function after(n: i32): i32 {
+		let sum = 0;
+		for (let i = 0; i < n; i++) { frame.fill(1000000); sum += frame.drop(); }
+		const x = new Uint8Array(1000000), y = new Uint8Array(1000000), z = new Uint8Array(1000000);
+		return sum + x.length + y.length + z.length;
+	}
+	function during(n: i32): i32 {
+		let sum = 0;
+		for (let i = 0; i < n; i++) { frame.fill(1000000); sum += frame.drop(); sum += work(1000000); }
+		return sum;
+	}
+	function read(n: i32): i32 {
+		let sum = 0;
+		for (let i = 0; i < n; i++) { frame.fill(900000); sum += frame.first(); frame.drop(); sum += work(1000000); }
+		return sum;
+	}
+	function taken(n: i32): i32 {
+		let sum = 0;
+		for (let i = 0; i < n; i++) { frame.fill(900000); const a = frame.take(); sum += a.length; frame.fill(900000); sum += a[0]; frame.fill(1); sum += work(1000000); }
+		return sum;
+	}
+	const slots: (Uint8Array | i32)[] = [0, 0];
+	class Pool {
+		used: i32 = 0;
+		put(at: i32, size: i32): void { slots[at] = new Uint8Array(size); this.used++; }
+		free(at: i32): i32 { const slot = slots[at]; slots[at] = 0; this.used--; return typeof slot === 'number' ? 0 : slot.length; }
+	}
+	function pooled(n: i32): i32 {
+		const pool = new Pool();
+		let sum = 0;
+		for (let i = 0; i < n; i++) { pool.put(0, 1000000); pool.put(1, 1000000); sum += pool.free(0) + pool.free(1); sum += work(1000000); }
+		return sum + pool.used;
+	}
+	class Texts {
+		size: i32 = 0;
+		build(seed: string): void {
+			const a = seed + 'a', b = seed + 'b', c = seed + 'c', d = seed + 'd', e = seed + 'e', f = seed + 'f';
+			this.size += a.length + b.length + c.length + d.length + e.length + f.length;
+		}
+	}
+	function strings(n: i32): i32 {
+		let long = 'x';
+		for (let i = 0; i < 16; i++) long += long;
+		const texts = new Texts(), seed = long.slice(0, 60000);
+		const x = new Uint8Array(1000000), y = new Uint8Array(1000000), z = new Uint8Array(1000000), w = new Uint8Array(300000);
+		for (let i = 0; i < n; i++) { texts.build(seed); texts.build(seed); texts.build(seed); texts.build(seed); }
+		return texts.size + x.length + y.length + z.length + w.length;
+	}
+	console.log(after(1)); console.log(during(3)); console.log(read(2)); console.log(taken(2)); console.log(pooled(2)); console.log(strings(2));`,
+['5000000', '15000000', '7800000', '7800000', '10000000', '6180048'], () => {}));
+
+test('a loop over expanded methods releases nothing if it does not allocate', { timeout: 600000 }, t => compareTyped(t, `
+	class Track {
+		at: i32 = 0; readonly points = new Int32Array(16); readonly seen = new Uint8Array(16);
+		put(value: i32): void { this.points[this.at] = value; this.seen[this.at] = 1; this.at = (this.at + 1) % 16; }
+		sum(): i32 { return this.points[this.at] + this.seen[this.at]; }
+	}
+	const one = new Track(), two = new Track();
+	function run(n: i32): i32 {
+		let all = 0;
+		for (let i = 0; i < n; i++) { one.put(i); two.put(all); all = (all + one.sum() * 3 + two.sum()) % 1009; }
+		return all;
+	}
+	console.log(run(40));`, ['531'], ir => {
+	const loops = functions(ir).filter(body => calls(body, 'checkpoint'));
+	assert.equal(loops.length, 1);
+	assert.equal(calls(loops[0], 'release'), 0);
+}));

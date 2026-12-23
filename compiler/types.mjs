@@ -319,7 +319,8 @@ export function writeRegisterTypes(writer, program) {
 	}
 	for (const [id, fn] of program.functions.entries()) {
 		writer.u8(parameters[id].length);
-		writer.u8(4 | (fn.async ? 1 : 0) | (fn.generator ? 2 : 0)); // conservatively fallible
+		// Conservatively fallible. Bit 3 asks for the early release of dead references.
+		writer.u8(4 | (fn.async ? 1 : 0) | (fn.generator ? 2 : 0) | (fn.expanded ? 8 : 0));
 		writer.u16(results[id]);
 		for (const rep of parameters[id]) writer.u16(rep);
 	}

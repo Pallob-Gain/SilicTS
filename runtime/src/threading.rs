@@ -2898,6 +2898,27 @@ mod tests {
             Some(Value::Callable(copy.clone()))
         );
     }
+
+    // Native code reads a variable of a proven type without a tag check.
+    #[test]
+    fn a_worker_owns_a_copy_of_each_variable_with_its_type() {
+        let mut native = NativeState::default();
+        for value in [Value::from(43i32), Value::from(7u8), Value::Number(-0.), Value::Bool(true), Value::String("text".into())] {
+            let Value::Cell(source) = native.asynchronous.cell(value.clone()).unwrap() else { unreachable!() };
+            let captures = vec![Value::Cell(source.clone()), Value::Cell(source.clone())];
+            let callback = native.asynchronous.callable(async_state::Callable::Function { function: 0, captures }).unwrap();
+            let graph = Graph::capture(&callback).unwrap();
+            let mut child = NativeState::default();
+            let Value::Callable(copy) = graph.restore(&mut child).unwrap() else { unreachable!() };
+            let async_state::Callable::Function { captures, .. } = &*copy else { unreachable!() };
+            let [Value::Cell(first), Value::Cell(second)] = &captures[..] else { unreachable!() };
+            assert!(crate::variable::CellRef::ptr_eq(first, second) && !crate::variable::CellRef::ptr_eq(first, &source));
+            assert_eq!(*first.borrow(), value);
+            assert_eq!(crate::typed::Rep::of(&first.borrow()), crate::typed::Rep::of(&value));
+            *first.borrow_mut() = Value::Undefined;
+            assert_eq!(*source.borrow(), value);
+        }
+    }
 }
 
 #[cfg(all(test, not(target_os = "espidf")))]

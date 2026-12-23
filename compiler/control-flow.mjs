@@ -352,7 +352,8 @@ export class ControlFlowLanguage {
 		} else {
 			// Evaluate effectful expressions only on the original unmatched path.
 			for(const clause of cases){
-				const value=fn.expression(clause.expression),matches=fn.register(clause);fn.emit(OP.EQ,matches,discriminant,value);
+				let matches=this.compiler.machine?.caseTest(fn,node.expression,discriminant,clause.expression);
+				if(matches===undefined){const value=fn.expression(clause.expression);matches=fn.register(clause);fn.emit(OP.EQ,matches,discriminant,value);}
 				const next=fn.emit(OP.JUMP_FALSE,matches);targets.push({clause,jump:fn.emit(OP.JUMP)});fn.patch(next);
 			}
 			otherwise=fn.emit(OP.JUMP);

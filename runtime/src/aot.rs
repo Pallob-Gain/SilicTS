@@ -1531,6 +1531,11 @@ pub const OPEN_UNSIGNED: u32 = 1 << 31;
 /// and gives undefined where the list has no element.
 pub const OPEN_OPTIONAL: u32 = 1 << 30;
 
+#[inline(always)]
+pub(crate) fn open_index(destination: u32, index: u32) -> i64 {
+    if destination & OPEN_UNSIGNED != 0 { i64::from(index) } else { i64::from(index as i32) }
+}
+
 /// SEQ_GET or SEQ_AT with a native index. After OK the destination register holds the
 /// element, and `out` a view of it as `uvm_aot_record_view` gives for the
 /// layout in `want` (with or without `RECORD_VIEW_OPEN`), or a window as `uvm_aot_lane_list_window` or
@@ -1542,9 +1547,7 @@ pub const OPEN_OPTIONAL: u32 = 1 << 30;
 pub unsafe extern "C" fn uvm_aot_seq_get_open(
     ctx: *mut Context, destination: u32, receiver: u32, index: u32, want: u32, out: *mut OpenElement,
 ) -> i32 {
-    let index = if destination & OPEN_UNSIGNED != 0 { i64::from(index) } else { i64::from(index as i32) };
-    let register = (destination & !(OPEN_UNSIGNED | OPEN_OPTIONAL)) as usize;
-    machine(ctx).open_element(register, receiver as usize, (index, destination & OPEN_OPTIONAL != 0), want, &mut *out)
+    machine(ctx).open_element(destination, receiver as usize, index, want, &mut *out)
 }
 
 /// SEQ_OP push of a native value whose result is never read. `bits` has the

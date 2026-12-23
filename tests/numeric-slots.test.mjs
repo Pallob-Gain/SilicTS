@@ -62,6 +62,32 @@ test('a tuple slot with a computed type keeps its actual width', t => compareTyp
 	console.log(\`\${ints[1]} \${ints[1] === 14} \${reals[1] === 0.1} \${reals[1] / 2}\`);
 `, ['14 true true 0.05'], () => {}));
 
+// A numeric label needs no runtime call. A label with an effect runs only
+// after every earlier label failed.
+test('numeric case labels compare in native code', async t => {
+	const kinds = ['i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64', 'f32', 'f64'];
+	const source = kinds.map(kind => `function by_${kind}(k: ${kind}): i32 {
+		switch (k) { case 0: return 5; case 1: return 7; case 9: case 11: return 8; case 300: return 9; case 2.5: return 4; default: return 1; } }
+	`).join('') + `let seen = '';
+	function label(value: i32): i32 { seen += String(value); return value; }
+	function dynamic(k: u8): i32 { switch (k) { case label(1): return 10; case label(2): return 20; default: return 30; } }
+	class Level { get value(): i16 { seen += 'g'; return 2; } }
+	function level(from: Level): i32 { switch (from.value) { case 1: return 1; case 2: return 2; default: return 3; } }
+	function wide(k: i64, other: f64): string { switch (k) { case other: return 'same'; default: return 'apart'; } }
+	console.log(dynamic(1), dynamic(2), dynamic(3), level(new Level()), seen);
+	console.log(wide(9007199254740993, 9007199254740992), wide(9007199254740992, 9007199254740992));
+	console.log(by_f32(2.5), by_f64(2.5), by_f64(0.0 / 0.0), by_f32(-0.0));
+` + kinds.map(kind => `console.log('${kind}', by_${kind}(0), by_${kind}(1), by_${kind}(11), by_${kind}(44), by_${kind}(2));
+`).join('');
+	await compareTyped(t, source, ['10 20 30 2 11212g', 'apart same', '4 4 1 5',
+		...kinds.map(kind => kind + ' 5 7 8 1 1')], ir => {
+		const fast = ir.replace(/^define[^\n]*_strict\([\s\S]*?\n}/gm, '');
+		// Startup converts the folded NaN. No comparison is left.
+		const calls = [...fast.matchAll(/call [^\n]*@uvm_aot_(eq|primitive|primitive_scalar)\(/g)].map(match => match[1]);
+		assert.deepEqual(calls, ['primitive_scalar']);
+	});
+});
+
 test('a case literal takes the width of the switch value', t => compareTyped(t, `${values}
 	const TENTH = 0.1;
 	function real(x: f64): string { switch (x) { case -0.1: return 'minus'; case 0.05 + 0.05: return 'tenth'; case 3: return 'three'; case 1e300: return 'huge'; default: return 'none'; } }

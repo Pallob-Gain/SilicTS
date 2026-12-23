@@ -71,7 +71,8 @@ export function inlineMethods(compiler) {
 			if (pc < 0) break;
 			const body = originals[fn.instructions[pc][2]];
 			growth += body.code.length;
-			expanded = true;
+			// The references of the body now end in this function.
+			expanded = fn.expanded = true;
 			origin = expand(compiler, fn, pc, body, handlers.get(fn.id) ?? [], origin);
 		}
 	}

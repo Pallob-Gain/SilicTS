@@ -55,7 +55,9 @@ be synchronous, capture nothing and contain no `try`. Its scalar arguments and
 result then stay native, and all accesses to one receiver share one check. A
 failure keeps the source position of the method and reaches the handler of the
 caller. A field that holds a reference is loaded once before a loop when no
-operation in the loop can write that field or run other application code.
+operation in the loop can write that field or run other application code. An
+object, buffer or string that only the method still holds is released before the
+next instruction that needs memory, just as if the method had returned.
 
 Inside a method, `this.other()` is a direct call if every class derived from
 this one has the same `other`. The program must also never read the calling

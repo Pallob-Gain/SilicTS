@@ -58,6 +58,19 @@ fn optional_index_read(opcode: u8, b: usize) -> bool {
     opcode == 83 || (opcode == 55 && matches!(b, 1 | 161 | 214 | 226..=235))
 }
 
+/// A completed operation that leaves its result in the frame. Its status has
+/// one successor, so the verified kind of the destination holds there. The
+/// operations which are not listed can unwind, suspend or resume, or bind
+/// their result in another way. The steps of an iterator (214 to 217) keep
+/// their flag in the frame, where the plans of whole traversals expect it.
+fn frame_result(function: &Function, operation: Operation) -> Option<Kind> {
+    let Operation::Value { opcode, a, b, .. } = operation else { return None };
+    let plain = matches!(opcode, 35 | 54 | 55 | 84)
+        && !guarded_index_read(opcode, b) && !optional_index_read(opcode, b) && !(opcode == 55 && matches!(b, 209 | 214..=217))
+        && writes(operation) == [Some(a), None];
+    plain.then(|| verified_kind(function, a)).flatten().filter(|kind| kind.native())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     Bottom,
@@ -1402,6 +1415,7 @@ fn infer_values(
                 }
                 match function.blocks[pc].operation {
                     Operation::Call { target, .. } if properties.get(target).is_some_and(Option::is_none) => {}
+                    operation if frame_result(function, operation).is_some() => {}
                     _ => return Kind::Dynamic,
                 }
             }
@@ -1604,7 +1618,13 @@ fn infer_values(
                         _ if crate::values::writes(block.operation)[0].is_none() => continue,
                         _ => Kind::Dynamic,
                     };
-                    (a, result)
+                    // Take any other verified result from the frame, but only
+                    // if native code needs that kind. It costs one read.
+                    let known = result == Kind::Dynamic && proof == Proof::Function
+                        && function.bindings.machine_numbers
+                        && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
+                        && frame_result(function, block.operation) == Some(read(block.pc));
+                    (a, if known { read(block.pc) } else { result })
                 }
                 Operation::Call {
                     target,
@@ -3105,6 +3125,9 @@ impl Analysis {
             property_reads[*pc] || buffer_reads[*pc] || !pure[*pc] && matches!(block.operation,
                 Operation::Value { opcode: 60 | 70 | 73, a, .. } | Operation::Value { opcode: 55, a, b: 211 | 213 | 218, .. }
                 | Operation::Call { destination: a, .. } if kinds[a].native())
+                || !pure[*pc] && frame_result(function, block.operation).is_some_and(|kind| {
+                    writes(block.operation)[0].is_some_and(|a| kinds[a] == kind)
+                })
         }).count();
         let bridge_slots = dirty_at.iter().map(Vec::len).sum::<usize>()
             + reload_slots
@@ -4204,9 +4227,13 @@ pub(super) fn emit(
     let direct_stores = if single && !mixed_reads { views::store_sites(function, analysis) } else { Vec::new() };
     // Managed consumers already see the frame. Only native consumers need
     // a second copy, including reads on loop back edges and in catch blocks.
+    // A managed operation whose verified result native code reads afterwards.
+    let in_frame = |block: &crate::ir::Block| !analysis.pure[block.pc]
+        && matches!(block.operation, Operation::Value { a, .. }
+            if analysis.kinds[a].native() && frame_result(function, block.operation).is_some());
     let reloads = verified_fixed && function.blocks.iter().any(|block| {
         !analysis.pure[block.pc] && matches!(block.operation, Operation::Value { opcode: 60 | 73, .. }
-            | Operation::Value { opcode: 55, b: 211 | 213 | 218, .. })
+            | Operation::Value { opcode: 55, b: 211 | 213 | 218, .. }) || in_frame(block)
     });
     // An immediately settled scalar await reads its operand's native bits
     // after the scheduler checkpoint. Keep these dependencies across loops,
@@ -4318,7 +4345,7 @@ pub(super) fn emit(
         refs::Staged::default()
     };
     staged.entry(out);
-    constructors.plan_runs(program, function, analysis, &sites, dirty_at, &arithmetic);
+    constructors.plan_runs(program, function, analysis, &sites, dirty_at, &arithmetic, (&captured, native_layout));
     // Bound expansion across repeated call sites as well as per projection.
     let mut alias_budget = 256;
     let needs_depth = function.blocks.iter().enumerate().any(|(pc, block)| {
@@ -4511,6 +4538,8 @@ pub(super) fn emit(
             Operation::Value { opcode, a, b, .. } if analysis.buffer_reads[pc] =>
                 (a, produces_index(pc, opcode, a, b)),
             Operation::Call { destination, .. } => (destination, produces(analysis.kinds[destination])),
+            Operation::Value { a, .. } if in_frame(block) && needs_copy(pc, a)
+                && (native_layout.is_none() || analysis.kinds[a] == Kind::UInt32) => (a, false),
             _ => continue,
         };
         scalar_output |= delivered;
@@ -5454,6 +5483,17 @@ class_ready_{pc}:
                     }
                 } else if matches!(opcode, 40..=43 | 56..=58 | 61..=64) || (opcode == 55 && b == 209) {
                     unwind.status(out, pc, &format!("value_{pc}"), block.catch, Some(&next));
+                } else if in_frame(block) {
+                    let ready = format!("result_ready_{pc}");
+                    fast_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &ready);
+                    writeln!(out, "{ready}:\n  ; silicts-internal").unwrap();
+                    if needs_copy(pc, a) {
+                        match native_layout.filter(|_| analysis.kinds[a] != Kind::UInt32) {
+                            Some(layout) => spills::load_result(out, analysis.kinds[a], a, pc, layout),
+                            None => load_scalar(out, a, analysis.kinds[a], &format!("result_{pc}"), "primitive_reload_trap"),
+                        }
+                    }
+                    writeln!(out, "  store i1 false, ptr %dirty_{a}\n  br label %{next}").unwrap();
                 } else {
                     fast_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &next);
                 }

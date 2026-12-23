@@ -1,0 +1,514 @@
+// SilicTS release planning for expanded methods, build host only. Project license not selected.
+use super::liveness::{definitions, difference, through, union, Proof, EMPTY};
+use super::Rep;
+use crate::{set_bit, successors, writes, Function, Instruction, Registers, Value};
+
+// What a reference register can hold at one point. A register number means
+// that another register holds the same value. INSIDE marks a value loaded
+// from the object in that register.
+/// Nothing that a release could free.
+const ABSENT: u16 = 0xfffc;
+/// The value of an input slot that is never written.
+const KEPT: u16 = 0xfffd;
+/// Loaded from a kept object, with no store since then.
+const ROOTED: u16 = 0xfffe;
+/// Possibly the last reference to the value.
+const OWNER: u16 = 0xffff;
+const INSIDE: u16 = 0x100;
+
+fn has(mask: &Registers, r: usize) -> bool {
+    mask[r / 64] & (1 << (r % 64)) != 0
+}
+
+fn join(left: u16, right: u16) -> u16 {
+    match (left, right) {
+        _ if left == right => left,
+        (ABSENT, other) | (other, ABSENT) => other,
+        (KEPT, ROOTED) | (ROOTED, KEPT) => ROOTED,
+        _ => OWNER,
+    }
+}
+
+/// The state of a value loaded from an object with the given state.
+fn inside(object: u16) -> u16 {
+    match object {
+        KEPT | ROOTED => ROOTED,
+        ABSENT | OWNER => OWNER,
+        register => INSIDE | register,
+    }
+}
+
+/// The value of register `r` goes away. What relied on it keeps the owner of
+/// the old value, or becomes a possible owner itself.
+fn forget(state: &mut [u16], r: usize) {
+    let old = std::mem::replace(&mut state[r], ABSENT);
+    let same = if old == ABSENT { OWNER } else { old };
+    for slot in state {
+        if *slot == r as u16 {
+            *slot = same;
+        } else if *slot == INSIDE | r as u16 {
+            *slot = inside(old);
+        }
+    }
+}
+
+/// Whether a release of `r` could free something: no register which outlives
+/// the instruction and no stored reference is known to keep the value.
+fn owed(state: &[u16], mut r: usize, live: &Registers) -> bool {
+    for _ in 0..state.len() {
+        match state[r] {
+            ABSENT | KEPT | ROOTED => return false,
+            OWNER => return true,
+            next => r = usize::from(next & 255),
+        }
+        if has(live, r) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reference registers that can hold text. Each of them is charged for its
+/// bytes, so a copy is no substitute for another.
+fn text_registers(f: &Function, references: &Registers) -> Registers {
+    let reps = f.register_reps.as_deref().unwrap();
+    let mut text = EMPTY;
+    for (r, rep) in reps.iter().enumerate() {
+        if *rep == Rep::String {
+            set_bit(&mut text, r);
+        }
+    }
+    for op in &f.code {
+        match op.opcode {
+            4 if has(references, op.a) => {
+                set_bit(&mut text, op.a);
+                set_bit(&mut text, op.b);
+                set_bit(&mut text, op.c);
+            }
+            70 if op.c == 3 => set_bit(&mut text, op.b),
+            _ => {}
+        }
+    }
+    loop {
+        let before = text;
+        for op in f.code.iter().filter(|op| matches!(op.opcode, 3 | 69)) {
+            if has(&text, op.a) || has(&text, op.b) {
+                set_bit(&mut text, op.a);
+                set_bit(&mut text, op.b);
+            }
+        }
+        if text == before {
+            return std::array::from_fn(|i| text[i] & references[i]);
+        }
+    }
+}
+
+struct Plan<'a> {
+    f: &'a Function,
+    constants: &'a [Value],
+    proof: Proof<'a>,
+    text: Registers,
+}
+
+impl Plan<'_> {
+    /// Property names and other short constants are not worth a release.
+    fn long_constant(&self, op: &Instruction) -> bool {
+        self.constants
+            .get(op.b)
+            .is_none_or(|value| match Rep::of(value) {
+                Rep::String => value.string_bytes() > 64,
+                rep => rep.managed(),
+            })
+    }
+
+    /// Whether the instruction can allocate, charge text or run other code.
+    /// Every operation which is not listed here counts as one that can.
+    fn observes(&self, op: &Instruction) -> bool {
+        let text = |r: usize| has(&self.text, r);
+        if op.opcode == 0 {
+            return self.long_constant(op);
+        }
+        if writes(op).is_some_and(text) {
+            return true;
+        }
+        match op.opcode {
+            1 | 3 | 12..=16 | 27 | 30 | 31 | 38 | 60 | 65..=70 | 73 | 81 | 83 => false,
+            4..=11 => has(&self.proof.references, op.a),
+            39 => text(op.b),
+            54 => !matches!(op.b, 3..=5 | 7 | 8 | 19 | 30 | 36..=55 | 57..=80),
+            55 => {
+                !matches!(op.b, 1 | 3 | 7 | 8 | 12 | 13 | 18 | 19 | 32..=34 | 37..=44 | 211 | 218)
+            }
+            74 => text(op.a),
+            84 => op.c != 0,
+            _ => true,
+        }
+    }
+
+    /// Whether the instruction can remove a stored reference.
+    fn stores(op: &Instruction) -> bool {
+        match op.opcode {
+            0 | 1 | 3..=17 | 27 | 30 | 31 | 37 | 38 | 54 | 60 | 65..=70 | 72 | 73 | 81 | 83 => {
+                false
+            }
+            55 => !matches!(op.b, 0 | 1 | 3 | 5 | 12 | 13 | 18 | 19 | 32..=34 | 37..=44
+                | 211 | 212 | 218 | 219),
+            74 => op.c >> 16 == 13,
+            84 => op.c != 0,
+            _ => true,
+        }
+    }
+
+    /// The dead registers to release before the instruction.
+    fn dead(&self, pc: usize, state: &[u16]) -> Registers {
+        let mut dead = EMPTY;
+        let op = &self.f.code[pc];
+        let free = matches!(op.opcode, 3 | 69) && state[op.b] == ABSENT;
+        if !free && self.observes(op) {
+            let live = through::<false>(self.f, pc, &self.proof.before);
+            // New text can use the storage of the text it replaces.
+            let reused: Registers =
+                std::array::from_fn(|i| definitions(self.f, pc, 0)[i] & self.text[i]);
+            let kept = union(self.proof.before[pc], reused);
+            for r in 0..state.len() {
+                if !has(&kept, r) && owed(state, r, &live) {
+                    set_bit(&mut dead, r);
+                }
+            }
+        }
+        dead
+    }
+
+    /// The register of the object that the instruction loads a value from.
+    fn object(op: &Instruction) -> Option<usize> {
+        match op.opcode {
+            38 | 73 | 81 | 83 => Some(op.b),
+            55 if op.b == 1 => Some(op.c & 0xffff),
+            _ => None,
+        }
+    }
+
+    fn define(&self, pc: usize, edge: usize, state: &mut [u16]) {
+        let op = &self.f.code[pc];
+        let defined = definitions(self.f, pc, edge);
+        for r in (0..state.len()).filter(|&r| has(&defined, r)) {
+            let copy = matches!(op.opcode, 3 | 69);
+            if copy && r == op.b {
+                continue;
+            }
+            // The object itself may be overwritten.
+            let own = inside(state[r]);
+            forget(state, r);
+            if !has(&self.proof.references, r) {
+                continue;
+            }
+            state[r] = match op.opcode {
+                _ if edge != 0 => OWNER,
+                0 if !self.long_constant(op) => ABSENT,
+                _ if copy && state[op.b] == ABSENT => ABSENT,
+                _ if has(&self.text, r) => OWNER,
+                1 => ROOTED,
+                _ if copy => match state[op.b] {
+                    known @ (KEPT | ROOTED) => known,
+                    // The copy takes over what is known about a dead source.
+                    known if !has(&self.proof.before[pc + 1], op.b) => {
+                        state[op.b] = r as u16;
+                        known
+                    }
+                    _ => op.b as u16,
+                },
+                _ => match Self::object(op) {
+                    Some(object) if object == r => own,
+                    Some(object) if inside(state[object]) != ROOTED => INSIDE | object as u16,
+                    Some(_) => ROOTED,
+                    None => OWNER,
+                },
+            };
+        }
+    }
+
+    /// The registers to release before each instruction. `masks` holds the
+    /// releases that are already planned.
+    fn solve(&self, masks: &[Registers]) -> Vec<Registers> {
+        let (f, width) = (self.f, self.f.registers);
+        let mut states = vec![ABSENT; f.code.len() * width];
+        let mut written = EMPTY;
+        for op in &f.code {
+            if let Some(r) = writes(op) {
+                set_bit(&mut written, r);
+            }
+        }
+        for handler in &f.handlers {
+            set_bit(&mut written, handler.register);
+        }
+        for r in 0..width {
+            if (r < f.arity || has(&self.proof.before[0], r)) && has(&self.proof.references, r) {
+                states[r] = if has(&written, r) { OWNER } else { KEPT };
+            }
+        }
+        let release = |pc: usize, state: &mut [u16]| {
+            for r in (0..width).filter(|&r| has(&masks[pc], r)) {
+                forget(state, r);
+            }
+            let dead = self.dead(pc, state);
+            for r in (0..width).filter(|&r| has(&dead, r)) {
+                forget(state, r);
+            }
+            dead
+        };
+        let mut seen = vec![false; f.code.len()];
+        let mut queued = seen.clone();
+        let mut work = std::collections::VecDeque::from([0]);
+        while let Some(pc) = work.pop_front() {
+            queued[pc] = false;
+            seen[pc] = true;
+            let mut state = states[pc * width..][..width].to_vec();
+            release(pc, &mut state);
+            if Self::stores(&f.code[pc]) {
+                for slot in &mut state {
+                    if *slot == ROOTED || *slot & !255 == INSIDE {
+                        *slot = OWNER;
+                    }
+                }
+            }
+            for (edge, next) in successors(f, pc).into_iter().enumerate() {
+                let Some(next) = next else { continue };
+                let mut after = state.clone();
+                self.define(pc, edge, &mut after);
+                let mut changed = !seen[next];
+                for (old, new) in states[next * width..][..width].iter_mut().zip(after) {
+                    let both = join(*old, new);
+                    changed |= both != *old;
+                    *old = both;
+                }
+                if changed && !queued[next] {
+                    queued[next] = true;
+                    work.push_back(next);
+                }
+            }
+        }
+        (0..f.code.len())
+            .map(|pc| {
+                if !seen[pc] {
+                    return EMPTY;
+                }
+                release(pc, &mut states[pc * width..][..width].to_vec())
+            })
+            .collect()
+    }
+
+    /// Release a value from before a loop once, instead of in every pass.
+    fn hoist(&self, dead: &mut [Registers]) {
+        let f = self.f;
+        let mut loops = std::collections::BTreeMap::new();
+        // The first and last instruction that jumps to each instruction.
+        let mut jumps = vec![(usize::MAX, 0); f.code.len()];
+        for pc in (0..f.code.len()).filter(|&pc| self.proof.reachable[pc]) {
+            for next in successors(f, pc)
+                .into_iter()
+                .flatten()
+                .filter(|&next| next != pc + 1)
+            {
+                jumps[next] = (jumps[next].0.min(pc), jumps[next].1.max(pc));
+                if next <= pc {
+                    let end = loops.entry(next).or_insert(pc);
+                    *end = pc.max(*end);
+                }
+            }
+        }
+        // Only the instruction before the loop may enter it.
+        let mut loops: Vec<_> = loops
+            .into_iter()
+            .filter(|&(head, end)| {
+                head > 0
+                    && self.proof.reachable[head - 1]
+                    && successors(f, head - 1).contains(&Some(head))
+                    && jumps[head..=end]
+                        .iter()
+                        .all(|&(first, last)| first >= head && last <= end)
+            })
+            .collect();
+        loops.sort_by_key(|&(head, end)| std::cmp::Reverse(end - head));
+        for (head, end) in loops {
+            // A value made inside belongs to one pass.
+            let mut made = self.proof.before[head - 1];
+            for pc in (head..=end).filter(|&pc| self.proof.reachable[pc]) {
+                for (edge, next) in successors(f, pc).into_iter().enumerate() {
+                    if next.is_some() {
+                        made = union(made, definitions(f, pc, edge));
+                    }
+                }
+            }
+            let mut early = EMPTY;
+            for mask in &mut dead[head..=end] {
+                early = union(early, difference(*mask, made));
+                *mask = std::array::from_fn(|i| mask[i] & made[i]);
+            }
+            dead[head - 1] = union(dead[head - 1], early);
+        }
+    }
+}
+
+/// A method frees its references on return. Expanded in its caller, they
+/// would stay in the frame instead. Release them, and every other dead
+/// reference of such a function, before the next instruction that could
+/// observe the difference. Loops without one stay free of releases.
+pub(crate) fn release_expanded(functions: &mut [Function], constants: &[Value]) {
+    for function in functions.iter_mut().filter(|function| function.expanded) {
+        let f = &*function;
+        let proof = Proof::compute(f);
+        let mut masks = vec![EMPTY; f.code.len()];
+        for row in &f.releases {
+            let shift = row.first as usize % 64;
+            masks[row.pc as usize][row.first as usize / 64] |= u64::from(row.dead) << shift;
+        }
+        let text = text_registers(f, &proof.references);
+        let plan = Plan {
+            f,
+            constants,
+            proof,
+            text,
+        };
+        let mut dead = plan.solve(&masks);
+        plan.hoist(&mut dead);
+        for (mask, dead) in masks.iter_mut().zip(dead) {
+            *mask = union(*mask, dead);
+        }
+        let references = plan.proof.references;
+        function.set_releases(&masks, &references);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{function, instruction as op};
+
+    const REFERENCE: usize = 13 << 16;
+
+    fn rows(
+        code: Vec<Instruction>,
+        registers: usize,
+        scalars: &[usize],
+        expanded: bool,
+    ) -> Vec<(u16, u32)> {
+        let mut f = function(code, registers);
+        f.arity = 1;
+        f.expanded = expanded;
+        let rep = |r| {
+            if scalars.contains(&r) {
+                Rep::Number
+            } else {
+                Rep::Dyn
+            }
+        };
+        f.register_reps = Some((0..registers).map(rep).collect());
+        f.prepare_releases();
+        release_expanded(std::slice::from_mut(&mut f), &[Value::Number(8.0)]);
+        f.releases.iter().map(|row| (row.pc, row.dead)).collect()
+    }
+
+    #[test]
+    fn only_a_function_that_cannot_suspend_can_ask_for_releases() {
+        let read = |flags: u8, is_async| {
+            let mut f = function(vec![op(16, 0, 0, 0)], 1);
+            f.is_async = is_async;
+            let bytes = [1, 1, 0, 0, 1, 0, 1, 0, 0, 0, 0, flags, 0, 0];
+            let mut reader = crate::Reader {
+                source: &mut std::io::Cursor::new(&bytes),
+                position: 0,
+                limit: bytes.len(),
+                boundary_error: "truncated typed section",
+                indexed_pixels: false,
+                fixed_image: false,
+                checksum: u32::MAX,
+            };
+            super::super::read(&mut reader, std::slice::from_mut(&mut f), &[]).map(|_| f.expanded)
+        };
+        assert_eq!(read(4, false), Ok(false));
+        assert_eq!(read(12, false), Ok(true));
+        assert_eq!(read(5, true), Ok(false));
+        for (flags, is_async) in [(13, true), (13, false), (8, false), (20, false)] {
+            assert!(read(flags, is_async)
+                .unwrap_err()
+                .contains("arity or flags"));
+        }
+    }
+
+    #[test]
+    fn a_replaced_value_goes_before_the_next_allocation() {
+        let code = || {
+            vec![
+                op(0, 3, 0, 0),
+                op(73, 1, 0, REFERENCE),
+                op(54, 4, 3, 1 << 16 | 1), // its length is the last use of r1
+                op(3, 2, 0, 0),
+                op(54, 5, 2, 1 << 16 | 3), // the field still holds r1
+                op(74, 5, 0, REFERENCE),
+                op(54, 6, 2, 1 << 16 | 3),
+                op(16, 4, 0, 0),
+            ]
+        };
+        assert_eq!(rows(code(), 7, &[3, 4], false), [(6, 1 << 5), (7, 1 << 6)]);
+        // r2 is only another reference to the parameter.
+        assert_eq!(
+            rows(code(), 7, &[3, 4], true),
+            [(6, 1 << 1 | 1 << 5), (7, 1 << 6)]
+        );
+    }
+
+    #[test]
+    fn a_loop_releases_a_value_from_outside_once_and_only_when_it_allocates() {
+        let code = |body| {
+            vec![
+                op(0, 1, 0, 0),
+                op(73, 2, 0, REFERENCE),
+                op(74, 1, 0, REFERENCE),
+                op(54, 3, 3, 1 << 16 | 2),
+                op(0, 4, 0, 0),
+                op(65, 0, 0, 0),
+                op(3, 5, 0, 0),
+                body,
+                op(68, 7, 1, 2),
+                op(15, 7, 0, 5),
+                op(16, 4, 0, 0),
+            ]
+        };
+        let scalars = [1, 3, 4, 7];
+        assert_eq!(
+            rows(code(op(54, 6, 2, 1 << 16 | 1)), 8, &scalars, true),
+            [(4, 1 << 2), (8, 1 << 6)]
+        );
+        assert_eq!(rows(code(op(54, 3, 3, 1 << 16 | 5)), 8, &scalars, true), []);
+    }
+
+    #[test]
+    fn a_register_can_outlive_the_one_it_was_copied_from() {
+        let code = vec![
+            op(0, 3, 0, 0),
+            op(73, 1, 0, REFERENCE),
+            op(74, 3, 0, REFERENCE),
+            op(3, 2, 1, 0), // r2 stays live and r1 does not
+            op(54, 4, 2, 1 << 16 | 3),
+            op(74, 4, 2, REFERENCE),
+            op(54, 4, 2, 1 << 16 | 3),
+            op(74, 4, 0, REFERENCE),
+            op(16, 3, 0, 0),
+        ];
+        assert_eq!(
+            rows(code, 5, &[3], true),
+            [(6, 1 << 1 | 1 << 2 | 1 << 4), (8, 1 << 4)]
+        );
+    }
+
+    #[test]
+    fn text_keeps_the_storage_that_new_text_replaces() {
+        let code = vec![
+            op(4, 1, 0, 0),
+            op(4, 2, 1, 0),
+            op(4, 2, 0, 0),
+            op(16, 2, 0, 0),
+        ];
+        assert_eq!(rows(code, 3, &[], true), [(2, 1 << 1)]);
+    }
+}

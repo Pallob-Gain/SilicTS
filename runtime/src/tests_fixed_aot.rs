@@ -427,7 +427,8 @@ fn typed_loader_rejects_malformed_or_unproven_tables_before_fixed_image_generati
         (11, 0), // missing may-fail
         (11, 5),
         (11, 6),
-        (11, 12), // wrong or unknown flags
+        (11, 13), // expanded methods in an async function
+        (11, 20), // wrong or unknown flags
         (12, 4), // externally entered functions have opaque contracts
         (12, 16),
         (13, 1), // unknown result tag
@@ -436,6 +437,11 @@ fn typed_loader_rejects_malformed_or_unproven_tables_before_fixed_image_generati
         copy[start + index] = value;
         reject(copy);
     }
+    // A mark for early releases claims nothing.
+    let mut marked = bytes.clone();
+    marked[start + 11] = 12;
+    repair(&mut marked);
+    assert!(Package::from_bytes(&marked).unwrap().functions[0].expanded);
     let mut extra = bytes;
     extra.push(0);
     reject(extra);

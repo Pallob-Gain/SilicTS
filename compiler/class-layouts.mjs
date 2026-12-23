@@ -251,8 +251,12 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 				!ts.isPropertyAccessExpression(store.left) || store.left.expression.kind !== K.ThisKeyword) return;
 			const index = keys.get(constructorFieldKey(checker, store.left.name)), field = fields[index];
 			if (!field) {
-				// Type flow omits a field that nothing reads.
-				if (!parameter(store.right) && !literal(store.right)) return;
+				// Type flow omits a field that nothing reads. A store to any
+				// other name has an effect, for example through a setter.
+				const declaration = checker.getSymbolAtLocation(store.left.name)?.valueDeclaration;
+				if (!declaration || !ts.isPropertyDeclaration(declaration) || declaration.parent !== node ||
+					has(declaration, K.AccessorKeyword) || !compiler.unusedClassMembers.has(declaration) ||
+					!parameter(store.right) && !literal(store.right)) return;
 				continue;
 			}
 			// The first value of a field that the body replaces has no reader.

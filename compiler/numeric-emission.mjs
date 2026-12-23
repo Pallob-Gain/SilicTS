@@ -442,6 +442,26 @@ export class NumericEmission {
 		return result;
 	}
 
+	// A case label compares with the switch value like ===. That value is
+	// evaluated once, before the first label. Return undefined when either
+	// side can hold something other than a number.
+	caseTest(fn, source, value, label) {
+		const type = node => this.report.conversions.get(node)?.to ?? this.report.kinds.get(node);
+		const left = type(source), right = type(label);
+		const numeric = node => numericShape(fn, node) === 'numeric' && !mixedTextRead(fn, node);
+		if (!left || !right || source.flags & ts.NodeFlags.JavaScriptFile || !numeric(source) || !numeric(label)) return;
+		const kind = this.kind(left), constant = this.report.constant(label);
+		if (constant) {
+			// Give the literal the representation of the switch value when
+			// that keeps its exact value. Otherwise compare both kinds.
+			const original = convertConstant(constant, right, this.pointer).value;
+			const own = convert({ kind: right, value: original }, left, this.pointer).value;
+			if (compare('===', own, original))
+				return emit(fn, label, kind, M.EQ, value, load(fn, label, kind, own));
+		}
+		return emit(fn, label, kind, kind === this.kind(right) ? M.EQ : M.MIXED_EQ, value, fn.expression(label));
+	}
+
 	// For n < 2.5 use n < 3. Work in the actual integer domain, without
 	// rounding a 64-bit limit through Number. Keep the evaluation of n
 	// even when its entire range is on one side of the constant.

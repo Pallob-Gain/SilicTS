@@ -575,6 +575,12 @@ test('joined conditions and empty values are copied in the frame', { timeout: 60
 		}
 	}
 	class Wide extends Limits { constructor() { super(1, 5000); } }
+	// The filter compares elements of a view whose kind is not proven.
+	function above(): i32 {
+		const selected = (value: u8) => value > 5;
+		return new Uint8Array([255, 1, 2, 9]).subarray(1, 4).filter(selected).length;
+	}
+	console.log(above());
 	function attempt(low: i32, high: i32): string {
 		try { const limits = new Limits(low, high); return [0, -1, 7, 1000].map(value => limits.holds(value) ? 'y' : 'n').join(''); }
 		catch (error) { return error.message; }
@@ -591,6 +597,49 @@ test('joined conditions and empty values are copied in the frame', { timeout: 60
 	later([0, 1, 2, 3]).then(text => console.log(text));
 `, ir => {
 	const fast = ir.replace(/^define[^\n]*_strict\([\s\S]*?\n}/gm, '');
-	assert.ok(count(fast, /%copy_\d+_to = /g) >= 2, 'a scalar moves between two slots');
-	assert.ok(count(fast, /%flag_\d+ = /g) >= 2, 'a branch reads its Boolean from the frame');
+	assert.ok(count(fast, /%copy_\d+_to = /g) >= 1, 'a scalar moves between two slots');
+	assert.ok(count(fast, /%flag_\d+ = /g) >= 1, 'a branch reads its Boolean from the frame');
+	assert.ok(count(fast, /%result_\d+_byte = /g) >= 4, 'a condition takes the result of a call');
+}));
+
+test('native code reads the exact result of a runtime call from its register', { timeout: 600000 }, t => run(t, `
+	function total(text: string): f64 {
+		let sum: f64 = 0;
+		for (const part of text.split(',')) sum += parseInt(part);
+		return sum;
+	}
+	function parsed(text: string): f64 { return parseFloat(text) / 2 + Number(text); }
+	function absent(seen: Map<string, i32>, names: string[]): i32 {
+		let missing: i32 = 0;
+		for (const name of names) if (!seen.has(name)) missing += 1;
+		return missing;
+	}
+	function places(text: string, parts: string[]): i32 {
+		let place: i32 = 0;
+		for (const part of parts) place += text.indexOf(part) + text.indexOf(part, 1) * 100;
+		return place;
+	}
+	// The register of a result can be written again, also in a handler.
+	function first(text: string, again: boolean): f64 {
+		let value: f64 = parseInt(text);
+		if (again) value = value * 3;
+		try { if (value > 20) throw new Error('high'); value = value + parseInt(text, 16); }
+		catch { value = -parseInt(text); }
+		return value + 1;
+	}
+	console.log(total('1,20,300'), total('7'), total('1,x,2'), total(''));
+	console.log(parsed('2.5'), parsed('-0'), parsed('no'));
+	const seen = new Map<string, i32>([['a', 1], ['c', 3]]);
+	console.log(absent(seen, ['a', 'b', 'c', 'd']), places('banana', ['an', 'x', 'a']));
+	console.log(first('7', false), first('7', true), first('11', false));
+	async function later(texts: string[]): Promise<f64> {
+		let sum: f64 = 0;
+		for (const text of texts) { sum += parseInt(text); await Promise.resolve(); sum += parseInt(text, 2); }
+		return sum;
+	}
+	later(['10', '11']).then(sum => console.log(sum));
+`, ir => {
+	const fast = ir.replace(/^define[^\n]*_strict\([\s\S]*?\n}/gm, '');
+	assert.ok(count(fast, /%result_\d+_raw = load i64/g) >= 5, 'a number comes from the register');
+	assert.equal(count(fast, /call [^\n]*@uvm_aot_primitive_scalar\(/g), 0, 'no addition needs the runtime');
 }));

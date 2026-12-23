@@ -4,13 +4,13 @@
 //! trap. Each record repeats that work in its original order, so
 //! any scalar field value is accepted. The old entries must already exist,
 //! with no observable release or quota check.
-use super::super::{emit_scalar, verified_kind};
+use super::super::{cells::Handles, emit_scalar, verified_kind};
 use super::{arithmetic, Analysis, Constant, Constructors, Function, Kind, Operation, Program, Store};
 use crate::values::writes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-use uvm_runtime::aot::SCALAR_RUN_LENGTH as LANES;
+use uvm_runtime::{aot::SCALAR_RUN_LENGTH as LANES, kernel::layout::Layout10};
 
 pub(super) struct Run {
     limit: usize,
@@ -200,6 +200,7 @@ impl Constructors {
         checks: &[Option<usize>],
         dirty: &[Vec<usize>],
         plans: &[arithmetic::Plan],
+        cells: (&Handles, Option<Layout10>),
     ) {
         if self.emplaced.is_empty() {
             return;
@@ -218,7 +219,7 @@ impl Constructors {
             if self.runs.len() == 4 {
                 break;
             }
-            let run = self.plan_run(p, f, a, checks, dirty, plans, &targets, set, array);
+            let run = self.plan_run(p, f, a, checks, dirty, plans, cells, &targets, set, array);
             if let Some(run) = run {
                 self.runs.insert(set - 1, run);
             }
@@ -228,7 +229,8 @@ impl Constructors {
     #[allow(clippy::too_many_arguments)]
     fn plan_run(
         &self, p: &Program, f: &Function, a: &Analysis, checks: &[Option<usize>], dirty: &[Vec<usize>],
-        plans: &[arithmetic::Plan], targets: &BTreeSet<usize>, set: usize, array: usize,
+        plans: &[arithmetic::Plan], (captured, layout): (&Handles, Option<Layout10>),
+        targets: &BTreeSet<usize>, set: usize, array: usize,
     ) -> Option<Run> {
         let pc = set - 1;
         let fields = &self.sites[&pc];
@@ -288,6 +290,11 @@ impl Constructors {
         }
         let mut text = String::new();
         for &at in &body.work {
+            // No other code runs between the records, so a captured variable
+            // is an ordinary memory cell here. Its accesses keep their order.
+            if layout.is_some_and(|layout| captured.emit(&mut text, f, f.blocks[at].operation, &a.kinds, at, layout)) {
+                continue;
+            }
             let group = a.groups.partition_point(|b| b.0 <= at) - 1;
             let prefix = &f.blocks[a.groups[group].0..at];
             emit_scalar(&mut text, f.blocks[at].operation, &a.kinds, p, at, None, prefix, plans[at]);
@@ -414,7 +421,7 @@ mod tests {
         for (pc, b) in f.blocks.iter().enumerate() {
             a.pure[pc] |= match b.operation {
                 Branch { .. } => true,
-                Operation::Value { opcode: 0 | 3 | 60, a: r, .. } => a.kinds[r].native(),
+                Operation::Value { opcode: 0 | 1 | 3 | 38 | 39 | 60, a: r, .. } => a.kinds[r].native(),
                 _ => false,
             };
         }
@@ -451,7 +458,16 @@ mod tests {
                 assert_eq!(body.unwrap().counted(p, f, a, 6), None, "{change:?}");
             });
         }
+        // Captured variables keep their place in the order. A state does not.
+        for change in [op(38, 8, 3, 0), op(39, 3, 8, 0)] {
+            plan(&[(6, change), (9, change)], |p, f, a, body| {
+                let body = body.unwrap();
+                assert_eq!(body.work, [9, 10, 11, 1, 4, 6]);
+                assert_eq!(body.counted(p, f, a, 6), None); // no longer the step
+            });
+        }
         for change in [
+            (6, op(1, 8, 0, 0)), // a state read
             (3, op(3, 5, 0, 3)), // the owner moves away
             (6, op(3, 0, 5, 0)), // the owner is assigned after its copy
             (6, op(17, 8, 3, 0)), // an effect

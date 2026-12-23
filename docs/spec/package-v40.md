@@ -317,6 +317,15 @@ This rule supersedes the older dynamic result of `CELL_GET`. The wire format
 stays the same. Rebuild affected packages, because the verifier checks exact
 claims.
 
+### Expanded methods
+
+The compiler can [expand a small method](../classes-guide.md) at its call. The
+references which the method held then stay in registers of the caller. Bit 3 of
+the signature flags marks a function that contains such a body. It is invalid
+together with the async or generator bit. The mark changes no type and proves
+nothing. It asks for [early releases](aot-abi-v10.md#releases-of-expanded-methods),
+which both executors derive from the verified code.
+
 ## Implementation boundary
 
 The [compiler](../../compiler/types.mjs) and [Rust verifier](../../runtime/src/typed/verify.rs) derive the register table independently. Both check the final operand facts after signature propagation. An `UNWRAP` on a register proven always null or undefined has no successful result. Both proofs conservatively mark that register dynamic and propagate again. This retains the assertion trap at its original location and leaves consumers checked. The [bytecode tests](../../tests/numeric-bytecode.test.mjs) also cover contradictory unguarded operands.

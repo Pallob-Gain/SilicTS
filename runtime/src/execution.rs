@@ -1487,18 +1487,29 @@ impl Machine<'_> {
     }
 
     /// SEQ_GET whose index never reaches the frame. See `uvm_aot_seq_get_open`.
+    /// `target` is the destination with its flags.
+    #[inline]
     pub(super) fn open_element(
-        &mut self, destination: usize, receiver: usize, (index, optional): (i64, bool), want: u32,
-        out: &mut aot::OpenElement,
+        &mut self, target: u32, receiver: usize, index: u32, want: u32, out: &mut aot::OpenElement,
     ) -> i32 {
-        if let Some(opened) = self.replace_reference(destination, receiver, index, want) {
+        let destination = (target & !(aot::OPEN_UNSIGNED | aot::OPEN_OPTIONAL)) as usize;
+        if let Some(opened) = self.replace_reference(destination, receiver, aot::open_index(target, index), want) {
             *out = opened;
             return OK;
         }
+        self.open_other(target, receiver, index, want, out)
+    }
+
+    /// Scalars, texts, new owners and traps. The step from row to row stays
+    /// small without them.
+    #[inline(never)]
+    fn open_other(&mut self, target: u32, receiver: usize, index: u32, want: u32, out: &mut aot::OpenElement) -> i32 {
+        let destination = (target & !(aot::OPEN_UNSIGNED | aot::OPEN_OPTIONAL)) as usize;
+        let index = aot::open_index(target, index);
         let stored = match self.replace_leaf(destination, receiver, index) {
             Some(stored) => stored,
             None => register(&self.registers, receiver)
-                .and_then(|owner| values::sequence::read(owner, &aot::index_value(index, 0), optional))
+                .and_then(|owner| values::sequence::read(owner, &aot::index_value(index, 0), target & aot::OPEN_OPTIONAL != 0))
                 .and_then(|value| self.assign(destination, value)),
         };
         *out = match self.registers.get(destination) {

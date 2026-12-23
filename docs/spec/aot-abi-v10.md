@@ -114,6 +114,11 @@ inline byte, only that byte and the hash change. Its charge is the same and
 it owns nothing. Every writer clears the unused inline bytes. All other old
 values go through the ordinary replacement above.
 
+A value operation, native call or buffer operation can have a verified scalar
+result without a scalar entry point. If native code needs that kind, it loads the
+result from the frame slot after the call has returned OK. The verified tag is not
+tested again. Iterator steps and operations that can unwind or suspend are excluded.
+
 A native scalar with a permanent frame slot is written there directly before
 a helper that needs the frame. The verifier must prove that the register only
 ever holds this scalar kind. Other slots use the setter, which releases an
@@ -165,7 +170,8 @@ or observable boundary. The pointer expires after initialization.
 The compiler proves a single-entry, ascending signed 32-bit loop with a
 stable target and bound and a step of one. Everything else in the loop is
 native scalar work which cannot trap. It may compute any scalar field
-value, and it may carry a local from one record to the next. The group
+value, and it may carry a local from one record to the next. It may also
+access [captured variables](#captured-variables) inline. The group
 repeats this work for each record in its original order, so every local
 has its ordinary value afterwards. Calls, managed reads, checked division,
 checked conversions, inner branches, catches, extra releases and interior
@@ -369,6 +375,30 @@ system heap. Flash records require four-byte alignment, heap records eight.
   A matching hash still requires a byte comparison. The borrowed view of
   inline text expires as soon as the slot moves or changes.
 
+### Releases of expanded methods
+
+A return drops the references of a frame. A method body
+[expanded in its caller](package-v40.md#expanded-methods) has no frame, so the
+host plans extra release rows for the marked function in
+[expansion.rs](../../runtime/src/typed/expansion.rs). The interpreter and the
+native code use the same rows, and the storage quota sees the same values.
+
+A row lists dead registers. It stands before the next instruction that can
+allocate, charge text or run other code. An operation that the planner does not
+list counts as one. A register needs no release if
+
+- the value belongs to an input slot that is never written,
+- a register that stays live after the instruction holds the same value,
+- or the value was loaded from an object that is kept in one of these ways and
+  no reference was stored since the load.
+
+Text registers are charged one by one, so a copy does not count for them. New
+text can reuse the storage of the text in its own destination, which is
+therefore not released first. Constants of at most 64 bytes stay.
+
+A dead value from before a loop is released once, in front of the loop. A loop
+without an instruction of the kind above contains no added release.
+
 ## Direct-access layouts
 
 Let P be pointer bytes. A string reference has a pointer-sized word and
@@ -484,9 +514,11 @@ variable. These are all writers:
 | `CELL` and `CELL_SET` in the interpreter and in their helpers | Every stored value takes part in the proof |
 | `CELL` without a value | Writes the verified type with a zero payload, see below |
 | Generated code | Writes only a native value of the verified type, and never the tag |
+| Thread start | Copies each captured variable into a new variable of the worker, with the same value and type, before the worker runs |
 | The collector and the final cleanup | Clear only variables that no code can reach any more |
 
-Variables never cross threads. A new writer must keep this rule.
+Two threads never share a variable. After the copy, each side reads and writes
+its own. A new writer must keep the type.
 
 `CELL` with source 65535 creates a variable that has no value yet. Its third
 operand is 0 or the verified register type of a Number, a Bool or a primitive.
