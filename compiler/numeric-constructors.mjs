@@ -322,11 +322,14 @@ export function withNumericConstructors(program, check) {
 	// Each round finds new sites, e.g. new Box(previous.read()), or the exact
 	// type of a site whose input had no projection in the round before.
 	for (let round = 0; pending.size; round++) {
-		restore();
-		for (const [node, projection] of pending) {
-			if (round < ROUNDS) projections.set(node, projection);
-			else failed.add(node);
+		if (round === ROUNDS) {
+			// The program has an error now. The links behind this one would
+			// need a round each and add only more errors.
+			for (const node of pending.keys()) failed.add(node);
+			break;
 		}
+		restore();
+		for (const [node, projection] of pending) projections.set(node, projection);
 		// Never accept a circular assumption or a change of overload. The other
 		// sites keep their types.
 		let checker;

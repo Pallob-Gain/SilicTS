@@ -86,7 +86,11 @@ export function machineExpressions(validator, declarations, options) {
 	const typeArguments = type => type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type) : [];
 	const samePair = (type, args) => args.length === 2 && checker.isTupleType(type) &&
 		typeArguments(type).length === 2 && typeArguments(type).every((item, i) => item === args[i]);
-	const report = (node, code, msg) => validator.error(node, code, msg);
+	const mixed = new Set(), conflicts = new Map();
+	const report = (node, code, msg) => {
+		if (code === 98019) mixed.add(node);
+		validator.error(node, code, msg);
+	};
 	// A contextual scalar slot can make TS report the whole constraint
 	// instead of T. Keep the actual parameter identity for 98026.
 	function numericParameter(type) {
@@ -1231,7 +1235,7 @@ export function machineExpressions(validator, declarations, options) {
 		if (!terms.length || (context ? checker.isTupleType(context) : positions)) return;
 		if (shared.some(width => width !== shared[0]) || shared.length && !isFloat(shared[0]) &&
 			literals.some(arm => arm.elements.some(item => !ts.isSpreadElement(item) && !ts.isOmittedExpression(item) && fractionalWrite(item))))
-			return report(node, 98019, 'The alternatives store different numeric types. Give them the same declared type.');
+			return disagree(node, node);
 		const width = context && tupleSlot(indexType(context)) || commonType(terms, { pointer });
 		for (const arm of literals) if (arrayElement(arm) !== width) {
 			arrayKinds.delete(arm);
@@ -2018,7 +2022,7 @@ export function machineExpressions(validator, declarations, options) {
 		if (!from.some(Boolean)) return;
 		// Only a number converts. A container in a slot is stored as it is.
 		const shown = typeArguments(typeAt(node)), items = sources.length > 1 ? list.elements : [input];
-		sources.forEach((parts, at) => parts.forEach((type, i) => checkShared(items[at], type, shown[i])));
+		sources.forEach((parts, at) => parts.forEach((type, i) => checkShared(items[at], type, shown[i], node)));
 		const names = new Map(), texts = typeArguments(typeAt(node)).map((type, i) => {
 			if (!from[i]) return projectedArgument(type, new Map(), { checker, annotated, pointer, names });
 			const others = (type.isUnion() ? type.types : [type]).filter(part => !annotated(part));
@@ -2531,7 +2535,7 @@ export function machineExpressions(validator, declarations, options) {
 	function checkJoin(node) {
 		// A fresh literal takes the storage of the other alternative.
 		if (!js(node) && alternatives(node).some(isLiteral)) arrayElement(node);
-		checkAlternatives([node], typeAt(node));
+		checkAlternatives([node], typeAt(node), node);
 	}
 	const holder = node => ts.isParenthesizedExpression(node.parent) ? holder(node.parent) : node.parent;
 	// new Map([...counts, [0.5, 1]]) in a script converts the numbers of every entry.
@@ -2555,7 +2559,7 @@ export function machineExpressions(validator, declarations, options) {
 	function checkElements(list) {
 		if (patternTargets.has(list) || isCopied(list) || checker.isTupleType(typeAt(list))) return;
 		const context = contextOf(list), written = context && indexType(checker.getNonNullableType(context));
-		checkAlternatives(list.elements, objectParts(written).length ? written : indexType(typeAt(list)));
+		checkAlternatives(list.elements, objectParts(written).length ? written : indexType(typeAt(list)), list);
 	}
 	// So do the results of a function without a written type.
 	function checkResults(decl) {
@@ -2566,15 +2570,15 @@ export function machineExpressions(validator, declarations, options) {
 		};
 		const context = ts.isExpressionNode(decl) ? contextOf(decl) : undefined, written = context && result(checker.getNonNullableType(context).getCallSignatures()[0]);
 		if (!(written && written.flags & ts.TypeFlags.Void))
-			checkAlternatives(numericReturns(decl.body), objectParts(written).length ? written : result(checker.getSignatureFromDeclaration(decl)));
+			checkAlternatives(numericReturns(decl.body), objectParts(written).length ? written : result(checker.getSignatureFromDeclaration(decl)), decl);
 	}
 	// const { size = small } = options reads one of two values.
 	function checkDefault(slot) {
 		const shown = typeAt(slot.name), key = patternKey(slot.propertyName ?? slot.name);
-		checkAlternatives([slot.initializer], shown);
+		checkAlternatives([slot.initializer], shown, slot);
 		for (const type of objectParts(shown).length && patternTypes(checker, slot.parent) || []) {
 			const field = ts.isObjectBindingPattern(slot.parent) && key !== undefined && checker.getPropertyOfType(type, key);
-			checkShared(slot.initializer, field ? checker.getTypeOfSymbol(field) : elementType(checker, type, slot.parent.elements.indexOf(slot), slot), shown);
+			checkShared(slot.initializer, field ? checker.getTypeOfSymbol(field) : elementType(checker, type, slot.parent.elements.indexOf(slot), slot), shown, slot);
 		}
 	}
 	function objectParts(type) {
@@ -2593,10 +2597,10 @@ export function machineExpressions(validator, declarations, options) {
 		const found = readers(type, shown);
 		return found.length > 0 && found.every(reader => mismatch(type, reader, node, seen));
 	}
-	function checkShared(node, type, shown) {
-		if (objectParts(type).some(part => isUnread(part, shown, node))) report(node, 98019, unlike);
+	function checkShared(node, type, shown, join) {
+		if (objectParts(type).some(part => isUnread(part, shown, node))) disagree(node, join);
 	}
-	function checkAlternatives(nodes, shown) {
+	function checkAlternatives(nodes, shown, join) {
 		if (!objectParts(shown).length) return;
 		const slot = (type, key) => {
 			const field = checker.getPropertyOfType(type, key);
@@ -2605,16 +2609,16 @@ export function machineExpressions(validator, declarations, options) {
 		for (const node of nodes) for (const arm of alternatives(ts.isSpreadElement(node) ? node.expression : node)) {
 			const type = checker.getNonNullableType(assigns(arm) && isFresh(arm) ? targetType(checker, arm.left) : typeAt(arm));
 			if (ts.isSpreadElement(node)) {
-				if (checker.isTupleType(type)) for (const item of typeArguments(type)) checkShared(node, item, shown);
-				else checkShared(node, elementType(checker, type, 0, node), shown);
-			} else if (!isLiteral(arm)) checkShared(arm, type, shown);
+				if (checker.isTupleType(type)) for (const item of typeArguments(type)) checkShared(node, item, shown, join);
+				else checkShared(node, elementType(checker, type, 0, node), shown, join);
+			} else if (!isLiteral(arm)) checkShared(arm, type, shown, join);
 			// The slots of a new literal can hold existing values.
 			else for (const reader of readers(type, shown)) {
-				if (ts.isArrayLiteralExpression(arm)) arm.elements.forEach((item, i) => checkAlternatives([item], slot(reader, String(i)) ?? indexType(reader)));
+				if (ts.isArrayLiteralExpression(arm)) arm.elements.forEach((item, i) => checkAlternatives([item], slot(reader, String(i)) ?? indexType(reader), join));
 				else for (const field of checker.getPropertiesOfType(type)) {
 					const own = arm.properties.findLast(item => patternKey(item.name) === field.name), target = slot(reader, field.name);
-					if (own) checkAlternatives([own.initializer ?? own.name], target);
-					else checkShared(arm, checker.getTypeOfSymbol(field), target);
+					if (own) checkAlternatives([own.initializer ?? own.name], target, join);
+					else checkShared(arm, checker.getTypeOfSymbol(field), target, join);
 				}
 			}
 		}
@@ -2720,16 +2724,45 @@ export function machineExpressions(validator, declarations, options) {
 	// A literal beside an existing container is written as the type of the
 	// other. The types cannot show what it stores when TypeScript drops its own.
 	const besides = [];
-	const unlike = 'The alternatives store different numeric types. Give them the same declared type.';
+	// One conflict can show at several values of a join and of the joins
+	// around it. Report it once, at a new literal if there is one.
+	function disagree(node, join, isNew = false) {
+		const root = joinRoot(join);
+		conflicts.set(root, [...conflicts.get(root) ?? [], { node, isNew }]);
+	}
+	function joinRoot(node) {
+		const { parent } = node;
+		const isPart = ts.isParenthesizedExpression(parent) || ts.isSpreadElement(parent) || ts.isConditionalExpression(parent) && parent.condition !== node ||
+			ts.isBinaryExpression(parent) && choice.has(ts.tokenToString(parent.operatorToken.kind)) ||
+			ts.isArrayLiteralExpression(parent) && !checker.isTupleType(typeAt(parent));
+		return isPart && !ts.isFunctionLike(node) ? joinRoot(parent) : node;
+	}
+	function joinArms(node) {
+		const arms = alternatives(ts.isSpreadElement(node) ? node.expression : node);
+		return arms.flatMap(arm => ts.isArrayLiteralExpression(arm) ? [arm, ...arm.elements.flatMap(joinArms)] : arm);
+	}
+	// The plan of a script knows more about its literals. Its text goes first.
+	function reportConflicts(explained) {
+		for (const [root, found] of conflicts) {
+			const { node } = found.find(item => item.isNew) ?? found[0], file = node.getSourceFile();
+			const values = [...found.map(item => item.node), ...ts.isExpression(root) ? joinArms(root) : []];
+			const isRepeat = item => item.code === 98019 && item.file === file &&
+				values.some(value => item.start === value.getStart(file) && item.start + item.length === value.getEnd());
+			validator.diagnostics = validator.diagnostics.filter(item => !isRepeat(item));
+			const inside = value => !!ts.findAncestor(value, item => item === root);
+			if (!explained.some(item => inside(item.node))) report(node, 98019, 'The alternatives store different numeric types. Give them the same declared type.');
+		}
+	}
 	function adopt(node) {
-		const written = ts.isExpression(node) && isWritten(node);
+		let written;
 		pairLiterals(node, checker, (literal, type, source) => {
 			if (!isExact(type, source)) return false;
-			besides.push([literal, type]);
+			besides.push([literal, type, node]);
 			// The plan of a script has already written the types of its literals.
 			if (js(literal) || !options.constructorProjections || !fits(literal, type, checker)) return false;
+			written ??= ts.isExpression(node) && isWritten(node);
 			const lost = !written && eachValue(literal, type, checker, (item, slot) => annotated(slot) && !keeps(item, annotated(slot)) && item);
-			if (lost) return report(lost, 98019, unlike), true;
+			if (lost) return disagree(lost, node, true), true;
 			const names = new Map(), text = projectedArgument(type, new Map(), { checker, annotated, pointer, exact: true, names });
 			if (text) inferredLiterals.set(literal, { sources: [source], projection: { argumentsText: text, names, undeclared: true } });
 			return !!text;
@@ -2786,7 +2819,7 @@ export function machineExpressions(validator, declarations, options) {
 	// A literal beside a container of another shape keeps its own storage.
 	// Report it where TypeScript shows only one of the two types.
 	function checkBesides() {
-		for (const [literal, type] of besides) {
+		for (const [literal, type, join] of besides) {
 			if (isEntry(literal)) continue;
 			const own = typeAt(literal);
 			if (!checker.isTypeAssignableTo(own, type) && !checker.isTypeAssignableTo(type, own)) continue;
@@ -2794,7 +2827,7 @@ export function machineExpressions(validator, declarations, options) {
 				const width = annotated(slot), stored = conversions.get(item)?.to ?? kinds.get(item);
 				return width && stored && width !== stored && item;
 			});
-			if (item) report(item, 98019, unlike);
+			if (item) disagree(item, join, true);
 		}
 	}
 	// A literal that copies or holds another container needs the exact type
@@ -2860,15 +2893,20 @@ export function machineExpressions(validator, declarations, options) {
 		adopt(node);
 		ts.forEachChild(node, walk);
 	}
+	const explained = [];
 	for (const file of validator.files) {
 		if (builtins?.isOwnedSource(file) || file.isDeclarationFile && /(?:^|[\\/])node_modules[\\/]/.test(file.fileName)) continue;
 		walk(file);
-		for (const { node, text } of scriptProblems(file)) report(node, 98019, text);
+		explained.push(...scriptProblems(file));
 	}
 	checkBesides();
+	reportConflicts(explained);
+	for (const { node, text } of explained) report(node, 98019, text);
 	declareLiterals();
 	const facts = new Map();
-	if (!validator.diagnostics.length && options.ranges !== false) {
+	// Another round follows if a site has no exact type yet. It replaces this result.
+	const isOpen = [...options.constructorProjections ?? []].some(([node, projection]) => !options.isSettled?.(node, projection));
+	if (!validator.diagnostics.length && options.ranges !== false && !isOpen) {
 		const accessorNames = numericAccessorNames(program);
 		for (const file of validator.files) {
 			if (file.isDeclarationFile || js(file) || builtins?.isOwnedSource(file)) continue;
@@ -2885,5 +2923,5 @@ export function machineExpressions(validator, declarations, options) {
 		validator.diagnostics.length = known;
 		return width;
 	}
-	return { exactCalls, structuredCalls, inferredCallbackResults, appliedLists, indirectArguments, scriptValues, scriptUpdates, scriptCalls, scriptCopies, bindings, kinds, conversions, casts, operations, adapters, patternStores, patternLiterals, projected, callbacks, callbackReceivers, inferredSets, scalarIntrinsics, facts, constant, enumWidth, elementWidth: storedElement, diagnostics: validator.diagnostics };
+	return { exactCalls, structuredCalls, inferredCallbackResults, appliedLists, indirectArguments, scriptValues, scriptUpdates, scriptCalls, scriptCopies, bindings, kinds, conversions, casts, operations, adapters, patternStores, patternLiterals, projected, callbacks, callbackReceivers, inferredSets, scalarIntrinsics, facts, constant, enumWidth, elementWidth: storedElement, mixed: [...mixed, ...[...conflicts.values()].flat().map(item => item.node)], diagnostics: validator.diagnostics };
 }

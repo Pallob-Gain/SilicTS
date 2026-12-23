@@ -200,3 +200,53 @@ test('a nested collection finds the exact type of every number inside it', t => 
 	const pair = new Pair(1, new Pair(3, d));
 	console.log(pair.v.k / 2, pair.v.v / 3);
 `, ['0 0.5 0.03333333333333333', '0 0.5 0.03333333333333333', '1 1 0.03333333333333333', '1 0.03333333333333333'], () => {}));
+
+/** Each message of a rejected program, with the text that it points at. */
+function problems(source, script) {
+	try { compileSource(source, { fileName: 'main.ts', files: { 'lib.js': script ?? '' } }); } catch (error) {
+		return error.message.split('\n').map(line => {
+			const [, row, column, text] = /:(\d+):(\d+): (.*)$/.exec(line);
+			return [(script ?? source).split('\n')[row - 1].slice(column - 1), text];
+		});
+	}
+	return [];
+}
+test('one conflict between joined values gives one error, at the new value', () => {
+	const values = 'let n: int = 4; const d: f64 = 0.1; const whole = { v: n + 1 }, half = { v: d }, ints = [n + 1], reals = [d];\n';
+	for (const [source, at] of [
+		['const x = [whole, { v: 0.5 }]; console.log(x.length);', '0.5 }]'],
+		['const x = [{ v: 0.5 }, whole]; console.log(x.length);', '0.5 }, whole]'],
+		['const x = [whole, half]; console.log(x.length);', 'whole, half]'],
+		['const x = [whole, whole, { v: 0.5 }, { v: 0.25 }]; console.log(x.length);', '0.5 }, {'],
+		['const x = [{ a: whole }, { a: { v: 0.5 } }]; console.log(x.length);', '0.5 } }]'],
+		['const x = n > 1 ? whole : { v: 0.5 }; console.log(x.v);', '0.5 };'],
+		['const x = n > 1 ? ints : [0.5]; console.log(x[0]);', '0.5];'],
+		['const x = whole ?? { v: 0.5 }; console.log(x.v);', '0.5 };'],
+		['const x = [n > 1 ? whole : { v: 0.5 }, half]; console.log(x.length);', '0.5 }, half]'],
+		['const x = [...[ints], [0.5]]; console.log(x.length);', '0.5]];'],
+		['const x = new Map([[1, ints], [2, [0.5]]]); console.log(x.size);', '0.5]]]'],
+		['const x = new Map([[1, ints]]), y = new Map([...x, [7, [0.5]]]); console.log(y.size);', '0.5]]]'],
+	]) {
+		const found = problems(values + source);
+		assert.equal(found.length, 1, source + '\n' + found.join('\n'));
+		assert.match(found[0][1], differs, source);
+		assert.ok(found[0][0].startsWith(at), source + ' reports ' + found[0][0]);
+	}
+	// A script says which numbers its literal can have.
+	const copied = problems("import { f } from './lib.js'; console.log(String(f(new Map<int, int[]>([[5, [1]]]))));",
+		'/** @param {Map<int, int[]>} m */ export function f(m) { const c = new Map([...m, [7, [0.5]]]); return c.size; }');
+	assert.equal(copied.length, 1, copied.join('\n'));
+	assert.match(copied[0][1], /The value beside this literal stores i32, which cannot hold every number/);
+	// Other conflicts in the same program keep their own errors.
+	for (const source of [
+		'const x = { a: n > 1 ? whole : { v: 0.5 }, b: n > 1 ? ints : [0.5] }; console.log(x.a.v, x.b[0]);',
+		'const x = [whole, { v: 0.5 }], f = () => { const y = n > 1 ? ints : [0.5]; return y; }; console.log(x.length, f().length);',
+		'let s: int[] = [1]; const x = [whole, { v: 0.5 }]; s = reals; console.log(x.length, s[0]);',
+	]) assert.equal(problems(values + source).length, 2, source);
+});
+test('a chain of literals beyond the limit gives one error, at its first open link', () => {
+	const links = Array.from({ length: 80 }, (_, i) => `const a${i + 1} = { list: a${i}.list, n: ${i} };`);
+	const found = problems(['const n: int = 4;', 'const a0 = { list: [n], n: 1 };', ...links, 'console.log(a80.list[0] / 2);'].join('\n'));
+	assert.equal(found.length, 1);
+	assert.match(found[0][1], /The numeric types of this value cannot be inferred/);
+});
