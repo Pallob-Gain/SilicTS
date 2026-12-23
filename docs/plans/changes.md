@@ -687,6 +687,74 @@ Three forms still need a written type: a parameter pattern whose default holds a
 spread, a loop over `[n, ...list] as const`, and `f64` places of an `as const`
 tuple in a class, list or interface of `T`.
 
+### Final ES3C28P session (2026-12-23)
+
+The control is `a4177d444`, the last commit of `dev_pending`. The candidate is
+`50c33b56e`. Later commits change source checks, tests and documents only. All
+13 benchmark packages and 33 examples are byte-identical to that commit. The
+C and C++ references ran in the same session on the same board.
+
+| Suite | Candidate/control | Candidate/`4908aadab` | Candidate/C |
+|---|---:|---:|---:|
+| main, 26 cases | 0.324 | 0.038 | 0.68 |
+| extended, 35 cases | 0.533 | 0.153 | 2.67 |
+| async, 3 cases | 0.599 | 0.461 | 17.4 |
+| all 64 cases | 0.439 | 0.096 | 1.76 |
+
+The gate allows 3.0 times C over all cases and 2.5 with the workload weights.
+The weighted value is 1.10. No case is slower than the control, with the loop
+included. The async references have no Promise objects, no owner wake and no
+timer, so their ratio is report only. Seven cases stay slower than the C++ port
+with integers: `Array.map`, `map.set` and `for...of` over a set with 8 entries,
+`map.keys().next()` with 8 and 64, `for await` and the first `await`.
+
+41 of the 60 fixed cycle limits are met, 32 before. The user accepts a missed
+limit when the case is faster than before.
+
+| Stage | Met | Missed (cycles / limit) |
+|---|---:|---|
+| NG1, NG2, NG3, NG5 | 28 of 28 | |
+| NG4 | 1 of 4 | first `await` 11640 / 5000, short 893 / 500, `for await` 2475 / 2000 |
+| NG6 | 1 of 2 | `class-local-read` 11.3 / 10 |
+| NG7 | 8 of 15 | array read 9.84 / 9 and write 10.6 / 8.4, `Array.map` 269 / 94, `map.set` with 8 keys 3420 / 1620, `set.add` with 8 1380 / 1340, `for...of` over 256 map entries 35.8 / 25 and set entries 22.1 / 15 |
+| NG8 | 1 of 5 | the NG4 cases with stricter limits, steady `await` 158 / 130 |
+| NG9 | 2 of 5 | 32 bytes parsed 3774 / 2800 and typed 2826 / 1300, 128 bytes typed 2959 / 2800 |
+| NG10 | 0 of 1 | `class-escaping-store` 372 / 150 |
+
+Most missed cases run once or on a few elements. Their time is flash reads
+into a cold cache. The board simulator without misses meets most of these
+limits. `class-escaping-store` (230 cycles), the 32-byte typed parse (2,580) and
+the steady `await` (142) stay over them.
+
+| Workload | Application bytes | Lowest free internal RAM |
+|---|---:|---:|
+| timers | 602,176 to 570,048 | 286,119 to 286,027 |
+| widgets | 1,001,520 to 971,424 | 80,515 to 80,987 |
+| smart-hub | 1,019,136 to 966,112 | 48,871 to 48,871 |
+| buffer | 639,504 to 639,920 | 284,803 to 284,711 |
+
+The link audit names a reason for every remaining helper call in these images.
+`Buffer.byteLength(text)` had none, because the audit expected a buffer. It now
+counts as a read of proven text.
+
+### The ready await path in internal RAM (2026-12-23)
+
+The session also built the async suite twice from the same package, with the
+await path in flash and in internal RAM.
+
+| Case (us) | Flash | Internal RAM |
+|---|---:|---:|
+| first `await` | 49 | 18 |
+| short `await` | 3.75 | 1.50 |
+| steady `await` | 0.66 | 0.655 |
+
+The group takes 2,308 bytes. The earlier decision made this placement depend on a
+measured gain and on free memory. Both are now known, so the builder links the
+group into internal RAM by default. It links again with the group in flash when
+the group is larger than 4 KiB or when the image leaves too little internal RAM.
+Applications with networking or threads start in flash.
+`--async-hot-path flash|iram` fixes the place.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and

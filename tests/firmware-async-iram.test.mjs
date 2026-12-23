@@ -3,17 +3,23 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { parseFirmware } from '../tools/firmware.mjs';
-import { asyncHotDumpArgs, asyncHotFragment, asyncHotPlacement, asyncHotRecord, checkAsyncHotReserve } from '../tools/firmware-async-iram.mjs';
+import { asyncHotDumpArgs, asyncHotFragment, asyncHotPlacement, asyncHotRecord, asyncHotRefusal, checkAsyncHotReserve } from '../tools/firmware-async-iram.mjs';
 
 const awaits = { fastOnly: true, llvm: '  %status_4 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 0, i32 0)' };
 
-test('the await group stays in flash unless an awaiting AOT build asks for IRAM', () => {
+test('the await group of a fixed build starts in IRAM unless a feature needs that memory', () => {
 	assert.equal(parseFirmware(['a.uvm']).asyncHotPath, undefined);
 	assert.equal(parseFirmware(['a.uvm', '--async-hot-path', 'iram']).asyncHotPath, 'iram');
 	assert.throws(() => parseFirmware(['a.uvm', '--async-hot-path']), /Missing value/);
 	assert.throws(() => parseFirmware(['a.uvm', '--async-hot-path', 'auto']), /flash or iram/);
 	assert.throws(() => parseFirmware(['a.uvm', '--async-hot-path', 'iram', '--mode', 'vm']), /requires --mode aot/);
-	assert.equal(asyncHotPlacement({}, awaits), 'flash');
+	assert.equal(asyncHotPlacement({}, awaits), 'iram');
+	assert.equal(asyncHotPlacement({}, { ...awaits, features: { gui: true } }), 'iram');
+	for (const feature of ['network', 'threading']) {
+		const inputs = { ...awaits, features: { [feature]: true } };
+		assert.equal(asyncHotPlacement({}, inputs), 'flash');
+		assert.equal(asyncHotPlacement({ asyncHotPath: 'iram' }, inputs), 'iram');
+	}
 	for (const asyncHotPath of ['flash', 'iram']) assert.equal(asyncHotPlacement({ asyncHotPath }, awaits), asyncHotPath);
 	for (const asyncHotPath of ['auto', '', null]) assert.throws(() => asyncHotPlacement({ asyncHotPath }, awaits), /flash or iram/);
 	// A declaration alone is not a call. Promise reactions need no await.
@@ -102,4 +108,15 @@ test('both placements reject a missing or mislocated group and IRAM has a size l
 			symbols(address).replace('uvm_aot_await', 'unknown'), symbols(address).repeat(2)])
 			assert.throws(() => measure(broken), /await/);
 	}
+});
+
+test('an automatic choice gives the reason for flash and never hides a broken link', () => {
+	const config = { SPIRAM_MALLOC_RESERVE_INTERNAL: 65536, ESP_MAIN_TASK_STACK_SIZE: 65536 };
+	const ram = free => ({ capacityBytes: 341760, usedBytes: 341760 - free });
+	assert.equal(asyncHotRefusal(symbols(0x40378000, 4096), config, ram(163840)), undefined);
+	assert.match(asyncHotRefusal(symbols(0x40378000, 4100), config, ram(163840)), /4100 bytes and the limit is 4096/);
+	assert.match(asyncHotRefusal(symbols(0x40378000), config, ram(163839)), /163840 bytes.*163839/);
+	assert.throws(() => asyncHotRefusal(symbols(0x42000020), config, ram(163840)), /misplaced/);
+	assert.throws(() => asyncHotRefusal('', config, ram(163840)), /Missing/);
+	assert.throws(() => asyncHotRefusal(symbols(0x40378000), {}, ram(163840)), /resolved internal RAM/);
 });

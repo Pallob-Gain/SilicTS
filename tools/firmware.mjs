@@ -7,7 +7,7 @@ import { basename, dirname, extname, join, resolve, relative, sep, isAbsolute } 
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { resolveBoardMemory } from '../hardware/board-packages.mjs';
-import { readEspIdfSize, firmwareSizeReport, formatFirmwareSizeReport } from './firmware-size.mjs';
+import { readEspIdfSize, firmwareSizeReport, formatFirmwareSizeReport, staticInternalUsage } from './firmware-size.mjs';
 import { crc32 } from '../compiler/bytecode.mjs';
 import { nativeRegistryForProject, prepareNativeBuild } from './libraries.mjs';
 import { projectLibraryIds } from '../compiler/libraries.mjs';
@@ -17,7 +17,7 @@ import { firmwareFlashLayout, selectFirmwareFlashLayout } from './firmware-layou
 import { firmwareHeapCmake, validateFirmwareHeapCommands, mergeFirmwareSdkconfig, firmwareBoardSdkconfig, validateFirmwareBuildConfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig, validateFirmwareFilesystemConfig } from './firmware-config.mjs';
 import { firmwareBoard, firmwareConsole, firmwareBoardHeader } from './firmware-boards.mjs';
 import { withHostLock } from './host-lock.mjs';
-import { asyncHotDumpArgs, asyncHotFragment, asyncHotPlacement, asyncHotRecord, checkAsyncHotReserve } from './firmware-async-iram.mjs';
+import { asyncHotDumpArgs, asyncHotFragment, asyncHotPlacement, asyncHotRecord, asyncHotRefusal, checkAsyncHotReserve } from './firmware-async-iram.mjs';
 import { CORE_DEBUG_LEVELS, resolveFirmwareOptions, resolveFirmwarePerformance } from './firmware-options.mjs';
 import { ensureUsbDfu } from './setup-usb-dfu.mjs';
 import { selectedDriverHeader, driverSnapshot } from '../hardware/drivers.mjs';
@@ -362,7 +362,7 @@ export async function buildFirmware(options) {
 		} else compile([...codeFlags,'-x','ir','-c',ir,'-o',object]);
 	}
 	const llvm=fastOnly?await readFile(ir,'utf8'):'';
-	const asyncHot=asyncHotPlacement(options,{fastOnly,llvm});
+	let asyncHot=asyncHotPlacement(options,{fastOnly,llvm,features});
 	const {cargoFeatures,keepsLists,machineLibm,cycleCollector,collectorLeaves,fixedSections,ioSelection,ownerJobs,entryScratch}=firmwareCargoSelection({mode,profile:buildOptions.performance.profile,panicSites,diagnosticFeatures,description,features,guiWidgets,lowering,llvm,ownerTurn,asyncHot,nativeLibraries:native.libraries,project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder});
 	const packageValidation=firmwarePackageValidation(mode,binary,mode==='aot'?await readFile(fixedImage):undefined);
 	if(mode==='vm') {
@@ -409,11 +409,22 @@ export async function buildFirmware(options) {
 	validateFirmwareBuildConfig(resolvedConfig,board,consoleConfig,buildOptions);
 	validateFirmwareHeapCommands(JSON.parse(await readFile(join(build,'compile_commands.json'),'utf8')),buildOptions.performance);
 	validateFirmwareImageIntegrityConfig(resolvedConfig,packageValidation);
-	run(tools.cmake,['--build',build,'--parallel','8'],{env:buildEnv});
+	const link=()=>run(tools.cmake,['--build',build,'--parallel','8'],{env:buildEnv});
+	const readSize=()=>readEspIdfSize({python:tools.python,env:tools.env,mapFile:join(build,'uvm_firmware.map')});
+	link();
 	let asyncHotPath;
 	if(asyncHot) {
 		// Check the linked group before exporting or merging the image.
-		const symbols=inspect('nm',['-S','--defined-only',join(build,'uvm_firmware.elf')]);
+		const groupSymbols=()=>inspect('nm',['-S','--defined-only',join(build,'uvm_firmware.elf')]);
+		let symbols=groupSymbols();
+		const refusal=asyncHot==='iram'&&options.asyncHotPath===undefined?asyncHotRefusal(symbols,resolvedConfig,staticInternalUsage(readSize())):undefined;
+		if(refusal) {
+			console.log(`The ready await path stays in flash: ${refusal}.`);
+			asyncHot='flash';
+			await writeFile(join(project,'main','uvm_async_hot.lf'),asyncHotFragment(asyncHot));
+			link();
+			symbols=groupSymbols();
+		}
 		const dump=inspect('objdump',[...asyncHotDumpArgs,rustLibrary]);
 		asyncHotPath=asyncHotRecord(asyncHot,symbols,dump);
 	}
@@ -483,7 +494,7 @@ export async function buildFirmware(options) {
 	manifest.platformComponents=firmwareComponents(features,{arduino:native.needsArduino,usbDfu:Boolean(usbDfu),nativeLibraries:projectLibraryIds(native.libraries),nativeImports:description.nativeImports??[],project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder}).requires;
 	if(usbDfu)manifest.usbDfu={version:usbDfu.version,sha256:usbDfu.sha256};
 	manifest.sizeReport=firmwareSizeReport({
-		idfSize:readEspIdfSize({python:tools.python,env:tools.env,mapFile:join(build,'uvm_firmware.map')}),
+		idfSize:readSize(),
 		memory:manifest.memory,layout,applicationBytes:manifest.applicationBytes,externalAssetBytes:manifest.externalAssetBytes,
 		flashSegments:await Promise.all(manifest.flashFiles.map(async item=>({offset:Number(item.offset),bytes:(await stat(resolve(directory,item.file))).size}))),
 	});

@@ -1,5 +1,6 @@
 // SilicTS ESP32-S3 placement of the ready await path. Project license not selected.
-// The path is one linked group. It stays in flash unless the build asks for IRAM.
+// The path is one linked group. It goes to IRAM when the image leaves enough
+// internal RAM and otherwise stays in flash.
 import { createHash } from 'node:crypto';
 
 const budget = 4096;
@@ -16,13 +17,15 @@ function checkPlacement(placement) {
 }
 
 /**
- * Select the placement for one image. Only fixed native code that awaits has a
+ * Select the placement to link first. Only fixed native code that awaits has a
  * group. Read that from the emitted code, because a program can use promises
- * and callbacks without a single await.
+ * and callbacks without a single await. Networking and threads need the
+ * internal RAM for their own buffers and stacks, so they start with flash.
  */
-export function asyncHotPlacement({ asyncHotPath }, { fastOnly, llvm }) {
+export function asyncHotPlacement({ asyncHotPath }, { fastOnly, llvm, features = {} }) {
 	if (asyncHotPath !== undefined) checkPlacement(asyncHotPath);
-	if (fastOnly === true && /\bcall i32 @uvm_aot_await\(/.test(llvm)) return asyncHotPath ?? 'flash';
+	if (fastOnly === true && /\bcall i32 @uvm_aot_await\(/.test(llvm))
+		return asyncHotPath ?? (features.network || features.threading ? 'flash' : 'iram');
 	if (asyncHotPath !== undefined) throw new Error('--async-hot-path needs an AOT application that awaits');
 }
 
@@ -69,7 +72,7 @@ function fingerprint(dump) {
 
 // XTENSA nm -S reports size on the function, but not on the absolute
 // boundary symbols. Measure the complete range, including literals/padding.
-export function asyncHotRecord(placement, symbols, dump) {
+function groupBytes(placement, symbols) {
 	checkPlacement(placement);
 	const found = new Map();
 	for (const line of symbols.split(/\r?\n/)) {
@@ -86,19 +89,34 @@ export function asyncHotRecord(placement, symbols, dump) {
 	if (!(start >= low && end <= high && start % 4 === 0 && end % 4 === 0 &&
 		entry?.address >= start && entry.size > 0 && entry.address + entry.size <= end))
 		throw new Error('Missing or misplaced await group in ' + placement);
-	const bytes = end - start;
+	return end - start;
+}
+
+export function asyncHotRecord(placement, symbols, dump) {
+	const bytes = groupBytes(placement, symbols);
 	if (placement === 'iram' && bytes > budget) throw new Error('Await group exceeds the 4096-byte IRAM budget including literals');
 	return { version: 2, placement, bytes, budget, fingerprint: fingerprint(dump) };
 }
 
 // Code in IRAM leaves less internal heap. Keep the configured internal pool,
 // the owner stack and 32 KiB for driver and system tasks after static use.
-export function checkAsyncHotReserve(placement, config, staticInternal) {
-	if (placement !== 'iram') return;
+function internalReserve(config, staticInternal) {
 	const pool = config.SPIRAM_MALLOC_RESERVE_INTERNAL ?? 0, stack = config.ESP_MAIN_TASK_STACK_SIZE;
 	const free = staticInternal?.capacityBytes - staticInternal?.usedBytes;
 	if (![pool, stack, free].every(value => Number.isSafeInteger(value) && value >= 0) || !stack)
 		throw new Error('The await group needs resolved internal RAM figures for IRAM');
-	const needed = pool + stack + 32768;
+	return { free, needed: pool + stack + 32768 };
+}
+
+export function checkAsyncHotReserve(placement, config, staticInternal) {
+	if (placement !== 'iram') return;
+	const { free, needed } = internalReserve(config, staticInternal);
 	if (free < needed) throw new Error(`--async-hot-path iram needs ${needed} bytes of internal RAM after static data, found ${free}. Use flash.`);
+}
+
+// An automatic choice links IRAM first. Return why that image must use flash.
+export function asyncHotRefusal(symbols, config, staticInternal) {
+	const bytes = groupBytes('iram', symbols), { free, needed } = internalReserve(config, staticInternal);
+	if (bytes > budget) return `it needs ${bytes} bytes and the limit is ${budget}`;
+	if (free < needed) return `${needed} bytes of internal RAM must stay free after static data and ${free} do`;
 }

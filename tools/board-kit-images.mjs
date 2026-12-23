@@ -86,7 +86,7 @@ export function validateManifest(m, spec) {
 		m.console?.transport === 'usb' && m.buildOptions?.cpuFrequencyMHz === 240 &&
 		m.buildOptions.performance?.profile === 'speed', 'Board, clock, console or build profile mismatch');
 	requireKit(m.testMode === Boolean(spec.testMode) && m.profiling === Boolean(spec.profile) &&
-		m.asyncHotPath?.placement === (spec.placement ?? (m.asyncHotPath && 'flash')), 'Unexpected instrumentation or placement');
+		(!spec.placement || m.asyncHotPath?.placement === spec.placement), 'Unexpected instrumentation or placement');
 	requireKit(!spec.placement || (!spec.testMode && !spec.profile && ['flash', 'iram'].includes(spec.placement)),
 		'Only uninstrumented async placement trials are permitted');
 	requireKit(/^[0-9a-f]{64}$/.test(m.packageSha256), 'Missing package digest');

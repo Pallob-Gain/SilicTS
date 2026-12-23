@@ -19,8 +19,8 @@ export function readEspIdfSize({ python, env, mapFile }) {
 	catch { throw new Error('ESP-IDF size report did not contain valid JSON'); }
 }
 
-/** Only linked static allocations are measurable here; runtime heap/PSRAM use is unknown. */
-export function firmwareSizeReport({ idfSize, memory, layout, applicationBytes, externalAssetBytes, flashSegments }) {
+/** Internal RAM that the linked image takes before the heap and the stacks. */
+export function staticInternalUsage(idfSize) {
 	if (!idfSize || typeof idfSize !== 'object' || Array.isArray(idfSize)) throw new Error('Invalid ESP-IDF size summary');
 	const regions = Object.fromEntries(['dram', 'iram', 'diram'].map(name => [name,
 		usage(bytes(idfSize['used_' + name], 'used_' + name), bytes(idfSize[name + '_total'], name + '_total'))]));
@@ -29,6 +29,12 @@ export function firmwareSizeReport({ idfSize, memory, layout, applicationBytes, 
 	const usedInternal = Object.values(regions).reduce((total, item) => total + item.usedBytes, 0);
 	const totalInternal = Object.values(regions).reduce((total, item) => total + item.capacityBytes, 0);
 	if (!totalInternal) throw new Error('ESP-IDF size summary has no internal RAM regions');
+	return { ...usage(usedInternal, totalInternal), regions };
+}
+
+/** Only linked static allocations are measurable here; runtime heap/PSRAM use is unknown. */
+export function firmwareSizeReport({ idfSize, memory, layout, applicationBytes, externalAssetBytes, flashSegments }) {
+	const staticInternal = staticInternalUsage(idfSize);
 	const flashBytes = bytes(memory?.flash?.sizeMiB * 1048576, 'board flash capacity');
 	if (!flashBytes) throw new Error('Firmware size report requires board flash capacity');
 	bytes(applicationBytes, 'application image'); bytes(externalAssetBytes, 'external assets');
@@ -55,7 +61,7 @@ export function firmwareSizeReport({ idfSize, memory, layout, applicationBytes, 
 			buildPayload: { ...usage(payloadBytes, flashBytes), segments },
 		},
 		ram: {
-			staticInternal: { ...usage(usedInternal, totalInternal), regions, source: 'esp_idf_size', capacityBasis: 'linker-regions-alias-deduplicated' },
+			staticInternal: { ...staticInternal, source: 'esp_idf_size', capacityBasis: 'linker-regions-alias-deduplicated' },
 			psram,
 			dynamicRuntime: { heapUsedBytes: null, stackUsedBytes: null },
 		},

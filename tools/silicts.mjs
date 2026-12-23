@@ -62,7 +62,7 @@ Firmware defaults: core debug level info, highest supported CPU frequency (ESP32
 Firmware --opt selects application LLVM optimization (default 2); s/z favor smaller code.
 Firmware --performance-profile speed selects a 32 KiB instruction cache, heap -O2 and Rust opt-level 2.
 The baseline profile keeps 16 KiB and size optimization. --icache overrides either cache choice.
-Firmware --async-hot-path iram links the ready await path into internal RAM (AOT only, default flash).
+Firmware puts the ready await path into internal RAM when enough stays free. --async-hot-path flash|iram fixes the place (AOT only).
 Firmware --hardware-loops on uses Xtensa loop instructions in the application object (AOT only, default off).
 Firmware --flash-lists on keeps constant numeric lists that nothing can change in flash (AOT only, default off).
 Firmware --profile enables optional function timing; console profile reports timings, memory and stack.
