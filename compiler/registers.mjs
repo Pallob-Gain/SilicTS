@@ -779,6 +779,8 @@ function splitLookupSum(fn, compiler, info, baseline, boundary) {
 	for (let pc = 0, crossing = 0; pc < code.length; pc++) {
 		crossing += edges[pc];
 		const [op, dest, input] = code[pc];
+		// The addition reads the binding through a checked copy.
+		if (op === OP.UNBOX && dest !== input) copies.set(dest, input);
 		if (op !== OP.MOVE && !(op === OP.BOX && copiesToBox.has(pc))) continue;
 		copies.set(dest, input);
 		if (pc <= lookup || dest < arity || inWindow.has(dest) || reps[dest] !== REP.DYN) continue;
@@ -807,6 +809,12 @@ function splitLookupSum(fn, compiler, info, baseline, boundary) {
 		const splitReps = registerRepresentations(split, compiler.constants, arity, [],
 			info.parameters[fn.id], info.results, compiler.packageVersion, info.states, cellView(info, fn.id));
 		if (!numeric(splitReps[fn.registers])) continue;
+		// The proof of the prefix makes the check of such a copy needless.
+		for (const ins of instructions) {
+			if (ins[0] !== OP.UNBOX || ins[2] !== fn.registers || ins[3] !== splitReps[fn.registers]) continue;
+			ins[0] = OP.MOVE;
+			ins[3] = 0;
+		}
 		// A narrower fact must remain local. Otherwise a downstream call
 		// might gain a new signature halfway through register allocation.
 		const changed = r => splitReps[r] !== reps[r === fn.registers ? dest : r];

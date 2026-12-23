@@ -435,6 +435,18 @@ const loops = [
 	'const d = new DataView(new ArrayBuffer(8)); for (let i = 0; i < d.byteLength; i++) d.setUint8(i, i * 40.5); add(d.getUint16(1) / 2); add(d.byteLength / 3);',
 ];
 
+test('a JavaScript module can be read from a file', async t => {
+	await mkdir(resolve('out'), { recursive: true });
+	const dir = await mkdtemp(resolve('out', 'script-file-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const script = `${S}function f(s) { return s.length + 1; }
+${X}function g(x) { switch (x) { case 1: return 'one'; case NaN: return 'none'; default: return String(x / 2); } }`;
+	const source = "import { f, g } from './one.js';\nconsole.log(f('abc'), g(1), g(5));";
+	await writeFile(join(dir, 'one.js'), script);
+	const main = join(dir, 'main.ts');
+	assert.deepEqual(compileSource(source, { fileName: main }), compileSource(source, { fileName: main, files: { [join(dir, 'one.js')]: script } }));
+});
+
 test('a JavaScript default does not lose a fraction or the written value', () => {
 	const rejects = ([source, value], message) => assert.throws(() => compileSource(`import { f } from './lib.js'; console.log(String(f(${value})));`,
 		{ fileName: 'main.ts', files: { 'lib.js': source } }), message);

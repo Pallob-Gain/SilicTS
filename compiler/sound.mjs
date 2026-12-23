@@ -1265,6 +1265,25 @@ class SoundValidator {
 		if (ts.isBinaryExpression(parent) && [ts.SyntaxKind.EqualsEqualsEqualsToken,ts.SyntaxKind.ExclamationEqualsEqualsToken,ts.SyntaxKind.EqualsEqualsToken,ts.SyntaxKind.ExclamationEqualsToken].includes(parent.operatorToken.kind)) { const other = parent.left === current ? parent.right : parent.left; return ts.isLiteralExpression(other) || [ts.SyntaxKind.NullKeyword,ts.SyntaxKind.TrueKeyword,ts.SyntaxKind.FalseKeyword].includes(other.kind) || ts.isIdentifier(other) && other.text === 'undefined'; }
 		return ts.isBinaryExpression(parent) && [ts.SyntaxKind.AmpersandAmpersandToken,ts.SyntaxKind.BarBarToken,ts.SyntaxKind.QuestionQuestionToken].includes(parent.operatorToken.kind) && parent.left === current;
 	}
+	/**
+	 * A guard usually tests its value again. One on a number or Boolean takes
+	 * the narrowed type instead, which lost `undefined` or `null` before.
+	 */
+	guardUsesNarrowing(node, symbol, declared, narrowed) {
+		const items = type => type.isUnion() ? type.types : [type], empty = ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void;
+		if (items(narrowed).some(item => item.flags & empty) ||
+			!(symbol.flags & ts.SymbolFlags.Optional) && !items(declared).some(item => item.flags & empty)) return false;
+		const boolean = items(narrowed).every(item => item.flags & ts.TypeFlags.BooleanLike);
+		if (!boolean && !items(narrowed).every(item => item.flags & ts.TypeFlags.NumberLike || this.types.nativeKind(item))) return false;
+		let current = node, parent = node.parent;
+		while (ts.isParenthesizedExpression(parent) || ts.isPrefixUnaryExpression(parent)) { current = parent; parent = parent.parent; }
+		if (ts.isTypeOfExpression(parent)) return false;
+		if (!ts.isBinaryExpression(parent)) return boolean;
+		const other = parent.left === current ? parent.right : parent.left, operator = parent.operatorToken.kind;
+		if ([ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken, ts.SyntaxKind.EqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsToken].includes(operator))
+			return !boolean && other.kind !== ts.SyntaxKind.NullKeyword && !(ts.isIdentifier(other) && other.text === 'undefined');
+		return !boolean || operator === ts.SyntaxKind.BarBarToken;
+	}
 	checkNarrowing(node) {
 		if (this.isDeclarationName(node)) return;
 		// In { source: local }, source names a property. A computed [source]
@@ -1296,7 +1315,7 @@ class SoundValidator {
 		const writes = this.assignments.get(symbol) ?? [];
 		const closureMutable = writes.some(write => functionOwner(write) !== functionOwner(declaration));
 		if (!property && !closureMutable && (ts.isParameter(declaration) || ts.isVariableDeclaration(declaration))) return;
-		if (this.isFreshGuardRead(node)) return;
+		if (this.isFreshGuardRead(node) && !this.guardUsesNarrowing(node, symbol, declared, narrowed)) return;
 		const owner = functionOwner(node), scope = owner?.body ?? node.getSourceFile(), end = node.getStart();
 		let start = declaration.getSourceFile() === node.getSourceFile() && declaration.getEnd() < end ? declaration.getEnd() : scope.getStart();
 		const rootSymbol=expression=>{while(ts.isPropertyAccessExpression(expression)||ts.isElementAccessExpression(expression))expression=expression.expression;return ts.isIdentifier(expression)?this.types.symbol(expression):expression.kind===ts.SyntaxKind.ThisKeyword?'this':expression;};
@@ -1342,6 +1361,11 @@ class SoundValidator {
 		if (node.getSourceFile() !== declaration.getSourceFile() || functionOwner(node) !== functionOwner(declaration)) return;
 		if (node.getStart() < declaration.getEnd() && !this.insideNestedFunction(node, declaration))
 			this.error(node, SOUND_CODES.initialization, 'Read before initialization; move this access after the declaration');
+		// A switch can enter a clause without passing the declaration in an
+		// earlier one. TypeScript only reports the reads.
+		const clause = declaration.parent.parent.parent;
+		if ((ts.isCaseClause(clause) || ts.isDefaultClause(clause)) && node.getStart() > clause.getEnd() && !this.insideNestedFunction(node, clause.parent))
+			this.error(node, SOUND_CODES.initialization, 'This switch clause can run before the declaration; declare the variable before the switch or in a block of its own clause');
 	}
 	insideNestedFunction(node, ancestor) {
 		for (let parent = node.parent; parent && parent !== ancestor; parent = parent.parent) if (isFunction(parent)) return true;

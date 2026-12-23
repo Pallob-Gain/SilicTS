@@ -80,8 +80,8 @@ fn prefix(
 }
 
 // Search backwards for an entry path without a plain copy. A loop may
-// carry the equality, but cannot establish it by cycling. A release,
-// consuming use or competing write invalidates the proof.
+// carry the equality, but cannot establish it by cycling. A release of
+// either register, a consuming use or a competing write ends the proof.
 fn same_window(f: &Function, start: usize, window: usize, owner: usize) -> bool {
     let mut parents = vec![Vec::new(); f.blocks.len()];
     for block in &f.blocks {
@@ -92,7 +92,9 @@ fn same_window(f: &Function, start: usize, window: usize, owner: usize) -> bool 
     while let Some(at) = work.pop() {
         if seen[at] { continue; }
         seen[at] = true;
-        if at == 0 || parents[at].is_empty() || f.releases_at(at).next().is_some() { return false; }
+        let released = f.releases_at(at).any(|row| [window, owner].iter().any(|&r|
+            r.checked_sub(usize::from(row.first)).is_some_and(|bit| bit < 32 && row.dead >> bit & 1 != 0)));
+        if at == 0 || parents[at].is_empty() || released { return false; }
         for &pc in &parents[at] {
             let op = f.blocks[pc].operation;
             if let Operation::Value { opcode: 3, a, b, c: 0 } = op {
