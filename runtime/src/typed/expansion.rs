@@ -103,11 +103,31 @@ fn text_registers(f: &Function, references: &Registers) -> Registers {
     }
 }
 
+/// The first operation of each step of a `for-of` over a table. Native code
+/// can run these loops without an iterator, but not with a release between
+/// the operations of a step.
+fn steps(f: &Function) -> Vec<usize> {
+    let op = |pc: usize| f.code.get(pc);
+    (2..f.code.len())
+        .filter(|&pc| {
+            let step = &f.code[pc];
+            step.opcode == 55
+                && matches!(step.b, 214 | 216)
+                && op(pc - 2).is_some_and(|op| {
+                    op.opcode == 55 && op.b == 173 && step.c == (1 << 16 | op.a)
+                })
+                && op(pc - 1).is_some_and(|op| op.opcode == 65)
+                && op(pc + 1).is_some_and(|op| op.opcode == 55 && op.b == 215 && op.c == step.c)
+        })
+        .collect()
+}
+
 struct Plan<'a> {
     f: &'a Function,
     constants: &'a [Value],
     proof: Proof<'a>,
     text: Registers,
+    steps: Vec<usize>,
 }
 
 impl Plan<'_> {
@@ -136,9 +156,8 @@ impl Plan<'_> {
             4..=11 => has(&self.proof.references, op.a),
             39 => text(op.b),
             54 => !matches!(op.b, 3..=5 | 7 | 8 | 19 | 30 | 36..=55 | 57..=80),
-            55 => {
-                !matches!(op.b, 1 | 3 | 7 | 8 | 12 | 13 | 18 | 19 | 32..=34 | 37..=44 | 211 | 218)
-            }
+            // A read or a scalar result. New text was handled above.
+            55 => crate::values::needs_storage_budget(op.b),
             74 => text(op.a),
             84 => op.c != 0,
             _ => true,
@@ -152,6 +171,7 @@ impl Plan<'_> {
                 false
             }
             55 => !matches!(op.b, 0 | 1 | 3 | 5 | 12 | 13 | 18 | 19 | 32..=34 | 37..=44
+                | 64..=75 | 77..=79 | 96..=115 | 161 | 163 | 166 | 169 | 172
                 | 211 | 212 | 218 | 219),
             74 => op.c >> 16 == 13,
             84 => op.c != 0,
@@ -164,7 +184,14 @@ impl Plan<'_> {
         let mut dead = EMPTY;
         let op = &self.f.code[pc];
         let free = matches!(op.opcode, 3 | 69) && state[op.b] == ABSENT;
-        if !free && self.observes(op) {
+        // What the last pass left goes with the next allocation or text of
+        // the body. The function without the expanded method keeps it too.
+        let step = self.steps.partition_point(|&step| step <= pc);
+        let step = step > 0
+            && op.opcode == 55
+            && matches!(op.b, 214..=217)
+            && op.c == self.f.code[self.steps[step - 1]].c;
+        if !free && !step && self.observes(op) {
             let live = through::<false>(self.f, pc, &self.proof.before);
             // New text can use the storage of the text it replaces.
             let reused: Registers =
@@ -205,6 +232,8 @@ impl Plan<'_> {
             state[r] = match op.opcode {
                 _ if edge != 0 => OWNER,
                 0 if !self.long_constant(op) => ABSENT,
+                // Whether the iterator has ended.
+                55 if op.b == 215 => ABSENT,
                 _ if copy && state[op.b] == ABSENT => ABSENT,
                 _ if has(&self.text, r) => OWNER,
                 1 => ROOTED,
@@ -297,6 +326,34 @@ impl Plan<'_> {
             .collect()
     }
 
+    /// A release right before the iterator creation of a loop moves in front
+    /// of the operation that prepares its arguments.
+    fn clear_creations(&self, dead: &mut [Registers]) {
+        for create in self.steps.iter().map(|step| step - 2).filter(|&pc| pc > 0) {
+            let before = create - 1;
+            if !self.proof.reachable[before]
+                || successors(self.f, before) != [Some(create), None]
+                || self.jumps_to(create)
+            {
+                continue;
+            }
+            let used = union(self.proof.before[before], definitions(self.f, before, 0));
+            let early = difference(dead[create], used);
+            dead[create] = difference(dead[create], early);
+            dead[before] = union(dead[before], early);
+        }
+    }
+
+    fn jumps_to(&self, target: usize) -> bool {
+        (0..self.f.code.len()).any(|pc| {
+            self.proof.reachable[pc]
+                && successors(self.f, pc)
+                    .into_iter()
+                    .flatten()
+                    .any(|next| next == target && next != pc + 1)
+        })
+    }
+
     /// Release a value from before a loop once, instead of in every pass.
     fn hoist(&self, dead: &mut [Registers]) {
         let f = self.f;
@@ -368,9 +425,11 @@ pub(crate) fn release_expanded(functions: &mut [Function], constants: &[Value]) 
             constants,
             proof,
             text,
+            steps: steps(f),
         };
         let mut dead = plan.solve(&masks);
         plan.hoist(&mut dead);
+        plan.clear_creations(&mut dead);
         for (mask, dead) in masks.iter_mut().zip(dead) {
             *mask = union(*mask, dead);
         }
@@ -480,6 +539,71 @@ mod tests {
             [(4, 1 << 2), (8, 1 << 6)]
         );
         assert_eq!(rows(code(op(54, 3, 3, 1 << 16 | 5)), 8, &scalars, true), []);
+    }
+
+    #[test]
+    fn the_steps_of_a_table_loop_have_no_releases() {
+        let value = |a, selector, first: usize, count: usize| op(55, a, selector, count << 16 | first);
+        // An outer loop reads every value of a table in r0 on each pass.
+        let code = |allocation: Option<Instruction>| {
+            let mut code = vec![
+                op(0, 1, 0, 0),
+                op(65, 0, 0, 0),
+                op(68, 2, 1, 2),
+                op(15, 2, 0, 0),
+                op(3, 3, 0, 0),
+                op(0, 4, 0, 0),
+                value(5, 173, 3, 2),
+                op(65, 0, 0, 0),
+                value(6, 214, 5, 1),
+                value(7, 215, 5, 1),
+                op(15, 7, 0, 12),
+                op(14, 0, 0, 0),
+            ];
+            code.extend(allocation);
+            code.push(op(3, 8, 6, 0));
+            code.push(op(14, 0, 0, 7));
+            code[11].c = code.len();
+            code.push(op(14, 0, 0, 1));
+            code[3].c = code.len();
+            code.push(op(16, 1, 0, 0));
+            code
+        };
+        // The iterator and the last value go before the next iterator, in
+        // front of the operation that prepares its arguments.
+        assert_eq!(
+            rows(code(None), 10, &[1, 2, 4], true),
+            [(5, 1 << 5 | 1 << 6 | 1 << 8)]
+        );
+        // An allocation in the body still finds the values of the last pass
+        // gone.
+        assert_eq!(
+            rows(code(Some(op(54, 9, 1, 1 << 16 | 1))), 10, &[1, 2, 4], true),
+            [
+                (5, 1 << 5 | 1 << 6 | 1 << 8),
+                (12, 1 << 8),
+                (13, 1 << 9)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_lookup_in_a_loop_needs_no_release() {
+        let code = |selector| {
+            vec![
+                op(0, 1, 0, 0),
+                op(65, 0, 0, 0),
+                op(3, 2, 0, 0),
+                op(0, 3, 0, 0),
+                op(55, 4, selector, 2 << 16 | 2),
+                op(68, 5, 4, 2),
+                op(15, 5, 0, 1),
+                op(16, 1, 0, 0),
+            ]
+        };
+        assert_eq!(rows(code(161), 6, &[1, 3, 5], true), []);
+        // Property definitions can add storage.
+        assert_eq!(rows(code(16), 6, &[1, 3, 5], true), [(4, 1 << 4)]);
     }
 
     #[test]

@@ -500,6 +500,34 @@ test('soundness rejects undefined for genuinely required parameters and wrong de
  ]) rejects(source, C.assignment);
 });
 
+test('a guard on a number or Boolean needs a narrowing that is still valid', () => {
+	const guard = (type, value, use, call = 'this.clear();') => `class H { v: ${type} | undefined = ${value}; clear(): void { this.v = undefined; }
+		f(): string { if (this.v !== undefined) { ${call} ${use} } return 'none'; } }
+		function show(value: ${type}): string { return String(value); }`;
+	const lost = {
+		i32: ['return show(this.v ?? 7);', 'return show(this.v || 7);', 'return String(this.v && 5);', 'return String(this.v === 1);', 'return String((this.v) !== 1);'],
+		boolean: ["if (this.v) return 'yes';", "return this.v ? 'yes' : 'no';", 'return show(this.v || false);'],
+	};
+	for (const [type, uses] of Object.entries(lost)) for (const use of uses) {
+		const value = type === 'i32' ? '1' : 'true';
+		assert.ok(check(guard(type, value, use), '', true).diagnostics.some(item => item.code === C.narrowing), use);
+		accepts(guard(type, value, use, ''), true);
+	}
+	// These test the value itself again.
+	for (const use of ["if (this.v !== undefined) return 'yes';", "return typeof this.v === 'undefined' ? 'gone' : 'there';", "if (this.v) return 'yes';"])
+		accepts(guard('i32', '1', use), true);
+	for (const use of ['return show(this.v ?? false);', 'return String(this.v === true);']) accepts(guard('boolean', 'true', use), true);
+	// A Boolean without undefined keeps its type.
+	accepts('class D { on: boolean = true; stop(): void { this.on = false; } f(): i32 { if (this.on) { this.stop(); if (this.on) return 1; } return 0; } }', true);
+});
+
+test('a switch clause cannot use a variable that another clause declares', () => {
+	rejects('function f(x: i32): i32 { switch (x) { case 1: let q: i32 = 5; return q; case 2: q = 7; return q; default: return 0; } }', C.initialization);
+	rejects('function f(x: i32): i32 { switch (x) { case 1: let q: i32; q = 5; case 2: q = 7; return q; } return 0; }', C.initialization);
+	accepts('function f(x: i32): i32 { switch (x) { case 1: let q: i32 = 5; q++; return q; case 2: { let q: i32 = 7; q++; return q; } } return 0; }');
+	accepts('function f(x: i32): i32 { switch (x) { case 1: for (let q: i32 = 0; q < 2; q++) x += q; break; case 2: x++; } return x; }');
+});
+
 test('overloaded identity uses only the unchanged argument of each signature', () => {
 	const signatures = 'function f(x:number):number;function f(x:string):string;';
 	accepts(signatures + 'function f(x:number|string){return (x);}');

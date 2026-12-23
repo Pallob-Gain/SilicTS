@@ -439,6 +439,21 @@ checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
   the runtime, while the same test written as `if (k === 1)` did not. A literal
   label takes the type of the switch value when it keeps its exact value. Labels
   of another number type use the exact mixed comparison.
+- Review of the late commits. Four findings, all fixed:
+  - A function with an expanded method lost the fast loops over a Map or Set and
+    the direct lookups, because the release plan put a release row into each step.
+    Such a loop took up to 130 times as long as without the method. The plan now
+    knows the steps of these loops, more pure reads and pure lookups.
+  - A JavaScript module read from disk stopped the compiler. The tests had passed
+    such modules as text.
+  - A guard on a number or Boolean, such as `value ?? 7` or `value === 1`, used a
+    narrowing that a call had made invalid. The result was wrong or the program
+    stopped. It is a source error now, as for other uses.
+  - A `switch` clause could assign a variable that an earlier clause declares,
+    although that clause may not have run. It is a source error now.
+- NG7. The two lookups of `map.get(prefix + key)` share their work again when the
+  prefix is a checked copy. This was lost when checked copies got their own
+  instruction, and `collection-registers` failed since then.
 
 ### Ordinary code in the board simulator (2026-12-22)
 

@@ -329,6 +329,23 @@ test('an expanded method keeps nothing alive after its last use', { timeout: 600
 	console.log(after(1)); console.log(during(3)); console.log(read(2)); console.log(taken(2)); console.log(pooled(2)); console.log(strings(2));`,
 ['5000000', '15000000', '7800000', '7800000', '10000000', '6180048'], () => {}));
 
+test('an expanded method leaves the traversals and lookups around it as they are', { timeout: 600000 }, t => compareTyped(t, `
+	class Meter { total: i32 = 0; add(n: i32): void { this.total = (this.total + n) & 0xffff; } }
+	const meter = new Meter(), map = new Map<i32, i32>(), set = new Set<i32>(), names = new Map<string, i32>(), texts: string[] = [];
+	for (let i: i32 = 0; i < 20; i++) { map.set(i, i * 3); set.add(i); names.set('n' + i, i); texts.push('abc ' + i); }
+	function pairs(): i32 { let t: i32 = 0; for (let i: i32 = 0; i < 5; i++) { meter.add(i); for (const [k, v] of map) t = (t + v + k) & 0xfffff; } return t; }
+	function members(): i32 { let t: i32 = 0; for (let i: i32 = 0; i < 5; i++) { meter.add(i); for (const v of set) { if (v > 15) break; t += v; } } return t; }
+	function words(): string { let s = ''; for (let i: i32 = 0; i < 2; i++) { meter.add(i); for (const [k, v] of names) if (v % 7 === i) s += k + '-'; } return s; }
+	function lookups(): i32 { let t: i32 = 0; for (let i: i32 = 0; i < 5; i++) { meter.add(i); for (let k: i32 = 0; k < 25; k++) t += map.get(k) ?? 1; } return t; }
+	function parsed(): i32 { let t: i32 = 0; for (let i: i32 = 0; i < 5; i++) { meter.add(i); for (let k: i32 = 0; k < 20; k++) t += i32(parseInt(texts[k].slice(4))); } return t; }
+	console.log(pairs(), members(), words(), lookups(), parsed(), meter.total);`,
+['3800 600 n0-n7-n14-n1-n8-n15- 2875 950 41'], ir => {
+	const bodies = functions(ir);
+	assert.equal(bodies.filter(body => calls(body, 'table_rows')).length, 2);
+	for (const body of bodies.filter(body => calls(body, 'table_rows') || calls(body, 'math_parse_int')))
+		assert.ok(calls(body, 'release') <= 3, 'one release for each new iterator or text');
+}));
+
 test('a loop over expanded methods releases nothing if it does not allocate', { timeout: 600000 }, t => compareTyped(t, `
 	class Track {
 		at: i32 = 0; readonly points = new Int32Array(16); readonly seen = new Uint8Array(16);

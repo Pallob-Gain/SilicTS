@@ -129,7 +129,8 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 		moduleDetection: ts.ModuleDetectionKind.Force,
 		jsx: ts.JsxEmit.Preserve, types: [], noLib: true, skipLibCheck: false,
 		paths: Object.fromEntries(Object.entries({ ...sourceModules, '@silicts/widgets': widgets, '@uvm/widgets': widgets }).map(([name, file]) => [name, [file]])) };
-	const host = ts.createCompilerHost(options);
+	// Number rules read the parents of the nodes of a script.
+	const host = ts.createCompilerHost(options, true);
 	const originalGetSourceFile = host.getSourceFile.bind(host);
 	const originalReadFile = host.readFile.bind(host);
 	const originalFileExists = host.fileExists.bind(host);
