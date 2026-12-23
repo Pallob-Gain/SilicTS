@@ -81,8 +81,9 @@ export function pairLiterals(node, checker, found) {
 		if (!node.initializer || !alternatives(node.initializer).some(isLiteral)) return;
 		const { parent } = node, values = read(node), key = keyOf(node);
 		if (values.length) return pair([node.initializer, ...values]);
-		const field = key !== undefined && checker.getPropertyOfType(checker.getNonNullableType(typeAt(parent)), key);
-		if (field) pair([node.initializer], [{ source: parent.parent.initializer ?? parent, type: checker.getTypeOfSymbol(field) }]);
+		const owner = checker.getNonNullableType(typeAt(parent)), field = key !== undefined && checker.getPropertyOfType(owner, key);
+		const type = field ? checker.getTypeOfSymbol(field) : checker.isArrayType(owner) && !node.dotDotDotToken ? checker.getTypeArguments(owner)[0] : undefined;
+		if (type) pair([node.initializer], [{ source: parent.parent.initializer ?? parent, type }]);
 	} else if (ts.isFunctionLike(node) && node.body && !node.type && !ts.getJSDocReturnType(node)) pair(numericReturns(node.body));
 }
 

@@ -383,15 +383,18 @@ export function machineExpressions(validator, declarations, options) {
 		if (arms[0] !== node) return same(arms.filter(arm => !(typeAt(arm).flags & ts.TypeFlags.Nullable)));
 		if (ts.isArrayLiteralExpression(node)) {
 			if (!checker.isTupleType(typeAt(node)) || node.elements.some(item => mentions(typeAt(item)))) return same(node.elements);
-			const item = solved && !node.elements.some(ts.isSpreadElement) ? node.elements[key] : undefined;
+			// The slots before the first spread have fixed positions.
+			const item = solved && !node.elements.slice(0, Number(key) + 1).some(ts.isSpreadElement) ? node.elements[key] : undefined;
 			if (!item) return;
 			arrayElement(node);
 			return conversions.get(item)?.to ?? expression(item);
 		}
 		if (ts.isSpreadElement(node)) return from(node.expression);
 		if (ts.isExpressionNode(node)) {
-			const container = checker.getNonNullableType(typeAt(node));
-			if (isCollection(container) && (mentions(container) || isMap(container) && samePair(type, typeArguments(container)))) return 'f64';
+			// A Map or Set names its exact types, also inside Promise<Map<int, f64>>.
+			const named = (t, depth = 0) => isCollection(t) && (mentions(t) || isMap(t) && samePair(type, typeArguments(t))) ||
+				depth < 8 && (t.isUnion() ? t.types : typeArguments(t)).some(item => named(item, depth + 1));
+			if (named(checker.getNonNullableType(typeAt(node)))) return 'f64';
 		}
 		if (ts.isNewExpression(node)) return node.typeArguments?.map(noted).find(Boolean);
 		if (ts.isCallExpression(node)) {
@@ -416,7 +419,15 @@ export function machineExpressions(validator, declarations, options) {
 			if (inputs && solved && ts.isArrayLiteralExpression(inputs) && !inputs.elements.some(ts.isSpreadElement))
 				return settledWidth(inputs.elements[key], seen);
 			// The call was resolved again if a type argument had another width.
-			if (decl?.typeParameters && solved && exactCalls.get(node)?.every(Boolean)) return 'f64';
+			const exact = solved && decl?.typeParameters && exactCalls.get(node);
+			if (exact) {
+				const written = decl.type && checker.getNonNullableType(checker.getTypeFromTypeNode(decl.type)), field = written && checker.getPropertyOfType(written, key);
+				const slot = field && type === checker.getNonNullableType(typeAt(node)) && checker.getTypeOfSymbol(field);
+				const own = slot ? decl.typeParameters.findIndex(item => checker.getTypeAtLocation(item.name) === slot) : -1;
+				if (exact[own]) return exact[own];
+				const inferred = checker.getTypeArgumentsForResolvedSignature(checker.getResolvedSignature(node));
+				if (exact.every((width, i) => width || inferred?.[i] && !hidesNumber(inferred[i]))) return 'f64';
+			}
 			return decl?.type && (!decl.typeParameters?.length || sequence) &&
 				(method || ts.isElementAccessExpression(callee)) ? from(callee.expression) : undefined;
 		}
@@ -444,6 +455,19 @@ export function machineExpressions(validator, declarations, options) {
 		const decl = symbolOf(node)?.valueDeclaration;
 		if (access) return noted(decl?.type) ?? from(decl?.initializer) ?? (!decl || decl.type ? from(node.expression) : undefined);
 		return decl && (ts.isVariableDeclaration(decl) || ts.isParameter(decl) || ts.isBindingElement(decl)) ? from(decl) : undefined;
+	}
+	// Whether TypeScript shows a number without its machine type somewhere in a type.
+	function hidesNumber(type, seen = new Set()) {
+		if (type.flags & ts.TypeFlags.Number) return true;
+		if (seen.has(type)) return false;
+		seen.add(type);
+		if (type.isUnionOrIntersection()) return !annotated(type) && type.types.some(item => hidesNumber(item, seen));
+		if (!(type.flags & ts.TypeFlags.Object)) return false;
+		if (typeArguments(type).some(item => hidesNumber(item, seen))) return true;
+		// A field with a written type or of a list says what it stores.
+		const fields = checker.isTupleType(type) || checker.isArrayType(type) ? [] : type.getProperties().filter(({ valueDeclaration: decl }) =>
+			!decl?.type && !decl?.getSourceFile().isDeclarationFile);
+		return fields.some(field => hidesNumber(checker.getTypeOfSymbol(field), seen));
 	}
 	function settledWidth(node, seen) {
 		if (!node) return;
@@ -634,7 +658,8 @@ export function machineExpressions(validator, declarations, options) {
 			if (kind) bindings.set(decl, kind);
 			return kind;
 		}
-		if (ts.isParameter(decl)) return annotated(typeAt(decl.name));
+		// The m of on(m => ...) can have a declared type such as 1 | 5.
+		if (ts.isParameter(decl)) return annotated(typeAt(decl.name)) ?? literalKind(typeAt(decl.name));
 	}
 	// The evidence for a pattern element or a loop variable that needs no
 	// other inferred width. The write solver uses it before that pass.
@@ -1218,11 +1243,12 @@ export function machineExpressions(validator, declarations, options) {
 				return common;
 			}
 			// const [a, b] = [1, 0.5] reads two slots, each with its own width.
-			const own = !context && !js(node) && checker.isTupleType(typeAt(node)) && !node.elements.some(item =>
-				ts.isSpreadElement(item) || ts.isOmittedExpression(item));
+			// A spread at the end copies its elements as they are.
+			const own = !context && !js(node) && checker.isTupleType(typeAt(node)) && !node.elements.some(ts.isOmittedExpression);
 			if (own) {
 				arrayKinds.set(node, undefined);
 				const slots = node.elements.map(item => {
+					if (ts.isSpreadElement(item)) return arrayElement(item.expression);
 					const value = term(item), width = enumWidth(typeAt(item)) ?? (value && (typeof value === 'string' ? value :
 						// A const assertion gives the slot a literal type, which holds uint as well.
 						value.family !== 'floating' && isConst(node) ? underlyingType([value]) : constantType(value)));
@@ -1292,7 +1318,7 @@ export function machineExpressions(validator, declarations, options) {
 		const found = widths.get(JSON.stringify(path));
 		return found && joinWidths(found, pointer);
 	}
-	const signatureTools = { constructorProjections: options.constructorProjections, contextOf, alternatives, entryWidths, mixedWidth, seeded, checker, annotated, builtins, term, arrayElement, indexType, pointer, report, symbolOf, seeds, contexts, projectedMember, returns, binding, enumWidth };
+	const signatureTools = { constructorProjections: options.constructorProjections, contextOf, alternatives, entryWidths, mixedWidth, seeded, checker, annotated, builtins, term, arrayElement, indexType, pointer, report, symbolOf, seeds, contexts, projectedMember, returns, binding, enumWidth, reaches, hasProjection: options.hasProjection };
 	function projectedMember(node, member) {
 		const seen = new Set();
 		for (;;) {
@@ -2389,7 +2415,7 @@ export function machineExpressions(validator, declarations, options) {
 	// every caller. A new literal of a call converts to these slots.
 	function declareInput(node) {
 		if (!node.initializer || !alternatives(node.initializer).some(isFresh) || contextOf(node.initializer) || contextOf(node.parent)) return;
-		const widths = new Map(), names = new Map(), sources = [], tools = { checker, term, annotated, sources, written: literalSlot };
+		const widths = new Map(), names = new Map(), sources = [], tools = { checker, term, annotated, arrayElement, sources, written: literalSlot };
 		const defaults = (name, path) => name.elements.every((item, i) => {
 			if (ts.isOmittedExpression(item)) return true;
 			const key = ts.isArrayBindingPattern(name) ? i : patternKey(item.propertyName ?? item.name);
@@ -2408,7 +2434,7 @@ export function machineExpressions(validator, declarations, options) {
 	}
 	function projectLiteral(node, values, type, settles, promised, undeclared) {
 		const widths = new Map(settles ? [['[]', [settles]]] : []), names = new Map(), sources = [];
-		if (!values.every(value => freshWidths(value, widths, { checker, term, annotated, sources, written: literalSlot }))) return false;
+		if (!values.every(value => freshWidths(value, widths, { checker, term, annotated, arrayElement, sources, written: literalSlot }))) return false;
 		const tools = { checker, annotated, pointer, exact: true, literalWidth: ts.isSatisfiesExpression(node) ? tupleSlot : undefined };
 		const text = projectedArgument(type, widths, { ...tools, names });
 		// Nothing changes if TypeScript already shows these widths.
@@ -2534,17 +2560,50 @@ export function machineExpressions(validator, declarations, options) {
 	// A literal that copies or holds another container needs the exact type
 	// of that container, which this round can still be finding.
 	function declareLiterals() {
-		const { constructorProjections: found } = options;
-		const waits = ({ sources }) => sources.some(function reads(node) {
-			const decl = ts.isIdentifier(node) && symbolOf(node)?.valueDeclaration;
-			return decl && inferredLiterals.has(decl) || ts.forEachChild(node, reads);
-		});
-		for (const settled of [false, true]) {
-			if (settled && found?.size) return;
-			for (const [node, literal] of inferredLiterals)
-				if (!literal.sources.length || settled && !waits(literal)) found.set(node, literal.projection);
+		const { constructorProjections: found } = options, clear = new Set();
+		if (!found) return;
+		const literalOpen = node => inferredLiterals.has(node) && !options.isSettled(node, inferredLiterals.get(node).projection);
+		const waits = ({ sources }) => reaches(sources, literalOpen, clear);
+		// In new Map([[1, new Map([[1, d]])]]) the outer call shows f64 for a
+		// number that the inner call has not projected yet. It takes its turn
+		// after the inner one, except in a cycle.
+		const open = node => literalOpen(node) || found.has(node) && !options.isSettled(node, found.get(node));
+		const inputs = new Set(), waiting = [...found].filter(([node, projection]) => projection.declaration && /\bf64\b/.test(projection.argumentsText) &&
+			!options.isSettled(node, projection) && reaches([node.expression, ...node.arguments ?? []], open, inputs));
+		for (const [node] of waiting) found.delete(node);
+		// The last pass ends a cycle of literals that wait for each other.
+		for (const ready of [literal => !literal.sources.length, literal => !waits(literal), () => true]) {
+			if ([...found].some(item => !options.isSettled(...item))) return;
+			for (const [node, literal] of inferredLiterals) if (ready(literal)) found.set(node, literal.projection);
 			awaitReceivers(found);
 		}
+		if (![...found].some(item => !options.isSettled(...item))) for (const [node, projection] of waiting) found.set(node, projection);
+	}
+	// Whether the types of these nodes depend on a node that accept() finds.
+	// A search without a result adds its nodes to `clear`, for the next search.
+	function reaches(nodes, accept, clear = new Set()) {
+		const seen = new Set();
+		const search = node => {
+			if (accept(node)) return true;
+			if (clear.has(node) || seen.has(node)) return false;
+			seen.add(node);
+			const decl = ts.isIdentifier(node) && symbolOf(node)?.valueDeclaration;
+			return !!decl && origins(decl).some(search) || !!ts.forEachChild(node, search);
+		};
+		if (nodes.some(search)) return true;
+		for (const node of seen) clear.add(node);
+		return false;
+	}
+	// The nodes that give a declaration without a written type its type.
+	function origins(decl) {
+		if (decl.type || js(decl)) return [decl];
+		if (ts.isBindingElement(decl)) return [decl, ...origins(decl.parent.parent)];
+		if (ts.isFunctionLike(decl)) return [decl, ...decl.body && !decl.asteriskToken ? numericReturns(decl.body) : []];
+		// A callback reads its input from the receiver of the call around it.
+		const call = ts.isParameter(decl) && !decl.initializer && decl.parent.parent;
+		if (call && ts.isCallExpression(call)) return [decl, call.expression];
+		const loop = ts.isVariableDeclaration(decl) && ts.isForOfStatement(decl.parent.parent) ? decl.parent.parent : undefined;
+		return [decl, loop?.expression ?? decl.initializer].filter(Boolean);
 	}
 	// new Map([[1, [5, 6].at(0)]]) learns the width of its value only after
 	// the list inside has its exact type. The inner list goes first.
