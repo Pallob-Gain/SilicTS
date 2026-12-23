@@ -84,6 +84,11 @@ export function machineExpressions(validator, declarations, options) {
 			if (members.size === 1) return [...members][0];
 		}
 	}
+	// One member can fit a smaller type than the enum that names it.
+	function enumWidth(type) {
+		type &&= checker.getNonNullableType(type);
+		return type?.flags & ts.TypeFlags.EnumLike ? annotated(type) : undefined;
+	}
 	// §19: a number in a JavaScript source is binary64 unless JSDoc or an
 	// SDK declaration names a machine kind.
 	function scriptWidth(type) {
@@ -175,6 +180,8 @@ export function machineExpressions(validator, declarations, options) {
 			checker.isArrayType(typeAt(prop.expression))) return integerArrayWidth(prop.expression);
 	}
 	function leaf(node) {
+		const own = enumWidth(typeAt(node));
+		if (own) return own;
 		if (ts.isElementAccessExpression(node) || ts.isPropertyAccessExpression(node)) {
 			const kind = dictionaryWidth(node);
 			if (kind) return kind;
@@ -211,7 +218,7 @@ export function machineExpressions(validator, declarations, options) {
 	}
 	const seeds = new Map();
 	const bindings = guarded(undefined, () => inferConstantBindings(validator, declarations, {
-		constant, builtins, typeOf: leaf, removedIntegerWidth, inferUninitialized: true, contexts, seeds,
+		constant, builtins, typeOf: leaf, removedIntegerWidth, enumWidth, inferUninitialized: true, contexts, seeds,
 	})) ?? new Map();
 	solved = true;
 	function fractionalWrite(node) {
@@ -265,6 +272,11 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		if (results.has(decl)) return results.get(decl);
 		results.set(decl, undefined);
+		const shown = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(decl)), own = enumWidth(checker.getPromisedTypeOfPromise(shown) ?? shown);
+		if (own) {
+			results.set(decl, own);
+			return own;
+		}
 		const variants = numericReturns(decl.body).map(n => term(n)).filter(Boolean);
 		const result = variants.length ? commonType(variants.map(t => typeof t === 'string' ? t : constantType(t)), { pointer }) : undefined;
 		results.set(decl, result);
@@ -622,6 +634,10 @@ export function machineExpressions(validator, declarations, options) {
 	function joined(nodes, destination, op) {
 		const param = nodes.find(parameterValue);
 		if (param && nodes.some(n => numeric(typeAt(n)) || types.nativeKind(typeAt(n)))) return genericError(param);
+		if (!destination) {
+			const [width, ...others] = nodes.map(n => enumWidth(typeAt(n)));
+			if (others.every(item => item === width)) destination = width;
+		}
 		const arms = nodes.map(n => term(n, destination)).filter(Boolean);
 		if (!arms.length) return;
 		const result = commonType(arms, { destination, pointer, op });
@@ -1052,9 +1068,9 @@ export function machineExpressions(validator, declarations, options) {
 			if (own) {
 				arrayKinds.set(node, undefined);
 				const slots = node.elements.map(item => {
-					const value = term(item), width = value && (typeof value === 'string' ? value :
+					const value = term(item), width = enumWidth(typeAt(item)) ?? (value && (typeof value === 'string' ? value :
 						// A const assertion gives the slot a literal type, which holds uint as well.
-						value.family !== 'floating' && typeAt(node).target?.readonly ? underlyingType([value]) : constantType(value));
+						value.family !== 'floating' && typeAt(node).target?.readonly ? underlyingType([value]) : constantType(value)));
 					if (width) convert(item, width);
 					return width;
 				});
@@ -1062,7 +1078,7 @@ export function machineExpressions(validator, declarations, options) {
 				arrayKinds.set(node, common);
 				return common;
 			}
-			const to = context ? tupleSlot(indexType(context)) : undefined;
+			const to = context && tupleSlot(indexType(context)) || (js(node) ? undefined : enumWidth(indexType(typeAt(node))));
 			// An element copied from a spread contributes its actual storage
 			// kind to the common type. Break cycles in self-referential input.
 			arrayKinds.set(node, undefined);
@@ -1127,7 +1143,7 @@ export function machineExpressions(validator, declarations, options) {
 	// Callbacks whose result type comes only from an integer constant. A
 	// fraction that they return is a floating write to that constant's slot.
 	const seeded = new Set();
-	const signatureTools = { constructorProjections: options.constructorProjections, contextOf, alternatives, entryWidths, mixedWidth, seeded, checker, annotated, builtins, term, arrayElement, indexType, pointer, report, symbolOf, seeds, contexts, projectedMember, returns, binding };
+	const signatureTools = { constructorProjections: options.constructorProjections, contextOf, alternatives, entryWidths, mixedWidth, seeded, checker, annotated, builtins, term, arrayElement, indexType, pointer, report, symbolOf, seeds, contexts, projectedMember, returns, binding, enumWidth };
 	const projected = new Map();
 	function projectedMember(node, member) {
 		const seen = new Set();
@@ -2167,5 +2183,5 @@ export function machineExpressions(validator, declarations, options) {
 			validator.diagnostics.push(...analysis.diagnostics);
 		}
 	}
-	return { exactCalls, structuredCalls, inferredCallbackResults, appliedLists, indirectArguments, scriptValues, scriptUpdates, bindings, kinds, conversions, casts, operations, adapters, patternStores, patternLiterals, projected, callbacks, callbackReceivers, inferredSets, scalarIntrinsics, facts, constant, diagnostics: validator.diagnostics };
+	return { exactCalls, structuredCalls, inferredCallbackResults, appliedLists, indirectArguments, scriptValues, scriptUpdates, bindings, kinds, conversions, casts, operations, adapters, patternStores, patternLiterals, projected, callbacks, callbackReceivers, inferredSets, scalarIntrinsics, facts, constant, enumWidth, diagnostics: validator.diagnostics };
 }

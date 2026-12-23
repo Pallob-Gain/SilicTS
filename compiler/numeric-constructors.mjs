@@ -28,8 +28,25 @@ export function projectedArgument(type, widths, tools) {
 		names.set(name, decl);
 		return name + (count ? '<' + items.join(',') + '>' : '');
 	}
+	// E and E.A keep their identity too. A union lists the members of E.
+	function enumeration(members, path) {
+		const key = JSON.stringify(path), parts = new Set();
+		if (widths.has(key)) used.add(key);
+		for (const member of members) {
+			const whole = checker.getBaseTypeOfLiteralType(member), item = member.symbol?.valueDeclaration;
+			const decl = whole.symbol?.declarations?.find(ts.isEnumDeclaration) ?? (item && ts.isEnumMember(item) ? item.parent : undefined);
+			if (!decl || !names) return;
+			const name = [...names].find(([, other]) => other === decl)?.[0] ?? '__Named' + names.size;
+			names.set(name, decl);
+			const all = (whole.isUnion() ? whole.types : [whole]).every(part => part === member || members.includes(part));
+			parts.add(all || !ts.isEnumMember(item) || !ts.isIdentifier(item.name) ? name : name + '.' + item.name.text);
+		}
+		return [...parts].join('|');
+	}
 	function project(t, path) {
 		if (!t || path.length > 32) return;
+		const members = (t.isUnion() ? t.types : [t]).filter(item => item.flags & ts.TypeFlags.EnumLike && annotated(item));
+		if (members.length && (!t.isUnion() || members.length === t.types.length)) return enumeration(members, path);
 		if (t.aliasSymbol && !(t.isUnion() ? checker.isTypeAssignableTo(t, checker.getNumberType()) : annotated(t))) return named(t, path);
 		// A union can hold one width beside other values. Project each arm.
 		const numeric = checker.isTypeAssignableTo(t, checker.getNumberType()) && annotated(t);
@@ -47,7 +64,8 @@ export function projectedArgument(type, widths, tools) {
 		if (t.isUnion() && !(t.flags & ts.TypeFlags.EnumLike)) {
 			// TS normalizes the records of one literal into a union. They
 			// still share the slots of that literal.
-			const items = t.types.map(item => project(item, path));
+			const items = t.types.filter(item => !members.includes(item)).map(item => project(item, path));
+			if (members.length) items.push(enumeration(members, path));
 			return items.every(Boolean) ? '(' + [...new Set(items)].join('|') + ')' : undefined;
 		}
 		if (checker.isArrayType(t)) {
@@ -173,10 +191,11 @@ function specialize(program, projections, failed) {
 	// The binder has set all parents. Move each placeholder into the scope
 	// that declares its type.
 	[...projections.values()].forEach(({ names }, i) => (function visit(node) {
-		const decl = ts.isTypeReferenceNode(node) && ts.isIdentifier(node.typeName) && names?.get(node.typeName.text);
+		const holder = ts.isTypeReferenceNode(node) && (ts.isQualifiedName(node.typeName) ? node.typeName : node);
+		const key = holder === node ? 'typeName' : 'left', decl = holder && names?.get(holder[key].text);
 		if (decl) {
-			node.typeName = ts.setTextRange(ts.factory.createIdentifier(decl.name.text), node.typeName);
-			node.typeName.parent = decl;
+			holder[key] = ts.setTextRange(ts.factory.createIdentifier(decl.name.text), holder[key]);
+			holder[key].parent = ts.isEnumDeclaration(decl) ? decl.parent : decl;
 		}
 		ts.forEachChild(node, visit);
 	})(types.statements[i].type));
