@@ -1483,9 +1483,10 @@ export function machineExpressions(validator, declarations, options) {
 		const collection = ts.isNewExpression(node) && !js(node) && args.length === 1 && !node.typeArguments?.length &&
 			builtins?.isOwnedSource(decl?.getSourceFile()) && /^(Map|Set)Constructor$/.exec(decl.parent?.name?.text)?.[1];
 		const place = collection && writtenCollection(node, collection, signatureTools);
+		let placed;
 		if (place && !typeArguments(place).every(type => annotated(type))) {
 			const names = new Map(), texts = typeArguments(place).map(type => projectedArgument(type, new Map(), { checker, annotated, pointer, exact: true, names }));
-			if (texts.every(Boolean)) options.constructorProjections?.set(node, { declaration: decl, argumentsText: texts.join(','), names });
+			if (texts.every(Boolean)) placed = { declaration: decl, argumentsText: texts.join(','), names };
 		}
 		// In new Set([1, 2]), TypeScript widens the element to number.
 		// Resolve the constructor with the machine width before checking
@@ -1655,8 +1656,10 @@ export function machineExpressions(validator, declarations, options) {
 			return kind;
 		}
 		const resolved = resolveNumericSignature(node, signature, signatureTools);
-		if (copied) options.constructorProjections?.set(node, copied);
-		if (resolved.exact?.some(Boolean)) exactCalls.set(node, resolved.exact);
+		// The written type wins over the types that the values show.
+		if (copied || placed) options.constructorProjections?.set(node, copied || placed);
+		const exact = copied ? scriptCopies.get(node).map(kind => kind && 'f64') : placed ? typeArguments(place).map(type => annotated(type)) : resolved.exact;
+		if (exact?.some(Boolean)) exactCalls.set(node, exact);
 		if (resolved.structured) structuredCalls.add(node);
 		const indirect = holder === 'Function' && (name === 'call' || name === 'apply') &&
 			indirectNumbers(node, prop.expression, name, args);
