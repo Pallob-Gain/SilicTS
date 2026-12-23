@@ -11,6 +11,7 @@ import { checkNumericBindings } from './numeric-inference.mjs';
 import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
 import { isProjectedCatchBinding } from './exception-types.mjs';
 import { presentType } from './optional-types.mjs';
+import { isCreatedField } from './script-numbers.mjs';
 
 export const SOUND_CODES = Object.freeze({
 	any: 98001, assignment: 98002, assertion: 98003, narrowing: 98004, void: 98005,
@@ -20,6 +21,8 @@ export const SOUND_CODES = Object.freeze({
 const hasModifier = (node, kind) => node?.modifiers?.some(item => item.kind === kind) ?? false;
 const isWrite = node => ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
 const unparen = node => { while (node && ts.isParenthesizedExpression(node)) node = node.expression; return node; };
+const isFieldStore = node => isWrite(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+	ts.isPropertyAccessExpression(node.left) && node.left.expression.kind === ts.SyntaxKind.ThisKeyword;
 const isFunction = node => ts.isFunctionLike(node) && !ts.isCallSignatureDeclaration(node) && !ts.isConstructSignatureDeclaration(node);
 const functionOwner = node => { for (let parent = node.parent; parent; parent = parent.parent) if (isFunction(parent)) return parent; };
 const nameOf = node => node && (ts.isIdentifier(node) || ts.isStringLiteral(node) || ts.isNumericLiteral(node) || ts.isPrivateIdentifier(node)) ? node.text : undefined;
@@ -1149,21 +1152,29 @@ class SoundValidator {
 		for (const parameter of constructor.parameters) if (parameter.modifiers?.some(modifier =>
 			[ts.SyntaxKind.PublicKeyword, ts.SyntaxKind.PrivateKeyword, ts.SyntaxKind.ProtectedKeyword, ts.SyntaxKind.ReadonlyKeyword].includes(modifier.kind))) initialized.add(nameOf(parameter.name));
 		const incomplete = current => [...required].some(name => !current.has(name));
+		const created = new Set(fields.filter(isCreatedField).map(field => nameOf(field.name)));
+		const store = (expression, current) => {
+			// this.a = this.b = 0 writes b first.
+			const chained = unparen(expression.right);
+			if (isFieldStore(chained)) store(chained, current);
+			else if(!(ts.isArrowFunction(chained) && this.memberSymbol(expression.left)?.valueDeclaration && ts.isPropertyDeclaration(this.memberSymbol(expression.left).valueDeclaration))) this.checkConstructorExpression(expression.right, current, incomplete);
+			for(const member of this.memberSymbol(expression.left)?.declarations ?? []) if(ts.isSetAccessorDeclaration(member) && member.body) this.checkConstructorExpression(member.body,current,incomplete);
+			current.add(expression.left.name.text);
+		};
 		const sequence = (statements, current) => {
 			for (const statement of statements) {
 				if (ts.isIfStatement(statement)) {
 					this.checkConstructorExpression(statement.expression, current, incomplete);
 					const left = sequence(ts.isBlock(statement.thenStatement) ? statement.thenStatement.statements : [statement.thenStatement], new Set(current));
 					const right = statement.elseStatement ? sequence(ts.isBlock(statement.elseStatement) ? statement.elseStatement.statements : [statement.elseStatement], new Set(current)) : current;
+					// Every instance has one layout, so both branches create the fields in one order.
+					const order = names => [...names].filter(name => created.has(name) && !current.has(name) && left.has(name) && right.has(name)).join();
+					if (order(left) !== order(right)) this.error(statement, SOUND_CODES.initialization, 'Both branches must create the fields in the same order');
 					current = new Set([...left].filter(name => right.has(name))); continue;
 				}
 				const expression = ts.isExpressionStatement(statement) ? statement.expression : undefined;
-				if (expression && isWrite(expression) && expression.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-					ts.isPropertyAccessExpression(expression.left) && expression.left.expression.kind === ts.SyntaxKind.ThisKeyword) {
-					if(!(ts.isArrowFunction(unparen(expression.right)) && this.memberSymbol(expression.left)?.valueDeclaration && ts.isPropertyDeclaration(this.memberSymbol(expression.left).valueDeclaration))) this.checkConstructorExpression(expression.right, current, incomplete);
-					for(const member of this.memberSymbol(expression.left)?.declarations ?? []) if(ts.isSetAccessorDeclaration(member) && member.body) this.checkConstructorExpression(member.body,current,incomplete);
-					current.add(expression.left.name.text);
-				} else this.checkConstructorExpression(statement, current, incomplete);
+				if (expression && isFieldStore(expression)) store(expression, current);
+				else this.checkConstructorExpression(statement, current, incomplete);
 			}
 			return current;
 		};
@@ -1176,8 +1187,11 @@ class SoundValidator {
 			if (child.kind !== ts.SyntaxKind.ThisKeyword) return;
 			if(functionOwner(child)!==functionOwner(node)) this.error(child,SOUND_CODES.initialization,'A constructor callback may not capture this before derived construction completes; store the closure in an own data field without invoking it');
 			if(ts.isVariableDeclaration(child.parent) || (ts.isReturnStatement(child.parent) || ts.isArrowFunction(child.parent) && child.parent.body===child) && !ts.isConstructorDeclaration(functionOwner(child)))this.error(child,SOUND_CODES.initialization,'Constructor initialization may not publish a receiver alias before derived construction completes');
-			if (incomplete(initialized)) this.error(child, SOUND_CODES.initialization, 'Initialize every instance field before using or escaping this');
 			const access = child.parent, call = access?.parent;
+			// A read of a data field that already has its value shows nothing else.
+			const field = ts.isPropertyAccessExpression(access) && !(ts.isCallExpression(call) && call.expression === access) ? this.memberSymbol(access)?.valueDeclaration : undefined;
+			const stored = field && ts.isPropertyDeclaration(field) && (initialized.has(nameOf(field.name)) || field.parent !== ts.findAncestor(child, ts.isClassLike));
+			if (incomplete(initialized) && !stored) this.error(child, SOUND_CODES.initialization, 'Initialize every instance field before using or escaping this');
 			if (ts.isCallExpression(access) && access.arguments.includes(child) || ts.isNewExpression(access) && access.arguments?.includes(child)) this.error(child,SOUND_CODES.initialization,'A constructor may not publish this to an unverified callback before derived construction completes');
 			if (isWrite(access) && access.right === child && !(ts.isPropertyAccessExpression(access.left) && access.left.expression.kind===ts.SyntaxKind.ThisKeyword)) this.error(child,SOUND_CODES.initialization,'A constructor may not publish this before derived construction completes');
 			if (ts.isPropertyAccessExpression(access) || ts.isElementAccessExpression(access)) {

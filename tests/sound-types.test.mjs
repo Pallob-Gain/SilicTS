@@ -139,6 +139,8 @@ const rejections = [
 	['unproved overload correlation', 'function f(x:number):string; function f(x:number):number; function f(x:number){return x;}', C.overload],
 	['definite assignment forbidden', 'let n!: number;', C.initialization],
 	['two phase constructor', 'class C {a:number; b:number; constructor(){this.a=1; this.use(); this.b=2;} private use(){return this.a}}', C.initialization],
+	['constructor getter', 'class C {b:number; get a(){return this.b;} constructor(){this.b=this.a;}}', C.initialization],
+	['constructor field read', 'class C {a:()=>number; b:number; constructor(){this.a=()=>1; this.b=this.a();}}', C.initialization],
 	['constructor virtual method', 'class C {n=1; constructor(){this.read();} read(){return this.n;}}', C.initialization],
 	['sparse array', 'const a=[1,,3];', C.holes],
 	['array delete', 'const a=[1]; delete a[0];', C.holes],

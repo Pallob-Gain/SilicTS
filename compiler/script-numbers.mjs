@@ -9,11 +9,13 @@ import ts from 'typescript';
 // numeric checker records the one conversion on the read inside them.
 const F = ts.factory, T = ts.TypeFlags;
 const isScript = file => !file.isDeclarationFile && !!(file.flags & ts.NodeFlags.JavaScriptFile);
-const casts = new WeakSet(), copies = new WeakSet(), counters = new WeakSet(), counting = new WeakSet(), problems = new WeakMap();
+const casts = new WeakSet(), copies = new WeakSet(), counters = new WeakSet(), counting = new WeakSet(), problems = new WeakMap(), created = new WeakSet();
 /** Parentheses around a read whose value a JavaScript program sees as f64. */
 export const isScriptRead = node => casts.has(node);
 /** The test or the step of a loop that counts in i32 with the same results. */
 export const isCounting = node => counting.has(node);
+/** A field that a constructor creates by assignment. */
+export const isCreatedField = node => created.has(node);
 /** The names in a script that the projection cannot give one f64 variable. */
 export const scriptProblems = file => problems.get(file) ?? [];
 
@@ -143,20 +145,21 @@ function assignedFields(node, checker) {
 	const type = checker.getTypeAtLocation(node), bases = type.isClassOrInterface() ? checker.getBaseTypes(type) : [];
 	(function visit(child) {
 		if (ts.isFunctionLike(child) && !ts.isArrowFunction(child) || ts.isClassLike(child)) return;
+		// this.a = this.b = 0 creates b first.
+		ts.forEachChild(child, visit);
 		if (isAssignment(child) && child.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(child.left) &&
 			child.left.expression.kind === ts.SyntaxKind.ThisKeyword && ts.isIdentifier(child.left.name)) {
 			const name = child.left.name.text;
 			if (!names.has(name) && !node.members.some(member => member.name && ts.isIdentifier(member.name) &&
 				member.name.text === name && !ts.isStatic(member)) &&
-				!bases.some(base => checker.getPropertyOfType(base, name))) names.set(name, key(child.left));
+				!bases.some(base => checker.getPropertyOfType(base, name))) names.set(name, child.left);
 		}
-		ts.forEachChild(child, visit);
 	})(constructor.body);
 	return names;
 }
 
 function scan(file, checker) {
-	const reads = new Map(), writes = new Map(), shadows = new Map(), fields = new Map(), uses = new Map(), errors = new Map();
+	const reads = new Map(), writes = new Map(), shadows = new Map(), fields = new Map(), fieldTypes = new Map(), uses = new Map(), errors = new Map();
 	const declaration = node => {
 		let symbol = checker.getSymbolAtLocation(node);
 		if (symbol?.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
@@ -202,7 +205,12 @@ function scan(file, checker) {
 	};
 	(function visit(node) {
 		ts.forEachChild(node, visit);
-		if (ts.isClassLike(node)) for (const [name, target] of assignedFields(node, checker)) fields.set(target, name);
+		if (ts.isClassLike(node)) for (const [name, target] of assignedFields(node, checker)) {
+			fields.set(key(target), name);
+			const statement = target.parent.parent, typed = ts.isExpressionStatement(statement) && ts.getJSDocTypeTag(statement);
+			const text = typed ? undefined : castType(checker.getTypeOfPropertyOfType(checker.getTypeAtLocation(node), name) ?? checker.getAnyType());
+			if (text) fieldTypes.set(key(target), text);
+		}
 		if (ts.isIdentifier(node) && isTarget(node) || exact.has(key(node)) || indexes(node)) return;
 		if (!isRead(node) || casts.has(node.parent) || copies.has(node.parent) || !(ts.isExpressionNode(node) || ts.isShorthandPropertyAssignment(node.parent))) return;
 		if (ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) return;
@@ -258,7 +266,7 @@ function scan(file, checker) {
 			shadows.set(key(decl), text);
 		}
 	}
-	return { reads, shadows, fields, types, steps, uses, errors };
+	return { reads, shadows, fields, fieldTypes, types, steps, uses, errors };
 }
 
 function place(node, parent, range, file) {
@@ -277,9 +285,9 @@ function replaceChild(parent, node, next) {
 	}
 }
 
-function project(file, { reads, shadows, fields, types: counted, steps, uses, errors }) {
+function project(file, { reads, shadows, fields, fieldTypes, types: counted, steps, uses, errors }) {
 	problems.set(file, []);
-	const types = ts.createSourceFile('cast.ts', [...new Set([...reads.values(), ...shadows.values()])].filter(Boolean)
+	const types = ts.createSourceFile('cast.ts', [...new Set([...reads.values(), ...shadows.values(), ...fieldTypes.values()])].filter(Boolean)
 		.map(text => 'type _ = ' + text + ';').join('\n'), ts.ScriptTarget.Latest, false);
 	const syntax = new Map(types.statements.map(statement => [statement.type.getText(types), statement.type]));
 	const copyType = node => ts.isUnionTypeNode(node) ? F.createUnionTypeNode(node.types.map(copyType))
@@ -345,21 +353,30 @@ function project(file, { reads, shadows, fields, types: counted, steps, uses, er
 			replaceChild(parent, node, read(list, text));
 		} else if (ts.isExpressionNode(node)) replaceChild(parent, node, read(node, text));
 	}
-	for (const node of nodes) {
-		const name = ts.isPropertyAccessExpression(node) && isTarget(node) ? fields.get(key(node)) : undefined;
-		if (name === undefined) continue;
+	const targets = new Map(nodes.filter(node => ts.isPropertyAccessExpression(node) && isTarget(node)).map(node => [key(node), node]));
+	for (const [target, name] of fields) {
+		const node = targets.get(target);
 		const owner = ts.findAncestor(node, ts.isClassLike), statement = node.parent.parent;
 		const field = place(F.createPropertyDeclaration(undefined, name), owner, node, file);
 		field.name = identifier(name, node.name, field);
-		if (ts.isExpressionStatement(statement) && statement.jsDoc) {
+		created.add(field);
+		const type = fieldTypes.get(key(node));
+		if (type) {
+			const doc = F.createJSDocComment(undefined, [F.createJSDocTypeTag(undefined, F.createJSDocTypeExpression(copyType(syntax.get(type))))]);
+			locate(doc, field, node);
+			field.jsDoc = [doc];
+		} else if (ts.isExpressionStatement(statement) && statement.jsDoc) {
 			field.jsDoc = statement.jsDoc;
 			for (const doc of field.jsDoc) doc.parent = field;
 			statement.jsDoc = undefined;
 		}
-		// Bind the fields before the assignments that would declare them.
-		const constructor = owner.members.find(member => ts.isConstructorDeclaration(member) && member.body);
-		owner.members = ts.setTextRange(F.createNodeArray([
-			...owner.members.filter(member => member !== constructor), field, constructor]), owner.members);
+		// Bind the fields before the assignments that would declare them. They
+		// follow the fields of the class body, like their values at run time.
+		const { members } = owner, isPlain = member => !member.modifiers?.some(ts.isDecorator) && !(member.name && ts.isComputedPropertyName(member.name));
+		const first = member => ts.isPropertyDeclaration(member) || ts.isClassStaticBlockDeclaration(member);
+		const at = members.every(isPlain) ? 0 : members.findLastIndex(first) + 1;
+		owner.members = ts.setTextRange(F.createNodeArray([...members.slice(0, at), ...members.slice(at).filter(first), field,
+			...members.slice(at).filter(member => !first(member))]), members);
 	}
 	let count = 0;
 	for (const node of nodes) {
@@ -428,13 +445,13 @@ function project(file, { reads, shadows, fields, types: counted, steps, uses, er
 export function scriptProgram(program, options, host) {
 	const files = program.getSourceFiles().filter(isScript).map(file => file.fileName);
 	if (!files.length) return program;
-	const plans = new Map(files.map(file => [file, { reads: new Map(), shadows: new Map(), fields: new Map(), uses: new Map(), errors: new Map(), types: new Set(), steps: new Set() }]));
+	const plans = new Map(files.map(file => [file, { reads: new Map(), shadows: new Map(), fields: new Map(), fieldTypes: new Map(), uses: new Map(), errors: new Map(), types: new Set(), steps: new Set() }]));
 	for (let round = 0; round < 8; round++) {
 		const checker = program.getTypeChecker();
 		let changed = false;
 		for (const name of files) {
 			const plan = plans.get(name), next = scan(program.getSourceFile(name), checker);
-			for (const part of ['reads', 'shadows', 'fields', 'uses', 'errors']) for (const [node, text] of next[part]) {
+			for (const part of ['reads', 'shadows', 'fields', 'fieldTypes', 'uses', 'errors']) for (const [node, text] of next[part]) {
 				if (plan[part].has(node)) continue;
 				plan[part].set(node, text);
 				changed = true;

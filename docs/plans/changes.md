@@ -190,9 +190,9 @@ the host. Keep the host responsive while a session runs.
   [checked values](../spec/aot-abi-v10.md#checked-values).
 - N1. A number written through a setter without a getter kept the type of the
   value, so `gauge.level = 0.1` stored an `f32` in an `f64` field and stopped the
-  program. Every write now converts to the parameter type of the setter. An
-  update such as `a.level += 1` is a compile error if the getter and the setter
-  have different types.
+  program. Every write now converts to the parameter type of the setter. A
+  getter and a setter with different numeric types are a compile error, because an
+  interface can name only the type of the getter.
 - Merging these branches found one more defect. A field read that writes its
   result back on its direct and on its general path gave both the same name,
   and LLVM rejected the function.

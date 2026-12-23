@@ -215,6 +215,22 @@ const modules = [
 		[T + 'async function f(a) { let t = 0; for await (const n of a.map(async s => s.length)) t += n / 2; for await (const n of [Promise.resolve(a.length)]) t += n / 4; return t; }',
 			"await f(['abc', 'de'])"],
 	]],
+	['fields that a constructor creates', [
+		['export class C { constructor() { this.count = 0; } reset() { this.count = 0; return this.count; } inc() { this.count = this.count + 1; return this.count / 2; } }',
+			"const c = new C(); console.log('' + c.inc() + c.reset() + c.inc());"],
+		['export class C { constructor() { this.on = false; this.t = "a"; this.last = null; } flip() { this.on = !this.on; this.t = this.t + "b"; this.last = "x"; return this.on + this.t; } }',
+			"const c = new C(); console.log('' + c.flip() + c.flip());"],
+		['export class C { constructor() { this.n = 1.5; } set v(/** @type {number} */ x) { this.n = x; } get v() { return this.n; } }',
+			"const c = new C(); c.v = 2.5; console.log('' + c.v / 2);"],
+		['export class C { constructor() {\n/** @type {number[]} */ this.items = []; this.n = 0; }\n/** @param {number} x */ add(x) { this.items.push(x); this.n = this.items.length; return this.n / 2; } }',
+			"const c = new C(); c.add(1.5); console.log('' + c.add(2));"],
+		['export class C { \n/** @param {number} x @param {string} s */ constructor(x, s) { this.x = x; this.half = s.length / 2; this.sum = this.x + this.half; }\n/** @param {number} y */ move(y) { this.x = y; this.half = this.half / 2; this.sum = this.sum + 0.25; return this.x + this.half + this.sum; } }',
+			"console.log('' + new C(1, 'abc').move(2.5));"],
+		['export class C { inc = () => { this.n = this.n + 1; return this.n; }; constructor() { this.n = this.m = 1.5; this.l = [1.5]; } k = 1; go() { this.l = [...this.l, this.m]; this.m = 0.25; return Object.keys(this).join() + this.l.join() + this.inc(); } }',
+			"console.log(new C().go());"],
+		['class A { constructor() { this.n = 1; } bump() { this.n = this.n + 0.5; } }\nexport class C extends A { constructor() { super(); this.m = this.n; } go() { this.bump(); this.m = this.m + this.n; return this.m; } }',
+			"console.log('' + new C().go());"],
+	]],
 	// A default runs before the copy that the function writes. It reads the
 	// received value.
 	['defaults that name a written value', [
@@ -420,6 +436,12 @@ test('a JavaScript default does not lose a fraction or the written value', () =>
 		['/** @param {{ b?: int }} o */ export function f({ b = 0.5 }) { return b / 2; }', '{}'],
 		['/** @param {{ a: u32, b?: int }} o */ export function f({ a, b = a }) { return a + b; }', '{ a: 3 }'],
 	]) rejects(row, /This default can have a value that i32 cannot store/);
+});
+
+test('a JavaScript constructor creates its fields in one order', () => {
+	assert.throws(() => compileSource("import { C } from './lib.js'; console.log(String(new C(true).a));", { fileName: 'main.ts', files: {
+		'lib.js': 'export class C { constructor(/** @type {boolean} */ x) { if (x) { this.a = 1; this.b = 2; } else { this.b = 3; this.a = 4; } } }' } }),
+	/Both branches must create the fields in the same order/);
 });
 
 test('a JavaScript copy of an inferred TypeScript collection can store a fraction', t => compareTyped(t, {

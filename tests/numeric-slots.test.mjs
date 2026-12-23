@@ -160,6 +160,25 @@ test('a constant table and a destructured literal keep one type for each slot', 
 	console.log(f() + ' ' + g());
 `, ['4294967295 3 18446744073709551615 0.5 0.25 0.05', 'a3', 'b4', '2 0.25 2 0.05 2 0.125', '4 0.25 3'], () => {}));
 
+test('an accessor pair has the type of its getter, and a constructor reads the fields that it has set', t => compareTyped(t, `
+	class Level {
+		half: f64; twice: f64; list: int[]; count: int;
+		constructor(private step: f64) { this.half = this.twice = step / 2; this.half += 0.25; this.twice = this.half * 2; this.list = [1, 2]; this.count = this.list.length; }
+		set value(x: f64) { this.half = x; }
+		get value(): f64 { return this.half; }
+		get wide() { return this.step; }
+	}
+	const level = new Level(1.5);
+	console.log(\`\${level.value / 2} \${level.twice} \${level.count / 2} \${level.wide / 2}\`);
+	level.value = 2.5; level.value += 1;
+	console.log(\`\${level.value / 2} \${Object.keys(level).join()}\`);
+`, ['0.5 2 1 0.75', '1.75 step,half,twice,list,count'], () => {}));
+
+test('a getter and a setter of different numeric types are a compile error', () => {
+	assert.throws(() => compileSource('class C { n: int = 1; get v(): int { return this.n; } set v(x: f64) { this.n = x; } } const c = new C(); c.v = 2.5; console.log(String(c.v));',
+		{ fileName: 'main.ts' }), /The getter returns i32 and the setter takes f64/);
+});
+
 test('a default for a slot of unknown type is a compile error', () => {
 	for (const source of ['const f = ({ a = 7 }) => "" + a / 2; const v: f64 = 2.5; console.log(f({ a: v }));'])
 		assert.throws(() => compileSource(source, { fileName: 'main.ts' }), /numeric type of this slot is not known here/, source);
