@@ -14,7 +14,7 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 local and unpushed. It completes the remaining NG and N1 work.
 [changes.md](changes.md#completion-of-the-ng-stages-on-dev_claude-from-2026-12-22-utc)
 records what landed. `node tools/board-kit.mjs analyze` prints all 60 cycle limits
-for a sealed session. The baseline meets 32 of them, the merged tree 39
+for a sealed session. The baseline meets 32 of them, the merged tree 40
 ([first session](changes.md#first-es3c28p-session-of-the-merged-tree-2026-12-22)).
 
 Work runs in one branch per topic. Each gets an independent adversarial review and
@@ -33,12 +33,12 @@ a fix pass before it merges into `dev_claude`.
 | `claude/ng-hwloops` | NG1 | Merged: contiguous hardware loops, off by default |
 | `claude/ng-text` | NG5 | Merged: characters and text loops without runtime calls, integer sine |
 | `claude/ng-features` | NG10 | Merged: firmware feature selections that did not compile |
-| `claude/ng-lists`, `claude/ng-fields` | NG2, NG6, NG7 | Merged: lists as parameters, class fields, small methods and shared variables. The last fixes of the field branch are in `claude/ng-results` |
+| `claude/ng-lists`, `claude/ng-fields` | NG2, NG6, NG7 | Merged: lists as parameters, class fields, small methods and shared variables. |
 | `claude/ng-language` | N1 | Merged: JavaScript numbers, Map entries, mixed unions, numeric SSR children. The findings of the last review are being fixed on `claude/ng-rules` |
 | `claude/ng-patterns` | N1 | Merged: exact kinds of literals and destructured built-in values |
 | `claude/ng-rows` | NG2, NG7, NG10 | Merged: lists of records and optional values, `push`, `splice` without a count, scalar copies in functions that suspend |
 | `claude/ng-strings` | NG5, NG7 | Merged: short string searches and the in-place check of untyped numbers |
-| `claude/ng-results` | NG7, NG10 | Under test: the field fixes, exact results of runtime calls in native code, a smaller step from record to record |
+| `claude/ng-results` | NG7, NG10 | Merged: the field fixes, exact results of runtime calls in native code, a smaller step from record to record, native `case` labels |
 | `claude/ng-rules` | N1 | In work: seven findings of the number-rule review |
 
 **Ordinary code was slow.** The pinned suites keep every list and object inside one
