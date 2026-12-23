@@ -632,6 +632,32 @@ tests, types and places, 352 match Node and 48 with `value && other` are source
 errors. The 33 example and benchmark packages that compile for the ES3C28P are
 unchanged.
 
+A second review tried 312 small programs against the narrowing check and about
+4,000 random ones against the releases. It found 17 faults in the check. Most
+gave a wrong value or stopped the program, and seven were new:
+
+- The check looked for calls between a test and a use in the source text. It
+  accepted a test that another condition could skip, the branch where the test
+  had failed, a change before a `break`, and a call that changes a value and then
+  throws into a `catch`. It also missed code without a visible call: getters
+  behind an interface, iterators, patterns, constructors and decorators.
+- `compiler/narrowing.mjs` now follows each value through the control flow of its
+  function. The state is the set of types that TypeScript does not expect.
+  `compiler/effects.mjs` finds what a call can write. The new form also accepts
+  valid programs that were errors, such as a lazy `if (cache === null) cache = []`,
+  a store in every branch, `if (!this.reply.ok) return` and names of a pattern.
+- `String(value)`, a template, `+` and `join()` ignored the `toString` method of a
+  class and gave `[object Object]`. This is a source error now.
+- A loop over a new Map or Set, and a loop that does not read the value of a Map,
+  lost its direct traversal in a function with expanded methods. On the desktop a
+  step took 50 to 100 ns instead of 2 ns. The planner in `expansion.rs` now knows
+  that the iterator keeps its table, and it counts both registers of a step.
+
+2,200 random programs with changing values in branches, loops, handlers and
+hidden calls match Node, with 32,000 accepted uses. The programs of the review
+are in `tests/narrowing-flow.test.mjs`. Compile time and the 33 packages are
+unchanged.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and

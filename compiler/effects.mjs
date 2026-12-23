@@ -1,0 +1,363 @@
+// SilicTS summaries of what an expression can change. Project license not selected.
+import path from 'node:path';
+import ts from 'typescript';
+import { presentType } from './optional-types.mjs';
+
+const K = ts.SyntaxKind;
+export const isFunction = node => ts.isFunctionLike(node) && !ts.isCallSignatureDeclaration(node) && !ts.isConstructSignatureDeclaration(node);
+export const isAccess = node => ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node);
+export const isWrite = node => ts.isBinaryExpression(node) && node.operatorToken.kind >= K.FirstAssignment && node.operatorToken.kind <= K.LastAssignment;
+export const isStep = node => (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) && [K.PlusPlusToken, K.MinusMinusToken].includes(node.operator);
+export const items = type => type.isUnion() ? type.types : [type];
+/** The expression below parentheses, assertions and `!`. */
+export function bare(node) {
+	while (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node)) node = node.expression;
+	return node;
+}
+const has = (node, kind) => !!ts.canHaveModifiers(node) && !!ts.getModifiers(node)?.some(item => item.kind === kind);
+const decorated = node => ts.canHaveDecorators(node) && !!ts.getDecorators(node)?.length;
+const isLiteralFunction = node => ts.isArrowFunction(node) || ts.isFunctionExpression(node);
+const plainFlags = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike |
+	ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void | ts.TypeFlags.Never;
+
+// Members of built-in types that change no list, Map, Set or buffer.
+const readers = new Set(['at', 'lastIndexOf', 'slice', 'concat', 'indexOf', 'includes', 'join', 'map', 'filter', 'forEach', 'some', 'every', 'find',
+	'findIndex', 'reduce', 'keys', 'values', 'entries', 'get', 'has', 'toString', 'toLocaleString', 'stringify', 'parse', 'log', 'error', 'isArray',
+	'then', 'catch', 'finally', 'resolve', 'reject', 'all', 'race', 'any', 'allSettled', 'next']);
+const converters = new Set(['join', 'toString', 'toLocaleString', 'stringify', 'log', 'error']);
+const conversions = new Set(['toString', 'toLocaleString', 'valueOf', 'toJSON']);
+const iterators = new Set(['Iterable', 'IterableIterator', 'Iterator', 'IteratorObject', 'IterableCursor', 'Generator',
+	'AsyncIterable', 'AsyncIterableIterator', 'AsyncIterator', 'AsyncIterableCursor', 'AsyncGenerator']);
+
+/** What code can store: named fields, variables, elements, or fields of any name. */
+class Stores {
+	names = new Set(); symbols = new Set(); elements = false; any = false;
+	add(other) {
+		for (const name of other.names) this.names.add(name);
+		for (const symbol of other.symbols) this.symbols.add(symbol);
+		this.elements ||= other.elements; this.any ||= other.any;
+	}
+}
+const nothing = new Stores();
+// Stores of one node, the functions it calls, and whether it can call others.
+class Step {
+	stores = new Stores(); calls = new Set(); open = false;
+	get empty() { return !this.open && !this.calls.size && !this.stores.any && !this.stores.elements && !this.stores.names.size && !this.stores.symbols.size; }
+}
+const idle = new Step();
+const acts = node => ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isTaggedTemplateExpression(node) || ts.isDecorator(node) || isAccess(node) ||
+	ts.isBinaryExpression(node) || isStep(node) || ts.isDeleteExpression(node) || ts.isForOfStatement(node) || ts.isForInStatement(node) || ts.isSpreadElement(node) ||
+	ts.isYieldExpression(node) || ts.isSpreadAssignment(node) || ts.isBindingPattern(node) || ts.isTemplateExpression(node) || ts.isClassLike(node);
+
+/**
+ * Finds what a call, a getter, a constructor or an iterator can change. A call
+ * without a known target can reach every function of the program, so it counts
+ * as all of their stores. Fields are told apart by name, never by object.
+ */
+export class Effects {
+	#steps = new Map(); #units = new Map(); #totals = new Map(); #program; #members;
+	constructor(sound) { this.sound = sound; this.checker = sound.checker; }
+
+	plain(type) { return items(type).every(item => item.flags & plainFlags || this.sound.types.nativeKind(item)); }
+	#symbol(node) { return this.sound.types.symbol(node); }
+	// Declared by the SDK itself. A declaration beside a JavaScript module is application code.
+	builtin(declaration) {
+		const file = declaration?.getSourceFile(), { primitiveFile } = this.sound.options;
+		return !!file?.isDeclarationFile && !!primitiveFile && !path.relative(path.dirname(primitiveFile), file.fileName).startsWith('..');
+	}
+	/** Whether stepping through a value runs no application code. */
+	iterable(type) {
+		return items(type).every(item => {
+			if (this.plain(item) || ['array', 'tuple'].includes(this.sound.types.type(item).kind)) return true;
+			const symbol = item.getSymbol();
+			return !!symbol && !iterators.has(symbol.name) && this.builtin(symbol.valueDeclaration ?? symbol.declarations?.[0]);
+		});
+	}
+	// Functions and accessors of the program by member name.
+	members() {
+		if (this.#members) return this.#members;
+		const accessors = new Map(), methods = new Map(), put = (map, name, node) => map.has(name) ? map.get(name).push(node) : map.set(name, [node]);
+		const visit = node => {
+			if (node.name && (ts.isClassElement(node) || ts.isObjectLiteralElement(node))) {
+				const { name } = node, text = ts.isComputedPropertyName(name) ? ts.isStringLiteralLike(name.expression) ? name.expression.text : '*' : name.text;
+				if (ts.isAccessor(node) || ts.isPropertyDeclaration(node) && (decorated(node) || has(node, K.AccessorKeyword))) put(accessors, text, node);
+				else if (ts.isMethodDeclaration(node) || conversions.has(text)) put(methods, text, node);
+			}
+			ts.forEachChild(node, visit);
+		};
+		for (const file of this.sound.program.getSourceFiles()) if (!file.isDeclarationFile) visit(file);
+		return this.#members = { accessors, methods };
+	}
+	/** The accessors that a read or store of this member can run. */
+	accessors(receiver, name, symbol) {
+		const all = this.members().accessors, named = [...all.get(name) ?? [], ...all.get('*') ?? []];
+		if (!named.length) return [];
+		const declarations = symbol?.declarations ?? [];
+		if (declarations.length && declarations.every(item => this.builtin(item))) return [];
+		// A field of a class stays a field in every subclass.
+		const field = item => (ts.isPropertyDeclaration(item) && !has(item, K.AbstractKeyword) && !has(item, K.AccessorKeyword) && !decorated(item)) ||
+			ts.isParameter(item) || ts.isMethodDeclaration(item);
+		if (declarations.length && declarations.every(field)) return [];
+		return named.filter(item => {
+			if (declarations.includes(item)) return true;
+			if (item.parent.typeParameters?.length || !receiver) return true;
+			const owner = this.checker.getTypeAtLocation(item.parent);
+			return items(receiver).some(type => this.checker.isTypeAssignableTo(owner, type) || this.checker.isTypeAssignableTo(type, owner));
+		});
+	}
+	/** The names of a member read, or undefined when the key is only known at run time. */
+	names(node) {
+		if (ts.isPropertyAccessExpression(node)) return [node.name.text];
+		const keys = items(this.checker.getTypeAtLocation(node.argumentExpression));
+		return keys.every(key => key.flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral)) ? keys.map(key => String(key.value)) : undefined;
+	}
+	numericKey(node) {
+		return ts.isElementAccessExpression(node) && items(this.checker.getTypeAtLocation(node.argumentExpression)).every(key => key.flags & ts.TypeFlags.NumberLike || this.sound.types.nativeKind(key));
+	}
+	/** The accessors behind an access expression. */
+	hidden(node) {
+		if (this.numericKey(node) || !this.members().accessors.size) return [];
+		const names = this.names(node), receiver = presentType(this.checker, node.expression);
+		if (names) return names.flatMap(name => this.accessors(receiver, name, this.checker.getPropertyOfType(receiver, name) ?? this.sound.memberSymbol(node)));
+		// The keys of a record are data. A class or a structural type can hide a getter.
+		return this.checker.getIndexInfosOfType(receiver).length ? [] : [...this.members().accessors.keys()].flatMap(name => this.accessors(receiver, name, this.checker.getPropertyOfType(receiver, name)));
+	}
+	/** Every property of a value is read, as in `{ ...value }`. */
+	#readAll(step, type) {
+		for (const item of items(type)) for (const property of this.members().accessors.size ? item.getProperties() : [])
+			for (const accessor of this.accessors(item, property.name, property)) this.#run(step, accessor);
+	}
+	// A decorator can replace an accessor, and a field can hold any function.
+	#run(step, declaration) {
+		if (declaration.body && !decorated(declaration)) step.calls.add(declaration);
+		else if (declaration.body || !ts.isMethodDeclaration(declaration) && !(ts.isAccessor(declaration) && has(declaration, K.AbstractKeyword))) step.open = true;
+	}
+	#convert(step, type) {
+		if (this.plain(type)) return;
+		const { methods } = this.members();
+		for (const name of conversions) for (const method of methods.get(name) ?? []) this.#run(step, method);
+		// `[Symbol.toPrimitive]` has a computed name.
+		if (methods.has('*')) for (const method of methods.get('*')) this.#run(step, method);
+	}
+	/** The body behind an expression that is a function, or undefined. */
+	target(node) {
+		node = bare(node);
+		if (isLiteralFunction(node)) return node;
+		if (!ts.isIdentifier(node)) return;
+		const symbol = this.#symbol(node), declaration = symbol?.valueDeclaration;
+		if (!declaration || this.sound.assignments.get(symbol)?.length) return;
+		if (ts.isFunctionDeclaration(declaration)) return symbol.declarations.find(item => ts.isFunctionDeclaration(item) && item.body);
+		const initializer = ts.isVariableDeclaration(declaration) && declaration.parent.flags & ts.NodeFlags.Const && declaration.initializer && bare(declaration.initializer);
+		return initializer && isLiteralFunction(initializer) ? initializer : undefined;
+	}
+	#class(node) {
+		const symbol = ts.isIdentifier(node = bare(node)) ? this.#symbol(node) : undefined, declaration = symbol?.valueDeclaration;
+		return declaration && (ts.isClassDeclaration(declaration) || this.builtin(declaration)) ? declaration : undefined;
+	}
+	#construct(step, node) {
+		const type = this.#class(node);
+		if (!type) step.open = true;
+		else if (ts.isClassDeclaration(type) && !type.getSourceFile().isDeclarationFile) step.calls.add(type);
+	}
+	#callbacks(step, nodes) {
+		for (const argument of nodes) {
+			const node = ts.isSpreadElement(argument) ? argument.expression : argument, type = this.checker.getTypeAtLocation(node), body = this.target(node);
+			if (body) step.calls.add(body);
+			else if (items(type).some(item => item.getCallSignatures().length)) step.open = true;
+			// A built-in that takes a sequence steps through it.
+			if (!this.plain(type) && !this.iterable(type) && items(type).some(item => item.getProperties().some(property => /^__@(asyncI|i)terator/.test(property.name)))) step.open = true;
+			if (ts.isSpreadElement(argument) && !this.iterable(type)) step.open = true;
+		}
+	}
+	#builtin(step, call, declaration) {
+		const owner = declaration.parent, access = isAccess(bare(call.expression)) && bare(call.expression), name = declaration.name?.text ?? access?.name?.text ?? '';
+		const receiver = access && presentType(this.checker, access.expression), args = call.arguments ?? [];
+		this.#callbacks(step, args);
+		if (receiver && this.plain(receiver)) return;
+		const type = ts.isInterfaceDeclaration(owner) ? owner.name.text : '';
+		if (iterators.has(type) && !(receiver && this.iterable(receiver))) step.open = true;
+		if (type === 'ObjectConstructor') {
+			for (const arg of args) this.#readAll(step, this.checker.getTypeAtLocation(arg));
+			if (!['keys', 'values', 'entries', 'freeze', 'is', 'hasOwn', 'create'].includes(name)) step.stores.any = step.stores.elements = true;
+		} else if (converters.has(name) || type === 'StringConstructor' || type === 'ErrorConstructor') {
+			for (const arg of args) { this.#convert(step, this.checker.getTypeAtLocation(arg)); if (name === 'stringify') this.#serialize(step, arg); }
+			// The text of a list comes from its elements.
+			for (const info of receiver ? this.checker.getIndexInfosOfType(receiver) : []) this.#convert(step, info.type);
+		} else if (!readers.has(name) && !['Math', 'Number', 'NumberConstructor', 'BooleanConstructor'].includes(type) && !ts.isNewExpression(call) &&
+			(receiver || args.some(arg => { const type = this.checker.getTypeAtLocation(arg); return !this.plain(type) && !type.getCallSignatures().length; }))) step.stores.elements = true;
+	}
+	// JSON text reads every field. A fresh literal shows its own.
+	#serialize(step, node) {
+		node = bare(node);
+		if (ts.isObjectLiteralExpression(node) && node.properties.every(item => ts.isPropertyAssignment(item) || ts.isShorthandPropertyAssignment(item))) {
+			for (const item of node.properties) this.#serialize(step, item.initializer ?? item.name);
+		} else if (!this.plain(this.checker.getTypeAtLocation(node)))
+			for (const list of this.members().accessors.values()) for (const accessor of list) this.#run(step, accessor);
+	}
+	#call(step, call) {
+		if (call.expression.kind === K.SuperKeyword) {
+			const base = ts.findAncestor(call, ts.isClassLike)?.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0];
+			return base ? this.#construct(step, base.expression) : undefined;
+		}
+		const body = this.target(call.expression);
+		if (body) return void step.calls.add(body);
+		const declaration = this.checker.getResolvedSignature(call)?.declaration, callee = bare(call.expression);
+		const own = item => ts.isMethodDeclaration(item) && ts.isClassLike(item.parent) && !item.getSourceFile().isDeclarationFile;
+		if (declaration && isAccess(callee)) {
+			// Every member of a union can supply the method.
+			const receivers = items(presentType(this.checker, callee.expression)), names = receivers.length > 1 ? this.names(callee) : undefined;
+			if (receivers.length > 1 && !this.plain(presentType(this.checker, callee.expression)) && (names?.length !== 1 || receivers.some(type => {
+				const found = this.checker.getPropertyOfType(type, names[0])?.declarations ?? [];
+				return !found.length || !(found.every(own) || found.every(item => this.builtin(item)));
+			}))) step.open = true;
+		}
+		if (declaration && isAccess(callee) && own(declaration)) {
+			// An override has the same name.
+			const named = this.members().methods.get(ts.isComputedPropertyName(declaration.name) ? '*' : declaration.name.text) ?? [];
+			for (const method of named) if (ts.isClassLike(method.parent)) this.#run(step, method);
+			if (!named.some(method => method.body)) step.open = true;
+			return;
+		}
+		if (!declaration || !this.builtin(declaration)) step.open = true;
+		else this.#builtin(step, call, declaration);
+	}
+	/** The stores of one assignment target. */
+	store(step, target, fresh = false) {
+		target = bare(target);
+		if (ts.isIdentifier(target)) { const symbol = this.#symbol(target); if (symbol) step.stores.symbols.add(symbol); }
+		else if (isAccess(target)) {
+			for (const accessor of this.hidden(target)) this.#run(step, accessor);
+			if (fresh && target.expression.kind === K.ThisKeyword && ts.isPropertyAccessExpression(target)) return;
+			const names = this.names(target);
+			if (this.numericKey(target)) step.stores.elements = true;
+			else if (names) for (const name of names) step.stores.names.add(name);
+			else step.stores.any = step.stores.elements = true;
+		} else if (ts.isArrayLiteralExpression(target)) {
+			if (!this.iterable(this.checker.getTypeAtLocation(target))) step.open = true;
+			for (const element of target.elements) this.store(step, ts.isSpreadElement(element) ? element.expression : element, fresh);
+		} else if (ts.isObjectLiteralExpression(target)) for (const property of target.properties)
+			this.store(step, ts.isSpreadAssignment(property) ? property.expression : property.initializer ?? property.name, fresh);
+		else if (isWrite(target)) this.store(step, target.left, fresh);
+	}
+	/** What evaluating a node does after its operands. */
+	step(node, fresh = false) {
+		if (!acts(node)) return idle;
+		const known = fresh ? undefined : this.#steps.get(node);
+		if (known) return known;
+		const step = new Step();
+		if (ts.isCallExpression(node)) this.#call(step, node);
+		else if (ts.isNewExpression(node)) {
+			this.#construct(step, node.expression);
+			const type = this.#class(node.expression);
+			if (type?.getSourceFile().isDeclarationFile) this.#callbacks(step, node.arguments ?? []);
+		} else if (ts.isTaggedTemplateExpression(node) || ts.isDecorator(node)) step.open = true;
+		else if (isAccess(node)) { if (!isTarget(node)) for (const accessor of this.hidden(node)) this.#run(step, accessor); }
+		else if (isWrite(node)) {
+			if (node.operatorToken.kind !== K.EqualsToken && isAccess(bare(node.left))) for (const accessor of this.hidden(bare(node.left))) this.#run(step, accessor);
+			this.store(step, node.left, fresh);
+			if (ts.isObjectLiteralExpression(bare(node.left)) || ts.isArrayLiteralExpression(bare(node.left))) this.#pattern(step, bare(node.left), this.checker.getTypeAtLocation(node.right));
+		} else if (isStep(node)) this.store(step, node.operand, fresh);
+		else if (ts.isDeleteExpression(node)) this.store(step, node.expression);
+		else if (ts.isForOfStatement(node) || ts.isForInStatement(node)) {
+			const type = this.checker.getTypeAtLocation(node.expression);
+			if (ts.isForOfStatement(node) && (node.awaitModifier || !this.iterable(type))) step.open = true;
+			if (!ts.isVariableDeclarationList(node.initializer)) { this.store(step, node.initializer, fresh); step.open ||= !isAccess(bare(node.initializer)) && !ts.isIdentifier(bare(node.initializer)); }
+		} else if (ts.isSpreadElement(node) || ts.isYieldExpression(node) && node.asteriskToken) { if (!this.iterable(this.checker.getTypeAtLocation(node.expression))) step.open = true; }
+		else if (ts.isSpreadAssignment(node)) this.#readAll(step, this.checker.getTypeAtLocation(node.expression));
+		else if (ts.isObjectBindingPattern(node) || ts.isArrayBindingPattern(node)) this.#pattern(step, node, this.checker.getTypeAtLocation(node));
+		else if (ts.isTemplateExpression(node)) for (const span of node.templateSpans) this.#convert(step, this.checker.getTypeAtLocation(span.expression));
+		else if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.PlusToken) for (const side of [node.left, node.right]) this.#convert(step, this.checker.getTypeAtLocation(side));
+		else if (ts.isClassLike(node)) this.#classBody(step, node);
+		const result = step.empty ? idle : step;
+		if (!fresh) this.#steps.set(node, result);
+		return result;
+	}
+	#pattern(step, pattern, type) {
+		if (ts.isArrayBindingPattern(pattern) || ts.isArrayLiteralExpression(pattern)) { if (!this.iterable(type)) step.open = true; return; }
+		for (const element of pattern.elements ?? pattern.properties) {
+			const name = element.propertyName ?? element.name;
+			if (element.dotDotDotToken || ts.isSpreadAssignment(element)) this.#readAll(step, type);
+			else if (ts.isComputedPropertyName(name)) this.#readAll(step, type);
+			else for (const accessor of this.accessors(type, name.text, this.checker.getPropertyOfType(this.checker.getNonNullableType(type), name.text))) this.#run(step, accessor);
+		}
+	}
+	// Defining a class runs its static part and its decorators.
+	#classBody(step, node) {
+		if (decorated(node) || node.members.some(member => decorated(member) || member.parameters?.some(decorated))) step.open = true;
+		for (const member of node.members) if (ts.isClassStaticBlockDeclaration(member) || ts.isPropertyDeclaration(member) && has(member, K.StaticKeyword) && member.initializer) step.calls.add(member);
+		for (const clause of node.heritageClauses ?? []) if (clause.token === K.ExtendsKeyword && !ts.isIdentifier(bare(clause.types[0].expression))) step.open = true;
+	}
+	// The steps in the body of a function, a class instance or an initializer.
+	#unit(root) {
+		if (this.#units.has(root)) return this.#units.get(root);
+		const unit = new Step(), fresh = ts.isConstructorDeclaration(root);
+		const visit = node => {
+			if (isFunction(node) && node !== root) return;
+			if (ts.isTypeNode(node)) return;
+			const step = this.step(node, fresh && (isWrite(node) || isStep(node)));
+			unit.stores.add(step.stores); unit.open ||= step.open;
+			for (const call of step.calls) unit.calls.add(call);
+			if (!ts.isClassLike(node)) ts.forEachChild(node, visit);
+		};
+		if (ts.isClassDeclaration(root)) {
+			for (const member of root.members) if (ts.isConstructorDeclaration(member) && member.body || ts.isPropertyDeclaration(member) && !has(member, K.StaticKeyword) && member.initializer) unit.calls.add(member);
+			const base = root.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0];
+			if (base) this.#construct(unit, base.expression);
+		} else if (ts.isPropertyDeclaration(root)) visit(root.initializer);
+		else if (ts.isClassStaticBlockDeclaration(root)) visit(root.body);
+		else { for (const parameter of root.parameters) visit(parameter); visit(root.body); }
+		this.#units.set(root, unit);
+		return unit;
+	}
+	/** Every store of the program. */
+	program() {
+		if (this.#program) return this.#program;
+		const all = new Stores();
+		const visit = node => {
+			if (ts.isTypeNode(node)) return;
+			all.add(this.step(node).stores);
+			ts.forEachChild(node, visit);
+		};
+		for (const file of this.sound.program.getSourceFiles()) {
+			if (!file.isDeclarationFile) visit(file);
+			// A JavaScript module behind its own declarations is not visible here.
+			else if (this.sound.options.primitiveFile && path.relative(path.dirname(this.sound.options.primitiveFile), file.fileName).startsWith('..')) all.any = all.elements = true;
+		}
+		return this.#program = all;
+	}
+	#total(first) {
+		if (first.empty) return nothing;
+		if (first.open) return this.program();
+		const total = new Stores(), seen = new Set(first.calls);
+		total.add(first.stores);
+		for (const call of seen) {
+			const unit = this.#unit(call);
+			if (unit.open) return this.program();
+			total.add(unit.stores);
+			for (const next of unit.calls) seen.add(next);
+		}
+		return total;
+	}
+	/** All stores that a node can lead to after its operands. */
+	of(node) {
+		if (!this.#totals.has(node)) this.#totals.set(node, this.#total(this.step(node)));
+		return this.#totals.get(node);
+	}
+	/** All stores that an assignment to this target can lead to. */
+	into(target) {
+		const step = new Step();
+		this.store(step, target);
+		return this.#total(step);
+	}
+}
+
+/** Whether an access is stored to and not read. */
+export function isTarget(node) {
+	let at = node, { parent } = at;
+	while (ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent) || ts.isAsExpression(parent)) { at = parent; ({ parent } = at); }
+	if (isWrite(parent)) return parent.left === at && parent.operatorToken.kind === K.EqualsToken;
+	if (ts.isDeleteExpression(parent)) return true;
+	if (ts.isForOfStatement(parent) || ts.isForInStatement(parent)) return parent.initializer === at;
+	const pattern = ts.isPropertyAssignment(parent) && parent.initializer === at ? parent.parent : ts.isSpreadAssignment(parent) ? parent.parent : ts.isSpreadElement(parent) ? parent.parent : ts.isArrayLiteralExpression(parent) ? parent : undefined;
+	return !!pattern && isTarget(pattern);
+}

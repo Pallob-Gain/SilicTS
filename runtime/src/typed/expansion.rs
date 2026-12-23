@@ -5,7 +5,8 @@ use crate::{set_bit, successors, writes, Function, Instruction, Registers, Value
 
 // What a reference register can hold at one point. A register number means
 // that another register holds the same value. INSIDE marks a value loaded
-// from the object in that register.
+// from the object in that register. HELD marks the table of an iterator, which
+// no store can take from it.
 /// Nothing that a release could free.
 const ABSENT: u16 = 0xfffc;
 /// The value of an input slot that is never written.
@@ -15,6 +16,7 @@ const ROOTED: u16 = 0xfffe;
 /// Possibly the last reference to the value.
 const OWNER: u16 = 0xffff;
 const INSIDE: u16 = 0x100;
+const HELD: u16 = 0x200;
 
 fn has(mask: &Registers, r: usize) -> bool {
     mask[r / 64] & (1 << (r % 64)) != 0
@@ -33,8 +35,8 @@ fn join(left: u16, right: u16) -> u16 {
 fn inside(object: u16) -> u16 {
     match object {
         KEPT | ROOTED => ROOTED,
-        ABSENT | OWNER => OWNER,
-        register => INSIDE | register,
+        register if register < INSIDE => INSIDE | register,
+        _ => OWNER,
     }
 }
 
@@ -48,6 +50,8 @@ fn forget(state: &mut [u16], r: usize) {
             *slot = same;
         } else if *slot == INSIDE | r as u16 {
             *slot = inside(old);
+        } else if *slot == HELD | r as u16 {
+            *slot = if old < INSIDE { HELD | old } else { OWNER };
         }
     }
 }
@@ -201,7 +205,7 @@ impl Plan<'_> {
             .map(|poll| poll + 1)
             .find(|step| self.steps.binary_search(step).is_ok())?;
         let mut filled = EMPTY;
-        for (at, op) in self.f.code.iter().enumerate().skip(step).take(4) {
+        for (at, op) in self.f.code.iter().enumerate().skip(step).take(5) {
             if op.opcode == 55 && matches!(op.b, 214..=217) && op.c == self.f.code[step].c {
                 filled = union(filled, definitions(self.f, at, 0));
             }
@@ -271,8 +275,10 @@ impl Plan<'_> {
             state[r] = match op.opcode {
                 _ if edge != 0 => OWNER,
                 0 if !self.long_constant(op) => ABSENT,
-                // Whether the iterator has ended.
+                // Whether the iterator has ended. A buffer store results in
+                // the stored number.
                 55 if op.b == 215 => ABSENT,
+                54 if matches!(op.b, 27 | 37 | 47..=55 | 57) => ABSENT,
                 _ if copy && state[op.b] == ABSENT => ABSENT,
                 _ if has(&self.text, r) => OWNER,
                 1 => ROOTED,
@@ -292,6 +298,12 @@ impl Plan<'_> {
                     None => OWNER,
                 },
             };
+            if op.opcode == 55 && op.b == 173 {
+                let table = root(state, op.c & 0xffff);
+                if table != r && state[table] == OWNER {
+                    state[table] = HELD | r as u16;
+                }
+            }
         }
     }
 
@@ -659,6 +671,42 @@ mod tests {
         // last one, so that stays there.
         assert_eq!(rows(op(54, 6, 2, 1 << 16 | 2)), [(8, 1 << 4), (9, 1 << 6)]);
         assert_eq!(rows(op(3, 2, 2, 0)), []);
+    }
+
+    #[test]
+    fn a_loop_keeps_its_table_and_both_registers_of_a_step() {
+        let value =
+            |a, selector, first: usize, count: usize| op(55, a, selector, count << 16 | first);
+        // The table is new and has no use after the loop. The body reads only the key.
+        let code = |body| {
+            vec![
+                op(0, 3, 0, 0),
+                value(1, 160, 3, 1),
+                op(3, 2, 1, 0),
+                op(0, 3, 0, 0),
+                value(4, 173, 2, 2),
+                op(65, 0, 0, 0),
+                value(5, 214, 4, 1),
+                value(6, 215, 4, 1),
+                op(15, 6, 0, 10),
+                op(14, 0, 0, 13),
+                value(7, 217, 4, 1),
+                body,
+                op(14, 0, 0, 5),
+                op(16, 3, 0, 0),
+            ]
+        };
+        let extra = |body: Instruction| {
+            let plain = rows(code(body), 9, &[3, 6], false);
+            let mut expanded = rows(code(body), 9, &[3, 6], true);
+            expanded.retain(|row| (5..13).contains(&row.0) && !plain.contains(row));
+            expanded
+        };
+        // Neither a copy of the key nor the result of a store needs one.
+        assert_eq!(extra(op(3, 8, 5, 0)), []);
+        assert_eq!(extra(op(54, 8, 57, 3 << 16 | 2)), []);
+        // A new object in the body finds the values of the step gone.
+        assert_eq!(extra(op(36, 8, 0, 0)), [(11, 1 << 5 | 1 << 7)]);
     }
 
     #[test]

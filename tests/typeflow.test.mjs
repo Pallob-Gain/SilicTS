@@ -290,7 +290,8 @@ test('implicit protocol members of instantiated classes are kept', () => {
 			constructor(private end: int) {}
 			[Symbol.iterator]() { let index = 0; const end = this.end; return { next: () => index < end ? { value: index++, done: false } : { value: 0, done: true } }; }
 		}
-		console.log(\`\${new Version(2)}\`);
+		function same(version: Version, wanted: Version | string) { return version == wanted; }
+		console.log(same(new Version(2), 'v2'));
 		for (const value of new Range(2)) console.log(value);
 	`);
 	excludes(pruned, ['Version.toString', 'Range.[Symbol.iterator]']);

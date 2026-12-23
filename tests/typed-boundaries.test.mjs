@@ -156,7 +156,9 @@ test('async checks use the argument window and never become signature claims', (
 	const method = functions.find(f => f.name.startsWith('Scale_apply_'));
 	assert.equal(method.code[0].op, OP.UNBOX);
 	assert.equal(method.code[0].a, 1); // the receiver occupies slot 0
-	assert.ok(method.code.some((i, pc) => i.op === OP.VALUE_OP && i.b === VALUE.GET && method.code[pc + 1]?.op === OP.UNBOX));
+	// The field of the instance is read in place with its stored type.
+	assert.deepEqual(method.code.filter(i => i.op === OP.FIELD_GET).map(i => i.c >>> 16), [10]);
+	assert.ok(!method.code.some(i => i.op === OP.VALUE_OP && i.b === VALUE.GET));
 	const callback = functions.find(f => f.name.startsWith('callback_') && f.code[0].op === OP.UNBOX &&
 		f.code[0].a === 1 && f.code.some(i => i.op === OP.AWAIT));
 	assert.ok(callback, 'the captured offset precedes the numeric callback parameter');
