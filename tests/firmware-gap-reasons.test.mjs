@@ -67,9 +67,9 @@ test('emitted register facts explain the helper calls of a real program', { time
 		report.totals.irGapSites);
 	// The checks above also cover accesses to records that are proven.
 	let current, proven = 0;
-	for (const [, registers, window] of ir.matchAll(/^; silicts-registers (\S*)|call i32 @uvm_aot_property_[gs]et\(ptr %ctx, i32 \d+, i32 (\d+),/gm)) {
+	for (const [, registers, receiver] of ir.matchAll(/^; silicts-registers (\S*)|call i32 @uvm_aot_field_[gs]et\(ptr %ctx, i32 \d+, i32 (\d+),/gm)) {
 		if (registers !== undefined) current = registers;
-		else if (current[window & 0xffff] === 'r') proven++;
+		else if (current[receiver] === 'r') proven++;
 	}
 	assert.ok(proven > 1);
 	assert.equal(report.totals.unexplainedGapSites, Object.values(report.unexplained).flatMap(Object.values).length);

@@ -78,8 +78,10 @@ const source = `
 		get amount(): f64 | string { this.n++; return this.n === 1 ? 1 : 'ok'; }
 	}
 	function readMixed(r: Variant) {
-		if (typeof r.amount !== 'number') return 'missing';
-		return r.amount + 1;
+		// A declared Boolean narrows nothing, so the second read keeps both kinds.
+		const numeric: boolean = typeof r.amount === 'number';
+		if (!numeric) return 'missing';
+		return r.amount + '1';
 	}
 	function nullableField(r: { amount?: f64 | null; label?: string }) {
 		let sum: f64 = 0;
@@ -95,8 +97,9 @@ const source = `
 	function mixedLoop(r: Variant) {
 		let count = 0;
 		for (let i = 0; i < 2; i++) {
-			if (typeof r.amount === 'number') {
-				console.log(r.amount + 1);
+			const numeric: boolean = typeof r.amount === 'number';
+			if (numeric) {
+				console.log(r.amount + '1');
 				count++;
 			}
 		}
@@ -219,23 +222,23 @@ test('UVM40 checks required reads and checks nullable scalar defaults only on th
 	}
 	// A previous getter result cannot narrow the next read of a union.
 	// The compiler can devirtualize both calls to Varying.amount. The second
-	// result still needs its own dynamic addition, with no replay or UNBOX.
+	// result still needs its own conversion to text, with no replay or UNBOX.
 	assert.ok(Number.isInteger(varyingGetter));
 	const mixed = body('readMixed');
 	const calls = mixed.filter(i => i.op === OP.CALL && i.b === varyingGetter);
 	assert.equal(calls.length, 2);
 	assert.ok(mixed.slice(calls[0].pc + 1, calls[1].pc).some(i => i.op === OP.TAG_TEST));
-	assert.ok(mixed.slice(calls[1].pc + 1).some(i => i.op === OP.ADD && i.b === calls[1].a));
+	assert.ok(mixed.slice(calls[1].pc + 1).some(i => i.op === OP.TEXT && i.b === calls[1].a));
 	assert.ok(!mixed.some(i => i.op === OP.UNBOX));
 	// In a loop the body of the getter stands at each read. It counts once per
 	// read, and only the first result reaches the test.
-	const loop = body('mixedLoop'), counts = loop.filter(i => i.op === OP.VALUE_OP && i.b === 2);
+	const loop = body('mixedLoop'), counts = loop.filter(i => i.op === OP.FIELD_SET);
 	assert.equal(counts.length, 2);
 	assert.ok(!loop.some(i => i.op === OP.CALL));
-	const tests = loop.filter(i => i.op === OP.TAG_TEST), adds = loop.filter(i => i.op === OP.ADD);
-	assert.equal(tests.length, 1);
-	assert.ok(counts[0].pc < tests[0].pc && tests[0].pc < counts[1].pc && counts[1].pc < adds[0].pc);
-	assert.notEqual(adds[0].b, tests[0].b);
+	const tests = loop.filter(i => i.op === OP.TAG_TEST), texts = loop.filter(i => i.op === OP.TEXT);
+	assert.deepEqual([tests.length, texts.length], [1, 1]);
+	assert.ok(counts[0].pc < tests[0].pc && tests[0].pc < counts[1].pc && counts[1].pc < texts[0].pc);
+	assert.notEqual(texts[0].b, tests[0].b);
 	assert.ok(loop.filter(i => i.op === OP.UNBOX).every(i => i.c === REP.I32), 'only the counter has a declared kind');
 	assert.throws(() => compile(37), /Package version must be 40/);
 });
@@ -357,7 +360,7 @@ test('checked and native loops evaluate getters once and trap at the consuming U
 
 test('mixed reads preserve wide additions and evaluate boolean defaults only when absent', async t => {
 	const { runtime } = await import('./thread-fixtures.mjs');
-	const { binary } = compileSourceArtifact(`
+	const program = add => `
 		interface Item { readonly value: u64 | string; }
 		class Changing {
 			reads = 0;
@@ -367,8 +370,7 @@ test('mixed reads preserve wide additions and evaluate boolean defaults only whe
 			}
 		}
 		function add(item: Item) {
-			if (typeof item.value !== 'number') return 'missing';
-			return item.value + u64(9007199254740993);
+			${add}
 		}
 		const item = new Changing();
 		console.log(add(item), item.reads);
@@ -376,7 +378,15 @@ test('mixed reads preserve wide additions and evaluate boolean defaults only whe
 		function fallback(): boolean { console.log('fallback'); return true; }
 		function flag(o: { enabled?: boolean }) { return o.enabled ?? fallback(); }
 		console.log(flag({ enabled: false }), flag({}));
-	`, { fileName: 'changing-read.ts', target: 'desktop' });
+	`;
+	const compileAdd = add => compileSourceArtifact(program(add), { fileName: 'changing-read.ts', target: 'desktop' });
+	// The getter may return the other kind the second time.
+	assert.throws(() => compileAdd(`if (typeof item.value !== 'number') return 'missing';
+			return item.value + u64(9007199254740993);`), /changing-read\.ts:12:11: This narrowing is invalid after a call/);
+	const { binary } = compileAdd(`const numeric: boolean = typeof item.value === 'number';
+			if (!numeric) return 'missing';
+			const value = item.value;
+			return typeof value === 'number' ? value + u64(9007199254740993) : value + '9007199254740993';`);
 	await mkdir(resolve('out'), { recursive: true });
 	const dir = await mkdtemp(resolve('out', 'mixed-read-'));
 	t.after(() => rm(dir, { recursive: true, force: true }));
