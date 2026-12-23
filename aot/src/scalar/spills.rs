@@ -216,7 +216,9 @@ pub(super) fn load_bool(
 
 /// Copy a scalar that the runtime has just left in the frame to its local.
 /// The verifier proves the tag of the result, so nothing is tested again.
-pub(super) fn load_result(out: &mut String, kind: Kind, r: usize, pc: usize, layout: uvm_runtime::kernel::layout::Layout10) {
+pub(super) fn load_result(
+    out: &mut String, kind: Kind, r: usize, pc: impl std::fmt::Display, layout: uvm_runtime::kernel::layout::Layout10,
+) {
     let (offset, ty, align) = match kind {
         Kind::Number => (layout.number_offset, "i64", 4),
         Kind::Bool => (layout.bool_offset, "i8", 1),

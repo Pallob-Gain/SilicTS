@@ -22,12 +22,12 @@ const BINARY = new Set([K.PlusToken, K.MinusToken, K.AsteriskToken, K.SlashToken
 	K.CaretToken, K.LessThanLessThanToken, K.GreaterThanGreaterThanToken, K.GreaterThanGreaterThanGreaterThanToken, K.LessThanToken,
 	K.LessThanEqualsToken, K.GreaterThanToken, K.GreaterThanEqualsToken, K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken]);
 const BUFFERS = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array'];
-// A fresh empty container. Creating one runs no application code and reads
+// A fresh container. Creating one runs no application code and reads
 // nothing, so it can follow the evaluation of the arguments. Every
 // construction still creates its own.
 function freshOwner(compiler, node, length = size => ts.isNumericLiteral(size) && Number.isInteger(Number(size.text)) &&
-	Number(size.text) <= 65535) {
-	if (ts.isArrayLiteralExpression(node)) return !node.elements.length;
+	Number(size.text) <= 65535, item = literal) {
+	if (ts.isArrayLiteralExpression(node)) return node.elements.every(item);
 	if (!ts.isNewExpression(node) || !ts.isIdentifier(node.expression)) return false;
 	const args = node.arguments ?? [], global = name => compiler.builtins.isGlobal(node.expression, name);
 	if (!args.length) return global('Map') || global('Set');
@@ -230,7 +230,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 		};
 		function accepts({ kind, type }, expr) {
 			if (kind !== 13) return pure(expr) && scalar(expr) === kind;
-			return ts.isStringLiteralLike(expr) || expr.kind === K.NullKeyword || freshOwner(compiler, expr, pure) ||
+			return ts.isStringLiteralLike(expr) || expr.kind === K.NullKeyword || freshOwner(compiler, expr, pure, item => literal(item) || pure(item)) ||
 				parameter(expr) && checker.getTypeAtLocation(expr) === type;
 		}
 		for (const property of classes.parameterPropertyList(record)) {

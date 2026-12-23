@@ -18,7 +18,7 @@
 //! test, a native result, and the unchanged operation for any other value.
 use super::{eligible, target, Mode, Read, Transform};
 use crate::ir::{Function, Operation, Program};
-use crate::scalar::{machine, machine_read_kind, rep_kind, Analysis, Kind};
+use crate::scalar::{checked::Checked, machine_read_kind, rep_kind, Analysis, Kind};
 use crate::values::{reads, writes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -118,28 +118,12 @@ write_{pc}:", super::LIKELY).unwrap();
     }
 }
 
-/// PRIMITIVE_OP 0 or 17 to an integer type that does not hold every input.
+/// A checked number operation whose operands are always in their locals.
 #[derive(Clone, Copy)]
 struct Cast {
-    from: usize,
-    to: usize,
-    kinds: (u8, u8),
-    truncates: bool,
-}
-
-impl Cast {
-    /// Leaves for `byte_checked_{pc}` unless the value fits.
-    fn hit(self, out: &mut String, pc: usize) {
-        let Self { from, to, kinds: (source, result), truncates } = self;
-        let ty = if source == 0 { Kind::Number } else { Kind::Primitive(source) }.llvm();
-        writeln!(out, "  %left_{pc} = load {ty}, ptr %r{from}").unwrap();
-        let fits = machine::checked_fits(out, source, result, truncates, pc);
-        writeln!(out, "  br i1 {fits}, label %byte_load_{pc}, label %byte_checked_{pc}{}
-byte_load_{pc}:", super::LIKELY).unwrap();
-        let value = machine::checked_value(out, source, result, pc);
-        writeln!(out, "  store {} {value}, ptr %r{to}\n  store i1 false, ptr %dirty_{to}",
-            Kind::Primitive(result).llvm()).unwrap();
-    }
+    checked: Checked,
+    /// A checked operation reads the result from the frame.
+    kept: bool,
 }
 
 impl Access {
@@ -287,7 +271,7 @@ impl<'a> Plan<'a> {
                 let pure = analysis.pure[pc] && analysis.omitted[pc].is_none();
                 loaded[r] &= pure || !taken[pc] && (analysis.buffer_reads[pc]
                     || matches!(block.operation, Operation::Value { opcode, b, c, .. }
-                        if machine_read_kind(opcode, b, c) == Some(analysis.kinds[r])));
+                        if opcode == 60 || machine_read_kind(opcode, b, c) == Some(analysis.kinds[r])));
             }
         }
         for &pc in &analysis.resumes { joins[pc] = true; }
@@ -443,25 +427,28 @@ impl<'a> Plan<'a> {
             && self.written_back(pc, register, &mut site.keep, &mut site.spills)
     }
 
-    fn conversion(&self, pc: usize) -> Option<Cast> {
-        let Operation::Value { opcode: 60, a: to, b: from, c } = self.operation(pc) else { return None };
-        let (result @ 1..=8, mode @ (0 | 17), 0) = crate::primitive::decode(c) else { return None };
-        let source = match self.analysis.kinds[from] {
-            Kind::Number => 0,
-            Kind::Primitive(kind @ 1..=9) => kind,
-            _ => return None,
-        };
-        (!self.analysis.pure[pc] && self.analysis.kinds[to] == Kind::Primitive(result) && self.result(to)
-            && self.analysis.dirty_at[pc].iter().all(|&r| r == from))
-            .then_some(Cast { from, to, kinds: (source, result), truncates: mode == 17 })
+    fn conversion(&self, pc: usize) -> Option<Checked> {
+        let checked = Checked::of(self.analysis, pc, self.operation(pc))?;
+        (checked.to >= self.function.arity
+            && self.analysis.dirty_at[pc].iter().all(|&r| checked.operands().any(|operand| operand == r)))
+            .then_some(checked)
     }
 
-    /// A conversion whose operand is always in its local. It leaves the
-    /// operand's own state alone, so only the omitted write-back matters.
+    /// An operation whose operands are always in their locals. It leaves the
+    /// state of an operand alone, so only the omitted write-back matters.
     fn cast(&self, pc: usize) -> Option<(Cast, Vec<(usize, usize)>)> {
-        let cast = self.conversion(pc)?;
+        let checked = self.conversion(pc)?;
         let (mut keep, mut spills) = (Vec::new(), Vec::new());
-        (self.loaded[cast.from] && self.written_back(pc, cast.from, &mut keep, &mut spills)).then_some((cast, spills))
+        // A reader of the result that is no scalar access expects it in the
+        // frame. The operation itself can read it in its next round.
+        let readers = &self.managed[checked.to];
+        if !readers.iter().all(|&at| self.element(at)) || !self.written_back(pc, checked.to, &mut keep, &mut spills) {
+            return None;
+        }
+        if readers.contains(&pc) && !self.analysis.dirty_at[pc].contains(&checked.to) { spills.push((pc, checked.to)); }
+        let cast = Cast { checked, kept: !readers.is_empty() };
+        checked.operands().all(|r| self.loaded[r] && self.written_back(pc, r, &mut keep, &mut spills))
+            .then_some((cast, spills))
     }
 
     fn word(&self, register: usize) -> bool {
@@ -731,6 +718,10 @@ impl Windows {
         self.casts.keys().chain(self.sites.keys()).chain(self.elements.keys()).chain(self.pushes.keys()).copied()
     }
 
+    pub(super) fn casts(&self, pc: usize) -> bool {
+        self.casts.contains_key(&pc)
+    }
+
     /// A success of the checked operation at `pc` continues in `pin`.
     pub(super) fn opens(&self, pc: usize) -> bool {
         self.sites.contains_key(&pc)
@@ -869,7 +860,7 @@ impl Windows {
     /// leaves for `byte_checked_{pc}` first.
     pub(super) fn hit(&self, out: &mut String, pc: usize, test: bool) -> bool {
         if let Some(cast) = self.casts.get(&pc) {
-            cast.hit(out, pc);
+            cast.checked.hit(out, pc, cast.kept);
             return true;
         }
         let Some(site) = self.sites.get(&pc) else { return false };

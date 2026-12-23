@@ -453,6 +453,18 @@ checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
 - NG10. `MOVE` between two scalar slots and a branch on a Boolean in the frame are
   inline. The exact result of a runtime call is read from its register instead of
   going through the general arithmetic. The audit has a reason for every call.
+- NG3. Integer division and modulo by a variable, and checked conversions, run in
+  place. Division by a variable always called the runtime. Conversions had an
+  inline form only in some loops. The native code tests the operand first. Only a
+  zero divisor, an overflowing `MIN / -1` or a value outside the target type
+  reaches the call, so messages and trap positions stay the same.
+- NG10. The audit gives the text operations a reason (`text`, or `allocates` for
+  new text) and marks a move from an untyped argument as a frame copy. Before,
+  functions and strings had 17 and 4 calls without a reason.
+- NG4. A class keeps direct fields when a list field starts with elements, in an
+  initializer (`levels: i32[] = [1, 2]`) or in the constructor
+  (`this.items = [a, b]`). Before, only an empty list kept them and every other
+  such class used property lookups.
 - NG3. A `switch` on a number compares in native code. Each `case` label called
   the runtime, while the same test written as `if (k === 1)` did not. A literal
   label takes the type of the switch value when it keeps its exact value. Labels

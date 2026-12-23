@@ -387,7 +387,35 @@ fn a_checked_conversion_converts_in_range_values_in_place() {
     assert!(truncating.contains("= fptoui float %left_0 to i8"));
     assert!(!truncating.contains("@llvm.trunc.f32"));
 
-    // Another checked operation needs the frame copy of the result.
+    // Another checked operation needs the frame copy of the result. Only the
+    // general form in `checked.rs` writes one.
     let returned = changed(conversion(11, 0), 2, Operation::Return { register: 5 });
     assert!(!body(&returned).contains("byte_checked_0:"));
+}
+
+#[test]
+fn a_division_by_a_variable_only_calls_for_zero() {
+    let divide = |mode| typed(vec![
+        i32_op(1, 3, 2, 2), i32_op(mode, 5, 2, 3), i32_op(1, 6, 5, 5), Operation::Return { register: 6 },
+    ], 10, &[0, 1]);
+    for (mode, code) in [(4, "sdiv"), (5, "srem")] {
+        let text = body(&divide(mode));
+        let (hit, checked) = text.split_once("byte_checked_1:").expect(&text);
+        assert!(hit.contains("%divides_1 = icmp ne i32 %right_1, 0"), "{text}");
+        // The lowest value and -1 divide by one instead.
+        assert!(hit.contains(&format!("= {code} i32 %left_1, %primitive_divisor_1")));
+        assert!(!hit.contains("store i32 1, ptr %position_pc") && !hit.contains("@uvm_aot_primitive"));
+        assert!(checked.contains("store i32 1, ptr %position_pc") && checked.contains("@uvm_aot_primitive"));
+    }
+    // The next checked operation takes the quotient from its local and writes
+    // it back only on its own checked path.
+    let mut chain = divide(4);
+    chain.functions[0].blocks = typed(vec![
+        i32_op(1, 3, 2, 2), i32_op(4, 5, 2, 3), i32_op(5, 6, 5, 3), i32_op(1, 7, 6, 6), Operation::Return { register: 7 },
+    ], 10, &[0, 1]).functions.remove(0).blocks;
+    let text = body(&chain);
+    let (first, rest) = text.split_once("byte_checked_1:").unwrap();
+    assert!(first.contains("store i1 true, ptr %dirty_5"), "{text}");
+    let (second, checked) = rest.split_once("byte_checked_2:").unwrap();
+    assert!(!second.split_once("pc_2:").unwrap().1.contains("ptr %dirty_5") && checked.contains("ptr %dirty_5"), "{text}");
 }
