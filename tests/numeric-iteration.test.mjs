@@ -3,7 +3,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import ts from 'typescript';
 import { compileSource } from '../compiler/index.mjs';
-import { compareTyped } from './typed-executors.mjs';
+import { compareTyped as compare } from './typed-executors.mjs';
+
+// The types of a chain settle in several rounds. No round may lose the types
+// of the rest of the program, so every program here also holds a chain.
+const chain = '\nconst links = [{ y: 7.5 }], chain = links.map(x => ({ x, y: 5 })).map(x => ({ x, z: 1 }));';
+const compareTyped = (t, source, ...rest) => compare(t, source + chain, ...rest);
 
 // Every value is exact in its type, so that Node prints the same text.
 const values = { int: ['5', '-3'], u8: ['250', '7'], i64: ['5', '-9'], u64: ['5', '9'], f32: ['2.5', '0.75'], f64: ['2.5', '0.1'], string: ["'a'", "'b'"] };
@@ -233,6 +238,19 @@ test('a new nested literal keeps one storage type for each slot, wherever it is 
 	${direct.map(([body], i) => `function read${i}(n: int, v: f64): string { const out: string[] = []; const add = (...list: f64[]): void => { for (const item of list) out.push('' + item); }; ${body} return out.join(' '); }`).join('\n')}
 	${direct.map((_, i) => `console.log('${i}: ' + read${i}(5, 0.1));`).join('\n')}
 `, direct.map(([, expected], i) => `${i}: ${expected}`), () => {}));
+
+test('a chain of generic calls settles without changing other inferred types', t => compareTyped(t, `
+	const n: int = 5, given: i64[] = [5, 6], points = [{ x: 1.5, y: 2 }];
+	const seen = new Set([1, 2]), table = new Map([['a', 1], ['b', 2]]), wide = n > 3 ? given : [n, 5];
+	const one = points.map(p => ({ p, id: 1 })), two = one.map(x => ({ x, k: 0.5 }));
+	const three = two.map(x => ({ x, u: given[0]! })), four = three.map(x => [x, x]).map(l => l[1]!.u);
+	for (const x of seen) console.log('' + x / 2);
+	for (const [k, v] of table) console.log(k + v / 2);
+	for (const x of wide) console.log('' + x / 2);
+	for (const { x, u } of three) console.log(\`\${x.x.p.x / 2} \${x.x.p.y / 4} \${x.x.id / 2} \${x.k / 2} \${u / 2}\`);
+	const long: i64 = four[0]!, halves: i64[] = four.filter(x => x > 0).map(x => x / 2);
+	console.log(\`\${long / 2} \${halves[0]!}\`);
+`, ['0', '1', 'a0', 'b1', '2', '3', '0.75 0 0 0.25 2', '2 2'], () => {}));
 
 test('a new container has the numeric type of its alternative', t => compareTyped(t, `
 	function wrap<T>(x: T): { x: T } { return { x }; }
