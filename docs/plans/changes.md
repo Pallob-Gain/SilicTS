@@ -774,6 +774,16 @@ its four limits: the first `await` costs 4,320 cycles, a short one 360, `for awa
 A build of the timers example with `--profile` needs 4,412 bytes and shows the way
 back: the builder prints the reason and links the group in flash.
 
+A third session ran the silent Music player for 60 seconds. Its control is
+`ed62c960e`, the first revision after the baseline that can build this player. The
+main suite gives 0.325 again.
+
+| Music without sound | Control | Candidate |
+|---|---:|---:|
+| Application bytes | 1,543,952 | 1,529,376 |
+| Lowest free internal RAM | 52,723 | 58,479 |
+| Lowest free main stack | 34,056 | 33,992 |
+
 ### Full test runs (2026-12-23)
 
 `cargo test --workspace` passes with 1,795 tests, 5 ignored. All 375 JavaScript
