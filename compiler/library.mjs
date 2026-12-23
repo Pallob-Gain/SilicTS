@@ -650,7 +650,7 @@ export class LibraryLanguage {
 		const equality = this.equality.binary(fn, node); if (equality !== undefined) return equality;
 		if(kind===k.EqualsToken&&this.assignmentPattern(node.left)) {
 			if (!this.compiler.machine) this.checkAssignmentPattern(node.left,this.compiler.checker.getTypeAtLocation(node.right));
-			const value=fn.expression(node.right);this.assignPattern(fn,node.left,value);return value;
+			const value=fn.expression(node.right);this.assignPattern(fn,node.left,value,this.compiler.checker.getTypeAtLocation(node.right));return value;
 		}
 		if(kind===k.InstanceOfKeyword&&this.global(node.right,'AggregateError')){
 			const value=fn.expression(node.left),result=fn.register(node);fn.emit(OP.IS_ERROR,result,value);
@@ -899,7 +899,7 @@ export class LibraryLanguage {
 				const key=object?this.key(fn,item.propertyName??item.name,item):fn.loadConstant(index,item);
 				if(excluded!==undefined)this.op(fn,VALUE.PUSH,[excluded,this.op(fn,this.compiler.collectionLanguage.protocol.protocols?224:VALUE.STRING,[key],item,false)],item);
 				member = projected ? this.op(fn, VALUE.GET, [value, key], item)
-					: object ? patternMember(this, fn, name, item.propertyName ?? item.name, value, key, item) : this.get(fn, value, key, item);
+					: object ? patternMember(this, fn, this.compiler.checker.getTypeAtLocation(name), item.propertyName ?? item.name, value, key, item) : this.get(fn, value, key, item);
 			}
 			if(item.initializer) member=this.defaultValue(fn,member,item.initializer,item,this.compiler.primitiveLanguage.kind(item.name));
 			this.bindPattern(fn,item.name,member,constant,item);
@@ -939,7 +939,7 @@ export class LibraryLanguage {
 		}else if(primitive.typeKind(sourceType)&&!primitive.kind(node)&&numericRepresentation(checker.getTypeAtLocation(node)).like)
 			this.compiler.fail(node,'Use Number(value) explicitly when destructuring a native primitive into ordinary number');
 	}
-	assignmentElement(fn,input,read,initializer) {
+	assignmentElement(fn,input,read,initializer,type) {
 		let target=unwrapValue(input);
 		if(ts.isBinaryExpression(target)&&target.operatorToken.kind===ts.SyntaxKind.EqualsToken){initializer=target.right;target=unwrapValue(target.left);}
 		const nested=this.assignmentPattern(target),reference=nested?undefined:this.compiler.primitiveLanguage.reference(fn,target);
@@ -967,11 +967,23 @@ export class LibraryLanguage {
 				value = result;
 			} else value = present();
 		} else if(initializer)value=this.defaultValue(fn,value,initializer,input,this.compiler.primitiveLanguage.kind(target));
-		if(nested)this.assignPattern(fn,target,value);
+		if(nested)this.assignPattern(fn,target,value,type);
 		else reference.set(this.compiler.primitiveLanguage.boundary(fn,target,value));
 	}
-	assignPattern(fn,input,value) {
-		const pattern=unwrapValue(input);
+	// The value that for (x of iterable) assigns to x. A Map gives a pair.
+	iterated(iterable, awaited) {
+		const { checker, builtins } = this.compiler, type = checker.getNonNullableType(checker.getTypeAtLocation(iterable));
+		if (['Map', 'ReadonlyMap'].some(name => builtins.isType(type, name))) return checker.getTypeArguments(type);
+		const item = checker.getIndexTypeOfType(type, ts.IndexKind.Number) ??
+			(type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type)[0] : undefined);
+		return awaited && item ? checker.getAwaitedType(item) : item;
+	}
+	// type is the source type of the pattern or the types of a Map entry.
+	assignPattern(fn,input,value,type) {
+		const pattern=unwrapValue(input),checker=this.compiler.checker,source=type&&!Array.isArray(type)?checker.getNonNullableType(type):undefined;
+		const memberOf=name=>{const field=source&&checker.getPropertyOfType(source,name);return field&&checker.getTypeOfSymbolAtLocation(field,pattern);};
+		const element=index=>Array.isArray(type)?type[index]:memberOf(String(index))??(source&&this.string(source)?source:source&&(checker.getIndexTypeOfType(source,ts.IndexKind.Number)??
+			(source.objectFlags&ts.ObjectFlags.Reference?checker.getTypeArguments(source)[0]:undefined)));
 		if(ts.isObjectLiteralExpression(pattern)) {
 			this.requireObject(fn,value,pattern);
 			const excluded=pattern.properties.some(ts.isSpreadAssignment)?this.op(fn,VALUE.ARRAY,[],pattern):undefined;
@@ -983,12 +995,13 @@ export class LibraryLanguage {
 				if(!ts.isPropertyAssignment(property)&&!ts.isShorthandPropertyAssignment(property))fn.fail(property,'Destructuring assignments require properties or a final rest target');
 				const key=this.key(fn,property.name);
 				if(excluded!==undefined)this.op(fn,VALUE.PUSH,[excluded,this.op(fn,this.compiler.collectionLanguage.protocol.protocols?224:VALUE.STRING,[key],property,false)],property);
-				this.assignmentElement(fn,ts.isShorthandPropertyAssignment(property)?property.name:property.initializer,()=>this.get(fn,value,key,property),property.objectAssignmentInitializer);
+				this.assignmentElement(fn,ts.isShorthandPropertyAssignment(property)?property.name:property.initializer,()=>patternMember(this,fn,source,property.name,value,key,property),property.objectAssignmentInitializer,
+					ts.isComputedPropertyName(property.name)?undefined:memberOf(property.name.text)??(source&&checker.getIndexTypeOfType(source,ts.IndexKind.String)));
 			}
 			return;
 		}
 		if(ts.isArrayLiteralExpression(pattern)&&this.compiler.collectionLanguage.protocol.protocols){
-			this.compiler.collectionLanguage.protocol.destructure(fn,value,pattern,(next,rest)=>{for(const item of pattern.elements){if(ts.isOmittedExpression(item)){next(item,false);continue;}if(ts.isSpreadElement(item))this.assignmentElement(fn,item.expression,()=>rest(item));else this.assignmentElement(fn,item,()=>next(item));}});return;
+			this.compiler.collectionLanguage.protocol.destructure(fn,value,pattern,(next,rest)=>{for(const item of pattern.elements){if(ts.isOmittedExpression(item)){next(item,false);continue;}if(ts.isSpreadElement(item))this.assignmentElement(fn,item.expression,()=>rest(item));else this.assignmentElement(fn,item,()=>next(item),undefined,element(pattern.elements.indexOf(item)));}});return;
 		}
 		if(ts.isArrayLiteralExpression(pattern)) {
 			const collections=this.compiler.collectionLanguage,iterator=collections.iterator(fn,value,0,pattern);
@@ -996,7 +1009,7 @@ export class LibraryLanguage {
 				if(ts.isOmittedExpression(item)){collections.advanceValue(fn,iterator,item);continue;}
 				if(ts.isSpreadElement(item)) {
 					this.assignmentElement(fn,item.expression,()=>this.collectIteratorRest(fn,iterator,item));
-				}else this.assignmentElement(fn,item,()=>collections.advanceValue(fn,iterator,item));
+				}else this.assignmentElement(fn,item,()=>collections.advanceValue(fn,iterator,item),undefined,element(pattern.elements.indexOf(item)));
 			}
 			return;
 		}

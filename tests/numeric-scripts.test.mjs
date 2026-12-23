@@ -214,6 +214,11 @@ const modules = [
 		[T + 'async function f(a) { let t = 0; for await (const n of a.map(async s => s.length)) t += n / 2; for await (const n of [Promise.resolve(a.length)]) t += n / 4; return t; }',
 			"await f(['abc', 'de'])"],
 	]],
+	['lengths in patterns', [
+		['/** @param {string} s @param {number[]} a @param {Uint8Array} b @param {Map<string, Set<string>>} m */ export function f(s, a, b, m) { let n = 0, k = "", r = ""; const o = { n: 0 }; ({ length: n } = s); r += n / 2; ({ length: n } = a); r += n / 2; ({ length: n } = b); r += n / 2; ({ size: n } = m); r += n / 2; ' +
+			'for ({ length: n } of ["ab", "cde"]) r += n / 2; for ([k, { size: n }] of m) r += k + n / 2; ({ length: o.n } = s); r += o.n / 2; for (const [k, { size }] of m) r += k + size / 2; const { byteLength, length: l } = b, { size } = m; return r + byteLength / 2 + l / 2 + size / 2; }',
+			"f('abc', [1], new Uint8Array(3), new Map<string, Set<string>>([['a', new Set<string>(['b'])]]))"],
+	]],
 	['literals in generic calls', [
 		[S + 'function f(s) { return [JSON.stringify([s.length]), JSON.stringify({ a: [s.length], b: { c: s.length } }), JSON.stringify([[s.length, 0.5]])].join(); }',
 			"f('ab')"],

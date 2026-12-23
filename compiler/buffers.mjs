@@ -180,9 +180,12 @@ export class BufferLanguage {
 			return this.byteWidth(fn, primitiveWidths[this.packedKind(this.compiler.checker.getTypeAtLocation(node.expression), node) - 1], node);
 		}
 		if (node.name.text === 'BYTES_PER_ELEMENT' && kind < 9) { this.use(fn, node); fn.expression(node.expression); return this.byteWidth(fn, widths[kind], node); }
-		const op = { length: 3, byteLength: 4, byteOffset: 5, buffer: 6 }[node.name.text];
-		if (op === undefined || (kind === 11 && op !== 4) || (kind === 9 && op === 3)) fn.fail(node, 'Unsupported binary memory property');
-		return this.op(fn, op, [fn.expression(node.expression)], node);
+		return this.member(fn, [kind], node.name.text, () => fn.expression(node.expression), node);
+	}
+	member(fn, kinds, name, object, node) {
+		const op = { length: 3, byteLength: 4, byteOffset: 5, buffer: 6 }[name];
+		if (op === undefined || kinds.some(kind => kind === 11 && op !== 4 || kind === 9 && op === 3)) fn.fail(node, 'Unsupported binary memory property');
+		return this.op(fn, op, [typeof object === 'function' ? object() : object], node);
 	}
 	reference(fn, node) {
 		node = unwrap(node);

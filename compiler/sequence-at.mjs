@@ -12,13 +12,28 @@ const sequences = (library, type) => {
 };
 
 /** Read one member of an object pattern. { length } is the int that .length
- * reads. The generic property read would return a binary64 Number. */
-export function patternMember(library, fn, pattern, name, value, key, node) {
-	if (ts.isComputedPropertyName(name) || name.text !== 'length' ||
-		!sequences(library, library.compiler.checker.getTypeAtLocation(pattern))) return library.get(fn, value, key, node);
-	const result = fn.register(node);
-	fn.emit(OP.SEQ_OP, result, value, 0, node);
-	return result;
+ * reads. The generic property read returns a binary64 Number and knows no
+ * member of a Map, a Set or a binary buffer. */
+export function patternMember(library, fn, type, name, value, key, node) {
+	const { compiler } = library, { checker } = compiler;
+	const owner = type && checker.getNonNullableType(type), arms = owner?.isUnion() ? owner.types : [owner];
+	const computed = ts.isComputedPropertyName(name) ? checker.getTypeAtLocation(name.expression) : undefined;
+	const text = computed ? computed.isStringLiteral() ? computed.value : undefined : name.text;
+	if (!type || text === undefined) return library.get(fn, value, key, node);
+	const count = text === 'length' && sequences(library, type) ? OP.SEQ_OP :
+		(text === 'length' || text === 'byteLength') && arms.every(arm => compiler.isSerialBufferType(arm)) ? OP.BUFFER_LENGTH : undefined;
+	if (count !== undefined) {
+		const result = fn.register(node);
+		fn.emit(count, result, value, 0, node);
+		return result;
+	}
+	const collection = compiler.collectionLanguage.kind(owner);
+	if (collection === 'map' || collection === 'set') return compiler.collectionLanguage.member(fn, collection, text, value, node);
+	const buffers = arms.map(arm => compiler.bufferLanguage.kind(arm));
+	if (buffers.every(kind => kind !== undefined)) return compiler.bufferLanguage.member(fn, buffers, text, value, node);
+	if (buffers.some(kind => kind !== undefined) || arms.some(arm => ['map', 'set'].includes(compiler.collectionLanguage.kind(arm))))
+		fn.fail(node, text + ' is a built-in property for some types of this value (' + checker.typeToString(owner) + '). Narrow the value first, for example with typeof, Array.isArray or instanceof');
+	return library.get(fn, value, key, node);
 }
 
 // Only source-level access to known sequences uses the dense operations.

@@ -446,9 +446,12 @@ export class CollectionLanguage {
 			return node.name.text==='value'?value:this.op(fn,COLLECTION.CURSOR_DONE,[iterator],node);
 		}
 		const kind=this.kind(this.compiler.checker.getTypeAtLocation(node.expression));if(!kind||kind==='protocol')return;
-		if(node.name.text==='size'&&kind!=='iterator')return this.op(fn,kind==='map'?COLLECTION.MAP_SIZE:COLLECTION.SET_SIZE,[fn.expression(node.expression)],node);
 		if(kind==='iterator'&&node.name.text!=='next')fn.fail(node,iteratorSteps);
-		fn.fail(node,'Collection methods require a direct call; only Map/Set size is a readable property');
+		return this.member(fn,kind,node.name.text,()=>fn.expression(node.expression),node);
+	}
+	member(fn,kind,name,object,node){
+		if(name!=='size'||kind==='iterator')fn.fail(node,'Collection methods require a direct call; only Map/Set size is a readable property');
+		return this.op(fn,kind==='map'?COLLECTION.MAP_SIZE:COLLECTION.SET_SIZE,[typeof object==='function'?object():object],node);
 	}
 	call(fn,node){
 		const expression=unwrapValue(node.expression);
