@@ -140,6 +140,21 @@ test('a constructor keeps every effect that is not the store of a field', { time
 	return compareTyped(t, source, model(source), () => {}, undefined, result => compareCountdown(result, model(source)));
 });
 
+test('an argument keeps its value when a later one assigns its variable', { timeout: 600000 }, t => {
+	const source = `
+		class Sum { all: i32 = 0; count: i32 = 0; add(a: i32, b: i32): i32 { this.count++; this.all += a * 10 + b; return this.all; } }
+		function run(n: i32): void {
+			const sum = new Sum();
+			let x: i32 = 1;
+			for (let i: i32 = 0; i < n; i++) { sum.add(x, (x = x + 1)); sum.add(i, x++); sum.add(x, sum.add(x, 1) & 7); }
+			console.log(sum.all, sum.count, x);
+		}
+		run(5); run(0);
+	`;
+	return compareTyped(t, source, model(source), ir => assert(functions(ir).some(body => calls(body, 'checkpoint') && !calls(body, 'prepare_call'))),
+		undefined, result => compareCountdown(result, model(source)));
+});
+
 test('a new property replaces the body behind a view', { timeout: 600000 }, t => {
 	const source = `
 		interface Point { x: f64; y: f64; note?: f64; }
