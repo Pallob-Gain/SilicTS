@@ -1093,7 +1093,7 @@ export class SoundTypes {
 			// [1, 2] as const passes 1 | 2 in the width of its slots.
 			const width = this.machine?.callbacks?.has(a.valueDeclaration?.parent) && this.machine.bindings.get(a.valueDeclaration);
 			if (width && width !== 'f64') targetType = this.union((targetType.kind === 'union' ? targetType.items : [targetType])
-				.map(part => part.kind === 'number' && part.literal !== undefined ? { kind: 'native', name: width } : part));
+				.map(part => part.kind === 'number' && part.literal !== undefined ? this.stored(part, width) : part));
 			const issue = this.assignable(targetType, sourceType, new Set(state), 'contravariant parameter: ');
 			if (issue) return issue;
 		}
