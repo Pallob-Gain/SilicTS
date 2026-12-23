@@ -445,7 +445,7 @@ mod tests {
     fn nested_frames_reuse_storage_drop_roots_and_suspend_only_the_parent() {
         let mut regs = Registers::from(vec![Some(Value::Number(5.)), None]);
         let outer = regs.enter(0..1, 30, false).unwrap();
-        let text = crate::Str::from("child");
+        let text = crate::Str::from("a child frame");
         regs[1] = Some(Value::String(text.clone()));
         let inner = regs.enter(1..2, 7, false).unwrap();
         let pointer = regs.slots.as_ptr();

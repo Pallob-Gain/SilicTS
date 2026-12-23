@@ -12,7 +12,9 @@ test('numeric cursors preserve division, remainder and unary minus across privat
 			for (const [k,v] of table) total += k / v;
 			for (const [k,v] of table) total += k % v;
 			const cursor = table.values();
-			let negated: f64 = table.keys().next().value ?? 0;
+			// The step stays one projected call while the total comes from a record.
+			const start: [f64, string] = [table.keys().next().value ?? 0, 'total'];
+			let negated: f64 = start[0];
 			while (true) {
 				const step = cursor.next();
 				if (step.done) break;
@@ -35,5 +37,6 @@ test('numeric cursors preserve division, remainder and unary minus across privat
 		assert.equal(ir.match(/call ptr @uvm_aot_table_rows\(/g).length, 2);
 		assert.match(ir, /fdiv double/);
 		assert.match(ir, /frem double/);
-		assert.match(ir, /fneg double %item_\d+_0/);
+		// The value passes one check of its kind before the native negation.
+		assert.match(ir, /fneg double %(?:item_\d+_0|left_\d+)/);
 	}));

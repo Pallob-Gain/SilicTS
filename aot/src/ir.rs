@@ -478,6 +478,10 @@ impl Program {
         self.functions.first().is_some_and(|f| f.bindings.primitive_lists)
     }
 
+    pub(crate) fn compact_lists(&self) -> bool {
+        self.functions.first().is_some_and(|f| f.bindings.compact_lists)
+    }
+
     pub fn from_package(package: &Package) -> Result<Self, String> {
         Self::from_package_with_loans(package, false)
     }
@@ -532,6 +536,9 @@ impl Program {
             for block in &mut function.blocks {
                 if let Operation::Value { opcode: 3, c, .. } = &mut block.operation {
                     *c = package.aot_move_operand(id, block.pc);
+                }
+                if let Operation::Value { opcode: 37, a, b: 65535, c } = &mut block.operation {
+                    *c = crate::scalar::empty_variable(&function.bindings.cell_tags, *a);
                 }
                 if let Operation::Value { opcode: 73 | 74, b, c, .. } = &mut block.operation {
                     if let aot::Constant::String(key) = &program.constants[*c & 0xffff] {
@@ -866,7 +873,12 @@ impl Program {
                         if opcode == 42 && !function.is_async {
                             return Err("AOT await requires an async function".into());
                         }
-                        if matches!(opcode, 37..=39 | 42..=45 | 50 | 52) && c != 0 {
+                        // Only the verified package proves the type of a new
+                        // variable that has no value yet.
+                        let empty = if opcode == 37 && b == u16::MAX as usize {
+                            crate::scalar::empty_variable(&function.bindings.cell_tags, a)
+                        } else { 0 };
+                        if matches!(opcode, 37..=39 | 42..=45 | 50 | 52) && c != empty && c != 0 {
                             return Err("invalid AOT reserved operand".into());
                         }
                         if opcode == 68 && !(1..=u16::MAX as usize).contains(&c) {
@@ -934,7 +946,7 @@ impl Program {
                         }
                         if opcode == 55 {
                             let count = argument_window(c, function.registers)?;
-                            if (!machine && matches!(b, 219 | 225..=235))
+                            if (!machine && matches!(b, 219 | 225..=237))
                                 || !uvm_runtime::valid_value_operation(b, count)
                             {
                                 return Err(

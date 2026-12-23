@@ -9,6 +9,7 @@ import { previewSdk } from '../../tools/numeric-codemod.mjs';
 import { createBuiltinRegistry } from '../../compiler/builtins.mjs';
 import { installMachineDeclarations } from '../../compiler/numeric-representation.mjs';
 import { previewMachineTypes } from '../../compiler/sound.mjs';
+import { scriptProgram } from '../../compiler/script-numbers.mjs';
 
 const sdk = fs.mkdtempSync(path.join(os.tmpdir(), 'silicts-n1-types-'));
 after(() => fs.rmSync(sdk, { recursive: true, force: true }));
@@ -36,7 +37,7 @@ export function checkFiles(main, sources, settings = {}) {
 		return source === undefined ? undefined : ts.createSourceFile(file, source, version, true);
 	};
 	installMachineDeclarations(host, sdk);
-	const program = ts.createProgram([entry, ...standard], opts, host);
+	const program = scriptProgram(ts.createProgram([entry, ...standard], opts, host), opts, host);
 	const source = program.getSourceFile(entry);
 	const sourceFiles = program.getSourceFiles().filter(file => application.has(path.resolve(file.fileName)));
 	assert.deepEqual(program.getSyntacticDiagnostics(), []);

@@ -1,18 +1,44 @@
-// SilicTS typed string addition. Project license not selected.
-use super::{fast_status, strings::slot, Function, Operation};
+// SilicTS typed text results: addition, conversion and characters. Project license not selected.
+use super::{fast_status, strings::{slot, sref}, Function, Operation};
 use std::fmt::Write;
 
 // The surrounding managed boundary has already published numeric operands,
 // the current PC and the instruction charge. Read only verifier-proven inputs.
 pub(super) fn emit(
     out: &mut String, function: &Function, pc: usize, xtensa: bool, next: &str,
-    staged: &super::refs::Staged,
+    staged: &super::refs::Staged, gc_hint: usize,
 ) -> bool {
     let Operation::Value { opcode, a, b, c } = function.blocks[pc].operation else {
         return false;
     };
     let tag = |r: usize| function.verified_tags.get(r).copied().flatten();
+    // The low word of a published machine value, at the v10 payload offset.
+    let word = |out: &mut String, r: usize| {
+        let source = slot(out, &format!("join_b_{pc}"), r, xtensa);
+        writeln!(out, "  %join_word_ptr_{pc} = getelementptr i8, ptr {source}, i32 4
+  %join_word_{pc} = load i32, ptr %join_word_ptr_{pc}, align 4").unwrap();
+        format!("i32 %join_word_{pc}")
+    };
     let (operation, arguments, fallback_op) = match opcode {
+        // A character of text at an i32 position. Selector 65 is charAt and
+        // 237 takes a byte offset. The helper decides every other input.
+        55 | 81 if tag(a) == Some(3) && (opcode == 81 || matches!(b, 65 | 237) && c >> 16 == 2) => {
+            let (text, at) = if opcode == 81 { (b, c) } else { (c & 0xffff, (c & 0xffff) + 1) };
+            if tag(text) != Some(3) || tag(at) != Some(11) { return false; }
+            if gc_hint == 0 { out.push_str("  call void @uvm_aot_collect_if_due(ptr %ctx)\n"); }
+            let label = format!("join_a_{pc}");
+            let source = slot(out, &label, text, xtensa);
+            let source = sref(out, &label, &source, xtensa);
+            let at = word(out, at);
+            (if opcode == 55 && b == 237 { "next" } else { "at" }, format!("ptr {source}, {at}"),
+                if opcode == 81 { "seq_get" } else { "value_op" })
+        }
+        // String.fromCharCode of one machine integer of at most 32 bits.
+        55 if b == 79 && c >> 16 == 1 && tag(a) == Some(3)
+            && matches!(tag(c & 0xffff), Some(6..=11)) => {
+            if gc_hint == 0 { out.push_str("  call void @uvm_aot_collect_if_due(ptr %ctx)\n"); }
+            ("code", word(out, c & 0xffff), "value_op")
+        }
         4 => {
             // Mode bits 0/1 select the numeric side, bit 2 guards
             // dynamic destinations. Higher bits carry the exact numeric

@@ -156,6 +156,105 @@ the host. Keep the host responsive while a session runs.
   comparisons fall from 26 to 2 and condition calls from 27 to 0. The link
   audit found this gap. `tests/native-booleans-aot.test.mjs` compares the
   interpreter, three native builds and Node.
+- Firmware feature lists. The builder leaves runtime code out by about 100
+  Cargo features, and a host build sees none of these conditions. Two kinds
+  of programs could not be built for the board. A program that writes record
+  fields but uses no class ID missed `Mixed::accepts`. Every program with a
+  thread failed since 2026-12-20: the state of a worker was built with
+  vectors, and fixed firmware has borrowed tables there. Both are fixed.
+  `firmwareCargoSelection` now returns the complete feature list of a
+  package. 340 distinct selections passed a type check with the ESP
+  compiler. They come from the examples, the benchmarks, sources in the
+  tests and about 250 generated programs, some with other builder options.
+  Every runtime feature that the builder selects was on in some, off in others.
+  `tests/runtime-conditions.test.mjs` compares the condition of every
+  definition with those of its uses for all combinations of features. It
+  needs no toolchain and fails without the first fix. The runtime check
+  covers both programs and also works without the ESP tools. Programs with
+  audio and the link with the C sources were not checked. See
+  [omitted code](../firmware-features.md#conditions-of-omitted-code).
+- NG5 search. `indexOf`, `includes`, `split` and `replace` scan for a short
+  text directly. Positions and number conversions no longer use 128-bit
+  arithmetic, which the board does in software.
+- NG2 and NG6 across functions. A list keeps its element type as a parameter,
+  a result, a class field and a shared variable. Class fields and shared
+  variables of one scalar type are read and written inline. Callbacks of
+  `map`, `filter`, `reduce`, `find`, `some` and `forEach` run in the loop.
+- Shared variables. The first native write to a variable without a value left
+  its type unset, and a later general read stopped the program. The variable
+  now starts with its verified type.
+- Values that can be absent. After `x !== undefined` a number stayed untyped
+  and its arithmetic ran in the runtime at about 1,000 cycles per operation.
+  `compiler/checked-operands.mjs` now checks such an operand once, in an
+  instruction of its own, and native code compares the tag in place. See
+  [checked values](../spec/aot-abi-v10.md#checked-values).
+- NG2, NG7. Loops over lists of records do less work in the runtime. The length of
+  a list stays in a native local across comparisons, conversions to text and
+  property reads. Before, one string comparison in the body made
+  `for (const p of items)` ask for the length on every turn. An element read checks
+  its two registers once and changes nothing if the register already owns that
+  element, as in the inner loop of `grid[y][x]`. A text field replaces the text of
+  its register in place.
+- NG2. Storage accounting walks the heap once in 8,192 growths instead of 512. The
+  walk took a third of the time of `list.push` and stopped the program for about a
+  millisecond per thousand records. The quota rules are the same: the bound never
+  understates, and it is refreshed before it reaches the pressure threshold.
+- NG4. A program with threads called an atomic library function in every
+  steady `await`, to read the shared payload counter of its thread group.
+  `verify-firmware` rejected such firmware. The counter is one 32-bit word now
+  and is read inline, like the other control words.
+- NG3, N1. A variable declared without a value, for example `let z: i32;`, has
+  the type of its later assignments. Its first `undefined` made it untyped, so
+  every read had a check. `compiler/unread-starts.mjs` separates that store if
+  no path reads it. An exhaustive `switch` keeps its extra path and the check.
+- NG3. The results of `Number(x)`, `Math` functions, `parseInt` and
+  `parseFloat` are proven Numbers ([table](../spec/package-v40.md)). The check
+  pass no longer tests a list element twice. Both gaps came from the merge of
+  the check pass and removed some native callees and one loop strip.
+- N1. An independent review of these passes found no wrong value. It found two edge
+  cases, both fixed: a check could move in front of a division that fails first, and a
+  function within one register of the limit no longer compiled. A number that a closure
+  reads before its first assignment stops the program with `typed violation`. It said
+  `primitive numeric kind mismatch` before.
+- NG2. A list that can be the same value as a tuple or an array pattern's literal, such
+  as `const [row] = on ? list : [{ name: 'none' }]`, claimed one record layout for
+  both and stopped the program. It keeps general records now. `list.concat([{ ... }])`
+  with a new record compiles.
+- `list.splice(start)` removed nothing. It now removes every element from `start`
+  on, like in JavaScript. An explicit `undefined` count still removes none.
+- N1. A number written through a setter without a getter kept the type of the
+  value, so `gauge.level = 0.1` stored an `f32` in an `f64` field and stopped the
+  program. Every write now converts to the parameter type of the setter. A
+  getter and a setter with different numeric types are a compile error, because an
+  interface can name only the type of the getter.
+- N1. A review of the number rules found 19 defects in the first version. All
+  confirmed ones are fixed (`b1793b86c` to `05d9a6471`). JavaScript modules keep
+  the exact value of keys, copied containers, folds and defaults. A new literal
+  takes the type of the container beside it (`compiler/literal-types.mjs`), and a
+  written `Map` or `Set` type also types the containers inside it. Three rules of
+  JavaScript modules differ from Node on purpose: an index past the end, a missing
+  record key and a new key that an integer `Map` or `Set` cannot store stop the
+  program. Two forms are compile errors now: a JavaScript `[ints, [0.5]]` beside
+  an `int[]`, and an inferred conditional tuple as an `f64` rest argument.
+- N1. Two of these rules disagreed after the merge. A written type of a new `Map`
+  or `Set` could lose against the types of its values, and a JavaScript copy of an
+  integer `Map` stayed an integer `Map`. The written type and the copy decide now.
+- Merging these branches found one more defect. A field read that writes its
+  result back on its direct and on its general path gave both the same name,
+  and LLVM rejected the function.
+
+**NG10: scalar copies in the frame.** A copy between two slots that only ever hold
+one scalar kind is now a few inline loads and stores, and a branch reads such a
+Boolean from the frame. Joined conditions (`a || b < 1`) and the null fields of a
+class definition used a runtime call. The thread example loses 17 copies and 7
+branch calls. Arguments keep the checked call.
+
+**NG10: every remaining call has a reason.** The emitter now also tells the audit
+which registers stay in native locals. New reasons cover the storage lookup before
+inline field reads (`resolves`), the checked path behind them (`checked-access`), and
+checked conversions and divisions (`checked-number`). The emitted main, extended and
+async benchmark programs have no unexplained call. The first board image of the
+merged tree had 244 of 1,728.
 
 ### First ES3C28P session of the merged tree (2026-12-22)
 
@@ -249,10 +348,119 @@ checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
   that the first version skipped this request and also dropped an unread
   key that the interpreter keeps until the next row. Both are fixed, with
   tests at the limit.
+- `--hardware-loops on` no longer slows down the native lookups. LLVM had left
+  the bodies of the native `map.has` and `set.has` loops outside the range of
+  the loop instruction, which cost 4 cycles per call. The builder moves such
+  a body into the range and proves that the function kept its control flow. In
+  the board simulator, without cache misses, `map-has-256` now takes 13.3 cycles
+  (19.4 before, 15.6 without the option). The number formatters lost up to 9
+  cycles on 3 to 8 digits, because the count of so short a loop costs more
+  than it saves. They keep ordinary loops now, and a loop gets at most one
+  instruction of padding. The apparent loss of `map-set-8` was one step of the
+  1 us clock; its cycles are the same. The largest loss left is `map-set-64`
+  with 4,854 cycles against 4,837 (0.4 percent), all of it in the allocator. The
+  image grows by 0 to 16 bytes. The option stays off by default. Not measured on
+  a board.
+- An independent review of that option found wrong results from the pinned LLVM.
+  A loop whose early exit is far away ended with a branch to the loop end. The
+  processor then leaves the loop after one pass. This hit 66 of 1,421 loops in
+  generated TypeScript programs, but none in the two benchmark images. The
+  builder now puts a `nop` before such an end, and rejects any loop that never
+  falls into its end. With many live values LLVM can also load a loop count over a
+  value in use. That was seen only in C test programs. Such a function now keeps
+  ordinary loops. The layout step also works in builds without a source map.
+  An async function with many `await` expressions stopped the build with the
+  option, because of its jump table. It builds now, also with ordinary loops.
 - Limits still missed: the first and the short async wait, `for await`,
   small JSON texts, eight-entry Map and Set inserts, `Array.map`, and an
   object that escapes its function. Indexed reads and writes miss by one
   and two cycles, a local field read by three.
+- List callbacks with a branch, for example `v.filter(x => x > limit && x !== 0)`,
+  stopped the firmware with "invalid native scalar kernel result". Firmware
+  without an instruction counter keeps one countdown per call, and the
+  adapter between the runtime and the callback reported this countdown as a
+  negative charge. The fault is older than `dev_claude`. No test had compared
+  this counting mode. `compareTyped` now runs it for every program, in 60
+  suites, and `tests/branching-callbacks-aot.test.mjs` covers the callbacks.
+
+- Ordinary code. The pinned suites keep their lists, texts and objects inside
+  one function. The new control `examples/benchmark/functions.ts` measures 33
+  loops that pass them to functions, keep state in class fields and share module
+  variables. The board kit computes each result itself, and a C++17 port prints
+  the same values. In the board simulator most of these loops cost 50 to 500
+  times more than the pinned cases before this change.
+- NG5. A fixed body reads one character of a text without a runtime call. This
+  covers an index, `charAt`, `charCodeAt` and `String.fromCharCode` for ASCII
+  texts, and `for (const c of text)` for every text. The type of the text must
+  be proven, also for a shared variable. The loop keeps a byte offset
+  instead of an iterator (selectors 236 and 237, firmware feature
+  `text-cursor`). Text predicates and lookups return proven kinds. A scalar with a
+  permanent frame slot is stored there directly before a helper that needs the
+  frame. The review found that a character read could use an index that was
+  written only to the frame. `tests/native-locals.mjs` now checks every compared
+  program for a native value that no path wrote. Static runtime calls fall from 1,366 to 1,195 in main, from 526 to 465
+  in extended and from 152 to 126 in async.
+- NG3. `Math.sin` and `Math.cos` on `f32` use 32-bit integer arithmetic. The
+  ESP32-S3 has no binary64 unit, so the library functions computed in software.
+  All 2^32 inputs were compared for both functions. The bits are equal, and
+  0.8 percent of the inputs next to a rounding boundary still use the library.
+- NG2. A loop over a list of optional values, such as `(i32 | undefined)[]`,
+  reads each element and the length without the general path. The read uses the
+  helper for opened elements (`OPEN_OPTIONAL`), the length stays in a native
+  local, and a store of `undefined` or `null` is one inline write. The loop
+  now makes one runtime call per element instead of three. A new text replaces a text in
+  the same register without the general assignment, and a copy compares
+  references instead of characters.
+- N1. A loop or an inlined callback over a new list used the element type that
+  TypeScript shows. In `[a, b] satisfies f32[]` with two bytes the list holds
+  `f32`, so the compiler rejected the program. The fault appeared only
+  after the list and pattern branches were merged. Every receiver form is now
+  tried with every number type.
+
+### Ordinary code in the board simulator (2026-12-22)
+
+The simulator runs the real firmware instructions with a model of the pipeline
+and both caches. The values are cycles per element after the first round. They
+are not board measurements. The first tree is `82ac98c3a`.
+
+| Loop | Before | After |
+|---|---:|---:|
+| `for (const x of list)`, list is a parameter | 4,535 | 39 |
+| `list.forEach(x => ...)` | 7,884 | 40 |
+| `list.filter(...)` | 8,641 | 285 |
+| loop over records with two number fields | 5,894 | 319 |
+| loop over records with a text field | 5,808 | 618 |
+| a step of a controller class with number fields | 7,978 | 142 |
+| ring buffer class | 11,796 | 97 |
+| add to a module variable | 1,295 | 29 |
+| read each character of a text parameter | 4,428 | 114 |
+| `list.push(i)` | 1,197 | 411 |
+| list of numbers with missing values | 5,066 | 864 |
+| `map.get(text)` | 4,968 | 1,482 |
+| `split` and `parseInt` | 9,064 | 3,722 |
+| template text with two numbers | 1,789 | 1,649 |
+| `list.join` | 1,479 | 1,401 |
+
+Over all 33 loops the geometric mean is 0.094 of the first tree. No loop is
+slower. Loops that create or look up texts improved least. They still cost
+1,400 to 4,000 cycles per element.
+
+### Second ES3C28P session of the merged tree (2026-12-22)
+
+The control is `a4177d444`, the candidate `d2f01e5a4`. The candidate meets 40
+of the 60 fixed cycle limits.
+
+| Suite | Candidate/control | Examples (us) |
+|---|---:|---|
+| main | 0.359 | string comparison 32.9 cycles, `array.push` and `pop` 27.6 |
+| extended | 0.559 | `for (const [key, value] of map)` 0.46 to 0.16 |
+| async | 0.610 | steady await 1.63 to 0.66, first await 70 to 55 |
+
+Most missed limits are first uses. The board simulator separates executed
+instructions from cache misses. The first `await` runs 342 instructions, but
+they lie on 42 cache lines, and each line costs about 290 cycles from flash.
+`Array.map` needs 10 cycles per element in its loop. Its 208 cold lines cost
+more than the loop over 256 elements. The eight-entry Map insert has 81 lines.
 
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 

@@ -1,78 +1,249 @@
 // SilicTS generic class inference for the numeric source checker. Project license not selected.
 import ts from 'typescript';
-import { commonType } from './numeric-rules.mjs';
+import { commonType, underlyingType } from './numeric-rules.mjs';
+import { isScriptRead } from './script-numbers.mjs';
+
+// Integer constants of one slot need the first type that holds them all. The
+// slot of an existing container keeps its type. New literals take that type.
+export function joinWidths(items, pointer) {
+	const held = items.flatMap(item => item.held ?? []);
+	if (held.length) items = held;
+	return items.every(item => typeof item !== 'string' && item.family !== 'floating') ? underlyingType(items) : commonType(items, { pointer });
+}
 
 // Only anonymous data literals can be re-created structurally. Never
 // manufacture a replacement for a class, alias, method or index signature.
 // Keys come from TS symbols, so quote rather than interpret them as code.
+// A named type keeps its identity: the text refers to it by a placeholder
+// that specialize resolves in the scope of the declaration.
 export function projectedArgument(type, widths, tools) {
-	const { checker, pointer, annotated } = tools;
-	let used = 0;
-	function project(t, path) {
-		if (!t || path.length > 32 || t.aliasSymbol && !annotated(t)) return;
-		const numeric = annotated(t);
-		if (numeric || t.flags & ts.TypeFlags.NumberLiteral) {
-			const matches = widths.get(JSON.stringify(path));
-			if (matches) used++;
-			return matches ? commonType(matches, { pointer }) : numeric;
+	const { checker, pointer, annotated, names } = tools;
+	const used = new Set();
+	function named(t, path) {
+		const symbol = t.aliasSymbol ?? t.symbol;
+		const decl = symbol?.declarations?.find(d => d.name && ts.isIdentifier(d.name) && (ts.isClassLike(d) || ts.isInterfaceDeclaration(d) ||
+			ts.isTypeAliasDeclaration(d) || ts.isJSDocTypedefTag(d) || ts.isEnumDeclaration(d) || ts.isTypeParameterDeclaration(d)));
+		if (!decl || !names || !t.aliasSymbol && t.flags & ts.TypeFlags.Object && !(t.objectFlags & (ts.ObjectFlags.ClassOrInterface | ts.ObjectFlags.Reference))) return;
+		const args = t.aliasSymbol ? t.aliasTypeArguments ?? [] : t.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(t) : [];
+		const count = decl.typeParameters?.length ?? 0;
+		if (args.length < count || args.length > count + 1) return;
+		const items = args.slice(0, count).map((item, i) => project(item, [...path, 'type' + i]));
+		if (!items.every(Boolean)) return;
+		const name = '__Named' + names.size;
+		names.set(name, decl);
+		return name + (count ? '<' + items.join(',') + '>' : '');
+	}
+	// E and E.A keep their identity too. A union lists the members of E.
+	function enumeration(members, path) {
+		const key = JSON.stringify(path), parts = new Set();
+		if (widths.has(key)) used.add(key);
+		for (const member of members) {
+			const whole = checker.getBaseTypeOfLiteralType(member), item = member.symbol?.valueDeclaration;
+			const decl = whole.symbol?.declarations?.find(ts.isEnumDeclaration) ?? (item && ts.isEnumMember(item) ? item.parent : undefined);
+			if (!decl || !names) return;
+			const name = [...names].find(([, other]) => other === decl)?.[0] ?? '__Named' + names.size;
+			names.set(name, decl);
+			const all = (whole.isUnion() ? whole.types : [whole]).every(part => part === member || members.includes(part));
+			parts.add(all || !ts.isEnumMember(item) || !ts.isIdentifier(item.name) ? name : name + '.' + item.name.text);
 		}
-		if (t.flags === ts.TypeFlags.String) return 'string';
-		if (t.flags === ts.TypeFlags.Boolean) return 'boolean';
+		return [...parts].join('|');
+	}
+	function project(t, path) {
+		if (!t || path.length > 32) return;
+		const members = (t.isUnion() ? t.types : [t]).filter(item => item.flags & ts.TypeFlags.EnumLike && annotated(item));
+		if (members.length && (!t.isUnion() || members.length === t.types.length)) return enumeration(members, path);
+		if (t.aliasSymbol && !(t.isUnion() ? checker.isTypeAssignableTo(t, checker.getNumberType()) : annotated(t))) return named(t, path);
+		// A union can hold one width beside other values. Project each arm.
+		const numeric = checker.isTypeAssignableTo(t, checker.getNumberType()) && annotated(t);
+		if (!numeric && t.flags & ts.TypeFlags.NumberLiteral && tools.literalWidth) {
+			// [5, 6] as const satisfies readonly f64[] stores no int in its slots.
+			const key = JSON.stringify(path), width = widths.has(key) && joinWidths(widths.get(key), pointer);
+			if (width) used.add(key);
+			return width && width !== tools.literalWidth(t) ? width : String(t.value);
+		}
+		if (numeric || t.flags & ts.TypeFlags.NumberLiteral && !tools.exact) {
+			const key = JSON.stringify(path), matches = widths.get(key);
+			if (matches) used.add(key);
+			return matches ? joinWidths(matches, pointer) : numeric;
+		}
+		if (t.flags & ts.TypeFlags.String) return 'string';
+		if (t.flags & ts.TypeFlags.Boolean) return 'boolean';
+		for (const [flag, text] of [[ts.TypeFlags.Undefined, 'undefined'], [ts.TypeFlags.Null, 'null'], [ts.TypeFlags.Void, 'void'], [ts.TypeFlags.BigInt, 'bigint']])
+			if (t.flags & flag) return text;
+		if (t.isStringLiteral()) return JSON.stringify(t.value);
+		if (t.flags & ts.TypeFlags.BooleanLiteral) return checker.typeToString(t);
+		if (t.isUnion() && !(t.flags & ts.TypeFlags.EnumLike)) {
+			// TS normalizes the records of one literal into a union. They
+			// still share the slots of that literal.
+			const items = t.types.filter(item => !members.includes(item)).map(item => project(item, path));
+			if (members.length) items.push(enumeration(members, path));
+			return items.every(Boolean) ? '(' + [...new Set(items)].join('|') + ')' : undefined;
+		}
 		if (checker.isArrayType(t)) {
 			const item = project(checker.getTypeArguments(t)[0], [...path, '*']);
-			if (item) return item + '[]';
+			if (item) return t.symbol?.name === 'ReadonlyArray' ? '(readonly ' + item + '[])' : item + '[]';
 		} else if (checker.isTupleType(t)) {
 			if (t.target.elementFlags.some(flag => flag !== ts.ElementFlags.Required)) return;
 			const items = checker.getTypeArguments(t).map((item, i) => project(item, [...path, i]));
-			if (items.every(Boolean)) return (t.target.readonly ? 'readonly ' : '') + '[' + items.join(',') + ']';
-		} else if (t.symbol?.flags & ts.SymbolFlags.ObjectLiteral && !t.getCallSignatures().length &&
+			if (items.every(Boolean)) return t.target.readonly ? '(readonly [' + items.join(',') + '])' : '[' + items.join(',') + ']';
+		} else if (t.symbol?.flags & (ts.SymbolFlags.ObjectLiteral | ts.SymbolFlags.TypeLiteral) && !t.getCallSignatures().length &&
 			!t.getConstructSignatures().length && !checker.getIndexInfosOfType(t).length) {
 			const properties = [];
 			for (const field of t.getProperties()) {
-				if (!(field.flags & ts.SymbolFlags.Property) || field.flags & ts.SymbolFlags.Optional ||
-					field.name.startsWith('__@')) return;
+				if (!(field.flags & ts.SymbolFlags.Property) || field.name.startsWith('__@')) return;
 				const value = project(checker.getTypeOfSymbol(field), [...path, field.name]);
 				if (!value) return;
-				properties.push(JSON.stringify(field.name) + ':' + value);
+				// A mapped type such as Readonly<T> decides for itself.
+				const flags = field.links?.checkFlags ?? field.checkFlags ?? 0;
+				const readonly = flags & (ts.CheckFlags.Mapped | ts.CheckFlags.Readonly) ? flags & ts.CheckFlags.Readonly :
+					field.valueDeclaration && ts.getCombinedModifierFlags(field.valueDeclaration) & ts.ModifierFlags.Readonly;
+				properties.push((readonly ? 'readonly ' : '') + JSON.stringify(field.name) + (field.flags & ts.SymbolFlags.Optional ? '?:' : ':') + value);
 			}
 			return '{' + properties.join(';') + '}';
 		}
+		return named(t, path);
 	}
 	const result = project(type, []);
-	if (used === widths.size) return result;
+	if (used.size === widths.size) return result;
 }
+
+// T of an int | string holds one width beside values of other types.
+export function isMixed(type, checker) {
+	if (!type?.isUnion()) return false;
+	const count = type.types.filter(item => checker.isTypeAssignableTo(item, checker.getNumberType())).length;
+	return count > 0 && count < type.types.length;
+}
+
+// The widths of the numbers in a fresh literal, by their path. An aliased
+// container keeps the exact slots of its own type. It is listed in sources.
+export function freshWidths(value, widths, tools, path = []) {
+	const { checker, term, annotated, sources } = tools;
+	// The parentheses around a JavaScript read give its number, not its slot.
+	const open = item => {
+		while (ts.isParenthesizedExpression(item) && !(isScriptRead(item) && !ts.isArrayLiteralExpression(item.expression))) item = item.expression;
+		return item;
+	};
+	value = open(value);
+	while (ts.isAsExpression(value) && ts.isConstTypeReference(value.type) || ts.isNonNullExpression(value)) value = open(value.expression);
+	// [1, 2] satisfies f64[] and the target of list = [1, 2] name the slots of the literal.
+	const written = item => freshWidths(item, widths, tools.written ? { ...tools, term: item => tools.written(item) ?? term(item) } : tools, path);
+	if (ts.isSatisfiesExpression(value) && tools.written) return written(value.expression);
+	const next = (item, key) => freshWidths(item, widths, tools, key === undefined ? path : [...path, key]);
+	const add = (path, width) => {
+		const key = JSON.stringify(path);
+		if (width) widths.set(key, [...widths.get(key) ?? [], width]);
+	};
+	const seen = new Set();
+	// The elements of a spread are copied. Every deeper container is shared.
+	function slots(type, path, copied = false) {
+		type = checker.getNonNullableType(type);
+		const width = annotated(type);
+		if (width) return add(path, copied ? width : { held: width });
+		if (seen.has(type) || path.length > 32 || type.aliasSymbol) return;
+		seen.add(type);
+		if (type.isUnion()) for (const item of type.types) slots(item, path, copied);
+		else if (checker.isArrayType(type)) slots(checker.getTypeArguments(type)[0], [...path, '*']);
+		else if (checker.isTupleType(type)) checker.getTypeArguments(type).forEach((item, i) => slots(item, [...path, i]));
+		else if (type.symbol?.flags & (ts.SymbolFlags.ObjectLiteral | ts.SymbolFlags.TypeLiteral))
+			for (const field of type.getProperties()) slots(checker.getTypeOfSymbol(field), [...path, field.name]);
+		seen.delete(type);
+	}
+	if (ts.isConditionalExpression(value)) return next(value.whenTrue) && next(value.whenFalse);
+	const choice = ts.isBinaryExpression(value) && ts.tokenToString(value.operatorToken.kind);
+	if (['??', '||', '&&', '=', '??=', '||=', '&&='].includes(choice) &&
+		!checker.isTypeAssignableTo(checker.getNonNullableType(checker.getTypeAtLocation(value)), checker.getNumberType()))
+		return (['&&', '=', '&&='].includes(choice) || next(value.left)) && (choice.endsWith('=') ? written : next)(value.right);
+	if (ts.isObjectLiteralExpression(value)) return value.properties.every((field, i) => {
+		if (ts.isSpreadAssignment(field)) {
+			if (!sources) return false;
+			sources.push(field.expression);
+			const later = new Set(value.properties.slice(i + 1).map(item => item.name?.text));
+			for (const item of checker.getTypeAtLocation(field.expression).getProperties())
+				if (!later.has(item.name)) slots(checker.getTypeOfSymbol(item), [...path, item.name], true);
+			return value.properties.slice(i + 1).every(item => !ts.isSpreadAssignment(item));
+		}
+		return (ts.isPropertyAssignment(field) || ts.isShorthandPropertyAssignment(field)) &&
+			(ts.isIdentifier(field.name) || ts.isStringLiteral(field.name)) && next(field.initializer ?? field.name, field.name.text);
+	});
+	if (ts.isArrayLiteralExpression(value)) {
+		const tuple = [checker.getTypeAtLocation(value), checker.getContextualType(value)].some(type => type && checker.isTupleType(type));
+		return value.elements.every((item, i) => {
+			if (ts.isOmittedExpression(item)) return true;
+			if (!ts.isSpreadElement(item)) return next(item, tuple ? i : '*');
+			if (!sources || tuple) return false;
+			const type = checker.getNonNullableType(checker.getTypeAtLocation(item.expression));
+			sources.push(item.expression);
+			if (!checker.isArrayType(type)) return false;
+			slots(checker.getTypeArguments(type)[0], [...path, '*'], true);
+			return true;
+		});
+	}
+	const type = checker.getNonNullableType(checker.getTypeAtLocation(value));
+	if (checker.isTypeAssignableTo(type, checker.getNumberType())) { if (path.length || tools.mixed) add(path, term(value)); }
+	else if (type.flags & (ts.TypeFlags.Object | ts.TypeFlags.Union)) {
+		sources?.push(value);
+		slots(type, path);
+	}
+	return true;
+}
+
+/** Whether a type annotation comes from inference and not from the source. */
+export const isProjected = type => projectedTypes.has(type);
+const projectedTypes = new WeakSet();
 
 // Reuse TS's substitution of a resolved constructor through every alias,
 // member, callback and return type. The separate checker owns its inference
 // cache. Its type arguments are bound in a private module, outside any
 // shadowing application scope. Nothing is written into the original checker.
-function specialize(program, projections) {
+// The sites in failed cannot take their projected types.
+function specialize(program, projections, failed) {
 	const options = program.getCompilerOptions();
 	const host = ts.createCompilerHost(options);
-	const path = program.getCurrentDirectory().replaceAll('\\', '/') + '/__silicts_numeric_projections.d.ts';
-	if (program.getSourceFile(path)) return;
+	let path = program.getCurrentDirectory().replaceAll('\\', '/') + '/__silicts_numeric_projections.d.ts';
+	while (program.getSourceFile(path)) path = path.replace('.d.ts', '_.d.ts');
+	// TypeScript gives equal types in an alias different identities.
 	const source = [...projections.values()].map(({ argumentsText }, i) =>
-		'export type Site' + i + ' = [' + argumentsText + '];').join('\n');
-	const types = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
-	if (types.parseDiagnostics.length || types.statements.length !== projections.size) return;
+		'export const Site' + i + ': [' + argumentsText + '];').join('\n');
+	const types = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true), nodes = [...projections.keys()];
+	for (const { start } of types.parseDiagnostics) failed.add(nodes[types.getLineAndCharacterOfPosition(start).line]);
+	if (failed.size) return;
 	// Reuse the original in-memory module graph, including virtual modules.
 	host.getSourceFile = file => file === path ? types : program.getSourceFile(file);
 	host.fileExists = file => !!host.getSourceFile(file);
 	host.resolveModuleNameLiterals = imports => imports.map(item => program.getResolvedModuleFromModuleSpecifier(item));
+	const sites = types.statements.map(item => item.declarationList.declarations[0].type);
 	const shadow = ts.createProgram([...program.getRootFileNames(), path], options, host);
-	if (shadow.getSourceFile(path) !== types) return;
 	const checker = shadow.getTypeChecker();
+	// The binder has set all parents. Move each placeholder into the scope
+	// that declares its type.
+	[...projections.values()].forEach(({ names }, i) => (function visit(node) {
+		const holder = ts.isTypeReferenceNode(node) && (ts.isQualifiedName(node.typeName) ? node.typeName : node);
+		const key = holder === node ? 'typeName' : 'left', decl = holder && names?.get(holder[key].text);
+		if (decl) {
+			holder[key] = ts.setTextRange(ts.factory.createIdentifier(decl.name.text), holder[key]);
+			holder[key].parent = ts.isEnumDeclaration(decl) ? decl.parent : decl;
+		}
+		ts.forEachChild(node, visit);
+	})(sites[i]));
 	const originals = new Map();
+	// These declarations keep their exact type until the caller releases it.
+	[...projections].forEach(([node, projection], i) => {
+		if (projection.declaration) return;
+		const type = sites[i].elements[0];
+		projectedTypes.add(type);
+		if (projection.undeclared) projection.undo = assertType(node, type);
+		else node.type = type;
+	});
 	try {
 		// Scope the syntax projection strictly to signature resolution. The
 		// caller sees the same syntax nodes, source locations and symbols.
-		let i = 0;
-		for (const node of projections.keys()) {
+		[...projections].forEach(([node, { declaration }], i) => {
+			if (!declaration) return;
 			originals.set(node, node.typeArguments);
-			node.typeArguments = types.statements[i++].type.elements;
-		}
-		for (const [node, { declaration }] of projections) {
-			if (checker.getResolvedSignature(node)?.declaration !== declaration) return;
+			node.typeArguments = sites[i].elements;
+		});
+		for (const node of originals.keys()) {
+			if (checker.getResolvedSignature(node)?.declaration !== projections.get(node).declaration) failed.add(node);
 		}
 	} finally {
 		for (const [node, original] of originals) node.typeArguments = original;
@@ -80,23 +251,76 @@ function specialize(program, projections) {
 	return checker;
 }
 
+// Read a literal that no declaration holds, as in for (const x of [...]),
+// like literal as T. The returned function removes the assertion again.
+function assertType(node, type) {
+	const { parent } = node;
+	// The arguments of a call and the elements of a list are arrays.
+	const holder = Object.keys(parent).filter(name => name !== 'parent').map(name => parent[name])
+		.find(item => Array.isArray(item) && item.includes(node)) ?? parent;
+	const key = Object.keys(holder).find(name => name !== 'parent' && holder[name] === node);
+	const assertion = ts.setTextRange(ts.factory.createAsExpression(node, type), node);
+	Object.assign(assertion, { parent, flags: node.flags, projected: true });
+	Object.assign(node, { parent: assertion });
+	holder[key] = assertion;
+	return () => {
+		holder[key] = node;
+		node.parent = parent;
+	};
+}
+
+// The types of a chain such as v.map(...).map(...) settle one link in each
+// round. The limit ends a chain whose types would grow in every round.
+const ROUNDS = 64;
+
 export function withNumericConstructors(program, check) {
-	const projections = new Map();
-	let pending = new Map();
-	const original = check(program.getTypeChecker(), pending);
-	if (!pending.size) return original;
-	let result = original;
-	// Each round discovers a new site, e.g. new Box(previous.read()).
-	// Never accept a circular assumption or a change of overload.
-	while (pending.size) {
-		for (const [node, projection] of pending) {
-			if (projections.has(node)) return original;
-			projections.set(node, projection);
+	const projections = new Map(), failed = new Set();
+	const isSettled = (node, { argumentsText, names }) => {
+		const previous = projections.get(node);
+		return failed.has(node) || previous?.argumentsText === argumentsText &&
+			[...names ?? []].every(([name, decl]) => previous.names?.get(name) === decl);
+	};
+	const discover = checker => {
+		const pending = new Map(), result = check(checker, pending);
+		for (const [node, projection] of pending) if (isSettled(node, projection)) pending.delete(node);
+		return { result, pending };
+	};
+	const restore = () => {
+		for (const [node, projection] of projections) {
+			if (projection.undeclared) projection.undo?.();
+			else if (!projection.declaration) node.type = undefined;
+			projection.undo = undefined;
 		}
-		const checker = specialize(program, projections);
-		if (!checker) return original;
-		pending = new Map();
-		result = check(checker, pending);
+	};
+	let { result, pending } = discover(program.getTypeChecker());
+	// Each round finds new sites, e.g. new Box(previous.read()), or the exact
+	// type of a site whose input had no projection in the round before.
+	for (let round = 0; pending.size; round++) {
+		restore();
+		for (const [node, projection] of pending) {
+			if (round < ROUNDS) projections.set(node, projection);
+			else failed.add(node);
+		}
+		// Never accept a circular assumption or a change of overload. The other
+		// sites keep their types.
+		let checker;
+		do {
+			for (const node of failed) projections.delete(node);
+			const { size } = failed;
+			checker = specialize(program, projections, failed);
+			if (failed.size > size) restore();
+			else break;
+		} while (true);
+		({ result, pending } = discover(checker));
+		// The storage checks read the same exact types and annotations.
+		// Lowering sees the original declarations again.
+		Object.assign(result, { checker, release: restore });
+	}
+	for (const node of failed) {
+		const file = node.getSourceFile(), start = node.getStart(file);
+		result.diagnostics.push({ file, start, length: node.getEnd() - start, category: ts.DiagnosticCategory.Error, code: 98019, source: 'silicts',
+			messageText: 'The numeric types of this ' + (ts.isCallExpression(node) || ts.isNewExpression(node) ? 'call cannot be inferred. Specify its type arguments.'
+				: 'value cannot be inferred. Declare its type.') });
 	}
 	return result;
 }

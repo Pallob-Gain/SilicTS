@@ -22,7 +22,7 @@ use crate::scalar::{machine, machine_read_kind, rep_kind, Analysis, Kind};
 use crate::values::{reads, writes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-use uvm_runtime::aot::{Constant, TRANSFORM_NUMERIC};
+use uvm_runtime::aot::{Constant, OPEN_LANES, OPEN_OPTIONAL, OPEN_UNSIGNED, TRANSFORM_NUMERIC};
 
 /// Limits on the code and native locals added to one function.
 const MAX_SITES: usize = 24;
@@ -148,9 +148,32 @@ impl Access {
     }
 }
 
+/// SEQ_GET of a managed element with a native index. One call stores the
+/// element and opens what follows on it.
+#[derive(Clone, Copy)]
+struct Element {
+    destination: usize,
+    receiver: usize,
+    index: usize,
+    unsigned: bool,
+    /// SEQ_AT. The result can be undefined, so it opens neither a record nor a window.
+    optional: bool,
+    /// The list window on the element with its lane kind, and the length window.
+    lanes: Option<(usize, u8, Option<usize>)>,
+}
+
+/// SEQ_OP push of a native value whose result is never read.
+#[derive(Clone, Copy)]
+struct Push {
+    receiver: usize,
+    value: usize,
+}
+
 #[derive(Default)]
 pub(super) struct Windows {
     windows: Vec<Window>,
+    elements: BTreeMap<usize, Element>,
+    pushes: BTreeMap<usize, Push>,
     sites: BTreeMap<usize, Site>,
     casts: BTreeMap<usize, Cast>,
     /// Registers that a checked operation must also write back, because the
@@ -169,6 +192,66 @@ struct Candidate {
     spills: Vec<(usize, usize)>,
 }
 
+/// The lists that a function makes itself. A register can hold the result of
+/// the constructors in its set, which reach it through moves, or a value from
+/// anywhere else. A list leaves if something other than a move, an access
+/// through it or the return of the function reads its register. Until then
+/// no other list, parameter, field or call result can be the same one.
+struct Made {
+    sites: Vec<BTreeSet<usize>>,
+    other: Vec<bool>,
+    leaves: BTreeSet<usize>,
+}
+
+impl Made {
+    fn new(function: &Function) -> Self {
+        use Operation::Value as V;
+        let mut sites = vec![BTreeSet::new(); function.registers];
+        let mut other: Vec<_> = (0..function.registers).map(|r| r < function.arity).collect();
+        let mut moves = Vec::new();
+        for block in &function.blocks {
+            if let Some(catch) = block.catch { other[catch.register] = true; }
+            match block.operation {
+                V { opcode: 55, a, b: 212 | 219, .. } => { sites[a].insert(block.pc); }
+                V { opcode: 3, a, b, .. } => moves.push((a, b)),
+                op => for r in writes(op).into_iter().flatten() { other[r] = true; }
+            }
+        }
+        while sites.iter().any(|sites| !sites.is_empty()) {
+            let mut changed = false;
+            for &(to, from) in &moves {
+                let before = (sites[to].len(), other[to]);
+                let more = sites[from].clone();
+                sites[to].extend(more);
+                other[to] |= other[from];
+                changed |= before != (sites[to].len(), other[to]);
+            }
+            if !changed { break; }
+        }
+        let mut leaves = BTreeSet::new();
+        let made = sites.iter().any(|sites| !sites.is_empty());
+        for block in function.blocks.iter().filter(|_| made) {
+            let through = match block.operation {
+                V { opcode: 3 | 81 | 83 | 84, b, .. } => Some(b),
+                V { opcode: 82, a, .. } => Some(a),
+                Operation::Return { register } => Some(register),
+                _ => None,
+            };
+            let mut operands = Vec::new();
+            reads(block.operation, |r| operands.push(r));
+            if let Some(at) = operands.iter().position(|&r| Some(r) == through) { operands.remove(at); }
+            for r in operands { leaves.extend(&sites[r]); }
+        }
+        Self { sites, other, leaves }
+    }
+
+    /// The list in `list` cannot be the value of `owner`.
+    fn distinct(&self, list: usize, owner: usize) -> bool {
+        !self.other[list] && !self.sites[list].is_empty() && self.sites[list].iter()
+            .all(|site| !self.sites[owner].contains(site) && (!self.other[owner] || !self.leaves.contains(site)))
+    }
+}
+
 struct Plan<'a> {
     program: &'a Program,
     function: &'a Function,
@@ -177,21 +260,23 @@ struct Plan<'a> {
     joins: Vec<bool>,
     /// PCs of effects that read each register from the frame.
     managed: Vec<Vec<usize>>,
-    /// Every definition of the register is a native operation.
-    native: Vec<bool>,
-    /// The same, or a checked element read. Both leave the value in the local
-    /// if a native operation consumes it.
+    /// Every definition of the register is a native operation or a checked
+    /// element read. Both leave the value in the local if a native operation
+    /// consumes it.
     loaded: Vec<bool>,
     taken: Vec<bool>,
+    made: Made,
+    /// A native push needs the compact list operations of the runtime. A
+    /// fused push and pop pair has its own lowering.
+    pushes: bool,
 }
 
 impl<'a> Plan<'a> {
     fn new(program: &'a Program, function: &'a Function, analysis: &'a Analysis, taken: Vec<bool>) -> Self {
         let mut joins = vec![false; function.blocks.len() + 1];
         let mut managed = vec![Vec::new(); function.registers];
-        let mut native: Vec<_> = analysis.kinds.iter().map(|kind| kind.native()).collect();
-        for default in &analysis.defaults { native[default.register] = false; }
-        let mut loaded = native.clone();
+        let mut loaded: Vec<_> = analysis.kinds.iter().map(|kind| kind.native()).collect();
+        for default in &analysis.defaults { loaded[default.register] = false; }
         for block in &function.blocks {
             let pc = block.pc;
             if let Some(to) = target(block.operation) { joins[to] = true; }
@@ -200,14 +285,15 @@ impl<'a> Plan<'a> {
             }
             for r in writes(block.operation).into_iter().flatten() {
                 let pure = analysis.pure[pc] && analysis.omitted[pc].is_none();
-                native[r] &= pure;
                 loaded[r] &= pure || !taken[pc] && (analysis.buffer_reads[pc]
                     || matches!(block.operation, Operation::Value { opcode, b, c, .. }
                         if machine_read_kind(opcode, b, c) == Some(analysis.kinds[r])));
             }
         }
         for &pc in &analysis.resumes { joins[pc] = true; }
-        Self { program, function, analysis, joins, managed, native, loaded, taken }
+        let pushes = function.bindings.compact_lists
+            && !function.blocks.iter().any(|block| matches!(block.operation, Operation::Value { opcode: 55, b: 213, .. }));
+        Self { program, function, analysis, joins, managed, loaded, taken, made: Made::new(function), pushes }
     }
 
     fn operation(&self, pc: usize) -> Operation {
@@ -250,7 +336,7 @@ impl<'a> Plan<'a> {
     /// leaves the frame alone. Any other checked reader must write the local
     /// back itself. The ordinary plan may expect that of this access instead.
     fn operand(&self, pc: usize, register: usize, site: &mut Candidate) -> bool {
-        self.native[register] && self.written_back(pc, register, &mut site.keep, &mut site.spills)
+        self.loaded[register] && self.written_back(pc, register, &mut site.keep, &mut site.spills)
     }
 
     /// Let every other checked reader of the register write it back itself.
@@ -273,8 +359,9 @@ impl<'a> Plan<'a> {
     fn element(&self, pc: usize) -> bool {
         use Operation::Value as V;
         match self.operation(pc) {
-            V { opcode: 81, a, .. } => self.analysis.kinds[a].native() && self.analysis.buffer_reads[pc],
+            V { opcode: 81, a, .. } => !self.analysis.kinds[a].native() || self.analysis.buffer_reads[pc],
             V { opcode: 82, c, .. } => self.analysis.kinds[c].native(),
+            V { opcode: 84, c, .. } if c >> 16 == 1 => self.pushes && self.analysis.kinds[(c & 0xffff) - 1].native(),
             V { opcode: 54, b: 37 | 47..=55 | 57, c, .. } => self.analysis.kinds[(c & 0xffff) + 2].native(),
             V { opcode: 54, b: 27, .. } => true,
             V { opcode: 60, .. } => self.conversion(pc).is_some(),
@@ -348,10 +435,11 @@ impl<'a> Plan<'a> {
             && self.analysis.kinds[register].native()
     }
 
-    /// The same for an element, which a checked conversion may also read.
+    /// The same for an element, which a checked conversion or a scalar access
+    /// may also read.
     fn converted(&self, pc: usize, register: usize, site: &mut Candidate) -> bool {
         register >= self.function.arity && self.analysis.kinds[register].native()
-            && self.managed[register].iter().all(|&at| self.conversion(at).is_some())
+            && self.managed[register].iter().all(|&at| self.element(at))
             && self.written_back(pc, register, &mut site.keep, &mut site.spills)
     }
 
@@ -461,6 +549,47 @@ impl<'a> Plan<'a> {
         })
     }
 
+    fn managed_element(&self, pc: usize, spills: &mut BTreeSet<(usize, usize)>) -> Option<Element> {
+        let Operation::Value { opcode: opcode @ (81 | 83), a: destination, b: receiver, c: index } = self.operation(pc) else { return None };
+        let a = self.analysis;
+        let unsigned = matches!(a.kinds[index], Kind::UInt32 | Kind::Primitive(5));
+        // Text has its own inline character read.
+        if a.kinds[destination].native() || a.kinds[receiver].native() || a.buffer_reads[pc]
+            || self.function.verified_tags[receiver] == Some(3)
+            || !unsigned && a.kinds[index] != Kind::Primitive(6) || !self.loaded[index]
+            || a.dirty_at[pc].iter().any(|&r| r != index)
+        { return None; }
+        let (mut keep, mut written) = (Vec::new(), Vec::new());
+        if !self.written_back(pc, index, &mut keep, &mut written) { return None; }
+        spills.extend(written);
+        Some(Element { destination, receiver, index, unsigned, optional: opcode == 83, lanes: None })
+    }
+
+    fn push(&self, pc: usize, spills: &mut BTreeSet<(usize, usize)>) -> Option<Push> {
+        let Operation::Value { opcode: 84, a: count, b: receiver, c } = self.operation(pc) else { return None };
+        let value = (c & 0xffff).checked_sub(1)?;
+        let a = self.analysis;
+        if c >> 16 != 1 || a.kinds[receiver].native() || !matches!(a.kinds[value], Kind::Number | Kind::UInt32 | Kind::Primitive(1..=9))
+            || self.function.verified_tags[count] != Some(11) || self.read(count) || !self.loaded[value]
+            || a.dirty_at[pc].iter().any(|&r| r != value)
+        { return None; }
+        let (mut keep, mut written) = (Vec::new(), Vec::new());
+        if !self.written_back(pc, value, &mut keep, &mut written) { return None; }
+        spills.extend(written);
+        Some(Push { receiver, value })
+    }
+
+    fn read(&self, register: usize) -> bool {
+        let mut found = false;
+        for block in &self.function.blocks { reads(block.operation, |r| found |= r == register); }
+        found
+    }
+
+    /// A push or length write that cannot change the list of this owner.
+    fn resizes_another(&self, operation: Operation, owner: usize) -> bool {
+        matches!(operation, Operation::Value { opcode: 84, b, c, .. } if c != 0 && self.made.distinct(b, owner))
+    }
+
     /// PCs before which a window on this owner must be closed.
     fn closing(&self, owner: usize, class: Class, stores: &BTreeSet<usize>) -> BTreeSet<usize> {
         let mut result = BTreeSet::new();
@@ -468,7 +597,7 @@ impl<'a> Plan<'a> {
             let pc = block.pc;
             if writes(block.operation).contains(&Some(owner)) || self.moved(pc, owner) || self.released(pc, owner)
                 || class.list() && !self.analysis.pure[pc] && !stores.contains(&pc)
-                    && !keeps_lists(block.operation)
+                    && !keeps_lists(block.operation) && !self.resizes_another(block.operation, owner)
             {
                 result.insert(pc);
             }
@@ -479,12 +608,13 @@ impl<'a> Plan<'a> {
 
 /// Neither resizes nor replaces any list, directly or through a call. A Map,
 /// a Set, a cell and a record store references to lists, never their elements,
-/// and releasing a value runs no application code.
+/// and releasing a value runs no application code. Neither does an operator,
+/// a conversion to text or a property read, whatever the types of its operands.
 fn keeps_lists(operation: Operation) -> bool {
     use Operation::Value as V;
     matches!(operation,
-        V { opcode: 0 | 3 | 38 | 39 | 48 | 49 | 60 | 68 | 70 | 72 | 73 | 74 | 81, .. } | V { opcode: 84, c: 0, .. }
-        | V { opcode: 55, b: 160..=173 | 175..=177 | 214..=217, .. }
+        V { opcode: 0..=13 | 17 | 37..=39 | 48 | 49 | 60 | 67..=70 | 72..=74 | 81 | 83, .. } | V { opcode: 84, c: 0, .. }
+        | V { opcode: 55, b: 1 | 3 | 5 | 32..=44 | 160..=173 | 175..=177 | 214..=217, .. }
         | V { opcode: 54, b: 3 | 4 | 27 | 37 | 47..=55 | 57..=77, .. }
         | Operation::Branch { .. } | Operation::Jump { .. } | Operation::Poll
         | Operation::ProvenUnwrap | Operation::KnownTagTest { .. } | Operation::Return { .. })
@@ -508,6 +638,14 @@ impl Windows {
                 result.spills.extend(spills);
             }
         }
+        for pc in (0..function.blocks.len()).filter(|&pc| !analysis.pure[pc] && !plan.taken[pc]) {
+            if let Some(element) = plan.managed_element(pc, &mut result.spills) { result.elements.insert(pc, element); }
+        }
+        if plan.pushes {
+            for pc in (0..function.blocks.len()).filter(|&pc| !analysis.pure[pc] && !plan.taken[pc]) {
+                if let Some(push) = plan.push(pc, &mut result.spills) { result.pushes.insert(pc, push); }
+            }
+        }
         if found.is_empty() { return result; }
 
         let mut loops: Vec<(usize, usize)> = function.blocks.iter()
@@ -525,12 +663,17 @@ impl Windows {
             keys
         };
         // An access repays its window in a loop that never closes it, or in
-        // a long straight sequence.
+        // a long straight sequence. An element read that replaces the owner
+        // opens a list window without another call.
         let all = stores(&found);
-        for (owner, class) in keys(&found) {
+        let keyed = keys(&found);
+        for &(owner, class) in &keyed {
             let closing = plan.closing(owner, class, &all);
-            let open = |pc: usize| innermost(pc)
-                .is_some_and(|(head, latch)| closing.range(head..=latch).next().is_none());
+            let opened = matches!(class, Class::List(_)) || class == Class::Length(84)
+                && keyed.iter().any(|&(other, class)| other == owner && matches!(class, Class::List(_)));
+            let elements = &result.elements;
+            let open = |pc: usize| innermost(pc).is_some_and(|(head, latch)| closing.range(head..=latch)
+                .all(|at| opened && elements.get(at).is_some_and(|element| !element.optional && element.destination == owner)));
             let of = |site: &Candidate| (site.owner, site.class) == (owner, class);
             let mut hot = 0;
             let mut straight = 0;
@@ -565,6 +708,13 @@ impl Windows {
                 result.closes.entry(analysis.groups[group].0).or_default().insert(index);
             }
         }
+        for element in result.elements.values_mut().filter(|element| !element.optional) {
+            let on = |wanted: fn(Class) -> bool| result.windows.iter()
+                .position(|window| window.owner == element.destination && wanted(window.class));
+            let Some(list) = on(|class| matches!(class, Class::List(_))) else { continue };
+            let Class::List(kind) = result.windows[list].class else { unreachable!() };
+            element.lanes = Some((list, kind, on(|class| class == Class::Length(84))));
+        }
         result
     }
 
@@ -576,8 +726,9 @@ impl Windows {
         self.opens(pc) || self.casts.contains_key(&pc)
     }
 
-    pub(super) fn casts(&self) -> impl Iterator<Item = usize> + '_ {
-        self.casts.keys().copied()
+    /// Checked operations whose native form reads its operands from locals.
+    pub(super) fn consumers(&self) -> impl Iterator<Item = usize> + '_ {
+        self.casts.keys().chain(self.sites.keys()).chain(self.elements.keys()).chain(self.pushes.keys()).copied()
     }
 
     /// A success of the checked operation at `pc` continues in `pin`.
@@ -604,7 +755,61 @@ impl Windows {
         &self.spills
     }
 
+    /// The native operand that a helper takes by value and not from the frame.
+    pub(super) fn argument(&self, pc: usize) -> Option<usize> {
+        self.elements.get(&pc).map(|element| element.index).or_else(|| self.pushes.get(&pc).map(|push| push.value))
+    }
+
+    /// The checked push at `pc`. A success continues at the next PC.
+    pub(super) fn push(&self, out: &mut String, pc: usize, kinds: &[Kind]) -> bool {
+        let Some(&Push { receiver, value }) = self.pushes.get(&pc) else { return false };
+        let kind = match kinds[value] {
+            Kind::Primitive(kind) => kind,
+            _ => 10,
+        };
+        writeln!(out, "  %push_value_{pc} = load {}, ptr %r{value}", kinds[value].llvm()).unwrap();
+        let bits = crate::scalar::scalar_bits(out, kinds[value], &format!("%push_value_{pc}"), &format!("push_{pc}"));
+        let status = format!("pushed_{pc}");
+        writeln!(out, "  %{status} = call i32 @uvm_aot_seq_push_bits(ptr %ctx, i32 {receiver}, i32 {kind}, i64 {bits})").unwrap();
+        crate::scalar::fast_status(out, &status, &status, &format!("pc_{}", pc + 1));
+        true
+    }
+
+    /// Element reads that can also open a record, with its register.
+    pub(super) fn records(&self) -> BTreeMap<usize, usize> {
+        self.elements.iter().filter(|(_, element)| element.lanes.is_none() && !element.optional)
+            .map(|(&pc, element)| (pc, element.destination)).collect()
+    }
+
+    /// The checked element read at `pc`. A success continues at the next PC.
+    pub(super) fn read_element(&self, out: &mut String, pc: usize, layout: Option<usize>) -> bool {
+        let Some(&Element { destination, receiver, index, unsigned, optional, lanes }) = self.elements.get(&pc) else { return false };
+        let want = lanes.map_or(layout.unwrap_or(0) as u32, |(_, kind, _)| OPEN_LANES | u32::from(kind));
+        let target = destination as u32 | if unsigned { OPEN_UNSIGNED } else { 0 } | if optional { OPEN_OPTIONAL } else { 0 };
+        let next = if want == 0 { format!("pc_{}", pc + 1) } else { format!("element_open_{pc}") };
+        writeln!(out, "  %element_at_{pc} = load i32, ptr %r{index}
+  %element_{pc} = call i32 @uvm_aot_seq_get_open(ptr %ctx, i32 {target}, i32 {receiver}, i32 %element_at_{pc}, i32 {want}, ptr %element)").unwrap();
+        crate::scalar::fast_status(out, &format!("element_{pc}"), &format!("element_{pc}"), &next);
+        if want == 0 { return true; }
+        writeln!(out, "element_open_{pc}:\n  %element_base_{pc} = load ptr, ptr %element").unwrap();
+        if let Some((list, _, length)) = lanes {
+            let window = &self.windows[list];
+            writeln!(out, "  %element_end_{pc} = getelementptr {{ ptr, i32 }}, ptr %element, i32 0, i32 1
+  %element_length_{pc} = load i32, ptr %element_end_{pc}
+  store ptr %element_base_{pc}, ptr %byte_base_{name}
+  store i1 true, ptr %byte_seen_{name}", name = window.name).unwrap();
+            for (_, slot) in window.limits.iter().chain(length.iter().flat_map(|&at| &self.windows[at].limits)) {
+                writeln!(out, "  store i32 %element_length_{pc}, ptr %byte_len_{slot}").unwrap();
+            }
+        } else {
+            writeln!(out, "  store ptr %element_base_{pc}, ptr %view_{destination}").unwrap();
+        }
+        writeln!(out, "  br label %pc_{}", pc + 1).unwrap();
+        true
+    }
+
     pub(super) fn entry(&self, out: &mut String) {
+        if !self.elements.is_empty() { writeln!(out, "  %element = alloca {{ ptr, i32 }}").unwrap(); }
         for window in &self.windows {
             let name = window.name;
             writeln!(out, "  %byte_base_{name} = alloca ptr\n  %byte_seen_{name} = alloca i1\n  store i1 false, ptr %byte_seen_{name}").unwrap();

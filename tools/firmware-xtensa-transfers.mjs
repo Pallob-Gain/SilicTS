@@ -89,11 +89,41 @@ function indirectTargets(insns) {
 	return state;
 }
 
+// LLVM moves the start of a hardware loop to the top of its block, over any
+// reload or copy that the register allocator placed there. Only a reload of the
+// loop count directly in front of the loop moves with it. The other instructions
+// then start the body, so they stand between the loop and the first transfer.
+// They are wrong if they define the count, or if a moved reload replaced
+// a value they use. This check cannot tell them from the rest of that code, so
+// it can also reject a valid loop.
+function losesCount(insns, loop) {
+	const [count] = insns[loop].operands;
+	let before = loop - 1;
+	while (/^_?nop(?:\.n)?$/.test(insns[before]?.op)) before--;
+	const source = insns[before], reload = /^l32i(?:\.n)?$/.test(source?.op) && source.operands[0] === count;
+	const slot = reload && source.operands.slice(1).join();
+	for (let i = loop + 1; i < insns.length && insns[i].at !== insns[loop].target; i++) {
+		const { op, operands } = insns[i], store = /^s(?:8|16|32|s)i/.test(op), jump = /^(?:b|j|loop|call)/.test(op);
+		if (reload ? operands.includes(count) || (store && operands.slice(1).join() === slot)
+			: !store && !jump && operands[0] === count) return true;
+		if (jump || returns.test(op)) break;
+	}
+	return false;
+}
+
+/** Whether a function has a hardware loop whose count LLVM may have replaced. */
+export function losesLoopCount(lines) {
+	const insns = parse(lines);
+	return insns.some(({ op }, i) => loopStart.test(op) && losesCount(insns, i));
+}
+
 // Check the hardware loops of one function and return their count. The loop
 // registers hold one loop, and any callee may replace them. So on every path
 // the last loop started before a loop's end must be that loop, with no call
-// in between. The first instruction of a loop must lie within one aligned
-// four-byte fetch. Without either condition the hardware runs wrong code.
+// in between. Only a fall into the end starts another pass. A loop without one
+// runs once, although its count says otherwise. The first instruction of a loop
+// must lie within one aligned four-byte fetch. Without one of these conditions
+// the hardware runs wrong code.
 export function checkHardwareLoops(lines, name) {
 	const insns = parse(lines), loops = insns.flatMap((ins, i) => ins.op.startsWith('loop') ? [i] : []);
 	if (!loops.length) return 0;
@@ -116,8 +146,9 @@ export function checkHardwareLoops(lines, name) {
 		const first = insns[loop + 1], end = insns.findIndex(ins => ins.at === insns[loop].target);
 		if (!first || end <= loop + 1) fail('has no body');
 		if (first.at % 4 + (first.op.endsWith('.n') ? 2 : 3) > 4) fail('starts across a fetch boundary');
+		if (losesCount(insns, loop)) fail('may lose its count');
 		const last = insns[end - 1];
-		if (returns.test(last.op) || last.op === 'j' || !active.has(end - 1)) continue;
+		if (returns.test(last.op) || last.op === 'j' || !active.has(end - 1)) fail('never starts another pass');
 		const state = active.get(end - 1);
 		if (last.op.startsWith('call') || last.op.startsWith('loop') || state.size !== 1 || !state.has(loop))
 			fail('loses its loop registers');

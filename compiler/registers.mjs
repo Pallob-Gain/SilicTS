@@ -30,6 +30,8 @@ import { fuseStringJoins } from './string-joins.mjs';
 import { foldRecordCopies, forwardOperands } from './scalar-copies.mjs';
 import { argumentSources, checkCopies, shareArgumentWindows } from './collection-keys.mjs';
 import { cellView } from './cells.mjs';
+import { checkOperands } from './checked-operands.mjs';
+import { dropUnreadStarts } from './unread-starts.mjs';
 
 export const MAX_REGISTERS = 256;
 export const MAX_VIRTUAL_REGISTERS = 65535;
@@ -1006,6 +1008,12 @@ export function orderEntryChecks(compiler, fn, arity, handlers) {
 export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGISTER_ALLOCATION !== '0', report = process.env.SILICTS_REGISTER_REPORT === '1' } = {}) {
 	const typed = typedVersion(compiler.packageVersion);
 	let info = typed || enabled ? information(compiler) : undefined;
+	if (typed) {
+		let dropped = false;
+		for (const fn of compiler.functions)
+			dropped = dropUnreadStarts(fn, compiler.constants, info.arity.get(fn.id) ?? 0, info.handlers.get(fn.id) ?? []) || dropped;
+		if (dropped) info = information(compiler);
+	}
 	const boundaries = typed && compiler.functions.map(fn => ({
 		code: fn.instructions,
 		boxes: markBoundaries(fn, compiler.constants, info.arity.get(fn.id) ?? 0, info.handlers.get(fn.id) ?? [], info.states),
@@ -1013,8 +1021,20 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 	// Use a single program-wide proof before renumbering any slots. The
 	// local pass alone sees call results as Dyn. Recompute if a scalar leaf
 	// was simplified because path-local aliases may sharpen its return.
+	const checkAll = proof => {
+		let changed = false;
+		for (const fn of compiler.functions) {
+			const n = info.arity.get(fn.id) ?? 0, handlers = info.handlers.get(fn.id) ?? [];
+			changed = checkOperands(compiler, fn, proof.registers[fn.id], n, handlers, boundaries[fn.id]) || changed;
+		}
+		return changed;
+	};
 	if (typed && !enabled) {
-		const proof = programTypes(compiler, { lowerOrdering });
+		let proof = programTypes(compiler, { lowerOrdering });
+		if (checkAll(proof)) {
+			info = information(compiler);
+			proof = programTypes(compiler, { lowerOrdering });
+		}
 		Object.assign(info, { machineReps: proof.registers, parameters: proof.parameters, results: proof.results, settled: proof.settled, cells: proof.cells });
 	}
 	if (typed && enabled) {
@@ -1024,6 +1044,7 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			proof = programTypes(compiler, { lowerOrdering });
 		};
 		if (lowerPrivateCompletions(compiler, proof, info)) reproof();
+		if (checkAll(proof)) reproof();
 		let held = false;
 		for (const fn of compiler.functions) held = holdLoopFields(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id]) || held;
 		if (held) reproof();

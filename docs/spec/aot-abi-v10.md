@@ -99,6 +99,26 @@ A fixed body can store one pending native operand of a join straight into its
 frame slot. The verifier must prove that this register only ever holds that
 scalar, so no old value needs a release.
 
+### Characters
+
+A fixed body reads one character without a runtime call. `uvm_str_at` serves
+an index and `charAt`, `uvm_str_code` serves `String.fromCharCode` with one
+integer of at most 32 bits, and `uvm_str_next` is one step of a text loop.
+`charCodeAt` reads its unit in place. An index is a UTF-16 position, so the
+first two need a text whose byte and unit counts are equal, or a unit below
+128. Every other input declines before a write, and the checked operation
+repeats the read. The checked operation also reports each trap.
+
+The result always fits inside of its slot. When the slot already holds one
+inline byte, only that byte and the hash change. Its charge is the same and
+it owns nothing. Every writer clears the unused inline bytes. All other old
+values go through the ordinary replacement above.
+
+A native scalar with a permanent frame slot is written there directly before
+a helper that needs the frame. The verifier must prove that the register only
+ever holds this scalar kind. Other slots use the setter, which releases an
+old owner.
+
 ### Results without a register
 
 A synchronous fixed body can end with
@@ -487,12 +507,20 @@ variable. These are all writers:
 | Writer | Why the type stays |
 | --- | --- |
 | `CELL` and `CELL_SET` in the interpreter and in their helpers | Every stored value takes part in the proof |
+| `CELL` without a value | Writes the verified type with a zero payload, see below |
 | Generated code | Writes only a native value of the verified type, and never the tag |
 | Thread start | Copies each captured variable into a new variable of the worker, with the same value and type, before the worker runs |
 | The collector and the final cleanup | Clear only variables that no code can reach any more |
 
 Two threads never share a variable. After the copy, each side reads and writes
 its own. A new writer must keep the type.
+
+`CELL` with source 65535 creates a variable that has no value yet. Its third
+operand is 0 or the verified register type of a Number, a Bool or a primitive.
+With a type, the variable starts as a zero of that type. The first native
+write changes only the payload, so a later general read still finds the type.
+The native lowering sets this operand from the verified cell type and accepts
+no other value. Packages always contain 0.
 
 The fixed emitter reads and writes the payload inline if the type is Number,
 Bool or a primitive of kind 1 through 9, and no access in the program can come
@@ -513,6 +541,16 @@ reach a function. If all of them have the same mask, generated code uses it
 without a test. Otherwise it selects a scratch word for a null mask. Closures
 and suspended bodies always test. A worker owns no states, so a function that a
 worker can enter keeps the helper, which traps there.
+
+### Checked values
+
+`UNBOX` compares the tag of an untyped register with one kind. Fixed code does
+this inline: it loads the tag, for a primitive also its kind, and then the
+payload. It writes the destination slot only if an operation can read the value
+there, and only if that slot never owns a reference. In every other case, and
+for a value of another kind, it calls `uvm_aot_unbox_scalar`. That helper
+reports the trap at the same position. A body with a mixed read that can
+continue in its strict copy always uses the helper.
 
 The runtime must republish slots whenever the arena changes. All current
 [helper contracts](../../aot/src/lib.rs) allow position reads and changes
@@ -549,7 +587,14 @@ invalidate it:
   that can run code. The checked path of an indexed list write closes them too,
   because it can append through an alias. Map, Set, cursor, cell and record
   operations keep the windows open: they store or drop references to lists, and
-  the owning register holds its own.
+  the owning register holds its own. Operators, conversions to text and property
+  reads keep them open too, because they run no application code.
+- A push or length write to another list keeps them open too. The planner proves
+  this only for a list that the function made itself, with `VALUE_OP` 212 or 219.
+  Every definition of the pushed register must lead back to such constructors
+  through moves, and none of them to the owner. If the owner can also hold a
+  value from elsewhere, only moves, accesses through the new list and `RETURN`
+  may read a register that holds it.
 
 The storage of a byte view never moves or changes size while a view of it is
 alive. Calls and writes through aliases therefore keep view windows open, and
@@ -562,7 +607,51 @@ position and charges one instruction. A miss runs the unchanged checked
 operation at its own PC, which reports traps and opens a closed window once. A
 declined window stays closed until the next operation that would close it. A hit
 leaves its operands in native locals only. If another checked operation reads
-one of them from the frame, that operation writes it back itself.
+one of them from the frame, that operation writes it back itself. An index or a
+stored or pushed value may come from a checked element read, as in
+`v[j + 1] = v[j]`.
+
+### Element reads
+
+```c
+typedef struct { uint8_t *address; uint32_t length; } OpenElement;
+int32_t uvm_aot_seq_get_open(Context *ctx, uint32_t destination, uint32_t receiver,
+                             uint32_t index, uint32_t want, OpenElement *out);
+```
+
+A `SEQ_GET` or `SEQ_AT` whose result is managed uses this helper if its index is a
+native `i32` or `u32`. Bit 31 of `destination` marks a `u32` and bit 30 a `SEQ_AT`,
+which never opens a view or a window. The helper stores the element in the
+destination register and reports the traps of the operation. The index does not
+reach the frame. If the register already refers to a record or list and the element
+has the same representation, only the reference changes. A text over a text also
+changes the string charge of the frame. A scalar over a scalar changes neither.
+`want` asks for what the following operations need from the element:
+
+- zero for nothing;
+- bit 31 and a lane kind for the window of a compact list, as in `a[i][j]`. The
+  window belongs to the destination register, and its rules are the ones above;
+- otherwise a layout and field count as for a [record view](#record-views), as in
+  `v[i].x`.
+
+`out` holds a null address and zero length if the element does not match. The
+later accesses then run their checked operations. A loop that replaces the owner
+of a list window only by such reads may keep the window, because each read opens
+it again without another call.
+
+### Pushes of native values
+
+```c
+int32_t uvm_aot_seq_push_bits(Context *ctx, uint32_t receiver, uint32_t kind, uint64_t bits);
+```
+
+A `SEQ_OP` push uses this helper if its value is a native local and no
+instruction reads the new length. `kind` is the machine kind of the value, with
+10 for a Number, and `bits` holds it as in the other scalar helpers. The helper
+collects, charges storage and reports traps like `SEQ_OP`, including the trap
+for a list of another kind. Neither the value nor the length reaches the frame.
+A function with a fused push and pop pair keeps `SEQ_OP`. The runtime has the
+helper with its other compact list operations.
 
 ### Checked integer conversions
 
@@ -935,8 +1024,13 @@ With `--hardware-loops on` the report and `firmware.json` also contain
 `hardwareLoops`, the hardware loops of each linked application function.
 The analysis follows the implicit branch at a loop end. It rejects a loop
 whose first instruction crosses a four-byte fetch, whose body can reach the
-end through a call or a write to the loop registers, or that is not
-recorded.
+end through a call or a write to the loop registers, whose end no path falls
+into, whose count may be overwritten, or that is not recorded. The builder may
+add a `nop` before a loop end and change the block order of the application
+assembly to place a loop body inside its range. After a new order it compares
+the control flow of the function before and after, instruction by instruction.
+A function whose loop count LLVM may overwrite is compiled with ordinary loops.
+See the [firmware guide](../firmware-guide.md).
 
 `linkedOffsets` lists resolved transfers relative to the linked body.
 The Xtensa analysis follows literal loads and register copies through
@@ -951,7 +1045,8 @@ call frequency or whether a guard can be removed.
 
 Before each body the emitter writes `; silicts-registers`, one character
 per register from the host verifier: a hexadecimal scalar or string tag,
-`r` for a checked record and `.` without a proof. The audit derives a
+`r` for a checked record and `.` without a proof. A second word has `n` for
+each register that the body keeps in a native local. The audit derives a
 reason for every helper call to review from its constant operands and these
 facts (`tools/firmware-gap-reasons.mjs`). `reasons` on a function and helper
 pair counts its IR calls by reason. `irReasons` totals the IR calls of the
@@ -962,9 +1057,12 @@ module by code:
 | `allocates` | It creates managed storage. |
 | `ownership` | It retains or releases a value proven to own storage. |
 | `traps` | It reports a trap or an application exception. |
-| `polls` | It is a bounded checkpoint, account or depth check. |
+| `polls` | It is a bounded checkpoint, account, storage allowance or depth check. |
+| `resolves` | It finds the storage of a proven record once for the inline accesses that follow. |
+| `checked-access` | It is the checked path behind an inline access, for a record that left its compact layout, or the one read whose value a loop reuses. |
+| `checked-number` | It checks a conversion or a divisor that no proof covers. |
 | `suspends` | It changes suspension, scheduling or resumption state. |
-| `frame` | It enters or leaves a frame, or publishes a proven scalar to one. |
+| `frame` | It enters or leaves a frame, or works on a proven scalar whose only copy is in one. |
 | `shared-state` | It moves a proven value through a captured cell or module slot. |
 | `runtime-structure` | It works on a Map, Set, iterator or date, which has no register fact. |
 | `open-target` | The call target is a value. |

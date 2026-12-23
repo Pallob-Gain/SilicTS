@@ -2,7 +2,7 @@
 use super::{verified_kind, writes, Analysis, BTreeMap, Constant, Function, Kind, Operation, Program};
 use std::fmt::Write;
 
-/// Argument temporaries of keyed operations. Every read of such a slot must
+/// Argument temporaries of keyed operations and character reads. Every read of such a slot must
 /// follow its own copy in the same straight-line window, so no other edge,
 /// including the exceptional edge of the operation, can observe the slot.
 /// Several operations may use one slot this way.
@@ -25,7 +25,7 @@ fn temporaries(f: &Function) -> Vec<bool> {
         crate::values::reads(block.operation, |reg| reads[reg] += 1);
     }
     for block in &f.blocks {
-        let Operation::Value { opcode: 55, b: 161..=164 | 168..=170, c, .. } = block.operation else { continue };
+        let Operation::Value { opcode: 55, b: 66 | 161..=164 | 168..=170, c, .. } = block.operation else { continue };
         let (first, count, pc) = (c & 0xffff, c >> 16, block.pc);
         if pc < count || first + count > f.registers || target[pc + 1 - count..=pc].contains(&true) { continue; }
         for at in 1..count {
@@ -78,6 +78,27 @@ pub(super) fn plan(
     let temporary = temporaries(function);
     keys.retain(|_, key| temporary[*key]);
     keys
+}
+
+/// Indices of character reads that nothing but the read consumes. The direct
+/// path uses the native local and only the checked one writes the frame.
+pub(super) fn unit_indices(function: &Function, analysis: &Analysis) -> BTreeMap<usize, usize> {
+    let mut indices = BTreeMap::new();
+    if function.is_async || function.is_generator || analysis.suspends { return indices; }
+    for block in function.blocks.iter().skip(1) {
+        let Some(super::strings::Read::Unit { index, .. }) = super::strings::read(function, block.operation) else { continue };
+        if index >= function.arity && analysis.kinds[index] == Kind::Primitive(6)
+            && analysis.pure[block.pc - 1] && writes(function.blocks[block.pc - 1].operation)[0] == Some(index)
+            && analysis.dirty_at[block.pc].contains(&index)
+        {
+            indices.insert(block.pc, index);
+        }
+    }
+    if !indices.is_empty() {
+        let temporary = temporaries(function);
+        indices.retain(|_, index| temporary[*index]);
+    }
+    indices
 }
 
 /// A verified argument copy that only the immediately following mutation

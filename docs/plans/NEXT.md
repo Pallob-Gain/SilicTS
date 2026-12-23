@@ -30,8 +30,23 @@ a fix pass before it merges into `dev_claude`.
 | `claude/ng-state` | NG10 | Merged: scalar UI states are read and written inline |
 | `claude/ng-collector` | NG10 | Merged: one points-to proof replaces the whole-program collector proofs |
 | `claude/ng-leftovers` | NG10 | Merged: audit reasons, key sort, station-only Wi-Fi, flash lists and hardware loops as options |
-| `claude/ng-hwloops` | NG1 | In review: contiguous hardware loops. The option stays off until a board arm confirms it |
-| `claude/ng-language` | N1 | In work: numbers in JavaScript modules, destructured Map entries, mixed unions, numeric SSR children |
+| `claude/ng-hwloops` | NG1 | Merged: contiguous hardware loops, off by default |
+| `claude/ng-text` | NG5 | Merged: characters and text loops without runtime calls, integer sine |
+| `claude/ng-features` | NG10 | Merged: firmware feature selections that did not compile |
+| `claude/ng-lists`, `claude/ng-fields` | NG2, NG6, NG7 | In `claude/ng-strings`: lists as parameters, class fields and shared variables. Review and fixes open |
+| `claude/ng-language` | N1 | In `claude/ng-strings`: JavaScript numbers, Map entries, mixed unions, numeric SSR children. Reviewed and fixed |
+| `claude/ng-patterns` | N1 | In `claude/ng-strings`: exact kinds of literals and destructured built-in values. Fixes open |
+| `claude/ng-rows` | NG2, NG7, NG10 | In `claude/ng-strings`: lists of records and optional values, `push`, `splice` without a count, scalar copies in functions that suspend |
+| `claude/ng-strings` | NG5, NG7 | The combined tree. It adds short string searches and the in-place check of untyped numbers. It merges into `claude/integrate`, then `dev_claude` |
+
+**Ordinary code was slow.** The pinned suites keep every list and object inside one
+function. There the compiler proves the most. In the board simulator the same loops
+cost 50 to 500 times more when a list is a parameter, state is a class field or a
+variable is shared by a module: 4,535 cycles per element for `for (const x of list)`
+against 8 in the suite. The last branches above close most of this gap: the geometric
+mean of 33 such loops falls to 0.094 of the earlier value
+([table](changes.md#ordinary-code-in-the-board-simulator-2026-12-22)).
+`examples/benchmark/functions.ts` with its C++ port measures it on the board.
 
 The old-format inventory is the local file `out/claude/analysis/old-formats.json`. Board
 policy versions 1 to 3, JSON schema versions, native binding versions and the external

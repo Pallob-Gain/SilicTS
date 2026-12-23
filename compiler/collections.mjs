@@ -335,9 +335,12 @@ export class CollectionLanguage {
 			return result;
 		}
 		const input=args[0]?fn.expression(args[0]):this.lib.undefined(fn,node);
-		let helper=this.helpers.get(`construct_${kind}`);
+		// A JavaScript copy of machine numbers stores binary64 values.
+		const machine=this.compiler.machine,copies=machine?.report.scriptCopies.get(node)??[],form=['construct',kind,...copies.map(from=>from??'')].join('_');
+		const copied=(fn,value,from)=>from&&from!=='f64'?machine.convertMember(fn,node,value,from,'f64','optional'):value;
+		let helper=this.helpers.get(form);
 		if(!helper){
-			helper=this.compiler.makeFunction(`__construct_${kind}`);this.helpers.set(`construct_${kind}`,helper);
+			helper=this.compiler.makeFunction(`__${form}`);this.helpers.set(form,helper);
 			const source=helper.register(node);this.compiler.callables.push({fn:helper.id,arity:1});
 			const result=this.op(helper,kind==='map'?COLLECTION.MAP_NEW:COLLECTION.SET_NEW,[],node);
 			const nil=this.lib.op(helper,VALUE.NULLISH,[source],node,false),present=helper.emit(OP.JUMP_FALSE,nil);helper.emit(OP.RETURN,result);helper.patch(present);
@@ -346,8 +349,8 @@ export class CollectionLanguage {
 				if(kind==='map'){
 					this.op(helper,COLLECTION.REQUIRE_ENTRY,[value],node);
 					const key=this.lib.get(helper,value,helper.loadConstant(0,node),node),entry=this.lib.get(helper,value,helper.loadConstant(1,node),node);
-					this.op(helper,COLLECTION.MAP_SET,[result,key,entry],node);
-				}else this.op(helper,COLLECTION.SET_ADD,[result,value],node);
+					this.op(helper,COLLECTION.MAP_SET,[result,copied(helper,key,copies[0]),copied(helper,entry,copies[1])],node);
+				}else this.op(helper,COLLECTION.SET_ADD,[result,copied(helper,value,copies[0])],node);
 			});
 			helper.emit(OP.RETURN,result);
 		}
@@ -442,9 +445,13 @@ export class CollectionLanguage {
 			const value=this.advanceValue(fn,iterator,step);
 			return node.name.text==='value'?value:this.op(fn,COLLECTION.CURSOR_DONE,[iterator],node);
 		}
-		const kind=this.kind(this.compiler.checker.getTypeAtLocation(node.expression));if(!kind||kind==='protocol')return;
-		if(node.name.text==='size'&&kind!=='iterator')return this.op(fn,kind==='map'?COLLECTION.MAP_SIZE:COLLECTION.SET_SIZE,[fn.expression(node.expression)],node);
-		if(kind==='iterator'&&node.name.text!=='next')fn.fail(node,iteratorSteps);
+		return this.member(fn,this.compiler.checker.getTypeAtLocation(node.expression),node.name.text,node,()=>fn.expression(node.expression));
+	}
+	// A pattern has evaluated the collection already, so read() supplies it.
+	member(fn,type,name,node,read){
+		const kind=this.kind(type);if(!kind||kind==='protocol')return;
+		if(name==='size'&&kind!=='iterator')return this.op(fn,kind==='map'?COLLECTION.MAP_SIZE:COLLECTION.SET_SIZE,[read()],node);
+		if(kind==='iterator'&&name!=='next')fn.fail(node,iteratorSteps);
 		fn.fail(node,'Collection methods require a direct call; only Map/Set size is a readable property');
 	}
 	call(fn,node){

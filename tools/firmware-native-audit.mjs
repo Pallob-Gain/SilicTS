@@ -50,7 +50,7 @@ function describe(name) {
 
 function collectIr(llvm) {
 	const bodies = {}, helpers = {};
-	let body, facts, pc;
+	let body, facts, locals, label, pc;
 	function reference(owner, name) {
 		const item = helpers[name] ??= describe(name);
 		if (owner.scalar && (item.stage || item.kind === 'boundary'))
@@ -60,14 +60,14 @@ function collectIr(llvm) {
 	// Record why the call remains. A call without a reason keeps the pair open.
 	function explain(site, name, args) {
 		if (!helpers[name].stage) return;
-		const reason = gapReason(name, args, facts);
+		const reason = gapReason(name, args, facts, locals, label);
 		if (!reason) { site.unexplained = (site.unexplained ?? 0) + 1; return; }
 		(site.reasons ??= {})[reason] = (site.reasons[reason] ?? 0) + 1;
 	}
 	for (const raw of llvm.split('\n')) {
-		if (/^\}/.test(raw)) { body = facts = undefined; continue; }
-		const registers = /^; silicts-registers (\S*)\s*$/.exec(raw);
-		if (registers) { facts = registers[1]; continue; }
+		if (/^\}/.test(raw)) { body = facts = locals = label = undefined; continue; }
+		const registers = /^; silicts-registers (\S*)(?: (\S*))?\s*$/.exec(raw);
+		if (registers) { [, facts, locals] = registers; continue; }
 		const header = /^define\b[^@]*@([\w.$-]+)\(/.exec(raw);
 		if (header) {
 			const match = generated.exec(header[1]);
@@ -82,6 +82,7 @@ function collectIr(llvm) {
 			continue;
 		}
 		if (!body) continue;
+		label = /^([\w.$-]+):/.exec(raw)?.[1] ?? label;
 		const marker = /^(?:pc_(\d+):|\s*; silicts-pc (\d+)\s*$)/.exec(raw);
 		if (marker) pc = Number(marker[1] ?? marker[2]);
 		if (/^(?:entry|invalid_resume|invalid_fallthrough|primitive_reload_trap|guard_fallback):|^\s*; silicts-internal\s*$/.test(raw))
@@ -116,6 +117,7 @@ function collectIr(llvm) {
 		const site = reference(owner, name);
 		site.linkedOffsets.push(offset);
 		// Inlined shared code brings calls that the module does not show.
+		label = undefined;
 		if (!site.pcs.length && !site.reasons && !site.unexplained) explain(site, name, []);
 	} };
 }

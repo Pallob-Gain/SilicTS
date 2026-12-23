@@ -1,5 +1,6 @@
 // SilicTS compile-time sound-subset validation. Project license not selected.
 import ts from 'typescript';
+import { contextualType } from './contextual-types.mjs';
 import { mixedBigIntOrder } from './bigint-comparisons.mjs';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { SoundTypes } from './sound-types.mjs';
@@ -10,6 +11,7 @@ import { checkNumericBindings } from './numeric-inference.mjs';
 import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
 import { isProjectedCatchBinding } from './exception-types.mjs';
 import { presentType } from './optional-types.mjs';
+import { isCreatedField } from './script-numbers.mjs';
 
 export const SOUND_CODES = Object.freeze({
 	any: 98001, assignment: 98002, assertion: 98003, narrowing: 98004, void: 98005,
@@ -19,6 +21,8 @@ export const SOUND_CODES = Object.freeze({
 const hasModifier = (node, kind) => node?.modifiers?.some(item => item.kind === kind) ?? false;
 const isWrite = node => ts.isBinaryExpression(node) && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
 const unparen = node => { while (node && ts.isParenthesizedExpression(node)) node = node.expression; return node; };
+const isFieldStore = node => isWrite(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+	ts.isPropertyAccessExpression(node.left) && node.left.expression.kind === ts.SyntaxKind.ThisKeyword;
 const isFunction = node => ts.isFunctionLike(node) && !ts.isCallSignatureDeclaration(node) && !ts.isConstructSignatureDeclaration(node);
 const functionOwner = node => { for (let parent = node.parent; parent; parent = parent.parent) if (isFunction(parent)) return parent; };
 const nameOf = node => node && (ts.isIdentifier(node) || ts.isStringLiteral(node) || ts.isNumericLiteral(node) || ts.isPrivateIdentifier(node)) ? node.text : undefined;
@@ -67,7 +71,13 @@ export function previewMachineTypes(program, options = {}) {
 }
 
 class SoundValidator {
-	constructor(program, options, checker = program.getTypeChecker()) {
+	constructor(program, options, checker = options.machineReport?.checker ?? program.getTypeChecker()) {
+		// Each checker merges the global declarations into its own symbols.
+		if (options.trustedIntrinsics && checker !== program.getTypeChecker()) options = { ...options,
+			trustedIntrinsics: new Map([...options.trustedIntrinsics].map(([symbol, entry]) => {
+				const name = symbol.declarations?.find(item => item.name)?.name;
+				return [name && checker.getSymbolAtLocation(name) || symbol, entry];
+			})) };
 		this.program = program; this.checker = checker; this.options = options;
 		this.types = new SoundTypes(this.checker, options);
 		const errorSymbol=[...(options.trustedIntrinsics?.keys() ?? [])].find(symbol=>symbol.name==='Error' && symbol.declarations?.some(node=>ts.isInterfaceDeclaration(node)));
@@ -289,6 +299,20 @@ class SoundValidator {
 		}
 		this.error(node, SOUND_CODES.unsupported, 'This machine numeric conversion or constant requires runtime support that is not available yet');
 	}
+	// { ...(on ? { a: 1 } : {}), b: 2 }: TypeScript expects b in the inner
+	// literals, too. The check of the outer literal covers their fields.
+	isSpread(node) {
+		let { parent } = node;
+		while (ts.isParenthesizedExpression(parent) || ts.isConditionalExpression(parent) || ts.isBinaryExpression(parent)) ({ parent } = parent);
+		return ts.isSpreadAssignment(parent);
+	}
+	// const [a] = [...list, 1]: TypeScript gives such a slot no type.
+	readsSpread(node) {
+		let declaration = this.checker.getSymbolAtLocation(node)?.valueDeclaration;
+		while (declaration && ts.isBindingElement(declaration)) declaration = declaration.parent.parent;
+		const source = declaration?.initializer && ts.isBindingPattern(declaration.name) && ts.skipParentheses(declaration.initializer);
+		return !!source && ts.isArrayLiteralExpression(source) && source.elements.some(ts.isSpreadElement);
+	}
 	visit(node) {
 		const parent = node.parent;
 		if (this.options.numerics === 'machine') this.pendingNumericApi(node);
@@ -304,8 +328,9 @@ class SoundValidator {
 			if (isFunction(node)) this.checkDeclarationContract(node);
 			return;
 		}
-		if (ts.isExpressionNode(node) && !this.isDeclarationName(node) && this.typeAt(node).kind === 'any' && !(ts.isYieldExpression(node) && ts.isExpressionStatement(node.parent)))
-			this.error(node, SOUND_CODES.any, 'Inferred any is not supported; declare a concrete type or an explicit union');
+		if (ts.isExpressionNode(node) && !this.isDeclarationName(node) && this.typeAt(node).kind === 'any' && !this.untypedTarget(node) && !(ts.isYieldExpression(node) && ts.isExpressionStatement(node.parent)))
+			this.error(node, SOUND_CODES.any, this.readsSpread(node) ? 'A pattern cannot read a position after a spread. Store the new list in a variable first, for example const list = [...items]' :
+				'Inferred any is not supported; declare a concrete type or an explicit union');
 		if(ts.isExpressionNode(node) && !this.isDeclarationName(node) && !(ts.isYieldExpression(node) && ts.isExpressionStatement(parent))){const issue=this.types.unknownValue(this.types.expression(node));if(issue)this.error(node,SOUND_CODES.unknown,'Unresolved executable type ('+issue+'): unknown is not supported; provide a concrete type, a resolved generic or an explicit union');}
 		if((ts.isVariableDeclaration(node)||ts.isPropertyDeclaration(node)||ts.isParameter(node)) && node.name){const issue=this.types.unknownValue(this.typeAt(node.name));if(issue)this.error(node.name,SOUND_CODES.unknown,'Unresolved binding type ('+issue+'): unknown is not supported; provide a concrete type, a resolved generic or an explicit union');}
 		if ((ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node) || ts.isParameter(node)) && node.exclamationToken && !isProjectedCatchBinding(node))
@@ -319,7 +344,14 @@ class SoundValidator {
 			if (this.types.needsReceiver(property?.declaration)) this.error(node, SOUND_CODES.receiver, 'A this-using method cannot be destructured; wrap the receiver call in an arrow');
 		}
 		if(ts.isBindingElement(node)&&node.dotDotDotToken&&ts.isObjectBindingPattern(node.parent)&&(!node.parent.parent.initializer||!this.plainRecord(node.parent.parent.initializer)))this.error(node,SOUND_CODES.unsupported,'Object rest needs a proven plain-record source; copy explicit fields for prototype-bearing values');
-		if (ts.isBindingElement(node) && node.initializer) this.compare(node.initializer, this.typeAt(node.name), node.initializer, 'Destructuring default');
+		if (ts.isBindingElement(node) && node.initializer) {
+			// A numeric binding is a slot of its own. The numeric pass joins the
+			// width of the item with the width of its default.
+			const scalar = type => ['native', 'number', 'undefined'].includes(type.kind) || type.kind === 'union' && type.items.every(scalar);
+			const target = this.typeAt(node.name);
+			if (!this.options.machineReport?.bindings?.has(node) || !scalar(target) || !scalar(this.types.expression(node.initializer)))
+				this.compare(node.initializer, target, node.initializer, 'Destructuring default');
+		}
 		if (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) this.checkAssertion(node);
 		if (ts.isSpreadAssignment(node) && !this.plainRecord(node.expression)) this.error(node,SOUND_CODES.unsupported,'Object spread requires a proven plain record with own data fields; copy explicit fields when the source may have prototype members or accessors');
 		if (ts.isSatisfiesExpression(node)) this.compare(node.expression, this.types.type(this.checker.getTypeFromTypeNode(node.type)), node, 'satisfies');
@@ -332,13 +364,13 @@ class SoundValidator {
 		if (ts.isObjectLiteralExpression(node)) for(const property of node.properties) if(property.name && ts.isComputedPropertyName(property.name)) { const key=this.checker.getTypeAtLocation(property.name.expression); if(!(key.flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral | ts.TypeFlags.UniqueESSymbol))) this.error(property.name,SOUND_CODES.unsupported,'Computed object keys require a known literal key; use an explicitly typed dictionary for dynamic keys'); }
 		if (ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)) {
 			const inferredBinding=ts.isVariableDeclaration(node.parent)&&ts.isBindingPattern(node.parent.name)&&!node.parent.type;
-			const contextual = inferredBinding || ts.isYieldExpression(node.parent) && node.parent.asteriskToken ? undefined : this.checker.getContextualType(node);
+			const contextual = inferredBinding || this.isSpread(node) || ts.isYieldExpression(node.parent) && node.parent.asteriskToken ? undefined : contextualType(this.checker, node);
 			// checkCall already compared this literal with the instantiated
 			// Set<T> parameter. TS's original contextual Iterable<number>
 			// predates the constructor's machine-width projection.
 			// A fully resolved numeric pattern checks each copy in
 			// checkWriteTarget. Its TS context can erase the original widths.
-			if (contextual && !this.options.machineReport?.inferredSets?.has(node.parent) &&
+			if (contextual && !this.options.machineReport?.inferredSets?.has(node.parent) && !this.inferredLiteral(node) &&
 				!this.options.machineReport?.patternLiterals?.has(node) &&
 				// The SDK's generic A is inferred from the caller. Compare a fresh
 				// Function.apply list with each actual callee slot in checkCall.
@@ -347,7 +379,7 @@ class SoundValidator {
 				const worker = ts.isObjectLiteralExpression(node) && this.types.inferredWorker(owner);
 				const exact = worker && worker.target.type === contextual ? worker.value :
 					this.options.machineReport && ts.isObjectLiteralExpression(node) &&
-					(contextual.flags & ts.TypeFlags.Any) ? this.arrayPushLiteral(node) : undefined;
+					(this.checker.getContextualType(node)?.flags & ts.TypeFlags.Any) ? this.arrayPushLiteral(node) : undefined;
 				this.compare(node, exact ?? this.types.type(contextual), node, 'Literal');
 			}
 		}
@@ -355,7 +387,7 @@ class SoundValidator {
 			const contextual = this.checker.getContextualType(node.expression);
 			if (contextual) this.compare(node.expression, this.types.type(contextual), node.expression, 'JSX property');
 		}
-		if (ts.isArrayLiteralExpression(node) && node.elements.some(ts.isOmittedExpression))
+		if (ts.isArrayLiteralExpression(node) && node.elements.some(ts.isOmittedExpression) && !ts.isAssignmentTarget(node))
 			this.error(node, SOUND_CODES.holes, 'Sparse array literals are forbidden; initialize every element');
 		if (ts.isDeleteExpression(node) && ts.isElementAccessExpression(node.expression) && this.isArray(node.expression.expression))
 			this.error(node, SOUND_CODES.holes, 'Deleting an array element creates a hole; use splice instead');
@@ -554,6 +586,9 @@ class SoundValidator {
 			if (issue) this.error(target, SOUND_CODES.assignment, context + ': ' + issue);
 			return;
 		}
+		// [[key]] = map throws if the map is empty, before it writes key.
+		if (array && source.kind === 'union')
+			source = this.types.union(source.items.filter(item => item.kind !== 'undefined' && item.kind !== 'null'));
 		const elements = array ? target.elements : target.properties;
 		for (const [index, element] of elements.entries()) {
 			if (ts.isOmittedExpression(element)) continue;
@@ -599,7 +634,17 @@ class SoundValidator {
 			if(issue)this.error(expression,SOUND_CODES.assignment,'Automatic iterator call: '+issue);
 		}
 	}
+	// JavaScript declares "let value;" without a type. TypeScript follows the
+	// assigned types, so each read has one and each store accepts any.
+	untypedTarget(node) {
+		if (!(node.flags & ts.NodeFlags.JavaScriptFile) || !ts.isIdentifier(node) || !ts.isBinaryExpression(node.parent) ||
+			node.parent.left !== node || node.parent.operatorToken.kind !== ts.SyntaxKind.EqualsToken) return false;
+		const declaration = this.types.symbol(node)?.valueDeclaration;
+		return !!declaration && ts.isVariableDeclaration(declaration) && !declaration.initializer && !ts.getJSDocType(declaration) &&
+			ts.isVariableStatement(declaration.parent.parent);
+	}
 	checkAssignment(node) {
+		if (this.untypedTarget(node.left)) return;
 		const op = node.operatorToken.kind;
 		const logical = op === ts.SyntaxKind.AmpersandAmpersandEqualsToken || op === ts.SyntaxKind.BarBarEqualsToken || op === ts.SyntaxKind.QuestionQuestionEqualsToken;
 		// Widening the read view cannot change the variable, array slot or
@@ -627,7 +672,7 @@ class SoundValidator {
 			const concat = this.options.machineReport && op === ts.SyntaxKind.PlusEqualsToken && left.kind === 'string' &&
 				(this.checker.getTypeAtLocation(node.left).flags & ts.TypeFlags.StringLike) &&
 				(this.checker.getTypeAtLocation(node).flags & ts.TypeFlags.StringLike);
-			if (!concat && !this.options.machineReport?.operations?.has(node) && (left.kind === 'native' || right.kind === 'native') && (left.kind !== right.kind || left.name !== right.name) && !(left.kind === 'native' && this.types.nativeLiteral(node.right, left.name)))
+			if (!concat && !this.options.machineReport?.operations?.has(node) && !this.options.machineReport?.scriptUpdates.has(node) && (left.kind === 'native' || right.kind === 'native') && (left.kind !== right.kind || left.name !== right.name) && !(left.kind === 'native' && this.types.nativeLiteral(node.right, left.name)))
 				this.error(node, SOUND_CODES.assignment, 'Compound arithmetic requires the same native numeric kind; convert explicitly');
 		}
 		if (ts.isPropertyAccessExpression(node.left) && node.left.name.text === 'length' && this.isArray(node.left.expression)) {
@@ -679,12 +724,29 @@ class SoundValidator {
 		this.error(node, SOUND_CODES.assignment, 'Native arithmetic requires matching numeric kinds or a representable numeric literal; convert ordinary number values explicitly');
 	}
 	isArray(node) { return ['array', 'tuple'].includes(this.types.expression(node).kind); }
+	// The numeric pass takes the type arguments of these calls from the
+	// literal itself. The original context still shows the widened number.
+	inferredLiteral(node) {
+		const { exactCalls, structuredCalls } = this.options.machineReport ?? {};
+		for (let { parent } = node; exactCalls && parent; { parent } = parent) {
+			if (ts.isCallExpression(parent) || ts.isNewExpression(parent)) return exactCalls.has(parent);
+			if (ts.isReturnStatement(parent) || ts.isArrowFunction(parent)) {
+				const owner = ts.findAncestor(parent, ts.isFunctionLike);
+				return !owner.type && ts.isCallExpression(owner.parent) && structuredCalls.has(owner.parent);
+			}
+			if (!ts.isParenthesizedExpression(parent) && !ts.isArrayLiteralExpression(parent) && !ts.isObjectLiteralExpression(parent) &&
+				!ts.isPropertyAssignment(parent) && !ts.isConditionalExpression(parent) && !ts.isAsExpression(parent) && !ts.isNonNullExpression(parent) &&
+				!(ts.isBinaryExpression(parent) && ['??', '||', '&&'].includes(ts.tokenToString(parent.operatorToken.kind)))) return false;
+		}
+		return false;
+	}
 	expectedReturn(owner) {
 		if (!owner) return;
 		const worker = this.types.inferredWorker(owner);
 		if (worker) return worker.value;
 		const source = !owner.type && this.options.machineReport?.adapters?.get(owner)?.output.from;
 		if (source) return source === 'f64' ? { kind: 'number' } : { kind: 'native', name: source };
+		if (this.options.machineReport?.scriptCalls?.has(owner.parent) && owner.parent.arguments[0] === owner) return { kind: 'number' };
 		// A contextual () => void discards the computed result. In
 		// particular, TypeScript infers number for () => counter.value++
 		// even when the increment and write-back are exact machine words.
@@ -728,7 +790,12 @@ class SoundValidator {
 				const choices = nonNull.types.flatMap(type => type.getCallSignatures());
 				if (choices.length === 1) signature = choices[0];
 			}
-			if (signature) { let returned=this.checker.getReturnTypeOfSignature(signature);if(hasModifier(owner,ts.SyntaxKind.AsyncKeyword))returned=this.checker.getPromisedTypeOfPromise(returned) ?? returned;return this.types.type(returned,bindings); }
+			if (signature) {
+				const returned = this.checker.getReturnTypeOfSignature(signature);
+				if (!hasModifier(owner, ts.SyntaxKind.AsyncKeyword)) return this.types.type(returned, bindings);
+				// The type parameter of map(async () => value) holds the promise.
+				return this.types.promiseValue(this.types.type(this.checker.getPromisedTypeOfPromise(returned) ?? returned, bindings));
+			}
 		}
 		const signature = this.checker.getSignatureFromDeclaration(owner);
 		if (!signature) return;
@@ -922,7 +989,9 @@ class SoundValidator {
 					});
 					else if (!declaration?.dotDotDotToken) this.error(argument, SOUND_CODES.unsupported, 'A spread call needs a tuple or a matching rest parameter');
 					else { const issue = this.types.assignable(this.types.spreadItem(argument, this.types.element(source)), target); if (issue) this.error(argument, SOUND_CODES.assignment, 'Spread argument: ' + issue); }
-				} else if (!this.options.machineReport?.adapters?.has(ts.skipParentheses(argument))) {
+				} else if (!this.options.machineReport?.adapters?.has(ts.skipParentheses(argument)) &&
+					// The numeric pass converts the binary64 slots of this callback or copy.
+					!(index === 0 && (this.options.machineReport?.scriptCalls?.has(node) || this.options.machineReport?.scriptCopies?.has(node)))) {
 					this.compare(argument, target, argument, 'Argument');
 				}
 			}
@@ -1090,21 +1159,29 @@ class SoundValidator {
 		for (const parameter of constructor.parameters) if (parameter.modifiers?.some(modifier =>
 			[ts.SyntaxKind.PublicKeyword, ts.SyntaxKind.PrivateKeyword, ts.SyntaxKind.ProtectedKeyword, ts.SyntaxKind.ReadonlyKeyword].includes(modifier.kind))) initialized.add(nameOf(parameter.name));
 		const incomplete = current => [...required].some(name => !current.has(name));
+		const created = new Set(fields.filter(isCreatedField).map(field => nameOf(field.name)));
+		const store = (expression, current) => {
+			// this.a = this.b = 0 writes b first.
+			const chained = unparen(expression.right);
+			if (isFieldStore(chained)) store(chained, current);
+			else if(!(ts.isArrowFunction(chained) && this.memberSymbol(expression.left)?.valueDeclaration && ts.isPropertyDeclaration(this.memberSymbol(expression.left).valueDeclaration))) this.checkConstructorExpression(expression.right, current, incomplete);
+			for(const member of this.memberSymbol(expression.left)?.declarations ?? []) if(ts.isSetAccessorDeclaration(member) && member.body) this.checkConstructorExpression(member.body,current,incomplete);
+			current.add(expression.left.name.text);
+		};
 		const sequence = (statements, current) => {
 			for (const statement of statements) {
 				if (ts.isIfStatement(statement)) {
 					this.checkConstructorExpression(statement.expression, current, incomplete);
 					const left = sequence(ts.isBlock(statement.thenStatement) ? statement.thenStatement.statements : [statement.thenStatement], new Set(current));
 					const right = statement.elseStatement ? sequence(ts.isBlock(statement.elseStatement) ? statement.elseStatement.statements : [statement.elseStatement], new Set(current)) : current;
+					// Every instance has one layout, so both branches create the fields in one order.
+					const order = names => [...names].filter(name => created.has(name) && !current.has(name) && left.has(name) && right.has(name)).join();
+					if (order(left) !== order(right)) this.error(statement, SOUND_CODES.initialization, 'Both branches must create the fields in the same order');
 					current = new Set([...left].filter(name => right.has(name))); continue;
 				}
 				const expression = ts.isExpressionStatement(statement) ? statement.expression : undefined;
-				if (expression && isWrite(expression) && expression.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-					ts.isPropertyAccessExpression(expression.left) && expression.left.expression.kind === ts.SyntaxKind.ThisKeyword) {
-					if(!(ts.isArrowFunction(unparen(expression.right)) && this.memberSymbol(expression.left)?.valueDeclaration && ts.isPropertyDeclaration(this.memberSymbol(expression.left).valueDeclaration))) this.checkConstructorExpression(expression.right, current, incomplete);
-					for(const member of this.memberSymbol(expression.left)?.declarations ?? []) if(ts.isSetAccessorDeclaration(member) && member.body) this.checkConstructorExpression(member.body,current,incomplete);
-					current.add(expression.left.name.text);
-				} else this.checkConstructorExpression(statement, current, incomplete);
+				if (expression && isFieldStore(expression)) store(expression, current);
+				else this.checkConstructorExpression(statement, current, incomplete);
 			}
 			return current;
 		};
@@ -1117,8 +1194,11 @@ class SoundValidator {
 			if (child.kind !== ts.SyntaxKind.ThisKeyword) return;
 			if(functionOwner(child)!==functionOwner(node)) this.error(child,SOUND_CODES.initialization,'A constructor callback may not capture this before derived construction completes; store the closure in an own data field without invoking it');
 			if(ts.isVariableDeclaration(child.parent) || (ts.isReturnStatement(child.parent) || ts.isArrowFunction(child.parent) && child.parent.body===child) && !ts.isConstructorDeclaration(functionOwner(child)))this.error(child,SOUND_CODES.initialization,'Constructor initialization may not publish a receiver alias before derived construction completes');
-			if (incomplete(initialized)) this.error(child, SOUND_CODES.initialization, 'Initialize every instance field before using or escaping this');
 			const access = child.parent, call = access?.parent;
+			// A read of a data field that already has its value shows nothing else.
+			const field = ts.isPropertyAccessExpression(access) && !(ts.isCallExpression(call) && call.expression === access) ? this.memberSymbol(access)?.valueDeclaration : undefined;
+			const stored = field && ts.isPropertyDeclaration(field) && (initialized.has(nameOf(field.name)) || field.parent !== ts.findAncestor(child, ts.isClassLike));
+			if (incomplete(initialized) && !stored) this.error(child, SOUND_CODES.initialization, 'Initialize every instance field before using or escaping this');
 			if (ts.isCallExpression(access) && access.arguments.includes(child) || ts.isNewExpression(access) && access.arguments?.includes(child)) this.error(child,SOUND_CODES.initialization,'A constructor may not publish this to an unverified callback before derived construction completes');
 			if (isWrite(access) && access.right === child && !(ts.isPropertyAccessExpression(access.left) && access.left.expression.kind===ts.SyntaxKind.ThisKeyword)) this.error(child,SOUND_CODES.initialization,'A constructor may not publish this before derived construction completes');
 			if (ts.isPropertyAccessExpression(access) || ts.isElementAccessExpression(access)) {
@@ -1257,7 +1337,8 @@ class SoundValidator {
 	}
 	checkDirectTdz(node) {
 		const declaration = this.types.symbol(node)?.valueDeclaration;
-		if (!declaration || !ts.isVariableDeclaration(declaration) || !(declaration.parent.flags & ts.NodeFlags.BlockScoped)) return;
+		if (!declaration || !ts.isVariableDeclaration(declaration) || isProjectedCatchBinding(declaration) ||
+			!(declaration.parent.flags & ts.NodeFlags.BlockScoped)) return;
 		if (node.getSourceFile() !== declaration.getSourceFile() || functionOwner(node) !== functionOwner(declaration)) return;
 		if (node.getStart() < declaration.getEnd() && !this.insideNestedFunction(node, declaration))
 			this.error(node, SOUND_CODES.initialization, 'Read before initialization; move this access after the declaration');

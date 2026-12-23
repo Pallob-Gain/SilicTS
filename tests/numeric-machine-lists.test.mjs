@@ -33,7 +33,7 @@ test('UVM40 dense numeric arrays preserve element kinds across aliases, loops an
 		}
 		list_${k}();`).join('\n');
 	const { binary, sourceMap } = compileSourceArtifact(cases + `
-		function consume(items:u8[]) { return items.length; }
+		function consume(items:u8[]) { return items.join().length; }
 		function escapeAlias() {
 			const items:u8[] = [];
 			const alias = items;

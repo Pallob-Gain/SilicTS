@@ -1486,19 +1486,149 @@ impl Machine<'_> {
         Ok(address)
     }
 
+    /// SEQ_GET whose index never reaches the frame. See `uvm_aot_seq_get_open`.
+    pub(super) fn open_element(
+        &mut self, destination: usize, receiver: usize, (index, optional): (i64, bool), want: u32,
+        out: &mut aot::OpenElement,
+    ) -> i32 {
+        if let Some(opened) = self.replace_reference(destination, receiver, index, want) {
+            *out = opened;
+            return OK;
+        }
+        let stored = match self.replace_leaf(destination, receiver, index) {
+            Some(stored) => stored,
+            None => register(&self.registers, receiver)
+                .and_then(|owner| values::sequence::read(owner, &aot::index_value(index, 0), optional))
+                .and_then(|value| self.assign(destination, value)),
+        };
+        *out = match self.registers.get(destination) {
+            Some(Some(value)) if stored.is_ok() => Self::opened(self.constants, value, want),
+            _ => aot::OpenElement::NONE,
+        };
+        stored.map_or_else(|error| self.trap(error), |()| OK)
+    }
+
+    /// Move a register from one element of an array to another one of the same
+    /// variant. Neither a record nor a list has string bytes, so the frame's
+    /// charge stays. Only the reference changes, not the slot around it. A
+    /// loop often reads the same row again, which changes nothing at all.
+    #[inline]
+    fn replace_reference(
+        &mut self, destination: usize, receiver: usize, index: i64, want: u32,
+    ) -> Option<aot::OpenElement> {
+        let constants = self.constants;
+        let slots: &mut [Option<Value>] = &mut self.registers;
+        let Some(Value::Array(array)) = slots.get(receiver)? else { return None };
+        // SAFETY: Nothing writes to the array or drops a value while this
+        // shared borrow lives. It ends with the last use of `item`.
+        let array = unsafe { array.try_borrow_unguarded() }.ok()?;
+        let item = array.items.get(usize::try_from(index).ok()?)?.as_ref()?;
+        let opened = Self::opened(constants, item, want);
+        macro_rules! replace {
+            ($($(#[$gate:meta])* $kind:ident $same:path),*) => {
+                match (item, slots.get(destination)?) {
+                    $($(#[$gate])* (Value::$kind(next), Some(Value::$kind(current))) => {
+                        if !$same(next, current) {
+                            let next = next.clone();
+                            if let Some(Some(Value::$kind(slot))) = slots.get_mut(destination) { *slot = next; }
+                        }
+                    })*
+                    _ => return None,
+                }
+            };
+        }
+        replace!(
+            Object Rc::ptr_eq, Array Rc::ptr_eq,
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))] List Rc::ptr_eq,
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))] PrimitiveList typed::list::PrimitiveList::same,
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))] Heap typed::heap::ObjRef::same
+        );
+        Some(opened)
+    }
+
+    /// The same for a scalar over a scalar, which changes no owner and no
+    /// charge, and for a text over a text. None declines every other element
+    /// without an effect.
+    #[inline]
+    fn replace_leaf(&mut self, destination: usize, receiver: usize, index: i64) -> Option<Result<()>> {
+        let slots: &mut [Option<Value>] = &mut self.registers;
+        let Some(Value::Array(array)) = slots.get(receiver)? else { return None };
+        // SAFETY: The copy of the element is made before any write or call.
+        let array = unsafe { array.try_borrow_unguarded() }.ok()?;
+        let item = array.items.get(usize::try_from(index).ok()?)?.as_ref()?;
+        match (item, slots.get(destination)?) {
+            (Value::String(next), Some(Value::String(current))) => {
+                if next.same(current) { return Some(Ok(())); }
+                let (next, before) = (next.clone(), current.byte_len());
+                Some(self.store_text(destination, before, next))
+            }
+            (Value::Number(_) | Value::Bool(_) | Value::Primitive(..) | Value::Null | Value::Undefined,
+                None | Some(Value::Number(_) | Value::Bool(_) | Value::Primitive(..) | Value::Null | Value::Undefined)) => {
+                let item = item.clone();
+                std::mem::forget(slots[destination].replace(item));
+                Some(Ok(()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Replace the text of a register that holds `before` bytes of text.
+    #[inline]
+    fn store_text(&mut self, destination: usize, before: usize, next: text::Str) -> Result<()> {
+        let charge = self.invocation.register_strings;
+        let total = charge - before + next.byte_len();
+        if total > charge {
+            let active = *self.live_strings + self.suspended_strings + total;
+            Self::string_headroom(self.native, &mut self.retained_storage, active)?;
+        }
+        self.invocation.register_strings = total;
+        self.registers[destination] = Some(Value::String(next));
+        Ok(())
+    }
+
+    /// What `want` asks for in a value that a register is about to own.
+    #[inline]
+    fn opened(constants: &[Value], value: &Value, want: u32) -> aot::OpenElement {
+        if want == 0 { return aot::OpenElement::NONE; }
+        match value {
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+            Value::List(list) if want == aot::OPEN_LANES | 10 => {
+                let (address, length) = list.window();
+                aot::OpenElement { address: address.cast(), length }
+            }
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+            Value::PrimitiveList(list) if want & aot::OPEN_LANES != 0 => list.read_window(want & 0xff)
+                .map_or(aot::OpenElement::NONE, |(address, length)| aot::OpenElement { address: address.cast_mut(), length }),
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+            Value::Heap(_) | Value::Object(_) if want & aot::OPEN_LANES == 0 => {
+                let address = Self::record_body(constants, value, want).unwrap_or(std::ptr::null_mut());
+                aot::OpenElement { address, length: 0 }
+            }
+            _ => aot::OpenElement::NONE,
+        }
+    }
+
     // The register owns the record, so a sealed body outlives every operation
     // which leaves this slot alone. An ordinary object can replace its body
     // at any write of a property. `open` states that the caller drops the
     // address there. See uvm_aot_record_view.
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     #[inline]
-    pub(super) fn record_view(&self, receiver: usize, layout: usize, fields: usize, open: bool) -> Option<*mut u8> {
+    pub(super) fn record_view(&self, receiver: usize, want: u32) -> Option<*mut u8> {
+        Self::record_body(self.constants, self.registers.get(receiver)?.as_ref()?, want)
+    }
+
+    /// The fields of a record with the layout that `want` names. Its bits are
+    /// the layout constant, the number of fields to compare and RECORD_VIEW_OPEN.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    #[inline]
+    fn record_body(constants: &[Value], record: &Value, want: u32) -> Option<*mut u8> {
         use crate::object_shapes::Properties;
-        let receiver = self.registers.get(receiver)?.as_ref()?;
-        let Value::RecordLayout(layout) = self.constants.get(layout)? else { return None };
-        match receiver {
+        let Value::RecordLayout(layout) = constants.get(want as usize & 0xffff)? else { return None };
+        let fields = (want >> 16 & 0xff) as usize;
+        match record {
             Value::Heap(record) => record.view(layout, fields),
-            Value::Object(object) if open => match &mut object.try_borrow_mut().ok()?.properties {
+            Value::Object(object) if want & aot::RECORD_VIEW_OPEN != 0 => match &mut object.try_borrow_mut().ok()?.properties {
                 Properties::Packed(body) => body.view(layout, fields),
                 Properties::Mixed(body) => body.view(layout, fields),
                 _ => None,
@@ -1593,6 +1723,25 @@ impl Machine<'_> {
         let Properties::Mixed(body) = &mut object.properties else { return Err(typed_violation()) };
         *body.root_mut(index).ok_or_else(typed_violation)? = value.clone();
         Ok(Value::Undefined)
+    }
+
+    /// Read a text field into a register that holds text, as a loop over
+    /// records does. Only the reference and its charge change. False declines
+    /// every other case, and each failure, without an effect.
+    #[cfg(any(not(target_os = "espidf"), feature = "rooted-fields"))]
+    #[inline]
+    fn replace_text(&mut self, destination: usize, receiver: usize, operand: usize) -> Result<bool> {
+        let slots: &mut [Option<Value>] = &mut self.registers;
+        let (Some(Value::String(key)), Some(Some(Value::Object(owner))), Some(Some(Value::String(current)))) =
+            (self.constants.get(operand & 0xffff), slots.get(receiver), slots.get(destination)) else { return Ok(false) };
+        // SAFETY: The copy of the text is made before any write or call.
+        let Ok(object) = (unsafe { owner.try_borrow_unguarded() }) else { return Ok(false) };
+        let crate::object_shapes::Properties::Mixed(body) = &object.properties else { return Ok(false) };
+        let Some(Value::String(next)) = body.root_index(key, operand >> 24)
+            .and_then(|index| body.traced_roots().get(index)) else { return Ok(false) };
+        let (next, before) = (next.clone(), current.byte_len());
+        self.store_text(destination, before, next)?;
+        Ok(true)
     }
 
     // FIELD_GET and FIELD_SET never walk the prototype, invoke an accessor
@@ -2654,9 +2803,30 @@ impl Machine<'_> {
 
     #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
     fn push_number(&mut self, receiver: usize, source: usize) -> Result<Value> {
-        let push = typed::list::PendingPush::prepare(
-            register(&self.registers, receiver)?, register(&self.registers, source)?,
-        )?;
+        let count = self.push_item(receiver, Err(source))?;
+        self.sequence_count(count)
+    }
+
+    /// The same push of a value that never reached the frame.
+    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+    pub(super) fn push_bits(&mut self, receiver: usize, value: &Value) -> i32 {
+        if self.native.collect_cycles_if_needed() {
+            self.retained_storage = None;
+        }
+        match self.push_item(receiver, Ok(value)) {
+            Ok(_) => OK,
+            Err(error) => self.trap(error),
+        }
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
+    #[inline]
+    fn push_item(&mut self, receiver: usize, item: std::result::Result<&Value, usize>) -> Result<usize> {
+        let item = match item {
+            Ok(value) => value,
+            Err(source) => register(&self.registers, source)?,
+        };
+        let push = typed::list::PendingPush::prepare(register(&self.registers, receiver)?, item)?;
         const GROWTH: usize = std::mem::size_of::<f64>();
         let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
         let bound = self.native.retained_storage_bound(&mut self.retained_storage);
@@ -2670,7 +2840,7 @@ impl Machine<'_> {
             self.retained_storage = None;
             active + self.native.non_value_storage_bytes()
         };
-        self.sequence_count(push.commit(&self.native.values, other)?)
+        push.commit(&self.native.values, other)
     }
 
     #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
@@ -3296,8 +3466,13 @@ impl Machine<'_> {
                     if c == aot::MOVE_LAST_STRING && can_transfer() {
                         return self.transfer_value(a, b);
                     }
-                    if matches!(registers[a].as_ref(), Some(Value::String(old)) if old == text) {
-                        return Ok(());
+                    if let Some(Value::String(old)) = registers[a].as_ref() {
+                        if old.same(text) { return Ok(()); }
+                        // The interpreter checks the kind of each result as it stores it.
+                        if cfg!(target_os = "espidf") || self.compiled.is_some() {
+                            let (text, before) = (text.clone(), old.byte_len());
+                            return self.store_text(a, before, text);
+                        }
                     }
                 }
                 // A receiver copy often outlives its record by one iteration.
@@ -3669,7 +3844,12 @@ impl Machine<'_> {
                 )?)
             }
             #[cfg(any(not(target_os = "espidf"), feature = "rooted-fields"))]
-            73 if (c >> 16) as u8 == 13 => Some(self.rooted_field(b, c, None)?),
+            73 if (c >> 16) as u8 == 13 => {
+                // The interpreter checks the kind of each result as it stores it.
+                let compiled = cfg!(target_os = "espidf") || self.compiled.is_some();
+                if compiled && self.replace_text(a, b, c)? { return Ok(()); }
+                Some(self.rooted_field(b, c, None)?)
+            }
             #[cfg(any(not(target_os = "espidf"), feature = "rooted-fields"))]
             74 if (c >> 16) as u8 == 13 => {
                 self.rooted_field(b, c, Some(a))?;
@@ -5270,6 +5450,46 @@ mod accounting_tests {
     }
 
     #[test]
+    fn a_replaced_text_is_what_field_get_stores() {
+        let mut native = NativeState::default();
+        let layout = record_layout::Layout::checked(vec![("n".into(), 11), ("label".into(), 13), ("next".into(), 13)], 0).unwrap();
+        let layout = record_layout::LayoutRef::new(layout);
+        let long: Value = Value::String("a text with its own storage record".into());
+        let constants = [Value::String("label".into()), Value::String("n".into()), Value::String("next".into())];
+        for label in [Value::String("ab".into()), Value::String("".into()), long.clone(), Value::Undefined] {
+            let args = [Some(Value::Number(5.0)), Some(label.clone()), Some(long.clone())];
+            let record = native.values.new_struct(&layout, &Value::Null, &args, 0).unwrap();
+            with_constants(&mut native, &[], &constants, |m| {
+                m.assign(0, record).unwrap();
+                // A wrong position, another key and a scalar field.
+                for operand in [13 << 16 | 2 << 24, 13 << 16 | 1 << 24, 13 << 16 | 3 << 24 | 2, 13 << 16 | 1 << 24 | 1] {
+                    for prior in [Value::Undefined, Value::String("previous".into()), long.clone(), Value::Bool(true)] {
+                        m.assign(1, prior.clone()).unwrap();
+                        m.assign(2, prior.clone()).unwrap();
+                        let start = m.invocation.register_strings;
+                        let stored = m.replace_text(1, 0, operand).unwrap();
+                        let charge = m.invocation.register_strings;
+                        let status = m.perform::<73>(2, 0, operand);
+                        m.error = None;
+                        let texts = matches!(prior, Value::String(_)) && matches!(&m.registers[2], Some(Value::String(_)));
+                        assert_eq!(stored, texts && status == OK, "{operand:x} {prior:?}");
+                        if !stored { assert_eq!((charge, &m.registers[1]), (start, &Some(prior))); continue; }
+                        assert_eq!(m.registers[1], m.registers[2]);
+                        assert_eq!(m.invocation.register_strings + start, 2 * charge);
+                    }
+                }
+                // Growth past the limit fails before anything changes.
+                if label.string_bytes() < 3 { return; }
+                m.assign(1, Value::String("x".into())).unwrap();
+                *m.live_strings = MAX_STRING_STORAGE_BYTES;
+                assert!(m.replace_text(1, 0, 13 << 16 | 2 << 24).is_err());
+                assert_eq!(m.registers[1], Some(Value::String("x".into())));
+                *m.live_strings = 0;
+            });
+        }
+    }
+
+    #[test]
     fn uvm38_heap_preserves_aliases_prototypes_exact_bits_and_storage_charges() {
         let layout = record_layout::Layout::new(vec![("wide".into(), 7), ("flag".into(), 12)]).unwrap();
         let mut native = NativeState::default();
@@ -6266,6 +6486,136 @@ mod accounting_tests {
     }
 
     #[test]
+    fn an_opened_element_stores_what_seq_get_and_seq_at_store() {
+        use crate::primitives::Primitive;
+        use record_layout::{Layout, LayoutRef};
+        let layout = LayoutRef::new(Layout::new(vec![("x".into(), 6), ("y".into(), 9)]).unwrap());
+        let constants = [Value::RecordLayout(layout.clone())];
+        with_constants(&mut NativeState::default(), &[], &constants, |machine| {
+            let word = |kind, bits| Value::primitive(Primitive { kind, bits });
+            machine.assign(5, word(6, 0)).unwrap();
+            assert_eq!(machine.perform::<55>(4, 219, 1 << 16 | 5), OK);
+            for n in [7u64, 8, 9] {
+                machine.assign(5, word(6, n)).unwrap();
+                machine.push_number(4, 5).unwrap();
+            }
+            let lanes = machine.registers[4].clone().unwrap();
+            let fields = [Some(word(6, 1)), Some(word(9, 0))];
+            let record = machine.native.values.new_struct(&layout, &Value::Undefined, &fields, 0).unwrap();
+            // An ordinary object can have the same fields. Only an open view admits it.
+            let plain = machine.native.values.new_struct(&layout, &Value::Null, &fields, 0).unwrap();
+            assert!(matches!((&record, &plain), (Value::Heap(_), Value::Object(_))));
+            const OPEN: u32 = 2 << 16 | aot::RECORD_VIEW_OPEN;
+            let priors = [lanes.clone(), record.clone(), plain.clone(), machine.native.values.new_array(Vec::new(), 0).unwrap()];
+            let mut items = vec![Some(lanes), Some(record), Some(Value::String("text".into())), None, Some(plain)];
+            // Both sides can be a scalar, or a text that is shorter, equal or longer.
+            items.extend([Value::String("a longer text with its own storage".into()), Value::String("previous".into()),
+                Value::Undefined, Value::Null, Value::Bool(true), Value::Number(-0.0), word(9, 0x7fc0_1234)].map(Some));
+            let list = machine.native.values.new_array(items, 0).unwrap();
+            machine.assign(0, list).unwrap();
+            let mut out = aot::OpenElement { address: std::ptr::null_mut(), length: 1 };
+            let indexes = (0..13).chain([u32::MAX, u32::MAX - 5, u32::MAX - 20, 1 << 31]);
+            for (index, optional) in indexes.flat_map(|index| [(index, false), (index, true)]) {
+                for (kind, prior) in [5u8, 6].into_iter().flat_map(|kind| (0..9).map(move |prior| (kind, prior))) {
+                    // The slot is empty, holds text or a reference, or the element itself.
+                    let prior = match prior {
+                        0 => Value::Undefined,
+                        1 => Value::String("previous".into()),
+                        2..=5 => priors[prior - 2].clone(),
+                        6 => Value::Number(1.5),
+                        7 => word(6, 77),
+                        _ => Value::Bool(false),
+                    };
+                    machine.assign(1, word(kind, u64::from(index))).unwrap();
+                    machine.assign(2, prior.clone()).unwrap();
+                    machine.assign(3, prior.clone()).unwrap();
+                    let before = machine.invocation.register_strings;
+                    let status = if optional { machine.perform::<83>(2, 0, 1) } else { machine.perform::<81>(2, 0, 1) };
+                    let failure = machine.error.take();
+                    let charge = machine.invocation.register_strings as isize - before as isize;
+                    for want in [0, 2 << 16, OPEN, aot::OPEN_LANES | 6, aot::OPEN_LANES | 9, aot::OPEN_LANES | 10] {
+                        machine.assign(3, prior.clone()).unwrap();
+                        let before = machine.invocation.register_strings;
+                        let flag = if kind == 5 { aot::OPEN_UNSIGNED } else { 0 } | if optional { aot::OPEN_OPTIONAL } else { 0 };
+                        let ctx = (machine as *mut Machine<'_>).cast();
+                        assert_eq!(unsafe { aot::uvm_aot_seq_get_open(ctx, 3 | flag, 0, index, want, &mut out) }, status);
+                        assert_eq!(format!("{:?}", machine.error.take()), format!("{failure:?}"), "{index} {kind}");
+                        let found = match (index, want) {
+                            (0, want) if want == aot::OPEN_LANES | 6 => 3,
+                            _ => 0,
+                        };
+                        assert_eq!(out.length, found);
+                        let record = matches!((index, want), (1, 0x2_0000 | OPEN) | (4, OPEN));
+                        assert_eq!(out.address.is_null(), found == 0 && !record, "{index} {want}");
+                        // The address is the one a separate view gives.
+                        if record { assert_eq!(machine.record_view(3, want), Some(out.address)); }
+                        assert_eq!(machine.invocation.register_strings as isize - before as isize, charge);
+                        // A trap stores nothing. Any other result is the same value.
+                        let (stored, expected) = (&machine.registers[3], &machine.registers[2]);
+                        assert!(stored == expected || matches!(stored, Some(Value::Primitive(9, _))));
+                        assert_eq!(format!("{stored:?}"), format!("{expected:?}"));
+                        if found != 0 { assert_eq!(unsafe { *out.address.cast::<[u32; 3]>() }, [7, 8, 9]); }
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_native_push_stores_what_seq_op_stores() {
+        use crate::primitives::Primitive;
+        let word = |kind: u8, bits: u64| match kind {
+            10 => Value::Number(f64::from_bits(bits)),
+            kind => Value::primitive(Primitive { kind, bits }),
+        };
+        let bits = |kind: u8| match kind {
+            1 | 2 => 0xfe,
+            3 | 4 => 0xfffe,
+            5 | 6 | 9 => 0x7fc0_1234,
+            _ => 0x7ff8_0000_0000_1234u64,
+        };
+        with_accounting_machine(&mut NativeState::default(), &[], |machine| {
+            for list in 1..=10u8 {
+                for kind in 1..=10u8 {
+                    let mut lists = [0, 1].map(|target| {
+                        // An f64 list takes its length and the others their kind.
+                        let (operation, input) = if list == 10 { (212, word(6, 0)) } else { (219, word(list, 0)) };
+                        machine.assign(5, input).unwrap();
+                        assert_eq!(machine.perform::<55>(target, operation, 1 << 16 | 5), OK);
+                        target
+                    }).into_iter();
+                    let (checked, native) = (lists.next().unwrap(), lists.next().unwrap());
+                    machine.assign(5, word(kind, bits(kind))).unwrap();
+                    let status = machine.perform::<84>(2, checked, 1 << 16 | 6);
+                    let failure = format!("{:?}", machine.error.take());
+                    let ctx = (machine as *mut Machine<'_>).cast();
+                    let pushed = unsafe { aot::uvm_aot_seq_push_bits(ctx, native as u32, kind.into(), bits(kind)) };
+                    assert_eq!((pushed, format!("{:?}", machine.error.take())), (status, failure), "{list} {kind}");
+                    assert_eq!(status == OK, list == kind);
+                    for index in [0, 1] {
+                        machine.assign(4, word(6, index)).unwrap();
+                        let read = [checked, native].map(|owner| {
+                            let status = machine.perform::<81>(3, owner, 4);
+                            (status, machine.error.take().is_some(), (status == OK).then(|| format!("{:?}", machine.registers[3])))
+                        });
+                        assert_eq!(read[0], read[1]);
+                        assert_eq!(read[0].0 == OK, list == kind && index == 0);
+                    }
+                }
+            }
+            // Any other receiver traps like the checked operation.
+            machine.assign(0, Value::String("text".into())).unwrap();
+            machine.assign(5, word(6, 1)).unwrap();
+            let status = machine.perform::<84>(2, 0, 1 << 16 | 6);
+            let failure = format!("{:?}", machine.error.take());
+            let ctx = (machine as *mut Machine<'_>).cast();
+            assert_eq!(unsafe { aot::uvm_aot_seq_push_bits(ctx, 0, 6, 1) }, status);
+            assert_ne!(status, OK);
+            assert_eq!(format!("{:?}", machine.error.take()), failure);
+        });
+    }
+
+    #[test]
     fn scalar_index_i64_at_keeps_signed_relative_and_unsigned_out_of_range_distinct() {
         with_accounting_machine(&mut NativeState::default(), &[], |machine| {
             let list = machine.native.values.new_array(vec![Some(Value::Bool(true))], 0).unwrap();
@@ -6579,11 +6929,14 @@ mod accounting_tests {
         f.prepare_final_moves();
         assert!(f.transfers_string(0));
         for path in ["interpreter", "v9", "copy"] {
-            for available in 9..=11 {
+            // Shorter texts lie inside their slot and share no record.
+            const TEXT: &str = "an owned text";
+            let first = 2 * TEXT.len() - 1;
+            for available in first..=first + 2 {
                 let mut native = NativeState::default();
                 let constants = [Value::String("x".into())];
                 with_function(&mut native, &[], &constants, std::slice::from_ref(&f), |m| {
-                    let text = crate::Str::from("owned");
+                    let text = crate::Str::from(TEXT);
                     let ptr = text.as_ptr();
                     m.assign(0, Value::String(text)).unwrap();
                     m.assign(1, Value::String("z".into())).unwrap();
@@ -6608,18 +6961,18 @@ mod accounting_tests {
                             status
                         }
                     };
-                    if available < 11 {
+                    if available < first + 2 {
                         assert_eq!(status, TRAP);
-                        assert_eq!(m.failure_pc(), available - 9);
+                        assert_eq!(m.failure_pc(), available - first);
                         assert!(matches!(&m.error, Some(ExecutionError::Trap(e)) if e.contains("4 MiB")));
                     } else {
                         assert_eq!(status, OK);
                         let Some(Value::String(result)) = &m.returned else { panic!("missing result") };
-                        assert_eq!(result, "owned");
+                        assert_eq!(result, TEXT);
                         assert_eq!(result.as_ptr(), ptr); // Copies also share immutable UTF-8.
                     }
-                    assert_eq!(m.invocation.register_strings, if available == 9 { 6 } else { available });
-                    if available == 9 {
+                    assert_eq!(m.invocation.register_strings, if available == first { TEXT.len() + 1 } else { available });
+                    if available == first {
                         assert_eq!(m.registers[1], Some(Value::String("z".into())));
                         assert!(matches!(&m.registers[0], Some(Value::String(s)) if s.as_ptr() == ptr));
                     } else {
@@ -6647,11 +7000,12 @@ mod accounting_tests {
                 let Value::Object(root) = &old else { panic!() };
                 let weak = Rc::downgrade(root);
                 with_function(&mut native, &[], &[], std::slice::from_ref(&f), |m| {
-                    let text = crate::Str::from("é");
+                    const TEXT: &str = "é, moved";
+                    let text = crate::Str::from(TEXT);
                     let ptr = text.as_ptr();
                     m.assign(0, Value::String(text)).unwrap();
                     m.assign(1, old).unwrap();
-                    *m.live_strings = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes() - 4 + short;
+                    *m.live_strings = MAX_STRING_STORAGE_BYTES - m.native.retained_storage_bytes() - 2 * TEXT.len() + short;
                     let status = if path == "interpreter" {
                         m.interpret()
                     } else {
@@ -6664,15 +7018,15 @@ mod accounting_tests {
                     };
                     if short != 0 {
                         assert_eq!(status, TRAP);
-                        assert_eq!(m.invocation.register_strings, 2);
+                        assert_eq!(m.invocation.register_strings, TEXT.len());
                         assert!(weak.upgrade().is_some());
                         assert!(matches!(&m.registers[0], Some(Value::String(s)) if s.as_ptr() == ptr));
                     } else {
                         assert_eq!(status, OK);
-                        assert_eq!(m.invocation.register_strings, 4);
+                        assert_eq!(m.invocation.register_strings, 2 * TEXT.len());
                         assert!(weak.upgrade().is_none());
                         let Some(Value::String(result)) = &m.returned else { panic!() };
-                        assert_eq!(result, "é");
+                        assert_eq!(result, TEXT);
                         assert_eq!(result.as_ptr(), ptr); // Copies also share immutable UTF-8.
                     }
                 });

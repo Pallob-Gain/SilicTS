@@ -57,9 +57,12 @@ pub(super) const MAX_CONTAINERS: usize = 1024;
 pub(super) const MAX_ITEMS: usize = 65536;
 const MAX_PROTOTYPES: usize = 64;
 const VALUE_BYTES: usize = std::mem::size_of::<Value>();
-/// Growths decided from the storage bound before an exact rescan. Bounded scans
-/// stay O(1) amortized while any undeclared growth is still corrected promptly.
-const BOUND_REFRESH: u16 = 256;
+/// Growths decided from the storage bound before an exact rescan. The bound
+/// never understates, and a bound near the pressure threshold is refreshed at
+/// once. This is only a net for a growth that no one declared, which debug
+/// builds report. A scan visits every container and takes a millisecond with
+/// a thousand of them, so a program must not meet it often.
+const BOUND_REFRESH: u16 = 8192;
 
 #[derive(Clone, Debug)]
 pub(super) struct Property {
@@ -332,6 +335,10 @@ pub fn valid_value_operation(op: usize, count: usize) -> bool {
         226..=233 => matches!(count, 1 | 2),
         #[cfg(any(not(target_os = "espidf"), feature = "numeric-parse"))]
         234 | 235 => count == 1,
+        #[cfg(any(not(target_os = "espidf"), feature = "text-cursor"))]
+        236 => count == 1,
+        #[cfg(any(not(target_os = "espidf"), feature = "text-cursor"))]
+        237 => count == 2,
         207 => count == 1,
         208 | 220..=224 => count == 1,
         0
@@ -441,7 +448,7 @@ pub(super) fn needs_storage_budget(op: usize) -> bool {
         1 | 3 | 7 | 8 | 12..=15 | 18 | 19 | 21..=23 | 25 | 27..=29
             | 31..=44 | 46..=48 | 64..=75 | 77..=79 | 96..=115 | 128
             | 130..=131 | 133..=139
-            | 161 | 163..=166 | 169..=172 | 175..=179 | 211 | 213 | 215 | 217 | 218 | 226..=235
+            | 161 | 163..=166 | 169..=172 | 175..=179 | 211 | 213 | 215 | 217 | 218 | 226..=237
     )
 }
 
@@ -749,12 +756,22 @@ fn relative(value: &Value, len: usize, default: usize) -> Result<usize> {
     if matches!(value, Value::Undefined) {
         return Ok(default);
     }
-    let n = integer(value)?;
-    Ok(if n < 0.0 {
-        (len as f64 + n).max(0.0) as usize
+    let n = offset(value)?;
+    Ok(if n < 0 {
+        (len as i64).saturating_add(n).max(0) as usize
     } else {
-        n.min(len as f64) as usize
+        n.min(len as i64) as usize
     })
+}
+/// `integer`, with values beyond every length limited to the range of i64.
+fn offset(value: &Value) -> Result<i64> {
+    if let Value::Primitive(k, bits) = value {
+        if let Some(n) = bits.unpack(*k).narrow() {
+            return Ok(n);
+        }
+    }
+    let n = super::primitives::whole(number(value)?).0;
+    Ok(n.clamp(i64::MIN.into(), i64::MAX.into()) as i64)
 }
 fn property<T>(
     value: &Rc<RefCell<Object>>,
@@ -1970,6 +1987,8 @@ impl Registry {
             225 => machine_search(op, args)?,
             #[cfg(any(not(target_os = "espidf"), feature = "numeric-parse"))]
             226..=235 => super::primitives::parse_value((op - 225) as u8, args)?,
+            #[cfg(any(not(target_os = "espidf"), feature = "text-cursor"))]
+            236 | 237 => text_cursor(op, args)?,
             #[cfg(not(all(target_os = "espidf", feature = "fixed-no-object-new")))]
             0 => self.new_object(
                 match args[0] {
@@ -2881,6 +2900,22 @@ fn unit_at(text: &crate::Str, index: usize) -> Option<u16> {
     }
 }
 
+/// The internal steps of a loop over the characters of a string. Selector
+/// 236 is the UTF-8 length and 237 the character at a byte offset, which
+/// must be a character boundary inside of the text.
+#[cfg(any(not(target_os = "espidf"), feature = "text-cursor"))]
+fn text_cursor(op: usize, args: &[&Value]) -> Result<Value> {
+    let Value::String(text) = args[0] else { return Err("expected a string".into()) };
+    if op == 236 { return Ok(Value::from(text.len() as i32)); }
+    let start = match args[1] {
+        Value::Primitive(6, bits) => bits.unpack(6).integer_index(),
+        _ => None,
+    };
+    let rest = start.and_then(|start| text.get(start..)).unwrap_or("");
+    let character = rest.chars().next().ok_or("expected a character boundary inside of the string")?;
+    Ok(Value::String(rest[..character.len_utf8()].into()))
+}
+
 fn unit_value(unit: u16) -> Result<Value> {
     let ch = char::from_u32(u32::from(unit)).ok_or(UNPAIRED_SURROGATE)?;
     let mut utf8 = [0; 4];
@@ -2919,8 +2954,21 @@ fn position(value: &Value, len: usize, default: usize) -> Result<usize> {
     if matches!(value, Value::Undefined) {
         Ok(default)
     } else {
-        Ok(integer(value)?.max(0.0).min(len as f64) as usize)
+        Ok(offset(value)?.clamp(0, len as i64) as usize)
     }
+}
+/// The first match of a text. The general searcher first builds tables, which
+/// costs more than the whole scan for a short needle.
+fn find_text(text: &str, needle: &str) -> Option<usize> {
+    let (text_bytes, bytes) = (text.as_bytes(), needle.as_bytes());
+    let Some((&first, rest)) = bytes.split_first().filter(|_| bytes.len() <= 16) else {
+        return text.find(needle);
+    };
+    // A needle starts with a complete character, so no match can split one.
+    let last = text_bytes.len().checked_sub(rest.len())?;
+    text_bytes[..last].iter().enumerate()
+        .find(|&(at, &byte)| byte == first && text_bytes[at + 1..].starts_with(rest))
+        .map(|(at, _)| at)
 }
 impl Registry {
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-methods")))]
@@ -2946,8 +2994,8 @@ impl Registry {
         }
         #[cfg(not(all(target_os = "espidf", feature = "fixed-no-string-index")))]
         if op == 65 || op == 66 {
-            let index = integer(args[1])?;
-            let unit = if index < 0.0 || index >= s.len() as f64 {
+            let index = offset(args[1])?;
+            let unit = if index < 0 || index >= s.len() as i64 {
                 None
             } else {
                 unit_at(s, index as usize)
@@ -3009,7 +3057,7 @@ impl Registry {
                     unicode_offset(s, start)
                 };
                 match op {
-                    69 => Value::Number(s[byte..].find(needle).map_or(-1.0, |i| {
+                    69 => Value::Number(find_text(&s[byte..], needle).map_or(-1.0, |i| {
                         let offset = if ascii {
                             i
                         } else {
@@ -3017,7 +3065,7 @@ impl Registry {
                         };
                         (units + offset) as f64
                     })),
-                    70 => Value::Bool(s[byte..].contains(needle)),
+                    70 => Value::Bool(find_text(&s[byte..], needle).is_some()),
                     71 => Value::Bool(units == start && s[byte..].starts_with(needle)),
                     _ => Value::Bool(units == start && s[..byte].ends_with(needle)),
                 }
@@ -3055,7 +3103,7 @@ impl Registry {
                     Value::String(s.repeat(n as usize).into())
                 }
             }
-            _ => return Err("unknown string operation".into()),
+            _ => Err("unknown string operation")?,
         })
     }
 }
@@ -3093,7 +3141,11 @@ fn string_split(registry: &mut Registry, s: &str, args: &[&Value], other: usize)
                     output.push(Some(unit_value(unit)?));
                 }
             } else {
-                for part in s.split(sep).take(limit) {
+                let mut rest = Some(s);
+                while let Some(text) = rest.filter(|_| output.len() < limit) {
+                    let end = find_text(text, sep);
+                    let part = &text[..end.unwrap_or(text.len())];
+                    rest = end.map(|end| &text[end + sep.len()..]);
                     output.push(Some(if part.len() == s.len() {
                         args[0].clone()
                     } else {
@@ -3114,7 +3166,7 @@ fn string_split(registry: &mut Registry, s: &str, args: &[&Value], other: usize)
 fn string_replace(s: &str, args: &[&Value]) -> Result<Value> {
     let search = string(args[1])?;
     let replacement = string(args[2])?;
-    Ok(if let Some(index) = s.find(search) {
+    Ok(if let Some(index) = find_text(s, search) {
         let before = &s[..index];
         let after = &s[index + search.len()..];
         let mut text = String::from(before);
@@ -4013,6 +4065,30 @@ mod tests {
             .unwrap()
     }
     #[test]
+    fn a_text_cursor_steps_over_whole_characters() {
+        let mut r = Registry::default();
+        let at = |offset: i32| Value::from(offset);
+        for text in ["", "a", "a\u{e9}\u{65e5}\u{1f600}b", "a longer text with its own record \u{e9}"] {
+            let source = s(text);
+            assert_eq!(run(&mut r, 236, &[source.clone()]), at(text.len() as i32));
+            let mut offset = 0;
+            for c in text.chars() {
+                for inside in 1..c.len_utf8() {
+                    assert!(r.operation(237, &[&source, &at((offset + inside) as i32)], 0).is_err());
+                }
+                assert_eq!(run(&mut r, 237, &[source.clone(), at(offset as i32)]), s(&c.to_string()));
+                offset += c.len_utf8();
+            }
+            for outside in [text.len() as i32, text.len() as i32 + 1, -1, i32::MIN, i32::MAX] {
+                assert!(r.operation(237, &[&source, &at(outside)], 0).is_err());
+            }
+            assert!(r.operation(237, &[&source, &n(0.0)], 0).is_err());
+        }
+        assert!(r.operation(236, &[&n(1.0)], 0).is_err());
+        assert!(r.operation(237, &[&n(1.0), &at(0)], 0).is_err());
+    }
+
+    #[test]
     fn mixed_inline_record_keeps_scalar_and_root_in_owner_across_alias_writes() {
         use crate::record_layout::{Layout, LayoutRef};
         let mut r = Registry::default();
@@ -4270,7 +4346,7 @@ mod tests {
     #[test]
     fn shared_text_unchanged_operations_keep_the_same_storage() {
         let mut r = Registry::default();
-        for input in ["plain", "a\u{1f600}\u{e9}"] {
+        for input in ["plain text", "a\u{1f600}\u{e9}"] {
             let value = s(input);
             for (op, args) in [
                 (36, vec![value.clone()]),
@@ -4402,6 +4478,49 @@ mod tests {
         assert_eq!(run(&mut r, 77, &[s("abc"), s("b"), s("$$$&")]), s("a$bc"));
         assert!(r.operation(76, &[&s("\u{1f680}"), &s(""), &n(1.0)], 0).is_err());
         assert_eq!(run(&mut r, 79, &[]), s(""));
+    }
+
+    #[test]
+    fn short_searches_and_positions_match_the_general_forms() {
+        let texts = ["", "a", "aaaaaaaaaaaaaaaaaaaaaaaab", "one,two,,three,", "\u{e9}t\u{e9} \u{1f600}, \u{1f601}\u{e9}",
+            "abcabcabcabcabcabcabcabd", ",,", "x--y----z"];
+        let needles = ["a", "b", ",", ",,", "\u{e9}", "\u{1f600}", "\u{1f601}\u{e9}", "aab", "--", "abcabd",
+            "abcabcabcabcabcd", "abcabcabcabcabcabd", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"];
+        let mut r = Registry::default();
+        for text in texts {
+            assert_eq!(find_text(text, ""), Some(0));
+            for needle in needles {
+                assert_eq!(find_text(text, needle), text.find(needle), "{text} {needle}");
+                for limit in [0, 1, 2, 9] {
+                    let parts = string_split(&mut r, text, &[&s(text), &s(needle), &n(limit as f64)], 0).unwrap();
+                    let expected: Vec<_> = text.split(needle).take(limit).map(|part| Some(s(part))).collect();
+                    assert_eq!(array(&parts).unwrap().borrow().items, expected, "{text} {needle}");
+                }
+            }
+        }
+        // The definition in binary64, for every kind of position.
+        let mut positions = vec![Value::Undefined];
+        for x in [0.0, 0.5, 1.0, 1.9, 7.0, 8.0, 9.0, 1e10, 1e300, f64::INFINITY] {
+            positions.extend([n(x), n(-x)]);
+        }
+        positions.push(n(f64::NAN));
+        for x in [0, 1, 7, 9, 127, -1, -7, -9, -128] {
+            positions.extend([Value::from(x), Value::from(i64::from(x)), super::super::primitives::convert(2, &n(x.into())).map(Value::primitive).unwrap()]);
+        }
+        positions.extend([Value::from(255_u8), Value::from(u32::MAX), Value::from(i32::MIN), Value::from(1_u64 << 60), Value::from(i64::MIN), Value::from(2.5_f32)]);
+        for value in &positions {
+            for len in [0, 8] {
+                let (low, high) = if matches!(value, Value::Undefined) { (3, 3) } else {
+                    let x = integer(value).unwrap();
+                    (x.max(0.0).min(len as f64) as usize,
+                        if x < 0.0 { (len as f64 + x).max(0.0) } else { x.min(len as f64) } as usize)
+                };
+                assert_eq!(position(value, len, 3).unwrap(), low, "{value:?}");
+                assert_eq!(relative(value, len, 3).unwrap(), high, "{value:?}");
+            }
+        }
+        // A wide integer without an exact double keeps its error.
+        assert_eq!(position(&Value::from(u64::MAX), 8, 0).unwrap_err(), integer(&Value::from(u64::MAX)).unwrap_err());
     }
 
     #[test]
@@ -6118,7 +6237,8 @@ mod tests {
         let mut used = r.storage_bound();
         let mut bodies = Vec::new();
         r.storage_scans.set(0);
-        for _ in 0..usize::from(BOUND_REFRESH) + 1 {
+        r.bound_growths.set(BOUND_REFRESH - 512);
+        for _ in 0..512 + 1 {
             bodies.push(r.try_reserve_bounded_struct(&scalar, used, Some(0)).unwrap());
             used += charge;
         }
@@ -6436,9 +6556,10 @@ mod tests {
         let mut registry = Registry::default();
         let layout = crate::record_layout::LayoutRef::new(crate::record_layout::Layout::new(vec![("x".into(), 11)]).unwrap());
         let charge = crate::typed::heap::charge(&layout);
-        let count = usize::from(BOUND_REFRESH);
+        let count = 512;
         let array = registry.new_array(vec![Some(n(0.0)); count], 0).unwrap();
         let base = registry.storage_bytes();
+        registry.bound_growths.set(BOUND_REFRESH - 512);
         registry.storage_scans.set(0);
         for i in 0..count {
             let point = registry

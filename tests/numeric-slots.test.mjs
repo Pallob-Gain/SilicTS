@@ -80,15 +80,144 @@ test('a case literal takes the width of the switch value', t => compareTyped(t, 
 	row.n = 1;
 `, ['tenth minus three huge none tenth tenth large', 'most wide wide low byte seven', 'tenthtextabsentnone', 'field', 'slot'], () => {}));
 
+test('a conditional literal and the literal value of a switch take the width of the other side', t => compareTyped(t, `
+	const hit = (x: f64, first: boolean): string => {
+		let text = '';
+		text += x === (first ? 0.1 : 0.2); text += (first ? 0.1 : 0.2) == x; text += x < (first ? 0.1 : 0.2);
+		text += x * (first ? 0.1 : first === false ? 0.2 : 7);
+		switch (0.1) { case x: text += ' hit'; break; default: text += ' miss'; }
+		switch (first ? 0.1 : 0.2) { case x: text += ' hit'; break; default: text += ' miss'; }
+		switch (x) { case first ? 0.1 : 0.2: text += ' hit'; break; default: text += ' miss'; }
+		return text;
+	};
+	const single = (x: f32): string => { switch (0.1) { case x: return 'hit'; default: return 'miss'; } };
+	const part = (x: int): f64 => x * (x > 1 ? 0.5 : 0.25);
+	console.log(hit(0.1, true));
+	console.log(hit(0.2, false));
+	console.log(single(0.1) + ' ' + single(0.2) + ' ' + part(3));
+`, ['truetruefalse0.010000000000000002 hit hit hit', 'truetruefalse0.04000000000000001 miss hit hit', 'hit miss 1.5'], () => {}));
+
+test('a union of literals stores all its values in one type', t => compareTyped(t, `
+	type Gain = 0.5 | 5;
+	class Mixer { constructor(public gain: Gain) {} set(gain: Gain): f64 { return gain / 2 + this.gain / 2; } }
+	function pick(high: boolean): Gain { if (high) return 5; return 0.5; }
+	function half(gain: Gain): f64 { return gain === 5 ? 2.5 : gain / 2; }
+	function large(x: 1 | 4000000000): boolean { return x === 1; }
+	function optional(gain: Gain = 5, more?: Gain): f64 { return gain / 2 + (more ?? 0); }
+	const mixer = new Mixer(5), list: Gain[] = [5, 0.5];
+	list.push(5);
+	const next: Gain = pick(true);
+	console.log([half(5), half(0.5), pick(true) / 2, pick(false) / 2, next / 2, mixer.set(5), mixer.gain / 2, list[2]! / 2].join(' '));
+	console.log([large(1), large(4000000000), optional(), optional(0.5, 5), list.includes(5)].join(' '));
+	function each(use: (gain: Gain) => void): void { use(5); use(0.5); }
+	each((gain: Gain) => { console.log(String(gain === 5) + gain); });
+`, ['2.5 0.25 2.5 0.25 2.5 5 2.5 2.5', 'true false 2.5 5.25 true', 'true5', 'false0.5'], () => {}));
+
+test('a literal switch value needs one floating type for its cases', () => {
+	assert.throws(() => compileSource("const f = (x: f32, y: f64): string => { switch (0.1) { case x: return 'x'; case y: return 'y'; default: return ''; } }; console.log(f(0.1, 0.1));",
+		{ fileName: 'main.ts' }), /The cases have different floating types/);
+});
+
 test('an equality test that can never hold for an unknown width is a compile error', () => {
 	const compile = source => compileSource(`${values} row.n = 1; const at: int = seven - 6, slots: [int, u64] = [7, most], map = new Map<int, f64>([[1, 0.1]]);
 		function duo<A, B>(a: A, b: B): [A, B] { const made: [A, B] = [a, b]; return made; }
 		${source}`, { fileName: 'main.ts' });
-	for (const use of ['pair[at] === 0.1', '0.1 !== pair[at]', 'pair?.[at] === 0.1', 'slots[at] === 18446744073709551615', "row[at > 0 ? 'd' : 'n'] === 0.1", 'duo(seven, row.d)[1] === 0.1'])
+	for (const use of ['pair[at] === 0.1', '0.1 !== pair[at]', 'pair?.[at] === 0.1', 'slots[at] === 18446744073709551615', "row[at > 0 ? 'd' : 'n'] === 0.1"])
 		assert.throws(() => compile(`console.log('' + (${use}));`), /never equals this literal/, use);
 	assert.throws(() => compile("switch (pair[at]) { case 0.1: console.log('x'); }"), /never equals this literal/);
-	assert.throws(() => compile("for (const [k, v] of map) console.log('' + k + (v === 0.1));"), /never equals this literal/);
+	compile("for (const [k, v] of map) console.log('' + k + (v === 0.1)); console.log('' + (duo(seven, row.d)[1] === 0.1));");
 	// These literals have the same value at every width, or are only ordered.
 	compile("console.log('' + (pair[at] === 0.5) + (pair[at] === 7) + (pair[at] < 0.1) + (slots[at] === 9007199254740993)); for (const [k, v] of map) if (v > 0.05) console.log('' + k);");
 	compile("console.log('' + (f64(pair[at]) === 0.1) + (u64(slots[at]) === 18446744073709551615) + (pair[at] === row.d));");
+});
+
+// Each place of a literal, with the lines that show its exact value in the type T.
+const literalPlaces = {
+	parameter: v => [`const f = (x: T = ${v}): T => x; show(f()); show(f(${v}));`, 2],
+	pattern: v => [`const f = ({ a = ${v} }: { a?: T }): T => a; show(f({}));`, 1],
+	arrayPattern: v => [`const f = ([a = ${v}]: T[]): T => a; show(f([])); const rows: T[][] = [[]]; for (const [a = ${v}] of rows) show(a); const [[a = ${v}]] = rows; show(a);`, 3],
+	assignedPattern: v => [`let a: T = 0; const none: { a?: T, l: T[] } = { l: [] }; ({ a = ${v} } = none); show(a); a = 0; [a = ${v}] = none.l; show(a);`, 2],
+	field: v => [`class C { v: T = ${v}; #own: T = ${v}; static #all: T = ${v}; get own(): T { return this.#own; } static all(): T { return C.#all; } } const c = new C(); show(c.v); show(c.own); show(C.all());`, 3],
+	record: v => [`const r: { v: T, l: T[], d: Record<string, T> } = { v: ${v}, l: [${v}], d: { k: ${v} } }; show(r.v); show(r.l[0]); show(r.d.k);`, 3],
+	branch: v => [`const f = (b: boolean, x?: T): T => b ? ${v} : x ?? ${v}; show(f(true)); show(f(false));`, 2],
+	satisfied: v => [`const x = ${v} satisfies T, l = [${v}] satisfies T[]; show(x); show(l[0]);`, 2],
+	table: v => [`const l: readonly T[] = [${v}]; for (const x of l) if (x === ${v} && ${v} === x && !(x < ${v})) show(x);`, 1],
+	search: v => [`const l: T[] = [${v}]; if (l.includes(${v}) && l.indexOf(${v}) === 0 && l.lastIndexOf(${v}) === 0) show(l[0]);`, 1],
+	collection: v => [`const s = new Set<T>([${v}]), m = new Map<T, T>([[${v}, ${v}]]); s.add(${v}); if (s.has(${v}) && s.size === 1) show(m.get(${v})!);`, 1],
+	label: v => [`const x: T = ${v}; switch (x) { case ${v}: show(x); break; default: text += 'missed '; }`, 1],
+	produced: v => [`function* g(): Generator<T> { yield ${v}; } for (const x of g()) show(x); show(id<T>(${v}));`, 2],
+};
+const literals = {
+	f64: [['0.1', '0.1', '0.05'], ['1e300', '1e+300', '5e+299'], ['7', '7', '3.5']],
+	f32: [['0.1', '0.1', '0.05'], ['7', '7', '3.5']],
+	i64: [['-9223372036854775808', '-9223372036854775808', '-4611686018427387904'], ['7', '7', '3']],
+	u64: [['18446744073709551615', '18446744073709551615', '9223372036854775807'], ['7', '7', '3']],
+	uint: [['4294967295', '4294967295', '2147483647']],
+	u8: [['255', '255', '127']],
+	i8: [['-128', '-128', '-64']],
+};
+for (const [kind, values] of Object.entries(literals)) test(`a literal in every place of a ${kind} has its exact value`, t => {
+	const functions = [], calls = [], expected = [];
+	for (const [i, [value, text, half]] of values.entries()) for (const [place, write] of Object.entries(literalPlaces)) {
+		const id = `${place}${i}`, [body, count] = write(value);
+		functions.push(`function ${id}(): string { let text = ''; const show = (x: T): void => { text += \`\${x} \${x / 2} \`; }; ${body} return text; }`);
+		calls.push(`console.log('${id} ' + ${id}());`);
+		expected.push(`${id} ${`${text} ${half} `.repeat(count)}`);
+	}
+	return compareTyped(t, `type T = ${kind}; function id<X>(x: X): X { return x; } ${functions.join('\n')} ${calls.join('\n')}`, expected, () => {});
+});
+
+test('an enum member is a constant and an enum value has the type of its enum', t => compareTyped(t, `
+	enum Real { Tenth = 0.1, Three = 3 }
+	enum Whole { Seven = 7, Three = 3 }
+	enum Wide { Most = 9007199254740993, One = 1 }
+	const half = (x: f64): f64 => x / 2, seven: int = 7;
+	const tenth: f64 = Real.Tenth, table = new Map<Whole, Whole>([[Whole.Seven, Whole.Three]]), pair: [Whole, string] = [Whole.Seven, 'x'];
+	console.log(\`\${tenth} \${tenth === Real.Tenth} \${half(Real.Tenth)} \${half(Whole.Seven)} \${tenth * Real.Three}\`);
+	switch (tenth) { case Real.Tenth: console.log('tenth'); break; default: console.log('WRONG'); }
+	const reals: Real[] = [Real.Tenth, Real.Three], wholes: Whole[] = [Whole.Seven, Whole.Three], wides: Wide[] = [Wide.Most, Wide.One];
+	console.log(\`\${reals[1]! / 2} \${wholes[0]! / 2} \${wholes[0]! * 1.5} \${wides[0]! + 1} \${wholes.includes(Whole.Three)} \${reals.indexOf(Real.Tenth)}\`);
+	for (const x of wholes) { const plain: int = x, long: i64 = x; console.log(\`\${x * 0.5} \${plain / 2} \${long}\`); }
+	for (const [k, v] of table) console.log(\`\${k * 0.5} \${v / 2} \${table.get(k)! * 0.5}\`);
+	const flip = (x: Whole): Whole => x === Whole.Seven ? Whole.Three : Whole.Seven, [first, name] = pair;
+	console.log(\`\${flip(Whole.Three) * 0.5} \${first * 0.5}\${name}\`);
+	function wide(x: Wide): string { switch (x) { case Wide.Most: return 'most ' + x; case Wide.One: return 'one'; } }
+	console.log(wide(wides[0]!) + ' ' + wide(Wide.One) + ' ' + (seven === Whole.Seven));
+`, ['0.1 true 0.05 3.5 0.30000000000000004', 'tenth', '1.5 3 10.5 9007199254740994 true 0', '3.5 3 7', '1.5 1 3', '3.5 1 1.5', '3.5 3.5x', 'most 9007199254740993 one true'], () => {}));
+
+test('a constant table and a destructured literal keep one type for each slot', t => compareTyped(t, `
+	const n: int = 5, real: f64 = 0.1;
+	const flags = [4294967295, 7] as const, mixed = [1.0, 0.5] as const, large = [18446744073709551615] as const;
+	const first: uint = flags[0], most: u64 = large[0], one: f32 = mixed[0], real1: f64 = real satisfies f64;
+	console.log(\`\${first} \${flags[1]! / 2} \${most} \${one / 2} \${mixed[1] / 2} \${real1 / 2}\`);
+	const rows = [['a', 7], ['b', 9]] as const;
+	for (const [k, v] of rows) console.log(k + v / 2);
+	const [a, b] = [n, 0.5], { p: { x }, q: [y] } = { p: { x: 5 }, q: [real] }, [c, d] = n > 4 ? [n, 0.5] : [1, 7];
+	console.log(\`\${a / 2} \${b / 2} \${x / 2} \${y / 2} \${c / 2} \${d / 4}\`);
+	const f = ({ u = 7, w = 0.5 } = { u: 9 }): string => \`\${u / 2} \${w / 2}\`, g = ({ u = 7 } = {}): string => '' + u / 2;
+	console.log(f() + ' ' + g());
+`, ['4294967295 3 18446744073709551615 0.5 0.25 0.05', 'a3', 'b4', '2 0.25 2 0.05 2 0.125', '4 0.25 3'], () => {}));
+
+test('an accessor pair has the type of its getter, and a constructor reads the fields that it has set', t => compareTyped(t, `
+	class Level {
+		half: f64; twice: f64; list: int[]; count: int;
+		constructor(private step: f64) { this.half = this.twice = step / 2; this.half += 0.25; this.twice = this.half * 2; this.list = [1, 2]; this.count = this.list.length; }
+		set value(x: f64) { this.half = x; }
+		get value(): f64 { return this.half; }
+		get wide() { return this.step; }
+	}
+	const level = new Level(1.5);
+	console.log(\`\${level.value / 2} \${level.twice} \${level.count / 2} \${level.wide / 2}\`);
+	level.value = 2.5; level.value += 1;
+	console.log(\`\${level.value / 2} \${Object.keys(level).join()}\`);
+`, ['0.5 2 1 0.75', '1.75 step,half,twice,list,count'], () => {}));
+
+test('a getter and a setter of different numeric types are a compile error', () => {
+	assert.throws(() => compileSource('class C { n: int = 1; get v(): int { return this.n; } set v(x: f64) { this.n = x; } } const c = new C(); c.v = 2.5; console.log(String(c.v));',
+		{ fileName: 'main.ts' }), /The getter returns i32 and the setter takes f64/);
+});
+
+test('a default for a slot of unknown type is a compile error', () => {
+	for (const source of ['const f = ({ a = 7 }) => "" + a / 2; const v: f64 = 2.5; console.log(f({ a: v }));'])
+		assert.throws(() => compileSource(source, { fileName: 'main.ts' }), /numeric type of this slot is not known here/, source);
 });

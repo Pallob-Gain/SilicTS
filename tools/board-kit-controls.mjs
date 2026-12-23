@@ -207,7 +207,120 @@ function growthMemory() {
 	return totals;
 }
 
-const checks = { strings, vary, dispatch, ownership, records, 'json-rows': jsonRows, 'json-stringify': jsonStringify,
+// The inputs of functions.ts keep one change of every earlier round.
+function functions(round) {
+	const f = Math.fround, count = 256, sum = (list, value = x => x) => list.reduce((total, x) => total + value(x), 0);
+	const ints = [], order = [], floats = [], points = [], items = [], holes = [], bytes = [], grid = [];
+	for (let i = 0; i < count; i++) {
+		ints.push(i * 7 % 97);
+		order.push(i * 2);
+		floats.push(i / 2);
+		points.push(i);
+		items.push({ id: i, name: i % 3 ? 'left' : 'right', on: i % 2 === 0 });
+		holes.push(i % 4 ? i : undefined);
+		bytes.push(i * 31 & 255);
+		if (i < 16) grid.push(Array.from({ length: 16 }, (_, j) => i * 2 + j));
+	}
+	for (let r = 1; r <= round; r++) {
+		ints[r] = r * 3;
+		order[r * 4] = r;
+		order.sort((a, b) => a - b);
+		floats[r] = r * 2;
+		points[r] = r * 4;
+		items[r * 2].name = r % 2 ? 'left' : 'none';
+		holes[r * 4] = r;
+		bytes[r] = r;
+		grid[r % 16][r % 7] = r * 3;
+	}
+	let text = '', csv = [];
+	for (let i = 0; i < count; i++) {
+		text += (i + round) % 5 === 2 ? ' ' : 'a';
+		if (i < 64) csv.push(i * 7 + round);
+	}
+	const spaces = [...text].flatMap((c, i) => c === ' ' ? [i] : []);
+	let crc = 0xffffffff;
+	for (const byte of bytes) {
+		crc = (crc ^ byte) >>> 0;
+		for (let k = 0; k < 8; k++) crc = crc & 1 ? (crc >>> 1 ^ 0xedb88320) >>> 0 : crc >>> 1;
+	}
+	let cells = 0;
+	for (let i = 0; i < 16; i++) for (let j = 0; j < 16; j++) cells += grid[i][j] * grid[j][i];
+	const names = Array.from({ length: 16 }, (_, i) => 'key' + i);
+
+	// Five passes, one of them untimed. Some cases carry state between passes.
+	const five = run => run() + run() + run() + run() + run();
+	let shared = 0, mode = 0, integral = 0, last = 0;
+	const ring = [];
+	function control() {
+		let value = 0;
+		for (let i = 0; i < count; i++) {
+			const error = f(10 + round - value);
+			integral = f(integral + f(error * 0.25));
+			const change = f(f(0.0625 * f(error - last)) / 0.25);
+			last = error;
+			value = Math.max(-100, Math.min(100, f(f(f(1.25 * error) + f(0.125 * integral)) + change)));
+		}
+		return Math.trunc(f(value * 1000));
+	}
+	function wave() {
+		let total = 0;
+		for (let i = 0; i < count; i++) total = f(total + f(f(Math.sin(f(i * f(0.1)))) + 1));
+		return Math.trunc(total);
+	}
+	function floors() {
+		let total = 0;
+		for (let i = 0; i < count; i++) total = f(total + f(Math.floor(f(i * f(0.3))) + Math.abs(i - 20)));
+		return Math.trunc(total);
+	}
+	return {
+		'char-code': 5 * spaces.length,
+		'char-of': 5 * (count - spaces.length),
+		'char-index': 5 * (count - spaces.length),
+		'char-search': 5 * sum(spaces),
+		'char-build': 5 * (64065 + (63 + round) % 26),
+		'format-ints': 5 * sum(Array.from({ length: 64 }, (_, i) => `v=${i + round} t=${i * 10}`.length)),
+		'slice': 5 * sum(Array.from({ length: 64 }, (_, i) => Number(text.slice(i, i + 4) === 'aaaa'))),
+		'split-parse': 5 * sum(csv),
+		'join': 5 * names.join(',').length,
+		'list-of': 5 * sum(ints),
+		'list-index': 5 * Math.trunc(sum(floats)),
+		'points-of': 5 * Math.trunc(sum(points, x => x * 0.5)),
+		'items-of': 5 * sum(items, item => item.on && item.name === 'left' ? item.id : 0),
+		'optional-of': 5 * sum(holes, x => x ?? 1),
+		'matrix-cell': 5 * cells,
+		'crc-byte': 5 * (crc >>> 8),
+		'for-each': 5 * sum(ints),
+		'reduce': 5 * sum(ints),
+		'filter': 5 * ints.filter(x => x > 40).length,
+		'find-index': -5,
+		'some': 0,
+		'push-list': 5 * count,
+		'map-string': 5 * 16 * sum(names, name => name.length + round),
+		'sort': 5 * (order[0] + order[128] * 1000),
+		'state-string': five(() => {
+			let runs = 0;
+			for (let i = 0; i < count; i++) {
+				if (mode === 1) runs++;
+				mode = (mode + 1) % 3;
+			}
+			return runs;
+		}),
+		'module-add': five(() => shared += count * (count - 1) / 2),
+		'pid-step': five(control),
+		'ring-push': 5,
+		'ring-mean': five(() => {
+			// The last 64 of 256 values stay in the ring.
+			for (let i = 0; i < 64; i++) ring[i] = 192 + i + round;
+			return Math.trunc(4 * f(sum(ring) / 64));
+		}),
+		'sine': 5 * wave(),
+		'floor-abs': 5 * floors(),
+		'try-catch': 5 * count * (count - 1) / 2,
+		'wide-sum': 5 * sum(Array.from({ length: count }, (_, i) => i * i)),
+	};
+}
+
+const checks = { strings, functions, vary, dispatch, ownership, records, 'json-rows': jsonRows, 'json-stringify': jsonStringify,
 	'typed-memory': typedMemory, json, keys, growth, 'growth-memory': growthMemory };
 export function controlJob(entry) {
 	if (typeof entry !== 'string' || !Object.hasOwn(checks, entry)) throw new Error('Unknown stand-alone control');

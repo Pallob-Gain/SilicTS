@@ -56,7 +56,9 @@ const additionSource = `
 			function run():int{let total=0;for(let i=0;i<20;i++){total=add(total,i);total=sum3(total,i,1);}return total;}
 			function count():int{let equal=0;for(let i=0;i<20;i++){if(same(i,3)){equal++;}}return equal;}
 			console.log('numbers',run(),count());
-			console.log('map',[1,2,3].map(value=>add(value,1)).join(','));`;
+			// A literal callback would run inside its caller.
+			const next=(value:int):int=>add(value,1);
+			console.log('map',[1,2,3].map(next).join(','));`;
 
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }

@@ -52,6 +52,8 @@ pub(super) struct Views {
     sites: BTreeMap<usize, Access>,
     receivers: Vec<usize>,
     resets: BTreeMap<usize, Vec<usize>>,
+    /// The layout to ask for at an element read.
+    opens: BTreeMap<usize, usize>,
 }
 
 /// Facts owned by the emitter.
@@ -63,6 +65,9 @@ pub(super) struct Context<'a> {
     /// Another lowering can step over the labels which clear a pointer.
     pub fused: bool,
     pub layout: Option<Layout10>,
+    /// Element reads which can return the view of the record they store, and
+    /// the register that receives it.
+    pub opens: BTreeMap<usize, usize>,
 }
 
 fn access(f: &Function, a: &Analysis, pc: usize) -> Option<(usize, usize, usize, bool)> {
@@ -200,19 +205,35 @@ impl Views {
             && (!publish(pc, value) || context.layout.is_some()));
 
         let open = open_receivers(p, f, &sites);
-        let incoming = flow(f, a, &open, &sites)?;
-        for (leader, members) in webs(f, &sites, &incoming)? {
-            let receiver = sites[&leader].1;
+        // One layout for all accesses which can share a pointer.
+        let find = |members: &[usize]| {
+            let accesses: Vec<_> = members.iter().copied().filter(|pc| sites.contains_key(pc)).collect();
+            let receiver = sites[accesses.first()?].1;
+            if !open.contains(&receiver) {
+                return witness(p, &sites, &accesses, |_, fields| scalar_only(fields));
+            }
             let known = f.bindings.record_layouts.get(receiver).copied().flatten();
-            let found = if open.contains(&receiver) {
-                witness(p, &sites, &members, |id, _| known.map_or(f.bindings.open_layouts.contains(&id), |own| own == id))
-                    .map(|(layout, offsets)| (layout | RECORD_VIEW_OPEN as usize, offsets))
-            } else {
-                witness(p, &sites, &members, |_, fields| scalar_only(fields))
-            };
-            let Some((layout, offsets)) = found else { continue };
+            witness(p, &sites, &accesses, |id, _| known.map_or(f.bindings.open_layouts.contains(&id), |own| own == id))
+                .map(|(layout, offsets)| (layout | RECORD_VIEW_OPEN as usize, offsets))
+        };
+        // An element read serves all accesses it reaches, or none.
+        let mut opens = context.opens.clone();
+        let (incoming, webs) = loop {
+            let incoming = flow(f, a, &open, &sites, &opens)?;
+            let webs = webs(f, &sites, &opens, &incoming)?;
+            let before = opens.len();
+            for members in webs.values() {
+                if members.iter().any(|pc| opens.contains_key(pc)) && find(members).is_none() {
+                    opens.retain(|pc, _| !members.contains(pc));
+                }
+            }
+            if opens.len() == before { break (incoming, webs); }
+        };
+        for (leader, members) in webs {
+            let Some((layout, offsets)) = find(&members) else { continue };
             debug_assert!(members.contains(&leader));
-            for (&pc, offset) in members.iter().zip(offsets) {
+            for &pc in members.iter().filter(|pc| opens.contains_key(pc)) { result.opens.insert(pc, layout); }
+            for (&pc, offset) in members.iter().filter(|pc| sites.contains_key(pc)).zip(offsets) {
                 let (value, receiver, c, store) = sites[&pc];
                 let held = match incoming[pc].unwrap_or_default().held(receiver) {
                     Held::Maybe if context.fused => Held::No,
@@ -249,6 +270,11 @@ impl Views {
         for r in &self.receivers {
             writeln!(out, "  %view_{r} = alloca ptr\n  store ptr null, ptr %view_{r}").unwrap();
         }
+    }
+
+    /// The layout which the element read at `pc` looks for.
+    pub(super) fn opens(&self, pc: usize) -> Option<usize> {
+        self.opens.get(&pc).copied()
     }
 
     pub(super) fn reset(&self, out: &mut String, start: usize) {
@@ -318,7 +344,7 @@ view_fast_{pc}:
             if site.publish {
                 // The slot only ever holds this scalar kind. Replacing it
                 // cannot release an owner or change a quota.
-                let written = spills::write_frame(out, f, &a.kinds, &[value], pc, native.unwrap());
+                let written = spills::write_frame(out, f, &a.kinds, &[value], format_args!("view_{pc}"), native.unwrap());
                 debug_assert!(written);
             }
         }
@@ -331,7 +357,9 @@ view_fast_{pc}:
 
 type Site = (usize, usize, usize, bool);
 
-fn flow(f: &Function, a: &Analysis, open: &BTreeSet<usize>, sites: &BTreeMap<usize, Site>) -> Option<Vec<Option<State>>> {
+fn flow(
+    f: &Function, a: &Analysis, open: &BTreeSet<usize>, sites: &BTreeMap<usize, Site>, opens: &BTreeMap<usize, usize>,
+) -> Option<Vec<Option<State>>> {
     let n = f.blocks.len();
     let mut incoming: Vec<Option<State>> = vec![None; n];
     let mut queue = VecDeque::new();
@@ -352,7 +380,7 @@ fn flow(f: &Function, a: &Analysis, open: &BTreeSet<usize>, sites: &BTreeMap<usi
             state = State::default();
         }
         let before = state;
-        if let Some(&(_, receiver, ..)) = sites.get(&pc) {
+        if let Some(receiver) = sites.get(&pc).map(|site| site.1).or_else(|| opens.get(&pc).copied()) {
             add(&mut state.any, receiver);
             add(&mut state.all, receiver);
         }
@@ -372,24 +400,27 @@ fn flow(f: &Function, a: &Analysis, open: &BTreeSet<usize>, sites: &BTreeMap<usi
     Some(incoming)
 }
 
-/// Accesses which can share a pointer must agree on one expected layout.
+/// Accesses which can share a pointer must agree on one expected layout. So
+/// must the element read that supplies it.
 fn webs(
-    f: &Function, sites: &BTreeMap<usize, Site>, incoming: &[Option<State>],
+    f: &Function, sites: &BTreeMap<usize, Site>, opens: &BTreeMap<usize, usize>, incoming: &[Option<State>],
 ) -> Option<BTreeMap<usize, Vec<usize>>> {
-    let mut parent: BTreeMap<usize, usize> = sites.keys().map(|&pc| (pc, pc)).collect();
+    let mut parent: BTreeMap<usize, usize> = sites.keys().chain(opens.keys()).map(|&pc| (pc, pc)).collect();
     fn root(parent: &BTreeMap<usize, usize>, mut pc: usize) -> usize {
         while parent[&pc] != pc { pc = parent[&pc]; }
         pc
     }
     let mut budget = 64 * f.blocks.len() + 1024;
     let mut seen = vec![usize::MAX; f.blocks.len()];
-    for (&site, &(_, receiver, ..)) in sites {
+    for (site, receiver) in sites.iter().map(|(&pc, site)| (pc, site.1)).chain(opens.iter().map(|(&pc, &r)| (pc, r))) {
         let mut work = vec![site];
         while let Some(pc) = work.pop() {
             budget = budget.checked_sub(1)?;
             let mut visit = |next: usize| {
                 if seen[next] == site || !incoming[next].is_some_and(|state| has(&state.any, receiver)) { return; }
                 seen[next] = site;
+                // This read replaces the record.
+                if opens.get(&next) == Some(&receiver) { return; }
                 if sites.get(&next).is_some_and(|&(_, r, ..)| r == receiver) {
                     let (from, to) = (root(&parent, site), root(&parent, next));
                     parent.insert(from.max(to), from.min(to));
@@ -402,7 +433,7 @@ fn webs(
         }
     }
     let mut result: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for &pc in sites.keys() { result.entry(root(&parent, pc)).or_default().push(pc); }
+    for &pc in parent.keys() { result.entry(root(&parent, pc)).or_default().push(pc); }
     Some(result)
 }
 
@@ -410,7 +441,7 @@ fn webs(
 /// runtime compares the whole layout first, then just the fields up to the
 /// last one used here, so another class with the same prefix also matches.
 fn witness(
-    p: &Program, sites: &BTreeMap<usize, Site>, members: &[usize], admits: impl Fn(usize, &[(String, u8)]) -> bool,
+    p: &Program, sites: &BTreeMap<usize, Site>, accesses: &[usize], admits: impl Fn(usize, &[(String, u8)]) -> bool,
 ) -> Option<(usize, Vec<u16>)> {
     let mut best: Option<(usize, usize, Vec<u16>)> = None;
     for (id, constant) in p.constants.iter().enumerate().take(1 << 16) {
@@ -423,7 +454,7 @@ fn witness(
             let i = fields.iter().position(|(name, kind)| name == key && *kind == (c >> 16) as u8)?;
             (c >> 24 == 0 || c >> 24 == i + 1).then_some(i)
         };
-        let Some(used) = members.iter().map(index).collect::<Option<Vec<_>>>() else { continue };
+        let Some(used) = accesses.iter().map(index).collect::<Option<Vec<_>>>() else { continue };
         let Ok(offsets) = FixedLayout::offsets(fields) else { continue };
         let count = used.iter().max()? + 1;
         best = Some((fields.len(), id | count << 16, used.iter().map(|&i| offsets[i]).collect()));

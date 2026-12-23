@@ -4,6 +4,8 @@ import { COLLECTION } from './collections.mjs';
 import { OP } from './bytecode.mjs';
 import { REP } from './types.mjs';
 import { listCounter } from './number-map.mjs';
+import { VALUE } from './library.mjs';
+import { MACHINE_OP as M } from './numeric-bytecode.mjs';
 
 // Fold only inert string leaves. Check each operand independently so a
 // malformed surrogate pair cannot be hidden by concatenating its halves.
@@ -475,7 +477,9 @@ export class ControlFlowLanguage {
 		// A keys(), values() or entries() call written in the loop head has
 		// no other reader. Its receiver and mode start the same cursor.
 		const table = synchronous && !direct && collection.tableLoop(node, target => this.immutableOrigin(target));
-		const source=fn.expression(direct?.receiver ?? table?.receiver ?? node.expression);
+		const fresh = fn.registers;
+		let source=fn.expression(direct?.receiver ?? table?.receiver ?? node.expression);
+		const element = indexed && dense === undefined && !retained && !protocol.protocols ? this.elementRead(node, type) : undefined;
 		let record,start,value,exits,tail,indexing,pair,scalarItem,reduce;
 		const range = !isIn && !direct && this.compiler.generatorLanguage.rangeLoop(fn, node, source);
 		const privateIterator = protocol.privateLoops.get(node);
@@ -484,11 +488,17 @@ export class ControlFlowLanguage {
 			scalarItem = !awaiting;
 		} else if (privateIterator) {
 			({ record, start, value, exits, scalarItem, reduce } = protocol.privateLoop(fn, node, source, privateIterator));
-		} else if (dense !== undefined || retained || indexed && this.compiler.typedHeap?.listLoops.has(node)) {
+		} else if (dense !== undefined || retained || element || indexed && this.compiler.typedHeap?.listLoops.has(node)) {
 			this.compiler.libraryLanguage.use(fn, node);
 			// The proof excludes custom iterators and sparse writes. Re-read the
 			// length after every body, including push, pop and truncation.
-			const counter = listCounter(fn, node, dense ?? (retained && this.compiler.machine ? 6 : undefined));
+			if (element && source < fresh && !this.boundOnce(node.expression)) {
+				// The loop keeps the array that it started with.
+				const copy = fn.register(node);
+				fn.emit(OP.MOVE, copy, source);
+				source = copy;
+			}
+			const counter = listCounter(fn, node, dense ?? (element || retained && this.compiler.machine ? 6 : undefined));
 			const length = fn.register(node), more = fn.register(node);
 			value = fn.register(node);
 			record = { builtin: true };
@@ -498,8 +508,11 @@ export class ControlFlowLanguage {
 			exits = [fn.emit(OP.JUMP_FALSE, more)];
 			if (direct?.key === 'keys') fn.emit(OP.MOVE, value, counter.index);
 			else {
-				fn.emit(OP.SEQ_GET, value, source, counter.index);
-				if (!retained) {
+				fn.emit(element?.absent ? OP.SEQ_AT : OP.SEQ_GET, value, source, counter.index);
+				if (element) {
+					if (element.rep !== undefined) fn.recordScalarRead(value, element.rep);
+					scalarItem = true;
+				} else if (!retained) {
 					fn.emit(OP.UNBOX, value, value, counter.rep, node);
 					scalarItem = true;
 				}
@@ -510,6 +523,24 @@ export class ControlFlowLanguage {
 				}
 			}
 			counter.advance();
+		} else if (!isIn && !awaiting && this.compiler.machine && this.compiler.libraryLanguage.string(type)) {
+			// Text never changes. The cursor is the byte offset of the next
+			// character, so a step costs the same everywhere in the string.
+			this.compiler.libraryLanguage.use(fn, node, false);
+			const text = fn.register(node), offset = fn.register(node), more = fn.register(node);
+			fn.emit(OP.MOVE, text, source);
+			fn.emit(OP.CONST, offset, this.compiler.constant({ primitive: 6, bits: '0' }, node));
+			const end = this.compiler.libraryLanguage.op(fn, VALUE.TEXT_BYTES, [text], node);
+			value = fn.register(node);
+			const width = fn.register(node);
+			record = { builtin: true };
+			start = fn.instructions.length;
+			fn.emit(OP.PRIMITIVE, more, offset, (6 | M.LT << 8 | end << 16) >>> 0, node);
+			exits = [fn.emit(OP.JUMP_FALSE, more)];
+			fn.emit(OP.VALUE_OP, value, VALUE.TEXT_NEXT, 2 << 16 | text, node);
+			fn.emit(OP.VALUE_OP, width, VALUE.TEXT_BYTES, 1 << 16 | value, node);
+			fn.emit(OP.PRIMITIVE, offset, offset, (6 | M.ADD << 8 | width << 16) >>> 0, node);
+			scalarItem = true;
 		} else if (!isIn && this.plainGenerator(fn, node, source)) {
 			protocol.use(fn, node);
 			record = { iterator: source, builtin: false, awaiting, knownSync: true };
@@ -563,8 +594,8 @@ export class ControlFlowLanguage {
 						if(!ts.isOmittedExpression(item))this.compiler.libraryLanguage.bindPattern(fn,item.name,pair[index],constant,item);
 					});
 				} else {
-					// A dense numeric load or private step already has a stable
-					// scalar for this trip. Only captures need a fresh cell.
+					// An element load or private step already has a stable
+					// value for this trip. Only captures need a fresh cell.
 					if (scalarItem && constant && ts.isIdentifier(declaration.name) &&
 						!this.compiler.asyncLanguage.captured.has(this.compiler.parameterSymbol(declaration.name) ??
 							this.compiler.checker.getSymbolAtLocation(declaration.name))) {
@@ -578,7 +609,9 @@ export class ControlFlowLanguage {
 						if (item && !item.cell) item.classTag = this.compiler.classes.classTag(fn, declaration.name, item.register, declaration);
 					}
 				}
-			}else if(this.compiler.libraryLanguage.assignmentPattern(initializer))this.compiler.libraryLanguage.assignPattern(fn,initializer,value);
+			}else if(this.compiler.libraryLanguage.assignmentPattern(initializer))
+				this.compiler.libraryLanguage.assignPattern(fn,initializer,value,this.compiler.libraryLanguage.iterated(node.expression,awaiting));
+			else if(this.compiler.machine?.report.patternStores.has(ts.skipParentheses(initializer)))this.compiler.libraryLanguage.assignmentElement(fn,initializer,()=>value);
 			else fn.writeTarget(initializer,value);
 			fn.statement(node.statement);
 		};
@@ -600,15 +633,78 @@ export class ControlFlowLanguage {
 		for(const jump of exits)fn.patch(jump);for(const jump of loop.breaks)fn.patch(jump);fn.scopes.pop();
 	}
 	/**
+	 * How a loop over a checked array type reads its elements. Each step is
+	 * v.length and v[i], so a hole traps like v[i], except that it reads as
+	 * undefined where the element type has undefined. The result is undefined
+	 * if the source is not checked or not always an array.
+	 */
+	elementRead(node, type) {
+		const { compiler } = this, { checker, primitiveLanguage } = compiler;
+		if (!compiler.machine || node.flags & ts.NodeFlags.JavaScriptFile) return;
+		const parts = type.isUnion() ? type.types : [type];
+		if (!parts.every(part => checker.isArrayType(part) || checker.isTupleType(part))) return;
+		const elements = parts.map(part => checker.getIndexTypeOfType(part, ts.IndexKind.Number) ??
+			(checker.isArrayType(part) ? checker.getTypeArguments(part)[0] : undefined));
+		if (!elements.every(Boolean)) return;
+		const missing = checker.getUndefinedType();
+		// A type parameter can stand for a type with undefined.
+		const absent = elements.some(item => checker.isTypeAssignableTo(missing,
+			item.flags & ts.TypeFlags.TypeParameter ? checker.getBaseConstraintOfType(item) ?? missing : item));
+		if (absent) return { absent };
+		const reps = new Set(elements.map(item => this.scalarRep(item, node.expression)));
+		return { absent, rep: reps.size === 1 ? [...reps][0] : undefined };
+	}
+	/**
+	 * The exact representation of a Boolean or machine scalar type. The number
+	 * rules decide what a new list stores: ([byte] satisfies f32[]) holds f32,
+	 * while TypeScript still shows the type of the byte.
+	 */
+	scalarRep(type, list) {
+		const { checker, machine, primitiveLanguage } = this.compiler, shown = primitiveLanguage.typeKind(type);
+		const stored = shown && list && machine?.report.elementWidth(list), kind = stored ? machine.kind(stored) || 10 : shown;
+		return kind ? kind === 10 ? REP.NUMBER : REP.U8 + kind - 1 : type === checker.getBooleanType() ? REP.BOOL : undefined;
+	}
+	elementScalar(list) {
+		const { checker } = this.compiler, type = checker.getTypeAtLocation(list);
+		const item = checker.getIndexTypeOfType(type, ts.IndexKind.Number) ??
+			(checker.isArrayType(type) ? checker.getTypeArguments(type)[0] : undefined);
+		return item && this.scalarRep(item, list);
+	}
+	/** A name with one binding and no assignment keeps its value. */
+	boundOnce(node) {
+		while (ts.isParenthesizedExpression(node) || ts.isSatisfiesExpression(node)) node = node.expression;
+		if (!ts.isIdentifier(node)) return false;
+		const symbol = this.compiler.resolveSymbol(node), decl = symbol?.valueDeclaration;
+		return symbol?.declarations?.length === 1 &&
+			(ts.isVariableDeclaration(decl) || ts.isParameter(decl) || ts.isBindingElement(decl)) &&
+			!this.assignedNames().has(symbol);
+	}
+	assignedNames() {
+		if (this.assigned) return this.assigned;
+		this.assigned = new Set();
+		const visit = node => {
+			if (ts.isIdentifier(node)) {
+				let target = node;
+				while (ts.isParenthesizedExpression(target.parent) || ts.isAsExpression(target.parent) ||
+					ts.isTypeAssertionExpression(target.parent) || ts.isNonNullExpression(target.parent) ||
+					ts.isSatisfiesExpression(target.parent)) target = target.parent;
+				if (ts.isAssignmentTarget(target)) this.assigned.add(this.compiler.resolveSymbol(node));
+			}
+			ts.forEachChild(node, visit);
+		};
+		for (const file of this.compiler.graph.files) visit(file);
+		return this.assigned;
+	}
+	/**
 	 * Synchronous for-of over a value typed as an array. When the value is an
 	 * array at run time (operation 47, which includes frozen arrays) each step
 	 * reads length and then the element by index, exactly as the built-in array
-	 * iterator does: length is re-read every step, holes read as undefined and
-	 * the source is the value evaluated once. With custom iterator protocols in
-	 * the program an array may carry its own Symbol.iterator, which takes
-	 * precedence, so the index path also requires that it has none. Any other
-	 * value runs the iterator steps emitted after the body (tail) and is closed
-	 * as before. The [array, 'length'] and [array, index] argument windows are
+	 * iterator does: length is re-read every step and the source is the value
+	 * evaluated once. A hole reads as undefined unless elementRead makes it
+	 * trap. With custom iterator protocols in the program an array may carry
+	 * its own Symbol.iterator, which takes precedence, so the index path also
+	 * requires that it has none. Any other value runs the iterator steps
+	 * emitted after the body (tail) and is closed as before. The [array, 'length'] and [array, index] argument windows are
 	 * loaded once, so an indexed step moves no operands.
 	 */
 	arrayLoop(fn,source,node,type){
@@ -640,7 +736,9 @@ export class ControlFlowLanguage {
 		const start=fn.instructions.length,iterate=fn.emit(OP.JUMP_FALSE,indexing);
 		const length=fn.register(node),more=fn.register(node);
 		fn.emit(OP.VALUE_OP,length,1,(2<<16)|lengthWindow);fn.emit(OP.LT,more,index,length);const finished=fn.emit(OP.JUMP_FALSE,more);
-		fn.emit(OP.VALUE_OP,value,1,(2<<16)|itemWindow);fn.emit(OP.ADD,index,index,one);
+		if (this.elementRead(node, type)?.absent === false) fn.emit(OP.SEQ_GET, value, lengthWindow, index);
+		else fn.emit(OP.VALUE_OP,value,1,(2<<16)|itemWindow);
+		fn.emit(OP.ADD,index,index,one);
 		const body=fn.instructions.length;
 		const tail=()=>{
 			fn.patch(iterate);

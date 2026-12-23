@@ -156,6 +156,125 @@ fn list_windows_close_at_anything_that_may_move_a_list() {
     }
 }
 
+/// for (let j = 0; j < n; j++) total += a[n][j] + a[j][n]. PC 17 is spare.
+fn rows() -> Program {
+    typed(vec![
+        op(0, 5, 0, 0), op(0, 6, 0, 0),
+        Operation::Poll, op(3, 7, 6, 0), op(3, 8, 2, 0), i32_op(13, 9, 7, 8),
+        Operation::Branch { register: 9, when_false: 21 },
+        op(3, 10, 2, 0), op(81, 16, 0, 10), op(3, 11, 6, 0), op(81, 12, 16, 11), op(70, 12, 12, 11),
+        op(81, 16, 0, 11), op(81, 13, 16, 10), op(70, 13, 13, 11),
+        i32_op(1, 5, 5, 12), i32_op(1, 5, 5, 13), op(0, 14, 0, 0),
+        op(0, 15, 1, 0), i32_op(1, 6, 6, 15), Operation::Jump { target: 2 },
+        Operation::Return { register: 5 },
+    ], 18, &[0, 16, 17])
+}
+
+#[test]
+fn an_element_read_opens_the_window_of_the_row_it_stores() {
+    let text = body(&rows());
+    let lanes = uvm_runtime::aot::OPEN_LANES | 6;
+    for (pc, index, slot) in [(8, 10, 10), (12, 11, 10)] {
+        let read = text.split(&format!("\npc_{pc}:")).nth(1).unwrap().split(&format!("br label %pc_{}", pc + 1)).next().unwrap();
+        assert!(read.contains(&format!("%element_at_{pc} = load i32, ptr %r{index}
+  %element_{pc} = call i32 @uvm_aot_seq_get_open(ptr %ctx, i32 16, i32 0, i32 %element_at_{pc}, i32 {lanes}, ptr %element)")), "{read}");
+        assert!(!read.contains("uvm_aot_set_primitive"), "the index stays native: {read}");
+        // The window closes before the call and opens after it.
+        let (close, open) = (read.find(&format!("store i32 0, ptr %byte_len_{slot}")).unwrap(),
+            read.find(&format!("store i32 %element_length_{pc}, ptr %byte_len_{slot}")).unwrap());
+        assert!(close < read.find("call i32").unwrap() && read.find("call i32").unwrap() < open, "{read}");
+    }
+    for pc in [10, 13] {
+        assert!(text.contains(&format!("%byte_inside_{pc} = icmp ult i32 %byte_index_{pc}, %byte_limit_{pc}")), "{text}");
+    }
+    // The checked fallback writes back the index that an element read used.
+    let miss = text.split("byte_checked_13:").nth(1).unwrap().split("pc_14:").next().unwrap();
+    assert!(miss.contains("%dirty_10") || miss.contains("i64 %index_int_13"), "{miss}");
+
+    // Anything else that may move a list leaves the rows without a window.
+    let pushed = body(&changed(rows(), 17, op(84, 14, 0, 1 << 16 | 6)));
+    assert!(pushed.contains("i32 %element_at_8, i32 0, ptr %element)"), "{pushed}");
+    assert!(!pushed.contains("byte_inside_10"), "{pushed}");
+    // Another definition of the row has no helper that could open it.
+    let replaced = body(&changed(rows(), 17, op(3, 16, 17, 0)));
+    assert!(!replaced.contains("byte_inside_10"), "{replaced}");
+}
+
+#[test]
+fn an_element_moves_within_a_list_without_a_call() {
+    // Store b[i] = a[i], whose value comes from the checked read before it.
+    let p = changed(lists(), 17, op(82, 4, 6, 11));
+    assert_eq!(windows(&p), [10, 13, 17]);
+    let text = body(&p);
+    let hit = text.split("byte_load_17:").nth(1).unwrap().split("br label").next().unwrap();
+    assert!(hit.contains("load i32, ptr %r11"), "{hit}");
+    // The hit of the read leaves the frame alone, so the checked store writes it.
+    let read = text.split("byte_load_10:").nth(1).unwrap().split("br label").next().unwrap();
+    assert!(read.trim_end().contains("store i1 true, ptr %dirty_11"), "{read}");
+    let miss = text.split("byte_checked_17:").nth(1).unwrap().split("call i32 @uvm_aot_seq_set").next().unwrap();
+    assert!(miss.contains("%dirty_11"), "{miss}");
+}
+
+/// The loop of `lists` with a push to a list that PC 4 makes in r16, or to
+/// `receiver`. PC 5 is spare.
+fn filled(receiver: usize, spare: Operation) -> Program {
+    let mut p = typed(vec![
+        op(3, 3, 0, 0), op(3, 4, 1, 0), op(0, 5, 0, 0), op(0, 6, 0, 0),
+        op(55, 16, 219, 1 << 16 | 5), spare,
+        Operation::Poll, op(3, 7, 6, 0), op(3, 8, 2, 0), i32_op(13, 9, 7, 8),
+        Operation::Branch { register: 9, when_false: 23 },
+        op(3, 10, 3, 0), op(81, 11, 10, 6), op(70, 11, 11, 11),
+        op(3, 12, 4, 0), op(81, 13, 12, 6), op(70, 13, 13, 11),
+        i32_op(1, 5, 5, 11), i32_op(1, 5, 5, 13), op(84, 14, receiver, 1 << 16 | 6),
+        op(0, 15, 1, 0), i32_op(1, 6, 6, 15), Operation::Jump { target: 6 },
+        Operation::Return { register: 5 },
+    ], 17, &[0, 1, 3, 4, 10, 12, 16]);
+    p.functions[0].bindings.compact_lists = true;
+    p
+}
+
+#[test]
+fn a_push_to_a_new_list_keeps_the_other_windows() {
+    let spare = op(0, 14, 0, 0);
+    // Neither parameter can be the list from PC 4.
+    assert_eq!(windows(&filled(16, spare)), [12, 15]);
+    // The pushed value may be the element itself.
+    let mut copied = filled(16, spare);
+    copied.functions[0].blocks[19].operation = op(84, 14, 16, 1 << 16 | 12);
+    assert_eq!(windows(&copied), [12, 15]);
+    // A push to one of the parameters may change both.
+    assert!(windows(&filled(3, spare)).is_empty());
+    // The second list may be the new one.
+    assert_eq!(windows(&filled(16, op(3, 4, 16, 0))), [12]);
+    // The first parameter may hold the new list, or a callee may return it.
+    assert!(windows(&filled(16, op(82, 0, 6, 16))).is_empty());
+    let mut stored = filled(16, spare);
+    stored.functions[0].blocks[11].operation = op(55, 10, 215, 1 << 16 | 16);
+    assert!(!windows(&stored).contains(&12));
+}
+
+#[test]
+fn a_push_takes_its_value_without_the_frame() {
+    // a.push(b[i]), where nothing reads the new length.
+    let push = op(84, 14, 3, 1 << 16 | 14);
+    let program = |change: Operation| {
+        let mut p = changed(lists(), 17, change);
+        p.functions[0].bindings.compact_lists = true;
+        p
+    };
+    let text = body(&program(push));
+    let at = text.split("; silicts-pc 17\n").nth(1).unwrap().split("pc_18:").next().unwrap();
+    assert!(at.contains("call i32 @uvm_aot_seq_push_bits(ptr %ctx, i32 3, i32 6, i64 "), "{at}");
+    assert!(!at.contains("@uvm_aot_set_primitive") && !at.contains("@uvm_aot_seq_op"), "{at}");
+    // A length that something reads, a length write and a program without
+    // compact lists keep the checked operation.
+    let read = op(84, 10, 3, 1 << 16 | 14);
+    let truncate = op(84, 14, 3, 14);
+    for p in [program(read), program(truncate), changed(lists(), 17, push)] {
+        assert!(!body(&p).contains("@uvm_aot_seq_push_bits(ptr %ctx"));
+    }
+}
+
 #[test]
 fn view_windows_survive_calls() {
     assert_eq!(windows(&views()), [11, 14]);

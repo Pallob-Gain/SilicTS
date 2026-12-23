@@ -1870,10 +1870,10 @@ impl<'p, 'a> Builder<'p, 'a> {
             // Numbers, tests, removal and native scalar parsing.
             3 | 12 | 13 | 23 | 25 | 28 | 29 | 32 | 33 | 35 | 37..=44 | 46..=48 | 64 | 69..=72 | 96..=115
             | 130 | 134..=139 | 163..=166 | 169..=172 | 175..=177 | 193 | 201 | 211 | 213 | 215 | 218
-            | 220 | 221 | 225..=235 => self.leaf(a, NONE),
+            | 220 | 221 | 225..=236 => self.leaf(a, NONE),
             // Text, errors, keys, expressions and replacement plans.
             14 | 34 | 36 | 65..=68 | 73..=75 | 77..=79 | 128 | 133 | 192 | 202 | 204 | 206 | 207
-            | 222 | 224 => self.leaf(a, TEXT),
+            | 222 | 224 | 237 => self.leaf(a, TEXT),
             // A loose comparison converts only some operands to text.
             131 => {
                 self.copy(to, values[0]);

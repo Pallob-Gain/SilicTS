@@ -161,12 +161,12 @@ test('async checks use the argument window and never become signature claims', (
 		f.code[0].a === 1 && f.code.some(i => i.op === OP.AWAIT));
 	assert.ok(callback, 'the captured offset precedes the numeric callback parameter');
 	const read = body('read');
-	for (const op of [OP.VALUE_OP, OP.SEQ_GET]) {
-		const pc = read.findIndex(i => i.op === op && read[i.pc + 1]?.op === OP.UNBOX);
-		assert.ok(pc > 0);
-		assert.equal(read[pc + 1].a, read[pc].a);
-		assert.equal(read[pc + 1].c, REP.NUMBER);
-	}
+	const pc = read.findIndex(i => i.op === OP.SEQ_GET && read[i.pc + 1]?.op === OP.UNBOX);
+	assert.ok(pc > 0);
+	assert.equal(read[pc + 1].a, read[pc].a);
+	assert.equal(read[pc + 1].c, REP.NUMBER);
+	// Its only literal proves the field, also after the await.
+	assert.deepEqual(read.filter(i => i.op === OP.FIELD_GET).map(i => i.c >>> 16), [10]);
 	for (const name of ['defaulted', 'maybe']) assert.notEqual(body(name)[0].op, OP.UNBOX);
 	rejectsLegacy(program);
 });

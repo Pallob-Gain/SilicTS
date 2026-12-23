@@ -63,7 +63,7 @@ test('numeric reduce preserves order, index, the seed binding and empty negative
 	assert.throws(() => compileSourceArtifact(ordered, { packageVersion: 37 }), /Package version must be/);
 });
 
-test('reduce snapshots after a seed effect and keeps checked dispatch for callbacks with effects, captures or escapes', async t => {
+test('reduce snapshots after a seed effect and keeps effects, captures and escapes', async t => {
 	const code = await check(t, `
 		const a = [1];
 		function seed() { a.push(3); return 7; }
@@ -83,7 +83,7 @@ test('reduce snapshots after a seed effect and keeps checked dispatch for callba
 			g?.reduce((x, y) => x + y, 3),
 			h.reduce((x, y) => x + i32(y), i32(1)));
 	`, ['11 6 6 6 3', '3 1,2', 'hello!! 6 4']);
-	assert.equal(code.filter(list).length, 2); // The seeded sum and seedless product have closed callbacks.
+	assert.equal(code.filter(list).length, 6); // Only the joined list and the optional chain keep ordinary storage.
 	assert.ok(code.some(i => i.op === OP.INVOKE));
 });
 
@@ -144,6 +144,6 @@ test('numeric predicates preserve empty, escaped, mutating and one-element behav
 		console.log(outside().join(','));
 		effects();
 	`, ['false true undefined -1', 'Reduce of empty array with no initial value', '-Infinity', '255,3', '2,5 5']);
-	assert.ok(code.some(i => i.op === OP.INVOKE_METHOD));
+	assert.ok(!code.some(i => i.op === OP.INVOKE_METHOD));
 	assert.ok(code.some(i => i.op === OP.VALUE_OP && i.b === VALUE.ARRAY));
 });

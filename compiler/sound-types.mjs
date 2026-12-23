@@ -1,9 +1,12 @@
 // SilicTS compile-time effective types and sound assignability. Project license not selected.
 import ts from 'typescript';
+import { contextualType, targetType } from './contextual-types.mjs';
 import { numericRepresentation } from './numeric-representation.mjs';
+import { underlyingType } from './numeric-rules.mjs';
 import { PrimitiveLanguage } from './primitives.mjs';
 import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
 import { isChainReceiver } from './optional-types.mjs';
+import { isScriptRead } from './script-numbers.mjs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -12,7 +15,16 @@ const arithmetic = new Set([ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, t
 	ts.SyntaxKind.SlashToken, ts.SyntaxKind.PercentToken, ts.SyntaxKind.AmpersandToken, ts.SyntaxKind.BarToken,
 	ts.SyntaxKind.CaretToken, ts.SyntaxKind.LessThanLessThanToken, ts.SyntaxKind.GreaterThanGreaterThanToken]);
 const readonly = declaration => declaration?.modifiers?.some(item => item.kind === ts.SyntaxKind.ReadonlyKeyword) ?? false;
-const unwrap = node => { while (node && ts.isParenthesizedExpression(node)) node = node.expression; return node; };
+const unwrap = node => { while (node && ts.isParenthesizedExpression(node) && !isScriptRead(node)) node = node.expression; return node; };
+// [1, 0.5] as const satisfies readonly [int, f64] keeps 1 as its type.
+function keepsLiteral(node) {
+	const above = test => { do node = node.parent; while (test(node)); return node; };
+	const assertion = above(item => ts.isParenthesizedExpression(item) || ts.isArrayLiteralExpression(item) ||
+		ts.isObjectLiteralExpression(item) || ts.isPropertyAssignment(item));
+	return ts.isAsExpression(assertion) && ts.isConstTypeReference(assertion.type) &&
+		!!above(item => ts.isParenthesizedExpression(item) || ts.isSatisfiesExpression(item)).projected;
+}
+const stores = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken]);
 const normalPath = path => resolve(path).replace(/\\/g, '/').toLowerCase();
 
 export class SoundTypes {
@@ -117,7 +129,7 @@ export class SoundTypes {
 		else if (this.checker.isArrayType(type) || this.checker.isTupleType(type)) {
 			const args = this.checker.getTypeArguments(type);
 			Object.assign(result, { kind: this.checker.isTupleType(type) ? 'tuple' : 'array',
-				items: args.map(item => this.type(item, substitutions)),
+				items: args.map(item => this.type(item, substitutions)), substitutions,
 				readonly: !!type.target?.readonly || type.symbol?.name === 'ReadonlyArray', rest: type.target?.elementFlags?.some(flag => flag & (ts.ElementFlags.Rest | ts.ElementFlags.Variadic)) ?? false });
 		} else {
 			const target = type.target ?? type;
@@ -142,7 +154,7 @@ export class SoundTypes {
 		const flattened = items.flatMap(item => item.kind === 'union' ? item.items : [item]);
 		const unique = flattened.filter((item, index) => !flattened.slice(0, index).some(previous => previous === item ||
 			(previous.kind === item.kind && ['native', 'number', 'string', 'undefined', 'null'].includes(item.kind) && previous.name === item.name && previous.literal === item.literal
-				&& previous.numericMember === item.numericMember)));
+				&& previous.numericMember === item.numericMember && previous.enumeration === item.enumeration)));
 		return unique.length === 1 ? unique[0] : { kind: 'union', items: unique };
 	}
 	receiverDeclaration(declaration) {
@@ -155,6 +167,22 @@ export class SoundTypes {
 		if (!declaration.body) return true;
 		let used = false; const visit = node => { if (node.kind === ts.SyntaxKind.ThisKeyword) used = true; ts.forEachChild(node, visit); }; visit(declaration.body); return used;
 	}
+	// The type arguments that an instance gives to the class of a member.
+	// An initializer such as new Map<int, T>() names the class parameter.
+	ownerBindings(description, declaration) {
+		let type = description.type, bindings = description.substitutions ?? new Map();
+		const seen = new Set();
+		while (type?.target && !seen.has(type.target)) {
+			seen.add(type.target);
+			const own = new Map(bindings), args = this.checker.getTypeArguments(type);
+			for (const [i, parameter] of (type.target.typeParameters ?? []).entries())
+				if (args[i]) own.set(parameter, this.type(args[i], bindings));
+			if (type.symbol === declaration.parent?.symbol || type.symbol?.declarations?.includes(declaration.parent)) return own;
+			type = type.target.isClassOrInterface() ? this.checker.getBaseTypes(type.target)[0] : undefined;
+			bindings = own;
+		}
+		return bindings;
+	}
 	property(description, name, at) {
 		if (!description || name === undefined) return;
 		if (description.fields?.has(name)) return description.fields.get(name);
@@ -165,6 +193,11 @@ export class SoundTypes {
 		}
 		const symbol = description.type && (this.checker.getPropertyOfType(description.type, name) ?? description.type.getProperties().find(property => property.name === name));
 		if (!symbol) return;
+		if (name === 'length' && this.checker.isTupleType(this.checker.getBaseConstraintOfType(description.type) ?? description.type)) {
+			// The length is an int with a value that TypeScript already knows.
+			const { literal } = this.type(this.checker.getTypeOfPropertyOfType(description.type, name));
+			return { value: { kind: 'native', name: 'i32', ...literal !== undefined && { numericMember: literal } }, readonly: true, symbol };
+		}
 		const declarations = symbol.declarations ?? [], declaration = symbol.valueDeclaration ?? declarations[0] ?? at;
 		const getter = declarations.find(ts.isGetAccessorDeclaration), setter = declarations.find(ts.isSetAccessorDeclaration);
 		let value = this.type(this.checker.getTypeOfPropertyOfType(description.type,name) ?? this.checker.getTypeOfSymbolAtLocation(symbol,at ?? declaration),description.substitutions);
@@ -173,9 +206,9 @@ export class SoundTypes {
 			// The declared field storage survives TS widening of a numeric
 			// initializer. This includes private fields and auto-accessors.
 			const width = ts.isPropertyDeclaration(declaration) && this.machine?.bindings.get(declaration);
-			if (width && width !== 'f64' && value.kind === 'number') value = { kind: 'native', name: width };
+			if (width && width !== 'f64' && value.kind === 'number') value = this.stored(value, width);
 			else {
-				const inferred = this.expression(declaration.initializer, description.substitutions);
+				const inferred = this.expression(declaration.initializer, this.ownerBindings(description, declaration));
 				if (this.containsNative(inferred)) value = inferred;
 			}
 		}
@@ -204,7 +237,14 @@ export class SoundTypes {
 		if (copy?.mode !== 'copy') return item;
 		if (item.kind === 'union') return this.union(item.items.map(t => this.spreadItem(node, t)));
 		if (item.kind !== 'number' && item.kind !== 'native') return item;
-		return copy.to === 'f64' ? { kind: 'number' } : { kind: 'native', name: copy.to };
+		return this.stored(item, copy.to);
+	}
+	// A number in storage of the given machine type. The value of an enum
+	// still belongs to that enum, whose name TypeScript keeps.
+	stored(part, name) {
+		if (name === 'f64') return { kind: 'number' };
+		const enumeration = part.enumeration ?? (this.machine?.enumWidth?.(part.type) === name ? this.checker.getBaseTypeOfLiteralType(part.type) : undefined);
+		return { kind: 'native', name, ...enumeration && { enumeration } };
 	}
 	infer(pattern, actual, bindings) {
 		if (!pattern) return;
@@ -215,7 +255,9 @@ export class SoundTypes {
 		const calls = pattern.getCallSignatures?.() ?? [];
 		if (calls.length && actual.type?.getCallSignatures().length) {
 			const actualSignature = actual.type.getCallSignatures()[0], declaration = actualSignature.declaration;
-			const returned = declaration?.body && !declaration.type ? this.returns(declaration, bindings) : this.type(this.checker.getReturnTypeOfSignature(actualSignature));
+			const shown = this.type(this.checker.getReturnTypeOfSignature(actualSignature));
+			let returned = declaration?.body && !declaration.type ? this.returns(declaration, bindings) : shown;
+			if (returned !== shown && this.isAsync(declaration) && this.isPromise(shown)) returned = { ...shown, args: [this.promiseValue(returned)] };
 			const expected=calls[0];
 			if(expected.thisParameter && actualSignature.thisParameter) this.infer(this.checker.getTypeOfSymbolAtLocation(expected.thisParameter,expected.thisParameter.valueDeclaration),this.type(this.checker.getTypeOfSymbolAtLocation(actualSignature.thisParameter,actualSignature.thisParameter.valueDeclaration)),bindings);
 			const rest=expected.parameters.find(item=>item.valueDeclaration?.dotDotDotToken);
@@ -235,14 +277,29 @@ export class SoundTypes {
 	setElement(node) {
 		const projected = this.machine?.inferredSets?.get(node);
 		if (!projected) return;
+		if (projected.slots) return this.element(this.expression(node.arguments[0]));
+		const [element] = this.checker.getTypeArguments(this.checker.getTypeAtLocation(node));
 		const value = { kind: 'native', name: projected.name };
 		if (!projected.promise) return value;
-		const [element] = this.checker.getTypeArguments(this.checker.getTypeAtLocation(node));
 		const promise = this.type(element);
 		if (this.isPromise(promise)) return { ...promise, args: [value] };
 	}
 	callBindings(node, outer = new Map(), seen = new Set()) {
-		const declaration = this.checker.getResolvedSignature(node)?.declaration, result = new Map(outer);
+		const result = this.inferredBindings(node, outer, seen);
+		// The numeric pass resolved these type arguments with exact widths.
+		const exact = this.machine?.exactCalls?.get(node);
+		if (exact) {
+			const signature = this.checker.getResolvedSignature(node), shown = this.checker.getTypeArgumentsForResolvedSignature(signature);
+			for (const [index, name] of exact.entries()) {
+				const parameter = this.checker.getTypeAtLocation(signature.declaration.typeParameters[index]);
+				if (name && name !== 'f64') result.set(parameter, this.stored({ type: shown?.[index] }, name));
+				else if (!result.has(parameter) && shown?.[index]) result.set(parameter, this.type(shown[index], outer));
+			}
+		}
+		return result;
+	}
+	inferredBindings(node, outer, seen) {
+		const declaration = this.checker.getResolvedSignature(node)?.declaration, result = new Map(outer), stored = new Map();
 		if (!declaration) return result;
 		const setKind = this.setElement(node);
 		if (setKind && declaration.typeParameters?.length === 1) {
@@ -255,7 +312,8 @@ export class SoundTypes {
 		for (let index=0;index<(node.typeArguments?.length ?? 0);index++) { const parameter=declaration.typeParameters?.[index]; if(parameter) result.set(this.checker.getTypeAtLocation(parameter), this.type(this.checker.getTypeFromTypeNode(node.typeArguments[index]),outer)); }
 		if (ts.isPropertyAccessExpression(node.expression)) {
 			const receiver = this.expression(node.expression.expression, outer, seen), parameters = declaration.parent?.typeParameters ?? [];
-			parameters.forEach((parameter, index) => { const value = ['array', 'tuple'].includes(receiver.kind) ? this.element(receiver) : receiver.args?.[index]; if (value) result.set(this.checker.getTypeAtLocation(parameter), value); });
+			const isList = item => item.kind === 'union' ? item.items.every(isList) : ['array', 'tuple'].includes(item.kind);
+			parameters.forEach((parameter, index) => { const value = isList(receiver) ? this.element(receiver) : receiver.args?.[index]; if (!value) return; const key = this.checker.getTypeAtLocation(parameter); result.set(key, value); if (this.machine && ['native', 'number'].includes(value.kind)) stored.set(key, value); });
 		}
 		for (let index = 0; index < Math.min(node.arguments?.length ?? 0, parameters.length); index++) {
 			const parameter = parameters[index];
@@ -305,6 +363,12 @@ export class SoundTypes {
 				if (!result.has(key) && parameter.default)
 					result.set(key, this.type(this.checker.getTypeFromTypeNode(parameter.default), result));
 			}
+		}
+		// list.push(value) stores the number type of the list. The type of the
+		// argument cannot widen it. A constant such as 5 has no other storage.
+		for (const [key, value] of stored) {
+			const given = result.get(key), items = given.kind === 'union' ? given.items : [given];
+			if (!items.every(item => item === value || item.kind === 'number' && item.literal !== undefined)) result.set(key, value);
 		}
 		return result;
 	}
@@ -376,10 +440,12 @@ export class SoundTypes {
 	// A literal union has a machine representation and a separate membership
 	// check. Keep the exact source member when that is what the target asks
 	// for. TypeScript rounds large integers, so its value cannot prove those.
+	// An enum member is proven by its own type.
 	contextualLiteral(source, context) {
-		if (source.kind !== 'number' || !Number.isFinite(source.literal) ||
-			Number.isInteger(source.literal) && !Number.isSafeInteger(source.literal)) return false;
-		const matches = part => part?.isNumberLiteral() && part.value === source.literal;
+		if (source.kind !== 'number' || !Number.isFinite(source.literal)) return false;
+		const rounded = Number.isInteger(source.literal) && !Number.isSafeInteger(source.literal);
+		const matches = part => part?.isNumberLiteral() && part.value === source.literal &&
+			(!rounded || part.flags & ts.TypeFlags.EnumLiteral && part === source.type);
 		return context?.isUnion() ? context.types.some(matches) : matches(context);
 	}
 	expression(node, bindings = new Map(), seen = new Set()) {
@@ -388,8 +454,9 @@ export class SoundTypes {
 			const source = this.type(this.checker.getTypeAtLocation(node), bindings);
 			const stored = part => {
 				if (part.kind !== 'number' && part.kind !== 'native') return part;
-				const value = boundary.to === 'f64' ? { kind: 'number' } : { kind: 'native', name: boundary.to };
-				if (part.literal !== undefined && this.contextualLiteral(part, this.checker.getContextualType(node)))
+				const value = this.stored(part, boundary.to);
+				if (part.literal !== undefined && (this.contextualLiteral(part, this.checker.getContextualType(node)) ||
+					keepsLiteral(node) && underlyingType([this.machine.constant(node)]) === boundary.to))
 					value.numericMember = part.literal;
 				return value;
 			};
@@ -398,12 +465,14 @@ export class SoundTypes {
 		}
 		node = unwrap(node);
 		if (!node) return { kind: 'undefined' };
+		// Without a cast the converted read keeps the type of its operand.
+		if (isScriptRead(node)) return node.jsDoc ? this.type(this.checker.getTypeAtLocation(node), bindings) : this.expression(node.expression, bindings, seen);
 		if (!bindings.size && this.expressionCache.has(node)) return this.expressionCache.get(node);
 		const checked = this.type(this.checker.getTypeAtLocation(node), bindings);
 		if (this.inProgress.has(node)) return checked;
 		this.inProgress.add(node);
 		let result = checked;
-		const contextual = this.checker.getContextualType(node), contextKind = this.nativeKind(contextual);
+		const contextual = contextualType(this.checker, node), contextKind = this.nativeKind(contextual);
 		if (contextKind && this.nativeLiteral(node, contextKind)) result = this.type(contextual, bindings);
 		else if(ts.isYieldExpression(node)&&node.asteriskToken&&node.expression){let owner=node.parent;while(owner&&!ts.isFunctionLike(owner))owner=owner.parent;result=this.iterationCompletion(this.expression(node.expression,bindings,seen),this.isAsync(owner));}
 		else if (ts.isIdentifier(node)) {
@@ -414,9 +483,9 @@ export class SoundTypes {
 				// inferred storage width for indexed writes and nested calls.
 				result = this.alias(this.expression(callbackSource, bindings, new Set([...seen, declaration])));
 			} else if (declaration && ts.isBindingElement(declaration)) {
-				result = this.bindingValue(declaration, bindings, seen) ?? checked;
+				result = this.narrowEffective(this.bindingValue(declaration, bindings, seen) ?? checked, checked);
 			} else if (declaration && ts.isVariableDeclaration(declaration) && ts.isForOfStatement(declaration.parent.parent)) {
-				result = this.iterationElement(this.expression(declaration.parent.parent.expression, bindings, seen),!!declaration.parent.parent.awaitModifier) ?? checked;
+				result = this.narrowEffective(this.iterationElement(this.expression(declaration.parent.parent.expression, bindings, seen),!!declaration.parent.parent.awaitModifier) ?? checked, checked);
 			} else if (declaration && !declaration.type && declaration.initializer && !seen.has(declaration)) {
 				const inferred = this.expression(declaration.initializer, bindings, new Set([...seen, declaration]));
 				result = this.containsNative(inferred) ? this.narrowEffective(this.alias(inferred), checked) : checked;
@@ -460,7 +529,10 @@ export class SoundTypes {
 			const items = node.elements.map(item => ts.isSpreadElement(item)
 				? this.spreadItem(item, this.element(this.expression(item.expression, bindings, seen)))
 				: this.expression(item, bindings, seen));
-			result = { ...checked, kind: checked.kind === 'tuple' ? 'tuple' : 'array', items: checked.kind === 'tuple' ? items : [this.union(items)], fresh: true };
+			// TypeScript has no context for a literal in an SDK rest argument.
+			const target = checked.kind === 'array' && this.checker.getContextualType(node)?.flags & ts.TypeFlags.Any && this.type(contextual, bindings);
+			const shape = target?.kind === 'tuple' && !target.rest && target.items.length === items.length && !node.elements.some(ts.isSpreadElement) ? target : checked;
+			result = { ...shape, kind: shape.kind === 'tuple' ? 'tuple' : 'array', items: shape.kind === 'tuple' ? items : [this.union(items)], fresh: true };
 		} else if (ts.isPropertyAccessExpression(node)) {
 			const property = this.property(this.expression(node.expression, bindings, seen), node.name.text, node)?.value;
 			result = property && this.containsNative(property) ? property : checked;
@@ -472,10 +544,18 @@ export class SoundTypes {
 			const object = this.expression(node.expression, bindings, seen);
 			if (['array', 'tuple'].includes(object.kind)) result = this.element(object, ts.isNumericLiteral(node.argumentExpression) ? Number(node.argumentExpression.text) : undefined);
 			else if (ts.isStringLiteral(node.argumentExpression)) result = this.property(object, node.argumentExpression.text, node)?.value ?? checked;
+		} else if (this.storesLiteral(node, bindings, seen)) {
+			// The target of list = [1, 2] fixed the storage of the new list.
+			const items = item => item.kind === 'union' ? item.items : [item], empty = item => ['null', 'undefined'].includes(item.kind);
+			const target = items(this.expression(node.left, bindings, seen)).filter(item => !empty(item));
+			result = this.narrowEffective(this.union([...target.length ? target : items(this.type(targetType(this.checker, node.left), bindings)).filter(item => !empty(item)),
+				...items(this.expression(node.right, bindings, seen)).filter(empty)]), checked);
 		} else if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.CommaToken) result=this.expression(node.right,bindings,seen);
 		else if (ts.isBinaryExpression(node) && [ts.SyntaxKind.BarBarToken,ts.SyntaxKind.AmpersandAmpersandToken,ts.SyntaxKind.QuestionQuestionToken].includes(node.operatorToken.kind)) {
 			const left=this.expression(node.left,bindings,seen), parts=left.kind==='union'?left.items:[left];
-			const selected=parts.filter(item => node.operatorToken.kind===ts.SyntaxKind.QuestionQuestionToken ? !['null','undefined'].includes(item.kind) : this.canBeTruthy(item,node.operatorToken.kind===ts.SyntaxKind.BarBarToken));
+			const truthy=node.operatorToken.kind===ts.SyntaxKind.BarBarToken;
+			const selected=parts.filter(item => node.operatorToken.kind===ts.SyntaxKind.QuestionQuestionToken ? !['null','undefined'].includes(item.kind) : this.canBeTruthy(item,truthy))
+				.map(item => item.kind==='boolean' && item.literal===undefined && node.operatorToken.kind!==ts.SyntaxKind.QuestionQuestionToken ? this.type(truthy ? this.checker.getTrueType() : this.checker.getFalseType()) : item);
 			result=this.union([...selected,this.expression(node.right,bindings,seen)]);
 		} else if (ts.isBinaryExpression(node) && arithmetic.has(node.operatorToken.kind) && checked.kind !== 'string') {
 			const left = this.expression(node.left, bindings, seen), right = this.expression(node.right, bindings, seen);
@@ -496,6 +576,9 @@ export class SoundTypes {
 		else if (ts.isNewExpression(node) && this.machine?.inferredSets?.has(node)) {
 			const element = this.setElement(node);
 			result = element ? { ...checked, args: [element] } : checked;
+		} else if (ts.isNewExpression(node) && this.machine?.exactCalls?.has(node)) {
+			const exact = this.machine.exactCalls.get(node);
+			result = { ...checked, args: checked.args.map((arg, index) => exact[index] && exact[index] !== 'f64' ? this.stored(arg, exact[index]) : arg) };
 		} else if (ts.isCallExpression(node)) {
 			const signature = this.checker.getResolvedSignature(node), declaration = signature?.declaration, intrinsic = this.intrinsic(node.expression);
 			if (intrinsic?.kind === 'object-assign') { const target=this.expression(node.arguments[0],bindings,seen),fields=new Map();for(const argument of node.arguments){const value=this.expression(argument,bindings,seen);for(const symbol of value.type?.getProperties() ?? []){const field=this.property(value,symbol.name,argument);if(field)fields.set(symbol.name,field);}for(const [name,field]of value.fields ?? [])fields.set(name,field);}result={...checked,fields,nativeOrigin:target.nativeOrigin ?? null,fresh:target.fresh}; }
@@ -546,7 +629,7 @@ export class SoundTypes {
 		// the actual representation after each implicit conversion.
 		const settled = this.machine?.projected?.get(node)?.awaited;
 		if (settled && this.isPromise(result)) {
-			result = { ...result, args: [settled === 'f64' ? { kind: 'number' } : { kind: 'native', name: settled }] };
+			result = { ...result, args: [this.stored(result.args[0] ?? {}, settled)] };
 		}
 		// A step of an optional chain only runs on a present receiver.
 		if (result.kind === 'union' && isChainReceiver(node))
@@ -586,12 +669,16 @@ export class SoundTypes {
 			const sameArm = value.items.filter(t => t.symbol === checked.symbol);
 			if (sameArm.length) return this.union(sameArm);
 		}
-		const items = value.items.filter(item => item.type ? this.checker.isTypeAssignableTo(item.type, checked.type) : !(item.kind === 'undefined' && checked.kind !== 'undefined' && checked.kind !== 'union'));
+		const number = item => this.checker.isTypeAssignableTo(item, this.checker.getNumberType());
+		const items = value.items.filter(item => item.type ? this.checker.isTypeAssignableTo(item.type, checked.type) :
+			item.kind === 'native' ? (checked.type.isUnion() ? checked.type.types : [checked.type]).some(number) : !(item.kind === 'undefined' && checked.kind !== 'undefined' && checked.kind !== 'union'));
 		return items.length ? this.union(items) : value;
 	}
 	bindingValue(binding, bindings, seen) {
 		const pattern = binding.parent, owner = pattern.parent;
-		let source = ts.isBindingElement(owner) ? this.bindingValue(owner, bindings, seen) : owner.initializer ? this.expression(owner.initializer, bindings, seen) : this.type(this.checker.getTypeAtLocation(owner), bindings);
+		const loop = ts.isVariableDeclaration(owner) && ts.isForOfStatement(owner.parent.parent) && owner.parent.parent;
+		let source = ts.isBindingElement(owner) ? this.bindingValue(owner, bindings, seen) : owner.initializer ? this.expression(owner.initializer, bindings, seen) :
+			loop && this.machine && this.iterationElement(this.expression(loop.expression, bindings, seen), !!loop.awaitModifier) || this.type(this.checker.getTypeAtLocation(owner), bindings);
 		if (!source) return;
 		// An exhausted outer iterator yields undefined. Destructuring
 		// that as a nested array throws before the inner bindings exist.
@@ -738,6 +825,12 @@ export class SoundTypes {
 		if(!value||seen.has(value))return false;seen.add(value);
 		return value.kind==='native'||value.nativeOrigin===null||[...(value.items??[]),...(value.args??[]),...[...(value.fields?.values()??[])].map(field=>field.value)].some(item=>this.needsEffective(item,seen));
 	}
+	storesLiteral(node, bindings, seen) {
+		if (!this.machine || !ts.isBinaryExpression(node) || !stores.has(node.operatorToken.kind) || ts.isArrayLiteralExpression(node.left) ||
+			ts.isObjectLiteralExpression(node.left)) return false;
+		const value = this.expression(node.right, bindings, seen);
+		return (value.kind === 'union' ? value.items : [value]).some(item => item.fresh);
+	}
 	containsNative(value, seen = new Set()) {
 		if (!value || seen.has(value)) return false; seen.add(value);
 		return Object.hasOwn(value, 'nativeOrigin') || value.kind === 'native' || [...(value.items ?? []), ...(value.args ?? []), ...[...(value.fields?.values() ?? [])].map(field => field.value)].some(item => this.containsNative(item, seen));
@@ -771,10 +864,11 @@ export class SoundTypes {
 		}
 	}
 	label(description) {
-		if (description.kind === 'native') return description.name;
+		if (description.kind === 'native') return description.enumeration ? this.checker.typeToString(description.enumeration) : description.name;
 		if (description.kind === 'union') return description.items.map(item => this.label(item)).join(' | ');
-		if (description.type) return this.checker.typeToString(description.type);
-		return description.kind;
+		const text = description.type ? this.checker.typeToString(description.type) : description.kind;
+		// The machine types are branded numbers. Print the names that a source writes.
+		return this.machine ? text.replace(/\{ readonly \[__silictsNumericKind_(\w+)\]\?: "\1"; \}/g, 'a type mapped from $1').replace(/\bnumber\b/g, 'f64') : text;
 	}
 	/** Returns undefined for a valid assignment, otherwise an actionable reason. */
 	assignable(source, target, state = new Set(), path = '', fresh = source.fresh ?? false) {
@@ -811,7 +905,9 @@ export class SoundTypes {
 		if (source.kind === 'unknown') return path + 'unknown is forbidden; provide a concrete type or an explicit union';
 		if (target.kind === 'number' && target.literal !== undefined && source.numericMember === target.literal) return;
 		if (source.kind === 'native' || target.kind === 'native') {
-			if (source.kind === target.kind && source.name === target.name) return;
+			// Every value of an enum is a value of its machine type, but not conversely.
+			const [from, to] = [source, target].map(part => part.kind === 'native' ? part : this.stored(part, this.machine?.enumWidth?.(part.type) ?? 'f64'));
+			if (from.kind === to.kind && from.name === to.name && (!to.enumeration || from.enumeration === to.enumeration)) return;
 			return path + 'native numeric kinds are disjoint: ' + this.label(source) + ' cannot become ' + this.label(target) + '; use an explicit numeric conversion';
 		}
 		if (source.kind === 'void' || target.kind === 'void') {
@@ -873,6 +969,8 @@ export class SoundTypes {
 			}
 			return;
 		}
+		const operation = this.operation(source, target);
+		if (operation) return path + operation;
 		if (source.kind !== 'object' || target.kind !== 'object') {
 			if (source.type && target.type && this.checker.isTypeAssignableTo(source.type, target.type)) return;
 			if (source.kind === target.kind && (target.literal === undefined || source.literal === target.literal)) return;
@@ -969,16 +1067,30 @@ export class SoundTypes {
 		}
 		return;
 	}
+	// A string, a Map and other built-in values have no stored fields. Code that
+	// has only the record type { size: int } would read one.
+	operation(source, target) {
+		if (target.kind !== 'object' || target.nativeOrigin || target.classType || this.trustedIntrinsics.has(target.symbol)) return;
+		const origin = source.nativeOrigin ?? (source.kind === 'native' ? source.name : ['string', 'number', 'boolean'].includes(source.kind) ? source.kind : undefined);
+		if (!origin || /(?:Iterator|Generator)$/.test(origin)) return;
+		const member = target.type?.getProperties().find(item => !item.name.startsWith('__@') && this.property(source, item.name) &&
+			(origin !== 'RegExp' || fixedMember(item)));
+		if (member) return member.name + ' is a built-in operation of ' + origin.replace(/^sdk:/, '') + ', not a field that a record type can read. Declare the built-in type, or pass a record that holds the value';
+	}
 	// TypeScript widens numeric defaults to number. Use the same inferred
 	// storage for direct callers and function-value compatibility checks.
 	parameterType(type, parameter) {
 		const receiver = this.machine?.callbackReceivers?.get(parameter);
-		if (receiver) return this.expression(receiver);
+		if (receiver) {
+			const list = this.expression(receiver);
+			// A callback sees a tuple as a list of the union of its slots.
+			return list.kind === 'tuple' ? { kind: 'array', items: [this.element(list)], readonly: true } : list;
+		}
 		if (this.machine && parameter && !parameter.type &&
 			(parameter.initializer || this.machine.callbacks?.has(parameter.parent))) {
 			const kind = this.machine.bindings.get(parameter);
 			if (kind && kind !== 'f64') {
-				const stored = part => part.kind === 'number' ? { kind: 'native', name: kind } : part;
+				const stored = part => part.kind === 'number' ? this.stored(part, kind) : part;
 				type = type.kind === 'union' ? this.union(type.items.map(stored)) : stored(type);
 			}
 		}
@@ -1019,6 +1131,10 @@ export class SoundTypes {
 			sourceType = this.parameterType(sourceType, a.valueDeclaration);
 			let targetType = this.type(this.checker.getTypeOfSymbolAtLocation(b, b.valueDeclaration ?? b.declarations[0]), targetBindings);
 			if (this.machine && b.valueDeclaration?.initializer) targetType = this.parameterType(targetType, b.valueDeclaration);
+			// [1, 2] as const passes 1 | 2 in the width of its slots.
+			const width = this.machine?.callbacks?.has(a.valueDeclaration?.parent) && this.machine.bindings.get(a.valueDeclaration);
+			if (width && width !== 'f64') targetType = this.union((targetType.kind === 'union' ? targetType.items : [targetType])
+				.map(part => part.kind === 'number' && part.literal !== undefined ? this.stored(part, width) : part));
 			const issue = this.assignable(targetType, sourceType, new Set(state), 'contravariant parameter: ');
 			if (issue) return issue;
 		}

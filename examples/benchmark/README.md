@@ -54,6 +54,8 @@ and serial output happen outside the timed region. Round one includes
 startup effects. Use rounds 2 through 26 for steady medians. This
 diagnostic stays separate from the pinned performance suites.
 
+[functions.ts](functions.ts) measures ordinary application code. The pinned suites keep their lists and objects inside one function, where the compiler proves the most. This control passes texts, lists, records and matrices to functions, keeps state in class fields and shares module variables. It covers 33 loops, for example `for (const c of text)`, `filter` with a callback, a PID step and a ring buffer. Each case has one untimed pass and four timed ones. The board kit computes every result itself.
+
 Three more controls stay outside the pinned suites. [records.ts](records.ts) stores nested records in a ring, reads them back and calls one interface method on three classes. [typed-memory.ts](typed-memory.ts) copies and sums bytes, then updates maps and sets with changing integer and string keys. [json-stringify.ts](json-stringify.ts) writes changing rows as JSON. Every result has a `CHECK` line, and the [references](floors/controls.md) print the same values.
 
 [strings.ts](strings.ts) isolates equal text, a near miss and a hash collision. It also measures repeated string appends and formatting labels. Follow the [string controls](floors/strings.md) to avoid double-counting the equality cases.

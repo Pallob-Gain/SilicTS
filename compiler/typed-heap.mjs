@@ -17,6 +17,8 @@ import { retainedClasses } from './retained-classes.mjs';
 import { machineModuleOwners, moduleFactoryLiteral, moduleOwner, shareConstViews, stableModuleViews, planModuleViews, fixedFieldSources } from './module-owners.mjs';
 import { declaredClassMembers, directMethodSites } from './direct-methods.mjs';
 import { numberCallback } from './number-map.mjs';
+import { containerFlow } from './container-flow.mjs';
+import { returnedValues } from './array-callbacks.mjs';
 
 const K = ts.SyntaxKind;
 const NUMBER = 11, BOOL = 12;
@@ -271,186 +273,158 @@ function methodProjection(compiler, call, method, receiver, own, scalar) {
 }
 
 // UVM40 dense arrays carry one element kind outside the backing words.
-// Confine them to operations that implement the compact sequence protocol.
-// A declared element type alone cannot authorize an escaped or sparse array.
+// A list can cross functions, fields and closures. Every place that can hold
+// it must agree on the kind and use only operations that also read compact
+// storage. One other use keeps ordinary storage for the whole set. A declared
+// element type alone cannot authorize an escaped or sparse array.
 export function machineListSites(compiler) {
-	const { checker, machine, primitiveLanguage } = compiler;
+	const { checker, machine, primitiveLanguage } = compiler, { kinds, conversions, operations, casts } = machine.report;
 	const lists = new Map(), listLoops = new Map(), listPushes = new Set(), listPops = new Map(), reads = new Map();
-	const listMaps = new Map(), listReductions = new Map(), mapKinds = new Map(), cursorLoops = new Map();
-	const listPredicates = new Map();
-	const methods = new Set(['map', 'reduce', 'filter', 'some', 'every', 'find', 'findIndex']);
-	const roots = [], literalCallbacks = [], uses = new Map();
-	function visit(node) {
-		node = compiledNode(compiler, node);
-		if (!node) return;
-		if (binding(node) && node.initializer) {
-			const init = inner(node.initializer);
-			if (ts.isArrayLiteralExpression(init) || ts.isCallExpression(init)) roots.push(node);
-		}
-		if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
-			!chainRead(node.expression) && methods.has(node.expression.name.text) &&
-			ts.isArrayLiteralExpression(inner(node.expression.expression))) literalCallbacks.push(node);
-		if (ts.isIdentifier(node)) {
-			const symbol = compiler.resolveSymbol(node), decl = symbol?.valueDeclaration;
-			if (decl && decl.name !== node && binding(decl)) {
-				if (!uses.has(symbol)) uses.set(symbol, []);
-				uses.get(symbol).push(node);
-			}
-		}
-		ts.forEachChild(node, visit);
-	}
-	for (const file of compiler.graph.files) visit(file);
+	const listMaps = new Map(), listReductions = new Map(), cursorLoops = new Map(), listPredicates = new Map();
+	const listCalls = new Set(), dense = new Set(), steady = new Set();
+	const result = { lists, listLoops, reads, listPushes, listPops, listMaps, listReductions, listPredicates, cursorLoops, listCalls,
+		dense, steady };
+	const flow = result.flow = containerFlow(compiler);
+	if (!flow) return result;
 
-	function listKind(name, inferred) {
-		const type = checker.getTypeAtLocation(name);
-		if (!checker.isArrayType(type)) return;
-		const element = checker.getTypeArguments(type)[0];
+	// The kind of one element, undefined for a type that leaves it open
+	// (a type parameter or an inferred number) and -1 for any other element.
+	function typedKind(node) {
+		const element = checker.getTypeArguments(checker.getNonNullableType(checker.getTypeAtLocation(node)))[0];
 		const storage = primitiveLanguage.typeKind(element);
 		if (storage) return storage === 10 ? 0 : storage;
-		// Only an inferred list or immutable alias can recover its width
-		// from the actual producer. An explicit f64[] stays unbranded.
-		if (element.flags === ts.TypeFlags.Number) return inferred ?? 0;
+		return element.flags & (ts.TypeFlags.Number | ts.TypeFlags.TypeParameter | ts.TypeFlags.Never) ? undefined : -1;
 	}
 	function output(node) {
-		const kind = machine.report.kinds.get(node), boundary = machine.report.conversions.get(node);
+		const kind = kinds.get(node), boundary = conversions.get(node);
 		if (!kind || !checker.isTypeAssignableTo(checker.getTypeAtLocation(node), checker.getNumberType())) return;
 		if (boundary?.mode === 'copy' || boundary?.mode === 'search') return;
-		const result = machine.kind(boundary?.to ?? kind);
-		if (result >= 0) return result;
+		const stored = machine.kind(boundary?.to ?? kind);
+		if (stored >= 0) return stored;
 	}
-	function callback(call, kind) {
+	const only = found => found.size === 1 ? [...found][0] : undefined;
+	/** The kind that every declared type of a site agrees on. */
+	function declared(site) {
+		const found = new Set((site.typed ?? []).map(typedKind));
+		found.delete(undefined);
+		return found.size ? only(found) ?? -1 : undefined;
+	}
+	function numeric(call, kind) {
 		const name = call.expression.name.text, reduce = name === 'reduce', map = name === 'map';
-		const result = reduce ? machine.report.kinds.get(call) : undefined;
-		const target = reduce ? result && machine.kind(result) : map ? listKind(call) : kind;
-		if (target === undefined) return false;
+		// JavaScript stores the binary64 result of this callback as the view does.
+		if (kind === undefined || name === 'forEach' || machine.report.scriptCalls.has(call) ||
+			!filled.has(flow.value(call.expression.expression))) return;
+		const node = reduce ? kinds.get(call) : undefined, own = map ? typedKind(call) : undefined;
+		const target = reduce ? node && machine.kind(node) : map ? own ?? 0 : kind;
+		if (target === undefined || target < 0) return;
 		// For an inferred map, TypeScript may erase a branded arithmetic
 		// result into number[]. Use the actual emitted callback conversion.
 		const plan = { kind, target, output, infer: map && !call.typeArguments && target === 0 };
-		if (!numberCallback(compiler, call, undefined, plan)) return false;
-		if (map || name === 'filter') mapKinds.set(call, plan.target);
-		return true;
+		if (!numberCallback(compiler, call, undefined, plan)) return;
+		(reduce ? listReductions : map ? listMaps : listPredicates).set(call, kind);
+		return plan.target;
 	}
-	function selectCallback(call, kind) {
-		// Only a directly consumed intermediate can use compact storage
-		// here. An escaping result keeps its normal Array representation.
-		for (;;) {
-			const name = call.expression.name.text;
-			const selected = name === 'reduce' ? listReductions : name === 'map' ? listMaps : listPredicates;
-			selected.set(call, kind);
-			const target = mapKinds.get(call);
-			if (target === undefined) return;
-			const access = outer(call).parent;
-			if (!ts.isPropertyAccessExpression(access) || !methods.has(access.name.text) || chainRead(access) ||
-				!ts.isCallExpression(access.parent) || access.parent.expression !== access || !callback(access.parent, target)) return;
-			lists.set(call, target);
-			call = access.parent;
-			kind = target;
+	// Nothing in the program can remove an element.
+	const fixed = site => !site.open && !site.shrinks && !site.accesses;
+	/** An expression that runs no other function and changes nothing. */
+	function quiet(node) {
+		if (ts.isIdentifier(node) || ts.isLiteralExpression(node)) return true;
+		if (ts.isParenthesizedExpression(node)) return quiet(node.expression);
+		if (ts.isPrefixUnaryExpression(node)) return node.operator !== ts.SyntaxKind.PlusPlusToken &&
+			node.operator !== ts.SyntaxKind.MinusMinusToken && quiet(node.operand);
+		if (ts.isConditionalExpression(node)) return quiet(node.condition) && quiet(node.whenTrue) && quiet(node.whenFalse);
+		if (ts.isBinaryExpression(node)) return node.operatorToken.kind < ts.SyntaxKind.FirstAssignment &&
+			flow.scalar(node.left) && flow.scalar(node.right) && quiet(node.left) && quiet(node.right);
+		if (ts.isCallExpression(node)) return casts.has(node) && node.arguments.every(quiet);
+		return (ts.isElementAccessExpression(node) ? quiet(node.argumentExpression) :
+			ts.isPropertyAccessExpression(node) && node.name.text === 'length') && flow.array(node.expression) && quiet(node.expression);
+	}
+	// Only a map leaves holes, for elements that its callback removed or that
+	// its source did not have. The source checker rejects every other origin.
+	const filled = new Set([...flow.sites].filter(site => !site.open));
+	function fills(call) {
+		const name = call.expression.name.text, source = flow.value(call.expression.expression);
+		if (name === 'filter') return true;
+		return filled.has(source) && (name !== 'map' || fixed(source) ||
+			ts.isArrowFunction(call.arguments[0]) && quiet(call.arguments[0].body));
+	}
+	for (let size; size !== filled.size;) {
+		size = filled.size;
+		for (const site of filled) if (![...site.results ?? [], ...site.slices ?? []].every(fills)) filled.delete(site);
+	}
+	/** The kind of the elements that map or filter stores. */
+	function stored(call) {
+		const source = flow.value(call.expression.expression), kind = element(source), known = numeric(call, kind);
+		if (known !== undefined || call.expression.name.text === 'filter') return known ?? kind;
+		// A map that skips a removed element leaves a hole in its result.
+		const body = ts.skipParentheses(call.arguments[0]);
+		if (!fixed(source) || !filled.has(source) || machine.report.scriptCalls.has(call) ||
+			compiler.asyncLanguage.inlineCall(body) !== call) return;
+		return only(new Set(returnedValues(body)?.map(output)));
+	}
+
+	// A mapped list takes its kind from the callback, which needs the kind
+	// of its source. Sources come first. A result can also reach its own
+	// source, as with a helper that filters what it returned before. The
+	// other producers then set the kind, and the callback must keep it. A
+	// longer cycle keeps ordinary storage.
+	const elements = new Map(), active = new Set();
+	function element(site) {
+		if (elements.has(site)) return elements.get(site);
+		if (active.has(site)) return;
+		active.add(site);
+		const found = new Set([declared(site)]);
+		found.delete(undefined);
+		for (const node of site.stores ?? []) {
+			const copy = ts.isSpreadElement(node) && conversions.get(node);
+			found.add((copy ? copy.mode === 'copy' ? machine.kind(copy.to) : undefined : output(node)) ?? -1);
 		}
-	}
-	function prove(root) {
-		const literal = inner(root.initializer);
-		const producer = ts.isArrayLiteralExpression(literal) ? output(literal.elements[0]) : mapKinds.get(literal);
-		const kind = listKind(root.name, root.type ? undefined : producer);
-		if (kind === undefined) return;
-		if (ts.isArrayLiteralExpression(literal)) {
-			if (literal.elements.some(item => output(item) !== kind)) return;
-		} else if ((!listMaps.has(literal) && !listPredicates.has(literal)) || mapKinds.get(literal) !== kind) return;
-		const aliases = [root], seen = new Set(), loops = [], pushes = [], pops = [], indices = [], callbacks = [], cursors = [];
-		for (const declaration of aliases) {
-			if (!(declaration.parent.flags & ts.NodeFlags.Const) || listKind(declaration.name, declaration.type ? undefined : kind) !== kind ||
-				declaration.parent.parent.modifiers?.some(m => m.kind === K.ExportKeyword)) return;
-			const symbol = compiler.resolveSymbol(declaration.name);
-			if (symbol?.declarations?.length !== 1 || seen.has(symbol)) return;
-			seen.add(symbol);
-			for (const use of uses.get(symbol) ?? []) {
-				const target = outer(use), access = target.parent;
-				if (binding(access) && access.initializer === target) {
-					aliases.push(access);
-					continue;
-				}
-				if (ts.isForOfStatement(access) && !access.awaitModifier && access.expression === target) {
-					loops.push(access);
-					continue;
-				}
-				// Spreading a numeric list reads its elements into fresh storage.
-				// No reference to the source backing reaches the destination.
-				if (ts.isSpreadElement(access)) {
-					const copy = machine.report.conversions.get(access);
-					if (copy?.mode === 'copy' && machine.kind(copy.from) === kind) continue;
-					return;
-				}
-				// The checker marks only built-in element copies. They read this
-				// list synchronously and never retain a reference to its storage.
-				if (machine.report.conversions.get(target)?.mode === 'copy' &&
-					(ts.isNewExpression(access) || ts.isCallExpression(access)) && access.arguments?.[0] === target)
-					continue;
-				if (access.expression !== target || chainRead(access) ||
-					!ts.isPropertyAccessExpression(access) && !ts.isElementAccessExpression(access)) return;
-				const key = keyOf(access), prop = outer(access), parent = prop.parent;
-				if (asserted(parent) || ts.isDeleteExpression(parent)) return;
-				if (methods.has(key)) {
-					if (!ts.isPropertyAccessExpression(access) || !ts.isCallExpression(parent) ||
-						parent.expression !== access || !callback(parent, kind)) return;
-					callbacks.push(parent);
-					continue;
-				}
-				// A built-in cursor retains the list owner, never a pointer to
-				// its elements. Each step reads the current length and value.
-				if (key === 'keys' || key === 'values' || key === 'entries') {
-					if (!ts.isPropertyAccessExpression(access) || !ts.isCallExpression(parent) ||
-						parent.expression !== access || parent.questionDotToken || parent.arguments.length) return;
-					const loop = parent.parent;
-					if (ts.isForOfStatement(loop) && !loop.awaitModifier && loop.expression === parent)
-						cursors.push([loop, { kind, key, receiver: access.expression }]);
-					continue;
-				}
-				if (key === 'push' || key === 'pop' || key === 'at' ||
-					key === 'indexOf' || key === 'lastIndexOf' || key === 'includes') {
-					if (!ts.isPropertyAccessExpression(access) || !ts.isCallExpression(parent) || parent.expression !== access ||
-						parent.arguments.some(ts.isSpreadElement)) return;
-					if (key === 'push') {
-						if (parent.arguments.some(arg => output(arg) !== kind)) return;
-						if (parent.arguments.length === 1) pushes.push(parent);
-					}
-					if (key === 'pop' && !parent.arguments.length && !parent.questionDotToken)
-						pops.push(parent);
-					continue;
-				}
-				if (key !== 'length') {
-					if (!ts.isElementAccessExpression(access) || output(access.argumentExpression) === undefined) return;
-					indices.push(access);
-				}
-				if (!ts.isAssignmentTarget(prop)) continue;
-				const expected = key === 'length' ? 6 : kind;
-				if (ts.isBinaryExpression(parent) && parent.left === prop && !ts.isAssignmentTarget(parent)) {
-					if (parent.operatorToken.kind === K.EqualsToken && output(parent.right) === expected) continue;
-					// Compound numeric operations explicitly convert back to the
-					// original left kind before storing, even after promotion.
-					const op = machine.report.operations.get(parent);
-					if (op?.left && machine.kind(op.left) === expected) continue;
-				}
-				if (!update(parent) || output(access) !== expected) return;
-			}
+		for (const node of site.updates ?? []) {
+			const left = operations.get(node)?.left;
+			found.add((ts.isBinaryExpression(node) ? left && machine.kind(left) : output(node)) ?? -1);
 		}
-		lists.set(literal, kind);
-		for (const loop of loops) listLoops.set(loop, kind);
-		for (const [loop, cursor] of cursors) cursorLoops.set(loop, cursor);
-		for (const access of indices) reads.set(access, kind);
-		for (const push of pushes) listPushes.add(push);
-		for (const pop of pops) listPops.set(pop, kind);
-		for (const call of callbacks) selectCallback(call, kind);
+		const own = [];
+		for (const call of site.results ?? []) {
+			if (flow.value(call.expression.expression) === site) own.push(call);
+			else found.add(stored(call) ?? -1);
+		}
+		// Without a producer an f64 list has only its declared type.
+		if (!found.size && site.typed?.length) found.add(0);
+		active.delete(site);
+		const kind = only(found);
+		elements.set(site, kind >= 0 ? kind : undefined);
+		if (kind >= 0 && !own.every(call => stored(call) === kind)) {
+			for (const call of own) for (const plans of [listMaps, listPredicates]) plans.delete(call);
+			elements.set(site, undefined);
+		}
+		return elements.get(site);
 	}
-	// A fresh receiver has no aliases. The same callback proof excludes
-	// source escapes, effects, rest arguments and observable scope changes.
-	for (const call of literalCallbacks) {
-		const literal = inner(call.expression.expression);
-		const kind = listKind(literal, output(literal.elements[0]));
-		if (kind === undefined || literal.elements.some(item => output(item) !== kind) || !callback(call, kind)) continue;
-		lists.set(literal, kind);
-		selectCallback(call, kind);
+	for (const site of flow.sites) {
+		if (filled.has(site)) for (const call of site.calls ?? []) {
+			dense.add(call);
+			if (fixed(site)) steady.add(call);
+		}
+		const kind = site.calls || site.literals || site.results ? element(site) : undefined;
+		if (kind === undefined) continue;
+		// The callback reads each element with an exact check, so it runs
+		// in the caller for any storage of the receiver.
+		for (const call of site.calls ?? []) if (!listMaps.has(call) && !listPredicates.has(call)) numeric(call, kind);
+		const compact = !site.open && !site.general && !site.accesses && !site.records && !site.instances &&
+			!!(site.literals || site.results) && (site.reads ?? []).every(access => {
+			const read = kinds.get(access);
+			return read ? machine.kind(read) === kind : output(access.argumentExpression) !== undefined;
+		}) && (site.copies ?? []).every(node => machine.kind(conversions.get(node).from) === kind);
+		if (!compact) continue;
+		for (const node of [...site.literals ?? [], ...site.results ?? []]) lists.set(node, kind);
+		for (const call of site.calls ?? []) listCalls.add(call);
+		for (const loop of site.loops ?? []) listLoops.set(loop, kind);
+		for (const access of site.reads ?? []) if (kinds.has(access)) reads.set(access, kind);
+		for (const push of site.pushes ?? []) listPushes.add(push);
+		for (const pop of site.pops ?? []) listPops.set(pop, kind);
+		for (const call of site.cursors ?? []) cursorLoops.set(call.parent,
+			{ kind, key: call.expression.name.text, receiver: call.expression.expression });
 	}
-	for (const root of roots) prove(root);
-	return { lists, listLoops, reads, listPushes, listPops, listMaps, listReductions, listPredicates, cursorLoops };
+	return result;
 }
 
 function copiedScalarCaptures(compiler, uses, scalar) {
@@ -1010,6 +984,28 @@ export function machineRecordSites(compiler, classes) {
 	for (const site of temporaries) {
 		if (compiler.collectionLanguage?.protocol.inlineSources.has(site)) continue;
 		immediate(site, recordFields(compiler, site, true, true));
+	}
+	// Records that several literals make and that lists, fields and helpers
+	// hold. Every place that can hold one is in its site, so each access
+	// names a data property of the one common shape.
+	for (const site of compiler.libraryLanguage.machineLists.flow?.sites ?? []) {
+		const literals = site.records, accesses = site.accesses ?? [];
+		if (!literals || site.open || site.instances || site.literals || site.results || site.typed ||
+			accesses.some(access => fields.has(access) || immediateReads.has(access)) ||
+			literals.some(node => layouts.has(node) || compiler.collectionLanguage?.protocol.inlineSources.has(node) ||
+				roots.get(node)?.some(decl => localRecords.has(decl)))) continue;
+		const shapes = literals.map(node => recordFields(compiler, node, true, true));
+		if (!shapes[0] || shapes.some(shape => shape?.length !== shapes[0].length ||
+			shape.some(([key, kind], i) => key !== shapes[0][i][0] || kind !== shapes[0][i][1]))) continue;
+		const own = new Map(shapes[0]), direct = accesses.filter(access => checkField(access, keyOf(access), own.get(keyOf(access))));
+		// A store of another kind changes the layout of the object.
+		if (accesses.some(access => ts.isAssignmentTarget(outer(access)) && !direct.includes(access))) continue;
+		const layout = reserveLayout(compiler, shapes[0]);
+		if (!layout) continue;
+		for (const node of literals) layouts.set(node, layout);
+		for (const access of direct) fields.set(access, { key: keyOf(access), kind: own.get(keyOf(access)) });
+		if (!site.general && direct.length === accesses.length && shapes[0].every(([, kind]) => kind !== 13))
+			for (const node of literals) sealed.add(node);
 	}
 	shareConstViews(compiler, candidates, uses, chainRead, outer, modules.share);
 	const heap = { signatures, immediateReads, ...modules.bindings };

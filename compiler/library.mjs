@@ -21,9 +21,11 @@ const typeMasks = new Map([
 import { EqualityLanguage } from './equality.mjs';
 import { BigIntLanguage } from './bigint.mjs';
 import { RegExpLanguage } from './regexp.mjs';
-import { patternMember, sequenceAt, sequenceReference } from './sequence-at.mjs';
+import { patternMember } from './pattern-members.mjs';
+import { sequenceAt, sequenceReference } from './sequence-at.mjs';
 import { machineListSites } from './typed-heap.mjs';
 import { emitNumberCallback, listCounter } from './number-map.mjs';
+import { emitArrayCallback } from './array-callbacks.mjs';
 import { lowerChain } from './optional-chains.mjs';
 import { optionalRead } from './optional-types.mjs';
 
@@ -33,7 +35,8 @@ export const VALUE = Object.freeze({ OBJECT: 0, GET: 1, SET: 2, HAS: 3, KEYS: 4,
 	GETTER: 18, SETTER: 19, ACCESSOR: 20, GET_PROTO: 21, SET_PROTO: 22, IS_PROTOTYPE: 23,
 	DEFINE: 24, DELETE: 25, TRUTHY: 32, NULLISH: 33, TYPEOF: 34, NUMBER: 35, STRING: 36,
 	AND: 37, OR: 38, XOR: 39, NOT: 40, SHL: 41, SHR: 42, USHR: 43, POW: 44,
-	NUMBER_LIST: 212, NUMBER_POP_OR: 213, CLASS_TAG: 218, PRIMITIVE_LIST: 219 });
+	NUMBER_LIST: 212, NUMBER_POP_OR: 213, CLASS_TAG: 218, PRIMITIVE_LIST: 219,
+	TEXT_BYTES: 236, TEXT_NEXT: 237 });
 
 // Name and type lookup can see through every assertion. Runtime evaluation
 // must stop at each checked non-null assertion in a typed package.
@@ -355,7 +358,7 @@ export class LibraryLanguage {
 		this.use(fn, node);
 		// A mutable binding still needs a snapshot before the RHS runs.
 		const receiver = node.expression;
-		const local = ts.isIdentifier(receiver) && !fn.expressionValues?.has(receiver) && fn.local(receiver);
+		const local = ts.isIdentifier(receiver) && fn.plainRead(receiver) && fn.local(receiver);
 		const object = local && local.mutable === false && !local.cell ? local.register : fn.expression(receiver);
 		const descriptor = (field.kind << 16) | this.compiler.constant(field.key, node);
 		return {
@@ -535,20 +538,47 @@ export class LibraryLanguage {
 		if (target?.name) return fn.checkMissing(field.name, fn.expression(target.name));
 		fn.fail(field, 'Cannot resolve shorthand property');
 	}
+	copied(fn, node, item, copy, proven) {
+		const machine = this.compiler.machine, kind = machine.kind(copy.from);
+		if (kind === machine.kind(copy.to)) return item;
+		if (copy.mixed) return machine.convertMember(fn, node, item, copy.from, copy.to, 'optional', copy.modular && 'wrap');
+		if (!proven) {
+			const raw = fn.register(node);
+			fn.emit(OP.UNBOX, raw, item, kind ? REP.U8 + kind - 1 : REP.NUMBER, node);
+			item = raw;
+		}
+		return machine.coerce(fn, node, item, copy.from, copy.to, copy.modular && 'wrap');
+	}
+	// Drive numeric copies with a native i32 index. A view read already
+	// proves the element width. General arrays still check dynamic slots.
+	eachNumber(fn, node, source, view, copy, put, prepare) {
+		const buffers = this.compiler.bufferLanguage;
+		const length = view ? buffers.op(fn, 3, [source], node) : fn.register(node);
+		if (!view) fn.emit(OP.SEQ_OP, length, source, 0, node);
+		prepare?.(length);
+		const counter = listCounter(fn, node, 6);
+		const start = fn.instructions.length, more = fn.register(node);
+		counter.test(more, length);
+		const end = fn.emit(OP.JUMP_FALSE, more);
+		if (view) {
+			const kind = this.compiler.machine.kind(copy.from) || 10;
+			put(buffers.op(fn, 57 + kind, [source, counter.index], node), true, counter.index);
+		} else {
+			const item = fn.register(node);
+			fn.emit(OP.SEQ_AT, item, source, counter.index, node);
+			put(item, false, counter.index);
+		}
+		counter.advance();
+		fn.emit(OP.JUMP, 0, 0, start);
+		fn.patch(end);
+	}
 	copyArray(fn, destination, node) {
 		const type = this.compiler.checker.getTypeAtLocation(node.expression);
 		const collections = this.compiler.collectionLanguage, protocols = collections.protocol.protocols;
 		const machine = this.compiler.machine, copy = machine?.report.conversions.get(node);
 		const numeric = copy?.mode === 'copy';
 		const put = (item, proven = false) => {
-			if (numeric && machine.kind(copy.from) !== machine.kind(copy.to)) {
-				if (!proven) {
-					const kind = machine.kind(copy.from), raw = fn.register(node);
-					fn.emit(OP.UNBOX, raw, item, kind ? REP.U8 + kind - 1 : REP.NUMBER, node);
-					item = raw;
-				}
-				item = machine.coerce(fn, node, item, copy.from, copy.to);
-			}
+			if (numeric) item = this.copied(fn, node, item, copy, proven);
 			this.op(fn, VALUE.PUSH, [destination, item], node);
 		};
 		// Short literal spreads cannot escape. Emit their elements in order,
@@ -560,32 +590,14 @@ export class LibraryLanguage {
 			return destination;
 		}
 		const source = fn.expression(node.expression);
-		// Drive numeric spreads with a native i32 index. A view read already
-		// proves the element width. General arrays still check dynamic slots.
-		const buffers = this.compiler.bufferLanguage;
-		const view = numeric && buffers.kind(type) !== undefined;
+		const view = numeric && this.compiler.bufferLanguage.kind(type) !== undefined;
 		if (numeric && !protocols && (view || this.array(type))) {
-			const length = view ? buffers.op(fn, 3, [source], node) : fn.register(node);
-			if (!view) fn.emit(OP.SEQ_OP, length, source, 0, node);
-			const counter = listCounter(fn, node, 6);
-			const start = fn.instructions.length, more = fn.register(node);
-			counter.test(more, length);
-			const end = fn.emit(OP.JUMP_FALSE, more);
-			if (view) {
-				const kind = machine.kind(copy.from) || 10;
-				put(buffers.op(fn, 57 + kind, [source, counter.index], node), true);
-			} else {
-				const item = fn.register(node);
-				fn.emit(OP.SEQ_AT, item, source, counter.index, node);
-				put(item);
-			}
-			counter.advance();
-			fn.emit(OP.JUMP, 0, 0, start);
-			fn.patch(end);
+			this.eachNumber(fn, node, source, view, copy, put);
 			return destination;
 		}
 		if(!this.array(type)||protocols) {
-			if(!collections?.iterable(type)&&!protocols)fn.fail(node,'Spread requires an iterable');
+			if (!collections?.iterable(type) && !protocols) fn.fail(node, type.isUnion()
+				? `A spread reads one type of iterable, not several (${this.typeText(type)}). Narrow the value first` : 'Spread requires an iterable');
 			const record=protocols?collections.protocol.prepare(fn,source,node):{iterator:collections.iterator(fn,source,0,node),builtin:true};
 			collections.protocol.iterate(fn,record,node,value=>put(value));
 			return destination;
@@ -642,7 +654,7 @@ export class LibraryLanguage {
 		const equality = this.equality.binary(fn, node); if (equality !== undefined) return equality;
 		if(kind===k.EqualsToken&&this.assignmentPattern(node.left)) {
 			if (!this.compiler.machine) this.checkAssignmentPattern(node.left,this.compiler.checker.getTypeAtLocation(node.right));
-			const value=fn.expression(node.right);this.assignPattern(fn,node.left,value);return value;
+			const value=fn.expression(node.right);this.assignPattern(fn,node.left,value,this.compiler.checker.getTypeAtLocation(node.right));return value;
 		}
 		if(kind===k.InstanceOfKeyword&&this.global(node.right,'AggregateError')){
 			const value=fn.expression(node.left),result=fn.register(node);fn.emit(OP.IS_ERROR,result,value);
@@ -771,6 +783,16 @@ export class LibraryLanguage {
 		fn.emit(OP.SEQ_OP, result, object, 0x10000 + value + 1, node);
 		return result;
 	}
+	/** The array that map or filter fills. A filter appends to an empty one. */
+	callbackResult(fn, name, length, node) {
+		const kind = this.machineLists?.lists.get(node);
+		const compact = kind !== undefined || this.compiler.typedHeap?.lists.has(node);
+		const size = compact && name === 'filter' ? fn.loadConstant({ primitive: 6, bits: '0' }, node) : length;
+		const result = kind ? this.op(fn, VALUE.PRIMITIVE_LIST, [fn.loadConstant({ primitive: kind, bits: '0' }, node), size], node, true) :
+			compact ? this.op(fn, VALUE.NUMBER_LIST, [size], node, true) : this.op(fn, VALUE.ARRAY, [], node);
+		if (!compact && name === 'map') this.op(fn, VALUE.SET, [result, fn.loadConstant('length', node), length], node);
+		return result;
+	}
 	arrayCallback(fn, name, object, args, node) {
 		if (name === 'reduce' && (this.machineLists?.listReductions.has(node) || this.compiler.typedHeap?.listReductions.has(node))) {
 			this.use(fn, node);
@@ -792,20 +814,21 @@ export class LibraryLanguage {
 		if (predicate !== undefined || name === 'map' && (this.machineLists?.listMaps.has(node) || this.compiler.typedHeap?.listMaps.has(node))) {
 			const length = fn.register(node);
 			fn.emit(OP.SEQ_OP, length, object, 0);
-			const kind = this.machineLists?.lists.get(node);
-			const compact = kind !== undefined || this.compiler.typedHeap?.lists.has(node);
-			// A filter starts empty and appends only matching elements.
-			const size = compact && name === 'filter' ? fn.loadConstant({ primitive: 6, bits: '0' }, node) : length;
-			const result = kind ? this.op(fn, VALUE.PRIMITIVE_LIST, [fn.loadConstant({ primitive: kind, bits: '0' }, node), size], node, true) :
-				compact ? this.op(fn, VALUE.NUMBER_LIST, [size], node, true) : this.op(fn, VALUE.ARRAY, [], node);
-			if (!compact && name === 'map') this.op(fn, VALUE.SET, [result, fn.loadConstant('length', node), length], node);
-			return emitNumberCallback(fn, object, node, length, result, predicate ?? this.machineLists?.listMaps.get(node));
+			return emitNumberCallback(fn, object, node, length, this.callbackResult(fn, name, length, node),
+				predicate ?? this.machineLists?.listMaps.get(node));
 		}
+		const body = args[0] && ts.skipParentheses(args[0]);
+		const inline = body && this.compiler.asyncLanguage.inlineCall(body) === node;
+		if (inline || this.machineLists?.listCalls.has(node))
+			return emitArrayCallback(this, fn, name, object, node, inline ? body : undefined,
+				{ dense: this.machineLists?.dense.has(node), steady: this.machineLists?.steady.has(node) });
 		if(args.length<1||args.length>2||args.some(ts.isSpreadElement))fn.fail(node,`Array.${name} requires a callback and an optional second argument`);
 		const callback=fn.expression(args[0]),extra=args[1]?fn.expression(args[1]):this.undefined(fn,node);
-		let helper=this.arrayHelpers.get(name);
+		// JavaScript folds a list of machine numbers in binary64.
+		const element=this.compiler.machine?.report.scriptCalls.get(node),key=element?`${name}_${element}`:name;
+		let helper=this.arrayHelpers.get(key);
 		if(!helper) {
-			helper=this.compiler.makeFunction(`__array_${name}`);this.arrayHelpers.set(name,helper);
+			helper=this.compiler.makeFunction(`__array_${key}`);this.arrayHelpers.set(key,helper);
 			const array=helper.register(node),operation=helper.register(node),context=helper.register(node),provided=helper.register(node);
 			this.compiler.callables.push({fn:helper.id,arity:4});
 			const machine = this.compiler.machine;
@@ -823,7 +846,7 @@ export class LibraryLanguage {
 			if(reduce) {
 				const first=helper.emit(OP.JUMP_FALSE,seen);
 				const next=helper.callValues(OP.INVOKE,operation,[result,value,index,array],node);helper.emit(OP.MOVE,result,next);const advance=helper.emit(OP.JUMP);
-				helper.patch(first);helper.emit(OP.MOVE,result,value);helper.emit(OP.CONST,seen,this.compiler.constant(true));helper.patch(advance);
+				helper.patch(first);helper.emit(OP.MOVE,result,element?this.copied(helper,node,value,{from:element,to:'f64'}):value);helper.emit(OP.CONST,seen,this.compiler.constant(true));helper.patch(advance);
 			} else {
 				const returned=helper.callValues(OP.INVOKE_METHOD,operation,[context,value,index,array],node);
 				if(name==='map')this.set(helper,result,index,returned,node);
@@ -886,10 +909,12 @@ export class LibraryLanguage {
 				if(object)member=this.copyObject(fn,this.op(fn,VALUE.OBJECT,[fn.loadConstant(null,item)],item),value,item,true,excluded);
 				else member=this.op(fn,VALUE.SLICE,[value,fn.loadConstant(index,item),this.undefined(fn,item)],item);
 			} else {
-				const key=object?this.key(fn,item.propertyName??item.name,item):fn.loadConstant(index,item);
-				if(excluded!==undefined)this.op(fn,VALUE.PUSH,[excluded,this.op(fn,this.compiler.collectionLanguage.protocol.protocols?224:VALUE.STRING,[key],item,false)],item);
-				member = projected ? this.op(fn, VALUE.GET, [value, key], item)
-					: object ? patternMember(this, fn, name, item.propertyName ?? item.name, value, key, item) : this.get(fn, value, key, item);
+				const field=item.propertyName??item.name;
+				let key=!object?fn.loadConstant(index,item):ts.isComputedPropertyName(field)?this.key(fn,field,item):undefined;
+				const named=()=>key??=this.key(fn,field,item);
+				if(excluded!==undefined)this.op(fn,VALUE.PUSH,[excluded,this.op(fn,this.compiler.collectionLanguage.protocol.protocols?224:VALUE.STRING,[named()],item,false)],item);
+				member = projected ? this.op(fn, VALUE.GET, [value, named()], item)
+					: object ? patternMember(this, fn, name, field, value, named, item) : this.get(fn, value, key, item);
 			}
 			if(item.initializer) member=this.defaultValue(fn,member,item.initializer,item,this.compiler.primitiveLanguage.kind(item.name));
 			this.bindPattern(fn,item.name,member,constant,item);
@@ -929,7 +954,7 @@ export class LibraryLanguage {
 		}else if(primitive.typeKind(sourceType)&&!primitive.kind(node)&&numericRepresentation(checker.getTypeAtLocation(node)).like)
 			this.compiler.fail(node,'Use Number(value) explicitly when destructuring a native primitive into ordinary number');
 	}
-	assignmentElement(fn,input,read,initializer) {
+	assignmentElement(fn,input,read,initializer,type) {
 		let target=unwrapValue(input);
 		if(ts.isBinaryExpression(target)&&target.operatorToken.kind===ts.SyntaxKind.EqualsToken){initializer=target.right;target=unwrapValue(target.left);}
 		const nested=this.assignmentPattern(target),reference=nested?undefined:this.compiler.primitiveLanguage.reference(fn,target);
@@ -939,10 +964,11 @@ export class LibraryLanguage {
 			// Convert the value already read, never the container or the
 			// reference expression. The default has its own conversion.
 			const present = () => {
-				if (store.mixed) return machine.convertMember(fn, target, value, store.from, store.to, 'mixed');
+				const mode = store.modular && 'wrap';
+				if (store.mixed) return machine.convertMember(fn, target, value, store.from, store.to, 'mixed', mode);
 				const kind = machine.kind(store.from), typed = fn.register(target);
 				fn.emit(OP.UNBOX, typed, value, kind ? REP.U8 + kind - 1 : REP.NUMBER, target);
-				return machine.coerce(fn, target, typed, store.from, store.to);
+				return machine.coerce(fn, target, typed, store.from, store.to, mode);
 			};
 			if (initializer) {
 				const result = fn.register(input), missing = fn.register(input);
@@ -956,11 +982,23 @@ export class LibraryLanguage {
 				value = result;
 			} else value = present();
 		} else if(initializer)value=this.defaultValue(fn,value,initializer,input,this.compiler.primitiveLanguage.kind(target));
-		if(nested)this.assignPattern(fn,target,value);
+		if(nested)this.assignPattern(fn,target,value,type);
 		else reference.set(this.compiler.primitiveLanguage.boundary(fn,target,value));
 	}
-	assignPattern(fn,input,value) {
-		const pattern=unwrapValue(input);
+	// The value that for (x of iterable) assigns to x. A Map gives a pair.
+	iterated(iterable, awaited) {
+		const { checker, builtins } = this.compiler, type = checker.getNonNullableType(checker.getTypeAtLocation(iterable));
+		if (['Map', 'ReadonlyMap'].some(name => builtins.isType(type, name))) return checker.getTypeArguments(type);
+		const item = checker.getIndexTypeOfType(type, ts.IndexKind.Number) ??
+			(type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type)[0] : undefined);
+		return awaited && item ? checker.getAwaitedType(item) : item;
+	}
+	// type is the source type of the pattern or the types of a Map entry.
+	assignPattern(fn,input,value,type) {
+		const pattern=unwrapValue(input),checker=this.compiler.checker,source=type&&!Array.isArray(type)?checker.getNonNullableType(type):undefined;
+		const memberOf=name=>{const field=source&&checker.getPropertyOfType(source,name);return field&&checker.getTypeOfSymbolAtLocation(field,pattern);};
+		const element=index=>Array.isArray(type)?type[index]:memberOf(String(index))??(source&&this.string(source)?source:source&&(checker.getIndexTypeOfType(source,ts.IndexKind.Number)??
+			(source.objectFlags&ts.ObjectFlags.Reference?checker.getTypeArguments(source)[0]:undefined)));
 		if(ts.isObjectLiteralExpression(pattern)) {
 			this.requireObject(fn,value,pattern);
 			const excluded=pattern.properties.some(ts.isSpreadAssignment)?this.op(fn,VALUE.ARRAY,[],pattern):undefined;
@@ -970,14 +1008,16 @@ export class LibraryLanguage {
 					continue;
 				}
 				if(!ts.isPropertyAssignment(property)&&!ts.isShorthandPropertyAssignment(property))fn.fail(property,'Destructuring assignments require properties or a final rest target');
-				const key=this.key(fn,property.name);
-				if(excluded!==undefined)this.op(fn,VALUE.PUSH,[excluded,this.op(fn,this.compiler.collectionLanguage.protocol.protocols?224:VALUE.STRING,[key],property,false)],property);
-				this.assignmentElement(fn,ts.isShorthandPropertyAssignment(property)?property.name:property.initializer,()=>this.get(fn,value,key,property),property.objectAssignmentInitializer);
+				let key=ts.isComputedPropertyName(property.name)?this.key(fn,property.name):undefined;
+				const named=()=>key??=this.key(fn,property.name);
+				if(excluded!==undefined)this.op(fn,VALUE.PUSH,[excluded,this.op(fn,this.compiler.collectionLanguage.protocol.protocols?224:VALUE.STRING,[named()],property,false)],property);
+				this.assignmentElement(fn,ts.isShorthandPropertyAssignment(property)?property.name:property.initializer,()=>patternMember(this,fn,pattern,property.name,value,named,property),property.objectAssignmentInitializer,
+					ts.isComputedPropertyName(property.name)?undefined:memberOf(property.name.text)??(source&&checker.getIndexTypeOfType(source,ts.IndexKind.String)));
 			}
 			return;
 		}
 		if(ts.isArrayLiteralExpression(pattern)&&this.compiler.collectionLanguage.protocol.protocols){
-			this.compiler.collectionLanguage.protocol.destructure(fn,value,pattern,(next,rest)=>{for(const item of pattern.elements){if(ts.isOmittedExpression(item)){next(item,false);continue;}if(ts.isSpreadElement(item))this.assignmentElement(fn,item.expression,()=>rest(item));else this.assignmentElement(fn,item,()=>next(item));}});return;
+			this.compiler.collectionLanguage.protocol.destructure(fn,value,pattern,(next,rest)=>{for(const item of pattern.elements){if(ts.isOmittedExpression(item)){next(item,false);continue;}if(ts.isSpreadElement(item))this.assignmentElement(fn,item.expression,()=>rest(item));else this.assignmentElement(fn,item,()=>next(item),undefined,element(pattern.elements.indexOf(item)));}});return;
 		}
 		if(ts.isArrayLiteralExpression(pattern)) {
 			const collections=this.compiler.collectionLanguage,iterator=collections.iterator(fn,value,0,pattern);
@@ -985,7 +1025,7 @@ export class LibraryLanguage {
 				if(ts.isOmittedExpression(item)){collections.advanceValue(fn,iterator,item);continue;}
 				if(ts.isSpreadElement(item)) {
 					this.assignmentElement(fn,item.expression,()=>this.collectIteratorRest(fn,iterator,item));
-				}else this.assignmentElement(fn,item,()=>collections.advanceValue(fn,iterator,item));
+				}else this.assignmentElement(fn,item,()=>collections.advanceValue(fn,iterator,item),undefined,element(pattern.elements.indexOf(item)));
 			}
 			return;
 		}
@@ -1218,7 +1258,9 @@ export class LibraryLanguage {
 			if (name === 'push' && args.length === 1 && !ts.isSpreadElement(args[0]))
 				return this.listPush(fn, object, fn.expression(args[0]), node);
 			if(['push','unshift','concat'].includes(name)) return this.op(fn,{push:VALUE.PUSH,unshift:VALUE.UNSHIFT,concat:VALUE.CONCAT}[name],[object,...args.map(arg=>fn.expression(arg))],node);
-			if(name==='splice') {if(!args.length) return this.op(fn,VALUE.ARRAY,[],node); return this.op(fn,VALUE.SPLICE,[object,...values(1,Math.max(2,args.length))],node);}
+			if(name==='splice') {if(!args.length) return this.op(fn,VALUE.ARRAY,[],node); 
+				// Without a count every element from the start on goes. An explicit undefined counts as zero.
+				return this.op(fn,VALUE.SPLICE,[object,...values(1,Math.max(2,args.length),[undefined,65536])],node);}
 			fn.fail(node,`Array.${name} is not implemented`);
 		}
 		if(this.object(type)&&this.compiler.asyncLanguage.isCallable(this.compiler.checker.getTypeAtLocation(expression))) {
@@ -1230,10 +1272,42 @@ export class LibraryLanguage {
 	// Built-in methods are operations, not properties. A call that reads its
 	// method from the value needs an ordinary object in every case.
 	checkMethodOwner(fn, access) {
-		const checker = this.compiler.checker;
-		let type = checker.getNonNullableType(checker.getTypeAtLocation(access.expression));
-		type = checker.getNonNullableType(checker.getBaseConstraintOfType(type) ?? type);
-		if ((type.isUnion() ? type.types : [type]).some(item => !this.object(item) || this.array(item)))
-			fn.fail(access, `${access.name.text} is a built-in operation for some types of this value. Narrow the value before the call, for example with typeof or Array.isArray`);
+		const type = this.receiverType(access);
+		if ((type.isUnion() ? type.types : [type]).some(item => !this.object(item) || this.array(item))) this.failMixed(fn, access, this.typeText(type));
+	}
+	receiverType(access) {
+		const { checker } = this.compiler, type = checker.getNonNullableType(checker.getTypeAtLocation(access.expression));
+		return checker.getNonNullableType(checker.getBaseConstraintOfType(type) ?? type);
+	}
+	typeText(type) { return this.compiler.checker.typeToString(type).replace(/\bnumber\b/g, 'f64'); }
+	failMixed(fn, access, text, name = access.name?.text ?? 'An index') {
+		fn.fail(access, `${name} is a built-in operation for some types of this value (${text}). Narrow the value first, for example with typeof, Array.isArray or instanceof`);
+	}
+	// The type whose own operations read the members of this value.
+	builtinKind(type) {
+		const { collectionLanguage: collections, bufferLanguage: buffers, checker } = this.compiler;
+		return this.string(type) ? 'string' : this.array(type) ? 'array' :
+			type.flags & ts.TypeFlags.BooleanLike ? 'boolean' : checker.isTypeAssignableTo(type, checker.getNumberType()) ? 'number' :
+			collections?.kind(type) ?? (buffers?.isType(type) ? 'buffer' + buffers.kind(type) : undefined);
+	}
+	// The length of a string or list is an int that the operation creates. A
+	// record can store its length with another type.
+	mixesLength(node, name, kinds) {
+		return name === 'length' && kinds.has(undefined) && !(node.flags & ts.NodeFlags.JavaScriptFile);
+	}
+	// A string and an array share their length and index reads. Every other
+	// member of a built-in type is an operation of that one type.
+	checkMember(fn, node) {
+		const access = ts.isCallExpression(node) ? unwrapValue(node.expression) : node;
+		const named = ts.isPropertyAccessExpression(access);
+		if (!named && !ts.isElementAccessExpression(access)) return;
+		const type = this.receiverType(access), { checker } = this.compiler;
+		const kinds = new Set((type.isUnion() ? type.types : [type]).map(item => this.builtinKind(item)));
+		const shared = [...kinds].every(kind => kind === undefined || kind === 'string' || kind === 'array');
+		if (kinds.size > 1 && (!shared || named && this.mixesLength(access, access.name.text, kinds))) this.failMixed(fn, access, this.typeText(type));
+		if (named || !checker.isTypeAssignableTo(checker.getTypeAtLocation(access.argumentExpression), checker.getStringType()) ||
+			!(shared ? ts.isCallExpression(node) && [...kinds].some(Boolean) : kinds.size)) return;
+		const key = checker.getTypeAtLocation(access.argumentExpression), name = key.isStringLiteral() ? key.value : 'name';
+		fn.fail(access, `A member of a built-in type needs its name after a dot, for example value.${name}`);
 	}
 }

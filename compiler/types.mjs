@@ -6,7 +6,7 @@ import { MACHINE_PACKAGE_VERSION, RECORD_REP, machineResult, checkMachineInputs,
 export { REP } from './opcodes.mjs';
 const UNSEEN = RECORD_REP - 1; // outside the wire scalar and record ranges
 
-function constantRep(value) {
+export function constantRep(value) {
 	if (value === null) return REP.NULL;
 	switch (typeof value) {
 		case 'undefined': return REP.UNDEFINED;
@@ -28,6 +28,13 @@ export function stateRepresentations({ states = [], constants }) {
 	});
 }
 
+// VALUE_OP selectors whose every successful result is a Boolean or a string.
+// Map and Set has() keep their exact check, which selects the native lookup.
+const predicates = new Set([3, 28, 29, 33, 47, 48, 70, 71, 72, 112, 113, 164, 170, 175, 176, 177]);
+const texts = new Set([14, 34, 36, 65, 67, 68, 73, 74, 75, 77, 78, 79, 237]);
+// Number(x), the Math functions, parseInt and parseFloat.
+const numbers = new Set([35, 64, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 114, 115, 218]);
+
 function directResult([opcode, , b, c], constants, states) {
 	switch (opcode) {
 		case OP.CONST: return constantRep(constants[b]);
@@ -36,10 +43,12 @@ function directResult([opcode, , b, c], constants, states) {
 		case OP.BOX: return REP.DYN;
 		case OP.UNBOX: return c;
 		case OP.VALUE_OP:
-			if (b === 32) return REP.BOOL; // TRUTHY always produces a boolean.
+			if (b === 32 || predicates.has(b)) return REP.BOOL;
+			if (texts.has(b)) return REP.STRING;
 			if (b === 211) return REP.U8;
+			if (b === 236) return REP.I32;
 			// Only successful string length reads produce a destination.
-			return b === 64 || b === 218 ? REP.NUMBER : REP.DYN;
+			return numbers.has(b) ? REP.NUMBER : REP.DYN;
 		case OP.FIELD_GET: {
 			const kind = c >>> 16;
 			return kind === 13 ? REP.DYN : kind === 11 ? REP.NUMBER : kind === 12 ? REP.BOOL : REP.U8 + kind - 1;
@@ -65,6 +74,11 @@ function dependentResult([opcode, , b, c], reps) {
 		const rep = reps[b];
 		return rep === UNSEEN || rep === REP.BOOL || rep === REP.NUMBER ||
 			rep >= REP.U8 && rep <= REP.F32 ? rep : REP.DYN;
+	}
+	if (opcode === OP.SEQ_GET) {
+		// A checked read of a string produces a string of one unit.
+		const rep = reps[b];
+		return rep === UNSEEN || rep === REP.STRING ? rep : REP.DYN;
 	}
 	if (opcode === OP.VALUE_OP && b === 213) {
 		const rep = reps[(c & 0xffff) + 1];
@@ -110,7 +124,7 @@ export function registerRepresentations(fn, constants, arity, handlers, paramete
 			const base = c & 0xffff;
 			for (let i = 0; i < (c >>> 16); ++i) (dependents[base + i] ??= []).push(instruction);
 		} else if (opcode === OP.MOVE || opcode === OP.NEG || binary ||
-			(version === MACHINE_PACKAGE_VERSION && opcode === OP.AWAIT)) {
+			(version === MACHINE_PACKAGE_VERSION && (opcode === OP.AWAIT || opcode === OP.SEQ_GET))) {
 			(dependents[b] ??= []).push(instruction);
 			if (binary && c !== b) (dependents[c] ??= []).push(instruction);
 		} else {

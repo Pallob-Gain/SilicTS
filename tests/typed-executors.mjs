@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang, parseAot } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
+import { unwrittenLocals } from './native-locals.mjs';
 
 function check(executable, args, expected, trap) {
 	const result = spawnSync(executable, args, { input: 'reset\nquit\n', encoding: 'latin1', windowsHide: true, timeout: 15000 });
@@ -37,22 +38,27 @@ export async function compareTyped(t, fixture, expected, inspect, trap, afterBud
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const input = join(dir, 'app.uvm'), emitIr = join(dir, 'app.ll');
 	const output = join(dir, process.platform === 'win32' ? 'app.exe' : 'app.native');
-	await writeFile(input, compileSource(fixture, { fileName: 'fixture.ts' }));
+	const { source, files } = typeof fixture === 'string' ? { source: fixture } : fixture;
+	await writeFile(input, compileSource(source, { fileName: 'fixture.ts', files }));
 	const app = await buildAot({ input, output, clang, emitIr, fixedShape: true, ...fixed },
 		{ quiet: true, build: process.env.UVM_TEST_AOT_NO_BUILD !== '1' });
 	const interpreted = check(app.runtime, [input], expected, trap);
 	assert.deepEqual(check(output, [], expected, trap), interpreted, 'fixed AOT vs interpreter');
-	inspect(await readFile(emitIr, 'utf8'), interpreted[0].failure ?? undefined);
+	const ir = await readFile(emitIr, 'utf8');
+	assert.deepEqual(unwrittenLocals(ir), []);
+	inspect(ir, interpreted[0].failure ?? undefined);
 	await buildAot({ input, output, clang }, { quiet: true, build: false });
 	assert.deepEqual(check(output, ['--budget', '1000000'], expected, trap), interpreted, 'budgeted AOT vs interpreter');
 	assert.deepEqual(check(output, [], expected, trap), interpreted, 'dual AOT vs interpreter');
-	if (afterBudgeted) await afterBudgeted({ input, output, runtime: app.runtime, clang, check, interpreted, fixed });
+	const builds = { input, output, runtime: app.runtime, clang, check, interpreted, fixed };
+	await compareCountdown(builds, expected, trap);
+	if (afterBudgeted) await afterBudgeted(builds);
 }
 
 // Production firmware counts down and polls in place. Its instruction count
 // lacks native charges. Everything else, including the failure, must agree.
-export async function compareCountdown({ input, output, clang, interpreted, fixed }, expected, trap) {
-	const emitIr = join(dirname(input), 'countdown.ll');
+export async function compareCountdown({ input, clang, interpreted, fixed }, expected, trap) {
+	const emitIr = join(dirname(input), 'countdown.ll'), output = join(dirname(input), process.platform === 'win32' ? 'countdown.exe' : 'countdown');
 	await buildAot({ ...parseAot([input, '--fixed-shape']), output, clang, emitIr, checkpointCountdown: true, ...fixed }, { quiet: true, build: false });
 	const failures = frames => frames.map(frame => frame.failure);
 	assert.deepEqual(failures(check(output, [], expected, trap)), failures(interpreted), 'countdown AOT vs interpreter');

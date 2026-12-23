@@ -32,7 +32,7 @@ function run(name) {
 	return logs.join('\r\n') + '\r\n';
 }
 
-for (const name of ['json-rows', 'records', 'typed-memory', 'json-stringify'])
+for (const name of ['json-rows', 'records', 'typed-memory', 'json-stringify', 'functions'])
 	test(name + ' prints 27 rounds with the results that the kit computes itself', () => {
 		const capture = run(name), { cases } = controlJob(name).capture;
 		assert.deepEqual(Object.keys(analyzeControl(capture, name).cases), cases);

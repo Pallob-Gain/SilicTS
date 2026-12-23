@@ -166,7 +166,7 @@ test('peripheral handles cannot enter state or hide hardware reads in reactive h
 		function Screen(){return <View><Text>{sample()}</Text></View>;}
 		const display=createDisplay({driver:'st7789',width:320,height:240});render(Screen,{display});`), /Reactive|reactive|pure|hardware/);
 	assert.throws(() => compile(`interface Adc {read():u16;}function fake(value:Adc){return value.read();}
-		${imports}const a=adc.open({pin:1});console.log(fake(a));`), /Runtime function values|Unsupported|executable|native|scalar/);
+		${imports}const a=adc.open({pin:1});console.log(fake(a));`), /read is a built-in operation of peripheral, not a field that a record type can read/);
 });
 
 test('RMT symbol packing is executable SDK source rather than compiler API dispatch', () => {

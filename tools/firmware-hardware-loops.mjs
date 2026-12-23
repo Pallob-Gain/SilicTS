@@ -4,8 +4,9 @@
 // inlined or retained prelude) is compiled this way. ESP-IDF saves LBEG, LEND
 // and LCOUNT only in interrupt frames. A voluntary task switch does not, but it
 // starts with a call, and the checks reject a loop that can reach one.
-import { readFile, writeFile } from 'node:fs/promises';
-import { checkHardwareLoops } from './firmware-xtensa-transfers.mjs';
+import { readFile, rm, writeFile } from 'node:fs/promises';
+import { layoutHardwareLoops } from './firmware-loop-layout.mjs';
+import { checkHardwareLoops, losesLoopCount } from './firmware-xtensa-transfers.mjs';
 
 export function hardwareLoopsEnabled(value, mode) {
 	if (value === undefined) return false;
@@ -42,25 +43,72 @@ function crossing(disassembly) {
 	return { count, found };
 }
 
+// LLVM IR text in which the named functions cannot use the loop instructions.
+function withoutLoops(llvm, names) {
+	const found = new Set();
+	const text = llvm.replace(/^define [^@\n]*@([\w.$]+)\(.*\)(?: (?:local_)?unnamed_addr)?/gm, (head, name) => {
+		if (!names.has(name)) return head;
+		found.add(name);
+		return head + ' "target-features"="-loop"';
+	});
+	for (const name of names) if (!found.has(name)) throw new Error(`LLVM cannot compile ${name} with hardware loops. Use --hardware-loops off`);
+	return text;
+}
+
 /**
- * Compile the application with hardware loops. The pinned LLVM does not always
- * align the first loop instruction, so the assembly text gets a `nop.n` where
- * the assembled object needs one. `compile(args)` runs clang with the target
- * flags, `disassemble(file)` returns objdump -d text.
+ * Compile the application with hardware loops. `compile(args)` runs clang with
+ * the target flags, `disassemble(file)` returns objdump -d text. LLVM can
+ * replace the count of a loop, see `losesLoopCount`, or emit a loop that cannot
+ * be assembled or checked. Such a function is compiled again with ordinary
+ * loops. Returns the number of joined loops, of loops with an unsupported shape
+ * and the names of these functions.
  */
-export async function compileHardwareLoops({ flags, ir, assembly, object, compile, disassemble }) {
+export async function compileHardwareLoops({ ir, ...options }) {
+	const ordinary = new Set(), copy = options.assembly + '.ll';
+	try {
+		for (;;) {
+			const { unfit, joined, skipped } = await assembleLoops({ ...options, ir: ordinary.size ? copy : ir });
+			const names = unfit.length ? unfit : functions(options.disassemble(options.object)).filter(({ lines }) => losesLoopCount(lines)).map(({ name }) => name);
+			if (!names.length) return { joined, skipped, ordinary: [...ordinary].sort() };
+			for (const name of names) {
+				if (ordinary.has(name)) throw new Error(`LLVM ignores the loop setting of ${name}`);
+				ordinary.add(name);
+			}
+			await writeFile(copy, withoutLoops(await readFile(ir, 'utf8'), ordinary));
+		}
+	} finally {
+		await rm(copy, { force: true });
+	}
+}
+
+// LLVM prints the literals of a function before its section starts. Behind a
+// jump table the assembler would put them into a section of read-only data,
+// which is linked too far away from the code.
+const literalsInCode = text => text.replace(/^(\t\.literal_position\n(?:\t\.literal .*\n)+)(\t\.section\t\.rodata.*\n\t\.section\t\.text.*\n)/gm, '$2$1');
+
+// Join the split loop bodies in the assembly text and assemble it. The pinned
+// LLVM does not always align the first loop instruction, so the text gets one
+// `nop.n` where the assembled object needs it.
+async function assembleLoops({ flags, ir, assembly, object, compile, disassemble }) {
 	compile([...flags, '-mllvm', '--disable-xtensa-hwloops=false', '-x', 'ir', '-S', ir, '-o', assembly]);
+	const { text: arranged, joined, skipped, unfit } = layoutHardwareLoops(await readFile(assembly, 'utf8'));
+	if (unfit.length) return { unfit };
+	// LLVM aligns some loops with one or two long nops. One short nop is enough.
+	await writeFile(assembly, literalsInCode(arranged).replace(/^(?:\tnop\n)+(?=\tloop\t)/gm, ''));
 	for (let pass = 0; ; pass++) {
 		compile([...flags, '-fintegrated-as', '-x', 'assembler', '-c', assembly, '-o', object]);
 		const { count, found } = crossing(disassemble(object));
 		const text = await readFile(assembly, 'utf8'), starts = [...text.matchAll(/^\tloop\w*\t/gm)];
 		if (starts.length !== count) throw new Error('Hardware loops differ between assembly and object');
-		if (!found.length) return;
-		// Padding one loop moves the later loops of its function.
+		if (!found.length) return { joined, skipped, unfit };
+		// Padding one loop moves the later loops of its function. A loop that
+		// has a pad already loses it, so no loop gets more than one.
 		if (pass > count) throw new Error('Cannot align the hardware loops of the application');
+		const pad = '\tnop.n\n';
 		let result = '', from = 0;
 		for (const loop of found) {
-			result += text.slice(from, starts[loop].index) + '\tnop.n\n';
+			const before = text.slice(from, starts[loop].index);
+			result += before.endsWith(pad) ? before.slice(0, -pad.length) : before + pad;
 			from = starts[loop].index;
 		}
 		await writeFile(assembly, result + text.slice(from));

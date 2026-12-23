@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compileSource } from '../compiler/index.mjs';
 import { OP, crc32 } from '../compiler/bytecode.mjs';
-import { MACHINE_OP } from '../compiler/numeric-bytecode.mjs';
+import { MACHINE_OP, scalarRep } from '../compiler/numeric-bytecode.mjs';
 import { REP, registerRepresentations, stateRepresentations } from '../compiler/types.mjs';
 import { allocateFunction, allocateRegisters } from '../compiler/registers.mjs';
 import { instructionOffset, packageSections } from './package-sections.mjs';
@@ -140,10 +140,11 @@ test('UVM40 proves the successful string length result independently of the inpu
 		[OP.VALUE_OP, 1, 64, 1 << 16], [OP.MOVE, 2, 1, 0],
 		[OP.VALUE_OP, 3, 65, 2 << 16], [OP.GENERATOR_RESUME, 4, 0, 1 << 16],
 	] };
-	const { I32, DYN } = REP;
+	// charAt returns a string for every input that does not trap.
+	const { I32, STRING, DYN } = REP;
 	const analyze = handlers => [...registerRepresentations(fn, [], 1, handlers, undefined, undefined, 40)];
-	assert.deepEqual(analyze([]), [DYN, I32, I32, DYN, DYN]);
-	assert.deepEqual(analyze([{ catchRegister: 1 }]), [DYN, DYN, DYN, DYN, DYN]);
+	assert.deepEqual(analyze([]), [DYN, I32, I32, STRING, DYN]);
+	assert.deepEqual(analyze([{ catchRegister: 1 }]), [DYN, DYN, DYN, STRING, DYN]);
 });
 
 test('loop facts propagate, mixed writes widen dependent values and unseeded cycles remain dynamic', () => {
@@ -284,7 +285,7 @@ test('register pressure never joins live values or a scalar that only a signatur
 	assert.throws(() => allocateRegisters(wide, { enabled: true, report: false }), /'f' needs 257 registers/);
 });
 
-test('UVM40 keeps opaque parameter reads until exact machine operands can prove the leaf', () => {
+test('UVM40 checks an opaque parameter once until exact machine operands can prove the leaf', () => {
 	function leaf(called, size = 5) {
 		const fn = { id: 1, registers: size, instructions: [
 			[OP.MOVE, 1, 0, 0],
@@ -299,10 +300,10 @@ test('UVM40 keeps opaque parameter reads until exact machine operands can prove 
 		allocateRegisters({ packageVersion: 40, startup: 0, functions: [caller, fn],
 			callables: [{ fn: 1, arity: 1 }], constants: [{ primitive: 6, bits: '2' }] },
 			{ enabled: true, report: false });
-		assert.ok(!fn.instructions.some(([op]) => op === OP.UNBOX));
+		assert.equal(fn.instructions.filter(([op]) => op === OP.UNBOX).length, called ? 0 : 1);
 		return fn.instructions;
 	}
-	assert.equal(leaf(false)[0][0], OP.MOVE);
+	assert.deepEqual(leaf(false)[0], [OP.UNBOX, 1, 0, scalarRep(6)]);
 	const compact = leaf(true);
 	assert.deepEqual(compact[0], [OP.PRIMITIVE, 1, 0, (6 << 8) | 6]);
 	assert.equal(compact.length, 4);
@@ -310,13 +311,13 @@ test('UVM40 keeps opaque parameter reads until exact machine operands can prove 
 	assert.equal(leaf(true, 129).length, 129);
 });
 
-test('UVM40 does not insert speculative argument checks into mixed arithmetic and concatenation', () => {
+test('UVM40 checks a machine operand but not the operands of mixed arithmetic and concatenation', () => {
 	const format = { id: 0, registers: 8, instructions: [
 		[OP.CONST, 2, 0, 0], [OP.PRIMITIVE, 3, 0, (2 << 16) | (3 << 8) | 6], [OP.CONST, 4, 1, 0],
 		[OP.ADD, 5, 4, 1], [OP.MOVE, 6, 5, 0], [OP.ADD, 7, 6, 1], [OP.RETURN, 7, 0, 0],
 	] };
 	allocateRegisters({ packageVersion: 40, functions: [format], callables: [{ fn: 0, arity: 2 }],
 		constants: [{ primitive: 6, bits: '2' }, ':'] }, { enabled: true, report: false });
-	assert.ok(!format.instructions.some(([op]) => op === OP.UNBOX));
+	assert.deepEqual(format.instructions.filter(([op]) => op === OP.UNBOX).map(([, , source, rep]) => [source, rep]), [[0, scalarRep(6)]]);
 	assert.equal(format.instructions.filter(([op]) => op === OP.ADD).length, 2);
 });

@@ -2537,7 +2537,7 @@ fn verify_binding(function: &Function) -> Result<()> {
     if function.code.iter().any(|instruction| {
         impure_instruction(instruction)
             || (instruction.opcode == 55
-                && !matches!(instruction.b,32..=44 | 47 | 64..=75 | 77..=79 | 96..=115 | 130 | 134..=139 | 175..=177))
+                && !matches!(instruction.b,32..=44 | 47 | 64..=75 | 77..=79 | 96..=115 | 130 | 134..=139 | 175..=177 | 236 | 237))
     }) {
         return Err("binding functions cannot STORE_STATE or use native instructions".into());
     }
@@ -2551,7 +2551,7 @@ fn verify_binding_for(function: &Function, property: Property) -> Result<()> {
     for instruction in &function.code {
         if impure_instruction(instruction)
             || (instruction.opcode == 55
-                && !matches!(instruction.b, 5 | 6 | 32..=44 | 47 | 64..=75 | 77..=79 | 96..=115 | 130 | 134..=139 | 175..=177))
+                && !matches!(instruction.b, 5 | 6 | 32..=44 | 47 | 64..=75 | 77..=79 | 96..=115 | 130 | 134..=139 | 175..=177 | 236 | 237))
         {
             return Err("Chart binding contains an impure operation".into());
         }
@@ -2584,7 +2584,7 @@ fn verify_binding_for(function: &Function, property: Property) -> Result<()> {
             _ => {
                 if impure_instruction(instruction)
                     || (instruction.opcode == 55
-                        && !matches!(instruction.b,32..=44 | 47 | 64..=75 | 77..=79 | 96..=115 | 130 | 134..=139 | 175..=177))
+                        && !matches!(instruction.b,32..=44 | 47 | 64..=75 | 77..=79 | 96..=115 | 130 | 134..=139 | 175..=177 | 236 | 237))
                 {
                     return Err("Chart binding contains an impure operation".into());
                 }

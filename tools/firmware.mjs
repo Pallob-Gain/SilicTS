@@ -23,7 +23,7 @@ import { ensureUsbDfu } from './setup-usb-dfu.mjs';
 import { selectedDriverHeader, driverSnapshot } from '../hardware/drivers.mjs';
 import { firmwarePathPrefixes, firmwarePathPrefixRecord, firmwareMacroPrefixCmake } from './firmware-paths.mjs';
 import { validateFirmwareFontSelection } from './firmware-font-policy.mjs';
-import { firmwareFeatures, firmwareIoSelection, firmwareOwnerJobs, firmwareEntryScratch, firmwareOwnerTurn, firmwareInstructionCountArgs, firmwareOwnerTurnFeatures, firmwareFixedSections, firmwareFixedSectionFeatures, firmwareComponents, firmwareUsesScalarPages, firmwareUsesFlashLists, flashListsEnabled, firmwareBlockReuse, firmwareFixedObjectFeatures, firmwareFixedValueFeatures, firmwareMachineLibm, firmwareCycleCollector, firmwareCycleCollectorFeatures, firmwareCollectorLeaves, firmwareDriverPackages, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
+import { firmwareFeatures, firmwareCargoSelection, firmwareRustSelection, firmwareOwnerTurn, firmwareInstructionCountArgs, firmwareComponents, flashListsEnabled, firmwareDriverPackages, firmwareNetworkSelection, firmwareNetworkSdkconfigOverlays, firmwareTouchProfileSources, firmwareConsoleFeatures } from './firmware-features.mjs';
 import { firmwareWidgets, firmwareWidgetHeader } from './firmware-widgets.mjs';
 import { firmwareStorage, firmwareStorageHeader, firmwareStoragePartitionCsv } from './firmware-storage.mjs';
 import { firmwareThreadStacks, firmwareThreadStackHeader } from './firmware-thread-stacks.mjs';
@@ -270,7 +270,6 @@ export async function buildFirmware(options) {
 	const storage=firmwareStorage(description,board.firmware.flashSizeMiB*1024*1024);
 	const driverPolicies=description.application?.boardPolicy?.drivers??[];
 	const selectedDrivers=firmwareDriverPackages(features,{project:projectRoot,policies:driverPolicies});
-	const selectedDisplay=selectedDrivers.find(item=>item.driver.kind==='display');
 	const selectedTouch=selectedDrivers.find(item=>item.driver.kind==='touch');
 	const touchProfileSources=firmwareTouchProfileSources(selectedTouch);
 	const selectedAudio=selectedDrivers.find(item=>item.driver.kind==='audio');
@@ -297,14 +296,10 @@ export async function buildFirmware(options) {
 		await mkdir(join(directory,'licenses'),{recursive:true});
 		await copyFile(videoDependency.license,join(directory,'licenses','esp_new_jpeg-LICENSE'));
 	}
-	const cargoFeatures=[];
 	await writeFile(join(directory,'drivers.json'),JSON.stringify(selectedDrivers.map(({driver})=>driverSnapshot(driver)),null,'\t')+'\n');
 	// Diagnostic features, and whether the build reads console commands (the
 	// Cargo console-input feature and the UVM_CONSOLE_INPUT C define together).
 	const {features:diagnosticFeatures,consoleInput}=firmwareConsoleFeatures(options,touchProfileSources);
-	cargoFeatures.push(...diagnosticFeatures);
-	if(mode==='aot')cargoFeatures.push('fixed-aot');
-	if(panicSites==='host')cargoFeatures.push('host-panic-sites');
 	// Headless firmware does not depend on LVGL sources or its embedded fonts.
 	if(gui&&!existsSync(join(root,'.cache/vendor/lvgl/lvgl.h'))) {
 		if(!options.setup)throw new Error('LVGL source is not cached. Run python platforms/lvgl/setup.py or pass --setup.');
@@ -316,14 +311,8 @@ export async function buildFirmware(options) {
 	// and whether a linked native library keeps lwIP's IPv6.
 	const networkSelection=network?firmwareNetworkSelection(features,description.nativeImports??[],native.platformNeeds):undefined;
 	if(options.profile)native.defines.push('UVM_PROFILE');
-	if(mode==='aot'&&description.asyncCheckpoints===true) {
-		cargoFeatures.push('async-idle-ack');
-		native.defines.push('UVM_ASYNC_IDLE_ACK');
-	}
+	if(mode==='aot'&&description.asyncCheckpoints===true)native.defines.push('UVM_ASYNC_IDLE_ACK');
 	const guiWidgets=firmwareWidgets(description,{nativeLibraries:projectLibraryIds(native.libraries),libraryNeeds:native.platformNeeds});
-	if(guiWidgets?.canvas2d)cargoFeatures.push('canvas2d');
-	// Native control configuration is decoded only for packages that have one.
-	if(guiWidgets?.nativeControls)cargoFeatures.push('native-controls');
 	if(buildOptions.usbDfuOnBoot&&native.needsArduino)throw new Error('USB DFU on boot cannot currently be combined with Arduino native libraries; use --usb-dfu-on-boot disable');
 	if(native.needsArduino)Object.assign(tools,await ensureEspTools({setup:options.setup,arduino:true}));
 	validateFirmwareHardware(description,native,consoleMode);
@@ -365,32 +354,16 @@ export async function buildFirmware(options) {
 		const compile=args=>run(tools.clang,[...targetFlags,...args],{env:tools.env,capture:true});
 		if(hardwareLoops) {
 			const assembly=join(directory,'application.s'),disassemble=file=>inspect('objdump',['-d','--no-show-raw-insn',file]);
-			await compileHardwareLoops({flags:codeFlags,ir,assembly,object,compile,disassemble});
+			const {joined,skipped,ordinary}=await compileHardwareLoops({flags:codeFlags,ir,assembly,object,compile,disassemble});
+			if(joined||skipped)console.log(`Hardware loop layout: ${joined} joined, ${skipped} skipped.`);
+			if(ordinary.length)console.log(`Functions kept with ordinary loops: ${ordinary.join(', ')}.`);
 			await unlink(assembly);
 			hardwareLoopNames=hardwareLoopFunctions(disassemble(object));
 		} else compile([...codeFlags,'-x','ir','-c',ir,'-o',object]);
 	}
-	cargoFeatures.push(...firmwareComponents(features,{nativeImports:description.nativeImports??[],lowering,nativeDataProof:description.nativeDataProof,valueOperations:description.valueOperations??[],languageFeatures:description.languageFeatures??[],project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder}).cargoFeatures);
-	if(mode==='aot')cargoFeatures.push(...firmwareBlockReuse(buildOptions.performance.profile,cargoFeatures));
-	if(fastOnly && buildOptions.performance.profile!=='speed' && cargoFeatures.includes('packed-records') && firmwareUsesScalarPages(await readFile(ir,'utf8'))) {
-		cargoFeatures.push('scalar-pages');
-	}
-	const keepsLists=fastOnly && firmwareUsesFlashLists(await readFile(ir,'utf8'));
-	if(keepsLists)cargoFeatures.push('flash-lists');
-	const asyncHot=asyncHotPlacement(options,{fastOnly,llvm:fastOnly?await readFile(ir,'utf8'):''});
-	if(asyncHot)cargoFeatures.push('async-hot-path');
-	cargoFeatures.push(...firmwareFixedObjectFeatures(lowering,description.valueOperations));
-	cargoFeatures.push(...firmwareFixedValueFeatures(lowering,description.valueOperations,description.languageFeatures));
-	const machineLibm=fastOnly?firmwareMachineLibm(lowering,description.machineLibm):undefined;
-	if(machineLibm)cargoFeatures.push(...machineLibm.omitted);
-	const cycleCollector=firmwareCycleCollector(lowering,description,native.libraries);
-	cargoFeatures.push(...firmwareCycleCollectorFeatures(cycleCollector));
-	const collectorLeaves=firmwareCollectorLeaves(lowering,description,native.libraries);
-	for(const group of collectorLeaves)cargoFeatures.push('fixed-leaf-'+group);
-	// Readers of package sections the verified image proves absent accept only
-	// that absence (runtime/src/fixed_sections.rs).
-	const fixedSections=firmwareFixedSections(lowering,description);
-	cargoFeatures.push(...firmwareFixedSectionFeatures(fixedSections));
+	const llvm=fastOnly?await readFile(ir,'utf8'):'';
+	const asyncHot=asyncHotPlacement(options,{fastOnly,llvm});
+	const {cargoFeatures,keepsLists,machineLibm,cycleCollector,collectorLeaves,fixedSections,ioSelection,ownerJobs,entryScratch}=firmwareCargoSelection({mode,profile:buildOptions.performance.profile,panicSites,diagnosticFeatures,description,features,guiWidgets,lowering,llvm,ownerTurn,asyncHot,nativeLibraries:native.libraries,project:projectRoot,policies:driverPolicies,audioDecoders,videoDecoder});
 	const packageValidation=firmwarePackageValidation(mode,binary,mode==='aot'?await readFile(fixedImage):undefined);
 	if(mode==='vm') {
 		await writeFile(app,`// uVM generated interpreter package.\n#[path=${quote(native.registryRust)}] mod native_bindings;\npub fn package()->Result<uvm_runtime::Package,String>{let bytes:&'static[u8]=include_bytes!(${quote(packaged)});uvm_runtime::Package::from_reader_with_registry(std::io::Cursor::new(bytes),native_bindings::BINDINGS)}\n`);
@@ -399,24 +372,9 @@ export async function buildFirmware(options) {
 	// Panic locations and C __FILE__ strings name build prefixes only by
 	// virtual root. Stable flags keep the shared cargo cache valid.
 	const pathPrefixes=firmwarePathPrefixes({cargoHome:tools.env.CARGO_HOME,sysroot:run(tools.rustc,['--print','sysroot'],{env:tools.env,capture:true}).trim()});
-	const env=firmwareRustEnvironment({...tools.env,RUSTC:tools.rustc,CARGO_TARGET_DIR:cargoTarget,UVM_FIRMWARE_APP:app,UVM_FIRMWARE_ASSETS:join(directory,'assets.rs'),UVM_FIRMWARE_MODE:mode,UVM_FIRMWARE_NETWORK:network?'1':'0',UVM_FIRMWARE_FILESYSTEM:features.filesystem?'1':'0',UVM_FIRMWARE_AUDIO:features.audio?'1':'0',UVM_FIRMWARE_VIDEO:videoDecoder.jpeg?'1':'0',UVM_FIRMWARE_TOUCH_DRIVER:features.touchDriver??'none',UVM_FIRMWARE_DISPLAY_DRIVER:features.displayDriver??'none',UVM_FIRMWARE_DISPLAY_SELECTOR:String(selectedDisplay?.native.selector??0),UVM_FIRMWARE_TOUCH_PROFILE:selectedTouch?.native.profiling?'1':'0'},{threading:features.threading,performance:buildOptions.performance,pathPrefixes});
-	const ioSelection=firmwareIoSelection(lowering,description,native.libraries);
-	const ownerJobs=firmwareOwnerJobs(lowering,description);
-	if(ownerJobs?.timers===false)cargoFeatures.push('fixed-no-timer-jobs');
-	if(ownerJobs?.reactions===false)cargoFeatures.push('fixed-no-reactions');
-	const entryScratch=firmwareEntryScratch(ioSelection,description);
-	if(!entryScratch)cargoFeatures.push('fixed-no-entry-scratch');
-	// Owner-turn paths (native completions, bindings, event callbacks and
-	// instruction counting) are linked only when the verified package or a
-	// console reader can use them.
-	cargoFeatures.push(...firmwareOwnerTurnFeatures(ownerTurn));
-	for(const kind of ['gpio','uart','spi','i2c']) {
-		const omit=ioSelection?.[kind]===false;
-		env[`UVM_FIRMWARE_APP_${kind.toUpperCase()}`]=omit?'0':'1';
-		if(omit&&!ioSelection.shared&&(kind==='spi'||kind==='i2c'))native.defines.push(`UVM_OMIT_${kind.toUpperCase()}_REGISTRY`);
-	}
-	env.UVM_FIRMWARE_APP_PERIPHERALS=ioSelection?(ioSelection.peripherals.join(',')||'none'):'all';
+	const env=firmwareRustEnvironment({...tools.env,RUSTC:tools.rustc,CARGO_TARGET_DIR:cargoTarget,UVM_FIRMWARE_APP:app,UVM_FIRMWARE_ASSETS:join(directory,'assets.rs'),...firmwareRustSelection({mode,features,videoDecoder,selectedDrivers,ioSelection})},{threading:features.threading,performance:buildOptions.performance,pathPrefixes});
 	if(ioSelection) {
+		for(const kind of ['spi','i2c'])if(ioSelection[kind]===false&&!ioSelection.shared)native.defines.push(`UVM_OMIT_${kind.toUpperCase()}_REGISTRY`);
 		if(!ioSelection.peripherals.includes('gpio-interrupt'))native.defines.push('UVM_OMIT_GPIO_INTERRUPT_BRIDGE');
 		if(!ioSelection.peripherals.includes('encoder-generator'))native.defines.push('UVM_OMIT_RMT_ENCODER');
 		if(!ioSelection.peripherals.includes('rmt'))native.defines.push('UVM_OMIT_RMT_TX');

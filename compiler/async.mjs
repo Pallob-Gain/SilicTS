@@ -6,12 +6,12 @@ import { OP } from './bytecode.mjs';
 import { callbackPlans, privateCallback } from './private-callbacks.mjs';
 import { localArrow, localArrowCell, callLocalArrow } from './local-arrows.mjs';
 import { namedPackedCallback } from './packed-callbacks.mjs';
+import { inlineCallback } from './array-callbacks.mjs';
 
 const asyncModifier = node => node.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword) ?? false;
 const isFunction = node => ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node) ||
 	ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node) || ts.isConstructorDeclaration(node);
 const ancestor = (node, parent) => { for (let current = node; current; current = current.parent) if (current === parent) return true; return false; };
-const owner = node => { for (let current = node.parent; current; current = current.parent) if (isFunction(current) || ts.isSourceFile(current)) return current; };
 
 export class AsyncLanguage {
 	constructor(compiler) {
@@ -20,11 +20,22 @@ export class AsyncLanguage {
 		this.localArrows = new Map();
 		this.packedCallbacks = new WeakMap();
 		this.inlineCaptures = new Set();
+		this.inlineCalls = new Map();
 		this.namedValues = new Map();
 		this.callbackPlans = callbackPlans(compiler);
 		// Share the existing capture/materialization reachability with feature selection.
 		this.reachableFunctions = new Set();
 		for(const source of compiler.graph.files) this.scanCaptures(source);
+	}
+	/** The array method call that contains the body of this function, if any. */
+	inlineCall(fn) {
+		if (!this.inlineCalls.has(fn)) this.inlineCalls.set(fn, inlineCallback(this.compiler, fn));
+		return this.inlineCalls.get(fn);
+	}
+	/** The function or module whose activation runs this node. */
+	owner(node) {
+		for (let current = node.parent; current; current = current.parent)
+			if (ts.isSourceFile(current) || isFunction(current) && !this.inlineCall(current)) return current;
 	}
 	// Setup, closure construction and nested readers must agree on whether
 	// each prefix slot is a value or an activation's shared cell.
@@ -101,7 +112,7 @@ export class AsyncLanguage {
 			}
 			if (ts.isIdentifier(node)) {
 				const symbol = this.compiler.resolveSymbol(node), declaration = symbol?.valueDeclaration;
-				if (declaration && (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration) || ts.isBindingElement(declaration) || ts.isClassDeclaration(declaration) || ts.isExportAssignment(declaration) || ts.isEnumDeclaration(declaration)) && owner(declaration) !== owner(node) && !this.inlineCaptures.has(node))
+				if (declaration && (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration) || ts.isBindingElement(declaration) || ts.isClassDeclaration(declaration) || ts.isExportAssignment(declaration) || ts.isEnumDeclaration(declaration)) && this.owner(declaration) !== this.owner(node) && !this.inlineCaptures.has(node))
 					this.captured.add(symbol);
 			}
 			ts.forEachChild(node, visit);

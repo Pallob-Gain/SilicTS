@@ -16,6 +16,16 @@ fn closed(function: &Function, cell: usize) -> Option<Kind> {
     matches!(kind, Kind::Number | Kind::Bool | Kind::Primitive(1..=9)).then_some(kind)
 }
 
+/// The operand of a CELL without a value. A direct write stores a payload
+/// alone, so a scalar variable gets its tag when it is created. The general
+/// helper performs the first write of any other variable.
+pub(crate) fn empty(tags: &[Option<u8>], cell: usize) -> usize {
+    match tags.get(cell) {
+        Some(&Some(tag @ (1 | 2 | 6..=14))) => tag.into(),
+        _ => 0,
+    }
+}
+
 /// Is the variable whose cell this register holds always a string?
 pub(super) fn string(function: &Function, cell: usize) -> bool {
     function.bindings.cell_tags.get(cell) == Some(&Some(3))
@@ -191,6 +201,17 @@ mod tests {
                 assert!(!ir.contains("call i32 @uvm_aot_set_"));
             }
         }
+    }
+
+    #[test]
+    fn only_a_closed_scalar_gets_its_tag_when_it_is_created() {
+        let tags = [NUMBER, BOOL, TEXT, I32, F32, None];
+        assert_eq!((0..7).map(|cell| empty(&tags, cell)).collect::<Vec<_>>(), [1, 2, 0, 11, 14, 0, 0]);
+        let create = |c| program(vec![V { opcode: 37, a: 0, b: 65535, c }, V { opcode: 0, a: 3, b: 1, c: 0 },
+            Operation::Return { register: 3 }], &[None, None, None, Some(5)], &[I32, None, None, None], 0);
+        assert!(emitted(&create(11), 4).contains("@uvm_aot_cell(ptr %ctx, i32 0, i32 65535, i32 11)"));
+        assert!(create(0).validate().is_ok() && create(11).validate().is_ok());
+        assert_eq!(create(14).validate().unwrap_err(), "invalid AOT reserved operand");
     }
 
     #[test]

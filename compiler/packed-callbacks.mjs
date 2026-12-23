@@ -192,14 +192,16 @@ export function packedCallback(language, fn, name, object, node, expression, vie
 			returned = compiler.primitiveLanguage.convert(fn, fn.expression(inline.body, boundary.primitiveReturnKind), boundary.primitiveReturnKind, literal);
 		} finally { fn.expressionValues = previous; fn.scopes.pop(); }
 	} else returned = fn.callValues(reduce ? OP.INVOKE : OP.INVOKE_METHOD, callback, reduce ? parameters : [extra, ...parameters], node);
+	const scripted = compiler.machine?.report.scriptCalls.get(node);
+	const convert = (item, from, to, mode) => scripted ? compiler.machine.coerce(fn, node, item, from, to, mode) : item;
 	const store = (at, item) => language.indexWrite(fn, ref(result, at), item, node);
 	if (reduce) {
 		fn.emit(OP.MOVE, result, returned);
 		if (needsFirst) {
 			advance = fn.emit(OP.JUMP); fn.patch(first);
-			fn.emit(OP.MOVE, result, value); fn.emit(OP.CONST, seen, compiler.constant(true)); fn.patch(advance);
+			fn.emit(OP.MOVE, result, convert(value, scripted, 'f64')); fn.emit(OP.CONST, seen, compiler.constant(true)); fn.patch(advance);
 		}
-	} else if (name === 'map') store(index, returned);
+	} else if (name === 'map') store(index, convert(returned, 'f64', scripted, 'wrap'));
 	else {
 		const skip = fn.emit(OP.JUMP_FALSE, lib.truthy(fn, returned, node));
 		store(used, value);

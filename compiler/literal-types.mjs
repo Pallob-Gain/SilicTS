@@ -1,0 +1,134 @@
+// SilicTS types of new literals beside existing containers. Project license not selected.
+import ts from 'typescript';
+import { numericReturns } from './numeric-assignment.mjs';
+import { isScriptRead, isTarget } from './script-numbers.mjs';
+
+const choice = new Set([ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken]);
+const isChoice = node => ts.isBinaryExpression(node) && choice.has(node.operatorToken.kind);
+export const isLiteral = node => ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node);
+
+const writes = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken,
+	ts.SyntaxKind.AmpersandAmpersandEqualsToken]);
+/** An assignment to one name, member or element in a typed source. */
+export const assigns = node => ts.isBinaryExpression(node) && writes.has(node.operatorToken.kind) &&
+	!(node.flags & ts.NodeFlags.JavaScriptFile) && !isLiteral(ts.skipParentheses(node.left));
+/** (list = [1, 2]).at(-1) reads the new literal that it has just stored. */
+export const isFresh = node => isLiteral(node) || assigns(node) && alternatives(node.right).some(isFresh);
+
+/** The values that a?b:c, a??b, a||b or a&&b can have. A JSDoc cast in a
+ * script declares the type of its value. */
+export function alternatives(node) {
+	while (ts.isParenthesizedExpression(node) && !isScriptRead(node) && !ts.getJSDocTypeTag(node)) node = node.expression;
+	if (ts.isConditionalExpression(node)) return [node.whenTrue, node.whenFalse].flatMap(alternatives);
+	// (ready ? [1, 2] : undefined)! is still one of these values.
+	if (ts.isNonNullExpression(node)) {
+		const arms = alternatives(node.expression);
+		if (arms.length > 1 || isFresh(arms[0])) return arms;
+	}
+	if (!isChoice(node)) return [node];
+	return (node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ? [node.right] : [node.left, node.right]).flatMap(alternatives);
+}
+
+/** The static name of a property or of a pattern element. */
+const nameOf = name => ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name) ? name.text : undefined;
+const keyOf = node => ts.isArrayBindingPattern(node.parent) ? String(node.parent.elements.indexOf(node)) : nameOf(node.propertyName ?? node.name);
+const parts = (checker, type) => (type = checker.getNonNullableType(type)).isUnion() ? type.types : [type];
+const isNumber = (checker, type) => checker.isTypeAssignableTo(checker.getNonNullableType(type), checker.getNumberType());
+
+/**
+ * yes ? pair : [n, n], [record, { x: 1 }] and let { size = { x: 1 } } = options
+ * hold an existing container beside a new literal. Call found(literal, type,
+ * source) for each such pair until it returns true for that literal.
+ */
+export function pairLiterals(node, checker, found) {
+	const typeAt = value => checker.getTypeAtLocation(value);
+	function pair(values, declared = []) {
+		const items = values.filter(value => !ts.isOmittedExpression(value)).flatMap(alternatives);
+		const literals = items.filter(isLiteral), others = items.filter(item => !isLiteral(item)).map(item => {
+			if (!ts.isSpreadElement(item)) return { source: item, type: typeAt(item) };
+			const list = checker.getNonNullableType(typeAt(item.expression));
+			return { source: item.expression, type: checker.isArrayType(list) ? checker.getTypeArguments(list)[0] : list };
+		}).concat(declared).filter(({ type }) => parts(checker, type).some(part => part.flags & ts.TypeFlags.Object));
+		if (others.length) for (const literal of literals) others.some(({ source, type }) => found(literal, checker.getNonNullableType(type), source));
+		else if (literals.length > 1) {
+			// New literals share the slots of their elements and properties.
+			const slots = new Map(), add = (key, value) => slots.set(key, [...slots.get(key) ?? [], value]);
+			for (const literal of literals) {
+				if (ts.isArrayLiteralExpression(literal)) literal.elements.forEach((item, i) => add(checker.isTupleType(typeAt(literal)) ? i : '*', item));
+				else for (const field of literal.properties) if (ts.isPropertyAssignment(field)) add('.' + nameOf(field.name), field.initializer);
+			}
+			for (const items of slots.values()) pair(items);
+		}
+	}
+	// The values that a pattern reads. A value without a known source has the
+	// type that the pattern shows.
+	function sources(pattern) {
+		const { parent } = pattern;
+		if (ts.isVariableDeclaration(parent)) return parent.initializer && !parent.type ? alternatives(parent.initializer) : [];
+		return ts.isBindingElement(parent) ? [...read(parent), ...parent.initializer ? alternatives(parent.initializer) : []] : [];
+	}
+	function read(node) {
+		const { parent } = node, key = keyOf(node);
+		return sources(parent).flatMap(value => {
+			if (!isLiteral(value) || value.elements?.some(ts.isSpreadElement) || value.properties?.some(ts.isSpreadAssignment)) return [];
+			const slot = ts.isArrayLiteralExpression(value) ? value.elements[key] : value.properties.find(item => item.name && nameOf(item.name) === key);
+			return !slot ? [] : ts.isObjectLiteralElement(slot) ? slot.initializer ?? slot.name : slot;
+		});
+	}
+	if (ts.isConditionalExpression(node) || isChoice(node)) pair([node]);
+	else if (ts.isArrayLiteralExpression(node)) { if (node.elements.length > 1 && !isTarget(node)) pair([...node.elements]); }
+	else if (ts.isBindingElement(node)) {
+		if (!node.initializer || !alternatives(node.initializer).some(isLiteral)) return;
+		const { parent } = node, values = read(node), key = keyOf(node);
+		if (values.length) return pair([node.initializer, ...values]);
+		const field = key !== undefined && checker.getPropertyOfType(checker.getNonNullableType(typeAt(parent)), key);
+		if (field) pair([node.initializer], [{ source: parent.parent.initializer ?? parent, type: checker.getTypeOfSymbol(field) }]);
+	} else if (ts.isFunctionLike(node) && node.body && !node.type && !ts.getJSDocReturnType(node)) pair(numericReturns(node.body));
+}
+
+/** Visit each value in a new literal with the types of the slot that a
+ * container type gives it, until visit(item, type) returns a result. */
+export function eachValue(value, type, checker, visit) {
+	for (const item of alternatives(value)) for (const part of parts(checker, type)) {
+		let found = isLiteral(item) ? undefined : visit(item, part);
+		if (found) return found;
+		if (!isLiteral(item) || !(part.flags & ts.TypeFlags.Object)) continue;
+		if (ts.isObjectLiteralExpression(item)) for (const field of item.properties) {
+			const key = (ts.isPropertyAssignment(field) || ts.isShorthandPropertyAssignment(field)) && nameOf(field.name);
+			const slot = key && checker.getPropertyOfType(part, key);
+			if (found = slot && eachValue(field.initializer ?? field.name, checker.getTypeOfSymbol(slot), checker, visit)) return found;
+		}
+		else if (checker.isArrayType(part) || checker.isTupleType(part)) for (const [i, slot] of item.elements.entries()) {
+			const element = checker.getTypeArguments(part)[checker.isTupleType(part) ? i : 0];
+			if (found = element && !ts.isSpreadElement(slot) && !ts.isOmittedExpression(slot) && eachValue(slot, element, checker, visit)) return found;
+		}
+	}
+}
+
+/** Whether a container type names every value of a new literal and holds it. */
+export function fits(value, type, checker) {
+	const typeAt = node => checker.getTypeAtLocation(node);
+	return alternatives(value).every(item => {
+		if (!isLiteral(item)) return isNumber(checker, typeAt(item)) ? parts(checker, type).some(part => isNumber(checker, part)) :
+			checker.isTypeAssignableTo(typeAt(item), type);
+		return parts(checker, type).some(part => {
+			if (ts.isArrayLiteralExpression(item)) {
+				const [element] = checker.isArrayType(part) ? checker.getTypeArguments(part) : [];
+				if (element) return item.elements.every(slot => ts.isSpreadElement(slot) ? checker.isTypeAssignableTo(typeAt(slot.expression), part) :
+					!ts.isOmittedExpression(slot) && fits(slot, element, checker));
+				return checker.isTupleType(part) && part.target.elementFlags.every(flag => flag === ts.ElementFlags.Required) &&
+					part.target.elementFlags.length === item.elements.length && item.elements.every((slot, i) =>
+					!ts.isSpreadElement(slot) && !ts.isOmittedExpression(slot) && fits(slot, checker.getTypeArguments(part)[i], checker));
+			}
+			if (!(part.flags & ts.TypeFlags.Object) || part.symbol?.flags & ts.SymbolFlags.Class || checker.getIndexInfosOfType(part).length ||
+				part.getCallSignatures().length) return false;
+			const given = new Set();
+			return item.properties.every(field => {
+				if (!ts.isPropertyAssignment(field) && !ts.isShorthandPropertyAssignment(field)) return false;
+				const key = nameOf(field.name), slot = key !== undefined && checker.getPropertyOfType(part, key);
+				given.add(key);
+				return slot && fits(field.initializer ?? field.name, checker.getTypeOfSymbol(slot), checker);
+			}) && part.getProperties().every(field => given.has(field.name) || field.flags & ts.SymbolFlags.Optional);
+		});
+	});
+}

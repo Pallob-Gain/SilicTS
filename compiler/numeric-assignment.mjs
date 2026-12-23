@@ -1,6 +1,7 @@
 // SilicTS machine-numeric assignment analysis (S3.2 and A.3). Project license not selected.
 import ts from 'typescript';
 import { numericSeeds } from './numeric-overloads.mjs';
+import { indexedType, isInferredField, slotSource } from './pattern-members.mjs';
 import { commonType, constantType, resultType, defaultType, isFloat, machineType, promote, storageType, typeFact } from './numeric-rules.mjs';
 
 const ladder = ['i32', 'u32', 'i64', 'u64'];
@@ -117,7 +118,7 @@ export function inferAssignedKinds(bindings, { constant, typeOf, integralByForm 
 						continue;
 					}
 					const kind = write.projected ?? typeOf(node, read, pointer);
-					if (!kind) reject(node, 'A write has no resolved numeric type');
+					if (!kind) reject(node, 'A write has no resolved numeric type. Declare the type of the variable');
 					if (kind !== 'open') storageType(kind);
 					if (floating) {
 						if (kind === 'f64' || (kind === 'f32' && floatKind === 'open')) floatKind = kind;
@@ -373,15 +374,26 @@ function expressionRules(validator, options) {
 					?? types.nativeKind(checker.getTypeAtLocation(expr));
 				if (direct) return direct;
 				if (ts.isIdentifier(expr) || ts.isPropertyAccessExpression(expr)) {
-					const symbol = types.symbol(expr);
+					const symbol = ts.isShorthandPropertyAssignment(expr.parent) ? checker.getShorthandAssignmentValueSymbol(expr.parent) : types.symbol(expr);
 					const getter = symbol?.declarations?.find(ts.isGetAccessorDeclaration);
-					if (getter && ts.isPropertyAccessExpression(expr)) {
+					if (getter && (ts.isPropertyAccessExpression(expr) || expr.parent === getter)) {
 						// A getter contributes its return value, just like a zero-argument
 						// method. Reuse the same recursion guard and numeric join.
 						return getter.type ? (checker.getTypeAtLocation(expr).flags === ts.TypeFlags.Number ? 'f64' : undefined) :
 							inferredCall(expr, getter);
 					}
 					const decl = symbol?.valueDeclaration;
+					// const [a, b] = [1, count] stores the default type of 1 and the type of count.
+					const source = decl && ts.isIdentifier(expr) && slotSource(checker, decl);
+					if (source) {
+						const kind = infer(source);
+						return kind && (typeof kind === 'string' ? kind : constantType(kind));
+					}
+					// The name of a field stands for its value here.
+					if (decl?.name === expr && ts.isPropertyDeclaration(decl) && decl.initializer) {
+						const kind = infer(decl.initializer);
+						return kind && (typeof kind === 'string' ? kind : constantType(kind));
+					}
 					if (decl && ts.isParameter(decl) && !decl.type && !decl.initializer)
 						return reactionParameter(decl);
 					if (decl?.initializer && !decl.type && !ts.getJSDocType(decl) && decl.getSourceFile() === expr.getSourceFile()) {
@@ -429,8 +441,9 @@ function expressionRules(validator, options) {
 function storageProjection({ checker, types }, expr) {
 	const seen = new Set();
 	for (;;) {
-		while (ts.isParenthesizedExpression(expr) || ts.isSatisfiesExpression(expr) ||
-			ts.isAsExpression(expr) || ts.isTypeAssertionExpression(expr)) expr = expr.expression;
+		// A projected literal states the storage that its own values gave it.
+		while (!expr.projected && (ts.isParenthesizedExpression(expr) || ts.isSatisfiesExpression(expr) ||
+			ts.isAsExpression(expr) || ts.isTypeAssertionExpression(expr))) expr = expr.expression;
 		if (!ts.isIdentifier(expr)) break;
 		const decl = types.symbol(expr)?.valueDeclaration;
 		if (!decl || !ts.isVariableDeclaration(decl) || decl.type || ts.getJSDocType(decl) ||
@@ -458,6 +471,9 @@ function projectAssignments(validator, write, keyOf) {
 	function child(expr, source, array, key, node) {
 		if (key === undefined || (!expr && !source)) return {};
 		expr = unparen(expr);
+		// ({ 0: value } = list) reads an element like [value] = list.
+		if (!array && /^\d+$/.test(key) && (expr ? !!indexedType(validator.checker, validator.checker.getTypeAtLocation(expr), key, node) :
+			['array', 'tuple'].includes(source.kind))) [array, key] = [true, +key];
 		if (expr && array && ts.isArrayLiteralExpression(expr)) {
 			if (expr.elements.slice(0, key + 1).some(ts.isSpreadElement)) return {};
 			const item = expr.elements[key];
@@ -475,7 +491,11 @@ function projectAssignments(validator, write, keyOf) {
 			}
 			return { expr: item.initializer ?? item.name };
 		}
-		const value = source ?? storageProjection(validator, expr);
+		const field = expr && !array && validator.checker.getPropertyOfType(validator.checker.getTypeAtLocation(expr), key)?.valueDeclaration;
+		if (field && isInferredField(field)) return { expr: field.name };
+		let value = source ?? storageProjection(validator, expr);
+		// TypeScript has already required a source that is present here.
+		if (value.kind === 'union') value = types.union(value.items.filter(item => !['null', 'undefined'].includes(item.kind)));
 		return { source: array ? types.element(value, key) : types.property(value, key, node)?.value };
 	}
 	function walk(target, { expr, source }, fallback) {
@@ -596,14 +616,14 @@ function indexReductions(validator, options, groups, files, keyOf, aliases, proj
 			receiver.nativeOrigin || ['tuple', 'array'].includes(receiver.kind) ? types.element(receiver) : undefined;
 		// f64 has the checker's number shape. Accept it only with a
 		// verified Float64Array or PackedArray storage declaration.
-		if (element?.kind !== 'native') {
+		if (element?.kind !== 'native' && !options.enumWidth?.(element?.type)) {
 			if (element?.kind !== 'number' || !['Float64Array', 'PackedArray'].includes(receiver.nativeOrigin)) return;
 			const current = callback.parameters[1];
 			if (current && ts.isIdentifier(current.name) && !current.type && !current.initializer &&
 				!current.dotDotDotToken && !ts.getJSDocType(current)) options.contexts?.set(current, 'f64');
 		}
 		const initial = options.constant(seed);
-		if (!initial) return;
+		if (!initial || options.enumWidth?.(checker.getTypeAtLocation(param))) return;
 		const writes = [];
 		collectReturns(callback, param, writes);
 		if (!writes.length) return;
@@ -647,6 +667,8 @@ export function inferConstantBindings(validator, declarations, options) {
 		if (!ts.isPropertyDeclaration(d) &&
 			!(ts.isVariableDeclaration(d) && ts.isVariableDeclarationList(d.parent)
 				&& !(d.parent.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using)))) continue;
+		// The enum itself is the type of let mode = Mode.Idle.
+		if (options.enumWidth?.(validator.checker.getTypeAtLocation(d.name))) continue;
 		const initial = options.constant(d.initializer);
 		if (!initial && (d.initializer || !ts.isVariableDeclaration(d))) continue;
 		files.add(d.getSourceFile());

@@ -18,7 +18,9 @@ class DoubleCounter extends Counter {
 }
 ```
 
-Base fields initialize before the constructor body; derived fields initialize after `super()`. Parameter properties follow ES2022 ordering: their keys come before the other fields, but they receive their values only after the field initializers have run, and the parameter itself remains an ordinary local of the constructor. An extracted method uses its call receiver; an arrow field/callback retains lexical `this`.
+A constructor can read a data field that it has already set. Set all fields before you call a method or pass `this` on. Base fields initialize before the constructor body; derived fields initialize after `super()`. Parameter properties follow ES2022 ordering: their keys come before the other fields, but they receive their values only after the field initializers have run, and the parameter itself remains an ordinary local of the constructor. An extracted method uses its call receiver; an arrow field/callback retains lexical `this`.
+
+A JavaScript class can create a field by assigning `this.name` in its constructor. The compiler declares these fields with the type that TypeScript infers from the constructor, so every instance has a fixed layout. Methods can assign another value of that type. When inference finds no type, for example for `this.items = []`, write the type in a JSDoc comment on that assignment. Every path through the constructor must assign each field, and both branches of an `if` statement must create the fields in the same order. A method that overrides an inherited one needs an `@override` comment. Numbers in such a class are `f64`, as in every [JavaScript module](numeric-types.md#javascript-modules).
 
 `#private` fields, methods, and accessors use identity brands, stay absent from `Object.keys`, and are not inherited through prototype lookup. TypeScript `private`/`protected` provide compile-time checks and are distinct from branded storage.
 

@@ -148,7 +148,8 @@ test('a remaining helper call is explained by proven register facts, never by it
 	assert.equal(why('field_set', 2, 3, 4), 'unproven-layout r3');
 	assert.equal(why('property_get', 3, 1 << 16 | 2, 0), 'unproven-kind r3');
 	assert.equal(why('property_get', 1, 1 << 16 | 3, 0), 'unproven-layout r3');
-	assert.equal(why('record_view', 2, 7), undefined);
+	assert.equal(why('record_view', 2, 7), 'resolves');
+	assert.equal(why('scalar_field_slot', 2, 7), 'resolves');
 	assert.equal(why('record_view', 3, 7), 'unproven-layout r3');
 	// Nor does a receiver without a fact, or one that is no record.
 	assert.equal(why('field_get', 1, 9, 4), undefined);
@@ -180,6 +181,20 @@ test('a remaining helper call is explained by proven register facts, never by it
 	assert.equal(why('value_op', 3, 66, 1 << 16 | 3), 'unproven-kind r3');
 	assert.equal(why('invoke', 3, 2, 0), 'open-target');
 	assert.equal(why('unheard_of', 3), undefined);
+	// A checked access needs its inline access in front of it.
+	const at = (label, locals, name, ...args) => gapReason('uvm_aot_' + name, args, facts, locals, label);
+	assert.equal(at('view_checked_4', '', 'field_get_scalar', 0, 2, 4), 'checked-access');
+	assert.equal(at('view_checked_4', '', 'field_get_scalar', 0, 3, 4), 'unproven-layout r3');
+	assert.equal(at('first_field_4', '', 'field_get_scalar', 0, 2, 4), 'checked-access');
+	assert.equal(at('pc_4', '', 'field_get_scalar', 0, 2, 4), undefined);
+	// A scalar that only the frame holds has no native operand. A text never has one.
+	assert.equal(at('pc_4', '....n', 'primitive_scalar', 4, 0, 0 << 16 | 12 << 8 | 6), 'frame');
+	assert.equal(at('pc_4', 'n...n', 'primitive_scalar', 4, 0, 0 << 16 | 12 << 8 | 6), undefined);
+	assert.equal(at('pc_4', '.....', 'eq', 4, 1, 1), undefined);
+	// Only a conversion and a division check their inputs.
+	assert.equal(at('pc_4', 'n...n', 'primitive_scalar', 0, 0, 6), 'checked-number');
+	assert.equal(at('pc_4', 'n...n', 'primitive_scalar', 0, 0, 0 << 16 | 4 << 8 | 6), 'checked-number');
+	assert.equal(at('pc_4', 'n...n', 'primitive_scalar', 0, 0, 0 << 16 | 1 << 8 | 6), undefined);
 	// Missing facts or computed operands never justify a call.
 	assert.equal(gapReason('uvm_aot_move', [3, 1, 0], undefined), undefined);
 	assert.equal(why('move', null, 1, 0), 'ownership');

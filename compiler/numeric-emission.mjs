@@ -6,6 +6,7 @@ import { closedCalls } from './closed-calls.mjs';
 import { MACHINE_OP as M, MACHINE_PACKAGE_VERSION } from './numeric-bytecode.mjs';
 import { compare, convert, convertConstant, integerLayout, isFloat, machineType, resultType, singleLiteral, typedOperation } from './numeric-rules.mjs';
 import { presentType } from './optional-types.mjs';
+import { VALUE } from './library.mjs';
 
 const scalars = ['f64', 'u8', 'i8', 'u16', 'i16', 'u32', 'i32', 'u64', 'i64', 'f32'];
 const arithmetic = new Map([
@@ -25,6 +26,11 @@ const comparison = new Map([
 ]);
 const conversions = new Map([['checked', M.CONVERT], ['wrap', M.WRAP], ['trunc', M.TRUNC],
 	['saturate', M.SATURATE], ['tryFrom', M.FITS]]);
+
+// JavaScript applies its own operators to a machine slot.
+const scriptOps = new Map([['+', OP.ADD], ['-', OP.SUB], ['*', OP.MUL], ['/', OP.DIV], ['%', OP.MOD]]);
+const scriptValueOps = new Map([['**', VALUE.POW], ['&', VALUE.AND], ['|', VALUE.OR], ['^', VALUE.XOR],
+	['<<', VALUE.SHL], ['>>', VALUE.SHR], ['>>>', VALUE.USHR]]);
 
 function requireMachine(fn) {
 	if (fn.compiler.packageVersion !== MACHINE_PACKAGE_VERSION)
@@ -112,6 +118,12 @@ function literal(kind, value) {
 	return { primitive: kind, bits: String(bits) };
 }
 
+function scriptLiteral(node) {
+	if (ts.isNumericLiteral(node)) return Number(node.text);
+	if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(node.operand))
+		return -Number(node.operand.text);
+}
+
 // Fold only side-effect-free literal operands. Stop at the target limit
 // instead of building an arbitrarily large integer for an invalid string.
 function parsedLiteral(text, kind, radix) {
@@ -148,6 +160,7 @@ export class NumericEmission {
 		this.report = report;
 		this.pointer = pointer;
 		this.foldedAttempts = new WeakMap();
+		this.scriptStored = new WeakMap();
 	}
 	kind(type) { return scalars.indexOf(machineType(type, this.pointer)); }
 
@@ -600,6 +613,23 @@ export class NumericEmission {
 		return ts.isPostfixUnaryExpression(node) ? old : stored;
 	}
 
+	// The target is read once, before the operand, and the expression keeps
+	// the binary64 result that the store can round.
+	scriptUpdate(fn, node, { to, clamp, modular }) {
+		const step = !ts.isBinaryExpression(node);
+		const ref = fn.compiler.primitiveLanguage.reference(fn, step ? node.operand : node.left);
+		const old = this.coerce(fn, node, ref.get(), to, 'f64');
+		const right = step ? fn.loadConstant(1, node) : fn.expression(node.right);
+		const op = ts.tokenToString(step ? node.operator : node.operatorToken.kind).slice(0, step ? 1 : -1);
+		let value;
+		if (scriptOps.has(op)) {
+			value = fn.register(node);
+			fn.emit(scriptOps.get(op), value, old, right, node);
+		} else value = fn.compiler.libraryLanguage.op(fn, scriptValueOps.get(op), [old, right], node, false);
+		ref.set(clamp ? value : this.coerce(fn, node, value, 'f64', to, modular && 'wrap'));
+		return ts.isPostfixUnaryExpression(node) ? old : value;
+	}
+
 	extremum(fn, node, result, op) {
 		if (!node.arguments.length) return fn.fail(node, 'Math.min and Math.max require at least one argument');
 		const type = machineType(result, this.pointer);
@@ -746,6 +776,12 @@ export class NumericEmission {
 	}
 
 	value(fn, node, kind) {
+		const update = this.report.scriptUpdates.get(node);
+		if (update) return this.scriptUpdate(fn, node, update);
+		if (this.report.scriptValues.has(node)) {
+			fn.expression(node, 0, true);
+			return this.scriptStored.get(node.right);
+		}
 		const constant = kind && this.report.constant(node);
 		if (constant) return load(fn, node, this.kind(kind), convertConstant(constant, kind, this.pointer).value);
 		const operation = this.report.operations.get(node);
@@ -836,28 +872,58 @@ export class NumericEmission {
 		requireMachine(fn);
 		const kind = this.report.kinds.get(node);
 		const boundary = this.report.conversions.get(node);
+
 		const reduced = this.lowWord(fn, node, boundary);
 		if (reduced !== undefined) return reduced;
 		const value = this.value(fn, node, kind);
+		if (boundary?.mode === 'clamp' && this.report.scriptValues.has(node.parent)) {
+			const source = value ?? fn.expression(node, 0, true);
+			this.scriptStored.set(node, source);
+			return source;
+		}
 		if (!kind || !boundary || boundary.writeBack || boundary.mode === 'search' ||
 			boundary.mode === 'copy' || boundary.mode === 'clamp' || conversions.has(boundary.mode) || this.kind(kind) === this.kind(boundary.to))
 			return value;
 		// Math.min/max must choose a winner before converting it.
 		if (boundary.mode === 'common' && ts.isCallExpression(node.parent)) return value;
+		const mode = boundary.modular ? 'wrap' : boundary.exact ? 'checked' : undefined;
+		const kept = this.report.scriptValues.has(node.parent);
+		const literal = value === undefined && node.flags & ts.NodeFlags.JavaScriptFile ? scriptLiteral(node) : undefined;
+		const constant = literal !== undefined && !kept &&
+			convert({ kind: 'f64', value: literal }, boundary.to, this.pointer, boundary.exact || boundary.key ? 'tryFrom' : mode);
+		if (constant) return load(fn, node, this.kind(boundary.to), constant.value);
 		const source = value ?? fn.expression(node, 0, true);
-		const shape = this.foldedAttempts.get(ts.skipParentheses(node)) ?? numericShape(fn, node);
-		return this.convertMember(fn, node, source, kind, boundary.to, shape);
+		const shape = this.foldedAttempts.get(ts.skipParentheses(node)) ?? (boundary.optional ? 'optional' : numericShape(fn, node));
+		if (kept) this.scriptStored.set(node, source);
+		if (boundary.key) return this.lookupKey(fn, node, source, kind, boundary.to);
+		return this.convertMember(fn, node, source, kind, boundary.to, shape, mode);
 	}
 
-	convertMember(fn, node, source, kind, to, shape) {
+	// A number that the key type cannot hold equals no key of the container.
+	// Look it up unchanged. The runtime compares the kinds of both keys.
+	lookupKey(fn, node, source, kind, to) {
+		const numeric = fn.register(node), result = fn.register(node);
+		fn.emit(OP.MOVE, result, source);
+		fn.emit(OP.TAG_TEST, numeric, source, 1 << scalarRep(this.kind(kind)), node);
+		const other = fn.emit(OP.JUMP_FALSE, numeric);
+		const typed = presentValue(fn, node, source, this.kind(kind));
+		const misfit = fn.emit(OP.JUMP_FALSE, emit(fn, node, this.kind(to), M.FITS, typed));
+		fn.emit(OP.MOVE, result, emit(fn, node, this.kind(to), M.CONVERT, typed));
+		fn.patch(misfit);
+		fn.patch(other);
+		return result;
+	}
+
+	convertMember(fn, node, source, kind, to, shape, mode) {
 		if (shape === 'absent' || this.kind(kind) === this.kind(to)) return source;
-		if (shape === 'numeric') return this.coerce(fn, node, source, kind, to);
+		if (!isFloat(kind) || isFloat(to)) mode = undefined;
+		if (shape === 'numeric') return this.coerce(fn, node, source, kind, to, mode);
 		// A union conversion applies only to the numeric member.
 		const numeric = fn.register(node), result = fn.register(node);
 		fn.emit(OP.TAG_TEST, numeric, source, 1 << scalarRep(this.kind(kind)), node);
 		const skip = fn.emit(OP.JUMP_FALSE, numeric);
 		const typed = presentValue(fn, node, source, this.kind(kind));
-		fn.emit(OP.MOVE, result, this.coerce(fn, node, typed, kind, to));
+		fn.emit(OP.MOVE, result, this.coerce(fn, node, typed, kind, to, mode));
 		const done = fn.emit(OP.JUMP);
 		fn.patch(skip);
 		fn.emit(OP.MOVE, result, source);

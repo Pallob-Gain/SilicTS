@@ -45,6 +45,7 @@ export const referenceSuites = {
 // Stand-alone controls print CHECK lines, which board-kit-controls recomputes.
 export const referenceControls = {
 	vary: { cxx: 'c++17' },
+	functions: { cxx: 'c++17', variants: ['cpp-int'] },
 	strings: { cxx: 'c++17' },
 	dispatch: { cxx: 'c++17' },
 	'json-rows': { cxx: 'c++17' },

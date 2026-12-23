@@ -1802,7 +1802,7 @@ impl Machine<'_> {
                 self.native.asynchronous.callable(closure)?
             }
             37 => self.native.asynchronous.cell(if b == 65535 {
-                Value::Uninitialized
+                crate::aot::empty_variable(c)
             } else {
                 get(b)?
             })?,

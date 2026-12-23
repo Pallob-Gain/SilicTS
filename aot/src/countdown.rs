@@ -107,6 +107,12 @@ pub(super) fn lower(ir: &str) -> Result<String, String> {
             }
             continue;
         }
+        // The adapter of a list callback has its own counter, which starts at
+        // zero. The kernel counts down from there. Report a positive charge.
+        if let Some(charge) = line.trim_start().strip_suffix(" = load i32, ptr %callback_work") {
+            writeln!(out, "  %callback_left = load i32, ptr %callback_work\n  {charge} = sub i32 0, %callback_left").unwrap();
+            continue;
+        }
         if let Some(charge) = line
             .trim_start()
             .strip_prefix("store i32 ")

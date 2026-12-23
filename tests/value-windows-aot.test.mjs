@@ -326,6 +326,112 @@ test('list windows stay open across Map, Set and cell operations but not across 
 	assert.equal(windows, 10);
 }));
 
+test('the length of a list of records is kept until the list can change', { timeout: 600000 }, t => run(t, `
+	interface Item { id: i32; name: string; on: boolean; next: Item[]; }
+	const item = (id: i32, name: string): Item => ({ id, name, on: id % 2 === 0, next: [] });
+	function total(items: Item[], name: string): i32 {
+		let sum: i32 = 0;
+		for (const p of items) if (p.on && p.name === name || p.name + '!' === 'odd!') sum += p.id;
+		return sum;
+	}
+	function grow(items: Item[], other: Item[]): string {
+		let text = '';
+		for (const p of items) {
+			text += p.name;
+			if (p.id === 1) other.push(item(9, 'pushed through an alias'));
+			if (p.id === 9) { items.splice(2); text += items.length; }
+		}
+		return text + items.length;
+	}
+	function rows(grid: Item[][]): i32 {
+		let sum: i32 = 0;
+		for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) {
+			sum = sum * 3 + grid[i][j].id - grid[j][i].id;
+			if (i === 1 && j === 1) grid[i] = [item(7, 'a'), item(8, 'b'), item(9, 'c')];
+			if (i === 2 && j === 0) grid[2][1] = item(40, 'd');
+		}
+		return sum;
+	}
+	const items: Item[] = [];
+	for (let i = 0; i < 40; i++) items.push(item(i, i % 3 === 0 ? 'a name with its own storage' : i % 3 === 1 ? 'odd' : ''));
+	console.log(String(total(items, 'a name with its own storage')), String(total(items, '')), String(total([], 'odd')));
+	const few = [item(1, 'one '), item(2, 'two '), item(3, 'three ')];
+	console.log(grow(few, few), grow(items.slice(0, 3), []));
+	const grid: Item[][] = [];
+	for (let i = 0; i < 3; i++) { const row: Item[] = []; for (let j = 0; j < 3; j++) row.push(item(i * 3 + j, 'x')); grid.push(row); }
+	console.log(String(rows(grid)));
+	const nested = item(5, 'self');
+	let chain: Item[] = [nested];
+	nested.next = [item(6, 'inner')];
+	for (let i = 0; i < 2; i++) { const head = chain[0]; console.log(head.name); chain = head.next; }
+	const cut = [1, 2, 3, 4, 5], tail = cut.splice(-2), none = cut.splice(1, undefined), rest = cut.splice(0);
+	console.log(tail.join(), String(none.length), rest.join(), String(cut.length));
+`, ir => {
+	// for (const p of items) in total: only a miss of the window asks again.
+	const body = ir.slice(ir.indexOf('define'));
+	const calls = count(body, /call i32 @uvm_aot_machine_length_scalar\(/g), windows = count(body, /%byte_limit_\d+ = load i32/g);
+	assert.ok(windows >= 1 && calls >= 1, `${windows} windows, ${calls} calls`);
+}));
+
+test('optional elements and texts replace their register in place', { timeout: 600000 }, t => run(t, `
+	type Cell = i32 | string | boolean | null | undefined;
+	function known(list: (i32 | undefined)[]): i32 {
+		let sum: i32 = 0;
+		for (const x of list) sum += x === undefined ? 1000 : x;
+		return sum;
+	}
+	function back(list: (i32 | undefined)[], from: i32): string {
+		let text = '';
+		for (let i = from; i > -9; i--) { const x = list.at(i); text += x === undefined ? '-' : String(x); }
+		return text;
+	}
+	function kinds(list: Cell[]): string {
+		let text = '';
+		for (let i = 0; i < list.length + 2; i++) {
+			const x = list.at(i);
+			if (x === undefined) text += 'u';
+			else if (x === null) text += 'n';
+			else if (typeof x === 'string') text += x + x.length;
+			else if (typeof x === 'boolean') text += x ? 't' : 'f';
+			else text += x + 1;
+		}
+		return text;
+	}
+	function shrink(list: (i32 | undefined)[]): string {
+		let text = '';
+		for (const x of list) {
+			text += x === undefined ? 'u' : String(x);
+			if (x === 2) list.splice(3);
+			if (x === 1) list.push(undefined, 9);
+		}
+		return text + list.length;
+	}
+	function lookup(words: string[], table: Map<string, i32>): i32 {
+		let sum: i32 = 0;
+		for (let r = 0; r < 3; r++) for (const word of words) { const copy = word; sum = sum * 3 + (table.get(copy) ?? 5) & 0xffff; }
+		return sum;
+	}
+	function longest(words: string[]): string {
+		let best = '', previous = '';
+		for (const word of words) { if (word.length > best.length) best = word; else if (word === previous) best += '=' + word; previous = word; }
+		return best + '|' + previous;
+	}
+	const list: (i32 | undefined)[] = [1, undefined, 3, -4, undefined, 6];
+	console.log(String(known(list)), String(known([])), back(list, 8), back([], 1));
+	console.log(kinds([7, 'inline', null, 'a text with its own record', undefined, true, 'x', '', false, 12, 'a text with its own record']));
+	console.log(shrink([1, 2, 3, 4]), shrink([undefined, 2]), shrink([2, 1, 1, 1]));
+	const words = ['a', 'bb', 'a name that needs a record', 'another name that needs one', '', 'bb', 'bb', 'a longer name that also needs a record', 'a'];
+	const table = new Map<string, i32>();
+	for (let i = 0; i < words.length; i += 2) table.set(words[i], i);
+	console.log(String(lookup(words, table)), longest(words), longest(words.slice(4, 7)));
+`, ir => {
+	const body = ir.slice(ir.indexOf('define'));
+	// The length of a list of optional values has a window as well.
+	assert.ok(count(body, /%byte_limit_\d+ = load i32/g) >= 3);
+	assert.equal(count(body, /call i32 @uvm_aot_seq_at\(/g), 0);
+	assert.ok(count(body, /store i8 5, ptr %empty_\d+_slot/g) >= 2);
+}));
+
 test('byte offset writes share a window only for values of the stored kind', { timeout: 600000 }, t => run(t, `
 	function put(view: DataView, a: Float32Array, n: i32) {
 		for (let i = 0; i < n; i++) view.setFloat32(i * 4 + 1, a[i], false);
@@ -454,3 +560,37 @@ test('the last offset, its successor and negative indices reach the checked oper
 	await run(t, source('walk(view, data.subarray(0, 20), 57)'), inspect, 'panic: index 20 outside sequence of length 20', [log]);
 	await run(t, source('down(data, 40, 42)'), inspect, 'panic: index -1 outside sequence of length 64', [log]);
 });
+
+test('joined conditions and empty values are copied in the frame', { timeout: 600000 }, t => run(t, `
+	class Limits {
+		low: i32; high: i32;
+		constructor(low: i32, high: i32) {
+			if (!Number.isFinite(low) || low < 1 || low > 100) throw new Error('low');
+			if (!Number.isFinite(high) || high < low || high > 1000 && high !== 5000) throw new Error('high');
+			this.low = low; this.high = high;
+		}
+		holds(value: i32): boolean {
+			const inside = Number.isFinite(value) && value >= this.low && value <= this.high;
+			return inside || value === -1;
+		}
+	}
+	class Wide extends Limits { constructor() { super(1, 5000); } }
+	function attempt(low: i32, high: i32): string {
+		try { const limits = new Limits(low, high); return [0, -1, 7, 1000].map(value => limits.holds(value) ? 'y' : 'n').join(''); }
+		catch (error) { return error.message; }
+	}
+	console.log(attempt(1, 10), attempt(0, 10), attempt(101, 200), attempt(5, 4), attempt(5, 1001), attempt(5, 5000));
+	async function later(values: i32[]): Promise<string> {
+		let text = '';
+		for (const value of values) {
+			const ready = !Number.isFinite(value) || value > 2 || await Promise.resolve(value === 1);
+			text += ready ? 'r' : 'w';
+		}
+		return text + String(new Wide().holds(4999));
+	}
+	later([0, 1, 2, 3]).then(text => console.log(text));
+`, ir => {
+	const fast = ir.replace(/^define[^\n]*_strict\([\s\S]*?\n}/gm, '');
+	assert.ok(count(fast, /%copy_\d+_to = /g) >= 2, 'a scalar moves between two slots');
+	assert.ok(count(fast, /%flag_\d+ = /g) >= 2, 'a branch reads its Boolean from the frame');
+}));

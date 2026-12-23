@@ -286,9 +286,8 @@ pub(crate) mod json_output;
 #[cfg(any(not(target_os = "espidf"), feature = "json-decode", feature = "json-parse"))]
 mod json_text {
     use super::json_scan::string_flags;
-    use super::Str;
     #[cfg(any(not(target_os = "espidf"), feature = "json-decode"))]
-    use super::{Builder, JSON_INLINE};
+    use super::{Builder, Str, JSON_INLINE};
 
     const HI: u32 = 0x8080_8080;
 
@@ -927,6 +926,8 @@ impl Borrow<str> for Str {
 impl From<&str> for Str {
     fn from(s: &str) -> Self {
         let (units, hash) = metrics(s, 0, SEED);
+        // Single characters, short slices and small numbers need no record.
+        if matches!(s.len(), 1..=6) { return Self::short(s, "", units, hash); }
         Self::build(s, "", units, hash, false)
     }
 }
@@ -948,6 +949,18 @@ impl fmt::Debug for Str {
 impl fmt::Display for Str {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+impl Str {
+    /// Both values are the same reference or the same inline text. Two texts
+    /// of equal content in different records are not.
+    #[inline]
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        match (self.inline(), other.inline()) {
+            (None, None) => self.ptr() == other.ptr(),
+            (Some(left), Some(right)) => (left.lengths, left.bytes) == (right.lengths, right.bytes),
+            _ => false,
+        }
     }
 }
 impl PartialEq for Str {

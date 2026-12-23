@@ -274,30 +274,39 @@ static __attribute__((noinline)) int32_t join_views(void *ctx, uintptr_t *charge
 	return 0;
 }
 
+// A formatter runs at most four passes for one group of digits. The count of
+// a hardware loop takes about ten instructions here and each pass saves only
+// three cycles, so these functions keep their branches.
+#ifdef __XTENSA__
+#define UVM_SHORT_LOOPS __attribute__((target("no-loop")))
+#else
+#define UVM_SHORT_LOOPS
+#endif
+
 // One formatter per used width group, shared across the image. Narrow
 // conversions never reference the wide divisions used by decimal64.
-static __attribute__((noinline)) uint32_t decimal32(uint8_t *buf,
+static __attribute__((noinline)) UVM_SHORT_LOOPS uint32_t decimal32(uint8_t *buf,
 	uint32_t magnitude, uint32_t negative) {
 	if (negative) buf[0] = '-';
 	uint32_t len = negative + uvm_fmt_u32(buf + negative, magnitude);
 	return len;
 }
 
-static __attribute__((noinline)) uint32_t decimal64(uint8_t *buf,
+static __attribute__((noinline)) UVM_SHORT_LOOPS uint32_t decimal64(uint8_t *buf,
 	uint64_t magnitude, uint32_t negative) {
 	if (negative) buf[0] = '-';
 	uint32_t len = negative + uvm_fmt_u64(buf + negative, magnitude);
 	return len;
 }
 
-static inline void digits(uint8_t *out, uint32_t value, uint32_t width);
+static inline UVM_SHORT_LOOPS void digits(uint8_t *out, uint32_t value, uint32_t width);
 
 // A finite dyadic with denominator <= 64 has at most six fractional
 // places. Remove powers of two, then multiply by 5^places. Limit the
 // complete decimal to 7 (f32) or 15 (f64) digits: one last-place step
 // exceeds half an ulp, so no shorter decimal can round to this value.
 // Other fractions use the ordinary shortest-roundtrip formatter.
-static __attribute__((noinline)) uint32_t fraction_digits(uint8_t *buf,
+static __attribute__((noinline)) UVM_SHORT_LOOPS uint32_t fraction_digits(uint8_t *buf,
 	uint32_t whole, uint32_t negative, uint32_t fraction64, int narrow) {
 	static const uint16_t pow5[] = {1, 5, 25, 125, 625, 3125, 15625};
 	static const uint32_t limit[] = {10000000, 1000000, 100000, 10000, 1000, 100, 10};
@@ -418,9 +427,66 @@ UVM_INLINE int32_t uvm_str_integer(void *ctx, uintptr_t *charge, uint8_t *dst,
 	return store_digits(ctx, charge, dst, buf, len);
 }
 
+// Every character fits in the slot. An inline value of one byte owns nothing
+// and has the same charge, so the usual loop step replaces it in place. All
+// writers keep the unused inline bytes zero.
+UVM_INLINE int32_t store_ascii(void *ctx, uintptr_t *charge, uint8_t *dst, uint32_t byte) {
+	const uint32_t lengths = 1u | 1u << 1 | 1u << 4;
+	uint32_t hash = (FNV_SEED ^ byte) * 16777619u;
+	uint8_t *target = dst + sizeof(uintptr_t);
+	if (dst[0] == 3 && target[0] == lengths) {
+		target[1] = (uint8_t)byte;
+		__builtin_memcpy(target + 8, &hash, sizeof(hash));
+		return 0;
+	}
+	uvm_sref value = {0};
+	uint8_t *p = (uint8_t *)&value;
+	p[0] = (uint8_t)lengths;
+	p[1] = (uint8_t)byte;
+	__builtin_memcpy(p + 8, &hash, sizeof(hash));
+	return replace_string(ctx, charge, dst, &value, 1);
+}
+
+UVM_INLINE int32_t uvm_str_at(void *ctx, uintptr_t *charge, uint8_t *dst,
+	const uvm_sref *src, uint32_t index) {
+	uvm_sview text;
+	uvm_sview_of(&text, src);
+	if (text.len != text.units || index >= text.len) return UVM_ADD_DECLINE;
+	return store_ascii(ctx, charge, dst, text.bytes[index]);
+}
+
+UVM_INLINE int32_t uvm_str_code(void *ctx, uintptr_t *charge, uint8_t *dst, uint32_t unit) {
+	if (unit > 127) return UVM_ADD_DECLINE;
+	return store_ascii(ctx, charge, dst, unit);
+}
+
+// The text is valid UTF-8, so a lead byte names a complete character.
+static __attribute__((noinline)) int32_t store_wide(void *ctx, uintptr_t *charge, uint8_t *dst,
+	const uint8_t *bytes) {
+	uint32_t lead = bytes[0];
+	if (lead < 0xc0) return UVM_ADD_DECLINE;
+	uint32_t len = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+	uint32_t hash = uvm_fnv1a(FNV_SEED, bytes, len);
+	uvm_sref value = {0};
+	uint8_t *p = (uint8_t *)&value;
+	p[0] = (uint8_t)(1u | len << 1 | (len == 4 ? 2u : 1u) << 4);
+	for (uint32_t i = 0; i < len; ++i) p[1 + i] = bytes[i];
+	__builtin_memcpy(p + 8, &hash, sizeof(hash));
+	return replace_string(ctx, charge, dst, &value, len);
+}
+
+UVM_INLINE int32_t uvm_str_next(void *ctx, uintptr_t *charge, uint8_t *dst,
+	const uvm_sref *src, uint32_t offset) {
+	uvm_sview text;
+	uvm_sview_of(&text, src);
+	if (offset >= text.len) return UVM_ADD_DECLINE;
+	if (text.bytes[offset] > 127) return store_wide(ctx, charge, dst, text.bytes + offset);
+	return store_ascii(ctx, charge, dst, text.bytes[offset]);
+}
+
 // The common case needs only 32-bit arithmetic. Decimal chunks beyond
 // 32 bits use at most two wide divisions, not one per digit.
-static inline void digits(uint8_t *out, uint32_t value, uint32_t width) {
+static inline UVM_SHORT_LOOPS void digits(uint8_t *out, uint32_t value, uint32_t width) {
 	// width is positive and includes any required zero padding. Emit
 	// two digits per quotient, and the final one or two without division.
 	static const uint8_t pairs[] =
@@ -436,7 +502,7 @@ static inline void digits(uint8_t *out, uint32_t value, uint32_t width) {
 	else *out = (uint8_t)('0' + value);
 }
 
-UVM_INLINE uint32_t uvm_fmt_u32(uint8_t *out, uint32_t value) {
+UVM_INLINE UVM_SHORT_LOOPS uint32_t uvm_fmt_u32(uint8_t *out, uint32_t value) {
 	uint32_t width;
 	if (value < 10000u) {
 		width = value < 100u ? 1u + (value >= 10u) : 3u + (value >= 1000u);
@@ -455,7 +521,7 @@ UVM_INLINE uint32_t uvm_fmt_i32(uint8_t *out, int32_t value) {
 	return 1 + uvm_fmt_u32(out + 1, 0u - (uint32_t)value);
 }
 
-UVM_INLINE uint32_t uvm_fmt_u64(uint8_t *out, uint64_t value) {
+UVM_INLINE UVM_SHORT_LOOPS uint32_t uvm_fmt_u64(uint8_t *out, uint64_t value) {
 	if (value <= 0xffffffffu) return uvm_fmt_u32(out, (uint32_t)value);
 	const uint32_t base = 1000000000u;
 	uint64_t hi = value / base;

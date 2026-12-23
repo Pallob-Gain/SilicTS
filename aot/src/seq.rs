@@ -6,6 +6,7 @@ use super::{Analysis, Kind};
 
 use crate::ir::{Function, Operation, Program};
 use crate::values::{reads, writes};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use uvm_runtime::aot::{TRANSFORM_BYTE, TRANSFORM_MACHINE, TRANSFORM_NUMERIC};
 
@@ -1827,9 +1828,24 @@ impl Loops {
     pub(super) fn pins(&self, pc: usize) -> bool {
         self.read(pc).is_some() || self.shared.opens(pc)
     }
-    /// Checked conversions that read their operand from its native local.
-    pub(super) fn casts(&self) -> impl Iterator<Item = usize> + '_ {
-        self.shared.casts()
+    /// The native index of an element read or value of a push at `pc`, which
+    /// the helper receives as an argument.
+    pub(super) fn argument(&self, pc: usize) -> Option<usize> {
+        self.shared.argument(pc)
+    }
+    pub(super) fn push(&self, out: &mut String, pc: usize, kinds: &[Kind]) -> bool {
+        self.shared.push(out, pc, kinds)
+    }
+    /// Element reads that can open the record they store in this register.
+    pub(super) fn records(&self) -> BTreeMap<usize, usize> {
+        self.shared.records()
+    }
+    pub(super) fn read_element(&self, out: &mut String, pc: usize, layout: Option<usize>) -> bool {
+        self.shared.read_element(out, pc, layout)
+    }
+    /// Checked operations that may read an operand from its native local.
+    pub(super) fn consumers(&self) -> impl Iterator<Item = usize> + '_ {
+        self.shared.consumers()
     }
     pub(super) fn pin(&self, out: &mut String, pc: usize) {
         match self.read(pc) {

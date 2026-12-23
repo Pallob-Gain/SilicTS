@@ -1,9 +1,23 @@
 // SilicTS N1 interpreter arithmetic. Project license not selected.
 use super::{
-    bounds, compare, convert, numeric, operation, signed, Numeric, Primitive, Result, Value,
+    bounds, compare, convert, numeric, operation, signed, whole, Numeric, Primitive, Result, Value,
 };
 use crate::typed::numeric_bytecode::{unary, valid_primitive};
 use std::cmp::Ordering;
+
+#[cfg(not(all(target_os = "espidf", feature = "fixed-no-machine-trig-f32")))]
+#[path = "numeric_sine.rs"]
+mod sine;
+
+/// Math kernels of the machine selectors. Only binary32 sine and cosine
+/// differ from libm, in speed and not in any result bit. A fixed image can
+/// omit any group, which leaves its name here without a use.
+#[allow(unused_imports)]
+mod kernels {
+    #[cfg(not(all(target_os = "espidf", feature = "fixed-no-machine-trig-f32")))]
+    pub(super) use super::sine::{cosf, sinf};
+    pub(super) use libm::{cos, exp, expf, log, logf, sin, tan, tanf};
+}
 
 // Keep the low bits of trunc(x) without ever performing an out-of-range
 // floating-point conversion. At exponent 116 even a one-ULP step is 2^64.
@@ -40,9 +54,7 @@ fn integer_conversion(kind: u8, op: usize, value: &Value) -> Result<Value> {
                 if op == 17 && !x.is_finite() {
                     return Err("cannot truncate a non-finite value".into());
                 }
-                // Rust's cast truncates, clamps infinities and maps NaN to 0.
-                // Every machine-width integer bound is strictly inside i128.
-                (x as i128, x.is_finite() && x.fract() == 0.0)
+                whole(x)
             }
         },
     };
@@ -133,7 +145,7 @@ macro_rules! export_real {
         $(
             #[cfg(not(all(target_os = "espidf", feature = $gate)))]
             #[no_mangle]
-            pub extern "C" fn $name(x: $ty) -> $ty { libm::$implementation(x) }
+            pub extern "C" fn $name(x: $ty) -> $ty { kernels::$implementation(x) }
         )+
         #[cfg(not(all(target_os = "espidf", feature = $pow_gate)))]
         #[no_mangle]
@@ -148,7 +160,7 @@ macro_rules! export_real {
             Ok(match op {
                 $(
                     #[cfg(not(all(target_os = "espidf", feature = $gate)))]
-                    $selector => libm::$implementation(x),
+                    $selector => kernels::$implementation(x),
                 )+
                 34 => x.sqrt(),
                 26..=30 if x.is_nan() || x == 0.0 => x,

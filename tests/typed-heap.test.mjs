@@ -214,7 +214,7 @@ test('fixed-width construction bypasses a conversion only for a proven producer'
 	await checkOutput(t, binary, ['1 2 1']);
 });
 
-test('accessors, structural parameters and dynamic writes stay general while checked replacement snapshots the receiver', async t => {
+test('accessors and dynamic writes stay general while checked replacement snapshots the receiver', async t => {
 	const generic = compile(`
 		interface Shape { readonly x:f64; }
 		function read(p:Shape){return p.x;}
@@ -234,11 +234,12 @@ test('accessors, structural parameters and dynamic writes stay general while che
 		target.x=replace();
 		console.log(first.x, second.x, dynamic.x, target.x, old.x);
 	`);
-	assert.deepEqual(fields(body('change')), []);
-	// box.second is a fixed reference slot even though change accepts structural inputs.
-	assert.deepEqual(fields(all).map(i => [i.op, i.c >>> 16]), [[OP.FIELD_GET, 13], [OP.FIELD_SET, 10], [OP.FIELD_GET, 10], [OP.FIELD_GET, 10]]);
-	// No accessor exists anywhere, so even a computed key needs no probe.
-	assert.equal(accesses(body('startup'), VALUE.GET).length, 3);
+	// Only two literals of one shape can reach the structural parameter.
+	assert.deepEqual(fields(body('change')).map(i => [i.op, i.c >>> 16]), [[OP.FIELD_GET, 10], [OP.FIELD_SET, 10]]);
+	assert.deepEqual(fields(body('startup')).map(i => [i.op, i.c >>> 16]), [[OP.FIELD_GET, 13], [OP.FIELD_SET, 10], ...Array(4).fill([OP.FIELD_GET, 10])]);
+	// Only the object with a computed key keeps a generic read. No accessor
+	// exists anywhere, so even that key needs no probe.
+	assert.equal(accesses(body('startup'), VALUE.GET).length, 1);
 	assert.equal(accesses(body('startup'), VALUE.SET).length, 1);
 	assert.ok(!names.includes('__get_property') && !names.includes('__set_property'));
 	assert.ok(generic.names.includes('__get_property'));
@@ -314,10 +315,11 @@ test('objects needing generic access retain a property table, including aliases 
 		}
 		run();
 	`);
-	// A configuration-only constant folds. Populate ordinary property
-	// tables once, retaining dynamic reads and the assignment helper.
-	assert.deepEqual(prototypes(result), Array(4).fill(REP.NULL));
-	assert.deepEqual(fields(result.all), []);
+	// Configuration-only constants fold, also through a mapped type. Populate
+	// ordinary property tables once, retaining dynamic reads and the assignment
+	// helper. The plain read beside the optional one names a field of its only literal.
+	assert.deepEqual(prototypes(result), Array(3).fill(REP.NULL));
+	assert.deepEqual(fields(result.all).map(i => i.op), [OP.FIELD_GET]);
 	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === 208).length, 0);
 	assert.equal(accesses(result.body('startup'), VALUE.SET).length, 0);
 	assert.equal(accesses(result.body('run'), VALUE.SET).length, 1);
@@ -340,7 +342,7 @@ test('optional chains consume every receiver step but leave independent argument
 		const read=(value:f64) => value;
 		console.log(left.x?.toUpperCase(), right['y'].toLowerCase?.(), read?.(folded.n));
 	`);
-	assert.deepEqual(prototypes(text), []);
+	assert.deepEqual(prototypes(text), [REP.NULL, REP.NULL]);
 	await checkOutput(t, text.binary, ['ABC xyz 4']);
 });
 
@@ -995,7 +997,7 @@ test('dense number map inlines pure arithmetic, snapshots once and sizes a separ
 	await checkOutput(t, result.binary, ['1 23 29 5 8 -1 -2.5 -4', '0']);
 });
 
-test('dense number map preserves ordinary escaping results and excludes callbacks that observe the source', async t => {
+test('dense number map preserves ordinary escaping results and callbacks that change the source', async t => {
 	const result = compile(`
 		const scaled = [1, 2, 3].map((v, i) => v * 10 + i);
 		console.log(scaled.join(','), scaled.length);
@@ -1007,8 +1009,9 @@ test('dense number map preserves ordinary escaping results and excludes callback
 		});
 		console.log(source.length, mapped.length, mapped.join(','));
 	`);
-	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.PRIMITIVE_LIST).length, 1);
-	assert.ok(result.all.some(i => i.op === OP.INVOKE_METHOD));
+	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.PRIMITIVE_LIST).length, 2);
+	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.ARRAY).length, 2);
+	assert.ok(!result.all.some(i => i.op === OP.INVOKE_METHOD));
 	await checkOutput(t, result.binary, ['10,21,32 3', '6 3 2,4,12']);
 });
 
@@ -1021,7 +1024,7 @@ test('dense number map can read the current element through the callback source'
 	await checkOutput(t, result.binary, ['2,4']);
 });
 
-test('dense number map requires a closed source and a bounded capture-free number expression', () => {
+test('number maps keep ordinary results that escape and call a callback that takes a this value', () => {
 	const result = compile(`
 		const offset = 4;
 		const a = [1, 2]; console.log(a.map(x => x + offset).join(','));
@@ -1031,8 +1034,9 @@ test('dense number map requires a closed source and a bounded capture-free numbe
 		const e = [1, 2]; console.log(e.map(x => u8(x)).join(','));
 		const f = [1, 2]; console.log(f.map((x: int): int => x + 1, {}).join(','));
 	`);
-	assert.ok(!result.all.some(i => i.op === OP.VALUE_OP && [VALUE.NUMBER_LIST, VALUE.PRIMITIVE_LIST].includes(i.b)));
-	assert.ok(result.all.some(i => i.op === OP.INVOKE_METHOD));
+	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.PRIMITIVE_LIST).length, 5);
+	assert.equal(result.all.filter(i => i.op === OP.VALUE_OP && i.b === VALUE.ARRAY).length, 7);
+	assert.equal(result.all.filter(i => i.op === OP.INVOKE_METHOD).length, 1);
 });
 
 test('compact number storage requires a closed set of array uses, including every alias', () => {
@@ -1040,13 +1044,11 @@ test('compact number storage requires a closed set of array uses, including ever
 	assert.equal(lists('const a: f64[] = [1, 2]; const b = a; b.push(3); console.log(a[0], b.pop());'), 1);
 	for (const source of [
 		'const a: f64[] = [1, 2]; const alias = a; console.log(JSON.stringify(alias));',
-		'const a: f64[] = []; const wrapped = {a}; console.log(wrapped.a.length);',
 		'const a = [1, 2]; const b = a; console.log(b.join(" "));',
-		'const a: f64[] = []; function f(values: f64[]) { values.push(2); } f(a);',
-		'const a: f64[] = []; let b = a; b = [2]; console.log(b[0]);',
 		'const a = ["x", "y"]; console.log(a[0]);',
 		'const a = [1, 2]; console.log(a?.length);',
-		'const a: f64[] = []; function get() { return a; } console.log(get().length);'
+		'const a: f64[] = [1, 2]; console.log(a[Symbol.iterator]().next().value);',
+		"const a: f64[] = [1, 2]; const key: 0 | 'length' = a.length > 1 ? 0 : 'length'; console.log(a[key]);"
 	]) assert.equal(lists(source), 0, source);
 	const { body, all } = inspect(compileFileArtifact('examples/benchmark/main.ts', { packageVersion: 40 }));
 	// Each int list includes a type exemplar. The measured map also supplies the output length.

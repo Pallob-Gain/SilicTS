@@ -22,6 +22,7 @@ mod polls;
 mod resume_slots;
 mod spills;
 mod cells;
+pub(crate) use cells::empty as empty_variable;
 mod states;
 mod stack_pair;
 mod rows;
@@ -30,6 +31,7 @@ mod strings;
 mod string_switch;
 mod string_add;
 mod string_writes;
+mod unboxed;
 mod refs;
 mod aliases;
 mod views;
@@ -1379,6 +1381,14 @@ fn infer_values(
             // which to infer a signature. Native callers already hold the
             // verified argument, so no managed load is required in a kernel.
             Some(kind) if proof == Proof::Kernel => kind,
+            // A parameter that is only copied, usually into the arguments of
+            // another call, has no arithmetic either. One native load replaces
+            // a runtime copy per use.
+            Some(kind) if candidate == Kind::Bottom && kind.native() && !function.is_async && !function.is_generator
+                && function.blocks.iter().enumerate().any(|(pc, block)| {
+                    matches!(block.operation, Operation::Value { opcode: 3, b, .. } if b == register)
+                        && values.read(pc, register) == values.entry(register)
+                }) => kind,
             Some(kind) if kind != candidate => Kind::Dynamic,
             _ => candidate,
         }
@@ -1480,7 +1490,7 @@ fn infer_values(
                             // store. A mixed owner still requires managed assignment.
                             let kind = match opcode {
                                 9..=12 | 68 => Kind::Bool,
-                                55 if b == 32 => Kind::Bool,
+                                55 if b != 64 => verified_kind(function, a).unwrap_or(Kind::Dynamic),
                                 _ if function.bindings.machine_numbers => Kind::Primitive(6),
                                 _ => Kind::Number,
                             };
@@ -2441,6 +2451,12 @@ fn prune_dead_scalar_temporaries(
 }
 
 impl Analysis {
+    /// One character per register for the native audit: `n` when the emitted
+    /// body keeps the register in a native local, `.` when only the frame has it.
+    pub(crate) fn native_locals(&self) -> String {
+        self.kinds.iter().map(|kind| if kind.native() { 'n' } else { '.' }).collect()
+    }
+
     /// Fixed typed code can keep an accumulator or loop counter in native
     /// storage across unrelated effects, including repeated checked reads.
     /// Synchronous bodies can place writebacks at the actual managed
@@ -4173,7 +4189,7 @@ pub(super) fn emit(
     };
     let byte_loops = if single && !mixed_reads && function.blocks.iter().any(|b|
         matches!(b.operation, Operation::Value { opcode: 54, b: 26 | 27 | 36..=55 | 57..=77, .. }
-            | Operation::Value { opcode: 81 | 82, .. })
+            | Operation::Value { opcode: 81..=84, .. })
             || !analysis.pure[b.pc] && matches!(b.operation, Operation::Value { opcode: 60, .. }))
     {
         seq::Loops::analyze(program, function, analysis)
@@ -4197,15 +4213,18 @@ pub(super) fn emit(
     // preceding managed producers and other suspension entries too.
     let native_uses = (mixed_reads || reloads || (verified_fixed && analysis.suspends))
         .then(|| {
+            let mut consumers = analysis.pure.clone();
+            // An inline character read takes its index from the local.
+            for (pc, block) in function.blocks.iter().enumerate().filter(|_| analysis.native_strings) {
+                consumers[pc] |= matches!(strings::read(function, block.operation), Some(strings::Read::Unit { .. }));
+            }
             if !analysis.suspends {
-                // An inline range test reads the local as well.
-                let mut consumers = analysis.pure.clone();
-                for pc in byte_loops.casts() { consumers[pc] = true; }
+                // An inline range test or window access reads the local as well.
+                for pc in byte_loops.consumers() { consumers[pc] = true; }
                 for (pc, store) in direct_stores.iter().enumerate() { consumers[pc] |= store; }
                 for (pc, native) in consumers.iter_mut().enumerate() { *native |= scalar_return(pc).is_some(); }
                 return NativeUses::new(function, &consumers);
             }
-            let mut consumers = analysis.pure.clone();
             for block in &function.blocks {
                 if let Operation::Value { opcode: 42, a, .. } = block.operation {
                     consumers[block.pc] = analysis.kinds[a].native()
@@ -4383,6 +4402,28 @@ pub(super) fn emit(
     };
     let indexes = indexes::plan(program, function, analysis, single && !mixed_reads, produces_index);
     let number_keys = lookup::plan(function, analysis, single && !mixed_reads, produces_index);
+    // A mixed read can continue in the strict copy, which reads every slot.
+    let checked_slots = native_layout.filter(|_| single && !mixed_reads && dispatch == crate::Dispatch::FastOnly
+        && function.blocks.iter().any(|b| matches!(b.operation, Operation::Value { opcode: 70, .. })))
+        .map(|layout| (layout, unboxed::frame_uses(function, analysis)));
+    // A slot that only ever holds one scalar kind owns nothing. Fixed code
+    // writes it in place. Any other destination needs the checked setter.
+    let publish = |out: &mut String, registers: &[usize], pc: usize| {
+        let layout = native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly);
+        let (direct, checked): (Vec<_>, Vec<_>) = registers.iter().copied()
+            .partition(|&r| layout.is_some() && spills::permanent(function, &analysis.kinds, r));
+        if let Some(layout) = layout {
+            spills::write_frame(out, function, &analysis.kinds, &direct, pc, layout);
+        }
+        if !checked.is_empty() || direct.is_empty() {
+            flush(out, &analysis.kinds, &checked, pc);
+        }
+    };
+    let unit_indices = if analysis.native_strings && single {
+        lookup::unit_indices(function, analysis)
+    } else {
+        BTreeMap::new()
+    };
     let insertions = lookup::insertions(function, analysis, single && !mixed_reads && verified_fixed);
     let dense_lookups = lookup::Dense::plan(program, function, analysis, &number_keys);
     dense_lookups.entry(out);
@@ -4450,6 +4491,7 @@ pub(super) fn emit(
             fused: stack_pairs.any() || !cursor_steps.is_empty() || !insertion_runs.is_empty()
                 || public_windows.any() || constructors.has_runs(),
             layout: native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly),
+            opens: byte_loops.records(),
         })
     } else {
         views::Views::default()
@@ -4959,8 +5001,9 @@ pub(super) fn emit(
             Operation::Value { opcode: 74, a, .. } if direct_store.is_some() && !from_frame(a) => Some(a),
             Operation::Value { opcode: 74, .. } if direct_store.is_none() => views.input(pc),
             Operation::Value { opcode: 82, .. } => constructors.indexed_store(pc).map(|(index, _)| index),
+            Operation::Value { opcode: 81 | 83 | 84, .. } if byte_loops.argument(pc).is_some() => byte_loops.argument(pc),
             Operation::Return { .. } => scalar_return(pc),
-            _ => number_keys.get(&pc).copied(),
+            _ => number_keys.get(&pc).or_else(|| unit_indices.get(&pc)).copied(),
         };
         let await_mode = analysis.ready_awaits.get(pc).copied().unwrap_or_default();
         let native_await = await_mode == NATIVE_AWAIT;
@@ -5026,23 +5069,9 @@ pub(super) fn emit(
                 .filter(|&r| Some(r) != direct_input && !insert.is_some_and(|site| site.argument(r))
                     && !constructors.temporary(pc, r)
                     && !indexed_read.is_some_and(|read| read.argument(r))).collect();
-            flush(out, &analysis.kinds, &dirty, pc);
+            publish(out, &dirty, pc);
         } else {
-            // A MOVE can be the last writeback before suspension, even
-            // when the move itself must still execute. Keep its PC, charge
-            // and exact spill set. Bound expansion for ordinary moves.
-            // A direct text join addresses the same slot right afterwards.
-            let direct = match function.blocks[pc].operation {
-                Operation::Value { opcode: 3, .. } =>
-                    analysis.suspends && (staged.redundant(pc) || dirty_at[pc].len() == 1),
-                Operation::Value { opcode: 4 | 17, .. } => direct_strings && dirty_at[pc].len() == 1,
-                _ => false,
-            }
-                && native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly)
-                    .is_some_and(|layout| spills::write_frame(out, function, &analysis.kinds, &dirty_at[pc], pc, layout));
-            if !direct {
-                flush(out, &analysis.kinds, &dirty_at[pc], pc);
-            }
+            publish(out, &dirty_at[pc], pc);
         }
         let gc_hint = polls.hint(pc);
         strips.acquire(out, &strip_input, pc);
@@ -5094,6 +5123,8 @@ pub(super) fn emit(
                     fast_status(out, &status, &status, &next);
                     continue;
                 }
+                if matches!(opcode, 81 | 83) && byte_loops.read_element(out, pc, views.opens(pc))
+                    || opcode == 84 && byte_loops.push(out, pc, &analysis.kinds) { continue; }
                 let pinned = byte_loops.reuse_operands(out, pc);
                 if opcode == 82 {
                     if byte_loops.list_store(pc) {
@@ -5106,11 +5137,31 @@ pub(super) fn emit(
                 }
                 // Only dedicated ABI entries decode this operand. Never pass
                 // the hint to a generic operation or a package selector.
-                if direct_strings && matches!(opcode, 4 | 17) && string_add::emit(out, function, pc, xtensa, &next, &staged) {
+                if direct_strings && matches!(opcode, 4 | 17 | 55 | 81)
+                    && string_add::emit(out, function, pc, xtensa, &next, &staged, gc_hint) {
                     continue;
                 }
                 let gc_slot = a | gc_hint;
+                if opcode == 3 && !native_id(a) && !native_id(b) && native_layout
+                    .filter(|_| dispatch == crate::Dispatch::FastOnly)
+                    .is_some_and(|layout| spills::copy_slot(out, function, &analysis.kinds, (a, b), pc, layout))
+                {
+                    writeln!(out, "  br label %{next}").unwrap();
+                    continue;
+                }
                 if analysis.native_strings {
+                    // The register holds null or undefined whenever it holds a
+                    // value, so its slot owns nothing. The tag is all of it.
+                    if let (0, Some(tag @ (4 | 5))) = (opcode, function.verified_tags[a]) {
+                        let slot = strings::slot(out, &format!("empty_{pc}"), a, xtensa);
+                        writeln!(out, "  store i8 {tag}, ptr {slot}, align 1\n  br label %{next}").unwrap();
+                        continue;
+                    }
+                    if let Some(strings::Read::Unit { text, index, c }) = strings::read(function, block.operation) {
+                        strings::unit(out, pc, a, &analysis.kinds, (text, index, c), direct_input == Some(index),
+                            gc_hint, xtensa, &next);
+                        continue;
+                    }
                     if let Some(read) = strings::read(function, block.operation) {
                         read.emit(out, pc, a, analysis.kinds[a], gc_hint, xtensa, &next);
                         continue;
@@ -5290,6 +5341,12 @@ class_ready_{pc}:
                 let delivered = produces_index(pc, opcode, a, b)
                     || (matches!(opcode, 60 | 70) && needs_copy(pc, a) && produces(analysis.kinds[a]));
                 if delivered {
+                    if let Some((layout, uses)) = checked_slots.as_ref().filter(|_| opcode == 70) {
+                        let needed = restored(a) || uses.as_ref().is_none_or(|uses| uses.needs(pc + 1, a));
+                        if unboxed::direct(function, analysis, b, a, needed) {
+                            unboxed::emit(out, function, analysis, pc, b, a, needed, *layout, &next);
+                        }
+                    }
                     let name = match opcode {
                         60 => "primitive_scalar",
                         70 => "unbox_scalar",
@@ -5402,6 +5459,12 @@ class_ready_{pc}:
                 }
             }
             Operation::Branch { register, when_false } => {
+                if let Some(flag) = native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly && !native_id(register))
+                    .and_then(|layout| spills::load_bool(out, function, &analysis.kinds, register, pc, layout))
+                {
+                    writeln!(out, "  br i1 {flag}, label %{next}, label %pc_{when_false}").unwrap();
+                    continue;
+                }
                 writeln!(out, "  %condition_{pc} = call i32 @uvm_aot_condition(ptr %ctx, i32 {register})\n  switch i32 %condition_{pc}, label %condition_trap_{pc} [\n    i32 0, label %pc_{when_false}\n    i32 1, label %{next}\n  ]\ncondition_trap_{pc}:\n  store i32 2, ptr %exit_status\n  br label %exit").unwrap();
             }
             Operation::Return { .. } if void_return(pc) => writeln!(out, "  %charged_{pc} = load i32, ptr %pending\n  %return_{pc} = call i32 @uvm_aot_return_scalar_counted(ptr %ctx, i32 {}, i64 0, i32 %charged_{pc})\n  ret i32 %return_{pc}",
