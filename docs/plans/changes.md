@@ -234,6 +234,19 @@ the host. Keep the host responsive while a session runs.
   result back on its direct and on its general path gave both the same name,
   and LLVM rejected the function.
 
+**NG10: scalar copies in the frame.** A copy between two slots that only ever hold
+one scalar kind is now a few inline loads and stores, and a branch reads such a
+Boolean from the frame. Joined conditions (`a || b < 1`) and the null fields of a
+class definition used a runtime call. The thread example loses 17 copies and 7
+branch calls. Arguments keep the checked call.
+
+**NG10: every remaining call has a reason.** The emitter now also tells the audit
+which registers stay in native locals. New reasons cover the storage lookup before
+inline field reads (`resolves`), the checked path behind them (`checked-access`), and
+checked conversions and divisions (`checked-number`). The emitted main, extended and
+async benchmark programs have no unexplained call. The first board image of the
+merged tree had 244 of 1,728.
+
 ### First ES3C28P session of the merged tree (2026-12-22)
 
 The control is `a4177d444`, the candidate `bb2673c20`. All images ran on

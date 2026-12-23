@@ -560,3 +560,37 @@ test('the last offset, its successor and negative indices reach the checked oper
 	await run(t, source('walk(view, data.subarray(0, 20), 57)'), inspect, 'panic: index 20 outside sequence of length 20', [log]);
 	await run(t, source('down(data, 40, 42)'), inspect, 'panic: index -1 outside sequence of length 64', [log]);
 });
+
+test('joined conditions and empty values are copied in the frame', { timeout: 600000 }, t => run(t, `
+	class Limits {
+		low: i32; high: i32;
+		constructor(low: i32, high: i32) {
+			if (!Number.isFinite(low) || low < 1 || low > 100) throw new Error('low');
+			if (!Number.isFinite(high) || high < low || high > 1000 && high !== 5000) throw new Error('high');
+			this.low = low; this.high = high;
+		}
+		holds(value: i32): boolean {
+			const inside = Number.isFinite(value) && value >= this.low && value <= this.high;
+			return inside || value === -1;
+		}
+	}
+	class Wide extends Limits { constructor() { super(1, 5000); } }
+	function attempt(low: i32, high: i32): string {
+		try { const limits = new Limits(low, high); return [0, -1, 7, 1000].map(value => limits.holds(value) ? 'y' : 'n').join(''); }
+		catch (error) { return error.message; }
+	}
+	console.log(attempt(1, 10), attempt(0, 10), attempt(101, 200), attempt(5, 4), attempt(5, 1001), attempt(5, 5000));
+	async function later(values: i32[]): Promise<string> {
+		let text = '';
+		for (const value of values) {
+			const ready = !Number.isFinite(value) || value > 2 || await Promise.resolve(value === 1);
+			text += ready ? 'r' : 'w';
+		}
+		return text + String(new Wide().holds(4999));
+	}
+	later([0, 1, 2, 3]).then(text => console.log(text));
+`, ir => {
+	const fast = ir.replace(/^define[^\n]*_strict\([\s\S]*?\n}/gm, '');
+	assert.ok(count(fast, /%copy_\d+_to = /g) >= 2, 'a scalar moves between two slots');
+	assert.ok(count(fast, /%flag_\d+ = /g) >= 2, 'a branch reads its Boolean from the frame');
+}));

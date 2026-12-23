@@ -2451,6 +2451,12 @@ fn prune_dead_scalar_temporaries(
 }
 
 impl Analysis {
+    /// One character per register for the native audit: `n` when the emitted
+    /// body keeps the register in a native local, `.` when only the frame has it.
+    pub(crate) fn native_locals(&self) -> String {
+        self.kinds.iter().map(|kind| if kind.native() { 'n' } else { '.' }).collect()
+    }
+
     /// Fixed typed code can keep an accumulator or loop counter in native
     /// storage across unrelated effects, including repeated checked reads.
     /// Synchronous bodies can place writebacks at the actual managed
@@ -5136,6 +5142,13 @@ pub(super) fn emit(
                     continue;
                 }
                 let gc_slot = a | gc_hint;
+                if opcode == 3 && !native_id(a) && !native_id(b) && native_layout
+                    .filter(|_| dispatch == crate::Dispatch::FastOnly)
+                    .is_some_and(|layout| spills::copy_slot(out, function, &analysis.kinds, (a, b), pc, layout))
+                {
+                    writeln!(out, "  br label %{next}").unwrap();
+                    continue;
+                }
                 if analysis.native_strings {
                     // The register holds null or undefined whenever it holds a
                     // value, so its slot owns nothing. The tag is all of it.
@@ -5446,6 +5459,12 @@ class_ready_{pc}:
                 }
             }
             Operation::Branch { register, when_false } => {
+                if let Some(flag) = native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly && !native_id(register))
+                    .and_then(|layout| spills::load_bool(out, function, &analysis.kinds, register, pc, layout))
+                {
+                    writeln!(out, "  br i1 {flag}, label %{next}, label %pc_{when_false}").unwrap();
+                    continue;
+                }
                 writeln!(out, "  %condition_{pc} = call i32 @uvm_aot_condition(ptr %ctx, i32 {register})\n  switch i32 %condition_{pc}, label %condition_trap_{pc} [\n    i32 0, label %pc_{when_false}\n    i32 1, label %{next}\n  ]\ncondition_trap_{pc}:\n  store i32 2, ptr %exit_status\n  br label %exit").unwrap();
             }
             Operation::Return { .. } if void_return(pc) => writeln!(out, "  %charged_{pc} = load i32, ptr %pending\n  %return_{pc} = call i32 @uvm_aot_return_scalar_counted(ptr %ctx, i32 {}, i64 0, i32 %charged_{pc})\n  ret i32 %return_{pc}",

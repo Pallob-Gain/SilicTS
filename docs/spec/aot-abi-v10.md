@@ -1018,7 +1018,8 @@ call frequency or whether a guard can be removed.
 
 Before each body the emitter writes `; silicts-registers`, one character
 per register from the host verifier: a hexadecimal scalar or string tag,
-`r` for a checked record and `.` without a proof. The audit derives a
+`r` for a checked record and `.` without a proof. A second word has `n` for
+each register that the body keeps in a native local. The audit derives a
 reason for every helper call to review from its constant operands and these
 facts (`tools/firmware-gap-reasons.mjs`). `reasons` on a function and helper
 pair counts its IR calls by reason. `irReasons` totals the IR calls of the
@@ -1029,9 +1030,12 @@ module by code:
 | `allocates` | It creates managed storage. |
 | `ownership` | It retains or releases a value proven to own storage. |
 | `traps` | It reports a trap or an application exception. |
-| `polls` | It is a bounded checkpoint, account or depth check. |
+| `polls` | It is a bounded checkpoint, account, storage allowance or depth check. |
+| `resolves` | It finds the storage of a proven record once for the inline accesses that follow. |
+| `checked-access` | It is the checked path behind an inline access, for a record that left its compact layout, or the one read whose value a loop reuses. |
+| `checked-number` | It checks a conversion or a divisor that no proof covers. |
 | `suspends` | It changes suspension, scheduling or resumption state. |
-| `frame` | It enters or leaves a frame, or publishes a proven scalar to one. |
+| `frame` | It enters or leaves a frame, or works on a proven scalar whose only copy is in one. |
 | `shared-state` | It moves a proven value through a captured cell or module slot. |
 | `runtime-structure` | It works on a Map, Set, iterator or date, which has no register fact. |
 | `open-target` | The call target is a value. |
