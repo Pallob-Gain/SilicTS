@@ -464,9 +464,11 @@ variable. These are all writers:
 | --- | --- |
 | `CELL` and `CELL_SET` in the interpreter and in their helpers | Every stored value takes part in the proof |
 | Generated code | Writes only a native value of the verified type, and never the tag |
+| Thread start | Copies each captured variable into a new variable of the worker, with the same value and type, before the worker runs |
 | The collector and the final cleanup | Clear only variables that no code can reach any more |
 
-Variables never cross threads. A new writer must keep this rule.
+Two threads never share a variable. After the copy, each side reads and writes
+its own. A new writer must keep the type.
 
 The fixed emitter reads and writes the payload inline if the type is Number,
 Bool or a primitive of kind 1 through 9, and no access in the program can come
