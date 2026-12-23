@@ -326,6 +326,53 @@ test('list windows stay open across Map, Set and cell operations but not across 
 	assert.equal(windows, 10);
 }));
 
+test('the length of a list of records is kept until the list can change', { timeout: 600000 }, t => run(t, `
+	interface Item { id: i32; name: string; on: boolean; next: Item[]; }
+	const item = (id: i32, name: string): Item => ({ id, name, on: id % 2 === 0, next: [] });
+	function total(items: Item[], name: string): i32 {
+		let sum: i32 = 0;
+		for (const p of items) if (p.on && p.name === name || p.name + '!' === 'odd!') sum += p.id;
+		return sum;
+	}
+	function grow(items: Item[], other: Item[]): string {
+		let text = '';
+		for (const p of items) {
+			text += p.name;
+			if (p.id === 1) other.push(item(9, 'pushed through an alias'));
+			if (p.id === 9) { items.splice(2); text += items.length; }
+		}
+		return text + items.length;
+	}
+	function rows(grid: Item[][]): i32 {
+		let sum: i32 = 0;
+		for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) {
+			sum = sum * 3 + grid[i][j].id - grid[j][i].id;
+			if (i === 1 && j === 1) grid[i] = [item(7, 'a'), item(8, 'b'), item(9, 'c')];
+			if (i === 2 && j === 0) grid[2][1] = item(40, 'd');
+		}
+		return sum;
+	}
+	const items: Item[] = [];
+	for (let i = 0; i < 40; i++) items.push(item(i, i % 3 === 0 ? 'a name with its own storage' : i % 3 === 1 ? 'odd' : ''));
+	console.log(String(total(items, 'a name with its own storage')), String(total(items, '')), String(total([], 'odd')));
+	const few = [item(1, 'one '), item(2, 'two '), item(3, 'three ')];
+	console.log(grow(few, few), grow(items.slice(0, 3), []));
+	const grid: Item[][] = [];
+	for (let i = 0; i < 3; i++) { const row: Item[] = []; for (let j = 0; j < 3; j++) row.push(item(i * 3 + j, 'x')); grid.push(row); }
+	console.log(String(rows(grid)));
+	const nested = item(5, 'self');
+	let chain: Item[] = [nested];
+	nested.next = [item(6, 'inner')];
+	for (let i = 0; i < 2; i++) { const head = chain[0]; console.log(head.name); chain = head.next; }
+	const cut = [1, 2, 3, 4, 5], tail = cut.splice(-2), none = cut.splice(1, undefined), rest = cut.splice(0);
+	console.log(tail.join(), String(none.length), rest.join(), String(cut.length));
+`, ir => {
+	// for (const p of items) in total: only a miss of the window asks again.
+	const body = ir.slice(ir.indexOf('define'));
+	const calls = count(body, /call i32 @uvm_aot_machine_length_scalar\(/g), windows = count(body, /%byte_limit_\d+ = load i32/g);
+	assert.ok(windows >= 1 && calls >= 1, `${windows} windows, ${calls} calls`);
+}));
+
 test('byte offset writes share a window only for values of the stored kind', { timeout: 600000 }, t => run(t, `
 	function put(view: DataView, a: Float32Array, n: i32) {
 		for (let i = 0; i < n; i++) view.setFloat32(i * 4 + 1, a[i], false);

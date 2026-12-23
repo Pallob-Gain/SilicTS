@@ -1498,7 +1498,7 @@ impl Machine<'_> {
             .and_then(|owner| values::sequence::read(owner, &aot::index_value(index, 0), false))
             .and_then(|value| self.assign(destination, value));
         *out = match self.registers.get(destination) {
-            Some(Some(value)) if stored.is_ok() => self.opened(value, want),
+            Some(Some(value)) if stored.is_ok() => Self::opened(self.constants, value, want),
             _ => aot::OpenElement::NONE,
         };
         stored.map_or_else(|error| self.trap(error), |()| OK)
@@ -1506,39 +1506,45 @@ impl Machine<'_> {
 
     /// Move a register from one element of an array to another one of the same
     /// variant. Neither a record nor a list has string bytes, so the frame's
-    /// charge stays. Only the reference changes, not the slot around it.
+    /// charge stays. Only the reference changes, not the slot around it. A
+    /// loop often reads the same row again, which changes nothing at all.
     #[inline]
     fn replace_reference(
         &mut self, destination: usize, receiver: usize, index: i64, want: u32,
     ) -> Option<aot::OpenElement> {
-        let Some(Value::Array(array)) = self.registers.get(receiver)? else { return None };
-        let array = array.borrow();
+        let constants = self.constants;
+        let slots: &mut [Option<Value>] = &mut self.registers;
+        let Some(Value::Array(array)) = slots.get(receiver)? else { return None };
+        // SAFETY: Nothing writes to the array or drops a value while this
+        // shared borrow lives. It ends with the last use of `item`.
+        let array = unsafe { array.try_borrow_unguarded() }.ok()?;
         let item = array.items.get(usize::try_from(index).ok()?)?.as_ref()?;
-        let opened = self.opened(item, want);
+        let opened = Self::opened(constants, item, want);
         macro_rules! replace {
-            ($($(#[$gate:meta])* $kind:ident),*) => {
-                match (item, self.registers.get(destination)?) {
-                    $($(#[$gate])* (Value::$kind(next), Some(Value::$kind(_))) => {
-                        let next = next.clone();
-                        drop(array);
-                        if let Some(Value::$kind(slot)) = &mut self.registers[destination] { *slot = next; }
+            ($($(#[$gate:meta])* $kind:ident $same:path),*) => {
+                match (item, slots.get(destination)?) {
+                    $($(#[$gate])* (Value::$kind(next), Some(Value::$kind(current))) => {
+                        if !$same(next, current) {
+                            let next = next.clone();
+                            if let Some(Some(Value::$kind(slot))) = slots.get_mut(destination) { *slot = next; }
+                        }
                     })*
                     _ => return None,
                 }
             };
         }
         replace!(
-            Object, Array,
-            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))] List,
-            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))] PrimitiveList,
-            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))] Heap
+            Object Rc::ptr_eq, Array Rc::ptr_eq,
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))] List Rc::ptr_eq,
+            #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))] PrimitiveList typed::list::PrimitiveList::same,
+            #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))] Heap typed::heap::ObjRef::same
         );
         Some(opened)
     }
 
     /// What `want` asks for in a value that a register is about to own.
     #[inline]
-    fn opened(&self, value: &Value, want: u32) -> aot::OpenElement {
+    fn opened(constants: &[Value], value: &Value, want: u32) -> aot::OpenElement {
         if want == 0 { return aot::OpenElement::NONE; }
         match value {
             #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))]
@@ -1551,7 +1557,7 @@ impl Machine<'_> {
                 .map_or(aot::OpenElement::NONE, |(address, length)| aot::OpenElement { address: address.cast_mut(), length }),
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
             Value::Heap(_) | Value::Object(_) if want & aot::OPEN_LANES == 0 => {
-                let address = self.record_body(value, want).unwrap_or(std::ptr::null_mut());
+                let address = Self::record_body(constants, value, want).unwrap_or(std::ptr::null_mut());
                 aot::OpenElement { address, length: 0 }
             }
             _ => aot::OpenElement::NONE,
@@ -1565,16 +1571,16 @@ impl Machine<'_> {
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     #[inline]
     pub(super) fn record_view(&self, receiver: usize, want: u32) -> Option<*mut u8> {
-        self.record_body(self.registers.get(receiver)?.as_ref()?, want)
+        Self::record_body(self.constants, self.registers.get(receiver)?.as_ref()?, want)
     }
 
     /// The fields of a record with the layout that `want` names. Its bits are
     /// the layout constant, the number of fields to compare and RECORD_VIEW_OPEN.
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     #[inline]
-    fn record_body(&self, record: &Value, want: u32) -> Option<*mut u8> {
+    fn record_body(constants: &[Value], record: &Value, want: u32) -> Option<*mut u8> {
         use crate::object_shapes::Properties;
-        let Value::RecordLayout(layout) = self.constants.get(want as usize & 0xffff)? else { return None };
+        let Value::RecordLayout(layout) = constants.get(want as usize & 0xffff)? else { return None };
         let fields = (want >> 16 & 0xff) as usize;
         match record {
             Value::Heap(record) => record.view(layout, fields),
@@ -1673,6 +1679,32 @@ impl Machine<'_> {
         let Properties::Mixed(body) = &mut object.properties else { return Err(typed_violation()) };
         *body.root_mut(index).ok_or_else(typed_violation)? = value.clone();
         Ok(Value::Undefined)
+    }
+
+    /// Read a text field into a register that holds text, as a loop over
+    /// records does. Only the reference and its charge change. False declines
+    /// every other case, and each failure, without an effect.
+    #[cfg(any(not(target_os = "espidf"), feature = "rooted-fields"))]
+    #[inline]
+    fn replace_text(&mut self, destination: usize, receiver: usize, operand: usize) -> Result<bool> {
+        let slots: &mut [Option<Value>] = &mut self.registers;
+        let (Some(Value::String(key)), Some(Some(Value::Object(owner))), Some(Some(Value::String(current)))) =
+            (self.constants.get(operand & 0xffff), slots.get(receiver), slots.get(destination)) else { return Ok(false) };
+        // SAFETY: The copy of the text is made before any write or call.
+        let Ok(object) = (unsafe { owner.try_borrow_unguarded() }) else { return Ok(false) };
+        let crate::object_shapes::Properties::Mixed(body) = &object.properties else { return Ok(false) };
+        let Some(Value::String(next)) = body.root_index(key, operand >> 24)
+            .and_then(|index| body.traced_roots().get(index)) else { return Ok(false) };
+        let charge = self.invocation.register_strings;
+        let total = charge - current.byte_len() + next.byte_len();
+        let next = next.clone();
+        if total > charge {
+            let active = *self.live_strings + self.suspended_strings + total;
+            Self::string_headroom(self.native, &mut self.retained_storage, active)?;
+        }
+        self.invocation.register_strings = total;
+        slots[destination] = Some(Value::String(next));
+        Ok(true)
     }
 
     // FIELD_GET and FIELD_SET never walk the prototype, invoke an accessor
@@ -3770,7 +3802,12 @@ impl Machine<'_> {
                 )?)
             }
             #[cfg(any(not(target_os = "espidf"), feature = "rooted-fields"))]
-            73 if (c >> 16) as u8 == 13 => Some(self.rooted_field(b, c, None)?),
+            73 if (c >> 16) as u8 == 13 => {
+                // The interpreter checks the kind of each result as it stores it.
+                let compiled = cfg!(target_os = "espidf") || self.compiled.is_some();
+                if compiled && self.replace_text(a, b, c)? { return Ok(()); }
+                Some(self.rooted_field(b, c, None)?)
+            }
             #[cfg(any(not(target_os = "espidf"), feature = "rooted-fields"))]
             74 if (c >> 16) as u8 == 13 => {
                 self.rooted_field(b, c, Some(a))?;
@@ -5368,6 +5405,46 @@ mod accounting_tests {
             assert!(m.checked_field(1, 11 << 16, None).is_err());
             assert_eq!(values::class_id(register(&m.registers, 0).unwrap()).unwrap(), 42);
         });
+    }
+
+    #[test]
+    fn a_replaced_text_is_what_field_get_stores() {
+        let mut native = NativeState::default();
+        let layout = record_layout::Layout::checked(vec![("n".into(), 11), ("label".into(), 13), ("next".into(), 13)], 0).unwrap();
+        let layout = record_layout::LayoutRef::new(layout);
+        let long: Value = Value::String("a text with its own storage record".into());
+        let constants = [Value::String("label".into()), Value::String("n".into()), Value::String("next".into())];
+        for label in [Value::String("ab".into()), Value::String("".into()), long.clone(), Value::Undefined] {
+            let args = [Some(Value::Number(5.0)), Some(label.clone()), Some(long.clone())];
+            let record = native.values.new_struct(&layout, &Value::Null, &args, 0).unwrap();
+            with_constants(&mut native, &[], &constants, |m| {
+                m.assign(0, record).unwrap();
+                // A wrong position, another key and a scalar field.
+                for operand in [13 << 16 | 2 << 24, 13 << 16 | 1 << 24, 13 << 16 | 3 << 24 | 2, 13 << 16 | 1 << 24 | 1] {
+                    for prior in [Value::Undefined, Value::String("previous".into()), long.clone(), Value::Bool(true)] {
+                        m.assign(1, prior.clone()).unwrap();
+                        m.assign(2, prior.clone()).unwrap();
+                        let start = m.invocation.register_strings;
+                        let stored = m.replace_text(1, 0, operand).unwrap();
+                        let charge = m.invocation.register_strings;
+                        let status = m.perform::<73>(2, 0, operand);
+                        m.error = None;
+                        let texts = matches!(prior, Value::String(_)) && matches!(&m.registers[2], Some(Value::String(_)));
+                        assert_eq!(stored, texts && status == OK, "{operand:x} {prior:?}");
+                        if !stored { assert_eq!((charge, &m.registers[1]), (start, &Some(prior))); continue; }
+                        assert_eq!(m.registers[1], m.registers[2]);
+                        assert_eq!(m.invocation.register_strings + start, 2 * charge);
+                    }
+                }
+                // Growth past the limit fails before anything changes.
+                if label.string_bytes() < 3 { return; }
+                m.assign(1, Value::String("x".into())).unwrap();
+                *m.live_strings = MAX_STRING_STORAGE_BYTES;
+                assert!(m.replace_text(1, 0, 13 << 16 | 2 << 24).is_err());
+                assert_eq!(m.registers[1], Some(Value::String("x".into())));
+                *m.live_strings = 0;
+            });
+        }
     }
 
     #[test]

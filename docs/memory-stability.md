@@ -205,7 +205,7 @@ bytes or a new async allocation; their quota validation still runs every time.
 Ordinary growth well below that threshold is checked against a conservative
 upper bound of live managed-value storage, raised by every charged mutation, so
 it does not scan the heap. Growth that could reach the threshold or the quota,
-and every 256th bounded check, rescans exactly. Released values only lower the
+and one bounded check in 8,192, rescans exactly. Released values only lower the
 exact figure, so collection requests and quota failures happen at exactly the
 points a scan per mutation would give. Between passes, the trigger check compares
 the allocation count with a precomputed end of its quiet window: the earliest

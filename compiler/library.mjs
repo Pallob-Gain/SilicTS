@@ -1257,7 +1257,9 @@ export class LibraryLanguage {
 			if (name === 'push' && args.length === 1 && !ts.isSpreadElement(args[0]))
 				return this.listPush(fn, object, fn.expression(args[0]), node);
 			if(['push','unshift','concat'].includes(name)) return this.op(fn,{push:VALUE.PUSH,unshift:VALUE.UNSHIFT,concat:VALUE.CONCAT}[name],[object,...args.map(arg=>fn.expression(arg))],node);
-			if(name==='splice') {if(!args.length) return this.op(fn,VALUE.ARRAY,[],node); return this.op(fn,VALUE.SPLICE,[object,...values(1,Math.max(2,args.length))],node);}
+			if(name==='splice') {if(!args.length) return this.op(fn,VALUE.ARRAY,[],node); 
+				// Without a count every element from the start on goes. An explicit undefined counts as zero.
+				return this.op(fn,VALUE.SPLICE,[object,...values(1,Math.max(2,args.length),[undefined,65536])],node);}
 			fn.fail(node,`Array.${name} is not implemented`);
 		}
 		if(this.object(type)&&this.compiler.asyncLanguage.isCallable(this.compiler.checker.getTypeAtLocation(expression))) {
