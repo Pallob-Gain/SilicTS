@@ -1,6 +1,6 @@
 // SilicTS N1 interpreter arithmetic. Project license not selected.
 use super::{
-    bounds, compare, convert, numeric, operation, signed, Numeric, Primitive, Result, Value,
+    bounds, compare, convert, numeric, operation, signed, whole, Numeric, Primitive, Result, Value,
 };
 use crate::typed::numeric_bytecode::{unary, valid_primitive};
 use std::cmp::Ordering;
@@ -54,9 +54,7 @@ fn integer_conversion(kind: u8, op: usize, value: &Value) -> Result<Value> {
                 if op == 17 && !x.is_finite() {
                     return Err("cannot truncate a non-finite value".into());
                 }
-                // Rust's cast truncates, clamps infinities and maps NaN to 0.
-                // Every machine-width integer bound is strictly inside i128.
-                (x as i128, x.is_finite() && x.fract() == 0.0)
+                whole(x)
             }
         },
     };
