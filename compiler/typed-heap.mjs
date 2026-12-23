@@ -278,11 +278,12 @@ function methodProjection(compiler, call, method, receiver, own, scalar) {
 // storage. One other use keeps ordinary storage for the whole set. A declared
 // element type alone cannot authorize an escaped or sparse array.
 export function machineListSites(compiler) {
-	const { checker, machine, primitiveLanguage } = compiler, { kinds, conversions, operations } = machine.report;
+	const { checker, machine, primitiveLanguage } = compiler, { kinds, conversions, operations, casts } = machine.report;
 	const lists = new Map(), listLoops = new Map(), listPushes = new Set(), listPops = new Map(), reads = new Map();
 	const listMaps = new Map(), listReductions = new Map(), cursorLoops = new Map(), listPredicates = new Map();
-	const listCalls = new Set(), steady = new Set();
-	const result = { lists, listLoops, reads, listPushes, listPops, listMaps, listReductions, listPredicates, cursorLoops, listCalls, steady };
+	const listCalls = new Set(), dense = new Set(), steady = new Set();
+	const result = { lists, listLoops, reads, listPushes, listPops, listMaps, listReductions, listPredicates, cursorLoops, listCalls,
+		dense, steady };
 	const flow = result.flow = containerFlow(compiler);
 	if (!flow) return result;
 
@@ -310,7 +311,7 @@ export function machineListSites(compiler) {
 	}
 	function numeric(call, kind) {
 		const name = call.expression.name.text, reduce = name === 'reduce', map = name === 'map';
-		if (kind === undefined || name === 'forEach') return;
+		if (kind === undefined || name === 'forEach' || !filled.has(flow.value(call.expression.expression))) return;
 		const node = reduce ? kinds.get(call) : undefined, own = map ? typedKind(call) : undefined;
 		const target = reduce ? node && machine.kind(node) : map ? own ?? 0 : kind;
 		if (target === undefined || target < 0) return;
@@ -323,13 +324,39 @@ export function machineListSites(compiler) {
 	}
 	// Nothing in the program can remove an element.
 	const fixed = site => !site.open && !site.shrinks && !site.accesses;
+	/** An expression that runs no other function and changes nothing. */
+	function quiet(node) {
+		if (ts.isIdentifier(node) || ts.isLiteralExpression(node)) return true;
+		if (ts.isParenthesizedExpression(node)) return quiet(node.expression);
+		if (ts.isPrefixUnaryExpression(node)) return node.operator !== ts.SyntaxKind.PlusPlusToken &&
+			node.operator !== ts.SyntaxKind.MinusMinusToken && quiet(node.operand);
+		if (ts.isConditionalExpression(node)) return quiet(node.condition) && quiet(node.whenTrue) && quiet(node.whenFalse);
+		if (ts.isBinaryExpression(node)) return node.operatorToken.kind < ts.SyntaxKind.FirstAssignment &&
+			flow.scalar(node.left) && flow.scalar(node.right) && quiet(node.left) && quiet(node.right);
+		if (ts.isCallExpression(node)) return casts.has(node) && node.arguments.every(quiet);
+		return (ts.isElementAccessExpression(node) ? quiet(node.argumentExpression) :
+			ts.isPropertyAccessExpression(node) && node.name.text === 'length') && flow.array(node.expression) && quiet(node.expression);
+	}
+	// Only a map leaves holes, for elements that its callback removed or that
+	// its source did not have. The source checker rejects every other origin.
+	const filled = new Set([...flow.sites].filter(site => !site.open));
+	function fills(call) {
+		const name = call.expression.name.text, source = flow.value(call.expression.expression);
+		if (name === 'filter') return true;
+		return filled.has(source) && (name !== 'map' || fixed(source) ||
+			ts.isArrowFunction(call.arguments[0]) && quiet(call.arguments[0].body));
+	}
+	for (let size; size !== filled.size;) {
+		size = filled.size;
+		for (const site of filled) if (![...site.results ?? [], ...site.slices ?? []].every(fills)) filled.delete(site);
+	}
 	/** The kind of the elements that map or filter stores. */
 	function stored(call) {
 		const source = flow.value(call.expression.expression), kind = element(source), known = numeric(call, kind);
 		if (known !== undefined || call.expression.name.text === 'filter') return known ?? kind;
 		// A map that skips a removed element leaves a hole in its result.
 		const body = ts.skipParentheses(call.arguments[0]);
-		if (!fixed(source) || compiler.asyncLanguage.inlineCall(body) !== call) return;
+		if (!fixed(source) || !filled.has(source) || compiler.asyncLanguage.inlineCall(body) !== call) return;
 		return only(new Set(returnedValues(body)?.map(output)));
 	}
 
@@ -370,7 +397,10 @@ export function machineListSites(compiler) {
 		return elements.get(site);
 	}
 	for (const site of flow.sites) {
-		if (site.calls && fixed(site)) for (const call of site.calls) steady.add(call);
+		if (filled.has(site)) for (const call of site.calls ?? []) {
+			dense.add(call);
+			if (fixed(site)) steady.add(call);
+		}
 		const kind = site.calls || site.literals || site.results ? element(site) : undefined;
 		if (kind === undefined) continue;
 		// The callback reads each element with an exact check, so it runs

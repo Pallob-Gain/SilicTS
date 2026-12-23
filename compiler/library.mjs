@@ -808,7 +808,8 @@ export class LibraryLanguage {
 		const body = args[0] && ts.skipParentheses(args[0]);
 		const inline = body && this.compiler.asyncLanguage.inlineCall(body) === node;
 		if (inline || this.machineLists?.listCalls.has(node))
-			return emitArrayCallback(this, fn, name, object, node, inline ? body : undefined, this.machineLists?.steady.has(node));
+			return emitArrayCallback(this, fn, name, object, node, inline ? body : undefined,
+				{ dense: this.machineLists?.dense.has(node), steady: this.machineLists?.steady.has(node) });
 		if(args.length<1||args.length>2||args.some(ts.isSpreadElement))fn.fail(node,`Array.${name} requires a callback and an optional second argument`);
 		const callback=fn.expression(args[0]),extra=args[1]?fn.expression(args[1]):this.undefined(fn,node);
 		let helper=this.arrayHelpers.get(name);

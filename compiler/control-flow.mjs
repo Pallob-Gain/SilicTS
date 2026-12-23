@@ -477,7 +477,7 @@ export class ControlFlowLanguage {
 		const table = synchronous && !direct && collection.tableLoop(node, target => this.immutableOrigin(target));
 		const fresh = fn.registers;
 		let source=fn.expression(direct?.receiver ?? table?.receiver ?? node.expression);
-		const element = indexed && dense === undefined && !retained ? this.elementRead(node, type) : undefined;
+		const element = indexed && dense === undefined && !retained && !protocol.protocols ? this.elementRead(node, type) : undefined;
 		let record,start,value,exits,tail,indexing,pair,scalarItem,reduce;
 		const range = !isIn && !direct && this.compiler.generatorLanguage.rangeLoop(fn, node, source);
 		const privateIterator = protocol.privateLoops.get(node);
@@ -614,12 +614,11 @@ export class ControlFlowLanguage {
 	 * How a loop over a checked array type reads its elements. Each step is
 	 * v.length and v[i], so a hole traps like v[i], except that it reads as
 	 * undefined where the element type has undefined. The result is undefined
-	 * if the source can bring its own iterator or is not checked.
+	 * if the source is not checked or not always an array.
 	 */
 	elementRead(node, type) {
 		const { compiler } = this, { checker, primitiveLanguage } = compiler;
-		if (!compiler.machine || node.flags & ts.NodeFlags.JavaScriptFile ||
-			compiler.collectionLanguage.protocol.protocols) return;
+		if (!compiler.machine || node.flags & ts.NodeFlags.JavaScriptFile) return;
 		const parts = type.isUnion() ? type.types : [type];
 		if (!parts.every(part => checker.isArrayType(part) || checker.isTupleType(part))) return;
 		const elements = parts.map(part => checker.getIndexTypeOfType(part, ts.IndexKind.Number) ??
@@ -673,12 +672,12 @@ export class ControlFlowLanguage {
 	 * Synchronous for-of over a value typed as an array. When the value is an
 	 * array at run time (operation 47, which includes frozen arrays) each step
 	 * reads length and then the element by index, exactly as the built-in array
-	 * iterator does: length is re-read every step, holes read as undefined and
-	 * the source is the value evaluated once. With custom iterator protocols in
-	 * the program an array may carry its own Symbol.iterator, which takes
-	 * precedence, so the index path also requires that it has none. Any other
-	 * value runs the iterator steps emitted after the body (tail) and is closed
-	 * as before. The [array, 'length'] and [array, index] argument windows are
+	 * iterator does: length is re-read every step and the source is the value
+	 * evaluated once. A hole reads as undefined unless elementRead makes it
+	 * trap. With custom iterator protocols in the program an array may carry
+	 * its own Symbol.iterator, which takes precedence, so the index path also
+	 * requires that it has none. Any other value runs the iterator steps
+	 * emitted after the body (tail) and is closed as before. The [array, 'length'] and [array, index] argument windows are
 	 * loaded once, so an indexed step moves no operands.
 	 */
 	arrayLoop(fn,source,node,type){
@@ -710,7 +709,9 @@ export class ControlFlowLanguage {
 		const start=fn.instructions.length,iterate=fn.emit(OP.JUMP_FALSE,indexing);
 		const length=fn.register(node),more=fn.register(node);
 		fn.emit(OP.VALUE_OP,length,1,(2<<16)|lengthWindow);fn.emit(OP.LT,more,index,length);const finished=fn.emit(OP.JUMP_FALSE,more);
-		fn.emit(OP.VALUE_OP,value,1,(2<<16)|itemWindow);fn.emit(OP.ADD,index,index,one);
+		if (this.elementRead(node, type)?.absent === false) fn.emit(OP.SEQ_GET, value, lengthWindow, index);
+		else fn.emit(OP.VALUE_OP,value,1,(2<<16)|itemWindow);
+		fn.emit(OP.ADD,index,index,one);
 		const body=fn.instructions.length;
 		const tail=()=>{
 			fn.patch(iterate);
