@@ -233,9 +233,24 @@ test('a late read-only mixed owner folds across aliases without folding an obser
 	await compareTyped(t, source, ['before','lamp:7 changed lamp:7'], () => {});
 });
 
-test('a switch branch can skip an alias initializer before creating a closure', () => {
-	const app = compile(`
+test('a closure made before the initializer of an alias reads its cell', async t => {
+	const source = `
 		console.log('start');
+		const data = {name: 'x', n: 1};
+		function use(k: f64) {
+			const show = () => alias.name + k;
+			if (k > 1) return 'skipped';
+			const alias = data;
+			return show();
+		}
+		console.log(use(1), use(2));`;
+	const app = compile(source);
+	assert.ok(instructions(app, 'use').some(i => i.op === OP.CELL));
+	assert.ok(instructions(app, app.sourceMap.functions.find(fn => fn.name.startsWith('callback_')).name)
+		.some(i => i.op === OP.CELL_GET));
+	await compareTyped(t, source, ['start', 'x1 skipped'], () => {});
+	// Another branch of a switch could skip the initializer.
+	assert.throws(() => compile(`
 		const data = {name: 'x', n: 1};
 		function use(k: f64) {
 			switch (k) {
@@ -243,10 +258,7 @@ test('a switch branch can skip an alias initializer before creating a closure', 
 				case 1: const show = () => console.log(alias.name); show(); break;
 			}
 		}
-		use(1);`);
-	assert.ok(instructions(app, 'use').some(i => i.op === OP.CELL));
-	assert.ok(instructions(app, app.sourceMap.functions.find(fn => fn.name.startsWith('callback_')).name)
-		.some(i => i.op === OP.CELL_GET));
+		use(1);`), /This switch clause can run before the declaration/);
 });
 
 test('flat literal assignments reuse only private identical records and preserve zero-trip loops', async t => {
