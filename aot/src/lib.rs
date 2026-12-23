@@ -1219,9 +1219,9 @@ fn emit_llvm_reporting(
     if !typed {
         out.push_str("declare i32 @uvm_aot_enter_strict(ptr, i32)\n");
     }
-    // Without the target layout, fixed code reloads an exact result through these.
-    if !typed || dispatch == Dispatch::Dual || native_layout.is_none() {
-        out.push_str("declare i32 @uvm_aot_try_get_number(ptr, i32, ptr)\ndeclare i32 @uvm_aot_try_get_bool(ptr, i32, ptr)\ndeclare i32 @uvm_aot_try_get_primitive(ptr, i32, i32, ptr)\n");
+    let reloads = !typed || dispatch == Dispatch::Dual;
+    if reloads {
+        RELOAD_HELPERS.iter().for_each(|(_, declaration)| out.push_str(declaration));
     }
     out.push_str("declare i32 @uvm_aot_checkpoint(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_set_number(ptr, i32, double)\ndeclare i32 @uvm_aot_set_bool(ptr, i32, i32)\ndeclare i32 @uvm_aot_is_undefined(ptr, i32)\ndeclare i32 @uvm_aot_set_primitive(ptr, i32, i32, i64)\n");
     out.push_str("declare i32 @uvm_aot_call_depth(ptr)\ndeclare i32 @uvm_aot_call_depth_trap(ptr, i32, i32)\n");
@@ -1486,11 +1486,24 @@ fn emit_llvm_reporting(
     }
     scalar::bitwise::finish(&mut out);
     scalar::scaling::finish(&mut out);
+    // Without the target layout, fixed code reloads an exact result through a helper.
+    if !reloads {
+        for (call, declaration) in RELOAD_HELPERS {
+            if out.contains(call) { out.push_str(declaration); }
+        }
+    }
     if out.len() > limit {
         return Err(LLVM_SIZE_ERROR.into());
     }
     Ok(out)
 }
+
+/// The call and the declaration of each helper that reads a register of one exact kind.
+const RELOAD_HELPERS: [(&str, &str); 3] = [
+    ("call i32 @uvm_aot_try_get_number(", "declare i32 @uvm_aot_try_get_number(ptr, i32, ptr)\n"),
+    ("call i32 @uvm_aot_try_get_bool(", "declare i32 @uvm_aot_try_get_bool(ptr, i32, ptr)\n"),
+    ("call i32 @uvm_aot_try_get_primitive(", "declare i32 @uvm_aot_try_get_primitive(ptr, i32, i32, ptr)\n"),
+];
 
 fn emit_releases(out: &mut String, f: &ir::Function, pc: usize) {
     for row in f.releases_at(pc) {
