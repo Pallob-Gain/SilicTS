@@ -167,6 +167,13 @@ test('a literal that satisfies a type stores its values in the slots of that typ
 	console.log(first / 4, second / 4, [...fixed][1] / 4, fixed[0] / 4);
 `, ['a 1', 'b 1', '11 1 1.5 1.5', '106 240 1 1.5 1.25 1.25', '1.25 1 1', '1.25 1.25 x 1.25 1.25', 'a 1.25', '1.25 1.25', '1.5 1', '1.25', '1.5', '1.25 1.5 1.5 1.25'], () => {}));
 
+test('a literal inside an object spread keeps the width of its values', t => compareTyped(t, `
+	const n: i32 = 5, on = n > 1, source = { a: 5 };
+	const mixed = { ...(on ? { a: 5 } : {}), b: 6 }, typed: { a: f64; b: i32 } = { ...{ a: 5 }, b: 6 };
+	console.log(mixed.b / 4, typed.a / 4, typed.b / 4, { ...{ a: 5 }, b: 6 }.a / 4, { ...{ a: 5.5 }, b: 6 }.a / 2);
+	for (const o of [{ ...(on ? source : { a: 7 }), b: 0.5 }]) console.log(o.a / 4, o.b / 2);
+`, ['1 1.25 1 1 2.75', '1 0.25'], () => {}));
+
 test('optional access reads a choice between a new literal and undefined or null', t => compareTyped(t, `
 	const n: i32 = 5, on = n > 1;
 	console.log((on ? [5, 6] : undefined)?.map(x => x / 4).join(), (on ? [5, 6] : undefined)?.[1], (on ? [5, 6] : null)?.length);

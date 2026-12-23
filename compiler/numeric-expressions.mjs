@@ -2122,6 +2122,7 @@ export function machineExpressions(validator, declarations, options) {
 			assertLiteral(node.expression);
 			checkTuple(node);
 		}
+		if (ts.isSpreadAssignment(node)) assertLiteral(node.expression);
 		if (ts.isSatisfiesExpression(node) || assigns(node) && !ts.isExpressionStatement(node.parent)) assertWritten(node);
 		if (seeded.has(node) && !node.type) for (const value of numericReturns(node.body))
 			if (fractionalWrite(value)) report(value, 98016, 'An integer constant and a floating result require an explicit type such as int, f32 or f64');
