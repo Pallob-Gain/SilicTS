@@ -218,6 +218,18 @@ the host. Keep the host responsive while a session runs.
   program. Every write now converts to the parameter type of the setter. A
   getter and a setter with different numeric types are a compile error, because an
   interface can name only the type of the getter.
+- N1. A review of the number rules found 19 defects in the first version. All
+  confirmed ones are fixed (`b1793b86c` to `05d9a6471`). JavaScript modules keep
+  the exact value of keys, copied containers, folds and defaults. A new literal
+  takes the type of the container beside it (`compiler/literal-types.mjs`), and a
+  written `Map` or `Set` type also types the containers inside it. Three rules of
+  JavaScript modules differ from Node on purpose: an index past the end, a missing
+  record key and a new key that an integer `Map` or `Set` cannot store stop the
+  program. Two forms are compile errors now: a JavaScript `[ints, [0.5]]` beside
+  an `int[]`, and an inferred conditional tuple as an `f64` rest argument.
+- N1. Two of these rules disagreed after the merge. A written type of a new `Map`
+  or `Set` could lose against the types of its values, and a JavaScript copy of an
+  integer `Map` stayed an integer `Map`. The written type and the copy decide now.
 - Merging these branches found one more defect. A field read that writes its
   result back on its direct and on its general path gave both the same name,
   and LLVM rejected the function.
