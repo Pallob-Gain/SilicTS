@@ -292,7 +292,7 @@ export class SoundTypes {
 		return result;
 	}
 	inferredBindings(node, outer, seen) {
-		const declaration = this.checker.getResolvedSignature(node)?.declaration, result = new Map(outer);
+		const declaration = this.checker.getResolvedSignature(node)?.declaration, result = new Map(outer), stored = new Map();
 		if (!declaration) return result;
 		const setKind = this.setElement(node);
 		if (setKind && declaration.typeParameters?.length === 1) {
@@ -306,7 +306,7 @@ export class SoundTypes {
 		if (ts.isPropertyAccessExpression(node.expression)) {
 			const receiver = this.expression(node.expression.expression, outer, seen), parameters = declaration.parent?.typeParameters ?? [];
 			const isList = item => item.kind === 'union' ? item.items.every(isList) : ['array', 'tuple'].includes(item.kind);
-			parameters.forEach((parameter, index) => { const value = isList(receiver) ? this.element(receiver) : receiver.args?.[index]; if (value) result.set(this.checker.getTypeAtLocation(parameter), value); });
+			parameters.forEach((parameter, index) => { const value = isList(receiver) ? this.element(receiver) : receiver.args?.[index]; if (!value) return; const key = this.checker.getTypeAtLocation(parameter); result.set(key, value); if (this.machine && ['native', 'number'].includes(value.kind)) stored.set(key, value); });
 		}
 		for (let index = 0; index < Math.min(node.arguments?.length ?? 0, parameters.length); index++) {
 			const parameter = parameters[index];
@@ -357,6 +357,9 @@ export class SoundTypes {
 					result.set(key, this.type(this.checker.getTypeFromTypeNode(parameter.default), result));
 			}
 		}
+		// list.push(value) stores the number type of the list. The type of the
+		// argument cannot widen it.
+		for (const [key, value] of stored) result.set(key, value);
 		return result;
 	}
 	returns(declaration, bindings = new Map(), seen = new Set()) {

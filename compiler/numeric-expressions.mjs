@@ -42,7 +42,7 @@ export function machineExpressions(validator, declarations, options) {
 	const inferredCallbackResults = new WeakMap(), exactCalls = new Map(), structuredCalls = new Set();
 	// The write solver asks for widths before the declarations below run.
 	// Keep every value that a width rule can read above the solver.
-	let asserted;
+	let asserted, concealed;
 	const resolving = new Set(), rowKinds = new Map(), projected = new Map();
 	// Callbacks whose result type comes only from an integer constant. A
 	// fraction that they return is a floating write to that constant's slot.
@@ -449,6 +449,23 @@ export function machineExpressions(validator, declarations, options) {
 		})(file);
 		return asserted;
 	}
+	// [1, 0.5] as const holds an int and an f32. The type 1 | 0.5 that
+	// entries() and new Set() give its values therefore has no single width.
+	function mixedConstants() {
+		if (concealed) return concealed;
+		concealed = new Set();
+		const kind = type => assertedReals().has(Math.abs(type.value)) ? 'f32' : underlyingType([type]);
+		for (const file of validator.files) (function visit(node) {
+			const list = ts.isPropertyAccessExpression(node) && node.name.text === 'entries' ? node.expression :
+				ts.isNewExpression(node) && node.arguments?.length === 1 ? node.arguments[0] : undefined;
+			const type = list && checker.getNonNullableType(typeAt(list));
+			const slots = type && checker.isTupleType(type) ? typeArguments(type).flatMap(item => item.isUnion() ? item.types : [item])
+				.filter(item => item.flags & ts.TypeFlags.NumberLiteral) : [];
+			if (new Set(slots.map(kind)).size > 1) concealed.add(checker.getUnionType(slots));
+			ts.forEachChild(node, visit);
+		})(file);
+		return concealed;
+	}
 	// The write solver runs before the expression pass. Until then, read an
 	// element width only from a declaration or from integer literals.
 	function elementWidth(node) {
@@ -482,7 +499,7 @@ export function machineExpressions(validator, declarations, options) {
 		if (!mixed) return;
 		const list = ts.isSpreadElement(node) && ts.isArrayLiteralExpression(node.parent) && arrayElement(node.parent);
 		const method = ts.isPropertyAccessExpression(node) && node.name.text;
-		if (method ? method === 'entries' || hidden && !['length', 'join', 'includes', 'indexOf', 'lastIndexOf', 'keys'].includes(method) :
+		if (method ? hidden && !['entries', 'length', 'join', 'includes', 'indexOf', 'lastIndexOf', 'keys'].includes(method) :
 			list || hidden && !(ts.isElementAccessExpression(node) && expression(node))) report(node.expression, 98019, mixedSlots);
 	}
 	// Each value of a loop or a spread. Only a declaration can name the
@@ -767,7 +784,7 @@ export function machineExpressions(validator, declarations, options) {
 	}
 	function tupleSlot(type) {
 		const width = annotated(type);
-		if (width || !type) return width;
+		if (width || !type || mixedConstants().has(type)) return width;
 		// TS has already rounded large literals. Only use it as evidence
 		// when every integral member can still be recovered exactly.
 		const members = type.isUnion() ? type.types : [type];
@@ -1401,7 +1418,7 @@ export function machineExpressions(validator, declarations, options) {
 			const type = checker.getTypeArguments(typeAt(node))[0], list = unwrap(args[0]);
 			const written = writtenCollection(node, 'Set', signatureTools), literal = ts.isArrayLiteralExpression(list);
 			const kind = literal ? initialElements(list, written && annotated(typeArguments(written)[0])) : loopWidth(args[0]);
-			if (!kind && slotNumbers(args[0])?.mixed) report(args[0], 98019, mixedSlots);
+			if (!kind && slotNumbers(args[0])?.hidden) report(args[0], 98019, mixedSlots);
 			if (!kind && type && builtins.isType(type, 'Promise')) {
 				const payload = settledElements(args[0]);
 				if (payload && payload !== 'f64') {

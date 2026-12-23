@@ -228,11 +228,35 @@ test('a new Set and a generic call take the element type of their written destin
 	console.log(first((n > 9 ? rows : undefined) ?? [{ v: n }]).v / 4, first(n > 1 ? rows : [{ v: 5 }]).v / 4);
 `, ['1.25', '1.25', '1.25', '1.25', '1', '1.25 1.25'], () => {}));
 
-test('a literal argument converts to the element type, but its own slots must agree', () => {
+test('a tuple with slots of different types can be listed, but its values have no common type', t => {
 	const compile = source => compileSource(source, { fileName: 'fixture.ts' });
-	const slots = /slots of this tuple have different numeric types/;
-	for (const use of ['for (const x of new Set(t)) console.log(x);', 'for (const [i, x] of t.entries()) console.log(i, x);'])
-		assert.throws(() => compile(`function f(t: readonly [5, 0.5]): void { ${use} } f([5, 0.5]);`), slots, use);
+	const tuples = ['const t: [i32, f64] = [5, 0.5];', 'const t = [5, 0.5] as const;', 'const t = [5, 5000000001] as const;'];
+	for (const tuple of tuples) for (const use of [
+		'for (const [, x] of t.entries()) console.log(x / 2);',
+		'const e = t.entries(); for (const [, x] of e) console.log(x / 2);',
+		'const [[, a]] = t.entries(); console.log(a / 2);',
+		'console.log(new Map(t.entries()).get(1)! / 2);',
+		'for (const x of t) console.log(x / 2);',
+	]) assert.throws(() => compile(tuple + use), /numeric type of an operand is not known here/, tuple + use);
+	for (const store of ['l.push(x)', 'l.unshift(x)', 'l[0] = x', 's.add(x)', 'm.set(1, x)', 'n = x']) assert.throws(() => compile(`
+		${tuples[0]} const l: f64[] = [], s = new Set<f64>(), m = new Map<i32, f64>(); let n: f64 = 0;
+		for (const x of t) { ${store}; }`), /i32 cannot become f64/, store);
+	return compareTyped(t, `
+		const pair: [i32, f64] = [5, 0.5], row: [string, i32, f64] = ['a', 5, 0.5], fixed = [5, 0.5] as const, real: f64 = 0.5;
+		const held = [real, 5] as const, same = [0.25, 0.5] as const;
+		for (const [i, x] of pair.entries()) console.log(i, x, f64(x) / 2);
+		for (const [i, x] of fixed.entries()) console.log(i, x, f64(x) / 2);
+		for (const [i, x] of held.entries()) console.log(i, x);
+		for (const [i, x] of same.entries()) console.log(i, x / 2);
+		for (const x of new Set(pair)) console.log(x);
+		console.log([...row.entries()].map(([i, x]) => \`\${i}\${x}\`).join(), new Set(row).size, new Map(fixed.entries()).get(1));
+		function list(values: readonly [5, 0.5]): void { for (const x of new Set(values)) console.log(x); }
+		list([5, 0.5]);
+	`, ['0 5 2.5', '1 0.5 0.25', '0 5 2.5', '1 0.5 0.25', '0 0.5', '1 5', '0 0.125', '1 0.25', '5', '0.5', '0a,15,20.5 3 0.5', '5', '0.5'], () => {});
+});
+
+test('a literal argument converts to the element type', () => {
+	const compile = source => compileSource(source, { fileName: 'fixture.ts' });
 	assert.throws(() => compile('function f(t: readonly [i32, f64]): void { for (const x of t) console.log(x / 2); } f([1, 2]);'), /numeric type of an operand is not known here/);
 	// Reading by position or by name keeps each width.
 	assert.doesNotThrow(() => compile('function f(t: readonly [i32, f64]): void { const [a, b] = t; console.log(a, b, t[0], t[1], t.length); } f([1, 2]);'));

@@ -35,7 +35,7 @@ A list literal needs no name to follow these rules. `[5, 6].at(-1)`, `[0.5, 1.5]
 
 The type after `satisfies` names the slots of a new literal. For an `int` `id`, `[id] satisfies f64[]` and `{ size: [id, 1] } satisfies { size: [int, f64] }` convert the values as they are stored, and every later read has the type of the slot. This includes `[5, 6] as const satisfies readonly f64[]`. The value of an assignment such as `(list = [1, 2])` or `(list ??= [1, 2])` has the type of its target in the same way. The compiler cannot give this type to a record that also holds a function. If a value there needs a conversion, it reports the slot: convert the value first or declare the type of the variable.
 
-The slots of a tuple can have different types. Read those slots by position. An operation that needs one number type for all of them, such as `new Set(t)` or `t.at(i) / 2`, is a source error. The `length` of a tuple is an `int`, like every other length.
+The slots of a tuple can have different types. Read those slots by position. `t.entries()`, `new Set(t)` and a loop can list the values, but a value that they return has no single type. Arithmetic on it, or a store such as `list.push(value)`, is a source error. Convert it first, as in `f64(value) / 2`. The `length` of a tuple is an `int`, like every other length.
 
 A value can be a number or something else, for example `int | null` or `string | f32`. Its numeric part keeps its width. A name that can refer to two lists or records needs one numeric type for both. If they differ, the compiler reports the alternative or the default that does not match.
 
