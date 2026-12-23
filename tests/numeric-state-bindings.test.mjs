@@ -107,3 +107,8 @@ test('a local conditional alias with the SDK spelling provides no numeric identi
 		function read<T>(x:T):__silictsNumericValue<T>{throw new Error('no');}
 	`), /JSX property: conditional\/indexed generic types require a complete representation proof/);
 });
+
+test('a number of any type can be text between tags', () => {
+	for (const text of ['{f32(count.value) / 10}° now', '{count.value} of {f64(count.value) * 0.5}', '{u64(count.value)}'])
+		assert.equal(compile('state<i32>(5)', undefined, `<Text>${text}</Text>`)('text_').some(i => i.op === OP.LOAD_STATE), true, text);
+});
