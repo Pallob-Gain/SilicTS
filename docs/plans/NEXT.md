@@ -79,9 +79,10 @@ None of these blocks a stage. Each is a task of its own.
   do not exist.
 - **Source forms that are still errors.** `map(Number)`, `map(String)` and
   `filter(Boolean)`; the `size` of a value that can be a Map or a Set; a direct
-  call of a returned function, `f(3)(9)`; `value && other` as a value after a
-  call that can change `value`. An accumulator that takes an `f64` from a nested
-  list needs a written type.
+  call of a returned function, `f(3)(9)`; `value && other` and `value?.member`
+  after a call that can change `value`; text of an object with its own
+  `toString`, which needs a direct call of the method. An accumulator that takes
+  an `f64` from a nested list needs a written type.
 - **Slower paths.** A class with `#private` members, or with a constructor that
   does more than set fields, uses the ordinary property access. Each `new` with
   direct fields repeats the construction inline, about 1 KB of package per site
