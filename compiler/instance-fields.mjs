@@ -12,11 +12,14 @@ const K = ts.SyntaxKind;
  * of them have to come from constructions with a known order of fields, so no
  * constructor body runs. Every store has to keep the kind of its field, and a
  * method can only run as a call on an instance. `this` in a method is then an
- * instance of its class or of a subclass. The same holds for a receiver with a
- * class type: classes are nominal and only `instanceof` can narrow one.
+ * instance of its class or of a subclass. The same holds for a variable with a
+ * class type that is never assigned: classes are nominal and only `instanceof`
+ * narrows one. An assertion, an element that can change after its test and a
+ * value from a script do not prove a class.
  */
 export function instanceFields(compiler, sites, state) {
-	const { checker } = compiler, { classes, planFor, checkField, fields, constructors, inputs, methodSites, erased, reserve, keyOf, outer, unwrap } = state;
+	const { checker } = compiler, { classes, planFor, checkField, fields, constructors, inputs, methodSites, erased, reserve, keyOf, outer, unwrap, uses } = state;
+	const scripts = compiler.graph.files.some(file => file.flags & ts.NodeFlags.JavaScriptFile);
 	const families = new Map();
 	// The class of a declaration with its base classes, or undefined.
 	function family(decl) {
@@ -31,6 +34,21 @@ export function instanceFields(compiler, sites, state) {
 		const result = { decl, info, chain: new Set([decl, ...base?.chain ?? []]) };
 		families.set(decl, result);
 		return result;
+	}
+
+	// The class of every value that this receiver can have, or undefined.
+	function provenClass(receiver, inside, at) {
+		if (inside) return at;
+		while (ts.isParenthesizedExpression(receiver)) receiver = receiver.expression;
+		if (scripts || !ts.isIdentifier(receiver)) return;
+		const symbol = compiler.resolveSymbol(receiver), decl = symbol?.valueDeclaration;
+		if (!decl || !ts.isVariableDeclaration(decl) && !ts.isParameter(decl) ||
+			(uses.get(symbol) ?? []).some(use => ts.isAssignmentTarget(outer(use)))) return;
+		return classOf(receiver);
+	}
+	function classOf(receiver) {
+		const decl = checker.getNonNullableType(checker.getTypeAtLocation(receiver)).getSymbol()?.valueDeclaration;
+		return decl && ts.isClassLike(decl) ? decl : undefined;
 	}
 
 	function prove(site) {
@@ -54,17 +72,26 @@ export function instanceFields(compiler, sites, state) {
 				(ts.isConstructorDeclaration(node) || ts.isPropertyDeclaration(node)))) continue;
 			const key = keyOf(access), target = outer(access), parent = target.parent, write = ts.isAssignmentTarget(target);
 			if (!key) return;
-			const type = checker.getNonNullableType(checker.getTypeAtLocation(access.expression));
-			const declared = inside ? at : access.flags & ts.NodeFlags.JavaScriptFile ? undefined : type.getSymbol()?.valueDeclaration;
-			const limit = declared && ts.isClassLike(declared) ? declared : undefined;
+			if (receiver === K.SuperKeyword) {
+				// The base class answers, whatever the class of the object is.
+				const slot = family(compiler.resolveSymbol(classes.records.get(at)?.base)?.valueDeclaration)?.info.members.get(key);
+				if (!slot || slot.method && !(ts.isCallExpression(parent) && parent.expression === target) || write && !slot.set) return;
+				if (!ts.isOptionalChain(access)) members.set(access, slot);
+				continue;
+			}
+			const limit = provenClass(access.expression, inside, at);
+			// Without a proof the type still tells which classes the source
+			// expects here. A direct field checks its layout in any case.
+			const expected = limit ?? (access.flags & ts.NodeFlags.JavaScriptFile ? undefined : classOf(access.expression));
 			const kinds = new Set(), slots = new Set();
 			let narrowed = false;
 			for (const [own, shape] of receivers) {
-				if (limit && !own.chain.has(limit)) {
+				const kind = shape.own.get(key), slot = own.info.members.get(key);
+				if (limit && !own.chain.has(limit) || !kind && !slot && expected && !own.chain.has(expected)) {
 					narrowed = true;
+					if (!limit) slots.add(undefined);
 					continue;
 				}
-				const kind = shape.own.get(key), slot = own.info.members.get(key);
 				if (kind) {
 					if (write && !checkField(access, key, kind)) return;
 				} else if (!slot || slot.method && !(ts.isCallExpression(parent) && parent.expression === target) ||
@@ -73,7 +100,7 @@ export function instanceFields(compiler, sites, state) {
 				slots.add(kind ? undefined : slot);
 			}
 			const [kind] = kinds;
-			if (kind && kinds.size === 1 && receiver !== K.SuperKeyword && checkField(access, key, kind)) direct.set(access, { key, kind });
+			if (kind && kinds.size === 1 && checkField(access, key, kind)) direct.set(access, { key, kind });
 			// A direct store checks the layout. It never adds a property.
 			else if (narrowed && write && kind) return;
 			// Every receiver runs the same method or accessor.

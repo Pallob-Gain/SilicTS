@@ -250,6 +250,8 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 		const fields = base ? base.fields.map(field => ({ ...field })) : [], order = base ? base.order.slice() : [];
 		const keys = new Map(fields.map(({ key }, index) => [key, index])), body = ctor?.body.statements ?? [];
 		const first = base && ctor && body[0], supers = base ? base.supers.slice() : [];
+		const constructions = base ? base.constructions.slice() : [];
+		let added = 0;
 		if (first) {
 			const call = ts.isExpressionStatement(first) && first.expression;
 			if (!call || !ts.isCallExpression(call) || call.expression.kind !== K.SuperKeyword ||
@@ -272,8 +274,6 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 		}
 		// Another instance is created at the same point as by the constructor.
 		// Only its own constructor can have effects, and it cannot see this one.
-		const constructions = base ? base.constructions.slice() : [];
-		let added = 0;
 		function constructs(expr) {
 			if (constructions.includes(expr)) return true;
 			if (!ts.isNewExpression(expr) || !ts.isIdentifier(expr.expression)) return false;
@@ -282,8 +282,9 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 				!(expr.arguments ?? []).every(arg => literal(arg) || pure(arg) || parameter(arg)) ||
 				(classUses.get(decl) ?? []).some(use => ts.isAssignmentTarget(use))) return false;
 			// A class that creates itself again would never end here.
+			if (pending.has(decl)) return false;
 			const inner = computes(expr.expression);
-			if (pending.has(decl) || (added += inner ? inner.size : 1) > 64) return false;
+			if ((added += inner ? inner.size : 1) > 64) return false;
 			constructions.push(expr, ...inner?.constructions ?? []);
 			return true;
 		}
@@ -332,8 +333,70 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 			return { type, kind: kindOf(type, p.name) };
 		}) : base?.kinds ?? [] };
 	}
+	/**
+	 * A function captures the classes of the constructions that its planned
+	 * `new` adds, and those of the functions that it calls. Without room for
+	 * them the constructors run instead. The count includes every outer
+	 * variable, also one that needs no capture in the end.
+	 */
+	let crowded;
+	function findCrowded() {
+		const units = new Map(), stack = [];
+		function enter(node, visit) {
+			const unit = { node, outer: new Set(), added: new Set(), calls: new Set(), sites: [] };
+			units.set(node, unit);
+			stack.push(unit);
+			visit();
+			stack.pop();
+		}
+		const note = (symbol, set) => {
+			const decl = symbol.valueDeclaration;
+			for (const unit of stack) if (!ts.findAncestor(decl, parent => parent === unit.node)) unit[set].add(symbol);
+		};
+		function visit(node) {
+			if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) return;
+			if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) {
+				const called = compiler.graph.functionDeclaration(node), symbol = !called && ts.isIdentifier(node) && compiler.resolveSymbol(node);
+				const decl = symbol && symbol.valueDeclaration;
+				if (called?.body) for (const unit of stack) unit.calls.add(called);
+				else if (decl && !decl.getSourceFile().isDeclarationFile) note(symbol, 'outer');
+			}
+			if (ts.isNewExpression(node)) {
+				const inner = computes(node.expression)?.constructions ?? [];
+				for (const { expression } of inner) note(compiler.resolveSymbol(expression), 'added');
+				if (inner.length) for (const unit of stack) unit.sites.push(node);
+			}
+			if (ts.isClassLike(node)) {
+				// A constructor and its field initializers form one function.
+				const own = member => ts.isConstructorDeclaration(member) || ts.isPropertyDeclaration(member) && !has(member, K.StaticKeyword);
+				ts.forEachChild(node, child => { if (!own(child)) visit(child); });
+				return enter(node, () => node.members.filter(own).forEach(member => ts.forEachChild(member, visit)));
+			}
+			if (ts.isFunctionLike(node) && node.body) return enter(node, () => ts.forEachChild(node, visit));
+			ts.forEachChild(node, visit);
+		}
+		for (const file of compiler.graph.files) visit(file);
+		crowded = new Set();
+		for (const unit of units.values()) {
+			const reached = new Set([unit]);
+			for (const { calls } of reached) for (const call of calls) if (units.has(call)) reached.add(units.get(call));
+			const outer = new Set(), added = new Set();
+			for (const other of reached) {
+				other.outer.forEach(symbol => outer.add(symbol));
+				other.added.forEach(symbol => added.add(symbol));
+			}
+			// Keep room for the receiver and the class environment.
+			const own = (ts.isClassLike(unit.node) ? unit.node.members.find(member => ts.isConstructorDeclaration(member) && member.body) : unit.node)?.parameters.length ?? 0;
+			if (added.size && new Set([...outer, ...added]).size + own > 29)
+				for (const { sites } of reached) sites.forEach(site => crowded.add(site));
+		}
+	}
 	function computed(node, args) {
 		const plan = computes(node.expression);
+		if (plan?.constructions.length) {
+			if (!crowded) findCrowded();
+			if (crowded.has(node)) return;
+		}
 		if (!plan || args.length !== plan.parameters.length ||
 			args.some((arg, i) => plan.kinds[i].kind && scalar(arg) !== plan.kinds[i].kind)) return;
 		const fields = plan.fields.map(({ key, kind }) => [key, kind]);

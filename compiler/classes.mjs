@@ -76,7 +76,11 @@ export class ClassLanguage {
 						if (ts.isTypeNode(child) || ts.isInterfaceDeclaration(child) || ts.isTypeAliasDeclaration(child)) return;
 						if (ts.isIdentifier(child)) {
 							const symbol = this.compiler.resolveSymbol(child), declaration = symbol?.valueDeclaration;
-							if (declaration && !inside(declaration, node) && (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration)))
+							// A field initializer runs in the constructor. The class that
+							// it names can follow this one in the source.
+							if (declaration && !inside(declaration, node) && (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration) ||
+								ts.isClassDeclaration(declaration) && declaration.pos > node.pos && declaration.getSourceFile() === source &&
+								!ts.findAncestor(child, parent => ts.isFunctionLike(parent) || ts.isClassLike(parent))?.body))
 								this.compiler.asyncLanguage.captured.add(symbol);
 						}
 						ts.forEachChild(child, capture);

@@ -579,6 +579,28 @@ worker that calls `Thread.sleep` or `Thread.yield` gets a copy of the class, and
 that copy holds ordinary objects only. Static fields of the thread classes now
 stay ordinary. No test had used a priority and `Thread` in one worker program.
 
+### Review of the class fields (2026-12-23)
+
+An independent review of the class work found five faults, all fixed:
+
+- A computed argument of `super()` stopped the compiler.
+- An assertion, a list element that changed after its test, or a JavaScript
+  result could select the method of another class. Only `this` and variables
+  that are never assigned now prove a class.
+- `super.member` ran the override of the object's class in programs with
+  computed keys.
+- A class tree with more than about 31 classes did not compile. A function
+  without room for the captured classes now runs the constructors.
+- A class that creates itself overflowed the compiler's stack.
+
+The review of these fixes showed an older fault. A field initializer that
+creates a class declared later in the file gave a package that did not load.
+
+A planned `new` still repeats the whole object graph at each site, up to 64
+fields, so a program with many sites grows by about 1 KB per site. Speed comes
+first here. The 58 example and benchmark packages did not change, and 932
+random class programs match Node.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and

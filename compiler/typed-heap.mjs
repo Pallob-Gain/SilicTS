@@ -1020,7 +1020,7 @@ export function machineRecordSites(compiler, classes) {
 	}
 	const { flow } = compiler.libraryLanguage.machineLists;
 	if (flow) instanceFields(compiler, flow.sites, { classes, planFor, checkField, fields, constructors, inputs, methodSites, erased,
-		reserve: shape => reserveLayout(compiler, shape), keyOf, outer, unwrap: flow.unwrap });
+		reserve: shape => reserveLayout(compiler, shape), keyOf, outer, unwrap: flow.unwrap, uses });
 	shareConstViews(compiler, candidates, uses, chainRead, outer, modules.share);
 	const heap = { signatures, immediateReads, ...modules.bindings };
 	planModuleViews(compiler, heap, uses, heap.moduleViews);
