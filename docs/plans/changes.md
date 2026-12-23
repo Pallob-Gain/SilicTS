@@ -211,6 +211,11 @@ the host. Keep the host responsive while a session runs.
   `parseFloat` are proven Numbers ([table](../spec/package-v40.md)). The check
   pass no longer tests a list element twice. Both gaps came from the merge of
   the check pass and removed some native callees and one loop strip.
+- N1. An independent review of these passes found no wrong value. It found two edge
+  cases, both fixed: a check could move in front of a division that fails first, and a
+  function within one register of the limit no longer compiled. A number that a closure
+  reads before its first assignment stops the program with `typed violation`. It said
+  `primitive numeric kind mismatch` before.
 - `list.splice(start)` removed nothing. It now removes every element from `start`
   on, like in JavaScript. An explicit `undefined` count still removes none.
 - N1. A number written through a setter without a getter kept the type of the

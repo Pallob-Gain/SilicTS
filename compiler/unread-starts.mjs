@@ -2,19 +2,17 @@
 import { OP, writes } from './opcodes.mjs';
 import { KNOWN, reads } from './operands.mjs';
 
-const CANDIDATES = 256, REGISTER_LIMIT = 4096;
+const CANDIDATES = 256;
 
 /**
  * `let z: i32;` stores undefined first. If every path writes z before a read,
- * that store has no reader, but it still makes the variable untyped. Give the
- * store a register of its own. The search follows the bytecode, because an
- * exhaustive switch has a path that TypeScript does not count. The number and
- * the order of the instructions stay the same, and native code recognizes the
- * unread pair.
+ * that store has no reader, but it still makes the variable untyped. Let it
+ * write its own source, which holds the same undefined. The search follows the
+ * bytecode, because an exhaustive switch has a path that TypeScript does not
+ * count. The number and the order of the instructions stay the same.
  */
 export function dropUnreadStarts(fn, constants, arity, handlers) {
 	const code = fn.instructions, only = new Map(), found = [];
-	// These functions keep one slot for each register, so a new one costs a slot.
 	if (fn.fixedRegisters || code.some(([op]) => !KNOWN.has(op))) return false;
 	for (const [pc, instruction] of code.entries())
 		for (const register of writes(instruction)) only.set(register, only.has(register) ? -1 : pc);
@@ -25,7 +23,6 @@ export function dropUnreadStarts(fn, constants, arity, handlers) {
 	}
 	let changed = false;
 	for (const store of found.slice(0, CANDIDATES)) {
-		if (fn.registers >= REGISTER_LIMIT) break;
 		const variable = code[store][1];
 		const seen = new Uint8Array(code.length), pending = [store + 1];
 		let read = false;
@@ -42,7 +39,7 @@ export function dropUnreadStarts(fn, constants, arity, handlers) {
 			if (op !== OP.JUMP && op !== OP.RETURN && op !== OP.THROW && op !== OP.PANIC) pending.push(pc + 1);
 		}
 		if (read) continue;
-		code[store][1] = fn.registers++;
+		code[store][1] = code[store][2];
 		changed = true;
 	}
 	return changed;

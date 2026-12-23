@@ -5,8 +5,15 @@ import { MACHINE_OP as M, scalarRep, unaryMachineOp } from './numeric-bytecode.m
 import { constantRep } from './types.mjs';
 
 const REGISTER_LIMIT = 4096, PATH_LIMIT = 16;
-const PLAIN = new Set([OP.CONST, OP.MOVE, OP.UNBOX, OP.PRIMITIVE, OP.POLL]);
+const PLAIN = new Set([OP.CONST, OP.MOVE, OP.PRIMITIVE, OP.POLL]);
 const jumps = op => op === OP.JUMP || op === OP.JUMP_FALSE;
+
+/** A number operation that no value of its operands can stop. */
+function total([op, , , c]) {
+	const selector = c >>> 8 & 255, rep = scalarRep(c & 255);
+	return op !== OP.PRIMITIVE || selector !== M.CONVERT &&
+		(selector !== M.DIV && selector !== M.MOD || rep === REP.F32 || rep === REP.NUMBER);
+}
 
 /** The operands that must have the kind of the operation, as registers. */
 function operands([op, , left, c]) {
@@ -22,7 +29,7 @@ function operands([op, , left, c]) {
  * after it would check. Checking the copy then stops the same programs.
  */
 function checkCopies(fn, reps, arity, constants, excluded) {
-	const code = fn.instructions, uses = new Map(), definitions = new Map();
+	const code = fn.instructions, uses = new Map(), definitions = new Map(), checks = new Set();
 	for (const [pc, instruction] of code.entries()) {
 		const typed = operands(instruction), rep = scalarRep(instruction[3] & 255);
 		const shift = typed.length === 1 && instruction[3] >>> 16;
@@ -34,13 +41,13 @@ function checkCopies(fn, reps, arity, constants, excluded) {
 			definitions.set(register, [...definitions.get(register) ?? [], pc]);
 	}
 	// Follow the one path from the copy to its first reader. Nothing with an
-	// effect may run in between.
+	// effect may run in between, and nothing that can stop the program first.
 	const reaches = (pc, register) => {
 		for (let at = pc + 1, steps = 0; at < code.length && steps < PATH_LIMIT; steps++) {
 			const instruction = code[at], [op, , , target] = instruction;
 			if (reads(instruction).includes(register)) return true;
 			if (op === OP.JUMP) { at = target; continue; }
-			if (!PLAIN.has(op) || writes(instruction).includes(register)) return false;
+			if (!checks.has(at) && (!PLAIN.has(op) || !total(instruction)) || writes(instruction).includes(register)) return false;
 			at++;
 		}
 		return false;
@@ -55,7 +62,10 @@ function checkCopies(fn, reps, arity, constants, excluded) {
 		});
 		if (!open.length || !open.every(pc => code[pc][0] === OP.MOVE && !code[pc][3] && reps[code[pc][2]] === REP.DYN &&
 			reaches(pc, register))) continue;
-		for (const pc of open) code[pc] = [OP.UNBOX, register, code[pc][2], want];
+		for (const pc of open) {
+			code[pc] = [OP.UNBOX, register, code[pc][2], want];
+			checks.add(pc);
+		}
 		reps[register] = want;
 		changed = true;
 	}

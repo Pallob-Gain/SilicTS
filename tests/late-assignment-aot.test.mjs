@@ -45,3 +45,30 @@ test('a variable without a first value has the type of its assignments', { timeo
 	assert.equal(checks('pick'), 1);
 	return compareTyped(t, source, ['yesno 60 -9 1.5 0', 'undefined 3 6', '507'], () => {});
 });
+
+// Each of these variables needs a register of its own until the end.
+test('dropping an unread first value needs no register', () => {
+	const names = Array.from({ length: 249 }, (_, i) => 'x' + i), all = value => names.map((name, i) => `${name} = ${value(i)};`).join(' ');
+	compileSourceArtifact(`function f(c: boolean): string { ${names.map(name => `let ${name}: i32;`).join(' ')}
+		if (c) { ${all(i => i)} } else { ${all(i => -i)} } let s = ''; ${names.map(name => `s += ${name};`).join(' ')} return s; }
+		console.log(f(true), f(false));`, { fileName: 'wide.ts' });
+});
+
+// A closure can read a variable before its first assignment. The check of that
+// value reports a violation of its type, at the same place in every build.
+test('a number that is read too early stops the program in front of the operation', { timeout: 300000 }, t => compareTyped(t, `
+	function early(): i32 { let z: i32; const f = (): i32 => { console.log('in'); return z + 1; }; const g = f(); z = 3; return g + z; }
+	console.log(early());
+`, ['in'], () => {}, 'panic: typed violation'));
+
+// The division between the copy and its reader still fails first.
+test('the check of a copy does not pass an operation that can fail', { timeout: 300000 }, t => compareTyped(t, `
+	function early(k: i32, d: i32): i32 {
+		let z: i32;
+		const f = (): i32 => { let y: i32 = 1; if (k > 2) { y = z; y = y + 10 / d; } return y; };
+		if (k > 3) z = 3;
+		const g = f(); z = 4; return g + z;
+	}
+	console.log(early(5, 1));
+	console.log(early(3, 0));
+`, ['17'], () => {}, 'primitive integer division by zero'));
