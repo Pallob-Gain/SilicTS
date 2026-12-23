@@ -3,7 +3,7 @@ import ts from 'typescript';
 import { contextualType } from './contextual-types.mjs';
 import { mixedBigIntOrder } from './bigint-comparisons.mjs';
 import { numericRepresentation } from './numeric-representation.mjs';
-import { SoundTypes } from './sound-types.mjs';
+import { DISJOINT, SoundTypes } from './sound-types.mjs';
 import { machineExpressions } from './numeric-expressions.mjs';
 import { withNumericConstructors } from './numeric-constructors.mjs';
 import { inferConstantBindings } from './numeric-assignment.mjs';
@@ -95,7 +95,7 @@ class SoundValidator {
 		this.narrowing = new NarrowingCheck(this);
 	}
 	error(node, code, message) {
-		if (!node) return;
+		if (!node || message.includes(DISJOINT) && this.isReported(node)) return;
 		const file = node.getSourceFile(), start = node.getStart(file), key = file.fileName + ':' + start + ':' + code + ':' + message;
 		if (this.reported.has(key)) return;
 		this.reported.add(key);
@@ -117,6 +117,11 @@ class SoundValidator {
 		}
 		const issue = this.types.assignable(source, target);
 		if (issue) this.error(at, SOUND_CODES.assignment, (message ? message + ': ' : '') + issue);
+	}
+	// The numeric checker names the joined value that has another number type.
+	// Its error stops the build. Do not repeat it for the expression around it.
+	isReported(node) {
+		return !!this.options.machineReport?.mixed?.some(value => !!ts.findAncestor(value, item => item === node));
 	}
 	typeAt(node) {
 		if (this.numericDestinations?.has(node)) return this.types.type(this.checker.getNumberType());

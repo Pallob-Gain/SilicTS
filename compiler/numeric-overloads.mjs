@@ -360,7 +360,7 @@ export function resolveNumericSignature(node, signature, tools) {
 			container(type, actual, arg, type, new Set());
 		}
 	}
-	const returned = decl.type && nonNull(checker.getTypeFromTypeNode(decl.type));
+	const template = resultTemplate(checker, decl), returned = template && nonNull(template);
 	function bind(paramType, slot, kind) {
 		constraint(slot.param, kind, slot.explicit ?? node, tools);
 		for (const arg of slot.values) result.destinations.set(arg, kind);
@@ -420,7 +420,10 @@ export function resolveNumericSignature(node, signature, tools) {
 }
 
 export function writtenCollection(node, name, tools) {
-	const context = writtenContext(node, tools);
+	return collectionOf(writtenContext(node, tools), name, tools);
+}
+
+function collectionOf(context, name, tools) {
 	return context && (context.isUnion() ? context.types : [context]).find(type =>
 		[name, 'Readonly' + name].some(item => tools.builtins?.isType(type, item)));
 }
@@ -442,19 +445,43 @@ function writtenContext(node, tools) {
 	return placeContext(node, tools) ?? writtenBeside(node, tools);
 }
 
+// Whether a written type names the numbers of a value. This can be the type of
+// the list, record or collection that the program reads the value from.
+function isWritten(value, tools, seen = new Set()) {
+	const { checker } = tools, reads = source => isWritten(source, tools, seen);
+	const isDeclared = decl => {
+		if (decl.type || seen.has(decl)) return !!decl.type;
+		seen.add(decl);
+		if (ts.isBindingElement(decl)) return !decl.initializer && isDeclared(decl.parent.parent);
+		if (ts.isShorthandPropertyAssignment(decl)) decl = checker.getShorthandAssignmentValueSymbol(decl)?.valueDeclaration ?? decl;
+		if (decl.type) return true;
+		const loop = ts.isVariableDeclaration(decl) && ts.isForOfStatement(decl.parent.parent) && decl.parent.parent;
+		return loop ? reads(loop.expression) : decl.initializer ? reads(decl.initializer) : ts.isParameter(decl) && receivesElement(decl);
+	};
+	// The x of list.map(x => ...) is an element of the list.
+	const receivesElement = ({ parent: fn, name }) => {
+		const call = fn.parent, method = ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression) && call.expression;
+		const declaration = method && checker.getResolvedSignature(call)?.declaration, type = declaration?.parameters?.[call.arguments.indexOf(fn)]?.type;
+		const slot = type && ts.isFunctionTypeNode(type) && type.parameters.filter(item => item.name.text !== 'this')[fn.parameters.findIndex(item => item.name === name)]?.type;
+		// reduce<U> gives its first parameter the type of another value.
+		return !!slot && ts.isTypeReferenceNode(slot) && !declaration.typeParameters?.some(item => item.name.text === slot.typeName.text) && reads(method.expression);
+	};
+	value = ts.skipOuterExpressions(value, ts.OuterExpressionKinds.Parentheses | ts.OuterExpressionKinds.NonNullAssertions);
+	if (ts.isCallExpression(value) || ts.isNewExpression(value)) {
+		if (value.typeArguments) return true;
+		const { type, typeParameters } = checker.getResolvedSignature(value)?.declaration ?? {}, { expression } = value;
+		return !!type && !typeParameters && (ts.isIdentifier(expression) || ts.isPropertyAccessExpression(expression) && reads(expression.expression));
+	}
+	if (ts.isElementAccessExpression(value)) return reads(value.expression);
+	const decl = tools.symbolOf(value)?.valueDeclaration;
+	return !!decl && isDeclared(decl);
+}
+
 // The values beside a new container are the other arms of ready ? a : b, the
 // other elements of [a, b] and the other results of a function. The path of
 // { totals: new Map() } leads to the same slot in each of them.
 function writtenBeside(node, tools) {
 	const { checker, alternatives } = tools;
-	const isWritten = value => {
-		if (ts.isCallExpression(value) || ts.isNewExpression(value)) {
-			if (value.typeArguments) return true;
-			const { type, typeParameters } = checker.getResolvedSignature(value)?.declaration ?? {};
-			return type && !typeParameters && ts.isIdentifier(value.expression);
-		}
-		return !!tools.symbolOf(value)?.valueDeclaration?.type;
-	};
 	function find(value, path) {
 		if (ts.isSpreadElement(value)) return find(value.expression, ['*', ...path]);
 		for (const arm of alternatives(value)) {
@@ -464,7 +491,7 @@ function writtenBeside(node, tools) {
 				const slot = ts.isArrayLiteralExpression(arm) ? !arm.elements.some(ts.isSpreadElement) && arm.elements[key] :
 					arm.properties.find(item => ts.isPropertyAssignment(item) && item.name.text === key)?.initializer;
 				found = slot && find(slot, rest);
-			} else if (arm !== node && isWritten(arm)) found = slotAt(checker.getTypeAtLocation(arm), JSON.stringify(path), checker);
+			} else if (arm !== node && isWritten(arm, tools)) found = slotAt(checker.getTypeAtLocation(arm), JSON.stringify(path), checker);
 			if (found) return found;
 		}
 	}
@@ -485,7 +512,7 @@ function writtenBeside(node, tools) {
 		else if (ts.isReturnStatement(parent) || ts.isArrowFunction(parent)) {
 			values = numericReturns(ts.findAncestor(parent, ts.isFunctionLike).body);
 			last = true;
-		} else if (!ts.isParenthesizedExpression(parent) && !ts.isObjectLiteralExpression(parent)) return;
+		} else if (!ts.isParenthesizedExpression(parent) && !ts.isNonNullExpression(parent) && !ts.isObjectLiteralExpression(parent)) return;
 		for (const value of values) {
 			const found = value !== at && find(value, path);
 			if (found) return found;
@@ -505,22 +532,64 @@ function isChoice(node, operand) {
 // context of a generic call can come from the collection itself.
 function placeContext(node, tools) {
 	const { checker, contextOf } = tools;
-	const type = contextOf(node);
+	const type = contextOf(node), path = [];
 	if (!type) return;
 	for (;;) {
 		const { parent } = node;
-		if (ts.isParenthesizedExpression(parent) || ts.isArrayLiteralExpression(parent) || ts.isObjectLiteralExpression(parent) ||
-			ts.isPropertyAssignment(parent) || ts.isConditionalExpression(parent) && parent.condition !== node ||
+		if (ts.isArrayLiteralExpression(parent)) path.unshift(parent.elements.indexOf(node));
+		else if (ts.isPropertyAssignment(parent)) path.unshift(parent.name.text);
+		if (ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent) || ts.isArrayLiteralExpression(parent) ||
+			ts.isObjectLiteralExpression(parent) || ts.isPropertyAssignment(parent) || ts.isConditionalExpression(parent) && parent.condition !== node ||
 			isChoice(parent, node)) node = parent;
 		else if (ts.isVariableDeclaration(parent) || ts.isPropertyDeclaration(parent) || ts.isParameter(parent) ||
 			ts.isAsExpression(parent) || ts.isSatisfiesExpression(parent)) return parent.type && !ts.isConstTypeReference(parent.type) ? type : undefined;
 		else if (ts.isReturnStatement(parent) || ts.isArrowFunction(parent))
 			return ts.findAncestor(parent, ts.isFunctionLike)?.type && type;
-		else if (ts.isCallExpression(parent) || ts.isNewExpression(parent))
-			return parent.typeArguments || !checker.getResolvedSignature(parent)?.declaration?.typeParameters ||
-				['Map', 'Set'].some(name => ts.isNewExpression(parent) && writtenCollection(parent, name, tools)) ? type : undefined;
+		else if (ts.isCallExpression(parent) || ts.isNewExpression(parent)) {
+			if (parent.typeArguments) return type;
+			// Walk outwards once. Nested calls would repeat a second walk at every level.
+			const written = writtenContext(parent, tools);
+			return ts.isNewExpression(parent) && ['Map', 'Set'].some(name => collectionOf(written, name, tools)) ? type :
+				writtenArgument(parent, node, type, path, written, tools);
+		}
 		else return ts.isBinaryExpression(parent) && parent.right === node ? type : undefined;
 	}
+}
+
+// The type of a part of an argument, if the source wrote it. T of new Box(item)
+// and wrap(item) comes from the argument, unless const box: Box<f64> declares
+// the result.
+function writtenArgument(call, arg, type, path, written, tools) {
+	const { checker } = tools, { declaration } = checker.getResolvedSignature(call) ?? {};
+	if (!declaration) return type;
+	const template = ts.isNewExpression(call) ? checker.getTypeAtLocation(call.expression).getConstructSignatures().find(item => item.declaration === declaration) :
+		checker.getSignatureFromDeclaration(declaration);
+	if (!template?.typeParameters) return type;
+	const parts = type => (type &&= nonNull(type))?.isUnion() ? type.types : [type], isPromise = type => tools.builtins?.isType(type, 'Promise');
+	// An argument of (...values: T[]) is one T. An argument of (...values: T)
+	// is only a part of T, so it says nothing about the others.
+	const formsOf = value => {
+		const last = template.parameters.length - 1, at = Math.min(call.arguments.indexOf(value), last);
+		const slot = template.parameters[at], type = slot && checker.getTypeOfSymbolAtLocation(slot, call);
+		if (at < last || !slot?.valueDeclaration?.dotDotDotToken) return parts(type);
+		return checker.isArrayType(type) ? parts(checker.getTypeArguments(type)[0]) : [];
+	};
+	const match = (item, forms, actual) => forms.map(form => matchParameter(item, form, actual ?? form, call, checker)).find(Boolean);
+	const forms = formsOf(arg);
+	if (!forms.length) return;
+	const used = template.typeParameters.filter(item => !forms[0] || match(item, forms));
+	if (!used.length) return type;
+	const [result] = parts(template.getReturnType());
+	const given = used.map(item => {
+		// return Promise.resolve(value) in an async function has the value's type.
+		const found = written && parts(written).map(type => match(item, [isPromise(result) && !isPromise(type) ? checker.getTypeArguments(result)[0] : result], type)).find(Boolean);
+		// two(list, new Set([5])) takes T from a declared list.
+		return found ?? call.arguments.filter(other => other !== arg && !ts.isSpreadElement(other) && isWritten(other, tools))
+			.map(other => match(item, formsOf(other), nonNull(checker.getTypeAtLocation(other)))).find(Boolean);
+	});
+	if (!given.every(Boolean)) return;
+	const whole = used.findIndex(item => forms.includes(item));
+	return whole < 0 ? type : path.reduce((type, key) => type && slotAt(type, JSON.stringify([key]), checker), given[whole]);
 }
 
 // The part of actual that stands where formal names the type parameter.
@@ -586,6 +655,12 @@ function writtenParameter(parameter, node, tools) {
 		const found = matchParameter(parameter, isPromise(formal) && !isPromise(type) ? checker.getTypeArguments(formal)[0] : formal, type, node, checker);
 		if (found) return found;
 	}
+}
+
+// The declared or inferred result of a function, with its type parameters.
+export function resultTemplate(checker, decl) {
+	if (decl.type) return checker.getTypeFromTypeNode(decl.type);
+	return ts.isFunctionLike(decl) && decl.body && !ts.isConstructorDeclaration(decl) ? checker.getSignatureFromDeclaration(decl).getReturnType() : undefined;
 }
 
 // The declaration that list[0].items starts from.
@@ -664,7 +739,7 @@ function slotAt(type, path, checker) {
 		type &&= checker.getNonNullableType(type);
 		if (!type || type.isUnion()) return;
 		if (key === '*' || typeof key === 'number') return checker.isTupleType(type) || checker.isArrayType(type)
-			? checker.getTypeArguments(type)[key === '*' ? 0 : key] : undefined;
+			? checker.getTypeArguments(type)[key === '*' || checker.isArrayType(type) ? 0 : key] : undefined;
 		const field = type.getProperty(key);
 		return field && checker.getTypeOfSymbol(field);
 	}, type);
@@ -741,6 +816,8 @@ function projectResult(node, signature, slots, exact, { checker, annotated, poin
 			...type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type) : [], ...type.aliasTypeArguments ?? [],
 			...type.flags & ts.TypeFlags.Conditional ? [type.checkType] : [],
 			...type.objectFlags & ts.ObjectFlags.Anonymous ? type.getProperties().map(field => checker.getTypeOfSymbol(field)) : [],
+			// { get: () => value } returns T later, and { on: use => use(value) } passes it.
+			...type.getCallSignatures().flatMap(item => [item.getReturnType(), ...item.parameters.map(field => checker.getTypeOfSymbol(field))]),
 		]).some(item => mentions(item, parameter));
 	const inferred = checker.getTypeArgumentsForResolvedSignature(signature), names = projected?.names ?? new Map();
 	const erased = [...exact].find(([parameter, kind]) => {

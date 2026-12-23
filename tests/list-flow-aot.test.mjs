@@ -219,6 +219,25 @@ let total: i32 = 0; held.forEach(x => { total += x; }); console.log(held.length,
 test('array callbacks skip the holes that a map leaves', { timeout: 300_000 }, t =>
 	compareTyped(t, holes, nodeLogs(holes), () => {}));
 
+// Without a compact receiver, a named predicate runs in a library function.
+// Its result is an ordinary list, whatever the program does with it later.
+test('a filter that a library function runs returns an ordinary list', { timeout: 300_000 }, t => compareTyped(t, {
+	source: `
+		import { tail } from './tail.js';
+		function big(e: int): boolean { return e > 1; }
+		class Limit { constructor(readonly min: int) {} keep = (e: int): boolean => e > this.min; of(d: int[]): int[] { const k = d.slice().filter(this.keep); k.push(8); return k; } }
+		function kept(d: int[], keep: (e: int) => boolean): string { const k = d.filter(keep); k.push(9); for (const x of k) sum += x; return k.length + ' ' + k[1] + ' ' + k.at(-1) + ' ' + k.pop(); }
+		const d: int[] = [1, 3, 2]; let sum: int = 0;
+		const copied = d.slice().filter(big), joined = d.concat([]).filter(big).filter(x => x > 2), shown = d.filter(big);
+		copied.push(3); joined.push(5); shown.push(7);
+		console.log(JSON.stringify(d), copied.length, joined.length, joined[1], shown.length, shown[0] + shown[2]);
+		console.log(kept(d, big), kept([4, 5], x => x > 4), sum, new Limit(2).of(d).length, tail([1.5, 3, 0.25], 1));
+		let again = d.slice(); for (let i = 0; i < 2; i++) again = again.filter(big); again.push(4);
+		console.log(again.join(), again.map(x => x * 2)[2], again.filter(x => x > 3).length);
+	`,
+	files: { 'tail.js': '/** @param {number[]} d @param {int} n */ export function tail(d, n) { const l = d.slice(), k = l.filter(e => e > n); k.push(0.5); return k.length + k[2]; }' },
+}, ['[1,3,2] 3 2 5 3 10', '3 2 9 9 2 9 9 9 28 2 3.5', '3,2,4 8 1'], () => {}));
+
 test('only an array that can have a hole is tested for one', () => {
 	const tests = source => value(operations(source), VALUE.HAS);
 	const each = 'let n: i32 = 0; w.forEach(x => { n++; }); console.log(n);';

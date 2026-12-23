@@ -27,6 +27,8 @@ function keepsLiteral(node) {
 const stores = new Set([ts.SyntaxKind.EqualsToken, ts.SyntaxKind.BarBarEqualsToken, ts.SyntaxKind.AmpersandAmpersandEqualsToken, ts.SyntaxKind.QuestionQuestionEqualsToken]);
 const normalPath = path => resolve(path).replace(/\\/g, '/').toLowerCase();
 
+export const DISJOINT = 'native numeric kinds are disjoint: ';
+
 export class SoundTypes {
 	constructor(checker, options = {}) {
 		this.checker = checker;
@@ -908,7 +910,7 @@ export class SoundTypes {
 			// Every value of an enum is a value of its machine type, but not conversely.
 			const [from, to] = [source, target].map(part => part.kind === 'native' ? part : this.stored(part, this.machine?.enumWidth?.(part.type) ?? 'f64'));
 			if (from.kind === to.kind && from.name === to.name && (!to.enumeration || from.enumeration === to.enumeration)) return;
-			return path + 'native numeric kinds are disjoint: ' + this.label(source) + ' cannot become ' + this.label(target) + '; use an explicit numeric conversion';
+			return path + DISJOINT + this.label(source) + ' cannot become ' + this.label(target) + '; use an explicit numeric conversion';
 		}
 		if (source.kind === 'void' || target.kind === 'void') {
 			if (source.kind === target.kind || target.kind === 'void' && source.kind === 'undefined') return;

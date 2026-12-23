@@ -1,6 +1,6 @@
 // SilicTS number view of plain JavaScript sources. Project license not selected.
 import ts from 'typescript';
-import { eachValue, fits, pairLiterals } from './literal-types.mjs';
+import { eachValue, fits, isNumber, pairLiterals } from './literal-types.mjs';
 
 // A JavaScript program knows one numeric type. Its reads of machine values
 // (a string length, a typed array element, a TypeScript result) become f64
@@ -264,10 +264,9 @@ function scan(file, checker) {
 		if (context && !(context.flags & T.Any)) return;
 		pairLiterals(node, checker, (literal, type) => {
 			if (!storesMachine(checker, type)) return false;
-			const text = fits(literal, type, checker) && storedType(checker, type), problem = eachValue(literal, type, checker, (item, slot) => {
-				const isNumber = checker.isTypeAssignableTo(checker.getNonNullableType(checker.getTypeAtLocation(item)), checker.getNumberType());
-				return isBranded(slot) && isNumber && !holdsExactly(item, slot.aliasSymbol?.name) && { item, kind: slot.aliasSymbol?.name };
-			});
+			const text = fits(literal, type, checker) && storedType(checker, type), problem = eachValue(literal, type, checker, (item, slot) =>
+				isBranded(slot) && isNumber(checker, checker.getTypeAtLocation(item)) && !holdsExactly(item, slot.aliasSymbol?.name) &&
+				{ item, kind: slot.aliasSymbol?.name });
 			if (problem) {
 				let { item } = problem;
 				while (casts.has(item)) item = item.expression;
@@ -533,7 +532,9 @@ export function scriptProgram(program, options, host) {
 	if (!files.length) return program;
 	const parts = ['reads', 'shadows', 'fields', 'fieldTypes', 'uses', 'errors', 'types', 'steps'];
 	const plans = new Map(files.map(file => [file, Object.fromEntries([...parts, 'literals', 'misfits'].map(part => [part, new Map()]))]));
-	for (let round = 0; round < 32; round++) {
+	// A round without a new plan returns the program. Every other round adds
+	// one, and only a new literal clears plans, so the rounds end.
+	for (;;) {
 		const checker = program.getTypeChecker(), found = new Map(files.map(file => [file, scan(program.getSourceFile(file), checker)]));
 		const add = (...parts) => files.flatMap(file => parts.flatMap(part => [...found.get(file)[part]].map(item => {
 			const [node, text] = Array.isArray(item) ? item : [item, true], plan = plans.get(file)[part];
@@ -553,5 +554,4 @@ export function scriptProgram(program, options, host) {
 				: previous.getSourceFile(name) ?? host.getSourceFile(name, ...rest),
 		}, previous);
 	}
-	return program;
 }

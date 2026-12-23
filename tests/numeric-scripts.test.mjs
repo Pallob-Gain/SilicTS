@@ -407,6 +407,15 @@ const modules = [
 			"f(new Map<string, int>([['a', 5]]), new Set<int>([5]))"],
 		[B + 'function f(b) { const s = new Set([b.length]), t = new Set([[0.5, b.length].length, [b.length, 1][0]]), m = new Map([[1, [0.5, b.length, 3].length]]); let n = s.size; for (const x of t) n += x / 4; for (const [, x] of m) n += x / 8; return n; }',
 			'f(new Uint8Array(3))'],
+		// The lists and records in the entries keep the type of their source.
+		['/** @param {Map<int, int[]>} m @param {int[]} p */ export function f(m, p) { const c = new Map([...m, [0.5, [3]], [7, p]]), d = new Map([...m.entries(), [8, [m.size]]]); let s = ""; for (const v of c.values()) s += v[0] / 2 + " "; d.forEach((v, k) => { s += k / 2 + v[0] / 4 + " "; }); return s + [...c].map(([k, v]) => k + v[0] / 2).join(); }',
+			'f(new Map<int, int[]>([[5, [1, 2]]]), [9])'],
+		['/** @param {Map<string, int[]>} m @param {int[]} p */ export function f(m, p) { const c = new Map([...m, ["b", [3]]]), d = new Map([["a", p], ["b", [5]]]); let s = ""; for (const l of [...c.values(), ...d.values()]) s += l[0] / 2 + " "; return s; }',
+			"f(new Map<string, int[]>([['a', [1, 2]]]), [7])"],
+		['/** @param {Map<int, { a: { n: int[] } }>} m @param {int[]} p */ export function f(m, p) { const c = new Map([...m, [7, { a: { n: [2] } }], [0.5, { a: { n: p } }]]); let s = ""; for (const v of c.values()) s += v.a.n[0] / 2 + " "; return s; }',
+			'f(new Map<int, { a: { n: int[] } }>([[5, { a: { n: [5] } }]]), [6])'],
+		['/** @param {Set<int[]>} r @param {Set<{ x: u8 }>} o */ export function f(r, o) { const c = new Set([...r, [3]]), d = new Set([...o, { x: 7 }]), e = new Set([/** @type {int[]} */ ([5])]); let s = ""; for (const l of [...c, ...e]) s += l[0] / 2 + " "; for (const l of d) s += l.x / 2 + " "; return s + d.size; }',
+			'f(new Set<int[]>([[1, 2]]), new Set<{ x: u8 }>([{ x: 5 }]))'],
 	]],
 ];
 
@@ -521,6 +530,9 @@ test('a JavaScript literal beside a declared container holds only numbers of its
 		'let a = o.a; a /= 2; const { b = { a } } = o; return b.a;', 'const b = o.b ?? { a: 5000000000 }; return b.a;'])
 		assert.throws(() => compileSource(main, lib(body)), /The value beside this literal stores i32, which cannot hold every number/, body);
 	compileSource(main, lib('const b = o.b ??\n/** @type {{ a: int }} */ ({ a: x }); return b.a;'));
+	// A missing value is not a number that the slot has to hold.
+	compileSource("import { f } from './lib.js'; console.log(String(f({})));", { fileName: 'main.ts', files: {
+		'lib.js': '/** @param {{ b?: { c?: int | null } }} o */ export function f(o) { const b = o.b ?? { c: undefined }, d = o.b ?? { c: null }; return b.c === d.c; }' } });
 });
 
 test('a script cannot read two declared containers of different types as one', () => {
@@ -532,6 +544,18 @@ test('a script cannot read two declared containers of different types as one', (
 		'const o = { x: a }; const { x = d } = on ? {} : o; return x[0] / 2;',
 	]) assert.throws(() => compileSource("import { f } from './lib.js'; console.log(String(f([1], [0.5], true)));", { fileName: 'main.ts', files: {
 		'lib.js': '/** @param {int[]} a @param {number[]} d @param {boolean} on */ export function f(a, d, on) { ' + body + ' }' } }), /The alternatives store different numeric types/, body);
+});
+
+test('a script cannot copy two declared containers of different types into one collection', () => {
+	const collections = '/** @param {Map<int, int[]>} m @param {Map<int, f32[]>} n @param {Map<int, Set<int>>} s @param {number[]} d @param {boolean} on */';
+	for (const [body, message = /The alternatives store different numeric types/] of [
+		['const c = new Map([...m, ...n]); return (c.get(7) ?? d)[0] / 2;'],
+		['const c = new Map([...m, [7, d]]); return (c.get(7) ?? d)[0] / 2;'],
+		['const c = new Map([...m, [7, [on ? m.get(5) ?? [] : d]]]); return c.size;', /./],
+		['const c = new Map([...s, [7, new Set([3])]]); return c.size;'],
+		['const c = new Map([...m, [7, [0.5]]]); return c.size;', /The value beside this literal stores i32, which cannot hold every number/],
+	]) assert.throws(() => compileSource("import { f } from './lib.js'; console.log(String(f(new Map<int, int[]>([[5, [1]]]), new Map<int, f32[]>([[7, [0.5]]]), new Map<int, Set<int>>(), [0.5], true)));",
+		{ fileName: 'main.ts', files: { 'lib.js': collections + ' export function f(m, n, s, d, on) { ' + body + ' }' } }), message, body);
 });
 
 test('a JavaScript constructor creates its fields in one order', () => {
@@ -547,6 +571,16 @@ test('a JavaScript copy of an inferred TypeScript collection can store a fractio
 		'copy.js': 'import { list, map, set } from "./data.js"; export function f() { const a = new Set(list), b = new Map(map), c = new Set(set); a.add(0.5); b.set(0.5, 0.25); c.add(0.5); return [[...a].join(), [...b].join(), [...c].join()].join(" "); }',
 	},
 }, ['1,2,0.5 1,2,0.5,0.25 1,2,0.5'], () => {}));
+
+// Each literal of the chain gets its type from the one before it, so planning
+// needs a round for every link. The other function must not lose its fraction.
+test('a long chain of JavaScript literals leaves every number of the module planned', async t => {
+	const links = Array.from({ length: 24 }, (_, i) => `const a${i + 1} = on ? a${i} : { x: ${i} };`).join(' ');
+	const app = program([[`/** @param {{ x: int }} o @param {boolean} on */ export function f(o, on) { const a0 = o; ${links} return a24.x / 2; }
+/** @param {string} s */ export function g(s) { let n = s.length; if (n) n = 0.5; const l = [s.length]; l.push(0.25); return n + l[1]; }`,
+	"f({ x: 5 }, true) + ' ' + f({ x: 5 }, false) + ' ' + g('abc')"]]);
+	return compareTyped(t, app, await inNode(t, app), () => {});
+});
 
 const integral = 'primitive integer conversion requires a finite integral value';
 for (const [name, type, value, use, trap] of [
