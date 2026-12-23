@@ -36,13 +36,16 @@ a fix pass before it merges into `dev_claude`.
 | `claude/ng-lists`, `claude/ng-fields` | NG2, NG6, NG7 | In `claude/ng-strings`: lists as parameters, class fields and shared variables. Review and fixes open |
 | `claude/ng-language` | N1 | In `claude/ng-strings`: JavaScript numbers, Map entries, mixed unions, numeric SSR children. Fixes open |
 | `claude/ng-patterns` | N1 | In `claude/ng-strings`: exact kinds of literals and destructured built-in values. Fixes open |
+| `claude/ng-rows` | NG2, NG7 | In `claude/ng-strings`: lists of records, `push`, `splice` without a count |
 | `claude/ng-strings` | NG5, NG7 | The combined tree. It adds short string searches and the in-place check of untyped numbers. It merges into `claude/integrate`, then `dev_claude` |
 
 **Ordinary code was slow.** The pinned suites keep every list and object inside one
 function. There the compiler proves the most. In the board simulator the same loops
 cost 50 to 500 times more when a list is a parameter, state is a class field or a
 variable is shared by a module: 4,535 cycles per element for `for (const x of list)`
-against 8 in the suite. The last branches above close this gap.
+against 8 in the suite. The last branches above close most of this gap: the geometric
+mean of 33 such loops falls to 0.094 of the earlier value
+([table](changes.md#ordinary-code-in-the-board-simulator-2026-12-22)).
 `examples/benchmark/functions.ts` with its C++ port measures it on the board.
 
 The old-format inventory is the local file `out/claude/analysis/old-formats.json`. Board

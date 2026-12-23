@@ -359,6 +359,34 @@ checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
   All 2^32 inputs were compared for both functions. The bits are equal, and
   0.8 percent of the inputs next to a rounding boundary still use the library.
 
+### Ordinary code in the board simulator (2026-12-22)
+
+The simulator runs the real firmware instructions with a model of the pipeline
+and both caches. The values are cycles per element after the first round. They
+are not board measurements. The first tree is `82ac98c3a`.
+
+| Loop | Before | After |
+|---|---:|---:|
+| `for (const x of list)`, list is a parameter | 4,535 | 39 |
+| `list.forEach(x => ...)` | 7,884 | 40 |
+| `list.filter(...)` | 8,641 | 285 |
+| loop over records with two number fields | 5,894 | 319 |
+| loop over records with a text field | 5,808 | 618 |
+| a step of a controller class with number fields | 7,978 | 142 |
+| ring buffer class | 11,796 | 97 |
+| add to a module variable | 1,295 | 29 |
+| read each character of a text parameter | 4,428 | 114 |
+| `list.push(i)` | 1,197 | 411 |
+| list of numbers with missing values | 5,066 | 864 |
+| `map.get(text)` | 4,968 | 1,482 |
+| `split` and `parseInt` | 9,064 | 3,722 |
+| template text with two numbers | 1,789 | 1,649 |
+| `list.join` | 1,479 | 1,401 |
+
+Over all 33 loops the geometric mean is 0.094 of the first tree. No loop is
+slower. Loops that create or look up texts improved least. They still cost
+1,400 to 4,000 cycles per element.
+
 ### Second ES3C28P session of the merged tree (2026-12-22)
 
 The control is `a4177d444`, the candidate `d2f01e5a4`. The candidate meets 40
