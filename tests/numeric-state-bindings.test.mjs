@@ -105,5 +105,5 @@ test('a local conditional alias with the SDK spelling provides no numeric identi
 	assert.throws(() => compile('state<u8>(255)', undefined, '<Text>{read(count.value)}</Text>', `
 		type __silictsNumericValue<T>=T extends string?string:i32;
 		function read<T>(x:T):__silictsNumericValue<T>{throw new Error('no');}
-	`), /JSX property: native numeric kinds are disjoint: __silictsNumericValue<T> cannot become i32/);
+	`), /JSX property: conditional\/indexed generic types require a complete representation proof/);
 });
