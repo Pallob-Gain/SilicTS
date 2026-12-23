@@ -540,6 +540,37 @@ they lie on 42 cache lines, and each line costs about 290 cycles from flash.
 `Array.map` needs 10 cycles per element in its loop. Its 208 cold lines cost
 more than the loop over 256 elements. The eight-entry Map insert has 81 lines.
 
+### Map and Set growth on its own (2026-12-23)
+
+NG2 asked for a control that differs only in table growth. Two ES3C28P sessions
+compared the merged tree with the same tree without the growth change, once in
+each order. The extended suite takes 0.894 of the time in both. Without the Map
+and Set inserts its geometric mean is 1.007.
+
+| Case (µs per entry) | Without growth | With growth |
+|---|---:|---:|
+| `map-set-8`, empty table | 18.69 | 14.06 |
+| `map-set-64` | 4.24 | 2.48 |
+| `map-set-256` | 2.24 | 0.73 |
+| `set-add-64` | 0.88 | 0.80 |
+| `set-add-256` | 1.95 | 0.32 |
+| 1,024 new text keys | 96.3 | 13.7 |
+| 4,096 new text keys | 463.3 | 18.8 |
+| 4,096 new `f64` keys | 8.65 | 8.03 |
+
+A table of 64 keys that is cleared and filled again takes 2 to 6% longer, and
+larger ones the same. Two loops are slower in both orders: `set-for-of-64` by 2
+cycles per entry (6%) and `map-keys-next-8` by 0.4 µs (8%). Growth does not run
+in them, so this is probably code placement. All other cases stay within 4% or
+gain.
+Peak internal RAM falls for text keys (36.8 to 18.5 KB with 4,096 keys) and
+rises by at most 1 KB for 256 numbers. A table of 4,096 entries holds 11 to 18%
+more PSRAM. The accounting, control and ten-minute async probes passed. Growth
+stays, and NG2 is complete.
+
+The first run of this session stopped because the kit expected six instructions
+more from the PSRAM control probe. The interpreter agrees with the board.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and

@@ -79,3 +79,11 @@ and large inserts, iteration, class allocation, JSON and application timing
 as well as peak internal RAM, PSRAM placement, 2 MiB limits, fragmentation
 and long-running stability. Do not apply results from the archived pool
 runs to a new image.
+
+## Result of the final comparison (2026-12-23)
+
+Accepted. Two sessions on the ES3C28P compared the final tree with a control
+that omits only the growth change, in both orders. The extended suite takes
+0.894 of the time, text tables of 1,024 and 4,096 keys 0.14 and 0.04. Peak
+internal RAM is lower or within 1 KB. Large tables hold up to 18% more PSRAM.
+See [the measurements](../changes.md#map-and-set-growth-on-its-own-2026-12-23).

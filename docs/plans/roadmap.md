@@ -98,7 +98,7 @@ They do not represent a percentage of implementation completed.
 | Stage | Status and remaining work |
 | --- | --- |
 | NG1 | Accepted integer loop baseline. |
-| NG2 | Standard ESP-IDF heap retained with bounded table growth. Keep the final standalone memory and growth comparison open. |
+| NG2 | Standard ESP-IDF heap retained with bounded table growth. The [isolated comparison](changes.md#map-and-set-growth-on-its-own-2026-12-23) of 2026-12-23 accepts it. |
 | NG3 | Original limits passed. The four selected checks pass. Changing inputs and remaining linked dependencies still need review. |
 | NG4 | Steady ready waits improved. First and short waits slowed. All four selected async limits remain open. |
 | NG5 | Both fixed-string limits pass. Changing text, builders and formatting still need paired native comparisons. |

@@ -40,9 +40,14 @@ class Ring {
 }
 ```
 
-The constructor can compute a field from its parameters, for example `this.data = new Float32Array(size)` or `this.last = size - 1`. Each statement must assign one field of `this` once, and its value can use only parameters, literals, numeric operators, numeric conversions, `Math` and a new typed array. The values are computed where the object is created, after the arguments. An error still has the source position in the constructor. A constructor that reads other variables, calls a function or uses `this` in another way gives the object ordinary properties.
+The constructor can compute a field from its parameters, for example `this.data = new Float32Array(size)` or `this.last = size - 1`. Each statement must assign one field of `this` once, and its value can use only parameters, literals, numeric operators, numeric conversions, `Math`, a new container and a new object of another class. The values are computed where the object is created, after the arguments. An error still has the source position in the constructor. A constructor that reads other variables, calls a function or uses `this` in another way gives the object ordinary properties.
 
-An exported class has the same layout in every module that imports it by name. If a module also imports it through a namespace (`import * as`), its objects have ordinary properties. A class with derived classes also keeps ordinary property access in its own methods.
+An exported class has the same layout in every module that imports it by name. If a module also imports it through a namespace (`import * as`), its objects have ordinary properties. The objects of a class keep their direct fields in variables, lists, records, Maps, Sets, results and fields of other objects. A derived class can pass computed arguments to `super(...)`. The compiler looks at all objects that can meet in one place. These uses give the objects in that place ordinary property access:
+
+- `Object.keys`, `for...in`, `JSON.stringify`, an object pattern or a computed key
+- a plain object behind the same interface
+- a method that is read without a call, or a field that is replaced by a value of another kind
+- a class with `#private` members, a decorator or a constructor that does more than set fields
 
 The compiler checks all uses before removing a definition. An observable prototype, custom initialization, inheritance, decoration or an escaping instance can keep the class. A class that keeps its definition may still benefit from direct calls.
 
