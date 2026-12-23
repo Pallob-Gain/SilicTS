@@ -6,7 +6,7 @@ import { includesBigInt } from './bigint-comparisons.mjs';
 import { analyzeNumericRanges, numericAccessorNames } from './numeric-ranges.mjs';
 import { numericAdapter } from './numeric-adapters.mjs';
 import { createNumericConstantResolver } from './numeric-constants.mjs';
-import { admitsNumber, checkNumericConstraint, resolveNumericSignature, writtenCollection } from './numeric-overloads.mjs';
+import { admitsNumber, checkNumericConstraint, resolveNumericSignature, resultTemplate, writtenCollection } from './numeric-overloads.mjs';
 import { inferConstantBindings, integralExpression, numericReturns } from './numeric-assignment.mjs';
 import { alternatives, assigns, eachValue, fits, isFresh, isLiteral, pairLiterals } from './literal-types.mjs';
 import { freshWidths, isMixed, isProjected, joinWidths, projectedArgument } from './numeric-constructors.mjs';
@@ -361,6 +361,10 @@ export function machineExpressions(validator, declarations, options) {
 		if (own !== 'f64' || declarations?.length && declarations.every(item => item.type && !ts.isFunctionLike(item))) return own;
 		return inferredMember(member) ?? (js(node) ? undefined : slotWidth(ts.isExpressionNode(base) ? base : base.parent, checker.getNonNullableType(typeAt(base)), key));
 	}
+	// wrap(count).value of a function that returns { value: item } for a T.
+	function isGenericField(decl) {
+		return (ts.isPropertyAssignment(decl) || ts.isShorthandPropertyAssignment(decl)) && !js(decl) && isParameter(present(typeAt(decl.initializer ?? decl.name)));
+	}
 	// The checker widens f64 to TS number. Recover the declared member
 	// width for destructuring aliases and literal keys just as for obj.x.
 	// A widened, inferred property has no declaration type to authorize it.
@@ -371,7 +375,7 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		const member = checker.getPropertyOfType(checker.getNonNullableType(typeAt(base)), key);
 		const decl = member?.declarations?.find(ts.isGetAccessorDeclaration) ?? member?.valueDeclaration;
-		if (member && !decl) return derivedMember(base, key, node, member);
+		if (member && (!decl || isGenericField(decl))) return derivedMember(base, key, node, member);
 		// Literal indexing resolves the same accessor as dot syntax. Its
 		// inferred result (including f64) survives TypeScript's widening.
 		if (decl && ts.isGetAccessorDeclaration(decl)) return binding(decl);
@@ -390,8 +394,7 @@ export function machineExpressions(validator, declarations, options) {
 		node = unwrap(node);
 		if (!node || seen.has(node)) return;
 		seen.add(node);
-		const mentions = (t, depth = 0) => t === type || depth < 8 && (t.isUnionOrIntersection() ? t.types : typeArguments(t))
-			.some(item => mentions(item, depth + 1));
+		const mentions = t => contains(t, type);
 		const noted = annotation => annotation && mentions(checker.getTypeFromTypeNode(annotation)) ? 'f64' : undefined;
 		const from = next => slotWidth(next, type, key, seen);
 		const same = nodes => {
@@ -406,8 +409,12 @@ export function machineExpressions(validator, declarations, options) {
 				noted(node.type) ?? (ts.isSatisfiesExpression(node) ? from(node.expression) : undefined);
 		const arms = alternatives(node);
 		if (arms[0] !== node) return same(arms.filter(arm => !(typeAt(arm).flags & ts.TypeFlags.Nullable)));
+		if (ts.isObjectLiteralExpression(node)) return same(node.properties.map(field => field.initializer ?? field.expression ?? field.name)
+			.filter(value => mentions(typeAt(value))));
 		if (ts.isArrayLiteralExpression(node)) {
-			if (!checker.isTupleType(typeAt(node)) || node.elements.some(item => mentions(typeAt(item)))) return same(node.elements);
+			const inner = node.elements.filter(item => mentions(typeAt(item)));
+			if (solved && !inner.length && checker.isArrayType(type) && isSameType(typeAt(node), type)) return arrayElement(node);
+			if (inner.length || !checker.isTupleType(typeAt(node))) return same(inner.length ? inner : node.elements);
 			// The slots before the first spread have fixed positions.
 			const item = solved && !node.elements.slice(0, Number(key) + 1).some(ts.isSpreadElement) ? node.elements[key] : undefined;
 			if (!item) return;
@@ -437,19 +444,28 @@ export function machineExpressions(validator, declarations, options) {
 				if (!mapper || !ts.isArrowFunction(mapper) && !ts.isFunctionExpression(mapper)) return;
 				return noted(mapper.type) ?? same(numericReturns(mapper.body));
 			}
-			if (!decl?.type && decl?.body && !decl.typeParameters && !js(decl))
-				return type.flags & ts.TypeFlags.Number ? returns(decl) : same(numericReturns(decl.body));
+			const returned = decl?.type || !decl?.body || decl.typeParameters || js(decl) ? undefined :
+				type.flags & ts.TypeFlags.Number ? returns(decl) : same(numericReturns(decl.body));
+			if (returned) return returned;
 			const inputs = method === 'all' && decl?.parent?.name?.text === 'PromiseConstructor' &&
 				builtins?.isOwnedSource(decl.getSourceFile()) && node.arguments[0] && unwrap(node.arguments[0]);
 			if (inputs && solved && ts.isArrayLiteralExpression(inputs) && !inputs.elements.some(ts.isSpreadElement))
 				return settledWidth(inputs.elements[key], seen);
 			// The call was resolved again if a type argument had another width.
 			const exact = solved && decl?.typeParameters && exactCalls.get(node);
+			const [result, given] = solved && decl && !js(decl) && !builtins?.isOwnedSource(decl.getSourceFile()) &&
+				partOf(resultTemplate(checker, decl), typeAt(node), type) || [];
+			const slot = isParameter(result) ? result : result && slotOf(result, key);
+			if (isParameter(slot)) {
+				const own = decl.typeParameters?.findIndex(item => checker.getTypeAtLocation(item.name) === slot) ?? -1;
+				// both(): [B, A] of a class returns the exact numbers of its
+				// instance. If T is a tuple, other calls can store a tuple there.
+				if (own < 0 && slot !== result && slotOf(type, key)?.flags === ts.TypeFlags.Number) return 'f64';
+				if (exact?.[own]) return exact[own];
+				const passed = own < 0 || slot !== result ? undefined : passedWidth(node, decl, own, given, type, key, seen);
+				if (passed) return passed;
+			}
 			if (exact) {
-				const written = decl.type && checker.getNonNullableType(checker.getTypeFromTypeNode(decl.type)), field = written && checker.getPropertyOfType(written, key);
-				const slot = field && type === checker.getNonNullableType(typeAt(node)) && checker.getTypeOfSymbol(field);
-				const own = slot ? decl.typeParameters.findIndex(item => checker.getTypeAtLocation(item.name) === slot) : -1;
-				if (exact[own]) return exact[own];
 				const inferred = checker.getTypeArgumentsForResolvedSignature(checker.getResolvedSignature(node));
 				if (exact.every((width, i) => width || inferred?.[i] && !hidesNumber(inferred[i]))) return 'f64';
 			}
@@ -478,8 +494,66 @@ export function machineExpressions(validator, declarations, options) {
 			return noted(field?.valueDeclaration?.type) ?? from(node.parent.parent);
 		}
 		const decl = symbolOf(node)?.valueDeclaration;
-		if (access) return noted(decl?.type) ?? from(decl?.initializer) ?? (!decl || decl.type ? from(node.expression) : undefined);
+		if (access) return noted(decl?.type) ?? from(decl?.initializer) ?? (!decl || decl.type || ts.isObjectLiteralElement(decl) ? from(node.expression) : undefined);
 		return decl && (ts.isVariableDeclaration(decl) || ts.isParameter(decl) || ts.isBindingElement(decl)) ? from(decl) : undefined;
+	}
+	// If T is a list, tuple or record, a call returns a part of its arguments.
+	function passedWidth(node, decl, own, given, type, key, seen) {
+		const parameter = decl.typeParameters[own], parameters = decl.parameters.filter(item => !ts.isIdentifier(item.name) || item.name.text !== 'this');
+		const args = node.arguments ?? [], passed = new Set();
+		const uses = item => ts.isTypeReferenceNode(item) && symbolOf(item.typeName)?.declarations?.[0] === parameter || !!ts.forEachChild(item, uses);
+		if (args.some(ts.isSpreadElement)) return;
+		const [width, ...others] = args.flatMap((arg, i) => {
+			const formal = parameters[Math.min(i, parameters.length - 1)]?.type, value = symbolOf(arg) ?? arg, shown = typeAt(arg);
+			if (!formal || !uses(formal) || passed.has(value)) return [];
+			passed.add(value);
+			// The type of a new literal can differ from T in its numbers.
+			const part = contains(shown, type) ? type : checker.getTypeFromTypeNode(formal) === checker.getTypeAtLocation(parameter.name) ? partOf(shown, given, type)?.[0] : undefined;
+			return [part && slotWidth(arg, part, key, seen)];
+		});
+		return others.every(item => item === width) ? width : undefined;
+	}
+	function isParameter(type) {
+		return !!type && !!(type.flags & ts.TypeFlags.TypeParameter);
+	}
+	// The checker copies the type of a tuple literal.
+	function isSameType(a, b) {
+		return a === b || checker.isTupleType(a) && a.target === b.target && typeArguments(a).every((item, i) => item === typeArguments(b)[i]);
+	}
+	function contains(type, part, depth = 0, passed = new Set()) {
+		if (isSameType(type, part)) return true;
+		if (depth > 7 || passed.has(type)) return false;
+		passed.add(type);
+		const fields = type.objectFlags & ts.ObjectFlags.Anonymous ? type.getProperties().map(checker.getTypeOfSymbol) : [];
+		return [...type.isUnionOrIntersection() ? type.types : typeArguments(type), ...fields].some(item => contains(item, part, depth + 1, passed));
+	}
+	// The type that a slot of a list, tuple or record has, without null and undefined.
+	function slotOf(type, key) {
+		const field = checker.getPropertyOfType(type, String(key));
+		return present(checker.isArrayType(type) ? typeArguments(type)[0] : field && checker.getTypeOfSymbol(field));
+	}
+	// A type without null and undefined. The checker writes a present T as T & {}.
+	function present(type) {
+		if (!type?.isUnionOrIntersection()) return type;
+		const rest = type.types.filter(item => type.isUnion() ? !(item.flags & ts.TypeFlags.Nullable) : isParameter(item) || item.getProperties().length);
+		return rest.length === 1 ? present(rest[0]) : checker.getNonNullableType(type);
+	}
+	// The part of a type that stands where another type shows a part: [B, A]
+	// for the tuple in { pair: [f64, int] }, or T if T contains that tuple. The
+	// second result is what the other type shows there.
+	function partOf(type, shown, part, depth = 0) {
+		[type, shown] = [present(type), present(shown)];
+		if (!type || !shown || depth > 8) return;
+		if (isSameType(shown, part) || isParameter(type)) return contains(shown, part) ? [type, shown] : undefined;
+		const pairs = typeArguments(type).length && type.target === shown.target ? typeArguments(type).map((item, i) => [item, typeArguments(shown)[i]]) :
+			type.objectFlags & ts.ObjectFlags.Anonymous ? type.getProperties().map(field => [field, checker.getPropertyOfType(shown, field.name)]
+				.map(item => item && checker.getTypeOfSymbol(item))) : [];
+		// push() can add another T to a T[], and so can the methods of a class.
+		const isFixed = checker.isTupleType(type) || !typeArguments(type).length;
+		for (const [from, to] of pairs) {
+			const found = partOf(from, to, part, depth + 1);
+			if (found) return isFixed || !isParameter(found[0]) || part.flags & ts.TypeFlags.Number ? found : undefined;
+		}
 	}
 	// Whether TypeScript shows a number without its machine type somewhere in a type.
 	function hidesNumber(type, seen = new Set()) {
@@ -1237,7 +1311,7 @@ export function machineExpressions(validator, declarations, options) {
 					checker.getShorthandAssignmentValueSymbol(declaration)?.valueDeclaration?.name;
 				if (source && source !== node && ts.isExpression(source)) {
 					arrayKinds.set(node, undefined);
-					const width = arrayElement(source);
+					const width = arrayElement(source) ?? (solved ? slotWidth(node, checker.getNonNullableType(typeAt(node)), 0) : undefined);
 					arrayKinds.set(node, width);
 					return width;
 				}
@@ -1889,7 +1963,9 @@ export function machineExpressions(validator, declarations, options) {
 		if (reduction) return reduction;
 		if (inline && name === 'reduce' && args.length === 1 && contexts.has(arrayCallback))
 			return contexts.get(arrayCallback);
-		if (decl?.body && !decl.type && !js(decl)) return returns(decl);
+		// get() { return this.item; } of a Box<T> returns the exact type of its instance.
+		if (decl?.body && !decl.type && !js(decl)) return returns(decl) ?? (!decl.typeParameters && isParameter(present(resultTemplate(checker, decl))) ?
+			annotated(checker.getNonNullableType(signature.getReturnType())) : undefined);
 		if (decl && js(decl)) return returns(decl) ?? scriptWidth(signature.getReturnType());
 		return annotated(signature.getReturnType()) ?? (decl?.body && !namesParameter(decl.type, decl) ? literalKind(signature.getReturnType()) : undefined);
 	}
@@ -2066,7 +2142,7 @@ export function machineExpressions(validator, declarations, options) {
 			// A read of an accessor pair has the type of its getter, whichever
 			// of the two comes first.
 			const symbol = symbolOf(node), decl = symbol?.declarations?.find(ts.isGetAccessorDeclaration) ?? symbol?.valueDeclaration;
-			if (symbol && !decl && ts.isPropertyAccessExpression(node)) {
+			if (symbol && (!decl || isGenericField(decl)) && ts.isPropertyAccessExpression(node)) {
 				const width = derivedMember(node.expression, node.name.text, node, symbol);
 				if (width) return width;
 			}

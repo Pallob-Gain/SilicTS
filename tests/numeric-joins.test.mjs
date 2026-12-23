@@ -174,6 +174,22 @@ test('a new container takes the numeric type of the container beside it', t => c
 	run().catch((error: Error) => console.log(error.message));
 `, ['2 3.5 2 4 2.5 true 1.5', '2.5 2.5 2.5 2.5 2', '2.5 2.5', '2.5', '2.5', '2.5', '0.5 0.5 0.5 0.5 0.5', '0.5 0.5 0.5 0.5', '0.5', '0 0.5', '0.5 1.5'], () => {}));
 
+test('a new container keeps its own numbers as an argument of a constructor or a generic function', t => compareTyped(t, `
+	class Box<T> { constructor(readonly value: T) {} }
+	class Tagged<T> { constructor(readonly tag: T, readonly items: Set<f64>) {} }
+	function id<T>(x: T): T { return x; }
+	function put<T>(list: T[], x: T): T[] { list.push(x); return list; }
+	function tag<T>(x: T, items: Set<f64>): f64 { return sum(items); }
+	const sum = (s: Set<f64>): f64 => { let all: f64 = 0; for (const x of s) all += x / 2; return all; };
+	const whole = (s: Set<int>): int => { let all = 0; for (const x of s) all += x / 2; return all; };
+	console.log(whole(new Box(new Set([5])).value), whole(new Box(new Box(new Set([5]))).value.value), new Box(new Map([['a', 5]])).value.get('a')! / 2);
+	const int: Box<Set<int>> = new Box(new Set([5])), real: Box<Set<f64>> = new Box(new Set([5])), list: Box<Set<f64>[]> = new Box([new Set([5])]);
+	const own: Set<f64> = id(new Set([5])), sets: Set<f64>[] = [];
+	console.log(whole(int.value), sum(real.value), sum(list.value[0]!), sum(own), sum(put(sets, new Set([5]))[0]!), sum(new Tagged(1, new Set([5])).items), tag(1, new Set([5])));
+	const later: Promise<Set<f64>> = Promise.resolve(new Set([5]));
+	later.then(s => { console.log(sum(s)); });
+`, ['2 2 2', '2 2.5 2.5 2.5 2.5 2.5 2.5', '2.5'], () => {}));
+
 test('a nested collection finds the exact type of every number inside it', t => compareTyped(t, `
 	const d: f64 = 0.1;
 	class Pair<K, V> { constructor(readonly k: K, readonly v: V) {} }

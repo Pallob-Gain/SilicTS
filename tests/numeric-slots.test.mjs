@@ -267,6 +267,59 @@ test('the result of a generic call has the exact type of each argument', t => co
 	each(m => { console.log(m / 2, m / 2.0); });
 `, ['1 1 0.5 0.03333333333333333', '0.03333333333333333 0', '0.5 0 0.03333333333333333', '0.5', '2 2.5'], () => {}));
 
+test('a tuple in a class never lends its first numbers to a later call', async t => {
+	const holder = `
+		let n: int = 4;
+		const d: f64 = 0.1;
+		class Holder<A> {
+			items: A[] = [];
+			constructor(item: A) { this.items.push(item); }
+			get(i: int): A { return this.items[i]; }
+			both(): [A, A] { return [this.items[0], this.items[0]]; }
+		}
+		const t = [n + 1, 'q'] as const, h = new Holder(t);`;
+	for (const source of ['h.get(0)[0] / 2', 'h.both()[1][0] / 2', 'h.items[0][0] / 2'])
+		assert.throws(() => compileSource(holder + 'console.log(' + source + ');', { fileName: 'main.ts' }), /numeric type of an operand is not known here/, source);
+	await compareTyped(t, `
+		let n: int = 4;
+		const d: f64 = 0.1;
+		class Holder<A> {
+			constructor(readonly item: A) {}
+			both(): [A, A] { return [this.item, this.item]; }
+		}
+		function same<T>(value: T) { return value; }
+		const pair = [n + 1, 'q'] as const, real: Holder<[f64, string]> = new Holder([d, 'q']), whole: Holder<[int, string]> = new Holder([n + 1, 'q']);
+		console.log(same(pair)[0] / 2, real.both()[1][0] / 2, whole.both()[1][0] / 2);
+	`, ['2 0.05 2'], () => {});
+});
+
+test('a pattern and a nested read find the type of each argument of a generic call', t => compareTyped(t, `
+	const d: f64 = 0.1; let n: int = 4;
+	function id<T>(x: T): T { return x; }
+	function same<T>(x: T) { return x; }
+	function pairOf<A, B>(a: A, b: B): [A, B] { return [a, b]; }
+	function record<A, B>(a: A, b: B) { return { x: b, y: a, list: [b] }; }
+	class Both<A, B> {
+		constructor(readonly a: A, readonly b: B) {}
+		both(): [B, A] { return [this.b, this.a]; }
+		second() { return this.b; }
+	}
+	const [a] = id([d, 0.3]), { e: [b] } = id({ e: [d] }), [[c]] = id([[d]]), [whole] = id([n + 1, 0.3]);
+	const { list: [e] } = ({ list: [d, 5] } satisfies { list: f64[] });
+	console.log(a / 3, b / 3, c / 3, whole / 2, e / 3);
+	const pairs = pairOf(pairOf(d, n + 1), pairOf(n + 1, 'x'));
+	console.log(pairs[0][0] / 3, pairs[0][1] / 2, pairs[1][0] / 2, pairOf(pairOf(d, 1), 'x')[0][0] / 3);
+	const made = record(n + 1, d), { x, y } = record(d, n + 1), nested = record(record(1, d), record(d, n + 1));
+	console.log(made.x / 3, made.y / 2, made.list[0]! / 3, x / 2, y / 3, nested.y.x / 3, nested.x.x / 2);
+	console.log(new Both(1, d).both()[0] / 3, new Both(d, n + 1).both()[0] / 2, new Both(1, d).second() / 3, same(d) / 3, same(n + 1) / 2);
+	// A function that the call returns holds the value of T.
+	function box<T>(value: T) { return { get: () => value, all: () => [value], pass: (use: (x: T) => void): void => use(value) }; }
+	console.log(box(n + 1).get() / 2, box(d).get() / 3, box(n + 1).all()[0]! / 2);
+	box(n + 1).pass(x => { console.log(x / 2); });
+`, ['0.03333333333333333 0.03333333333333333 0.03333333333333333 2 0.03333333333333333',
+	'0.03333333333333333 2 2 0.03333333333333333', '0.03333333333333333 2 0.03333333333333333 2 0.03333333333333333 0.03333333333333333 2',
+	'0.03333333333333333 2 0.03333333333333333 0.03333333333333333 2', '2 0.03333333333333333 2', '2'], () => {}));
+
 test('a slot before a spread has the type of its own value', t => compareTyped(t, `
 	const w: i64 = 9, wide: i64[] = [10], n: int = 3, small: f32[] = [10], d: f64 = 0.1, words: string[] = ['a'];
 	const [a] = [w + 1, ...wide], [b, c] = [n, 1.5, ...small], [e] = [d, ...wide], [g] = [n, ...words], [first, ...rest] = [n, 1.5, ...small];
