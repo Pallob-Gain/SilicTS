@@ -1,25 +1,19 @@
 // SilicTS validity of TypeScript's flow narrowing. Project license not selected.
-import path from 'node:path';
 import ts from 'typescript';
+import { bare, Effects, isAccess, isFunction, isStep, isTarget, isWrite, items } from './effects.mjs';
 import { presentType } from './optional-types.mjs';
 
 const K = ts.SyntaxKind;
-const unparen = node => { while (ts.isParenthesizedExpression(node)) node = node.expression; return node; };
-const inside = (node, scope) => !!scope && !!ts.findAncestor(node, parent => parent === scope);
-const isFunction = node => ts.isFunctionLike(node) && !ts.isCallSignatureDeclaration(node) && !ts.isConstructSignatureDeclaration(node);
+const unparen = node => { while (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node)) node = node.expression; return node; };
 const functionOwner = node => ts.findAncestor(node.parent, isFunction);
-const isLoop = node => ts.isIterationStatement(node, false);
-const isWrite = node => ts.isBinaryExpression(node) && node.operatorToken.kind >= K.FirstAssignment && node.operatorToken.kind <= K.LastAssignment;
-const isStep = node => (ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) && [K.PlusPlusToken, K.MinusMinusToken].includes(node.operator);
-const isAccess = node => ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node);
 const isChoice = node => ts.isBinaryExpression(node) && [K.AmpersandAmpersandToken, K.BarBarToken, K.QuestionQuestionToken].includes(node.operatorToken.kind);
-const isComparison = node => ts.isBinaryExpression(node) &&
-	[K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken, K.EqualsEqualsToken, K.ExclamationEqualsToken].includes(node.operatorToken.kind);
+const isNot = node => ts.isPrefixUnaryExpression(node) && node.operator === K.ExclamationToken;
+const equality = new Map([[K.EqualsEqualsEqualsToken, [true, false]], [K.ExclamationEqualsEqualsToken, [false, false]], [K.EqualsEqualsToken, [true, true]], [K.ExclamationEqualsToken, [false, true]]]);
+const isComparison = node => ts.isBinaryExpression(node) && equality.has(node.operatorToken.kind);
 const isCondition = (node, parent) => (ts.isIfStatement(parent) || ts.isWhileStatement(parent) || ts.isDoStatement(parent)) && parent.expression === node ||
 	(ts.isForStatement(parent) || ts.isConditionalExpression(parent)) && parent.condition === node;
-const items = type => type.isUnion() ? type.types : [type];
-const walk = (node, callback) => { callback(node); ts.forEachChild(node, child => walk(child, callback)); };
-const isEmpty = node => node.kind === K.NullKeyword || ts.isIdentifier(node) && node.text === 'undefined';
+const emptyFlags = ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void;
+const isEmpty = type => !!(type.flags & emptyFlags);
 
 /** The symbol, declaration and type of a variable, property or element without flow narrowing. */
 export function declaredRead(checker, node) {
@@ -35,6 +29,9 @@ export function declaredRead(checker, node) {
 	if (symbol && !(declaration && owner && ts.isIndexSignatureDeclaration(declaration)))
 		return { symbol, declaration, type: checker.getTypeOfSymbolAtLocation(symbol, declaration ?? node) };
 	if (!owner) return {};
+	// A key with a few names selects one of these fields.
+	const fields = key?.isUnion() ? key.types.map(item => item.flags & ts.TypeFlags.StringLiteral && checker.getPropertyOfType(owner, item.value)) : [];
+	if (fields.length && fields.every(Boolean)) return { parts: fields.flatMap(field => items(fullType(checker, { symbol: field, type: checker.getTypeOfSymbolAtLocation(field, node) }))) };
 	// The index of an SDK list has a machine type of its own.
 	const signatures = checker.getIndexInfosOfType(owner), text = info => !!(info.keyType.flags & ts.TypeFlags.String);
 	const signature = key && checker.isTypeAssignableTo(key, number) && signatures.find(info => !text(info)) || signatures.find(text);
@@ -45,268 +42,650 @@ const fullType = (checker, { symbol, type }) => isOptional(symbol) ? checker.get
 /** The type that a guard found by `retest` has to test. */
 export const guardType = (checker, node) => fullType(checker, declaredRead(checker, node));
 
-// Built-in types whose calls run no application code for plain arguments.
-const inert = new Set(['console', 'Math', 'String', 'StringConstructor', 'Number', 'NumberConstructor', 'BooleanConstructor',
-	'Array', 'ReadonlyArray', 'Map', 'ReadonlyMap', 'Set', 'ReadonlySet']);
-const plain = ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike |
-	ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void;
-
-// The statements after `node` in the list that holds it, or itself.
-function* following(node) {
-	const list = ts.isBlock(node.parent) || ts.isSourceFile(node.parent) || ts.isCaseOrDefaultClause(node.parent) ? node.parent.statements : undefined;
-	if (list?.includes(node)) yield* list.slice(list.indexOf(node));
-	else if (ts.isStatement(node)) yield node;
-}
-function jumpTarget(jump) {
-	return ts.findAncestor(jump.parent, parent => jump.label ? ts.isLabeledStatement(parent) && parent.label.text === jump.label.text :
-		isLoop(parent) || ts.isBreakStatement(jump) && ts.isSwitchStatement(parent));
-}
-// Whether a `try` between the statement and `scope` can go on in its handler
-// or, for every other jump, in its `finally` block.
-const caught = (node, scope, thrown) => {
-	for (let at = node; at && !isFunction(at); at = at.parent) {
-		if (ts.isTryStatement(at) && (thrown || at.finallyBlock)) return true;
-		if (at === scope) return false;
-	}
-	return false;
+// A flow state holds the types that a value can have although TypeScript does
+// not expect them. An empty state proves TypeScript's type. `null` is code that
+// never runs.
+const clean = new Set();
+const join = (...states) => {
+	const known = states.filter(Boolean);
+	if (known.length < 2) return known[0] ?? null;
+	const result = new Set(known[0]);
+	for (const state of known) for (const type of state) result.add(type);
+	return result.size === known[0].size ? known[0] : result;
 };
-/** Whether a statement always leaves `scope`, which holds it. `back` also asks for the next pass of a loop. */
-function leaves(statement, scope, back) {
-	if (ts.isBlock(statement)) return statement.statements.some(child => leaves(child, scope, back));
-	if (ts.isIfStatement(statement)) return !!statement.elseStatement && leaves(statement.thenStatement, scope, back) && leaves(statement.elseStatement, scope, back);
-	if (ts.isReturnStatement(statement) || ts.isThrowStatement(statement)) return !caught(statement, scope, ts.isThrowStatement(statement));
-	if (ts.isBreakStatement(statement) || ts.isContinueStatement(statement)) {
-		const target = jumpTarget(statement);
-		return !!target && inside(scope, target) && !(back && ts.isContinueStatement(statement) && target === scope) && !caught(statement, scope, false);
+const covers = (state, other) => !other || !!state && [...other].every(type => state.has(type));
+
+/**
+ * Follows one reference through one function. A call, a store or an await that
+ * can change it adds all declared types. Tests remove types as TypeScript does.
+ * The walk needs no fixed order of statements: every jump has its own state.
+ */
+class Flow {
+	states = new Map();
+	#events = 0; #seen = {}; #jumps = new Map(); #handlers = [];
+	constructor(check, owner, reference, all) {
+		this.check = check; this.checker = check.checker; this.effects = check.effects;
+		this.owner = owner; this.reference = reference; this.all = new Set(all);
+		// Moving parts of the path can switch to another object during a store.
+		this.fixed = reference.steps.length < 2 && !check.sound.assignments.get(reference.root)?.length;
+		this.unstable = reference.unstable;
+		this.run(owner);
 	}
-	return false;
+	run(owner) {
+		// The caller may have tested the value before an inline call.
+		let outer = owner;
+		while (ts.isParenthesizedExpression(outer.parent ?? outer)) outer = outer.parent;
+		const inline = !!outer.parent && ts.isCallExpression(outer.parent) && outer.parent.expression === outer || ts.isClassStaticBlockDeclaration(owner);
+		let state = inline ? this.all : clean;
+		if (ts.isSourceFile(owner)) this.list(owner.statements, state);
+		else if (ts.isPropertyDeclaration(owner)) this.value(owner.initializer, state);
+		else if (ts.isClassStaticBlockDeclaration(owner)) this.statement(owner.body, state);
+		else {
+			for (const parameter of owner.parameters) {
+				if (parameter.initializer) state = join(state, this.value(parameter.initializer, state));
+				state = this.bind(parameter.name, state);
+			}
+			if (ts.isBlock(owner.body)) this.statement(owner.body, state); else this.value(owner.body, state);
+		}
+	}
+	matches(node) { return this.check.same(this.reference, this.check.reference(node)); }
+
+	// Events.
+	thrown(state) { const handler = this.#handlers.at(-1); if (handler) handler.thrown = join(handler.thrown, state); }
+	change(stores, state) {
+		if (!state || !this.check.affects(stores, this.reference)) return state;
+		this.#events++;
+		this.thrown(this.all);
+		return this.all;
+	}
+	after(node, state) { return state && this.change(this.effects.of(node), state); }
+	read(node, state) {
+		if (!state) return state;
+		if (this.unstable) state = this.all;
+		this.states.set(node, join(this.states.get(node), state));
+		this.#seen = { node, events: this.#events };
+		// TypeScript knows every type that it shows here. The target of `&&=` shows the declared type.
+		if (isWrite(node.parent) && node.parent.left === node) return state;
+		const shown = this.checker.getTypeAtLocation(node), rest = [...state].filter(type => !this.check.covers(shown, type));
+		return rest.length === state.size ? state : new Set(rest);
+	}
+	// The value of the reference that was read last is still its value.
+	#current(node) { return this.#seen.events === this.#events && !this.unstable; }
+
+	// Expressions. Each method returns the state after the evaluation.
+	value(node, state) {
+		if (!node || !state) return state;
+		if (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node)) return this.value(node.expression, state);
+		if (isFunction(node)) return ts.isComputedPropertyName(node.name ?? node) ? this.value(node.name.expression, state) : state;
+		if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node)) return state;
+		if (ts.isConditionalExpression(node)) {
+			const [yes, no] = this.condition(node.condition, state);
+			return join(this.value(node.whenTrue, yes), this.value(node.whenFalse, no));
+		}
+		if (isChoice(node)) {
+			if (node.operatorToken.kind === K.QuestionQuestionToken) { const [present, absent] = this.present(node.left, state); return join(present, this.value(node.right, absent)); }
+			const [yes, no] = this.condition(node.left, state);
+			return node.operatorToken.kind === K.BarBarToken ? join(yes, this.value(node.right, no)) : join(no, this.value(node.right, yes));
+		}
+		if (isWrite(node)) return this.assign(node, state);
+		if (isStep(node)) return this.store(node.operand, this.value(node.operand, state), undefined);
+		if (ts.isDeleteExpression(node)) {
+			const target = bare(node.expression);
+			state = this.operands(target, state);
+			return this.matches(target) ? this.all : this.change(this.effects.into(target), state);
+		}
+		if (isAccess(node) || ts.isCallExpression(node)) { const [taken, skipped] = this.chain(node, state); return join(taken, skipped); }
+		if (ts.isIdentifier(node) || node.kind === K.ThisKeyword) return this.matches(node) ? this.read(node, state) : state;
+		if (ts.isShorthandPropertyAssignment(node)) return this.matches(node.name) ? this.read(node.name, state) : state;
+		if (ts.isClassLike(node)) return this.after(node, state);
+		if (ts.isAwaitExpression(node) || ts.isYieldExpression(node)) return this.change(this.effects.program(), this.after(node, this.value(node.expression, state)));
+		if (ts.isPropertyAssignment(node) && !ts.isComputedPropertyName(node.name)) return this.value(node.initializer, state);
+		ts.forEachChild(node, child => { state = this.value(child, state); });
+		return this.after(node, state);
+	}
+	// The receiver and key of an access that is stored to.
+	operands(target, state) {
+		if (!isAccess(target)) return state;
+		state = this.value(target.expression, state);
+		return ts.isElementAccessExpression(target) ? this.value(target.argumentExpression, state) : state;
+	}
+	/** An access or call. The second state skipped the rest of an optional chain. */
+	chain(node, state) {
+		if (!state) return [state, null];
+		const inner = node.expression, link = ts.isOptionalChain(node) && ts.isOptionalChain(inner) && (isAccess(inner) || ts.isCallExpression(inner));
+		let skipped = null;
+		if (link) [state, skipped] = this.chain(inner, state);
+		else if (!node.questionDotToken) state = this.value(inner, state);
+		if (node.questionDotToken) {
+			const [present, absent] = link ? this.split(inner, state) : this.present(inner, state);
+			state = present; skipped = join(skipped, absent);
+		}
+		if (ts.isElementAccessExpression(node)) state = this.value(node.argumentExpression, state);
+		else if (ts.isCallExpression(node)) {
+			for (const argument of node.arguments) state = this.value(argument, state);
+			this.thrown(state);
+		}
+		state = this.after(node, state);
+		if (!ts.isCallExpression(node) && this.matches(node)) return [this.read(node, join(state, skipped)), null];
+		return [state, skipped];
+	}
+	assign(node, state) {
+		const target = bare(node.left), kind = node.operatorToken.kind;
+		if (ts.isObjectLiteralExpression(target) || ts.isArrayLiteralExpression(target)) {
+			// The receivers and keys of the targets are read as well.
+			state = this.value(target, this.after(node, this.value(node.right, state)));
+			return state && this.pattern(target) ? this.all : state;
+		}
+		state = this.operands(target, state);
+		const events = this.#events, own = this.matches(target);
+		if (kind === K.EqualsToken) return this.store(target, this.value(node.right, state), node.right, events);
+		if (own) state = this.read(target, state); else if (isAccess(target)) state = this.change(this.effects.of(target), state);
+		const logical = { [K.AmpersandAmpersandEqualsToken]: 'truthy', [K.BarBarEqualsToken]: 'truthy', [K.QuestionQuestionEqualsToken]: 'empty' }[kind];
+		if (!logical) return this.store(target, this.value(node.right, state), undefined, events);
+		const test = own ? { kind: logical } : undefined, on = kind !== K.BarBarEqualsToken;
+		const stored = this.store(target, this.value(node.right, this.refine(state, test, on)), node.right, events);
+		return join(this.refine(state, test, !on), stored);
+	}
+	pattern(target) {
+		target = bare(target);
+		if (ts.isArrayLiteralExpression(target)) return target.elements.some(item => this.pattern(ts.isSpreadElement(item) ? item.expression : item));
+		if (ts.isObjectLiteralExpression(target)) return target.properties.some(item => this.pattern(item.initializer ?? item.expression ?? item.name));
+		return isWrite(target) ? this.pattern(target.left) : this.matches(target);
+	}
+	store(target, state, source, events = this.#events) {
+		if (!state) return state;
+		target = bare(target);
+		if (!this.matches(target)) return this.change(this.effects.into(target), state);
+		if (this.unstable || !this.fixed && events !== this.#events) return this.change(this.effects.into(target), this.all);
+		// The new value can itself have types that TypeScript does not know.
+		const extra = source && this.check.valueExtras(source);
+		if (!extra?.size) return clean;
+		state = extra === this.check.every ? this.all : extra;
+		this.thrown(state);
+		return state;
+	}
+
+	// Conditions. The two states follow a true and a false result.
+	condition(node, state) {
+		if (!state) return [null, null];
+		if (ts.isParenthesizedExpression(node)) return this.condition(node.expression, state);
+		if (isNot(node)) { const [yes, no] = this.condition(node.operand, state); return [no, yes]; }
+		if (node.kind === K.TrueKeyword) return [state, null];
+		if (node.kind === K.FalseKeyword) return [null, state];
+		if (ts.isConditionalExpression(node)) {
+			const [yes, no] = this.condition(node.condition, state), a = this.condition(node.whenTrue, yes), b = this.condition(node.whenFalse, no);
+			return [join(a[0], b[0]), join(a[1], b[1])];
+		}
+		if (ts.isBinaryExpression(node)) {
+			const kind = node.operatorToken.kind;
+			if (kind === K.AmpersandAmpersandToken) { const [yes, no] = this.condition(node.left, state), right = this.condition(node.right, yes); return [right[0], join(no, right[1])]; }
+			if (kind === K.BarBarToken) { const [yes, no] = this.condition(node.left, state), right = this.condition(node.right, no); return [join(yes, right[0]), right[1]]; }
+			if (kind === K.QuestionQuestionToken) {
+				const [present, absent] = this.present(node.left, state), right = this.condition(node.right, absent), test = this.test(node.left, { kind: 'truthy' });
+				return [join(this.refine(present, test, true), right[0]), join(this.refine(present, test, false), right[1])];
+			}
+			if (kind === K.CommaToken) return this.condition(node.right, this.value(node.left, state));
+			if (equality.has(kind)) return this.compare(node, node.left, node.right, state);
+			if (kind === K.InstanceOfKeyword || kind === K.InKeyword) {
+				state = this.value(node.right, this.value(node.left, state));
+				const subject = kind === K.InKeyword ? node.right : node.left;
+				const test = this.test(subject, kind === K.InKeyword ? ts.isStringLiteralLike(node.left) ? { kind: 'in', name: node.left.text } : undefined : this.check.instance(node.right));
+				return [this.refine(state, test, true), this.refine(state, test, false)];
+			}
+		}
+		const call = ts.isCallExpression(node) && this.check.predicate(node);
+		state = this.value(node, state);
+		const test = call && !call.asserts ? this.test(call.argument, call.test) : this.test(node, { kind: 'truthy' });
+		return [this.refine(state, test, true), this.refine(state, test, false)];
+	}
+	compare(node, left, right, state) {
+		const [positive, loose] = equality.get(node.operatorToken.kind);
+		state = this.value(left, state);
+		let test = this.test(left, { kind: 'equal', loose, types: this.check.operand(right) });
+		const events = this.#events;
+		state = this.value(right, state);
+		if (events !== this.#events) test = undefined;
+		test ??= this.test(right, { kind: 'equal', loose, types: this.check.operand(left) });
+		const yes = this.refine(state, test, true), no = this.refine(state, test, false);
+		return positive ? [yes, no] : [no, yes];
+	}
+	present(node, state) {
+		state = this.value(node, state);
+		return this.split(node, state);
+	}
+	split(node, state) {
+		const test = this.test(node, { kind: 'empty' });
+		return [this.refine(state, test, false), this.refine(state, test, true)];
+	}
+	/** What a condition on this expression says about the reference. */
+	test(node, test) {
+		if (!test || !node) return;
+		node = unparen(node);
+		if (ts.isBinaryExpression(node) && node.operatorToken.kind === K.EqualsToken) node = unparen(node.left);
+		if (this.matches(node)) return this.#current() ? test : undefined;
+		if (ts.isTypeOfExpression(node) && this.matches(unparen(node.expression)))
+			return this.#current() && test.kind === 'equal' && test.types?.length === 1 && test.types[0].isStringLiteral() ? { kind: 'typeof', name: test.types[0].value } : undefined;
+		if (!isAccess(node) || !this.matches(unparen(node.expression)) || !this.#current()) return;
+		const names = this.effects.names(node);
+		return names?.length === 1 && !this.effects.hidden(node).length ? { kind: 'member', name: names[0], optional: !!node.questionDotToken, test } : undefined;
+	}
+	refine(state, test, result) {
+		if (!state || !test || !state.size) return state;
+		const next = new Set([...state].flatMap(type => this.check.apply(type, test, result)));
+		return next.size === state.size && covers(state, next) ? state : next;
+	}
+
+	// Statements. A state of null follows a jump.
+	list(statements, state) { for (const statement of statements) state = this.statement(statement, state); return state; }
+	statement(node, state) {
+		if (!state) return null;
+		if (ts.isBlock(node) || ts.isModuleBlock(node)) return this.list(node.statements, state);
+		if (ts.isVariableStatement(node)) return this.declare(node.declarationList, state);
+		if (ts.isExpressionStatement(node)) {
+			const call = ts.isCallExpression(node.expression) && node.expression;
+			state = this.value(node.expression, state);
+			if (!call) return state;
+			const asserted = this.check.predicate(call);
+			if (asserted?.asserts) state = this.refine(state, this.test(asserted.argument, asserted.test), true);
+			return this.checker.getTypeAtLocation(call).flags & ts.TypeFlags.Never ? null : state;
+		}
+		if (ts.isIfStatement(node)) {
+			const [yes, no] = this.condition(node.expression, state);
+			return join(this.statement(node.thenStatement, yes), node.elseStatement ? this.statement(node.elseStatement, no) : no);
+		}
+		if (ts.isIterationStatement(node, false)) return this.loop(node, state);
+		if (ts.isSwitchStatement(node)) return this.choose(node, state);
+		if (ts.isLabeledStatement(node)) { const jump = this.target(node); return join(this.statement(node.statement, state), this.leave(node, jump)); }
+		if (ts.isTryStatement(node)) return this.attempt(node, state);
+		if (ts.isReturnStatement(node)) return this.jump(undefined, this.value(node.expression, state));
+		if (ts.isThrowStatement(node)) { this.thrown(this.value(node.expression, state)); return null; }
+		if (ts.isBreakStatement(node) || ts.isContinueStatement(node)) {
+			let target = ts.findAncestor(node.parent, parent => node.label ? ts.isLabeledStatement(parent) && parent.label.text === node.label.text :
+				ts.isIterationStatement(parent, false) || ts.isBreakStatement(node) && ts.isSwitchStatement(parent));
+			if (ts.isContinueStatement(node)) while (ts.isLabeledStatement(target)) target = target.statement;
+			return this.jump({ target, kind: ts.isContinueStatement(node) ? 'next' : 'exit' }, state);
+		}
+		if (ts.isClassDeclaration(node)) return this.after(node, state);
+		if (isFunction(node) || ts.isEnumDeclaration(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) || ts.isImportDeclaration(node) || ts.isEmptyStatement(node)) return state;
+		if (ts.isExportAssignment(node)) return this.value(node.expression, state);
+		ts.forEachChild(node, child => { state = ts.isStatement(child) ? this.statement(child, state) : this.value(child, state); });
+		return this.after(node, state);
+	}
+	declare(list, state) {
+		for (const declaration of list.declarations) {
+			state = this.value(declaration.initializer, state);
+			if (!ts.isIdentifier(declaration.name)) state = this.bind(declaration.name, state, declaration.initializer && this.check.reference(declaration.initializer));
+			else if (state && this.matches(declaration.name)) state = declaration.initializer ? this.store(declaration.name, state, declaration.initializer) : clean;
+		}
+		return state;
+	}
+	// The names of a pattern read their fields in order.
+	bind(pattern, state, source) {
+		if (!state || ts.isIdentifier(pattern)) return state && this.matches(pattern) ? clean : state;
+		state = this.after(pattern, state);
+		for (const [index, element] of pattern.elements.entries()) {
+			if (ts.isOmittedExpression(element)) continue;
+			if (element.propertyName && ts.isComputedPropertyName(element.propertyName)) state = this.value(element.propertyName.expression, state);
+			const key = this.check.key(element, index);
+			const field = source && key !== undefined && !element.dotDotDotToken ? { ...source, steps: [...source.steps, key] } : undefined;
+			if (field && this.check.same(this.reference, field)) this.states.set(element, join(this.states.get(element), this.unstable ? this.all : state));
+			if (element.initializer) state = join(state, this.value(element.initializer, state));
+			state = this.bind(element.name, state, field);
+		}
+		return state;
+	}
+
+	// Jumps.
+	target(node) { const jump = { depth: this.#handlers.length, exit: null, next: null }; this.#jumps.set(node, jump); return jump; }
+	leave(node, jump) { this.#jumps.delete(node); return jump.exit; }
+	jump(to, state) {
+		if (!state) return null;
+		const jump = to && this.#jumps.get(to.target);
+		// A finally block on the way runs first.
+		for (let index = this.#handlers.length - 1; index >= (jump?.depth ?? 0); index--) if (this.#handlers[index].last) {
+			const { pending } = this.#handlers[index], same = pending.find(item => item.to?.target === to?.target && item.to?.kind === to?.kind);
+			if (same) same.state = join(same.state, state); else pending.push({ to, state });
+			return null;
+		}
+		if (jump) jump[to.kind] = join(jump[to.kind], state);
+		return null;
+	}
+	loop(node, state) {
+		if (ts.isForStatement(node) && node.initializer) state = ts.isVariableDeclarationList(node.initializer) ? this.declare(node.initializer, state) : this.value(node.initializer, state);
+		if (ts.isForOfStatement(node) || ts.isForInStatement(node)) state = this.value(node.expression, state);
+		const jump = this.target(node);
+		let head = state, exit = null;
+		while (head) {
+			let back;
+			jump.exit = jump.next = null;
+			if (ts.isDoStatement(node)) [back, exit] = this.condition(node.expression, join(this.statement(node.statement, head), jump.next));
+			else if (ts.isWhileStatement(node) || ts.isForStatement(node)) {
+				const test = ts.isForStatement(node) ? node.condition : node.expression, [yes, no] = test ? this.condition(test, head) : [head, null];
+				exit = no;
+				back = join(this.statement(node.statement, yes), jump.next);
+				if (ts.isForStatement(node)) back = this.value(node.incrementor, back);
+			} else {
+				let next = exit = this.after(node, head);
+				if (node.awaitModifier) next = exit = this.change(this.effects.program(), next);
+				if (ts.isVariableDeclarationList(node.initializer)) next = this.bind(node.initializer.declarations[0].name, next);
+				else next = this.pattern(node.initializer) ? this.all : this.value(node.initializer, next);
+				back = join(this.statement(node.statement, next), jump.next);
+			}
+			if (covers(head, back)) break;
+			head = join(head, back);
+		}
+		return join(exit, this.leave(node, jump));
+	}
+	choose(node, state) {
+		const { clauses } = node.caseBlock, entries = [], open = node.expression.kind === K.TrueKeyword;
+		state = this.value(node.expression, state);
+		const events = this.#events, subject = node.expression;
+		for (const clause of clauses) {
+			if (ts.isDefaultClause(clause)) { entries.push(undefined); continue; }
+			if (open) { const [yes, no] = this.condition(clause.expression, state); entries.push(yes); state = no; continue; }
+			state = this.value(clause.expression, state);
+			const test = events === this.#events && this.test(subject, { kind: 'equal', loose: false, types: this.check.operand(clause.expression) });
+			entries.push(this.refine(state, test, true));
+			state = this.refine(state, test, false);
+		}
+		const jump = this.target(node);
+		let falls = null;
+		for (const [index, clause] of clauses.entries()) falls = this.list(clause.statements, join(entries[index] === undefined ? state : entries[index], falls));
+		return join(falls, clauses.some(ts.isDefaultClause) ? null : state, this.leave(node, jump));
+	}
+	attempt(node, state) {
+		const last = node.finallyBlock && { last: true, thrown: null, pending: [] };
+		if (last) this.#handlers.push(last);
+		let end;
+		if (node.catchClause) {
+			const handler = { thrown: state };
+			this.#handlers.push(handler);
+			end = this.statement(node.tryBlock, state);
+			this.#handlers.pop();
+			this.thrown(handler.thrown);
+			end = join(end, this.statement(node.catchClause.block, handler.thrown));
+		} else { this.thrown(state); end = this.statement(node.tryBlock, state); }
+		if (!last) return end;
+		this.#handlers.pop();
+		const { pending } = last, abrupt = join(last.thrown, ...pending.map(item => item.state));
+		if (abrupt) {
+			const after = this.statement(node.finallyBlock, abrupt);
+			if (last.thrown) this.thrown(after);
+			for (const { to } of pending) this.jump(to, after);
+		}
+		return this.statement(node.finallyBlock, end);
+	}
 }
 
 /**
  * Whether the type that TypeScript shows for a read can be out of date. It
  * keeps the narrowing of a property, an element and a variable that a closure
- * writes across a call, although the call can change the value. TypeScript
- * follows every store to the same reference itself.
+ * writes across a call, although the call can change the value.
  */
 export class NarrowingCheck {
 	/** Guards that test a value again. Each names the read whose narrowing is out of date. */
 	retested = new Map();
-	constructor(sound) { this.sound = sound; this.checker = sound.checker; }
+	/** Marks a value that can hold every declared type. */
+	every = new Set([undefined]);
+	#flows = new Map(); #references = new WeakMap(); #sources = new Map(); #active = new Set();
+	constructor(sound) { this.sound = sound; this.checker = sound.checker; this.effects = new Effects(sound); }
 
-	matcher(node, owner) {
-		const root = expression => {
-			while (isAccess(expression) || ts.isNonNullExpression(expression) || ts.isParenthesizedExpression(expression)) expression = expression.expression;
-			return ts.isIdentifier(expression) ? this.sound.types.symbol(expression) : expression.kind === K.ThisKeyword ? 'this' : expression;
-		};
-		const text = node.getText(), base = root(node);
-		return other => other.kind === node.kind && other.getText() === text && functionOwner(other) === owner && root(other) === base;
-	}
-	// Whether every path from the test to the read passes its result.
-	dominates(test, node) {
-		for (let at = test, control = at.parent; control && !isFunction(control); at = control, control = control.parent) {
-			if (inside(node, at)) return false;
-			if (isChoice(control)) { if (control.left === at && inside(node, control.right)) return true; continue; }
-			if (ts.isConditionalExpression(control) && control.condition === at) { if (inside(node, control)) return true; continue; }
-			if (ts.isSwitchStatement(control)) return control.expression === at && inside(node, control.caseBlock);
-			if (!ts.isStatement(control)) continue;
-			if (!isCondition(at, control)) return false;
-			if (inside(node, control)) return true;
-			if (!inside(node, control.parent)) return false;
-			if (!ts.isIfStatement(control)) {
-				// The condition has the last word unless the loop breaks.
-				let jumps = false;
-				walk(control, child => { if (ts.isBreakStatement(child) && jumpTarget(child) === control) jumps = true; });
-				return !jumps;
+	// References. The path names fields and constant keys below a variable or `this`.
+	reference(node) {
+		if (this.#references.has(node)) return this.#references.get(node);
+		let result;
+		const at = unparen(node);
+		if (ts.isIdentifier(at)) {
+			const shorthand = ts.isShorthandPropertyAssignment(at.parent) && at.parent.name === at;
+			const root = shorthand ? this.checker.getShorthandAssignmentValueSymbol(at.parent) : this.sound.types.symbol(at);
+			result = root && { root, steps: [], names: new Set(), elements: false, unstable: false };
+		} else if (at.kind === K.ThisKeyword) result = { root: 'this', steps: [], names: new Set(), elements: false, unstable: false };
+		else if (isAccess(at)) {
+			const owner = this.reference(at.expression), names = this.effects.names(at);
+			const key = names?.length === 1 ? names[0] : this.#constant(at.argumentExpression);
+			if (owner && key !== undefined) {
+				const member = this.sound.memberSymbol(at), element = this.effects.numericKey(at) || !names || !member || this.effects.builtin(member.declarations?.[0]);
+				result = { root: owner.root, steps: [...owner.steps, key], names: new Set([...owner.names, ...names ?? []]), elements: owner.elements || element,
+					open: owner.open || !names || names.length > 1, unstable: owner.unstable || !!this.effects.hidden(at).length };
 			}
-			return [control.thenStatement, control.elseStatement].some(branch => branch && leaves(branch, control.parent, false));
 		}
-		return false;
+		this.#references.set(node, result);
+		return result;
 	}
-	// The test that `read` belongs to and what remains of the declared type.
-	testOf(read, declared) {
-		const { checker } = this, empty = ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void;
-		let at = read, parent = at.parent;
-		while (ts.isParenthesizedExpression(parent)) { at = parent; parent = at.parent; }
-		const without = flags => items(declared).filter(item => !(item.flags & flags));
-		if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.InstanceOfKeyword && parent.left === at) {
-			const type = checker.getTypeAtLocation(parent.right).getProperty('prototype');
-			return { test: parent, left: type && [checker.getTypeOfSymbolAtLocation(type, parent.right)] };
+	// A key in a variable that nothing assigns again.
+	#constant(node) {
+		const key = node && unparen(node), symbol = key && ts.isIdentifier(key) ? this.sound.types.symbol(key) : undefined;
+		return symbol && !this.sound.assignments.get(symbol)?.length ? symbol : undefined;
+	}
+	same(a, b) { return !!a && !!b && a.root === b.root && a.steps.length === b.steps.length && a.steps.every((step, index) => step === b.steps[index]); }
+	affects(stores, reference) {
+		if (stores.symbols.has(reference.root)) return true;
+		if (!reference.steps.length) return false;
+		return stores.any || stores.elements && reference.elements || !!reference.open && stores.names.size > 0 || [...reference.names].some(name => stores.names.has(name));
+	}
+	/** Whether TypeScript's type includes this one. */
+	covers(shown, type) {
+		if (!this.checker.isTypeAssignableTo(type, shown)) return false;
+		const kind = this.sound.types.nativeKind(type);
+		return !kind || items(shown).some(item => (this.sound.types.nativeKind(item) ?? kind) === kind);
+	}
+
+	// Tests.
+	#kind(type) {
+		const { flags } = type, F = ts.TypeFlags, native = this.sound.types.nativeKind(type);
+		if (native) return ['u64', 'i64', 'usize', 'isize', 'int'].includes(native) ? undefined : 'number';
+		return flags & (F.Undefined | F.Void) ? 'undefined' : flags & F.Null ? 'null' : flags & F.StringLike ? 'string' : flags & F.BooleanLike ? 'boolean' :
+			flags & F.NumberLike ? 'number' : flags & F.BigIntLike ? 'bigint' : flags & F.ESSymbolLike ? 'symbol' : flags & (F.Object | F.NonPrimitive) ? 'object' : undefined;
+	}
+	#literal(type) {
+		const F = ts.TypeFlags;
+		return type.flags & (F.StringLiteral | F.NumberLiteral) ? type.value : type.flags & F.BooleanLiteral ? this.checker.typeToString(type) === 'true' : undefined;
+	}
+	/** The types that a type can still have after a test with this result. */
+	apply(type, test, result) {
+		const { checker } = this, empty = isEmpty(type), literal = this.#literal(type), kind = this.#kind(type);
+		switch (test.kind) {
+			case 'empty': return empty === result ? [type] : [];
+			case 'truthy':
+				if (empty) return result ? [] : [type];
+				return literal !== undefined ? !!literal === result ? [type] : [] : kind === 'object' && !result ? [] : [type];
+			case 'typeof': {
+				const name = type.getCallSignatures().length ? 'function' : kind === 'null' ? 'object' : kind;
+				return name === undefined || (name === test.name) === result ? [type] : [];
+			}
+			case 'equal': {
+				const same = other => isEmpty(other) || empty ? isEmpty(other) && empty && (test.loose || this.#kind(other) === kind) : undefined;
+				if (!test.types) return [type];
+				if (!result) {
+					if (test.types.length !== 1) return [type];
+					const [other] = test.types;
+					return same(other) || !empty && literal !== undefined && literal === this.#literal(other) ? [] : [type];
+				}
+				return [...new Set(test.types.flatMap(other => {
+					const known = same(other);
+					if (known !== undefined) return known ? [type] : [];
+					const value = this.#literal(other), otherKind = this.#kind(other);
+					if (literal !== undefined && value !== undefined && literal !== value || kind && otherKind && kind !== otherKind) return [];
+					return checker.isTypeAssignableTo(other, type) ? [other] : [type];
+				}))];
+			}
+			case 'is': {
+				if (!result) return checker.isTypeAssignableTo(type, test.type) ? [] : [type];
+				return [...new Set(items(test.type).flatMap(other => checker.isTypeAssignableTo(type, other) ? [type] : checker.isTypeAssignableTo(other, type) ? [other] :
+					kind && this.#kind(other) && kind !== this.#kind(other) ? [] : [type]))];
+			}
+			case 'in': {
+				if (kind && kind !== 'object') return [];
+				const field = checker.getPropertyOfType(type, test.name);
+				return !result && field && !isOptional(field) ? [] : [type];
+			}
+			case 'member': {
+				if (empty) return test.optional && this.apply(checker.getUndefinedType(), test.test, result).length ? [type] : [];
+				const field = checker.getPropertyOfType(type, test.name);
+				if (!field) return [type];
+				const values = items(fullType(checker, { symbol: field, type: checker.getTypeOfSymbol(field) }));
+				return values.some(value => this.apply(value, test.test, result).length) ? [type] : [];
+			}
 		}
-		if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.InKeyword && parent.right === at || ts.isSwitchStatement(parent) && parent.expression === at) return { test: at };
-		if (isComparison(parent)) {
-			const other = unparen(parent.left === at ? parent.right : parent.left);
-			if (!isEmpty(other)) return { test: parent };
-			const loose = [K.EqualsEqualsToken, K.ExclamationEqualsToken].includes(parent.operatorToken.kind);
-			return { test: parent, left: without(loose ? empty : other.kind === K.NullKeyword ? ts.TypeFlags.Null : ts.TypeFlags.Undefined | ts.TypeFlags.Void) };
+		return [type];
+	}
+	/** The types that the other side of a comparison can have. */
+	operand(node) {
+		const at = unparen(node), read = isAccess(at) || ts.isIdentifier(at) && at.text !== 'undefined' ? declaredRead(this.checker, at) : {};
+		return read.parts ?? items(read.type ? fullType(this.checker, read) : this.checker.getTypeAtLocation(at));
+	}
+	instance(node) {
+		const prototype = this.checker.getTypeAtLocation(node).getProperty('prototype');
+		return prototype && { kind: 'is', type: this.checker.getTypeOfSymbolAtLocation(prototype, node) };
+	}
+	predicate(call) {
+		const signature = this.checker.getResolvedSignature(call), found = signature && this.checker.getTypePredicateOfSignature(signature);
+		if (!found || found.parameterIndex === undefined) return;
+		return { argument: call.arguments[found.parameterIndex], asserts: found.kind === ts.TypePredicateKind.AssertsIdentifier, test: found.type ? { kind: 'is', type: found.type } : { kind: 'truthy' } };
+	}
+
+	// States of single reads.
+	/** The types that a value can have although TypeScript does not show them. */
+	valueExtras(node) {
+		const at = bare(node), extras = (...list) => list.includes(this.every) ? this.every : join(...list) ?? clean;
+		if (ts.isConditionalExpression(at)) return extras(this.valueExtras(at.whenTrue), this.valueExtras(at.whenFalse));
+		if (isChoice(at)) return extras(this.valueExtras(at.left), this.valueExtras(at.right));
+		if (ts.isBinaryExpression(at) && (isWrite(at) || at.operatorToken.kind === K.CommaToken)) return this.valueExtras(at.right);
+		if (ts.isObjectLiteralExpression(at) || ts.isArrayLiteralExpression(at)) {
+			const parts = ts.isArrayLiteralExpression(at) ? at.elements : at.properties.map(item => item.initializer ?? (ts.isShorthandPropertyAssignment(item) ? item.name : undefined));
+			return parts.some(part => part && !ts.isSpreadElement(part) && this.valueExtras(part).size) ? this.every : clean;
 		}
-		if (ts.isCallExpression(parent) && parent.arguments.includes(at)) {
-			const signature = checker.getResolvedSignature(parent);
-			if (signature && checker.getTypePredicateOfSignature(signature)) return { test: parent };
-			return;
+		if (!isAccess(at) && !ts.isIdentifier(at)) return clean;
+		const state = this.state(at), shown = this.checker.getTypeAtLocation(at);
+		return state === this.every ? state : new Set([...state].filter(type => !this.covers(shown, type)));
+	}
+	// Whether a variable needs its flow at all.
+	#stable(symbol, node) {
+		const writes = this.sound.assignments.get(symbol) ?? [], { valueDeclaration: declaration } = symbol, owner = functionOwner(node);
+		if (writes.length && (functionOwner(declaration) !== owner || writes.some(write => functionOwner(write) !== owner))) return false;
+		if (this.#sources.has(symbol)) return !this.#sources.get(symbol);
+		if (this.#active.has(symbol)) { this.#active.add('cycle'); return true; }
+		this.#active.add(symbol);
+		const sources = [ts.isVariableDeclaration(declaration) && declaration.initializer, ...writes.map(write => isWrite(write) && write.right)].filter(Boolean);
+		const extra = sources.some(source => this.valueExtras(source).size);
+		this.#active.delete(symbol);
+		// A cycle leaves the answer open unless this variable began the search.
+		if (extra || !this.#active.has('cycle') || this.#active.size === 1) this.#sources.set(symbol, extra);
+		if (this.#active.size === 1) this.#active.delete('cycle');
+		return !extra;
+	}
+	#declared(node) { const read = declaredRead(this.checker, node); return read.parts ?? (read.type ? items(fullType(this.checker, read)) : []); }
+	#owner(node) {
+		return ts.findAncestor(node, at => ts.isSourceFile(at) || isFunction(at) && !!at.body && !ts.isTypeNode(at) && (at.parameters.includes(this.#part(node, at)) || at.body === this.#part(node, at)) ||
+			ts.isPropertyDeclaration(at) && at.initializer && at.initializer === this.#part(node, at) || ts.isClassStaticBlockDeclaration(at));
+	}
+	#part(node, owner) { let at = node; while (at.parent && at.parent !== owner) at = at.parent; return at; }
+	flow(node, reference, declared) {
+		const owner = this.#owner(node);
+		if (!this.#flows.has(owner)) this.#flows.set(owner, []);
+		const flows = this.#flows.get(owner);
+		// The type of a member depends on the type of its receiver.
+		let flow = flows.find(item => this.same(item.reference, reference) && item.all.size === new Set(declared).size && declared.every(type => item.all.has(type)));
+		if (!flow) { flow = new Flow(this, owner, reference, declared); flows.push(flow); }
+		return flow;
+	}
+	state(node) {
+		const reference = this.reference(node);
+		// TypeScript narrows no other reads, except for members of super.
+		if (!reference) { let root = unparen(node); while (isAccess(root)) root = unparen(root.expression); return root.kind === K.SuperKeyword ? this.every : clean; }
+		if (!reference.steps.length) {
+			if (reference.root === 'this' || !reference.root.valueDeclaration) return clean;
+			const { valueDeclaration: declaration } = reference.root;
+			if (!ts.isVariableDeclaration(declaration) && !ts.isParameter(declaration) && !ts.isBindingElement(declaration) || this.#stable(reference.root, node)) return clean;
 		}
-		while (ts.isTypeOfExpression(parent) || ts.isParenthesizedExpression(parent)) { at = parent; parent = at.parent; }
-		if (at.kind === K.TypeOfExpression || ts.isParenthesizedExpression(at) && ts.isTypeOfExpression(unparen(at))) return isComparison(parent) ? { test: parent } : undefined;
-		return this.sound.isFreshGuardRead(read) ? { test: at, left: without(empty) } : undefined;
+		const flow = this.flow(node, reference, this.#declared(node));
+		return flow.states.get(node) ?? this.every;
 	}
-	// Whether a constructor of the program can change anything but its object.
-	constructs(node, seen = new Set()) {
-		const decl = ts.isIdentifier(node.expression) && this.sound.types.symbol(node.expression)?.valueDeclaration;
-		// A built-in constructor can call its argument, as Promise does.
-		if (decl && decl.getSourceFile().isDeclarationFile)
-			return !!node.arguments?.some(arg => ts.isSpreadElement(arg) || this.checker.getTypeAtLocation(arg).getCallSignatures().length);
-		if (!decl || !ts.isClassLike(decl)) return true;
-		if (seen.has(decl)) return false;
-		seen.add(decl);
-		let effects = false;
-		const check = child => {
-			if (isFunction(child) && !ts.isConstructorDeclaration(child)) return;
-			if (ts.isCallExpression(child) && child.expression.kind !== K.SuperKeyword) effects = true;
-			if (isWrite(child) && !(ts.isPropertyAccessExpression(child.left) && child.left.expression.kind === K.ThisKeyword)) effects = true;
-			if (isAccess(child) && this.sound.memberSymbol(child)?.declarations?.some(ts.isAccessor)) effects = true;
-			if (ts.isNewExpression(child) && this.constructs(child, seen)) effects = true;
-			ts.forEachChild(child, check);
-		};
-		for (const member of decl.members) if (ts.isConstructorDeclaration(member) || ts.isPropertyDeclaration(member)) check(member);
-		const base = decl.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0];
-		return effects || !!base && this.constructs(base, seen);
-	}
-	// Whether a built-in call can neither reach application code nor change a field.
-	inert(call) {
-		const { checker, sound } = this;
-		let declaration = checker.getResolvedSignature(call)?.declaration;
-		if (declaration && ts.isFunctionTypeNode(declaration) && ts.isPropertySignature(declaration.parent)) declaration = declaration.parent;
-		const { primitiveFile } = sound.options, file = declaration?.getSourceFile();
-		if (!file?.isDeclarationFile || !primitiveFile || path.relative(path.dirname(primitiveFile), file.fileName).startsWith('..')) return false;
-		const isPlain = type => items(type).every(item => item.flags & plain || sound.types.nativeKind(item));
-		if (!call.arguments.every(arg => !ts.isSpreadElement(arg) && isPlain(checker.getTypeAtLocation(arg)))) return false;
-		if (path.resolve(file.fileName) === path.resolve(primitiveFile)) return true;
-		const owner = ts.isTypeLiteralNode(declaration.parent) ? declaration.parent.parent : declaration.parent;
-		if (!(ts.isInterfaceDeclaration(owner) || ts.isVariableDeclaration(owner)) || !inert.has(owner.name.text)) return false;
-		// The text of a list can come from its elements.
-		if (!['join', 'toString', 'toLocaleString'].includes(declaration.name?.text)) return true;
-		const receiver = checker.getTypeAtLocation(call.expression.expression);
-		return isPlain(receiver) || checker.getIndexInfosOfType(receiver).every(info => isPlain(info.type));
-	}
-	// Whether a candidate can change the value of a reference with these keys.
-	// They are undefined for a reference to an element or a built-in member.
-	changes(candidate, keys) {
-		const { sound } = this;
-		if (ts.isCallExpression(candidate)) return candidate.expression.kind !== K.SuperKeyword && !(keys && this.inert(candidate));
-		if (ts.isNewExpression(candidate)) return this.constructs(candidate);
-		if (ts.isAwaitExpression(candidate) || ts.isYieldExpression(candidate)) return true;
-		// Only the iterator of a list runs no application code.
-		if (ts.isForOfStatement(candidate)) return !!candidate.awaitModifier || !sound.isArray(candidate.expression);
-		if (isAccess(candidate) && sound.memberSymbol(candidate)?.declarations?.some(ts.isGetAccessorDeclaration)) return true;
-		const target = isWrite(candidate) ? unparen(candidate.left) : isStep(candidate) ? unparen(candidate.operand) : ts.isDeleteExpression(candidate) ? unparen(candidate.expression) : undefined;
-		if (!target || ts.isIdentifier(target)) return false;
-		if (keys && ts.isElementAccessExpression(target) && sound.isArray(target.expression)) return false;
-		if (!ts.isPropertyAccessExpression(target) || !keys || keys.has(target.name.text)) return true;
-		// A data field of another name is another slot, whatever the object is.
-		const decl = sound.memberSymbol(target)?.valueDeclaration;
-		return !decl || !ts.isPropertyDeclaration(decl) && !ts.isParameter(decl);
-	}
-	/** Whether a call or store can lie between the test and the read. */
+	/** Whether the value can have a type outside of the one TypeScript shows. */
 	outdated(node, read, narrowed) {
-		const { declaration } = read, declared = fullType(this.checker, read);
-		const owner = functionOwner(node), scope = owner?.body ?? node.getSourceFile(), end = node.getStart();
-		const matches = this.matcher(node, owner);
-		let keys = new Set();
-		for (let at = node; isAccess(at) || ts.isNonNullExpression(at) || ts.isParenthesizedExpression(at); at = at.expression) {
-			if (!isAccess(at)) continue;
-			const member = ts.isPropertyAccessExpression(at) && this.sound.memberSymbol(at)?.valueDeclaration;
-			if (!member || member.getSourceFile().isDeclarationFile) { keys = undefined; break; }
-			keys.add(at.name.text);
-		}
-		const own = candidate => isWrite(candidate) && matches(unparen(candidate.left)) || isStep(candidate) && matches(unparen(candidate.operand));
-		let start = declaration && declaration.getSourceFile() === node.getSourceFile() && declaration.getEnd() < end && inside(declaration, scope) ? declaration.getEnd() : scope.getStart();
-		walk(scope, candidate => {
-			if (candidate.getEnd() >= end || functionOwner(candidate) !== owner) return;
-			// The last store on every path gives the type.
-			if (own(candidate) && ts.isExpressionStatement(candidate.parent) && inside(node, candidate.parent.parent) && !ts.isIfStatement(candidate.parent.parent) &&
-				!isLoop(candidate.parent.parent) && !ts.isCaseOrDefaultClause(candidate.parent.parent)) start = Math.max(start, candidate.getEnd());
-			if (matches(candidate)) {
-				const found = this.testOf(candidate, declared);
-				// A test of an outdated value has to prove the whole type.
-				if (found && this.dominates(found.test, node) && (!this.retested.has(candidate) ||
-					found.left?.every(item => this.checker.isTypeAssignableTo(item, narrowed)))) start = Math.max(start, found.test.getEnd());
-			} else if (isComparison(candidate) && this.dominates(candidate, node) && [candidate.left, candidate.right].some(side => {
-				// A discriminant. Its receiver is a read with a check of its own.
-				let read = false;
-				walk(side, child => { if (isAccess(child) && matches(unparen(child.expression))) read = true; });
-				return read;
-			})) start = Math.max(start, candidate.getEnd());
-			else if (ts.isSwitchStatement(candidate.parent) && candidate.parent.expression === candidate && isAccess(unparen(candidate)) &&
-				matches(unparen(unparen(candidate).expression)) && this.dominates(candidate, node)) start = Math.max(start, candidate.getEnd());
-		});
-		// A loop around the read, but not around the test, repeats its body.
-		let loop;
-		for (let parent = node.parent; parent && parent !== scope.parent && !isFunction(parent); parent = parent.parent)
-			if (isLoop(parent) && parent.getStart() >= start) loop = parent;
-		// The last part of a `for` runs after the body.
-		const step = ts.findAncestor(node, parent => isFunction(parent) ? 'quit' : !!parent.parent && ts.isForStatement(parent.parent) && parent.parent.incrementor === parent);
-		let changed = false;
-		const visit = candidate => {
-			// TypeScript follows a store to the same reference on every path.
-			if (changed || own(candidate) || isFunction(candidate) && candidate !== owner) return;
-			const before = candidate.getStart() >= start && candidate.getEnd() <= end, repeated = loop && inside(candidate, loop) && candidate !== loop;
-			const body = step && inside(candidate, step.parent.statement) && this.repeats(candidate, step.parent);
-			if ((before && this.reaches(candidate, node) || repeated && this.repeats(candidate, loop) || body) && this.changes(candidate, keys)) changed = true;
-			ts.forEachChild(candidate, visit);
-		};
-		visit(scope);
-		return changed;
+		const state = this.state(node);
+		return state === this.every || [...state].some(type => !this.covers(narrowed, type));
 	}
-	// Whether control can go from an earlier candidate on to the read.
-	reaches(candidate, node) {
-		for (let at = candidate, parent = at.parent; parent; at = parent, parent = parent.parent) {
-			if (inside(node, parent)) {
-				if (ts.isIfStatement(parent) && at !== parent.expression || ts.isConditionalExpression(parent) && at !== parent.condition) return false;
-				return true;
-			}
-			const common = ts.findAncestor(parent, scope => inside(node, scope));
-			if (ts.isReturnStatement(parent) && !caught(parent, common, false)) return false;
-			for (const statement of following(at)) if (leaves(statement, common, false)) return false;
-		}
-		return true;
+	/** The name of the field that an element of a pattern reads, if it is known. */
+	key(element, index) {
+		if (ts.isArrayBindingPattern(element.parent)) return String(index);
+		const name = element.propertyName ?? element.name;
+		if (!ts.isComputedPropertyName(name)) return name.text;
+		const type = this.checker.getTypeAtLocation(name.expression);
+		return type.flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral) ? String(type.value) : undefined;
 	}
-	repeats(candidate, loop) {
-		for (let at = candidate, parent = at.parent; at !== loop; at = parent, parent = parent.parent) {
-			if (ts.isReturnStatement(parent) && !caught(parent, loop, false)) return false;
-			for (const statement of following(at)) if (leaves(statement, loop, true)) return false;
+	/** Whether a name in a pattern takes the outdated type of a field. */
+	outdatedPattern(element) {
+		const declaration = ts.walkUpBindingElementsAndPatterns(element), path = [];
+		if (!ts.isVariableDeclaration(declaration) || !declaration.initializer || element.dotDotDotToken || element.initializer || !ts.isIdentifier(element.name)) return false;
+		for (let at = element; ts.isBindingElement(at); at = at.parent.parent) {
+			if (at.dotDotDotToken) return false;
+			const key = this.key(at, at.parent.elements.indexOf(at));
+			if (key === undefined) return false;
+			path.unshift(key);
 		}
-		return true;
+		const base = this.reference(declaration.initializer);
+		if (!base) return false;
+		// Walk the declared types. TypeScript shows the narrowed one.
+		let type = this.checker.getTypeAtLocation(declaration.initializer), field;
+		for (const key of path) {
+			field = type && this.checker.getPropertyOfType(this.checker.getNonNullableType(type), key);
+			if (!field) return false;
+			type = fullType(this.checker, { symbol: field, type: this.checker.getTypeOfSymbol(field) });
+		}
+		const shown = this.checker.getTypeAtLocation(element.name);
+		if (items(type).every(item => this.covers(shown, item))) return false;
+		const reference = { ...base, steps: [...base.steps, ...path], names: new Set([...base.names, ...path]), elements: base.elements || path.some(key => /^\d+$/.test(key)) };
+		const state = this.flow(declaration, reference, items(type)).states.get(element);
+		return !state || [...state].some(item => !this.covers(shown, item));
 	}
 	/**
 	 * A guard reads the value again, so its test is right with the declared
 	 * type. The result can still show the lost part: `flag && other` is then
 	 * undefined where TypeScript promises a Boolean. Only a condition hides it.
 	 */
-	retest(node, read) {
-		const { checker } = this, declared = fullType(checker, read);
+	retest(node, read, narrowed) {
+		const { checker } = this;
+		if (read.parts) return false;
+		const declared = fullType(checker, read), nodes = [node];
 		let at = node, parent = at.parent, value = true;
-		while (ts.isParenthesizedExpression(parent) || ts.isTypeOfExpression(parent) || ts.isPrefixUnaryExpression(parent) && parent.operator === K.ExclamationToken) {
+		while (ts.isParenthesizedExpression(parent) || ts.isTypeOfExpression(parent) || isNot(parent)) {
 			if (!ts.isParenthesizedExpression(parent)) value = false;
+			else if (value) nodes.push(parent);
 			at = parent; parent = at.parent;
 		}
-		const nodes = [node];
 		// A test gives a Boolean or selects a branch.
 		const tests = !value || isCondition(at, parent) || isComparison(parent) || ts.isSwitchStatement(parent) && parent.expression === at;
 		if (!tests) {
+			if (this.#inherited(at, node, narrowed)) return this.#record(nodes, node);
 			if (!isChoice(parent)) return false;
-			const left = parent.left === at, choice = parent;
+			const left = parent.left === at, choice = parent, own = nodes.length;
 			while (isChoice(parent) || ts.isParenthesizedExpression(parent)) {
 				nodes.push(parent);
 				at = parent; parent = at.parent;
 			}
-			if (!isCondition(at, parent) && !(ts.isPrefixUnaryExpression(parent) && parent.operator === K.ExclamationToken)) {
+			if (!isCondition(at, parent) && !isNot(parent)) {
 				if (!left || choice.operatorToken.kind === K.AmpersandAmpersandToken) return false;
-				nodes.length = 1;
+				nodes.length = own;
 				const present = checker.getNonNullableType(declared), result = checker.getTypeAtLocation(choice);
 				const numeric = type => items(type).every(item => item.flags & ts.TypeFlags.NumberLike || this.sound.types.nativeKind(item));
 				if (!(numeric(present) && numeric(result)) && !checker.isTypeAssignableTo(present, checker.getBaseTypeOfLiteralType(result))) return false;
 			}
 		}
-		for (const item of nodes) this.retested.set(item, node);
-		return true;
+		return this.#record(nodes, node);
+	}
+	#record(nodes, node) { for (const item of nodes) this.retested.set(item, node); return true; }
+	// A member of the base class works for every value.
+	#inherited(at, node, narrowed) {
+		const access = at.parent;
+		if (!isAccess(access) || access.expression !== at || isTarget(access) || ts.isOptionalChain(access)) return false;
+		const names = this.effects.names(access), state = this.state(node);
+		if (state === this.every || names?.length !== 1) return false;
+		const shown = this.checker.getPropertyOfType(narrowed, names[0]);
+		return !!shown && [...state].every(type => {
+			if (this.covers(narrowed, type)) return true;
+			const field = !isEmpty(type) && type.isClass() && this.checker.isTypeAssignableTo(narrowed, type) && this.checker.getPropertyOfType(type, names[0]);
+			return !!field && !isOptional(field) && this.covers(this.checker.getTypeOfSymbol(shown), this.checker.getTypeOfSymbol(field));
+		});
 	}
 }

@@ -130,9 +130,8 @@ test('a use of a value that a call can lose needs a const', () => {
 		`${test}{ class B { n: i32 = 2; } const b = new B(); return this.v + b.n; }`,
 	]) assert.doesNotThrow(() => compile(body(code)), code);
 	assert.throws(() => compile(body(`if (typeof this.v !== 'string') { this.lose(); return this.v; }`, 'i32 | string')), LOST);
-	// The text of an object can come from application code.
 	assert.throws(() => compile(`let v: i32 | undefined = 1; class T { toString(): string { v = undefined; return 't'; } }
-		function f(t: T): i32 { if (v !== undefined) { console.log(String(t)); return v; } return 0; }\nconsole.log(f(new T()));`), LOST);
+		function f(t: T): i32 { if (v !== undefined) { console.log(t.toString()); return v; } return 0; }\nconsole.log(f(new T()));`), LOST);
 	// The result would show the lost part.
 	assert.throws(() => compile(`class A { v: string | undefined = 'a'; lose(): void { this.v = undefined; }
 		run(): string { if (this.v !== undefined) { this.lose(); return this.v && 'b'; } return ''; } }\nconsole.log(new A().run());`), LOST);

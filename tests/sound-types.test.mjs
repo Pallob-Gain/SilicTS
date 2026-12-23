@@ -191,7 +191,7 @@ const adversarial = [
 	['native callback generic return survives map', 'const a=[1].map(n=>u8(n)+u8(1)); const b:number[]=a;', C.assignment],
 	['native callback generic return survives Promise', 'const a=Promise.resolve(u8(1)+u8(2)); const b:Promise<number>=a;', C.assignment],
 	['closure mutable narrowing after call', "let x:string|null='a'; const clear=()=>{x=null;}; if(x!==null){clear(); const s:string=x;}", C.narrowing],
-	['async property narrowing after await', "const o:{x:string|null}={x:'a'}; async function f(){if(o.x!==null){await Promise.resolve(0); const s:string=o.x;}}", C.narrowing],
+	['async property narrowing after await', "const o:{x:string|null}={x:'a'}; function clear(){o.x=null;} async function f(){if(o.x!==null){await Promise.resolve(0); const s:string=o.x;}}", C.narrowing],
 	['native through destructuring', 'const o={n:u8(1)+u8(2)}; const {n}=o; const x:number=n;', C.assignment],
 	['native through inferred array destructuring', 'const a=[u8(1)+u8(2)]; const [n]=a; const x:number=n;', C.assignment],
 	['native destructuring assignment', 'let x:number=0; ({n:x}={n:u8(1)+u8(2)});', C.assignment],
@@ -204,6 +204,9 @@ const adversarial = [
 	['extra actual optional parameter', 'const a:(x?:number)=>number=(x)=>x??0; const b:()=>number=a;', C.assignment],
 	['nested array readonly cannot become mutable', 'const a:Readonly<{x:readonly number[]}>={x:[1]}; const b:{readonly x:number[]}=a;', C.assignment],
 ];
+// The runtime writes "[object Object]" without a call of the method.
+adversarial.push(...["String(p)", "`a${p}`", "'a' + p", "[p].join()", "s += p"].map(use => [`text of an object with its own conversion, ${use}`,
+	`class P { a: i32 = 1; toString(): string { return 'P'; } } const p = new P(); let s = ''; ${use.startsWith('s') ? use : `s = ${use}`};`, C.unsupported]));
 for (const [name, source, code] of adversarial) test('soundness adversary rejects ' + name, () => rejects(source, code));
 const idioms = [
 	['inferred native function returns', 'function f(){return u8(1)+u8(2);} const n:u8=f();'],

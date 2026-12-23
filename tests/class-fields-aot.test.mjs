@@ -363,10 +363,12 @@ test('an expanded method leaves the traversals and lookups around it as they are
 	function words(): string { let s = ''; for (let i: i32 = 0; i < 2; i++) { meter.add(i); for (const [k, v] of names) if (v % 7 === i) s += k + '-'; } return s; }
 	function lookups(): i32 { let t: i32 = 0; for (let i: i32 = 0; i < 5; i++) { meter.add(i); for (let k: i32 = 0; k < 25; k++) t += map.get(k) ?? 1; } return t; }
 	function parsed(): i32 { let t: i32 = 0; for (let i: i32 = 0; i < 5; i++) { meter.add(i); for (let k: i32 = 0; k < 20; k++) t += i32(parseInt(texts[k].slice(4))); } return t; }
-	console.log(pairs(), members(), words(), lookups(), parsed(), meter.total);`,
-['3800 600 n0-n7-n14-n1-n8-n15- 2875 950 41'], ir => {
+	function own(): i32 { let t: i32 = 0; for (let i: i32 = 0; i < 5; i++) meter.add(i); const own = new Set<i32>(set); for (const v of own) t += v; return t; }
+	function keys(): i32 { let t: i32 = 0; for (let i: i32 = 0; i < 5; i++) { meter.add(i); for (const [k, v] of map) t = (t + k) & 0xfffff; } return t; }
+	console.log(pairs(), members(), words(), lookups(), parsed(), own(), keys(), meter.total);`,
+['3800 600 n0-n7-n14-n1-n8-n15- 2875 950 190 950 61'], ir => {
 	const bodies = functions(ir);
-	assert.equal(bodies.filter(body => calls(body, 'table_rows')).length, 2);
+	assert.equal(bodies.filter(body => calls(body, 'table_rows')).length, 4);
 	for (const body of bodies.filter(body => calls(body, 'table_rows') || calls(body, 'math_parse_int')))
 		assert.ok(calls(body, 'release') <= 3, 'one release for each new iterator or text');
 }));

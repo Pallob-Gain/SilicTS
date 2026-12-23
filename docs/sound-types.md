@@ -137,11 +137,27 @@ class Pump {
 }
 ```
 
-The compiler reports every other use, such as `this.level + 1` or
-`this.level && other`, because its result has the wrong type. A call later in
-the body of a loop also counts, since the next pass reads the value after it.
-Calls of `console`, `Math`, strings, lists, Maps and Sets with plain values run
-no application code, so a narrowed field keeps its type across them.
+After such a test the field has its narrowed type again. The compiler reports
+every other use, such as `this.level + 1` or `this.level && other`, because its
+result has the wrong type. A copy of the outdated value, `const { level } = this`
+or `const level: i32 | undefined = this.level`, needs a test as well.
+
+The compiler follows the value along every path of a function: branches, loops,
+`switch`, labels, `try` and `finally`. A test proves something only on the paths
+where it decided. A store proves the type of the stored value.
+
+Only code that can write the value counts. A call can reach a write through
+other functions, a getter or setter, an iterator, a constructor, a decorator or a
+callback. A call of an unknown function, `await` and `yield` can reach every
+write in the program. Fields are told apart by name. A field that nothing writes
+after construction keeps its type, and so do names in a `const` pattern.
+
+## Call `toString` yourself
+
+Text of an object is `[object Object]`. The runtime calls no method of the
+object, so the compiler rejects `String(point)`, `${point}`, `'at ' + point` and
+`points.join()` when the class has its own `toString`. Write
+`point.toString()`, or `points.map(point => point.toString()).join()`.
 
 ## Declare names of a `switch` where they are used
 

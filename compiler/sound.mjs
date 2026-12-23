@@ -25,6 +25,7 @@ const unparen = node => { while (node && ts.isParenthesizedExpression(node)) nod
 const isFieldStore = node => isWrite(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
 	ts.isPropertyAccessExpression(node.left) && node.left.expression.kind === ts.SyntaxKind.ThisKeyword;
 const isFunction = node => ts.isFunctionLike(node) && !ts.isCallSignatureDeclaration(node) && !ts.isConstructSignatureDeclaration(node);
+const OUTDATED = 'This narrowing is invalid after a call, await, yield or store; bind it to a const first';
 const functionOwner = node => { for (let parent = node.parent; parent; parent = parent.parent) if (isFunction(parent)) return parent; };
 const nameOf = node => node && (ts.isIdentifier(node) || ts.isStringLiteral(node) || ts.isNumericLiteral(node) || ts.isPrivateIdentifier(node)) ? node.text : undefined;
 const literalKey = type => type.flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral) ? String(type.value) :
@@ -413,6 +414,7 @@ class SoundValidator {
 		if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) this.checkNarrowing(node);
 		if (ts.isIdentifier(node) && !this.isDeclarationName(node)) this.checkDirectTdz(node);
 		if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) this.checkMethodExtraction(node);
+		this.checkText(node);
 		if (ts.isExpressionNode(node) && this.typeAt(node).kind === 'void' && !this.voidDiscarded(node))
 			this.error(node, SOUND_CODES.void, 'A void result cannot be stored, narrowed or used; discard the call result');
 	}
@@ -1225,6 +1227,20 @@ class SoundValidator {
 		const name = keyType?.flags & (ts.TypeFlags.StringLiteral|ts.TypeFlags.NumberLiteral) ? String(keyType.value) : node.argumentExpression && (ts.isStringLiteral(node.argumentExpression)||ts.isNumericLiteral(node.argumentExpression)) ? node.argumentExpression.text : undefined;
 		return name === undefined ? undefined : this.checker.getPropertyOfType(presentType(this.checker, node.expression), name);
 	}
+	// The runtime converts an object to "[object Object]" and calls no method of it.
+	checkText(node) {
+		const binary = ts.isBinaryExpression(node) && [ts.SyntaxKind.PlusToken, ts.SyntaxKind.PlusEqualsToken].includes(node.operatorToken.kind);
+		const call = ts.isCallExpression(node) && node.expression, list = call && ts.isPropertyAccessExpression(call) && call.name.text === 'join' && this.isArray(call.expression);
+		const values = ts.isTemplateExpression(node) ? node.templateSpans.map(span => span.expression) : binary ? [node.left, node.right] :
+			list ? [call.expression] : call && ts.isIdentifier(call) && call.text === 'String' ? node.arguments : [];
+		for (const value of values) {
+			let type = this.checker.getTypeAtLocation(value);
+			if (list) type = this.checker.getIndexInfosOfType(type).find(info => !(info.keyType.flags & ts.TypeFlags.String))?.type ?? type;
+			const own = item => item.flags & ts.TypeFlags.Object && item.getProperties().some(member => (member.name === 'toString' || binary && member.name === 'valueOf' || member.name.startsWith('__@toPrimitive')) &&
+				member.declarations?.some(declaration => !declaration.getSourceFile().isDeclarationFile));
+			if ((type.isUnion() ? type.types : [type]).some(own)) this.error(value, SOUND_CODES.unsupported, 'Text of an object does not use its own conversion method; call the method directly');
+		}
+	}
 	checkMethodExtraction(node) {
 		if (this.writeTargets.has(node)) return;
 		const symbol = this.memberSymbol(node), declaration = this.types.receiverDeclaration(symbol?.valueDeclaration ?? symbol?.declarations?.[0]);
@@ -1270,21 +1286,30 @@ class SoundValidator {
 		return ts.isBinaryExpression(parent) && [ts.SyntaxKind.AmpersandAmpersandToken,ts.SyntaxKind.BarBarToken,ts.SyntaxKind.QuestionQuestionToken].includes(parent.operatorToken.kind) && parent.left === current;
 	}
 	checkNarrowing(node) {
-		if (this.isDeclarationName(node)) return;
+		if (this.isDeclarationName(node)) {
+			if (ts.isBindingElement(node.parent) && node.parent.name === node && this.narrowing.outdatedPattern(node.parent))
+				this.error(node, SOUND_CODES.narrowing, OUTDATED);
+			return;
+		}
 		// In { source: local }, source names a property. A computed [source]
 		// still reads a value and must keep its normal narrowing checks.
 		if (ts.isIdentifier(node) && ts.isBindingElement(node.parent) && node.parent.propertyName === node) return;
 		if(isWrite(node.parent)&&node.parent.operatorToken.kind===ts.SyntaxKind.EqualsToken&&node.parent.left===node || ts.isDeleteExpression(node.parent)&&node.parent.expression===node)return;
 		for(let parent=node.parent;parent;parent=parent.parent) { if(ts.isHeritageClause(parent)) return; if(ts.isStatement(parent) || isFunction(parent)) break; }
 		const read = declaredRead(this.checker, node), { symbol, declaration, type: declared } = read;
-		if (!declared) return;
 		const narrowed = this.checker.getTypeAtLocation(node);
+		if (read.parts?.some(part => !this.narrowing.covers(narrowed, part)) && this.narrowing.outdated(node, read, narrowed)) this.error(node, SOUND_CODES.narrowing, OUTDATED);
+		if (!declared) return;
 		const optionalNarrowed = !!(symbol?.flags & ts.SymbolFlags.Optional) && !(narrowed.flags & ts.TypeFlags.Undefined) && !(narrowed.isUnion() && narrowed.types.some(item=>item.flags & ts.TypeFlags.Undefined));
 		if (declared === narrowed && !optionalNarrowed || !this.checker.isTypeAssignableTo(narrowed, declared)) return;
 		let declaredDescription = this.types.type(declared);const narrowDescription = this.types.type(narrowed);
 		if(symbol?.flags & ts.SymbolFlags.Optional)declaredDescription=this.types.union([declaredDescription,{kind:'undefined'}]);
 		if(!this.types.assignable(declaredDescription,narrowDescription) && !this.types.assignable(narrowDescription,declaredDescription))return;
-		if(ts.isVariableDeclaration(node.parent)&&node.parent.initializer===node&&node.parent.type&&!this.types.assignable(declaredDescription,this.types.type(this.checker.getTypeFromTypeNode(node.parent.type))))return;
+		if(ts.isVariableDeclaration(node.parent)&&node.parent.initializer===node&&node.parent.type&&!this.types.assignable(declaredDescription,this.types.type(this.checker.getTypeFromTypeNode(node.parent.type)))) {
+			// The variable takes the declared type. Its own reads follow.
+			if (this.narrowing.outdated(node, read, narrowed)) this.narrowing.retested.set(node, node);
+			return;
+		}
 		const possibleNative=value=>value.kind==='unknown'||value.kind==='native'||value.kind==='parameter'&&possibleNative(value.constraint)||value.kind==='union'&&value.items.some(possibleNative);
 		const ordinaryNumeric=narrowDescription.kind==='number'||narrowDescription.parts?.some(item=>item.kind==='number');
 		if (ordinaryNumeric && possibleNative(declaredDescription)) {
@@ -1294,12 +1319,7 @@ class SoundValidator {
 		}
 		if (symbol?.declarations?.some(ts.isGetAccessorDeclaration))
 			this.error(node, SOUND_CODES.narrowing, 'Getter results cannot be narrowed across reads; bind the result to a const first');
-		const property = ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node);
-		const writes = this.assignments.get(symbol) ?? [];
-		const closureMutable = !property && writes.some(write => functionOwner(write) !== functionOwner(declaration));
-		if (!property && !closureMutable && (ts.isParameter(declaration) || ts.isVariableDeclaration(declaration))) return;
-		if (this.narrowing.outdated(node, read, narrowed) && !this.narrowing.retest(node, read))
-			this.error(node, SOUND_CODES.narrowing, 'This narrowing is invalid after a call, await, yield or store; bind it to a const first');
+		if (this.narrowing.outdated(node, read, narrowed) && !this.narrowing.retest(node, read, narrowed)) this.error(node, SOUND_CODES.narrowing, OUTDATED);
 	}
 	checkDirectTdz(node) {
 		const declaration = this.types.symbol(node)?.valueDeclaration;
