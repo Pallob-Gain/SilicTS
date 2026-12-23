@@ -243,7 +243,7 @@ export class NarrowingCheck {
 		for (let parent = node.parent; parent && parent !== scope.parent && !isFunction(parent); parent = parent.parent)
 			if (isLoop(parent) && parent.getStart() >= start) loop = parent;
 		// The last part of a `for` runs after the body.
-		const step = ts.findAncestor(node, parent => isFunction(parent) ? 'quit' : ts.isForStatement(parent.parent) && parent.parent.incrementor === parent);
+		const step = ts.findAncestor(node, parent => isFunction(parent) ? 'quit' : !!parent.parent && ts.isForStatement(parent.parent) && parent.parent.incrementor === parent);
 		let changed = false;
 		const visit = candidate => {
 			// TypeScript follows a store to the same reference on every path.
