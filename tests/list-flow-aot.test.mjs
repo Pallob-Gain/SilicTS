@@ -144,6 +144,48 @@ test('an array callback runs inside its caller', () => {
 test('lists and callbacks match Node, the interpreter and LLVM', { timeout: 300_000 }, t =>
 	compareTyped(t, fixture, nodeLogs(fixture), () => {}));
 
+// The verifier follows both ends of a finally and the exit of an endless
+// loop. The result of the callback must have a value on each such path.
+const exits = `
+function doubled(v: i32[]): i32[] { return v.map(x => { try { if (x === 2) return 50; } finally { log += 'f'; } return x; }); }
+function stepped(v: i32[]): i32[] { return v.map(x => { let n = x; while (true) { n += 3; if (n > 9) return n; } }); }
+function nested(v: i32[]): i32[] {
+	return v.map(x => {
+		try {
+			try { if (x === 1) return x * 7; if (x === 2) throw new Error('two'); }
+			finally { log += 'i'; if (x === 3) return 33; }
+		} catch (error) { log += error.message; return 22; }
+		finally { log += 'o'; }
+		return x;
+	});
+}
+function kept(v: i32[]): i32[] { return v.filter(x => { let n = x; do { n += 3; if (n > 9) return n === 10; } while (true); }); }
+function found(v: i32[]): i32 { return v.find(x => { for (const y of v) { try { if (y === 2) return x === y; } finally { log += y; } } return false; }) ?? -1; }
+function placed(v: string[]): i32 { return v.findIndex(x => { for (;;) { try { return x === 'c'; } finally { log += x; } } }); }
+function any(v: i32[]): boolean { return v.some(x => { if (true) return x > 2; }); }
+function all(v: i32[]): boolean { return v.every(x => { outer: while (true) { for (const y of v) { if (y > x) continue outer; if (y === x) return x < 3; } } }); }
+function folded(v: i32[]): i32 { return v.reduce((a, x) => { try { if (x === 2) return a * 5; } finally { log += a; } return a + x; }); }
+function joined(v: string[]): string { return v.reduce((a, x) => { switch (x) { case 'b': try { return a; } finally { log += '!'; } default: return a + x; } }, '<'); }
+let log = '';
+const v: i32[] = [1, 2, 3, 4], s = ['a', 'b', 'c'];
+console.log(doubled(v).join(), stepped(v).join(), nested(v).join(), kept(v).join(), log); log = '';
+console.log(found(v), placed(s), any(v), all(v), folded(v), joined(s), log);
+`;
+const generated = `
+function* upto(n: i32): Generator<i32, void, void> { try { for (let i: i32 = 0; i < n; i++) yield i; } finally { log += 'u'; } }
+let log = '';
+const v: i32[] = [1, 2, 3];
+console.log(v.map(x => { for (const y of upto(9)) { if (y > x) return y * 2; } return x; }).join(),
+	v.filter(x => { for (const y of upto(9)) { try { if (y > x) return y > 2; } finally { log += y; } } return false; }).join(),
+	v.find(x => { for (const y of upto(2)) if (y === x) return true; return false; }),
+	v.some(x => { for (const y of upto(3)) { if (y === 2) return x === y; } return false; }),
+	v.reduce((a, x) => { for (const y of upto(4)) if (y === x) return a + y; return a; }, 10), log);
+`;
+for (const [name, source] of [['a finally or an endless loop', exits], ['a generator loop', generated]]) {
+	test(`a callback inside its caller returns out of ${name}`, { timeout: 300_000 }, t =>
+		compareTyped(t, source, nodeLogs(source), () => {}));
+}
+
 for (const [make, seeds] of [[listProgram, [3, 11, 29]], [recordProgram, [2, 7, 13]]]) for (const seed of seeds) {
 	test(`${make.name} ${seed} matches Node, the interpreter and LLVM`, { timeout: 300_000 }, t => {
 		const source = make(seed);

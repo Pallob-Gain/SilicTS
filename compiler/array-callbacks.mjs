@@ -63,6 +63,20 @@ export function returnedValues(fn) {
 	return found.every(Boolean) ? found : undefined;
 }
 
+/** Whether control can pass the last instruction of the code after `start`. */
+function reachesEnd(fn, start) {
+	const code = fn.instructions, seen = new Set([start]);
+	for (const { function: id, start: from, catchPC } of fn.compiler.handlers) if (id === fn.id && from >= start) seen.add(catchPC);
+	for (const pc of seen) {
+		if (pc === code.length) return true;
+		const [op, , , target] = code[pc];
+		// A jump out of the body has no target yet.
+		if ((op === OP.JUMP || op === OP.JUMP_FALSE) && target > start) seen.add(target);
+		if (![OP.JUMP, OP.RETURN, OP.THROW, OP.PANIC].includes(op)) seen.add(pc + 1);
+	}
+	return false;
+}
+
 function bindParameter(lib, fn, parameter, value) {
 	const { compiler } = lib, { name } = parameter;
 	const fixed = ts.isIdentifier(name) && !compiler.controlFlowLanguage.assignedNames().has(compiler.resolveSymbol(name)) &&
@@ -137,11 +151,15 @@ export function emitArrayCallback(lib, fn, name, object, node, body, steady) {
 		fn.loops.push(loop);
 		for (const [i, parameter] of body.parameters.entries()) bindParameter(lib, fn, parameter, inputs[i]);
 		if (ts.isBlock(body.body)) {
-			returned = used ? fn.register(node) : undefined;
-			(fn.inlineBodies ??= []).push({ loop, returned, last: body.body.statements.at(-1) });
+			const last = body.body.statements.at(-1), entry = fn.instructions.length;
+			returned = loop.returned = used ? fn.register(node) : undefined;
+			(fn.inlineBodies ??= []).push({ loop, last });
 			fn.block(body.body);
 			fn.inlineBodies.pop();
 			if (used && body.flags & ts.NodeFlags.HasImplicitReturn) fn.emit(OP.MOVE, returned, lib.undefined(fn, node));
+			// The verifier also follows the normal end of a finally and the
+			// exit of `while (true)`, which the program never takes.
+			else if (used && !ts.isReturnStatement(last) && reachesEnd(fn, entry)) fn.emit(OP.PANIC, 2, 0, 0, last);
 		} else if (used) returned = fn.expression(body.body);
 		else fn.discardExpression(body.body);
 		fn.loops.pop();
