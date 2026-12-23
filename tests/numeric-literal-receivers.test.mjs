@@ -136,6 +136,17 @@ test('nested literals in collections, generic calls and loops keep the width of 
 	switch ([5, 6].at(0)) { case 5: console.log('five'); break; default: console.log('other'); }
 `, ['3 3 2 2.75', '2', '3', '2 2.5 1 2', '2 2.75 2 2.75', '2 0.25 2.5 2.5', '2 2.5', '2.5', '2', '3', '3', '4', '5 5.5 1', 'real bound', 'five'], () => {}));
 
+test('an accumulator without a written type takes the width of a const list', t => compareTyped(t, `
+	const L = [5, 6] as const, ones: (1 | 2)[] = [1, 2], [a, b] = [5, 6] as const;
+	let direct = 0, alias = 0, set = 0, union = 0, pattern = 0;
+	for (const x of [5, 6, 7] as const) direct += x;
+	for (const x of L) alias += x;
+	for (const x of new Set([5, 6, 7] as const)) set += x;
+	for (const x of ones) union += x;
+	pattern += a + b;
+	console.log(direct / 4, alias / 2, set / 4, union / 2, pattern / 2);
+`, ['4 5 4 1 5'], () => {}));
+
 test('a literal argument converts to the element type, but its own slots must agree', () => {
 	const compile = source => compileSource(source, { fileName: 'fixture.ts' });
 	const slots = /slots of this tuple have different numeric types/;

@@ -40,6 +40,8 @@ export function machineExpressions(validator, declarations, options) {
 	const callbacks = new Set(), callbackReceivers = new Map(), scalarIntrinsics = new WeakSet(), inferredSets = new Map();
 	const appliedLists = new Set(), indirectArguments = new Map(), scriptValues = new Set(), scriptUpdates = new Map();
 	const inferredCallbackResults = new WeakMap(), exactCalls = new Map(), structuredCalls = new Set();
+	// The write solver asks for widths before the declarations below run.
+	let asserted;
 	const results = new Map(), contexts = new Map(), arrayKinds = new Map(), inProgress = new Set();
 	let solved = false;
 	const typeAt = node => presentType(checker, node);
@@ -426,7 +428,6 @@ export function machineExpressions(validator, declarations, options) {
 	}
 	// The integral values that a const assertion writes as 1.0 or 1e3.
 	// Their literal types look like integers, but the slots are floating.
-	let asserted;
 	function assertedReals() {
 		if (asserted) return asserted;
 		asserted = new Set();
