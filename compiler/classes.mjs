@@ -3,7 +3,7 @@ import ts from 'typescript';
 import { compiledNode } from './reachability.mjs';
 import { OP } from './bytecode.mjs';
 import { REP } from './opcodes.mjs';
-import { inputOrder, inputValues } from './class-layouts.mjs';
+import { innerConstructions, inputOrder, inputValues } from './class-layouts.mjs';
 import { VALUE, unwrapValue } from './library.mjs';
 import { emitReceiverChoice, dispatchChoice, dispatchBranches } from './class-choices.mjs';
 import { prepareReceiverTables } from './receiver-tables.mjs';
@@ -89,6 +89,11 @@ export class ClassLanguage {
 		}
 		if (this.compiler.machine) {
 			this.compiler.machineFields = machineRecordSites(this.compiler, this);
+			// A planned construction in a function creates these there too.
+			for (const node of this.compiler.machineFields.inputs.keys())
+				for (const { expression } of innerConstructions(this.compiler, node))
+					if (!ts.isSourceFile(this.compiler.asyncLanguage.owner(node)))
+						this.compiler.asyncLanguage.captured.add(this.compiler.resolveSymbol(expression));
 			for (const decl of this.compiler.machineFields.erased)
 				this.compiler.asyncLanguage.captured.delete(this.compiler.resolveSymbol(decl.name));
 			this.directSites = this.compiler.machineFields.methodSites;
@@ -329,6 +334,7 @@ export class ClassLanguage {
 			child = compiledNode(this.compiler, child);
 			if (!child) return;
 			this.compiler.numericAdapters?.capture(fn, child, result);
+			innerConstructions(this.compiler, child).forEach(visit);
 			if (this.compiler.classGuards?.has(child)) { visit(child.left); return; }
 			if (ts.isExpressionWithTypeArguments(child)) return visit(child.expression);
 			if (ts.isTypeNode(child) || ts.isInterfaceDeclaration(child) || ts.isTypeAliasDeclaration(child)) return;

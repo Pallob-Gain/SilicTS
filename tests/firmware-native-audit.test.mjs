@@ -179,6 +179,13 @@ test('a remaining helper call is explained by proven register facts, never by it
 	assert.equal(why('primitive_op', 0, 0, 3 << 16 | 6 << 8 | 6), undefined);
 	assert.equal(why('value_op', 3, 5, 1 << 16 | 3), 'allocates');
 	assert.equal(why('value_op', 3, 66, 1 << 16 | 3), 'unproven-kind r3');
+	// A text method creates text or reads it. An operator on text has no such excuse.
+	assert.equal(why('value_op', 1, 67, 1 << 16 | 1), 'allocates');
+	assert.equal(why('value_op', 1, 67, 3 << 16 | 1), 'unproven-kind r3');
+	assert.equal(why('value_scalar', 0, 66, 1 << 16 | 1), 'text');
+	assert.equal(why('value_op', 0, 1, 1 << 16 | 1), undefined);
+	assert.equal(why('seq_get', 1, 1, 0), 'text');
+	assert.equal(why('seq_set', 1, 0, 1), undefined);
 	assert.equal(why('invoke', 3, 2, 0), 'open-target');
 	assert.equal(why('unheard_of', 3), undefined);
 	// A checked access needs its inline access in front of it.
@@ -191,9 +198,14 @@ test('a remaining helper call is explained by proven register facts, never by it
 	assert.equal(at('pc_4', '....n', 'primitive_scalar', 4, 0, 0 << 16 | 12 << 8 | 6), 'frame');
 	assert.equal(at('pc_4', 'n...n', 'primitive_scalar', 4, 0, 0 << 16 | 12 << 8 | 6), undefined);
 	assert.equal(at('pc_4', '.....', 'eq', 4, 1, 1), undefined);
+	// The body only passes the argument on. Any other scalar has a native copy.
+	assert.equal(at('pc_4', 'a....', 'move', 4, 0, 0), 'frame');
+	assert.equal(at('pc_4', 'a....', 'move', 3, 0, 0), 'unproven-kind r3');
+	assert.equal(at('pc_4', 'n....', 'move', 4, 0, 0), undefined);
 	// Only a conversion and a division check their inputs.
 	assert.equal(at('pc_4', 'n...n', 'primitive_scalar', 0, 0, 6), 'checked-number');
 	assert.equal(at('pc_4', 'n...n', 'primitive_scalar', 0, 0, 0 << 16 | 4 << 8 | 6), 'checked-number');
+	assert.equal(at('pc_4', 'n...n', 'primitive_scalar', 0, 0, 17 << 8 | 6), 'checked-number');
 	assert.equal(at('pc_4', 'n...n', 'primitive_scalar', 0, 0, 0 << 16 | 1 << 8 | 6), undefined);
 	// Missing facts or computed operands never justify a call.
 	assert.equal(gapReason('uvm_aot_move', [3, 1, 0], undefined), undefined);

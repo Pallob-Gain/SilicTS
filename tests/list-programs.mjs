@@ -239,6 +239,101 @@ export function callbackProgram(seed) {
 	return source;
 }
 
+/** Class instances in variables, lists, maps, sets, results and fields of each other. */
+export function classProgram(seed) {
+	const { random, pick } = choices(seed);
+	const derived = random(3) > 0, copied = random(2) === 0, computed = !copied && random(2) === 0;
+	const escape = random(2) ? pick(['JSON', 'keys', 'pattern', 'literal', 'index', 'chain', 'method']) : '';
+	// A part of its own, created by the class or by its constructor.
+	const part = pick(['', 'field', 'constructor', 'counted']);
+	const make = () => {
+		const id = pick([`${random(9)}`, 'acc % 7', 'n']);
+		const base = copied || computed ? `new Unit(${id}, ${random(9)}.5)` : 'new Unit()';
+		return derived && random(3) === 0 ? copied || computed ? `new Big(${id}, 1.5)` : 'new Big()' : base;
+	};
+	let names = 0;
+	const fresh = prefix => `${prefix}_${names++}`;
+	const write = p => pick([
+		`${p}.id += ${random(5)};`, `${p}.id++;`, `${p}.weight = ${p}.weight * 0.5 + 1;`, `${p}.on = !${p}.on;`, `${p}.name += '${pick(['a', 'b'])}';`,
+		`${p}.id = i32(Math.trunc(${p}.weight * 2)) % 10;`, `${p}.tags.push(${p}.id);`, `${p}.next = ${pick(['spare', 'null', p])};`, `${p}.total = acc % 5;`, `${p}.step(${random(4)});`,
+		...part ? [`${p}.part.turn(acc % 6);`, `${p}.part = spare.part;`] : [],
+	]);
+	const read = p => pick([
+		`acc = (acc * 3 + ${p}.id) % 1009;`, `if (${p}.on) acc += i32(Math.trunc(${p}.weight * 2)) % 50;`, `acc += ${p}.name.length % 9;`, `acc += ${p}.score();`,
+		`for (const tag of ${p}.tags) acc += tag;`, `const other = after(${p}); if (other !== null) acc += other.id;`, `acc += ${p}.total;`,
+		...part ? [`acc += ${p}.part.turns + ${p}.part.dial.at;`] : [],
+		...derived ? [`const any: Unit = ${p}; if (any instanceof Big) { const big = any; big.extra++; acc += big.extra; }`] : [],
+	]);
+	const act = p => random(2) ? `{ ${read(p)} }` : `${write(p)} { ${read(p)} }`;
+	const use = () => {
+		const p = fresh('p');
+		return pick([
+			() => `for (const ${p} of list) { ${act(p)} }`,
+			() => `if (list.length < 9) list.push(${pick([make(), 'one', 'twin(one)'])});`,
+			() => `const ${p} = byName.get('${pick(['a', 'b', 'c'])}'); if (${p}) { ${act(p)} }`,
+			() => `byName.set('${pick(['a', 'b', 'c'])}', ${pick([make(), 'one', 'list[0]'])});`,
+			() => `for (const [key, ${p}] of byName) { ${act(p)} acc += key.length; }`,
+			() => `for (const ${p} of byName.values()) { ${act(p)} }`,
+			() => `all.add(${pick([make(), 'one'])}); for (const ${p} of all) { ${act(p)} } if (all.size > 6) all.clear();`,
+			() => `byName.forEach((${p}, key) => { ${act(p)} acc += key.length; });`,
+			() => `let ${p} = ${pick(['one', 'list[0]'])}; ${read(p).startsWith('const') ? '' : read(p)} ${p} = ${pick([make(), 'twin(one)', 'holder.unit'])}; ${act(p)}`,
+			() => `let maybe_${p}: Unit | null = null; if (acc % 2 === 0) maybe_${p} = ${make()}; const ${p} = maybe_${p}; if (${p}) { ${act(p)} }`,
+			() => `holder.keep(${pick(['one', make()])}); { ${act('holder.unit')} } acc += holder.changes;`,
+			() => `const ${p} = { unit: list[0], tag: acc % 5 }; { ${act(`${p}.unit`)} } acc += ${p}.tag;`,
+			() => `const ${p} = list.find(u => u.id > ${random(6)}); if (${p} !== undefined) { ${act(p)} }`,
+			() => `const later_${p} = () => { ${act('one')} }; later_${p}(); later_${p}();`,
+			() => `const ${p} = list.map(u => u.twice()); acc += ${p}.length + ${p}[0].id;`,
+			() => ({
+				JSON: `acc += (JSON.stringify(one.tags) ?? '').length % 7; acc += (JSON.stringify(holder.unit.name) ?? '').length % 7;`,
+				keys: `acc += Object.keys(one).join().length;`,
+				pattern: `const { id, name } = one; acc += id + name.length % 5;`,
+				literal: `const ${p}: Named = { name: 'lit' }; const named_${p}: Named[] = [${p}, one]; for (const item of named_${p}) { item.name += '.'; acc += item.name.length % 9; }`,
+				index: `const key_${p}: 'id' | 'total' = acc % 2 === 0 ? 'id' : 'total'; one[key_${p}] = 5; acc += one[key_${p}];`,
+				chain: `acc += byName.get('b')?.id ?? 1; acc += one.next?.next?.id ?? 2;`,
+				method: `acc += one.hook(acc % 9); one.hook = value => value + 2;`,
+			})[escape] ?? 'acc += all.size + byName.size;',
+		])();
+	};
+	const fields = "name: string = 'u'; on: boolean = false; tags: i32[] = [1, 2]; next: Unit | null = null; total: i32 = 0;" +
+		(part === 'constructor' && (copied || computed) ? ' part: Part;' : part ? ' part: Part = new Part(3);' : '');
+	const attach = part === 'constructor' ? ' this.part = new Part(id + 1);' : '';
+	const start = copied ? '\tid: i32; weight: f32;\n\tconstructor(id: i32, weight: f32) { this.id = id; this.weight = weight;' + attach + ' }' :
+		computed ? '\tid: i32; weight: f32;\n\tconstructor(id: i32, weight: f32) { this.id = id * 2 + 1; this.weight = weight > 4 ? weight : 4.5;' + attach + ' }' :
+			'\tid: i32 = 3; weight: f32 = 2.5;';
+	let source = `
+		interface Named { name: string; }
+		${part ? `let made: i32 = 0;
+		class Dial { at: i32 = 0; }
+		class Part { turns: i32; dial: Dial = new Dial(); constructor(turns: i32) { this.turns = turns;${part === 'counted' ? ' made++;' : ''} } turn(by: i32): void { this.turns += by; this.dial.at = this.turns % 7; } }` : ''}
+		class Unit {
+			${fields}${escape === 'method' ? ' hook: (value: i32) => i32 = value => value + 1;' : ''}
+		${start}
+			step(by: i32): void { this.id = (this.id + by) % 97; this.touch(); }
+			protected touch(): void { this.on = !this.on; }
+			score(): i32 { return this.id % 10 + (this.on ? 1 : 0); }
+			twice(): Unit { const copy = twin(this); copy.id = this.id * 2 % 97; return copy; }
+		}
+		${derived ? `class Big extends Unit { extra: i32 = 4;${random(2) ? ' override score(): i32 { return super.score() + this.extra; }' : ''} grow(): void { this.extra += this.id; } }` : ''}
+		class Holder { unit: Unit; changes: i32 = 0; constructor(unit: Unit) { this.unit = unit; } keep(unit: Unit): void { if (this.unit !== unit) this.changes++; this.unit = unit; } }
+		function twin(unit: Unit): Unit { const made = ${copied || computed ? 'new Unit(unit.id, unit.weight)' : 'new Unit()'}; made.name = unit.name + unit.name.length; if (made.name.length > 20) made.name = 't'; made.next = unit; return made; }
+		function after(unit: Unit): Unit | null { return unit.next; }
+		function show(unit: Unit): string { return unit.id + ':' + unit.weight + unit.name + unit.tags.length + (unit.on ? '+' : '-') + (unit.next === null ? '' : unit.next.id) + '/' + unit.total${part ? " + 'p' + unit.part.turns + unit.part.dial.at + 'm' + made" : ''}; }
+		let n: i32 = 2, acc: i32 = 1;
+		const spare = ${make()}, holder = new Holder(${make()});
+	`;
+	for (let i = 0; i < 4; i++) {
+		source += `function step${i}(list: Unit[], one: Unit, byName: Map<string, Unit>, all: Set<Unit>): i32 {\nlet acc: i32 = ${random(5)};\n`;
+		for (let k = random(4) + 3; k > 0; k--) source += `{ ${use()} }\n`;
+		source += 'return acc % 1009;\n}\n';
+	}
+	for (let i = 0; i < 3; i++) {
+		source += `const list${i}: Unit[] = [${make()}, ${make()}], byName${i}: Map<string, Unit> = new Map(), all${i}: Set<Unit> = new Set();\n`;
+		source += `byName${i}.set('b', list${i}[1]);\n`;
+		for (let k = 0; k < 4; k++) source += `console.log(step${random(4)}(list${i}, ${pick([`list${i}[0]`, 'spare', 'holder.unit'])}, byName${i}, all${i}), list${i}.map(show).join(' '), show(holder.unit), byName${i}.size, all${i}.size);\n`;
+	}
+	return source;
+}
+
 /** What Node logs for a program whose values stay exact in binary64. */
 export function nodeLogs(source) {
 	const logs = [], same = x => x, whole = Math.trunc;

@@ -453,6 +453,28 @@ checks. The candidate meets 39 of the 60 fixed cycle limits instead of 32.
 - NG10. `MOVE` between two scalar slots and a branch on a Boolean in the frame are
   inline. The exact result of a runtime call is read from its register instead of
   going through the general arithmetic. The audit has a reason for every call.
+- NG3. Integer division and modulo by a variable, and checked conversions, run in
+  place. Division by a variable always called the runtime. Conversions had an
+  inline form only in some loops. The native code tests the operand first. Only a
+  zero divisor, an overflowing `MIN / -1` or a value outside the target type
+  reaches the call, so messages and trap positions stay the same.
+- NG10. The audit gives the text operations a reason (`text`, or `allocates` for
+  new text) and marks a move from an untyped argument as a frame copy. Before,
+  functions and strings had 17 and 4 calls without a reason.
+- NG4. A class keeps direct fields when a list field starts with elements, in an
+  initializer (`levels: i32[] = [1, 2]`) or in the constructor
+  (`this.items = [a, b]`). Before, only an empty list kept them and every other
+  such class used property lookups.
+- NG4. Class instances keep direct fields wherever the program holds them: in
+  variables, lists, records, Maps, Sets, results and fields of each other. Before,
+  an instance lost them as soon as it left the function that made it, and every
+  access was a property lookup. The proof (`compiler/instance-fields.mjs`) looks at
+  all values that can meet in one place. Each needs a class whose constructor only
+  sets its fields, from its parameters or with new instances and containers. Base
+  classes may compute their arguments. Every store has to keep the kind of its
+  field, and a method may only be called. A place that is enumerated, matched by a
+  pattern or read with a computed key keeps property access. 240 random class
+  programs match Node.
 - NG3. A `switch` on a number compares in native code. Each `case` label called
   the runtime, while the same test written as `if (k === 1)` did not. A literal
   label takes the type of the switch value when it keeps its exact value. Labels

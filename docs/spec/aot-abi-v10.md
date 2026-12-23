@@ -658,16 +658,23 @@ for a list of another kind. Neither the value nor the length reaches the frame.
 A function with a fused push and pop pair keeps `SEQ_OP`. The runtime has the
 helper with its other compact list operations.
 
-### Checked integer conversions
+### Checked number operations
 
 `PRIMITIVE_OP` 0 (exact) and 17 (truncating) trap for a value that the integer
-type cannot hold. In the bodies that may have value windows, the native code
-first tests the range, and for an exact conversion of a floating value also
-that it is whole. A value that passes is converted in place, without a position
-store or a helper. Every other value runs the unchanged operation, which reports
-the trap or handles the cases that the test declines, such as a truncated value
-just below the lower limit. The result must have no other checked reader. The
-operand must already be in a native local.
+type cannot hold. Operations 4 and 5 trap for a zero integer divisor. Without a
+proof that this cannot happen, fixed code tests the operand and then computes
+the result in place (`aot/src/scalar/checked.rs`). The test of a conversion
+covers the range, and for an exact conversion of a floating value also that it
+is whole. The quotient of the lowest value and -1 wraps. Every other operand
+runs the unchanged operation, which reports the trap or handles the cases that
+the test declines, such as a truncated value just below the lower limit.
+
+The general form follows the position store, the write-backs and the charge. It
+writes the frame slot of the result only if an operation can read it there, and
+only if that slot never owns a reference. In a body that may have value windows
+the operation can run before all of these. Its operands must then be in native
+locals. Every checked reader of an operand or of the result must be a scalar
+access or another such operation, which writes the value back itself.
 
 ### Loop strips
 
@@ -1051,7 +1058,8 @@ call frequency or whether a guard can be removed.
 Before each body the emitter writes `; silicts-registers`, one character
 per register from the host verifier: a hexadecimal scalar or string tag,
 `r` for a checked record and `.` without a proof. A second word has `n` for
-each register that the body keeps in a native local. The audit derives a
+each register that the body keeps in a native local and `a` for any other
+argument. The audit derives a
 reason for every helper call to review from its constant operands and these
 facts (`tools/firmware-gap-reasons.mjs`). `reasons` on a function and helper
 pair counts its IR calls by reason. `irReasons` totals the IR calls of the
@@ -1067,6 +1075,7 @@ module by code:
 | `checked-access` | It is the checked path behind an inline access, for a record that left its compact layout, or the one read whose value a loop reuses. |
 | `checked-number` | It checks a conversion or a divisor that no proof covers. |
 | `suspends` | It changes suspension, scheduling or resumption state. |
+| `text` | It searches or reads proven text where the inline read of an ASCII character does not apply. |
 | `frame` | It enters or leaves a frame, or works on a proven scalar whose only copy is in one. |
 | `shared-state` | It moves a proven value through a captured cell or module slot. |
 | `runtime-structure` | It works on a Map, Set, iterator or date, which has no register fact. |

@@ -7,6 +7,7 @@ import { callbackPlans, privateCallback } from './private-callbacks.mjs';
 import { localArrow, localArrowCell, callLocalArrow } from './local-arrows.mjs';
 import { namedPackedCallback } from './packed-callbacks.mjs';
 import { inlineCallback } from './array-callbacks.mjs';
+import { innerConstructions } from './class-layouts.mjs';
 
 const asyncModifier = node => node.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword) ?? false;
 const isFunction = node => ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node) ||
@@ -207,6 +208,7 @@ export class AsyncLanguage {
 			// No constructor reference crosses this call boundary.
 			if (compiler.classGuards?.has(item)) { visit(item.left); return; }
 			compiler.numericAdapters?.capture(fn, item, captures);
+			innerConstructions(compiler, item).forEach(visit);
 			const prop = compiler.components?.prop(item, fn.componentContext);
 			if (prop?.kind === 'ref') visit(prop.node);
 			if (ts.isIdentifier(item)||ts.isPropertyAccessExpression(item)) {

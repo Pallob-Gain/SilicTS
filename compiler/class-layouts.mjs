@@ -22,12 +22,12 @@ const BINARY = new Set([K.PlusToken, K.MinusToken, K.AsteriskToken, K.SlashToken
 	K.CaretToken, K.LessThanLessThanToken, K.GreaterThanGreaterThanToken, K.GreaterThanGreaterThanGreaterThanToken, K.LessThanToken,
 	K.LessThanEqualsToken, K.GreaterThanToken, K.GreaterThanEqualsToken, K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken]);
 const BUFFERS = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array'];
-// A fresh empty container. Creating one runs no application code and reads
+// A fresh container. Creating one runs no application code and reads
 // nothing, so it can follow the evaluation of the arguments. Every
 // construction still creates its own.
 function freshOwner(compiler, node, length = size => ts.isNumericLiteral(size) && Number.isInteger(Number(size.text)) &&
-	Number(size.text) <= 65535) {
-	if (ts.isArrayLiteralExpression(node)) return !node.elements.length;
+	Number(size.text) <= 65535, item = literal) {
+	if (ts.isArrayLiteralExpression(node)) return node.elements.every(item);
 	if (!ts.isNewExpression(node) || !ts.isIdentifier(node.expression)) return false;
 	const args = node.arguments ?? [], global = name => compiler.builtins.isGlobal(node.expression, name);
 	if (!args.length) return global('Map') || global('Set');
@@ -42,8 +42,16 @@ function freshOwner(compiler, node, length = size => ts.isNumericLiteral(size) &
 export function* inputOrder(fn, inputs) {
 	if (inputs.parameters) {
 		const values = inputs.args.map(arg => fn.expression(arg));
-		fn.scopes.push(new Map(inputs.parameters.map((symbol, i) => [symbol, { register: values[i], mutable: false }])));
-		try { yield* inputs.order; } finally { fn.scopes.pop(); }
+		const bind = (symbols, registers) => new Map(symbols.map((symbol, i) => [symbol, { register: registers[i], mutable: false }]));
+		fn.scopes.push(bind(inputs.parameters, values));
+		try {
+			// The arguments of super() come before every field.
+			for (const { parameters, args } of inputs.supers) {
+				const passed = bind(parameters, args.map(arg => fn.expression(arg)));
+				for (const [symbol, slot] of passed) fn.scopes.at(-1).set(symbol, slot);
+			}
+			yield* inputs.order;
+		} finally { fn.scopes.pop(); }
 		return;
 	}
 	const fresh = i => inputs[i] && !literal(inputs[i]) && ts.isPropertyDeclaration(inputs[i].parent) && inputs[i].parent.initializer === inputs[i];
@@ -56,6 +64,16 @@ export function inputValues(fn, inputs, evaluate) {
 	const values = new Array(inputs.length);
 	for (const i of inputOrder(fn, inputs)) values[i] = evaluate(inputs[i]);
 	return values;
+}
+
+/**
+ * The constructions that a field initializer or a constructor adds to a
+ * planned `new`. They run in the function of that `new`, which has to capture
+ * their classes.
+ */
+export function innerConstructions(compiler, node) {
+	const inputs = ts.isNewExpression(node) && compiler.machineFields?.inputs.get(node);
+	return inputs && inputs.constructions || [];
 }
 
 // Derive slots from actual class declarations. A simple derived constructor
@@ -193,21 +211,31 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 	}
 
 	/**
-	 * A constructor which only computes its fields from its parameters. Its
+	 * Constructors which only compute their fields from their parameters. The
 	 * expressions read nothing else, call no application code and never see
 	 * the object, so they can run at the construction in their own order.
+	 * `supers` lists the arguments that each class passes to its base class.
 	 */
-	const general = new Map();
+	const general = new Map(), pending = new Set();
 	function computes(id) {
 		const node = ts.isIdentifier(id) ? compiler.resolveSymbol(id)?.valueDeclaration : undefined;
-		if (!node || !ts.isClassDeclaration(node) || !ts.isSourceFile(node.parent)) return;
-		if (general.has(node)) return general.get(node);
-		general.set(node, undefined);
+		if (!node || general.has(node)) return general.get(node);
+		pending.add(node);
+		const plan = computePlan(node);
+		pending.delete(node);
+		general.set(node, plan);
+		return plan;
+	}
+	function computePlan(node) {
+		if (!ts.isClassDeclaration(node) || !ts.isSourceFile(node.parent)) return;
 		const record = classes.records.get(node), ctor = record?.constructor;
-		if (!record?.plain || record.base || !ctor?.body || record.slots.size || ctor.parameters.some(p => !ts.isIdentifier(p.name) ||
-			p.initializer || p.questionToken || p.dotDotDotToken || p.name.text === 'this')) return;
+		if (!record?.plain || [...record.slots.keys()].some(slot => slot !== 'base') || ctor && (!ctor.body || ctor.parameters.some(p => !ts.isIdentifier(p.name) ||
+			p.initializer || p.questionToken || p.dotDotDotToken || p.name.text === 'this'))) return;
 		for (let use of classUses.get(node) ?? []) if (ts.isAssignmentTarget(use)) return;
-		const parameters = ctor.parameters.map(p => compiler.resolveSymbol(p.name)), { report } = compiler.machine;
+		const base = record.base && computes(record.base);
+		if (record.base && !base) return;
+		// Without a constructor of its own a class passes its arguments on.
+		const parameters = ctor ? ctor.parameters.map(p => compiler.resolveSymbol(p.name)) : base?.parameters ?? [], { report } = compiler.machine;
 		const parameter = expr => ts.isIdentifier(expr) && parameters.includes(compiler.resolveSymbol(expr));
 		function pure(expr) {
 			if (ts.isParenthesizedExpression(expr)) return pure(expr.expression);
@@ -219,7 +247,16 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 				expr.arguments.every(pure);
 			return parameter(expr) ? !!machineReadKind(compiler, expr) : literal(expr) && !ts.isStringLiteralLike(expr) && expr.kind !== K.NullKeyword;
 		}
-		const fields = [], order = [], keys = new Map();
+		const fields = base ? base.fields.map(field => ({ ...field })) : [], order = base ? base.order.slice() : [];
+		const keys = new Map(fields.map(({ key }, index) => [key, index])), body = ctor?.body.statements ?? [];
+		const first = base && ctor && body[0], supers = base ? base.supers.slice() : [];
+		if (first) {
+			const call = ts.isExpressionStatement(first) && first.expression;
+			if (!call || !ts.isCallExpression(call) || call.expression.kind !== K.SuperKeyword ||
+				call.arguments.length !== base.kinds.length ||
+				!call.arguments.every((arg, i) => accepts(base.kinds[i].kind ? base.kinds[i] : { kind: 13, type: base.kinds[i].type }, arg))) return;
+			supers.unshift({ parameters: base.parameters, args: call.arguments });
+		} else if (base && ctor) return;
 		const add = (name, expression) => {
 			const key = constructorFieldKey(checker, name), type = checker.getTypeAtLocation(name);
 			if (typeof key !== 'string' || !validKey(key) || keys.has(key)) return false;
@@ -230,8 +267,25 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 		};
 		function accepts({ kind, type }, expr) {
 			if (kind !== 13) return pure(expr) && scalar(expr) === kind;
-			return ts.isStringLiteralLike(expr) || expr.kind === K.NullKeyword || freshOwner(compiler, expr, pure) ||
-				parameter(expr) && checker.getTypeAtLocation(expr) === type;
+			return ts.isStringLiteralLike(expr) || expr.kind === K.NullKeyword || freshOwner(compiler, expr, pure, item => literal(item) || pure(item)) ||
+				parameter(expr) && checker.getTypeAtLocation(expr) === type || constructs(expr);
+		}
+		// Another instance is created at the same point as by the constructor.
+		// Only its own constructor can have effects, and it cannot see this one.
+		const constructions = base ? base.constructions.slice() : [];
+		let added = 0;
+		function constructs(expr) {
+			if (constructions.includes(expr)) return true;
+			if (!ts.isNewExpression(expr) || !ts.isIdentifier(expr.expression)) return false;
+			const decl = compiler.resolveSymbol(expr.expression)?.valueDeclaration;
+			if (!decl || !ts.isClassDeclaration(decl) || !ts.isSourceFile(decl.parent) || !classes.records.get(decl)?.plain ||
+				!(expr.arguments ?? []).every(arg => literal(arg) || pure(arg) || parameter(arg)) ||
+				(classUses.get(decl) ?? []).some(use => ts.isAssignmentTarget(use))) return false;
+			// A class that creates itself again would never end here.
+			const inner = computes(expr.expression);
+			if (pending.has(decl) || (added += inner ? inner.size : 1) > 64) return false;
+			constructions.push(expr, ...inner?.constructions ?? []);
+			return true;
 		}
 		for (const property of classes.parameterPropertyList(record)) {
 			if (!add(property.name, property.name)) return;
@@ -241,11 +295,12 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 			if (member.modifiers?.some(ts.isDecorator) || ts.isConstructorDeclaration(member) && member !== ctor) return;
 			if (!ts.isPropertyDeclaration(member) || has(member, K.StaticKeyword)) continue;
 			if (has(member, K.AccessorKeyword) || has(member, K.DeclareKeyword) || has(member, K.AbstractKeyword) ||
-				member.initializer && !literal(member.initializer) && !freshOwner(compiler, member.initializer) ||
+				member.initializer && !literal(member.initializer) && !freshOwner(compiler, member.initializer) && !constructs(member.initializer) ||
 				!add(member.name, member.initializer)) return;
 			if (member.initializer) order.push(fields.length - 1);
 		}
-		for (const statement of ctor.body.statements) {
+		for (const statement of body) {
+			if (statement === first) continue;
 			const store = ts.isExpressionStatement(statement) && statement.expression;
 			if (!store || !ts.isBinaryExpression(store) || store.operatorToken.kind !== K.EqualsToken ||
 				!ts.isPropertyAccessExpression(store.left) || store.left.expression.kind !== K.ThisKeyword) return;
@@ -267,19 +322,23 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 			order.push(index);
 		}
 		if (!fields.length || fields.length > 64 || order.length !== fields.length) return;
-		const plan = { fields, order, parameters, kinds: ctor.parameters.map(p => {
+		// Inside its own body a class has another binding than outside.
+		if (constructions.some(({ expression }) => {
+			const decl = compiler.resolveSymbol(expression).valueDeclaration;
+			return (classUses.get(node) ?? []).some(use => ts.findAncestor(use, parent => parent === decl));
+		})) return;
+		return { fields, order, parameters, supers, constructions, size: (base?.size ?? 0) + added + fields.length, kinds: ctor ? ctor.parameters.map(p => {
 			const type = checker.getTypeAtLocation(p.name);
 			return { type, kind: kindOf(type, p.name) };
-		}) };
-		general.set(node, plan);
-		return plan;
+		}) : base?.kinds ?? [] };
 	}
 	function computed(node, args) {
 		const plan = computes(node.expression);
 		if (!plan || args.length !== plan.parameters.length ||
 			args.some((arg, i) => plan.kinds[i].kind && scalar(arg) !== plan.kinds[i].kind)) return;
 		const fields = plan.fields.map(({ key, kind }) => [key, kind]);
-		const inputs = Object.assign(plan.fields.map(field => field.expression), { args, parameters: plan.parameters, order: plan.order });
+		const inputs = Object.assign(plan.fields.map(field => field.expression), { args, parameters: plan.parameters, order: plan.order, supers: plan.supers,
+			constructions: plan.constructions });
 		if (fitsRecordBody(fields, 0)) return { fields, inputs };
 	}
 

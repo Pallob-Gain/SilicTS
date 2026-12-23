@@ -1843,6 +1843,10 @@ impl Loops {
     pub(super) fn read_element(&self, out: &mut String, pc: usize, layout: Option<usize>) -> bool {
         self.shared.read_element(out, pc, layout)
     }
+    /// The operation at `pc` has its own native form before this one.
+    pub(super) fn casts(&self, pc: usize) -> bool {
+        self.shared.casts(pc)
+    }
     /// Checked operations that may read an operand from its native local.
     pub(super) fn consumers(&self) -> impl Iterator<Item = usize> + '_ {
         self.shared.consumers()

@@ -12,6 +12,8 @@ const logical = new Set([K.AmpersandAmpersandToken, K.BarBarToken, K.QuestionQue
 const logicalAssignment = new Set([K.AmpersandAmpersandEqualsToken, K.BarBarEqualsToken, K.QuestionQuestionEqualsToken]);
 const searches = new Set(['indexOf', 'lastIndexOf', 'includes']);
 const cursors = new Set(['keys', 'values', 'entries']);
+const mapMethods = new Set(['get', 'set', 'has', 'delete', 'clear', 'forEach']);
+const setMethods = new Set(['add', 'has', 'delete', 'clear', 'forEach']);
 // Facts that a site collects: producers first, then uses.
 const lists = ['literals', 'results', 'records', 'instances', 'stores', 'typed', 'loops', 'reads', 'pushes', 'pops',
 	'calls', 'cursors', 'copies', 'updates', 'accesses', 'shrinks', 'slices'];
@@ -44,6 +46,7 @@ const literalName = name => ts.isIdentifier(name) || ts.isPrivateIdentifier(name
  * `open`: code outside this analysis can hold the value or supply another
  * one. Everything reachable from it is open too.
  * `general`: some use needs an ordinary Array or a property table.
+ * `stored`: a Map or a Set can hold the value.
  */
 class Site {
 	find() {
@@ -72,6 +75,12 @@ class Site {
 	argument(index) { return this.child(`(${index}`); }
 	member(name) { return this.child(`.${name}`); }
 	setGeneral() { this.find().general = true; }
+	/** The keys or the values of a Map. A Set only has keys. */
+	collected(name) {
+		const child = this.child(`<${name}`);
+		child.find().stored = true;
+		return child;
+	}
 	setOpen() {
 		const pending = [this];
 		for (const item of pending) {
@@ -92,6 +101,7 @@ function join(first, second) {
 		const open = a.open || b.open;
 		b.link = a;
 		a.general ||= b.general;
+		a.stored ||= b.stored;
 		for (const name of lists) if (b[name]) a[name] = a[name] ? a[name].concat(b[name]) : b[name];
 		for (const [key, child] of b.children ?? []) {
 			const own = (a.children ??= new Map()).get(key);
@@ -128,6 +138,17 @@ export function containerFlow(compiler) {
 		return checker.isArrayType(type) ? type : undefined;
 	};
 	const external = decl => decl.getSourceFile().isDeclarationFile;
+	const collection = node => {
+		const type = checker.getNonNullableType(typeOf(node)), is = name => compiler.builtins.isType(type, name);
+		return is('Map') || is('ReadonlyMap') ? 'map' : is('Set') || is('ReadonlySet') ? 'set' : undefined;
+	};
+	/** The name of the method that a call runs on a Map or a Set, if it is one of these. */
+	function collectionMethod(call) {
+		const access = ts.isCallExpression(call) && unwrap(call.expression);
+		if (!access || !ts.isPropertyAccessExpression(access)) return;
+		const kind = collection(access.expression);
+		return kind && (kind === 'map' ? mapMethods : setMethods).has(access.name.text) ? access.name.text : undefined;
+	}
 	function fresh() {
 		const site = new Site();
 		roots.add(site);
@@ -268,6 +289,8 @@ export function containerFlow(compiler) {
 			return site;
 		}
 		if (ts.isNewExpression(node)) {
+			if (!node.arguments?.length && ts.isIdentifier(node.expression) && collection(node) &&
+				compiler.builtins.isGlobal(node.expression, collection(node) === 'map' ? 'Map' : 'Set')) return fresh();
 			const target = value(node.expression) ?? opened();
 			const site = target.member('prototype');
 			site.add('instances', node);
@@ -276,6 +299,11 @@ export function containerFlow(compiler) {
 		if (ts.isCallExpression(node)) {
 			const method = arrayMethod(node);
 			if (method) return methodResult(node, method);
+			const stored = collectionMethod(node);
+			if (stored) {
+				const source = value(unwrap(node.expression).expression);
+				return stored === 'get' ? source.collected('value') : source;
+			}
 			if (node.expression.kind === K.SuperKeyword || node.expression.kind === K.ImportKeyword) return opened();
 			return (value(node.expression) ?? opened()).result;
 		}
@@ -485,6 +513,8 @@ export function containerFlow(compiler) {
 		const args = node.arguments ?? [];
 		const method = ts.isCallExpression(node) && arrayMethod(node);
 		if (method) return visitMethod(node, method);
+		const stored = collectionMethod(node);
+		if (stored) return visitCollection(node, stored);
 		let target;
 		if (node.expression.kind === K.SuperKeyword) {
 			const owner = ts.findAncestor(node, ts.isClassLike), base = owner && baseClass(owner);
@@ -509,12 +539,59 @@ export function containerFlow(compiler) {
 			else join(target.argument(index), input);
 		}
 	}
+	/** A Map or a Set keeps what `set` and `add` receive. Lookups only compare. */
+	function visitCollection(call, name) {
+		const source = value(unwrap(call.expression).expression), args = call.arguments;
+		value(call);
+		if (args.some(ts.isSpreadElement)) {
+			source.setOpen();
+			for (const arg of args) open(ts.isSpreadElement(arg) ? arg.expression : arg);
+		} else if (name === 'set' || name === 'add') {
+			for (const [index, arg] of args.entries()) {
+				const input = value(arg);
+				if (input) join(source.collected(index ? 'value' : 'key'), input);
+			}
+		} else if (name === 'forEach') {
+			const callback = args[0] && value(args[0]), map = collection(unwrap(call.expression).expression) === 'map';
+			if (callback) {
+				join(callback.argument(0), source.collected(map ? 'value' : 'key'));
+				join(callback.argument(1), source.collected('key'));
+				join(callback.argument(2), source);
+			}
+			if (args[1]) open(args[1]);
+		}
+	}
+	/** Bind one item of a loop over a Map, a Set or one of their cursors. */
+	function visitItems(node) {
+		const list = node.initializer, input = unwrap(node.expression), call = ts.isCallExpression(input) && unwrap(input.expression);
+		const cursor = call && ts.isPropertyAccessExpression(call) && !input.arguments.length && cursors.has(call.name.text);
+		const source = cursor ? call.expression : input, kind = collection(source);
+		if (!kind || node.awaitModifier || ts.isOptionalChain(input) || !ts.isVariableDeclarationList(list)) return false;
+		const { name } = list.declarations[0], part = cursor ? call.name.text : kind === 'map' ? 'entries' : 'values', site = value(source);
+		if (part !== 'entries') {
+			bind(name, site.collected(kind === 'map' && part === 'values' ? 'value' : 'key'));
+			return true;
+		}
+		// An entry exists only as the source of its two names.
+		if (!ts.isArrayBindingPattern(name) || name.elements.length > 2 ||
+			name.elements.some(item => !ts.isOmittedExpression(item) && (item.initializer || item.dotDotDotToken))) return false;
+		for (const [index, item] of name.elements.entries())
+			if (!ts.isOmittedExpression(item)) bind(item.name, site.collected(index && kind === 'map' ? 'value' : 'key'));
+		return true;
+	}
 	function visitAccess(node) {
 		if (moduleName(node.expression)) return;
 		const receiver = value(node.expression);
 		if (!receiver) return;
 		const target = outermost(node), parent = target.parent, chain = ts.isOptionalChain(node);
 		if (ts.isDeleteExpression(parent)) return receiver.setOpen();
+		if (collection(node.expression) && ts.isPropertyAccessExpression(node)) {
+			const loop = ts.isCallExpression(parent) && outermost(parent).parent;
+			if (node.name.text === 'size' && !ts.isAssignmentTarget(target) || ts.isCallExpression(parent) &&
+				unwrap(parent.expression) === node && (collectionMethod(parent) ||
+					loop && ts.isForOfStatement(loop) && unwrap(loop.expression) === parent && cursors.has(node.name.text))) return;
+			return receiver.setOpen();
+		}
 		if (arrayType(typeOf(node.expression))) {
 			if (ts.isPropertyAccessExpression(node)) {
 				if (node.name.text === 'length') {
@@ -566,6 +643,7 @@ export function containerFlow(compiler) {
 		else if (to || from) (to ?? from).setGeneral();
 	}
 	function visitLoop(node) {
+		if (ts.isForOfStatement(node) && visitItems(node)) return;
 		const source = value(node.expression), array = arrayType(typeOf(node.expression));
 		let item;
 		if (ts.isForInStatement(node)) source?.setOpen();
@@ -590,7 +668,12 @@ export function containerFlow(compiler) {
 		if (ts.isTypeNode(node) && !ts.isExpressionWithTypeArguments(node) || ts.isInterfaceDeclaration(node) ||
 			ts.isTypeAliasDeclaration(node) || ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) return;
 		if (ts.isVariableDeclaration(node)) {
-			if (node.initializer) bind(node.name, value(node.initializer));
+			if (node.initializer) {
+				let site = value(node.initializer);
+				// A scalar, such as null, supplies no other value.
+				if (!site && ts.isIdentifier(node.name)) (site = fresh()).setGeneral();
+				bind(node.name, site);
+			}
 			else if (ts.isIdentifier(node.name)) value(node.name);
 		} else if (ts.isFunctionLike(node)) visitFunction(node);
 		else if (ts.isClassLike(node)) visitClass(node);
@@ -644,6 +727,9 @@ export function containerFlow(compiler) {
 		sites.add(site);
 		pending.push(...site.children?.values() ?? []);
 	}
+	// Only class instances keep their proof inside a Map or a Set. The code
+	// for lists and records does not read them from there.
+	for (const site of sites) if (site.stored && !site.instances) site.setOpen();
 	return { sites, value: node => values.get(node)?.find(), unwrap, outermost,
 		scalar: node => scalarType(typeOf(node)), array: node => !!arrayType(typeOf(node)) };
 }

@@ -187,3 +187,52 @@ console.log(list[0].y, list[31].y);
 divide(32, 19);
 `, ['2 11'], ir => assert.equal(runs(ir), 0), 'primitive integer division by zero');
 });
+
+test('a class keeps direct fields when its list field starts with elements', { timeout: 300000 }, async t => {
+	await compareTyped(t, `
+class Lamp {
+	name: string = 'lamp'; levels: i32[] = [10, 20, 30]; marks: boolean[] = [true, false]; on: boolean = false;
+	at(i: i32): i32 { return this.levels[i]; }
+	raise(): void { for (let i = 0; i < this.levels.length; i++) this.levels[i] += 1; this.on = !this.on; }
+}
+class Pair {
+	items: i32[]; names: string[]; sizes: f32[];
+	constructor(a: i32, b: i32) { this.items = [a, b, a * b]; this.names = ['p', 'q']; this.sizes = [f32(a) / f32(2), 0.25]; }
+	sum(): i32 { let total: i32 = 0; for (const v of this.items) total += v; return total; }
+}
+class Ring {
+	head: i32 = 0; items: i32[] = [0, 0, 0, 0];
+	push(value: i32): void { this.items[this.head] = value; this.head = (this.head + 1) % this.items.length; }
+}
+let calls: i32 = 0;
+function next(): i32 { calls++; console.log('argument', calls); return calls; }
+const a = new Lamp(), b = new Lamp();
+a.raise(); b.levels.push(7); b.marks[1] = true;
+console.log(a.at(0), b.at(0), a.levels.length, b.levels.length, b.at(3), a.on, b.on, a.marks[1], b.marks[1], a.name);
+const p = new Pair(next(), next()), q = new Pair(5, 6);
+p.items[0] = 100;
+console.log(p.sum(), q.sum(), p.names[1], q.names.length, p.sizes[0], q.sizes[0] + q.sizes[1]);
+const ring = new Ring();
+for (let i: i32 = 1; i < 7; i++) ring.push(i * i);
+console.log(ring.head, ring.items.join());
+`, ['11 10 3 4 7 true false false true lamp', 'argument 1', 'argument 2', '104 41 q 2 0.5 2.75', '2 25,36,9,16'], ir =>
+		// Only the unused body of Pair's constructor keeps its three stores.
+		assert.equal((ir.match(/call [^\n]*@uvm_aot_property_set\w*\(/g) ?? []).length, 3, 'every executed store is direct'));
+});
+
+test('a constructor that does more than set its fields keeps its order', { timeout: 300000 }, async t => {
+	await compareTyped(t, `
+class Bank {
+	items: i32[] = [1, 2]; size: i32;
+	constructor(size: i32) { this.size = size; console.log('made', this.items.length); this.items.push(size); }
+	last(): i32 { return this.items[this.items.length - 1]; }
+}
+const one = new Bank(5), two = new Bank(6);
+one.items.push(9);
+console.log(one.last(), two.last(), one.items.join(), two.items.join());
+class Child extends Bank { extra: i32[] = [4, 5]; constructor(size: i32) { super(size); } }
+const child = new Child(8);
+child.extra[0] = 1;
+console.log(child.last(), child.extra.join(), new Child(9).extra.join());
+`, ['made 2', 'made 2', '9 6 1,2,5,9 1,2,6', 'made 2', 'made 2', '8 1,5 4,5'], () => {});
+});

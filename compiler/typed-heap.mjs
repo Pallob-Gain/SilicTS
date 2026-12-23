@@ -18,6 +18,7 @@ import { machineModuleOwners, moduleFactoryLiteral, moduleOwner, shareConstViews
 import { declaredClassMembers, directMethodSites } from './direct-methods.mjs';
 import { numberCallback } from './number-map.mjs';
 import { containerFlow } from './container-flow.mjs';
+import { instanceFields } from './instance-fields.mjs';
 import { returnedValues } from './array-callbacks.mjs';
 
 const K = ts.SyntaxKind;
@@ -583,6 +584,11 @@ export function machineRecordSites(compiler, classes) {
 		if (write) {
 			if (ts.isBinaryExpression(parent) && parent.left === prop && parent.operatorToken.kind === K.EqualsToken) {
 				if (kind !== 13 && scalar(parent.right) !== kind) return false;
+			} else if (kind === 13) {
+				// Text keeps its slot when it grows. The field holds what the
+				// ordinary addition returns.
+				return ts.isBinaryExpression(parent) && parent.left === prop && parent.operatorToken.kind === K.PlusEqualsToken &&
+					!!(compiler.checker.getTypeAtLocation(prop).flags & ts.TypeFlags.StringLike);
 			} else {
 				// An enclosing expression can replace the result conversion.
 				// The machine store still targets the original lvalue width.
@@ -1007,6 +1013,9 @@ export function machineRecordSites(compiler, classes) {
 		if (!site.general && direct.length === accesses.length && shapes[0].every(([, kind]) => kind !== 13))
 			for (const node of literals) sealed.add(node);
 	}
+	const { flow } = compiler.libraryLanguage.machineLists;
+	if (flow) instanceFields(compiler, flow.sites, { classes, planFor, checkField, fields, constructors, inputs, methodSites, erased,
+		reserve: shape => reserveLayout(compiler, shape), keyOf, outer, unwrap: flow.unwrap });
 	shareConstViews(compiler, candidates, uses, chainRead, outer, modules.share);
 	const heap = { signatures, immediateReads, ...modules.bindings };
 	planModuleViews(compiler, heap, uses, heap.moduleViews);

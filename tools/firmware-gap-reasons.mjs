@@ -18,6 +18,7 @@ export const gapReasons = Object.freeze({
 	'shared-native': 'Shared native code without managed operands',
 	'shared-state': 'Moves a proven value through a captured cell or module slot',
 	suspends: 'Suspension, scheduling or resumption state',
+	text: 'Searches or reads proven text where an inline read of an ASCII character does not apply',
 	traps: 'Reports a trap or an application exception',
 	'unproven-kind': 'No proof of the value kind in the named registers',
 	'unproven-layout': 'No proof of the storage layout or extent behind the named registers',
@@ -36,6 +37,10 @@ const unary = operation => operation === 0 || operation === 6 || operation >= 15
 // (runtime/src/values.rs).
 const newBuffer = new Set([0, 1, 2, 9, 10, 15, 16, 17, 18, 28, 31, 34]);
 const newValue = new Set([0, 4, 5, 212, 219]);
+// Text methods. The first set returns new text or a list of it, the second
+// a position, a character code or a Boolean.
+const newText = new Set([65, 67, 68, 73, 74, 75, 76, 77, 78, 79, 237]);
+const readsText = new Set([66, 69, 70, 71, 72, 236]);
 
 // Each rule names the reason, the operands whose kind must be proven before it
 // applies (`kinds`) and the receivers whose layout generated code would need
@@ -64,8 +69,8 @@ const rules = [
 	[/^(?:condition|is_undefined|register_initialized|unwrap|class_id)$/, value => ({ kinds: [value] })],
 	[/^(?:unbox(?:_scalar)?|tag_test|is_error|error_\w+)$/, (dst, value) => ({ kinds: [value] })],
 	[/^primitive_(?:op|scalar)$/, (dst, left, c) => ({ kinds: unary(c >>> 8 & 255) ? [left] : [left, c >>> 16],
-		// CONVERT, DIV and MOD can trap.
-		checks: [0, 4, 5].includes(c >>> 8 & 255) })],
+		// CONVERT, DIV, MOD and TRUNC can trap.
+		checks: [0, 4, 5, 17].includes(c >>> 8 & 255) })],
 	[/^math_(?:imul|parse_int)$/, (dst, left, right) => ({ kinds: [left, right], reason: 'shared-native' })],
 	[/^math_\w+$/, (dst, value) => ({ kinds: [value], reason: 'shared-native' })],
 	[/^switch_string(?:_scalar)?$/, (dst, c) => ({ kinds: [slot(c)] })],
@@ -75,7 +80,7 @@ const rules = [
 	[/^property_set$/, (dst, c) => ({ layout: [slot(c)], value: [slot(c, 2)] })],
 	[/^(?:record_view|scalar_field_slot|try_scalar_field)$/, receiver => ({ layout: [receiver], reason: 'resolves' })],
 	[/^(?:try_field_call|try_length_call|try_property_(?:call|scalar))$/, (callee, dst, c) => ({ layout: [slot(c)], value: [slot(dst)] })],
-	[/^seq_(?:(?:get|at|op)(?:_scalar)?|get_open)$/, (dst, receiver) => ({ layout: [receiver] })],
+	[/^seq_(?:(?:get|at|op)(?:_scalar)?|get_open)$/, (dst, receiver) => ({ layout: [receiver], read: true })],
 	[/^(?:seq_set|seq_push_bits)$/, receiver => ({ layout: [receiver] })],
 	[/^(?:sequence_read|view_read|dataview_get)(?:_number)?$/, receiver => ({ layout: [receiver] })],
 	[/^(?:buffer_op|buffer_get_scalar)$/, (dst, selector, c) => newBuffer.has(selector) ? { reason: 'allocates' } : { layout: [slot(c)] }],
@@ -92,7 +97,8 @@ const rules = [
 	[/^(?:map_(?:get|has|delete)|set_(?:has|delete))$/, (dst, receiver, key) => ({ kinds: [key], reason: 'runtime-structure' })],
 	[/^(?:map|set|cursor|iterator|collection|date)_\w+$|^is_(?:map|set|iterator)$/, () => ({ reason: 'runtime-structure' })],
 	[/^invoke\w*$/, () => ({ reason: 'open-target' })],
-	[/^(?:value_op|value_scalar)$/, (dst, selector, c) => newValue.has(selector) ? { reason: 'allocates' } : { kinds: window(c) }],
+	[/^(?:value_op|value_scalar)$/, (dst, selector, c) => newValue.has(selector) ? { reason: 'allocates' }
+		: { kinds: window(c), reason: newText.has(selector) ? 'allocates' : readsText.has(selector) ? 'text' : undefined }],
 ];
 const native = [[/^uvm_(?:sref_\w+|str_store|str_assign|kernel_free)$/, 'ownership'], [/^uvm_(?:str_add|str_integer|kernel_alloc\w*)$/, 'allocates'],
 	[/^uvm_(?:machine_\w+|str_eq\w*|sview_\w+|fnv1a)$/, 'shared-native']];
@@ -102,20 +108,21 @@ const native = [[/^uvm_(?:sref_\w+|str_store|str_assign|kernel_free)$/, 'ownersh
  * undefined. `args` holds the constant operands after the context, or null
  * for a computed one. `facts` has one character per register: a hexadecimal
  * scalar or string tag, `r` for a record and `.` without a proof. `locals`
- * has `n` for each register that the body keeps in a native local. `label` is
- * the emitted block with the call.
+ * has `n` for each register that the body keeps in a native local and `a` for
+ * any other argument. `label` is the emitted block with the call.
  */
 export function gapReason(name, args, facts = '', locals = '', label = '') {
 	const op = /^uvm_aot_(\w+)$/.exec(name)?.[1];
 	if (!op) return native.find(([pattern]) => pattern.test(name))?.[1];
 	const rule = rules.find(([pattern]) => pattern.test(op));
 	if (!rule) return;
-	const { value, target, kinds = [], layout, text, reason, checks } = rule[1](...args.map(arg => arg ?? NaN));
+	const { value, target, kinds = [], layout, read, text, reason, checks } = rule[1](...args.map(arg => arg ?? NaN));
 	const fact = register => facts[register];
 	const missing = (code, registers) => code + [...new Set(registers)].map(register => ' r' + register).join('');
 	if (layout) {
 		const open = layout.filter(register => fact(register) === '.');
 		if (open.length) return missing('unproven-layout', open);
+		if (read && layout.every(register => fact(register) === '3')) return 'text';
 		if (layout.some(register => fact(register) !== 'r')) return;
 		if (!value) return reason;
 		if (/^(?:view_checked|first_field)_\d+$/.test(label)) return 'checked-access';
@@ -128,13 +135,15 @@ export function gapReason(name, args, facts = '', locals = '', label = '') {
 		if (layout || reason === 'ownership') return;
 		// null and undefined have no native form. The frame holds their only copy.
 		if (target === undefined || value.every(register => /[45]/.test(fact(register)))) return 'frame';
-		return fact(target) === '.' ? missing('unproven-kind', [target]) : undefined;
+		if (fact(target) === '.') return missing('unproven-kind', [target]);
+		// The body only passes this argument on, so only its frame has it.
+		return value.every(register => locals[register] === 'a') ? 'frame' : undefined;
 	}
 	const open = kinds.filter(register => fact(register) === '.');
 	if (open.length) return missing('unproven-kind', open);
 	if (kinds.some(register => fact(register) === undefined)) return;
 	if (text && !text.some(register => fact(register) === '3')) return;
 	if (reason || !kinds.length || kinds.some(register => fact(register) === '3')) return reason;
-	if (kinds.some(register => locals[register] === '.')) return 'frame';
+	if (kinds.some(register => /[.a]/.test(locals[register]))) return 'frame';
 	return checks ? 'checked-number' : undefined;
 }

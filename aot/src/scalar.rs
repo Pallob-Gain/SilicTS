@@ -32,6 +32,7 @@ mod string_switch;
 mod string_add;
 mod string_writes;
 mod unboxed;
+mod checked;
 mod refs;
 mod aliases;
 mod views;
@@ -2473,8 +2474,9 @@ fn prune_dead_scalar_temporaries(
 impl Analysis {
     /// One character per register for the native audit: `n` when the emitted
     /// body keeps the register in a native local, `.` when only the frame has it.
-    pub(crate) fn native_locals(&self) -> String {
-        self.kinds.iter().map(|kind| if kind.native() { 'n' } else { '.' }).collect()
+    pub(crate) fn native_locals(&self, arity: usize) -> String {
+        self.kinds.iter().enumerate()
+            .map(|(r, kind)| if kind.native() { 'n' } else if r < arity { 'a' } else { '.' }).collect()
     }
 
     /// Fixed typed code can keep an accumulator or loop counter in native
@@ -4433,6 +4435,8 @@ pub(super) fn emit(
     let checked_slots = native_layout.filter(|_| single && !mixed_reads && dispatch == crate::Dispatch::FastOnly
         && function.blocks.iter().any(|b| matches!(b.operation, Operation::Value { opcode: 70, .. })))
         .map(|layout| (layout, unboxed::frame_uses(function, analysis)));
+    let checked_numbers = native_layout.filter(|_| single && !mixed_reads && dispatch == crate::Dispatch::FastOnly)
+        .and_then(|layout| checked::Plan::new(function, analysis, layout));
     // A slot that only ever holds one scalar kind owns nothing. Fixed code
     // writes it in place. Any other destination needs the checked setter.
     let publish = |out: &mut String, registers: &[usize], pc: usize| {
@@ -5366,6 +5370,9 @@ class_ready_{pc}:
                         writeln!(out, "  br label %{next}").unwrap();
                     }
                     continue;
+                }
+                if let Some(plan) = checked_numbers.as_ref().filter(|_| opcode == 60 && !byte_loops.casts(pc)) {
+                    plan.emit(out, function, analysis, pc, restored(a), &next);
                 }
                 let delivered = produces_index(pc, opcode, a, b)
                     || (matches!(opcode, 60 | 70) && needs_copy(pc, a) && produces(analysis.kinds[a]));
