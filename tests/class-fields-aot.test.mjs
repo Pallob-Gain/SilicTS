@@ -123,6 +123,23 @@ test('a constructor computes fields from its parameters', { timeout: 600000 }, t
 	}, undefined, result => compareCountdown(result, model(source)));
 });
 
+test('a constructor keeps every effect that is not the store of a field', { timeout: 600000 }, t => {
+	const source = `
+		class Parameter { private kept: i32 = 0; constructor(v: i32) { this.value = v; } set value(v: i32) { this.kept = v * 2; } get value(): i32 { return this.kept; } }
+		class Literal { a: i32 = 0; b: i32; constructor(v: i32) { this.b = v; this.mode = 3; } set mode(v: i32) { this.a = v * 10; } }
+		class WriteOnly { a: i32; constructor(v: i32) { this.a = v; this.flag = true; } set flag(v: boolean) { console.log('flag', v); } }
+		class Both { a: i32 = 0; b: i32; constructor(v: i32, w: i32) { this.b = v; this.mode = w; } set mode(v: i32) { this.a = v * 10; } get mode(): i32 { return this.a / 10; } }
+		function say(v: i32): i32 { console.log('say', v); return v; }
+		class Unread { a: i32; private unread: i32; constructor(v: i32) { this.a = v * 2; this.unread = say(v); } }
+		function all(v: i32): void {
+			const parameter = new Parameter(v), literal = new Literal(v), only = new WriteOnly(v), both = new Both(v, v + 1), unread = new Unread(v);
+			console.log(parameter.value, literal.a, literal.b, only.a, both.a, both.b, both.mode, unread.a);
+		}
+		all(5); all(-2);
+	`;
+	return compareTyped(t, source, model(source), () => {}, undefined, result => compareCountdown(result, model(source)));
+});
+
 test('a new property replaces the body behind a view', { timeout: 600000 }, t => {
 	const source = `
 		interface Point { x: f64; y: f64; note?: f64; }

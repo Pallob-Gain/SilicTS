@@ -149,6 +149,9 @@ test('a constructor that only computes its fields keeps fixed slots', () => {
 	// These read other state, have an effect or use the object.
 	for (const body of ['this.limit = n + offset;', 'console.log(n); this.limit = n;', 'this.limit = n; this.total = this.limit;', 'this.limit = n; this.limit = 3;'])
 		assert(!fixed(`constructor(n: i32) { ${body} }`), body);
+	// Nothing reads this field, so its store can go. A setter must still run.
+	assert(fixed('private unread: i32 = 0; constructor(n: i32) { this.limit = n * 2; this.unread = n; }'));
+	assert(!fixed('set twice(n: i32) { this.limit = n * 2; } constructor(n: i32) { this.limit = n * 3; this.twice = n; }'));
 });
 
 test('a class keeps fixed slots across modules', () => {
