@@ -374,3 +374,11 @@ console.log(joined.length, joined[2].count ?? 0, joined[3].name, second.name, se
 `;
 	await compareTyped(t, source, nodeLogs(source), () => {});
 });
+
+test('a compact list is iterable in a program with a generator', { timeout: 420000 }, t => compareTyped(t, `
+function* gen(k: i32): Generator<i32> { yield k; yield k + 1; }
+function sum(...all: i32[]): i32 { let r: i32 = 0; for (const x of all) r += x; return r; }
+function add(k: i32): string { let l: i32[] = [k]; l = [...l, 4]; const m: u8[] = [1, 2]; return [...m, ...m].join('') + l.join(' ') + sum(...l); }
+function words(k: string): string { let l: string[] = [k]; l = [...l, 'b', ...l]; const [first, ...rest] = l; return first + rest.length; }
+for (const x of gen(1)) console.log(x);
+console.log(add(1), words('a'), new Set([...[3, 3, 4]]).size);`, ['1', '2', '12121 45 a2 2'], () => {}));

@@ -161,6 +161,55 @@ for (let k: i32 = 0; k < 7; k++) console.log(await later(k, k - 3), count, log.j
 	'early 47 742 e0 e1 e2 e3',
 ], () => {}));
 
+test('copies of a string switch keep their own table', { timeout: 420000 }, t => compareTyped(t, `
+class Meter {
+	sum: i32 = 0;
+	add(by: i32, u0: string, u1: string, u2: string, u3: string, u4: string, u5: string): i32 { this.sum += by; return this.sum; }
+	sub(by: i32, u0: string, u1: string, u2: string, u3: string): i32 { this.sum -= by; return this.sum; }
+}
+const meter = new Meter();
+function fill(n: i32): i32 {
+	for (let i: i32 = 0; i < n; i++) { meter.add(i, 'unit 0', 'unit 1', 'unit 2', 'unit 3', 'unit 4', 'unit 5'); meter.sub(1, 'part 0', 'part 1', 'part 2', 'part 3'); }
+	return meter.sum;
+}
+console.log(fill(4));
+class Reader {
+	errors: i32 = 0;
+	plain(word: string): i32 { switch (word) { case 'green': return 21; case 'cyan': return 22; case 'red': return 23; case 'blue': return 24; default: return 20; } }
+	code(word: string): i32 {
+		try {
+			if (word.length > 6) throw new Error('long ' + word);
+			switch (word) { case 'red': return 1; case 'green': return 2; case 'blue': return 3; case 'cyan': return 4; default: return 0; }
+		} catch (error) { this.errors++; return -1; }
+	}
+	size(word: string): i32 {
+		try {
+			if (word.length > 6) throw new Error('large ' + word);
+			switch (word) { case 'cyan': return 11; case 'blue': return 12; case 'red': return 13; case 'green': return 14; default: return 10; }
+		} catch (error) { this.errors++; return -2; }
+	}
+}
+const reader = new Reader();
+let last: i32 = 0;
+function weigh(word: string, limit: i32): i32 {
+	let all: i32 = 0;
+	for (let i: i32 = 0; i < 4; i++) {
+		try { if (i === limit) return all; if (word.length === i + 2) continue; all += i; }
+		finally { switch (word) { case 'blue': last = 31; break; case 'red': last = 32; break; case 'cyan': last = 33; break; case 'green': last = 34; break; default: last = 30; } all += last; }
+	}
+	return -all;
+}
+for (const word of ['red', 'green', 'magenta', 'cyan', 'none', 'blue'])
+	console.log(reader.plain(word), reader.code(word), reader.size(word), reader.errors, weigh(word, 2), weigh(word, 9), last);`, [
+	'2',
+	'23 1 13 0 64 -133 32',
+	'21 2 14 0 69 -139 34',
+	'20 -1 -2 2 61 -126 30',
+	'22 4 11 2 67 -136 33',
+	'20 0 10 2 61 -124 30',
+	'24 3 12 2 63 -128 31',
+], () => {}));
+
 test('lists, tables and records keep their direct access around an error', { timeout: 420000 }, t => compareTyped(t, `
 interface Point { x: i32; y: f32; }
 const points: Point[] = [{ x: 1, y: 2 }, { x: 3, y: 4 }], table = new Map<i32, i32>([[1, 5], [2, 7]]), rows: f32[][] = [[1, 2, 3], [4, 5, 6]];

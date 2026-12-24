@@ -155,7 +155,7 @@ for (const i of withEffects(1)) console.log(i);
 
 // Both steps emit the same values. A floating induction variable still
 // needs the cursor protocol for both the synchronous and async consumers.
-for (const [kind, step, pairs, awaits] of [['i32', 1, 0, 11], ['f32', 0.5, 2, 14]])
+for (const [kind, step, pairs, awaits] of [['i32', 1, 0, 9], ['f32', 0.5, 2, 12]])
 test('private numeric filters preserve captures and await emitted items for ' + kind, t => check(t, `
 function* choose(start:i32, stop:i32, stride:i32, mask:i32): Generator<i32,void,undefined> {
 	for (let i=start; i<stop; i+=stride) {
@@ -355,7 +355,7 @@ async function realAsync() {
 const real = realAsync();
 console.log('real caller');
 await real;
-`, 1, 42));
+`, 1, 32));
 
 test('shadowed protocol symbols and generator helpers use their own definitions', t => check(t, `
 const key: typeof Symbol.asyncIterator = Symbol.asyncIterator;

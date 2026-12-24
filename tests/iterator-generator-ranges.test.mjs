@@ -87,7 +87,7 @@ test('closed stepped loops remove the generator activation and preserve the two 
 		assert.ok(!code.includes(OP.GENERATOR_CALL) && !code.includes(OP.GENERATOR_RESUME), name);
 		assert.ok(code.includes(OP.POLL), name);
 	}
-	assert.equal(ops('consume').filter(op => op === OP.AWAIT).length, 12);
+	assert.equal(ops('consume').filter(op => op === OP.AWAIT).length, 10);
 	// Only the width-proven integer ranges can use the i32 induction variable.
 	assert.equal(ops('showFractions').filter(op => op === OP.GENERATOR_CALL).length, 2);
 	const names = new Set(['scaled','descending','negative','prefix','countdown','filtered']);

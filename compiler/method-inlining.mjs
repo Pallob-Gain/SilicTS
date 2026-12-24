@@ -1,6 +1,7 @@
 // SilicTS inline expansion of direct method calls. Project license not selected.
 import { OP, writes } from './opcodes.mjs';
 import { WINDOWS, awaitedOnce, catchable, reads, rename, window } from './operands.mjs';
+import { followTable } from './reachability.mjs';
 import { REP, programTypes } from './types.mjs';
 
 const BODY_LIMIT = 80, GROWTH_LIMIT = 600, REGISTER_LIMIT = 224, DEPTH_LIMIT = 4;
@@ -86,7 +87,7 @@ export function inlineMethods(compiler) {
 		if (body?.fn.async && !(waits && body.fn.instructions.every(([op], pc) => op !== OP.RETURN || returnsPlain(body.fn.instructions, pc, reps[id], body.handlers)))) bodies[id] = undefined;
 	// Expand from the original bodies, whatever happens to a method itself.
 	const originals = bodies.map((body, id) => body && {
-		...body, code: functions[id].instructions.map(instruction => [...instruction]), registers: functions[id].registers,
+		...body, code: functions[id].instructions.map(instruction => followTable(compiler, instruction, [...instruction])), registers: functions[id].registers,
 		scalarReads: (functions[id].scalarReads ?? []).filter(({ pc, op }) => functions[id].instructions[pc] === op),
 		argumentChecks: new Set([...functions[id].instructions.entries()].filter(([, ins]) => functions[id].inlineArgumentChecks?.has(ins)).map(([pc]) => pc)),
 		positions: compiler.sourceMap?.positions.get(id),
@@ -169,7 +170,7 @@ function expand(compiler, fn, call, body, handlers, origin) {
 			if (pc !== body.code.length - 1) emit([OP.JUMP, 0, 0, end]);
 			continue;
 		}
-		const next = rename(instruction, map);
+		const next = followTable(compiler, instruction, rename(instruction, map));
 		if (rejects && leaves(instruction, pc)) {
 			// The AWAIT always throws. The THROW only ends the block.
 			emit([OP.PROMISE_REJECT, rejected, next[1], 0]);
