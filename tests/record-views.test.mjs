@@ -241,7 +241,8 @@ test('a suspended function stores a view read into a record with a string', { ti
 class Point { x: int; constructor(x: int) { this.x = x; } }
 class Last { name: string; at: int; constructor(name: string) { this.name = name; this.at = -1; } }
 async function run(count: int): Promise<void> {
-	const last = new Last('last');
+	const kept = [new Last('last')];
+	const last = kept[0];
 	const list: Point[] = [];
 	for (let i = 0; i < count; i++) list.push(new Point(i + 40));
 	for (let i = 0; i < count; i++) {
