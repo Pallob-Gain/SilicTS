@@ -2854,7 +2854,7 @@ fn verify_discard_sinks(function: &Function, parameters: usize) -> Result<()> {
         }
     }
     let sink = |r: usize| r < function.registers && sinks[r / 64] & (1 << (r % 64)) != 0;
-    if function.is_async || function.is_generator || (0..parameters).any(sink)
+    if function.is_generator || (0..parameters).any(sink)
         || function.handlers.iter().any(|h| sink(h.register))
         || function.code.iter().any(|op| {
             (!op.discards_result() && writes(op).is_some_and(sink))

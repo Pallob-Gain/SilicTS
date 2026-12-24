@@ -68,7 +68,7 @@ export function assignedReceiver(decl, writes, compiler, origin) {
 		!ts.isBlock(decl.parent.parent.parent) || ts.findAncestor(decl, ts.isTryStatement) ||
 		compiler.asyncLanguage.captured.has(compiler.resolveSymbol(decl.name))) return;
 	const owner = ts.findAncestor(decl, ts.isFunctionLike);
-	if (!owner || owner.asteriskToken || owner.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword)) return;
+	if (!owner || owner.asteriskToken) return;
 	const stores = new Map(), variants = [];
 	function add(node, value) {
 		const members = origin(value);

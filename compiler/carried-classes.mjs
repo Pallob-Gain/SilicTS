@@ -40,7 +40,7 @@ export function carriedClasses(compiler, root, declarations, sites, fields, uses
 		if (shared && (!(root.parent.flags & ts.NodeFlags.Const) || !ts.isIdentifier(initial) ||
 			compiler.resolveSymbol(initial) !== ownerSymbol)) continue;
 		const owner = ts.findAncestor(decl, ts.isFunctionLike);
-		if (!owner || owner.asteriskToken || owner.modifiers?.some(m => m.kind === K.AsyncKeyword) ||
+		if (!owner || owner.asteriskToken ||
 			ts.findAncestor(decl, ts.isTryStatement)) continue;
 		const symbol = compiler.resolveSymbol(decl.name);
 		const refs = uses.get(symbol);

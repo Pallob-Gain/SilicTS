@@ -28,8 +28,7 @@ function localMachineRecord(compiler, node, shape, bindings, sites, uses, projec
 	const frame = n => ts.findAncestor(n, p => ts.isFunctionLike(p) || ts.isClassLike(p) || ts.isTryStatement(p));
 	const owner = frame(root);
 	if (!owner || !(ts.isFunctionDeclaration(owner) || ts.isArrowFunction(owner) ||
-		ts.isFunctionExpression(owner) || ts.isMethodDeclaration(owner)) || owner.asteriskToken ||
-		owner.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword)) return;
+		ts.isFunctionExpression(owner) || ts.isMethodDeclaration(owner)) || owner.asteriskToken) return;
 
 	const consumed = new Set(projected.map(([call, plan]) => plan.receiver ?? call.arguments[0]));
 	for (const site of sites.keys()) {

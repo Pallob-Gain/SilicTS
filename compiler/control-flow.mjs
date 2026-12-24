@@ -202,7 +202,7 @@ export class ControlFlowLanguage {
 		const init = decl.initializer;
 		if ((!ts.isConditionalExpression(init) && !ts.isParenthesizedExpression(init)) ||
 			!this.compiler.sdk || fn.pure ||
-			fn.async || fn.generator || fn.fixedRegisters ||
+			fn.generator || fn.fixedRegisters ||
 			!ts.isVariableStatement(decl.parent.parent) || !ts.isBlock(decl.parent.parent.parent) ||
 			fn.local(decl.name) || ts.findAncestor(decl, ts.isTryStatement)) return;
 		const leaves = choiceLeaves(this.compiler, init);
@@ -245,7 +245,7 @@ export class ControlFlowLanguage {
 	}
 	inlineStringChoice(fn, node, cases) {
 		if (!this.compiler.sdk || fn.pure ||
-			fn.async || fn.generator || fn.fixedRegisters) return;
+			fn.generator || fn.fixedRegisters) return;
 		const leaves = choiceLeaves(this.compiler, node.expression);
 		if (!leaves) return;
 		// A direct branch would skip switch-scope setup. Leave declarations
@@ -261,7 +261,7 @@ export class ControlFlowLanguage {
 	// string, object or reference alive. A nested loop resets its own cache.
 	loopSwitch(fn, loop) {
 		if (!this.compiler.sdk || fn.pure ||
-			fn.async || fn.generator || fn.fixedRegisters) return;
+			fn.generator || fn.fixedRegisters) return;
 		const body = loop.statement;
 		const node = ts.isBlock(body) ? body.statements.find(ts.isSwitchStatement) : body;
 		if (!node || !ts.isSwitchStatement(node) || !ts.isIdentifier(node.expression)) return;

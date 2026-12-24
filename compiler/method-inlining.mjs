@@ -36,7 +36,8 @@ function loopPCs(code) {
  * the caller's registers: arguments and the result keep their types, and field
  * accesses of one receiver share their checks. All effects keep their order.
  * Only a body that cannot suspend or catch is expanded, so a failure reaches
- * the same handler. Its source position stays that of the method.
+ * the same handler. Its source position stays that of the method. The caller
+ * may suspend: its registers then keep the expanded values.
  * Returns whether any call was expanded.
  */
 export function inlineMethods(compiler) {
@@ -58,7 +59,7 @@ export function inlineMethods(compiler) {
 		positions: compiler.sourceMap?.positions.get(id),
 	});
 	for (const fn of functions) {
-		if (fn.async || fn.generator || fn.fixedRegisters) continue;
+		if (fn.generator || fn.fixedRegisters) continue;
 		let growth = 0;
 		// The methods an instruction came from. A method never enters itself.
 		let origin = fn.instructions.map(() => []);

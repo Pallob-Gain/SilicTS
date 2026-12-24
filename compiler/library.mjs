@@ -185,7 +185,7 @@ export class LibraryLanguage {
 		if (fn.promotedAliases?.has(declaration)) return true;
 		const heap = this.compiler.machineFields ?? this.compiler.typedHeap, receiver = heap?.scalarReceivers?.get(declaration);
 		const plan = receiver ?? heap?.localRecords?.get(declaration);
-		if (!plan || fn.fixedRegisters || fn.async || fn.generator || fn.local(declaration.name) ||
+		if (!plan || fn.fixedRegisters || fn.generator || fn.local(declaration.name) ||
 			this.compiler.asyncLanguage.captured.has(this.compiler.resolveSymbol(declaration.name))) return false;
 		if (receiver) return bindReceiver(fn, declaration, receiver);
 		if (plan.replacements) return bindCarried(fn, heap, declaration, plan);
@@ -1063,7 +1063,7 @@ export class LibraryLanguage {
 			return this.struct(fn, node, plan.layout, prototype, fields);
 		};
 		const owner = (this.compiler.machineFields ?? this.compiler.typedHeap)?.repeatedOwners.get(node);
-		if (!owner || fn.async || fn.generator) return build();
+		if (!owner || fn.generator) return build();
 		const local = fn.local(node.parent.left);
 		if (!local?.mutable || local.cell || local.register === undefined ||
 			!owner.keys.every(key => plan.layout.recordLayout.some(([name]) => name === key))) return build();

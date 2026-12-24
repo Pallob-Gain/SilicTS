@@ -221,7 +221,7 @@ export class CollectionLanguage {
 	// is not enough on its own: prove no code in any iteration (including the
 	// condition and increment) can mutate the table via an alias or callback.
 	loopRead(fn,loop){
-		if(!this.compact||fn.pure||fn.async||fn.generator||fn.fixedRegisters||
+		if(!this.compact||fn.pure||fn.generator||fn.fixedRegisters||
 			!ts.isForStatement(loop))return;
 		const {checker,controlFlowLanguage}=this.compiler,k=ts.SyntaxKind;
 		const literal=n=>ts.isNumericLiteral(n)||ts.isStringLiteralLike(n)||n.kind===k.TrueKeyword||n.kind===k.FalseKeyword;

@@ -32,7 +32,7 @@ function loops(code) {
  */
 export function holdLoopFields(compiler, fn, reps, info, boundary) {
 	const code = fn.instructions;
-	if (fn.async || fn.generator || fn.fixedRegisters || (info.handlers.get(fn.id) ?? []).length ||
+	if (fn.generator || fn.fixedRegisters || (info.handlers.get(fn.id) ?? []).length ||
 		!code.some(([op, , , c]) => op === OP.FIELD_GET && kind(c) === REFERENCE)) return false;
 	const arity = info.arity.get(fn.id) ?? 0, inserted = new Map(), regions = loops(code);
 	const definitions = Array.from({ length: fn.registers }, () => []);

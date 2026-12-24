@@ -185,7 +185,7 @@ function combine(rows, kind, lanes) {
 
 function prove(compiler, heap, root, uses, { scalar, privateScalar, kindOf, chainRead, planFor, outer, asserted }) {
 	const owner = ts.findAncestor(root, ts.isFunctionLike);
-	if (!owner || owner.asteriskToken || owner.modifiers?.some(m => m.kind === K.AsyncKeyword) ||
+	if (!owner || owner.asteriskToken ||
 		!ts.isVariableStatement(root.parent.parent) || !ts.isBlock(root.parent.parent.parent) ||
 		heap.localRecords.has(root)) return;
 	const stores = new Map(), sites = [], guards = [];

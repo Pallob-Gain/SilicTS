@@ -54,8 +54,7 @@ function available(callee) {
 // original call. Effects between these two statements stay in place.
 export function bindTemporary(fn, decl) {
 	const c = fn.compiler, heap = c.machineFields, site = heap?.temporarySites?.get(decl);
-	if (!site || !fn.loops.length || fn.fixedRegisters || fn.pure || fn.generator ||
-		fn.async && fn !== c.asyncLanguage.startup || fn.local(decl.name) ||
+	if (!site || !fn.loops.length || fn.fixedRegisters || fn.pure || fn.generator || fn.local(decl.name) ||
 		heap.fieldCalls.has(site.call) || c.methodForwarders?.has(site.call)) return false;
 	const consumer = c.graph.functionDeclaration(site.call.expression);
 	const plan = prepare(fn, consumer, site.call, decl.initializer, site.position);

@@ -1397,7 +1397,7 @@ export function typedHeapSites(compiler, classes) {
 					local(decl) && !compiler.asyncLanguage.captured.has(symbol) &&
 					reads.every(read => read.pos >= decl.end && !ts.isAssignmentTarget(outer(read)) && local(read));
 			};
-			if (owner && !owner.asteriskToken && !owner.modifiers?.some(m => m.kind === K.AsyncKeyword) &&
+			if (owner && !owner.asteriskToken &&
 				pending.every(stable) && count === localSites.length + projected.length + pending.length - 1 &&
 				localSites.every(([access]) => ts.isIdentifier(access.expression)))
 				localRecords.set(root, { node: instances[0], keys: [...own.keys()], sites: localSites, projected,

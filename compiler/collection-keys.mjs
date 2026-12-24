@@ -37,7 +37,7 @@ function branchTargets(code) {
  */
 export function checkCopies(fn, compiler, info, handlers) {
 	const code = fn.instructions, reps = info.machineReps[fn.id];
-	if (fn.fixedRegisters || fn.async || fn.generator) return;
+	if (fn.fixedRegisters || fn.generator) return;
 	const hidden = new Set();
 	const visible = code.map((instruction, pc) => {
 		const next = code[pc + 1], rep = fn.readChecks?.get(pc);

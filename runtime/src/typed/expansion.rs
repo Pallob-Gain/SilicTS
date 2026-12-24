@@ -344,6 +344,16 @@ impl Plan<'_> {
             seen[pc] = true;
             let mut state = states[pc * width..][..width].to_vec();
             release(pc, &mut state);
+            if f.code[pc].opcode == 42 {
+                // A suspended frame gives up its dead registers, also an
+                // input slot which no instruction writes.
+                let live = through::<false>(f, pc, &self.proof.before);
+                if (0..width).any(|r| state[r] == KEPT && !has(&live, r)) {
+                    for slot in state.iter_mut().filter(|slot| **slot == KEPT) {
+                        *slot = OWNER;
+                    }
+                }
+            }
             if Self::stores(&f.code[pc]) {
                 for slot in &mut state {
                     if *slot == ROOTED || *slot & !255 == INSIDE {
@@ -519,7 +529,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_function_that_cannot_suspend_can_ask_for_releases() {
+    fn every_function_but_a_generator_can_ask_for_releases() {
         let read = |flags: u8, is_async| {
             let mut f = function(vec![op(16, 0, 0, 0)], 1);
             f.is_async = is_async;
@@ -538,7 +548,8 @@ mod tests {
         assert_eq!(read(4, false), Ok(false));
         assert_eq!(read(12, false), Ok(true));
         assert_eq!(read(5, true), Ok(false));
-        for (flags, is_async) in [(13, true), (13, false), (8, false), (20, false)] {
+        assert_eq!(read(13, true), Ok(true));
+        for (flags, is_async) in [(12, true), (13, false), (14, false), (8, false), (20, false)] {
             assert!(read(flags, is_async)
                 .unwrap_err()
                 .contains("arity or flags"));

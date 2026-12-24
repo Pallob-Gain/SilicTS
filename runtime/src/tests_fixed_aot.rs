@@ -427,7 +427,7 @@ fn typed_loader_rejects_malformed_or_unproven_tables_before_fixed_image_generati
         (11, 0), // missing may-fail
         (11, 5),
         (11, 6),
-        (11, 13), // expanded methods in an async function
+        (11, 13), // the async bit of a synchronous function
         (11, 20), // wrong or unknown flags
         (12, 4), // externally entered functions have opaque contracts
         (12, 16),

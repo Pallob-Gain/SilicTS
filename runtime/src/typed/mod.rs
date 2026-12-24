@@ -139,8 +139,8 @@ pub(super) fn read(
     for function in functions {
         let suspends = u8::from(function.is_async) | (u8::from(function.is_generator) << 1);
         let (arity, flags) = (usize::from(reader.u8()?), reader.u8()?);
-        // No method is expanded in a function which can suspend.
-        let expanded = flags & EXPANDED != 0 && suspends == 0;
+        // No method is expanded in a generator.
+        let expanded = flags & EXPANDED != 0 && !function.is_generator;
         if arity != function.arity || flags != MAY_FAIL | suspends | (u8::from(expanded) << 3) {
             return Err("invalid UVM40 signature arity or flags".into());
         }

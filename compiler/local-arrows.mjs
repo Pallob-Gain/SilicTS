@@ -202,8 +202,7 @@ export function localArrow(compiler, declaration) {
 	// proven local scalar operations there, never manufacture a new capture
 	// prefix across an enclosing callback or a TSX component boundary.
 	const inline = inlineOf(compiler, declaration, calls, owner);
-	if (!inline && (owner.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) ||
-		!ts.isFunctionDeclaration(owner) || !ts.isSourceFile(owner.parent) ||
+	if (!inline && (!ts.isFunctionDeclaration(owner) || !ts.isSourceFile(owner.parent) ||
 		owner.parent.languageVariant === ts.LanguageVariant.JSX)) return;
 	return { arrow, inline, aliases, owner };
 }

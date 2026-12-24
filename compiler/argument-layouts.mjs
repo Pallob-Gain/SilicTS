@@ -408,8 +408,7 @@ export function argumentLayouts(compiler, state) {
 		if (!binding(root) || root.initializer !== outer(node) || localRecords.has(root) ||
 			!ts.isBlock(root.parent.parent.parent) || !owner(root)) return;
 		const fn = owner(root);
-		if (fn.asteriskToken || fn.modifiers?.some(m => m.kind === K.AsyncKeyword) ||
-			ts.findAncestor(root, ts.isTryStatement)) return;
+		if (fn.asteriskToken || ts.findAncestor(root, ts.isTryStatement)) return;
 		const group = aliasGroup(root, reads, edges);
 		if (!group?.localEdges.length || group.sites.some(s => s.member) || group.locals.some(d => uses.get(compiler.resolveSymbol(d.name))?.some(id =>
 			ts.findAncestor(id, ts.isTryStatement)))) return;

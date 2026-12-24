@@ -756,7 +756,7 @@ function preferCallSuffix(fn, info, readers) {
 // lifetimes. This preserves all PCs, the checked lookup and all effects.
 function splitLookupSum(fn, compiler, info, baseline, boundary) {
 	const code = fn.instructions, arity = info.arity.get(fn.id) ?? 0;
-	if (fn.async || fn.generator || fn.fixedRegisters || info.handlers.has(fn.id) ||
+	if (fn.generator || fn.fixedRegisters || info.handlers.has(fn.id) ||
 		fn.registers >= MAX_VIRTUAL_REGISTERS) return;
 	const lookup = code.findIndex(([op, , key]) => op === OP.VALUE_OP && (key === 161 || key === 163 || key === 169));
 	if (lookup < 0 || !code.every(([op]) => KNOWN.has(op))) return;
@@ -838,7 +838,7 @@ function markDiscardedCalls(compiler, info) {
 	const { results } = programTypes(compiler);
 	for (const fn of compiler.functions) {
 		const code = fn.instructions;
-		if (!code.some(([op]) => op === OP.CALL) || fn.async || fn.generator) continue;
+		if (!code.some(([op]) => op === OP.CALL) || fn.generator) continue;
 		const sinks = new Set(), blocked = new Set();
 		for (const h of info.handlers.get(fn.id) ?? []) blocked.add(h.catchRegister);
 		for (const ins of code) {
@@ -968,7 +968,7 @@ function protectKernelBudgets(functions, kernel) {
 function checkedBindings(compiler, info, parameters) {
 	const found = [];
 	for (const fn of compiler.functions) {
-		if (!fn.scalarInputs?.length || fn.async || fn.generator || info.kernel[fn.id]) continue;
+		if (!fn.scalarInputs?.length || fn.generator || info.kernel[fn.id]) continue;
 		const code = fn.instructions, arity = info.arity.get(fn.id) ?? 0;
 		let end = 0;
 		while (end < code.length && (code[end][0] === OP.MOVE && !code[end][3] || code[end][0] === OP.UNBOX) &&
@@ -1110,7 +1110,7 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			if (fn.instructions === code) markBoxes(fn, boxes, info.machineReps[fn.id]);
 			if (fn.scalarInputs || fn.scalarReads) {
 				const required = requiredRegisters(fn.instructions, fn.registers, info.kernel);
-				const keys = fn.async || fn.generator || fn.fixedRegisters ? undefined : argumentSources(fn.instructions, fn.registers);
+				const keys = fn.generator || fn.fixedRegisters ? undefined : argumentSources(fn.instructions, fn.registers);
 				const checked = new Set();
 				for (const [op, , source] of fn.instructions) {
 					if (op !== OP.UNBOX) break;
