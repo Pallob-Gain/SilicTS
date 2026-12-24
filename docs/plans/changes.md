@@ -834,6 +834,26 @@ test files ran on `f159a62fd`. Ten failed:
 The final revision passes these files, all suites that the fixes touch and the
 `uvm-aot` tests.
 
+### Functions near the register limit (2026-12-23)
+
+A function that needs about 256 registers could stop compiling when awaits received
+types, when a record moved back to the heap or when the records belonged to a module.
+
+- The allocator has another attempt before it gives up. It places the argument windows
+  first and the other values in the gaps. Before, long values split free windows, so
+  each later call needed a new one.
+- Values of different proof rounds share a slot only if the whole program still has a
+  proof. Before, a failed proof ended the compilation with a message about a numeric
+  type and hid the count.
+- `Crowding` in `compiler/crowded-records.mjs` selects what a function gives up. A
+  choice remains only if it lowers the count. Module records and receivers of pure
+  methods are offered too. The last attempt gives up everything.
+- The error names the function and the smallest count of all attempts.
+
+A set of 781 generated programs near the limit has 273 that compiled before and 492
+that compile now. None is lost, and all 492 give the result of Node. The packages of
+all 63 examples that build without private settings are identical.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and

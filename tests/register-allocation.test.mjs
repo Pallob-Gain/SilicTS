@@ -2,6 +2,7 @@
 import test, { before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import ts from 'typescript';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { compileSource, compileFileArtifact } from '../compiler/index.mjs';
@@ -554,4 +555,153 @@ main();`;
 		assert.ok(used > 128 && used <= 256, `${name} uses ${used}`);
 	}
 	assert.deepEqual((await execute(runtime, [allocated.file])).logs, [`${model(3)} ${model(4)} ${model(3)} ${model(4)}`, 'done']);
+});
+
+/** Run a program in Node with its types removed. */
+async function nodeLogs(source) {
+	const { outputText } = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ESNext } }), logs = [];
+	const run = new (async () => {}).constructor('console', 'i32', 'f64', 'u8', outputText);
+	await run({ log: (...values) => logs.push(values.join(' ')) }, Number, Number, Number);
+	return logs;
+}
+
+// `count` values that all live to the end of the function around them.
+const liveValues = (count, make) => {
+	const names = Array.from({ length: count }, (_, i) => 'v' + i);
+	return { start: names.map((name, i) => `const ${name} = ${make(i)};`).join(' '), end: names.map(name => `s = (s + ${name}) % 100003;`).join(' ') };
+};
+
+/** Compile and run one program. Returns the register counts of all attempts. */
+async function runsLikeNode(source, label) {
+	const { file, counts } = compile(source);
+	assert.ok(counts.filter(item => item.name === 'back').length <= 9, label);
+	assert.deepEqual((await execute(runtime, [file])).logs, await nodeLogs(source), label);
+	return counts;
+}
+const crowdedNames = counts => [...new Set(counts.filter(item => item.allocated > 256).map(item => item.name))].sort();
+
+const tick = 'function tick(): Promise<void> { return Promise.resolve(0).then(() => {}); }\nlet ticks: i32 = 1;\nfunction back(x: i32): i32 { return x + ticks; }\n';
+
+test('typed results of await fit a function near the limit', async () => {
+	for (const live of [231, 233, 235]) {
+		const { start, end } = liveValues(live, i => `back(${i})`);
+		await runsLikeNode(`${tick}
+			async function name(x: i32): Promise<string> { await 0; return 'n' + x; }
+			async function run(m: i32): Promise<void> {
+				${start}
+				const r = { a: m, b: f64(m) * 0.5, s: await name(m), l: [m % 997], on: false };
+				let s: i32 = 0; ${end}
+				console.log(s, r.a, r.b, r.s, r.l.length, r.on);
+			}
+			await run(3); ticks++; await run(4); console.log('done');`, live + ' values');
+	}
+});
+
+test('values whose types are proven in different rounds share slots near the limit', async () => {
+	// The result of each helper is known one round after the one that it calls.
+	const types = ['i32', 'f64', 'u8'], depths = [0, 1, 2];
+	const helpers = types.flatMap(type => depths.map(depth =>
+		`function ${type}_${depth}(x: ${type}): ${type} { return ${depth ? `${type}_${depth - 1}(x)` : `${type}(x + ${type}(1))`}; }`)).join('\n');
+	for (const live of [240, 243, 246]) {
+		const { start, end } = liveValues(live, i => `${types[i % 3]}_${i % 3}(${types[i % 3]}(${i % 100}))`);
+		await runsLikeNode(`${tick}${helpers}
+			function run(m: i32): f64 { ${start} let s: f64 = f64(m); ${end.replace(/\+ (v\d+)/g, '+ f64($1)')} return s; }
+			console.log(run(3), back(4)); console.log('done');`, live + ' values');
+	}
+});
+
+test('module records and receivers of a crowded function stay on the heap', async () => {
+	const { start, end } = liveValues(236, i => `back(${i})`), fields = [...'abcdefgh'];
+	const records = ['q', 'r'];
+	const module = await runsLikeNode(`${tick}${start}
+		${records.map(name => `const ${name} = { ${fields.map((field, i) => `${field}: ${i}`).join(', ')} };`).join(' ')}
+		await tick();
+		${records.map(name => `for (let i = 0; i < 3; i++) { ${fields.map(field => `${name}.${field} += i;`).join(' ')} await tick(); }`).join('\n')}
+		let s: i32 = 0; ${end}
+		console.log(s, ${records.flatMap(name => fields.map(field => `${name}.${field}`)).join(', ')}); console.log('done');`, 'module');
+	assert.deepEqual(crowdedNames(module), ['startup']);
+	const names = Array.from({ length: 100 }, (_, i) => 'r' + i);
+	const body = wait => `${names.map((name, i) => `const ${name} = new Pair(m + ${i}, m * 2, ${i}, m - ${i});`).join(' ')} ${wait}
+		let s = 0; ${names.map(name => `s = (s * 3 + ${name}.sum() + ${name}.rest()) % 100003;`).join(' ')} return s;`;
+	for (const [kind, result, wait, call] of [['', 'i32', '', ''], ['async ', 'Promise<i32>', 'await tick();', 'await ']])
+		assert.deepEqual(crowdedNames(await runsLikeNode(`${tick}
+			class Pair { a: i32; b: i32; c: i32; d: i32;
+				constructor(a: i32, b: i32, c: i32, d: i32) { this.a = a; this.b = b; this.c = c; this.d = d; }
+				sum(): i32 { return this.a + this.b; } rest(): i32 { return this.c - this.d; } }
+			${kind}function run(m: i32): ${result} { ${body(wait)} }
+			console.log(${call}run(3), ${call}run(4)); console.log('done');`, kind + 'receivers')), ['run']);
+});
+
+test('every kind of function gives up records when it has too many registers', async () => {
+	const records = Array.from({ length: 12 }, (_, i) => i), fields = [...'abcde'];
+	const body = (live, { start, end } = liveValues(live, i => i % 9 === 4 ? `back(${i}) * 2` : `back(${i})`)) => `${start}
+		${records.map(i => `const r${i} = { ${fields.map((field, k) => `${field}: back(${i + k})`).join(', ')} };`).join('\n')}
+		let s: i32 = 0;
+		${records.map(i => `r${i}.a += back(${i}); s = (s * 3 + ${fields.map(field => `r${i}.${field}`).join(' + ')}) % 100003;`).join('\n')}
+		try { s += back(1); if (s % 2 === m % 2) throw new Error('odd' + s);
+		} catch (error) { s += error.message.length; } finally { s++; }
+		${end}`;
+	// With `ticks` and `m`, the closure uses all 32 slots for arguments and captures.
+	const captured = Array.from({ length: 30 }, (_, i) => 'c' + i);
+	for (const [name, source] of [
+		[/^run$/, `function run(m: i32): i32 { ${body(215)} return s; } console.log(run(3), run(4));`],
+		// The records of a generator are always on the heap.
+		[undefined, `function* run(m: i32): Generator<i32> { ${body(218)} yield s; yield s + 1; } for (const x of run(3)) console.log(x);`],
+		[/^run$/, `async function run(m: i32): Promise<i32> { await tick(); ${body(215)} await tick(); return s; } console.log(await run(3), await run(4));`],
+		[/^startup$/, `const m: i32 = 3; ${body(214)} console.log(s);`],
+		[/^Runner_run_/, `class Runner { extra: i32 = 2; run(m: i32): i32 { ${body(215)} return s + this.extra; } } const runner = new Runner(); console.log(runner.run(3), runner.run(4));`],
+		[/^callback_/, `function outer(base: i32): (m: i32) => i32 { ${captured.map((name, i) => `let ${name}: i32 = base + ${i};`).join(' ')}
+			return (m: i32): i32 => { ${captured.map(name => name + '++;').join(' ')} ${body(184)} return s + ${captured.join(' + ')}; }; }
+			const inner = outer(5); console.log(inner(3), inner(4));`],
+	]) {
+		const crowded = crowdedNames(await runsLikeNode(`${tick}${source} console.log('done');`, source.slice(0, 40)));
+		assert.equal(crowded.length, name ? 1 : 0, source.slice(0, 40));
+		if (name) assert.match(crowded[0], name);
+	}
+});
+
+test('two crowded functions and two causes are solved together', async () => {
+	const { start, end } = liveValues(150, i => `back(${i})`), types = ['i32', 'f64', 'string'], values = ['2', '0.5', "'s'"];
+	const captured = Array.from({ length: 8 }, (_, i) => 'c' + i), helpers = Array.from({ length: 12 }, (_, i) => [0, 1, 2].map(k => Math.floor(i / 3 ** k) % 3));
+	const records = Array.from({ length: 40 }, (_, i) => i), fields = [...'abcde'];
+	const record = (i, m) => `const r${i} = { ${fields.map((field, k) => `${field}: ${m} + ${i * k}`).join(', ')} };`;
+	const use = i => `r${i}.a += ${i}; s = (s * 3 + ${fields.map(field => `r${i}.${field}`).join(' + ')}) % 100003;`;
+	const source = `${tick}
+		${captured.map((name, i) => `let ${name}: i32 = ${i};`).join(' ')}
+		${helpers.map((shape, i) => `function h${i}(${shape.map((type, k) => `p${k}: ${types[type]}`).join(', ')}): string { ${
+			captured.map(name => name + '++;').join(' ')} return ${[...captured, 'p0', 'p1', 'p2'].join(" + ',' + ")}; }`).join('\n')}
+		function other(m: i32): i32 { ${records.map(i => record(i, 'm')).join(' ')} let s: i32 = 0; ${start} ${records.map(use).join(' ')} ${end} return s; }
+		${start}
+		const m: i32 = 3;
+		${records.map(i => record(i, 'm')).join(' ')}
+		await tick();
+		let s: i32 = 0;
+		${helpers.map((shape, i) => `console.log(h${i}(${shape.map(type => values[type]).join(', ')}));`).join('\n')}
+		${records.map(use).join(' ')} ${end}
+		console.log(s, other(3), other(4)); console.log('done');`;
+	assert.deepEqual(crowdedNames(await runsLikeNode(source, 'both')), ['other', 'startup']);
+});
+
+test('the error of a crowded function names the smallest count of all attempts', () => {
+	const { start, end } = liveValues(254, i => `back(${i})`), reported = [], write = console.error;
+	const previous = process.env.SILICTS_REGISTER_REPORT;
+	process.env.SILICTS_REGISTER_REPORT = '1';
+	console.error = line => { const match = /^registers run: \d+ virtual, (\d+)/.exec(line); if (match) reported.push(Number(match[1])); };
+	try {
+		assert.throws(() => compileSource(`${tick}
+			function run(m: i32): i32 { ${start}
+				const one = { a: m, b: m + 1, c: m + 2 }, two = { d: 'k' + m, e: 0.5, f: m, g: m * 2, h: m };
+				let s: i32 = 0; one.a++; two.f += one.a; ${end}
+				return s + one.a + one.b + one.c + two.d.length + two.f + two.g + two.h; }
+			console.log(run(3));`, { fileName: 'crowded.ts' }), error => {
+			const [, at, count] = /(\d+):\d+: Function 'run' needs (\d+) registers after register allocation; the limit is 256\./.exec(error.message) ?? [];
+			assert.equal(at, '5', error.message);
+			assert.ok(reported.length > 1 && reported.length <= 9, String(reported));
+			assert.equal(Number(count), Math.min(...reported));
+			return true;
+		});
+	} finally {
+		console.error = write;
+		if (previous === undefined) delete process.env.SILICTS_REGISTER_REPORT; else process.env.SILICTS_REGISTER_REPORT = previous;
+	}
 });

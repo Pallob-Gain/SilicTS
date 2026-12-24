@@ -12,6 +12,7 @@ import { emitReceiver } from './scalar-dispatch.mjs';
 import { selectorArms } from './field-dispatch.mjs';
 import { machineRecordSites } from './typed-heap.mjs';
 import { machineFieldKind, reserveLayout } from './records.mjs';
+import { refusedRecord } from './crowded-records.mjs';
 
 const isStatic = node => ts.isClassStaticBlockDeclaration(node) || (node.modifiers?.some(item => item.kind === ts.SyntaxKind.StaticKeyword) ?? false);
 const decorators = node => ts.canHaveDecorators(node) ? ts.getDecorators(node) ?? [] : [];
@@ -1001,6 +1002,8 @@ export class ClassLanguage {
 		const extra = (fn.moduleExtraSlots ?? 0) + used.size - 1;
 		if (extra > 16) return false;
 		fn.moduleExtraSlots = extra;
+		// A refused record keeps its share. Otherwise another one takes its place.
+		if (refusedRecord(this.compiler, declaration)) return false;
 		const slots = new Map();
 		for (const index of literal ? keys.keys() : inputOrder(fn, heap.inputs.get(node))) {
 			const key = keys[index], source = literal ? node.properties[index] : heap.inputs.get(node)[index];
@@ -1013,6 +1016,7 @@ export class ClassLanguage {
 		}
 		fn.recordSlots ??= new Map();
 		for (const [access, field] of sites) fn.recordSlots.set(access, slots.get(field.key));
+		(fn.localRecords ??= []).push({ declaration, plan: { keys: slots, sites } });
 		return true;
 	}
 	// Only private, non-captured functions receive a selector.

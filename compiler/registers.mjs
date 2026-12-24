@@ -32,7 +32,8 @@ import { argumentSources, checkCopies, shareArgumentWindows } from './collection
 import { cellView } from './cells.mjs';
 import { checkOperands } from './checked-operands.mjs';
 import { dropUnreadStarts } from './unread-starts.mjs';
-import { crowdedRecords } from './crowded-records.mjs';
+import { recordsInRegisters } from './crowded-records.mjs';
+import { helperKey } from './module-owners.mjs';
 
 export const MAX_REGISTERS = 256;
 export const MAX_VIRTUAL_REGISTERS = 65535;
@@ -359,8 +360,10 @@ function accessDepths(code, registers) {
 /**
  * Allocate one function. Returns the physical register count and the renamed
  * instructions and handler registers, or undefined to keep the virtual layout.
+ * A count above the limit is the smallest one found. `proves` tells whether
+ * the program still has a proof with a result.
  */
-export function allocateFunction(fn, compiler, info = information(compiler)) {
+export function allocateFunction(fn, compiler, info = information(compiler), proves = undefined) {
 	const code = fn.instructions, registers = fn.registers;
 	if (fn.fixedRegisters || registers <= 1 || !code.every(([opcode]) => KNOWN.has(opcode))) return;
 	const handlers = info.handlers.get(fn.id) ?? [];
@@ -517,10 +520,14 @@ export function allocateFunction(fn, compiler, info = information(compiler)) {
 		start = end + 1;
 	}
 	units.sort((left, right) => left.low - right.low || left.start - right.start);
+	const sameValue = (left, right) => (!reps || reps[left] === reps[right]) && (!cells || cellOf(left) === cellOf(right));
+	const sameRound = (left, right) => (!settled || settled[left] === settled[right]) && (!promises || promises[left] === promises[right]);
+	// The value behind a Promise without the round that knows it.
+	const samePromise = (left, right) => !promises || !((promises[left] ^ promises[right]) & 0xffff);
 	// Physical registers keep one class for the whole function. A shared
 	// register records when its current value ends; an own register (class 0)
 	// is never reused.
-	const place = (kindOf, rounds = settled) => {
+	const place = (kindOf, sameTime = sameRound) => {
 		const map = new Int32Array(registers).fill(-1), busy = [], classes = [], owners = [];
 		for (let register = 0; register < fixed; register++) { map[register] = register; busy.push(Infinity); classes.push(0); }
 		for (const unit of units) {
@@ -532,8 +539,7 @@ export function allocateFunction(fn, compiler, info = information(compiler)) {
 					for (let i = 0; i < unit.size && candidate + i < busy.length; i++) {
 						const owner = owners[candidate + i], register = unit.start + i;
 						if (classes[candidate + i] !== kind || !(busy[candidate + i] < unit.low) ||
-							(reps && reps[owner] !== reps[register]) || (rounds && rounds[owner] !== rounds[register]) ||
-							cells && cellOf(owner) !== cellOf(register) || rounds && promises && promises[owner] !== promises[register]) { fits = false; break; }
+							!sameValue(owner, register) || !sameTime(owner, register)) { fits = false; break; }
 					}
 					if (fits) { base = candidate; break; }
 				}
@@ -547,8 +553,52 @@ export function allocateFunction(fn, compiler, info = information(compiler)) {
 		}
 		return { map, count: Math.max(1, busy.length) };
 	};
-	let { map, count } = place(unit => unit.kind);
-	if (count > MAX_REGISTERS && reps) {
+	// A long value that takes one slot of a free window splits it, and the next
+	// call needs a new window. Place the windows first, the widest ones before
+	// the others, and then every other value in the gaps that they leave.
+	const pack = (kindOf, sameTime = sameRound) => {
+		const map = new Int32Array(registers).fill(-1), slots = [];
+		for (let register = 0; register < fixed; register++) { map[register] = register; slots.push({ kind: 0 }); }
+		// The units of one slot never overlap. Count those that start up to `pc`.
+		const started = (placed, pc) => {
+			let low = 0, high = placed.length;
+			while (low < high) {
+				const middle = (low + high) >> 1;
+				if (placed[middle].low <= pc) low = middle + 1;
+				else high = middle;
+			}
+			return low;
+		};
+		const free = ({ placed }, unit) => {
+			const before = started(placed, unit.high);
+			return !before || placed[before - 1].high < unit.low;
+		};
+		for (const unit of [...units].sort((left, right) => right.size - left.size)) {
+			const kind = kindOf(unit);
+			let base = kind ? fixed : slots.length;
+			for (let fits = false; base < slots.length; base++) {
+				fits = true;
+				for (let i = 0; fits && i < unit.size && base + i < slots.length; i++) {
+					const slot = slots[base + i], register = unit.start + i;
+					fits = slot.kind === kind && sameValue(slot.owner, register) && sameTime(slot.owner, register) && free(slot, unit);
+				}
+				if (fits) break;
+			}
+			for (let i = 0; i < unit.size; i++) {
+				const register = unit.start + i, { placed } = slots[base + i] ??= { kind, owner: register, placed: [] };
+				placed.splice(started(placed, unit.high), 0, unit);
+				map[register] = base + i;
+			}
+		}
+		return { map, count: Math.max(1, slots.length) };
+	};
+	const finish = ({ map, count }) => ({
+		registers: count,
+		instructions: code.map(instruction => rename(instruction, map)),
+		handlers: handlers.map(handler => [handler, map[handler.catchRegister]]),
+	});
+	let best = place(unit => unit.kind);
+	if (best.count > MAX_REGISTERS && reps) {
 		// Give up as few separate slots as the limit allows: straight-line
 		// code first, then the last loops, so the other loops keep their facts.
 		const depths = accessDepths(code, registers), ranked = units.filter(unit => unit.kind !== unit.joined);
@@ -558,25 +608,36 @@ export function allocateFunction(fn, compiler, info = information(compiler)) {
 		}
 		ranked.sort((left, right) => left.depth - right.depth || right.low - left.low || right.start - left.start);
 		ranked.forEach((unit, rank) => { unit.rank = rank; });
-		const join = limit => place(unit => unit.rank < limit ? unit.joined : unit.kind);
-		let low = 0, high = ranked.length;
-		({ map, count } = join(high));
-		if (count <= MAX_REGISTERS) while (high - low > 1) {
-			const middle = (low + high) >> 1, trial = join(middle);
-			if (trial.count > MAX_REGISTERS) low = middle;
-			else { high = middle; ({ map, count } = trial); }
+		const squeeze = place => {
+			const join = limit => place(unit => unit.rank < limit ? unit.joined : unit.kind);
+			let low = 0, high = ranked.length, found = join(high);
+			// Next every value of one type and proof round shares.
+			if (found.count > MAX_REGISTERS) return place(unit => unit.any);
+			while (high - low > 1) {
+				const middle = (low + high) >> 1, trial = join(middle);
+				if (trial.count > MAX_REGISTERS) low = middle;
+				else { high = middle; found = trial; }
+			}
+			return found;
+		};
+		best = squeeze(place);
+		if (best.count > MAX_REGISTERS) {
+			const packed = squeeze(pack);
+			if (packed.count < best.count) best = packed;
 		}
-		// Next every value of one type and proof round shares. A function that
-		// fits only by joining proof rounds may still verify.
-		if (count > MAX_REGISTERS) ({ map, count } = place(unit => unit.any));
-		if (count > MAX_REGISTERS) ({ map, count } = place(unit => unit.any, null));
+		// Values of different proof rounds can share a slot only if the whole
+		// program still has a proof.
+		if (best.count > MAX_REGISTERS && settled && proves) {
+			const attempts = [() => place(unit => unit.any, () => true), () => pack(unit => unit.any, samePromise)];
+			for (const attempt of attempts) {
+				const joined = attempt();
+				if (joined.count > MAX_REGISTERS ? joined.count < best.count : proves(finish(joined))) best = joined;
+				if (best.count <= MAX_REGISTERS) break;
+			}
+		}
 	}
-	if (count >= registers) return;
-	return {
-		registers: count,
-		instructions: code.map(instruction => rename(instruction, map)),
-		handlers: handlers.map(handler => [handler, map[handler.catchRegister]]),
-	};
+	if (best.count >= registers) return;
+	return finish(best);
 }
 
 // A nested early return can have several false edges into a single
@@ -1021,6 +1082,33 @@ export function orderEntryChecks(compiler, fn, arity, handlers) {
 		.map(entry => entry.pc < end ? { ...entry, pc: order.indexOf(entry.pc) } : entry).sort((left, right) => left.pc - right.pc));
 }
 
+/** What `compileSourceArtifact` can give up for a function above the limit, and the error if that is not enough. */
+function crowdedFunction(compiler, fn, allocated) {
+	const name = compiler.constants[fn.name], declaration = compiler.callableQueue?.find(entry => entry.fn === fn)?.declaration;
+	try {
+		compiler.fail(declaration ?? fn.sourceNode ?? compiler.sourceFile, `Function ${typeof name === 'string' && name ? `'${name}' ` : ''}needs ${fn.registers} registers${allocated ? ' after register allocation' : ''}; the limit is ${MAX_REGISTERS}. Split it into smaller functions.`);
+	} catch (error) {
+		return { key: declaration ? helperKey(declaration) : name, excess: fn.registers - MAX_REGISTERS, error,
+			helpers: [...fn.directHelpers ?? []], records: recordsInRegisters(fn) };
+	}
+}
+
+/** The proof of the program with this allocation of a function, or undefined if an operand loses its type. */
+function proofWith(compiler, fn, { registers, instructions, handlers }) {
+	const previous = { registers: fn.registers, instructions: fn.instructions }, caught = handlers.map(([handler]) => handler.catchRegister);
+	Object.assign(fn, { registers, instructions });
+	for (const [handler, register] of handlers) handler.catchRegister = register;
+	try {
+		return programTypes(compiler);
+	} catch {} finally {
+		Object.assign(fn, previous);
+		for (const [i, [handler]] of handlers.entries()) handler.catchRegister = caught[i];
+	}
+}
+
+const adopt = (info, { registers, parameters, results, settled, promises, delivered, cells }) =>
+	Object.assign(info, { machineReps: registers, parameters, results, settled, promises, delivered, cells });
+
 export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGISTER_ALLOCATION !== '0', report = process.env.SILICTS_REGISTER_REPORT === '1' } = {}) {
 	const typed = typedVersion(compiler.packageVersion);
 	let info = typed || enabled ? information(compiler) : undefined;
@@ -1051,8 +1139,7 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			info = information(compiler);
 			proof = programTypes(compiler, { lowerOrdering });
 		}
-		Object.assign(info, { machineReps: proof.registers, parameters: proof.parameters, results: proof.results, settled: proof.settled,
-			promises: proof.promises, delivered: proof.delivered, cells: proof.cells });
+		adopt(info, proof);
 	}
 	if (typed && enabled) {
 		let proof = programTypes(compiler, { lowerOrdering });
@@ -1109,10 +1196,9 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			if (!kept.length) current = programTypes(compiler, { lowerOrdering });
 		}
 		for (const { fn, input } of bindings) fn.scalarInputs = fn.scalarInputs.filter(other => other !== input);
-		const { registers, parameters, results, settled, promises, delivered, cells } = current;
-		Object.assign(info, { machineReps: registers, parameters, results, settled, promises, delivered, cells });
+		adopt(info, current);
 	}
-	let overflow;
+	const crowded = [];
 	for (const fn of compiler.functions) {
 		if (typed) {
 			const { code, boxes } = boundaries[fn.id];
@@ -1135,8 +1221,12 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			}
 			checkCopies(fn, compiler, info, info.handlers.get(fn.id) ?? []);
 		}
-		let result = enabled ? allocateFunction(fn, compiler, info) : undefined;
+		let proof;
+		let result = enabled ? allocateFunction(fn, compiler, info, plan => proof = proofWith(compiler, fn, plan)) : undefined;
 		if (typed && enabled) result = splitLookupSum(fn, compiler, info, result?.registers ?? fn.registers, boundaries[fn.id]) ?? result;
+		// Joined proof rounds can prove a type of another function later or not
+		// at all. The functions that follow need the new proof.
+		if (proof) adopt(info, proof);
 		if (report) console.error(`registers ${compiler.constants[fn.name]}: ${fn.registers} virtual, ${result?.registers ?? fn.registers} allocated`);
 		if (result) {
 			fn.virtualRegisters = fn.registers;
@@ -1144,16 +1234,9 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			fn.instructions = result.instructions;
 			for (const [handler, register] of result.handlers) handler.catchRegister = register;
 		}
-		if (fn.registers > MAX_REGISTERS) {
-			overflow ??= { fn, allocated: !!result };
-			for (const helper of fn.directHelpers ?? []) compiler.crowdedHelpers?.add(helper);
-			for (const record of crowdedRecords(fn, fn.registers - MAX_REGISTERS)) compiler.crowdedRecords?.add(record);
-		}
+		if (fn.registers > MAX_REGISTERS) crowded.push(crowdedFunction(compiler, fn, !!result));
 	}
-	if (overflow) {
-		const { fn, allocated } = overflow, name = compiler.constants[fn.name];
-		compiler.fail(fn.sourceNode ?? compiler.sourceFile, `Function ${typeof name === 'string' && name ? `'${name}' ` : ''}needs ${fn.registers} registers${allocated ? ' after register allocation' : ''}; the limit is ${MAX_REGISTERS}. Split it into smaller functions.`);
-	}
+	if (crowded.length) throw Object.defineProperty(crowded[0].error, 'crowded', { value: crowded });
 	if (typed && enabled) {
 		const readers = compiler.functions.map(fn => {
 			const n = info.arity.get(fn.id) ?? 0;

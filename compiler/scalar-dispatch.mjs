@@ -3,6 +3,7 @@
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
 import { machineFieldKind } from './records.mjs';
+import { refusedRecord } from './crowded-records.mjs';
 import { constructorFieldKey, receiverReferences } from './private-slots.mjs';
 
 const K = ts.SyntaxKind, NUMBER = 11;
@@ -187,7 +188,7 @@ function prove(compiler, heap, root, uses, { scalar, privateScalar, kindOf, chai
 	const owner = ts.findAncestor(root, ts.isFunctionLike);
 	if (!owner || owner.asteriskToken ||
 		!ts.isVariableStatement(root.parent.parent) || !ts.isBlock(root.parent.parent.parent) ||
-		heap.localRecords.has(root)) return;
+		heap.localRecords.has(root) || refusedRecord(compiler, root)) return;
 	const stores = new Map(), sites = [], guards = [];
 	const conditional = ts.isConditionalExpression(root.initializer);
 	function collect(node) {
@@ -345,6 +346,7 @@ export function scalarReceivers(compiler, heap, roots, uses, facts) {
 
 export function bindReceiver(fn, root, plan) {
 	const slots = plan.lanes.map(() => fn.register(root));
+	(fn.localRecords ??= []).push({ declaration: root, plan: { keys: slots, sites: [...plan.reads.keys()].map(site => [site]) } });
 	const store = (node, index) => {
 		// Resolve the class binding at the original new expression (including
 		// its TDZ). No slot is overwritten before all inputs finish evaluating.
