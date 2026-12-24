@@ -1176,6 +1176,13 @@ impl Machine<'_> {
         if self.resume == self.failure_pc() + 1 { self.resume = usize::MAX; }
     }
 
+    // After its exact predecessor a site is a repeat. The frame has nothing
+    // more to release, so one sweep proves the registry for both of them.
+    #[inline(always)]
+    pub(super) fn follow_await_site(&mut self, prior: usize) {
+        if self.resume == prior { self.resume = self.failure_pc() + 1; }
+    }
+
     #[inline]
     fn await_storage_fits(&self) -> bool {
         self.retained_storage.is_some_and(|owner|
@@ -1444,8 +1451,11 @@ impl Machine<'_> {
         let scheduler = &mut self.native.asynchronous;
         if !consumed {
             // A shared registry still needs a complete sweep to prove
-            // that subsequent scalar operations can skip pruning.
-            let admitted = if mode == aot::AWAIT_READY_SCALAR_FRAME {
+            // that subsequent scalar operations can skip pruning. Without a
+            // release after it, the sweep also holds for the next repeat.
+            let admitted = if matches!(mode, aot::AWAIT_READY_SCALAR_FRAME | aot::AWAIT_READY_KEEP_ROOTS)
+                || mode == aot::AWAIT_READY_DISCARD && packed == aot::AWAIT_READY_WINDOW && destination >> 16 == 0
+            {
                 scheduler.consume_scalar_transition()
             } else {
                 scheduler.consume_ready_await(None)
@@ -2667,6 +2677,66 @@ fn repeat_await_alternates_only_with_a_whole_frame_proof() {
         assert_eq!(count("repeat-general"), 1);
     }
     assert!(native.asynchronous.tasks.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn a_pair_proves_a_shared_registry_once_and_other_work_ends_the_proof() {
+    use crate::tests::{function, instruction};
+    let mut f = function(vec![
+        instruction(42, 1, 0, 0), instruction(42, 2, 0, 0), instruction(16, 0, 0, 0),
+    ], 4);
+    f.is_async = true;
+    f.arity = 4;
+    let mut package = crate::tests::fixture();
+    package.functions = vec![f];
+    unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
+        use crate::aot::*;
+        const NOTHING: u32 = AWAIT_READY_WINDOW as u32;
+        let pair = |prior: usize| (AWAIT_READY_PAIR | prior) as u32;
+        if uvm_aot_resume_pc(ctx) == 0 {
+            if uvm_aot_tick(ctx, 0, 0) != OK { return TRAP; }
+            return uvm_aot_await(ctx, 1, 0, 0);
+        }
+        // The probe after the real suspension sweeps the registry. All
+        // later ones reuse this sweep, whichever site comes next.
+        if uvm_aot_tick(ctx, 0, 1) != OK || uvm_aot_await(ctx, 2, NOTHING, pair(1)) != OK { return TRAP; }
+        let frame = &mut *ctx.cast::<Machine<'_>>();
+        if frame.resume != 2 || !frame.native.asynchronous.repeat_ready() { return TRAP; }
+        if uvm_aot_tick(ctx, 0, 0) != OK
+            || !frame.await_repeat_fast(1, NOTHING as usize, pair(2) as usize)
+        { return TRAP; }
+        // Other work left a text in the last register. The same resume PC
+        // must not skip its release.
+        frame.registers[3] = Some(Value::String("late".into()));
+        let owner = NOTHING | 1 << 30;
+        let after = (AWAIT_READY_DISCARD | AWAIT_READY_FRESH) as u32;
+        if uvm_aot_tick(ctx, 0, 0) != OK
+            || frame.await_repeat_fast(1 | 3 << 8, owner as usize, after as usize)
+            || frame.await_repeat_fast(1 | 3 << 8, owner as usize, pair(2) as usize | AWAIT_READY_FRESH)
+            || uvm_aot_await(ctx, 1 | 3 << 8, owner, after) != OK
+            || frame.resume != 1 || frame.registers[3].is_some()
+        { return TRAP; }
+        // A keep-roots site has nothing to release, so its sweep counts too.
+        frame.native.asynchronous.forget_discard_proof();
+        let keep = (AWAIT_READY_KEEP_ROOTS | AWAIT_READY_FRESH) as u32;
+        if uvm_aot_tick(ctx, 0, 0) != OK || uvm_aot_await(ctx, 1, 0, keep) != OK
+            || !frame.native.asynchronous.repeat_ready()
+        { return TRAP; }
+        uvm_aot_return(ctx, 0)
+    }
+    let abi = unsafe { CompiledProgram::new(0, vec![entry]) };
+    let mut native = NativeState::default();
+    let mut metrics = Metrics::default();
+    // A second live Promise, as when another async function waits outside.
+    let outer = native.asynchronous.promise().unwrap();
+    execute_arguments(
+        &package.functions, 0, &[Value::Bool(true), Value::Null, Value::Null, Value::Null], &[], &[], &mut [], &mut [],
+        0, &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi),
+    ).unwrap();
+    poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
+    assert!(native.asynchronous.tasks.is_empty());
+    drop(outer);
 }
 
 #[cfg(test)]

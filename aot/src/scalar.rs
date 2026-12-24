@@ -2032,9 +2032,10 @@ struct AwaitRelease {
 // sweep only for an exact predecessor. All intervening paths must be
 // pure, and both sites must clear exactly the same possible owners.
 // An unrelated entry still performs the ordinary release in full.
+// Each site gets the resume PCs of its predecessors.
 fn await_predecessors(
     f: &Function, pure: &[bool], kinds: &[Kind], ready: &[usize], releases: &[AwaitRelease],
-) -> Vec<usize> {
+) -> Vec<Vec<usize>> {
     use uvm_runtime::aot::AWAIT_READY_DISCARD;
     if releases.is_empty() || ready.is_empty() || f.blocks.len() > u16::MAX as usize {
         return Vec::new();
@@ -2049,7 +2050,7 @@ fn await_predecessors(
     };
     // The PC after a site must name its success, never another rejection.
     let entries = rejection_entries(f);
-    let mut pred = vec![0; f.blocks.len()];
+    let mut pred = vec![Vec::new(); f.blocks.len()];
     let mut visited = vec![[usize::MAX; 2]; f.blocks.len()];
     let mut budget = 1_000_000;
     for start in 0..f.blocks.len() {
@@ -2076,7 +2077,7 @@ fn await_predecessors(
         }
         for dest in destinations {
             if visited[dest][0] != start {
-                pred[dest] = start + 1;
+                pred[dest].push(start + 1);
             }
         }
     }
@@ -4632,6 +4633,13 @@ pub(super) fn emit(
             for &end in ends { work_ends.entry(end).or_default().push(*site); }
         }
     }
+    // A site with several predecessors names the one that ran last. Any of
+    // them is right at first, because the runtime compares it.
+    let mut followers = BTreeMap::<usize, Vec<usize>>::new();
+    for (site, priors) in predecessor.iter().enumerate().filter(|(_, priors)| priors.len() > 1) {
+        writeln!(out, "  %prior_{site} = alloca i32\n  store i32 {}, ptr %prior_{site}", priors[0]).unwrap();
+        for prior in priors { followers.entry(prior - 1).or_default().push(site); }
+    }
     let mut reload = vec![false; analysis.kinds.len()];
     for (pc, block) in function.blocks.iter().enumerate().filter(|(pc, _)| !analysis.pure[*pc]) {
         let (destination, delivered) = match block.operation {
@@ -5167,10 +5175,10 @@ pub(super) fn emit(
             // job or changed scheduler order, so only that edge may retry.
             writeln!(out, "  %await_count_{pc} = load i32, ptr %pending\n  %await_one_{pc} = add i32 %await_count_{pc}, 1\n  store i32 %await_one_{pc}, ptr %pending").unwrap();
             // A site with nothing to release can still follow another one.
-            let prior = predecessor.get(pc).copied().unwrap_or(0);
+            let priors = predecessor.get(pc).map_or(&[][..], Vec::as_slice);
             let await_mode = if discard && scalar_sites.get(pc) == Some(&true) {
                 uvm_runtime::aot::AWAIT_READY_SCALAR_FRAME
-            } else if discard && prior == 0 && await_releases.get(pc).is_some_and(|p| p.keep_roots) {
+            } else if discard && priors.is_empty() && await_releases.get(pc).is_some_and(|p| p.keep_roots) {
                 uvm_runtime::aot::AWAIT_READY_KEEP_ROOTS
             } else { await_mode };
             let releases = await_releases.get(pc).copied().unwrap_or_default();
@@ -5180,23 +5188,32 @@ pub(super) fn emit(
                     (a, releases.probe_operand(b)),
                 _ => (a, b),
             };
-            let await_mode = if prior != 0 && await_mode == uvm_runtime::aot::AWAIT_READY_DISCARD {
-                uvm_runtime::aot::AWAIT_READY_PAIR | prior
-            } else { await_mode };
+            let paired = !priors.is_empty() && await_mode == uvm_runtime::aot::AWAIT_READY_DISCARD;
+            let await_mode = match priors {
+                [prior] if paired => uvm_runtime::aot::AWAIT_READY_PAIR | prior,
+                _ if paired => uvm_runtime::aot::AWAIT_READY_PAIR,
+                _ => await_mode,
+            };
             let after_work = analysis.awaits_after_work.get(&pc);
             let repeated = after_work.is_some_and(|ends| !ends.is_empty());
-            let probe = if repeated {
-                writeln!(out, "  %work_{pc} = load i32, ptr %after_work_{pc}\n  %probe_{pc} = or i32 %work_{pc}, {await_mode}").unwrap();
-                format!("%probe_{pc}")
-            } else {
-                (await_mode | after_work.map_or(0, |_| AWAIT_READY_FRESH)).to_string()
-            };
+            let mut probe = (await_mode | after_work.map_or(0, |_| if repeated { 0 } else { AWAIT_READY_FRESH })).to_string();
+            if repeated {
+                writeln!(out, "  %work_{pc} = load i32, ptr %after_work_{pc}\n  %probe_{pc} = or i32 %work_{pc}, {probe}").unwrap();
+                probe = format!("%probe_{pc}");
+            }
+            if paired && priors.len() > 1 {
+                writeln!(out, "  %last_{pc} = load i32, ptr %prior_{pc}\n  %follow_{pc} = or i32 %last_{pc}, {probe}").unwrap();
+                probe = format!("%follow_{pc}");
+            }
             writeln!(out, "  ; silicts-pc {pc}\n  %ready_{pc} = call i32 @uvm_aot_await(ptr %ctx, i32 {dst}, i32 {input}, i32 {probe})").unwrap();
             // Keep the common ready edge adjacent to its continuation.
             // A decline still spills every required scalar before retrying.
             let weights = if discard || repeat { r#", !prof !{!"branch_weights", i32 1, i32 16}"# } else { "" };
             writeln!(out, "  %suspend_{pc} = icmp eq i32 %ready_{pc}, {}\n  br i1 %suspend_{pc}, label %spill_{pc}, label %continued_{pc}{weights}\ncontinued_{pc}:", uvm_runtime::aot::SCALAR_DECLINED).unwrap();
             if repeated { writeln!(out, "  store i32 0, ptr %after_work_{pc}").unwrap(); }
+            for site in followers.get(&pc).into_iter().flatten() {
+                writeln!(out, "  store i32 {}, ptr %prior_{site}", pc + 1).unwrap();
+            }
             let forward = native_await || !discard && analysis.kinds[a].native() && needs_copy(pc, a);
             let next = if forward {
                 format!("await_copy_{pc}")
@@ -8691,7 +8708,8 @@ mod tests {
         releases[3].window = releases[0].window;
         let check = |f: &Function, pure: &[bool], releases: &[AwaitRelease]| {
             let pred = await_predecessors(f, pure, &kinds, &ready, releases);
-            (pred[0], pred[3])
+            let only = |site: usize| pred[site].first().copied().unwrap_or(0);
+            (only(0), only(3))
         };
         assert_eq!(check(&f, &pure, &releases), (4, 1));
         pure[2] = false;
@@ -8716,6 +8734,37 @@ mod tests {
         f.blocks[2].catch = None;
         f.verified_tags[2] = None;
         assert_eq!(check(&f, &pure, &releases), (0, 0));
+    }
+
+    #[test]
+    fn an_await_after_two_others_names_the_one_that_ran() {
+        use uvm_runtime::aot::{AWAIT_READY_DISCARD, AWAIT_READY_PAIR, SuspendMask};
+        // while (true) { await r0; if (r0) await r0; await r0; } with a managed r1.
+        let mut program = guard_program(vec![
+            op(42, 2, 0, 0),
+            Operation::Branch { register: 0, when_false: 3 },
+            op(42, 2, 0, 0),
+            op(42, 2, 0, 0),
+            Operation::Branch { register: 0, when_false: 0 },
+            Operation::Return { register: 1 },
+        ], 3, 2);
+        program.abi_version = uvm_runtime::aot::TYPED_ABI_VERSION;
+        let f = &mut program.functions[0];
+        f.is_async = true;
+        f.verified_tags = vec![Some(2), None, Some(2)];
+        for pc in [0, 2, 3] { f.suspensions.push(SuspendMask { pc, first: 0, dead: 4 }); }
+        let a = Analysis::with_kernels(&program, &program.functions[0], &[]).unwrap();
+        assert_eq!([0, 2, 3].map(|pc| a.ready_awaits[pc]), [AWAIT_READY_DISCARD; 3]);
+        assert!(a.awaits_after_work.is_empty());
+        let ir = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+        let probe = |pc: usize, prior: usize| format!(
+            "%ready_{pc} = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 2147483648, i32 {})", AWAIT_READY_PAIR | prior);
+        assert!(ir.contains(&probe(0, 4)) && ir.contains(&probe(2, 1)));
+        assert!(ir.contains("  store i32 1, ptr %prior_3\n"));
+        assert!(ir.contains("continued_0:\n  store i32 1, ptr %prior_3\n"));
+        assert!(ir.contains("continued_2:\n  store i32 3, ptr %prior_3\n"));
+        assert!(ir.contains(&format!("%follow_3 = or i32 %last_3, {AWAIT_READY_PAIR}\n")));
+        assert!(ir.contains("%ready_3 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 2147483648, i32 %follow_3)"));
     }
 
     #[test]

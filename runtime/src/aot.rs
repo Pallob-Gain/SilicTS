@@ -2833,7 +2833,10 @@ fn await_general(m: &mut Machine<'_>, a: u32, b: u32, c: u32) -> i32 {
     let c = if c >> 28 == (AWAIT_READY_FRESH >> 28) as u32 {
         m.leave_await_site();
         c & !(AWAIT_READY_FRESH as u32)
-    } else { c };
+    } else {
+        if c >> 16 == (AWAIT_READY_PAIR >> 16) as u32 { m.follow_await_site((c & 0xffff) as usize); }
+        c
+    };
     // A missed pair must release the complete original mask on admission.
     let mode = if c >> 16 == (AWAIT_READY_PAIR >> 16) as u32 {
         AWAIT_READY_DISCARD
