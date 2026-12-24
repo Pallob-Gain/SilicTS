@@ -202,10 +202,14 @@ pub(crate) fn for_each_proven_interval(
         return;
     }
     let mut defs = vec![Vec::new(); f.registers];
+    let mut errors = vec![false; f.registers];
     for block in &f.blocks {
         let [dst, second] = writes(block.operation);
-        if block.catch.is_some() || second.is_some() {
+        if second.is_some() {
             return;
+        }
+        if let Some(catch) = block.catch {
+            errors[catch.register] = true;
         }
         if let Some(r) = dst {
             defs[r].push(block.operation);
@@ -215,7 +219,7 @@ pub(crate) fn for_each_proven_interval(
     for _ in 0..32 {
         let mut changed = false;
         for r in f.arity..f.registers {
-            if facts[r].is_some() || defs[r].is_empty() || live.needs(0, r) {
+            if facts[r].is_some() || errors[r] || defs[r].is_empty() || live.needs(0, r) {
                 continue;
             }
             let Some(k @ 1..=8) = kind(r) else { continue };

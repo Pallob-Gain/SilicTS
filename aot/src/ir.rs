@@ -98,6 +98,28 @@ pub struct Block {
     pub catch: Option<CatchTarget>,
 }
 
+impl Block {
+    /// Is there an edge to a place that `at` accepts, other than the one to
+    /// the next instruction? An error that leaves the instruction enters the
+    /// handler like a jump.
+    pub(crate) fn enters(&self, mut at: impl FnMut(usize) -> bool) -> bool {
+        let (Operation::Jump { target } | Operation::Branch { when_false: target, .. }) = self.operation else {
+            return self.catch.is_some_and(|catch| at(catch.block));
+        };
+        at(target) || self.catch.is_some_and(|catch| at(catch.block))
+    }
+
+    /// The registers that this instruction writes on any of its edges. An
+    /// error also writes the register of the handler.
+    pub(crate) fn defines(&self) -> impl Iterator<Item = usize> {
+        crate::values::writes(self.operation).into_iter().flatten().chain(self.catch.map(|catch| catch.register))
+    }
+
+    pub(crate) fn changes(&self, register: usize) -> bool {
+        self.defines().any(|written| written == register)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Function {
     pub name: String,
@@ -116,11 +138,20 @@ pub struct Function {
     pub rest_index: Option<usize>,
     pub blocks: Vec<Block>,
     /// Original verified handlers; fixed firmware emits these as shared flash
-    /// metadata, with a sparse map derived from each block's proven catch edge.
+    /// metadata, with a sparse map of the protected ranges.
     pub handlers: Vec<aot::Handler>,
 }
 
 impl Function {
+    /// The innermost handler whose range holds this instruction. The catch
+    /// edge of a block exists only if the instruction can also throw.
+    pub(crate) fn protection(&self, pc: usize) -> Option<usize> {
+        self.handlers.iter().enumerate()
+            .filter(|(_, handler)| (handler.start..handler.end).contains(&pc))
+            .min_by_key(|(_, handler)| handler.end - handler.start)
+            .map(|(id, _)| id)
+    }
+
     /// Can this body return to the scheduler and continue later? An async
     /// body without AWAIT cannot. It runs like a synchronous one and only
     /// its return and an uncaught throw go through the async ABI.
@@ -298,8 +329,9 @@ fn fold_verified_tags(blocks: &mut [Block], register_tag: impl Fn(usize) -> Opti
                 );
                 // PromiseResolve of an immediate scalar preserves its exact
                 // bits even on a queued resume. No additional entry may
-                // bypass that AWAIT. Keep the MOVE and both original PCs.
-                let awaited = pc > 0 && !target[pc] && blocks[pc - 1].catch.is_none()
+                // bypass that AWAIT. A failed one goes to its handler. Keep
+                // the MOVE and both original PCs.
+                let awaited = pc > 0 && !target[pc]
                     && matches!(c, 1 | 2 | 6..=15)
                     && matches!(blocks[pc - 1].operation,
                         Operation::Value { opcode: 42, a: out, b: src, .. }
@@ -535,6 +567,12 @@ impl Program {
         };
         program.abi_version = aot::TYPED_ABI_VERSION;
         program.fingerprint = fingerprint;
+        program.drop_handler_edges(|function, block| match block.operation {
+            // The value of a verified scalar await is no Promise that could reject.
+            Operation::Value { opcode: 42, b, .. } =>
+                package.aot_register_tag(function, b).is_none_or(|tag| !matches!(tag, 1 | 2 | 6..=15)),
+            operation => crate::values::exceptional(operation),
+        });
         let bindings = crate::bindings::Bindings::verified(package, &program);
         let direct_only = package.aot_direct_only();
         let depths = package.aot_depth_bounds();
@@ -607,7 +645,24 @@ impl Program {
         let open = std::sync::Arc::new(crate::bindings::open_layouts(&program));
         for function in &mut program.functions { function.bindings.open_layouts = open.clone(); }
         crate::integer::specialize_machine(&mut program);
+        // A scalar kernel has no effect that could throw. A failed check
+        // ends the program and passes every handler.
+        let kernels = crate::scalar::kernels(&program);
+        program.drop_handler_edges(|_, block| !matches!(block.operation,
+            Operation::Call { target, .. } if kernels[target].is_some()));
         Ok(program)
+    }
+
+    /// The package marks every instruction of a protected range. Keep the
+    /// edge only where an error can leave the instruction. The rest of a
+    /// `try` block then compiles like code outside of it.
+    fn drop_handler_edges(&mut self, throws: impl Fn(usize, &Block) -> bool) {
+        for (id, function) in self.functions.iter_mut().enumerate() {
+            if function.handlers.is_empty() { continue; }
+            for block in &mut function.blocks {
+                if block.catch.is_some() && !throws(id, block) { block.catch = None; }
+            }
+        }
     }
 
     /// Fast-only code keeps constant numeric lists in the image if no

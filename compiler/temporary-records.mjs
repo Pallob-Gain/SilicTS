@@ -16,8 +16,7 @@ export function temporarySites(c, roots, uses) {
 			!(ts.isNewExpression(root.initializer) || ts.isCallExpression(root.initializer) ||
 				ts.isObjectLiteralExpression(root.initializer))) continue;
 		const block = root.parent.parent.parent;
-		if (!ts.isBlock(block) || !ts.findAncestor(block, n => ts.isIterationStatement(n, false)) ||
-			ts.findAncestor(block, ts.isTryStatement)) continue;
+		if (!ts.isBlock(block) || !ts.findAncestor(block, n => ts.isIterationStatement(n, false))) continue;
 		const aliases = [];
 		let decl = root;
 		for (;;) {

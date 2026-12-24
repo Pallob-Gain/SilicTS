@@ -393,7 +393,7 @@ fn blocks(body: &str) -> HashMap<String, (usize, usize)> {
 fn outside_uses_kept(
     body: &str,
     chunk: &str,
-    exits: &BTreeMap<usize, BTreeSet<usize>>,
+    exits: &BTreeMap<String, BTreeSet<usize>>,
     widths: &HashMap<usize, Width>,
 ) -> bool {
     let map = blocks(body);
@@ -404,11 +404,7 @@ fn outside_uses_kept(
         .collect();
     let mut seen: HashSet<String> = queue.iter().cloned().collect();
     while let Some(name) = queue.pop() {
-        if name
-            .strip_prefix("pc_")
-            .and_then(|pc| pc.parse::<usize>().ok())
-            .is_some_and(|pc| exits.contains_key(&pc))
-        {
+        if exits.contains_key(&name) {
             continue;
         }
         let (start, end) = map[&name];
@@ -1147,9 +1143,37 @@ fn plan(body: &str, layout: &Layout, input: &Input, version: &Version) -> Result
     // the nest may be used outside it.
     let entry_label = format!("pc_{h}");
     let defined = definitions(original);
+    // The shared block that takes an error to a handler of the nest belongs
+    // to the nest, because every error that reaches it comes from there.
+    let handlers: BTreeSet<(usize, usize)> = input.function.blocks[h..=version.end]
+        .iter()
+        .filter_map(|block| block.catch.map(|catch| (catch.block, catch.register)))
+        .collect();
+    let map = blocks(body);
+    let mut entries: Vec<(usize, usize)> = Vec::new();
+    for &(block, register) in handlers.iter().filter(|(block, _)| (h..=version.end).contains(block)) {
+        for name in [format!("catch_{block}_{register}"), format!("fail_catch_{block}_{register}")] {
+            // The compiler may have proved every such error away.
+            if let Some(&range) = map.get(&name) {
+                if (start..end).contains(&range.0) {
+                    return Err(Reason::EmitShape);
+                }
+                entries.push(range);
+            }
+        }
+    }
     let mut outside = references(&body[..start]);
     for (name, count) in references(&body[end..]) {
         *outside.entry(name).or_insert(0) += count;
+    }
+    for &(from, to) in &entries {
+        for (name, count) in references(&body[from..to]) {
+            *outside.entry(name).or_insert(0) -= count;
+        }
+    }
+    let shared = entries.iter().flat_map(|&(from, to)| definitions(&body[from..to]));
+    if shared.into_iter().any(|name| outside.get(&name).is_some_and(|&count| count > 0)) {
+        return Err(Reason::EmitShape);
     }
     if defined
         .iter()
@@ -1197,32 +1221,47 @@ fn plan(body: &str, layout: &Layout, input: &Input, version: &Version) -> Result
     }
     // 3. Names: a guarded copy renames its definitions; exit edges go
     // through blocks that write the kept registers back.
-    let names = definitions(&text);
-    let mut exits: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    let mut names = definitions(&text);
+    let guarded = version.class == Class::Guarded;
+    // The integer copy enters its own handler blocks.
+    let text = if guarded {
+        entries.iter().fold(text, |mut text, &(from, to)| {
+            names.extend(definitions(&body[from..to]));
+            text.push_str(&body[from..to]);
+            text
+        })
+    } else {
+        text
+    };
+    let mut exits: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     for exit in &version.exits {
         exits
-            .entry(exit.to)
+            .entry(match exit.caught {
+                Some(register) => format!("catch_{}_{register}", exit.to),
+                None => format!("pc_{}", exit.to),
+            })
             .or_default()
             .extend(exit.materialize.iter().copied());
     }
     if outside_uses_kept(body, original, &exits, &widths) {
         return Err(Reason::EmitShape);
     }
-    let guarded = version.class == Class::Guarded;
     let mut unknown = false;
-    let mut used: BTreeSet<usize> = BTreeSet::new();
+    let mut used: BTreeSet<String> = BTreeSet::new();
     let copy = map_names(&text, |name| {
         if names.contains(name) {
             return guarded.then(|| format!("{name}.i"));
         }
-        let target = name.strip_prefix("pc_")?.parse::<usize>().ok()?;
-        if exits.contains_key(&target) {
-            used.insert(target);
-            Some(format!("ng1_x{h}_{target}"))
-        } else {
-            unknown = true;
-            None
+        if exits.contains_key(name) {
+            used.insert(name.to_string());
+            return Some(format!("ng1_x{h}_{}", name.strip_prefix("pc_").unwrap_or(name)));
         }
+        let block = name.strip_prefix("pc_").or_else(|| name.strip_prefix("catch_"))?;
+        // A static version keeps the names of its own handlers.
+        unknown |= block.split('_').all(|part| part.parse::<usize>().is_ok())
+            && !(name.starts_with("catch_") && handlers.iter().any(|&(block, register)|
+                (h..=version.end).contains(&block) && *name == format!("catch_{block}_{register}")));
+        None
     });
     if unknown {
         return Err(Reason::EmitShape);
@@ -1283,9 +1322,10 @@ fn plan(body: &str, layout: &Layout, input: &Input, version: &Version) -> Result
     out.push_str(&copy);
     // 5. Exit blocks: exact binary64 values of the kept registers live at
     // the target, then the original block.
-    for target in used {
+    for label in used {
+        let target = label.strip_prefix("pc_").unwrap_or(&label);
         writeln!(out, "ng1_x{h}_{target}:\n  ; silicts-internal").unwrap();
-        for &register in &exits[&target] {
+        for &register in &exits[&label] {
             let Some(&width) = widths.get(&register) else {
                 continue;
             };
@@ -1296,7 +1336,7 @@ fn plan(body: &str, layout: &Layout, input: &Input, version: &Version) -> Result
             )
             .unwrap();
         }
-        writeln!(out, "  br label %pc_{target}").unwrap();
+        writeln!(out, "  br label %{label}").unwrap();
     }
     let window = version
         .guard

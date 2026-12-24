@@ -24,9 +24,7 @@ pub(super) fn plan(
     produces: impl Fn(usize, u8, usize, usize) -> bool,
 ) -> BTreeMap<usize, Read> {
     let mut result = BTreeMap::new();
-    if !enabled || f.verified_tags.is_empty() || f.is_generator
-        || !f.handlers.is_empty() || f.registers > 256
-    {
+    if !enabled || f.verified_tags.is_empty() || f.is_generator || f.registers > 256 {
         return result;
     }
     let mut definitions = vec![0u8; f.registers];
@@ -39,15 +37,13 @@ pub(super) fn plan(
     // inspection IR cannot skip its writer and read an uninitialized slot.
     let mut entry = vec![0usize; f.blocks.len()];
     for block in &f.blocks {
-        if block.catch.is_some() {
-            return result;
-        }
         let pc = block.pc;
         crate::values::successors(f, pc, |next| {
             // The body also resumes after an AWAIT.
             if next != pc + 1 || matches!(block.operation, Operation::Value { opcode: 42, .. }) { entry[next] = next; }
         });
-        for reg in crate::values::writes(block.operation).into_iter().flatten() {
+        if let Some(catch) = block.catch { entry[catch.block] = catch.block; }
+        for reg in block.defines() {
             definitions[reg] = definitions[reg].saturating_add(1);
             writer[reg] = pc;
         }

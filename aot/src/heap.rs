@@ -1,7 +1,7 @@
 // SilicTS typed field loops. Project license not selected.
 //! A loop can reuse invariant reads or write one scalar field directly.
 //! The first executed access checks each field at its own PC. Cache lifetime
-//! is limited to one invocation. Managed calls, suspension and handlers are barriers.
+//! is limited to one invocation. Managed calls, suspension and errors are barriers.
 //! A writable slot lease excludes every other heap operation in the loop.
 use crate::ir::{Function, Operation};
 use crate::values::{reads, writes};
@@ -27,11 +27,6 @@ impl Loops {
         native_field: impl Fn(usize, usize, usize, bool) -> bool,
     ) -> Self {
         let mut result = Self::default();
-        if !function.handlers.is_empty()
-            || function.blocks.iter().any(|block| block.catch.is_some())
-        {
-            return result;
-        }
         // Every way to revisit the access crosses a backward edge. Prove
         // the union of overlapping ranges, including an enclosing loop
         // that may replace a receiver between two inner invocations.
@@ -50,7 +45,13 @@ impl Loops {
             if target <= block.pc {
                 edges.push((target, block.pc));
             }
-            for reg in writes(block.operation).into_iter().flatten() {
+            // A handler before its protected range also closes a loop.
+            if let Some(catch) = block.catch.filter(|catch| catch.block <= block.pc) {
+                edges.push((catch.block, block.pc));
+            }
+            for reg in writes(block.operation).into_iter().flatten()
+                .chain(block.catch.map(|catch| catch.register))
+            {
                 definitions[reg] = definitions[reg].saturating_add(1);
             }
             // A scalar kernel may still need managed arguments at its
@@ -83,6 +84,8 @@ impl Loops {
                 end = end.max(next);
             }
             let region = &function.blocks[start..=end];
+            // An error can enter its handler with a cached address.
+            if region.iter().any(|block| block.catch.is_some()) { continue; }
             // The cache is allocated by the native entry. A resumed call
             // starts with empty slots. A suspend point outside this merged
             // backedge region cannot revisit it without an enclosing edge,

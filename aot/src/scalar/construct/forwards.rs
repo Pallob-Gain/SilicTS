@@ -18,8 +18,6 @@ impl Constructors {
     pub(super) fn plan_forwards(&mut self, p: &Program, f: &Function, a: &Analysis, join: &[bool]) {
         if self.sites.is_empty()
             || f.is_generator
-            || !f.handlers.is_empty()
-            || f.blocks.iter().any(|block| block.catch.is_some())
             || !f
                 .blocks
                 .iter()

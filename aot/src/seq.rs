@@ -23,12 +23,14 @@ fn target(operation: Operation) -> Option<usize> {
     }
 }
 
+/// A `try` alone never excludes a function. An error is one more edge out of
+/// the instruction that throws it. Every proof here counts the handler as an
+/// entry (`Block::enters`) and its register as a write (`Block::defines`), and
+/// refuses a loop that such an instruction can leave.
 fn eligible(function: &Function) -> bool {
     !function.is_generator
-        && function.handlers.is_empty()
         && !function.verified_tags.is_empty()
         && function.blocks.len() <= 4096
-        && function.blocks.iter().all(|b| b.catch.is_none())
 }
 
 // The allocator can reuse a discarded store result for the output binding.
@@ -60,8 +62,8 @@ struct ViewMap {
 impl ViewMap {
     fn recognize(program: &Program, f: &Function, head: usize, end: usize) -> Option<Self> {
         use Operation::Value as V;
-        // eligible() has excluded handlers, catch edges and resumable
-        // functions. Reject internal entries and non-scalar callbacks below.
+        // eligible() has excluded generators. Reject internal entries,
+        // including handlers, and non-scalar callbacks below.
         if head < 7 || end < head + 13 || end - head > 48 { return None; }
         let op = |pc: usize| f.blocks[pc].operation;
         let read = head + 5;
@@ -127,10 +129,10 @@ impl ViewMap {
         }
         for block in &f.blocks {
             let pc = block.pc;
-            if pc != end && target(block.operation).is_some_and(|t| (head - 6..=end).contains(&t) || pc > end && t <= end) {
+            if pc != end && block.enters(|t| (head - 6..=end).contains(&t) || pc > end && t <= end) {
                 return None;
             }
-            for r in writes(block.operation).into_iter().flatten() {
+            for r in block.defines() {
                 if rebound && pc == end + 1 && r == ignored { continue; }
                 if channel_index.is_some_and(|(slot, get)| r == slot && pc != get - 1)
                     || r == source && (head - 7..=end).contains(&pc)
@@ -230,10 +232,10 @@ fn view_reduction(program: &Program, f: &Function, head: usize, end: usize) -> O
     }
     for block in &f.blocks {
         let pc = block.pc;
-        if pc != end && target(block.operation).is_some_and(|t| (head - 4..=end).contains(&t) || pc > end && t <= end) {
+        if pc != end && block.enters(|t| (head - 4..=end).contains(&t) || pc > end && t <= end) {
             return None;
         }
-        for r in writes(block.operation).into_iter().flatten() {
+        for r in block.defines() {
             if r == source && (head - 5..=end).contains(&pc)
                 || slots.iter().any(|&(s, def)| r == s && pc != def
                     && !(r == index && pc == end - 1 || r == sum && pc == end - 2))
@@ -256,7 +258,7 @@ fn saved_length(f: &Function, head: usize, mut source: usize, definitions: &[usi
     use Operation::Value as V;
     let mut chain = Vec::new();
     for block in f.blocks[head.saturating_sub(32)..head].iter().rev() {
-        if !writes(block.operation).contains(&Some(source)) { continue; }
+        if !block.changes(source) { continue; }
         if source < f.arity || definitions[source] != 1 { return None; }
         chain.push(source);
         match block.operation {
@@ -268,8 +270,7 @@ fn saved_length(f: &Function, head: usize, mut source: usize, definitions: &[usi
             V { opcode: 84, c: 0, .. } => {}
             _ => return None,
         }
-        if f.blocks.iter().any(|other| target(other.operation)
-            .is_some_and(|t| block.pc < t && t < head))
+        if f.blocks.iter().any(|other| other.enters(|t| block.pc < t && t < head))
         {
             return None;
         }
@@ -308,7 +309,7 @@ fn saved_view_bound(
     let origin = |mut r: usize, at| {
         if a.kinds[r] != kind { return None; }
         for b in f.blocks[head..at].iter().rev() {
-            if !writes(b.operation).contains(&Some(r)) { continue; }
+            if !b.changes(r) { continue; }
             r = match b.operation {
                 V { opcode: 3, b, c: 0, .. } => b,
                 V { opcode: 60, b, c, .. }
@@ -321,7 +322,7 @@ fn saved_view_bound(
     };
     if origin(left, test - 1)? != origin(index, pc)? { return None; }
     let saved = origin(right, test - 1)?;
-    if f.blocks[head..=end].iter().any(|b| writes(b.operation).contains(&Some(saved))) {
+    if f.blocks[head..=end].iter().any(|b| b.changes(saved)) {
         return None;
     }
 
@@ -340,11 +341,11 @@ fn saved_view_bound(
                 // entry, bypass of the comparison, or re-entry after exit.
                 if f.blocks.iter().any(|other| {
                     let at = other.pc;
-                    target(other.operation).is_some_and(|to| {
+                    other.enters(|to| {
                         at != end && (to <= end && (first < to || at > end)
                             || (head..end).contains(&at) && at != test)
                     }) || (first..=end).contains(&at)
-                        && writes(other.operation).contains(&Some(owner))
+                        && other.changes(owner)
                 }) { return None; }
                 return Some(());
             }
@@ -390,7 +391,7 @@ pub(super) fn narrow_counters(program: &Program, function: &Function, kinds: &mu
     let literal = |id| crate::integer::unsigned_literal(program, id);
     let mut definitions = vec![0usize; function.registers];
     for block in &function.blocks {
-        for reg in writes(block.operation).into_iter().flatten() {
+        for reg in block.defines() {
             definitions[reg] += 1;
         }
     }
@@ -507,7 +508,7 @@ pub(super) fn narrow_counters(program: &Program, function: &Function, kinds: &mu
                     && kinds[one].numeric()
                     && !function.blocks.iter().any(|b| {
                         b.pc != end
-                            && target(b.operation).is_some_and(|t| {
+                            && b.enters(|t| {
                                 (snapshot.map_or(head - 1, |pc| pc + 1)..=end).contains(&t)
                             })
                     })
@@ -659,7 +660,7 @@ pub(super) fn narrow_counters(program: &Program, function: &Function, kinds: &mu
         // No jumps into the loop or its initializer, no alternate back edges.
         // The last increment is at most the u32 bound (strict <, step 1).
         if function.blocks.iter().any(|b| {
-            b.pc != end && target(b.operation).is_some_and(|t| (head - 1..=end).contains(&t))
+            b.pc != end && b.enters(|t| (head - 1..=end).contains(&t))
         }) {
             continue;
         }
@@ -968,7 +969,7 @@ impl Fixed {
         }
         for block in &f.blocks {
             let at = block.pc;
-            if target(block.operation).is_some_and(|t| alias < t && t <= pc) { return None; }
+            if block.enters(|t| alias < t && t <= pc) { return None; }
             // The old temporary is dead at this site (including loop exits).
             // If a later, unrelated lifetime uses its register we decline too.
             let mut stale = false;
@@ -980,13 +981,13 @@ impl Fixed {
             if tmp != dest {
                 let mut used = false;
                 f.frame_reads(block.pc, |r| used |= r == dest);
-                if used || at != pc && writes(block.operation).contains(&Some(dest)) {
+                if used || at != pc && block.changes(dest) {
                     return None;
                 }
             }
             if at >= start && stale { return None; }
             if !(start..=end).contains(&at) { continue; }
-            for r in writes(block.operation).into_iter().flatten() {
+            for r in block.defines() {
                 if r == owner || r == tmp && at != alias && at != pc ||
                     (base..base + 5).contains(&r) && at != pc - 5 + (r - base) {
                     return None;
@@ -1097,13 +1098,13 @@ impl Fixed {
             return None;
         }
         for b in &f.blocks {
-            if target(b.operation).is_some_and(|t| alias < t && t <= pc) {
+            if b.enters(|t| alias < t && t <= pc) {
                 return None;
             }
             if !(start..=end).contains(&b.pc) {
                 continue;
             }
-            for reg in writes(b.operation).into_iter().flatten() {
+            for reg in b.defines() {
                 if reg == owner {
                     return None;
                 }
@@ -1118,7 +1119,7 @@ impl Fixed {
             // The direct path updates the native destination only. No
             // managed code can consume a stale copy, even on an early exit.
             for block in &f.blocks {
-                if block.pc != pc && writes(block.operation).contains(&Some(dest)) {
+                if block.pc != pc && block.changes(dest) {
                     return None;
                 }
                 if !analysis.pure[block.pc] {
@@ -1260,8 +1261,10 @@ impl Loops {
         let mut edges: Vec<_> = function
             .blocks
             .iter()
-            .filter_map(|block| {
+            .flat_map(|block| {
                 target(block.operation)
+                    .into_iter()
+                    .chain(block.catch.map(|catch| catch.block))
                     .filter(|&t| t <= block.pc)
                     .map(|t| (t, block.pc))
             })
@@ -1287,7 +1290,7 @@ impl Loops {
             let region = &function.blocks[start..=end];
             if region
                 .iter()
-                .any(|b| matches!(b.operation, Operation::Call { .. }))
+                .any(|b| b.catch.is_some() || matches!(b.operation, Operation::Call { .. }))
             {
                 continue;
             }
@@ -1494,7 +1497,7 @@ impl Loops {
                 || a == index
                 || region
                     .iter()
-                    .any(|b| writes(b.operation).contains(&Some(owner)))
+                    .any(|b| b.changes(owner))
             {
                 continue;
             }
@@ -1532,15 +1535,15 @@ impl Loops {
                     || analysis.kinds[len] != Kind::UInt32
                     || slot < function.arity
                     || region.iter().any(|other| {
-                        other.pc != length.pc && writes(other.operation).contains(&Some(len))
+                        other.pc != length.pc && other.changes(len)
                     })
                     || function.blocks.iter().any(|other| {
-                        target(other.operation).is_some_and(|t| arg.pc < t && t <= pc)
+                        other.enters(|t| arg.pc < t && t <= pc)
                     })
                     || !analysis.dirty_at[arg.pc].is_empty()
                     || !analysis.dirty_at[length.pc].is_empty()
                     || function.blocks.iter().any(|other| {
-                        other.pc != arg.pc && writes(other.operation).contains(&Some(slot))
+                        other.pc != arg.pc && other.changes(slot)
                     })
                 {
                     continue;
@@ -1560,9 +1563,9 @@ impl Loops {
                         && analysis.kinds[lhs] == Kind::UInt32
                         && analysis.kinds[index] == Kind::UInt32
                         && lhs != slot && lhs != len
-                        && !function.blocks.iter().any(|b| target(b.operation) == Some(arg.pc))
+                        && !function.blocks.iter().any(|b| b.enters(|t| t == arg.pc))
                         && function.blocks[arg.pc..pc - 1].iter().all(|b| {
-                            !writes(b.operation).contains(&Some(index_source))
+                            !b.changes(index_source)
                         });
                 }
                 Some(length.pc)
@@ -1580,10 +1583,10 @@ impl Loops {
             // never own resources and no subsequent effect consumes them.
             let mut valid = true;
             for b in &function.blocks {
-                if target(b.operation).is_some_and(|t| t == pc || t == pc - 1) {
+                if b.enters(|t| t == pc || t == pc - 1) {
                     valid = false;
                 }
-                for reg in writes(b.operation).into_iter().flatten() {
+                for reg in b.defines() {
                     if reg == receiver && b.pc != copy.pc
                         || alias.is_some_and(|slot| reg == staged && b.pc != slot.pc)
                         || reg == index && b.pc != pc - 1
@@ -1993,8 +1996,8 @@ fn machine_snapshot(
         if f.releases.iter().any(|mask| (first..=end).contains(&(mask.pc as usize))
             && usize::from(mask.first) / 32 == owner / 32 && mask.dead & (1 << (owner % 32)) != 0)
             || f.blocks.iter().any(|b| {
-                (first..head).contains(&b.pc) && writes(b.operation).contains(&Some(owner))
-                    || b.pc != end && target(b.operation).is_some_and(|t| (first + 1..=head).contains(&t))
+                (first..head).contains(&b.pc) && b.changes(owner)
+                    || b.pc != end && b.enters(|t| (first + 1..=head).contains(&t))
             })
         { return None; }
         return Some(());
@@ -2052,7 +2055,7 @@ impl Read {
             || !matches!(f.blocks[exit_test].operation, Operation::Branch { when_false, .. } if when_false == tail + 1)
             || f.releases.iter().any(|row| (start..=end).contains(&(row.pc as usize)))
             || f.blocks.iter().any(|b| {
-                target(b.operation).is_some_and(|t| {
+                b.enters(|t| {
                     // The first false branch skips the entire staged
                     // load. Both outcomes must join at the sole exit test.
                     if scan && b.pc == test { return false; }
@@ -2150,7 +2153,7 @@ impl Read {
         let mut used = false;
         for block in &f.blocks {
             let at = block.pc;
-            for r in writes(block.operation).into_iter().flatten() {
+            for r in block.defines() {
                 if r == index && at != index_pc || Some(r) == endian && at != pc - 1
                     || r == destination && at != pc { return None; }
                 if (start..=end).contains(&at) && (r == owner
@@ -2190,7 +2193,7 @@ impl Read {
             } else {
                 let V { opcode: 3, a: copied, b: saved, c: 0 } = op(start + 2) else { return false };
                 if test != start + 4 || copied != rhs || saved == i ||
-                    f.blocks[start..=end].iter().any(|b| writes(b.operation).contains(&Some(saved))) ||
+                    f.blocks[start..=end].iter().any(|b| b.changes(saved)) ||
                     machine_snapshot(f, start, end, owner, saved, matches!(mode, Mode::MachineList(_))).is_none()
                 { return false; }
             }
@@ -2204,7 +2207,7 @@ impl Read {
                 && p.constants.get(one) == Some(&uvm_runtime::aot::Constant::Primitive { kind: lane, bits: 1 })
                 && crate::primitive::decode(add) == (lane, 1, step)
                 && op(end - 1) == (V { opcode: 3, a: i, b: next, c: 0 })
-                && f.blocks[start..end - 1].iter().all(|b| !writes(b.operation).contains(&Some(i)))
+                && f.blocks[start..end - 1].iter().all(|b| !b.changes(i))
         })();
         used.then_some(Self {
             pc, pair: None, mode, receiver, destination, index, index_type: "i32", bounded,
@@ -2344,12 +2347,13 @@ impl Read {
         let mut used = [false; 2];
         for block in &f.blocks {
             let pc = block.pc;
+            if block.catch.is_some_and(|catch| pc <= end || catch.block <= end) { return None; }
             if let Some(to) = target(block.operation) {
                 let exit = (start..first.pc - 2).contains(&pc) && to == end + 1
                     && matches!(block.operation, Operation::Branch { .. });
                 if pc != end && !exit && (pc <= end || to <= end) { return None; }
             }
-            for r in writes(block.operation).into_iter().flatten() {
+            for r in block.defines() {
                 if owners.iter().any(|&(s, alias, root, _)| r == root && (start..=end).contains(&pc)
                     || r == s && alias.is_some() && alias != Some(pc)
                         && !(recycled && r == ignored && (pc < start || pc == store || pc == end + 1 && rebound)))
@@ -2382,7 +2386,7 @@ impl Read {
         let origin = |channel: &Channel| {
             let mut slot = channel.receiver + 1;
             for block in f.blocks[start..channel.pc].iter().rev() {
-                if !writes(block.operation).contains(&Some(slot)) { continue; }
+                if !block.changes(slot) { continue; }
                 match block.operation {
                     V { opcode: 3, a: dest, b, c: 0 } | V { opcode: 60, a: dest, b, c: 5 }
                         if dest == slot && a.kinds[b] == a.kinds[dest] => slot = b,
@@ -2413,7 +2417,7 @@ impl Read {
             && group.second.is_none() && aliases.is_empty() && source < f.arity
             && result >= f.arity && fresh().is_some() && matches!(op(first.pc - 2), V { opcode: 3, .. })
             && matches!(op(store - 3), V { opcode: 3, .. })
-            && f.blocks[..start].iter().all(|b| !writes(b.operation).contains(&Some(source)));
+            && f.blocks[..start].iter().all(|b| !b.changes(source));
         Some(channels.into_iter().zip(owners).map(|(channel, (_, alias, _, copy))| {
             let Channel { pc, receiver, destination, tag } = channel;
             let mode = match (independent, pc == store) {
@@ -2446,6 +2450,8 @@ impl Read {
         let mut inner_exit = false;
         for block in &f.blocks {
             let pc = block.pc;
+            if block.catch.is_some_and(|catch| (start..=end).contains(&pc) || (start..=end).contains(&catch.block)
+                || pc > end && catch.block <= end) { return None; }
             let Some(to) = target(block.operation) else { continue; };
             if pc == tail || pc == end { continue; }
             if pc < start || pc > end {
@@ -2507,6 +2513,8 @@ impl Read {
         for block in &f.blocks {
             let n = block.pc;
             // For nested loops machine_loop proved all outer edges.
+            if block.catch.is_some_and(|catch| (start..=end).contains(&n) || (start..=end).contains(&catch.block)
+                || n > end && catch.block <= end) { return None; }
             if n != tail && (head == start || (head..tail).contains(&n)) {
                 if let Some(loc) = target(block.operation) {
                     if (head..tail).contains(&n) {
@@ -2517,7 +2525,7 @@ impl Read {
                     }
                 }
             }
-            for r in writes(block.operation).into_iter().flatten() {
+            for r in block.defines() {
                 if (start..=end).contains(&n) && (r == owner || r == receiver && !copies.contains(&n)) {
                     return None;
                 }
@@ -2638,9 +2646,9 @@ impl Read {
         }
         for block in &f.blocks {
             let pc = block.pc;
-            if outer == start && pc != end && target(block.operation).is_some_and(|t|
+            if outer == start && pc != end && block.enters(|t|
                 (start - 1..=end).contains(&t) || pc > end && t <= end) { return None; }
-            for r in writes(block.operation).into_iter().flatten() {
+            for r in block.defines() {
                 // The cached length and pinned backing survive outer
                 // iterations. Only the same stable owner may be reloaded.
                 if (outer..=exit).contains(&pc) && (Some(r) == owner
@@ -2695,10 +2703,10 @@ impl Read {
         }
         for block in &f.blocks {
             let i = block.pc;
-            if i != end && target(block.operation).is_some_and(|t| (start - 2..=end).contains(&t) || i > end && t <= end) {
+            if i != end && block.enters(|t| (start - 2..=end).contains(&t) || i > end && t <= end) {
                 return None;
             }
-            for r in writes(block.operation).into_iter().flatten() {
+            for r in block.defines() {
                 if (start - 2..=end).contains(&i) && (r == receiver || r == length)
                     || r == item && i != pc
                     || r == index && i != start - 2 && i != end - 1
@@ -2821,12 +2829,11 @@ impl Read {
         for block in &f.blocks {
             let pc = block.pc;
             if pc != end
-                && target(block.operation)
-                    .is_some_and(|t| (start - 3..=end).contains(&t) || pc > end && t <= end)
+                && block.enters(|t| (start - 3..=end).contains(&t) || pc > end && t <= end)
             {
                 return None;
             }
-            for reg in writes(block.operation).into_iter().flatten() {
+            for reg in block.defines() {
                 if (start - 2..=end).contains(&pc) && [source, result, length].contains(&reg)
                     || reg == item && pc != read
                     || reg == value && pc != store - 1
@@ -2962,7 +2969,7 @@ impl Read {
                     // Subsequent headers reuse the original length. An
                     // overwritten bound no longer proves a safe load.
                     || f.blocks[start..=end].iter().any(|b| {
-                        b.pc != first && writes(b.operation).contains(&Some(a))
+                        b.pc != first && b.changes(a)
                     })
                 {
                     return None;
@@ -2983,7 +2990,7 @@ impl Read {
                         || !analysis.dirty_at[copy].is_empty()
                         || head != copy + 3
                         || f.blocks.iter().any(|block| {
-                            target(block.operation).is_some_and(|t| {
+                            block.enters(|t| {
                                 copy < t
                                     && t <= first
                                     && !(t == head && block.pc > pc && block.pc <= end)
@@ -3011,10 +3018,10 @@ impl Read {
             return None;
         }
         for b in &f.blocks {
-            if target(b.operation).is_some_and(|t| first < t && t <= pc) {
+            if b.enters(|t| first < t && t <= pc) {
                 return None;
             }
-            for reg in writes(b.operation).into_iter().flatten() {
+            for reg in b.defines() {
                 if (start..=end).contains(&b.pc) {
                     if reg == owner || reg == receiver && copy != Some(b.pc) {
                         return None;
@@ -3142,14 +3149,14 @@ impl Read {
             let inside = (start..=end).contains(&at);
             // A second entry or a jump back after the owner was replaced
             // would make the saved pointer and length stale.
-            if target(block.operation).is_some_and(|to| {
+            if block.enters(|to| {
                 start < to && to <= end || at > end && to <= end
                     || inside && at != first+4 && at != end
             })
                 || inside && !a.pure[at] && at != first+1 && at != first+2 && at != pc-3
                     && at != pc && Some(at) != alias
             { return None; }
-            for r in writes(block.operation).into_iter().flatten() {
+            for r in block.defines() {
                 if inside && (r == owner || r == counter && at <= pc)
                     || temps.iter().any(|&(s, def)| r == s && at != def)
                 { return None; }

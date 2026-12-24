@@ -821,19 +821,21 @@ function preferCallSuffix(fn, info, readers) {
 // Only a complete reset that no control-flow edge can cross divides the
 // lifetimes. This preserves all PCs, the checked lookup and all effects.
 function splitLookupSum(fn, compiler, info, baseline, boundary) {
-	const code = fn.instructions, arity = info.arity.get(fn.id) ?? 0;
-	if (fn.generator || fn.fixedRegisters || info.handlers.has(fn.id) ||
-		fn.registers >= MAX_VIRTUAL_REGISTERS) return;
+	const code = fn.instructions, arity = info.arity.get(fn.id) ?? 0, handlers = info.handlers.get(fn.id) ?? [];
+	if (fn.generator || fn.fixedRegisters || fn.registers >= MAX_VIRTUAL_REGISTERS) return;
 	const lookup = code.findIndex(([op, , key]) => op === OP.VALUE_OP && (key === 161 || key === 163 || key === 169));
 	if (lookup < 0 || !code.every(([op]) => KNOWN.has(op))) return;
 	const reps = info.machineReps[fn.id];
 	const edges = new Int32Array(code.length + 1);
-	const inWindow = new Set();
+	const inWindow = new Set(handlers.map(handler => handler.catchRegister));
+	const edge = (from, to) => {
+		edges[Math.min(from, to) + 1]++;
+		edges[Math.max(from, to) + 1]--;
+	};
+	// Any instruction of a protected range can enter its handler.
+	for (const { start, end, catchPC } of handlers) edge(catchPC < start ? end - 1 : start, catchPC);
 	for (const [pc, [op, , , c]] of code.entries()) {
-		if (op === OP.JUMP || op === OP.JUMP_FALSE) {
-			edges[Math.min(pc, c) + 1]++;
-			edges[Math.max(pc, c) + 1]--;
-		}
+		if (op === OP.JUMP || op === OP.JUMP_FALSE) edge(pc, c);
 		if (WINDOWS.has(op)) {
 			for (let i = 0; i < (c >>> 16); i++) inWindow.add((c & 0xffff) + i);
 		}
@@ -872,9 +874,9 @@ function splitLookupSum(fn, compiler, info, baseline, boundary) {
 			return copy;
 		});
 		const split = { ...fn, registers: fn.registers + 1, instructions };
-		const splitReps = registerRepresentations(split, compiler.constants, arity, [],
+		const splitReps = registerRepresentations(split, compiler.constants, arity, handlers,
 			info.parameters[fn.id], info.results, compiler.packageVersion, info.states, cellView(info, fn.id),
-			promisedResults(split, arity, [], info.delivered));
+			promisedResults(split, arity, handlers, info.delivered));
 		if (!numeric(splitReps[fn.registers])) continue;
 		// The proof of the prefix makes the check of such a copy needless.
 		for (const ins of instructions) {

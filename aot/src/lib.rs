@@ -2053,19 +2053,14 @@ fn emit_fixed_execution(
         out.push_str("        ], catches: &[\n");
         let mut segments: Vec<(usize, usize, usize)> = Vec::new();
         for block in &function.blocks {
-            let Some(catch) = block.catch else { continue };
-            let id = function
-                .handlers
-                .iter()
-                .enumerate()
-                .filter(|(_, handler)| handler.start <= block.pc && block.pc < handler.end)
-                .min_by_key(|(_, handler)| handler.end - handler.start)
-                .map(|(id, _)| id)
-                .ok_or("fixed AOT catch has no verified handler")?;
-            let handler = &function.handlers[id];
-            if handler.catch_pc != catch.block || handler.register != catch.register {
-                return Err("fixed AOT catch disagrees with verified handler".into());
+            let id = function.protection(block.pc);
+            if let Some(catch) = block.catch {
+                let handler = &function.handlers[id.ok_or("fixed AOT catch has no verified handler")?];
+                if handler.catch_pc != catch.block || handler.register != catch.register {
+                    return Err("fixed AOT catch disagrees with verified handler".into());
+                }
             }
+            let Some(id) = id else { continue };
             if let Some(last) = segments
                 .last_mut()
                 .filter(|last| last.1 == block.pc && last.2 == id)

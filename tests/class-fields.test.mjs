@@ -50,7 +50,8 @@ test('other methods keep their own frame', () => {
 	};
 	// A recursive method still enters itself.
 	assert(calls('add(by: i32): i32 { this.count++; return by > 0 ? this.add(by - 1) : this.count; }') > 0);
-	assert.equal(calls('add(by: i32): i32 { try { if (by > 3) throw new Error("big"); this.count += by; } catch (error) { this.count = 0; } return this.count; }'), 1);
+	// A method that handles its own errors is expanded with its handler.
+	assert.equal(calls('add(by: i32): i32 { try { if (by > 3) throw new Error("big"); this.count += by; } catch (error) { this.count = 0; } return this.count; }'), 0);
 	const long = Array.from({ length: 30 }, (_, i) => `this.count = (this.count * ${i + 2} + by) % 1009;`).join(' ');
 	assert.equal(calls(`add(by: i32): i32 { ${long} return this.count; }`), 1);
 });

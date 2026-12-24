@@ -25,7 +25,7 @@ function localMachineRecord(compiler, node, shape, bindings, sites, uses, projec
 			[...plan.reads.values()].some(({ key, kind }) => kind === 13 ||
 				!shape.some(([name, tag]) => name === key && tag === kind)))) return;
 	const root = bindings[0];
-	const frame = n => ts.findAncestor(n, p => ts.isFunctionLike(p) || ts.isClassLike(p) || ts.isTryStatement(p));
+	const frame = n => ts.findAncestor(n, p => ts.isFunctionLike(p) || ts.isClassLike(p));
 	const owner = frame(root);
 	if (!owner || !(ts.isFunctionDeclaration(owner) || ts.isArrowFunction(owner) ||
 		ts.isFunctionExpression(owner) || ts.isMethodDeclaration(owner)) || owner.asteriskToken) return;

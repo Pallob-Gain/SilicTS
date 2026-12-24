@@ -207,8 +207,7 @@ export function machineModuleOwners(compiler, uses, copiedCaptures, { inner, out
 					else copiedCaptures.add(id);
 				}
 			} else if (!factory && writes && shape.length <= 8 && pending.length === 1 &&
-				reads.every(([access]) => !ts.findAncestor(access, n => ts.isFunctionLike(n) ||
-					ts.isClassLike(n) || ts.isTryStatement(n)))) {
+				reads.every(([access]) => !ts.findAncestor(access, n => ts.isFunctionLike(n) || ts.isClassLike(n)))) {
 				moduleFields.set(root, { node, keys: shape.map(([name]) => name), sites: reads });
 			}
 		}

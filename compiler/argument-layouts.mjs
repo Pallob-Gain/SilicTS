@@ -411,10 +411,9 @@ export function argumentLayouts(compiler, state) {
 		if (!binding(root) || root.initializer !== outer(node) || localRecords.has(root) ||
 			!ts.isBlock(root.parent.parent.parent) || !owner(root)) return;
 		const fn = owner(root);
-		if (fn.asteriskToken || ts.findAncestor(root, ts.isTryStatement)) return;
+		if (fn.asteriskToken) return;
 		const group = aliasGroup(root, reads, edges);
-		if (!group?.localEdges.length || group.sites.some(s => s.member) || group.locals.some(d => uses.get(compiler.resolveSymbol(d.name))?.some(id =>
-			ts.findAncestor(id, ts.isTryStatement)))) return;
+		if (!group?.localEdges.length || group.sites.some(s => s.member)) return;
 		const { locals, localEdges, sites } = group;
 		allocations.set(root, { node, keys: [...own.keys()], aliases: locals.filter(d => d !== root),
 			sites: sites.map(({ use, key, kind }) => [use, { key, kind }]), localEdges });

@@ -15,8 +15,7 @@ impl Windows {
     pub(super) fn plan(p: &Program, f: &Function, a: &Analysis, fixed: bool) -> Self {
         let mut result = Self::default();
         if !fixed || !f.bindings.machine_numbers || f.verified_tags.is_empty()
-            || f.is_generator || !f.handlers.is_empty()
-            || a.optional_reads.is_empty() || f.blocks.iter().any(|b| b.catch.is_some())
+            || f.is_generator || a.optional_reads.is_empty()
         { return result; }
         for (&pc, read) in a.optional_reads.iter().filter(|(_, r)| r.tag == 11 && r.staged).take(8) {
             if let Some(site) = prove(p, f, a, pc, read.source) {
@@ -144,12 +143,10 @@ fn prove(p: &Program, f: &Function, a: &Analysis, pc: usize, dst: usize) -> Opti
     for block in code {
         let at = block.pc;
         if !(start..=end).contains(&at) {
-            if let Jump { target } | Branch { when_false: target, .. } = block.operation {
-                if (start - 1..=end).contains(&target) { return None; }
-            }
+            if block.enters(|to| (start - 1..=end).contains(&to)) { return None; }
             continue;
         }
-        if at != pc && !a.pure[at] { return None; }
+        if at != pc && !a.pure[at] || block.catch.is_some() { return None; }
         for reg in writes(block.operation).into_iter().flatten() {
             if reg == source || reg == bound || reg == counter && at != end - 1
                 || reg == dst && at != pc { return None; }

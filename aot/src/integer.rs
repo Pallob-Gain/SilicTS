@@ -258,19 +258,25 @@ fn prefix_states(
         if pc == end { continue; }
         let mut state = inputs[pc].clone()?;
         let block = &function.blocks[pc];
-        if block.catch.is_some() { return None; }
+        let mut enter = |target: usize, state: &[Option<Symbol>]| {
+            if target <= end && merge(&mut inputs[target], state) && !queued[target] {
+                queued[target] = true;
+                work.push_back(target);
+            }
+        };
+        // An operation that fails has not written its result.
+        if let Some(catch) = block.catch {
+            let mut caught = state.clone();
+            caught[catch.register] = None;
+            enter(catch.block, &caught);
+        }
         let [first, second] = crate::values::writes(block.operation);
         if let Some(reg) = first {
             state[reg] = symbol(program, block.operation, &state)
                 .or_else(|| negate.then(|| negated(block.operation, &state)).flatten());
         }
         if let Some(reg) = second { state[reg] = None; }
-        crate::values::successors(function, pc, |target| {
-            if target <= end && merge(&mut inputs[target], &state) && !queued[target] {
-                queued[target] = true;
-                work.push_back(target);
-            }
-        });
+        crate::values::successors(function, pc, |target| enter(target, &state));
     }
     Some(inputs)
 }
@@ -320,6 +326,9 @@ fn analyze_loop(
         if let Some(register) = first {
             written[register] = true;
         }
+        if let Some(catch) = block.catch {
+            written[catch.register] = true;
+        }
     }
     let mut inputs = vec![None; end - start + 1];
     inputs[0] = Some(
@@ -344,8 +353,19 @@ fn analyze_loop(
         };
         let mut checked = checked_inputs[pc - start].unwrap_or(false);
         let block = &function.blocks[pc];
-        if block.catch.is_some() {
-            return None;
+        // An error leaves the loop early or enters a handler further down.
+        if let Some(catch) = block.catch {
+            observed.push((catch.register, None));
+            if (start..=end).contains(&catch.block) {
+                if catch.block <= pc {
+                    return None;
+                }
+                let mut caught = state.clone();
+                caught[catch.register] = None;
+                merge(&mut inputs[catch.block - start], &caught);
+                checked_inputs[catch.block - start] =
+                    Some(checked_inputs[catch.block - start].unwrap_or(true) && checked);
+            }
         }
         if let Some(register) = destination(block.operation) {
             state[register] = symbol(program, block.operation, &state);
@@ -666,7 +686,13 @@ fn trace_writes(
     // Never carry facts from one outer iteration to the next.
     let mut entry = 0;
     for block in &function.blocks {
-        if block.catch.is_some() || crate::values::writes(block.operation)[1].is_some() { return None; }
+        if crate::values::writes(block.operation)[1].is_some() { return None; }
+        if let Some(catch) = block.catch {
+            // An error outside of the loop must not enter it. An outer loop
+            // can start again at its handler.
+            if (start..=end).contains(&block.pc) || (start..=end).contains(&catch.block) { return None; }
+            if catch.block < start { entry = entry.max(catch.block); }
+        }
         if block.pc == end { continue; }
         let target = match block.operation {
             Operation::Jump { target } | Operation::Branch { when_false: target, .. } => target,
@@ -1092,6 +1118,53 @@ mod tests {
         assert_eq!(loop_ranges(&p, f, 9, 13).unwrap()[1], Range::Known(0, 11));
         p.functions[0].blocks[6].operation = value(3, 1, 5, 0);
         assert!(loop_ranges(&p, &p.functions[0], 9, 13).is_none());
+    }
+
+    #[test]
+    fn an_error_edge_carries_the_values_before_the_instruction() {
+        // A call in front of the loop fails into the loop header.
+        let mut p = bounded_loop();
+        let f = &mut p.functions[0];
+        f.blocks.insert(4, Block {
+            pc: 4,
+            operation: Operation::Call { target: 0, destination: 3, arguments: 5 },
+            catch: Some(crate::ir::CatchTarget { block: 5, register: 5 }),
+        });
+        for (pc, b) in f.blocks.iter_mut().enumerate() { b.pc = pc; }
+        f.blocks[6].operation = Operation::Branch { register: 4, when_false: 10 };
+        f.blocks[9].operation = Operation::Jump { target: 5 };
+        let constant = |p: &Program, register: usize| entry_constants(p, &p.functions[0], 5).unwrap()[register];
+        assert_eq!([constant(&p, 1), constant(&p, 2)], [Some(0), Some(10)]);
+        // The step is the literal after a failure and the result otherwise.
+        assert_eq!(constant(&p, 3), None);
+        // The handler receives an object in its register.
+        p.functions[0].blocks[4].catch = Some(crate::ir::CatchTarget { block: 5, register: 2 });
+        p.functions[0].blocks[4].operation = Operation::Call { target: 0, destination: 5, arguments: 5 };
+        assert_eq!([constant(&p, 2), constant(&p, 3)], [None, Some(1)]);
+    }
+
+    #[test]
+    fn a_loop_keeps_its_ranges_when_an_error_leaves_it() {
+        let build = |handler: usize, register: usize| {
+            let mut p = bounded_loop();
+            let f = &mut p.functions[0];
+            f.blocks.insert(6, Block {
+                pc: 6,
+                operation: Operation::Call { target: 0, destination: 5, arguments: 5 },
+                catch: Some(crate::ir::CatchTarget { block: handler, register }),
+            });
+            for (pc, b) in f.blocks.iter_mut().enumerate() { b.pc = pc; }
+            f.blocks[5].operation = Operation::Branch { register: 4, when_false: 10 };
+            p
+        };
+        let counter = |p: &Program| loop_ranges(p, &p.functions[0], 4, 9).map(|ranges| ranges[1]);
+        // Out of the loop, or to the counter step further down in it.
+        assert_eq!(counter(&build(10, 5)), Some(Range::Known(0, 11)));
+        assert_eq!(counter(&build(8, 5)), Some(Range::Known(0, 11)));
+        // The handler overwrites the counter.
+        assert!(!matches!(counter(&build(8, 1)), Some(Range::Known(..))));
+        // A handler further up runs parts of the round again.
+        assert_eq!(counter(&build(6, 5)), None);
     }
 
     #[test]

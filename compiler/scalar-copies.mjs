@@ -14,7 +14,9 @@ export function foldRecordCopies(compiler, fn, reps, info, boundary, reads) {
 	const defs = new Uint32Array(fn.registers), uses = new Uint32Array(fn.registers);
 	const split = new Set();
 	for (const h of handlers) {
-		split.add(h.start); split.add(h.end); split.add(h.catchPC);
+		// Control falls into a protected range. A copy in front of it may go,
+		// but one inside must not leave the range empty.
+		split.add(h.end); split.add(h.catchPC);
 		defs[h.catchRegister]++;
 	}
 	for (const ins of code) {
@@ -69,7 +71,7 @@ export function forwardOperands(compiler, fn, reps, info, boundary, reads, renam
 	const defs = new Uint32Array(fn.registers), uses = new Uint32Array(fn.registers);
 	const split = new Set();
 	for (const h of handlers) {
-		split.add(h.start); split.add(h.end); split.add(h.catchPC);
+		split.add(h.end); split.add(h.catchPC);
 		defs[h.catchRegister]++;
 	}
 	for (const ins of code) {

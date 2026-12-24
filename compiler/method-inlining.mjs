@@ -4,18 +4,19 @@ import { WINDOWS, awaitedOnce, catchable, reads, rename, window } from './operan
 import { REP, programTypes } from './types.mjs';
 
 const BODY_LIMIT = 80, GROWTH_LIMIT = 600, REGISTER_LIMIT = 224, DEPTH_LIMIT = 4;
+const HANDLER_LIMIT = 4096, NESTED_HANDLERS = 32;
 // These operations belong to the activation they run in.
 const ACTIVATION = new Set([OP.AWAIT, OP.GENERATOR_START, OP.GENERATOR_YIELD]);
 
 const jumps = op => op === OP.JUMP || op === OP.JUMP_FALSE;
 
 function describe(fn, arity, handlers) {
-	if (!fn.receivesThis || fn.generator || fn.fixedRegisters || (fn.restIndex ?? 255) !== 255 || handlers.length ||
+	if (!fn.receivesThis || fn.generator || fn.fixedRegisters || (fn.restIndex ?? 255) !== 255 ||
 		fn.captureCount || !arity || fn.instructions.length > BODY_LIMIT || fn.instructions.some(([op]) => ACTIVATION.has(op))) return;
 	// An error of an async body reaches the handler at an AWAIT, after a turn.
-	// Only a THROW can be replaced by one.
-	if (fn.async && fn.instructions.some(catchable)) return;
-	const written = new Set(), windowed = new Set();
+	// Only a THROW can be replaced by one. The body handles its own errors at once.
+	if (fn.async && fn.instructions.some((instruction, pc) => catchable(instruction) && !handled(handlers, pc))) return;
+	const written = new Set(handlers.map(handler => handler.catchRegister)), windowed = new Set();
 	for (const instruction of fn.instructions) {
 		for (const register of writes(instruction)) written.add(register);
 		// A window needs neighbouring registers, so its members keep their own.
@@ -25,14 +26,18 @@ function describe(fn, arity, handlers) {
 	// The entry checks of the parameters. A call site can use the proof of
 	// its own argument instead.
 	const checks = new Map((fn.scalarInputs ?? []).map(({ register, rep }) => [register, rep]));
-	return { fn, arity, checks, windowed, written };
+	return { fn, arity, checks, windowed, written, handlers: handlers.map(handler => ({ ...handler })) };
 }
+
+/** The number of handlers around an instruction. */
+const handled = (handlers, pc) => handlers.filter(handler => pc >= handler.start && pc < handler.end).length;
 
 // The result of these operations is a text, a number, a Boolean or a new record.
 const PLAIN = new Set([OP.CONST, OP.TEXT, OP.ADD, OP.STRUCT_NEW, OP.UNBOX]);
 /** Whether the value of a RETURN is never a Promise. An async function would wait for that. */
-function returnsPlain(code, pc, reps) {
+function returnsPlain(code, pc, reps, handlers) {
 	const targets = new Set(code.filter(([op]) => jumps(op)).map(([, , , target]) => target));
+	for (const handler of handlers) targets.add(handler.catchPC);
 	let register = code[pc][1];
 	for (;;) {
 		if (reps[register] !== REP.DYN) return true;
@@ -55,12 +60,13 @@ function loopPCs(code) {
  * Expand small methods at their direct calls in loops. The body then works on
  * the caller's registers: arguments and the result keep their types, and field
  * accesses of one receiver share their checks. All effects keep their order.
- * Only a body that cannot suspend or catch is expanded, so a failure reaches
- * the same handler. Its source position stays that of the method. The caller
- * may suspend: its registers then keep the expanded values.
+ * Only a body that cannot suspend is expanded. The handlers of the body move
+ * with it, and any other failure reaches the handler around the call. Its
+ * source position stays that of the method. The caller may suspend: its
+ * registers then keep the expanded values.
  * A call of an async method is expanded if the next instruction awaits it and
  * its result cannot be a Promise. The AWAIT stays and takes the same turn. A
- * THROW of the body becomes the AWAIT of a rejected Promise.
+ * THROW that leaves the body becomes the AWAIT of a rejected Promise.
  * Returns whether any call was expanded.
  */
 export function inlineMethods(compiler) {
@@ -77,7 +83,7 @@ export function inlineMethods(compiler) {
 	const waits = functions.some(fn => fn.instructions.some(([op, , target]) => op === OP.ASYNC_CALL && bodies[target]));
 	const { registers: reps } = waits ? programTypes(compiler) : {};
 	for (const [id, body] of bodies.entries())
-		if (body?.fn.async && !(waits && body.fn.instructions.every(([op], pc) => op !== OP.RETURN || returnsPlain(body.fn.instructions, pc, reps[id])))) bodies[id] = undefined;
+		if (body?.fn.async && !(waits && body.fn.instructions.every(([op], pc) => op !== OP.RETURN || returnsPlain(body.fn.instructions, pc, reps[id], body.handlers)))) bodies[id] = undefined;
 	// Expand from the original bodies, whatever happens to a method itself.
 	const originals = bodies.map((body, id) => body && {
 		...body, code: functions[id].instructions.map(instruction => [...instruction]), registers: functions[id].registers,
@@ -87,21 +93,25 @@ export function inlineMethods(compiler) {
 	});
 	for (const fn of functions) {
 		if (fn.generator || fn.fixedRegisters) continue;
+		if (!handlers.has(fn.id)) handlers.set(fn.id, []);
+		const own = handlers.get(fn.id);
 		let growth = 0;
 		// The methods an instruction came from. A method never enters itself.
 		let origin = fn.instructions.map(() => []);
 		for (;;) {
 			const inside = loopPCs(fn.instructions);
 			const pc = fn.instructions.findIndex(([op, , target], at) => (op === OP.CALL || op === OP.ASYNC_CALL) && inside[at] && originals[target] &&
-				target !== fn.id && (op === OP.CALL || awaitedOnce(fn.instructions, handlers.get(fn.id) ?? [], at)) && origin[at].length < DEPTH_LIMIT && !origin[at].includes(target) &&
+				target !== fn.id && (op === OP.CALL || awaitedOnce(fn.instructions, own, at)) && origin[at].length < DEPTH_LIMIT && !origin[at].includes(target) &&
 				growth + originals[target].code.length <= GROWTH_LIMIT &&
+				(!originals[target].handlers.length || compiler.handlers.length + originals[target].handlers.length <= HANDLER_LIMIT &&
+					handled(own, at) + originals[target].handlers.length <= NESTED_HANDLERS) &&
 				fn.registers + originals[target].registers + 2 <= REGISTER_LIMIT);
 			if (pc < 0) break;
 			const body = originals[fn.instructions[pc][2]];
 			growth += body.code.length;
 			// The references of the body now end in this function.
 			expanded = fn.expanded = true;
-			origin = expand(compiler, fn, pc, body, handlers.get(fn.id) ?? [], origin);
+			origin = expand(compiler, fn, pc, body, own, origin);
 		}
 	}
 	return expanded;
@@ -126,7 +136,8 @@ function expand(compiler, fn, call, body, handlers, origin) {
 	const entries = new Set(handlers.flatMap(handler => [handler.start, handler.end, handler.catchPC]));
 	for (const [op, , , to] of code) if (jumps(op)) entries.add(to);
 	const map = Array.from({ length: body.registers }, (_, register) => base + register), prefix = [], passed = new Set();
-	const rejects = body.fn.async && body.code.some(([op]) => op === OP.THROW), rejected = base + body.registers + 1;
+	const leaves = ([op], pc) => op === OP.THROW && !handled(body.handlers, pc);
+	const rejects = body.fn.async && body.code.some(leaves), rejected = base + body.registers + 1;
 	fn.registers += body.registers + 1 + Number(rejects);
 	for (let i = 0; i < body.arity; i++) {
 		const register = args.base + i, source = sourceOf(code, entries, call, register, passed), check = body.checks.get(i);
@@ -144,9 +155,9 @@ function expand(compiler, fn, call, body, handlers, origin) {
 	// A return leaves the body. Its last one simply continues.
 	const start = [];
 	let size = 0;
-	for (const [pc, [op]] of body.code.entries()) {
+	for (const [pc, instruction] of body.code.entries()) {
 		start.push(size);
-		size += op === OP.RETURN ? Number(used) + Number(pc !== body.code.length - 1) : rejects && op === OP.THROW ? 3 : 1;
+		size += instruction[0] === OP.RETURN ? Number(used) + Number(pc !== body.code.length - 1) : rejects && leaves(instruction, pc) ? 3 : 1;
 	}
 	start.push(size);
 	const end = first + size;
@@ -159,7 +170,7 @@ function expand(compiler, fn, call, body, handlers, origin) {
 			continue;
 		}
 		const next = rename(instruction, map);
-		if (rejects && op === OP.THROW) {
+		if (rejects && leaves(instruction, pc)) {
 			// The AWAIT always throws. The THROW only ends the block.
 			emit([OP.PROMISE_REJECT, rejected, next[1], 0]);
 			emit([OP.AWAIT, rejected, rejected, 0]);
@@ -177,6 +188,11 @@ function expand(compiler, fn, call, body, handlers, origin) {
 		handler.start = position(handler.start);
 		handler.end = position(handler.end);
 		handler.catchPC = position(handler.catchPC);
+	}
+	for (const { start: from, end: to, catchPC, catchRegister } of body.handlers) {
+		const handler = { function: fn.id, start: first + start[from], end: first + start[to], catchPC: first + start[catchPC], catchRegister: map[catchRegister] };
+		handlers.push(handler);
+		compiler.handlers.push(handler);
 	}
 	const reading = (fn.scalarReads ?? []).filter(({ pc, op }) => code[pc] === op).map(read => read.pc === call
 		? tail.length ? { ...read, pc: call + shift, op: tail[0] } : undefined : { ...read, pc: position(read.pc) }).filter(Boolean);

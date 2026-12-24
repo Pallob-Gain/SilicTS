@@ -129,7 +129,7 @@ pub(crate) fn writes(operation: Operation) -> [Option<usize>; 2] {
 /// Instructions with an exceptional edge to their innermost handler: THROW and
 /// the operations the verifier gives a handler successor (CAUGHT in
 /// compiler/registers.mjs).
-fn exceptional(operation: Operation) -> bool {
+pub(crate) fn exceptional(operation: Operation) -> bool {
     matches!(
         operation,
         Operation::Throw { .. }

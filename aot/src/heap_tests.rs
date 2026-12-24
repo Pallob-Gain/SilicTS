@@ -378,7 +378,7 @@ fn avoid_suspension_inside_nested_loops_but_keep_separate_scalar_regions() {
 }
 
 #[test]
-fn reuse_only_uninterrupted_regions_without_handler_metadata() {
+fn reuse_a_region_unless_an_error_can_leave_it_for_a_handler() {
     let mut f = fixture(&[
         READ,
         Operation::Branch {
@@ -394,19 +394,36 @@ fn reuse_only_uninterrupted_regions_without_handler_metadata() {
     f.is_generator = true;
     assert_eq!(analyze(&f).at(0), Some(Access::ReuseRead));
     f.is_generator = false;
-    f.blocks[0].catch = Some(CatchTarget {
-        block: 2,
-        register: 4,
-    });
-    assert_eq!(analyze(&f).at(0), None);
-    f.blocks[0].catch = None;
+    // A protected range alone changes nothing. No error leaves these reads.
     f.handlers.push(uvm_runtime::aot::Handler {
         start: 0,
         end: 1,
         catch_pc: 2,
         register: 4,
     });
+    assert_eq!(analyze(&f).at(0), Some(Access::ReuseRead));
+    f.blocks[0].catch = Some(CatchTarget {
+        block: 2,
+        register: 4,
+    });
     assert_eq!(analyze(&f).at(0), None);
+}
+
+#[test]
+fn a_handler_before_its_range_closes_a_loop_and_its_register_is_a_write() {
+    let throwing = Operation::Call { target: 0, destination: 4, arguments: 4 };
+    let mut f = fixture(&[
+        READ,
+        Operation::Branch { register: FLAG, when_false: 0 },
+        throwing,
+        DONE,
+    ]);
+    assert_eq!(analyze(&f).at(0), Some(Access::ReuseRead));
+    // The error runs the inner loop again with another receiver.
+    f.blocks[2].catch = Some(CatchTarget { block: 0, register: 0 });
+    assert_eq!(analyze(&f).at(0), None);
+    f.blocks[2].catch = Some(CatchTarget { block: 3, register: 4 });
+    assert_eq!(analyze(&f).at(0), Some(Access::ReuseRead));
 }
 
 #[test]

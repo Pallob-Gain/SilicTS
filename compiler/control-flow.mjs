@@ -204,7 +204,7 @@ export class ControlFlowLanguage {
 			!this.compiler.sdk || fn.pure ||
 			fn.generator || fn.fixedRegisters ||
 			!ts.isVariableStatement(decl.parent.parent) || !ts.isBlock(decl.parent.parent.parent) ||
-			fn.local(decl.name) || ts.findAncestor(decl, ts.isTryStatement)) return;
+			fn.local(decl.name)) return;
 		const leaves = choiceLeaves(this.compiler, init);
 		if (!leaves) return;
 		const compare = new Map();

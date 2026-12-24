@@ -1,5 +1,5 @@
 // SilicTS native forwarding for closed numeric lists. Project license not selected.
-use super::{verified_kind, writes, Analysis, BTreeMap, Function, Kind, Operation};
+use super::{verified_kind, Analysis, BTreeMap, Function, Kind, Operation};
 use std::fmt::Write;
 
 // A normal first pass checks the receiver, length and quota and actually
@@ -34,9 +34,7 @@ impl Pairs {
         f: &Function, analysis: &Analysis, sites: &[Option<usize>], enabled: bool,
     ) -> Self {
         let mut plans = Self::default();
-        if !enabled || f.is_generator
-            || !f.handlers.is_empty() || f.blocks.iter().any(|b| b.catch.is_some())
-        { return plans; }
+        if !enabled || f.is_generator { return plans; }
         for b in f.blocks.iter().filter(|b|
             matches!(b.operation, Operation::Value { opcode: 84, c, .. } if c >> 16 == 1)
         ).take(16) {
@@ -170,6 +168,7 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], push: usize) -> Op
     for block in &f.blocks {
         let at = block.pc;
         let inside = (start..=back).contains(&at);
+        if block.catch.is_some_and(|catch| inside || (start + 1..=back).contains(&catch.block)) { return None; }
         if let Jump { target } | Branch { when_false: target, .. } = block.operation {
             if inside {
                 if at != back && (at >= push || target != exit) { return None; }
@@ -188,7 +187,7 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], push: usize) -> Op
             && (!a.pure[at] || !matches!(block.operation, Poll | Jump { .. } | Branch { .. }
                 | V { opcode: 0 | 4..=13 | 60, .. } | V { opcode: 3, c: 0, .. }))
         { return None; }
-        for r in writes(block.operation).into_iter().flatten() {
+        for r in block.defines() {
             if inside && (r == owner || r == base && at != pop - 2)
                 || r == key && at != push - 1 || r == length && at != push
                 || r == fallback && at != pop - 1 || r == result && at != pop

@@ -70,9 +70,7 @@ pub(super) fn plan(
     f: &Function, analysis: &Analysis, sites: &[Option<usize>], enabled: bool,
 ) -> [BTreeMap<usize, Rows>; 2] {
     let mut loops = [BTreeMap::new(), BTreeMap::new()];
-    if !enabled || f.is_generator || f.verified_tags.is_empty()
-        || f.registers > 256 || !f.handlers.is_empty() || f.blocks.iter().any(|b| b.catch.is_some())
-    {
+    if !enabled || f.is_generator || f.verified_tags.is_empty() || f.registers > 256 {
         return loops;
     }
     for block in f.blocks.iter().skip(2) {
@@ -96,6 +94,8 @@ fn observed(f: &Function, starts: &[usize], head: usize, register: usize) -> boo
         let mut read = false;
         reads(operation, |r| read |= r == register);
         if read { return true; }
+        // An operation that throws has not written its result.
+        if let Some(catch) = f.blocks[pc].catch.filter(|catch| catch.register != register) { work.push(catch.block); }
         if !writes(operation).contains(&Some(register)) {
             successors(f, pc, |next| work.push(next));
         }
@@ -155,12 +155,10 @@ fn prove(f: &Function, a: &Analysis, sites: &[Option<usize>], pc: usize) -> Opti
     }
     let body = at;
     for block in &f.blocks {
-        if let Jump { target } | Branch { when_false: target, .. } = block.operation {
-            // Only the loop's back edges reach the poll and only the
-            // exhausted test skips to the projection.
-            let allowed = target == head && block.pc >= body || target == pc + 4 && block.pc == pc + 2;
-            if (head..body).contains(&target) && !allowed { return None; }
-        }
+        // Only the loop's back edges reach the poll and only the
+        // exhausted test skips to the projection.
+        if block.enters(|to| (head..body).contains(&to)
+            && !(to == head && block.pc >= body || to == pc + 4 && block.pc == pc + 2)) { return None; }
     }
     let exit = pc + 3;
     let seen = |r: usize| observed(f, &[body, exit], head, r);

@@ -159,12 +159,11 @@ filled_result_{pc}:
 pub(super) fn insertions(f: &Function, a: &Analysis, fixed: bool) -> BTreeMap<usize, Insert> {
     let mut sites = BTreeMap::new();
     if !fixed || !f.bindings.machine_numbers || f.verified_tags.is_empty()
-        || f.is_generator || !f.handlers.is_empty()
+        || f.is_generator
         || !f.blocks.iter().any(|b| matches!(b.operation, Operation::Value { opcode: 55, b: 162 | 168, .. }))
     {
         return sites;
     }
-    if f.blocks.iter().any(|b| b.catch.is_some()) { return sites; }
     let temporary = temporaries(f);
     for block in &f.blocks {
         let pc = block.pc;
@@ -202,9 +201,7 @@ impl Dense {
         p: &Program, f: &Function, analysis: &Analysis, keys: &BTreeMap<usize, usize>,
     ) -> Self {
         let mut plan = Self::default();
-        if !f.handlers.is_empty() || keys.is_empty() || f.blocks.iter().any(|b| b.catch.is_some()) {
-            return plan;
-        }
+        if keys.is_empty() { return plan; }
         // Limit both host proof work and the number of live native windows.
         for (&pc, &key) in keys.iter().take(8) {
             if let Some(exit) = prove(p, f, analysis, pc, key) {
@@ -314,6 +311,7 @@ fn prove(p: &Program, f: &Function, analysis: &Analysis, pc: usize, key: usize) 
     for block in code {
         let at = block.pc;
         let inside = (start..=end).contains(&at);
+        if block.catch.is_some_and(|catch| inside || (start - 1..=end).contains(&catch.block)) { return None; }
         if let Jump { target } | Branch { when_false: target, .. } = block.operation {
             if !inside {
                 if (start - 1..=end).contains(&target) { return None; }
@@ -365,9 +363,7 @@ fn enclosing_pass(
         let at = b.pc;
         if (start..exit).contains(&at) { continue; }
         if !(head..=end).contains(&at) {
-            if let Jump { target } | Branch { when_false: target, .. } = b.operation {
-                if (head + 1..=end).contains(&target) { return None; }
-            }
+            if b.enters(|to| (head + 1..=end).contains(&to)) { return None; }
             continue;
         }
         if at == head || at == end { continue; }

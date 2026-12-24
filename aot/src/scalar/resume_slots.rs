@@ -21,8 +21,7 @@ impl Plan {
         let [0, resume] = analysis.resumes.as_slice() else { return None };
         if !function.is_async || function.is_generator
             || analysis.kinds[..function.arity].iter().any(|kind| kind.native())
-            || function.rest_index.is_some() || !function.handlers.is_empty()
-            || function.blocks.iter().any(|b| b.catch.is_some())
+            || function.rest_index.is_some()
             || function.verified_tags.len() != function.registers
         { return None; }
         let pc = resume.checked_sub(1)?;

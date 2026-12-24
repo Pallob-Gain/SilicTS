@@ -1221,8 +1221,10 @@ test('escaping, identity-observable and captured records keep their actual stora
 		function guarded(){try{const a={x:10};return a.x;}finally{console.log('finally');}}
 		const next=capture(); console.log(ref().x,alias(),identity(),next(),next(),guarded());
 	`);
-	assert.ok(!result.body('alias').some(i => [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET].includes(i.op)));
-	for (const name of ['ref','identity','capture','guarded'])
+	// A try block alone is no reason to keep the record.
+	for (const name of ['alias', 'guarded'])
+		assert.ok(!result.body(name).some(i => [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET].includes(i.op)), name);
+	for (const name of ['ref','identity','capture'])
 		assert.ok(result.body(name).some(i => i.op === OP.STRUCT_NEW), name);
 	await checkOutput(t, result.binary, ['finally', '3 5 true 3 4 10']);
 });

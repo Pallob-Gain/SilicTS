@@ -19,8 +19,7 @@ pub(super) fn plan(
     f: &Function, analysis: &Analysis, sites: &[Option<usize>], enabled: bool,
 ) -> BTreeMap<usize, Projection> {
     let mut steps = BTreeMap::new();
-    if !enabled || f.is_generator || !f.handlers.is_empty()
-        || f.verified_tags.is_empty() || f.blocks.iter().any(|b| b.catch.is_some()) {
+    if !enabled || f.is_generator || f.verified_tags.is_empty() {
         return steps;
     }
     let mut live = None;
@@ -86,6 +85,7 @@ fn same_window(f: &Function, start: usize, window: usize, owner: usize) -> bool 
     let mut parents = vec![Vec::new(); f.blocks.len()];
     for block in &f.blocks {
         crate::values::successors(f, block.pc, |next| parents[next].push(block.pc));
+        if let Some(catch) = block.catch { parents[catch.block].push(block.pc); }
     }
     let mut seen = vec![false; f.blocks.len()];
     let mut work = vec![start];
@@ -102,7 +102,7 @@ fn same_window(f: &Function, start: usize, window: usize, owner: usize) -> bool 
             if let Operation::Value { opcode: 3, a, b, c: 0 } = op {
                 if (a, b) == (window, owner) || (a, b) == (owner, window) { continue; }
             }
-            if crate::values::writes(op).iter().flatten().any(|&r| r == window || r == owner) {
+            if f.blocks[pc].defines().any(|r| r == window || r == owner) {
                 return false;
             }
             if !matches!(op, Operation::Value { opcode: 55, b: 214..=217, .. }) {

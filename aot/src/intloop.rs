@@ -1329,6 +1329,8 @@ pub(crate) struct CountedLoop {
 pub(crate) struct Exit {
     pub(crate) from: usize,
     pub(crate) to: usize,
+    /// The register of the handler at `to`, if an error takes this exit.
+    pub(crate) caught: Option<usize>,
     /// Kept registers live at `to`: `sitofp` into their binary64 locals.
     pub(crate) materialize: Vec<usize>,
 }
@@ -1735,8 +1737,8 @@ impl<'a> Ctx<'a> {
             .iter()
             .map(|l| {
                 let mut bits = [0u64; 4];
-                for pc in l.header..=l.end {
-                    for register in writes(function.blocks[pc].operation).into_iter().flatten() {
+                for block in &function.blocks[l.header..=l.end] {
+                    for register in block.defines() {
                         put(&mut bits, register);
                     }
                 }
@@ -1849,6 +1851,7 @@ impl<'a> Ctx<'a> {
                 for q in c.header..=c.end {
                     let mut targets = Vec::new();
                     successors(function, q, |t| targets.push(t));
+                    targets.extend(function.blocks[q].catch.map(|catch| catch.block));
                     for t in targets {
                         if t < c.header || t > c.end {
                             send(t, c.end, state.clone(), &mut inputs, &mut pass);
@@ -1857,6 +1860,13 @@ impl<'a> Ctx<'a> {
                 }
                 pc = c.end + 1;
                 continue;
+            }
+            // An operation that fails has not written its result.
+            if let Some(catch) = function.blocks[pc].catch {
+                let mut caught = state.clone();
+                caught.sym[catch.register] = Sym::Unknown;
+                caught.imp[catch.register] = (0, 0);
+                send(catch.block, pc, caught, &mut inputs, &mut pass);
             }
             let operation = number_operation(function.blocks[pc].operation);
             match operation {
@@ -2053,6 +2063,14 @@ fn classify_writes(
             Val::None => Val::Cur(r, ver[r]),
             other => other,
         };
+        // An error leaves with the values before the instruction.
+        let caught = function.blocks[pc].catch.map(|catch| {
+            let (mut ver, mut val) = (ver.clone(), val.clone());
+            result.entry(catch.register).or_default().resets.push(pc);
+            ver[catch.register] = fresh();
+            val[catch.register] = Val::None;
+            (catch.block, ver, val)
+        });
         let [first, second] = writes(operation);
         if let Some(a) = first {
             let value = match operation {
@@ -2104,9 +2122,9 @@ fn classify_writes(
             ver[a] = fresh();
             val[a] = Val::None;
         }
-        let mut targets = Vec::new();
-        successors(function, pc, |t| targets.push(t));
-        for t in targets {
+        let mut targets = Vec::from_iter(caught);
+        successors(function, pc, |t| targets.push((t, ver.clone(), val.clone())));
+        for (t, ver, val) in targets {
             if t <= pc || t > e || headers.contains(&t) {
                 continue;
             }
@@ -2121,7 +2139,7 @@ fn classify_writes(
                         }
                     }
                 }
-                slot => *slot = Some((ver.clone(), val.clone())),
+                slot => *slot = Some((ver, val)),
             }
         }
     }
@@ -2386,7 +2404,8 @@ impl<'c, 'a> Nest<'c, 'a> {
         let mut kernels_only = true;
         for pc in h..=e {
             let block = &function.blocks[pc];
-            if block.catch.is_some() {
+            // An error leaves the nest or goes on further down in it.
+            if block.catch.is_some_and(|catch| (h..=pc).contains(&catch.block)) {
                 return Err((pc, Reason::CatchInNest));
             }
             if matches!(
@@ -3251,8 +3270,9 @@ impl<'c, 'a> Nest<'c, 'a> {
             }
         }
         for pc in self.h..=self.e {
-            let [first, second] = writes(self.ctx.function.blocks[pc].operation);
-            if second == Some(register) {
+            let block = &self.ctx.function.blocks[pc];
+            let [first, second] = writes(block.operation);
+            if second == Some(register) || block.catch.is_some_and(|catch| catch.register == register) {
                 return None;
             }
             if first != Some(register) {
@@ -3885,19 +3905,21 @@ impl<'c, 'a> Nest<'c, 'a> {
         for pc in self.h..=self.e {
             let operation = number_operation(function.blocks[pc].operation);
             let mut targets = Vec::new();
-            successors(function, pc, |t| targets.push(t));
-            for t in targets {
+            successors(function, pc, |t| targets.push((t, None)));
+            targets.extend(function.blocks[pc].catch.map(|catch| (catch.block, Some(catch.register))));
+            for (t, caught) in targets {
                 if t >= self.h && t <= self.e {
                     continue;
                 }
                 let materialize: Vec<usize> = kept
                     .iter()
                     .map(|(r, _)| *r)
-                    .filter(|&r| has(&self.ctx.live[t], r))
+                    .filter(|&r| has(&self.ctx.live[t], r) && caught != Some(r))
                     .collect();
                 exits.push(Exit {
                     from: pc,
                     to: t,
+                    caught,
                     materialize,
                 });
             }
@@ -5478,13 +5500,6 @@ mod tests {
     fn eligibility_rejections() {
         let base = counted(0.0, None, Test::Lt, 1.0);
         assert!(matches!(first(&base), Outcome::Versioned(_)));
-        // A catch edge inside the nest.
-        let mut p = base.clone();
-        p.functions[0].blocks[7].catch = Some(crate::ir::CatchTarget {
-            block: 11,
-            register: 6,
-        });
-        assert_eq!(rejected(&p), Reason::CatchInNest);
         // An await inside the nest.
         let mut p = base.clone();
         p.functions[0].blocks[7].operation = v(42, 5, 5, 0);
@@ -5566,6 +5581,42 @@ mod tests {
     }
 
     #[test]
+    fn an_error_leaves_the_nest_like_an_exit_or_goes_on_in_it() {
+        let protect = |pc: usize, block, register| {
+            let mut p = counted(0.0, Some(100.0), Test::Lt, 1.0);
+            let f = &mut p.functions[0];
+            f.registers = f.registers.max(8);
+            f.blocks[pc].catch = Some(crate::ir::CatchTarget { block, register });
+            p
+        };
+        let version = versioned(&protect(7, 11, 7));
+        let error = Exit { from: 7, to: 11, caught: Some(7), materialize: vec![1] };
+        assert!(version.exits.contains(&error), "{:?}", version.exits);
+        assert_eq!(version.exits.len(), 2);
+        // The handler further down in the round needs no exit. The sum then
+        // still grows at most once per round.
+        let version = versioned(&protect(6, 7, 7));
+        assert_eq!(version.exits.len(), 1);
+        assert_eq!(width(&version, 1), Some(Width::I32));
+        // A handler at or before the instruction runs a part of the round again.
+        for block in [2, 6, 7] {
+            assert_eq!(rejected(&protect(7, block, 7)), Reason::CatchInNest, "{block}");
+        }
+        // The error overwrites the counter or skips its step.
+        assert_eq!(rejected(&protect(6, 7, 2)), Reason::NoCountedTest);
+        assert_eq!(rejected(&protect(7, 9, 7)), Reason::NoCountedTest);
+        // The error overwrites the sum, so the sum stays out of the integers.
+        for block in [7, 11] {
+            match first(&protect(6, block, 1)) {
+                Outcome::Versioned(version) => assert_eq!(width(&version, 1), None),
+                Outcome::Rejected { .. } => {}
+            }
+        }
+        // An error from outside enters only at the header.
+        assert_eq!(rejected(&protect(1, 7, 7)), Reason::MultipleEntry);
+    }
+
+    #[test]
     fn static_nest_has_no_guard() {
         let p = counted(0.0, Some(100.0), Test::Lt, 1.0);
         let version = versioned(&p);
@@ -5579,6 +5630,7 @@ mod tests {
             vec![Exit {
                 from: 5,
                 to: 11,
+                caught: None,
                 materialize: vec![1]
             }]
         );

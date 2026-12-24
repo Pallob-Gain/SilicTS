@@ -179,10 +179,7 @@ fn states(program: &Program, f: &Function) -> Option<Vec<Option<Vec<Interval>>>>
         || n == 0
         || n > 4096
         || n.checked_mul(f.registers)? > 131072
-        || !f.handlers.is_empty()
-        || f.blocks
-            .iter()
-            .any(|b| b.catch.is_some() || writes(b.operation)[1].is_some())
+        || f.blocks.iter().any(|b| writes(b.operation)[1].is_some())
     {
         return None;
     }
@@ -194,6 +191,9 @@ fn states(program: &Program, f: &Function) -> Option<Vec<Option<Vec<Interval>>>>
         } = block.operation
         {
             *targets.get_mut(target)? = true;
+        }
+        if let Some(catch) = block.catch {
+            *targets.get_mut(catch.block)? = true;
         }
     }
     let full: Vec<_> = (0..f.registers)
@@ -207,6 +207,12 @@ fn states(program: &Program, f: &Function) -> Option<Vec<Option<Vec<Interval>>>>
             let Some(mut next) = entries[pc].clone() else {
                 continue;
             };
+            // An operation that fails has not written its result.
+            let caught = block.catch.map(|catch| {
+                let mut state = next.clone();
+                state[catch.register] = full[catch.register];
+                (catch.block, state)
+            });
             if let Some(dst) = writes(block.operation)[0] {
                 if let Some(k) = kind(f, dst) {
                     next[dst] = result(program, f, pc, k, &next).unwrap_or(full[dst]);
@@ -235,6 +241,9 @@ fn states(program: &Program, f: &Function) -> Option<Vec<Option<Vec<Interval>>>>
                     *old = joined;
                 }
             };
+            if let Some((handler, state)) = caught {
+                merge(handler, state);
+            }
             match block.operation {
                 Operation::Branch {
                     register,
@@ -486,6 +495,31 @@ mod tests {
         assert!(crate::emit_fixed_llvm(&p, "xtensa-esp-elf")
             .unwrap()
             .contains("primitive_shift_8"));
+    }
+
+    #[test]
+    fn machine_ranges_follow_the_error_edge_of_a_protected_call() {
+        use crate::ir::CatchTarget;
+        // The call runs before the uses of i. Its handler starts at 8.
+        let build = |register: usize| {
+            let mut p = sample();
+            let f = &mut p.functions[0];
+            f.registers = 8;
+            f.verified_tags.push(None);
+            f.blocks.insert(7, Block {
+                pc: 7,
+                operation: Operation::Call { target: 0, destination: 7, arguments: 7 },
+                catch: Some(CatchTarget { block: 8, register }),
+            });
+            for (pc, block) in f.blocks.iter_mut().enumerate() { block.pc = pc; }
+            f.blocks[6].operation = Operation::Branch { register: 4, when_false: 12 };
+            let mut shift = false;
+            machine_proofs(&p, &p.functions[0], |pc, proof| shift |= pc == 9 && proof == Proof::ShiftInRange);
+            shift
+        };
+        assert!(build(7));
+        // The handler overwrites the counter.
+        assert!(!build(0));
     }
 
     #[test]

@@ -8,8 +8,7 @@ use uvm_runtime::aot::Constant;
 // The runtime independently caps the speculative first batch to 32 KiB.
 pub(super) fn hint(p: &Program, f: &Function, pc: usize) -> Option<usize> {
     use Operation::{Branch, Jump, Poll, Value as V};
-    if !f.bindings.machine_numbers || f.is_generator ||
-        !f.handlers.is_empty() || f.verified_tags.is_empty() { return None; }
+    if !f.bindings.machine_numbers || f.is_generator || f.verified_tags.is_empty() { return None; }
     let code = &f.blocks;
     let op = |i: usize| code[i].operation;
     let V { opcode: 55, b: 162 | 168, c, .. } = op(pc) else { return None };
@@ -65,7 +64,7 @@ pub(super) fn hint(p: &Program, f: &Function, pc: usize) -> Option<usize> {
     // that copy only if it dominates the loop and neither slot can be
     // reassigned. The helper still reads the original argument slot.
     if constant.is_none() && reg >= f.arity {
-        let mut defs = code.iter().filter(|b| writes(b.operation).contains(&Some(reg)));
+        let mut defs = code.iter().filter(|b| b.changes(reg));
         let def = defs.next()?;
         // MOVE_LAST_LEAF can transfer managed leaves but always copies
         // machine integers. The reserve helper also checks that the source
@@ -88,12 +87,10 @@ pub(super) fn hint(p: &Program, f: &Function, pc: usize) -> Option<usize> {
     };
     for block in code {
         let at = block.pc;
-        if constant.is_none() && writes(block.operation).contains(&Some(reg))
+        if constant.is_none() && block.changes(reg)
             && !argument_guard(block.operation) { return None; }
         if !(head..=end).contains(&at) {
-            if let Jump { target } | Branch { when_false: target, .. } = block.operation {
-                if (head - 1..=end).contains(&target) { return None; }
-            }
+            if block.enters(|to| (head - 1..=end).contains(&to)) { return None; }
         } else if ![head, branch, end].contains(&at) {
             if !matches!(block.operation, V { opcode: 0 | 3 | 60, .. } |
                 V { opcode: 55, b: 162 | 168, .. })

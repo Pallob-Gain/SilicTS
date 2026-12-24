@@ -359,7 +359,7 @@ pub(crate) fn adapters(program: &Program, direct: &[Option<Kernel>]) -> Vec<Opti
     direct.iter().enumerate().map(|(id, kernel)| {
         let f = &program.functions[id];
         if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION && f.is_async
-            && f.handlers.is_empty() && !f.blocks.iter().any(|b| matches!(
+            && !f.blocks.iter().any(|b| matches!(
                 b.operation, Operation::Value { opcode: 42 | 62 | 63, .. }
             ))
         {
@@ -2638,7 +2638,7 @@ impl Analysis {
         kernels: &[Option<Kernel>],
         properties: &[Option<uvm_runtime::aot::PropertyKernel>],
     ) -> Option<(Function, Self)> {
-        if function.verified_tags.is_empty() || function.is_generator || !function.handlers.is_empty()
+        if function.verified_tags.is_empty() || function.is_generator
             || !function.blocks.iter().any(|b| matches!(b.operation, Operation::Value { opcode: 68, c: 48, .. }))
         {
             return None;
@@ -2646,11 +2646,11 @@ impl Analysis {
         let mut targets = vec![0u8; function.blocks.len()];
         let live = NativeUses::all(function)?;
         for block in &function.blocks {
-            if block.catch.is_some() {
-                return None;
-            }
             if let Operation::Jump { target } | Operation::Branch { when_false: target, .. } = block.operation {
                 targets[target] = targets[target].saturating_add(1);
+            }
+            if let Some(catch) = block.catch {
+                targets[catch.block] = targets[catch.block].saturating_add(1);
             }
         }
         let mut reads = OptionalReads::new();
@@ -2664,7 +2664,8 @@ impl Analysis {
                 Operation::Value { opcode, a, b, .. } => source == a && optional_index_read(opcode, b),
                 _ => false,
             };
-            if !supported { continue; }
+            // An error of the read would need the frame of its handler.
+            if !supported || span[0].catch.is_some() { continue; }
             let next_value = matches!(span[0].operation, Operation::Value { opcode: 55, b: 214, .. });
             if next_value && (!function.bindings.machine_numbers ||
                 !matches!(span[0].operation, Operation::Value { c, .. } if c >> 16 == 1))
@@ -2937,7 +2938,7 @@ impl Analysis {
             if !matches!(c, 1 | 2 | 6..=15)
                 // A throwing getter still takes its original exception edge
                 // before a result exists. Only fuse inside one protected region.
-                || pair[0].catch != pair[1].catch
+                || base.protection(pair[0].pc) != base.protection(pair[1].pc)
             {
                 continue;
             }
@@ -9858,7 +9859,7 @@ mod tests {
 
     #[test]
     fn checked_reload_rejects_other_entries_and_nonmatching_loads() {
-        for case in 0..6 {
+        for case in 0..7 {
             let mut program = guard_program(vec![
                 op(81, 2, 0, 1), op(70, 2, 2, 1), op(13, 3, 2, 0), Operation::Return { register: 3 },
             ], 4, 2);
@@ -9869,10 +9870,12 @@ mod tests {
                 1 => f.blocks[1].operation = op(70, 3, 2, 1),
                 2 => f.blocks[3].operation = Operation::Jump { target: 1 },
                 3 => f.blocks[3].catch = Some(CatchTarget { block: 1, register: 0 }),
-                4 => f.blocks[0].catch = Some(CatchTarget { block: 2, register: 0 }),
-                _ => f.blocks[2].operation = op(3, 3, 2, 0),
+                4 => f.blocks[2].operation = op(3, 3, 2, 0),
+                // A trap passes every handler, so a protected pair still fuses.
+                5 => f.handlers.push(uvm_runtime::aot::Handler { start: 0, end: 2, catch_pc: 3, register: 0 }),
+                _ => {}
             }
-            assert!(!fast_body(&program).contains("read_trap_1"), "{case}");
+            assert_eq!(fast_body(&program).contains("read_trap_1"), case > 4, "{case}");
         }
     }
 

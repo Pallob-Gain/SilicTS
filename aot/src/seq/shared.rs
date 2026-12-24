@@ -264,6 +264,10 @@ impl<'a> Plan<'a> {
         for block in &function.blocks {
             let pc = block.pc;
             if let Some(to) = target(block.operation) { joins[to] = true; }
+            if let Some(catch) = block.catch {
+                joins[catch.block] = true;
+                loaded[catch.register] = false;
+            }
             if !analysis.pure[pc] {
                 function.frame_reads(pc, |r| managed[r].push(pc));
             }
@@ -381,7 +385,7 @@ impl<'a> Plan<'a> {
         result >= self.function.arity && store(self.operation(pc)) && self.function.blocks.iter().all(|block| {
             let mut read = false;
             reads(block.operation, |r| read |= r == result);
-            !read && (!writes(block.operation).contains(&Some(result))
+            !read && (!block.changes(result)
                 || self.analysis.pure[block.pc] || store(block.operation))
         })
     }
@@ -586,7 +590,7 @@ impl<'a> Plan<'a> {
         for block in &self.function.blocks {
             let pc = block.pc;
             if matches!(block.operation, Operation::Value { opcode: 42, .. })
-                || writes(block.operation).contains(&Some(owner)) || self.moved(pc, owner) || self.released(pc, owner)
+                || block.changes(owner) || self.moved(pc, owner) || self.released(pc, owner)
                 || class.list() && !self.analysis.pure[pc] && !stores.contains(&pc)
                     && !keeps_lists(block.operation) && !self.resizes_another(block.operation, owner)
             {
@@ -640,7 +644,8 @@ impl Windows {
         if found.is_empty() { return result; }
 
         let mut loops: Vec<(usize, usize)> = function.blocks.iter()
-            .filter_map(|b| target(b.operation).filter(|&to| to <= b.pc).map(|to| (to, b.pc))).collect();
+            .flat_map(|b| target(b.operation).into_iter().chain(b.catch.map(|catch| catch.block))
+                .filter(|&to| to <= b.pc).map(|to| (to, b.pc))).collect();
         loops.sort_unstable_by_key(|&(head, latch)| latch - head);
         let innermost = |pc: usize| loops.iter().find(|&&(head, latch)| (head..=latch).contains(&pc)).copied();
         let stores = |found: &BTreeMap<usize, Candidate>| -> BTreeSet<usize> {

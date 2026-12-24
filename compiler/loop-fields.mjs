@@ -14,13 +14,15 @@ const QUIET = new Set([OP.CONST, OP.LOAD_STATE, OP.STORE_STATE, OP.MOVE, OP.ADD,
 	OP.BUFFER_OP, OP.PRIMITIVE, OP.POLL, OP.PANIC, OP.UNWRAP, OP.TAG_TEST, OP.BOX, OP.UNBOX, OP.STRUCT_NEW, OP.FIELD_GET,
 	OP.SEQ_GET, OP.SEQ_SET, OP.SEQ_AT, OP.SEQ_OP]);
 
-/** Loops with one entry, widest first. A loop spans from its header to its last back edge. */
-function loops(code) {
+/** Loops with one entry, widest first. A loop spans from its header to its
+ * last back edge. An error can enter a handler inside only from inside. */
+function loops(code, handlers) {
 	const ends = new Map();
 	for (const [pc, [op, , , target]] of code.entries())
 		if (jumps(op) && target <= pc) ends.set(target, Math.max(pc, ends.get(target) ?? 0));
 	return [...ends].filter(([start, end]) => code.every(([op, , , target], pc) =>
-		!jumps(op) || pc >= start && pc <= end || target <= start || target > end))
+		!jumps(op) || pc >= start && pc <= end || target <= start || target > end) &&
+		handlers.every(handler => handler.catchPC < start || handler.catchPC > end || handler.start >= start && handler.end <= end + 1))
 		.sort(([a, b], [c, d]) => (d - c) - (b - a));
 }
 
@@ -31,17 +33,19 @@ function loops(code) {
  * must name another field.
  */
 export function holdLoopFields(compiler, fn, reps, info, boundary) {
-	const code = fn.instructions;
-	if (fn.generator || fn.fixedRegisters || (info.handlers.get(fn.id) ?? []).length ||
+	const code = fn.instructions, handlers = info.handlers.get(fn.id) ?? [];
+	if (fn.generator || fn.fixedRegisters ||
 		!code.some(([op, , , c]) => op === OP.FIELD_GET && kind(c) === REFERENCE)) return false;
-	const arity = info.arity.get(fn.id) ?? 0, inserted = new Map(), regions = loops(code);
+	const arity = info.arity.get(fn.id) ?? 0, inserted = new Map(), regions = loops(code, handlers);
 	const definitions = Array.from({ length: fn.registers }, () => []);
 	for (const [pc, instruction] of code.entries()) for (const register of writes(instruction)) definitions[register].push(pc);
 	// The receiver holds its record on every path into the loop.
 	const ready = (receiver, start) => {
 		const [at, ...others] = definitions[receiver];
+		if (handlers.some(handler => handler.catchRegister === receiver)) return false;
 		if (receiver < arity) return at === undefined;
 		return at !== undefined && !others.length && at < start &&
+			!handlers.some(handler => handler.start <= at && handler.catchPC > at && handler.catchPC <= start || handler.end > at + 1 && handler.catchPC <= at) &&
 			!code.some(([op, , , target], pc) => jumps(op) && (pc < at && target > at && target <= start || pc > at && target <= at));
 	};
 	const quiet = (start, end, key) => {
@@ -86,6 +90,7 @@ export function holdLoopFields(compiler, fn, reps, info, boundary) {
 		instruction[3] = start[target] - (loop && !(pc >= target && pc <= loop.end) ? loop.loads.length : 0);
 	}
 	fn.instructions = next;
+	for (const handler of handlers) for (const key of ['start', 'end', 'catchPC']) handler[key] = start[handler[key]];
 	if (boundary.code === code) {
 		boundary.code = next;
 		boundary.boxes = boundary.boxes.map(pc => start[pc]);

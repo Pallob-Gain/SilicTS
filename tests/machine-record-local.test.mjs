@@ -62,7 +62,7 @@ test('private scalar records remove containers and retain exact machine tags', (
 	for (const op of [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET]) assert.ok(control('step', op).length);
 });
 
-test('passing, capturing, returning, catching and traced data keep the original owner', () => {
+test('passing, capturing, returning and traced data keep the original owner', () => {
 	const code = instructions(`
 interface Pair {x:i32;y:i32}
 function change(p:Pair){p.x++;}
@@ -100,10 +100,10 @@ async function suspended(x:i32) {
 }
 explicit(1);captured(2);console.log(escapedPair(3).y);caught(4);console.log(mixed(5).label);suspended(6);
 `);
-	for (const name of ['explicit', 'captured', 'caught', 'mixed'])
+	for (const name of ['explicit', 'captured', 'mixed'])
 		assert.equal(code(name, OP.STRUCT_NEW).length, 1, name);
-	// The registers of the fields survive a wait like any other local.
-	assert.deepEqual(code('suspended', OP.STRUCT_NEW), []);
+	// The registers of the fields survive a wait and a caught error like any other local.
+	for (const name of ['suspended', 'caught']) assert.deepEqual(code(name, OP.STRUCT_NEW), [], name);
 	assert.equal(code('escapedPair', OP.STRUCT_NEW).length, 1);
 	assert.equal(code('escapedPair', OP.FIELD_SET).length, 1);
 	assert.deepEqual(code('escapedPair', OP.VALUE_OP), []);

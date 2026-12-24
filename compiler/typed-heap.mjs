@@ -974,7 +974,7 @@ export function machineRecordSites(compiler, classes) {
 		// A local in a nested block (including a loop body) is initialized
 		// afresh on every entry. The alias proof independently rejects any
 		// reference that can survive this activation or precede the binding.
-		const fn = ts.findAncestor(block, n => ts.isFunctionLike(n) || ts.isClassLike(n) || ts.isTryStatement(n));
+		const fn = ts.findAncestor(block, n => ts.isFunctionLike(n) || ts.isClassLike(n));
 		return fn && (ts.isFunctionDeclaration(fn) && ts.isSourceFile(fn.parent) &&
 			compiler.graph.functions.has(fn) || ts.isArrowFunction(fn) || ts.isFunctionExpression(fn) ||
 			ts.isMethodDeclaration(fn));
@@ -1348,8 +1348,8 @@ export function typedHeapSites(compiler, classes) {
 		// A block-local record can share its field slots with aliases in
 		// this activation. Count the reference that initializes each alias
 		// and reject identity tests, constructor escapes and rebinding.
-		// Stay out of catch/finally and resumable scopes. A duplicated
-		// finalizer or a resumed function can have a different local frame.
+		// A `try` changes nothing. An error leaves the registers alone, a
+		// store writes its field last and a finalizer is emitted once.
 		const references = uses.get(compiler.resolveSymbol(root.name)) ?? [];
 		// Scalar replacement requires a single activation. Shared instances
 		// retain an actual layout and pass their reference to proven consumers.
@@ -1369,7 +1369,7 @@ export function typedHeapSites(compiler, classes) {
 				references.length === directSites.length &&
 				directSites.every(([access]) => access.getSourceFile() === root.getSourceFile() && access.pos >= root.end &&
 				ts.isIdentifier(access.expression) && !ts.findAncestor(access, parent =>
-					ts.isFunctionLike(parent) || ts.isClassLike(parent) || ts.isTryStatement(parent))))
+					ts.isFunctionLike(parent) || ts.isClassLike(parent))))
 				moduleFields.set(root, { node: instances[0], keys: [...own.keys()], sites: directSites });
 		}
 		const localSites = localReads.length ? [...directSites, ...localReads] : directSites;
@@ -1379,8 +1379,7 @@ export function typedHeapSites(compiler, classes) {
 			!observesPrototype && instances.length === 1 && own.size <= 8 && references.length &&
 			ts.isVariableStatement(root.parent.parent) && ts.isBlock(root.parent.parent.parent)) {
 			const owner = ts.findAncestor(root, ts.isFunctionLike);
-			const local = node => ts.findAncestor(node, parent => ts.isFunctionLike(parent) || ts.isClassLike(parent)) === owner &&
-				!ts.findAncestor(node, ts.isTryStatement);
+			const local = node => ts.findAncestor(node, parent => ts.isFunctionLike(parent) || ts.isClassLike(parent)) === owner;
 			let count = 0;
 			// Each link was discovered only through an initializer that reads
 			// the previous binding. A let is eligible only without rebinding.

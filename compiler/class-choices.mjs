@@ -35,7 +35,7 @@ export function receiverOrigins(access, value, { origin, declaration, written, l
 			!ts.isIdentifier(decl.name) || !decl.initializer || decl.end > access.pos ||
 			!ts.isVariableStatement(decl.parent.parent) ||
 			ts.findAncestor(decl, ts.isFunctionLike) !== scope ||
-			decl.getSourceFile() !== access.getSourceFile() || ts.findAncestor(decl, ts.isTryStatement)) return;
+			decl.getSourceFile() !== access.getSourceFile()) return;
 		value = decl.initializer;
 	}
 	if (!ts.isConditionalExpression(value) || ts.findAncestor(value, ts.isFunctionLike) !== scope) return;
@@ -66,7 +66,7 @@ export function assignedReceiver(decl, writes, compiler, origin) {
 	if (!writes?.length || writes.length >= MAX_RECEIVER_TABLES || !ts.isVariableDeclaration(decl) ||
 		!ts.isIdentifier(decl.name) || !decl.initializer || !ts.isVariableDeclarationList(decl.parent) ||
 		!(decl.parent.flags & ts.NodeFlags.Let) || !ts.isVariableStatement(decl.parent.parent) ||
-		!ts.isBlock(decl.parent.parent.parent) || ts.findAncestor(decl, ts.isTryStatement) ||
+		!ts.isBlock(decl.parent.parent.parent) ||
 		compiler.asyncLanguage.captured.has(compiler.resolveSymbol(decl.name))) return;
 	const owner = ts.findAncestor(decl, ts.isFunctionLike);
 	if (!owner || owner.asteriskToken) return;
@@ -87,8 +87,7 @@ export function assignedReceiver(decl, writes, compiler, origin) {
 		const assignment = id.parent;
 		if (!ts.isIdentifier(id) || !ts.isBinaryExpression(assignment) || assignment.left !== id ||
 			assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken || !ts.isExpressionStatement(assignment.parent) ||
-			id.pos < decl.end || ts.findAncestor(id, ts.isFunctionLike) !== owner ||
-			ts.findAncestor(id, ts.isTryStatement) || !add(id, assignment.right)) return;
+			id.pos < decl.end || ts.findAncestor(id, ts.isFunctionLike) !== owner || !add(id, assignment.right)) return;
 	}
 	if (variants.length === 2) for (const [node, index] of stores) stores.set(node, index === 0);
 	return { owner, stores, variants };

@@ -40,15 +40,13 @@ export function carriedClasses(compiler, root, declarations, sites, fields, uses
 		if (shared && (!(root.parent.flags & ts.NodeFlags.Const) || !ts.isIdentifier(initial) ||
 			compiler.resolveSymbol(initial) !== ownerSymbol)) continue;
 		const owner = ts.findAncestor(decl, ts.isFunctionLike);
-		if (!owner || owner.asteriskToken ||
-			ts.findAncestor(decl, ts.isTryStatement)) continue;
+		if (!owner || owner.asteriskToken) continue;
 		const symbol = compiler.resolveSymbol(decl.name);
 		const refs = uses.get(symbol);
 		if (!refs?.length || compiler.asyncLanguage.captured.has(symbol)) continue;
 		const keys = new Map(), reads = [], replacements = new Map();
 		const proven = refs.every(ref => {
-			if (ref.pos < decl.end || ts.findAncestor(ref, ts.isFunctionLike) !== owner ||
-				ts.findAncestor(ref, ts.isTryStatement)) return false;
+			if (ref.pos < decl.end || ts.findAncestor(ref, ts.isFunctionLike) !== owner) return false;
 			const parent = ref.parent;
 			const field = byAccess.get(parent);
 			if (field && parent.expression === ref) {
@@ -84,7 +82,8 @@ function storeFields(fn, heap, slots, node) {
 		const value = fn.expression(field);
 		if (slot !== undefined) values.push({ slot, value, field });
 	}
-	// Keep the previous values live until the entire RHS has completed.
+	// Keep the previous values live until the entire RHS has completed. A
+	// handler in the scope of the variable still sees them after an error.
 	for (const { slot, value, field } of values) fn.emit(OP.MOVE, slot, value, 0, field);
 }
 

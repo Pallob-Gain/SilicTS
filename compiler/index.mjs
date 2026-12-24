@@ -13,6 +13,7 @@ import { REP } from './types.mjs';
 import { machineFieldKind } from './records.mjs';
 import { callWithCallback } from './private-callbacks.mjs';
 import { captureValues } from './captures.mjs';
+import { dropIdleHandlers } from './idle-handlers.mjs';
 import { inlineMethods } from './method-inlining.mjs';
 import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
 import { pruneLoweredProgram } from './reachability.mjs';
@@ -61,6 +62,8 @@ import { NumericEmission } from './numeric-emission.mjs';
 import { MACHINE_PACKAGE_VERSION } from './numeric-bytecode.mjs';
 import { validateSoundTypes } from './sound.mjs';
 
+// Control never continues after these operations.
+const ENDS = new Set([OP.RETURN, OP.THROW, OP.JUMP, OP.PANIC]);
 const widgetKinds = { View: 0, Text: 1, Button: 2, Image: 3, Progress: 4, Slider: 5 };
 const styleKeys = new Set(['flex', 'flexDirection', 'alignItems', 'justifyContent',
 	'backgroundColor', 'color', 'fontSize', 'padding', 'gap', 'width', 'height',
@@ -933,6 +936,7 @@ class BootstrapCompiler extends Compiler {
 				|| this.propertyBindings.some(binding => binding.property === styleBindingCode('fontWeight'));
 			this.fonts = this.fontAssets.finish(this.widgets, { bold });
 		} catch (error) { this.fail(this.sourceFile, error.message); }
+		dropIdleHandlers(this);
 		pruneLoweredProgram(this);
 		// An access helper can lose its last call here.
 		if (directProperties(this)) pruneLoweredProgram(this);
@@ -1990,13 +1994,16 @@ class FunctionCompiler {
 	finish(addReturn = true) {
 		if (!addReturn) return;
 		// A dead implicit return otherwise occupies a dedicated undefined slot
-		// in every typed frame. A patched branch may still enter this epilogue.
-		const last = this.instructions.at(-1)?.[0];
-		if ((last === OP.RETURN || last === OP.THROW) &&
-			!this.instructions.some(([op, , , target]) =>
-				(op === OP.JUMP || op === OP.JUMP_FALSE) && target === this.instructions.length) &&
-			!this.compiler.handlers.some(handler => handler.function === this.id)) return;
+		// in every typed frame and hides the type of the result.
+		if (!this.live()) return;
 		this.emit(OP.RETURN, this.implicitReturnValue(this.compiler.sourceFile));
+	}
+	/** Whether control can reach the next instruction. A patched branch or a handler may enter it. */
+	live() {
+		const end = this.instructions.length;
+		return !ENDS.has(this.instructions[end - 1]?.[0]) ||
+			this.instructions.some(([op, , , target]) => (op === OP.JUMP || op === OP.JUMP_FALSE) && target === end) ||
+			this.compiler.handlers.some(handler => handler.function === this.id && handler.catchPC === end);
 	}
 	bind(node, value) { this.scopes.at(-1).set(this.compiler.parameterSymbol?.(node) ?? this.compiler.checker.getSymbolAtLocation(node), value); }
 	local(node) {
@@ -2454,7 +2461,7 @@ class FunctionCompiler {
 		this.tryDepth--;
 		if (this.instructions.length === handler.start) this.loadConstant(null, node.tryBlock);
 		handler.end = this.instructions.length;
-		const done = this.emit(OP.JUMP);
+		const done = this.live() ? this.emit(OP.JUMP) : undefined;
 		handler.catchPC = this.instructions.length;
 		this.scopes.push(new Map());
 		if (variable) {
@@ -2467,7 +2474,7 @@ class FunctionCompiler {
 		this.block(node.catchClause.block);
 		if (this.instructions.length === handler.catchPC) this.loadConstant(null, node.catchClause);
 		this.scopes.pop();
-		this.patch(done);
+		if (done !== undefined) this.patch(done);
 	}
 	returnValue(value) {
 		value = this.compiler.primitiveLanguage.convert(this, value, this.primitiveReturnKind, this.primitiveReturnNode ?? this.compiler.sourceFile);
@@ -2492,12 +2499,12 @@ class FunctionCompiler {
 		this.finalizers.push(frame);
 		body(frame);
 		this.finalizers.pop();
-		const done = this.emit(OP.JUMP);
+		const done = this.instructions.length === handler.start || this.live() ? this.emit(OP.JUMP) : undefined;
 		handler.end = this.instructions.length;
 		this.tryDepth--;
 		handler.catchPC = this.instructions.length;
 		this.emit(OP.CONST, frame.kind, this.compiler.constant(1));
-		this.patch(done);
+		if (done !== undefined) this.patch(done);
 		for (const exit of frame.exits) this.patch(exit);
 		// One shared cleanup body, outside its own handlers and lexical scopes.
 		// Its abrupt completions target only the enclosing handlers/finalizers.
@@ -2578,8 +2585,10 @@ class FunctionCompiler {
 			}
 			const condition = this.condition(node.expression), branch = this.emit(OP.JUMP_FALSE, condition);
 			this.statement(node.thenStatement);
-			if (node.elseStatement) { const end = this.emit(OP.JUMP); this.patch(branch); this.statement(node.elseStatement); this.patch(end); }
-			else this.patch(branch);
+			const end = node.elseStatement && this.live() ? this.emit(OP.JUMP) : undefined;
+			this.patch(branch);
+			if (node.elseStatement) this.statement(node.elseStatement);
+			if (end !== undefined) this.patch(end);
 			return;
 		}
 		if (ts.isForStatement(node) || ts.isWhileStatement(node) || ts.isDoStatement(node)) { this.loop(node); return; }
