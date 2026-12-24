@@ -870,13 +870,15 @@ function markDiscardedCalls(compiler, info) {
 // private promise and enqueues the original continuation. Keep the whole
 // function asynchronous if even one call can observe the promise.
 function lowerPrivateCompletions(compiler, proof, info) {
-	const candidates = new Map(), blocked = indirectEntries(compiler, true);
-	const M = MACHINE_OP;
-	const pure = new Set([M.ADD, M.SUB, M.MUL, M.NEG, M.AND, M.OR, M.XOR,
-		M.SHL, M.SHR, M.NOT, M.EQ, M.LT, M.LE, M.MIN, M.MAX]);
-	for (const [id, fn] of compiler.functions.entries()) {
-		if (!fn.async || blocked.has(id) || info.handlers.has(id) || fn.fixedRegisters ||
-			fn.instructions.length > 96) continue;
+	const candidates = new Map(), blocked = indirectEntries(compiler, true), scalars = new Map();
+	// The argument kinds of a body with scalar work only. Such a body cannot
+	// throw. A trap, as in a division by zero, ends the program at the same
+	// instruction in both conventions.
+	function scalarBody(id) {
+		if (scalars.has(id)) return scalars.get(id);
+		scalars.set(id, undefined);
+		const fn = compiler.functions[id];
+		if (fn.generator || info.handlers.has(id) || fn.fixedRegisters || fn.instructions.length > 96) return;
 		const arity = info.arity.get(id) ?? 0;
 		const expected = new Map(), reps = proof.registers[id];
 		const safe = fn.instructions.every(([op, a, b, c], pc) => {
@@ -894,12 +896,21 @@ function lowerPrivateCompletions(compiler, proof, info) {
 				case OP.MOVE: case OP.ADD: case OP.SUB: case OP.MUL:
 				case OP.NEG: case OP.EQ: case OP.NOT: case OP.LT: case OP.LE:
 					return a >= arity;
-				case OP.PRIMITIVE: return a >= arity && pure.has((c >>> 8) & 255);
+				case OP.PRIMITIVE: return a >= arity;
+				case OP.CALL: return a >= arity && !compiler.functions[b].async && accepts(b, reps, c);
 				default: return false;
 			}
 		});
-		if (safe) candidates.set(id, { fn, arity, expected, sites: [] });
+		if (safe) scalars.set(id, { arity, expected });
+		return scalars.get(id);
 	}
+	function accepts(id, reps, window) {
+		const body = scalarBody(id), base = window & 0xffff;
+		return !!body && (window >>> 16) === body.arity && Array.from({ length: body.arity }, (_, i) => reps[base + i])
+			.every((rep, i) => discardableResult(rep) && (!body.expected.has(i) || body.expected.get(i) === rep));
+	}
+	for (const [id, fn] of compiler.functions.entries())
+		if (fn.async && !blocked.has(id) && scalarBody(id)) candidates.set(id, { fn, sites: [] });
 	if (!candidates.size) return false;
 	for (const [caller, fn] of compiler.functions.entries()) {
 		const code = fn.instructions, reps = proof.registers[caller];
@@ -912,12 +923,9 @@ function lowerPrivateCompletions(compiler, proof, info) {
 		for (const [pc, call] of code.entries()) {
 			const [op, a, id, window] = call, entry = candidates.get(id);
 			if (!entry || op !== OP.ASYNC_CALL) continue;
-			const next = code[pc + 1], base = window & 0xffff;
+			const next = code[pc + 1];
 			if (next?.[0] !== OP.AWAIT || next[2] !== a || uses.get(a) !== 1 ||
-				targets.has(pc + 1) || (window >>> 16) !== entry.arity ||
-				!Array.from({ length: entry.arity }, (_, i) => reps[base + i])
-					.every((rep, i) => discardableResult(rep) &&
-						(!entry.expected.has(i) || entry.expected.get(i) === rep))) {
+				targets.has(pc + 1) || !accepts(id, reps, window)) {
 				candidates.delete(id);
 			} else entry.sites.push(call);
 		}

@@ -714,7 +714,7 @@ mod tests {
         let mut f = fixture(f, 2);
         f.prepare_suspensions();
         static FIXED: FixedFunction = FixedFunction {
-            instructions: 5, handlers: &[], catches: &[],
+            instructions: 5, handlers: &[], catches: &[], owners: &[],
             suspensions: &[
                 SuspendMask { pc: 0, first: 0, dead: 0b11101 },
                 SuspendMask { pc: 2, first: 0, dead: 0b11001 },

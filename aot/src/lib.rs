@@ -948,9 +948,10 @@ mod size_tests {
         let steps = |rows: &[SuspendMask]| rows.iter().map(|r| 32 - r.dead.leading_zeros()).sum::<u32>();
         assert_eq!((steps(&source), steps(&compact)), (131, 39));
         let fixed = FixedFunction {
-            instructions: 3, handlers: &[], catches: &[],
+            instructions: 3, handlers: &[], catches: &[], owners: &[3, 254],
             suspensions: Box::leak(compact.into_boxed_slice()),
         };
+        assert!(!FixedFunction { suspensions: &[], owners: &[2, 5], ..fixed }.valid_suspensions(5));
         assert!(fixed.valid_suspensions(256));
         assert!(!fixed.valid_suspensions(255));
         static OVERLAP: &[SuspendMask] = &[
@@ -2085,7 +2086,7 @@ fn emit_fixed_execution(
             writeln!(out, "            uvm_runtime::aot::SuspendMask {{ pc: {}, first: {}, dead: {} }},",
                 row.pc, row.first, row.dead).unwrap();
         }
-        out.push_str("        ] },\n");
+        writeln!(out, "        ], owners: &{:?} }},", scalar::await_owners(function)).unwrap();
     }
     let strings = if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION { "&[]" } else { "FIXED_STRINGS" };
     writeln!(out, "    ],\n    strings: {strings},\n    layouts: &[").unwrap();

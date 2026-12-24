@@ -620,6 +620,7 @@ fn descriptor(package: &Package, image: &'static [u8]) -> &'static uvm_runtime::
                 instructions: function.code.len() as u32,
                 handlers: Box::leak(function.handlers.clone().into_boxed_slice()),
                 suspensions: Box::leak(package.aot_suspensions(id).into()),
+                owners: &[],
                 catches: Box::leak(catches.into_boxed_slice()),
             }
         })

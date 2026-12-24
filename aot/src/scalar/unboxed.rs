@@ -21,6 +21,39 @@ pub(super) fn direct(f: &Function, a: &Analysis, source: usize, destination: usi
         && (!needed || spills::permanent(f, &a.kinds, destination))
 }
 
+/// The same check without a local for the result. The value goes from one slot
+/// to the other. Returns false if the general helper has to do it.
+pub(super) fn copy(
+    out: &mut String, f: &Function, a: &Analysis, pc: usize, (to, from): (usize, usize), layout: Layout10, next: &str,
+) -> bool {
+    if a.kinds[from].native() { return false; }
+    let Some(tag) = spills::frame_scalar(f, &a.kinds, to).filter(|tag| matches!(tag, 1 | 2 | 6..)) else { return false };
+    let (stored, primitive) = match tag {
+        1 => (layout.tag_number, None),
+        2 => (layout.tag_bool, None),
+        _ => (layout.tag_primitive, Some(tag - 5)),
+    };
+    let slot = strings::slot(out, &format!("unbox_{pc}"), from, layout.pointer_bytes == 4);
+    compare(out, pc, &slot, stored, primitive, layout);
+    spills::copy_scalar(out, (to, from), tag, pc, layout);
+    writeln!(out, "  br label %{next}\nunbox_call_{pc}:").unwrap();
+    true
+}
+
+/// Continues at `unbox_read_{pc}` if the slot holds a value of the kind.
+fn compare(out: &mut String, pc: usize, slot: &str, tag: u32, primitive: Option<u8>, layout: Layout10) {
+    writeln!(out, "  %unbox_tag_{pc} = load i8, ptr {slot}, align 4\n  %unbox_same_{pc} = icmp eq i8 %unbox_tag_{pc}, {tag}").unwrap();
+    let mut same = format!("%unbox_same_{pc}");
+    if let Some(primitive) = primitive {
+        writeln!(out, "  br i1 {same}, label %unbox_kind_{pc}, label %unbox_call_{pc}, !prof !3\nunbox_kind_{pc}:
+  %unbox_kind_ptr_{pc} = getelementptr i8, ptr {slot}, i32 {}
+  %unbox_primitive_{pc} = load i8, ptr %unbox_kind_ptr_{pc}, align 1
+  %unbox_exact_{pc} = icmp eq i8 %unbox_primitive_{pc}, {primitive}", layout.primitive_kind).unwrap();
+        same = format!("%unbox_exact_{pc}");
+    }
+    writeln!(out, "  br i1 {same}, label %unbox_read_{pc}, label %unbox_call_{pc}, !prof !3\nunbox_read_{pc}:").unwrap();
+}
+
 /// Continues at `next` with the value, or at the call that follows here.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit(
@@ -34,17 +67,9 @@ pub(super) fn emit(
         _ => (layout.tag_primitive, layout.primitive_bits),
     };
     let slot = strings::slot(out, &format!("unbox_{pc}"), source, layout.pointer_bytes == 4);
-    writeln!(out, "  %unbox_tag_{pc} = load i8, ptr {slot}, align 4\n  %unbox_same_{pc} = icmp eq i8 %unbox_tag_{pc}, {tag}").unwrap();
-    let mut same = format!("%unbox_same_{pc}");
-    if let Kind::Primitive(primitive) = kind {
-        writeln!(out, "  br i1 {same}, label %unbox_kind_{pc}, label %unbox_call_{pc}, !prof !3\nunbox_kind_{pc}:
-  %unbox_kind_ptr_{pc} = getelementptr i8, ptr {slot}, i32 {}
-  %unbox_primitive_{pc} = load i8, ptr %unbox_kind_ptr_{pc}, align 1
-  %unbox_exact_{pc} = icmp eq i8 %unbox_primitive_{pc}, {primitive}", layout.primitive_kind).unwrap();
-        same = format!("%unbox_exact_{pc}");
-    }
-    writeln!(out, "  br i1 {same}, label %unbox_read_{pc}, label %unbox_call_{pc}, !prof !3\nunbox_read_{pc}:
-  %unbox_payload_{pc} = getelementptr i8, ptr {slot}, i32 {offset}").unwrap();
+    let primitive = if let Kind::Primitive(primitive) = kind { Some(primitive) } else { None };
+    compare(out, pc, &slot, tag, primitive, layout);
+    writeln!(out, "  %unbox_payload_{pc} = getelementptr i8, ptr {slot}, i32 {offset}").unwrap();
     if kind == Kind::Bool {
         writeln!(out, "  %unbox_byte_{pc} = load i8, ptr %unbox_payload_{pc}, align 1\n  %unbox_raw_{pc} = zext i8 %unbox_byte_{pc} to i64").unwrap();
     } else {
@@ -127,6 +152,20 @@ mod tests {
             let ir = emitted(&p, 4);
             let read = ir.split_once("unbox_read_1:").expect(&ir).1.split_once("unbox_call_1:").unwrap().0;
             assert!(read.contains("%spill_unbox_1_3_payload"), "{read}");
+        }
+    }
+
+    #[test]
+    fn a_value_that_only_the_frame_needs_is_checked_in_place() {
+        for (tag, kind) in [(I32, 11), (F32, 14), (NUMBER, 1), (BOOL, 2)] {
+            // Both variables take the value from its slot.
+            let p = program(vec![V { opcode: 70, a: 3, b: 2, c: kind }, V { opcode: 39, a: 1, b: 3, c: 0 },
+                V { opcode: 39, a: 0, b: 3, c: 0 }, Operation::Return { register: 2 }], &[UNTYPED, UNTYPED, UNTYPED, tag]);
+            let ir = emitted(&p, 4);
+            let read = ir.split_once("unbox_read_1:").expect(&ir).1.split_once("unbox_call_1:").unwrap().0;
+            assert!(read.contains("%copy_1_to = getelementptr %uvm_slot, ptr %copy_1_slot, i32 3\n"), "{read}");
+            assert!(read.contains(&format!("store i8 {}, ptr %copy_1_to, align 4\n", kind.min(6))), "{read}");
+            assert_eq!(ir.matches("@uvm_aot_unbox").count(), 1, "{ir}");
         }
     }
 

@@ -85,7 +85,9 @@ test('immediate async arithmetic keeps the await boundary and escaping promises 
 	assert.equal(count('hot', OP.AWAIT), 1);
 	assert.equal(count('later', OP.ASYNC_CALL), 1);
 	assert.equal(count('later', OP.AWAIT), 2);
-	assert.equal(count('guarded', OP.ASYNC_CALL), 1);
+	// A division by zero ends the program at the same place in both forms.
+	assert.equal(count('guarded', OP.ASYNC_CALL), 0);
+	assert.equal(count('guarded', OP.AWAIT), 1);
 });
 
 test('private multi-statement async leaves inline immediate results and retain caller awaits', () => {

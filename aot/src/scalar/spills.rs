@@ -178,7 +178,7 @@ pub(super) fn permanent(f: &Function, kinds: &[Kind], r: usize) -> bool {
 
 /// The one tag of every value that the frame slot of `r` holds, if the slot
 /// can hold only scalars and no native local has a newer value.
-fn frame_scalar(f: &Function, kinds: &[Kind], r: usize) -> Option<u8> {
+pub(super) fn frame_scalar(f: &Function, kinds: &[Kind], r: usize) -> Option<u8> {
     if r < f.arity || kinds[r].native() { return None; }
     f.verified_tags.get(r).copied().flatten().filter(|&tag| tag != 3)
 }
@@ -190,6 +190,14 @@ pub(super) fn copy_slot(
     layout: uvm_runtime::kernel::layout::Layout10,
 ) -> bool {
     let Some(tag) = frame_scalar(f, kinds, to).filter(|&tag| frame_scalar(f, kinds, from) == Some(tag)) else { return false };
+    copy_scalar(out, (to, from), tag, pc, layout);
+    true
+}
+
+/// The slot `from` holds a scalar with this tag, and `to` holds only such.
+pub(super) fn copy_scalar(
+    out: &mut String, (to, from): (usize, usize), tag: u8, pc: usize, layout: uvm_runtime::kernel::layout::Layout10,
+) {
     let frame = super::strings::slot(out, &format!("copy_{pc}"), 0, layout.pointer_bytes == 4);
     let (tag, fields) = match tag {
         1 => (layout.tag_number, vec![(layout.number_offset, "i64", 4)]),
@@ -207,7 +215,6 @@ pub(super) fn copy_slot(
   store {ty} %copy_{pc}_value_{offset}, ptr %copy_{pc}_to_{offset}, align {align}").unwrap();
     }
     writeln!(out, "  store i8 {tag}, ptr %copy_{pc}_to, align 4").unwrap();
-    true
 }
 
 /// The value of a Boolean slot of the frame as an i1.

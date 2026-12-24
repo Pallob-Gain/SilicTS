@@ -707,6 +707,7 @@ fn check_fixed_image(
         .map(|(id, function)| FixedFunction {
             instructions: function.code.len() as u32,
             suspensions: Box::leak(package.aot_suspensions(id).into()),
+            owners: &[],
             handlers: &[],
             catches: &[],
         })

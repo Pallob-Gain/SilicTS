@@ -95,6 +95,7 @@ fn descriptor(bytes: &[u8]) -> Result<&'static aot::FixedExecution> {
                 instructions: function.code.len() as u32,
                 handlers: Box::leak(function.handlers.clone().into_boxed_slice()),
                 suspensions: Box::leak(checked.aot_suspensions(id).into()),
+                owners: &[],
                 catches: Box::leak(catches.into_boxed_slice()),
             }
         })
@@ -537,6 +538,7 @@ fn fixed_image_parsing_stays_bounded_without_checksum_passes() {
                     instructions: function.code.len() as u32,
                     handlers: &[],
                     suspensions: &[],
+                    owners: &[],
                     catches: &[],
                 })
                 .collect::<Vec<_>>()
@@ -559,6 +561,7 @@ fn fixed_image_parsing_stays_bounded_without_checksum_passes() {
                     instructions: function.instructions + 1,
                     handlers: function.handlers,
                     suspensions: function.suspensions,
+                    owners: function.owners,
                     catches: function.catches,
                 })
                 .collect::<Vec<_>>()
@@ -787,6 +790,7 @@ fn fixed_exception_segments_preserve_nested_boundaries_and_unprotected_gaps() {
         instructions: 20,
         handlers: &HANDLERS,
         suspensions: &[],
+        owners: &[],
         catches: &CATCHES,
     };
     fixed.validate(20, 3).unwrap();
@@ -1040,6 +1044,7 @@ fn fixed_exception_metadata_rejects_overlaps_bad_indices_and_bounds() {
             instructions: 10,
             handlers: &HANDLERS,
             suspensions: &[],
+            owners: &[],
             catches: Box::leak(catches.into_boxed_slice()),
         };
         assert!(metadata.validate(10, 1).is_err());

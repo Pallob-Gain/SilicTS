@@ -1998,6 +1998,8 @@ struct AwaitRelease {
     keep_roots: bool,
     scan_end: Option<usize>,
     window: Option<(usize, usize)>,
+    // The last operand of the await when only a list covers the owners.
+    owners: Option<usize>,
 }
 
 // A mixed function can alternate between two scalar sites even when
@@ -2085,12 +2087,21 @@ fn private_async_call(f: &Function, pc: usize, result: usize) -> bool {
 }
 
 fn await_releases(f: &Function) -> Vec<AwaitRelease> {
+    await_release_plan(f).0
+}
+
+/// The lists that `AWAIT_READY_OWNERS` sites of this function select.
+pub(crate) fn await_owners(f: &Function) -> Vec<u8> {
+    await_release_plan(f).1
+}
+
+fn await_release_plan(f: &Function) -> (Vec<AwaitRelease>, Vec<u8>) {
     if !f.is_async || f.is_generator || f.rest_index.is_some()
         || f.verified_tags.len() != f.registers || !f.handlers.is_empty()
         || f.blocks.iter().any(|b| b.catch.is_some())
-    { return Vec::new(); }
-    let Some(entries) = crate::suspension_entries(f, true) else { return Vec::new(); };
-    let mut plan = vec![AwaitRelease::default(); f.blocks.len()];
+    { return Default::default(); }
+    let Some(entries) = crate::suspension_entries(f, true) else { return Default::default(); };
+    let (mut plan, mut lists) = (vec![AwaitRelease::default(); f.blocks.len()], Vec::<u8>::new());
     for block in &f.blocks {
         let Operation::Value { opcode: 42, a, b, .. } = block.operation else { continue };
         let pc = block.pc;
@@ -2103,12 +2114,12 @@ fn await_releases(f: &Function) -> Vec<AwaitRelease> {
         // only possible owners, in the original release order. Wide windows
         // use the full fixed table. Never apply this reduction to a queued
         // task, whose saved slots must also preserve the exact holes.
-        let mut owners = rows.iter().take_while(|row| row.pc as usize == pc)
+        let owners = rows.iter().take_while(|row| row.pc as usize == pc)
             .flat_map(|row| {
                 let possible = row.dead & entries[pc][row.first as usize / 32];
                 (0..32).filter_map(move |i| (possible & (1 << i) != 0).then_some(row.first as usize + i))
-            }).peekable();
-        let first = owners.peek().copied();
+            }).collect::<Vec<_>>();
+        let first = owners.first().copied();
         plan[pc].keep_roots = first.is_none() && verified_kind(f, b).is_some_and(Kind::native)
             && entries[pc][a / 32] & (1 << (a % 32)) == 0;
         // Only a successful discard overwrites a with Undefined. The
@@ -2126,7 +2137,7 @@ fn await_releases(f: &Function) -> Vec<AwaitRelease> {
         let first = first.unwrap_or(0);
         let mut packed = b | (first << 8);
         let mut mask = uvm_runtime::aot::AWAIT_READY_WINDOW;
-        if owners.all(|slot| {
+        if owners.iter().all(|slot| {
             match slot.checked_sub(first) {
                 Some(i @ 0..=30) => mask |= 1 << (30 - i),
                 Some(i @ 31..=46) => packed |= 1 << (62 - i),
@@ -2135,9 +2146,20 @@ fn await_releases(f: &Function) -> Vec<AwaitRelease> {
             true
         }) {
             plan[pc].window = Some((packed, mask));
+            continue;
         }
+        // Owners that are far apart. A list costs one step per owner and the
+        // full table one step per dead slot. Equal lists share their bytes.
+        let dead: usize = rows.iter().take_while(|row| row.pc as usize == pc)
+            .map(|row| row.dead.count_ones() as usize).sum();
+        let list = owners.iter().map(|&slot| slot as u8).collect::<Vec<_>>();
+        if list.len() >= dead || list.len() > 255 { continue; }
+        let start = lists.windows(list.len()).position(|other| other == list).unwrap_or(lists.len());
+        if start > 0xffff { continue; }
+        if start == lists.len() { lists.extend(&list); }
+        plan[pc].owners = Some(uvm_runtime::aot::AWAIT_READY_OWNERS | list.len() << 16 | start);
     }
-    plan
+    (plan, lists)
 }
 
 /// On a loop back edge a scalar await can often resume without changing
@@ -5394,13 +5416,16 @@ class_ready_{pc}:
                 }
                 let delivered = produces_index(pc, opcode, a, b)
                     || (matches!(opcode, 60 | 70) && needs_copy(pc, a) && produces(analysis.kinds[a]));
-                if delivered {
-                    if let Some((layout, uses)) = checked_slots.as_ref().filter(|_| opcode == 70) {
-                        let needed = restored(a) || uses.as_ref().is_none_or(|uses| uses.needs(pc + 1, a));
-                        if unboxed::direct(function, analysis, b, a, needed) {
-                            unboxed::emit(out, function, analysis, pc, b, a, needed, *layout, &next);
-                        }
+                if let Some((layout, uses)) = checked_slots.as_ref().filter(|_| opcode == 70) {
+                    // A result without a native reader goes to the frame only.
+                    let needed = !delivered || restored(a) || uses.as_ref().is_none_or(|uses| uses.needs(pc + 1, a));
+                    if unboxed::direct(function, analysis, b, a, needed) {
+                        unboxed::emit(out, function, analysis, pc, b, a, needed, *layout, &next);
+                    } else {
+                        unboxed::copy(out, function, analysis, pc, (a, b), *layout, &next);
                     }
+                }
+                if delivered {
                     let name = match opcode {
                         60 => "primitive_scalar",
                         70 => "unbox_scalar",
@@ -5459,7 +5484,7 @@ class_ready_{pc}:
                     let b = b | if private { uvm_runtime::aot::PRIVATE_ASYNC_CALL } else { 0 }
                         | if plain { uvm_runtime::aot::PLAIN_ASYNC_CALL } else { 0 };
                     let (b, c) = if opcode == 42 && c == 0 {
-                        await_releases.get(pc).and_then(|p| p.window).unwrap_or((b, c))
+                        await_releases.get(pc).map_or((b, c), |p| p.window.unwrap_or((b, p.owners.unwrap_or(c))))
                     } else { (b, c) };
                     staged.skip_repeat(out, pc, &next, pinned);
                     dense_lookups.reuse_receiver(out, pc, &next);
@@ -8447,7 +8472,20 @@ mod tests {
         f.verified_tags[52] = None;
         assert_eq!(await_releases(&f)[0].window, None);
         assert_eq!(await_releases(&f)[0].discard_operands(2, 5), (2, 5));
+        // The runtime then reads the owners from a list of the function.
+        let list = uvm_runtime::aot::AWAIT_READY_OWNERS | 5 << 16;
+        assert_eq!(await_releases(&f)[0].owners, Some(list));
+        assert_eq!(await_owners(&f), [5, 35, 36, 51, 52]);
+        let mut twice = f.clone();
+        twice.blocks.insert(1, Block { pc: 1, ..f.blocks[0].clone() });
+        twice.blocks[2].pc = 2;
+        twice.suspensions.extend(f.suspensions.iter().map(|row| SuspendMask { pc: 1, ..*row }));
+        // The first await leaves only its own result for the second one.
+        twice.verified_tags[2] = None;
+        assert_eq!(await_owners(&twice), [2, 5, 35, 36, 51, 52]);
+        assert_eq!(await_releases(&twice)[1].owners, None);
         f.suspensions[1].dead = 0;
+        assert_eq!(await_releases(&f)[0].owners, None);
         assert_eq!(await_releases(&f)[0].window, Some((5 | (5 << 8), AWAIT_READY_WINDOW | (1 << 30))));
         f.blocks[0].catch = Some(CatchTarget { block: 1, register: 2 });
         assert!(await_releases(&f).is_empty());

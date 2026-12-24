@@ -203,3 +203,42 @@ main();
 	const views = [...ir.matchAll(/call ptr @uvm_aot_record_view\(ptr %ctx, i32 \d+, i32 (\d+)\)/g)];
 	assert.ok(views.filter(([, layout]) => layout & 1 << 24).length >= 5);
 }));
+
+test('an async function with scalar work only runs like an ordinary scalar function', { timeout: 420000 }, t => compareTyped(t, `
+let calls = 0;
+function clamp(x: i32, hi: i32): i32 { if (x < 0) return 0; return x > hi ? hi : x; }
+function twice(x: i32): i32 { return clamp(x * 2, 40); }
+function loud(x: i32): i32 { calls++; return x; }
+function deep(n: i32): i32 { return n < 1 ? 0 : deep(n - 1) + 1; }
+async function viaCall(x: i32): Promise<i32> { return twice(x) + clamp(x, 3) % 5; }
+async function odd(x: i32): Promise<boolean> { return x % 2 !== 0; }
+async function ratio(a: f64, b: f64): Promise<f64> { return a / b + Math.sqrt(a); }
+async function toByte(x: f64): Promise<u8> { return Math.trunc(x); }
+async function viaLoud(x: i32): Promise<i32> { return loud(x) + 1; }
+async function viaDeep(n: i32): Promise<i32> { return deep(n); }
+const order: string[] = [];
+async function watch(): Promise<void> { for (let i = 0; i < 4; i++) { order.push('w' + i); await 0; } }
+async function main(): Promise<void> {
+	const other = watch();
+	let s = 0, r = 0.0, b = 0;
+	for (let i = 0; i < 9; i++) {
+		s += await viaCall(i);
+		if (await odd(i)) s += 100;
+		r += await ratio(i, i + 1);
+		b += await toByte(i * 20.7);
+		s += await viaLoud(i) + await viaDeep(i);
+		if (i < 2) order.push('m' + i);
+	}
+	await other;
+	console.log(s, r, b, calls, order.join());
+}
+await main();`, ['574 22.47703227206747 741 9 w0,w1,w2,w3,m0,m1'], ir => {
+	// Only the calls with an effect and the recursion keep the async form.
+	const targets = new Set([...ir.matchAll(/@uvm_aot_async_call\(ptr %ctx, i32 \d+, i32 (\d+),/g)].map(match => match[1] % 2 ** 30));
+	assert.equal(targets.size, 4);
+}));
+
+test('a division by zero in an async function still ends the program there', { timeout: 420000 }, t => compareTyped(t, `
+async function part(a: i32, b: i32): Promise<i32> { return a % b; }
+for (let i = 3; i >= 0; i--) { try { console.log(await part(7, i)); } catch (e) { console.log('caught'); } }`,
+['1', '1', '0'], () => {}, 'primitive integer division by zero'));

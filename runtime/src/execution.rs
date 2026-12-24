@@ -971,8 +971,11 @@ impl Machine<'_> {
         }
         // The caller's own position in a loop of awaits is still valid.
         let (resume, admitted) = (self.resume, self.repeat_admitted);
-        let status = self.prepare_call(callee, a, c);
-        if status != OK { return status; }
+        // Nothing has moved when the frame or its texts do not fit. The general
+        // path then fails at the same instruction as the interpreter.
+        if self.push_frame(callee, a, c).is_err() {
+            return self.perform::<41>(a, b & !aot::PLAIN_ASYNC_CALL, aot::plain_window(c));
+        }
         let context = (self as *mut Machine<'_>).cast::<Context>();
         // As in run_current: the body only reaches this owner through ctx.
         let status = unsafe { body(context) };

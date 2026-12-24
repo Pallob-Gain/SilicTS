@@ -1206,6 +1206,24 @@ impl Machine<'_> {
         }
     }
 
+    // The compiler listed the owners among the dead slots when they are few
+    // but far apart. The order is the drop order of the full mask.
+    #[inline]
+    fn release_await_owners(&mut self, pc: usize, mode: usize) {
+        let function = &self.functions[self.function_id];
+        let list = if mode & aot::AWAIT_READY_OWNERS != 0 {
+            let start = mode & 0xffff;
+            function.fixed.and_then(|metadata| metadata.owners.get(start..start + (mode >> 16 & 255)))
+        } else { None };
+        let Some(list) = list else {
+            return function.release_at_suspension(pc, &mut self.registers);
+        };
+        for &slot in list {
+            let entry = &mut self.registers[slot as usize];
+            if entry.is_some() { *entry = None; }
+        }
+    }
+
     // Native entry to opcode 42. One collector test serves the whole
     // operation unless the owner allocates or waits in between.
     #[inline(always)]
@@ -1526,7 +1544,7 @@ impl Machine<'_> {
             self.release_await_window(first, (mask as u32) << 1);
             self.release_await_window(first + 31, window as u32 & 0xffff0000);
         } else {
-            self.functions[self.function_id].release_at_suspension(pc, &mut self.registers);
+            self.release_await_owners(pc, mask);
         }
         self.registers[destination] = Some(value);
         if self.invocation.register_strings != 0 {
@@ -1704,6 +1722,8 @@ impl Machine<'_> {
         // all private bits before detaching a genuine suspended frame.
         let (b, c) = if OPCODE == 42 && c & aot::AWAIT_READY_WINDOW != 0 {
             (b & 255, 0)
+        } else if OPCODE == 42 && c & aot::AWAIT_READY_OWNERS != 0 {
+            (b, 0)
         } else { (b, c) };
         let operation = if OPCODE == 42 {
             if self.native.asynchronous.has_private_call() && self.park_dense_pair(a, b) {
@@ -2650,6 +2670,61 @@ fn discard_window_only_clears_owners_after_admission() {
     poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
     assert!(matches!(async_state::settlement(&completion),
         async_state::Settlement::Fulfilled(Value::String(value)) if value.as_str() == "live"));
+}
+
+#[cfg(test)]
+#[test]
+fn owner_list_clears_the_listed_slots_and_a_queued_await_clears_the_full_mask() {
+    use crate::tests::{function, instruction};
+    static MASKS: &[aot::SuspendMask] = &[
+        aot::SuspendMask { pc: 1, first: 0, dead: 1 << 3 | 1 << 4 },
+        aot::SuspendMask { pc: 1, first: 32, dead: 1 << 1 | 1 << 2 | 1 << 27 },
+    ];
+    static LISTED: aot::FixedFunction = aot::FixedFunction {
+        instructions: 3, handlers: &[], catches: &[], suspensions: MASKS, owners: &[9, 3, 33, 34, 59],
+    };
+    const _: () = assert!(LISTED.valid_suspensions(60) && !LISTED.valid_suspensions(59));
+    unsafe extern "C" fn entry(ctx: *mut Context) -> i32 {
+        use crate::aot::*;
+        let list = AWAIT_READY_OWNERS as u32 | 4 << 16 | 1;
+        if uvm_aot_resume_pc(ctx) == 0 {
+            // The initial call queues itself. No slot of the list is dead here.
+            if uvm_aot_tick(ctx, 0, 0) != OK { return TRAP; }
+            return uvm_aot_await(ctx, 2, 0, list);
+        }
+        if uvm_aot_tick(ctx, 0, 1) != OK || uvm_aot_await(ctx, 2, 0, list) != OK { return TRAP; }
+        let m = &*ctx.cast::<Machine<'_>>();
+        let listed = m.functions[0].fixed.is_some();
+        if m.registers[4].is_some() != listed || m.invocation.register_strings != if listed { 4 + 3 } else { 4 }
+            || [3, 33, 34, 59].iter().any(|&i| m.registers[i].is_some())
+            || !matches!(m.registers[2], Some(Value::Bool(true)))
+        { return TRAP; }
+        uvm_aot_return(ctx, 1)
+    }
+    for fixed in [None, Some(&LISTED)] {
+        let mut f = function(vec![
+            instruction(42, 2, 0, 0), instruction(42, 2, 0, 0), instruction(16, 1, 0, 0),
+        ], 60);
+        f.arity = 60;
+        f.is_async = true;
+        f.suspension_masks = MASKS.into();
+        f.fixed = fixed;
+        let mut package = crate::tests::fixture();
+        package.functions = vec![f];
+        let abi = unsafe { CompiledProgram::new(0, vec![entry]) };
+        let mut native = NativeState::default();
+        let mut metrics = Metrics::default();
+        let mut inputs = vec![Value::Bool(true); 60];
+        inputs[1] = Value::String("live".into());
+        inputs[4] = Value::String("own".into());
+        for i in [3, 33, 34, 59] { inputs[i] = Value::String("old".into()); }
+        execute_arguments(&package.functions, 0, &inputs, &[], &[], &mut [], &mut [], 0,
+            &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi)).unwrap();
+        let completion = native.asynchronous.tasks[0].completion.clone();
+        poll(&package, &mut [], &mut [], 0, &mut metrics, &mut 0, &mut native, Some(&abi)).unwrap();
+        assert!(matches!(async_state::settlement(&completion),
+            async_state::Settlement::Fulfilled(Value::String(value)) if value.as_str() == "live"));
+    }
 }
 
 #[cfg(test)]

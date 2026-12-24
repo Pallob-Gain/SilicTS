@@ -296,7 +296,7 @@ pub struct Function {
 /// Version 4 links the immutable matcher programs and omits their wire payloads.
 /// Version 5 aligns and embeds complete immortal UTF-8 records.
 /// Version 6 omits host-validated board capability and driver metadata.
-pub const FIXED_EXECUTION_VERSION: u32 = 6;
+pub const FIXED_EXECUTION_VERSION: u32 = 7;
 
 #[cfg(any(not(target_os = "espidf"), feature = "regexp"))]
 pub use super::regexp::{FixedRegExp, Instruction as FixedRegExpOp};
@@ -465,6 +465,8 @@ pub struct SuspendMask {
 pub struct FixedFunction {
     pub instructions: u32,
     pub suspensions: &'static [SuspendMask],
+    /// The register lists of the `AWAIT_READY_OWNERS` sites.
+    pub owners: &'static [u8],
     pub handlers: &'static [Handler],
     pub catches: &'static [FixedCatch],
 }
@@ -546,6 +548,13 @@ impl FixedFunction {
                 if row.pc < prev.pc || (row.pc == prev.pc && (row.first as usize) < end) {
                     return false;
                 }
+            }
+            i += 1;
+        }
+        i = 0;
+        while i < self.owners.len() {
+            if self.owners[i] as usize >= registers {
+                return false;
             }
             i += 1;
         }
@@ -2779,6 +2788,10 @@ pub const AWAIT_READY_PAIR: usize = 1 << 16;
 /// c[30:0] and b[31:16] are a most-significant-first mask starting at
 /// b[15:8]. b[7:0] remains the operand. A queued job uses the full mask.
 pub const AWAIT_READY_WINDOW: usize = 1 << 31;
+/// As WINDOW, for owners that no single window covers. c[15:0] is the start
+/// and c[23:16] the length of their ordered list in `FixedFunction::owners`.
+/// b is the operand. Without that table the full mask applies.
+pub const AWAIT_READY_OWNERS: usize = 1 << 29;
 /// Reuse a proven scalar continuation at the same await site.
 /// # Safety
 /// See the module's native execution contract.

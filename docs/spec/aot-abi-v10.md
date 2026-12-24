@@ -34,13 +34,13 @@ register use and unproven inputs retain checked operations.
 
 ## Fixed strings and invocation
 
-SFXI v6 omits the board capability table, driver hashes and validation limits.
+SFXI v7 omits the board capability table, driver hashes and validation limits.
 The host checks this policy in the full UVM40 package before deriving the
 fixed image. The device keeps the selected buses, pins, touch connection,
 orientation, display, storage and audio settings. Rebuild the fixed image
 and its registration together. The public package format is unchanged.
 
-The SFXI v6 image aligns each string record on a four-byte boundary after
+The SFXI v7 image aligns each string record on a four-byte boundary after
 its tag. One read-only allocation owns both the header and UTF-8 bytes. Const
 evaluation validates the length, UTF-8, UTF-16 count, hash and immortal header
 before placing its address in a typed constant slot. The checked package loader
@@ -554,8 +554,8 @@ worker can enter keeps the helper, which traps there.
 `UNBOX` compares the tag of an untyped register with one kind. Fixed code does
 this inline: it loads the tag, for a primitive also its kind, and then the
 payload. It writes the destination slot only if an operation can read the value
-there, and only if that slot never owns a reference. In every other case, and
-for a value of another kind, it calls `uvm_aot_unbox_scalar`. That helper
+there, and only if that slot never owns a reference. If no native code reads the
+value, it goes from one slot to the other. In every other case, and for a value of another kind, it calls `uvm_aot_unbox_scalar`. That helper
 reports the trap at the same position. A body with a mixed read that can
 continue in its strict copy always uses the helper.
 
@@ -1158,7 +1158,8 @@ body cannot wait. It runs in an ordinary frame, with the argument window that a
 direct call lends, and no scheduler state is made for it. Its return or its
 uncaught throw settles the Promise. The order of all jobs stays the same, because
 the caller's `AWAIT` still takes its turn. A body with an `AWAIT` receives its own
-arguments, since it can outlive the call.
+arguments, since it can outlive the call. If the frame or its texts do not fit,
+nothing has moved, and the call fails as in the interpreter.
 
 An async body starts one frame below its caller. When it continues after a wait,
 it stands at depth 1, or at depth 2 during the turn of its caller. The host
@@ -1173,9 +1174,14 @@ flag against the registered function. This flag is valid only for a scalar
 body that cannot suspend or reject. A synchronous native caller cannot
 select that body as an ordinary scalar-returning function. The async entry
 reserves the completion slot before the adapter runs and settles it once.
-Escaping promises retain their identity. An immediately awaited pure
-expression can be lowered by the source compiler before registration.
-The caller still executes `AWAIT` with the private slot and ordering charge.
+Escaping promises retain their identity.
+
+The compiler gives a body with scalar work only the ordinary convention before
+registration. Such a body holds arithmetic, conversions, branches and calls of
+functions with the same property, so it cannot throw. A trap ends the program at
+the same instruction in both conventions. Every call of the body must be awaited
+at once with proven argument kinds. The caller still executes `AWAIT` with the
+private slot and ordering charge.
 
 A nested callee can execute in a suffix of the caller's register arena.
 On suspension only the child suffix moves to the scheduler. Publish the
@@ -1365,6 +1371,12 @@ direct storage after release and assignment of Undefined. Compute the
 bound from the union of possible incoming roots minus the dead set and
 the overwritten result. An empty mask has both fields clear. Releases
 that use the second word retain the ordinary format and full scan.
+If the owners do not fit in one window, bit 29 of `b` (`AWAIT_READY_OWNERS`)
+selects a list instead. Bits 15-0 of `c` give its start and bits 23-16 its length
+in the `owners` table of the function descriptor. The table holds ascending slot
+numbers, and attachment checks each against the number of registers. As with a
+window, only the ready continuation uses the list. A real suspension uses the
+original operand and the full physical mask.
 A repeat uses the existing clean backedge proof. On decline the
 generated code spills the original operand and calls mode 0 with the
 original register indices. Rebuild the emitter and runtime together.
