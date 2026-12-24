@@ -335,7 +335,9 @@ test('a static method forwards the outer class binding to a helper default argum
 	const binding = method.slice(0, method.indexOf(relay)).findLast(i => i.dest === relay.start);
 	assert.equal(binding.op, OP.MOVE);
 	assert.notEqual(binding.b, method.find(i => i.op === OP.CELL_GET).b);
-	assert.ok(body('relay').some(i => i.op === OP.CLOSURE && functions[i.b].name === 'check' && i.argc === 1));
+	// The binding, the value and the omitted argument.
+	assert.ok(body('relay').some(i => i.op === OP.CALL && functions[i.b].name === 'check' && i.argc === 3));
+	assert.ok(!body('relay').some(i => i.op === OP.CLOSURE));
 	assert.ok(body('check').some(i => i.op === OP.CELL_GET && i.b === 0));
 });
 
