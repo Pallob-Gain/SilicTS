@@ -45,7 +45,7 @@ a fix pass before it merges into `dev_claude`.
 | `claude/late-fixes`, `claude/ng-checked` | NG3, NG10 | Merged: checked divisions in place, tests of a value after a call (`compiler/narrowing.mjs`), releases of expanded methods |
 | `claude/ng-constructors` | NG4, NG6 | Merged: direct fields for constructed objects across the program |
 | `claude/ng-rules` | N1 | Merged: one stored number type for joined containers, scripts, setters and generic results |
-| `claude/async-bodies` | after NG10 | Async functions run like ordinary functions between two awaits ([log](changes.md#async-functions-at-the-speed-of-ordinary-functions-2026-12-23)) |
+| `claude/async-bodies`, `claude/try-parity` | after NG10 | Merged: async functions run like ordinary functions between two awaits, also inside `try` blocks ([log](changes.md#async-functions-at-the-speed-of-ordinary-functions-2026-12-23)) |
 | `claude/growth-candidate`, `claude/growth-control` | NG2 | Measurement only: table growth on and off. Never merge them |
 
 **Ordinary code was slow.** The pinned suites keep every list and object inside one
@@ -87,7 +87,11 @@ None of these blocks a stage. Each is a task of its own.
 - **Slower paths.** A class with `#private` members, or with a constructor that
   does more than set fields, uses the ordinary property access. Each `new` with
   direct fields repeats the construction inline, about 1 KB of package per site
-  for a large class.
+  for a large class. A field that methods write and nothing reads puts all fields of
+  its class on the ordinary path. A call of a function that writes a variable of its
+  module costs about 1,500 cycles. An optional getter read with a default inside a
+  `try` block, and a loop in a `finally` block that `continue` or `break` also
+  leaves, can take the slower path.
 - **Limit.** A program can hold at most 1,024 ordinary containers and 256 pending
   Promises at a time.
 - **Async.** Containers that pass through `Promise.all`, `.then` or a list of
