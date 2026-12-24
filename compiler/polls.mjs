@@ -1,6 +1,6 @@
 // SilicTS checkpoint placement. Project license not selected.
 import { OP } from './opcodes.mjs';
-import { splitErrorExits } from './error-exits.mjs';
+import { splitReleases } from './error-exits.mjs';
 
 const MAX_UNPOLLED = 256;
 const branch = opcode => opcode === OP.JUMP || opcode === OP.JUMP_FALSE;
@@ -73,7 +73,7 @@ export function insertPolls(compiler) {
 	const handlers = compiler.functions.map(() => []);
 	for (const handler of compiler.handlers ?? []) handlers[handler.function].push(handler);
 	for (const fn of compiler.functions) {
-		splitErrorExits(compiler, fn, handlers[fn.id]);
+		splitReleases(compiler, fn, handlers[fn.id]);
 		insertFunctionPolls(compiler, fn, handlers[fn.id]);
 	}
 }

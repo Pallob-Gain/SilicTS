@@ -1,5 +1,6 @@
 // SilicTS releases at the end of error paths and before loops, build host only. Project license not selected.
 use super::liveness::{definitions, difference, through, union, Proof, EMPTY};
+use crate::gc_proof::components;
 use crate::{can_throw, set_bit, successors, Function, Registers};
 
 /// The successors of an instruction that completes. An error takes the others.
@@ -49,94 +50,93 @@ fn held(f: &Function, proof: &Proof, releases: &[Registers], errors: bool) -> Ve
     before
 }
 
-/// Whether an instruction can run again without an error between.
-fn repeats(f: &Function, pc: usize) -> bool {
-    let mut seen = vec![false; f.code.len()];
-    let mut work = vec![pc];
-    while let Some(at) = work.pop() {
-        for next in normal(f, at).into_iter().flatten() {
-            if next == pc {
-                return true;
-            }
-            if !std::mem::replace(&mut seen[next], true) {
-                work.push(next);
-            }
+/// Whether each instruction lies on a cycle of the given edges, and its
+/// component in the graph.
+fn cycles(edges: &[Vec<usize>]) -> (Vec<bool>, Vec<usize>) {
+    let component = components(edges);
+    let mut cyclic = vec![false; edges.len()];
+    for (pc, next) in edges.iter().enumerate() {
+        if next.iter().any(|&next| component[next] == component[pc]) {
+            cyclic[component[pc]] = true;
         }
     }
-    false
+    (component.iter().map(|&c| cyclic[c]).collect(), component)
 }
 
-/// The loops that contain an await, the largest first.
-fn waiting_loops(f: &Function, reached: impl Fn(usize) -> bool) -> Vec<(usize, Vec<bool>)> {
-    let mut sources = vec![Vec::new(); f.code.len()];
-    for pc in (0..f.code.len()).filter(|&pc| reached(pc)) {
-        for next in successors(f, pc).into_iter().flatten() {
-            sources[next].push(pc);
-        }
+/// The instruction before the entry of a loop that can release these values
+/// once. A loop over a table without an iterator needs its creation free.
+fn entry(f: &Function, proof: &Proof, edges: &[Vec<usize>], pc: usize, dead: Registers) -> Option<(usize, Registers)> {
+    if f.code[pc].opcode != 55 || f.code[pc].b != 173 {
+        return Some((pc, dead));
     }
-    let mut loops = Vec::new();
-    for head in 0..f.code.len() {
-        if !sources[head].iter().any(|&pc| pc > head) {
-            continue;
-        }
-        let mut after = vec![false; f.code.len()];
-        let mut work = vec![head];
-        while let Some(pc) = work.pop() {
-            for next in successors(f, pc).into_iter().flatten() {
-                if !std::mem::replace(&mut after[next], true) {
-                    work.push(next);
-                }
-            }
-        }
-        // An outer loop also leads to the head, but from the code before it.
-        let mut inside = vec![false; f.code.len()];
-        inside[head] = true;
-        let mut work: Vec<_> = sources[head].iter().copied().filter(|&pc| pc > head && after[pc]).collect();
-        if work.is_empty() {
-            continue;
-        }
-        while let Some(pc) = work.pop() {
-            if !std::mem::replace(&mut inside[pc], true) {
-                work.extend(&sources[pc]);
-            }
-        }
-        if (0..f.code.len()).any(|pc| inside[pc] && f.code[pc].opcode == 42) {
-            loops.push((head, inside));
-        }
-    }
-    loops.sort_by_key(|(_, inside)| std::cmp::Reverse(inside.iter().filter(|&&at| at).count()));
-    loops
+    let before = pc.checked_sub(1).filter(|&at| proof.reachable[at] && f.code[at].opcode != 42)?;
+    let entered = (0..edges.len()).any(|at| at != before && edges[at].contains(&pc));
+    (!entered && successors(f, before) == [Some(pc), None])
+        .then(|| (before, difference(dead, union(proof.before[before], definitions(f, before, 0)))))
 }
 
 /// An await in a loop clears in every pass what the code before the loop left
 /// in dead registers. Release these values once, where the loop is entered.
+/// The compiler gives such an entry a jump of its own if the instruction
+/// before it is part of another loop (`error-exits.mjs`).
 fn release_before_loops(f: &Function, proof: &Proof, masks: &mut [Registers]) -> bool {
-    let mut held_at = held(f, proof, masks, true);
-    let mut changed = false;
-    for (head, inside) in waiting_loops(f, |pc| proof.reachable[pc]) {
-        let mut written = EMPTY;
-        for pc in (0..f.code.len()).filter(|&pc| inside[pc]) {
-            for (edge, _) in successors(f, pc).into_iter().enumerate().filter(|(_, next)| next.is_some()) {
-                written = union(written, definitions(f, pc, edge));
-            }
+    let count = f.code.len();
+    let all: Vec<Vec<usize>> = (0..count)
+        .map(|pc| if proof.reachable[pc] { successors(f, pc).into_iter().flatten().collect() } else { Vec::new() })
+        .collect();
+    let held_at = held(f, proof, masks, true);
+    let mut added = vec![EMPTY; count];
+    let mut edges = all.clone();
+    // Each round finds the loops of one depth, then opens them at their
+    // heads. What is still a cycle lies inside of them.
+    loop {
+        let (cyclic, component) = cycles(&edges);
+        if !cyclic.contains(&true) {
+            break;
         }
-        let mut added = false;
-        for pc in 0..f.code.len() {
-            let Some(left) = held_at[pc] else { continue };
-            if inside[pc] || f.code[pc].opcode == 42 || !normal(f, pc).contains(&Some(head)) {
+        let mut waits = vec![false; count];
+        let mut written = vec![EMPTY; count];
+        let mut heads = vec![false; count];
+        heads[0] = true;
+        for pc in 0..count {
+            let own = component[pc];
+            for &next in &all[pc] {
+                heads[next] |= component[next] != own;
+            }
+            if !cyclic[pc] {
                 continue;
             }
-            let kept = union(union(proof.before[pc], definitions(f, pc, 0)), union(written, masks[pc]));
-            let dead = difference(left, kept);
-            if dead != EMPTY {
-                masks[pc] = union(masks[pc], dead);
-                added = true;
+            waits[own] |= f.code[pc].opcode == 42;
+            for (edge, _) in successors(f, pc).into_iter().enumerate().filter(|(_, next)| next.is_some()) {
+                written[own] = union(written[own], definitions(f, pc, edge));
             }
         }
-        if added {
-            held_at = held(f, proof, masks, true);
-            changed = true;
+        for pc in 0..count {
+            let Some(left) = held_at[pc].filter(|_| !cyclic[pc] && f.code[pc].opcode != 42) else { continue };
+            for next in normal(f, pc).into_iter().flatten().filter(|&next| cyclic[next] && waits[component[next]]) {
+                let kept = union(proof.before[pc], definitions(f, pc, 0));
+                let dead = difference(left, union(union(kept, masks[pc]), written[component[next]]));
+                if let Some((at, dead)) = entry(f, proof, &all, pc, dead) {
+                    added[at] = union(added[at], dead);
+                }
+            }
         }
+        for (pc, next) in edges.iter_mut().enumerate() {
+            next.retain(|&next| component[next] != component[pc] || !heads[next]);
+        }
+    }
+    if added.iter().all(|mask| *mask == EMPTY) {
+        return false;
+    }
+    // An outer loop or an earlier one can already have released a value.
+    let both: Vec<_> = masks.iter().zip(&added).map(|(&mask, &more)| union(mask, more)).collect();
+    let left = held(f, proof, &both, true);
+    let mut changed = false;
+    for pc in 0..count {
+        let held = left[pc].unwrap_or(EMPTY);
+        let more: Registers = std::array::from_fn(|i| added[pc][i] & held[i]);
+        changed |= more != EMPTY;
+        masks[pc] = union(masks[pc], more);
     }
     changed
 }
@@ -162,6 +162,8 @@ impl Function {
         let usual = held(f, &proof, &masks, false);
         let all = held(f, &proof, &masks, true);
         let mut early = Vec::new();
+        let edges: Vec<Vec<usize>> = (0..f.code.len()).map(|pc| normal(f, pc).into_iter().flatten().collect()).collect();
+        let (repeats, _) = cycles(&edges);
         for pc in 0..f.code.len() {
             let (Some(left), None) = (all[pc], usual[pc]) else { continue };
             for next in normal(f, pc).into_iter().flatten() {
@@ -170,7 +172,7 @@ impl Function {
                 let dead = difference(difference(left, kept), union(expected, masks[pc]));
                 // A release in a loop would run in every pass. The compiler gives
                 // the exit of such a loop a jump of its own (`error-exits.mjs`).
-                if dead != EMPTY && !repeats(f, pc) {
+                if dead != EMPTY && !repeats[pc] {
                     early.push((pc, dead));
                 }
             }
@@ -273,6 +275,47 @@ mod tests {
         let mut code = code;
         code[8] = op(3, 5, 5, 0);
         assert_eq!(rows(code, 10), []);
+    }
+
+    #[test]
+    fn a_loop_in_front_of_a_loop_with_an_await_stays_free_of_releases() {
+        // The first loop has no await. Its test leads to the second one, at
+        // `entry` either directly or with a jump of its own.
+        let code = |entry| {
+            vec![
+                op(45, 1, 2, 0),
+                op(65, 0, 0, 0),
+                op(15, 5, 0, entry),
+                op(3, 5, 5, 0),
+                op(14, 0, 0, 1),
+                op(14, 0, 0, 6),
+                op(65, 0, 0, 0),
+                op(15, 5, 0, 10),
+                op(42, 4, 2, 0),
+                op(14, 0, 0, 6),
+                op(16, 5, 0, 0),
+            ]
+        };
+        assert_eq!(rows(code(6), 0), []);
+        assert_eq!(rows(code(5), 0), [(5, 1 << 0 | 1 << 1)]);
+    }
+
+    #[test]
+    fn an_iterator_creation_stays_free_of_releases() {
+        let mut code = vec![
+            op(45, 1, 2, 0),
+            op(3, 5, 5, 0),
+            op(55, 3, 173, 1 << 16 | 2),
+            op(65, 0, 0, 0),
+            op(15, 5, 0, 7),
+            op(42, 4, 3, 0),
+            op(14, 0, 0, 3),
+            op(16, 5, 0, 0),
+        ];
+        assert_eq!(rows(code.clone(), 0), [(1, 1 << 0 | 1 << 1)]);
+        // The instruction before it is no place if a branch can pass it.
+        code[1] = op(15, 5, 0, 2);
+        assert_eq!(rows(code, 0), []);
     }
 
     #[test]

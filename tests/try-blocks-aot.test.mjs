@@ -475,6 +475,52 @@ main();`, [
 	assert.equal(ir.match(/^ng1_pre_\d+:/gm)?.length, 1);
 }));
 
+test('a loop in front of a loop with an await stays free of releases', { timeout: 420000 }, t => compareTyped(t, `
+let n: i32 = 0, text = '', failed: i32 = 0;
+function check(what: string, k: i32): void { if (k % 2 === 1) { failed++; throw new Error(what + k); } }
+async function list(k: i32, values: i32[], left: i32): Promise<i32> {
+	const a = 'late' + k; text = a + a;
+	let s: i32 = 0;
+	for (const v of values) s += v;
+	do { left--; n += await (left & 1); } while (left > 0);
+	return s;
+}
+async function count(k: i32, left: i32): Promise<i32> {
+	const a = 'more' + k; text = a + a;
+	let s: i32 = 0, i: i32 = 0;
+	do { if (i > 50) s -= i; else s += i * 3; i++; } while (i < 100);
+	while (left > 0) { left--; n += await (left & 1); }
+	while (left < 9) { left++; n += await (left & 1); }
+	return s;
+}
+async function rows(k: i32, map: Map<string, i32>): Promise<void> {
+	const a = 'rows' + k; text = a + a;
+	for (const [key, v] of map) n += key.length + await v;
+}
+async function caught(k: i32, left: i32): Promise<void> {
+	const a = 'try' + k; text = a + a;
+	try { check(text, k); } catch { while (left > 0) { left--; n += await (left & 1); } }
+}
+async function first(unused: string, left: i32): Promise<void> { do { left--; n += await (left & 1); } while (left > 0); }
+async function main(): Promise<void> {
+	const map = new Map<string, i32>([['a', 1], ['bc', 2], ['def', 3]]);
+	for (let k: i32 = 0; k < 3; k++) {
+		const s = await list(k, [1, 2, 3, k], 5) + await count(k, 4); await rows(k, map); await caught(k, 6); await first('q' + k, 3);
+		console.log(s, n, text, failed);
+	}
+}
+main();`, [
+	'156 22 try0try0 0', '157 47 try1try1 1', '158 69 try2try2 1',
+], ir => {
+	// The first loops of `list` and `count` run as strips, and the table loop of `rows` keeps its fused step.
+	const functions = ir.split(/^define /m).slice(1), strips = functions.map(body => /^strip_start_/m.test(body));
+	assert.equal(strips.filter(Boolean).length, 2);
+	assert.equal(functions.filter(body => /call [^\n]*@uvm_aot_cursor_row\(/.test(body) && body.includes('@uvm_aot_await(')).length, 1);
+	const [list, first, second, rows, caught, start] = cleared(ir);
+	assert.deepEqual([list, first, second, caught, start], [0, 0, 0, 0, 0]);
+	assert.ok(rows < 7, String(rows));
+}));
+
 test('the copy of a finally block for a return works on native numbers', { timeout: 420000 }, t => compareTyped(t, `
 const map = new Map<i32, i32>([[1, 2], [3, 4]]), log: i32[] = [];
 let n: i32 = 0, failed: i32 = 0;

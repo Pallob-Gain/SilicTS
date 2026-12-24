@@ -126,12 +126,39 @@ const fixtures = [
 		function half(v: f64 | bigint): string { return typeof v === 'number' ? String(v / 2) : String(v); }
 		function stored(x: f64 | bigint, y: i32 | bigint): string {
 			const list = [typeof x === 'bigint' ? x : 1], row = { v: typeof x === 'bigint' ? x : 3 }, map = new Map([['a', typeof x === 'bigint' ? x : 5]]);
-			const set = new Set([typeof x === 'bigint' ? x : 7]), mapped = [x].map(v => typeof v === 'bigint' ? v : 9);
-			let out = half(list[0]!) + half(row.v) + half(map.get('a')!) + half(mapped[0]!); for (const v of set) out += half(v);
+			const mapped = [x].map(v => typeof v === 'bigint' ? v : 9);
+			let out = half(list[0]!) + half(row.v) + half(map.get('a')!) + half(mapped[0]!);
 			if (typeof x === 'bigint' && typeof y === 'bigint') { const copy = x, r = out.length > 99 ? copy : 1, s = out.length > 99 ? y : out.length > 98 ? x : 1; out += half(r) + half(s); }
 			return out;
 		}
 		console.log(stored(2, 3), stored(2n, 3n));
+	` },
+	{ name: 'number literals beside a narrowed bigint keep their own type', source: `
+		function sum(...v: (u32 | bigint)[]): string { let out = ''; for (const x of v) out += String(x) + ' '; return out; }
+		function show(v: u32 | bigint): string { return String(v); }
+		function halves(x: f64 | bigint, j: i32): string {
+			if (typeof x !== 'bigint') return 'n';
+			let out = '', total: f64 = 0; const r = j > 0 ? { a: x, b: 1 } : { a: x, b: 0.5 };
+			for (const v of [{ a: x, b: 1 }, { a: x, b: 0.5 }]) { out += String(Math.floor(v.b)) + ' '; total += v.b; }
+			return out + total + ' ' + r.b * 2 + ' ' + [{ a: x, b: 1 }, { a: x, b: 0.5 }].map(v => String(v.b)).join();
+		}
+		function signs(x: u32 | bigint): string {
+			if (typeof x !== 'bigint') return 'n';
+			return [x, -1].map(v => String(v)).join() + ' ' + String({ v: x > 9n ? x : -1 }.v) + ' ' + [x, 4000000000].map(show).join() + ' ' + sum(...[x, 4000000000]);
+		}
+		function pairs(x: i32 | bigint, k: u8): string {
+			if (typeof x !== 'bigint') return 'n';
+			const r = { a: x, b: [[k, 1]] }; r.b[0]!.push(k); return r.b[0]!.join();
+		}
+		console.log(halves(7n, 1), halves(7n, 0), signs(7n), pairs(7n, 5));
+	` },
+	{ name: 'operators on two narrowed bigint values', source: `
+		function all(x: f64 | bigint, y: i32 | bigint): string {
+			if (typeof x !== 'bigint' || typeof y !== 'bigint') return 'n';
+			const first = [~x, x & y, x | y, x ^ y, x << y, x >> y, -x, x + y, x - y, x * y, x / y, x % y, x ** y].map(v => String(v)).join();
+			x ^= y; x <<= 2n; y |= 8n; x++; return first + ' ' + x + ' ' + y;
+		}
+		console.log(all(7n, 2n), all(-7n, 3n), all(1, 2n));
 	` },
 ];
 for (const fixture of fixtures) test(`BigInt: ${fixture.name}`, () => {

@@ -1,6 +1,7 @@
-// SilicTS exits of code that only an error can enter. Project license not selected.
+// SilicTS jumps that hold the releases of error paths and loop entries. Project license not selected.
 import { OP } from './opcodes.mjs';
 import { replaceCode } from './checked-operands.mjs';
+import { COLLECTION } from './collections.mjs';
 
 /** The instructions that can follow an instruction without an error. */
 function following([op, , , target], pc) {
@@ -20,14 +21,32 @@ function reached(code, from) {
 }
 
 /**
+ * The heads of the loops with an await that get a jump of their own in front
+ * of them. The instruction before a loop can be part of another loop, or use
+ * the values that end there. The creation of an iterator stays next to its
+ * loop: native code can run the two without an iterator.
+ */
+function waitingHeads(code) {
+	const awaits = new Uint32Array(code.length + 1), ends = new Map();
+	for (const [pc, [op, , , target]] of code.entries()) {
+		awaits[pc + 1] = awaits[pc] + (op === OP.AWAIT);
+		if ((op === OP.JUMP || op === OP.JUMP_FALSE) && target <= pc) ends.set(target, pc);
+	}
+	const creates = pc => pc >= 0 && code[pc][0] === OP.VALUE_OP && code[pc][2] === COLLECTION.ITERATOR;
+	return new Set([...ends].filter(([head, end]) => awaits[end + 1] > awaits[head] && !creates(head - 1)).map(([head]) => head));
+}
+
+/**
  * Give every way from code that only an error reaches back to the other code a
  * jump of its own. The values that only the error left in registers end there
  * (`runtime/src/typed/error_paths.rs`). An instruction cannot release a value
- * that it reads itself, and a release in a loop would run in every pass.
+ * that it reads itself, and a release in a loop would run in every pass. For
+ * the same reasons, the entry of a loop with an await gets a jump as well.
  */
-export function splitErrorExits(compiler, fn, handlers) {
-	const code = fn.instructions;
-	if (!handlers.length || !fn.expanded && !code.some(([op]) => op === OP.AWAIT)) return;
+export function splitReleases(compiler, fn, handlers) {
+	const code = fn.instructions, waits = code.some(([op]) => op === OP.AWAIT);
+	if (!waits && !(fn.expanded && handlers.length)) return;
+	const heads = waits ? waitingHeads(code) : new Set();
 	const usual = reached(code, [0]), late = reached(code, handlers.map(handler => handler.catchPC)).map((seen, pc) => seen && !usual[pc]);
 	const ends = pc => [OP.JUMP, OP.RETURN, OP.THROW, OP.PANIC].includes(code[pc][0]);
 	const joins = pc => late[pc] && usual[pc + 1] && !ends(pc), jumps = new Map();
@@ -43,9 +62,14 @@ export function splitErrorExits(compiler, fn, handlers) {
 		}
 		jumps.set(at, [...jumps.get(at) ?? [], code[pc]]);
 	}
-	const next = [], start = new Uint32Array(code.length + 1), exits = [];
+	const next = [], start = new Uint32Array(code.length + 1), exits = [], again = [];
+	const own = pc => start[pc] + heads.has(pc);
 	for (const [pc, instruction] of code.entries()) {
 		start[pc] = next.length;
+		// The passes of the loop go past the jump.
+		if (heads.has(pc)) next.push([OP.JUMP, 0, 0, pc]), again.push([next.at(-1), pc]);
+		const [op, , , target] = instruction;
+		if ((op === OP.JUMP || op === OP.JUMP_FALSE) && target <= pc && heads.has(target)) again.push([instruction, target]);
 		next.push(instruction);
 		if (joins(pc)) next.push([OP.JUMP, 0, 0, pc + 1]);
 		for (const branch of jumps.get(pc) ?? []) {
@@ -55,7 +79,8 @@ export function splitErrorExits(compiler, fn, handlers) {
 	}
 	if (next.length === code.length) return;
 	start[code.length] = next.length;
-	replaceCode(compiler, fn, next, start, handlers, undefined, pc => start[pc]);
+	replaceCode(compiler, fn, next, start, handlers, undefined, own);
 	for (const [branch, at] of exits) branch[3] = at;
-	if (fn.readChecks) fn.readChecks = new Map([...fn.readChecks].map(([pc, rep]) => [start[pc], rep]));
+	for (const [branch, head] of again) branch[3] = own(head);
+	if (fn.readChecks) fn.readChecks = new Map([...fn.readChecks].map(([pc, rep]) => [own(pc), rep]));
 }

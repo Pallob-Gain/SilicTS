@@ -2013,7 +2013,7 @@ impl Effect {
 }
 
 /// Strongly connected components, without recursion.
-fn components(edges: &[Vec<usize>]) -> Vec<usize> {
+pub(crate) fn components(edges: &[Vec<usize>]) -> Vec<usize> {
     const NEW: usize = usize::MAX;
     let mut component = vec![NEW; edges.len()];
     let mut index = vec![NEW; edges.len()];
