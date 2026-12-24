@@ -2788,6 +2788,9 @@ pub const AWAIT_PARK: usize = 6;
 /// DISCARD with an additional verified continuation. Only that resume PC
 /// may reuse its completed release window. Low 16 bits are the resume PC.
 pub const AWAIT_READY_PAIR: usize = 1 << 16;
+/// Added to the mode of a probe that other work may precede since the last
+/// continuation. The same resume PC then proves nothing about the frame.
+pub const AWAIT_READY_FRESH: usize = 1 << 28;
 /// An ordinary fully spilled await with an immediate-only cleanup window.
 /// c[30:0] and b[31:16] are a most-significant-first mask starting at
 /// b[15:8]. b[7:0] remains the operand. A queued job uses the full mask.
@@ -2814,7 +2817,8 @@ pub unsafe extern "C" fn uvm_aot_await(ctx: *mut Context, a: u32, b: u32, c: u32
         let status = await_general(&mut m, a, b, c);
         #[cfg(feature = "profiling")]
         if let Some(sample) = sample {
-            let mode = if c >> 16 == 1 { AWAIT_READY_DISCARD } else { c as usize };
+            let mode = if c >> 28 == 1 { c & !(AWAIT_READY_FRESH as u32) } else { c };
+            let mode = if mode >> 16 == 1 { AWAIT_READY_DISCARD } else { mode as usize };
             m.profile_await_end(sample, mode, status);
         }
         status
@@ -2825,6 +2829,11 @@ pub unsafe extern "C" fn uvm_aot_await(ctx: *mut Context, a: u32, b: u32, c: u32
 #[inline(never)]
 #[cfg_attr(all(target_os = "espidf", feature = "async-hot-path"), link_section = ".uvm_async_hot.general")]
 fn await_general(m: &mut Machine<'_>, a: u32, b: u32, c: u32) -> i32 {
+    // The last continuation at this site does not cover the work after it.
+    let c = if c >> 28 == (AWAIT_READY_FRESH >> 28) as u32 {
+        m.leave_await_site();
+        c & !(AWAIT_READY_FRESH as u32)
+    } else { c };
     // A missed pair must release the complete original mask on admission.
     let mode = if c >> 16 == (AWAIT_READY_PAIR >> 16) as u32 {
         AWAIT_READY_DISCARD

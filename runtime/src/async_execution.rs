@@ -1170,6 +1170,12 @@ impl Machine<'_> {
         true
     }
 
+    // Other sites still see a resumed activation, so keep the word nonzero.
+    #[inline(always)]
+    pub(super) fn leave_await_site(&mut self) {
+        if self.resume == self.failure_pc() + 1 { self.resume = usize::MAX; }
+    }
+
     #[inline]
     fn await_storage_fits(&self) -> bool {
         self.retained_storage.is_some_and(|owner|

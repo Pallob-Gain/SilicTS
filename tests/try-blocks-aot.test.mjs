@@ -371,8 +371,17 @@ main();`, [
 ], () => {}));
 
 // Owners that the ready await of each function clears, in source order.
-const cleared = ir => [...ir.matchAll(/%ready_\d+ = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 (\d+), i32 (\d+)\)/g)]
-	.map(([, operand, mode]) => mode === '1' ? operand >>> 24 : 0);
+// A probe names them in a list, or in a window that covers the first ones.
+const bits = word => { let count = 0; for (let rest = word >>> 0; rest; rest &= rest - 1) count++; return count; };
+const cleared = ir => [...ir.matchAll(/(?:%probe_\d+ = or i32 %work_\d+, (\d+)\n.*\n)?  %ready_\d+ = call i32 @uvm_aot_await\(ptr %ctx, i32 (\d+), i32 (\d+), i32 (%probe_)?(\d+)\)/g)]
+	.map(([, variable, destination, operand, named, fixed]) => {
+		const mode = Number(named ? variable : fixed) & ~(1 << 28), upper = destination >>> 16;
+		if (mode === 1 || mode === 3) return operand >>> 24;
+		if (mode === 4 || mode === 5) return 0;
+		if (operand >>> 31) return bits(operand & 0x7fffffff) + (operand & 1 << 30 ? bits(upper) : upper ? 1 : 0);
+		assert.ok(operand & 1 << 29, `no list for mode ${mode}`);
+		return operand >>> 16 & 255;
+	});
 test('an await after a handler clears no more values than one without a try block', { timeout: 420000 }, t => compareTyped(t, `
 let n: i32 = 0, text = '';
 const list: i32[] = [1, 2, 3];

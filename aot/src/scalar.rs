@@ -41,9 +41,9 @@ use crate::ir::{Function, Operation, Program};
 use crate::primitive;
 use crate::values::{writes, Definition, NativeUses, ResumeLoad, Values};
 use crate::{check_status, operation_name};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write;
-use uvm_runtime::aot::Constant;
+use uvm_runtime::aot::{Constant, AWAIT_READY_FRESH};
 
 const MAX_PENDING: usize = uvm_runtime::aot::MAX_CHECKPOINT_INSTRUCTIONS as usize;
 // Bound optional bridge expansion even for highly branching functions. A
@@ -1875,6 +1875,8 @@ pub(crate) struct Analysis {
     suspends: bool,
     dirty_at: Vec<Vec<usize>>,
     ready_awaits: Vec<usize>,
+    /// The sites that a path with other work can reach again.
+    awaits_after_work: BTreeMap<usize, Vec<usize>>,
     property_reads: Vec<bool>,
     buffer_reads: Vec<bool>,
     /// Native parameters of recognized default-parameter prologues; their
@@ -2209,9 +2211,18 @@ fn await_release_plan(f: &Function) -> (Vec<AwaitRelease>, Vec<u8>) {
 /// frames. Restrict the probe to verified scalars, which cannot reject.
 /// Other awaits retain the single normal bridge and its exact exceptional
 /// spill set.
-fn ready_awaits(function: &Function, pure: &[bool], kinds: &[Kind]) -> Vec<usize> {
+///
+/// The map names every site that other work can reach again, for example an
+/// inner loop whose outer loop makes a call. Its list holds the instructions
+/// that end the pure path from the site. After one of them the next probe
+/// needs the full cleanup (`AWAIT_READY_FRESH`). Without a pure way back the
+/// list is empty and every probe needs it.
+fn ready_awaits(
+    function: &Function, pure: &[bool], kinds: &[Kind],
+) -> (Vec<usize>, BTreeMap<usize, Vec<usize>>) {
+    let mut after_work = BTreeMap::new();
     if !function.is_async || function.suspensions.is_empty() || function.verified_tags.is_empty() {
-        return Vec::new();
+        return (Vec::new(), after_work);
     }
     let mut sites = vec![0; function.blocks.len()];
     let mut first = function.blocks.len();
@@ -2236,8 +2247,8 @@ fn ready_awaits(function: &Function, pure: &[bool], kinds: &[Kind]) -> Vec<usize
             sites[block.pc] = uvm_runtime::aot::AWAIT_READY_ONLY;
         }
     }
-    if !sites.iter().any(|&mode| mode != 0) { return sites; }
-    let Some(live) = crate::values::NativeUses::all(function) else { return sites };
+    if !sites.iter().any(|&mode| mode != 0) { return (sites, after_work); }
+    let Some(live) = crate::values::NativeUses::all(function) else { return (sites, after_work) };
     // A rejection from a different await can resume at a shared handler.
     // In that case a matching resume PC does not identify our suspension.
     let catch_entries = rejection_entries(function);
@@ -2249,7 +2260,7 @@ fn ready_awaits(function: &Function, pure: &[bool], kinds: &[Kind]) -> Vec<usize
     enum Path { Clean, Dirty, Fresh }
     use Path::{Clean, Dirty, Fresh};
     let mut native = None;
-    let mut visits = 1_000_000usize;
+    let mut visits = 4_000_000usize;
     let mut seen = vec![[usize::MAX; 3]; function.blocks.len()];
     for (pc, mode) in sites.iter_mut().enumerate() {
         if *mode == 0 || visits == 0 || pc + 1 == function.blocks.len() || catch_entries[pc + 1] {
@@ -2258,12 +2269,12 @@ fn ready_awaits(function: &Function, pure: &[bool], kinds: &[Kind]) -> Vec<usize
         let Operation::Value { a, b, .. } = function.blocks[pc].operation else { continue };
         let mut todo = if chain { Vec::new() } else { vec![(pc + 1, Clean)] };
         let mut returns = chain;
-        let mut same_site = false;
+        let (mut same_site, mut work, mut ends) = (false, false, Vec::new());
         while let Some((at, mut path)) = todo.pop() {
             if at == pc {
-                returns = path != Dirty;
-                if !returns { break; }
+                returns = true;
                 same_site |= path == Clean;
+                work |= path == Dirty;
                 continue;
             }
             let stamp = &mut seen[at][path as usize];
@@ -2273,11 +2284,15 @@ fn ready_awaits(function: &Function, pure: &[bool], kinds: &[Kind]) -> Vec<usize
             *stamp = pc;
             let block = &function.blocks[at];
             // Never take the fresh proof on an exceptional edge.
-            if let Some(handler) = rejection(function, at) { todo.push((handler.block, Dirty)); }
+            if let Some(handler) = rejection(function, at) {
+                todo.push((handler.block, Dirty));
+                if path != Dirty { ends.push(at); }
+            }
             if matches!(block.operation, Operation::Value { opcode: 42, .. }) {
                 path = Fresh;
             } else if path == Clean && (!pure[at] || function.releases_at(at).next().is_some()) {
                 path = Dirty;
+                ends.push(at);
             }
             crate::values::successors(function, at, |next| todo.push((next, path)));
         }
@@ -2294,8 +2309,12 @@ fn ready_awaits(function: &Function, pure: &[bool], kinds: &[Kind]) -> Vec<usize
             // when it can actually return to the same suspension.
             *mode = uvm_runtime::aot::AWAIT_READY_REPEAT;
         }
+        if work && *mode != uvm_runtime::aot::AWAIT_READY_ONLY {
+            if !same_site { ends.clear(); }
+            after_work.insert(pc, ends);
+        }
     }
-    sites
+    (sites, after_work)
 }
 
 /// Registers that may have been written natively since the preceding bridge.
@@ -3154,7 +3173,7 @@ impl Analysis {
         if !native_strings && !pure.iter().any(|value| *value) {
             return None;
         }
-        let ready_awaits = ready_awaits(function, &pure, &kinds);
+        let (ready_awaits, awaits_after_work) = ready_awaits(function, &pure, &kinds);
         // Clocks can trap, so retain the original pre-call flush. Only a
         // successful sample defines a new scalar local on the normal edge.
         let mut deferred = property_reads.clone();
@@ -3251,6 +3270,7 @@ impl Analysis {
             suspends,
             dirty_at,
             ready_awaits,
+            awaits_after_work,
             property_reads,
             buffer_reads,
             defaults,
@@ -3300,6 +3320,7 @@ impl Analysis {
             suspends,
             dirty_at: vec![Vec::new(); count],
             ready_awaits: Vec::new(),
+            awaits_after_work: BTreeMap::new(),
             property_reads: vec![false; count],
             buffer_reads: vec![false; count],
             defaults: Vec::new(),
@@ -4601,6 +4622,16 @@ pub(super) fn emit(
         views::Views::default()
     };
     views.entry(out);
+    // One word for each await that is reached again both directly and after
+    // other work. Every entry of this body starts with a full cleanup.
+    let mut work_ends = BTreeMap::<usize, Vec<usize>>::new();
+    if single {
+        for (site, ends) in &analysis.awaits_after_work {
+            if ends.is_empty() { continue; }
+            writeln!(out, "  %after_work_{site} = alloca i32\n  store i32 {AWAIT_READY_FRESH}, ptr %after_work_{site}").unwrap();
+            for &end in ends { work_ends.entry(end).or_default().push(*site); }
+        }
+    }
     let mut reload = vec![false; analysis.kinds.len()];
     for (pc, block) in function.blocks.iter().enumerate().filter(|(pc, _)| !analysis.pure[*pc]) {
         let (destination, delivered) = match block.operation {
@@ -4876,6 +4907,12 @@ pub(super) fn emit(
         // A strip may leave this out. It replaces no record: the managed copies
         // in it are the ones already done, so each view pointer stays exact.
         views.reset(out, start);
+        // The same holds here. Only a helper of this body can leave a root,
+        // and none runs without the label of its group.
+        let ended: BTreeSet<_> = work_ends.range(start..end).flat_map(|(_, sites)| sites).collect();
+        for site in ended {
+            writeln!(out, "  store i32 {AWAIT_READY_FRESH}, ptr %after_work_{site}").unwrap();
+        }
         if let Some(threshold) = sites[group] {
             conditional_checkpoint(out, id, start, &start.to_string(), threshold, Some(&stack_pairs));
         }
@@ -5146,11 +5183,20 @@ pub(super) fn emit(
             let await_mode = if prior != 0 && await_mode == uvm_runtime::aot::AWAIT_READY_DISCARD {
                 uvm_runtime::aot::AWAIT_READY_PAIR | prior
             } else { await_mode };
-            writeln!(out, "  ; silicts-pc {pc}\n  %ready_{pc} = call i32 @uvm_aot_await(ptr %ctx, i32 {dst}, i32 {input}, i32 {})", await_mode).unwrap();
+            let after_work = analysis.awaits_after_work.get(&pc);
+            let repeated = after_work.is_some_and(|ends| !ends.is_empty());
+            let probe = if repeated {
+                writeln!(out, "  %work_{pc} = load i32, ptr %after_work_{pc}\n  %probe_{pc} = or i32 %work_{pc}, {await_mode}").unwrap();
+                format!("%probe_{pc}")
+            } else {
+                (await_mode | after_work.map_or(0, |_| AWAIT_READY_FRESH)).to_string()
+            };
+            writeln!(out, "  ; silicts-pc {pc}\n  %ready_{pc} = call i32 @uvm_aot_await(ptr %ctx, i32 {dst}, i32 {input}, i32 {probe})").unwrap();
             // Keep the common ready edge adjacent to its continuation.
             // A decline still spills every required scalar before retrying.
             let weights = if discard || repeat { r#", !prof !{!"branch_weights", i32 1, i32 16}"# } else { "" };
             writeln!(out, "  %suspend_{pc} = icmp eq i32 %ready_{pc}, {}\n  br i1 %suspend_{pc}, label %spill_{pc}, label %continued_{pc}{weights}\ncontinued_{pc}:", uvm_runtime::aot::SCALAR_DECLINED).unwrap();
+            if repeated { writeln!(out, "  store i32 0, ptr %after_work_{pc}").unwrap(); }
             let forward = native_await || !discard && analysis.kinds[a].native() && needs_copy(pc, a);
             let next = if forward {
                 format!("await_copy_{pc}")
@@ -8813,11 +8859,11 @@ mod tests {
         for pc in 1..=3 { f.suspensions.push(SuspendMask { pc, first: 0, dead: 6 }); }
         let pure = [true, false, false, false, true, false];
         let kinds = [Kind::Bool; 3];
-        let sites = ready_awaits(f, &pure, &kinds);
+        let sites = ready_awaits(f, &pure, &kinds).0;
         assert_eq!(&sites[1..=3], &[0, AWAIT_READY_DISCARD, NATIVE_AWAIT]);
         let mut mixed = f.clone();
         mixed.blocks[2].operation = op(18, 0, 0, 0);
-        assert!(ready_awaits(&mixed, &pure, &kinds).iter().all(|&mode| mode == 0));
+        assert!(ready_awaits(&mixed, &pure, &kinds).0.iter().all(|&mode| mode == 0));
         let ir = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
         assert!(!ir.contains("%ready_1 = call"));
         assert!(ir.contains("%ready_2 = call i32 @uvm_aot_await(ptr %ctx, i32 1, i32 0, i32 4)"));
@@ -8869,20 +8915,28 @@ mod tests {
         let mut used = program.functions[0].clone();
         used.blocks[5].operation = Operation::Return { register: 2 };
         let dynamic = [Kind::Dynamic; 3];
-        assert_eq!(ready_awaits(&used, &[true; 6], &dynamic)[2], uvm_runtime::aot::AWAIT_READY_REPEAT);
+        assert_eq!(ready_awaits(&used, &[true; 6], &dynamic).0[2], uvm_runtime::aot::AWAIT_READY_REPEAT);
         let mut shared = used.clone();
         shared.blocks[0].operation = op(42, 2, 1, 0);
         shared.blocks[0].catch = Some(CatchTarget { block: 3, register: 2 });
-        assert_eq!(ready_awaits(&shared, &[true; 6], &dynamic)[2], uvm_runtime::aot::AWAIT_READY_REPEAT);
+        assert_eq!(ready_awaits(&shared, &[true; 6], &dynamic).0[2], uvm_runtime::aot::AWAIT_READY_REPEAT);
         shared.verified_tags[1] = None; // this await can reject
-        assert_eq!(ready_awaits(&shared, &[true; 6], &dynamic)[2], uvm_runtime::aot::AWAIT_READY_ONLY);
+        assert_eq!(ready_awaits(&shared, &[true; 6], &dynamic).0[2], uvm_runtime::aot::AWAIT_READY_ONLY);
         let mut pure = [true; 6];
         pure[1] = false;
-        assert_eq!(ready_awaits(&used, &pure, &dynamic)[2], uvm_runtime::aot::AWAIT_READY_ONLY);
-        assert_eq!(ready_awaits(&program.functions[0], &pure, &dynamic)[2], uvm_runtime::aot::AWAIT_READY_ONLY);
+        assert_eq!(ready_awaits(&used, &pure, &dynamic).0[2], uvm_runtime::aot::AWAIT_READY_ONLY);
+        // Other work in every pass. The result needs no frame slot anyway.
+        let (sites, after_work) = ready_awaits(&program.functions[0], &pure, &dynamic);
+        assert_eq!(sites[2], uvm_runtime::aot::AWAIT_READY_DISCARD);
+        assert_eq!(after_work, BTreeMap::from([(2, vec![])]));
+        let mut effect = program.clone();
+        effect.functions[0].blocks[1].operation = op(18, 1, 0, 0);
+        let every = crate::emit_fixed_llvm(&effect, "xtensa-esp-elf").unwrap();
+        assert!(every.contains(&format!("%ready_2 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 0, i32 {})",
+            uvm_runtime::aot::AWAIT_READY_KEEP_ROOTS | AWAIT_READY_FRESH)));
         pure[1] = true;
         pure[5] = false; // Effects on the exit path do not poison the loop.
-        assert_eq!(ready_awaits(&program.functions[0], &pure, &dynamic)[2], uvm_runtime::aot::AWAIT_READY_DISCARD);
+        assert_eq!(ready_awaits(&program.functions[0], &pure, &dynamic).0[2], uvm_runtime::aot::AWAIT_READY_DISCARD);
         program.functions[0].blocks[2].catch = Some(CatchTarget { block: 5, register: 2 });
         let caught = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
         assert!(caught.contains("%ready_2 = call i32 @uvm_aot_await"));
@@ -8933,25 +8987,29 @@ mod tests {
         f.suspensions.push(SuspendMask { pc: 5, first: 0, dead: 0b1110 });
         let pure = [true, false, true, true, false, false, true];
         let kinds = [Kind::Bool; 4];
-        let modes = ready_awaits(&f, &pure, &kinds);
+        let modes = ready_awaits(&f, &pure, &kinds).0;
         assert_eq!(modes[1], NATIVE_AWAIT); // clean shortcut, full cleanup on the long path
         assert_eq!(modes[5], AWAIT_READY_DISCARD); // no shortcut to this site
         // A scalar kernel keeps the shortcut clean, a call of a frame does not.
         let mut call = f.clone();
         call.blocks[2].operation = Operation::Call { target: 0, destination: 2, arguments: 1 << 16 | 1 };
-        assert_eq!(ready_awaits(&call, &pure, &kinds)[1], NATIVE_AWAIT);
+        assert_eq!(ready_awaits(&call, &pure, &kinds).0[1], NATIVE_AWAIT);
         assert!(scalar_frame_step(&call, 2, &pure, &kinds, false));
         let framed = [true, false, false, true, false, false, true];
-        assert_eq!(ready_awaits(&call, &framed, &kinds)[1], AWAIT_READY_ONLY);
+        let (sites, after_work) = ready_awaits(&call, &framed, &kinds);
+        assert_eq!((sites[1], after_work.len()), (AWAIT_READY_ONLY, 0)); // the call reads the frame
         assert!(!scalar_frame_step(&call, 2, &framed, &kinds, false));
         let mut dirty = f.clone();
         dirty.blocks[3].operation = Operation::Branch { register: 2, when_false: 5 };
         dirty.blocks[5].operation = Operation::Branch { register: 2, when_false: 1 };
-        assert_eq!(ready_awaits(&dirty, &pure, &kinds)[1], AWAIT_READY_ONLY);
+        // The pass through instruction 4 ends the proof. The direct one keeps it.
+        let direct = [true, false, true, true, false, true, true];
+        let (sites, after_work) = ready_awaits(&dirty, &direct, &kinds);
+        assert_eq!((sites[1], &after_work[&1]), (NATIVE_AWAIT, &vec![4]));
         f.blocks[5].catch = Some(CatchTarget { block: 2, register: 1 });
-        assert_eq!(ready_awaits(&f, &pure, &kinds)[1], NATIVE_AWAIT);
+        assert_eq!(ready_awaits(&f, &pure, &kinds).0[1], NATIVE_AWAIT);
         f.verified_tags[2] = None; // now a rejection can resume there
-        assert_eq!(ready_awaits(&f, &pure, &kinds)[1], AWAIT_READY_ONLY);
+        assert_eq!(ready_awaits(&f, &pure, &kinds).0[1], AWAIT_READY_ONLY);
     }
 
     #[test]
