@@ -47,7 +47,7 @@ pub(super) fn plan(
     produces_index: impl Fn(usize, u8, usize, usize) -> bool,
 ) -> BTreeMap<usize, usize> {
     let mut keys = BTreeMap::new();
-    if !fixed || function.is_async || function.is_generator || analysis.suspends
+    if !fixed || function.pauses()
         || function.verified_tags.is_empty()
     {
         return keys;
@@ -84,7 +84,7 @@ pub(super) fn plan(
 /// path uses the native local and only the checked one writes the frame.
 pub(super) fn unit_indices(function: &Function, analysis: &Analysis) -> BTreeMap<usize, usize> {
     let mut indices = BTreeMap::new();
-    if function.is_async || function.is_generator || analysis.suspends { return indices; }
+    if function.pauses() { return indices; }
     for block in function.blocks.iter().skip(1) {
         let Some(super::strings::Read::Unit { index, .. }) = super::strings::read(function, block.operation) else { continue };
         if index >= function.arity && analysis.kinds[index] == Kind::Primitive(6)
@@ -159,7 +159,7 @@ filled_result_{pc}:
 pub(super) fn insertions(f: &Function, a: &Analysis, fixed: bool) -> BTreeMap<usize, Insert> {
     let mut sites = BTreeMap::new();
     if !fixed || !f.bindings.machine_numbers || f.verified_tags.is_empty()
-        || f.is_async || f.is_generator || a.suspends || !f.handlers.is_empty()
+        || f.pauses() || !f.handlers.is_empty()
         || !f.blocks.iter().any(|b| matches!(b.operation, Operation::Value { opcode: 55, b: 162 | 168, .. }))
     {
         return sites;

@@ -1398,7 +1398,7 @@ fn infer_values(
             // A parameter that is only copied, usually into the arguments of
             // another call, has no arithmetic either. One native load replaces
             // a runtime copy per use.
-            Some(kind) if candidate == Kind::Bottom && kind.native() && !function.is_async && !function.is_generator
+            Some(kind) if candidate == Kind::Bottom && kind.native() && !function.pauses()
                 && function.blocks.iter().enumerate().any(|(pc, block)| {
                     matches!(block.operation, Operation::Value { opcode: 3, b, .. } if b == register)
                         && values.read(pc, register) == values.entry(register)
@@ -1773,7 +1773,7 @@ fn nonzero_constants(program: &Program, function: &Function) -> Vec<bool> {
         .map(|r| r < function.arity || live.needs(0, r))
         .collect();
     let typed = program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
-        && !function.is_async && !function.is_generator && function.suspensions.is_empty();
+        && !function.pauses();
     let kind = |r| match verified_kind(function, r) {
         Some(Kind::Primitive(k @ 1..=8)) if typed => Some(k),
         _ => None,
@@ -2375,7 +2375,7 @@ fn prune_dead_scalar_temporaries(
     deferred: &[bool],
     dirty_at: &mut [Vec<usize>],
 ) {
-    if function.is_async || function.is_generator || function.registers > 256 {
+    if function.pauses() || function.registers > 256 {
         return;
     }
     type Bits = [u64; 4];
@@ -2578,8 +2578,7 @@ impl Analysis {
         kernels: &[Option<Kernel>],
         properties: &[Option<uvm_runtime::aot::PropertyKernel>],
     ) -> Option<(Function, Self)> {
-        if function.verified_tags.is_empty() || function.is_async || function.is_generator
-            || self.suspends || !function.handlers.is_empty()
+        if function.verified_tags.is_empty() || function.pauses() || !function.handlers.is_empty()
             || !function.blocks.iter().any(|b| matches!(b.operation, Operation::Value { opcode: 68, c: 48, .. }))
         {
             return None;
@@ -4221,8 +4220,7 @@ pub(super) fn emit(
     } else {
         seq::Loops::default()
     };
-    let ids = (single && !mixed_reads && !function.is_generator && !analysis.suspends
-        && !function.is_async && analysis.optional_reads.is_empty())
+    let ids = (single && !mixed_reads && !function.pauses() && analysis.optional_reads.is_empty())
         .then(|| comparison_ids(function, analysis));
     let native_id = |reg: usize| ids.as_ref().is_some_and(|flags| flags[reg]);
     // A direct field store reads its native local, like scalar arithmetic.
@@ -5764,12 +5762,13 @@ mod tests {
         let mut dirty = dirty_boundaries(&f, &pure);
         prune_dead_scalar_temporaries(&f, &[Kind::Number; 3], &pure, &[], &mut dirty);
         assert_eq!(dirty[3], [1, 2]);
-        for variant in 0..2 {
-            f.is_async = variant == 0;
+        for variant in 0..3 {
+            f.is_async = variant != 1;
             f.is_generator = variant == 1;
+            if variant == 2 { f.suspensions.push(uvm_runtime::aot::SuspendMask { pc: 3, first: 0, dead: 0 }); }
             let mut dirty = dirty_boundaries(&f, &pure);
             prune_dead_scalar_temporaries(&f, &[Kind::Number; 3], &pure, &[], &mut dirty);
-            assert_eq!(dirty[3], [0, 1, 2]);
+            assert_eq!(dirty[3], if variant == 0 { vec![1, 2] } else { vec![0, 1, 2] });
         }
     }
 
@@ -7163,6 +7162,8 @@ mod tests {
         assert!(!proven(&bad));
         let mut bad = p.clone();
         bad.functions[0].is_async = true;
+        assert!(proven(&bad));
+        bad.functions[0].suspensions.push(uvm_runtime::aot::SuspendMask { pc: 1, first: 0, dead: 0 });
         assert!(!proven(&bad));
         p.constants[1] = Constant::Primitive { kind: 5, bits: u32::MAX.into() };
         assert!(!proven(&p)); // One path wraps to zero, retain the exception.
@@ -9134,7 +9135,7 @@ mod tests {
                 2 => f.blocks[5].operation = op(70, 4, 2, 2), // Boolean contract
                 3 => f.blocks[6].operation = Operation::Return { register: 2 }, // source still live
                 4 => f.blocks[6].operation = Operation::Jump { target: 1 }, // alternate entry
-                _ => f.is_async = true,
+                _ => f.suspensions.push(uvm_runtime::aot::SuspendMask { pc: 1, first: 0, dead: 0 }),
             }
             assert!(!fixed(&p).contains("call i32 @uvm_aot_seq_at_scalar("), "{case}");
         }

@@ -37,7 +37,7 @@ impl Writes {
         // carry this proof across an alternate suspension or generator entry.
         let mut end = vec![0; f.blocks.len()];
         let mut used: Vec<_> = (0..f.registers).map(|r| r < f.arity).collect();
-        let single_entry = !f.is_async && !f.is_generator && f.suspensions.is_empty();
+        let single_entry = !f.pauses();
         for block in &f.blocks {
             let mut edge = |target| {
                 if target <= block.pc {
@@ -199,6 +199,9 @@ mod tests {
         assert!(!Writes::plan(&p, &p.functions[0], true).0.contains_key(&0));
         p.functions[0].blocks[0].catch = None;
         p.functions[0].is_async = true;
+        let plan = Writes::plan(&p, &p.functions[0], true);
+        assert!(plan.0.contains_key(&0));
+        p.functions[0].suspensions.push(uvm_runtime::aot::SuspendMask { pc: 0, first: 0, dead: 0 });
         let plan = Writes::plan(&p, &p.functions[0], true);
         assert!(!plan.0.contains_key(&0));
         assert!(!plan.0[&1].fresh);

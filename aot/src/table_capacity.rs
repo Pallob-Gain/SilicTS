@@ -8,7 +8,7 @@ use uvm_runtime::aot::Constant;
 // The runtime independently caps the speculative first batch to 32 KiB.
 pub(super) fn hint(p: &Program, f: &Function, pc: usize) -> Option<usize> {
     use Operation::{Branch, Jump, Poll, Value as V};
-    if !f.bindings.machine_numbers || f.is_async || f.is_generator ||
+    if !f.bindings.machine_numbers || f.pauses() ||
         !f.handlers.is_empty() || f.verified_tags.is_empty() { return None; }
     let code = &f.blocks;
     let op = |i: usize| code[i].operation;

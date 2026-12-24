@@ -70,7 +70,7 @@ pub(super) fn plan(
     f: &Function, analysis: &Analysis, sites: &[Option<usize>], enabled: bool,
 ) -> [BTreeMap<usize, Rows>; 2] {
     let mut loops = [BTreeMap::new(), BTreeMap::new()];
-    if !enabled || f.is_async || f.is_generator || analysis.suspends || f.verified_tags.is_empty()
+    if !enabled || f.pauses() || f.verified_tags.is_empty()
         || f.registers > 256 || !f.handlers.is_empty() || f.blocks.iter().any(|b| b.catch.is_some())
     {
         return loops;

@@ -24,8 +24,7 @@ fn target(operation: Operation) -> Option<usize> {
 }
 
 fn eligible(function: &Function) -> bool {
-    !function.is_async
-        && !function.is_generator
+    !function.is_generator
         && function.handlers.is_empty()
         && !function.verified_tags.is_empty()
         && function.blocks.len() <= 4096

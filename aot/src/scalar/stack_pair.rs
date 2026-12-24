@@ -34,7 +34,7 @@ impl Pairs {
         f: &Function, analysis: &Analysis, sites: &[Option<usize>], enabled: bool,
     ) -> Self {
         let mut plans = Self::default();
-        if !enabled || f.is_async || f.is_generator || analysis.suspends
+        if !enabled || f.pauses()
             || !f.handlers.is_empty() || f.blocks.iter().any(|b| b.catch.is_some())
         { return plans; }
         for b in f.blocks.iter().filter(|b|

@@ -24,7 +24,7 @@ pub(super) fn plan(
     produces: impl Fn(usize, u8, usize, usize) -> bool,
 ) -> BTreeMap<usize, Read> {
     let mut result = BTreeMap::new();
-    if !enabled || f.verified_tags.is_empty() || f.is_async || f.is_generator || a.suspends
+    if !enabled || f.verified_tags.is_empty() || f.pauses()
         || !f.handlers.is_empty() || f.registers > 256
     {
         return result;

@@ -175,9 +175,7 @@ fn states(program: &Program, f: &Function) -> Option<Vec<Option<Vec<Interval>>>>
     if !f.bindings.machine_numbers
         || program.abi_version != uvm_runtime::aot::TYPED_ABI_VERSION
         || f.verified_tags.len() != f.registers
-        || f.is_async
-        || f.is_generator
-        || !f.suspensions.is_empty()
+        || f.pauses()
         || n == 0
         || n > 4096
         || n.checked_mul(f.registers)? > 131072

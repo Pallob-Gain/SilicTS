@@ -19,7 +19,7 @@ pub(super) fn plan(
     f: &Function, analysis: &Analysis, sites: &[Option<usize>], enabled: bool,
 ) -> BTreeMap<usize, Projection> {
     let mut steps = BTreeMap::new();
-    if !enabled || f.is_async || f.is_generator || analysis.suspends || !f.handlers.is_empty()
+    if !enabled || f.pauses() || !f.handlers.is_empty()
         || f.verified_tags.is_empty() || f.blocks.iter().any(|b| b.catch.is_some()) {
         return steps;
     }

@@ -31,7 +31,7 @@ pub(super) fn native_boolean(
         return false;
     }
     if uses.is_none_or(|live| live.needs(pc, reg)) { return true; }
-    if analysis.suspends || f.is_async || f.is_generator || !f.suspensions.is_empty()
+    if analysis.suspends || f.pauses()
         || !analysis.optional_reads.is_empty() || f.blocks.len() > 256
     {
         return false;
@@ -416,7 +416,7 @@ impl Staged {
         staged.redundant = available_copies(p, f, analysis, &mut writes_at, &mut staged.same_receiver);
         // Dynamic loop flags live on the native stack for one invocation.
         // They cannot describe a frame that returned to the scheduler.
-        if f.is_async || f.is_generator || analysis.suspends || !f.suspensions.is_empty() {
+        if f.pauses() {
             return staged;
         }
         for &pc in &staged.redundant {

@@ -111,7 +111,7 @@ fn a_consumed_step_value_can_give_its_slot_to_the_next_one() {
 #[test]
 fn every_unproven_step_or_use_keeps_the_iterator() {
     type Edit = fn(&mut Function);
-    let edits: [(&str, Edit); 12] = [
+    let edits: [(&str, Edit); 13] = [
         ("control", |_| ()),
         ("cursor read in the body", |f| f.blocks[12].operation = op(55, 9, 215, CURSOR)),
         ("raw key read in the body", |f| f.blocks[12].operation = op(3, 6, 4, 0)),
@@ -126,7 +126,8 @@ fn every_unproven_step_or_use_keeps_the_iterator() {
         }),
         ("write to the table", |f| f.blocks[12].operation = op(55, 6, 165, 1 << 16)),
         ("parameter as loop variable", |f| f.arity = 8),
-        ("suspension", |f| f.is_async = true),
+        ("async without a pause", |f| f.is_async = true),
+        ("suspension", |f| f.suspensions.push(uvm_runtime::aot::SuspendMask { pc: 1, first: 0, dead: 0 })),
     ];
     for (name, edit) in edits {
         let mut p = walk();
@@ -142,7 +143,7 @@ fn every_unproven_step_or_use_keeps_the_iterator() {
             lent.len() == 1
         });
         // The body itself is the strip planner's proof.
-        assert_eq!(proven, matches!(name, "control" | "write to the table"), "{name}");
+        assert_eq!(proven, matches!(name, "control" | "write to the table" | "async without a pause"), "{name}");
     }
     let mut p = walk();
     p.functions[0].blocks[12].operation = op(55, 6, 165, 1 << 16);

@@ -121,6 +121,14 @@ pub struct Function {
 }
 
 impl Function {
+    /// Can this body return to the scheduler and continue later? An async
+    /// body without AWAIT cannot. It runs like a synchronous one and only
+    /// its return and an uncaught throw go through the async ABI.
+    pub(crate) fn pauses(&self) -> bool {
+        self.is_generator || !self.suspensions.is_empty()
+            || self.blocks.iter().any(|block| matches!(block.operation, Operation::Value { opcode: 42 | 62 | 63, .. }))
+    }
+
     /// A successful ownership MOVE empties its source in the MOVE itself.
     /// At a join another incoming path may still need the release.
     fn fuse_transfers(&mut self) {

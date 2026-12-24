@@ -172,7 +172,10 @@ fn masked_argument_bounds_shifts_but_unknown_and_suspending_counts_stay_checked(
         arithmetic::plan(p, &p.functions[0])[2].integer == primitive::Proof::None
     };
     p.functions[0].is_async = true;
+    assert!(!keeps_check(&p));
+    p.functions[0].suspensions.push(uvm_runtime::aot::SuspendMask { pc: 1, first: 0, dead: 0 });
     assert!(keeps_check(&p));
+    p.functions[0].suspensions.clear();
     p.functions[0].is_async = false;
     p.functions[0].verified_tags[0] = None;
     assert!(keeps_check(&p));
