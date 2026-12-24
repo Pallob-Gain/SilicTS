@@ -1091,7 +1091,7 @@ function crowdedFunction(compiler, fn, allocated) {
 		compiler.fail(declaration ?? fn.sourceNode ?? compiler.sourceFile, `Function ${typeof name === 'string' && name ? `'${name}' ` : ''}needs ${fn.registers} registers${allocated ? ' after register allocation' : ''}; the limit is ${MAX_REGISTERS}. Split it into smaller functions.`);
 	} catch (error) {
 		return { key: declaration ? helperKey(declaration) : name, excess: fn.registers - MAX_REGISTERS, error,
-			helpers: [...fn.directHelpers ?? []], records: recordsInRegisters(fn) };
+			helpers: [...fn.directHelpers ?? []], records: recordsInRegisters(compiler, fn) };
 	}
 }
 

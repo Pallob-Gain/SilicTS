@@ -682,6 +682,42 @@ test('two crowded functions and two causes are solved together', async () => {
 	assert.deepEqual(crowdedNames(await runsLikeNode(source, 'both')), ['other', 'startup']);
 });
 
+test('small records of different shapes leave the registers together', async () => {
+	// One of them alone saves nothing, because its construction needs arguments.
+	// The record in the loop needs more registers on the heap.
+	for (const [small, live] of [[3, 234], [6, 226], [12, 210], [12, 216]]) {
+		const { start, end } = liveValues(live, i => `back(${i})`), records = Array.from({ length: small }, (_, i) => i), fields = [...'abcdefgh'];
+		const counts = await runsLikeNode(`function back(x: i32): i32 { return x * 3 + 1; }
+			function run(m: i32): i32 {
+				${records.map(i => `const s${i} = { x${i}: m + ${i}, y${i}: m * ${i}, z${i}: m - ${i} };`).join(' ')}
+				${start} let s: i32 = m;
+				const wide = { ${fields.map((field, i) => `${field}: s + ${i}`).join(', ')} };
+				for (let i: i32 = 0; i < 3; i++) { ${fields.map(field => `wide.${field} += i;`).join(' ')} }
+				${end} ${records.map(i => `s${i}.x${i}++; s = (s + s${i}.x${i} + s${i}.y${i} + s${i}.z${i}) % 100003;`).join(' ')}
+				return (s + ${fields.map(field => 'wide.' + field).join(' + ')}) % 100003; }
+			console.log(run(3), run(4)); console.log('done');`, `${small} records`);
+		assert.deepEqual(crowdedNames(counts), ['run']);
+		assert.ok(counts.filter(item => item.name === 'run').length <= 5, `${small} records`);
+	}
+});
+
+test('a callback that no closure can hold does not spoil the other choices', async () => {
+	// The callback reads 34 variables. It can only run in place.
+	const records = ['q', 'r', 't'], first = liveValues(241, i => `back(${i})`), wide = Array.from({ length: 34 }, (_, i) => 'v' + i).join(' + ');
+	const source = live => {
+		const { start, end } = liveValues(live, i => `back(${i})`), counters = Array.from({ length: 6 }, (_, i) => 'g' + i);
+		return `${tick} ${counters.map((name, i) => `let ${name}: i32 = ${i};`).join(' ')}
+			function help(p: i32): i32 { ${counters.map(name => name + '++;').join(' ')} return p + ${counters.join(' + ')}; }
+			function one(m: i32): i32 { ${first.start} let s: i32 = m; s += help(s); s += help(m); ${first.end} return s; }
+			function two(m: i32): i32 { ${records.map(name => `const ${name} = { a: m, b: m + 1, c: 1, d: 2, e: 3 }; ${name}.a++;`).join(' ')} ${start} let s: i32 = m;
+				const list = [1, 2, 3].map((x: i32): i32 => (x + ${wide}) & 255); s += list[1]; ${end}
+				return s + ${records.flatMap(name => [...'abcde'].map(field => `${name}.${field}`)).join(' + ')}; }
+			console.log(one(3), two(4)); console.log('done');`;
+	};
+	for (const live of [229, 233]) assert.deepEqual(crowdedNames(await runsLikeNode(source(live), live + ' values')), ['one', 'two']);
+	assert.throws(() => compile(source(235)), /Function 'two' needs \d+ registers after register allocation/);
+});
+
 test('the error of a crowded function names the smallest count of all attempts', () => {
 	const { start, end } = liveValues(254, i => `back(${i})`), reported = [], write = console.error;
 	const previous = process.env.SILICTS_REGISTER_REPORT;

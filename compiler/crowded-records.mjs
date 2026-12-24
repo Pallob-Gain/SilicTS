@@ -26,21 +26,24 @@ function accesses(root, plan) {
 	return total;
 }
 
-// Records of one shape can use the same argument window for their construction.
-function shapeOf(root, { keys }) {
-	let node = root.initializer;
-	while (node && ts.isParenthesizedExpression(node)) node = node.expression;
-	if (node && ts.isNewExpression(node) && ts.isIdentifier(node.expression)) return 'new ' + node.expression.text;
-	return [...keys instanceof Map ? keys.keys() : keys].join();
+// The construction of a record on the heap passes the fields as arguments. Two
+// constructions share a slot of that window when the types at it are the same.
+function windowOf(compiler, root, size) {
+	const type = compiler.checker.getTypeAtLocation(root.name ?? root), types = [];
+	for (const field of compiler.checker.getPropertiesOfType(type)) {
+		const value = compiler.checker.getTypeOfSymbolAtLocation(field, root);
+		if (!value.getCallSignatures().length) types.push(compiler.checker.typeToString(compiler.checker.getBaseTypeOfLiteralType(value)));
+	}
+	return Array.from({ length: size }, (_, i) => i + ' ' + types[i]);
 }
 
 /** The records that a function keeps in registers. */
-export function recordsInRegisters(fn) {
+export function recordsInRegisters(compiler, fn) {
 	const records = new Map();
 	for (const { declaration, plan } of fn.localRecords ?? []) {
 		const key = recordKey(declaration), known = records.get(key), size = plan.keys.length ?? plan.keys.size;
 		if (known) known.size += size;
-		else records.set(key, { key, size, uses: accesses(declaration, plan), shape: shapeOf(declaration, plan) });
+		else records.set(key, { key, size, uses: accesses(declaration, plan), window: windowOf(compiler, declaration, size) });
 	}
 	return [...records.values()];
 }
@@ -49,6 +52,8 @@ export function recordsInRegisters(fn) {
 // function, only giving up everything is left. That can show further records,
 // so it may run again until LIMIT.
 const TRIALS = 8, LIMIT = 10;
+
+const known = keys => [...keys].sort().join('\n');
 
 /**
  * Finds what a program must give up so that every function fits its registers.
@@ -64,78 +69,100 @@ export class Crowding {
 
 	/** Whether to compile again. Otherwise `error` is that of the best attempt. */
 	retry(error) {
-		const { crowded } = error, states = this.#functions;
-		// An error of another kind can only come from the choices on trial.
-		if (!crowded && ![...states.values()].some(state => state.trial.length)) return false;
+		const { crowded } = error, states = this.#functions, trying = [...states.values()].filter(state => state.trial.length);
+		// An error of another kind can only come from the choices on trial. It
+		// says nothing about the other functions.
+		if (!crowded && !trying.length) return false;
 		const reports = new Map(crowded?.map(report => [report.key, report]));
-		for (const [key, state] of states) {
-			const report = reports.get(key), excess = crowded ? report?.excess ?? 0 : Infinity;
+		for (const [key, state] of crowded ? states : []) {
+			const report = reports.get(key), excess = report?.excess ?? 0;
 			if (excess < state.excess || !state.trial.length) {
-				state.kept.push(...state.trial);
-				Object.assign(state, { excess, error: report?.error });
+				state.kept.push(...state.trial.flat());
+				Object.assign(state, { excess, error: report?.error, trial: [] });
 			}
-			state.trial = [];
 		}
+		for (const state of trying) if (state.trial.length) this.#reject(state, error.helper);
 		for (const { key, excess, error, helpers, records } of reports.values()) {
-			if (!states.has(key)) states.set(key, { excess, error, kept: [], trial: [], tried: new Set(), trials: 0, offers: new Map() });
+			if (!states.has(key)) states.set(key, { excess, error, kept: [], trial: [], next: [], tried: new Set(), seen: new Set(), impossible: new Set(), trials: 0, offers: new Map() });
 			const { offers } = states.get(key);
-			for (const helper of helpers) offers.set(helper, { key: helper });
+			for (const helper of helpers) if (!offers.has(helper)) offers.set(helper, { key: helper });
 			for (const record of records) offers.set(record.key, record);
 		}
 		for (const state of states.values()) if (state.excess > 0 && !this.#select(state)) {
 			this.error = state.error;
 			return false;
 		}
-		this.refused = new Set([...states.values()].flatMap(({ kept, trial }) => [...kept, ...trial]));
+		this.refused = new Set([...states.values()].flatMap(({ kept, trial }) => [...kept, ...trial.flat()]));
 		return true;
 	}
 
+	// A trial is a list of groups. One of them can spoil it, so the next trial
+	// omits the last group. `helper` cannot receive a closure. It says nothing
+	// about the other choices.
+	#reject(state, helper) {
+		const { trial, tried, seen, impossible, offers } = state;
+		state.trial = [];
+		if (helper) {
+			seen.delete(known([...state.kept, ...trial.flat()]));
+			state.next = trial.filter(group => !group.includes(helper));
+			if (offers.has(helper)) { tried.add(helper); impossible.add(helper); }
+		} else if (trial.length > 1) state.next = trial.slice(0, -1);
+		else for (const key of trial[0]) tried.add(key);
+	}
+
 	#select(state) {
-		const kept = new Set(state.kept), offers = [...state.offers.values()];
-		let trial = offers.filter(({ key, size }) => !size && !state.tried.has(key));
-		if (!trial.length && state.trials < TRIALS) trial = leastUseful(offers, state.tried, kept, state.excess);
-		if (!trial.length) {
-			trial = offers.filter(({ key }) => !kept.has(key));
-			if (!trial.length || state.all === offers.length || state.trials >= LIMIT) return false;
-			state.all = offers.length;
+		const { tried, seen } = state, kept = new Set(state.kept), offers = [...state.offers.values()];
+		const fresh = trial => trial.length && !seen.has(known([...kept, ...trial.flat()]));
+		let trial = state.next;
+		state.next = [];
+		while (!fresh(trial) && state.trials < TRIALS) {
+			trial = offers.filter(({ key, size }) => !size && !tried.has(key) && !kept.has(key)).map(({ key }) => [key]);
+			if (!trial.length) trial = leastUseful(offers, tried, kept, state.excess);
+			if (!trial.length) break;
+			// Such a set failed before, with another part of it on trial.
+			if (!fresh(trial)) for (const key of trial.at(-1)) tried.add(key);
 		}
+		if (!fresh(trial)) {
+			trial = offers.filter(({ key }) => !state.impossible.has(key) && !kept.has(key)).map(({ key }) => [key]);
+			if (!fresh(trial) || state.trials >= LIMIT) return false;
+		}
+		seen.add(known([...kept, ...trial.flat()]));
 		state.trials++;
-		state.trial = trial.map(({ key }) => key);
-		for (const key of state.trial) state.tried.add(key);
+		state.trial = trial;
 		return true;
 	}
 }
 
-/** Records that free `excess` registers for the fewest accesses, one shape after the other. */
+/** Groups of records that free `excess` registers for the fewest accesses. */
 function leastUseful(offers, tried, kept, excess) {
-	const shapes = new Map(), selected = [];
-	for (const { key, size, uses, shape } of offers) {
+	const groups = new Map(), slots = new Set(), selected = [];
+	for (const { key, size, uses, window } of offers) {
 		// The object itself still needs one register.
 		if (!(size > 1)) continue;
-		// The first record of a shape also needs the window for its construction.
-		if (!shapes.has(shape)) shapes.set(shape, { records: [], window: size + 1 });
-		const group = shapes.get(shape);
-		if (kept.has(key)) group.window = 0;
-		else if (!tried.has(key)) group.records.push({ key, uses, saved: size - 1 });
+		const shape = window.join();
+		if (kept.has(key)) for (const slot of window) slots.add(slot);
+		else if (!tried.has(key)) groups.set(shape, [...groups.get(shape) ?? [], { key, uses, window, saved: size - 1 }]);
 	}
-	for (const { records } of shapes.values()) records.sort((left, right) => left.uses / left.saved - right.uses / right.saved);
+	for (const records of groups.values()) records.sort((left, right) => left.uses / left.saved - right.uses / right.saved);
 	while (excess > 0) {
 		let best;
-		for (const group of shapes.values()) {
-			let saved = -group.window, uses = 0, count = 0;
-			for (const record of group.records) {
+		for (const records of groups.values()) {
+			// The first record of a window also needs its new slots.
+			let saved = -Number(!slots.size), uses = 0, count = 0;
+			for (const slot of records[0]?.window ?? []) if (!slots.has(slot)) saved--;
+			for (const record of records) {
 				if (saved >= excess) break;
 				saved += record.saved; uses += record.uses; count++;
 			}
-			// The estimate is rough. Try at least one shape in each round.
+			// The estimate is rough. Try at least one group in each round.
 			if (!count || saved <= 0 && selected.length) continue;
 			const enough = saved >= excess;
 			const better = !best || (enough !== best.enough ? enough : enough ? uses < best.uses : saved > best.saved);
-			if (better) best = { group, saved, uses, count, enough };
+			if (better) best = { records, saved, uses, count, enough };
 		}
 		if (!best) break;
-		selected.push(...best.group.records.splice(0, best.count));
-		best.group.window = 0;
+		for (const slot of best.records[0].window) slots.add(slot);
+		selected.push(best.records.splice(0, best.count).map(({ key }) => key));
 		excess -= best.saved;
 	}
 	return selected;

@@ -8,6 +8,7 @@ import { localArrow, localArrowCell, callLocalArrow } from './local-arrows.mjs';
 import { namedPackedCallback } from './packed-callbacks.mjs';
 import { inlineCallback } from './array-callbacks.mjs';
 import { innerConstructions } from './class-layouts.mjs';
+import { helperKey } from './module-owners.mjs';
 
 const asyncModifier = node => node.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword) ?? false;
 const isFunction = node => ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node) ||
@@ -248,7 +249,12 @@ export class AsyncLanguage {
 		for(const parameter of declaration.parameters)if(parameter.initializer)visit(parameter.initializer);
 		visit(declaration.body);
 		for (const read of reads) read();
-		if (captures.size + Number(captureThis) + Number(receivesThis) + parameters.length > 32) fn.fail(node, 'Functions support at most 32 parameters and captured variables combined');
+		if (captures.size + Number(captureThis) + Number(receivesThis) + parameters.length > 32) try {
+			fn.fail(node, 'Functions support at most 32 parameters and captured variables combined');
+		} catch (error) {
+			// The function can still run in place or receive its captures as arguments.
+			throw Object.assign(error, { helper: helperKey(declaration) });
+		}
 		callee = compiler.makeFunction(declaration.name?.text ?? `callback_${compiler.functions.length}`);
 		callee.componentContext = fn.componentContext;
 		callee.classContext=lexicalClass;callee.classStatic=lexicalClass?fn.classStatic:undefined;
