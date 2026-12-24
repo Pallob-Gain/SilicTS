@@ -1,5 +1,5 @@
-// SilicTS releases at the end of error paths, build host only. Project license not selected.
-use super::liveness::{definitions, difference, union, Proof, EMPTY};
+// SilicTS releases at the end of error paths and before loops, build host only. Project license not selected.
+use super::liveness::{definitions, difference, through, union, Proof, EMPTY};
 use crate::{can_throw, set_bit, successors, Function, Registers};
 
 /// The successors of an instruction that completes. An error takes the others.
@@ -28,10 +28,12 @@ fn held(f: &Function, proof: &Proof, releases: &[Registers], errors: bool) -> Ve
         let next = if errors { successors(f, pc) } else { normal(f, pc) };
         for (edge, next) in next.into_iter().enumerate() {
             let Some(next) = next else { continue };
-            // A suspended frame gives up what no continuation reads. The native
-            // plan does not count on that for a rejected Promise.
+            // A suspended frame gives up what no continuation reads, also not
+            // the handler. The native plan does not count on that for a
+            // rejected Promise.
             let kept = if f.code[pc].opcode == 42 && edge == 0 {
-                std::array::from_fn(|i| kept[i] & proof.before[next][i])
+                let live = through::<false>(f, pc, &proof.before);
+                std::array::from_fn(|i| kept[i] & live[i])
             } else {
                 kept
             };
@@ -64,6 +66,81 @@ fn repeats(f: &Function, pc: usize) -> bool {
     false
 }
 
+/// The loops that contain an await, the largest first.
+fn waiting_loops(f: &Function, reached: impl Fn(usize) -> bool) -> Vec<(usize, Vec<bool>)> {
+    let mut sources = vec![Vec::new(); f.code.len()];
+    for pc in (0..f.code.len()).filter(|&pc| reached(pc)) {
+        for next in successors(f, pc).into_iter().flatten() {
+            sources[next].push(pc);
+        }
+    }
+    let mut loops = Vec::new();
+    for head in 0..f.code.len() {
+        if !sources[head].iter().any(|&pc| pc > head) {
+            continue;
+        }
+        let mut after = vec![false; f.code.len()];
+        let mut work = vec![head];
+        while let Some(pc) = work.pop() {
+            for next in successors(f, pc).into_iter().flatten() {
+                if !std::mem::replace(&mut after[next], true) {
+                    work.push(next);
+                }
+            }
+        }
+        // An outer loop also leads to the head, but from the code before it.
+        let mut inside = vec![false; f.code.len()];
+        inside[head] = true;
+        let mut work: Vec<_> = sources[head].iter().copied().filter(|&pc| pc > head && after[pc]).collect();
+        if work.is_empty() {
+            continue;
+        }
+        while let Some(pc) = work.pop() {
+            if !std::mem::replace(&mut inside[pc], true) {
+                work.extend(&sources[pc]);
+            }
+        }
+        if (0..f.code.len()).any(|pc| inside[pc] && f.code[pc].opcode == 42) {
+            loops.push((head, inside));
+        }
+    }
+    loops.sort_by_key(|(_, inside)| std::cmp::Reverse(inside.iter().filter(|&&at| at).count()));
+    loops
+}
+
+/// An await in a loop clears in every pass what the code before the loop left
+/// in dead registers. Release these values once, where the loop is entered.
+fn release_before_loops(f: &Function, proof: &Proof, masks: &mut [Registers]) -> bool {
+    let mut held_at = held(f, proof, masks, true);
+    let mut changed = false;
+    for (head, inside) in waiting_loops(f, |pc| proof.reachable[pc]) {
+        let mut written = EMPTY;
+        for pc in (0..f.code.len()).filter(|&pc| inside[pc]) {
+            for (edge, _) in successors(f, pc).into_iter().enumerate().filter(|(_, next)| next.is_some()) {
+                written = union(written, definitions(f, pc, edge));
+            }
+        }
+        let mut added = false;
+        for pc in 0..f.code.len() {
+            let Some(left) = held_at[pc] else { continue };
+            if inside[pc] || f.code[pc].opcode == 42 || !normal(f, pc).contains(&Some(head)) {
+                continue;
+            }
+            let kept = union(union(proof.before[pc], definitions(f, pc, 0)), union(written, masks[pc]));
+            let dead = difference(left, kept);
+            if dead != EMPTY {
+                masks[pc] = union(masks[pc], dead);
+                added = true;
+            }
+        }
+        if added {
+            held_at = held(f, proof, masks, true);
+            changed = true;
+        }
+    }
+    changed
+}
+
 impl Function {
     /// An error can leave values in registers that a pass without an error
     /// never fills: the Error, a rejected Promise, the values of the handler.
@@ -72,10 +149,8 @@ impl Function {
     /// the `try` block. Release them where the handler rejoins the other code.
     pub(crate) fn release_error_paths(&mut self) {
         let f = &*self;
-        if f.register_reps.is_none()
-            || f.handlers.is_empty()
-            || !(f.expanded || f.code.iter().any(|op| op.opcode == 42))
-        {
+        let waits = f.code.iter().any(|op| op.opcode == 42);
+        if f.register_reps.is_none() || !(waits || f.expanded && !f.handlers.is_empty()) {
             return;
         }
         let proof = Proof::compute(f);
@@ -100,10 +175,12 @@ impl Function {
                 }
             }
         }
-        if !early.is_empty() {
-            for (at, dead) in early {
-                masks[at] = union(masks[at], dead);
-            }
+        let mut changed = !early.is_empty();
+        for (at, dead) in early {
+            masks[at] = union(masks[at], dead);
+        }
+        changed |= waits && release_before_loops(f, &proof, &mut masks);
+        if changed {
             let references = proof.references;
             self.set_releases(&masks, &references);
         }
@@ -170,6 +247,32 @@ mod tests {
         };
         assert_eq!(rows(code(10), 6), [(10, 1 << 1 | 1 << 3)]);
         assert_eq!(rows(code(0), 6), []);
+    }
+
+    #[test]
+    fn values_from_before_a_loop_with_an_await_end_at_its_entry() {
+        // r0 is an argument and r1 a Promise. Nothing reads them after the
+        // entry of a loop. The second loop runs in every pass of the first.
+        let code = vec![
+            op(45, 1, 2, 0),
+            op(3, 5, 5, 0),
+            op(65, 0, 0, 0),
+            op(15, 5, 0, 10),
+            op(45, 1, 2, 0),
+            op(3, 5, 5, 0),
+            op(65, 0, 0, 0),
+            op(15, 5, 0, 2),
+            op(42, 4, 2, 0),
+            op(14, 0, 0, 6),
+            op(16, 5, 0, 0),
+        ];
+        // The outer loop fills r1 and r4 itself. The inner one clears r1 at
+        // its entry and fills only r4.
+        assert_eq!(rows(code.clone(), 10), [(1, 1 << 0), (5, 1 << 1)]);
+        // Without an await, no loop needs it.
+        let mut code = code;
+        code[8] = op(3, 5, 5, 0);
+        assert_eq!(rows(code, 10), []);
     }
 
     #[test]

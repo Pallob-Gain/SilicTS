@@ -33,23 +33,23 @@ impl Machine<'_> {
 }
 
 /// The text bytes that a frame holds. Nearly every register holds a scalar or
-/// nothing, so one test of the tag passes over it. A jump table for each
-/// register cost more than the rest of a ready await with a live text.
+/// nothing. `continue` passes over it with one test of the tag, while adding
+/// zero took more steps than the test.
 #[inline]
 pub(super) fn frame_text(slots: &[Option<Value>]) -> usize {
     let mut bytes = 0;
     for slot in slots {
-        bytes += match slot {
-            None | Some(Value::Number(_) | Value::Bool(_) | Value::Null | Value::Undefined | Value::Primitive(..)) => 0,
-            Some(Value::String(text)) => text.byte_len(),
-            Some(value) => owned_text(value),
-        };
+        match slot {
+            None | Some(Value::Number(_) | Value::Bool(_) | Value::Null | Value::Undefined | Value::Primitive(..)) => continue,
+            Some(Value::String(text)) => bytes += text.byte_len(),
+            Some(value) => bytes += owned_text(value),
+        }
     }
     debug_assert_eq!(bytes, slots.iter().flatten().map(Value::string_bytes).sum::<usize>());
     bytes
 }
 
-// Out of line, or the compiler joins both tests into one jump table again.
+// Out of line, or the compiler makes one jump table of both tests.
 #[inline(never)]
 #[cfg_attr(all(target_os = "espidf", feature = "async-hot-path"), link_section = ".uvm_async_hot.text")]
 fn owned_text(value: &Value) -> usize { value.string_bytes() }

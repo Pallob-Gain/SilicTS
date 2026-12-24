@@ -123,6 +123,15 @@ const fixtures = [
 		const m = new Meter(), c = clamp(4, 3); let out = '' + m.average(); m.limit = 4n; out += ' ' + m.average();
 		console.log(out, pick(3), pick(3n), halves(2), halves(9n), both(1n, 2n, true), both(1n, 2, true), apply(zero));
 		if (typeof c === 'number') console.log(c / 2);
+		function half(v: f64 | bigint): string { return typeof v === 'number' ? String(v / 2) : String(v); }
+		function stored(x: f64 | bigint, y: i32 | bigint): string {
+			const list = [typeof x === 'bigint' ? x : 1], row = { v: typeof x === 'bigint' ? x : 3 }, map = new Map([['a', typeof x === 'bigint' ? x : 5]]);
+			const set = new Set([typeof x === 'bigint' ? x : 7]), mapped = [x].map(v => typeof v === 'bigint' ? v : 9);
+			let out = half(list[0]!) + half(row.v) + half(map.get('a')!) + half(mapped[0]!); for (const v of set) out += half(v);
+			if (typeof x === 'bigint' && typeof y === 'bigint') { const copy = x, r = out.length > 99 ? copy : 1, s = out.length > 99 ? y : out.length > 98 ? x : 1; out += half(r) + half(s); }
+			return out;
+		}
+		console.log(stored(2, 3), stored(2n, 3n));
 	` },
 ];
 for (const fixture of fixtures) test(`BigInt: ${fixture.name}`, () => {

@@ -406,10 +406,64 @@ main();`, [
 	'10 12 588 late19473',
 	'10 12 867 late19759',
 ], ir => {
-	const [plain, ...others] = cleared(ir), again = others.pop(), open = others.pop();
-	assert.equal(others.length, 4);
+	const [plain, ...others] = cleared(ir);
+	assert.equal(others.length, 6);
 	assert.ok(plain > 0 && others.every(count => count <= plain), `${others} after ${plain}`);
-	assert.ok(open > 0 && again <= open, `${again} after ${open}`);
+}));
+
+test('dead values end before a loop with an await and never come from code that does not run', { timeout: 420000 }, t => compareTyped(t, `
+let n: i32 = 0, text = 'start', total: f64 = 0;
+function check(what: string, k: i32): void { if (k % 5 === 4) throw new Error(what + k); }
+function join(a: string, b: string): string { return a.length > 20 ? b + 'x' : a + b; }
+async function said(what: string): Promise<string> { return what.slice(0, 9); }
+async function before(k: i32): Promise<void> {
+	const a = join('late', 'a' + k), b = join(a, 'b' + n), c = join(b, a);
+	text = join(join(c, b + a), join(a + 'q', b));
+	for (let i: i32 = 0; i < 20; i++) n += await (i & 3);
+}
+async function inner(k: i32): Promise<void> {
+	for (let i: i32 = 0; i < 20; i++) {
+		try { check('late', i + k); } catch (error) {
+			const a = join(error.message, 'a' + i), b = join(a, 'b' + k), c = join(b, a), d = join(c, b);
+			try { check('next', i + n); n += k; } catch (inner) { text = join(a, b) + join(c, d) + error.message + inner.message; }
+			for (let j: i32 = 0; j < 5; j++) n += await (j & 1);
+		}
+		n += await (i & 3);
+	}
+}
+async function never(k: i32): Promise<void> {
+	for (let i: i32 = 0; i < 20; i++) {
+		try {
+			try { check('first', i + k); } catch (error) { text = error.message; } finally { const a = join(text, 'a' + i), b = join(a, 'b' + n), c = join(b, a + 'c'); text = await said(join(c, a + b)); }
+			check('last', i + n);
+		} catch (error) { n++; }
+		n += await (i & 3);
+	}
+}
+async function work(k: i32): Promise<f64> {
+	let sum: f64 = 0;
+	for (let j: i32 = 0; j < 4; j++) {
+		try { check('odd', k + j); } catch (error) {
+			if (error.message.length > 2) { for (let i: f64 = 0; i < 1000; i++) { if (i > 500) sum -= i; else sum += i * 3; } }
+		}
+		sum += await (j & 1);
+	}
+	return sum;
+}
+async function main(): Promise<void> {
+	for (let k: i32 = 0; k < 4; k++) { await before(k); console.log(n, text); await inner(k); console.log(n, text); await never(k); console.log(n, text); total += await work(k); console.log(total); }
+}
+main();`, [
+	'30 latea0qlatea0b0x', '68 latea0qlatea0b0x', '100 first19a1', '2',
+	'130 latea1qlatea1b100x', '172 latea1qlatea1b100x', '202 first19a1', '1504',
+	'232 latea2qlatea2b202x', '278 latea2qlatea2b202x', '310 first19a1', '3006',
+	'340 latea3qlatea3b310x', '390 latea3qlatea3b310x', '420 first19a1', '4508',
+], ir => {
+	const [before, handler, inner, never, work] = cleared(ir);
+	assert.deepEqual([before, handler], [0, 0]);
+	assert.ok(Math.max(inner, never, work) < 4, `${inner} ${never} ${work}`);
+	// The loop in the handler of `work` lies in an `if` and still has its integer version.
+	assert.equal(ir.match(/^ng1_pre_\d+:/gm)?.length, 1);
 }));
 
 test('the copy of a finally block for a return works on native numbers', { timeout: 420000 }, t => compareTyped(t, `

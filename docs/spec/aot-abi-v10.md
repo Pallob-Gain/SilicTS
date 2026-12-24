@@ -1205,9 +1205,15 @@ A handler can leave a reference in a register that the normal path never fills, 
 example the caught error. `runtime/src/typed/error_paths.rs` releases such a value
 where the code of the handler joins the normal code again. Without this rule, the
 release would lie on the normal path, and each `AWAIT` after it would list the
-register among its owners. A release inside a loop would run in every pass. If the
-path ends with a loop of its own, `compiler/error-exits.mjs` therefore gives the exit
-of that loop a jump, and the release lies on the jump.
+register among its owners. An instruction cannot release what it reads itself, and
+a release inside a loop would run in every pass. `compiler/error-exits.mjs` therefore
+gives every way from code that only an error reaches back to the other code a jump of
+its own, behind all loops. The release lies on this jump.
+
+The same pass looks at each loop that contains an `AWAIT`. References that the code
+before the loop left in registers, and that nothing reads or writes again in the loop,
+are released once where the loop is entered. Otherwise each `AWAIT` in the loop would
+clear them in every pass. This holds for all code, with or without a `try` block.
 
 The copies of all [integer loop versions](aot-abi-v9.md#integer-loop-versions) of a
 function share one size limit. Loops outside of a `try` block come first and loops

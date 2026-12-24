@@ -33,9 +33,14 @@ export function splitErrorExits(compiler, fn, handlers) {
 	const joins = pc => late[pc] && usual[pc + 1] && !ends(pc), jumps = new Map();
 	for (const [pc, [op, , , target]] of code.entries()) {
 		if (!late[pc] || op !== OP.JUMP_FALSE || !usual[target]) continue;
-		// The jump lies behind the loops that the branch leaves, where nothing runs into it.
-		let at = Math.max(pc, code.findLastIndex(([op, , , to], at) => op === OP.JUMP && to <= pc && at >= pc && late[at] && late[to]));
-		while (!ends(at) && !joins(at)) at++;
+		// The jump lies behind all loops, where nothing runs into it.
+		let at = pc;
+		for (;;) {
+			while (!ends(at) && !joins(at)) at++;
+			const last = code.findLastIndex(([op, , , to], end) => op === OP.JUMP && to <= at && end >= at && late[end] && late[to]);
+			if (last <= at) break;
+			at = last;
+		}
 		jumps.set(at, [...jumps.get(at) ?? [], code[pc]]);
 	}
 	const next = [], start = new Uint32Array(code.length + 1), exits = [];

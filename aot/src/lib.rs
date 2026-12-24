@@ -1809,8 +1809,11 @@ fn suspension_entries(function: &ir::Function, roots_only: bool) -> Option<Vec<[
     for reg in 0..function.arity {
         mark(&mut entry[0], reg);
     }
-    let mut queued = vec![true; entry.len()];
-    let mut work = std::collections::VecDeque::from_iter(0..entry.len());
+    // Code that nothing reaches fills no register.
+    let mut queued = vec![false; entry.len()];
+    let mut reached = vec![false; entry.len()];
+    let mut work = std::collections::VecDeque::from([0]);
+    reached[0] = true;
     let mut visits = 1_000_000usize;
     while let Some(pc) = work.pop_front() {
         // Abandon the optional reduction, never publish a partial proof.
@@ -1853,7 +1856,7 @@ fn suspension_entries(function: &ir::Function, roots_only: bool) -> Option<Vec<[
         let mut merge = |next: usize, incoming: Slots| {
             let old = entry[next];
             let joined = std::array::from_fn(|i| old[i] | incoming[i]);
-            if joined != old {
+            if !std::mem::replace(&mut reached[next], true) || joined != old {
                 entry[next] = joined;
                 if !queued[next] {
                     queued[next] = true;

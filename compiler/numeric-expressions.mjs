@@ -351,7 +351,7 @@ export function machineExpressions(validator, declarations, options) {
 			results.set(decl, own);
 			return own;
 		}
-		const variants = armTypes(numericReturns(decl.body)).filter(Boolean);
+		const variants = numericReturns(decl.body).map(n => term(n)).filter(Boolean);
 		const result = variants.length ? commonType(variants.map(t => typeof t === 'string' ? t : constantType(t)), { pointer }) : undefined;
 		results.set(decl, result);
 		return result;
@@ -867,15 +867,6 @@ export function machineExpressions(validator, declarations, options) {
 	function term(node, destination) {
 		return constant(node) ?? expression(node, destination);
 	}
-	// The number types of values that share one place. After a test for bigint,
-	// x: f64 | bigint is no number, but a literal beside it still becomes f64,
-	// as in the declaration of x.
-	function armTypes(nodes, destination) {
-		const own = nodes.map(n => term(n, destination));
-		if (!own.some(Boolean)) return own;
-		return own.map((type, i) => type ?? alternatives(nodes[i]).map(unwrap)
-			.map(arm => isRead(arm) && isBigInt(typeAt(arm)) ? source(arm, undefined, true) : undefined).find(Boolean));
-	}
 	function joined(nodes, destination, op) {
 		const param = nodes.find(parameterValue);
 		if (param && nodes.some(n => numeric(typeAt(n)) || types.nativeKind(typeAt(n)))) return genericError(param);
@@ -885,7 +876,7 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		// Read each operand once. A second read of a || b || c would double the
 		// work at every level, because only a number leaves a cached result.
-		const terms = armTypes(nodes, destination), split = nodes.find((n, i) => !terms[i] && isSplit(typeAt(n)));
+		const terms = nodes.map(n => term(n, destination)), split = nodes.find((n, i) => !terms[i] && isSplit(typeAt(n)));
 		if (split) return report(split, 98019, 'This value can have different numeric types. Narrow it first or give each of its sources the same type.');
 		const arms = terms.filter(Boolean);
 		if (!arms.length) return;
@@ -1389,8 +1380,7 @@ export function machineExpressions(validator, declarations, options) {
 			// kind to the common type. Break cycles in self-referential input.
 			arrayKinds.set(node, undefined);
 			const items = node.elements.filter(e => !ts.isOmittedExpression(e));
-			const spreads = items.filter(ts.isSpreadElement), single = armTypes(items.filter(n => !ts.isSpreadElement(n)), to);
-			const terms = items.map(n => ts.isSpreadElement(n) ? arrayElement(n.expression) : single.shift()).filter(Boolean);
+			const terms = items.map(n => ts.isSpreadElement(n) ? arrayElement(n.expression) : term(n, to)).filter(Boolean);
 			if (js(node) && terms.length && !to) terms.splice(0, terms.length, 'f64');
 			const integerConstants = terms.length && terms.every(t => typeof t !== 'string' && t.family !== 'floating');
 			const kind = to ?? (integerConstants ? underlyingType(terms) : terms.length ? commonType(terms, { pointer }) : undefined);
@@ -1444,7 +1434,7 @@ export function machineExpressions(validator, declarations, options) {
 		const found = widths.get(JSON.stringify(path));
 		return found && joinWidths(found, pointer);
 	}
-	const signatureTools = { constructorProjections: options.constructorProjections, contextOf, alternatives, entryWidths, mixedWidth, seeded, checker, annotated, builtins, term, armTypes, arrayElement, indexType, pointer, report, symbolOf, seeds, contexts, projectedMember, returns, binding, enumWidth, reaches, hasProjection: options.hasProjection };
+	const signatureTools = { constructorProjections: options.constructorProjections, contextOf, alternatives, entryWidths, mixedWidth, seeded, checker, annotated, builtins, term, arrayElement, indexType, pointer, report, symbolOf, seeds, contexts, projectedMember, returns, binding, enumWidth, reaches, hasProjection: options.hasProjection };
 	function projectedMember(node, member) {
 		const seen = new Set();
 		for (;;) {
@@ -2097,12 +2087,7 @@ export function machineExpressions(validator, declarations, options) {
 		if (width === 'f32' && constant(node)) return 'f64';
 		return source(node) ?? width;
 	}
-	function isRead(node) {
-		return ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node);
-	}
-	// With `lend`, a read of a bigint gives the number type that its
-	// declaration also names.
-	function source(node, destination, lend = false) {
+	function source(node, destination) {
 		if (ts.isPropertyAccessExpression(node) || ts.isIdentifier(node)) {
 			const member = symbolOf(node)?.valueDeclaration;
 			// Like every constant, a member takes the type of its destination.
@@ -2110,8 +2095,6 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		const c = constant(node);
 		if (c) return destination ?? defaultType(c);
-		// The declaration can also allow a number, but this value is a bigint.
-		if (!lend && isRead(node) && isBigInt(typeAt(node))) return;
 		if (ts.isBinaryExpression(node)) return binary(node, destination);
 		if (ts.isConditionalExpression(node)) return joined([node.whenTrue, node.whenFalse], destination, '?:');
 		if (ts.isCallExpression(node) || ts.isNewExpression(node)) return call(node, destination);
