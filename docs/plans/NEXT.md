@@ -10,8 +10,9 @@ Since 2026-12-14 the remaining work follows stages NG1 to NG10 of the [native-ga
 
 ## Start here on dev_claude
 
-`dev_claude` continues from `a4177d444`, the last commit on `dev_pending`. It is
-local and unpushed. It completes the remaining NG and N1 work.
+`dev_claude` continues from `a4177d444`, the last commit on `dev_pending`. The
+user approved one push, up to `8d2c3ce01`. Ask again before every later push. The
+branch completes the remaining NG and N1 work.
 [changes.md](changes.md#completion-of-the-ng-stages-on-dev_claude-from-2026-12-22-utc)
 records what landed. `node tools/board-kit.mjs analyze` prints all 60 cycle limits
 for a sealed session. The baseline meets 32 of them, the finished tree 44
@@ -44,6 +45,7 @@ a fix pass before it merges into `dev_claude`.
 | `claude/late-fixes`, `claude/ng-checked` | NG3, NG10 | Merged: checked divisions in place, tests of a value after a call (`compiler/narrowing.mjs`), releases of expanded methods |
 | `claude/ng-constructors` | NG4, NG6 | Merged: direct fields for constructed objects across the program |
 | `claude/ng-rules` | N1 | Merged: one stored number type for joined containers, scripts, setters and generic results |
+| `claude/async-bodies` | after NG10 | Async functions run like ordinary functions between two awaits ([log](changes.md#async-functions-at-the-speed-of-ordinary-functions-2026-12-23)) |
 | `claude/growth-candidate`, `claude/growth-control` | NG2 | Measurement only: table growth on and off. Never merge them |
 
 **Ordinary code was slow.** The pinned suites keep every list and object inside one
@@ -86,7 +88,13 @@ None of these blocks a stage. Each is a task of its own.
   does more than set fields, uses the ordinary property access. Each `new` with
   direct fields repeats the construction inline, about 1 KB of package per site
   for a large class.
-- **Limit.** A program can hold at most 1,024 ordinary containers at a time.
+- **Limit.** A program can hold at most 1,024 ordinary containers and 256 pending
+  Promises at a time.
+- **Async.** Containers that pass through `Promise.all`, `.then` or a list of
+  Promises use the general form in the whole program. An uncaught error of an async
+  function is reported without its source position. A called async function that
+  contains an `await` always gets a frame of its own, even on a path that never
+  reaches the `await`.
 - **Not measured on the board.** The Wi-Fi build without SoftAP and the separate
   effect of hardware loops, which stay off by default.
 

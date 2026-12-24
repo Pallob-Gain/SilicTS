@@ -35,6 +35,11 @@ node tools/silicts.mjs firmware out/timers.uvm -o out/timers-device
 
 An async function starts immediately and returns a Promise. `await` suspends that function, retaining its locals and pending `finally` completions. Other ready application work can then run. Resuming an `await` uses the Promise job queue, including when the awaited value is already settled. Ordinary synchronous code continues running until it returns or reaches an `await`; a timer cannot interrupt an infinite synchronous loop.
 
+The word `async` does not make code slower. A loop in an async function runs the same machine code as in an ordinary function, whether the function waits before it, after it or never. Only these steps have a cost:
+
+- An `await` lets other ready work run first and then continues. If nothing else is ready, it continues at once. Avoid an `await` in the innermost loop when the value is already there.
+- A call of an async function makes a Promise for its caller. If the function contains no `await`, it runs like an ordinary call, and the Promise is made only when the caller can use it. For a small helper in a hot loop, an ordinary function is still the cheapest.
+
 `setTimeout(callback, milliseconds)` schedules one callback. `setInterval(callback, milliseconds)` repeats until cancelled. Both return a numeric timer identity. `clearTimeout(id)` and `clearInterval(id)` cancel either kind; clearing an inactive identity does nothing. Delays are scheduling requests, not deadlines or promises of microsecond precision. Timer callbacks and serial/UI callbacks run on the same application execution owner, never concurrently.
 
 ```ts

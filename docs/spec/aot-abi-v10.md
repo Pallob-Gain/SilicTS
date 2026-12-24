@@ -397,7 +397,9 @@ text can reuse the storage of the text in its own destination, which is
 therefore not released first. Constants of at most 64 bytes stay.
 
 A dead value from before a loop is released once, in front of the loop. A loop
-without an instruction of the kind above contains no added release.
+without an instruction of the kind above contains no added release. An `AWAIT`
+counts as an instruction of that kind, because other jobs run there. Its
+suspension mask already releases every register that is dead after it.
 
 ## Direct-access layouts
 
@@ -567,7 +569,7 @@ borrows out of generated code, and keep view geometry immutable.
 
 The [sequence pass](aot-abi-v9.md) gives up to four accesses of recognised
 loops a private window. `aot/src/seq/shared.rs` serves the other element
-accesses of a synchronous body without handlers. A window belongs to one
+accesses of a body without handlers, except generators. A window belongs to one
 register that holds a view, buffer or list. The first successful checked
 access opens it. All later accesses to that value use it, in the same loop, in
 later loops and after calls. Copies that only stage a receiver count as their
@@ -586,7 +588,8 @@ A window is closed, and its length set to zero, before any operation that can
 invalidate it:
 
 - For every window: an assignment, an ownership-taking move or a release of the
-  owning register.
+  owning register, and an `AWAIT`. Other jobs run during a wait, and the resumed
+  invocation starts with empty native locals.
 - For lists and their lengths also: every operation that is not known to keep
   all lists in place, which includes each call, push, pop and property access
   that can run code. The checked path of an indexed list write closes them too,
@@ -721,8 +724,7 @@ keeps its own test. Its miss goes to the ordinary access, which then stores the
 position and reports the exact trap. A conversion always keeps its test. Only
 recorded native text and scalar kernels may appear in a strip, and the emitter
 checks this on the text itself. Budgeted bodies and loops replaced by an integer
-version have no strips. A function that suspends has no windows, so only its
-loops of native scalar work have strips.
+version have no strips. The same holds for a loop that contains an `AWAIT`.
 
 ### Record views
 
@@ -741,7 +743,7 @@ scalar words.
 The frame slot of the receiver owns the record. A sealed body never moves and
 its layout never changes. The address is valid until the slot is assigned,
 released, moved out or read by an operation other than a field access or a
-plain copy. Suspension and return end it too.
+plain copy. An `AWAIT` and a return end it too.
 
 An ordinary object can hold its fields in the same packed form. A new, deleted
 or redefined property replaces that body, through any alias. Bit 24
@@ -1123,6 +1125,45 @@ typed view kind because ordinary and clamped byte writes differ. The first
 iteration performs checked operations. Later iterations preserve source
 order even when subviews overlap. The shortest span limits the direct path.
 Rebuild the paired emitter and runtime together.
+
+### Code between two awaits
+
+Only an `AWAIT` or a generator operation can leave a body and enter it again. An
+async function without one is generated like an ordinary function. Only its
+return and an uncaught throw use the async entry points.
+
+In a function with an `AWAIT`, all code between two of them uses the same
+windows, views, native locals and loop versions as an ordinary function. The
+`AWAIT` itself is the boundary:
+
+- It reads every register that the code after it can read, on the normal and on
+  the exceptional edge. A native local that is newer than its slot is written
+  back there, not earlier. The suspension mask names the registers that are dead.
+- It closes all windows, views, cursors, cached lengths and freshness facts.
+- After a wait the invocation begins again. It loads the native locals that the
+  following code needs from the frame. A ready `AWAIT` keeps them.
+- With a [verified result](package-v40.md#scalar-await-results) and a Promise as
+  its operand, the runtime writes the value to the frame, and the native local is
+  loaded from there. An `AWAIT` of a scalar copies the native operand.
+
+Generators keep the earlier plan: they write every live local back and hold no
+window.
+
+### Calls of async functions
+
+`uvm_aot_async_call` receives two marks beside the function. Bit 31 says that the
+next instruction awaits the result and that nothing else reads it. Bit 30
+(`PLAIN_ASYNC_CALL`) says that the body of the callee contains no `AWAIT`. Such a
+body cannot wait. It runs in an ordinary frame, with the argument window that a
+direct call lends, and no scheduler state is made for it. Its return or its
+uncaught throw settles the Promise. The order of all jobs stays the same, because
+the caller's `AWAIT` still takes its turn. A body with an `AWAIT` receives its own
+arguments, since it can outlive the call.
+
+An async body starts one frame below its caller. When it continues after a wait,
+it stands at depth 1, or at depth 2 during the turn of its caller. The host
+therefore bounds its depth by its direct callers, like that of an ordinary
+function. A body that a closure or a generator can enter has no bound.
 
 ### Async scalar entries
 

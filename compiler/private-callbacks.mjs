@@ -28,7 +28,7 @@ function candidate(c, fn, calls, parameter) {
 	const literal = ts.isArrowFunction(argument);
 	const body = literal ? argument : ts.isIdentifier(argument) && c.graph.functionDeclaration(argument);
 	if (!body || (!literal && (!c.graph.functions.has(body) || !ts.isSourceFile(body.parent))) ||
-		body === fn || body.modifiers?.length || body.asteriskToken || body.typeParameters ||
+		body === fn || body.modifiers?.some(m => m.kind !== ts.SyntaxKind.AsyncKeyword) || body.asteriskToken || body.typeParameters ||
 		body.parameters.some(p => !ts.isIdentifier(p.name) || p.name.text === 'this' || p.dotDotDotToken ||
 			p.questionToken || p.initializer)) return;
 	for (const site of calls) {

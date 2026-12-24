@@ -995,17 +995,9 @@ class BootstrapCompiler extends Compiler {
 		fn.callSites.push({ function: callee.id, node });
 		const heap = this.machineFields ?? this.typedHeap;
 		const receivers = heap?.moduleReceivers.get(declaration);
-		// A suspended frame only takes over module variables that every job
-		// updates through the same cell. A synchronous call can pass whatever
-		// its closure would have captured at this point.
-		const cells = heap?.directCalls?.has(declaration) && !callee.captureThis && !callee.recordSignature &&
-			callee.captureSymbols?.every(symbol => {
-				if (!callee.async) return true;
-				const decl = symbol.valueDeclaration;
-				return decl && ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) &&
-					(decl.parent.flags & ts.NodeFlags.Let) && ts.isVariableStatement(decl.parent.parent) &&
-					decl.parent.parent.parent === declaration.parent && !this.asyncLanguage.copiedCaptures?.has(symbol);
-			});
+		// Pass whatever a closure would capture at this point. An async callee
+		// can outlive the call, and its frame then owns the same handles.
+		const cells = heap?.directCalls?.has(declaration) && !callee.captureThis && !callee.recordSignature;
 		if (!callee.receivesThis && callee.captureSymbols?.length &&
 			(cells || receivers && callee.captureSymbols.every(symbol => receivers.has(symbol)))) {
 			// The queued body already reserves the leading argument slots.

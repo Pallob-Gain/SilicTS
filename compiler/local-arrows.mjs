@@ -1,6 +1,7 @@
 // SilicTS UVM40 local arrow specialization. Project license not selected.
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
+import { callOp } from './opcodes.mjs';
 import { REP } from './types.mjs';
 
 const arithmetic = new Set([ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.AsteriskToken,
@@ -169,7 +170,7 @@ export function localArrow(compiler, declaration) {
 	const arrow = declaration.initializer, statement = declaration.parent.parent;
 	if (!arrow || !ts.isArrowFunction(arrow) || !(declaration.parent.flags & ts.NodeFlags.Const) ||
 		!ts.isIdentifier(declaration.name) || declaration.type || !ts.isVariableStatement(statement) ||
-		arrow.modifiers?.length || arrow.typeParameters?.length || arrow.parameters.length > 4) return;
+		arrow.typeParameters?.length || arrow.parameters.length > 4) return;
 	const block = statement.parent;
 	if (!ts.isBlock(block)) return;
 	const owner = ts.findAncestor(block, node => ts.isFunctionLike(node) || ts.isClassLike(node));
@@ -201,7 +202,8 @@ export function localArrow(compiler, declaration) {
 	// Nested event handlers have their own activation. Only substitute
 	// proven local scalar operations there, never manufacture a new capture
 	// prefix across an enclosing callback or a TSX component boundary.
-	const inline = inlineOf(compiler, declaration, calls, owner);
+	// The call of an async arrow is a Promise, not the value of its body.
+	const inline = arrow.modifiers?.length ? undefined : inlineOf(compiler, declaration, calls, owner);
 	if (!inline && (!ts.isFunctionDeclaration(owner) || !ts.isSourceFile(owner.parent) ||
 		owner.parent.languageVariant === ts.LanguageVariant.JSX)) return;
 	return { arrow, inline, aliases, owner };
@@ -212,7 +214,7 @@ export function callLocalArrow(fn, node, local) {
 	if (!local.inline) {
 		fn.calls.add(local.callee.id);
 		fn.callSites.push({ function: local.callee.id, node });
-		return fn.callValues(OP.CALL, local.callee.id, [...local.prefix, ...values], node);
+		return fn.callValues(callOp(local.callee), local.callee.id, [...local.prefix, ...values], node);
 	}
 	// Evaluate every argument once before checking any of them. A later
 	// argument may mutate a captured binding or throw before the call.

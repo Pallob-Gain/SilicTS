@@ -114,7 +114,9 @@ test('fixed UVM40 resumes restore only live scalar inputs after fulfillment and 
 		console.log(await sample(gauges[0], 4));
 		console.log(gauge.count);
 		console.log(await value(false, 2.5, 10.25, 3.5));
-		console.log(await value(true, 2.5, 10.25, 3.5));
+		// A function that is also called through a variable checks its parameters.
+		const calls: Array<(fail: boolean, success: f64, base: f64, failure: f64) => Promise<f64>> = [value];
+		console.log(await calls[0](true, 2.5, 10.25, 3.5));
 		console.log('done');
 	`, { fileName: join(directory, 'resume.ts'), target: 'desktop', packageVersion: 40 }));
 	const app = await buildAot({ input, output: join(directory, 'resume' + suffix), clang, emitIr,

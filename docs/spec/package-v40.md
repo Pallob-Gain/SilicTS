@@ -49,8 +49,8 @@ bits keep the ordinary count and base encoding. No AOT window hint can
 originate from a wire flag.
 
 The destination remains a bounded register with the ordinary inferred
-return representation. It must be a dedicated sink in a synchronous,
-non-generator caller. No parameter, catch, resume, source operand or
+return representation. It must be a dedicated sink in a caller that is no
+generator. No parameter, catch, resume, source operand or
 ordinary destination can use the slot. The independent verifier checks
 the full function, including implicit argument reads and unreachable
 instructions. All calls to the sink must have proven immediate results
@@ -272,6 +272,19 @@ moves, loop edges, overlapping writes and catch destinations. Pending
 evidence must propagate before either side commits the final table.
 A missing proof, a Promise or an incompatible write requires `Dyn`.
 An annotation on a Promise cannot prove the representation of its payload.
+
+The Promise of a direct call has such a proof. If every value that reaches the
+operand of an `AWAIT` is the result of an `ASYNC_CALL`, or a `MOVE` of one, and
+all these functions return the same known representation, the `AWAIT` delivers
+it. Null and undefined count as unknown. The signature result of an async
+function stays `Dyn`, because its caller receives a Promise. The type rounds
+keep the delivered representation beside the signature, and a `RETURN` of
+another async call gives none.
+
+`ASYNC_CALL` passes its argument window like `CALL`. The parameters of an async
+function therefore have the joined representation of all their arguments, as
+long as no closure, host callback or generator can enter the function.
+
 This rule supersedes the older unconditional dynamic result for this
 opcode. The wire format stays the same. Rebuild affected packages and
 their native images together because the verifier checks exact claims.
@@ -322,7 +335,7 @@ claims.
 The compiler can [expand a small method](../classes-guide.md) at its call. The
 references which the method held then stay in registers of the caller. Bit 3 of
 the signature flags marks a function that contains such a body. It is invalid
-together with the async or generator bit. The mark changes no type and proves
+together with the generator bit. The mark changes no type and proves
 nothing. It asks for [early releases](aot-abi-v10.md#releases-of-expanded-methods),
 which both executors derive from the verified code.
 

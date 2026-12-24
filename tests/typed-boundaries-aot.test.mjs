@@ -110,16 +110,19 @@ test('a malformed async call fails before its first await', { timeout: 300000 },
 	const { input, output, publish, build } = files;
 	// A malformed async call must fail the second parameter on fresh entry.
 	// AWAIT never starts, and the fatal check must not become a rejection.
-	const asyncCall = compile(`
+	// The list hands the function to unknown callers, so it checks its input.
+	const program = `
 		async function checked(x: f64, ok: boolean) {
 			await Promise.resolve();
 			return ok ? x * 2 : -x;
 		}
+		const others = [checked];
 		async function send(pad: f64, x: f64, ok: boolean) {
 			return pad + await checked(x, ok);
 		}
-		console.log(await send(7, 2, true));
-	`);
+		console.log(await send(7, 2, true), others.length);
+	`;
+	const asyncCall = compile(program);
 	const send = asyncCall.body('send').find(i => i.op === OP.ASYNC_CALL);
 	assert.equal(send.c >>> 16, 2);
 	asyncCall.binary.writeUInt16LE(0, send.offset + 4); // pad and x are both numbers
@@ -133,6 +136,16 @@ test('a malformed async call fails before its first await', { timeout: 300000 },
 		assert.equal(reply.failure.pc, 1);
 	}
 	assert.equal(native.metrics.instructions, reference.metrics.instructions);
+	// With only direct calls the parameters have verified types and no checks.
+	// Every loader then rejects the package.
+	const direct = compile(program.replace('const others = [checked];', 'const others = [0];'));
+	assert.ok(!direct.body('checked').some(i => i.op === OP.UNBOX));
+	const call = direct.body('send').find(i => i.op === OP.ASYNC_CALL);
+	direct.binary.writeUInt16LE(0, call.offset + 4);
+	await publish(direct.binary);
+	const loaded = execute(runtime, [input]);
+	assert.notEqual(loaded.status, 0);
+	assert.match(loaded.stderr, /UVM40 signature mismatch in checked/);
 });
 
 test('a reused register keeps a field value alive at a later suspension', { timeout: 300000 }, async t => {
@@ -144,8 +157,10 @@ test('a reused register keeps a field value alive at a later suspension', { time
 	for (const writing of [true, false]) {
 		const program = compile(`
 			interface Counter { n: i32 }
+			const kept: Counter[] = [];
 			async function roll() {
 				const c: Counter = { n: 0 };
+				kept.push(c);
 				let x: i32 = 0, i: i32 = 0;
 				do { ${writing ? 'x = i + 1; c.n = x;' : 'c.n = i + 1; x = c.n;'} i++; } while (i < 5);
 				await 0;

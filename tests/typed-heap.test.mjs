@@ -258,7 +258,7 @@ test('STRUCT_NEW takes a prototype and up to 64 fields, with larger records reta
 	}
 });
 
-async function checkOutput(t, binary, expected) {
+async function checkOutput(t, binary, expected, waits = false) {
 	const runtime = process.env.UVM_RUNTIME ?? resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'debug',
 		process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
 	await mkdir(resolve('out'), { recursive: true });
@@ -270,6 +270,12 @@ async function checkOutput(t, binary, expected) {
 	assert.ifError(result.error);
 	assert.equal(result.status, 0, result.stderr);
 	const frames = decodeOutput(result.stdout);
+	if (waits) {
+		// Each turn has its own frame. Compare the start and the reset together.
+		assert.ok(frames.every(frame => !frame.faulted), JSON.stringify(frames.map(frame => frame.failure)));
+		assert.deepEqual(frames.flatMap(frame => frame.logs), [...expected, ...expected]);
+		return;
+	}
 	assert.equal(frames.length, 2);
 	for (const frame of frames) {
 		assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
@@ -1477,7 +1483,7 @@ test('startup slot pressure is bounded and an unused field initializer still run
 	await checkOutput(t, many.binary, Array(3).fill('1 1 2 3 4 5 6 7'));
 });
 
-test('shared, identity-observable and suspended startup fields retain their backing records', async t => {
+test('shared and identity-observable startup fields retain their backing records, also across an await', async t => {
 	const result = compile(`
 		const point={x:1};
 		const alias=point;
@@ -1490,12 +1496,23 @@ test('shared, identity-observable and suspended startup fields retain their back
 		console.log(point.x,counter.y,id.z,id===id);`);
 	assert.equal(result.all.filter(i => i.op === OP.STRUCT_NEW).length, 3);
 	await checkOutput(t, result.binary, ['2 3 4 true']);
-	const async = compile(`
+	// Another job runs during the await. It can only change what it can reach.
+	const own = compile(`
 		const point={x:1};
 		point.x++;
 		await Promise.resolve(0);
 		console.log(point.x);`);
-	assert.ok(async.all.some(i => i.op === OP.STRUCT_NEW));
+	assert.ok(!own.all.some(i => i.op === OP.STRUCT_NEW));
+	await checkOutput(t, own.binary, ['2'], true);
+	const shared = compile(`
+		const point={x:1};
+		async function change(){await Promise.resolve(0);point.x*=5;}
+		const pending=change();
+		point.x++;
+		await pending;
+		console.log(point.x);`);
+	assert.ok(shared.all.some(i => i.op === OP.STRUCT_NEW));
+	await checkOutput(t, shared.binary, ['10'], true);
 });
 
 test('retained class values preserve identity and shared writes through array aliases, pushes and replacement', async t => {

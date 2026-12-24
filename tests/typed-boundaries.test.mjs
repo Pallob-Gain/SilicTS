@@ -124,7 +124,7 @@ test('mutable, early and hoisted captures retain their shared cells', () => {
 	for (const name of ['nested', 'mixed']) assert.ok(!body(name).some(i => i.op === OP.CELL), name);
 });
 
-test('async checks use the argument window and never become signature claims', () => {
+test('async functions claim the types of their direct calls and check the input of other calls', () => {
 	const program = `
 		interface Reading { value: f64; }
 		async function twice(value: f64, positive: boolean) {
@@ -149,18 +149,19 @@ test('async checks use the argument window and never become signature claims', (
 		console.log(await read({ value: 4 }, 0, [2]), await defaulted(), await maybe());
 	`;
 	const { binary, functions, body } = compile(program);
-	const first = body('twice').slice(0, 2).map(i => [i.op, i.a, i.b, i.c]);
-	assert.deepEqual(first, [[OP.UNBOX, 0, 0, REP.NUMBER], [OP.UNBOX, 1, 1, REP.BOOL]]);
+	// Every caller of twice is known, exactly as for an ordinary function.
+	assert.ok(!body('twice').some(i => i.op === OP.UNBOX));
 	const signature = functions.find(f => f.name === 'twice').signature;
-	for (let i = 0; i < 2; i++) assert.equal(binary.readUInt16LE(signature + 4 + i * 2), REP.DYN);
+	assert.deepEqual([0, 1].map(i => binary.readUInt16LE(signature + 4 + i * 2)), [REP.NUMBER, REP.BOOL]);
 	const method = functions.find(f => f.name.startsWith('Scale_apply_'));
 	assert.equal(method.code[0].op, OP.UNBOX);
-	assert.equal(method.code[0].a, 1); // the receiver occupies slot 0
+	assert.equal(method.code[0].b, 1); // the receiver occupies slot 0
+	assert.equal(binary.readUInt16LE(method.signature + 6), REP.DYN);
 	// The field of the instance is read in place with its stored type.
 	assert.deepEqual(method.code.filter(i => i.op === OP.FIELD_GET).map(i => i.c >>> 16), [10]);
 	assert.ok(!method.code.some(i => i.op === OP.VALUE_OP && i.b === VALUE.GET));
 	const callback = functions.find(f => f.name.startsWith('callback_') && f.code[0].op === OP.UNBOX &&
-		f.code[0].a === 1 && f.code.some(i => i.op === OP.AWAIT));
+		f.code[0].b === 1 && f.code.some(i => i.op === OP.AWAIT));
 	assert.ok(callback, 'the captured offset precedes the numeric callback parameter');
 	const read = body('read');
 	const pc = read.findIndex(i => i.op === OP.SEQ_GET && read[i.pc + 1]?.op === OP.UNBOX);
@@ -194,7 +195,7 @@ test('UVM40 literal parameter defaults check only supplied values and keep the r
 	`;
 	const { body, functions } = compile(program);
 	const method = functions.find(f => f.name.startsWith('Scale_apply_')).code;
-	assert.deepEqual([method[0].op, method[0].a, method[0].b, method[0].c], [OP.UNBOX, 1, 1, REP.NUMBER]);
+	assert.deepEqual([method[0].op, method[0].b, method[0].c], [OP.UNBOX, 1, REP.NUMBER]);
 	function defaults(code) {
 		return code.filter(i => i.op === OP.TAG_TEST && i.c === (1 << REP.UNDEFINED)).map(test => {
 			const { pc } = test;
