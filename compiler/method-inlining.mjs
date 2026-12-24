@@ -1,6 +1,7 @@
 // SilicTS inline expansion of direct method calls. Project license not selected.
 import { OP, writes } from './opcodes.mjs';
-import { WINDOWS, reads, rename, window } from './operands.mjs';
+import { WINDOWS, awaitedOnce, catchable, reads, rename, window } from './operands.mjs';
+import { REP, programTypes } from './types.mjs';
 
 const BODY_LIMIT = 80, GROWTH_LIMIT = 600, REGISTER_LIMIT = 224, DEPTH_LIMIT = 4;
 // These operations belong to the activation they run in.
@@ -9,8 +10,10 @@ const ACTIVATION = new Set([OP.AWAIT, OP.GENERATOR_START, OP.GENERATOR_YIELD]);
 const jumps = op => op === OP.JUMP || op === OP.JUMP_FALSE;
 
 function describe(fn, arity, handlers) {
-	if (!fn.receivesThis || fn.async || fn.generator || fn.fixedRegisters || (fn.restIndex ?? 255) !== 255 || handlers.length ||
+	if (!fn.receivesThis || fn.generator || fn.fixedRegisters || (fn.restIndex ?? 255) !== 255 || handlers.length ||
 		fn.captureCount || !arity || fn.instructions.length > BODY_LIMIT || fn.instructions.some(([op]) => ACTIVATION.has(op))) return;
+	// An error of an async body reaches the handler at the AWAIT, after a turn.
+	if (fn.async && fn.instructions.some(instruction => instruction[0] === OP.THROW || catchable(instruction))) return;
 	const written = new Set(), windowed = new Set();
 	for (const instruction of fn.instructions) {
 		for (const register of writes(instruction)) written.add(register);
@@ -22,6 +25,22 @@ function describe(fn, arity, handlers) {
 	// its own argument instead.
 	const checks = new Map((fn.scalarInputs ?? []).map(({ register, rep }) => [register, rep]));
 	return { fn, arity, checks, windowed, written };
+}
+
+// The result of these operations is a text, a number, a Boolean or a new record.
+const PLAIN = new Set([OP.CONST, OP.TEXT, OP.ADD, OP.STRUCT_NEW, OP.UNBOX]);
+/** Whether the value of a RETURN is never a Promise. An async function would wait for that. */
+function returnsPlain(code, pc, reps) {
+	const targets = new Set(code.filter(([op]) => jumps(op)).map(([, , , target]) => target));
+	let register = code[pc][1];
+	for (;;) {
+		if (reps[register] !== REP.DYN) return true;
+		if (targets.has(pc) || --pc < 0) return false;
+		const instruction = code[pc], [op, , source] = instruction;
+		if (jumps(op) || !writes(instruction).includes(register)) continue;
+		if (op !== OP.MOVE) return PLAIN.has(op);
+		register = source;
+	}
 }
 
 /** Registers of the loops of a function: every pc between a jump back and its target. */
@@ -38,6 +57,8 @@ function loopPCs(code) {
  * Only a body that cannot suspend or catch is expanded, so a failure reaches
  * the same handler. Its source position stays that of the method. The caller
  * may suspend: its registers then keep the expanded values.
+ * A call of an async method is expanded if the next instruction awaits it and
+ * its result cannot be a Promise. The AWAIT stays and takes the same turn.
  * Returns whether any call was expanded.
  */
 export function inlineMethods(compiler) {
@@ -51,6 +72,10 @@ export function inlineMethods(compiler) {
 	const bodies = functions.map(fn => describe(fn, arity.get(fn.id) ?? 0, handlers.get(fn.id) ?? []));
 	if (!bodies.some(Boolean)) return false;
 	let expanded = false;
+	const waits = functions.some(fn => fn.instructions.some(([op, , target]) => op === OP.ASYNC_CALL && bodies[target]));
+	const { registers: reps } = waits ? programTypes(compiler) : {};
+	for (const [id, body] of bodies.entries())
+		if (body?.fn.async && !(waits && body.fn.instructions.every(([op], pc) => op !== OP.RETURN || returnsPlain(body.fn.instructions, pc, reps[id])))) bodies[id] = undefined;
 	// Expand from the original bodies, whatever happens to a method itself.
 	const originals = bodies.map((body, id) => body && {
 		...body, code: functions[id].instructions.map(instruction => [...instruction]), registers: functions[id].registers,
@@ -65,8 +90,8 @@ export function inlineMethods(compiler) {
 		let origin = fn.instructions.map(() => []);
 		for (;;) {
 			const inside = loopPCs(fn.instructions);
-			const pc = fn.instructions.findIndex(([op, , target], at) => op === OP.CALL && inside[at] && originals[target] &&
-				target !== fn.id && origin[at].length < DEPTH_LIMIT && !origin[at].includes(target) &&
+			const pc = fn.instructions.findIndex(([op, , target], at) => (op === OP.CALL || op === OP.ASYNC_CALL) && inside[at] && originals[target] &&
+				target !== fn.id && (op === OP.CALL || awaitedOnce(fn.instructions, handlers.get(fn.id) ?? [], at)) && origin[at].length < DEPTH_LIMIT && !origin[at].includes(target) &&
 				growth + originals[target].code.length <= GROWTH_LIMIT &&
 				fn.registers + originals[target].registers + 1 <= REGISTER_LIMIT);
 			if (pc < 0) break;

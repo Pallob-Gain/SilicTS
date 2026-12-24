@@ -21,7 +21,7 @@
 // SILICTS_REGISTER_REPORT=1 to print each function's register counts.
 
 import { CALL_DISCARD, OP, writes, writesA } from './opcodes.mjs';
-import { KNOWN, WINDOWS, reads, rename, window } from './operands.mjs';
+import { KNOWN, WINDOWS, awaitedOnce, catchable, reads, rename, window } from './operands.mjs';
 import { discardableResult, indirectEntries, markBoundaries, markBoxes, promisedResults, registerRepresentations, programTypes, stateRepresentations, REP } from './types.mjs';
 import { MACHINE_OP, MACHINE_PACKAGE_VERSION, RECORD_REP, checkMachineOperands, unaryMachineOp } from './numeric-bytecode.mjs';
 import { holdLoopFields } from './loop-fields.mjs';
@@ -46,10 +46,6 @@ const TRACED_FIELD = 13;
 // without a reader. Each needs a number of its own: `shareArgumentWindows`
 // takes 64 to 191, and the other classes of `allocateFunction` are below 32.
 const ARGUMENTS = 255, SINK = 254, AWAITED = 253, UNREAD = 63;
-// Instructions with a normal successor and an exceptional edge to the handler.
-const CAUGHT = new Set([33, 40, 42, 43, 56, 57, 58, 61, 64]);
-// A failing typed JSON.parse<T> enters the catch block before writing its result.
-const catchable = ([op, , b]) => CAUGHT.has(op) || (op === OP.VALUE_OP && b === 209);
 // Results the AOT always types as dynamic (`_ => Kind::Dynamic` in infer) and
 // ranges as unknown. CONST, MOVE, arithmetic, PRIMITIVE, CALL and indexed
 // buffer reads depend on their operands or callee and are handled separately.
@@ -915,17 +911,10 @@ function lowerPrivateCompletions(compiler, proof, info) {
 	for (const [caller, fn] of compiler.functions.entries()) {
 		const code = fn.instructions, reps = proof.registers[caller];
 		if (!code.some(([op,,id]) => op === OP.ASYNC_CALL && candidates.has(id))) continue;
-		const uses = new Map(), targets = new Set();
-		for (const instruction of code) {
-			for (const reg of reads(instruction)) uses.set(reg, (uses.get(reg) ?? 0) + 1);
-			if (instruction[0] === OP.JUMP || instruction[0] === OP.JUMP_FALSE) targets.add(instruction[3]);
-		}
 		for (const [pc, call] of code.entries()) {
-			const [op, a, id, window] = call, entry = candidates.get(id);
+			const [op, , id, window] = call, entry = candidates.get(id);
 			if (!entry || op !== OP.ASYNC_CALL) continue;
-			const next = code[pc + 1];
-			if (next?.[0] !== OP.AWAIT || next[2] !== a || uses.get(a) !== 1 ||
-				targets.has(pc + 1) || !accepts(id, reps, window)) {
+			if (!awaitedOnce(code, info.handlers.get(caller) ?? [], pc) || !accepts(id, reps, window)) {
 				candidates.delete(id);
 			} else entry.sites.push(call);
 		}

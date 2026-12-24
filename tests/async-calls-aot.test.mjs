@@ -242,3 +242,41 @@ test('a division by zero in an async function still ends the program there', { t
 async function part(a: i32, b: i32): Promise<i32> { return a % b; }
 for (let i = 3; i >= 0; i--) { try { console.log(await part(7, i)); } catch (e) { console.log('caught'); } }`,
 ['1', '1', '0'], () => {}, 'primitive integer division by zero'));
+
+test('a small async method is expanded at an awaited call and keeps the task order', { timeout: 420000 }, t => compareTyped(t, `
+class Sensor {
+	total: i32 = 0; gain: f32 = 1.5; name = 'n'; list: i32[] = [3, 5];
+	async read(k: i32): Promise<i32> { this.total += k; return this.total; }
+	async scale(x: f32): Promise<f32> { if (x < 0) return 0; this.gain = this.gain * x; return this.gain; }
+	async label(): Promise<string> { return this.name + this.total; }
+	async at(i: i32): Promise<i32> { return this.list[i]; }
+	async clear(): Promise<void> { this.total = 0; }
+	async check(n: i32): Promise<i32> { if (n > 6) throw new Error('high ' + n); return n; }
+}
+class Queue { next: Promise<i32> = Promise.resolve(7); async later(): Promise<i32> { return this.next; } }
+const order: string[] = [];
+async function watch(): Promise<void> { for (let i = 0; i < 40; i++) { order.push('w' + i); await 0; } }
+async function round(d: Sensor): Promise<void> {
+	const queue = new Queue(); let sum = 0, text = '';
+	for (let i = 0; i < 9; i++) {
+		sum += await d.read(i); order.push('r' + i);
+		const kept = d.read(1); sum += await kept; sum += await kept;
+		await d.scale(i % 2 === 0 ? 0.5 : 2);
+		text += await d.label(); order.push('l' + i);
+		sum += await d.at(i % 2);
+		if (i === 4) await d.clear();
+		sum += await queue.later(); order.push('p' + i);
+		try { sum += await d.check(i); } catch (e) { order.push(e.message); }
+	}
+	console.log(sum, text, d.total, f64(d.gain));
+}
+const other = watch(); await round(new Sensor()); await other;
+console.log(order.join(' '));
+`, [
+	'425 n1n3n6n10n15n6n13n21n30 30 0.75',
+	'w0 w1 r0 w2 w3 w4 w5 l0 w6 w7 w8 w9 p0 w10 w11 r1 w12 w13 w14 w15 l1 w16 w17 w18 w19 p1 w20 w21 r2 w22 w23 w24 w25 l2 w26 w27 w28 w29 p2 w30 w31 r3 w32 w33 w34 w35 l3 w36 w37 w38 w39 p3 r4 l4 p4 r5 l5 p5 r6 l6 p6 r7 l7 p7 high 7 r8 l8 p8 high 8',
+], ir => {
+	// Left are main and watch, a kept Promise, a returned Promise and a body that throws.
+	const calls = [...ir.matchAll(/@uvm_aot_async_call\(ptr %ctx, i32 \d+, i32 (\d+),/g)].map(match => match[1] % 2 ** 30);
+	assert.equal(new Set(calls).size, 5);
+}));

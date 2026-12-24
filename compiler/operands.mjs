@@ -1,5 +1,5 @@
 // SilicTS bytecode operand roles. Project license not selected.
-import { CALL_DISCARD, OP, writesA } from './opcodes.mjs';
+import { CALL_DISCARD, OP, writes, writesA } from './opcodes.mjs';
 import { unaryMachineOp } from './numeric-bytecode.mjs';
 
 // Operand roles mirror the verifier in runtime/src/lib.rs (writes, reads,
@@ -20,6 +20,33 @@ export const window = c => {
 	const count = c >>> 16;
 	return count ? { base: c & 0xffff, count } : undefined;
 };
+
+// Instructions with a normal successor and an exceptional edge to the handler.
+const CAUGHT = new Set([33, 40, 42, 43, 56, 57, 58, 61, 64]);
+/** Whether a handler can receive an error of this instruction. A failing typed JSON.parse<T> enters it before writing its result. */
+export const catchable = ([op, , b]) => CAUGHT.has(op) || (op === OP.VALUE_OP && b === 209);
+
+/** Whether the AWAIT after an ASYNC_CALL is the only reader of its Promise. */
+export function awaitedOnce(code, handlers, pc) {
+	const promise = code[pc][1], [op, result, operand] = code[pc + 1] ?? [];
+	if (op !== OP.AWAIT || operand !== promise) return false;
+	for (const [at, instruction] of code.entries())
+		if (at !== pc && (instruction[0] === OP.JUMP || instruction[0] === OP.JUMP_FALSE) && instruction[3] === pc + 1) return false;
+	const seen = new Uint8Array(code.length), work = [];
+	const visit = at => { if (at < code.length && !seen[at]) { seen[at] = 1; work.push(at); } };
+	const caught = at => { for (const handler of handlers) if (at >= handler.start && at < handler.end) visit(handler.catchPC); };
+	caught(pc + 1);
+	if (result !== promise) visit(pc + 2);
+	while (work.length) {
+		const at = work.pop(), instruction = code[at], [opcode, , , target] = instruction;
+		if (reads(instruction).includes(promise)) return false;
+		if (opcode === OP.THROW || catchable(instruction)) caught(at);
+		if (writes(instruction).includes(promise)) continue;
+		if (opcode === OP.JUMP || opcode === OP.JUMP_FALSE) visit(target);
+		if (![OP.JUMP, OP.RETURN, OP.THROW, OP.PANIC].includes(opcode)) visit(at + 1);
+	}
+	return true;
+}
 
 /** The registers that an instruction reads, including its argument window. */
 export function reads(instruction) {

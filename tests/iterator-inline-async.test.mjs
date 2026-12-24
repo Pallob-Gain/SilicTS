@@ -74,7 +74,7 @@ await consume();
 	});
 });
 
-test('awaited scalar inlining keeps effects, mutable bindings and possible rejections inside the callee', async t => {
+test('awaited scalar inlining keeps effects, mutable bindings and possible traps inside the callee', async t => {
 	const ops = await check(t, `
 async function effect(n: int): Promise<int> { const k = n + 1; console.log('called', k); return k; }
 async function division(n: int): Promise<int> { const k = n / 2; return k; }
@@ -86,9 +86,10 @@ async function consume() {
 await consume();
 `);
 	// The later register proof can still select synchronous native calls
-	// for the last two bodies. Neither body is duplicated into the caller.
+	// for the last three bodies. A division by zero is a trap in both forms.
+	// No body is duplicated into the caller.
 	assert.deepEqual(ops.filter(op => op === OP.CALL || op === OP.ASYNC_CALL),
-		[OP.ASYNC_CALL, OP.ASYNC_CALL, OP.CALL, OP.CALL]);
+		[OP.ASYNC_CALL, OP.CALL, OP.CALL, OP.CALL]);
 	assert.equal(ops.filter(op => op === OP.AWAIT).length, 4);
 });
 
