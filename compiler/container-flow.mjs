@@ -20,7 +20,8 @@ const lists = ['literals', 'results', 'records', 'instances', 'stores', 'typed',
 // Their own parent decides what these do with the expression inside.
 const passive = new Set([K.PropertyAssignment, K.ShorthandPropertyAssignment, K.SpreadAssignment, K.SpreadElement, K.Parameter,
 	K.BindingElement, K.PropertyDeclaration, K.ExpressionWithTypeArguments, K.LabeledStatement, K.ExpressionStatement,
-	K.IfStatement, K.WhileStatement, K.DoStatement, K.ForStatement, K.ConditionalExpression, K.VoidExpression, K.TypeOfExpression]);
+	K.IfStatement, K.WhileStatement, K.DoStatement, K.ForStatement, K.ConditionalExpression, K.VoidExpression, K.TypeOfExpression,
+	K.AwaitExpression]);
 
 const wrapper = node => ts.isParenthesizedExpression(node) || ts.isSatisfiesExpression(node) || ts.isAsExpression(node) ||
 	ts.isTypeAssertionExpression(node) || ts.isNonNullExpression(node);
@@ -42,6 +43,8 @@ const literalName = name => ts.isIdentifier(name) || ts.isPrivateIdentifier(name
  * Each assignment, argument, result and field store joins two sites, so a
  * site also holds everything that a value of it can be stored to or read
  * from. The analysis ignores order, contexts and the instances of a class.
+ * A promise shares the site of the value that it delivers. An await reads
+ * it, and every other use of the promise itself opens both.
  *
  * `open`: code outside this analysis can hold the value or supply another
  * one. Everything reachable from it is open too.
@@ -308,6 +311,7 @@ export function containerFlow(compiler) {
 			return (value(node.expression) ?? opened()).result;
 		}
 		if (ts.isConditionalExpression(node)) return either(node.whenTrue, node.whenFalse);
+		if (ts.isAwaitExpression(node)) return value(node.expression) ?? opened();
 		if (ts.isBinaryExpression(node)) {
 			const op = node.operatorToken.kind;
 			if (logical.has(op) || logicalAssignment.has(op)) return either(node.left, node.right);
@@ -453,7 +457,7 @@ export function containerFlow(compiler) {
 	}
 	function visitFunction(node) {
 		const site = functionSite(node), { body } = node;
-		if (node.modifiers?.some(m => m.kind === K.AsyncKeyword) || node.asteriskToken) site.result.setOpen();
+		if (node.asteriskToken) site.result.setOpen();
 		if (decorated(node) || node.parameters.some(decorated)) site.setOpen();
 		if (node.parameters.some(p => p.name.text === 'this')) site.setOpen();
 		for (const [index, param] of node.parameters.entries()) {
