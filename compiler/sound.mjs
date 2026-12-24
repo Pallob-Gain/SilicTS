@@ -722,7 +722,8 @@ class SoundValidator {
 		}
 	}
 	checkNumericOperands(node) {
-		if (this.options.machineReport?.operations?.has(node)) return;
+		// The number rules fold 60 * 60 * HOURS to one constant.
+		if (this.options.machineReport?.operations?.has(node) || this.options.machineReport?.constant?.(node)) return;
 		if (this.options.machineReport && mixedBigIntOrder(this.checker, node)) return;
 		if (![ts.SyntaxKind.PlusToken,ts.SyntaxKind.MinusToken,ts.SyntaxKind.AsteriskToken,ts.SyntaxKind.SlashToken,ts.SyntaxKind.PercentToken,ts.SyntaxKind.AmpersandToken,ts.SyntaxKind.BarToken,ts.SyntaxKind.CaretToken,ts.SyntaxKind.LessThanLessThanToken,ts.SyntaxKind.GreaterThanGreaterThanToken,ts.SyntaxKind.EqualsEqualsEqualsToken,ts.SyntaxKind.ExclamationEqualsEqualsToken,ts.SyntaxKind.LessThanToken,ts.SyntaxKind.LessThanEqualsToken,ts.SyntaxKind.GreaterThanToken,ts.SyntaxKind.GreaterThanEqualsToken].includes(node.operatorToken.kind)) return;
 		const left = this.types.expression(node.left), right = this.types.expression(node.right);

@@ -288,3 +288,18 @@ test('an assignment to a setter without a getter converts its number', async t =
 	assert.throws(() => compileSource('class M { held: f64[] = []; set all(x: f64[]) { this.held = x; } } const m = new M(), k: int[] = [5]; m.all = k; console.log(m.held[0] / 2);',
 		{ fileName: 'fixture.ts' }), /i32 cannot become f64/);
 });
+
+test('literals and constant names fold in any order', async t => {
+	await compareTyped(t, `
+		const HOURS = 24, GAIN = 0.5, BIG = 3000000000;
+		function seconds(): i32 { return 60 * 60 * HOURS; }
+		const half: f64 = 3 * 5 * GAIN, wide: i64 = 2 * 3 * BIG;
+		const list: i32[] = [60 * 60 * HOURS, 13 % 4 + HOURS, (13 & 4) - HOURS, 1 << 4 | HOURS];
+		console.log(seconds(), HOURS * 60 * 60, 60 * (60 * HOURS), half, list.join(' '), wide);
+		console.log(2 * 3 < HOURS, (13 & 4) === HOURS, 2 * 12 === HOURS);
+		function local(): f64 { const c = 20 & 7; let x: f64 = 13 % 4 + (3 - c); x += 60 * 60 * HOURS; return x; }
+		console.log(local());
+	`, ['86400 86400 86400 7.5 86400 25 -20 24 18000000000', 'true false true', '86400'], () => {});
+	assert.throws(() => compileSource('const Z = 4; console.log(2 * 3 / (Z - 4));', { fileName: 'fixture.ts' }), /division by zero/);
+	assert.throws(() => compileSource('const Z = 4; let v: i32 = 5; v++; const s: string = v * Z; console.log(s);', { fileName: 'fixture.ts' }), /string/);
+});
