@@ -38,7 +38,9 @@ An async function starts immediately and returns a Promise. `await` suspends tha
 The word `async` does not make code slower. A loop in an async function runs the same machine code as in an ordinary function, whether the function waits before it, after it or never. Only these steps have a cost:
 
 - An `await` lets other ready work run first and then continues. If nothing else is ready, it continues at once. Avoid an `await` in the innermost loop when the value is already there.
-- A call of an async function makes a Promise for its caller. If the function contains no `await`, it runs like an ordinary call, and the Promise is made only when the caller can use it. For a small helper in a hot loop, an ordinary function is still the cheapest.
+- A call of an async function delivers a Promise. If the function contains no `await`, it runs like an ordinary call, and a Promise object exists only when the caller can use it. `await helper()` with a small helper costs little more than one ready `await`, because the compiler usually places the code of the helper in its caller. For a helper in a hot loop, an ordinary function is still the cheapest.
+
+[async-parity.ts](../examples/benchmark/async-parity.ts) measures these forms next to each other on the board.
 
 `setTimeout(callback, milliseconds)` schedules one callback. `setInterval(callback, milliseconds)` repeats until cancelled. Both return a numeric timer identity. `clearTimeout(id)` and `clearInterval(id)` cancel either kind; clearing an inactive identity does nothing. Delays are scheduling requests, not deadlines or promises of microsecond precision. Timer callbacks and serial/UI callbacks run on the same application execution owner, never concurrently.
 
