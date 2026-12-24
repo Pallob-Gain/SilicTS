@@ -1,7 +1,8 @@
 // SilicTS timings of ordinary and async functions. Project license not selected.
 // The word async must cost nothing. Only an await may take time. Each loop runs
 // in an ordinary function, in an async function and after a real wait. Each call
-// comes from an ordinary caller, from an async caller and through an await.
+// comes from an ordinary caller, from an async caller and through an await. The
+// tried forms do the same work inside a try block.
 import { timer } from '@silicts/system';
 
 const COUNT = 256;
@@ -219,6 +220,53 @@ async function methodAwait(): Promise<i32> {
 	return value;
 }
 
+// The same loops with the call or the await in a try block. No error is thrown.
+function functionTried(): i32 {
+	let value = round;
+	calls = 0;
+	const start = timer.getMicroseconds();
+	for (let i = 0; i < COUNT; i++) { try { value = small(value); } catch (error) { value = error.message.length; } }
+	elapsed = timer.getMicroseconds() - start;
+	return value + calls;
+}
+async function valueTried(): Promise<i32> {
+	let sum = round;
+	const start = timer.getMicroseconds();
+	for (let i = 0; i < COUNT; i++) { try { sum += await i; } catch (error) { sum = error.message.length; } }
+	elapsed = timer.getMicroseconds() - start;
+	return sum;
+}
+async function valueFinally(): Promise<i32> {
+	let sum = round;
+	const start = timer.getMicroseconds();
+	for (let i = 0; i < COUNT; i++) { try { sum += await i; } finally { sum++; } }
+	elapsed = timer.getMicroseconds() - start;
+	return sum;
+}
+async function functionAwaitTried(): Promise<i32> {
+	let value = round;
+	calls = 0;
+	const start = timer.getMicroseconds();
+	for (let i = 0; i < COUNT; i++) { try { value = await smallLater(value); } catch (error) { value = error.message.length; } }
+	elapsed = timer.getMicroseconds() - start;
+	return value + calls;
+}
+async function recordAwaitTried(): Promise<i32> {
+	let p: Point = { x: round, y: 0 };
+	const start = timer.getMicroseconds();
+	for (let i = 0; i < COUNT; i++) { try { p = await moveLater(p, i); } catch (error) { p.x = error.message.length; } }
+	elapsed = timer.getMicroseconds() - start;
+	return p.x - p.y;
+}
+async function methodAwaitTried(): Promise<i32> {
+	const meter = new Meter(round);
+	let value = 0;
+	const start = timer.getMicroseconds();
+	for (let i = 0; i < COUNT; i++) { try { value = await meter.addLater(i); } catch (error) { value = error.message.length; } }
+	elapsed = timer.getMicroseconds() - start;
+	return value;
+}
+
 async function runRound(): Promise<void> {
 	round++;
 	bytes[round] = u8.wrap(round);
@@ -269,6 +317,18 @@ async function runRound(): Promise<void> {
 	report('method-async', COUNT, check);
 	check = await methodAwait();
 	report('method-await', COUNT, check);
+	check = functionTried();
+	report('function-tried', COUNT, check);
+	check = await valueTried();
+	report('value-await-tried', COUNT, check);
+	check = await valueFinally();
+	report('value-await-finally', COUNT, check);
+	check = await functionAwaitTried();
+	report('function-await-tried', COUNT, check);
+	check = await recordAwaitTried();
+	report('record-await-tried', COUNT, check);
+	check = await methodAwaitTried();
+	report('method-await-tried', COUNT, check);
 	console.log('ROUNDEND ' + round);
 	if (round < 27) setTimeout(runRound, 40);
 }

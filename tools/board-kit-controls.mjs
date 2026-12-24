@@ -350,6 +350,12 @@ function asyncParity(round) {
 		...forms('function', 'await', round + 2 * count),
 		...forms('record', 'await', round + 2 * steps),
 		...forms('method', 'await', round + steps),
+		'function-tried': round + 2 * count,
+		'value-await-tried': round + steps,
+		'value-await-finally': round + steps + count,
+		'function-await-tried': round + 2 * count,
+		'record-await-tried': round + 2 * steps,
+		'method-await-tried': round + steps,
 	};
 }
 
