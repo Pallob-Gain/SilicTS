@@ -4016,11 +4016,30 @@ fn kernel_operation(operation: Operation, kernels: &[bool]) -> bool {
 /// Analyze every outermost loop nest of one function. A rejected nest's
 /// child loops are tried as nests of their own.
 pub(crate) fn analyze(input: &Input, options: &Options) -> Vec<Outcome> {
+    analyze_with(input, options, |_| Ok(()))
+}
+
+/// Like `analyze`. `accept` can refuse a version. The loops inside of that
+/// nest then get their own analysis.
+pub(crate) fn analyze_with(
+    input: &Input,
+    options: &Options,
+    mut accept: impl FnMut(&Version) -> Result<(), Reason>,
+) -> Vec<Outcome> {
     let ctx = Ctx::new(input);
     let mut outcomes = Vec::new();
-    let mut queue: std::collections::VecDeque<usize> = (0..ctx.loops.len())
+    // A nest that an error can leave mostly runs calls. The others gain more
+    // from the limited size of all copies, so they come first.
+    let (plain, protected): (Vec<_>, Vec<_>) = (0..ctx.loops.len())
         .filter(|&id| ctx.loops[id].parent.is_none())
-        .collect();
+        .partition(|&id| {
+            let Loop { header, end, .. } = ctx.loops[id];
+            input.function.blocks[header..=end]
+                .iter()
+                .all(|block| block.catch.is_none())
+        });
+    let mut queue: std::collections::VecDeque<usize> =
+        plain.into_iter().chain(protected).collect();
     let mut budget = options.max_function_duplicate;
     while let Some(root) = queue.pop_front() {
         let l = &ctx.loops[root];
@@ -4032,6 +4051,13 @@ pub(crate) fn analyze(input: &Input, options: &Options) -> Vec<Outcome> {
             let mut nest = Nest::new(&ctx, options, root);
             nest.structure()
                 .and_then(|kernels_only| nest.analyze(kernels_only, &mut budget))
+                .and_then(|version| match accept(&version) {
+                    Ok(()) => Ok(version),
+                    Err(reason) => {
+                        budget += version.duplicated;
+                        Err((version.header, reason))
+                    }
+                })
         };
         match result {
             Ok(version) => outcomes.push(Outcome::Versioned(version)),
@@ -4050,6 +4076,10 @@ pub(crate) fn analyze(input: &Input, options: &Options) -> Vec<Outcome> {
             }
         }
     }
+    outcomes.sort_by_key(|outcome| match outcome {
+        Outcome::Versioned(version) => version.header,
+        Outcome::Rejected { header, .. } => *header,
+    });
     outcomes
 }
 

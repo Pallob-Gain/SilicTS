@@ -30,7 +30,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::intloop::{
-    analyze, Class, CompareMode, Cond, Guard, Input, IntOp, Leaf, Node, Options, Outcome, Reason,
+    analyze, analyze_with, Class, CompareMode, Cond, Guard, Input, IntOp, Leaf, Node, Options, Outcome, Reason,
     Rep, Source, Version, Width, BYTE_VIEWS,
 };
 use crate::ir::Operation;
@@ -1372,7 +1372,8 @@ pub(crate) fn unversioned(input: &Input, options: &Options) -> Vec<Outcome> {
 
 /// Analyze one emitted fast body and lower its versioned nests in place.
 /// Returns the outcomes as applied: a nest the text cannot carry exactly
-/// is rejected here and keeps its binary64 lowering.
+/// is rejected here and keeps its binary64 lowering. Its inner loops can
+/// still get a version of their own.
 pub(crate) fn apply(
     module: &mut String,
     body: &mut String,
@@ -1380,35 +1381,19 @@ pub(crate) fn apply(
     layout: &Layout,
     options: &Options,
 ) -> Vec<Outcome> {
-    let mut outcomes = analyze(input, options);
     let mut plans: Vec<Plan> = Vec::new();
     let mut copied = 0usize;
-    for outcome in &mut outcomes {
-        let Outcome::Versioned(version) = outcome else {
-            continue;
-        };
-        let (header, end) = (version.header, version.end);
-        let result = plan(body, layout, input, version).and_then(|plan| {
-            if plan.class == Class::Guarded {
-                if copied + plan.text.len() > MAX_FUNCTION_COPY_BYTES {
-                    return Err(Reason::ByteCap);
-                }
-                copied += plan.text.len();
+    let outcomes = analyze_with(input, options, |version| {
+        let plan = plan(body, layout, input, version)?;
+        if plan.class == Class::Guarded {
+            if copied + plan.text.len() > MAX_FUNCTION_COPY_BYTES {
+                return Err(Reason::ByteCap);
             }
-            Ok(plan)
-        });
-        match result {
-            Ok(plan) => plans.push(plan),
-            Err(reason) => {
-                *outcome = Outcome::Rejected {
-                    header,
-                    end,
-                    pc: header,
-                    reason,
-                }
-            }
+            copied += plan.text.len();
         }
-    }
+        plans.push(plan);
+        Ok(())
+    });
     if plans.is_empty() {
         return outcomes;
     }
