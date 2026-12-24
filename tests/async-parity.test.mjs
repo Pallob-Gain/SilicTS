@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { OP } from '../compiler/opcodes.mjs';
-import { cases, paritySource } from './async-parity-fixtures.mjs';
+import { cases, paritySource, protect } from './async-parity-fixtures.mjs';
 import { instructionOffset } from './package-sections.mjs';
 
 const opName = new Map(Object.entries(OP).map(([name, code]) => [code, name]));
@@ -29,15 +29,18 @@ function loops(source) {
 }
 
 const plain = loops(paritySource('plain'));
-for (const form of ['async', 'waits']) {
-	const other = loops(paritySource(form));
-	for (const name of Object.keys(cases).flatMap(name => [name, ...cases[name].also ?? []])) test(`${name}: the ${form} form adds no operation to its loops`, () => {
+const forms = [['the async form', 'async'], ['the waits form', 'waits'], ['a try block', 'plain', protect],
+	['a try block in the async form', 'async', protect], ['a try block in the waits form', 'waits', protect]];
+for (const [title, form, change = source => source] of forms) {
+	const other = loops(change(paritySource(form)));
+	for (const name of Object.keys(cases).flatMap(name => [name, ...cases[name].also ?? []])) test(`${name}: ${title} adds no operation to its loops`, () => {
 		assert.ok(plain.get(name)?.length && other.get(name).length, 'the case needs a loop');
 		const known = [...plain.get(name)];
 		assert.deepEqual(other.get(name).filter(op => {
 			const at = known.indexOf(op);
 			if (at >= 0) known.splice(at, 1);
-			return at < 0;
+			// The handler of an expanded method lies in the loop and passes the error on.
+			return at < 0 && !(change === protect && ['MOVE', 'THROW', 'JUMP'].includes(op));
 		}), []);
 	});
 }

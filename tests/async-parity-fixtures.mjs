@@ -1,7 +1,9 @@
 // SilicTS equal code in ordinary and async functions. Project license not selected.
 // A case is written once and compiled as an ordinary function, as an async
 // function and as an async function that waits first. `ASYNC` starts a helper
-// that is async in the last two. `AWAIT` and `Out<T>` follow it.
+// that is async in the last two. `AWAIT` and `Out<T>` follow it. `protect`
+// puts the body of every function in a `try` block.
+import ts from 'typescript';
 
 /** Every case leaves its result in `out`. */
 export const cases = {
@@ -103,11 +105,74 @@ ASYNC function move(value: i32): Out<i32> { if (value > 900) throw new Error('ra
 		data: '', params: 'n: i32, k: f64', args: '9, 1.5', type: 'f64',
 		body: "let count: f64 = 0;\nconst add = ASYNC (v: f64): Out<f64> => { if (v > 900) throw new Error('range'); count += v; return v * k + count; };\nfor (let i = 0; i < n; i++) out += AWAIT add(i);\nout += count;",
 	},
+	listLoops: {
+		data: '', params: 'list: i32[], n: i32', args: '[3, 4, 5, 6], 5', type: 'i32',
+		body: 'for (let k = 0; k < n; k++) for (let i = 0; i < list.length; i++) out += list[i] * k;\nfor (const v of list) out += v * 3;\nfor (let i = 0; i < list.length; i++) list[i] = list[i] * 2 + 1;\nout += list[3];',
+	},
+	byteLoops: {
+		data: '', params: 'b: Uint8Array', args: 'new Uint8Array([3, 4, 5, 6, 200])', type: 'i32',
+		body: 'for (let i = 0; i < b.length; i++) { out += b[i]; b[i] = u8(i); }',
+	},
+	recordList: {
+		data: 'interface Point { x: i32; y: f32; on: boolean; }',
+		params: 'list: Point[]', args: '[{ x: 1, y: 2, on: true }, { x: 3, y: 4, on: false }]', type: 'i32',
+		body: 'for (const p of list) { if (p.on) out += p.x; p.x += 2; }\nfor (let i = 0; i < list.length; i++) out += list[i].x;',
+	},
+	rowLoops: {
+		data: '', params: 'rows: f32[][]', args: '[[1, 2, 3], [4, 5, 6]]', type: 'i32',
+		body: 'let total: f32 = 0;\nfor (let i = 0; i < rows.length; i++) for (let j = 0; j < rows[i].length; j++) total += rows[i][j];\nout = i32.trunc(total);',
+	},
+	listGrowth: {
+		data: '', params: 'n: i32', args: '20', type: 'i32',
+		body: 'const list: i32[] = [];\nfor (let i = 0; i < n; i++) list.push(i * 2);\nout = list.length + list[7];',
+	},
+	mapCounts: {
+		data: '', params: 'm: Map<string, i32>, keys: string[]', args: "new Map<string, i32>(), ['a', 'b', 'a']", type: 'i32',
+		body: "for (const k of keys) m.set(k, (m.get(k) ?? 0) + 1);\nout = m.get('a') ?? 0;",
+	},
+	constantTable: {
+		data: 'const TABLE: i32[] = [1, 2, 4, 8, 16, 32, 64, 128];', params: 'n: i32', args: '30', type: 'i32',
+		body: 'for (let i = 0; i < n; i++) out += TABLE[i & 7];',
+	},
+	controlLoop: {
+		data: 'class Pid { k: f32 = 0.5; sum: f32 = 0; last: f32 = 0; step(e: f32): f32 { this.sum += e * this.k; const d = e - this.last; this.last = e; return this.sum + d; } }',
+		params: 'p: Pid, n: i32', args: 'new Pid(), 20', type: 'i32',
+		body: 'let y: f32 = 0;\nfor (let i = 0; i < n; i++) y = p.step(f32(i) - y * 0.1);\nout = i32.trunc(y * 100);',
+	},
+	listCallbacks: {
+		data: '', params: 'list: i32[]', args: '[3, 4, 5, 6]', type: 'i32',
+		body: 'const more = list.map(v => v * 2).filter(v => v > 6);\nout = more.reduce((a, v) => a + v, 0);\nlist.forEach(v => { out += v; });',
+	},
+	moduleList: {
+		data: 'const samples: f32[] = [1, 2, 3, 4];\nlet head: i32 = 0;', params: 'n: i32', args: '20', type: 'i32',
+		body: 'for (let i = 0; i < n; i++) { samples[head] = f32(i); head = (head + 1) % samples.length; }\nlet total: f32 = 0;\nfor (const v of samples) total += v;\nout = i32.trunc(total);',
+	},
+	countedNumbers: {
+		data: 'const noted: f64[] = [];\nfunction note(v: f64): void { if (v > 900) throw new Error(\'range\'); noted.push(v); if (noted.length > 6) noted.length = 0; }',
+		params: 'n: f64', args: '12', type: 'f64',
+		body: 'for (let i: f64 = 0; i < n; i++) { note(i); out += i; }\nfor (let i: f64 = 0; i < 9; i++) { note(i); out += i; }',
+	},
 	temporary: {
 		data: '', params: 'n: i32', args: '16', type: 'i32',
 		body: 'for (let i = 0; i < n; i++) { const r = { a: i, b: i * 2 }; r.a += r.b; out += r.a; }',
 	},
 };
+
+const fails = node => ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isThrowStatement(node) || !!ts.forEachChild(node, fails);
+/**
+ * The same program with the body of each function in a `try` block that passes
+ * the error on. A method that only calculates has nothing to catch.
+ */
+export function protect(source) {
+	const file = ts.createSourceFile('parity.ts', source, ts.ScriptTarget.Latest, true), edits = [];
+	(function visit(node) {
+		if (ts.isFunctionLike(node) && node.body && ts.isBlock(node.body) && node.body.statements.length && !ts.isConstructorDeclaration(node) &&
+			!(ts.isMethodDeclaration(node) && !fails(node.body)))
+			edits.push([node.body.getStart() + 1, ' try {'], [node.body.end - 1, '} catch (caught) { throw caught; } ']);
+		ts.forEachChild(node, visit);
+	})(file);
+	return edits.sort(([a], [b]) => b - a).reduce((text, [at, insert]) => text.slice(0, at) + insert + text.slice(at), source);
+}
 
 /** The three forms: 'plain', 'async' and 'waits'. */
 export function paritySource(form, names = Object.keys(cases)) {
