@@ -961,7 +961,9 @@ the kept value is an exact integer within +-(2^53 - 1), each conversion
 gives the binary64 value the original loop would hold, never -0. A helper
 result that the nest keeps as an integer (an element read whose view kind
 the guard proved) is converted with `fptosi`, which is exact for the same
-reason. A version is rejected (`binary64-remains`) when any binary64
+reason. An error that leaves the nest for a handler is such an exit too. Its
+kept values are those from before the instruction that failed. A handler inside
+the nest belongs to the version. A version is rejected (`binary64-remains`) when any binary64
 addition, subtraction or comparison, `===` included, would remain in it,
 when it would convert more values than its `conversions`, or when its
 other binary64 work would not be smaller than the loop's.

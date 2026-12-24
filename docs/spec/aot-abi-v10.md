@@ -569,7 +569,7 @@ borrows out of generated code, and keep view geometry immutable.
 
 The [sequence pass](aot-abi-v9.md) gives up to four accesses of recognised
 loops a private window. `aot/src/seq/shared.rs` serves the other element
-accesses of a body without handlers, except generators. A window belongs to one
+accesses of a body, except generators. A window belongs to one
 register that holds a view, buffer or list. The first successful checked
 access opens it. All later accesses to that value use it, in the same loop, in
 later loops and after calls. Copies that only stage a receiver count as their
@@ -1148,6 +1148,41 @@ windows, views, native locals and loop versions as an ordinary function. The
 
 Generators keep the earlier plan: they write every live local back and hold no
 window.
+
+### Code in `try` blocks
+
+A `try` block alone selects no slower path. Only an instruction that can raise an
+error has an edge to its handler: `THROW`, a call, an `AWAIT` whose operand can
+reject, an iterator step, a typed parse. A trap, a panic, cancellation and a failed
+limit never enter a handler. All other code in the block is generated like the code
+outside of it.
+
+On an error edge, the instruction has not written its result. The handler sees the
+values from before it:
+
+- `block.catch` holds the handler only for an instruction that an error can leave.
+  `values::successors` does not contain that edge, so a proof that follows control
+  flow must add it. `Function::protection` names the protected range of an
+  instruction, for the few rules that need the range itself.
+- `Block::defines` lists the registers that an instruction writes, with the catch
+  register of its handler. `Block::enters` tells whether a jump or an error can
+  lead from an instruction to a given block.
+- A range of a number, a length, an open window and an owner stay valid along the
+  edge if the instruction itself does not end them. A call ends them on both edges.
+- A native local that the handler reads is written back before the instruction.
+- An [integer loop version](aot-abi-v9.md#integer-loop-versions) can be left by an
+  error, and a handler can lie inside the nest. The exit for an error converts the
+  kept integers like every other exit, from their values before the instruction.
+
+`compiler/idle-handlers.mjs` removes each handler that no error can reach and the
+code behind it. A call can fail only if an error can leave its target. This runs
+before the first removal of dead code, so the function then compiles like one
+without `try`.
+
+[tests/async-parity.test.mjs](../../tests/async-parity.test.mjs) compiles each case
+also with the body of every function in a `try` block that passes the error on. The
+loops must then contain the same operations. The native test compares the calls of
+runtime helpers in the same way.
 
 ### Calls of async functions
 

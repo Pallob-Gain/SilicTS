@@ -56,10 +56,11 @@ The compiler checks all uses before removing a definition. An observable prototy
 When the compiler can trace a receiver to a concrete construction, it can call its method, getter or setter directly. A `const` alias or an interface view can preserve that evidence. Lookup follows the actual class hierarchy, including overrides. A derived getter shadows the complete base descriptor, even if the derived class has no setter. A compound update evaluates the receiver, getter, right-hand side and setter in order.
 
 The compiler expands a small method at a direct call in a loop. The method must
-be synchronous, capture nothing and contain no `try`. Its scalar arguments and
-result then stay native, and all accesses to one receiver share one check. A
-failure keeps the source position of the method and reaches the handler of the
-caller. A field that holds a reference is loaded once before a loop when no
+capture nothing. It can contain `try` blocks. An async method must also contain no
+`await`, and the caller must await its result at once. Scalar arguments and
+the result then stay native, and all accesses to one receiver share one check. A
+failure keeps the source position of the method and reaches the nearest handler,
+in the method or in the caller. A field that holds a reference is loaded once before a loop when no
 operation in the loop can write that field or run other application code. An
 object, buffer or string that only the method still holds is released before the
 next instruction that needs memory, just as if the method had returned.

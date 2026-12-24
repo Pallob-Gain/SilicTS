@@ -90,6 +90,8 @@ async function check(): Promise<void> {
 await check();
 ```
 
+A `try` block costs nothing by itself. An `await` inside it takes the same time as one outside, and the code of the block runs at the speed of ordinary code. Only an error that is really thrown takes extra time.
+
 Timers and Promise operations are effects and cannot run inside reactive UI binding expressions. Keep side effects in startup, event callbacks, or functions they call; update scalar state to trigger rendering.
 
 ## Async iteration
