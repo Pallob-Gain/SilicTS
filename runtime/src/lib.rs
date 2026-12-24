@@ -2496,6 +2496,7 @@ impl Package {
                 function.prepare_final_moves();
                 function.prepare_suspensions();
                 function.prepare_releases();
+                function.release_error_paths();
             }
             typed::release_expanded(&mut functions, &constants);
         }

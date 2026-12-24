@@ -4028,18 +4028,24 @@ pub(crate) fn analyze_with(
 ) -> Vec<Outcome> {
     let ctx = Ctx::new(input);
     let mut outcomes = Vec::new();
-    // A nest that an error can leave mostly runs calls. The others gain more
-    // from the limited size of all copies, so they come first.
-    let (plain, protected): (Vec<_>, Vec<_>) = (0..ctx.loops.len())
+    // All copies share one limit. A nest that an error can leave mostly runs
+    // calls and gains less, and one that only an error can enter seldom runs.
+    let mut usual = vec![false; input.function.blocks.len()];
+    let mut work = vec![0];
+    while let Some(pc) = work.pop() {
+        if !std::mem::replace(&mut usual[pc], true) {
+            crate::values::successors(input.function, pc, |next| work.push(next));
+        }
+    }
+    let mut roots: Vec<_> = (0..ctx.loops.len())
         .filter(|&id| ctx.loops[id].parent.is_none())
-        .partition(|&id| {
-            let Loop { header, end, .. } = ctx.loops[id];
-            input.function.blocks[header..=end]
-                .iter()
-                .all(|block| block.catch.is_none())
-        });
-    let mut queue: std::collections::VecDeque<usize> =
-        plain.into_iter().chain(protected).collect();
+        .collect();
+    roots.sort_by_key(|&id| {
+        let Loop { header, end, .. } = ctx.loops[id];
+        let blocks = &input.function.blocks[header..=end];
+        (!usual[header], blocks.iter().any(|block| block.catch.is_some()))
+    });
+    let mut queue = std::collections::VecDeque::from(roots);
     let mut budget = options.max_function_duplicate;
     while let Some(root) = queue.pop_front() {
         let l = &ctx.loops[root];

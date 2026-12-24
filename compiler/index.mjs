@@ -15,11 +15,12 @@ import { callWithCallback } from './private-callbacks.mjs';
 import { captureValues } from './captures.mjs';
 import { dropIdleHandlers } from './idle-handlers.mjs';
 import { inlineMethods } from './method-inlining.mjs';
+import { rename } from './operands.mjs';
 import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
 import { followTable, pruneLoweredProgram } from './reachability.mjs';
 import { directProperties } from './direct-properties.mjs';
 import { helperKey } from './module-owners.mjs';
-import { Crowding } from './crowded-records.mjs';
+import { Crowding, cleanupKey } from './crowded-records.mjs';
 import { inlineGuardedReference } from './guarded-references.mjs';
 import { inlineLiteralLength } from './literal-length.mjs';
 import { bindTemporary, inlineTemporary } from './temporary-records.mjs';
@@ -97,14 +98,17 @@ export function compileSourceArtifact(source, options) {
 	// registers. When a function no longer fits its frame, compile again
 	// without some of them.
 	const crowding = new Crowding();
-	for (;;) {
-		try { return compileProgram(source, options, crowding.refused); }
-		catch (error) { if (!crowding.retry(error)) throw crowding.error ?? error; }
+	for (let copyCleanups = true;;) {
+		try { return compileProgram(source, { ...options, copyCleanups }, crowding.refused); }
+		catch (error) {
+			if (error.copiedHandlers) copyCleanups = false;
+			else if (!crowding.retry(error)) throw crowding.error ?? error;
+		}
 	}
 }
 
 function compileProgram(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion = MACHINE_PACKAGE_VERSION, numerics = 'machine', sdkDirectory: directory,
-	projectRoot, numericWarnings, warningsAsErrors } = {}, closedHelpers) {
+	projectRoot, numericWarnings, warningsAsErrors, copyCleanups } = {}, closedHelpers) {
 	if (packageVersion !== MACHINE_PACKAGE_VERSION)
 		throw new Error(`Package version must be ${MACHINE_PACKAGE_VERSION}. Rebuild from source with the current compiler.`);
 	assets = assetMode(assets);
@@ -205,6 +209,7 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 	compiler.prune = prune !== false;
 	compiler.packageVersion = packageVersion;
 	compiler.closedHelpers = closedHelpers;
+	compiler.copyCleanups = copyCleanups;
 	compiler.resources = publicResources(publicDir, assets);
 	const binary = compiler.compile();
 	const warnings = referenceCycleWarnings(compiler, sdkDirectory);
@@ -2410,7 +2415,8 @@ class FunctionCompiler {
 		if (!exit) frame.exits.set(key, exit = { tag, finish, jumps: [], moves: [] });
 		// Snapshot the value before cleanup can modify locals or state.
 		if (value !== undefined) exit.moves.push(this.emit(OP.MOVE, exit.value ??= this.register(this.sourceNode), value));
-		this.emit(OP.CONST, frame.kind, this.compiler.constant(exit.tag));
+		else frame.empty.push(this.instructions[this.emit(OP.CONST, frame.value, this.compiler.constant(null))]);
+		frame.tags.push(this.instructions[this.emit(OP.CONST, frame.kind, this.compiler.constant(exit.tag))]);
 		exit.jumps.push(this.emit(OP.JUMP));
 	}
 	iterationBindings(initializer) {
@@ -2453,7 +2459,10 @@ class FunctionCompiler {
 	}
 	beginHandler(node, catchRegister) {
 		if (this.tryDepth >= 32) this.fail(node, 'At most 32 nested protected regions are supported');
-		if (this.compiler.handlers.length >= 4096) this.fail(node, 'At most 4096 exception handlers are supported');
+		if (this.compiler.handlers.length >= 4096) {
+			try { this.fail(node, 'At most 4096 exception handlers are supported'); }
+			catch (error) { throw Object.assign(error, { copiedHandlers: this.compiler.copiedHandlers }); }
+		}
 		const handler = { function: this.id, start: this.instructions.length, catchRegister };
 		this.compiler.handlers.push(handler);
 		this.tryDepth++;
@@ -2497,12 +2506,16 @@ class FunctionCompiler {
 	 * Run `cleanup` on every way out of `body`. With `abrupt`, it does nothing
 	 * after a normal end. With `copied`, it does not read the tag. Then a small
 	 * one gets a copy for each way out, so no state is kept and a returned
-	 * value keeps its type.
+	 * value keeps its type. A larger one gets a copy for the normal end, and
+	 * only the other ways out keep a state.
 	 */
 	finallyRegion(node, body, cleanup, { abrupt = false, copied = false } = {}) {
 		// Completion tags: 0 = normal, 1 = throw, 2 = return, 3+ = loop exits.
 		// Initialize both registers on every entry, before any exception edge.
-		const frame = { kind: this.loadConstant(0, node), value: this.loadConstant(null, node), exits: new Map() };
+		const frame = { kind: this.loadConstant(0, node), value: this.loadConstant(null, node), exits: new Map(), tags: [], empty: [] };
+		// These instructions only keep that state, and some forms need none of it.
+		const initial = this.instructions.slice(-2);
+		const drop = instructions => { for (const instruction of instructions) (this.idleState ??= new Set()).add(instruction); };
 		const handler = this.beginHandler(node, frame.value);
 		this.finalizers.push(frame);
 		body(frame);
@@ -2511,29 +2524,47 @@ class FunctionCompiler {
 		handler.end = this.instructions.length;
 		this.tryDepth--;
 		handler.catchPC = this.instructions.length;
-		this.emit(OP.CONST, frame.kind, this.compiler.constant(1));
-		const start = this.instructions.length, exits = [...frame.exits.values()];
+		frame.tags.push(this.instructions[this.emit(OP.CONST, frame.kind, this.compiler.constant(1))]);
+		const start = this.instructions.length, first = this.registers, exits = [...frame.exits.values()];
 		// The cleanup body lies outside its own handlers and lexical scopes.
 		// Its abrupt completions target only the enclosing handlers/finalizers.
 		cleanup(frame);
-		const copies = copied && this.copyable(start, exits.length + Number(done !== undefined));
-		if (copies) {
-			// No code reads the tag. The handler writes the error before its use.
-			(this.idleRegisters ??= new Set()).add(frame.kind).add(frame.value);
-			if (this.live()) this.emit(OP.THROW, frame.value);
+		const separate = copied && this.copyable(start, first, exits.length + Number(done !== undefined));
+		const copy = separate || copied && done !== undefined && this.copyable(start, first, 1);
+		// The first cleanup serves the normal end and the last one an error.
+		let ready = true, end;
+		const next = () => { if (!ready) copy(); ready = false; };
+		// The handler and each other way out write the state before its use.
+		if (copy) drop(initial);
+		if (copy && done !== undefined) {
+			this.instructions[done][3] = start;
+			next();
+			if (this.live()) end = this.emit(OP.JUMP);
+		}
+		if (separate) {
+			drop(frame.tags); drop(frame.empty);
 			for (const { jumps, value, finish } of exits) {
-				for (const jump of jumps) this.patch(jump);
-				copies();
+				for (const jump of jumps) if (ready) this.instructions[jump][3] = start; else this.patch(jump);
+				next();
 				if (this.live()) finish(value);
 			}
-			if (done !== undefined) { this.patch(done); copies(); }
+			if (!ready) handler.catchPC = this.instructions.length;
+			next();
+			if (this.live()) this.emit(OP.THROW, frame.value);
+			if (end !== undefined) this.patch(end);
 			return;
 		}
+		let shared = start;
+		if (copy) {
+			handler.catchPC = this.emit(OP.CONST, frame.kind, this.compiler.constant(1));
+			shared = this.instructions.length;
+			copy();
+		} else drop(frame.empty);
 		for (const { jumps, moves } of exits) {
-			for (const jump of jumps) this.instructions[jump][3] = start;
+			for (const jump of jumps) this.instructions[jump][3] = shared;
 			for (const move of moves) this.instructions[move][1] = frame.value;
 		}
-		if (done !== undefined && !abrupt) this.instructions[done][3] = start;
+		if (!copy && done !== undefined && !abrupt) this.instructions[done][3] = start;
 		const isThrow = this.register(node);
 		this.emit(OP.EQ, isThrow, frame.kind, this.loadConstant(1, node));
 		const notThrown = this.emit(OP.JUMP_FALSE, isThrow);
@@ -2547,32 +2578,50 @@ class FunctionCompiler {
 			this.patch(next);
 		}
 		if (done !== undefined && abrupt) this.patch(done);
+		if (end !== undefined) this.patch(end);
 	}
-	/** A function that repeats the code from `start` on, or undefined if `count` copies are too large. */
-	copyable(start, count) {
+	/**
+	 * A function that repeats the code from `start` on, or undefined if `count`
+	 * copies are too large. Each copy has its own registers from `first` on, as
+	 * if the source contained it. Two definitions of one register would keep
+	 * the later passes from joining a text or a value with its use.
+	 */
+	copyable(start, first, count) {
 		const end = this.instructions.length, size = end - start, { compiler } = this;
+		const top = Math.max(this.registers, this.classRegisterHighWater ?? 0), width = top - first;
 		const handlers = compiler.handlers.filter(handler => handler.function === this.id && handler.start >= start);
-		if (this.generator || size > 64 || size * count > 192 || compiler.handlers.length + handlers.length * count > 4096) return;
-		// A jump out of the cleanup has no target yet.
-		if (this.instructions.slice(start).some(([op, , , target]) => (op === OP.JUMP || op === OP.JUMP_FALSE) && target < start)) return;
+		if (this.generator || size > 64 && count > 1 || size * count > 192 || compiler.handlers.length + handlers.length * count > 4096) return;
+		if (compiler.copyCleanups === false || compiler.closedHelpers?.has(cleanupKey(compiler, this)) || top + width * count >= MAX_VIRTUAL_REGISTERS) return;
+		for (const [i, [op, , , target]] of this.instructions.slice(start).entries()) {
+			if (op !== OP.JUMP && op !== OP.JUMP_FALSE) continue;
+			// A jump out of the cleanup has no target yet. All integer versions
+			// of loops share one size limit, so a loop gets one copy at most.
+			if (target < start || target <= start + i && count > 1) return;
+		}
+		this.copiedCleanups = true;
 		const code = this.instructions.slice(start), reads = (this.scalarReads ?? []).filter(({ pc }) => pc >= start);
 		const implicit = (this.implicitReturns ?? []).filter(pc => pc >= start);
 		const positions = compiler.sourceMap?.positions.get(this.id), places = positions?.filter(({ pc }) => pc >= start);
 		return () => {
 			const shift = this.instructions.length - start;
 			if (start + shift + size > 65536) this.fail(compiler.sourceFile, 'Function exceeds 65536 instructions');
+			const fresh = Math.max(this.registers, top) - first, map = Uint32Array.from({ length: top }, (_, r) => r < first ? r : r + fresh);
+			this.registers = first + fresh + width;
 			const copied = code.map(instruction => {
-				const next = [...instruction];
+				const next = rename(instruction, map);
 				if (next[0] === OP.JUMP || next[0] === OP.JUMP_FALSE) next[3] += shift;
 				if (this.inlineArgumentChecks?.has(instruction)) this.inlineArgumentChecks.add(next);
+				if (this.idleState?.has(instruction)) this.idleState.add(next);
 				return followTable(compiler, instruction, next);
 			});
 			this.instructions.push(...copied);
-			for (const { pc, op, ...read } of reads) this.scalarReads.push({ ...read, pc: pc + shift, op: copied[code.indexOf(op)] });
+			for (const { op, pc, value, rep } of reads) this.scalarReads.push({ value: map[value], rep, pc: pc + shift, op: copied[code.indexOf(op)] });
 			for (const pc of implicit) this.implicitReturns.push(pc + shift);
 			for (const place of places ?? []) positions.push({ ...place, pc: place.pc + shift });
-			for (const handler of handlers)
-				compiler.handlers.push({ ...handler, start: handler.start + shift, end: handler.end + shift, catchPC: handler.catchPC + shift });
+			for (const handler of handlers) {
+				compiler.copiedHandlers = true;
+				compiler.handlers.push({ ...handler, start: handler.start + shift, end: handler.end + shift, catchPC: handler.catchPC + shift, catchRegister: map[handler.catchRegister] });
+			}
 		};
 	}
 	statement(node) {

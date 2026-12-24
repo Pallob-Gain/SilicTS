@@ -79,6 +79,23 @@ for (let m: f64 = 0; m < 4; m++) { ticks = 0; try { console.log(two(6, m), ticks
 	assert.doesNotMatch(ir, /^catch_\d+_\d+\.i:/m);
 }));
 
+test('a loop that only an error can enter leaves the size of all copies to the others', { timeout: 420000 }, t => compareTyped(t, `
+const bytes = Buffer.alloc(20);
+for (let i: i32 = 0; i < 20; i++) bytes[i] = i * 3;
+function check(value: f64): void { if (value > 9) throw new Error('large'); }
+function sum(m: f64): f64 {
+	let s: f64 = 0;
+	try { check(m); } catch (error) { for (let i: f64 = 0; i < m; i++) s += bytes[i] + bytes[i + 1] * 3; }
+	for (let i: f64 = 0; i < m; i++) s -= bytes[i] * 2 + bytes[i + 1];
+	return s;
+}
+console.log(sum(3), sum(12), sum(16));`, [
+	'-36 270 456',
+], ir => {
+	// The copies of both loops together are too large. The loop in the handler comes first in the code and ends before instruction 40.
+	assert.deepEqual([...ir.matchAll(/^ng1_pre_(\d+):/gm)].map(([, pc]) => Number(pc) > 39), [true]);
+}));
+
 test('expanded methods keep their own handlers and the order of effects', { timeout: 420000 }, t => compareTyped(t, `
 const log: string[] = [];
 class Meter {
@@ -208,6 +225,95 @@ for (const word of ['red', 'green', 'magenta', 'cyan', 'none', 'blue'])
 	'22 4 11 2 67 -136 33',
 	'20 0 10 2 61 -124 30',
 	'24 3 12 2 63 -128 31',
+], () => {}));
+
+test('a finally block in a constructor leaves the fields before it alone', { timeout: 420000 }, t => compareTyped(t, `
+let count: i32 = 41;
+function check(value: i32): i32 { if (value === 3) throw new Error('three'); return value; }
+class Leaf { a: i32 = count; b: i32 = 2; name: string = 'leaf'; constructor(k: i32) { try { this.a += check(k); } finally { count++; } } }
+class Twig extends Leaf {
+	c: i32 = 7; d: string = 'd'; e: i32[] = [1, count];
+	constructor(k: i32) { super(k); try { if (k === 1) return; this.c += check(k + 1); } catch (error) { this.d += error.message; } finally { this.d += 'x'; count += 2; } }
+}
+class Root {
+	static first: i32 = count; static second: i32 = 5; static text: string = 'root';
+	static { const k: i32 = count & 1; try { Root.first += k; } finally { Root.second++; count++; } }
+	left: i32 = 1; right: i32 = 2;
+	constructor() { for (let i: i32 = 0; i < 3; i++) { try { if (i === 1) continue; this.left += i; } finally { this.right += this.left; } } }
+}
+for (let k: i32 = 0; k < 4; k++) {
+	try { const leaf = new Leaf(k); console.log(leaf.a, leaf.b, leaf.name, count); } catch (error) { console.log(error.message, count); }
+	try { const twig = new Twig(k); console.log(twig.a, twig.b, twig.name, twig.c, twig.d, twig.e.join('.'), count); } catch (error) { console.log(error.message, count); }
+}
+const root = new Root(); console.log(Root.first, Root.second, Root.text, root.left, root.right, count);`, [
+	'42 2 leaf 43',
+	'43 2 leaf 8 dx 1.44 46',
+	'47 2 leaf 47',
+	'48 2 leaf 7 dx 1.48 50',
+	'52 2 leaf 51',
+	'53 2 leaf 7 dthreex 1.52 54',
+	'three 55',
+	'three 56',
+	'42 6 root 3 7 56',
+], () => {}));
+
+test('a large finally block runs once on each way out', { timeout: 420000 }, t => compareTyped(t, `
+function bad(n: i32, k: i32): i32 { if (n === k) throw new Error('bad' + n); return n; }
+function mix(n: i32, k: i32): string {
+	let a: i32 = 1, b: i32 = 2, c: i32 = 3, s = '';
+	for (let i: i32 = 0; i < n; i++) {
+		try {
+			if (i === 2) continue;
+			if (i === 7) break;
+			if (i === k + 1) return 'r' + i + s;
+			a += bad(i, k);
+		} catch (error) { s += 'c'; if (k === 4) throw new Error('again'); }
+		finally {
+			a = a * 3 + b; b = b ^ a; c = (c + b) & 1023; a = a & 4095;
+			a = a * 5 + c; b = (b ^ a) & 65535; c = (c + b * 3) & 1023; a = a & 4095;
+			for (let j: i32 = 0; j < 3; j++) { c += j * a; if (c & 1) c = c >> 1; else c = c + 7; }
+			a = a * 7 + b; b = (b ^ a) & 65535; c = (c + b * 5) & 1023; a = a & 4095;
+			s += i + ':' + (a & 7) + ',';
+		}
+	}
+	return s + a + '/' + b + '/' + c;
+}
+for (let k: i32 = -2; k < 9; k++) { try { console.log(mix(9, k)); } catch (error) { console.log(error.message); } }`, [
+	'0:1,1:6,2:2,3:1,4:5,5:2,6:0,7:0,3288/41394/393',
+	'r0',
+	'r1c0:1,',
+	'0:1,c1:5,2:7,3:2,4:2,5:7,6:1,7:3,2147/16495/144',
+	'r30:1,1:6,2:2,',
+	'r40:1,1:6,2:2,c3:2,',
+	'again',
+	'r60:1,1:6,2:2,3:1,4:5,c5:1,',
+	'0:1,1:6,2:2,3:1,4:5,5:2,c6:6,7:6,1078/4160/213',
+	'0:1,1:6,2:2,3:1,4:5,5:2,6:0,7:0,3288/41394/393',
+	'0:1,1:6,2:2,3:1,4:5,5:2,6:0,7:0,3288/41394/393',
+], () => {}));
+
+test('a class or record that a try block replaces is the one used after it', { timeout: 420000 }, t => compareTyped(t, `
+class A { run(): i32 { return 1; } }
+class B extends A { override run(): i32 { return 2; } }
+interface Reply { size: i32; }
+const good: Reply = { size: 5 };
+let failed: i32 = 0;
+function check(flag: boolean): void { if (flag) { failed++; throw new Error('failed'); } }
+function find(i: i32): Reply | null { return i % 3 === 0 ? null : good; }
+function before(flag: boolean): i32 { let op = new A(); try { check(flag); op = new B(); } catch {} return op.run(); }
+function after(flag: boolean): i32 { let op = new A(); try { op = new B(); check(flag); op = new A(); } catch {} return op.run(); }
+function last(flag: boolean): i32 { let op = new A(); try { check(flag); } catch {} finally { op = new B(); } return op.run(); }
+function loop(n: i32): i32 { let op = new A(), s: i32 = 0; for (let i: i32 = 0; i < n; i++) { try { check(i === 2); op = new B(); check(i === 3); op = new A(); } catch { s += 100; } s += op.run(); } return s; }
+function reply(n: i32): string {
+	let text = '';
+	for (let i: i32 = 0; i < n; i++) { let r: Reply | null = null; try { r = find(i); check(i === 4); r = find(i + 1); } catch { text += '!'; } if (r) text += r.size; else text += '-'; }
+	return text;
+}
+for (const flag of [true, false]) console.log(before(flag), after(flag), last(flag), failed);
+console.log(loop(6), reply(8), failed);`, [
+	'1 2 2 3',
+	'2 1 2 3',
+	'207 55-5!5-55 6',
 ], () => {}));
 
 test('lists, tables and records keep their direct access around an error', { timeout: 420000 }, t => compareTyped(t, `

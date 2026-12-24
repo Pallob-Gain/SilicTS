@@ -29,8 +29,8 @@ function follow(fn, handlers, fails) {
  * Remove each handler that no error can reach and the code that only it could
  * enter. The function then compiles like one without `try`. A call can fail
  * only if its target can. A panic ends the program and enters no handler.
- * `idleRegisters` of a function hold the state of a `finally` block that no
- * code reads.
+ * The instructions in `idleState` of a function write the state of a `finally`
+ * block that no code reads.
  */
 export function dropIdleHandlers(compiler) {
 	const { functions } = compiler;
@@ -48,8 +48,8 @@ export function dropIdleHandlers(compiler) {
 		if (!owned[id].length) continue;
 		const code = fn.instructions, { seen, used } = follow(fn, owned[id], fails), remove = new Set();
 		for (const handler of owned[id]) if (!used.has(handler)) idle.add(handler);
-		for (const [pc, [op, register]] of code.entries())
-			if (!seen[pc] || op === OP.CONST && fn.idleRegisters?.has(register)) remove.add(pc);
+		for (const [pc, instruction] of code.entries())
+			if (!seen[pc] || fn.idleState?.has(instruction)) remove.add(pc);
 		// A jump over removed code only leads to the next instruction.
 		for (const [pc, [op, , , target]] of code.entries())
 			if (op === OP.JUMP && target > pc && !remove.has(pc) && code.slice(pc + 1, target).every((_, i) => remove.has(pc + 1 + i))) remove.add(pc);

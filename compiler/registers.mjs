@@ -32,8 +32,7 @@ import { argumentSources, checkCopies, shareArgumentWindows } from './collection
 import { cellView } from './cells.mjs';
 import { checkOperands } from './checked-operands.mjs';
 import { dropUnreadStarts } from './unread-starts.mjs';
-import { recordsInRegisters } from './crowded-records.mjs';
-import { helperKey } from './module-owners.mjs';
+import { cleanupKey, functionKey, recordsInRegisters } from './crowded-records.mjs';
 
 export const MAX_REGISTERS = 256;
 export const MAX_VIRTUAL_REGISTERS = 65535;
@@ -1090,8 +1089,8 @@ function crowdedFunction(compiler, fn, allocated) {
 	try {
 		compiler.fail(declaration ?? fn.sourceNode ?? compiler.sourceFile, `Function ${typeof name === 'string' && name ? `'${name}' ` : ''}needs ${fn.registers} registers${allocated ? ' after register allocation' : ''}; the limit is ${MAX_REGISTERS}. Split it into smaller functions.`);
 	} catch (error) {
-		return { key: declaration ? helperKey(declaration) : name, excess: fn.registers - MAX_REGISTERS, error,
-			helpers: [...fn.directHelpers ?? []], records: recordsInRegisters(compiler, fn) };
+		return { key: functionKey(compiler, fn), excess: fn.registers - MAX_REGISTERS, error,
+			helpers: [...fn.directHelpers ?? [], ...fn.copiedCleanups ? [cleanupKey(compiler, fn)] : []], records: recordsInRegisters(compiler, fn) };
 	}
 }
 

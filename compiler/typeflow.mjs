@@ -808,7 +808,6 @@ class TypeFlow {
 			if (name === 'constructor') this.add(result, this.value(KIND.CONSTRUCTOR, value.node));
 			return this.instanceGet(this.classInfo(value.node), name, result, ctx, false, direct);
 		case KIND.CONSTRUCTOR:
-			if (['call', 'apply', 'bind'].includes(name)) { this.add(this.unknown, value); this.add(result, this.EXTERNAL); return; }
 			return this.staticGet(this.classInfo(value.node), name, result, ctx, false, direct);
 		case KIND.FUNCTION:
 			// Function.prototype.call/apply/bind read as values: the target may
@@ -868,7 +867,11 @@ class TypeFlow {
 			if (current.decorated) this.flow(this.unknown, result);
 		};
 		const missing = () => {
-			if (['call', 'apply', 'bind'].includes(name)) return;
+			if (['call', 'apply', 'bind'].includes(name)) {
+				// Without an own static member of that name this is Function.prototype.
+				if (!startAtParents) { this.add(this.unknown, this.value(KIND.CONSTRUCTOR, cls.node)); this.add(result, this.EXTERNAL); }
+				return;
+			}
 			this.flow(this.field(name), result);
 			if (!['name', 'length'].includes(name)) this.add(result, this.EXTERNAL);
 		};

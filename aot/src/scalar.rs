@@ -4880,7 +4880,10 @@ pub(super) fn emit(
         }
         strips.enter(out, start);
         let mut prologue = out.len();
-        constructors.releases(out, function, start);
+        // A merged MOVE already replaced the only value released here.
+        if start == 0 || merged_move(start - 1).is_none() {
+            constructors.releases(out, function, start);
+        }
         stack_pairs.emit(out, start, &analysis.kinds);
         if dispatch == crate::Dispatch::FastOnly {
             if let Some(table) = function.bindings.tables.iter().find(|table| table.start == start) {

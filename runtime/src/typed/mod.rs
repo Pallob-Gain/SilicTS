@@ -15,6 +15,8 @@ mod reps;
 #[cfg(not(target_os = "espidf"))]
 pub(crate) mod cells;
 #[cfg(not(target_os = "espidf"))]
+mod error_paths;
+#[cfg(not(target_os = "espidf"))]
 mod expansion;
 #[cfg(not(target_os = "espidf"))]
 mod liveness;

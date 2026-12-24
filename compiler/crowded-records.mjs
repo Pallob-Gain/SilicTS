@@ -4,6 +4,13 @@ import { helperKey } from './module-owners.mjs';
 
 const recordKey = root => 'record ' + helperKey(root);
 
+/** The name of a function, and the choice to give up the copies of its small `finally` blocks. */
+export const functionKey = (compiler, fn) => {
+	const declaration = compiler.callableQueue?.find(entry => entry.fn === fn)?.declaration;
+	return declaration ? helperKey(declaration) : compiler.constants[fn.name];
+};
+export const cleanupKey = (compiler, fn) => 'cleanups ' + functionKey(compiler, fn);
+
 /** Whether a record stays on the heap because its function found no room for it. */
 export const refusedRecord = (compiler, root) => !!compiler.closedHelpers?.has(recordKey(root));
 
@@ -58,10 +65,11 @@ const known = keys => [...keys].sort().join('\n');
 /**
  * Finds what a program must give up so that every function fits its registers.
  * `retry` takes the error of an attempt. It selects helpers that receive a
- * closure and records that stay on the heap for the next attempt. A choice
- * remains only if the function then needs fewer registers, because the
- * construction of a record on the heap also needs some. The last attempt
- * gives up everything. That is the ordinary form of the function.
+ * closure, functions that share the code of each `finally` block and records
+ * that stay on the heap for the next attempt. A choice remains only if the
+ * function then needs fewer registers, because the construction of a record
+ * on the heap also needs some. The last attempt gives up everything. That is
+ * the ordinary form of the function.
  */
 export class Crowding {
 	refused = new Set();

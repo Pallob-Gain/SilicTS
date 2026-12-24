@@ -127,16 +127,17 @@ pub(crate) fn jump_targets(function: &crate::ir::Function) -> Vec<bool> {
 
 /// Find JSON inputs whose temporary the next instruction gives up. The
 /// checked ownership of that MOVE proves the temporary dead afterwards.
-/// Nothing may enter or release between the two. The input entries write
-/// their destination last and only on success, so a handler still finds the
-/// previous value of the variable.
+/// Nothing may enter between the two or release anything other than the
+/// previous value of the variable. The input entries write their destination
+/// last and only on success, so a handler still finds that value.
 pub(crate) fn json_moves(function: &crate::ir::Function) -> Vec<(usize, usize)> {
     use Operation::Value;
     let mut pairs: Vec<_> = function.blocks.windows(2).enumerate().filter_map(|(pc, pair)| {
         let Value { opcode: 55, a: temporary, b: 129 | 209 | 210, .. } = pair[0].operation else { return None };
         let Value { opcode: 3, a, b, c: uvm_runtime::aot::MOVE_OWNED } = pair[1].operation else { return None };
         (b == temporary && a != b && a <= 0xffff && b <= 0x7fff
-            && function.releases_at(pc + 1).next().is_none()).then_some((pc, a))
+            && function.releases_at(pc + 1).all(|row| (0..32).all(|bit|
+                row.dead & (1 << bit) == 0 || row.first as usize + bit == a))).then_some((pc, a))
     }).collect();
     if !pairs.is_empty() {
         let entry = jump_targets(function);

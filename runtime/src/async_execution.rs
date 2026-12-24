@@ -2715,7 +2715,8 @@ fn owner_list_clears_the_listed_slots_and_a_queued_await_clears_the_full_mask() 
         if uvm_aot_tick(ctx, 0, 1) != OK || uvm_aot_await(ctx, 2, 0, list) != OK { return TRAP; }
         let m = &*ctx.cast::<Machine<'_>>();
         let listed = m.functions[0].fixed.is_some();
-        if m.registers[4].is_some() != listed || m.invocation.register_strings != if listed { 4 + 3 } else { 4 }
+        // The list leaves out slot 4, because a number owns nothing.
+        if m.registers[4].is_some() != listed || m.invocation.register_strings != 4
             || [3, 33, 34, 59].iter().any(|&i| m.registers[i].is_some())
             || !matches!(m.registers[2], Some(Value::Bool(true)))
         { return TRAP; }
@@ -2736,7 +2737,7 @@ fn owner_list_clears_the_listed_slots_and_a_queued_await_clears_the_full_mask() 
         let mut metrics = Metrics::default();
         let mut inputs = vec![Value::Bool(true); 60];
         inputs[1] = Value::String("live".into());
-        inputs[4] = Value::String("own".into());
+        inputs[4] = Value::Number(4.0);
         for i in [3, 33, 34, 59] { inputs[i] = Value::String("old".into()); }
         execute_arguments(&package.functions, 0, &inputs, &[], &[], &mut [], &mut [], 0,
             &mut metrics, &mut 0, &mut native, &package.assets, Some(&abi)).unwrap();

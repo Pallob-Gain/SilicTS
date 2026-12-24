@@ -1,5 +1,6 @@
 // SilicTS local scalar copies. Project license not selected.
 import { OP, REP, writes } from './opcodes.mjs';
+import { VALUE } from './library.mjs';
 import { unaryMachineOp } from './numeric-bytecode.mjs';
 
 // Run on typed virtual registers, before slot reuse. A promoted constructor
@@ -53,8 +54,10 @@ export function foldRecordCopies(compiler, fn, reps, info, boundary, reads) {
 }
 
 // Operations that read a value from the operand itself, not from a window.
+// The window of these two tests is that one operand.
 const OPERANDS = new Set([OP.MOVE, OP.ADD, OP.EQ, OP.TEXT, OP.CELL_SET, OP.TAG_TEST, OP.BOX, OP.UNBOX,
 	OP.FIELD_GET, OP.FIELD_SET, OP.SEQ_GET, OP.SEQ_SET, OP.SEQ_AT, OP.SEQ_OP]);
+const readsOperand = ([op, , selector, last]) => op === OP.VALUE_OP ? selector === VALUE.TRUTHY || selector === VALUE.NULLISH : OPERANDS.has(op) && !(op === OP.MOVE && last);
 const SUSPENDS = new Set([OP.AWAIT, OP.GENERATOR_START, OP.GENERATOR_YIELD]);
 const FORWARD_LIMIT = 48;
 
@@ -87,7 +90,7 @@ export function forwardOperands(compiler, fn, reps, info, boundary, reads, renam
 		for (let at = pc + 1; at < code.length && at <= pc + FORWARD_LIMIT && !split.has(at); at++) {
 			const ins = code[at];
 			if (reads(ins).includes(copy)) {
-				if (!OPERANDS.has(ins[0]) || ins[0] === OP.MOVE && ins[3]) break;
+				if (!readsOperand(ins)) break;
 				map[copy] = source;
 				code[at].splice(0, 4, ...rename(ins, map));
 				map[copy] = copy;

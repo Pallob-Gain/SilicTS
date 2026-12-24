@@ -1182,9 +1182,27 @@ without `try`.
 A `finally` block of at most 64 instructions gets a copy for each way out of its
 `try` block: the normal end, an error, `return`, and each `break` or `continue`. All
 copies together have at most 192 instructions. No state then tells the ways apart,
-and the value of a `return` keeps its type. A larger block, one that itself jumps to
-an enclosing loop, and one in a generator are shared. The function then stores a
-number for the way out, and a returned value needs a general register.
+and the value of a `return` keeps its type. A larger block of at most 192
+instructions, or one that contains a loop, has one copy for the normal end and one
+for all other ways. Only the second one needs a number for the way out, and a
+returned value then needs a general register. A still larger block, one that itself
+jumps to an enclosing loop, and one in a generator are shared by all ways.
+
+Each copy has its own registers, as if the source contained it several times. A
+register with two definitions would stop the passes that join a text in place or
+remove a copy. The copies never refuse a program: if a function needs too many
+registers, or the program too many handlers, the compiler builds it again with
+shared blocks.
+
+A handler can leave a reference in a register that the normal path never fills, for
+example the caught error. `runtime/src/typed/error_paths.rs` releases such a value
+where the code of the handler joins the normal code again. Without this rule, the
+release would lie on the normal path, and each `AWAIT` after it would list the
+register among its owners.
+
+The copies of all [integer loop versions](aot-abi-v9.md#integer-loop-versions) of a
+function share one size limit. Loops outside of a `try` block come first and loops
+that only an error can enter come last.
 
 [tests/async-parity.test.mjs](../../tests/async-parity.test.mjs) compiles each case
 also with the body of every function in a `try` block that passes the error on. The

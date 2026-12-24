@@ -920,11 +920,12 @@ mod size_tests {
         assert_eq!(crate::bindings::json_moves(&f), [(0, 7)]);
         f.blocks[2].catch = Some(ir::CatchTarget { block: 1, register: 9 });
         assert!(crate::bindings::json_moves(&f).is_empty());
-        // A release between the two keeps its own place in the order.
-        for (pc, kept) in [(0, true), (1, false), (2, true)] {
+        // A release between the two keeps its own place in the order, except
+        // for the value that the MOVE replaces.
+        for (pc, dead, kept) in [(0, 1 << 3, true), (1, 1 << 3, false), (2, 1 << 3, true), (1, 1 << 7, true), (1, 1 << 7 | 1 << 3, false)] {
             let mut f = suspension_fixture(&[parse(6, 209), copy(7, 6, MOVE_OWNED), end], false);
-            f.releases.push(SuspendMask { pc, first: 0, dead: 1 << 3 });
-            assert_eq!(!crate::bindings::json_moves(&f).is_empty(), kept, "{pc}");
+            f.releases.push(SuspendMask { pc, first: 0, dead });
+            assert_eq!(!crate::bindings::json_moves(&f).is_empty(), kept, "{pc} {dead}");
         }
     }
 
@@ -1796,7 +1797,8 @@ fn suspension_entries(function: &ir::Function, roots_only: bool) -> Option<Vec<[
     }
     // The verified entry frame contains exactly the arguments, including
     // captures, the receiver and any packed rest argument. Conservatively
-    // ignore ownership moves and early releases: they can only empty slots.
+    // ignore ownership moves: they can only empty slots. A release empties
+    // its slots before the instruction runs.
     type Slots = [u32; 8];
     let mark = |slots: &mut Slots, reg: usize| {
         if !roots_only || !function.storage_free(reg) {
@@ -1816,7 +1818,12 @@ fn suspension_entries(function: &ir::Function, roots_only: bool) -> Option<Vec<[
         visits -= 1;
         queued[pc] = false;
         let block = &function.blocks[pc];
-        let before = entry[pc];
+        let mut before = entry[pc];
+        if roots_only {
+            for row in function.releases_at(pc) {
+                before[row.first as usize / 32] &= !row.dead;
+            }
+        }
         let mut after = before;
         // A ready continuation may skip dead scalars, including scalars
         // in opaque slots. Only owners are then guaranteed to have been

@@ -368,6 +368,19 @@ test('pruned packages run accessors, inheritance and statics like the unpruned o
 	`);
 });
 
+test('static methods named like members of Function.prototype stay reachable', { skip: !fs.existsSync(runtime) && 'build uvm-runtime first' }, () => {
+	parity(`
+		class Conf {
+			static scale: int = 3;
+			static apply(v: int): int { return v * Conf.scale; }
+			static call(v: int): int { return v + Conf.scale; }
+			static bind(v: int): int { return this.apply(v) + 1; }
+		}
+		class Near extends Conf { static override call(v: int): int { return v - Near.scale; } }
+		console.log(Conf.apply(2), Conf.call(2), Conf.bind(2), Near.apply(5), Near.call(5), Near.bind(5));
+	`);
+});
+
 test('short-circuited flags prune dormant diagnostic dependencies and preserve evaluated calls', () => {
 	const source = `
 		const trace = false;
