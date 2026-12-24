@@ -320,7 +320,40 @@ function functions(round) {
 	};
 }
 
-const checks = { strings, functions, vary, dispatch, ownership, records, 'json-rows': jsonRows, 'json-stringify': jsonStringify,
+// Each form of a loop or a call has the same result.
+function asyncParity(round) {
+	const f = Math.fround, count = 256, bytes = [], floats = [], items = [];
+	for (let i = 0; i < count; i++) {
+		bytes.push(i * 7 + 3 & 255);
+		floats.push(i % 17 - 8);
+		items.push({ id: i, on: i % 3 === 0 });
+	}
+	for (let r = 1; r <= round; r++) {
+		bytes[r] = floats[r] = r;
+		items[r * 2].on = r % 2 === 0;
+	}
+	let total = 0, integral = 0, last = 0;
+	for (const error of floats) {
+		integral = f(integral + f(error * 0.25));
+		const change = f(f(0.0625 * f(error - last)) / 0.25);
+		last = error;
+		total = f(total + Math.max(-100, Math.min(100, f(f(f(1.25 * error) + f(0.125 * integral)) + change))));
+	}
+	const sum = list => list.reduce((a, b) => a + b, 0), steps = count * (count - 1) / 2;
+	const forms = (name, last, value) => Object.fromEntries(['sync', 'async', last].map(form => [name + '-' + form, value]));
+	return {
+		...forms('bytes', 'waited', 4 * sum(bytes)),
+		...forms('control', 'waited', Math.trunc(f(total * 100))),
+		...forms('records', 'waited', sum(items.filter(item => item.on).map(item => item.id))),
+		...forms('text', 'waited', sum(items.map(item => ('v=' + item.id).length))),
+		'value-await': round + steps,
+		...forms('function', 'await', round + 2 * count),
+		...forms('record', 'await', round + 2 * steps),
+		...forms('method', 'await', round + steps),
+	};
+}
+
+const checks = { strings, functions, 'async-parity': asyncParity, vary, dispatch, ownership, records, 'json-rows': jsonRows, 'json-stringify': jsonStringify,
 	'typed-memory': typedMemory, json, keys, growth, 'growth-memory': growthMemory };
 export function controlJob(entry) {
 	if (typeof entry !== 'string' || !Object.hasOwn(checks, entry)) throw new Error('Unknown stand-alone control');
