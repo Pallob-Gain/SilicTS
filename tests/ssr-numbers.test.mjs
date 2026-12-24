@@ -11,7 +11,7 @@ const kinds = {
 const children = ([, v, next, twice, half]) => [
 	['{props.v}', v], ['{props.v + 1}', next], ['{props.v * 2}', twice], ['{props.v / 2}', half], ['{-props.v + props.v * 2}', v],
 	['{props.on ? props.v * 2 : null}', twice], ['{props.on && props.v + 1}', next], ['{props.none ?? props.v / 2}', half], ['{props.on ? props.v : 0}', v],
-	['{`${props.v * 2}`}', twice], ['{String(props.v + 1)}', next], ["{'n' + props.v}", 'n' + v], ['{props.l[0]! + 1}', next], ['{props.l.length * 2}', '4'], ['{halve(props.v)}', half],
+	['{`${props.v * 2}`}', twice], ['{String(props.v + 1)}', next], ["{'n' + props.v}", 'n' + v], ['{props.l[0]! + 1}', next], ['{props.l.length * 2}', '4'], ['{halve(props.v)}', half], ["{props.v && 'yes'}", 'yes'], ["{(props.v - props.v) && 'yes'}", '0'], ['{(props.v - props.v) && <b>1</b>}', '0'],
 	['{each(props.l, (x, i) => i * 2)}', '02'], ['{each(props.l, x => <b>{x * 2}</b>)}', `<b>${twice}</b><b>2</b>`],
 	['<Item v={props.v} />', `<i>${v}</i>`], ['<Box>{props.v * 2}</Box>', `<em>${twice}</em>`], ['<a title={props.v * 2}></a>', `<a title="${twice}"></a>`],
 ];

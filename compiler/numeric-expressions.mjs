@@ -1082,7 +1082,8 @@ export function machineExpressions(validator, declarations, options) {
 			if (source && !conversions.has(source)) convert(source, known);
 			const actual = source ? typeAt(source) : member;
 			// A JavaScript binding can hold the undefined of a missing element.
-			const mixed = js(leaf) && (known === to || array && !source && !field && !fallback) || actual?.isUnion() && actual.types.some(t => !numeric(t) && !types.nativeKind(t) &&
+			// The narrowed type of a variable can lack its number.
+			const mixed = js(leaf) && (known === to || array && !source && !field && !fallback) || !!actual && (actual.isUnion() ? actual.types : [actual]).some(t => !numeric(t) && !types.nativeKind(t) &&
 				!(fallback && (t.flags & ts.TypeFlags.Undefined)));
 			patternStores.set(leaf, { from: known, to, source, mixed, clamp: clampStore, ...modularStore(leaf) });
 			if (source && !mixed) { proved++; copied = true; }

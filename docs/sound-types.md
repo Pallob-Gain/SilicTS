@@ -137,20 +137,51 @@ class Pump {
 }
 ```
 
-After such a test the field has its narrowed type again. The compiler reports
-every other use, such as `this.level + 1` or `this.level && other`, because its
-result has the wrong type. A copy of the outdated value, `const { level } = this`
-or `const level: i32 | undefined = this.level`, needs a test as well.
+After such a test the field has its narrowed type again. Without a test the
+value can still go to a place that accepts all its types: an argument, a result,
+a variable, a field or a list element of type `i32 | undefined`, text in a
+template, or an optional chain such as `this.pump?.stop()`. The compiler reports
+every other use, such as `this.level + 1`, because TypeScript shows the wrong
+type there. A copy of the outdated value, `const { level } = this` or
+`const level = this.level`, needs a test as well, also in a closure that reads
+the copy later. So does the result of an expression with such a value:
+
+```ts
+this.update();
+const level = this.level ?? other; // `other` can be undefined
+return level + 1;                  // error
+```
 
 The compiler follows the value along every path of a function: branches, loops,
 `switch`, labels, `try` and `finally`. A test proves something only on the paths
-where it decided. A store proves the type of the stored value.
+where it decided. A store proves the type of the stored value. A comparison with
+an outdated value proves nothing, and a `switch` over one needs a `default` when
+its clauses do not name every declared type.
 
 Only code that can write the value counts. A call can reach a write through
 other functions, a getter or setter, an iterator, a constructor, a decorator or a
 callback. A call of an unknown function, `await` and `yield` can reach every
 write in the program. Fields are told apart by name. A field that nothing writes
 after construction keeps its type, and so do names in a `const` pattern.
+
+## A number on the left of `&&`
+
+`count && text` is the text only when `count` is not 0. TypeScript leaves the 0
+of a machine number and the NaN of a float out of the type. The compiler adds
+them: the result works in conditions, in text and in places that accept a number,
+and another use needs a test first.
+
+```ts
+function label(count: i32, text: string): string {
+  const shown = count && text; // 0 or the text
+  // return shown;             // error
+  return typeof shown === 'string' ? shown : 'none';
+}
+```
+
+`count > 0 ? text : 'none'` says the same without the number. In a condition the
+operands of `&&`, `||` and `!` can have different types. `0` and `NaN` count as
+false for every number type.
 
 ## Call `toString` yourself
 

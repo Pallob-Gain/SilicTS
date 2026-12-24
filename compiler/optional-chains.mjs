@@ -14,19 +14,24 @@ import { chainStep, isAccess } from './optional-types.mjs';
 export class PresentSteps {
 	#steps = new Set();
 	#types = new Set();
-	// Guards whose narrowing is out of date, with the read they test.
+	// Values with types that TypeScript does not show. Each names the values
+	// that its variable takes them from.
 	guards = new Map();
+	#open = new Set();
 	missing = { values: new Set(), checked: new Set(), leaks: new Set() };
 	overlay(checker) {
 		const view = Object.create(checker);
 		view.getTypeAtLocation = node => {
-			const type = checker.getTypeAtLocation(node);
-			const guard = this.guards.get(node);
-			if (guard) return guardType(checker, guard);
+			const guard = !this.#open.has(node) && this.guards.get(node), type = guard ? this.#guarded(checker, view, node, guard) : checker.getTypeAtLocation(node);
 			if (this.#types.has(node)) return checker.getNonNullableType(type);
 			return this.missing.values.has(node) ? checker.getNullableType(type, ts.TypeFlags.Undefined) : type;
 		};
 		return view;
+	}
+	// A variable can take its value from itself.
+	#guarded(checker, view, node, sources) {
+		this.#open.add(node);
+		try { return guardType(checker, view, node, sources); } finally { this.#open.delete(node); }
 	}
 	has(node) { return this.#steps.has(node); }
 	// Arguments and computed keys run inside. Their own chains nest.

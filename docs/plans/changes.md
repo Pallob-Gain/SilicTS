@@ -658,6 +658,36 @@ hidden calls match Node, with 32,000 accepted uses. The programs of the review
 are in `tests/narrowing-flow.test.mjs`. Compile time and the 33 packages are
 unchanged.
 
+### Third review of the narrowing check (2026-12-23)
+
+Random programs that use each value where only its narrowed type fits found more
+faults. Each one gave a wrong value or stopped the program, unless noted:
+
+- A variable that takes its value from another one in a loop could keep the answer
+  from before the loop was finished. Flows and variables now ask each other
+  through one worklist, and every answer that grows runs its readers again.
+- `stale ?? other`, `stale || other` and `stale && other` lost the type of the
+  right side. A closure could read an outdated copy without a check. A literal
+  type from an outdated value selected a field, a result or a `case`.
+- A comparison with an outdated value, a `switch` without `default` over one, a
+  store before an error in a nested `try`, and a `break` or `continue` through a
+  `finally` that stores proved a type that was wrong.
+- `n && text` with a machine number has the type of the text in TypeScript. It can
+  be 0 or NaN. This is a source error now unless the use accepts the number.
+- `if (n && x)` and `if (!value && x)` with operands of different types stopped the
+  program. Each operand of a condition is now tested by its own type.
+- `NaN || 5` and `NaN && text` took NaN as true.
+- `[b, a] = [a, b]` with a value narrowed to `undefined` stopped the program.
+- Valid programs that were errors now compile: variables that read each other
+  through `??`, optional chains on an outdated receiver, an outdated value in a
+  place that accepts all its types, stores through a list pattern, and a test
+  that a constant keeps (`const known = x !== undefined`).
+
+The compile time grew with about the fourth power of the number of such stores. 24
+stores of four variables in three loops took 65 s and take 2 s now. Other programs
+compile as fast as before. All example and benchmark packages are unchanged.
+The programs are in `tests/narrowing-flow.test.mjs`.
+
 ### Second review of the number rules (2026-12-23)
 
 Two more reviews of the merged number rules found 17 points. All are fixed. No

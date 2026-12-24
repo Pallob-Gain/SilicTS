@@ -6,7 +6,7 @@ import { compileSource } from '../compiler/index.mjs';
 import { nodeLogs } from './list-programs.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
-const LOST = /This narrowing is invalid after a call/;
+const LOST = /This narrowing is invalid after a call/, NUMBER = /This value can also be the number on the left of &&/;
 const compile = source => compileSource(source, { fileName: 'fixture.ts' });
 const FIELD = 'v: i32 | undefined = 1; lose(): void { this.v = undefined; }';
 const TAKE = 'v: i32 | undefined = 1; lose(): i32 { this.v = undefined; return 2; }';
@@ -15,6 +15,9 @@ const FAIL = `v: i32 | undefined = 1; lose(): i32 { this.v = undefined; throw ne
 const run = (body, { members = FIELD, type = 'i32', n } = {}) =>
 	`class A { ${members} run(${n === undefined ? '' : 'n: i32'}): ${type} { ${body} } }\nconsole.log(new A().run(${n ?? ''}));`;
 const START = 'if (this.v === undefined) return 0; ', CALL = START + 'this.lose(); ';
+const TEXT = 'let v: string | undefined; function lose(): void { v = undefined; } ', OLD = "v = 'q'; lose(); ";
+const LEVEL = "type L = 'low' | 'high' | undefined; let v: L; function set(): void { v = 'high'; } const step: { low: i32 } = { low: 5 }; ";
+const FIRST = 'v = undefined; set(); ';
 
 const rejected = {
 	'a test beside another condition': [
@@ -63,6 +66,7 @@ const rejected = {
 	'a write while a function waits': [
 		`let v: i32 | undefined = 1; async function tick(): Promise<void> { } async function f(): Promise<i32> { if (v !== undefined) { await tick(); return v + 1; } return 0; }
 			f().then(x => { console.log(x); }); v = undefined;`,
+		`async function outer(v: i32 | undefined): Promise<void> { const g = async (): Promise<void> => { if (v !== undefined) { await 0; console.log(v + 1); } }; const p = g(); v = undefined; await p; }\nouter(2);`,
 		`function outer(v: i32 | undefined): void { function* g(): Generator<i32> { if (v !== undefined) { yield 1; yield v + 1; } } const i = g(); i.next(); v = undefined; console.log(i.next().done); }\nouter(2);`,
 	],
 	'a copy of the outdated value': [
@@ -77,8 +81,68 @@ const rejected = {
 	'a default parameter': [`let v: i32 | undefined = 1; function lose(): i32 { v = undefined; return 2; } const f = (a: i32 = v !== undefined ? lose() + v : 0): i32 => a;\nconsole.log(f());`],
 	'an optional call that changes its receiver': [`class N { id: i32 = 4; a: A | undefined; has(x: i32): boolean { if (this.a) this.a.n = undefined; return x > 2; } }
 		class A { n: N | undefined = new N(); run(): i32 { if (this.n) this.n.a = this; if (this.n?.has(3)) return this.n.id; return 1; } }\nconsole.log(new A().run());`],
+	'a cycle of variables': [
+		`type L = 'low' | 'high' | undefined; class M { level: L; wanted: L; request(): void { this.wanted = 'high'; } } const step: { low: i32 } = { low: 5 };
+			function f(m: M): i32 { let next: L = m.level; m.wanted = undefined; m.request(); next = m.wanted ?? 'low'; m.level = next ?? 'low'; return step[m.level]; }\nconsole.log(f(new M()));`,
+		`type L = 'low' | 'high' | undefined; let level: L, wanted: L; function request(): void { wanted = 'high'; } const step: { low: i32 } = { low: 5 };
+			function f(): i32 { let next: L = level; wanted = undefined; request(); next = wanted ?? 'low'; level = next ?? 'low'; const shown = level; return step[shown]; }\nconsole.log(f());`,
+	],
+	'the left side of ?? or ||': [
+		TEXT + `function f(b: string | undefined): i32 { ${OLD} const r = v ?? b; return r.length; }\nconsole.log(f(undefined));`,
+		TEXT + `function f(b: i32): i32 { ${OLD} const r = v ?? b; return r.length; }\nconsole.log(f(4));`,
+		TEXT + `function f(b: string | undefined): string { ${OLD} return v ?? b; }\nconsole.log(f(undefined));`,
+		TEXT + `function f(b: string | undefined): i32 { ${OLD} const r = b === 'x' ? 'y' : (v ?? b); return r.length; }\nconsole.log(f(undefined));`,
+		TEXT + `function f(b: string | undefined): i32 { ${OLD} let r: string | undefined; r = v ?? b; return r.length; }\nconsole.log(f(undefined));`,
+		`interface I { id: i32 } let v: I | null = { id: 1 }; function lose(): void { v = null; } function f(b: I | null): i32 { v = { id: 2 }; lose(); return (v || b).id; }\nconsole.log(f(null));`,
+		TEXT + `async function f(b: string | undefined): Promise<i32> { ${OLD} const r = v ?? b; await 0; return r.length; }\nf(undefined).then(x => { console.log(x); });`,
+		`interface I { id: i32 } class A { v: I | null = { id: 1 }; w: I | null = null; lose(): void { this.v = null; } f(b: I | null): i32 { this.v = { id: 2 }; this.lose(); this.w = this.v ?? b; return this.w.id; } }\nconsole.log(new A().f(null));`,
+	],
+	'a function that reads an outdated copy': [
+		...['const x: string | undefined = v; const g = (): i32 => x.length; return g();', 'let x: string | undefined = v; const g = (): i32 => x.length; return g();',
+			'const x: string | undefined = v; let s = 0; [1, 2].forEach(k => { s += x.length + k; }); return s;', 'const x = v; const g = (): i32 => x.length; return g();',
+			'const x: string | undefined = v; const o = { get(): i32 { return x.length; } }; return o.get();',
+			'const x: string | undefined = v; const g = (k: i32 = x.length): i32 => k; return g();']
+			.map(body => TEXT + `function f(): i32 { ${OLD}${body} }\nconsole.log(f());`),
+		TEXT + OLD + 'const x: string | undefined = v; const g = (): i32 => x.length;\nconsole.log(g());',
+		TEXT + `async function f(): Promise<i32> { ${OLD}const x: string | undefined = v; const g = async (): Promise<i32> => { await 0; return x.length; }; return await g(); }\nf().then(x => { console.log(x); });`,
+	],
+	'an outdated literal': [
+		...['const r = v ?? \'low\'; return step[r];', "return step[v ?? 'low'];", "v = 'low'; set(); const o = { k: v ?? 'low' }; return step[o.k];", "const [r] = [v ?? 'low'] as ['low']; return step[r];"]
+			.map(body => LEVEL + `function f(): i32 { ${FIRST}${body} }\nconsole.log(f());`),
+		LEVEL + `function f(): 'low' { ${FIRST}return v ?? 'low'; }\nconsole.log(step[f()]);`,
+		LEVEL + `function g(x: 'low'): i32 { return step[x]; } function f(): i32 { ${FIRST}return g(v ?? 'low'); }\nconsole.log(f());`,
+		LEVEL + `function f(): i32 { v = 'low'; set(); switch (v) { case 'low': return 1; } }\nconsole.log(f() + 1);`,
+		`let v: i32 | undefined; function set(): void { v = 1; } const l: [i32, string] = [1, 'q']; function f(): i32 { ${FIRST}return l[v ?? 0] + 1; }\nconsole.log(f());`,
+	],
+	'a comparison with an outdated value': [
+		TEXT + `function f(x: string | undefined): i32 { ${OLD}if (x === v) return x.length; return 9; }\nconsole.log(f(undefined));`,
+		`let v: string | undefined; function set(): void { v = 'q'; } function f(x: string | undefined): i32 { ${FIRST}if (x !== v) return x.length; return 9; }\nconsole.log(f(undefined));`,
+		TEXT + `function f(x: string | undefined): i32 { ${OLD}switch (x) { case v: return x.length; default: return 9; } }\nconsole.log(f(undefined));`,
+		LEVEL + `function f(x: 'low' | 'high'): i32 { v = 'low'; set(); if (x === v) return step[x]; return 9; }\nconsole.log(f('high'));`,
+	],
+	'a constant with the result of an old test': [
+		TEXT + `function f(): i32 { v = 'q'; let x: string | undefined = v; const ok = x !== undefined; lose(); x = v; if (ok) return x.length; return 7; }\nconsole.log(f());`,
+		TEXT + `function f(): i32 { ${OLD}const x: string | undefined = v; let ok = x !== undefined; ok = true; if (ok) return x.length; return 7; }\nconsole.log(f());`,
+	],
+	'an optional chain on an outdated receiver': [TEXT + `function f(): i32 { ${OLD}const n = v?.length; return n + 1; }\nconsole.log(f());`],
+	'a store inside a nested try': [
+		`function g(k: i32): void { if (k > 0) throw new Error('q'); } function f(k: i32): i32 { let x: string | i32 = 'a'; try { try { x = 3; } catch { } g(k); } catch { return x.length; } return 0; }\nconsole.log(f(1));`,
+		`function g(k: i32): void { if (k > 0) throw new Error('q'); } function f(k: i32): i32 { let x: string | i32 = 'a'; try { try { x = 3; g(k); } catch (e) { throw e; } } catch { return x.length; } return 0; }\nconsole.log(f(1));`,
+		`function f(k: i32): i32 { let x: string | i32 = 'a', s = 0; for (let i = 0; i < 2; i++) { s += x.length; try { if (i < k) continue; } finally { x = 3; } x = 'b'; } return s; }\nconsole.log(f(4));`,
+	],
 	'an alias as the target of a loop': [`class B { v: i32 | undefined = 1; } const a = new B(), b = a; function f(): i32 { if (a.v !== undefined) { for (b.v of [2, undefined]) {} return a.v + 1; } return 0; }\nconsole.log(f());`],
 };
+// The result of `&&` with a number on the left can be this number.
+const numbers = [
+	'function f(n: i32, s: string): i32 { const r = n && s; const k: string = r; return k.length; }', 'function f(n: i32, s: string): i32 { const r = n && s; return r.length; }',
+	'function f(n: i32, s: string): i32 { return (n && s).length; }', 'function f(n: i32, s: string): i32 { let r = n && s; return r.length; }',
+	'function g(s: string): i32 { return s.length; } function f(n: i32, s: string): i32 { return g(n && s); }', 'function f(n: i32, s: string): i32 { const o = { a: n && s }; return o.a.length; }',
+	'function f(n: i32, s: string): i32 { const l = [n && s]; return l[0].length; }', 'function f(n: i32, s: string): string { return n && s; }', 'function f(n: i32, s: string) { return n && s; }',
+	'function f(n: i32, s: string): i32 { const r = n && s; const g = (): i32 => r.length; return g(); }', "function f(n: i32, s: string): i32 { const r = s === '' ? 'x' : n && s; return r.length; }",
+	'function f(n: f64, s: string): i32 { const r = n && s; if (r === 0) return 0; return r.length; }', 'function f(n: u8, s: string): i32 { const r = n && s; let k = 0; for (const c of r) k++; return k; }',
+	'function f(n: i32, s: string): i32 { const r = n && s && s; return r.length; }', 'class A { n: i32 = 0; f(s: string): i32 { const r = this.n && s; return r.length; } } function f(n: i32, s: string): i32 { return new A().f(s); }',
+	'async function g(n: i32, s: string): Promise<string> { return n && s; } function f(n: i32, s: string): i32 { g(n, s); return 0; }',
+];
 // Code that runs without a visible call: declarations, action, type and value of `g`.
 const generator = 'function* make(): Generator<i32> { v = undefined; yield 1; }', getter = 'class G { get x(): i32 { v = undefined; return 1; } }';
 const hidden = {
@@ -108,7 +172,59 @@ for (const [name, sources] of Object.entries(rejected)) test(`${name} proves not
 test('a decorator can change a value', () => assert.throws(() => compile(guard(['class E {} function dec(c: typeof E, k: ClassDecoratorContext<typeof E>): void { v = undefined; }', '@dec class D extends E {}', 'i32', '1'], 'v + 1')), LOST));
 for (const [name, parts] of Object.entries(hidden)) test(`${name} can change a value`, () => assert.throws(() => compile(guard(parts, 'v + 1')), LOST));
 
+test('the number on the left of && needs a test', () => { for (const source of numbers) assert.throws(() => compile(`${source}\nconsole.log(f(0, 'ab'));`), NUMBER, source); });
+
 const accepted = {
+	'the number on the left of &&': [
+		`function both(n: i32, s: string): string { const r: string | i32 = n && s; return typeof r === 'string' ? 's' + r.length : 'n' + r; } function real(n: f64, s: string): string { const r = n && s; return typeof r === 'string' ? 's' + r.length : 'n' + r; }
+			function text(n: i32, s: string): string { return 'v' + (n && s) + \`\${n && s}\`; } function other(n: i32, s: string): i32 { const r = (n && s) || 'none'; return r.length; } function list(n: i32, l: i32[]): i32 { const r = n && l; return r ? r.length : -1; }
+			function back(n: i32, s: string): i32 | string { return n && s; } function add(n: i32, s: string): string { let r = n && s; r += s; return r + r.length; } function show<N extends NativeNumeric>(v: string | N): string { return typeof v === 'string' ? v + '!' : 'n' + v; }
+			for (const n of [0, 2]) console.log(both(n, 'ab'), real(n, 'ab'), text(n, 'ab'), other(n, 'ab'), list(n, [1, 2]), back(n, 'ab'), add(n, 'ab'), show(n && 'x')); console.log(real(NaN, 'ab'));`,
+		`function or(n: f64): f64 { return n || 5; } function and(n: f64): f64 { return n && 5; } function or32(n: f32, m: f32): f32 { return n || m; } function text(n: f64, s: string): string { const r = n || s; return 'v' + r + (n && s); }
+			function store(n: f64): string { let k = n, j = n; k ||= 5; j &&= 7; return k + ' ' + j; } for (const n of [NaN, 0, 2]) console.log(or(n), and(n), or32(n, 4), text(n, 'a'), store(n));`,
+	],
+	'operands of different types in a condition': [
+		...['n && x', '!n || !x', 'n && s', 's && x && n', '!(n && (x || s))', '(n || s) && x', 'n && n > 1', 'l && n', '!l && s', 'd && x', 'l?.length && x'].map(test =>
+			`function a(n: i32, x: boolean, s: string, l: i32[] | null, d: f64): string { let out = '', k = 0; if (${test}) out += 'if'; out += ${test} ? 'yes' : 'no'; while (${test}) { out += 'w'; if (k++ > 0) break; }
+				do { out += 'd'; } while (k++ < 4 && (${test})); for (; ${test};) { out += 'f'; break; } return out; }
+			for (const n of [0, 2]) for (const x of [true, false]) for (const s of ['', 'a']) console.log(a(n, x, s, null, n), a(n, x, s, [n], NaN));`),
+		`interface I { id: i32 } class O { v: I | null = { id: 1 }; lose(): void { this.v = null; } } function a(o: O, c: I | null, s: string): string {
+			let out = ''; o.v = { id: 2 }; o.lose(); if (!o.v && c) out += 'a'; if (o.v || c) out += 'b'; out += !o.v && s ? 'c' : 'd'; while (!o.v && c) { out += 'e'; o.v = c; } return out; }
+			for (const c of [null, { id: 3 }]) for (const s of ['', 'x']) console.log(a(new O(), c, s));`,
+	],
+	'the left side of ?? or ||': [
+		TEXT + `function f(b: string | undefined): string { ${OLD}const r = v ?? b; if (r === undefined) return 'none'; return r + r.length; } function g(b: string | undefined): string | undefined { ${OLD}return v || b; }
+			function h(b: i32): string { ${OLD}const r = v ?? b; return typeof r === 'string' ? 's' + r.length : 'n' + (r + 1); } function k(b: string | undefined): string { ${OLD}return 'x' + (v ?? b) + (v ?? b ?? 'z'); }
+			function m(b: string | undefined): i32 { ${OLD}v ??= b; v ||= 'mm'; return v.length; } async function n(b: string | undefined): Promise<string> { ${OLD}const r = v ?? b; await 0; return r ?? 'late'; }
+			console.log(f('ab'), f(undefined), g('ab'), g(undefined), h(4), k('ab'), k(undefined), m('abc'), m(undefined)); n(undefined).then(x => { console.log(x); });`,
+	],
+	'a function that reads an outdated copy': [
+		TEXT + `function f(l: i32[]): i32 { ${OLD}const x: string | undefined = v; if (x === undefined) return 3; let s = 0; l.forEach(k => { s += x.length + k; }); return s; }
+			function g(l: i32[]): i32 { ${OLD}let x: string | undefined = v; if (x === undefined) x = 'dd'; let s = 0; l.forEach(k => { s += x.length + k; }); return s; } function h(): string { ${OLD}const x = v; const k = (): string => x ?? 'gone'; return k(); }
+			console.log(f([1, 2]), g([1, 2]), h());`,
+	],
+	'variables that read each other': [
+		`let first: string | null = null, last: string | null = null; function clear(): void { first = null; last = null; }
+			function add(name: string): string { first = name; last = first; first = first ?? last; return first + last; } function put(name: string): string { if (last === null) { first = name; last = first; } else last = name; first = first ?? last; return first + last; }
+			console.log(add('a'), add('b'), put('c')); clear(); console.log(put('d'), add('e'));`,
+		`interface N { id: i32; next: N | null } let head: N | null = null, tail: N | null = null; function clear(): void { head = null; tail = null; }
+			function push(id: i32): i32 { const node: N = { id, next: null }; if (tail === null) { head = node; tail = head; } else { tail.next = node; tail = node; } head = head ?? tail; tail = tail ?? head; return head.id * 10 + tail.id; }
+			console.log(push(1), push(2), push(3)); clear(); console.log(push(4));`,
+		`let a: string | undefined, b: string | undefined, c: string | undefined, d: string | undefined, e: string | undefined; function clear(): void { a = undefined; b = undefined; c = undefined; d = undefined; e = undefined; }
+			function turn(n: i32): string { a = b ?? c ?? d ?? e ?? 'x'; b = c ?? d ?? e ?? 'y' + a; c = d ?? e ?? 'z' + a; d = e ?? 'w'; e = n > 1 ? a : b; const s = a + b + c + d + e; clear(); return s; }\nconsole.log(turn(1), turn(2));`,
+	],
+	'an outdated value in a place for all its types': [
+		`interface S { close(): string } class A { s: S | undefined = { close: () => 'closed' }; n: i32 | undefined = 4; m: i32 | undefined; lose(): void { this.s = undefined; this.n = undefined; }
+			run(k: boolean): string { if (!this.s || !this.n) return ''; if (k) this.lose(); this.s?.close(); const n = this.n, l: (i32 | undefined)[] = [this.n, 2], o: { v: i32 | undefined } = { v: this.n }; l.push(this.n ?? this.m); this.m = this.n;
+				return (this.s?.close() ?? 'gone') + show(this.n) + show(n) + show(l[0]) + show(l[2]) + show(o.v) + show(this.m) + \`\${this.n}\` + String(this.n) + (n === undefined ? '-' : n + 1); } }
+			function show(x: i32 | undefined): string { return x === undefined ? 'u' : 'n' + (x + 1); }\nconsole.log(new A().run(true), new A().run(false));`,
+		LEVEL + `function f(): string { ${FIRST}const r = v ?? 'none'; return r + r.length + String(v ?? 'none') + [v ?? 'none'].length; }\nconsole.log(f());`,
+		`let v: i32 | undefined; function set(): void { v = 7; } const l: i32[] = [1, 2, 3, 4, 5, 6, 7, 8]; function f(): i32 { ${FIRST}const r = v ?? 0; return r + Math.max(v ?? 0, 3) + l[v ?? 0]! + l[r]!; }\nconsole.log(f());`,
+	],
+	'a swap of narrowed values': [
+		`type T = i32 | undefined; function f(p: T, q: T): string { let a: T = p, b: T = q; if (b === undefined) { [b, a] = [a, b]; } return String(a) + ' ' + String(b); } function g(p: T): string { let a: T = p, b: T; if (a === undefined) return 'none'; ({ x: a, y: b } = { x: undefined, y: a }); return String(a) + ' ' + String(b); }
+			function sum(l: i32[]): i32 { let a: T, b: T; [a, b] = [1, 2]; l.forEach(x => { a = x; }); [a, b] = [b, 4]; return a + b; }\nconsole.log(f(1, undefined), f(1, 2), g(1), sum([1, 2]));`,
+	],
 	'tests after a hidden change': Object.values(hidden).map(parts => guard(parts, 'v ?? 9')),
 	'tests and uses in all places': [
 		run(CALL + 'if (n > 5 && this.v !== undefined) return this.v + 1; return 8;', { n: 9 }),
@@ -156,6 +272,15 @@ const accepted = {
 		run('switch (this.lose()) { case 2: this.v = 1; break; default: this.v = 2; } return this.v + 1;', { members: TAKE }),
 		run('this.v = 1; for (let i = 0; i < 3; i++) { const x: i32 = this.v + 1; this.lose(); this.v = x; } return this.v;'),
 	],
+	'a test that a constant keeps': [
+		`let v: string | undefined; function lose(k: i32): void { if (k > 1) v = undefined; } function f(k: i32): i32 { v = 'q'; lose(k); const x = v; const ok = x !== undefined && k > 0, no = !ok; if (no) return 7; return x.length; }
+			function g(k: i32): i32 { v = 'q'; lose(k); const x = v; const gone = !x; const there = !gone; return there ? x.length : 3; }\nconsole.log(f(0), f(1), f(2), g(0), g(2));`,
+	],
+	'a local variable while a function waits': [
+		`interface D { a: i32 } async function get(k: i32): Promise<D> { if (k > 2) throw new Error('x'); return { a: k }; } function read(d: D): i32 { return d.a; }
+			async function f(n: i32): Promise<i32> { try { for (let i = 0; i < 9; i++) { while (true) { let d: D | null = null; try { d = await get(n + i); } catch { break; } const x = read(d); if (x > 1) return x; break; } } } finally { console.log('end'); } return -1; }
+			f(0).then(x => { console.log(x); return f(3); }).then(x => { console.log(x); });`,
+	],
 	'operations that cannot change the value': [
 		`interface State { target: i32 | undefined; count: i32; } function run(s: State): i32 { if (s.target === undefined) return 0; s.count = 1; return s.target; }\nconsole.log(run({ target: 4, count: 0 }));`,
 		`class A { constructor(private readonly v?: i32) {} call(): void { } run(): i32 { if (this.v === undefined) return 0; this.call(); return this.v + 1; } }\nconsole.log(new A(3).run());`,
@@ -176,4 +301,16 @@ for (const [name, sources] of Object.entries(accepted)) test(`${name}, compared 
 	const source = merge(sources), logs = nodeLogs(source);
 	assert.deepEqual(logs, sources.flatMap(item => nodeLogs(item)));
 	return compareTyped(t, source, logs, () => {});
+});
+test('many stores of variables that read each other compile quickly', () => {
+	const names = [0, 1, 2, 3], stores = Array.from({ length: 24 }, (_, id) => {
+		const [to, a, b] = [0, 1 + (id >> 2) % 3, 2 + (id >> 2) % 2].map(step => 'v' + (id + step) % 4);
+		return `${to} = ${a} ?? ${b} ?? 'x'; if (i === ${id % 2}) out += ${to}.length;`;
+	});
+	const source = `${names.map(id => `let v${id}: string | undefined = '${id}';`).join(' ')} function clear(): void { ${names.map(id => `v${id} = undefined;`).join(' ')} }
+		function turn(): string { let out = ''; for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++) for (let k = 0; k < 2; k++) { ${stores.join('\n')} clear(); } return out; }\nconsole.log(turn());`;
+	const started = performance.now();
+	compile(source);
+	const time = performance.now() - started;
+	assert.ok(time < 20000, `${time} ms`);
 });

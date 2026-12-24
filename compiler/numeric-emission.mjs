@@ -769,8 +769,9 @@ export class NumericEmission {
 			condition = fn.register(node);
 			fn.emit(OP.TAG_TEST, condition, value, absentMask, left);
 			leftFirst = false;
-		} else if (shape === 'numeric') {
-			const k = this.kind(from), zero = load(fn, left, k, isFloat(from) ? 0 : 0n);
+		} else if (shape === 'numeric' && !isFloat(from)) {
+			// NaN is not true either, so a floating value needs the general test.
+			const k = this.kind(from), zero = load(fn, left, k, 0n);
 			condition = emit(fn, left, k, M.EQ, value, zero);
 			leftFirst = op === '&&';
 		} else {

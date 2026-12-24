@@ -2020,8 +2020,21 @@ class FunctionCompiler {
 	}
 	condition(node) {
 		if (this.compiler.isStaticHandle?.(node)) return this.loadConstant(true, node);
-		const type=this.compiler.checker.getTypeAtLocation(node);
-		if(this.compiler.libraryLanguage && !(type.isUnion()?type.types:[type]).every(item=>item.flags&ts.TypeFlags.BooleanLike)) return this.compiler.libraryLanguage.truthy(this,this.expression(node),node);
+		const boolean = input => { const type = this.compiler.checker.getTypeAtLocation(input); return (type.isUnion() ? type.types : [type]).every(item => item.flags & ts.TypeFlags.BooleanLike); };
+		if (this.compiler.libraryLanguage) {
+			const choice = ts.skipParentheses(node), kind = ts.isBinaryExpression(choice) && choice.operatorToken.kind;
+			// Each side has its own type. Test the sides and never store the chosen value.
+			if ([ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken].includes(kind) && !(boolean(choice.left) && boolean(choice.right))) {
+				const result = this.register(node);
+				this.emit(OP.MOVE, result, this.condition(choice.left));
+				const right = this.emit(OP.JUMP_FALSE, result), done = kind === ts.SyntaxKind.BarBarToken ? this.emit(OP.JUMP) : undefined;
+				if (done !== undefined) this.patch(right);
+				this.emit(OP.MOVE, result, this.condition(choice.right));
+				this.patch(done ?? right);
+				return result;
+			}
+			if (!boolean(node)) return this.compiler.libraryLanguage.truthy(this, this.expression(node), node);
+		}
 		this.assertType(node, 'boolean');
 		return this.expression(node);
 	}
