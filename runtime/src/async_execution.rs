@@ -1125,7 +1125,7 @@ impl Machine<'_> {
         if !self.native.threading.repeat_unblocked() { return false; }
         // This is the last fallible step. No job can observe the scalar
         // assignment before the infallible accounting updates below.
-        if mode == aot::AWAIT_READY_REPEAT && !self.copy_repeat_result(destination, operand) {
+        if mode == aot::AWAIT_READY_REPEAT && !self.copy_repeat_result(destination, operand & 255) {
             return false;
         }
         self.repeat_admitted = true;
@@ -1204,6 +1204,18 @@ impl Machine<'_> {
             if entry.is_some() { *entry = None; }
             bits ^= (1u32 << 31) >> offset;
         }
+    }
+
+    // A window, a list and a site without a release must not miss an owner.
+    // The full mask shows every dead slot, whatever the compiler selected.
+    fn released_every_owner(&self, pc: usize) -> bool {
+        let rows = self.functions[self.function_id].suspensions_from(pc);
+        rows.iter().take_while(|row| row.pc as usize == pc).all(|row| {
+            (0..32).filter(|bit| row.dead & (1 << bit) != 0).all(|bit| {
+                matches!(self.registers[row.first as usize + bit], None | Some(Value::Number(_) | Value::Bool(_)
+                    | Value::Primitive(..) | Value::Undefined | Value::Null))
+            })
+        })
     }
 
     // The compiler listed the owners among the dead slots when they are few
@@ -1357,6 +1369,7 @@ impl Machine<'_> {
             && self.invocation.register_strings == 0;
         // A verified keep-roots site has no release at all. It is
         // common immediately after a different site in a timer owner.
+        debug_assert!(mode != aot::AWAIT_READY_KEEP_ROOTS || self.released_every_owner(pc));
         let keep = mode == aot::AWAIT_READY_KEEP_ROOTS && self.invocation.register_strings == 0;
         if !lone || !(compact || keep || mode == aot::AWAIT_READY_SCALAR_FRAME) {
             return self.resume_shared_or_masked_discard(pc, destination, packed, mode, lone);
@@ -1372,9 +1385,10 @@ impl Machine<'_> {
                 let slot = &mut self.registers[(destination >> 8) & 255];
                 if slot.is_some() { *slot = None; }
             }
+            debug_assert!(self.released_every_owner(pc));
             self.registers[destination & 255] = Some(Value::Undefined);
             #[cfg(feature = "profiling")]
-            scheduler.await_profile.finish(AwaitPhase::Release, start);
+            self.native.asynchronous.await_profile.finish(AwaitPhase::Release, start);
         }
         #[cfg(feature = "profiling")]
         scheduler.await_profile.record(AwaitOutcome::NewSite);
@@ -1444,7 +1458,8 @@ impl Machine<'_> {
             self.native.asynchronous.await_profile.record(AwaitOutcome::NewSite);
             return Ok(self.finish_ready_await(self.failure_pc(), destination, packed, mode, value));
         }
-        let operand = if mode & aot::AWAIT_READY_WINDOW != 0 { packed & 255 } else { packed };
+        // The upper bits can hold a window or the position of an owner list.
+        let operand = packed & 255;
         if !self.ready_owner(Some((operand, mode))) { return Ok(aot::SCALAR_DECLINED); }
         let pc = self.failure_pc();
         let scheduler = &mut self.native.asynchronous;
@@ -1536,6 +1551,10 @@ impl Machine<'_> {
                 } else {
                     (destination & 255, destination, packed)
                 }
+            } else if mode == aot::AWAIT_READY_DISCARD && packed & aot::AWAIT_READY_OWNERS != 0 {
+                (destination, 0, packed)
+            } else if matches!(mode, aot::AWAIT_READY_ONLY | aot::AWAIT_READY_REPEAT) && packed >> 8 & 0xffff != 0 {
+                (destination, 0, aot::AWAIT_READY_OWNERS | packed >> 24 << 16 | (packed >> 8 & 0xffff) - 1)
             } else {
                 (destination, packed, mode)
             };
@@ -1546,6 +1565,7 @@ impl Machine<'_> {
         } else {
             self.release_await_owners(pc, mask);
         }
+        debug_assert!(self.released_every_owner(pc));
         self.registers[destination] = Some(value);
         if self.invocation.register_strings != 0 {
             // Includes moved-from slots whose charge was held until suspension.

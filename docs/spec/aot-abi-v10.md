@@ -1199,7 +1199,9 @@ In a fixed native call to opcode 41, bit 31 of the function operand
 marks an immediately awaited async result. The actual target index
 occupies the low 31 bits. The emitter requires the verified suspension
 mask to kill the result at that await, including paths back through a
-loop. Neither instruction may have a handler. The bit is internal to
+loop. Both instructions may have a handler. The call of an async function
+never throws. If the child rejects, it gets a real Promise and the await
+delivers its error to the handler. The bit is internal to
 the generated code. It never appears in a package. A callee need not
 have a suspension mask of its own. The caller's mask proves exclusive
 use even if the callee returns synchronously. The stored scalar bits
@@ -1385,6 +1387,24 @@ in the `owners` table of the function descriptor. The table holds ascending slot
 numbers, and attachment checks each against the number of registers. As with a
 window, only the ready continuation uses the list. A real suspension uses the
 original operand and the full physical mask.
+
+A mode 2 probe names its list in `b` instead of `c`, because its result is dead
+and it does not read the operand. Modes 1 and 3 read their operand from bits 7-0
+of `b`. Bits 23-8 hold one more than the start of the list and bits 31-24 its
+length. If bits 23-8 are zero, no list exists and the full mask applies. An
+empty list with a start means that no owner is possible. Checked hosts have no
+`owners` table and use the full mask. A runtime with debug assertions compares
+every shortened release with the full mask: afterwards no dead slot may hold an
+object, a text or another managed value.
+
+These proofs also hold inside a `try` block. Only the operations that the
+verifier connects to a handler can enter one: `THROW`, the calls, `AWAIT` and
+the checked managed operations. The `AWAIT` of a verified scalar cannot reject,
+so it has no edge to the handler. The value that a handler binds counts as a
+possible owner on every path from that handler. If a rejected `AWAIT` can resume
+at the instruction after a site, the resume PC does not identify that site and
+the emitter uses the general probe. A scalar kernel between two sites counts as
+scalar work.
 A repeat uses the existing clean backedge proof. On decline the
 generated code spills the original operand and calls mode 0 with the
 original register indices. Rebuild the emitter and runtime together.

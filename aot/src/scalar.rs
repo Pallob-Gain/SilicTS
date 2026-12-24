@@ -1518,7 +1518,7 @@ fn infer_values(
                         // A number, boolean or primitive cannot adopt a thenable.
                         // The normal continuation has the exact input bits even
                         // when the caller must suspend and re-enter via its frame.
-                        42 if proof == Proof::Function && function.is_async && block.catch.is_none()
+                        42 if proof == Proof::Function && function.is_async
                             && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
                             && (chain || verified_kind(function, b).is_some_and(Kind::native)) => {
                                 match kinds[b] {
@@ -1951,20 +1951,43 @@ fn scalar_frame_step(f: &Function, pc: usize, pure: &[bool], kinds: &[Kind], cha
             pure[pc] && kinds[a].native(),
         Operation::Value { opcode, a, .. } if f.clock_binding(op).is_some() =>
             kinds[a] == clock_kind(f, opcode),
+        // A scalar kernel takes and returns numbers only, also in the
+        // ordinary frames that it uses at the call depth limit.
+        Operation::Call { destination, .. } => pure[pc] && kinds[destination].native(),
         Operation::Poll | Operation::Jump { .. } | Operation::Branch { .. } |
             Operation::Return { .. } | Operation::KnownTagTest { .. } | Operation::ProvenUnwrap => true,
         _ => false,
     }
 }
 
+/// The handler that can receive an error of this instruction. The verifier
+/// gives only throwing operations such an edge, and the value of a verified
+/// scalar await is no Promise that could reject.
+pub(crate) fn rejection(f: &Function, pc: usize) -> Option<crate::ir::CatchTarget> {
+    match f.blocks[pc].operation {
+        Operation::Value { opcode: 42, b, .. } if verified_kind(f, b).is_some_and(Kind::native) => None,
+        _ => crate::values::handler(f, pc),
+    }
+}
+
+// The handlers that a rejected await can resume at.
+fn rejection_entries(f: &Function) -> Vec<bool> {
+    let mut entries = vec![false; f.blocks.len()];
+    for block in &f.blocks {
+        if let (Operation::Value { opcode: 42, .. }, Some(catch)) = (block.operation, rejection(f, block.pc)) {
+            entries[catch.block] = true;
+        }
+    }
+    entries
+}
+
 // An immediate continuation may skip the release sweep only when no path
 // into this site has ever owned a managed slot. Propagate invalidation
 // through joins, later awaits and backedges. A managed exit with no path
-// back cannot affect earlier sites. Reject handlers before walking normal
-// edges, since a rejected await can also write a catch binding.
+// back cannot affect earlier sites. An operation that can throw is never a
+// scalar step, so its handler is invalid along with its normal edge.
 fn scalar_await_sites(f: &Function, pure: &[bool], kinds: &[Kind]) -> Vec<bool> {
     if !f.is_async || f.is_generator || f.rest_index.is_some() || f.verified_tags.is_empty()
-        || !f.handlers.is_empty() || f.blocks.iter().any(|b| b.catch.is_some())
         || !(0..f.arity).all(|r| f.storage_free(r))
     {
         return Vec::new();
@@ -1979,12 +2002,12 @@ fn scalar_await_sites(f: &Function, pure: &[bool], kinds: &[Kind]) -> Vec<bool> 
         }
     }
     while let Some(pc) = work.pop() {
-        crate::values::successors(f, pc, |next| {
-            if scalar[next] {
-                scalar[next] = false;
-                work.push(next);
-            }
-        });
+        let mut spread = |next: usize| if scalar[next] {
+            scalar[next] = false;
+            work.push(next);
+        };
+        if let Some(catch) = rejection(f, pc) { spread(catch.block); }
+        crate::values::successors(f, pc, spread);
     }
     scalar
 }
@@ -1998,8 +2021,8 @@ struct AwaitRelease {
     keep_roots: bool,
     scan_end: Option<usize>,
     window: Option<(usize, usize)>,
-    // The last operand of the await when only a list covers the owners.
-    owners: Option<usize>,
+    // The part of the owner table that lists every possible owner.
+    owners: Option<(usize, usize)>,
 }
 
 // A mixed function can alternate between two scalar sites even when
@@ -2022,12 +2045,14 @@ fn await_predecessors(
         // The operand occupies the low byte and is never an owner.
         releases[pc].window.map(|(word, bits)| (word & !255, bits))
     };
+    // The PC after a site must name its success, never another rejection.
+    let entries = rejection_entries(f);
     let mut pred = vec![0; f.blocks.len()];
     let mut visited = vec![[usize::MAX; 2]; f.blocks.len()];
     let mut budget = 1_000_000;
     for start in 0..f.blocks.len() {
         let Some(window) = eligible(start) else { continue };
-        if start + 1 == f.blocks.len() { continue; }
+        if start + 1 == f.blocks.len() || entries[start + 1] { continue; }
         let mut work = vec![(start + 1, true)];
         let mut destinations = Vec::new();
         while let Some((pc, clean)) = work.pop() {
@@ -2036,6 +2061,7 @@ fn await_predecessors(
             if visited[pc][clean as usize] == start { continue; }
             visited[pc][clean as usize] = start;
             let op = f.blocks[pc].operation;
+            if let Some(catch) = rejection(f, pc) { work.push((catch.block, false)); }
             if matches!(op, Operation::Value { opcode: 42, .. }) {
                 if clean && pc != start && eligible(pc) == Some(window) {
                     destinations.push(pc);
@@ -2067,19 +2093,34 @@ impl AwaitRelease {
             (Some((packed, mask)), Some(end)) if packed >> 16 == 0 && mask & (1 << 30) != 0 =>
                 (dst | (packed & !255) | ((end + 1) << 16), mask & !(1 << 30)),
             (Some((packed, mask)), _) => (dst | (packed & !255), mask),
-            (None, _) => (dst, operand),
+            (None, _) => (dst, self.owners.map_or(operand, Self::listed)),
         }
+    }
+
+    fn listed((start, len): (usize, usize)) -> usize {
+        uvm_runtime::aot::AWAIT_READY_OWNERS | len << 16 | start
+    }
+
+    // A fully spilled await names its window or its list, if it has one.
+    fn spilled_operands(self, operand: usize) -> (usize, usize) {
+        self.window.unwrap_or((operand, self.owners.map_or(0, Self::listed)))
+    }
+
+    // A probe reads its operand and may decline. The list shares its word.
+    fn probe_operand(self, operand: usize) -> usize {
+        operand | self.owners.map_or(0, |(start, len)| (start + 1) << 8 | len << 24)
     }
 }
 
 // A fresh call result has exactly one use before the mandatory wait.
 // Require the package verifier's dead-slot proof, including any loop
 // backedges. An exposed completion always keeps its Promise identity.
+// The call of an async function never throws itself. A rejected child gets
+// a real Promise, and the wait delivers its error to the handler.
 fn private_async_call(f: &Function, pc: usize, result: usize) -> bool {
-    if !f.is_async || f.is_generator || f.verified_tags.len() != f.registers
-        || f.blocks[pc].catch.is_some() { return false; }
+    if !f.is_async || f.is_generator || f.verified_tags.len() != f.registers { return false; }
     let Some(next) = f.blocks.get(pc + 1) else { return false };
-    if next.catch.is_some() || !matches!(next.operation,
+    if !matches!(next.operation,
         Operation::Value { opcode: 42, b, .. } if b == result) { return false; }
     let start = f.suspensions.partition_point(|r| (r.pc as usize) < pc + 1);
     f.suspensions[start..].iter().take_while(|r| r.pc as usize == pc + 1)
@@ -2097,8 +2138,7 @@ pub(crate) fn await_owners(f: &Function) -> Vec<u8> {
 
 fn await_release_plan(f: &Function) -> (Vec<AwaitRelease>, Vec<u8>) {
     if !f.is_async || f.is_generator || f.rest_index.is_some()
-        || f.verified_tags.len() != f.registers || !f.handlers.is_empty()
-        || f.blocks.iter().any(|b| b.catch.is_some())
+        || f.verified_tags.len() != f.registers
     { return Default::default(); }
     let Some(entries) = crate::suspension_entries(f, true) else { return Default::default(); };
     let (mut plan, mut lists) = (vec![AwaitRelease::default(); f.blocks.len()], Vec::<u8>::new());
@@ -2146,7 +2186,8 @@ fn await_release_plan(f: &Function) -> (Vec<AwaitRelease>, Vec<u8>) {
             true
         }) {
             plan[pc].window = Some((packed, mask));
-            continue;
+            // The operand of a probe has no room for a window.
+            if !verified_kind(f, b).is_some_and(Kind::native) { continue; }
         }
         // Owners that are far apart. A list costs one step per owner and the
         // full table one step per dead slot. Equal lists share their bytes.
@@ -2154,17 +2195,20 @@ fn await_release_plan(f: &Function) -> (Vec<AwaitRelease>, Vec<u8>) {
             .map(|row| row.dead.count_ones() as usize).sum();
         let list = owners.iter().map(|&slot| slot as u8).collect::<Vec<_>>();
         if list.len() >= dead || list.len() > 255 { continue; }
-        let start = lists.windows(list.len()).position(|other| other == list).unwrap_or(lists.len());
-        if start > 0xffff { continue; }
+        let start = if list.is_empty() { 0 } else {
+            lists.windows(list.len()).position(|other| other == list).unwrap_or(lists.len())
+        };
+        if start >= 0xffff { continue; }
         if start == lists.len() { lists.extend(&list); }
-        plan[pc].owners = Some(uvm_runtime::aot::AWAIT_READY_OWNERS | list.len() << 16 | start);
+        plan[pc].owners = Some((start, list.len()));
     }
     (plan, lists)
 }
 
 /// On a loop back edge a scalar await can often resume without changing
-/// frames. Restrict the probe to typed, non-catching sites. Other awaits
-/// retain the single normal bridge and its exact exceptional spill set.
+/// frames. Restrict the probe to verified scalars, which cannot reject.
+/// Other awaits retain the single normal bridge and its exact exceptional
+/// spill set.
 fn ready_awaits(function: &Function, pure: &[bool], kinds: &[Kind]) -> Vec<usize> {
     if !function.is_async || function.suspensions.is_empty() || function.verified_tags.is_empty() {
         return Vec::new();
@@ -2175,7 +2219,7 @@ fn ready_awaits(function: &Function, pure: &[bool], kinds: &[Kind]) -> Vec<usize
         match block.operation {
             Operation::Jump { target } | Operation::Branch { when_false: target, .. }
                 if target < block.pc => first = first.min(target),
-            Operation::Value { opcode: 42, b, .. } if first <= block.pc && block.catch.is_none()
+            Operation::Value { opcode: 42, b, .. } if first <= block.pc
                 && verified_kind(function, b).is_some_and(Kind::native) => sites[block.pc] = uvm_runtime::aot::AWAIT_READY_ONLY,
             _ => {}
         }
@@ -2196,12 +2240,7 @@ fn ready_awaits(function: &Function, pure: &[bool], kinds: &[Kind]) -> Vec<usize
     let Some(live) = crate::values::NativeUses::all(function) else { return sites };
     // A rejection from a different await can resume at a shared handler.
     // In that case a matching resume PC does not identify our suspension.
-    let mut catch_entries = vec![false; sites.len()];
-    for block in &function.blocks {
-        if let (Operation::Value { opcode: 42, .. }, Some(catch)) = (block.operation, block.catch) {
-            if catch.block < catch_entries.len() { catch_entries[catch.block] = true; }
-        }
-    }
+    let catch_entries = rejection_entries(function);
     // A successful await at another PC always establishes its own
     // continuation, queued or immediate. The runtime checks the last PC
     // before skipping a sweep. Such paths cannot repeat *this* resume,
@@ -2234,14 +2273,10 @@ fn ready_awaits(function: &Function, pure: &[bool], kinds: &[Kind]) -> Vec<usize
             *stamp = pc;
             let block = &function.blocks[at];
             // Never take the fresh proof on an exceptional edge.
-            if let Some(handler) = block.catch {
-                if handler.block < function.blocks.len() { todo.push((handler.block, Dirty)); }
-            }
-            if block.catch.is_none() && matches!(block.operation, Operation::Value { opcode: 42, .. }) {
+            if let Some(handler) = rejection(function, at) { todo.push((handler.block, Dirty)); }
+            if matches!(block.operation, Operation::Value { opcode: 42, .. }) {
                 path = Fresh;
-            } else if path == Clean && (!pure[at] || matches!(block.operation, Operation::Call { .. })
-                || function.releases_at(at).next().is_some())
-            {
+            } else if path == Clean && (!pure[at] || function.releases_at(at).next().is_some()) {
                 path = Dirty;
             }
             crate::values::successors(function, at, |next| todo.push((next, path)));
@@ -3285,7 +3320,7 @@ fn continuations(function: &Function) -> (Vec<usize>, bool) {
             if block.pc + 1 < function.blocks.len() {
                 resumes.push(block.pc + 1);
             }
-            if let Some(catch) = block.catch {
+            if let Some(catch) = rejection(function, block.pc) {
                 resumes.push(catch.block);
             }
         }
@@ -5094,9 +5129,13 @@ pub(super) fn emit(
             } else if discard && await_releases.get(pc).is_some_and(|p| p.keep_roots) {
                 uvm_runtime::aot::AWAIT_READY_KEEP_ROOTS
             } else { await_mode };
-            let (dst, input) = if await_mode == uvm_runtime::aot::AWAIT_READY_DISCARD {
-                await_releases.get(pc).copied().unwrap_or_default().discard_operands(a, b)
-            } else { (a, b) };
+            let releases = await_releases.get(pc).copied().unwrap_or_default();
+            let (dst, input) = match await_mode {
+                uvm_runtime::aot::AWAIT_READY_DISCARD => releases.discard_operands(a, b),
+                uvm_runtime::aot::AWAIT_READY_ONLY | uvm_runtime::aot::AWAIT_READY_REPEAT =>
+                    (a, releases.probe_operand(b)),
+                _ => (a, b),
+            };
             let prior = predecessor.get(pc).copied().unwrap_or(0);
             let await_mode = if prior != 0 && await_mode == uvm_runtime::aot::AWAIT_READY_DISCARD {
                 uvm_runtime::aot::AWAIT_READY_PAIR | prior
@@ -5484,7 +5523,7 @@ class_ready_{pc}:
                     let b = b | if private { uvm_runtime::aot::PRIVATE_ASYNC_CALL } else { 0 }
                         | if plain { uvm_runtime::aot::PLAIN_ASYNC_CALL } else { 0 };
                     let (b, c) = if opcode == 42 && c == 0 {
-                        await_releases.get(pc).map_or((b, c), |p| p.window.unwrap_or((b, p.owners.unwrap_or(c))))
+                        await_releases.get(pc).map_or((b, c), |p| p.spilled_operands(b))
                     } else { (b, c) };
                     staged.skip_repeat(out, pc, &next, pinned);
                     dense_lookups.reuse_receiver(out, pc, &next);
@@ -8471,10 +8510,13 @@ mod tests {
             (2 | (5 << 8) | (1 << 31) | (1 << 16), AWAIT_READY_WINDOW | (1 << 30) | 1));
         f.verified_tags[52] = None;
         assert_eq!(await_releases(&f)[0].window, None);
-        assert_eq!(await_releases(&f)[0].discard_operands(2, 5), (2, 5));
         // The runtime then reads the owners from a list of the function.
+        // Every form of the await names it in the word that it has left.
+        let plan = await_releases(&f)[0];
         let list = uvm_runtime::aot::AWAIT_READY_OWNERS | 5 << 16;
-        assert_eq!(await_releases(&f)[0].owners, Some(list));
+        assert_eq!((plan.owners, plan.spilled_operands(5)), (Some((0, 5)), (5, list)));
+        assert_eq!(plan.discard_operands(2, 5), (2, list));
+        assert_eq!(plan.probe_operand(6), 6 | 1 << 8 | 5 << 24);
         assert_eq!(await_owners(&f), [5, 35, 36, 51, 52]);
         let mut twice = f.clone();
         twice.blocks.insert(1, Block { pc: 1, ..f.blocks[0].clone() });
@@ -8487,8 +8529,21 @@ mod tests {
         f.suspensions[1].dead = 0;
         assert_eq!(await_releases(&f)[0].owners, None);
         assert_eq!(await_releases(&f)[0].window, Some((5 | (5 << 8), AWAIT_READY_WINDOW | (1 << 30))));
-        f.blocks[0].catch = Some(CatchTarget { block: 1, register: 2 });
-        assert!(await_releases(&f).is_empty());
+        // A probe reads a scalar operand. It cannot carry the window, so it
+        // needs the list as well. Without any owner that list is empty.
+        f.blocks[0].operation = op(42, 2, 6, 0);
+        let plan = await_releases(&f)[0];
+        assert!(plan.window.is_some() && plan.owners == Some((0, 1)));
+        f.verified_tags[5] = Some(2);
+        let plan = await_releases(&f)[0];
+        assert_eq!((plan.owners, plan.probe_operand(6), plan.keep_roots), (Some((0, 0)), 6 | 1 << 8, true));
+        // A scalar never brings back a handler with its error. A Promise can.
+        f.verified_tags[5] = None;
+        f.arity = 5;
+        f.blocks[0].catch = Some(CatchTarget { block: 0, register: 5 });
+        assert_eq!(await_releases(&f)[0].owners, Some((0, 0)));
+        f.verified_tags[6] = None;
+        assert_eq!(await_releases(&f)[0].window, Some((6 | (5 << 8), AWAIT_READY_WINDOW | (1 << 30))));
     }
 
     #[test]
@@ -8536,9 +8591,9 @@ mod tests {
         f.suspensions[0].dead = 4;
         assert!(!private_async_call(&f, 0, 1));
         f.suspensions[0].dead = 2;
-        f.blocks[1].catch = Some(CatchTarget { block: 2, register: 2 });
-        assert!(!private_async_call(&f, 0, 1));
-        f.blocks[1].catch = None;
+        // The handler receives the error of the wait. The call never throws.
+        for pc in [0, 1] { f.blocks[pc].catch = Some(CatchTarget { block: 2, register: 2 }); }
+        assert!(private_async_call(&f, 0, 1));
         f.blocks[1].operation = op(42, 2, 0, 0);
         assert!(!private_async_call(&f, 0, 1));
     }
@@ -8593,6 +8648,20 @@ mod tests {
         releases[0].window = Some((0, AWAIT_READY_WINDOW));
         assert_eq!(check(&f, &pure, &releases), (0, 0));
         releases[0].window = releases[3].window;
+        f.verified_tags[2] = Some(2);
+        // A copy in a try block cannot throw. An error is no clean path.
+        f.blocks[2].catch = Some(CatchTarget { block: 3, register: 1 });
+        assert_eq!(check(&f, &pure, &releases), (4, 1));
+        let mut thrown = f.clone();
+        thrown.blocks[2].operation = Operation::Throw { register: 1 };
+        assert_eq!(check(&thrown, &pure, &releases), (4, 0));
+        thrown.blocks[2].catch = None;
+        assert_eq!(check(&thrown, &pure, &releases), (4, 1));
+        // A rejection that resumes behind the first site hides its success.
+        thrown.blocks[5].operation = op(42, 3, 1, 0);
+        thrown.blocks[5].catch = Some(CatchTarget { block: 1, register: 1 });
+        assert_eq!(check(&thrown, &pure, &releases), (4, 0));
+        f.blocks[2].catch = None;
         f.verified_tags[2] = None;
         assert_eq!(check(&f, &pure, &releases), (0, 0));
     }
@@ -8628,8 +8697,18 @@ mod tests {
         assert_eq!(check(&f), (true, false));
         f.verified_tags[0] = None;
         assert_eq!(check(&f), (false, false));
+        // A copy cannot throw. A thrown error is an owner at the second await.
+        f.verified_tags[0] = Some(2);
+        assert_eq!(check(&f), (true, false));
+        f.blocks[2].operation = op(3, 3, 1, 0);
+        f.suspensions[1].dead = 4;
+        assert_eq!(check(&f), (false, true));
         f.blocks[2].catch = Some(CatchTarget { block: 3, register: 2 });
-        assert!(await_releases(&f).is_empty());
+        assert_eq!(check(&f), (false, true));
+        f.blocks[2].operation = Operation::Throw { register: 1 };
+        assert_eq!(check(&f), (true, false));
+        f.blocks[2].catch = None;
+        assert_eq!(check(&f), (true, true));
     }
 
     #[test]
@@ -8684,6 +8763,10 @@ mod tests {
         assert!(!eligible(&backedge, 1));
         let mut caught = f.clone();
         caught.blocks[5].catch = Some(CatchTarget { block: 1, register: 1 });
+        assert!(eligible(&caught, 1)); // a scalar cannot reject
+        caught.blocks[4].operation = Operation::Throw { register: 1 };
+        assert!(eligible(&caught, 1));
+        caught.blocks[4].catch = Some(CatchTarget { block: 1, register: 1 });
         assert!(!eligible(&caught, 1));
         let mut opaque = f.clone();
         opaque.verified_tags[0] = None;
@@ -8784,6 +8867,8 @@ mod tests {
         let mut shared = used.clone();
         shared.blocks[0].operation = op(42, 2, 1, 0);
         shared.blocks[0].catch = Some(CatchTarget { block: 3, register: 2 });
+        assert_eq!(ready_awaits(&shared, &[true; 6], &dynamic)[2], uvm_runtime::aot::AWAIT_READY_REPEAT);
+        shared.verified_tags[1] = None; // this await can reject
         assert_eq!(ready_awaits(&shared, &[true; 6], &dynamic)[2], uvm_runtime::aot::AWAIT_READY_ONLY);
         let mut pure = [true; 6];
         pure[1] = false;
@@ -8793,6 +8878,9 @@ mod tests {
         pure[5] = false; // Effects on the exit path do not poison the loop.
         assert_eq!(ready_awaits(&program.functions[0], &pure, &dynamic)[2], uvm_runtime::aot::AWAIT_READY_DISCARD);
         program.functions[0].blocks[2].catch = Some(CatchTarget { block: 5, register: 2 });
+        let caught = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
+        assert!(caught.contains("%ready_2 = call i32 @uvm_aot_await"));
+        program.functions[0].verified_tags[0] = None;
         let caught = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
         assert!(!caught.contains("%ready_2 = call i32 @uvm_aot_await"));
     }
@@ -8842,11 +8930,21 @@ mod tests {
         let modes = ready_awaits(&f, &pure, &kinds);
         assert_eq!(modes[1], NATIVE_AWAIT); // clean shortcut, full cleanup on the long path
         assert_eq!(modes[5], AWAIT_READY_DISCARD); // no shortcut to this site
+        // A scalar kernel keeps the shortcut clean, a call of a frame does not.
+        let mut call = f.clone();
+        call.blocks[2].operation = Operation::Call { target: 0, destination: 2, arguments: 1 << 16 | 1 };
+        assert_eq!(ready_awaits(&call, &pure, &kinds)[1], NATIVE_AWAIT);
+        assert!(scalar_frame_step(&call, 2, &pure, &kinds, false));
+        let framed = [true, false, false, true, false, false, true];
+        assert_eq!(ready_awaits(&call, &framed, &kinds)[1], AWAIT_READY_ONLY);
+        assert!(!scalar_frame_step(&call, 2, &framed, &kinds, false));
         let mut dirty = f.clone();
         dirty.blocks[3].operation = Operation::Branch { register: 2, when_false: 5 };
         dirty.blocks[5].operation = Operation::Branch { register: 2, when_false: 1 };
         assert_eq!(ready_awaits(&dirty, &pure, &kinds)[1], AWAIT_READY_ONLY);
         f.blocks[5].catch = Some(CatchTarget { block: 2, register: 1 });
+        assert_eq!(ready_awaits(&f, &pure, &kinds)[1], NATIVE_AWAIT);
+        f.verified_tags[2] = None; // now a rejection can resume there
         assert_eq!(ready_awaits(&f, &pure, &kinds)[1], AWAIT_READY_ONLY);
     }
 

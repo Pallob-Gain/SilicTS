@@ -144,7 +144,7 @@ fn exceptional(operation: Operation) -> bool {
 
 /// The handler an instruction's exceptional edge reaches, if any. A truncated
 /// kernel prefix may name a handler beyond its blocks; that edge is ignored.
-fn handler(function: &Function, pc: usize) -> Option<CatchTarget> {
+pub(crate) fn handler(function: &Function, pc: usize) -> Option<CatchTarget> {
     let block = &function.blocks[pc];
     block
         .catch

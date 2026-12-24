@@ -1855,7 +1855,7 @@ fn suspension_entries(function: &ir::Function, roots_only: bool) -> Option<Vec<[
             }
         };
         values::successors(function, pc, |next| merge(next, after));
-        if let Some(catch) = block.catch {
+        if let Some(catch) = scalar::rejection(function, pc) {
             // A failed call or rejected await can preserve old destinations.
             // Conservatively keep all prior slots and add the catch write.
             let mut exceptional = before;

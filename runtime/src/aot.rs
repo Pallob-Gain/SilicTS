@@ -2761,12 +2761,16 @@ pub unsafe extern "C" fn uvm_aot_async_call(ctx: *mut Context, a: u32, b: u32, c
 }
 /// Private fixed-code operand. A decline must leave the continuation untouched:
 /// the caller still has native locals to spill before the ordinary c=0 await.
+/// b[7:0] is the operand. b[23:8] is one more than the start and b[31:24] the
+/// length of the owner list in `FixedFunction::owners`. Without a start the
+/// full mask applies. AWAIT_READY_REPEAT has the same operand.
 pub const AWAIT_READY_ONLY: usize = 1;
 /// The verified operand is scalar, its result dead, and every path from
 /// this continuation back to its await is pure scalar work. Spill the
 /// operand as well as the other native locals if the owner declines.
 /// With AWAIT_READY_WINDOW in b, a[7:0] is the destination and (a, b)
-/// hold the immediate cleanup window otherwise supplied in (b, c).
+/// hold the immediate cleanup window otherwise supplied in (b, c). With
+/// AWAIT_READY_OWNERS in b, b names the owner list as c does there.
 pub const AWAIT_READY_DISCARD: usize = 2;
 /// Same clean backedge proof, but the operand is published and its result
 /// remains live. A repeat still writes the destination in the managed frame.

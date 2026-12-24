@@ -29,11 +29,42 @@ ${Array.from({ length: 8 }, (_, i) => `	const first${i} = v + ${i}, half${i} = f
 }
 console.log(await wide(1), await wide(5));`;
 
+// The same awaits inside try blocks. Some calls fail, at once or after a turn.
+const guarded = source.slice(0, source.indexOf('async function wide')) + `
+class Meter {
+	total = 0;
+	async add(n: i32): Promise<i32> { if (n % 5 === 4) throw new Error('add' + n); this.total += n; return this.total; }
+}
+async function fails(value: i32): Promise<i32> { if (value % 2) await 0; throw new Error('f' + value); }
+async function wide(start: i32): Promise<string> {
+	let v = start, text = '';
+	const meter = new Meter();
+${Array.from({ length: 6 }, (_, i) => `	const key${i} = 'k' + (v + ${i});
+	for (let i = 0; i < 4; i++) {
+		try {
+			v = await next(v);
+			const row = await item(v + ${i});
+			v += await meter.add(row.size) & 3;
+			if (i === ${i % 4}) v = await fails(v);
+			text += row.name;
+		} catch (error) { text += error.message + (await label(i)); }
+		finally { v += (await next(i)) & 1; text += key${i}; }
+	}`).join('\n')}
+	return text + ':' + v + ':' + meter.total + ':' + calls;
+}
+console.log(await wide(1));
+console.log(await wide(2));`;
+
 test('a wide function keeps the values of Node', { timeout: 360000 }, t => compareTyped(t, source, [
 	'130 n40.5,n72.5,n104.5,n136.5,n168.5,n1910.5,n2212.5,n2514.5 232 48',
 	'135 n82.5,n114.5,n146.5,n178.5,n2010.5,n2312.5,n2614.5,n2916.5 296 96', '25 29'], () => {}));
 
-test('each await selects dead slots of its own function', { timeout: 360000 }, async t => {
+test('awaits inside try blocks keep the values and errors of Node', { timeout: 360000 }, t => compareTyped(t, guarded, [
+	'f4v0k1n6k1n7k1n12k1n17k16add19v1k16n20k16n22k16n26k25n28k25add29v2k25n31k25n36k35n41k35n42k35f43v3k35f44v0k47n50k47n53k47n58k47n61k60f63v1k60add69v2k60n71k60:68:742:79',
+	'f6v0k2n8k2n12k2n17k2add19v0k18f21v1k18n23k18n25k18n28k27n31k27f30v2k27add34v3k27n36k35n38k35n41k35f44v3k35add49v0k48n51k48n52k48add54v3k48n56k55f55v1k55n61k55n66k55:62:705:160'], () => {}));
+
+for (const [name, text, minimum] of [['each await', source, 5], ['each await inside a try block', guarded, 30]])
+test(name + ' selects dead slots of its own function', { timeout: 360000 }, async t => {
 	const emitter = resolve(process.env.CARGO_TARGET_DIR || 'target', 'release', 'uvm-aot' + (process.platform === 'win32' ? '.exe' : ''));
 	if (!existsSync(emitter)) {
 		assert.notEqual(process.env.UVM_REQUIRE_LLVM, '1', `missing ${emitter}`);
@@ -43,7 +74,7 @@ test('each await selects dead slots of its own function', { timeout: 360000 }, a
 	const dir = await mkdtemp(resolve('out', 'await-owners-'));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const file = name => join(dir, name);
-	await writeFile(file('app.uvm'), compileSource(source, { fileName: file('app.ts') }));
+	await writeFile(file('app.uvm'), compileSource(text, { fileName: file('app.ts') }));
 	const run = spawnSync(emitter, [file('app.uvm'), '--emit-llvm', file('app.ll'), '--emit-registration', file('app.rs'), '--emit-layout', file('app.h'),
 		'--fixed-firmware', '--target-triple', 'xtensa-esp-elf'], { encoding: 'utf8', windowsHide: true, timeout: 180000 });
 	assert.equal(run.status, 0, run.stderr);
@@ -51,19 +82,25 @@ test('each await selects dead slots of its own function', { timeout: 360000 }, a
 		owners: match[1].split(',').filter(Boolean).map(Number),
 		rows: [...match[0].matchAll(/SuspendMask \{ pc: (\d+), first: (\d+), dead: (\d+) \}/g)].map(row => row.slice(1).map(Number)),
 	}));
+	// A call in a try block needs no Promise object when an await follows it.
+	const calls = [...(await readFile(file('app.ll'), 'utf8')).matchAll(/@uvm_aot_async_call\(ptr %ctx, i32 \d+, i32 (\d+),/g)];
+	assert.ok(calls.length > 5 && calls.every(([, flags]) => flags >= 2 ** 31));
 	let lists = 0, saved = 0;
 	for (const [, id, body] of (await readFile(file('app.ll'), 'utf8')).matchAll(/^define [^@]*@uvm_aot_fn_(\d+)\([\s\S]*?\{\n([\s\S]*?)^\}/gm)) {
 		const { owners, rows } = functions[id];
-		for (const [, pc, c] of body.matchAll(/%value_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 \d+, i32 (\d+)\)/g)) {
-			if (c >= 2 ** 31 || !(c & OWNERS)) continue;
-			const start = c & 0xffff, slots = owners.slice(start, start + (c >> 16 & 255));
+		for (const [, pc, b, c] of body.matchAll(/%(?:value|ready)_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 (\d+), i32 (\d+)\)/g)) {
+			// A probe that may decline (1 and 3) names the list in its operand.
+			const probe = c === '1' || c === '3', word = c === '2' ? b : c;
+			if (probe ? !(b >> 8 & 0xffff) : word >= 2 ** 31 || !(word & OWNERS)) continue;
+			const [start, length] = probe ? [(b >> 8 & 0xffff) - 1, b >>> 24] : [word & 0xffff, word >> 16 & 255];
+			const slots = owners.slice(start, start + length);
 			const dead = rows.filter(row => row[0] === Number(pc)).flatMap(([, first, bits]) => Array.from({ length: 32 }, (_, i) => i).filter(i => bits >>> i & 1).map(i => first + i));
-			assert.equal(slots.length, c >> 16 & 255);
+			assert.equal(slots.length, length);
 			assert.deepEqual(slots, dead.filter(slot => slots.includes(slot)));
 			assert.ok(slots.length < dead.length);
 			lists++;
 			saved += dead.length - slots.length;
 		}
 	}
-	assert.ok(lists > 5 && saved > 100, `${lists} lists skip ${saved} slots`);
+	assert.ok(lists > minimum && saved > 100, `${lists} lists skip ${saved} slots`);
 });
