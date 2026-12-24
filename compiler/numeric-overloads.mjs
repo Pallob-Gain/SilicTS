@@ -543,8 +543,15 @@ function placeContext(node, tools) {
 			isChoice(parent, node)) node = parent;
 		else if (ts.isVariableDeclaration(parent) || ts.isPropertyDeclaration(parent) || ts.isParameter(parent) ||
 			ts.isAsExpression(parent) || ts.isSatisfiesExpression(parent)) return parent.type && !ts.isConstTypeReference(parent.type) ? type : undefined;
-		else if (ts.isReturnStatement(parent) || ts.isArrowFunction(parent))
-			return ts.findAncestor(parent, ts.isFunctionLike)?.type && type;
+		else if (ts.isReturnStatement(parent) || ts.isArrowFunction(parent)) {
+			const fn = ts.findAncestor(parent, ts.isFunctionLike);
+			if (!fn?.type) return;
+			// TypeScript shows T | PromiseLike<T> for the result of an async
+			// function. The source wrote T.
+			const promised = !path.length && fn.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) && type.isUnion() &&
+				checker.getTypeFromTypeNode(fn.type);
+			return promised && tools.builtins?.isType(promised, 'Promise') ? checker.getTypeArguments(promised)[0] : type;
+		}
 		else if (ts.isCallExpression(parent) || ts.isNewExpression(parent)) {
 			if (parent.typeArguments) return type;
 			// Walk outwards once. Nested calls would repeat a second walk at every level.
@@ -649,7 +656,8 @@ function writtenParameter(parameter, node, tools) {
 	if (!written) return;
 	const isPromise = type => tools.builtins?.isType(type, 'Promise');
 	const context = nonNull(written), formal = nonNull(checker.getTypeFromTypeNode(declaration.type));
-	if (formal === parameter) return context.isUnion() && context.types.some(isPromise) ? undefined : context;
+	if (formal === parameter) return isPromise(nonNull(checker.getTypeAtLocation(node))) ||
+		context.isUnion() && context.types.some(isPromise) ? undefined : context;
 	for (const type of context.isUnion() ? context.types : [context]) {
 		// return Promise.resolve(value) in an async function has the value's type.
 		const found = matchParameter(parameter, isPromise(formal) && !isPromise(type) ? checker.getTypeArguments(formal)[0] : formal, type, node, checker);

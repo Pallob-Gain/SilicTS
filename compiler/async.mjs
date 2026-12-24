@@ -195,6 +195,16 @@ export class AsyncLanguage {
 		const captureThis=ts.isArrowFunction(declaration)&&thisUsed&&fn.thisRegister!==undefined;
 		const receivesThis=!ts.isArrowFunction(declaration)&&(thisUsed||declaration.parameters.some(parameter=>parameter.name?.text==='this'));
 		const captures = new Map(), visitedFunctions = new Set([declaration]);
+		// A direct call of a named function needs the variables that the callee
+		// reads from outside. A chain of calls that enters the function that owns
+		// the variable creates a new one there.
+		const reads = [], callers = new Map();
+		let reader = declaration;
+		const isFree = (target, at, seen = new Set()) => {
+			if (seen.has(at) || ancestor(target, at)) return false;
+			seen.add(at);
+			return at === declaration || [...callers.get(at)].some(caller => isFree(target, caller, seen));
+		};
 		const lexicalClass=fn.classContext&&ancestor(declaration,fn.classContext.node)?fn.classContext:undefined;
 		if(lexicalClass&&compiler.classes.needsEnvironment(lexicalClass,declaration)){const local=fn.localSymbol(lexicalClass.token);if(local)captures.set(lexicalClass.token,local);}
 		const visit = item => {
@@ -207,28 +217,37 @@ export class AsyncLanguage {
 			// A proven class test consumes the receiver's selector or tag.
 			// No constructor reference crosses this call boundary.
 			if (compiler.classGuards?.has(item)) { visit(item.left); return; }
-			compiler.numericAdapters?.capture(fn, item, captures);
+			if (compiler.numericAdapters) reads.push(() => compiler.numericAdapters.capture(fn, item, captures));
 			innerConstructions(compiler, item).forEach(visit);
 			const prop = compiler.components?.prop(item, fn.componentContext);
 			if (prop?.kind === 'ref') visit(prop.node);
 			if (ts.isIdentifier(item)||ts.isPropertyAccessExpression(item)) {
 				const valueSymbol=this.valueSymbol(item),symbol = valueSymbol??compiler.resolveSymbol(item);
 				const target=valueSymbol?compiler.graph.functionDeclaration(item):symbol?.valueDeclaration;
-				if (target && (!ancestor(target, declaration)||valueSymbol)) {
+				const at = reader;
+				if (target) reads.push(() => {
+					if (!isFree(valueSymbol && ts.isFunctionDeclaration(target) ? target.parent : target, at)) return;
 					const key = compiler.classes.captureKey(symbol, declaration, item);
 					const local = fn.localSymbol(compiler.classes.captureKey(key, node, declaration)) ?? this.startup?.localSymbol(symbol);
 					if (local && (!ts.isFunctionDeclaration(target) || valueSymbol)) captures.set(key, local);
-				}
-				if (target && ts.isFunctionDeclaration(target) && compiler.graph.functions.has(target) && !visitedFunctions.has(target)) {
-					visitedFunctions.add(target);
-					for (const parameter of target.parameters) if (parameter.initializer) visit(parameter.initializer);
-					visit(target.body);
+				});
+				if (target && ts.isFunctionDeclaration(target) && compiler.graph.functions.has(target)) {
+					if (!callers.has(target)) callers.set(target, new Set());
+					callers.get(target).add(at);
+					if (!visitedFunctions.has(target)) {
+						visitedFunctions.add(target);
+						reader = target;
+						for (const parameter of target.parameters) if (parameter.initializer) visit(parameter.initializer);
+						visit(target.body);
+						reader = at;
+					}
 				}
 			}
 			ts.forEachChild(item, visit);
 		};
 		for(const parameter of declaration.parameters)if(parameter.initializer)visit(parameter.initializer);
 		visit(declaration.body);
+		for (const read of reads) read();
 		if (captures.size + Number(captureThis) + Number(receivesThis) + parameters.length > 32) fn.fail(node, 'Functions support at most 32 parameters and captured variables combined');
 		callee = compiler.makeFunction(declaration.name?.text ?? `callback_${compiler.functions.length}`);
 		callee.componentContext = fn.componentContext;

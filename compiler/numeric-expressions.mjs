@@ -260,6 +260,12 @@ export function machineExpressions(validator, declarations, options) {
 			const signature = checker.getResolvedSignature(node);
 			if (signature?.declaration?.type) return removedIntegerWidth(node) ?? annotated(signature.getReturnType());
 		}
+		// The declared Promise<i32 | undefined> of a call or a variable.
+		if (ts.isAwaitExpression(node)) {
+			const source = unwrap(node.expression), type = ts.isCallExpression(source) ? checker.getResolvedSignature(source)?.declaration?.type &&
+				checker.getResolvedSignature(source).getReturnType() : symbolOf(source)?.valueDeclaration?.type && typeAt(source);
+			return type && builtins?.isType(type, 'Promise') ? annotated(checker.getTypeArguments(type)[0]) : undefined;
+		}
 	}
 	const seeds = new Map();
 	const bindings = guarded(undefined, () => inferConstantBindings(validator, declarations, {

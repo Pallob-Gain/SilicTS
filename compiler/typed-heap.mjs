@@ -873,7 +873,9 @@ export function machineRecordSites(compiler, classes) {
 			markBranded,
 		});
 		for (const node of closed) {
+			// A record with an effect in its arguments already has its own plan.
 			const plan = plans.get(node);
+			if (!plan) continue;
 			constructors.set(node, plan.fields);
 			inputs.set(node, plan.inputs);
 		}
