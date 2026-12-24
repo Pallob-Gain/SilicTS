@@ -167,7 +167,7 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 	// A factory's own expression may prove a common target, never a selector
 	// belonging to a different activation.
 	const exits = new Map();
-	const suspends = fn => !!fn && has(fn, ts.SyntaxKind.AsyncKeyword);
+	const suspends = fn => !!fn && !!has(fn, ts.SyntaxKind.AsyncKeyword);
 	function returned(call, awaiting = false) {
 		if (!ts.isCallExpression(call) || !ts.isIdentifier(call.expression)) return;
 		const fn = declaration(call.expression);
