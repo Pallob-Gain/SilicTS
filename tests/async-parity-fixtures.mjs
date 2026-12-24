@@ -77,6 +77,32 @@ export const cases = {
 		params: 'text: string', args: "'{\"gain\":3,\"steps\":[1,2,3,4]}'", type: 'i32',
 		body: 'const conf = AWAIT read(text);\nfor (let i = 0; i < conf.steps.length; i++) out += conf.steps[i] * conf.gain;',
 	},
+	capturedHelper: {
+		data: `class Tally { sum: i32 = 0; add(n: i32): void { this.sum += n; } }
+const tally = new Tally(), weights: i32[] = [3, 5, 8];
+let seen: i32 = 0;
+ASYNC function weigh(i: i32, by: i32 = 2): Out<i32> { if (i > 900) throw new Error('range'); seen += by; tally.add(i); return weights[i % 3] * by + seen; }`,
+		params: 'n: i32', args: '7', type: 'i32',
+		body: 'for (let i = 0; i < n; i++) { out += AWAIT weigh(i); out += AWAIT weigh(i, 3); }\nout += tally.sum;',
+	},
+	passedCallback: {
+		data: `ASYNC function each(n: i32, f: (value: i32) => Out<i32>): Out<i32> { let sum: i32 = 0; for (let i = 0; i < n; i++) sum += AWAIT f(i); return sum; }
+let steps: i32 = 0;
+ASYNC function visit(value: i32): Out<i32> { if (value > 900) throw new Error('range'); steps += value; return steps; }`,
+		params: 'n: i32, k: i32', args: '6, 3', type: 'i32', also: ['each'],
+		body: "let kept: i32 = 1;\nfor (let i = 0; i < 4; i++) out += AWAIT each(n, ASYNC v => { if (v > 900) throw new Error('range'); kept += v * k; return kept + i; });\nout += kept;",
+	},
+	namedCallback: {
+		data: `ASYNC function apply(n: i32, f: (value: i32) => Out<i32>): Out<i32> { let sum: i32 = 0; for (let i = 0; i < n; i++) sum += AWAIT f(i); return sum; }
+let moves: i32 = 0;
+ASYNC function move(value: i32): Out<i32> { if (value > 900) throw new Error('range'); moves += value; return moves; }`,
+		params: 'n: i32', args: '6', type: 'i32', also: ['apply'],
+		body: 'for (let i = 0; i < 4; i++) out += AWAIT apply(n, move);',
+	},
+	localArrow: {
+		data: '', params: 'n: i32, k: f64', args: '9, 1.5', type: 'f64',
+		body: "let count: f64 = 0;\nconst add = ASYNC (v: f64): Out<f64> => { if (v > 900) throw new Error('range'); count += v; return v * k + count; };\nfor (let i = 0; i < n; i++) out += AWAIT add(i);\nout += count;",
+	},
 	temporary: {
 		data: '', params: 'n: i32', args: '16', type: 'i32',
 		body: 'for (let i = 0; i < n; i++) { const r = { a: i, b: i * 2 }; r.a += r.b; out += r.a; }',
@@ -86,7 +112,7 @@ export const cases = {
 /** The three forms: 'plain', 'async' and 'waits'. */
 export function paritySource(form, names = Object.keys(cases)) {
 	const own = form !== 'plain', word = own ? 'async ' : '';
-	const shape = text => text.replaceAll('ASYNC ', word).replaceAll('AWAIT ', own ? 'await ' : '').replace(/Out<(.*?)>(?= \{)/g, own ? 'Promise<$1>' : '$1');
+	const shape = text => text.replaceAll('ASYNC ', word).replaceAll('AWAIT ', own ? 'await ' : '').replace(/Out<(.*?)>(?= \{| =>|\))/g, own ? 'Promise<$1>' : '$1');
 	const lines = ['function tick(): Promise<void> { return Promise.resolve(0).then(() => {}); }'];
 	for (const name of names) {
 		const { data, params, type, body } = cases[name];

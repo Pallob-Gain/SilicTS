@@ -1013,7 +1013,13 @@ class BootstrapCompiler extends Compiler {
 				: this.libraryLanguage.arguments(fn, node.arguments, declaration, node);
 			return fn.callValues(callOp(callee), callee.id, [...prefix, ...args], node);
 		}
-		if (callee.captureCount || node.arguments.some(ts.isSpreadElement)) return this.libraryLanguage.invoke(fn,this.asyncLanguage.closure(fn,declaration,node.expression),node.arguments,node);
+		if (callee.captureCount || node.arguments.some(ts.isSpreadElement)) {
+			const closure = this.asyncLanguage.closure(fn, declaration, node.expression);
+			// The body does not test a default that every caller supplies.
+			return declaration.parameters.some(p => this.machine?.directDefault(this, p))
+				? fn.callValues(OP.INVOKE, closure, this.libraryLanguage.arguments(fn, node.arguments, declaration, node), node)
+				: this.libraryLanguage.invoke(fn, closure, node.arguments, node);
+		}
 		if (callee.privateCallback) return callWithCallback(fn, callee, node);
 		const immediate = inlineTemporary(fn, callee, declaration, node);
 		if (immediate !== undefined) return immediate;

@@ -225,12 +225,14 @@ export function machineModuleOwners(compiler, uses, copiedCaptures, { inner, out
 			fn.modifiers?.some(modifier => modifier.kind !== K.AsyncKeyword) ||
 			compiler.asyncLanguage.namedValues.has(fn) || compiler.closedHelpers.has(helperKey(fn)) ||
 			fn.parent.statements.some(item => ts.isExportDeclaration(item) || ts.isExportAssignment(item)) ||
-			fn.parameters.some(p =>
-				!ts.isIdentifier(p.name) || p.name.text === 'this' || p.initializer || p.questionToken || p.dotDotDotToken)) continue;
+			fn.parameters.some(p => !ts.isIdentifier(p.name) || p.name.text === 'this' || p.dotDotDotToken)) continue;
+		// The call supplies undefined or the constant default for each
+		// omitted argument, as for a helper without captures.
 		if (refs.length && refs.every(id => {
 			const call = id.parent;
 			return id.getSourceFile() === fn.parent && ts.isCallExpression(call) && call.expression === id &&
-				!chainRead(call) && !call.typeArguments && call.arguments.length === fn.parameters.length &&
+				!chainRead(call) && !call.typeArguments && call.arguments.length <= fn.parameters.length &&
+				fn.parameters.slice(call.arguments.length).every(p => p.initializer || p.questionToken) &&
 				!call.arguments.some(ts.isSpreadElement) && compiler.graph.functionDeclaration(id) === fn;
 		})) directCalls.add(fn);
 	}

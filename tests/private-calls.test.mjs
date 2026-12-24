@@ -57,11 +57,11 @@ test('only functions called directly at every reference take their captures as a
 		console.log(defaulted(), defaulted(1), optional(1), rest(1, 2), exported(1));
 		for (const value of generated(1)) console.log(value);
 	`);
-	for (const [name, calls] of [['bump', 3], ['named', 1], ['nested', 1], ['factorial', 2]]) {
+	for (const [name, calls] of [['bump', 3], ['named', 1], ['nested', 1], ['factorial', 2], ['defaulted', 2], ['optional', 1]]) {
 		assert.equal(program.uses(name, OP.CLOSURE), 0, name);
 		assert.equal(program.uses(name, OP.CALL), calls, name);
 	}
-	for (const name of ['saved', 'passed', 'compared', 'defaulted', 'optional', 'rest', 'exported']) {
+	for (const name of ['saved', 'passed', 'compared', 'rest', 'exported']) {
 		assert.ok(program.uses(name, OP.CLOSURE) > 0, name);
 		assert.equal(program.uses(name, OP.CALL), 0, name);
 	}
@@ -201,6 +201,38 @@ test('direct calls read each captured variable like the closure did', async t =>
 		for (let i = 1; i <= calls; i++) log = (log.length > 40 ? '' : log) + 'q' + i;
 		assert.deepEqual(replies.flatMap(state => state.logs), [`${log} ${calls + 1}`]);
 	}
+	// An omitted argument gets its default, also through a closure. The values come from Node.
+	const defaults = `
+		let hits: i32 = 0; const seen: string[] = []; class Box { n: i32 = 0; } const box = new Box();
+		function a(x: i32, y: i32 = 2): i32 { hits += y; return x * y; }
+		function b(x: i32, s: string = 'q', t?: string): string { seen.push(s); return s + x + (t ?? '-'); }
+		function c(x: f64 = 1.5, f = false, y: i32 = x > 1 ? 3 : 4): f64 { box.n += y; return f ? x : -x; }
+		function d(o?: Box): i32 { hits++; return o ? o.n : -1; }
+		function e(n: i32 | null = 4): i32 { hits++; return n ?? 100; }
+		async function f(x: i32, y: i32 = 9, z?: i32): Promise<i32> { hits += x; if (x > 3) await 0; return y + (z ?? 7) + hits; }
+		async function g(s: string = 'dd'): Promise<string> { seen.push(s); return s + seen.length; }
+		function r(n: i32, acc: i32 = 0): i32 { hits++; return n === 0 ? acc : r(n - 1, acc + n); }
+		function counter(): i32 { return ++hits; }
+		function lazy(x: i32 = counter()): i32 { hits += 10; return x; }
+		console.log(a(3), a(3, 5), b(1), b(2, 'z'), b(3, undefined, 't'), c(), c(2.5), c(0.5, true), c(1, false, 8));
+		console.log(d(), d(box), e(), e(null), e(5), r(6), lazy(), lazy(1), hits, box.n);
+		for (let i = 0; i < 6; i++) console.log(await f(i), await f(i, 1), await f(i, 2, 3), await g(), await g('x' + i));
+		console.log(seen.join(), hits);
+	`, supplied = ['6 15 q1- z2- q3t -1.5 -2.5 0.5 -1', '-1 18 4 100 5 21 20 1 40 18', '56 48 45 dd4 x05', '57 50 48 dd6 x17', '61 55 54 dd8 x29', '68 63 63 dd10 x311', '78 74 75 dd12 x413', '91 88 90 dd14 x515', 'q,z,q,dd,x0,dd,x1,dd,x2,dd,x3,dd,x4,dd,x5 85'];
+	for (const keep of ['', 'const kept = [a, b, c, d, e, f, g, r, lazy];']) {
+		const replies = await compare(defaults + keep, { fixedShape: true });
+		assert.ok(replies.every(state => !state.faulted), JSON.stringify(replies.at(-1).failure));
+		assert.deepEqual(replies.flatMap(state => state.logs), supplied);
+	}
+	// A constant default moves to the caller only if every caller is a direct call.
+	const wide = await compare(`let count: i32 = 0;
+		${Array.from({ length: 8 }, (_, i) => `let v${i}: i32 = ${i};`).join(' ')}
+		function sum(a: i32, b: i32 = 7): i32 { count++; ${Array.from({ length: 8 }, (_, i) => `v${i}++;`).join(' ')} return a * b + v7; }
+		async function later(a: i32, b: f64 = -0.5): Promise<f64> { count++; if (a > 1) await 0; return a * b; }
+		${Array.from({ length: 230 }, (_, i) => `const n${i} = count + ${i};`).join(' ')}
+		console.log(sum(3), sum(3, 2), await later(1), await later(2), await later(2, 4), count);
+		console.log(${Array.from({ length: 230 }, (_, i) => 'n' + i).join(' + ')});`);
+	assert.deepEqual(wide.flatMap(state => state.logs), ['29 15 -0.5 -1 8 5', String(230 * 229 / 2)]);
 	const closures = await compare(crowded(27));
 	assert.deepEqual(closures.flatMap(state => state.logs), crowdedLogs(27));
 	// A call that runs before the declaration still fails at the callee's

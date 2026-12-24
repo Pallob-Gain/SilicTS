@@ -20,7 +20,8 @@ function loops(source) {
 		}
 		for (const pc of inside) {
 			const { op, b } = read(pc);
-			found.push(op === OP.VALUE_OP ? `VALUE_OP ${b}` : opName.get(op));
+			// The call itself has another operation. Only the await is new.
+			if (op !== OP.AWAIT) found.push(op === OP.VALUE_OP ? `VALUE_OP ${b}` : op === OP.ASYNC_CALL ? 'CALL' : opName.get(op));
 		}
 		result.set(name, found.sort());
 	}
@@ -30,7 +31,7 @@ function loops(source) {
 const plain = loops(paritySource('plain'));
 for (const form of ['async', 'waits']) {
 	const other = loops(paritySource(form));
-	for (const name of Object.keys(cases)) test(`${name}: the ${form} form adds no operation to its loops`, () => {
+	for (const name of Object.keys(cases).flatMap(name => [name, ...cases[name].also ?? []])) test(`${name}: the ${form} form adds no operation to its loops`, () => {
 		assert.ok(plain.get(name)?.length && other.get(name).length, 'the case needs a loop');
 		const known = [...plain.get(name)];
 		assert.deepEqual(other.get(name).filter(op => {
