@@ -397,14 +397,14 @@ function expressionRules(validator, options) {
 					if (decl && ts.isParameter(decl) && !decl.type && !decl.initializer)
 						return reactionParameter(decl);
 					if (decl?.initializer && !decl.type && !ts.getJSDocType(decl) && decl.getSourceFile() === expr.getSourceFile()) {
-						// Defaults have a fixed kind. An unannotated call initializer
-						// also fixes its binding without depending on later writes.
+						// Defaults have a fixed kind. An initializer that is no
+						// constant also fixes its binding. Later writes convert.
 						if (ts.isParameter(decl)) {
 							const initial = options.constant(decl.initializer);
 							if (initial) return constantType(initial);
 						}
 						if (ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent)
-							&& (decl.parent.flags & ts.NodeFlags.Const || ts.isCallExpression(unparen(decl.initializer))))
+							&& (decl.parent.flags & ts.NodeFlags.Const || !options.constant(decl.initializer)))
 							return infer(decl.initializer);
 					}
 				}

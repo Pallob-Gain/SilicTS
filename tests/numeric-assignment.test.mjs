@@ -303,3 +303,24 @@ test('literals and constant names fold in any order', async t => {
 	assert.throws(() => compileSource('const Z = 4; console.log(2 * 3 / (Z - 4));', { fileName: 'fixture.ts' }), /division by zero/);
 	assert.throws(() => compileSource('const Z = 4; let v: i32 = 5; v++; const s: string = v * Z; console.log(s);', { fileName: 'fixture.ts' }), /string/);
 });
+
+test('a variable that starts with an expression keeps its type and feeds other variables', async t => {
+	await compareTyped(t, `
+		function digits(n: i32): i32 { let r = 0; while (n > 0) { let d = n % 10; r = r * 10 + d; n = (n - d) / 10; } return r; }
+		function fibonacci(): i32 { let a = 0, b = 1; for (let i = 0; i < 10; i++) { let t = a + b; a = b; b = t; } return a; }
+		class Sum { v = 0; add(n: i32): void { let k = n * 2; k++; this.v += k; } }
+		const sum = new Sum(); sum.add(4); sum.add(5);
+		let s = 0;
+		for (let i = 0; i < 12; i++) { let k = i * 2; const f = (a: i32): i32 => { k += a; return k + i; }; s += f(3); s += k; }
+		console.log(digits(12345), fibonacci(), sum.v, s);
+		let real = 0.5; const third: f64 = 0.1; let twice = third * 2; twice += 1; real += twice;
+		let wide = 0; const five: i64 = 5000000000; let ten = five * 2; ten++; wide += ten;
+		let chosen = 0, on = false; on = !on; let one = on ? 1 : 2; one += 3; chosen += one;
+		console.log(real, wide, chosen);
+		// The declaration fixes the type. A later store converts, as in C++.
+		let whole = 0, count = 200; count++; let part = count / 7; part += 0.5; whole += part;
+		console.log(whole, part);
+	`, ['54321 55 20 402', '1.7 10000000001 4', '28 28'], () => {});
+	// A variable without an own type still needs one from its writes.
+	assert.throws(() => compileSource('let s = 0; const x: f64 = 0.5; let k = x * 2; s += k; console.log(s);', { fileName: 'fixture.ts' }), /floating write/);
+});
