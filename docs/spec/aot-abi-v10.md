@@ -1163,9 +1163,11 @@ nothing has moved, and the call fails as in the interpreter.
 
 `compiler/method-inlining.mjs` also expands a small async method in a loop. The
 next instruction must await the call and be the only reader of its Promise. The
-body must hold no `AWAIT`, no `THROW` and no instruction that a handler can
-catch, and its result must never be a Promise. The `AWAIT` stays, now with the
-plain result as its operand, and takes the same turn.
+body must hold no `AWAIT` and, apart from `THROW`, no instruction that a handler
+can catch. Its result must never be a Promise. The `AWAIT` stays, now with the
+plain result as its operand, and takes the same turn. A `THROW` of the body
+becomes the `AWAIT` of a rejected Promise, which reaches the same handler after
+the same turn.
 
 An async body starts one frame below its caller. When it continues after a wait,
 it stands at depth 1, or at depth 2 during the turn of its caller. The host

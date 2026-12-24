@@ -280,3 +280,32 @@ console.log(order.join(' '));
 	const calls = [...ir.matchAll(/@uvm_aot_async_call\(ptr %ctx, i32 \d+, i32 (\d+),/g)].map(match => match[1] % 2 ** 30);
 	assert.equal(new Set(calls).size, 5);
 }));
+
+test('an error of an expanded async method reaches its handler after the same turn', { timeout: 420000 }, t => compareTyped(t, `
+class Dev { v: i32 = 0; name = 'd';
+	async read(k: i32): Promise<i32> { if (k % 5 === 3) throw new Error('high ' + k); this.v += k; return this.v; }
+	async write(k: i32): Promise<void> { if (k > 6) { this.v = 0; throw new Error('w' + k); } this.v = k; }
+	async never(k: i32): Promise<i32> { this.v -= k; throw new Error('never ' + this.v); } }
+const order: string[] = [];
+async function watch(): Promise<void> { for (let i = 0; i < 60; i++) { order.push('w' + i); await 0; } }
+async function one(d: Dev): Promise<i32> { let s = 0; for (let i = 0; i < 9; i++) { s += await d.read(i); order.push('one' + i); } return s; }
+async function two(d: Dev): Promise<i32> {
+	let s = 0;
+	for (let i = 0; i < 9; i++) {
+		try { s += await d.read(i); order.push('r' + i); await d.write(i); order.push('v' + d.v); s += await d.never(i); }
+		catch (e) { order.push(e.message); s += 100; }
+		finally { s++; order.push('f' + i); }
+		try { try { await d.write(i + 3); } finally { order.push('in' + i); } } catch (e) { order.push('out ' + e.message); }
+	}
+	return s;
+}
+const w = watch();
+one(new Dev()).then(v => order.push('done ' + v), (e: Error) => order.push('lost ' + e.message));
+order.push('two ' + await two(new Dev()));
+await w; console.log(order.join(' '));
+`, ['w0 w1 one0 r0 w2 one1 v0 w3 one2 never 0 f0 w4 in0 w5 lost high 3 r1 w6 v1 w7 never 0 f1 w8 in1 w9 r2 w10 v2 w11 never 0 f2 w12 in2 w13 high 3 f3 w14 in3 w15 r4 w16 v4 w17 never 0 f4 w18 in4 out w7 w19 r5 w20 v5 w21 never 0 f5 w22 in5 out w8 w23 r6 w24 v6 w25 never 0 f6 w26 in6 out w9 w27 r7 w28 w7 f7 w29 in7 out w10 w30 high 8 f8 w31 in8 out w11 w32 two 947 w33 w34 w35 w36 w37 w38 w39 w40 w41 w42 w43 w44 w45 w46 w47 w48 w49 w50 w51 w52 w53 w54 w55 w56 w57 w58 w59'], ir => {
+	// Only main, the two loops and their observer are still called.
+	assert.match(ir, /@uvm_aot_async_call/);
+	const calls = [...ir.matchAll(/@uvm_aot_async_call\(ptr %ctx, i32 \d+, i32 (\d+),/g)].map(match => match[1] % 2 ** 30);
+	assert.equal(new Set(calls).size, 3);
+}));
