@@ -68,12 +68,13 @@ test('fixed typed map pins independent source and result, preserving conversion 
 		'guarded 3,4,5 0,3,4',
 		'mutation 2,8,4 1,7,3',
 	], ir => {
-		// Six pure maps acquire the input and output together. A caught,
-		// branching or mutating loop must still take the checked path.
-		assert.equal((ir.match(/call void @uvm_aot_packed_windows\(/g) ?? []).length, 6);
-		assert.equal((ir.match(/%view_raw_\d+ = load \w+, ptr %view_ptr_\d+, align 1/g) ?? []).length, 6);
+		// Seven pure maps acquire the input and output together. One of them is
+		// in a try block that no error can leave. A branching or mutating loop
+		// must still take the checked path.
+		assert.equal((ir.match(/call void @uvm_aot_packed_windows\(/g) ?? []).length, 7);
+		assert.equal((ir.match(/%view_raw_\d+ = load \w+, ptr %view_ptr_\d+, align 1/g) ?? []).length, 7);
 		// The mutating loop writes through a window of its own.
-		assert.equal((ir.match(/%write_ptr_\d+ = getelementptr/g) ?? []).length, 7);
+		assert.equal((ir.match(/%write_ptr_\d+ = getelementptr/g) ?? []).length, 8);
 		assert.equal((ir.match(/call ptr @uvm_aot_numeric_window\(/g) ?? []).length, 1);
 		assert.match(ir, /store float %write_in_/);
 		assert.match(ir, /store i64 %write_in_/);

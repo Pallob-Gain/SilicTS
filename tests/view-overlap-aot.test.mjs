@@ -46,8 +46,9 @@ test('overlapping packed views preserve forward read/write order and independent
 	compareTyped(t, fixture, [
 		'1,2,4,8', '4,8,16,8', '8,16,32,8', '16,32,64', '1,2,3,4', '8,9,10,11', '2,4,6 6,9,12',
 	], ir => {
-		// process, shifted and a map in channels, whose captured gain is a local value.
-		assert.equal((ir.match(/call void @uvm_aot_packed_windows\(/g) ?? []).length, 3);
+		// process, shifted, guarded, whose try block no error can leave, and a map
+		// in channels, whose captured gain is a local value.
+		assert.equal((ir.match(/call void @uvm_aot_packed_windows\(/g) ?? []).length, 4);
 		assert.match(ir, /store float %write_in_/);
 		assert.match(ir, /store i32 %write_in_/);
 	}));

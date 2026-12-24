@@ -127,7 +127,8 @@ test('fixed UVM40 resumes restore only live scalar inputs after fulfillment and 
 	const ir = await readFile(emitIr, 'utf8');
 	assert.match(ir, /%initialized_\d+ = icmp eq i32 %resume_pc,/);
 	assert.match(ir, /%resume_mask = select i1 %first_resume/);
-	assert.match(ir, /entry_trap_0:/);
+	// The check of each parameter writes the local that the function reads.
+	assert.match(ir, /unbox_read_0:/);
 	assert.match(ir, /read_trap_\d+:/);
 	assert.match(ir, /%restore_\d+_input = load i64/);
 	assert.doesNotMatch(ir, /%restore_\d+_tag = load i8/);

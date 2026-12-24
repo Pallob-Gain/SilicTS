@@ -201,7 +201,7 @@ test('a body that can change, leak or observe the traversal keeps its iterator',
 	}
 	function caught(set: Set<int>) {
 		let total: int = 0;
-		try { for (const key of set) total += key; } catch (error) { total = -1; }
+		try { for (const key of set) { total += key; note(key); } } catch (error) { total = -total; }
 		return total;
 	}
 	const set = new Set<int>(), map = new Map<int, int>();
@@ -214,6 +214,17 @@ test('a body that can change, leak or observe the traversal keeps its iterator',
 	// The proof cannot see that the source of shared() is an iterator and that
 	// the rows of names() own text. The helper refuses both.
 	`, 2));
+
+test('a handler that no error can reach does not change the traversal', { timeout: 360000 }, t => compare(t, `
+	function caught(set: Set<int>) {
+		let total: int = 0;
+		try { for (const key of set) total += key; } catch (error) { total = -1; }
+		return total;
+	}
+	const set = new Set<int>();
+	for (let i = 1; i < 12; i++) set.add(i * 3);
+	console.log(caught(set), caught(new Set<int>()));
+	`, 1));
 
 test('an effectful body advances its iterator in one call and sees every change to the table', { timeout: 360000 }, t => compare(t, `
 	function drain(map: Map<int, int>, order: int[]) {

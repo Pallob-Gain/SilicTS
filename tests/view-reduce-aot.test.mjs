@@ -52,8 +52,9 @@ test('fixed seeded reductions keep exact accumulators, offsets, order and fallba
 		// Each eligible reducer acquires one window and guards its own load.
 		const loops = full.split(/define i32 @uvm_aot_fn_\d+\(ptr %ctx\)/)
 			.map(part => part.split('\n}')[0]).filter(body => body.includes('call ptr @uvm_aot_machine_view_window('));
-		// So does the mutating one, whose window shows its own writes.
-		assert.equal(loops.length, 5);
+		// So do the mutating one, whose window shows its own writes, and the one
+		// in a try block that no error can leave.
+		assert.equal(loops.length, 6);
 		for (const [kind, llvm] of [[9, 'float'], [7, 'i64'], [1, 'i8'], [10, 'double']]) {
 			const loop = loops.find(body => new RegExp('@uvm_aot_machine_view_window\\(ptr %ctx, i32 \\d+, i32 ' + kind + ',').test(body));
 			assert.ok(loop, llvm);

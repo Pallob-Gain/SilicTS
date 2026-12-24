@@ -75,12 +75,13 @@ test('native code stores a parsed value in its variable without a temporary', { 
 		// Bit 31 marks a destination that includes the owned MOVE after it.
 		const calls = [...ir.matchAll(/%value_(\d+) = call i32 @uvm_aot_json_parse_typed\(ptr %ctx, i32 (\d+), /g)];
 		const merged = calls.filter(call => Number(call[2]) >= 2 ** 31);
-		assert.ok(merged.length >= 4, merged.length + ' of ' + calls.length);
 		for (const [, , destination] of merged) {
 			const target = Number(destination) & 0xffff, source = Number(destination) >>> 16 & 0x7fff;
 			assert.notEqual(target, source);
 		}
-		// Both arms of the conditional reach one MOVE, which must stay.
-		assert.ok(merged.length < calls.length);
+		// The value of an arm of the conditional replaces the input text in its
+		// register. Both arms then reach one more MOVE, which stays.
+		assert.equal(calls.length, 10);
+		assert.equal(merged.length, calls.length);
 	});
 });
