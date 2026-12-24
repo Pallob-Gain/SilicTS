@@ -1213,7 +1213,13 @@ its own, behind all loops. The release lies on this jump.
 The same pass looks at each loop that contains an `AWAIT`. References that the code
 before the loop left in registers, and that nothing reads or writes again in the loop,
 are released once where the loop is entered. Otherwise each `AWAIT` in the loop would
-clear them in every pass. This holds for all code, with or without a `try` block.
+clear them in every pass. This holds for all code, with or without a `try` block. The
+instruction before the loop can read such a value itself, or it can be the test of
+another loop. The compiler therefore puts a jump in front of each loop with an
+`AWAIT`, and only the entry of the loop passes it. The creation of an iterator stays
+next to its loop, because native code can run the two without an iterator. The
+release then lies on the instruction before the creation. No release for a loop may
+lie inside of another loop that does not contain it.
 
 The copies of all [integer loop versions](aot-abi-v9.md#integer-loop-versions) of a
 function share one size limit. Loops outside of a `try` block come first and loops
@@ -1389,6 +1395,24 @@ reuse the previous sweep under the mode 4 scheduler checks. An unmatched
 PC or a failed repeat probe executes the complete mode 2 admission with
 the original cleanup window. Bit 31 remains clear. Rebuild paired
 generated code and its runtime together.
+
+A site can have several such predecessors, for example after an `if` with
+an await in one branch. Each of them stores its resume PC in a local of
+the native body when it continues, and the probe adds this local to
+`0x10000`. The runtime compares the PC as before. A match also counts as a
+repeat of the site for the sweep of the Promise registry, so one sweep
+serves both sites even while other Promises are alive.
+
+Other work can lie between two runs of the same site, for example if an
+outer loop makes a call around the inner loop with the await. The resume
+PC then no longer proves that the frame is clean. The probe adds bit 28 of
+`c` (`AWAIT_READY_FRESH`, with bits 31-29 clear), which selects the full
+admission and cleanup. If a pure path from the site back to itself also
+exists, a local of the native body holds this bit. It is set at the entry
+of the body and by the first instruction of each path that is not pure or
+that releases a register, and cleared when the site continues. Only the
+first pass of the inner loop then pays for the cleanup. Bit 28 takes
+precedence over the predecessor in a paired probe.
 
 A sole admitted completion with zero register string charge can release
 a compact single slot directly before storing the discarded result. The
