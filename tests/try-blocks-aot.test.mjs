@@ -370,6 +370,48 @@ main();`, [
 	'21 29',
 ], () => {}));
 
+// Owners that the ready await of each function clears, in source order.
+const cleared = ir => [...ir.matchAll(/%ready_\d+ = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 (\d+), i32 (\d+)\)/g)]
+	.map(([, operand, mode]) => mode === '1' ? operand >>> 24 : 0);
+test('an await after a handler clears no more values than one without a try block', { timeout: 420000 }, t => compareTyped(t, `
+let n: i32 = 0, text = '';
+const list: i32[] = [1, 2, 3];
+function check(what: string, k: i32): void { if (k % 5 === 4) throw new Error(what + k); }
+function note(what: string, more: string): void { n++; text = what.length > more.length ? what : more; }
+async function plain(k: i32): Promise<void> { for (let i: i32 = 0; i < 20; i++) { k++; check('late', k * 5); n += await (k & 3); } }
+async function call(k: i32): Promise<void> { for (let i: i32 = 0; i < 20; i++) { k++; try { check('late', k); } catch (error) { note(error.message, text); } n += await (k & 3); } }
+async function branch(k: i32): Promise<void> { for (let i: i32 = 0; i < 20; i++) { k++; try { check('late', k); } catch (error) { n++; if (error.message.length > 5) note(error.message, text); } n += await (k & 3); } }
+async function loop(k: i32): Promise<void> { for (let i: i32 = 0; i < 20; i++) { k++; try { check('late', k); } catch (error) { for (const c of error.message) { if (c === '9') break; n++; } } n += await (k & 3); } }
+async function join(k: i32): Promise<void> { for (let i: i32 = 0; i < 20; i++) { k++; try { check('late', k); } catch (error) { text = error.message + n; } n += await (k & 3); } }
+async function open(k: i32): Promise<i32> {
+	while (true) {
+		k++; check('late', k * 5);
+		for (let i: i32 = 0; i < 9; i++) n += await (i & 1);
+		check('stop', k * 5); note('go' + k, text); if (k > 9) return k;
+	}
+}
+async function again(k: i32): Promise<i32> {
+	while (true) {
+		k++;
+		try { check('late', k); } catch (error) { for (const c of error.message) { if (c === 'x') n++; n += list[1]; } }
+		for (let i: i32 = 0; i < 9; i++) n += await (i & 1);
+		try { check('stop', k + 2); note('go' + k, text); } catch (error) { if (k > 9) return k; note(error.message, text); }
+	}
+}
+async function main(): Promise<void> {
+	for (const k of list) { await plain(k); await call(k); await branch(k); await loop(k); await join(k); console.log(await open(k), await again(k), n, text); }
+}
+main();`, [
+	'10 12 299 late19176',
+	'10 12 588 late19473',
+	'10 12 867 late19759',
+], ir => {
+	const [plain, ...others] = cleared(ir), again = others.pop(), open = others.pop();
+	assert.equal(others.length, 4);
+	assert.ok(plain > 0 && others.every(count => count <= plain), `${others} after ${plain}`);
+	assert.ok(open > 0 && again <= open, `${again} after ${open}`);
+}));
+
 test('the copy of a finally block for a return works on native numbers', { timeout: 420000 }, t => compareTyped(t, `
 const map = new Map<i32, i32>([[1, 2], [3, 4]]), log: i32[] = [];
 let n: i32 = 0, failed: i32 = 0;

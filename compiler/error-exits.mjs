@@ -1,4 +1,4 @@
-// SilicTS exits of loops that only an error can enter. Project license not selected.
+// SilicTS exits of code that only an error can enter. Project license not selected.
 import { OP } from './opcodes.mjs';
 import { replaceCode } from './checked-operands.mjs';
 
@@ -20,34 +20,37 @@ function reached(code, from) {
 }
 
 /**
- * Give the exit of a loop in a handler a jump of its own if it leads to code
- * that runs without an error. The values that only the error left in registers
- * end there (`runtime/src/typed/error_paths.rs`). In the loop, their release
- * would run in every pass.
+ * Give every way from code that only an error reaches back to the other code a
+ * jump of its own. The values that only the error left in registers end there
+ * (`runtime/src/typed/error_paths.rs`). An instruction cannot release a value
+ * that it reads itself, and a release in a loop would run in every pass.
  */
 export function splitErrorExits(compiler, fn, handlers) {
 	const code = fn.instructions;
-	if (!handlers.length || !code.some(([op, , , target], pc) => op === OP.JUMP && target <= pc)) return;
-	const usual = reached(code, [0]), added = new Map();
+	if (!handlers.length || !fn.expanded && !code.some(([op]) => op === OP.AWAIT)) return;
+	const usual = reached(code, [0]), late = reached(code, handlers.map(handler => handler.catchPC)).map((seen, pc) => seen && !usual[pc]);
+	const ends = pc => [OP.JUMP, OP.RETURN, OP.THROW, OP.PANIC].includes(code[pc][0]);
+	const joins = pc => late[pc] && usual[pc + 1] && !ends(pc), jumps = new Map();
 	for (const [pc, [op, , , target]] of code.entries()) {
-		if (op !== OP.JUMP_FALSE || usual[pc] || !usual[target] || !reached(code, following(code[pc], pc))[pc]) continue;
-		// The jump follows the loop. Nothing runs into it.
-		const end = code.findLastIndex(([op, , , to], at) => op === OP.JUMP && to <= pc && at >= pc && !usual[at]);
-		if (end < 0 || target > pc && target <= end) continue;
-		added.set(end, [...added.get(end) ?? [], code[pc]]);
+		if (!late[pc] || op !== OP.JUMP_FALSE || !usual[target]) continue;
+		// The jump lies behind the loops that the branch leaves, where nothing runs into it.
+		let at = Math.max(pc, code.findLastIndex(([op, , , to], at) => op === OP.JUMP && to <= pc && at >= pc && late[at] && late[to]));
+		while (!ends(at) && !joins(at)) at++;
+		jumps.set(at, [...jumps.get(at) ?? [], code[pc]]);
 	}
-	if (!added.size) return;
 	const next = [], start = new Uint32Array(code.length + 1), exits = [];
 	for (const [pc, instruction] of code.entries()) {
 		start[pc] = next.length;
 		next.push(instruction);
-		for (const branch of added.get(pc) ?? []) {
+		if (joins(pc)) next.push([OP.JUMP, 0, 0, pc + 1]);
+		for (const branch of jumps.get(pc) ?? []) {
 			exits.push([branch, next.length]);
 			next.push([OP.JUMP, 0, 0, branch[3]]);
 		}
 	}
+	if (next.length === code.length) return;
 	start[code.length] = next.length;
-	replaceCode(compiler, fn, next, start, handlers);
+	replaceCode(compiler, fn, next, start, handlers, undefined, pc => start[pc]);
 	for (const [branch, at] of exits) branch[3] = at;
 	if (fn.readChecks) fn.readChecks = new Map([...fn.readChecks].map(([pc, rep]) => [start[pc], rep]));
 }

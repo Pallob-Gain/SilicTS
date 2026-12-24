@@ -9,7 +9,7 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
 // Section suffixes in runtime/src/aot.rs and async_execution.rs. A member can
 // be absent when an image inlines or omits its function.
-const members = ['await', 'general', 'advance', 'admit', 'finish', 'checkpoint'];
+const members = ['await', 'general', 'advance', 'admit', 'finish', 'text', 'checkpoint'];
 const sections = members.flatMap(name => ['.uvm_async_hot.' + name, '.uvm_async_hot.' + name + '.literal']);
 
 function checkPlacement(placement) {

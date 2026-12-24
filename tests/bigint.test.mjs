@@ -108,6 +108,22 @@ const fixtures = [
 		function top(x: i32 | bigint): i32 { if (typeof x === 'bigint') { const m = x > 5n ? x : 5n, list = [x, m]; return Number(list[0]! + m); } return x; }
 		console.log(read({ v: 3, w: 1.5 }), read({ v: 9n, w: 4n }), read({ v: 1, w: 'ab' }), sum([1, 2n, 3, 4n]), top(7), top(3n), top(8n));
 	` },
+	{ name: 'a literal beside a value after a test', source: `
+		class Meter {
+			limit: f64 | bigint = 10;
+			private low() { if (typeof this.limit === 'bigint') return this.limit; return 0; }
+			average(): f64 { const low = this.low(); return typeof low === 'number' ? (low + 5) / 2 : Number(low); }
+		}
+		function pick(x: f64 | bigint): string { const r = typeof x === 'bigint' ? x : 1; return typeof r === 'number' ? String(r / 2) : String(r * 2n); }
+		function halves(x: f32 | bigint): string { let y = typeof x === 'bigint' ? x : 1, s = ''; for (let i: i32 = 0; i < 3; i++) { if (typeof y === 'number') y = y / 2; else y = y / 2n; s += String(y) + ' '; } return s; }
+		function clamp(x: f64 | bigint, k: i32) { return typeof x === 'bigint' ? x : k; }
+		function both(x: f64 | bigint, y: f64 | bigint, first: boolean): string { if (typeof x !== 'bigint' || typeof y !== 'bigint') return 'none'; const a = first ? x : y, b = (first ? y : x) * 2n; return String(a + b); }
+		function zero(x: f64 | bigint) { return typeof x === 'bigint' ? x : 0; }
+		function apply(call: (x: f64 | bigint) => f64 | bigint): string { return String(call(3)) + String(call(4n)); }
+		const m = new Meter(), c = clamp(4, 3); let out = '' + m.average(); m.limit = 4n; out += ' ' + m.average();
+		console.log(out, pick(3), pick(3n), halves(2), halves(9n), both(1n, 2n, true), both(1n, 2, true), apply(zero));
+		if (typeof c === 'number') console.log(c / 2);
+	` },
 ];
 for (const fixture of fixtures) test(`BigInt: ${fixture.name}`, () => {
 	const app = compile(fixture.source); assert.equal(app.binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION);

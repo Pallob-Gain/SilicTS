@@ -212,7 +212,7 @@ function checkConstructorStorage(node, signature, tools) {
 // projection makes machine scalars freely assignable, so §3.1.9 must solve
 // numeric substitutions independently, even if TS picked a wider T.
 export function resolveNumericSignature(node, signature, tools) {
-	const { checker, annotated, builtins, term, arrayElement, indexType, pointer, report, enumWidth } = tools;
+	const { checker, annotated, builtins, term, armTypes, arrayElement, indexType, pointer, report, enumWidth } = tools;
 	const decl = signature.declaration;
 	const args = node.arguments ?? [];
 	const result = { destinations: new Map(), storage: new Map() };
@@ -396,7 +396,8 @@ export function resolveNumericSignature(node, signature, tools) {
 			// ready ? wrap(1) : wrap(0.5) creates one of two containers of one type.
 			const peers = returned === paramType || owned && !resolve ? [] : otherArms(node, tools).filter(arm => ts.isCallExpression(arm) && !arm.typeArguments &&
 				checker.getResolvedSignature(arm)?.declaration === decl).flatMap(arm => values.map(value => arm.arguments[args.indexOf(value)])).filter(Boolean);
-			const operands = [...values, ...peers].map(x => ts.isSpreadElement(x) ? arrayElement(x.expression) : term(x)).filter(Boolean);
+			const all = [...values, ...peers], single = armTypes(all.filter(x => !ts.isSpreadElement(x)));
+			const operands = all.map(x => ts.isSpreadElement(x) ? arrayElement(x.expression) : single.shift()).filter(Boolean);
 			if (operands.length) kind = enumWidth(inferred?.[slot.index]) ?? commonType(operands.map(t => typeof t === 'string' ? t : constantType(t)), { pointer });
 		}
 		if (kind) bind(paramType, slot, kind);

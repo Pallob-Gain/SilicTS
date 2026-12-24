@@ -548,7 +548,7 @@ impl SavedRegisters {
         // Dead slots and moved arguments may have reduced the charge. Only
         // zero is exact without inspecting the slots surviving suspension.
         let bytes = if upper == 0 { 0 } else {
-            registers.iter().flatten().map(Value::string_bytes).sum::<usize>()
+            super::execution::frame_text(&registers)
         };
         debug_assert!(bytes <= upper);
         Self::Dense(registers.into_boxed_slice(), bytes.try_into().unwrap_or(u16::MAX))
@@ -1326,7 +1326,7 @@ impl Scheduler {
             None => prefix,
         };
         functions[parent.function].release_at_suspension(parent.await_pc, frame);
-        if strings == 0 { 0 } else { frame.iter().flatten().map(Value::string_bytes).sum() }
+        if strings == 0 { 0 } else { super::execution::frame_text(frame) }
     }
 
     // End the loan before the caller runs again, whatever the child's status.

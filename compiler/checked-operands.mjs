@@ -130,7 +130,7 @@ export function checkOperands(compiler, fn, reps, arity, handlers, boundary) {
 }
 
 /** Give a function code with new instructions before some old ones. `start` holds the position of the first of them. */
-export function replaceCode(compiler, fn, next, start, handlers, boundary) {
+export function replaceCode(compiler, fn, next, start, handlers, boundary, own = pc => start[pc + 1] - 1) {
 	const code = fn.instructions;
 	for (const instruction of next) if (jumps(instruction[0])) instruction[3] = start[instruction[3]];
 	fn.instructions = next;
@@ -139,8 +139,7 @@ export function replaceCode(compiler, fn, next, start, handlers, boundary) {
 		handler.end = start[handler.end];
 		handler.catchPC = start[handler.catchPC];
 	}
-	// The operation itself now follows its checks.
-	const own = pc => start[pc + 1] - 1;
+	// By default, the operation itself now follows its checks.
 	if (boundary?.code === code) {
 		boundary.code = next;
 		boundary.boxes = boundary.boxes.map(own);
