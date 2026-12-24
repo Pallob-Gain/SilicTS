@@ -5129,9 +5129,11 @@ pub(super) fn emit(
             // Charge once, even on cancellation. A decline hasn't enqueued a
             // job or changed scheduler order, so only that edge may retry.
             writeln!(out, "  %await_count_{pc} = load i32, ptr %pending\n  %await_one_{pc} = add i32 %await_count_{pc}, 1\n  store i32 %await_one_{pc}, ptr %pending").unwrap();
+            // A site with nothing to release can still follow another one.
+            let prior = predecessor.get(pc).copied().unwrap_or(0);
             let await_mode = if discard && scalar_sites.get(pc) == Some(&true) {
                 uvm_runtime::aot::AWAIT_READY_SCALAR_FRAME
-            } else if discard && await_releases.get(pc).is_some_and(|p| p.keep_roots) {
+            } else if discard && prior == 0 && await_releases.get(pc).is_some_and(|p| p.keep_roots) {
                 uvm_runtime::aot::AWAIT_READY_KEEP_ROOTS
             } else { await_mode };
             let releases = await_releases.get(pc).copied().unwrap_or_default();
@@ -5141,7 +5143,6 @@ pub(super) fn emit(
                     (a, releases.probe_operand(b)),
                 _ => (a, b),
             };
-            let prior = predecessor.get(pc).copied().unwrap_or(0);
             let await_mode = if prior != 0 && await_mode == uvm_runtime::aot::AWAIT_READY_DISCARD {
                 uvm_runtime::aot::AWAIT_READY_PAIR | prior
             } else { await_mode };

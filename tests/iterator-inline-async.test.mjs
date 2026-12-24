@@ -665,7 +665,7 @@ console.log(await task);
 	for (const [, pc] of probes) assert.ok(ir.includes('spill_' + pc + ':'));
 }));
 
-test('a dead string parameter needs cleanup once and blocks cross-site scalar admission',
+test('a dead string parameter ends once before the loop and blocks cross-site scalar admission',
 	{ timeout: 360000 }, t => compareTyped(t, `
 async function sum(owner: string) {
 	let total = 0;
@@ -679,7 +679,13 @@ console.log(await sum("retained"));
 `, ['28'], ir => {
 	assert.doesNotMatch(ir, /%ready_\d+ = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 \d+, i32 4\)/);
 	const probes = [...ir.matchAll(/%ready_\d+ = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 \d+, i32 (\d+)\)/g)];
-	assert.deepEqual(probes.map(p => p[1]), ['2', '5']);
+	// Nothing is left to clean up, and each await follows only the other one.
+	assert.equal(probes.length, 2);
+	assert.ok(probes.every(([, mode]) => +mode >> 16 === 1), `${probes.map(p => p[1])}`);
+	// The loop starts behind the only release of register 0.
+	const releases = [...ir.matchAll(/call void @uvm_aot_release\(ptr %ctx, i32 0, i32 (\d+)\)/g)].filter(([, mask]) => mask & 1);
+	assert.equal(releases.length, 1);
+	assert.ok(releases[0].index < probes[0].index);
 }));
 
 test('alternating awaits preserve intervening effects and defer scalar spills until a scheduler decline',

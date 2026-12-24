@@ -5,7 +5,7 @@ SilicTS compiles async functions, timer callbacks, and their captured local vari
 ```ts
 import { timer } from '@silicts/system';
 
-async function pause(milliseconds: number): Promise<void> {
+async function pause(milliseconds: int): Promise<void> {
 	await new Promise<void>(resolve => setTimeout(resolve, milliseconds));
 }
 

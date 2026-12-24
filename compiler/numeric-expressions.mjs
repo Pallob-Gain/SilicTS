@@ -336,6 +336,7 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		return contexts.get(decl);
 	}
+	const isAsync = fn => !!fn.modifiers?.some(item => item.kind === ts.SyntaxKind.AsyncKeyword);
 	function returns(decl) {
 		const declaredKind = signatureResult(decl);
 		if (declaredKind || decl.type || !decl.body) return declaredKind;
@@ -880,9 +881,16 @@ export function machineExpressions(validator, declarations, options) {
 		if (split) return report(split, 98019, 'This value can have different numeric types. Narrow it first or give each of its sources the same type.');
 		const arms = terms.filter(Boolean);
 		if (!arms.length) return;
+		// The other operands would convert to a type that this one may not have.
+		const open = nodes.find((n, i) => !terms[i] && !js(n) && holdsNumber(typeAt(n)));
+		if (open) return report(open, 98019, 'The numeric type of this value is not known here. Declare the type of the variable, record or function that supplies it.');
 		const result = commonType(arms, { destination, pointer, op });
 		for (const node of nodes) convert(node, result, { mode: 'common' });
 		return result;
+	}
+	function holdsNumber(type) {
+		type = checker.getNonNullableType(type);
+		return (type.isUnion() ? type.types : [type]).some(part => part.flags & ts.TypeFlags.NumberLike && !(part.flags & ts.TypeFlags.EnumLike));
 	}
 	// The v of { v: int } | { v: f64 } has no single width.
 	function isSplit(type) {
@@ -1435,6 +1443,29 @@ export function machineExpressions(validator, declarations, options) {
 		return found && joinWidths(found, pointer);
 	}
 	const signatureTools = { constructorProjections: options.constructorProjections, contextOf, alternatives, entryWidths, mixedWidth, seeded, checker, annotated, builtins, term, arrayElement, indexType, pointer, report, symbolOf, seeds, contexts, projectedMember, returns, binding, enumWidth, reaches, hasProjection: options.hasProjection };
+	const same = ([width, ...others]) => others.every(item => item === width) ? width : undefined;
+	// The number type that an await of this expression delivers. Promises
+	// that can take the place of each other must agree, because no
+	// conversion follows. TypeScript shows Promise<1 | undefined> for a
+	// result that is always 1 or missing, and its literals name the storage.
+	function awaited(node) {
+		for (const seen = new Set();;) {
+			node = unwrap(node);
+			if (ts.isConditionalExpression(node)) return same([awaited(node.whenTrue), awaited(node.whenFalse)]);
+			const decl = ts.isIdentifier(node) && symbolOf(node)?.valueDeclaration;
+			if (!decl || seen.has(decl) || !ts.isVariableDeclaration(decl) || decl.type || !decl.initializer || validator.assignments.get(symbolOf(node))?.length) break;
+			seen.add(decl);
+			node = decl.initializer;
+		}
+		const type = typeAt(node), shown = annotated(checker.getPromisedTypeOfPromise(type));
+		const width = projectedMember(node, 'awaited') ?? shown;
+		if (width || js(node)) return width;
+		if (ts.isCallExpression(node)) {
+			const { declaration } = checker.getResolvedSignature(node) ?? {};
+			if (declaration?.body && !declaration.type) return;
+		}
+		return same(objectParts(type).map(part => checker.getPromisedTypeOfPromise(part)).filter(Boolean).map(part => annotated(part) ?? literalKind(part)));
+	}
 	function projectedMember(node, member) {
 		const seen = new Set();
 		for (;;) {
@@ -1471,8 +1502,7 @@ export function machineExpressions(validator, declarations, options) {
 				return;
 			}
 			if (ts.isArrayLiteralExpression(node)) {
-				const widths = node.elements.map(item => projectedMember(item, 'awaited'));
-				return widths.length && widths.every(width => width === widths[0]) ? widths[0] : undefined;
+				return same(node.elements.map(awaited));
 			}
 			// A const array binding still permits element replacement. Follow
 			// immutable cursor aliases only, never infer from a mutable array.
@@ -1749,8 +1779,7 @@ export function machineExpressions(validator, declarations, options) {
 			const param = handler.parameters[0];
 			if (param && !param.type && !param.initializer && !param.dotDotDotToken &&
 				ts.isIdentifier(param.name) && !ts.getJSDocType(param)) {
-				const kind = projectedMember(prop.expression, 'awaited') ??
-					annotated(checker.getPromisedTypeOfPromise(typeAt(prop.expression)));
+				const kind = awaited(prop.expression);
 				if (kind) contexts.set(param, kind);
 			}
 		}
@@ -1857,8 +1886,12 @@ export function machineExpressions(validator, declarations, options) {
 				numeric(checker.getPromisedTypeOfPromise(typeAt(node))))
 				resolved.awaited = returns(handler);
 			if (name === 'finally' || (!args.length && (name === 'then' || name === 'catch')))
-				resolved.awaited = projectedMember(prop.expression, 'awaited');
+				resolved.awaited = awaited(prop.expression);
 		}
+		// TypeScript shows 1 | 2 or number for the literals that an async
+		// function returns. The await delivers what the function stores.
+		if (decl?.body && !decl.type && !js(decl)) resolved.awaited ??= isAsync(decl) ? returns(decl) :
+			checker.getPromisedTypeOfPromise(typeAt(node)) && same(numericReturns(decl.body).map(awaited));
 		if (resolved.state) resolved.value = resolved.state;
 		if (resolved.awaited || resolved.value || resolved.cursor || resolved.worker || resolved.settledFields) projected.set(node, resolved);
 		if (inline && name === 'map' && !node.typeArguments && numeric(indexType(typeAt(node)))) {
@@ -2171,7 +2204,7 @@ export function machineExpressions(validator, declarations, options) {
 		if (ts.isAwaitExpression(node)) {
 			const input = typeAt(node.expression);
 			if (numeric(input) || types.nativeKind(input)) return expression(node.expression);
-			return projectedMember(node.expression, 'awaited') ?? annotated(typeAt(node));
+			return awaited(node.expression) ?? annotated(typeAt(node));
 		}
 		const type = typeAt(node);
 		return types.nativeKind(ts.isOptionalChain(node) ? checker.getNonNullableType(type) : type);
@@ -2652,7 +2685,7 @@ export function machineExpressions(validator, declarations, options) {
 		const fn = ts.isFunctionLike(node), values = fn ? node.body && !contextOf(node) ? numericReturns(node.body) : [] :
 			node.initializer && (!ts.isBindingPattern(node.name) || !lacksDefault(node.name, node.initializer) &&
 				(alternatives(node.initializer).length > 1 || holdsLiteral(node.initializer))) ? [node.initializer] : [];
-		const async = fn && node.modifiers?.some(item => item.kind === ts.SyntaxKind.AsyncKeyword);
+		const async = fn && isAsync(node);
 		const literal = values.some(value => alternatives(value).some(isFresh)), settles = async && !literal && returns(node);
 		if (!literal && !settles) return;
 		const result = fn ? checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(node)) :
