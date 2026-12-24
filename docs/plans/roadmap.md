@@ -75,6 +75,23 @@ others.
 NG4 and NG8 share cases, and NG8 has the stricter limits. The values include the
 [await path in internal RAM](changes.md#the-ready-await-path-in-internal-ram-2026-12-23).
 
+### Async functions run like ordinary functions (user, 2026-12-23)
+
+The user set two rules after the last stage:
+
+1. An async function runs like an ordinary function wherever it does not wait. Only a
+   real `await` may cost time.
+2. An `await`, and the code around it, costs the same inside and outside of a `try`
+   block.
+
+Both are implemented
+([record](changes.md#async-functions-at-the-speed-of-ordinary-functions-2026-12-23)).
+They apply to every later optimization as well. `tests/async-parity.test.mjs` writes
+the same body in several forms and compares the bytecode of the loops, and
+`tests/async-parity-aot.test.mjs` compares the results and the native loops. The
+control `async-parity` of the board kit measures the forms on the device. Do not skip
+a pass because a function is async or has a handler.
+
 ### Measured status after session 81 (2026-12-21 UTC)
 
 Use the [paired measurements](native-integration-results.md#private-insertions-and-json-fields)

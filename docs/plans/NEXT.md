@@ -66,10 +66,13 @@ What is left:
 1. The untyped mode of the Rust crates (`machine_numbers`) serves only unit tests and
    the raw IR API. Release code treats it as always true.
 2. D7 is evaluated and stays off. Almost no copies are left for it to remove.
-3. The [missed cycle limits](changes.md#final-es3c28p-session-2026-12-23). Most are first
+3. Calls of ordinary functions. A call that writes a variable of its module or a field
+   of an object without direct fields costs 1,250 to 1,520 cycles, because it makes a
+   managed frame. This is now the largest distance to C in ordinary code.
+4. The [missed cycle limits](changes.md#final-es3c28p-session-2026-12-23). Most are first
    uses that read cold code from flash. The user accepts them when the case is faster
    than before.
-4. The known gaps below.
+5. The known gaps below.
 
 ## Known gaps
 
@@ -97,7 +100,13 @@ None of these blocks a stage. Each is a task of its own.
   Promises use the general form in the whole program. An uncaught error of an async
   function is reported without its source position. A called async function that
   contains an `await` always gets a frame of its own, even on a path that never
-  reaches the `await`.
+  reaches the `await`. An `await` that really waits visits each register of its
+  function, about 14 instructions for an empty one. `Promise.all`, `race` and
+  `allSettled` over calls that return only literals need a written result type.
+- **Number types.** A class field without a type that gets values of two number types
+  stops the program with "typed violation". `[x, 300]` with `x: u8 | bigint` stores
+  the 300 as `u8`. A generic call with a union that a test narrowed to `bigint` can
+  give a wrong number type.
 - **Not measured on the board.** The Wi-Fi build without SoftAP and the separate
   effect of hardware loops, which stay off by default.
 
