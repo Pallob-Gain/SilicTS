@@ -1179,6 +1179,13 @@ code behind it. A call can fail only if an error can leave its target. This runs
 before the first removal of dead code, so the function then compiles like one
 without `try`.
 
+A `finally` block of at most 64 instructions gets a copy for each way out of its
+`try` block: the normal end, an error, `return`, and each `break` or `continue`. All
+copies together have at most 192 instructions. No state then tells the ways apart,
+and the value of a `return` keeps its type. A larger block, one that itself jumps to
+an enclosing loop, and one in a generator are shared. The function then stores a
+number for the way out, and a returned value needs a general register.
+
 [tests/async-parity.test.mjs](../../tests/async-parity.test.mjs) compiles each case
 also with the body of every function in a `try` block that passes the error on. The
 loops must then contain the same operations. The native test compares the calls of

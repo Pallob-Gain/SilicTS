@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
-import { cases, paritySource, protect } from './async-parity-fixtures.mjs';
+import { cases, finish, paritySource, protect } from './async-parity-fixtures.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
 // The expected values come from Node.
@@ -37,8 +37,8 @@ for (const [title, form] of [['ordinary functions', 'plain'], ['async functions 
 	let plain;
 	test(`${title} give the values of Node`, { timeout: 420000 }, t =>
 		compareTyped(t, paritySource(form), expected, ir => { plain = helpers(paritySource(form), ir); }));
-	test(`${title} give the same values in try blocks and call the same helpers`, { timeout: 420000 }, t => {
-		const source = protect(paritySource(form));
+	for (const [block, guard] of [['try blocks', protect], ['try blocks with a finally block', finish]]) test(`${title} give the same values in ${block} and call the same helpers`, { timeout: 420000 }, t => {
+		const source = guard(paritySource(form));
 		return compareTyped(t, source, expected, ir => {
 			const guarded = helpers(source, ir);
 			for (const name of Object.keys(cases).flatMap(name => [name, ...cases[name].also ?? []])) {

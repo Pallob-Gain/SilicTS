@@ -47,6 +47,38 @@ ${report(['keep(3)', 'keep(30)', 'nest()', 'stop(20)'])}`, [
 	assert.ok(ir.match(/^catch_\d+_\d+\.i:/gm)?.length >= 2);
 }));
 
+test('a loop outside of a try block keeps its integer version beside a loop with one', { timeout: 420000 }, t => compareTyped(t, `
+let ticks: i32 = 0;
+function tick(a: f64): f64 { if (++ticks % 7 === 0) throw new Error('t' + a); return a; }
+function outside(n: f64, m: f64): f64 {
+	let r: f64 = 0.5;
+	for (let i: f64 = 0; i < n; i++) { let s: f64 = 0; for (let j: f64 = 0; j < m; j++) s += j * 3; try { r = r * 0.5 + tick(s); } catch (e) { r = 1; } }
+	return r;
+}
+function two(n: f64, m: f64): f64 {
+	let r: f64 = 0;
+	for (let i: f64 = 0; i < n; i++) { try { tick(i + 0); tick(i + 1); tick(i + 2); tick(i + 3); r = i; } catch (e) { r = 1; } }
+	for (let i: f64 = 0; i < m; i++) { r = i * 3; tick(i + 0); tick(i + 1); tick(i + 2); }
+	return r;
+}
+console.log(outside(6, 10), outside(5, 20)); ticks = 0; console.log(outside(5, 9));
+try { console.log(two(6, 10)); } catch (e) { console.log(e.message); }
+for (let m: f64 = 0; m < 4; m++) { ticks = 0; try { console.log(two(6, m), ticks); } catch (e) { console.log(e.message, ticks); } }`, [
+	'265.7890625 1068.8125',
+	'209.265625',
+	't2',
+	'1 21',
+	'0 24',
+	'3 27',
+	't2 28',
+], ir => {
+	// The outer loop of `outside` calculates in floats, and both loops of
+	// `two` together exceed the size of all copies in one function.
+	// Neither has a copy with a handler. The third loop is the last one above.
+	assert.equal(ir.match(/^ng1_pre_\d+:/gm)?.length, 3);
+	assert.doesNotMatch(ir, /^catch_\d+_\d+\.i:/m);
+}));
+
 test('expanded methods keep their own handlers and the order of effects', { timeout: 420000 }, t => compareTyped(t, `
 const log: string[] = [];
 class Meter {
@@ -70,6 +102,63 @@ console.log(run(9), meter.sum, meter.last, log.join(' ')); log.length = 0;
 wait(9).then(all => console.log(all, meter.sum, meter.last, log.join(' ')));`, [
 	'185 40 9 out c2 g3 g3 g7 out c7',
 	'470 52 9 l1 l4 l7 late l7',
+], () => {}));
+
+test('copies of a finally block keep the order of all effects', { timeout: 420000 }, t => compareTyped(t, `
+const log: string[] = [];
+let count: i32 = 0;
+function check(value: i32, bad: i32): i32 { if (value === bad) throw new Error('e' + value); return value; }
+function ways(n: i32, bad: i32): string {
+	let all: i32 = 0;
+	outer: for (let i: i32 = 0; i < n; i++) {
+		try {
+			for (let j: i32 = 0; j < 4; j++) {
+				try {
+					if (j === 1) continue;
+					if (i === 3) break;
+					if (i === 5) continue outer;
+					if (i === 6) return 'early ' + all;
+					all += check(i * 4 + j, bad);
+				} finally { let steps: i32 = 0; while (steps < j) steps++; all += steps; count++; }
+			}
+			try { all += check(i, bad - 7); } catch (error) { log.push('in ' + error.message); if (i === 2) throw error; } finally { try { check(i, 4); } catch (error) { log.push('f ' + error.message); } }
+		} catch (error) { log.push('out ' + error.message); all += 1000; } finally { all += 100; count += 10; }
+	}
+	return 'end ' + all;
+}
+function replace(kind: i32): i32 { for (;;) { try { if (kind === 0) throw new Error('lost'); return kind; } finally { if (kind < 2) break; } } return -1; }
+async function later(n: i32, bad: i32): Promise<string> {
+	let all: i32 = 0;
+	for (let i: i32 = 0; i < n; i++) {
+		try { all += await check(i, bad); if (i === 4) return 'early ' + all; } catch (error) { await null; log.push(error.message); } finally { await null; all += 10; count++; }
+	}
+	return 'end ' + all;
+}
+for (let k: i32 = 0; k < 12; k++) console.log(ways(k, k + 3), count);
+console.log(log.join(' ')); log.length = 0;
+console.log(replace(0), replace(1), replace(2), replace(3));
+for (let k: i32 = 0; k < 7; k++) console.log(await later(k, k - 3), count, log.join(' '));`, [
+	'end 0 0',
+	'end 111 14',
+	'end 235 42',
+	'end 1355 83',
+	'end 1467 136',
+	'end 1600 200',
+	'end 1736 278',
+	'early 1709 366',
+	'early 1721 455',
+	'early 738 544',
+	'early 738 633',
+	'early 738 722',
+	'out e6 in e0 out e7 in e1 out e8 f e4 in e2 out e2 f e4 out e10 in e3 f e4 out e11 in e4 f e4 f e4 f e4 f e4',
+	'-1 -1 2 3',
+	'end 0 722 ',
+	'end 10 723 ',
+	'end 21 725 ',
+	'end 33 728 e0',
+	'end 45 732 e0 e1',
+	'early 48 737 e0 e1 e2',
+	'early 47 742 e0 e1 e2 e3',
 ], () => {}));
 
 test('lists, tables and records keep their direct access around an error', { timeout: 420000 }, t => compareTyped(t, `

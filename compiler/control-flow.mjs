@@ -624,7 +624,7 @@ export class ControlFlowLanguage {
 				if(indexing!==undefined){const close=fn.emit(OP.JUMP_FALSE,indexing);skip=fn.emit(OP.JUMP);fn.patch(close);}
 				protocol.close(fn,record,frame,node);
 				if(skip!==undefined)fn.patch(skip);
-			});
+			},{abrupt:true});
 		}else body();
 		fn.loops.pop();
 		for (const jump of loop.continues) fn.patch(jump);

@@ -163,12 +163,17 @@ const fails = node => ts.isCallExpression(node) || ts.isNewExpression(node) || t
  * The same program with the body of each function in a `try` block that passes
  * the error on. A method that only calculates has nothing to catch.
  */
-export function protect(source) {
+export const protect = source => enclose(source, '} catch (caught) { throw caught; } ');
+
+/** The same program with the body of each function before a `finally` block. */
+export const finish = source => enclose(source, '} finally { let left: i32 = 0; left++; } ');
+
+function enclose(source, end) {
 	const file = ts.createSourceFile('parity.ts', source, ts.ScriptTarget.Latest, true), edits = [];
 	(function visit(node) {
 		if (ts.isFunctionLike(node) && node.body && ts.isBlock(node.body) && node.body.statements.length && !ts.isConstructorDeclaration(node) &&
 			!(ts.isMethodDeclaration(node) && !fails(node.body)))
-			edits.push([node.body.getStart() + 1, ' try {'], [node.body.end - 1, '} catch (caught) { throw caught; } ']);
+			edits.push([node.body.getStart() + 1, ' try {'], [node.body.end - 1, end]);
 		ts.forEachChild(node, visit);
 	})(file);
 	return edits.sort(([a], [b]) => b - a).reduce((text, [at, insert]) => text.slice(0, at) + insert + text.slice(at), source);

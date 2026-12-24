@@ -323,9 +323,9 @@ console.log('after', after.id);
 			// may share storage. The visible Promise escapes to an observer.
 			assert.deepEqual(privateFlags('immediateWord'), [true, true]);
 			assert.deepEqual(privateFlags('sample'), [true, true, false, true]);
-			// The caller has a catch handler, while the relay's own immediate
-			// await may use a private handoff and must forward the rejection.
-			assert.deepEqual(privateFlags('relay'), [false]);
+			// The handler of the caller receives the rejection at the await,
+			// so the call in the try block uses a private handoff as well.
+			assert.deepEqual(privateFlags('relay'), [true]);
 			assert.deepEqual(privateFlags('rejectChild'), [true]);
 		});
 	});

@@ -215,7 +215,7 @@ test('private factory state and projected ranges omit iterator allocation only f
 	const projected = ops('projected');
 	assert.ok(!projected.includes(OP.GENERATOR_CALL) && !projected.includes(OP.GENERATOR_RESUME));
 	assert.ok(!projected.includes(OP.PROMISE_OP) && !projected.includes(OP.INVOKE_METHOD));
-	assert.equal(projected.filter(op => op === OP.AWAIT).length, 20, 'two turns each on next and close for five loops');
+	assert.equal(projected.filter(op => op === OP.AWAIT).length, 16, 'two turns on next for five loops and on close for the three that can end early');
 	const retained = ops('retain');
 	assert.ok(retained.includes(OP.GENERATOR_CALL), 'effectful generator must keep its activation');
 	assert.ok(retained.includes(OP.INVOKE_METHOD), 'effectful and escaping iterators keep actual methods');

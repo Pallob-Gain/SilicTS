@@ -42,6 +42,26 @@ test('a handler stays while any call in its range can fail', () => {
 	assert.equal(count(build("try { if (value > 7) throw new Error('large'); return value; } finally { console.log('done'); }"), OP.LOG), 1);
 });
 
+test('each way out of a try block has its own copy of a small finally block', () => {
+	const helper = "let count: i32 = 0; const list: i32[] = [1, 2, 3, 4]; function check(value: i32): i32 { if (value > 7) throw new Error('large'); return value; }";
+	const build = (body, word = '') => program(`${helper} ${word}function run(n: i32)${word ? '' : ': i32'} { ${body} }
+		${word ? 'run(9).then(value => console.log(value, count));' : 'console.log(run(9), run(2), count);'}`)('run');
+	const pay = code => [count(code, OP.EQ), count(code, OP.BOX), count(code, OP.THROW)];
+	const loop = 'let sum = 0; for (let i = 0; i < n; i++) sum += list[i & 3];';
+	// The value of a return keeps its type, and no tag selects the way out.
+	const plain = build(`${loop} count++; return sum;`), guarded = build(`${loop.replace('for', 'try { for')} return sum; } finally { count++; }`);
+	assert.deepEqual(pay(guarded), [0, 0, 0]);
+	assert.ok(guarded.length <= plain.length + 1, `${guarded.length} and ${plain.length}`);
+	assert.deepEqual(pay(build('for (let i = 0; i < n; i++) { try { if (list[i & 3] > 3) return i; if (i === 5) break; if (i === 1) continue; } finally { count++; } } return -1;')), [0, 0, 0]);
+	assert.deepEqual(pay(build('let sum = 0; for (let i = 0; i < n; i++) { try { sum += check(i); } finally { count++; } } return sum;')), [0, 0, 1]);
+	assert.deepEqual(pay(build('let sum = 0; for (let i = 0; i < n; i++) { try { sum += await list[i & 3]; } finally { count++; } } return sum;', 'async ')).slice(0, 2), [0, 0]);
+	// A large block, or one that leaves by itself, stays shared.
+	const large = Array.from({ length: 40 }, (_, i) => `count = count * 3 + ${i};`).join(' ');
+	const shared = build(`try { return check(n); } finally { ${large} }`);
+	assert.equal(count(shared, OP.CELL_SET), 40);
+	assert.ok(count(shared, OP.EQ) > 0);
+});
+
 test('a function has no return after its last statement ended it', () => {
 	const returns = body => count(program(`function pick(a: i32, b: i32): i32 { ${body} } console.log(pick(1, 2), pick(4, 3));`)('pick'), OP.RETURN);
 	assert.equal(returns('if (a < b) return a; else return b;'), 2);

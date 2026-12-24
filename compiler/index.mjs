@@ -2398,15 +2398,20 @@ class FunctionCompiler {
 		// loop enclosed by a try must not prematurely run that try's finally.
 		const depth = kind === 'continues' ? loop.continueFinalizerDepth ?? loop.finalizerDepth : loop.finalizerDepth;
 		const frame = this.finalizers.length > depth ? this.finalizers.at(-1) : undefined;
-		if (value !== undefined) this.emit(OP.MOVE, frame ? frame.value : loop.returned, value);
-		if (!frame) { loop[kind].push(this.emit(OP.JUMP)); return; }
-		let completion = frame.jumps.get(loop[kind]);
-		if (!completion) {
-			completion = { tag: 3 + frame.jumps.size, loop, kind };
-			frame.jumps.set(loop[kind], completion);
+		if (!frame) {
+			if (value !== undefined) this.emit(OP.MOVE, loop.returned, value);
+			loop[kind].push(this.emit(OP.JUMP)); return;
 		}
-		this.emit(OP.CONST, frame.kind, this.compiler.constant(completion.tag));
-		frame.exits.push(this.emit(OP.JUMP));
+		this.leaveBody(frame, loop[kind], 3 + frame.exits.size, value, value => this.loopJump(loop, kind, value));
+	}
+	// Go to the cleanup of a protected body. `finish` leaves it afterwards.
+	leaveBody(frame, key, tag, value, finish) {
+		let exit = frame.exits.get(key);
+		if (!exit) frame.exits.set(key, exit = { tag, finish, jumps: [], moves: [] });
+		// Snapshot the value before cleanup can modify locals or state.
+		if (value !== undefined) exit.moves.push(this.emit(OP.MOVE, exit.value ??= this.register(this.sourceNode), value));
+		this.emit(OP.CONST, frame.kind, this.compiler.constant(exit.tag));
+		exit.jumps.push(this.emit(OP.JUMP));
 	}
 	iterationBindings(initializer) {
 		if (!initializer || !ts.isVariableDeclarationList(initializer) || !(initializer.flags & ts.NodeFlags.Let)) return;
@@ -2480,21 +2485,24 @@ class FunctionCompiler {
 		value = this.compiler.primitiveLanguage.convert(this, value, this.primitiveReturnKind, this.primitiveReturnNode ?? this.compiler.sourceFile);
 		const frame = this.finalizers.at(-1);
 		if (!frame) { this.emit(OP.RETURN, value); return; }
-		// Snapshot the value before cleanup can modify locals or state.
-		this.emit(OP.MOVE, frame.value, value);
-		this.emit(OP.CONST, frame.kind, this.compiler.constant(2));
-		frame.exits.push(this.emit(OP.JUMP));
+		this.leaveBody(frame, 'return', 2, value, value => this.returnValue(value));
 	}
 	tryFinally(node) {
 		this.finallyRegion(node, () => {
 			if (node.catchClause) this.tryCatch(node);
 			else this.block(node.tryBlock);
-		}, () => this.block(node.finallyBlock));
+		}, () => this.block(node.finallyBlock), { copied: true });
 	}
-	finallyRegion(node, body, cleanup) {
+	/**
+	 * Run `cleanup` on every way out of `body`. With `abrupt`, it does nothing
+	 * after a normal end. With `copied`, it does not read the tag. Then a small
+	 * one gets a copy for each way out, so no state is kept and a returned
+	 * value keeps its type.
+	 */
+	finallyRegion(node, body, cleanup, { abrupt = false, copied = false } = {}) {
 		// Completion tags: 0 = normal, 1 = throw, 2 = return, 3+ = loop exits.
 		// Initialize both registers on every entry, before any exception edge.
-		const frame = { kind: this.loadConstant(0, node), value: this.loadConstant(null, node), exits: [], jumps: new Map() };
+		const frame = { kind: this.loadConstant(0, node), value: this.loadConstant(null, node), exits: new Map() };
 		const handler = this.beginHandler(node, frame.value);
 		this.finalizers.push(frame);
 		body(frame);
@@ -2504,31 +2512,70 @@ class FunctionCompiler {
 		this.tryDepth--;
 		handler.catchPC = this.instructions.length;
 		this.emit(OP.CONST, frame.kind, this.compiler.constant(1));
-		if (done !== undefined) this.patch(done);
-		for (const exit of frame.exits) this.patch(exit);
-		// One shared cleanup body, outside its own handlers and lexical scopes.
+		const start = this.instructions.length, exits = [...frame.exits.values()];
+		// The cleanup body lies outside its own handlers and lexical scopes.
 		// Its abrupt completions target only the enclosing handlers/finalizers.
 		cleanup(frame);
+		const copies = copied && this.copyable(start, exits.length + Number(done !== undefined));
+		if (copies) {
+			// No code reads the tag. The handler writes the error before its use.
+			(this.idleRegisters ??= new Set()).add(frame.kind).add(frame.value);
+			if (this.live()) this.emit(OP.THROW, frame.value);
+			for (const { jumps, value, finish } of exits) {
+				for (const jump of jumps) this.patch(jump);
+				copies();
+				if (this.live()) finish(value);
+			}
+			if (done !== undefined) { this.patch(done); copies(); }
+			return;
+		}
+		for (const { jumps, moves } of exits) {
+			for (const jump of jumps) this.instructions[jump][3] = start;
+			for (const move of moves) this.instructions[move][1] = frame.value;
+		}
+		if (done !== undefined && !abrupt) this.instructions[done][3] = start;
 		const isThrow = this.register(node);
 		this.emit(OP.EQ, isThrow, frame.kind, this.loadConstant(1, node));
 		const notThrown = this.emit(OP.JUMP_FALSE, isThrow);
 		this.emit(OP.THROW, frame.value);
 		this.patch(notThrown);
-		// Inside an array callback a return is one of the loop exits below.
-		if (!this.inlineBodies?.length) {
-			const isReturn = this.register(node);
-			this.emit(OP.EQ, isReturn, frame.kind, this.loadConstant(2, node));
-			const normal = this.emit(OP.JUMP_FALSE, isReturn);
-			this.returnValue(frame.value);
-			this.patch(normal);
-		}
-		for (const { tag, loop, kind } of frame.jumps.values()) {
+		for (const { tag, value, finish } of exits) {
 			const matches = this.register(node);
 			this.emit(OP.EQ, matches, frame.kind, this.loadConstant(tag, node));
 			const next = this.emit(OP.JUMP_FALSE, matches);
-			this.loopJump(loop, kind, loop.returned === undefined ? undefined : frame.value);
+			finish(value === undefined ? undefined : frame.value);
 			this.patch(next);
 		}
+		if (done !== undefined && abrupt) this.patch(done);
+	}
+	/** A function that repeats the code from `start` on, or undefined if `count` copies are too large. */
+	copyable(start, count) {
+		const end = this.instructions.length, size = end - start, { compiler } = this;
+		const handlers = compiler.handlers.filter(handler => handler.function === this.id && handler.start >= start);
+		if (this.generator || size > 64 || size * count > 192 || compiler.handlers.length + handlers.length * count > 4096) return;
+		// A jump out of the cleanup has no target yet.
+		if (this.instructions.slice(start).some(([op, , , target]) => (op === OP.JUMP || op === OP.JUMP_FALSE) && target < start)) return;
+		const code = this.instructions.slice(start), reads = (this.scalarReads ?? []).filter(({ pc }) => pc >= start);
+		const implicit = (this.implicitReturns ?? []).filter(pc => pc >= start);
+		const positions = compiler.sourceMap?.positions.get(this.id), places = positions?.filter(({ pc }) => pc >= start);
+		return () => {
+			const shift = this.instructions.length - start;
+			if (start + shift + size > 65536) this.fail(compiler.sourceFile, 'Function exceeds 65536 instructions');
+			const copied = code.map(instruction => {
+				const next = [...instruction];
+				if (next[0] === OP.JUMP || next[0] === OP.JUMP_FALSE) next[3] += shift;
+				if (this.inlineArgumentChecks?.has(instruction)) this.inlineArgumentChecks.add(next);
+				const table = compiler.switchTableLoads?.get(instruction);
+				if (table !== undefined) compiler.switchTableLoads.set(next, table);
+				return next;
+			});
+			this.instructions.push(...copied);
+			for (const { pc, op, ...read } of reads) this.scalarReads.push({ ...read, pc: pc + shift, op: copied[code.indexOf(op)] });
+			for (const pc of implicit) this.implicitReturns.push(pc + shift);
+			for (const place of places ?? []) positions.push({ ...place, pc: place.pc + shift });
+			for (const handler of handlers)
+				compiler.handlers.push({ ...handler, start: handler.start + shift, end: handler.end + shift, catchPC: handler.catchPC + shift });
+		};
 	}
 	statement(node) {
 		const previous=this.sourceNode;this.sourceNode=node;

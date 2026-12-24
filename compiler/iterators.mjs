@@ -627,7 +627,7 @@ export class IteratorLanguage {
 			return this.compiler.collectionLanguage.iterate(fn,record.iterator,node,body);
 		const start=fn.instructions.length,step=this.next(fn,record,node),enter=fn.emit(OP.JUMP_FALSE,step.done),exit=fn.emit(OP.JUMP);fn.patch(enter);
 		if(record.builtin)body(this.value(fn,step,node));
-		else {fn.finallyRegion(node,()=>body(this.value(fn,step,node)),frame=>this.close(fn,record,frame,node));}
+		else {fn.finallyRegion(node,()=>body(this.value(fn,step,node)),frame=>this.close(fn,record,frame,node),{abrupt:true});}
 		fn.emit(OP.JUMP,0,0,start);fn.patch(exit);
 	}
 	destructure(fn,source,node,body){
