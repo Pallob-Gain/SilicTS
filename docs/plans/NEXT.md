@@ -87,8 +87,7 @@ None of these blocks a stage. Each is a task of its own.
 - **Slower paths.** A class with `#private` members, or with a constructor that
   does more than set fields, uses the ordinary property access. Each `new` with
   direct fields repeats the construction inline, about 1 KB of package per site
-  for a large class. A field that methods write and nothing reads puts all fields of
-  its class on the ordinary path. A call of a function that writes a variable of its
+  for a large class. A call of a function that writes a variable of its
   module costs about 1,500 cycles. An optional getter read with a default inside a
   `try` block, and a loop in a `finally` block that `continue` or `break` also
   leaves, can take the slower path.

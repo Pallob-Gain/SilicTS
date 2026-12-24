@@ -172,3 +172,17 @@ test('a class keeps fixed slots across modules', () => {
 	// A namespace object can carry the class to an unknown construction.
 	assert(!fixed(`import { Sampler } from './sampler'; import * as all from './sampler'; ${sampling} console.log(new all.Sampler(2).limit);`));
 });
+
+test('a field that a method writes and nothing reads does not slow down its class', () => {
+	const run = (members, body, use = 'console.log(run(unit, 3));') => {
+		const fn = compile(`class Unit { a: i32 = 1; b: i32 = 2; ${members} } function run(q: Unit, k: i32): i32 { ${body} } const unit = new Unit(); ${use}`)('run');
+		return [count(fn, OP.FIELD_GET), count(fn, OP.FIELD_SET), count(fn, OP.VALUE_OP)];
+	};
+	assert.deepEqual(run('busy: boolean = false;', 'q.busy = true; q.a = q.a + k & 255; q.busy = false; return q.a;'), [2, 3, 0]);
+	assert.deepEqual(run('last: i32 = 0; count: i32 = 0;', 'q.last = k; q.count++; return q.b;')[2], 0);
+	assert.deepEqual(run('last: i32 = 0; mark(k: i32): void { this.last = k; }', 'q.mark(k); return q.b;')[2], 0);
+	// A field that only the constructor writes is still left out. The first value is the prototype.
+	const layout = members => compile(`class Unit { a: i32 = 1; ${members} } function run(q: Unit): i32 { q.a++; return q.a; } console.log(run(new Unit(4)), run(new Unit(5)));`)('startup')
+		.code.filter(([op]) => op === OP.STRUCT_NEW).map(([, , , window]) => window >>> 16);
+	assert.deepEqual(layout('size: i32; constructor(size: i32) { this.size = size; }'), [2, 2]);
+});

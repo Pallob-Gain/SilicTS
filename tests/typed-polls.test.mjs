@@ -17,6 +17,7 @@ function program(...functions) {
 		packageVersion: 40, machine: true, handlers: [], sourceMap: new SourceMapCollector(),
 		functions: functions.map((instructions, id) => ({ id, instructions })),
 		fail(_, message) { throw new Error(message); },
+		full(_, message) { throw new Error(message); },
 	};
 }
 

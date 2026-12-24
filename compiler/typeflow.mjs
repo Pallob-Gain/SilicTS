@@ -883,9 +883,14 @@ class TypeFlow {
 		if (ctx?.owner) this.owner(ctx.owner).effects.writes.add(name);
 		if (numericName(name)) this.escape(value);
 		else this.flow(value, this.field(name));
+		// A constructor can skip the store of a field that nothing reads.
+		const late = site && !ts.isConstructorDeclaration(ts.findAncestor(site, ts.isFunctionLike) ?? site);
 		this.watch(receiver, target => {
-			if (target.kind === KIND.INSTANCE) this.instanceSet(this.classInfo(target.node), name, value, ctx);
-			else if (target.kind === KIND.CONSTRUCTOR) this.staticSet(this.classInfo(target.node), name, value, ctx);
+			if (target.kind === KIND.INSTANCE) {
+				const cls = this.classInfo(target.node);
+				this.instanceSet(cls, name, value, ctx);
+				if (late) this.markFields(cls, name, false, 'late');
+			} else if (target.kind === KIND.CONSTRUCTOR) this.staticSet(this.classInfo(target.node), name, value, ctx);
 			else if (target.kind === KIND.OBJECT) this.objectName(this.objectState(target.node), name);
 			else if (target.kind !== KIND.PRIMITIVE) this.escape(value);
 		});
@@ -1870,6 +1875,8 @@ class TypeFlow {
 		// removed field must not uncover an inherited accessor either.
 		if (any || (modes.has('get') && (modes.has('set') || !this.shadowedField(cls, member)))) return false;
 		if (member.initializer && !this.pureExpression(member.initializer)) return false;
+		// Any other store would add the field again, as an ordinary property.
+		if (modes.has('late')) return false;
 		const name = this.memberName(member.name);
 		if (name === undefined || IMPLICIT_MEMBER_NAMES.has(name)) return false;
 		const statics = isStatic(member);
