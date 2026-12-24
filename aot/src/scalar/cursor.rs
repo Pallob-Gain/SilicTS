@@ -19,7 +19,7 @@ pub(super) fn plan(
     f: &Function, analysis: &Analysis, sites: &[Option<usize>], enabled: bool,
 ) -> BTreeMap<usize, Projection> {
     let mut steps = BTreeMap::new();
-    if !enabled || f.pauses() || !f.handlers.is_empty()
+    if !enabled || f.is_generator || !f.handlers.is_empty()
         || f.verified_tags.is_empty() || f.blocks.iter().any(|b| b.catch.is_some()) {
         return steps;
     }
@@ -97,6 +97,8 @@ fn same_window(f: &Function, start: usize, window: usize, owner: usize) -> bool 
         if at == 0 || parents[at].is_empty() || released { return false; }
         for &pc in &parents[at] {
             let op = f.blocks[pc].operation;
+            // It empties whichever of the two no continuation reads.
+            if matches!(op, Operation::Value { opcode: 42, .. }) { return false; }
             if let Operation::Value { opcode: 3, a, b, c: 0 } = op {
                 if (a, b) == (window, owner) || (a, b) == (owner, window) { continue; }
             }

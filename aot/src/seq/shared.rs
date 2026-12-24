@@ -265,7 +265,7 @@ impl<'a> Plan<'a> {
             let pc = block.pc;
             if let Some(to) = target(block.operation) { joins[to] = true; }
             if !analysis.pure[pc] {
-                reads(block.operation, |r| managed[r].push(pc));
+                function.frame_reads(pc, |r| managed[r].push(pc));
             }
             for r in writes(block.operation).into_iter().flatten() {
                 let pure = analysis.pure[pc] && analysis.omitted[pc].is_none();
@@ -348,6 +348,8 @@ impl<'a> Plan<'a> {
             V { opcode: 84, c, .. } if c >> 16 == 1 => self.pushes && self.analysis.kinds[(c & 0xffff) - 1].native(),
             V { opcode: 54, b: 37 | 47..=55 | 57, c, .. } => self.analysis.kinds[(c & 0xffff) + 2].native(),
             V { opcode: 54, b: 27, .. } => true,
+            // It writes back whatever a continuation reads.
+            V { opcode: 42, .. } => true,
             V { opcode: 60, .. } => self.conversion(pc).is_some(),
             V { opcode: 54, a, b, c } => (58..=77).contains(&b)
                 && machine_read_kind(54, b, c) == Some(self.analysis.kinds[a]),
@@ -568,7 +570,7 @@ impl<'a> Plan<'a> {
 
     fn read(&self, register: usize) -> bool {
         let mut found = false;
-        for block in &self.function.blocks { reads(block.operation, |r| found |= r == register); }
+        for block in &self.function.blocks { self.function.frame_reads(block.pc, |r| found |= r == register); }
         found
     }
 
@@ -577,12 +579,14 @@ impl<'a> Plan<'a> {
         matches!(operation, Operation::Value { opcode: 84, b, c, .. } if c != 0 && self.made.distinct(b, owner))
     }
 
-    /// PCs before which a window on this owner must be closed.
+    /// PCs before which a window on this owner must be closed. An AWAIT can
+    /// drop the owner, and another job can run before the body continues.
     fn closing(&self, owner: usize, class: Class, stores: &BTreeSet<usize>) -> BTreeSet<usize> {
         let mut result = BTreeSet::new();
         for block in &self.function.blocks {
             let pc = block.pc;
-            if writes(block.operation).contains(&Some(owner)) || self.moved(pc, owner) || self.released(pc, owner)
+            if matches!(block.operation, Operation::Value { opcode: 42, .. })
+                || writes(block.operation).contains(&Some(owner)) || self.moved(pc, owner) || self.released(pc, owner)
                 || class.list() && !self.analysis.pure[pc] && !stores.contains(&pc)
                     && !keeps_lists(block.operation) && !self.resizes_another(block.operation, owner)
             {
@@ -612,7 +616,7 @@ impl Windows {
         program: &Program, function: &Function, analysis: &Analysis, taken: impl Fn(usize) -> bool,
     ) -> Self {
         let mut result = Self::default();
-        if !function.bindings.machine_numbers || analysis.suspends || !eligible(function) { return result; }
+        if !function.bindings.machine_numbers || !eligible(function) { return result; }
         let taken = (0..function.blocks.len()).map(taken).collect();
         let plan = Plan::new(program, function, analysis, taken);
         let mut found: BTreeMap<usize, Candidate> = (0..function.blocks.len())

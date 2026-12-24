@@ -24,7 +24,7 @@ pub(super) fn plan(
     produces: impl Fn(usize, u8, usize, usize) -> bool,
 ) -> BTreeMap<usize, Read> {
     let mut result = BTreeMap::new();
-    if !enabled || f.verified_tags.is_empty() || f.pauses()
+    if !enabled || f.verified_tags.is_empty() || f.is_generator
         || !f.handlers.is_empty() || f.registers > 256
     {
         return result;
@@ -44,13 +44,14 @@ pub(super) fn plan(
         }
         let pc = block.pc;
         crate::values::successors(f, pc, |next| {
-            if next != pc + 1 { entry[next] = next; }
+            // The body also resumes after an AWAIT.
+            if next != pc + 1 || matches!(block.operation, Operation::Value { opcode: 42, .. }) { entry[next] = next; }
         });
         for reg in crate::values::writes(block.operation).into_iter().flatten() {
             definitions[reg] = definitions[reg].saturating_add(1);
             writer[reg] = pc;
         }
-        crate::values::reads(block.operation, |reg| {
+        f.frame_reads(pc, |reg| {
             uses[reg] = uses[reg].saturating_add(1);
             private[reg] &= a.pure[pc] && matches!(block.operation,
                 Operation::Value { opcode: 0..=13 | 60 | 68 | 70, .. }

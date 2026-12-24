@@ -1398,7 +1398,7 @@ fn infer_values(
             // A parameter that is only copied, usually into the arguments of
             // another call, has no arithmetic either. One native load replaces
             // a runtime copy per use.
-            Some(kind) if candidate == Kind::Bottom && kind.native() && !function.pauses()
+            Some(kind) if candidate == Kind::Bottom && kind.native() && !function.is_generator
                 && function.blocks.iter().enumerate().any(|(pc, block)| {
                     matches!(block.operation, Operation::Value { opcode: 3, b, .. } if b == register)
                         && values.read(pc, register) == values.entry(register)
@@ -1773,7 +1773,7 @@ fn nonzero_constants(program: &Program, function: &Function) -> Vec<bool> {
         .map(|r| r < function.arity || live.needs(0, r))
         .collect();
     let typed = program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
-        && !function.pauses();
+        && !function.is_generator;
     let kind = |r| match verified_kind(function, r) {
         Some(Kind::Primitive(k @ 1..=8)) if typed => Some(k),
         _ => None,
@@ -1904,7 +1904,7 @@ fn comparison_ids(function: &Function, analysis: &Analysis) -> Vec<bool> {
             for reg in writes(op).into_iter().flatten() { ids[reg] = false; }
         }
         if !analysis.pure[block.pc] || !matches!(op, Operation::Value { opcode: 9..=11, .. }) {
-            crate::values::reads(op, |reg| ids[reg] = false);
+            function.frame_reads(block.pc, |reg| ids[reg] = false);
         }
     }
     ids
@@ -2375,7 +2375,7 @@ fn prune_dead_scalar_temporaries(
     deferred: &[bool],
     dirty_at: &mut [Vec<usize>],
 ) {
-    if function.pauses() || function.registers > 256 {
+    if function.is_generator || function.registers > 256 {
         return;
     }
     type Bits = [u64; 4];
@@ -2402,8 +2402,8 @@ fn prune_dead_scalar_temporaries(
         // Reuse the same operand roles as the definition webs. In particular
         // SEQ_SET consumes three registers, and SEQ_OP packs a one-based source in the low bits.
         if let Operation::Value { opcode, .. } = block.operation {
-            // Keep full materialization for suspension or a future opcode.
-            if !matches!(opcode, 0..=41 | 43..=61 | 67 | 68 | 70 | 72..=74 | 81..=84) {
+            // Keep full materialization for a future opcode.
+            if !matches!(opcode, 0..=61 | 67 | 68 | 70 | 72..=74 | 81..=84) {
                 return;
             }
         }
@@ -2481,20 +2481,20 @@ impl Analysis {
 
     /// Fixed typed code can keep an accumulator or loop counter in native
     /// storage across unrelated effects, including repeated checked reads.
-    /// Synchronous bodies can place writebacks at the actual managed
-    /// consumers. Suspended frames may only prune existing writeback sites.
+    /// The writebacks move to the actual managed consumers, and to every
+    /// AWAIT that needs the value afterwards. If that plan does not apply, a
+    /// body that suspends may still prune its existing writeback sites.
     pub(crate) fn keep_native_locals(&mut self, function: &Function) {
         if function.verified_tags.is_empty() || function.is_generator
             || (self.suspends && function.suspensions.is_empty())
         {
             return;
         }
-        // Startup and async functions without AWAIT still return through
-        // the async ABI. Their scalar locals never cross a resume boundary.
-        // Only use synchronous placement when the body and masks agree.
         let synchronous = !self.suspends && function.suspensions.is_empty();
         let mut eligible: Vec<_> = self.kinds.iter().enumerate()
             .map(|(reg, kind)| reg >= function.arity && kind.native()).collect();
+        // The locals whose present writebacks already cover every suspension.
+        let mut covered_by_plan = eligible.clone();
         for block in &function.blocks {
             let pc = block.pc;
             // A mixed result can continue in managed code at the next PC.
@@ -2532,7 +2532,7 @@ impl Analysis {
                         return;
                     }
                     for &reg in &self.dirty_at[pc] { covered[reg] = true; }
-                    for (keep, safe) in eligible.iter_mut().zip(covered) {
+                    for (keep, safe) in covered_by_plan.iter_mut().zip(covered) {
                         *keep &= safe;
                     }
                 } else if !matches!(opcode, 0..=41 | 43..=61 | 67 | 68 | 70 | 72..=74 | 81..=84) {
@@ -2545,14 +2545,14 @@ impl Analysis {
             }
             if !synchronous {
                 crate::values::reads(block.operation, |reg| {
-                    eligible[reg] &= self.dirty_at[pc].contains(&reg);
+                    covered_by_plan[reg] &= self.dirty_at[pc].contains(&reg);
                 });
             }
         }
-        if synchronous {
-            spills::refine(function, self, &eligible);
+        if spills::refine(function, self, &eligible) || synchronous {
             return;
         }
+        for (keep, safe) in eligible.iter_mut().zip(covered_by_plan) { *keep &= safe; }
         let mut last_read = vec![None; function.registers];
         for (pc, registers) in self.dirty_at.iter_mut().enumerate() {
             if registers.is_empty() {
@@ -2578,7 +2578,7 @@ impl Analysis {
         kernels: &[Option<Kernel>],
         properties: &[Option<uvm_runtime::aot::PropertyKernel>],
     ) -> Option<(Function, Self)> {
-        if function.verified_tags.is_empty() || function.pauses() || !function.handlers.is_empty()
+        if function.verified_tags.is_empty() || function.is_generator || !function.handlers.is_empty()
             || !function.blocks.iter().any(|b| matches!(b.operation, Operation::Value { opcode: 68, c: 48, .. }))
         {
             return None;
@@ -3819,7 +3819,7 @@ fn managed_join<'a>(
     native_uses: Option<&NativeUses>,
 ) -> Option<&'a [crate::ir::Block]> {
     let &(first, end) = analysis.groups.get(group + 1)?;
-    if !analysis.pure[first] || end - first > 4 || analysis.suspends {
+    if !analysis.pure[first] || end - first > 4 || function.is_generator {
         return None;
     }
     let expression = &function.blocks[first..end];
@@ -4180,7 +4180,7 @@ pub(super) fn emit(
     let scale_regions = (single && xtensa).then(|| scaling::regions(function));
     let arithmetic = arithmetic::plan(program, function);
     let sites = check_sites(function, analysis, kernels);
-    let mixed_reads = verified_fixed && !analysis.suspends && (0..function.blocks.len()).any(|pc| {
+    let mixed_reads = verified_fixed && !function.is_generator && (0..function.blocks.len()).any(|pc| {
         (analysis.property_reads[pc] || analysis.buffer_reads[pc])
             && !analysis.read_checks.contains_key(&(pc + 1)) && !analysis.optional_reads.contains_key(&pc)
     });
@@ -4220,7 +4220,7 @@ pub(super) fn emit(
     } else {
         seq::Loops::default()
     };
-    let ids = (single && !mixed_reads && !function.pauses() && analysis.optional_reads.is_empty())
+    let ids = (single && !mixed_reads && !function.is_generator && analysis.optional_reads.is_empty())
         .then(|| comparison_ids(function, analysis));
     let native_id = |reg: usize| ids.as_ref().is_some_and(|flags| flags[reg]);
     // A direct field store reads its native local, like scalar arithmetic.
@@ -4245,10 +4245,10 @@ pub(super) fn emit(
             for (pc, block) in function.blocks.iter().enumerate().filter(|_| analysis.native_strings) {
                 consumers[pc] |= matches!(strings::read(function, block.operation), Some(strings::Read::Unit { .. }));
             }
+            // An inline range test or window access reads the local as well.
+            for pc in byte_loops.consumers() { consumers[pc] = true; }
+            for (pc, store) in direct_stores.iter().enumerate() { consumers[pc] |= store; }
             if !analysis.suspends {
-                // An inline range test or window access reads the local as well.
-                for pc in byte_loops.consumers() { consumers[pc] = true; }
-                for (pc, store) in direct_stores.iter().enumerate() { consumers[pc] |= store; }
                 for (pc, native) in consumers.iter_mut().enumerate() { *native |= scalar_return(pc).is_some(); }
                 return NativeUses::new(function, &consumers);
             }
@@ -4260,6 +4260,9 @@ pub(super) fn emit(
                     // A cached field store after reentry can read its source
                     // from the native local even if it has no other uses.
                     consumers[block.pc] = analysis.kinds[a].native();
+                } else if checked::Checked::of(analysis, block.pc, block.operation).is_some() {
+                    // Its inline form takes the operands from their locals.
+                    consumers[block.pc] = true;
                 }
             }
             NativeUses::new(function, &consumers)
@@ -5768,7 +5771,7 @@ mod tests {
             if variant == 2 { f.suspensions.push(uvm_runtime::aot::SuspendMask { pc: 3, first: 0, dead: 0 }); }
             let mut dirty = dirty_boundaries(&f, &pure);
             prune_dead_scalar_temporaries(&f, &[Kind::Number; 3], &pure, &[], &mut dirty);
-            assert_eq!(dirty[3], if variant == 0 { vec![1, 2] } else { vec![0, 1, 2] });
+            assert_eq!(dirty[3], if variant == 1 { vec![0, 1, 2] } else { vec![1, 2] });
         }
     }
 
@@ -7164,6 +7167,12 @@ mod tests {
         bad.functions[0].is_async = true;
         assert!(proven(&bad));
         bad.functions[0].suspensions.push(uvm_runtime::aot::SuspendMask { pc: 1, first: 0, dead: 0 });
+        assert!(proven(&bad));
+        // An awaited value has no known range.
+        bad.functions[0].blocks[1].operation = op(42, 2, 1, 0);
+        assert!(!proven(&bad));
+        let mut bad = p.clone();
+        bad.functions[0].is_generator = true;
         assert!(!proven(&bad));
         p.constants[1] = Constant::Primitive { kind: 5, bits: u32::MAX.into() };
         assert!(!proven(&p)); // One path wraps to zero, retain the exception.
@@ -8205,7 +8214,8 @@ mod tests {
         function.blocks[4].catch = Some(CatchTarget { block: 6, register: 4 });
         function.verified_tags = vec![Some(1), Some(1), Some(1), Some(1), None];
         let full = crate::emit_fixed_llvm(&program, "xtensa-esp-elf").unwrap();
-        assert!(full.contains("%flushed_status_4_3"));
+        // Nothing reads r3, with or without a mask that says so.
+        assert!(!full.contains("%flushed_status_4_3"));
         program.functions[0].suspensions.push(uvm_runtime::aot::SuspendMask {
             pc: 4, first: 0, dead: 0b11001,
         });
@@ -8217,7 +8227,7 @@ mod tests {
     }
 
     #[test]
-    fn async_spill_elision_needs_coverage_at_every_await_and_keeps_the_operand() {
+    fn a_writeback_waits_for_its_reader_or_an_await_with_a_mask() {
         let mut program = guard_program(vec![
             constant(0), constant(1), constant(2), constant(3),
             effect(0), op(42, 4, 0, 0), op(42, 4, 3, 0),
@@ -8236,7 +8246,8 @@ mod tests {
         ];
         let mut analysis = Analysis::with_kernels(&program, &program.functions[0], &[]).unwrap();
         analysis.keep_native_locals(&program.functions[0]);
-        for reg in 0..4 { assert!(analysis.dirty_at[4].contains(&reg)); }
+        assert_eq!(analysis.dirty_at[4], [0]);
+        assert_eq!(analysis.dirty_at[5], [1, 2, 3]);
 
         // Now r0 has no consumer after its definition. A missing row at
         // either suspension must still prevent the new proof.
@@ -8246,17 +8257,17 @@ mod tests {
             if missing { program.functions[0].suspensions.pop(); }
             let f = &program.functions[0];
             let mut analysis = Analysis::with_kernels(&program, f, &[]).unwrap();
-            assert!(analysis.dirty_at[4].contains(&0));
+            assert_eq!(analysis.dirty_at[4], [1, 2, 3]);
             analysis.keep_native_locals(f);
-            assert_eq!(analysis.dirty_at[4].contains(&0), missing);
-            for reg in 1..4 { assert!(analysis.dirty_at[4].contains(&reg)); }
+            assert_eq!(analysis.dirty_at[4], if missing { vec![1, 2, 3] } else { vec![1] });
+            if !missing { assert_eq!(analysis.dirty_at[5], [2, 3]); }
         }
     }
 
     #[test]
-    fn live_async_local_can_wait_until_a_verified_suspension_writeback() {
-        // Only the fallthrough observes the effect. The other edge
-        // already requires writing r0 at the common await.
+    fn a_live_async_local_is_written_back_at_the_await_itself() {
+        // Only the fallthrough observes the effect. The await saves r0
+        // for both edges, even if no earlier plan had it there.
         let mut program = guard_program(vec![
             constant(0), op(0, 1, 5, 0), Operation::Branch { register: 1, when_false: 4 },
             effect(1), op(42, 2, 1, 0), op(4, 3, 0, 0), Operation::Return { register: 3 },
@@ -8273,8 +8284,8 @@ mod tests {
             assert!(analysis.dirty_at[4].contains(&0));
             if !covered { analysis.dirty_at[4].retain(|&r| r != 0); }
             analysis.keep_native_locals(f);
-            assert_eq!(analysis.dirty_at[3].contains(&0), !covered);
-            assert_eq!(analysis.dirty_at[4].contains(&0), covered);
+            assert!(!analysis.dirty_at[3].contains(&0));
+            assert!(analysis.dirty_at[4].contains(&0));
         }
     }
 
@@ -9126,6 +9137,9 @@ mod tests {
         assert!(!body.contains("call i32 @uvm_aot_tag_test("));
         assert!(!body.contains("@uvm_aot_fn_0_strict("));
         assert!(fast_body(&program).contains("call i32 @uvm_aot_seq_at("));
+        let mut waits = program.clone();
+        waits.functions[0].suspensions.push(uvm_runtime::aot::SuspendMask { pc: 1, first: 0, dead: 0 });
+        assert!(fixed(&waits).contains("call i32 @uvm_aot_seq_at_scalar("));
         for case in 0..6 {
             let mut p = program.clone();
             let f = &mut p.functions[0];
@@ -9135,7 +9149,7 @@ mod tests {
                 2 => f.blocks[5].operation = op(70, 4, 2, 2), // Boolean contract
                 3 => f.blocks[6].operation = Operation::Return { register: 2 }, // source still live
                 4 => f.blocks[6].operation = Operation::Jump { target: 1 }, // alternate entry
-                _ => f.suspensions.push(uvm_runtime::aot::SuspendMask { pc: 1, first: 0, dead: 0 }),
+                _ => f.is_generator = true,
             }
             assert!(!fixed(&p).contains("call i32 @uvm_aot_seq_at_scalar("), "{case}");
         }

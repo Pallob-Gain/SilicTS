@@ -151,7 +151,7 @@ fn native_shifts_require_every_count_to_fit_the_declared_width() {
 }
 
 #[test]
-fn masked_argument_bounds_shifts_but_unknown_and_suspending_counts_stay_checked() {
+fn masked_argument_bounds_shifts_but_unknown_and_generator_counts_stay_checked() {
     let mut p = leaf_program(
         vec![
             constant(1),
@@ -174,9 +174,12 @@ fn masked_argument_bounds_shifts_but_unknown_and_suspending_counts_stay_checked(
     p.functions[0].is_async = true;
     assert!(!keeps_check(&p));
     p.functions[0].suspensions.push(uvm_runtime::aot::SuspendMask { pc: 1, first: 0, dead: 0 });
-    assert!(keeps_check(&p));
+    assert!(!keeps_check(&p));
     p.functions[0].suspensions.clear();
     p.functions[0].is_async = false;
+    p.functions[0].is_generator = true;
+    assert!(keeps_check(&p));
+    p.functions[0].is_generator = false;
     p.functions[0].verified_tags[0] = None;
     assert!(keeps_check(&p));
     p.functions[0].verified_tags[0] = Some(11);

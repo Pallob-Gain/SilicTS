@@ -5,7 +5,7 @@
 use super::{Analysis, Kind};
 
 use crate::ir::{Function, Operation, Program};
-use crate::values::{reads, writes};
+use crate::values::writes;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use uvm_runtime::aot::{TRANSFORM_BYTE, TRANSFORM_MACHINE, TRANSFORM_NUMERIC};
@@ -28,16 +28,7 @@ fn eligible(function: &Function) -> bool {
         && function.handlers.is_empty()
         && !function.verified_tags.is_empty()
         && function.blocks.len() <= 4096
-        && function.blocks.iter().all(|b| {
-            b.catch.is_none()
-                && !matches!(
-                    b.operation,
-                    Operation::Value {
-                        opcode: 42 | 63,
-                        ..
-                    }
-                )
-        })
+        && function.blocks.iter().all(|b| b.catch.is_none())
 }
 
 // The allocator can reuse a discarded store result for the output binding.
@@ -147,7 +138,7 @@ impl ViewMap {
                 { return None; }
             }
             let mut invalid = false;
-            reads(block.operation, |r| {
+            f.frame_reads(block.pc, |r| {
                 invalid |= r == ignored && (!rebound || pc <= end)
                     || (r == input || r == input + 1) && pc != read
                     || (output..=output + 2).contains(&r) && pc != store
@@ -249,7 +240,7 @@ fn view_reduction(program: &Program, f: &Function, head: usize, end: usize) -> O
             { return None; }
         }
         let mut invalid = false;
-        reads(block.operation, |r| {
+        f.frame_reads(block.pc, |r| {
             invalid |= (r == input || r == offset) && pc != head + 5
                 || [length, index, more, item].contains(&r) && !(head..=end).contains(&pc);
         });
@@ -981,14 +972,14 @@ impl Fixed {
             // The old temporary is dead at this site (including loop exits).
             // If a later, unrelated lifetime uses its register we decline too.
             let mut stale = false;
-            reads(block.operation, |r| {
+            f.frame_reads(block.pc, |r| {
                 stale |= r == tmp && at != pc - 5 || (base..base + 5).contains(&r) && at != pc;
             });
             // With a separate result slot, it must start empty and have
             // no other writer or consumer anywhere in this invocation.
             if tmp != dest {
                 let mut used = false;
-                reads(block.operation, |r| used |= r == dest);
+                f.frame_reads(block.pc, |r| used |= r == dest);
                 if used || at != pc && writes(block.operation).contains(&Some(dest)) {
                     return None;
                 }
@@ -1132,7 +1123,7 @@ impl Fixed {
                 }
                 if !analysis.pure[block.pc] {
                     let mut consumes = false;
-                    reads(block.operation, |r| consumes |= r == dest);
+                    f.frame_reads(block.pc, |r| consumes |= r == dest);
                     if consumes { return None; }
                 }
             }
@@ -1261,7 +1252,7 @@ const LIKELY: &str = r#", !prof !{!"branch_weights", i32 64, i32 1}"#;
 
 impl Loops {
     pub(super) fn analyze(program: &Program, function: &Function, analysis: &Analysis) -> Self {
-        if !eligible(function) || analysis.suspends {
+        if !eligible(function) {
             return Self::default();
         }
         // Analyze all accesses in the enclosing region together. Merge
@@ -1290,7 +1281,7 @@ impl Loops {
             if result.indexed.len() + result.fixed.len() == 4 {
                 break;
             }
-            if end - start >= 128 {
+            if end - start >= 128 || function.pauses_in(start, end) {
                 continue;
             }
             let region = &function.blocks[start..=end];
@@ -1601,7 +1592,7 @@ impl Loops {
                         valid = false;
                     }
                 }
-                reads(b.operation, |reg| {
+                function.frame_reads(b.pc, |reg| {
                     if (reg == receiver || reg == index) && b.pc != pc
                         || alias.is_some() && reg == staged && b.pc != copy.pc
                         || reg == a && (!analysis.pure[b.pc] || !(start..=end).contains(&b.pc))
@@ -2170,7 +2161,7 @@ impl Read {
                 { return None; }
             }
             let mut valid = true;
-            reads(block.operation, |r| {
+            f.frame_reads(block.pc, |r| {
                 if (r == index || Some(r) == endian) && at != pc { valid = false; }
                 if r == destination {
                     used = true;
@@ -2365,7 +2356,7 @@ impl Read {
                     || slots.iter().any(|&(s, def)| r == s && pc != def) { return None; }
             }
             let mut invalid = false;
-            reads(block.operation, |r| {
+            f.frame_reads(block.pc, |r| {
                 for (i, ch) in channels[..channels.len() - 1].iter().enumerate() {
                     used[i] |= r == ch.destination;
                 }
@@ -2537,7 +2528,7 @@ impl Read {
             }
             let mut valid = true;
             if n != pc {
-                reads(block.operation, |r| {
+                f.frame_reads(block.pc, |r| {
                     if r == index || r == value || r == receiver && !copies.is_empty()
                         && (!private || (start..=end).contains(&n))
                         && !matches!(block.operation, V { opcode: 84, c: 0, .. }) { valid = false; }
@@ -2660,7 +2651,7 @@ impl Read {
                     || r == index && pc != start - 2 && pc != at { return None; }
             }
             let mut valid = true;
-            reads(block.operation, |r| {
+            f.frame_reads(block.pc, |r| {
                 if (r == item || r == index || value == Some(r)) && pc != read && Some(pc) != store
                     && (!(start..=end).contains(&pc) || !a.pure[pc]) { valid = false; }
             });
@@ -2716,7 +2707,7 @@ impl Read {
                 }
             }
             let mut valid = true;
-            reads(block.operation, |r| {
+            f.frame_reads(block.pc, |r| {
                 if (r == item || r == index) && i != pc && (!(start..=end).contains(&i) || !analysis.pure[i]) {
                     valid = false;
                 }
@@ -2847,7 +2838,7 @@ impl Read {
             // A fast iteration leaves the managed copies stale. No later
             // operation may consume them, including a later checked call.
             let mut valid = true;
-            reads(block.operation, |r| {
+            f.frame_reads(block.pc, |r| {
                 if [index, item, value].contains(&r)
                     && pc != read
                     && pc != store
@@ -3047,7 +3038,7 @@ impl Read {
             // kernel call outside it may still need its managed arguments
             // on the call-depth failure path.
             let mut valid = true;
-            reads(b.operation, |r| {
+            f.frame_reads(b.pc, |r| {
                 if (r == index || r == destination)
                     && b.pc != pc
                     && (!analysis.pure[b.pc] || !(start..=end).contains(&b.pc))
@@ -3164,7 +3155,7 @@ impl Read {
                 { return None; }
             }
             let mut invalid = false;
-            reads(block.operation, |r| {
+            f.frame_reads(block.pc, |r| {
                 invalid |= r == ignored
                     || r == length_copy && at != first+2 || r == length && at != first+3
                     || (base..=value).contains(&r) && at != pc

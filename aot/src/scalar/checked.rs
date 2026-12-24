@@ -91,7 +91,8 @@ pub(super) struct Plan {
     layout: Layout10,
     /// Every operation that reads its registers from the frame.
     frame: Option<NativeUses>,
-    /// Registers with a current local after every write-back.
+    /// Registers with a current local after every write-back. A body that
+    /// resumes reloads the operands of these operations.
     local: Vec<bool>,
 }
 
@@ -99,7 +100,7 @@ impl Plan {
     pub(super) fn new(f: &Function, a: &Analysis, layout: Layout10) -> Option<Self> {
         if !f.blocks.iter().any(|block| Checked::of(a, block.pc, block.operation).is_some()) { return None; }
         let mut local: Vec<_> = a.kinds.iter().enumerate()
-            .map(|(r, kind)| r >= f.arity && kind.native() && !a.suspends).collect();
+            .map(|(r, kind)| r >= f.arity && kind.native()).collect();
         for block in &f.blocks {
             if a.pure[block.pc] && a.omitted[block.pc].is_none() { continue; }
             for r in writes(block.operation).into_iter().flatten() { local[r] = false; }

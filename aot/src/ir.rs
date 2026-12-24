@@ -129,6 +129,29 @@ impl Function {
             || self.blocks.iter().any(|block| matches!(block.operation, Operation::Value { opcode: 42 | 62 | 63, .. }))
     }
 
+    /// Can control leave this body between these instructions?
+    pub(crate) fn pauses_in(&self, start: usize, end: usize) -> bool {
+        self.blocks[start..=end].iter()
+            .any(|block| matches!(block.operation, Operation::Value { opcode: 42 | 62 | 63, .. }))
+    }
+
+    /// Registers that this instruction reads from the frame if it is no
+    /// native operation. An AWAIT hands the whole frame to the scheduler. It
+    /// reads every register which one of its two continuations still needs.
+    pub(crate) fn frame_reads(&self, pc: usize, mut visit: impl FnMut(usize)) {
+        let operation = self.blocks[pc].operation;
+        crate::values::reads(operation, &mut visit);
+        let Operation::Value { opcode: 42, b, .. } = operation else { return };
+        let first = self.suspensions.partition_point(|row| (row.pc as usize) < pc);
+        let mut dead = [0u32; 8];
+        for row in self.suspensions[first..].iter().take_while(|row| row.pc as usize == pc) {
+            dead[usize::from(row.first) / 32] |= row.dead;
+        }
+        for register in (0..self.registers).filter(|&r| r != b && dead.get(r / 32).is_none_or(|bits| bits & 1 << (r % 32) == 0)) {
+            visit(register);
+        }
+    }
+
     /// A successful ownership MOVE empties its source in the MOVE itself.
     /// At a join another incoming path may still need the release.
     fn fuse_transfers(&mut self) {

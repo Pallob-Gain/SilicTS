@@ -30,7 +30,7 @@ impl Slots {
 }
 
 // Use the verifier's selector domains and the shared operand roles. A new
-// opcode, suspension or unclassified selector keeps the original plan.
+// opcode, a generator or unclassified selector keeps the original plan.
 // SEQ_GET/SET/AT use individual operands, SEQ_OP a one-based source, unlike
 // the packed windows used by VALUE_OP, BUFFER_OP, captures and calls.
 fn classified(op: Operation, machine: bool) -> bool {
@@ -44,8 +44,7 @@ fn classified(op: Operation, machine: bool) -> bool {
             0..=13
             | 17..=26
             | 28..=32
-            | 34..=41
-            | 43..=53
+            | 34..=53
             | 56..=58
             | 60
             | 61
@@ -65,13 +64,19 @@ fn classified(op: Operation, machine: bool) -> bool {
 // semantics. A synchronous native body, once entered, owns its allocas
 // throughout a caught exception. Dirty flags at run time distinguish paths
 // at joins. The bitset here is the union of possibly dirty inputs.
-pub(super) fn refine(f: &Function, a: &mut Analysis, eligible: &[bool]) {
+//
+// An AWAIT that suspends writes back every register that a continuation
+// needs, and the resumed body starts with clean locals. One that is ready
+// goes on without a write. Its locals therefore stay possibly dirty.
+//
+// Returns whether the new plan is in place.
+pub(super) fn refine(f: &Function, a: &mut Analysis, eligible: &[bool]) -> bool {
     if f.registers > 256
         || f.blocks.is_empty()
         || !eligible.contains(&true)
         || f.blocks.iter().any(|block| !classified(block.operation, f.bindings.machine_numbers))
     {
-        return;
+        return false;
     }
     let n = f.blocks.len();
     let mut incoming = vec![None; n];
@@ -90,6 +95,8 @@ pub(super) fn refine(f: &Function, a: &mut Analysis, eligible: &[bool]) {
             if matches!(op, Operation::Throw { .. } | Operation::Panic { .. }) {
                 spill[pc] = live;
                 live = Slots::default();
+            } else if matches!(op, Operation::Value { opcode: 42, .. }) {
+                f.frame_reads(pc, |r| if live.has(r) { spill[pc].add(r); });
             } else {
                 reads(op, |r| {
                     if live.has(r) {
@@ -137,7 +144,7 @@ pub(super) fn refine(f: &Function, a: &mut Analysis, eligible: &[bool]) {
     // handler reads before any overwrite. Never republish dead temporaries
     // from a prior expression just because this is an exit.
     let Some(used) = super::NativeUses::all(f) else {
-        return;
+        return false;
     };
     let mut total = 0;
     let mut result = Vec::with_capacity(n);
@@ -149,11 +156,12 @@ pub(super) fn refine(f: &Function, a: &mut Analysis, eligible: &[bool]) {
         }
         total += row.len();
         if total > MAX_BRIDGE_SLOTS {
-            return;
+            return false;
         }
         result.push(row);
     }
     a.dirty_at = result;
+    true
 }
 
 /// Whether every value that the slot of a native local ever holds is a
@@ -298,7 +306,7 @@ mod tests {
     use uvm_runtime::kernel::layout::abi10;
 
     #[test]
-    fn redundant_async_move_keeps_the_initial_clock_spill_without_a_setter() {
+    fn an_async_clock_result_is_saved_by_the_await_without_a_setter() {
         let op = |opcode, a, b| Operation::Value { opcode, a, b, c: 0 };
         let mut p = guard_program(vec![
             op(0, 0, 1), op(3, 1, 0), op(49, 2, 0), op(3, 3, 2),
@@ -319,24 +327,23 @@ mod tests {
         let ir = linked(&p);
         let setup = ir.split_once("pc_4:\n").unwrap().1.split_once("pc_5:\n").unwrap().0;
         assert!(setup.contains("store i32 4, ptr %position_pc"));
-        assert!(setup.contains("store i64 %spill_4_3_value, ptr %spill_4_3_payload"));
-        assert!(setup.contains("store i1 false, ptr %dirty_3"));
+        // The time stays in its local until the await parks the body.
+        assert!(!setup.contains("%spill_"));
         assert!(setup.contains("%counted_4 = add i32 %count_4, 1"));
         assert!(!setup.contains("call "));
-        assert!(ir.contains("%await_slow_7 = call i32 @uvm_aot_await"));
-        // One proven dirty scalar can spill directly even before a real
-        // owner copy. The spill itself must precede that observable move.
+        let parked = ir.split_once("spill_7:\n").unwrap().1.split_once("%await_slow_7 = call i32 @uvm_aot_await").unwrap().0;
+        assert!(parked.contains("store i64 %spill_7_3_value, ptr %spill_7_3_payload"));
+        assert!(parked.contains("store i1 false, ptr %dirty_3"));
+        // A copy of an owner does not read it either.
         p.functions[0].blocks[4].operation = op(3, 5, 1);
         let changed = linked(&p);
         let copy = changed.split_once("pc_4:\n").unwrap().1.split_once("pc_5:\n").unwrap().0;
-        let spill = copy.find("store i64 %spill_4_3_value, ptr %spill_4_3_payload").unwrap();
-        let owner = copy.find("call i32 @uvm_aot_move(ptr %ctx, i32 5, i32 1,").unwrap();
-        assert!(spill < owner);
-        assert!(!copy.contains("%flushed_status_4_3"));
+        assert!(copy.contains("call i32 @uvm_aot_move(ptr %ctx, i32 5, i32 1,"));
+        assert!(!copy.contains("%spill_") && !copy.contains("%flushed_status_4_3"));
         // No verified physical tag still requires the checked setter.
         p.functions[0].blocks[4].operation = op(3, 0, 1);
         p.functions[0].verified_tags[3] = None;
-        assert!(linked(&p).contains("%flushed_status_4_3"));
+        assert!(linked(&p).contains("%flushed_status_7_3"));
     }
 
     #[test]
@@ -469,7 +476,7 @@ mod tests {
             }
             assert_eq!(
                 classified(value(opcode, 0, 0), false),
-                crate::operation_name(opcode).is_some() && !matches!(opcode, 42 | 62 | 63 | 66),
+                crate::operation_name(opcode).is_some() && !matches!(opcode, 62 | 63 | 66),
                 "operand role decision for opcode {opcode}"
             );
         }

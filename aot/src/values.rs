@@ -195,6 +195,12 @@ impl NativeUses {
         Values::live(function).map(Self)
     }
 
+    /// The registers that one of these operations still reads from the frame.
+    /// An AWAIT among them saves every register that a continuation needs.
+    pub(crate) fn managed(function: &Function, managed: &[bool]) -> Option<Self> {
+        Values::live_reads(function, |pc, visit| if managed[pc] { function.frame_reads(pc, visit) }).map(Self)
+    }
+
     /// The verifier proves initialization at every reachable read, including
     /// the distinct destination and catch writes of AWAIT. A live input must
     /// therefore exist on that continuation, but not necessarily on another.
@@ -348,6 +354,10 @@ impl Values {
     }
 
     fn live_where(function: &Function, reads_at_pc: impl Fn(usize) -> bool) -> Option<Vec<Bits>> {
+        Self::live_reads(function, |pc, visit| if reads_at_pc(pc) { reads(function.blocks[pc].operation, visit) })
+    }
+
+    fn live_reads(function: &Function, reads_at_pc: impl Fn(usize, &mut dyn FnMut(usize))) -> Option<Vec<Bits>> {
         let count = function.blocks.len();
         if count == 0 || function.registers > 256 {
             return None;
@@ -355,11 +365,7 @@ impl Values {
         let mut reads_at = vec![[0u64; 4]; count];
         let mut writes_at = vec![[0u64; 4]; count];
         for (pc, block) in function.blocks.iter().enumerate() {
-            if reads_at_pc(pc) {
-                reads(block.operation, |register| {
-                    reads_at[pc][register / 64] |= 1 << (register % 64)
-                });
-            }
+            reads_at_pc(pc, &mut |register| reads_at[pc][register / 64] |= 1 << (register % 64));
             for register in writes(block.operation).into_iter().flatten() {
                 writes_at[pc][register / 64] |= 1 << (register % 64);
             }

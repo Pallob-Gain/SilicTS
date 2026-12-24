@@ -26,7 +26,7 @@ pub(super) fn plan(program: &Program, f: &Function) -> Vec<Plan> {
         .map(|fences| Plan { fences, integer: Proof::None })
         .collect();
     if program.abi_version != uvm_runtime::aot::TYPED_ABI_VERSION
-        || f.pauses()
+        || f.is_generator
         || !f.blocks.iter().any(|b| {
             operands(b.operation).is_some()
                 || f.bindings.machine_numbers && matches!(b.operation,

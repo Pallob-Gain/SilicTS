@@ -15,7 +15,7 @@ impl Windows {
     pub(super) fn plan(p: &Program, f: &Function, a: &Analysis, fixed: bool) -> Self {
         let mut result = Self::default();
         if !fixed || !f.bindings.machine_numbers || f.verified_tags.is_empty()
-            || f.pauses() || !f.handlers.is_empty()
+            || f.is_generator || !f.handlers.is_empty()
             || a.optional_reads.is_empty() || f.blocks.iter().any(|b| b.catch.is_some())
         { return result; }
         for (&pc, read) in a.optional_reads.iter().filter(|(_, r)| r.tag == 11 && r.staged).take(8) {

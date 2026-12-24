@@ -91,7 +91,7 @@ impl Constructors {
     pub(super) fn analyze(program: &Program, f: &Function, analysis: &Analysis) -> Self {
         use Operation::Value as V;
         let mut result = Self::default();
-        if analysis.suspends
+        if f.is_generator
             || f.verified_tags.is_empty()
             || !f
                 .blocks
@@ -104,6 +104,8 @@ impl Constructors {
         // writer. Forget all origins there. Reuse across a join would also
         // require proving the same lifetime on *every* exceptional edge.
         let mut join = vec![false; f.blocks.len()];
+        // Locals of temporaries do not survive a suspension.
+        for &pc in analysis.resumes.iter().filter(|&&pc| pc != 0) { join[pc] = true; }
         let mut uses = vec![0u32; f.registers];
         let mut defs = vec![0u32; f.registers];
         for b in &f.blocks {

@@ -34,10 +34,10 @@ impl Writes {
         // Reaching the first lexical write is a proof of an empty slot only
         // if no backward edge can reach that PC again. Catch bindings write
         // their register before the first instruction of the handler. Never
-        // carry this proof across an alternate suspension or generator entry.
+        // carry this proof into a generator. An AWAIT keeps an empty slot empty.
         let mut end = vec![0; f.blocks.len()];
         let mut used: Vec<_> = (0..f.registers).map(|r| r < f.arity).collect();
-        let single_entry = !f.pauses();
+        let single_entry = !f.is_generator;
         for block in &f.blocks {
             let mut edge = |target| {
                 if target <= block.pc {
@@ -185,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn string_writes_reject_backedge_catch_and_resume_freshness() {
+    fn string_writes_reject_backedge_catch_and_generator_freshness() {
         let mut p = fixture(vec![
             op(0, 1, 3, 0), op(0, 2, 3, 0),
             Operation::Branch { register: 0, when_false: 0 },
@@ -202,6 +202,9 @@ mod tests {
         let plan = Writes::plan(&p, &p.functions[0], true);
         assert!(plan.0.contains_key(&0));
         p.functions[0].suspensions.push(uvm_runtime::aot::SuspendMask { pc: 0, first: 0, dead: 0 });
+        let plan = Writes::plan(&p, &p.functions[0], true);
+        assert!(plan.0.contains_key(&0));
+        p.functions[0].is_generator = true;
         let plan = Writes::plan(&p, &p.functions[0], true);
         assert!(!plan.0.contains_key(&0));
         assert!(!plan.0[&1].fresh);

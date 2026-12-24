@@ -10,7 +10,7 @@ impl Function {
     pub(crate) fn fuse_join_transfers(&mut self) {
         let n = self.blocks.len();
         if self.releases.is_empty() || self.verified_tags.is_empty()
-            || self.pauses()
+            || self.is_generator
             || self.registers > 256 || n == 0 || n > 65_536
         {
             return;
@@ -911,13 +911,18 @@ mod tests {
         assert!(required(f)); // first pass sees no owner, a later pass can
         f.blocks[6].operation = Poll;
         assert!(!required(f));
-        f.is_async = true; // only an actual pause keeps the clear
+        f.is_async = true;
         assert!(!required(f));
-        f.is_async = false;
-        f.is_generator = true;
+        // An AWAIT hands every slot back as it was, or empty.
+        f.blocks[1].operation = Value { opcode: 42, a: 3, b: 1, c: 0 };
+        f.suspensions.push(SuspendMask { pc: 1, first: 0, dead: 1 << 4 });
+        assert!(!required(f));
+        // Its result can be an owner.
+        f.blocks[6].operation = Value { opcode: 42, a: 2, b: 1, c: 0 };
         assert!(required(f));
-        f.is_generator = false;
-        f.suspensions.push(SuspendMask { pc: 2, first: 0, dead: 1 });
+        f.blocks[6].operation = Poll;
+        assert!(!required(f));
+        f.is_generator = true;
         assert!(required(f));
     }
 

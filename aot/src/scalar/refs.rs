@@ -414,9 +414,10 @@ impl Staged {
             }
         }
         staged.redundant = available_copies(p, f, analysis, &mut writes_at, &mut staged.same_receiver);
-        // Dynamic loop flags live on the native stack for one invocation.
-        // They cannot describe a frame that returned to the scheduler.
-        if f.pauses() {
+        // Dynamic loop flags live on the native stack for one invocation. A
+        // body that resumes starts with clear flags and repeats each copy. A
+        // generator keeps its copies.
+        if f.is_generator {
             return staged;
         }
         for &pc in &staged.redundant {

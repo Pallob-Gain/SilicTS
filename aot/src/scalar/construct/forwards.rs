@@ -17,7 +17,6 @@ impl Constructors {
     /// Keep those bits, never an address into an owner or register arena.
     pub(super) fn plan_forwards(&mut self, p: &Program, f: &Function, a: &Analysis, join: &[bool]) {
         if self.sites.is_empty()
-            || a.suspends
             || f.is_generator
             || !f.handlers.is_empty()
             || f.blocks.iter().any(|block| block.catch.is_some())
@@ -41,7 +40,7 @@ impl Constructors {
                     )
             })
             .collect();
-        let Some(uses) = NativeUses::new(f, &managed) else {
+        let Some(uses) = NativeUses::managed(f, &managed) else {
             return;
         };
         for (&site, stores) in &self.sites {
