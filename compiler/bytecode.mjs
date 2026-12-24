@@ -244,7 +244,8 @@ export function encodePackage(program) {
 		writer.u32(handler.catchPC); writer.u16(handler.catchRegister);
 	}
 
-	if (writer.finish().length + 16 > 1048576) throw new Error('Application prefix exceeds 1 MiB before image assets');
+	if (writer.finish().length + 16 > 1048576) throw Object.assign(new Error('Application prefix exceeds 1 MiB before image assets'),
+		{ copiedCleanups: program.copiedCleanups });
 	writer.u16(program.assets.length);
 	for (const asset of program.assets) {
 		const external = asset.path !== undefined;

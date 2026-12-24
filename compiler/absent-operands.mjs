@@ -6,6 +6,14 @@ import { programTypes } from './types.mjs';
 
 const isNumber = rep => rep === REP.NUMBER || rep >= REP.U8 && rep < REP.F64;
 
+/** Whether an operand of an instruction can be a value of this type. */
+function takes([op, , , c], slot, register, rep) {
+	if (slot === 'b' && (op === OP.FIELD_GET || op === OP.FIELD_SET)) return rep >= RECORD_REP;
+	// The first operand is the view, whose type is general.
+	if (slot === 'window' && register === (c & 0xffff)) return false;
+	return isNumber(rep);
+}
+
 /** The operands of a refused instruction by the slot that names them. */
 function operands([op, a, b, c]) {
 	if (op === OP.PRIMITIVE) return unaryMachineOp(c >>> 8 & 255) ? [['b', b]] : [['b', b], ['right', c >>> 16]];
@@ -23,10 +31,10 @@ const slots = {
 };
 
 /**
- * Hide the type of each operand that cannot be a number or a record, although
- * its instruction needs one. TypeScript has excluded that value there, so the
- * instruction never runs. An example is a variable that only a removed handler
- * could set: every other path leaves `null` in it.
+ * Hide the type of each operand that its instruction cannot take. TypeScript
+ * has excluded that value there, so the instruction never runs. An example is
+ * a variable that only a removed handler could set: every other path leaves
+ * `null` in it.
  */
 function hideAbsent(compiler, registers, handlers, boundaries) {
 	let changed = false;
@@ -38,7 +46,7 @@ function hideAbsent(compiler, registers, handlers, boundaries) {
 			start[pc] = next.length;
 			if (wrong.has(pc)) for (const [slot, register] of operands(instruction)) {
 				const rep = reps[register];
-				if (rep === undefined || rep === REP.DYN || isNumber(rep) || rep >= RECORD_REP && slot === 'b' && instruction[0] !== OP.PRIMITIVE) continue;
+				if (rep === undefined || rep === REP.DYN || takes(instruction, slot, register, rep)) continue;
 				// The operands of a window keep their places.
 				const hidden = slot === 'window' ? register : fn.registers++;
 				next.push([OP.BOX, hidden, register, 0]);

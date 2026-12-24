@@ -1,5 +1,5 @@
 // SilicTS removal of handlers that no error can reach. Project license not selected.
-import { OP } from './opcodes.mjs';
+import { OP, writes } from './opcodes.mjs';
 import { catchable } from './operands.mjs';
 import { removeCopies } from './scalar-copies.mjs';
 
@@ -54,6 +54,8 @@ export function dropIdleHandlers(compiler) {
 		for (const [pc, [op, , , target]] of code.entries())
 			if (op === OP.JUMP && target > pc && !remove.has(pc) && code.slice(pc + 1, target).every((_, i) => remove.has(pc + 1 + i))) remove.add(pc);
 		if (remove.size === code.length) continue;
+		// These stores can have been the only ones of a type.
+		compiler.droppedHandlers ||= code.some((instruction, pc) => !seen[pc] && (instruction[0] === OP.CELL_SET || writes(instruction).length));
 		removeCopies(compiler, fn, {}, owned[id].filter(handler => used.has(handler)), remove);
 	}
 	if (idle.size) compiler.handlers = compiler.handlers.filter(handler => !idle.has(handler));

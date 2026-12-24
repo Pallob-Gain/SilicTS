@@ -328,11 +328,16 @@ function object(k: i32): i32 { try { n++; } catch { unit = new Unit(); } if (uni
 function numeric(k: i32): i32 { let x: i32 | null = null; try { n++; } catch { x = k; last = k; } if (x !== null) return x + 1; return last === null ? -4 : last * 2; }
 function result(k: i32): Item | undefined { try { n++; return undefined; } catch { return items[k & 1]; } }
 async function waits(k: i32): Promise<i32> { let item: Item | null = null; try { n++; } catch { item = find(k); } const step = await k; if (item) item.a = step; return item ? item.a : step; }
-async function main(): Promise<void> { for (let k: i32 = 0; k < 3; k++) console.log(record(k), captured(k), object(k), numeric(k), result(k)?.a ?? -5, await waits(k), n); }
+function mixed(k: i32): string {
+	let x: i32 | Item = k, y: i32 | Uint8Array = k, z: Item | bigint = { a: k, b: 1 }, w: i32 | bigint = k;
+	try { n++; } catch { x = { a: k, b: k }; y = new Uint8Array(2); z = 5n; w = 5n; }
+	return (typeof x === 'object' ? 'item' + x.a : 'x' + (x + 1)) + (typeof y === 'number' ? y * 2 : y[0]) + (typeof z === 'bigint' ? z < k : z.a > 0) + (typeof w === 'bigint' ? 'big' + (w + 1n) : w);
+}
+async function main(): Promise<void> { for (let k: i32 = 0; k < 3; k++) console.log(record(k), captured(k), object(k), numeric(k), result(k)?.a ?? -5, await waits(k), n, mixed(k)); }
 main();`, [
-	'-1 -2 -3 -4 -5 0 6',
-	'-1 -2 -4 -4 -5 1 12',
-	'-1 -2 -5 -4 -5 2 18',
+	'-1 -2 -3 -4 -5 0 6 x10false0',
+	'-1 -2 -4 -4 -5 1 13 x22true1',
+	'-1 -2 -5 -4 -5 2 20 x34true2',
 ], () => {}));
 
 test('a loop at the end of a handler releases the values of the try block once', { timeout: 420000 }, t => compareTyped(t, `
@@ -349,11 +354,43 @@ async function run(n: i32): Promise<string> {
 	}
 	return all + ' ' + sum + ' ' + failed;
 }
-async function main(): Promise<void> { console.log(await run(4)); console.log(await run(9)); }
+async function first(n: i32): Promise<i32> {
+	let sum: i32 = 0;
+	for (let k: i32 = 0; k < n; k++) {
+		try { check('late', k + 1); } catch { while (sum > 20) sum -= 4; }
+		try { check('last', k); } catch (error) { for (const c of error.message) { if (c === 't') break; sum++; } }
+		sum += await (k & 3);
+	}
+	return sum;
+}
+async function main(): Promise<void> { console.log(await run(4)); console.log(await run(9)); console.log(await first(30), failed); }
 main();`, [
 	'xx8x 3478 3',
 	'xx8xx8xx8 8761 9',
+	'21 29',
 ], () => {}));
+
+test('the copy of a finally block for a return works on native numbers', { timeout: 420000 }, t => compareTyped(t, `
+const map = new Map<i32, i32>([[1, 2], [3, 4]]), log: i32[] = [];
+let n: i32 = 0, failed: i32 = 0;
+function rare(k: i32): void { if (k === 7) { failed++; throw new Error('last'); } }
+function run(k: i32): i32 {
+	let s: i32 = 0;
+	for (let i: i32 = 0; i < 50; i++) s = s + (map.get(i & 3) ?? 7) & 1023;
+	try { if (k & 1 && k < 6) return 1; rare(k); } finally { const p = map.get(k & 3) ?? 7; log.push(k); n = ((n + p ^ 5) / ((k & 3) + 1) | 0) + 7 & 1023; }
+	return s;
+}
+let sum: i32 = 0;
+for (let k: i32 = 0; k < 10; k++) { try { sum = sum + run(k) & 65535; } catch (error) { sum += error.message.length; } }
+console.log(sum, n, log.join(), failed);`, [
+	'1501 25 0,1,2,3,4,5,6,7,8,9 1',
+], ir => {
+	const calls = name => ir.match(new RegExp(`call [^\\n]*@uvm_aot_${name}\\(`, 'g'))?.length ?? 0;
+	// Only the copy for an error shares its slots.
+	assert.equal(calls('map_get'), 1);
+	assert.ok(calls('map_get_word') + calls('map_get_scalar') >= 3);
+	assert.ok(calls('primitive_scalar') <= 1, String(calls('primitive_scalar')));
+}));
 
 test('lists, tables and records keep their direct access around an error', { timeout: 420000 }, t => compareTyped(t, `
 interface Point { x: i32; y: f32; }

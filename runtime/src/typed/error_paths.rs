@@ -47,32 +47,21 @@ fn held(f: &Function, proof: &Proof, releases: &[Registers], errors: bool) -> Ve
     before
 }
 
-/// The outermost loop around an instruction that only an error can enter, with
-/// the one instruction before it. None if the loop has another entry.
-fn error_loop(f: &Function, usual: &[Option<Registers>], pc: usize) -> Option<Result<(usize, usize), ()>> {
-    let jumps = |at: usize| normal(f, at).into_iter().flatten();
-    let (mut head, mut end) = (pc, pc);
-    // Loops of a function follow the order of its code.
-    loop {
-        let wider = (0..f.code.len())
-            .filter(|&at| usual[at].is_none() && at >= end)
-            .flat_map(|at| jumps(at).map(move |to| (to, at)))
-            .find(|&(to, at)| to <= head && usual[to].is_none() && (to, at) != (head, end));
-        match wider {
-            Some(found) => (head, end) = found,
-            None => break,
+/// Whether an instruction can run again without an error between.
+fn repeats(f: &Function, pc: usize) -> bool {
+    let mut seen = vec![false; f.code.len()];
+    let mut work = vec![pc];
+    while let Some(at) = work.pop() {
+        for next in normal(f, at).into_iter().flatten() {
+            if next == pc {
+                return true;
+            }
+            if !std::mem::replace(&mut seen[next], true) {
+                work.push(next);
+            }
         }
     }
-    if (head, end) == (pc, pc) && !jumps(pc).any(|to| to == pc) {
-        return None;
-    }
-    let inside = |at: usize| (head..=end).contains(&at);
-    let entered = head > 0
-        && usual[head - 1].is_none()
-        && (0..f.code.len()).filter(|&at| !inside(at)).all(|at| {
-            successors(f, at).into_iter().flatten().all(|to| !inside(to) || (at, to) == (head - 1, head))
-        });
-    Some(if entered { Ok((head, end)) } else { Err(()) })
+    false
 }
 
 impl Function {
@@ -103,37 +92,18 @@ impl Function {
             for next in normal(f, pc).into_iter().flatten() {
                 let Some(expected) = usual[next] else { continue };
                 let kept = union(proof.before[pc], definitions(f, pc, 0));
-                let mut dead = difference(difference(left, kept), union(expected, masks[pc]));
-                if dead == EMPTY {
-                    continue;
+                let dead = difference(difference(left, kept), union(expected, masks[pc]));
+                // A release in a loop would run in every pass. The compiler gives
+                // the exit of such a loop a jump of its own (`error-exits.mjs`).
+                if dead != EMPTY && !repeats(f, pc) {
+                    early.push((pc, dead));
                 }
-                // A release in a loop would run in every pass. Release before
-                // the loop what no pass makes, and leave the rest to the await.
-                let at = match error_loop(f, &usual, pc) {
-                    None => pc,
-                    Some(Err(())) => continue,
-                    Some(Ok((head, end))) => {
-                        let (at, Some(present)) = (head - 1, all[head - 1]) else { continue };
-                        dead = std::array::from_fn(|i| dead[i] & present[i]);
-                        dead = difference(dead, union(proof.before[at], masks[at]));
-                        for pc in at..=end {
-                            for (edge, next) in successors(f, pc).into_iter().enumerate() {
-                                if next.is_some() {
-                                    dead = difference(dead, definitions(f, pc, edge));
-                                }
-                            }
-                        }
-                        at
-                    }
-                };
-                early.push((at, dead));
             }
         }
-        let changed = early.iter().any(|&(_, dead)| dead != EMPTY);
-        for (at, dead) in early {
-            masks[at] = union(masks[at], dead);
-        }
-        if changed {
+        if !early.is_empty() {
+            for (at, dead) in early {
+                masks[at] = union(masks[at], dead);
+            }
             let references = proof.references;
             self.set_releases(&masks, &references);
         }
@@ -181,22 +151,25 @@ mod tests {
     }
 
     #[test]
-    fn a_loop_of_an_error_path_keeps_its_releases_outside() {
-        // The handler ends with a loop. Only its exit rejoins the other code.
-        let code = vec![
-            op(65, 0, 0, 0),
-            op(15, 5, 0, 4),
-            op(45, 1, 0, 0),
-            op(27, 0, 0, 0),
-            op(42, 4, 2, 0),
-            op(14, 0, 0, 0),
-            op(3, 5, 5, 0),
-            op(65, 0, 0, 0),
-            op(15, 5, 0, 0),
-            op(3, 5, 5, 0),
-            op(14, 0, 0, 7),
-        ];
-        assert_eq!(rows(code, 6), [(6, 1 << 1 | 1 << 3)]);
+    fn a_loop_of_an_error_path_releases_only_after_its_last_pass() {
+        // The handler is a loop. `exit` is the instruction that its test leads to.
+        let code = |exit| {
+            vec![
+                op(65, 0, 0, 0),
+                op(15, 5, 0, 4),
+                op(45, 1, 0, 0),
+                op(27, 0, 0, 0),
+                op(42, 4, 2, 0),
+                op(14, 0, 0, 0),
+                op(65, 0, 0, 0),
+                op(15, 5, 0, exit),
+                op(3, 5, 5, 0),
+                op(14, 0, 0, 6),
+                op(14, 0, 0, 0),
+            ]
+        };
+        assert_eq!(rows(code(10), 6), [(10, 1 << 1 | 1 << 3)]);
+        assert_eq!(rows(code(0), 6), []);
     }
 
     #[test]

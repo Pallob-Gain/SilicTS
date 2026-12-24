@@ -2720,9 +2720,10 @@ impl Analysis {
             return None;
         }
         let mut fast = function.clone();
-        // One bounded retry if physical register sharing precludes part of
-        // the specialization. Recompute all dataflow after each rewrite.
-        for _ in 0..2 {
+        // Physical register sharing can preclude some of these reads. Every
+        // round gives up at least one and recomputes all dataflow, because
+        // the others must not lose their native form with it.
+        for _ in 0..8 {
             for (&pc, &read) in &reads {
                 let Operation::Value { a: flag, .. } = function.blocks[pc + 1].operation else { unreachable!() };
                 // The emitter replaces this placeholder with the producer flag.

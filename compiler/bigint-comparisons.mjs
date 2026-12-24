@@ -6,6 +6,11 @@ export function includesBigInt(type) {
 		(type.isUnion() && type.types.some(t => !!(t.flags & ts.TypeFlags.BigIntLike)));
 }
 
+/** Whether every value of the type is a bigint. */
+export function isBigInt(type) {
+	return type.isUnion() ? type.types.every(isBigInt) : !!(type.flags & ts.TypeFlags.BigIntLike);
+}
+
 const order = new Set([ts.SyntaxKind.LessThanToken, ts.SyntaxKind.LessThanEqualsToken,
 	ts.SyntaxKind.GreaterThanToken, ts.SyntaxKind.GreaterThanEqualsToken]);
 

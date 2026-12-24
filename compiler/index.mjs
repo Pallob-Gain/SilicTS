@@ -98,17 +98,18 @@ export function compileSourceArtifact(source, options) {
 	// registers. When a function no longer fits its frame, compile again
 	// without some of them.
 	const crowding = new Crowding();
-	for (let copyCleanups = true;;) {
-		try { return compileProgram(source, { ...options, copyCleanups }, crowding.refused); }
+	for (let copyCleanups = true, dropHandlers = true;;) {
+		try { return compileProgram(source, { ...options, copyCleanups, dropHandlers }, crowding.refused); }
 		catch (error) {
 			if (error.copiedCleanups && copyCleanups) copyCleanups = false;
+			else if (error.droppedHandlers && dropHandlers) dropHandlers = false;
 			else if (!crowding.retry(error)) throw crowding.error ?? error;
 		}
 	}
 }
 
 function compileProgram(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion = MACHINE_PACKAGE_VERSION, numerics = 'machine', sdkDirectory: directory,
-	projectRoot, numericWarnings, warningsAsErrors, copyCleanups } = {}, closedHelpers) {
+	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true } = {}, closedHelpers) {
 	if (packageVersion !== MACHINE_PACKAGE_VERSION)
 		throw new Error(`Package version must be ${MACHINE_PACKAGE_VERSION}. Rebuild from source with the current compiler.`);
 	assets = assetMode(assets);
@@ -210,6 +211,7 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 	compiler.packageVersion = packageVersion;
 	compiler.closedHelpers = closedHelpers;
 	compiler.copyCleanups = copyCleanups;
+	compiler.dropHandlers = dropHandlers;
 	compiler.resources = publicResources(publicDir, assets);
 	const binary = compiler.compile();
 	const warnings = referenceCycleWarnings(compiler, sdkDirectory);
@@ -946,16 +948,20 @@ class BootstrapCompiler extends Compiler {
 				|| this.propertyBindings.some(binding => binding.property === styleBindingCode('fontWeight'));
 			this.fonts = this.fontAssets.finish(this.widgets, { bold });
 		} catch (error) { this.fail(this.sourceFile, error.message); }
-		dropIdleHandlers(this);
+		if (this.dropHandlers) dropIdleHandlers(this);
 		pruneLoweredProgram(this);
 		// An access helper can lose its last call here.
 		if (directProperties(this)) pruneLoweredProgram(this);
 		captureValues(this);
-		// An expanded method can lose its last call.
-		if (inlineMethods(this)) pruneLoweredProgram(this);
-		try { allocateRegisters(this); } catch (error) {
-			// The proof found a width that the source rules did not. Name the
-			// expression instead of the instruction.
+		try {
+			// An expanded method can lose its last call.
+			if (inlineMethods(this)) pruneLoweredProgram(this);
+			allocateRegisters(this);
+		} catch (error) {
+			// The proof found a width that the source rules did not. The only
+			// store of the right type can lie in a handler that is gone.
+			if (error.operand && this.droppedHandlers) throw Object.assign(error, { droppedHandlers: true });
+			// Name the expression instead of the instruction.
 			const at = error.operand && this.sourceMap?.nearest(error.operand.id, error.operand.pc);
 			if (!at) throw error;
 			throw new Error(`${at.path}:${at.line}:${at.column}: The numeric type of an operand is not known here. Declare the type of the variable, record or callback that supplies it, or convert the value first`, { cause: error });
@@ -2528,8 +2534,6 @@ class FunctionCompiler {
 		handler.catchPC = this.instructions.length;
 		frame.tags.push(this.instructions[this.emit(OP.CONST, frame.kind, this.compiler.constant(1))]);
 		const start = this.instructions.length, first = this.registers, exits = [...frame.exits.values()];
-		// Without another way out, a return is the usual one.
-		const returns = [...frame.exits.keys()].every(exit => exit === 'return') ? 'return' : undefined;
 		// The cleanup body lies outside its own handlers and lexical scopes.
 		// Its abrupt completions target only the enclosing handlers/finalizers.
 		cleanup(frame);
@@ -2537,7 +2541,7 @@ class FunctionCompiler {
 		const copy = separate || copied && done !== undefined && this.copyable(start, first, 1);
 		// The first cleanup serves the normal end and the last one an error.
 		let ready = true, end;
-		const next = way => { copy(way, ready); ready = false; };
+		const next = error => { copy(error, ready); ready = false; };
 		// The handler and each other way out write the state before its use.
 		if (copy) drop(initial);
 		if (copy && done !== undefined) {
@@ -2547,13 +2551,13 @@ class FunctionCompiler {
 		}
 		if (separate) {
 			drop(frame.tags); drop(frame.empty);
-			for (const [exit, { jumps, value, finish }] of frame.exits) {
+			for (const { jumps, value, finish } of exits) {
 				for (const jump of jumps) if (ready) this.instructions[jump][3] = start; else this.patch(jump);
-				next(exit === 'return' && (done !== undefined || exits.length > 1) ? exit : undefined);
+				next();
 				if (this.live()) finish(value);
 			}
 			if (!ready) handler.catchPC = this.instructions.length;
-			next('error');
+			next(true);
 			if (this.live()) this.emit(OP.THROW, frame.value);
 			if (end !== undefined) this.patch(end);
 			return;
@@ -2562,7 +2566,7 @@ class FunctionCompiler {
 		if (copy) {
 			handler.catchPC = this.emit(OP.CONST, frame.kind, this.compiler.constant(1));
 			shared = this.instructions.length;
-			copy(returns);
+			copy();
 		} else drop(frame.empty);
 		for (const { jumps, moves } of exits) {
 			for (const jump of jumps) this.instructions[jump][3] = shared;
@@ -2589,10 +2593,9 @@ class FunctionCompiler {
 	 * copies are too large. Each copy has its own registers from `first` on, as
 	 * if the source contained it. Two definitions of one register would keep
 	 * the later passes from joining a text or a value with its use. Only the
-	 * register of a caught error is the same in all copies. The copy for a
-	 * return runs once for each call, and the one for an error should not run
-	 * at all. The allocator can then place several of their values in one slot.
-	 * With `original`, the way out uses the code at `start` itself.
+	 * register of a caught error is the same in all copies. An error should
+	 * not happen at all, so the allocator can place several values of its copy
+	 * in one slot. With `original`, the way out uses the code at `start` itself.
 	 */
 	copyable(start, first, count) {
 		const end = this.instructions.length, size = end - start, { compiler } = this;
@@ -2612,16 +2615,16 @@ class FunctionCompiler {
 		const caught = new Set(handlers.map(handler => handler.catchRegister));
 		// The class code can have used and freed registers far above these.
 		const last = Math.max(first - 1, ...caught, ...values.map(({ value }) => value), ...code.flatMap(instruction => [...reads(instruction), ...writes(instruction)]));
-		const seldom = (from, way) => { if (way && !loops) (this.seldom ??= []).push([from, from + last + 1 - first, way]); };
+		const seldom = from => { if (!loops) (this.errorCopies ??= []).push([from, from + last + 1 - first]); };
 		const implicit = (this.implicitReturns ?? []).filter(pc => pc >= start);
 		const positions = compiler.sourceMap?.positions.get(this.id), places = positions?.filter(({ pc }) => pc >= start);
-		return (way, original) => {
-			if (original) { seldom(first, way); return; }
+		return (error, original) => {
+			if (original) { if (error) seldom(first); return; }
 			const shift = this.instructions.length - start, own = Math.max(this.registers, this.classRegisterHighWater ?? 0);
 			if (start + shift + size > 65536) compiler.full(compiler.sourceFile, 'Function exceeds 65536 instructions');
 			if (own + last + 1 - first >= MAX_VIRTUAL_REGISTERS) compiler.full(compiler.sourceFile, `Function exceeds ${MAX_VIRTUAL_REGISTERS} virtual registers`);
 			const map = Uint32Array.from({ length: last + 1 }, (_, r) => r < first || caught.has(r) ? r : r + own - first);
-			seldom(own, way);
+			if (error) seldom(own);
 			this.registers = own + last + 1 - first;
 			const copied = code.map(instruction => {
 				const next = rename(instruction, map);

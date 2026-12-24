@@ -96,6 +96,18 @@ const fixtures = [
 		const values=[key];const copy=values.slice();values[0]=1n;console.log(copy[0],values[0]);
 		const callbacks:Array<()=>bigint>=[];for(let i=0n;i<3n;i++)callbacks.push(()=>i);console.log(callbacks[0](),callbacks[1](),callbacks[2]());
 	` },
+	{ name: 'a union with a number after a test', source: `
+		interface Box { v: i32 | bigint; w: f32 | bigint | string }
+		function read(b: Box): string {
+			let out = '';
+			if (typeof b.v === 'bigint') { const y = b.v; out += b.v * b.v + ' ' + (y + 1n) + ' ' + (b.v > y) + (b.v === y); } else out += b.v * b.v;
+			if (typeof b.w === 'bigint') { let z = b.w; z += 2n; z++; out += ' ' + z + -b.w; } else if (typeof b.w === 'string') out += b.w + b.w.length; else out += ' ' + b.w * 2;
+			return out;
+		}
+		function sum(list: (i32 | bigint)[]): string { let a: i32 = 0, b = 0n; for (const v of list) if (typeof v === 'bigint') b += v * v; else a += v * v; return a + ' ' + b; }
+		function top(x: i32 | bigint): i32 { if (typeof x === 'bigint') { const m = x > 5n ? x : 5n, list = [x, m]; return Number(list[0]! + m); } return x; }
+		console.log(read({ v: 3, w: 1.5 }), read({ v: 9n, w: 4n }), read({ v: 1, w: 'ab' }), sum([1, 2n, 3, 4n]), top(7), top(3n), top(8n));
+	` },
 ];
 for (const fixture of fixtures) test(`BigInt: ${fixture.name}`, () => {
 	const app = compile(fixture.source); assert.equal(app.binary.readUInt16LE(4), CURRENT_PACKAGE_VERSION);

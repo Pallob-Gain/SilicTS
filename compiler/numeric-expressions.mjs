@@ -2,7 +2,7 @@
 // Source facts only. The general soundness pass still owns nonnumeric and
 // lifetime checks. Never use a TS arithmetic result ("number") as width proof.
 import ts from 'typescript';
-import { includesBigInt } from './bigint-comparisons.mjs';
+import { includesBigInt, isBigInt } from './bigint-comparisons.mjs';
 import { analyzeNumericRanges, numericAccessorNames } from './numeric-ranges.mjs';
 import { numericAdapter } from './numeric-adapters.mjs';
 import { createNumericConstantResolver } from './numeric-constants.mjs';
@@ -2095,6 +2095,8 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		const c = constant(node);
 		if (c) return destination ?? defaultType(c);
+		// The declaration can also allow a number, but this value is a bigint.
+		if ((ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && isBigInt(typeAt(node))) return;
 		if (ts.isBinaryExpression(node)) return binary(node, destination);
 		if (ts.isConditionalExpression(node)) return joined([node.whenTrue, node.whenFalse], destination, '?:');
 		if (ts.isCallExpression(node) || ts.isNewExpression(node)) return call(node, destination);

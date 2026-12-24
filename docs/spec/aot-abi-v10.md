@@ -1180,7 +1180,8 @@ before the first removal of dead code, so the function then compiles like one
 without `try`. The handler can hold the only store of a value. Then a variable can
 be proven to hold only `null`, although code behind a test still uses it as a number
 or a record. `compiler/absent-operands.mjs` gives such an operand a general copy.
-That code never runs.
+That code never runs. If the types still do not fit, the compiler builds the program
+again and keeps all handlers.
 
 A `finally` block of at most 64 instructions gets a copy for each way out of its
 `try` block: the normal end, an error, `return`, and each `break` or `continue`. All
@@ -1194,17 +1195,19 @@ jumps to an enclosing loop, and one in a generator are shared by all ways.
 Each copy has its own registers, as if the source contained it several times. A
 register with two definitions would stop the passes that join a text in place or
 remove a copy. Only the register of a caught error is the same in all copies. The
-allocator puts several values of the copies for a `return` and for an error in one
-slot, so the frame stays small. The copies never refuse a program: if they reach a
-limit of registers, instructions or handlers, the compiler builds the program again
-with shared blocks.
+allocator puts several values of the copy for an error in one slot, so the frame
+stays small. The copy for a `return` keeps the slots of its numbers, because it runs
+in ordinary calls. The copies never refuse a program: if they reach a limit of
+registers, instructions, handlers or package bytes, the compiler builds the program
+again with shared blocks.
 
 A handler can leave a reference in a register that the normal path never fills, for
 example the caught error. `runtime/src/typed/error_paths.rs` releases such a value
 where the code of the handler joins the normal code again. Without this rule, the
 release would lie on the normal path, and each `AWAIT` after it would list the
-register among its owners. If the path ends with a loop of its own, the release lies
-before that loop.
+register among its owners. A release inside a loop would run in every pass. If the
+path ends with a loop of its own, `compiler/error-exits.mjs` therefore gives the exit
+of that loop a jump, and the release lies on the jump.
 
 The copies of all [integer loop versions](aot-abi-v9.md#integer-loop-versions) of a
 function share one size limit. Loops outside of a `try` block come first and loops

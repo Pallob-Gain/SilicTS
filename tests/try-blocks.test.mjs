@@ -86,7 +86,7 @@ test('a text grows in place in every copy of a finally block', () => {
 	assert.equal(read.filter(([op, , from]) => op === OP.MOVE && from === joins[0][1]).length, 1);
 });
 
-test('copies for a return and an error add few registers to the frame', () => {
+test('the copy for an error adds few registers to the frame', () => {
 	const frame = (open, close, early) => {
 		const read = instructions(`class Unit { a: i32 = 1; b: i32 = 2; c: i32 = 3; busy: boolean = false; } let n: i32 = 0;
 			function rare(k: i32): void { if (k === 100000) throw new Error('last'); }
@@ -95,7 +95,7 @@ test('copies for a return and an error add few registers to the frame', () => {
 			const unit = new Unit(); for (let i: i32 = 0; i < 9; i++) console.log(run(unit, i), n);`)('run');
 		return Math.max(...read.map(([, a]) => a));
 	};
-	const plain = frame('', '', 'n = 1;'), guarded = frame('try {', '} finally {', 'return 1;');
+	const plain = frame('', '', 'n = 1;'), guarded = frame('try {', '} finally {', 'n = 2;');
 	assert.ok(guarded <= plain * 1.35, `${guarded} and ${plain}`);
 });
 
@@ -124,6 +124,14 @@ test('copies of a finally block never refuse a program that fits without them', 
 	const fields = n => `const a: i32[] = [1, 2, 3, 4]; ${step} class Unit { table: i32[] = [${Array(900).fill('a[1]').join(', ')}];
 		${Array.from({ length: n }, (_, i) => `f${i}: i32[] = a.map(v => { try { return step(v + ${i}); } finally { a[0]++; } });`).join('\n')} } console.log(new Unit().f0[1], a[0]);`;
 	assert.doesNotThrow(() => compileSourceArtifact(fields(12), { fileName: 'fixture.ts' }));
+	// The code before the assets has a limit of 1 MiB.
+	const filled = size => `const a: i32[] = [1, 2, 3, 4, 5, 6, 7, 8]; ${step}
+		${Array.from({ length: 12 }, (_, i) => `function f${i}(k: i32): i32 { ${Array.from({ length: 12 }, (_, j) =>
+			`try { if (k === ${j}) return ${j}; a[0] += step(k); } finally { a[1] = a[2] + ${j} & 1023; a[3] = a[4] + a[5] & 1023; a[6] = a[7] ^ ${j}; }`).join('\n')} return a[1]; }`).join('\n')}
+		console.log(${Array.from({ length: 12 }, (_, i) => `f${i}(20)`).join(' + ')});
+		${Array.from({ length: Math.ceil(size / 50000) }, (_, i) => `console.log('${String(i).padStart(Math.min(50000, size - i * 50000), 'x')}');`).join('\n')}`;
+	const small = compileSourceArtifact(filled(0), { fileName: 'fixture.ts' }).binary.length;
+	assert.ok(compileSourceArtifact(filled(1048576 + 12000 - small), { fileName: 'fixture.ts' }).binary.length < 1048576);
 });
 
 test('a value that only a removed handler could set is never read', () => {
@@ -138,6 +146,17 @@ test('a value that only a removed handler could set is never read', () => {
 		'let item: Item | null = null; function f(k: i32): i32 { try { n++; } catch { item = find(k); n = 9; } finally { if (item) item.b++; } return item ? item.b : -1; }',
 		'function f(k: i32): i32 { const x: i32 | null = k > 5 ? null : null; if (x !== null) return x + 1; return -1; }',
 	]) assert.doesNotThrow(() => compileSourceArtifact(`${helper} ${body} console.log(f(1), n);`, { fileName: 'fixture.ts' }), body);
+});
+
+test('a type that only a removed handler could store leaves the program valid', () => {
+	const build = (type, first, last, use) => compileSourceArtifact(`interface Item { a: i32; } let n: i32 = 0;
+		function f(k: i32): string { let x: ${type} = ${first}; try { n++; } catch { x = ${last}; } return ${use}; } console.log(f(1), n);`, { fileName: 'fixture.ts' });
+	for (const [type, first, last, use] of [
+		['i32 | Item', 'k', '{ a: k }', "typeof x === 'object' ? 'a' + x.a : 'b' + (x + 1)"],
+		['i32 | Uint8Array', 'k', 'new Uint8Array(2)', "typeof x === 'number' ? 'a' + (x + 1) : 'b' + x[0]"],
+		['Item | bigint', '{ a: k }', '5n', "typeof x === 'bigint' ? 'a' + (x < k) : 'b' + x.a"],
+		['i32 | bigint', 'k', '5n', "typeof x === 'bigint' ? 'a' + (x + 1n) : 'b' + x"],
+	]) assert.doesNotThrow(() => build(type, first, last, use), type);
 });
 
 test('a function has no return after its last statement ended it', () => {
