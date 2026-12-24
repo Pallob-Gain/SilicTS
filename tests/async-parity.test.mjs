@@ -1,0 +1,42 @@
+// SilicTS equal code in ordinary and async functions. Project license not selected.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { compileSourceArtifact } from '../compiler/index.mjs';
+import { OP } from '../compiler/opcodes.mjs';
+import { cases, paritySource } from './async-parity-fixtures.mjs';
+import { instructionOffset } from './package-sections.mjs';
+
+const opName = new Map(Object.entries(OP).map(([name, code]) => [code, name]));
+
+/** The sorted operations inside the loops of each function. */
+function loops(source) {
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'parity.ts' }), result = new Map();
+	for (const { id, name } of sourceMap.functions) {
+		const start = instructionOffset(binary, id), length = binary.readUInt32LE(start - 4), inside = new Set(), found = [];
+		const read = pc => { const at = start + pc * 8; return { op: binary[at], b: binary.readUInt16LE(at + 2), c: binary.readUInt32LE(at + 4) }; };
+		for (let pc = 0; pc < length; pc++) {
+			const { op, c } = read(pc);
+			if (op === OP.JUMP && c <= pc) for (let at = c; at <= pc; at++) inside.add(at);
+		}
+		for (const pc of inside) {
+			const { op, b } = read(pc);
+			found.push(op === OP.VALUE_OP ? `VALUE_OP ${b}` : opName.get(op));
+		}
+		result.set(name, found.sort());
+	}
+	return result;
+}
+
+const plain = loops(paritySource('plain'));
+for (const form of ['async', 'waits']) {
+	const other = loops(paritySource(form));
+	for (const name of Object.keys(cases)) test(`${name}: the ${form} form adds no operation to its loops`, () => {
+		assert.ok(plain.get(name)?.length && other.get(name).length, 'the case needs a loop');
+		const known = [...plain.get(name)];
+		assert.deepEqual(other.get(name).filter(op => {
+			const at = known.indexOf(op);
+			if (at >= 0) known.splice(at, 1);
+			return at < 0;
+		}), []);
+	});
+}

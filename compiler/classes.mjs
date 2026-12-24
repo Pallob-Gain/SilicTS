@@ -1015,7 +1015,7 @@ export class ClassLanguage {
 		for (const [access, field] of sites) fn.recordSlots.set(access, slots.get(field.key));
 		return true;
 	}
-	// Only private, non-captured synchronous functions receive a selector.
+	// Only private, non-captured functions receive a selector.
 	// Public method signatures and callbacks keep their original arity.
 	parameterDispatch(declaration) {
 		if (!this.selectors?.size) return;

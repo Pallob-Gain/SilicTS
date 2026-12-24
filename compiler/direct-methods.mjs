@@ -167,10 +167,12 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 	// A factory's own expression may prove a common target, never a selector
 	// belonging to a different activation.
 	const exits = new Map();
-	function returned(call) {
+	const suspends = fn => !!fn && has(fn, ts.SyntaxKind.AsyncKeyword);
+	function returned(call, awaiting = false) {
 		if (!ts.isCallExpression(call) || !ts.isIdentifier(call.expression)) return;
 		const fn = declaration(call.expression);
-		if (!inputs.callers.has(fn) || fn.typeParameters || !fn.body) return;
+		// The call of an async function is a Promise, only its await a result.
+		if (!inputs.callers.has(fn) || fn.typeParameters || !fn.body || suspends(fn) !== awaiting) return;
 		if (!exits.has(fn)) exits.set(fn, factoryExits(fn.body));
 		const values = exits.get(fn);
 		if (!values) return;
@@ -203,7 +205,31 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 	// Keep construction evidence distinct from instance evidence: C.read
 	// is static, while (new C()).read may be inherited. Mark a site unknown
 	// before descent so a recursive call edge cannot prove itself.
-	const constructors = new Map();
+	const constructors = new Map(), delivered = new Map();
+	// What an await delivers. A Promise can wait in a stable local, and an
+	// async function passes on what its own returns deliver. A value that is
+	// no Promise stands for itself.
+	function awaited(value, depth) {
+		if (depth > 64) return;
+		while (wrapper(value)) value = value.expression;
+		if (delivered.has(value)) return delivered.get(value);
+		delivered.set(value, undefined);
+		const trace = expr => awaited(expr, depth + 1);
+		const all = values => {
+			let members = trace(values[0]);
+			for (let i = 1; members && i < values.length; i++) members = common(members, trace(values[i]));
+			return members;
+		};
+		const binding = declaration(value), result = returned(value, true);
+		let members;
+		if (result) members = all(result.argument ? [result.argument] : result.sources);
+		else if (ts.isConditionalExpression(value)) members = all([value.whenTrue, value.whenFalse]);
+		else if (binding && lexical(binding) && ts.isIdentifier(binding.name) && binding.initializer &&
+			!inputs.written.has(binding)) members = trace(binding.initializer);
+		else members = origin(value, false, depth + 1);
+		delivered.set(value, members);
+		return members;
+	}
 	function origin(value, constructor = false, depth = 0) {
 		if (depth > 64) return;
 		const cache = constructor ? constructors : origins;
@@ -250,6 +276,7 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 					members = common(members, trace(result.sources[i]));
 			}
 		} else if (wrapper(value)) members = trace(value.expression);
+		else if (ts.isAwaitExpression(value)) members = constructor ? undefined : awaited(value.expression, depth + 1);
 		else if (ts.isConditionalExpression(value)) members = common(trace(value.whenTrue), trace(value.whenFalse));
 		cache.set(value, members);
 		return members;
@@ -554,7 +581,8 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 	// have *one* concrete target. Do not clone the body or add type tests.
 	const forwarders = new Map();
 	for (const [fn, calls] of inputs.callers) {
-		if (!calls.length || !fn.body || fn.typeParameters?.length) continue;
+		// The Promise of an async adapter takes turns of its own.
+		if (!calls.length || !fn.body || fn.typeParameters?.length || suspends(fn)) continue;
 		// Both edges of a side-effect-free class guard sometimes forward the
 		// same virtual slot. Select that slot directly in the caller's loop.
 		const guarded = sameGuardedSlot(compiler, fn, tags.guards, declaration);

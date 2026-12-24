@@ -20,6 +20,7 @@ import { numberCallback } from './number-map.mjs';
 import { containerFlow } from './container-flow.mjs';
 import { instanceFields } from './instance-fields.mjs';
 import { returnedValues } from './array-callbacks.mjs';
+import { LocalRecords } from './crowded-records.mjs';
 
 const K = ts.SyntaxKind;
 const NUMBER = 11, BOOL = 12;
@@ -480,15 +481,12 @@ function copiedScalarCaptures(compiler, uses, scalar) {
 // object, the absence of accessors, or the width stored by a later write.
 export function machineRecordSites(compiler, classes) {
 	const { machine } = compiler;
-	const localRecords = new Map(), fieldCalls = new Map(), signatures = new Map(), candidates = [];
+	const localRecords = new LocalRecords(compiler), fieldCalls = new Map(), signatures = new Map(), candidates = [];
 	const fields = new Map(), layouts = new Map(), constructors = new Map(), inputs = new Map();
 	const uses = new Map(), classUses = new Map(), roots = new Map(), allocations = [], temporaries = [];
-	let startupSuspends = false;
 	function visit(node) {
 		node = compiledNode(compiler, node);
 		if (!node) return;
-		if ((ts.isAwaitExpression(node) || ts.isForOfStatement(node) && node.awaitModifier) &&
-			!ts.findAncestor(node, ts.isFunctionLike)) startupSuspends = true;
 		if (ts.isNewExpression(node)) allocations.push(node);
 		if (ts.isObjectLiteralExpression(node) && node.properties.length <= 8 && keyOf(outer(node).parent))
 			temporaries.push(node);
@@ -835,7 +833,7 @@ export function machineRecordSites(compiler, classes) {
 			}
 		}
 		if (!replaced && !calls.size && !params.size && !observesPrototype)
-			modules.plan(group, queue, sites, shape, factory, startupSuspends);
+			modules.plan(group, queue, sites, shape, factory);
 		for (const [access, desc] of sites) fields.set(access, desc);
 	}
 	for (const group of machineRecordGroups(compiler, roots, uses)) prove(group);
@@ -1048,7 +1046,7 @@ export function machineRecordSites(compiler, classes) {
 		...heap,
 		sealed, fieldMethods, scalarReceivers: receivers, caches: projected.caches, repeatedOwners: repeatedOwners(compiler, uses),
 		retainedLoops: retained?.loops, taggedItems: retained?.tagged,
-		temporarySites: temporarySites(compiler, candidates, uses, startupSuspends) };
+		temporarySites: temporarySites(compiler, candidates, uses) };
 }
 
 // A layout is only an allocation hint. FIELD_GET/SET additionally require a
@@ -1063,12 +1061,9 @@ export function typedHeapSites(compiler, classes) {
 			type.flags & ts.TypeFlags.BooleanLike ? BOOL : 0);
 	}
 	const inputs = new Map(), moduleFields = new Map(), sharedInstances = new Map();
-	let startupSuspends = false;
 	function visit(node) {
 		node = compiledNode(compiler, node);
 		if (!node) return;
-		if ((ts.isAwaitExpression(node) || ts.isForOfStatement(node) && node.awaitModifier) &&
-			!ts.findAncestor(node, ts.isFunctionLike)) startupSuspends = true;
 		if (ts.isNewExpression(node)) allocations.push(node);
 		if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
 			(node.expression.name.text === 'map' || node.expression.name.text === 'reduce') &&
@@ -1159,7 +1154,7 @@ export function typedHeapSites(compiler, classes) {
 	}
 	// A sealed body has no prototype or dynamic property table. Every alias
 	// must use exact scalar field operations, even on optional reads.
-	const sealed = new Set(), localRecords = new Map(), projections = new Map(), counts = new Map();
+	const sealed = new Set(), localRecords = new LocalRecords(compiler), projections = new Map(), counts = new Map();
 	function prove(root) {
 		const init = inner(root.initializer);
 		const factory = ts.isCallExpression(init) && moduleFactoryLiteral(compiler, root, init, uses, inner);
@@ -1368,7 +1363,7 @@ export function typedHeapSites(compiler, classes) {
 			ts.isVariableStatement(root.parent.parent) && ts.isSourceFile(root.parent.parent.parent)) {
 			if (shared && pending.some(decl => compiler.asyncLanguage.captured.has(compiler.resolveSymbol(decl.name)))) {
 				sharedInstances.set(root, { node: literal, pending, directSites, managedSites, mixedClass });
-			} else if (!startupSuspends && own.size <= 8 && hasWrites && pending.length === 1 &&
+			} else if (own.size <= 8 && hasWrites && pending.length === 1 &&
 				references.length === directSites.length &&
 				directSites.every(([access]) => access.getSourceFile() === root.getSourceFile() && access.pos >= root.end &&
 				ts.isIdentifier(access.expression) && !ts.findAncestor(access, parent =>
@@ -1565,7 +1560,7 @@ export function typedHeapSites(compiler, classes) {
 	const heap = { retainedLoops: retained?.loops, taggedItems: retained?.tagged,
 		scalarReceivers: receivers, signatures, caches, fieldMethods, constructors, inputs, methodSites, fields, sealed, copiedCaptures, localRecords, moduleFields, fieldCalls: projections, lists, listLoops, listMaps, listReductions, listPops, listPushes, numberProducer,
 		...eraseDataClasses(compiler, classUses, constructors, closed, classes, brands, projected) };
-	heap.temporarySites = temporarySites(compiler, roots, uses, startupSuspends);
+	heap.temporarySites = temporarySites(compiler, roots, uses);
 	heap.repeatedOwners = repeatedOwners(compiler, uses);
 	heap.moduleReceivers = moduleReceivers;
 	heap.sharedRecords = sharedRecords;

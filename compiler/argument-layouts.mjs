@@ -18,12 +18,15 @@ export function argumentLayouts(compiler, state) {
 	const { uses, fields, managedFields, sealed, constructors, closed, localRecords, projections,
 		binding, inner, outer, keyOf, shape, scalar, kindOf, chainRead, asserted } = state;
 	const calls = new Map(), visited = new Set(), scalarArgs = new Map();
+	// The result of an async function is a Promise. Its parameters have the
+	// same private inputs as those of any other function.
+	const suspends = fn => fn.modifiers?.some(m => m.kind === K.AsyncKeyword);
 
 	function direct(fn) {
 		if (calls.has(fn)) return calls.get(fn);
 		calls.set(fn, undefined);
 		if (!fn || !ts.isFunctionDeclaration(fn) || !fn.name || !ts.isSourceFile(fn.parent) ||
-			!graph.functions.has(fn) || !fn.body || fn.modifiers?.length || fn.asteriskToken ||
+			!graph.functions.has(fn) || !fn.body || fn.modifiers?.some(m => m.kind !== K.AsyncKeyword) || fn.asteriskToken ||
 			fn.typeParameters || compiler.asyncLanguage.namedValues.has(fn) ||
 			fn.parameters.some(p => !ts.isIdentifier(p.name) || p.name.text === 'this' ||
 				p.questionToken || p.initializer || p.dotDotDotToken)) return;
@@ -86,7 +89,7 @@ export function argumentLayouts(compiler, state) {
 			}
 			if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
 				const decl = graph.functionDeclaration(node.expression);
-				if (!direct(decl)?.includes(node)) return false;
+				if (!direct(decl)?.includes(node) || suspends(decl)) return false;
 				queue.add(decl);
 				return true;
 			}
@@ -148,7 +151,7 @@ export function argumentLayouts(compiler, state) {
 			if (ts.isReturnStatement(use)) {
 				const fn = owner(use);
 				const all = direct(fn);
-				if (!all) return false;
+				if (!all || suspends(fn)) return false;
 				// A private result discarded at every edge cannot escape, even
 				// if the callee's normal exits pass through a finally block.
 				if (state.machineGroup && all.every(call => ts.isExpressionStatement(call.parent))) return true;
@@ -426,7 +429,7 @@ export function argumentLayouts(compiler, state) {
 		}
 		// A factory may have only scalar inputs. Start from the result
 		// as well so every producer and every receiving caller is checked.
-		if (!visited.has(fn)) {
+		if (!visited.has(fn) && !suspends(fn)) {
 			const sig = checker.getSignatureFromDeclaration(fn);
 			const type = sig && checker.getReturnTypeOfSignature(sig);
 			if (type && !type.isUnion() && compiler.libraryLanguage.object(type) && !compiler.libraryLanguage.array(type)) prove(fn);

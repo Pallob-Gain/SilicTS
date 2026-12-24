@@ -534,3 +534,24 @@ test('register allocation preserves native code shape and may eliminate moves', 
 		assert.ok(retyped * 4 < shapes[0].functions.size, name + ' retyped ' + retyped + ' of ' + shapes[0].functions.size);
 	}
 });
+
+test('records that no longer fit the registers of a function stay on the heap', async () => {
+	// Each record has eight live fields. Together they need far more than 256 registers.
+	const records = 60, names = Array.from({ length: records }, (_, i) => i), keys = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+	const body = waits => `${names.map(i => `const r${i} = { ${keys.map((key, k) => `${key}: m * ${k + 1} + ${i}`).join(', ')} };`).join('\n')}
+${waits}
+let s = 0;
+${names.map(i => `r${i}.a += ${i}; s = (s * 3 + ${keys.map(key => `r${i}.${key}`).join(' + ')}) % 100003;`).join('\n')}`;
+	const source = `function plain(m: i32): i32 { ${body('')} return s; }
+async function waiting(m: i32): Promise<i32> { ${body('await 0;')} return s; }
+async function main(): Promise<void> { console.log(plain(3), plain(4), await waiting(3), await waiting(4)); console.log('done'); }
+main();`;
+	const model = m => { let s = 0; for (const i of names) s = (s * 3 + i + keys.reduce((sum, _, k) => sum + m * (k + 1) + i, 0)) % 100003; return s; };
+	const allocated = compile(source);
+	for (const name of ['plain', 'waiting']) {
+		const { allocated: used } = allocated.counts.findLast(item => item.name === name);
+		// The remaining records still use the free registers.
+		assert.ok(used > 128 && used <= 256, `${name} uses ${used}`);
+	}
+	assert.deepEqual((await execute(runtime, [allocated.file])).logs, [`${model(3)} ${model(4)} ${model(3)} ${model(4)}`, 'done']);
+});

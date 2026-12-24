@@ -3,10 +3,12 @@ import ts from 'typescript';
 
 // A single callback, export, alias or indirect invocation opens the input
 // set. Resolve shorthand properties as value references, just like calls.
+// An async function has the same inputs. Its result is a Promise, so a user
+// that follows results has to look for the await.
 export function closedCalls(graph, symbolOf, inspect, select, allowDefaults = false) {
 	const callers = new Map();
 	for (const fn of graph.functions) {
-		if (fn.name && ts.isSourceFile(fn.parent) && !fn.modifiers?.length && !fn.asteriskToken &&
+		if (fn.name && ts.isSourceFile(fn.parent) && !fn.modifiers?.some(m => m.kind !== ts.SyntaxKind.AsyncKeyword) && !fn.asteriskToken &&
 			fn.parameters.every(p => ts.isIdentifier(p.name) && p.name.text !== 'this' &&
 				(allowDefaults || !p.initializer) && !p.questionToken && !p.dotDotDotToken) &&
 			symbolOf(fn.name)?.declarations?.length === 1) callers.set(fn, []);

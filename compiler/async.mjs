@@ -243,7 +243,7 @@ export class AsyncLanguage {
 		const rest=parameters.findIndex(parameter=>parameter.dotDotDotToken);
 		callee.restIndex=rest<0?255:callee.captureCount+Number(receivesThis)+rest;
 		functions.set(declaration, callee);
-		if (!callee.captureCount && !receivesThis && !callee.async && !callee.generator)
+		if (!callee.captureCount && !receivesThis && !callee.generator)
 			callee.parameterDispatch = compiler.classes?.parameterDispatch(declaration);
 		const heap = compiler.machineFields ?? compiler.typedHeap;
 		callee.recordSignature = heap?.signatures.get(declaration);

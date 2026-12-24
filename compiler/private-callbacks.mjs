@@ -1,6 +1,6 @@
 // SilicTS direct calls through private callback parameters. Project license not selected.
 import ts from 'typescript';
-import { OP } from './opcodes.mjs';
+import { callOp } from './opcodes.mjs';
 import { closedCalls } from './closed-calls.mjs';
 
 // Demand one actual function at every incoming edge. Never infer a target
@@ -50,7 +50,7 @@ export function callbackPlans(c) {
 		let sites;
 		for (const fn of c.graph.functions) {
 			if (!ts.isFunctionDeclaration(fn) || !ts.isSourceFile(fn.parent) ||
-				fn.modifiers?.length || fn.typeParameters || fn.asteriskToken) continue;
+				fn.modifiers?.some(m => m.kind !== ts.SyntaxKind.AsyncKeyword) || fn.typeParameters || fn.asteriskToken) continue;
 			const param = fn.parameters.find(p => p.type && (ts.isFunctionTypeNode(p.type) ||
 				ts.isTypeReferenceNode(p.type) && c.checker.getTypeAtLocation(p).getCallSignatures().length === 1));
 			if (!param || !ts.isIdentifier(param.name)) continue;
@@ -92,5 +92,5 @@ export function callWithCallback(fn, callee, node) {
 		if (i !== index) args.push(fn.expression(arg));
 		else args.push(...fn.compiler.asyncLanguage.capturePrefix(fn, target, body, arg));
 	}
-	return fn.callValues(OP.CALL, callee.id, args, node);
+	return fn.callValues(callOp(callee), callee.id, args, node);
 }

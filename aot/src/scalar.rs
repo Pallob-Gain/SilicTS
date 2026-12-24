@@ -66,7 +66,10 @@ fn optional_index_read(opcode: u8, b: usize) -> bool {
 /// their flag in the frame, where the plans of whole traversals expect it.
 fn frame_result(function: &Function, operation: Operation) -> Option<Kind> {
     let Operation::Value { opcode, a, b, .. } = operation else { return None };
-    let plain = matches!(opcode, 35 | 54 | 55 | 84)
+    // An await of a scalar returns its operand. Any other await with a verified
+    // result has written the value behind the Promise to the frame.
+    let settled = opcode == 42 && !verified_kind(function, b).is_some_and(Kind::native);
+    let plain = (settled || matches!(opcode, 35 | 54 | 55 | 84))
         && !guarded_index_read(opcode, b) && !optional_index_read(opcode, b) && !(opcode == 55 && matches!(b, 209 | 214..=217))
         && writes(operation) == [Some(a), None];
     plain.then(|| verified_kind(function, a)).flatten().filter(|kind| kind.native())
@@ -2010,8 +2013,8 @@ fn await_predecessors(
         return Vec::new();
     }
     let eligible = |pc: usize| {
-        let Operation::Value { opcode: 42, a, .. } = f.blocks[pc].operation else { return None; };
-        if !matches!(ready[pc], NATIVE_AWAIT | AWAIT_READY_DISCARD) || !f.storage_free(a) {
+        let Operation::Value { opcode: 42, a, b, .. } = f.blocks[pc].operation else { return None; };
+        if !matches!(ready[pc], NATIVE_AWAIT | AWAIT_READY_DISCARD) || !f.storage_free(a) || !f.storage_free(b) {
             return None;
         }
         // The operand occupies the low byte and is never an owner.
@@ -4253,8 +4256,8 @@ pub(super) fn emit(
                 return NativeUses::new(function, &consumers);
             }
             for block in &function.blocks {
-                if let Operation::Value { opcode: 42, a, .. } = block.operation {
-                    consumers[block.pc] = analysis.kinds[a].native()
+                if let Operation::Value { opcode: 42, a, b, .. } = block.operation {
+                    consumers[block.pc] = analysis.kinds[a].native() && analysis.kinds[b].native()
                         && analysis.ready_awaits.get(block.pc) != Some(&uvm_runtime::aot::AWAIT_READY_DISCARD);
                 } else if let Operation::Value { opcode: 74, a, .. } = block.operation {
                     // A cached field store after reentry can read its source
@@ -4268,6 +4271,16 @@ pub(super) fn emit(
             NativeUses::new(function, &consumers)
         }).flatten();
     let needs_copy = |pc: usize, reg| native_uses.as_ref().is_none_or(|uses| uses.needs(pc + 1, reg));
+    // The runtime wrote this verified result to its frame slot.
+    let load_frame_result = |out: &mut String, pc: usize, a: usize| {
+        if needs_copy(pc, a) {
+            match native_layout.filter(|_| analysis.kinds[a] != Kind::UInt32) {
+                Some(layout) => spills::load_result(out, analysis.kinds[a], a, pc, layout),
+                None => load_scalar(out, a, analysis.kinds[a], &format!("result_{pc}"), "primitive_reload_trap"),
+            }
+        }
+        writeln!(out, "  store i1 false, ptr %dirty_{a}").unwrap();
+    };
     let restore = if analysis.suspends {
         native_uses.as_ref().and_then(|uses| uses.resume_loads(function, &analysis.resumes))
     } else {
@@ -5091,7 +5104,11 @@ pub(super) fn emit(
             let status = format!("await_slow_{pc}");
             writeln!(out, "  %{} = call i32 @uvm_aot_await(ptr %ctx, i32 {a}, i32 {b}, i32 {})", status, uvm_runtime::aot::AWAIT_PARK).unwrap();
             fast_status(out, &status, &status, &next);
-            if forward {
+            if forward && in_frame(&function.blocks[pc]) {
+                writeln!(out, "await_copy_{pc}:\n  ; silicts-internal").unwrap();
+                load_frame_result(out, pc, a);
+                writeln!(out, "  br label %pc_{}", pc + 1).unwrap();
+            } else if forward {
                 forward_await(out, pc, a, b, analysis, native_await);
             }
             continue;
@@ -5460,7 +5477,7 @@ class_ready_{pc}:
                         writeln!(out, "  %value_{pc} = call i32 @uvm_aot_{name}(ptr %ctx, i32 {slot}, i32 {b}, i32 {c})").unwrap();
                     }
                 }
-                if opcode == 42 && analysis.kinds[a].native() && needs_copy(pc, a) {
+                if opcode == 42 && analysis.kinds[a].native() && !in_frame(block) && needs_copy(pc, a) {
                     let status = format!("value_{pc}");
                     fast_status(out, &status, &status, &format!("await_copy_{pc}"));
                     forward_await(out, pc, a, b, analysis, false);
@@ -5494,19 +5511,18 @@ class_ready_{pc}:
                     } else {
                         scalar_reload_after_effect(out, id, pc, a, analysis, &next, "buffer", delivered, join(), next_site);
                     }
-                } else if matches!(opcode, 40..=43 | 56..=58 | 61..=64) || (opcode == 55 && b == 209) {
-                    unwind.status(out, pc, &format!("value_{pc}"), block.catch, Some(&next));
                 } else if in_frame(block) {
                     let ready = format!("result_ready_{pc}");
-                    fast_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &ready);
-                    writeln!(out, "{ready}:\n  ; silicts-internal").unwrap();
-                    if needs_copy(pc, a) {
-                        match native_layout.filter(|_| analysis.kinds[a] != Kind::UInt32) {
-                            Some(layout) => spills::load_result(out, analysis.kinds[a], a, pc, layout),
-                            None => load_scalar(out, a, analysis.kinds[a], &format!("result_{pc}"), "primitive_reload_trap"),
-                        }
+                    if opcode == 42 {
+                        unwind.status(out, pc, &format!("value_{pc}"), block.catch, Some(&ready));
+                    } else {
+                        fast_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &ready);
                     }
-                    writeln!(out, "  store i1 false, ptr %dirty_{a}\n  br label %{next}").unwrap();
+                    writeln!(out, "{ready}:\n  ; silicts-internal").unwrap();
+                    load_frame_result(out, pc, a);
+                    writeln!(out, "  br label %{next}").unwrap();
+                } else if matches!(opcode, 40..=43 | 56..=58 | 61..=64) || (opcode == 55 && b == 209) {
+                    unwind.status(out, pc, &format!("value_{pc}"), block.catch, Some(&next));
                 } else {
                     fast_status(out, &format!("value_{pc}"), &format!("value_{pc}"), &next);
                 }

@@ -91,21 +91,23 @@ function throwSourceDiagnostics(diagnostics) {
 export function compileSourceArtifact(source, options) {
 	// Captures passed as leading arguments make the argument windows of a
 	// caller longer. When one no longer fits its frame, compile once more with
-	// closures for the private helpers it calls. Each round adds a helper.
+	// closures for the private helpers it calls. Each round adds a helper. If
+	// that is not enough, the least used local records go back to the heap.
 	const closed = new Set();
 	for (;;) {
-		const crowded = new Set();
-		try { return compileProgram(source, options, closed, crowded); }
+		const crowded = new Set(), crowdedRecords = new Set();
+		try { return compileProgram(source, options, closed, crowded, crowdedRecords); }
 		catch (error) {
 			const known = closed.size;
 			for (const helper of crowded) closed.add(helper);
+			if (closed.size === known) for (const record of crowdedRecords) closed.add(record);
 			if (closed.size === known) throw error;
 		}
 	}
 }
 
 function compileProgram(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion = MACHINE_PACKAGE_VERSION, numerics = 'machine', sdkDirectory: directory,
-	projectRoot, numericWarnings, warningsAsErrors } = {}, closedHelpers, crowdedHelpers) {
+	projectRoot, numericWarnings, warningsAsErrors } = {}, closedHelpers, crowdedHelpers, crowdedRecords) {
 	if (packageVersion !== MACHINE_PACKAGE_VERSION)
 		throw new Error(`Package version must be ${MACHINE_PACKAGE_VERSION}. Rebuild from source with the current compiler.`);
 	assets = assetMode(assets);
@@ -205,7 +207,7 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 	compiler.sourceMap = new SourceMapCollector(lowered.keys());
 	compiler.prune = prune !== false;
 	compiler.packageVersion = packageVersion;
-	Object.assign(compiler, { closedHelpers, crowdedHelpers });
+	Object.assign(compiler, { closedHelpers, crowdedHelpers, crowdedRecords });
 	compiler.resources = publicResources(publicDir, assets);
 	const binary = compiler.compile();
 	const warnings = referenceCycleWarnings(compiler, sdkDirectory);

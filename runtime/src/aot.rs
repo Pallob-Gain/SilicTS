@@ -991,8 +991,11 @@ impl Package {
         direct
     }
 
-    /// Upper bound on the depth at entry to each verified body. A callback,
-    /// resumed generator or async entry can have an arbitrary parent stack.
+    /// Upper bound on the depth at entry to each verified body. A callback
+    /// or resumed generator can have an arbitrary parent stack. An async body
+    /// starts one level below its caller. After a wait the scheduler continues
+    /// it at depth 1, or at 2 while it holds the turn of its caller, so a
+    /// resumption is never deeper than the call.
     /// Relaxing the direct edges to saturation marks recursive components
     /// and all of their descendants without recursively walking the graph.
     #[cfg(not(target_os = "espidf"))]
@@ -1007,8 +1010,8 @@ impl Package {
         for (i, function) in self.functions.iter().enumerate() {
             for op in &function.code {
                 match op.opcode {
-                    33 => edges[i].push(op.b),
-                    36 | 41 | 61 => bounds[op.b] = MAX_CALL_DEPTH,
+                    33 | 41 => edges[i].push(op.b),
+                    36 | 61 => bounds[op.b] = MAX_CALL_DEPTH,
                     _ => {}
                 }
             }

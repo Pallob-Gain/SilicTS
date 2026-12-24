@@ -1,7 +1,7 @@
 // SilicTS typed Map and Set argument slots. Project license not selected.
 import { OP, REP } from './opcodes.mjs';
 import { cellView } from './cells.mjs';
-import { registerRepresentations } from './types.mjs';
+import { promisedResults, registerRepresentations } from './types.mjs';
 
 // get, set, has and delete of a Map, then add, has and delete of a Set.
 const ARGUMENTS = new Map([[161, 2], [162, 3], [163, 2], [164, 2], [168, 2], [169, 2], [170, 2]]);
@@ -49,7 +49,8 @@ export function checkCopies(fn, compiler, info, handlers) {
 	});
 	if (!hidden.size) return;
 	const prove = (parameters, results) => registerRepresentations({ registers: fn.registers, instructions: visible }, compiler.constants,
-		info.arity.get(fn.id) ?? 0, handlers, parameters, results, compiler.packageVersion, info.states, cellView(info, fn.id));
+		info.arity.get(fn.id) ?? 0, handlers, parameters, results, compiler.packageVersion, info.states, cellView(info, fn.id),
+		promisedResults(fn, info.arity.get(fn.id) ?? 0, handlers, info.delivered));
 	const exact = prove(info.parameters[fn.id], info.results);
 	// Registers that receive an unchecked value keep their opaque kind.
 	const typed = reg => reps[reg] === REP.DYN && !hidden.has(reg) && scalar(exact[reg]);

@@ -181,7 +181,7 @@ export function machineModuleOwners(compiler, uses, copiedCaptures, { inner, out
 		const lifetime = moduleOwner(compiler, root, pending, reads, uses, { inner, outer, chainRead, carried });
 		if (lifetime) share(key, lifetime.direct);
 	}
-	function plan(group, queue, sites, shape, factory, startupSuspends) {
+	function plan(group, queue, sites, shape, factory) {
 		for (const root of group) {
 			if (!moduleRoot(root)) continue;
 			const { key, pending, aliases, reads } = component(root, group, queue, sites);
@@ -206,7 +206,7 @@ export function machineModuleOwners(compiler, uses, copiedCaptures, { inner, out
 					if (moduleRoot(id.valueDeclaration)) share(id, lifetime.direct);
 					else copiedCaptures.add(id);
 				}
-			} else if (!factory && writes && !startupSuspends && shape.length <= 8 && pending.length === 1 &&
+			} else if (!factory && writes && shape.length <= 8 && pending.length === 1 &&
 				reads.every(([access]) => !ts.findAncestor(access, n => ts.isFunctionLike(n) ||
 					ts.isClassLike(n) || ts.isTryStatement(n)))) {
 				moduleFields.set(root, { node, keys: shape.map(([name]) => name), sites: reads });

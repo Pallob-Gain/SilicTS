@@ -9,7 +9,7 @@ const numeric = new Set([K.PlusToken, K.MinusToken, K.AsteriskToken]);
 
 // Collect only linear, block-local const chains. A single syntactic use
 // under a second loop or in a closure can observe earlier mutations.
-export function temporarySites(c, roots, uses, startupSuspends) {
+export function temporarySites(c, roots, uses) {
 	const sites = new Map();
 	for (const root of roots) {
 		if (!(root.parent.flags & ts.NodeFlags.Const) || !ts.isVariableStatement(root.parent.parent) ||
@@ -17,8 +17,7 @@ export function temporarySites(c, roots, uses, startupSuspends) {
 				ts.isObjectLiteralExpression(root.initializer))) continue;
 		const block = root.parent.parent.parent;
 		if (!ts.isBlock(block) || !ts.findAncestor(block, n => ts.isIterationStatement(n, false)) ||
-			ts.findAncestor(block, ts.isTryStatement) ||
-			startupSuspends && !ts.findAncestor(block, ts.isFunctionLike)) continue;
+			ts.findAncestor(block, ts.isTryStatement)) continue;
 		const aliases = [];
 		let decl = root;
 		for (;;) {

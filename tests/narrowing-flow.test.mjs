@@ -24,6 +24,10 @@ const rejected = {
 		run(CALL + 'while (n < 2 || this.v !== undefined) { return this.v + 1; } return 5;', { n: 1 }),
 		run(START + 'do { this.lose(); n--; } while (this.v === undefined && n > 0); return this.v + 1;', { n: 1 }),
 	],
+	'a value that reads its own variable': [
+		`let v: i32 | undefined = 1; function lose(): void { v = undefined; } function f(): i32 { if (v === undefined) return 0; lose(); v = v; return v + 1; }\nconsole.log(f());`,
+		`let v: i32 | undefined = 1, w: i32 | undefined = 2; function lose(): void { v = undefined; w = undefined; } function f(): i32 { if (v === undefined || w === undefined) return 0; for (let i = 0; i < 3; i++) { v = w; w = v; lose(); } return v + 1; }\nconsole.log(f());`,
+	],
 	'a key or a receiver inside a pattern': [
 		run(START + "this.lose(); const { ['v']: x } = this; return x + 1;"),
 		run(START + '[this.l[this.v]] = this.next(); return this.l[1];', { members: `${FIELD} l: i32[] = [0, 0, 0]; next(): i32[] { this.v = undefined; return [4]; }` }),
@@ -122,6 +126,13 @@ const accepted = {
 		run(CALL + "return String((this.v) ?? 9) + String((this.v) || 8);", { type: 'i32 | string' }),
 		run(CALL + 'switch ((this.v)) { case undefined: return 4; case 1: return 5; } return 6;'),
 		`let v: i32 | undefined = 1; function lose(): i32 { v = undefined; return 2; } const f = (a: i32 = v !== undefined ? lose() + (v ?? 9) : 0): i32 => a;\nconsole.log(f());`,
+	],
+	'a value that reads its own variable': [
+		"let name: string | undefined; const clear = (): void => { name = undefined; }; clear(); name = name ?? 'default';\nconsole.log(name);",
+		`let on: boolean | undefined, n: i32 | undefined; function clear(): void { on = undefined; n = undefined; }
+			function f(): i32 { n = n ?? 5; clear(); n = n ?? 6; const k = n; n = k; n = n + 1; clear(); on = on || on; return (n ?? 100) + k + (on === undefined ? 1 : 0); }\nconsole.log(f());`,
+		`let a: string | undefined, b: string | undefined, c: string | undefined; function clear(): void { a = undefined; }
+			function turn(rounds: i32): string { let out = ''; for (let i = 0; i < rounds; i++) { const old = a; a = b ?? c ?? 'a' + i; b = c ?? old; c = old ?? a; if (i % 3 === 2) clear(); out += (a ?? '-') + (b ?? '-') + (c ?? '-') + ' '; } return out; }\nconsole.log(turn(9));`,
 	],
 	'a member test proves its object': [
 		`interface Ok { ok: true; value: i32; } interface Bad { ok: false; error: string; }

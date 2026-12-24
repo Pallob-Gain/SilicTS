@@ -22,7 +22,7 @@
 
 import { CALL_DISCARD, OP, writes, writesA } from './opcodes.mjs';
 import { KNOWN, WINDOWS, reads, rename, window } from './operands.mjs';
-import { discardableResult, indirectEntries, markBoundaries, markBoxes, registerRepresentations, programTypes, stateRepresentations, REP } from './types.mjs';
+import { discardableResult, indirectEntries, markBoundaries, markBoxes, promisedResults, registerRepresentations, programTypes, stateRepresentations, REP } from './types.mjs';
 import { MACHINE_OP, MACHINE_PACKAGE_VERSION, RECORD_REP, checkMachineOperands, unaryMachineOp } from './numeric-bytecode.mjs';
 import { holdLoopFields } from './loop-fields.mjs';
 import { insertPolls } from './polls.mjs';
@@ -32,6 +32,7 @@ import { argumentSources, checkCopies, shareArgumentWindows } from './collection
 import { cellView } from './cells.mjs';
 import { checkOperands } from './checked-operands.mjs';
 import { dropUnreadStarts } from './unread-starts.mjs';
+import { crowdedRecords } from './crowded-records.mjs';
 
 export const MAX_REGISTERS = 256;
 export const MAX_VIRTUAL_REGISTERS = 65535;
@@ -44,7 +45,7 @@ const TRACED_FIELD = 13;
 // The sharing classes of `managedArguments` and `storeSinks`, and of results
 // without a reader. Each needs a number of its own: `shareArgumentWindows`
 // takes 64 to 191, and the other classes of `allocateFunction` are below 32.
-const ARGUMENTS = 255, SINK = 254, UNREAD = 63;
+const ARGUMENTS = 255, SINK = 254, AWAITED = 253, UNREAD = 63;
 // Instructions with a normal successor and an exceptional edge to the handler.
 const CAUGHT = new Set([33, 40, 42, 43, 56, 57, 58, 61, 64]);
 // A failing typed JSON.parse<T> enters the catch block before writing its result.
@@ -378,6 +379,8 @@ export function allocateFunction(fn, compiler, info = information(compiler)) {
 	// have one type, reached in one round. Any other value in the slot of a
 	// cell would end the proof of its variable (`capturedCells`).
 	const cells = info.cells?.of[fn.id];
+	// The same holds for Promises whose await has a known type.
+	const promises = info.promises?.[fn.id];
 	const cellOf = register => {
 		const cell = cells?.[register] ?? -1;
 		return cell < 0 || info.cells.kinds[cell] === REP.DYN ? -1 : info.cells.kinds[cell] << 8 | info.cells.settled[cell];
@@ -465,6 +468,12 @@ export function allocateFunction(fn, compiler, info = information(compiler)) {
 	// A native element store leaves its unread result alone, so that slot must
 	// not hold a value from elsewhere. Such results share one slot of their own.
 	if (reps) for (const register of storeSinks(code)) if (shared[register]) shared[register] = SINK;
+	// The AOT reads a list inline while its slot holds nothing but lists that
+	// this function made. A wait brings a Promise and an unknown value, so
+	// they keep out of those slots.
+	if (reps && code.some(([op, , selector]) => op === OP.VALUE_OP && (selector === 212 || selector === 219)))
+		for (const [op, a, b] of code) if (op === OP.AWAIT)
+			for (const register of [a, b]) if (shared[register]) shared[register] = AWAITED;
 	const any = new Uint8Array(registers).fill(1);
 	for (const handler of handlers) for (const classes of [shared, joined, any]) classes[handler.catchRegister] = 0;
 	// A window that would be private shares with others of its kind only. No
@@ -528,7 +537,7 @@ export function allocateFunction(fn, compiler, info = information(compiler)) {
 						const owner = owners[candidate + i], register = unit.start + i;
 						if (classes[candidate + i] !== kind || !(busy[candidate + i] < unit.low) ||
 							(reps && reps[owner] !== reps[register]) || (rounds && rounds[owner] !== rounds[register]) ||
-							cells && cellOf(owner) !== cellOf(register)) { fits = false; break; }
+							cells && cellOf(owner) !== cellOf(register) || rounds && promises && promises[owner] !== promises[register]) { fits = false; break; }
 					}
 					if (fits) { base = candidate; break; }
 				}
@@ -807,7 +816,8 @@ function splitLookupSum(fn, compiler, info, baseline, boundary) {
 		});
 		const split = { ...fn, registers: fn.registers + 1, instructions };
 		const splitReps = registerRepresentations(split, compiler.constants, arity, [],
-			info.parameters[fn.id], info.results, compiler.packageVersion, info.states, cellView(info, fn.id));
+			info.parameters[fn.id], info.results, compiler.packageVersion, info.states, cellView(info, fn.id),
+			promisedResults(split, arity, [], info.delivered));
 		if (!numeric(splitReps[fn.registers])) continue;
 		// The proof of the prefix makes the check of such a copy needless.
 		for (const ins of instructions) {
@@ -825,7 +835,8 @@ function splitLookupSum(fn, compiler, info, baseline, boundary) {
 		try { checkMachineOperands(instructions, splitReps, fn.id); } catch { continue; }
 		const settled = info.settled?.[fn.id];
 		const splitInfo = { ...info, machineReps: { [fn.id]: splitReps },
-			settled: settled && { [fn.id]: [...settled, settled[dest]] } };
+			settled: settled && { [fn.id]: [...settled, settled[dest]] },
+			promises: info.promises?.[fn.id] && { [fn.id]: [...info.promises[fn.id], info.promises[fn.id][dest]] } };
 		const plan = allocateFunction(split, compiler, splitInfo) ?? { ...split, handlers: [] };
 		if (plan.registers <= Math.min(MAX_REGISTERS, baseline + 8)) return plan;
 	}
@@ -1043,7 +1054,8 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			info = information(compiler);
 			proof = programTypes(compiler, { lowerOrdering });
 		}
-		Object.assign(info, { machineReps: proof.registers, parameters: proof.parameters, results: proof.results, settled: proof.settled, cells: proof.cells });
+		Object.assign(info, { machineReps: proof.registers, parameters: proof.parameters, results: proof.results, settled: proof.settled,
+			promises: proof.promises, delivered: proof.delivered, cells: proof.cells });
 	}
 	if (typed && enabled) {
 		let proof = programTypes(compiler, { lowerOrdering });
@@ -1100,8 +1112,8 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			if (!kept.length) current = programTypes(compiler, { lowerOrdering });
 		}
 		for (const { fn, input } of bindings) fn.scalarInputs = fn.scalarInputs.filter(other => other !== input);
-		const { registers, parameters, results, settled, cells } = current;
-		Object.assign(info, { machineReps: registers, parameters, results, settled, cells });
+		const { registers, parameters, results, settled, promises, delivered, cells } = current;
+		Object.assign(info, { machineReps: registers, parameters, results, settled, promises, delivered, cells });
 	}
 	let overflow;
 	for (const fn of compiler.functions) {
@@ -1138,6 +1150,7 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 		if (fn.registers > MAX_REGISTERS) {
 			overflow ??= { fn, allocated: !!result };
 			for (const helper of fn.directHelpers ?? []) compiler.crowdedHelpers?.add(helper);
+			for (const record of crowdedRecords(fn, fn.registers - MAX_REGISTERS)) compiler.crowdedRecords?.add(record);
 		}
 	}
 	if (overflow) {

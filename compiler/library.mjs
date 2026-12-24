@@ -188,6 +188,7 @@ export class LibraryLanguage {
 		if (!plan || fn.fixedRegisters || fn.generator || fn.local(declaration.name) ||
 			this.compiler.asyncLanguage.captured.has(this.compiler.resolveSymbol(declaration.name))) return false;
 		if (receiver) return bindReceiver(fn, declaration, receiver);
+		(fn.localRecords ??= []).push({ declaration, plan });
 		if (plan.replacements) return bindCarried(fn, heap, declaration, plan);
 		const { node, keys, sites } = plan;
 		// Only erased, copy-only constructors have no prototype work,

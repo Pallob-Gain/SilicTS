@@ -14,9 +14,11 @@ function check(executable, args, expected, trap) {
 	const frames = decodeOutput(result.stdout);
 	assert.equal(result.status, trap ? 1 : 0, result.stderr || JSON.stringify(frames[0]?.failure));
 	if (trap) {
-		assert.ok(frames[0]?.faulted && frames[0].disposed);
-		assert.deepEqual(frames[0].logs, expected);
-		assert.equal(frames[0].failure.message, trap);
+		// A program that waits can stop in a later frame.
+		const last = frames.findIndex(frame => frame.faulted);
+		assert.ok(last >= 0 && frames[last].disposed);
+		assert.deepEqual(frames.slice(0, last + 1).flatMap(frame => frame.logs), expected);
+		assert.equal(frames[last].failure.message, trap);
 	} else {
 		assert.ok(frames.length >= 2);
 		for (const frame of frames) assert.equal(frame.faulted, false, JSON.stringify(frame.failure));

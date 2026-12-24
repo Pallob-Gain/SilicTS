@@ -97,12 +97,39 @@ function dependentResult([opcode, , b, c], reps) {
 	return REP.DYN;
 }
 
+/** What an await of each register delivers, or REP.DYN. The Promise of a direct
+ * async call settles with the value that the function returns, and a value of
+ * a known type is no Promise that it would have to follow first. A register
+ * keeps this fact only if every write to it is such a call or a copy of one.
+ */
+export function promisedResults(fn, arity, handlers, delivered) {
+	const code = fn.instructions, promised = new Uint16Array(Math.max(fn.registers, 1)).fill(UNSEEN), copies = [];
+	const merge = (slot, rep) => {
+		if (rep === UNSEEN || promised[slot] === rep || promised[slot] === REP.DYN) return false;
+		promised[slot] = promised[slot] === UNSEEN ? rep : REP.DYN;
+		return true;
+	};
+	for (let slot = 0; slot < arity; ++slot) merge(slot, REP.DYN);
+	for (const handler of handlers) merge(handler.catchRegister, REP.DYN);
+	for (const instruction of code) {
+		if (instruction[0] === OP.MOVE) copies.push(instruction);
+		else if (instruction[0] === OP.ASYNC_CALL) merge(instruction[1], delivered[instruction[2]]);
+		else for (const slot of writes(instruction)) merge(slot, REP.DYN);
+	}
+	for (let changed = true; changed;) {
+		changed = false;
+		for (const [, to, from] of copies) changed = merge(to, promised[from]) || changed;
+	}
+	return promised.map(rep => rep === UNSEEN ? REP.DYN : rep);
+}
+
 /** Compute one conservative representation over every write to each slot.
  * The worklist includes back edges, disjoint lifetimes, unreachable writes and
  * implicit call/catch/resume inputs. Each slot changes at most twice.
- * `cells` types the captured variables of this function (`solveCells`).
+ * `cells` types the captured variables of this function (`solveCells`), and
+ * `promised` the values behind its awaits (`promisedResults`).
  */
-export function registerRepresentations(fn, constants, arity, handlers, parameters, results, version = 38, states = undefined, cells = undefined) {
+export function registerRepresentations(fn, constants, arity, handlers, parameters, results, version = 38, states = undefined, cells = undefined, promised = undefined) {
 	const count = Math.max(fn.registers, 1);
 	const reps = new Uint16Array(count).fill(UNSEEN);
 	const dependents = new Array(count), pending = [];
@@ -123,6 +150,8 @@ export function registerRepresentations(fn, constants, arity, handlers, paramete
 			// BigInt uses these selectors too. Every operand must prove Number.
 			const base = c & 0xffff;
 			for (let i = 0; i < (c >>> 16); ++i) (dependents[base + i] ??= []).push(instruction);
+		} else if (opcode === OP.AWAIT && promised && promised[b] !== REP.DYN) {
+			merge(instruction[1], promised[b]);
 		} else if (opcode === OP.MOVE || opcode === OP.NEG || binary ||
 			(version === MACHINE_PACKAGE_VERSION && (opcode === OP.AWAIT || opcode === OP.SEQ_GET))) {
 			(dependents[b] ??= []).push(instruction);
@@ -251,9 +280,15 @@ export function programTypes(program, { lowerOrdering } = {}) {
 	for (const handler of program.handlers ?? []) handlers[handler.function].push(handler);
 	const excluded = indirectEntries(program), states = stateRepresentations(program);
 	let parameters = arity.map(n => new Uint16Array(n)), results = new Uint16Array(functions.length);
+	let delivered = new Uint16Array(functions.length), promised;
+	const waits = functions.map(fn => packageVersion === MACHINE_PACKAGE_VERSION &&
+		fn.instructions.some(([op]) => op === OP.ASYNC_CALL) && fn.instructions.some(([op]) => op === OP.AWAIT));
 	const cells = packageVersion === MACHINE_PACKAGE_VERSION ? capturedCells(functions, arity, handlers, hostEntries(program)) : undefined;
-	const solve = () => solveCells(functions, cells, UNSEEN, (id, view) =>
-		registerRepresentations(functions[id], constants, arity[id], handlers[id], parameters[id], results, packageVersion, states, view));
+	const solve = () => {
+		promised = functions.map((fn, id) => waits[id] ? promisedResults(fn, arity[id], handlers[id], delivered) : undefined);
+		return { promised, ...solveCells(functions, cells, UNSEEN, (id, view) =>
+			registerRepresentations(functions[id], constants, arity[id], handlers[id], parameters[id], results, packageVersion, states, view, promised[id])) };
+	};
 	// The first round from which each register keeps its final type. Registers
 	// with different rounds must not share a slot: the merged slot could delay
 	// a result past the last round or make its proof depend on itself.
@@ -263,7 +298,7 @@ export function programTypes(program, { lowerOrdering } = {}) {
 	for (let round = 0; round < 4; ++round) {
 		const current = solve();
 		const inputs = arity.map(n => new Uint16Array(n).fill(UNSEEN));
-		const outputs = new Uint16Array(functions.length).fill(UNSEEN);
+		const outputs = new Uint16Array(functions.length).fill(UNSEEN), settles = new Uint16Array(functions.length);
 		for (const [id, fn] of functions.entries()) {
 			const reps = current.registers[id];
 			for (const [op, a, b, c] of fn.instructions) {
@@ -277,19 +312,30 @@ export function programTypes(program, { lowerOrdering } = {}) {
 			}
 		}
 		for (const [id, input] of inputs.entries()) {
-			// The caller of an async function receives its Promise.
-			if (excluded.has(id) || functions[id].async || outputs[id] === UNSEEN) outputs[id] = REP.DYN;
+			if (excluded.has(id) || outputs[id] === UNSEEN) outputs[id] = REP.DYN;
+			// The caller of an async function receives its Promise, and an
+			// await of it the value. A nullish value stays opaque there.
+			if (functions[id].async) {
+				if (outputs[id] !== REP.NULL && outputs[id] !== REP.UNDEFINED) settles[id] = outputs[id];
+				outputs[id] = REP.DYN;
+			}
 			if (input[0] === UNSEEN) input.fill(REP.DYN);
 			else if (excluded.has(id)) input.fill(REP.DYN, functions[id].captureCount ?? 0);
 		}
 		parameters = inputs;
 		results = outputs;
+		delivered = settles;
 		rounds.push(current);
 	}
 	const { registers, kinds } = solve(), settledCells = new Uint8Array(kinds.length);
+	// The value behind each Promise with the first round that knows it.
+	const promises = promised.map(reps => reps && Uint32Array.from(reps));
 	for (const [round, current] of rounds.entries()) {
 		for (const [id, reps] of current.registers.entries())
 			for (let r = 0; r < reps.length; r++) if (reps[r] !== registers[id][r]) settled[id][r] = round + 1;
+		for (const [id, reps] of current.promised.entries())
+			for (let r = 0; r < (reps?.length ?? 0); r++)
+				if (reps[r] !== promised[id][r]) promises[id][r] = promised[id][r] | round + 1 << 16;
 		for (let cell = 0; cell < kinds.length; cell++) if (current.kinds[cell] !== kinds[cell]) settledCells[cell] = round + 1;
 	}
 	// Check only the final proof. Intermediate rounds start with opaque
@@ -306,7 +352,7 @@ export function programTypes(program, { lowerOrdering } = {}) {
 					throw new Error('Discarded CALL needs an immediate return in function ' + id);
 		}
 	}
-	return { registers, parameters, results, settled, cells: cells && { of: cells.of, kinds, settled: settledCells } };
+	return { registers, parameters, results, settled, promises, delivered, cells: cells && { of: cells.of, kinds, settled: settledCells } };
 }
 
 export function writeRegisterTypes(writer, program) {

@@ -69,9 +69,9 @@ class Flow {
 		// Moving parts of the path can switch to another object during a store.
 		this.fixed = reference.steps.length < 2 && !check.sound.assignments.get(reference.root)?.length;
 		this.unstable = reference.unstable;
-		this.run(owner);
 	}
-	run(owner) {
+	run() {
+		const { owner } = this;
 		// The caller may have tested the value before an inline call.
 		let outer = owner;
 		while (ts.isParenthesizedExpression(outer.parent ?? outer)) outer = outer.parent;
@@ -427,7 +427,7 @@ export class NarrowingCheck {
 	retested = new Map();
 	/** Marks a value that can hold every declared type. */
 	every = new Set([undefined]);
-	#flows = new Map(); #references = new WeakMap(); #sources = new Map(); #active = new Set();
+	#flows = new Map(); #references = new WeakMap(); #sources = new Map(); #active = new Set(); #running = []; #open = 0;
 	constructor(sound) { this.sound = sound; this.checker = sound.checker; this.effects = new Effects(sound); }
 
 	// References. The path names fields and constant keys below a variable or `this`.
@@ -549,7 +549,11 @@ export class NarrowingCheck {
 	valueExtras(node) {
 		const at = bare(node), extras = (...list) => list.includes(this.every) ? this.every : join(...list) ?? clean;
 		if (ts.isConditionalExpression(at)) return extras(this.valueExtras(at.whenTrue), this.valueExtras(at.whenFalse));
-		if (isChoice(at)) return extras(this.valueExtras(at.left), this.valueExtras(at.right));
+		if (isChoice(at)) {
+			// The left side is the result only if it passes the test.
+			const operator = at.operatorToken.kind, test = { kind: operator === K.QuestionQuestionToken ? 'empty' : 'truthy' }, left = this.valueExtras(at.left);
+			return extras(left === this.every ? left : new Set([...left].flatMap(type => this.apply(type, test, operator === K.BarBarToken))), this.valueExtras(at.right));
+		}
 		if (ts.isBinaryExpression(at) && (isWrite(at) || at.operatorToken.kind === K.CommaToken)) return this.valueExtras(at.right);
 		if (ts.isObjectLiteralExpression(at) || ts.isArrayLiteralExpression(at)) {
 			const parts = ts.isArrayLiteralExpression(at) ? at.elements : at.properties.map(item => item.initializer ?? (ts.isShorthandPropertyAssignment(item) ? item.name : undefined));
@@ -567,10 +571,10 @@ export class NarrowingCheck {
 		if (this.#active.has(symbol)) { this.#active.add('cycle'); return true; }
 		this.#active.add(symbol);
 		const sources = [ts.isVariableDeclaration(declaration) && declaration.initializer, ...writes.map(write => isWrite(write) && write.right)].filter(Boolean);
-		const extra = sources.some(source => this.valueExtras(source).size);
+		const open = this.#open, extra = sources.some(source => this.valueExtras(source).size);
 		this.#active.delete(symbol);
 		// A cycle leaves the answer open unless this variable began the search.
-		if (extra || !this.#active.has('cycle') || this.#active.size === 1) this.#sources.set(symbol, extra);
+		if (open === this.#open && (extra || !this.#active.has('cycle') || this.#active.size === 1)) this.#sources.set(symbol, extra);
 		if (this.#active.size === 1) this.#active.delete('cycle');
 		return !extra;
 	}
@@ -586,7 +590,16 @@ export class NarrowingCheck {
 		const flows = this.#flows.get(owner);
 		// The type of a member depends on the type of its receiver.
 		let flow = flows.find(item => this.same(item.reference, reference) && item.all.size === new Set(declared).size && declared.every(type => item.all.has(type)));
-		if (!flow) { flow = new Flow(this, owner, reference, declared); flows.push(flow); }
+		if (flow) return flow;
+		// A stored value can read the variable itself: name = name ?? other.
+		const open = this.#open;
+		flow = new Flow(this, owner, reference, declared);
+		flows.push(flow); this.#running.push(flow);
+		flow.run();
+		this.#running.pop();
+		// It read a flow that had not ended. Ask again after that one. Long
+		// chains of such variables keep the wider answer.
+		if (open !== this.#open && this.#running.length && this.#running.length < 4) flows.splice(flows.indexOf(flow), 1);
 		return flow;
 	}
 	state(node) {
@@ -599,6 +612,8 @@ export class NarrowingCheck {
 			if (!ts.isVariableDeclaration(declaration) && !ts.isParameter(declaration) && !ts.isBindingElement(declaration) || this.#stable(reference.root, node)) return clean;
 		}
 		const flow = this.flow(node, reference, this.#declared(node));
+		// Only the running flow itself sees every later change of its states.
+		if (this.#running.includes(flow) && (flow !== this.#running.at(-1) || this.#active.size)) { this.#open++; return this.every; }
 		return flow.states.get(node) ?? this.every;
 	}
 	/** Whether the value can have a type outside of the one TypeScript shows. */

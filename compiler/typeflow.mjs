@@ -469,7 +469,7 @@ class TypeFlow {
 			// must retain all potential targets.
 			const fn = declaration.parent;
 			if (!ts.isFunctionDeclaration(fn) || !ts.isIdentifier(declaration.name) ||
-				!ts.isSourceFile(fn.parent) || fn.modifiers?.length || fn.typeParameters ||
+				!ts.isSourceFile(fn.parent) || fn.modifiers?.some(m => m.kind !== ts.SyntaxKind.AsyncKeyword) || fn.typeParameters ||
 				!declaration.type || !stringKeyType(declaration.type)) return;
 			this.keyCallers ??= closedCalls(this.graph, id => this.symbolOf(id));
 			const calls = this.keyCallers.get(fn);

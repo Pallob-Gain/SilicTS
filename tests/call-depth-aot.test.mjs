@@ -63,3 +63,26 @@ test('a straight kernel that cannot enter reports its call', { timeout: 240000 }
 	console.log(nest(27, 1));
 	console.log(nest(29, 1));
 `, ['310'], 'entry'));
+
+// An async body starts one level below its caller. After a wait it continues
+// near the scheduler, so the same call then has more room.
+test('calls of async functions reach the same limit', { timeout: 240000 }, t => compareTyped(t, `
+	const list: i32[] = [30, 40];
+	function leaf(v: i32): i32 { return v * 3 + 1; }
+	function kernel(v: i32, w: i32): i32 { if (v < 200) return v * 5 + w; return leaf(v) - w; }
+	async function entry(i: i32): Promise<i32> { return kernel(list[i] * 3, i) + kernel(list[i] * 9, i); }
+	async function nest(depth: i32, i: i32): Promise<i32> {
+		if (depth > 0) { const r = await nest(depth - 1, i); return r + 1; }
+		return await entry(i);
+	}
+	async function rested(depth: i32, i: i32): Promise<i32> {
+		if (depth === 0) await 0;
+		if (depth > 0) return await rested(depth - 1, i) + 1;
+		return await nest(20, i);
+	}
+	async function main(): Promise<void> {
+		console.log(await nest(0, 0), await nest(20, 1), await rested(20, 0));
+		console.log(await nest(40, 1));
+	}
+	main();
+`, ['1261 1701 1301'], () => {}, message));

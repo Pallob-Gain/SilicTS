@@ -140,12 +140,44 @@ impl Proof {
     }
 }
 
+/// What an await of each register delivers, or Dyn. Only a direct call of an
+/// async function can settle its Promise, with the value that the function
+/// returns. A value of a known representation is no Promise, so the caller
+/// gets exactly that value. Every other write to the register, a parameter
+/// and a catch binding end the proof.
+fn promised_results(function: &Function, delivered: &[Rep]) -> Vec<Rep> {
+    let has = |opcode| function.code.iter().any(|op| op.opcode == opcode);
+    if !has(41) || !has(42) { return vec![Rep::Dyn; function.registers]; }
+    let mut promised = vec![None; function.registers];
+    for slot in (0..function.arity).chain(function.handlers.iter().map(|handler| handler.register)) {
+        promised[slot] = Some(Rep::Dyn);
+    }
+    for op in &function.code {
+        match op.opcode {
+            3 => {}
+            41 => observe(&mut promised[op.a], delivered[op.b]),
+            // A resumed generator also receives its status.
+            63 => for slot in [op.a, op.c & 65535] { promised[slot] = Some(Rep::Dyn); },
+            _ => if let Some(slot) = writes(op) { promised[slot] = Some(Rep::Dyn); }
+        }
+    }
+    loop {
+        let before = promised.clone();
+        for op in function.code.iter().filter(|op| op.opcode == 3) {
+            if let Some(rep) = promised[op.b] { observe(&mut promised[op.a], rep); }
+        }
+        if promised == before { break; }
+    }
+    promised.into_iter().map(|rep| rep.unwrap_or(Rep::Dyn)).collect()
+}
+
 fn derive_registers(
     function: &Function,
     constants: &[Value],
     states: &[Rep],
     inputs: &[Rep],
     previous: &[Signature],
+    promised: &[Rep],
     cells: View<'_>,
 ) -> Result<Vec<Option<Rep>>> {
     let mut proof = Proof {
@@ -174,6 +206,8 @@ fn derive_registers(
             38 => {
                 if let Some(rep) = cells.result(instruction.b) { proof.merge(destination, rep); }
             }
+            42 if promised.get(instruction.b).is_some_and(|&rep| rep != Rep::Dyn) =>
+                proof.merge(destination, promised[instruction.b]),
             42 | 81 => proof.users[instruction.b].push(pc),
             // A successful pop produces exactly the checked fallback lane.
             55 if instruction.b == 213 => {
@@ -266,7 +300,7 @@ fn check_registers(function: &Function, facts: &[Rep]) -> Result<()> {
 
 #[cfg(test)]
 fn local_registers(function: &Function, constants: &[Value], inputs: &[Rep]) -> Result<Vec<Rep>> {
-    Ok(derive_registers(function, constants, &[], inputs, &[], View::OPAQUE)?.into_iter().map(Option::unwrap).collect())
+    Ok(derive_registers(function, constants, &[], inputs, &[], &[], View::OPAQUE)?.into_iter().map(Option::unwrap).collect())
 }
 
 #[cfg(test)]
@@ -503,11 +537,17 @@ fn derive(
             result: Rep::Dyn,
         })
         .collect();
-    let registers = |previous: &[Signature]| cells.solve(functions, |id, view| {
-        derive_registers(&functions[id], constants, states, &previous[id].inputs, previous, view)
-    });
+    // The caller of an async function receives its Promise. What the Promise
+    // settles with stays out of the signature.
+    let mut delivered = vec![Rep::Dyn; functions.len()];
+    let registers = |previous: &[Signature], delivered: &[Rep]| {
+        let promised: Vec<_> = functions.iter().map(|f| promised_results(f, delivered)).collect();
+        cells.solve(functions, |id, view| {
+            derive_registers(&functions[id], constants, states, &previous[id].inputs, previous, &promised[id], view)
+        })
+    };
     for _ in 0..4 {
-        let round = registers(&previous)?;
+        let round = registers(&previous, &delivered)?;
         let mut next: Vec<Evidence> = functions
             .iter()
             .map(|f| Evidence {
@@ -534,15 +574,22 @@ fn derive(
                             observe(slot, reps[arg]);
                         }
                     }
-                    // The caller of an async function receives its Promise.
-                    16 if !opaque[id] && !function.is_async => observe(&mut next[id].result, reps[op.a]),
+                    16 if !opaque[id] => observe(&mut next[id].result, reps[op.a]),
                     _ => {}
                 }
             }
         }
         previous = next.into_iter().map(Evidence::finish).collect();
+        for (id, function) in functions.iter().enumerate().filter(|(_, f)| f.is_async) {
+            debug_assert!(!function.is_generator || previous[id].result == Rep::Dyn);
+            // A nullish value stays opaque, like in a state.
+            delivered[id] = match std::mem::replace(&mut previous[id].result, Rep::Dyn) {
+                Rep::Null | Rep::Undefined => Rep::Dyn,
+                rep => rep,
+            };
+        }
     }
-    let registers = registers(&previous)?;
+    let registers = registers(&previous, &delivered)?;
     Ok((previous, registers))
 }
 

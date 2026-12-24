@@ -126,9 +126,13 @@ export function privateJsonPaths(compiler, argument, prefix, { read, outer, loca
 		// union of masks. Even one unproved call keeps the original result.
 		const fn = owner(target), calls = privateCalls(fn);
 		if (!calls?.size || (remaining -= calls.size) < 0) return;
+		const suspends = fn.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword);
 		active.add(fn);
 		for (const call of calls) {
-			if (!direct(fn, call) || owner(call) === fn || !consume(call, prefix)) return;
+			// The call of an async decoder delivers its value to one await.
+			const result = suspends ? outer(call).parent : call;
+			if (!direct(fn, call) || owner(call) === fn || suspends && !ts.isAwaitExpression(result) ||
+				!consume(result, prefix)) return;
 		}
 	} else if (!argumentUse(target, prefix)) return;
 	if (paths.length) return paths;
