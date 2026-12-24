@@ -477,8 +477,7 @@ fn derive(
     let mut opaque: Vec<bool> = functions
         .iter()
         .map(|f| {
-            f.is_async
-                || f.is_generator
+            f.is_generator
                 || f.captures != 0
                 || f.receives_this
                 || f.rest_index.is_some()
@@ -490,7 +489,7 @@ fn derive(
     }
     let cells = Cells::new(functions, &external);
     for op in functions.iter().flat_map(|f| &f.code) {
-        if matches!(op.opcode, 36 | 41 | 61) {
+        if matches!(op.opcode, 36 | 61) {
             opaque[op.b] = true;
         }
     }
@@ -520,7 +519,7 @@ fn derive(
             let reps = &round[id];
             for op in &function.code {
                 match op.opcode {
-                    33 if !opaque[op.b] => {
+                    33 | 41 if !opaque[op.b] => {
                         let args = arguments(op.window_operand(), function.registers).unwrap();
                         for (slot, arg) in next[op.b].inputs.iter_mut().zip(args) {
                             observe(slot, reps[arg]);
@@ -535,7 +534,8 @@ fn derive(
                             observe(slot, reps[arg]);
                         }
                     }
-                    16 if !opaque[id] => observe(&mut next[id].result, reps[op.a]),
+                    // The caller of an async function receives its Promise.
+                    16 if !opaque[id] && !function.is_async => observe(&mut next[id].result, reps[op.a]),
                     _ => {}
                 }
             }

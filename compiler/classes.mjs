@@ -2,7 +2,7 @@
 import ts from 'typescript';
 import { compiledNode } from './reachability.mjs';
 import { OP } from './bytecode.mjs';
-import { REP } from './opcodes.mjs';
+import { callOp, REP } from './opcodes.mjs';
 import { innerConstructions, inputOrder, inputValues } from './class-layouts.mjs';
 import { VALUE, unwrapValue } from './library.mjs';
 import { emitReceiverChoice, dispatchChoice, dispatchBranches } from './class-choices.mjs';
@@ -412,7 +412,7 @@ export class ClassLanguage {
 		if (ordinary.at(-1)?.dotDotDotToken) fn.restIndex = arity - 1;
 		if (this.directTargets && record?.plain &&
 			(ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node)) &&
-			!captured.size && !fn.async && !fn.generator && !ordinary.at(-1)?.dotDotDotToken &&
+			!captured.size && !fn.generator && !ordinary.at(-1)?.dotDotDotToken &&
 			ordinary.length === parameters.length) this.directTargets.set(node, fn);
 		const lower = child => {
 			for (const [symbol, local] of captured) child.scopes[0].set(symbol, { register: child.register(node), cell: true, mutable: local.mutable });
@@ -1395,7 +1395,7 @@ export class ClassLanguage {
 		if (!target.receivesThis) args.shift();
 		fn.calls.add(target.id);
 		fn.callSites.push({ function: target.id, node });
-		return fn.callValues(OP.CALL, target.id, args, node);
+		return fn.callValues(callOp(target), target.id, args, node);
 	}
 	canDispatch(fn, receiver, choice) {
 		if (fn.fixedRegisters || fn.expressionValues?.size) return false;
@@ -1464,7 +1464,7 @@ export class ClassLanguage {
 				return fn.loadConstant(target.constantResult, node);
 			fn.calls.add(target.id);
 			fn.callSites.push({ function: target.id, node });
-			return fn.inlineArithmetic(target, method, args, node) ?? fn.callValues(OP.CALL, target.id, args, node);
+			return fn.inlineArithmetic(target, method, args, node) ?? fn.callValues(callOp(target), target.id, args, node);
 		}
 		const expression = unwrapValue(node.expression);
 		if (expression.kind === ts.SyntaxKind.SuperKeyword) return this.superCall(fn, this.argsArray(fn, node.arguments, node), node);

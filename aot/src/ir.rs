@@ -253,7 +253,7 @@ impl Program {
         let [Block { operation: Operation::Return { register }, .. }] = callee.blocks.as_slice() else {
             return None;
         };
-        (*register < callee.arity && callee.releases.is_empty()
+        (*register < callee.arity && callee.releases.is_empty() && !callee.is_async
             && self.call_window(caller, target, args) & aot::BORROW_SUFFIX != 0).then_some(*register)
     }
 }

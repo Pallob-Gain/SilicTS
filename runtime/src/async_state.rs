@@ -1530,7 +1530,7 @@ impl Scheduler {
     }
 
     #[inline(always)]
-    fn promise_slot_guaranteed(&self) -> bool {
+    pub(super) fn promise_slot_guaranteed(&self) -> bool {
         // At most one completion can be held outside the registry and
         // the waiter queue. Avoid reading its phase on every scalar step.
         let used = self.promises.len() + self.tasks.len();

@@ -1,6 +1,7 @@
 // SilicTS closed conditional receiver dispatch. Project license not selected.
 import ts from 'typescript';
 import { OP } from './bytecode.mjs';
+import { callOp } from './opcodes.mjs';
 
 // Limit analysis to one byte of possible ordinals. The generated-code
 // budget is charged separately, after folding equivalent target rows.
@@ -155,7 +156,7 @@ export function dispatchChoice(fn, node, tag, targets, receiver, args, threshold
 		fn.callSites.push({ function: target.id, node });
 		const argc = args.length + Number(target.receivesThis);
 		const start = argc === 0 ? 0 : base + Number(needsThis && !target.receivesThis);
-		fn.emit(OP.CALL, result, target.id, (argc << 16) | start);
+		fn.emit(callOp(target), result, target.id, (argc << 16) | start);
 	}
 	});
 }

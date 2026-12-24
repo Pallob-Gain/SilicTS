@@ -6,6 +6,8 @@ const MAX_CALL_DEPTH = 32;
 // caller's turn and restart the logical depth above the caller's native frame.
 const joinedCall = /@uvm_aot_async_call\(ptr %ctx, i32 \d+, i32 (\d+),/g;
 const joinsChild = llvm => [...llvm.matchAll(joinedCall)].some(match => Number(match[1]) >= 2 ** 31);
+// Bit 30 marks a callee without an await. It uses the frame of a direct call.
+const callsPlainBody = llvm => [...llvm.matchAll(joinedCall)].some(match => Number(match[1]) & 2 ** 30);
 const MAX_STACK_BYTES = 128 * 1024;
 const align = (value, boundary = 256) => Math.ceil(value / boundary) * boundary;
 
@@ -303,6 +305,9 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 			if (Object.hasOwn(helpers, name)) paths[name] = helpers[name] + (runtimeFrames.get('uvm_aot_' + name) ?? 0);
 		}
 	}
+	if (mode === 'aot' && callsPlainBody(llvm)) {
+		paths.async_call = Math.max(helpers.prepare_call, size('finish_async_call') + finish);
+	}
 	if (indirect) {
 		// call_inputs itself stays live across the child. Only the temporary
 		// argument setup, scalar attempt and register restoration go here.
@@ -333,7 +338,7 @@ export function firmwareThreadStacks({ llvm, object, runtimeArchive, mode = 'aot
 	// caller's emitted frame. ABI/window spill allowance is additional. A fully
 	// inlined/unknown toolchain shape retains the conservative internal fallback.
 	const trampolines = ['perform', 'async_operation', 'async_value', ...(mode === 'vm' ? ['value_operation'] : []), 'promise_operation',
-		'invoke_values', 'invoke_receiver', 'call_values', 'run_current', 'generator_operation',
+		'invoke_values', 'invoke_receiver', 'call_values', 'run_current', 'async_call', 'generator_operation',
 		'generator_create', 'generator_resume', 'generator_run', ...(mode === 'vm' ? ['interpret'] : [])];
 	// A callback can retain invoke_inputs and call_inputs together, even
 	// with a borrowed argument window. generator_step retains its caller

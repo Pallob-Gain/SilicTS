@@ -153,8 +153,9 @@ fn open_receivers(p: &Program, f: &Function, sites: &BTreeMap<usize, Site>) -> B
     for (&pc, &(_, receiver, ..)) in sites { accesses.entry(receiver).or_default().push(pc); }
     accesses.into_iter().filter(|(receiver, members)| match f.bindings.record_layouts.get(*receiver) {
         Some(&Some(layout)) => open.contains(&layout),
-        // An unknown record keeps the longer view if a sealed one can match.
-        _ => witness(p, sites, members, |_, fields| scalar_only(fields)).is_none()
+        // An unknown record, such as the result of an await, keeps the longer
+        // view if a sealed one can match. An open view admits both forms.
+        _ => witness(p, sites, members, |id, fields| scalar_only(fields) && !open.contains(&id)).is_none()
             && witness(p, sites, members, |id, _| open.contains(&id)).is_some(),
     }).map(|(receiver, _)| receiver).collect()
 }

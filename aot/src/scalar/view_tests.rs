@@ -301,8 +301,12 @@ fn an_open_view_admits_references_beside_the_scalars() {
 fn an_unknown_record_prefers_the_view_of_a_sealed_one() {
     let mut p = opened(between(op(40, 5, 1, 0)));
     p.functions[0].bindings.record_layouts[0] = None;
-    // The scalar layout can be sealed elsewhere.
+    // Only an open view admits the ordinary objects with this layout.
+    assert_eq!(held(&p, 2), Some(Held::No));
+    // A sealed record can declare the same fields.
+    p.constants.push(p.constants[LAYOUT].clone());
     assert_eq!(held(&p, 2), Some(Held::Yes));
+    p.constants.pop();
     p.constants[LAYOUT] = Constant::RecordLayout(vec![("x".into(), 11), ("y".into(), 11), ("z".into(), 13)], 0);
     assert_eq!(held(&p, 2), Some(Held::No));
 }

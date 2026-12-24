@@ -100,8 +100,9 @@ struct ReturnTrace {
 }
 
 impl Program {
-    /// Only verified synchronous calls establish a one-to-one mapping
-    /// from the input window to frame slots, before any callee writes.
+    /// Only verified calls that complete in their own frame establish a
+    /// one-to-one mapping from the input window to frame slots, before any
+    /// callee writes. An async callee without an await is one of them.
     fn input_frame(&self, caller: &Function, target: usize, args: usize) -> Option<&Function> {
         let count = args >> 16;
         let first = args & 0xffff;
@@ -119,7 +120,7 @@ impl Program {
             return None;
         }
         let callee = self.functions.get(target)?;
-        if callee.is_async || callee.is_generator || callee.rest_index.is_some()
+        if callee.is_async && !callee.never_waits() || callee.is_generator || callee.rest_index.is_some()
             || callee.arity != count || callee.verified_tags.len() != callee.registers
         {
             return None;
@@ -181,7 +182,8 @@ impl Program {
     ) -> u32 {
         let Some(f) = self.input_frame(caller, target, args) else { return 0 };
         let count = args >> 16;
-        if count > f.registers
+        // An async result can be a Promise of the returned value.
+        if f.is_async || count > f.registers
             || f.registers > 256 || f.blocks.len() > 64 || f.releases.len() > 64
             || !f.suspensions.is_empty()
             || depth >= trace.active.len() || trace.active[..depth].contains(&target)
@@ -312,6 +314,14 @@ impl Program {
 }
 
 impl Function {
+    /// An async body without an await completes inside the call, like an
+    /// ordinary function. Only its result still belongs to a Promise.
+    pub(crate) fn never_waits(&self) -> bool {
+        self.is_async && !self.is_generator && self.rest_index.is_none()
+            && self.verified_tags.len() == self.registers && self.suspensions.is_empty()
+            && !self.blocks.iter().any(|b| matches!(b.operation, Operation::Value { opcode: 42 | 62..=64, .. }))
+    }
+
     /// Shared with the alias emitter. Only a straight prefix of MOVEs
     /// and calls into locals can replace a physical RETURN operand.
     pub(crate) fn forward_calls(&self) -> Option<Vec<usize>> {
@@ -462,8 +472,13 @@ mod tests {
         assert_eq!(plan(&p), args | (0b1010000 << CALL_OWNER_SHIFT));
         p.functions[1].blocks[1].operation = Value { opcode: 3, a: 1, b: 5, c: aot::MOVE_LAST_LEAF };
         assert_eq!(plan(&p), args | (0b1110000 << CALL_OWNER_SHIFT));
+        // An async body without an await completes in its own frame.
         p.functions[1].is_async = true;
+        assert_eq!(plan(&p), args | (0b1110000 << CALL_OWNER_SHIFT));
+        let read = p.functions[1].blocks[0].operation;
+        p.functions[1].blocks[0].operation = Value { opcode: 42, a: 9, b: 8, c: 0 };
         assert_eq!(plan(&p), args);
+        p.functions[1].blocks[0].operation = read;
         p.functions[1].is_async = false;
         p.abi_version = aot::ABI_VERSION;
         assert_eq!(plan(&p), args);

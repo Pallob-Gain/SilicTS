@@ -224,13 +224,14 @@ export function hostEntries(program) {
 }
 
 // Never specialize an entry point that may also be called from outside
-// the visible set of direct calls, or through a saved callable.
+// the visible set of direct calls, or through a saved callable. With
+// `privateAsync` an ordinary CALL is such an outside entry as well.
 export function indirectEntries(program, privateAsync = false) {
 	const excluded = hostEntries(program);
 	for (const [id, fn] of program.functions.entries()) {
-		if ((!privateAsync && fn.async) || fn.generator || fn.captureCount || fn.receivesThis || (fn.restIndex ?? 255) !== 255) excluded.add(id);
+		if (fn.generator || fn.captureCount || fn.receivesThis || (fn.restIndex ?? 255) !== 255) excluded.add(id);
 		for (const [op, , b] of fn.instructions) {
-			if (op === OP.CLOSURE || op === (privateAsync ? OP.CALL : OP.ASYNC_CALL) || op === OP.GENERATOR_CALL) excluded.add(b);
+			if (op === OP.CLOSURE || privateAsync && op === OP.CALL || op === OP.GENERATOR_CALL) excluded.add(b);
 		}
 	}
 	return excluded;
@@ -269,14 +270,15 @@ export function programTypes(program, { lowerOrdering } = {}) {
 				if (op === OP.RETURN) outputs[id] = mergeRep(outputs[id], reps[a]);
 				// CLOSURE supplies the verified capture prefix. Its callers
 				// cannot choose the captures, only the arguments that follow.
-				if (op !== OP.CALL && op !== OP.CLOSURE) continue;
+				if (op !== OP.CALL && op !== OP.ASYNC_CALL && op !== OP.CLOSURE) continue;
 				const args = op === OP.CALL && packageVersion === MACHINE_PACKAGE_VERSION ? c & ~CALL_DISCARD : c;
 				const base = args & 0xffff, target = inputs[b], count = args >>> 16;
 				for (let i = 0; i < count; ++i) target[i] = mergeRep(target[i], reps[base + i]);
 			}
 		}
 		for (const [id, input] of inputs.entries()) {
-			if (excluded.has(id) || outputs[id] === UNSEEN) outputs[id] = REP.DYN;
+			// The caller of an async function receives its Promise.
+			if (excluded.has(id) || functions[id].async || outputs[id] === UNSEEN) outputs[id] = REP.DYN;
 			if (input[0] === UNSEEN) input.fill(REP.DYN);
 			else if (excluded.has(id)) input.fill(REP.DYN, functions[id].captureCount ?? 0);
 		}

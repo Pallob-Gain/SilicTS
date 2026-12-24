@@ -8,6 +8,7 @@ import path from 'node:path';
 import ts from 'typescript';
 import { filterBigIntDiagnostics } from './bigint-comparisons.mjs';
 import { OP, encodePackage } from './bytecode.mjs';
+import { callOp } from './opcodes.mjs';
 import { REP } from './types.mjs';
 import { machineFieldKind } from './records.mjs';
 import { callWithCallback } from './private-callbacks.mjs';
@@ -1016,8 +1017,7 @@ class BootstrapCompiler extends Compiler {
 			const args = callee.recordSignature
 				? this.libraryLanguage.recordArguments(fn, node, callee.recordSignature)
 				: this.libraryLanguage.arguments(fn, node.arguments, declaration, node);
-			const op = callee.generator ? OP.GENERATOR_CALL : callee.async ? OP.ASYNC_CALL : OP.CALL;
-			return fn.callValues(op, callee.id, [...prefix, ...args], node);
+			return fn.callValues(callOp(callee), callee.id, [...prefix, ...args], node);
 		}
 		if (callee.captureCount || node.arguments.some(ts.isSpreadElement)) return this.libraryLanguage.invoke(fn,this.asyncLanguage.closure(fn,declaration,node.expression),node.arguments,node);
 		if (callee.privateCallback) return callWithCallback(fn, callee, node);
@@ -1035,7 +1035,7 @@ class BootstrapCompiler extends Compiler {
 			fn.inlineArithmetic(callee, declaration, args, node) ??
 			this.libraryLanguage.inlineJsonScalar(fn, callee, declaration, args, node) ??
 			inlineGuardedReference(fn, callee, declaration, args, node) ??
-			fn.callValues(callee.generator ? OP.GENERATOR_CALL : callee.async ? OP.ASYNC_CALL : OP.CALL, callee.id, args, node);
+			fn.callValues(callOp(callee), callee.id, args, node);
 	}
 	validateCallEffects() {
 		const impure = new Set(this.functions.filter(fn => fn.effectful || this.handlers.some(handler => handler.function === fn.id)).map(fn => fn.id));

@@ -22,6 +22,9 @@ export const OP = Object.freeze({ CONST: 0, LOAD_STATE: 1, STORE_STATE: 2, MOVE:
 	POLL: 65, PANIC: 66, UNWRAP: 67, TAG_TEST: 68, BOX: 69, UNBOX: 70,
 	STRUCT_NEW: 72, FIELD_GET: 73, FIELD_SET: 74, SEQ_GET: 81, SEQ_SET: 82, SEQ_AT: 83, SEQ_OP: 84 });
 
+// The instruction that calls a known function directly.
+export const callOp = fn => fn.generator ? OP.GENERATOR_CALL : fn.async ? OP.ASYNC_CALL : OP.CALL;
+
 // Dyn is existing runtime storage, not a source type. Zero is an actual rep.
 // Unseen is a temporary dataflow state and must never appear on the wire.
 export const REP = Object.freeze({

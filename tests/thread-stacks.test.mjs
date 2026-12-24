@@ -198,6 +198,18 @@ test('a joined async child adds its caller frame below the bounded depth', () =>
 	}
 });
 
+test('an async callee without an await uses the frame of a direct call', () => {
+	const frames = [machine('prepare_call', 4096), machine('push_frame', 8192), machine('async_call', 160)];
+	const calls = operand => firmwareThreadStacks({ object: elf([['uvm_aot_fn_0', 32]]), runtimeArchive: archive(elf(frames)),
+		llvm: `define i32 @uvm_aot_fn_0(ptr %ctx) {\n %x = call i32 @uvm_aot_async_call(ptr %ctx, i32 4, i32 ${operand}, i32 0)\n ret i32 %x\n}\n` });
+	const general = calls(0), plain = calls(1073741824);
+	assert.equal(general.callPaths.async_call, undefined);
+	assert.equal(plain.callPaths.async_call, 4096 + 8192);
+	assert.equal(plain.transitionFrames.async_call, 160);
+	assert.equal(plain.maxCallDepth, 32);
+	assert.ok(plain.runtimeReserveBytes > general.runtimeReserveBytes);
+});
+
 test('missing target metadata and excessive calculated allocations fail instead of guessing', () => {
 	const llvm = 'define i32 @uvm_aot_fn_0(ptr %ctx) {\n %x = call i32 @uvm_aot_fn_0(ptr %ctx)\n ret i32 %x\n}\n';
 	assert.throws(() => plan([['other', 32]], llvm), /Missing.*target stack frame/);

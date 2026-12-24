@@ -951,6 +951,74 @@ impl Machine<'_> {
         }
     }
 
+    /// Native entry to opcode 41. A callee without an await always completes
+    /// here, so its body can use the frame of an ordinary call. Its Promise is
+    /// only made for a caller that can observe one. Near the Promise limit the
+    /// general path keeps the original failure before the first instruction.
+    pub(super) fn async_call(&mut self, a: usize, b: usize, c: usize) -> i32 {
+        if b & aot::PLAIN_ASYNC_CALL == 0 {
+            return self.perform::<41>(a, b, c);
+        }
+        let private = b & aot::PRIVATE_ASYNC_CALL != 0;
+        let callee = b & !(aot::PLAIN_ASYNC_CALL | aot::PRIVATE_ASYNC_CALL);
+        let body = self.compiled.filter(|_| self.budget == 0
+            && self.native.asynchronous.promise_slot_guaranteed()).map(|code| code.functions[callee]);
+        let Some(body) = body else {
+            return self.perform::<41>(a, b & !aot::PLAIN_ASYNC_CALL, aot::plain_window(c));
+        };
+        if self.native.collect_cycles_if_needed() {
+            self.retained_storage = None;
+        }
+        // The caller's own position in a loop of awaits is still valid.
+        let (resume, admitted) = (self.resume, self.repeat_admitted);
+        let status = self.prepare_call(callee, a, c);
+        if status != OK { return status; }
+        let context = (self as *mut Machine<'_>).cast::<Context>();
+        // As in run_current: the body only reaches this owner through ctx.
+        let status = unsafe { body(context) };
+        let status = self.finish_async_call(status, private);
+        self.resume = resume;
+        self.repeat_admitted = admitted;
+        status
+    }
+
+    fn finish_async_call(&mut self, status: i32, private: bool) -> i32 {
+        let thrown = status == THROWN && matches!(self.error, Some(ExecutionError::Thrown(_)));
+        if status != OK && !thrown { return self.finish_call(status); }
+        let lent = self.suspended.last().and_then(SuspendedFrame::returned_parameter);
+        let result = lent.map_or(self.returned.as_ref(), |slot| self.registers[slot].as_ref());
+        // An await gives a plain value the same turn as a fulfilled Promise.
+        // A returned Promise is adopted first, which takes further turns.
+        if status == OK && private && !matches!(result, Some(Value::Promise(_))) {
+            return self.finish_call(OK);
+        }
+        let value = if thrown {
+            match self.error.take() { Some(ExecutionError::Thrown(value)) => Some(value), _ => None }
+        } else if lent.is_some() {
+            result.cloned()
+        } else {
+            self.returned.take()
+        };
+        // End the frame with an empty result, then publish the Promise.
+        if let Some(frame) = self.suspended.last_mut() { frame.owner = 0; }
+        self.returned = value.is_some().then_some(Value::Undefined);
+        let destination = self.suspended.last().map_or(0, |frame| frame.destination as usize);
+        let status = self.finish_call(OK);
+        let Some(value) = value.filter(|_| status == OK) else { return status; };
+        if thrown || matches!(value, Value::Promise(_)) || value.string_bytes() != 0 {
+            self.retained_storage = None;
+        }
+        let promise = match self.native.asynchronous.promise() {
+            Ok(promise) => promise,
+            Err(error) => return self.trap(error),
+        };
+        super::async_state::settle(&promise, value, thrown);
+        match self.assign(destination, Value::Promise(promise)) {
+            Ok(()) => OK,
+            Err(error) => self.trap(error),
+        }
+    }
+
     // Each native entry monomorphizes this method with one fixed opcode. There
     // is no opcode argument or bytecode dispatch in generated native functions.
     // The interpreter chooses the same specializations in its dispatch loop.

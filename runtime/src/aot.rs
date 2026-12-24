@@ -2167,6 +2167,12 @@ pub const CALL_STORAGE_SHIFT: usize = 8;
 pub const CALL_STORAGE_MASK: usize = 0xff << CALL_STORAGE_SHIFT;
 const _: () = assert!(crate::MAX_CALL_ARGUMENTS < 64);
 
+/// The same arguments without the private hints of a fixed call.
+pub(crate) fn plain_window(window: usize) -> usize {
+    let hints = if window & CALL_STORAGE_PROOF != 0 { CALL_STORAGE_PROOF | CALL_STORAGE_MASK } else { 0 };
+    window & !(BORROW_SUFFIX | CALL_OWNER_MASK | CALL_TAKE_MIXED | hints)
+}
+
 /// Prepare bounded managed parameters before a direct native function call.
 /// # Safety
 /// See the module's native execution contract. CALL_STORAGE_PROOF requires
@@ -2729,7 +2735,18 @@ operation!(uvm_aot_invoke, 40);
 /// Fixed AOT only. The next instruction awaits the fresh result
 /// and the verifier kills that register at the suspension.
 pub const PRIVATE_ASYNC_CALL: usize = 1 << 31;
-operation!(uvm_aot_async_call, 41);
+/// Fixed AOT only. The callee contains no await, so its body runs in an
+/// ordinary call frame. The window may lend arguments as for prepare_call.
+pub const PLAIN_ASYNC_CALL: usize = 1 << 30;
+/// Call an async function. The caller continues with its Promise, or with
+/// the plain result when a private call completed without one.
+/// # Safety
+/// See the module's native execution contract. PLAIN_ASYNC_CALL has the
+/// requirements of uvm_aot_prepare_call and a callee without an await.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_async_call(ctx: *mut Context, a: u32, b: u32, c: u32) -> i32 {
+    machine(ctx).async_call(a as usize, b as usize, c as usize)
+}
 /// Private fixed-code operand. A decline must leave the continuation untouched:
 /// the caller still has native locals to spill before the ordinary c=0 await.
 pub const AWAIT_READY_ONLY: usize = 1;

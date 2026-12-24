@@ -1,0 +1,205 @@
+// SilicTS calls of async functions that do not wait. Project license not selected.
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { compareTyped } from './typed-executors.mjs';
+
+// The host proved that the callee contains no await and that the next
+// instruction awaits its result (bits 30 and 31 of the function operand).
+const plain = /@uvm_aot_async_call\(ptr %ctx, i32 \d+, i32 32212\d{5},/;
+
+// The expected lines come from Node, so they also fix the order of the tasks.
+test('a call of an async function that never waits keeps results, errors and task order', { timeout: 420000 }, t => compareTyped(t, `
+interface Item { id: i32; name: string; }
+class Box {
+	total: i32 = 0;
+	last: Item = { id: 0, name: 'none' };
+	async add(n: i32): Promise<i32> { this.total += n; return this.total; }
+	async keep(item: Item): Promise<Item> { const old = this.last; this.last = item; return old; }
+	async check(n: i32): Promise<i32> { if (n % 3 === 2) throw new Error('bad ' + n); return this.add(n); }
+	async quiet(n: i32): Promise<void> { if (n < 0) return; this.total--; }
+}
+const order: string[] = [];
+function other(name: string, steps: i32): void {
+	let p = Promise.resolve(0);
+	for (let i = 0; i < steps; i++) p = p.then(() => { order.push(name + i); return 0; });
+}
+async function same(item: Item): Promise<Item> { return item; }
+async function pick(a: Item, b: Item, first: boolean): Promise<Item> { return first ? a : b; }
+async function text(n: i32): Promise<string> { return 'n' + n; }
+async function list(n: i32): Promise<i32[]> { const out: i32[] = []; for (let i = 0; i < n; i++) out.push(i * n); return out; }
+async function fail(n: i32): Promise<Item> { if (n > 1) throw new Error('fail ' + n); return { id: n, name: 'ok' }; }
+async function caught(n: i32): Promise<string> { try { if (n > 1) throw new Error('in ' + n); return 'fine'; } catch (e) { return e.message; } finally { order.push('f' + n); } }
+async function through(n: i32): Promise<i32> { const p = wait(n); return p; }
+async function wait(n: i32): Promise<i32> { await 0; return n + 1; }
+async function maybe(n: i32): Promise<string | null> { return n % 2 === 0 ? null : 'odd' + n; }
+async function deep(n: i32): Promise<i32> { if (n === 0) return 0; const p = deep(n - 1); order.push('d' + n); return (await p) + 1; }
+async function starter(box: Box): Promise<i32> { const p = box.add(5); order.push('s'); const q = box.add(6); return (await p) * 100 + await q; }
+
+async function round(box: Box, k: i32): Promise<void> {
+	const item: Item = { id: k, name: 'item' + k };
+	other('a', 6);
+	order.push('x' + await box.add(k));
+	order.push((await same(item)).name + (await pick(item, box.last, k % 2 === 0)).id);
+	order.push((await box.keep(item)).name + box.last.name);
+	other('b', 9);
+	order.push(await text(k) + (await list(k)).join('.'));
+	try { order.push('c' + await box.check(k)); } catch (e) { order.push(e.message); }
+	try { const it = await fail(k); order.push(it.name + it.id); } catch (e) { order.push(e.message); }
+	order.push(await caught(k));
+	other('t', 8);
+	order.push('t' + await through(k));
+	order.push(await maybe(k) ?? 'null');
+	await box.quiet(k - 1);
+	order.push('d' + await deep(3) + ' ' + await starter(box) + ' ' + box.total);
+	const pending = fail(k), all = await Promise.all([box.add(1), wait(2), through(3)]);
+	try { const it = await pending; order.push(it.name); } catch (e) { order.push('late ' + e.message); }
+	order.push(all.join('/'));
+	console.log(order.join(' '));
+	order.length = 0;
+}
+async function main(): Promise<void> {
+	const box = new Box();
+	for (let k: i32 = 0; k < 4; k++) await round(box, k);
+	await wait(0);
+	let sum: i32 = 0;
+	for (let i: i32 = 0; i < 100; i++) { sum += await box.add(i); if (i % 10 === 0) await box.quiet(i); try { sum += await box.check(i); } catch (e) { sum -= i; } }
+	console.log(sum, box.total);
+	const texts: string[] = [];
+	for (let i: i32 = 0; i < 20; i++) texts.push(await text(i));
+	console.log(texts.join(''));
+	fail(5).then(() => console.log('no'), (e: Error) => console.log('rejected', e.message));
+	await box.check(5);
+}
+main().catch((e: Error) => console.log('end', e.message));
+`, [
+	'a0 x0 a1 a2 item00 a3 noneitem0 a4 b0 a5 b1 n0 b2 b3 b4 c0 b5 ok0 f0 b6 fine b7 t0 b8 t1 t2 t1 t3 null t4 d1 d2 d3 t5 t6 t7 s d3 511 11 ok 12/3/4',
+	'a0 x13 a1 a2 item10 a3 item0item1 a4 b0 a5 b1 n10 b2 b3 b4 c14 b5 ok1 f1 b6 fine b7 t0 b8 t1 t2 t2 t3 odd1 t4 d1 d2 d3 t5 t6 t7 s d3 1824 24 ok 25/3/4',
+	'a0 x27 a1 a2 item22 a3 item1item2 a4 b0 a5 b1 n20.2 b2 bad 2 b3 fail 2 f2 b4 in 2 b5 t0 b6 t1 b7 t2 t3 b8 t3 null t4 d1 d2 d3 t5 t6 t7 s d3 3137 37 late fail 2 38/3/4',
+	'a0 x41 a1 a2 item32 a3 item2item3 a4 b0 a5 b1 n30.3.6 b2 b3 b4 c44 b5 fail 3 f3 b6 in 3 b7 t0 b8 t1 t2 t4 t3 odd3 t4 d1 d2 d3 t5 t6 t7 s d3 4854 54 late fail 3 55/3/4',
+	'466780 8295',
+	'n0n1n2n3n4n5n6n7n8n9n10n11n12n13n14n15n16n17n18n19',
+	'rejected fail 5',
+	'end bad 5',
+], ir => assert.match(ir, plain)));
+
+test('async members are called directly', { timeout: 420000 }, t => compareTyped(t, `
+abstract class Base {
+	total: i32 = 0;
+	async add(n: i32): Promise<i32> { this.total += n; await 0; return this.total; }
+	async twice(n: i32): Promise<i32> { return await this.add(n) + await this.add(n); }
+	abstract name(): string;
+	async show(): Promise<string> { const n = this.name(); await 0; return \`\${n}:\${this.total}\`; }
+}
+class Left extends Base {
+	override name(): string { return 'left'; }
+	override async add(n: i32): Promise<i32> { const r = await super.add(n * 2); return r + 1; }
+}
+class Right extends Base {
+	override name(): string { return 'right'; }
+	async fail(n: i32): Promise<i32> { if (n > 2) throw new Error('late ' + n); this.total--; return n; }
+}
+class Plain {
+	static count: i32 = 0;
+	static async tick(): Promise<i32> { this.count++; return this.count; }
+	async none(a: i32, b: string): Promise<string> { return b + a; }
+	get later(): Promise<i32> { return this.pure(4); }
+	async pure(a: i32): Promise<i32> { return a * 2; }
+}
+async function step(b: Base, n: i32): Promise<i32> { return b.add(n); }
+async function main(): Promise<void> {
+	const l = new Left(), r = new Right(), p = new Plain();
+	console.log(await l.twice(3), l.total, await r.twice(5), r.total);
+	for (let i: i32 = 0; i < 4; i++) {
+		const b: Base = i % 2 === 0 ? l : r;
+		console.log(await b.add(i), await b.show(), await step(b, i));
+		try { console.log(await r.fail(i)); } catch (e) { console.log(e.message); }
+	}
+	console.log(await p.none(1, 'x'), await Plain.tick(), await Plain.tick(), await p.later);
+	const all = await Promise.all([l.add(1), r.add(1), p.pure(7)]);
+	console.log(all.join(','));
+	const pending = r.fail(9);
+	console.log('before');
+	try { await pending; } catch (e) { console.log('caught', e.message); }
+	l.add(100).then(v => console.log('then', v));
+	console.log('last', l.total);
+	const m = p.none;
+	console.log(await m.call(p, 3, 'm'));
+}
+await main();
+`, [
+	'20 12 15 10',
+	'13 left:12 13',
+	'0',
+	'10 right:10 11',
+	'1',
+	'17 left:16 21',
+	'2',
+	'12 right:12 15',
+	'late 3',
+	'x1 1 2 8',
+	'23,16,14',
+	'before',
+	'caught late 9',
+	'last 222',
+	'm3',
+	'then 223',
+], ir => {
+	assert.match(ir, plain);
+	// 13 calls and accessor bodies name their target. Only a receiver of
+	// two classes, a stored function and the Promise members look one up.
+	assert.ok(ir.match(/call i32 @uvm_aot_async_call\(/g).length >= 13);
+}));
+
+test('objects that async functions receive and return keep direct fields', { timeout: 420000 }, t => compareTyped(t, `
+class Pid {
+	private sum: f32 = 0;
+	private last: f32 = 0;
+	constructor(readonly kp: f32, readonly ki: f32) {}
+	step(error: f32): f32 {
+		this.sum += error;
+		const out = this.kp * error + this.ki * this.sum - this.last;
+		this.last = error;
+		return out;
+	}
+}
+interface Range { low: i32; high: i32; }
+const errors: f32[] = [1, 2.5, -4, 8];
+async function passed(pid: Pid, list: f32[]): Promise<f32> {
+	let total: f32 = 0;
+	for (const x of list) total += pid.step(x);
+	return total;
+}
+async function waited(pid: Pid, list: f32[], scale: f32, on: boolean): Promise<f32> {
+	let total: f32 = 0;
+	for (const x of list) total += pid.step(x);
+	await 0;
+	for (const x of list) total += pid.step(x) * scale;
+	if (on) await 0;
+	return on ? total : -total;
+}
+async function make(k: f32): Promise<Pid> { return new Pid(k, 0.5); }
+async function range(n: i32): Promise<Range> { if (n > 2) await 0; return { low: -n, high: n * 2 }; }
+async function received(list: f32[]): Promise<f32> {
+	const pid = await make(2);
+	let total: f32 = 0;
+	for (const x of list) total += pid.step(x);
+	return total;
+}
+async function width(n: i32): Promise<i32> {
+	const r = await range(n);
+	let sum: i32 = 0;
+	for (let i: i32 = r.low; i < r.high; i++) sum += r.high - r.low;
+	return sum;
+}
+async function main(): Promise<void> {
+	console.log(await passed(new Pid(1.5, 0.25), errors), await waited(new Pid(1.5, 0.25), errors, 2, true));
+	console.log(await waited(new Pid(1, 0.25), errors, 3, false), await received(errors));
+	console.log(await width(1), await width(5));
+}
+main();
+`, ['14.625 42.875', '-42 21.25', '9 225'], ir => {
+	// Bit 24 admits an ordinary object, such as an instance of Pid. Without
+	// it the runtime would read every field.
+	const views = [...ir.matchAll(/call ptr @uvm_aot_record_view\(ptr %ctx, i32 \d+, i32 (\d+)\)/g)];
+	assert.ok(views.filter(([, layout]) => layout & 1 << 24).length >= 5);
+}));
