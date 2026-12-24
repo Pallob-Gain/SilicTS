@@ -86,6 +86,19 @@ test('a text grows in place in every copy of a finally block', () => {
 	assert.equal(read.filter(([op, , from]) => op === OP.MOVE && from === joins[0][1]).length, 1);
 });
 
+test('copies for a return and an error add few registers to the frame', () => {
+	const frame = (open, close, early) => {
+		const read = instructions(`class Unit { a: i32 = 1; b: i32 = 2; c: i32 = 3; busy: boolean = false; } let n: i32 = 0;
+			function rare(k: i32): void { if (k === 100000) throw new Error('last'); }
+			function run(q: Unit, k: i32): i32 { q.busy = true; ${open} if (q.a === 1000001) ${early} rare(k); q.b = q.b + k & 1023; ${close}
+				q.busy = false; q.a = q.a + 1 & 255; q.c = (q.c ^ q.a) + (q.b & 7) & 1023; if (q.c > 1000) q.c = q.a + q.b & 511; n = n + q.c & 65535; ${open && '}'} return q.b; }
+			const unit = new Unit(); for (let i: i32 = 0; i < 9; i++) console.log(run(unit, i), n);`)('run');
+		return Math.max(...read.map(([, a]) => a));
+	};
+	const plain = frame('', '', 'n = 1;'), guarded = frame('try {', '} finally {', 'return 1;');
+	assert.ok(guarded <= plain * 1.35, `${guarded} and ${plain}`);
+});
+
 test('copies of a finally block never refuse a program that fits without them', () => {
 	// Each local lives until the end, and the finally block needs its own temporaries.
 	const wide = size => {
@@ -101,6 +114,30 @@ test('copies of a finally block never refuse a program that fits without them', 
 		${Array.from({ length: 20 }, (_, j) => `try { if (n === ${j}) return s; bad(n, ${j + 20}); } finally { try { bad(n, ${j}); s++; } catch (x) { s += 2; } }`).join('\n')} return s; }`).join('\n');
 	const many = 'function bad(n: i32, k: i32): i32 { if (n === k) throw new Error(\'bad\'); return n; }\n' + nested(60) + '\nconsole.log(' + Array.from({ length: 60 }, (_, i) => `f${i}(3)`).join(' + ') + ');';
 	assert.doesNotThrow(() => compileSourceArtifact(many, { fileName: 'fixture.ts' }));
+	const step = "function step(k: i32): i32 { if (k === 100000) throw new Error('last'); return k; }";
+	// Copies can also reach the limit of the instructions of one function.
+	const long = n => `const a: i32[] = [1, 2, 3, 4, 5, 6, 7, 8]; ${step} function long(k: i32): i32 {
+		${Array.from({ length: n }, (_, i) => `try { a[0] += step(k); } finally { ${Array.from({ length: 17 }, (_, j) =>
+			`a[${i + j & 7}] = a[${j & 7}] + ${j} & 1023;`).join(' ')} }`).join('\n')} return a[1]; } console.log(long(2));`;
+	assert.doesNotThrow(() => compileSourceArtifact(long(190), { fileName: 'fixture.ts' }));
+	// Each callback of a field starts its registers again. Copies must not double them every time.
+	const fields = n => `const a: i32[] = [1, 2, 3, 4]; ${step} class Unit { table: i32[] = [${Array(900).fill('a[1]').join(', ')}];
+		${Array.from({ length: n }, (_, i) => `f${i}: i32[] = a.map(v => { try { return step(v + ${i}); } finally { a[0]++; } });`).join('\n')} } console.log(new Unit().f0[1], a[0]);`;
+	assert.doesNotThrow(() => compileSourceArtifact(fields(12), { fileName: 'fixture.ts' }));
+});
+
+test('a value that only a removed handler could set is never read', () => {
+	const helper = `interface Item { a: i32; b: i32; } const items: Item[] = [{ a: 1, b: 2 }, { a: 3, b: 4 }]; let n: i32 = 0;
+		class Unit { v: i32 = 5; get(): i32 { return this.v; } } function find(k: i32): Item | null { return k > 5 ? null : items[k & 1]; }`;
+	for (const body of [
+		'let item: Item | null = null; function f(k: i32): i32 { try { n++; } catch { item = find(k); } if (k > 5) return item!.b; return k; }',
+		'let unit: Unit | null = null; function f(k: i32): i32 { try { n++; } catch { unit = new Unit(); } if (unit) return unit.get() + unit.v; return -1; }',
+		'function f(k: i32): i32 { let x: i32 | null = null; try { n++; } catch { x = k; } if (x !== null) return x + 1; return -1; }',
+		'function f(k: i32): i32 { let item: Item | null = null; try { n++; } catch { item = find(k); } if (item !== null) { item.b++; return item.b; } return -1; }',
+		'function g(k: i32): Item | undefined { try { n++; return undefined; } catch { return items[k & 1]; } } function f(k: i32): i32 { return g(k)?.a ?? -1; }',
+		'let item: Item | null = null; function f(k: i32): i32 { try { n++; } catch { item = find(k); n = 9; } finally { if (item) item.b++; } return item ? item.b : -1; }',
+		'function f(k: i32): i32 { const x: i32 | null = k > 5 ? null : null; if (x !== null) return x + 1; return -1; }',
+	]) assert.doesNotThrow(() => compileSourceArtifact(`${helper} ${body} console.log(f(1), n);`, { fileName: 'fixture.ts' }), body);
 });
 
 test('a function has no return after its last statement ended it', () => {

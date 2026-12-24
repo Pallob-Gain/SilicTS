@@ -130,6 +130,15 @@ function validField(op, a, b, c, reps) {
 }
 
 export function checkMachineOperands(code, reps, id) {
+	for (const pc of wrongOperands(code, reps)) {
+		const [op, a, b, c] = code[pc];
+		throw Object.assign(new Error(`UVM40 numeric operand mismatch in function ${id} at ${pc} (opcode ${op}, a=${a}, b=${b}, c=${c}, left=${reps[b]}, right=${reps[op === OP.PRIMITIVE ? c >>> 16 : c]})`),
+			{ operand: { id, pc } });
+	}
+}
+
+/** The instructions whose operands have a type that they cannot take. */
+export function* wrongOperands(code, reps) {
 	const reg = r => Number.isInteger(r) && r >= 0 && r < reps.length;
 	for (const [pc, [op, a, b, c]] of code.entries()) {
 		let valid;
@@ -153,7 +162,6 @@ export function checkMachineOperands(code, reps, id) {
 			case OP.FIELD_GET: case OP.FIELD_SET: valid = reg(b) && reg(a) && validField(op, a, b, c, reps); break;
 			default: continue;
 		}
-		if (!valid) throw Object.assign(new Error(`UVM40 numeric operand mismatch in function ${id} at ${pc} (opcode ${op}, a=${a}, b=${b}, c=${c}, left=${reps[b]}, right=${reps[op === OP.PRIMITIVE ? c >>> 16 : c]})`),
-			{ operand: { id, pc } });
+		if (!valid) yield pc;
 	}
 }

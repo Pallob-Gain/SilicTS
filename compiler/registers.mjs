@@ -31,6 +31,7 @@ import { foldRecordCopies, forwardOperands } from './scalar-copies.mjs';
 import { argumentSources, checkCopies, shareArgumentWindows } from './collection-keys.mjs';
 import { cellView } from './cells.mjs';
 import { checkOperands } from './checked-operands.mjs';
+import { provenTypes } from './absent-operands.mjs';
 import { dropUnreadStarts } from './unread-starts.mjs';
 import { cleanupKey, functionKey, recordsInRegisters } from './crowded-records.mjs';
 
@@ -42,10 +43,11 @@ const KERNEL_INSTRUCTIONS = 128;
 const DIRECT_CALLS = new Set([OP.CALL, OP.ASYNC_CALL, OP.GENERATOR_CALL]);
 // The field kind of FIELD_GET for a slot that holds any managed value.
 const TRACED_FIELD = 13;
-// The sharing classes of `managedArguments` and `storeSinks`, and of results
-// without a reader. Each needs a number of its own: `shareArgumentWindows`
+// The sharing classes of `managedArguments` and `storeSinks`, of results without
+// a reader and of values in the copies of a `finally` block for a return or an
+// error. After a return, a checked read keeps its slot and with it the native read. Each needs a number of its own: `shareArgumentWindows`
 // takes 64 to 191, and the other classes of `allocateFunction` are below 32.
-const ARGUMENTS = 255, SINK = 254, AWAITED = 253, UNREAD = 63;
+const ARGUMENTS = 255, SINK = 254, AWAITED = 253, UNREAD = 63, RETURNS = 62, ERRORS = 61;
 // Results the AOT always types as dynamic (`_ => Kind::Dynamic` in infer) and
 // ranges as unknown. CONST, MOVE, arithmetic, PRIMITIVE, CALL and indexed
 // buffer reads depend on their operands or callee and are handled separately.
@@ -425,10 +427,9 @@ export function allocateFunction(fn, compiler, info = information(compiler), pro
 			if (pc >= loopStart && next?.[0] === OP.MOVE && next[2] === a && shared[next[1]]) shared[next[1]] = 7;
 		}
 	}
+	const checked = new Set();
 	if (reps) for (let pc = 0; pc + 1 < code.length; pc++) {
-		const [op, value, selector] = code[pc];
-		if (!shared[value]) continue;
-		const next = code[pc + 1];
+		const [op, value, selector] = code[pc], next = code[pc + 1];
 		// An indexed read and its in-place check become one native read only in
 		// a slot that nothing else writes. Whether the value has a requirement
 		// does not matter: a collection key or an argument copy has none. Some
@@ -436,9 +437,10 @@ export function allocateFunction(fn, compiler, info = information(compiler), pro
 		if (info.machineReps && guardedIndexRead(op, selector) && (fn.readChecks?.has(pc) ||
 			next[0] === OP.UNBOX && next[1] === value && next[2] === value && isScalar(next[3]))) {
 			shared[value] = 0;
+			checked.add(value);
 			continue;
 		}
-		if (op !== OP.VALUE_OP) continue;
+		if (op !== OP.VALUE_OP || !shared[value]) continue;
 		// Keep a projected decoder's checked and unchecked slots separate
 		// from unrelated lifetimes. The native pass can fuse these only
 		// when neither has a competing definition or release.
@@ -461,6 +463,9 @@ export function allocateFunction(fn, compiler, info = information(compiler), pro
 	// proven machine scalar private, including results of direct calls.
 	if (info.machineReps) {
 		for (let register = 0; register < registers; register++) if (isScalar(reps[register])) shared[register] = 0;
+		for (const [from, to, way] of fn.seldom ?? []) for (let register = from; register < to; register++)
+			if (way === 'error') shared[register] = ERRORS;
+			else if (isScalar(reps[register]) || shared[register] < 2 && !checked.has(register)) shared[register] = RETURNS;
 		shareArgumentWindows(fn, reps, shared, first, last);
 	}
 	// A native element store leaves its unread result alone, so that slot must
@@ -1134,8 +1139,9 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 		}
 		return changed;
 	};
+	const prove = () => provenTypes(compiler, { lowerOrdering }, { handlers: id => info.handlers.get(id) ?? [], boundaries, edited: () => { info = information(compiler); } });
 	if (typed && !enabled) {
-		let proof = programTypes(compiler, { lowerOrdering });
+		let proof = prove();
 		if (checkAll(proof)) {
 			info = information(compiler);
 			proof = programTypes(compiler, { lowerOrdering });
@@ -1143,7 +1149,7 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 		adopt(info, proof);
 	}
 	if (typed && enabled) {
-		let proof = programTypes(compiler, { lowerOrdering });
+		let proof = prove();
 		const reproof = () => {
 			info = information(compiler);
 			proof = programTypes(compiler, { lowerOrdering });

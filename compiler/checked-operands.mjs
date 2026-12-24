@@ -125,6 +125,13 @@ export function checkOperands(compiler, fn, reps, arity, handlers, boundary) {
 	}
 	start[code.length] = next.length;
 	if (next.length === code.length) return changed;
+	replaceCode(compiler, fn, next, start, handlers, boundary);
+	return true;
+}
+
+/** Give a function code with new instructions before some old ones. `start` holds the position of the first of them. */
+export function replaceCode(compiler, fn, next, start, handlers, boundary) {
+	const code = fn.instructions;
 	for (const instruction of next) if (jumps(instruction[0])) instruction[3] = start[instruction[3]];
 	fn.instructions = next;
 	for (const handler of handlers) {
@@ -134,12 +141,11 @@ export function checkOperands(compiler, fn, reps, arity, handlers, boundary) {
 	}
 	// The operation itself now follows its checks.
 	const own = pc => start[pc + 1] - 1;
-	if (boundary.code === code) {
+	if (boundary?.code === code) {
 		boundary.code = next;
 		boundary.boxes = boundary.boxes.map(own);
 	}
 	if (fn.implicitReturns) fn.implicitReturns = fn.implicitReturns.map(own);
 	if (fn.scalarReads) fn.scalarReads = fn.scalarReads.map(read => ({ ...read, pc: own(read.pc) }));
 	compiler.sourceMap?.remapPCs(fn.id, start);
-	return true;
 }

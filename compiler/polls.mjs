@@ -38,7 +38,7 @@ function insertFunctionPolls(compiler, fn, handlers) {
 	}
 	if (!added) return;
 	if (code.length + added > 65536)
-		compiler.fail(fn.sourceNode ?? compiler.sourceFile, 'Function exceeds 65536 instructions after inserting checkpoint polls');
+		compiler.full(fn.sourceNode ?? compiler.sourceFile, 'Function exceeds 65536 instructions after inserting checkpoint polls');
 
 	// Branches and handler boundaries point to the poll, if present. Metadata
 	// identifying an actual opcode points to the end of its span minus one.

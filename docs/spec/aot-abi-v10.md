@@ -1177,7 +1177,10 @@ values from before it:
 `compiler/idle-handlers.mjs` removes each handler that no error can reach and the
 code behind it. A call can fail only if an error can leave its target. This runs
 before the first removal of dead code, so the function then compiles like one
-without `try`.
+without `try`. The handler can hold the only store of a value. Then a variable can
+be proven to hold only `null`, although code behind a test still uses it as a number
+or a record. `compiler/absent-operands.mjs` gives such an operand a general copy.
+That code never runs.
 
 A `finally` block of at most 64 instructions gets a copy for each way out of its
 `try` block: the normal end, an error, `return`, and each `break` or `continue`. All
@@ -1190,15 +1193,18 @@ jumps to an enclosing loop, and one in a generator are shared by all ways.
 
 Each copy has its own registers, as if the source contained it several times. A
 register with two definitions would stop the passes that join a text in place or
-remove a copy. The copies never refuse a program: if a function needs too many
-registers, or the program too many handlers, the compiler builds it again with
-shared blocks.
+remove a copy. Only the register of a caught error is the same in all copies. The
+allocator puts several values of the copies for a `return` and for an error in one
+slot, so the frame stays small. The copies never refuse a program: if they reach a
+limit of registers, instructions or handlers, the compiler builds the program again
+with shared blocks.
 
 A handler can leave a reference in a register that the normal path never fills, for
 example the caught error. `runtime/src/typed/error_paths.rs` releases such a value
 where the code of the handler joins the normal code again. Without this rule, the
 release would lie on the normal path, and each `AWAIT` after it would list the
-register among its owners.
+register among its owners. If the path ends with a loop of its own, the release lies
+before that loop.
 
 The copies of all [integer loop versions](aot-abi-v9.md#integer-loop-versions) of a
 function share one size limit. Loops outside of a `try` block come first and loops

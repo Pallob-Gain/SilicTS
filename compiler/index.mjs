@@ -8,14 +8,14 @@ import path from 'node:path';
 import ts from 'typescript';
 import { filterBigIntDiagnostics } from './bigint-comparisons.mjs';
 import { OP, encodePackage } from './bytecode.mjs';
-import { callOp } from './opcodes.mjs';
+import { callOp, writes } from './opcodes.mjs';
 import { REP } from './types.mjs';
 import { machineFieldKind } from './records.mjs';
 import { callWithCallback } from './private-callbacks.mjs';
 import { captureValues } from './captures.mjs';
 import { dropIdleHandlers } from './idle-handlers.mjs';
 import { inlineMethods } from './method-inlining.mjs';
-import { rename } from './operands.mjs';
+import { reads, rename } from './operands.mjs';
 import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
 import { followTable, pruneLoweredProgram } from './reachability.mjs';
 import { directProperties } from './direct-properties.mjs';
@@ -101,7 +101,7 @@ export function compileSourceArtifact(source, options) {
 	for (let copyCleanups = true;;) {
 		try { return compileProgram(source, { ...options, copyCleanups }, crowding.refused); }
 		catch (error) {
-			if (error.copiedHandlers) copyCleanups = false;
+			if (error.copiedCleanups && copyCleanups) copyCleanups = false;
 			else if (!crowding.retry(error)) throw crowding.error ?? error;
 		}
 	}
@@ -272,6 +272,11 @@ class Compiler {
 		const sourceFile = node.getSourceFile();
 		const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
 		throw new Error(`${sourceFile.fileName}:${line + 1}:${character + 1}: ${message}`);
+	}
+	/** A limit is reached. The copies of `finally` blocks can be the reason. */
+	full(node, message) {
+		try { this.fail(node, message); }
+		catch (error) { throw Object.assign(error, { copiedCleanups: this.copiedCleanups }); }
 	}
 	api(node) { return this.apiSymbols.get(this.checker.getSymbolAtLocation(node)); }
 	checkBindingCount(node) {
@@ -1736,7 +1741,7 @@ class FunctionCompiler {
 	fail(node, message) { this.compiler.fail(node, message); }
 	// Virtual registers: allocateRegisters maps them to at most 256 after code generation.
 	register(node) {
-		if (this.registers >= MAX_VIRTUAL_REGISTERS) this.fail(node, `Function exceeds ${MAX_VIRTUAL_REGISTERS} virtual registers`);
+		if (this.registers >= MAX_VIRTUAL_REGISTERS) this.compiler.full(node, `Function exceeds ${MAX_VIRTUAL_REGISTERS} virtual registers`);
 		return this.registers++;
 	}
 	// Remember the actual instruction. A simplification can discard a read
@@ -1773,7 +1778,7 @@ class FunctionCompiler {
 			this.recordScalarRead(value, kind === 10 ? REP.NUMBER : REP.U8 + kind - 1);
 	}
 	emit(opcode, a = 0, b = 0, c = 0, source = this.sourceNode) {
-		if (this.instructions.length >= 65536) this.fail(this.compiler.sourceFile, 'Function exceeds 65536 instructions');
+		if (this.instructions.length >= 65536) this.compiler.full(this.compiler.sourceFile, 'Function exceeds 65536 instructions');
 		if ([OP.STORE_STATE, OP.LOG, OP.LOG_ERROR, OP.GPIO_READ, OP.GPIO_WRITE, OP.GPIO_HANDLE, OP.SERIAL_READ, OP.SERIAL_WRITE, OP.NEW_ERROR, OP.THROW, OP.NATIVE_CALL, OP.FIELD_SET, OP.SEQ_SET].includes(opcode) ||
 			(opcode === OP.SEQ_OP && c !== 0))
 			this.effectful = true;
@@ -2459,10 +2464,7 @@ class FunctionCompiler {
 	}
 	beginHandler(node, catchRegister) {
 		if (this.tryDepth >= 32) this.fail(node, 'At most 32 nested protected regions are supported');
-		if (this.compiler.handlers.length >= 4096) {
-			try { this.fail(node, 'At most 4096 exception handlers are supported'); }
-			catch (error) { throw Object.assign(error, { copiedHandlers: this.compiler.copiedHandlers }); }
-		}
+		if (this.compiler.handlers.length >= 4096) this.compiler.full(node, 'At most 4096 exception handlers are supported');
 		const handler = { function: this.id, start: this.instructions.length, catchRegister };
 		this.compiler.handlers.push(handler);
 		this.tryDepth++;
@@ -2526,6 +2528,8 @@ class FunctionCompiler {
 		handler.catchPC = this.instructions.length;
 		frame.tags.push(this.instructions[this.emit(OP.CONST, frame.kind, this.compiler.constant(1))]);
 		const start = this.instructions.length, first = this.registers, exits = [...frame.exits.values()];
+		// Without another way out, a return is the usual one.
+		const returns = [...frame.exits.keys()].every(exit => exit === 'return') ? 'return' : undefined;
 		// The cleanup body lies outside its own handlers and lexical scopes.
 		// Its abrupt completions target only the enclosing handlers/finalizers.
 		cleanup(frame);
@@ -2533,7 +2537,7 @@ class FunctionCompiler {
 		const copy = separate || copied && done !== undefined && this.copyable(start, first, 1);
 		// The first cleanup serves the normal end and the last one an error.
 		let ready = true, end;
-		const next = () => { if (!ready) copy(); ready = false; };
+		const next = way => { copy(way, ready); ready = false; };
 		// The handler and each other way out write the state before its use.
 		if (copy) drop(initial);
 		if (copy && done !== undefined) {
@@ -2543,13 +2547,13 @@ class FunctionCompiler {
 		}
 		if (separate) {
 			drop(frame.tags); drop(frame.empty);
-			for (const { jumps, value, finish } of exits) {
+			for (const [exit, { jumps, value, finish }] of frame.exits) {
 				for (const jump of jumps) if (ready) this.instructions[jump][3] = start; else this.patch(jump);
-				next();
+				next(exit === 'return' && (done !== undefined || exits.length > 1) ? exit : undefined);
 				if (this.live()) finish(value);
 			}
 			if (!ready) handler.catchPC = this.instructions.length;
-			next();
+			next('error');
 			if (this.live()) this.emit(OP.THROW, frame.value);
 			if (end !== undefined) this.patch(end);
 			return;
@@ -2558,7 +2562,7 @@ class FunctionCompiler {
 		if (copy) {
 			handler.catchPC = this.emit(OP.CONST, frame.kind, this.compiler.constant(1));
 			shared = this.instructions.length;
-			copy();
+			copy(returns);
 		} else drop(frame.empty);
 		for (const { jumps, moves } of exits) {
 			for (const jump of jumps) this.instructions[jump][3] = shared;
@@ -2584,29 +2588,41 @@ class FunctionCompiler {
 	 * A function that repeats the code from `start` on, or undefined if `count`
 	 * copies are too large. Each copy has its own registers from `first` on, as
 	 * if the source contained it. Two definitions of one register would keep
-	 * the later passes from joining a text or a value with its use.
+	 * the later passes from joining a text or a value with its use. Only the
+	 * register of a caught error is the same in all copies. The copy for a
+	 * return runs once for each call, and the one for an error should not run
+	 * at all. The allocator can then place several of their values in one slot.
+	 * With `original`, the way out uses the code at `start` itself.
 	 */
 	copyable(start, first, count) {
 		const end = this.instructions.length, size = end - start, { compiler } = this;
-		const top = Math.max(this.registers, this.classRegisterHighWater ?? 0), width = top - first;
 		const handlers = compiler.handlers.filter(handler => handler.function === this.id && handler.start >= start);
 		if (this.generator || size > 64 && count > 1 || size * count > 192 || compiler.handlers.length + handlers.length * count > 4096) return;
-		if (compiler.copyCleanups === false || compiler.closedHelpers?.has(cleanupKey(compiler, this)) || top + width * count >= MAX_VIRTUAL_REGISTERS) return;
+		if (compiler.copyCleanups === false || compiler.closedHelpers?.has(cleanupKey(compiler, this))) return;
+		let loops = false;
 		for (const [i, [op, , , target]] of this.instructions.slice(start).entries()) {
 			if (op !== OP.JUMP && op !== OP.JUMP_FALSE) continue;
 			// A jump out of the cleanup has no target yet. All integer versions
 			// of loops share one size limit, so a loop gets one copy at most.
-			if (target < start || target <= start + i && count > 1) return;
+			loops ||= target <= start + i;
+			if (target < start || loops && count > 1) return;
 		}
-		this.copiedCleanups = true;
-		const code = this.instructions.slice(start), reads = (this.scalarReads ?? []).filter(({ pc }) => pc >= start);
+		this.copiedCleanups = compiler.copiedCleanups = true;
+		const code = this.instructions.slice(start), values = (this.scalarReads ?? []).filter(({ pc }) => pc >= start);
+		const caught = new Set(handlers.map(handler => handler.catchRegister));
+		// The class code can have used and freed registers far above these.
+		const last = Math.max(first - 1, ...caught, ...values.map(({ value }) => value), ...code.flatMap(instruction => [...reads(instruction), ...writes(instruction)]));
+		const seldom = (from, way) => { if (way && !loops) (this.seldom ??= []).push([from, from + last + 1 - first, way]); };
 		const implicit = (this.implicitReturns ?? []).filter(pc => pc >= start);
 		const positions = compiler.sourceMap?.positions.get(this.id), places = positions?.filter(({ pc }) => pc >= start);
-		return () => {
-			const shift = this.instructions.length - start;
-			if (start + shift + size > 65536) this.fail(compiler.sourceFile, 'Function exceeds 65536 instructions');
-			const fresh = Math.max(this.registers, top) - first, map = Uint32Array.from({ length: top }, (_, r) => r < first ? r : r + fresh);
-			this.registers = first + fresh + width;
+		return (way, original) => {
+			if (original) { seldom(first, way); return; }
+			const shift = this.instructions.length - start, own = Math.max(this.registers, this.classRegisterHighWater ?? 0);
+			if (start + shift + size > 65536) compiler.full(compiler.sourceFile, 'Function exceeds 65536 instructions');
+			if (own + last + 1 - first >= MAX_VIRTUAL_REGISTERS) compiler.full(compiler.sourceFile, `Function exceeds ${MAX_VIRTUAL_REGISTERS} virtual registers`);
+			const map = Uint32Array.from({ length: last + 1 }, (_, r) => r < first || caught.has(r) ? r : r + own - first);
+			seldom(own, way);
+			this.registers = own + last + 1 - first;
 			const copied = code.map(instruction => {
 				const next = rename(instruction, map);
 				if (next[0] === OP.JUMP || next[0] === OP.JUMP_FALSE) next[3] += shift;
@@ -2615,13 +2631,11 @@ class FunctionCompiler {
 				return followTable(compiler, instruction, next);
 			});
 			this.instructions.push(...copied);
-			for (const { op, pc, value, rep } of reads) this.scalarReads.push({ value: map[value], rep, pc: pc + shift, op: copied[code.indexOf(op)] });
+			for (const { op, pc, value, rep } of values) this.scalarReads.push({ value: map[value], rep, pc: pc + shift, op: copied[code.indexOf(op)] });
 			for (const pc of implicit) this.implicitReturns.push(pc + shift);
 			for (const place of places ?? []) positions.push({ ...place, pc: place.pc + shift });
-			for (const handler of handlers) {
-				compiler.copiedHandlers = true;
-				compiler.handlers.push({ ...handler, start: handler.start + shift, end: handler.end + shift, catchPC: handler.catchPC + shift, catchRegister: map[handler.catchRegister] });
-			}
+			for (const handler of handlers)
+				compiler.handlers.push({ ...handler, start: handler.start + shift, end: handler.end + shift, catchPC: handler.catchPC + shift });
 		};
 	}
 	statement(node) {

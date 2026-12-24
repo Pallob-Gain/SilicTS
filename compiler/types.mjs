@@ -346,7 +346,8 @@ export function programTypes(program, { lowerOrdering } = {}) {
 			// encodings return Bool without changing reads, writes or PCs.
 			// Verification of a serialized program never rewrites code.
 			lowerOrdering?.(fn.instructions, registers[id]);
-			checkMachineOperands(fn.instructions, registers[id], id);
+			try { checkMachineOperands(fn.instructions, registers[id], id); }
+			catch (error) { throw Object.assign(error, { registers }); }
 			for (const [op, , target, window] of fn.instructions)
 				if (op === OP.CALL && (window & CALL_DISCARD) && !discardableResult(results[target]))
 					throw new Error('Discarded CALL needs an immediate return in function ' + id);

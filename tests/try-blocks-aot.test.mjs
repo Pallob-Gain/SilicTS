@@ -316,6 +316,45 @@ console.log(loop(6), reply(8), failed);`, [
 	'207 55-5!5-55 6',
 ], () => {}));
 
+test('a value that only a removed handler could set stays empty', { timeout: 420000 }, t => compareTyped(t, `
+interface Item { a: i32; b: i32; }
+class Unit { v: i32 = 5; get(): i32 { return this.v; } }
+const items: Item[] = [{ a: 1, b: 2 }, { a: 3, b: 4 }];
+let n: i32 = 0, kept: Item | null = null, unit: Unit | null = null, last: i32 | null = null;
+function find(k: i32): Item | null { return k > 5 ? null : items[k & 1]; }
+function record(k: i32): i32 { let item: Item | null = null; try { n++; } catch { item = find(k); } if (item !== null) { item.b++; return item.b; } return -1; }
+function captured(k: i32): i32 { try { n++; } catch { kept = find(k); } finally { if (kept) kept.b++; } return kept ? kept.b : -2; }
+function object(k: i32): i32 { try { n++; } catch { unit = new Unit(); } if (unit) return unit.get() + unit.v; return -3 - k; }
+function numeric(k: i32): i32 { let x: i32 | null = null; try { n++; } catch { x = k; last = k; } if (x !== null) return x + 1; return last === null ? -4 : last * 2; }
+function result(k: i32): Item | undefined { try { n++; return undefined; } catch { return items[k & 1]; } }
+async function waits(k: i32): Promise<i32> { let item: Item | null = null; try { n++; } catch { item = find(k); } const step = await k; if (item) item.a = step; return item ? item.a : step; }
+async function main(): Promise<void> { for (let k: i32 = 0; k < 3; k++) console.log(record(k), captured(k), object(k), numeric(k), result(k)?.a ?? -5, await waits(k), n); }
+main();`, [
+	'-1 -2 -3 -4 -5 0 6',
+	'-1 -2 -4 -4 -5 1 12',
+	'-1 -2 -5 -4 -5 2 18',
+], () => {}));
+
+test('a loop at the end of a handler releases the values of the try block once', { timeout: 420000 }, t => compareTyped(t, `
+let failed: i32 = 0;
+function check(text: string, k: i32): void { if (k % 3 === 0) { failed++; throw new Error(text + k); } }
+async function tick(k: i32): Promise<i32> { return k; }
+async function run(n: i32): Promise<string> {
+	let sum: i32 = 0, all = '';
+	for (let k: i32 = 0; k < n; k++) {
+		const text = 'text ' + k, list: i32[] = [k, k + 1, k + 2];
+		try { check(text, k); sum += list[1] + text.length; } catch (error) { for (let i: i32 = 0; i < list.length; i++) { sum = sum * 5 + list[i] & 0xffff; if (sum === 77) all += error.message; } }
+		try { check(text + '!', k + 1); all += 'x'; } catch (error) { all += error.message.length; while (sum > 9000) sum -= 4000; }
+		sum += await tick(k & 3);
+	}
+	return all + ' ' + sum + ' ' + failed;
+}
+async function main(): Promise<void> { console.log(await run(4)); console.log(await run(9)); }
+main();`, [
+	'xx8x 3478 3',
+	'xx8xx8xx8 8761 9',
+], () => {}));
+
 test('lists, tables and records keep their direct access around an error', { timeout: 420000 }, t => compareTyped(t, `
 interface Point { x: i32; y: f32; }
 const points: Point[] = [{ x: 1, y: 2 }, { x: 3, y: 4 }], table = new Map<i32, i32>([[1, 5], [2, 7]]), rows: f32[][] = [[1, 2, 3], [4, 5, 6]];

@@ -2,7 +2,8 @@
 import { OP, writes } from './opcodes.mjs';
 import { WINDOWS, awaitedOnce, catchable, reads, rename, window } from './operands.mjs';
 import { followTable } from './reachability.mjs';
-import { REP, programTypes } from './types.mjs';
+import { REP } from './types.mjs';
+import { provenTypes } from './absent-operands.mjs';
 
 const BODY_LIMIT = 80, GROWTH_LIMIT = 600, REGISTER_LIMIT = 224, DEPTH_LIMIT = 4;
 const HANDLER_LIMIT = 4096, NESTED_HANDLERS = 32;
@@ -78,11 +79,12 @@ export function inlineMethods(compiler) {
 		if (!handlers.has(handler.function)) handlers.set(handler.function, []);
 		handlers.get(handler.function).push(handler);
 	}
-	const bodies = functions.map(fn => describe(fn, arity.get(fn.id) ?? 0, handlers.get(fn.id) ?? []));
+	const own = id => handlers.get(id) ?? [], describeAll = () => functions.map(fn => describe(fn, arity.get(fn.id) ?? 0, own(fn.id)));
+	let bodies = describeAll();
 	if (!bodies.some(Boolean)) return false;
 	let expanded = false;
 	const waits = functions.some(fn => fn.instructions.some(([op, , target]) => op === OP.ASYNC_CALL && bodies[target]));
-	const { registers: reps } = waits ? programTypes(compiler) : {};
+	const { registers: reps } = waits ? provenTypes(compiler, {}, { handlers: own, edited() { bodies = describeAll(); } }) : {};
 	for (const [id, body] of bodies.entries())
 		if (body?.fn.async && !(waits && body.fn.instructions.every(([op], pc) => op !== OP.RETURN || returnsPlain(body.fn.instructions, pc, reps[id], body.handlers)))) bodies[id] = undefined;
 	// Expand from the original bodies, whatever happens to a method itself.
