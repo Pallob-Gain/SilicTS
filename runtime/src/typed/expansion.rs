@@ -9,7 +9,8 @@ use crate::{set_bit, successors, writes, Function, Instruction, Registers, Value
 // no store can take from it.
 /// Nothing that a release could free.
 const ABSENT: u16 = 0xfffc;
-/// The value of an input slot that is never written.
+/// The value of an input slot that is never written, in a register which the
+/// slot outlives.
 const KEPT: u16 = 0xfffd;
 /// Loaded from a kept object, with no store since then.
 const ROOTED: u16 = 0xfffe;
@@ -136,12 +137,79 @@ fn steps(f: &Function) -> Vec<usize> {
         .collect()
 }
 
+/// Input slots with a reference that no instruction writes.
+fn kept_inputs(f: &Function, proof: &Proof) -> Registers {
+    let mut written = EMPTY;
+    for op in &f.code {
+        if let Some(r) = writes(op) {
+            set_bit(&mut written, r);
+        }
+    }
+    for handler in &f.handlers {
+        set_bit(&mut written, handler.register);
+    }
+    let mut inputs = proof.before[0];
+    for r in 0..f.arity {
+        set_bit(&mut inputs, r);
+    }
+    std::array::from_fn(|i| inputs[i] & proof.references[i] & !written[i])
+}
+
+/// The copies of such a slot that can still hold the value when an await
+/// gives up the slot. Every other copy needs no care, as in a function
+/// without an await.
+fn outlasting(f: &Function, proof: &Proof, inputs: &Registers) -> Vec<bool> {
+    let mut found = vec![false; f.code.len()];
+    let dropped: Vec<Option<Registers>> = (0..f.code.len())
+        .map(|pc| {
+            (f.code[pc].opcode == 42 && proof.reachable[pc])
+                .then(|| difference(*inputs, through::<false>(f, pc, &proof.before)))
+                .filter(|dropped| *dropped != EMPTY)
+        })
+        .collect();
+    if dropped.iter().all(Option::is_none) {
+        return found;
+    }
+    for (pc, op) in f.code.iter().enumerate() {
+        if !matches!(op.opcode, 3 | 69) || !has(inputs, op.b) || !proof.reachable[pc] {
+            continue;
+        }
+        let mut holders = vec![EMPTY; f.code.len()];
+        let mut first = EMPTY;
+        set_bit(&mut first, op.a);
+        let mut work = vec![(pc + 1, first)];
+        while let Some((at, held)) = work.pop() {
+            let new = difference(held, holders[at]);
+            if new == EMPTY {
+                continue;
+            }
+            holders[at] = union(holders[at], new);
+            if dropped[at].is_some_and(|dropped| has(&dropped, op.b)) {
+                found[pc] = true;
+                break;
+            }
+            let copy = &f.code[at];
+            for (edge, next) in successors(f, at).into_iter().enumerate() {
+                let Some(next) = next else { continue };
+                let mut after = difference(new, definitions(f, at, edge));
+                if edge == 0 && matches!(copy.opcode, 3 | 69) && has(&new, copy.b) {
+                    set_bit(&mut after, copy.a);
+                }
+                work.push((next, after));
+            }
+        }
+    }
+    found
+}
+
 struct Plan<'a> {
     f: &'a Function,
     constants: &'a [Value],
     proof: Proof<'a>,
     text: Registers,
     steps: Vec<usize>,
+    inputs: Registers,
+    outlasting: Vec<bool>,
 }
 
 impl Plan<'_> {
@@ -283,9 +351,7 @@ impl Plan<'_> {
                 _ if has(&self.text, r) => OWNER,
                 1 => ROOTED,
                 _ if copy => match state[op.b] {
-                    // An await can still give up the input slot. A copy that
-                    // names it then gets the same state on every visit.
-                    KEPT if has(&self.proof.before[pc + 1], op.b) => op.b as u16,
+                    KEPT if self.outlasting[pc] => op.b as u16,
                     known @ (KEPT | ROOTED) => known,
                     // The copy takes over what is known about a dead source.
                     known if !has(&self.proof.before[pc + 1], op.b) => {
@@ -315,18 +381,9 @@ impl Plan<'_> {
     fn solve(&self, masks: &[Registers]) -> Vec<Registers> {
         let (f, width) = (self.f, self.f.registers);
         let mut states = vec![ABSENT; f.code.len() * width];
-        let mut written = EMPTY;
-        for op in &f.code {
-            if let Some(r) = writes(op) {
-                set_bit(&mut written, r);
-            }
-        }
-        for handler in &f.handlers {
-            set_bit(&mut written, handler.register);
-        }
         for r in 0..width {
             if (r < f.arity || has(&self.proof.before[0], r)) && has(&self.proof.references, r) {
-                states[r] = if has(&written, r) { OWNER } else { KEPT };
+                states[r] = if has(&self.inputs, r) { KEPT } else { OWNER };
             }
         }
         let release = |pc: usize, state: &mut [u16]| {
@@ -351,9 +408,9 @@ impl Plan<'_> {
                 // A suspended frame gives up its dead registers, also an
                 // input slot which no instruction writes.
                 let live = through::<false>(f, pc, &self.proof.before);
-                if (0..width).any(|r| state[r] == KEPT && !has(&live, r)) {
-                    for slot in state.iter_mut().filter(|slot| **slot == KEPT) {
-                        *slot = OWNER;
+                for r in (0..width).filter(|&r| has(&self.inputs, r) && !has(&live, r)) {
+                    if state[r] == KEPT {
+                        state[r] = OWNER;
                     }
                 }
             }
@@ -484,12 +541,15 @@ pub(crate) fn release_expanded(functions: &mut [Function], constants: &[Value]) 
             masks[row.pc as usize][row.first as usize / 64] |= u64::from(row.dead) << shift;
         }
         let text = text_registers(f, &proof.references);
+        let inputs = kept_inputs(f, &proof);
         let plan = Plan {
             f,
             constants,
-            proof,
             text,
             steps: steps(f),
+            inputs,
+            outlasting: outlasting(f, &proof, &inputs),
+            proof,
         };
         let mut dead = plan.solve(&masks);
         plan.hoist(&mut dead);
@@ -759,6 +819,55 @@ mod tests {
             rows(code, 5, &[3], true),
             [(6, 1 << 1 | 1 << 2 | 1 << 4), (8, 1 << 4)]
         );
+    }
+
+    #[test]
+    fn only_an_await_that_drops_an_input_makes_its_copies_owners() {
+        // for (;;) { b = r1 ? r0 : r2; use(b); await; } use(r0, r2 or neither)
+        let code = |wait: Instruction, last: [usize; 2]| {
+            vec![
+                op(0, 1, 0, 0),
+                op(65, 0, 0, 0),
+                op(15, 1, 0, 5),
+                op(3, 3, 0, 0),
+                op(14, 0, 0, 6),
+                op(3, 3, 2, 0),
+                op(54, 4, 3, 1 << 16 | 1), // a list from the copy
+                wait,
+                op(68, 1, 1, 1),
+                op(15, 1, 0, 1),
+                op(54, 5, last[0], 1 << 16 | 1),
+                op(54, 5, last[1], 1 << 16 | 1),
+                op(16, 1, 0, 0),
+            ]
+        };
+        let copies = |code: Vec<Instruction>| {
+            let mut f = function(code, 7);
+            f.arity = 3;
+            f.is_async = true;
+            f.expanded = true;
+            let rep = |r| if r == 1 { Rep::Number } else { Rep::Dyn };
+            f.register_reps = Some((0..7).map(rep).collect());
+            f.prepare_releases();
+            release_expanded(std::slice::from_mut(&mut f), &[Value::Number(8.0)]);
+            let rows = f.releases.iter().filter(|row| row.dead & 1 << 3 != 0);
+            rows.map(|row| row.pc).collect::<Vec<_>>()
+        };
+        let (plain, wait) = (op(54, 5, 4, 1 << 16 | 1), op(42, 5, 4, 0));
+        // Both inputs live on after the loop, or the next pass reads them.
+        assert_eq!(copies(code(plain, [0, 2])), []);
+        assert_eq!(copies(code(wait, [0, 2])), []);
+        assert_eq!(copies(code(wait, [4, 4])), []);
+        // The second await drops r0, while its copy is still in use.
+        let kept = vec![
+            op(3, 3, 0, 0),
+            op(42, 5, 2, 0),
+            op(54, 4, 3, 1 << 16 | 1),
+            op(54, 4, 2, 1 << 16 | 1),
+            op(0, 1, 0, 0),
+            op(16, 1, 0, 0),
+        ];
+        assert_eq!(copies(kept), [3]);
     }
 
     #[test]
