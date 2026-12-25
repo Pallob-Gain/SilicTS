@@ -4,6 +4,9 @@ import { OP, REP } from './opcodes.mjs';
 import { VALUE } from './library.mjs';
 import { postfixWord, reduceWord } from './iterator-words.mjs';
 
+// The block of a loop. Its labels do not change what it iterates over.
+const container = loop => ts.isLabeledStatement(loop.parent) ? container(loop.parent) : loop.parent;
+
 export const ITERATION = Object.freeze({ IS_OBJECT:220, IS_CALLABLE:221, TYPE_ERROR:222 });
 export class IteratorLanguage {
 	constructor(compiler) {
@@ -53,7 +56,7 @@ export class IteratorLanguage {
 	// the same kind. Keep the actual iterator whenever return() might
 	// be observable, or a method can expose its receiver.
 	privateIterator(node) {
-		let source = node.expression, block = node.parent;
+		let source = node.expression, block = container(node);
 		// Follow a chain only when each binding feeds exactly the next one.
 		// Strictly earlier declarations exclude cycles and premature reads.
 		for (;;) {
@@ -74,8 +77,8 @@ export class IteratorLanguage {
 				// Both loops must independently find this same proof. Do not
 				// erase a source used through a second alias or another activation.
 				const loop = child.parent;
-				return source !== node.expression || node.parent !== block || !ts.isForOfStatement(loop) ||
-					!!loop.awaitModifier !== !!node.awaitModifier || loop.expression !== child || loop.parent !== block || child.pos < decl.end ||
+				return source !== node.expression || container(node) !== block || !ts.isForOfStatement(loop) ||
+					!!loop.awaitModifier !== !!node.awaitModifier || loop.expression !== child || container(loop) !== block || child.pos < decl.end ||
 					this.compiler.resolveSymbol(child) !== symbol || ++siblings > 1;
 			};
 			if (otherUse(block)) return;

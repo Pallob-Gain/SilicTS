@@ -581,7 +581,20 @@ export function analyzeNumericRanges(sourceFile, options) {
 		}
 		return env;
 	}
-	function loop(node, entry) {
+	// The states that leave a statement by a jump: to the end or the next
+	// step of the closest loop or switch, or of the statement with a label.
+	function jumps(outer) {
+		return { breaks: [], continues: [], labels: new Map(outer && [...outer.labels.keys()].map(name => [name, { breaks: [], continues: [] }])) };
+	}
+	function pass(from, to, state = env => env) {
+		for (const name of ['breaks', 'continues']) for (const env of from[name]) {
+			const next = state(env);
+			if (next) to[name].push(next);
+		}
+	}
+	function loop(node, entry, outer) {
+		const labels = [];
+		for (let at = node.parent; ts.isLabeledStatement(at); at = at.parent) labels.push(at.label.text);
 		const iterate = ts.isForOfStatement(node) || ts.isForInStatement(node);
 		const nativeStep = ts.isForOfStatement(node) && !node.awaitModifier &&
 			['array', 'string', 'collection'].includes(container(node.expression, checker, builtins));
@@ -593,7 +606,8 @@ export function analyzeNumericRanges(sourceFile, options) {
 			else evaluate(node.initializer, entry);
 		}
 		function visit(head) {
-			const edges = { breaks: [], continues: [] };
+			const edges = jumps(outer);
+			for (const name of labels) edges.labels.set(name, edges);
 			let back = new Map(head), exit;
 			if (iterate) {
 				if (!nativeStep) invalidate(back);
@@ -604,7 +618,12 @@ export function analyzeNumericRanges(sourceFile, options) {
 			back = join(back && statement(node.statement, back, edges), ...edges.continues);
 			if (back && ts.isForStatement(node)) evaluate(node.incrementor, back);
 			if (post) [back, exit] = branch(test, back);
-			return { back, exit: join(exit, ...edges.breaks) };
+			return { back, exit: join(exit, ...edges.breaks), edges };
+		}
+		// Only the last visit has the final ranges.
+		function leave({ exit, edges }) {
+			for (const [name, target] of outer.labels) if (!labels.includes(name)) pass(edges.labels.get(name), target);
+			return exit;
 		}
 		if (!flow) { visit(entry); return new Map(); }
 		let head = entry;
@@ -614,10 +633,10 @@ export function analyzeNumericRanges(sourceFile, options) {
 			if (equal(head, next)) break;
 			head = i >= 3 ? widen(head, next, limits) : next;
 			if (i > 64) head = new Map();
-			if (i > 65) return visit(new Map()).exit;
+			if (i > 65) return leave(visit(new Map()));
 		}
 		for (let n = 0; n < 2; n++) head = join(entry, visit(head).back);
-		return visit(head).exit;
+		return leave(visit(head));
 	}
 	function selection(node, env, edges) {
 		const key = evaluate(node.expression, env);
@@ -649,7 +668,7 @@ export function analyzeNumericRanges(sourceFile, options) {
 	const exhausted = Symbol('range analysis budget');
 	function statement(node, env, edges) {
 		if (!env) return;
-		if (flow && ++visits > 4096) throw exhausted;
+		if (flow && !ts.isLabeledStatement(node) && ++visits > 4096) throw exhausted;
 		if (ts.isBlock(node) || ts.isSourceFile(node)) return statements(node.statements, env, edges);
 		if (ts.isVariableStatement(node)) declare(node.declarationList, env);
 		else if (ts.isExpressionStatement(node)) {
@@ -659,17 +678,17 @@ export function analyzeNumericRanges(sourceFile, options) {
 		} else if (ts.isIfStatement(node)) {
 			const [yes, no] = branch(node.expression, env);
 			return join(statement(node.thenStatement, yes, edges), node.elseStatement ? statement(node.elseStatement, no, edges) : no);
-		} else if (ts.isIterationStatement(node, false)) return loop(node, env);
+		} else if (ts.isIterationStatement(node, false)) return loop(node, env, edges);
 		else if (ts.isSwitchStatement(node)) return selection(node, env, edges);
 		else if (ts.isReturnStatement(node) || ts.isThrowStatement(node)) {
 			evaluate(node.expression, env);
 			return;
 		} else if (ts.isBreakStatement(node) || ts.isContinueStatement(node)) {
-			if (node.label && flow) throw exhausted;
-			(ts.isBreakStatement(node) ? edges.breaks : edges.continues)?.push(env);
+			const target = node.label ? edges.labels.get(node.label.text) : edges;
+			target?.[ts.isBreakStatement(node) ? 'breaks' : 'continues'].push(env);
 			return;
 		} else if (ts.isTryStatement(node)) {
-			const out = { breaks: [], continues: [] };
+			const out = jumps(edges);
 			// A throw may occur inside any expression. A return or loop exit
 			// also visits finally. Keep only untouched locals from try entry.
 			const safe = new Map(env);
@@ -682,14 +701,15 @@ export function analyzeNumericRanges(sourceFile, options) {
 			const caught = node.catchClause && statement(node.catchClause.block, new Map(safe), out);
 			if (node.catchClause) forget(node.catchClause.block);
 			const cleanup = node.finallyBlock && statement(node.finallyBlock, safe, edges);
-			for (const name of ['breaks', 'continues']) {
-				for (const state of out[name]) {
-					if (!node.finallyBlock) edges[name]?.push(state);
-					else if (cleanup) edges[name]?.push(new Map(cleanup));
-				}
-			}
+			const after = state => node.finallyBlock ? cleanup && new Map(cleanup) : state;
+			pass(out, edges, after);
+			for (const [name, target] of edges.labels) pass(out.labels.get(name), target, after);
 			return node.finallyBlock ? (normal || caught) && cleanup : join(normal, caught);
-		} else if (ts.isLabeledStatement(node)) return statement(node.statement, env, edges);
+		} else if (ts.isLabeledStatement(node)) {
+			const own = { breaks: [], continues: [] };
+			const after = statement(node.statement, env, { ...edges, labels: new Map(edges.labels).set(node.label.text, own) });
+			return join(after, ...own.breaks);
+		}
 		else if (!ts.isFunctionLike(node)) evaluate(node, env);
 		return env;
 	}
@@ -701,13 +721,13 @@ export function analyzeNumericRanges(sourceFile, options) {
 		function visit() {
 			const env = new Map();
 			if (owner.parameters) for (const parameter of owner.parameters) evaluate(parameter.initializer, new Map());
-			if (ts.isSourceFile(body) || ts.isBlock(body)) statement(body, env, {});
+			if (ts.isSourceFile(body) || ts.isBlock(body)) statement(body, env, jumps());
 			else evaluate(body, env);
 		}
 		try { visit(); }
 		catch (error) {
 			if (error !== exhausted) throw error;
-			// Large functions and cross-loop jumps may only use type facts.
+			// Large functions may only use type facts.
 			flow = false;
 			visit();
 		}

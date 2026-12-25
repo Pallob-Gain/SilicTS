@@ -2602,17 +2602,25 @@ class FunctionCompiler {
 		const handlers = compiler.handlers.filter(handler => handler.function === this.id && handler.start >= start);
 		if (this.generator || size > 64 && count > 1 || size * count > 192 || compiler.handlers.length + handlers.length * count > 4096) return;
 		if (compiler.copyCleanups === false || compiler.closedHelpers?.has(cleanupKey(compiler, this))) return;
+		// A break, continue or return that leaves the cleanup has no target yet.
+		// Its copy waits in the same list.
+		const waiting = new Set([...this.loops, ...this.labels.map(label => label.target)].flatMap(scope => [scope.breaks, scope.continues ?? []]));
+		const outer = this.finalizers.flatMap(frame => [...frame.exits.values()]);
+		for (const exit of outer) waiting.add(exit.jumps).add(exit.moves);
+		const pending = [...waiting].flatMap(list => list.filter(pc => pc >= start).map(pc => ({ list, pc })));
+		const leaves = new Set(pending.map(({ pc }) => pc));
+		const states = this.finalizers.flatMap(frame => [frame.tags, frame.empty]);
 		let loops = false;
 		for (const [i, [op, , , target]] of this.instructions.slice(start).entries()) {
-			if (op !== OP.JUMP && op !== OP.JUMP_FALSE) continue;
-			// A jump out of the cleanup has no target yet. All integer versions
-			// of loops share one size limit, so a loop gets one copy at most.
+			if (op !== OP.JUMP && op !== OP.JUMP_FALSE || leaves.has(start + i)) continue;
+			// All integer versions of loops share one size limit, so a loop
+			// gets one copy at most.
 			loops ||= target <= start + i;
 			if (target < start || loops && count > 1) return;
 		}
 		this.copiedCleanups = compiler.copiedCleanups = true;
 		const code = this.instructions.slice(start), values = (this.scalarReads ?? []).filter(({ pc }) => pc >= start);
-		const caught = new Set(handlers.map(handler => handler.catchRegister));
+		const caught = new Set([...handlers.map(handler => handler.catchRegister), ...outer.map(exit => exit.value).filter(value => value !== undefined)]);
 		// The class code can have used and freed registers far above these.
 		const last = Math.max(first - 1, ...caught, ...values.map(({ value }) => value), ...code.flatMap(instruction => [...reads(instruction), ...writes(instruction)]));
 		const seldom = from => { if (!loops) (this.errorCopies ??= []).push([from, from + last + 1 - first]); };
@@ -2626,14 +2634,16 @@ class FunctionCompiler {
 			const map = Uint32Array.from({ length: last + 1 }, (_, r) => r < first || caught.has(r) ? r : r + own - first);
 			if (error) seldom(own);
 			this.registers = own + last + 1 - first;
-			const copied = code.map(instruction => {
+			const copied = code.map((instruction, i) => {
 				const next = rename(instruction, map);
-				if (next[0] === OP.JUMP || next[0] === OP.JUMP_FALSE) next[3] += shift;
+				if ((next[0] === OP.JUMP || next[0] === OP.JUMP_FALSE) && !leaves.has(start + i)) next[3] += shift;
+				for (const list of states) if (list.includes(instruction)) list.push(next);
 				if (this.inlineArgumentChecks?.has(instruction)) this.inlineArgumentChecks.add(next);
 				if (this.idleState?.has(instruction)) this.idleState.add(next);
 				return followTable(compiler, instruction, next);
 			});
 			this.instructions.push(...copied);
+			for (const { list, pc } of pending) list.push(pc + shift);
 			for (const { op, pc, value, rep } of values) this.scalarReads.push({ value: map[value], rep, pc: pc + shift, op: copied[code.indexOf(op)] });
 			for (const pc of implicit) this.implicitReturns.push(pc + shift);
 			for (const place of places ?? []) positions.push({ ...place, pc: place.pc + shift });

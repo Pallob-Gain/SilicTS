@@ -61,7 +61,8 @@ function rangePlan(compiler, decl, inputs, proof = { path: new Set(), setup: [],
 	if (completion && ts.isReturnStatement(completion) && (!completion.expression ||
 		(ts.isIdentifier(completion.expression) && compiler.libraryLanguage.global(completion.expression, 'undefined'))))
 		statements = statements.slice(0, -1);
-    const loop = statements.at(-1);
+    let loop = statements.at(-1);
+	while (loop && ts.isLabeledStatement(loop)) loop = loop.statement;
 	// A tail yield* of a fresh private range exposes neither generator nor
 	// IteratorResult. The leaf always completes with undefined, even when
 	// the relay returns its completion. Reject cycles and bound proof depth.
@@ -140,7 +141,8 @@ function rangePlan(compiler, decl, inputs, proof = { path: new Set(), setup: [],
             guard = strip(branch.expression);
             const arm = branch.thenStatement;
             const statement = ts.isBlock(arm) && arm.statements.length === 1 ? arm.statements[0] : arm;
-            if (ts.isContinueStatement(statement) && !statement.label) {
+            // Any label belongs to this loop. The proof accepts no other one.
+            if (ts.isContinueStatement(statement)) {
                 skipWhenTrue = true;
                 parts = parts.slice(1);
             } else {

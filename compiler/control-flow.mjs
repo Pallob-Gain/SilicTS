@@ -170,11 +170,12 @@ export class ControlFlowLanguage {
 		return fn.labels.findLast(label=>label.statement===node)?.target??{finalizerDepth:fn.finalizers.length,breaks:[],continues:[]};
 	}
 	labelled(fn,node){
-		const declarations=[];let statement=node;
+		// An expanded callback or method can use the labels of its caller again.
+		const declarations=[],owner=ts.findAncestor(node,ts.isFunctionLike);let statement=node;
 		while(ts.isLabeledStatement(statement)){
 			const name=statement.label.text;
-			if(fn.labels.some(label=>label.name===name)||declarations.some(label=>label.name===name))fn.fail(statement.label,`Duplicate label: ${name}`);
-			declarations.push({name});statement=statement.statement;
+			if([...fn.labels,...declarations].some(label=>label.name===name&&label.owner===owner))fn.fail(statement.label,`Duplicate label: ${name}`);
+			declarations.push({name,owner});statement=statement.statement;
 		}
 		const iteration=ts.isForStatement(statement)||ts.isForOfStatement(statement)||ts.isForInStatement(statement)||ts.isWhileStatement(statement)||ts.isDoStatement(statement);
 		const target={finalizerDepth:fn.finalizers.length,breaks:[],continues:[]};
@@ -187,7 +188,7 @@ export class ControlFlowLanguage {
 	abrupt(fn,node){
 		const breaking=ts.isBreakStatement(node);let target;
 		if(node.label){
-			const label=fn.labels.findLast(label=>label.name===node.label.text);
+			const owner=ts.findAncestor(node,ts.isFunctionLike),label=fn.labels.findLast(label=>label.name===node.label.text&&label.owner===owner);
 			if(!label)fn.fail(node.label,`Unknown enclosing label: ${node.label.text}`);
 			if(!breaking&&!label.iteration)fn.fail(node.label,'continue requires a label attached to an iteration statement');
 			target=label.target;

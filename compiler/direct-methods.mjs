@@ -59,7 +59,7 @@ export function factoryExits(body) {
 		if (ts.isSwitchStatement(node)) {
 			// Every clause is a possible entry. Only the last clause can
 			// fall off the end, but any local break can leave the switch.
-			const context = { exits: false };
+			const context = { exits: false, outer: current };
 			let hasDefault = false, fallsThrough = true;
 			for (const clause of node.caseBlock.clauses) {
 				if (--remaining < 0) return;
@@ -69,8 +69,16 @@ export function factoryExits(body) {
 			}
 			return !hasDefault || context.exits || fallsThrough;
 		}
-		if (ts.isBreakStatement(node) && !node.label && current) {
-			current.exits = true;
+		if (ts.isLabeledStatement(node)) {
+			const context = { exits: false, label: node.label.text, outer: current };
+			const fallsThrough = walk(node.statement, context);
+			return fallsThrough === false ? context.exits : fallsThrough;
+		}
+		if (ts.isBreakStatement(node)) {
+			let target = current;
+			while (target && target.label !== node.label?.text) target = target.outer;
+			if (!target) return;
+			target.exits = true;
 			return false;
 		}
 		if (ts.isReturnStatement(node)) {

@@ -92,8 +92,7 @@ None of these blocks a stage. Each is a task of its own.
   direct fields repeats the construction inline, about 1 KB of package per site
   for a large class. A call of a function that writes a variable of its
   module costs about 1,500 cycles. An optional getter read with a default inside a
-  `try` block, and a loop in a `finally` block that `continue` or `break` also
-  leaves, can take the slower path.
+  `try` block can take the slower path.
 - **Limit.** A program can hold at most 1,024 ordinary containers and 256 pending
   Promises at a time.
 - **Async.** Containers that pass through `Promise.all`, `.then` or a list of
@@ -103,10 +102,8 @@ None of these blocks a stage. Each is a task of its own.
   reaches the `await`. An `await` that really waits visits each register of its
   function, about 14 instructions for an empty one. `Promise.all`, `race` and
   `allSettled` over calls that return only literals need a written result type.
-- **Number types.** A class field without a type that gets values of two number types
-  stops the program with "typed violation". `[x, 300]` with `x: u8 | bigint` stores
-  the 300 as `u8`. A generic call with a union that a test narrowed to `bigint` can
-  give a wrong number type.
+- **Number types.** `[x, 300]` with `x: u8 | bigint` or `x: u8 | string` stores the
+  300 as `u8`. The compiler warns (98102).
 - **Not measured on the board.** The Wi-Fi build without SoftAP and the separate
   effect of hardware loops, which stay off by default.
 
