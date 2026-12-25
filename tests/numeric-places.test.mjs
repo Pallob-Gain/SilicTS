@@ -137,3 +137,17 @@ test('one field of several classes needs one number type', async t => {
 		for (const read of ['x.v', '{ const { v } = x; return v / 2; }'])
 			refused(`class A { ${a} } class B { ${b} } function f(x: A | B) { ${read === 'x.v' ? 'return x.v / 2;' : read.slice(1, -1)} } console.log(f(new A()), f(new B()));`, /numeric type of an operand is not known here/);
 });
+
+// A handler delivers a value of the enum, not only a number of its width.
+for (const [name, members, last] of [['whole numbers', 'First = 1, Last = 2', 'E.Last'], ['fractions', 'First = 1, Last = 2.5', 'E.Last'], ['one member', 'First = 1', 'E.First']]) {
+	const source = `
+		enum E { ${members} }
+		const given: Promise<E> = Promise.resolve(E.First);
+		const then: Promise<E> = given.then(x => x), choice: Promise<E> = given.then(x => x === E.First ? ${last} : E.First);
+		const open: Promise<E | undefined> = given.then(x => x === E.First ? undefined : x), text: Promise<E | string> = given.then(x => x === E.First ? 'a' : x);
+		const chain: Promise<E> = given.then(x => x).then(() => ${last}).catch(() => E.First), both: Promise<E> = given.then(x => x, () => E.First);
+		const list: Promise<E>[] = [given, given.then(x => x), choice];
+		console.log(String(await then), String(await choice), String(await open), String(await text), String(await chain), String(await both), (await Promise.all(list)).join());
+	`, end = { 'whole numbers': 2, fractions: 2.5, 'one member': 1 }[name];
+	test(`a handler delivers a value of an enum with ${name}`, t => compareTyped(t, source, [`1 ${end} undefined a ${end} 1 1,1,${end}`], () => {}));
+}
