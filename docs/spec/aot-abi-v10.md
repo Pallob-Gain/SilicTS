@@ -1410,9 +1410,10 @@ PC then no longer proves that the frame is clean. The probe adds bit 28 of
 admission and cleanup. If a pure path from the site back to itself also
 exists, a local of the native body holds this bit. It is set at the entry
 of the body and by the first instruction of each path that is not pure or
-that releases a register, and cleared when the site continues. Only the
-first pass of the inner loop then pays for the cleanup. Bit 28 takes
-precedence over the predecessor in a paired probe.
+that releases a register, and cleared when the site continues. The fast
+form of a loop leaves out its instructions, so the entry of that form sets
+it for them. Only the first pass of the inner loop then pays for the
+cleanup. Bit 28 takes precedence over the predecessor in a paired probe.
 
 A sole admitted completion with zero register string charge can release
 a compact single slot directly before storing the discarded result. The

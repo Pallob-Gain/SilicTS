@@ -1452,9 +1452,11 @@ impl Machine<'_> {
         if !consumed {
             // A shared registry still needs a complete sweep to prove
             // that subsequent scalar operations can skip pruning. Without a
-            // release after it, the sweep also holds for the next repeat.
-            let admitted = if matches!(mode, aot::AWAIT_READY_SCALAR_FRAME | aot::AWAIT_READY_KEEP_ROOTS)
-                || mode == aot::AWAIT_READY_DISCARD && packed == aot::AWAIT_READY_WINDOW && destination >> 16 == 0
+            // release after it, the sweep also holds for the next repeat. The
+            // first job boundary still drops roots of the caller or a timer.
+            let admitted = if self.base_depth == 0
+                && (matches!(mode, aot::AWAIT_READY_SCALAR_FRAME | aot::AWAIT_READY_KEEP_ROOTS)
+                    || mode == aot::AWAIT_READY_DISCARD && packed == aot::AWAIT_READY_WINDOW && destination >> 16 == 0)
             {
                 scheduler.consume_scalar_transition()
             } else {

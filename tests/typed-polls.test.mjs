@@ -94,6 +94,16 @@ test('adding checkpoints cannot silently exceed the function instruction limit',
 	assert.throws(() => insertPolls(compiler), /65536 instructions/);
 });
 
+test('the jump in front of a waiting loop cannot make a function too long', () => {
+	const wait = [OP.AWAIT, 2, 1, 0], back = pc => [OP.JUMP, 0, 0, pc];
+	const sized = length => program([load, wait, back(1), ...Array(length - 4).fill(done), done]);
+	const short = sized(100), long = sized(65534);
+	insertPolls(short);
+	assert.deepEqual(short.functions[0].instructions.slice(0, 5), [load, back(2), poll, wait, back(2)]);
+	insertPolls(long);
+	assert.equal(long.functions[0].instructions.length, 65535);
+});
+
 test('entry contracts run once and all jumps and handlers respect the checked read span', () => {
 	const read = [OP.SEQ_GET, 4, 2, 0];
 	const compiler = program([read, [OP.JUMP_FALSE, 1, 0, 3], [OP.JUMP, 0, 0, 0], done]);

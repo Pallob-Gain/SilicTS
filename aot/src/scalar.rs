@@ -2453,6 +2453,7 @@ fn prune_dead_scalar_temporaries(
     kinds: &[Kind],
     pure: &[bool],
     deferred: &[bool],
+    ready_awaits: &[usize],
     dirty_at: &mut [Vec<usize>],
 ) {
     if function.is_generator || function.registers > 256 {
@@ -2492,7 +2493,8 @@ fn prune_dead_scalar_temporaries(
         if let Some(register) = writes[pc] {
             write_count[register] = write_count[register].saturating_add(1);
             candidates[register] = kinds[register].native()
-                && (pure[pc] || deferred.get(pc).copied().unwrap_or(false));
+                && (pure[pc] || deferred.get(pc).copied().unwrap_or(false)
+                    || ready_awaits.get(pc) == Some(&NATIVE_AWAIT));
         }
     }
     for register in 0..function.registers {
@@ -3187,7 +3189,7 @@ impl Analysis {
             }
         }
         let mut dirty_at = dirty_flow(function, &pure, &deferred, &ready_awaits);
-        prune_dead_scalar_temporaries(function, &kinds, &pure, &deferred, &mut dirty_at);
+        prune_dead_scalar_temporaries(function, &kinds, &pure, &deferred, &ready_awaits, &mut dirty_at);
         // The verifier computes the union of the success and exceptional
         // live-ins. Omit stores that the scheduler would immediately discard.
         // The await/yield operand is read *before* the release, even if it is
@@ -4915,9 +4917,11 @@ pub(super) fn emit(
         // A strip may leave this out. It replaces no record: the managed copies
         // in it are the ones already done, so each view pointer stays exact.
         views.reset(out, start);
-        // The same holds here. Only a helper of this body can leave a root,
-        // and none runs without the label of its group.
-        let ended: BTreeSet<_> = work_ends.range(start..end).flat_map(|(_, sites)| sites).collect();
+        // Only a helper of this body can leave a root, and none runs without
+        // the label of its group. A strip skips the labels in its loop, but
+        // the code behind it relies on them, so its entry stands for them.
+        let ended: BTreeSet<_> = std::iter::once((start, end)).chain(strips.members(&strip_input, start))
+            .flat_map(|(from, to)| work_ends.range(from..to)).flat_map(|(_, sites)| sites).collect();
         for site in ended {
             writeln!(out, "  store i32 {AWAIT_READY_FRESH}, ptr %after_work_{site}").unwrap();
         }
@@ -5892,7 +5896,7 @@ mod tests {
             );
             let pure = [true, true, true, false, false];
             let mut dirty = dirty_boundaries(&function, &pure);
-            prune_dead_scalar_temporaries(&function, &[Kind::Number; 4], &pure, &[], &mut dirty);
+            prune_dead_scalar_temporaries(&function, &[Kind::Number; 4], &pure, &[], &[], &mut dirty);
             assert_eq!(dirty[3], operands, "{operation:?}");
         }
     }
@@ -5913,18 +5917,18 @@ mod tests {
         f.arity = 1;
         let pure = [true, true, true, false, true, false];
         let mut dirty = dirty_boundaries(&f, &pure);
-        prune_dead_scalar_temporaries(&f, &[Kind::Number; 3], &pure, &[], &mut dirty);
+        prune_dead_scalar_temporaries(&f, &[Kind::Number; 3], &pure, &[], &[], &mut dirty);
         assert_eq!(dirty[3], [0, 1, 2]);
         f.arity = 0;
         let mut dirty = dirty_boundaries(&f, &pure);
-        prune_dead_scalar_temporaries(&f, &[Kind::Number; 3], &pure, &[], &mut dirty);
+        prune_dead_scalar_temporaries(&f, &[Kind::Number; 3], &pure, &[], &[], &mut dirty);
         assert_eq!(dirty[3], [1, 2]);
         for variant in 0..3 {
             f.is_async = variant != 1;
             f.is_generator = variant == 1;
             if variant == 2 { f.suspensions.push(uvm_runtime::aot::SuspendMask { pc: 3, first: 0, dead: 0 }); }
             let mut dirty = dirty_boundaries(&f, &pure);
-            prune_dead_scalar_temporaries(&f, &[Kind::Number; 3], &pure, &[], &mut dirty);
+            prune_dead_scalar_temporaries(&f, &[Kind::Number; 3], &pure, &[], &[], &mut dirty);
             assert_eq!(dirty[3], if variant == 1 { vec![0, 1, 2] } else { vec![1, 2] });
         }
     }
@@ -5952,7 +5956,7 @@ mod tests {
         });
         let pure = [true, true, false, false, false, false];
         let mut dirty = dirty_boundaries(&f, &pure);
-        prune_dead_scalar_temporaries(&f, &[Kind::Number; 3], &pure, &[], &mut dirty);
+        prune_dead_scalar_temporaries(&f, &[Kind::Number; 3], &pure, &[], &[], &mut dirty);
         assert_eq!(dirty[2], [0, 1]);
         f.blocks[2].catch = Some(CatchTarget {
             block: 4,
@@ -5960,7 +5964,7 @@ mod tests {
         });
         f.blocks[4].operation = Operation::Return { register: 1 };
         let mut dirty = dirty_boundaries(&f, &pure);
-        prune_dead_scalar_temporaries(&f, &[Kind::Number; 3], &pure, &[], &mut dirty);
+        prune_dead_scalar_temporaries(&f, &[Kind::Number; 3], &pure, &[], &[], &mut dirty);
         assert!(dirty[2].contains(&0));
     }
 
@@ -5993,10 +5997,22 @@ mod tests {
         let pure = [true, true, false, false, false, false, false, false];
         let deferred = [false, false, true, false, true, false, false, false];
         let mut dirty = dirty_boundaries_with_deferred(&f, &pure, &deferred);
-        prune_dead_scalar_temporaries(&f, &[Kind::Number; 4], &pure, &deferred, &mut dirty);
+        prune_dead_scalar_temporaries(&f, &[Kind::Number; 4], &pure, &deferred, &[], &mut dirty);
         assert_eq!(dirty[2], [1]);
         assert!(dirty[3].is_empty());
         assert_eq!(dirty[5], [3]);
+    }
+
+    #[test]
+    fn the_dead_result_of_a_native_await_is_not_written_back() {
+        let wait = Operation::Value { opcode: 42, a: 1, b: 0, c: 0 };
+        let f = function(vec![constant(0), wait, constant(2), effect(2), Operation::Return { register: 2 }], 3);
+        let (pure, ready) = ([true, false, true, false, false], [0, NATIVE_AWAIT, 0, 0, 0]);
+        for (ready, kept) in [(&ready[..], vec![2]), (&[], vec![1, 2])] {
+            let mut dirty = vec![vec![], vec![], vec![], vec![1, 2], vec![]];
+            prune_dead_scalar_temporaries(&f, &[Kind::Number; 3], &pure, &[], ready, &mut dirty);
+            assert_eq!(dirty[3], kept);
+        }
     }
 
     #[test]
@@ -6062,7 +6078,7 @@ mod tests {
             );
             let pure = [true, true, true, true, true, false, false];
             let mut dirty = dirty_boundaries(&f, &pure);
-            prune_dead_scalar_temporaries(&f, &[Kind::Number; 6], &pure, &[], &mut dirty);
+            prune_dead_scalar_temporaries(&f, &[Kind::Number; 6], &pure, &[], &[], &mut dirty);
             assert_eq!(dirty[5], expected);
         }
     }
@@ -6497,6 +6513,7 @@ mod tests {
             &[Kind::Number; 2],
             &[false; 3],
             &[true, false, false],
+            &[],
             &mut dirty,
         );
         assert_eq!(

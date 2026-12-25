@@ -77,7 +77,8 @@ export function splitReleases(compiler, fn, handlers) {
 			next.push([OP.JUMP, 0, 0, branch[3]]);
 		}
 	}
-	if (next.length === code.length) return;
+	// These jumps only save work. They must not make a function too long.
+	if (next.length === code.length || next.length > 49152) return;
 	start[code.length] = next.length;
 	replaceCode(compiler, fn, next, start, handlers, undefined, own);
 	for (const [branch, at] of exits) branch[3] = at;

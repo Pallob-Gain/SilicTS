@@ -35,8 +35,9 @@ use std::fmt::Write;
 use uvm_runtime::aot::Constant;
 
 const MAX_GROUPS: usize = 32;
-/// Strip text added to one function, in bytes of IR.
-const MAX_TEXT: usize = 24 * 1024;
+/// Strip text added to one function, in lines of IR. A length in bytes would
+/// depend on the digits of its PCs.
+const MAX_LINES: usize = 720;
 /// A shorter strip does not repay its gate.
 const MIN_ITERATIONS: usize = 4;
 /// Larger steps gain nothing and would complicate the exact division.
@@ -1146,6 +1147,11 @@ impl Strips {
         }
     }
 
+    /// The groups that the strip at this head runs without their labels.
+    pub(super) fn members<'a>(&'a self, ctx: &'a Context, pc: usize) -> impl Iterator<Item = (usize, usize)> + 'a {
+        self.strips.get(&pc).into_iter().flat_map(|strip| &strip.members).map(|member| ctx.analysis.groups[member.group])
+    }
+
     /// Behind the head's checkpoint, before the group's first operation.
     pub(super) fn enter(&self, out: &mut String, pc: usize) {
         if self.strips.contains_key(&pc) {
@@ -1165,12 +1171,13 @@ impl Strips {
     }
 
     pub(super) fn emit(&self, out: &mut String, ctx: &Context) {
-        let mut budget = MAX_TEXT;
+        let mut budget = MAX_LINES;
         for (h, strip) in &self.strips {
             let mut text = String::new();
             let done = strip.emit(&mut text, ctx, out, &self.texts);
-            if done.is_some() && text.len() <= budget {
-                budget -= text.len();
+            let lines = text.lines().count();
+            if done.is_some() && lines <= budget {
+                budget -= lines;
                 out.push_str(&text);
                 if let Some(rows) = ctx.rows.get(h) { rows.open(out); }
             } else {

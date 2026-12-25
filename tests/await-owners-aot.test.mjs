@@ -6,6 +6,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { compileSource } from '../compiler/index.mjs';
+import { buildAot, findClang } from '../tools/aot.mjs';
+import { decodeOutput } from '../tools/protocol.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
 const OWNERS = 2 ** 29;
@@ -62,6 +64,73 @@ test('a wide function keeps the values of Node', { timeout: 360000 }, t => compa
 test('awaits inside try blocks keep the values and errors of Node', { timeout: 360000 }, t => compareTyped(t, guarded, [
 	'f4v0k1n6k1n7k1n12k1n17k16add19v1k16n20k16n22k16n26k25n28k25add29v2k25n31k25n36k35n41k35n42k35f43v3k35f44v0k47n50k47n53k47n58k47n61k60f63v1k60add69v2k60n71k60:68:742:79',
 	'f6v0k2n8k2n12k2n17k2add19v0k18f21v1k18n23k18n25k18n28k27n31k27f30v2k27add34v3k27n36k35n38k35n41k35f44v3k35add49v0k48n51k48n52k48add54v3k48n56k55f55v1k55n61k55n66k55:62:705:160'], () => {}));
+
+// Each program holds a list of 1.5 MB. It stops at the limit of 4 MB when an
+// await keeps a list that nothing reads any more.
+const long = "const long: string[] = []; for (let k: i32 = 0; k < 25; k++) long.push('x'.repeat(60000));\n";
+const kept = {
+	'a loop without helpers left it before an await': [`
+async function work(n: i32, text: string): Promise<string> {
+	let keep = 'none', sum: i32 = 0, total: i32 = 0;
+	for (let i: i32 = 0; i < n; i++) {
+		await i;
+		if (i % 4 === 3) {
+			for (let j: i32 = 0; j < 40; j++) {
+				keep = text;
+				sum += j * 3 ^ i;
+				if (j === 6) { const made = long.slice(); total += made.length; break; }
+			}
+		} else if (i % 4 === 1) { const other = long.slice(); total += other.length; }
+	}
+	return keep + ' ' + sum + ' ' + total;
+}
+console.log(await work(40, 'text ' + 3));`, 'text 3 1440 500'],
+	'only the caller held its Promise': [`
+class Box { rows: Promise<string[]> | undefined = undefined; }
+async function load(): Promise<string[]> { return long.slice(); }
+async function child(box: Box): Promise<i32> {
+	box.rows = load();
+	let sum: i32 = 0;
+	for (let i: i32 = 0; i < 12; i++) { await i; sum += i; }
+	return sum + long.slice().length;
+}
+async function main(): Promise<void> { await 1; const box = new Box(); console.log(await child(box)); }
+main();`, '91'],
+};
+for (const [title, [text, line]] of Object.entries(kept))
+	test('an await releases a list after ' + title, { timeout: 360000 }, t => compareTyped(t, long + text, [line], () => {}));
+
+test('an await releases a list after only the timer callback held its Promise', { timeout: 360000 }, async t => {
+	let clang;
+	try { clang = findClang(); } catch (error) {
+		if (process.env.UVM_REQUIRE_LLVM === '1') throw error;
+		return t.skip('LLVM is unavailable');
+	}
+	await mkdir('out', { recursive: true });
+	const dir = await mkdtemp(resolve('out', 'await-timer-'));
+	t.after(() => rm(dir, { recursive: true, force: true }));
+	const input = join(dir, 'app.uvm'), output = join(dir, process.platform === 'win32' ? 'app.exe' : 'app.native');
+	await writeFile(input, compileSource(long + `
+async function load(): Promise<string[]> { return long.slice(); }
+async function nothing(): Promise<string[]> { return []; }
+async function main(): Promise<void> {
+	const other = nothing(), rows = load();
+	await other;
+	setTimeout(async () => {
+		if (rows === other) console.log('same');
+		let sum: i32 = 0;
+		for (let i: i32 = 0; i < 12; i++) { await i; sum += i; }
+		console.log(sum + long.slice().length);
+	}, 2);
+}
+main();`, { fileName: 'timer.ts' }));
+	const { runtime } = await buildAot({ input, output, clang, fixedShape: true }, { quiet: true, build: process.env.UVM_TEST_AOT_NO_BUILD !== '1' });
+	for (const [program, ...args] of [[runtime, input], [output]]) {
+		const result = spawnSync(program, args, { input: '', encoding: 'latin1', windowsHide: true, timeout: 15000 }), frames = decodeOutput(result.stdout);
+		assert.deepEqual(frames.map(frame => frame.failure).filter(Boolean), []);
+		assert.deepEqual(frames.flatMap(frame => frame.logs), ['91'], result.stderr);
+	}
+});
 
 for (const [name, text, minimum] of [['each await', source, 5], ['each await inside a try block', guarded, 30]])
 test(name + ' selects dead slots of its own function', { timeout: 360000 }, async t => {

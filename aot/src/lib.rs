@@ -1033,6 +1033,22 @@ mod size_tests {
     }
 
     #[test]
+    fn an_unconditional_move_leaves_no_owner_for_the_next_await() {
+        use Operation::*;
+        use uvm_runtime::aot::{MOVE_LAST_LEAF, MOVE_OWNED};
+        for (selector, left) in [(MOVE_OWNED, 0), (MOVE_LAST_LEAF, 1 << 2), (0, 1 << 2)] {
+            let f = suspension_fixture(&[
+                Value { opcode: 4, a: 2, b: 0, c: 0 },
+                Value { opcode: 3, a: 5, b: 2, c: selector },
+                Value { opcode: 42, a: 3, b: 0, c: 0 },
+                Return { register: 0 },
+            ], false);
+            let owners = suspension_entries(&f, true).unwrap();
+            assert_eq!(owners[2], [1 | 1 << 5 | left, 0, 0, 0, 0, 0, 0, 0]);
+        }
+    }
+
+    #[test]
     fn physical_suspensions_forget_cleared_slots_and_keep_both_yield_writes() {
         use Operation::*;
         let f = suspension_fixture(&[
@@ -1796,9 +1812,9 @@ fn suspension_entries(function: &ir::Function, roots_only: bool) -> Option<Vec<[
         return None;
     }
     // The verified entry frame contains exactly the arguments, including
-    // captures, the receiver and any packed rest argument. Conservatively
-    // ignore ownership moves: they can only empty slots. A release empties
-    // its slots before the instruction runs.
+    // captures, the receiver and any packed rest argument. A release empties
+    // its slots before the instruction runs, and an unconditional move empties
+    // its source. Other moves can copy instead, so they count for nothing.
     type Slots = [u32; 8];
     let mark = |slots: &mut Slots, reg: usize| {
         if !roots_only || !function.storage_free(reg) {
@@ -1841,6 +1857,9 @@ fn suspension_entries(function: &ir::Function, roots_only: bool) -> Option<Vec<[
             for row in rows[first..].iter().take_while(|row| row.pc as usize == pc) {
                 after[row.first as usize / 32] &= !row.dead;
             }
+        }
+        if let Operation::Value { opcode: 3, a, b, c: uvm_runtime::aot::MOVE_OWNED } = block.operation {
+            if roots_only && a != b { after[b / 32] &= !(1 << (b % 32)); }
         }
         // A successful resume writes its destination(s) after the clear.
         // Successful bare-scalar awaits cannot publish an owner. Do not

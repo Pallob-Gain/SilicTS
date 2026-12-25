@@ -283,6 +283,9 @@ impl Plan<'_> {
                 _ if has(&self.text, r) => OWNER,
                 1 => ROOTED,
                 _ if copy => match state[op.b] {
+                    // An await can still give up the input slot. A copy that
+                    // names it then gets the same state on every visit.
+                    KEPT if has(&self.proof.before[pc + 1], op.b) => op.b as u16,
                     known @ (KEPT | ROOTED) => known,
                     // The copy takes over what is known about a dead source.
                     known if !has(&self.proof.before[pc + 1], op.b) => {
