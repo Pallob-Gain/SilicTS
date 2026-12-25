@@ -265,6 +265,16 @@ test('the result of then() keeps its number type in every place that stores it',
 	console.log((await run(named)) / 8.0, (await run(() => di(4).then(x => x + 1))) / 2.0);
 `, ['0.5', '0.625', '0.25 0.75 1.5', '0.5 0.375', '2.5 0.25 2.5', '5000000003', '0.5 2.5'], () => {}));
 
+test('a callback that returns a literal beside another type keeps its real number type', t => compareTyped(t, `
+	function big(x: f64 | bigint) { if (typeof x === 'bigint') return x; return 1; }
+	function text(x: f64 | string) { return typeof x === 'string' ? x : 1; }
+	class Sensor { read(x: f64 | bigint) { if (typeof x === 'bigint') return x; return 1; } }
+	const first = (cb: (x: f64 | bigint) => f64 | bigint) => { const r = cb(3); return typeof r === 'bigint' ? 'b' : String(r / 2); };
+	const second = (cb: (x: f64 | string) => f64 | string) => { const r = cb(3); return typeof r === 'string' ? r : String(r / 2); };
+	const third = (s: { read(x: f64 | bigint): f64 | bigint }) => { const r = s.read(3); return typeof r === 'bigint' ? 'b' : String(r / 2); };
+	console.log(first(big), second(text), third(new Sensor()));
+`, ['0.5 0.5 0.5'], () => {}));
+
 test('a slot of literals keeps the storage of its own declaration', t => compareTyped(t, `${load}
 	type Level = 0.5 | 5; type Mode = 1 | 2 | 3;
 	interface A { t: 'a'; v: Level } interface B { t: 'b'; v: int } interface C { t: 'c'; v: Mode | null } interface D { t: 'd'; v: u8 }

@@ -2701,7 +2701,7 @@ export function machineExpressions(validator, declarations, options) {
 		const promise = builtins?.isType(a, 'Promise') && builtins.isType(b, 'Promise');
 		function slot(signature, type) {
 			const decl = signature.declaration;
-			if (decl?.body && !decl.type && !js(decl) && (promise || annotated(type))) {
+			if (decl?.body && !decl.type && !js(decl) && (promise || annotated(type) || type.isUnion() && literalKind(type))) {
 				const inferred = returns(decl);
 				if (inferred) return inferred;
 			}
