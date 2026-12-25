@@ -186,19 +186,20 @@ export function machineExpressions(validator, declarations, options) {
 	// TypeScript has erased the f64 alias. Keep dictionary keys as strings.
 	// Explicit named properties and narrowed mixed slots retain their own
 	// storage rules. Numeric sequence indices still use arrayElement.
-	function dictionaryWidth(node, writing = false) {
+	function dictionaryWidth(node) {
 		const owner = checker.getNonNullableType(typeAt(node.expression));
 		const entry = checker.getIndexTypeOfType(owner, ts.IndexKind.String);
-		// An absent dictionary key may read as undefined. On a numeric
-		// store the declared slot still fixes the value's representation.
-		const value = writing && entry ? checker.getNonNullableType(entry) : entry;
+		// An absent dictionary key may read as undefined, and a key can hold
+		// null. The declared slot still fixes the representation of a number.
+		const value = entry && checker.getNonNullableType(entry);
 		if (!value || !checker.isTypeAssignableTo(value, checker.getNumberType())) return;
 		const key = ts.isPropertyAccessExpression(node) ? node.name : unwrap(node.argumentExpression);
 		if (ts.isElementAccessExpression(node) && !checker.isTypeAssignableTo(typeAt(key), checker.getStringType())) return;
 		if ((ts.isPropertyAccessExpression(node) || ts.isStringLiteralLike(key)) &&
 			checker.getPropertyOfType(owner, key.text)) return;
 		const kind = annotated(value);
-		if (kind && kind === annotated(typeAt(node))) return kind;
+		if (!kind) return js(node) ? undefined : literalKind(value);
+		if (kind === annotated(typeAt(node))) return kind;
 	}
 	// The write solver runs before the general expression pass. Recover
 	// only widths that need no provisional bindings or contextual typing.
@@ -373,7 +374,7 @@ export function machineExpressions(validator, declarations, options) {
 		const note = decl.type ?? jsdocType(decl);
 		if (note) {
 			const t = checker.getTypeFromTypeNode(note);
-			return annotated(t) ?? annotated(checker.getPromisedTypeOfPromise(t)) ?? (js(decl) ? undefined : literalKind(checker.getPromisedTypeOfPromise(t) ?? t));
+			return annotated(t) ?? promisedKind(t) ?? (js(decl) ? undefined : literalKind(checker.getPromisedTypeOfPromise(t) ?? t));
 		}
 		return contexts.get(decl) ?? (js(decl) ? undefined : writtenResult(decl));
 	}
@@ -646,7 +647,7 @@ export function machineExpressions(validator, declarations, options) {
 	}
 	function settledWidth(node, seen) {
 		if (!node) return;
-		const type = checker.getPromisedTypeOfPromise(typeAt(node)), width = type && annotated(type);
+		const type = checker.getPromisedTypeOfPromise(typeAt(node)), width = type && promisedKind(typeAt(node));
 		return !type ? expression(node) : width === 'f64' ? projectedMember(node, 'awaited') ?? slotWidth(node, type, 0, seen) : width;
 	}
 	// TypeScript names the length of a tuple, for example 2, but not its width.
@@ -805,7 +806,7 @@ export function machineExpressions(validator, declarations, options) {
 	// element type of a generator or of another iterator protocol.
 	function protocolWidth(type) {
 		if (!isMap(type) && (isCollection(type) || isProtocol(type)))
-			return tupleSlot(typeArguments(type)[0]);
+			return literalKind(typeArguments(type)[0]);
 	}
 	// A literal or constant key names a slot. Every key of a union must
 	// name a slot of the same width.
@@ -990,7 +991,7 @@ export function machineExpressions(validator, declarations, options) {
 				const field = arrayElement(holder.initializer ?? decl.parent);
 				if (field) return field;
 			}
-			const row = checker.getNonNullableType(typeAt(decl.parent)), width = isTuples(row) ? undefined : tupleSlot(indexType(row));
+			const row = checker.getNonNullableType(typeAt(decl.parent)), width = isTuples(row) ? undefined : protocolWidth(row) ?? literalKind(indexType(row));
 			const known = width === 'f64' && !isDeclared(decl.parent) ? slotWidth(holder, row, '0') : width;
 			if (known) return known;
 		}
@@ -1160,7 +1161,8 @@ export function machineExpressions(validator, declarations, options) {
 	function literalKind(type) {
 		type &&= checker.getNonNullableType(type);
 		const numbers = type?.isUnion() ? type.types.filter(numeric) : [];
-		return numbers.length ? annotated(type) ?? joinedLiterals(numbers) : tupleSlot(type);
+		// The 0.5 of i32 | f32 | 0.5 says nothing about the other two.
+		return numbers.length ? annotated(type) ?? (isSplit(type) ? undefined : joinedLiterals(numbers)) : tupleSlot(type);
 	}
 	// The declared slot that receives a value of a literal. A field such as
 	// mode: 1 | 2 names its width by the values of its own declaration.
@@ -1279,7 +1281,7 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		if (op === '=' || op === '??=' || op === '||=' || op === '&&=') {
 			const read = expression(left), target = setterWidth(left) ?? read ?? ((ts.isElementAccessExpression(left) || ts.isPropertyAccessExpression(left))
-				? dictionaryWidth(left, true) : undefined);
+				? dictionaryWidth(left) : undefined);
 			if (target && clampedStore(left)) clamp(right);
 			else convert(right, target, modularStore(left));
 			return js(node) ? scriptStore(node, target) : target;
@@ -1421,9 +1423,11 @@ export function machineExpressions(validator, declarations, options) {
 	function listContext(type) {
 		if (type?.isIntersection()) return type.types.find(checker.isTupleType) ?? type.types.find(checker.isArrayType) ?? type;
 		if (!type?.isUnion()) return type;
-		const lists = type.types.filter(item => checker.isTupleType(item) || indexType(item) && !(item.flags & ts.TypeFlags.StringLike));
+		const lists = type.types.filter(item => checker.isTupleType(item) || listedType(item) && !(item.flags & ts.TypeFlags.StringLike));
 		return lists.length === 1 ? lists[0] : type;
 	}
+	// The element type that a place gives to a new list. new Set<0.5 | 5>([5]) takes any Iterable.
+	function listedType(type) { return indexType(type) ?? (!isMap(type) && isProtocol(type) ? typeArguments(type)[0] : undefined); }
 	// The values that push and unshift store in a list declared by [] alone.
 	// TypeScript gives it their types, but shows number for literals and for
 	// arithmetic on them. Another store, or a use for which TypeScript finds
@@ -1618,7 +1622,7 @@ export function machineExpressions(validator, declarations, options) {
 				return common;
 			}
 			// A list without a written type keeps the type that its Promises deliver.
-			const to = (node.parent.projected ? besidePromises(node) : context && tupleSlot(indexType(context))) || context && tupleSlot(indexType(context)) || (js(node) ? undefined : enumWidth(indexType(typeAt(node))) ?? besidePromises(node));
+			const to = (node.parent.projected ? besidePromises(node) : context && literalKind(listedType(context))) || context && literalKind(listedType(context)) || (js(node) ? undefined : enumWidth(indexType(typeAt(node))) ?? besidePromises(node));
 			// An element copied from a spread contributes its actual storage
 			// kind to the common type. Break cycles in self-referential input.
 			arrayKinds.set(node, undefined);
@@ -1698,6 +1702,12 @@ export function machineExpressions(validator, declarations, options) {
 	function promised(type) {
 		return objectParts(type).map(part => checker.getPromisedTypeOfPromise(part)).filter(Boolean);
 	}
+	// TypeScript shows number for the value of a Promise<f64> | Promise<i64>.
+	function promisedKind(type) {
+		const parts = promised(type);
+		return parts.length < 2 ? annotated(checker.getPromisedTypeOfPromise(type)) :
+			same(parts.filter(part => annotated(part) || holdsNumber(part)).map(part => annotated(part) ?? literalKind(part)));
+	}
 	// The values of a ? b : c, a ?? b, a || b and a && b, with the 0 of 0 && b.
 	// Keep the parentheses of a value: the emitter converts it outside of them.
 	function choices(node) {
@@ -1718,7 +1728,9 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		const found = held.map(awaited), kind = same(found);
 		if (!js(join) && new Set(found.filter(Boolean)).size > 1) {
-			report(join, 98019, 'These Promises deliver different numeric types. Declare the same result type for the functions that create them.');
+			// The written type of a list can name each of these Promises.
+			const context = ts.isArrayLiteralExpression(join) && contextOf(join), written = context && promised(indexType(checker.getNonNullableType(context))).map(annotated);
+			if (!written || !found.every(item => written.includes(item))) report(join, 98019, 'These Promises deliver different numeric types. Declare the same result type for the functions that create them.');
 			return {};
 		}
 		// A join inside another one keeps the type that the outer join chose.
@@ -1765,7 +1777,7 @@ export function machineExpressions(validator, declarations, options) {
 	function settledHandlers(join, handlers, base) {
 		const known = handlers.map(item => ({ item, kind: returns(item) })).filter(({ item, kind }) => kind || numericReturns(item.body).some(value => holdsPlain(typeAt(value)) || promised(typeAt(value)).length));
 		const kinds = [base, ...known.map(({ kind }) => kind)].filter(Boolean);
-		if (!kinds.length) return;
+		if (!kinds.length || !js(join) && known.some(({ item, kind }) => !kind && numericReturns(item.body).some(value => isSplit(typeAt(value))))) return;
 		const to = base ?? commonType(kinds, { pointer }), shown = checker.getPromisedTypeOfPromise(typeAt(join));
 		// i64 | f32 names both types, so each reader converts the value that it finds.
 		const shows = (kind, written) => !kind || (shown?.isUnion() ? shown.types : []).some(part => types.nativeKind(part) === kind || written && kind === 'f64' && part.flags === ts.TypeFlags.Number);
@@ -1844,7 +1856,7 @@ export function machineExpressions(validator, declarations, options) {
 			seen.add(decl);
 			node = decl.initializer;
 		}
-		const type = typeAt(node), shown = annotated(checker.getPromisedTypeOfPromise(type));
+		const type = typeAt(node), shown = promisedKind(type);
 		const width = projectedMember(node, 'awaited') ?? shown;
 		if (width || js(node)) return width;
 		if (ts.isCallExpression(node)) {
@@ -2320,6 +2332,8 @@ export function machineExpressions(validator, declarations, options) {
 			if (worker?.fields) resolved.settledFields = worker.fields;
 		}
 		if (promiseMethod) {
+			// The i32 | f32 of load().catch((): f32 => 0.5) reaches the next handler or await as it is.
+			const passes = rejects && !js(node) && isSplit(checker.getPromisedTypeOfPromise(typeAt(prop.expression)) ?? typeAt(prop.expression));
 			// A second handler can introduce a different fulfillment type.
 			// Never project only one arm through such a merge.
 			if (fulfilled && args.length === 1 && !node.typeArguments &&
@@ -2336,7 +2350,7 @@ export function machineExpressions(validator, declarations, options) {
 				if (name === 'then' || kind === awaited(prop.expression)) resolved.awaited = kind;
 			}
 			const handlers = args.slice(0, 2).map(unwrap).filter(arg => ts.isArrowFunction(arg) || ts.isFunctionExpression(arg));
-			if (!node.typeArguments && handlers.length && handlers.length === args.length - (rejects && name === 'then' ? 1 : 0) && (rejects || args.length === 2) && holdsPlain(checker.getPromisedTypeOfPromise(typeAt(node)) ?? typeAt(node)))
+			if (!passes && !node.typeArguments && handlers.length && handlers.length === args.length - (rejects && name === 'then' ? 1 : 0) && (rejects || args.length === 2) && holdsPlain(checker.getPromisedTypeOfPromise(typeAt(node)) ?? typeAt(node)))
 			{
 				resolved.awaited = settledHandlers(node, handlers, rejects ? awaited(prop.expression) : undefined);
 				// TypeScript shows the f32 of () => NaN as the result of the call.
@@ -2346,12 +2360,12 @@ export function machineExpressions(validator, declarations, options) {
 			}
 			// The other handler can have a name, or its type can be all that is known.
 			const outer = js(node) || node.typeArguments ? [] : args.slice(0, 2).filter(arg => !handlers.includes(unwrap(arg)) && typeAt(arg).getCallSignatures().length);
-			if (outer.length && (rejects || args.length === 2) && holdsPlain(checker.getPromisedTypeOfPromise(typeAt(node)) ?? typeAt(node))) {
+			if (!passes && outer.length && (rejects || args.length === 2) && holdsPlain(checker.getPromisedTypeOfPromise(typeAt(node)) ?? typeAt(node))) {
 				const kindOf = arg => {
 					const own = functionOf(arg);
 					if (own && !js(own)) return returns(own);
 					const result = typeAt(arg).getCallSignatures()[0].getReturnType();
-					return annotated(checker.getPromisedTypeOfPromise(result) ?? result);
+					return promisedKind(result) ?? annotated(checker.getPromisedTypeOfPromise(result) ? undefined : result);
 				};
 				const known = [...rejects ? [awaited(prop.expression)] : [], ...outer.map(kindOf)].filter(Boolean);
 				if (new Set(known).size > 1) isUnused(node) || report(node, 98019, `One result of this Promise is '${known[0]}' and another one is '${known.find(item => item !== known[0])}'. Give the callbacks one result type, for example (): ${known[0]} => ...`);
@@ -2774,6 +2788,7 @@ export function machineExpressions(validator, declarations, options) {
 		for (const shown of [type, symbol && checker.getTypeOfSymbol(symbol)]) {
 			if (!shown) continue;
 			const present = checker.getNonNullableType(shown);
+			if (isSplit(present)) return;
 			numbers.splice(0, numbers.length, ...(present.isUnion() ? present.types : [present]).filter(numeric));
 			if (!numbers.length || !numbers.every(part => part.flags & ts.TypeFlags.NumberLiteral)) return;
 		}
@@ -2964,7 +2979,7 @@ export function machineExpressions(validator, declarations, options) {
 		const source = assigns(node) && isFresh(node) ? checker.getNonNullableType(targetType(checker, node.left)) : typeAt(node);
 		if (builtins?.isType(source, 'Promise') && builtins.isType(target, 'Promise')) {
 			const actual = projectedMember(node, 'awaited');
-			const expected = annotated(checker.getPromisedTypeOfPromise(target));
+			const expected = promisedKind(target);
 			if (actual && expected) {
 				if (actual !== expected) report(node, 98019, 'An existing Promise cannot change its fulfillment width.');
 				return;

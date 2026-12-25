@@ -588,8 +588,10 @@ class SoundValidator {
 		const store = this.options.machineReport?.patternStores?.get(target);
 		if (store) {
 			// Only the numeric member is converted. Keep all other arms so
-			// invalid writes and nullable inputs still require a proof.
-			const project = part => part.kind !== 'number' && part.kind !== 'native' ? part :
+			// invalid writes and nullable inputs still require a proof. A 5
+			// that nothing converts stays a member of 0.5 | 5.
+			const isMember = part => store.from === store.to && part.literal !== undefined && !this.types.assignable(part, this.writableType(target));
+			const project = part => part.kind !== 'number' && part.kind !== 'native' || isMember(part) ? part :
 				store.to === 'f64' ? { kind: 'number' } : { kind: 'native', name: store.to };
 			source = source.kind === 'union' ? this.types.union(source.items.map(project)) : project(source);
 		}

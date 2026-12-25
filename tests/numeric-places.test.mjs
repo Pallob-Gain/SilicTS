@@ -390,3 +390,54 @@ test('a number beside text or a bigint has one type in a mapped list and in a re
 	}
 	lists(2.5, 4); lists('s', 4); bigs(3); bigs(3n); await records(2.5, 4); await records('s', 4);
 `, ['4.5 0.25 0.25 0.5', '2.5', '2 4.5', 't t t t', 't', 't t', '4.5 0.25', 'b b', '2.5 2.5 4.5 2.5 4.5', 't t t t t'], () => {}));
+
+test('a Promise of one or another number type delivers what it stores', async t => {
+	const head = `async function a(): Promise<f64> { return 7; } async function b(): Promise<i64> { return 3; } type P = Promise<f64> | Promise<i64>;`;
+	await compareTyped(t, `${head}
+		async function given(p: P) { console.log(await p, f64(await p) / 8.0, (await p) === 3); } await given(a()); await given(b());
+		function made(k: boolean): P { if (k) return a(); return b(); } const p = made(true), q = made(false); console.log(f64(await p) / 8.0, f64(await q) / 8.0);
+		class C { p: P; constructor(p: P) { this.p = p; } } for (const x of [new C(a()), new C(b())]) console.log(f64(await x.p) / 8.0);
+		const list: P[] = [a(), b()], record: { l: P[] } = { l: [b(), a()] }, map = new Map<string, P>(); map.set('a', a()); map.set('b', b());
+		for (const x of list) console.log(f64(await x) / 8.0); for await (const x of record.l) console.log(f64(x) / 8.0);
+		for (const x of map.values()) console.log(f64(await x) / 8.0); for (const x of await Promise.all(list)) console.log(f64(x) / 8.0);
+	`, ['7 0.875 false', '3 0.375 true', '0.875 0.375', ...Array(5).fill(['0.875', '0.375']).flatMap((pair, i) => i === 2 ? pair.toReversed() : pair)], () => {});
+	refused(`${head} async function f(p: P) { console.log((await p) / 8.0); } await f(a());`, /numeric type of an operand is not known here/);
+	refused(`${head} const l = [a(), b()]; for (const x of l) console.log(await x);`, /alternatives store different numeric types/);
+});
+
+test('a Promise with two number types passes them on through later handlers', async t => {
+	const head = `${load} const two = () => di(3).catch((): f32 => 9), half = () => (yes ? 1.5 : 0.5);`;
+	await compareTyped(t, `${head}
+		console.log(await two().catch(half).then(y => y), await two().then(null, half).then(y => String(y)), await two().catch(half).catch(half).then(y => String(y)));
+		console.log(await two().then(y => y, half).then(y => String(y)), await two().catch((): f32 => 1.5).then(y => String(y)), await two().catch((): f64 => 1.5).then(y => String(y)));
+		console.log(f64(await two().catch(half)) / 8.0, await two().catch(half).then(y => typeof y === 'number'), await two().then((y): f32 => f32(y), half).then(y => y / 2.0));
+	`, ['3 3 3', '3 3 3', '0.375 true 1.5'], () => {});
+	for (const use of ['(await two().catch(half)) / 8.0', 'await two().catch(half).then(y => y / 8.0)']) refused(`${head} console.log(${use});`, /numeric type of an operand is not known here/);
+});
+
+test('a number beside null keeps its type in a record, an iterator and a pattern', async t => {
+	const head = `type Level = 0.5 | 5; type Big = 1 | 4000000000; const yes = Date.now() > 0, small: u8 = yes ? 200 : 3, real: f64 = yes ? 0.1 : 3, level: Level = yes ? 5 : 0.5, big: Big = yes ? 1 : 4000000000;
+		function* levels(): Generator<Level | null, void, undefined> { yield level; } function* bigs(): Generator<Big | null, void, undefined> { yield big; }`;
+	await compareTyped(t, `${head}
+		const a: Record<string, u8 | null> = { a: small, c: null }, b: Record<string, f64 | null> = { a: real, c: null }, c: Record<string, Level | null> = { a: level, c: null }; a['d'] = null;
+		console.log((a['a'] ?? 1) * 2, (a['d'] ?? 7) * 2, (b['a'] ?? 0.5) / 2, (b.c ?? 0.5) / 2, (c['a'] ?? 0.5) / 2.0, (c['c'] ?? 0.5) / 2.0);
+		a['a'] = (a['a'] ?? 1) + 1; a['c'] ??= 9; b['c'] ??= 9; console.log(a['a'], a['c'], (b['c'] ?? 1) / 2); for (const k in a) console.log(k, (a[k] ?? 1) * 2);
+		const [p = 5] = levels(), [q = 1] = bigs(), [r = 5] = new Set<Level | null>([level]), [s] = new Map<string, Level | null>([['a', level]]).values(), [u = 5] = [...levels()];
+		console.log((p ?? 5) / 2.0, (q ?? 1) / 2.0, (r ?? 5) / 2.0, (s ?? 5) / 2.0, (u ?? 5) / 2.0); for (const x of levels()) console.log((x ?? 5) / 2.0);
+		const first = ([x = 5]: Set<Level | null>) => (x ?? 5) / 2.0, held = ({ s: [x = 5] }: { s: (Level | null)[] }) => (x ?? 5) / 2.0, any = ([x = 5]: Iterable<Level>) => x / 2.0;
+		console.log(first(new Set<Level | null>([0.5])), held({ s: [level] }), held({ s: [] }), any([5]), any([0.5, 5]), any(new Set<Level>([5])));
+		let w: Level | null | undefined = null; for (w of levels()) console.log((w ?? 0.5) / 2.0); [w = 5] = levels(); console.log((w ?? 0.5) / 2.0);
+		let v: Level = 0.5, z = 'a'; const pair: [Level, string] = [5, 'b']; for (v of new Set<Level>([5])) console.log(v / 2.0); [v, z] = pair; const held5: { x: Level } = { x: 0.5 }; ({ x: v } = held5); console.log(v / 2.0, z);
+	`, ['400 14 0.05 0.25 2.5 0.25', '201 9 4.5', 'a 402', 'c 18', 'd 2', '2.5 0.5 2.5 2.5 2.5', '2.5', '0.25 2.5 2.5 2.5 0.25 2.5', '2.5', '2.5', '2.5', '0.25 b'], () => {});
+	refused(`${head} let p: 0.5 | 7 = 7; for (p of new Set<Level>([5])) console.log(p);`, /not assignable/);
+});
+
+test('a new list for an Iterable or a Set takes its element type', t => compareTyped(t, `
+	type Level = 0.5 | 5; type Large = 1 | 5000000000;
+	function halves(items: Iterable<Level>) { for (const x of items) console.log(x / 2.0); } halves([5]); halves([5, 0.5]);
+	function eighth(items: Iterable<f64>) { const list = [...items]; return list[0]! / 8.0; } console.log(eighth([5]), eighth([5, 0.5]));
+	const field: { a: Iterable<Level | null> } = { a: [5, null] }; for (const x of field.a) console.log((x ?? 0.5) / 2.0);
+	const set = new Set<Level>([5]); set.add(5); set.add(0.5); for (const x of set) console.log(x / 2.0); console.log(set.size, set.has(5));
+	const mixed: (Level | string)[] = [5, 'a'], empty: (Level | null)[] = [5, null]; empty.push(5, null); console.log(mixed.map(x => typeof x === 'string' ? x : String(x / 2.0)).join(), empty.map(x => (x ?? 0.5) / 2.0).join());
+	for (const x of new Set<Large | null>([1, null])) console.log((x ?? 1) / 2.0);
+`, ['2.5', '2.5', '0.25', '0.625 0.625', '2.5', '0.25', '2.5', '0.25', '2 true', '2.5,a 2.5,0.25,2.5,0.25', '0.5', '0.5'], () => {}));
