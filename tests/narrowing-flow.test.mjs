@@ -152,6 +152,12 @@ const hidden = {
 	'a getter read by a pattern': [getter, 'const { x } = g;', 'G', 'new G()'],
 	'a getter read by the pattern of a loop': [getter, 'for (const { x } of g) {}', 'G[]', '[new G()]'],
 	'a getter behind a union key': ["class G { get x(): i32 { v = undefined; return 1; } get y(): i32 { return 2; } } function pick(): 'x' | 'y' { return 'x'; }", "const k: 'x' | 'y' = pick(); const q = g[k];", 'G', 'new G()'],
+	'a getter with a number as its name': ['class G { get 0(): i32 { v = undefined; return 1; } }', 'const y = g[0];', 'G', 'new G()'],
+	'a getter behind a variable with a number': ['class G { get 0(): i32 { v = undefined; return 1; } get 1(): i32 { return 2; } }', 'const k: 0 | 1 = Date.now() > 0 ? 0 : 1; const y = g[k];', 'G', 'new G()'],
+	'a getter with a constant as its name': ['const KEY = 0; class G { get [KEY](): i32 { v = undefined; return 1; } }', 'const y = g[KEY];', 'G', 'new G()'],
+	'a getter with a number behind an interface': ['interface I { readonly 0: i32; } class G implements I { get 0(): i32 { v = undefined; return 1; } }', 'const y = g[0];', 'I', 'new G()'],
+	'a getter with a number read by a pattern': ['class G { get 0(): i32 { v = undefined; return 1; } }', 'const { 0: y } = g;', 'G', 'new G()'],
+	'a setter with a number as its name': ['class G { set 0(y: i32) { v = undefined; } }', 'g[0] = 3;', 'G', 'new G()'],
 	'a spread': [generator, 'const l = [...g];', 'Generator<i32>', 'make()'],
 	'a list pattern': [generator, 'const [l] = g;', 'Generator<i32>', 'make()'],
 	'a new set': [generator, 'const l = new Set<i32>(g);', 'Generator<i32>', 'make()'],
@@ -175,6 +181,11 @@ for (const [name, parts] of Object.entries(hidden)) test(`${name} can change a v
 test('the number on the left of && needs a test', () => { for (const source of numbers) assert.throws(() => compile(`${source}\nconsole.log(f(0, 'ab'));`), NUMBER, source); });
 
 const accepted = {
+	'a list beside a getter with a number as its name': [
+		`let v: i32 | undefined = 1; class G { list: i32[] = [3, 4]; get 0(): i32 { v = undefined; return 1; } }
+			function f(g: G, bytes: Uint8Array, pair: [i32, i32]): i32 { let sum = 0; if (v !== undefined) for (let i = 0; i < 2; i++) sum += v + g.list[i]! + bytes[i]! + pair[0]; return sum; }
+			console.log(f(new G(), new Uint8Array(2), [5, 6]), new G()[0], v);`,
+	],
 	'the number on the left of &&': [
 		`function both(n: i32, s: string): string { const r: string | i32 = n && s; return typeof r === 'string' ? 's' + r.length : 'n' + r; } function real(n: f64, s: string): string { const r = n && s; return typeof r === 'string' ? 's' + r.length : 'n' + r; }
 			function text(n: i32, s: string): string { return 'v' + (n && s) + \`\${n && s}\`; } function other(n: i32, s: string): i32 { const r = (n && s) || 'none'; return r.length; } function list(n: i32, l: i32[]): i32 { const r = n && l; return r ? r.length : -1; }

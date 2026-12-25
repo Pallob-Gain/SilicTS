@@ -17,7 +17,7 @@ import { firmwareFlashLayout, selectFirmwareFlashLayout } from './firmware-layou
 import { firmwareHeapCmake, validateFirmwareHeapCommands, mergeFirmwareSdkconfig, firmwareBoardSdkconfig, validateFirmwareBuildConfig, validateFirmwareMemoryConfig, validateFirmwareProtocolConfig, validateFirmwareFilesystemConfig } from './firmware-config.mjs';
 import { firmwareBoard, firmwareConsole, firmwareBoardHeader } from './firmware-boards.mjs';
 import { withHostLock } from './host-lock.mjs';
-import { asyncHotDumpArgs, asyncHotFragment, asyncHotPlacement, asyncHotRecord, asyncHotRefusal, checkAsyncHotReserve } from './firmware-async-iram.mjs';
+import { asyncHotDumpArgs, asyncHotFragment, asyncHotPlacement, asyncHotRecord, asyncHotRefusal, checkAsyncHotReserve, linkAsyncHot } from './firmware-async-iram.mjs';
 import { CORE_DEBUG_LEVELS, resolveFirmwareOptions, resolveFirmwarePerformance } from './firmware-options.mjs';
 import { ensureUsbDfu } from './setup-usb-dfu.mjs';
 import { selectedDriverHeader, driverSnapshot } from '../hardware/drivers.mjs';
@@ -409,25 +409,22 @@ export async function buildFirmware(options) {
 	validateFirmwareBuildConfig(resolvedConfig,board,consoleConfig,buildOptions);
 	validateFirmwareHeapCommands(JSON.parse(await readFile(join(build,'compile_commands.json'),'utf8')),buildOptions.performance);
 	validateFirmwareImageIntegrityConfig(resolvedConfig,packageValidation);
-	const link=()=>run(tools.cmake,['--build',build,'--parallel','8'],{env:buildEnv});
+	const linkArgs=['--build',build,'--parallel','8'];
 	const readSize=()=>readEspIdfSize({python:tools.python,env:tools.env,mapFile:join(build,'uvm_firmware.map')});
-	link();
-	let asyncHotPath;
-	if(asyncHot) {
-		// Check the linked group before exporting or merging the image.
-		const groupSymbols=()=>inspect('nm',['-S','--defined-only',join(build,'uvm_firmware.elf')]);
-		let symbols=groupSymbols();
-		const refusal=asyncHot==='iram'&&options.asyncHotPath===undefined?asyncHotRefusal(symbols,resolvedConfig,staticInternalUsage(readSize())):undefined;
-		if(refusal) {
-			console.log(`The ready await path stays in flash: ${refusal}.`);
-			asyncHot='flash';
-			await writeFile(join(project,'main','uvm_async_hot.lf'),asyncHotFragment(asyncHot));
-			link();
-			symbols=groupSymbols();
-		}
-		const dump=inspect('objdump',[...asyncHotDumpArgs,rustLibrary]);
-		asyncHotPath=asyncHotRecord(asyncHot,symbols,dump);
-	}
+	const groupSymbols=()=>inspect('nm',['-S','--defined-only',join(build,'uvm_firmware.elf')]);
+	asyncHot=await linkAsyncHot(asyncHot,{
+		chosen:options.asyncHotPath!==undefined,
+		link:()=>run(tools.cmake,linkArgs,{env:buildEnv}),
+		// Ninja repeats only the step that failed.
+		messages:()=>{
+			const {stdout,stderr}=spawnSync(tools.cmake,linkArgs,{cwd:root,env:buildEnv,windowsHide:true,encoding:'utf8',timeout:20*60*1000,maxBuffer:16*1024*1024});
+			return `${stdout}${stderr}`;
+		},
+		refusal:()=>asyncHotRefusal(groupSymbols(),resolvedConfig,staticInternalUsage(readSize())),
+		moveToFlash:()=>writeFile(join(project,'main','uvm_async_hot.lf'),asyncHotFragment('flash')),
+	});
+	// Check the linked group before exporting or merging the image.
+	const asyncHotPath=asyncHot&&asyncHotRecord(asyncHot,groupSymbols(),inspect('objdump',[...asyncHotDumpArgs,rustLibrary]));
 	const elf=join(directory,'firmware.elf'),appBin=join(directory,'firmware.bin'),mergedBin=join(directory,'firmware-merged.bin');
 	await copyFile(join(build,'uvm_firmware.elf'),elf);await copyFile(join(build,'uvm_firmware.bin'),appBin);
 	validateFirmwareImageHash(await readFile(appBin),packageValidation);

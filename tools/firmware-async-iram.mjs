@@ -114,6 +114,34 @@ export function checkAsyncHotReserve(placement, config, staticInternal) {
 	if (free < needed) throw new Error(`--async-hot-path iram needs ${needed} bytes of internal RAM after static data, found ${free}. Use flash.`);
 }
 
+// An image without room for the group fails in the linker. Static data starts
+// after IRAM in the same memory, so either end can report it.
+export function asyncHotOverflow(messages) {
+	if (/region [`']?[id]ram0_0_seg'? overflowed|\b(?:IRAM0|DRAM) segment data does not fit/.test(messages))
+		return 'the image does not fit in internal RAM with it';
+}
+
+/**
+ * Link the image and return the placement of the group. A choice of the
+ * builder moves to flash when the linker or `refusal` finds no room. Every
+ * other error, and every error of a placement that the user chose, stays.
+ */
+export async function linkAsyncHot(placement, { chosen, link, messages, refusal, moveToFlash }) {
+	const automatic = placement === 'iram' && !chosen;
+	let reason;
+	try { link(); }
+	catch (error) {
+		reason = automatic ? asyncHotOverflow(messages()) : undefined;
+		if (!reason) throw error;
+	}
+	if (automatic) reason ??= refusal();
+	if (!reason) return placement;
+	console.log(`The ready await path stays in flash: ${reason}.`);
+	await moveToFlash();
+	link();
+	return 'flash';
+}
+
 // An automatic choice links IRAM first. Return why that image must use flash.
 export function asyncHotRefusal(symbols, config, staticInternal) {
 	const bytes = groupBytes('iram', symbols), { free, needed } = internalReserve(config, staticInternal);

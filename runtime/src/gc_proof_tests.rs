@@ -304,6 +304,8 @@ fn a_cycle_made_once_can_keep_only_a_small_fixed_amount() {
         let mut p = package(code, false);
         p.constants.extend([8192.0, 8193.0].map(Value::Number));
         p.constants.extend((0..20).map(|key| Value::String(format!("k{key}").into())));
+        p.constants.extend([SMALL_TEXT, SMALL_TEXT + 1].map(|length| Value::String("x".repeat(length).into())));
+        p.states.push(State { name: "long".into(), initial: Value::String("x".repeat(SMALL_TEXT + 1).into()) });
         p.collector_report()
     };
     let set = |key, value| [op(3, 3, 0, 0), op(0, 4, KEYS + key, 0), op(3, 5, value, 0), op(55, 6, 2, window(3, 3))];
@@ -317,6 +319,10 @@ fn a_cycle_made_once_can_keep_only_a_small_fixed_amount() {
         ("either of two objects", join(&[&object(7), &set(1, 7), &object(7), &set(1, 7)]), 1, 0),
         ("the longer of two chains", join(&[&object(8), &[op(37, 7, 8, 0)], &set(1, 7), &object(7), &set(1, 7)]), 2, 0),
         ("text", join(&[&[text], &set(1, 7)]), 0, 1),
+        ("a short literal", join(&[&[op(0, 7, KEYS + 20, 0)], &set(1, 7)]), 0, 0),
+        ("a long literal", join(&[&[op(0, 7, KEYS + 21, 0)], &set(1, 7)]), 0, 1),
+        ("a long literal in two fields", join(&[&[op(0, 7, KEYS + 21, 0)], &set(1, 7), &set(2, 7)]), 0, 2),
+        ("a state that starts with a long literal", join(&[&[op(1, 7, 1, 0)], &set(1, 7)]), 0, 1),
         ("a buffer of a constant length", join(&[&bytes(CHILD + 1), &set(1, 7)]), 0, 1),
         ("a closure over text", join(&[&[text, op(36, 7, CALLBACK, window(7, 1))], &set(1, 7)]), 1, 1),
         ("the first object again", set(1, 0).to_vec(), 0, 0),
@@ -336,6 +342,7 @@ fn a_cycle_made_once_can_keep_only_a_small_fixed_amount() {
         ("indexed numbers", vec![number, op(82, 1, 7, 7)]),
         ("map entries", vec![number, op(3, 3, 2, 0), op(3, 4, 7, 0), op(3, 5, 7, 0), op(55, 6, 162, window(3, 3))]),
         ("computed keys", vec![number, op(3, 3, 0, 0), op(3, 4, 7, 0), op(3, 5, 7, 0), op(55, 6, 2, window(3, 3))]),
+        ("a long key", vec![number, op(3, 3, 0, 0), op(0, 4, KEYS + 21, 0), op(3, 5, 7, 0), op(55, 6, 2, window(3, 3))]),
         ("a chain", join(&[&object(7), &[op(3, 3, 0, 0), op(0, 4, KEYS + 1, 0), op(55, 8, 1, window(3, 2)), op(3, 3, 7, 0),
             op(3, 5, 8, 0), op(55, 6, 2, window(3, 3))], &set(1, 7)])),
         ("a long buffer", join(&[&bytes(CHILD + 2), &set(1, 7)])),

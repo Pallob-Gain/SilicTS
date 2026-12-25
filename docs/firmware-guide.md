@@ -301,12 +301,14 @@ first ready `await` then takes 18 us instead of 49 us. The group takes up to
 application uses networking or threads, or when the free internal RAM after
 static data is smaller than the configured internal pool, the 64 KiB owner
 stack and 32 KiB for drivers together. The builder then links a second time
-and prints the reason.
+and prints the reason. It does the same when the linker reports that the image
+does not fit in internal RAM.
 
 `--async-hot-path flash` keeps the group in flash. `--async-hot-path iram`
 requires internal RAM and fails if the group does not fit. `firmware.json`
 records the placement, size and a code fingerprint in `asyncHotPath`, and
-`verify-firmware` measures them again.
+`verify-firmware` measures them again. It also measures the static internal RAM
+from the linker map and compares it with `firmware.json`.
 
 ```powershell
 node tools/silicts.mjs firmware out/app.uvm -o out/app-flash --performance-profile speed --async-hot-path flash

@@ -25,6 +25,7 @@ import { validateFirmwareFeatures, validateFirmwareOwnerJobs, validateFirmwareEn
 import { validateAudioDecoderManifest, validateAudioDecoderSymbols } from './firmware-audio-decoders.mjs';
 import { validateVideoDecoderManifest, validateVideoDecoderSymbols } from './firmware-video.mjs';
 import { validateFirmwareWidgets, validateFirmwareWidgetSymbols } from './firmware-widgets.mjs';
+import { readEspIdfSize, staticInternalUsage, validateFirmwareMapEnd, validateFirmwareStaticInternal } from './firmware-size.mjs';
 import { asyncHotDumpArgs, asyncHotPlacement, asyncHotRecord, checkAsyncHotReserve } from './firmware-async-iram.mjs';
 import { validateFirmwareDriverSymbols, validateFirmwarePeripheralSymbols, validateFirmwareIoSymbols } from './firmware-symbols.mjs';
 import { firmwareStorage } from './firmware-storage.mjs';
@@ -288,13 +289,18 @@ export async function verifyFirmware(directory,tools) {
 	const nm=join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,'nm$1'));
 	const symbols=run(nm,['-C','--defined-only',join(directory,'firmware.elf')],tools.env);
 	const objdump=join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,'objdump$1'));
+	// Measure the static internal RAM again. Do not trust the recorded figures.
+	const mapFile=await assertFirmwareOutputPath(directory,join(directory,'build/uvm_firmware.map'));
+	validateFirmwareMapEnd(await readFile(mapFile,'utf8'),symbols);
+	const staticInternal=staticInternalUsage(readEspIdfSize({python:tools.python,env:tools.env,mapFile}));
+	validateFirmwareStaticInternal(manifest.sizeReport,staticInternal);
 	const hot=manifest.asyncHotPath;
 	check((hot!==undefined)===/\b_uvm_async_hot_(?:start|end)\b/.test(symbols),'Await group metadata disagrees with linked sections');
 	if(hot!==undefined) {
 		check(hot?.placement && resolvedConfig && manifest.mode==='aot','Invalid await group inputs');
 		const llvm=await readFile(await assertFirmwareOutputPath(directory,join(directory,'application.ll')),'utf8');
 		const placement=asyncHotPlacement({asyncHotPath:hot.placement},{fastOnly:manifest.nativeDispatch==='fast-only',llvm});
-		checkAsyncHotReserve(placement,resolvedConfig,manifest.sizeReport?.ram.staticInternal);
+		checkAsyncHotReserve(placement,resolvedConfig,staticInternal);
 		const library=await assertFirmwareOutputPath(directory,join(directory,'libuvm_esp32s3.a'));
 		const measured=asyncHotRecord(placement,run(nm,['-S','--defined-only',join(directory,'firmware.elf')],tools.env),
 			run(objdump,[...asyncHotDumpArgs,library],tools.env));

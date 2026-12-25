@@ -599,6 +599,15 @@ test('JavaScript counted loops give the results of Node', async t => {
 	return compareTyped(t, app, await inNode(t, app), () => {});
 });
 
+test('a new name for a JavaScript variable never hides a variable of the module', t => compareTyped(t, {
+	source: "import { add, first, sum } from './lib.js'; console.log(add(3), first([3, 4]), sum([1, 2]));",
+	files: { 'lib.js': `const n$0 = 100, n$1 = 1000, \\u006e$2 = 10000;
+		/** @param {int} n */ export function add(n) { n += 0.5; return n + n$0 + n$1 + n$2; }
+		/** @param {int[]} list */ export function first([n, m]) { n += 0.5; m += 0.5; return n + m + n$3; }
+		/** @param {int[]} list */ export function sum(list) { let t = 0; for (let n of list) { n += 0.5; t += n + n$4; } return t; }
+		const n$3 = 20, n$4 = 40;` },
+}, ['11103.5 28 84'], () => {}));
+
 test('a JavaScript loop over bytes reads them with a native index', t => compareTyped(t, {
 	source: "import { f } from './sum.js'; console.log(String(f(new Uint8Array([9, 250, 3]))));",
 	files: { 'sum.js': '/** @param {Uint8Array} b */ export function f(b) { let t = 0; for (let i = 0, n = b.length; i < n; i++) t = (t + b[i]) | 0; return t; }' },

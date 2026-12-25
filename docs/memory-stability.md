@@ -49,7 +49,9 @@ rows of a table that owns itself. All of this counts toward the storage limits.
 The proof therefore also requires that what these cycles own has a small fixed
 size. Together they may keep at most 16 objects from sites that can repeat and
 4 texts or buffers of at most 64 KiB each. Objects from sites that run once do
-not count toward the 16. There is one of each.
+not count toward the 16. There is one of each. A literal of more than 512 bytes
+counts as a text for each field that can hold it, because the storage limit
+charges every reference.
 
 The host derives the size from the same graph:
 

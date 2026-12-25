@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { parseFirmware } from '../tools/firmware.mjs';
-import { asyncHotDumpArgs, asyncHotFragment, asyncHotPlacement, asyncHotRecord, asyncHotRefusal, checkAsyncHotReserve } from '../tools/firmware-async-iram.mjs';
+import { asyncHotDumpArgs, asyncHotFragment, asyncHotPlacement, asyncHotOverflow, asyncHotRecord, asyncHotRefusal, checkAsyncHotReserve, linkAsyncHot } from '../tools/firmware-async-iram.mjs';
 
 const awaits = { fastOnly: true, llvm: '  %status_4 = call i32 @uvm_aot_await(ptr %ctx, i32 2, i32 0, i32 0)' };
 
@@ -108,6 +108,39 @@ test('both placements reject a missing or mislocated group and IRAM has a size l
 			symbols(address).replace('uvm_aot_await', 'unknown'), symbols(address).repeat(2)])
 			assert.throws(() => measure(broken), /await/);
 	}
+});
+
+test('only a linker report about internal RAM counts as a missing place for the group', () => {
+	for (const message of ["ld.exe: region `iram0_0_seg' overflowed by 1024 bytes", "ld: region `dram0_0_seg' overflowed by 8 bytes",
+		'ld.exe: IRAM0 segment data does not fit.', 'ld: DRAM segment data does not fit.'])
+		assert.match(asyncHotOverflow('[1/2] Linking\r\n' + message + '\r\ncollect2: error'), /internal RAM/, message);
+	for (const message of ["region `iram0_2_seg' overflowed by 1024 bytes", "region `drom0_0_seg' overflowed", 'undefined reference to `x\'',
+		'RTC_SLOW segment data does not fit.', 'ASSERT iram0_0_seg', ''])
+		assert.equal(asyncHotOverflow(message), undefined, message);
+});
+
+test('a builder choice of IRAM links again with flash and every other error stays', async t => {
+	t.mock.method(console, 'log', () => {});
+	const overflow = 'IRAM0 segment data does not fit.';
+	const build = async (placement, { chosen = false, failures = [], message = overflow, refusal } = {}) => {
+		const steps = [];
+		const result = await linkAsyncHot(placement, {
+			chosen, messages: () => (steps.push('messages'), message), refusal: () => (steps.push('refusal'), refusal),
+			moveToFlash: async () => { await undefined; steps.push('flash'); },
+			link: () => { steps.push('link'); if (failures.shift()) throw new Error('link failed'); },
+		}).catch(error => error.message);
+		return [result, ...steps];
+	};
+	for (const placement of ['flash', undefined]) assert.deepEqual(await build(placement), [placement, 'link']);
+	assert.deepEqual(await build('iram'), ['iram', 'link', 'refusal']);
+	assert.deepEqual(await build('iram', { refusal: 'full' }), ['flash', 'link', 'refusal', 'flash', 'link']);
+	assert.deepEqual(await build('iram', { failures: [true] }), ['flash', 'link', 'messages', 'flash', 'link']);
+	assert.deepEqual(await build('iram', { failures: [true], message: 'undefined reference' }), ['link failed', 'link', 'messages']);
+	assert.deepEqual(await build('iram', { failures: [true, true] }), ['link failed', 'link', 'messages', 'flash', 'link']);
+	// The user asked for this placement, so the build fails.
+	assert.deepEqual(await build('iram', { chosen: true }), ['iram', 'link']);
+	for (const placement of ['iram', 'flash', undefined])
+		assert.deepEqual(await build(placement, { chosen: true, failures: [true] }), ['link failed', 'link']);
 });
 
 test('an automatic choice gives the reason for flash and never hides a broken link', () => {

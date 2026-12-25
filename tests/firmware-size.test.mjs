@@ -1,7 +1,7 @@
 // SilicTS build-time memory accounting regressions. Project license not selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { firmwareSizeReport, formatFirmwareSizeReport } from '../tools/firmware-size.mjs';
+import { firmwareSizeReport, formatFirmwareSizeReport, staticInternalUsage, validateFirmwareMapEnd, validateFirmwareStaticInternal } from '../tools/firmware-size.mjs';
 
 function sample() {
 	return {
@@ -92,6 +92,23 @@ test('invalid or inconsistent source measurements fail rather than invent percen
 	assert.throws(() => firmwareSizeReport(app), /Application image size disagrees/);
 	const assets = sample(); assets.externalAssetBytes++;
 	assert.throws(() => firmwareSizeReport(assets), /External asset size disagrees/);
+});
+
+test('the verifier compares the recorded internal RAM with its own measurement', () => {
+	const report = JSON.parse(JSON.stringify(firmwareSizeReport(sample()))), measured = staticInternalUsage(sample().idfSize);
+	validateFirmwareStaticInternal(report, measured);
+	const other = sample().idfSize; other.used_diram++;
+	assert.throws(() => validateFirmwareStaticInternal(report, staticInternalUsage(other)), /disagree with the linker map/);
+	report.ram.staticInternal.usedBytes--;
+	for (const bad of [report, {}, undefined]) assert.throws(() => validateFirmwareStaticInternal(bad, measured), /disagree with the linker map/);
+});
+
+test('the linker map must end its static data where the ELF does', () => {
+	const map = '                0x3fc9b3a8                        _heap_start = _heap_low_start\r\n' +
+		'                0x3fc9b3a8                        _heap_low_start = ABSOLUTE (.)\r\n';
+	validateFirmwareMapEnd(map, '40387c00 A _iram_end\r\n3fc9b3a8 A _heap_low_start\r\n');
+	for (const [bad, symbols] of [[map, '3fc9b3b0 A _heap_low_start'], [map, ''], ['', '3fc9b3a8 A _heap_low_start']])
+		assert.throws(() => validateFirmwareMapEnd(bad, symbols), /Linker map disagrees/);
 });
 
 test('flash accounting rejects overlapping or out-of-range upload segments', () => {

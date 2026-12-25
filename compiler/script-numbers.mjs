@@ -404,10 +404,11 @@ function project(file, { reads, shadows, fields, fieldTypes, literals, types: co
 		counters.add(decl);
 	}
 	const identifier = (text, range, parent) => place(F.createIdentifier(text), parent, range, file);
-	const nodes = [];
+	const nodes = [], names = new Set();
 	(function visit(node) {
 		ts.forEachChild(node, visit);
 		nodes.push(node);
+		if (ts.isIdentifier(node)) names.add(node.text);
 	})(file);
 	for (const node of nodes) {
 		if (ts.isVariableDeclaration(node) && counted.has(key(node))) countIn(node);
@@ -470,7 +471,10 @@ function project(file, { reads, shadows, fields, fieldTypes, literals, types: co
 	for (const node of nodes) {
 		const text = ts.isParameter(node) || ts.isVariableDeclaration(node) || ts.isBindingElement(node) ? shadows.get(key(node)) : undefined;
 		if (text === undefined) continue;
-		const { name } = node, hidden = name.text + '$' + count++;
+		const { name } = node;
+		let hidden;
+		// The module can already use such a name for another variable.
+		do hidden = name.text + '$' + count++; while (names.has(hidden));
 		let root = node;
 		while (ts.isBindingElement(root)) root = root.parent.parent;
 		const tags = ts.isParameter(node) ? ts.getJSDocParameterTags(node) : [];

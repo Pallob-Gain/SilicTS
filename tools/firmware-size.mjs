@@ -1,5 +1,6 @@
 // SilicTS build-time firmware memory report. Project license not selected.
 import { spawnSync } from 'node:child_process';
+import { isDeepStrictEqual } from 'node:util';
 
 function bytes(value, label) {
 	if (!Number.isSafeInteger(value) || value < 0) throw new Error(`Invalid firmware size: ${label}`);
@@ -30,6 +31,18 @@ export function staticInternalUsage(idfSize) {
 	const totalInternal = Object.values(regions).reduce((total, item) => total + item.capacityBytes, 0);
 	if (!totalInternal) throw new Error('ESP-IDF size summary has no internal RAM regions');
 	return { ...usage(usedInternal, totalInternal), regions };
+}
+
+/** The linker map must describe this ELF: both name the same end of static data. */
+export function validateFirmwareMapEnd(map, symbols) {
+	const end = /^([\da-f]+) \w _heap_low_start$/im.exec(symbols), mapped = /^\s*0x([\da-f]+)\s+_heap_low_start\b/im.exec(map);
+	if (!end || !mapped || parseInt(end[1], 16) !== parseInt(mapped[1], 16)) throw new Error('Linker map disagrees with the firmware ELF');
+}
+
+/** The figures in the manifest must be those of the linked image. */
+export function validateFirmwareStaticInternal(report, measured) {
+	const { source, capacityBasis, ...recorded } = report?.ram?.staticInternal ?? {};
+	if (!isDeepStrictEqual(recorded, measured)) throw new Error('Firmware internal RAM figures disagree with the linker map');
 }
 
 /** Only linked static allocations are measurable here; runtime heap/PSRAM use is unknown. */

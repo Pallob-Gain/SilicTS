@@ -25,13 +25,14 @@
 use super::gc::Omission;
 use super::native::Import;
 use super::typed::Rep;
-use super::{arguments, can_throw, struct_inputs, successors, writes, Function, Package, Value};
+use super::{arguments, can_throw, struct_inputs, successors, writes, Function, Package, State, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 type Var = usize;
 type Node = usize;
 type Result<T> = std::result::Result<T, String>;
-/// Holds no object, or a value of a small fixed size.
+/// Holds no object, or a value of a small fixed size, such as a bigint or a
+/// literal of at most `SMALL_TEXT` bytes.
 const NONE: Var = 0;
 /// Holds text or another leaf of at most 64 KiB.
 const TEXT: Var = 1;
@@ -42,6 +43,9 @@ const BYTES: Var = 2;
 const THROWN: Var = 3;
 /// The first nodes are the built-in methods, text and bytes.
 const SHARED: usize = 3;
+/// The largest bigint. Every reference to a longer literal counts as text,
+/// because the storage limit charges each of them.
+const SMALL_TEXT: usize = super::bigint::MAX_BYTES;
 const MAX_NODES: usize = 1 << 14;
 const MAX_VARS: usize = 1 << 20;
 /// What the cycles made once can keep besides the objects of single sites: a
@@ -292,6 +296,10 @@ struct Proof<'a> {
     stores: Option<Vec<Store>>,
 }
 
+fn long_text(value: &Value) -> bool {
+    matches!(value, Value::String(text) if text.len() > SMALL_TEXT)
+}
+
 fn leaf_constant(value: &Value) -> bool {
     match value {
         Value::Null | Value::Undefined | Value::Bool(_) | Value::Number(_) | Value::Primitive(..)
@@ -413,8 +421,11 @@ impl<'a> Proof<'a> {
             proof.yields.push(yields);
             proof.sent.push(sent);
         }
-        for _ in &package.states {
+        for State { initial, .. } in &package.states {
             let state = proof.var()?;
+            if long_text(initial) {
+                proof.sets[state] = proof.sets[TEXT].clone();
+            }
             proof.states.push(state);
         }
         let entries = super::external_entries(
@@ -471,8 +482,8 @@ impl<'a> Proof<'a> {
     }
 
     fn name(&mut self, key: &str) -> usize {
-        // An index and a computed key both use the unnamed slot.
-        if key.bytes().next().is_none_or(|first| first.is_ascii_digit()) {
+        // An index, a computed key and a long key all use the unnamed slot.
+        if key.len() > SMALL_TEXT || key.bytes().next().is_none_or(|first| first.is_ascii_digit()) {
             return ANY;
         }
         let next = self.names.len() + 1;
@@ -1623,6 +1634,10 @@ impl<'p, 'a> Builder<'p, 'a> {
         match op.opcode {
             0 => {
                 let key = match self.proof.package.constants().get(b) {
+                    Some(value) if long_text(value) => {
+                        self.leaf(a, TEXT);
+                        return Ok(());
+                    }
                     Some(Value::String(key)) => Some(self.proof.name(key)),
                     Some(Value::Symbol(key)) => Some(self.proof.symbol(*key)),
                     Some(_) => None,

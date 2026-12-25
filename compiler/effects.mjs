@@ -114,11 +114,22 @@ export class Effects {
 	numericKey(node) {
 		return ts.isElementAccessExpression(node) && items(this.checker.getTypeAtLocation(node.argumentExpression)).every(key => key.flags & ts.TypeFlags.NumberLike || this.sound.types.nativeKind(key));
 	}
+	// A list, a tuple, a text and a typed array hold data under their numeric keys.
+	#hasElements(type) {
+		if (this.plain(type) || ['array', 'tuple'].includes(this.sound.types.type(type).kind)) return true;
+		const symbol = type.getSymbol();
+		return !!symbol && this.builtin(symbol.valueDeclaration ?? symbol.declarations?.[0]);
+	}
 	/** The accessors behind an access expression. */
 	hidden(node) {
-		if (this.numericKey(node) || !this.members().accessors.size) return [];
+		const { accessors } = this.members(), numeric = this.numericKey(node);
+		if (!accessors.size) return [];
 		const names = this.names(node), receiver = presentType(this.checker, node.expression);
+		if (numeric && items(receiver).every(item => this.#hasElements(item))) return [];
 		if (names) return names.flatMap(name => this.accessors(receiver, name, this.checker.getPropertyOfType(receiver, name) ?? this.sound.memberSymbol(node)));
+		// device[i] can run `get 0()`, but never a getter with another kind of name.
+		if (numeric) return [...accessors.keys()].filter(name => name === '*' || String(Number(name)) === name)
+			.flatMap(name => this.accessors(receiver, name, this.checker.getPropertyOfType(receiver, name)));
 		// The keys of a record are data. A class or a structural type can hide a getter.
 		return this.checker.getIndexInfosOfType(receiver).length ? [] : [...this.members().accessors.keys()].flatMap(name => this.accessors(receiver, name, this.checker.getPropertyOfType(receiver, name)));
 	}
