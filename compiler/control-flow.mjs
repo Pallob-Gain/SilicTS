@@ -334,7 +334,7 @@ export class ControlFlowLanguage {
 		const clauses = node.caseBlock.clauses, targets = [];
 		const defaultClause = clauses.find(ts.isDefaultClause);
 		const cases = clauses.filter(ts.isCaseClause);
-		const library = this.compiler.libraryLanguage, tags = library?.typeTests.choice(node, cases);
+		const tags = this.compiler.libraryLanguage?.typeTests.choice(node, cases);
 		const promoted = tags ? undefined : fn.stringChoices?.get(node) ?? this.inlineStringChoice(fn, node, cases);
 		const discriminant = promoted === undefined ? fn.expression(tags?.value ?? node.expression) : undefined;
 		fn.scopes.push(new Map());
@@ -356,15 +356,9 @@ export class ControlFlowLanguage {
 			otherwise = this.stringDispatch(fn, node, discriminant, cases, table, targets, cache, reuse);
 		} else {
 			// Evaluate effectful expressions only on the original unmatched path.
-			let name;
-			if(tags)library.use(fn,node,false);
 			for(const [at,clause] of cases.entries()){
 				let matches=tags?undefined:this.compiler.machine?.caseTest(fn,node.expression,discriminant,clause.expression);
-				if(tags){
-					matches=fn.register(clause);
-					if(tags.labels[at])fn.emit(OP.TAG_TEST,matches,discriminant,tags.labels[at],clause);
-					else {name??=library.op(fn,VALUE.TYPEOF,[discriminant],clause,false);fn.emit(OP.EQ,matches,name,fn.expression(clause.expression));}
-				}
+				if(tags){matches=fn.register(clause);fn.emit(OP.TAG_TEST,matches,discriminant,tags.labels[at],clause);}
 				if(matches===undefined){const value=fn.expression(clause.expression);matches=fn.register(clause);fn.emit(OP.EQ,matches,discriminant,value);}
 				const next=fn.emit(OP.JUMP_FALSE,matches);targets.push({clause,jump:fn.emit(OP.JUMP)});fn.patch(next);
 			}

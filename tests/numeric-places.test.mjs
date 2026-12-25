@@ -441,3 +441,94 @@ test('a new list for an Iterable or a Set takes its element type', t => compareT
 	const mixed: (Level | string)[] = [5, 'a'], empty: (Level | null)[] = [5, null]; empty.push(5, null); console.log(mixed.map(x => typeof x === 'string' ? x : String(x / 2.0)).join(), empty.map(x => (x ?? 0.5) / 2.0).join());
 	for (const x of new Set<Large | null>([1, null])) console.log((x ?? 1) / 2.0);
 `, ['2.5', '2.5', '0.25', '0.625 0.625', '2.5', '0.25', '2.5', '0.25', '2 true', '2.5,a 2.5,0.25,2.5,0.25', '0.5', '0.5'], () => {}));
+
+test('the last, first or found element of a list keeps its number type beside null', t => compareTyped(t, `
+	type Level = 0.5 | 5; type Big = 1 | 4000000000; const yes = Date.now() > 0, level: Level = yes ? 5 : 0.5, big: Big = yes ? 1 : 4000000000;
+	const plain: Level[] = [level, 0.5], nulls: (Level | null)[] = [null, level], bigs: (Big | undefined)[] = [big]; const five = 5;
+	console.log((plain.at(-1) ?? five) / 4.0, (nulls.at(-1) ?? 5) / 4.0, (nulls.find(x => x !== null) ?? 0.5) / 4.0, String(bigs.at(-1) ?? 1), String(bigs.at(3) ?? 4000000000));
+	const box: { x: Level | null } = { x: null }; box.x = plain.find(x => x === 5) ?? null; console.log((box.x ?? 0.5) / 4.0, (plain.find(x => x === 5) ?? level) / 4.0);
+	console.log((nulls.pop() ?? 0.5) / 4.0, (nulls.shift() ?? 0.5) / 4.0, (nulls.pop() ?? 0.5) / 4.0, String(bigs.shift() ?? 4000000000), String(bigs.shift() ?? 4000000000));
+	const head = (list: readonly Level[]) => list[0]! / 4.0; console.log(head(plain.map(x => x === 5 ? x : 5)), head(plain.map(x => x === 5 ? 0.5 : 5)));
+	class Store { #m = new Map<string, Big>(); l: (Big | undefined)[] = []; last() { return this.l.at(-1) ?? this.#m.get('a') ?? 1; } put(x: Big) { this.#m.set('a', x); } }
+	const store = new Store(); console.log(String(store.last())); store.put(4000000000); console.log(String(store.last())); store.l.push(big); console.log(String(store.last()));
+	if (level === 5) { const list = [level, level], last = list.pop() ?? 5; console.log(last / 4.0, (list.at(0) ?? 5) / 4.0, (list.find(x => x === 5) ?? 5) / 4.0); }
+`, ['0.125 1.25 1.25 1 4000000000', '1.25 1.25', '1.25 0.125 0.125 1 4000000000', '1.25 0.125', '1', '4000000000', '1', '1.25 1.25 1.25'], () => {}));
+
+test('a generic function returns the number type that its argument holds', async t => {
+	const head = `type Level = 0.5 | 5; type Big = 1 | 4000000000; const yes = Date.now() > 0, level: Level = yes ? 5 : 0.5, big: Big = yes ? 1 : 4000000000, real: f64 = yes ? 2 : 3;
+		interface Box<T> { v: T } type Alias<T> = { v: T }; function read<T>(b: Box<T>): T { return b.v; } function open<T>(b: Alias<T>): T { return b.v; } function same<T>(x: T): T { return x; }
+		function first<T>(l: T[]): T | undefined { return l[0]; } function look<K, V>(m: Map<K, V>, k: K): V | undefined { return m.get(k); }`;
+	await compareTyped(t, `${head}
+		const a: Box<Level> = { v: level }, b: Box<Level | null> = { v: null }, c: Box<Big | null> = { v: big }, d = { v: level }, e = a; class Held { box: Box<Level> = { v: 0.5 }; get() { return read(this.box); } }
+		console.log(read(a) / 4.0, (read(b) ?? 5) / 4.0, (read(c) ?? 1) / 2.0, read(e) / 4.0, read(a) / 4, new Held().get() / 4.0, read<Level>(d) / 4.0, same<Level>(5) / 4.0);
+		const map = new Map<string, Level>([['a', level]]), mixed: (Level | string)[] = [level, 'a']; console.log((look(map, 'a') ?? 0.5) / 4.0, (look(map, 'b') ?? 0.5) / 4.0, (look(map, 'b') ?? real) / 4);
+		const x: Level = read(d), y: f64 = open(d), z = first(mixed) ?? real; console.log(x / 4.0, y / 4, typeof z === 'number' ? z / 4.0 : z);
+		if (level === 5) { const n = { v: level }, m: Level = read(n), i: i32 = read(n), list: Level[] = [open(n)]; console.log(read(n) / 4.0, m / 4.0, i + 1, list[0]! / 4.0, String(read(n))); }
+	`, ['1.25 1.25 0.5 1.25 1.25 0.125 1.25 1.25', '1.25 0.125 0.5', '1.25 1.25 1.25', '1.25 1.25 6 1.25 5'], () => {});
+	refused(`${head} function pick<T>(a: Box<T>, b: Box<T>): T { return yes ? a.v : b.v; } if (level === 5) { const n = { v: level }; console.log(pick(n, { v: 5 })); }`, /disjoint/);
+});
+
+test('a method of a new record returns the number type that its interface names', async t => {
+	const head = `type Level = 0.5 | 5; type Big = 1 | 4000000000; const yes = Date.now() > 0; type Read<T> = { read(k: i32): T };`;
+	await compareTyped(t, `${head}
+		const a: Read<Level | undefined> = { read(k) { if (k > 1) return 5; return undefined; } }, b: Read<Big | null> = { read(k) { return k > 1 ? 1 : null; } }, c: Read<Level | string> = { read(k) { if (k > 1) return 5; return 'x'; } };
+		const x = a.read(2), y = c.read(2); console.log((x ?? 0.5) / 4.0, a.read(1), (b.read(2) ?? 4000000000) / 2.0, b.read(1), typeof y === 'string' ? y : y / 4.0, c.read(1));
+		const d: Read<f64> = { read(k) { if (k > 1) return k; return 0.1; } }, e: Read<u8> = { read() { return 200; } }, f: Read<i64> = { read(k) { return k; } }, g: Read<f64 | undefined> = { read(k) { return k > 1 ? 5 : undefined; } };
+		console.log(d.read(3) / 4, d.read(1), e.read(1) + 100, f.read(7) === 7, (g.read(2) ?? 0.5) / 4, g.read(1));
+		const h: Read<Promise<f64>> = { async read(k) { return k; } }, i: Read<Promise<Level | undefined>> = { async read(k) { if (k > 1) return 5; return undefined; } };
+		console.log((await h.read(3)) / 4, ((await i.read(2)) ?? 0.5) / 4.0, await i.read(1));
+		const list: Read<Level | undefined>[] = [{ read(k) { return k > 1 ? 5 : undefined; } }, { read: k => k > 1 ? 0.5 : undefined }]; for (const r of list) console.log((r.read(2) ?? 5) / 4.0, r.read(1));
+		interface Sum { total: f64; add(k: i32): f64; } const sum: Sum = { total: 0.5, add(k) { this.total += k; return this.total; } }; console.log(sum.add(1), sum.add(2) / 4);
+		function use(r: Read<f64>) { return r.read(3) / 4; } function made(): Read<Level | undefined> { return { read(k) { if (k > 1) return 5; return undefined; } }; } console.log(use({ read(k) { return k; } }), (made().read(2) ?? 0.5) / 4.0);
+	`, ['1.25 undefined 0.5 null 1.25 x', '0.75 0.1 300 true 1.25 undefined', '0.75 1.25 undefined', '1.25 undefined', '0.125 undefined', '1.5 0.875', '0.75 1.25'], () => {});
+	refused(`${head} const real = (k: i32): f64 | undefined => k > 1 ? 0.25 : undefined; const a: Read<Level | undefined> = { read: real }; console.log(a.read(2));`, /not assignable|identical numeric signatures|disjoint/);
+	refused(`${head} const small = (k: i32): i32 | undefined => k > 1 ? 1 : undefined; const a: { read: (k: i32) => f64 | undefined } = { read: small }; console.log(a.read(2));`, /disjoint|identical numeric signatures/);
+});
+
+test('a handler that writes 0.5 | 5 as its result delivers exactly this type', t => compareTyped(t, `${load}
+	type Level = 0.5 | 5; type Big = 1 | 4000000000; const level: Level = yes ? 5 : 0.5; async function bigs(k: i32): Promise<Big> { if (k < 0) throw new Error('n'); return k > 1 ? 4000000000 : 1; }
+	const p = di(1).then((x): Level => 5), q: Promise<Level> = di(1).then((x): Level => x > 1 ? 0.5 : 5); console.log((await p) / 4.0, (await q) / 4.0);
+	for await (const x of [di(1).then((x): Level => 5), level]) console.log(x / 4.0);
+	function back(k: i32): Promise<Big> { return k !== 2 ? bigs(k) : bigs(-1).catch(() => bigs(k)); } console.log(String(await back(1)), String(await back(2)), String(await back(3)));
+	const list: Level[] = [await p, await q]; list.push(await di(2).then((x): Level => 0.5)); console.log(list.map(x => x / 4.0).join());
+`, ['1.25 1.25', '1.25', '1.25', '1 4000000000 4000000000', '1.25,1.25,0.125'], () => {}));
+
+test('satisfies checks a new list and leaves its variable the type that TypeScript shows', async t => {
+	const head = `type Level = 0.5 | 5; type Mode = 1 | 2 | 3; const yes = Date.now() > 0;`;
+	await compareTyped(t, `${head}
+		const a = [5, null] satisfies (Level | null)[], b = [1, 2, null] satisfies (1 | 1.5 | 2 | null)[], c = [5] satisfies Level[], d = [5, 'a'] satisfies (Level | string)[], x = d[0]!;
+		console.log((a[0] ?? 5) / 2.0, a.map(x => (x ?? 5) / 2.0).join(), b.map(x => x === 1 ? 'one' : x === 2 ? 'two' : 'none').join(), c[0]! / 2.0, typeof x === 'number' ? x / 2.0 : x);
+		let e = [5, null] satisfies (Level | null)[]; e = [5]; class Held { l = [5, null] satisfies (Level | null)[]; } const f = { l: [5, null], v: 5 } satisfies { l: (Level | null)[]; v: Level };
+		console.log((e[0] ?? 5) / 2.0, (new Held().l[0] ?? 5) / 2.0, (f.l[0] ?? 5) / 2.0, f.v / 2.0);
+		const g: (Level | null)[] = [5, null] satisfies (Level | null)[], h: { l: (Level | null)[] } = { l: [0.5, null] satisfies (Level | null)[] }; g.push(0.5); h.l.push(5);
+		function given(l: (Level | null)[]) { l.push(0.5); return l.map(x => (x ?? 5) / 2.0).join(); } function made(): (Level | null)[] { return [5, null] satisfies (Level | null)[]; }
+		console.log(given(g), given(h.l), given([5, null] satisfies (Level | null)[]), given(made()));
+		const o = { list: () => [5], both() { return [5, null]; } } satisfies { list(): Level[]; both(): (Level | null)[] }, kept = o.list(), one = (() => [5]) satisfies () => Level[];
+		console.log(o.list()[0]! / 2.0, kept[0]! / 2.0, o.list().map(x => x / 2.0).join(), (o.both()[0] ?? 5) / 2.0, one()[0]! / 2.0);
+	`, ['2.5 2.5,2.5 one,two,none 2.5 2.5', '2.5 2.5 2.5 2.5', '2.5,2.5,0.25,0.25 0.25,2.5,2.5,0.25 2.5,2.5,0.25 2.5,2.5,0.25', '2.5 2.5 2.5 2.5 2.5'], () => {});
+	refused(`async function a(): Promise<i32> { return 3; } async function b(): Promise<f64> { return 7; } const l = [a(), b()] satisfies (Promise<i32> | Promise<f64>)[]; for (const x of l) console.log(f64(await x));`, /different numeric types/);
+});
+
+test('a constant list, a loop variable without a value and a method result keep their places', t => compareTyped(t, `${load}
+	type Level = 0.5 | 5; const big = 4000000000 as const, wide: i64 = big, real: f64 = big; class Kind { readonly kind = 4000000000 as const; add(x: i64) { return x + this.kind; } }
+	console.log(String(big), wide === 4000000000, real / 8, String(new Kind().add(5)), (-5 as const) + 1);
+	for await (const r of [di(7).then(() => 0.5)]) console.log(typeof r === 'number' ? r / 4.0 : String(r)); for (const r of [0.5, 0.25]) console.log(typeof r === 'number' ? r / 4.0 : String(r));
+	const a: { f(): (Level | null)[] } = { f() { return [5, null]; } }, b: { f(): Promise<(Level | null)[]> } = { async f() { return [5, null]; } };
+	console.log((a.f()[0] ?? 0.5) / 2.0, a.f()[1], ((await b.f())[0] ?? 0.5) / 2.0);
+`, ['4000000000 true 500000000 4000000005 -4', '0.125', '0.125', '0.0625', '2.5 null 2.5'], () => {}));
+
+test('a list of a value that a test has shown fits a place that only reads these values', async t => {
+	const head = `type Mode = 1 | 2 | 3; type Level = 0.5 | 5; const yes = Date.now() > 0, q: { l: Mode; v: Level } = { l: yes ? 2 : 1, v: yes ? 5 : 0.5 }, levels: Level[] = [0.5, 5], modes: Mode[] = [1, 2];
+		function sum(l: readonly Mode[]) { let s = 0; for (const x of l) s += x; return s; } function half(l: readonly Level[]) { return l[0]! / 2.0; } function add(l: i32[]) { l.push(7); return l.length; }`;
+	await compareTyped(t, `${head}
+		const { l } = q; if (l === 2) { const o = [l], p = [l], r = { v: l }; console.log(sum(o), add(p), sum([l]), sum([r.v]), p.length); }
+		const five = [levels.find(x => x === 5)!], two = [modes.find(x => x === 2)!], maybe = [levels.find(x => x === 5)]; console.log(half(five), sum(two));
+		function first(l: readonly (Level | undefined)[]) { return l[0] === 5; } function run(f: () => Level) { return f() / 2.0; } const get = () => levels.find(x => x === 5)!, level: () => Level = get; console.log(first(maybe), run(() => levels.find(x => x === 5)!), run(level));
+	`, ['2 2 2 2 2', '2.5 2', 'true 2.5 2.5'], () => {});
+	const list = body => `${head} const { l } = q; if (l === 2) { const o = [l]; ${body} }`;
+	refused(list('add(o); console.log(sum(o));'), /i32 cannot become 1/);
+	refused(list('console.log(sum(o)); add(o);'), /another place reads only 2 from this value/);
+	refused(list('const p = o; add(p); console.log(sum(o));'), /i32 cannot become 1/);
+	refused(`${head} const w = [7], { l } = q; if (l === 2) { const o = [l, w[0]!]; console.log(sum(o)); }`, /i32 cannot become 1/);
+	refused(`${head} const w = [7], o = [w[0]! as 2]; console.log(sum(o));`, /Unsafe type assertion/);
+});

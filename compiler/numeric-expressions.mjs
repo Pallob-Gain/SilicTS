@@ -385,6 +385,7 @@ export function machineExpressions(validator, declarations, options) {
 		const place = method ? checker.getContextualTypeForObjectLiteralElement(fn) : contextOf(fn), signature = place && checker.getNonNullableType(place).getCallSignatures()[0], decl = signature?.declaration;
 		if (!decl?.type || decl.body || builtins?.isOwnedSource(decl.getSourceFile()) || namesParameter(decl.type, decl)) return;
 		const result = signature.getReturnType(), type = checker.getNonNullableType(checker.getPromisedTypeOfPromise(result) ?? result);
+		if (method && annotated(type)) return annotated(type);
 		return type.isUnion() && type.types.filter(numeric).every(part => part.flags & ts.TypeFlags.NumberLiteral) ? literalKind(type) : undefined;
 	}
 	const isAsync = fn => !!fn.modifiers?.some(item => item.kind === ts.SyntaxKind.AsyncKeyword);
@@ -424,7 +425,7 @@ export function machineExpressions(validator, declarations, options) {
 		// The classes of A | B can store v = 1 and v = 0.5 in different types.
 		const isOwn = item => ts.isPropertyDeclaration(item) || ts.isGetAccessorDeclaration(item) || ts.isParameter(item);
 		const stored = (declarations ?? []).filter(item => !ts.isSetAccessorDeclaration(item) && item.name && holdsPlain(typeAt(item.name)));
-		const widthOf = item => (item.type && !ts.isFunctionLike(item) ? declared(item) : isOwn(item) ? binding(item) : literalMember(item)) ?? types.nativeKind(checker.getNonNullableType(typeAt(item.name)));
+		const widthOf = item => (item.type && !ts.isFunctionLike(item) ? declared(item) : isOwn(item) ? binding(item) : literalMember(item)) ?? types.nativeKind(checker.getNonNullableType(typeAt(item.name))) ?? (js(item) ? undefined : literalKind(typeAt(item.name)));
 		if (stored.some(item => !item.type && isOwn(item)) && !stored.some(js)) return same(stored.map(widthOf));
 		if (!checker.isTypeAssignableTo(type, checker.getNumberType())) return;
 		// v: f64 and v: 0.5 | 5 are stored in two types, although TypeScript shows number for the v of A | B.
@@ -1520,9 +1521,12 @@ export function machineExpressions(validator, declarations, options) {
 		// existing array preserves its backing, including its element width.
 		// Follow only a directly resolved function with no declared result.
 		const lists = ts.isCallExpression(node) && typeAt(node);
-		if (lists && ts.isIdentifier(node.expression) && (lists.isUnion() ? lists.types : [lists]).every(item => checker.isArrayType(item))) {
-			const fn = checker.getResolvedSignature(node)?.declaration;
-			if (fn && fn === symbolOf(node.expression)?.valueDeclaration && ts.isFunctionDeclaration(fn) &&
+		if (lists && (lists.isUnion() ? lists.types : [lists]).every(item => checker.isArrayType(item))) {
+			const fn = checker.getResolvedSignature(node)?.declaration, own = symbolOf(node.expression)?.valueDeclaration;
+			// const o = { load: () => [5] } satisfies { load(): (0.5 | 5)[] }
+			let made = own && !own.type && (ts.isPropertyAssignment(own) || ts.isVariableDeclaration(own) && own.parent.flags & ts.NodeFlags.Const) ? unwrap(own.initializer) : own;
+			while (made && ts.isSatisfiesExpression(made)) made = unwrap(made.expression);
+			if (fn && fn === made && (ts.isFunctionDeclaration(fn) || ts.isArrowFunction(fn) || ts.isFunctionExpression(fn) || ts.isMethodDeclaration(fn) && ts.isObjectLiteralExpression(fn.parent)) &&
 				fn.body && !fn.type && !fn.typeParameters && !fn.asteriskToken) {
 				arrayKinds.set(node, undefined);
 				const widths = numericReturns(fn.body).map(value => arrayElement(value));
@@ -1531,9 +1535,10 @@ export function machineExpressions(validator, declarations, options) {
 					arrayKinds.set(node, width);
 					return width;
 				}
-				if (widths.some(Boolean)) report(node, 98019,
+				if (!ts.isFunctionDeclaration(fn)) arrayKinds.delete(node);
+				else if (widths.some(Boolean)) report(node, 98019,
 					'Cannot infer one array element width across returns. Declare a consistent array return type.');
-				return;
+				if (ts.isFunctionDeclaration(fn)) return;
 			}
 		}
 		const declaration = symbolOf(node)?.valueDeclaration;
@@ -1545,7 +1550,7 @@ export function machineExpressions(validator, declarations, options) {
 			// even when the underlying array stores i32. Respect explicit
 			// contextual widths and break cycles through recursive producers.
 			if ((ts.isPropertyAssignment(declaration) || ts.isShorthandPropertyAssignment(declaration)) &&
-				!js(declaration) && !contextOf(declaration.parent)) {
+				!js(declaration) && (!contextOf(declaration.parent) || showsOwnType(declaration.parent))) {
 				const source = ts.isPropertyAssignment(declaration) ? declaration.initializer :
 					checker.getShorthandAssignmentValueSymbol(declaration)?.valueDeclaration?.name;
 				if (source && source !== node && ts.isExpression(source)) {
@@ -1622,7 +1627,8 @@ export function machineExpressions(validator, declarations, options) {
 				return common;
 			}
 			// A list without a written type keeps the type that its Promises deliver.
-			const to = (node.parent.projected ? besidePromises(node) : context && literalKind(listedType(context))) || context && literalKind(listedType(context)) || (js(node) ? undefined : enumWidth(indexType(typeAt(node))) ?? besidePromises(node));
+			const slot = context && listedType(context), place = slot && (showsOwnType(node) ? tupleSlot(slot) : literalKind(slot));
+			const to = (node.parent.projected ? besidePromises(node) : place) || place || (js(node) ? undefined : enumWidth(indexType(typeAt(node))) ?? besidePromises(node));
 			// An element copied from a spread contributes its actual storage
 			// kind to the common type. Break cycles in self-referential input.
 			arrayKinds.set(node, undefined);
@@ -1648,6 +1654,20 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		if (!js(node) && mixesElements(type)) return;
 		return protocolWidth(type) ?? (builtins?.isType(type, 'ArrayIterator') ? projectedMember(node, 'cursor') : literalKind(indexType(type)));
+	}
+	// The variable of const l = [5, null] satisfies (0.5 | 5 | null)[] shows (5 | null)[].
+	// Its readers use this type, unless a written type around it takes the list.
+	function showsOwnType(node) {
+		for (let isChecked = false; ;) {
+			let { parent } = node;
+			if (ts.isReturnStatement(parent)) parent = ts.findAncestor(parent, ts.isFunctionLike);
+			const isCallback = ts.isArrowFunction(parent) || ts.isFunctionExpression(parent) || ts.isMethodDeclaration(parent) || ts.isGetAccessorDeclaration(parent);
+			if (ts.isSatisfiesExpression(parent)) isChecked = true;
+			else if (isCallback ? parent.type : !parent.projected && !ts.isParenthesizedExpression(parent) && !ts.isArrayLiteralExpression(parent) && !ts.isObjectLiteralExpression(parent) &&
+				!ts.isPropertyAssignment(parent) && !ts.isSpreadElement(parent) && !(ts.isConditionalExpression(parent) && parent.condition !== node) &&
+				!(ts.isBinaryExpression(parent) && choice.has(ts.tokenToString(parent.operatorToken.kind)))) return isChecked && !contextOf(node);
+			node = parent;
+		}
 	}
 	// new Set([1, 0.1]) stores each value in the written type of the set.
 	function initialElements(list, width) {
@@ -1729,7 +1749,7 @@ export function machineExpressions(validator, declarations, options) {
 		const found = held.map(awaited), kind = same(found);
 		if (!js(join) && new Set(found.filter(Boolean)).size > 1) {
 			// The written type of a list can name each of these Promises.
-			const context = ts.isArrayLiteralExpression(join) && contextOf(join), written = context && promised(indexType(checker.getNonNullableType(context))).map(annotated);
+			const context = ts.isArrayLiteralExpression(join) && !showsOwnType(join) && contextOf(join), written = context && promised(indexType(checker.getNonNullableType(context))).map(annotated);
 			if (!written || !found.every(item => written.includes(item))) report(join, 98019, 'These Promises deliver different numeric types. Declare the same result type for the functions that create them.');
 			return {};
 		}
@@ -1894,13 +1914,16 @@ export function machineExpressions(validator, declarations, options) {
 		});
 		const plain = ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Never | ts.TypeFlags.Void, names = new Map(), tools = { checker, annotated, pointer, exact: true, names };
 		const isNumber = part => types.nativeKind(part) || part.flags & ts.TypeFlags.NumberLike;
+		// The 5 of a value that m === 5 has narrowed is still stored like the 0.5 | 5 of m. A written type says so itself.
+		const written = contextualType(checker, node), isLiteral = part => part.flags === ts.TypeFlags.NumberLiteral;
+		const hides = parts => { const own = parts.filter(isLiteral); return parts.some(part => part.flags & ts.TypeFlags.Number || !written && !isLiteral(part) && isNumber(part) && !types.nativeKind(part) && literalKind(part) !== kind) || !written && own.length > 0 && joinedLiterals(own) !== kind; };
 		const texts = shown.map(parts => {
-			const own = parts?.map(part => isNumber(part) ? kind : part.flags & plain ? checker.typeToString(part) : projectedArgument(part, new Map(), tools));
+			// (): 0.5 | 5 => 5 keeps the type that it names.
+			const keeps = parts?.some(isLiteral) && !hides(parts);
+			const own = parts?.map(part => isNumber(part) ? keeps && isLiteral(part) ? checker.typeToString(part) : kind : part.flags & plain ? checker.typeToString(part) : projectedArgument(part, new Map(), tools));
 			return own?.every(Boolean) && [...new Set(own)].join(' | ');
 		});
-		// The 5 of a value that m === 5 has narrowed is still stored like the 0.5 | 5 of m. A written type says so itself.
-		const written = contextualType(checker, node), hides = part => part.flags & ts.TypeFlags.Number || !written && isNumber(part) && !types.nativeKind(part) && literalKind(part) !== kind;
-		if (texts.length && texts.every(Boolean) && shown.flat().some(hides))
+		if (texts.length && texts.every(Boolean) && shown.some(hides))
 			options.constructorProjections.set(node, { declaration, argumentsText: texts.join(', '), names });
 	}
 	// levels.filter(x => x === 5) returns 5[], but its list stores the type of 0.5 | 5.
@@ -2512,7 +2535,25 @@ export function machineExpressions(validator, declarations, options) {
 		if (decl && js(decl)) return returns(decl) ?? scriptWidth(signature.getReturnType());
 		// A method or callback without a body, and the value of a Map<string, 0.5 | 5>.
 		const written = decl?.body || decl?.type && (!owned || name === 'get' && prop && isMap(checker.getNonNullableType(typeAt(prop.expression))) && hasWrittenType(prop.expression));
-		return annotated(signature.getReturnType()) ?? (written && !namesParameter(decl.type, decl) ? literalKind(signature.getReturnType()) : undefined) ?? (js(node) ? undefined : foundElement(node));
+		return annotated(signature.getReturnType()) ?? (written && (!namesParameter(decl.type, decl) || passesHeld(node, decl, args)) ? literalKind(signature.getReturnType()) : undefined) ?? (js(node) ? undefined : foundElement(node) ?? heldField(node, decl, args));
+	}
+	// The T of function read<T>(b: { v: T }): T is stored like the v of an argument r = { v }.
+	function heldField(node, decl, args) {
+		const own = decl?.typeParameters && decl.type && present(checker.getTypeFromTypeNode(decl.type));
+		if (!own || !isParameter(own) || !isAllNumbers(typeAt(node))) return;
+		const widths = decl.parameters.flatMap((param, i) => !param.type || !namesParameter(param.type, decl) ? [] : !args[i] || param.dotDotDotToken ? [undefined] :
+			checker.getPropertiesOfType(checker.getTypeFromTypeNode(param.type)).filter(field => present(checker.getTypeOfSymbol(field)) === own)
+				.map(field => inferredMember(checker.getPropertyOfType(checker.getNonNullableType(typeAt(args[i])), field.name))));
+		return widths.length ? same(widths) : undefined;
+	}
+	// function first<T>(b: Box<T>): T returns what a Box<0.5 | 5> holds. The T
+	// of keep<T>(x: T) can be the 5 of a narrowed value instead.
+	function passesHeld(node, decl, args) {
+		if (node.typeArguments) return true;
+		// Only the parameters that the result names matter.
+		const typeParameters = decl.typeParameters.filter(item => namesParameter(decl.type, { typeParameters: [item] })), names = type => namesParameter(type, { typeParameters });
+		const isOwn = type => ts.isUnionTypeNode(type) ? type.types.some(isOwn) : ts.isParenthesizedTypeNode(type) ? isOwn(type.type) : ts.isTypeReferenceNode(type) && !type.typeArguments && names(type);
+		return decl.parameters.every((param, i) => !param.type || !names(param.type) || args[i] && !param.dotDotDotToken && !isOwn(param.type) && hasWrittenType(args[i]));
 	}
 	// Whether the source names the type of a Map. Entries alone can hold
 	// different numbers, such as new Map(pair.entries()) of an [i32, f64].
@@ -2645,8 +2686,9 @@ export function machineExpressions(validator, declarations, options) {
 		if (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node)) return expression(node.expression, destination);
 		if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node)) {
 			const to = declared(node);
-			// 0.5 satisfies f64 gives the literal a place of that type.
-			if (to && ts.isSatisfiesExpression(node) && constant(node.expression)) {
+			// 0.5 satisfies f64 gives the literal a place of that type. The type of
+			// 4000000000 as const is its value, which is stored as a u32.
+			if (to && (ts.isSatisfiesExpression(node) || ts.isConstTypeReference(node.type)) && constant(node.expression)) {
 				convert(node.expression, to);
 				return to;
 			}
@@ -2730,10 +2772,15 @@ export function machineExpressions(validator, declarations, options) {
 	// list.find(x => x === 3) shows 3, but every place that takes the result holds an element of the list.
 	function foundElement(node) {
 		return traced(node, call => {
-			const items = ts.isPropertyAccessExpression(call.expression) && checker.getNonNullableType(typeAt(call.expression.expression));
-			const element = items && checker.getResolvedSignature(call)?.declaration?.typeParameters && checker.isArrayType(items) && typeArguments(items)[0];
-			return element && holdsNumber(element) && numeric(checker.getNonNullableType(typeAt(call))) ? literalKind(element) : undefined;
+			const prop = ts.isPropertyAccessExpression(call.expression) && call.expression, items = prop && checker.getNonNullableType(typeAt(prop.expression));
+			const element = items && checker.isArrayType(items) && (['at', 'pop', 'shift'].includes(prop.name.text) || checker.getResolvedSignature(call)?.declaration?.typeParameters) && typeArguments(items)[0];
+			return element && holdsNumber(element) && isAllNumbers(typeAt(call)) ? literalKind(element) : undefined;
 		});
+	}
+	// 5 or 0.5 | 5, but not 5 | 'off'.
+	function isAllNumbers(type) {
+		type = checker.getNonNullableType(type);
+		return (type.isUnion() ? type.types : [type]).every(numeric);
 	}
 	// new Map(pair.entries()) of [5, 0.5] as const holds an int and an f32.
 	// TypeScript shows Map<int, 5 | 0.5>, which is one type if it is written.
@@ -2831,10 +2878,15 @@ export function machineExpressions(validator, declarations, options) {
 				const inferred = returns(decl);
 				if (inferred) return inferred;
 			}
-			return annotated(promise ? checker.getTypeArguments(type)[0] : type);
+			const own = promise ? checker.getTypeArguments(type)[0] : type;
+			return annotated(own) ?? (own.isUnion() && !js(at) ? literalKind(own) : undefined);
 		}
 		const x = slot(left, a), y = slot(right, b);
 		if (x && y) return x === y ? undefined : 98020;
+		// TypeScript shows (5 | null)[] for a method that returns a new list for
+		// (0.5 | 5 | null)[]. The sound check knows what this list stores.
+		const { declaration } = left;
+		if (declaration && ts.isMethodDeclaration(declaration) && !declaration.type && ts.isObjectLiteralExpression(declaration.parent)) return;
 		return mismatch(a, b, at, seen);
 	}
 	// Conversion changes a value, never an existing piece of shared storage.
@@ -2890,7 +2942,7 @@ export function machineExpressions(validator, declarations, options) {
 		if (!target || !node) return;
 		node = unwrap(node);
 		// [count, 1] as const takes its slots from the same place.
-		while (ts.isAsExpression(node) && ts.isConstTypeReference(node.type)) node = unwrap(node.expression);
+		while (ts.isAsExpression(node) && ts.isConstTypeReference(node.type) || ts.isSatisfiesExpression(node)) node = unwrap(node.expression);
 		if (!js(node)) {
 			const arms = alternatives(node);
 			if (arms.length > 1) return arms.forEach(arm => matchStorage(arm, target, argument, ephemeral, clampedMap, slots));

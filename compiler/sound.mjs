@@ -102,6 +102,12 @@ class SoundValidator {
 		this.reported.add(key);
 		this.diagnostics.push({ file, start, length: Math.max(1, node.getEnd() - start), category: ts.DiagnosticCategory.Error, code, source: 'silicts', messageText: message });
 	}
+	// The type behind satisfies checks this literal but no variable or field has it.
+	isOnlyChecked(node) {
+		let { parent } = node;
+		while (ts.isParenthesizedExpression(parent) || ts.isPropertyAssignment(parent) || ts.isObjectLiteralExpression(parent) || ts.isArrayLiteralExpression(parent) || ts.isConditionalExpression(parent)) ({ parent } = parent);
+		return ts.isSatisfiesExpression(parent) && (!this.checker.getContextualType(parent) || this.isOnlyChecked(parent));
+	}
 	compare(sourceNode, target, at = sourceNode, message = '') {
 		const source = this.types.expression(sourceNode);
 		let argument = sourceNode;
@@ -366,7 +372,8 @@ class SoundValidator {
 		}
 		if (ts.isAsExpression(node) || ts.isTypeAssertionExpression(node)) this.checkAssertion(node);
 		if (ts.isSpreadAssignment(node) && !this.plainRecord(node.expression)) this.error(node,SOUND_CODES.unsupported,'Object spread requires a proven plain record with own data fields; copy explicit fields when the source may have prototype members or accessors');
-		if (ts.isSatisfiesExpression(node)) this.compare(node.expression, this.types.type(this.checker.getTypeFromTypeNode(node.type)), node, 'satisfies');
+		// The value keeps its own type, so nothing reads its numbers through the type behind satisfies.
+		if (ts.isSatisfiesExpression(node)) this.types.withoutStorage(() => this.compare(node.expression, this.types.type(this.checker.getTypeFromTypeNode(node.type)), node, 'satisfies'));
 		if (isWrite(node)) this.checkAssignment(node);
 		else if (ts.isBinaryExpression(node)) { this.checkNumericOperands(node); this.checkInGuard(node); }
 		if(ts.isThrowStatement(node)){const issue=this.errorType?this.types.assignable(this.types.expression(node.expression),this.errorType):'the verified Error protocol is unavailable';if(issue)this.error(node.expression,SOUND_CODES.exception,'Thrown values must satisfy the Error protocol with string name and message: '+issue);}
@@ -392,7 +399,8 @@ class SoundValidator {
 				const exact = worker && worker.target.type === contextual ? worker.value :
 					this.options.machineReport && ts.isObjectLiteralExpression(node) &&
 					(this.checker.getContextualType(node)?.flags & ts.TypeFlags.Any) ? this.arrayPushLiteral(node) : undefined;
-				this.compare(node, exact ?? this.types.type(contextual), node, 'Literal');
+				const check = () => this.compare(node, exact ?? this.types.type(contextual), node, 'Literal');
+				if (this.isOnlyChecked(node)) this.types.withoutStorage(check); else check();
 			}
 		}
 		if (ts.isJsxExpression(node) && node.expression) {

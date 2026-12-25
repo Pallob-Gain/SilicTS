@@ -34,13 +34,12 @@ export class TypeTests {
 		}
 	}
 	mask(node) { return masks.get(this.#name(node)); }
-	// The value of switch (typeof v) and the tags of its labels. A label
-	// without a mask, such as 'object', compares the text.
+	// The value of switch (typeof v) and the tags of its labels. A switch with
+	// a label without a mask, such as 'object', keeps its table of names.
 	choice(node, cases) {
 		const value = this.subject(node.expression);
-		if (!value || !cases.every(item => this.#name(item.expression) !== undefined)) return;
-		const labels = cases.map(item => this.mask(item.expression));
-		return labels.some(Boolean) ? { value, labels } : undefined;
+		const labels = value && cases.map(item => this.mask(item.expression));
+		return labels?.length && labels.every(Boolean) ? { value, labels } : undefined;
 	}
 	// The v of typeof v, also behind const kind = typeof v.
 	subject(node) {
@@ -67,8 +66,7 @@ export class TypeTests {
 			while (this.unwrap(node.parent) !== node.parent) node = node.parent;
 			const { parent } = node, choice = ts.isSwitchStatement(parent) ? parent : ts.isCaseClause(parent) ? parent.parent.parent : undefined;
 			if (!choice) return !ts.isBinaryExpression(parent) || !this.comparison(parent);
-			const cases = choice.caseBlock.clauses.filter(ts.isCaseClause), tests = this.choice(choice, cases);
-			return !tests || parent !== choice && !tests.labels[cases.indexOf(parent)];
+			return !this.choice(choice, choice.caseBlock.clauses.filter(ts.isCaseClause));
 		};
 		return !ts.forEachChild(scope, isRead) && asked;
 	}
@@ -115,6 +113,6 @@ export class TypeTests {
 const owner = node => ts.findAncestor(node.parent, at => ts.isFunctionLike(at) || ts.isSourceFile(at) || ts.isClassStaticBlockDeclaration(at) || ts.isPropertyDeclaration(at));
 // v = 1, v++, [v] = list, ({ v } = record) and for (v of list)
 function isStored(node) {
-	while (ts.isParenthesizedExpression(node.parent) || ts.isAsExpression(node.parent) || ts.isNonNullExpression(node.parent) || ts.isSatisfiesExpression(node.parent)) node = node.parent;
+	while (ts.isParenthesizedExpression(node.parent) || ts.isAsExpression(node.parent) || ts.isNonNullExpression(node.parent) || ts.isSatisfiesExpression(node.parent) || ts.isTypeAssertionExpression(node.parent)) node = node.parent;
 	return ts.isAssignmentTarget(node);
 }
