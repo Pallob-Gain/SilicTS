@@ -53,6 +53,17 @@ export function projectedArgument(type, widths, tools) {
 		}
 		return [...parts].join('|');
 	}
+	const isValue = t => t.flags === ts.TypeFlags.NumberLiteral;
+	// [5, 6] as const satisfies readonly f64[] stores no int in its slots, and
+	// [level] stores the 0.5 | 5 of level after a test has shown a 5.
+	function literals(members, path) {
+		const key = JSON.stringify(path), items = widths.get(key);
+		if (items) used.add(key);
+		// A constant alone takes the type that is shown. The u8 of u8[] | (0.5 | 5)[] belongs to another arm.
+		const width = items?.some(item => typeof item === 'string') && joinWidths(items, pointer);
+		const values = width && (tools.isDeclared(key) || width !== tools.literalWidth(members)) ? tools.declared(key, width) : members.map(t => t.value);
+		return !values ? width : values.length > 1 ? '(' + values.join('|') + ')' : String(values[0]);
+	}
 	const isRecord = t => !!(t.symbol?.flags & (ts.SymbolFlags.ObjectLiteral | ts.SymbolFlags.TypeLiteral)) && !t.getCallSignatures().length &&
 		!t.getConstructSignatures().length && !checker.getIndexInfosOfType(t).length;
 	// The arms { kind: 'a', v: int } | { kind: 'b', v: f64 } have their own slots.
@@ -63,12 +74,7 @@ export function projectedArgument(type, widths, tools) {
 		if (t.aliasSymbol && !(t.isUnion() ? checker.isTypeAssignableTo(t, checker.getNumberType()) : annotated(t))) return named(t, path);
 		// A union can hold one width beside other values. Project each arm.
 		const numeric = checker.isTypeAssignableTo(t, checker.getNumberType()) && annotated(t);
-		if (!numeric && t.flags & ts.TypeFlags.NumberLiteral && tools.literalWidth) {
-			// [5, 6] as const satisfies readonly f64[] stores no int in its slots.
-			const key = JSON.stringify(path), width = widths.has(key) && joinWidths(widths.get(key), pointer);
-			if (width) used.add(key);
-			return width && width !== tools.literalWidth(t) ? width : String(t.value);
-		}
+		if (!numeric && isValue(t) && tools.literalWidth) return literals([t], path);
 		if (numeric || t.flags & ts.TypeFlags.NumberLiteral && !tools.exact) {
 			const key = JSON.stringify(path), matches = widths.get(key);
 			if (matches) used.add(key);
@@ -84,9 +90,11 @@ export function projectedArgument(type, widths, tools) {
 		if (t.isUnion() && !(t.flags & ts.TypeFlags.EnumLike)) {
 			// TS normalizes the records of one literal into a union. They
 			// still share the slots of that literal.
-			const items = t.types.filter(item => !members.includes(item)).map((item, _, arms) => project(item, path,
+			const values = tools.literalWidth ? t.types.filter(isValue) : [];
+			const items = t.types.filter(item => !members.includes(item) && !values.includes(item)).map((item, _, arms) => project(item, path,
 				!!(item.flags & ts.TypeFlags.Object) && (apart || arms.filter(isRecord).length > 1)));
 			if (members.length) items.push(enumeration(members, path));
+			if (values.length) items.push(literals(values, path));
 			return items.every(Boolean) ? '(' + [...new Set(items)].join('|') + ')' : undefined;
 		}
 		if (checker.isArrayType(t)) {
@@ -203,7 +211,10 @@ export function freshWidths(value, widths, tools, path = []) {
 	const followed = follows?.(value);
 	if (followed === false) return true;
 	// After a test for bigint, x: f64 | bigint gives no number type to a literal beside it.
-	if (checker.isTypeAssignableTo(type, checker.getNumberType())) { if (path.length || tools.mixed) add(path, term(value)); }
+	if (checker.isTypeAssignableTo(type, checker.getNumberType())) {
+		if (path.length || tools.mixed) add(path, term(value));
+		tools.note?.(JSON.stringify(path), value);
+	}
 	else if (type.flags & (ts.TypeFlags.Object | ts.TypeFlags.Union)) {
 		sources?.push(value);
 		const width = checker.isArrayType(type) && isWidened(checker.getTypeArguments(type)[0]) && tools.arrayElement?.(value);
@@ -216,6 +227,9 @@ export function freshWidths(value, widths, tools, path = []) {
 /** Whether a type annotation comes from inference and not from the source. */
 export const isProjected = type => projectedTypes.has(type);
 const projectedTypes = new WeakSet();
+/** Whether a type annotation only names values that a test has hidden. The initializer decides what the variable holds. */
+export const namesHidden = type => shownTypes.has(type);
+const shownTypes = new WeakSet();
 
 // Reuse TS's substitution of a resolved constructor through every alias,
 // member, callback and return type. The separate checker owns its inference
@@ -257,6 +271,7 @@ function specialize(program, projections, failed) {
 		if (projection.declaration) return;
 		const type = sites[i].elements[0];
 		projectedTypes.add(type);
+		if (projection.isShown) shownTypes.add(type);
 		if (projection.undeclared) projection.undo = assertType(node, type);
 		else node.type = type;
 	});

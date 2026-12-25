@@ -92,6 +92,14 @@ the same body in several forms and compares the bytecode of the loops, and
 control `async-parity` of the board kit measures the forms on the device. Do not skip
 a pass because a function is async or has a handler.
 
+Two requests of the user from 2026-12-24 and 2026-12-25 belong to the same work. A
+label on a loop costs nothing (`tests/loop-labels.test.mjs`). A `typeof` test whose
+name or value stands in a variable that nothing changes reads one byte
+(`tests/type-tests.test.mjs`).
+
+The next largest cost in ordinary code is the call of a function that changes a
+variable of its module or an object without direct fields, 1,250 to 1,520 cycles.
+
 ### Measured status after session 81 (2026-12-21 UTC)
 
 Use the [paired measurements](native-integration-results.md#private-insertions-and-json-fields)

@@ -346,7 +346,12 @@ test('a narrowed value of 0.5 | 5 keeps its number type in a field, a list and a
 		async function later(m: Level) { if (m !== 5) return 0; const h = { p: di(3).then(() => m) }, l = [di(3).then(() => m)]; return (await h.p) / 2 + (await l[0]!); }
 		console.log(half(setting), half(copy), first(levels.filter(x => x === 5)), held(found), await later(5));
 	`, ['2.5', 'a', '2.5 2.5 2.5 2.5 7.5'], () => {});
-	for (const value of ['[level] as const', '{ v: [level, 1] } as const']) refused(`${head} const t = ${value};`, /stored as 'f32', but the slot of this constant list shows 5/);
+	await compareTyped(t, `${head}
+		const one = [level] as const, both = [level, 'high'] as const, inner = { v: [level, 1], level } as const, more = [...one, 0.5], [a] = one;
+		const half = (x: { readonly level: Level }) => x.level / 2, pair = (x: readonly [Level, string]) => x[0] / 2 + x[1];
+		for (const x of one) console.log(x / 2); console.log(one[0] / 2, a / 2, more[0]! / 2, more[1]! / 2, pair(both), inner.v[0] / 2, inner.v[1] / 2.0, half(inner));
+	`, ['2.5', '2.5 2.5 2.5 0.25 2.5high 2.5 0.5 2.5'], () => {});
+	refused(`${head} const t = [level, 'high'] as const, f = (x: readonly [5, string]) => x[0] / 2; console.log(f(t));`, /f32 cannot become i32/);
 });
 
 test('a new tuple takes the types of the tuple that its other slots select', t => compareTyped(t, `
@@ -517,18 +522,16 @@ test('a constant list, a loop variable without a value and a method result keep 
 	console.log((a.f()[0] ?? 0.5) / 2.0, a.f()[1], ((await b.f())[0] ?? 0.5) / 2.0);
 `, ['4000000000 true 500000000 4000000005 -4', '0.125', '0.125', '0.0625', '2.5 null 2.5'], () => {}));
 
-test('a list of a value that a test has shown fits a place that only reads these values', async t => {
+test('a new list of a value that a test has shown is the same list as without the test', async t => {
 	const head = `type Mode = 1 | 2 | 3; type Level = 0.5 | 5; const yes = Date.now() > 0, q: { l: Mode; v: Level } = { l: yes ? 2 : 1, v: yes ? 5 : 0.5 }, levels: Level[] = [0.5, 5], modes: Mode[] = [1, 2];
 		function sum(l: readonly Mode[]) { let s = 0; for (const x of l) s += x; return s; } function half(l: readonly Level[]) { return l[0]! / 2.0; } function add(l: i32[]) { l.push(7); return l.length; }`;
 	await compareTyped(t, `${head}
-		const { l } = q; if (l === 2) { const o = [l], p = [l], r = { v: l }; console.log(sum(o), add(p), sum([l]), sum([r.v]), p.length); }
+		const { l } = q; if (l === 2) { const p = [l], r = { v: l }; console.log(add(p), sum([l]), sum([r.v]), p.length); }
 		const five = [levels.find(x => x === 5)!], two = [modes.find(x => x === 2)!], maybe = [levels.find(x => x === 5)]; console.log(half(five), sum(two));
 		function first(l: readonly (Level | undefined)[]) { return l[0] === 5; } function run(f: () => Level) { return f() / 2.0; } const get = () => levels.find(x => x === 5)!, level: () => Level = get; console.log(first(maybe), run(() => levels.find(x => x === 5)!), run(level));
-	`, ['2 2 2 2 2', '2.5 2', 'true 2.5 2.5'], () => {});
-	const list = body => `${head} const { l } = q; if (l === 2) { const o = [l]; ${body} }`;
-	refused(list('add(o); console.log(sum(o));'), /i32 cannot become 1/);
-	refused(list('console.log(sum(o)); add(o);'), /another place reads only 2 from this value/);
-	refused(list('const p = o; add(p); console.log(sum(o));'), /i32 cannot become 1/);
+	`, ['2 2 2 2', '2.5 2', 'true 2.5 2.5'], () => {});
+	const list = body => `${head} const { l } = q; if (l === 2) { const o = [l]; ${body} }`, plain = body => `${head} const { l } = q, o = [l]; ${body}`;
+	for (const body of ['add(o); console.log(sum(o));', 'console.log(sum(o)); add(o);', 'const p = o; add(p); console.log(sum(o));']) for (const program of [list(body), plain(body)]) refused(program, /i32 cannot become 1/);
 	refused(`${head} const w = [7], { l } = q; if (l === 2) { const o = [l, w[0]!]; console.log(sum(o)); }`, /i32 cannot become 1/);
 	refused(`${head} const w = [7], o = [w[0]! as 2]; console.log(sum(o));`, /Unsafe type assertion/);
 });

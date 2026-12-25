@@ -101,13 +101,17 @@ None of these blocks a stage. Each is a task of its own.
   contains an `await` always gets a frame of its own, even on a path that never
   reaches the `await`. An `await` that really waits visits each register of its
   function, about 14 instructions for an empty one. `Promise.all`, `race` and
-  `allSettled` over calls that return only literals need a written result type.
+  `allSettled` over calls that return one of several literals need a written result type.
 - **Number types.** `[x, 300]` with `x: u8 | bigint` or `x: u8 | string` stores the
   300 as `u8`. The compiler warns (98102). These forms still need a written type, and
-  each gives a clear error: the awaited result of a `then` callback that returns a
-  number or text, directly as an argument of `f64 | string`; `() => 0.1` in a `then`
-  for a written `Promise<f64>`; and a choice between a list from `map` with literals
-  and an `i32` list.
+  each gives a clear error: `() => 0.1` in a `then` for a written `Promise<f64>`, and
+  `new Map([['a', 5]])` or `new Set([5])` for a written `Map<string, 0.5 | 5>` or
+  `Set<0.5 | 5>` (write the types behind `new Map`).
+- **Number types that stop the program.** These stop with "typed violation" and never
+  give a wrong number. A JavaScript module reads a field that its JSDoc type declares
+  with number literals, such as `{ a: 0.5 | 5 }`, from a record of TypeScript code
+  (declare the field as `f32` or `i32`). A list with the written type `(5)[]` goes into
+  a new list for `(readonly (0.5 | 5)[])[]`.
 - **Default exports.** `export default []` of a JavaScript module cannot be used in a
   loop or a spread. `export default` of a `let` exports only the value if a type has
   the same name.
