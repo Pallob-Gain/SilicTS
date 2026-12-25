@@ -50,12 +50,10 @@ export class LibraryLanguage {
 	constructor(compiler) { this.compiler = compiler; this.accessHelpers = new Map(); this.arrayHelpers = new Map(); this.equality = new EqualityLanguage(this); this.bigint = new BigIntLanguage(compiler); this.regexp = new RegExpLanguage(compiler);
 		if (compiler.machine) this.machineLists = machineListSites(compiler);
 	}
+	// compiler/default-exports.mjs makes a constant of every exported value.
+	// What remains is another name of a declaration.
 	exportAssignment(fn, node) {
 		if(node.isExportEquals)fn.fail(node,'CommonJS export assignments are unsupported');
-		const symbol=this.compiler.checker.getExportsOfModule(node.getSourceFile().symbol).find(item=>item.name==='default');
-		if(!symbol)fn.fail(node,'Cannot resolve default export');
-		const value=fn.expression(node.expression),cell=fn.register(node);fn.emit(OP.CELL,cell,value);
-		fn.scopes[0].set(symbol,{register:cell,cell:true,mutable:false});this.use(fn,node);
 	}
 	use(fn, node, mutable = true) {
 		if (mutable && fn.pure) fn.fail(node, 'Reactive bindings cannot access mutable objects, arrays, or indirect library calls');

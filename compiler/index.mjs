@@ -1,4 +1,5 @@
 import { scriptProgram } from './script-numbers.mjs';
+import { defaultExports } from './default-exports.mjs';
 import { installExceptionTypeProjection, projectedCatchBinding, isProjectedCatchStatement } from './exception-types.mjs';
 import { GeneratorLanguage } from './generators.mjs';
 // uVM prototype compiler. A project license has not yet been selected.
@@ -167,7 +168,8 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 	const sdkFiles = ts.sys.readDirectory(sdkDirectory, ['.d.ts']).filter(file =>
 		path.dirname(path.resolve(file)) === sdkDirectory ||
 		['lib/silicts.d.ts', 'hardware/definitions.d.ts'].includes(path.relative(sdkDirectory, file).replaceAll('\\', '/')));
-	const program = scriptProgram(ts.createProgram([fileName, ...sdkFiles], options, host), options, host);
+	const exported = defaultExports(ts.createProgram([fileName, ...sdkFiles], options, host), options, host);
+	const program = scriptProgram(exported.program, options, exported.host);
 	const diagnostics = filterBigIntDiagnostics(program, ts.getPreEmitDiagnostics(program));
 	// Include machine diagnostics alongside TypeScript semantic errors.
 	if (diagnostics.length && program.getSyntacticDiagnostics().length)

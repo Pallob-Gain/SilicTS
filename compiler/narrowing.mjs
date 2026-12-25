@@ -260,7 +260,9 @@ class Flow {
 			state = this.value(target, state);
 			if (!state || !this.pattern(target)) return state;
 			this.#stores++;
-			return events === this.#events && this.check.stores(target, node.right, this.reference) ? clean : this.all;
+			// A getter or iterator of the source can run after the store.
+			const later = events !== this.#events || this.check.affects(this.effects.reads(node), this.reference);
+			return !later && this.check.stores(target, node.right, this.reference) ? clean : this.all;
 		}
 		state = this.operands(target, state);
 		const events = this.#events, own = this.matches(target);

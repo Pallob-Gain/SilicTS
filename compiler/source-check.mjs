@@ -6,6 +6,7 @@ import { installMachineDeclarations } from './numeric-representation.mjs';
 import { inSdkDirectory, selectSdk } from './sdk-selection.mjs';
 import { installExceptionTypeProjection } from './exception-types.mjs';
 import { scriptProgram } from './script-numbers.mjs';
+import { defaultExports } from './default-exports.mjs';
 import { createBuiltinRegistry, rejectTrustedOverrides } from './builtins.mjs';
 import { BindingRegistry } from './bindings.mjs';
 import { installedLibraries, machineLibraryFiles, projectDirectory } from './libraries.mjs';
@@ -55,7 +56,8 @@ export function checkProject(configFile, { sdkOnly = false, virtualFiles = new M
 		entryFile ? [path.resolve(entryFile), ...parsed.fileNames.filter(name => ts.isDeclarationFileName(name))] : parsed.fileNames;
 	// Projects that list only their entry still need the compiler-owned globals.
 	const standard = [path.join(sdk, 'lib/silicts.d.ts'), path.join(sdk, 'primitives.d.ts')];
-	const program = scriptProgram(ts.createProgram([...roots, ...standard], options, host), options, host);
+	const exported = defaultExports(ts.createProgram([...roots, ...standard], options, host), options, host);
+	const program = scriptProgram(exported.program, options, exported.host);
 	const raw = ts.getPreEmitDiagnostics(program);
 	const ordinary = numerics === 'machine' ? filterBigIntDiagnostics(program, raw) : raw;
 	if (ordinary.length && program.getSyntacticDiagnostics().length) return ordinary;

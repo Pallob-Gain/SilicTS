@@ -21,7 +21,7 @@ const lists = ['literals', 'results', 'records', 'instances', 'stores', 'typed',
 const passive = new Set([K.PropertyAssignment, K.ShorthandPropertyAssignment, K.SpreadAssignment, K.SpreadElement, K.Parameter,
 	K.BindingElement, K.PropertyDeclaration, K.ExpressionWithTypeArguments, K.LabeledStatement, K.ExpressionStatement,
 	K.IfStatement, K.WhileStatement, K.DoStatement, K.ForStatement, K.ConditionalExpression, K.VoidExpression, K.TypeOfExpression,
-	K.AwaitExpression]);
+	K.AwaitExpression, K.ExportAssignment, K.ExportSpecifier]);
 
 const wrapper = node => ts.isParenthesizedExpression(node) || ts.isSatisfiesExpression(node) || ts.isAsExpression(node) ||
 	ts.isTypeAssertionExpression(node) || ts.isNonNullExpression(node);
@@ -721,7 +721,6 @@ export function containerFlow(compiler) {
 			const owner = ts.findAncestor(node, ts.isFunctionLike), result = node.expression && value(node.expression);
 			if (result) join(functionSite(owner).result, result);
 		} else if (ts.isForOfStatement(node) || ts.isForInStatement(node)) visitLoop(node);
-		else if (ts.isExportAssignment(node)) open(node.expression);
 		else if (ts.isIdentifier(node)) {
 			if (node.text === 'arguments' && !compiler.resolveSymbol(node)?.valueDeclaration)
 				functionSite(ts.findAncestor(node, n => ts.isFunctionLike(n) && !ts.isArrowFunction(n)) ?? node).setOpen();

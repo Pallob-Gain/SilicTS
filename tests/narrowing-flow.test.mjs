@@ -130,6 +130,10 @@ const rejected = {
 		`function g(k: i32): void { if (k > 0) throw new Error('q'); } function f(k: i32): i32 { let x: string | i32 = 'a'; try { try { x = 3; g(k); } catch (e) { throw e; } } catch { return x.length; } return 0; }\nconsole.log(f(1));`,
 		`function f(k: i32): i32 { let x: string | i32 = 'a', s = 0; for (let i = 0; i < 2; i++) { s += x.length; try { if (i < k) continue; } finally { x = 3; } x = 'b'; } return s; }\nconsole.log(f(4));`,
 	],
+	'an assignment pattern that reads a getter or an iterator after the store': [
+		`let v: i32 | undefined = 1; class G { a: i32 = 5; get x(): i32 { v = undefined; return 1; } } const g = new G(); function f(): i32 { let y: i32 = 0; ({ a: v, x: y } = g); return v + 1; }\nconsole.log(f());`,
+		`let v: i32 | undefined = 1; function* values(): Generator<i32> { try { yield 4; } finally { v = undefined; } } function f(): i32 { [v] = values(); return v + 1; }\nconsole.log(f());`,
+	],
 	'an alias as the target of a loop': [`class B { v: i32 | undefined = 1; } const a = new B(), b = a; function f(): i32 { if (a.v !== undefined) { for (b.v of [2, undefined]) {} return a.v + 1; } return 0; }\nconsole.log(f());`],
 	'a getter of a subclass behind this or a type parameter': [
 		`let v: i32 | undefined = 1; class B { get 0(): i32 { return 1; } run(): string { if (v !== undefined) { const y = this[0]; return String(v + 1); } return ''; } }
@@ -168,6 +172,15 @@ const hidden = {
 	'a getter behind a generic interface': ['interface I<T> { readonly x: T; } function make<T>(t: T): I<T> { return { get x(): T { v = undefined; return t; } }; }', 'const y = g.x;', 'I<i32>', 'make<i32>(1)'],
 	'a static getter behind an interface': ['interface I { readonly 0: i32; } class G { a: i32 = 0; static get 0(): i32 { v = undefined; return 1; } }', 'const y = g[0];', 'I', 'G'],
 	'a getter read by a nested pattern': [getter, 'let y: i32 = 0; ({ a: { x: y } } = g);', '{ a: G }', '{ a: new G() }'],
+	'a getter in a record read by a nested pattern': [getter, 'let y: i32 = 0; ({ k: { x: y } } = g);', 'Record<string, G>', '{ k: new G() }'],
+	'a getter behind a computed key of a nested pattern': [getter, "const k = 'k'; let y: i32 = 0; ({ [k]: { x: y } } = g);", 'Record<string, G>', '{ k: new G() }'],
+	'a getter in a list read by a nested pattern': [getter, 'let y: i32 = 0; ({ 0: { x: y } } = g);', 'G[]', '[new G()]'],
+	'a getter in a Map read by a nested pattern': [getter, "let k = '', y: i32 = 0; [[k, { x: y }]] = g;", 'Map<string, G>', "new Map<string, G>([['a', new G()]])"],
+	'a getter in the default of a nested pattern': [getter, 'let y: i32 = 0; ({ a: { x: y } = new G() } = g);', '{ a?: { x: i32 } }', '{}'],
+	'an inherited getter behind an interface': ['class B { id: i32 = 0; get x(): i32 { v = undefined; return 1; } } class G extends B { z: i32 = 3; } interface I { readonly x: i32; readonly z: i32; }', 'const y = g.x;', 'I', 'new G()'],
+	'a getter inherited through a generic class': ['class B { id: i32 = 0; get x(): i32 { v = undefined; return 1; } } class C<T> extends B { c: T | null = null; } class G extends C<i32> { z: i32 = 3; } interface I { readonly x: i32; readonly z: i32; }', 'const y = g.x;', 'I', 'new G()'],
+	'a getter behind an interface that extends a class': [`${getter} class P { readonly x: i32 = 1; } interface I extends P { }`, 'const y = g.x;', 'I', 'new G()'],
+	'a method run by call()': ['class G { go(): void { } } class D extends G { override go(): void { v = undefined; } }', 'g.go.call(g);', 'G', 'new D()'],
 	'a method behind a union key': ["class G { a(): i32 { return 1; } b(): i32 { v = undefined; return 2; } } function pick(): 'a' | 'b' { return 'b'; }", "const k: 'a' | 'b' = pick(); g[k]();", 'G', 'new G()'],
 	'a function run by call()': ['function lose(): void { v = undefined; }', 'lose.call(undefined);', 'i32', '1'],
 	'a function run by apply()': ['function lose(): void { v = undefined; }', 'lose.apply(undefined, []);', 'i32', '1'],
@@ -199,6 +212,15 @@ const accepted = {
 			function f(g: G, bytes: Uint8Array, pair: [i32, i32]): i32 { let sum = 0; if (v !== undefined) for (let i = 0; i < 2; i++) sum += v + g.list[i]! + bytes[i]! + pair[0]; return sum; }
 			console.log(f(new G(), new Uint8Array(2), [5, 6]), new G()[0], v);`,
 	],
+	'code without a hidden change': [
+		['const pairs: string[][] = [[\'a\', \'b\']];', "let key = '', value = ''; [[key, value]] = pairs; return v + key + value;"], ['const points: { x: i32 }[] = [{ x: 4 }];', 'let x: i32 = 0; [{ x }] = points; return v + x;'],
+		["const sizes = new Map<string, i32>([['a', 4]]);", "let key = '', size: i32 = 0; [[key, size]] = sizes; return v + key + size;"], ["const names = new Set<string[]>([['q']]);", "let name = ''; [[name]] = names; return v + name;"],
+		["class Shape { area(): i32 { return 6; } edge(): i32 { return 10; } } const shape = new Shape(); function pick(): 'area' | 'edge' { return 'edge'; }", 'const size = shape[pick()](); return v + size;'],
+		['const list: i32[] = [7, 8];', 'const step = list[Symbol.iterator]().next(); return step.done ? 0 : v + step.value;'],
+		['class Counter { step: i32 = 4; next(n: i32): i32 { return n + this.step; } } const counter = new Counter();', 'const n = counter.next.call(counter, 2); return v + n;'],
+		['interface Counted<T> { readonly size: i32; item: T; } function counted<T>(item: T): Counted<T> { return { get size(): i32 { v = undefined; return 1; }, item }; } const box = { size: 5, wide: 2 };', "const n = box.size; return v + n + (v > 3 ? counted('a').size : 0);"],
+	].map(([declarations, body]) => `let v: i32 | undefined = 1; ${declarations} function reset(): void { v = undefined; }
+		function f(): i32 | string { if (v !== undefined) { ${body} } return 0; }\nconsole.log(f()); reset(); console.log(f());`),
 	'the number on the left of &&': [
 		`function both(n: i32, s: string): string { const r: string | i32 = n && s; return typeof r === 'string' ? 's' + r.length : 'n' + r; } function real(n: f64, s: string): string { const r = n && s; return typeof r === 'string' ? 's' + r.length : 'n' + r; }
 			function text(n: i32, s: string): string { return 'v' + (n && s) + \`\${n && s}\`; } function other(n: i32, s: string): i32 { const r = (n && s) || 'none'; return r.length; } function list(n: i32, l: i32[]): i32 { const r = n && l; return r ? r.length : -1; }

@@ -1071,13 +1071,7 @@ class TypeFlow {
 		if (ts.isLabeledStatement(node)) { this.statement(node.statement, ctx); return; }
 		if (ts.isClassDeclaration(node)) { if (!hasModifier(node, ts.SyntaxKind.DeclareKeyword)) this.defineClass(node, ctx); return; }
 		if (ts.isEnumDeclaration(node)) { for (const member of node.members) if (member.initializer) this.expression(member.initializer, ctx); return; }
-		if (ts.isExportAssignment(node)) {
-			const value = this.expression(node.expression, ctx);
-			const symbol = this.checker.getExportsOfModule(node.getSourceFile().symbol).find(item => item.name === 'default');
-			if (symbol) this.flow(value, this.variable(this.canonical(symbol)));
-			return;
-		}
-		if (ts.isFunctionDeclaration(node) || ts.isImportDeclaration(node) || ts.isExportDeclaration(node) || ts.isInterfaceDeclaration(node) ||
+		if (ts.isFunctionDeclaration(node) || ts.isImportDeclaration(node) || ts.isExportDeclaration(node) || ts.isExportAssignment(node) || ts.isInterfaceDeclaration(node) ||
 			ts.isTypeAliasDeclaration(node) || ts.isEmptyStatement(node) || ts.isBreakOrContinueStatement(node) || ts.isDebuggerStatement(node) ||
 			(ts.isModuleDeclaration(node) && hasModifier(node, ts.SyntaxKind.DeclareKeyword))) return;
 		this.generic(node, ctx);

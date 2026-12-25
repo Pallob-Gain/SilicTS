@@ -43,7 +43,7 @@ function closedRelay(compiler, fn) {
 			if (target && !target.getSourceFile().isDeclarationFile) {
 				if (ts.isFunctionDeclaration(target) && target.body && !seen.has(target) && captures(target)) return true;
 				if ((ts.isVariableDeclaration(target) || ts.isParameter(target) || ts.isClassDeclaration(target) ||
-					ts.isBindingElement(target) || ts.isEnumDeclaration(target) || ts.isExportAssignment(target)) &&
+					ts.isBindingElement(target) || ts.isEnumDeclaration(target)) &&
 					!ts.findAncestor(target, item => seen.has(item))) return true;
 			}
 		}

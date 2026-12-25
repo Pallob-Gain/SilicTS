@@ -252,6 +252,13 @@ export class SoundTypes {
 	}
 	// A number in storage of the given machine type. The value of an enum
 	// still belongs to that enum, whose name TypeScript keeps.
+	// What a union of number literals stores.
+	literalStorage(value) {
+		const numbers = (value?.kind === 'union' ? value.items : value ? [value] : []).filter(part => part.kind === 'number' || part.kind === 'native');
+		if (!numbers.length || numbers.some(part => (part.literal ?? part.numericMember) === undefined || part.enumeration)) return;
+		const [name, ...others] = new Set(numbers.map(part => part.kind === 'native' ? part.name : undefined));
+		return others.length ? undefined : name ?? this.machine?.literalKind?.(value.type);
+	}
 	stored(part, name) {
 		if (name === 'f64') return { kind: 'number' };
 		const enumeration = part.enumeration ?? (this.machine?.enumWidth?.(part.type) === name ? this.checker.getBaseTypeOfLiteralType(part.type) : undefined);
@@ -916,12 +923,20 @@ export class SoundTypes {
 	}
 	/** Returns undefined for a valid assignment, otherwise an actionable reason. */
 	assignable(source, target, state = new Set(), path = '', fresh = source.fresh ?? false) {
+		// Nothing converts a number inside of a value that exists. The i32 of a 5 is no member of 0.5 | 5, which holds an f32.
+		if (state.size && !fresh && source !== target) {
+			const from = this.literalStorage(source), to = from && this.literalStorage(target);
+			if (to && from !== to) return path + DISJOINT + from + ' cannot become ' + to + '; declare the same type for both values';
+		}
+		return this.member(source, target, state, path, fresh);
+	}
+	member(source, target, state, path, fresh) {
 		if (state.size > 32) return path + 'recursive type relation exceeds the bounded proof limit; simplify the declared type';
 		if (source === target) return undefined;
 		if (source.kind === 'any' || target.kind === 'any') return path + 'any is forbidden; use a concrete type or an explicit union';
 		if (target.kind === 'unknown' || source.kind === 'never') return;
 		if (source.kind === 'union') {
-			for (const part of source.items) { const issue = this.assignable(part, target, new Set(state), path, part.fresh ?? fresh); if (issue) return issue; }
+			for (const part of source.items) { const issue = this.member(part, target, new Set(state), path, part.fresh ?? fresh); if (issue) return issue; }
 			return;
 		}
 		if (target.kind === 'union') {
@@ -932,7 +947,7 @@ export class SoundTypes {
 				source.constraint.items.every(item => item.kind === 'native' || item.kind === 'number') &&
 				!this.assignable(source.constraint, target, new Set(state), path, fresh)) return;
 			if(source.kind==='boolean'&&source.literal===undefined)return this.assignable({kind:'boolean',literal:'true'},target,new Set(state),path,fresh) ?? this.assignable({kind:'boolean',literal:'false'},target,new Set(state),path,fresh);
-			const issues = target.items.map(part => this.assignable(source, part, new Set(state), path, fresh));
+			const issues = target.items.map(part => this.member(source, part, new Set(state), path, fresh));
 			if (issues.some(issue => issue === undefined)) return;
 			if (source.kind === 'array' || source.kind === 'tuple') {
 				const iterable = target.items.findIndex(item => item.symbol?.name === 'Iterable' && this.trustedIntrinsics.has(item.symbol));

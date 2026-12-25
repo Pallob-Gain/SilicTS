@@ -31,28 +31,33 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 type Var = usize;
 type Node = usize;
 type Result<T> = std::result::Result<T, String>;
-/// Holds no object, or a value of a small fixed size, such as a bigint or a
-/// literal of at most `SMALL_TEXT` bytes.
+/// Holds no object and at most `TINY_TEXT` bytes.
 const NONE: Var = 0;
 /// Holds text or another leaf of at most 64 KiB.
 const TEXT: Var = 1;
 /// Holds a leaf without a useful size limit, or a native resource.
 const BYTES: Var = 2;
+/// Holds a bigint or a literal of at most `SMALL_TEXT` bytes.
+const SHORT: Var = 3;
 /// Every value thrown or used as a rejection reason anywhere. The variables
 /// before it are constant.
-const THROWN: Var = 3;
-/// The first nodes are the built-in methods, text and bytes.
-const SHARED: usize = 3;
+const THROWN: Var = 4;
+/// The first nodes are the built-in methods and the leaves.
+const SHARED: usize = 4;
 /// The largest bigint. Every reference to a longer literal counts as text,
 /// because the storage limit charges each of them.
 const SMALL_TEXT: usize = super::bigint::MAX_BYTES;
+/// The name and the value of every field and entry can have this length.
+const TINY_TEXT: usize = 64;
+/// What the storage limit charges for one field or entry at most.
+const SLOT: Kept = Kept { objects: 0, texts: 0, bytes: 3 * crate::values::VALUE_BYTES + 2 * TINY_TEXT };
 const MAX_NODES: usize = 1 << 14;
 const MAX_VARS: usize = 1 << 20;
 /// What the cycles made once can keep besides the objects of single sites: a
 /// sixteenth of the smallest object limit and of the byte limit.
 const OBJECTS: usize = super::async_state::MAX_ASYNC / 16;
 const TEXTS: usize = super::MAX_STRING_STORAGE_BYTES / super::MAX_STRING_BYTES / 16;
-/// The bytes of their fields and entries, with a short literal in each.
+/// The bytes of their fields and entries, with the short literals in them.
 const SLOT_BYTES: usize = super::MAX_STRING_STORAGE_BYTES / 16;
 /// A mount creates one object of each single site. All of them share a quarter
 /// of the object limit.
@@ -75,6 +80,7 @@ enum Kind {
     /// A fresh acyclic tree of objects and arrays, such as parsed JSON.
     Tree,
     Text,
+    Short,
     Bytes,
 }
 
@@ -236,23 +242,23 @@ struct Store {
     at: (usize, usize),
 }
 
-/// What dead cycles can keep: objects of repeated sites, texts, and fields or
-/// entries of any kind.
+/// What dead cycles can keep: objects of repeated sites, texts, and the bytes
+/// of fields and entries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Kept {
     pub objects: usize,
     pub texts: usize,
-    pub slots: usize,
+    pub bytes: usize,
 }
 impl Kept {
     fn plus(self, other: Self) -> Self {
-        Self { objects: self.objects.saturating_add(other.objects), texts: self.texts.saturating_add(other.texts), slots: self.slots.saturating_add(other.slots) }
+        Self { objects: self.objects.saturating_add(other.objects), texts: self.texts.saturating_add(other.texts), bytes: self.bytes.saturating_add(other.bytes) }
     }
     fn max(self, other: Self) -> Self {
-        Self { objects: self.objects.max(other.objects), texts: self.texts.max(other.texts), slots: self.slots.max(other.slots) }
+        Self { objects: self.objects.max(other.objects), texts: self.texts.max(other.texts), bytes: self.bytes.max(other.bytes) }
     }
     fn times(self, count: usize) -> Self {
-        Self { objects: self.objects.saturating_mul(count), texts: self.texts.saturating_mul(count), slots: self.slots.saturating_mul(count) }
+        Self { objects: self.objects.saturating_mul(count), texts: self.texts.saturating_mul(count), bytes: self.bytes.saturating_mul(count) }
     }
 }
 
@@ -303,8 +309,13 @@ struct Proof<'a> {
     stores: Option<Vec<Store>>,
 }
 
-fn long_text(value: &Value) -> bool {
-    matches!(value, Value::String(text) if text.len() > SMALL_TEXT)
+/// The leaf for a literal, by the bytes that each reference to it costs.
+fn literal(value: &Value) -> Var {
+    match value.string_bytes() {
+        0..=TINY_TEXT => NONE,
+        bytes if bytes <= SMALL_TEXT => SHORT,
+        _ => TEXT,
+    }
 }
 
 fn leaf_constant(value: &Value) -> bool {
@@ -403,7 +414,7 @@ impl<'a> Proof<'a> {
             stores: None,
         };
         proof.method = proof.node((usize::MAX, 0, Part::Result), Kind::Method);
-        for (var, kind) in [(TEXT, Kind::Text), (BYTES, Kind::Bytes)] {
+        for (var, kind) in [(TEXT, Kind::Text), (BYTES, Kind::Bytes), (SHORT, Kind::Short)] {
             let node = proof.node((usize::MAX, var, Part::Result), kind);
             proof.sets[var] = Set::of(node);
         }
@@ -430,9 +441,7 @@ impl<'a> Proof<'a> {
         }
         for State { initial, .. } in &package.states {
             let state = proof.var()?;
-            if long_text(initial) {
-                proof.sets[state] = proof.sets[TEXT].clone();
-            }
+            proof.sets[state] = proof.sets[literal(initial)].clone();
             proof.states.push(state);
         }
         let entries = super::external_entries(
@@ -490,7 +499,7 @@ impl<'a> Proof<'a> {
 
     fn name(&mut self, key: &str) -> usize {
         // An index, a computed key and a long key all use the unnamed slot.
-        if key.len() > SMALL_TEXT || key.bytes().next().is_none_or(|first| first.is_ascii_digit()) {
+        if key.len() > TINY_TEXT || key.bytes().next().is_none_or(|first| first.is_ascii_digit()) {
             return ANY;
         }
         let next = self.names.len() + 1;
@@ -517,9 +526,6 @@ impl<'a> Proof<'a> {
     }
 
     fn link(&mut self, node: Node, slot: Slot, value: &Set, fresh: bool) {
-        if value.0.is_empty() {
-            return;
-        }
         let field = match self.slots.get(&(node, slot)) {
             Some(field) => *field,
             None => {
@@ -531,7 +537,7 @@ impl<'a> Proof<'a> {
             }
         };
         self.changed |= self.sets[field].merge(value);
-        if let Some(stores) = self.stores.as_mut().filter(|_| !fresh) {
+        if let Some(stores) = self.stores.as_mut().filter(|_| !fresh && !value.0.is_empty()) {
             stores.push(Store { owner: node, value: value.clone(), at: self.at });
         }
     }
@@ -827,7 +833,7 @@ impl<'a> Proof<'a> {
                 let mut value = self.read(&self.sets[owner], self.slot(place, name));
                 if place == Place::Field {
                     // A part of a leaf, such as the backing of a view.
-                    value.merge(&self.only(&self.sets[owner], |kind| matches!(kind, Kind::Text | Kind::Bytes)));
+                    value.merge(&self.only(&self.sets[owner], |kind| matches!(kind, Kind::Text | Kind::Short | Kind::Bytes)));
                 }
                 self.add(to, &value);
             }
@@ -838,6 +844,11 @@ impl<'a> Proof<'a> {
                     if unnamed(slot) {
                         let entry = (self.at.0, self.at.1, self.effect);
                         self.changed |= self.entries_at.entry(node).or_default().insert(entry);
+                        // An object also owns the text of a computed key.
+                        if let (Name::Var(key), Kind::Object) = (name, self.nodes[node].1) {
+                            let key = self.only(&self.sets[key], |kind| matches!(kind, Kind::Text | Kind::Short));
+                            self.link(node, (Place::Key, ANY), &key, true);
+                        }
                     }
                     self.link(node, slot, &value, fresh);
                 }
@@ -1073,10 +1084,10 @@ impl<'a> Proof<'a> {
                     total.objects, total.texts));
             }
             let singles = owned.iter().filter(|node| *node >= SHARED && single[*node]).count();
-            let bytes = total.slots.saturating_mul(crate::values::VALUE_BYTES + self.short_literal());
-            if singles > SINGLES || bytes > SLOT_BYTES {
+            if singles > SINGLES || total.bytes > SLOT_BYTES {
                 reasons.push(format!(
-                    "cycles made once can keep {singles} objects of single sites and {bytes} bytes of fields and entries, more than {SINGLES} and {SLOT_BYTES}"));
+                    "cycles made once can keep {singles} objects of single sites and {} bytes of fields and entries, more than {SINGLES} and {SLOT_BYTES}",
+                    total.bytes));
             }
         }
         Ok(Report {
@@ -1114,8 +1125,10 @@ impl<'a> Proof<'a> {
             for target in self.sets[*field].iter() {
                 most = most.max(of(target)?);
             }
+            most = most.plus(SLOT);
             match slot.0 {
-                _ if unnamed(*slot) => entry = entry.max(most),
+                // An entry of a table holds a key and a value.
+                _ if unnamed(*slot) => entry = entry.plus(most),
                 // An object has one private value for each brand.
                 Place::Brand if most.objects != 0 => return None,
                 Place::Frame => {
@@ -1125,15 +1138,7 @@ impl<'a> Proof<'a> {
                 _ => total = total.plus(most),
             }
         }
-        let named = self.fields[node].iter().filter(|(slot, _)| !unnamed(*slot)).count();
-        let own = Kept { slots: named + entries, ..Kept::default() };
-        Some(total.plus(entry.times(entries)).plus(own))
-    }
-
-    /// The length of the longest literal that does not count as text.
-    fn short_literal(&self) -> usize {
-        self.package.constants().iter().chain(self.package.states.iter().map(|state| &state.initial))
-            .filter(|value| !long_text(value)).map(Value::string_bytes).max().unwrap_or(0)
+        Some(total.plus(entry.times(entries)))
     }
 
     /// What an object of each site can keep. An object of a single site does
@@ -1146,6 +1151,7 @@ impl<'a> Proof<'a> {
         for node in order.into_iter().chain((0..self.nodes.len()).filter(|node| single[*node])) {
             let size = self.size(node, |target| match self.nodes[target].1 {
                 Kind::Text => Some(Kept { texts: 1, ..Kept::default() }),
+                Kind::Short => Some(Kept { bytes: SMALL_TEXT, ..Kept::default() }),
                 Kind::Bytes => None,
                 _ if single[target] => Some(Kept::default()),
                 _ if repeated[target] == repeated[node] => None,
@@ -1181,7 +1187,7 @@ impl<'a> Proof<'a> {
             Kind::Generator(_) => "a generator",
             Kind::Error => "an error",
             Kind::Tree => "decoded data",
-            Kind::Text | Kind::Bytes => "data",
+            Kind::Text | Kind::Short | Kind::Bytes => "data",
         };
         format!("{kind} from {}", self.place((function, pc)))
     }
@@ -1451,9 +1457,10 @@ impl<'p, 'a> Builder<'p, 'a> {
         Ok(value)
     }
 
-    /// The instruction produces a leaf of at most this size.
+    /// The instruction produces a leaf of at most this size. A number in a
+    /// managed register can be a bigint.
     fn leaf(&mut self, register: usize, size: Var) {
-        let value = self.constant(register, size);
+        let value = self.constant(register, if size == NONE { SHORT } else { size });
         self.current.insert(register, value);
     }
 
@@ -1462,11 +1469,17 @@ impl<'p, 'a> Builder<'p, 'a> {
     }
 
     fn store(&mut self, owner: Var, place: Place, name: Name, value: Var, fresh: bool) {
-        // Another element makes a sequence larger whatever its value is.
-        let named = matches!(name, Name::Slot(name) if !unnamed((place, name)));
-        if value != NONE || !named {
-            self.effect(Effect::Store { owner, place, name, value, fresh });
+        // Another field or element makes an object larger whatever its value is.
+        self.effect(Effect::Store { owner, place, name, value, fresh });
+    }
+
+    /// The slot of a field that an instruction names. Its name costs storage
+    /// in every object, and the proof counts only a short one.
+    fn field(&mut self, key: &str) -> Result<usize> {
+        if key.len() > TINY_TEXT {
+            return self.refuse(format_args!("a field name of {} bytes", key.len()));
         }
+        Ok(self.proof.name(key))
     }
 
     fn put(&mut self, owner: Var, slot: Slot, value: Var, fresh: bool) {
@@ -1654,18 +1667,17 @@ impl<'p, 'a> Builder<'p, 'a> {
         let (a, b, c) = (op.a, op.b, op.c);
         match op.opcode {
             0 => {
-                let key = match self.proof.package.constants().get(b) {
-                    Some(value) if long_text(value) => {
-                        self.leaf(a, TEXT);
-                        return Ok(());
-                    }
-                    Some(Value::String(key)) => Some(self.proof.name(key)),
-                    Some(Value::Symbol(key)) => Some(self.proof.symbol(*key)),
-                    Some(_) => None,
-                    None => return self.refuse(format_args!("a missing constant")),
+                let Some(constant) = self.proof.package.constants().get(b) else {
+                    return self.refuse(format_args!("a missing constant"));
                 };
-                let mut value = NONE;
-                if let Some(key) = key.filter(|key| *key != ANY) {
+                let mut value = literal(constant);
+                // A longer key is a computed one, which costs storage as well.
+                let key = match constant {
+                    Value::String(key) if value == NONE => self.proof.name(key),
+                    Value::Symbol(key) => self.proof.symbol(*key),
+                    _ => ANY,
+                };
+                if key != ANY {
                     value = self.proof.var()?;
                     self.proof.keys.insert(value, key);
                 }
@@ -1840,7 +1852,7 @@ impl<'p, 'a> Builder<'p, 'a> {
                 self.effect(Effect::New { to, kind: Kind::Object });
                 self.put(to, (Place::Prototype, ANY), inputs[0], true);
                 for (name, value) in names.iter().zip(&inputs[1..]) {
-                    let name = self.proof.name(name);
+                    let name = self.field(name)?;
                     self.put(to, (Place::Field, name), *value, true);
                 }
             }
@@ -1848,7 +1860,7 @@ impl<'p, 'a> Builder<'p, 'a> {
                 let Some(Value::String(key)) = self.proof.package.constants().get(c & 0xffff) else {
                     return self.refuse(format_args!("an invalid field name"));
                 };
-                let name = Name::Slot(self.proof.name(key));
+                let name = Name::Slot(self.field(key)?);
                 let owner = self.get(b)?;
                 if op.opcode == 73 {
                     let to = self.set(a)?;

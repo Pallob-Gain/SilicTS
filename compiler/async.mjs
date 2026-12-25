@@ -114,7 +114,7 @@ export class AsyncLanguage {
 			}
 			if (ts.isIdentifier(node)) {
 				const symbol = this.compiler.resolveSymbol(node), declaration = symbol?.valueDeclaration;
-				if (declaration && (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration) || ts.isBindingElement(declaration) || ts.isClassDeclaration(declaration) || ts.isExportAssignment(declaration) || ts.isEnumDeclaration(declaration)) && this.owner(declaration) !== this.owner(node) && !this.inlineCaptures.has(node))
+				if (declaration && (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration) || ts.isBindingElement(declaration) || ts.isClassDeclaration(declaration) || ts.isEnumDeclaration(declaration)) && this.owner(declaration) !== this.owner(node) && !this.inlineCaptures.has(node))
 					this.captured.add(symbol);
 			}
 			ts.forEachChild(node, visit);

@@ -112,16 +112,22 @@ test('the linker map must end its static data where the ELF does', () => {
 });
 
 test('the linker map must have the internal RAM sections of the ELF', () => {
-	const map = '.rtc.text       0x600fe000        0x0\r\n.iram0.text     0x40378404     0xf947\r\n *(.iram0.literal)\r\n' +
-		'.noinit         0x3fc9ab70        0x0\r\n.dram0.bss      0x3fc9ab70      0xa38\r\n.iram0.text_end\r\n                0x40387d4b       0xb5\r\n';
+	const memory = 'Memory Configuration\r\n\r\nName             Origin             Length             Attributes\r\niram0_0_seg      0x40378000         0x00053700         xr\r\n' +
+		'iram0_2_seg      0x42000020         0x007fffe0         xr\r\ndram0_0_seg      0x3fc88000         0x00053700         rw\r\n*default*        0x00000000         0xffffffff\r\n\r\nLinker script and memory map\r\n\r\n';
+	const map = memory + '.rtc.text       0x600fe000        0x0\r\n.iram0.text     0x40378404     0xf947\r\n *(.iram0.literal)\r\n' +
+		'.noinit         0x3fc9ab70        0x0\r\n.dram0.bss      0x3fc9ab70      0xa38\r\n.iram0.text_end\r\n                0x40387d4b       0xb5\r\n .iram0.text.f  0x40378404       0x20 a.o\r\n *fill*         0x40378424        0x4 \r\n';
 	const headers = '\r\nSections:\r\nIdx Name          Size      VMA       LMA       File off  Algn\r\n  0 .rtc.text     00000000  600fe000  600fe000  000c0020  2**0\r\n' +
 		'  6 .iram0.text   0000f947  40378404  40378404  00033404  2**2\r\n                  CONTENTS, ALLOC, LOAD, READONLY, CODE\r\n' +
 		'  9 .noinit       00000000  3fc9ab70  3fc9ab70  00000000  2**0\r\n 10 .dram0.bss    00000a38  3fc9ab70  3fc9ab70  00032b70  2**3\r\n' +
 		' 11 .flash.text   0007c2f8  42000020  42000020  00043020  2**2\r\n 16 .iram0.text_end 000000b5  40387d4b  40387d4b  00042d4b  2**0\r\n';
 	validateFirmwareMapSections(map, headers);
-	const changed = [map.replace('0xf947', '0x1947'), map.replace('0x40387d4b', '0x40387d4c'), map.replace(/^\.dram0.*$/m, ''), map + '.dram0.data 0x3fc97e00 0x10\r\n', ''];
+	validateFirmwareMapSections(map.replace('0x40378000         0x00053700', '0x40374000         0x00057700'), headers);
+	const changed = [map + ' .dram0.bss 0x3fc9ab70 0x10\r\n', map + 'other 0x3fc9b000 0x10\r\n', map + ' other\r\n                0x40387e00 0x10\r\n', map.replace('0xf947', '0x1947'), map.replace('0x40387d4b', '0x40387d4c'), map.replace(/^\.dram0.*$/m, ''), map + '.dram0.data 0x3fc97e00 0x10\r\n'];
 	for (const bad of changed) assert.throws(() => validateFirmwareMapSections(bad, headers), /sections of the firmware ELF/);
-	assert.throws(() => validateFirmwareMapSections('', ''), /sections of the firmware ELF/);
+	assert.throws(() => validateFirmwareMapSections(map, ''), /sections of the firmware ELF/);
+	const other = ['', map.slice(memory.length), map.replace('0x3fc88000         0x00053700', '0x3fc88000         0x0005b700'), map.replace('0x40378000 ', '0x40374000 '), map.replace(/^dram0.*$/m, ''),
+		map.replace('Memory Configuration', 'Memory Configuration\r\nmore_seg         0x3fcdb700         0x00001000         rw')];
+	for (const bad of other) assert.throws(() => validateFirmwareMapSections(bad, headers), /another internal RAM/);
 });
 
 test('flash accounting rejects overlapping or out-of-range upload segments', () => {

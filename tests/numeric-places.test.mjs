@@ -62,11 +62,31 @@ test('a field, a variable and a return can hold a Promise or a number', t => com
 `, ['1.5 3.5', '1.5', '2.5', '9 2', '9 3'], () => {}));
 
 test('a Promise whose number type is unknown beside a number is an error', () => refused(`
-	async function keep<T>(p: { v: Promise<T> }): Promise<T> { return p.v; }
-	async function dl(id: int): Promise<i64> { return id; }
-	async function g(b: boolean) { return String((await (b ? keep({ v: dl(3).catch(() => 9) }) : Date.now() > 0 ? 9 : null)) ?? 7); }
+	async function di(id: int): Promise<int> { return id; }
+	function next(x: int) { return x + 1; }
+	async function g(b: boolean) { return String((await (b ? di(3).then(next, () => 2) : Date.now() > 0 ? 9 : null)) ?? 7); }
 	console.log(await g(false));
-`, /numeric type of this value is not known here/));
+`, /numeric type of this value is not known here|Numeric storage types differ/));
+
+test('then() with a named function or without a first handler delivers the exact number type', async t => {
+	await compareTyped(t, `
+		async function dl(id: int): Promise<i64> { if (id < 0) throw new Error('low'); return id; }
+		async function di(id: int): Promise<int> { return id; }
+		const yes = Date.now() > 0, more = (x: i64) => x + 1;
+		function next(x: int) { return x + 1; }
+		function half(x: int) { return x / 2.0; }
+		function small(x: int) { return x > 5 ? x : undefined; }
+		function show(x: int) { console.log(x / 2.0); }
+		async function g(b: boolean) { return String((await (b ? dl(-3).then(null, () => 9) : yes ? 9 : null)) ?? 7); }
+		console.log(await g(false), await g(true), (await dl(3).then(undefined, () => 9)) + 5000000000);
+		const list = [dl(-3).then(null, () => 9)], held = { p: di(4).then(next) };
+		for await (const x of list) console.log(x + 5000000000);
+		console.log((await held.p) / 2.0, (await di(3).then(next)) / 8.0, (await di(3).then(half)) / 2, (await dl(3).then(more)) + 5000000000);
+		console.log(await di(3).then(small), ((await di(7).then(small)) ?? 1) / 2.0);
+		await di(3).then(show);
+	`, ['9 9 5000000003', '5000000009', '2.5 0.5 0.75 5000000004', 'undefined 3.5', '1.5'], () => {});
+	refused('async function di(): Promise<int> { return 1; } console.log(await di().then(null, () => 0.5));', /One result of this Promise is 'i32' and another one is 'f32'/);
+});
 
 test('a long chain of choices between Promises compiles at once', t => {
 	const chain = Array.from({ length: 24 }, (_, i) => `const p${i + 1} = n === ${i} ? p${i} : p${i};`).join('\n');
@@ -225,4 +245,69 @@ test('a handler with literals fits beside a small number type', async t => {
 	`, ['3 200 203 9'], () => {});
 	for (const value of ['300 : 1', 'n : 1', '0.5 : 1']) refused(`async function level(): Promise<u8> { return 3; } const yes = Date.now() > 0, n = parseInt('5');
 		console.log(await level().catch(() => yes ? ${value}));`, /One result of this Promise is 'u8'/);
+});
+
+test('the result of then() keeps its number type in every place that stores it', t => compareTyped(t, `${load}
+	const next = (k: int) => di(k).then(x => x + 1);
+	function twice(k: int) { const p = di(k).then(x => x * 2); return p; }
+	const list = [di(3).then(x => x + 1), di(5)], held = { p: next(1), q: di(1).then(x => x + 1).finally(() => {}).then(x => x * 3) };
+	for await (const x of list) console.log(x / 8.0);
+	console.log((await held.p) / 8.0, (await held.q) / 8.0, (await [twice(3)][0]!) / 4.0);
+	class Job { p = di(3).then(x => x + 1, () => 0); async half() { return (await this.p) / 8.0; } }
+	console.log(await new Job().half(), (await Promise.all([1, 2].map(k => di(k).then(x => x + 1))))[1]! / 8.0);
+	let p = next(1); p = di(5); const map = new Map([['a', di(1).then(x => x + 1)]]), either = yes ? di(4).then(x => x + 1) : di(3);
+	console.log((await p) / 2.0, (await map.get('a')!) / 8.0, (await either) / 2.0);
+	async function dl(id: int): Promise<i64> { return id; }
+	const large: { v: Promise<i64> } = { v: dl(3).catch(() => 9) };
+	console.log((await large.v) + 5000000000);
+	function run<T>(f: () => Promise<T>): Promise<T> { return f(); }
+	function named() { return di(3).then(x => x + 1); }
+	console.log((await run(named)) / 8.0, (await run(() => di(4).then(x => x + 1))) / 2.0);
+`, ['0.5', '0.625', '0.25 0.75 1.5', '0.5 0.375', '2.5 0.25 2.5', '5000000003', '0.5 2.5'], () => {}));
+
+test('a slot of literals keeps the storage of its own declaration', t => compareTyped(t, `${load}
+	type Level = 0.5 | 5; type Mode = 1 | 2 | 3;
+	interface A { t: 'a'; v: Level } interface B { t: 'b'; v: int } interface C { t: 'c'; v: Mode | null } interface D { t: 'd'; v: u8 }
+	const half = (x: A | B) => x.t === 'a' ? x.v / 2 : x.v / 4.0;
+	console.log(half({ t: 'a', v: 0.5 }), half({ t: 'b', v: 3 }), half({ t: 'a', v: 5 }));
+	const same = (x: C | D) => x.v === 3, text = (x: C | D) => String(x.v);
+	console.log(same({ t: 'c', v: 3 }), same({ t: 'd', v: 9 }), text({ t: 'c', v: null }), text({ t: 'd', v: 200 }));
+	interface Slot<T> { v: T; o?: T }
+	function read<T>(x: Slot<T>): T { return x.o ?? x.v; }
+	const level: Level = yes ? 5 : 0.5;
+	class Box<U> { constructor(public v: U) {} }
+	function apply<U>(f: (k: int) => U, k: int): U { return f(k); }
+	const either = n > 100 ? new Box<Level>(level).v : apply<Level>(k => { if (k > 1) return 5; return 0.5; }, n);
+	console.log(read<Level>({ v: 5 }) / 2, either === level);
+	const p: Promise<Level> = di(3).then(x => 5), q: Promise<Level | null> = di(3).then(x => { if (x > 1) return 5; return null; });
+	console.log((await p) / 2.0, ((await q) ?? 1) / 2.0);
+`, ['0.25 0.75 2.5', 'true false null 200', '2.5 true', '2.5 2.5'], () => {}));
+
+test('a value that can hold two number types has no single type to read', () => {
+	const head = `type Mode = 1 | 3; const yes = Date.now() > 0; const m: Mode[] = [3], l: f64[] = [0.1], s = ['a'];
+		async function pi(id: int): Promise<int> { return id; }
+	`;
+	for (const source of [
+		'function f(a: Mode[] | f64[]) { return a[0]! / 7; } console.log(f(m), f(l));',
+		'function f(a: Mode[] | f64[]) { let t: f64 = 0; for (const x of a) t += x; return t; } console.log(f(m), f(l));',
+		'function f(a: Mode[] | f64[]) { const [x] = a; return x! / 7; } console.log(f(m), f(l));',
+		'function f(a: Mode[] | f64[]) { let x: f64 = 0; [x] = a; return x / 7; } console.log(f(m), f(l));',
+		'function f(a: Set<Mode> | Set<f64>) { for (const x of a) console.log(x / 7); } f(new Set<Mode>([3]));',
+		"function f(a: Map<string, Mode> | Map<string, f64>) { return a.get('a')! / 7; } console.log(f(new Map<string, Mode>([['a', 3]])));",
+		"function f(a: Record<string, Mode> | Record<string, f64>) { return a['a']! / 7; } const q: Record<string, Mode> = { a: 3 }; console.log(f(q));",
+		'async function f(p: Promise<Mode> | Promise<f64>) { return (await p) / 7; } async function q(): Promise<Mode> { return 3; } console.log(await f(q()));',
+		'const a = yes ? m : l; console.log(a[0]! / 7);',
+		"const a = yes ? s.map(x => x === 'a' ? 1 : 3) : l; console.log(a[0]! / 7);",
+		'interface A { v: Mode } interface B { v: f64 } function f(x: A | B) { let v: f64 = 0; ({ v } = x); return v / 7; } console.log(f({ v: 0.5 }));',
+		"interface A { t: 'a'; v: Mode | null } interface B { t: 'b'; v: u8 } function f(x: A | B) { const v = x.v; return v === null ? 0 : v * 2; } console.log(f({ t: 'a', v: 3 }));",
+		'for await (const x of [pi(1), 0.5]) console.log(x * 3);',
+		'const a = [pi(1), 0.5]; for await (const x of a) console.log(x * 3);',
+	]) refused(head + source, /different numeric types|numeric type of (?:an operand|this slot|this value) is not known here|which cannot store it/);
+	// The i32 of a 5 is no value of 0.5 | 5, which holds an f32.
+	for (const source of [
+		'const a: { v: 5 } = { v: 5 }, b: { readonly v: Level } = a; console.log(b.v / 2);',
+		'function f(): 5 { return 5; } const g: () => Level = f; console.log(g() / 2);',
+		'const a: 5[] = [5], g: Iterable<Level> = a; for (const x of g) console.log(x / 2);',
+		'async function f(): Promise<5> { return 5; } const p: Promise<Level> = f(); console.log((await p) / 2);',
+	]) refused('type Level = 0.5 | 5; ' + source, /i32 cannot become f32|Numeric storage types differ|different numeric/);
 });

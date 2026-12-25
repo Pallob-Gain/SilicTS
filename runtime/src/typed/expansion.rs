@@ -653,7 +653,8 @@ impl Plan<'_> {
 
     /// The instruction in front of a loop can leave a result that nothing
     /// reads. The first pass would release it, and every other pass would
-    /// find the register empty. Release it where the loop ends.
+    /// find the register empty. Release it where the loop ends, unless the loop
+    /// never ends or releases other registers there anyway.
     fn release_after(
         &self,
         head: usize,
@@ -673,8 +674,30 @@ impl Plan<'_> {
                 }
             }
         }
+        // One release covers 32 registers.
+        loop {
+            let mut stays = EMPTY;
+            for mask in &dead[head..=end] {
+                for (i, &word) in mask.iter().enumerate() {
+                    for half in [0xffff_ffff, 0xffff_ffff << 32] {
+                        let row = word & self.proof.references[i] & half;
+                        if row & !unread[i] != 0 {
+                            stays[i] |= row;
+                        }
+                    }
+                }
+            }
+            let rest = difference(unread, stays);
+            if rest == unread {
+                break;
+            }
+            unread = rest;
+        }
         // The start of another loop would release it in each pass again.
-        if unread == EMPTY || exits.iter().any(|exit| loops.contains_key(exit)) {
+        if unread == EMPTY
+            || exits.is_empty()
+            || exits.iter().any(|exit| loops.contains_key(exit))
+        {
             return;
         }
         let mut late = EMPTY;
@@ -1182,6 +1205,24 @@ mod tests {
         ]);
         let releases = rows(code, 5, &[1, 3], true);
         assert!(releases.contains(&(5, 1 << 2)), "{releases:?}");
+        // A loop without an end would keep the text for ever.
+        let mut code = looped(op(4, 2, 0, 0), text);
+        code[3] = op(65, 0, 0, 0);
+        code[4] = op(65, 0, 0, 0);
+        let releases = rows(code, 5, &[1, 3], true);
+        assert!(releases.contains(&(5, 1 << 2)), "{releases:?}");
+    }
+
+    #[test]
+    fn a_result_goes_with_another_register_of_the_same_loop() {
+        // Each pass releases the slice of the pass before it, so the text of r2
+        // needs no release of its own.
+        let slice = op(55, 4, 10, 1 << 16);
+        let code = looped(op(4, 2, 0, 0), [op(4, 5, 0, 0), slice]);
+        assert_eq!(rows(code, 6, &[1, 3], true), [(5, 1 << 2 | 1 << 4), (6, 1 << 5)]);
+        // Without the slice it has one, which goes after the loop.
+        let code = looped(op(4, 2, 0, 0), [op(4, 5, 0, 0), op(65, 0, 0, 0)]);
+        assert_eq!(rows(code, 6, &[1, 3], true), [(8, 1 << 2)]);
     }
 
     #[test]

@@ -39,13 +39,29 @@ export function validateFirmwareMapEnd(map, symbols) {
 	if (!end || !mapped || parseInt(end[1], 16) !== parseInt(mapped[1], 16)) throw new Error('Linker map disagrees with the firmware ELF');
 }
 
-/** The figures come from the sections in the map. They must be those of this ELF, as `objdump -h` prints them. */
+// The internal RAM of the ESP32-S3 that a program can link. The larger instruction cache takes 16 KiB from the start of IRAM.
+const DRAM = 'dram0_0_seg 3fc88000 53700', IRAM = ['iram0_0_seg 40374000 57700', 'iram0_0_seg 40378000 53700'];
+const inRam = ({ address }) => address >= 0x3fc88000 && address < 0x3fd00000 || address >= 0x40370000 && address < 0x403e0000;
+
+/** The figures come from the memory table and the sections in the map. The table never changes, and the sections must be those of this ELF, as `objdump -h` prints them. */
 export function validateFirmwareMapSections(map, headers) {
-	const internal = (text, line) => [...text.matchAll(line)].map(({ groups: { name, size, address } }) => ({ name, size: parseInt(size, 16), address: parseInt(address, 16) }))
-		.filter(({ name }) => /^\.(?:[id]ram0\.|noinit$)/.test(name)).sort((a, b) => a.name < b.name ? -1 : 1);
-	const linked = internal(headers, /^\s*\d+\s+(?<name>\.\S+)\s+(?<size>[\da-f]+)\s+(?<address>[\da-f]+)/gim);
-	const mapped = internal(map, /^(?<name>\.\S+)\s+0x(?<address>[\da-f]+)\s+0x(?<size>[\da-f]+)/gim);
-	if (!linked.length || !isDeepStrictEqual(linked, mapped)) throw new Error('Linker map disagrees with the sections of the firmware ELF');
+	const lines = map.split(/\r?\n/), at = title => lines.findIndex(line => line.trim() === title), start = at('Linker script and memory map');
+	const entry = (name, address, size) => ({ name, address: parseInt(address, 16), size: parseInt(size, 16) });
+	const table = lines.slice(at('Memory Configuration') + 1, start).map(line => /^(\S+) +0x([\da-f]+) +0x([\da-f]+)/.exec(line)).filter(Boolean)
+		.map(([, ...item]) => entry(...item)).filter(inRam).map(({ name, address, size }) => [name, address.toString(16), size.toString(16)].join(' ')).sort();
+	if (start < 0 || !IRAM.some(iram => isDeepStrictEqual(table, [DRAM, iram]))) throw new Error('Linker map has another internal RAM than the ESP32-S3');
+	// esp_idf_size reads every line with a name, an address and a size as a section when no file follows. A long name has its own line.
+	const mapped = [];
+	let name = '';
+	for (const line of lines.slice(start + 1)) {
+		if (line.trim() === 'Cross Reference Table') break;
+		const alone = /^\s*(\S*)$/.exec(line), section = /^\s*(\S*) +0x([\da-f]+) +0x([\da-f]+)\s*$/.exec(line);
+		if (section && section[1] !== '*fill*') mapped.push(entry(section[1] || name, section[2], section[3]));
+		if (alone) [, name] = alone; else if (/0x[\da-f]+\s*0x[\da-f]/.test(line)) name = '';
+	}
+	const linked = [...headers.matchAll(/^\s*\d+\s+(\S+)\s+([\da-f]+)\s+([\da-f]+)/gm)].map(([, name, size, address]) => entry(name, address, size));
+	const used = sections => sections.filter(section => section.size && inRam(section)).sort((a, b) => a.address - b.address || (a.name < b.name ? -1 : 1));
+	if (!used(linked).length || !isDeepStrictEqual(used(linked), used(mapped))) throw new Error('Linker map disagrees with the sections of the firmware ELF');
 }
 
 /** The figures in the manifest must be those of the linked image. */

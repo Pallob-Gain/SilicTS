@@ -304,7 +304,7 @@ fn a_cycle_made_once_can_keep_only_a_small_fixed_amount() {
         let mut p = package(code, false);
         p.constants.extend([8192.0, 8193.0].map(Value::Number));
         p.constants.extend((0..20).map(|key| Value::String(format!("k{key}").into())));
-        p.constants.extend([SMALL_TEXT, SMALL_TEXT + 1].map(|length| Value::String("x".repeat(length).into())));
+        p.constants.extend([SMALL_TEXT, SMALL_TEXT + 1, TINY_TEXT].map(|length| Value::String("x".repeat(length).into())));
         p.states.push(State { name: "long".into(), initial: Value::String("x".repeat(SMALL_TEXT + 1).into()) });
         p.collector_report()
     };
@@ -320,6 +320,7 @@ fn a_cycle_made_once_can_keep_only_a_small_fixed_amount() {
         ("the longer of two chains", join(&[&object(8), &[op(37, 7, 8, 0)], &set(1, 7), &object(7), &set(1, 7)]), 2, 0),
         ("text", join(&[&[text], &set(1, 7)]), 0, 1),
         ("a short literal", join(&[&[op(0, 7, KEYS + 20, 0)], &set(1, 7)]), 0, 0),
+        ("a number", join(&[&[op(0, 7, ONE, 0)], &set(1, 7)]), 0, 0),
         ("a long literal", join(&[&[op(0, 7, KEYS + 21, 0)], &set(1, 7)]), 0, 1),
         ("a long literal in two fields", join(&[&[op(0, 7, KEYS + 21, 0)], &set(1, 7), &set(2, 7)]), 0, 2),
         ("a state that starts with a long literal", join(&[&[op(1, 7, 1, 0)], &set(1, 7)]), 0, 1),
@@ -350,6 +351,7 @@ fn a_cycle_made_once_can_keep_only_a_small_fixed_amount() {
         ("decoded data", join(&[&[op(55, 7, 129, window(10, 1))], &set(1, 7)])),
         ("a list of numbers", join(&[&[op(55, 7, 212, 0)], &set(1, 7)])),
         ("private brands", join(&[&object(4), &[op(3, 3, 0, 0), op(0, 5, ONE, 0), op(55, 6, 30, window(3, 3))]])),
+        ("a key of any text", vec![number, op(3, 3, 0, 0), op(3, 4, 10, 0), op(3, 5, 7, 0), op(55, 6, 2, window(3, 3))]),
         ("a slice", join(&[&[op(3, 3, 1, 0), op(0, 4, ONE, 0), op(0, 5, ONE, 0), op(55, 7, 10, window(3, 3))], &set(1, 7)])),
         ("copied keys", join(&[&object(3), &[number, op(3, 4, 7, 0), op(3, 5, 7, 0), op(55, 6, 2, window(3, 3)), op(3, 4, 3, 0),
             op(3, 3, 0, 0), op(55, 6, 17, window(3, 2))]])),
@@ -367,15 +369,26 @@ fn a_cycle_made_once_can_keep_only_a_small_fixed_amount() {
         let refused = fill(limit + 1, &value).reasons;
         assert!(refused.len() == 1 && refused[0].contains(&(limit + 1).to_string()), "{refused:?}");
     }
-    // Code that runs once adds one element with each instruction. A short
-    // literal fits in every one of them.
-    let elements = |count: usize, value: &[Instruction]| report(&vec![join(&[value, &push(7)]); count].concat(), &[]).reasons;
-    let literals = SLOT_BYTES / (crate::values::VALUE_BYTES + SMALL_TEXT);
-    // r0, r1 and r2 are objects of single sites too.
-    for (limit, value) in [(literals - 10, vec![op(0, 7, KEYS + 20, 0)]), (SINGLES - 3, object(7).to_vec())] {
-        assert_eq!(elements(limit, &value), Vec::<String>::new());
-        let refused = elements(limit + 11, &value);
-        assert!(refused.len() == 1 && refused[0].contains("fields and entries"), "{refused:?}");
+    // Code that runs once adds one entry with each instruction. An entry costs
+    // a small amount and the longest literals that are stored there.
+    let once = |count: usize, code: &[Instruction]| report(&code.repeat(count), &[]).reasons;
+    let key = |name| vec![op(0, 7, ONE, 0), op(3, 3, 0, 0), name, op(3, 5, 7, 0), op(55, 6, 2, window(3, 3))];
+    let element = |value| join(&[&[value], &push(7)]);
+    for (name, limit, code) in [
+        ("numbers", SLOT_BYTES / SLOT.bytes, element(op(0, 7, ONE, 0))),
+        ("names", SLOT_BYTES / SLOT.bytes, element(op(0, 7, KEYS + 22, 0))),
+        ("short literals", SLOT_BYTES / (SLOT.bytes + SMALL_TEXT), element(op(0, 7, KEYS + 20, 0))),
+        ("cells", SINGLES, element(op(37, 7, 65535, 0))),
+        ("short keys", SLOT_BYTES / (2 * SLOT.bytes + SMALL_TEXT), key(op(0, 4, KEYS + 20, 0))),
+        ("long keys", TEXTS, key(op(0, 4, KEYS + 21, 0))),
+        ("keys of any text", TEXTS, key(op(55, 4, 36, window(10, 1)))),
+        ("records of short literals", SLOT_BYTES / (20 * (SLOT.bytes + SMALL_TEXT)), join(&[&object(8), &(0..20).flat_map(|name|
+            [op(3, 3, 8, 0), op(0, 4, KEYS + name, 0), op(0, 5, KEYS + 20, 0), op(55, 6, 2, window(3, 3))]).collect::<Vec<_>>(),
+            &push(8)])),
+    ] {
+        assert_eq!(once(limit * 9 / 10, &code), Vec::<String>::new(), "{name}");
+        let refused = once(limit * 11 / 10 + 1, &code);
+        assert!(refused.len() == 1 && refused[0].starts_with("cycles made once can keep"), "{name}: {refused:?}");
     }
 }
 

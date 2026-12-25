@@ -53,7 +53,9 @@ not count toward the 16. There is one of each, and at most 256 of them, a quarte
 of the object limit. A literal of more than 512 bytes counts as a text for each
 field that can hold it, because the storage limit charges every reference. All
 fields and entries together may take at most 256 KiB, a sixteenth of the storage
-limit. Each counts as one value plus the longest shorter literal of the program.
+limit. Each counts as three values, 64 bytes for its name and 64 bytes for a
+short literal. A bigint or a literal of 65 to 512 bytes adds 512 bytes where the
+program stores it. A field name of more than 64 bytes keeps the collector.
 
 The host derives the size from the same graph:
 
