@@ -54,6 +54,16 @@ test('mixed arithmetic reports integer precision before storage, once per source
 		assert.deepEqual(diagnostics('function f(x:i32,y:f32,w:i64,d:f64){const result='+expr+';}'), expected, expr);
 });
 
+test('the bigint of a union gives a number no range and no destination', () => {
+	const cases = [
+		["if(x<0)r='a';if(x>=0)r='b';if(x>300)r='c';", []],
+		["if(typeof x==='bigint'){const l=[x,300];r=String(l.length);}", []],
+		["if(typeof x!=='bigint'&&x>300)r='a';", [[98120, 'x>300']]],
+	];
+	for (const [body, expected] of cases)
+		assert.deepEqual(diagnostics("function f(x:u8|bigint){let r='';"+body+'return r;}'), expected, body);
+});
+
 test('software double promotion follows the destination and suppresses only a redundant precision warning', () => {
 	const mixed = 'function f(y:f32,d:f64){const result:f32=(y+d)*2;}';
 	assert.deepEqual(diagnostics(mixed), [[98115, 'y+d']]);

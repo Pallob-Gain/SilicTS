@@ -7,7 +7,7 @@ import { cast, comparison, contains, equal, hull, join, layout, min, max,
 	refine, singleton, thresholds, widen, width } from './numeric-facts.mjs';
 import { numericDiagnostics } from './numeric-warnings.mjs';
 import { presentType } from './optional-types.mjs';
-import { isBigInt } from './bigint-comparisons.mjs';
+import { includesBigInt } from './bigint-comparisons.mjs';
 
 const arithmetic = new Set(['+', '-', '*', '/', '%', '<<', '>>', '>>>', '|', '&', '^', '**']);
 const comparisons = { '<': '>', '<=': '>=', '>': '<', '>=': '<=', '==': '==', '===': '===', '!=': '!=', '!==': '!==' };
@@ -286,8 +286,8 @@ export function analyzeNumericRanges(sourceFile, options) {
 	}
 	function operation(node, op, left, right, a, b, target) {
 		if (!a || right && !b) return;
-		// x: f64 | bigint keeps the facts of its number type after a test for bigint.
-		if ([left, right].some(item => item && isBigInt(checker.getTypeAtLocation(item)))) {
+		// The facts of x: f64 | bigint cover only its number type.
+		if ([left, right].some(item => item && includesBigInt(checker.getTypeAtLocation(item)))) {
 			if (target) write(target.env, left);
 			return;
 		}

@@ -57,9 +57,45 @@ async function main() {
 }
 main();`, ['7 10 7 10', 'end', '1 10 4.5', '7', '10', '2 1 1.5 1'], () => {}));
 
+test('a choice, a forwarded promise or a helper delivers the number type of its promises', { timeout: 420000 }, t => compareTyped(t, `
+async function load(id: int) { return id > 0 ? 3 : undefined; }
+async function half(id: int) { return id > 0 ? 1.5 : undefined; }
+function get(id: int) { if (id === 0) return Promise.resolve(undefined); return load(id); }
+function again(id: int) { return id > 5 ? get(id) : get(id - 1); }
+async function chosen(id: int) { return id > 0 ? load(id) : 7; }
+async function retry<T>(f: () => Promise<T>) { return await f(); }
+const arrow = async (b: boolean) => b ? 3 : 4;
+async function main(id: int, b: boolean) {
+	const v = await (id !== 0 ? load(id) : undefined), w = await (b && half(id)), x = await (id > 9 ? load(id) : 5);
+	console.log((v ?? 5) / 2, w === false ? 'no' : (w ?? 5) / 2, (x ?? 9) / 2);
+	console.log(((await get(id)) ?? 5) / 2, ((await again(id)) ?? 5) / 2, ((await chosen(id)) ?? 9) / 2);
+	const l = await Promise.all([1, 0].map(load)), m = await Promise.all([1, 0].map(half));
+	console.log((l[0] ?? 5) / 2, (l[1] ?? 5) / 2, (m[0] ?? 5) / 2, (m[1] ?? 5) / 2);
+	const r = await retry(async () => 5), q = await retry(async () => b ? 1 : undefined), h = await retry(async () => b ? 0.5 : undefined);
+	console.log(r / 2, (q ?? 9) / 2, (h ?? 9) / 2);
+	let sum = 0, real = 0.5; sum += await arrow(b); sum += await arrow(!b); real += await arrow(b);
+	console.log(sum / 2, real, (await arrow(b)) / 2);
+}
+main(1, true).then(() => main(0, false));`, ['1 0.75 2', '1 2 1', '1 2 0.75 2.5', '2 0 0.25', '3 3.5 1',
+	'2 no 2', '2 2 3', '1 2 0.75 2.5', '2 4 4.5', '3 4.5 2'], () => {}));
+
 test('promises with different number types cannot take the place of each other', () => {
 	const pair = `async function g(b: boolean) { return b ? 3 : undefined; } async function h(b: boolean) { return b ? undefined : 4.5; }`;
-	for (const use of ['const r = await (b ? g(b) : h(b));', 'const p = b ? g(b) : h(b); const r = await p;', 'const r = await either(b);'])
+	const same = /These Promises deliver different numeric types\. Declare the same result type/;
+	for (const [use, message = same] of [['const r = await (b ? g(b) : h(b));'], ['const p = b ? g(b) : h(b); const r = await p;'], ['const r = await either(b);'],
+		['const p = none() ?? h(b); const r = await p;'], ['const p = b && g(b) || h(b); const r = await p;'],
+		['const r = await mixed(b);', /This Promise delivers 'i32', but the function returns 'f32'\. Return the awaited value/]])
 		assert.throws(() => compile(`${pair} function either(b: boolean) { if (b) return g(b); return h(b); }
-async function main(b: boolean) { ${use} console.log((r ?? 5) / 2); } main(true);`), /number|numeric type of this value is not known here/, use);
+function none(): undefined | ReturnType<typeof g> { return undefined; }
+${use.includes('mixed') ? 'async function whole(b: boolean) { return b ? 3 : 4; } async function mixed(b: boolean) { if (b) return whole(b); return 0.5; }' : ''}
+async function main(b: boolean) { ${use} console.log((r ? r : 5) / 2); } main(true);`), message, use);
+	// The awaited value converts.
+	compile('async function whole(b: boolean) { return b ? 3 : 4; } async function mixed(b: boolean) { if (b) return await whole(b); return 0.5; } mixed(true);');
+});
+
+// Chains such as function f2(b) { return b ? f1(b) : f1(!b); } visit each function once.
+test('the time to compile functions that forward promises grows with their number', { timeout: 60000 }, () => {
+	compile(`async function f0(b: boolean) { return b ? 3 : undefined; }
+${Array.from({ length: 40 }, (_, i) => `function f${i + 1}(b: boolean) { return b ? f${i}(b) : f${i}(!b); }`).join('\n')}
+async function main() { console.log((await f40(true)) ?? 5); } main();`);
 });

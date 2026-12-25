@@ -213,6 +213,10 @@ export class SoundTypes {
 				const inferred = this.expression(declaration.initializer, this.ownerBindings(description, declaration));
 				if (this.containsNative(inferred)) value = inferred;
 			}
+		} else if (declaration && !declaration.type && ts.isPropertyDeclaration(declaration)) {
+			// The constructor gives this field its type.
+			const width = this.machine?.bindings.get(declaration), parts = value.kind === 'union' ? value.items : [value];
+			if (width && width !== 'f64') value = this.union(parts.map(part => part.kind === 'number' ? this.stored(part, width) : part));
 		}
 		return { value,
 			readonly: getter ? !setter : declarations.some(readonly) || !!((symbol.links?.checkFlags ?? symbol.checkFlags) & ts.CheckFlags.Readonly), getter: !!getter,

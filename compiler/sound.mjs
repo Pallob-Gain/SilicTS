@@ -831,7 +831,10 @@ class SoundValidator {
 	}
 	checkArrow(node) {
 		const expected = this.expectedReturn(node);
-		if (hasModifier(node, ts.SyntaxKind.AsyncKeyword)) this.checkThenable(node.body, 'async return');
+		if (hasModifier(node, ts.SyntaxKind.AsyncKeyword)) {
+			this.checkThenable(node.body, 'async return');
+			if (!node.type && !this.checker.getContextualType(node)) return;
+		}
 		if (expected && expected.kind !== 'void') { const value=this.types.expression(node.body), issue=this.types.assignable(hasModifier(node,ts.SyntaxKind.AsyncKeyword)?this.types.promiseValue(value):value,expected); if(issue)this.error(node.body,SOUND_CODES.assignment,'Arrow return: '+issue); }
 	}
 	checkTypeArguments(node) {

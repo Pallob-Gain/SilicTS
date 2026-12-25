@@ -398,7 +398,9 @@ export class NumericEmission {
 			if (mode === 'tryFrom') this.foldedAttempts.set(node, folded ? 'numeric' : 'absent');
 			return folded ? load(fn, node, this.kind(to), folded.value) : fn.compiler.libraryLanguage.undefined(fn, node);
 		}
-		return this.coerce(fn, node, fn.expression(arg), this.report.kinds.get(arg), to, mode);
+		// The kind of x: f64 | bigint names only the number type of x.
+		const from = includesBigInt(fn.compiler.checker.getTypeAtLocation(arg)) ? undefined : this.report.kinds.get(arg);
+		return this.coerce(fn, node, fn.expression(arg), from, to, mode);
 	}
 
 	equality(fn, node, op, left, right) {

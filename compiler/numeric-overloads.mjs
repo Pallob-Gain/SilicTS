@@ -1,5 +1,6 @@
 // SilicTS numeric type arguments for an already resolved call. Project license not selected.
 import ts from 'typescript';
+import { isBigInt } from './bigint-comparisons.mjs';
 import { numericReturns } from './numeric-assignment.mjs';
 import { freshWidths, isFraction, isMixed, openValue, projectedArgument } from './numeric-constructors.mjs';
 import { commonType, constantType, isFloat } from './numeric-rules.mjs';
@@ -379,7 +380,8 @@ export function resolveNumericSignature(node, signature, tools) {
 	}
 	const pending = [];
 	for (const [paramType, slot] of slots) {
-		const { fixed, explicit, values } = slot;
+		// After a test for bigint, x: i32 | bigint gives T no number type.
+		const { fixed, explicit } = slot, values = slot.values.filter(value => !isBigInt(checker.getTypeAtLocation(value)));
 		if (slot.param.constraint && !fixed) {
 			for (const value of explicit ? [explicit] : values) {
 				const type = checker.getTypeAtLocation(value);

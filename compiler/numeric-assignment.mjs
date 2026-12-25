@@ -295,8 +295,8 @@ function expressionRules(validator, options) {
 			const value = infer(source.arguments[0]);
 			return value && (typeof value === 'string' ? value : constantType(value));
 		}
-		function inferredCall(expr, decl = checker.getResolvedSignature(expr)?.declaration) {
-			if (!decl?.body || decl.type || decl.asteriskToken || decl.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword))
+		function inferredCall(expr, decl = checker.getResolvedSignature(expr)?.declaration, isAwaited = false) {
+			if (!decl?.body || decl.type || decl.asteriskToken || isAwaited !== !!decl.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword))
 				return;
 			if (!numericResult(checker.getTypeAtLocation(expr), types)) return;
 			if (decl.flags & ts.NodeFlags.JavaScriptFile) return 'f64';
@@ -361,6 +361,9 @@ function expressionRules(validator, options) {
 						numericResult(checker.getTypeAtLocation(operand.arguments[0]), types))
 						return infer(operand.arguments[0]);
 					if (numericResult(checker.getTypeAtLocation(operand), types)) return infer(operand);
+					// The await delivers what the async function returns.
+					const result = ts.isCallExpression(operand) && inferredCall(expr, checker.getResolvedSignature(operand)?.declaration, true);
+					if (result) return result;
 				}
 				// A nullable native slot (e.g. pop or Map.get) contributes
 				// its actual width when present. Join the fallback by the same

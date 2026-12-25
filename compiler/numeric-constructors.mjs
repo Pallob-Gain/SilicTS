@@ -202,7 +202,7 @@ export function freshWidths(value, widths, tools, path = []) {
 	const type = checker.getNonNullableType(checker.getTypeAtLocation(value));
 	const followed = follows?.(value);
 	if (followed === false) return true;
-	// After a test for bigint, x: f64 | bigint still gives f64 to a literal beside it.
+	// After a test for bigint, x: f64 | bigint gives no number type to a literal beside it.
 	if (checker.isTypeAssignableTo(type, checker.getNumberType())) { if (path.length || tools.mixed) add(path, term(value)); }
 	else if (type.flags & (ts.TypeFlags.Object | ts.TypeFlags.Union)) {
 		sources?.push(value);
