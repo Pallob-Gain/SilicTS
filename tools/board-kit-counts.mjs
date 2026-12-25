@@ -4,7 +4,8 @@ import { decodeOutput } from './protocol.mjs';
 // The host test checks these exact boundaries against the interpreter.
 // UVM40 reads rooted fields directly and forwards scalar arguments.
 // Check startup and resumed frames independently, including the final report.
-export const accountingCounts = { main: [98971], extended: [246103, 254], async: [26, 6538] };
+// A loop with an await has one jump in front of it.
+export const accountingCounts = { main: [98971], extended: [246104, 254], async: [27, 6540] };
 
 export function accountingJobs() {
 	return Object.keys(accountingCounts).map(entry => {

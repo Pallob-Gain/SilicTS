@@ -137,7 +137,7 @@ test('scalar async steps retain one checkpoint, one counter update and one reduc
 	for (const name of ['consume', 'reverse']) {
 		const body = code(name);
 		const start = body.findIndex(i => i.op === OP.POLL);
-		const back = body.findIndex(i => i.op === OP.JUMP && i.c === start);
+		const back = body.findIndex((i, pc) => pc > start && i.op === OP.JUMP && i.c === start);
 		assert.ok(start > 0 && start < back);
 		const loop = body.slice(start, back);
 		const [guard, update, fold] = loop.filter(i => i.op === OP.PRIMITIVE);

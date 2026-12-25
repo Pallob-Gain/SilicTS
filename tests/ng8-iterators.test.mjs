@@ -85,7 +85,7 @@ test('the varying producer reaches the scalar await without loading a cell or in
 	const source = readFileSync(new URL('../examples/benchmark/async-controls.ts', import.meta.url), 'utf8');
 	const code = instructions(source, 'vary');
 	const top = code.findIndex(i => i.op === OP.POLL);
-	const back = code.findIndex(i => i.op === OP.JUMP && i.c === top);
+	const back = code.findIndex((i, pc) => pc > top && i.op === OP.JUMP && i.c === top);
 	const call = code.findIndex(i => i.op === OP.ASYNC_CALL);
 	assert.ok(top >= 0 && top < call && call < back);
 	const cold = code.findIndex(i => i.op === OP.CELL);
