@@ -131,6 +131,12 @@ const rejected = {
 		`function f(k: i32): i32 { let x: string | i32 = 'a', s = 0; for (let i = 0; i < 2; i++) { s += x.length; try { if (i < k) continue; } finally { x = 3; } x = 'b'; } return s; }\nconsole.log(f(4));`,
 	],
 	'an alias as the target of a loop': [`class B { v: i32 | undefined = 1; } const a = new B(), b = a; function f(): i32 { if (a.v !== undefined) { for (b.v of [2, undefined]) {} return a.v + 1; } return 0; }\nconsole.log(f());`],
+	'a getter of a subclass behind this or a type parameter': [
+		`let v: i32 | undefined = 1; class B { get 0(): i32 { return 1; } run(): string { if (v !== undefined) { const y = this[0]; return String(v + 1); } return ''; } }
+			class D extends B { tag: i32 = 0; override get 0(): i32 { v = undefined; return 1; } } console.log(new D().run());`,
+		`let v: i32 | undefined = 1; class B { a: i32 = 0; get x(): i32 { return 1; } } class D extends B { tag: i32 = 0; override get x(): i32 { v = undefined; return 1; } }
+			function f<T extends B>(g: T): string { if (v !== undefined) { const y = g.x; return String(v + 1); } return ''; } console.log(f<B>(new D()));`,
+	],
 };
 // The result of `&&` with a number on the left can be this number.
 const numbers = [
@@ -158,6 +164,13 @@ const hidden = {
 	'a getter with a number behind an interface': ['interface I { readonly 0: i32; } class G implements I { get 0(): i32 { v = undefined; return 1; } }', 'const y = g[0];', 'I', 'new G()'],
 	'a getter with a number read by a pattern': ['class G { get 0(): i32 { v = undefined; return 1; } }', 'const { 0: y } = g;', 'G', 'new G()'],
 	'a setter with a number as its name': ['class G { set 0(y: i32) { v = undefined; } }', 'g[0] = 3;', 'G', 'new G()'],
+	'a getter of a class expression': ['interface I { readonly x: i32; } const G = class { get x(): i32 { v = undefined; return 1; } };', 'const y = g.x;', 'I', 'new G()'],
+	'a getter behind a generic interface': ['interface I<T> { readonly x: T; } function make<T>(t: T): I<T> { return { get x(): T { v = undefined; return t; } }; }', 'const y = g.x;', 'I<i32>', 'make<i32>(1)'],
+	'a static getter behind an interface': ['interface I { readonly 0: i32; } class G { a: i32 = 0; static get 0(): i32 { v = undefined; return 1; } }', 'const y = g[0];', 'I', 'G'],
+	'a getter read by a nested pattern': [getter, 'let y: i32 = 0; ({ a: { x: y } } = g);', '{ a: G }', '{ a: new G() }'],
+	'a method behind a union key': ["class G { a(): i32 { return 1; } b(): i32 { v = undefined; return 2; } } function pick(): 'a' | 'b' { return 'b'; }", "const k: 'a' | 'b' = pick(); g[k]();", 'G', 'new G()'],
+	'a function run by call()': ['function lose(): void { v = undefined; }', 'lose.call(undefined);', 'i32', '1'],
+	'a function run by apply()': ['function lose(): void { v = undefined; }', 'lose.apply(undefined, []);', 'i32', '1'],
 	'a spread': [generator, 'const l = [...g];', 'Generator<i32>', 'make()'],
 	'a list pattern': [generator, 'const [l] = g;', 'Generator<i32>', 'make()'],
 	'a new set': [generator, 'const l = new Set<i32>(g);', 'Generator<i32>', 'make()'],

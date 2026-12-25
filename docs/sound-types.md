@@ -160,7 +160,9 @@ its clauses do not name every declared type.
 
 Only code that can write the value counts. A call can reach a write through
 other functions, a getter or setter, an iterator, a constructor, a decorator or a
-callback. A call of an unknown function, `await` and `yield` can reach every
+callback. `f.call()` and `f.apply()` run `f`. A read through an interface, a base
+class or a type parameter can run the getter of every class that fits. A call of
+an unknown function, `await` and `yield` can reach every
 write in the program. Fields are told apart by name. A field that nothing writes
 after construction keeps its type, and so do names in a `const` pattern.
 

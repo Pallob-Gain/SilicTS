@@ -56,7 +56,7 @@ mod symbols;
 pub(super) const MAX_CONTAINERS: usize = 1024;
 pub(super) const MAX_ITEMS: usize = 65536;
 const MAX_PROTOTYPES: usize = 64;
-const VALUE_BYTES: usize = std::mem::size_of::<Value>();
+pub(super) const VALUE_BYTES: usize = std::mem::size_of::<Value>();
 /// Growths decided from the storage bound before an exact rescan. The bound
 /// never understates, and a bound near the pressure threshold is refreshed at
 /// once. This is only a net for a growth that no one declared, which debug

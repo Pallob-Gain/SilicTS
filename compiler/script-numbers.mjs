@@ -364,7 +364,7 @@ function replaceChild(parent, node, next) {
 	}
 }
 
-function project(file, { reads, shadows, fields, fieldTypes, literals, types: counted, steps, uses, errors, misfits }) {
+function project(file, { reads, shadows, fields, fieldTypes, literals, types: counted, steps, uses, errors, misfits }, names) {
 	problems.set(file, []);
 	const types = ts.createSourceFile('cast.ts', [...new Set([...reads.values(), ...shadows.values(), ...fieldTypes.values(), ...literals.values()])].filter(Boolean)
 		.map(text => 'type _ = ' + text + ';').join('\n'), ts.ScriptTarget.Latest, false);
@@ -404,11 +404,10 @@ function project(file, { reads, shadows, fields, fieldTypes, literals, types: co
 		counters.add(decl);
 	}
 	const identifier = (text, range, parent) => place(F.createIdentifier(text), parent, range, file);
-	const nodes = [], names = new Set();
+	const nodes = [];
 	(function visit(node) {
 		ts.forEachChild(node, visit);
 		nodes.push(node);
-		if (ts.isIdentifier(node)) names.add(node.text);
 	})(file);
 	for (const node of nodes) {
 		if (ts.isVariableDeclaration(node) && counted.has(key(node))) countIn(node);
@@ -475,6 +474,7 @@ function project(file, { reads, shadows, fields, fieldTypes, literals, types: co
 		let hidden;
 		// The module can already use such a name for another variable.
 		do hidden = name.text + '$' + count++; while (names.has(hidden));
+		names.add(hidden);
 		let root = node;
 		while (ts.isBindingElement(root)) root = root.parent.parent;
 		const tags = ts.isParameter(node) ? ts.getJSDocParameterTags(node) : [];
@@ -537,6 +537,12 @@ function project(file, { reads, shadows, fields, fieldTypes, literals, types: co
 export function scriptProgram(program, options, host) {
 	const files = program.getSourceFiles().filter(isScript).map(file => file.fileName);
 	if (!files.length) return program;
+	// An exported pattern also exports the names that its projection adds.
+	const names = new Set();
+	for (const file of program.getSourceFiles()) if (!file.isDeclarationFile) (function visit(node) {
+		if (ts.isIdentifier(node)) names.add(node.text);
+		ts.forEachChild(node, visit);
+	})(file);
 	const parts = ['reads', 'shadows', 'fields', 'fieldTypes', 'uses', 'errors', 'types', 'steps'];
 	const plans = new Map(files.map(file => [file, Object.fromEntries([...parts, 'literals', 'misfits'].map(part => [part, new Map()]))]));
 	// A round without a new plan returns the program. Every other round adds
@@ -555,9 +561,9 @@ export function scriptProgram(program, options, host) {
 			if (add('literals')) for (const plan of plans.values()) for (const part of parts) plan[part].clear();
 			else if (!add('misfits')) return program;
 		}
-		const previous = program;
+		const previous = program, taken = new Set(names);
 		program = ts.createProgram(program.getRootFileNames(), options, { ...host,
-			getSourceFile: (name, ...rest) => plans.has(name) ? project(host.getSourceFile(name, ...rest), plans.get(name))
+			getSourceFile: (name, ...rest) => plans.has(name) ? project(host.getSourceFile(name, ...rest), plans.get(name), taken)
 				: previous.getSourceFile(name) ?? host.getSourceFile(name, ...rest),
 		}, previous);
 	}

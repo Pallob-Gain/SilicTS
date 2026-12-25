@@ -329,12 +329,12 @@ fn a_cycle_made_once_can_keep_only_a_small_fixed_amount() {
     ];
     for (name, turn, objects, texts) in fixed {
         let report = report(&[], &turn);
-        assert_eq!((report.reasons, report.kept), (vec![], Kept { objects, texts }), "{name}");
+        assert_eq!((report.reasons, report.kept.objects, report.kept.texts), (vec![], objects, texts), "{name}");
     }
     // Each instruction outside the loop adds one element.
     let push = |value| [op(3, 3, 1, 0), op(3, 4, value, 0), op(55, 6, 6, window(3, 2))];
     let twice = report(&join(&[&push(0), &object(7), &push(7)]), &[]);
-    assert_eq!((twice.reasons, twice.kept), (vec![], Kept::default()));
+    assert_eq!((twice.reasons, twice.kept.objects, twice.kept.texts), (vec![], 0, 0));
     let number = op(0, 7, ONE, 0);
     let unlimited: Vec<(&str, Vec<Instruction>)> = vec![
         ("elements", join(&[&object(7), &push(7)])),
@@ -361,11 +361,21 @@ fn a_cycle_made_once_can_keep_only_a_small_fixed_amount() {
     }
     // Each named field keeps one object or text.
     let fill = |count: usize, value: &[Instruction]| report(&[], &(1..=count).flat_map(|key| join(&[value, &set(key, 7)])).collect::<Vec<_>>());
-    for (limit, value) in [(KEPT.objects, object(7).to_vec()), (KEPT.texts, vec![text])] {
+    for (limit, value) in [(OBJECTS, object(7).to_vec()), (TEXTS, vec![text])] {
         let accepted = fill(limit, &value);
         assert_eq!((accepted.reasons.len(), accepted.kept.objects + accepted.kept.texts), (0, limit));
         let refused = fill(limit + 1, &value).reasons;
         assert!(refused.len() == 1 && refused[0].contains(&(limit + 1).to_string()), "{refused:?}");
+    }
+    // Code that runs once adds one element with each instruction. A short
+    // literal fits in every one of them.
+    let elements = |count: usize, value: &[Instruction]| report(&vec![join(&[value, &push(7)]); count].concat(), &[]).reasons;
+    let literals = SLOT_BYTES / (crate::values::VALUE_BYTES + SMALL_TEXT);
+    // r0, r1 and r2 are objects of single sites too.
+    for (limit, value) in [(literals - 10, vec![op(0, 7, KEYS + 20, 0)]), (SINGLES - 3, object(7).to_vec())] {
+        assert_eq!(elements(limit, &value), Vec::<String>::new());
+        let refused = elements(limit + 11, &value);
+        assert!(refused.len() == 1 && refused[0].contains("fields and entries"), "{refused:?}");
     }
 }
 

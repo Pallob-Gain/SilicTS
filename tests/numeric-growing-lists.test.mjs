@@ -92,3 +92,24 @@ test('a list of constants with different types needs a declared type', () => {
 	// Text and equality need no number type.
 	compileSource(`${fill} console.log(list.join(), list.length, list.includes(2.5));`, { fileName: 'lists.ts' });
 });
+
+test('a list made by map() takes the type of its callback beside a list of this type', async t => {
+	await compareTyped(t, `
+		function run(l: i32[], n: i32): i32 { const a = n > 1 ? l.map(x => x + n) : l; a.push(2147483647); return a.length + a[0] + a[a.length - 1] / 2; }
+		console.log(run([1, 2, 3], 4), run([1, 2, 3], 0));
+		function size(l: i32[]): i32 { return l.length + l[0]; }
+		function cut(l: i32[], n: i32): i32 { return size(l.map(x => x + n).slice(0, 2)); }
+		console.log(cut([1, 2, 3], 4));
+		const l: u8[] = [250, 7], pair = [l.map(x => u8((x + 10) & 255)), l], m = new Map([[1, l.map(x => u8(x / 2))], [2, l]]);
+		console.log(pair[0][1], pair[1][0], m.get(1)![0], m.get(2)![0]);
+		const c = l.map((x): u8 => x), d = c.length > 1 ? c.map(x => x / 2.0) : [0.5];
+		console.log(d[0], d.map(x => x * 2)[1]);
+		function pick(l: f32[]) { return l.length > 1 ? l.map(x => x * 0.5) : l; }
+		console.log(pick([0.5, 0.25])[0], pick([0.5])[0]);
+		function twice(l: i32[], k: i32) { let r = l; for (let i = 0; i < k; i++) r = r.map(x => x * 2); return r; }
+		console.log(twice([1, 2], 3).join());
+		function above(l: i32[]) { return l.length > 1 ? l.map(x => x + 1).filter(x => x > 1) : l; }
+		console.log(above([3, 9, 4]).join(), above([1]).join());
+	`, ['1073741832 1073741828', '7', '17 250 125 250', '125 7', '0.25 0.5', '8,16', '4,10,5 1'], () => {});
+	refused('function f(l: i32[], b: boolean) { return b ? l.map(x => x * 0.5) : l; } console.log(f([1, 2], true).join(), f([1], false).join());', /An existing array cannot change its numeric element type/);
+});

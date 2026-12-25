@@ -1,7 +1,7 @@
 // SilicTS build-time memory accounting regressions. Project license not selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { firmwareSizeReport, formatFirmwareSizeReport, staticInternalUsage, validateFirmwareMapEnd, validateFirmwareStaticInternal } from '../tools/firmware-size.mjs';
+import { firmwareSizeReport, formatFirmwareSizeReport, staticInternalUsage, validateFirmwareMapEnd, validateFirmwareMapSections, validateFirmwareStaticInternal } from '../tools/firmware-size.mjs';
 
 function sample() {
 	return {
@@ -109,6 +109,19 @@ test('the linker map must end its static data where the ELF does', () => {
 	validateFirmwareMapEnd(map, '40387c00 A _iram_end\r\n3fc9b3a8 A _heap_low_start\r\n');
 	for (const [bad, symbols] of [[map, '3fc9b3b0 A _heap_low_start'], [map, ''], ['', '3fc9b3a8 A _heap_low_start']])
 		assert.throws(() => validateFirmwareMapEnd(bad, symbols), /Linker map disagrees/);
+});
+
+test('the linker map must have the internal RAM sections of the ELF', () => {
+	const map = '.rtc.text       0x600fe000        0x0\r\n.iram0.text     0x40378404     0xf947\r\n *(.iram0.literal)\r\n' +
+		'.noinit         0x3fc9ab70        0x0\r\n.dram0.bss      0x3fc9ab70      0xa38\r\n.iram0.text_end\r\n                0x40387d4b       0xb5\r\n';
+	const headers = '\r\nSections:\r\nIdx Name          Size      VMA       LMA       File off  Algn\r\n  0 .rtc.text     00000000  600fe000  600fe000  000c0020  2**0\r\n' +
+		'  6 .iram0.text   0000f947  40378404  40378404  00033404  2**2\r\n                  CONTENTS, ALLOC, LOAD, READONLY, CODE\r\n' +
+		'  9 .noinit       00000000  3fc9ab70  3fc9ab70  00000000  2**0\r\n 10 .dram0.bss    00000a38  3fc9ab70  3fc9ab70  00032b70  2**3\r\n' +
+		' 11 .flash.text   0007c2f8  42000020  42000020  00043020  2**2\r\n 16 .iram0.text_end 000000b5  40387d4b  40387d4b  00042d4b  2**0\r\n';
+	validateFirmwareMapSections(map, headers);
+	const changed = [map.replace('0xf947', '0x1947'), map.replace('0x40387d4b', '0x40387d4c'), map.replace(/^\.dram0.*$/m, ''), map + '.dram0.data 0x3fc97e00 0x10\r\n', ''];
+	for (const bad of changed) assert.throws(() => validateFirmwareMapSections(bad, headers), /sections of the firmware ELF/);
+	assert.throws(() => validateFirmwareMapSections('', ''), /sections of the firmware ELF/);
 });
 
 test('flash accounting rejects overlapping or out-of-range upload segments', () => {

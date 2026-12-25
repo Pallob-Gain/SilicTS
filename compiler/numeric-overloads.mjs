@@ -241,7 +241,7 @@ export function resolveNumericSignature(node, signature, tools) {
 	const slots = new Map(), exact = new Map(), inferred = checker.getTypeArgumentsForResolvedSignature(signature);
 	for (const [i, param] of decl.typeParameters.entries()) {
 		const explicit = node.typeArguments?.[i];
-		const fixed = explicit && annotated(checker.getTypeFromTypeNode(explicit));
+		const fixed = explicit && (annotated(checker.getTypeFromTypeNode(explicit)) ?? tools.literalKind(checker.getTypeFromTypeNode(explicit)));
 		// T of an int | Item[] is that union, not the width of its number.
 		slots.set(checker.getTypeAtLocation(param.name), { param, index: i, explicit, fixed, values: [], contextual: [], mixed: isMixed(inferred?.[i], checker) });
 	}
@@ -321,6 +321,9 @@ export function resolveNumericSignature(node, signature, tools) {
 		}
 	}
 
+	// number or number | i32, which hide the machine type.
+	const shows = item => (item = nonNull(item)).flags === ts.TypeFlags.Number || item.isUnion() && item.types.some(part => part.flags === ts.TypeFlags.Number);
+	const promiseSlot = item => builtins?.isType(item, 'Promise') ? slots.get(checker.getTypeArguments(item)[0]) : undefined;
 	for (const [i, arg] of args.entries()) {
 		const p = parameters[Math.min(i, parameters.length - 1)];
 		if (!p?.type) continue;
@@ -337,8 +340,16 @@ export function resolveNumericSignature(node, signature, tools) {
 				tools.projectedMember(arg, 'awaited') ?? annotated(checker.getTypeArguments(actual)[0]), arg, type);
 			else slot.values.push(arg);
 		} else if (direct) direct.values.push(arg);
+		// TypeScript shows Promise<number> for the i32 of load().then(x => x + 1).
+		else if (!owned && promiseSlot(type) && builtins.isType(actual, 'Promise') && shows(checker.getTypeArguments(actual)[0]) && tools.awaited(arg))
+			fix(promiseSlot(type), tools.awaited(arg), arg, type);
 		else {
 			const fn = ts.skipParentheses(arg);
+			const passes = !owned && (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) && !fn.type && type.getCallSignatures().length === 1 && promiseSlot(nonNull(type.getCallSignatures()[0].getReturnType()));
+			if (passes) {
+				const given = checker.getSignatureFromDeclaration(fn).getReturnType();
+				if (builtins.isType(given, 'Promise') && shows(checker.getTypeArguments(given)[0])) fix(passes, tools.returns(fn), arg, type);
+			}
 			if (ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) {
 				const callbacks = type.getCallSignatures();
 				if (callbacks.length === 1) {
@@ -375,7 +386,7 @@ export function resolveNumericSignature(node, signature, tools) {
 		slot.named = !slot.explicit && enumWidth(inferred?.[slot.index]) === kind;
 		if (slot.mixed) slot.width = kind;
 		else exact.set(paramType, kind);
-		if (resolve) result.awaited = kind;
+		if (resolve && (!slot.explicit || annotated(checker.getTypeFromTypeNode(slot.explicit))) || !owned && returned && promiseSlot(returned) === slot) result.awaited = kind;
 		if (owned && ts.isFunctionDeclaration(decl) && decl.name?.text === 'state') result.state = kind;
 	}
 	const pending = [];

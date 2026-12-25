@@ -660,7 +660,12 @@ export class SoundTypes {
 			// Only the numbers of E | undefined take the type that the callbacks store. TypeScript shows never for a handler without a result.
 			const shown = result.args[0] ?? {}, leaves = item => item.kind === 'union' ? item.items.flatMap(leaves) : item.kind === 'never' ? [] : [item];
 			const isNumber = item => item.kind === 'number' || item.kind === 'native', items = leaves(shown);
-			result = { ...result, args: [items.some(isNumber) ? this.union(items.map(item => isNumber(item) ? this.stored(item, settled) : item)) : this.stored(shown, settled)] };
+			// Each member of 1 | 3 stays a member beside its stored type.
+			const own = item => {
+				const member = item.literal ?? item.numericMember;
+				return { ...this.stored(item, settled), ...member !== undefined && { numericMember: member } };
+			};
+			result = { ...result, args: [items.some(isNumber) ? this.union(items.map(item => isNumber(item) ? own(item) : item)) : own(shown)] };
 		}
 		// A step of an optional chain only runs on a present receiver.
 		if (result.kind === 'union' && isChainReceiver(node))

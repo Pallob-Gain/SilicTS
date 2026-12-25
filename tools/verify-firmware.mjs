@@ -25,7 +25,7 @@ import { validateFirmwareFeatures, validateFirmwareOwnerJobs, validateFirmwareEn
 import { validateAudioDecoderManifest, validateAudioDecoderSymbols } from './firmware-audio-decoders.mjs';
 import { validateVideoDecoderManifest, validateVideoDecoderSymbols } from './firmware-video.mjs';
 import { validateFirmwareWidgets, validateFirmwareWidgetSymbols } from './firmware-widgets.mjs';
-import { readEspIdfSize, staticInternalUsage, validateFirmwareMapEnd, validateFirmwareStaticInternal } from './firmware-size.mjs';
+import { readEspIdfSize, staticInternalUsage, validateFirmwareMapEnd, validateFirmwareMapSections, validateFirmwareStaticInternal } from './firmware-size.mjs';
 import { asyncHotDumpArgs, asyncHotPlacement, asyncHotRecord, checkAsyncHotReserve } from './firmware-async-iram.mjs';
 import { validateFirmwareDriverSymbols, validateFirmwarePeripheralSymbols, validateFirmwareIoSymbols } from './firmware-symbols.mjs';
 import { firmwareStorage } from './firmware-storage.mjs';
@@ -291,7 +291,9 @@ export async function verifyFirmware(directory,tools) {
 	const objdump=join(dirname(tools.gcc),basename(tools.gcc).replace(/gcc(\.exe)?$/,'objdump$1'));
 	// Measure the static internal RAM again. Do not trust the recorded figures.
 	const mapFile=await assertFirmwareOutputPath(directory,join(directory,'build/uvm_firmware.map'));
-	validateFirmwareMapEnd(await readFile(mapFile,'utf8'),symbols);
+	const linkerMap=await readFile(mapFile,'utf8');
+	validateFirmwareMapEnd(linkerMap,symbols);
+	validateFirmwareMapSections(linkerMap,run(objdump,['-h',join(directory,'firmware.elf')],tools.env));
 	const staticInternal=staticInternalUsage(readEspIdfSize({python:tools.python,env:tools.env,mapFile}));
 	validateFirmwareStaticInternal(manifest.sizeReport,staticInternal);
 	const hot=manifest.asyncHotPath;

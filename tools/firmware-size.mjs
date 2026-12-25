@@ -39,6 +39,15 @@ export function validateFirmwareMapEnd(map, symbols) {
 	if (!end || !mapped || parseInt(end[1], 16) !== parseInt(mapped[1], 16)) throw new Error('Linker map disagrees with the firmware ELF');
 }
 
+/** The figures come from the sections in the map. They must be those of this ELF, as `objdump -h` prints them. */
+export function validateFirmwareMapSections(map, headers) {
+	const internal = (text, line) => [...text.matchAll(line)].map(({ groups: { name, size, address } }) => ({ name, size: parseInt(size, 16), address: parseInt(address, 16) }))
+		.filter(({ name }) => /^\.(?:[id]ram0\.|noinit$)/.test(name)).sort((a, b) => a.name < b.name ? -1 : 1);
+	const linked = internal(headers, /^\s*\d+\s+(?<name>\.\S+)\s+(?<size>[\da-f]+)\s+(?<address>[\da-f]+)/gim);
+	const mapped = internal(map, /^(?<name>\.\S+)\s+0x(?<address>[\da-f]+)\s+0x(?<size>[\da-f]+)/gim);
+	if (!linked.length || !isDeepStrictEqual(linked, mapped)) throw new Error('Linker map disagrees with the sections of the firmware ELF');
+}
+
 /** The figures in the manifest must be those of the linked image. */
 export function validateFirmwareStaticInternal(report, measured) {
 	const { source, capacityBasis, ...recorded } = report?.ram?.staticInternal ?? {};

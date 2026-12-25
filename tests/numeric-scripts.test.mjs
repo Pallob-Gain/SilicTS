@@ -608,6 +608,17 @@ test('a new name for a JavaScript variable never hides a variable of the module'
 		const n$3 = 20, n$4 = 40;` },
 }, ['11103.5 28 84'], () => {}));
 
+test('a new name for a JavaScript variable is new in every module of the program', t => compareTyped(t, {
+	source: "import { n, up, down } from './all.js'; import { bump, k, k$0 } from './two.js'; console.log(n, up(), down()); console.log(k, k$0, bump(), k, k$0);",
+	files: {
+		'a.js': '/** @type {{ n: int }} */ const o = { n: 4 }; export let { n } = o; export function up() { n += 0.5; return n; }',
+		'c.js': '/** @type {{ n: int }} */ const o = { n: 7 }; export let { n } = o; export function down() { n -= 0.5; return n; }',
+		'all.js': "export * from './a.js'; export * from './c.js'; export const n = 1;",
+		'd.js': '/** @type {{ k: int }} */ const o = { k: 4 }; export let { k } = o; export function bump() { k += 0.5; return k; }',
+		'e.js': 'export const k$0 = 5;', 'two.js': "export * from './d.js'; export * from './e.js';",
+	},
+}, ['1 4.5 6.5', '4 5 4.5 4.5 5'], () => {}));
+
 test('a JavaScript loop over bytes reads them with a native index', t => compareTyped(t, {
 	source: "import { f } from './sum.js'; console.log(String(f(new Uint8Array([9, 250, 3]))));",
 	files: { 'sum.js': '/** @param {Uint8Array} b */ export function f(b) { let t = 0; for (let i = 0, n = b.length; i < n; i++) t = (t + b[i]) | 0; return t; }' },

@@ -308,7 +308,8 @@ does not fit in internal RAM.
 requires internal RAM and fails if the group does not fit. `firmware.json`
 records the placement, size and a code fingerprint in `asyncHotPath`, and
 `verify-firmware` measures them again. It also measures the static internal RAM
-from the linker map and compares it with `firmware.json`.
+from the linker map and compares it with `firmware.json`. The map must have the
+same internal RAM sections, addresses and sizes as `firmware.elf`.
 
 ```powershell
 node tools/silicts.mjs firmware out/app.uvm -o out/app-flash --performance-profile speed --async-hot-path flash

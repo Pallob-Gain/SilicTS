@@ -50,8 +50,13 @@ const MAX_NODES: usize = 1 << 14;
 const MAX_VARS: usize = 1 << 20;
 /// What the cycles made once can keep besides the objects of single sites: a
 /// sixteenth of the smallest object limit and of the byte limit.
-const KEPT: Kept = Kept { objects: super::async_state::MAX_ASYNC / 16,
-    texts: super::MAX_STRING_STORAGE_BYTES / super::MAX_STRING_BYTES / 16 };
+const OBJECTS: usize = super::async_state::MAX_ASYNC / 16;
+const TEXTS: usize = super::MAX_STRING_STORAGE_BYTES / super::MAX_STRING_BYTES / 16;
+/// The bytes of their fields and entries, with a short literal in each.
+const SLOT_BYTES: usize = super::MAX_STRING_STORAGE_BYTES / 16;
+/// A mount creates one object of each single site. All of them share a quarter
+/// of the object limit.
+const SINGLES: usize = crate::values::MAX_CONTAINERS / 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -231,21 +236,23 @@ struct Store {
     at: (usize, usize),
 }
 
-/// What dead cycles can keep: objects of repeated sites, and texts.
+/// What dead cycles can keep: objects of repeated sites, texts, and fields or
+/// entries of any kind.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Kept {
     pub objects: usize,
     pub texts: usize,
+    pub slots: usize,
 }
 impl Kept {
     fn plus(self, other: Self) -> Self {
-        Self { objects: self.objects.saturating_add(other.objects), texts: self.texts.saturating_add(other.texts) }
+        Self { objects: self.objects.saturating_add(other.objects), texts: self.texts.saturating_add(other.texts), slots: self.slots.saturating_add(other.slots) }
     }
     fn max(self, other: Self) -> Self {
-        Self { objects: self.objects.max(other.objects), texts: self.texts.max(other.texts) }
+        Self { objects: self.objects.max(other.objects), texts: self.texts.max(other.texts), slots: self.slots.max(other.slots) }
     }
     fn times(self, count: usize) -> Self {
-        Self { objects: self.objects.saturating_mul(count), texts: self.texts.saturating_mul(count) }
+        Self { objects: self.objects.saturating_mul(count), texts: self.texts.saturating_mul(count), slots: self.slots.saturating_mul(count) }
     }
 }
 
@@ -1060,10 +1067,16 @@ impl<'a> Proof<'a> {
             for node in owned.iter().filter(|node| single[*node]) {
                 total = total.plus(kept[node].unwrap_or_default());
             }
-            if total.objects > KEPT.objects || total.texts > KEPT.texts {
+            if total.objects > OBJECTS || total.texts > TEXTS {
                 reasons.push(format!(
-                    "cycles made once can keep {} objects from repeated sites and {} texts, more than {} and {}",
-                    total.objects, total.texts, KEPT.objects, KEPT.texts));
+                    "cycles made once can keep {} objects from repeated sites and {} texts, more than {OBJECTS} and {TEXTS}",
+                    total.objects, total.texts));
+            }
+            let singles = owned.iter().filter(|node| *node >= SHARED && single[*node]).count();
+            let bytes = total.slots.saturating_mul(crate::values::VALUE_BYTES + self.short_literal());
+            if singles > SINGLES || bytes > SLOT_BYTES {
+                reasons.push(format!(
+                    "cycles made once can keep {singles} objects of single sites and {bytes} bytes of fields and entries, more than {SINGLES} and {SLOT_BYTES}"));
             }
         }
         Ok(Report {
@@ -1112,7 +1125,15 @@ impl<'a> Proof<'a> {
                 _ => total = total.plus(most),
             }
         }
-        Some(total.plus(entry.times(entries)))
+        let named = self.fields[node].iter().filter(|(slot, _)| !unnamed(*slot)).count();
+        let own = Kept { slots: named + entries, ..Kept::default() };
+        Some(total.plus(entry.times(entries)).plus(own))
+    }
+
+    /// The length of the longest literal that does not count as text.
+    fn short_literal(&self) -> usize {
+        self.package.constants().iter().chain(self.package.states.iter().map(|state| &state.initial))
+            .filter(|value| !long_text(value)).map(Value::string_bytes).max().unwrap_or(0)
     }
 
     /// What an object of each site can keep. An object of a single site does
@@ -1124,13 +1145,13 @@ impl<'a> Proof<'a> {
         order.sort_by_key(|node| repeated[*node]);
         for node in order.into_iter().chain((0..self.nodes.len()).filter(|node| single[*node])) {
             let size = self.size(node, |target| match self.nodes[target].1 {
-                Kind::Text => Some(Kept { objects: 0, texts: 1 }),
+                Kind::Text => Some(Kept { texts: 1, ..Kept::default() }),
                 Kind::Bytes => None,
                 _ if single[target] => Some(Kept::default()),
                 _ if repeated[target] == repeated[node] => None,
                 _ => kept[target],
             });
-            kept[node] = size.map(|size| size.plus(Kept { objects: usize::from(!single[node]), texts: 0 }));
+            kept[node] = size.map(|size| size.plus(Kept { objects: usize::from(!single[node]), ..Kept::default() }));
         }
         kept
     }

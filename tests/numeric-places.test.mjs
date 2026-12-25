@@ -62,9 +62,9 @@ test('a field, a variable and a return can hold a Promise or a number', t => com
 `, ['1.5 3.5', '1.5', '2.5', '9 2', '9 3'], () => {}));
 
 test('a Promise whose number type is unknown beside a number is an error', () => refused(`
-	async function keep<T>(p: Promise<T>): Promise<T> { return p; }
+	async function keep<T>(p: { v: Promise<T> }): Promise<T> { return p.v; }
 	async function dl(id: int): Promise<i64> { return id; }
-	async function g(b: boolean) { return String((await (b ? keep(dl(3).catch(() => 9)) : Date.now() > 0 ? 9 : null)) ?? 7); }
+	async function g(b: boolean) { return String((await (b ? keep({ v: dl(3).catch(() => 9) }) : Date.now() > 0 ? 9 : null)) ?? 7); }
 	console.log(await g(false));
 `, /numeric type of this value is not known here/));
 
@@ -151,3 +151,78 @@ for (const [name, members, last] of [['whole numbers', 'First = 1, Last = 2', 'E
 	`, end = { 'whole numbers': 2, fractions: 2.5, 'one member': 1 }[name];
 	test(`a handler delivers a value of an enum with ${name}`, t => compareTyped(t, source, [`1 ${end} undefined a ${end} 1 1,1,${end}`], () => {}));
 }
+
+test('a union of literals has one number type wherever a value can be missing', t => compareTyped(t, `
+	type Level = 0.5 | 5; type Big = 1 | 4000000000; type Mode = 1 | 2 | 3;
+	interface R { n: Level | null }
+	const x: R = { n: null }, m = new Map<string, Level>([['a', 5]]), yes = Date.now() > 0;
+	const n: Level | null = yes ? null : 5, { n: own }: R = { n: 5 };
+	function f(x: Level | null) { return (x ?? 0.5) / 2; }
+	console.log(x.n ?? m.get('a')!, (n ?? m.get('a')!) > 2, f(5), f(null), (own ?? 0.5) / 2);
+	const big = new Map<string, Big | null>([['a', 4000000000], ['b', null]]), slot: [Level | null, int] = [5, 3];
+	console.log((big.get('a') ?? 1) + 1, (big.get('b') ?? 1) + 1, (slot[0] ?? 0.5) / 2);
+	function* levels(): Generator<Level, void, undefined> { yield 5; yield 0.5; }
+	for (const x of levels()) console.log(x / 2);
+	type Msg = { t: 'gain'; v: Level } | { t: 'off' };
+	function gain(m: Msg) { return m.t === 'gain' ? m.v / 2 : 0; }
+	function id<T>(x: T): T { return x; }
+	const mode: Mode = id<Mode>(3);
+	class Store { private m = new Map<string, Level>(); put(k: string, v: Level) { this.m.set(k, v); } get(k: string) { return this.m.get(k) ?? 0.5; } }
+	const s = new Store(); s.put('a', 5);
+	console.log(gain({ t: 'gain', v: 5 }), gain({ t: 'off' }), mode, s.get('a'), s.get('b'));
+`, ['5 true 2.5 0.25 2.5', '4000000001 2 2.5', '2.5', '0.25', '2.5 0 3 5 0.5'], () => {}));
+
+test('a handler delivers a member of a union of literals', t => compareTyped(t, `
+	type Mode = 1 | 2 | 3;
+	async function load(id: int): Promise<int> { return id; }
+	async function mode(id: int): Promise<Mode> { return id > 2 ? 3 : 1; }
+	function half(m: Mode) { return m / 2.0; }
+	const open: Promise<Mode | undefined> = mode(1).then(x => x === 1 ? undefined : x);
+	console.log(half(await load(3).then(v => v > 2 ? 3 : 1)), await open);
+	const [a, b] = await Promise.all([mode(3).then(x => x), load(4)]);
+	console.log(a / 2.0, b);
+	for await (const m of [mode(3).then(x => x), mode(1)]) console.log(half(m));
+`, ['1.5 undefined', '1.5 4', '1.5', '0.5'], () => {}));
+
+test('a missing element of a filtered list takes the type of the list', t => compareTyped(t, `
+	const list: f64[] = [1.5, 3, 0.1];
+	const [c = 5] = list.filter(x => x === 7), [a, b] = list.filter(x => x === 3 || x === 0.1);
+	const q = [1, 2].map(r => list.find(x => x === 7) ?? 5);
+	console.log(c / 2, a! / 3, b! / 3, q[1]! / 2);
+`, [`2.5 1 ${0.1 / 3} 2.5`], () => {}));
+
+test('a field of several classes has the type that all of them store', async t => {
+	await compareTyped(t, `
+		class A { v; constructor(k: int) { this.v = k; } } class B { v; constructor(k: int) { this.v = k; } }
+		interface C { kind: 'c'; v: 1 | 2 | 3 } interface D { kind: 'd'; v: 1 | 2 | 3 }
+		class E { v = 'q'; } class F { v = 3; } class G { v = 0.5; }
+		function f(x: A | B) { return x.v / 2.0; }
+		function g(x: C | D) { return x.v / 2.0; }
+		function h(x: E | F) { const y = x.v; return typeof y === 'string' ? y : String(y / 2.0); }
+		function text(x: F | G) { return String(x.v) + JSON.stringify(x.v) + x.v; }
+		console.log(f(new A(3)), f(new B(5)), g({ kind: 'c', v: 3 }), g({ kind: 'd', v: 1 }), h(new E()), h(new F()), text(new F()), text(new G()));
+	`, ['1.5 2.5 1.5 0.5 q 1.5 333 0.50.50.5'], () => {});
+	refused('class F { v = 3; } class G { v = 0.5; } function f(x: F | G) { return x.v * 2; } console.log(f(new F()), f(new G()));', /numeric type of an operand is not known here/);
+});
+
+test('a Promise keeps its number type through a generic function, race() and any()', t => compareTyped(t, `
+	async function load(id: int): Promise<int> { if (id < 0) throw new Error('no'); return id; }
+	async function keep<T>(p: Promise<T>): Promise<T> { return p; }
+	const yes = Date.now() > 0;
+	console.log((await keep(load(3).then(v => v + 1))) / 2.0, String(await (yes ? keep(load(-3).catch(() => 5)) : 7)));
+	async function f(b: boolean) { if (b) return keep(load(3).then(v => v + 1)); return 7; }
+	async function first(k: int) { return k > 1 ? Promise.race([load(k), load(1)]) : 5; }
+	const race: Promise<int> = Promise.race([load(3), load(1)]), any: Promise<int> = Promise.any([load(-3), load(5)]);
+	console.log((await f(true)) / 2.0, (await f(false)) / 2.0, await first(3), await first(1), (await race) / 2.0, (await any) / 2.0);
+`, ['2 5', '2 3.5 3 5 1.5 2.5'], () => {}));
+
+test('a handler with literals fits beside a small number type', async t => {
+	await compareTyped(t, `
+		async function level(id: int): Promise<u8> { if (id > 3) throw new Error('no'); return 3; }
+		const yes = Date.now() > 0;
+		const a = await level(3).catch(() => yes ? 200 : 1), b = await level(4).catch(() => yes ? 200 : 1);
+		console.log(a, b, a + b, await level(5).catch(() => { if (!yes) return 7; return yes ? (a > 1 ? 9 : 8) : 1; }));
+	`, ['3 200 203 9'], () => {});
+	for (const value of ['300 : 1', 'n : 1', '0.5 : 1']) refused(`async function level(): Promise<u8> { return 3; } const yes = Date.now() > 0, n = parseInt('5');
+		console.log(await level().catch(() => yes ? ${value}));`, /One result of this Promise is 'u8'/);
+});
