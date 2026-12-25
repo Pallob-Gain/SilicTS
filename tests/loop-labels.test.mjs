@@ -38,7 +38,27 @@ let s: int = 0; LABEL for (const x of odd(9)) { if (x === 5) continue NAME; s +=
 	const steps = { [Symbol.iterator]() { let i: int = 0; return { next() { i++; return i < n ? { done: false as const, value: i } : { done: true as const, value: undefined }; } }; } };
 	LABEL for (const x of steps) { if (x === 5) continue NAME; s += x; } return s; }
 console.log(f(9));`,
-	]) assert.ok(compile(source.replaceAll('LABEL', 'outer: again:').replaceAll('NAME', 'outer')).equals(compile(source.replaceAll('LABEL', '').replaceAll(' NAME', ''))), source);
+		`function run(mode: string, n: int): int {
+	let s: int = 0;
+	for (let i: int = 0; i < n; i++) {
+		s += i;
+		LABEL switch (mode) { case 'alpha': s += 1; break NAME; case 'beta': s += 2; break NAME; case 'gamma': s ^= 3; break NAME; default: s += 5; }
+	}
+	return s;
+}
+for (const mode of ['alpha', 'beta', 'gamma', 'other']) console.log(run(mode, 100));`,
+		`function f(n: int, l: int[]): int {
+	let s: int = 0;
+	kind: switch (n) {
+		case 0:
+			try { s += l[0]!; if (s > 5) break NAME; for (const x of l) if (x === s) break kind; s += l[2]!; }
+			finally { s = (s * 3 + n) & 255; }
+			s += 1000;
+	}
+	return s;
+}
+console.log(f(0, [1, 2, 3]), f(0, [6, 2, 3]));`.replace('NAME', 'NAMEkind'),
+	]) assert.ok(compile(source.replaceAll('LABEL', 'outer: again:').replaceAll('NAMEkind', 'kind').replaceAll('NAME', 'outer')).equals(compile(source.replaceAll('LABEL', '').replaceAll(' NAMEkind', '').replaceAll(' NAME', ''))), source);
 	for (const [labelled, plain] of [
 		['outer: for (const x of b) { if (x === 9) continue outer; if (x > 90) break outer; s += x; }', 'for (const x of b) { if (x === 9) continue; if (x > 90) break; s += x; }'],
 		['unused: for (const x of b) s += x;', 'for (const x of b) s += x;'],

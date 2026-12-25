@@ -28,6 +28,8 @@ function caseText(compiler, node, depth = 0) {
 	return compiler.enumLanguage.constantValue(node, true)?.value;
 }
 
+const unlabelled = node => ts.isLabeledStatement(node) ? unlabelled(node.statement) : node;
+
 function shortKey(text) {
 	return typeof text === 'string' && text.isWellFormed() && Buffer.byteLength(text) <= 127;
 }
@@ -263,8 +265,8 @@ export class ControlFlowLanguage {
 	loopSwitch(fn, loop) {
 		if (!this.compiler.sdk || fn.pure ||
 			fn.generator || fn.fixedRegisters) return;
-		const body = loop.statement;
-		const node = ts.isBlock(body) ? body.statements.find(ts.isSwitchStatement) : body;
+		const body = unlabelled(loop.statement);
+		const node = ts.isBlock(body) ? body.statements.map(unlabelled).find(ts.isSwitchStatement) : body;
 		if (!node || !ts.isSwitchStatement(node) || !ts.isIdentifier(node.expression)) return;
 		if (fn.stringChoices?.has(node)) return;
 		const local = fn.local(node.expression);
@@ -359,7 +361,8 @@ export class ControlFlowLanguage {
 			}
 			otherwise=fn.emit(OP.JUMP);
 		}
-		const scope={kind:'switch',finalizerDepth:fn.finalizers.length,breaks:[]};fn.loops.push(scope);
+		// break and break label leave for one place, so a finally block sees one way out.
+		const scope={...this.loopScope(fn,node),kind:'switch'};fn.loops.push(scope);
 		for(const clause of clauses){
 			for(const target of targets)if(target.clause===clause)fn.patch(target.jump);
 			if(clause===defaultClause && otherwise!==undefined)fn.patch(otherwise);
