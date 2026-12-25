@@ -126,9 +126,14 @@ impl Function {
         while let Some(pc) = work.pop_front() {
             queued[pc] = false;
             let op = &self.code[pc];
+            let across = (op.opcode == 42).then(|| through::<false>(self, pc, &proof.before));
             for (edge, next) in successors(self, pc).into_iter().enumerate() {
                 let Some(next) = next else { continue };
                 let mut after = difference(owned[pc], definitions(self, pc, edge));
+                if let Some(live) = across.filter(|_| edge == 0) {
+                    // The await itself empties every other register.
+                    after = std::array::from_fn(|i| after[i] & live[i]);
+                }
                 if edge == 0 && (fresh(op) || matches!(op.opcode, 3 | 69)
                     && owned[pc][op.b / 64] & (1 << (op.b % 64)) != 0
                     && proof.before[next][op.b / 64] & (1 << (op.b % 64)) == 0)

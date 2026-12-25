@@ -114,8 +114,11 @@ fn release_before_loops(f: &Function, proof: &Proof, masks: &mut [Registers]) ->
         for pc in 0..count {
             let Some(left) = held_at[pc].filter(|_| !cyclic[pc] && f.code[pc].opcode != 42) else { continue };
             for next in normal(f, pc).into_iter().flatten().filter(|&next| cyclic[next] && waits[component[next]]) {
+                // An expanded method in the loop would release what a register
+                // still holds from here in every pass, before it is replaced.
+                let replaced = if f.expanded { EMPTY } else { written[component[next]] };
                 let kept = union(proof.before[pc], definitions(f, pc, 0));
-                let dead = difference(left, union(union(kept, masks[pc]), written[component[next]]));
+                let dead = difference(left, union(union(kept, masks[pc]), replaced));
                 if let Some((at, dead)) = entry(f, proof, &all, pc, dead) {
                     added[at] = union(added[at], dead);
                 }
