@@ -45,7 +45,7 @@ export function machineExpressions(validator, declarations, options) {
 	const inferredCallbackResults = new WeakMap(), exactCalls = new Map(), structuredCalls = new Set();
 	// The write solver asks for widths before the declarations below run.
 	// Keep every value that a width rule can read above the solver.
-	let asserted, concealed;
+	let asserted, concealed, stored;
 	const resolving = new Set(), rowKinds = new Map(), projected = new Map();
 	// Callbacks whose result type comes only from an integer constant. A
 	// fraction that they return is a floating write to that constant's slot.
@@ -775,7 +775,7 @@ export function machineExpressions(validator, declarations, options) {
 		const received = receivedMember(decl);
 		if (received) return received;
 		if (ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent) &&
-			ts.isForOfStatement(decl.parent.parent)) return annotated(typeAt(decl.name));
+			ts.isForOfStatement(decl.parent.parent)) return isOpenList(decl.parent.parent.expression) ? undefined : annotated(typeAt(decl.name));
 		if (decl.initializer) {
 			// A variable without a number has no width. The walk visits its initializer once.
 			if (ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) && widthless(typeAt(decl.name))) return;
@@ -784,7 +784,8 @@ export function machineExpressions(validator, declarations, options) {
 			return kind;
 		}
 		// The m of on(m => ...) can have a declared type such as 1 | 5.
-		if (ts.isParameter(decl)) return annotated(typeAt(decl.name)) ?? literalKind(typeAt(decl.name));
+		if (ts.isParameter(decl)) return isOpenItem(decl) ? undefined :
+			annotated(typeAt(decl.name)) ?? literalKind(typeAt(decl.name));
 		if (ts.isPropertyDeclaration(decl)) return constructedField(decl);
 	}
 	// The constructor gives class A { size; } the type of the field. Every
@@ -1309,6 +1310,65 @@ export function machineExpressions(validator, declarations, options) {
 		const lists = type.types.filter(item => checker.isTupleType(item) || indexType(item) && !(item.flags & ts.TypeFlags.StringLike));
 		return lists.length === 1 ? lists[0] : type;
 	}
+	// The values that push and unshift store in a list declared by [] alone.
+	// TypeScript gives it their types, but shows number for literals and for
+	// arithmetic on them. Another store, or a use for which TypeScript finds
+	// no type, hides what the list holds.
+	function storedValues(decl) {
+		if (!decl || !ts.isVariableDeclaration(decl) || decl.type || js(decl) || !decl.initializer) return;
+		const list = unwrap(decl.initializer);
+		if (!ts.isArrayLiteralExpression(list) || list.elements.length) return;
+		if (!stored) {
+			stored = new Map();
+			for (const file of validator.files) (function visit(node) {
+				const own = ts.isIdentifier(node) && !ts.isVariableDeclaration(node.parent) && symbolOf(node)?.valueDeclaration;
+				if (own && ts.isVariableDeclaration(own)) {
+					let at = node;
+					while (ts.isParenthesizedExpression(at.parent)) at = at.parent;
+					const member = ts.isPropertyAccessExpression(at.parent) && at.parent.expression === at && at.parent.name.text;
+					const call = ['push', 'unshift'].includes(member) && ts.isCallExpression(at.parent.parent) && at.parent.parent;
+					if (!stored.has(own)) stored.set(own, []);
+					if (call && call.expression === at.parent) stored.get(own).push(...call.arguments);
+					// TypeScript shows any[] at list.length, which reads no element.
+					else if (member !== 'length' && (ts.isAssignmentTarget(at) || indexType(typeAt(node))?.flags & ts.TypeFlags.Any)) stored.get(own).closed = true;
+				}
+				ts.forEachChild(node, visit);
+			})(file);
+		}
+		const values = stored.get(decl);
+		return values?.closed ? [] : values;
+	}
+	function grownElement(decl, values) {
+		if (!arrayKinds.has(decl)) {
+			arrayKinds.set(decl, undefined);
+			const terms = values.filter(value => holdsNumber(typeAt(value)) || types.nativeKind(checker.getNonNullableType(typeAt(value)))).map(term);
+			if (terms.length && terms.every(Boolean)) arrayKinds.set(decl, joinWidths(terms, pointer));
+			// A later round of the inference can know the values.
+			else { arrayKinds.delete(decl); return; }
+		}
+		return arrayKinds.get(decl);
+	}
+	// Such a list can hold values without one number type, as [1, 2.5] as const
+	// has. TypeScript shows number for them, which is not the type of a value.
+	function isOpenList(node) {
+		node = unwrap(node);
+		if (node && ts.isArrayLiteralExpression(node)) return node.elements.some(item => ts.isSpreadElement(item) && isOpenList(item.expression));
+		const decl = node && ts.isIdentifier(node) && symbolOf(node)?.valueDeclaration;
+		return !!storedValues(decl) && !arrayElement(node) ||
+			!!decl && ts.isVariableDeclaration(decl) && !decl.type && !!(decl.parent.flags & ts.NodeFlags.Const) && !!decl.initializer &&
+			ts.isIdentifier(unwrap(decl.initializer)) && isOpenList(decl.initializer);
+	}
+	// The x of list.forEach(x => ...) for such a list.
+	function isOpenItem(decl) {
+		const call = decl.parent.parent, prop = ts.isCallExpression(call) && call.arguments[0] === decl.parent && unwrap(call.expression);
+		return !!prop && ts.isPropertyAccessExpression(prop) && decl.parent.parameters.indexOf(decl) === (prop.name.text === 'reduce' ? 1 : 0) &&
+			isOpenList(prop.expression);
+	}
+	// A list without a type has none at the push either.
+	function growing(list) {
+		const decl = symbolOf(unwrap(list))?.valueDeclaration, values = storedValues(decl);
+		return values && grownElement(decl, values);
+	}
 	function arrayElement(node, infer = false) {
 		node = unwrap(node);
 		if (node && isScriptRead(node)) return scriptWidth(indexType(typeAt(node)));
@@ -1377,6 +1437,9 @@ export function machineExpressions(validator, declarations, options) {
 					return width;
 				}
 			}
+			const item = indexType(typeAt(node)), hidden = (item?.isUnion() ? item.types : [item]).some(part => part?.flags === ts.TypeFlags.Number);
+			const values = hidden && storedValues(declaration);
+			if (values) return grownElement(declaration, values);
 			const projected = rowElement(declaration);
 			if (projected) return projected;
 			const field = literalField(declaration);
@@ -2088,7 +2151,7 @@ export function machineExpressions(validator, declarations, options) {
 		// later reads through aliases and live cursors will see mixed tags.
 		const itemWidth = holder === 'Array' && prop && ['push','unshift','splice','fill'].includes(name) &&
 			checker.isArrayType(typeAt(prop.expression)) && isPlainNumber(indexType(typeAt(prop.expression)))
-			? arrayElement(prop.expression) : undefined;
+			? arrayElement(prop.expression) : holder === 'Array' && prop && ['push', 'unshift'].includes(name) ? growing(prop.expression) : undefined;
 		for (const [i, arg] of args.entries()) {
 			if (indirect && (i > 0 || indirect.receiverType)) continue;
 			const j = Math.min(i, params.length - 1), p = params[j];
@@ -2503,7 +2566,7 @@ export function machineExpressions(validator, declarations, options) {
 				if (own) {
 					const explicit = checker.getTypeFromTypeNode(own);
 					differs ||= (slots?.inputs[i] && annotated(explicit) !== width) || mismatch(explicit, type, p);
-				} else if (width && !contexts.has(p)) contexts.set(p, width);
+				} else if (width && !contexts.has(p) && !isOpenItem(p)) contexts.set(p, width);
 			}
 			if (clampedMap && !node.type && result && returns(node) && returns(node) !== result) differs = true;
 			if (!differs) return;
@@ -2854,14 +2917,41 @@ export function machineExpressions(validator, declarations, options) {
 				lacksDefault(item.name, source);
 		});
 	}
+	// A list that map() or filter() made, or that push() filled. TypeScript shows
+	// number for its elements, also to the callers of a function that returns it.
+	function isWidenedList(value) {
+		const item = indexType(checker.getNonNullableType(typeAt(value))), width = item?.flags === ts.TypeFlags.Number && arrayElement(value);
+		return !!width && width !== 'f64';
+	}
+	// const l = []; l.push(1) declares l as i32[] for every reader. TypeScript
+	// already shows the exact type of a list that receives no such number.
+	function declareGrown(node) {
+		const values = storedValues(node), width = grownElement(node, values), names = new Map(), sources = [];
+		const parts = new Set(width ? [width] : []);
+		let hidden = false;
+		for (const value of values) {
+			const type = checker.getBaseTypeOfLiteralType(typeAt(value)), items = (type.isUnion() ? type.types : [type]).map(item => checker.getBaseTypeOfLiteralType(item));
+			const isNumber = item => checker.isTypeAssignableTo(item, checker.getNumberType()), widths = new Map();
+			hidden ||= items.some(item => item.flags === ts.TypeFlags.Number) && width !== 'f64';
+			if (items.some(isNumber) && !width || !freshWidths(value, widths, { checker, term: listTerm, annotated, arrayElement, sources, written: literalSlot })) return;
+			hidden ||= [...widths.values()].some(slots => slots.some(item => (item.held ?? item) !== 'f64'));
+			for (const item of items) {
+				const text = isNumber(item) ? width : projectedArgument(item, widths, { checker, annotated, pointer, exact: true, names });
+				if (!text) return;
+				parts.add(text);
+			}
+		}
+		if (hidden) inferredLiterals.set(node, { sources, projection: { argumentsText: '(' + [...parts].join('|') + ')[]', names } });
+	}
 	function declareLiteral(node) {
 		if (!options.constructorProjections || node.type || js(node) || node.asteriskToken) return;
+		if (storedValues(node)?.length) return declareGrown(node);
 		if (ts.isParameter(node) && ts.isBindingPattern(node.name)) return declareInput(node);
 		const fn = ts.isFunctionLike(node), values = fn ? node.body && !contextOf(node) ? numericReturns(node.body) : [] :
 			node.initializer && (!ts.isBindingPattern(node.name) || !lacksDefault(node.name, node.initializer) &&
 				(alternatives(node.initializer).length > 1 || holdsLiteral(node.initializer))) ? [node.initializer] : [];
 		const async = fn && isAsync(node);
-		const literal = values.some(value => alternatives(value).some(isFresh)), settles = async && !literal && returns(node);
+		const literal = values.some(value => alternatives(value).some(item => isFresh(item) || fn && isWidenedList(item))), settles = async && !literal && returns(node);
 		if (!literal && !settles) return;
 		const result = fn ? checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(node)) :
 			checker.getTypeAtLocation(ts.isBindingPattern(node.name) ? node.initializer : ts.isIdentifier(node.name) ? node.name : node);
