@@ -103,7 +103,14 @@ None of these blocks a stage. Each is a task of its own.
   function, about 14 instructions for an empty one. `Promise.all`, `race` and
   `allSettled` over calls that return only literals need a written result type.
 - **Number types.** `[x, 300]` with `x: u8 | bigint` or `x: u8 | string` stores the
-  300 as `u8`. The compiler warns (98102).
+  300 as `u8`. The compiler warns (98102). These forms still need a written type, and
+  each gives a clear error: the awaited result of a `then` callback that returns a
+  number or text, directly as an argument of `f64 | string`; `() => 0.1` in a `then`
+  for a written `Promise<f64>`; and a choice between a list from `map` with literals
+  and an `i32` list.
+- **Default exports.** `export default []` of a JavaScript module cannot be used in a
+  loop or a spread. `export default` of a `let` exports only the value if a type has
+  the same name.
 - **Not measured on the board.** The Wi-Fi build without SoftAP and the separate
   effect of hardware loops, which stay off by default.
 

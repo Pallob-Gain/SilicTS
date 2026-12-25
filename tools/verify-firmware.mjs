@@ -25,7 +25,7 @@ import { validateFirmwareFeatures, validateFirmwareOwnerJobs, validateFirmwareEn
 import { validateAudioDecoderManifest, validateAudioDecoderSymbols } from './firmware-audio-decoders.mjs';
 import { validateVideoDecoderManifest, validateVideoDecoderSymbols } from './firmware-video.mjs';
 import { validateFirmwareWidgets, validateFirmwareWidgetSymbols } from './firmware-widgets.mjs';
-import { readEspIdfSize, staticInternalUsage, validateFirmwareMapEnd, validateFirmwareMapSections, validateFirmwareStaticInternal } from './firmware-size.mjs';
+import { readEspIdfSize, staticInternalUsage, validateFirmwareInternalBytes, validateFirmwareMapEnd, validateFirmwareMapSections, validateFirmwareStaticInternal } from './firmware-size.mjs';
 import { asyncHotDumpArgs, asyncHotPlacement, asyncHotRecord, checkAsyncHotReserve } from './firmware-async-iram.mjs';
 import { validateFirmwareDriverSymbols, validateFirmwarePeripheralSymbols, validateFirmwareIoSymbols } from './firmware-symbols.mjs';
 import { firmwareStorage } from './firmware-storage.mjs';
@@ -293,8 +293,10 @@ export async function verifyFirmware(directory,tools) {
 	const mapFile=await assertFirmwareOutputPath(directory,join(directory,'build/uvm_firmware.map'));
 	const linkerMap=await readFile(mapFile,'utf8');
 	validateFirmwareMapEnd(linkerMap,symbols);
-	validateFirmwareMapSections(linkerMap,run(objdump,['-h',join(directory,'firmware.elf')],tools.env));
+	const sections=run(objdump,['-h',join(directory,'firmware.elf')],tools.env);
+	validateFirmwareMapSections(linkerMap,sections);
 	const staticInternal=staticInternalUsage(readEspIdfSize({python:tools.python,env:tools.env,mapFile}));
+	validateFirmwareInternalBytes(staticInternal,sections);
 	validateFirmwareStaticInternal(manifest.sizeReport,staticInternal);
 	const hot=manifest.asyncHotPath;
 	check((hot!==undefined)===/\b_uvm_async_hot_(?:start|end)\b/.test(symbols),'Await group metadata disagrees with linked sections');

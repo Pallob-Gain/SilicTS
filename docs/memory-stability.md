@@ -50,7 +50,8 @@ The proof therefore also requires that what these cycles own has a small fixed
 size. Together they may keep at most 16 objects from sites that can repeat and
 4 texts or buffers of at most 64 KiB each. Objects from sites that run once do
 not count toward the 16. There is one of each, and at most 256 of them, a quarter
-of the object limit. A literal of more than 512 bytes counts as a text for each
+of the object limit. Of these, at most 64 can be callbacks, 64 captured variables
+and 64 promises, because each of these kinds has a limit of 256. A literal of more than 512 bytes counts as a text for each
 field that can hold it, because the storage limit charges every reference. All
 fields and entries together may take at most 256 KiB, a sixteenth of the storage
 limit. Each counts as three values, 64 bytes for its name and 64 bytes for a

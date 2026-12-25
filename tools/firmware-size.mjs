@@ -43,10 +43,13 @@ export function validateFirmwareMapEnd(map, symbols) {
 const DRAM = 'dram0_0_seg 3fc88000 53700', IRAM = ['iram0_0_seg 40374000 57700', 'iram0_0_seg 40378000 53700'];
 const inRam = ({ address }) => address >= 0x3fc88000 && address < 0x3fd00000 || address >= 0x40370000 && address < 0x403e0000;
 
+const entry = (name, address, size) => ({ name, address: parseInt(address, 16), size: parseInt(size, 16) });
+const usedIn = sections => sections.filter(section => section.size && inRam(section));
+const elfSections = headers => usedIn([...headers.matchAll(/^\s*\d+\s+(\S+)\s+([\da-f]+)\s+([\da-f]+)/gm)].map(([, name, size, address]) => entry(name, address, size)));
+
 /** The figures come from the memory table and the sections in the map. The table never changes, and the sections must be those of this ELF, as `objdump -h` prints them. */
 export function validateFirmwareMapSections(map, headers) {
 	const lines = map.split(/\r?\n/), at = title => lines.findIndex(line => line.trim() === title), start = at('Linker script and memory map');
-	const entry = (name, address, size) => ({ name, address: parseInt(address, 16), size: parseInt(size, 16) });
 	const table = lines.slice(at('Memory Configuration') + 1, start).map(line => /^(\S+) +0x([\da-f]+) +0x([\da-f]+)/.exec(line)).filter(Boolean)
 		.map(([, ...item]) => entry(...item)).filter(inRam).map(({ name, address, size }) => [name, address.toString(16), size.toString(16)].join(' ')).sort();
 	if (start < 0 || !IRAM.some(iram => isDeepStrictEqual(table, [DRAM, iram]))) throw new Error('Linker map has another internal RAM than the ESP32-S3');
@@ -59,9 +62,14 @@ export function validateFirmwareMapSections(map, headers) {
 		if (section && section[1] !== '*fill*') mapped.push(entry(section[1] || name, section[2], section[3]));
 		if (alone) [, name] = alone; else if (/0x[\da-f]+\s*0x[\da-f]/.test(line)) name = '';
 	}
-	const linked = [...headers.matchAll(/^\s*\d+\s+(\S+)\s+([\da-f]+)\s+([\da-f]+)/gm)].map(([, name, size, address]) => entry(name, address, size));
-	const used = sections => sections.filter(section => section.size && inRam(section)).sort((a, b) => a.address - b.address || (a.name < b.name ? -1 : 1));
-	if (!used(linked).length || !isDeepStrictEqual(used(linked), used(mapped))) throw new Error('Linker map disagrees with the sections of the firmware ELF');
+	const linked = elfSections(headers), sorted = sections => sections.sort((a, b) => a.address - b.address || (a.name < b.name ? -1 : 1));
+	if (!linked.length || !isDeepStrictEqual(sorted(linked), sorted(usedIn(mapped)))) throw new Error('Linker map disagrees with the sections of the firmware ELF');
+}
+
+/** The size tool reads the map in its own way, so its sum must also be the sum of the ELF sections. It leaves out the padding sections. */
+export function validateFirmwareInternalBytes(measured, headers) {
+	const linked = elfSections(headers).filter(({ name }) => !/(?:dummy|\.text_end)$/.test(name)).reduce((total, { size }) => total + size, 0);
+	if (!linked || linked !== measured.usedBytes) throw new Error(`Linker map reports ${measured.usedBytes} bytes of internal RAM, but the firmware ELF has ${linked}`);
 }
 
 /** The figures in the manifest must be those of the linked image. */

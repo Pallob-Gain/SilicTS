@@ -110,6 +110,10 @@ const modules = [
 			'f()'],
 	]],
 	['lists, records, maps and sets', [
+		['/** @type {(1 | 3)[]} */\nconst l = [1, 3]; l.push(3); export function f() { let s = 0; l.forEach(x => { s += x / 2; }); return `${l.map(x => x / 2).join()} ${l.map(x => x).join()} ${s} ${l.reduce((a, x) => a + x / 2, 0)} ${l.filter(x => x > 1)[0] / 2}`; }',
+			'f()'],
+		['/** @type {(0.5 | 5)[]} */\nconst l = [0.5, 5]; export function f() { return `${l.map(x => x / 3).join()} ${l.map(x => x + 1).join()}`; }',
+			'f()'],
 		[L + 'function f(a) { let n = 0; for (let i = 0; i < a.length; i++) n += i; return n; }',
 			'f([1,2,3,4])'],
 		[L + 'function f(a) { return a.map((v, i) => i / 2).join(" "); }',

@@ -261,7 +261,7 @@ class Flow {
 			if (!state || !this.pattern(target)) return state;
 			this.#stores++;
 			// A getter or iterator of the source can run after the store.
-			const later = events !== this.#events || this.check.affects(this.effects.reads(node), this.reference);
+			const later = events !== this.#events || this.check.affects(this.effects.reads(node, item => this.pattern(item)), this.reference);
 			return !later && this.check.stores(target, node.right, this.reference) ? clean : this.all;
 		}
 		state = this.operands(target, state);
@@ -405,6 +405,8 @@ class Flow {
 			let target = ts.findAncestor(node.parent, parent => node.label ? ts.isLabeledStatement(parent) && parent.label.text === node.label.text :
 				ts.isIterationStatement(parent, false) || ts.isBreakStatement(node) && ts.isSwitchStatement(parent));
 			if (ts.isContinueStatement(node)) while (ts.isLabeledStatement(target)) target = target.statement;
+			// A jump over a loop closes its iterator.
+			for (let at = node.parent; at && at !== target; at = at.parent) if (ts.isForOfStatement(at)) state = this.after(at, state);
 			return this.jump({ target, kind: ts.isContinueStatement(node) ? 'next' : 'exit' }, state);
 		}
 		if (ts.isClassDeclaration(node)) return this.after(node, state);
@@ -588,7 +590,15 @@ export class NarrowingCheck {
 			const owner = this.reference(at.expression), names = this.effects.names(at);
 			const key = names?.length === 1 ? names[0] : this.#constant(at.argumentExpression);
 			if (owner && key !== undefined) {
-				const member = this.sound.memberSymbol(at), element = this.effects.numericKey(at) || !names || !member || this.effects.builtin(member.declarations?.[0]);
+				// state.v of a namespace import is the variable itself.
+				let member = this.sound.memberSymbol(at);
+				if (member?.flags & ts.SymbolFlags.Alias) member = this.checker.getAliasedSymbol(member);
+				if (member?.flags & ts.SymbolFlags.Variable && !owner.steps.length && owner.root.flags & ts.SymbolFlags.ValueModule) {
+					result = { root: member, steps: [], names: new Set(), elements: false, unstable: false };
+					this.#references.set(node, result);
+					return result;
+				}
+				const element = this.effects.numericKey(at) || !names || !member || this.effects.builtin(member.declarations?.[0]);
 				result = { root: owner.root, steps: [...owner.steps, key], names: new Set([...owner.names, ...names ?? []]), elements: owner.elements || element,
 					open: owner.open || !names || names.length > 1, unstable: owner.unstable || !!this.effects.hidden(at).length };
 			}

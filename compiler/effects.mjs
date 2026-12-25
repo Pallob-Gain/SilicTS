@@ -31,6 +31,9 @@ const conversions = new Set(['toString', 'toLocaleString', 'valueOf', 'toJSON'])
 const iterators = new Set(['Iterable', 'IterableIterator', 'Iterator', 'IteratorObject', 'IterableCursor', 'Generator',
 	'AsyncIterable', 'AsyncIterableIterator', 'AsyncIterator', 'AsyncIterableCursor', 'AsyncGenerator']);
 
+// Every value with the right fields is a result of an iterator, also one with getters.
+const results = new Set(['IteratorYieldResult', 'IteratorReturnResult']);
+
 /** What code can store: named fields, variables, elements, or fields of any name. */
 class Stores {
 	names = new Set(); symbols = new Set(); elements = false; any = false;
@@ -44,6 +47,8 @@ const nothing = new Stores();
 // Stores of one node, the functions it calls, and whether it can call others.
 class Step {
 	stores = new Stores(); calls = new Set(); open = false;
+	clear() { this.stores = new Stores(); this.calls.clear(); this.open = false; }
+	join(other) { this.stores.add(other.stores); this.open ||= other.open; for (const call of other.calls) this.calls.add(call); }
 	get empty() { return !this.open && !this.calls.size && !this.stores.any && !this.stores.elements && !this.stores.names.size && !this.stores.symbols.size; }
 }
 const idle = new Step();
@@ -75,6 +80,12 @@ export class Effects {
 			return !!symbol && !iterators.has(symbol.name) && this.builtin(symbol.valueDeclaration ?? symbol.declarations?.[0]);
 		});
 	}
+	// The name of a member, or * when only the program knows it, as for a symbol.
+	#memberName(name) {
+		if (!ts.isComputedPropertyName(name)) return name.text;
+		const key = this.checker.getTypeAtLocation(name.expression);
+		return key.flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral) ? String(key.value) : '*';
+	}
 	// Functions and accessors of the program by member name.
 	members() {
 		if (this.#members) return this.#members;
@@ -82,7 +93,7 @@ export class Effects {
 		const visit = node => {
 			if (ts.isClassLike(node)) classes.add(this.checker.getTypeAtLocation(node).getSymbol());
 			if (node.name && (ts.isClassElement(node) || ts.isObjectLiteralElement(node))) {
-				const { name } = node, text = ts.isComputedPropertyName(name) ? ts.isStringLiteralLike(name.expression) ? name.expression.text : '*' : name.text;
+				const text = this.#memberName(node.name);
 				if (ts.isAccessor(node) || ts.isPropertyDeclaration(node) && (decorated(node) || has(node, K.AccessorKeyword))) put(accessors, text, node);
 				else if (ts.isMethodDeclaration(node) || conversions.has(text)) put(methods, text, node);
 			}
@@ -96,18 +107,20 @@ export class Effects {
 		const all = this.members().accessors, named = [...all.get(name) ?? [], ...all.get('*') ?? []];
 		if (!named.length) return [];
 		const declarations = symbol?.declarations ?? [];
-		if (declarations.length && declarations.every(item => this.builtin(item))) return [];
+		if (declarations.length && declarations.every(item => this.builtin(item) && !results.has(item.parent.name?.text))) return [];
 		// A field of a class stays a field in every subclass. An interface can take it from the class.
 		const field = item => (ts.isPropertyDeclaration(item) && !has(item, K.AbstractKeyword) && !has(item, K.AccessorKeyword) && !decorated(item)) ||
 			ts.isParameter(item) || ts.isMethodDeclaration(item);
 		const receivers = items(receiver).map(type => this.checker.getBaseConstraintOfType(type) ?? type);
-		if (declarations.length && declarations.every(field) && receivers.every(type => type.getSymbol()?.flags & ts.SymbolFlags.Class)) return [];
+		// Classes are nominal, so one class of an intersection is enough when it has the field.
+		const holds = type => type.isIntersection() ? type.types.some(part => holds(part) && this.checker.getPropertyOfType(part, name)?.declarations?.every(field)) : type.getSymbol()?.flags & ts.SymbolFlags.Class;
+		if (declarations.length && declarations.every(field) && receivers.every(holds)) return [];
 		return named.filter(item => {
 			if (declarations.includes(item)) return true;
 			// The type of a generic owner names a parameter that no reader knows, but the names of its members still tell.
-			const generic = ts.findAncestor(item, node => node.typeParameters?.length);
-			const fits = (a, b) => generic ? b.getProperties().every(member => member.flags & ts.SymbolFlags.Optional || this.checker.getPropertyOfType(a, member.name)) : this.checker.isTypeAssignableTo(a, b);
-			return this.#carriers(item).some(owner => receivers.some(type => fits(owner, type) || fits(type, owner)));
+			const inside = ts.findAncestor(item, node => node.typeParameters?.length);
+			const fits = (a, b, generic) => generic ? b.getProperties().every(member => member.flags & ts.SymbolFlags.Optional || this.checker.getPropertyOfType(a, member.name)) : this.checker.isTypeAssignableTo(a, b);
+			return this.#carriers(item).some(owner => receivers.some(type => { const generic = inside || owner.typeParameters?.length; return fits(owner, type, generic) || fits(type, owner, generic); }));
 		});
 	}
 	// The types of the values that have an accessor: the class itself for a static one. A subclass can have more members.
@@ -116,7 +129,9 @@ export class Effects {
 		if (known) return known;
 		const type = this.checker.getTypeAtLocation(accessor.parent), symbol = type.getSymbol(), fixed = has(accessor, K.StaticKeyword);
 		const classes = ts.isClassLike(accessor.parent) && symbol ? [symbol, ...[...this.members().classes].filter(item => this.#extends(item, symbol))] : [];
-		const result = classes.length ? classes.map(item => fixed ? this.checker.getTypeOfSymbol(item) : this.checker.getDeclaredTypeOfSymbol(item)) : [type];
+		const result = classes.length ? classes.map(item => fixed ? this.checker.getTypeOfSymbol(item) : this.checker.getDeclaredTypeOfSymbol(item)) :
+			// A new literal must not have other fields than its type. The same literal in a variable can have them.
+			[type, ...type.members ? [this.checker.createAnonymousType(symbol, type.members, [], [], [])] : []];
 		this.#owners.set(accessor, result);
 		return result;
 	}
@@ -172,8 +187,10 @@ export class Effects {
 	target(node) {
 		node = bare(node);
 		if (isLiteralFunction(node)) return node;
-		if (!ts.isIdentifier(node)) return;
-		const symbol = this.#symbol(node), declaration = symbol?.valueDeclaration;
+		// state.reset of a namespace import is the function itself.
+		const space = ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression) && this.#symbol(node.expression)?.flags & ts.SymbolFlags.ValueModule;
+		if (!ts.isIdentifier(node) && !space) return;
+		const symbol = this.#symbol(space ? node.name : node), declaration = symbol?.valueDeclaration;
 		if (!declaration || this.sound.assignments.get(symbol)?.length) return;
 		if (ts.isFunctionDeclaration(declaration)) return symbol.declarations.find(item => ts.isFunctionDeclaration(item) && item.body);
 		const initializer = ts.isVariableDeclaration(declaration) && declaration.parent.flags & ts.NodeFlags.Const && declaration.initializer && bare(declaration.initializer);
@@ -238,6 +255,11 @@ export class Effects {
 		}
 		return result.length ? result : undefined;
 	}
+	// A field can hold a method of a class and later another function of the same type.
+	#isMember(access) {
+		const names = this.names(access), receiver = presentType(this.checker, access.expression);
+		return !names || items(receiver).every(type => names.every(name => this.checker.getPropertyOfType(this.checker.getBaseConstraintOfType(type) ?? type, name)?.declarations?.every(isMethod)));
+	}
 	#call(step, call) {
 		if (call.expression.kind === K.SuperKeyword) {
 			const base = ts.findAncestor(call, ts.isClassLike)?.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0];
@@ -258,9 +280,9 @@ export class Effects {
 				return !found.length || !(found.every(isMethod) || found.every(item => this.builtin(item)));
 			})))) step.open = true;
 		}
-		if (declaration && isAccess(callee) && isMethod(declaration)) {
+		if (declaration && isAccess(callee) && isMethod(declaration) && this.#isMember(callee)) {
 			// An override has the same name.
-			const named = this.members().methods.get(ts.isComputedPropertyName(declaration.name) ? '*' : declaration.name.text) ?? [];
+			const named = this.members().methods.get(this.#memberName(declaration.name)) ?? [];
 			for (const method of named) if (ts.isClassLike(method.parent)) this.#run(step, method);
 			if (!named.some(method => method.body)) step.open = true;
 			return;
@@ -280,7 +302,6 @@ export class Effects {
 			else if (names) for (const name of names) step.stores.names.add(name);
 			else step.stores.any = step.stores.elements = true;
 		} else if (ts.isArrayLiteralExpression(target)) {
-			if (!this.iterable(this.checker.getTypeAtLocation(target))) step.open = true;
 			for (const element of target.elements) this.store(step, ts.isSpreadElement(element) ? element.expression : element, fresh);
 		} else if (ts.isObjectLiteralExpression(target)) for (const property of target.properties)
 			this.store(step, ts.isSpreadAssignment(property) ? property.expression : property.initializer ?? property.name, fresh);
@@ -302,7 +323,7 @@ export class Effects {
 		else if (isWrite(node)) {
 			if (node.operatorToken.kind !== K.EqualsToken && isAccess(bare(node.left))) for (const accessor of this.hidden(bare(node.left))) this.#run(step, accessor);
 			this.store(step, node.left, fresh);
-			if (ts.isObjectLiteralExpression(bare(node.left)) || ts.isArrayLiteralExpression(bare(node.left))) this.#pattern(step, bare(node.left), this.checker.getTypeAtLocation(node.right));
+			if (ts.isObjectLiteralExpression(bare(node.left)) || ts.isArrayLiteralExpression(bare(node.left))) this.#pattern(step, bare(node.left), this.checker.getTypeAtLocation(node.right), undefined, node.right);
 		} else if (isStep(node)) this.store(step, node.operand, fresh);
 		else if (ts.isDeleteExpression(node)) this.store(step, node.expression);
 		else if (ts.isForOfStatement(node) || ts.isForInStatement(node)) {
@@ -319,11 +340,24 @@ export class Effects {
 		if (!fresh) this.#steps.set(node, result);
 		return result;
 	}
-	#pattern(step, pattern, type) {
+	// A generator that is called here or that a class declares has a known body.
+	#iterate(step, type, value) {
+		if (this.iterable(type)) return;
+		value &&= bare(value);
+		const body = value && ts.isCallExpression(value) && this.target(value.expression);
+		if (body?.asteriskToken) return void step.calls.add(body);
+		const found = items(type).map(item => item.getProperties().find(member => /^__@iterator/.test(member.name))?.declarations ?? []);
+		const own = (this.members().methods.get('*') ?? []).filter(method => ts.isClassLike(method.parent));
+		if (found.every(list => list.length && list.every(isMethod)) && own.every(method => method.asteriskToken && method.body)) for (const method of own) this.#run(step, method);
+		else step.open = true;
+	}
+	#pattern(step, pattern, type, stored, value) {
 		if (ts.isArrayBindingPattern(pattern) || ts.isArrayLiteralExpression(pattern)) {
-			if (!this.iterable(type)) step.open = true;
+			this.#iterate(step, type, value);
 			if (ts.isArrayLiteralExpression(pattern)) pattern.elements.forEach((element, at) =>
-				ts.isSpreadElement(element) ? this.#inner(step, element.expression) : this.#inner(step, element, this.#held(type, String(at), element, true)));
+				ts.isSpreadElement(element) ? this.#inner(step, element.expression, undefined, stored) : this.#inner(step, element, this.#held(type, String(at), element, true), stored));
+			// The iterator takes the next step or closes after a store.
+			this.#iterate(step, type, value);
 			return;
 		}
 		for (const element of pattern.elements ?? pattern.properties) {
@@ -331,18 +365,21 @@ export class Effects {
 			const known = name && !ts.isComputedPropertyName(name) ? name.text : undefined;
 			if (known === undefined) this.#readAll(step, type);
 			else for (const accessor of this.accessors(type, known, this.checker.getPropertyOfType(this.checker.getNonNullableType(type), known))) this.#run(step, accessor);
-			if (ts.isPropertyAssignment(element)) this.#inner(step, element.initializer, this.#held(type, known, element));
+			if (stored?.(element.initializer ?? element.expression ?? name)) step.clear();
+			if (ts.isPropertyAssignment(element)) this.#inner(step, element.initializer, this.#held(type, known, element), stored);
 		}
 	}
 	// An assignment pattern is one step, so a pattern inside it belongs to that step.
-	#inner(step, target, types) {
+	#inner(step, target, types, stored) {
 		target = bare(target);
 		if (isWrite(target)) {
 			types &&= [...types, this.checker.getTypeAtLocation(target.right)];
 			target = bare(target.left);
 		}
 		if (!ts.isObjectLiteralExpression(target) && !ts.isArrayLiteralExpression(target)) return;
-		if (types) for (const type of types) this.#pattern(step, target, type); else step.open = true;
+		if (!types) { step.open = true; return; }
+		if (stored?.(target)) step.clear();
+		for (const type of types) { const part = new Step(); this.#pattern(part, target, type, stored); step.join(part); }
 	}
 	// The types of a named value, of the values of a record or list, or of what a built-in sequence gives. Undefined when one is not known.
 	#held(type, name, node, steps = false) {
@@ -377,6 +414,8 @@ export class Effects {
 			if (!ts.isClassLike(node)) ts.forEachChild(node, visit);
 		};
 		if (ts.isClassDeclaration(root)) {
+			// A decorator can replace the class, change the first value of a field or add an initializer.
+			if (decorated(root) || root.members.some(member => decorated(member) || member.parameters?.some(decorated))) unit.open = true;
 			for (const member of root.members) if (ts.isConstructorDeclaration(member) && member.body || ts.isPropertyDeclaration(member) && !has(member, K.StaticKeyword) && member.initializer) unit.calls.add(member);
 			const base = root.heritageClauses?.find(clause => clause.token === K.ExtendsKeyword)?.types[0];
 			if (base) this.#construct(unit, base.expression);
@@ -420,10 +459,10 @@ export class Effects {
 		if (!this.#totals.has(node)) this.#totals.set(node, this.#total(this.step(node)));
 		return this.#totals.get(node);
 	}
-	/** What reading the values of an assignment pattern can change, without its own stores. */
-	reads(node) {
+	/** What reading the values of an assignment pattern can change after the last store into a target that `stored` selects. */
+	reads(node, stored) {
 		const step = new Step();
-		this.#pattern(step, bare(node.left), this.checker.getTypeAtLocation(node.right));
+		this.#pattern(step, bare(node.left), this.checker.getTypeAtLocation(node.right), stored, node.right);
 		return this.#total(step);
 	}
 	/** All stores that an assignment to this target can lead to. */

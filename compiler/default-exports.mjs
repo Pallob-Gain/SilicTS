@@ -11,7 +11,7 @@ function isAlias(node, checker) {
 	let symbol = checker.getSymbolAtLocation(node);
 	if (symbol?.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
 	return !symbol || !(symbol.flags & ts.SymbolFlags.Value) || !!(symbol.flags & (ts.SymbolFlags.Function | ts.SymbolFlags.Class | ts.SymbolFlags.Enum | ts.SymbolFlags.ValueModule)) ||
-		!!symbol.declarations?.every(item => item.getSourceFile().isDeclarationFile || !!(symbol.flags & ts.SymbolFlags.Variable) && !!(ts.getCombinedNodeFlags(item) & ts.NodeFlags.Constant));
+		!!(symbol.flags & ts.SymbolFlags.Variable) && !!symbol.valueDeclaration && (symbol.valueDeclaration.getSourceFile().isDeclarationFile || !!(ts.getCombinedNodeFlags(symbol.valueDeclaration) & ts.NodeFlags.Constant));
 }
 
 // const _default = value; export { _default as default };
@@ -30,8 +30,8 @@ function project(source, places) {
 	};
 	source.statements = ts.setTextRange(F.createNodeArray(source.statements.flatMap(node => {
 		if (!places.has(node.pos)) return [node];
-		const { expression: value, jsDoc } = node;
-		const stored = F.createVariableStatement(undefined, F.createVariableDeclarationList([F.createVariableDeclaration(name, undefined, undefined, value)], ts.NodeFlags.Const));
+		const { expression: value, jsDoc } = node, inner = ts.skipParentheses(value), empty = ts.isArrayLiteralExpression(inner) && !inner.elements.length;
+		const stored = F.createVariableStatement(undefined, F.createVariableDeclarationList([F.createVariableDeclaration(name, undefined, empty && !script ? F.createArrayTypeNode(F.createKeywordTypeNode(ts.SyntaxKind.NeverKeyword)) : undefined, value)], ts.NodeFlags.Const));
 		const exported = F.createExportDeclaration(undefined, false, F.createNamedExports([F.createExportSpecifier(false, name, 'default')]));
 		locate(stored, source, value, node);
 		locate(exported, source, undefined, node);

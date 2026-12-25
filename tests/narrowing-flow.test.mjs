@@ -182,6 +182,15 @@ const hidden = {
 	'a getter behind an interface that extends a class': [`${getter} class P { readonly x: i32 = 1; } interface I extends P { }`, 'const y = g.x;', 'I', 'new G()'],
 	'a method run by call()': ['class G { go(): void { } } class D extends G { override go(): void { v = undefined; } }', 'g.go.call(g);', 'G', 'new D()'],
 	'a method behind a union key': ["class G { a(): i32 { return 1; } b(): i32 { v = undefined; return 2; } } function pick(): 'a' | 'b' { return 'b'; }", "const k: 'a' | 'b' = pick(); g[k]();", 'G', 'new G()'],
+	'a method with a constant name behind a union key': ["const B = 'b'; class G { a(): void { } b(): void { } } class D extends G { override [B](): void { v = undefined; } } function pick(): 'a' | 'b' { return 'b'; }", 'g[pick()]();', 'G', 'new D()'],
+	'a method that overrides with a constant name': ["const B = 'b'; class G { b(): void { } } class D extends G { override [B](): void { v = undefined; } }", 'g.b();', 'G', 'new D()'],
+	'a getter of a literal with another field': ["interface I { readonly x: i32 } const o = { extra: 'e', get x(): i32 { v = undefined; return 1; } }; const w: I = o;", 'const y = g.x;', 'I', 'w'],
+	'a getter that a generic class inherits': ['class B { id: i32 = 0; get x(): i32 { v = undefined; return 1; } } class C<T> extends B { c: T; constructor(c: T) { super(); this.c = c; } } interface I { readonly x: i32; readonly c: i32 }', 'const y = g.x;', 'I', 'new C<i32>(5)'],
+	'a getter behind an iterator result': ['const a: IteratorResult<i32> = { get done(): false { v = undefined; return false; }, value: 4 };', 'const s = g.done;', 'IteratorResult<i32>', 'a'],
+	'a function that replaced a method in a field': ['class G { static go(): void { } } const o = { run: G.go }; o.run = () => { v = undefined; };', 'o.run();', 'i32', '1'],
+	'a function that replaced a method in a list': ['class G { static go(): void { } } const o = [G.go]; o[0] = () => { v = undefined; };', 'o[0]!();', 'i32', '1'],
+	'a labelled jump out of a loop over a generator': ['function* gen(): Generator<i32> { try { yield 1; } finally { v = undefined; } }', 'a: { for (const x of gen()) { if (v === undefined) return "x"; break a; } return "y"; }', 'i32', '1'],
+	'a labelled jump to an outer loop': ['function* gen(): Generator<i32> { try { yield 1; } finally { v = undefined; } }', 'a: for (let i = 0; i < 1; i++) { for (const x of gen()) { if (v === undefined) return "x"; continue a; } return "y"; }', 'i32', '1'],
 	'a function run by call()': ['function lose(): void { v = undefined; }', 'lose.call(undefined);', 'i32', '1'],
 	'a function run by apply()': ['function lose(): void { v = undefined; }', 'lose.apply(undefined, []);', 'i32', '1'],
 	'a spread': [generator, 'const l = [...g];', 'Generator<i32>', 'make()'],
@@ -201,8 +210,20 @@ const hidden = {
 const guard = ([declarations, action, type, value], use) => `let v: i32 | undefined = 1; ${declarations}
 	function f(g: ${type}): string { if (v !== undefined) { ${action} return String(${use}); } return ''; }\nconsole.log(f(${value}));`;
 for (const [name, sources] of Object.entries(rejected)) test(`${name} proves nothing`, () => { for (const source of sources) assert.throws(() => compile(source), LOST, source); });
-test('a decorator can change a value', () => assert.throws(() => compile(guard(['class E {} function dec(c: typeof E, k: ClassDecoratorContext<typeof E>): void { v = undefined; }', '@dec class D extends E {}', 'i32', '1'], 'v + 1')), LOST));
+// Node cannot run a decorator.
+const decorators = [
+	['class E {} function dec(c: typeof E, k: ClassDecoratorContext<typeof E>): void { v = undefined; }', '@dec class D extends E {}', 'i32', '1'],
+	['function init(_: undefined, c: ClassFieldDecoratorContext<H, i32>): (x: i32) => i32 { return (x: i32): i32 => { v = undefined; return x; }; } class H { @init x: i32 = 1; }', 'const h = new H();', 'i32', '1'],
+	['function init(m: (this: H) => void, c: ClassMethodDecoratorContext<H, (this: H) => void>): void { c.addInitializer(function (this: H) { v = undefined; }); } class H { @init go(): void { } }', 'const h = new H();', 'i32', '1'],
+];
+test('a decorator can change a value', () => { for (const parts of decorators) assert.throws(() => compile(guard(parts, 'v + 1')), LOST, parts[0]); });
 for (const [name, parts] of Object.entries(hidden)) test(`${name} can change a value`, () => assert.throws(() => compile(guard(parts, 'v + 1')), LOST));
+
+test('a call can change a variable of a namespace import', () => {
+	const files = { 'a.ts': 'export let v: i32 | undefined = 1; export const o: { k: i32 | undefined } = { k: 1 }; export function clear(): void { v = undefined; o.k = undefined; } export function idle(): void { }' };
+	const build = (call, value) => compileSource(`import * as a from './a';\nfunction f(): i32 { if (${value} !== undefined) { a.${call}(); return ${value} + 1; } return 0; }\nconsole.log(f());`, { fileName: 'fixture.ts', files });
+	for (const value of ['a.v', 'a.o.k']) { assert.throws(() => build('clear', value), LOST, value); build('idle', value); }
+});
 
 test('the number on the left of && needs a test', () => { for (const source of numbers) assert.throws(() => compile(`${source}\nconsole.log(f(0, 'ab'));`), NUMBER, source); });
 
@@ -317,6 +338,17 @@ const accepted = {
 		run('if (this.lose() > 1) this.v = 1; else this.v = 2; return this.v + 1;', { members: TAKE }),
 		run('switch (this.lose()) { case 2: this.v = 1; break; default: this.v = 2; } return this.v + 1;', { members: TAKE }),
 		run('this.v = 1; for (let i = 0; i < 3; i++) { const x: i32 = this.v + 1; this.lose(); this.v = x; } return this.v;'),
+	],
+	'a pattern that stores the tested value itself': [
+		`class A { v: string | undefined; get x(): string { this.v = undefined; return 'g'; } load(o: { x: string }): i32 { ({ x: this.v } = o); return this.v.length; } }
+			const a = new A(); console.log(a.load({ x: 'abc' }), a.x);`,
+		`class L { items: i32[] = [4, 5]; *[Symbol.iterator](): Generator<i32> { yield* this.items; } } let a: i32 | undefined, b: i32 | undefined; function reset(): void { a = undefined; b = undefined; }
+			function f(l: L): i32 { [a, b] = l; return a + b; }\nconsole.log(f(new L())); reset(); console.log(a === undefined);`,
+	],
+	'a field of a class behind an intersection': [
+		`let v: i32 | undefined = 1; class Other { get x(): i32 { v = undefined; return 1; } go(): void { } } class P { x: i32 = 1; } interface W { go(): void } class Q extends P { go(): void { } }
+			function f(g: W): i32 { if (v !== undefined && g instanceof P) { const y = g.x; return v + y; } return 0; } function h(g: P & W): i32 { if (v !== undefined) { const y = g.x; return v + y; } return 0; }
+			console.log(f(new Q()), h(new Q())); console.log(new Other().x);`,
 	],
 	'a test that a constant keeps': [
 		`let v: string | undefined; function lose(k: i32): void { if (k > 1) v = undefined; } function f(k: i32): i32 { v = 'q'; lose(k); const x = v; const ok = x !== undefined && k > 0, no = !ok; if (no) return 7; return x.length; }

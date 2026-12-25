@@ -33,8 +33,18 @@ const groups = {
 		['class P { x: i32 = 3; } export let v = 0; export function up(): void {} export default P;', 'up(); const p: d = new d(); console.log(p.x + v);'],
 		['interface P { x: i32 } export let v = 0; export function up(): void {} export default P;', 'up(); const p: d = { x: 4 }; console.log(p.x + v);'],
 		['enum E { A, B } export let v = E.A; export function up(): void {} export default E;', 'up(); console.log(d.B, v);'],
+		["const C = { Red: 'red', Blue: 'blue' } as const; type C = typeof C[keyof typeof C]; export const v = 0, up = v; export default C;", 'const c: d = d.Red; console.log(c, up);'],
+		['interface P { x: i32 } const P = { make(x: i32): P { return { x }; } }; export const v = 0, up = v; export default P;', 'const p: d = d.make(4); console.log(p.x, up);'],
+	],
+	'reads a built-in field once': [
+		["class C { get list(): i32[] { console.log('read'); return [1, 2]; } } export const v = new C(), up = 0; export default v.list.length;", 'console.log(d, d + 1, up);'],
+		["export const v = 'abc', up = 0; export default v.length;", 'console.log(d, up);', 'js'],
+		['export const v = [1, 2, 3], up = 0; export default v.length;', 'v.push(4); console.log(d, up);', 'js'],
+		['export const v = new Map([[1, 2]]), up = 0; export default v.size;', 'console.log(d, up);', 'js'],
+		['export const v = 0, up = 0; export default Math.PI;', 'console.log(d > 3, up);', 'js'],
 	],
 	'has the type of its value': [
+		['export const v = 0, up = v; export default [];', "const l: string[] = [... d, 'a']; for (const x of d) console.log(x); console.log(l.length, up);"],
 		['export default 5; export const v = 0, up = v;', 'let x = d; x += 3; console.log(x, d / 2 | 0, up);'],
 		['export default 0.5; export const v = 0, up = v;', 'let x = d; x += 0.25; console.log(x, d + 1, up);'],
 		['export const v: i32 = 4, up = v; export default v * 0.5;', 'let x = d; x += 0.25; console.log(x, up);'],

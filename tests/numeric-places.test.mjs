@@ -61,12 +61,13 @@ test('a field, a variable and a return can hold a Promise or a number', t => com
 	console.log(await g(false, 1), await g(true, 3));
 `, ['1.5 3.5', '1.5', '2.5', '9 2', '9 3'], () => {}));
 
-test('a Promise whose number type is unknown beside a number is an error', () => refused(`
-	async function di(id: int): Promise<int> { return id; }
+test('a named handler beside a literal gives the Promise its number type', t => compareTyped(t, `${load}
 	function next(x: int) { return x + 1; }
+	function real(x: int): f64 { return x + 0.5; }
 	async function g(b: boolean) { return String((await (b ? di(3).then(next, () => 2) : Date.now() > 0 ? 9 : null)) ?? 7); }
-	console.log(await g(false));
-`, /numeric type of this value is not known here|Numeric storage types differ/));
+	console.log(await g(false), await g(true));
+	console.log((await di(-3).then(real, () => 7)) / 2.0, (await di(3).then(real, () => 7)) / 2.0, (await di(-3).then(() => 7, () => 5)) / 2.0);
+`, ['9 4', '3.5 1.75 2.5'], () => {}));
 
 test('then() with a named function or without a first handler delivers the exact number type', async t => {
 	await compareTyped(t, `
@@ -311,6 +312,8 @@ test('a value that can hold two number types has no single type to read', () => 
 		'interface A { v: Mode } interface B { v: f64 } function f(x: A | B) { let v: f64 = 0; ({ v } = x); return v / 7; } console.log(f({ v: 0.5 }));',
 		"interface A { t: 'a'; v: Mode | null } interface B { t: 'b'; v: u8 } function f(x: A | B) { const v = x.v; return v === null ? 0 : v * 2; } console.log(f({ t: 'a', v: 3 }));",
 		'for await (const x of [pi(1), 0.5]) console.log(x * 3);',
+		'const three = [1.0, 3.0] as const; function f(a: Mode[] | f64[]) { return a[0]! / 2.0; } console.log(f(m), f(l), three.length);',
+		'enum E { A = 1, B = 3 } function f(a: E[] | f64[]) { return a[0]! / 2; } console.log(f([E.B]), f(l));',
 		'const a = [pi(1), 0.5]; for await (const x of a) console.log(x * 3);',
 	]) refused(head + source, /different numeric types|numeric type of (?:an operand|this slot|this value) is not known here|which cannot store it/);
 	// The i32 of a 5 is no value of 0.5 | 5, which holds an f32.
@@ -321,6 +324,51 @@ test('a value that can hold two number types has no single type to read', () => 
 		'async function f(): Promise<5> { return 5; } const p: Promise<Level> = f(); console.log((await p) / 2);',
 	]) refused('type Level = 0.5 | 5; ' + source, /i32 cannot become f32|Numeric storage types differ|different numeric/);
 });
+
+test('code that reads no number accepts a value with two number types', t => compareTyped(t, `
+	type Mode = 1 | 3; type Msg = ['mode', Mode] | ['gain', f64];
+	const rows = [['slow', 1], ['fast', 0.5]] as const; for (const [name, rate] of rows) console.log(name, rate);
+	function names(m: Map<string, Mode> | Map<string, f64>) { let s = ''; for (const [k] of m) s += k; return s; }
+	function topic([name]: Msg) { return name; }
+	function count(x: Mode[] | f64[]) { let n = 0; for (const _ of x) n++; return n; }
+	const a: Mode[] = [1, 3], b: f64[] = [0.1];
+	console.log(names(new Map<string, Mode>([['a', 3]])), names(new Map<string, f64>([['b', 0.1]])), topic(['mode', 3]), topic(['gain', 0.1]), count(a), count(b));
+`, ['slow 1', 'fast 0.5', 'a b mode gain 2 1'], () => {}));
+
+test('a narrowed value of 0.5 | 5 keeps its number type in a field, a list and a Promise', async t => {
+	const head = 'type Level = 0.5 | 5; const level: Level = 5, levels: Level[] = [0.5, 5];';
+	await compareTyped(t, `${load} ${head}
+		const setting = { level }, copy = { ...setting }, found = { v: levels.find(x => x === 5) };
+		const half = (x: { readonly level: Level }) => x.level / 2, first = (x: readonly Level[]) => x[0]! / 2;
+		const held = (x: { readonly v: Level | undefined }) => x.v === undefined ? 0 : x.v / 2;
+		const mixed: (Level | string)[] = [0.5, 5, 'a'];
+		for (const x of mixed.filter(x => x === 5 || x === 'a')) console.log(typeof x === 'number' ? x / 2 : x);
+		async function later(m: Level) { if (m !== 5) return 0; const h = { p: di(3).then(() => m) }, l = [di(3).then(() => m)]; return (await h.p) / 2 + (await l[0]!); }
+		console.log(half(setting), half(copy), first(levels.filter(x => x === 5)), held(found), await later(5));
+	`, ['2.5', 'a', '2.5 2.5 2.5 2.5 7.5'], () => {});
+	for (const value of ['[level] as const', '{ v: [level, 1] } as const']) refused(`${head} const t = ${value};`, /stored as 'f32', but the slot of this constant list shows 5/);
+});
+
+test('a new tuple takes the types of the tuple that its other slots select', t => compareTyped(t, `
+	type Level = 0.5 | 5; enum E { A = 1, B = 3 } type Msg = [true, E] | [false, Level]; type Item = [1, f64] | [2, string];
+	const text = (x: Msg) => String(x[1]), eighth = (m: Item) => m[0] === 1 ? m[1] / 8.0 : m[1];
+	console.log(text([true, E.A]), text([false, 0.5]), text([false, 5]), eighth([1, 0.5]), eighth([1, 4]), eighth([2, 'q']));
+`, ['1 0.5 5 0.0625 0.5 q'], () => {}));
+
+test('handlers of a Promise deliver numbers beside text, undefined and enums', t => compareTyped(t, `${load}
+	enum Mode { Off = 1, On = 3 }
+	async function small(id: int): Promise<u8> { if (id < 0) throw new Error('low'); return 200; }
+	async function large(id: int): Promise<i64> { if (id < 0) throw new Error('low'); return id; }
+	async function word(id: int): Promise<string> { if (id < 0) throw new Error('low'); return 's'; }
+	const two = { p: di(3).then(x => x + 1, () => yes ? 7 : 1) }, some = { p: di(3).then(x => yes ? x + 1 : 'none') };
+	const r = await some.p; console.log((await two.p) / 8.0, typeof r === 'number' ? r / 8.0 : r);
+	let last = word(1).then(null, () => 0); console.log(await last); last = word(-1).then(null, () => 0); console.log(await last);
+	const mode = async (id: int) => await small(id).catch(() => Mode.On); console.log(String(await mode(-1)), String(await mode(1)));
+	const none = await small(-3).catch(() => yes ? 7 : null), name = await small(-3).catch(() => yes ? 7 : 'a');
+	console.log(none === null ? 'n' : none / 2.0, typeof name === 'string' ? name : name / 2.0);
+	for (const i of [3, -3]) { const v = await large(i).catch((): f32 => 0.5); console.log(f64(v) / 8.0); }
+	let at: i64 = 0; await di(-1).catch(() => at = Date.now()); console.log(at > 0);
+`, ['0.5 0.5', 's', '0', '3 200', '3.5 3.5', '0.375', '0.0625', 'true'], () => {}));
 
 test('a number beside text or a bigint has one type in a mapped list and in a record', t => compareTyped(t, `
 	type Text = f64 | string; type Big = f64 | bigint;

@@ -1,7 +1,7 @@
 // SilicTS build-time memory accounting regressions. Project license not selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { firmwareSizeReport, formatFirmwareSizeReport, staticInternalUsage, validateFirmwareMapEnd, validateFirmwareMapSections, validateFirmwareStaticInternal } from '../tools/firmware-size.mjs';
+import { firmwareSizeReport, formatFirmwareSizeReport, staticInternalUsage, validateFirmwareInternalBytes, validateFirmwareMapEnd, validateFirmwareMapSections, validateFirmwareStaticInternal } from '../tools/firmware-size.mjs';
 
 function sample() {
 	return {
@@ -125,6 +125,10 @@ test('the linker map must have the internal RAM sections of the ELF', () => {
 	const changed = [map + ' .dram0.bss 0x3fc9ab70 0x10\r\n', map + 'other 0x3fc9b000 0x10\r\n', map + ' other\r\n                0x40387e00 0x10\r\n', map.replace('0xf947', '0x1947'), map.replace('0x40387d4b', '0x40387d4c'), map.replace(/^\.dram0.*$/m, ''), map + '.dram0.data 0x3fc97e00 0x10\r\n'];
 	for (const bad of changed) assert.throws(() => validateFirmwareMapSections(bad, headers), /sections of the firmware ELF/);
 	assert.throws(() => validateFirmwareMapSections(map, ''), /sections of the firmware ELF/);
+	// The size tool keeps the last line of each name, also one that this check leaves out.
+	validateFirmwareInternalBytes({ usedBytes: 0xf947 + 0xa38 }, headers);
+	for (const [usedBytes, list] of [[0xa38, headers], [0xf947 + 0xa38 + 0xb5, headers], [0, headers], [0, '']])
+		assert.throws(() => validateFirmwareInternalBytes({ usedBytes }, list), /Linker map reports \d+ bytes of internal RAM/);
 	const other = ['', map.slice(memory.length), map.replace('0x3fc88000         0x00053700', '0x3fc88000         0x0005b700'), map.replace('0x40378000 ', '0x40374000 '), map.replace(/^dram0.*$/m, ''),
 		map.replace('Memory Configuration', 'Memory Configuration\r\nmore_seg         0x3fcdb700         0x00001000         rw')];
 	for (const bad of other) assert.throws(() => validateFirmwareMapSections(bad, headers), /another internal RAM/);

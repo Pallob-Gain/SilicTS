@@ -223,6 +223,12 @@ export class SoundTypes {
 			const width = this.machine?.bindings.get(declaration), parts = value.kind === 'union' ? value.items : [value];
 			if (width && width !== 'f64') value = this.union(parts.map(part => part.kind === 'number' ? this.stored(part, width) : part));
 		}
+		// const level: 0.5 | 5 = 5 is an f32, also in the field of { level }, whose type is 5.
+		if (declaration && (ts.isPropertyAssignment(declaration) || ts.isShorthandPropertyAssignment(declaration)) && value.kind === 'number' && value.literal !== undefined) {
+			const source = ts.isPropertyAssignment(declaration) ? declaration.initializer : this.checker.getShorthandAssignmentValueSymbol(declaration)?.valueDeclaration;
+			const storage = source && (this.machine?.kinds.get(source) ?? this.machine?.bindings.get(source));
+			if (storage) value = { ...value, storage };
+		}
 		return { value,
 			readonly: getter ? !setter : declarations.some(readonly) || !!((symbol.links?.checkFlags ?? symbol.checkFlags) & ts.CheckFlags.Readonly), getter: !!getter,
 			write: setter?.parameters[0] ? this.type(this.checker.getTypeAtLocation(setter.parameters[0]), description.substitutions) : undefined,
@@ -256,7 +262,7 @@ export class SoundTypes {
 	literalStorage(value) {
 		const numbers = (value?.kind === 'union' ? value.items : value ? [value] : []).filter(part => part.kind === 'number' || part.kind === 'native');
 		if (!numbers.length || numbers.some(part => (part.literal ?? part.numericMember) === undefined || part.enumeration)) return;
-		const [name, ...others] = new Set(numbers.map(part => part.kind === 'native' ? part.name : undefined));
+		const [name, ...others] = new Set(numbers.map(part => part.kind === 'native' ? part.name : part.storage));
 		return others.length ? undefined : name ?? this.machine?.literalKind?.(value.type);
 	}
 	stored(part, name) {

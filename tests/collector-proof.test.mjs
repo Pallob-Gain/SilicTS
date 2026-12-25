@@ -173,6 +173,21 @@ for (let turn = 0; turn < 3; turn++) console.log(table(600));`);
 		await buildAot({ input: file, output, clang }, { quiet: true });
 		assert.deepEqual(logs(run(output, [], '')), expected);
 	});
+	// Each callback and captured variable of a single site is one of 256.
+	const many = (count, line) => Array.from({ length: count }, (_, i) => line.replaceAll('#', String(i))).join('\n');
+	for (const [name, count, line, live, more] of [['callbacks', 150, 'menu.calls.push(() => menu.calls.length + #);', 'live.push(() => i);', 120],
+		['variables', 110, 'let n#: int = 0; menu.calls.push(() => { n#++; return menu.calls.length + n#; });', 'live.push(() => i);', 160]]) {
+		const { file, policy } = compile(name, `interface Menu { calls: (() => int)[] }
+function build(): int { const menu: Menu = { calls: [] }; ${many(count, line)} let sum: int = 0; for (const call of menu.calls) sum += call(); return menu.calls.length; }
+console.log(build());
+const live: (() => int)[] = [];
+for (let i: int = 0; i < ${more}; i++) ${live}
+let total: int = 0;
+for (const call of live) total += call();
+console.log(total);`);
+		assert.equal(policy, 'retained');
+		assert.deepEqual(interpret(file), [count, more * (more - 1) / 2].map(String));
+	}
 	// The cycle keeps one row, one closure and one text at a time.
 	const { file, policy } = compile('small', `${table}
 interface Page { self: Page | null; last: Row | null; text: string; read: (() => int) | null }

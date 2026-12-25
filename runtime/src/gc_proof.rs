@@ -62,6 +62,9 @@ const SLOT_BYTES: usize = super::MAX_STRING_STORAGE_BYTES / 16;
 /// A mount creates one object of each single site. All of them share a quarter
 /// of the object limit.
 const SINGLES: usize = crate::values::MAX_CONTAINERS / 4;
+/// Callbacks, captured variables and promises have a smaller limit each. The
+/// same share applies to it.
+const ASYNC_SINGLES: usize = super::async_state::MAX_ASYNC / 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -1088,6 +1091,14 @@ impl<'a> Proof<'a> {
                 reasons.push(format!(
                     "cycles made once can keep {singles} objects of single sites and {} bytes of fields and entries, more than {SINGLES} and {SLOT_BYTES}",
                     total.bytes));
+            }
+            let count = |wanted: fn(Kind) -> bool| owned.iter()
+                .filter(|node| *node >= SHARED && single[*node] && wanted(self.nodes[*node].1)).count();
+            let calls = count(|kind| matches!(kind, Kind::Closure(_) | Kind::Resolver));
+            let (cells, promises) = (count(|kind| kind == Kind::Cell), count(|kind| kind == Kind::Promise));
+            if calls.max(cells).max(promises) > ASYNC_SINGLES {
+                reasons.push(format!(
+                    "cycles made once can keep {calls} callbacks, {cells} captured variables and {promises} promises of single sites, more than {ASYNC_SINGLES} of one kind"));
             }
         }
         Ok(Report {
