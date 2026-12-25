@@ -79,6 +79,49 @@ async function main(id: int, b: boolean) {
 main(1, true).then(() => main(0, false));`, ['1 0.75 2', '1 2 1', '1 2 0.75 2.5', '2 0 0.25', '3 3.5 1',
 	'2 no 2', '2 2 3', '1 2 0.75 2.5', '2 4 4.5', '3 4.5 2'], () => {}));
 
+test('a number beside a promise takes the type of its place', { timeout: 420000 }, t => compareTyped(t, `
+async function text(id: int): Promise<string> { return 's' + id; }
+async function real(id: int): Promise<f64> { if (id < 0) throw new Error('low'); return id; }
+async function reals(id: int): Promise<f64[]> { return [id]; }
+async function point(id: int): Promise<{ v: f64 }> { return { v: id }; }
+function half(v: Promise<string> | f64): f64 { return typeof v === 'number' ? v / 2 : 0; }
+function literal(b: boolean): Promise<string> | f64 { return b ? 7 : text(1); }
+function typed(b: boolean, n: int): Promise<string> | f64 { return b ? n : text(1); }
+function either(b: boolean, n: int) { if (b) return real(1); return n; }
+async function result(b: boolean): Promise<f64 | string> { return b ? 7 : text(1); }
+async function nested(a: boolean, b: boolean, n: int, k: int) { const x = await (a ? (b ? n : k) : real(3)); return x / 2; }
+async function three(k: int, n: int, x: f64): Promise<f64> { const v = await (k === 0 ? n : k === 1 ? x : text(1)); return typeof v === 'string' ? 0 : v / 2; }
+async function main() {
+	const a = literal(true), b = typed(true, 9), c = either(false, 5), d = await result(true), kept: (Promise<f64> | f64)[] = [];
+	console.log(half(true ? 7 : text(1)), typeof a === 'number' ? a / 2 : 0, typeof b === 'number' ? b / 2 : 0, typeof c === 'number' ? c / 2 : 0, typeof d === 'number' ? d / 2 : 0);
+	console.log(await nested(true, true, 5, 7), await nested(true, false, 5, 7), await nested(false, true, 5, 7), await three(0, 7, 2.5), await three(1, 7, 2.5), await three(2, 7, 2.5));
+	for (const id of [1, -1]) kept.push(id > 0 ? 6.5 : real(3));
+	for (const item of kept) console.log((await item) / 2);
+	for await (const x of [real(3), 2, 2.5]) console.log(x / 4);
+	const list = [real(3), 1]; list.push(5); for (const item of list) { const v = await item; console.log(v / 2); }
+	for (const ok of [true, false]) { const l = await (ok ? reals(3) : [5, 6]), o = await (ok ? point(3) : { v: 5 }); console.log(l[0]! / 2, o.v / 2); }
+	const cache = new Map<string, f64>([['a', 0.5]]); console.log(await (cache.get('a') ?? real(3)), (await (cache.get('b') ?? real(3))) / 2);
+	console.log((await real(-1).catch(() => 1)) / 2, (await real(3).catch(() => 1)) / 2, (await real(-1).then(v => v + 1, () => 5)) / 2, (await real(-1).catch(async () => { await 0; return 5; })) / 2);
+	console.log((await real(-1).catch(e => { console.log(e.message); return e.message === 'low' ? 3 : 0; })) / 2, (await real(3).then(v => { if (v > 2) return real(5); return v; })) / 2);
+	const all = await Promise.all([real(3), real(-1).catch(() => 1)]); console.log(all.map(v => v / 2).join());
+}
+main();
+`, ['3.5 3.5 4.5 2.5 3.5', '2.5 3.5 1.5 3.5 1.25 0', '3.25', '1.5', '0.75', '0.5', '0.625', '1.5', '0.5', '2.5', '1.5 1.5', '2.5 2.5',
+	'0.5 1.5', '0.5 1.5 2.5 2.5', 'low', '1.5 2.5', '1.5,0.5'], () => {}));
+
+test('a number or a fallback that the promise beside it cannot store is an error', () => {
+	const whole = 'async function whole(id: int): Promise<int> { return id; } async function real(id: int): Promise<f64> { return id; }\n';
+	const lost = /The Promises beside this value deliver 'i32', which cannot store it\. Convert the value/;
+	for (const [source, message] of [
+		['async function f(b: boolean) { return await (b ? whole(1) : 6.5); }', lost],
+		['async function f(b: boolean, w: i64) { return await (b ? whole(1) : w); }', lost],
+		['const cache = new Map<string, f64>(); async function f() { return await (cache.get("a") ?? whole(1)); }', lost],
+		['async function f() { return await whole(1).catch(() => 0.5); }', /One result of this Promise is 'i32' and another one is 'f32'\. Give the callbacks one result type, for example \(\): i32 =>/],
+		['async function f(k: int) { return await real(1).catch(() => k); }', /One result of this Promise is 'f64' and another one is 'i32'\. Give the callbacks one result type, for example \(\): f64 =>/],
+	]) assert.throws(() => compile(whole + source), message, source);
+	compile(whole + 'async function f(k: int) { return await real(1).catch((): f64 => k); }');
+});
+
 test('promises with different number types cannot take the place of each other', () => {
 	const pair = `async function g(b: boolean) { return b ? 3 : undefined; } async function h(b: boolean) { return b ? undefined : 4.5; }`;
 	const same = /These Promises deliver different numeric types\. Declare the same result type/;
@@ -93,9 +136,11 @@ async function main(b: boolean) { ${use} console.log((r ? r : 5) / 2); } main(tr
 	compile('async function whole(b: boolean) { return b ? 3 : 4; } async function mixed(b: boolean) { if (b) return await whole(b); return 0.5; } mixed(true);');
 });
 
-// Chains such as function f2(b) { return b ? f1(b) : f1(!b); } visit each function once.
+// Chains such as p2 = b ? p1 : p1 and function f2(b) { return b ? f1(b) : f1(!b); } visit each value once.
 test('the time to compile functions that forward promises grows with their number', { timeout: 60000 }, () => {
 	compile(`async function f0(b: boolean) { return b ? 3 : undefined; }
 ${Array.from({ length: 40 }, (_, i) => `function f${i + 1}(b: boolean) { return b ? f${i}(b) : f${i}(!b); }`).join('\n')}
 async function main() { console.log((await f40(true)) ?? 5); } main();`);
+	for (const [type, use] of [['Promise<f64[]>', '(await p40)'], ['f64[]', 'p40']]) compile(`${type[0] === 'P' ? 'async ' : ''}function p(id: int): ${type} { return [id]; }
+async function main(k: int) { const p0 = p(1); ${Array.from({ length: 40 }, (_, i) => `const p${i + 1} = k === ${i} ? p${i} : p${i};`).join(' ')} console.log(${use}[0]! / 2); } main(1);`);
 });

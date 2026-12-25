@@ -295,6 +295,13 @@ function expressionRules(validator, options) {
 			const value = infer(source.arguments[0]);
 			return value && (typeof value === 'string' ? value : constantType(value));
 		}
+		// The numbers that a constructor stores in a field without a type.
+		function constructorWrites(decl) {
+			const found = (validator.assignments.get(decl.symbol) ?? []).filter(write => ts.isBinaryExpression(write) && write.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+				ts.isPropertyAccessExpression(write.left) && ts.isConstructorDeclaration(ts.findAncestor(write, ts.isFunctionLike) ?? write) && ts.findAncestor(write, ts.isFunctionLike).parent === decl.parent &&
+				numericResult(checker.getTypeAtLocation(write.right), types)).map(write => write.right);
+			return found.length ? found : undefined;
+		}
 		function inferredCall(expr, decl = checker.getResolvedSignature(expr)?.declaration, isAwaited = false) {
 			if (!decl?.body || decl.type || decl.asteriskToken || isAwaited !== !!decl.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword))
 				return;
@@ -393,6 +400,12 @@ function expressionRules(validator, options) {
 						return kind && (typeof kind === 'string' ? kind : constantType(kind));
 					}
 					// The name of a field stands for its value here.
+					const written = decl && ts.isPropertyDeclaration(decl) && !decl.type && !decl.initializer && constructorWrites(decl);
+					if (written) {
+						const parts = written.map(infer);
+						if (parts.every(Boolean) && !parts.includes('open')) return commonType(parts.map(part => typeof part === 'string' ? part : constantType(part)), { pointer });
+						return;
+					}
 					if (decl?.name === expr && ts.isPropertyDeclaration(decl) && decl.initializer) {
 						const kind = infer(decl.initializer);
 						return kind && (typeof kind === 'string' ? kind : constantType(kind));
@@ -672,10 +685,21 @@ export function inferConstantBindings(validator, declarations, options) {
 				&& !(d.parent.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using)))) continue;
 		// The enum itself is the type of let mode = Mode.Idle.
 		if (options.enumWidth?.(validator.checker.getTypeAtLocation(d.name))) continue;
-		const initial = options.constant(d.initializer);
+		const initial = options.constant(d.initializer) ?? firstConstant(d);
 		if (!initial && (d.initializer || !ts.isVariableDeclaration(d))) continue;
 		files.add(d.getSourceFile());
 		groups.set(d, { initial, writes: [], bitwise: false });
+	}
+	// class A { n; constructor() { this.n = 0; } } starts the field with a
+	// constant, like class A { n = 0; }, if the constructor stores no other number.
+	function firstConstant(d) {
+		if (d.initializer || !ts.isPropertyDeclaration(d)) return;
+		const stored = (assignments.get(d.symbol) ?? []).filter(write => ts.isBinaryExpression(write) && write.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+			ts.isPropertyAccessExpression(write.left)).filter(write => {
+			const owner = ts.findAncestor(write, ts.isFunctionLike);
+			return owner && ts.isConstructorDeclaration(owner) && owner.parent === d.parent;
+		}).map(write => options.constant(write.right));
+		return stored.length && stored.every(Boolean) ? stored[0] : undefined;
 	}
 	reductions = indexReductions(validator, options, groups, files, keyOf, aliases, callbacks);
 	function markWidths(node) {

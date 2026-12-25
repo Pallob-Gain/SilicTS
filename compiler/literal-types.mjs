@@ -49,11 +49,14 @@ export function pairLiterals(node, checker, found) {
 		const list = checker.getNonNullableType(typeAt(source));
 		return { source, type: checker.getIndexTypeOfType(list, ts.IndexKind.Number) ?? elementType(checker, list, 0, at) };
 	};
+	// The literal of ready ? load() : [1, 2] can take the type that load delivers.
+	const delivered = item => [item, ...parts(checker, item.type).map(part => checker.getPromisedTypeOfPromise(part)).filter(Boolean)
+		.map(type => ({ source: item.source, type }))];
 	function pair(values, declared = []) {
 		const items = values.filter(value => !ts.isOmittedExpression(value)).flatMap(alternatives);
 		const literals = items.filter(isLiteral), others = items.filter(item => !isLiteral(item))
 			.map(item => ts.isSpreadElement(item) ? element(item.expression, item) : { source: item, type: typeAt(item) })
-			.concat(declared).filter(({ type }) => parts(checker, type).some(part => part.flags & ts.TypeFlags.Object));
+			.concat(declared).flatMap(delivered).filter(({ type }) => parts(checker, type).some(part => part.flags & ts.TypeFlags.Object));
 		if (others.length) for (const literal of literals) others.some(({ source, type }) => found(literal, checker.getNonNullableType(type), source));
 		else if (literals.length > 1) {
 			// New literals share the slots of their elements and properties.

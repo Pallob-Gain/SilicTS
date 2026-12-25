@@ -314,7 +314,7 @@ export function machineExpressions(validator, declarations, options) {
 	}
 	function convert(node, to, extra) {
 		// A Promise and the bigint of x: f64 | bigint keep what they hold.
-		if (!to || !node || isBigInt(typeAt(node)) || promised(typeAt(node)).length) return;
+		if (!to || !node || isBigInt(typeAt(node)) || promised(typeAt(node)).length && !holdsPlain(typeAt(node))) return;
 		if (parameterValue(node) && (!extra?.mode || extra.mode === 'index')) return genericError(node);
 		// An index can lose a fraction. Preserve the original value for 98121.
 		const from = expression(node, extra?.mode === 'index' ? undefined : to);
@@ -323,6 +323,11 @@ export function machineExpressions(validator, declarations, options) {
 		// Without a known source there is no conversion, and the value would
 		// keep a type that its new place may not have.
 		else if (!js(node) && (!extra?.mode || extra.mode === 'common') && holdsNumber(typeAt(node))) report(node, 98019, unknownNumber);
+	}
+	// The number of f64 | Promise<string> takes the type of its place.
+	function holdsPlain(type) {
+		type = checker.getNonNullableType(type);
+		return (type.isUnion() ? type.types : [type]).some(part => numeric(part) || types.nativeKind(part));
 	}
 	function generatorChannel(decl, index) {
 		const note = decl?.type ?? (decl && jsdocType(decl));
@@ -337,7 +342,7 @@ export function machineExpressions(validator, declarations, options) {
 		const note = decl.type ?? jsdocType(decl);
 		if (note) {
 			const t = checker.getTypeFromTypeNode(note);
-			return annotated(t) ?? annotated(checker.getPromisedTypeOfPromise(t)) ?? (js(decl) ? undefined : literalKind(t));
+			return annotated(t) ?? annotated(checker.getPromisedTypeOfPromise(t)) ?? (js(decl) ? undefined : literalKind(checker.getPromisedTypeOfPromise(t) ?? t));
 		}
 		return contexts.get(decl);
 	}
@@ -357,7 +362,13 @@ export function machineExpressions(validator, declarations, options) {
 			results.set(decl, own);
 			return own;
 		}
-		const variants = numericReturns(decl.body).map(n => isAsync(decl) && promised(typeAt(n)).length ? awaited(n) : term(n)).filter(Boolean);
+		const values = numericReturns(decl.body);
+		if (!isAsync(decl) && values.some(n => promised(typeAt(n)).length)) {
+			const kind = forwards(decl);
+			results.set(decl, kind);
+			return kind;
+		}
+		const variants = values.map(n => isAsync(decl) && promised(typeAt(n)).length ? awaited(n) : term(n)).filter(Boolean);
 		const result = variants.length ? commonType(variants.map(t => typeof t === 'string' ? t : constantType(t)), { pointer }) : undefined;
 		results.set(decl, result);
 		return result;
@@ -766,6 +777,8 @@ export function machineExpressions(validator, declarations, options) {
 		if (ts.isVariableDeclaration(decl) && ts.isVariableDeclarationList(decl.parent) &&
 			ts.isForOfStatement(decl.parent.parent)) return annotated(typeAt(decl.name));
 		if (decl.initializer) {
+			// A variable without a number has no width. The walk visits its initializer once.
+			if (ts.isVariableDeclaration(decl) && ts.isIdentifier(decl.name) && widthless(typeAt(decl.name))) return;
 			const kind = expression(decl.initializer);
 			if (kind) bindings.set(decl, kind);
 			return kind;
@@ -779,7 +792,8 @@ export function machineExpressions(validator, declarations, options) {
 	function constructedField(decl) {
 		const writes = (validator.assignments.get(symbolOf(decl.name)) ?? []).filter(write => ts.isBinaryExpression(write) &&
 			write.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.findAncestor(write, ts.isFunctionLike)?.parent === decl.parent &&
-			ts.isConstructorDeclaration(ts.findAncestor(write, ts.isFunctionLike)) && holdsNumber(typeAt(write.right)));
+			ts.isConstructorDeclaration(ts.findAncestor(write, ts.isFunctionLike)) && (holdsNumber(typeAt(write.right)) || promised(typeAt(write.right)).length));
+		if (writes.some(write => promised(typeAt(write.right)).length)) return settled(writes.map(write => write.right), decl).own;
 		const terms = writes.map(write => term(write.right));
 		if (!terms.length || !terms.every(Boolean)) return;
 		const kind = commonType(terms.map(t => typeof t === 'string' ? t : constantType(t)), { pointer });
@@ -879,6 +893,12 @@ export function machineExpressions(validator, declarations, options) {
 			if (decl.parent.parent.awaitModifier) {
 				const width = settledElements(iterable);
 				if (width) return width;
+				// The numbers beside the Promises of a list can have another type.
+				const held = promised(indexType(checker.getNonNullableType(typeAt(iterable)))).filter(holdsNumber);
+				if (held.length) {
+					const own = arrayElement(iterable);
+					return held.every(type => (annotated(type) ?? literalKind(type)) === own) ? own : undefined;
+				}
 			}
 			return projectedMember(iterable, 'cursor') ?? arrayElement(iterable);
 		}
@@ -887,7 +907,7 @@ export function machineExpressions(validator, declarations, options) {
 		return constant(node) ?? expression(node, destination);
 	}
 	function joined(nodes, destination, op) {
-		if (nodes.some(n => promised(typeAt(n)).length)) return settled(nodes, nodes[0].parent);
+		if (nodes.some(n => promised(typeAt(n)).length)) return settled(nodes, nodes[0].parent, destination).own;
 		const param = nodes.find(parameterValue);
 		if (param && nodes.some(n => numeric(typeAt(n)) || types.nativeKind(typeAt(n)))) return genericError(param);
 		if (!destination) {
@@ -906,6 +926,10 @@ export function machineExpressions(validator, declarations, options) {
 		const result = commonType(arms, { destination, pointer, op });
 		for (const node of nodes) convert(node, result, { mode: 'common' });
 		return result;
+	}
+	function widthless(type) {
+		type = checker.getNonNullableType(type);
+		return (type.isUnion() ? type.types : [type]).every(part => part.flags & ts.TypeFlags.Object && !types.nativeKind(part));
 	}
 	function holdsNumber(type) {
 		type = checker.getNonNullableType(type);
@@ -1402,7 +1426,7 @@ export function machineExpressions(validator, declarations, options) {
 				arrayKinds.set(node, common);
 				return common;
 			}
-			const to = context && tupleSlot(indexType(context)) || (js(node) ? undefined : enumWidth(indexType(typeAt(node))));
+			const to = context && tupleSlot(indexType(context)) || (js(node) ? undefined : enumWidth(indexType(typeAt(node))) ?? besidePromises(node));
 			// An element copied from a spread contributes its actual storage
 			// kind to the common type. Break cycles in self-referential input.
 			arrayKinds.set(node, undefined);
@@ -1457,7 +1481,7 @@ export function machineExpressions(validator, declarations, options) {
 	// The width of the numbers that a new literal holds beside other values.
 	function mixedWidth(node, path) {
 		const widths = new Map();
-		if (!freshWidths(node, widths, { checker, term, annotated, sources: [] })) return;
+		if (!freshWidths(node, widths, { checker, term: listTerm, annotated, sources: [] })) return;
 		const found = widths.get(JSON.stringify(path));
 		return found && joinWidths(found, pointer);
 	}
@@ -1470,47 +1494,107 @@ export function machineExpressions(validator, declarations, options) {
 	// The values of a ? b : c, a ?? b, a || b and a && b, with the 0 of 0 && b.
 	function choices(node) {
 		node = unwrap(node);
+		if (!promised(typeAt(node)).length) return [node];
 		if (ts.isConditionalExpression(node)) return [node.whenTrue, node.whenFalse].flatMap(choices);
 		return ts.isBinaryExpression(node) && choice.has(ts.tokenToString(node.operatorToken.kind)) ? [node.left, node.right].flatMap(choices) : [node];
 	}
 	// Promises that can take the place of each other need one number type,
 	// because no conversion follows the await. A number beside them converts.
-	function settled(nodes, join) {
+	// kind is what these Promises deliver, own is the type of the numbers beside them.
+	function settled(nodes, join, destination) {
 		const arms = nodes.flatMap(choices), held = [], plain = [];
 		for (const arm of arms) {
 			const results = promised(typeAt(arm));
 			if (results.some(type => annotated(type) || holdsNumber(type))) held.push(arm);
-			else if (!results.length && (annotated(typeAt(arm)) || holdsNumber(typeAt(arm)))) plain.push(arm);
+			else if (!results.length && holdsPlain(typeAt(arm))) plain.push(arm);
 		}
 		const found = held.map(awaited), kind = same(found);
-		if (!js(join) && new Set(found.filter(Boolean)).size > 1)
-			return report(join, 98019, 'These Promises deliver different numeric types. Declare the same result type for the functions that create them.');
-		if (kind) for (const arm of plain) convert(arm, kind);
-		return kind;
+		if (!js(join) && new Set(found.filter(Boolean)).size > 1) {
+			report(join, 98019, 'These Promises deliver different numeric types. Declare the same result type for the functions that create them.');
+			return {};
+		}
+		// A join inside another one keeps the type that the outer join chose.
+		const outer = plain.map(arm => owners.get(arm)).find(item => item && item.join !== join && ts.findAncestor(join, at => at === item.join));
+		if (outer) return { kind, own: outer.own };
+		const terms = plain.map(arm => term(arm, destination)).filter(Boolean), widths = terms.map(t => typeof t === 'string' ? t : constantType(t));
+		const lost = kind && !destination && !js(join) && plain.find(arm => {
+			const t = term(arm);
+			return t && (typeof t === 'string' ? commonType([kind, t], { pointer }) !== kind : !isFloat(kind) && !holds(kind, t, pointer));
+		});
+		if (lost) {
+			report(lost, 98019, `The Promises beside this value deliver '${kind}', which cannot store it. Convert the value or declare the same type.`);
+			return {};
+		}
+		const own = destination ?? kind ?? (widths.length ? commonType(widths, { pointer }) : undefined);
+		if (own) for (const arm of plain) {
+			owners.set(arm, { join, own });
+			convert(arm, own);
+		}
+		return { kind, own };
+	}
+	const owners = new Map();
+	// The await of p.catch(f) delivers the number of p or the result of f.
+	function settledHandlers(join, handlers, base) {
+		const known = handlers.map(item => ({ item, kind: returns(item) })).filter(({ item, kind }) => kind || numericReturns(item.body).some(value => holdsPlain(typeAt(value)) || promised(typeAt(value)).length));
+		const kinds = [base, ...known.map(({ kind }) => kind)].filter(Boolean);
+		if (!kinds.length) return;
+		const to = base ?? commonType(kinds, { pointer });
+		for (const { item, kind } of known) {
+			if (kind === to) continue;
+			const values = numericReturns(item.body), fits = value => {
+				const t = term(value), own = types.nativeKind(checker.getNonNullableType(typeAt(value)));
+				return !promised(typeAt(value)).length && t && (!own || own === to) && (typeof t === 'string' ? commonType([to, t], { pointer }) === to : isFloat(to) || holds(to, t, pointer));
+			};
+			if (item.type || jsdocType(item) || !values.filter(value => holdsPlain(typeAt(value)) || promised(typeAt(value)).length).every(fits))
+				return report(join, 98019, `One result of this Promise is '${to}' and another one is '${kind}'. Give the callbacks one result type, for example (): ${to} => ...`);
+			contexts.set(item, to);
+			results.delete(item);
+		}
+		return to;
+	}
+	// The numbers of [load(1), 2] take the type that load delivers.
+	function besidePromises(list) {
+		const items = list.elements.filter(item => !ts.isOmittedExpression(item) && !ts.isSpreadElement(item));
+		if (items.some(item => promised(typeAt(item)).length)) return settled(items, list).own;
+	}
+	function listTerm(item) {
+		const list = holder(item);
+		return ts.isArrayLiteralExpression(list) && !js(list) && !checker.isTupleType(typeAt(list)) && besidePromises(list) || term(item);
 	}
 	// An ordinary function that passes on the Promises of other functions.
 	const forwarded = new Map();
 	function forwards(decl) {
 		if (!forwarded.has(decl)) {
 			forwarded.set(decl, undefined);
-			forwarded.set(decl, settled(numericReturns(decl.body), decl));
+			forwarded.set(decl, settled(numericReturns(decl.body), decl, signatureResult(decl)).own);
 		}
 		return forwarded.get(decl);
 	}
 	// A function that returns a Promise passes its number on unchanged.
 	function checkResult(value, to, owner) {
 		if (js(value) || !isAsync(owner) || !promised(typeAt(value)).length) return convert(value, to, { inferred: !signatureResult(owner) });
-		const from = awaited(value);
-		if (from && from !== to) report(value, 98019, `This Promise delivers '${from}', but the function returns '${to}'. Return the awaited value, which converts, or declare the same result type.`);
+		const from = same(choices(value).filter(arm => promised(typeAt(arm)).length).map(awaited));
+		if (!from || from === to) convert(value, to, { inferred: !signatureResult(owner) });
+		else report(value, 98019, `This Promise delivers '${from}', but the function returns '${to}'. Return the awaited value, which converts, or declare the same result type.`);
 	}
 	// The number type that an await of this expression delivers.
 	// TypeScript shows Promise<1 | undefined> for a result that is always 1
 	// or missing, and its literals name the storage.
+	const delivered = new Map();
 	function awaited(node) {
+		if (delivered.has(node)) return delivered.get(node);
+		const kind = awaitedKind(node);
+		if (kind) delivered.set(node, kind);
+		return kind;
+	}
+	function awaitedKind(node) {
 		for (const seen = new Set();;) {
 			node = unwrap(node);
 			const arms = choices(node);
-			if (arms.length > 1) return settled(arms, node);
+			if (arms.length > 1) {
+				const { kind, own } = settled(arms, node);
+				return kind ?? own;
+			}
 			const decl = ts.isIdentifier(node) && symbolOf(node)?.valueDeclaration;
 			if (!decl || seen.has(decl) || !ts.isVariableDeclaration(decl) || decl.type || !decl.initializer || validator.assignments.get(symbolOf(node))?.length) break;
 			seen.add(decl);
@@ -1523,7 +1607,8 @@ export function machineExpressions(validator, declarations, options) {
 			const { declaration } = checker.getResolvedSignature(node) ?? {};
 			if (declaration?.body && !declaration.type) return;
 		}
-		return same(promised(type).filter(part => annotated(part) || holdsNumber(part)).map(part => annotated(part) ?? literalKind(part)));
+		const shownParts = checker.getNonNullableType(type), plain = (shownParts.isUnion() ? shownParts.types : [shownParts]).filter(part => !checker.getPromisedTypeOfPromise(part) && (numeric(part) || types.nativeKind(part)));
+		return same([...promised(type).filter(part => annotated(part) || holdsNumber(part)), ...plain].map(part => annotated(part) ?? literalKind(part)));
 	}
 	function projectedMember(node, member) {
 		const seen = new Set();
@@ -1561,7 +1646,7 @@ export function machineExpressions(validator, declarations, options) {
 				return;
 			}
 			if (ts.isArrayLiteralExpression(node)) {
-				return same(node.elements.map(awaited));
+				return same(node.elements.map(awaited)) ?? besidePromises(node);
 			}
 			// A const array binding still permits element replacement. Follow
 			// immutable cursor aliases only, never infer from a mutable array.
@@ -1944,6 +2029,9 @@ export function machineExpressions(validator, declarations, options) {
 			if (fulfilled && args.length === 1 && !node.typeArguments &&
 				numeric(checker.getPromisedTypeOfPromise(typeAt(node))))
 				resolved.awaited = returns(handler);
+			const handlers = args.slice(0, 2).map(unwrap).filter(arg => ts.isArrowFunction(arg) || ts.isFunctionExpression(arg));
+			if (!node.typeArguments && args.length && handlers.length === args.length && (name === 'catch' || args.length === 2) && holdsNumber(checker.getPromisedTypeOfPromise(typeAt(node)) ?? typeAt(node)))
+				resolved.awaited = settledHandlers(node, handlers, name === 'catch' ? awaited(prop.expression) : undefined);
 			if (name === 'finally' || (!args.length && (name === 'then' || name === 'catch')))
 				resolved.awaited = awaited(prop.expression);
 		}
@@ -2272,14 +2360,22 @@ export function machineExpressions(validator, declarations, options) {
 	// Without other evidence, the literals of 3 | undefined name the storage.
 	// A test such as x === 3 also shows a literal, so ask the declaration too.
 	function literalValue(node, type) {
-		const symbol = symbolOf(unwrap(node)), numbers = [];
+		const symbol = symbolOf(unwrap(node)), numbers = [], call = unwrap(node);
+		// list.find(x => x === 3) shows 3, but the element keeps the width of the list.
+		const slot = symbol?.valueDeclaration, made = slot && ts.isVariableDeclaration(slot) && !slot.type && slot.initializer && !validator.assignments.get(symbol)?.length ? unwrap(slot.initializer) : call;
+		if (ts.isCallExpression(made) && !checker.getResolvedSignature(made)?.declaration?.body) {
+			const list = ts.isPropertyAccessExpression(made.expression) && checker.getNonNullableType(typeAt(made.expression.expression)), element = list && checker.isArrayType(list) && typeArguments(list)[0];
+			return element && made !== node && holdsNumber(element) ? literalKind(element) : undefined;
+		}
 		for (const shown of [type, symbol && checker.getTypeOfSymbol(symbol)]) {
 			if (!shown) continue;
 			const present = checker.getNonNullableType(shown);
 			numbers.splice(0, numbers.length, ...(present.isUnion() ? present.types : [present]).filter(numeric));
 			if (!numbers.length || !numbers.every(part => part.flags & ts.TypeFlags.NumberLiteral)) return;
 		}
-		return joinedLiterals(numbers);
+		// Without a declared place 3 is stored as an int and 0.5 as an f32.
+		const kind = joinedLiterals(numbers);
+		return numbers.every(part => joinedLiterals([part]) === kind) ? kind : undefined;
 	}
 	function expression(node, destination) {
 		if (!node || inProgress.has(node)) return;
@@ -2604,6 +2700,7 @@ export function machineExpressions(validator, declarations, options) {
 		if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && isTarget(node)) checkTarget(node);
 		if (ts.isConditionalExpression(node) || ts.isBinaryExpression(node) && choice.has(ts.tokenToString(node.operatorToken.kind))) checkJoin(node);
 		if (ts.isArrayLiteralExpression(node)) checkElements(node);
+		if (ts.isAwaitExpression(node)) checkAwait(node);
 		if (ts.isFunctionLike(node)) checkResults(node);
 		if (ts.isBindingElement(node) && node.initializer) checkDefault(node);
 		if (ts.isForOfStatement(node) && !ts.isVariableDeclarationList(node.initializer)) loopStore(node);
@@ -2671,6 +2768,12 @@ export function machineExpressions(validator, declarations, options) {
 		if (patternTargets.has(list) || isCopied(list) || checker.isTupleType(typeAt(list))) return;
 		const context = contextOf(list), written = context && indexType(checker.getNonNullableType(context));
 		checkAlternatives(list.elements, objectParts(written).length ? written : indexType(typeAt(list)), list);
+	}
+	// So do the lists that await (ready ? load() : list) can deliver.
+	function checkAwait(node) {
+		const arms = alternatives(node.expression);
+		if (arms.some(arm => promised(typeAt(arm)).length)) for (const arm of arms)
+			if (!isLiteral(arm)) checkShared(arm, checker.getAwaitedType(typeAt(arm)), typeAt(node), node);
 	}
 	// So do the results of a function without a written type.
 	function checkResults(decl) {
@@ -2788,7 +2891,7 @@ export function machineExpressions(validator, declarations, options) {
 	}
 	function projectLiteral(node, values, type, settles, promised, undeclared) {
 		const widths = new Map(settles ? [['[]', [settles]]] : []), names = new Map(), sources = [];
-		if (!values.every(value => freshWidths(value, widths, { checker, term, annotated, arrayElement, sources, written: literalSlot }))) return false;
+		if (!values.every(value => freshWidths(value, widths, { checker, term: listTerm, annotated, arrayElement, sources, written: literalSlot }))) return false;
 		const tools = { checker, annotated, pointer, exact: true, literalWidth: ts.isSatisfiesExpression(node) ? tupleSlot : undefined };
 		const text = projectedArgument(type, widths, { ...tools, names });
 		// Nothing changes if TypeScript already shows these widths.
