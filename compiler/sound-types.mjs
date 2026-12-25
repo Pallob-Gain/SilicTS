@@ -154,9 +154,14 @@ export class SoundTypes {
 	}
 	union(items) {
 		const flattened = items.flatMap(item => item.kind === 'union' ? item.items : [item]);
-		const unique = flattened.filter((item, index) => !flattened.slice(0, index).some(previous => previous === item ||
-			(previous.kind === item.kind && ['native', 'number', 'string', 'undefined', 'null'].includes(item.kind) && previous.name === item.name && previous.literal === item.literal
-				&& previous.numericMember === item.numericMember && previous.enumeration === item.enumeration)));
+		const scalar = (a, b) => a === b || a.kind === b.kind && ['native', 'number', 'string', 'undefined', 'null'].includes(a.kind) && a.name === b.name && a.literal === b.literal &&
+			a.numericMember === b.numericMember && a.enumeration === b.enumeration;
+		// Two reads of one Promise describe the same value, so ready ? p : p does not double its description.
+		const keys = item => Object.keys(item).filter(key => key !== 'args' && item[key] !== undefined);
+		const same = (a, b) => scalar(a, b) || a.kind === 'object' && b.kind === 'object' && a.args?.length && a.args.length === b.args?.length && a.type === b.type &&
+			keys(a).length === keys(b).length && keys(a).every(key => a[key] === b[key]) && a.args.every((arg, i) => same(arg, b.args[i]) || arg.kind === 'union' && b.args[i].kind === 'union' && arg.items.length === b.args[i].items.length && arg.items.every((item, j) => scalar(item, b.args[i].items[j])));
+		const unique = [];
+		for (const item of flattened) if (!unique.some(previous => same(previous, item))) unique.push(item);
 		return unique.length === 1 ? unique[0] : { kind: 'union', items: unique };
 	}
 	receiverDeclaration(declaration) {
@@ -299,10 +304,22 @@ export class SoundTypes {
 			for (const [index, name] of exact.entries()) {
 				const parameter = this.checker.getTypeAtLocation(signature.declaration.typeParameters[index]);
 				if (name && name !== 'f64') result.set(parameter, this.stored({ type: shown?.[index] }, name));
+				else if (name && this.parts(shown?.[index]).some(part => this.nativeKind(part)))
+					result.set(parameter, this.union(this.parts(shown[index]).map(part => this.nativeKind(part) || part.flags & ts.TypeFlags.NumberLike ? { kind: 'number' } : this.type(part, outer))));
 				else if (!result.has(parameter) && shown?.[index]) result.set(parameter, this.type(shown[index], outer));
 			}
 		}
 		return result;
+	}
+	// read().catch(() => NaN) stores an f64, but TypeScript infers the f32 of NaN.
+	widensResult(node) {
+		const exact = this.machine?.exactCalls?.get(node);
+		if (!exact?.includes('f64')) return false;
+		const shown = this.checker.getTypeArgumentsForResolvedSignature(this.checker.getResolvedSignature(node));
+		return exact.some((name, index) => name === 'f64' && this.parts(shown?.[index]).some(part => this.nativeKind(part)));
+	}
+	parts(type) {
+		return type?.isUnion() ? type.types : type ? [type] : [];
 	}
 	inferredBindings(node, outer, seen) {
 		const declaration = this.checker.getResolvedSignature(node)?.declaration, result = new Map(outer), stored = new Map();
@@ -454,9 +471,9 @@ export class SoundTypes {
 			(!rounded || part.flags & ts.TypeFlags.EnumLiteral && part === source.type);
 		return context?.isUnion() ? context.types.some(matches) : matches(context);
 	}
-	expression(node, bindings = new Map(), seen = new Set()) {
+	expression(node, bindings = new Map(), seen = new Set(), read = false) {
 		const boundary = this.machine?.conversions?.get(node);
-		if (boundary && !boundary.mode && !boundary.writeBack) {
+		if (!read && boundary && !boundary.mode && !boundary.writeBack) {
 			const source = this.type(this.checker.getTypeAtLocation(node), bindings);
 			const stored = part => {
 				if (part.kind !== 'number' && part.kind !== 'native') return part;
@@ -467,6 +484,11 @@ export class SoundTypes {
 				return value;
 			};
 			if (source.kind === 'number' || source.kind === 'native') return stored(source);
+			if (source.kind === 'union' && source.items.some(item => this.isPromise(item))) {
+				// Only the number of ready ? 5 : load().catch(() => 9) converts. The Promise delivers what its callbacks return.
+				const actual = this.expression(node, bindings, seen, true), items = actual.kind === 'union' ? actual.items : [actual];
+				return this.union([...source.items.filter(item => !this.isPromise(item)).map(stored), ...items.filter(item => this.isPromise(item))]);
+			}
 			if (source.kind === 'union') return this.union(source.items.map(stored));
 		}
 		node = unwrap(node);
@@ -796,7 +818,7 @@ export class SoundTypes {
 
 	parameterContract(node, original, parameter, bindings) {
 		const checked = () => this.type(this.checker.getTypeOfSymbolAtLocation(parameter, node));
-		if (!original || ![...bindings.values()].some(value => this.needsEffective(value))) return checked();
+		if (!original || !this.widensResult(node) && ![...bindings.values()].some(value => this.needsEffective(value))) return checked();
 		// A declared primitive T is already exact in the SDK constructor.
 		// Preserve the checker's instantiated resolver overloads, including
 		// the conditional [] vs [value] rest tuple.

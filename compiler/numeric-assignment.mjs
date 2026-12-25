@@ -678,7 +678,7 @@ export function inferConstantBindings(validator, declarations, options) {
 		if (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node)) return types.symbol(node)?.valueDeclaration;
 	}
 	for (const d of declarations) {
-		if ((!d.initializer && !options.inferUninitialized) || d.type || ts.getJSDocType(d) || !ts.isIdentifier(d.name)) continue;
+		if ((!d.initializer && !options.inferUninitialized) || d.type || ts.getJSDocType(d) || !ts.isIdentifier(d.name) && !ts.isPrivateIdentifier(d.name)) continue;
 		if (d.flags & ts.NodeFlags.JavaScriptFile || d.getSourceFile().isDeclarationFile) continue;
 		if (!ts.isPropertyDeclaration(d) &&
 			!(ts.isVariableDeclaration(d) && ts.isVariableDeclarationList(d.parent)
@@ -699,7 +699,7 @@ export function inferConstantBindings(validator, declarations, options) {
 			const owner = ts.findAncestor(write, ts.isFunctionLike);
 			return owner && ts.isConstructorDeclaration(owner) && owner.parent === d.parent;
 		}).map(write => options.constant(write.right));
-		return stored.length && stored.every(Boolean) ? stored[0] : undefined;
+		return stored.length && stored.every(Boolean) ? stored.find(value => value.family === 'floating') ?? stored[0] : undefined;
 	}
 	reductions = indexReductions(validator, options, groups, files, keyOf, aliases, callbacks);
 	function markWidths(node) {

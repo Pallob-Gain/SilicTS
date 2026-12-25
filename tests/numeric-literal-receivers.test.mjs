@@ -243,6 +243,18 @@ test('a tuple with slots of different types can be listed, but its values have n
 		'console.log(new Map(t.entries()).get(1)! / 2);',
 		'for (const x of t) console.log(x / 2);',
 	]) assert.throws(() => compile(tuple + use), /numeric type of an operand is not known here/, tuple + use);
+	// A Map with a written type stores one kind of number.
+	for (const use of [
+		'const m: Map<i32, Level> = new Map(t.entries()); console.log(m.get(0)! / 2);',
+		'const u = new Map(t.entries()), m: ReadonlyMap<i32, Level> = u; console.log(m.get(0)! / 2);',
+		'const e = t.entries(), m: Map<i32, Level> = new Map(new Map(e)); console.log(m.get(0)! / 2);',
+		'function f(m: Map<i32, Level>): void { console.log(m.get(0)! / 2); } f(new Map(t.entries()));',
+		'function f() { return new Map(t.entries()); } let m: Map<i32, Level> | undefined; m = f(); console.log(m.get(0)! / 2);',
+		'class C { m: Map<i32, Level> = new Map(t.entries()); } console.log(new C().m.get(0)! / 2);',
+		'const l: Map<i32, Level>[] = []; l.push(new Map(t.entries())); console.log(l[0].get(0)! / 2);',
+		"const l = new Map<string, Map<i32, Level>>([['a', new Map(t.entries())]]); console.log(l.get('a')!.get(0)! / 2);",
+		'const l = new Set<Map<i32, Level>>([new Map(t.entries())]); for (const m of l) console.log(m.get(0)! / 2);',
+	]) assert.throws(() => compile('type Level = 0.5 | 5; const t = [5, 0.5] as const; ' + use), /slots of this tuple have different numeric types/, use);
 	for (const store of ['l.push(x)', 'l.unshift(x)', 'l[0] = x', 's.add(x)', 'm.set(1, x)', 'n = x']) assert.throws(() => compile(`
 		${tuples[0]} const l: f64[] = [], s = new Set<f64>(), m = new Map<i32, f64>(); let n: f64 = 0;
 		for (const x of t) { ${store}; }`), /i32 cannot become f64/, store);

@@ -791,7 +791,7 @@ class SoundValidator {
 			const call = owner.parent, index = call.arguments.indexOf(owner), declaration = this.checker.getResolvedSignature(call)?.declaration;
 			const parameter = declaration?.parameters.filter(item=>!(ts.isIdentifier(item.name) && item.name.text==='this'))[index];
 			const bindings=this.types.callBindings(call), resolved=this.checker.getResolvedSignature(call)?.parameters[index];
-			const type = resolved && ![...bindings.values()].some(value=>this.types.needsEffective(value)) ? this.checker.getTypeOfSymbolAtLocation(resolved,call) : parameter && this.checker.getTypeAtLocation(parameter);
+			const type = resolved && !this.types.widensResult(call) && ![...bindings.values()].some(value=>this.types.needsEffective(value)) ? this.checker.getTypeOfSymbolAtLocation(resolved,call) : parameter && this.checker.getTypeAtLocation(parameter);
 			// With callbacks.push(() => v), the rest slot is an array
 			// of functions, not the callback itself. Select its declared
 			// element before testing the callback's result type.
