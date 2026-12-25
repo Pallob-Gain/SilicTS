@@ -281,7 +281,8 @@ export class ControlFlowLanguage {
 		// captured cells, functions, enums or class bindings.
 		if (node.caseBlock.clauses.some(c => c.statements.some(s =>
 			ts.isVariableStatement(s) || ts.isDeclarationStatement(s)))) return;
-		const table = switchTable(this.compiler, node.caseBlock.clauses.filter(ts.isCaseClause));
+		const cases = node.caseBlock.clauses.filter(ts.isCaseClause);
+		const table = this.compiler.libraryLanguage?.typeTests.choice(node, cases) ? undefined : switchTable(this.compiler, cases);
 		if (table === undefined) return;
 		return { node, table, pending: fn.loadConstant(true, loop),
 			slot: fn.loadConstant({ primitive: 1, bits: '0' }, loop) };
@@ -333,11 +334,12 @@ export class ControlFlowLanguage {
 		const clauses = node.caseBlock.clauses, targets = [];
 		const defaultClause = clauses.find(ts.isDefaultClause);
 		const cases = clauses.filter(ts.isCaseClause);
-		const promoted = fn.stringChoices?.get(node) ?? this.inlineStringChoice(fn, node, cases);
-		const discriminant = promoted === undefined ? fn.expression(node.expression) : undefined;
+		const library = this.compiler.libraryLanguage, tags = library?.typeTests.choice(node, cases);
+		const promoted = tags ? undefined : fn.stringChoices?.get(node) ?? this.inlineStringChoice(fn, node, cases);
+		const discriminant = promoted === undefined ? fn.expression(tags?.value ?? node.expression) : undefined;
 		fn.scopes.push(new Map());
 		this.compiler.asyncLanguage.prepareScope(fn,clauses.flatMap(clause=>[...clause.statements]));
-		const table = cache?.table ?? (promoted === undefined && this.compiler.sdk
+		const table = tags ? undefined : cache?.table ?? (promoted === undefined && this.compiler.sdk
 			? switchTable(this.compiler, cases) : undefined);
 		let otherwise;
 		if (promoted?.leaves) {
@@ -354,8 +356,15 @@ export class ControlFlowLanguage {
 			otherwise = this.stringDispatch(fn, node, discriminant, cases, table, targets, cache, reuse);
 		} else {
 			// Evaluate effectful expressions only on the original unmatched path.
-			for(const clause of cases){
-				let matches=this.compiler.machine?.caseTest(fn,node.expression,discriminant,clause.expression);
+			let name;
+			if(tags)library.use(fn,node,false);
+			for(const [at,clause] of cases.entries()){
+				let matches=tags?undefined:this.compiler.machine?.caseTest(fn,node.expression,discriminant,clause.expression);
+				if(tags){
+					matches=fn.register(clause);
+					if(tags.labels[at])fn.emit(OP.TAG_TEST,matches,discriminant,tags.labels[at],clause);
+					else {name??=library.op(fn,VALUE.TYPEOF,[discriminant],clause,false);fn.emit(OP.EQ,matches,name,fn.expression(clause.expression));}
+				}
 				if(matches===undefined){const value=fn.expression(clause.expression);matches=fn.register(clause);fn.emit(OP.EQ,matches,discriminant,value);}
 				const next=fn.emit(OP.JUMP_FALSE,matches);targets.push({clause,jump:fn.emit(OP.JUMP)});fn.patch(next);
 			}

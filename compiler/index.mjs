@@ -2377,6 +2377,7 @@ class FunctionCompiler {
 		if (constant && this.compiler.moduleObjects?.has(this.compiler.resolveSymbol(declaration.name))) return;
 		if (constant && this.compiler.asyncLanguage?.bindLocalArrow(this, declaration)) return;
 		if (constant && this.compiler.controlFlowLanguage?.bindStringChoice(this, declaration)) return;
+		if (this.compiler.libraryLanguage?.typeTests.isOnlyAsked(declaration)) return;
 		if (this.compiler.classes?.promoteModuleFields(this, declaration)) return;
 		if (this.compiler.libraryLanguage?.promoteRecord(this, declaration)) return;
 		if (constant && bindTemporary(this, declaration)) return;

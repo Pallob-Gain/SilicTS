@@ -12,12 +12,7 @@ import { REP } from './types.mjs';
 
 import { callFieldMethod, copyField } from './native-records.mjs';
 
-// Only categories with an exact set of wire tags can bypass string typeof.
-// All primitive widths also report 'number'. Bit zero groups the other kinds.
-const typeMasks = new Map([
-	['number', (1 << REP.NUMBER) | (0x8000 - (1 << REP.U8))],
-	['boolean', 1 << REP.BOOL], ['string', 1 << REP.STRING], ['undefined', 1 << REP.UNDEFINED],
-]);
+import { TypeTests } from './type-tests.mjs';
 import { EqualityLanguage } from './equality.mjs';
 import { BigIntLanguage } from './bigint.mjs';
 import { RegExpLanguage } from './regexp.mjs';
@@ -47,7 +42,7 @@ export function unwrapValue(node, preserveNonNull = false) {
 }
 
 export class LibraryLanguage {
-	constructor(compiler) { this.compiler = compiler; this.accessHelpers = new Map(); this.arrayHelpers = new Map(); this.equality = new EqualityLanguage(this); this.bigint = new BigIntLanguage(compiler); this.regexp = new RegExpLanguage(compiler);
+	constructor(compiler) { this.compiler = compiler; this.accessHelpers = new Map(); this.arrayHelpers = new Map(); this.equality = new EqualityLanguage(this); this.typeTests = new TypeTests(compiler, unwrapValue); this.bigint = new BigIntLanguage(compiler); this.regexp = new RegExpLanguage(compiler);
 		if (compiler.machine) this.machineLists = machineListSites(compiler);
 	}
 	// compiler/default-exports.mjs makes a constant of every exported value.
@@ -639,16 +634,12 @@ export class LibraryLanguage {
 	}
 	binary(fn, node) {
 		const k = ts.SyntaxKind, kind = node.operatorToken.kind;
-		if (kind === k.EqualsEqualsEqualsToken || kind === k.ExclamationEqualsEqualsToken) {
-			const left = unwrapValue(node.left, true), right = unwrapValue(node.right, true);
-			const [query, literal] = ts.isTypeOfExpression(left) ? [left, right] : [right, left];
-			const mask = ts.isTypeOfExpression(query) && ts.isStringLiteralLike(literal) && typeMasks.get(literal.text);
-			if (mask) {
-				this.use(fn, node, false);
-				const value = fn.expression(query.expression), result = fn.register(node);
-				fn.emit(OP.TAG_TEST, result, value, kind === k.EqualsEqualsEqualsToken ? mask : mask ^ 0x7fff, node);
-				return result;
-			}
+		const tested = this.typeTests.comparison(node);
+		if (tested) {
+			this.use(fn, node, false);
+			const value = fn.expression(tested.value), result = fn.register(node);
+			fn.emit(OP.TAG_TEST, result, value, tested.mask, node);
+			return result;
 		}
 		const equality = this.equality.binary(fn, node); if (equality !== undefined) return equality;
 		if(kind===k.EqualsToken&&this.assignmentPattern(node.left)) {
