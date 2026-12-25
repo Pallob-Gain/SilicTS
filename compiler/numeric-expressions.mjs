@@ -790,7 +790,11 @@ export function machineExpressions(validator, declarations, options) {
 	function literalMember(decl) {
 		if (!solved || !decl || js(decl) || !(ts.isPropertyAssignment(decl) || ts.isShorthandPropertyAssignment(decl))) return;
 		const value = ts.isShorthandPropertyAssignment(decl) ? decl.name : decl.initializer;
-		if (contextOf(decl.parent)) return numeric(checker.getNonNullableType(typeAt(value))) ? literalSlot(value) : undefined;
+		if (contextOf(decl.parent)) {
+			// The place gives the stored type, also beside text.
+			const type = checker.getNonNullableType(typeAt(value));
+			return numeric(type) || isMixed(type, checker) ? literalSlot(value) : undefined;
+		}
 		return ts.isShorthandPropertyAssignment(decl) ?
 			binding(checker.getShorthandAssignmentValueSymbol(decl)?.valueDeclaration) : expression(value);
 	}
@@ -1624,6 +1628,20 @@ export function machineExpressions(validator, declarations, options) {
 		const found = widths.get(JSON.stringify(path));
 		return found && joinWidths(found, pointer);
 	}
+	// The 9 of map(v => typeof v === 'string' ? v : 9) stands beside text. The
+	// call shows its type, and the declared number of v says nothing about it.
+	function deliveredKind(fn, shown) {
+		if (js(fn) || !isMixed(checker.getNonNullableType(shown), checker)) return returns(fn);
+		if (!checker.getNonNullableType(shown).types.some(part => part.flags & ts.TypeFlags.Number)) return literalKind(shown);
+		return mixedKind(numericReturns(fn.body));
+	}
+	// The type of the numbers among values that can also be something else.
+	function mixedKind(values) {
+		const widths = new Map();
+		for (const value of values) freshWidths(value, widths, { checker, term, annotated, arrayElement, sources: [], mixed: true });
+		const found = widths.get('[]');
+		return found && joinWidths(found, pointer);
+	}
 	const signatureTools = { constructorProjections: options.constructorProjections, contextOf, alternatives, entryWidths, mixedWidth, seeded, checker, annotated, builtins, term, arrayElement, indexType, pointer, report, symbolOf, seeds, contexts, projectedMember, awaited, returns, binding, literalKind, enumWidth, reaches, hasProjection: options.hasProjection };
 	const same = ([width, ...others]) => others.every(item => item === width) ? width : undefined;
 	// The results of every Promise in the type.
@@ -2265,7 +2283,7 @@ export function machineExpressions(validator, declarations, options) {
 		if (resolved.state) resolved.value = resolved.state;
 		if (resolved.awaited || resolved.value || resolved.cursor || resolved.worker || resolved.settledFields) projected.set(node, resolved);
 		if (inline && name === 'map' && !node.typeArguments && indexType(typeAt(node)) && holdsPlain(indexType(typeAt(node)))) {
-			const element = returns(arrayCallback);
+			const element = deliveredKind(arrayCallback, indexType(typeAt(node)));
 			if (element) arrayKinds.set(node, element);
 			if (element && element !== 'f64' && !js(node) && parts(indexType(typeAt(node))).every(part => part.flags & ts.TypeFlags.Number || part.flags & ts.TypeFlags.NumberLiteral && !(part.flags & ts.TypeFlags.EnumLiteral)))
 				widenedMaps.set(node, { declaration: decl, argumentsText: element });

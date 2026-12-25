@@ -321,3 +321,24 @@ test('a value that can hold two number types has no single type to read', () => 
 		'async function f(): Promise<5> { return 5; } const p: Promise<Level> = f(); console.log((await p) / 2);',
 	]) refused('type Level = 0.5 | 5; ' + source, /i32 cannot become f32|Numeric storage types differ|different numeric/);
 });
+
+test('a number beside text or a bigint has one type in a mapped list and in a record', t => compareTyped(t, `
+	type Text = f64 | string; type Big = f64 | bigint;
+	async function given<T>(v: T): Promise<T> { return v; }
+	function half(v: Text | undefined): string { return typeof v === 'number' ? String(v / 2) : 't'; }
+	function halfBig(v: Big): string { return typeof v === 'number' ? String(v / 2) : 'b'; }
+	function lists(x: Text, k: i32): void {
+		const a = [x].map(v => typeof v === 'string' ? v : 9), b = [x].map(v => typeof v === 'string' ? v : 0.5), r = b[0]!;
+		console.log(half(a[0]), half(b[0]), typeof r === 'number' ? r / 2 : 't', typeof r === 'number' ? String(r) : 't');
+		for (const v of [x].map(v => { if (typeof v === 'string') return v; return k + 1; })) console.log(half(v));
+		const o = { l: [x].map(v => typeof v === 'string' ? v : k) }; console.log(half(o.l[0]), half([...a][0]));
+	}
+	function bigs(x: Big): void { console.log(halfBig([x].map(v => typeof v === 'bigint' ? v : 9)[0]!), halfBig([x].map(v => typeof v === 'bigint' ? v : 0.5)[0]!)); }
+	async function records(x: Text, k: i32): Promise<void> {
+		const a = [x].map(v => ({ q: typeof v === 'string' ? v : v * 2 }))[0]!, b = [x].map(v => ({ q: typeof v === 'string' ? v : k + 1 }))[0]!;
+		const c = await given({ q: typeof x === 'string' ? x : 9 }), d = await given(x).then(v => ({ q: typeof v === 'string' ? v : k + 1 }));
+		const e = { q: typeof x === 'string' ? x : 9 } satisfies { q: Text };
+		console.log(half(a.q), half(b.q), half(c.q), half(d.q), half(e.q));
+	}
+	lists(2.5, 4); lists('s', 4); bigs(3); bigs(3n); await records(2.5, 4); await records('s', 4);
+`, ['4.5 0.25 0.25 0.5', '2.5', '2 4.5', 't t t t', 't', 't t', '4.5 0.25', 'b b', '2.5 2.5 4.5 2.5 4.5', 't t t t t'], () => {}));
