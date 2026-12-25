@@ -32,6 +32,31 @@ fn join(left: u16, right: u16) -> u16 {
     }
 }
 
+/// What holds for register `r` on two paths that meet. Each path can name
+/// another copy of the same value.
+fn meet(left: &[u16], right: &[u16], r: usize) -> u16 {
+    let (a, b) = (left[r], right[r]);
+    let kind = a & !255;
+    if a == b || a >= ABSENT || b >= ABSENT || kind != b & !255 {
+        return join(a, b);
+    }
+    let copies = |state: &[u16], first: u16| {
+        let mut found = vec![first & 255];
+        while let Some(&next) = state.get(usize::from(*found.last().unwrap())) {
+            if next >= INSIDE || found.contains(&next) {
+                break;
+            }
+            found.push(next);
+        }
+        found
+    };
+    let other = copies(right, b);
+    copies(left, a)
+        .into_iter()
+        .find(|copy| other.contains(copy))
+        .map_or(OWNER, |copy| kind | copy)
+}
+
 /// The state of a value loaded from an object with the given state.
 fn inside(object: u16) -> u16 {
     match object {
@@ -233,6 +258,26 @@ fn steady(f: &Function, inputs: &Registers) -> Registers {
     }
 }
 
+/// The instructions whose innermost loop contains no await.
+fn quiet(f: &Function, proof: &Proof) -> Vec<bool> {
+    let mut loops = std::collections::BTreeMap::new();
+    for pc in (0..f.code.len()).filter(|&pc| proof.reachable[pc]) {
+        for head in successors(f, pc).into_iter().flatten() {
+            if head <= pc {
+                loops.insert(head, pc);
+            }
+        }
+    }
+    let mut loops: Vec<_> = loops.into_iter().collect();
+    loops.sort_by_key(|&(head, end)| std::cmp::Reverse(end - head));
+    let mut quiet = vec![false; f.code.len()];
+    for (head, end) in loops {
+        let waits = f.code[head..=end].iter().any(|op| op.opcode == 42);
+        quiet[head..=end].fill(!waits);
+    }
+    quiet
+}
+
 struct Plan<'a> {
     f: &'a Function,
     constants: &'a [Value],
@@ -242,9 +287,23 @@ struct Plan<'a> {
     inputs: Registers,
     outlasting: Vec<bool>,
     steady: Registers,
+    quiet: Vec<bool>,
 }
 
 impl Plan<'_> {
+    /// Whether the result is a number or another value without storage, also
+    /// in a register that holds references elsewhere.
+    fn scalar(&self, op: &Instruction) -> bool {
+        let rep = match op.opcode {
+            // The caller knows the source of a copy.
+            3 => return false,
+            0 if op.b >= self.constants.len() => return false,
+            70 => super::numeric_bytecode::decode(op.c).unwrap_or(Rep::Dyn),
+            _ => super::verify::fixed_result(*op, self.constants, &[]),
+        };
+        !rep.managed() && rep != Rep::String
+    }
+
     /// Property names and other short constants are not worth a release.
     fn long_constant(&self, op: &Instruction) -> bool {
         self.constants
@@ -333,10 +392,13 @@ impl Plan<'_> {
             let live = through::<false>(self.f, pc, &self.proof.before);
             // New text can use the storage of the text it replaces, and a copy
             // or a read needs no storage. A call or a new list cannot use a
-            // list that the same register still holds.
+            // list that the same register still holds. A loop without an await
+            // replaces it in the next pass, so it saves the release.
             let mut reused: Registers =
                 std::array::from_fn(|i| definitions(self.f, pc, 0)[i] & self.text[i]);
-            if !matches!(op.opcode, 0 | 3 | 4 | 17 | 38 | 69 | 73 | 81 | 83) {
+            let reads = matches!(op.opcode, 0 | 3 | 4 | 17 | 38 | 69 | 73 | 81 | 83)
+                || op.opcode == 55 && !crate::values::needs_storage_budget(op.b);
+            if !reads && !self.quiet[pc] {
                 let reps = self.f.register_reps.as_deref().unwrap();
                 for r in (0..reps.len()).filter(|&r| reps[r] != Rep::String) {
                     reused[r / 64] &= !(1 << (r % 64));
@@ -383,6 +445,7 @@ impl Plan<'_> {
             state[r] = match op.opcode {
                 _ if edge != 0 => OWNER,
                 0 if !self.long_constant(op) => ABSENT,
+                _ if writes(op) == Some(r) && self.scalar(op) => ABSENT,
                 // Whether the iterator has ended. A buffer store results in
                 // the stored number.
                 55 if op.b == 215 => ABSENT,
@@ -486,12 +549,10 @@ impl Plan<'_> {
                     }
                 }
                 self.define(pc, edge, &mut after);
-                let mut changed = !seen[next];
-                for (old, new) in states[next * width..][..width].iter_mut().zip(after) {
-                    let both = join(*old, new);
-                    changed |= both != *old;
-                    *old = both;
-                }
+                let old = &mut states[next * width..][..width];
+                let both: Vec<_> = (0..width).map(|r| meet(old, &after, r)).collect();
+                let changed = !seen[next] || both != *old;
+                old.copy_from_slice(&both);
                 if changed && !queued[next] {
                     queued[next] = true;
                     work.push_back(next);
@@ -556,8 +617,9 @@ impl Plan<'_> {
             }
         }
         // Only the instruction before the loop may enter it.
-        let mut loops: Vec<_> = loops
-            .into_iter()
+        let mut entered: Vec<_> = loops
+            .iter()
+            .map(|(&head, &end)| (head, end))
             .filter(|&(head, end)| {
                 head > 0
                     && self.proof.reachable[head - 1]
@@ -567,8 +629,8 @@ impl Plan<'_> {
                         .all(|&(first, last)| first >= head && last <= end)
             })
             .collect();
-        loops.sort_by_key(|&(head, end)| std::cmp::Reverse(end - head));
-        for (head, end) in loops {
+        entered.sort_by_key(|&(head, end)| std::cmp::Reverse(end - head));
+        for (head, end) in entered {
             // A value made inside belongs to one pass. The instruction in
             // front of the loop has not made its result yet.
             let mut made = union(self.proof.before[head - 1], definitions(f, head - 1, 0));
@@ -585,6 +647,79 @@ impl Plan<'_> {
                 *mask = std::array::from_fn(|i| mask[i] & made[i]);
             }
             dead[head - 1] = union(dead[head - 1], early);
+            self.release_after(head, end, dead, &loops);
+        }
+    }
+
+    /// The instruction in front of a loop can leave a result that nothing
+    /// reads. The first pass would release it, and every other pass would
+    /// find the register empty. Release it where the loop ends.
+    fn release_after(
+        &self,
+        head: usize,
+        end: usize,
+        dead: &mut [Registers],
+        loops: &std::collections::BTreeMap<usize, usize>,
+    ) {
+        let f = self.f;
+        let mut unread = difference(definitions(f, head - 1, 0), self.proof.before[head]);
+        let mut exits = Vec::new();
+        for pc in (head..=end).filter(|&pc| self.proof.reachable[pc]) {
+            for (edge, next) in successors(f, pc).into_iter().enumerate() {
+                let Some(next) = next else { continue };
+                unread = difference(unread, definitions(f, pc, edge));
+                if !(head..=end).contains(&next) {
+                    exits.push(next);
+                }
+            }
+        }
+        // The start of another loop would release it in each pass again.
+        if unread == EMPTY || exits.iter().any(|exit| loops.contains_key(exit)) {
+            return;
+        }
+        let mut late = EMPTY;
+        for mask in &mut dead[head..=end] {
+            late = union(late, std::array::from_fn(|i| mask[i] & unread[i]));
+            *mask = difference(*mask, unread);
+        }
+        for exit in exits {
+            dead[exit] = union(dead[exit], difference(late, self.proof.before[exit]));
+        }
+    }
+
+    /// A release of a register that holds nothing on any path only costs time.
+    fn drop_empty(&self, masks: &mut [Registers]) {
+        let f = self.f;
+        let mut full = vec![EMPTY; f.code.len()];
+        full[0] = self.proof.before[0];
+        for r in 0..f.arity {
+            set_bit(&mut full[0], r);
+        }
+        let mut seen = vec![false; f.code.len()];
+        let mut work = vec![0];
+        while let Some(pc) = work.pop() {
+            seen[pc] = true;
+            let op = &f.code[pc];
+            let held = difference(full[pc], masks[pc]);
+            for (edge, next) in successors(f, pc).into_iter().enumerate() {
+                let Some(next) = next else { continue };
+                let mut after = union(held, definitions(f, pc, edge));
+                let empty = match op.opcode {
+                    3 | 69 => !has(&held, op.b),
+                    _ => self.scalar(op),
+                };
+                if let Some(r) = writes(op).filter(|_| edge == 0 && empty) {
+                    after[r / 64] &= !(1 << (r % 64));
+                }
+                let all = union(full[next], after);
+                if all != full[next] || !seen[next] {
+                    full[next] = all;
+                    work.push(next);
+                }
+            }
+        }
+        for (mask, full) in masks.iter_mut().zip(full) {
+            *mask = std::array::from_fn(|i| mask[i] & full[i]);
         }
     }
 }
@@ -612,6 +747,7 @@ pub(crate) fn release_expanded(functions: &mut [Function], constants: &[Value]) 
             inputs,
             outlasting: outlasting(f, &proof, &inputs, &masks),
             steady: steady(f, &inputs),
+            quiet: quiet(f, &proof),
             proof,
         };
         let mut dead = plan.solve(&masks);
@@ -620,6 +756,7 @@ pub(crate) fn release_expanded(functions: &mut [Function], constants: &[Value]) 
         for (mask, dead) in masks.iter_mut().zip(dead) {
             *mask = union(*mask, dead);
         }
+        plan.drop_empty(&mut masks);
         let references = plan.proof.references;
         function.set_releases(&masks, &references);
     }
@@ -995,6 +1132,88 @@ mod tests {
             rows(code, 6, &[1, 3, 4], true),
             [(6, 1 << 2), (7, 1 << 5)]
         );
+    }
+
+    /// A loop from pc 2 to pc 8 which allocates in each pass, with a pass
+    /// counter in r3 and the given instructions in front and inside.
+    fn looped(first: Instruction, body: [Instruction; 2]) -> Vec<Instruction> {
+        vec![
+            op(0, 1, 0, 0),
+            first,
+            op(65, 0, 0, 0),
+            op(68, 3, 1, 1),
+            op(15, 3, 0, 8),
+            body[0],
+            body[1],
+            op(14, 0, 0, 2),
+            op(16, 0, 0, 0),
+        ]
+    }
+
+    #[test]
+    fn two_paths_can_name_different_copies_of_one_value() {
+        // r2 is a copy of r1, and r1 is a copy of r0.
+        let left = [OWNER, 0, 1, INSIDE | 1];
+        let right = [OWNER, 0, 0, INSIDE];
+        assert_eq!(meet(&left, &right, 2), 0);
+        assert_eq!(meet(&right, &left, 2), 0);
+        assert_eq!(meet(&left, &right, 3), INSIDE);
+        // On one of the paths r1 holds another value.
+        let right = [OWNER, OWNER, 1, HELD];
+        assert_eq!(meet(&[OWNER, 0, 0, HELD], &right, 2), OWNER);
+        assert_eq!(meet(&left, &right, 3), OWNER);
+        assert_eq!(meet(&[ABSENT; 4], &right, 2), 1);
+    }
+
+    #[test]
+    fn a_result_that_nothing_reads_goes_after_the_loop() {
+        // The text of r2 lies in front of the loop, which makes other texts.
+        let text = [op(4, 4, 0, 0), op(4, 4, 4, 0)];
+        let code = looped(op(4, 2, 0, 0), text);
+        assert_eq!(rows(code, 5, &[1, 3], true), [(8, 1 << 2)]);
+        // Another loop starts at the exit, so the release stays in the first.
+        let mut code = looped(op(4, 2, 0, 0), text);
+        code.truncate(8);
+        code.extend([
+            op(65, 0, 0, 0),
+            op(68, 3, 1, 1),
+            op(15, 3, 0, 8),
+            op(16, 0, 0, 0),
+        ]);
+        let releases = rows(code, 5, &[1, 3], true);
+        assert!(releases.contains(&(5, 1 << 2)), "{releases:?}");
+    }
+
+    #[test]
+    fn a_loop_without_an_await_replaces_a_value_without_a_release() {
+        // r2 holds a text, then a slice of another value.
+        let call = [op(4, 2, 0, 0), op(55, 2, 10, 1 << 16)];
+        let mut code = looped(op(0, 4, 0, 0), call);
+        let inside = |rows: Vec<(u16, u32)>| {
+            rows.into_iter()
+                .filter(|row| (2..8).contains(&row.0))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(inside(rows(code.clone(), 5, &[1, 3, 4], true)), []);
+        // With an await in the loop the old list must not wait for the new one.
+        code.insert(6, op(42, 4, 1, 0));
+        for (pc, target) in [(4, 9), (8, 2)] {
+            code[pc].c = target;
+        }
+        assert_ne!(inside(rows(code, 5, &[1, 3, 4], true)), []);
+    }
+
+    #[test]
+    fn a_number_or_an_empty_register_needs_no_release() {
+        // r2 reads an element and becomes a number. A new list follows.
+        let code = vec![
+            op(0, 1, 0, 0),
+            op(55, 2, 1, 1 << 16),
+            op(70, 2, 2, 6),
+            op(54, 3, 2, 1 << 16 | 1),
+            op(16, 3, 0, 0),
+        ];
+        assert_eq!(rows(code, 4, &[1], true), []);
     }
 
     #[test]

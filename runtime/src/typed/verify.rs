@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 // No input from the serialized table participates in this computation. Operand
 // bounds, valid primitive selectors, catch ranges and definite assignment have
 // all been checked by verify_function_full before the proof runs.
-fn fixed_result(instruction: Instruction, constants: &[Value], states: &[Rep]) -> Rep {
+pub(super) fn fixed_result(instruction: Instruction, constants: &[Value], states: &[Rep]) -> Rep {
     if let Some(rep) = numeric::result(instruction) {
         return rep;
     }
