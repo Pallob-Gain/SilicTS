@@ -100,18 +100,30 @@ None of these blocks a stage. Each is a task of its own.
   function is reported without its source position. A called async function that
   contains an `await` always gets a frame of its own, even on a path that never
   reaches the `await`. An `await` that really waits visits each register of its
-  function, about 14 instructions for an empty one. `Promise.all`, `race` and
-  `allSettled` over calls that return one of several literals need a written result type.
+  function, about 14 instructions for an empty one.
 - **Number types.** `[x, 300]` with `x: u8 | bigint` or `x: u8 | string` stores the
   300 as `u8`. The compiler warns (98102). These forms still need a written type, and
-  each gives a clear error: `() => 0.1` in a `then` for a written `Promise<f64>`, and
-  `new Map([['a', 5]])` or `new Set([5])` for a written `Map<string, 0.5 | 5>` or
-  `Set<0.5 | 5>` (write the types behind `new Map`).
-- **Number types that stop the program.** These stop with "typed violation" and never
-  give a wrong number. A JavaScript module reads a field that its JSDoc type declares
-  with number literals, such as `{ a: 0.5 | 5 }`, from a record of TypeScript code
-  (declare the field as `f32` or `i32`). A list with the written type `(5)[]` goes into
-  a new list for `(readonly (0.5 | 5)[])[]`.
+  each gives an error: `() => 0.1` in a `then` for a written `Promise<f64>`,
+  `new Set([5])` for a `ReadonlySet<f32>` (write `new Set<f32>([5])`), a function
+  made in the callback of a `map` that returns a calculation (write `(): i32 =>`), and
+  a generic function that builds records with an enum field (write `make<R>(...)`). In a
+  JavaScript module, a generator needs a JSDoc type.
+- **Missing keys.** `record[key] ?? 7` stops the program if the record type does not
+  allow a missing key. Declare the values as `i32 | undefined`, test with `in`, or use a
+  Map. A hint of the compiler for this form would help.
+- **Compile time.** An inference round settles one more function of a chain in which each
+  function returns the result of the one before. 40 such functions take about 2.8 s.
+- **Number types that stop the program.** This form stops with "typed violation" and
+  never gives a wrong number. A JavaScript function calls a callback of TypeScript code,
+  and the JSDoc type of the callback names number literals, as in
+  `@param {(mode: 1 | 5) => void} use` (write `f64` or `i32`). The published version of
+  2026-12-23 has the same limit.
+- **Fixed numbers.** These forms are errors. `Promise<1 | 3>` beside a Promise of another
+  number type, a spread `{ ...options }` for a type with more optional fields than
+  `options` has, and `new Set([v])` for a later value that the type of `v` does not
+  allow. A record of a JavaScript module stores `f64`, so TypeScript code copies its
+  fields first. `new Map([['k', v]])` with `v: 1 | 3` holds plain `i32` values, so write
+  the type of the Map.
 - **Default exports.** `export default []` of a JavaScript module cannot be used in a
   loop or a spread. `export default` of a `let` exports only the value if a type has
   the same name.
