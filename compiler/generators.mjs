@@ -394,6 +394,10 @@ export class GeneratorLanguage {
     }
     delegate(fn,node){
 		const protocol = this.protocol, source = fn.expression(node.expression);
+		// Numbers of another type need a result object of their own.
+		const change = this.compiler.machine?.report.delegated.get(node);
+		const converted = value => change ? this.compiler.machine.convertMember(fn, node, value, change.from, change.to, change.isPlain ? 'numeric' : 'optional') : value;
+		if (change) fn.convertsYields = true;
 		// An escaping outer generator still publishes a fresh result per
 		// next(). A private range cannot inspect sent values, intercept
 		// return/throw, run cleanup or supply a distinct completion value.
@@ -401,7 +405,7 @@ export class GeneratorLanguage {
 		// a second generator and forwarding its results.
 		const range = this.rangeLoop(fn, node, source);
 		if (range) {
-			this.yieldValue(fn, range.value, node);
+			this.yieldValue(fn, converted(range.value), node);
 			range.advance?.();
 			fn.emit(OP.JUMP, 0, 0, range.start);
 			for (const exit of range.exits) fn.patch(exit);
@@ -425,6 +429,6 @@ export class GeneratorLanguage {
         const done=this.lib.truthy(fn,this.lib.get(fn,result,fn.loadConstant('done',node),node),node),unfinished=fn.emit(OP.JUMP_FALSE,done);
         fn.emit(OP.MOVE,output,this.lib.get(fn,result,fn.loadConstant('value',node),node));
         const normalCompletion=fn.emit(OP.JUMP_FALSE,this.equal(fn,kind,1,node));fn.returnValue(output);fn.patch(normalCompletion);const exit=fn.emit(OP.JUMP);fn.patch(unfinished);
-        const resume=this.suspend(fn,result,node,true);fn.emit(OP.MOVE,sent,resume.sent);fn.emit(OP.MOVE,kind,resume.kind);fn.emit(OP.JUMP,0,0,start);fn.patch(exit);return output;
+        const resume=change?this.suspend(fn,converted(this.lib.get(fn,result,fn.loadConstant('value',node),node)),node):this.suspend(fn,result,node,true);fn.emit(OP.MOVE,sent,resume.sent);fn.emit(OP.MOVE,kind,resume.kind);fn.emit(OP.JUMP,0,0,start);fn.patch(exit);return output;
     }
 }

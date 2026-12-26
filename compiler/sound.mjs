@@ -88,7 +88,7 @@ class SoundValidator {
 		const errorSymbol=[...(options.trustedIntrinsics?.keys() ?? [])].find(symbol=>symbol.name==='Error' && symbol.declarations?.some(node=>ts.isInterfaceDeclaration(node)));
 		this.errorType=errorSymbol && this.types.type(this.checker.getDeclaredTypeOfSymbol(errorSymbol));
 		this.httpJson = [...this.types.trustedIntrinsics.values()].find(entry => entry.kind === 'http-json')?.declaration;
-		this.files = options.sourceFiles ?? program.getSourceFiles();
+		this.files = this.types.files = options.sourceFiles ?? program.getSourceFiles();
 		this.diagnostics = []; this.reported = new Set(); this.assignments = new Map(); this.functions = new Map();
 		this.writeTargets = new WeakSet();
 		this.assertedWrites = new WeakMap();
@@ -112,11 +112,15 @@ class SoundValidator {
 		if (boundary) {
 			const numeric = type => type.kind === 'native' || type.kind === 'number' ||
 				type.kind === 'union' && type.items.every(numeric);
-			if ((boundary.mode === 'search' || boundary.mode === 'clamp') && numeric(source) && numeric(target)) return;
+			if (boundary.mode === 'clamp' && numeric(source) && numeric(target)) return;
+			// The numbers of an (i32 | null)[] are searched with its i32.
+			const parts = type => type.kind === 'union' ? type.items : [type];
+			if (boundary.mode === 'search' && parts(target).some(numeric) &&
+				parts(source).every(item => numeric(item) || !this.types.assignable(item, target))) return;
 			if (boundary.mode === 'copy' && target.type?.getSymbol()?.name === 'ArrayLike' &&
 				numeric(this.types.element(source))) return;
 		}
-		const issue = this.types.assignable(source, target);
+		const { newValues } = this.types, issue = newValues.placed(source, target, () => newValues.expression(sourceNode, target));
 		if (issue) this.error(at, SOUND_CODES.assignment, (message ? message + ': ' : '') + issue);
 	}
 	// The numeric checker names the joined value that has another number type.
@@ -590,7 +594,7 @@ class SoundValidator {
 			// Only the numeric member is converted. Keep all other arms so
 			// invalid writes and nullable inputs still require a proof. A 5
 			// that nothing converts stays a member of 0.5 | 5.
-			const isMember = part => store.from === store.to && (part.literal ?? part.numericMember) !== undefined && !this.types.assignable(part, this.writableType(target));
+			const isMember = part => store.from === store.to && (part.literal ?? part.members) !== undefined && !this.types.assignable(part, this.writableType(target));
 			const project = part => part.kind !== 'number' && part.kind !== 'native' || isMember(part) ? part :
 				store.to === 'f64' ? { kind: 'number' } : { kind: 'native', name: store.to };
 			source = source.kind === 'union' ? this.types.union(source.items.map(project)) : project(source);
@@ -829,7 +833,7 @@ class SoundValidator {
 		if (!node.expression || !expected) return;
 		if (hasModifier(owner, ts.SyntaxKind.AsyncKeyword)) this.checkThenable(node.expression, 'async return');
 		if (!owner.type && !ts.isConstructorDeclaration(owner) && !this.checker.getContextualType(owner)) return;
-		if (expected.kind !== 'void') { const value=this.types.expression(node.expression), issue=this.types.assignable(hasModifier(owner,ts.SyntaxKind.AsyncKeyword)?this.types.promiseValue(value):value,expected); if(issue)this.error(node.expression,SOUND_CODES.assignment,'Return: '+issue); }
+		if (expected.kind !== 'void') { const value=this.types.expression(node.expression), issue=this.types.newValues.placed(hasModifier(owner,ts.SyntaxKind.AsyncKeyword)?this.types.promiseValue(value):value,expected,()=>this.types.newValues.expression(node.expression,expected)); if(issue)this.error(node.expression,SOUND_CODES.assignment,'Return: '+issue); }
 	}
 	checkArrow(node) {
 		const expected = this.expectedReturn(node);
@@ -837,7 +841,7 @@ class SoundValidator {
 			this.checkThenable(node.body, 'async return');
 			if (!node.type && !this.checker.getContextualType(node)) return;
 		}
-		if (expected && expected.kind !== 'void') { const value=this.types.expression(node.body), issue=this.types.assignable(hasModifier(node,ts.SyntaxKind.AsyncKeyword)?this.types.promiseValue(value):value,expected); if(issue)this.error(node.body,SOUND_CODES.assignment,'Arrow return: '+issue); }
+		if (expected && expected.kind !== 'void') { const value=this.types.expression(node.body), issue=this.types.newValues.placed(hasModifier(node,ts.SyntaxKind.AsyncKeyword)?this.types.promiseValue(value):value,expected,()=>this.types.newValues.expression(node.body,expected)); if(issue)this.error(node.body,SOUND_CODES.assignment,'Arrow return: '+issue); }
 	}
 	checkTypeArguments(node) {
 		if(!node.typeArguments?.length)return;const symbol=this.types.symbol(node.typeName ?? node.expression),declaration=symbol?.declarations?.find(item=>item.typeParameters?.length);if(!declaration)return;
@@ -936,6 +940,15 @@ class SoundValidator {
 		if (receiver.kind === 'array' && element.kind === 'object' && element.type &&
 			element === this.types.element(receiver)) return this.types.element(array);
 	}
+	// What the elements hold that only this callback can reach.
+	newElements(node, signature) {
+		const { expression, arguments: [callback] = [] } = node, { declaration } = signature;
+		if (!callback || !ts.isPropertyAccessExpression(expression) || !['map', 'forEach', 'some', 'every', 'findIndex', 'reduce'].includes(expression.name.text) || expression.name.text === 'reduce' && node.arguments.length < 2 ||
+			!['Array', 'ReadonlyArray'].includes(declaration?.parent?.name?.text) || !this.types.trustedIntrinsics.has(this.types.symbol(declaration.parent.name))) return;
+		// The last parameter is the list itself.
+		const [own] = this.checker.getTypeAtLocation(callback).getCallSignatures();
+		return own?.parameters.length < (expression.name.text === 'reduce' ? 4 : 3) && !own.declaration?.parameters.some(item => item.dotDotDotToken) ? this.types.newValues.element(expression.expression) : undefined;
+	}
 	checkCall(node) {
 		if(ts.isCallExpression(node))this.checkDecoratorInitialization(node);
 		const intrinsic = this.types.intrinsic(node.expression), signature = this.checker.getResolvedSignature(node);
@@ -983,6 +996,10 @@ class SoundValidator {
 			this.types.isPrimitiveSymbol(this.types.symbol(node.expression)) && this.types.nativeKind(this.checker.getReturnTypeOfSignature(signature));
 		if (!conversion) {
 			const bindings = this.types.callBindings(node);
+			// [{ next: 'a' }, { next: null }].map(text) hands each new record to text alone.
+			const elements = this.newElements(node, signature);
+			if (elements?.levels > 0) for (const [parameter, value] of bindings)
+				if (parameter.symbol?.declarations?.some(item => item.parent === signature.declaration.parent)) bindings.set(parameter, this.types.newValues.renewed(value, elements));
 			for(const [parameter,value]of bindings){const constraint=this.checker.getBaseConstraintOfType(parameter);if(constraint){const issue=this.types.assignable(this.types.constraintView(value),this.types.type(constraint,bindings));if(issue)this.error(node,SOUND_CODES.assignment,'Generic constraint: '+issue);}}
 			for (let index = 0; index < (node.arguments?.length ?? 0); index++) {
 				const argument = node.arguments[index];
@@ -1015,6 +1032,9 @@ class SoundValidator {
 				} else if (!this.options.machineReport?.adapters?.has(ts.skipParentheses(argument)) &&
 					// The numeric pass converts the binary64 slots of this callback or copy.
 					!(index === 0 && (this.options.machineReport?.scriptCalls?.has(node) || this.options.machineReport?.scriptCopies?.has(node)))) {
+					// The 0.5 of [0.5, 1] as const is compared with every slot and never stored.
+					const isNumber = value => value.kind === 'union' ? value.items.every(isNumber) : ['native', 'number'].includes(value.kind);
+					if (this.options.machineReport?.searches?.has(argument) && isNumber(this.types.expression(argument))) continue;
 					this.compare(argument, target, argument, 'Argument');
 				}
 			}

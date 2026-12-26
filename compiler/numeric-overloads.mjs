@@ -3,7 +3,7 @@ import ts from 'typescript';
 import { isBigInt } from './bigint-comparisons.mjs';
 import { numericReturns } from './numeric-assignment.mjs';
 import { freshWidths, isFraction, isMixed, openValue, projectedArgument } from './numeric-constructors.mjs';
-import { commonType, constantType, isFloat } from './numeric-rules.mjs';
+import { commonType, constantType, holds, isFloat } from './numeric-rules.mjs';
 
 function constraintPosition(node) {
 	while (ts.isParenthesizedTypeNode(node.parent) || ts.isUnionTypeNode(node.parent)) node = node.parent;
@@ -98,7 +98,15 @@ function checkConstructorStorage(node, signature, tools) {
 	const parameters = template?.typeParameters;
 	if (!parameters?.length) return;
 	const slots = new Set(parameters);
-	const byValue = new Map(), fixed = new Map(), erased = [];
+	const byValue = new Map(), fixed = new Map(), erased = [], constants = new Map();
+	// new Cell(0) of a Cell<T extends i32 | string> shows the type 0, but the Cell can store any i32.
+	function widens(value) {
+		value = ts.skipParentheses(value);
+		if (ts.isConditionalExpression(value)) return widens(value.whenTrue) && widens(value.whenFalse);
+		const own = ts.isIdentifier(value) && symbolOf(value)?.valueDeclaration;
+		if (own) return ts.isVariableDeclaration(own) && !own.type && !!(own.parent.flags & ts.NodeFlags.Const) && !!own.initializer && widens(own.initializer);
+		return ts.isNumericLiteral(value) || ts.isPrefixUnaryExpression(value) && ts.isNumericLiteral(value.operand);
+	}
 	const instance = checker.getTypeAtLocation(node);
 	// A contextual type inferred solely from the arguments of an enclosing
 	// generic call may itself contain the widened number. Only a written
@@ -145,6 +153,7 @@ function checkConstructorStorage(node, signature, tools) {
 				const leaves = byValue.get(slot), key = JSON.stringify(path);
 				if (!leaves.has(key)) leaves.set(key, []);
 				leaves.get(key).push(width);
+				if (!path.length) constants.set(slot, constants.get(slot) !== false && widens(arg));
 			}
 			if (widened && width && width !== 'f64') erased.push({ arg, width, slot });
 			return;
@@ -180,8 +189,8 @@ function checkConstructorStorage(node, signature, tools) {
 		const j = Math.min(i, decl.parameters.length - 1);
 		const p = decl.parameters[j], bound = signature.parameters[j];
 		if (!p?.type || !bound || !template.parameters[j]) continue;
-		const formal = checker.getTypeOfSymbolAtLocation(template.parameters[j], arg);
-		const projected = checker.getTypeOfSymbolAtLocation(bound, arg);
+		const formal = checker.getTypeOfSymbol(template.parameters[j]);
+		const projected = checker.getTypeOfSymbol(bound);
 		if (!p.dotDotDotToken && checker.isArrayType(formal)) {
 			const element = indexType(formal);
 			if (slots.has(element)) {
@@ -197,10 +206,11 @@ function checkConstructorStorage(node, signature, tools) {
 		const replacements = [...slots].map((slot, i) => {
 			const type = context[i] ?? instances[i], width = fixed.get(slot) ?? tools.annotated(context[i]);
 			const named = tools.enumWidth(type) && (!width || width === tools.enumWidth(type));
-			return !named && width || projectedArgument(named ? type : instances[i], byValue.get(slot) ?? new Map(), { ...tools, names });
+			const isOpen = !named && constants.get(slot) && (instances[i].isUnion() ? instances[i].types : [instances[i]]).every(item => item.flags === ts.TypeFlags.NumberLiteral);
+			return !named && width || argumentText(named ? type : isOpen ? checker.getNumberType() : instances[i], byValue.get(slot) ?? new Map(), names, tools);
 		});
 		if (replacements.every(Boolean)) {
-			if (replacements.some((kind, i) => kind !== projectedArgument(instances[i], new Map(), { ...tools, names: new Map() })))
+			if (replacements.some((kind, i) => kind !== argumentText(instances[i], new Map(), new Map(), tools)))
 				tools.constructorProjections.set(node, { declaration: decl, argumentsText: replacements.join(','), names });
 			else if (erased.every(item => item.slot)) return;
 		}
@@ -405,6 +415,7 @@ export function resolveNumericSignature(node, signature, tools) {
 		const width = written && annotated(written);
 		// A fraction never becomes an integer inside a new container.
 		if (width && (isFloat(width) || !values.some(value => isFraction(term(value))))) kind = width;
+		if (!kind && !explicit && resolve) kind = widthBeside(node, decl, values, tools);
 		if (!kind && !explicit) {
 			// ready ? wrap(1) : wrap(0.5) creates one of two containers of one type.
 			const peers = returned === paramType || owned && !resolve ? [] : otherArms(node, tools).filter(arm => ts.isCallExpression(arm) && !arm.typeArguments &&
@@ -433,12 +444,14 @@ export function resolveNumericSignature(node, signature, tools) {
 }
 
 export function writtenCollection(node, name, tools) {
-	return collectionOf(writtenContext(node, tools), name, tools);
+	return collectionOf(writtenContext(node, tools), name, tools, node);
 }
 
-function collectionOf(context, name, tools) {
-	return context && (context.isUnion() ? context.types : [context]).find(type =>
+function collectionOf(context, name, tools, node) {
+	const found = context && (context.isUnion() ? context.types : [context]).filter(type =>
 		[name, 'Readonly' + name].some(item => tools.builtins?.isType(type, item)));
+	// new Set(['c']) fits only one part of Set<Mode> | Set<string>.
+	return node && found?.length > 1 && found.find(type => tools.checker.isTypeAssignableTo(tools.checker.getTypeAtLocation(node), type)) || found?.[0];
 }
 
 // The other values of ready ? request : Promise.resolve(2).
@@ -450,6 +463,15 @@ function otherArms(node, { alternatives }) {
 		if (chosen) top = parent;
 		else if (!ts.isParenthesizedExpression(parent)) return top === node ? [] : alternatives(top).filter(arm => arm !== node);
 	}
+}
+
+// ready ? readTemp() : Promise.resolve(0) delivers two values of one type.
+function widthBeside(node, declaration, values, tools) {
+	const constants = values.map(value => ts.isSpreadElement(value) ? undefined : tools.term(value));
+	if (!constants.length || constants.some(value => typeof value !== 'object')) return;
+	const [kind, ...others] = otherArms(node, tools).filter(arm => !(ts.isCallExpression(arm) && tools.checker.getResolvedSignature(arm)?.declaration === declaration))
+		.map(tools.awaited).filter(Boolean);
+	return kind && others.every(item => item === kind) && constants.every(value => isFloat(kind) || holds(kind, value, tools.pointer)) ? kind : undefined;
 }
 
 // A new container takes the type that the source wrote for its place or for
@@ -711,7 +733,7 @@ function sharedInput(parameter, formals, node, checker) {
 // written destination of the result and the constraint of T fix the type of
 // these values.
 function literalInput(parameter, parameters, node, widths, tools) {
-	const { checker, term, annotated } = tools, rows = [];
+	const { checker, listTerm: term, annotated } = tools, rows = [];
 	let existing, shared = false;
 	function collect(value, formal, open) {
 		formal &&= nonNull(formal);
@@ -747,7 +769,7 @@ function literalInput(parameter, parameters, node, widths, tools) {
 	if (shared || !rows.length) return existing;
 	const written = rows.every(row => isStructure(row) === isStructure(rows[0])) && writtenParameter(parameter, node, tools);
 	if (written) return written;
-	if (!rows.every(row => freshWidths(row, widths, { checker, term, annotated, mixed: true }))) return void widths.clear();
+	if (!rows.every(row => freshWidths(row, widths, { checker, term, annotated, mixed: true, whole: true }))) return void widths.clear();
 	for (const path of widths.keys()) {
 		const slot = slotAt(checker.getBaseConstraintOfType(parameter), path, checker);
 		if (slot && annotated(slot)) widths.set(path, [annotated(slot)]);
@@ -764,6 +786,14 @@ function slotAt(type, path, checker) {
 		const field = type.getProperty(key);
 		return field && checker.getTypeOfSymbol(field);
 	}, type);
+}
+
+// run([level], ...) keeps the values of a 0.5 | 5 in T, unless T stores them as
+// another type. All arms of 5[] | 0.5[] then name that type.
+export function argumentText(type, widths, names, { checker, annotated, pointer, joinedLiterals }) {
+	const stored = new Set(), tools = { checker, annotated, pointer, names, literalWidth: joinedLiterals, isDeclared: key => stored.has(key), declared: key => void stored.add(key) };
+	const text = projectedArgument(type, widths, tools);
+	return stored.size ? projectedArgument(type, widths, tools) : text;
 }
 
 // A callback can return a fresh record or tuple as T. Its fields keep the
@@ -802,7 +832,7 @@ function projectStructure(node, signature, slots, exact, tools) {
 		structured ||= widths.size > 0;
 		// { value: count + 1 } | string keeps int in the numeric arm.
 		if (slot.width && !widths.size) widths.set('[]', [slot.width]);
-		const shown = projectedArgument(inferred[i], new Map(), { checker, annotated, pointer, names: new Map() });
+		const shown = argumentText(inferred[i], new Map(), new Map(), tools);
 		// The other arguments of the call give T too. An existing container or
 		// a written type fixes it, and a new literal joins its numbers.
 		const shared = !exact.has(parameter) && sharedInput(parameter, parameters, node, checker);
@@ -817,7 +847,7 @@ function projectStructure(node, signature, slots, exact, tools) {
 			const slot = slotAt(fixed, path, checker), width = slot && annotated(slot);
 			return !width || isFloat(width) || !items.some(isFraction);
 		})) widths.clear();
-		const text = projectedArgument(written || (same ? shared : inferred[i]), widths, { checker, annotated, pointer, names });
+		const text = argumentText(written || (same ? shared : inferred[i]), widths, names, tools);
 		if (!text) return;
 		changed ||= (written || same || widths.size > 0) && text !== shown;
 		replacements.push(!slot.named && exact.get(parameter) || text);
@@ -828,7 +858,7 @@ function projectStructure(node, signature, slots, exact, tools) {
 
 // A result such as T[] or { value: T } stores the inferred width of T.
 // TypeScript shows number there. Resolve the call again with that width.
-function projectResult(node, signature, slots, exact, { checker, annotated, pointer, report, constructorProjections }, projected) {
+function projectResult(node, signature, slots, exact, { checker, annotated, pointer, report, constructorProjections, literalKind, builtins }, projected) {
 	const { declaration } = signature;
 	const template = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(declaration));
 	const seen = new Set();
@@ -844,6 +874,8 @@ function projectResult(node, signature, slots, exact, { checker, annotated, poin
 	const erased = [...exact].find(([parameter, kind]) => {
 		seen.clear();
 		const shown = inferred?.[declaration.typeParameters.findIndex(p => checker.getTypeAtLocation(p.name) === parameter)];
+		// Nothing can store another number in Promise.resolve(v), so it keeps the 1 | 3 of v.
+		if (shown && builtins?.isType(template, 'Promise') && !annotated(shown) && literalKind(shown) === kind) return false;
 		return shown && annotated(shown) !== kind && (kind !== 'f64' || annotated(shown)) && nonNull(template) !== parameter && mentions(template, parameter);
 	});
 	if (!erased) return;

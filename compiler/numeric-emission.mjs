@@ -421,6 +421,13 @@ export class NumericEmission {
 		};
 		if (armA === 'absent') return absent(b);
 		if (armB === 'absent') return absent(a);
+		// Two values of one stored type are equal when their tags and payloads are.
+		// One comparison is faster than a test of each tag. A comparison with
+		// a Number would let native code expect a Number on both sides.
+		if (left === right && left !== 'f64' && (op === '===' || op === '!==' || !(optionalA && optionalB))) {
+			fn.emit(OP.EQ, result, a, b, node);
+			return result;
+		}
 
 		let done;
 		if (optionalA && optionalB) {

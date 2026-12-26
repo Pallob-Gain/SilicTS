@@ -422,8 +422,9 @@ test('a copy of a list with other members converts its numbers only', t => compa
 test('a container of a machine type is no container of an enum', () => {
 	const fails = (source, code) => assert.throws(() => compileSource('enum E { A = 1, B } ' + source, { fileName: 'app.ts' }), code);
 	fails('const l: int[] = [1], e: E[] = l; console.log(String(e[0]));', /app\.ts:1:\d+: .*i32 cannot become E/);
-	fails('const l: E[] = [E.A], n: int[] = l; n.push(7); console.log(String(l[1]));', /app\.ts:1:\d+: .*i32 cannot become E/);
-	fails('const l: E[] = [E.A], n: int[] = l.map(x => x); console.log(String(n[0]));', /app\.ts:1:\d+: .*i32 cannot become E/);
+	fails('const l: E[] = [E.A], n: int[] = l; n.push(7); console.log(String(l[1]));', /app\.ts:1:\d+: .*this place can store any i32, but the value holds only E\.A \| E\.B/);
+	// The expression itself creates this list, so nobody else reads it as a list of E.
+	compileSource('enum E { A = 1, B } const l: E[] = [E.A], n: int[] = l.map(x => x); n.push(7); console.log(String(n[1]));', { fileName: 'app.ts' });
 });
 
 test('a list default and a value of another storage type are reported at the default', () => {

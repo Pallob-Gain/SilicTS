@@ -21,7 +21,7 @@ export function contextualType(checker, node) {
 		return contextualType(checker, parent);
 	if (ts.isArrayLiteralExpression(parent)) return slot(checker, contextualType(checker, parent), parent.elements.indexOf(node)) ?? type;
 	if (ts.isPropertyAssignment(parent)) {
-		const owner = contextualType(checker, parent.parent), name = parent.name;
+		const place = contextualType(checker, parent.parent), owner = place && chosenMember(checker, place, parent.parent), name = parent.name;
 		const field = owner && (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) &&
 			checker.getPropertyOfType(checker.getNonNullableType(owner), name.text);
 		return field ? checker.getTypeOfSymbol(field) : type;
@@ -31,6 +31,20 @@ export function contextualType(checker, node) {
 	const rest = parameters.at(-1), declaration = rest?.valueDeclaration;
 	if (index < parameters.length - 1 || !declaration || !ts.isParameter(declaration) || !declaration.dotDotDotToken) return type;
 	return slot(checker, checker.getTypeOfSymbolAtLocation(rest, parent), index - parameters.length + 1) ?? type;
+}
+
+/** The one member of { k: 'a'; n: i32 } | { k: 'b'; s: string } that a new record can be. */
+export function chosenMember(checker, type, literal) {
+	const nameOf = ({ name }) => name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) ? name.text : undefined;
+	if (!type.isUnion() || literal.properties.some(item => nameOf(item) === undefined)) return type;
+	const found = type.types.filter(part => part.flags & ts.TypeFlags.Object && literal.properties.every(item => {
+		const field = checker.getPropertyOfType(part, nameOf(item)), slot = field && checker.getTypeOfSymbol(field);
+		if (!slot || !(ts.isPropertyAssignment(item) || ts.isShorthandPropertyAssignment(item))) return !!slot;
+		// Only a constant selects a member. Another value is checked later.
+		const value = checker.getTypeAtLocation(item.initializer ?? item.name);
+		return !(value.flags & ts.TypeFlags.Literal) || checker.isTypeAssignableTo(value, slot);
+	}));
+	return found.length === 1 ? found[0] : type;
 }
 
 const isLogicalAssignment = node => [ts.SyntaxKind.QuestionQuestionEqualsToken, ts.SyntaxKind.BarBarEqualsToken,

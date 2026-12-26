@@ -116,10 +116,11 @@ test('a number or a fallback that the promise beside it cannot store is an error
 		['async function f(b: boolean) { return await (b ? whole(1) : 6.5); }', lost],
 		['async function f(b: boolean, w: i64) { return await (b ? whole(1) : w); }', lost],
 		['const cache = new Map<string, f64>(); async function f() { return await (cache.get("a") ?? whole(1)); }', lost],
-		['async function f() { return await whole(1).catch(() => 0.5); }', /One result of this Promise is 'i32' and another one is 'f32'\. Give the callbacks one result type, for example \(\): i32 =>/],
+		['async function f() { return await whole(1).catch(() => 0.5) / 2.0; } f();', /The numeric type of an operand is not known here\. Declare the type of the variable, record or callback/],
 		['async function f(k: int) { return await real(1).catch(() => k) / 2.0; } f(1);', /The numeric type of an operand is not known here\. Declare the type of the variable, record or callback/],
 	]) assert.throws(() => compile(whole + source), message, source);
-	// Text takes both types.
+	// Text takes both types, and so does a result that nothing calculates with.
+	compile(whole + 'async function f() { return await whole(1).catch(() => 0.5); } f().then(v => console.log(v));');
 	compile(whole + 'async function f(k: int) { console.log(await real(1).catch(() => k)); } f(1);');
 	compile(whole + 'async function f(k: int) { return await real(1).catch((): f64 => k); }');
 });

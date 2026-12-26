@@ -219,7 +219,7 @@ function equalityResult({ instructions, constants, rep }) {
 			case OP.JUMP_FALSE: if (!regs[a]) pc = c; break;
 			case OP.JUMP: pc = c; break;
 			case OP.UNBOX: assert.equal(tag(regs[b]), c); regs[a] = regs[b]; break;
-			case OP.EQ: regs[a] = regs[b] === regs[c]; break;
+			case OP.EQ: regs[a] = tag(regs[b]) === tag(regs[c]) && regs[b]?.bits === regs[c]?.bits; break;
 			case OP.PRIMITIVE:
 				assert.ok([M.EQ, M.MIXED_EQ].includes(c >>> 8 & 255));
 				regs[a] = regs[b].bits === regs[c >>> 16].bits;
@@ -264,7 +264,10 @@ test('a nonnumeric union arm leaves equality to the ordinary dispatcher before r
 
 test('failed dynamic conversions cannot skip or repeat evaluation of the other operand', () => {
 	const run = fixtures('const a=u8.tryFrom(d)===b; const c=i!==u8.tryFrom(d); const e=u8.tryFrom(d)==i32.tryFrom(x);');
-	for (const [key, reads, selector] of [['a', ['d', 'b'], M.EQ], ['c', ['i', 'd'], M.MIXED_EQ], ['e', ['d', 'x'], M.MIXED_EQ]]) {
+	// Two values of one type need no guard. One instruction compares their tags and bits.
+	const same = run('a');
+	assert.deepEqual([same.reads, same.ops.some(([op]) => op === M.EQ), same.instructions.at(-2)[0]], [['d', 'b'], false, OP.EQ]);
+	for (const [key, reads, selector] of [['c', ['i', 'd'], M.MIXED_EQ], ['e', ['d', 'x'], M.MIXED_EQ]]) {
 		const out = run(key);
 		assert.deepEqual(out.reads, reads);
 		assert.equal(out.ops.at(-1)[0], selector);

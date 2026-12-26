@@ -51,7 +51,7 @@ export function projectedArgument(type, widths, tools) {
 			const all = (whole.isUnion() ? whole.types : [whole]).every(part => part === member || members.includes(part));
 			parts.add(all || !ts.isEnumMember(item) || !ts.isIdentifier(item.name) ? name : name + '.' + item.name.text);
 		}
-		return [...parts].join('|');
+		return parts.size > 1 ? '(' + [...parts].join('|') + ')' : [...parts][0];
 	}
 	const isValue = t => t.flags === ts.TypeFlags.NumberLiteral;
 	// [5, 6] as const satisfies readonly f64[] stores no int in its slots, and
@@ -79,7 +79,9 @@ export function projectedArgument(type, widths, tools) {
 			const key = JSON.stringify(path), matches = widths.get(key);
 			if (matches) used.add(key);
 			if (apart && numeric && numeric !== 'f64' && matches?.some(item => item.held === numeric)) return numeric;
-			return matches ? joinWidths(matches, pointer) : numeric;
+			const width = matches ? joinWidths(matches, pointer) : numeric;
+			// A 0.5 | 5 in its own storage keeps its values.
+			return numeric && width === numeric && t.isUnion() && t.types.every(isValue) ? '(' + t.types.map(item => item.value).join('|') + ')' : width;
 		}
 		if (t.flags & ts.TypeFlags.String) return 'string';
 		if (t.flags & ts.TypeFlags.Boolean) return 'boolean';
@@ -173,7 +175,16 @@ export function freshWidths(value, widths, tools, path = []) {
 			for (const field of type.getProperties()) slots(checker.getTypeOfSymbol(field), [...path, field.name], false, open);
 		seen.delete(type);
 	}
-	if (ts.isConditionalExpression(value)) return next(value.whenTrue) && next(value.whenFalse);
+	if (ts.isConditionalExpression(value)) {
+		// new Set([typeof x === 'string' ? x : 0.5]) stores the f64 of x, although only the 0.5 shows a number.
+		const shown = tools.whole && checker.getTypeAtLocation(value), kind = shown?.isUnion() && !shown.types.some(part => part.flags & ts.TypeFlags.Object) &&
+			shown.types.some(part => part.flags & ts.TypeFlags.NumberLike) && term(value);
+		if (typeof kind === 'string') {
+			add(path, kind);
+			return true;
+		}
+		return next(value.whenTrue) && next(value.whenFalse);
+	}
 	const choice = ts.isBinaryExpression(value) && ts.tokenToString(value.operatorToken.kind);
 	if (['??', '||', '&&', '=', '??=', '||=', '&&='].includes(choice) &&
 		!checker.isTypeAssignableTo(checker.getNonNullableType(checker.getTypeAtLocation(value)), checker.getNumberType()))

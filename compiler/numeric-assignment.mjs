@@ -377,7 +377,7 @@ function expressionRules(validator, options) {
 				// rules as expression emission, never guessing from TS number.
 				if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) {
 					const slot = checker.getNonNullableType(checker.getTypeAtLocation(expr.left));
-					const width = types.nativeKind(slot) ?? options.removedIntegerWidth?.(unparen(expr.left));
+					const width = types.nativeKind(slot) ?? options.removedIntegerWidth?.(unparen(expr.left)) ?? options.literalKind?.(slot);
 					if (width && infer(expr.left) === width) return pair('??', width, infer(expr.right));
 				}
 				const direct = read(expr) ?? options.typeOf?.(expr, read, pointer)
@@ -680,6 +680,8 @@ export function inferConstantBindings(validator, declarations, options) {
 	for (const d of declarations) {
 		if ((!d.initializer && !options.inferUninitialized) || d.type || ts.getJSDocType(d) || !ts.isIdentifier(d.name) && !ts.isPrivateIdentifier(d.name)) continue;
 		if (d.flags & ts.NodeFlags.JavaScriptFile || d.getSourceFile().isDeclarationFile) continue;
+		// The list gives for (let v of levels) its type, not a later write.
+		if (ts.isVariableDeclaration(d) && ts.isForOfStatement(d.parent.parent)) continue;
 		if (!ts.isPropertyDeclaration(d) &&
 			!(ts.isVariableDeclaration(d) && ts.isVariableDeclarationList(d.parent)
 				&& !(d.parent.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using)))) continue;

@@ -148,6 +148,15 @@ test('fixed state groups lower to scalar states for index, field, prop and map a
 		['first:Song:1', '0:first', '1:B', '2:third', 'Song:1']);
 });
 
+test('a state that starts with a constant is a prop of its number type', () => {
+	const binary = compile(`import {View,Text,state,stateObject,type State} from '@uvm/ui';const START=5;
+		function Row(props:{page:State<i32>;level:State<f32>;name:State<string>}){return <Text>{props.name.value+(props.page.value+1)+' '+props.level.value/2}</Text>;}
+		export function App(){const page=state(0),start=state(START),first=state('a'),second=state('b'),level=state<f32>(5),meta=stateObject({n:1,level:2.5,name:'c',on:true});
+			return <View><Row page={page} level={level} name={first}/><Row page={start} level={level} name={second}/><Row page={meta.n} level={meta.level} name={meta.name}/></View>;}`);
+	const text = JSON.stringify(run(binary, ['snapshot']));
+	for (const label of ['a1 2.5', 'b6 2.5', 'c2 1.25']) assert.ok(text.includes(label), label + ' in ' + text.slice(0, 600));
+});
+
 test('module-level state groups are ordinary startup states shared by App and its props', () => {
 	const binary = compile(`import {View,Text,Button,stateTuple,stateObject} from '@uvm/ui';
 		const labels=stateTuple(['x','y']);const flags=stateObject({on:false});

@@ -38,8 +38,8 @@ export function numericAdapter(node, declaration, source, target, ephemeral, too
 		inputs.push({ from, to });
 	}
 	const result = called.getReturnType(), required = expected.getReturnType();
-	const from = scalar(result) && (called.declaration.body && !called.declaration.type
-		? returns(called.declaration) : scalar(result));
+	const from = tools.delivered ?? (scalar(result) && (called.declaration.body && !called.declaration.type
+		? returns(called.declaration) : scalar(result)));
 	const expectedResult = tools.slots?.output ?? scalar(required);
 	if (result !== required && !(from && expectedResult)) return;
 	// A synchronous Uint8ClampedArray.map consumes the raw numeric

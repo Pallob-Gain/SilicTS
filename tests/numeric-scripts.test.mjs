@@ -631,3 +631,29 @@ test('a JavaScript loop over bytes reads them with a native index', t => compare
 	assert.match(body, /^strip_\d+:/m);
 	assert.doesNotMatch(body, /fcmp o?[lg][te] double/);
 }));
+
+test('a JavaScript function that returns constants delivers a number', t => compareTyped(t, {
+	source: `import { all, each, flags, Bits, later, pick } from './lib.js'; const l: f64[] = [5, 20], f = flags(l); f.push(0.5); console.log(all(), each()); console.log(f.join(), pick(20) / 2, new Bits().half(), new Bits().first.join()); console.log((await later(l)).map(x => x / 2).join());`,
+	files: { 'lib.js': `
+		/** @param {number[]} l */ export const flags = l => l.map(x => x > 10 ? 1 : 0);
+		/** @param {number[]} l */ export const signs = l => l.map(x => x > 10 ? 1 : x > 5 ? -1 : 0);
+		/** @param {number} x */ export function pick(x) { return x > 10 ? 1 : 2; }
+		export class Bits { constructor() { this.bits = [5, 20].map(x => x > 10 ? 1 : 0); } get first() { return this.bits.map(x => x + 0.5); } half() { return this.bits.map(x => x / 2).join(); } }
+		/** @param {number[]} l */ export const later = async l => l.map(x => x > 10 ? 1 : 0);
+		export const all = () => [flags([5, 20]).map(x => x / 2).join(), signs([5, 8, 20]).map(x => x / 2).join(), flags([5, 20]).reduce((a, x) => a + x, 0) / 2, flags([5, 20]).find(x => x === 1), [...flags([20]), 0.5].join(), pick(20) / 2].join(' ');
+		export const each = () => { let n = 0; for (const x of flags([5, 20])) n += x / 2; flags([20]).forEach(x => { n += x / 4; }); return n; };
+	` },
+}, ['0,0.5 0,-0.5,0.5 0.5 1 1,0.5 0.5 0.75', '0,1,0.5 0.5 0,0.5 0.5,1.5', '0,0.5'], () => {}));
+
+test('constants in a JSDoc type keep the storage that JavaScript gives them', t => compareTyped(t, {
+	source: `import { all, make, half, list } from './lib.js'; console.log(all(), make(true).v / 2, make(true).l[0]! / 2, half({ v: 5 }), list()[0]! / 2);`,
+	files: { 'lib.js': `
+		/** @param {boolean} b @returns {{ v: 0.5 | 5, l: (0.5 | 5)[] }} */ export const make = b => ({ v: b ? 5 : 0.5, l: [5] });
+		/** @param {{ v: 0.5 | 5 }} r */ export const half = r => r.v / 2;
+		/** @returns {(0.5 | 5)[]} */ export const list = () => [5, 0.5];
+		/** @param {(0.5 | 5)[]} l */ export const halves = l => l.map(x => x / 2).join();
+		/** @typedef {{ kind: 1, a: number } | { kind: 2, b: string }} Item */
+		/** @param {Item} e */ export const show = e => e.kind === 1 ? 'n' + e.a : e.b;
+		export const all = () => [make(true).v / 2, make(false).l[0] / 2, half({ v: 5 }), halves(list()), show({ kind: 1, a: 0.5 }) + show({ kind: 2, b: 'x' })].join(' ');
+	` },
+}, ['2.5 2.5 2.5 2.5,0.25 n0.5x 2.5 2.5 2.5 2.5'], () => {}));

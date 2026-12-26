@@ -457,7 +457,7 @@ export class ControlFlowLanguage {
 			// a queued body, a recursive call or a component specialization.
 			if (!ts.isSourceFile(declaration.parent) || fn.componentContext) return false;
 			const callee = this.compiler.callableFunctions.get(declaration);
-			if (!callee?.generator || callee === fn || !callee.instructions.length ||
+			if (!callee?.generator || callee === fn || callee.convertsYields || !callee.instructions.length ||
 				callee.instructions.some(([op, , , flags]) => op === OP.GENERATOR_YIELD && (flags >>> 16))) return false;
 		}
 		if (eligible) return { call, returnsValue, cleanup };

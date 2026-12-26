@@ -31,6 +31,83 @@ const isTag = node => (ts.isJsxOpeningElement(node.parent) || ts.isJsxClosingEle
 const isRead = node => (ts.isIdentifier(node) || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node) ||
 	ts.isCallExpression(node) || ts.isAwaitExpression(node) || ts.isYieldExpression(node) || ts.isArrayLiteralExpression(node)) && !isTag(node);
 
+const isReturned = node => !!node.parent && (ts.isReturnStatement(node.parent) || ts.isYieldExpression(node.parent) || ts.isArrowFunction(node.parent) && node.parent.body === node);
+const symbolName = node => node.name && (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name)) ? node.name.text : undefined;
+function returnedValues(fn) {
+	if (!ts.isBlock(fn.body)) return [fn.body];
+	const values = [];
+	(function visit(node) {
+		if (ts.isFunctionLike(node) || ts.isClassLike(node)) return;
+		if ((ts.isReturnStatement(node) || ts.isYieldExpression(node) && !node.asteriskToken) && node.expression) values.push(node.expression);
+		ts.forEachChild(node, visit);
+	})(fn.body);
+	return values;
+}
+
+// The contextual type of an expression without what TypeScript infers from it (ts.ContextFlags.Completions).
+const writtenOnly = 4;
+// Whether this name can hand its function to other code, as in list.map(level). A call or a declaration does not.
+function isValue(node) {
+	let { parent } = node;
+	if (ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent) || ts.isImportClause(parent) || ts.isExportAssignment(parent)) return false;
+	if (parent.name === node && !ts.isPropertyAccessExpression(parent) && !ts.isShorthandPropertyAssignment(parent)) return false;
+	if (ts.isPropertyAccessExpression(parent) && parent.name === node) [node, parent] = [parent, parent.parent];
+	while (ts.isParenthesizedExpression(parent)) [node, parent] = [parent, parent.parent];
+	return !(ts.isCallExpression(parent) && parent.expression === node) && !ts.isTypeNode(parent);
+}
+// The constants that the program uses as the key of a table, as in names[await mode()].
+function tableKeys(program, checker) {
+	let found;
+	const visit = node => {
+		if (ts.isElementAccessExpression(node) && !ts.isNumericLiteral(node.argumentExpression)) {
+			const keys = arms(checker.getTypeAtLocation(node.argumentExpression)).filter(arm => arm.flags & ts.TypeFlags.NumberLiteral);
+			// A list takes any number.
+			const table = keys.length && checker.getNonNullableType(checker.getTypeAtLocation(node.expression));
+			if (table && !checker.getIndexTypeOfType(table, ts.IndexKind.Number)) for (const item of keys) found.add(item.value);
+		}
+		ts.forEachChild(node, visit);
+	};
+	return () => {
+		if (!found) {
+			found = new Set();
+			for (const file of program.getSourceFiles()) if (!file.isDeclarationFile) visit(file);
+		}
+		return found;
+	};
+}
+// Tells whether a declared function also reaches other code as a value.
+const values = new WeakMap();
+function passedFunctions(program, checker) {
+	const files = program.getSourceFiles().filter(file => !file.isDeclarationFile);
+	const inFile = file => {
+		if (!values.has(file)) {
+			const found = new Map(), renames = [];
+			(function visit(node) {
+				if (ts.isIdentifier(node) && isValue(node)) found.set(node.text, [...found.get(node.text) ?? [], node]);
+				if ((ts.isImportSpecifier(node) || ts.isExportSpecifier(node)) && node.propertyName) renames.push([node.propertyName.text, node.name.text]);
+				if (ts.isImportClause(node) && node.name) renames.push(['default', node.name.text]);
+				if (ts.isExportAssignment(node) && ts.isIdentifier(node.expression)) renames.push([node.expression.text, 'default']);
+				ts.forEachChild(node, visit);
+			})(file);
+			values.set(file, { found, renames });
+		}
+		return values.get(file);
+	};
+	const namesOf = owner => {
+		const names = new Set([owner.name.text]);
+		for (let size = 0; size < names.size;) {
+			size = names.size;
+			for (const file of files) for (const [from, to] of inFile(file).renames) if (names.has(from)) names.add(to);
+		}
+		return [...names];
+	};
+	return owner => namesOf(owner).some(name => files.some(file => inFile(file).found.get(name)?.some(node => {
+		let symbol = ts.isShorthandPropertyAssignment(node.parent) ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+		if (symbol?.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+		return !symbol || symbol.declarations?.includes(owner);
+	})));
+}
+
 // A stored place, not a read. Destructuring targets nest in literals.
 export function isTarget(node) {
 	let { parent } = node;
@@ -64,6 +141,14 @@ const storesMachine = (checker, type, seen = new Set()) => arms(type).some(arm =
 	seen.add(arm);
 	return (checker.isArrayType(arm) || checker.isTupleType(arm) ? checker.getTypeArguments(arm) : arm.getProperties().map(field => checker.getTypeOfSymbol(field)))
 		.some(item => storesMachine(checker, item, seen));
+});
+
+// Whether a type that somebody wrote holds constants such as 0 | 1.
+const holdsConstant = (checker, type, seen = new Set()) => !!type && arms(type).some(arm => {
+	if (arm.flags & T.NumberLiteral || seen.has(arm) || !(arm.flags & T.Object)) return !!(arm.flags & T.NumberLiteral);
+	seen.add(arm);
+	return (arm.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(arm) : arm.getProperties().map(field => checker.getTypeOfSymbol(field)))
+		.some(item => holdsConstant(checker, item, seen));
 });
 
 // The least and the greatest value of a machine integer type.
@@ -201,7 +286,7 @@ function assignedFields(node, checker) {
 	return names;
 }
 
-function scan(file, checker) {
+function scan(file, checker, isPassed, keys) {
 	const reads = new Map(), writes = new Map(), shadows = new Map(), fields = new Map(), fieldTypes = new Map(), uses = new Map(), errors = new Map(), literals = new Map(), misfits = new Map();
 	const declaration = node => {
 		let symbol = checker.getSymbolAtLocation(node);
@@ -280,8 +365,53 @@ function scan(file, checker) {
 			return !!text || !!problem;
 		});
 	})(file);
+	const returnsConstant = type => !!type && checker.getNonNullableType(type).getCallSignatures().some(item => holdsConstant(checker, item.getReturnType()));
+	// Whether a written type asks for the constants that a function returns.
+	function namesConstants(fn) {
+		if (ts.getJSDocReturnType(fn) || ts.getJSDocType(fn)) return true;
+		const { parent } = fn;
+		if (ts.isClassLike(parent)) {
+			const bases = [...checker.getTypeAtLocation(parent).getBaseTypes() ?? [], ...ts.getEffectiveImplementsTypeNodes(parent)?.map(node => checker.getTypeAtLocation(node)) ?? []];
+			const name = symbolName(fn), field = type => name && checker.getPropertyOfType(type, name), typeOf = item => item && checker.getTypeOfSymbol(item);
+			return bases.map(field).map(typeOf).some(type => ts.isAccessor(fn) ? holdsConstant(checker, type) : returnsConstant(type));
+		}
+		if (ts.isObjectLiteralExpression(parent)) {
+			const context = checker.getContextualType(parent), field = context && checker.getPropertyOfType(checker.getNonNullableType(context), symbolName(fn) ?? '');
+			return !!field && (ts.isAccessor(fn) ? holdsConstant(checker, checker.getTypeOfSymbol(field)) : returnsConstant(checker.getTypeOfSymbol(field)));
+		}
+		if (!ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) return false;
+		let outer = fn;
+		while (ts.isParenthesizedExpression(outer.parent)) outer = outer.parent;
+		let call = outer.parent;
+		if (!(ts.isCallExpression(call) || ts.isNewExpression(call)) || call.expression === outer) return returnsConstant(checker.getContextualType(fn));
+		// The checker has already put 0 | 1 in the place of the U of map(). Ask the declaration.
+		const typeFor = (item, argument) => {
+			const formals = checker.getResolvedSignature(item)?.declaration?.parameters?.filter(slot => slot.name.text !== 'this') ?? [];
+			const formal = formals[Math.min(item.arguments.indexOf(argument), formals.length - 1)];
+			return formal && checker.getTypeAtLocation(formal);
+		};
+		if (returnsConstant(typeFor(call, outer))) return true;
+		while (ts.isPropertyAccessExpression(call.parent) && ts.isCallExpression(call.parent.parent) && call.parent.parent.expression === call.parent) call = call.parent.parent;
+		// Without what TypeScript infers from this very call, as in Promise.all(list.map(...)).
+		const around = call.parent, isArgument = (ts.isCallExpression(around) || ts.isNewExpression(around)) && around.expression !== call;
+		return holdsConstant(checker, isArgument ? typeFor(around, call) : checker.getContextualType(call, writtenOnly));
+	}
+	// TypeScript gives list.map(x => x > 10 ? 1 : 0) the type (0 | 1)[], but the
+	// list stores binary64 numbers like each other list of a script. A direct
+	// call of a function with a name keeps its constants. A Promise can reach a list.
+	function resultConstants(fn) {
+		const owner = fn.name ? fn : ts.isVariableDeclaration(fn.parent) || ts.isPropertyAssignment(fn.parent) || ts.isPropertyDeclaration(fn.parent) ? fn.parent : undefined;
+		if (!fn.asteriskToken && !ts.hasSyntacticModifier(fn, ts.ModifierFlags.Async) && (ts.isAccessor(fn) || owner && ts.isIdentifier(owner.name) && !isPassed(owner))) return;
+		const found = returnedValues(fn).map(value => [value, checker.getTypeAtLocation(value)]).filter(([, type]) => arms(type).some(arm => arm.flags & T.NumberLiteral));
+		if (!found.length || namesConstants(fn) || found.every(([, type]) => arms(type).every(arm => !(arm.flags & T.NumberLiteral) || keys().has(arm.value)))) return;
+		for (const [value, type] of found) {
+			const text = castType(type);
+			if (text) reads.set(key(value), text);
+		}
+	}
 	(function visit(node) {
 		ts.forEachChild(node, visit);
+		if (ts.isFunctionLike(node) && node.body) resultConstants(node);
 		if (ts.isClassLike(node)) for (const [name, target] of assignedFields(node, checker)) {
 			fields.set(key(target), name);
 			const statement = target.parent.parent, typed = ts.isExpressionStatement(statement) && ts.getJSDocTypeTag(statement);
@@ -420,7 +550,7 @@ function project(file, { reads, shadows, fields, fieldTypes, literals, types: co
 	for (const node of nodes) {
 		const stored = ts.isArrayLiteralExpression(node) || ts.isObjectLiteralExpression(node) ? literals.get(key(node)) : undefined;
 		if (stored) replaceChild(node.parent, node, read(node, stored));
-		const text = isRead(node) && !stored ? reads.get(key(node)) : undefined;
+		const text = (isRead(node) || isReturned(node)) && !stored ? reads.get(key(node)) : undefined;
 		if (text === undefined || isTarget(node) || ts.isPropertyAccessExpression(node.parent) && node.parent.name === node) continue;
 		const { parent } = node;
 		if (ts.isShorthandPropertyAssignment(parent)) {
@@ -548,7 +678,7 @@ export function scriptProgram(program, options, host) {
 	// A round without a new plan returns the program. Every other round adds
 	// one, and only a new literal clears plans, so the rounds end.
 	for (;;) {
-		const checker = program.getTypeChecker(), found = new Map(files.map(file => [file, scan(program.getSourceFile(file), checker)]));
+		const checker = program.getTypeChecker(), isPassed = passedFunctions(program, checker), keys = tableKeys(program, checker), found = new Map(files.map(file => [file, scan(program.getSourceFile(file), checker, isPassed, keys)]));
 		const add = (...parts) => files.flatMap(file => parts.flatMap(part => [...found.get(file)[part]].map(item => {
 			const [node, text] = Array.isArray(item) ? item : [item, true], plan = plans.get(file)[part];
 			return !plan.has(node) && plan.set(node, text);
