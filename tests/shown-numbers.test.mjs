@@ -109,6 +109,62 @@ test('a generic call, a Map and a Set keep the values of a literal type', t => c
 	const size = (x: Map<string, Mode> | Map<string, string>) => x.size, count = (x: Set<f64> | Set<string>) => x.size; console.log(size(new Map([['b', 'c']])), size(new Map([['b', 2]])), count(new Set(['q'])));
 `, ['2.5,0.25 2.5,0.25 2,3', '2.5 0.25 b', '1 1 1'], () => {}));
 
+test('a generic class, record or list keeps the fixed numbers of its argument', t => compareTyped(t, `
+	type K = 1 | 2 | 3; type L = 0.5 | 5; enum E { A, B = 5 } interface Box<T> { v: T }
+	class Store<T> { private s: T; constructor(s: T) { this.s = s; } get(): T { return this.s; } set(s: T): this { this.s = s; return this; } }
+	function read<T>(s: Store<T>): T { return s.get(); }
+	function all<T>(l: Store<T>[]): T[] { return l.map(s => s.get()); }
+	function clone<T>(s: Store<T>): Store<T> { return new Store<T>(s.get()); }
+	function mix<T>(x: T, a: Box<T>[]): T[] { return [...a.map(b => b.v), x]; }
+	function pair<T>(a: Box<T>, x: T): T[] { return [a.v, x]; }
+	function later<T>(a: Box<T>): () => T { return () => a.v; }
+	function values<T>(m: Map<string, T>): T[] { return [...m.values()]; }
+	const s = new Store<K>(1), h = new Store<L>(5), e = new Store<E>(E.A), n = new Store<K | null>(null), m = new Store<K | 'auto'>('auto');
+	console.log(read(s) === 3, read(s.set(3)) === 3, read(s) + 1, read(h) === 0.5, read(h.set(0.5)) * 3.0);
+	console.log(read(e) === E.A, read(e.set(E.B)) === E.B, read(n) === null, read(n.set(2)) === 2, read(m) === 'auto', read(m.set(3)) === 3);
+	switch (read(s)) { case 3: console.log('three'); break; default: console.log('other'); }
+	const l = [s, new Store<K>(1)], k: K[] = all(l), c: Store<K> = clone(s);
+	console.log(all(l).join(), all(l)[0] === 3, all(l).includes(2), k.length, clone(s).get() === 3, c.get() + 1);
+	const one: Box<K> = { v: 1 }, half: Box<L> = { v: 0.5 }, f: () => K = later(one), p = pair(half, 5), q = later(half);
+	p.push(0.5); console.log(mix(2, [one]).join(), mix(2, [one])[1] === 2, p.join(), p[1] === 5, q() === 0.5, f() + 1);
+	const g: K[] = values(new Map<string, K>([['a', 1], ['b', 2]])); console.log(g.join(), g[1] === 2);
+`, ['false true 4 false 1.5', 'true true true true true true', 'three', '3,1 true false 2 true 4', '1,2 true 0.5,5,0.5 true true 2', '1,2 true'], () => {}));
+
+test('a generic helper for lists keeps the fixed numbers of its argument', t => compareTyped(t, `
+	type K = 1 | 2; type L = 0.5 | 2; enum E { A, B = 5 }
+	function tail<T>(l: readonly T[]): T[] { return l.slice(1); }
+	function put<T>(l: T[], v: T): T[] { l.push(v); return l; }
+	function pick<T>(l: T[], f: (v: T) => boolean): T[] { const o: T[] = []; for (const v of l) if (f(v)) o.push(v); return o; }
+	function chunk<T>(l: T[], n: i32): T[][] { const o: T[][] = []; for (let i = 0; i < l.length; i += n) o.push(l.slice(i, i + n)); return o; }
+	function group<T, G>(l: T[], f: (v: T) => G): Map<G, T[]> { const m = new Map<G, T[]>(); for (const v of l) { const g = f(v), o = m.get(g); if (o) o.push(v); else m.set(g, [v]); } return m; }
+	function store<T>(m: Map<string, T>, k: string, v: T): Map<string, T> { m.set(k, v); return m; }
+	const l: K[] = [1, 2, 1], h: L[] = [0.5, 2], e: E[] = [E.A, E.B], b = Date.now() > 0;
+	const k: K[] = tail(l), q: L[] = tail(h), r: E[] = tail(e), n: i32[] = tail(l); n.push(300);
+	console.log(k.join(), tail(l)[0] === 2, q[0] === 2, tail(h)[0]! / 4, r[0] === E.B, n.join());
+	const p: K[] = put(tail(l), 2), s: K[] = pick(l, v => v === 1), c: K[][] = chunk(l, 2), g = group(l, v => v > 1);
+	console.log(p.join(), s.join(), c.length, c[1]![0] === 1, g.get(true)?.join(), g.get(false)?.length);
+	const m: Map<string, L> = store(new Map<string, L>(), 'a', 2); store(m, 'b', 0.5); console.log(m.get('a') === 2, (m.get('b') ?? 2) * 3.0);
+	const own = (): K[] => [1, 2], more = (some: boolean): i32[] => some ? own() : [300], x = b ? own() : [300], y: readonly i32[] = b ? l : [300];
+	console.log(more(true).join(), more(false).join(), x.join(), y.join(), (b ? tail(l) : [2]).join());
+`, ['2,1 true true 0.5 true 2,1,300', '2,1,2 1,1 2 true 2 2', 'true 1.5', '1,2 300 1,2 1,2,1 2,1'], () => {}));
+
+test('a handler or callback that always throws fits every result', t => compareTyped(t, `
+	type K = 1 | 2; interface Row { id: i32; k: K }
+	const load = async (n: i32): Promise<Row> => { if (n < 0) throw new Error('low'); return { id: n, k: 2 }; }, level = async (n: i32): Promise<K | null> => { if (n < 0) throw new Error('low'); return n > 5 ? null : 2; };
+	const wrapped = load(7).catch(e => { throw new Error('row: ' + e.message); });
+	console.log((await wrapped).k === 2, (await wrapped).id);
+	try { await load(-1).catch(e => { throw new Error('row: ' + e.message); }); } catch (e) { console.log(e.message); }
+	const known = level(3).then(v => { if (v === null) throw new Error('none'); return v; }).catch(e => { console.log(e.message); throw e; });
+	console.log(await known === 2, (await known) + 1);
+	await level(9).then(v => { if (v === null) throw new Error('none'); return v; }).catch(e => { throw new Error('level: ' + e.message); }).catch(e => console.log(e.message));
+	const job = { done: level(-7).then(() => { throw new Error('z'); }, () => (Date.now() > 0 ? 7 : 1)), id: 1 }; console.log(await job.done);
+	const run = (f: () => K): K => f(), later = (f: () => Promise<K>): Promise<K> => f(), rows: { f: () => K; g: () => void } = { f: () => { throw new Error('f'); }, g: () => { throw new Error('g'); } };
+	for (const f of [() => run(() => { throw new Error('run'); }), () => rows.f()]) try { f(); } catch (e) { console.log(e.message); }
+	try { rows.g(); } catch (e) { console.log(e.message); }
+	try { await later(async () => { throw new Error('later'); }); } catch (e) { console.log(e.message); }
+	console.log(await later(() => { const p = async (): Promise<K> => { throw new Error('q'); }; return p(); }).catch((): K => 2) === 2);
+`, ['true 7', 'row: low', 'true 3', 'level: none', '7', 'run', 'f', 'g', 'later', 'true'], () => {}));
+
 test('a recursive function, an optional literal and an inherited method have a number type', t => compareTyped(t, `
 	function down(n: i32): f64 { return n < 1 ? 0.5 : down(n - 1) + 1; } function sign(n: i32) { if (n > 3) return 2.5; if (n < 0) return sign(-n); return sign(n + 1); } console.log(down(3), sign(1), sign(-2));
 	interface Item { rating?: 1 | 2 | 3 } const items: Item[] = [{ rating: 3 }, {}, { rating: 2 }]; let sum = 0; for (const t of items) sum += t.rating ?? 0; console.log(sum);
@@ -141,6 +197,7 @@ test('a list or record of shown numbers cannot receive or deliver other numbers'
 		['const t = [5, null] as const, s: Set<Level | null> = new Set(t); for (const x of s) console.log((x ?? 5) / 2.0);', /i32 cannot become f32/],
 		['const a = { v: 5 } as const, b: { v: Level } = { ...a }; console.log(b.v / 2);', /i32 cannot become f32/],
 		['const a = { v: 5 } as const, b: { readonly v: Level } = a; console.log(b.v / 2);', /i32 cannot become f32/],
+		['async function small(): Promise<u8> { return 3; } async function pick(b: boolean) { return b ? small() : Promise.resolve(f32(2.5)); } const jobs = new Map<string, Promise<f32>>(); const w = await (jobs.size === 0 ? pick(true) : jobs.get("a")); console.log((w ?? 1) / 2.0);', /can have different numeric types/],
 		['async function a(): Promise<Level> { return 5; } async function b(): Promise<Mode> { return 1; } console.log(await Promise.race([a(), b()]) / 2);', /deliver different numeric types/],
 	]) assert.throws(() => compileSource(head + body, { fileName: 'shown.ts' }), message, body);
 });

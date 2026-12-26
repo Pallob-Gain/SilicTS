@@ -580,7 +580,7 @@ export class ControlFlowLanguage {
 					// A nullish member has no scalar kind of its own.
 					if (!type || this.compiler.checker.getTypeAtLocation(target.name).isUnion()) return input;
 					const kind = this.compiler.machine.kind(type), checked = fn.register(target);
-					fn.emit(OP.UNBOX, checked, input, kind ? REP.U8 + kind - 1 : REP.NUMBER, target);
+					this.compiler.machine.check(fn, checked, input, kind ? REP.U8 + kind - 1 : REP.NUMBER, target);
 					return checked;
 				};
 				if (pattern) pair = pair.map((input, index) => check(input, pattern.elements[index]));

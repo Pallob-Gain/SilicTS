@@ -7,6 +7,7 @@ import { DISJOINT, SoundTypes } from './sound-types.mjs';
 import { machineExpressions } from './numeric-expressions.mjs';
 import { withNumericConstructors } from './numeric-constructors.mjs';
 import { inferConstantBindings } from './numeric-assignment.mjs';
+import { argumentPosition } from './numeric-overloads.mjs';
 import { checkNumericBindings } from './numeric-inference.mjs';
 import { fixedMember, mayWriteMethod } from './sound-methods.mjs';
 import { NarrowingCheck, declaredRead } from './narrowing.mjs';
@@ -93,7 +94,7 @@ class SoundValidator {
 		this.writeTargets = new WeakSet();
 		this.assertedWrites = new WeakMap();
 		this.widenedSelectors = new Set();
-		this.narrowing = new NarrowingCheck(this);
+		this.narrowing = this.types.narrowing = new NarrowingCheck(this);
 	}
 	error(node, code, message) {
 		if (!node || message.includes(DISJOINT) && this.isReported(node)) return;
@@ -103,8 +104,8 @@ class SoundValidator {
 		this.diagnostics.push({ file, start, length: Math.max(1, node.getEnd() - start), category: ts.DiagnosticCategory.Error, code, source: 'silicts', messageText: message });
 	}
 	compare(sourceNode, target, at = sourceNode, message = '') {
-		const source = this.types.expression(sourceNode);
-		let argument = sourceNode;
+		let source = this.types.expression(sourceNode), argument = sourceNode;
+		if (ts.isInJSFile(sourceNode)) source = this.types.compared(source, target, true);
 		while (argument.parent && ts.isParenthesizedExpression(argument.parent)) argument = argument.parent;
 		const boundary = this.options.machineReport?.conversions.get(argument);
 		// These checked built-ins consume values. They never publish the source
@@ -121,7 +122,11 @@ class SoundValidator {
 				numeric(this.types.element(source))) return;
 		}
 		const { newValues } = this.types, issue = newValues.placed(source, target, () => newValues.expression(sourceNode, target));
-		if (issue) this.error(at, SOUND_CODES.assignment, (message ? message + ': ' : '') + issue);
+		if (issue && !this.fitsInScript(sourceNode, source, target)) this.error(at, SOUND_CODES.assignment, (message ? message + ': ' : '') + issue);
+	}
+	// TypeScript has compared the values of a script, and each read converts their storage.
+	fitsInScript(node, source, target) {
+		return this.options.machineReport?.shares && ts.isInJSFile(node) && !this.types.inScript(() => this.types.assignable(source, target));
 	}
 	// The numeric checker names the joined value that has another number type.
 	// Its error stops the build. Do not repeat it for the expression around it.
@@ -346,7 +351,8 @@ class SoundValidator {
 		}
 		if (ts.isExpressionNode(node) && !this.isDeclarationName(node) && this.typeAt(node).kind === 'any' && !this.untypedTarget(node) && !(ts.isYieldExpression(node) && ts.isExpressionStatement(node.parent)))
 			this.error(node, SOUND_CODES.any, this.readsSpread(node) ? 'A pattern cannot read a position after a spread. Store the new list in a variable first, for example const list = [...items]' :
-				'Inferred any is not supported; declare a concrete type or an explicit union');
+				ts.isElementAccessExpression(node) && ['number', 'native'].includes(this.typeAt(node.argumentExpression).kind) && this.typeAt(node.expression).kind === 'object' ?
+					'This number can be another one than the keys of the record. Declare it first, for example const key: 1 | 5 = value' : 'Inferred any is not supported; declare a concrete type or an explicit union');
 		if(ts.isExpressionNode(node) && !this.isDeclarationName(node) && !(ts.isYieldExpression(node) && ts.isExpressionStatement(parent))){const issue=this.types.unknownValue(this.types.expression(node));if(issue)this.error(node,SOUND_CODES.unknown,'Unresolved executable type ('+issue+'): unknown is not supported; provide a concrete type, a resolved generic or an explicit union');}
 		if((ts.isVariableDeclaration(node)||ts.isPropertyDeclaration(node)||ts.isParameter(node)) && node.name){const issue=this.types.unknownValue(this.typeAt(node.name));if(issue)this.error(node.name,SOUND_CODES.unknown,'Unresolved binding type ('+issue+'): unknown is not supported; provide a concrete type, a resolved generic or an explicit union');}
 		if ((ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node) || ts.isParameter(node)) && node.exclamationToken && !isProjectedCatchBinding(node))
@@ -537,8 +543,11 @@ class SoundValidator {
 	}
 	checkAssertion(node) {
 		if (ts.isTypeReferenceNode(node.type) && ts.isIdentifier(node.type.typeName) && node.type.typeName.text === 'const') return;
-		const issue = this.types.assignable(this.types.expression(node.expression), this.types.type(this.checker.getTypeFromTypeNode(node.type)));
-		if (issue && !this.provenClassCast(node.expression, this.types.type(this.checker.getTypeFromTypeNode(node.type))) && !this.commonMemberCast(node)) this.error(node, SOUND_CODES.assertion, 'Unsafe type assertion: ' + issue + '; narrow with instanceof or a checked guard first');
+		const type = this.checker.getTypeFromTypeNode(node.type), target = this.types.type(type), { newValues } = this.types;
+		// An assertion can name a number that the value does not show, such as v as 1 | 5 for an i32.
+		const isShown = this.checker.isTypeAssignableTo(this.checker.getTypeAtLocation(node.expression), type);
+		const issue = newValues.placed(this.types.expression(node.expression), target, () => newValues.expression(node.expression, target), '', new Set(), isShown);
+		if (issue && !this.provenClassCast(node.expression, target) && !this.commonMemberCast(node)) this.error(node, SOUND_CODES.assertion, 'Unsafe type assertion: ' + issue + '; narrow with instanceof or a checked guard first');
 	}
 	commonMemberCast(node) {
 		let access = node.parent; while (ts.isParenthesizedExpression(access)) access = access.parent;
@@ -583,8 +592,9 @@ class SoundValidator {
 		const issue = this.types.assignable(value, this.types.type(this.checker.getTypeFromTypeNode(declaration.type)));
 		if (issue) this.error(declaration, SOUND_CODES.assignment, 'For-of declaration: ' + issue);
 	}
-	checkWriteTarget(target, source, context, fallback) {
+	checkWriteTarget(target, source, context, fallback, given) {
 		target = unparen(target);
+		given &&= unparen(given);
 		if (ts.isBinaryExpression(target) && target.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
 			fallback = target.right;
 			target = unparen(target.left);
@@ -605,8 +615,10 @@ class SoundValidator {
 		}
 		const array = ts.isArrayLiteralExpression(target);
 		if (!array && !ts.isObjectLiteralExpression(target)) {
-			const issue = this.types.assignable(source, this.writableType(target));
-			if (issue) this.error(target, SOUND_CODES.assignment, context + ': ' + issue);
+			const place = this.writableType(target), issue = this.types.assignable(source, place);
+			// The list in [a.v, b.v] = [b.v, a.v] shows only number for the 1 | 5 of a script. Each store converts its own value.
+			const isHidden = issue && given && this.options.machineReport?.shares && !this.types.assignable(this.types.expression(given), place);
+			if (issue && !isHidden) this.error(target, SOUND_CODES.assignment, context + ': ' + issue);
 			return;
 		}
 		// [[key]] = map throws if the map is empty, before it writes key.
@@ -627,7 +639,8 @@ class SoundValidator {
 				continue;
 			}
 			const value = array ? this.types.element(source, index) : this.types.property(source, key, element)?.value;
-			if (value) this.checkWriteTarget(child, value, context, element.objectAssignmentInitializer);
+			const own = array && given && ts.isArrayLiteralExpression(given) && !given.elements.some(ts.isSpreadElement) ? given.elements[index] : undefined;
+			if (value) this.checkWriteTarget(child, value, context, element.objectAssignmentInitializer, own);
 		}
 	}
 	writableType(node) {
@@ -683,7 +696,7 @@ class SoundValidator {
 		} else if (op === ts.SyntaxKind.EqualsToken) {
 			if (ts.isObjectLiteralExpression(node.left) || ts.isArrayLiteralExpression(node.left)) {
 				if (ts.isArrayLiteralExpression(node.left)) this.checkIteration(node.right, false);
-				this.checkWriteTarget(node.left, this.types.expression(node.right), 'Destructuring assignment');
+				this.checkWriteTarget(node.left, this.types.expression(node.right), 'Destructuring assignment', undefined, node.right);
 			} else if (!target) {
 				const effective = this.types.expression(node.left);
 				this.compare(node.right, this.types.containsNative(effective) ? effective : this.typeAt(node.left), node, 'Assignment');
@@ -833,7 +846,7 @@ class SoundValidator {
 		if (!node.expression || !expected) return;
 		if (hasModifier(owner, ts.SyntaxKind.AsyncKeyword)) this.checkThenable(node.expression, 'async return');
 		if (!owner.type && !ts.isConstructorDeclaration(owner) && !this.checker.getContextualType(owner)) return;
-		if (expected.kind !== 'void') { const value=this.types.expression(node.expression), issue=this.types.newValues.placed(hasModifier(owner,ts.SyntaxKind.AsyncKeyword)?this.types.promiseValue(value):value,expected,()=>this.types.newValues.expression(node.expression,expected)); if(issue)this.error(node.expression,SOUND_CODES.assignment,'Return: '+issue); }
+		if (expected.kind !== 'void') { let value=this.types.expression(node.expression); if(ts.isInJSFile(node))value=this.types.compared(value,expected,true); const issue=this.types.newValues.placed(hasModifier(owner,ts.SyntaxKind.AsyncKeyword)?this.types.promiseValue(value):value,expected,()=>this.types.newValues.expression(node.expression,expected)); if(issue)this.error(node.expression,SOUND_CODES.assignment,'Return: '+issue); }
 	}
 	checkArrow(node) {
 		const expected = this.expectedReturn(node);
@@ -841,7 +854,7 @@ class SoundValidator {
 			this.checkThenable(node.body, 'async return');
 			if (!node.type && !this.checker.getContextualType(node)) return;
 		}
-		if (expected && expected.kind !== 'void') { const value=this.types.expression(node.body), issue=this.types.newValues.placed(hasModifier(node,ts.SyntaxKind.AsyncKeyword)?this.types.promiseValue(value):value,expected,()=>this.types.newValues.expression(node.body,expected)); if(issue)this.error(node.body,SOUND_CODES.assignment,'Arrow return: '+issue); }
+		if (expected && expected.kind !== 'void') { let value=this.types.expression(node.body); if(ts.isInJSFile(node))value=this.types.compared(value,expected,true); const issue=this.types.newValues.placed(hasModifier(node,ts.SyntaxKind.AsyncKeyword)?this.types.promiseValue(value):value,expected,()=>this.types.newValues.expression(node.body,expected)); if(issue)this.error(node.body,SOUND_CODES.assignment,'Arrow return: '+issue); }
 	}
 	checkTypeArguments(node) {
 		if(!node.typeArguments?.length)return;const symbol=this.types.symbol(node.typeName ?? node.expression),declaration=symbol?.declarations?.find(item=>item.typeParameters?.length);if(!declaration)return;
@@ -1000,9 +1013,9 @@ class SoundValidator {
 			const elements = this.newElements(node, signature);
 			if (elements?.levels > 0) for (const [parameter, value] of bindings)
 				if (parameter.symbol?.declarations?.some(item => item.parent === signature.declaration.parent)) bindings.set(parameter, this.types.newValues.renewed(value, elements));
-			for(const [parameter,value]of bindings){const constraint=this.checker.getBaseConstraintOfType(parameter);if(constraint){const issue=this.types.assignable(this.types.constraintView(value),this.types.type(constraint,bindings));if(issue)this.error(node,SOUND_CODES.assignment,'Generic constraint: '+issue);}}
-			for (let index = 0; index < (node.arguments?.length ?? 0); index++) {
-				const argument = node.arguments[index];
+			for(const [parameter,value]of bindings){const constraint=this.checker.getBaseConstraintOfType(parameter);if(constraint){const view=this.types.constraintView(value),place=this.types.type(constraint,bindings),issue=this.types.assignable(view,place);if(issue&&!this.fitsInScript(node,view,place))this.error(node,SOUND_CODES.assignment,'Generic constraint: '+issue);}}
+			for (const [at, argument] of (node.arguments ?? []).entries()) {
+				const index = argumentPosition(node.arguments, at, this.checker);
 				let parameter = signature.parameters[index] ?? signature.parameters.at(-1);
 				if (!parameter) continue;
 				const declaration = parameter.valueDeclaration ?? parameter.declarations?.[0];
@@ -1025,10 +1038,11 @@ class SoundValidator {
 						if(parameterDeclaration?.dotDotDotToken)expected=expected.kind==='tuple'?expected.items[position-last] ?? {kind:'never'}:this.types.element(expected);
 						else expected=this.types.parameterType(expected,parameterDeclaration);
 						const stored = parameterDeclaration?.dotDotDotToken ? this.types.spreadItem(argument, item) : item;
-						const issue=this.types.assignable(stored,expected);if(issue)this.error(argument,SOUND_CODES.assignment,'Spread argument: '+issue);
+						// f(...pair) hands on the i32 of a [5, 5] unchanged, also to a parameter of 0.5 | 5.
+						const issue=this.types.assignable(stored,expected,new Set(stored===item&&this.types.literalStorage(item)?['copied field']:[]));if(issue&&!this.fitsInScript(argument,stored,expected))this.error(argument,SOUND_CODES.assignment,'Spread argument: '+issue);
 					});
 					else if (!declaration?.dotDotDotToken) this.error(argument, SOUND_CODES.unsupported, 'A spread call needs a tuple or a matching rest parameter');
-					else { const issue = this.types.assignable(this.types.spreadItem(argument, this.types.element(source)), target); if (issue) this.error(argument, SOUND_CODES.assignment, 'Spread argument: ' + issue); }
+					else { const item = this.types.spreadItem(argument, this.types.element(source)), issue = this.types.assignable(item, target); if (issue && !this.fitsInScript(argument, item, target)) this.error(argument, SOUND_CODES.assignment, 'Spread argument: ' + issue); }
 				} else if (!this.options.machineReport?.adapters?.has(ts.skipParentheses(argument)) &&
 					// The numeric pass converts the binary64 slots of this callback or copy.
 					!(index === 0 && (this.options.machineReport?.scriptCalls?.has(node) || this.options.machineReport?.scriptCopies?.has(node)))) {
@@ -1186,8 +1200,9 @@ class SoundValidator {
 		if (node.name) {
 			const source = this.typeAt(node.name);
 			for (const heritage of node.heritageClauses ?? []) for (const target of heritage.types) {
-				const issue = this.types.assignable(source, this.typeAt(target));
-				if (issue) this.error(target, SOUND_CODES.assignment, 'Class heritage: ' + issue);
+				const base = this.typeAt(target), issue = this.types.assignable(source, base), declared = this.checker.getTypeAtLocation(target).symbol?.valueDeclaration;
+				// Only typed code can read an i32 in the list of a base class directly.
+				if (issue && !((!declared || ts.isInJSFile(declared)) && this.fitsInScript(node, source, base))) this.error(target, SOUND_CODES.assignment, 'Class heritage: ' + issue);
 			}
 		}
 		const fields = node.members.filter(member => ts.isPropertyDeclaration(member) && !hasModifier(member, ts.SyntaxKind.StaticKeyword));

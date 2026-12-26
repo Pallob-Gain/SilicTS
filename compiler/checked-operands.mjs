@@ -1,10 +1,11 @@
 // SilicTS typed copies of number operands. Project license not selected.
 import { OP, REP, writes } from './opcodes.mjs';
 import { reads } from './operands.mjs';
-import { MACHINE_OP as M, scalarRep, unaryMachineOp } from './numeric-bytecode.mjs';
+import { fixedStorage, MACHINE_OP as M, scalarRep, unaryMachineOp } from './numeric-bytecode.mjs';
 import { constantRep } from './types.mjs';
 
 const REGISTER_LIMIT = 4096, PATH_LIMIT = 16;
+const numberMask = Array.from({ length: 10 }, (_, kind) => 1 << scalarRep(kind)).reduce((a, b) => a | b);
 const PLAIN = new Set([OP.CONST, OP.MOVE, OP.PRIMITIVE, OP.POLL]);
 const jumps = op => op === OP.JUMP || op === OP.JUMP_FALSE;
 
@@ -28,7 +29,7 @@ function operands([op, , left, c]) {
  * must supply that kind, or copy an untyped value that the first operation
  * after it would check. Checking the copy then stops the same programs.
  */
-function checkCopies(fn, reps, arity, constants, excluded) {
+function checkCopies(fn, reps, arity, constants, excluded, isShared) {
 	const code = fn.instructions, uses = new Map(), definitions = new Map(), checks = new Set();
 	for (const [pc, instruction] of code.entries()) {
 		const typed = operands(instruction), rep = scalarRep(instruction[3] & 255);
@@ -55,7 +56,7 @@ function checkCopies(fn, reps, arity, constants, excluded) {
 	let changed = false;
 	for (const [register, want] of uses) {
 		const writers = definitions.get(register) ?? [];
-		if (want === REP.DYN || register < arity || excluded.has(register) || reps[register] !== REP.DYN) continue;
+		if (want === REP.DYN || isShared && fixedStorage.has(want) || register < arity || excluded.has(register) || reps[register] !== REP.DYN) continue;
 		const open = writers.filter(pc => {
 			const [op, , b] = code[pc];
 			return (op === OP.MOVE ? reps[b] : op === OP.CONST ? constantRep(constants[b]) : undefined) !== want;
@@ -105,17 +106,32 @@ export function checkOperands(compiler, fn, reps, arity, handlers, boundary) {
 	// also covers their copies.
 	const declared = new Set([...(fn.scalarInputs ?? []).map(input => input.register), ...(fn.scalarReads ?? []).map(read => read.value)]);
 	const code = fn.instructions, kinds = [...reps], start = new Uint32Array(code.length + 1), next = [];
+	const isShared = compiler.machine?.report.shares, known = isShared ? converted(code, reps, arity) : undefined, skips = [];
 	for (const [op, dst, src] of code) if (op === OP.MOVE && declared.has(src)) declared.add(dst);
 	for (const [register, kind] of checkedReads(code, reps, arity, handlers)) kinds[register] = kind;
-	const changed = checkCopies(fn, kinds, arity, compiler.constants, new Set([...declared, ...handlers.map(h => h.catchRegister)]));
+	const changed = checkCopies(fn, kinds, arity, compiler.constants, new Set([...declared, ...handlers.map(h => h.catchRegister)]), compiler.machine?.report.shares);
+	// In such a program (`shares`), a number of another machine type converts (NumericEmission.check).
+	const convert = (register, dest, want) => {
+		const from = next.length;
+		if (isShared && known.get(register) !== want && fixedStorage.has(want)) {
+			const value = fn.registers++, other = fn.registers++, skip = [OP.JUMP_FALSE, other, 0, 0];
+			next.push([OP.MOVE, value, register, 0], [OP.TAG_TEST, other, register, numberMask & ~(1 << want)], skip,
+				[OP.PRIMITIVE, value, register, (want === REP.NUMBER ? 0 : want - REP.U8 + 1) | M.CONVERT << 8]);
+			skips.push([skip, next.length]);
+			register = value;
+		}
+		next.push([OP.UNBOX, dest, register, want]);
+		return next.length - from;
+	};
 	for (const [pc, instruction] of code.entries()) {
 		const checks = new Map(), want = scalarRep(instruction[3] & 255);
+		let added = 0;
 		for (const register of operands(instruction)) {
 			if (kinds[register] !== REP.DYN || declared.has(register) || checks.has(register) || fn.registers >= REGISTER_LIMIT) continue;
 			checks.set(register, fn.registers++);
-			next.push([OP.UNBOX, checks.get(register), register, want]);
+			added += convert(register, checks.get(register), want);
 		}
-		start[pc] = next.length - checks.size;
+		start[pc] = next.length - added;
 		if (checks.size) {
 			const [, , left, c] = instruction, right = c >>> 16;
 			instruction[2] = checks.get(left) ?? left;
@@ -125,14 +141,39 @@ export function checkOperands(compiler, fn, reps, arity, handlers, boundary) {
 	}
 	start[code.length] = next.length;
 	if (next.length === code.length) return changed;
-	replaceCode(compiler, fn, next, start, handlers, boundary);
+	const targets = new Set(skips.map(([skip]) => skip));
+	replaceCode(compiler, fn, next, start, handlers, boundary, undefined, targets);
+	for (const [skip, target] of skips) skip[3] = target;
 	return true;
 }
 
+/**
+ * The registers that hold a number of one machine type after a conversion. The
+ * conversion (`accept` in numeric-emission.mjs) stands behind a test for the
+ * other types, and every other writer copies the tested value.
+ */
+function converted(code, reps, arity) {
+	const kinds = new Map(), writers = new Map();
+	for (const [pc, instruction] of code.entries()) for (const register of writes(instruction))
+		writers.set(register, [...writers.get(register) ?? [], pc]);
+	for (const [register, at] of writers) {
+		if (reps[register] !== REP.DYN) continue;
+		const own = at.filter(pc => code[pc][0] === OP.PRIMITIVE && (code[pc][3] >>> 8 & 255) === M.CONVERT);
+		if (own.length !== 1) continue;
+		const [pc] = own, want = scalarRep(code[pc][3] & 255), test = code[pc - 2];
+		if (test?.[0] !== OP.TAG_TEST || code[pc - 1]?.[0] !== OP.JUMP_FALSE || code[pc - 1][1] !== test[1] || test[2] !== code[pc][2] ||
+			test[3] !== (numberMask & ~(1 << want))) continue;
+		const others = at.filter(other => other !== pc);
+		if (register < arity ? !others.length && test[2] === register : others.length === 1 && others[0] === pc - 3 && code[pc - 3][0] === OP.MOVE && code[pc - 3][2] === test[2])
+			kinds.set(register, want);
+	}
+	return kinds;
+}
+
 /** Give a function code with new instructions before some old ones. `start` holds the position of the first of them. */
-export function replaceCode(compiler, fn, next, start, handlers, boundary, own = pc => start[pc + 1] - 1) {
+export function replaceCode(compiler, fn, next, start, handlers, boundary, own = pc => start[pc + 1] - 1, placed) {
 	const code = fn.instructions;
-	for (const instruction of next) if (jumps(instruction[0])) instruction[3] = start[instruction[3]];
+	for (const instruction of next) if (jumps(instruction[0]) && !placed?.has(instruction)) instruction[3] = start[instruction[3]];
 	fn.instructions = next;
 	for (const handler of handlers) {
 		handler.start = start[handler.start];

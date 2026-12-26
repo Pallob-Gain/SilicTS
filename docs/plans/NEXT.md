@@ -113,17 +113,40 @@ None of these blocks a stage. Each is a task of its own.
   Map. A hint of the compiler for this form would help.
 - **Compile time.** An inference round settles one more function of a chain in which each
   function returns the result of the one before. 40 such functions take about 2.8 s.
-- **Number types that stop the program.** This form stops with "typed violation" and
-  never gives a wrong number. A JavaScript function calls a callback of TypeScript code,
-  and the JSDoc type of the callback names number literals, as in
-  `@param {(mode: 1 | 5) => void} use` (write `f64` or `i32`). The published version of
-  2026-12-23 has the same limit.
+- **Records with two types.** A store through a union of record types can change a record
+  that another name knows as only one of them. With `type R = { v: i32 } | { v: null }`,
+  `r.v = null` changes a record that a `{ v: i32 }` list also holds. A later read there
+  stops the program with "typed violation". All versions have this gap. Such a store
+  should be an error if the value does not fit every member of the union.
 - **Fixed numbers.** These forms are errors. `Promise<1 | 3>` beside a Promise of another
-  number type, a spread `{ ...options }` for a type with more optional fields than
-  `options` has, and `new Set([v])` for a later value that the type of `v` does not
-  allow. A record of a JavaScript module stores `f64`, so TypeScript code copies its
-  fields first. `new Map([['k', v]])` with `v: 1 | 3` holds plain `i32` values, so write
-  the type of the Map.
+  number type, a spread `{ ...options }` for a type with another storage for one of its
+  fields, and `new Set([v])` for a later value that the type of `v` does not allow. `new Map([['k', v]])` with `v: 1 | 3` holds plain `i32` values, so write
+  the type of the Map. A record that holds only `1 | 5` cannot go to `{ v: i32 }`, which
+  could store a 7. Declare the field as `i32`.
+- **Fixed numbers of a JavaScript module.** The version of 2026-12-23 accepted these
+  forms, and they are errors now. `table[o.v]`, when a new TypeScript record, list or
+  function holds the `1 | 5` of a script. Write `const v: 1 | 5 = o.v` first, or give
+  the record a type. A handler such as `half` in `failing.catch(() => half(2))`, when
+  `failing` is a `Promise<i32>` of a TypeScript module. A new TypeScript list or Map of a
+  script record and a literal, such as `[noted, { a: 1 }]`, was an error before as well.
+  So were a `Promise<i32>` for a `Promise<number>` of a script, a getter, field or async
+  method with `1 | 5` that overrides one of a script class, and a sum over the values of a
+  constant table that mixes fractions and whole numbers.
+- **Second names of a new record.** Such a name keeps the type of the literal. If the
+  program stores another kind of value into a field of that name, the compiler refuses a
+  second test of the field after an `await` or a call inside of the first test. Read the
+  field into a constant, or give the record its wide type from the start. A list with a
+  name, such as `const list = [{ v: 'a' }]`, cannot give its records to a wider place when
+  the program loops over it again. `[...rows, { v: n() }]` with two sets of fixed numbers of
+  different storage needs a written type for the new record.
+- **JavaScript classes in TypeScript.** `class Table extends Source` in a script needs a
+  `@returns` comment on a method that returns `rows.map(r => r.id)`. Without it,
+  TypeScript code cannot use a `Table` as a `Source`, because it shows `number[]`.
+- **Hidden fields.** Two forms can stop the program, also in the published version of
+  2026-12-23. A spread copies a field that the type of the record hides, as in
+  `const s: { a: i32 } = r; const y: { a: i32; w?: string } = { ...s }` when `r` has a
+  number in `w`. A write to the field that selects the member of a union,
+  `x.kind = 'b'`, leaves the other fields as they are.
 - **Default exports.** `export default []` of a JavaScript module cannot be used in a
   loop or a spread. `export default` of a `let` exports only the value if a type has
   the same name.

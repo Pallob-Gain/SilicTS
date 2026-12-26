@@ -16,7 +16,10 @@ export function numericAdapter(node, declaration, source, target, ephemeral, too
 			checker.getTypeOfSymbolAtLocation(called.thisParameter, node).flags === ts.TypeFlags.Void)) ||
 		called.typeParameters || expected.typeParameters ||
 		!called.declaration || types.needsReceiver(called.declaration)) return;
-	const named = declaration && ts.isFunctionDeclaration(declaration) && ts.isSourceFile(declaration.parent);
+	// A script function holds the 5 of its 1 | 5 as an f64, also when a constant names it.
+	const constant = tools.fixedKind && declaration && ts.isVariableDeclaration(declaration) && declaration.parent.flags & ts.NodeFlags.Const &&
+		declaration.initializer && (ts.isArrowFunction(declaration.initializer) || ts.isFunctionExpression(declaration.initializer)) && ts.isSourceFile(declaration.parent.parent.parent);
+	const named = declaration && (ts.isFunctionDeclaration(declaration) && ts.isSourceFile(declaration.parent) || constant);
 	const method = declaration && ts.isMethodDeclaration(declaration) &&
 		declaration.modifiers?.some(m => m.kind === ts.SyntaxKind.StaticKeyword) &&
 		ts.isClassDeclaration(declaration.parent) && ts.isSourceFile(declaration.parent.parent) &&
@@ -25,28 +28,37 @@ export function numericAdapter(node, declaration, source, target, ephemeral, too
 	if (!stable && !ephemeral) return;
 	const parameter = p => checker.getTypeOfSymbolAtLocation(p, node);
 	const plain = p => !(p.flags & ts.SymbolFlags.Optional) && !p.valueDeclaration?.dotDotDotToken && !p.valueDeclaration?.initializer;
-	if (!called.parameters.every(plain) || !expected.parameters.every(plain)) return;
+	// l.forEach(show) always gives show(value = 1) its first argument.
+	const given = p => !p.valueDeclaration?.dotDotDotToken && (tools.fixedKind || plain(p));
+	if (!called.parameters.every(given) || !expected.parameters.every(plain)) return;
 	const scalar = t => (!t.isUnion() || t.flags & ts.TypeFlags.EnumLike) && annotated(t);
+	// The null of a number | null has no storage and stays as it is.
+	const optional = type => !checker.isTypeAssignableTo(type, checker.getNumberType());
+	// A script function holds the 5 of its 1 | 5 as an f64, a typed one as an i32.
+	const held = type => { const kind = tools.fixedKind && tools.fixedKind(type); return kind && (tools.scriptKind ?? kind); };
 	const inputs = [], identity = [];
 	for (const [index, formal] of expected.parameters.entries()) {
-		const supplied = parameter(formal), from = tools.slots?.inputs[index] ?? scalar(supplied);
+		const supplied = parameter(formal), from = tools.slots?.inputs[index] ?? (scalar(supplied) || tools.fixedKind && (tools.fixedKind(supplied) || annotated(supplied)));
 		identity.push(from || supplied);
 		if (index >= called.parameters.length) continue;
 		const actual = parameter(called.parameters[index]);
-		const to = (tools.slots && tools.contexts.get(called.parameters[index].valueDeclaration)) ?? scalar(actual);
+		const to = (tools.slots && tools.contexts.get(called.parameters[index].valueDeclaration)) ?? (scalar(actual) || tools.fixedKind && (held(actual) || annotated(actual)));
 		if (supplied !== actual && !(from && to)) return;
-		inputs.push({ from, to });
+		inputs.push({ from, to, optional: optional(supplied) });
 	}
 	const result = called.getReturnType(), required = expected.getReturnType();
 	const from = tools.delivered ?? (scalar(result) && (called.declaration.body && !called.declaration.type
-		? returns(called.declaration) : scalar(result)));
-	const expectedResult = tools.slots?.output ?? scalar(required);
-	if (result !== required && !(from && expectedResult)) return;
+		? returns(called.declaration) : scalar(result)) || held(result));
+	const expectedResult = tools.slots?.output ?? (scalar(required) || tools.fixedKind && tools.fixedKind(required));
+	// A script callback of a Set, Map or Promise keeps its own result there.
+	const isKept = tools.fixedKind && tools.slots && !expectedResult && ts.isCallExpression(node.parent);
+	if (result !== required && !(from && expectedResult) && !isKept) return;
 	// A synchronous Uint8ClampedArray.map consumes the raw numeric
 	// return in its clamping store. Converting it to u8 first would wrap.
-	const to = tools.clampedMap ? from : expectedResult;
+	const to = tools.clampedMap || isKept ? from : expectedResult;
 	identity.push(to || required);
-	return { declaration, signature: expected, stable, identity, inputs, output: { from, to } };
+	// names.map(find) of a script function that returns 1 | 5 | null keeps each null.
+	return { declaration, signature: expected, stable, identity, isFixed: !!tools.fixedKind, inputs, output: { from, to, optional: optional(result) } };
 }
 
 export class NumericAdapters {
@@ -58,7 +70,9 @@ export class NumericAdapters {
 			// Skip a wrapper if only the clamped store converts the result.
 			if (plan.output.from === plan.output.to && plan.inputs.every(p => p.from === p.to)) continue;
 			if (!plan.stable) { this.nodes.set(node, { plan }); continue; }
-			const key = plan.identity.map(t => typeof t === 'string' ? compiler.machine.kind(t) : t);
+			// The flip of open.map(flip) also receives null, that of levels.map(flip) does not.
+			const steps = [...plan.inputs, plan.output].flatMap(({ from, to, optional }) => [from, to, !!optional]);
+			const key = [...plan.identity, ...steps].map(t => typeof t === 'string' ? compiler.machine.kind(t) : t);
 			let entries = definitions.get(plan.declaration);
 			if (!entries) definitions.set(plan.declaration, entries = []);
 			let entry = entries.find(e => e.key.length === key.length && key.every((slot, i) => e.key[i] === slot));
@@ -105,11 +119,22 @@ export class NumericAdapters {
 		const callable = direct ? direct.id : helper.register(node);
 		const args = plan.inputs.map(() => helper.register(node));
 		compiler.callables.push({ fn: helper.id, arity: args.length + helper.captureCount });
-		const convert = (raw, {from, to}) => {
+		const convert = (raw, { from, to, optional }) => {
+			if (plan.isFixed && to) return compiler.machine.accept(helper, node, raw, to);
 			if (!from || !to || compiler.machine.kind(from) === compiler.machine.kind(to)) return raw;
-			const source = helper.register(node), kind = compiler.machine.kind(from);
-			helper.emit(OP.UNBOX, source, raw, kind ? REP.U8 + kind - 1 : REP.NUMBER, node);
-			return compiler.machine.coerce(helper, node, source, from, to);
+			const source = helper.register(node), kind = compiler.machine.kind(from), rep = kind ? REP.U8 + kind - 1 : REP.NUMBER;
+			const result = optional && helper.register(node), present = optional && helper.register(node);
+			if (optional) {
+				helper.emit(OP.MOVE, result, raw);
+				helper.emit(OP.TAG_TEST, present, raw, 1 << rep, node);
+			}
+			const absent = optional && helper.emit(OP.JUMP_FALSE, present);
+			compiler.machine.check(helper, source, raw, rep, node);
+			const value = compiler.machine.coerce(helper, node, source, from, to);
+			if (!optional) return value;
+			helper.emit(OP.MOVE, result, value);
+			helper.patch(absent);
+			return result;
 		};
 		const inputs = args.map((arg, index) => convert(arg, plan.inputs[index]));
 		if (direct) {

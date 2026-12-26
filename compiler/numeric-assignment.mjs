@@ -687,6 +687,8 @@ export function inferConstantBindings(validator, declarations, options) {
 				&& !(d.parent.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using)))) continue;
 		// The enum itself is the type of let mode = Mode.Idle.
 		if (options.enumWidth?.(validator.checker.getTypeAtLocation(d.name))) continue;
+		// So is the 0.1 of a static readonly STEP = 0.1.
+		if (d.initializer && options.isFixedPlace?.(d.initializer)) continue;
 		const initial = options.constant(d.initializer) ?? firstConstant(d);
 		if (!initial && (d.initializer || !ts.isVariableDeclaration(d))) continue;
 		files.add(d.getSourceFile());

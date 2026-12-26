@@ -3,7 +3,7 @@ import ts from 'typescript';
 import { OP, REP } from './opcodes.mjs';
 import { includesBigInt } from './bigint-comparisons.mjs';
 import { closedCalls } from './closed-calls.mjs';
-import { MACHINE_OP as M, MACHINE_PACKAGE_VERSION } from './numeric-bytecode.mjs';
+import { fixedStorage, MACHINE_OP as M, MACHINE_PACKAGE_VERSION } from './numeric-bytecode.mjs';
 import { compare, convert, convertConstant, integerLayout, isFloat, machineType, resultType, singleLiteral, typedOperation } from './numeric-rules.mjs';
 import { presentType } from './optional-types.mjs';
 import { VALUE } from './library.mjs';
@@ -38,6 +38,7 @@ function requireMachine(fn) {
 }
 
 const absentMask = (1 << REP.NULL) | (1 << REP.UNDEFINED);
+const numberMask = scalars.reduce((mask, _, kind) => mask | 1 << (kind ? REP.U8 + kind - 1 : REP.NUMBER), 0);
 const nullish = type => type.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined);
 const scalarRep = kind => kind === 0 ? REP.NUMBER : REP.U8 + kind - 1;
 
@@ -91,7 +92,7 @@ function booleanDefault(fn, node) {
 // numeric arm must supply an independently verifiable typed input.
 function presentValue(fn, node, value, kind) {
 	const dest = fn.register(node);
-	fn.emit(OP.UNBOX, dest, value, scalarRep(kind), node);
+	fn.compiler.machine.check(fn, dest, value, scalarRep(kind), node);
 	return dest;
 }
 
@@ -180,14 +181,41 @@ export class NumericEmission {
 		if (constant) return literal(this.kind(to), convertConstant(constant, to, this.pointer).value);
 	}
 
+	/**
+	 * Check a number of this machine type. In a program with `report.shares`, a
+	 * script and a typed module can store the same 5 in two types, so a number
+	 * of another type converts. A lost fraction stops the program.
+	 */
+	check(fn, result, value, rep, node) {
+		const type = this.report.shares ? fixedStorage.get(rep) : undefined;
+		if (!type) return fn.emit(OP.UNBOX, result, value, rep, node);
+		const raw = this.accept(fn, node, value, type);
+		return fn.emit(OP.UNBOX, result, raw, rep, node);
+	}
+
+	/** Give a number of any storage this one. Another value stays as it is. */
+	accept(fn, node, value, type, result = fn.register(node)) {
+		const kind = this.kind(type), other = fn.register(node);
+		if (result !== value) fn.emit(OP.MOVE, result, value);
+		fn.emit(OP.TAG_TEST, other, value, numberMask & ~(1 << scalarRep(kind)), node);
+		const own = fn.emit(OP.JUMP_FALSE, other);
+		emit(fn, node, kind, M.CONVERT, value, 0, result);
+		fn.patch(own);
+		return result;
+	}
+
 	// Record argument slots before destructuring or captures can move them.
 	// An optional argument is checked only on its supplied edge. A nullable
 	// union, dynamic initializer or spread remains an ordinary JS binding.
 	parameterChecks(fn, parameters) {
+		for (const { parameter, register } of parameters) {
+			const kind = !fn.recordSignature && this.report.either.get(parameter);
+			if (kind) this.accept(fn, parameter, register, kind, register);
+		}
 		if (fn.generator || fn.recordSignature || parameters.some(({ parameter: p }) =>
-			p.dotDotDotToken || !ts.isIdentifier(p.name))) return;
+			p.dotDotDotToken || !ts.isIdentifier(p.name) || this.report.either.has(p))) return;
 		const { checker } = fn.compiler;
-		const required = [];
+		const required = [], isShared = this.report.shares;
 		let prefix = true;
 		for (const { parameter: p, register } of parameters) {
 			if (p.questionToken) { prefix = false; continue; }
@@ -196,7 +224,7 @@ export class NumericEmission {
 			const numeric = scalar && checker.isTypeAssignableTo(type, checker.getNumberType());
 			const rep = numeric ? scalarRep(this.kind(scalar)) : type === checker.getBooleanType() ? REP.BOOL : undefined;
 			if (!p.initializer) {
-				if (rep !== undefined && p.type && !fn.compiler.asyncLanguage.captured.has(fn.compiler.resolveSymbol(p.name)))
+				if (rep !== undefined && (!isShared || rep === REP.BOOL) && p.type && !fn.compiler.asyncLanguage.captured.has(fn.compiler.resolveSymbol(p.name)))
 					required.push({ register, rep, node: p });
 				continue;
 			}
@@ -259,7 +287,7 @@ export class NumericEmission {
 	// a closed private function whose actual arguments are all exact f64.
 	// An annotation, an indirect call or an arbitrary array read is not proof.
 	loopInput(c, declaration, parameter, captured) {
-		if (!ts.isFunctionDeclaration(declaration) || this.report.bindings.get(parameter) !== 'f64') return false;
+		if (this.report.shares || !ts.isFunctionDeclaration(declaration) || this.report.bindings.get(parameter) !== 'f64') return false;
 		if (!this.loopArguments) this.loopArguments = this.proveLoopInputs(c);
 		const source = this.loopArguments.get(parameter);
 		return source === 'row' || captured && source === 'exact';
@@ -767,7 +795,7 @@ export class NumericEmission {
 				fn.emit(OP.CONST, result, fn.compiler.constant(fallback, right), 0, right);
 				const done = fn.emit(OP.JUMP);
 				fn.patch(present);
-				fn.emit(OP.UNBOX, result, value, scalarRep(this.kind(from)), left);
+				this.check(fn, result, value, scalarRep(this.kind(from)), left);
 				fn.patch(done);
 				return result;
 			}
@@ -806,6 +834,8 @@ export class NumericEmission {
 	}
 
 	value(fn, node, kind) {
+		const given = this.report.either.get(node);
+		if (given) return this.accept(fn, node, fn.expression(node, 0, true), given);
 		const update = this.report.scriptUpdates.get(node);
 		if (update) return this.scriptUpdate(fn, node, update);
 		if (this.report.scriptValues.has(node)) {

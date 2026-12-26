@@ -119,7 +119,8 @@ const covers = (state, other) => !other || !!state && [...other].every(type => s
 class Flow {
 	states = new Map(); readers = new Map();
 	#events = 0; #stores = 0; #seen = {}; #jumps = new Map(); #handlers = [];
-	constructor(check, owner, reference, declared) {
+	constructor(check, owner, reference, declared, isOpen) {
+		this.isOpen = isOpen;
 		this.check = check; this.checker = check.checker; this.effects = check.effects;
 		this.owner = owner; this.reference = reference; this.all = this.declared = new Set(declared);
 		// Moving parts of the path can switch to another object during a store.
@@ -136,7 +137,7 @@ class Flow {
 	// The state before the first statement.
 	#entry() {
 		const { check, owner, reference: { root, steps } } = this;
-		if (ts.isClassStaticBlockDeclaration(owner)) return this.all;
+		if (this.isOpen || ts.isClassStaticBlockDeclaration(owner)) return this.all;
 		const variable = !steps.length, literal = isFunctionValue(owner);
 		if (variable && ts.findAncestor(root.valueDeclaration.parent, node => node === owner)) return clean;
 		// An inline call continues the code around it. Any other function starts
@@ -819,17 +820,22 @@ export class NarrowingCheck {
 			ts.isPropertyDeclaration(at) && at.initializer && at.initializer === this.#part(node, at) || ts.isClassStaticBlockDeclaration(at));
 	}
 	#part(node, owner) { let at = node; while (at.parent && at.parent !== owner) at = at.parent; return at; }
-	flow(node, reference, declared) {
+	flow(node, reference, declared, isOpen = false) {
 		const owner = this.#owner(node), { root } = reference;
 		if (!this.#flows.has(owner)) this.#flows.set(owner, new Map());
 		const roots = this.#flows.get(owner), flows = roots.get(root) ?? [], size = new Set(declared).size;
 		// The type of a member depends on the type of its receiver.
-		let flow = flows.find(item => this.same(item.reference, reference) && item.declared.size === size && [...declared].every(type => item.declared.has(type)));
-		if (!flow) roots.set(root, [...flows, flow = new Flow(this, owner, reference, declared)]);
+		let flow = flows.find(item => item.isOpen === isOpen && this.same(item.reference, reference) && item.declared.size === size && [...declared].every(type => item.declared.has(type)));
+		if (!flow) roots.set(root, [...flows, flow = new Flow(this, owner, reference, declared, isOpen)]);
 		return flow;
 	}
 	/** Whether the value can have a type outside of the one TypeScript shows. */
 	outdated(node, narrowed) { return this.beyond(narrowed, this.#solve(() => this.state(node))); }
+	/** Whether tests before this read of a field prove the shown type for each part of the declared type. */
+	isTested(node, declared) {
+		const reference = this.reference(node);
+		return !!reference && !this.beyond(this.shown(node), this.#solve(() => this.ask(this.flow(node, reference, items(declared), true), node))).size;
+	}
 	/** The same types for a read of a variable without a declared type, and for the result of `&&`. */
 	hidden(node) {
 		if (choiceOf(node)) return choiceOf(node) === '&&' && this.#zeros(node.left).length ? this.#types(node) : clean;

@@ -76,59 +76,6 @@ test('optional numbers of one type compare exactly, and with one instruction', a
 	assert(size('i32 | null') < size('f64 | null'));
 });
 
-test('a function reference reads a list of constants with their stored type', t => compareTyped(t, {
-	source: `import { text, DEFAULT, current, set, activate } from './a.js'; const l = [DEFAULT, current]; console.log(l.map(text).join(), [DEFAULT].map(text).join()); set(2); console.log(text(current)); type Gain = 0.5 | 2; const twice = (g: Gain, i: i32) => g * 2 + i, gains: Gain[] = [0.5, 2]; console.log(gains.map(twice).join());
-		console.log(activate([{ label: 'a', active: false }, { label: 'b', active: false }], 'b').map(x => x.active).join());`,
-	files: { 'a.ts': `export type Mode = 1 | 2 | 3; export const text = (m: Mode) => 'm' + m; export const DEFAULT: Mode = 3; export let current: Mode = 1; export const set = (m: Mode) => { current = m; };
-		export interface Item { label: string; active: boolean } export const activate = (l: readonly Item[], label: string) => l.map(x => x.label === label ? { label, active: true } : x);` },
-}, ['m3,m1 m3', 'm2', '1,5', 'false,true'], () => {}));
-
-test('constants that a JavaScript function returns keep their type outside of lists and Promises', t => compareTyped(t, {
-	source: `import { level, mode, speed, label, Pin, text, dir, mask, rows, bits, Base, Sub, half, all, shown } from './lib.js'; import { type Mode } from './modes.js';
-		const names = { 0: 'off', 1: 'on' }, m: Mode = mode(7), s: 'auto' | 5 = speed(true), t = speed(false); console.log(names[level(true)], names[level(false)], m, s, t === 'auto' ? 0 : t / 2.0); const p = new Pin(); console.log(p.set(true).level, p.toggle().level, label(5), label(25));
-		function turn(v: f64): string { const d = dir(v); switch (d) { case 1: return 'cw'; case -1: return 'ccw'; } } console.log(turn(2), turn(-2), text(1), text(30)); console.log(mask([[1, 2], [3, 0]]).map(r => r.join('')).join('/'), rows(['101', '01']).map(r => r.name + ':' + r.bits.join('')).join(), bits([true, false]).join());
-		const l: Base[] = [new Base(), new Sub()]; console.log(l.map(b => b.half()).join(), half(), shown(), await all());`,
-	files: {
-		'modes.ts': `export type Mode = 0 | 1 | 2; export enum Level { Low, Mid, High } export const show = (l: Level) => 'level ' + Level[l], next = (m: Mode) => m + 1;`,
-		'lib.js': `import { Level, show, next } from './modes.js'; const NAMES = { 0: 'low', 1: 'mid', 2: 'high' };
-			/** @param {boolean} on */ export const level = on => on ? 1 : 0;
-			/** @param {number} v */ export function mode(v) { if (v > 10) return 2; if (v > 5) return 1; return 0; }
-			/** @param {boolean} a */ export const speed = a => a ? 'auto' : 5;
-			/** @param {number} v */ const zone = v => v < 10 ? 0 : v < 20 ? 1 : 2;
-			/** @param {number} v */ export const label = v => NAMES[zone(v)];
-			/** @typedef {0 | 1} Bit */
-			/** @param {boolean} b */ const toBit = b => b ? 1 : 0;
-			export class Pin { constructor() {
-			/** @type {Bit} */ this.level = 0; }
-			/** @param {boolean} b */ set(b) { this.level = toBit(b); return this; } toggle() { this.level = this.level === 0 ? 1 : 0; return this; } }
-			/** @param {number} v */ const classify = v => v > 10 ? Level.High : v > 5 ? Level.Mid : Level.Low;
-			/** @param {number} v */ export const text = v => show(classify(v));
-			/** @param {number} v */ export const dir = v => v > 0 ? 1 : -1;
-			/** @param {number[][]} g @returns {number[][]} */ export function mask(g) { return g.map(r => r.map(c => c > 1 ? 1 : 0)); }
-			/** @typedef {{ name: string, bits: number[] }} Row */
-			/** @param {string[]} l @returns {Row[]} */ export const rows = l => l.map(s => ({ name: s, bits: s.split('').map(c => c === '1' ? 1 : 0) }));
-			/** @param {boolean[]} l @returns {(0 | 1)[]} */ export const bits = l => l.map(x => x ? 1 : 0); export class Base {
-			/** @returns {0.5 | 5} */ gain() { return 0.5; } half() { return this.gain() / 2; } } export class Sub extends Base {
-			/** @override @returns {0.5 | 5} */ gain() { return 5; } }
-			export const half = () => [true, false].map(b => level(b)).map(x => x / 2).join(); export const shown = () => next(level(true)) + next(mode(20));
-			/** @param {boolean} b */ const later = async b => b ? 1 : 2;
-			export const all = async () => (await Promise.all([true, false].map(b => later(b)))).map(x => x / 2).join() + ' ' + (await Promise.all([true, false].map(async b => level(b)))).map(x => x / 2).join();`,
-	},
-}, ['on off 1 auto 2.5', '1 0 low high', 'cw ccw level Low level High', '01/10 101:101,01:01 1,0', '0.25,2.5 0.5,0 5 0.5,1 0.5,0'], () => {}));
-
-test('a JavaScript generator stores the numbers of its declared type', t => compareTyped(t, {
-	source: `import { some, both, bit, items, total } from './lib.js'; for (const x of some()) console.log((x ?? 1) / 4.0); for (const x of both()) console.log(x / 2, x === 5); for (const x of bit(true)) console.log(x / 2.0, x + 1); let n = 0.0; for (const x of items([0.5, 5])) n += x / 4.0; console.log(n, total(), [...both()].join());`,
-	files: { 'lib.js': `/** @returns {Generator<1 | 5 | null, void, undefined>} */
-		export function* some() { yield 5; yield null; }
-		/** @returns {Generator<0.5 | 5, void, undefined>} */
-		export function* both() { yield 5; yield 0.5; }
-		/** @param {boolean} b @returns {Generator<0 | 1, void, undefined>} */
-		export function* bit(b) { const v = b ? 1 : 0; yield v; yield b ? 0 : 1; }
-		/** @param {(0.5 | 5)[]} l @returns {Generator<0.5 | 5, void, undefined>} */
-		export function* items(l) { yield* l; for (const x of l) yield x; yield l[0]; const y = l[1]; yield y; }
-		export function total() { let s = 0; for (const x of some()) s += (x ?? 1) / 4; const [a] = both(); return s + (a ?? 1) / 8; }` },
-}, ['1.25', '0.25', '2.5 true', '0.25 false', '0.5 2', '0 1', '4.125 2.125 5,0.5'], () => {}));
-
 test('text shows a number of a list or record that stores more than one type', t => compareTyped(t, `
 	const pair = [1, 0.5] as const, rows = [{ v: 1 }, { v: 0.5 }] as const, tuples = [[3, 5], [1, 0.5]] as const; for (let i = 0; i < 2; i++) console.log(String(pair[i]));
 	for (const r of rows) console.log(String(r.v)); for (const [a, b] of tuples) console.log(a / 2.0, String(b)); interface A { t: 'a'; v: 0.5 | 5 } interface B { t: 'b'; v: 1 | 3 } const show = (x: A | B) => String(x.v); console.log(show({ t: 'a', v: 5 }), show({ t: 'b', v: 3 }));
@@ -149,96 +96,57 @@ test('a search in a tuple compares a constant with all its digits', t => compare
 	console.log([[a], [a]].map(([x]) => x!).join(), [[a, b], [b, a]].map(([x, y]) => x! - y!).join(), [[a], []].map(([x = 1.5]) => x).join());
 `, ['1 true 0 1 1 0 1 false', '2', '0.1,0.1 -0.1,0.1 0.1,1.5'], () => {}));
 
-test('a JavaScript container of fixed numbers has the storage that other modules expect', t => compareTyped(t, {
-	source: `import { copies, nested, mixed, one, same, rec, opt, sets, bits } from './lib.js'; console.log(copies(3), nested(3), mixed(3, 5, true), mixed(3, 5, false)); console.log(one(3)[0]! * 2, same(3) * 2, rec(3).v * 2, (opt(3) ?? 0) * 2); for (const x of sets(3)) console.log(x * 2);
-		const l: (1 | 3)[] = one(3); l.push(1); console.log(l.join(), bits([1, 0, 2]));`,
-	files: { 'lib.js': `/** @param {1 | 3} v */ export const copies = v => { const a = [v], b = a.slice(); a.reverse(); return b[0] / 2 + [v].concat([v])[0] / 2 + [v, v].splice(0, 1)[0] / 2 + [v].filter(x => x > 0)[0] / 2 + [...[v]][0] / 2 + a.slice().reverse()[0]; };
-		/** @param {1 | 3} v */ export const nested = v => { const a = [[v]], r = { l: [v] }; let s = 0; for (const x of [v, v]) s += x / 2; return a[0][0] / 2 + r.l[0] / 2 + s; };
-		/** @param {1 | 3} v @param {number} n @param {boolean} b */ export const mixed = (v, n, b) => { const a = b ? [v] : [n], c = b ? [v] : [0.5]; return a[0] / 2 + c[0] / 2; };
-		/** @param {1 | 3} v */ export function one(v) { return [v]; }
-		/** @param {1 | 3} v */ export const same = v => v;
-		/** @param {1 | 3} v */ export const rec = v => ({ v });
-		/** @param {1 | 3} v */ export const opt = v => v > 1 ? v : null;
-		/** @param {1 | 3} v */ export function sets(v) { return new Set([v]); }
-		/** @param {number} x @returns {0 | 1} */ function bit(x) { return x > 0 ? 1 : 0; }
-		/** @param {number[]} l */ export function bits(l) { const m = l.map(bit); return m.reduce((a, b) => a + b, 0) / 4 + m[0] / 2; }` },
-}, ['10.5 6 3 2.75', '6 6 6 6', '6', '3,1 1'], () => {}));
-
-test('a script reads generic members and entries with the storage of their owner', t => compareTyped(t, {
-	source: `import { box, record, first, entries, entry, item, or, half } from './lib.js'; import { Box } from './api.js'; console.log(box(3), record(3), first(3), half()); console.log(entries({ g: 5, h: 0.5 }, 'g'), entry({ g: 3 }) * 2);
-		const l: (0.5 | 5)[] = [5, 0.5], e: (0.5 | 5)[] = []; console.log(item(l) * 2, item([7]) * 2, or(l, 5) * 2, or(e, 5) * 2, new Box<0.5 | 5>(5).v * 2);`,
-	files: { 'api.ts': `export class Box<T> { constructor(public v: T) {} get() { return this.v; } take(): T { return this.v; } get now() { return this.v; } }
-		export interface Rec<T> { v: T; w?: T } export function rec<T>(v: T): Rec<T> { return { v, w: v }; } export function head<T>(l: readonly T[]): T { return l[0]!; } export const twice = (x: f32) => x * 2; export function mean(a: f32, b: f32) { return (a + b) / 2; }
-		export function sum(l: readonly (0.5 | 5)[]) { let s: f32 = 0; for (const x of l) s += x / 2; return s; }`,
-	'lib.js': `import { Box, rec, head, twice, mean, sum } from './api.js';
-		/** @param {1 | 3} v */ export function box(v) { const b = new Box(v); return b.v / 2 + b.get() / 2 + b.take() / 2 + b.now / 2; }
-		/** @param {1 | 3} v */ export function record(v) { const r = rec(v); return r.v / 2 + (r.w ?? 0) / 2; }
-		/** @param {1 | 3} v */ export const first = v => head([v]) / 2;
-		/** @param {Record<string, 0.5 | 5>} o @param {string} k */ export function entries(o, k) { let s = 0; for (const n in o) s += o[n] / 2; return s + o[k] / 2 + o.g / 2; }
-		/** @param {Record<string, 1 | 3>} o @returns {1 | 3} */ export function entry(o) { return o['g']; }
-		/** @template T @param {T[]} l */ export function item(l) { return l[0]; }
-		/** @template T @param {T[]} l @param {T} v */ export function or(l, v) { return l.length > 0 ? l[0] : v; }
-		export const half = () => { let v = 1; v += mean(3, 4); const b = v > 2; return twice(5) + v / 3 + sum(b ? [5] : []) + sum(b ? [5] : [0.5]); };` },
-}, ['6 3 1.5 16.5', '7.75 6', '10 14 10 10 10'], () => {}));
-
-test('a list of what script functions return holds the storage that its readers expect', t => compareTyped(t, {
-	source: `import { named, plain, joined, together, tried, settled, made, typed, chain, mode, slow } from './lib.js'; import { sum } from './api.js';
-		console.log(named(), plain()); console.log(await joined()); console.log(await together(), await tried()); console.log(await settled(), await made()); console.log(await typed(), await chain());
-		const l = await Promise.all([mode(true), slow(false)]); console.log(l.map(x => x / 4.0).join(), sum(l), l[0]! + 1); const m = await mode(false), n = await slow(true), kept: (1 | 2)[] = [m, n]; kept.push(await mode(true)); console.log(kept.join());`,
-	files: { 'api.ts': `export async function level(b: boolean): Promise<1 | 2> { return b ? 1 : 2; } export const half = (m: 1 | 2) => m / 4.0; export async function show(p: Promise<1 | 2>): Promise<string> { return 'v' + (await p) / 4.0; }
-		export const sum = (l: readonly (1 | 2)[]) => { let s: i32 = 0; for (const x of l) { const y: i32 = x; s += y; } return s; };`,
-	'lib.js': `import { level, half, show, sum } from './api.js'; const names = { 1: 'low', 2: 'high' };
-		/** @param {boolean} b @returns {1 | 2} */ const pick = b => b ? 1 : 2;
-		/** @param {boolean} b @returns {Promise<1 | 2>} */ export async function mode(b) { return b ? 1 : 2; }
-		/** @param {boolean} b */ async function free(b) { return b ? 1 : 2; }
-		/** @param {boolean} b @returns {Promise<1 | 2>} */ export const slow = b => new Promise(resolve => resolve(b ? 1 : 2));
-		/** @param {1 | 2} v */ const keep = v => Promise.resolve(v);
-		export function named() { const l = [true, false].map(pick); let s = 0; for (const m of l) s += m / 4; return l.map(m => m / 4).join() + l.filter(m => m > 1).length + s + sum(l); }
-		export const plain = () => ['a', 'bb'].map(x => x.length > 1 ? 1 : 2).map(m => names[m]).join();
-		export const joined = async () => (await Promise.all([true, false].map(b => mode(b)))).map(m => m / 4).join() + (await Promise.all([free(true), free(false)])).map(m => names[m]).join();
-		export const together = async () => { const l = await Promise.all([mode(true), slow(false), keep(1)]); return l.reduce((a, b) => a + b, 0) / 4 + l[1] / 4 + sum(l); };
-		export const tried = async () => (await Promise.all([true, false].map(async b => { try { return await free(b); } catch { return 2; } }))).map(m => m / 4).join();
-		export const settled = async () => (await Promise.allSettled([mode(true), level(false)])).map(r => r.status === 'fulfilled' ? r.value / 4 : 'none').join();
-		export const made = async () => (await slow(true)) / 4 + (await slow(false).then(m => m / 4)) + (await Promise.race([keep(2)])) / 4;
-		export const typed = async () => { const m = await level(true); return names[m] + m / 4 + half(await mode(true)) + (await show(slow(false))) + (await Promise.all([level(true)])).map(x => x / 4).join(); };
-		export const chain = () => level(false).then(m => names[m] + m / 4);` },
-}, ['0.25,0.510.753 high,low', '0.25,0.5low,high', '5.5 0.25,0.5', '0.25,0.5 1.25', 'low0.250.25v0.50.25 high0.5', '0.25,0.5 3 2', '2,1,1'], () => {}));
-
-test('a script makes and changes the Set or Map that its comment names with the storage of a typed module', t => compareTyped(t, {
-	source: `import { cast, result, table, own, change, keys, copy, free } from './lib.js'; const read = (l: Iterable<1 | 5 | null>) => { let s = ''; for (const x of l) { const y: i32 = x ?? 0; s += y + (x === 5 ? '!' : '') + ' '; } return s; };
-		console.log(read(cast()), read(result()), read(table().values()), own()); const s = new Set<1 | 5>([1]), m = new Map<string, 1 | 5 | null>([['a', 1]]); change(s, m); console.log(read(s), read(m.values()), s.has(5));
-		const k = new Map<1 | 5, string>([[1, 'a']]); console.log(keys(k, 5), read(k.keys())); console.log(copy(), free());`,
-	files: { 'lib.js': `export const cast = () => { const s = /** @type {Set<1 | 5 | null>} */ (new Set([1, null])); s.add(5); return s; };
-		/** @returns {Set<1 | 5 | null>} */ export const result = () => new Set([1, 5, null]);
-		export const table = () => /** @type {Map<string, 1 | 5 | null>} */ (new Map([['a', 1], ['b', null]]));
-		/** @param {Set<1 | 5 | null>} s */ const total = s => { let t = 0; for (const x of s) t += (x ?? 5) / 4; return t; }; export const own = () => total(new Set([1, 5, null])) + (table().get('a') ?? 0) / 4;
-		/** @param {Set<1 | 5>} s @param {Map<string, 1 | 5 | null>} m */ export const change = (s, m) => { s.add(5); m.set('b', 5); m.set('c', null); };
-		/** @param {Map<1 | 5, string>} m @param {1 | 5} k */ export const keys = (m, k) => { m.set(k, 'b'); m.set(5, 'c'); return m.has(5) && m.get(k) === 'c' && m.size === 2; };
-		export const copy = () => { const s = /** @type {Set<1 | 5>} */ (new Set([1])); s.add(5); const l = [...s]; return l.map(x => x / 4).join(); };
-		export const free = () => { const s = new Set([1, 5]); s.add(0.5); const m = new Map([['a', 1]]); m.set('b', 0.25); return s.has(0.5) && s.size + (m.get('b') ?? 0); };` },
-}, ['1 0 5!  1 5! 0  1 0  3', '1 5!  1 5! 0  true', 'true 1 5! ', '0.25,1.25 3.25'], () => {}));
-
-test('a fixed number converts on its way into a Promise, a generator or a script', t => compareTyped(t, {
-	source: `import { all, half, level, name, make, quarter } from './lib.js'; const load = async (n: i32): Promise<f64> => n / 8.0, pick = (b: boolean) => b ? load(3) : 5; console.log(await pick(true), (await pick(false)) / 2, (await load(1).then(x => x > 1 ? load(2) : 7)) / 2);
-		function* mode(): Generator<1 | 2, void, undefined> { yield 2; } function* wide(): Generator<0.5 | 1 | 2, void, undefined> { yield* mode(); yield 0.5; } let sum = 0.0; for (const x of wide()) sum += x / 4; console.log(sum);
-		console.log(all(), half(), level(9) / 4.0, name(1)); const m = make(), r: { mode: 1 | 2 } = { mode: m.mode }, x: i32 = r.mode; console.log(x, quarter({ mode: r.mode }), quarter(m));`,
-	files: { 'lib.js': `const names = { 1: 'low', 2: 'high' };
-		/** @param {number} n */ export const level = n => n > 5 ? 2 : 1;
-		/** @param {number} n */ export const name = n => names[level(n)]; export const all = () => [1, 9].map(n => names[level(n)]).join();
-		const fold = () => ['a', 'b', 'a'].reduce((a, x) => ({ n: a.n + 1, last: x === 'a' ? 1 : 2 }), { n: 0, last: 1 }); export const half = () => { const f = fold(); return f.n / 2 + f.last / 4; };
-		/** @returns {{ mode: 1 | 2 }} */ export const make = () => ({ mode: 2 });
-		/** @param {{ mode: 1 | 2 }} r */ export const quarter = r => r.mode / 4;` },
-}, ['0.375 2.5 3.5', '0.625', 'low,high 1.75 0.5 low', '2 0.5 0.5'], () => {}));
-
-test('typed code copies the fixed numbers of a script record', () => {
-	const files = { 'lib.js': '/** @returns {{ mode: 1 | 2 }} */ export const make = () => ({ mode: 2 });\n/** @param {{ mode: 1 | 2 }} r */ export const half = r => r.mode / 2;' };
-	for (const body of ['const r: { mode: 1 | 2 } = make(); console.log(r.mode);', 'const r: { mode: 1 | 2 } = { mode: 2 }; console.log(half(r));'])
-		assert.throws(() => compileSource("import { make, half } from './lib.js'; " + body, { fileName: 'main.ts', files }), /a record of a JavaScript file stores its numbers as f64, so copy the fields/, body);
-});
-
 test('a getter returns its number in the storage of its place', t => compareTyped(t, `
 	type Level = 0.5 | 5; const yes = Date.now() > 0; const a: { readonly m: Level | undefined } = { get m() { return yes ? 5 : undefined; } }, r = a.m; console.log(r === undefined ? 'u' : r / 4.0);
 	const b: { readonly m: Level | null } = { get m() { return yes ? 5 : null; } }, c: { readonly m: f32 } = { get m() { return 5; } }; console.log((b.m ?? 0) / 4.0, c.m / 4);
 	let count = 0, level: Level = 5; const d: { readonly half: f64; readonly twice: i32; add(v: i32): void } = { get half() { return count; }, get twice() { return count * 2; }, add(v) { count += v; } }; d.add(3); console.log(d.half / 2, d.twice / 4);
 	const e: { m: Level } = { get m() { return level; }, set m(v) { level = v; } }; e.m = 0.5; console.log(e.m / 2, level);
 `, ['1.25', '1.25 1.25', '1.5 1', '0.25 0.5'], () => {}));
+
+test('an i32 beside a fixed fraction, a text or null takes a storage for both', t => compareTyped(t, `
+	type V = 0.5 | 2.5 | 'a'; const f = (): V => 2.5, n: i32 = 7, yes = f() === 2.5, r: { v: V } = { v: 2.5 }, q: { v: 0.5 | 2.5 } = { v: 2.5 };
+	const g = (b: boolean) => b ? { v: n } : { v: f() }, h = (b: boolean) => { if (b) return [n]; return [f()]; }, k = [{ v: n }, { ...r }], m = new Map([['a', { v: n }], ['b', { v: f() }]]);
+	console.log(g(false).v, h(false)[0], k[1]!.v, k[0]!.v, m.get('b')?.v, [f(), n][0], [[n], [f()]][1]![0], (yes ? { v: f() } : { v: n }).v);
+	const pick = (b: boolean) => b ? n : f(), later = async (b: boolean) => b ? n : f(), o: { a?: V } = { a: 2.5 }; console.log(pick(false), await later(false), o.a ?? n, new Set([f(), n]).has(2.5));
+	const w: f64 = 7, l = [{ v: w }, { v: q.v }]; l[1]!.v = 0.1; console.log(l[1]!.v, q.v, [...[2.5 as 0.5 | 2.5], 9][0]); enum M { A, B = 4 } const e: { m: M } = { m: M.B }, t = [{ m: 2.5 }, { m: e.m }]; console.log(t[1]!.m / 8, t[0]!.m);
+	function* some(): Generator<1 | 5 | null> { yield null; yield 5; } const u: (f64 | null)[] = [...some()], z: (i32 | null)[] = [null, 5], y: (f64 | null)[] = [...z.values(), 0.5]; console.log(u[0], u[1]! / 2, y[0], y[1]! / 2);
+`, ['2.5 2.5 2.5 7 2.5 2.5 2.5 2.5', '2.5 2.5 2.5 true', '0.1 2.5 2.5', '0.5 2.5', 'null 2.5 null 2.5'], () => {}));
+
+test('a filtered or found constant has the storage of its list', t => compareTyped(t, `
+	enum M { A = 1, B = 4 } const l: (f64 | null)[] = [0.25, 5, null], e: (M | null)[] = [M.B, null]; const five = l.filter(x => x === 5), low = l.filter(x => x === 0.25), v = l.find(x => x === 5);
+	console.log(five[0] === 5, five[0]! / 2, low[0]! * 2, v === 5, v! / 2, l.find(x => x === null) === null, e.filter(x => x === M.B)[0] === M.B);
+	const o = { m: l.filter(x => x === 5) }, set = new Set(five), more = [...five, 7], [a] = five; console.log(o.m[0] === 5, set.has(5), more[0]! / 2, a === 5, five.map(x => x / 4).join(), five.reduce((n, x) => n + x / 2, f64(0.5)));
+	const g = async () => l.filter(x => x === 5), k: (f64 | null)[] = l.filter(x => x === 5); console.log((await g())[0] === 5, k[0]! / 2, five.at(0) === 5, five.indexOf(5)); for (const x of l.filter(x => x === 0.25)) console.log(x * 2);
+`, ['true 2.5 0.5 true 2.5 true true', 'true true 2.5 true 1.25 3', 'true 2.5 true 0', '0.5'], () => {}));
+
+test('a list of constants spreads over parameters of different types', t => compareTyped(t, `
+	const k = [1.0, 4.0] as const, n = [2, 0.5] as const, p = ['a', 'b'] as const, w: readonly [i32, i32] = [1, 2]; const mix = (a: f32, b: f32, c: i32 = 3) => a / b + c, range = () => [1.0, 4.0] as const;
+	console.log(mix(...k), mix(...k, 9), mix(...range(), 1)); const f = (a: i32, b: f32) => a + b, g = (s: string, t: string, a: i32, x: f64) => s + t + a + ':' + x, h = (a: i32, b: i32, c: f64) => a + b + c;
+	console.log(f(...n), g(...p, 9, 0.5), g('q', ...['r', 2] as const, 0.25), h(...w, 1), h(3, ...[4] as const, 0.5)); class P { constructor(readonly a: f32, readonly b: f32) {} } console.log(new P(...k).a / 2);
+`, ['3.25 9.25 1.25', '2.5 ab9:0.5 qr2:0.25 4 7.5', '0.5'], () => {}));
+
+test('a helper stores a constant with the storage of its Map', t => compareTyped(t, `
+	type V = 0.5 | 5 | null; const put = <V>(m: Map<string, V>, k: string, v: V) => { m.set(k, v); }, get = <V>(m: Map<string, V>, k: string, d: V): V => m.get(k) ?? d; const m = new Map<string, V>(), n = new Map<string, 0.5 | 5>();
+	put(m, 'a', 0.5); put(m, 'b', 5); put(m, 'c', null); put(n, 'b', 5); console.log(m.get('a'), m.get('b'), m.get('c'), n.get('b'), get(m, 'a', 5), get(m, 'q', 5), get(n, 'b', 0.5));
+`, ['0.5 5 null 5 0.5 5 5'], () => {}));
+
+test('a callback gives its result one storage', t => compareTyped(t, `
+	const big = Date.now() > 5; function run<T>(f: () => T): T { return f(); } console.log(run(() => big ? 2.0 : 1.0), [1, 2].map(n => n > 1 ? 1.5 : n > 0 ? null : 2.5).join());
+`, ['2 ,1.5'], () => {}));
+
+test('a fold starts with the type of its named callback', t => compareTyped(t, `
+	const add = (a: f64, b: f64) => a + b, l: f64[] = [0.5, 0.25], i: i32[] = [1, 2]; const mul = (a: f64, n: i32) => a + n / 4.0; console.log(l.reduce(add, 0), i.reduce(mul, 0), i.reduce((a, n) => a + n, 0), l.reduce(add));
+`, ['0.75 0.75 3 0.75'], () => {}));
+
+test('a loop reads the numbers of a class with its own iterator', t => compareTyped(t, `
+	const lv = (): 1 | 5 => 5; class L { *[Symbol.iterator](): Generator<i32> { yield 3; yield 4; } } class F { *[Symbol.iterator](): Generator<0.5 | 5> { yield 0.5; yield 5; } } class U { n = 2; *[Symbol.iterator](): Generator<i32> { yield this.n; yield 7; } }
+	class R<T> { constructor(private l: T[]) {} *[Symbol.iterator](): Generator<T> { for (const v of this.l) yield v; } } class C { i = 0; next(): IteratorResult<0.5 | 5> { return this.i++ < 2 ? { done: false, value: 5 } : { done: true, value: undefined }; } [Symbol.iterator](): Iterator<0.5 | 5> { return this; } }
+	const sums = [0.0, 0.0, 0.0, 0.0, 0.0]; for (const v of new L()) sums[0] += v / 2.0; for (const v of new F()) sums[1] += v / 2.0; for (const v of new U()) sums[2] += v / 2.0; for (const v of new R([lv(), lv()])) sums[3] += v / 4.0; for (const v of new C()) sums[4] += v / 4.0; const [a, b] = new F(), l = [...new F()]; console.log(sums.join(), a, b, l[1]! / 2.0, new Set(new F()).has(5));
+`, ['3.5,2.75,4.5,2.5,2.5 0.5 5 2.5 true'], () => {}));
+
+test('a list that copies fixed fractions beside other numbers keeps the fractions', t => compareTyped(t, `
+	type F = 0.5 | 2.5; const half = (): F => 2.5, f: F[] = [0.5, half()], l: (1 | 5)[] = [1, 5], a: i32[] = [7], b: f64[] = [0.1], n: i32 = 7, w: f64 = 0.1, u: u8 = 200, open: (0.5 | null)[] = [0.5, null];
+	console.log([...f, 9].join(), [9, ...f].join(), [...f, n].join(), [n, ...f, ...l].join(), [...l, ...f, 9].join(), [...l, ...f].join());
+	console.log([...f, ...a].join(), [...a, ...f].join(), [...b, ...f].join(), [...l, ...b].join(), [w, ...f, ...l].join(), [u, ...f].join(), [...open, 9].join());
+	const o = { l: [...f, 9] }, g = (b: boolean) => b ? [...open, n] : [n, null], m = new Map<string, F>([['a', 2.5]]); console.log(o.l[1], g(true)[0], g(false)[0], [...m.values(), 9][0], [...new Set(f), 9][1], [[...f, n]][0]![1]);
+`, ['0.5,2.5,9 9,0.5,2.5 0.5,2.5,7 7,0.5,2.5,1,5 1,5,0.5,2.5,9 1,5,0.5,2.5', '0.5,2.5,7 7,0.5,2.5 0.1,0.5,2.5 1,5,0.1 0.1,0.5,2.5,1,5 200,0.5,2.5 0.5,,9', '2.5 0.5 7 2.5 2.5 2.5'], () => {}));

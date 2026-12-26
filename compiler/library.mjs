@@ -538,7 +538,7 @@ export class LibraryLanguage {
 		if (copy.mixed) return machine.convertMember(fn, node, item, copy.from, copy.to, 'optional', copy.modular && 'wrap');
 		if (!proven) {
 			const raw = fn.register(node);
-			fn.emit(OP.UNBOX, raw, item, kind ? REP.U8 + kind - 1 : REP.NUMBER, node);
+			machine.check(fn, raw, item, kind ? REP.U8 + kind - 1 : REP.NUMBER, node);
 			item = raw;
 		}
 		return machine.coerce(fn, node, item, copy.from, copy.to, copy.modular && 'wrap');
@@ -957,7 +957,7 @@ export class LibraryLanguage {
 				const mode = store.modular && 'wrap';
 				if (store.mixed) return machine.convertMember(fn, target, value, store.from, store.to, 'mixed', mode);
 				const kind = machine.kind(store.from), typed = fn.register(target);
-				fn.emit(OP.UNBOX, typed, value, kind ? REP.U8 + kind - 1 : REP.NUMBER, target);
+				machine.check(fn, typed, value, kind ? REP.U8 + kind - 1 : REP.NUMBER, target);
 				return machine.coerce(fn, target, typed, store.from, store.to, mode);
 			};
 			if (initializer) {
@@ -1030,7 +1030,7 @@ export class LibraryLanguage {
 			fn.emit(OP.CONST, result, this.compiler.constant(fallback.value, initializer), 0, initializer);
 			const done = fn.emit(OP.JUMP, 0, 0, 0, node);
 			fn.patch(present);
-			fn.emit(OP.UNBOX, result, value, fallback.rep, node);
+			this.compiler.machine.check(fn, result, value, fallback.rep, node);
 			fn.patch(done);
 			return result;
 		}

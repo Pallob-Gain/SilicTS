@@ -1,4 +1,4 @@
-import { scriptProgram } from './script-numbers.mjs';
+import { scriptProgram, sourceErrors } from './script-numbers.mjs';
 import { defaultExports } from './default-exports.mjs';
 import { installExceptionTypeProjection, projectedCatchBinding, isProjectedCatchStatement } from './exception-types.mjs';
 import { GeneratorLanguage } from './generators.mjs';
@@ -61,6 +61,7 @@ import { createBuiltinRegistry, rejectTrustedOverrides } from './builtins.mjs';
 import { machineReport } from './source-check.mjs';
 import { NumericAdapters } from './numeric-adapters.mjs';
 import { NumericEmission } from './numeric-emission.mjs';
+import { fixedStorage } from './numeric-bytecode.mjs';
 import { MACHINE_PACKAGE_VERSION } from './numeric-bytecode.mjs';
 import { validateSoundTypes } from './sound.mjs';
 
@@ -170,7 +171,7 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 		['lib/silicts.d.ts', 'hardware/definitions.d.ts'].includes(path.relative(sdkDirectory, file).replaceAll('\\', '/')));
 	const exported = defaultExports(ts.createProgram([fileName, ...sdkFiles], options, host), options, host);
 	const program = scriptProgram(exported.program, options, exported.host);
-	const diagnostics = filterBigIntDiagnostics(program, ts.getPreEmitDiagnostics(program));
+	const diagnostics = filterBigIntDiagnostics(program, sourceErrors(program, exported.program, ts.getPreEmitDiagnostics(program)));
 	// Include machine diagnostics alongside TypeScript semantic errors.
 	if (diagnostics.length && program.getSyntacticDiagnostics().length)
 		throwSourceDiagnostics(diagnostics);
@@ -741,6 +742,7 @@ class BootstrapCompiler extends Compiler {
 	callbackGroups = new WeakMap();
 	startupLocals = new Set();
 	readOnlyRecords = new Map();
+	openConfigurations = new Set();
 	renderedComponent = null;
 	renderedTouch = false;
 	constructor(sourceFile, checker, program, target = 'desktop', assets = 'embedded', catalog = selectSdk()) {
@@ -908,7 +910,7 @@ class BootstrapCompiler extends Compiler {
 					if (type && this.checker.isTypeAssignableTo(this.checker.getTypeAtLocation(parameter), this.checker.getNumberType())) {
 						const kind = this.machine.kind(type);
 						value = fn.register(parameter);
-						fn.emit(OP.UNBOX, value, register, kind ? REP.U8 + kind - 1 : REP.NUMBER, parameter);
+						this.machine.check(fn, value, register, kind ? REP.U8 + kind - 1 : REP.NUMBER, parameter);
 					}
 				}
 				this.libraryLanguage.bindPattern(fn,parameter.name,value,false,parameter);
@@ -1191,6 +1193,13 @@ class BootstrapCompiler extends Compiler {
 	}
 	staticConfiguration(declaration, seen = new Set()) {
 		if(seen.has(declaration))return true;
+		// const area = size.w * size.h asks for size again.
+		if(this.openConfigurations.has(declaration))return false;
+		this.openConfigurations.add(declaration);
+		try { return this.isConfiguration(declaration, seen); }
+		finally { this.openConfigurations.delete(declaration); }
+	}
+	isConfiguration(declaration, seen) {
 		// A pattern reads its source at startup.
 		if(!ts.isIdentifier(declaration.name)||!declaration.initializer||!this.staticShape(declaration.initializer))return false;
 		const next=new Set(seen);next.add(declaration);
@@ -1756,10 +1765,13 @@ class FunctionCompiler {
 	// before register allocation, so a bare PC is insufficient here.
 	recordScalarRead(value, rep) {
 		if (!this.compiler.machine || this.generator || this.fixedRegisters || this.pure) return;
+		// The first use of the number converts it (checkOperands).
+		if (this.compiler.machine.report.shares && fixedStorage.has(rep)) return;
 		(this.scalarReads ??= []).push({ pc: this.instructions.length - 1, op: this.instructions.at(-1), value, rep });
 	}
 	checkScalarRead(node, value, owner, indexed = false) {
-		if (!this.compiler.machine || owner.isUnion()) return;
+		// A read that accepts both storages gets its conversion from the caller.
+		if (!this.compiler.machine || owner.isUnion() || this.compiler.machine.report.either.has(node)) return;
 		const { checker } = this.compiler;
 		let declared;
 		if (indexed) {

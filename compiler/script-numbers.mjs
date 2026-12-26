@@ -394,6 +394,11 @@ function scan(file, checker, isPassed, keys) {
 		while (ts.isPropertyAccessExpression(call.parent) && ts.isCallExpression(call.parent.parent) && call.parent.parent.expression === call.parent) call = call.parent.parent;
 		// Without what TypeScript infers from this very call, as in Promise.all(list.map(...)).
 		const around = call.parent, isArgument = (ts.isCallExpression(around) || ts.isNewExpression(around)) && around.expression !== call;
+		// The inner list of g.map(row => row.map(v => v > 1 ? 1 : 0)) is written where the outer one is.
+		let from = call, at = around;
+		while (ts.isParenthesizedExpression(at) || ts.isConditionalExpression(at) && at.condition !== from) from = at, at = at.parent;
+		const host = ts.isReturnStatement(at) ? ts.findAncestor(at, ts.isFunctionLike) : ts.isArrowFunction(at) ? at : undefined;
+		if (!isArgument && host && isInline(host) && host.parent.arguments?.includes(host)) return namesConstants(host);
 		return holdsConstant(checker, isArgument ? typeFor(around, call) : checker.getContextualType(call, writtenOnly));
 	}
 	// TypeScript gives list.map(x => x > 10 ? 1 : 0) the type (0 | 1)[], but the
@@ -664,6 +669,97 @@ function project(file, { reads, shadows, fields, fieldTypes, literals, types: co
  * Give every plain JavaScript source of a program its binary64 view. A wrapped
  * read can settle the type of another one, so repeat until none is new.
  */
+const isFixedPart = arm => arm.flags & (T.NumberLiteral | T.StringLike | T.BooleanLike | T.Undefined | T.Null), hasFixed = type => arms(type).some(arm => arm.flags & T.NumberLiteral);
+const isFixed = type => hasFixed(type) && arms(type).every(isFixedPart), isFixedOrPromise = type => hasFixed(type) && arms(type).every(arm => isFixedPart(arm) || arm.flags & T.Object);
+const isInline = node => ts.isArrowFunction(node) || ts.isFunctionExpression(node);
+function resultsOf(fn) {
+	if (!ts.isBlock(fn.body)) return [fn.body];
+	const found = [];
+	(function visit(node) {
+		if (ts.isFunctionLike(node)) return;
+		if (ts.isReturnStatement(node) && node.expression) found.push(node.expression);
+		ts.forEachChild(node, visit);
+	})(fn.body);
+	return found;
+}
+// A typed module calls wrap(level()) with the 1 | 5 of a script, whose value is an f64. TypeScript infers the T of wrap()
+// from it, and each reader of a T of 1 | 5 expects an i32. The same is true of a slot of [level(), 7] as const and of
+// const { mode = level() }. The value converts there. Everywhere else it stays an f64, so level() / 2 is the 2.5 of JavaScript.
+function inferredSlots(program, checker, options, host) {
+	const found = new Map(), typeOf = node => checker.getTypeAtLocation(node);
+	const slotsOf = node => {
+		if ((ts.isCallExpression(node) || ts.isNewExpression(node)) && node.arguments && !node.typeArguments) {
+			const signature = checker.getResolvedSignature(node), { declaration } = signature ?? {};
+			if (!declaration?.parameters || ts.isJSDocSignature(declaration)) return [];
+			const owners = declaration.typeParameters ?? (ts.isConstructorDeclaration(declaration) ? declaration.parent.typeParameters : undefined), given = declaration.parameters.filter(item => !ts.isIdentifier(item.name) || item.name.text !== 'this');
+			const own = new Set(owners?.map(item => checker.getTypeAtLocation(item.name))), isOwn = type => arms(type).some(arm => own.has(arm));
+			if (!own.size) return [];
+			// last([level(), other()]) makes a list for its T[].
+			const listed = node.arguments.flatMap((item, i) => {
+				const type = ts.isArrayLiteralExpression(item) && given[i]?.type && checker.getTypeFromTypeNode(given[i].type);
+				return type && (checker.isArrayType(type) && isOwn(checker.getTypeArguments(type)[0])) ? item.elements.filter(part => !ts.isSpreadElement(part) && !ts.isOmittedExpression(part) && isFixed(typeOf(part))) : [];
+			});
+			if (listed.length) return listed;
+			// The T that id(level()) returns has the storage of its argument, and so has Promise.resolve(level()) unless a list joins it with others.
+			if (declaration.getSourceFile().isDeclarationFile ? !ts.isArrayLiteralExpression(node.parent) : isOwn(checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(declaration)))) return [];
+			// memo(name => level(name)) gives the V of a memo<K, V>(get: (key: K) => V) to a Map.
+			const made = declaration.body ? node.arguments.flatMap((item, i) => {
+				const fn = ts.skipParentheses(item), type = isInline(fn) && !fn.type && given[i]?.type && !given[i].dotDotDotToken && checker.getTypeFromTypeNode(given[i].type);
+				return type && type.getCallSignatures().some(own => isOwn(own.getReturnType())) ? resultsOf(fn) : [];
+			}) : [];
+			return [...made, ...node.arguments.filter((item, i) => given[i]?.type && !given[i].dotDotDotToken && !ts.isSpreadElement(item) && signature.parameters[i] &&
+				isOwn(checker.getTypeFromTypeNode(given[i].type)) && isFixedOrPromise(checker.getTypeOfSymbolAtLocation(signature.parameters[i], node)))];
+		}
+		// const levels: (1 | 5)[] = names.map(name => level(name)) stores an i32 for each name.
+		if (isInline(node) && !node.type && node.parent.arguments?.includes(node)) {
+			const place = checker.getContextualType(node.parent);
+			return place && arms(place).some(arm => arm.objectFlags & ts.ObjectFlags.Reference && checker.getTypeArguments(arm).some(isFixed)) ? resultsOf(node) : [];
+		}
+		if (ts.isArrayLiteralExpression(node) && !isTarget(node) && checker.isTupleType(typeOf(node))) return node.elements.filter(item => {
+			const place = !ts.isSpreadElement(item) && !ts.isOmittedExpression(item) && checker.getContextualType(item);
+			// The pattern of const [x, y = 1] = [level()] is no place of its own.
+			return place !== false && (!place || !!(place.flags & T.Any) || isFixed(place));
+		});
+		return ts.isBindingElement(node) && node.initializer ? [node.initializer] : [];
+	};
+	for (const file of program.getSourceFiles()) if (!file.isDeclarationFile && !isScript(file)) (function visit(node) {
+		for (const item of slotsOf(node)) if (!ts.isNumericLiteral(item) && isFixed(typeOf(item))) found.set(file.fileName, (found.get(file.fileName) ?? new Set()).add(key(item)));
+		ts.forEachChild(node, visit);
+	})(file);
+	if (!found.size) return program;
+	const cover = (file, slots) => {
+		const nodes = [];
+		(function visit(node) {
+			ts.forEachChild(node, visit);
+			if (slots.has(key(node)) && ts.isExpressionNode(node)) nodes.push(node);
+		})(file);
+		for (const node of nodes) {
+			const { parent } = node, cast = place(F.createParenthesizedExpression(node), parent, node, file);
+			cast.expression = node;
+			casts.add(cast);
+			replaceChild(parent, node, cast);
+			node.parent = cast;
+		}
+		return file;
+	};
+	return ts.createProgram(program.getRootFileNames(), options, { ...host,
+		getSourceFile: (name, ...rest) => found.has(name) ? cover(host.getSourceFile(name, ...rest), found.get(name)) : program.getSourceFile(name) ?? host.getSourceFile(name, ...rest),
+	}, program);
+}
+
+// The program shows the id of rows.map(r => r.id) as a number, so show(id) with a show for 1 | 5 looks wrong
+// to TypeScript, and so does ids.filter(isHigh). The source itself has no error there, and the sound check compares both types again.
+export function sourceErrors(program, original, diagnostics) {
+	const isShown = item => [2322, 2345, 2416, 2420, 2769].includes(item.code) && item.file && isScript(item.file) && !item.file.isDeclarationFile;
+	const files = new Map();
+	const isOwn = item => {
+		const { fileName } = item.file;
+		if (!files.has(fileName)) files.set(fileName, original.getSemanticDiagnostics(original.getSourceFile(fileName)));
+		return files.get(fileName).some(other => other.start < item.start + item.length && item.start < other.start + other.length);
+	};
+	return diagnostics.filter(item => !isShown(item) || isOwn(item));
+}
+
 export function scriptProgram(program, options, host) {
 	const files = program.getSourceFiles().filter(isScript).map(file => file.fileName);
 	if (!files.length) return program;
@@ -689,7 +785,7 @@ export function scriptProgram(program, options, host) {
 		// other plan can depend on that literal and starts again.
 		if (!add(...parts)) {
 			if (add('literals')) for (const plan of plans.values()) for (const part of parts) plan[part].clear();
-			else if (!add('misfits')) return program;
+			else if (!add('misfits')) return inferredSlots(program, checker, options, host);
 		}
 		const previous = program, taken = new Set(names);
 		program = ts.createProgram(program.getRootFileNames(), options, { ...host,

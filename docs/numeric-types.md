@@ -93,7 +93,13 @@ JavaScript code can assign any number to a parameter or a destructured name. Two
 - A function in the default captures the name and the code also assigns it, as in `f(n, get = () => n) { n += 0.5; }`. Assign to a new variable instead.
 - The default can have a value that the declared integer type cannot store, as in `const { rate = 0.5 } = options` with `rate?: int`. Read the slot first, then replace `undefined`.
 
-A JSDoc type can name fixed numbers, as in `Promise<1 | 2>`, `(1 | 2)[]` or `Set<0.5 | 5>`. Such a Promise, list, Set or Map stores the type that TypeScript code expects, so both can create, read and change it. A record is different. A JavaScript module stores the numbers of its records as `f64`, also with a type such as `{ mode: 1 | 2 }`. TypeScript code must copy the fields into a new record before it passes them on, and the compiler reports a direct use.
+A JSDoc type can name fixed numbers, as in `Promise<1 | 2>`, `(1 | 2)[]` or `Set<0.5 | 5>`. JavaScript and TypeScript code can both create, read and change such a Promise, list, Set or Map. The same holds for a record with a type such as `{ mode: 1 | 2 }`. A JavaScript module can store the 2 in another machine type than a TypeScript module does. The code that reads the number converts it.
+
+A function with a result such as `1 | 2` returns an `f64` as well. TypeScript code can use it in a calculation, store it in a record or list, or pass it as a callback, for example `names.map(level)`, `load().then(level)` or `levels.forEach(show)`. The number converts to the type of its place. In the other direction, a JavaScript function can call a TypeScript callback with a JSDoc type such as `(mode: 1 | 2) => void`. It can also keep the callback in a list, compare it with another function or pass it on. The compiler converts the numbers and the result.
+
+An `f32` cannot hold every decimal number. If a program shares a type such as `0.1 | 0.25` between JavaScript and TypeScript code, all fixed fractions of the program are stored as `f64`. Then `list[0] === 0.1`, `rates.has(0.1)` and `list.includes(0.1)` give the same result in both languages. Numbers such as 0.25 and 0.5 have no such limit and stay `f32`, and so do the decimals of a program that does not share them.
+
+These conversions exist only in a program in which a JavaScript module names fixed numbers in a type or uses such a value of a TypeScript module. They cost a test of the stored type for each number that the program reads from a list, a record, a Promise or an unknown function. A conversion that would lose a fraction stops the program.
 
 Types come from inference and JSDoc comments. A value without a known type is rejected as `any`. A generator needs a complete `@returns {Generator<number, void, undefined>}` comment. A class can create its fields by assignment in the constructor (see [classes](classes-guide.md)).
 

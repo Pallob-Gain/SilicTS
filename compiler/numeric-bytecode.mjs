@@ -23,6 +23,8 @@ const integer = rep => rep >= REP.U8 && rep <= REP.I64;
 const native = rep => rep >= REP.U8 && rep <= REP.F32;
 const numeric = rep => rep === REP.NUMBER || native(rep);
 export const scalarRep = kind => kind === 0 ? REP.NUMBER : REP.U8 + kind - 1;
+// The types that hold a fixed number such as the 5 of 1 | 5. A script stores each of them as an f64.
+export const fixedStorage = new Map([['f64', 0], ['u32', 5], ['i32', 6], ['u64', 7], ['i64', 8], ['f32', 9]].map(([type, kind]) => [scalarRep(kind), type]));
 const storageRep = kind => kind === 10 ? REP.NUMBER : scalarRep(kind);
 
 // Check destinations before fixed-point inference. An out-of-range write

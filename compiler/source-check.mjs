@@ -5,7 +5,7 @@ import { filterBigIntDiagnostics } from './bigint-comparisons.mjs';
 import { installMachineDeclarations } from './numeric-representation.mjs';
 import { inSdkDirectory, selectSdk } from './sdk-selection.mjs';
 import { installExceptionTypeProjection } from './exception-types.mjs';
-import { scriptProgram } from './script-numbers.mjs';
+import { scriptProgram, sourceErrors } from './script-numbers.mjs';
 import { defaultExports } from './default-exports.mjs';
 import { createBuiltinRegistry, rejectTrustedOverrides } from './builtins.mjs';
 import { BindingRegistry } from './bindings.mjs';
@@ -58,7 +58,7 @@ export function checkProject(configFile, { sdkOnly = false, virtualFiles = new M
 	const standard = [path.join(sdk, 'lib/silicts.d.ts'), path.join(sdk, 'primitives.d.ts')];
 	const exported = defaultExports(ts.createProgram([...roots, ...standard], options, host), options, host);
 	const program = scriptProgram(exported.program, options, exported.host);
-	const raw = ts.getPreEmitDiagnostics(program);
+	const raw = sourceErrors(program, exported.program, ts.getPreEmitDiagnostics(program));
 	const ordinary = numerics === 'machine' ? filterBigIntDiagnostics(program, raw) : raw;
 	if (ordinary.length && program.getSyntacticDiagnostics().length) return ordinary;
 	const checker = program.getTypeChecker();

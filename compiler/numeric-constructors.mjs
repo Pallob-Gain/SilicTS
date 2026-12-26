@@ -60,7 +60,8 @@ export function projectedArgument(type, widths, tools) {
 		const key = JSON.stringify(path), items = widths.get(key);
 		if (items) used.add(key);
 		// A constant alone takes the type that is shown. The u8 of u8[] | (0.5 | 5)[] belongs to another arm.
-		const width = items?.some(item => typeof item === 'string') && joinWidths(items, pointer);
+		// The 7.0 of Thread.spawn(() => ({ real: 7.0 })) shows a 7 there and is stored as an f32.
+		const width = items?.some(item => typeof item === 'string' || isFraction(item)) && joinWidths(items, pointer);
 		const values = width && (tools.isDeclared(key) || width !== tools.literalWidth(members)) ? tools.declared(key, width) : members.map(t => t.value);
 		return !values ? width : values.length > 1 ? '(' + values.join('|') + ')' : String(values[0]);
 	}
@@ -162,17 +163,23 @@ export function freshWidths(value, widths, tools, path = []) {
 	const seen = new Set();
 	// The elements of a spread are copied. Every deeper container is shared,
 	// and its type is fixed unless the literal decides it (`open`).
-	function slots(type, path, copied = false, open = false) {
+	function slots(type, path, copied = false, open = false, source = undefined) {
 		type = checker.getNonNullableType(type);
 		const width = annotated(type);
 		if (width) return add(path, copied || open ? width : { held: width });
+		// { ...row } copies the number of a v: 0.5 | 2.5. The field of a script record holds an f64. The record in [row] keeps its type.
+		const own = source && copied && holdsFixed(type) && (tools.isScript?.(source) ? 'f64' : tools.shownKind?.(type));
+		if (own) {
+			add(path, own);
+			if (isPlain(type)) return;
+		}
 		if (seen.has(type) || path.length > 32 || type.aliasSymbol) return;
 		seen.add(type);
 		if (type.isUnion()) for (const item of type.types) slots(item, path, copied, open);
 		else if (checker.isArrayType(type)) slots(checker.getTypeArguments(type)[0], [...path, '*'], false, open);
 		else if (checker.isTupleType(type)) checker.getTypeArguments(type).forEach((item, i) => slots(item, [...path, i], false, open));
 		else if (type.symbol?.flags & (ts.SymbolFlags.ObjectLiteral | ts.SymbolFlags.TypeLiteral))
-			for (const field of type.getProperties()) slots(checker.getTypeOfSymbol(field), [...path, field.name], false, open);
+			for (const field of type.getProperties()) slots(checker.getTypeOfSymbol(field), [...path, field.name], false, open, field);
 		seen.delete(type);
 	}
 	if (ts.isConditionalExpression(value)) {
@@ -196,25 +203,32 @@ export function freshWidths(value, widths, tools, path = []) {
 			if (follows?.(field.expression) === false) return true;
 			const later = new Set(value.properties.slice(i + 1).map(item => item.name?.text));
 			for (const item of checker.getTypeAtLocation(field.expression).getProperties())
-				if (!later.has(item.name)) slots(checker.getTypeOfSymbol(item), [...path, item.name], true, follows?.(field.expression));
+				if (!later.has(item.name)) slots(checker.getTypeOfSymbol(item), [...path, item.name], true, follows?.(field.expression), item);
 			return value.properties.slice(i + 1).every(item => !ts.isSpreadAssignment(item));
 		}
 		return (ts.isPropertyAssignment(field) || ts.isShorthandPropertyAssignment(field)) &&
 			(ts.isIdentifier(field.name) || ts.isStringLiteral(field.name)) && next(field.initializer ?? field.name, field.name.text);
 	});
 	if (ts.isArrayLiteralExpression(value)) {
-		const tuple = [checker.getTypeAtLocation(value), checker.getContextualType(value)].some(type => type && checker.isTupleType(type));
+		const shown = checker.getTypeAtLocation(value), tuple = [shown, checker.getContextualType(value)].some(type => type && checker.isTupleType(type));
+		// [...levels, 9] and [...levels, n] show a number, [...levels, ...modes] still shows the numbers of both lists.
+		const own = checker.isArrayType(shown) && checker.getTypeArguments(shown)[0], hides = own && (own.isUnion() ? own.types : [own]).some(part => isWidened(part) || annotated(part) && !(part.flags & ts.TypeFlags.EnumLike));
+		// [...rates, level()] shows 0.5 | 1 | 'auto', which names the storage of every element. After a test of x: 0.5 | 5, [x] shows only a 5.
+		const isCopy = value.elements.some(ts.isSpreadElement);
+		const isNamed = (type, item) => own && !tuple && !hides && isPlain(own) && holdsFixed(checker.getNonNullableType(type)) && (isCopy || tools.isOnly && term(item) === tools.shownKind(own));
 		return value.elements.every((item, i) => {
-			if (ts.isOmittedExpression(item)) return true;
+			if (ts.isOmittedExpression(item) || !ts.isSpreadElement(item) && isNamed(checker.getTypeAtLocation(item), item)) return true;
 			if (!ts.isSpreadElement(item)) return next(item, tuple ? i : '*');
 			if (!sources || tuple) return false;
 			const type = checker.getNonNullableType(checker.getTypeAtLocation(item.expression));
 			sources.push(item.expression);
 			if (!checker.isArrayType(type)) return false;
 			if (follows?.(item.expression) === false) return true;
-			const [element] = checker.getTypeArguments(type), width = isWidened(element) && tools.arrayElement?.(item.expression);
+			const [element] = checker.getTypeArguments(type);
+			if (isNamed(element)) return true;
+			const width = (isWidened(element) || hides && holdsFixed(element)) && tools.arrayElement?.(item.expression);
 			if (width) add([...path, '*'], width);
-			else slots(element, [...path, '*'], true, follows?.(item.expression));
+			if (!width || !isPlain(element)) slots(element, [...path, '*'], true, follows?.(item.expression));
 			return true;
 		});
 	}
@@ -228,12 +242,21 @@ export function freshWidths(value, widths, tools, path = []) {
 	}
 	else if (type.flags & (ts.TypeFlags.Object | ts.TypeFlags.Union)) {
 		sources?.push(value);
+		// The 0.5 | 2.5 | 'a' of a call shows no machine type for its number.
+		const number = (path.length || tools.mixed) && holdsFixed(type) && term(value);
+		if (number) {
+			add(path, number);
+			if (isPlain(type)) return true;
+		}
 		const width = checker.isArrayType(type) && isWidened(checker.getTypeArguments(type)[0]) && tools.arrayElement?.(value);
 		if (width) add([...path, '*'], followed ? width : { held: width });
 		else slots(type, path, false, followed);
 	}
 	return true;
 }
+
+const holdsFixed = type => (type.isUnion() ? type.types : [type]).some(part => part.flags & ts.TypeFlags.NumberLiteral);
+const isPlain = type => !(type.isUnion() ? type.types : [type]).some(part => part.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection));
 
 /** Whether a type annotation comes from inference and not from the source. */
 export const isProjected = type => projectedTypes.has(type);

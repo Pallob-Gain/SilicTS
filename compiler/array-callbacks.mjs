@@ -123,7 +123,9 @@ export function emitArrayCallback(lib, fn, name, object, node, body, { dense, st
 	const read = target => {
 		if (dense || search) {
 			fn.emit(search && !steady ? OP.SEQ_AT : OP.SEQ_GET, target, object, index, node);
-			if (element !== undefined) fn.recordScalarRead(target, element);
+			// A script can have stored the 5 of a 1 | 5 in another type.
+			if (element !== undefined && compiler.machine?.report.shares) compiler.machine.check(fn, target, target, element, node);
+			else if (element !== undefined) fn.recordScalarRead(target, element);
 			return;
 		}
 		// Only an undefined value needs the test for a hole.
@@ -133,7 +135,7 @@ export function emitArrayCallback(lib, fn, name, object, node, body, { dense, st
 		const present = fn.emit(OP.JUMP_FALSE, absent);
 		missing.push(fn.emit(OP.JUMP_FALSE, lib.op(fn, VALUE.HAS, [object, index], node)));
 		fn.patch(present);
-		if (element !== undefined) fn.emit(OP.UNBOX, target, value, element, node);
+		if (element !== undefined) compiler.machine ? compiler.machine.check(fn, target, value, element, node) : fn.emit(OP.UNBOX, target, value, element, node);
 	};
 	let empty;
 	if (reduce && extra === undefined) {

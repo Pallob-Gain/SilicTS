@@ -50,8 +50,11 @@ export class EnumLanguage {
 		const created=lib.op(fn,VALUE.OBJECT,[fn.loadConstant(null,node)],node);fn.emit(OP.CELL_SET,local.register,created);fn.emit(OP.MOVE,object,created);fn.patch(present);
 		for(const member of node.members){
 			const key=lib.key(fn,member.name,member);let value;
-			if(member.initializer)value=fn.expression(member.initializer);
-			else {const number=this.compiler.checker.getConstantValue(member);if(typeof number!=='number')fn.fail(member,'Enum member needs a numeric or string initializer');value=fn.loadConstant(number,member);}
+			const number=this.compiler.checker.getConstantValue(member);
+			if(typeof number==='number'&&this.compiler.machine)value=this.compiler.machine.configuration(fn,member,number);
+			else if(member.initializer)value=fn.expression(member.initializer);
+			else if(typeof number!=='number')fn.fail(member,'Enum member needs a numeric or string initializer');
+			else value=fn.loadConstant(number,member);
 			lib.set(fn,object,key,value,member);
 			const type=member.initializer?this.compiler.checker.getTypeAtLocation(member.initializer):undefined;
 			if(!type||numericRepresentation(type).like){lib.set(fn,object,value,key,member);continue;}

@@ -35,7 +35,7 @@ function fixtures(text, pointer = 32) {
 	}));
 	return (name, packageVersion = MACHINE_PACKAGE_VERSION, values = {}) => {
 		const reads = [], stores = [], instructions = [], constants = [], sources = [];
-		const compiler = { packageVersion, builtins, checker: program.getTypeChecker(), startup: 0, constants, handlers: [], callables: [],
+		const compiler = { packageVersion, builtins, machine, checker: program.getTypeChecker(), startup: 0, constants, handlers: [], callables: [],
 			primitiveLanguage: { reference: (fn, node) => ({ get: () => fn.expression(node), set: reg => stores.push(reg) }) },
 			libraryLanguage: { undefined: fn => fn.loadConstant(undefined) } };
 		const fn = { compiler, registers: 0, id: 0, instructions,
