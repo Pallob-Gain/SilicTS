@@ -40,9 +40,12 @@ for (let i = 0; i < COUNT; i++) {
 }
 
 function wait(): Promise<void> { return new Promise<void>(resolve => { setTimeout(resolve, 1); }); }
-function report(name: string, operations: i32, check: i32): void {
+// The host prints the lines when the program waits. Without a wait after each
+// case it would print them in the middle of a later loop.
+async function report(name: string, operations: i32, check: i32): Promise<void> {
 	console.log('BENCH ' + round + ' ' + name + ' ' + Math.round(f64(elapsed) * 1000 / operations) / f64(1000));
 	console.log('CHECK ' + round + ' ' + name + ' ' + check);
+	await wait();
 }
 
 // The three forms of one loop have the same text.
@@ -274,61 +277,61 @@ async function runRound(): Promise<void> {
 	items[round * 2].on = round % 2 === 0;
 	let check = 0;
 	check = bytesSync(bytes);
-	report('bytes-sync', COUNT * PASSES, check);
+	await report('bytes-sync', COUNT * PASSES, check);
 	check = await bytesAsync(bytes);
-	report('bytes-async', COUNT * PASSES, check);
+	await report('bytes-async', COUNT * PASSES, check);
 	check = await bytesWaited(bytes);
-	report('bytes-waited', COUNT * PASSES, check);
+	await report('bytes-waited', COUNT * PASSES, check);
 	check = controlSync(floats);
-	report('control-sync', COUNT, check);
+	await report('control-sync', COUNT, check);
 	check = await controlAsync(floats);
-	report('control-async', COUNT, check);
+	await report('control-async', COUNT, check);
 	check = await controlWaited(floats);
-	report('control-waited', COUNT, check);
+	await report('control-waited', COUNT, check);
 	check = recordsSync(items);
-	report('records-sync', COUNT, check);
+	await report('records-sync', COUNT, check);
 	check = await recordsAsync(items);
-	report('records-async', COUNT, check);
+	await report('records-async', COUNT, check);
 	check = await recordsWaited(items);
-	report('records-waited', COUNT, check);
+	await report('records-waited', COUNT, check);
 	check = textSync(items);
-	report('text-sync', COUNT, check);
+	await report('text-sync', COUNT, check);
 	check = await textAsync(items);
-	report('text-async', COUNT, check);
+	await report('text-async', COUNT, check);
 	check = await textWaited(items);
-	report('text-waited', COUNT, check);
+	await report('text-waited', COUNT, check);
 	check = await valueAwait();
-	report('value-await', COUNT, check);
+	await report('value-await', COUNT, check);
 	check = functionSync();
-	report('function-sync', COUNT, check);
+	await report('function-sync', COUNT, check);
 	check = await functionAsync();
-	report('function-async', COUNT, check);
+	await report('function-async', COUNT, check);
 	check = await functionAwait();
-	report('function-await', COUNT, check);
+	await report('function-await', COUNT, check);
 	check = recordSync();
-	report('record-sync', COUNT, check);
+	await report('record-sync', COUNT, check);
 	check = await recordAsync();
-	report('record-async', COUNT, check);
+	await report('record-async', COUNT, check);
 	check = await recordAwait();
-	report('record-await', COUNT, check);
+	await report('record-await', COUNT, check);
 	check = methodSync();
-	report('method-sync', COUNT, check);
+	await report('method-sync', COUNT, check);
 	check = await methodAsync();
-	report('method-async', COUNT, check);
+	await report('method-async', COUNT, check);
 	check = await methodAwait();
-	report('method-await', COUNT, check);
+	await report('method-await', COUNT, check);
 	check = functionTried();
-	report('function-tried', COUNT, check);
+	await report('function-tried', COUNT, check);
 	check = await valueTried();
-	report('value-await-tried', COUNT, check);
+	await report('value-await-tried', COUNT, check);
 	check = await valueFinally();
-	report('value-await-finally', COUNT, check);
+	await report('value-await-finally', COUNT, check);
 	check = await functionAwaitTried();
-	report('function-await-tried', COUNT, check);
+	await report('function-await-tried', COUNT, check);
 	check = await recordAwaitTried();
-	report('record-await-tried', COUNT, check);
+	await report('record-await-tried', COUNT, check);
 	check = await methodAwaitTried();
-	report('method-await-tried', COUNT, check);
+	await report('method-await-tried', COUNT, check);
 	console.log('ROUNDEND ' + round);
 	if (round < 27) setTimeout(runRound, 40);
 }
