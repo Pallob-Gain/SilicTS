@@ -15,6 +15,7 @@ import { isProjectedCatchBinding } from './exception-types.mjs';
 import { presentType } from './optional-types.mjs';
 import { isCreatedField } from './script-numbers.mjs';
 
+export const lentIssue = name => `${name} is mutable and invariant: a function of another record reads this.${name} with another type. Write the function in this record, or give the field the same type in both records`;
 export const SOUND_CODES = Object.freeze({
 	any: 98001, assignment: 98002, assertion: 98003, narrowing: 98004, void: 98005,
 	predicate: 98006, overload: 98007, initialization: 98008, holes: 98009,
@@ -96,6 +97,8 @@ class SoundValidator {
 		this.widenedSelectors = new Set();
 		// The type parameters T of an awaited Promise<T>, and the places that give a type to one.
 		this.delivered = new Set(); this.genericUses = [];
+		// The new records that get a function with other types.
+		this.copies = [];
 		this.narrowing = this.types.narrowing = new NarrowingCheck(this);
 	}
 	error(node, code, message) {
@@ -179,6 +182,9 @@ class SoundValidator {
 		for (const file of this.files) visitSource(file);
 		for (const file of this.files) walk(file, node => { if (ts.isExpressionWithTypeArguments(node) && ts.isHeritageClause(node.parent)) this.genericUses.push(node); });
 		this.checkDelivered();
+		// TypeScript and the types of the place can agree on a v: f64, although the copied function reads an i32.
+		for (const node of this.copies) if (!this.diagnostics.some(({ file, start, length }) => file === node.getSourceFile() && start < node.end && start + length > node.pos))
+			this.error(node, SOUND_CODES.assignment, lentIssue(this.types.newValues.lentFields.get(node)));
 		this.types.inferred.settle(({ at, issue }) => this.error(at, SOUND_CODES.assignment, 'Store into a union: ' + issue + '. Another name shows this record as only one of the types. Write the type of the record where the program makes it'));
 		this.diagnostics.sort((a, b) => a.file.fileName.localeCompare(b.file.fileName) || a.start - b.start || a.code - b.code);
 		return this.diagnostics;
@@ -389,6 +395,7 @@ class SoundValidator {
 		if (ts.isArrowFunction(node) && !ts.isBlock(node.body)) this.checkArrow(node);
 		if (ts.isCallExpression(node) || ts.isNewExpression(node)) this.checkCall(node);
 		if (ts.isObjectLiteralExpression(node)) for(const property of node.properties) if(property.name && ts.isComputedPropertyName(property.name)) { const key=this.checker.getTypeAtLocation(property.name.expression); if(!(key.flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral | ts.TypeFlags.UniqueESSymbol))) this.error(property.name,SOUND_CODES.unsupported,'Computed object keys require a known literal key; use an explicitly typed dictionary for dynamic keys'); }
+		if (ts.isObjectLiteralExpression(node) && !ts.isInJSFile(node) && !ts.isAssignmentTarget(node) && this.types.newValues.borrowsThis(node) && this.types.newValues.misfits.has(node)) this.copies.push(node);
 		if (ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)) {
 			const inferredBinding=ts.isVariableDeclaration(node.parent)&&ts.isBindingPattern(node.parent.name)&&!node.parent.type;
 			const contextual = inferredBinding || this.isSpread(node) || ts.isYieldExpression(node.parent) && node.parent.asteriskToken ? undefined : contextualType(this.checker, node);
@@ -1147,6 +1154,8 @@ class SoundValidator {
 			}
 		}
 		if (!signature) return;
+		const received = ts.isCallExpression(node) && !ts.isInJSFile(node) ? this.types.newValues.shared.received(node) : undefined;
+		if (received !== undefined) this.error(node.arguments[0], SOUND_CODES.assignment, lentIssue(received));
 		// The generic Function.call/apply signature can reflect the caller's
 		// tuple. Also check actual callee contracts, including the receiver.
 		const indirect = this.options.machineReport?.indirectArguments?.get(node) ?? [], given = new Map();

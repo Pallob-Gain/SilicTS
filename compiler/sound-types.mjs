@@ -1467,7 +1467,9 @@ export class SoundTypes {
 				const fn = target.items.findIndex(item => item.type?.getCallSignatures().length);
 				if (fn >= 0) return issues[fn];
 			}
-			return issues[0];
+			// A record that does not fit T | undefined names its field and not the undefined.
+			const record = source.kind === 'object' ? target.items.findIndex(item => item.kind === 'object' && !item.nativeOrigin) : -1;
+			return issues[Math.max(0, record)];
 		}
 		if (source.kind === 'unknown') return path + 'unknown is forbidden; provide a concrete type or an explicit union';
 		if (source.kind === 'native' || target.kind === 'native') {

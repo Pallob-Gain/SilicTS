@@ -233,7 +233,7 @@ export function freshWidths(value, widths, tools, path = []) {
 		// A method stores no number.
 		if (tools.leaf && (ts.isMethodDeclaration(field) || ts.isAccessor(field))) return true;
 		return (ts.isPropertyAssignment(field) || ts.isShorthandPropertyAssignment(field)) &&
-			(ts.isIdentifier(field.name) || ts.isStringLiteral(field.name)) && next(field.initializer ?? field.name, field.name.text);
+			(ts.isIdentifier(field.name) || ts.isStringLiteral(field.name) || ts.isNumericLiteral(field.name)) && next(field.initializer ?? field.name, field.name.text);
 	});
 	if (ts.isArrayLiteralExpression(value)) {
 		const shown = checker.getTypeAtLocation(value), tuple = [shown, checker.getContextualType(value)].some(type => type && checker.isTupleType(type));
@@ -265,13 +265,14 @@ export function freshWidths(value, widths, tools, path = []) {
 		});
 	}
 	const type = checker.getNonNullableType(checker.getTypeAtLocation(value));
+	if (tools.absent && checker.getTypeAtLocation(value).flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) tools.absent(JSON.stringify(path));
 	const followed = follows?.(value);
 	if (followed === false) return true;
 	// After a test for bigint, x: f64 | bigint gives no number type to a literal beside it.
 	if (checker.isTypeAssignableTo(type, checker.getNumberType())) {
 		const width = (path.length || tools.mixed) && term(value);
 		if (width) add(path, width), tools.leaf?.(JSON.stringify(path), given);
-		if (typeof width === 'string') tools.reads?.push(value);
+		if (typeof width === 'string') tools.numbers?.push(value);
 		tools.note?.(JSON.stringify(path), value);
 	}
 	else if (type.flags & (ts.TypeFlags.Object | ts.TypeFlags.Union)) {

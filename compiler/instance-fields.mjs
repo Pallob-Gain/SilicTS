@@ -66,7 +66,9 @@ export function instanceFields(compiler, sites, state) {
 		const receivers = [...shapes], direct = new Map(), members = new Map();
 		for (const access of site.accesses ?? []) {
 			const at = ts.findAncestor(access, ts.isClassLike), receiver = unwrap(access.expression).kind;
-			const inside = receiver === K.ThisKeyword || receiver === K.SuperKeyword;
+			// t.cb = function () { return this.id(); } inside of a method has a this of its own.
+			const holder = ts.findAncestor(access, node => ts.isFunctionLike(node) && !ts.isArrowFunction(node) || ts.isClassLike(node));
+			const inside = receiver === K.SuperKeyword || receiver === K.ThisKeyword && (holder === at || holder?.parent === at);
 			// The plans replace the constructor and the initializers.
 			if (inside && ts.isClassLike(at) && ts.findAncestor(access, node => node.parent === at &&
 				(ts.isConstructorDeclaration(node) || ts.isPropertyDeclaration(node)))) continue;

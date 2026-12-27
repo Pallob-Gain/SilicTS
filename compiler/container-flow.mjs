@@ -537,7 +537,7 @@ export function containerFlow(compiler) {
 			target = value(node.expression) ?? opened();
 			const access = unwrap(node.expression), isMember = ts.isPropertyAccessExpression(access) || ts.isElementAccessExpression(access);
 			if (ts.isNewExpression(node)) target = target.child('new');
-			else if (isMember && value(access.expression)) calls.push([target, value(access.expression)]);
+			else if (isMember) calls.push([target, access.expression]);
 		}
 		value(node);
 		for (const [index, arg] of args.entries()) {
@@ -735,13 +735,24 @@ export function containerFlow(compiler) {
 	for (const file of graph.files) visit(file);
 	if (failed) return;
 	// { pos, get: function () { return this.pos; } } reads the record of the call, also in a copy of the function.
+	// A function that a tuple or a Promise hands on can run on the record of each unknown call.
 	for (let isDone = false; !isDone;) {
 		isDone = true;
-		for (const [target, record] of calls) {
+		const isLost = [...functions.values()].some(site => site.find().open && site.find().children?.has('(this'));
+		for (const [target, node] of calls) {
 			const receiver = target.find().children?.get('(this');
-			if (!receiver || receiver.find() === record.find()) continue;
-			join(receiver, record);
-			isDone = false;
+			if (!receiver) {
+				const record = isLost && target.find().open && !moduleName(node) ? value(node) : undefined;
+				if (record && !record.find().open) record.setOpen(), isDone = false;
+				continue;
+			}
+			// The names of import * as name are no record.
+			const record = moduleName(node) ? undefined : value(node);
+			if (!record) receiver.setOpen();
+			else if (receiver.find() !== record.find()) {
+				join(receiver, record);
+				isDone = false;
+			}
 		}
 	}
 	const sites = new Set();
