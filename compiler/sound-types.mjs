@@ -916,7 +916,7 @@ export class SoundTypes {
 				}
 			}
 			// The this of a copied function still has the types of its first record.
-			result = { ...checked, fields, fresh: ts.isInJSFile(node) || !this.newValues.borrowsThis(node), ...isHidden && { isHidden } }; if (checked.nativeOrigin) result.nativeOrigin = null;
+			result = { ...checked, fields, fresh: ts.isInJSFile(node) || !this.newValues.borrowsThis(node), lent: this.newValues.lentFields.get(node), ...isHidden && { isHidden } }; if (checked.nativeOrigin) result.nativeOrigin = null;
 		} else if (ts.isArrayLiteralExpression(node)) {
 			const items = node.elements.map(item => ts.isSpreadElement(item)
 				? this.spreadItem(item, this.element(this.expression(item.expression, bindings, seen)))
@@ -1642,6 +1642,7 @@ export class SoundTypes {
 			}
 			if (!b.readonly && !method && !fresh && !source.isNew) {
 				const reverse = this.assignable(b.value, a.value, new Set(state), path + property.name + ' is mutable and invariant: ');
+				if (reverse && source.lent !== undefined) return path + source.lent + ' is mutable and invariant: a function of another record reads this.' + source.lent + ' with another type. Write the function in this record, or give the field the same type in both records';
 				if (reverse) return this.storesOthers(a.value, b.value) ? path + property.name + ' is mutable and invariant: ' + this.storesOthers(a.value, b.value) + 'Declare the field as ' + this.label(b.value) + ', or this place as readonly if it only reads' : reverse;
 			}
 		}

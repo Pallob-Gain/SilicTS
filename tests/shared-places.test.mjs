@@ -401,6 +401,78 @@ console.log(b.l[0] / 2);`,
 	]) refuses(source, incompatible);
 });
 
+test('a function that reads this passes through a second place with the same types', t => compareAll(t, [
+	['same types', `
+		interface P { v: i32; show: () => string }
+		interface Q { v: i32 | null; show: () => string }
+		const a: P = { v: 1, show: function () { return 'v=' + (this.v + 1); } };
+		const mk = (show: () => string): P => ({ v: 5, show });
+		const p: P = mk(a.show); p.v = 7; console.log(p.show());
+	`, 'v=8'],
+	['another optional field', `
+		interface P { size: i32 | null; show: () => string }
+		interface Q { size: i32 | null; x?: string; show: () => string }
+		const a: P = { size: 1, show: function () { return 'size=' + (this.size ?? 0); } };
+		const mk = (show: () => string): P => ({ size: 5, show });
+		const q: Q = mk(a.show); q.x = 'x'; q.size = null; console.log(q.show(), q.x);
+	`, 'size=0 x'],
+	['a place that joins two types', `
+		type Named = { title: string }; type Counter = { count: i32 | null; get: () => i32 };
+		const a: Counter & Named = { title: 'a', count: 1, get: function () { return this.count ?? 0; } };
+		const b: Counter & Named = { title: 'b', count: 5, get: a.get }; console.log(b.get()); b.count = null; console.log(b.get());
+	`, '5', '0'],
+	['a place in a union', `
+		type C = { kind: 'c'; r: i32; area: () => i32 }; type R = { kind: 'r'; r: i32; h: i32 | null; area: () => i32 };
+		const c: C = { kind: 'c', r: 2, area: function () { return this.r * 3; } };
+		const l: (C | R)[] = [{ kind: 'c', r: 5, area: c.area }, { kind: 'r', r: 1, h: 2, area: function () { return this.r + (this.h ?? 0); } }];
+		for (const s of l) console.log(s.area());
+	`, '15', '3'],
+]));
+
+test('a function that reads this refuses a second place with other types', () => {
+	for (const source of [
+		`interface P { v: i32; show: () => string }
+interface Q { v: i32 | null; show: () => string }
+const a: P = { v: 1, show: function () { return 'v=' + (this.v + 1); } };
+const mk = (show: () => string): P => ({ v: 5, show });
+const q: Q = mk(a.show);
+q.v = null;
+console.log(q.show());`,
+		`interface P { v: i32; show: () => string }
+interface Q { v: i32 | null; show: () => string }
+const a: P = { v: 1, show: function () { return 'v=' + (this.v + 1); } };
+const mk = (show: () => string): P => ({ v: 5, show });
+const m = new Map<string, Q>([['a', mk(a.show)]]);
+const q = m.get('a')!; q.v = null; console.log(q.show());`,
+		`interface P { v: i32; self: () => P }
+interface Q { v: i32 | null; self: () => P }
+const a: P = { v: 1, self: function () { return this; } };
+const mk = (self: () => P): P => ({ v: 5, self });
+const q: Q = mk(a.self); const back = q.self(); q.v = null; console.log(back.v + 1);`,
+		`interface P { v: f64; w: i32 | null; show: () => string }
+const a = { v: 1, show: function () { return 'v=' + (this.v + 1); } };
+const p: P = { v: 2.5, w: 5, show: a.show };
+console.log(p.show());`,
+		`interface Box<T> { v: T | null; show: () => string }
+function mk<T>(v: T, f: (v: T | null) => string, show: (() => string) | null): Box<T> {
+	const own: Box<T> = { v, show: function () { return f(this.v); } };
+	return { v, show: show ?? own.show };
+}
+const a = mk<f64>(1.5, v => 'f' + (v ?? 0), null);
+console.log(mk<i32>(5, v => 'i' + (v ?? 0), a.show).show());`,
+		`type N = { name: string }; type A = { v: i32 | null; get: () => i32 }; type B = { v: i32; get: () => i32 };
+const a: B & N = { name: 'a', v: 1, get: function () { return this.v + 1; } };
+const b: A & N = { name: 'b', v: null, get: a.get }; console.log(b.get());`,
+		`type C = { kind: 'c'; r: i32; area: () => i32 }; type R = { kind: 'r'; r: i32 | null; area: () => i32 };
+const c: C = { kind: 'c', r: 2, area: function () { return this.r * 3; } };
+const l: (C | R)[] = [{ kind: 'r', r: null, area: c.area }]; for (const s of l) console.log(s.area());`,
+	]) refuses(source, /invariant|not assignable/);
+	refuses(`interface A { name: string; level: i32; show: () => string }
+interface B { name: string; level: i32 | null; show: () => string }
+const a: A = { name: 'a', level: 8, show: function () { return this.name + (this.level + 1); } };
+const b: B = { name: 'b', level: null, show: a.show }; console.log(b.show());`, /level is mutable and invariant: a function of another record reads this\.level with another type/);
+});
+
 test('a value keeps the types that every name of it knows', t => compareAll(t, [
 	['inferred both null', `const s = [{ id: 1, value: 5, time: 10 }, { id: 2, value: null, time: null }]; s[1]!.value = 7; s[1]!.time = 3; for (const r of s) if (r.value !== null) console.log(r.value + 1); console.log(s[1]!.time);`, '6', '8', '3'],
 	['extra field', `const rows = [{ v: 1, w: 2 }, { v: null }]; rows[1]!.v = 5; console.log(rows.length, rows[1]!.v);`, '2 5'],

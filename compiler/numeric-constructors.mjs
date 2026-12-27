@@ -183,7 +183,7 @@ export function freshWidths(value, widths, tools, path = []) {
 	// and its type is fixed unless the literal decides it (`open`).
 	function slots(type, path, copied = false, open = false, source = undefined) {
 		type = checker.getNonNullableType(type);
-		const width = annotated(type);
+		const width = source && tools.fieldKind?.(source) || annotated(type);
 		if (width) return add(path, copied || open ? width : { held: width });
 		// { ...row } copies the number of a v: 0.5 | 2.5. The field of a script record holds an f64. The record in [row] keeps its type.
 		const own = source && copied && holdsFixed(type) && (tools.isScript?.(source) ? 'f64' : tools.shownKind?.(type));
@@ -221,9 +221,11 @@ export function freshWidths(value, widths, tools, path = []) {
 			if (follows?.(field.expression) === false) return true;
 			const later = new Set(value.properties.slice(i + 1).map(item => item.name?.text));
 			for (const item of checker.getTypeAtLocation(field.expression).getProperties())
-				if (!later.has(item.name)) slots(checker.getTypeOfSymbol(item), [...path, item.name], true, follows?.(field.expression), item);
+				if (!later.has(item.name)) slots(checker.getTypeOfSymbol(item), [...path, item.name], !tools.leaf, follows?.(field.expression), item);
 			return value.properties.slice(i + 1).every(item => !ts.isSpreadAssignment(item));
 		}
+		// A method stores no number.
+		if (tools.leaf && (ts.isMethodDeclaration(field) || ts.isAccessor(field))) return true;
 		return (ts.isPropertyAssignment(field) || ts.isShorthandPropertyAssignment(field)) &&
 			(ts.isIdentifier(field.name) || ts.isStringLiteral(field.name)) && next(field.initializer ?? field.name, field.name.text);
 	});
@@ -261,7 +263,8 @@ export function freshWidths(value, widths, tools, path = []) {
 	if (followed === false) return true;
 	// After a test for bigint, x: f64 | bigint gives no number type to a literal beside it.
 	if (checker.isTypeAssignableTo(type, checker.getNumberType())) {
-		if (path.length || tools.mixed) add(path, term(value));
+		const width = (path.length || tools.mixed) && term(value);
+		if (width) add(path, width), tools.leaf?.(JSON.stringify(path), value);
 		tools.note?.(JSON.stringify(path), value);
 	}
 	else if (type.flags & (ts.TypeFlags.Object | ts.TypeFlags.Union)) {

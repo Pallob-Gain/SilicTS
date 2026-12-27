@@ -92,6 +92,14 @@ the same body in several forms and compares the bytecode of the loops, and
 control `async-parity` of the board kit measures the forms on the device. Do not skip
 a pass because a function is async or has a handler.
 
+The ES3C28P confirms both rules (2026-12-27). A loop over bytes takes 39 cycles for each
+element in an ordinary function, 39 in an async one (945 before) and 43 after an `await`
+(929 before). An awaited method that changes a field takes 1,216 cycles without and 1,218
+with `try` (23,624 and 21,936 before). The pinned suites keep their level: 1.009 times
+the control over all 64 cases. All functions of the main suite and those of the Map,
+Set, class and JSON cases have the same instructions as before. 43 of the 60 fixed limits are met. `generator-for-of` moved from 15 to 16.8
+cycles with a limit of 16, which is one step of the clock.
+
 Two requests of the user from 2026-12-24 and 2026-12-25 belong to the same work. A
 label on a loop costs nothing (`tests/loop-labels.test.mjs`). A `typeof` test whose
 name or value stands in a variable that nothing changes reads one byte

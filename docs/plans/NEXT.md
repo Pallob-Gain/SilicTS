@@ -68,7 +68,8 @@ What is left:
 2. D7 is evaluated and stays off. Almost no copies are left for it to remove.
 3. Calls of ordinary functions. A call that writes a variable of its module or a field
    of an object without direct fields costs 1,250 to 1,520 cycles, because it makes a
-   managed frame. This is now the largest distance to C in ordinary code.
+   managed frame. On the board one such call takes 1,357 cycles, and one that returns a
+   record 4,109. This is now the largest distance to C in ordinary code.
 4. The fixed limit of 256 live Promises, reactions, callbacks, captured variables,
    suspended tasks and timers. The user wants memory to be the only limit. Nothing is
    reserved for the 256 places, but the runtime reads these lists from start to end:
@@ -109,6 +110,15 @@ None of these blocks a stage. Each is a task of its own.
   contains an `await` always gets a frame of its own, even on a path that never
   reaches the `await`. An `await` that really waits visits each register of its
   function, about 14 instructions for an empty one.
+- **Unsaved values in a loop with an `await`.** A value that the loop only keeps, such
+  as a start time, is saved when an `await` really waits. The flag for this occupies a
+  register in the loop, and LLVM can then keep two other values on the stack. This is
+  the reason for the six cycles that `async-steady-us` lost. The save can happen once
+  before the loop, or always on the path that waits, so the loop needs no flag.
+- **Position of code.** A change moves the functions behind it. The same instructions
+  then differ by up to 3 cycles in a small loop, as in the `map-has` and
+  `class-local-read` cases of the session of 2026-12-27. Aligned functions and loop heads
+  would make such cases repeatable, at a cost in flash that nobody has measured.
 - **Number types.** `[x, 300]` with `x: u8 | bigint` or `x: u8 | string` stores the
   300 as `u8`. The compiler warns (98102). These forms still need a written type, and
   each gives an error: `() => 0.1` in a `then` for a written `Promise<f64>`,
@@ -181,16 +191,23 @@ None of these blocks a stage. Each is a task of its own.
   `p: Promise<T>` refuses a Promise as its `T`, although nothing reads the result.
 - **Recursive interfaces.** Two generic interfaces that name each other with a growing
   type argument take the compiler a very long time. The version of 2026-12-23 has the
-  same fault.
+  same fault. Some types that grow in this way end with a stack overflow instead.
 - **Hidden fields.** Three forms can stop the program, also in the published version of
   2026-12-23. The record `{ v: 'q', get: a.get }` takes a function expression from `a`
   that reads a `this.v` of another type. So do `b.get = a.get`, `Object.assign` and
-  `{ ...a, v: 'q' }`, because TypeScript never compares the `this` of a function. A
+  `{ ...a, v: 'q' }`, because TypeScript never compares the `this` of a function. The
+  compiler compares it only if another field of the place is wider than its value. The
+  open forms are an inferred `i32` that a place holds as `f64`, and a field that the
+  place does not have. The checked load then stops the program. A
   check must still accept shared functions such as `{ x, y, sum: proto.sum }` and
   `{ ...proto, x, y }`. A spread copies a field that the type of the record hides, as
   in `const s: { a: i32 } = r; const y: { a: i32; w?: string } = { ...s }` when `r` has
   a number in `w`. A JavaScript module can store another type into a record of a typed
   module.
+- **Numbers beside functions.** In a list such as `[{ n: 1, run }, base]` the number of
+  `base` keeps its type, so another type in the list is an error. So are two functions
+  with different numbers as results, `[{ run: () => 1 }, { run: () => 0.5 }]`. Write
+  the type of `base` or of the list.
 - **Line ends of drivers.** The checksum of a driver reads the bytes of its files. Two
   checkouts with other line ends give one GUI program two different packages.
 - **Default exports.** `export default []` of a JavaScript module cannot be used in a

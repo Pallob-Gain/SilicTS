@@ -1,6 +1,6 @@
 // SilicTS proof that a list or record has no other name yet. Project license not selected.
 import ts from 'typescript';
-import { contextualType } from './contextual-types.mjs';
+import { chosenMember, contextualType } from './contextual-types.mjs';
 import { isAdded } from './numeric-constructors.mjs';
 import { FieldStores } from './field-stores.mjs';
 import { isProjected } from './numeric-constructors.mjs';
@@ -619,37 +619,51 @@ export class NewValues {
 		return ts.isPropertyAccessExpression(expression) && expression.name.text === 'stringify' && ts.isIdentifier(expression.expression) && expression.expression.text === 'JSON' && this.types.trustedIntrinsics.has(this.types.symbol(expression.expression));
 	}
 	/** Whether { ...b } or { f: b.f } can copy a function that reads its this from a record with other types. */
-	borrowsThis(literal) {
-		const { names, isTaken } = this.#lent();
-		if (!names.size) return false;
+	borrowsThis(literal) { return !this.#borrowed(literal); }
+	// The field that such a function reads with another type, for the error.
+	lentFields = new WeakMap();
+	// The fields that a copied function finds through the this of the new record, with the types of its
+	// place. There is no answer if the function knows other types.
+	#borrowed(literal) {
+		const { names, isTaken } = this.#lent(), found = new Map();
+		if (!names.size) return found;
 		const holdsCode = type => (type.isUnion() ? type.types : [type]).some(part => part.getCallSignatures().length > 0);
-		const target = contextualType(this.checker, literal), places = target ? this.types.parts(target).filter(part => part.flags & ts.TypeFlags.Object) : [];
+		// The constant kind of { kind: 'c', area: c.area } picks its type of a union.
+		const target = contextualType(this.checker, literal), places = target ? this.types.parts(chosenMember(this.checker, target, literal)).filter(part => part.isIntersection() || part.flags & ts.TypeFlags.Object) : [];
 		const shown = [...new Set([this.checker.getTypeAtLocation(literal), ...places].flatMap(type => type.getProperties().map(item => item.name)))].filter(name => names.has(name) || names.has(undefined));
 		// A copy of a B in the place of a B gives the function the types that it knows. The result of
 		// a callback for map() shows only the type of the literal, and its place comes later.
-		const isWritten = places.length === 1 && !!places[0].symbol?.declarations?.some(node => !ts.isObjectLiteralExpression(node) && !(ts.isTypeLiteralNode(node) && isAdded(node)));
+		const named = type => type.isIntersection() ? type.types.every(named) : !!type.symbol?.declarations?.some(node => !ts.isObjectLiteralExpression(node) && !(ts.isTypeLiteralNode(node) && isAdded(node)));
+		const isWritten = places.length === 1 && named(places[0]);
 		const isSame = (a, b) => ![[a, b], [b, a]].some(([from, to]) => this.types.assignable(from, to, new Set(['existing record'])));
+		const placeOf = name => isWritten ? this.types.property(this.types.type(places[0]), name)?.value : undefined;
 		const keeps = (source, name) => {
-			const own = isWritten && this.types.property(this.types.expression(source), name)?.value, place = own && this.types.property(this.types.type(places[0]), name)?.value;
-			return !!place && isSame(own, place);
+			const place = placeOf(name), own = place && this.types.property(this.types.expression(source), name)?.value;
+			return !!own && isSame(own, place);
 		};
 		// Each function that reads this.name shows the type that the place has as well. A function that
 		// hands on the whole this can read each field that the type of its this has.
-		const typeOf = (type, name) => { const field = this.checker.getPropertyOfType(type, name); return field && this.checker.getTypeOfSymbol(field); };
-		const isPlain = type => !!(type.flags & ts.TypeFlags.Object) && !this.checker.getIndexInfosOfType(type).length;
+		const isKnown = node => { const type = this.checker.getTypeAtLocation(node); return !!(type.flags & ts.TypeFlags.Object) && !this.checker.getIndexInfosOfType(type).length; };
+		// The T of a generic function is another type in each call.
+		const isFixed = (node, type) => !ts.findAncestor(node, item => item.typeParameters?.length) || arms(type).every(item => item.kind !== 'parameter' && this.#isPlain(item));
 		const fits = name => {
-			const place = isWritten && this.types.property(this.types.type(places[0]), name)?.value, whole = names.get(undefined) ?? [];
-			return !!place && whole.every(isPlain) && [...names.get(name) ?? [], ...whole.map(type => typeOf(type, name)).filter(Boolean)].every(type => type && isSame(this.types.type(type), place));
+			const place = placeOf(name), whole = names.get(undefined) ?? [];
+			if (!place || !whole.every(isKnown)) return false;
+			const reads = [...(names.get(name) ?? []).map(node => [node, this.types.expression(node.parent)]), ...whole.map(node => [node, this.types.property(this.types.expression(node), name)?.value]).filter(([, type]) => type)];
+			return reads.every(([node, type]) => type && isFixed(node, type) && isSame(type, place));
 		};
-		return literal.properties.some(item => {
-			if (ts.isMethodDeclaration(item) || ts.isAccessor(item)) return false;
+		for (const item of literal.properties) {
+			if (ts.isMethodDeclaration(item) || ts.isAccessor(item)) continue;
 			const value = ts.isSpreadAssignment(item) ? item.expression : ts.isPropertyAssignment(item) ? unwrap(item.initializer) : item.name;
-			if (ts.isFunctionExpression(value) || ts.isArrowFunction(value)) return false;
+			if (ts.isFunctionExpression(value) || ts.isArrowFunction(value)) continue;
 			const type = this.checker.getTypeAtLocation(value);
 			const isSpread = ts.isSpreadAssignment(item), source = isSpread ? value : ts.isPropertyAccessExpression(value) ? value.expression : undefined;
-			if (isSpread ? !type.getProperties().some(field => holdsCode(this.checker.getTypeOfSymbol(field))) : !isTaken || !holdsCode(type) || this.#isOwnFunction(value)) return false;
-			return shown.some(name => !fits(name) && (!source || !keeps(source, name)));
-		});
+			if (isSpread ? !type.getProperties().some(field => holdsCode(this.checker.getTypeOfSymbol(field))) : !isTaken || !holdsCode(type) || this.#isOwnFunction(value)) continue;
+			const other = shown.find(name => !fits(name) && (!source || !keeps(source, name)));
+			if (other !== undefined) return void this.lentFields.set(literal, other);
+			for (const name of shown) found.set(name, placeOf(name));
+		}
+		return found;
 	}
 	// Whether this name always stands for one function that reads no this of its own.
 	#isOwnFunction(value) {
@@ -671,8 +685,8 @@ export class NewValues {
 		read(body);
 		return found;
 	}
-	// The fields that a function outside of a class reads through its this, with their types, and whether
-	// the program takes such a function out of its record in another way than { ...record }.
+	// The fields that a function outside of a class reads through its this, with the places of these
+	// reads, and whether the program takes such a function out of its record in another way than { ...record }.
 	#lent() {
 		if (this.lent) return this.lent;
 		const names = new Map(), members = new Set(), lent = this.lent = { names, isTaken: false }, files = this.types.files.filter(file => !file.isDeclarationFile);
@@ -680,8 +694,8 @@ export class NewValues {
 			if ((ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) && node.body) {
 				const reads = this.#thisReads(node.body), { parent } = outer(node);
 				for (const node of reads) {
-					const name = ts.isPropertyAccessExpression(node.parent) ? node.parent.name.text : undefined, type = this.checker.getTypeAtLocation(node), field = name && this.checker.getPropertyOfType(type, name);
-					names.set(name, [...names.get(name) ?? [], name ? field && this.checker.getTypeOfSymbol(field) : type]);
+					const name = ts.isPropertyAccessExpression(node.parent) ? node.parent.name.text : undefined;
+					names.set(name, [...names.get(name) ?? [], node]);
 				}
 				if (reads.length && ts.isPropertyAssignment(parent) && (ts.isIdentifier(parent.name) || ts.isStringLiteral(parent.name))) members.add(parent.name.text);
 				else if (reads.length) lent.isTaken = true;
@@ -708,7 +722,7 @@ export class NewValues {
 		if (members.size && !lent.isTaken) files.forEach(take);
 		return lent;
 	}
-	// What the methods of a literal read through this.
+	// What the methods and the copied functions of a literal read through this.
 	#readsThis(literal, made) {
 		const found = [], visit = node => {
 			if (node.kind === ts.SyntaxKind.ThisKeyword) return void found.push(node);
@@ -716,12 +730,14 @@ export class NewValues {
 			if (ts.isMethodDeclaration(node) || ts.isAccessor(node)) return visit(node.name);
 			if (!ts.isFunctionDeclaration(node) && !ts.isFunctionExpression(node) && !ts.isClassLike(node)) ts.forEachChild(node, visit);
 		};
-		if (this.borrowsThis(literal)) return false;
+		const lent = this.#borrowed(literal);
+		if (!lent) return false;
 		for (const item of literal.properties) {
 			const fn = ts.isPropertyAssignment(item) ? unwrap(item.initializer) : item;
 			if (ts.isMethodDeclaration(fn) || ts.isGetAccessorDeclaration(fn) || ts.isFunctionExpression(fn)) ts.forEachChild(fn, visit);
 		}
-		return found.every(({ parent }) => made.place && made.at && !made.at.outer && ts.isPropertyAccessExpression(parent) && !!made.read.push({ at: made.at.path, path: [parent.name.text], type: this.types.expression(parent) }));
+		const reads = (name, type) => made.place && made.at && !made.at.outer && !!made.read.push({ at: made.at.path, path: [name], type });
+		return [...lent].every(([name, type]) => reads(name, type)) && found.every(({ parent }) => ts.isPropertyAccessExpression(parent) && reads(parent.name.text, this.types.expression(parent)));
 	}
 	// TypeScript shows no type of the place for the arguments of push(...items).
 	#rest(argument, call) {

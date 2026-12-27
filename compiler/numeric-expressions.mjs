@@ -603,7 +603,7 @@ export function machineExpressions(validator, declarations, options) {
 		if (assigns(node)) return slotWidth(node.left, checker.getNonNullableType(targetType(checker, node.left)), key, seen);
 		if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node))
 			// The numbers of [level] as (0.5 | 5)[] keep their type, although the T of wrap([level]) shows number[].
-			return ts.isConstTypeReference(node.type) || isProjected(node.type) ? from(node.expression) :
+			return ts.isConstTypeReference(node.type) || isProjected(node.type) ? isSlotNumber(node) ?? from(node.expression) :
 				noted(node.type) ?? (ts.isSatisfiesExpression(node) ? from(node.expression) : undefined);
 		const arms = alternatives(node);
 		if (arms[0] !== node) return same(arms.filter(arm => !(typeAt(arm).flags & ts.TypeFlags.Nullable)));
@@ -3197,6 +3197,11 @@ export function machineExpressions(validator, declarations, options) {
 				convert(node.expression, to);
 				return to;
 			}
+			// projectLiteral() gives a number the type of its slot in this way.
+			if (to && isSlotNumber(node)) {
+				convert(node.expression, to);
+				return to;
+			}
 			const from = expression(node.expression);
 			if (from && to && from !== to) report(node, 98024, 'Use an explicit conversion to change a numeric type.');
 			// The written type of a new literal has already converted its values.
@@ -4103,12 +4108,12 @@ export function machineExpressions(validator, declarations, options) {
 			(slot = ts.isPropertyAssignment(slot) ? slot.initializer : slot, alternatives(slot).some(isFresh))));
 	}
 	function projectLiteral(node, values, type, settles, promised, undeclared, onlyShown) {
-		const widths = new Map(settles ? [['[]', [settles]]] : []), names = new Map(), sources = [];
+		const widths = new Map(settles ? [['[]', [settles]]] : []), names = new Map(), sources = [], isDeclared = !undeclared && !onlyShown;
 		const shown = new Map(), note = (key, value) => shown.set(key, [...shown.get(key) ?? [], value]);
 		// The results of a method or of a function behind satisfies can have a written place.
 		const place = ts.isFunctionLike(node) && functionPlace(node);
 		const term = place && !isInferred(node) ? value => placeKind(value) ?? listTerm(value) : listTerm;
-		if (!values.every(value => freshWidths(value, widths, { checker, term, annotated, arrayElement, shownKind, isRounded, isScript: field => !!field?.valueDeclaration && js(field.valueDeclaration), sources, written: placeKind, note, mixed: onlyShown, isOnly: onlyShown }))) return false;
+		if (!values.every(value => freshWidths(value, widths, { checker, term, annotated, arrayElement, shownKind, isRounded, isScript: field => !!field?.valueDeclaration && js(field.valueDeclaration), sources, written: placeKind, note, mixed: onlyShown, isOnly: onlyShown }))) return isDeclared && declareNumbers(values, term);
 		// The slot that a test has narrowed in one arm has one type in all arms.
 		const texts = new Map(), declared = (key, width) => {
 			if (!texts.has(key)) texts.set(key, valuesText(shown.get(key) ?? [], width));
@@ -4117,12 +4122,34 @@ export function machineExpressions(validator, declarations, options) {
 		const tools = { checker, annotated, pointer, exact: true, literalWidth: settles && !hidesResult(node) ? undefined : joinedLiterals, declared, isDeclared: key => !!texts.get(key) };
 		let text = projectedArgument(type, widths, { ...tools, names });
 		if (texts.size) text = projectedArgument(type, widths, { ...tools, names });
+		if (isDeclared && !text && declareNumbers(values, term)) return true;
 		// Nothing changes if TypeScript already shows these widths.
 		if ((ts.isSatisfiesExpression(node) || onlyShown || [...widths.values()].every(items => items.every(item => (item.held ?? item) === 'f64'))) &&
 			text === projectedArgument(type, new Map(), { ...tools, names: new Map() })) return !!text;
 		if (onlyShown && (!texts.size || [...texts.values()].includes(undefined))) return false;
 		if (text) inferredLiterals.set(node, { sources, values, projection: { argumentsText: promised ? 'Promise<' + text + '>' : text, names, undeclared, isShown: texts.size > 0 && ![...texts.values()].includes(undefined) } });
 		return !!text;
+	}
+	// The f32 that declareNumbers() has given to this number.
+	function isSlotNumber(node) { return node.projected && !ts.isConstTypeReference(node.type) ? annotated(checker.getTypeFromTypeNode(node.type)) : undefined; }
+	// No text exists for the type of { step: 1, run }. The 1 and 0.5 of two such records in a list
+	// then get the type of their slot one by one.
+	function declareNumbers(values, term) {
+		const widths = new Map(), leaves = new Map(), leaf = (key, value) => leaves.set(key, [...leaves.get(key) ?? [], value]);
+		// TypeScript shows a number for the i32 of const base = { n: 1, run }.
+		const fieldKind = ({ declarations = [] }) => {
+			const kinds = new Set(declarations.map(item => ts.isPropertyAssignment(item) && !js(item) && numeric(typeAt(item.initializer)) ? expression(item.initializer) : undefined));
+			return kinds.size === 1 ? [...kinds][0] : undefined;
+		};
+		if (!values.every(value => freshWidths(value, widths, { checker, term, annotated, arrayElement, shownKind, isRounded, sources: [], written: placeKind, leaf, fieldKind }))) return false;
+		const mixed = [...widths].map(([key, items]) => ({ items, to: joinWidths(items, pointer), own: leaves.get(key) ?? [] })).filter(({ items }) => new Set(items.map(item => item.held ?? joinWidths([item], pointer))).size > 1);
+		if (!mixed.length) return false;
+		// An existing record and { n, run } cannot take another type here.
+		const lost = mixed.filter(({ items, to, own }) => items.some(item => item.held && item.held !== to) || own.some(item => ts.isShorthandPropertyAssignment(item.parent)));
+		for (const { own } of lost) disagree(own[0] ?? values[0], values[0], true);
+		if (!lost.length) for (const { to, own } of mixed) for (const node of own)
+			inferredLiterals.set(node, { sources: [], isSlot: true, projection: { argumentsText: to, names: new Map(), undeclared: true } });
+		return !lost.length;
 	}
 	// After level === 5 TypeScript shows a 5 for level: 0.5 | 5, but the value keeps
 	// its number type. These are all values that the declared types name.
@@ -4151,7 +4178,7 @@ export function machineExpressions(validator, declarations, options) {
 		// (ready ? [1, 2] : undefined)?.at(0) can still receive undefined.
 		// h(3, ...[4] as const) shows a 4, which names no storage in a program that also writes 4.0.
 		const own = ts.skipParentheses(node), isConstant = ts.isAsExpression(own) && ts.isConstTypeReference(own.type);
-		if (!isConstant && alternatives(node).some(isFresh)) projectLiteral(node, [node], checker.getTypeAtLocation(node), undefined, undefined, true);
+		if (!isConstant && alternatives(node).some(isFresh)) projectLiteral(node, [node], checker.getTypeAtLocation(node), undefined, undefined, true) || declareNumbers([node], listTerm);
 		else if (alternatives(constValue(node)).some(isFresh)) projectLiteral(node, [node], checker.getTypeAtLocation(node), undefined, undefined, true, true);
 	}
 	// [1, 2] satisfies f64[] and list = [1, 2] name the slots of the new literal,
@@ -4314,8 +4341,9 @@ export function machineExpressions(validator, declarations, options) {
 		const inputs = new Set(), waiting = [...found].filter(([node, projection]) => projection.declaration && /\bf64\b/.test(projection.argumentsText) &&
 			!options.isSettled(node, projection) && reaches([node.expression, ...node.arguments ?? []], open, inputs));
 		for (const [node] of waiting) found.delete(node);
+		// twice() { return this.n; } gets the type of its result only after the n beside it has its type.
 		// The last pass ends a cycle of literals that wait for each other.
-		for (const ready of [literal => !literal.sources.length, literal => !waits(literal), () => true]) {
+		for (const ready of [literal => literal.isSlot, literal => !literal.sources.length, literal => !waits(literal), () => true]) {
 			if ([...found].some(item => !options.isSettled(...item))) return;
 			for (const [node, literal] of inferredLiterals) if (ready(literal)) found.set(node, literal.projection);
 			awaitReceivers(found);

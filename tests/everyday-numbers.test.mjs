@@ -251,6 +251,32 @@ test('a generic async function hands on the value that it awaits', t => compareA
 	['last of several', `async function seq<T>(l: (() => Promise<T>)[]): Promise<T | null> { let last: T | null = null; for (const f of l) last = await f(); return last; } console.log(await seq([async () => 1, async () => 2]));`, '2'],
 ]));
 
+test('records with functions store a whole number beside a fraction', t => compareAll(t, [
+	['arrows', `for (const r of [{ step: 1, run: () => 'a' }, { step: 0.25, run: () => 'b' }]) console.log(r.step / 2, r.run());`, '0.5 a', '0.125 b'],
+	['constant list', `const run = () => 'x'; const rows = [{ n: -1, run }, { n: -2.5, run }, { n: +3, run }, { n: (4), run }]; rows[0].n -= 1; rows[2].n++; for (const r of rows) console.log(r.n / 8, r.run());`, '-0.25 x', '-0.3125 x', '0.5 x', '0.5 x'],
+	['methods', `const rows = [{ n: 1, half() { return this.n / 2; } }, { n: 0.5, half() { return this.n / 4; } }]; for (const r of rows) console.log(r.half());`, '0.5', '0.125'],
+	['two results of a function', `function mk(b: boolean) { return b ? { n: 1, twice() { return this.n * 2; } } : { n: 2.5, twice() { return this.n * 3; } }; } console.log(mk(true).twice(), mk(false).twice());`, '2 7.5'],
+	['async result', `async function make() { return [{ step: 1, run: () => 'a' }, { step: 0.25, run: () => 'b' }]; } for (const r of await make()) console.log(r.step / 2, r.run());`, '0.5 a', '0.125 b'],
+	['field of a class', `class Menu { items = [{ step: 1, run: () => 'a' }, { step: 0.25, run: () => 'b' }]; total(): f64 { let t = 0.0; for (const i of this.items) t += i.step; return t; } } console.log(new Menu().total());`, '1.25'],
+	['nested records', `const run = () => 'x'; const rows = [{ p: { q: 1, w: [1, 2] }, run }, { p: { q: 2.5, w: [0.5] }, run }]; for (const r of rows) console.log(r.p.q / 2, r.p.w[0] / 2);`, '0.5 0.5', '1.25 0.25'],
+	['null beside numbers', `const run = () => 'x'; const rows = [{ n: 1, run }, { n: null, run }, { n: 2.5, run }]; for (const r of rows) console.log(r.n === null ? 'none' : r.n / 2);`, '0.5', 'none', '1.25'],
+	['calculated numbers', `let k = 3; const run = () => 'x'; const rows = [{ n: k + 1, run }, { n: k / 2.0, run }, { n: Math.max(k, 9), run }]; for (const r of rows) console.log(r.n / 8);`, '0.5', '0.1875', '1.125'],
+	['a condition', `const on = [1].length === 1; const f = () => 'x'; const r = on ? { n: 1, f } : { n: 0.5, f }; console.log(r.n / 4);`, '0.25'],
+	['a list without a name', `const i = [1].length; const rows = (): string => [{ step: 1, run: () => 'a' }, { step: 0.25, run: () => 'b' }].map(r => '' + r.step / 2)[i]; console.log(rows(), [{ step: 1, run: () => 'a' }, { step: 0.25, run: () => 'b' }][i].step / 2);`, '0.125 0.125'],
+	['an existing list', `const f = (): i32 => 1; const a: { n: f32; f: () => i32 }[] = [{ n: 1.5, f }]; const b = [{ n: 2.5, f }]; for (const r of [...a, ...b, { n: 3, f }]) console.log(r.n / 2);`, '0.75', '1.25', '1.5'],
+	['large integers', `const big: i64 = 5000000000; const rows = [{ n: 1, twice() { return this.n * 2; } }, { n: big, twice() { return this.n * 3; } }]; for (const r of rows) console.log(r.twice());`, '2', '15000000000'],
+]));
+
+test('an existing record with a function never changes its number type', () => {
+	for (const source of [
+		`const f = (): i32 => 1; const a: { n: i32; f: () => i32 }[] = [{ n: 1, f }]; const all = [...a, { n: 3.5, f }]; for (const r of all) console.log(r.n / 2);`,
+		`const f = (): i32 => 1; const a = [{ n: 1, f }]; const all = [...a, { n: 3.5, f }]; for (const r of all) console.log(r.n / 2);`,
+		`const f = (): i32 => 1; const base = { n: 1, f }; const rows = [base, { n: 2.5, f }]; for (const r of rows) console.log(r.n / 2);`,
+		`const f = (): i32 => 1; const base = { n: 1, f }; const rows = [{ ...base, n: 2.5 }, { ...base }]; for (const r of rows) console.log(r.n / 2);`,
+		`const n: i32 = 4; const run = () => 'x'; const rows = [{ n, run }, { n: 2.5, run }]; for (const r of rows) console.log(r.n / 8, r.run());`,
+	]) assert.throws(() => compileSource(source), /The alternatives store different numeric types/, source);
+});
+
 test('an awaited value that can be a Promise keeps its own type', () => {
 	for (const source of [
 		`async function g<T>(x: T): Promise<T[]> { const v = await x; return [v]; } g(Promise.resolve(5)).then(l => console.log(l.length));`,
