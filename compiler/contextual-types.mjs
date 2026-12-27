@@ -36,13 +36,19 @@ export function contextualType(checker, node) {
 /** The one member of { k: 'a'; n: i32 } | { k: 'b'; s: string } that a new record can be. */
 export function chosenMember(checker, type, literal) {
 	const nameOf = ({ name }) => name && (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) ? name.text : undefined;
-	if (!type.isUnion() || literal.properties.some(item => nameOf(item) === undefined)) return type;
-	const found = type.types.filter(part => part.flags & ts.TypeFlags.Object && literal.properties.every(item => {
-		const field = checker.getPropertyOfType(part, nameOf(item)), slot = field && checker.getTypeOfSymbol(field);
-		if (!slot || !(ts.isPropertyAssignment(item) || ts.isShorthandPropertyAssignment(item))) return !!slot;
-		// Only a constant selects a member. Another value is checked later.
-		const value = checker.getTypeAtLocation(item.initializer ?? item.name);
-		return !(value.flags & ts.TypeFlags.Literal) || checker.isTypeAssignableTo(value, slot);
+	if (!type.isUnion() || literal.properties.some(item => !ts.isSpreadAssignment(item) && nameOf(item) === undefined)) return type;
+	// Only a constant selects a member. Another value is checked later. The { ...a } of a circle a brings its kind.
+	const values = new Map();
+	for (const item of literal.properties) {
+		if (ts.isSpreadAssignment(item)) {
+			const source = checker.getTypeAtLocation(item.expression);
+			if (source.isUnion()) return type;
+			for (const field of source.getProperties()) values.set(field.name, field.flags & ts.SymbolFlags.Optional ? undefined : checker.getTypeOfSymbol(field));
+		} else values.set(nameOf(item), ts.isPropertyAssignment(item) || ts.isShorthandPropertyAssignment(item) ? checker.getTypeAtLocation(item.initializer ?? item.name) : undefined);
+	}
+	const found = type.types.filter(part => (part.flags & ts.TypeFlags.Object || part.isIntersection()) && [...values].every(([name, value]) => {
+		const field = checker.getPropertyOfType(part, name), slot = field && checker.getTypeOfSymbol(field);
+		return !!slot && (!value || !(value.flags & ts.TypeFlags.Literal) || checker.isTypeAssignableTo(value, slot));
 	}));
 	return found.length === 1 ? found[0] : type;
 }

@@ -272,8 +272,10 @@ test('a new literal has the declared type of a container beside it', t => compar
 	add(\`\${named.get('a')!.x / 2} \${named.get('b')!.x}\`);
 	const read = (options: { size: f64, area?: { x: f32, y: i64 }[] }) => { const { size, area = [{ x: 5, y: 5 }] } = options; return area[0]!.x / 2 + size; };
 	add(String(read({ size: 0.25 })));
+	const object: { x: f64, f: () => int } = { x: 1, f: () => 1 }, other = !yes ? object : { x: 5, f: () => 2 };
+	add(\`\${other.x / 2} \${other.f()}\`);
 	console.log(out.join('|'));
-`, ['1.5 2.5 2 2.5 2.5|0.5 0.5|1.5 2.5,3.75|2.5 |2.5 2.5 2|2.5 1.5 0.5|2 1|2.75'], () => {}));
+`, ['1.5 2.5 2 2.5 2.5|0.5 0.5|1.5 2.5,3.75|2.5 |2.5 2.5 2|2.5 1.5 0.5|2 1|2.75|2.5 2'], () => {}));
 
 test('a new literal takes the small integer type of its alternative', t => compareTyped(t, ['u8', 'i8', 'u16', 'i16'].map(kind => `{
 	const options: { list: ${kind}[], size?: { x: ${kind}, y: ${kind} } } = { list: [7] };
@@ -289,7 +291,6 @@ test('a literal that cannot join the container beside it is a compile error', ()
 	const start = 'let n: int = 300; let big: i64 = 5; const yes = n > 1; const bytes: u8[] = [1], half: { x: int, f?: () => int } = { x: 1 };';
 	for (const use of ['const l = yes ? bytes : [n]; console.log(String(l[0]!));', 'const l = [bytes, [300]]; console.log(String(l[1]![0]!));',
 		'const l = [half, { x: 0.5 }]; console.log(String(l[1]!.x));', 'const l = yes ? half : { x: big }; console.log(String(l.x));',
-		'const o: { x: f64, f: () => int } = { x: 1, f: () => 1 }; const l = yes ? o : { x: 5, f: () => 2 }; console.log(String(l.x));',
 		'class P { x: f64 = 1; } const l = yes ? new P() : { x: 5 }; console.log(String(l.x));'])
 		assert.throws(() => compileSource(start + use, { fileName: 'main.ts' }), /The alternatives store different numeric types/, use);
 	compileSource(start + 'const l: { x: int }[] = [half, { x: big }]; console.log(String(l[1]!.x));', { fileName: 'main.ts' });

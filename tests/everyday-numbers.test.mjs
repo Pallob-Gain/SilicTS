@@ -267,14 +267,18 @@ test('records with functions store a whole number beside a fraction', t => compa
 	['large integers', `const big: i64 = 5000000000; const rows = [{ n: 1, twice() { return this.n * 2; } }, { n: big, twice() { return this.n * 3; } }]; for (const r of rows) console.log(r.twice());`, '2', '15000000000'],
 ]));
 
-test('an existing record with a function never changes its number type', () => {
+test('an existing record with a function never changes its number type', t => {
 	for (const source of [
 		`const f = (): i32 => 1; const a: { n: i32; f: () => i32 }[] = [{ n: 1, f }]; const all = [...a, { n: 3.5, f }]; for (const r of all) console.log(r.n / 2);`,
-		`const f = (): i32 => 1; const a = [{ n: 1, f }]; const all = [...a, { n: 3.5, f }]; for (const r of all) console.log(r.n / 2);`,
-		`const f = (): i32 => 1; const base = { n: 1, f }; const rows = [base, { n: 2.5, f }]; for (const r of rows) console.log(r.n / 2);`,
-		`const f = (): i32 => 1; const base = { n: 1, f }; const rows = [{ ...base, n: 2.5 }, { ...base }]; for (const r of rows) console.log(r.n / 2);`,
-		`const n: i32 = 4; const run = () => 'x'; const rows = [{ n, run }, { n: 2.5, run }]; for (const r of rows) console.log(r.n / 8, r.run());`,
+		`const l = [{ n: 1, run: () => 'a' }]; const r = l.at(5) ?? { n: 0.5, run: () => 'b' }; console.log(r.n / 2);`,
 	]) assert.throws(() => compileSource(source), /The alternatives store different numeric types/, source);
+	assert.throws(() => compileSource(`function draw(o = { size: 1, color: () => 'red' }) { return o.size; } console.log(draw({ size: 0.5, color: () => 'blue' }));`), /A floating argument needs an explicit type on this integer default parameter/);
+	return compareAll(t, [
+		['a list', `const f = (): i32 => 1; const a = [{ n: 1, f }]; const all = [...a, { n: 3.5, f }]; for (const r of all) console.log(r.n);`, '1', '3.5'],
+		['a record', `const f = (): i32 => 1; const base = { n: 1, f }; const rows = [base, { n: 2.5, f }]; for (const r of rows) console.log(r.n); console.log(base.n / 2);`, '1', '2.5', '0'],
+		['a copy', `const f = (): i32 => 1; const base = { n: 1, f }; const rows = [{ ...base, n: 2.5 }, { ...base }]; for (const r of rows) console.log(r.n);`, '2.5', '1'],
+		['the short form', `const n: i32 = 4; const run = () => 'x'; const rows = [{ n, run }, { n: 2.5, run }]; for (const r of rows) console.log(r.n, r.run());`, '4 x', '2.5 x'],
+	]);
 });
 
 test('an awaited value that can be a Promise keeps its own type', () => {

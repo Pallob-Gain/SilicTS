@@ -167,7 +167,7 @@ export function openValue(node) {
 // follows(item) is true for a container whose own type is still open, and false
 // for a value that says nothing yet.
 export function freshWidths(value, widths, tools, path = []) {
-	const { checker, term, annotated, sources, follows } = tools;
+	const { checker, term, annotated, sources, follows } = tools, given = value;
 	value = openValue(value);
 	while (ts.isAsExpression(value) && ts.isConstTypeReference(value.type) || ts.isNonNullExpression(value)) value = openValue(value.expression);
 	// [1, 2] satisfies f64[] and the target of list = [1, 2] name the slots of the literal.
@@ -183,7 +183,10 @@ export function freshWidths(value, widths, tools, path = []) {
 	// and its type is fixed unless the literal decides it (`open`).
 	function slots(type, path, copied = false, open = false, source = undefined) {
 		type = checker.getNonNullableType(type);
-		const width = source && tools.fieldKind?.(source) || annotated(type);
+		const kind = source && tools.fieldKind?.(source);
+		// The number[] of const base = { l: [1], run } does not name the i32 of its elements.
+		if (!kind && tools.unknown && type.flags & ts.TypeFlags.Number) return tools.unknown(JSON.stringify(path));
+		const width = kind || annotated(type);
 		if (width) return add(path, copied || open ? width : { held: width });
 		// { ...row } copies the number of a v: 0.5 | 2.5. The field of a script record holds an f64. The record in [row] keeps its type.
 		const own = source && copied && holdsFixed(type) && (tools.isScript?.(source) ? 'f64' : tools.shownKind?.(type));
@@ -191,12 +194,15 @@ export function freshWidths(value, widths, tools, path = []) {
 			add(path, own);
 			if (isPlain(type)) return;
 		}
-		if (seen.has(type) || path.length > 32 || type.aliasSymbol) return;
+		// interface Path { start: f64 } names the f64 beside the new { start: 3 }.
+		const isNamed = tools.unknown && !type.isUnion() && (type.aliasSymbol || type.symbol?.flags & ts.SymbolFlags.Interface) && !type.symbol?.declarations?.some(item => item.getSourceFile().isDeclarationFile);
+		if (isNamed && !tools.unfolds()) return tools.unknown(JSON.stringify(path));
+		if (seen.has(type) || path.length > 32 || type.aliasSymbol && !isNamed) return;
 		seen.add(type);
 		if (type.isUnion()) for (const item of type.types) slots(item, path, copied, open);
 		else if (checker.isArrayType(type)) slots(checker.getTypeArguments(type)[0], [...path, '*'], false, open);
 		else if (checker.isTupleType(type)) checker.getTypeArguments(type).forEach((item, i) => slots(item, [...path, i], false, open));
-		else if (type.symbol?.flags & (ts.SymbolFlags.ObjectLiteral | ts.SymbolFlags.TypeLiteral))
+		else if (isNamed || type.symbol?.flags & (ts.SymbolFlags.ObjectLiteral | ts.SymbolFlags.TypeLiteral))
 			for (const field of type.getProperties()) slots(checker.getTypeOfSymbol(field), [...path, field.name], false, open, field);
 		seen.delete(type);
 	}
@@ -264,7 +270,8 @@ export function freshWidths(value, widths, tools, path = []) {
 	// After a test for bigint, x: f64 | bigint gives no number type to a literal beside it.
 	if (checker.isTypeAssignableTo(type, checker.getNumberType())) {
 		const width = (path.length || tools.mixed) && term(value);
-		if (width) add(path, width), tools.leaf?.(JSON.stringify(path), value);
+		if (width) add(path, width), tools.leaf?.(JSON.stringify(path), given);
+		if (typeof width === 'string') tools.reads?.push(value);
 		tools.note?.(JSON.stringify(path), value);
 	}
 	else if (type.flags & (ts.TypeFlags.Object | ts.TypeFlags.Union)) {

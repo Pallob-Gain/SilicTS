@@ -362,7 +362,9 @@ export class SoundTypes {
 		// A record with a function has no written machine types, so TypeScript shows only number for the 0 of a { hits: 0, run }.
 		if (declaration && (ts.isPropertyAssignment(declaration) || ts.isShorthandPropertyAssignment(declaration)) && value.kind === 'number') {
 			const source = ts.isPropertyAssignment(declaration) ? declaration.initializer : this.checker.getShorthandAssignmentValueSymbol(declaration)?.valueDeclaration;
-			const storage = source && (this.machine?.kinds.get(source) ?? this.machine?.bindings.get(source));
+			// The record in rows.map(i => ({ n: i * 2, run })) stores the f64 that TypeScript shows for its slot.
+			const step = source && this.machine?.conversions?.get(ts.isPropertyAssignment(declaration) ? source : declaration.name), converted = step && !step.mode && !step.writeBack ? step.to : undefined;
+			const storage = source && (converted ?? this.machine?.kinds.get(source) ?? this.machine?.bindings.get(source));
 			if (storage && value.literal !== undefined) value = { ...value, storage };
 			else if (storage && storage !== 'f64' && !ts.isInJSFile(declaration)) value = this.stored(value, storage);
 		}
@@ -976,7 +978,8 @@ export class SoundTypes {
 			if (intrinsic?.kind === 'object-assign') { const target=this.expression(node.arguments[0],bindings,seen),fields=new Map();for(const argument of node.arguments){const value=this.expression(argument,bindings,seen);for(const symbol of value.type?.getProperties() ?? []){const field=this.property(value,symbol.name,argument);if(field)fields.set(symbol.name,field);}for(const [name,field]of value.fields ?? [])fields.set(name,field);}result={...checked,fields,nativeOrigin:target.nativeOrigin ?? null,fresh:target.fresh}; }
 			else if (intrinsic?.kind === 'number-conversion') result = { ...checked, kind: 'number' };
 			else if (intrinsic?.kind === 'promise-resolve' && node.arguments[0]) {
-				const input = this.expression(node.arguments[0], bindings, seen);
+				// Promise.resolve<Lamp>({ level: 1 }) delivers a Lamp, whose level can also store a null.
+				const input = node.typeArguments?.length ? this.type(this.checker.getTypeFromTypeNode(node.typeArguments[0]), bindings) : this.expression(node.arguments[0], bindings, seen);
 				result = { ...checked, args: [this.isPromise(input) ? input.args[0] : input] };
 			}
 			// The fixed-length SDK state tuple is expanded by TypeScript. Its

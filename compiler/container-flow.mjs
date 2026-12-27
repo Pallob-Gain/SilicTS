@@ -75,6 +75,8 @@ class Site {
 	}
 	get element() { return this.child('[]'); }
 	get result() { return this.child('()'); }
+	/** The records that a function can get as its own this. */
+	get receiver() { return this.child('(this'); }
 	argument(index) { return this.child(`(${index}`); }
 	member(name) { return this.child(`.${name}`); }
 	setGeneral() { this.find().general = true; }
@@ -127,7 +129,7 @@ function join(first, second) {
  */
 export function containerFlow(compiler) {
 	const { checker, graph } = compiler;
-	const values = new Map(), names = new Map(), functions = new Map(), classes = new Map(), roots = new Set();
+	const values = new Map(), names = new Map(), functions = new Map(), classes = new Map(), roots = new Set(), calls = [];
 	let failed = false;
 
 	const typeOf = node => checker.getTypeAtLocation(node);
@@ -228,7 +230,7 @@ export function containerFlow(compiler) {
 			if (ts.isFunctionLike(at)) {
 				if (ts.isClassLike(at.parent)) return isStatic(at) ? classSite(at.parent) : classSite(at.parent).member('prototype');
 				if (ts.isObjectLiteralExpression(at.parent)) return value(at.parent);
-				return opened();
+				return ts.isFunctionExpression(at) || ts.isFunctionDeclaration(at) ? functionSite(at).receiver : opened();
 			}
 		}
 		return opened();
@@ -533,7 +535,9 @@ export function containerFlow(compiler) {
 			target = base ? classSite(base).child('new') : opened();
 		} else {
 			target = value(node.expression) ?? opened();
+			const access = unwrap(node.expression), isMember = ts.isPropertyAccessExpression(access) || ts.isElementAccessExpression(access);
 			if (ts.isNewExpression(node)) target = target.child('new');
+			else if (isMember && value(access.expression)) calls.push([target, value(access.expression)]);
 		}
 		value(node);
 		for (const [index, arg] of args.entries()) {
@@ -730,6 +734,16 @@ export function containerFlow(compiler) {
 	}
 	for (const file of graph.files) visit(file);
 	if (failed) return;
+	// { pos, get: function () { return this.pos; } } reads the record of the call, also in a copy of the function.
+	for (let isDone = false; !isDone;) {
+		isDone = true;
+		for (const [target, record] of calls) {
+			const receiver = target.find().children?.get('(this');
+			if (!receiver || receiver.find() === record.find()) continue;
+			join(receiver, record);
+			isDone = false;
+		}
+	}
 	const sites = new Set();
 	const pending = [...roots];
 	for (const root of pending) {

@@ -194,20 +194,28 @@ None of these blocks a stage. Each is a task of its own.
   same fault. Some types that grow in this way end with a stack overflow instead.
 - **Hidden fields.** Three forms can stop the program, also in the published version of
   2026-12-23. The record `{ v: 'q', get: a.get }` takes a function expression from `a`
-  that reads a `this.v` of another type. So do `b.get = a.get`, `Object.assign` and
-  `{ ...a, v: 'q' }`, because TypeScript never compares the `this` of a function. The
-  compiler compares it only if another field of the place is wider than its value. The
-  open forms are an inferred `i32` that a place holds as `f64`, and a field that the
-  place does not have. The checked load then stops the program. A
+  that reads a `this.v` of another type. TypeScript never compares the `this` of a
+  function. The compiler compares it when a value of the record gets another type from its
+  place. These forms are open: a record without a written type, a value that already has
+  the type of the place (`v: i32` for the function and `v: f64` for the place), a field
+  that the place does not have, a class field, `b.get = a.get` and `Object.assign`. The
+  checked load then stops the program. A
   check must still accept shared functions such as `{ x, y, sum: proto.sum }` and
   `{ ...proto, x, y }`. A spread copies a field that the type of the record hides, as
   in `const s: { a: i32 } = r; const y: { a: i32; w?: string } = { ...s }` when `r` has
   a number in `w`. A JavaScript module can store another type into a record of a typed
   module.
-- **Numbers beside functions.** In a list such as `[{ n: 1, run }, base]` the number of
-  `base` keeps its type, so another type in the list is an error. So are two functions
-  with different numbers as results, `[{ run: () => 1 }, { run: () => 0.5 }]`. Write
-  the type of `base` or of the list.
+- **Numbers beside functions.** In a list such as `[{ n: 0.5, run }, base]` the number of
+  `base` keeps its type. If that is an `i32`, the program prints both numbers, but a
+  calculation such as `r.n * 2` stops it, also in the version of 2026-12-23. An error of
+  the compiler at such a read would be better. Two functions with different numbers as
+  results, `[{ run: () => 1 }, { run: () => 0.5 }]`, are an error. Write the type of
+  `base` or of the list. Class instances, tuples with a spread, two spreads in one
+  record and computed names can mix the types in the same way.
+- **Copied functions.** The check of `this` compares names in the whole program. Two
+  record types that have nothing to do with each other, both with a function `show` that
+  reads a `this.v` of another type, can make a correct copy an error. Write the function
+  in the new record, or use another name.
 - **Line ends of drivers.** The checksum of a driver reads the bytes of its files. Two
   checkouts with other line ends give one GUI program two different packages.
 - **Default exports.** `export default []` of a JavaScript module cannot be used in a

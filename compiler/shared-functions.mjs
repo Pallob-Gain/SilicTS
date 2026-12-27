@@ -1,0 +1,318 @@
+// SilicTS flow of the functions that read a this of their own. Project license not selected.
+import ts from 'typescript';
+
+const Kind = ts.SyntaxKind;
+const isWrapper = node => ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node);
+const unwrap = node => { while (isWrapper(node)) node = node.expression; return node; };
+const textOf = node => node && (ts.isIdentifier(node) || ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)) ? node.text : undefined;
+const parts = type => type.isUnion() ? type.types : [type];
+const isKey = node => ts.isStringLiteralLike(node) || ts.isNumericLiteral(node);
+const logicalStores = new Set([Kind.QuestionQuestionEqualsToken, Kind.BarBarEqualsToken, Kind.AmpersandAmpersandEqualsToken]);
+// Nothing keeps the function that these test, call or drop.
+const isUsedHere = parent => [ts.isExpressionStatement, ts.isIfStatement, ts.isIterationStatement, ts.isPrefixUnaryExpression, ts.isTypeOfExpression, ts.isVoidExpression, ts.isSwitchStatement, ts.isCaseClause, ts.isPropertyAccessExpression, ts.isElementAccessExpression, ts.isTemplateSpan, ts.isBinaryExpression].some(test => test(parent, false));
+
+/**
+ * const b = { level: 2, describe: a.describe } gives b a function that reads its
+ * level with the type that the field has in a. This class follows each such
+ * function through the names of the program. A property counts by its name
+ * alone. A list, a Map, a Promise or an unknown call can hand it to every place
+ * of a fitting type that gets its value from there (isOpen, #elsewhere).
+ */
+export class SharedFunctions {
+	#all;
+	#index;
+	#open;
+	constructor(types) { this.types = types; this.checker = types.checker; }
+	/** The functions that this expression can hand on. */
+	at(node) { return this.#functions().filter(fn => fn.nodes.has(node) || fn.isOpen && this.#elsewhere().nodes.has(node) && this.#accepts(this.checker.getTypeAtLocation(node), fn)); }
+	/** The function that this expression always is, as in const { show } = own; show. A generic function runs again with another T, but not in between. */
+	only(node, level = 0) {
+		node = unwrap(node);
+		if (level > 8) return;
+		if (ts.isFunctionExpression(node) || ts.isArrowFunction(node)) return { node };
+		if (ts.isPropertyAccessExpression(node)) return this.#field(node.expression, node.name.text, level);
+		const declaration = ts.isIdentifier(node) && this.types.symbol(node)?.valueDeclaration;
+		if (!declaration) return;
+		if (ts.isFunctionDeclaration(declaration)) return declaration.body && { node: declaration };
+		if (ts.isVariableDeclaration(declaration)) return this.#constant(declaration) && this.only(declaration.initializer, level + 1);
+		if (ts.isBindingElement(declaration) && !declaration.initializer && !declaration.dotDotDotToken && ts.isObjectBindingPattern(declaration.parent) && ts.isVariableDeclaration(declaration.parent.parent) && this.#constant(declaration.parent.parent)) return this.#field(declaration.parent.parent.initializer, textOf(declaration.propertyName ?? declaration.name), level);
+	}
+	#constant(node) { return !!node.initializer && !!(ts.getCombinedNodeFlags(node) & ts.NodeFlags.Const); }
+	// The function that a new record gets for this field and keeps.
+	#field(record, name, level) {
+		record = unwrap(record);
+		for (let i = 0; i < 8 && ts.isIdentifier(record); i++) {
+			const declaration = this.types.symbol(record)?.valueDeclaration;
+			if (!declaration || !ts.isVariableDeclaration(declaration) || !this.#constant(declaration)) return;
+			record = unwrap(declaration.initializer);
+		}
+		if (name === undefined || !ts.isObjectLiteralExpression(record) || this.types.newValues.stores.any(name)) return;
+		const items = record.properties.filter(item => ts.isSpreadAssignment(item) || textOf(item.name) === undefined || textOf(item.name) === name), last = items.at(-1);
+		if (last && textOf(last.name) === name) return ts.isPropertyAssignment(last) ? this.only(last.initializer, level + 1) : ts.isShorthandPropertyAssignment(last) ? this.only(last.name, level + 1) : undefined;
+	}
+	/** The functions that { ...node } can copy. */
+	inside(node) { return this.#functions().filter(fn => this.#holds(node, fn)); }
+	/** What the program does with this function, if it reads its this. */
+	of(node) { return this.#functions().find(fn => fn.node === node); }
+	/** Whether another record can get this function. */
+	isShared(fn) { return fn.isShared ||= fn.isOpen || this.#indexed().copies.some(node => this.#holds(node, fn)); }
+	/** The fields that a function reads through its this, with the types that it knows. A field without a known type has none. */
+	reads(fn, isOnly = false) {
+		const key = isOnly ? 'ownReads' : 'reads';
+		if (fn[key]) return fn[key];
+		const reads = fn[key] = new Map(), isGeneric = !isOnly && !!ts.findAncestor(fn.node, node => node.typeParameters?.length);
+		const add = (owner, name) => {
+			const field = this.types.property(this.types.type(owner), name), symbol = this.checker.getPropertyOfType(owner, name);
+			const isKnown = field && symbol && !(isGeneric && this.#isOpenType(this.checker.getTypeOfSymbol(symbol)));
+			reads.set(name, [...reads.get(name) ?? [], isKnown ? field.optional ? this.types.union([field.value, { kind: 'undefined' }]) : field.value : undefined]);
+		};
+		for (const node of fn.places) {
+			const owner = this.checker.getTypeAtLocation(node), name = ts.isPropertyAccessExpression(node.parent) ? node.parent.name.text : undefined;
+			if (name !== undefined) add(owner, name);
+			// self() { return this; } can read each field, also one that a dictionary does not name.
+			else if (!(owner.flags & ts.TypeFlags.Object) || this.checker.getIndexInfosOfType(owner).length) reads.isOpen = true;
+			else for (const field of owner.getProperties()) add(owner, field.name);
+		}
+		return reads;
+	}
+	#holds(node, fn) {
+		return this.checker.getNonNullableType(this.checker.getTypeAtLocation(node)).getProperties().some(field => {
+			if (!fn.names.has(field.name) && !(fn.isOpen && this.#elsewhere().names.has(field.name))) return false;
+			const type = this.checker.getTypeOfSymbol(field);
+			return fn.names.has(field.name) ? this.#isCode(type) : this.#accepts(type, fn);
+		});
+	}
+	#functions() {
+		if (this.#all) return this.#all;
+		const all = this.#all = [], find = node => {
+			if ((ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) && node.body) {
+				const places = this.#thisReads(node.body);
+				if (places.length) all.push({ node, places, nodes: new Set(), names: new Set(), isOpen: false, isShared: false });
+			}
+			ts.forEachChild(node, find);
+		};
+		this.types.files.filter(file => !file.isDeclarationFile).forEach(find);
+		for (const fn of all) this.#follow(fn);
+		return all;
+	}
+	// The places of all functions that come out of a list, a Map, a Promise or an unknown call.
+	#elsewhere() {
+		if (this.#open) return this.#open;
+		const open = this.#open = { nodes: new Set(), names: new Set() }, sources = [], isCode = node => this.#isCode(this.checker.getTypeAtLocation(node));
+		const isOutside = declaration => !declaration || declaration.getSourceFile().isDeclarationFile;
+		const isItem = node => ts.isBindingElement(node) ? !ts.isObjectBindingPattern(node.parent) || !!node.dotDotDotToken || textOf(node.propertyName ?? node.name) === undefined :
+			ts.isVariableDeclaration(node) ? ts.isForOfStatement(node.parent.parent) : ts.isParameter(node) && this.#getsMore(node);
+		const isOutsideName = node => isOutside(this.types.symbol(node)?.declarations?.[0]);
+		const isSource = node => ts.isCallExpression(node) ? !this.#isFollowed(node) : ts.isElementAccessExpression(node) ? !ts.isStringLiteralLike(node.argumentExpression) :
+			ts.isPropertyAccessExpression(node) ? isOutsideName(node.name) : ts.isIdentifier(node) ? ts.isExpressionNode(node) && isOutsideName(node) :
+			ts.isAwaitExpression(node) || ts.isYieldExpression(node) || ts.isTaggedTemplateExpression(node);
+		// o[key] = f can write each field of the record o. A list and a dictionary have no fields of their own.
+		const writesAll = node => ts.isComputedPropertyName(node) ? ts.isPropertyAssignment(node.parent) && isCode(node.parent.initializer) && !(this.checker.getTypeAtLocation(node.expression).flags & (ts.TypeFlags.String | ts.TypeFlags.Number)) :
+			ts.isElementAccessExpression(node) && ts.isAssignmentTarget(node) && !isKey(node.argumentExpression) && isCode(node) && !parts(this.checker.getNonNullableType(this.checker.getTypeAtLocation(node.expression))).every(part => this.checker.getIndexInfosOfType(part).length);
+		const visit = node => {
+			if (ts.isBindingElement(node) || ts.isVariableDeclaration(node) || ts.isParameter(node) ? ts.isIdentifier(node.name) && isItem(node) && isCode(node.name) : isSource(node) && isCode(node)) sources.push(node);
+			if (writesAll(node)) open.isAll = true;
+			ts.forEachChild(node, visit);
+		};
+		this.types.files.filter(file => !file.isDeclarationFile).forEach(visit);
+		if (open.isAll) open.nodes = open.names = { has: () => true };
+		else this.#follow(open, sources);
+		return open;
+	}
+	// #follow() knows the results of a named function.
+	#isFollowed(call) {
+		const callee = unwrap(call.expression), owner = ts.isIdentifier(callee) && this.types.symbol(callee)?.valueDeclaration;
+		const fn = owner && (ts.isFunctionDeclaration(owner) ? owner : ts.isVariableDeclaration(owner) && this.#constant(owner) && unwrap(owner.initializer));
+		return !!fn && ts.isFunctionLike(fn) && !!fn.body && !fn.asteriskToken && !(ts.getCombinedModifierFlags(fn) & ts.ModifierFlags.Async);
+	}
+	// Whether #follow() misses an argument of this parameter, because some use of its function is not a plain call.
+	#getsMore(node) {
+		const fn = node.parent, isClass = ts.isConstructorDeclaration(fn) && ts.isClassDeclaration(fn.parent);
+		if (ts.isSetAccessorDeclaration(fn)) return textOf(fn.name) === undefined;
+		if (node.dotDotDotToken) return true;
+		let at = fn;
+		while (isWrapper(at.parent)) at = at.parent;
+		const owner = isClass ? fn.parent : ts.isFunctionDeclaration(fn) ? fn : ts.isVariableDeclaration(at.parent) && this.#constant(at.parent) ? at.parent : undefined, symbol = owner?.name && ts.isIdentifier(owner.name) && this.types.symbol(owner.name);
+		return !symbol || !this.#isOnlyCalled(symbol, isClass);
+	}
+	#isOnlyCalled(symbol, isClass, level = 0) {
+		return level < 16 && this.#uses(symbol).every(use => {
+			while (isWrapper(use.parent)) use = use.parent;
+			const { parent } = use;
+			if (isClass && ts.isExpressionWithTypeArguments(parent)) {
+				const inner = parent.parent.parent;
+				return ts.isInterfaceDeclaration(inner) || ts.isClassDeclaration(inner) && !!inner.name && this.#isOnlyCalled(this.types.symbol(inner.name), true, level + 1);
+			}
+			if (isClass && (ts.isPropertyAccessExpression(parent) || ts.isBinaryExpression(parent) && parent.operatorToken.kind === Kind.InstanceOfKeyword)) return true;
+			return (isClass ? ts.isNewExpression(parent) : ts.isCallExpression(parent)) && parent.expression === use && this.#isKnownCall(parent) && !parent.arguments?.some(ts.isSpreadElement);
+		});
+	}
+	#isKnownCall(call) {
+		const { declaration } = this.checker.getResolvedSignature(call) ?? {}, callee = unwrap(call.expression), own = this.types.symbol(callee)?.valueDeclaration;
+		return !!declaration?.body && (callee.kind === Kind.SuperKeyword || (ts.isNewExpression(call) ? !!own && ts.isClassDeclaration(own) : this.types.isOnlyBody(declaration, callee))) &&
+			!(ts.isInJSFile(declaration) && /\barguments\b/.test(declaration.getText()));
+	}
+	// Every place that reads or writes a name, also after import { a as b }.
+	#uses(symbol) {
+		const { names, imports } = this.#indexed(), texts = new Set([symbol.name, ...imports.filter(node => this.types.symbol(node) === symbol).map(node => node.text)]);
+		return [...texts].flatMap(text => names.get(text) ?? []).filter(node => {
+			const { parent } = node;
+			return !(parent.name === node && !ts.isPropertyAccessExpression(parent) && !ts.isShorthandPropertyAssignment(parent) || parent.propertyName === node || ts.isPartOfTypeNode(node) || ts.isTypeQueryNode(parent)) && this.types.symbol(node) === symbol;
+		});
+	}
+	#thisReads(body) {
+		const found = [], read = node => {
+			// The method of a literal in the body has a this of its own.
+			if (ts.isMethodDeclaration(node) || ts.isAccessor(node)) return read(node.name);
+			if (node.kind === Kind.ThisKeyword) found.push(node);
+			if (!ts.isFunctionDeclaration(node) && !ts.isFunctionExpression(node) && !ts.isClassLike(node)) ts.forEachChild(node, read);
+		};
+		read(body);
+		return found;
+	}
+	// The T of a generic function is another type in each call.
+	#isOpenType(type, seen = new Set()) {
+		if (seen.has(type)) return false;
+		seen.add(type);
+		const { flags } = type, inner = item => !!item && this.#isOpenType(item, seen);
+		if (flags & (ts.TypeFlags.TypeParameter | ts.TypeFlags.Index | ts.TypeFlags.IndexedAccess | ts.TypeFlags.Conditional | ts.TypeFlags.Substitution)) return true;
+		if (type.isUnionOrIntersection()) return type.types.some(inner);
+		if (!(flags & ts.TypeFlags.Object)) return false;
+		return !!type.aliasTypeArguments?.some(inner) || !!(type.objectFlags & ts.ObjectFlags.Reference) && this.checker.getTypeArguments(type).some(inner) ||
+			type.getCallSignatures().some(item => inner(item.getReturnType()) || item.parameters.some(part => inner(this.checker.getTypeOfSymbol(part)))) ||
+			!!(type.objectFlags & (ts.ObjectFlags.Anonymous | ts.ObjectFlags.Mapped)) && type.getProperties().some(item => inner(this.checker.getTypeOfSymbol(item)));
+	}
+	#isCode(type) { return parts(this.checker.getNonNullableType(type)).some(part => part.getCallSignatures().length > 0 || part.flags & (ts.TypeFlags.TypeParameter | ts.TypeFlags.Any)); }
+	// A list of texts never delivers a function that returns a number, and a caller never leaves out an argument.
+	#accepts(type, { node }) {
+		const kindOf = result => result.flags & (ts.TypeFlags.Void | ts.TypeFlags.Undefined) ? 'void' :
+			[['text', ts.TypeFlags.StringLike], ['test', ts.TypeFlags.BooleanLike], ['number', ts.TypeFlags.NumberLike]].find(([, flags]) => parts(result).every(part => part.flags & flags || part.isIntersection() && part.types.some(item => item.flags & flags)))?.[0];
+		const needed = ts.isInJSFile(node) ? 0 : node.parameters.filter(item => !item.questionToken && !item.initializer && !item.dotDotDotToken && textOf(item.name) !== 'this').length;
+		const own = kindOf(this.checker.getSignatureFromDeclaration(node).getReturnType());
+		return parts(this.checker.getNonNullableType(type)).flatMap(part => part.getCallSignatures()).some(item => {
+			const kind = kindOf(item.getReturnType());
+			return (item.parameters.length >= needed || item.declaration?.parameters.some(part => part.dotDotDotToken)) && (kind === 'void' || !kind || !own || kind === own);
+		});
+	}
+	// The places of the program that can read a name.
+	#indexed() {
+		if (this.#index) return this.#index;
+		const index = this.#index = { names: new Map(), members: new Map(), computed: [], imports: [], copies: [] };
+		const add = (map, key, node) => map.has(key) ? map.get(key).push(node) : map.set(key, [node]);
+		const visit = node => {
+			if (ts.isIdentifier(node)) add(index.names, node.text, node);
+			if (ts.isPropertyAccessExpression(node)) add(index.members, node.name.text, node);
+			else if (ts.isElementAccessExpression(node)) textOf(node.argumentExpression) === undefined || ts.isIdentifier(node.argumentExpression) ? index.computed.push(node) : add(index.members, textOf(node.argumentExpression), node);
+			else if (ts.isBindingElement(node) && ts.isObjectBindingPattern(node.parent)) {
+				if (node.dotDotDotToken) index.copies.push(node.name);
+				else textOf(node.propertyName ?? node.name) === undefined ? index.computed.push(node) : add(index.members, textOf(node.propertyName ?? node.name), node);
+			}
+			else if (ts.isSetAccessorDeclaration(node) && textOf(node.name) !== undefined) add(index.members, textOf(node.name), node);
+			else if (ts.isSpreadAssignment(node)) index.copies.push(node.expression);
+			else if ((ts.isPropertyAssignment(node) || ts.isShorthandPropertyAssignment(node)) && ts.isAssignmentTarget(node.parent)) textOf(node.name) === undefined ? index.computed.push(node) : add(index.members, textOf(node.name), node);
+			else if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'assign') index.copies.push(...node.arguments.slice(1));
+			else if ((ts.isImportSpecifier(node) || ts.isImportClause(node)) && node.name) index.imports.push(node.name);
+			ts.forEachChild(node, visit);
+		};
+		this.types.files.filter(file => !file.isDeclarationFile).forEach(visit);
+		return index;
+	}
+	#follow(fn, sources) {
+		const holders = new Set(), symbolOf = node => this.types.symbol(node), open = () => { fn.isOpen = true; };
+		const holder = symbol => {
+			if (!symbol) return open();
+			if (holders.has(symbol)) return;
+			holders.add(symbol);
+			for (const node of this.#uses(symbol)) read(ts.isPropertyAccessExpression(node.parent) && node.parent.name === node ? node.parent : node);
+		};
+		// x ??= y reads its target as well.
+		const read = node => {
+			let at = node;
+			while (isWrapper(at.parent)) at = at.parent;
+			if (ts.isAssignmentTarget(node)) { if (ts.isBinaryExpression(at.parent) && logicalStores.has(at.parent.operatorToken.kind)) value(at.parent); }
+			else value(node);
+		};
+		const typed = (node, next) => { if (this.#isCode(this.checker.getTypeAtLocation(node))) next(); };
+		const member = node => {
+			if (ts.isBindingElement(node)) { if (ts.isIdentifier(node.name)) typed(node.name, () => holder(symbolOf(node.name))); }
+			else if (ts.isShorthandPropertyAssignment(node)) typed(node.name, () => holder(symbolOf(node.name)));
+			else if (ts.isPropertyAssignment(node)) store(node.initializer);
+			else if (ts.isSetAccessorDeclaration(node)) node.parameters.forEach(declared);
+			else typed(node, () => read(node));
+		};
+		const name = text => {
+			if (text === undefined) return open();
+			if (fn.names.has(text)) return;
+			const { members, computed } = this.#indexed(), isFirst = !fn.names.size;
+			fn.names.add(text);
+			members.get(text)?.forEach(member);
+			if (isFirst) computed.forEach(member);
+		};
+		const store = target => {
+			target = unwrap(target);
+			if (ts.isBinaryExpression(target)) return store(target.left);
+			if (ts.isIdentifier(target)) return holder(symbolOf(target));
+			fn.isShared = true;
+			if (ts.isPropertyAccessExpression(target)) return name(target.name.text);
+			if (ts.isElementAccessExpression(target) && isKey(target.argumentExpression)) return name(target.argumentExpression.text);
+			open();
+		};
+		const argument = (call, node) => {
+			const position = call.arguments.indexOf(node);
+			if (!this.#isKnownCall(call) || call.arguments.slice(0, position).some(ts.isSpreadElement)) return open();
+			const formal = this.checker.getResolvedSignature(call).declaration.parameters.filter(item => textOf(item.name) !== 'this')[position];
+			if (formal?.dotDotDotToken) return open();
+			if (formal) declared(formal);
+		};
+		const declared = node => {
+			if (ts.isIdentifier(node.name)) holder(symbolOf(node.name));
+			// constructor(private show: () => string) makes a field as well.
+			if (ts.isParameter(node) && ts.isParameterPropertyDeclaration(node, node.parent)) fn.isShared = true, name(textOf(node.name));
+		};
+		const calls = nodes => nodes.forEach(node => {
+			while (isWrapper(node.parent)) node = node.parent;
+			ts.isCallExpression(node.parent) && node.parent.expression === node ? value(node.parent) : open();
+		});
+		const result = inner => {
+			if (ts.isGetAccessorDeclaration(inner)) return name(textOf(inner.name));
+			if (inner.asteriskToken || ts.getCombinedModifierFlags(inner) & ts.ModifierFlags.Async) return open();
+			let at = inner;
+			while (isWrapper(at.parent)) at = at.parent;
+			const owner = ts.isFunctionDeclaration(inner) ? inner : ts.isVariableDeclaration(at.parent) && at.parent.parent.flags & ts.NodeFlags.Const ? at.parent : undefined, symbol = owner?.name && ts.isIdentifier(owner.name) && symbolOf(owner.name);
+			if (!symbol) return open();
+			calls(this.#uses(symbol));
+		};
+		const value = node => {
+			if (fn.nodes.has(node)) return;
+			fn.nodes.add(node);
+			const { parent } = node;
+			if (isWrapper(parent)) return value(parent);
+			if (ts.isPropertyAssignment(parent) || ts.isPropertyDeclaration(parent)) {
+				if (parent.initializer !== node) return;
+				if (unwrap(node) !== fn.node || ts.isPropertyDeclaration(parent)) fn.isShared = true;
+				return name(textOf(parent.name));
+			}
+			if (ts.isShorthandPropertyAssignment(parent)) {
+				if (parent.objectAssignmentInitializer === node) return holder(symbolOf(parent.name));
+				fn.isShared = true;
+				return name(parent.name.text);
+			}
+			if (ts.isVariableDeclaration(parent) || ts.isBindingElement(parent) || ts.isParameter(parent)) return parent.initializer === node ? declared(parent) : undefined;
+			if (ts.isConditionalExpression(parent)) return parent.condition === node ? undefined : value(parent);
+			if (ts.isBinaryExpression(parent)) {
+				const { kind } = parent.operatorToken, isRight = parent.right === node;
+				if (isRight && (kind === Kind.EqualsToken || logicalStores.has(kind))) return store(parent.left), value(parent);
+				if ([Kind.BarBarToken, Kind.QuestionQuestionToken].includes(kind) || isRight && [Kind.AmpersandAmpersandToken, Kind.CommaToken].includes(kind)) return value(parent);
+				return;
+			}
+			if (ts.isCallExpression(parent) || ts.isNewExpression(parent)) return parent.expression === node ? undefined : argument(parent, node);
+			if (ts.isReturnStatement(parent)) return result(ts.findAncestor(parent, ts.isFunctionLike));
+			if (ts.isArrowFunction(parent)) return result(parent);
+			if (ts.isJsxExpression(parent) && ts.isJsxAttribute(parent.parent)) return fn.isShared = true, name(textOf(parent.parent.name));
+			if (!isUsedHere(parent)) open();
+		};
+		if (sources) sources.forEach(node => ts.isBindingElement(node) || ts.isVariableDeclaration(node) || ts.isParameter(node) ? declared(node) : value(node));
+		else if (ts.isFunctionDeclaration(fn.node)) fn.node.name ? holder(symbolOf(fn.node.name)) : open();
+		else value(fn.node);
+	}
+}
