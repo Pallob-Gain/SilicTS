@@ -56,6 +56,7 @@ import { resolveTarget, validateHardwareConfig, createBoardPolicy } from '../har
 import { selectSdk } from './sdk-selection.mjs';
 import { installMachineDeclarations, numericRepresentation } from './numeric-representation.mjs';
 import { analyzeTypeFlow } from './typeflow.mjs';
+import { promiseWarnings } from './promise-warnings.mjs';
 import { referenceCycleWarnings } from './reference-cycles.mjs';
 import { createBuiltinRegistry, rejectTrustedOverrides } from './builtins.mjs';
 import { machineReport } from './source-check.mjs';
@@ -217,7 +218,7 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 	compiler.dropHandlers = dropHandlers;
 	compiler.resources = publicResources(publicDir, assets);
 	const binary = compiler.compile();
-	const warnings = referenceCycleWarnings(compiler, sdkDirectory);
+	const warnings = [...referenceCycleWarnings(compiler, sdkDirectory), ...promiseWarnings(compiler, sdkDirectory)];
 	for (const d of numeric) {
 		const pos = d.file.getLineAndCharacterOfPosition(d.start);
 		warnings.push({ code: d.code, file: d.file.fileName, line: pos.line + 1, column: pos.character + 1,

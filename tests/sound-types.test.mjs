@@ -320,7 +320,8 @@ test('review accepts readonly collection views',()=>accepts('const map:ReadonlyM
 test('review accepts explicit fresh dictionaries and mapped keys',()=>accepts('const a:Record<string,number>={value:2};const b:Record<"value",number>={value:2};'));
 test('review rejects native fresh dictionary value mismatch',()=>rejects('const a:Record<string,number>={value:u8(1)+u8(2)};',C.assignment));
 test('review accepts fresh object union elements',()=>accepts('interface S{name:string;points:number[]}const series:S[]=[{name:"A",points:[1]},{name:"B",points:[2]}];'));
-test('review rejects aliased native object union widening',()=>rejects('const a=true?{n:u8(1)+u8(2)}:{n:u8(3)+u8(4)};const b:{n:u8|string}=a;a.n;',C.assignment));
+test('review rejects aliased native object union widening',()=>rejects('const a=true?{n:u8(1)+u8(2)}:{n:u8(3)+u8(4)};const b:{n:u8|string}=a;b.n="x";a.n;',C.assignment));
+test('review accepts native object union widening that no store uses',()=>accepts('const a=true?{n:u8(1)+u8(2)}:{n:u8(3)+u8(4)};const b:{n:u8|string}=a;a.n;'));
 test('review accepts boolean into boolean union',()=>accepts('declare function read():boolean;function log(value:string|number|boolean|null):void{}log(read());'));
 test('review accepts ordinary field write after calls',()=>accepts('const x:{n?:number}={};function work(){}work();x.n=1;'));
 test('review accepts mutually exclusive branch guard',()=>accepts('const x:{n:number|null}={n:1};function get(){x.n=null;return 2;}const n=x.n===null?get():x.n;'));

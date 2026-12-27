@@ -1056,6 +1056,9 @@ pub(super) struct Scheduler {
     #[cfg(feature = "threading")]
     pub(super) awaited_early: bool,
     pub depth: usize,
+    /// Async calls whose body runs in the frame of its caller. The Promise of
+    /// each one is made at its end, but its slot is taken from the start.
+    pub(super) plain_calls: usize,
     /// Monotonic milliseconds passed to the current frame's callbacks.
     #[cfg(not(all(target_os = "espidf", feature = "fixed-no-timer-jobs")))]
     pub frame_time: f64,
@@ -1533,8 +1536,15 @@ impl Scheduler {
     pub(super) fn promise_slot_guaranteed(&self) -> bool {
         // At most one completion can be held outside the registry and
         // the waiter queue. Avoid reading its phase on every scalar step.
-        let used = self.promises.len() + self.tasks.len();
+        let used = self.promises.len() + self.plain_calls + self.tasks.len();
         used < MAX_ASYNC - 1 || (used == MAX_ASYNC - 1 && self.unqueued_private() == 0)
+    }
+
+    /// An awaited plain call makes no Promise, and the interpreter can keep its
+    /// Promise for a while. Close to the limit both must count the same ones.
+    #[inline(always)]
+    pub(super) fn has_room_for_plain_call(&self) -> bool {
+        self.promises.len() + self.plain_calls + self.tasks.len() < MAX_ASYNC - 16
     }
 
     #[inline]
@@ -1542,7 +1552,7 @@ impl Scheduler {
         // Only inspect queued tasks close to the limit. Deriving the count
         // from the queue also handles cancellation, teardown and direct clears.
         if !self.promise_slot_guaranteed()
-            && self.promises.len() + self.unqueued_private()
+            && self.promises.len() + self.plain_calls + self.unqueued_private()
                 + self.tasks.iter().filter(|t| t.waiting.is_none()).count() >= MAX_ASYNC
         {
             Err("live promise limit exceeded (256)".into())

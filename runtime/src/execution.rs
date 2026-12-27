@@ -953,8 +953,9 @@ impl Machine<'_> {
 
     /// Native entry to opcode 41. A callee without an await always completes
     /// here, so its body can use the frame of an ordinary call. Its Promise is
-    /// only made for a caller that can observe one. Near the Promise limit the
-    /// general path keeps the original failure before the first instruction.
+    /// only made for a caller that can observe one. Its slot is taken before the
+    /// body starts, so the body meets the Promise limit where the interpreter
+    /// does. Close to the limit the general path makes each Promise as before.
     pub(super) fn async_call(&mut self, a: usize, b: usize, c: usize) -> i32 {
         if b & aot::PLAIN_ASYNC_CALL == 0 {
             return self.perform::<41>(a, b, c);
@@ -962,7 +963,7 @@ impl Machine<'_> {
         let private = b & aot::PRIVATE_ASYNC_CALL != 0;
         let callee = b & !(aot::PLAIN_ASYNC_CALL | aot::PRIVATE_ASYNC_CALL);
         let body = self.compiled.filter(|_| self.budget == 0
-            && self.native.asynchronous.promise_slot_guaranteed()).map(|code| code.functions[callee]);
+            && self.native.asynchronous.has_room_for_plain_call()).map(|code| code.functions[callee]);
         let Some(body) = body else {
             return self.perform::<41>(a, b & !aot::PLAIN_ASYNC_CALL, aot::plain_window(c));
         };
@@ -976,9 +977,11 @@ impl Machine<'_> {
         if self.push_frame(callee, a, c).is_err() {
             return self.perform::<41>(a, b & !aot::PLAIN_ASYNC_CALL, aot::plain_window(c));
         }
+        self.native.asynchronous.plain_calls += 1;
         let context = (self as *mut Machine<'_>).cast::<Context>();
         // As in run_current: the body only reaches this owner through ctx.
         let status = unsafe { body(context) };
+        self.native.asynchronous.plain_calls -= 1;
         let status = self.finish_async_call(status, private);
         self.resume = resume;
         self.repeat_admitted = admitted;

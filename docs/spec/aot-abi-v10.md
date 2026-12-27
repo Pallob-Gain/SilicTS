@@ -1237,8 +1237,12 @@ next instruction awaits the result and that nothing else reads it. Bit 30
 (`PLAIN_ASYNC_CALL`) says that the body of the callee contains no `AWAIT`. Such a
 body cannot wait. It runs in an ordinary frame, with the argument window that a
 direct call lends, and no scheduler state is made for it. Its return or its
-uncaught throw settles the Promise. The order of all jobs stays the same, because
-the caller's `AWAIT` still takes its turn. A body with an `AWAIT` receives its own
+uncaught throw settles the Promise. The Promise is made at the end of the body, but
+its slot counts from the start (`plain_calls`), so the body reaches the limit of live
+Promises at the same instruction as in the interpreter. With 240 or more live
+Promises and waiting tasks, the call takes the general path, which makes each Promise
+where the interpreter does. The order of all jobs stays
+the same, because the caller's `AWAIT` still takes its turn. A body with an `AWAIT` receives its own
 arguments, since it can outlive the call. If the frame or its texts do not fit,
 nothing has moved, and the call fails as in the interpreter.
 

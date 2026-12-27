@@ -138,6 +138,23 @@ await Promise.reject(new Error('Sensor offline'))
 	.finally(() => console.log('Read complete'));
 ```
 
+An `await` on a Promise that nothing settles waits forever and reports nothing. The
+compiler therefore warns (`SILICTS_PROMISE`) about two mistakes in the function of
+`new Promise`: it never uses its `resolve`, or it can end before it has used it.
+
+```ts
+new Promise<i32>((resolve, reject) => {
+	if (!ready) return; // warning: may never settle
+	resolve(1);
+});
+```
+
+The warning never changes the program. Once the function has handed `resolve` to
+other code, such as a timer or a list of waiters, the compiler cannot know whether
+that code calls it, and gives no warning. Two tests that can depend on each other
+give none either. Leave the parameter out, `new Promise<void>(() => {})`, for a
+Promise that must stay open.
+
 The four combinators accept an ordinary array of values and Promises. Every input is observed immediately; completing a group does not cancel the other inputs.
 
 | API | Result |

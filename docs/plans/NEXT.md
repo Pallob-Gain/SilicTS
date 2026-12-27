@@ -69,10 +69,18 @@ What is left:
 3. Calls of ordinary functions. A call that writes a variable of its module or a field
    of an object without direct fields costs 1,250 to 1,520 cycles, because it makes a
    managed frame. This is now the largest distance to C in ordinary code.
-4. The [missed cycle limits](changes.md#final-es3c28p-session-2026-12-23). Most are first
+4. The fixed limit of 256 live Promises, reactions, callbacks, captured variables,
+   suspended tasks and timers. The user wants memory to be the only limit. Nothing is
+   reserved for the 256 places, but the runtime reads these lists from start to end:
+   each new Promise passes all live ones (`reclaim_promises`). The lists need another
+   form first, so that a long one costs no time. A full memory must still stop the
+   program with a clear message, and the collector proof uses the same constant
+   (`OBJECTS`, `ASYNC_SINGLES` in `runtime/src/gc_proof.rs`). Waiting for a free
+   place is no solution, because only the code that would wait can free one.
+5. The [missed cycle limits](changes.md#final-es3c28p-session-2026-12-23). Most are first
    uses that read cold code from flash. The user accepts them when the case is faster
    than before.
-5. The known gaps below.
+6. The known gaps below.
 
 ## Known gaps
 
