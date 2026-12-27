@@ -400,3 +400,136 @@ a.l.push(5);
 console.log(b.l[0] / 2);`,
 	]) refuses(source, incompatible);
 });
+
+test('a value keeps the types that every name of it knows', t => compareAll(t, [
+	['inferred both null', `const s = [{ id: 1, value: 5, time: 10 }, { id: 2, value: null, time: null }]; s[1]!.value = 7; s[1]!.time = 3; for (const r of s) if (r.value !== null) console.log(r.value + 1); console.log(s[1]!.time);`, '6', '8', '3'],
+	['extra field', `const rows = [{ v: 1, w: 2 }, { v: null }]; rows[1]!.v = 5; console.log(rows.length, rows[1]!.v);`, '2 5'],
+	['map store', `const l = [1, 2].map(i => i === 1 ? { v: i } : { v: null }); l[1]!.v = 7; l[0]!.v = null; console.log(l[0]!.v, l[1]!.v);`, 'null 7'],
+	['slice store', `const l = [{ v: 1 }, { v: null }].slice(); l[1]!.v = 7; console.log(l[0]!.v, l[1]!.v);`, '1 7'],
+	['people', `const people = [{ name: 'a', home: { city: 'x', zip: 5 } }, { name: 'b', home: { city: 'y', zip: null } }]; people[1]!.home.zip = 7; for (const p of people) console.log(p.name, p.home.zip);`, 'a 5', 'b 7'],
+	['await two steps', `const pick = (q: boolean): { v: i32 } | { v: string } => q ? { v: 1 } : { v: 'x' }; const load = async () => 'q'; const go = async (): Promise<void> => { const r = pick(false); if (typeof r.v === 'string') { const s = await load(); r.v = s; } console.log(r.v); }; go();`, 'q'],
+	['list text', `const pick = (q: boolean): i32[] | string[] => q ? [1] : ['x']; const r = pick(false); if (typeof r[0] === 'string') r[0] = 'y'; else r[0] = 5; console.log(r[0]);`, 'y'],
+	['records of keys', `const pick = (q: boolean): Record<string, i32> | Record<string, string> => q ? { a: 1 } : { a: 'x' }; const r = pick(true); if (typeof r['a'] === 'number') r['a'] = 7; console.log(r['a']);`, '7'],
+	['tuple same', `const pick = (q: boolean): ['s', i32] | ['n', i32] => q ? ['s', 4] : ['n', 5]; const r = pick(true); r[0] = 'n'; console.log(r[0], r[1]);`, 'n 4'],
+	['class list', `class Log { rows = [{ at: 1, note: 'a' }, { at: null, note: 'b' }]; set(): void { this.rows[1]!.at = 5; } sum(): i32 { let t = 0; for (const r of this.rows) if (r.at !== null) t += r.at; return t; } } const l = new Log(); l.set(); console.log(l.sum());`, '6'],
+	['undefined optional', `const s = [{ id: 1, value: 5 }, { id: 2 }]; s[1]!.value = 7; for (const r of s) if (r.value !== undefined) console.log(r.value + 1);`, '6', '8'],
+	['boolean kinds', `const s = [{ ok: true, v: 1 }, { ok: false, v: null }]; s[1]!.v = 4; for (const r of s) console.log(r.ok, r.v);`, 'true 1', 'false 4'],
+	['go param', `const box = { name: 'box', show: function (): string { return this.name; } }; type Item = { name: string; run: () => void }; const mk = (run: () => void): Item => ({ name: 'x', run }); mk(() => { console.log('go'); }).run(); console.log(box.show());`, 'go', 'box'],
+	['go list', `const box = { name: 'box', show: function (): string { return this.name; } }; type Item = { name: string; run: () => void }; const fs = [() => { console.log('a'); }, () => { console.log('b'); }]; const items: Item[] = []; for (const f of fs) items.push({ name: 'n', run: f }); for (const i of items) i.run(); console.log(box.show());`, 'a', 'b', 'box'],
+	['go this alias', `const box = { name: 'box', show: function (): string { const t = this; return t.name; } }; type Item = { name: string; run: () => void }; const go = (): void => { console.log('go'); }; const it: Item = { name: 'x', run: go }; it.run(); console.log(box.show());`, 'go', 'box'],
+	['spread nullable', `type B = { v: i32 | null; get: () => i32 }; const a: B = { v: 4, get: function () { return (this.v ?? 0) + 1; } }; const b: B = { ...a, v: null }; const c: B = { ...a, v: 3 }; console.log(a.get(), b.get(), c.get());`, '5 1 4'],
+	['base label', `type Shape = { name: string; label: () => string }; const base: Shape = { name: 'base', label: function () { return '<' + this.name + '>'; } }; const sq: Shape = { name: 'sq', label: base.label }; console.log(base.label(), sq.label());`, '<base> <sq>'],
+	['interface chain', `interface Base<T> { add(l: T[]): void } interface Other { o: i32 } interface J extends Other, Base<i32 | null> { n: i32 } const j: J = { n: 1, o: 2, add: (l: (i32 | null)[]) => { l.push(null); } }; const l: (i32 | null)[] = [1]; j.add(l); console.log(l.length);`, '2'],
+	['optional t with undefined', `const mk = <T>(v: T) => (x?: T): T[] => [v]; const h = mk<i32 | undefined>(undefined); const l = h(); l.push(undefined); l.push(3); console.log(l.length);`, '3'],
+	['history', `const history = <T>(first: T) => { const all: T[] = [first]; return { add: (x?: T): T[] => { if (x !== undefined) all.push(x); return all; } }; }; const h = history<i32 | null>(null); h.add(5); const l = h.add(); l.push(null); console.log(l.length);`, '3'],
+	['last', `const mk = <T>(v: T) => (): { last: T | undefined; n: i32 } => ({ last: v, n: 1 }); const h = mk<i32 | null>(null); const r = h(); r.last = null; console.log(r.last, r.n);`, 'null 1'],
+	['implements', `
+		interface Api { w<T>(p: T | Promise<T>): Promise<T[]> }
+		class Impl implements Api { async w<T>(p: T | Promise<T>): Promise<T[]> { const v = await p; return [v]; } }
+		const go = async (): Promise<void> => { const a: Api = new Impl(); const r = await a.w(Promise.resolve(3)); console.log(r[0]); };
+		go();
+	`, '3'],
+	['interface job', `
+		interface Job<T> { run(p: Promise<T>): Promise<T> }
+		class Impl<T> implements Job<T> { async run(p: Promise<T>): Promise<T> { const v = await p; return v; } }
+		const mk = <T>(): Job<T> => new Impl<T>();
+		const go = async (): Promise<void> => { console.log(await mk<i32>().run(Promise.resolve(3))); };
+		go();
+	`, '3'],
+	['new stack nested', `
+		class Stack<T> { l: T[]; constructor(l: T[]) { this.l = l; } }
+		class Box<T> { s: Stack<T>; constructor(s: Stack<T>) { this.s = s; } }
+		const b: Box<i32> = new Box(new Stack([])); b.s.l.push(4); console.log(b.s.l.length);
+	`, '1'],
+	['stack fn', `
+		class Lazy<T> { l: T[] = []; make: () => T[]; constructor(make: () => T[]) { this.make = make; } fill(): void { this.l = this.make(); } }
+		const a: Lazy<i32> = new Lazy(() => []); a.fill(); a.l.push(3); console.log(a.l[0] + 1);
+	`, '4'],
+	['alias that names itself', `type D<T> = { v: T; next?: D<T[]> }; const d: D<i32> = { v: 1 }; console.log(d.v);`, '1'],
+	['function alias that names itself', `type F<T> = () => F<T[]> | T; const f: F<i32> = () => 3; const l = [{ v: 1 }, { v: null }]; l[1]!.v = 7; const x = f(); console.log(typeof x, l[1]!.v);`, 'number 7'],
+	['literal beside a promise', `const w = <T>(d: T, v: Promise<T>): T => d; console.log(w(4, Promise.resolve(3)));`, '4'],
+	['then without a value', `
+		const timed = async <T>(f: () => T): Promise<T> => f();
+		const go = async (): Promise<void> => { await timed(async () => 3).then(() => { console.log('done'); }); };
+		go();
+	`, 'done'],
+]));
+
+test('a store never changes what a test of another field shows', () => {
+	for (const source of [
+		`const s = [{ id: 1, value: 5, time: 10 }, { id: 2, value: null, time: null }]; s[1]!.value = 7; for (const r of s) if (r.value !== null) console.log(r.value + r.time);`,
+		`const add = (n: i32): void => { console.log(n + 1); }; const jobs = [{ done: null, size: 'big' }, { done: 5, size: 3 }]; jobs[0]!.done = 9; for (const j of jobs) if (j.done !== null) add(j.size);`,
+		`const rows = [{ v: 1, w: 'text' }, { v: null, w: 5 }]; rows[0]!.v = null; const r = rows[0]!; if (r.v === null) console.log(r.w + 1);`,
+		`const l = [{ v: 1 }, { v: null }].reverse(); const r = l[1]!; if (r.v !== null) { l[1]!.v = null; console.log(r.v + 1); }`,
+		`const l = [1, 2].map(i => i === 1 ? { v: i } : { v: null }); const r = l[0]!; if (r.v !== null) { l[0]!.v = null; console.log(r.v + 1); }`,
+		`const l = [{ v: 1 }, { v: null }] satisfies { v: i32 | null }[]; const r = l[0]!; if (r.v !== null) { l[0]!.v = null; console.log(r.v + 1); }`,
+		`const id = <T,>(v: T): T => v; const l = id([{ v: 1 }, { v: null }]); const r = l[0]!; if (r.v !== null) { l[0]!.v = null; console.log(r.v + 1); }`,
+		`const run = <T,>(f: () => T): T => f(); const l = run(() => [{ v: 1 }, { v: null }]); const r = l[0]!; if (r.v !== null) { l[0]!.v = null; console.log(r.v + 1); }`,
+		`const { l } = { l: [{ v: 1 }, { v: null }] }; const r = l[0]!; if (r.v !== null) { l[0]!.v = null; console.log(r.v + 1); }`,
+		`const [l] = [[{ v: 1 }, { v: null }]]; const r = l[0]!; if (r.v !== null) { l[0]!.v = null; console.log(r.v + 1); }`,
+		`const l = [1, 2].map(i => i === 1 ? { v: i } : { v: null }); const off = (): void => { l[0]!.v = null; }; const r = l[0]!; if (r.v !== null) { off(); console.log(r.v + 1); }`,
+		`const people = [{ name: 'a', home: { city: 'x', zip: 5 } }, { name: 'b', home: { city: 'y', zip: null } }]; const h = people[0]!.home; if (h.zip !== null) { people[0]!.home.zip = null; console.log(h.zip + 1); }`,
+		`const rows = [{ k: 'a' as const, p: { v: 1 } }, { k: 'b' as const, p: { v: null } }]; rows[0]!.p.v = null; for (const r of rows) if (r.k === 'a') console.log(r.p.v + 1);`,
+		`const pick = (q: boolean): { v: i32 } | { v: string } => q ? { v: 1 } : { v: 'x' }; const load = async () => 'q'; let r = pick(false); const other = (): void => { r = pick(true); }; const go = async (): Promise<void> => { if (typeof r.v === 'string') { other(); r.v = await load(); } console.log(r.v); }; go();`,
+		`const pick = (q: boolean): i32[] | string[] => q ? [1] : ['x']; const r = pick(true); if (typeof r[0] === 'number') r[0] = 'q'; console.log(r[0]);`,
+		`const pick = (q: boolean): (i32 | string)[] | i32[] => q ? [1, 'x'] : [2]; const r = pick(false); if (typeof r[0] === 'number') r[0] = 'q'; console.log(r[0]);`,
+		`const s = [{ id: 1, value: 5, time: 10 }, { id: 2, value: null, time: null }]; s[1]!.time = 3; for (const r of s) if (r.time !== null) console.log(r.value + r.time);`,
+		`const s = [{ ok: true as const, v: 1 }, { ok: false as const, v: null }]; s[0]!.v = null; for (const r of s) if (r.ok) console.log(r.v + 1);`,
+		`const pick = (q: boolean): ['s', string] | ['n', i32] => q ? ['s', 'x'] : ['n', 5]; const r = pick(true); r[0] = 'n'; if (r[0] === 'n') console.log(r[1] + 1);`,
+		`interface A { k: 1n; v: string } interface B { k: 2n; v: i32 } const pick = (q: boolean): A | B => q ? { k: 1n, v: 'x' } : { k: 2n, v: 5 }; const r = pick(true); r.k = 2n; if (r.k === 2n) console.log(r.v + 1);`,
+	]) refuses(source, /Store into a union/);
+});
+
+test('an existing list, record or function keeps the types of its first name', () => {
+	for (const source of [
+		`type A = { v: i32; get: () => i32 }; type B = { v: i32 | null; get: () => i32 }; const a: A = { v: 1, get: function () { return this.v + 1; } }; const l: B[] = [1, 2].map(v => ({ v, get: a.get })); l[0]!.v = null; console.log(l[0]!.get());`,
+		`type A = { v: i32; get: () => i32 }; type B = { v: i32 | null; get: () => i32 }; const a: A = { v: 1, get: function () { return this.v + 1; } }; const mk = (get: () => i32): B => ({ v: null, get }); console.log(mk(a.get).get());`,
+		`type A = { v: i32; get: () => i32 }; type B = { v: i32 | null; get: () => i32 }; const a: A = { v: 1, get: function () { return this.v + 1; } }; const { get } = a; const b: B = { v: null, get }; console.log(b.get());`,
+		`type A = { v: i32; get: () => i32 }; type B = { v: i32 | null; get: () => i32 }; const a: A = { v: 4, get: function () { return this.v + 1; } }; const b: B = { ...a, v: null }; console.log(b.get());`,
+		`interface Base<T> { add(l: T[]): void } interface Mid<U> extends Base<U | null> { k: i32 } interface J extends Mid<i32> { n: i32 } const j: J = { n: 1, k: 2, add: (l: (i32 | null)[]) => { l.push(null); } }; const l: i32[] = [1]; j.add(l); for (const x of l) console.log(x + 1);`,
+		`class Box<T> { l: T[]; constructor(f: () => T[]) { this.l = f(); } }
+const e: never[] = [];
+const a: Box<i32> = new Box(() => e);
+const b: Box<string> = new Box(() => e);
+b.l.push('q');
+for (const n of a.l) console.log(n + 1);`,
+		`class Reg<T> { m: Record<string, T>; constructor(m: Record<string, T>) { this.m = m; } }
+const e: Record<string, never> = {};
+const a: Reg<i32> = new Reg(e);
+const b: Reg<string> = new Reg(e);
+b.m['x'] = 'q';
+console.log(a.m['x'] + 1);`,
+		`const mk = <T,>(v: T) => (x?: T): T[] => [v];
+const copy = <U,>(l: U[], r: U[]): void => { r.push(l[0]); };
+const h = mk<i32 | null>(null);
+const r: i32[] = [1];
+copy(h(), r);
+for (const x of r) console.log(x + 1);`,
+		`type A = { v?: i32; get: () => i32 };
+type B = { v?: i32 | null; get: () => i32 };
+const a: A = { get: function () { return this.v === undefined ? 0 : this.v + 1; } };
+const b: B = { get: a.get };
+b.v = null;
+console.log(b.get());`,
+	]) refuses(source, /invariant|could hide a declared method/);
+});
+
+test('an interface or a base class hands on that a method awaits its T', () => {
+	for (const source of [
+		`const w = async <T,>(p: T | Promise<T>): Promise<T[]> => { const v = await p; return [v]; };
+const o = <U,>(u: U): Promise<U[]> => w(u);
+const go = async (): Promise<void> => { const r = await o(Promise.resolve(3)); r[0].then(v => { console.log(v); }); };
+go();`,
+		`const w = async <T,>(s: { v: T }): Promise<T[]> => { const p: T | Promise<T> = s.v; const v = await p; return [v]; };
+const go = async (): Promise<void> => { const r = await w({ v: Promise.resolve(3) }); r[0].then(v => { console.log(v); }); };
+go();`,
+		`interface Api { w<T>(p: T | Promise<T>): Promise<T[]> }
+class Impl implements Api { async w<T>(p: T | Promise<T>): Promise<T[]> { const v = await p; return [v]; } }
+const go = async (): Promise<void> => { const a: Api = new Impl(); const r = await a.w<Promise<i32>>(Promise.resolve(3)); r[0].then(v => { console.log(v); }); };
+go();`,
+		`abstract class Api { abstract w<T>(p: T | Promise<T>): Promise<T[]>; }
+class Impl extends Api { async w<T>(p: T | Promise<T>): Promise<T[]> { const v = await p; return [v]; } }
+const go = async (): Promise<void> => { const a: Api = new Impl(); const r = await a.w<Promise<i32>>(Promise.resolve(3)); r[0].then(v => { console.log(v); }); };
+go();`,
+	]) refuses(source, /is a Promise here/);
+});

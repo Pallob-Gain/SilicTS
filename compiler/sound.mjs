@@ -177,6 +177,7 @@ class SoundValidator {
 		if (!this.options.machineReport) this.numericDestinations = checkNumericBindings(this, numericBindings, name => this.error(name, SOUND_CODES.numeric,
 			`Cannot infer a single integer or floating-point representation for '${name.text}'. Declare '${name.text}: number' for binary64 or choose an explicit numeric type such as i32 or f64.`));
 		for (const file of this.files) visitSource(file);
+		for (const file of this.files) walk(file, node => { if (ts.isExpressionWithTypeArguments(node) && ts.isHeritageClause(node.parent)) this.genericUses.push(node); });
 		this.checkDelivered();
 		this.types.inferred.settle(({ at, issue }) => this.error(at, SOUND_CODES.assignment, 'Store into a union: ' + issue + '. Another name shows this record as only one of the types. Write the type of the record where the program makes it'));
 		this.diagnostics.sort((a, b) => a.file.fileName.localeCompare(b.file.fileName) || a.start - b.start || a.code - b.code);
@@ -431,9 +432,11 @@ class SoundValidator {
 		if(ts.isVariableDeclaration(node)&&ts.isArrayBindingPattern(node.name)&&node.initializer)this.checkIteration(node.initializer,false);
 		if(ts.isYieldExpression(node)&&node.asteriskToken&&node.expression)this.checkIteration(node.expression,hasModifier(functionOwner(node),ts.SyntaxKind.AsyncKeyword),node);
 		if (ts.isAwaitExpression(node)) { this.checkThenable(node.expression, 'await'); this.noteDelivery(this.types.expression(node.expression)); }
-		if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'then' && this.noteDelivery(this.types.expression(node.expression.expression)))
+		// p.then(() => { ... }) takes no value.
+		const isUnread = call => { const handler = call.arguments[0] && unparen(call.arguments[0]); return !!handler && isFunction(handler) && !handler.parameters.length; };
+		if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'then' && !isUnread(node) && this.noteDelivery(this.types.expression(node.expression.expression)))
 			this.error(node, SOUND_CODES.assignment, 'No Promise delivers another Promise, so this callback gets another type than its parameter shows. Await the value first');
-		if (ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isExpressionWithTypeArguments(node) && ts.isHeritageClause(node.parent)) this.genericUses.push(node);
+		if (ts.isCallExpression(node) || ts.isNewExpression(node)) this.genericUses.push(node);
 		if (ts.isYieldExpression(node) && node.expression && !node.asteriskToken) {
 			const owner = functionOwner(node), signature = owner && this.checker.getSignatureFromDeclaration(owner);
 			const type = signature && this.checker.getReturnTypeOfSignature(signature);
@@ -681,24 +684,38 @@ class SoundValidator {
 			if (['array', 'tuple'].includes(item.kind) && key !== 'length') return this.types.element(item, item.kind === 'tuple' && key !== undefined ? Number(key) : undefined);
 			const field = key !== undefined && this.types.property(item, key);
 			if (field) return field.optional ? this.types.union([field.write ?? field.value, { kind: 'undefined' }]) : field.write ?? field.value;
-			const element = item.kind === 'object' && item.type && (this.checker.getIndexTypeOfType(item.type, ts.IndexKind.String) ?? this.checker.getIndexTypeOfType(item.type, ts.IndexKind.Number));
+			const element = item.kind === 'object' && item.type && this.checker.getIndexInfosOfType(item.type)[0]?.type;
 			return element && this.types.type(element, item.substitutions);
 		};
 		// The only texts, numbers or booleans that a part can have.
-		const valuesOf = part => part.literal !== undefined ? [part.literal] : part.members ?? (part.type?.flags & ts.TypeFlags.NumberLiteral ? [part.type.value] : undefined);
+		const valuesOf = part => part.literal !== undefined ? [part.literal] : part.members ?? (part.type?.flags & ts.TypeFlags.NumberLiteral ? [part.type.value] :
+			part.type?.flags & ts.TypeFlags.BigIntLiteral ? [(part.type.value.negative ? '-' : '') + part.type.value.base10Value] : undefined);
 		const places = owners.map(fieldOf);
+		const isAlike = (a, b) => arms(a).every(part => fits(part, b)) && arms(b).every(part => fits(part, a));
+		const slotOf = (item, name) => {
+			const field = item.kind === 'tuple' ? item.items[name] && { value: item.items[name] } : this.types.property(item, name);
+			return field ? field.optional ? this.types.union([field.value, { kind: 'undefined' }]) : field.value : { kind: 'undefined' };
+		};
 		if (!places.every(Boolean)) return;
 		for (const item of arms(value)) {
 			const { inferred, narrowing } = this.types;
 			let refusing = owners.filter((_, i) => !fits(item, places[i]));
 			// if (typeof r.v === 'string') r.v = 'q' has found the { v: string } already.
-			const symbol = refusing.length && key !== undefined && at !== record && this.checker.getPropertyOfType(this.checker.getNonNullableType(this.checker.getTypeAtLocation(record)), key);
-			const possible = symbol && narrowing?.possible(at, this.checker.getTypeOfSymbol(symbol)).map(type => kindOf(this.types.type(type)));
+			const shown = refusing.length && key !== undefined && at !== record && this.checker.getNonNullableType(this.checker.getTypeAtLocation(record)), symbol = shown && this.checker.getPropertyOfType(shown, key);
+			// if (typeof r[0] === 'string') r[0] = 'q' has found the string[].
+			const elements = shown && !symbol ? this.types.parts(shown).map(part => this.checker.getIndexInfosOfType(part)[0]?.type) : [];
+			const declared = symbol ? this.checker.getTypeOfSymbol(symbol) : elements.length && elements.every(Boolean) ? this.checker.getUnionType(elements) : undefined;
+			const possible = declared && narrowing?.possible(at, declared).map(type => kindOf(this.types.type(type)));
 			if (possible) refusing = refusing.filter(part => arms(fieldOf(part)).some(place => possible.includes(kindOf(place))));
 			if (refusing.length) {
 				const issue = this.types.assignable(item, places[owners.indexOf(refusing[0])]) ?? 'the value does not fit every type';
 				if (!refusing.every(part => inferred.isInferred(part)) || refusing.length === owners.length) return issue;
-				inferred.later({ at, issue, records: refusing, owner: this.checker.getNonNullableType(this.checker.getTypeAtLocation(record)), key,
+				// A test of this field can then show the other fields of a record that takes the value.
+				const taking = owners.filter((_, i) => fits(item, places[i])), changes = name => name !== key && refusing.some(other => taking.some(part => !isAlike(slotOf(other, name), slotOf(part, name))));
+				const isDiscriminant = places.some(place => arms(place).some(part => ['null', 'undefined'].includes(kindOf(part)) || valuesOf(part)));
+				const hasOthers = isDiscriminant && [...refusing, ...taking].some(part => part.type?.getProperties().some(({ name }) => changes(name)));
+				if (hasOthers && !taking.every(part => inferred.isInferred(part))) return 'another ' + key + ' changes the types of the other fields; make a new record';
+				inferred.later({ at, issue, records: refusing, taking, differs: hasOthers ? changes : undefined, owner: this.checker.getNonNullableType(this.checker.getTypeAtLocation(record)), key,
 					accepts: other => { const place = fieldOf(other); return !!place && fits(item, place); } });
 				continue;
 			}
@@ -708,13 +725,9 @@ class SoundValidator {
 			for (const value of listed.length ? valuesOf(item) ?? new Set(kindOf(item) === 'boolean' ? ['true', 'false'] : [...listed, undefined]) : []) {
 				const accepts = place => arms(place).some(part => kindOf(part) === kindOf(item) && (valuesOf(part)?.includes(value) ?? true)), taking = owners.filter((_, i) => accepts(places[i]));
 				for (const [i, other] of owners.entries()) {
-					if (accepts(places[i]) || !taking.length || other.kind !== 'object') continue;
-					const isAlike = (a, b) => arms(a).every(part => fits(part, b)) && arms(b).every(part => fits(part, a));
+					if (accepts(places[i]) || !taking.length || !['object', 'tuple'].includes(other.kind)) continue;
 					// The record keeps the fields that a { kind: 'b' } does not show.
-					if (!taking.some(part => part.type?.getProperties().every(({ name }) => {
-						const fields = [other, part].map(at => this.types.property(at, name)).map(field => field ? field.optional ? this.types.union([field.value, { kind: 'undefined' }]) : field.value : { kind: 'undefined' });
-						return name === key || isAlike(...fields);
-					}))) return 'another ' + key + ' changes the types of the other fields; make a new record';
+					if (!taking.some(part => (part.kind === 'tuple' ? part.items.map((_, i) => String(i)) : part.type?.getProperties().map(field => field.name))?.every(name => name === key || isAlike(slotOf(other, name), slotOf(part, name))))) return 'another ' + key + ' changes the types of the other fields; make a new record';
 				}
 			}
 		}
@@ -734,10 +747,33 @@ class SoundValidator {
 		if (!this.delivered.size) return;
 		const uses = [], arms = item => item.kind === 'union' ? item.items.flatMap(arms) : [item];
 		for (const node of this.genericUses) {
-			if (!ts.isExpressionWithTypeArguments(node)) { for (const [parameter, value] of this.types.callBindings(node)) uses.push({ node, parameter, items: arms(value) }); continue; }
-			const parameters = this.types.symbol(node.expression)?.valueDeclaration?.typeParameters ?? [];
-			for (const [index, item] of (node.typeArguments ?? []).entries()) if (parameters[index])
-				uses.push({ node, parameter: this.checker.getTypeAtLocation(parameters[index]), items: arms(this.types.type(this.checker.getTypeFromTypeNode(item))) });
+			if (!ts.isExpressionWithTypeArguments(node)) {
+				const bindings = this.types.callBindings(node), signature = this.checker.getResolvedSignature(node), declaration = signature?.declaration;
+				for (const [parameter, value] of bindings) uses.push({ node, parameter, items: arms(value) });
+				// The rules above find no T for a T | Promise<T> or for a field of a { v: T }.
+				const names = declaration?.typeParameters ?? (declaration && ts.isConstructorDeclaration(declaration) ? declaration.parent.typeParameters : undefined);
+				for (const [index, type] of (names ? this.checker.getTypeArgumentsForResolvedSignature(signature) ?? [] : []).entries()) {
+					const parameter = names[index] && this.checker.getTypeAtLocation(names[index]);
+					if (parameter && !bindings.has(parameter)) uses.push({ node, parameter, items: arms(this.types.type(type)) });
+				}
+				continue;
+			}
+			const parameters = this.types.symbol(node.expression)?.declarations?.find(item => item.typeParameters)?.typeParameters ?? [];
+			for (const [index, item] of (node.typeArguments ?? []).entries()) if (parameters[index]) {
+				const parameter = this.checker.getTypeAtLocation(parameters[index]), type = this.checker.getTypeFromTypeNode(item);
+				uses.push({ node, parameter, items: arms(this.types.type(type)) });
+				// A call through the interface reaches the class that awaits.
+				if (type.flags & ts.TypeFlags.TypeParameter) uses.push({ node, parameter: type, items: [this.types.type(parameter)] });
+			}
+			// The T of a method belongs to the method, also if an interface or a base class declares it.
+			const owner = node.parent.parent, base = this.checker.getTypeAtLocation(node);
+			for (const member of owner.members) if (ts.isMethodDeclaration(member) && member.typeParameters && !ts.isComputedPropertyName(member.name)) {
+				const others = this.checker.getPropertyOfType(base, member.name.text)?.declarations?.find(item => item.typeParameters)?.typeParameters ?? [];
+				for (const [index, item] of member.typeParameters.entries()) if (others[index]) {
+					const [own, other] = [item, others[index]].map(at => this.checker.getTypeAtLocation(at));
+					uses.push({ node, parameter: own, items: [this.types.type(other)] }, { node, parameter: other, items: [this.types.type(own)] });
+				}
+			}
 		}
 		for (let isChanged = true; isChanged;) {
 			isChanged = false;

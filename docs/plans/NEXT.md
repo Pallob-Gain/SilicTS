@@ -172,11 +172,23 @@ None of these blocks a stage. Each is a task of its own.
   `inc(): i32` in the type.
 - **Missing field in a list of literals.** `[{ id: 1, v: 4 }, { id: 2 }]` gives the message
   "Inferred any" at a read of `v`. Write the type of the list with `v?: i32`.
-- **Hidden fields.** Two forms can stop the program, also in the published version of
+- **Lists of literals.** For `rows = [{ id: 1, v: 2 }, { id: 2, v: null }]`, the store
+  `rows[0]!.v = null` is an error if the program also hands on a tested record, although
+  the program is valid. Examples are a loop over `rows.filter(r => r.v !== null)`, `find`
+  with this test, and `const { v } = r`, `rows.indexOf(r)` or `JSON.stringify(r)` behind
+  it. Write the type of the list.
+- **Awaiting nothing.** A generic `async` function with an unused `await p` for a
+  `p: Promise<T>` refuses a Promise as its `T`, although nothing reads the result.
+- **Recursive interfaces.** Two generic interfaces that name each other with a growing
+  type argument take the compiler a very long time. The version of 2026-12-23 has the
+  same fault.
+- **Hidden fields.** Three forms can stop the program, also in the published version of
   2026-12-23. The record `{ v: 'q', get: a.get }` takes a function expression from `a`
-  that reads a `this.v` of another type. A spread copies a field that the type of the record hides, as in
+  that reads a `this.v` of another type, when the type of `a` hides that function. A
+  spread copies a field that the type of the record hides, as in
   `const s: { a: i32 } = r; const y: { a: i32; w?: string } = { ...s }` when `r` has a
-  number in `w`.
+  number in `w`. A JavaScript module can store another type into a record of a typed
+  module.
 - **Default exports.** `export default []` of a JavaScript module cannot be used in a
   loop or a spread. `export default` of a `let` exports only the value if a type has
   the same name.

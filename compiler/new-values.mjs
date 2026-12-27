@@ -1,9 +1,11 @@
 // SilicTS proof that a list or record has no other name yet. Project license not selected.
 import ts from 'typescript';
+import { isAdded } from './numeric-constructors.mjs';
 import { FieldStores } from './field-stores.mjs';
 import { isProjected } from './numeric-constructors.mjs';
 import { isScriptRead } from './script-numbers.mjs';
 
+const outer = node => { while (ts.isParenthesizedExpression(node.parent) || ts.isNonNullExpression(node.parent) || ts.isAsExpression(node.parent) || ts.isSatisfiesExpression(node.parent)) node = node.parent; return node; };
 const unwrap = node => { while (node && ts.isParenthesizedExpression(node) && !isScriptRead(node)) node = node.expression; return node; };
 const arms = value => value.kind === 'union' ? value.items : [value];
 const isAssignment = ({ operatorToken: { kind } }) => kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment;
@@ -615,31 +617,83 @@ export class NewValues {
 	#isText({ expression }) {
 		return ts.isPropertyAccessExpression(expression) && expression.name.text === 'stringify' && ts.isIdentifier(expression.expression) && expression.expression.text === 'JSON' && this.types.trustedIntrinsics.has(this.types.symbol(expression.expression));
 	}
-	/** Whether { ...b } or { f: b.f } can copy a function that reads its this. */
+	/** Whether { ...b } or { f: b.f } can copy a function that reads its this from a record with other types. */
 	borrowsThis(literal) {
+		const { names, isTaken } = this.#lent();
+		if (!names.size) return false;
 		const holdsCode = type => (type.isUnion() ? type.types : [type]).some(part => part.getCallSignatures().length > 0);
-		const names = () => this.checker.getTypeAtLocation(literal).getProperties().map(item => item.name);
+		const target = this.checker.getContextualType(literal), places = target ? this.types.parts(target).filter(part => part.flags & ts.TypeFlags.Object) : [];
+		const shown = [...new Set([this.checker.getTypeAtLocation(literal), ...places].flatMap(type => type.getProperties().map(item => item.name)))].filter(name => names.has(name) || names.has(undefined));
+		// A copy of a B in the place of a B gives the function the types that it knows. The result of
+		// a callback for map() shows only the type of the literal, and its place comes later.
+		const isWritten = places.length === 1 && !!places[0].symbol?.declarations?.some(node => !ts.isObjectLiteralExpression(node) && !(ts.isTypeLiteralNode(node) && isAdded(node)));
+		const keeps = (source, name) => {
+			const own = isWritten && this.types.property(this.types.expression(source), name)?.value, place = own && this.types.property(this.types.type(places[0]), name)?.value;
+			return !!place && ![[own, place], [place, own]].some(([a, b]) => this.types.assignable(a, b, new Set(['existing record'])));
+		};
 		return literal.properties.some(item => {
 			if (ts.isMethodDeclaration(item) || ts.isAccessor(item)) return false;
 			const value = ts.isSpreadAssignment(item) ? item.expression : ts.isPropertyAssignment(item) ? unwrap(item.initializer) : item.name;
 			if (ts.isFunctionExpression(value) || ts.isArrowFunction(value)) return false;
 			const type = this.checker.getTypeAtLocation(value);
-			return (ts.isSpreadAssignment(item) ? type.getProperties().some(field => holdsCode(this.checker.getTypeOfSymbol(field))) : holdsCode(type)) && names().some(name => this.#lentNames().has(name) || this.#lentNames().has(undefined));
+			const isSpread = ts.isSpreadAssignment(item), source = isSpread ? value : ts.isPropertyAccessExpression(value) ? value.expression : undefined;
+			if (isSpread ? !type.getProperties().some(field => holdsCode(this.checker.getTypeOfSymbol(field))) : !isTaken || !holdsCode(type) || this.#isOwnFunction(value)) return false;
+			return shown.some(name => !source || !keeps(source, name));
 		});
 	}
-	// The fields that a function outside of a class reads through its this. A record can take such a function from another one.
-	#lentNames() {
-		if (this.lent) return this.lent;
-		this.lent = new Set();
-		// The method of a literal in the body has a this of its own.
-		const read = node => {
+	// Whether this name always stands for one function that reads no this of its own.
+	#isOwnFunction(value) {
+		const declaration = ts.isIdentifier(value) && this.types.symbol(value)?.valueDeclaration;
+		if (!declaration) return false;
+		if (ts.isFunctionDeclaration(declaration)) return !!declaration.body && !this.#thisReads(declaration.body).length;
+		if (!ts.isVariableDeclaration(declaration) || !declaration.initializer || !(ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const)) return false;
+		const made = unwrap(declaration.initializer);
+		return ts.isArrowFunction(made) || (ts.isFunctionExpression(made) ? !this.#thisReads(made.body).length : this.#isOwnFunction(made));
+	}
+	// The places where the body of a function reads the this of the function.
+	#thisReads(body) {
+		const found = [], read = node => {
+			// The method of a literal in the body has a this of its own.
 			if (ts.isMethodDeclaration(node) || ts.isAccessor(node)) return read(node.name);
-			if (node.kind === ts.SyntaxKind.ThisKeyword) this.lent.add(ts.isPropertyAccessExpression(node.parent) ? node.parent.name.text : undefined);
+			if (node.kind === ts.SyntaxKind.ThisKeyword) found.push(node);
 			if (!ts.isFunctionDeclaration(node) && !ts.isFunctionExpression(node) && !ts.isClassLike(node)) ts.forEachChild(node, read);
 		};
-		const visit = node => { if ((ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) && node.body) read(node.body); ts.forEachChild(node, visit); };
-		for (const file of this.types.files) if (!file.isDeclarationFile) visit(file);
-		return this.lent;
+		read(body);
+		return found;
+	}
+	// The fields that a function outside of a class reads through its this, and whether the program
+	// takes such a function out of its record in another way than { ...record }.
+	#lent() {
+		if (this.lent) return this.lent;
+		const names = new Set(), members = new Set(), lent = this.lent = { names, isTaken: false }, files = this.types.files.filter(file => !file.isDeclarationFile);
+		const find = node => {
+			if ((ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) && node.body) {
+				const reads = this.#thisReads(node.body), { parent } = outer(node);
+				for (const { parent } of reads) names.add(ts.isPropertyAccessExpression(parent) ? parent.name.text : undefined);
+				if (reads.length && ts.isPropertyAssignment(parent) && (ts.isIdentifier(parent.name) || ts.isStringLiteral(parent.name))) members.add(parent.name.text);
+				else if (reads.length) lent.isTaken = true;
+			}
+			ts.forEachChild(node, find);
+		};
+		files.forEach(find);
+		// a.get() and a test of a.get take nothing.
+		const isUsedInPlace = node => {
+			const at = outer(node), { parent } = at;
+			return ts.isCallExpression(parent) && parent.expression === at || ts.isPrefixUnaryExpression(parent) || ts.isIfStatement(parent) || ts.isConditionalExpression(parent) && parent.condition === at ||
+				ts.isBinaryExpression(parent) && (parent.left === at && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken ||
+					[ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken].includes(parent.operatorToken.kind));
+		};
+		const isMember = name => !name || !(ts.isIdentifier(name) || ts.isStringLiteral(name)) || members.has(name.text);
+		const take = node => {
+			if (ts.isPropertyAccessExpression(node) ? isMember(node.name) && !isUsedInPlace(node) :
+				ts.isElementAccessExpression(node) ? (ts.isStringLiteral(node.argumentExpression) ? isMember(node.argumentExpression) : this.checker.getTypeAtLocation(node).getCallSignatures().length > 0) && !isUsedInPlace(node) :
+					ts.isBindingElement(node) ? ts.isObjectBindingPattern(node.parent) && !node.dotDotDotToken && isMember(node.propertyName ?? node.name) :
+						ts.isObjectLiteralExpression(node) && (ts.isBinaryExpression(outer(node).parent) && outer(node).parent.left === outer(node) || ts.isForOfStatement(node.parent)) && node.properties.some(item => isMember(item.name)))
+				lent.isTaken = true;
+			if (!lent.isTaken) ts.forEachChild(node, take);
+		};
+		if (members.size && !lent.isTaken) files.forEach(take);
+		return lent;
 	}
 	// What the methods of a literal read through this.
 	#readsThis(literal, made) {

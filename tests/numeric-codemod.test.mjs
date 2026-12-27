@@ -27,7 +27,9 @@ test('7a covers the reviewed SDK inventory deterministically and preserves runti
 		const original = fs.readFileSync(path.join(sdk, file), 'utf8');
 		assert.equal(files.get(file), original, file);
 		function check(node) {
-			if (node.kind === ts.SyntaxKind.NumberKeyword) {
+			// Awaited<T> asks whether U is any plain value. No value has the type of such a test.
+			const isAsked = ts.isUnionTypeNode(node.parent ?? node) && ts.isConditionalTypeNode(node.parent.parent) && node.parent.parent.extendsType === node.parent;
+			if (node.kind === ts.SyntaxKind.NumberKeyword && !isAsked) {
 				assert.equal(file, 'primitives.d.ts');
 				assert.ok(ts.isIntersectionTypeNode(node.parent));
 				assert.equal(node, node.parent.types[0]);

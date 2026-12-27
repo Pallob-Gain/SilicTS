@@ -42,6 +42,8 @@ const selections = {
 	// await Thread.spawn(() => 4 + 5).join();
 	threads: fixedSelection({ valueOperations: [0, 1, 24, 26], languageFeatures: ['packed-records'],
 		nativeImports: [{ name: 'silicts.thread.join' }, { name: 'silicts.thread.spawn' }], asyncCheckpoints: true }),
+	// silicts flash --profile measures the parts of an await.
+	'profiling of awaits': ['profiling', ...fixedSelection({ valueOperations: [1, 47], languageFeatures: ['packed-records'], asyncCheckpoints: true })],
 };
 
 /**

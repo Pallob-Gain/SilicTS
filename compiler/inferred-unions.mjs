@@ -19,7 +19,7 @@ const isNew = node => ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExp
  * knows this record as a { v: i32 } alone. This class looks for such a name.
  */
 export class InferredUnions {
-	#links = new Map(); #stores = []; #found; #shown = new Map();
+	#links = new Map(); #stores = []; #found; #shown = new Map(); #open = [];
 	constructor(types) { this.types = types; this.checker = types.checker; }
 	/** Whether the program wrote no type for this record. */
 	isInferred(item) { return item.kind === 'object' && !!literalOf(item.type); }
@@ -35,10 +35,12 @@ export class InferredUnions {
 	later(store) { this.#stores.push(store); }
 	/** Reports each store that another name can see. */
 	settle(report) { for (const store of this.#stores) if (this.#isSeen(store)) report(store); }
-	#isSeen({ records, owner, key, accepts }) {
+	#isSeen({ records, owner, key, accepts, taking, differs }) {
 		const isCovered = item => { const field = key === undefined ? undefined : this.types.property(item, key); return !!field && accepts(item); };
 		const field = key !== undefined && this.checker.getPropertyOfType(owner, key), declared = field && this.checker.getTypeOfSymbol(field);
-		const literals = new Set(records.map(record => literalOf(record.type)));
+		// The names of a list that a call or a pattern made show other symbols than its literals.
+		const shown = arms(owner).filter(type => literalOf(type)), of = isTaking => shown.filter(type => isCovered(this.types.type(type)) === isTaking).map(literalOf);
+		const literals = new Set([...records.map(record => literalOf(record.type)), ...of(false)]);
 		for (const literal of literals) {
 			for (const other of this.#links.get(literal) ?? []) {
 				const symbol = literalOf(other.type);
@@ -50,9 +52,24 @@ export class InferredUnions {
 				if (nodes.some(node => !this.#isHarmless(node, key, declared))) return true;
 			}
 		}
+		if (!differs) return false;
+		// The new null of an { e: 'bad', n: null } makes a test of e show it as an { e: null, n: i32 }.
+		const takers = new Set([...taking.map(record => literalOf(record.type)), ...of(true)]);
+		for (const literal of takers) {
+			for (const other of this.#links.get(literal) ?? []) if (literalOf(other.type)) takers.add(literalOf(other.type));
+			for (const [group, nodes] of this.#uses(literal)) {
+				if (group && arms(group).some(type => literals.has(literalOf(type)))) continue;
+				const isSafe = (name, access) => {
+					const field = differs(name) && this.checker.getPropertyOfType(owner, name);
+					return !differs(name) || !!field && !!this.types.narrowing?.isTested(access, this.checker.getTypeOfSymbol(field));
+				};
+				if (nodes.some(node => !this.#isHarmless(node, key, declared, isSafe))) return true;
+			}
+		}
 		return false;
 	}
-	#isHarmless(node, key, declared) {
+	// isSafe tells for a record that takes the value which fields keep their types.
+	#isHarmless(node, key, declared, isSafe) {
 		if (isNew(unwrap(node))) return true;
 		const access = outer(node).parent;
 		if (!(ts.isPropertyAccessExpression(access) || ts.isElementAccessExpression(access)) || unwrap(access.expression) !== unwrap(node)) return false;
@@ -61,6 +78,7 @@ export class InferredUnions {
 		const argument = ts.isElementAccessExpression(access) && this.checker.getTypeAtLocation(access.argumentExpression);
 		const name = !argument ? access.name.text : argument.isStringLiteral() || argument.isNumberLiteral() ? String(argument.value) : undefined;
 		if (name === undefined || key === undefined) return false;
+		if (isSafe) return name === key || isSafe(name, access);
 		if (name !== key) return true;
 		const place = outer(access), { parent } = place;
 		if (ts.isBinaryExpression(parent) && parent.left === place && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) return true;
@@ -93,10 +111,20 @@ export class InferredUnions {
 		const result = new Map(), add = (literal, group) => result.set(literal, (result.get(literal) ?? new Set()).add(group));
 		this.#shown.set(type, result);
 		const inner = part => { for (const [literal, groups] of this.#records(part)) for (const group of groups) add(literal, group); };
-		if (type.isUnionOrIntersection()) for (const part of type.types) {
-			const literal = type.isUnion() && literalOf(part);
-			if (literal) { add(literal, type); this.#fields(part, inner); } else inner(part);
+		if (type.isUnionOrIntersection()) {
+			const literals = type.isUnion() ? type.types.filter(literalOf) : [];
+			for (const part of type.types) if (literals.includes(part)) add(literalOf(part), type); else inner(part);
+			// rows[1].p shows the p of every record of the list.
+			for (const name of new Set(literals.flatMap(part => part.getProperties().map(field => field.name)))) {
+				const fields = literals.map(part => this.checker.getPropertyOfType(part, name)).filter(Boolean).map(field => this.checker.getTypeOfSymbol(field));
+				if (fields.length === literals.length) inner(this.checker.getUnionType(fields)); else fields.forEach(inner);
+			}
+			for (const part of literals) for (const info of this.checker.getIndexInfosOfType(part)) inner(info.type);
 		} else if (type.flags & ts.TypeFlags.Object) {
+			// type D<T> = { next: D<T[]> } has no end. Its second level shows nothing new.
+			const isOpen = this.#open.filter(symbol => symbol === type.symbol).length > 1;
+			if (isOpen && !(type.objectFlags & ts.ObjectFlags.Reference)) return result;
+			this.#open.push(type.symbol);
 			const literal = literalOf(type);
 			if (literal) add(literal, undefined);
 			if (type.objectFlags & ts.ObjectFlags.Reference) this.checker.getTypeArguments(type).forEach(inner);
@@ -106,6 +134,7 @@ export class InferredUnions {
 				inner(signature.getReturnType());
 				for (const parameter of signature.getParameters()) inner(this.checker.getTypeOfSymbol(parameter));
 			}
+			this.#open.pop();
 		}
 		return result;
 	}

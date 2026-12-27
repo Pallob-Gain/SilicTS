@@ -130,6 +130,8 @@ class Flow {
 		const home = ts.isSourceFile(owner) ? undefined : owner;
 		this.local = !steps.length && functionOwner(root.valueDeclaration) === home && check.local(root, home);
 		this.unstable = reference.unstable;
+		// No store turns a { v: string } into an { v: i32 }, so other code cannot change what a test of a fixed r has found.
+		this.isKept = isOpen === 'store' && steps.length === 1 && !check.sound.assignments.get(root)?.length;
 	}
 	/** The state at a read or at the place that creates a function. The walk does not reach dead code. */
 	answer(node) { return this.states.get(node) ?? (this.ended ? this.all : undefined); }
@@ -167,7 +169,7 @@ class Flow {
 	// Events.
 	thrown(state) { const handler = this.#handlers.at(-1); if (handler) handler.thrown = join(handler.thrown, state); }
 	change(stores, state) {
-		if (!state || this.local || !this.check.affects(stores, this.reference)) return state;
+		if (!state || this.local || this.isKept || !this.check.affects(stores, this.reference)) return state;
 		this.#events++;
 		this.thrown(this.all);
 		return this.all;
@@ -852,7 +854,7 @@ export class NarrowingCheck {
 	/** The parts of the declared type that a field can still have after the tests before this place. */
 	possible(node, declared) {
 		const reference = this.reference(node), parts = items(declared);
-		return reference ? [...this.#solve(() => this.ask(this.flow(node, reference, parts, true), node))] : [...parts];
+		return reference ? [...this.#solve(() => this.ask(this.flow(node, reference, parts, 'store'), node))] : [...parts];
 	}
 	/** The same types for a read of a variable without a declared type, and for the result of `&&`. */
 	hidden(node) {

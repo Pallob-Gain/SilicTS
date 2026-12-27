@@ -1426,7 +1426,7 @@ impl Machine<'_> {
             self.native.asynchronous.await_profile.finish(AwaitPhase::Release, start);
         }
         #[cfg(feature = "profiling")]
-        scheduler.await_profile.record(AwaitOutcome::NewSite);
+        self.native.asynchronous.await_profile.record(AwaitOutcome::NewSite);
         self.resume = pc + 1;
         self.advance_await(pc, true, quiet)
     }

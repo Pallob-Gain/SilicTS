@@ -294,18 +294,19 @@ export class SoundTypes {
 	// The type arguments that an instance gives to the class of a member.
 	// An initializer such as new Map<int, T>() names the class parameter.
 	ownerBindings(description, declaration) {
-		let type = description.type, bindings = description.substitutions ?? new Map();
 		const seen = new Set();
-		while (type?.target && !seen.has(type.target)) {
-			seen.add(type.target);
-			const own = new Map(bindings), args = this.checker.getTypeArguments(type);
-			for (const [i, parameter] of (type.target.typeParameters ?? []).entries())
+		// An interface can extend several others, and one without type parameters has no target.
+		const search = (type, bindings) => {
+			const target = type?.target ?? (type?.isClassOrInterface() ? type : undefined);
+			if (!target || seen.has(target)) return;
+			seen.add(target);
+			const own = new Map(bindings), args = type.target ? this.checker.getTypeArguments(type) : [];
+			for (const [i, parameter] of (target.typeParameters ?? []).entries())
 				if (args[i]) own.set(parameter, this.type(args[i], bindings));
 			if (type.symbol === declaration.parent?.symbol || type.symbol?.declarations?.includes(declaration.parent)) return own;
-			type = type.target.isClassOrInterface() ? this.checker.getBaseTypes(type.target)[0] : undefined;
-			bindings = own;
-		}
-		return bindings;
+			for (const base of target.isClassOrInterface() ? this.checker.getBaseTypes(target) : []) { const found = search(base, own); if (found) return found; }
+		};
+		return search(description.type, description.substitutions ?? new Map()) ?? description.substitutions ?? new Map();
 	}
 	property(description, name, at) {
 		if (!description || name === undefined) return;
@@ -492,6 +493,9 @@ export class SoundTypes {
 				const parameter = this.checker.getTypeAtLocation(signature.declaration.typeParameters[index]);
 				// The type of a Store<1 | 3> already names the storage.
 				if (name && name !== 'f64' && this.literalStorage(result.get(parameter)) === name) continue;
+				// w(4, p) of a Promise<i32> stores any i32, although TypeScript shows 4 for its T.
+				const own = result.get(parameter);
+				if (own?.kind === 'native' && own.name === name && !own.members && !own.enumeration && this.parts(shown?.[index]).some(part => part.flags & ts.TypeFlags.NumberLiteral)) continue;
 				if (name && name !== 'f64') result.set(parameter, this.showing(this.stored({ type: shown?.[index], enumeration: result.get(parameter)?.enumeration }, name), shown?.[index] ? this.type(shown[index]) : undefined));
 				else if (name && this.parts(shown?.[index]).some(part => this.nativeKind(part)))
 					result.set(parameter, this.union(this.parts(shown[index]).map(part => this.nativeKind(part) || part.flags & ts.TypeFlags.NumberLike ? { kind: 'number' } : this.type(part, outer))));
@@ -523,28 +527,33 @@ export class SoundTypes {
 		for (const key of known) if (names.has(key)) result.set(key, this.#isExactType(names.get(key)) ? names.get(key) : this.opened(result.get(key), names.get(key)));
 		// The parameters and the result of a returned (r: { v: A }) => B name it as well.
 		if (this.machine && signature?.declaration && ts.isFunctionLike(signature.declaration) && !ts.isJSDocSignature(signature.declaration) && !isOwner) {
-			const made = this.checker.getSignatureFromDeclaration(signature.declaration), given = new Map();
-			if (made) this.#instances(made, signature, given);
-			for (const [key, type] of given) if (!own.has(key) && !result.has(key)) { const value = this.type(type, outer); if (this.#isExactType(value)) result.set(key, value); }
+			const made = this.checker.getSignatureFromDeclaration(signature.declaration), given = new Map(), guessed = new Map();
+			if (made) this.#instances(made, signature, given, guessed);
+			for (const [key, types] of new Map([...guessed, ...given])) if (!own.has(key) && !result.has(key)) { const value = this.union(types.map(type => this.type(type, outer))); if (this.#isExactType(value)) result.set(key, value); }
 		}
 		return result;
 	}
-	// The type of each type parameter in shown, which TypeScript has made from pattern.
-	#instances(pattern, shown, found, open = new Set()) {
+	// The types of each type parameter in shown, which TypeScript has made from pattern.
+	// The T of an x?: T can hold an undefined itself. guessed keeps such a T until another place names it.
+	#instances(pattern, shown, found, guessed, open = new Set()) {
 		if (!pattern || !shown || pattern === shown || open.has(pattern)) return;
 		open = new Set([...open, pattern]);
-		const each = (a, b) => { if (a?.length && a.length === b?.length) for (const [i, item] of a.entries()) this.#instances(item, b[i], found, open); };
+		const each = (a, b) => { if (a?.length && a.length === b?.length) for (const [i, item] of a.entries()) this.#instances(item, b[i], found, guessed, open); };
 		if (pattern.parameters) {
 			const typesOf = signature => [...signature.parameters.map(item => this.checker.getTypeOfSymbol(item)), this.checker.getReturnTypeOfSignature(signature)];
 			return each(typesOf(pattern), typesOf(shown));
 		}
-		if (pattern.flags & ts.TypeFlags.TypeParameter) return void (found.has(pattern) || found.set(pattern, shown));
+		if (pattern.flags & ts.TypeFlags.TypeParameter) return void (found.has(pattern) || found.set(pattern, [shown]));
 		if (pattern.aliasTypeArguments && pattern.aliasSymbol === shown.aliasSymbol) return each(pattern.aliasTypeArguments, shown.aliasTypeArguments);
 		const parts = type => (type.isUnion() ? type.types : [type]).filter(item => !(item.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)));
 		if (pattern.isUnion()) {
 			const own = parts(pattern), others = parts(shown);
-			if (own.length === 1) return this.#instances(own[0], own[0].flags & ts.TypeFlags.TypeParameter ? this.checker.getNonNullableType(shown) : others.length === 1 ? others[0] : undefined, found, open);
-			for (const item of own) { const same = others.filter(other => item.symbol && other.symbol === item.symbol); if (same.length === 1) this.#instances(item, same[0], found, open); }
+			if (own.length === 1 && own[0].flags & ts.TypeFlags.TypeParameter) {
+				const isEmpty = part => part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null), empty = this.parts(shown).filter(part => isEmpty(part) && !pattern.types.some(other => other.flags & part.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)));
+				return void (guessed.has(own[0]) || guessed.set(own[0], [this.checker.getNonNullableType(shown), ...empty]));
+			}
+			if (own.length === 1) return this.#instances(own[0], others.length === 1 ? others[0] : undefined, found, guessed, open);
+			for (const item of own) { const same = others.filter(other => item.symbol && other.symbol === item.symbol); if (same.length === 1) this.#instances(item, same[0], found, guessed, open); }
 			return;
 		}
 		if (!pattern.symbol && !this.checker.isTupleType(pattern) || pattern.symbol !== shown.symbol) return;
@@ -558,14 +567,25 @@ export class SoundTypes {
 		if (ts.isArrayLiteralExpression(node)) return node.elements.every(item => !ts.isSpreadElement(item) && this.#isNewEmpty(item));
 		if (ts.isObjectLiteralExpression(node)) return node.properties.every(item => ts.isPropertyAssignment(item) && this.#isNewEmpty(item.initializer));
 		if (ts.isConditionalExpression(node)) return this.#isNewEmpty(node.whenTrue) && this.#isNewEmpty(node.whenFalse);
-		if (ts.isNewExpression(node)) return (node.arguments ?? []).every(item => this.#isNewEmpty(item));
-		const seen = new Set(), isEmpty = type => {
-			if (!type || seen.has(type)) return false;
-			seen.add(type);
-			return !!(type.flags & ts.TypeFlags.Never) || (type.isUnion() ? type.types : type.objectFlags & ts.ObjectFlags.Reference ? this.checker.getTypeArguments(type) :
-				type.getCallSignatures().length ? [] : type.getProperties().map(item => this.checker.getTypeOfSymbol(item))).some(isEmpty);
+		const type = this.checker.getTypeAtLocation(node), isBuiltIn = item => !!(item.target ?? item).isClassOrInterface?.() && !!item.symbol?.declarations?.every(at => at.getSourceFile().isDeclarationFile);
+		// () => [] makes a list for each call. A body of statements can return an existing one.
+		if (ts.isArrowFunction(node) && !ts.isBlock(node.body) && this.#isNewEmpty(node.body)) return true;
+		// A list in a field, an index, a parameter or a result has another name. Only a function that never returns shows a never without one.
+		const seen = new Set(), holds = item => {
+			if (!item || seen.has(item)) return false;
+			if (item.flags & ts.TypeFlags.Never || seen.size > 1000) return true;
+			seen.add(item);
+			if (item.isUnionOrIntersection()) return item.types.some(holds);
+			if (!(item.flags & ts.TypeFlags.Object)) return false;
+			if (item.objectFlags & ts.ObjectFlags.Reference && this.checker.getTypeArguments(item).some(holds)) return true;
+			if (this.checker.isArrayType(item) || this.checker.isTupleType(item) || isBuiltIn(item)) return false;
+			const returns = item.getCallSignatures().map(signature => this.checker.getReturnTypeOfSignature(signature)).filter(result => !(result.flags & ts.TypeFlags.Never));
+			return [...returns, ...item.getCallSignatures().flatMap(signature => signature.parameters).concat(item.getProperties()).map(part => this.checker.getTypeOfSymbol(part)),
+				...this.checker.getIndexInfosOfType(item).map(info => info.type)].some(holds);
 		};
-		return !isEmpty(this.checker.getTypeAtLocation(node));
+		// The fields of a new instance are new, except where the class itself names a never[].
+		if (ts.isNewExpression(node)) return (node.arguments ?? []).every(item => this.#isNewEmpty(item)) && (isBuiltIn(type) || !holds(type.target ?? type));
+		return !holds(type);
 	}
 	// TypeScript shows only number for some machine types.
 	#isExactType(value, seen = new Set()) {
@@ -659,7 +679,8 @@ export class SoundTypes {
 			const isList = item => item.kind === 'union' ? item.items.every(isList) : ['array', 'tuple'].includes(item.kind);
 			// The T of an inherited method belongs to the base class.
 			const own = receiver.kind === 'parameter' && receiver.constraint || receiver;
-			const inherited = parameters.length && ts.isClassLike(declaration.parent) && own.type?.target?.isClassOrInterface() && own.type.symbol !== this.checker.getTypeAtLocation(declaration.parent).symbol ? this.ownerBindings(own, declaration) : undefined;
+			const isOwned = ts.isClassLike(declaration.parent) || ts.isInterfaceDeclaration(declaration.parent) && !declaration.getSourceFile().isDeclarationFile;
+			const inherited = parameters.length && isOwned && (own.type?.target ?? own.type)?.isClassOrInterface() && own.type.symbol !== this.checker.getTypeAtLocation(declaration.parent).symbol ? this.ownerBindings(own, declaration) : undefined;
 			parameters.forEach((parameter, index) => { const value = isList(receiver) ? this[['filter', 'find', 'map', 'slice'].includes(declaration.name?.text) ? 'made' : 'alias'](this.element(receiver)) : inherited ? inherited.get(this.checker.getTypeAtLocation(parameter)) : receiver.args?.[index]; if (!value) return; const key = this.checker.getTypeAtLocation(parameter); result.set(key, value); if (this.machine && value.kind !== 'any') stored.set(key, value); });
 		}
 		for (let index = 0; index < Math.min(node.arguments?.length ?? 0, parameters.length); index++) {
@@ -1325,7 +1346,11 @@ export class SoundTypes {
 		// A method of Box<T> can return Box<U> or Box<Box<T>>. Every such type has the
 		// same members, and its arguments were checked above.
 		const depth=open.get(description.symbol) ?? 0;
-		if((description.args?.length || description.substitutions?.size) && depth>=3)return;
+		if((description.args?.length || description.substitutions?.size || description.type?.aliasTypeArguments) && depth>=3){
+			// The arguments of an alias such as D<T[]> are not among the args.
+			for(const item of description.type?.aliasTypeArguments ?? []){const issue=inner(this.type(item,description.substitutions),'type argument: ');if(issue)return issue;}
+			return;
+		}
 		open.set(description.symbol,depth+1);
 		try{
 			for(const signature of [...(description.type?.getCallSignatures() ?? []),...(description.type?.getConstructSignatures() ?? [])]){

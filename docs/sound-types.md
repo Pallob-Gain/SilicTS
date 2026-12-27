@@ -249,6 +249,19 @@ const rows = [{ id: 1, value: 2 }, { id: 2, value: null }];
 rows[0]!.value = null;
 ```
 
+The store is an error if a test of one field hides a type of another field:
+
+```ts
+const samples = [{ value: 5, time: 10 }, { value: null, time: null }];
+// samples[1]!.value = 7;             // error
+for (const s of samples) {
+	if (s.value !== null) console.log(s.time); // shown as a number
+}
+```
+
+Write the type of the list, such as `{ value: i32 | null; time: i32 | null }[]`. Then the
+store is correct, and `s.time` needs a test of its own.
+
 Method and setter parameters are checked contravariantly. An implementation must
 accept everything promised by its public signature. Optional/default parameter
 capabilities cannot be dropped when assigning functions. Do not hide a mismatch
