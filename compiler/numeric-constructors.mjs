@@ -32,8 +32,8 @@ export function projectedArgument(type, widths, tools) {
 		const args = t.aliasSymbol ? t.aliasTypeArguments ?? [] : t.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(t) : [];
 		const count = decl.typeParameters?.length ?? 0;
 		if (args.length < count || args.length > count + 1) return;
-		const items = args.slice(0, count).map((item, i) => project(item, [...path, 'type' + i]));
-		if (!items.every(Boolean)) return;
+		const items = all(args.slice(0, count), (item, i) => project(item, [...path, 'type' + i]));
+		if (!items) return;
 		const name = '__Named' + names.size;
 		names.set(name, decl);
 		return name + (count ? '<' + items.join(',') + '>' : '');
@@ -67,9 +67,26 @@ export function projectedArgument(type, widths, tools) {
 	}
 	const isRecord = t => !!(t.symbol?.flags & (ts.SymbolFlags.ObjectLiteral | ts.SymbolFlags.TypeLiteral)) && !t.getCallSignatures().length &&
 		!t.getConstructSignatures().length && !checker.getIndexInfosOfType(t).length;
-	// The arms { kind: 'a', v: int } | { kind: 'b', v: f64 } have their own slots.
+	// A type that names itself without an alias has no text. The first part without a text ends the
+	// walk, because { kind: 'a'; next?: S } | { kind: 'b'; next?: S } would double it at every level.
+	const open = new Set();
+	const all = (list, read) => {
+		const items = [];
+		for (const [i, item] of list.entries()) {
+			const text = read(item, i);
+			if (!text) return;
+			items.push(text);
+		}
+		return items;
+	};
 	function project(t, path, apart = false) {
-		if (!t || path.length > 32) return;
+		if (!t || path.length > 32 || open.has(t)) return;
+		if (!(t.flags & (ts.TypeFlags.Object | ts.TypeFlags.Union))) return projected(t, path, apart);
+		open.add(t);
+		try { return projected(t, path, apart); } finally { open.delete(t); }
+	}
+	// The arms { kind: 'a', v: int } | { kind: 'b', v: f64 } have their own slots.
+	function projected(t, path, apart) {
 		const members = (t.isUnion() ? t.types : [t]).filter(item => item.flags & ts.TypeFlags.EnumLike && annotated(item));
 		if (members.length && (!t.isUnion() || members.length === t.types.length)) return enumeration(members, path);
 		if (t.aliasSymbol && !(t.isUnion() ? checker.isTypeAssignableTo(t, checker.getNumberType()) : annotated(t))) return named(t, path);
@@ -94,8 +111,9 @@ export function projectedArgument(type, widths, tools) {
 			// TS normalizes the records of one literal into a union. They
 			// still share the slots of that literal.
 			const values = tools.literalWidth ? t.types.filter(isValue) : [];
-			const items = t.types.filter(item => !members.includes(item) && !values.includes(item)).map((item, _, arms) => project(item, path,
-				!!(item.flags & ts.TypeFlags.Object) && (apart || arms.filter(isRecord).length > 1)));
+			const arms = t.types.filter(item => !members.includes(item) && !values.includes(item)), isApart = apart || arms.filter(isRecord).length > 1;
+			const items = all(arms, item => project(item, path, !!(item.flags & ts.TypeFlags.Object) && isApart));
+			if (!items) return;
 			if (members.length) items.push(enumeration(members, path));
 			if (values.length) items.push(literals(values, path));
 			return items.every(Boolean) ? '(' + [...new Set(items)].join('|') + ')' : undefined;
@@ -105,8 +123,8 @@ export function projectedArgument(type, widths, tools) {
 			if (item) return t.symbol?.name === 'ReadonlyArray' ? '(readonly ' + item + '[])' : item + '[]';
 		} else if (checker.isTupleType(t)) {
 			if (t.target.elementFlags.some(flag => flag !== ts.ElementFlags.Required)) return;
-			const items = checker.getTypeArguments(t).map((item, i) => project(item, [...path, i], apart));
-			if (items.every(Boolean)) return t.target.readonly ? '(readonly [' + items.join(',') + '])' : '[' + items.join(',') + ']';
+			const items = all(checker.getTypeArguments(t), (item, i) => project(item, [...path, i], apart));
+			if (items) return t.target.readonly ? '(readonly [' + items.join(',') + '])' : '[' + items.join(',') + ']';
 		} else if (isRecord(t)) {
 			const properties = [];
 			for (const field of t.getProperties()) {

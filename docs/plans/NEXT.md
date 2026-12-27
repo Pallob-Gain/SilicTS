@@ -184,11 +184,15 @@ None of these blocks a stage. Each is a task of its own.
   same fault.
 - **Hidden fields.** Three forms can stop the program, also in the published version of
   2026-12-23. The record `{ v: 'q', get: a.get }` takes a function expression from `a`
-  that reads a `this.v` of another type, when the type of `a` hides that function. A
-  spread copies a field that the type of the record hides, as in
-  `const s: { a: i32 } = r; const y: { a: i32; w?: string } = { ...s }` when `r` has a
-  number in `w`. A JavaScript module can store another type into a record of a typed
+  that reads a `this.v` of another type. So do `b.get = a.get`, `Object.assign` and
+  `{ ...a, v: 'q' }`, because TypeScript never compares the `this` of a function. A
+  check must still accept shared functions such as `{ x, y, sum: proto.sum }` and
+  `{ ...proto, x, y }`. A spread copies a field that the type of the record hides, as
+  in `const s: { a: i32 } = r; const y: { a: i32; w?: string } = { ...s }` when `r` has
+  a number in `w`. A JavaScript module can store another type into a record of a typed
   module.
+- **Line ends of drivers.** The checksum of a driver reads the bytes of its files. Two
+  checkouts with other line ends give one GUI program two different packages.
 - **Default exports.** `export default []` of a JavaScript module cannot be used in a
   loop or a spread. `export default` of a `let` exports only the value if a type has
   the same name.
