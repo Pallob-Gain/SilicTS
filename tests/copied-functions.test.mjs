@@ -379,6 +379,114 @@ test('a record takes a function that can read each of its fields', t => compareA
 		const base = { p: { x: 0.5 }, sum() { return this.p.x + 1; } };
 		const mk = (n: boolean) => ({ ...base, p: { x: n ? 4.5 : 7 } }); console.log(mk(true).sum(), mk(false).sum());
 	`, '5.5 8'],
+	['const beside literal forEach', `
+		const LED = 4;
+		const pins = [{ pin: LED, on() { return this.pin; } }, { pin: 5, on() { return this.pin * 10; } }];
+		pins.forEach(p => console.log(p.on()));
+	`, '4', '50'],
+	['jobs', `const base = 100; const jobs = [{ every: base, run() { return 'a' + this.every; } }, { every: 250, run() { return 'b' + this.every; } }]; jobs.forEach((j, i) => console.log(i, j.run()));`, '0 a100', '1 b250'],
+	['pick', `function pick(n: i32) { return n > 3 ? { pin: n, on() { return this.pin; } } : { pin: 5, on() { return this.pin * 10; } }; }  console.log([1, 7].map(i => pick(i)).map(p => p.on()).join());`, '50,7'],
+	['views', `const W = 320, H = 240; const views = [{ w: W, h: 40, area() { return this.w * this.h; } }, { w: W, h: H - 40, area() { return this.w * this.h; } }]; console.log(views.reduce((s, v) => s + v.area(), 0));`, '76800'],
+	['find', `const LED = 4; const pins = [{ pin: LED, on() { return this.pin; } }, { pin: 5, on() { return this.pin * 10; } }]; console.log(pins.find(p => p.pin === 5)!.on(), pins.filter(p => p.pin > 1).length);`, '50 2'],
+	['id copy', `function id<T>(v: T): T { return v; } const base = { v: 1, get() { return this.v * 2; } }; console.log(id({ ...base, v: 4 }).get());`, '8'],
+	['box copy', `function box<T>(v: T) { return { v }; } const base = { v: 1, get() { return this.v * 2; } }; console.log(box({ ...base, v: 4 }).v.get());`, '8'],
+	['listOf copy', `function listOf<T>(v: T): T[] { return [v]; } const base = { v: 1, get() { return this.v * 2; } }; console.log(listOf({ ...base, v: 4 })[0]!.get());`, '8'],
+	['set copy', `const base = { v: 1, get() { return this.v * 2; } }; const s = new Set([{ ...base, v: 4 }]); for (const x of s) console.log(x.get());`, '8'],
+	['map copy', `const base = { v: 1, get() { return this.v * 2; } }; const s = new Map([['a', { ...base, v: 4 }]]); console.log(s.get('a')!.get());`, '8'],
+	['sensor', `
+		interface Sensor { name: string; min: f32; max: f32; range(): string; }
+		const def: Sensor = { name: '', min: 0, max: 1, range() { return this.name + this.min + '..' + this.max; } };
+		const temp = { ...def, name: 't', max: 100 };
+		const hum = { ...def, name: 'h' };
+		console.log(temp.range(), hum.range());
+	`, 't0..100 h0..1'],
+	['lamp level', `const lamp = { level: 0.5, show() { return this.level * 2; } }; const l = { ...lamp, level: 1 }; console.log(l.show(), l.level);`, '2 1'],
+	['u8 address', `interface Dev { addr: u8; show(): string } const d: Dev = { addr: 1, show() { return 'a' + this.addr; } }; const e = { ...d, addr: 0x20 }; console.log(e.show());`, 'a32'],
+	['i64 ms', `interface Dev { ms: i64; show(): string } const d: Dev = { ms: 1, show() { return 'a' + this.ms; } }; const e = { ...d, ms: 50 }; console.log(e.show());`, 'a50'],
+	['row nullable', `
+		interface Row { v: i32 | null; twice(): i32; }
+		const base = { v: 1, twice() { return this.v * 2; } };
+		const r: Row = { ...base, v: 2 };
+		console.log(r.twice());
+	`, '4'],
+	['row optional', `
+		interface Row { v?: i32; twice(): i32; }
+		const base = { v: 1, twice() { return this.v * 2; } };
+		const r: Row = { ...base, v: 2 };
+		console.log(r.twice());
+	`, '4'],
+	['row list push', `
+		interface Row { v: i32 | null; twice(): i32; }
+		const base = { v: 1, twice() { return this.v * 2; } }; const l: Row[] = [];
+		l.push({ ...base, v: 5 }); console.log(l[0]!.twice());
+	`, '10'],
+	['factory', `
+		interface Row { v: i32 | null; show(): string; }
+		const base: Row = { v: null, show() { return 'x' + this.v; } };
+		const mk = (v: i32) => ({ ...base, v });
+		const r: Row = mk(1);
+		console.log(r.show());
+	`, 'x1'],
+	['factory optional', `
+		interface Row { v?: i32; show(): string; }
+		const base: Row = { show() { return 'x' + this.v; } };
+		const mk = (v: i32) => ({ ...base, v });
+		const r: Row = mk(1);
+		console.log(r.show());
+	`, 'x1'],
+	['factory plain function', `
+		interface Row { v: i32 | null; show(): string; }
+		const base: Row = { v: null, show: () => 'x' };
+		function mk(v: i32) { return { ...base, v }; }
+		const r: Row = mk(1);
+		console.log(r.show(), r.v);
+	`, 'x 1'],
+	['factory arg', `
+		interface Row { st: 'on' | 'off'; show(): string; }
+		const base: Row = { st: 'off', show() { return 'x' + this.st; } };
+		const mk = () => ({ ...base, st: 'on' as const }); function print(r: Row) { console.log(r.show()); }
+		print(mk());
+	`, 'xon'],
+	['patch optional', `
+		const timer = { ms: 100, label: 'tick', text() { return this.label + ':' + this.ms; } };
+		const options: { ms?: i32; label?: string } = { ms: 250 };
+		const mine = { ...timer, ...options };
+		console.log(mine.text());
+	`, 'tick:250'],
+	['traits', `
+		const lamp = { level: 1, text: function () { return 'L' + this.level; } };
+		const traits = { text: lamp.text };
+		const spot = { ...traits, level: 3 };
+		console.log(lamp.text(), spot.text());
+	`, 'L1 L3'],
+	['traits direct', `
+		const lamp = { level: 1, text: function () { return 'L' + this.level; } };
+		const traits = { text: lamp.text };
+		const spot = { level: 3, text: traits.text };
+		console.log(lamp.text(), spot.text());
+	`, 'L1 L3'],
+	['find or literal', `
+		const l = [{ pin: 4, on() { return this.pin; } }];
+		const p = l.find(x => x.pin === 2) ?? { pin: 5, on() { return this.pin; } };
+		console.log(p.on());
+	`, '5'],
+	['lamp computed', `const lamp = { level: 0.5, show() { return this.level * 2; } }; function mk(n: i32) { return { ...lamp, level: n * 3 }; } console.log(mk(1).show(), mk(2).level);`, '6 6'],
+	['lamp list', `const lamp = { level: 0.5, show() { return this.level * 2; } }; const l = [{ ...lamp }, { ...lamp, level: 3 }, { ...lamp, level: 1.5 }]; for (const x of l) console.log(x.show());`, '1', '6', '3'],
+	['lamp list only new', `const lamp = { level: 0.5, show() { return this.level * 2; } }; const l = [{ ...lamp, level: 2 }, { ...lamp, level: 3 }]; for (const x of l) console.log(x.show(), x.level / 4);`, '4 0.5', '6 0.75'],
+	['lamp two levels', `const lamp = { level: 0.5, show() { return this.level * 2; } }; const a = { ...lamp, level: 1 }; const b = { ...a, level: 3 }; console.log(a.show(), b.show(), b.level / 2);`, '2 6 1.5'],
+	['lamp in function map', `const lamp = { level: 0.5, show() { return this.level * 2; } }; console.log([1, 2].map(n => ({ ...lamp, level: 4 }).show()).join());`, '8,8'],
+	['traits beside index', `
+		const lamp = { level: 1, text: function () { return 'L' + this.level; } };
+		const traits = { text: lamp.text }; const names = ['a', 'b']; const table: Record<string, i32> = { a: 1 };
+		const spot = { ...traits, level: 3 }; for (let i = 0; i < 2; i++) console.log(names[i]!); for (const n of ['a']) console.log(table[n]!);
+		console.log(lamp.text(), spot.text());
+	`, 'a', 'b', '1', 'L1 L3'],
+	['own f32 two', `
+		function run(this: { n: f32 }) { return 'q' + this.n * 2; }
+		const r1 = { n: 1.5, run }; const r2 = { ...r1, n: 7 }; console.log(r2.run(), r2.n);
+	`, 'q14 7'],
+	['taken out ok', `const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; const { show } = a; const c = { v: 3, show }; console.log(c.show());`, 'v4'],
+	['taken out text', `const lamp = { level: 1, text: function () { return 'L' + this.level; } }; const { text } = lamp; const traits = { text }; const spot = { ...traits, level: 3 }; console.log(lamp.text(), spot.text());`, 'L1 L3'],
 ]));
 
 test('a new number has the type of its slot in all records and lists that share it', t => compareAll(t, [
@@ -595,7 +703,141 @@ test('a new number has the type of its slot in all records and lists that share 
 		function f(o = { x: 0.5 }) { return o.x; }
 		const w: i32 = 7; console.log(f({ x: w }), f());
 	`, '7 0.5'],
+	['w221.txt after an assignment', `type L = 0.5 | 1 | 5; function wrap<T>(v: T) { return { v }; } const level: L = 5; console.log(wrap([level]).v[0]! / 2);`, '2.5'],
+	['w221.txt after a test', `type L = 0.5 | 1 | 5; function wrap<T>(v: T) { return { v }; } function f(l: L) { if (l === 1) console.log(wrap([l]).v[0]! + 1); } f(1);`, '2'],
+	['w221.txt loop over the list', `type L = 0.5 | 1 | 5; function wrap<T>(v: T) { return { v }; } function f(l: L) { if (l === 1) for (const x of wrap([l]).v) console.log(x + 1); } f(1);`, '2'],
+	['w232.txt d2', `type L = 0.5 | 1 | 5; function wrap<T>(v: T) { return { v }; } const level: L = 5; const w = wrap([level]); console.log(w.v[0]! / 2);`, '2.5'],
+	['w214.txt y11', `type L = 0.5 | 5; const yes = Date.now() > 0, level: L = yes ? 5 : 0.5; if (level === 5) { const s = new Set([level]), m = new Map([['a', level]]), q = [...new Set([level, level])]; console.log([...s][0]! / 2.0, m.get('a')! / 2.0, q[0]! / 2.0, s.has(5)); }`, '2.5 2.5 2.5 true'],
+	['w239.txt c2 map entries from list', `const n = [1, 2, 3]; const m = new Map(n.map((v, i) => [i, v * 0.5] as const)); console.log(m.get(2)! + 0.25);`, '1.75'],
+	['w274.txt g9 constructor callback record', `class C<A, B> { constructor(private a: A, private f: (v: A) => B) {} go(): B { return this.f(this.a); } } console.log(new C(1, v => ({ v })).go().v);`, '1'],
+	['me5 numbers', `function app<T, U>(x: T, f: (x: T) => U): U { return f(x); } let t = 0; for (const e of [1, 2]) t += app(e, x => x * 2); console.log(t);`, '6'],
+	['at next method', `
+		const jobs = [{ wait: 1, next() { return 1; } }, { wait: 0.5, next() { return 2; } }];
+		const all = [...jobs, { wait: jobs[0]!.wait * 2, next() { return 3; } }];
+		const job = all.at(9) ?? { wait: 4, next() { return 4; } };
+		console.log(job.next() * 2);
+	`, '8'],
+	['at next arrow', `
+		const jobs = [{ wait: 2, next: () => 1 }, { wait: 7.5, next: () => 2 }];
+		const list = [jobs[0]!, { wait: 2.5, next: () => 3 }];
+		const job = list.at(9) ?? { wait: 1, next: () => 4 };
+		console.log(job.next() * 2);
+	`, '8'],
+	['at next two names', `
+		const first = { wait: 0.5, next: () => 1 }; const second = { wait: first.wait * 2, next: () => 2 };
+		const job = [first, second].at(5) ?? { wait: 4, next: () => 4 }; console.log(job.next() * 2);
+	`, '8'],
+	['find run', `
+		const l3 = [{ n: 1, run: () => 1 }, { n: 0.5, run: () => 2 }]; const l4 = [...l3, { n: 2.5, run: () => 3 }];
+		const c = l4.find(x => x.n > 7.5) ?? { n: 2, run: () => 4 }; console.log(c.run() * 2, c.n / 4);
+	`, '8 0.5'],
+	['fallback two numbers', `
+		const samples = [{ temp: 2.5, hum: 1.5 }, { temp: 1, hum: 2.5 }];
+		const half = samples.map(s => ({ temp: s.temp * 0.5, hum: 0.5 }));
+		const quarter = half.map(s => ({ temp: s.temp * 0.5, hum: 0.5 }));
+		const best = quarter.find(s => s.temp > 9) ?? { temp: 7.5, hum: 0.5 };
+		console.log(best.temp);
+	`, '7.5'],
+	['fallback nested', `
+		const samples = [{ level: 2.5, color: { r: 1, g: 0.5 } }, { level: 1, color: { r: 2, g: 1.5 } }];
+		const half = samples.map(s => ({ level: s.level * 0.5, color: { r: s.color.r, g: 0.5 } }));
+		const quarter = half.map(s => ({ level: s.level * 0.5, color: { r: s.color.r, g: 0.5 } }));
+		const best = quarter.find(s => s.level > 9) ?? { level: 7.5, color: { r: 1, g: 0.5 } };
+		console.log(best.level, best.color.r);
+	`, '7.5 1'],
+	['fallback condition', `
+		const samples = [{ temp: 2.5, hum: 1.5 }, { temp: 1, hum: 2.5 }];
+		const half = samples.map(s => ({ temp: s.temp * 0.5, hum: 0.5 }));
+		const quarter = half.map(s => ({ temp: s.temp * 0.5, hum: 0.5 }));
+		const best = quarter.length > 2 ? quarter[0]! : { temp: 7.5, hum: 0.5 }; const all = [...quarter, { temp: 7.5, hum: 0.5 }];
+		console.log(best.temp, all.length);
+	`, '7.5 3'],
+	['lamps spread filter', `
+		const lamps = [{ level: 1, on: () => true }, { level: 0.5, on: () => false }];
+		const all = [...lamps, { level: 2.5, on: () => true }];
+		console.log(all.filter(x => x.on()).length);
+	`, '2'],
+	['lamps spread filter two', `
+		const lamps = [{ level: 1, on() { return true; } }, { level: 0.5, on() { return false; } }];
+		const all = [...lamps, { level: 2.5, on() { return true; } }, { level: 3, on() { return true; } }];
+		console.log(all.filter(x => x.on()).length, all.map(x => x.level).join());
+	`, '3 1,0.5,2.5,3'],
+	['first and new filter', `
+		const l0 = [{ n: 3, run: () => 1 }, { n: 0.5, run: () => 2 }];
+		const l1 = [l0[0]!, { n: 2.5, run: () => 3 }];
+		console.log(l1.filter(x => x.n > 1).length, l1.find(x => x.n < 3)!.run());
+	`, '2 3'],
+	['first and new map', `
+		const l0 = [{ n: 3, run: () => 1 }, { n: 0.5, run: () => 2 }];
+		const l1 = [l0[0]!, { n: 2.5, run: () => 3 }]; const r0 = l0.find(x => x.n > 2) || { n: 2.5, run: () => 3 };
+		console.log(l1.map(x => x.n + x.run()).join(','), r0.n);
+	`, '4,5.5 3'],
+	['factors', `
+		const factors = [0.5, 2];
+		console.log(factors.map(f => f * 0.5).join(','));
+	`, '0.25,1'],
+	['maps 15', `
+		const l0 = [{ n: 1 }, { n: 0.5 }];
+		const l1 = l0.map(x => ({ n: x.n + 1 })); const l2 = l1.map(x => ({ n: x.n + 1 })); const l3 = l2.map(x => ({ n: x.n + 1 })); const l4 = l3.map(x => ({ n: x.n + 1 })); const l5 = l4.map(x => ({ n: x.n + 1 }));
+		const l6 = l5.map(x => ({ n: x.n + 1 })); const l7 = l6.map(x => ({ n: x.n + 1 })); const l8 = l7.map(x => ({ n: x.n + 1 })); const l9 = l8.map(x => ({ n: x.n + 1 })); const l10 = l9.map(x => ({ n: x.n + 1 }));
+		const l11 = l10.map(x => ({ n: x.n + 1 })); const l12 = l11.map(x => ({ n: x.n + 1 })); const l13 = l12.map(x => ({ n: x.n + 1 })); const l14 = l13.map(x => ({ n: x.n + 1 })); const l15 = l14.map(x => ({ n: x.n + 1 }));
+		console.log(l15.map(x => x.n).join(','));
+	`, '16,15.5'],
+	['maps chained', `
+		const l0 = [{ n: 1 }, { n: 0.5 }]; const f = (x: { n: f32 }) => x;
+		console.log(l0.map(x => ({ n: x.n + 1 })).map(x => ({ n: x.n + 1 })).map(x => ({ n: x.n + 1 })).map(x => ({ n: x.n + 1 })).map(x => ({ n: x.n + 1 })).map(x => ({ n: x.n + 1 })).map(x => ({ n: x.n + 1 })).map(x => ({ n: x.n + 1 })).map(x => ({ n: x.n + 1 })).map(x => ({ n: x.n + 1 })).map(x => ({ n: x.n + 1 })).map(x => ({ n: x.n + 1 })).map(x => x.n).join());
+	`, '13,12.5'],
+	['log only', `
+		const jobs = [{ wait: 2, next: () => 1 }, { wait: 7.5, next: () => 2 }]; const list = [jobs[0]!, { wait: 2.5, next: () => 3 }]; const job = list.at(9) ?? { wait: 1, next: () => 4 };
+		console.log(job.next());
+	`, '4'],
+	['const then log', `
+		const jobs = [{ wait: 2, next: () => 1 }, { wait: 7.5, next: () => 2 }]; const list = [jobs[0]!, { wait: 2.5, next: () => 3 }]; const job = list.at(9) ?? { wait: 1, next: () => 4 };
+		const x = job.next(); console.log(x);
+	`, '4'],
+	['written i32', `
+		const jobs = [{ wait: 2, next: () => 1 }, { wait: 7.5, next: () => 2 }]; const list = [jobs[0]!, { wait: 2.5, next: () => 3 }]; const job = list.at(9) ?? { wait: 1, next: () => 4 };
+		const x: i32 = job.next(); console.log(x);
+	`, '4'],
+	['condition', `const a = { wait: 0.5, next: () => 1 }; const b = { wait: a.wait * 2, next: () => 2 }; const c = a.wait > 3 ? a : b; console.log(c.next() * 2);`, '4'],
+	['condition text', `const a = { wait: 0.5, next: () => 'a' }; const b = { wait: a.wait * 2, next: () => 'b' }; const c = a.wait > 3 ? a : b; console.log(c.next(), c.wait);`, 'b 1'],
+	['times', `
+		const jobs = [{ wait: 2, next: () => 1 }, { wait: 7.5, next: () => 2 }]; const list = [jobs[0]!, { wait: 2.5, next: () => 3 }]; const job = list.at(9) ?? { wait: 1, next: () => 4 };
+		console.log(job.next() * 2);
+	`, '8'],
+	['times condition', `
+		const jobs = [{ wait: 2, next: () => 1 }, { wait: 7.5, next: () => 2 }]; const list = [jobs[0]!, { wait: 2.5, next: () => 3 }]; const job = list.length > 9 ? list[0]! : { wait: 1, next: () => 4 };
+		console.log(job.next() * 2);
+	`, '8'],
+	['plus', `
+		const jobs = [{ wait: 2, next: () => 1 }, { wait: 7.5, next: () => 2 }]; const list = [jobs[0]!, { wait: 2.5, next: () => 3 }]; const job = list.at(9) ?? { wait: 1, next: () => 4 };
+		console.log(job.next() + 1);
+	`, '5'],
+	['id without spread', `function id<T>(v: T): T { return v; } console.log(id({ v: 4, get() { return this.v * 2; } }).get());`, '8'],
+	['id arrow', `function id<T>(v: T): T { return v; } const r = id({ v: 4, get: () => 5 }); console.log(r.get() + r.v);`, '9'],
+	['id with const', `function id<T>(v: T): T { return v; } const base = { v: 1, get() { return this.v * 2; } }; const c = { ...base, v: 4 }; console.log(id(c).get());`, '8'],
+	['id spread only', `function id<T>(v: T): T { return v; } const base = { v: 1, get() { return this.v * 2; } }; console.log(id({ ...base }).get());`, '2'],
+	['id spread other field', `function id<T>(v: T): T { return v; } const base = { v: 1, get() { return this.v * 2; } }; console.log(id({ ...base, w: 4 }).get(), id({ ...base, w: 4 }).w / 3);`, '2 1.3333333333333333'],
+	['id fn copy', `function id<T>(v: T): T { return v; } const base = { v: 1, get: function () { return this.v * 2; } }; const o = { get: base.get }; console.log(id({ v: 4, get: base.get }).get());`, '8'],
+	['id lamp', `function id<T>(v: T): T { return v; } const lamp = { level: 0.5, show() { return this.level * 2; } }; const l = id({ ...lamp, level: 1 }); console.log(l.show(), l.level / 4);`, '2 0.25'],
+	['two records list', `function first<T>(l: T[]): T { return l[0]!; } const lamp = { level: 0.5, show() { return this.level * 2; } }; console.log(first([{ ...lamp, level: 1 }, { ...lamp, level: 2.5 }, { ...lamp }]).show());`, '2'],
+	['computed arg', `function id<T>(v: T): T { return v; } const base = { v: 1, get() { return this.v * 2; } }; function f(n: i32) { return id({ ...base, v: n * 3 }).get(); } console.log(f(2));`, '12'],
+	['state', `const base = { n: 0, text() { return 'n' + (this.n + 1); } }; function store<T>(initial: T) { let v = initial; return { get: () => v, set: (x: T) => { v = x; } }; } const s = store({ ...base, n: 6 }); console.log(s.get().text()); s.set({ ...base, n: 7 }); console.log(s.get().text());`, 'n7', 'n8'],
+	['zb10', `const id = <T,>(x: T): T => x; const g = () => ({ l: id([{ n: 1, f: () => 'a' }, { n: 0.5, f: () => 'b' }]) }); console.log(g().l[0].n, g().l[1].n);`, '1 0.5'],
+	['call new', `const a = { v: 1, get: function () { return this.v * 2; } }; console.log(a.get.call({ v: 5, get: a.get }));`, '10'],
 ]));
+
+// These print after all other programs of one comparison.
+for (const program of [
+	['wait generic', `
+		interface Dev { id: i32; name: string; hello(): string; }
+		const proto: Dev = { id: 0, name: 'x', hello() { return this.name + this.id; } };
+		const wait = <T,>(v: T) => new Promise<T>(r => { r(v); });
+		wait({ ...proto, id: 5 }).then(d => console.log(d.hello()));
+	`, 'x5'],
+	['resolve copy', `const base = { v: 1, get() { return 'v' + this.v; } }; Promise.resolve({ ...base, v: 4 }).then(x => console.log(x.get()));`, 'v4'],
+	['resolve copy calc', `const base = { v: 1, get() { return this.v * 2; } }; Promise.resolve({ ...base, v: 4 }).then(x => console.log(x.get()));`, '8'],
+]) test(`a copied function or new number after an await: ${program[0]}`, t => compareAll(t, [program]));
 
 test('a record never takes a function that reads one of its fields with another type', () => {
 	for (const [name, source] of [
@@ -744,5 +986,191 @@ test('a record never takes a function that reads one of its fields with another 
 			function text(x: A) { return { v: 'q', show: x.show }; }
 			console.log(text(a).show(), text(c).show());
 		`],
-	]) assert.throws(() => compileSource(source), /reads this\.|assignable|Numeric storage types differ|disjoint|plain-record/, name);
+		['push map', `
+			interface Handler { onClick: () => string } interface Button { open: boolean | null; onClick: () => string }
+			const menu = { open: 1, onClick: function () { return 'menu' + (this.open + 1); } };
+			const handlers: Handler[] = [];
+			handlers.push(menu);
+			const buttons: Button[] = handlers.map(h => ({ open: null, onClick: h.onClick }));
+			console.log(buttons[0]!.onClick());
+		`],
+		['push direct', `
+			interface Handler { onClick: () => string } interface Button { open: boolean | null; onClick: () => string }
+			const menu = { open: 1, onClick: function () { return 'menu' + (this.open + 1); } };
+			const handlers: Handler[] = []; handlers.push(menu);
+			const b: Button = { open: null, onClick: handlers[0]!.onClick }; console.log(b.onClick());
+		`],
+		['concat', `
+			interface Handler { onClick: () => string } interface Button { open: boolean | null; onClick: () => string }
+			const menu = { open: 1, onClick: function () { return 'menu' + (this.open + 1); } };
+			let hs: Handler[] = []; hs = hs.concat([menu]);
+			const b: Button = { open: null, onClick: hs[0]!.onClick }; console.log(b.onClick());
+		`],
+		['rest param', `
+			interface Handler { onClick: () => string } interface Button { open: boolean | null; onClick: () => string }
+			const menu = { open: 1, onClick: function () { return 'menu' + (this.open + 1); } };
+			function first(...hs: Handler[]): Button { return { open: null, onClick: hs[0]!.onClick }; } console.log(first(menu).onClick());
+		`],
+		['callback param', `
+			interface Handler { onClick: () => string } interface Button { open: boolean | null; onClick: () => string }
+			const menus = [{ open: 1, onClick: function () { return 'menu' + (this.open + 1); } }];
+			const buttons: Button[] = menus.map((h: Handler) => ({ open: null, onClick: h.onClick }));
+			console.log(buttons[0]!.onClick());
+		`],
+		['named callback', `
+			interface Handler { onClick: () => string } interface Button { open: boolean | null; onClick: () => string }
+			const menus = [{ open: 1, onClick: function () { return 'menu' + (this.open + 1); } }];
+			function toButton(h: Handler): Button { return { open: null, onClick: h.onClick }; } console.log(menus.map(toButton)[0]!.onClick());
+		`],
+		['then', `
+			interface Handler { onClick: () => string } interface Button { open: boolean | null; onClick: () => string }
+			async function load() { return { open: 1, onClick: function () { return 'menu' + (this.open + 1); } }; }
+			function show(h: Handler) { const b: Button = { open: null, onClick: h.onClick }; console.log(b.onClick()); }
+			load().then(show);
+		`],
+		['provider', `
+			interface Handler { onClick: () => string } interface Button { open: boolean | null; onClick: () => string }
+			function menu() { return { open: 1, onClick: function () { return 'menu' + (this.open + 1); } }; }
+			function build(make: () => Handler): Button { return { open: null, onClick: make().onClick }; } console.log(build(menu).onClick());
+		`],
+		['maker class', `
+			interface Handler { onClick: () => string } interface Button { open: boolean | null; onClick: () => string } interface Maker { make(): Handler }
+			const menu = { open: 1, onClick: function () { return 'menu' + (this.open + 1); } };
+			class M implements Maker { make() { return menu; } }
+			function build(m: Maker): Button { return { open: null, onClick: m.make().onClick }; } console.log(build(new M()).onClick());
+		`],
+		['iterable map', `
+			interface Handler { onClick: () => string } interface Button { open: boolean | null; onClick: () => string }
+			const menu = { open: 1, onClick: function () { return 'menu' + (this.open + 1); } };
+			const menus = [menu];
+			const m = new Map<string, Handler>(menus.map(x => ['a', x]));
+			const b: Button = { open: null, onClick: m.get('a')!.onClick };
+			console.log(b.onClick());
+		`],
+		['iterable param', `
+			interface Handler { onClick: () => string } interface Button { open: boolean | null; onClick: () => string }
+			const menus = [{ open: 1, onClick: function () { return 'menu' + (this.open + 1); } }];
+			function all(hs: Iterable<Handler>) { const out: Button[] = []; for (const h of hs) out.push({ open: null, onClick: h.onClick }); return out; }
+			console.log(all(menus)[0]!.onClick());
+		`],
+		['for of assignment', `
+			interface Handler { onClick: () => string } interface Button { open: boolean | null; onClick: () => string }
+			const menus = [{ open: 1, onClick: function () { return 'menu' + (this.open + 1); } }];
+			let h: Handler = { onClick: () => 'x' }; for (h of menus) { const b: Button = { open: null, onClick: h.onClick }; console.log(b.onClick()); }
+		`],
+		['two methods', `
+			const base = { v: 1, name: 'a', label() { return this.name; }, next() { return this.v + 1; } }; const b = { ...base, v: 2.5 }; console.log(b.next());
+		`],
+		['row null stored', `
+			interface Row { v: i32 | null; twice(): i32; }
+			const base = { v: 1, twice() { return this.v * 2; } };
+			const r: Row = { ...base, v: 2 }; r.v = null;
+			console.log(r.twice());
+		`],
+		['row null in place', `
+			interface Row { v: i32 | null; twice(): i32; }
+			const base = { v: 1, twice() { return this.v * 2; } };
+			const r: Row = { ...base, v: null };
+			console.log(r.twice());
+		`],
+		['factory wrong', `
+			interface Row { v: i32 | null; show(): i32; }
+			const base = { v: 1, show() { return this.v + 1; } };
+			const mk = (v: string) => ({ ...base, v }); console.log(mk('a').show());
+		`],
+		['traits called', `
+			const lamp = { level: 1, text: function () { return 'L' + (this.level + 1); } };
+			const traits = { text: lamp.text }; console.log(traits.text());
+		`],
+		['list from function', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } };
+			function pick(b: boolean) { if (b) return a; return { ...a, v: 2.5 }; } console.log(pick(false).show());
+		`],
+		['list from arrow', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } };
+			const pick = (b: boolean) => b ? a : { ...a, v: 2.5 }; console.log(pick(false).show());
+		`],
+		['list or', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; const l = [a];
+			const r = l.at(3) ?? { ...a, v: 2.5 }; console.log(r.show());
+		`],
+		['map result', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; console.log([1, 2].map(i => ({ ...a, v: i + 0.5 })).map(x => x.show()).join());
+		`],
+		['async result', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; async function load() { return { ...a, v: 2.5 }; } load().then(x => console.log(x.show()));
+		`],
+		['class field', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; class H { r = { ...a, v: 2.5 }; } console.log(new H().r.show());
+		`],
+		['nested field', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; const h = { r: { ...a, v: 2.5 } }; const { r } = h; console.log(r.show());
+		`],
+		['generic hold', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; class Box<T> { constructor(public v: T) {} } console.log(new Box({ ...a, v: 2.5 }).v.show());
+		`],
+		['set', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; const s = new Set([{ ...a, v: 2.5 }]); for (const x of s) console.log(x.show());
+		`],
+		['taken out', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; const b = { ...a, v: 2.5 }; const { show } = b; const c = { v: 3.5, show }; console.log(c.show());
+		`],
+		['callback param', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; function use(r: { show: () => string }) { console.log(r.show()); } const b = { ...a, v: 2.5 }; use(b);
+		`],
+		['optional call', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; const b = { ...a, v: 2.5 }; console.log(b?.show());
+		`],
+		['element call', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; const b = { ...a, v: 2.5 }; console.log(b['show']());
+		`],
+		['call call', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; const b = { ...a, v: 2.5 }; console.log(b.show.call(b));
+		`],
+		['computed name', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; const b = { ...a, v: 2.5 }; for (const k of ['show'] as const) console.log(b[k]());
+		`],
+		['assigned out', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; const b = { ...a, v: 2.5 }; let show = a.show; ({ show } = b); const c = { v: 3, show }; console.log(c.show());
+		`],
+		['through uncalled', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; const b = { ...a, v: 2.5 }; const c = { ...b, v: 3.5 }; console.log(c.show());
+		`],
+		['through uncalled same', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; const b = { ...a, v: 2.5 }; const c = { ...b }; console.log(c.show());
+		`],
+		['through uncalled pick', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; const b = { ...a, v: 2.5 }; const c = { v: 3.5, show: b.show }; console.log(c.show());
+		`],
+		['through assign', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; const b = { ...a, v: 2.5 }; const c = { v: 3.5, show: () => 'q' }; Object.assign(c, b); console.log(c.show());
+		`],
+		['through generic', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; const same = <T,>(x: T): T => x; const b = { ...a, v: 2.5 }; const c = { ...same(b), v: 4.5 }; console.log(c.show());
+		`],
+		['through list', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; const l = [{ ...a, v: 2.5 }]; const c = l.map(x => ({ ...x, v: x.v * 2 })); console.log(c[0]!.show());
+		`],
+		['through list pick', `
+			const a = { v: 1, show: function () { return 'v' + (this.v + 1); } }; const l = [{ ...a, v: 2.5 }]; const c = l.map(({ show, v }) => ({ show, v })); console.log(c[0]!.show());
+		`],
+		['pick at or', `
+			const lamps = [{ level: 1, on: () => true }, { level: 0.5, on: () => false }]; const wide: { level: f64; on: () => boolean }[] = [];
+			const dim = lamps.map(x => ({ level: f64(x.level), on: x.on }));
+			function pick(i: i32) { return dim.at(i) ?? lamps[0]!; }
+			console.log(pick(5).level * 2);
+		`],
+		['pick plain', `
+			const a = { n: 0.5 }; const b: { n: f64 } = { n: 1.5 }; function pick(on: boolean) { return on ? a : b; } console.log(pick(false).n * 2);
+		`],
+		['pick orig', `
+			const lamps = [{ level: 1, on: () => true }, { level: 0.5, on: () => false }];
+			const dim = lamps.map(x => ({ level: x.level * 0.5, on: x.on }));
+			function pick(i: i32) { return dim.at(i) ?? lamps[0]!; }
+			console.log(pick(5).level * 2);
+		`],
+		['two results', `
+			const wide: { t: f32; get: () => f64 } = { t: 0.5, get: () => 0.25 }; const b = { t: 1.5, get: () => 4 }; const c = wide.t > 3 ? wide : b; console.log(c.get() * 2);
+		`],
+	]) assert.throws(() => compileSource(source), /reads this\.|assignable|Numeric storage types differ|disjoint|plain-record|different numeric types/, name);
 });

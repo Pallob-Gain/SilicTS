@@ -271,7 +271,7 @@ export class NewValues {
 		}
 		if (ts.isObjectLiteralExpression(node)) {
 			// A copied method and a setter can read or store a field of the record.
-			const isOther = part => ts.isMethodSignature(part) || ts.isSetAccessorDeclaration(part) || (ts.isMethodDeclaration(part) || ts.isAccessor(part)) && part.parent !== node;
+			const isOther = part => ts.isSetAccessorDeclaration(part) || (ts.isMethodDeclaration(part) || ts.isAccessor(part)) && part.parent !== node;
 			if (this.checker.getTypeAtLocation(node).getProperties().some(item => item.declarations?.some(isOther)) || !this.#readsThis(node, made)) return 0;
 			const keys = new Set(), keyOf = item => this.#keyOf(item), partOf = item => ts.isPropertyAssignment(item) ? item.initializer : ts.isShorthandPropertyAssignment(item) && item.name;
 			if (!made.at?.outer) made.keys.push({ path: made.at?.path, depth, names: keys });
@@ -632,10 +632,18 @@ export class NewValues {
 	/** The new records for which no function of the program fits. */
 	misfits = new WeakSet();
 	// What the new record stores in a field without its place. An unknown type has no answer.
-	#ownSlot(literal, name) {
+	#ownSlot(literal, name, items = literal.properties) {
 		const slotOf = type => { const field = this.types.property(type, name); return field && this.#optional(field); };
-		const item = literal.properties.findLast(item => ts.isSpreadAssignment(item) ? this.checker.getPropertyOfType(this.checker.getTypeAtLocation(item.expression), name) : keyOf(item) === name || item.name && keyOf(item) === undefined);
-		if (!item || ts.isSpreadAssignment(item)) return item && slotOf(this.types.expression(item.expression));
+		const isIt = item => ts.isSpreadAssignment(item) ? this.checker.getPropertyOfType(this.checker.getTypeAtLocation(item.expression), name) : keyOf(item) === name || item.name && keyOf(item) === undefined;
+		const at = items.findLastIndex(isIt), item = items[at];
+		if (!item) return;
+		if (ts.isSpreadAssignment(item)) {
+			// { ...timer, ...{ ms: 250 } } keeps the label of timer, also if the second record could have one.
+			const type = this.types.expression(item.expression), field = this.types.property(type, name), others = items.slice(0, at);
+			if (!field?.optional || !others.some(isIt)) return slotOf(type);
+			const before = this.#ownSlot(literal, name, others);
+			return before && this.types.union([before, ...arms(field.value).filter(part => part.kind !== 'undefined')]);
+		}
 		if (keyOf(item) !== name) return;
 		// { ...base, step() { return 2; } } has a method of its own.
 		if (!ts.isPropertyAssignment(item) && !ts.isShorthandPropertyAssignment(item)) return slotOf(this.types.type(this.checker.getTypeAtLocation(literal)));
@@ -651,13 +659,16 @@ export class NewValues {
 	#borrowed(literal) {
 		const found = [], copies = literal.properties.map((item, i, all) => {
 			// { ...a, show: () => 'q' } drops the function of a.
-			if (ts.isSpreadAssignment(item)) return { functions: this.shared.inside(item.expression, new Set(all.slice(i + 1).flatMap(other => ts.isSpreadAssignment(other) ?
-				this.checker.getTypeAtLocation(other.expression).getProperties().filter(field => !(field.flags & ts.SymbolFlags.Optional)).map(field => field.name) : keyOf(other) ?? []))), source: item.expression,
-				reaches: fn => this.checker.getTypeAtLocation(item.expression).getProperties().some(field => fn.names.has(field.name)) };
+			if (ts.isSpreadAssignment(item)) {
+				const later = new Set(all.slice(i + 1).flatMap(other => ts.isSpreadAssignment(other) ? this.checker.getTypeAtLocation(other.expression).getProperties().filter(field => !(field.flags & ts.SymbolFlags.Optional)).map(field => field.name) : keyOf(other) ?? []));
+				// The copy gets every one of these functions.
+				const own = this.checker.getTypeAtLocation(item.expression).getProperties().map(field => field.name), fields = () => own.filter(name => !later.has(name)).map(name => ({ name, functions: this.shared.inside(item.expression, new Set([...later, ...own.filter(other => other !== name)])) }));
+				return { functions: this.shared.inside(item.expression, later), source: item.expression, fields, reaches: (fn, name) => fn.names.has(name) };
+			}
 			const value = ts.isPropertyAssignment(item) ? item.initializer : ts.isShorthandPropertyAssignment(item) ? item.name : undefined, made = value && unwrap(value);
 			if (!value || ts.isFunctionExpression(made) || ts.isArrowFunction(made)) return { functions: [] };
-			const own = this.shared.only(value);
-			return own ? { functions: [own.node].flatMap(node => this.shared.of(node) ?? []), isOnly: true } : { functions: this.shared.at(value), source: ts.isPropertyAccessExpression(made) ? made.expression : undefined, reaches: fn => fn.nodes.has(value) };
+			const own = this.shared.only(value), functions = own ? [own.node].flatMap(node => this.shared.of(node) ?? []) : this.shared.at(value), fields = () => [{ name: keyOf(item), functions }];
+			return own ? { functions, isOnly: true, fields } : { functions, source: ts.isPropertyAccessExpression(made) ? made.expression : undefined, fields, reaches: fn => fn.nodes.has(value) };
 		}).filter(({ functions }) => functions.length);
 		if (!copies.length) return found;
 		// The constant kind of { kind: 'c', area: c.area } picks its type of a union. A new record is no Promise.
@@ -671,37 +682,55 @@ export class NewValues {
 		const isWritten = places.length === 1 && named(places[0]), isOther = !isWritten && places.some(named);
 		const fits = (from, to) => !this.types.assignable(from, to, new Set(['existing record'])), slots = new Map();
 		const slotOf = (type, name) => { const field = this.types.property(type, name); return field && this.#optional(field); };
-		const slot = name => { if (!slots.has(name)) slots.set(name, isWritten ? slotOf(this.types.type(places[0]), name) : this.#ownSlot(literal, name)); return slots.get(name); };
+		// The v: i32 | null of the place holds no null if neither this record nor a store of the program puts one there.
+		const presentIn = (name, value) => {
+			const isAbsent = part => ['null', 'undefined'].includes(part.kind), own = isWritten && value && arms(value).some(isAbsent) && this.#ownSlot(literal, name);
+			return own ? this.types.union(arms(value).filter(part => !isAbsent(part) || arms(own).some(item => item.kind === part.kind || !this.#isPlain(item)) || this.stores.holds(name, part))) : value;
+		};
+		const slot = name => { if (!slots.has(name)) slots.set(name, isWritten ? slotOf(this.types.type(places[0]), name) : this.#ownSlot(literal, name)); return slots.get(name); }, stored = new Map();
+		const storedIn = name => { if (!stored.has(name)) stored.set(name, presentIn(name, slot(name))); return stored.get(name); };
 		// A record that shows the type of the place holds no function that knows another one.
 		const shownBy = (source, name) => present(this.types.expression(source)).map(part => part.kind === 'object' && !this.types.property(part, name)?.readonly && slotOf(part, name));
 		// The function certainly reads this.name, and the new record has no such field.
 		const isMissing = (name, { type }, isOnly) => isOnly && !!type && !arms(type).some(part => part.kind === 'undefined');
 		// Without a written place the record has the types of its own values, and a later place needs the types that the function knows.
-		const fitting = (fn, source, isOnly) => this.shared.match(fn, (name, field) => {
-			if (!names.has(name)) return !isMissing(name, field, isOnly);
-			const own = slot(name), { type, isChanged } = field;
-			if (!own || isOther) return false;
-			if (type && fits(own, type) && (!isWritten || !isChanged || fits(type, own))) return true;
-			const shown = source ? shownBy(source, name) : [];
-			return shown.length > 0 && shown.every(type => type && fits(own, type) && (!isWritten || fits(type, own)));
-		}, { isOnly, names });
-		for (const { functions, source, isOnly, reaches } of copies) for (const fn of functions) {
-			const { fields } = fitting(fn, source, isOnly);
-			if (fields) {
+		const fitting = (fn, source, isOnly) => {
+			let isShown = false;
+			const found = this.shared.match(fn, (name, field) => {
+				if (!names.has(name)) return !isMissing(name, field, isOnly);
+				const own = slot(name), { type, isChanged } = field;
+				if (!own || isOther) return false;
+				if (type && [own, storedIn(name)].some(own => fits(own, type) && (!isWritten || !isChanged || fits(type, own)))) return true;
+				const shown = source ? shownBy(source, name) : [];
+				return isShown = shown.length > 0 && shown.every(type => type && fits(own, type) && (!isWritten || fits(type, own)));
+			}, { isOnly, names });
+			return { ...found, isShown };
+		};
+		// Two records of other parts of the program can have a get as well. If one of these functions fits, it is the likely one.
+		// A function out of a list, or a field of an unknown type, proves nothing about this record.
+		// const traits = { text: lamp.text } only keeps the function for other records.
+		const wrongIn = ({ isOnly, reaches, fields }) => {
+			for (const { name: key, functions } of fields()) {
+				const wrong = functions.map(fn => isOnly || reaches(fn, key) ? this.shared.match(fn, (name, field) => {
+					if (!names.has(name)) return !isMissing(name, field, isOnly);
+					const own = slot(name);
+					return !own || !field.type || this.shared.accepts(field, own) || this.shared.accepts(field, storedIn(name));
+				}, { isOnly, names }).misfit : undefined);
+				if (wrong.length && wrong.every(Boolean) && this.shared.calls(literal, key, !names.has(wrong[0]))) return wrong[0];
+			}
+		};
+		for (const copy of copies) for (const fn of copy.functions) {
+			const { source, isOnly } = copy, { fields, isShown } = fitting(fn, source, isOnly);
+			// const r1 = { v: 2.5, run } can hold a function that knows only an i32 as long as nothing calls it there.
+			if (fields && !(isShown && wrongIn(copy))) {
 				for (const [name, { type, isChanged }] of fields) if (names.has(name)) {
-					const own = slot(name), isKnown = type && fits(own, type);
+					const own = slot(name), isKnown = type && (fits(own, type) || fits(storedIn(name), type));
 					found.push(...(isKnown ? [[name, type, isChanged]] : isWritten ? [[name, own, true]] : shownBy(source, name).map(type => [name, type, true])));
 				}
 				continue;
 			}
-			// Two records of other parts of the program can have a get as well. If one of these functions fits, it is the likely one.
-			// A function out of a list, or a field of an unknown type, proves nothing about this record.
-			const wrong = functions.map(fn => isOnly || reaches(fn) ? this.shared.match(fn, (name, field) => {
-				if (!names.has(name)) return !isMissing(name, field, isOnly);
-				const own = slot(name);
-				return !own || !field.type || this.shared.accepts(field, own);
-			}, { isOnly, names }).misfit : undefined);
-			if (wrong.every(Boolean)) this.lentFields.set(literal, wrong[0]), this.misfits.add(literal);
+			const wrong = wrongIn(copy);
+			if (wrong) this.lentFields.set(literal, wrong), this.misfits.add(literal);
 			return;
 		}
 		return found;

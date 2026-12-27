@@ -715,6 +715,6 @@ console.log(mk([a.show]).show());`,
 const b = { v: 2.5, next };
 console.log(b.next());`,
 		`const a = { v: 0.5, get: function () { return this.v * 2; } }; const b = { v: 3, get: a.get }; console.log(a.get(), b.get());`,
-		`const a = { v: 1, get: function () { return this.v * 2; } }; console.log(a.get.call({ v: 5, get: a.get }));`,
+		`const a = { v: 1, get: function () { return this.v * 2; } }; console.log(a.get.call({ v: 5.5, get: a.get }));`,
 	]) assert.throws(() => compileSource(source), /invariant|not assignable|cannot become|different numeric types|explicit type|require integers/, source);
 });

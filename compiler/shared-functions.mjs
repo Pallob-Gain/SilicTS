@@ -32,6 +32,7 @@ export class SharedFunctions {
 	#index;
 	#open;
 	#edges;
+	#copies = new Map();
 	#used = new Map();
 	constructor(types) { this.types = types; this.checker = types.checker; }
 	/** The functions that this expression can hand on. */
@@ -194,13 +195,30 @@ export class SharedFunctions {
 		return isSuited;
 	}
 	// Whether some place of the program gives one of these records the other type, as const h: Handler = menu does.
-	#becomes(hosts, to) {
+	#becomes(hosts, to, isSame) {
 		const edges = this.#conversions(), seen = new Set(hosts);
 		for (const type of seen) {
 			if (type === hostOf(to)) return true;
 			edges.get(type)?.forEach(item => seen.add(item));
+			if (!isSame) this.#copies.get(type)?.forEach(item => seen.add(item));
 		}
 		return false;
+	}
+	/**
+	 * Whether the program can call this function of the record. The text of { text: lamp.text }
+	 * waits for a record with a level, and #follow finds each copy of it. A record whose level
+	 * has another type hides the function from #follow, so it may not be copied either.
+	 */
+	calls(record, name, isIncomplete) {
+		const { members, computed, copies } = this.#indexed(), typeOf = node => parts(this.checker.getNonNullableType(this.checker.getTypeAtLocation(node))), hosts = typeOf(record).map(hostOf);
+		const isCopied = node => { while (isWrapper(node.parent)) node = node.parent; return isIncomplete && ts.isPropertyAssignment(node.parent) && node.parent.initializer === node; };
+		const isIndex = node => ts.isElementAccessExpression(node) && !!(this.checker.getTypeAtLocation(node.argumentExpression).flags & ts.TypeFlags.NumberLike);
+		const isCall = node => {
+			const holder = ts.isBindingElement(node) ? node.parent : node.expression;
+			// ({ show } = lamp) has no type of its own.
+			return !ts.isSetAccessorDeclaration(node) && !isCopied(node) && !isIndex(node) && (!holder || typeOf(holder).some(part => isVariable(part) || this.#becomes(hosts, part, true)));
+		};
+		return computed.some(isCall) || !!members.get(name)?.some(isCall) || !isIncomplete && copies.some(node => typeOf(node).some(part => isVariable(part) || !!this.checker.getPropertyOfType(part, name) && this.#becomes(hosts, part, true)));
 	}
 	#conversions() {
 		if (this.#edges) return this.#edges;
@@ -214,20 +232,54 @@ export class SharedFunctions {
 				edges.set(left, known.add(right).add(b));
 				if (isKnown) continue;
 				const [given, taken] = [a, b].map(item => item.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(item) : []);
+				const [call, place] = [a, b].map(item => item.getCallSignatures()[0]);
 				if (given.length && given.length === taken.length) given.forEach((item, i) => link(item, taken[i], level + 1));
-				else if (!a.getCallSignatures().length) for (const field of b.getProperties()) {
+				// An Iterable<Handler> takes a list, a tuple or a Set. The Map of an Iterable<[string, Handler]> gives its keys and values.
+				else if (given.length && taken.length) {
+					const pair = given.length === 2 && checker.isTupleType(taken[0]) ? checker.getTypeArguments(taken[0]) : [];
+					given.forEach((item, i) => link(item, pair[i] ?? taken[0], level + 1));
+				}
+				// menus.map(toButton) gives each record of menus to the parameter of toButton.
+				else if (call && place) {
+					link(call.getReturnType(), place.getReturnType(), level + 1);
+					call.parameters.forEach((item, i) => place.parameters[i] && link(checker.getTypeOfSymbol(place.parameters[i]), checker.getTypeOfSymbol(item), level + 1));
+				}
+				else if (!call) for (const field of b.getProperties()) {
 					const own = checker.getPropertyOfType(a, field.name);
 					if (own && !field.declarations?.some(item => item.getSourceFile().isDeclarationFile)) link(checker.getTypeOfSymbol(own), checker.getTypeOfSymbol(field), level + 1);
 				}
 			}
 		};
+		// The copy is another record. It only has the same functions.
+		const copy = (from, to) => { for (const a of parts(checker.getNonNullableType(from))) for (const b of parts(checker.getNonNullableType(to))) this.#copies.set(hostOf(a), (this.#copies.get(hostOf(a)) ?? new Set()).add(hostOf(b)).add(b)); };
+		const itemOf = type => type.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(type)[0] : undefined;
 		const visit = node => {
 			const place = ts.isExpressionNode(node) && checker.getContextualType(node);
 			if (place) link(typeOf(node), place);
+			// [a, { ...a, v: 2 }], b ? a : c and a ?? c show one type for all their records.
+			if (ts.isArrayLiteralExpression(node)) {
+				const list = typeOf(node), types = list.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(list) : [], isTuple = checker.isTupleType(list);
+				node.elements.forEach((item, i) => { const to = types[isTuple ? i : 0]; if (to && !ts.isOmittedExpression(item)) link(ts.isSpreadElement(item) ? itemOf(typeOf(item.expression)) ?? to : typeOf(item), to); });
+			} else if (ts.isConditionalExpression(node)) [node.whenTrue, node.whenFalse].forEach(item => link(typeOf(item), typeOf(node)));
+			else if (ts.isBinaryExpression(node) && [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken].includes(node.operatorToken.kind)) [node.left, node.right].forEach(item => link(typeOf(item), typeOf(node)));
+			// if (b) return a; return { ...a, v: 2 };
+			const fn = ts.isReturnStatement(node) && node.expression ? ts.findAncestor(node, ts.isFunctionLike) : ts.isArrowFunction(node) && !ts.isBlock(node.body) ? node : undefined;
+			if (fn && !fn.type && !fn.asteriskToken) {
+				const result = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(fn)), own = typeOf(node.expression ?? node.body);
+				link(own, result);
+				link(own, checker.getPromisedTypeOfPromise(result) ?? result);
+			}
+			// TypeScript shows no type of the place for the arguments of push(...items).
+			if ((ts.isCallExpression(node) || ts.isNewExpression(node)) && node.arguments?.length) {
+				const { parameters = [] } = checker.getResolvedSignature(node) ?? {}, last = parameters.at(-1), all = last?.valueDeclaration?.dotDotDotToken && checker.getTypeOfSymbolAtLocation(last, node);
+				if (all) node.arguments.slice(parameters.length - 1).forEach(item => link(ts.isSpreadElement(item) ? typeOf(item.expression) : typeOf(item), ts.isSpreadElement(item) ? all : itemOf(all) ?? all));
+			}
 			// { ...menu } and const { size, ...rest } = menu copy the functions into another record.
-			if (ts.isSpreadAssignment(node)) link(typeOf(node.expression), typeOf(node.parent));
-			else if (ts.isBindingElement(node) && node.dotDotDotToken && ts.isObjectBindingPattern(node.parent)) link(typeOf(node.parent), typeOf(node.name));
-			else if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'assign') node.arguments.slice(1).forEach(item => link(typeOf(item), typeOf(node.arguments[0])));
+			if (ts.isSpreadAssignment(node)) copy(typeOf(node.expression), typeOf(node.parent));
+			else if (ts.isBindingElement(node) && node.dotDotDotToken && ts.isObjectBindingPattern(node.parent)) copy(typeOf(node.parent), typeOf(node.name));
+			else if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'assign') node.arguments.slice(1).forEach(item => copy(typeOf(item), typeOf(node.arguments[0])));
+			// for (h of menus)
+			else if (ts.isForOfStatement(node) && !ts.isVariableDeclarationList(node.initializer)) parts(typeOf(node.expression)).map(itemOf).forEach(item => item && link(item, typeOf(node.initializer)));
 			ts.forEachChild(node, visit);
 		};
 		this.types.files.filter(file => !file.isDeclarationFile).forEach(visit);

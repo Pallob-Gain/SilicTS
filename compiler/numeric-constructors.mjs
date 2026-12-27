@@ -228,6 +228,7 @@ export function freshWidths(value, widths, tools, path = []) {
 			const later = new Set(value.properties.slice(i + 1).map(item => item.name?.text));
 			for (const item of checker.getTypeAtLocation(field.expression).getProperties())
 				if (!later.has(item.name)) slots(checker.getTypeOfSymbol(item), [...path, item.name], !tools.leaf, follows?.(field.expression), item);
+				else tools.replaced?.(field, item, JSON.stringify([...path, item.name]));
 			return value.properties.slice(i + 1).every(item => !ts.isSpreadAssignment(item));
 		}
 		// A method stores no number.
@@ -410,7 +411,7 @@ export function withNumericConstructors(program, check) {
 	};
 	let { result, pending } = discover(program.getTypeChecker());
 	// const lamp = { level: now.level } can take an i32 before now has its type. Such a value gets its type again.
-	const retries = new Map(), outdated = () => pending.size ? [] : (result.outdated ?? []).filter(node => (retries.get(node) ?? 0) < RETRIES);
+	const retries = new Map(), dropped = new Map(), outdated = () => pending.size ? [] : (result.outdated ?? []).filter(node => (retries.get(node) ?? 0) < RETRIES);
 	// Each round finds new sites, e.g. new Box(previous.read()), or the exact
 	// type of a site whose input had no projection in the round before.
 	for (let round = 0, again = outdated(); pending.size || again.length; round++, again = outdated()) {
@@ -422,10 +423,15 @@ export function withNumericConstructors(program, check) {
 		}
 		restore();
 		for (const node of again) {
+			dropped.set(node, projections.get(node).argumentsText);
 			projections.delete(node);
 			retries.set(node, (retries.get(node) ?? 0) + 1);
 		}
-		for (const [node, projection] of pending) projections.set(node, projection);
+		for (const [node, projection] of pending) {
+			// A call that finds the same type again keeps it.
+			if (projection.declaration && dropped.get(node) === projection.argumentsText) retries.set(node, RETRIES);
+			projections.set(node, projection);
+		}
 		// Never accept a circular assumption or a change of overload. The other
 		// sites keep their types.
 		let checker;

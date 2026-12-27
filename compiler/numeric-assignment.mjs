@@ -312,15 +312,49 @@ function expressionRules(validator, options) {
 			calls.set(decl, undefined);
 			if (!returnSites.has(decl)) returnSites.set(decl, numericReturns(decl.body));
 			depth++;
-			const variants = returnSites.get(decl).map(infer);
+			const kind = joined(returnSites.get(decl).map(infer));
 			depth--;
+			if (kind) calls.set(decl, kind);
+			return kind;
+		}
+		function joined(variants) {
 			if (!variants.length || variants.includes(undefined)) return;
 			const defaults = variants.map(t => typeof t === 'string' ? t : constantType(t));
-			const kind = defaults.includes('open')
+			return defaults.includes('open')
 				? defaults.includes('f64') ? 'f64' : defaults.includes('f32') ? 'f32' : 'open'
 				: commonType(defaults, { pointer });
-			calls.set(decl, kind);
-			return kind;
+		}
+		// TypeScript shows number for the U of sum += app(count, x => x * 2). The callback names its type.
+		function genericCall(expr) {
+			const signature = ts.isCallExpression(expr) && !expr.typeArguments ? checker.getResolvedSignature(expr) : undefined, decl = signature?.declaration;
+			if (!decl?.typeParameters || !decl.type || ts.isInJSFile(decl) || ts.isInJSFile(expr) || options.builtins?.isOwnedSource(decl.getSourceFile())) return;
+			const result = checker.getTypeFromTypeNode(decl.type), shown = signature.getReturnType();
+			if (!(result.flags & ts.TypeFlags.TypeParameter) || !numericResult(shown, types) || types.nativeKind(shown)) return;
+			const formals = decl.parameters.filter(item => !ts.isIdentifier(item.name) || item.name.text !== 'this'), values = [], missing = ts.TypeFlags.Null | ts.TypeFlags.Undefined;
+			// A callback only receives the T of its parameters.
+			const delivers = node => ts.isTypeReferenceNode(node) && checker.getTypeFromTypeNode(node) === result ||
+				!!ts.forEachChild(node, child => !ts.isParameter(child) && delivers(child));
+			for (const [i, arg] of expr.arguments.entries()) {
+				const formal = formals[Math.min(i, formals.length - 1)];
+				if (!formal?.type || ts.isSpreadElement(arg)) return;
+				if (!delivers(formal.type)) continue;
+				const written = checker.getTypeFromTypeNode(formal.type), list = formal.dotDotDotToken ? checker.getTypeArguments(written)[0] : written;
+				const [type, ...others] = (list?.isUnion() ? list.types : [list]).filter(part => part && !(part.flags & missing));
+				if (!type || others.length) return;
+				const calls = type.getCallSignatures(), fn = unparen(arg);
+				if (type === result) {
+					if (!(checker.getTypeAtLocation(arg).flags & missing)) values.push(infer(arg));
+				} else if (calls.length === 1 && calls[0].getReturnType() === result) {
+					if (!(ts.isArrowFunction(fn) || ts.isFunctionExpression(fn)) || fn.type || fn.asteriskToken || fn.modifiers?.some(item => item.kind === ts.SyntaxKind.AsyncKeyword)) return;
+					values.push(...numericReturns(fn.body).map(infer));
+				} else {
+					// An existing list names the type of its numbers.
+					const shown = checker.getTypeAtLocation(arg), kind = checker.isArrayType(type) && checker.getTypeArguments(type)[0] === result && checker.isArrayType(shown) && types.nativeKind(checker.getTypeArguments(shown)[0]);
+					if (!kind) return;
+					values.push(kind);
+				}
+			}
+			return joined(values);
 		}
 		function pair(op, left, right) {
 			if (left === undefined || right === undefined) return;
@@ -380,7 +414,7 @@ function expressionRules(validator, options) {
 					const width = types.nativeKind(slot) ?? options.removedIntegerWidth?.(unparen(expr.left)) ?? options.literalKind?.(slot);
 					if (width && infer(expr.left) === width) return pair('??', width, infer(expr.right));
 				}
-				const direct = read(expr) ?? options.typeOf?.(expr, read, pointer)
+				const direct = read(expr) ?? genericCall(expr) ?? options.typeOf?.(expr, read, pointer)
 					?? types.nativeKind(checker.getTypeAtLocation(expr));
 				if (direct) return direct;
 				if (ts.isIdentifier(expr) || ts.isPropertyAccessExpression(expr)) {
