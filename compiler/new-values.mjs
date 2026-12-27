@@ -10,10 +10,11 @@ const isAssignment = ({ operatorToken: { kind } }) => kind >= ts.SyntaxKind.Firs
 const isAbsent = item => item.kind === 'null' || item.kind === 'undefined';
 const present = value => arms(value).filter(item => !isAbsent(item));
 const isList = item => item.kind === 'array' || item.kind === 'tuple';
-// These hand each element to the callback alone. Their result does not hold it.
-const visitors = new Set(['forEach', 'map', 'some', 'every', 'findIndex']);
+const isRecord = item => item.kind === 'object' && !item.nativeOrigin && !item.classType;
+// These hand each element to the callback alone. Their result does not hold it. The fold of a reduce comes first.
+const visitors = new Map([['forEach', 0], ['map', 0], ['some', 0], ['every', 0], ['findIndex', 0], ['reduce', 1]]);
 // These give back no other name of the list that they read or change.
-const readers = new Set([...visitors, 'join', 'includes', 'indexOf', 'lastIndexOf', 'at', 'slice', 'concat', 'filter', 'find', 'reduce', 'push', 'pop', 'shift', 'unshift']);
+const readers = new Set([...visitors.keys(), 'join', 'includes', 'indexOf', 'lastIndexOf', 'at', 'slice', 'concat', 'filter', 'find', 'push', 'pop', 'shift', 'unshift']);
 
 /**
  * A place that can store more than a value holds, such as (i32 | null)[] for
@@ -23,27 +24,28 @@ const readers = new Set([...visitors, 'join', 'includes', 'indexOf', 'lastIndexO
  */
 export class NewValues {
 	constructor(types) { this.types = types; this.checker = types.checker; this.stores = new FieldStores(types); }
-	#find(place, levels) {
-		// levels: how much of the value is new. keys: the names in its records, by level.
+	#find(place, levels, outer = 0) {
+		// levels: how much of the value is new. keys: the names in each of its records, with the path and level of the record.
 		// hides: a written type on the way can leave out one of these names.
 		// at: the path from the place to the expression, and how many containers around the value lie between them (outer).
+		// Each of the places has to accept the expression. isCopy: only the elements of this list go to the place.
 		// names: how many names are on the way. read: what another name of a new part still reads, with the path to a field and its type there.
-		const made = { place, keys: new Map(), deepest: -1, steps: 0, names: 0, hides: false, read: [], at: { path: [], outer: 0 } };
+		const made = { place, keys: [], deepest: -1, steps: 0, names: 0, hides: false, read: [], at: { path: [], outer, places: place && [place] } };
 		made.levels = Math.min(levels(made), made.deepest + 1);
 		return made;
 	}
-	/** What this expression makes for a place of the given type. */
-	expression(node, place) {
+	/** What this expression makes for a place of the given type. A store that runs again must find a new value each time (within). */
+	expression(node, place, within) {
 		let at = node;
 		while (ts.isParenthesizedExpression(at.parent)) at = at.parent;
 		// const u = last = { v: 5 } gives the record a second name.
-		const isNamed = ts.isBinaryExpression(at.parent) && at.parent.right === at && isAssignment(at.parent) && !ts.isExpressionStatement(at.parent.parent);
-		return this.#find(place, made => isNamed ? 0 : this.#levels(node, made, 0));
+		const isNamed = ts.isBinaryExpression(at.parent) && at.parent.right === at && isAssignment(at.parent) && !this.#isDropped(at.parent) && !this.#isSame(this.checker.getContextualType(at.parent), place);
+		return this.#find(place, made => { made.within = within; return isNamed ? 0 : this.#levels(node, made, 0); });
 	}
 	/** What each call of this function makes. */
 	result(fn, place) { return this.#find(place, made => this.#results(fn, made, 0, { fn })); }
 	/** What each element of this list holds. */
-	element(list) { return this.#find(undefined, made => this.#levels(list, made, -1) - 1); }
+	element(list) { return this.#find(undefined, made => this.#levels(list, made, -1) - 1, 1); }
 	/** Whether a value fits its place, or why not. find() says how much of the value is new. */
 	placed(value, place, find, path = '', state = new Set(), isShown = true) {
 		if (isShown) value = this.types.compared(value, place);
@@ -54,58 +56,72 @@ export class NewValues {
 	}
 	/** The value with its new parts marked. */
 	renewed(value, made) {
-		const names = new Map(), isRecord = item => item.kind === 'object' && !item.nativeOrigin && !item.classType;
+		const names = new Map();
+		// Each element of a list or Set can come from every element of a literal.
+		const step = (item, i) => item.kind === 'array' || item.nativeOrigin === 'Set' ? '*' : i;
 		const inner = item => item.items ?? (['Set', 'Map'].includes(item.nativeOrigin) ? item.args : []);
 		const keysOf = item => new Set([...item.type?.getProperties().map(property => property.name) ?? [], ...item.fields?.keys() ?? []]);
-		const visit = (item, depth) => {
+		const visit = (item, depth, path) => {
 			if (depth > made.deepest || depth >= made.levels) return;
-			if (item.kind === 'union') return item.items.forEach(part => visit(part, depth));
-			if (this.types.isPromise(item)) return item.args.forEach(part => visit(part, depth));
-			for (const part of inner(item)) visit(part, depth + 1);
+			if (item.kind === 'union') return item.items.forEach(part => visit(part, depth, path));
+			if (this.types.isPromise(item)) return item.args.forEach(part => visit(part, depth, path));
+			inner(item).forEach((part, i) => visit(part, depth + 1, [...path, step(item, i)]));
 			if (!isRecord(item)) return;
-			const own = keysOf(item), others = names.get(depth);
-			names.set(depth, !others ? own : made.hides ? new Set([...own].filter(name => others.has(name))) : new Set([...own, ...others]));
+			const own = keysOf(item), place = path.join(), others = names.get(place);
+			names.set(place, !others ? own : made.hides ? new Set([...own].filter(name => others.has(name))) : new Set([...own, ...others]));
 			for (const name of own) {
 				const field = depth < made.deepest && this.types.property(item, name);
-				if (field) visit(field.value, depth + 1);
+				if (field) visit(field.value, depth + 1, [...path, name]);
 			}
 		};
-		visit(value, 0);
+		visit(value, 0, []);
 		// A declared type or a spread can hide a key of the literal.
-		const isExact = depth => made.keys.has(depth) && [...made.keys.get(depth)].every(name => names.get(depth)?.has(name));
-		const mark = (item, depth) => {
+		const isExact = (depth, path) => {
+			const found = made.keys.filter(item => item.depth === depth && (!item.path || item.path.length === path.length && item.path.every((key, i) => path[i] === '*' || path[i] === key)));
+			return !!found.length && found.every(item => [...item.names].every(name => names.get(path.join())?.has(name)));
+		};
+		const mark = (item, depth, path) => {
 			if (depth > made.deepest || depth >= made.levels) return item;
-			if (item.kind === 'union') return { ...item, items: item.items.map(part => mark(part, depth)) };
-			if (this.types.isPromise(item)) return { ...item, args: item.args.map(part => mark(part, depth)) };
-			const next = part => mark(part, depth + 1), result = { ...item, isNew: true };
-			if (item.items) result.items = item.items.map(next);
-			if (['Set', 'Map'].includes(item.nativeOrigin)) result.args = item.args.map(next);
+			if (item.kind === 'union') return { ...item, items: item.items.map(part => mark(part, depth, path)) };
+			if (this.types.isPromise(item)) return { ...item, args: item.args.map(part => mark(part, depth, path)) };
+			const next = (part, key) => mark(part, depth + 1, [...path, key]), result = { ...item, isNew: true };
+			if (item.items) result.items = item.items.map((part, i) => next(part, step(item, i)));
+			if (['Set', 'Map'].includes(item.nativeOrigin)) result.args = item.args.map((part, i) => next(part, step(item, i)));
 			if (!isRecord(item)) return result;
-			if (isExact(depth)) result.isExact = true;
+			if (isExact(depth, path)) result.isExact = true;
 			const fields = item.fields ?? (depth < made.deepest && depth + 1 < made.levels ? new Map([...keysOf(item)].map(name => [name, this.types.property(item, name)]).filter(([, field]) => field)) : undefined);
-			if (fields) result.fields = new Map([...fields].map(([name, field]) => [name, { ...field, value: next(field.value) }]));
+			if (fields) result.fields = new Map([...fields].map(([name, field]) => [name, { ...field, value: next(field.value, name) }]));
 			return result;
 		};
-		return mark(value, 0);
+		return mark(value, 0, []);
 	}
 	/** Whether another name of the record still finds what its type promises. */
 	#keeps(place, { read }) {
-		const fits = (a, b) => !this.types.assignable(a, b, new Set(['existing record'])), isRecord = part => part.kind === 'object' && !part.nativeOrigin && !this.types.isPromise(part);
-		return read.every(({ at, path, type, isLength, isOpen, isPlace }) => {
+		const fits = (a, b) => this.#isKept(a, b), isRecord = part => part.kind === 'object' && !part.nativeOrigin && !this.types.isPromise(part);
+		return read.every(({ at, path, type, tested, isLength, isOpen, isPlace, isStore, isTest, isHiding }) => {
 			const places = present(this.#spot(place, at));
 			if (!path.length && isLength) return true;
-			if (places.some(part => !isRecord(part) && (isOpen || part.kind !== 'array' || typeof path[0] !== 'number') || part.type && isRecord(part) && this.checker.getIndexInfosOfType(part.type).length)) return false;
+			// e[0]++ gives the place another number.
+			if (isStore && !places.every(part => { const slot = this.#inside(part, path[0]); return !!slot && fits(this.types.alias(type), slot.value); })) return false;
+			if (places.some(part => !isRecord(part) && (isOpen || !isList(part) && !['Set', 'Map'].includes(part.nativeOrigin) || typeof path[0] !== 'number') || part.type && isRecord(part) && this.checker.getIndexInfosOfType(part.type).length)) return false;
 			// The other place stores its own values into the same field.
 			if (isPlace) return this.#names(type).every(name => places.every(part => {
 				const [field, own] = [type, part].map(item => this.types.property(item, name)), items = own ? arms(this.#optional(field)).filter(item => this.stores.holds(name, item)) : [];
 				return !items.length || fits(this.types.union(items), this.#optional(own));
 			}));
+			// This field got a value with other fields than its type shows. The place must not show one of them.
+			if (isHiding) return places.every(part => { const field = this.#inside(part, path[0]); return !field || this.#showsOnly(present(field.value), present(type)); });
 			// Nobody knows the type of this other name. It must not find a value in a field that it does not show.
 			if (isOpen) return places.every(part => this.#names(part).every(name => arms(type).every(item => this.types.property(item, name)) || !this.stores.any(name)));
 			// A place without the x of its size can store a size without x.
 			let items = places.filter(part => this.#inside(part, path[0])), isKept = true, all, stored;
 			if (!items.length) return true;
-			for (const name of path) {
+			for (const [i, name] of path.entries()) {
+				items = items.filter(item => !tested?.has(i + item.kind));
+				// The other name can store or delete any key of a dictionary.
+				if (i && items.some(item => this.#isDictionary(item))) return false;
+				// A stored null has no r.p.x, and the length of a stored text is not the field of a record.
+				if (i && (items.some(isAbsent) || typeof name === 'string' && !items.every(isRecord))) return false;
 				const found = present({ kind: 'union', items }).map(part => this.#inside(part, name)), isNamed = typeof name === 'string', isFirst = isKept;
 				all = arms(this.types.union([...found.filter(Boolean).map(item => item.value), ...!found.length || found.some(item => !item || item.optional) ? [{ kind: 'undefined' }] : []]));
 				// A field keeps the value of its literal as long as nothing stores another one.
@@ -113,67 +129,162 @@ export class NewValues {
 				stored = isFirst && isNamed ? items.filter(item => this.stores.holds(name, item)) : items;
 				isKept &&= isNamed && !this.stores.holds(name, { kind: 'object' });
 			}
-			if (isLength) return items.every(isList);
+			if (isLength) return items.every(item => isList(item) || tested?.has(path.length + item.kind));
+			// r.v !== null finds a missing value and reads nothing of a record.
+			if (isTest) return items.every(item => isAbsent(item) ? arms(type).some(part => part.kind === item.kind) : !this.#isPlain(item));
 			if (this.#isPlain(type) || arms(type).every(item => item.type?.getCallSignatures().length)) return !stored.length || fits(this.types.union(stored), type);
 			// A place with another optional field inside of the field would add it for this name too.
-			return !!items.length && fits(this.types.union(items), type) && fits(this.types.alias(type), this.types.union(all));
+			if (items.length && fits(this.types.union(items), type) && fits(this.types.alias(type), this.types.union(all))) return true;
+			const records = items.filter(item => !isAbsent(item));
+			return isKept && !!records.length && items.every(item => !isAbsent(item) || arms(type).some(part => part.kind === item.kind)) && this.#keepsFields(records, present(type));
+		});
+	}
+	// How many lists and records a value of this type has inside of each other.
+	#depth(type, level = 0) {
+		return Math.max(...present(type).map(item => {
+			if (this.#isPlain(item)) return 0;
+			const parts = isList(item) ? item.items : !isRecord(item) || this.types.isPromise(item) || item.type?.getCallSignatures().length ? undefined : [...this.#names(item)].map(name => this.types.property(item, name)?.value);
+			return level > 5 || !parts?.every(Boolean) ? Infinity : 1 + Math.max(0, ...parts.map(part => this.#depth(part, level + 1)));
+		}), 0);
+	}
+	#isKept(a, b) { return !this.types.assignable(a, b, new Set(['existing record'])); }
+	// Nothing puts another record into this field, but the program can store into the fields of the record.
+	#keepsFields(items, parts, level = 0) {
+		const all = [...items, ...parts], isValue = item => this.#isPlain(item) || !!item.type?.getCallSignatures().length;
+		if (level > 5 || !items.length || !parts.length || !all.every(item => isRecord(item) && !this.types.isPromise(item) && !this.#isDictionary(item) && !item.type?.getCallSignatures().length)) return false;
+		return [...new Set(all.flatMap(item => this.#names(item)))].every(name => {
+			const shown = parts.map(part => this.types.property(part, name)), own = items.map(item => this.types.property(item, name)).filter(Boolean).flatMap(field => arms(this.#optional(field)));
+			if (!shown.every(Boolean)) return !this.stores.any(name);
+			const types = shown.map(field => this.#optional(field)), stored = own.filter(item => this.stores.holds(name, item));
+			if (stored.length && !types.every(type => this.#isKept(this.types.union(stored), type))) return false;
+			const [inner, others] = [own, types.flatMap(arms)].map(list => list.filter(item => !isValue(item)));
+			if (!inner.length || !others.length) return true;
+			const [a, b] = [inner, others].map(list => this.types.union(list));
+			return this.#isKept(a, b) && this.#isKept(this.types.alias(b), a) || !stored.some(item => !isValue(item)) && this.#keepsFields(inner, others, level + 1);
+		});
+	}
+	#showsOnly(items, others, level = 0) {
+		return level < 6 && items.every(item => {
+			if (this.#isPlain(item) || item.type?.getCallSignatures().length) return true;
+			const inner = part => isList(part) ? this.types.element(part) : undefined;
+			if (isList(item)) return others.every(inner) && this.#showsOnly(present(inner(item)), others.flatMap(part => present(inner(part))), level + 1);
+			if (!isRecord(item) || this.types.isPromise(item) || this.#isDictionary(item)) return others.every(part => this.#isKept(item, part) && this.#isKept(part, item));
+			return this.#names(item).every(name => {
+				const fields = others.map(part => isRecord(part) && this.types.property(part, name));
+				return fields.every(Boolean) && this.#showsOnly(present(this.types.property(item, name).value), fields.flatMap(field => present(field.value)), level + 1);
+			});
 		});
 	}
 	/** The part of a place at this path. */
-	#spot(place, path) { return path.reduce((item, key) => this.types.union(present(item).map(part => this.#inside(part, key)?.value ?? { kind: 'undefined' })), place); }
+	#spot(place, path) { return path.reduce((item, key) => this.#settled(this.types.union(present(item).map(part => this.#inside(part, key)?.value ?? { kind: 'undefined' }))), this.#settled(place)); }
+	// A Promise delivers its value and is no other name for it.
+	#settled(item) { return arms(item).some(part => this.types.isPromise(part)) ? this.types.union(arms(item).flatMap(part => this.types.isPromise(part) ? arms(part.args[0]) : [part])) : item; }
+	#isSame(type, place) {
+		if (!type || !place || type.flags & ts.TypeFlags.Any) return false;
+		const [own, other] = [this.types.type(type), this.types.alias(place)].map(item => this.types.union(present(this.#settled(item))));
+		return [[own, other], [other, own]].every(([a, b]) => !this.types.assignable(a, b, new Set(['existing record'])));
+	}
+	// Nothing uses the value of this expression, or the program only tests it.
+	#isDropped(node) {
+		let { parent } = node, use = node;
+		for (; ts.isParenthesizedExpression(parent); parent = parent.parent) use = parent;
+		return this.#isAsked(use, parent) || ts.isVoidExpression(parent) || ts.isForStatement(parent) && parent.statement !== use ||
+			ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.CommaToken && (parent.left === use || this.#isDropped(parent)) ||
+			ts.isBinaryExpression(parent) && parent.right === use && [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.QuestionQuestionToken].includes(parent.operatorToken.kind) && this.#isDropped(parent) ||
+			ts.isConditionalExpression(parent) && this.#isDropped(parent) || ts.isArrowFunction(parent) && !!(this.checker.getContextualType(use)?.flags & ts.TypeFlags.Void);
+	}
 	// One element or field of the values that a type describes.
 	#inside(part, key) {
 		if (isList(part)) { const value = typeof key === 'number' && this.types.element(part, key); return value ? { value } : undefined; }
 		if (['Set', 'Map'].includes(part.nativeOrigin)) return part.args[Number(part.nativeOrigin === 'Map' && key === 1)] && { value: part.args[Number(part.nativeOrigin === 'Map' && key === 1)] };
-		if (typeof key === 'string') return this.types.property(part, key);
+		const field = typeof key === 'string' && this.types.property(part, key);
+		if (field) return field;
+		// Every field of a Record<string, Row> is a Row.
+		if (this.#isDictionary(part)) return { value: this.types.union(this.checker.getIndexInfosOfType(part.type).map(item => this.types.type(item.type, part.substitutions))) };
+		if (typeof key === 'string') return;
 		// new Map() takes any Iterable of pairs.
 		const value = part.symbol?.name === 'Iterable' && this.types.trustedIntrinsics.has(part.symbol) && this.types.element(part);
 		return value ? { value } : undefined;
 	}
+	#isDictionary(item) { return isRecord(item) && !!item.type && this.checker.getIndexInfosOfType(item.type).length > 0; }
+	// { ['a']: x } has the known name a.
+	#keyOf({ name }) {
+		if (!name || !ts.isComputedPropertyName(name)) return name?.text;
+		const type = this.checker.getTypeAtLocation(name.expression);
+		return type.isStringLiteral() || type.isNumberLiteral() ? String(type.value) : undefined;
+	}
 	#optional(field) { return field.optional ? this.types.union([field.value, { kind: 'undefined' }]) : field.value; }
 	#names(item) { return [...new Set([...item.type?.getProperties().map(field => field.name) ?? [], ...item.fields?.keys() ?? []])]; }
 	/** Follow an element of the current expression. */
-	#under(made, key, follow, outer = 0) {
+	#under(made, key, follow) {
 		const before = made.at;
-		made.at = before && { path: before.outer || outer ? before.path : [...before.path, key], outer: Math.max(0, before.outer - 1) + outer };
+		made.at = before && (before.outer ? { path: before.path, outer: before.outer - 1, places: before.places } :
+			{ path: [...before.path, key], outer: 0, places: before.places?.flatMap(place => present(this.#settled(place)).map(part => this.#inside(part, key)?.value ?? { kind: 'undefined' })) });
 		try { return follow(); }
 		finally { made.at = before; }
 	}
 	// An existing list or record that has the type of its place needs no proof.
-	#isFitting(node, made, isSpread) {
-		if (!made.place || !made.at || made.at.outer || ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)) return false;
-		const [value, place] = [this.types.expression(node), this.#spot(made.place, made.at.path)].map(item => isSpread ? this.types.element(item) : item);
-		return !!value && !!place && !this.types.assignable(value, place, new Set(['existing record']));
+	#isFitting(node, made, { isSpread, isPresent } = {}) {
+		if (!made.at?.places || made.at.outer || ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)) return false;
+		// The left side of a ?? b and a tested value give no null.
+		const shown = this.checker.getTypeAtLocation(node), value = this.#settled(this.types.alias(this.types.expression(node)));
+		return this.#fits(isPresent || this.checker.getNonNullableType(shown) === shown ? this.types.union(present(value)) : value, made, isSpread);
+	}
+	// A record with the kind 'b' has to fit only the type of that kind.
+	#fits(value, made, isSpread) {
+		const inner = item => isSpread ? this.types.element(item) : item;
+		return !made.at.outer && !!inner(value) && !!made.at.places?.length && made.at.places.every(item => { const place = inner(this.#settled(item)); return !!place && !this.types.assignable(inner(value), place, new Set(['existing record'])); });
 	}
 	#isPlain(type) { return type.kind === 'union' ? type.items.every(item => this.#isPlain(item)) : this.types.isScalar(type); }
 	#levels(node, made, depth, frame) {
+		// The type in a comment of a script can hide a field as well.
+		for (let at = node; ts.isParenthesizedExpression(at); at = at.expression) if (ts.isInJSFile(at) && ts.getJSDocTypeTag(at)) made.hides = true;
 		node = unwrap(node);
 		// The T of a generic function can be a list that somebody else holds.
 		const described = this.types.type(this.checker.getTypeAtLocation(node));
 		if (this.#isPlain(described)) return Infinity;
 		if (++made.steps > 5000) return 0;
 		const follow = (item, at = depth) => this.#levels(item, made, at, frame);
+		// s.a = s.b = { v: 1 } gives both names the same type.
+		if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken) return this.#isSame(this.checker.getTypeAtLocation(node.left), made.place) && made.at && !made.at.outer && !made.at.path.length ? follow(node.right) : 0;
+		if (!(ts.isAsExpression(node) && isProjected(node.type)) && this.#isFitting(node, made)) return Infinity;
 		// The expression makes a list or record with these parts.
 		const make = (...parts) => { made.deepest = Math.max(made.deepest, depth); return 1 + Math.min(...parts); };
-		if (ts.isArrayLiteralExpression(node))
-			return make(...node.elements.map((item, i) => ts.isSpreadElement(item) ? this.#isFitting(item.expression, made, true) ? Infinity : Math.max(0, this.#copied(item.expression, made, depth, frame)) :
-				this.#under(made, i, () => this.#isFitting(item, made) ? Infinity : follow(item, depth + 1))));
+		if (ts.isArrayLiteralExpression(node)) {
+			let position = 0;
+			return make(...node.elements.map(item => {
+				if (!ts.isSpreadElement(item)) return this.#under(made, position++, () => follow(item, depth + 1));
+				const tuple = this.types.type(this.checker.getTypeAtLocation(item.expression));
+				position += tuple.kind === 'tuple' ? tuple.items.length : 1;
+				return this.#isFitting(item.expression, made, { isSpread: true }) ? Infinity : Math.max(0, this.#copied(item.expression, made, depth, frame));
+			}));
+		}
 		if (ts.isObjectLiteralExpression(node)) {
 			// A copied method and a setter can read or store a field of the record.
 			const isOther = part => ts.isMethodSignature(part) || ts.isSetAccessorDeclaration(part) || (ts.isMethodDeclaration(part) || ts.isAccessor(part)) && part.parent !== node;
 			if (this.checker.getTypeAtLocation(node).getProperties().some(item => item.declarations?.some(isOther)) || !this.#readsThis(node, made)) return 0;
-			const keys = made.keys.get(depth) ?? new Set();
-			made.keys.set(depth, keys);
-			return make(...node.properties.map(item => {
-				const key = item.name && !ts.isComputedPropertyName(item.name) ? item.name.text : undefined, part = ts.isPropertyAssignment(item) ? item.initializer : ts.isShorthandPropertyAssignment(item) && item.name;
+			const keys = new Set(), keyOf = item => this.#keyOf(item), partOf = item => ts.isPropertyAssignment(item) ? item.initializer : ts.isShorthandPropertyAssignment(item) && item.name;
+			if (!made.at?.outer) made.keys.push({ path: made.at?.path, depth, names: keys });
+			const before = made.at;
+			if (before?.places && !before.outer) {
+				const all = before.places.flatMap(place => present(this.#settled(place))), scalars = node.properties.filter(item => keyOf(item) !== undefined && partOf(item) && this.#isPlain(this.types.type(this.checker.getTypeAtLocation(partOf(item)))));
+				const fitting = all.filter(place => scalars.every(item => { const field = this.types.property(place, keyOf(item)); return !field || !this.types.assignable(this.types.expression(partOf(item)), this.#optional(field)); }));
+				made.at = { ...before, places: fitting.length ? fitting : all };
+			}
+			const levels = make(...node.properties.map(item => {
+				const key = keyOf(item), part = partOf(item);
 				keys.add(key);
 				if (ts.isMethodDeclaration(item) || ts.isGetAccessorDeclaration(item)) return Infinity;
-				return part ? this.#under(made, key, () => this.#isFitting(part, made) ? Infinity : follow(part, depth + 1)) : 0;
+				// Nobody knows which field of the place gets the value of { [name]: x }.
+				const isUnknown = key === undefined && !!before?.places && !before.outer && !before.places.flatMap(place => present(this.#settled(place))).every(place => this.#isDictionary(place));
+				return part && !isUnknown ? this.#under(made, key, () => follow(part, depth + 1)) : 0;
 			}));
+			made.at = before;
+			return levels;
 		}
 		const choices = ts.isConditionalExpression(node) ? [node.whenTrue, node.whenFalse] :
 			ts.isBinaryExpression(node) && [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(node.operatorToken.kind) ? [node.left, node.right] : [];
-		if (choices.length) return Math.min(...choices.map(item => this.#isFitting(item, made) ? Infinity : follow(item)));
+		if (choices.length) return Math.min(...choices.map(item => item === node.left && this.#isFitting(item, made, { isPresent: true }) ? Infinity : follow(item)));
 		if (ts.isAsExpression(node) && !isProjected(node.type)) made.hides = true;
 		if (ts.isAwaitExpression(node) || ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isNonNullExpression(node)) return follow(node.expression);
 		if (ts.isIdentifier(node)) return this.#name(node, made, depth, frame);
@@ -205,7 +316,11 @@ export class NewValues {
 	#copied(list, made, depth, frame) {
 		const lists = present(this.types.type(this.checker.getTypeAtLocation(list)));
 		if (lists.length && lists.every(item => { const element = isList(item) && this.types.element(item); return element && this.#isPlain(element); })) return Infinity;
-		return this.#levels(list, made, depth, frame) - 1;
+		const before = made.at;
+		made.at = before && { ...before, isCopy: true };
+		const levels = this.#levels(list, made, depth, frame) - 1;
+		made.at = before;
+		return levels;
 	}
 	// One element or field of a value. A path starts outside.
 	#part(source, path, made, depth, frame) {
@@ -214,8 +329,8 @@ export class NewValues {
 		const [key, ...rest] = path, isSpread = item => ts.isSpreadElement(item) || ts.isSpreadAssignment(item);
 		if (typeof key === 'number' && ts.isArrayLiteralExpression(source) && source.elements[key] && !source.elements.some(isSpread))
 			return this.#part(source.elements[key], rest, made, depth, frame);
-		if (typeof key === 'string' && ts.isObjectLiteralExpression(source) && !source.properties.some(isSpread)) {
-			const item = source.properties.findLast(property => property.name && !ts.isComputedPropertyName(property.name) && property.name.text === key);
+		if (typeof key === 'string' && ts.isObjectLiteralExpression(source) && !source.properties.some(item => isSpread(item) || this.#keyOf(item) === undefined)) {
+			const item = source.properties.findLast(property => this.#keyOf(property) === key);
 			if (item && ts.isPropertyAssignment(item)) return this.#part(item.initializer, rest, made, depth, frame);
 			if (item && ts.isShorthandPropertyAssignment(item)) return this.#part(item.name, rest, made, depth, frame);
 		}
@@ -231,52 +346,88 @@ export class NewValues {
 		return Math.max(0, levels - skipped);
 	}
 	#name(node, made, depth, frame) {
-		const holder = this.types.symbol(node)?.valueDeclaration, path = [];
+		const holder = this.types.symbol(node)?.valueDeclaration, path = [], defaults = [];
+		// Each module that imports the value can give it another name.
+		if (!holder || holder.getSourceFile() !== node.getSourceFile()) return 0;
 		let root = holder;
 		for (; root && ts.isBindingElement(root); root = root.parent.parent) {
-			if (root.dotDotDotToken || root.initializer) return 0;
+			if (root.dotDotDotToken) return 0;
+			// { x = [1] } takes the value from two places.
+			if (root.initializer) defaults.push({ source: root.initializer, path: [...path] });
 			const isList = ts.isArrayBindingPattern(root.parent), keyOf = item => item.propertyName ?? item.name, key = keyOf(root), isPlain = item => ts.isIdentifier(item) || ts.isStringLiteral(item);
 			// { a, a: b } gives one value two names.
 			if (!isList && !root.parent.elements.every(item => item === root || item.dotDotDotToken || isPlain(keyOf(item)) && keyOf(item).text !== key.text)) return 0;
 			if (!isList && !isPlain(key)) return 0;
 			path.unshift(isList ? root.parent.elements.indexOf(root) : key.text);
 		}
-		let source, outer = frame;
+		let source, outer = frame, { within } = made;
+		// A constant of the code around the function or loop of a store is the same value each time.
+		const isAround = at => (ts.isIterationStatement(at, false) || ts.isFunctionLike(at)) && !(at.pos <= root.pos && root.end <= at.end && !(ts.isForStatement(at) && root.end <= at.initializer?.end));
+		if (!frame && within && root && ts.findAncestor(within, isAround)) return 0;
+		const keys = [...path], isWritten = item => ts.isInJSFile(item) ? ts.getEffectiveTypeAnnotationNode(item) : item.type && !isProjected(item.type);
+		const uses = this.#otherUses(node, holder), targets = uses.filter(use => ts.isAssignmentTarget(use)), others = uses.filter(use => !targets.includes(use)), { length } = made.read;
 		if (root && ts.isParameter(root)) {
-			if (frame && root.parent !== frame.fn || root.dotDotDotToken || root.initializer) return 0;
+			if (frame && root.parent !== frame.fn || root.dotDotDotToken || root.initializer || targets.length || ts.isAssignmentTarget(node)) return 0;
 			outer = frame?.parent;
-			if (root.type && !isProjected(root.type)) made.hides = true;
+			if (isWritten(root)) made.hides = true;
 			source = frame?.args?.get(root);
-			if (!source) { source = this.#visited(root); path.unshift(undefined); }
-		} else if (root && ts.isVariableDeclaration(root) && (!root.type || isProjected(root.type)) && root.parent.flags & ts.NodeFlags.Const) {
+			if (!source) {
+				const visited = this.#visited(root);
+				if (visited?.isElement) path.unshift(undefined);
+				source = visited?.source;
+				within &&= root.parent.parent;
+			}
+		} else if (root && ts.isVariableDeclaration(root) && (!root.type || isProjected(root.type) || this.#isPlainTuple(root.name))) {
 			// Each call returns the same constant if it belongs to the code around the function.
 			if (root.parent.parent.modifiers?.length || frame && ts.findAncestor(root, ts.isFunctionLike) !== frame.fn) return 0;
 			const loop = root.parent.parent;
+			if (isWritten(root)) made.hides = true;
 			source = root.initializer;
-			if (!source && ts.isForOfStatement(loop) && !loop.awaitModifier) { source = loop.expression; path.unshift(undefined); }
+			if (!source && ts.isForOfStatement(loop) && !loop.awaitModifier) { source = loop.expression; path.unshift(undefined); within = loop.parent; }
+			// for (let r = l.shift(); r; r = l.shift()) names a new value each time.
+			for (const target of targets) {
+				const { parent } = target;
+				if (holder !== root || !ts.isBinaryExpression(parent) || parent.left !== target || parent.operatorToken.kind !== ts.SyntaxKind.EqualsToken || !this.#isDropped(parent)) return 0;
+				defaults.push({ source: parent.right, path: [] });
+			}
+			source ??= targets.length ? defaults.pop().source : undefined;
 		}
-		if (!source) return 0;
-		const others = this.#otherUses(node, holder), { length } = made.read;
+		// The pattern of a parameter { x = [1] }: { x?: i32[] } can also find a value that fits the place.
+		const isHeld = () => {
+			if (!defaults.length || root === holder || !made.at) return false;
+			const held = present(keys.reduce((item, key) => this.types.union(present(item).map(part => this.#inside(part, key)).flatMap(field => field ? arms(this.#optional(field)) : [{ kind: 'undefined' }])), this.types.type(this.checker.getTypeAtLocation(root.name))));
+			return !!held.length && this.#fits(this.types.union(held), made);
+		};
+		const given = [...isHeld() ? [] : [{ source, path, frame: outer }], ...defaults.map(item => ({ ...item, frame }))];
+		if (given.some(item => !item.source)) return 0;
 		made.names++;
 		// Another round of a loop or another call can find the same record in rows or box.r.
 		let isNew;
 		const isFresh = () => {
-			const probe = { ...made, place: undefined, keys: new Map(), read: [], names: 0 };
-			if (isNew === undefined) this.#part(source, [...path], probe, depth, outer);
-			return isNew ??= !probe.names;
+			const probe = { ...made, place: undefined, at: made.at && { ...made.at, places: undefined }, keys: [], read: [], names: 0 };
+			if (isNew === undefined && given.length === 1) this.#part(given[0].source, [...given[0].path], probe, depth, given[0].frame);
+			return isNew ??= !probe.names && given.length === 1;
 		};
 		if (others.length && (!others.every(use => this.#isHarmless(use, made, !frame && this.#isEarlier(use, node, holder) && isFresh(), node, holder)))) {
 			// Nothing of this value is new, so its other names do not matter.
 			made.read.length = length;
 			return 0;
 		}
-		return this.#part(source, path, made, depth, outer);
+		const before = made.within;
+		made.within = before && within;
+		const levels = Math.min(...given.map(item => this.#part(item.source, item.path, made, depth, item.frame)));
+		made.within = before;
+		return levels;
 	}
-	// The new list whose elements this parameter of a callback receives.
+	// ['a', 1] makes a tuple only if a type names it. Nothing but numbers, texts and the like is in it.
+	#isPlainTuple(name) { return present(this.types.type(this.checker.getTypeAtLocation(name))).every(item => item.kind === 'tuple' && item.items.every(part => this.#isPlain(part))); }
+	// The new list whose elements this parameter of a callback receives, or the Promise that delivers its value.
 	#visited(parameter) {
-		const fn = parameter.parent, call = fn.parent;
-		if (!ts.isCallExpression(call) || call.arguments[0] !== fn || fn.parameters[0] !== parameter || fn.parameters.length > 2 || fn.parameters.some(item => item.dotDotDotToken)) return;
-		return visitors.has(this.listMethod(call)) ? call.expression.expression : undefined;
+		const fn = parameter.parent, call = fn.parent, index = fn.parameters.indexOf(parameter);
+		if (!ts.isCallExpression(call) || call.arguments[0] !== fn || fn.parameters.some(item => item.dotDotDotToken)) return;
+		if (this.#promiseMethod(call) === 'then') return index ? undefined : { source: call.expression.expression };
+		const method = this.listMethod(call), first = visitors.get(method);
+		return first !== index || fn.parameters.length > first + 2 || method === 'reduce' && call.arguments.length < 2 ? undefined : { source: call.expression.expression, isElement: true };
 	}
 	#otherUses(use, holder) {
 		const symbol = this.types.symbol(use), { text } = use, found = [], visit = node => {
@@ -293,7 +444,7 @@ export class NewValues {
 		const within = at => at.pos <= holder.pos && holder.end <= at.end && !(ts.isForStatement(at) && holder.end <= at.initializer?.end);
 		// const { size = r.n } = add(r) and [l[r.n]] = [add(r)] read the target after the call. A label of a switch runs before the code above it.
 		const common = ts.findAncestor(use, at => at.pos <= node.pos && node.end <= at.end);
-		if (ts.isVariableDeclaration(common) || ts.isForOfStatement(common) || ts.isParameter(common) || ts.isBindingElement(common) || ts.isCaseBlock(common) ||
+		if (!common || ts.isVariableDeclaration(common) || ts.isForOfStatement(common) || ts.isParameter(common) || ts.isBindingElement(common) || ts.isCaseBlock(common) ||
 			ts.isBinaryExpression(common) && isAssignment(common) && [ts.SyntaxKind.ArrayLiteralExpression, ts.SyntaxKind.ObjectLiteralExpression].includes(unwrap(common.left).kind)) return false;
 		return use.end <= node.pos && owner(use) === owner(node) && owner(holder) === owner(node) && !ts.findAncestor(node, at => at === owner(node) ? 'quit' : ts.isIterationStatement(at, false) && at.pos <= use.pos && !within(at));
 	}
@@ -303,21 +454,39 @@ export class NewValues {
 		if (!made.place || !made.at) return false;
 		let { parent } = use;
 		for (; ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent); parent = parent.parent) use = parent;
-		if (this.#isAsked(use, parent)) return true;
-		const { checker } = this, { path: at, outer } = made.at, exact = node => this.types.expression(node), typeAt = node => this.types.type(checker.getTypeAtLocation(node)), isPlain = node => this.#isPlain(typeAt(node));
+		if (this.#isAsked(use, parent) || this.#isTaken(use) && this.#isTaken(node)) return true;
+		const { checker } = this, { path: spot, outer, isCopy } = made.at, typeAt = node => this.types.type(checker.getTypeAtLocation(node)), isPlain = node => this.#isPlain(typeAt(node));
+		// The place never changes a list that it got a copy of, but it holds the same records.
+		const at = isCopy ? [...spot, 0] : spot, own = item => isCopy ? this.types.union(present(item).flatMap(list => arms(this.types.element(list) ?? { kind: 'undefined' })).filter(part => !this.#isPlain(part))) : item, exact = node => own(this.types.expression(node));
 		const add = item => !!made.read.push({ at, path: [], ...item }), reads = (path, type) => add({ path, type }), records = present(typeAt(use)), isStored = item => ts.isBinaryExpression(item.parent) && item.parent.left === item && item.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken;
+		if (isCopy && !records.every(item => item.kind === 'array')) return false;
 		if (records.every(isList)) {
-			if (ts.isPropertyAccessExpression(parent) && parent.name.text === 'length') return !isStored(parent) && !ts.isPostfixUnaryExpression(parent.parent) && add({ isLength: true });
+			if (ts.isPropertyAccessExpression(parent) && parent.name.text === 'length') return isCopy || !isStored(parent) && !ts.isPostfixUnaryExpression(parent.parent) && add({ isLength: true });
 			// The place has not got the list yet, and nothing of the list is another list or record.
 			if (!outer && isEarlier && records.every(item => item.kind === 'array' && this.#isPlain(this.types.element(item)))) {
-				if (ts.isElementAccessExpression(parent) && parent.expression === use || ts.isSpreadElement(parent)) return true;
+				if (ts.isElementAccessExpression(parent) && parent.expression === use) return arms(typeAt(parent.argumentExpression)).every(item => ['number', 'native'].includes(item.kind));
+				if (ts.isSpreadElement(parent)) return true;
 				if (ts.isForOfStatement(parent) && parent.expression === use) return parent.end <= node.pos;
 				if (ts.isPropertyAccessExpression(parent) && ts.isCallExpression(parent.parent) && parent.parent.expression === parent && readers.has(this.listMethod(parent.parent)))
 					return parent.parent.arguments.every(item => !typeAt(item).type?.getCallSignatures().length || this.functionOf(item)?.parameters.length < (parent.name.text === 'reduce' ? 4 : 3) && !this.functionOf(item).parameters.some(item => item.dotDotDotToken));
 			}
 		}
 		if (outer) return false;
-		const isRecord = item => item.kind === 'object' && !item.nativeOrigin && !item.classType && !this.types.isPromise(item) && !item.type?.getCallSignatures().length;
+		if (!isCopy && records.every(isList)) {
+			// e[1] and const [a, b] = e of a new [1, 'a'] read these elements and nothing else.
+			const isTuple = records.some(item => item.kind === 'tuple'), readsAt = (index, item, isStore) => (index !== undefined || !isTuple) && add({ path: [isTuple ? index : 0], type: this.types.expression(item), isStore });
+			if (ts.isElementAccessExpression(parent) && parent.expression === use && !ts.isDeleteExpression(parent.parent)) {
+				const key = unwrap(parent.argumentExpression);
+				if (arms(typeAt(key)).every(item => ['number', 'native'].includes(item.kind))) return readsAt(ts.isNumericLiteral(key) ? Number(key.text) : undefined, parent, ts.isAssignmentTarget(parent));
+			}
+			if (ts.isVariableDeclaration(parent) && ts.isArrayBindingPattern(parent.name) && parent.name.elements.every(item => ts.isOmittedExpression(item) || !item.dotDotDotToken && !item.initializer && ts.isIdentifier(item.name)))
+				return parent.name.elements.every((item, i) => ts.isOmittedExpression(item) || readsAt(i, item.name));
+		}
+		if (records.every(item => ['Set', 'Map'].includes(item.nativeOrigin)) && ts.isPropertyAccessExpression(parent)) {
+			if (['size', 'has', 'delete', 'clear'].includes(parent.name.text)) return true;
+			if (parent.name.text === 'get' && ts.isCallExpression(parent.parent) && parent.parent.expression === parent) return reads([1], this.types.expression(parent.parent));
+		}
+		const isPart = item => isRecord(item) && !this.types.isPromise(item) && !item.type?.getCallSignatures().length;
 		const whole = checker.getTypeAtLocation(holder.name), isNarrowed = checker.getTypeAtLocation(use) !== whole, all = present(this.types.type(whole));
 		const typesOf = (parts, name) => parts.map(record => { const field = this.types.property(record, name); return this.types.union([...field ? [field.value] : [], ...!field || field.optional ? [{ kind: 'undefined' }] : []]); });
 		const isMixed = (parts, name) => typesOf(parts, name).some((type, i, [first]) => this.types.assignable(type, first) || this.types.assignable(first, type));
@@ -327,31 +496,77 @@ export class NewValues {
 		});
 		// Another name with this type can read each field.
 		const shows = type => {
-			const parts = present(type), isOther = item => !isRecord(item) || item.type && checker.getIndexInfosOfType(item.type).length;
+			const parts = present(type), isOther = item => !isPart(item) || item.type && checker.getIndexInfosOfType(item.type).length;
 			if (parts.length && parts.every(item => item.kind === 'array')) return parts.every(item => reads([0], this.types.element(item)));
 			if (parts.some(isOther)) return false;
 			return [...new Set(parts.flatMap(item => this.#names(item)))].every(name => isMixed(parts, name) ? typesOf(parts, name).every(type => reads([name], type)) : reads([name], this.types.union(typesOf(parts, name))));
 		};
-		if (records.every(isRecord) && ts.isPropertyAccessExpression(parent)) {
-			const path = [parent.name.text];
+		if (records.every(isPart) && ts.isPropertyAccessExpression(parent)) {
 			// The size.w of a record reads nothing else of its size.
 			let at = parent;
-			for (; ts.isPropertyAccessExpression(at.parent) && at.parent.expression === at && !at.parent.questionDotToken && arms(typeAt(at)).every(isRecord); at = at.parent) path.push(at.parent.name.text);
+			const chain = [at];
+			for (; ts.isPropertyAccessExpression(at.parent) && at.parent.expression === at && !at.parent.questionDotToken && arms(typeAt(at)).every(item => isPart(item) && !this.#isDictionary(item)); at = at.parent) chain.push(at.parent);
 			const isLength = ts.isPropertyAccessExpression(at.parent) && at.parent.expression === at && at.parent.name.text === 'length' && arms(typeAt(at)).every(isList);
 			if (isEarlier && (isPlain(at) || isLength)) return true;
-			if (isLength) return add({ path, isLength });
+			// tested: which null a test excludes on the way, as in if (r.size !== null) r.size.w.
+			// picked: a test such as r.size.kind === 'a' shows one record of a union there. Its other fields
+			// could belong to another one, so the place has to store the type of the whole r.size.
+			const path = [], tested = new Set(), proves = (node, type) => !!type && !!this.types.narrowing?.isTested(node, type);
+			const fieldOf = (type, name) => { const member = type && checker.getPropertyOfType(checker.getNonNullableType(type), name); return member && checker.getTypeOfSymbol(member); };
+			// isTied: only a test of another field, such as r.kind, has shown the type of this one.
+			let declared = whole, picked, isWhole = false, isTested = false, isTied = false;
+			for (const node of chain) {
+				const shown = checker.getTypeAtLocation(node), name = node.name.text, before = declared;
+				isTested = proves(node, declared = fieldOf(before, name));
+				if (picked && (!isTested || isLength && node === at)) {
+					if (!picked.isTested && !isNarrowed) return false;
+					isTied ||= !picked.isTested;
+					add(picked.read);
+					isWhole = true;
+					isTested = proves(node, declared = fieldOf(picked.shown, name));
+				}
+				picked = undefined;
+				path.push(name);
+				if (isWhole) {
+					if (!isTested) return false;
+					declared = shown;
+				} else if (node !== at || isLength) {
+					if (!declared) return false;
+					for (const part of declared.isUnion() ? declared.types : []) if (part.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)) {
+						if (proves(node, part)) tested.add(path.length + (part.flags & ts.TypeFlags.Null ? 'null' : 'undefined'));
+						else if (isNarrowed) isTied = true;
+						else return false;
+					}
+					if (node !== at && checker.getNonNullableType(declared) !== shown) picked = { shown, isTested, read: { path: [...path], tested: new Set(tested), type: this.types.type(declared) } };
+				}
+			}
+			if (isNarrowed && (isTied || isLength && !isTested)) tie(path[0]);
+			if (isWhole) return true;
+			if (isLength) return add({ path, tested, isLength });
+			// JSON.stringify(r.s) reads what the record holds.
+			if (path.length === 1 && ts.isCallExpression(at.parent) && at.parent.arguments.includes(at) && this.#isText(at.parent)) return true;
+			if (declared && this.#isAsked(at, at.parent) && present(this.types.type(declared)).every(item => !this.#isPlain(item))) return add({ path, tested, type: this.types.type(declared), isTest: true });
 			// The test of a field shows one record of a union. A test after the change still finds the right one.
-			const declared = path.reduce((type, name) => { const member = type && checker.getPropertyOfType(type, name); return member && checker.getTypeOfSymbol(member); }, whole);
 			// TypeScript shows only number for the 0 of a { hits: 0, run }.
-			const own = path.reduce((item, name) => item && this.types.property(item, name)?.value, exact(use)), numbers = own && arms(own).filter(item => item.kind === 'native');
+			const held = path.reduce((item, name) => item && this.types.property(item, name)?.value, exact(use)), numbers = held && arms(held).filter(item => item.kind === 'native');
 			const stored = type => numbers?.length ? this.types.union(arms(type).flatMap(item => item.kind === 'number' && item.literal === undefined ? numbers : [item])) : type;
-			// A store reads nothing. The place accepts each value that the record can hold.
-			if (isStored(at) && path.length === 1 && declared) return arms(this.types.type(declared)).every(item => !['number', 'native'].includes(item.kind)) || reads(path, stored(this.types.type(declared)));
-			if (declared && this.types.narrowing?.isTested(at, declared)) return reads(path, stored(this.types.type(declared)));
-			if (isNarrowed) tie(path[0]);
-			return reads(path, stored(typeAt(at)));
+			// A store reads nothing. The place accepts each value that the record can hold. A list or record that somebody else holds needs the same type.
+			if (isStored(at) && path.length === 1 && declared) {
+				const type = this.types.type(declared);
+				if (this.#isPlain(type)) return arms(type).every(item => !['number', 'native'].includes(item.kind)) || reads(path, stored(type));
+				const value = this.expression(at.parent.right, undefined, at.parent);
+				if (value.levels < this.#depth(type)) return reads(path, stored(type));
+				// w.s = big and w.s = { ...big } can hand on a field that the type of w.s does not show.
+				return value.keys.every(({ path, names }) => path && present(this.#spot(type, path)).some(part => [...names].every(name => name !== undefined && this.types.property(part, name)))) || add({ path, type, isHiding: true });
+			}
+			// A comparison of r.kind reads a text of any arm.
+			const kindsOf = type => [...new Set(arms(type).map(item => item.kind === 'native' ? 'number' : item.kind))].sort().join();
+			if (declared && this.#isAsked(at, at.parent) && kindsOf(this.types.type(declared)) === kindsOf(typeAt(at))) return add({ path, tested, type: stored(this.types.type(declared)) });
+			if (isTested) return add({ path, tested, type: stored(this.types.type(declared)) });
+			if (isNarrowed && !isTied) tie(path[0]);
+			return add({ path, tested, type: stored(typeAt(at)) });
 		}
-		if (records.every(isRecord) && ts.isVariableDeclaration(parent) && ts.isObjectBindingPattern(parent.name)) {
+		if (records.every(isPart) && ts.isVariableDeclaration(parent) && ts.isObjectBindingPattern(parent.name)) {
 			const { elements } = parent.name;
 			if (elements.some(item => item.dotDotDotToken || !ts.isIdentifier(item.propertyName ?? item.name))) return false;
 			const names = elements.filter(item => !(isEarlier && ts.isIdentifier(item.name) && isPlain(item.name))).map(item => (item.propertyName ?? item.name).text), parts = present(exact(use));
@@ -361,7 +576,7 @@ export class NewValues {
 			return names.every(name => isTied ? typesOf(records, name).every(type => reads([name], type)) : reads([name], this.types.union(typesOf(parts.every(item => this.types.property(item, name)) ? parts : records, name))));
 		}
 		// A copy that was made before has its own fields.
-		if (ts.isSpreadAssignment(parent)) return isEarlier && checker.getTypeAtLocation(use).getProperties().every(item => this.#isPlain(this.types.type(checker.getTypeOfSymbol(item)))) || shows(exact(use));
+		if (ts.isSpreadAssignment(parent)) return isEarlier && checker.getTypeAtLocation(use).getProperties().every(item => this.#isPlain(this.types.type(checker.getTypeOfSymbol(item)))) || shows(exact(use)) && add({ type: exact(use), isOpen: true });
 		if (ts.isExportSpecifier(use.parent) || ts.isExportAssignment(parent)) return false;
 		const owner = ts.findAncestor(parent, ts.isFunctionLike), isResult = ts.isReturnStatement(parent) || ts.isArrowFunction(parent) && parent.body === use;
 		// JSON.stringify(r) reads what the record holds.
@@ -377,10 +592,18 @@ export class NewValues {
 		if (type.flags & ts.TypeFlags.TypeParameter) return false;
 		// The result of a satisfies or of an assignment inside of an expression still has the type of the record.
 		if (!isTyped && !shows(exact(use))) return false;
-		if (present(this.#spot(made.place, at)).some(item => item.type === type)) return true;
+		// { k: 'b', s: r } has to give r the type that each fitting part of the place names.
+		if (made.at.places?.length && made.at.places.every(place => present(this.#settled(place)).some(item => item.type === type))) return true;
 		if (isNarrowed) tie();
 		if (!isTyped) add({ type: exact(use), isOpen: true });
-		return shows(this.types.type(type)) && present(this.types.type(type)).every(item => add({ type: item, isPlace: true }));
+		const shown = own(this.types.type(type));
+		return shows(shown) && present(shown).every(item => add({ type: item, isPlace: true }));
+	}
+	// Two calls of rows.shift() never give the same element.
+	#isTaken(list) {
+		let { parent } = list;
+		for (; ts.isParenthesizedExpression(parent) || ts.isNonNullExpression(parent); parent = parent.parent) list = parent;
+		return ts.isPropertyAccessExpression(parent) && parent.expression === list && ts.isCallExpression(parent.parent) && parent.parent.expression === parent && ['pop', 'shift'].includes(this.listMethod(parent.parent));
 	}
 	// These compare or test the reference and read nothing of the value.
 	#isAsked(use, parent) {
@@ -392,12 +615,41 @@ export class NewValues {
 	#isText({ expression }) {
 		return ts.isPropertyAccessExpression(expression) && expression.name.text === 'stringify' && ts.isIdentifier(expression.expression) && expression.expression.text === 'JSON' && this.types.trustedIntrinsics.has(this.types.symbol(expression.expression));
 	}
+	/** Whether { ...b } or { f: b.f } can copy a function that reads its this. */
+	borrowsThis(literal) {
+		const holdsCode = type => (type.isUnion() ? type.types : [type]).some(part => part.getCallSignatures().length > 0);
+		const names = () => this.checker.getTypeAtLocation(literal).getProperties().map(item => item.name);
+		return literal.properties.some(item => {
+			if (ts.isMethodDeclaration(item) || ts.isAccessor(item)) return false;
+			const value = ts.isSpreadAssignment(item) ? item.expression : ts.isPropertyAssignment(item) ? unwrap(item.initializer) : item.name;
+			if (ts.isFunctionExpression(value) || ts.isArrowFunction(value)) return false;
+			const type = this.checker.getTypeAtLocation(value);
+			return (ts.isSpreadAssignment(item) ? type.getProperties().some(field => holdsCode(this.checker.getTypeOfSymbol(field))) : holdsCode(type)) && names().some(name => this.#lentNames().has(name) || this.#lentNames().has(undefined));
+		});
+	}
+	// The fields that a function outside of a class reads through its this. A record can take such a function from another one.
+	#lentNames() {
+		if (this.lent) return this.lent;
+		this.lent = new Set();
+		// The method of a literal in the body has a this of its own.
+		const read = node => {
+			if (ts.isMethodDeclaration(node) || ts.isAccessor(node)) return read(node.name);
+			if (node.kind === ts.SyntaxKind.ThisKeyword) this.lent.add(ts.isPropertyAccessExpression(node.parent) ? node.parent.name.text : undefined);
+			if (!ts.isFunctionDeclaration(node) && !ts.isFunctionExpression(node) && !ts.isClassLike(node)) ts.forEachChild(node, read);
+		};
+		const visit = node => { if ((ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) && node.body) read(node.body); ts.forEachChild(node, visit); };
+		for (const file of this.types.files) if (!file.isDeclarationFile) visit(file);
+		return this.lent;
+	}
 	// What the methods of a literal read through this.
 	#readsThis(literal, made) {
 		const found = [], visit = node => {
 			if (node.kind === ts.SyntaxKind.ThisKeyword) return void found.push(node);
-			if (!ts.isFunctionDeclaration(node) && !ts.isFunctionExpression(node) && !ts.isClassLike(node) && !ts.isObjectLiteralExpression(node)) ts.forEachChild(node, visit);
+			// The method of a literal in the body has a this of its own, but { a: this.x } reads the outer one.
+			if (ts.isMethodDeclaration(node) || ts.isAccessor(node)) return visit(node.name);
+			if (!ts.isFunctionDeclaration(node) && !ts.isFunctionExpression(node) && !ts.isClassLike(node)) ts.forEachChild(node, visit);
 		};
+		if (this.borrowsThis(literal)) return false;
 		for (const item of literal.properties) {
 			const fn = ts.isPropertyAssignment(item) ? unwrap(item.initializer) : item;
 			if (ts.isMethodDeclaration(fn) || ts.isGetAccessorDeclaration(fn) || ts.isFunctionExpression(fn)) ts.forEachChild(fn, visit);
@@ -414,9 +666,11 @@ export class NewValues {
 	// The parameters that receive the arguments of a call.
 	#parameters(fn) { return fn.parameters.filter(item => !ts.isIdentifier(item.name) || item.name.text !== 'this'); }
 	/** The name of the built-in list method that this expression calls. */
-	listMethod(node) {
+	listMethod(node) { return this.#methodOf(node, ['Array', 'ReadonlyArray']); }
+	#promiseMethod(node) { return this.#methodOf(node, ['Promise', 'PromiseConstructor']); }
+	#methodOf(node, owners) {
 		const { declaration } = this.checker.getResolvedSignature(node) ?? {}, owner = declaration?.parent?.name;
-		return !declaration?.body && ts.isPropertyAccessExpression(node.expression) && ['Array', 'ReadonlyArray'].includes(owner?.text) &&
+		return !declaration?.body && ts.isPropertyAccessExpression(node.expression) && owners.includes(owner?.text) &&
 			this.types.trustedIntrinsics.has(this.types.symbol(owner)) ? declaration.name.text : undefined;
 	}
 	#call(node, made, depth, frame) {
@@ -432,7 +686,15 @@ export class NewValues {
 			for (const [i, item] of node.arguments.entries()) if ((last < 0 || i < last) && parameters[i]) args.set(parameters[i], item);
 			return this.#results(fn, made, depth, { fn, args, parent: frame });
 		}
-		const method = this.listMethod(node);
+		const method = this.listMethod(node), promised = method ? undefined : this.#promiseMethod(node);
+		if (promised) {
+			const source = () => this.#levels(node.expression.expression, made, depth, frame), [first, second] = node.arguments, isGiven = item => item && !(ts.isIdentifier(item) && item.text === 'undefined');
+			const handled = item => { const fn = this.functionOf(item); return fn ? this.#results(fn, made, depth, { fn, parent: frame }) : 0; };
+			if (promised === 'resolve') return first ? this.#levels(first, made, depth, frame) : Infinity;
+			if (promised === 'finally') return source();
+			if (promised === 'catch') return Math.min(source(), isGiven(first) ? handled(first) : Infinity);
+			return promised === 'then' ? Math.min(isGiven(first) ? handled(first) : source(), isGiven(second) ? handled(second) : Infinity) : 0;
+		}
 		if (!method) return 0;
 		const list = node.expression.expression, follow = (item, at = depth) => this.#levels(item, made, at, frame);
 		const make = inner => { made.deepest = Math.max(made.deepest, depth); return 1 + Math.max(0, inner); };
@@ -457,7 +719,7 @@ export class NewValues {
 	#results(fn, made, depth, frame) {
 		if (!fn?.body || fn.asteriskToken) return 0;
 		for (let at = frame.parent; at; at = at.parent) if (at.fn === fn) return 0;
-		if (fn.type && !isProjected(fn.type)) made.hides = true;
+		if (ts.isInJSFile(fn) ? ts.getEffectiveReturnTypeNode(fn) : fn.type && !isProjected(fn.type)) made.hides = true;
 		if (!ts.isBlock(fn.body)) return this.#levels(fn.body, made, depth, frame);
 		let levels = Infinity;
 		const visit = item => {

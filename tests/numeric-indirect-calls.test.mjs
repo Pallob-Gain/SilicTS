@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
+import { compareAll } from './compare-programs.mjs';
 import { execute, runtime } from './thread-fixtures.mjs';
 
 const compile = source => compileSourceArtifact(source, { target: 'desktop' });
@@ -89,4 +90,31 @@ test('ordinary methods named call and apply retain their own contracts', async t
 		const d=new Device();
 		console.log(d.call('n=',300), d.apply(65535));
 	`, ['n=45 0']);
+});
+
+test('call and apply hand each argument to its parameter', t => compareAll(t, [
+	['records', `function area(r: { w: i32; h: i32 }) { return r.w * r.h; } const r = { w: 2, h: 3 }; console.log(area.call(undefined, r), area.apply(undefined, [r]));`, '6 6'],
+	['method', `class C { n = 1; add(l: i32[]) { this.n += l.length; return this.n; } } const c = new C(); console.log(c.add.call(c, [1, 2]), c.add.apply(c, [[1]]));`, '3 4'],
+	['list apply', `function sum(a: i32, b: i32) { return a + b; } const t: [i32, i32] = [2, 3]; console.log(sum.apply(undefined, t)); function all(...l: i32[]) { return l.length; } const l = [1, 2, 3]; console.log(all.apply(undefined, l), all.call(undefined, ...l));`, '5', '3 3'],
+	['class instance', `class P { v: i32 = 3; } function read(p: P, d: P | null) { return p.v + (d === null ? 0 : d.v); } console.log(read.call(undefined, new P(), null)); const p = new P(); console.log(read.apply(undefined, [p, p]));`, '3', '6'],
+	['maps', `function size(m: Map<string, i32>, k: string) { return m.size + (m.get(k) ?? 0); } const m = new Map([['a', 4]]); console.log(size.call(undefined, m, 'a'), size.call(undefined, new Map([['b', 1]]), 'a'));`, '5 1'],
+	['this receiver', `function hi(this: { name: string }, s: string) { return s + this.name; } const o = { name: 'x', id: 4 }; console.log(hi.call(o, 'a'), hi.apply(o, ['b']));`, 'ax bx'],
+	['rest list', `function f(a: string, ...l: i32[][]) { return a + l.length; } const all: i32[][] = [[1], [2]]; console.log(f.call(undefined, 'a', ...all)); const p: [string, i32[]] = ['b', [4]]; console.log(f.apply(undefined, p));`, 'a2', 'b1'],
+	['call', `function f(l: i32[], v: i32) { l.push(v); } const l = [1]; f.call(undefined, l, 5); console.log(l[1]! + 1); function g(r: { v: i32 | null }) { return r.v; } console.log(g.call(undefined, { v: 1 }), g.apply(undefined, [{ v: 2 }]));`, '6', '1 2'],
+	['generic call text', `function f<T>(l: T[], v: T) { l.push(v); } const l = ['a']; f.call(undefined, l, 'b'); console.log(l[1]!);`, 'b'],
+]));
+
+test('call and apply refuse a list or record that the function could widen', () => {
+	for (const source of [
+		`function f(l: (i32 | null)[]) { l.push(null); } const l = [1]; f.call(undefined, l); console.log(l[1]! + 1);`,
+		`function f(r: { v: i32 | null }) { r.v = null; } const r = { v: 1 }; f.call(undefined, r); console.log(r.v + 1);`,
+		`function f(l: (i32 | null)[]) { l.push(null); } const l = [1]; const t: [i32[]] = [l]; f.apply(undefined, t); console.log(l[1]! + 1);`,
+		`class C { add(l: (i32 | null)[]) { l.push(null); } } const c = new C(); const l = [1]; c.add.call(c, l); console.log(l[1]! + 1);`,
+		`function f(l: (string | null)[]) { l.push(null); } const l = ['a']; f.call(undefined, l); console.log(l[1]!.length);`,
+		`function f<T>(l: T[], v: T) { l.push(v); } const l = [1]; f.call(undefined, l, 5); console.log(l[1]! + 1);`,
+		`function f<T>(l: T[], v: T) { l.push(v); } const l = [{ n: 1 }]; f.call(undefined, l, { n: 5 }); console.log(l[1]!.n + 1);`,
+		`function join<T>(a: T[], b: T[]): void { for (const v of a) b.push(v); } const a: (string | null)[] = [null], b = ['x']; join.call(undefined, a, b); console.log(b[1]!.length);`,
+		`function f(a: i32, l: (i32 | null)[]) { l.push(null); } const l = [1]; const t: [i32, i32[]] = [1, l]; f.call(undefined, ...t); console.log(l[1]! + 1);`,
+		`function f(...l: (i32 | null)[][]) { l[0]!.push(null); } const l = [1]; const all: i32[][] = [l]; f.apply(undefined, all); console.log(l[1]! + 1);`,
+	]) assert.throws(() => compile(source), /Indirect argument|Call it directly/, source);
 });

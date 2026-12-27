@@ -65,6 +65,7 @@ import { NumericEmission } from './numeric-emission.mjs';
 import { fixedStorage } from './numeric-bytecode.mjs';
 import { MACHINE_PACKAGE_VERSION } from './numeric-bytecode.mjs';
 import { validateSoundTypes } from './sound.mjs';
+import { awaitedOperand } from './sound-types.mjs';
 
 // Control never continues after these operations.
 const ENDS = new Set([OP.RETURN, OP.THROW, OP.JUMP, OP.PANIC]);
@@ -981,6 +982,9 @@ class BootstrapCompiler extends Compiler {
 	isGpioType(type) { return this.isNativeHandleType(type, 'gpio'); }
 	makeFunction(name) { return new FunctionCompiler(this, name, false); }
 	assertValueType(type, node, allowVoid = false) {
+		// The Awaited<T> of a generic function is a value like the T itself.
+		const awaited = awaitedOperand(type, symbol => this.builtins.intrinsics.has(symbol));
+		if (awaited && awaited.flags & ts.TypeFlags.TypeParameter) return this.assertValueType(awaited, node, allowVoid);
 		// Generic native descriptors may preserve a conditional alias where the
 		// nongeneric signature exposed its identical runtime-value constraint.
 		if (type.flags & (ts.TypeFlags.Conditional | ts.TypeFlags.Substitution)) {

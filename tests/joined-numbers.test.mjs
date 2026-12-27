@@ -684,3 +684,202 @@ test('typed code cannot store other numbers into a record of a script', () => {
 	for (const body of ['const f = (o: { v: u16 }): void => { o.v = 9; }; f(r);', 'const l: { v: i32 }[] = [r]; l[0]!.v = 9;', 'const f = (o: { v: f64 }): void => { o.v = 9; }; f(s);'])
 		assert.throws(() => compileSource("import { r, s } from './lib.js'; " + body + ' console.log(r.v, s.v);', { fileName: 'main.ts', files: { 'lib.js': lib } }), /disjoint|not assignable/, body);
 });
+
+test('calculations, lists and tests with a shared decimal use f32 in typed code', t => compareAll(t, [
+	['all', { main: `
+		import { twice } from './lib.js'; type L = 'auto' | 0.1 | 0.7;
+		{ const f = (r: 0.1 | 0.7, n: i32) => { const a = r * n; const b: f32 = r * n; return a === b && r * n === b && n * r === a && r - 0.1 === 0; }; console.log(f(0.1, 3), f(0.7, 3), twice(0.1)); }
+		{ const f = (r: 0.1 | 0.7, n: f64) => r * n; console.log(f(0.1, 3), f(0.7, 3), twice(0.1)); }
+		{ const f = (r: 0.1 | 0.7 | null, x: f32) => r === x || (r ?? x) === x; console.log(f(0.1, 0.1), f(null, 0.7), f(0.7, 0.1), twice(0.1)); }
+		{ const l: (0.1 | 0.7)[] = [0.1, 0.7]; const m = l.map(r => r * 10); const k = l.map(r => r); console.log(m.join(), k.includes(0.1), l.indexOf(0.7), k.map(twice).join()); }
+		{ const f = (r: 0.1 | 0.7, x: f32) => { switch (r) { case x: return 'x'; case 0.1: return 'low'; case 0.7: return 'high'; default: return 'none'; } }; console.log(f(0.1, 0.1), f(0.1, 0.5), f(0.7, 0.5), twice(0.1)); }
+		{ const f = (r: 0.1 | 0.7 | null, x: f32) => { switch (r) { case x: return 'x'; case null: return 'null'; case 0.7: return 'high'; default: return 'none'; } }; console.log(f(0.1, 0.1), f(null, 0.5), f(0.7, 0.5), twice(0.1)); }
+		{ const f = (r: 0.1 | 0.7, n: f64, x: f32) => { const l = [r, n], m = [r, x], k = [r, n, x], o = [r, 0.5]; return [l.includes(0.1), m.includes(0.1), k.includes(n), o.includes(0.1), l.length + m.length].join(); }; console.log(f(0.1, 0.05, 0.25), twice(0.1)); }
+		{ const f = (r: L, x: f32) => { if (r === x) return 'same'; if (r === 'auto') return r; switch (r) { case x: return 'x'; case 0.1: return 'low'; default: return String(r * 10); } }; console.log(f('auto', 0.1), f(0.1, 0.1), f(0.7, 0.1), f(0.1, 0.7), x2(0.1), twice(0.1)); function x2(r: L) { return typeof r === 'string' ? 0 : r * 2; } }
+		{ const f = (r: 0.1 | 0.7, n: f64, x: f32, on: boolean) => { const a = on ? r : n, b = on ? r : x, c = on ? r : 0.7; return [a === 0.1, b === x, c === 0.7, a === n].join(); }; console.log(f(0.1, 0.05, 0.1, true), f(0.1, 0.05, 0.1, false), twice(0.1)); }
+		{ const f = (r: 0.1 | 0.7 | false, x: f32) => r === x || (r && r * 10 === 7); console.log(f(0.1, 0.1), f(false, 0.1), f(0.7, 0.1), twice(0.1)); }
+		{ const f = (r: 0.1 | 0.7 | null, n: f64, x: f32) => [(r ?? n) === 0.1, (r ?? x) === x, (r ?? 0.7) === 0.7].join(); console.log(f(0.1, 0.05, 0.1), f(null, 0.1, 0.1), twice(0.1)); }
+		{ const l: (0.1 | 0.7)[] = [0.1, 0.7]; const m = [...l, 0.1]; const x: f32 = 0.1; const k = [...l, 0.5]; console.log(m.indexOf(0.1), m.lastIndexOf(0.1), k.includes(0.7), m.join(), twice(m[0]! > 1 ? 0.7 : 0.1), x === m[0]); }
+		{ const l: (0.1 | 0.7)[] = [0.1, 0.7]; const n: f64[] = [0.1]; const x: f32 = 0.7; const a = [...l, ...n], b = [...l, x], c = [...l, ...l], d = { rows: [...l, 0.5] }; console.log(a.join(), a.includes(0.1), b.indexOf(0.7), c.join(), c.indexOf(0.7), d.rows.join(), d.rows[1] === x, twice(0.1)); a.push(0.1); b.push(0.1); console.log(a.lastIndexOf(0.1), b.lastIndexOf(0.1)); }
+		{ const l: (0.1 | 0.7)[] = [0.1, 0.7]; const s = new Set(l), t = new Set([...l, 0.5]), m = new Map(l.map(r => [r, r * 10] as const)); const x: f32 = 0.7; console.log(s.has(0.1), t.has(0.7), t.has(0.5), m.get(0.7) === x * 10, m.has(0.1), twice(0.1), [...t].join()); }
+		{ const f = (r: 0.1 | 0.7, x: f32) => [r, x]; const g = (r: 0.1 | 0.7) => ({ rows: [r, 0.5], own: r }); const h = (r: 0.1 | 0.7): f64[] => [r, 0.5]; console.log(f(0.1, 0.1).lastIndexOf(0.1), g(0.7).rows.includes(0.7), g(0.7).own, h(0.1)[0] === 0.1, h(0.1).join(), twice(0.7)); }
+		{ const f = async (r: 0.1 | 0.7) => r; const l = [await f(0.1), 0.5]; const v = await Promise.all([f(0.1), f(0.7)]); console.log(l.includes(0.1), v.includes(0.7), v[0] === 0.1, twice(v[1]!)); }
+		{ const f = async (r: 0.1 | 0.7) => r; const v = await Promise.all([f(0.1), f(0.7)]); console.log(v.includes(0.7), v[1] === 0.7, v.indexOf(0.7), twice(v[1]!)); }
+		{ const f = async (r: 0.1 | 0.7): Promise<0.1 | 0.7> => r; const v = await Promise.all([f(0.1), f(0.7)]); console.log(v.includes(0.7), v[1] === 0.7, v.indexOf(0.7), twice(v[1]!)); }
+		{ const l: (0.1 | 0.7)[] = [0.1, 0.7]; const f = async (r: 0.1 | 0.7) => r; const v = await Promise.all(l.map(f)); const w = await Promise.all(l.map(async r => r)); const u = l.filter(r => r > 0.5); const s = new Set(v); console.log(v.includes(0.7), w.includes(0.1), u.includes(0.7), s.has(0.7), twice(0.1)); }
+		{ const l: readonly (0.1 | 0.7)[] = [0.1, 0.7]; const has = (x: f32, y: f64) => [l.includes(0.7), l.indexOf(0.7), l.slice(1).includes(0.7), l.concat([0.1]).lastIndexOf(0.1), l.some(r => r === x), l.some(r => r === y), l.findIndex(r => r === x)].join(); console.log(has(0.7, 0.7), twice(0.1)); }
+		{ const pick = (b: boolean): 0.1 | 0.7 => b ? 0.1 : 0.7; const x: f32 = pick(true); console.log(x === pick(true), Math.max(x, 0.05) === Math.max(pick(true), 0.05)); }
+		{ const pick = (b: boolean): 0.1 | 0.7 => b ? 0.1 : 0.7; const x: f32 = pick(true); const list = [x, pick(true)]; console.log(list.includes(0.1), list.indexOf(0.1)); }
+		{ const pick = (b: boolean): 0.1 | 0.7 => b ? 0.1 : 0.7; const x: f32 = pick(true); switch (pick(true)) { case x: console.log('same'); break; default: console.log('other'); } }
+		{ const pick = (b: boolean): 0.1 | 0.7 => b ? 0.1 : 0.7; const half: f32 = pick(true) / 2.0; console.log(half === pick(true) / 2.0); }
+		{ const pick = (b: boolean): 0.1 | 0.7 => b ? 0.1 : 0.7; const x: f32 = 0.1; const on = 'abc'.length > 2; console.log((on ? pick(true) : x) === x); }
+		{ const pick = (b: boolean): 'auto' | 0.1 | 0.7 => b ? 0.1 : 'auto'; const x: f32 = 0.1; console.log(x === pick(true)); }
+	`, lib: `
+		/** @param {0.1 | 0.7} r */
+		export const twice = r => r * 2;
+	` }, 'true false 0.2', '0.30000000000000004 2.0999999999999996 0.2', 'true true false 0.2', '1,7 true 1 0.2,1.4', 'x low high 0.2', 'x null high 0.2', 'true,true,true,true,4 0.2', 'auto same 7 low 0.2 0.2', 'true,true,false,false false,true,true,true 0.2', 'true false true 0.2', 'true,true,false true,true,true 0.2', '0 2 true 0.1,0.7,0.1 0.2 true', '0.1,0.7,0.1 true 1 0.1,0.7,0.1,0.7 1 0.1,0.7,0.5 true 0.2', '3 3', 'true true true true true 0.2 0.1,0.7,0.5', '1 true 0.7 true 0.1,0.5 1.4', 'true true true 1.4', 'true true 1 1.4', 'true true 1 1.4', 'true true true true 0.2', 'true,1,true,2,true,true,1 0.2', 'true true', 'true 0', 'same', 'true', 'true', 'true'],
+]));
+
+test('typed code reads and stores the decimals of a script', t => compareAll(t, [
+	['enum calculation', { main: `
+		import { twice } from './lib.js';
+		import { Rate } from './dev.js';
+		const f = (r: Rate) => { const x: f32 = r * 2; return x === r * 2; }; console.log(f(Rate.Low), f(Rate.High), twice(Rate.Low), Rate.Low === 0.1);
+	`, dev: `export enum Rate { Low = 0.1, High = 0.7 }`, lib: `
+		import { Rate } from './dev.js';
+		/** @param {Rate} r */
+		export const twice = r => r * 2;
+	` }, 'true true 0.2 true'],
+	['enum half', { main: `
+		import { twice } from './lib.js';
+		import { Rate } from './dev.js';
+		const f = (r: Rate) => { const x: f32 = r * 2; return x === r * 2; }; console.log(f(Rate.Low), twice(Rate.Low), Rate.Low === 0.25);
+	`, dev: `export enum Rate { Low = 0.25, High = 0.5 }`, lib: `
+		import { Rate } from './dev.js';
+		/** @param {Rate} r */
+		export const twice = r => r * 2;
+	` }, 'true 0.5 true'],
+	['script tuple', { main: `
+		import { rates } from './lib.js';
+		const pick = (b: boolean): 0.1 | 0.7 => b ? 0.1 : 0.7; let n = 0; for (const r of rates) if (r === pick(true)) n++; console.log(n, rates[0] === pick(true));
+	`, lib: `export const rates = /** @type {const} */ ([0.1, 0.7]);` }, '1 true'],
+	['script table', { main: `
+		import { rates } from './lib.js';
+		const pick = (b: boolean): 0.1 | 0.7 => b ? 0.1 : 0.7; const f = (k: 'low' | 'high') => rates[k] === pick(true); console.log(f('low'), f('high'), rates.low === pick(true));
+	`, lib: `export const rates = /** @type {const} */ ({ low: 0.1, high: 0.7 });` }, 'true false true'],
+	['store by index', { main: `
+		import { log, show } from './lib.js';
+		const pick = (b: boolean): 0.1 | 0.7 => b ? 0.1 : 0.7;
+		log[0] = pick(true);
+		console.log(show(), log[0] === 0.1);
+	`, lib: `
+		/** @type {number[]} */
+		export const log = [0];
+		export const show = () => log.join();
+	` }, '0.1 true'],
+	['store by plus', { main: `
+		import { knob, show } from './lib.js';
+		const pick = (b: boolean): 0.1 | 0.7 => b ? 0.1 : 0.7;
+		knob.value += pick(true);
+		console.log(show());
+	`, lib: `
+		export const knob = { value: 0 };
+		export const show = () => String(knob.value);
+	` }, '0.1'],
+	['store through second name', { main: `
+		import { knob, show } from './lib.js';
+		const pick = (b: boolean): 0.1 | 0.7 => b ? 0.1 : 0.7;
+		const k = knob;
+		k.value = pick(true);
+		console.log(show());
+	`, lib: `
+		export const knob = { value: 0 };
+		export const show = () => String(knob.value);
+	` }, '0.1'],
+	['store by pattern', { main: `
+		import { knob, show } from './lib.js';
+		const pick = (b: boolean): 0.1 | 0.7 => b ? 0.1 : 0.7;
+		[knob.value] = [pick(true)];
+		console.log(show());
+	`, lib: `
+		export const knob = { value: 0 };
+		export const show = () => String(knob.value);
+	` }, '0.1'],
+	['constant of a script', { main: `
+		import { rate } from './lib.js';
+		const pick = (b: boolean): 0.1 | 0.7 => b ? 0.1 : 0.7;
+		console.log(pick(true) === rate);
+	`, lib: `
+		const on = 'abc'.length > 2;
+		export const rate = on ? 0.1 : 0.7;
+	` }, 'true'],
+	['getter of a script', { main: `
+		import { Knob } from './lib.js';
+		const pick = (b: boolean): 0.1 | 0.7 => b ? 0.1 : 0.7;
+		console.log(new Knob().rate === pick(true));
+	`, lib: `export class Knob { constructor() { this.on = true; } get rate() { return this.on ? 0.1 : 0.7; } }` }, 'true'],
+	['getter of a script object', { main: `
+		import { knob } from './lib.js';
+		const pick = (b: boolean): 0.1 | 0.7 => b ? 0.1 : 0.7;
+		console.log(pick(true) === knob.rate);
+	`, lib: `
+		class Knob { on = true; get rate() { return this.on ? 0.1 : 0.7; } }
+		export const knob = new Knob();
+	` }, 'true'],
+]));
+
+test('an enum in a record of a script comment keeps its type', t => compareAll(t, [
+	['script writes the field', { main: `
+		import { set } from './lib.js';
+		import { Mode } from './dev.js';
+		const own: { mode: Mode } = { mode: Mode.Slow }; set(own); console.log(own.mode === Mode.Fast, own.mode + 1, Mode[own.mode]);
+	`, dev: `export enum Mode { Slow = 1, Fast = 5 }`, lib: `
+		import { Mode } from './dev.js';
+		/** @param {{ mode: Mode }} r */
+		export const set = r => { r.mode = Mode.Fast; };
+	` }, 'true 6 Fast'],
+	['script writes a number', { main: `
+		import { set } from './lib.js';
+		import { Mode } from './dev.js';
+		const own: { mode: Mode } = { mode: Mode.Slow }; set(own); console.log(own.mode === Mode.Fast, own.mode + 1, Mode[own.mode]);
+	`, dev: `export enum Mode { Slow = 1, Fast = 5 }`, lib: `
+		/** @param {{ mode: import('./dev.js').Mode }} r */
+		export const set = r => { r.mode = 5; };
+	` }, 'true 6 Fast'],
+	['script class', { main: `
+		import { Motor } from './lib.js';
+		import { Mode } from './dev.js';
+		const m = new Motor(); console.log(m.mode === Mode.Slow, m.go().mode === Mode.Fast, Mode[m.mode], m.mode + 1);
+	`, dev: `export enum Mode { Slow = 1, Fast = 5 }`, lib: `
+		import { Mode } from './dev.js';
+		export class Motor { constructor() { /** @type {Mode} */ this.mode = Mode.Slow; } go() { this.mode = Mode.Fast; return this; } }
+	` }, 'true true Fast 6'],
+	['interface', { main: `
+		import { next } from './lib.js';
+		import { Mode, type Row } from './dev.js';
+		const a: Row = { mode: Mode.Slow }; const b: Row = next(a); console.log(Mode[b.mode], Mode[next(b).mode]);
+	`, dev: `
+		export enum Mode { Slow = 1, Fast = 5 }
+		export interface Row { mode: Mode }
+	`, lib: `
+		import { Mode } from './dev.js';
+		/** @param {import('./dev.js').Row} r */
+		export const next = r => ({ mode: r.mode === Mode.Slow ? Mode.Fast : Mode.Slow });
+	` }, 'Fast Slow'],
+	['list of rows', { main: `
+		import { count } from './lib.js';
+		import { Mode } from './dev.js';
+		const rows: { mode: Mode }[] = [{ mode: Mode.Fast }, { mode: Mode.Slow }]; console.log(count(rows));
+	`, dev: `export enum Mode { Slow = 1, Fast = 5 }`, lib: `
+		import { Mode } from './dev.js';
+		/** @param {{ mode: Mode }[]} rows */
+		export const count = rows => rows.filter(r => r.mode === Mode.Fast).length;
+	` }, '1'],
+	['fraction enum', { main: `
+		import { twice } from './lib.js';
+		import { Rate } from './dev.js';
+		const r: { rate: Rate } = { rate: Rate.Low }; console.log(twice(r), r.rate === Rate.Low);
+	`, dev: `export enum Rate { Low = 0.1, High = 0.7 }`, lib: `
+		import { Rate } from './dev.js';
+		/** @param {{ rate: Rate }} r */
+		export const twice = r => r.rate * 2;
+	` }, '0.2 true'],
+	['optional field', { main: `
+		import { show } from './lib.js';
+		import { Mode } from './dev.js';
+		console.log(show({ n: 1 }), show({ mode: Mode.Fast, n: 2 }));
+	`, dev: `export enum Mode { Slow = 1, Fast = 5 }`, lib: `
+		import { Mode } from './dev.js';
+		/** @param {{ mode?: Mode, n: number }} r */
+		export const show = r => r.mode === undefined ? 'none' : Mode[r.mode] + r.n;
+	` }, 'none Fast2'],
+	['text enum', { main: `
+		import { load } from './lib.js';
+		import { Mode } from './dev.js';
+		const r: { mode: Mode } = load(); r.mode = Mode.Slow; console.log(r.mode);
+	`, dev: `export enum Mode { Slow = 's', Fast = 'f' }`, lib: `
+		import { Mode } from './dev.js';
+		/** @returns {{ mode: Mode }} */
+		export const load = () => ({ mode: Mode.Fast });
+	` }, 's'],
+]));

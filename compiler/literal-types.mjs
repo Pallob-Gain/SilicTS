@@ -26,6 +26,8 @@ export function alternatives(node) {
 		const arms = alternatives(node.expression);
 		if (arms.length > 1 || isFresh(arms[0])) return arms;
 	}
+	// [1, x] as const is this new literal.
+	if (ts.isAsExpression(node) && ts.isConstTypeReference(node.type) && isLiteral(ts.skipParentheses(node.expression))) return [ts.skipParentheses(node.expression)];
 	if (!isChoice(node)) return [node];
 	return (node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ? [node.right] : [node.left, node.right]).flatMap(alternatives);
 }

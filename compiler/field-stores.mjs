@@ -32,6 +32,8 @@ export class FieldStores {
 		for (const item of arms(value)) kinds.add(kindOf(item));
 	}
 	#typeAt(node) { return this.types.type(this.checker.getTypeAtLocation(node)); }
+	// A call can put a null into x after if (x !== null). TypeScript does not show it in r.v = x.
+	#valueOf(node) { return this.types.union([this.#typeAt(node), ...this.types.narrowing?.hiddenTypes(node).map(type => this.types.type(type)) ?? []]); }
 	#visit(node) {
 		if (ts.isBinaryExpression(node)) {
 			const { kind } = node.operatorToken, { SyntaxKind: Kind } = ts;
@@ -53,13 +55,15 @@ export class FieldStores {
 			if (ts.isPropertyAssignment(item)) this.#store(item.initializer);
 			else if (ts.isSpreadAssignment(item)) this.#store(item.expression);
 		});
-		this.#place(target, () => this.#typeAt(value ?? target));
+		this.#place(target, () => value ? this.#valueOf(value) : this.#typeAt(target));
 	}
 	#place(target, value) {
 		if (!ts.isPropertyAccessExpression(target) && !ts.isElementAccessExpression(target)) return;
 		// Nothing but a record can be the record of a literal. The number of an element names no field.
 		const isOther = item => ['array', 'tuple'].includes(item.kind) || item.nativeOrigin || item.classType || item.type && this.checker.getIndexInfosOfType(item.type).length > 0;
-		if (arms(this.#typeAt(target.expression)).every(isOther)) return;
+		// The this of a class is a type parameter.
+		const own = item => item.kind === 'parameter' && item.type?.isThisType ? this.types.type(this.checker.getBaseConstraintOfType(item.type)) : item;
+		if (arms(this.#typeAt(target.expression)).map(own).every(isOther)) return;
 		if (typeof value === 'function') value = value();
 		if (ts.isPropertyAccessExpression(target)) return this.#add(target.name.text, value);
 		const keys = arms(this.#typeAt(target.argumentExpression));
@@ -67,6 +71,7 @@ export class FieldStores {
 	}
 	// Object.assign stores each field of its sources.
 	#copy(source) {
+		if (ts.isObjectLiteralExpression(source)) for (const item of source.properties) if (item.name && (item.initializer || ts.isShorthandPropertyAssignment(item))) this.#add(ts.isComputedPropertyName(item.name) ? undefined : item.name.text, this.#valueOf(item.initializer ?? item.name));
 		const type = !ts.isSpreadElement(source) && this.checker.getTypeAtLocation(source);
 		for (const item of type ? type.isUnion() ? type.types : [type] : [undefined]) {
 			if (!item || !(item.flags & ts.TypeFlags.Object) || this.checker.getIndexInfosOfType(item).length) this.#add(undefined, { kind: 'any' });

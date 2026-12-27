@@ -121,13 +121,10 @@ None of these blocks a stage. Each is a task of its own.
   Map. A hint of the compiler for this form would help.
 - **Compile time.** An inference round settles one more function of a chain in which each
   function returns the result of the one before. 40 such functions take about 2.8 s.
-- **Records with two types.** A store through a union of record types can change a record
-  that another name knows as only one of them. With `type R = { v: i32 } | { v: null }`,
-  `r.v = null` changes a record that a `{ v: i32 }` list also holds. A later read there
-  stops the program with "typed violation". All versions have this gap. Such a store
-  should be an error if the value does not fit every member of the union.
 - **Fixed numbers.** These forms are errors. `Promise<1 | 3>` beside a Promise of another
-  number type, a spread `{ ...options }` for a type with another storage for one of its
+  number type, `Promise.resolve(5)` for a `Promise<0.5 | 5>` (write an async function), a
+  calculation such as `r.m = (r.m + 1) as Mode` for a field of an enumeration, a value of a
+  table with several number types through a generic function, a spread `{ ...options }` for a type with another storage for one of its
   fields, and `new Set([v])` for a later value that the type of `v` does not allow. `new Map([['k', v]])` with `v: 1 | 3` holds plain `i32` values, so write
   the type of the Map. A record that holds only `1 | 5` cannot go to `{ v: i32 }`, which
   could store a 7. Declare the field as `i32`.
@@ -142,7 +139,8 @@ None of these blocks a stage. Each is a task of its own.
   constant table that mixes fractions and whole numbers.
 - **Second names of a new record.** Such a name keeps the type of the literal. If the
   program stores another kind of value into a field of that name, the compiler refuses a
-  second test of the field after an `await` or a call inside of the first test. Read the
+  second test of a number or text field after an `await` or a call inside of the first
+  test. The tests of such a field know only the type that TypeScript shows there. Read the
   field into a constant, or give the record its wide type from the start. A list with a
   name, such as `const list = [{ v: 'a' }]`, cannot give its records to a wider place when
   the program loops over it again. `[...rows, { v: n() }]` with two sets of fixed numbers of
@@ -150,11 +148,35 @@ None of these blocks a stage. Each is a task of its own.
 - **JavaScript classes in TypeScript.** `class Table extends Source` in a script needs a
   `@returns` comment on a method that returns `rows.map(r => r.id)`. Without it,
   TypeScript code cannot use a `Table` as a `Source`, because it shows `number[]`.
+- **Generic functions.** These forms are errors. A callback inside of a record or list
+  argument, `run(1, { step: x => x + 1 })` (write `run<i32>(...)`); a callback that returns
+  a member of an enumeration for a written `E` result; a second type parameter that is a
+  function type; `fold` over an `f64` list with a constant start (write the type
+  arguments); `const s: Stack<i32 | null> = new Stack([1, null])` (write
+  `new Stack<i32 | null>(...)`); `new Cell(1, v => ({ v }))` with a second type parameter
+  for the result (write both type arguments); a generic function as the value of a type
+  without type parameters (write an arrow around it); `f.call(undefined, list, 5)` for a
+  generic `f` with numbers (call `f` directly); a loop `for (const v of list)` over an
+  `(A | null)[]` with the test `v !== null` (read `const v = list[i]` in a counting loop).
+- **Stores through a union.** `const t = l[0]; l[0] = l[1]; l[1] = t` for an
+  `l: i32[] | string[]` is an error, although each value fits. Write a generic function with
+  `l: T[]`. A type such as `(typeof rows)[number]` for a list of literals is an error too.
+- **Callbacks without a written result.** `() => 5` takes the type of its place, also for
+  `() => f64 | null` and `() => i32[]`. A calculation or a variable of another number type
+  does not convert there. Write the result, as in `(): f64 | null => count`. The same
+  holds for `async () => 5` as a `() => Promise<f64 | null>` and for a record in
+  `handlers.push(() => ({ n: 1 }))`.
+- **Methods for function fields.** A literal with a method, `{ inc() { … } }`, does not fit
+  a type with `inc: () => i32`, because that field can take another function. The version
+  of 2026-12-23 accepted a variable with such a literal as an argument of `push`. Write
+  `inc(): i32` in the type.
+- **Missing field in a list of literals.** `[{ id: 1, v: 4 }, { id: 2 }]` gives the message
+  "Inferred any" at a read of `v`. Write the type of the list with `v?: i32`.
 - **Hidden fields.** Two forms can stop the program, also in the published version of
-  2026-12-23. A spread copies a field that the type of the record hides, as in
+  2026-12-23. The record `{ v: 'q', get: a.get }` takes a function expression from `a`
+  that reads a `this.v` of another type. A spread copies a field that the type of the record hides, as in
   `const s: { a: i32 } = r; const y: { a: i32; w?: string } = { ...s }` when `r` has a
-  number in `w`. A write to the field that selects the member of a union,
-  `x.kind = 'b'`, leaves the other fields as they are.
+  number in `w`.
 - **Default exports.** `export default []` of a JavaScript module cannot be used in a
   loop or a spread. `export default` of a `let` exports only the value if a type has
   the same name.

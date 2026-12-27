@@ -138,6 +138,31 @@ await Promise.reject(new Error('Sensor offline'))
 	.finally(() => console.log('Read complete'));
 ```
 
+A generic async function hands on the value that it awaits. The `T` of the parameter
+`Promise<T>` is the type of `value` here:
+
+```ts
+async function retry<T>(load: () => Promise<T>, times: i32): Promise<T> {
+	for (let i = 1; i < times; i++) {
+		try {
+			const value = await load();
+			return value;
+		} catch (error) {
+			console.log('Again');
+		}
+	}
+	return load();
+}
+console.log(await retry(async () => 5, 3));
+```
+
+A plain `T` can itself be a Promise, so `await x` with `x: T` has the type `Awaited<T>`
+and does not fit a `T`. Declare the parameter as `Promise<T>` instead. No Promise delivers
+another Promise, so the `T` of such a function can never be a Promise. The compiler reports
+a call that would need it. `Promise.all` and
+`Promise.race` inside of a generic function have the same limit. Await each Promise of
+the list in a loop there.
+
 An `await` on a Promise that nothing settles waits forever and reports nothing. The
 compiler therefore warns (`SILICTS_PROMISE`) about two mistakes in the function of
 `new Promise`: it never uses its `resolve`, or it can end before it has used it.

@@ -320,9 +320,15 @@ test('a tuple in a class never lends its first numbers to a later call', async t
 			get(i: int): A { return this.items[i]; }
 			both(): [A, A] { return [this.items[0], this.items[0]]; }
 		}
-		const t = [n + 1, 'q'] as const, h = new Holder(t);`;
-	for (const source of ['h.get(0)[0] / 2', 'h.both()[1][0] / 2', 'h.items[0][0] / 2'])
-		assert.throws(() => compileSource(holder + 'console.log(' + source + ');', { fileName: 'main.ts' }), /numeric type of an operand is not known here/, source);
+		const t = [n + 1, 'q'] as const, u = [d, 'q'] as const, h = new Holder(t);`;
+	await compareTyped(t, holder + 'console.log(h.get(0)[0] / 2, h.both()[1][0] / 2, h.items[0][0] / 2);', ['2 2 2'], () => {});
+	// The second object has its own type, or the program names it.
+	await compareTyped(t, holder + `
+		function show(k: Holder<readonly [f64, 'q']>) { console.log(k.get(0)[0] / 2, k.both()[1][0] / 2); }
+		show(new Holder(u));
+		console.log(h.get(0)[0] / 2);`, ['0.05 0.05', '2'], () => {});
+	for (const source of ["new Holder([d, 'q'] as const).get(0)[0] / 2", '[new Holder(u)][0].get(0)[0] / 2'])
+		assert.throws(() => compileSource(holder + 'console.log(h.get(0)[0] / 2, ' + source + ');', { fileName: 'main.ts' }), /numeric type of an operand is not known here/, source);
 	await compareTyped(t, `
 		let n: int = 4;
 		const d: f64 = 0.1;

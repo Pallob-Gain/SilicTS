@@ -538,3 +538,28 @@ test('overloaded identity uses only the unchanged argument of each signature', (
 	rejects('function f(x:number):string;function f(x:string):number;function f(x:number|string){return x;}', C.overload);
 	rejects("function f():number;function f(x:string):string;function f(x:number|string='wrong'){return x;}", C.overload);
 });
+
+const refuses = source => assert.ok(check(source, '', true).diagnostics.some(item => item.code === C.assignment), source);
+
+test('a test does not prove a field that changes before the read', () => {
+	const rows = 'declare function show(n: i32): void; interface Row { v: { n: i32 } | null } const a: Row[] = []; const clear = () => { for (const x of a) x.v = null; }; for (const r of [{ v: { n: 4 } }, { v: null }]) { a.push(r); ';
+	accepts(rows + 'clear(); if (r.v !== null) show(r.v.n); }', true);
+	for (const use of ['if (r.v !== null) { clear(); show(r.v.n); }', 'if (r.v === null) continue; a[0]!.v = null; show(r.v.n);']) refuses(rows + use + ' }');
+	// The type of this record shows no null, so no test can find it.
+	refuses('declare function show(n: i32): void; interface Row { v: { n: i32 } | null } const a: Row[] = []; const r = { v: { n: 4 } }; a.push(r); a[0]!.v = null; show(r.v.n);');
+	refuses('declare function show(n: i32): void; interface Row { v: { p: { n: i32 } | null } | null } const a: Row[] = []; for (const r of [{ v: { p: { n: 4 } } }, { v: null }]) { a.push(r); if (r.v !== null) { a[0]!.v!.p = null; show(r.v.p.n); } }');
+});
+
+test('the message for a class that extends a built-in class names another form', () => {
+	const messages = source => check(source).diagnostics.map(item => String(item.messageText)).join('\n');
+	assert.match(messages('class Fault extends Error { code: i32 = 1; }'), /cannot extend the built-in Error.*own name and message/s);
+	assert.match(messages('class Names extends Map<string, i32> {}'), /cannot extend the built-in Map.*field of the class/s);
+	accepts("class Fault { name = 'Fault'; constructor(public message: string) {} } class Late extends Fault { code: i32 = 1; } throw new Late('x');", true);
+});
+
+test('only values of the same enumeration change places', () => {
+	const names = 'enum M { A = 1, B = 2 } enum N { A = 1, B = 2 } let a = M.A; ';
+	accepts(names + 'let b = M.B; [a, b] = [b, a];', true);
+	refuses(names + 'let b = N.A; [a] = [b];');
+	refuses(names + 'const n: i32 = 7; [a] = [n];');
+});

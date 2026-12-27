@@ -124,6 +124,9 @@ function checkConstructorStorage(node, signature, tools) {
 			!checker.isTypeAssignableTo(checker.getNumberType(), type.extendsType)) return;
 		return parameter;
 	}
+	const isPlain = type => type.flags === ts.TypeFlags.Number || !!(type.flags & ts.TypeFlags.NumberLiteral);
+	const joins = type => type.isUnion() && type.types.some(item => tools.annotated(item)) &&
+		type.types.every(item => !(item.flags & ts.TypeFlags.EnumLike) && (isPlain(item) || tools.annotated(item)));
 	const seen = new Set();
 	function depends(type) {
 		return slots.has(type) || type?.isUnion() && type.types.some(depends) ||
@@ -142,7 +145,8 @@ function checkConstructorStorage(node, signature, tools) {
 			path = [];
 		}
 		const ref = ts.isShorthandPropertyAssignment(arg.parent) ? checker.getShorthandAssignmentValueSymbol(arg.parent) : symbolOf(arg);
-		const widened = projected.flags === ts.TypeFlags.Number || !!(projected.flags & ts.TypeFlags.NumberLiteral);
+		// new Cell(count ?? 2) shows number | i32.
+		const widened = isPlain(projected) || joins(projected);
 		if (widened || slot && tools.annotated(projected)) {
 			if (!generic) return;
 			const value = ref?.valueDeclaration && ts.isVariableDeclaration(ref.valueDeclaration)
@@ -194,7 +198,9 @@ function checkConstructorStorage(node, signature, tools) {
 		if (!p.dotDotDotToken && checker.isArrayType(formal)) {
 			const element = indexType(formal);
 			if (slots.has(element)) {
-				const width = tools.arrayElement(arg, true);
+				// const s: Stack<f32> = new Stack([1, 2]) makes a list of the written type.
+				const list = ts.skipParentheses(arg), isOpen = ts.isArrayLiteralExpression(list) && !list.elements.some(ts.isSpreadElement) && tools.annotated(context[parameters.indexOf(element)]);
+				const width = !isOpen && tools.arrayElement(arg, true);
 				if (width) fixed.set(element, width);
 			}
 		}
@@ -204,13 +210,14 @@ function checkConstructorStorage(node, signature, tools) {
 	const instances = checker.getTypeArguments(instance), names = new Map();
 	if ((byValue.size || fixed.size) && ts.isConstructorDeclaration(decl) && instances.length === parameters.length) {
 		const replacements = [...slots].map((slot, i) => {
-			const type = context[i] ?? instances[i], width = fixed.get(slot) ?? tools.annotated(context[i]);
+			const [joined, ...others] = joins(instances[i]) ? new Set(byValue.get(slot)?.get('[]')) : [];
+			const type = context[i] ?? instances[i], width = fixed.get(slot) ?? tools.annotated(context[i]) ?? (others.length ? undefined : joined);
 			const named = tools.enumWidth(type) && (!width || width === tools.enumWidth(type));
 			const isOpen = !named && constants.get(slot) && (instances[i].isUnion() ? instances[i].types : [instances[i]]).every(item => item.flags === ts.TypeFlags.NumberLiteral);
 			return !named && width || argumentText(named ? type : isOpen ? checker.getNumberType() : instances[i], byValue.get(slot) ?? new Map(), names, tools);
 		});
 		if (replacements.every(Boolean)) {
-			if (replacements.some((kind, i) => kind !== argumentText(instances[i], new Map(), new Map(), tools)))
+			if (replacements.some((kind, i) => joins(instances[i]) || kind !== argumentText(instances[i], new Map(), new Map(), tools)))
 				tools.constructorProjections.set(node, { declaration: decl, argumentsText: replacements.join(','), names });
 			else if (erased.every(item => item.slot)) return;
 		}
@@ -915,7 +922,7 @@ function projectStructure(node, signature, slots, exact, tools) {
 
 // A result such as T[] or { value: T } stores the inferred width of T.
 // TypeScript shows number there. Resolve the call again with that width.
-function projectResult(node, signature, slots, exact, { checker, annotated, pointer, report, constructorProjections, literalKind, builtins }, projected) {
+function projectResult(node, signature, slots, exact, { checker, annotated, pointer, report, constructorProjections, literalKind, builtins, indexType }, projected) {
 	const { declaration } = signature;
 	const template = checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(declaration));
 	const seen = new Set();
@@ -927,6 +934,16 @@ function projectResult(node, signature, slots, exact, { checker, annotated, poin
 			// { get: () => value } returns T later, and { on: use => use(value) } passes it.
 			...type.getCallSignatures().flatMap(item => [item.getReturnType(), ...item.parameters.map(field => checker.getTypeOfSymbol(field))]),
 		]).some(item => mentions(item, parameter));
+	// The a of fold(list, (a, v) => a + v, 0) shows number for the i32 of the 0.
+	const formals = declaration.parameters.filter(p => !ts.isIdentifier(p.name) || p.name.text !== 'this'), isOwned = builtins?.isOwnedSource(declaration.getSourceFile());
+	const calls = isOwned || ts.isInJSFile(node) ? [] : (node.arguments ?? []).flatMap((arg, i) => {
+		const fn = ts.skipParentheses(arg), formal = formals[Math.min(i, formals.length - 1)], type = formal?.type && nonNull(checker.getTypeFromTypeNode(formal.type));
+		if (!type || !ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) return [];
+		const [call, ...others] = (formal.dotDotDotToken ? indexType(type) : type)?.getCallSignatures() ?? [];
+		return call && !others.length ? [{ fn, call }] : [];
+	});
+	const isHandedOn = parameter => calls.some(({ fn, call }) => call.getReturnType() !== parameter && mentions(call.getReturnType(), parameter) ||
+		call.parameters.some((item, i) => fn.parameters[i] && !fn.parameters[i].type && mentions(checker.getTypeOfSymbol(item), parameter)));
 	const inferred = checker.getTypeArgumentsForResolvedSignature(signature), names = projected?.names ?? new Map();
 	const erased = [...exact].find(([parameter, kind]) => {
 		seen.clear();
@@ -934,7 +951,7 @@ function projectResult(node, signature, slots, exact, { checker, annotated, poin
 		// Nothing can store another number in Promise.resolve(v), so it keeps the 1 | 3 of v.
 		// The list of listOf(level()) keeps the 1 | 5 in a script.
 		if (shown && (builtins?.isType(template, 'Promise') || slots.get(parameter)?.isShown || ts.isInJSFile(node) && !ts.isInJSFile(declaration)) && !annotated(shown) && literalKind(shown) === kind) return false;
-		return shown && annotated(shown) !== kind && (kind !== 'f64' || annotated(shown)) && nonNull(template) !== parameter && mentions(template, parameter);
+		return shown && annotated(shown) !== kind && (kind !== 'f64' || annotated(shown)) && (nonNull(template) !== parameter && mentions(template, parameter) || (seen.clear(), isHandedOn(parameter)));
 	});
 	if (!erased) return;
 	const replacements = projected?.replacements ?? [...slots].map(([parameter, slot], i) => !slot.named && exact.get(parameter) ||

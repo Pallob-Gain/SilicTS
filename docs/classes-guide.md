@@ -282,7 +282,8 @@ shows how to check both the functions and their data.
 ## Boundaries
 
 - Class support dates to UVM13. Classes share container, closure, call, argument and storage bounds. Generated definition/decorator helpers use separate frames and reuse temporary registers.
-- Extending built-in/native-host constructors, arbitrary function constructors, proxies, arbitrary Symbol creation, and complete function/property reflection are not implemented.
+- A class cannot extend `Error`, `Map`, `Array` or another built-in class. Give your own error class a `name` and a `message` field: `throw` accepts it and `instanceof` finds it. Keep a Map or list in a field of the class.
+- Extending native-host constructors, arbitrary function constructors, proxies, arbitrary Symbol creation, and complete function/property reflection are not implemented.
 - Classes may contain native handles and call supported APIs, but inheritance or a matching interface cannot create a physical resource.
 - Explicit throws preserve catch/finally. Invalid runtime operations/resource limits retain fatal traps; full JavaScript built-in error conformance is not claimed.
 - Reference counting reclaims acyclic instances; the bounded owner-thread collector also reclaims unreachable instance/closure cycles. Oversized or borrowed graphs can defer collection until a later pass or reset/disposal. The prototype and constructor of a class refer to each other. A class defined once at startup keeps that cycle until reset and does not need the collector, unless its static fields can own a growing collection. A class defined repeatedly needs it. See [memory stability](memory-stability.md#proving-that-a-collector-can-be-omitted).

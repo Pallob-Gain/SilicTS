@@ -180,6 +180,8 @@ class Flow {
 		this.#seen = { node, events: this.#events };
 		// TypeScript knows every type that it shows here. The target of `&&=` shows the declared type.
 		if (isWrite(node.parent) && node.parent.left === node) return state;
+		// A test of r.kind can also change the type that TypeScript shows for r.v. Only a test of r.v itself proves it.
+		if (this.isOpen) return state;
 		return this.check.beyond(this.check.shown(node), state);
 	}
 	// The value of the reference that was read last is still its value.
@@ -267,7 +269,11 @@ class Flow {
 		}
 		state = this.operands(target, state);
 		const events = this.#events, own = this.matches(target);
-		if (kind === K.EqualsToken) return this.store(target, this.value(node.right, state), node.right, events);
+		if (kind === K.EqualsToken) {
+			state = this.value(node.right, state);
+			if (own && this.isOpen) this.#note(target, state);
+			return this.store(target, state, node.right, events);
+		}
 		if (own) state = this.read(target, state); else if (isAccess(target)) state = this.change(this.effects.of(target), state);
 		const logical = logicalStores.get(kind);
 		if (!logical) return this.store(target, this.value(node.right, state), undefined, events);
@@ -287,9 +293,16 @@ class Flow {
 		this.#stores++;
 		if (this.unstable || !this.fixed && events !== this.#events) return this.change(this.effects.into(target), this.all);
 		// The new value can itself have types that TypeScript does not know.
-		state = source ? this.check.extras(source) : clean;
+		state = this.isOpen ? this.#held(source) : source ? this.check.extras(source) : clean;
 		if (state.size) this.thrown(state);
 		return state;
+	}
+
+	// The declared types that the variable can have after a store.
+	#held(source) {
+		if (!source) return this.all;
+		const { checker } = this, types = [...items(this.check.shown(source)), ...this.check.extras(source)], isNumber = type => !!(type.flags & ts.TypeFlags.NumberLike) || !!this.check.sound.types.nativeKind(type);
+		return new Set([...this.all].filter(own => types.some(type => isNumber(own) && isNumber(type) || checker.isTypeAssignableTo(type, own) || checker.isTypeAssignableTo(own, type))));
 	}
 
 	// Conditions. The two states follow a true and a false result.
@@ -836,6 +849,11 @@ export class NarrowingCheck {
 		const reference = this.reference(node);
 		return !!reference && !this.beyond(this.shown(node), this.#solve(() => this.ask(this.flow(node, reference, items(declared), true), node))).size;
 	}
+	/** The parts of the declared type that a field can still have after the tests before this place. */
+	possible(node, declared) {
+		const reference = this.reference(node), parts = items(declared);
+		return reference ? [...this.#solve(() => this.ask(this.flow(node, reference, parts, true), node))] : [...parts];
+	}
 	/** The same types for a read of a variable without a declared type, and for the result of `&&`. */
 	hidden(node) {
 		if (choiceOf(node)) return choiceOf(node) === '&&' && this.#zeros(node.left).length ? this.#types(node) : clean;
@@ -843,6 +861,8 @@ export class NarrowingCheck {
 		return isVariable(declaration) && !declaration.type && this.#solve(() => this.lost(symbol)).size ? this.#types(node) : clean;
 	}
 	#types(node) { return this.#solve(() => this.extras(node)); }
+	/** The types that a value can have although TypeScript does not show them. */
+	hiddenTypes(node) { return [...this.#types(node)]; }
 	/** The name of the field that an element of a pattern reads, if it is known. */
 	key(element, index) {
 		if (ts.isArrayBindingPattern(element.parent)) return String(index);

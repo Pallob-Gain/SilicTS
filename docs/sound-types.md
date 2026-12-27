@@ -209,6 +209,46 @@ Readonly views can widen where their read operations are safe, but they cannot
 be assigned back to a mutable view. Readonly is a source access restriction,
 not a runtime deep freeze. Nested mutable storage still has its own rules.
 
+A new list or record can go to a wider place, because nothing else reads it yet:
+
+```ts
+interface Row { size: { w: i32 } | null }
+const rows: Row[] = [];
+const row = { size: { w: 4 } };
+rows.push(row);
+```
+
+`row` is now a second name for the same record. The program is valid as long as
+`row` cannot read a value that its own type does not show. If the program also
+runs `rows[0]!.size = null`, a later `row.size.w` is an error at the `push`.
+Declare `const row: Row` then, and test `row.size !== null` directly before each
+read.
+
+A store through a union must fit every type of the union, because another name can know
+the value as only one of them:
+
+```ts
+type Reading = { kind: 'temp'; value: f32 } | { kind: 'text'; value: string };
+
+function clear(r: Reading): void {
+	if (r.kind === 'text') r.value = ''; // correct
+	// r.value = ''; without the test is an error
+}
+```
+
+A test of the same field also works, such as `typeof r.value === 'string'`. A store into
+`kind` is an error too if the new kind needs a field with another type. Make a new record
+instead. The same rules hold for `r.count++`, `Object.assign` and a store through a key
+such as `'a' | 'b'`.
+
+A list of literals without a written type accepts every value that one of its literals
+shows, because no name knows such a record as one type alone:
+
+```ts
+const rows = [{ id: 1, value: 2 }, { id: 2, value: null }];
+rows[0]!.value = null;
+```
+
 Method and setter parameters are checked contravariantly. An implementation must
 accept everything promised by its public signature. Optional/default parameter
 capabilities cannot be dropped when assigning functions. Do not hide a mismatch
@@ -228,6 +268,10 @@ if (contentType !== undefined) console.log(contentType);
 
 `Object.create` accepts only `null`. `Object.assign` must preserve the
 destination's writable types; it is not an escape from field or index checks.
+`call` and `apply` compare each argument with the parameter of the function. A generic
+function needs a direct call if the arguments share a type parameter that holds numbers.
+A callback that returns a new list or record needs a written result there, such as
+`run.call(undefined, (): i32[] => [1, 2])`.
 
 ## Native carriers and class instances need real origins
 

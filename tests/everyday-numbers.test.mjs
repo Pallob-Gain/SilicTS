@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compileSource } from '../compiler/index.mjs';
+import { compareAll } from './compare-programs.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
 test('a number beside text or null keeps its type in dictionaries, tuples and shared fields', t => compareTyped(t, `
@@ -150,3 +151,111 @@ test('a list that copies fixed fractions beside other numbers keeps the fraction
 	console.log([...f, ...a].join(), [...a, ...f].join(), [...b, ...f].join(), [...l, ...b].join(), [w, ...f, ...l].join(), [u, ...f].join(), [...open, 9].join());
 	const o = { l: [...f, 9] }, g = (b: boolean) => b ? [...open, n] : [n, null], m = new Map<string, F>([['a', 2.5]]); console.log(o.l[1], g(true)[0], g(false)[0], [...m.values(), 9][0], [...new Set(f), 9][1], [[...f, n]][0]![1]);
 `, ['0.5,2.5,9 9,0.5,2.5 0.5,2.5,7 7,0.5,2.5,1,5 1,5,0.5,2.5,9 1,5,0.5,2.5', '0.5,2.5,7 7,0.5,2.5 0.1,0.5,2.5 1,5,0.1 0.1,0.5,2.5,1,5 200,0.5,2.5 0.5,,9', '2.5 0.5 7 2.5 2.5 2.5'], () => {}));
+
+test('a filtered list has the type that its test shows', t => compareAll(t, [
+	['map of the rest', `const l: (i32 | null)[] = [1, null, 3]; console.log(l.filter(x => x !== null).map(x => x * 2).join());`, '2,6'],
+	['undefined', `const l: (f64 | undefined)[] = [1, undefined, 3]; console.log(l.filter(x => x !== undefined).map(x => x * 2).join());`, '2,6'],
+	['loop', `const l: (i32 | null)[] = [1, null, 3]; const m = l.filter(x => x !== null); let s = 0; for (const x of m) s += x; console.log(s, m.length);`, '4 2'],
+	['declared list', `const l: (i32 | null)[] = [1, null, 3]; const m: i32[] = l.filter(x => x !== null); console.log(m.join());`, '1,3'],
+	['typeof', `const l: (i32 | string)[] = [1, 'a', 3]; console.log(l.filter(x => typeof x === 'string').map(x => x + '!').join(), l.filter(x => typeof x !== 'string').map(x => x * 2).join());`, 'a! 2,6'],
+	['optional field', `interface R { v?: i32 } const l: R[] = [{ v: 1 }, {}, { v: 3 }]; console.log(l.map(r => r.v).filter(v => v !== undefined).map(v => v * 2).join());`, '2,6'],
+	['records', `const l: ({ v: i32 } | null)[] = [{ v: 1 }, null]; console.log(l.filter(x => x !== null).map(x => x.v * 2).join());`, '2'],
+	['fold and element', `const l: (i32 | null)[] = [1, null, 3]; console.log(l.filter(x => x !== null).reduce((a, b) => a + b, 0), l.filter(x => x !== null).some(x => x > 2), l.filter(x => x !== null)[1]! * 2);`, '4 true 6'],
+	['texts', `const l: (string | null)[] = ['a', null]; console.log(l.filter(x => x !== null).map(x => x.length).join());`, '1'],
+	['forEach and find', `const l: (i32 | null)[] = [1, null, 3]; l.filter(x => x !== null).forEach(x => console.log(x * 2)); const f = l.find(x => x !== null); console.log(f);`, '2', '6', '1'],
+	['Map results', `const m = new Map<string, i32>([['a', 1]]); console.log(['a', 'b'].map(k => m.get(k)).filter(v => v !== undefined).map(v => v + 1).join());`, '2'],
+	['pattern and Math.max', `const l: (f32 | null)[] = [1.5, null, 3]; const [a, b] = l.filter(x => x !== null); console.log(a! + b!, Math.max(l.filter(x => x !== null)[0]!, 2));`, '4.5 2'],
+	['fixed numbers', `type Mode = 1 | 5; const l: (Mode | null)[] = [1, null, 5]; const m: Mode[] = l.filter(x => x !== null); console.log(m.join(), m.includes(5));`, '1,5 true'],
+	['half and whole', `type Level = 0.5 | 5; const l: (Level | null)[] = [0.5, null, 5]; const m = l.filter(x => x === 5); const n = l.filter(x => x !== null); console.log(m.map(x => x / 2.0).join(), n.map(x => x / 2.0).join());`, '2.5 0.25,2.5'],
+	['enum', `enum Mode { A = 1, B = 5 } const l: (Mode | null)[] = [Mode.A, null, Mode.B]; const m: Mode[] = l.filter(x => x !== null); console.log(m.map(x => Mode[x]).join());`, 'A,B'],
+	['named test', `const l: (i32 | null)[] = [1, null, 3]; const isNumber = (x: i32 | null) => x !== null; console.log(l.filter(isNumber).map(x => x * 2).join());`, '2,6'],
+	['tagged records', `interface A { k: 'a'; v: i32 } interface B { k: 'b'; w: f32 } const l: (A | B)[] = [{ k: 'a', v: 1 }, { k: 'b', w: 0.5 }]; const a: A[] = l.filter(x => x.k === 'a'); console.log(a.map(x => x.v + 1).join(), l.filter(x => x.k === 'b').map(x => x.w * 2).join());`, '2 1'],
+	['nested lists', `const l: (i32 | null)[][] = [[1, null], [3]]; console.log(l.map(row => row.filter(x => x !== null).map(x => x * 2).join()).join('|'));`, '2|6'],
+	['Set, Map and copy', `const l: readonly (i32 | null)[] = [1, null, 3]; const s = new Set(l.filter(x => x !== null)); const m = new Map(l.filter(x => x !== null).map(x => [x, x * 2])); console.log(s.has(3), m.get(3)! + 1, [...l.filter(x => x !== null), 9].join());`, 'true 7 1,3,9'],
+]));
+
+test('a generic helper hands on fixed numbers with their storage', t => compareAll(t, [
+	['mix record choice', `const c: boolean = Date.now() > 0; const r = c ? { v: 5 as const } : { v: 0.5 as const }; const wrap = <T>(value: T) => ({ value }); const q = wrap(r.v).value; const l: f32[] = [q]; console.log(l[0]);`, '5'],
+	['mix wrap literal', `const wrap = <T>(value: T) => ({ value }); const c: boolean = Date.now() > 0; const q = c ? wrap(5 as const) : wrap(0.5 as const); const l: f32[] = [q.value]; console.log(l[0]);`, '5'],
+	['mix table value', `const T = { off: 0, low: 0.5, high: 3 } as const; const wrap = <T>(value: T) => ({ value }); const k: keyof typeof T = Date.now() > 0 ? 'high' : 'low'; const v = wrap(T[k]).value; const l: f32[] = [v]; console.log(l.join());`, '3'],
+	['mix level wrap', `type L = 0.5 | 5; const wrap = <T>(value: T) => ({ value }); const f = (l: L) => { const v = wrap(l).value; const o: f32[] = [v]; return o[0]!; }; console.log(f(5), f(0.5));`, '5 0.5'],
+	['mix level promise', `type L = 0.5 | 5; const get = async (l: L) => { const v = await Promise.resolve(l); const o: f32[] = [v]; return o[0]!; }; console.log(await get(5), await get(0.5));`, '5 0.5'],
+	['mix level arithmetic', `type L = 0.5 | 5; const wrap = <T>(value: T) => ({ value }); const f = (l: L) => wrap(l).value + 1; console.log(f(5), f(0.5));`, '6 1.5'],
+	['mix level compare', `type L = 0.5 | 5; const wrap = <T>(value: T) => ({ value }); const f = (l: L) => wrap(l).value === l; console.log(f(5), f(0.5));`, 'true true'],
+	['mix union of kinds', `const wrap = <T>(value: T) => ({ value }); const f = (a: 5 | 0.5, b: 1 | 2, c: boolean) => { const v = wrap(c ? a : b).value; return v + 0.25; }; console.log(f(5, 1, true), f(5, 1, false));`, '5.25 1.25'],
+	['whole union', `type L = 1 | 5; const wrap = <T>(value: T) => ({ value }); const f = (l: L) => { const v = wrap(l).value; const o: i32[] = [v]; return o[0]!; }; console.log(f(5), f(1));`, '5 1'],
+	['generic or default', `const or = <T>(a: T | null, b: T): T => a ?? b; type L = 0.5 | 5; const f = (l: L | null) => { const v = or(l, 5); const o: f32[] = [v]; return o[0]!; }; console.log(f(0.5), f(null));`, '0.5 5'],
+]));
+
+test('values of an enumeration change places', t => compareAll(t, [
+	['two variables', `enum M { A = 1, B = 5 } let a = M.A, b = M.B; [a, b] = [b, a]; console.log(a, b);`, '5 1'],
+	['nullable fields', `enum M { A = 1, B = 5 } const r: { a: M | null; b: M | null } = { a: M.A, b: null }; [r.a, r.b] = [r.b, r.a]; console.log(r.a, r.b);`, 'null 1'],
+	['a sorted list', `enum M { A = 1, B = 5, C = 9 } const l = [M.C, M.B, M.A]; for (let i = 0; i < l.length; i++) for (let j = 0; j + 1 < l.length - i; j++) if (l[j]! > l[j + 1]!) [l[j], l[j + 1]] = [l[j + 1]!, l[j]!]; console.log(l.map(x => M[x]).join());`, 'A,B,C'],
+	['a pattern of for-of', `enum M { A = 1, B = 5 } let k = '', m: M = M.A; for ([k, m] of new Map<string, M>([['x', M.B]])) console.log(k, m);`, 'x 5'],
+]));
+
+test('a new class instance takes its type from a value or its default', t => compareAll(t, [
+	['a list in the class', `class Stack<T> { items: T[] = []; constructor(first: T) { this.items.push(first); } push(v: T) { this.items.push(v); return this; } } const f = (n: i32 | null) => new Stack(n ?? 0).push(5).push(n ?? 1).items.map(x => x * 2).join(); console.log(f(3), f(null));`, '6,10,6 0,10,2'],
+	['an optional field', `class Signal<T> { private s: ((v: T) => void)[] = []; constructor(private v: T) {} get value(): T { return this.v; } set value(v: T) { this.v = v; for (const f of this.s) f(v); } on(f: (v: T) => void) { this.s.push(f); } } const cfg: { rate?: f32 } = {}; const rate = new Signal(cfg.rate ?? 0.1); rate.on(v => console.log('r', v * 2)); rate.value = 0.25; rate.value += 0.5; console.log(rate.value);`, 'r 0.5', 'r 1.5', '0.75'],
+	['two type parameters', `class Cache<K, V> { m = new Map<K, V>(); constructor(k: K, v: V) { this.m.set(k, v); } get(k: K, or: V): V { return this.m.get(k) ?? or; } } const f = (k: i32 | null) => { const c = new Cache(k ?? 0, k !== null ? k : 9); return c.get(0, 1) + c.get(5, 2); }; console.log(f(5), f(null));`, '6 11'],
+	['a written result type', `class Cell<T> { constructor(public v: T) {} } const f = (n?: i32): Cell<i32> => new Cell(n ?? 3); const g = (n?: i32): Cell<i32 | null> => new Cell(n ?? null); console.log(f().v + 1, g().v === null, (g(4).v ?? 0) + 1);`, '4 true 5'],
+]));
+
+test('a callback of a generic helper gets the number type that the call stores', t => compareAll(t, [
+	['a step', `const ap = <A,>(f: (a: A) => A, s: A): A => f(s); console.log(ap(a => a + 1, 0));`, '1'],
+	['three folds', `const ap = <A, T>(l: T[], f: (a: A, v: T) => A, s: A): A => { let x = s; for (const v of l) x = f(x, v); return x; }; console.log(ap(['a', 'bc'], (a, v) => a + v.length, 0), ap([1, 2], (a, v) => a + v, ''), ap([1.5, 2], (a, v) => a + v, 0.0));`, '3 12 3.5'],
+	['a pipe', `const pipe = <A, B, C>(a: A, f: (a: A) => B, g: (b: B) => C): C => g(f(a)); console.log(pipe(5, x => x + 1, x => x * 2), pipe(5, x => 'n' + x, s => s.length), pipe(2, x => x / 4.0, x => x + 1));`, '12 2 1.5'],
+	['a list of the type', `const ap = <A,>(f: (a: A[]) => A, s: A[]): A => f(s); console.log(ap(a => a[0]! + 1, [5]), ap(a => a.length > 1 ? a[1]! : a[0]!, [0.5, 2]));`, '6 2'],
+	['a record of the type', `const ap = <A,>(f: (a: { v: A }) => A, s: A): A => f({ v: s }); console.log(ap(a => a.v + 1, 5), ap(({ v }) => v * 2, 6));`, '6 12'],
+	['a fixed number', `type M = 1 | 5; const on = <T,>(v: T, f: (v: T) => void) => { f(v); }; let cur: M = 1; const set = (m: M) => { cur = m; }; const go = (m: M) => on(m, x => set(x)); go(5); console.log(cur);`, '5'],
+	['a nullable value', `const on = <T,>(v: T | null, f: (v: T | null) => void) => { f(v); }; const go = (n: i32 | null) => on(n, x => console.log(x === null ? 'none' : x + 1)); go(4); go(null); on(5, x => console.log(x));`, '5', 'none', '5'],
+	['rest callbacks', `const tap = <T,>(v: T, ...f: ((v: T) => void)[]): T => { for (const g of f) g(v); return v; }; tap('a', v => console.log(v.length)); tap(0.5, v => console.log(v / 2), v => console.log(v * 2)); tap(3);`, '1', '0.25', '1'],
+	['a store with actions', `class Store<S, A> { constructor(private s: S, private r: (s: S, a: A) => S) {} send(a: A): S { this.s = this.r(this.s, a); return this.s; } } type Act = { k: 'inc' } | { k: 'add'; n: i32 }; const st = new Store({ n: 0 }, (s, a: Act) => ({ n: a.k === 'inc' ? s.n + 1 : s.n + a.n })); st.send({ k: 'inc' }); console.log(st.send({ k: 'add', n: 5 }).n);`, '6'],
+	['a double', `const ap = <A,>(s: A, f: (a: A) => A): A => f(s); const u: f64 = 0.1; const v = ap(u, a => a + 0.2); console.log(v, ap(0.1, a => a));`, '0.30000000000000004 0.1'],
+]));
+
+test('a class with a name and a message can be thrown', t => compareAll(t, [
+	['instanceof', `class Fault { name = 'Fault'; constructor(public message: string, public code: i32) {} } try { throw new Fault('x', 7); } catch (e) { if (e instanceof Fault) console.log(e.code + 1); }`, '8'],
+	['a rejected Promise', `class Fault { readonly name = 'Fault'; constructor(readonly message: string, readonly code: i32) {} } const g = async (n: i32) => { if (n) throw new Fault('late', n); return 1; }; const r = await g(4).catch(e => e instanceof Fault ? e.code : -1); console.log(r);`, '4'],
+]));
+
+test('a callback behind the first one and a callback of a constructor get exact types', t => compareAll(t, [
+	['pipe', `function pipe<T>(v: T, ...fs: ((x: T) => T)[]): T { let r = v; for (const f of fs) r = f(r); return r; } console.log(pipe(5, x => x + 1, x => x * 2)); console.log(pipe(1.5, x => x + 1, x => x * 2));`, '12', '5'],
+	['push of two callbacks', `const l: ((x: i32) => i32)[] = []; l.push(x => x + 1, x => x * 2); console.log(l[1]!(4));`, '8'],
+	['callback of a constructor', `class Loop<T> { constructor(readonly v: T, readonly f: (v: T) => T) {} } console.log(new Loop<i32 | null>(null, v => (v ?? 0) + 1).f(1)); class Store<T> { constructor(readonly v: T, readonly f: (s: T, a: i32) => T) {} } const s = new Store(1, (s, a) => s + a); console.log(s.f(2, 3)); const t = new Store(null as i32 | null, (s, a) => (s ?? 0) + a); console.log(t.f(null, 3));`, '2', '5', '3'],
+	['list in a new object', `class Stack<T> { constructor(readonly items: T[]) {} } const s: Stack<i32> = new Stack([1, 2]); console.log(s.items.length, s.items[1]!);`, '2 2'],
+	['list of partial sums', `function scan<T, A>(l: T[], f: (a: A, v: T) => A, s: A): A[] { const r: A[] = []; let a = s; for (const v of l) { a = f(a, v); r.push(a); } return r; } console.log(scan([1, 2, 3], (a, v) => a + v, 0).join());`, '1,3,6'],
+	['pattern of a callback', `let t = 0; [...new Map([['a', 1]])].forEach(([k, v]) => { t += v; }); console.log(t);`, '1'],
+	['generic function type', `type P<A> = (a: A[]) => void; const p: P<i32> = a => { a.push(4); }; const l: i32[] = [1]; p(l); console.log(l[1]! + 1);`, '5'],
+	['written type of a new object', `class Pile<T> { constructor(readonly items: T[]) {} } const s: Pile<f32> = new Pile([1, 2]); console.log(s.items[0]! / 2); const n: i32 = 4; const u: Pile<f32> = new Pile([n, 2]); console.log(u.items[0]! / 8); const d: Pile<f64> = new Pile([0.1, 2]); console.log(d.items.join()); class Two<A, B> { constructor(readonly a: A[], readonly b: B[]) {} } const t: Two<f32, i32> = new Two([1, 2], [3]); console.log(t.a[0]! / 2, t.b[0]!);`, '0.5', '0.5', '0.1,2', '0.5 3'],
+]));
+
+test('a function value and a list with a written type keep their number type', () => {
+	for (const source of [
+		`type P<A> = (a: A[]) => void; const p: P<i32 | null> = a => { a.push(null); }; const l: i32[] = [1]; p(l); console.log(l[1]! + 1);`,
+		`interface P<A> { (a: A[]): void } const p: P<i32 | null> = a => { a.push(null); }; const l: i32[] = [1]; p(l); console.log(l[1]! + 1);`,
+		`function on<A>(f: (a: Map<string, A>) => void): (a: Map<string, A>) => void { return f; } const c = new Map<string, i32>(); const g = on((a: Map<string, i32 | null>) => { a.set('a', null); }); g(c); console.log((c.get('a') ?? 5) + 1);`,
+		`class S<T> { constructor(readonly l: T[]) {} } const l: i32[] = [1]; const s: S<f32> = new S(l); s.l.push(0.5); console.log(l[1]!);`,
+		`class S<T> { constructor(readonly l: T[], readonly m: T[]) {} } const l: i32[] = [1]; const s: S<f32> = new S([1, 2], l); s.m.push(0.5); console.log(l[1]!);`,
+	]) assert.throws(() => compileSource(source), /cannot become|invariant/, source);
+});
+
+test('a generic async function hands on the value that it awaits', t => compareAll(t, [
+	['result of an await', `async function pass<T>(p: Promise<T>): Promise<T> { return await p; } console.log((await pass(Promise.resolve(5))) + 1); console.log((await pass(Promise.resolve({ v: 5 }))).v); console.log((await pass(Promise.resolve<i32 | null>(null))) ?? -1);`, '6', '5', '-1'],
+	['retry', `async function retry<T>(f: () => Promise<T>): Promise<T> { for (let i = 0; i < 2; i++) { try { return await f(); } catch (e) { console.log('again'); } } return f(); } let n = 0; console.log(await retry(async () => { n++; if (n < 2) throw new Error('x'); return n; }));`, 'again', '2'],
+	['other value after an error', `async function guard<T>(f: () => Promise<T>, other: T): Promise<T> { try { return await f(); } catch (e) { return other; } } console.log(await guard(async () => 'a', 'b'), await guard(async (): Promise<string> => { throw new Error('q'); }, 'b'));`, 'a b'],
+	['map with an async callback', `async function mapAsync<T, U>(l: T[], f: (x: T) => Promise<U>): Promise<U[]> { const r: U[] = []; for (const x of l) r.push(await f(x)); return r; } const l: i32[] = [1, 2]; console.log((await mapAsync(l, async x => x * 2)).join());`, '2,4'],
+	['names of two values', `async function both<A, B>(a: Promise<A>, b: Promise<B>): Promise<[A, B]> { const x = await a; const y = await b; return [x, y]; } const [a, b] = await both(Promise.resolve(1), Promise.resolve('b')); console.log(a + 1, b);`, '2 b'],
+	['value for a callback', `async function timed<T>(f: () => Promise<T>, log: (v: T) => void): Promise<T> { const v = await f(); log(v); return v; } console.log((await timed(async () => ({ n: 4 }), v => console.log(v.n))).n + 1);`, '4', '5'],
+	['value in a field', `class Cache<T> { #v: T | null = null; constructor(readonly load: () => Promise<T>) {} async get(): Promise<T> { if (this.#v !== null) return this.#v; const v = await this.load(); this.#v = v; return v; } } const c = new Cache<i32>(async () => { console.log('load'); return 7; }); console.log(await c.get()); console.log(await c.get());`, 'load', '7', '7'],
+	['last of several', `async function seq<T>(l: (() => Promise<T>)[]): Promise<T | null> { let last: T | null = null; for (const f of l) last = await f(); return last; } console.log(await seq([async () => 1, async () => 2]));`, '2'],
+]));
+
+test('an awaited value that can be a Promise keeps its own type', () => {
+	for (const source of [
+		`async function g<T>(x: T): Promise<T[]> { const v = await x; return [v]; } g(Promise.resolve(5)).then(l => console.log(l.length));`,
+		`async function g<T>(x: T | Promise<T>): Promise<T[]> { const v = await x; return [v]; } g<Promise<i32>>(Promise.resolve(Promise.resolve(5))).then(l => console.log(l.length));`,
+		`async function g<T>(f: () => T): Promise<T[]> { const r: T[] = []; r.push(await f()); return r; } g(async () => 5).then(l => console.log(l.length));`,
+		`async function f<T, U>(p: Promise<T>): Promise<U> { return await p; } f<i32, string>(Promise.resolve(5)).then(x => console.log(x));`,
+	]) assert.throws(() => compileSource(source), /complete representation proof|is not assignable|T is a Promise here/, source);
+});

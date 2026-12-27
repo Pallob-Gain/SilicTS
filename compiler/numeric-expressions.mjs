@@ -9,7 +9,7 @@ import { createNumericConstantResolver } from './numeric-constants.mjs';
 import { admitsNumber, argumentPosition, argumentText, checkNumericConstraint, resolveNumericSignature, resultTemplate, writtenCollection } from './numeric-overloads.mjs';
 import { inferConstantBindings, integralExpression, numericReturns } from './numeric-assignment.mjs';
 import { alternatives, assigns, eachValue, fits, isFresh, isLiteral, pairLiterals } from './literal-types.mjs';
-import { freshWidths, isMixed, isProjected, joinWidths, projectedArgument } from './numeric-constructors.mjs';
+import { freshWidths, isMixed, isProjected, isWidened, joinWidths, projectedArgument } from './numeric-constructors.mjs';
 import { commonType, constantType, defaultType, holds, isFloat, resultType, underlyingType } from './numeric-rules.mjs';
 import { chosenMember, contextualType, targetType } from './contextual-types.mjs';
 import { presentType } from './optional-types.mjs';
@@ -485,7 +485,7 @@ export function machineExpressions(validator, declarations, options) {
 		// The T of run<T>(o: { load: () => T }) has the values of { load: () => on ? 1.0 : 0.0 }, not their storage.
 		return kind && !isFloat(kind) && namesGeneric(decl.type) && isOpenArgument(fn) && isFloat(ownResult(fn)) ? undefined : kind;
 	}
-	const namesGeneric = type => ts.isTypeReferenceNode(type) && !!(symbolOf(type.typeName)?.flags & ts.SymbolFlags.TypeParameter) || !!ts.forEachChild(type, namesGeneric);
+	function namesGeneric(type) { return ts.isTypeReferenceNode(type) && !!(symbolOf(type.typeName)?.flags & ts.SymbolFlags.TypeParameter) || !!ts.forEachChild(type, namesGeneric); }
 	// run<Bit>({ load: () => 1 }) names the T, and run({ load: () => 1 }) does not.
 	function isOpenArgument(fn) {
 		let node = fn.parent;
@@ -1190,7 +1190,9 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		// Read each operand once. A second read of a || b || c would double the
 		// work at every level, because only a number leaves a cached result.
-		const terms = nodes.map(n => term(n, destination)), split = nodes.find((n, i) => !terms[i] && isSplit(typeAt(n)));
+		const terms = nodes.map(n => term(n, destination));
+		roundStored(nodes, terms, op === 'min' || op === 'max');
+		const split = nodes.find((n, i) => !terms[i] && isSplit(typeAt(n)));
 		if (split) return report(split, 98019, 'This value can have different numeric types. Narrow it first or give each of its sources the same type.');
 		const arms = terms.filter(Boolean);
 		if (!arms.length) return;
@@ -1247,10 +1249,15 @@ export function machineExpressions(validator, declarations, options) {
 			return;
 		}
 		const args = { pointer, destination, op };
-		let a = typeof x === 'string' ? x : constantType(x, typeof y === 'string' ? y : undefined, args);
-		let b = !right || typeof y === 'string' ? y : constantType(y, a, args);
+		// level * 2 calculates in f32 for every level: 0.1 | 0.7, also where a script reads all digits of the 0.1.
+		const isSingle = (own, kind, other, beside) => right && arithmetic.has(op) && kind === 'f64' && isStoredDecimal(own) && (beside !== 'f64' || isStoredDecimal(other));
+		const isLeft = isSingle(left, x, right, y), isRight = isSingle(right, y, left, x);
+		let a = typeof x === 'string' ? x : constantType(x, isRight ? 'f32' : typeof y === 'string' ? y : undefined, args);
+		let b = !right || typeof y === 'string' ? y : constantType(y, isLeft ? 'f32' : a, args);
 		record(left, a);
 		if (right) record(right, b);
+		if (isLeft) convert(left, a = 'f32', absentToo(left));
+		if (isRight) convert(right, b = 'f32', absentToo(right));
 		// Beside an f32, the 0.1 of level has the type of a literal. So duty === level holds after duty = level.
 		if (right && (eq || relations.has(op) || arithmetic.has(op))) {
 			if (a === 'f32' && b === 'f64' && isStoredDecimal(right)) convert(right, b = a, absentToo(right));
@@ -1262,11 +1269,26 @@ export function machineExpressions(validator, declarations, options) {
 		operations.set(node, { op, left: a, right: b, result });
 		if (result !== 'bool') return result;
 	}
+	// [duty, level] and Math.max(level, 0.05) are f32, like in a program that stores the 0.1 | 0.7 of level as f32.
+	// Only such a decimal needs the answer. The question settles the type of the list, and the place of a new Set([5]) can still change it.
+	const roundedLists = new Set(), isRounded = list => list.elements.some(isStoredDecimal) && (arrayElement(list), roundedLists.has(list));
+	function roundStored(nodes, terms, isCalculated) {
+		const stored = nodes.map((node, i) => terms[i] === 'f64' && isStoredDecimal(node));
+		const isChanged = stored.includes(true) && (isCalculated || terms.includes('f32')) && terms.every((term, i) => term !== 'f64' || stored[i]);
+		if (isChanged) stored.forEach((own, i) => { if (own) terms[i] = 'f32'; });
+		return isChanged;
+	}
 	// Whether a typed value has one of the decimals that this program stores as f64.
 	function isStoredDecimal(node) {
 		if (js(node) || constant(node) || !sharesDecimals()) return false;
-		const type = checker.getNonNullableType(typeAt(node)), all = type.isUnion() ? type.types : [type];
-		return !annotated(type) && all.every(part => part.flags & ts.TypeFlags.NumberLiteral) && all.some(isDecimal);
+		// The 0.1 of 'auto' | 0.1 | 0.7 is one too.
+		if (ts.isSpreadElement(node) && !checker.isArrayType(checker.getNonNullableType(typeAt(node.expression)))) return false;
+		const type = checker.getNonNullableType(ts.isSpreadElement(node) ? indexType(typeAt(node.expression)) : typeAt(node)), all = (type.isUnion() ? type.types : [type]).filter(part => !(part.flags & (ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike)));
+		if (!all.length || !all.every(part => part.flags & ts.TypeFlags.NumberLiteral) || !all.some(isDecimal)) return false;
+		// enum Rate { Low = 0.1, High = 0.7 } is such a type too.
+		const owner = type.flags & ts.TypeFlags.EnumLike && checker.getBaseTypeOfLiteralType(all[0]).symbol;
+		if (owner && all.length < (type.types?.length ?? 1)) return false;
+		return owner ? constant.underlyingType(owner.declarations.filter(ts.isEnumDeclaration).flatMap(item => [...item.members])) === 'f32' : !annotated(type);
 	}
 	function absentToo(node) { return checker.getNonNullableType(typeAt(node)) === typeAt(node) ? undefined : { optional: true }; }
 	// Next to a value of unknown width, a literal keeps its own type: f32
@@ -1837,7 +1859,10 @@ export function machineExpressions(validator, declarations, options) {
 			// kind to the common type. Break cycles in self-referential input.
 			arrayKinds.set(node, undefined);
 			const items = node.elements.filter(e => !ts.isOmittedExpression(e));
-			const terms = items.map(n => ts.isSpreadElement(n) ? arrayElement(n.expression) : term(n, to)).filter(Boolean);
+			let terms = items.map(n => ts.isSpreadElement(n) ? arrayElement(n.expression) : term(n, to));
+			// TypeScript shows number[] for [...rates, 0.5], so this list has its own type.
+			if (!to && !js(node) && roundStored(items, terms, isWidened(indexType(typeAt(node))))) roundedLists.add(node);
+			terms = terms.filter(Boolean);
 			// A script list of 1 | 3 values has the type (1 | 3)[] for every other module too.
 			if (js(node) && terms.length && !to) terms.splice(0, terms.length, scriptElement(node));
 			const integerConstants = terms.length && terms.every(t => typeof t !== 'string' && t.family !== 'floating');
@@ -1899,7 +1924,7 @@ export function machineExpressions(validator, declarations, options) {
 	// The width of the numbers that a new literal holds beside other values.
 	function mixedWidth(node, path) {
 		const widths = new Map();
-		if (!freshWidths(node, widths, { checker, term: listTerm, annotated, shownKind, sources: [], whole: true, isOnly: true })) return;
+		if (!freshWidths(node, widths, { checker, term: listTerm, annotated, shownKind, isRounded, sources: [], whole: true, isOnly: true })) return;
 		const found = widths.get(JSON.stringify(path));
 		return found && joinWidths(found, pointer);
 	}
@@ -1913,7 +1938,7 @@ export function machineExpressions(validator, declarations, options) {
 	// The type of the numbers among values that can also be something else.
 	function mixedKind(values) {
 		const widths = new Map();
-		for (const value of values) freshWidths(value, widths, { checker, term, annotated, arrayElement, sources: [], mixed: true });
+		for (const value of values) freshWidths(value, widths, { checker, term, annotated, arrayElement, isRounded, sources: [], mixed: true });
 		const found = widths.get('[]');
 		return found && joinWidths(found, pointer);
 	}
@@ -1942,8 +1967,8 @@ export function machineExpressions(validator, declarations, options) {
 	// Such a number of a script or of a typed module can reach every place of the program that holds a number.
 	function extendsScript(node) { return !!node.heritageClauses?.some(clause => clause.types.some(base => typeAt(base).symbol?.declarations?.some(js))); }
 	function hasScriptBase(node) { return ts.isClassLike(node) && extendsScript(node) || !!ts.forEachChild(node, hasScriptBase); }
-	function sharesFixed(node, isNamed) {
-		if (node.jsDoc?.some(item => sharesFixed(item, isNamed))) return true;
+	function sharesFixed(node, isNamed, isExact) {
+		if (node.jsDoc?.some(item => sharesFixed(item, isNamed, isExact))) return true;
 		if (js(node) && ts.isTypeNode(node) && isNamed(ts.isConstTypeReference(node) ? typeAt(ts.findAncestor(node, ts.isExpression) ?? node.parent) : checker.getTypeFromTypeNode(node))) return true;
 		// class Urgent extends Task gives its priority(): 1 | 5 to the script that declares Task.
 		if (!js(node) && ts.isClassLike(node) && extendsScript(node) && isNamed(typeAt(node))) return true;
@@ -1956,10 +1981,22 @@ export function machineExpressions(validator, declarations, options) {
 				if (node.arguments?.some(arg => brings(arg, isNamed))) return true;
 			} else if (js(node) && !js(decl) && isNamed(typeAt(node))) return true;
 		}
+		// rate === level compares the f64 of a script constant with the 0.1 | 0.7 of a typed one.
+		if (isExact && !js(node) && !isCall && ts.isExpression(node) && (decl ? js(decl) : ts.isElementAccessExpression(node) && startsInScript(node))) {
+			const type = typeAt(node);
+			if ([type, ...promised(type)].some(item => numbersOf(item).length > 1) && isNamed(type)) return true;
+		}
+		// log[0] += level adds the 0.1 of a script.
+		if (isExact && !js(node) && ts.isBinaryExpression(node) && ts.isAssignmentOperator(node.operatorToken.kind) && storesInScript(node.left) && brings(node.right, isNamed)) return true;
 		// knob.value = level and log.push(level) store such a number in a value of a script.
 		if (!js(node) && assigns(node) && ts.isPropertyAccessExpression(unwrap(node.left)) && startsInScript(node.left) && brings(node.right, isNamed)) return true;
 		if (!js(node) && isCall && ts.isPropertyAccessExpression(node.expression) && startsInScript(node.expression.expression) && node.arguments?.some(arg => brings(arg, isNamed))) return true;
-		return !!ts.forEachChild(node, item => sharesFixed(item, isNamed));
+		return !!ts.forEachChild(node, item => sharesFixed(item, isNamed, isExact));
+	}
+	function storesInScript(target) {
+		target = unwrap(target);
+		if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) return startsInScript(target);
+		return (isLiteral(target) || ts.isPropertyAssignment(target) || ts.isSpreadElement(target) || ts.isBinaryExpression(target)) && !!ts.forEachChild(target, storesInScript);
 	}
 	// run([1, 5]) gives a script new numbers, and run([level]) or run(levels) those of a type.
 	function startsInScript(node) {
@@ -1977,7 +2014,7 @@ export function machineExpressions(validator, declarations, options) {
 	}
 	function sharesAny(isWanted, known) {
 		const own = validator.files.filter(file => !file.isDeclarationFile && !builtins?.isOwnedSource(file));
-		return own.some(js) && own.some(file => guarded(file, () => sharesFixed(file, type => namesFixed(type, isWanted, known))));
+		return own.some(js) && own.some(file => guarded(file, () => sharesFixed(file, type => namesFixed(type, isWanted, known), isWanted === isDecimal)));
 	}
 	/** What a list expression stores. Any problem there was reported above. */
 	function storedElement(list) {
@@ -2351,10 +2388,22 @@ export function machineExpressions(validator, declarations, options) {
 	// Only a single concrete target signature can replace that inference.
 	function indirectNumbers(node, receiver, name, args) {
 		const signatures = typeAt(receiver).getCallSignatures();
-		if (signatures.length !== 1 || signatures[0].typeParameters?.length || !args.length ||
-			ts.isSpreadElement(args[0])) return;
+		if (signatures.length !== 1 || !args.length || ts.isSpreadElement(args[0])) return;
 		const signature = signatures[0], target = signature.declaration;
 		if (!target || js(target)) return;
+		if (signature.typeParameters?.length) {
+			// The sound check compares the arguments with each other.
+			const given = name === 'apply' ? args[1] && unwrap(args[1]) : undefined;
+			const values = name === 'call' ? args.slice(1) : given && ts.isArrayLiteralExpression(given) ? [...given.elements] : [];
+			const formals = signature.getParameters().map(item => item.valueDeclaration), slots = [];
+			for (const [i, value] of values.entries()) {
+				const formal = formals[i];
+				if (!formal || ts.isSpreadElement(value) || formal.dotDotDotToken) break;
+				slots.push({ value, formal, type: checker.getTypeAtLocation(formal) });
+			}
+			indirectArguments.set(node, Object.assign(slots, { isGeneric: true, isPartial: given && !ts.isArrayLiteralExpression(given) || slots.length < values.length }));
+			return;
+		}
 		const fixed = [];
 		let rest;
 		for (const symbol of signature.getParameters()) {
@@ -2403,13 +2452,14 @@ export function machineExpressions(validator, declarations, options) {
 			} else if (rest?.width || fixed.slice(start).some(dest => dest.width)) issue();
 		}
 		if (existing) stored(list, 0);
-		const slots = [];
+		const slots = [], lists = existing ? [{ list, start: 0 }] : [];
 		let index = 0, spread = false;
 		for (const [i, value] of values.entries()) {
 			if (ts.isOmittedExpression(value)) return;
 			if (ts.isSpreadElement(value)) {
 				spread = true;
 				const count = stored(value.expression, index);
+				lists.push({ list: value.expression, start: index });
 				if (count === undefined && i + 1 < values.length && index < fixed.length) {
 					report(value, 98019, 'A variable-length spread cannot prove the widths of later indirect arguments.');
 					return;
@@ -2450,13 +2500,10 @@ export function machineExpressions(validator, declarations, options) {
 				}
 			}
 		}
-		// Existing containers keep the full shared-storage check above.
-		// TS widens their inferred members to number, so only re-check the
-		// by-value conversions and fresh literals against individual slots.
 		const checked = slots.filter(({ value, width }) => width || pattern(value) ||
 			(typeAt(value).flags & (ts.TypeFlags.StringLike | ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike |
 				ts.TypeFlags.Null | ts.TypeFlags.Undefined)));
-		indirectArguments.set(node, checked);
+		indirectArguments.set(node, Object.assign(slots, { lists, places: fixed, rest }));
 		if (list && !existing) {
 			arrayKinds.set(list, undefined);
 			if (!spread && (!values.length || checked.filter(s => s.value !== args[0]).length === values.length))
@@ -2872,7 +2919,7 @@ export function machineExpressions(validator, declarations, options) {
 				const element = arrayElement(prop.expression), value = constant(arg);
 				// The search compares like ===, so a literal takes the same type here. The 0.1 of [i32, f64] needs all its digits.
 				const list = value && !element && !js(arg) && checker.getNonNullableType(typeAt(prop.expression));
-				const width = element ?? (list && checker.isTupleType(list) && slotWidths(prop.expression, list).find(item => item === 'f64'));
+				const width = element ?? (list && (checker.isTupleType(list) && slotWidths(prop.expression, list).find(item => item === 'f64') || literalKind(indexType(list)) === 'f64' && 'f64'));
 				if (width && value) record(arg, constantType(value, width, { pointer, op: '===' }));
 				if (element === 'f32' && isStoredDecimal(arg)) convert(arg, element, absentToo(arg));
 				else if (element) conversions.set(arg, { to: element, mode: 'search' });
@@ -3298,8 +3345,10 @@ export function machineExpressions(validator, declarations, options) {
 		for (const shown of [type, symbol && checker.getTypeOfSymbol(symbol)]) {
 			if (!shown) continue;
 			const present = checker.getNonNullableType(shown);
-			if (isSplit(present)) return;
-			numbers.splice(0, numbers.length, ...(present.isUnion() ? present.types : [present]).filter(numeric));
+			const all = present.isUnion() ? present.types : [present];
+			// The f32 | 2 of an n ?? 2 has the type of n, not that of the 2.
+			if (isSplit(present) || all.some(part => types.nativeKind(part) && !(part.flags & ts.TypeFlags.EnumLike))) return;
+			numbers.splice(0, numbers.length, ...all.filter(numeric));
 			if (!numbers.length || !numbers.every(part => part.flags & ts.TypeFlags.NumberLiteral)) return;
 		}
 		// Without a declared place 3 is stored as an int and 0.5 as an f32.
@@ -3718,11 +3767,12 @@ export function machineExpressions(validator, declarations, options) {
 				if (widths.size > 1) report(node.expression, 98018, 'The cases have different floating types. Convert the switch value first, for example with f64(value).');
 				else expression(node.expression, [...widths][0]);
 			}
-			const kind = expression(node.expression);
+			let kind = expression(node.expression);
+			if (kind === 'f64' && cases.length && isStoredDecimal(node.expression) && cases.some(item => expression(item) === 'f32')) convert(node.expression, kind = 'f32', absentToo(node.expression));
 			if (isFloat(kind)) for (const item of cases) if (isUntyped(item) && !constant(item)) expression(item, kind);
 		}
 		if (ts.isCaseClause(node)) {
-			const kind = expression(node.parent.parent.expression), value = constant(node.expression);
+			const compared = node.parent.parent.expression, kind = conversions.get(compared)?.to ?? expression(compared), value = constant(node.expression);
 			if (kind && value) record(node.expression, constantType(value, kind, { pointer, op: '===' }));
 			else if (kind === 'f32' && isStoredDecimal(node.expression)) convert(node.expression, kind, absentToo(node.expression));
 			else literalWidth(node.parent.parent.expression, value);
@@ -3917,7 +3967,7 @@ export function machineExpressions(validator, declarations, options) {
 			const type = checker.getBaseTypeOfLiteralType(typeAt(value)), items = (type.isUnion() ? type.types : [type]).map(item => checker.getBaseTypeOfLiteralType(item));
 			const isNumber = item => checker.isTypeAssignableTo(item, checker.getNumberType()), widths = new Map();
 			hidden ||= items.some(item => item.flags === ts.TypeFlags.Number) && width !== 'f64';
-			if (items.some(isNumber) && !width || !freshWidths(value, widths, { checker, term: listTerm, annotated, arrayElement, sources, written: placeKind })) return;
+			if (items.some(isNumber) && !width || !freshWidths(value, widths, { checker, term: listTerm, annotated, arrayElement, isRounded, sources, written: placeKind })) return;
 			hidden ||= [...widths.values()].some(slots => slots.some(item => (item.held ?? item) !== 'f64'));
 			for (const item of items) {
 				const text = isNumber(item) ? width : projectedArgument(item, widths, { checker, annotated, pointer, exact: true, names });
@@ -3926,6 +3976,12 @@ export function machineExpressions(validator, declarations, options) {
 			}
 		}
 		if (hidden) inferredLiterals.set(node, { sources, projection: { argumentsText: '(' + [...parts].join('|') + ')[]', names } });
+	}
+	// TypeScript shows every number of { low: 0.1, high: 0.7 } as const.
+	function isTable(literal) {
+		const parent = ts.walkUpParenthesizedExpressions(literal.parent);
+		const isKnown = value => value && isLiteral(unwrap(value)) ? (unwrap(value).elements ?? unwrap(value).properties).every(item => isKnown(item.initializer ?? item)) : !!value && (!!constant(value) || !holdsNumber(typeAt(value)));
+		return ts.isAsExpression(parent) && ts.isConstTypeReference(parent.type) && isKnown(literal);
 	}
 	function declareLiteral(node) {
 		if (!options.constructorProjections || node.type || js(node) || node.asteriskToken) return;
@@ -3937,7 +3993,7 @@ export function machineExpressions(validator, declarations, options) {
 		const async = fn && isAsync(node);
 		// The readers of a const list ask its initializer.
 		const isFollowed = ts.isVariableDeclaration(node) && node.parent.flags & ts.NodeFlags.Const;
-		const literal = values.some(value => alternatives(value).some(item => isFresh(item) || !isFollowed && isWidenedList(item))), hides = fn && !literal && hidesResult(node), settles = !literal && (async || hides) && returns(node);
+		const literal = values.some(value => alternatives(value).some(item => isFresh(item) && !isTable(item) || !isFollowed && isWidenedList(item))), hides = fn && !literal && hidesResult(node), settles = !literal && (async || hides) && returns(node);
 		// The i32 of i32 | 0 stands for both. A name of the Promise asks this type.
 		const settledShown = async && settles && checker.getPromisedTypeOfPromise(checker.getReturnTypeOfSignature(checker.getSignatureFromDeclaration(node)));
 		const isOneKind = settledShown && (type => type.isUnion() && type.types.some(part => types.nativeKind(part)) && type.types.every(part => types.nativeKind(part) || part.flags === ts.TypeFlags.NumberLiteral) && annotated(type) === settles)(checker.getNonNullableType(settledShown));
@@ -3973,6 +4029,9 @@ export function machineExpressions(validator, declarations, options) {
 		if ([undefined, shown].includes(own)) return false;
 		const place = functionPlace(fn);
 		if (!place || ts.isNewExpression(fn.parent) && isInferred(fn)) return true;
+		// declareResult() names the type of a then(), also of the 5 in const p: Promise<0.5 | 5> = load().then(x => 5).
+		const parent = ts.walkUpParenthesizedExpressions(fn.parent), called = ts.isCallExpression(parent) && parent.expression;
+		if (called && ts.isPropertyAccessExpression(called) && ['then', 'catch'].includes(called.name.text) && promised(typeAt(called.expression)).length) return false;
 		// The place of a generic parameter shows the same 1 | 0 as the function.
 		const output = isFloat(own) && !isFloat(shown) && checker.getNonNullableType(place).getCallSignatures()[0]?.getReturnType();
 		return !!output && literalKind(isAsync(fn) ? checker.getPromisedTypeOfPromise(output) ?? output : output) === shown;
@@ -3981,7 +4040,7 @@ export function machineExpressions(validator, declarations, options) {
 	// every caller. A new literal of a call converts to these slots.
 	function declareInput(node) {
 		if (!node.initializer || !alternatives(node.initializer).some(isFresh) || contextOf(node.initializer) || contextOf(node.parent)) return;
-		const widths = new Map(), names = new Map(), sources = [], tools = { checker, term, annotated, arrayElement, sources, written: placeKind };
+		const widths = new Map(), names = new Map(), sources = [], tools = { checker, term, annotated, arrayElement, isRounded, sources, written: placeKind };
 		const defaults = (name, path) => name.elements.every((item, i) => {
 			if (ts.isOmittedExpression(item)) return true;
 			const key = ts.isArrayBindingPattern(name) ? i : patternKey(item.propertyName ?? item.name);
@@ -4049,7 +4108,7 @@ export function machineExpressions(validator, declarations, options) {
 		// The results of a method or of a function behind satisfies can have a written place.
 		const place = ts.isFunctionLike(node) && functionPlace(node);
 		const term = place && !isInferred(node) ? value => placeKind(value) ?? listTerm(value) : listTerm;
-		if (!values.every(value => freshWidths(value, widths, { checker, term, annotated, arrayElement, shownKind, isScript: field => !!field?.valueDeclaration && js(field.valueDeclaration), sources, written: placeKind, note, mixed: onlyShown, isOnly: onlyShown }))) return false;
+		if (!values.every(value => freshWidths(value, widths, { checker, term, annotated, arrayElement, shownKind, isRounded, isScript: field => !!field?.valueDeclaration && js(field.valueDeclaration), sources, written: placeKind, note, mixed: onlyShown, isOnly: onlyShown }))) return false;
 		// The slot that a test has narrowed in one arm has one type in all arms.
 		const texts = new Map(), declared = (key, width) => {
 			if (!texts.has(key)) texts.set(key, valuesText(shown.get(key) ?? [], width));
@@ -4090,7 +4149,9 @@ export function machineExpressions(validator, declarations, options) {
 	function assertLiteral(node) {
 		if (!options.constructorProjections || js(node) || contextOf(node)) return;
 		// (ready ? [1, 2] : undefined)?.at(0) can still receive undefined.
-		if (alternatives(node).some(isFresh)) projectLiteral(node, [node], checker.getTypeAtLocation(node), undefined, undefined, true);
+		// h(3, ...[4] as const) shows a 4, which names no storage in a program that also writes 4.0.
+		const own = ts.skipParentheses(node), isConstant = ts.isAsExpression(own) && ts.isConstTypeReference(own.type);
+		if (!isConstant && alternatives(node).some(isFresh)) projectLiteral(node, [node], checker.getTypeAtLocation(node), undefined, undefined, true);
 		else if (alternatives(constValue(node)).some(isFresh)) projectLiteral(node, [node], checker.getTypeAtLocation(node), undefined, undefined, true, true);
 	}
 	// [1, 2] satisfies f64[] and list = [1, 2] name the slots of the new literal,

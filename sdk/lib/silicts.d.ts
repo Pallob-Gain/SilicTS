@@ -21,7 +21,7 @@ type InstanceType<T> = T extends abstract new (...args: infer P) => infer R ? R 
 type ThisParameterType<T> = T extends (this: infer U, ...args: infer A) => infer R ? U : never;
 type OmitThisParameter<T> = T extends (...args: infer A) => infer R ? (...args: A) => R : T;
 /** Only genuine Promise values are supported; custom thenables are rejected by S1a. */
-type Awaited<T> = T extends Promise<infer U> ? Awaited<U> : T;
+type Awaited<T> = T extends Promise<infer U> ? U extends object | string | number | boolean | bigint | null | undefined | void ? Awaited<U> : never : T;
 interface ThisType<T> {}
 /** Use a typed rest parameter to access arguments. */
 interface IArguments { readonly length: int }

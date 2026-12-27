@@ -135,7 +135,7 @@ export function isMixed(type, checker) {
 }
 
 // TypeScript shows number for f64 and for every width that it has widened.
-const isWidened = type => type.flags === ts.TypeFlags.Number;
+export const isWidened = type => type.flags === ts.TypeFlags.Number;
 
 // The value in parentheses. Those around a JavaScript read give its number,
 // not its slot. A JSDoc cast declares the slots of its value.
@@ -215,6 +215,12 @@ export function freshWidths(value, widths, tools, path = []) {
 		const own = checker.isArrayType(shown) && checker.getTypeArguments(shown)[0], hides = own && (own.isUnion() ? own.types : [own]).some(part => isWidened(part) || annotated(part) && !(part.flags & ts.TypeFlags.EnumLike));
 		// [...rates, level()] shows 0.5 | 1 | 'auto', which names the storage of every element. After a test of x: 0.5 | 5, [x] shows only a 5.
 		const isCopy = value.elements.some(ts.isSpreadElement);
+		// [duty, level] is an f32[], also where level is one of the decimals that this program stores as f64.
+		if (own && !tuple && (own.isUnion() ? own.types : [own]).every(part => annotated(part) || isPlain(part)) && tools.isRounded?.(value)) {
+			sources?.push(...value.elements.filter(ts.isSpreadElement).map(item => item.expression));
+			add([...path, '*'], 'f32');
+			return true;
+		}
 		const isNamed = (type, item) => own && !tuple && !hides && isPlain(own) && holdsFixed(checker.getNonNullableType(type)) && (isCopy || tools.isOnly && term(item) === tools.shownKind(own));
 		return value.elements.every((item, i) => {
 			if (ts.isOmittedExpression(item) || !ts.isSpreadElement(item) && isNamed(checker.getTypeAtLocation(item), item)) return true;
@@ -261,6 +267,9 @@ const isPlain = type => !(type.isUnion() ? type.types : [type]).some(part => par
 /** Whether a type annotation comes from inference and not from the source. */
 export const isProjected = type => projectedTypes.has(type);
 const projectedTypes = new WeakSet();
+/** Whether inference wrote this part of a type, also in the type arguments of a call. */
+export const isAdded = node => addedFiles.has(node.getSourceFile());
+const addedFiles = new WeakSet();
 /** Whether a type annotation only names values that a test has hidden. The initializer decides what the variable holds. */
 export const namesHidden = type => shownTypes.has(type);
 const shownTypes = new WeakSet();
@@ -279,6 +288,7 @@ function specialize(program, projections, failed) {
 	const source = [...projections.values()].map(({ argumentsText }, i) =>
 		'export const Site' + i + ': [' + argumentsText + '];').join('\n');
 	const types = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true), nodes = [...projections.keys()];
+	addedFiles.add(types);
 	for (const { start } of types.parseDiagnostics) failed.add(nodes[types.getLineAndCharacterOfPosition(start).line]);
 	if (failed.size) return;
 	// Reuse the original in-memory module graph, including virtual modules.

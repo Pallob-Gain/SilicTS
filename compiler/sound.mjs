@@ -5,7 +5,7 @@ import { mixedBigIntOrder } from './bigint-comparisons.mjs';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { DISJOINT, SoundTypes } from './sound-types.mjs';
 import { machineExpressions } from './numeric-expressions.mjs';
-import { withNumericConstructors } from './numeric-constructors.mjs';
+import { isProjected, withNumericConstructors } from './numeric-constructors.mjs';
 import { inferConstantBindings } from './numeric-assignment.mjs';
 import { argumentPosition } from './numeric-overloads.mjs';
 import { checkNumericBindings } from './numeric-inference.mjs';
@@ -94,6 +94,8 @@ class SoundValidator {
 		this.writeTargets = new WeakSet();
 		this.assertedWrites = new WeakMap();
 		this.widenedSelectors = new Set();
+		// The type parameters T of an awaited Promise<T>, and the places that give a type to one.
+		this.delivered = new Set(); this.genericUses = [];
 		this.narrowing = this.types.narrowing = new NarrowingCheck(this);
 	}
 	error(node, code, message) {
@@ -175,6 +177,8 @@ class SoundValidator {
 		if (!this.options.machineReport) this.numericDestinations = checkNumericBindings(this, numericBindings, name => this.error(name, SOUND_CODES.numeric,
 			`Cannot infer a single integer or floating-point representation for '${name.text}'. Declare '${name.text}: number' for binary64 or choose an explicit numeric type such as i32 or f64.`));
 		for (const file of this.files) visitSource(file);
+		this.checkDelivered();
+		this.types.inferred.settle(({ at, issue }) => this.error(at, SOUND_CODES.assignment, 'Store into a union: ' + issue + '. Another name shows this record as only one of the types. Write the type of the record where the program makes it'));
 		this.diagnostics.sort((a, b) => a.file.fileName.localeCompare(b.file.fileName) || a.start - b.start || a.code - b.code);
 		return this.diagnostics;
 	}
@@ -420,10 +424,16 @@ class SoundValidator {
 			this.checkIteration(node.expression, !!node.awaitModifier);
 			this.checkIterationTarget(node);
 		}
+		if (ts.isForInStatement(node) && !ts.isVariableDeclarationList(node.initializer)) this.checkWriteTarget(node.initializer, { kind: 'string' }, 'For-in assignment');
+		if ((ts.isPrefixUnaryExpression(node) || ts.isPostfixUnaryExpression(node)) && [ts.SyntaxKind.PlusPlusToken, ts.SyntaxKind.MinusMinusToken].includes(node.operator))
+			this.checkUnionStore(node.operand, { kind: this.typeAt(node.operand).kind === 'bigint' ? 'bigint' : 'number' });
 		if(ts.isSpreadElement(node) && !(ts.isArrayLiteralExpression(node.parent)&&isWrite(node.parent.parent)&&node.parent.parent.left===node.parent))this.checkIteration(node.expression,false);
 		if(ts.isVariableDeclaration(node)&&ts.isArrayBindingPattern(node.name)&&node.initializer)this.checkIteration(node.initializer,false);
 		if(ts.isYieldExpression(node)&&node.asteriskToken&&node.expression)this.checkIteration(node.expression,hasModifier(functionOwner(node),ts.SyntaxKind.AsyncKeyword),node);
-		if (ts.isAwaitExpression(node)) this.checkThenable(node.expression, 'await');
+		if (ts.isAwaitExpression(node)) { this.checkThenable(node.expression, 'await'); this.noteDelivery(this.types.expression(node.expression)); }
+		if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'then' && this.noteDelivery(this.types.expression(node.expression.expression)))
+			this.error(node, SOUND_CODES.assignment, 'No Promise delivers another Promise, so this callback gets another type than its parameter shows. Await the value first');
+		if (ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isExpressionWithTypeArguments(node) && ts.isHeritageClause(node.parent)) this.genericUses.push(node);
 		if (ts.isYieldExpression(node) && node.expression && !node.asteriskToken) {
 			const owner = functionOwner(node), signature = owner && this.checker.getSignatureFromDeclaration(owner);
 			const type = signature && this.checker.getReturnTypeOfSignature(signature);
@@ -543,6 +553,8 @@ class SoundValidator {
 	}
 	checkAssertion(node) {
 		if (ts.isTypeReferenceNode(node.type) && ts.isIdentifier(node.type.typeName) && node.type.typeName.text === 'const') return;
+		// a = b = { v: 1 }: the compiler names the type of the inner assignment, which is not a claim of the program.
+		if (isProjected(node.type) && ts.isBinaryExpression(ts.skipParentheses(node.expression)) && ts.skipParentheses(node.expression).operatorToken.kind === ts.SyntaxKind.EqualsToken) return;
 		const type = this.checker.getTypeFromTypeNode(node.type), target = this.types.type(type), { newValues } = this.types;
 		// An assertion can name a number that the value does not show, such as v as 1 | 5 for an i32.
 		const isShown = this.checker.isTypeAssignableTo(this.checker.getTypeAtLocation(node.expression), type);
@@ -603,8 +615,8 @@ class SoundValidator {
 		if (store) {
 			// Only the numeric member is converted. Keep all other arms so
 			// invalid writes and nullable inputs still require a proof. A 5
-			// that nothing converts stays a member of 0.5 | 5.
-			const isMember = part => store.from === store.to && (part.literal ?? part.members) !== undefined && !this.types.assignable(part, this.writableType(target));
+			// that nothing converts stays a member of 0.5 | 5, and so does the member of an enum.
+			const isMember = part => store.from === store.to && (part.literal ?? part.members ?? part.enumeration) !== undefined && !this.types.assignable(part, this.writableType(target));
 			const project = part => part.kind !== 'number' && part.kind !== 'native' || isMember(part) ? part :
 				store.to === 'f64' ? { kind: 'number' } : { kind: 'native', name: store.to };
 			source = source.kind === 'union' ? this.types.union(source.items.map(project)) : project(source);
@@ -619,6 +631,7 @@ class SoundValidator {
 			// The list in [a.v, b.v] = [b.v, a.v] shows only number for the 1 | 5 of a script. Each store converts its own value.
 			const isHidden = issue && given && this.options.machineReport?.shares && !this.types.assignable(this.types.expression(given), place);
 			if (issue && !isHidden) this.error(target, SOUND_CODES.assignment, context + ': ' + issue);
+			else this.checkUnionStore(target, source);
 			return;
 		}
 		// [[key]] = map throws if the map is empty, before it writes key.
@@ -642,6 +655,97 @@ class SoundValidator {
 			const own = array && given && ts.isArrayLiteralExpression(given) && !given.elements.some(ts.isSpreadElement) ? given.elements[index] : undefined;
 			if (value) this.checkWriteTarget(child, value, context, element.objectAssignmentInitializer, own);
 		}
+	}
+	// TypeScript shows i32 | string for the v of an x: { v: i32 } | { v: string } and accepts x.v = 'q'.
+	// Another name can know this record as a { v: i32 }, so the value has to fit each record that x can be.
+	checkUnionStore(target, value) {
+		target = unparen(target);
+		const isElement = ts.isElementAccessExpression(target);
+		if (ts.isInJSFile(target) || !isElement && !ts.isPropertyAccessExpression(target)) return;
+		// The k of r[k] = 'q' can be 'a' or 'b'.
+		const index = isElement && this.checker.getTypeAtLocation(target.argumentExpression), owner = this.types.expression(target.expression);
+		for (const key of index ? new Set((index.isUnion() ? index.types : [index]).map(literalKey)) : [target.name.text]) {
+			const issue = this.unionStoreIssue(owner, key, value, target, target.expression);
+			if (issue) return this.error(target, SOUND_CODES.assignment, 'Store into a union: ' + issue + '. Test which of the types it is before the store');
+		}
+	}
+	// at and record name the store for a report that has to wait for the rest of the program.
+	unionStoreIssue(owner, key, value, at, record) {
+		const arms = item => item.kind === 'union' ? item.items : [item], owners = arms(owner).filter(item => !['null', 'undefined'].includes(item.kind));
+		if (owners.length < 2) return;
+		// The text or number itself does not matter here, only how the program stores it.
+		const kindOf = item => item.kind === 'number' || item.kind === 'native' ? 'number' : item.kind === 'void' ? 'undefined' : item.kind;
+		const isPlain = item => ['number', 'string', 'boolean', 'bigint', 'null', 'undefined'].includes(kindOf(item));
+		const fits = (item, place) => isPlain(item) ? arms(place).some(part => kindOf(part) === kindOf(item)) : !this.types.assignable(item, place);
+		const fieldOf = item => {
+			if (['array', 'tuple'].includes(item.kind) && key !== 'length') return this.types.element(item, item.kind === 'tuple' && key !== undefined ? Number(key) : undefined);
+			const field = key !== undefined && this.types.property(item, key);
+			if (field) return field.optional ? this.types.union([field.write ?? field.value, { kind: 'undefined' }]) : field.write ?? field.value;
+			const element = item.kind === 'object' && item.type && (this.checker.getIndexTypeOfType(item.type, ts.IndexKind.String) ?? this.checker.getIndexTypeOfType(item.type, ts.IndexKind.Number));
+			return element && this.types.type(element, item.substitutions);
+		};
+		// The only texts, numbers or booleans that a part can have.
+		const valuesOf = part => part.literal !== undefined ? [part.literal] : part.members ?? (part.type?.flags & ts.TypeFlags.NumberLiteral ? [part.type.value] : undefined);
+		const places = owners.map(fieldOf);
+		if (!places.every(Boolean)) return;
+		for (const item of arms(value)) {
+			const { inferred, narrowing } = this.types;
+			let refusing = owners.filter((_, i) => !fits(item, places[i]));
+			// if (typeof r.v === 'string') r.v = 'q' has found the { v: string } already.
+			const symbol = refusing.length && key !== undefined && at !== record && this.checker.getPropertyOfType(this.checker.getNonNullableType(this.checker.getTypeAtLocation(record)), key);
+			const possible = symbol && narrowing?.possible(at, this.checker.getTypeOfSymbol(symbol)).map(type => kindOf(this.types.type(type)));
+			if (possible) refusing = refusing.filter(part => arms(fieldOf(part)).some(place => possible.includes(kindOf(place))));
+			if (refusing.length) {
+				const issue = this.types.assignable(item, places[owners.indexOf(refusing[0])]) ?? 'the value does not fit every type';
+				if (!refusing.every(part => inferred.isInferred(part)) || refusing.length === owners.length) return issue;
+				inferred.later({ at, issue, records: refusing, owner: this.checker.getNonNullableType(this.checker.getTypeAtLocation(record)), key,
+					accepts: other => { const place = fieldOf(other); return !!place && fits(item, place); } });
+				continue;
+			}
+			// x.kind = 'b' makes a { kind: 'b' } of each other record, so the fields of a { kind: 'b' } have to agree.
+			// A value that TypeScript does not know can be any of the listed ones, or another one.
+			const listed = places.flatMap(place => arms(place).filter(part => kindOf(part) === kindOf(item)).flatMap(part => valuesOf(part) ?? []));
+			for (const value of listed.length ? valuesOf(item) ?? new Set(kindOf(item) === 'boolean' ? ['true', 'false'] : [...listed, undefined]) : []) {
+				const accepts = place => arms(place).some(part => kindOf(part) === kindOf(item) && (valuesOf(part)?.includes(value) ?? true)), taking = owners.filter((_, i) => accepts(places[i]));
+				for (const [i, other] of owners.entries()) {
+					if (accepts(places[i]) || !taking.length || other.kind !== 'object') continue;
+					const isAlike = (a, b) => arms(a).every(part => fits(part, b)) && arms(b).every(part => fits(part, a));
+					// The record keeps the fields that a { kind: 'b' } does not show.
+					if (!taking.some(part => part.type?.getProperties().every(({ name }) => {
+						const fields = [other, part].map(at => this.types.property(at, name)).map(field => field ? field.optional ? this.types.union([field.value, { kind: 'undefined' }]) : field.value : { kind: 'undefined' });
+						return name === key || isAlike(...fields);
+					}))) return 'another ' + key + ' changes the types of the other fields; make a new record';
+				}
+			}
+		}
+	}
+	// A function that awaits a Promise<T> gets a T. If T were a Promise<i32>, it would get the i32,
+	// because no Promise delivers another Promise. A call can hand on such a T of its own.
+	noteDelivery(promise) {
+		const arms = item => item?.kind === 'union' ? item.items : item ? [item] : [];
+		for (const item of arms(promise)) if (this.types.isPromise(item)) for (const part of arms(item.args[0])) {
+			if (part.kind === 'parameter') this.delivered.add(part.type);
+			else if (this.types.isPromise(part)) return true;
+		}
+		return false;
+	}
+	checkDelivered() {
+		for (const parameter of this.types.delivered) this.delivered.add(parameter);
+		if (!this.delivered.size) return;
+		const uses = [], arms = item => item.kind === 'union' ? item.items.flatMap(arms) : [item];
+		for (const node of this.genericUses) {
+			if (!ts.isExpressionWithTypeArguments(node)) { for (const [parameter, value] of this.types.callBindings(node)) uses.push({ node, parameter, items: arms(value) }); continue; }
+			const parameters = this.types.symbol(node.expression)?.valueDeclaration?.typeParameters ?? [];
+			for (const [index, item] of (node.typeArguments ?? []).entries()) if (parameters[index])
+				uses.push({ node, parameter: this.checker.getTypeAtLocation(parameters[index]), items: arms(this.types.type(this.checker.getTypeFromTypeNode(item))) });
+		}
+		for (let isChanged = true; isChanged;) {
+			isChanged = false;
+			for (const { parameter, items } of uses) if (this.delivered.has(parameter)) for (const item of items)
+				if (item.kind === 'parameter' && !this.delivered.has(item.type)) { this.delivered.add(item.type); isChanged = true; }
+		}
+		for (const { node, parameter, items } of uses) if (this.delivered.has(parameter) && items.some(item => this.types.isPromise(item)))
+			this.error(node, SOUND_CODES.assignment, `${parameter.symbol.name} is a Promise here, but the called code awaits a Promise<${parameter.symbol.name}>, and no Promise delivers another Promise. Await the value first`);
 	}
 	writableType(node) {
 		node=unparen(node);
@@ -687,6 +791,8 @@ class SoundValidator {
 		// setter that receives the result. Check the actual store, including
 		// the result of a compound operation, against the original destination.
 		const target = this.assertedWrites.get(unparen(node.left));
+		if (!ts.isObjectLiteralExpression(node.left) && !ts.isArrayLiteralExpression(node.left))
+			this.checkUnionStore(target ?? node.left, logical || op === ts.SyntaxKind.EqualsToken ? this.types.expression(node.right) : this.typeAt(node));
 		if (target) this.compare(logical || op === ts.SyntaxKind.EqualsToken ? node.right : node,
 			this.writableType(target), node, 'Write through a type assertion');
 		if (logical) {
@@ -806,10 +912,12 @@ class SoundValidator {
 					return this.types.type(result);
 			}
 		}
-		if (!owner.type && ts.isCallExpression(owner.parent)) {
-			const call = owner.parent, index = call.arguments.indexOf(owner), declaration = this.checker.getResolvedSignature(call)?.declaration;
+		if (!owner.type && (ts.isCallExpression(owner.parent) || ts.isNewExpression(owner.parent))) {
+			const call = owner.parent, declaration = this.checker.getResolvedSignature(call)?.declaration, { parameters: slots = [] } = this.checker.getResolvedSignature(call) ?? {};
+			// Every callback of pipe(5, x => x + 1, x => x * 2) after the first one belongs to the rest parameter.
+			const index = Math.min(call.arguments.indexOf(owner), slots.at(-1)?.valueDeclaration?.dotDotDotToken ? slots.length - 1 : Infinity);
 			const parameter = declaration?.parameters.filter(item=>!(ts.isIdentifier(item.name) && item.name.text==='this'))[index];
-			const bindings=this.types.callBindings(call), resolved=this.checker.getResolvedSignature(call)?.parameters[index];
+			const bindings=this.types.callBindings(call), resolved=slots[index];
 			const type = resolved && !this.types.widensResult(call) && ![...bindings.values()].some(value=>this.types.needsEffective(value)) ? this.checker.getTypeOfSymbolAtLocation(resolved,call) : parameter && this.checker.getTypeAtLocation(parameter);
 			// With callbacks.push(() => v), the rest slot is an array
 			// of functions, not the callback itself. Select its declared
@@ -837,6 +945,12 @@ class SoundValidator {
 		const signature = this.checker.getSignatureFromDeclaration(owner);
 		if (!signature) return;
 		let type = this.checker.getReturnTypeOfSignature(signature);
+		// TypeScript shows only number for the 5 of const f: () => i32 | null = () => 5.
+		const place = !owner.type && !owner.asteriskToken && (ts.isArrowFunction(owner) || ts.isFunctionExpression(owner)) && !ts.isInJSFile(owner) && this.checker.getContextualType(owner);
+		const calls = place ? this.checker.getNonNullableType(place).getCallSignatures() : [];
+		const holdsNumbers = (type, depth = 0) => depth < 4 && this.types.parts(type).some(part => this.types.nativeKind(part) || this.checker.isArrayType(part) && holdsNumbers(this.checker.getTypeArguments(part)[0], depth + 1) ||
+			!part.isClassOrInterface() && !!(part.objectFlags & ts.ObjectFlags.Anonymous) && part.getProperties().some(field => holdsNumbers(this.checker.getTypeOfSymbol(field), depth + 1)));
+		if (calls.length === 1 && !calls[0].typeParameters && holdsNumbers(this.checker.getReturnTypeOfSignature(calls[0]))) type = this.checker.getReturnTypeOfSignature(calls[0]);
 		if (hasModifier(owner, ts.SyntaxKind.AsyncKeyword)) type = this.checker.getPromisedTypeOfPromise(type) ?? type;
 		if (owner.asteriskToken && type.objectFlags & ts.ObjectFlags.Reference) type = this.checker.getTypeArguments(type)[1] ?? type;
 		return this.types.type(type);
@@ -992,16 +1106,35 @@ class SoundValidator {
 					const destination = this.types.property(target, property.name, argument), value = this.types.property(source, property.name, argument);
 					if (!destination && !target.fresh) this.error(argument, SOUND_CODES.assignment, 'Object.assign may not change an aliased object shape; construct a fresh object');
 					else if (destination?.readonly) this.error(argument, SOUND_CODES.assignment, 'Object.assign cannot write readonly field ' + property.name);
-					else if (destination && value) { const issue = this.types.assignable(value.value, destination.value); if (issue) this.error(argument, SOUND_CODES.assignment, 'Object.assign ' + property.name + ': ' + issue); }
+					else if (destination && value) { const issue = this.types.assignable(value.value, destination.value) ?? this.unionStoreIssue(target, property.name, value.value, argument, copies[0]); if (issue) this.error(argument, SOUND_CODES.assignment, 'Object.assign ' + property.name + ': ' + issue); }
 				}
 			}
 		}
 		if (!signature) return;
 		// The generic Function.call/apply signature can reflect the caller's
 		// tuple. Also check actual callee contracts, including the receiver.
-		for (const { value, formal, type } of this.options.machineReport?.indirectArguments?.get(node) ?? []) {
-			const target = this.types.parameterType(this.types.type(type), formal);
-			this.compare(value, target, value, 'Indirect argument');
+		const indirect = this.options.machineReport?.indirectArguments?.get(node) ?? [], given = new Map();
+		if (indirect.isPartial) this.error(node, SOUND_CODES.unsupported, 'A generic function needs each argument by itself in call() or apply(). Call it directly');
+		if (indirect.isGeneric) for (const { value, type } of indirect) this.types.infer(type, this.types.expression(value), given);
+		for (const { value, formal, type } of indirect) {
+			const target = this.types.parameterType(this.types.type(type, given), formal);
+			if (indirect.isGeneric && this.types.assignable(this.types.expression(value), target)) this.error(value, SOUND_CODES.assignment, 'A generic function cannot prove this argument in call() or apply(). Call it directly');
+			else {
+				// TypeScript does not show the parameter to a callback in call(), so its new numbers have no type.
+				const issue = isFunction(unparen(value)) && !unparen(value).type && this.types.assignable(this.types.expression(value), target);
+				if (issue) this.error(value, SOUND_CODES.assignment, 'Write the result type of this callback in call() or apply(), or call the function directly: ' + issue);
+				else this.compare(value, target, value, 'Indirect argument');
+			}
+		}
+		// f.apply(undefined, list) and f.call(undefined, ...list) hand on each element of the list.
+		for (const { list, start } of indirect.lists ?? []) {
+			const source = this.types.expression(list), isTuple = source.kind === 'tuple';
+			const items = isTuple ? source.items : indirect.places.slice(start).concat(indirect.rest ?? []).map(() => this.types.element(source));
+			for (const [i, item] of items.entries()) {
+				const place = indirect.places[start + i] ?? indirect.rest;
+				const issue = place && item && this.types.assignable(item, this.types.parameterType(this.types.type(place.type), place.formal));
+				if (issue) { this.error(list, SOUND_CODES.assignment, 'Indirect argument: ' + issue); break; }
+			}
 		}
 		// Exact SDK Math and console calls have already checked each scalar.
 		// Their editor-only tuple constraints cannot express machine promotion.
@@ -1178,6 +1311,14 @@ class SoundValidator {
 	checkClass(node) {
 		const base = node.heritageClauses?.find(clause => clause.token === ts.SyntaxKind.ExtendsKeyword)?.types[0];
 		if (base) {
+			// The runtime makes an Error, list or Map itself, so no constructor of a class can add to it.
+			const builtin = this.checker.getSymbolAtLocation(unparen(base.expression)), trusted = this.types.trustedIntrinsics;
+			const owned = new Set([...trusted.keys()].filter(item => item.name === 'Error').flatMap(item => item.declarations ?? []).map(item => item.getSourceFile()));
+			if (builtin?.declarations?.some(item => ts.isVariableDeclaration(item) && owned.has(item.getSourceFile()))) {
+				const isError = builtin.name === 'Error';
+				this.error(base, SOUND_CODES.unsupported, `A class cannot extend the built-in ${builtin.name}. ${isError ? 'Give the class its own name and message fields. A throw accepts it' : `Keep the ${builtin.name} in a field of the class`}`);
+				return;
+			}
 			const checkField = field => {
 				const key = ts.isComputedPropertyName(field.name) ? this.checker.getTypeAtLocation(field.name.expression) : nameOf(field.name);
 				const parent = this.checker.getTypeAtLocation(hasModifier(field, ts.SyntaxKind.StaticKeyword) ? base.expression : base);
