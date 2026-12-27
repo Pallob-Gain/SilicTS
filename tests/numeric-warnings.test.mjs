@@ -83,6 +83,23 @@ test('known values report the converted or wrapped result', () => {
 	assert.match(r.diagnostics[2].messageText, /10000000000 becomes 1410065408/);
 });
 
+test('the default of a pattern warns like any other stored value', () => {
+	const lost = [
+		'function f(r:{x?:i32}):i32 {const {x=0.5}=r;return x;}',
+		'function f({x=0.5}:{x?:i32}):i32 {return x;}',
+		'const f=({x=0.5}:{x?:i32}):i32=>x;',
+		'function f(l:i32[]):i32 {const [x=0.5]=l;return x;}',
+		'function f(r:{x?:i32}):i32 {let x:i32=1;({x=0.5}=r);return x;}',
+		'function f(l:{x?:i32}[]) {for(const {x=0.5} of l)f([{x}]);}',
+		'function f(r:{o?:{x?:i32}}):i32 {const {o:{x=0.5}={}}=r;return x;}',
+		'function f(on:boolean,w:i32):i32 {const {o={x:0.5}}=on?{o:{x:w}}:{};return o.x;}',
+	];
+	for (const source of lost) assert.deepEqual(diagnostics(source), [[98106, '0.5']], source);
+	assert.deepEqual(diagnostics('function f(r:{x?:u8}):u8 {const {x=600}=r;return x;}'), [[98102, '600']]);
+	for (const source of ['function f(r:{x?:f32}):f32 {const {x=0.5}=r;return x;}', 'function f({x=5}:{x?:i32}):i32 {return x;}',
+		'function f(r:{x?:i32},w:f32):i32 {const {x=i32.trunc(w)}=r;return x;}']) assert.deepEqual(diagnostics(source), [], source);
+});
+
 test('search compares the original key and JavaScript sources keep their ECMAScript semantics', () => {
 	assert.deepEqual(diagnostics('function f(a:u8[]){a.includes(0.5);a.indexOf(300);a.includes(200);}'), [[98120, '0.5'], [98120, '300']]);
 	for (const file of ['main.js', 'main.cjs', 'main.mjs']) {

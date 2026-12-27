@@ -224,6 +224,42 @@ const direct = [
 	['add(...new Store().halves());', '1 0.25 3 1.5'],
 ];
 
+// n selects the first record (5), the second record (2) or the default (1).
+test('the default of a pattern stores the types that its readers expect', async t => {
+	const setup = `const src: { v: f32 } = { v: 0.25 }, small: f32 = 1.5, wide: f64 = 2.5, big: i64 = 5000000000, half = 0.5; let level: f32 = 3.5;
+		function get(): f32 { return 1.25; }
+		function twice(v: f64): string { return '' + v * 2; }`;
+	const bodies = [
+		['const { o = { x: 7 } } = n > 3 ? { o: { x: 0.5 } } : {}; return twice(o.x) + o.x / 2;', '10.25 143.5 143.5'],
+		['const { o = { x: 7 } } = n > 3 ? { o: { x: half } } : {}; return twice(o.x);', '1 14 14'],
+		['const { o = { x: 7 } } = n > 3 ? { o: { x: small } } : {}; return twice(o.x);', '3 14 14'],
+		['const { o = { x: 7 } } = n > 3 ? { o: { x: wide } } : {}; return twice(o.x);', '5 14 14'],
+		['const { o = { x: 7 } } = n > 3 ? { o: { x: big } } : {}; return twice(o.x);', '10000000000 14 14'],
+		['const { o = { x: 7 } } = n > 3 ? { o: { x: get() } } : {}; return twice(o.x);', '2.5 14 14'],
+		['const { o = { x: 7 } } = n > 3 ? { o: { x: src.v } } : {}; return twice(o.x);', '0.5 14 14'],
+		['const { o = { x: 7 } } = n > 3 ? { o: { x: small * 2 } } : {}; return twice(o.x);', '6 14 14'],
+		['const { o = { x: 7 } } = n > 3 ? { o: { x: small } } : { o: { x: 3 } }; return twice(o.x);', '3 6 6'],
+		['const { o = { x: 7 } } = n > 3 ? { o: { x: small } } : { o: { x: small * 2 } }; return twice(o.x);', '3 6 6'],
+		['const { o = { x: 7 } } = n > 3 ? { o: { x: small } } : n > 1 ? { o: { x: 3 } } : {}; return twice(o.x);', '3 6 14'],
+		['const x = 0.5, { o = { x: 7 } } = n > 3 ? { o: { x } } : {}; return twice(o.x);', '1 14 14'],
+		['const x: f32 = 0.5, { o = { x: 7 } } = n > 3 ? { o: { x } } : { o: { x: 3 } }; return twice(o.x);', '1 6 6'],
+		['const x: i64 = 5000000000, { o = { x: 7 } } = n > 3 ? { o: { x } } : { o: { x: 3 } }; return twice(o.x);', '10000000000 6 6'],
+		['const x: f32 = 0.5, { o = { x: 7 } } = n > 3 ? { o: { x } } : {}; return twice(o.x);', '1 14 14'],
+		['const { o: { x } = { x: 7 } } = n > 3 ? { o: { x: small } } : {}; return twice(x);', '3 14 14'],
+		["const { o = { x: 7, s: 'd' } } = n > 3 ? { o: { x: small, s: 'a' } } : {}; return twice(o.x) + o.s;", '3a 14d 14d'],
+		['const { o = { x: 7, y: 8 } } = n > 3 ? { o: { x: small, y: big } } : {}; return twice(o.x) + twice(o.y);', '310000000000 1416 1416'],
+		['const { o = { p: { x: 7 } } } = n > 3 ? { o: { p: { x: 0.5 } } } : {}; return twice(o.p.x);', '1 14 14'],
+		['const { o = { y: 0.5 } } = n > 3 ? { o: { y: 7 } } : n > 1 ? { o: { y: level } } : {}; return twice(o.y);', '14 7 1'],
+		['const { o = { x: src.v, y: 0.5 } } = n > 3 ? { o: { x: level, y: 7 } } : n > 1 ? { o: { x: wide + 1, y: level } } : {}; return twice(o.x) + twice(o.y);', '714 77 0.51'],
+		["const { o = { kind: 'a', v: 0.5 } } = n > 3 ? { o: { kind: 'a', v: 7 } } : n > 1 ? { o: { kind: 'b', v: level } } : {}; return o.kind + twice(o.v);", 'a14 b7 a1'],
+	];
+	const functions = bodies.map(([body], i) => `function f${i}(n: i32): string { ${body} }\nconsole.log([5, 2, 1].map(n => f${i}(n)).join(' '));`);
+	const later = bodies.map(([body], i) => `async function g${i}(n: i32): Promise<string> { ${body.replace('return', 'await n; return')} }`);
+	const calls = bodies.map((_, i) => `console.log(await g${i}(5) + ' ' + await g${i}(2) + ' ' + await g${i}(1));`);
+	await compareTyped(t, `${setup}\n${functions.join('\n')}`, bodies.map(([, text]) => text), () => {});
+	await compare(t, `${setup}\n${later.join('\n')}\nasync function main() { ${calls.join('\n')} }\nmain();`, bodies.map(([, text]) => text), () => {});
+});
+
 test('a new nested literal keeps one storage type for each slot, wherever it is read', t => compareTyped(t, `
 	type Row = { a: f64[], b: { c: f64 } };
 	function second<T>(list: T[]): T { return list[1]!; }

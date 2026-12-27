@@ -1008,11 +1008,32 @@ export function machineExpressions(validator, declarations, options) {
 			const type = checker.getNonNullableType(typeAt(value));
 			return numeric(type) || type.isUnion() && type.types.some(numeric) ? literalSlot(value) ?? (slotField(value) === decl ? expression(value) : undefined) : undefined;
 		}
-		return joinedSlot(decl) ?? (ts.isShorthandPropertyAssignment(decl) ?
+		return joinedSlot(decl) ?? placedSlot(decl) ?? (ts.isShorthandPropertyAssignment(decl) ?
 			binding(checker.getShorthandAssignmentValueSymbol(decl)?.valueDeclaration) : expression(value));
+	}
+	// The w: i64 of const { o = { x: 7 } } = on ? { o: { x: w } } : {} gives its own type to the 7.
+	// Beside an { o: { x: 3 } } in the other arm, TypeScript shows only number for all of them.
+	function keepsOwn(node) {
+		if (ts.isJsxExpression(node) || js(node) || contextOf(node.parent)) return false;
+		const kindOf = field => (type => numeric(type) ? undefined : annotated(type))(typeAt(field.initializer ?? field.name));
+		const place = kindOf(node) && joinedPlace(node);
+		if (!place) return !!kindOf(node);
+		// All fields at one path share the answer. A list can hold hundreds of records.
+		const known = ownKinds.get(place.key) ?? ownKinds.set(place.key, new Map()).get(place.key), path = JSON.stringify(place.path);
+		if (!known.has(path)) known.set(path, new Set(joinedFields(node).map(kindOf)).size === 1);
+		return known.get(path);
+	}
+	// The type that the place of a new field gives to its number. Each reader of the field needs the same type.
+	function placedSlot(node) {
+		if (!ts.isShorthandPropertyAssignment(node)) return keepsOwn(node) ? undefined : literalSlot(node.expression ?? node.initializer);
+		// The place of { x } converts a number without a machine type, as in const x = 0.5.
+		const type = checker.getNonNullableType(typeAt(node.name)), isTyped = !js(node) && !contextOf(node.parent) && !!annotated(type);
+		return numeric(type) || isTyped && !keepsOwn(node) ? literalSlot(node.name) : undefined;
 	}
 	// The records of [{ n: 1 }, { n: 0.5 }] store both numbers as an f32, but each reader finds only the first n.
 	function joinedSlot(decl) {
+		// const { o = { x: 7 } } = on ? { o: { x: 0.5 } } : {} gives the x of the default to the 0.5.
+		if (contextOf(decl.initializer ?? decl.name)) return;
 		const { path, key, values } = joinedPlace(decl) ?? {};
 		if (!values) return;
 		if (!slotTables.has(key)) {
@@ -1058,7 +1079,7 @@ export function machineExpressions(validator, declarations, options) {
 		if (!isJoined && values.length < 2 || path.includes(undefined)) return;
 		return { path, key: fn ?? at, values };
 	}
-	const slotTables = new Map();
+	const slotTables = new Map(), ownKinds = new Map();
 	// The type of each number slot that several new values share.
 	function slotTable(values) {
 		const widths = new Map(), sources = [];
@@ -1116,6 +1137,8 @@ export function machineExpressions(validator, declarations, options) {
 	function inferredBinding(decl) {
 		// The context of a literal converts its fields.
 		if ((ts.isShorthandPropertyAssignment(decl) || ts.isPropertyAssignment(decl)) && contextOf(decl.parent)) return literalMember(decl);
+		const placed = (ts.isShorthandPropertyAssignment(decl) || ts.isPropertyAssignment(decl)) && !js(decl) && placedSlot(decl);
+		if (placed) return placed;
 		if (ts.isShorthandPropertyAssignment(decl)) {
 			// A shorthand snapshots its source binding. TS widens the
 			// property to number even when the binding has a known width.
@@ -1471,7 +1494,7 @@ export function machineExpressions(validator, declarations, options) {
 		if (width || !ts.isPropertyAssignment(parent) && !ts.isShorthandPropertyAssignment(parent)) return width ?? tupleSlot(type);
 		const field = slotField(value);
 		// The a of { /** @type {1 | 5} */ a: 5 } in a script is a plain number. The place of Thread.spawn(() => ({ real: 7.0 })) comes from the value itself.
-		return field === parent ? undefined : !field ? js(value) && !isTypedPlace(parent.parent) ? undefined : literalKind(type) : ts.isFunctionLike(field) ? undefined : declared(field) ?? (js(value) ? undefined : literalKind(type));
+		return field === parent ? undefined : !field ? js(value) && !isTypedPlace(parent.parent) ? undefined : armSlot(value) ?? literalKind(type) : ts.isFunctionLike(field) ? undefined : declared(field) ?? (js(value) ? undefined : literalKind(type));
 	}
 	// A script gives { kind: 'set', level: 5 } or { a: 5 } to a function or a field of a typed module.
 	function isTypedPlace(node) {
@@ -1481,6 +1504,14 @@ export function machineExpressions(validator, declarations, options) {
 		return !!parent.arguments?.includes(node) && isTypedOwner(checker.getResolvedSignature(parent)?.declaration);
 	}
 	function isTypedOwner(declaration) { return !!declaration && !js(declaration) && !builtins?.isOwnedSource(declaration.getSourceFile()); }
+	// The y of a default for { x: f32, y: number } | { x: number, y: f32 } takes the type that both records store.
+	function armSlot({ parent }) {
+		const owner = js(parent) ? undefined : contextOf(parent.parent), key = patternKey(parent.name);
+		const fields = owner && key !== undefined ? objectParts(checker.getNonNullableType(owner)).map(type => checker.getPropertyOfType(type, key)?.valueDeclaration) : [];
+		if (fields.length < 2 || !fields.every(field => field && (ts.isPropertyAssignment(field) || ts.isShorthandPropertyAssignment(field)) && !contextOf(field.parent))) return;
+		const [kind, ...others] = fields.map(binding);
+		return others.every(item => item === kind) ? kind : undefined;
+	}
 	function slotField({ parent }) {
 		const owner = contextOf(parent.parent), key = patternKey(parent.name);
 		// The on of { kind: 'set', on: 0 | 1 } | { kind: 'get' }, and the one of a Msg that an async function returns.
@@ -3852,10 +3883,9 @@ export function machineExpressions(validator, declarations, options) {
 		if (ts.isPropertyAssignment(node) && !patternTargets.has(node.parent) && !patternLiterals.has(node.parent) ||
 			ts.isJsxExpression(node) && ts.isJsxAttribute(node.parent) && node.expression) {
 			const value = ts.isJsxExpression(node) ? node.expression : node.initializer;
-			convert(value, bindings.get(node) ?? literalSlot(value));
+			convert(value, bindings.get(node) ?? placedSlot(node));
 		}
-		if (ts.isShorthandPropertyAssignment(node) && !patternTargets.has(node.parent) && !patternLiterals.has(node.parent) &&
-			numeric(checker.getNonNullableType(typeAt(node.name)))) convert(node.name, literalSlot(node.name));
+		if (ts.isShorthandPropertyAssignment(node) && !patternTargets.has(node.parent) && !patternLiterals.has(node.parent)) convert(node.name, placedSlot(node));
 		if (ts.isArrayLiteralExpression(node)) arrayElement(node);
 		// A case compares like ===. A literal takes the width of the other side.
 		if (ts.isSwitchStatement(node)) {

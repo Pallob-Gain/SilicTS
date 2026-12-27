@@ -130,7 +130,12 @@ None of these blocks a stage. Each is a task of its own.
   allow a missing key. Declare the values as `i32 | undefined`, test with `in`, or use a
   Map. A hint of the compiler for this form would help.
 - **Compile time.** A long chain of records or functions needs more rounds of the inference than
-  other programs of the same size. The number of rounds has a limit (`ROUNDS`).
+  other programs of the same size. The number of rounds has a limit (`ROUNDS`), which some
+  chains reach after about 64 links. Give one record in the middle a written type.
+- **Copied functions.** A record that gets its function out of a list, Map, tuple or generic
+  class is not compared with the function. Neither is a later store such as
+  `b.show = menu.show` or a class field `show = menu.show`. If the types differ, the program stops with "typed violation". So
+  does a helper that stores a `null` that the function does not know.
 - **Fixed numbers.** These forms are errors. `Promise<1 | 3>` beside a Promise of another
   number type, `Promise.resolve(5)` for a `Promise<0.5 | 5>` (write an async function), a
   calculation such as `r.m = (r.m + 1) as Mode` for a field of an enumeration, a value of a

@@ -1043,7 +1043,7 @@ The first version of the measuring program printed its results while later loops
 The console then took part of the time of the awaited rows. The program now waits after
 each result.
 
-**Reviews.** Thirty-nine review rounds checked the code, most of them with their own
+**Reviews.** Forty review rounds checked the code, most of them with their own
 random programs. Each of the last rounds reported between 5 and 63 points, and an outside
 review the five below. About half of the points in the largest rounds were older than this
 change. All points are fixed or are now a clear source error,
@@ -1379,6 +1379,18 @@ The random programs of these reviews also found faults that have nothing to do w
   every function that surely reaches it reads a field that has another storage or is
   missing. A field that the function only reads may hold fewer values, such as an `i32` for
   an `i32 | null`. Two records of different parts of a program can use the same names.
+- A record can hold such a function without a use for it, as in
+  `const traits = { text: lamp.text }`. It is refused only if the program calls or copies
+  the function there. The check follows records through lists, callbacks, rest parameters,
+  iterables and results with an inferred type.
+- `{ ...lamp, level: 4 }` stores the 4 as the `f32` that the functions of `lamp` read. The
+  same holds for the copy in `box({ ...lamp, level: 4 })`, `Promise.resolve({ ...lamp, level: 4 })`
+  and `new Set([{ ...lamp, level: 4 }])`.
+- A fallback such as `rows.find(isHot) ?? { temp: 7.5, hum: 0.5 }` after a `map` and
+  `sum += app(count, x => x * 2)` were errors, because their number types stayed open. A
+  call such as `job.next() * 2` stopped the program if `job` can be one of two record types.
+  A function that returns `on ? a : b` for records with an `f32` and an `f64` stopped it as
+  well. That is an error now.
 - A new number could take its type before the record beside it had its own. In
   `const now = { level: list[1].level }` with `list = [{ level: 1 }, { level: 0.5 }]`, the
   copy then stored an `i32` and lost the fraction without a message. Many forms of this
@@ -1386,7 +1398,16 @@ The random programs of these reviews also found faults that have nothing to do w
   `filter` or a spread, a function result, and a record in a Map. Every reader of a shared
   slot now asks for the type of the slot (`joinedSlot`). An inferred type also remembers
   the numbers that it has read, and the compiler finds it again if one of them gets
-  another type later (`outdatedValues`).
+  another type later (`outdatedValues`). A generic call does this only for the numbers that
+  it reads. In 172 test programs the inference needs 218 rounds instead of 454, and a chain
+  of 40 calls of `map` compiles.
+- `const { o = { x: 7 } } = on ? { o: { x: w } } : {}` stopped the program for a `w` of the
+  type `f32`, `i64` or `u8`, also for `{ o: { x } }` and `{ o: { x: w * 2 } }`. The new field
+  and its readers now ask the same function for the number type (`placedSlot`). In 2,400
+  random programs of this form none stops any more. 177 of them stopped with the version of
+  2026-12-23.
+- A fraction in the default of a pattern could get lost without a message, as in
+  `function f({ x = 0.5 }: { x?: i32 })`. It now gives the usual warning.
 - `m.get('x') ?? { n: 5000000000, run }` is an error now if the records of `m` hold an
   `i32` in `n`. The version of 2026-12-23 accepted it and kept two number types in one
   place.

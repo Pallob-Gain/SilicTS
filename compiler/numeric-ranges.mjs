@@ -563,9 +563,18 @@ export function analyzeNumericRanges(sourceFile, options) {
 		if (!flow) return [new Map(), new Map()];
 		return [guard(node, new Map(env), true), guard(node, env, false)];
 	}
+	// const { x = 0.5 } = row can lose a fraction like const x = 0.5. The default may not run, so it gets no facts.
+	function defaults(name) {
+		if (ts.isIdentifier(name)) return;
+		for (const element of name.elements) if (ts.isBindingElement(element)) {
+			evaluate(element.initializer, new Map());
+			defaults(element.name);
+		}
+	}
 	function declare(list, env) {
 		for (const decl of list.declarations) {
 			const fact = evaluate(decl.initializer, env);
+			defaults(decl.name);
 			const value = cast(fact, kind(decl.name), pointer);
 			const stored = write(env, decl.name, value, decl.initializer);
 			if (stored && ts.isIdentifier(decl.name)) {
@@ -720,7 +729,10 @@ export function analyzeNumericRanges(sourceFile, options) {
 		const body = owner === sourceFile ? sourceFile : owner.body;
 		function visit() {
 			const env = new Map();
-			if (owner.parameters) for (const parameter of owner.parameters) evaluate(parameter.initializer, new Map());
+			if (owner.parameters) for (const parameter of owner.parameters) {
+				evaluate(parameter.initializer, new Map());
+				defaults(parameter.name);
+			}
 			if (ts.isSourceFile(body) || ts.isBlock(body)) statement(body, env, jumps());
 			else evaluate(body, env);
 		}
