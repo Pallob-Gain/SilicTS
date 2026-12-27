@@ -272,7 +272,7 @@ export function freshWidths(value, widths, tools, path = []) {
 	if (checker.isTypeAssignableTo(type, checker.getNumberType())) {
 		const width = (path.length || tools.mixed) && term(value);
 		if (width) add(path, width), tools.leaf?.(JSON.stringify(path), given);
-		if (typeof width === 'string') tools.numbers?.push(value);
+		if (typeof width === 'string') tools.numbers?.push({ node: given, key: JSON.stringify(path), width });
 		tools.note?.(JSON.stringify(path), value);
 	}
 	else if (type.flags & (ts.TypeFlags.Object | ts.TypeFlags.Union)) {
@@ -386,6 +386,7 @@ function assertType(node, type) {
 // The types of a chain such as v.map(...).map(...) settle one link in each
 // round. The limit ends a chain whose types would grow in every round.
 const ROUNDS = 64;
+const RETRIES = 4;
 
 export function withNumericConstructors(program, check) {
 	const projections = new Map(), failed = new Set();
@@ -394,7 +395,7 @@ export function withNumericConstructors(program, check) {
 		return failed.has(node) || previous?.argumentsText === argumentsText &&
 			[...names ?? []].every(([name, decl]) => previous.names?.get(name) === decl);
 	};
-	const rounds = { isSettled, hasProjection: node => projections.has(node) };
+	const rounds = { isSettled, projections, hasProjection: node => projections.has(node) };
 	const discover = checker => {
 		const pending = new Map(), result = check(checker, pending, rounds);
 		for (const [node, projection] of pending) if (isSettled(node, projection)) pending.delete(node);
@@ -408,9 +409,11 @@ export function withNumericConstructors(program, check) {
 		}
 	};
 	let { result, pending } = discover(program.getTypeChecker());
+	// const lamp = { level: now.level } can take an i32 before now has its type. Such a value gets its type again.
+	const retries = new Map(), outdated = () => pending.size ? [] : (result.outdated ?? []).filter(node => (retries.get(node) ?? 0) < RETRIES);
 	// Each round finds new sites, e.g. new Box(previous.read()), or the exact
 	// type of a site whose input had no projection in the round before.
-	for (let round = 0; pending.size; round++) {
+	for (let round = 0, again = outdated(); pending.size || again.length; round++, again = outdated()) {
 		if (round === ROUNDS) {
 			// The program has an error now. The links behind this one would
 			// need a round each and add only more errors.
@@ -418,6 +421,10 @@ export function withNumericConstructors(program, check) {
 			break;
 		}
 		restore();
+		for (const node of again) {
+			projections.delete(node);
+			retries.set(node, (retries.get(node) ?? 0) + 1);
+		}
 		for (const [node, projection] of pending) projections.set(node, projection);
 		// Never accept a circular assumption or a change of overload. The other
 		// sites keep their types.

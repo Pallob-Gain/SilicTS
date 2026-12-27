@@ -6,10 +6,16 @@ const isWrapper = node => ts.isParenthesizedExpression(node) || ts.isNonNullExpr
 const unwrap = node => { while (isWrapper(node)) node = node.expression; return node; };
 const textOf = node => node && (ts.isIdentifier(node) || ts.isPrivateIdentifier(node) || ts.isStringLiteralLike(node) || ts.isNumericLiteral(node)) ? node.text : undefined;
 const parts = type => type.isUnion() ? type.types : [type];
+// this.v = 2, this.v++ and [this.v] = l change the field.
+const isChange = node => { while (isWrapper(node.parent)) node = node.parent; return ts.isAssignmentTarget(node) || ts.isDeleteExpression(node.parent); };
+// { v: 1 } has another type in const a, but it still belongs to the same literal.
+const hostOf = type => type.symbol ?? type;
 const isKey = node => ts.isStringLiteralLike(node) || ts.isNumericLiteral(node);
 // Inside of a generic function a T, a T['show'] or a NonNullable<T> can be a function.
 const openTypes = ts.TypeFlags.TypeParameter | ts.TypeFlags.IndexedAccess | ts.TypeFlags.Conditional | ts.TypeFlags.Substitution | ts.TypeFlags.Any;
 const isVariable = type => !!(type.flags & openTypes) || type.isIntersection() && type.types.some(isVariable);
+// These say nothing about the values of a field.
+const isUnknown = value => value.kind === 'union' ? value.items.some(isUnknown) : ['parameter', 'unresolved', 'pending', 'any', 'unknown'].includes(value.kind);
 const logicalStores = new Set([Kind.QuestionQuestionEqualsToken, Kind.BarBarEqualsToken, Kind.AmpersandAmpersandEqualsToken]);
 // Nothing keeps the function that these test, call or drop.
 const isUsedHere = parent => [ts.isExpressionStatement, ts.isIfStatement, ts.isIterationStatement, ts.isPrefixUnaryExpression, ts.isTypeOfExpression, ts.isVoidExpression, ts.isSwitchStatement, ts.isCaseClause, ts.isPropertyAccessExpression, ts.isElementAccessExpression, ts.isTemplateSpan, ts.isBinaryExpression].some(test => test(parent, false));
@@ -25,6 +31,7 @@ export class SharedFunctions {
 	#all;
 	#index;
 	#open;
+	#edges;
 	#used = new Map();
 	constructor(types) { this.types = types; this.checker = types.checker; }
 	/** The functions that this expression can hand on. */
@@ -62,40 +69,97 @@ export class SharedFunctions {
 		if (!record || ts.isSpreadElement(record) || !ts.isPropertyAccessExpression(callee) || !['call', 'apply'].includes(callee.name.text)) return;
 		const own = this.only(callee.expression), functions = own ? [this.of(own.node)].filter(Boolean) : this.at(callee.expression);
 		if (!functions.length) return;
-		const source = unwrap(callee.expression), given = this.types.expression(record), known = new Set(['existing record']);
-		const slotOf = (type, name) => { const field = type.kind === 'object' && this.types.property(type, name); return field ? field.optional ? this.types.union([field.value, { kind: 'undefined' }]) : field.value : { kind: 'undefined' }; };
-		const fits = (type, target) => !!target && !this.types.assignable(type, target, known);
+		const source = unwrap(callee.expression), given = this.types.expression(record);
+		const slotOf = (type, name) => { const field = type.kind === 'object' && this.types.property(type, name); return field ? this.#optional(field) : { kind: 'undefined' }; };
+		const fits = (type, target) => !!target && !this.types.assignable(type, target, new Set(['existing record']));
 		// a.show.call(b) is safe for each b that has the types of a.
 		if (given.kind !== 'object') return;
 		// Only the class itself has a #reading. The f.call(this) of a decorator gets the class that the method belongs to.
-		const misfits = functions.map(fn => (own || fn.nodes.has(callee.expression)) && [...this.reads(fn, !!own)].filter(([name, types]) => !name.startsWith('#') && types.every(Boolean)).find(([name, types]) => {
-			const slot = slotOf(given, name);
-			return !types.every(type => fits(slot, type)) && !(ts.isPropertyAccessExpression(source) && fits(slot, slotOf(this.types.expression(source.expression), name)));
-		}));
-		return misfits.every(Boolean) ? misfits[0][0] : undefined;
+		const misfits = functions.map(fn => own || fn.nodes.has(callee.expression) ? this.match(fn, (name, field) => {
+			const { type } = field, slot = slotOf(given, name);
+			return name.startsWith('#') || !type || this.accepts(field, slot) || ts.isPropertyAccessExpression(source) && fits(slot, slotOf(this.types.expression(source.expression), name));
+		}, { isOnly: !!own }).misfit : undefined);
+		return misfits.every(Boolean) ? misfits[0] : undefined;
+	}
+	#optional(field) { return field.optional ? this.types.union([field.value, { kind: 'undefined' }]) : field.value; }
+	/** Whether a function can use a field that stores the values of this type. Its this.v = null needs a place for the null. */
+	accepts({ type, values = [] }, slot) {
+		const isNumber = part => part.kind === 'number' || part.kind === 'native', arms = value => value.kind === 'union' ? value.items : [value];
+		return this.canRead(slot, type) && values.every(node => {
+			const others = arms(this.types.expression(node)).filter(part => !isNumber(part));
+			return !others.length || this.canRead(this.types.union(others), slot);
+		});
+	}
+	/** Whether a function that reads a field as this type can read each value of the other one. An unknown type proves nothing. */
+	canRead(from, type) {
+		if (isUnknown(from) || isUnknown(type) || from.type && this.#isOpenType(from.type)) return true;
+		const arms = value => value.kind === 'union' ? value.items : [value], isNumber = part => part.kind === 'number' || part.kind === 'native';
+		// The function reads the storage of a number. It can also find another text or enumeration member than its type shows.
+		const plain = value => {
+			const numbers = arms(value).filter(isNumber), others = arms(value).filter(part => !isNumber(part)).map(part => ['string', 'boolean'].includes(part.kind) ? { kind: part.kind } : part);
+			const open = numbers.filter(part => part.kind === 'number' && part.literal !== undefined), storage = open.length && (this.types.literalStorage(value) ?? open.find(part => part.storage)?.storage);
+			return { names: open.length && !storage ? undefined : new Set(numbers.map(part => part.kind === 'native' ? part.name : open.includes(part) ? storage : 'f64')), others };
+		};
+		const [given, known] = [from, type].map(plain);
+		if (given.names && known.names && [...given.names].some(name => !known.names.has(name))) return false;
+		return given.others.every(part => !this.types.assignable(part, known.others.length ? this.types.union(known.others) : { kind: 'never' }, new Set(['existing record'])));
 	}
 	/** What the program does with this function, if it reads its this. */
 	of(node) { return this.#functions().find(fn => fn.node === node); }
 	/** Whether another record can get this function. */
 	isShared(fn) { return fn.isShared ||= fn.isOpen || this.#indexed().copies.some(node => this.#holds(node, fn)); }
-	/** The fields that a function reads through its this, with the types that it knows. A field without a known type has none. */
-	reads(fn, isOnly = false) {
-		const key = isOnly ? 'ownReads' : 'reads';
-		if (fn[key]) return fn[key];
-		const reads = fn[key] = new Map(), isGeneric = !isOnly && !!ts.findAncestor(fn.node, node => node.typeParameters?.length);
-		const add = (owner, name) => {
-			const field = this.types.property(this.types.type(owner), name), symbol = this.checker.getPropertyOfType(owner, name);
-			const isKnown = field && symbol && !(isGeneric && this.#isOpenType(this.checker.getTypeOfSymbol(symbol)));
-			reads.set(name, [...reads.get(name) ?? [], isKnown ? field.optional ? this.types.union([field.value, { kind: 'undefined' }]) : field.value : undefined]);
-		};
-		for (const node of fn.places) {
-			const owner = this.checker.getTypeAtLocation(node), name = ts.isPropertyAccessExpression(node.parent) ? node.parent.name.text : undefined;
-			if (name !== undefined) add(owner, name);
-			// self() { return this; } can read each field, also one that a dictionary does not name.
-			else if (!(owner.flags & ts.TypeFlags.Object) || this.checker.getIndexInfosOfType(owner).length) reads.isOpen = true;
-			else for (const field of owner.getProperties()) add(owner, field.name);
+	/**
+	 * Compare a function with the fields of a record. The this of a function can be one of several records, and
+	 * the test has to accept each field that it reads in one of them. A type is missing if nobody knows it.
+	 * The result names these fields, or one that does not fit.
+	 */
+	match(fn, test, { isOnly = false, names } = {}) {
+		let best;
+		for (const { owner, fields, isOpen } of this.#views(fn)) {
+			const found = isOpen && names ? [...names].map(name => [name, { isChanged: true }]) : [...fields.keys()].map(name => [name, this.#known(fn, owner, name, isOnly)]);
+			const wrong = found.filter(([name, field]) => !field.isFree && !test(name, field));
+			if (!wrong.length) return { fields: found.filter(([, field]) => !field.isFree) };
+			// The kind of { kind: 'b', text: 5 } names the record that it should be.
+			const cost = wrong.reduce((sum, [, { type }]) => sum + (type?.literal !== undefined ? 8 : 1), 0);
+			if (!best || cost < best.cost) best = { cost, misfit: wrong[0][0] };
 		}
-		return reads;
+		return best;
+	}
+	// What the function knows of a field. Each call of show<T>(this: Box<T>) has a T of its own.
+	#known(fn, owner, name, isOnly) {
+		const view = this.#views(fn).find(view => view.owner === owner), key = isOnly ? 'only' : 'known', known = view[key] ??= new Map();
+		if (known.has(name)) return known.get(name);
+		const symbol = this.checker.getPropertyOfType(owner, name), field = symbol && this.types.property(this.types.type(owner), name), isOwn = parameter => !!parameter.symbol?.declarations?.some(item => item.parent === fn.node);
+		const type = symbol && this.checker.getTypeOfSymbol(symbol), result = { isChanged: view.fields.get(name) && !field?.readonly, values: view.values.get(name) };
+		if (type && this.#isOpenType(type, isOwn)) result.isFree = true;
+		// The T of a function around this one is another type in its next call.
+		else if (field && (isOnly || !this.#isOpenType(type))) result.type = this.#optional(field);
+		known.set(name, result);
+		return result;
+	}
+	// The records that the this of a function can be, with the fields that it reads there. Each field tells whether the function can change it.
+	#views(fn) {
+		if (fn.views) return fn.views;
+		const views = new Map();
+		for (const node of fn.places) {
+			const { parent } = node, isMember = ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent) && parent.expression === node && isKey(parent.argumentExpression);
+			// const { w } = this reads one field.
+			const pattern = ts.isVariableDeclaration(parent) && ts.isObjectBindingPattern(parent.name) && parent.name.elements.every(item => !item.dotDotDotToken && textOf(item.propertyName ?? item.name) !== undefined) && parent.name.elements;
+			for (const owner of parts(this.checker.getTypeAtLocation(node))) {
+				if (!views.has(owner)) views.set(owner, { owner, fields: new Map(), values: new Map(), isOpen: false });
+				const view = views.get(owner), add = (name, isChanged) => view.fields.set(name, view.fields.get(name) || isChanged);
+				if (isMember) {
+					const name = ts.isPropertyAccessExpression(parent) ? parent.name.text : parent.argumentExpression.text, store = parent.parent;
+					add(name, isChange(parent));
+					if (ts.isBinaryExpression(store) && store.left === parent && store.operatorToken.kind === Kind.EqualsToken) view.values.set(name, [...view.values.get(name) ?? [], store.right]);
+				}
+				else if (pattern) pattern.forEach(item => add(textOf(item.propertyName ?? item.name), false));
+				// self() { return this; } can read and change each field, also one that a dictionary does not name.
+				else if (!(owner.flags & ts.TypeFlags.Object) || this.checker.getIndexInfosOfType(owner).length) view.isOpen = true;
+				else for (const field of owner.getProperties()) add(field.name, true);
+			}
+		}
+		return fn.views = [...views.values()];
 	}
 	#holds(node, fn, later) {
 		return this.checker.getNonNullableType(this.checker.getTypeAtLocation(node)).getProperties().some(field => {
@@ -111,23 +175,70 @@ export class SharedFunctions {
 	// Every record that gets a function has the types that the function knows. A record with a level: string never holds one that reads an i32.
 	#suits(record, fn) {
 		if (!fn.places) return true;
-		const shown = this.checker.getNonNullableType(this.checker.getTypeAtLocation(record)), answers = fn.suits ??= new Map(), arms = type => type.kind === 'union' ? type.items : [type];
+		const shown = this.checker.getNonNullableType(this.checker.getTypeAtLocation(record)), answers = fn.suits ??= new Map();
 		if (answers.has(shown)) return answers.get(shown);
-		// Two records or lists count as equal here. A comparison of their fields would walk through each chain of records.
-		const known = new Set(['existing record']), isPlain = type => arms(type).every(part => ['native', 'number', 'string', 'boolean', 'null', 'undefined'].includes(part.kind));
-		const isSuited = arms(this.types.type(shown)).some(part => part.kind !== 'object' || [...this.reads(fn)].every(([name, types]) => {
-			const field = part.type && this.types.property(part, name);
-			return !field || types.every(type => !type || !isPlain(field.value) && !isPlain(type) || [[field.value, type], [type, field.value]].some(([a, b]) => !this.types.assignable(a, b, known)));
+		// Two records or lists count as equal here. A comparison of their fields would walk through each chain of records, and so would their description.
+		const isRecord = (owner, name) => { const symbol = this.checker.getPropertyOfType(owner, name); return !!symbol && parts(this.checker.getTypeOfSymbol(symbol)).some(part => part.flags & ts.TypeFlags.Object); };
+		const known = new Set(['existing record']), arms = type => type.kind === 'union' ? type.items : [type], isPlain = type => arms(type).every(part => ['native', 'number', 'string', 'boolean', 'null', 'undefined'].includes(part.kind));
+		const isSuited = arms(this.types.type(shown)).some(part => part.kind !== 'object' || !part.type || fn.isOpen || this.#views(fn).some(({ owner, fields }) => {
+			if (part.type === owner) return true;
+			const names = [...fields.keys()], missing = names.filter(name => !this.checker.getPropertyOfType(part.type, name));
+			return names.every(name => {
+				if (missing.includes(name) || [part.type, owner].every(item => isRecord(item, name))) return true;
+				const field = this.types.property(part, name), { type } = this.#known(fn, owner, name, false);
+				return !field || !type || !isPlain(field.value) && !isPlain(type) || [[field.value, type], [type, field.value]].some(([a, b]) => !this.types.assignable(a, b, known));
+				// A { onClick } holds the function of a { open: 1, onClick } only if the program stores one there.
+			}) && (!missing.length || fn.hosts.isAll || this.#becomes(fn.hosts, part.type));
 		}));
 		answers.set(shown, isSuited);
 		return isSuited;
+	}
+	// Whether some place of the program gives one of these records the other type, as const h: Handler = menu does.
+	#becomes(hosts, to) {
+		const edges = this.#conversions(), seen = new Set(hosts);
+		for (const type of seen) {
+			if (type === hostOf(to)) return true;
+			edges.get(type)?.forEach(item => seen.add(item));
+		}
+		return false;
+	}
+	#conversions() {
+		if (this.#edges) return this.#edges;
+		const edges = this.#edges = new Map(), { checker } = this, typeOf = node => checker.getTypeAtLocation(node);
+		const link = (from, to, level = 0) => {
+			if (from === to || level > 8) return;
+			for (const a of parts(checker.getNonNullableType(from))) for (const b of parts(checker.getNonNullableType(to))) {
+				const [left, right] = [a, b].map(hostOf);
+				if (a === b || ![a, b].every(item => item.flags & (ts.TypeFlags.Object | ts.TypeFlags.Intersection))) continue;
+				const known = edges.get(left) ?? new Set(), isKnown = known.has(b);
+				edges.set(left, known.add(right).add(b));
+				if (isKnown) continue;
+				const [given, taken] = [a, b].map(item => item.objectFlags & ts.ObjectFlags.Reference ? checker.getTypeArguments(item) : []);
+				if (given.length && given.length === taken.length) given.forEach((item, i) => link(item, taken[i], level + 1));
+				else if (!a.getCallSignatures().length) for (const field of b.getProperties()) {
+					const own = checker.getPropertyOfType(a, field.name);
+					if (own && !field.declarations?.some(item => item.getSourceFile().isDeclarationFile)) link(checker.getTypeOfSymbol(own), checker.getTypeOfSymbol(field), level + 1);
+				}
+			}
+		};
+		const visit = node => {
+			const place = ts.isExpressionNode(node) && checker.getContextualType(node);
+			if (place) link(typeOf(node), place);
+			// { ...menu } and const { size, ...rest } = menu copy the functions into another record.
+			if (ts.isSpreadAssignment(node)) link(typeOf(node.expression), typeOf(node.parent));
+			else if (ts.isBindingElement(node) && node.dotDotDotToken && ts.isObjectBindingPattern(node.parent)) link(typeOf(node.parent), typeOf(node.name));
+			else if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'assign') node.arguments.slice(1).forEach(item => link(typeOf(item), typeOf(node.arguments[0])));
+			ts.forEachChild(node, visit);
+		};
+		this.types.files.filter(file => !file.isDeclarationFile).forEach(visit);
+		return edges;
 	}
 	#functions() {
 		if (this.#all) return this.#all;
 		const all = this.#all = [], find = node => {
 			if ((ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node) || ts.isMethodDeclaration(node) && ts.isObjectLiteralExpression(node.parent)) && node.body) {
 				const places = this.#thisReads(node.body);
-				if (places.length) all.push({ node, places, nodes: new Set(), names: new Set(), isOpen: false, isShared: false });
+				if (places.length) all.push({ node, places, nodes: new Set(), names: new Set(), hosts: new Set(), isOpen: false, isShared: false });
 			}
 			ts.forEachChild(node, find);
 		};
@@ -225,11 +336,12 @@ export class SharedFunctions {
 		return found;
 	}
 	// The T of a generic function is another type in each call.
-	#isOpenType(type, seen = new Set()) {
+	#isOpenType(type, isOpen = () => true, seen = new Set()) {
 		if (seen.has(type)) return false;
 		seen.add(type);
-		const { flags } = type, inner = item => !!item && this.#isOpenType(item, seen);
-		if (flags & (ts.TypeFlags.TypeParameter | ts.TypeFlags.Index | ts.TypeFlags.IndexedAccess | ts.TypeFlags.Conditional | ts.TypeFlags.Substitution)) return true;
+		const { flags } = type, inner = item => !!item && this.#isOpenType(item, isOpen, seen);
+		if (flags & ts.TypeFlags.TypeParameter) return isOpen(type);
+		if (flags & (ts.TypeFlags.Index | ts.TypeFlags.IndexedAccess | ts.TypeFlags.Conditional | ts.TypeFlags.Substitution)) return isOpen(type);
 		if (type.isUnionOrIntersection()) return type.types.some(inner);
 		if (!(flags & ts.TypeFlags.Object)) return false;
 		return !!type.aliasTypeArguments?.some(inner) || !!(type.objectFlags & ts.ObjectFlags.Reference) && this.checker.getTypeArguments(type).some(inner) ||
@@ -300,11 +412,14 @@ export class SharedFunctions {
 			else if (ts.isSetAccessorDeclaration(node)) node.parameters.forEach(declared);
 			else typed(node, () => read(node));
 		};
-		const name = text => {
+		// Records of these types hold the function under this name.
+		const name = (text, record) => {
 			if (text === undefined) return open();
-			if (fn.names.has(text)) return;
-			const { members, computed } = this.#indexed(), isFirst = !fn.names.size;
+			const { members, computed } = this.#indexed(), isFirst = !fn.names.size, isKnown = fn.names.has(text), before = fn.hosts?.size;
+			if (fn.hosts) record ? parts(this.checker.getNonNullableType(this.checker.getTypeAtLocation(record))).forEach(type => fn.hosts.add(hostOf(type))) : fn.hosts.isAll = true;
+			if (isKnown && before === fn.hosts?.size) return;
 			fn.names.add(text);
+			fn.suits?.clear();
 			members.get(text)?.forEach(member);
 			if (isFirst) computed.forEach(member);
 		};
@@ -313,10 +428,10 @@ export class SharedFunctions {
 			if (ts.isBinaryExpression(target)) return store(target.left);
 			if (ts.isIdentifier(target)) return holder(symbolOf(target));
 			fn.isShared = true;
-			if (ts.isPropertyAccessExpression(target)) return name(target.name.text);
+			if (ts.isPropertyAccessExpression(target)) return name(target.name.text, target.expression);
 			// l[0] = f gives the function to each reader of the list.
 			const isList = type => parts(this.checker.getNonNullableType(type)).some(part => this.checker.getIndexInfosOfType(part).length > 0);
-			if (ts.isElementAccessExpression(target) && isKey(target.argumentExpression) && !isList(this.checker.getTypeAtLocation(target.expression))) return name(target.argumentExpression.text);
+			if (ts.isElementAccessExpression(target) && isKey(target.argumentExpression) && !isList(this.checker.getTypeAtLocation(target.expression))) return name(target.argumentExpression.text, target.expression);
 			open();
 		};
 		const argument = (call, node) => {
@@ -352,12 +467,12 @@ export class SharedFunctions {
 			if (ts.isPropertyAssignment(parent) || ts.isPropertyDeclaration(parent)) {
 				if (parent.initializer !== node) return;
 				if (unwrap(node) !== fn.node || ts.isPropertyDeclaration(parent)) fn.isShared = true;
-				return name(textOf(parent.name));
+				return name(textOf(parent.name), ts.isPropertyAssignment(parent) ? parent.parent : undefined);
 			}
 			if (ts.isShorthandPropertyAssignment(parent)) {
 				if (parent.objectAssignmentInitializer === node) return holder(symbolOf(parent.name));
 				fn.isShared = true;
-				return name(parent.name.text);
+				return name(parent.name.text, parent.parent);
 			}
 			if (ts.isVariableDeclaration(parent) || ts.isBindingElement(parent) || ts.isParameter(parent)) return parent.initializer === node ? declared(parent) : undefined;
 			if (ts.isConditionalExpression(parent)) return parent.condition === node ? undefined : value(parent);
@@ -374,7 +489,7 @@ export class SharedFunctions {
 			if (!isUsedHere(parent)) open();
 		};
 		if (sources) sources.forEach(node => node.target ? store(node.target) : ts.isBindingElement(node) || ts.isVariableDeclaration(node) || ts.isParameter(node) ? declared(node) : value(node));
-		else if (ts.isMethodDeclaration(fn.node)) name(textOf(fn.node.name));
+		else if (ts.isMethodDeclaration(fn.node)) name(textOf(fn.node.name), fn.node.parent);
 		else if (ts.isFunctionDeclaration(fn.node)) fn.node.name ? holder(symbolOf(fn.node.name)) : open();
 		else value(fn.node);
 	}

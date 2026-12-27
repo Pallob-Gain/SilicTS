@@ -12,6 +12,7 @@ const unwrap = node => { while (node && ts.isParenthesizedExpression(node) && !i
 const arms = value => value.kind === 'union' ? value.items : [value];
 const isAssignment = ({ operatorToken: { kind } }) => kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment;
 const parts = type => type.isUnion() ? type.types : [type];
+const keyOf = item => item.name && (ts.isIdentifier(item.name) || ts.isStringLiteralLike(item.name) || ts.isNumericLiteral(item.name)) ? item.name.text : undefined;
 const isAbsent = item => item.kind === 'null' || item.kind === 'undefined';
 const present = value => arms(value).filter(item => !isAbsent(item));
 const isList = item => item.kind === 'array' || item.kind === 'tuple';
@@ -103,11 +104,11 @@ export class NewValues {
 	/** Whether another name of the record still finds what its type promises. */
 	#keeps(place, { read }) {
 		const fits = (a, b) => this.#isKept(a, b), isRecord = part => part.kind === 'object' && !part.nativeOrigin && !this.types.isPromise(part);
-		return read.every(({ at, path, type, tested, isLength, isOpen, isPlace, isStore, isTest, isHiding, isExact }) => {
+		return read.every(({ at, path, type, tested, isLength, isOpen, isPlace, isStore, isTest, isHiding, isExact, isChanged }) => {
 			const places = present(this.#spot(place, at));
 			if (isExact) return places.every(part => {
 				const field = this.#inside(part, path[0]), slot = field && this.#optional(field);
-				return !slot || (field.readonly || fits(slot, type)) && fits(type, slot);
+				return !slot || (field.readonly || fits(slot, type)) && (isChanged === false || fits(type, slot));
 			});
 			if (!path.length && isLength) return true;
 			// e[0]++ gives the place another number.
@@ -630,11 +631,25 @@ export class NewValues {
 	lentFields = new WeakMap();
 	/** The new records for which no function of the program fits. */
 	misfits = new WeakSet();
-	// The fields that a copied function finds through the this of the new record, with the types of its
-	// place. There is no answer if the function knows other types.
+	// What the new record stores in a field without its place. An unknown type has no answer.
+	#ownSlot(literal, name) {
+		const slotOf = type => { const field = this.types.property(type, name); return field && this.#optional(field); };
+		const item = literal.properties.findLast(item => ts.isSpreadAssignment(item) ? this.checker.getPropertyOfType(this.checker.getTypeAtLocation(item.expression), name) : keyOf(item) === name || item.name && keyOf(item) === undefined);
+		if (!item || ts.isSpreadAssignment(item)) return item && slotOf(this.types.expression(item.expression));
+		if (keyOf(item) !== name) return;
+		// { ...base, step() { return 2; } } has a method of its own.
+		if (!ts.isPropertyAssignment(item) && !ts.isShorthandPropertyAssignment(item)) return slotOf(this.types.type(this.checker.getTypeAtLocation(literal)));
+		// The y of { ...base, y } has the type of const y = i * 2. TypeScript shows i32 | 9 for the i32 of a v ?? 9.
+		const shown = ts.isShorthandPropertyAssignment(item) && this.checker.getShorthandAssignmentValueSymbol(item)?.valueDeclaration, source = unwrap(ts.isPropertyAssignment(item) ? item.initializer : item.name);
+		const { bindings, kinds } = this.types.machine ?? {}, value = this.types.expression(source), width = bindings?.get(item) ?? bindings?.get(shown) ?? kinds?.get(source);
+		if (value.fields && ts.isObjectLiteralExpression(source)) return { ...value, fields: new Map([...value.fields].map(([key, field]) => [key, { ...field, value: this.#ownSlot(source, key) ?? field.value }])) };
+		if (!width || width === 'f64') return value;
+		return this.types.union(arms(value).map(part => ['number', 'native', 'unresolved'].includes(part.kind) ? this.types.stored(part, width) : part));
+	}
+	// The fields that a copied function finds through the this of the new record, with the types that it
+	// knows. There is no answer if one of the functions can know another type than the record stores.
 	#borrowed(literal) {
-		const found = [], keyOf = item => item.name && (ts.isIdentifier(item.name) || ts.isStringLiteralLike(item.name)) ? item.name.text : undefined;
-		const copies = literal.properties.map((item, i, all) => {
+		const found = [], copies = literal.properties.map((item, i, all) => {
 			// { ...a, show: () => 'q' } drops the function of a.
 			if (ts.isSpreadAssignment(item)) return { functions: this.shared.inside(item.expression, new Set(all.slice(i + 1).flatMap(other => ts.isSpreadAssignment(other) ?
 				this.checker.getTypeAtLocation(other.expression).getProperties().filter(field => !(field.flags & ts.SymbolFlags.Optional)).map(field => field.name) : keyOf(other) ?? []))), source: item.expression,
@@ -649,58 +664,44 @@ export class NewValues {
 		const isPromise = part => this.types.isPromise(this.types.type(part)) || part.symbol?.name === 'PromiseLike';
 		const target = contextualType(this.checker, literal), all = target ? parts(target).filter(part => !isPromise(part)) : [];
 		const chosen = all.length > 1 ? parts(chosenMember(this.checker, this.checker.getNonNullableType(target), literal)).filter(part => !isPromise(part)) : all, places = chosen.filter(part => part.isIntersection() || part.flags & ts.TypeFlags.Object);
-		const shown = new Set([this.checker.getTypeAtLocation(literal), ...places].flatMap(type => type.getProperties().map(item => item.name)));
+		const names = new Set([this.checker.getTypeAtLocation(literal), ...places].flatMap(type => type.getProperties().map(item => item.name)));
 		// A copy of a B in the place of a B gives the function the types that it knows. The result of
 		// a callback for map() shows only the type of the literal, and its place comes later.
 		const named = type => type.isIntersection() ? type.types.every(named) : !!type.symbol?.declarations?.some(node => !ts.isObjectLiteralExpression(node) && !(ts.isTypeLiteralNode(node) && isAdded(node)));
-		const isWritten = places.length === 1 && named(places[0]), known = new Set(['existing record']);
-		const isSame = (a, b) => ![[a, b], [b, a]].some(([from, to]) => this.types.assignable(from, to, new Set(['existing record'])));
+		const isWritten = places.length === 1 && named(places[0]), isOther = !isWritten && places.some(named);
+		const fits = (from, to) => !this.types.assignable(from, to, new Set(['existing record'])), slots = new Map();
 		const slotOf = (type, name) => { const field = this.types.property(type, name); return field && this.#optional(field); };
-		const placeOf = name => isWritten ? slotOf(this.types.type(places[0]), name) : undefined;
-		// Without a written place the record has the types of its own values, and a later place needs the types that the function knows.
-		const ownOf = name => {
-			const item = literal.properties.findLast(item => ts.isSpreadAssignment(item) ? this.checker.getPropertyOfType(this.checker.getTypeAtLocation(item.expression), name) : keyOf(item) === name || item.name && keyOf(item) === undefined);
-			if (!item || ts.isSpreadAssignment(item)) return item && slotOf(this.types.expression(item.expression), name);
-			if (keyOf(item) !== name || !ts.isPropertyAssignment(item) && !ts.isShorthandPropertyAssignment(item)) return;
-			// The y of { ...base, y } has the type of const y = i * 2.
-			const shown = ts.isShorthandPropertyAssignment(item) && this.checker.getShorthandAssignmentValueSymbol(item)?.valueDeclaration;
-			const value = this.types.expression(ts.isPropertyAssignment(item) ? item.initializer : item.name), width = value.kind === 'number' && (this.types.machine?.bindings.get(item) ?? this.types.machine?.bindings.get(shown));
-			return width && width !== 'f64' ? { kind: 'native', name: width } : value;
-		};
-		const fitsOwn = (name, types, source) => {
-			if (isWritten || places.some(named)) return false;
-			const own = ownOf(name), fits = types => types.every(type => type && !this.types.assignable(own, type, known));
-			if (!own) return false;
-			if (types && fits(types)) return found.push(...types.map(type => [name, type])) > 0;
-			const slots = source ? present(this.types.expression(source)).map(part => part.kind === 'object' && !this.types.property(part, name)?.readonly && slotOf(part, name)) : [];
-			return slots.length > 0 && fits(slots) && found.push(...slots.map(type => [name, type])) > 0;
-		};
+		const slot = name => { if (!slots.has(name)) slots.set(name, isWritten ? slotOf(this.types.type(places[0]), name) : this.#ownSlot(literal, name)); return slots.get(name); };
 		// A record that shows the type of the place holds no function that knows another one.
-		const keeps = (source, name, place) => present(this.types.expression(source)).every(part => {
-			const own = part.kind === 'object' && !this.types.property(part, name)?.readonly && slotOf(part, name);
-			return !!own && isSame(own, place);
-		});
-		const misfit = (fn, source, isOnly) => {
-			const reads = this.shared.reads(fn, isOnly);
-			for (const name of reads.isOpen ? shown : reads.keys()) {
-				const place = placeOf(name), types = reads.get(name);
-				if (!shown.has(name)) {
-					// The function certainly reads this.name, and the new record has no such field.
-					if (isOnly && !types.every(type => type && arms(type).some(part => part.kind === 'undefined'))) return name;
-					continue;
+		const shownBy = (source, name) => present(this.types.expression(source)).map(part => part.kind === 'object' && !this.types.property(part, name)?.readonly && slotOf(part, name));
+		// The function certainly reads this.name, and the new record has no such field.
+		const isMissing = (name, { type }, isOnly) => isOnly && !!type && !arms(type).some(part => part.kind === 'undefined');
+		// Without a written place the record has the types of its own values, and a later place needs the types that the function knows.
+		const fitting = (fn, source, isOnly) => this.shared.match(fn, (name, field) => {
+			if (!names.has(name)) return !isMissing(name, field, isOnly);
+			const own = slot(name), { type, isChanged } = field;
+			if (!own || isOther) return false;
+			if (type && fits(own, type) && (!isWritten || !isChanged || fits(type, own))) return true;
+			const shown = source ? shownBy(source, name) : [];
+			return shown.length > 0 && shown.every(type => type && fits(own, type) && (!isWritten || fits(type, own)));
+		}, { isOnly, names });
+		for (const { functions, source, isOnly, reaches } of copies) for (const fn of functions) {
+			const { fields } = fitting(fn, source, isOnly);
+			if (fields) {
+				for (const [name, { type, isChanged }] of fields) if (names.has(name)) {
+					const own = slot(name), isKnown = type && fits(own, type);
+					found.push(...(isKnown ? [[name, type, isChanged]] : isWritten ? [[name, own, true]] : shownBy(source, name).map(type => [name, type, true])));
 				}
-				if (!place && fitsOwn(name, types, source)) continue;
-				if (!place || !(types && types.every(type => type && isSame(type, place))) && !(source && keeps(source, name, place))) return name;
-				found.push([name, place]);
+				continue;
 			}
-		};
-		for (const { functions, source, isOnly, reaches } of copies) {
-			const names = functions.map(fn => misfit(fn, source, isOnly)), name = names.find(name => name !== undefined);
-			if (name === undefined) continue;
-			this.lentFields.set(literal, name);
 			// Two records of other parts of the program can have a get as well. If one of these functions fits, it is the likely one.
-			// A function out of a list, or one that reads a T, proves nothing about this record.
-			if (functions.every((fn, i) => names[i] !== undefined && (isOnly || reaches(fn) && this.shared.reads(fn).get(names[i])?.every(Boolean)))) this.misfits.add(literal);
+			// A function out of a list, or a field of an unknown type, proves nothing about this record.
+			const wrong = functions.map(fn => isOnly || reaches(fn) ? this.shared.match(fn, (name, field) => {
+				if (!names.has(name)) return !isMissing(name, field, isOnly);
+				const own = slot(name);
+				return !own || !field.type || this.shared.accepts(field, own);
+			}, { isOnly, names }).misfit : undefined);
+			if (wrong.every(Boolean)) this.lentFields.set(literal, wrong[0]), this.misfits.add(literal);
 			return;
 		}
 		return found;
@@ -722,13 +723,13 @@ export class NewValues {
 			// Another record can get this function later. So the function has to know each type that the place can store.
 			const own = (ts.isFunctionExpression(fn) || ts.isMethodDeclaration(fn)) && this.shared.of(fn);
 			if (own && this.shared.isShared(own)) {
-				const all = this.shared.reads(own);
-				if (all.isOpen || [...all.values()].flat().some(type => !type)) return false;
-				for (const [name, types] of all) for (const type of types) lentTypes.push([name, type]);
+				const { fields } = this.shared.match(own, (name, { type }) => { const slot = type && this.#ownSlot(literal, name); return !!type && (!slot || this.shared.canRead(slot, type)); }, { names: literal.properties.map(keyOf) });
+				if (!fields) return false;
+				for (const [name, { type, isChanged }] of fields) lentTypes.push([name, type, isChanged]);
 			}
 		}
-		const reads = (name, type, isExact) => made.place && made.at && !made.at.outer && !!made.read.push({ at: made.at.path, path: [name], type, isExact });
-		return lentTypes.every(([name, type]) => reads(name, type, true)) && found.every(({ parent }) => ts.isPropertyAccessExpression(parent) && reads(parent.name.text, this.types.expression(parent)));
+		const reads = (name, type, isExact, isChanged) => made.place && made.at && !made.at.outer && !!made.read.push({ at: made.at.path, path: [name], type, isExact, isChanged });
+		return lentTypes.every(([name, type, isChanged]) => reads(name, type, true, !!isChanged)) && found.every(({ parent }) => ts.isPropertyAccessExpression(parent) && reads(parent.name.text, this.types.expression(parent)));
 	}
 	// TypeScript shows no type of the place for the arguments of push(...items).
 	#rest(argument, call) {

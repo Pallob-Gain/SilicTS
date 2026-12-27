@@ -1467,9 +1467,11 @@ export class SoundTypes {
 				const fn = target.items.findIndex(item => item.type?.getCallSignatures().length);
 				if (fn >= 0) return issues[fn];
 			}
-			// A record that does not fit T | undefined names its field and not the undefined.
-			const record = source.kind === 'object' ? target.items.findIndex(item => item.kind === 'object' && !item.nativeOrigin) : -1;
-			return issues[Math.max(0, record)];
+			// A record that does not fit T | undefined names its field and not the undefined. The kind of a { kind: 's', t: 2.5 } names its record.
+			const isRecord = item => item.kind === 'object' && !item.nativeOrigin, value = (item, name) => this.property(item, name)?.value;
+			const isOther = item => item.type?.getProperties().some(({ name }) => { const own = value(item, name); return ['string', 'boolean'].includes(own?.kind) && own.literal !== undefined && value(source, name)?.literal !== own.literal; });
+			const record = source.kind === 'object' ? target.items.findIndex(item => isRecord(item) && !isOther(item)) : -1;
+			return issues[record >= 0 ? record : Math.max(0, source.kind === 'object' ? target.items.findIndex(isRecord) : -1)];
 		}
 		if (source.kind === 'unknown') return path + 'unknown is forbidden; provide a concrete type or an explicit union';
 		if (source.kind === 'native' || target.kind === 'native') {

@@ -129,8 +129,8 @@ None of these blocks a stage. Each is a task of its own.
 - **Missing keys.** `record[key] ?? 7` stops the program if the record type does not
   allow a missing key. Declare the values as `i32 | undefined`, test with `in`, or use a
   Map. A hint of the compiler for this form would help.
-- **Compile time.** An inference round settles one more function of a chain in which each
-  function returns the result of the one before. 40 such functions take about 2.8 s.
+- **Compile time.** A long chain of records or functions needs more rounds of the inference than
+  other programs of the same size. The number of rounds has a limit (`ROUNDS`).
 - **Fixed numbers.** These forms are errors. `Promise<1 | 3>` beside a Promise of another
   number type, `Promise.resolve(5)` for a `Promise<0.5 | 5>` (write an async function), a
   calculation such as `r.m = (r.m + 1) as Mode` for a field of an enumeration, a value of a
@@ -195,13 +195,10 @@ None of these blocks a stage. Each is a task of its own.
 - **Hidden fields.** Three forms can stop the program, also in the published version of
   2026-12-23. The record `{ v: 'q', get: a.get }` takes a function expression from `a`
   that reads a `this.v` of another type. TypeScript never compares the `this` of a
-  function. The compiler compares it when a value of the record gets another type from its
-  place. These forms are open: a record without a written type, a value that already has
-  the type of the place (`v: i32` for the function and `v: f64` for the place), a field
-  that the place does not have, a class field, `b.get = a.get` and `Object.assign`. The
-  checked load then stops the program. A
-  check must still accept shared functions such as `{ x, y, sum: proto.sum }` and
-  `{ ...proto, x, y }`. A spread copies a field that the type of the record hides, as
+  function. The compiler compares it for each new record that gets the function
+  (`compiler/shared-functions.mjs`). These forms are open: a class field, `b.get = a.get`,
+  `Object.assign`, computed keys, and a spread of a name whose type hides the function. The
+  checked load then stops the program. A spread copies a field that the type of the record hides, as
   in `const s: { a: i32 } = r; const y: { a: i32; w?: string } = { ...s }` when `r` has
   a number in `w`. A JavaScript module can store another type into a record of a typed
   module.
@@ -211,11 +208,13 @@ None of these blocks a stage. Each is a task of its own.
   the compiler at such a read would be better. Two functions with different numbers as
   results, `[{ run: () => 1 }, { run: () => 0.5 }]`, are an error. Write the type of
   `base` or of the list. Class instances, tuples with a spread, two spreads in one
-  record and computed names can mix the types in the same way.
-- **Copied functions.** The check of `this` compares names in the whole program. Two
-  record types that have nothing to do with each other, both with a function `show` that
-  reads a `this.v` of another type, can make a correct copy an error. Write the function
-  in the new record, or use another name.
+  record, the short form `{ n, run }` and computed names can mix the types in the same way.
+- **Copied functions.** The compiler does not follow each list on its own. If a function
+  with `this` is kept in a list, Map or Promise, an ordinary callback out of another list
+  counts as that function. A new record that takes the callback then needs the fields of
+  the function, and a correct program can be an error. A function of a generic box
+  (`mk<T>(v: T)`) does not move to a box of another `T` either. Write the function in the
+  new record in both cases.
 - **Line ends of drivers.** The checksum of a driver reads the bytes of its files. Two
   checkouts with other line ends give one GUI program two different packages.
 - **Default exports.** `export default []` of a JavaScript module cannot be used in a

@@ -854,6 +854,638 @@ A set of 781 generated programs near the limit has 273 that compiled before and 
 that compile now. None is lost, and all 492 give the result of Node. The packages of
 all 63 examples that build without private settings are identical.
 
+### Async functions at the speed of ordinary functions (2026-12-23)
+
+The rule of this change: the word `async` costs nothing. Only an `await` may take
+time, and the code between two awaits runs like the code of an ordinary function.
+Before, many passes refused a whole function because of the keyword.
+
+**What changed.**
+
+- `Function::pauses` replaces the keyword as the question of the native compiler. A
+  function without an `await` takes every path of an ordinary one. A function that
+  waits keeps its native loops, integer versions, records and locals. The `await`
+  itself writes back what later code reads and closes the native windows
+  ([rules](../spec/aot-abi-v10.md#code-between-two-awaits)).
+- A list, record or instance keeps its compact form when a Promise delivers it.
+  Before, one async loader made its list general in the whole program.
+- The call of an async function is a direct call. It passes captured variables,
+  constant defaults and private callbacks as arguments, without a closure. A body
+  without an `await` runs in an ordinary frame, and a Promise object exists only when
+  the caller can see one.
+- The `await` of a direct call delivers the verified type of the result. The number
+  type of an inferred result reaches the `await` through variables, conditions,
+  functions that pass the Promise on, generic helpers and `then` as well. If no
+  declaration names the number type of a value that is stored or joined with another
+  number, the compiler reports it (98019) and asks for a type. The same error covers
+  Promises with different number types that can take the place of each other. Before,
+  such programs could stop with "typed violation".
+- An async call without an `await` in its body takes its Promise slot before the body
+  runs. An earlier state of this branch took it at the end. With 254 other Promises
+  open, native code then ran the body, or even finished, where the simulator stops.
+- A warning, `SILICTS_PROMISE`, names a function of `new Promise` that never uses its
+  `resolve` or can end before it has used it. An `await` on such a Promise waits forever.
+- Small async methods, helpers and local arrows are expanded at an awaited call.
+  An error in an expanded body becomes the `await` of a rejected Promise, so every
+  handler runs after the same turn as in Node.
+- Every form of a ready `await` releases only the values that the compiler lists for
+  it. Before, it walked all registers of the function. It still reads the kind of
+  each register once if the function holds a text, in 5 instead of 6 to 15
+  instructions for each register.
+- The planner of early releases plans fewer of them in functions with expanded
+  methods. It knows that an `await` empties the registers that no later code reads,
+  and it follows copies of values that stay. It plans no release for a number, for an
+  empty register or, in a loop without an `await`, for a value that the next store
+  replaces anyway. 1,460 test programs execute 3.5 instead of 4.6 million releases
+  without a higher memory peak.
+- Values that the code before a loop left behind are released once before the loop if
+  the loop contains an `await`. Before, each `await` cleared them in every pass.
+- Two or more awaits in one loop continue each other. Before, each of them made the
+  full admission in every pass if the frame held a list, a text or an object. The
+  same holds for an `await` in an inner loop whose outer loop does other work, and
+  for a loop that runs while another async function waits.
+
+**Code in `try` blocks.** An `await` and the code around it now cost the same inside
+and outside of a `try` block
+([rules](../spec/aot-abi-v10.md#code-in-try-blocks)):
+
+- Only an instruction that can raise an error has an edge to the handler. All other
+  code takes the paths of code outside of the block. This covers integer loops, native
+  locals, lists, tables, records and expanded methods.
+- A handler that no error can reach is removed with its code.
+- A small `finally` block has a copy for each way out, and a larger one has a copy for
+  the normal end. Before, one shared block needed a number for the way out, two tests
+  in each pass of a loop and a general register for a returned value. Each copy has
+  its own registers. Only the copy for an error shares slots, so the numbers of all
+  other copies stay native. If the copies reach a limit, the program compiles again
+  without them.
+- A reference that only an error leaves in a register, for example the caught error,
+  is released where the handler joins the normal code. Every way out of a handler has
+  a jump of its own for this. An `await` in a `try` block then releases the same
+  registers as one outside of it.
+- A variable that only a removed handler could set no longer refuses the program.
+- A result of `JSON.parse` goes directly into its variable, and the test of a nullable
+  record reads the variable itself.
+- Loops that only an error can enter come last when the integer versions of a
+  function reach their size limit.
+- A function ends after its last statement. Before, an unreachable `return` hid the
+  type of the result from the callers.
+
+**Functions near the register limit.** A function that needs more than 256 registers
+gives some records back to the heap. The choice now counts the arguments that their
+constructions share. Of 63 generated programs above the limit, 59 compile. Before,
+55 did, and 39 before this whole change.
+
+**One loop, three forms.** Cycles for each element in the board simulator:
+
+| Loop | Ordinary | Async | Async before | After an `await` |
+|---|---:|---:|---:|---:|
+| Bytes | 12.8 | 12.8 | | 12.8 |
+| Controller with fields | 130 | 130 | 6,352 | 135 |
+| List of records | 290 | 290 | | 289 |
+
+**Calls.** Cycles for each call in the board simulator. `await` includes the call:
+
+| Called function | Ordinary | Async, no `await` | `await` | `await` before |
+|---|---:|---:|---:|---:|
+| `await` of a number, no call | | | 131 | 1,024 |
+| Pure, `value + 1` | | | 136 | 1,808 |
+| Changes a module variable | 1,522 | 1,523 | 2,830 | 7,382 |
+| Returns a record | 4,113 | 4,125 | 5,476 | 6,636 |
+| Method that changes a field | 256 | 258 | 944 | 4,904 |
+| Returns nothing | 1,374 | 1,383 | 2,999 | 5,072 |
+
+**`await` and `try`.** The same loop in four forms, in cycles for each `await`. One
+program runs the forms in both orders, because the first loops of a program run while
+fewer other registers are in use. The range covers both orders:
+
+| Awaited value | No `try` | `try` in the loop | Loop in `try` | `try`/`finally` in the loop |
+|---|---:|---:|---:|---:|
+| Number | 134–187 | 138–182 | 134–187 | 140–191 |
+| Method that changes a field | 929–979 | 939–983 | 938–986 | 932–977 |
+| Changes a module variable | 3,184–3,246 | 3,176–3,231 | 3,208–3,271 | 3,200–3,265 |
+
+Before, the `await` of a number took 2,017 cycles with a `try` block in the loop.
+
+**Several awaits in one loop.** The function also holds a text. Cycles for each
+`await`. The first column is an earlier state of this change:
+
+| Loop | Without the last step | Now |
+|---|---:|---:|
+| One `await` | 182 | 185 |
+| Two awaits | 510 | 165 |
+| An `await` in each branch of an `if` | 533 | 197 |
+| The same in `try` | 536 | 193 |
+| A loop in a handler, after an error with a text | 940 | 212 |
+
+**On the ES3C28P board (2026-12-27).** Two sessions, both with the image order control,
+candidate, candidate, control and medians of rounds 2 to 26. The control is the version
+published on 2026-12-23 (`8d2c3ce01`). The first session measured the pinned suites with
+`03729059f`. Every measured package is byte-identical with the final compiler, except
+for the driver checksums of two GUI packages, which depend on line ends. The second
+session ran `examples/benchmark/async-parity.ts` in both versions. In cycles for each
+element or call:
+
+| Loop | Ordinary | Async, before | Async, now | After an `await`, before | After an `await`, now |
+|---|---:|---:|---:|---:|---:|
+| Bytes | 39 | 945 | 39 | 929 | 43 |
+| Controller with fields | 604 | 7,093 | 605 | 7,114 | 619 |
+| List of records | 392 | 742 | 390 | 776 | 412 |
+| Text of each record | 836 | 1,236 | 833 | 1,273 | 876 |
+| Call that changes a module variable | 1,357 | 1,500 | 1,365 | | |
+| Call that returns a record | 4,109 | 4,121 | 4,108 | | |
+| Method that changes a field | 65 | 3,413 | 62 | | |
+
+| Awaited value | No `try`, before | No `try`, now | In `try`, before | In `try`, now |
+|---|---:|---:|---:|---:|
+| Number | 486 | 493 | 2,094 | 527 |
+| Number, `try`/`finally` | | | 2,350 | 557 |
+| Call that changes a module variable | 5,850 | 3,346 | 5,919 | 3,345 |
+| Call that returns a record | 38,623 | 5,985 | 26,488 | 5,903 |
+| Method that changes a field | 23,624 | 1,216 | 21,936 | 1,218 |
+
+The pinned suites give these ratios:
+
+| Suite | Candidate/control | Candidate/C |
+|---|---:|---:|
+| main, 26 cases | 0.999 | 0.68 |
+| extended, 35 cases | 1.029 | 2.69 |
+| async, 3 cases | 0.876 | 8.08 |
+| all 64 cases | 1.009 | 1.70 |
+| all cases with the workload weights | | 1.01 |
+
+The first `await` fell from 18 to 14 µs and a short one from 1.5 to 1.25 µs. Both
+sessions ended with the verdict "needs review", because the kit marked two cases with a
+small steady loss: `pcm-level` (+0.4 %) and `record-sync` (+0.8 %). The reasons for these
+and all other losses:
+
+- **Position in flash.** All functions of the main suite, and those of the Map, Set,
+  class and JSON cases of the extended suite, have the same instructions in both
+  images. Only their addresses changed. This moved some small cases by up to 3 cycles for
+  an element (`map-has-64` 22 to 25) and cases that run once by a few flash reads
+  (`map-keys-next-64`). The same holds for `method-sync` (55 to 65) and all other
+  ordinary functions of the second session.
+- **One real loss.** The steady `for await` costs 164 instead of 158 cycles. The loop
+  now keeps one more flag, and LLVM moves two values to the stack
+  ([next step](NEXT.md#known-gaps)).
+- **One limit.** 43 of the 60 fixed cycle limits are met, 44 before. The loop over a
+  generator reads 16.8 cycles with a limit of 16. The whole loop of 128 values takes 8
+  or 9 µs, and the clock counts whole microseconds.
+
+| Workload | Application bytes | Lowest free internal RAM |
+|---|---:|---:|
+| timers | 570,048 to 574,672 | 286,027 to 285,983 |
+| widgets | 967,488 to 967,824 | 80,987 to 80,987 |
+| smart-hub | 966,112 to 967,152 | 48,871 to 48,871 |
+| buffer | 639,920 to 640,032 | 284,711 to 284,711 |
+
+The first version of the measuring program printed its results while later loops ran.
+The console then took part of the time of the awaited rows. The program now waits after
+each result.
+
+**Reviews.** Thirty-nine review rounds checked the code, most of them with their own
+random programs. Each of the last rounds reported between 5 and 63 points, and an outside
+review the five below. About half of the points in the largest rounds were older than this
+change. All points are fixed or are now a clear source error,
+except for the forms in the [list of known gaps](NEXT.md#known-gaps). The serious findings
+were a lost default value in a function that captures a variable, which ordinary functions
+had as well, a crash of the compiler for a class in a module list, and functions that
+needed more than 256 registers after the change.
+
+The random programs of these reviews also found faults that have nothing to do with
+`async`:
+
+- `let next = a + b; a = b; b = next;` was an error when `a` and `b` had no declared
+  types. The inference followed only constants, `const` and results of calls. A
+  variable that starts with an expression now has the type of that expression.
+- `60 * 60 * HOURS` with `const HOURS = 24` was an error.
+- A copied string switch read the table of the switch before it.
+- A spread of a compact list stopped a program that also contains a generator.
+- A static method with the name `apply`, `call` or `bind` was removed as unused code.
+- One field that nothing reads returned all instances of its class to the general
+  form when a method wrote it.
+- `x * x` stopped the program when `x` is declared as `i32 | bigint` and a test left
+  only `bigint`.
+- `~x`, `x & y` and `x << y` on such values were errors at line 1 of the file.
+- A field without a written type takes the type that the constructor stores, and it
+  follows the rules of a variable. Before, a second number type stopped the program
+  with "typed violation". After `this.v = 1`, a later `v = 2.5` is now an error that
+  asks for a type.
+- A number beside a Promise takes the type of its place. This covers
+  `ready ? load(id) : 5`, `load(id).catch(() => 5)` and
+  `for await (const x of [load(id), 5])`. A value that this type cannot store is an
+  error. A division by a whole number now follows from the declared types there too:
+  with `x: bigint | 1`, the 1 is an integer after the test, so `x / 2` is an integer
+  division (warning 98113).
+- A function with expanded methods released a value too late if it copied a parameter
+  and an `await` then dropped the parameter. The planner of early releases
+  (`runtime/src/typed/expansion.rs`) now follows such copies. Functions without an
+  `await` release the same values as before.
+- `const f = async (b) => b ? 3 : 4` and `sum += await f(b)` were errors when the
+  function has no written result type.
+- `() => list.map(x => x * 0.5)` without a written result type had the number type of
+  the list, not of the calculation. A list that starts as `[]` takes the type of all
+  values that it receives, also through several functions.
+- `ready ? load(id) : low ? 0.1 : 5` beside an `f64` stored the inner `0.1` as an
+  `f32`, and so did `() => n * 0.1` in a handler. Every part of such a value now takes
+  the type of the place.
+- `list.find(x => x === 3)` on a list of `f64` gave an integer in some places, so
+  `/ 2` was an integer division. The result now has the number type of the list.
+- `() => 5` for a written `() => 0.5 | 5` stored an integer, and the program stopped
+  at the call. A callback or method now returns the type of the written list of
+  numbers.
+- A Map made from the entries of `[5, 0.5] as const` holds two number types. It can be
+  read, but a written type such as `Map<i32, 0.5 | 5>` no longer accepts it.
+- A union of numeric literals such as `0.5 | 5` lost its number type behind `??`, in a
+  Map, a tuple, a generator, a pattern or a handler. The compiler then refused the
+  program, or it stopped with "typed violation". The union now has one type in all of
+  these places. The same is true of an enum in a handler.
+- `Promise.race`, `Promise.any` and generic functions such as `keep(load(3))` keep the
+  number type of their Promises.
+- `yes ? 200 : 1` in the handler of a `Promise<u8>` is accepted, because both numbers fit.
+- `more ? list.map(x => x + n) : list` was an error although both lists hold `i32`. A
+  list made by `map` now has the type of its callback beside another list.
+- `NaN` and `Infinity` are accepted in the handler of a `Promise<f64>`.
+- If a Promise beside a number has no known number type, or if the classes of `A | B`
+  store a field in different number types, the compiler reports it. Before, the
+  result could be wrong.
+- `Mode[] | f64[]` with `type Mode = 1 | 3` shows one element type in TypeScript, but
+  the lists store different numbers. The same holds for records, Maps, Sets and
+  Promises. A read of such a value stopped the program or gave a wrong number. It is
+  now a source error that asks for a test first.
+- A value `{ v: 5 }` given to a place with `v: 0.5 | 5` stopped the program, because it
+  holds an integer. The compiler now reports the two types.
+- `const p = load(3).then(x => x + 1)` lost the number type when `p` or the Promise went
+  into a list, a field or a result. Such programs stopped or were refused. A named
+  handler (`then(next)`) and `then(null, handler)` keep their number types as well.
+- A test such as `level === 5` on a value of `0.5 | 5` left an `f32`, but `{ level }`,
+  `keep(level)`, a `filter` or an async result took it for an `i32`. Such programs
+  stopped with "typed violation". One rule now covers a new list, record, tuple, Map,
+  Set, Promise, function result and generic argument: if the type that TypeScript shows
+  has another storage than the value, the compiler writes the declared type into the
+  program. Such a container has the same type as without the test. This includes
+  `[level] as const`. It replaced several rules for single forms, and the source check
+  became shorter.
+- `then(x => x + 1, () => yes ? 7 : 1)` in a field, a handler that returns a number or
+  text, and an enum in a `catch` handler lost their number type in the same way.
+- A new tuple for `[true, Mode] | [false, Level]` takes the types of the member that its
+  other slots select. Code that reads no number from a mixed value stays valid.
+- `(r['a'] ?? 1) * 2` with `Record<string, u8 | null>` stopped the program. A number
+  beside `null` now keeps its type in records, iterators and patterns too.
+- A new list for an `Iterable<f64>` or a `Set<0.5 | 5>` takes the element type of that
+  place. `for (p of levels())` and `[p = 5] = pair` can store into a union of literals.
+- `Promise<f64> | Promise<i64>` delivers the number that each Promise holds. Such a
+  value can be printed, compared or converted. A calculation that needs one type is an
+  error.
+- `list.at(-1)`, `list.pop()`, `first(box)` with a generic `first`, and the methods of an
+  object literal return the stored type of `0.5 | 5`. Before, their result was the
+  integer that TypeScript shows after a test. The same holds for a list with text or
+  `null` beside the numbers.
+- `x === 5 ? [x, 5] : []` holds an `f32` when `x` is `0.5 | 5`.
+- A generic function keeps the `1 | 2` of a list, record, class or Map that it receives.
+  `const next: Mode[] = tail(modes)`, `put(byName, 'a', 2)`, `group(modes, v => v > 1)`
+  and `read(store) === 2` for a `Store<Mode>` were errors in one form or another.
+- `some ? modes.slice(1) : [9]` makes an `i32[]`. Before, it was an error, because
+  TypeScript shows no number type for the `[9]`.
+- A place that only reads an `i32` or `f32` accepts a list, record, Map or Set of
+  `1 | 2` or `0.5 | 5`. A place that can also store other numbers accepts only a value
+  that the expression itself creates, such as `grow([mode])` or `grow([...modes])`.
+  The result of a function counts as created if each call of it makes a new value. For a
+  value with a name, the error says how to declare it.
+- `state(0)` for a prop of type `State<i32>` and `new Cell(0)` of a class with
+  `T extends i32 | string` store any `i32`. The first version of these rules took the 0
+  for the only value and refused the program. The same held for new records with a text,
+  a boolean or an optional field in a generic function such as `add(rows, { id: 1 })`,
+  and in `reduce`.
+- `rows.push({ mode: 2 })` and `events.push({ type: 'key', code: 3 })` were errors for a
+  list of records with literal types and for a list of a union. A rest argument now
+  selects the member of the union that fits.
+- `list.map(x => x > 10 ? 1.0 : 0.0)` holds `f32`. TypeScript shows `0 | 1`, so a loop over
+  the result of a function stopped the program and `map` on it was an error.
+- `list.map(x => x > 10 ? 1 : 0)` in a JavaScript module stopped the program when
+  JavaScript read the list. A JavaScript function that goes into a call such as `map`,
+  and an async one, now returns `number` for its constants. The constants of any other
+  function can still be the key of a table or a value of `0 | 1`.
+- A JavaScript generator with `@returns {Generator<1 | 5 | null, void, undefined>}` stores
+  its numbers as a list of that type does. Before, the reader of a TypeScript file stopped.
+- `i32 | 0.5` cannot store the 0.5 as an `i32`. The type now keeps both numbers.
+- A subclass can inherit a method that returns `this`. Every such class was an error
+  ("a generic type parameter needs an explicit sound constraint"). `all().map(...)` on a
+  list that a generic base class returns works in the subclass as well.
+- `let doubled = list.map(x => x * 2)` with an `i32[]` was described as a list of `f64`,
+  also in a field, in a default parameter and behind `slice` or `concat`. The same held
+  for `(await Promise.all(...)).map(...)`. These forms keep the type of the list now.
+- `new Set([5])` and `new Map([['a', 5]])` for a written `Set<0.5 | 5>` or
+  `Map<string, 0.5 | 5>` store the written type, also for a `ReadonlySet` or
+  `ReadonlyMap`. With `Set<A> | Set<B>` the values select the part that fits.
+- `Promise.race([load(1), 5])` stores the 5 in the type that `load` delivers. Before,
+  the program stopped when the 5 won.
+- `[5, null] as const` or a spread of `{ v: 5 } as const` holds an integer. A place for
+  `0.5 | 5` now reports this. No version of the program could run.
+- A function that calls itself, `total += item.rating ?? 0` with an optional `1 | 2`, a
+  changed variable of `for (let v of ...)` and an inherited method without a written
+  result have a number type now. They were errors before.
+- `const l = [5, null] satisfies (0.5 | 5 | null)[]` stores the numbers of the written
+  type, also behind a call, a callback, `Promise.resolve`, a Map or a function. Before,
+  such a program stopped or gave a wrong number. A parameter such as `(5 | null)[]`
+  cannot take this list, and the compiler reports it.
+- `4000000000 as const` has the type of its declaration, and a store through `<T>v`
+  counts as a change of `v`.
+- `list.map(x => x / 2)` in a JavaScript module stopped the program if the list has a
+  JSDoc type such as `(1 | 3)[]`.
+- A callback can return the record that it received or a new one, as in
+  `list.map(t => t.id === id ? { id, done: true } : t)`. The new record can store all
+  values and optional fields of the written type. The same holds for a default in a
+  pattern, `find(...) ?? { ... }`, a `reduce` start value and a loop over new records.
+- `Promise<f32>` and `Promise<i32>` can stand in one list, `?:` or result, and the two
+  handlers of a `then` can return different types. Each Promise delivers its own number.
+- A stored Promise of an async function without a written result keeps its number type in
+  `sum += await job`, in a list, a field, a loop and `Promise.all`.
+- A dictionary of `f64 | string`, a tuple with `0.5 | 1 | 'fit'` and a field that two
+  record types share keep their number type when a loop, a pattern or `keyof` reads them.
+- `slots.indexOf(4)` and `includes` work on a list that also holds text or null, and
+  `reduce` can start with `null as f64 | null`.
+- `export default count` exported the variable, not its value at that moment. An import
+  saw later changes, and a changed `let` could stop the program.
+- A new list, record, Map or Set can go to a place that stores more than it holds, such
+  as `(i32 | null)[]` or a type with more optional fields, if no other name still reads
+  it. One proof decides this for expressions, loops, calls, searches and callbacks
+  (`compiler/new-values.mjs`). It replaced several rules for single forms. Another name
+  can still read the value if the type that TypeScript shows at the read covers all that
+  the place can store, or behind a new test of the field, such as
+  `show(row); if (row.note !== null) ...`. It can also read a field into which no part of
+  the program stores such a value (`compiler/field-stores.mjs`). Most programs that keep a
+  record in a list and also use its own name need no written type for this reason.
+  `rows.push(row); return row;`, `last = row; show(row);`, a record with methods and a
+  loop over new records with several shapes work this way.
+  Before, many of these programs compiled and then stopped, because the place stored a
+  null or a text that the other name did not expect. They are now a clear error. A
+  function counts only if no other function can stand in its place. A Map of functions
+  accepted such a replacement before, and the program stopped.
+- `{ get level() { return 5; } }` for a written `{ readonly level: 0.5 | 5 }` or `f32`
+  returns the number in the written type, as a method does.
+- `list.map(mode)` with a named JavaScript function, `await Promise.all([mode(), mode()])`
+  and `Promise.allSettled` hold the storage that their readers expect. Before, a function
+  with `@returns {Promise<1 | 2>}` or a typed async function in a script could stop the
+  program. `new Set([1, null])`, `new Map(...)` and `values.add(5)` in a script follow the
+  JSDoc type of the container in the same way.
+- A record that a JavaScript module makes stores `f64`, also for a field with a JSDoc
+  type such as `1 | 5`, and a typed module stores an `i32`. Both sides can now use, change
+  and return the records, lists and functions of each other. In a program where a script
+  names fixed numbers, each reader converts a number of the other storage, so the two
+  types count as one. Before, such programs stopped or were errors.
+- A script and a typed module can exchange a function whose parameter takes more numbers
+  than its caller gives, such as `(m: f64) => void` for a JSDoc `(m: 1 | 5) => void`. The
+  function converts the parameter and stays the same function.
+- A program that shares a type such as `0.1 | 0.25` between a script and a typed module
+  stores all its fixed fractions as `f64` (`sharesDecimals`). An `f32` cannot hold 0.1, so
+  comparisons, searches and Map keys of the two languages gave different results. A first
+  repair changed the number back at each read, and a review found ten forms that it
+  missed. A program that does not share such a number keeps `f32`.
+- A function, getter, field, constant or generator of a script with a type such as
+  `1 | 5` gives TypeScript code an `f64`. Before, a generic call, a tuple, a pattern, a
+  text or a callback such as `names.map(level)`, `load().then(level)`, `.catch(level)`
+  or `levels.forEach(show)` could stop the program with "typed violation". The number
+  now converts to the type of its place (`inferredSlots`, `scriptResult`).
+- `yield*` converts fixed numbers such as `1 | 2` on their way into a generator of
+  `0.5 | 1 | 2`, also in a script. Before, the reader of the generator stopped.
+- An `i32` beside a value of `0.5 | 2.5 | 'a'`, in a list, a record, a result or a Map,
+  was stored with the fraction lost or stopped the program. Both now use a type that
+  holds all numbers.
+- `list.filter(x => x === 5)` and `find` on a list of `f64 | null` keep the storage of
+  the list.
+- `{ ...row }` with a field of `1 | 3` cannot go to a place that stores an `f64`. The
+  error says to write the field, for example `v: row.v`. Before, a read stopped the
+  program.
+- A second name for a value can stand in a field read, `satisfies`, an assignment, a
+  parameter or a pattern. The proof of new values now finds all of them.
+- `[...levels, 9]` with a `levels` of `(0.5 | 2.5)[]` lost the fractions, because the new
+  list stored an `i32`. It now stores a type for all its elements.
+- `f(...pair, 9)` with a tuple `pair` compared and converted the 9 for the wrong
+  parameter, and the program stopped.
+- `list.reduce(add, 0)` with a function `add` that returns an `f64` gave 0, and
+  `list.reduce((sum: i64, x) => sum + x, 0)` added in 32 bits, also in the version of
+  2026-12-23. The fold now starts with the type that the callback names, for a function in
+  a variable, record, class or parameter as well.
+- `const area = size.w * size.h, { w } = size` at the start of a module never finished
+  compiling, also in the version of 2026-12-23. The question whether `size` is a constant
+  asked itself again for every use (`staticConfiguration`).
+- Two uses of one JavaScript callback, one with null and one without, shared one adapter.
+  The program could stop.
+- A loop over an object of a class with its own `[Symbol.iterator]` knows the type of the
+  numbers. Such a loop was an error before.
+- `then(size)` in a script delivers its `1 | 5` in the storage of an async function, so
+  `Promise.all([load(), word().then(size)])` makes one list. `new Set(levels)` and
+  `new Map([...levels, ['a', 5]])` in a script make a copy that holds an `f64` for each
+  number. Before, both were errors or stopped the program.
+- A script that calls a TypeScript callback, as in `led.watch(state => ...)` or
+  `start({ onLevel: v => ... })` with a JSDoc type of `0 | 1` or `1 | 5`, stopped the
+  program when the callback used the number. The first repair put an adapter around the
+  callback. A review of 1,950 programs showed that `list.includes(callback)` and
+  `off(callback)` then compared two different functions. Now each function converts such a
+  parameter at its entry, and the caller converts the result, so the callback stays the
+  same function in a list, a field, a record or another call (`either`, `accept`). A program
+  without a JavaScript module has the same code as before. The list, Set or Map that a
+  generic helper such as `listOf(level())` makes for a script also has the right storage,
+  and so has `field = await promise` with a Promise that the script received.
+- A function of a script with a `number[]` parameter can add 2.5 to `rows.map(r => r.id)`,
+  although the ids are `1 | 5`. A typed place that reads it stops the program. It does not
+  lose the fraction.
+- `rows.map(row => row.id).forEach(show)` in a script is valid if the comments of `rows`
+  and `show` allow it.
+- `indexOf` and `includes` in a tuple compare an `f64` constant with all its digits.
+- `new Sensor(() => 1, 0.5)` with two arguments of the type `T` stores an `f32` for both.
+  A callback alone no longer decides the type.
+- `[...levels, level()]` stores the numbers of both types also beside a text, false or
+  null. Before, the list could lose a fraction or was refused.
+- `run({ load: () => on ? 1.0 : 0.0 })`, `new Lazy(() => on ? 1.0 : 0.0)` and a Map or Set
+  of such callbacks store the two fractions. TypeScript shows `0 | 1`, so the result was
+  an integer or the program was refused. `new Lazy<f64>(() => 3)` in a written variable,
+  field or parameter converts the 3.
+- A tuple parameter takes its types from the written function type, as in
+  `run(([a, b]) => a * b)`. A `reduce` with a tuple as its sum works in the same way.
+- A constant such as `RATE = 0.1`, a constant table, an enum, a `static readonly` field or
+  a conditional value of a typed module gives a script and typed code the same decimal.
+  A table that mixes fractions and whole numbers, such as `{ low: 0.1, none: 0 }[name]`,
+  converts the value at the read.
+- A script can take a `Promise<1 | 5>`, a function, a callback record or a subclass of its
+  own class from a typed module. Before, such a program was refused or stopped. A sum
+  over a list of fixed numbers, `for (const v of steps) sum += v`, has the storage of the
+  list in a script, and `/** @type {const} */` works around a table.
+- `[a, b] = [b, a]` works with values of an enumeration, also for elements and fields, so
+  a program can sort such a list. Before, it was an error.
+- `new Signal(saved ?? 50)` for a `saved` of `i32 | null`, and a constructor call with any
+  other union of numbers, holds the common type. Before, it was an error.
+- A callback of a self-written generic function needs no types:
+  `fold(list, (sum, v) => sum + v, 0)` and `pipe(5, x => x + 1, x => x * 2)` were errors,
+  because TypeScript shows only `number` for `sum` and `x`. The compiler now writes the
+  exact type arguments of the call into the program (`isHandedOn`).
+- `list.filter(x => x !== null).map(...)` has the type without the null.
+- A callback for a constructor, `new Store(1, (sum, v) => sum + v)`, gets its types in the
+  same way. `const s: Stack<f32> = new Stack([1, 2])` makes a list of the written type.
+- `retry(load)`, `guard(load, other)`, `mapAsync(list, load)` and other generic async
+  functions compile. The `Awaited` type of the SDK did not let the result of
+  `await promise` be a `T`, so each of them was an error.
+- A generic function value, such as `P<i32 | null>` for `type P<A> = (a: A[]) => void`,
+  accepted an `i32[]` and could store a null in it. This is an error now.
+- `const u = last = { v: 5 }`, an imported record, a `let` with several new values, a
+  default of a pattern, `then`, `catch` and `reduce` follow the proof of new values. A
+  second name behind one of them was not found before.
+- After `rows.push(row)`, a read such as `row.size.w` is valid directly behind a test of
+  `row.size`, also if the program stores a null through `rows`. Each test on the way to
+  a nested field counts for itself.
+- `['a', 1] as const` in a `map` for `new Map(...)` and the cast of a new table store the
+  numbers that the place names.
+- In a program that shares a decimal such as 0.1 with a script, sums, folds, `Math` calls
+  and comparisons use `f32` like in all other programs, so they print the same digits.
+- `const s: Stack<i32> = new Stack([])` takes the type of its place, and `() => 5` fits a
+  `() => i32 | null`. Both were errors. The result of a generic helper that returns a
+  function, such as `memo(load)`, has a type in the same way.
+- A store through a union, such as `r.v = null` for `{ v: i32 } | { v: null }`, could
+  change a record that another name knows as only one of the types. A list that went
+  through `f.call(...)`, `f.apply(...)` or a function that a generic function returned
+  could receive a null in the same way, and so could a `T` that is a Promise itself. All
+  of these are errors now. A list of record literals without a written type still accepts
+  every value that one of its literals shows (`compiler/inferred-unions.mjs`), except
+  when a test in the program would then promise a wrong type for another field.
+- `Promise.all`, `race`, `any` and `allSettled` work in a generic function with `T`.
+- `class Fault extends Error` gets a message that says how to write an own error class.
+- A chain such as `p1 = a ? p0 : p0`, `p2 = b ? p1 : p1` doubled the time of the
+  compiler at every step. Callbacks of `map` inside of each other multiplied it as well:
+  12 levels took 69 s and now take 0.5 s.
+- The compiler did not end for two record types that both hold a link to the same type,
+  as in a list of two kinds of nodes with a `next`. A limit of the depth was not enough,
+  because the work doubled at each level. The walk now stops at a type that is already
+  open (`projectedArgument`).
+- In `[{ step: 1, run }, { step: 0.5, run }]` each field `step` kept the type of its own
+  number, because the compiler cannot write out the type of a record with a function. The
+  program stopped, and some forms such as `(on ? { n: 1, f } : { n: 0.5, f }).n / 4`
+  printed a wrong number. The version of 2026-12-23 has the same fault. Each new number
+  now gets the type of its field (`declareNumbers`), also beside methods, getters and
+  class values, and `twice() { return this.n * 2; }` in such a record has the right result
+  type. `rows.at(3) ?? { n: 1, run }` and the arguments of a default parameter such as
+  `draw(o = { size: 1, color })` follow the same rule. A number of an existing record
+  keeps its type.
+- A function that reads `this` can move to another record, as in
+  `{ v: 5, show: a.show }`. The first check of this change compared only the first type
+  of the new record. A second name with a `null` in the field was then accepted, and the
+  function read the null as a number. The compiler now follows each function through the
+  program (`compiler/shared-functions.mjs`). It compares each field that the function
+  reads with the new record and with every place that the record passes. The error names
+  the field.
+- The check also follows a function out of a list pattern, a private field, a parameter
+  property, a method of a literal or a default export. It covers records without a written
+  type, `f.call(record)` and `f.apply(record, list)`. A record is refused only with proof:
+  every function that surely reaches it reads a field that has another storage or is
+  missing. A field that the function only reads may hold fewer values, such as an `i32` for
+  an `i32 | null`. Two records of different parts of a program can use the same names.
+- A new number could take its type before the record beside it had its own. In
+  `const now = { level: list[1].level }` with `list = [{ level: 1 }, { level: 0.5 }]`, the
+  copy then stored an `i32` and lost the fraction without a message. Many forms of this
+  fault are also in the version of 2026-12-23: a list made from a mixed list with `map`,
+  `filter` or a spread, a function result, and a record in a Map. Every reader of a shared
+  slot now asks for the type of the slot (`joinedSlot`). An inferred type also remembers
+  the numbers that it has read, and the compiler finds it again if one of them gets
+  another type later (`outdatedValues`).
+- `m.get('x') ?? { n: 5000000000, run }` is an error now if the records of `m` hold an
+  `i32` in `n`. The version of 2026-12-23 accepted it and kept two number types in one
+  place.
+
+- A function in a record that reads a nested record or list through `this`, such as
+  `{ pos: { x: 0 }, go: function () { this.pos.x++; } }`, stopped the program ("property
+  read requires an ordinary object"). Every version had this fault. The analysis of the
+  containers gave the `this` of the function a site of its own, so the function and the
+  record used two layouts. Both share one site now (`compiler/container-flow.mjs`).
+
+The last review rounds also stopped four faults before they reached `dev_claude`. A chain
+of 65 records was refused, because each link needed one round of the inference. A large
+number behind `??` was cut to 32 bits. One use of `import * as lib` switched off the compact
+lists of the whole program. The first check of copied functions refused 33 of 59 correct
+programs.
+
+**`break` and `continue` with a label.** They worked before this change, but a label
+had a price in some places. Now a loop with a label compiles to the same code as
+without one. `tests/loop-labels.test.mjs` compares the packages.
+
+- A label name that a caller also uses is no longer an error in an expanded callback
+  or method ("Duplicate label").
+- The range analysis follows labelled jumps. Before, one of them removed all ranges of
+  its function, which gave false warnings (98101).
+- A small `finally` block that a `break`, `continue` or `return` leaves itself has a
+  copy for each way out like any other. A loop in it keeps its fast form.
+- Simple generator loops, private iterators and small factory methods are recognized
+  with a label around them.
+- A labelled `switch` keeps its fast form in a loop, and `break` and `break label` in
+  it are one way out of a `finally` block.
+
+A tool gave a label to every loop of 673 collected programs and compared the
+packages: all are identical. 900 random programs with nested labels, `switch`, `try`,
+`finally` and `await` print the same as Node in the interpreter and as native code.
+
+**Type names in variables.** `typeof v === 'string'` reads one byte. The same test with
+`const t = 'string'`, with `const kind = typeof v` or in a `switch (typeof v)` compared
+two texts through several calls. It now reads the byte too, if nothing changes the
+variables after their declaration (`compiler/type-tests.mjs`). A variable that only
+such tests read has no code. A name that changes at run time, a name that comes in as a
+parameter and the names `'object'`, `'function'`, `'bigint'` and `'symbol'` still
+compare texts. A `switch` with one of these labels keeps its table of names, because a
+text compared once is faster than several tests. In the board simulator, a loop step
+that reads a list element and tests its type took 1,628 cycles with a constant name,
+1,991 with a constant `kind` and 1,907 with a `switch`. It now takes 487, 732 and 751.
+The direct form takes 488 and a name that changes 1,631, both as before.
+
+**Comparisons of optional numbers.** `value !== last` with two values of `i32 | null`
+tested both for null, unpacked them and compared the numbers. One instruction compares
+the type and the bits together, so the compiler uses it now if both sides have the same
+type (`equality` in `compiler/numeric-emission.mjs`). An `f64` keeps the old code. In the
+board simulator, one step of a loop took these cycles:
+
+| Comparison | Before | Now |
+|---|---:|---:|
+| `i32 \| null` with the last value | 1,244 | 951 |
+| `f32 \| null` with the last value | 1,249 | 1,015 |
+| `i32 \| null` with a constant | 1,121 | 525 |
+| compare, test for null and use | 952 | 709 |
+
+**Five points of an outside review.** One review looked at the whole branch. All
+five points were correct. The first three were already in the version of 2026-12-23.
+
+- A getter with a number name (`get 0()`) can change a narrowed variable. The analysis
+  of effects did not see it, and the program stopped with "typed violation". Such a
+  use is now a source error (`#hasElements` in `compiler/effects.mjs`). Strings, lists
+  and buffers have no such getters and keep their short check. The analysis now also
+  finds a getter behind a class expression, a generic interface, a static member,
+  `this`, a type parameter or a nested pattern, a method behind a key with several
+  names, a method with a constant computed name, a function that replaced a method in a
+  field or list, and the function that `call` and `apply` run. It also knows that a
+  labelled jump out of a loop over a generator runs the `finally` block of the
+  generator, and that a call can change a variable of `import * as name`.
+- The proof that a program needs no collector allows a cycle made once to keep 4 texts
+  of 64 KiB. It did not count literals. One object with eight references to a literal
+  of 48 KiB could use 384 KiB of the storage limit until reset. A literal of more than
+  512 bytes now counts for each field that can hold it (`runtime/src/gc_proof.rs`).
+  Such cycles also keep at most 256 objects of sites that run once and 256 KiB of
+  fields and entries with their names and shorter literals. At most 64 of these objects
+  are callbacks, 64 captured variables and 64 promises, because the runtime limits their
+  number as well.
+- `compiler/script-numbers.mjs` gives a pattern variable of a JavaScript module a new
+  name such as `n$0`. If the module already used that name, the result was wrong. The
+  new name is now unique in all modules, because `export *` can pass it on.
+- If internal RAM was full, the linker stopped the firmware build before the builder
+  could move the await path to flash. `linkAsyncHot` now reads the report of the
+  linker and links again. A test image that fits only without the group was built
+  this way.
+- `verify-firmware` checked the internal RAM with the figures in `firmware.json`. It
+  now measures the linker map and compares the figures. It also compares the end of
+  static data, all internal RAM sections of the map and their measured sum with the ELF.
+
+**Checks.** The full test run of the last commit is still open.
+
+**Limits.** A called function that contains an `await` always gets a frame of its own,
+also on a path that does not reach it. A method whose result has no proven type is
+called, not expanded. Containers that pass through `Promise.all` or `.then` keep the
+general form.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and
