@@ -23,7 +23,7 @@ function classify(name) {
 		return ['control', 'Checkpoint, depth limit or exceptional control flow'];
 	if (/^(?:abi2_\d+|gpio_\w+|serial_\w+|clock_i64|monotonic_us|date_now|log(?:_error)?|native_call)$/.test(op))
 		return ['boundary', 'Platform interaction or native binding'];
-	if (/^(?:try_|is_undefined|tag_test|unbox|register_initialized|condition)/.test(op))
+	if (/^(?:try_|is_undefined|is_closure|tag_test|function_test|unbox|register_initialized|condition)/.test(op))
 		return ['guarded', 'NG6', 'Tag, shape or presence test'];
 	if (/window|packed_mix|list_pair_room|cursor_numbers|table_rows|^private_i32_run$/.test(op))
 		return ['guarded', 'NG7', 'Storage extent, layout or aliasing check'];

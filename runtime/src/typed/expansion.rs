@@ -325,7 +325,7 @@ impl Plan<'_> {
             return true;
         }
         match op.opcode {
-            1 | 3 | 12..=16 | 27 | 30 | 31 | 38 | 60 | 65..=70 | 73 | 81 | 83 => false,
+            1 | 3 | 12..=16 | 27 | 30 | 31 | 38 | 60 | 65..=70 | 73 | 81 | 83 | 85 | 86 => false,
             4..=11 => has(&self.proof.references, op.a),
             39 => text(op.b),
             54 => !matches!(op.b, 3..=5 | 7 | 8 | 19 | 30 | 36..=55 | 57..=80),
@@ -340,7 +340,7 @@ impl Plan<'_> {
     /// Whether the instruction can remove a stored reference.
     fn stores(op: &Instruction) -> bool {
         match op.opcode {
-            0 | 1 | 3..=17 | 27 | 30 | 31 | 37 | 38 | 54 | 60 | 65..=70 | 72 | 73 | 81 | 83 => {
+            0 | 1 | 3..=17 | 27 | 30 | 31 | 37 | 38 | 54 | 60 | 65..=70 | 72 | 73 | 81 | 83 | 85 | 86 => {
                 false
             }
             55 => !matches!(op.b, 0 | 1 | 3 | 5 | 12 | 13 | 18 | 19 | 32..=34 | 37..=44
@@ -396,7 +396,7 @@ impl Plan<'_> {
             // replaces it in the next pass, so it saves the release.
             let mut reused: Registers =
                 std::array::from_fn(|i| definitions(self.f, pc, 0)[i] & self.text[i]);
-            let reads = matches!(op.opcode, 0 | 3 | 4 | 17 | 38 | 69 | 73 | 81 | 83)
+            let reads = matches!(op.opcode, 0 | 3 | 4 | 17 | 38 | 69 | 73 | 81 | 83 | 85 | 86)
                 || op.opcode == 55 && !crate::values::needs_storage_budget(op.b);
             if !reads && !self.quiet[pc] {
                 let reps = self.f.register_reps.as_deref().unwrap();
@@ -422,7 +422,7 @@ impl Plan<'_> {
     /// The register of the object that the instruction loads a value from.
     fn object(op: &Instruction) -> Option<usize> {
         match op.opcode {
-            38 | 73 | 81 | 83 => Some(op.b),
+            38 | 73 | 81 | 83 | 86 => Some(op.b),
             55 if op.b == 1 => Some(op.c & 0xffff),
             _ => None,
         }

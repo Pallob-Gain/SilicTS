@@ -13,7 +13,7 @@ pub(super) fn fixed_result(instruction: Instruction, constants: &[Value], states
     match instruction.opcode {
         0 => Rep::of(&constants[instruction.b]),
         1 => states.get(instruction.b).copied().unwrap_or(Rep::Dyn),
-        9..=12 | 20 | 26 | 68 => Rep::Bool,
+        9..=12 | 20 | 26 | 68 | 85 => Rep::Bool,
         69 => Rep::Dyn, // BOX intentionally forgets the source representation.
         72 if instruction.b < Rep::RECORD
             && matches!(constants.get(instruction.b), Some(Value::RecordLayout(_))) =>
@@ -203,6 +203,12 @@ fn derive_registers(
                 }
             }
             33 => proof.merge(destination, previous[instruction.b].result),
+            // The parameter had this type at each creation of a closure.
+            86 => {
+                let input = previous.get(instruction.c & 0xffff)
+                    .and_then(|signature| signature.inputs.get(instruction.c >> 16));
+                proof.merge(destination, input.copied().unwrap_or(Rep::Dyn));
+            }
             38 => {
                 if let Some(rep) = cells.result(instruction.b) { proof.merge(destination, rep); }
             }
@@ -501,6 +507,32 @@ impl Evidence {
     }
 }
 
+/// The instructions that something else than the previous one can start.
+fn entry_points(function: &Function) -> Vec<bool> {
+    let mut entries = vec![false; function.code.len()];
+    let jumps = function.code.iter().filter(|op| matches!(op.opcode, 14 | 15)).map(|op| op.c);
+    for target in jumps.chain(function.handlers.iter().map(|handler| handler.catch_pc)) {
+        if let Some(entry) = entries.get_mut(target) { *entry = true; }
+    }
+    entries
+}
+
+/// Whether a direct call only hands the captured value of a closure on to the
+/// parameter that got it when the closure was created. The value adds no type
+/// there. Without this rule the first round, which knows no parameter, would
+/// keep the parameter opaque for ever.
+fn passes_capture(function: &Function, entries: &[bool], call: usize, arg: usize, index: usize) -> bool {
+    let target = function.code[call].b;
+    let mut pc = call;
+    while pc != 0 && !entries[pc] {
+        pc -= 1;
+        let op = &function.code[pc];
+        if op.opcode == 63 && op.c & 0xffff == arg { return false; }
+        if writes(op) == Some(arg) { return op.opcode == 86 && op.c == index << 16 | target; }
+    }
+    false
+}
+
 /// The signatures that four rounds prove, and the registers that they imply.
 fn derive(
     functions: &[Function],
@@ -527,6 +559,9 @@ fn derive(
             opaque[op.b] = true;
         }
     }
+    let entries: Vec<_> = functions.iter()
+        .map(|f| if f.code.iter().any(|op| op.opcode == 86) { entry_points(f) } else { vec![true; f.code.len()] })
+        .collect();
     // A bounded number of synchronous rounds is part of the wire format.
     // Seed every entry and result with Dyn so recursive or long call chains
     // cannot use a serialized claim (or a partial current round) as evidence.
@@ -557,15 +592,17 @@ fn derive(
             .collect();
         for (id, function) in functions.iter().enumerate() {
             let reps = &round[id];
-            for op in &function.code {
+            for (pc, op) in function.code.iter().enumerate() {
                 match op.opcode {
                     // Only CLOSURE and direct calls supply the captures. An
                     // unknown caller can choose the arguments that follow.
                     33 | 41 => {
                         let args = arguments(op.window_operand(), function.registers).unwrap();
                         let known = if opaque[op.b] { functions[op.b].captures } else { args.len() };
-                        for (slot, arg) in next[op.b].inputs.iter_mut().zip(args).take(known) {
-                            observe(slot, reps[arg]);
+                        for (index, arg) in args.enumerate().take(known) {
+                            if !passes_capture(function, &entries[id], pc, arg, index) {
+                                observe(&mut next[op.b].inputs[index], reps[arg]);
+                            }
                         }
                     }
                     36 => {
@@ -633,4 +670,42 @@ pub(crate) fn verify_program(
         check_registers(function, &registers[id])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{function, instruction as op};
+
+    /// A closure of function 1 captures an i32. The caller reads it back and
+    /// passes it to a direct call. `between` comes before the call.
+    fn captured(between: &[Instruction]) -> Vec<(Signature, Vec<Rep>)> {
+        let mut code = vec![op(0, 1, 0, 0), op(36, 2, 1, 1 << 16 | 1), op(85, 0, 2, 1), op(86, 3, 2, 1)];
+        code.extend(between);
+        code.extend([op(33, 4, 1, 1 << 16 | 3), op(27, 4, 0, 0)]);
+        let inner = Function { arity: 1, captures: 1, ..function(vec![op(16, 0, 0, 0)], 1) };
+        let number = Value::primitive(crate::primitives::Primitive::new(6, 7).unwrap());
+        derive_program(&[function(code, 6), inner], &[number, Value::String("x".into())], &[], [0]).unwrap()
+    }
+
+    #[test]
+    fn a_capture_has_the_type_of_the_parameter() {
+        let i32 = Rep::Primitive(6);
+        for between in [&[][..], &[op(0, 5, 1, 0)], &[op(65, 0, 0, 0), op(3, 5, 3, 0)]] {
+            let proof = captured(between);
+            assert_eq!(proof[1].0.inputs, [i32]);
+            assert_eq!((proof[0].1[0], proof[0].1[3]), (Rep::Bool, i32));
+        }
+    }
+
+    #[test]
+    fn every_other_argument_counts_for_the_parameter() {
+        // Another value, a copy of the capture, a value that a jump can
+        // bring, and a capture that is no argument of its own index.
+        for between in [&[op(0, 3, 1, 0)][..], &[op(3, 3, 3, 0)], &[op(14, 0, 0, 5)]] {
+            let proof = captured(between);
+            assert_eq!(proof[1].0.inputs, [Rep::Dyn]);
+            assert_eq!(proof[0].1[3], Rep::Dyn);
+        }
+    }
 }

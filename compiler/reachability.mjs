@@ -20,6 +20,17 @@ export function compiledNode(compiler, node) {
 
 const functionOperand = new Set([OP.CALL, OP.ASYNC_CALL, OP.GENERATOR_CALL, OP.CLOSURE]);
 
+/** The function that an instruction names, if any. */
+export const namedFunction = ([op, , b, c]) => functionOperand.has(op) ? b :
+	op === OP.FUNCTION_TEST ? c : op === OP.CLOSURE_CAPTURE ? c & 0xffff : undefined;
+
+function renumberFunction(ins, ids) {
+	const id = ids.get(namedFunction(ins));
+	if (id === undefined) return;
+	if (functionOperand.has(ins[0])) ins[2] = id;
+	else ins[3] = ins[0] === OP.FUNCTION_TEST ? id : (ins[3] & 0xffff0000 | id) >>> 0;
+}
+
 // A call may have been inlined or replaced by a loop after its callee
 // was queued. Call sites and the arity table are not proof of a live body.
 // All VM, GUI and device entry points must participate before renumbering.
@@ -36,9 +47,10 @@ export function pruneLoweredProgram(program) {
 	for (const [entry, field] of callbacks) if (entry[field] != null) live.add(entry[field]);
 	// Set iterators visit appended entries, including recursively reachable closures.
 	for (const id of live) {
-		for (const [op, , target] of program.functions[id].instructions) {
-			if (functionOperand.has(op)) live.add(target);
-			else if (op === OP.NATIVE_CALL) imports.add(target);
+		for (const ins of program.functions[id].instructions) {
+			const target = namedFunction(ins);
+			if (target !== undefined) live.add(target);
+			else if (ins[0] === OP.NATIVE_CALL) imports.add(ins[2]);
 		}
 	}
 	if (live.size === program.functions.length && imports.size === program.nativeImports.length) {
@@ -64,8 +76,7 @@ export function pruneLoweredProgram(program) {
 		const source = program.sourceMap.positions.get(fn.id);
 		fn.id = ids.get(fn.id);
 		if (source) positions.set(fn.id, source);
-		for (const ins of fn.instructions)
-			if (functionOperand.has(ins[0])) ins[2] = ids.get(ins[2]);
+		for (const ins of fn.instructions) renumberFunction(ins, ids);
 	}
 	program.sourceMap.positions = positions;
 	program.functions = functions;
@@ -82,10 +93,11 @@ export function pruneLoweredProgram(program) {
 	rebuildConstants(program);
 }
 
-/** Let a copy of an instruction follow its switch table when the program is pruned. Returns the copy. */
+/** Let a copy of an instruction follow its switch table when the program is pruned, and its source call. Returns the copy. */
 export function followTable(program, instruction, copy) {
-	const table = program.switchTableLoads?.get(instruction);
+	const table = program.switchTableLoads?.get(instruction), site = program.callbackSites?.get(instruction);
 	if (table !== undefined) program.switchTableLoads.set(copy, table);
+	if (site) program.callbackSites.set(copy, site);
 	return copy;
 }
 

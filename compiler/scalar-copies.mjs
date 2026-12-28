@@ -56,7 +56,7 @@ export function foldRecordCopies(compiler, fn, reps, info, boundary, reads) {
 // Operations that read a value from the operand itself, not from a window.
 // The window of these two tests is that one operand.
 const OPERANDS = new Set([OP.MOVE, OP.ADD, OP.EQ, OP.TEXT, OP.CELL_SET, OP.TAG_TEST, OP.BOX, OP.UNBOX,
-	OP.FIELD_GET, OP.FIELD_SET, OP.SEQ_GET, OP.SEQ_SET, OP.SEQ_AT, OP.SEQ_OP]);
+	OP.FIELD_GET, OP.FIELD_SET, OP.SEQ_GET, OP.SEQ_SET, OP.SEQ_AT, OP.SEQ_OP, OP.FUNCTION_TEST, OP.CLOSURE_CAPTURE]);
 const readsOperand = ([op, , selector, last]) => op === OP.VALUE_OP ? selector === VALUE.TRUTHY || selector === VALUE.NULLISH : OPERANDS.has(op) && !(op === OP.MOVE && last);
 const SUSPENDS = new Set([OP.AWAIT, OP.GENERATOR_START, OP.GENERATOR_YIELD]);
 const FORWARD_LIMIT = 48;

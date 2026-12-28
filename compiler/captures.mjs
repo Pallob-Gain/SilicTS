@@ -17,7 +17,7 @@ function constantCell(code, handlers, register, parameter) {
 	const states = new Uint8Array(code.length + 1);
 	states[0] = parameter ? ASSIGNED : 0;
 	const after = ([op, a, b], state) => a !== register ? state :
-		op === OP.CELL ? b === 65535 ? EMPTY : ASSIGNED : op === OP.CELL_SET || op === OP.MOVE ? ASSIGNED : state;
+		op === OP.CELL ? b === 65535 ? EMPTY : ASSIGNED : op === OP.CELL_SET || op === OP.MOVE || op === OP.CLOSURE_CAPTURE ? ASSIGNED : state;
 	for (let changed = true; changed;) {
 		changed = false;
 		const flow = (target, state) => {

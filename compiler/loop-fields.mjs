@@ -12,7 +12,7 @@ const field = operand => operand & 0xffff, kind = operand => (operand >>> 16) & 
 const QUIET = new Set([OP.CONST, OP.LOAD_STATE, OP.STORE_STATE, OP.MOVE, OP.ADD, OP.SUB, OP.MUL, OP.DIV, OP.MOD, OP.EQ,
 	OP.LT, OP.LE, OP.NOT, OP.NEG, OP.JUMP, OP.JUMP_FALSE, OP.RETURN, OP.THROW, OP.TEXT, OP.CELL, OP.CELL_GET, OP.CELL_SET,
 	OP.BUFFER_OP, OP.PRIMITIVE, OP.POLL, OP.PANIC, OP.UNWRAP, OP.TAG_TEST, OP.BOX, OP.UNBOX, OP.STRUCT_NEW, OP.FIELD_GET,
-	OP.SEQ_GET, OP.SEQ_SET, OP.SEQ_AT, OP.SEQ_OP]);
+	OP.SEQ_GET, OP.SEQ_SET, OP.SEQ_AT, OP.SEQ_OP, OP.FUNCTION_TEST, OP.CLOSURE_CAPTURE]);
 
 /** Loops with one entry, widest first. A loop spans from its header to its
  * last back edge. An error can enter a handler inside only from inside. */

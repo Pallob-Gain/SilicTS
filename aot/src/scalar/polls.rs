@@ -34,7 +34,7 @@ impl Polls {
                 }
                 Operation::Poll | Operation::Jump { .. } | Operation::Branch { .. }
                 | Operation::KnownTagTest { .. } | Operation::ProvenUnwrap => incoming,
-                Operation::Value { opcode: 3, a, .. } if f.storage_free(a) => incoming,
+                Operation::Value { opcode: 3 | 85, a, .. } if f.storage_free(a) => incoming,
                 Operation::Value { opcode: 0 | 3 | 5..=13 | 60 | 68 | 70, .. }
                     if analysis.pure[pc] => incoming,
                 // A mixed read can join a managed expression (string ADD).

@@ -323,6 +323,13 @@ impl Machine<'_> {
         )
     }
 
+    pub(super) fn is_closure(&self, register_id: usize, function: usize) -> bool {
+        matches!(
+            self.registers.get(register_id),
+            Some(Some(Value::Callable(callable))) if callable.is_closure_of(function)
+        )
+    }
+
     #[inline]
     pub(super) fn input_scalar(&self, register_id: usize) -> (u8, u64) {
         self.registers.get(register_id).and_then(Option::as_ref)
@@ -4074,6 +4081,14 @@ impl Machine<'_> {
                 let tag = typed::Rep::of(register(registers, b)?).id();
                 Some(Value::Bool(c & (1usize << tag) != 0))
             }
+            85 => Some(Value::Bool(matches!(register(registers, b)?,
+                Value::Callable(callable) if callable.is_closure_of(c)))),
+            86 => {
+                let Value::Callable(callable) = register(registers, b)? else {
+                    return Err(typed::panic::BAD_CAPTURES.into());
+                };
+                Some(callable.capture(c & 0xffff, c >> 16).ok_or(typed::panic::BAD_CAPTURES)?)
+            }
             70 => {
                 let value = Self::checked_unbox(register(registers, b)?, c)?;
                 // In-place validation keeps the existing root and string charge.
@@ -4331,6 +4346,8 @@ impl Machine<'_> {
                 82 => self.perform::<82>(a, b, c),
                 83 => self.perform::<83>(a, b, c),
                 84 => self.perform::<84>(a, b, c),
+                85 => self.perform::<85>(a, b, c),
+                86 => self.perform::<86>(a, b, c),
 
                 _ => self.trap(typed::panic::BAD_OPCODE),
             };

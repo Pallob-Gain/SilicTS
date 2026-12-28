@@ -751,7 +751,7 @@ impl Program {
                     // already in the same representation as a managed MOVE.
                     69 if c == 0 => Operation::Value { opcode: 3, a, b, c },
                     69 => return Err("invalid AOT box operand".into()),
-                    0..=64 | 67 | 68 | 70 | 72..=74 | 81..=84 => Operation::Value { opcode, a, b, c },
+                    0..=64 | 67 | 68 | 70 | 72..=74 | 81..=86 => Operation::Value { opcode, a, b, c },
                     _ => return Err(format!("unsupported AOT opcode {opcode}")),
                 };
                 let catch = match function.handler_at[pc] {
@@ -904,14 +904,14 @@ impl Program {
                 }
                 match block.operation {
                     Operation::Value { opcode, a, b, c } => {
-                        if !matches!(opcode, 0..=13 | 17..=26 | 28..=32 | 34..=64 | 67 | 68 | 70 | 72..=74 | 81..=84) {
+                        if !matches!(opcode, 0..=13 | 17..=26 | 28..=32 | 34..=64 | 67 | 68 | 70 | 72..=74 | 81..=86) {
                             return Err("unsupported AOT value operation".into());
                         }
                         register(a)?;
                         if b > u16::MAX as usize || c > u32::MAX as usize {
                             return Err("invalid AOT instruction operand".into());
                         }
-                        if matches!(opcode, 3..=13 | 17 | 23..=26 | 30..=32 | 37..=40 | 42..=46 | 50..=52 | 68 | 70 | 73 | 74 | 81..=84)
+                        if matches!(opcode, 3..=13 | 17 | 23..=26 | 30..=32 | 37..=40 | 42..=46 | 50..=52 | 68 | 70 | 73 | 74 | 81..=86)
                             && !(opcode == 37 && b == u16::MAX as usize)
                         {
                             register(b)?;
@@ -951,6 +951,14 @@ impl Program {
                             if opcode == 41 && (!callee.is_async || count != callee.arity) {
                                 return Err("invalid AOT async call target or arguments".into());
                             }
+                        }
+                        if opcode == 85 && c >= self.functions.len() {
+                            return Err("invalid AOT function test target".into());
+                        }
+                        if opcode == 86
+                            && self.functions.get(c & 0xffff).is_none_or(|callee| c >> 16 >= callee.captures)
+                        {
+                            return Err("invalid AOT closure capture".into());
                         }
                         if opcode == 42 && !function.is_async {
                             return Err("AOT await requires an async function".into());

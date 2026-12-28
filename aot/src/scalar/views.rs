@@ -119,7 +119,7 @@ fn keeps_bodies(a: &Analysis, operation: Operation, pc: usize) -> bool {
         Operation::Value { opcode: 55, b: selector, .. } =>
             matches!(selector, 1 | 3 | 5..=7 | 32..=44 | 160..=172) || a.pure[pc],
         Operation::Value { opcode, .. } => matches!(opcode,
-            0..=13 | 17 | 30..=32 | 37..=39 | 54 | 60 | 67..=70 | 72..=74 | 81..=84) || a.pure[pc],
+            0..=13 | 17 | 30..=32 | 37..=39 | 54 | 60 | 67..=70 | 72..=74 | 81..=86) || a.pure[pc],
         Operation::Call { .. } => a.pure[pc],
         _ => true,
     }

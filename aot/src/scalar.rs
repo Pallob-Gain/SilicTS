@@ -876,7 +876,7 @@ fn never_number(program: &Program, function: &Function, values: &Values) -> Vec<
                                 | Constant::Symbol(_)
                         )
                     ),
-                    Operation::KnownTagTest { .. } | Operation::Value { opcode: 68 | 72, .. } => true,
+                    Operation::KnownTagTest { .. } | Operation::Value { opcode: 68 | 72 | 85, .. } => true,
                     Operation::Value { opcode: 73, c, .. } => field_kind(c) != Kind::Number,
                     Operation::Value { opcode: 3, b, .. } => operand(pc, b),
                     Operation::Value {
@@ -1506,12 +1506,13 @@ fn infer_values(
                             states::result(function, a, b).unwrap_or(Kind::Dynamic),
                         38 if evidence.native_strings && proof == Proof::Function =>
                             cells::result(function, a, b).unwrap_or(Kind::Dynamic),
-                        9..=12 | 55 | 68 | 84 if evidence.native_strings
+                        9..=12 | 55 | 68 | 84..=86 if evidence.native_strings
                             && strings::read(function, block.operation).is_some() => {
                             // Only an always-scalar destination can defer the
                             // store. A mixed owner still requires managed assignment.
                             let kind = match opcode {
-                                9..=12 | 68 => Kind::Bool,
+                                9..=12 | 68 | 85 => Kind::Bool,
+                                86 => verified_kind(function, a).unwrap_or(Kind::Dynamic),
                                 55 if b != 64 => verified_kind(function, a).unwrap_or(Kind::Dynamic),
                                 _ if function.bindings.machine_numbers => Kind::Primitive(6),
                                 _ => Kind::Number,
@@ -2495,7 +2496,7 @@ fn prune_dead_scalar_temporaries(
         // SEQ_SET consumes three registers, and SEQ_OP packs a one-based source in the low bits.
         if let Operation::Value { opcode, .. } = block.operation {
             // Keep full materialization for a future opcode.
-            if !matches!(opcode, 0..=61 | 67 | 68 | 70 | 72..=74 | 81..=84) {
+            if !matches!(opcode, 0..=61 | 67 | 68 | 70 | 72..=74 | 81..=86) {
                 return;
             }
         }
@@ -2631,7 +2632,7 @@ impl Analysis {
                     for (keep, safe) in covered_by_plan.iter_mut().zip(covered) {
                         *keep &= safe;
                     }
-                } else if !matches!(opcode, 0..=41 | 43..=61 | 67 | 68 | 70 | 72..=74 | 81..=84) {
+                } else if !matches!(opcode, 0..=41 | 43..=61 | 67 | 68 | 70 | 72..=74 | 81..=86) {
                     return;
                 }
             }

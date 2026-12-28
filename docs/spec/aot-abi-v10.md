@@ -1259,6 +1259,31 @@ it stands at depth 1, or at depth 2 during the turn of its caller. The host
 therefore bounds its depth by its direct callers, like that of an ordinary
 function. A body that a closure or a generator can enter has no bound.
 
+### Known functions of a callback
+
+`FUNCTION_TEST` and `CLOSURE_CAPTURE` ([package rules](package-v40.md#known-functions-of-a-callback))
+have these helpers:
+
+```c
+int32_t uvm_aot_is_closure(Context *ctx, uint32_t value, uint32_t function);
+int32_t uvm_aot_function_test(Context *ctx, uint32_t destination, uint32_t value, uint32_t function);
+int32_t uvm_aot_closure_capture(Context *ctx, uint32_t destination, uint32_t value, uint32_t capture);
+```
+
+`uvm_aot_is_closure` returns 1 if the slot holds a closure of the function and 0 for
+every other value. It changes nothing and cannot fail. A verified body keeps the
+answer in a native Boolean and branches on it. `uvm_aot_function_test` stores the same
+answer in the frame for a body without native registers. `uvm_aot_closure_capture`
+stores the captured value or cell as an owned value in the destination slot. Bits 16
+to 31 of its last operand hold the index and bits 0 to 15 the function. It traps for a
+value that is no closure of that function. Verified code reads a captured scalar back
+from the slot.
+
+The direct call after a test is an ordinary `CALL` or `ASYNC_CALL`. It can use a
+scalar kernel, a lent argument window or an expanded body like any other. The
+function also stays reachable through its closure, so its parameters keep the types
+of an entry from outside.
+
 ### Async scalar entries
 
 Bit 8 of a scalar kernel version is `SCALAR_ASYNC`. The remaining bits

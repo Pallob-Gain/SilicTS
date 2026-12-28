@@ -327,6 +327,12 @@ pub(crate) fn find(program: &Program) -> Vec<Vec<Table>> {
         .collect();
     let mut flow = Flow::new(next);
     let result = |target: usize| base[target] + webs[target].len();
+    // The captures that a caller of the closure can read as well.
+    let read_outside: std::collections::BTreeSet<usize> = functions.iter().flat_map(|function| &function.blocks)
+        .filter_map(|block| match block.operation {
+            Operation::Value { opcode: 86, c, .. } => Some(c),
+            _ => None,
+        }).collect();
     let parameter = |target: usize, register: usize| {
         webs[target]
             .entry(register)
@@ -381,8 +387,14 @@ pub(crate) fn find(program: &Program) -> Vec<Vec<Table>> {
                         for i in 0..c >> 16 {
                             if let Some(value) = parameter(target, i) {
                                 flow.join(read((c & 0xffff) + i)?, value);
+                            } else if read_outside.contains(&(i << 16 | target)) {
+                                flow.join(0, read((c & 0xffff) + i)?);
                             }
                         }
+                    }
+                    Operation::Value { opcode: 86, b, c, .. } => {
+                        flow.join(0, read(b)?);
+                        flow.join(written, parameter(c & 0xffff, c >> 16).unwrap_or(0));
                     }
                     Operation::Call {
                         target, arguments, ..

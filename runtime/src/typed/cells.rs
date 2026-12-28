@@ -89,6 +89,12 @@ impl Cells {
                         for slot in args.len()..functions[op.b].arity { open[base[op.b] + slot] = true; }
                         for (slot, arg) in args.enumerate() { join(&mut parent, at + arg, base[op.b] + slot); }
                     }
+                    // The captured cell is one that some CLOSURE of the
+                    // function passed to the same parameter.
+                    86 => {
+                        join(&mut parent, at + op.a, base[op.c & 0xffff] + (op.c >> 16));
+                        open[at + op.b] = true;
+                    }
                     _ => {
                         for slot in instruction_reads(op, f.registers).chain(writes(op)) { open[at + slot] = true; }
                         // A resumed generator also receives its status.
@@ -206,7 +212,7 @@ fn assigned_first(f: &Function, register: usize) -> bool {
         for (pc, op) in f.code.iter().enumerate() {
             let next = match op.opcode {
                 37 if op.a == register => if op.b == 65535 { EMPTY } else { ASSIGNED },
-                3 | 39 if op.a == register => ASSIGNED,
+                3 | 39 | 86 if op.a == register => ASSIGNED,
                 _ => states[pc],
             };
             if matches!(op.opcode, 14 | 15) { flow(&mut states, op.c, next); }
@@ -255,7 +261,7 @@ mod tests {
                     0 => Some(I32),
                     3 | 60 => reps[op.b],
                     38 => view.result(op.b),
-                    36 | 37 | 33 | 40 => Some(Rep::Dyn),
+                    36 | 37 | 33 | 40 | 86 => Some(Rep::Dyn),
                     _ => continue,
                 };
                 reps[op.a] = match (reps[op.a], rep) { (Some(old), Some(new)) if old != new => Some(Rep::Dyn), (old, new) => new.or(old) };
@@ -308,6 +314,23 @@ mod tests {
         // Its register also receives an ordinary value or a caught error.
         open(&|f| f[0].code[1] = op(0, 0, 0, 0));
         open(&|f| f[0].handlers = vec![crate::Handler { start: 0, end: 1, catch_pc: 4, register: 0 }].into());
+    }
+
+    #[test]
+    fn a_cell_read_back_from_its_closure_keeps_its_class() {
+        // The caller takes the variable out of the closure, reads it and
+        // calls the function with it.
+        let caller = |write: crate::Instruction| function(vec![op(37, 0, 65535, 0), op(0, 1, 0, 0), op(39, 0, 1, 0), op(36, 2, 1, 1 << 16),
+            op(85, 5, 2, 1), op(86, 3, 2, 1), write, op(38, 4, 3, 0), op(33, 5, 1, 1 << 16 | 3), op(27, 5, 0, 0)], 7);
+        let mut functions = shared();
+        functions[0] = caller(op(65, 0, 0, 0));
+        let (reps, assigned) = kinds(&mut functions, &[0]);
+        assert_eq!((reps[0][4], reps[1][1]), (I32, I32));
+        assert_eq!((assigned[0][3], assigned[1][0]), (Some(I32), Some(I32)));
+        // A write through the capture is a write of the variable.
+        functions[0] = caller(op(39, 3, 6, 0));
+        functions[0].code.insert(0, op(0, 6, 1, 0));
+        assert_eq!(kinds(&mut functions, &[0]).0[1][1], Rep::Dyn);
     }
 
     #[test]
