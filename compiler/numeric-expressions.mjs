@@ -2167,7 +2167,8 @@ export function machineExpressions(validator, declarations, options) {
 			part.getCallSignatures().some(namesCall) || part.getConstructSignatures().some(namesCall) ||
 			!types.nativeKind(part) && !(part.symbol?.declarations ?? []).some(decl => builtins?.isOwnedSource(decl.getSourceFile())) &&
 				checker.getPropertiesOfType(part).some(p => names(checker.getTypeOfSymbol(p))));
-		const shown = checker.getNonNullableType(type), found = (isWanted === isDecimal || !annotated(type)) && (shown.isUnion() ? shown.types : [shown]).some(inside);
+		// A script stores the 5 of Mode.Fast as an f64. A typed module reads the i32 of its enum.
+		const shown = checker.getNonNullableType(type), found = (isWanted === isDecimal || !annotated(type) || (enumWidth(type) ?? 'f64') !== 'f64') && (shown.isUnion() ? shown.types : [shown]).some(inside);
 		known.set(type, found);
 		return found;
 	}
