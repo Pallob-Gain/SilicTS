@@ -5,7 +5,7 @@ import { decodeOutput } from './protocol.mjs';
 // UVM40 reads rooted fields directly and forwards scalar arguments.
 // Check startup and resumed frames independently, including the final report.
 // A loop with an await has one jump in front of it.
-export const accountingCounts = { main: [98971], extended: [246104, 254], async: [27, 6540] };
+export const accountingCounts = { main: [98768], extended: [245798, 237], async: [27, 6509] };
 
 export function accountingJobs() {
 	return Object.keys(accountingCounts).map(entry => {
