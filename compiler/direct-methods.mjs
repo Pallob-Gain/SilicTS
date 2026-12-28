@@ -6,6 +6,7 @@ import { assignedReceiver, receiverChoice, MAX_RECEIVER_TABLES } from './class-c
 import { parameterChoices, reserveClassDispatch } from './receiver-tables.mjs';
 import { classTags } from './class-tags.mjs';
 import { ownMethods } from './own-methods.mjs';
+import { memberKey } from './private-names.mjs';
 
 const has = (node, kind) => node.modifiers?.some(m => m.kind === kind);
 const decorated = node => ts.canHaveDecorators(node) && ts.getDecorators(node)?.length;
@@ -98,6 +99,8 @@ export function factoryExits(body) {
 	if (walk(body) === false && values.length) return values;
 }
 
+const slotKey = slot => { const { name } = slot.method ?? slot.get ?? slot.set; return memberKey(name) ?? name.text; };
+
 // The receiver proof differs by package format. Both formats must
 // nevertheless observe the same shadowing and accessor semantics.
 export function declaredClassMembers(node, base) {
@@ -120,8 +123,9 @@ export function declaredClassMembers(node, base) {
 		// An abstract member declares a type. The object never has it.
 		if (has(member, ts.SyntaxKind.AbstractKeyword)) continue;
 		if (!member.name || ts.isComputedPropertyName(member.name)) return;
-		if (ts.isPrivateIdentifier(member.name)) continue;
-		const key = member.name.text;
+		const key = memberKey(member.name) ?? (ts.isPrivateIdentifier(member.name) ? undefined : member.name.text);
+		// A private name with a brand shadows nothing.
+		if (key === undefined) continue;
 		if (!key || key === '__proto__' || key === 'constructor') return;
 		if (ts.isMethodDeclaration(member) && member.body && !own.has(key)) {
 			members.set(key, { method: member });
@@ -475,8 +479,7 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 			let target = node;
 			while (wrapper(target.parent)) target = target.parent;
 			const key = ts.isPropertyAccessExpression(node) ? node.name : node.argumentExpression;
-			const name = ts.isPropertyAccessExpression(node) && ts.isIdentifier(key) ||
-				ts.isElementAccessExpression(node) && ts.isStringLiteralLike(key) ? key.text : undefined;
+			const name = ts.isPropertyAccessExpression(node) ? memberKey(key) : ts.isStringLiteralLike(key) ? key.text : undefined;
 			const base = node.expression.kind === ts.SyntaxKind.SuperKeyword;
 			const members = name && !ts.isOptionalChain(node) && (base ? superMethods(node.expression) : origin(node.expression));
 			const assigned = name && !base && !ts.isOptionalChain(node) && !members?.has(name) && assignedChoice(node, name);
@@ -498,7 +501,7 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 			if (ts.isDeleteExpression(target.parent) || assigning && !member?.set && !accessors) {
 				if (ts.isPropertyAccessExpression(node)) {
 					if (name === 'prototype' || name === '__proto__' || !plainLiteral(node.expression))
-						written.add(node.name.text);
+						written.add(name ?? key.text);
 				} else writeKey(node.argumentExpression);
 			}
 			if (member?.method) {
@@ -526,7 +529,7 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 	const mayWrite = name => written.has(name) ||
 		numericKeys && (name === 'NaN' || !Number.isNaN(Number(name)));
 	for (const [access, slot] of sites) {
-		if (mayWrite((slot.method ?? slot.get ?? slot.set).name.text)) sites.delete(access);
+		if (mayWrite(slotKey(slot))) sites.delete(access);
 	}
 	const budgets = new Map();
 	for (const [access, choice] of branches) {
@@ -540,7 +543,7 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 	for (const [access, slot] of sites) {
 		if (!slot.method || access.expression.kind === ts.SyntaxKind.SuperKeyword) continue;
 		const members = origin(access.expression);
-		if (members?.get(slot.method.name.text) !== slot) continue;
+		if (members?.get(slotKey(slot)) !== slot) continue;
 		const chain = forwardedThisChain(compiler, slot.method, access.parent, members, mayWrite);
 		if (!chain) continue;
 		const { next, wrappers: path } = chain;

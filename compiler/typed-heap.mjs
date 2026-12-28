@@ -7,6 +7,7 @@ import { argumentLayouts } from './argument-layouts.mjs';
 import { machineFamilies } from './record-families.mjs';
 import { temporarySites } from './temporary-records.mjs';
 import { promoteMachineGroup, machineFieldHelper, machineFieldMethods, machineRecordGroups, machineRecordFactories } from './native-records.mjs';
+import { memberKey } from './private-names.mjs';
 import { privateDataField } from './private-slots.mjs';
 import { scalarReceivers } from './scalar-dispatch.mjs';
 import { projectClasses } from './scalar-classes.mjs';
@@ -41,7 +42,7 @@ function binding(node) {
 		ts.isVariableDeclarationList(node.parent) && !!(node.parent.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const));
 }
 function keyOf(node) {
-	if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.name)) return node.name.text;
+	if (ts.isPropertyAccessExpression(node)) return memberKey(node.name);
 	if (ts.isElementAccessExpression(node) && ts.isStringLiteralLike(node.argumentExpression)) return node.argumentExpression.text;
 }
 const validKey = key => key && key !== '__proto__' && key.isWellFormed() && Buffer.byteLength(key, 'utf8') <= 4096;
@@ -147,7 +148,7 @@ function eraseDataClasses(compiler, uses, constructors, closed, classes, brands,
 			if (!statement.name || statement.modifiers?.length || !record?.plain ||
 				compiler.resolveSymbol(statement.name)?.declarations?.length !== 1 ||
 				statement.members.some(m => ts.isClassStaticBlockDeclaration(m) ||
-					m.name && !ts.isIdentifier(m.name) && !privateDataField(m) || m.modifiers?.some(mod =>
+					m.name && !memberKey(m.name) && !privateDataField(m) || m.modifiers?.some(mod =>
 						mod.kind === K.StaticKeyword && !inertStatic(compiler, m) || ts.isDecorator(mod)))) {
 				prefix = false;
 				continue;

@@ -76,6 +76,10 @@ export function innerConstructions(compiler, node) {
 	return inputs && inputs.constructions || [];
 }
 
+// The hidden slots that a construction uses. A private static member belongs to the class.
+const slotMember = (record, slot) => record.members[Number(/\d+$/.exec(slot)[0])];
+const instanceSlots = record => [...record.slots.keys()].filter(slot => slot !== 'base' && !has(slotMember(record, slot), K.StaticKeyword));
+
 // Derive slots from actual class declarations. A simple derived constructor
 // contributes its own fields after the base prefix. No expression other than
 // a compile-time literal or a fresh empty container may move across argument
@@ -96,12 +100,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 		cache.set(node, undefined);
 		const record = classes.records.get(node);
 		if (!record?.plain) return;
-		for (const slot of record.slots.keys()) {
-			if (slot === 'base') continue;
-			const match = /^brand(\d+)$/.exec(slot);
-			const member = match && record.members[Number(match[1])];
-			if (!member || !privateDataField(member)) return;
-		}
+		if (!instanceSlots(record).every(slot => slot.startsWith('brand') && privateDataField(slotMember(record, slot)))) return;
 		for (let use of classUses.get(node) ?? []) {
 			while (ts.isParenthesizedExpression(use.parent) || ts.isAsExpression(use.parent) ||
 				ts.isTypeAssertionExpression(use.parent) || ts.isNonNullExpression(use.parent) ||
@@ -122,7 +121,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 			// outside the scalar words and retain the caller's exact identity.
 			const kind = kindOf(type, name) || (inferredInt(name) ? 6 : 0) || (referenceField(type) ? 13 : 0);
 			if (!kind) return false;
-			const field = { key, kind };
+			const field = { key, kind, isPrivate: ts.isPrivateIdentifier(name) };
 			if (!expression) {
 				// An uninitialized optional declaration is still an own
 				// enumerable field. Do not turn a missing key into a scalar.
@@ -205,7 +204,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 		if (statement !== body.length || ctor && ctor.parameters.length !== params.length ||
 			fields.length > 64) return;
 		const required = ctor ? ctor.parameters.filter(p => !p.questionToken).length : base?.required ?? 0;
-		const plan = { fields, params, required, privateFields: fields.some(field => typeof field.key !== 'string') };
+		const plan = { fields, params, required, privateFields: fields.some(field => field.isPrivate) };
 		cache.set(node, plan);
 		return plan;
 	}
@@ -229,7 +228,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 	function computePlan(node) {
 		if (!ts.isClassDeclaration(node) || !ts.isSourceFile(node.parent)) return;
 		const record = classes.records.get(node), ctor = record?.constructor;
-		if (!record?.plain || [...record.slots.keys()].some(slot => slot !== 'base') || ctor && (!ctor.body || ctor.parameters.some(p => !ts.isIdentifier(p.name) ||
+		if (!record?.plain || instanceSlots(record).length || ctor && (!ctor.body || ctor.parameters.some(p => !ts.isIdentifier(p.name) ||
 			p.initializer || p.questionToken || p.dotDotDotToken || p.name.text === 'this'))) return;
 		for (let use of classUses.get(node) ?? []) if (ts.isAssignmentTarget(use)) return;
 		const base = record.base && computes(record.base);
@@ -411,7 +410,7 @@ export function constructorPlans(compiler, classes, classUses, kindOf, scalar, v
 		const plan = describe(node.expression);
 		if (!plan && compute) return computed(node, args);
 		if (!plan || plan.params.length < args.length || plan.required > args.length ||
-			plan.privateFields && !projection) return;
+			!projection && plan.fields.some(({ key }) => typeof key !== 'string')) return;
 		// A stateless class has no layout to encode but can be a proven
 		// receiver when all its methods reduce to scalar operations.
 		if (!plan.fields.length) return projection ? { fields: [], inputs: [] } : undefined;

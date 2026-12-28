@@ -99,12 +99,13 @@ None of these blocks a stage. Each is a task of its own.
   after a call that can change `value`; text of an object with its own
   `toString`, which needs a direct call of the method. An accumulator that takes
   an `f64` from a nested list needs a written type.
-- **Slower paths.** A class with `#private` members, or with a constructor that
-  does more than set fields, uses the ordinary property access. Each `new` with
-  direct fields repeats the construction inline, about 1 KB of package per site
-  for a large class. A call of a function that writes a variable of its
-  module costs about 1,500 cycles. An optional getter read with a default inside a
-  `try` block can take the slower path.
+- **Slower paths.** A class with a constructor that does more than set fields uses the
+  ordinary property access. So does a class whose `#private` members keep their
+  [brands](../classes-guide.md#classes), for example because `Promise.all`
+  delivers its objects. Each `new` with direct fields repeats the construction
+  inline, about 1 KB of package per site for a large class. A call of a function
+  that writes a variable of its module costs about 1,500 cycles. An optional getter
+  read with a default inside a `try` block can take the slower path.
 - **Limit.** A program can hold at most 1,024 ordinary containers and 256 pending
   Promises at a time.
 - **Async.** Containers that pass through `Promise.all`, `.then` or a list of

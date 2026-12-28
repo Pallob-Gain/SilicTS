@@ -1,5 +1,6 @@
 // SilicTS lexical private fields in closed local receivers. Project license not selected.
 import ts from 'typescript';
+import { memberKey } from './private-names.mjs';
 
 const K = ts.SyntaxKind;
 export const privateDataField = member => ts.isPropertyDeclaration(member) &&
@@ -8,10 +9,11 @@ export const privateDataField = member => ts.isPropertyDeclaration(member) &&
 
 // A derived class may declare the exact same spelling as its base.
 // Keep declaration identity until the local projection converts the field
-// to a register index. A private key must never reach a string descriptor.
+// to a register index. Only a name with a key of its own (private-names.mjs)
+// can stand in a string descriptor.
 export function constructorFieldKey(checker, name) {
-	if (ts.isIdentifier(name)) return name.text;
-	if (!ts.isPrivateIdentifier(name)) return;
+	const key = memberKey(name);
+	if (key !== undefined || !ts.isPrivateIdentifier(name)) return key;
 	const symbol = checker.getSymbolAtLocation(name);
 	const decl = symbol?.valueDeclaration;
 	if (symbol?.declarations?.length === 1 && decl && privateDataField(decl)) return decl;

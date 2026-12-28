@@ -17,6 +17,7 @@ import { EqualityLanguage } from './equality.mjs';
 import { BigIntLanguage } from './bigint.mjs';
 import { RegExpLanguage } from './regexp.mjs';
 import { patternMember } from './pattern-members.mjs';
+import { memberKey } from './private-names.mjs';
 import { sequenceAt, sequenceReference } from './sequence-at.mjs';
 import { machineListSites } from './typed-heap.mjs';
 import { emitNumberCallback, listCounter } from './number-map.mjs';
@@ -117,7 +118,7 @@ export class LibraryLanguage {
 	truthy(fn, value, node) { return this.op(fn, VALUE.TRUTHY, [value], node, false); }
 	key(fn, name, node = name) {
 		if (ts.isComputedPropertyName(name)) return fn.expression(name.expression);
-		if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) return fn.loadConstant(name.text, node);
+		if (memberKey(name) !== undefined || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) return fn.loadConstant(memberKey(name) ?? name.text, node);
 		fn.fail(node, 'Object properties require a public literal or computed key');
 	}
 	// A shared helper keeps getter/setter dispatch out of the caller's register

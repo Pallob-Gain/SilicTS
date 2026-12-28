@@ -22,9 +22,18 @@ A constructor can read a data field that it has already set. Set all fields befo
 
 A JavaScript class can create a field by assigning `this.name` in its constructor. The compiler declares these fields with the type that TypeScript infers from the constructor, so every instance has a fixed layout. Methods can assign another value of that type. When inference finds no type, for example for `this.items = []`, write the type in a JSDoc comment on that assignment. Every path through the constructor must assign each field, and both branches of an `if` statement must create the fields in the same order. A method that overrides an inherited one needs an `@override` comment. Numbers in such a class are `f64`, as in every [JavaScript module](numeric-types.md#javascript-modules).
 
-`#private` fields, methods, and accessors use identity brands, stay absent from `Object.keys`, and are not inherited through prototype lookup. TypeScript `private`/`protected` provide compile-time checks and are distinct from branded storage.
+`#private` fields, methods, and accessors belong to one class, stay absent from `Object.keys`, and are not inherited through prototype lookup. TypeScript `private`/`protected` only provide compile-time checks.
 
-When a class needs a runtime definition and has no decorators, the compiler emits its initialization code directly. Its constructor evaluates field initializers inline in declaration order (static blocks and static fields in theirs during class definition) and defines each public field as an own property; there are no initializer queues or extra-initializer lists. The class keeps a small hidden slot table only for what it needs at run time: private brands and private method/accessor values, auto-accessor backing storage, computed field keys (evaluated once, at definition), and the base class of a derived class. Methods, accessors and callbacks capture that table only when they use a private name or `super`, so most methods and constructors carry no class environment. `new C(...)` checks the constructor, reads its non-writable `prototype` directly and passes the arguments as one array. Classes with any decorator keep the decorator lowering described below, which also evaluates every computed key, field initializer and decorator in the same JavaScript order.
+If no code can tell the difference, the compiler stores a `#private` member like an ordinary one, under a key that no program can name. Fields then have direct slots, and methods and accessors are direct calls. Otherwise the members of the class use identity brands, and each access checks the brand of the object. A private method is a direct call in both cases. These uses keep the brands of the instances:
+
+- a use that can show the keys of an object, such as `Object.keys`, `for...in`, `JSON.stringify` or `console.log` of the object, an object in a text, or a thrown object
+- an object that a generator, `.then`, `Promise.all` or `Promise.resolve` hands on (an `await` of an async call is harmless)
+- `#name in object` or an `accessor #name` field
+- a base class whose constructor uses an accessor that a derived class overrides
+
+The static members of a class are independent of this. They keep their brands if a derived class can reach them through `this`, or if code can run before the last private static field has its value. All private members of a class keep their brands if it is a class expression, lies inside of a function, has a decorator or is used as a value, for example in `const c = C` or `new this()`. The same holds for a program with a JavaScript module.
+
+When a class needs a runtime definition and has no decorators, the compiler emits its initialization code directly. Its constructor evaluates field initializers inline in declaration order (static blocks and static fields in theirs during class definition) and defines each public field as an own property; there are no initializer queues or extra-initializer lists. The class keeps a small hidden slot table only for what it needs at run time: private brands and private method/accessor values, auto-accessor backing storage, computed field keys (evaluated once, at definition), and the base class of a derived class. Methods, accessors and callbacks capture that table only when they use a private name with a brand or `super`, so most methods and constructors carry no class environment. `new C(...)` checks the constructor, reads its non-writable `prototype` directly and passes the arguments as one array. Classes with any decorator keep the decorator lowering described below, which also evaluates every computed key, field initializer and decorator in the same JavaScript order.
 
 ## Scalar classes in UVM38
 
@@ -47,7 +56,7 @@ An exported class has the same layout in every module that imports it by name. I
 - `Object.keys`, `for...in`, `JSON.stringify`, an object pattern or a computed key
 - a plain object behind the same interface
 - a method that is read without a call, or a field that is replaced by a value of another kind
-- a class with `#private` members, a decorator or a constructor that does more than set fields
+- a class with a decorator, a constructor that does more than set fields or `#private` members that keep their brands
 
 The compiler checks all uses before removing a definition. An observable prototype, custom initialization, inheritance, decoration or an escaping instance can keep the class. A class that keeps its definition may still benefit from direct calls.
 

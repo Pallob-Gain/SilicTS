@@ -1,5 +1,6 @@
 // SilicTS scalar class slots and transparent accessors. Project license not selected.
 import ts from 'typescript';
+import { memberKey } from './private-names.mjs';
 import { reserveLayout } from './records.mjs';
 
 const K = ts.SyntaxKind;
@@ -37,7 +38,7 @@ function descriptor(node, checker, kindOf, exactCopy) {
 			const kind = kindOf(type, member.name);
 			if (!kind && !exactCopy) return;
 			hidden ||= ts.isPrivateIdentifier(member.name);
-			own.set(name, { kind, type });
+			own.set(name, { kind, type, key: memberKey(member.name) });
 			continue;
 		}
 		if (!ts.isIdentifier(member.name) || member.typeParameters || member.asteriskToken ||
@@ -83,7 +84,7 @@ function descriptor(node, checker, kindOf, exactCopy) {
 		}
 		// Only public identifiers are allowed above, so a decimal ordinal
 		// cannot alias a public key. Never publish a lexical private name.
-		field.key = key.startsWith('#') ? String(i) : key;
+		field.key ??= String(i);
 		layout.push([field.key, field.kind]);
 	}
 	if (exactCopy) for (const { key, set, get } of members.values()) {

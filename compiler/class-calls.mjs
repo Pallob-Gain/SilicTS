@@ -3,6 +3,7 @@ import ts from 'typescript';
 import { isSingle } from './direct-calls.mjs';
 import { declaredClassMembers } from './direct-methods.mjs';
 import { inner, outer } from './object-calls.mjs';
+import { memberKey } from './private-names.mjs';
 import { compiledNode } from './reachability.mjs';
 
 const K = ts.SyntaxKind;
@@ -62,16 +63,16 @@ export function classCalls(compiler, records, narrowing, taken) {
 	const partsOf = type => type.isUnion() ? type.types : [type];
 	const visit = node => {
 		if (!(node = compiledNode(compiler, node))) return;
-		if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.name) && node.expression.kind !== K.SuperKeyword && !taken(node)) {
+		if (ts.isPropertyAccessExpression(node) && memberKey(node.name) && node.expression.kind !== K.SuperKeyword && !taken(node)) {
 			const target = outer(node), { parent } = target, receiver = inner(node.expression);
 			const isCall = ts.isCallExpression(parent) && parent.expression === node && !parent.questionDotToken, isStore = ts.isAssignmentTarget(target);
 			const types = partsOf(checker.getTypeAtLocation(receiver)).filter(type => !isEmpty(type));
-			const slot = types.length && types.every(classOf) ? slotOf(types, node.name.text) : undefined;
+			const key = memberKey(node.name), slot = types.length && types.every(classOf) ? slotOf(types, key) : undefined;
 			const fits = slot && isSingle((slot.method ?? slot.get ?? slot.set).parent) && (slot.method ? isCall :
 				!isCall && (isStore ? slot.set && (slot.get || ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken) : slot.get));
 			if (fits) {
 				const hidden = narrowing.hiddenTypes(receiver).filter(type => !isEmpty(type));
-				if (!hidden.length || slotOf(hidden, node.name.text) === slot) sites.set(node, slot);
+				if (!hidden.length || slotOf(hidden, key) === slot) sites.set(node, slot);
 			}
 		}
 		ts.forEachChild(node, visit);

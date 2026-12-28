@@ -1571,6 +1571,37 @@ also on a path that does not reach it. A method whose result has no proven type 
 called, not expanded. Containers that pass through `Promise.all` or `.then` keep the
 general form.
 
+### Private names as ordinary members (2026-12-28)
+
+A loop that called `this.#add(i)` read the brand of the method, checked it, called the
+method through the general path and checked another brand for each private field. The
+same loop with `private add` was much faster. Now both forms compile to the same
+operations, if no code can tell the difference.
+
+- `compiler/private-names.mjs` gives the `#` members of a class a property key that no
+  program can name, such as `#add@3`. The class then has direct fields and direct or
+  expanded calls like any other class, also for accessors, `async` methods and static
+  members. It adds no brand to a new object.
+- This needs proof that nobody can list the keys of an object, that each receiver is an
+  object of the class, and that no constructor of a base class runs an accessor of a
+  derived class. The [class guide](../classes-guide.md#classes) lists the uses that
+  keep the brands. The members of the instances and the static members are decided
+  separately.
+- A private method or accessor with a brand is now a direct call too. The brand check
+  stays in front of it, with the same error at the same place.
+- Equal private names of a base and a derived class are different members in the type
+  flow. Before, it took the method of the derived class for the one that the base class
+  calls. The method of the base class then seemed unused, and the program stopped with
+  "typed violation".
+
+105 random programs with up to three related classes and all kinds of private members
+print the same as Node in the interpreter. 30 of them also ran as native code.
+
+**Limits.** An object that `Promise.all`, `Promise.resolve`, `.then` or a generator
+hands on keeps its brands, because the container flow does not follow it there. So
+does a class inside of a function and every class of a program with a script. Public
+methods of a class with brands keep the general call if they read a private field.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and
