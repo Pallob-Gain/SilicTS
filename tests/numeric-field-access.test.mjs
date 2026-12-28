@@ -21,9 +21,9 @@ for (const [name, source] of previewSdk().files) {
 	fs.writeFileSync(file, source);
 }
 
-function compile(source, logs) {
+function compile(source, logs, options) {
 	const { binary, sourceMap } = compileSourceArtifact(source, {
-		fileName: path.join(root, 'main.ts'), sdkDirectory, target: 'desktop', numerics: 'machine', packageVersion: 40,
+		fileName: path.join(root, 'main.ts'), sdkDirectory, target: 'desktop', numerics: 'machine', packageVersion: 40, ...options,
 	});
 	const functions = new Map(sourceMap.functions.map(fn => [fn.id, fn.name]));
 	const instructions = sourceMap.functions.flatMap(({ id, name }) => {
@@ -135,7 +135,7 @@ test('multiple owners of one class keep separate fields and one verified method 
 });
 
 test('closed pair aliases and instances that return themselves keep native slots', () => {
-	const fields = compile(`
+	const source = `
 		interface Pair {x:i32; y:i32;}
 		function sum(p:Pair):i32 {return p.x+p.y;}
 		const a:Pair={x:1,y:2}, b:Pair={x:3,y:4};
@@ -149,7 +149,10 @@ test('closed pair aliases and instances that return themselves keep native slots
 		const other=box.alias();
 		other.x++;
 		console.log(sum(a),sum(b),box.read());
-	`, ['3 8 8']);
+	`;
+	// The two pairs need no memory. The calls take the box itself.
+	assert.equal(compile(source, ['3 8 8'])(OP.STRUCT_NEW, /^startup$/).length, 1);
+	const fields = compile(source, ['3 8 8'], { fieldRegisters: false });
 	assert.deepEqual(fields(OP.FIELD_GET, /^startup$/), [6, 6, 6, 6, 6, 6]);
 	assert.deepEqual(fields(OP.FIELD_SET, /^startup$/), [6, 6]);
 	// Both inputs already have the exact representation at the call.

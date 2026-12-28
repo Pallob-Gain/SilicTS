@@ -30,7 +30,8 @@ function inspect({ binary, sourceMap }) {
 	return { binary, names: [...functions.keys()], flags: types && binary.readUInt32LE(types), body: name => functions.get(name).code,
 		id: name => functions.get(name).id, all: [...functions.values()].flatMap(fn => fn.code) };
 }
-const compile = (source, packageVersion = 40) => inspect(compileSourceArtifact(source, { fileName: 'heap.ts', packageVersion }));
+// These checks are about records in memory.
+const compile = (source, packageVersion = 40) => inspect(compileSourceArtifact(source, { fileName: 'heap.ts', packageVersion, fieldRegisters: false }));
 test('promoted field snapshots survive writes and conditional merges before arithmetic', async t => {
 	const result = compile(`
 		class Pair { x:int; y:int; constructor(x:int,y:int){this.x=x;this.y=y;} }
@@ -366,7 +367,7 @@ test('closed data classes need no class definition, prototype, constructor closu
 	assert.equal(result.all.filter(i => i.op === OP.STRUCT_NEW).length, 2);
 	assert.ok(!result.body('inc').some(i => [OP.STRUCT_NEW, OP.FIELD_GET, OP.FIELD_SET].includes(i.op)));
 	assert.ok(!result.all.some(i => i.op === OP.VALUE_OP || i.op === OP.INVOKE || i.op === OP.CLOSURE || i.op === OP.CELL));
-	const kept = inspect(compileSourceArtifact(source, { fileName: 'heap.ts', packageVersion: 40, prune: false }));
+	const kept = inspect(compileSourceArtifact(source, { fileName: 'heap.ts', packageVersion: 40, prune: false, fieldRegisters: false }));
 	assert.ok(kept.names.includes('Vec_constructor'));
 	for (const { binary } of [result, kept]) await checkOutput(t, binary, ['2 5 false']);
 });

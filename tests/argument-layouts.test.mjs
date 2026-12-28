@@ -14,7 +14,7 @@ function instructions({ binary, sourceMap }, name) {
 		return { op: binary[at], c: binary.readUInt32LE(at + 4) };
 	});
 }
-const compile = source => compileSourceArtifact(source, { fileName: 'fixture.ts', packageVersion: 40, expandCalls: false });
+const compile = (source, options) => compileSourceArtifact(source, { fileName: 'fixture.ts', packageVersion: 40, expandCalls: false, ...options });
 const native = op => [OP.FIELD_GET, OP.FIELD_SET, OP.STRUCT_NEW, OP.VALUE_OP].includes(op);
 
 test('f32 record arguments become scalar function inputs with no materialized receiver', () => {
@@ -291,11 +291,13 @@ test('flat literal assignments reuse only private identical records and preserve
 		console.log(cached(0),cached(1),cached(4),changed(0),changed(2));
 		live(0);
 		live(3);`;
-	const app = compile(source);
-	const builds = name => instructions(app, name).filter(i => i.op === OP.STRUCT_NEW).length;
+	const app = compile(source, { fieldRegisters: false });
+	const builds = (name, program = app) => instructions(program, name).filter(i => i.op === OP.STRUCT_NEW).length;
 	assert.equal(builds('cached'), 2); // one initialized, one conditional first assignment
 	assert.ok(instructions(app, 'cached').some(i => i.op === OP.TAG_TEST));
 	assert.equal(builds('live'), 2);
 	assert.equal(builds('changed'), 2);
+	// Only the comparison of two records needs the records themselves.
+	assert.deepEqual(['cached', 'live', 'changed'].map(name => builds(name, compile(source))), [0, 2, 0]);
 	await compareTyped(t, { expandCalls: false, source }, ['ok:- ok:- ok:7 7 2', 'true 7 7', 'false 7 8'], () => {});
 });

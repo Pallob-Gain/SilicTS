@@ -82,10 +82,11 @@ export function pruneLoweredProgram(program) {
 	rebuildConstants(program);
 }
 
-/** Let a copy of an instruction follow its switch table when the program is pruned. Returns the copy. */
+/** Let a copy of an instruction follow its switch table when the program is pruned, and keep the mark of a prototype read. Returns the copy. */
 export function followTable(program, instruction, copy) {
 	const table = program.switchTableLoads?.get(instruction);
 	if (table !== undefined) program.switchTableLoads.set(copy, table);
+	if (program.prototypeReads?.has(instruction)) program.prototypeReads.add(copy);
 	return copy;
 }
 

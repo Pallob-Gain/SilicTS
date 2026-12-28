@@ -167,6 +167,44 @@ applies. A compact mixed record can retain native numeric words and traced
 references together. Ordinary construction preserves the prototype, and
 unproven dynamic accesses retain descriptor and key checks.
 
+### New objects that need no memory
+
+A function often returns a small record, tuple or class instance that its
+caller takes apart at once:
+
+```ts
+function point(i: i32): Point { return { x: i, y: i + 1 }; }
+
+for (let i = 0; i < count; i++) {
+    const { x, y } = point(i);
+    sum += x * y;
+}
+```
+
+The compiler expands the small call, so the construction and the reads stand
+in one function. [register-records.mjs](../compiler/register-records.mjs)
+then keeps each field in a register. The loop above has no allocation and calls
+the runtime only for its checkpoint. The same holds for `point(i).y`, for
+`const [a, b] = two(i)`, for `p = step(p, i)`, for a chain such as
+`v.plus(a).length()` and for a record that an expanded async function returns.
+
+A list qualifies up to eight elements, while its length and each position are
+known. A value of the type `T | null` or `T | undefined` gets one more register
+that says whether it is there. `!` stops the program as before.
+
+The object stays in memory if one use needs the object itself:
+
+- a call that keeps its own frame, a closure, a `return`
+- a store into another object that stays in memory
+- a comparison of two objects
+- a computed key or an unknown position
+- `JSON.stringify`, a spread or a loop over the object
+
+Two names of one object see each other's stores. If two names can hold
+different objects and share one of them after a branch, a store through one of
+them keeps the objects in memory while the other is still in use. A function
+that would need more than 256 registers also keeps them there.
+
 ### Auditing ownership elision
 
 The ordinary build leaves D7 elision disabled. On Windows x64 with MSVC,

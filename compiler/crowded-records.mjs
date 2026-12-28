@@ -13,6 +13,9 @@ export const cleanupKey = (compiler, fn) => 'cleanups ' + functionKey(compiler, 
 /** The choice to expand only the calls whose registers fit without sharing. */
 export const expansionKey = (compiler, fn) => 'expansions ' + functionKey(compiler, fn);
 
+/** The choice to keep the records that only bytecode shows as new on the heap. */
+export const fieldsKey = (compiler, fn) => 'fields ' + functionKey(compiler, fn);
+
 /** Whether a record stays on the heap because its function found no room for it. */
 export const refusedRecord = (compiler, root) => !!compiler.closedHelpers?.has(recordKey(root));
 
@@ -102,7 +105,11 @@ export class Crowding {
 			this.error = state.error;
 			return false;
 		}
-		this.refused = new Set([...states.values()].flatMap(({ kept, trial }) => [...kept, ...trial.flat()]));
+		// A record on the heap must not return to registers as a new object of the bytecode.
+		this.refused = new Set([...states].flatMap(([key, { kept, trial }]) => {
+			const choices = [...kept, ...trial.flat()];
+			return choices.some(choice => choice.startsWith('record ')) ? [...choices, 'fields ' + key] : choices;
+		}));
 		return true;
 	}
 
@@ -127,9 +134,12 @@ export class Crowding {
 		state.next = [];
 		while (!fresh(trial) && state.trials < TRIALS) {
 			trial = offers.filter(({ key, size }) => !size && !tried.has(key) && !kept.has(key)).map(({ key }) => [key]);
-			// A call costs less than what the other choices give up.
-			const expansions = trial.filter(([key]) => key.startsWith('expansions '));
-			if (expansions.length) trial = expansions;
+			// A new record costs less than a call, and a call less than what the
+			// other choices give up.
+			for (const first of ['fields ', 'expansions ']) {
+				const cheap = trial.filter(([key]) => key.startsWith(first));
+				if (cheap.length) { trial = cheap; break; }
+			}
 			if (!trial.length) trial = leastUseful(offers, tried, kept, state.excess);
 			if (!trial.length) break;
 			// Such a set failed before, with another part of it on trial.
