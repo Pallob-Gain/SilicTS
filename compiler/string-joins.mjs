@@ -24,7 +24,7 @@ const joinsTexts = (fn, reps) => !fn.fixedRegisters && fn.instructions.some(([op
 // Other functions see the types of the operands of these operations.
 const SHARES = new Set([OP.RETURN, OP.CALL, OP.ASYNC_CALL, OP.GENERATOR_CALL, OP.CLOSURE, OP.CELL, OP.CELL_SET]);
 /** The registers whose types can decide a type of another function. */
-function sharedTypes(fn, reads) {
+export function sharedTypes(fn, reads) {
 	const shared = new Uint8Array(fn.registers);
 	for (let changed = true; changed;) {
 		changed = false;
@@ -32,6 +32,14 @@ function sharedTypes(fn, reads) {
 			if (SHARES.has(ins[0]) || writes(ins).some(r => shared[r])) for (const r of reads(ins)) if (!shared[r]) shared[r] = changed = true;
 	}
 	return shared;
+}
+
+/** Whether `prove` still finds every type of a proof. */
+export function keepsTypes({ registers }, prove) {
+	try {
+		const next = prove().registers;
+		return registers.every((reps, id) => reps.every((rep, r) => rep === next[id][r]));
+	} catch { return false; }
 }
 
 /**
@@ -63,11 +71,7 @@ export function joinNumbers(compiler, { registers, settled }, info, reads, prove
 			converted.add(conversion);
 		}
 	}
-	if (!late.length) return converted;
-	try {
-		const proof = prove();
-		if (registers.every((reps, id) => reps.every((rep, r) => rep === proof.registers[id][r]))) return converted;
-	} catch {}
+	if (!late.length || keepsTypes({ registers }, prove)) return converted;
 	for (const { join, side, conversion } of late) {
 		join[side] = conversion[1];
 		converted.delete(conversion);

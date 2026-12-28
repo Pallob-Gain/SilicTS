@@ -5,6 +5,20 @@ import { compileSourceArtifact } from '../compiler/index.mjs';
 import { inlineCalls } from '../compiler/method-inlining.mjs';
 import { Crowding } from '../compiler/crowded-records.mjs';
 import { OP } from '../compiler/opcodes.mjs';
+import { compareAll } from './compare-programs.mjs';
+
+/** Compiles a program and counts the attempts by the reports about one of its functions. */
+function attempts(t) {
+	const lines = [];
+	t.mock.method(console, 'error', line => lines.push(line));
+	process.env.SILICTS_REGISTER_REPORT = '1';
+	t.after(() => { delete process.env.SILICTS_REGISTER_REPORT; });
+	return (source, name) => {
+		lines.length = 0;
+		const { binary } = compileSourceArtifact(source, { fileName: 'fixture.ts' });
+		return { binary, count: lines.filter(line => line.startsWith(`registers ${name}:`)).length };
+	};
+}
 
 test('a function near its limits of instructions and virtual registers keeps its calls', () => {
 	const count = 5;
@@ -48,17 +62,22 @@ test('an expansion counts the slots of each number type', t => {
 				${Array.from({ length: 4 }, (_, v) => `${k}_${v} = step_${k}(${k}_${v + 1}, ${k}_${v + 2});`).join(' ')}
 				let m: ${k} = ${k}_0; ${Array.from({ length: count - 1 }, (_, v) => `if (${k}_${v + 1} > m) m = ${k}_${v + 1};`).join(' ')} s = (s + m).slice(-12); }`).join('\n')} }
 			return s; } console.log(big(1), big(7));`;
-	const lines = [], calls = binary => binary.toString('latin1').split('step_').length;
-	t.mock.method(console, 'error', line => lines.push(line));
-	process.env.SILICTS_REGISTER_REPORT = '1';
-	t.after(() => { delete process.env.SILICTS_REGISTER_REPORT; });
-	const attempts = count => {
-		lines.length = 0;
-		const { binary } = compileSourceArtifact(source(count), { fileName: 'fixture.ts' });
-		return [lines.filter(line => line.startsWith('registers big:')).length, calls(binary) - 1];
-	};
-	assert.deepEqual(attempts(62), [1, 4]);
-	assert.deepEqual(attempts(30), [1, 0]);
+	const compile = attempts(t), names = binary => binary.toString('latin1').split('step_').length - 1;
+	const results = [62, 30].map(count => compile(source(count), 'big')).map(({ count, binary }) => [count, names(binary)]);
+	assert.deepEqual(results, [[1, 4], [1, 0]]);
+});
+
+test('an expanded argument keeps its check if another function would know its type too late', t => {
+	// The result of the check is an i32 at once. That of a copy depends on all callers.
+	const source = `let count: i32 = 0;
+		const f0 = (x: i32): i32 => { for (let i: i32 = 0; i < 2; i++) count++; let best = x; if (count > 2) best = (x + x) + x; else best = x - x; return best; };
+		function f1(x: i32, y: i32): i32 { return f0(x); }
+		function f2(x: i32): i32 { return f1(f1(x, x), x); }
+		function f3(x: i32, y: i32): i32 { return f1(x, y) + y; }
+		function f4(x: i32): i32 { return f3(f3(x, x), x); }
+		console.log(f0(1), f1(1, 3), f2(1), f3(1, 3), f4(1)); const r = f4(1); console.log(r * 2, 'r' + r, count);`;
+	assert.equal(attempts(t)(source, 'startup').count, 1);
+	return compareAll(t, [['chain', source, '0 3 9 6 13', '26 r13 18']]);
 });
 
 test('expanded calls that a crowded function has given up never come back', () => {
