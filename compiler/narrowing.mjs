@@ -22,9 +22,16 @@ const emptyFlags = ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Voi
 const isEmpty = type => !!(type.flags & emptyFlags);
 /** The class of an instance type. */
 const classOf = type => (type.objectFlags | type.target?.objectFlags) & ts.ObjectFlags.Class ? type.symbol : undefined;
-const extendsClass = (checker, type, symbol) => type.symbol === symbol ||
-	(type.flags & ts.TypeFlags.Intersection ? type.types : type.flags & ts.TypeFlags.TypeParameter ? items(checker.getBaseConstraintOfType(type) ?? type).filter(item => item !== type) : checker.getBaseTypes(type.target ?? type))
-		.some(base => extendsClass(checker, base, symbol));
+/** Whether every value of a type is an instance of the class. Only a class has base classes, and an interface can describe any object. */
+function extendsClass(checker, type, symbol) {
+	if (type.flags & ts.TypeFlags.Intersection) return type.types.some(part => extendsClass(checker, part, symbol));
+	if (type.flags & ts.TypeFlags.Instantiable) {
+		const bound = checker.getBaseConstraintOfType(type);
+		return !!bound && bound !== type && items(bound).every(part => extendsClass(checker, part, symbol));
+	}
+	const own = classOf(type);
+	return !!own && (own === symbol || checker.getBaseTypes(type.target ?? type).some(base => extendsClass(checker, base, symbol)));
+}
 /**
  * Whether a value of a type fits another one. TypeScript compares the fields of
  * two classes. Here a class takes only its own instances and those of the

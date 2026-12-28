@@ -1571,6 +1571,11 @@ also on a path that does not reach it. A method whose result has no proven type 
 called, not expanded. Containers that pass through `Promise.all` or `.then` keep the
 general form.
 
+**Tests of a class.** `job.result instanceof Fail` for a field of the type `Fail | Ok` was an
+internal error if `Ok` is a named record or mapped type with all members of the class. For a
+class without members, a scalar, function or enumeration beside it had the same effect.
+These programs are valid now (`extendsClass` in `compiler/narrowing.mjs`).
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and
