@@ -191,7 +191,35 @@ test('an outdated test can hide any value of an interface', { timeout: 600000 },
 		function f(): string { if (x instanceof A) { lose(); return x.id() + String(x.n); } return 'no'; } console.log(f(), f());`, 'r1 no'],
 	['a field', `${items} class H { x: I = new A(); lose(): void { this.x = new B(); } f(): string { if (this.x instanceof A) { this.lose(); return this.x.id() + String(this.x.n); } return 'no'; } } const h = new H(); console.log(h.f(), h.f());`, 'b4 no'],
 	['an element', `${items} const l: I[] = [new A()]; function lose(): void { l[0] = new B(); } function f(): string { if (l[0] instanceof A) { lose(); return l[0].id() + String(l[0].n); } return 'no'; } console.log(f(), f());`, 'b4 no'],
+	['a getter that stores', `${items} let x: I = new A(); function lose(): void { x = new B(); v = 1; }
+		function f(): i32 { if (x instanceof A) { lose(); if (v !== null) { const k = x.n; const w: i32 | null = v; return k + (w ?? 100); } } return 0; } console.log(f(), f());`, '104 0'],
+	...[['a getter of another class', 'n: i32 = 3;', 'A | B', 'class B { get n(): i32 { v = null; return 4; } }', 'new B()', 'x.n'],
+		['a function of another class', 'n(): i32 { return 3; }', 'A | B', 'class B { n: () => i32 = () => { v = null; return 4; }; }', 'new B()', 'x.n()'],
+		['a method of a record', 'n(): i32 { return 3; }', 'A | { n(): i32 }', '', '{ n(): i32 { v = null; return 4; } }', 'x.n()'],
+		['a getter of a record', 'n: i32 = 3;', 'A | { readonly n: i32 }', '', '{ get n(): i32 { v = null; return 4; } }', 'x.n'],
+	].map(([title, member, type, other, value, read]) => [title, `let v: i32 | null = 1; class A { ${member} } ${other} let x: ${type} = new A(); function lose(): void { x = ${value}; v = 1; }
+		function f(): i32 { if (x instanceof A) { lose(); if (v !== null) { const k = ${read}; const w: i32 | null = v; return k + (w ?? 100); } } return 0; } console.log(f(), f());`, '104 0']),
 ]));
+
+test('the result of a method behind an outdated test is not surely new', () => {
+	const program = body => `const kept: i32[] = [7]; class A { make(): i32[] { return [1, 2]; } } class B { make(): i32[] { return kept; } } ${body}`;
+	const use = 'const l: (i32 | null)[] = x.make(); l[0] = null; return l.length;';
+	compileSource(program(`function f(x: A | B): i32 { if (x instanceof A) { ${use} } return 0; } console.log(f(new A()), f(new B()));`));
+	assert.throws(() => compileSource(program(`let x: A | B = new A(); function lose(): void { x = new B(); } function f(): i32 { if (x instanceof A) { lose(); ${use} } return 0; } console.log(f());`)), /mutable element is invariant/);
+});
+
+// The check of a tested value has to know everything that a call or a read can store.
+test('a hidden member can store a tested value', { timeout: 600000 }, t => compareAll(t, [
+	['a getter of a class', `class A { x: i32 = 1; } class B { get x(): i32 { v = null; return 2; } set x(k: i32) {} }`, 'const k = r.o.x;', '{ o: new B() }'],
+	['a function of a class', `class A { go(): void {} } class B { go: () => void = () => { v = null; }; }`, 'r.o.go();', '{ o: new B() }'],
+	['a method of a record', `class A { go(): void {} }`, 'r.o.go();', '{ o: { go(): void { v = null; } } }'],
+	['a function of a record', `class A { go(): void {} }`, 'r.o.go();', '{ o: { go: (): void => { v = null; } } }'],
+].map(([title, classes, use, other]) => [title, `let v: i32 | null = 1; ${classes}
+	for (const r of [{ o: new A() }, ${other}]) { v = 1; if (v !== null) { ${use} const w: i32 | null = v; console.log(w ?? 7); } }`, '1', '7'])));
+
+test('an ordinary program keeps its tested values', { timeout: 600000 }, t => compareAll(t, [['a second port', `
+	class Port { last: string | null = null; write(t: string): void { console.log(t); } send(): void { if (this.last !== null) { this.write(this.last); console.log(this.last.length); } } }
+	const fake = { sent: '', write(t: string): void { this.sent += t; } }; const port = new Port(); port.last = 'abc'; port.send(); fake.write('q'); port.last = null; port.send(); console.log(fake.sent);`, 'abc', '3', 'q']]));
 
 // Calls that look for their method when they run.
 const generalCalls = ir => ir.match(/call [^\n]*@uvm_aot_invoke_method\(/g)?.length ?? 0;

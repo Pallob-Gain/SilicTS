@@ -1,6 +1,7 @@
 // SilicTS summaries of what an expression can change. Project license not selected.
 import path from 'node:path';
 import ts from 'typescript';
+import { Lookalikes } from './class-families.mjs';
 import { presentType } from './optional-types.mjs';
 
 const K = ts.SyntaxKind;
@@ -63,7 +64,7 @@ const acts = node => ts.isCallExpression(node) || ts.isNewExpression(node) || ts
  */
 export class Effects {
 	#steps = new Map(); #units = new Map(); #totals = new Map(); #owners = new Map(); #program; #members;
-	constructor(sound) { this.sound = sound; this.checker = sound.checker; }
+	constructor(sound) { this.sound = sound; this.checker = sound.checker; this.lookalikes = new Lookalikes(sound.checker, sound.files); }
 
 	plain(type) { return items(type).every(item => item.flags & plainFlags || this.sound.types.nativeKind(item)); }
 	#symbol(node) { return this.sound.types.symbol(node); }
@@ -89,9 +90,12 @@ export class Effects {
 	// Functions and accessors of the program by member name.
 	members() {
 		if (this.#members) return this.#members;
-		const accessors = new Map(), methods = new Map(), classes = new Set(), put = (map, name, node) => map.has(name) ? map.get(name).push(node) : map.set(name, [node]);
+		const accessors = new Map(), methods = new Map(), fields = new Map(), literals = [], classes = new Set(), put = (map, name, node) => map.has(name) ? map.get(name).push(node) : map.set(name, [node]);
 		const visit = node => {
 			if (ts.isClassLike(node)) classes.add(this.checker.getTypeAtLocation(node).getSymbol());
+			else if (ts.isObjectLiteralExpression(node) && !isTarget(node)) literals.push(node);
+			if (ts.isPropertyDeclaration(node) || ts.isAccessor(node) && ts.isClassLike(node.parent)) put(fields, this.#memberName(node.name), node.parent);
+			else if (ts.isParameter(node) && ts.isParameterPropertyDeclaration(node, node.parent)) put(fields, node.name.text, node.parent.parent);
 			if (node.name && (ts.isClassElement(node) || ts.isObjectLiteralElement(node))) {
 				const text = this.#memberName(node.name);
 				if (ts.isAccessor(node) || ts.isPropertyDeclaration(node) && (decorated(node) || has(node, K.AccessorKeyword))) put(accessors, text, node);
@@ -100,7 +104,7 @@ export class Effects {
 			ts.forEachChild(node, visit);
 		};
 		for (const file of this.sound.program.getSourceFiles()) if (!file.isDeclarationFile) visit(file);
-		return this.#members = { accessors, methods, classes };
+		return this.#members = { accessors, methods, fields, literals, classes };
 	}
 	/** The accessors that a read or store of this member can run. */
 	accessors(receiver, name, symbol) {
@@ -114,7 +118,10 @@ export class Effects {
 		const receivers = items(receiver).map(type => this.checker.getBaseConstraintOfType(type) ?? type);
 		// Classes are nominal, so one class of an intersection is enough when it has the field.
 		const holds = type => type.isIntersection() ? type.types.some(part => holds(part) && this.checker.getPropertyOfType(part, name)?.declarations?.every(field)) : type.getSymbol()?.flags & ts.SymbolFlags.Class;
-		if (declarations.length && declarations.every(field) && receivers.every(holds)) return [];
+		if (declarations.length && declarations.every(field) && receivers.every(holds)) {
+			const shown = this.#shownClasses(receiver);
+			return named.filter(({ parent }) => shown.some(item => this.lookalikes.isMixed(item) || this.lookalikes.looksLike(parent, item)));
+		}
 		return named.filter(item => {
 			if (declarations.includes(item)) return true;
 			// The type of a generic owner names a parameter that no reader knows, but the names of its members still tell.
@@ -122,6 +129,30 @@ export class Effects {
 			const fits = (a, b, generic) => generic ? b.getProperties().every(member => member.flags & ts.SymbolFlags.Optional || this.checker.getPropertyOfType(a, member.name)) : this.checker.isTypeAssignableTo(a, b);
 			return this.#carriers(item).some(owner => receivers.some(type => { const generic = inside || owner.typeParameters?.length; return fits(owner, type, generic) || fits(type, owner, generic); }));
 		});
+	}
+	// The classes in a type that TypeScript can also show for another value. The type of `this` always names the right one.
+	#shownClasses(type) {
+		return items(type).filter(item => !(item.flags & ts.TypeFlags.TypeParameter && item.isThisType) || this.lookalikes.lends())
+			.flatMap(item => { const base = this.checker.getBaseConstraintOfType(item) ?? item; return base.isIntersection() ? base.types : [base]; })
+			.map(item => item.getSymbol()?.valueDeclaration).filter(node => node && ts.isClassLike(node) && !node.getSourceFile().isDeclarationFile);
+	}
+	/** Whether a call of this method can run the member of a record or of another class, because both have the same members. */
+	isHidden(method) {
+		const { methods, fields } = this.members(), name = this.#memberName(method.name), shown = method.parent;
+		return this.lookalikes.hidesOthers(shown) || [...(methods.get(name) ?? []).map(item => item.parent), ...fields.get(name) ?? []]
+			.some(owner => owner !== shown && ts.isClassLike(owner) && (this.lookalikes.isMixed(shown) || this.lookalikes.looksLike(owner, shown)));
+	}
+	// A record or a field of another class can hold the function that a class shows as its method.
+	#runLookalikes(step, receiver, name) {
+		const { fields, literals } = this.members();
+		for (const shown of this.#shownClasses(receiver)) {
+			for (const owner of [...fields.get(name) ?? [], ...fields.get('*') ?? []]) step.open ||= owner !== shown && (this.lookalikes.isMixed(shown) || this.lookalikes.looksLike(owner, shown));
+			for (const literal of literals) {
+				const own = literal.properties.find(item => item.name && this.#memberName(item.name) === name);
+				if (!(own && this.lookalikes.isMixed(shown)) && !this.lookalikes.looksLike(literal, shown)) continue;
+				if (own && ts.isMethodDeclaration(own)) this.#run(step, own); else step.open = true;
+			}
+		}
 	}
 	// The types of the values that have an accessor: the class itself for a static one. A subclass can have more members.
 	#carriers(accessor) {
@@ -159,12 +190,18 @@ export class Effects {
 		if (!accessors.size) return [];
 		const names = this.names(node), receiver = presentType(this.checker, node.expression);
 		if (numeric && items(receiver).every(item => this.#hasElements(item))) return [];
-		if (names) return names.flatMap(name => this.accessors(receiver, name, this.checker.getPropertyOfType(receiver, name) ?? this.sound.memberSymbol(node)));
+		if (names) return names.flatMap(name => [...this.accessors(receiver, name, this.checker.getPropertyOfType(receiver, name) ?? this.sound.memberSymbol(node)),
+			...this.returning(node.expression).flatMap(type => this.accessors(type, name, this.checker.getPropertyOfType(type, name)))]);
 		// device[i] can run `get 0()`, but never a getter with another kind of name.
 		if (numeric) return [...accessors.keys()].filter(name => name === '*' || String(Number(name)) === name)
 			.flatMap(name => this.accessors(receiver, name, this.checker.getPropertyOfType(receiver, name)));
 		// The keys of a record are data. A class or a structural type can hide a getter.
 		return this.checker.getIndexInfosOfType(receiver).length ? [] : [...this.members().accessors.keys()].flatMap(name => this.accessors(receiver, name, this.checker.getPropertyOfType(receiver, name)));
+	}
+	/** The types that a test excludes here although a call or store behind it can bring them back. */
+	returning(node) {
+		node = bare(node);
+		return ts.isIdentifier(node) && !this.sound.assignments.get(this.#symbol(node))?.length ? [] : this.lookalikes.excluded(node);
 	}
 	/** Every property of a value is read, as in `{ ...value }`. */
 	#readAll(step, type) {
@@ -273,7 +310,7 @@ export class Effects {
 			const receiver = presentType(this.checker, callee.expression), receivers = items(receiver), names = this.names(callee);
 			// The key can also name one of several methods, or a symbol.
 			const methods = names?.length > 1 ? this.#methods(callee) : undefined;
-			if (methods) { for (const method of methods) this.#run(step, method); return; }
+			if (methods) { for (const method of methods) this.#run(step, method); for (const name of names) this.#runLookalikes(step, receiver, name); return; }
 			const symbol = !names && this.checker.getTypeAtLocation(callee.argumentExpression).flags & ts.TypeFlags.UniqueESSymbol;
 			if (!this.plain(receiver) && (names?.length !== 1 && !symbol || receivers.length > 1 && (symbol || receivers.some(type => {
 				const found = this.checker.getPropertyOfType(type, names[0])?.declarations ?? [];
@@ -284,6 +321,9 @@ export class Effects {
 			// An override has the same name.
 			const named = this.members().methods.get(this.#memberName(declaration.name)) ?? [];
 			for (const method of named) if (ts.isClassLike(method.parent)) this.#run(step, method);
+			const name = this.#memberName(declaration.name);
+			this.#runLookalikes(step, presentType(this.checker, callee.expression), name);
+			for (const type of this.returning(callee.expression)) if (!this.checker.getPropertyOfType(type, name)?.declarations?.every(isMethod)) step.open = true;
 			if (!named.some(method => method.body)) step.open = true;
 			return;
 		}

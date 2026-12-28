@@ -299,7 +299,10 @@ identify their parameters, results and receiver contracts; those declarations
 do not excuse unsafe application assignments.
 
 Class instances are nominal. Construct them through their class rather than
-assembling a structurally similar object. Prototype mutation is rejected.
+assembling a structurally similar object. TypeScript still joins the types of
+new lists, records and choices by their members, so an editor can show one class
+for a list that holds two similar ones. Each call runs the method of the actual
+object. Prototype mutation is rejected.
 Initialize fields before exposing `this`; definite-assignment assertions
 (`field!:` or `let value!:`) are not initialization. Constructors must not
 dispatch through overridable methods before their initialization guarantees hold.
