@@ -44,6 +44,24 @@ fn terminal(out: &mut String, line: &str, polled: bool) -> Result<(), String> {
     Err(UNKNOWN.into())
 }
 
+/// A body that hands its charges to a native caller has none.
+fn settled<'a>(out: &mut String, line: &str, mut next: impl FnMut() -> Option<&'a str>) -> Result<(), String> {
+    let (result, charge) = line.trim_start().split_once(" = shl i32 ").ok_or(UNKNOWN)?;
+    if !charge.ends_with(", 8") { return Err(UNKNOWN.into()); }
+    let mut result = result.to_owned();
+    let mut status = 0;
+    let mut end = next();
+    // A managed result stays in its register. The status says so.
+    if end.is_some_and(|line| line == format!("  {result}_slot = or i32 {result}, {}", uvm_runtime::aot::RETURN_SLOT)) {
+        result.push_str("_slot");
+        status = uvm_runtime::aot::RETURN_SLOT;
+        end = next();
+    }
+    if end != Some(&format!("  ret i32 {result}")) { return Err(UNKNOWN.into()); }
+    writeln!(out, "  ret i32 {status}").unwrap();
+    Ok(())
+}
+
 pub(super) fn lower(ir: &str) -> Result<String, String> {
     let mut out = String::with_capacity(ir.len());
     let mut lines = ir.lines();
@@ -98,6 +116,8 @@ pub(super) fn lower(ir: &str) -> Result<String, String> {
                 // A strip's room below its check threshold.
                 let rest = LIMIT.checked_sub(input.parse().map_err(|_| UNKNOWN)?).ok_or(UNKNOWN)?;
                 writeln!(out, "  {load} = load i32, ptr %left\n  {room} = sub i32 {load}, {rest}").unwrap();
+            } else if next.starts_with("  %settled_") && next.ends_with(&format!(" = shl i32 {load}, 8")) {
+                settled(&mut out, next, || lines.next())?;
             } else {
                 // Only the accounting readers can discard the preceding load.
                 if !next.ends_with(&format!(", i32 {load})")) {
@@ -105,6 +125,10 @@ pub(super) fn lower(ir: &str) -> Result<String, String> {
                 }
                 terminal(&mut out, next, polled)?;
             }
+            continue;
+        }
+        if line.starts_with("  %settled_") {
+            settled(&mut out, line, || lines.next())?;
             continue;
         }
         // The adapter of a list callback has its own counter, which starts at
@@ -190,6 +214,38 @@ mod tests {
         assert!(out.contains("i32 45, i32 0)"));
         assert!(out.contains("i64 3, i32 0)"));
         assert!(!out.contains("pending") && !out.contains("uvm_aot_account"));
+    }
+
+    #[test]
+    fn a_native_return_carries_no_charge() {
+        let body = |shift: &str, ret: &str| format!("define internal i32 @fn(ptr %ctx) {{
+  %charged_4 = load i32, ptr %pending
+  %settled_4 = shl i32 %charged_4, {shift}
+  ret i32 {ret}
+}}");
+        let out = lower(&body("8", "%settled_4")).unwrap();
+        assert!(out.contains("(ptr %ctx) {\n  ret i32 0\n}"));
+        for (shift, ret) in [("7", "%settled_4"), ("8", "%charged_4"), ("8", "0")] {
+            assert!(lower(&body(shift, ret)).is_err());
+        }
+        let slot = |status: &str, ret: &str| lower(&format!("define internal i32 @fn(ptr %ctx) {{
+  %charged_4 = load i32, ptr %pending
+  %settled_4 = shl i32 %charged_4, 8
+  %settled_4_slot = or i32 %settled_4, {status}
+  ret i32 {ret}
+}}"));
+        assert!(slot("64", "%settled_4_slot").unwrap().contains("(ptr %ctx) {\n  ret i32 64\n}"));
+        assert!(slot("65", "%settled_4_slot").is_err() && slot("64", "%settled_4").is_err());
+        // A region of merged calls knows its charge without the counter.
+        let merged = |ret: &str| lower(&format!("define internal i32 @fn(ptr %ctx) {{
+  %total = add i32 %cost, 1
+  %settled_joined_return = shl i32 %total, 8
+  ret i32 {ret}
+}}"));
+        assert!(merged("%settled_joined_return").unwrap().ends_with("%cost, 1\n  ret i32 0\n}\n"));
+        assert!(merged("%total").is_err());
+        // The value of a scalar kernel is no charge.
+        assert!(lower("  %value = shl i32 %total, 8\n  ret i32 %value").is_ok_and(|out| out.contains("ret i32 %value")));
     }
 
     #[test]

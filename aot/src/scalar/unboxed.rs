@@ -18,7 +18,7 @@ pub(super) fn frame_uses(f: &Function, a: &Analysis) -> Option<NativeUses> {
 /// be free of owners, or the general helper keeps the whole operation.
 pub(super) fn direct(f: &Function, a: &Analysis, source: usize, destination: usize, needed: bool) -> bool {
     !a.kinds[source].native() && matches!(a.kinds[destination], Kind::Number | Kind::Bool | Kind::Primitive(_))
-        && (!needed || spills::permanent(f, &a.kinds, destination))
+        && (!needed || spills::permanent(f, &a.kinds, &a.arrivals, destination))
 }
 
 /// The same check without a local for the result. The value goes from one slot
@@ -78,7 +78,7 @@ pub(super) fn emit(
     store_bits(out, destination, kind, &format!("%unbox_raw_{pc}"), &format!("unbox_{pc}"));
     writeln!(out, "  store i1 {needed}, ptr %dirty_{destination}").unwrap();
     if needed {
-        let written = spills::write_frame(out, f, &a.kinds, &[destination], format_args!("unbox_{pc}"), layout);
+        let written = spills::write_frame(out, f, &a.kinds, &a.arrivals, &[destination], format_args!("unbox_{pc}"), layout);
         debug_assert!(written);
     }
     writeln!(out, "  br label %{next}\nunbox_call_{pc}:").unwrap();

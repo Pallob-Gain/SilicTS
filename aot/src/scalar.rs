@@ -22,6 +22,7 @@ mod polls;
 mod resume_slots;
 mod spills;
 mod cells;
+pub(crate) mod calls;
 pub(crate) use cells::empty as empty_variable;
 mod states;
 mod stack_pair;
@@ -913,6 +914,8 @@ struct Contracts {
 #[derive(Default)]
 struct NumericEvidence {
     native_strings: bool,
+    /// The calls that can leave their scalar result in a native local.
+    calls: Vec<bool>,
     contracts: Option<Contracts>,
     defaults: OptionalReads,
     parameters: Vec<usize>,
@@ -924,6 +927,7 @@ impl NumericEvidence {
     fn entry(checks: &[(usize, usize)]) -> Self {
         Self {
             native_strings: false,
+            calls: Vec::new(),
             contracts: None,
             defaults: OptionalReads::new(),
             parameters: checks.iter().filter_map(|&(reg, tag)| (tag == 1).then_some(reg)).collect(),
@@ -1861,6 +1865,13 @@ type OptionalReads = BTreeMap<usize, OptionalRead>;
 
 pub(crate) struct Analysis {
     native_strings: bool,
+    /// The framed calls whose scalar result is only in its native local.
+    native_results: Vec<bool>,
+    /// The parameters that a native body has only in their locals.
+    arrivals: Vec<usize>,
+    /// The scalar arguments of a framed call that its native form takes from
+    /// their locals. Any other form writes them to the frame first.
+    late: BTreeMap<usize, Vec<usize>>,
     kinds: Vec<Kind>,
     /// (parameter register, verified tag) for each entry PC checked by its load.
     entry_checks: Vec<(usize, usize)>,
@@ -2566,7 +2577,9 @@ impl Analysis {
     /// The writebacks move to the actual managed consumers, and to every
     /// AWAIT that needs the value afterwards. If that plan does not apply, a
     /// body that suspends may still prune its existing writeback sites.
-    pub(crate) fn keep_native_locals(&mut self, function: &Function) {
+    pub(crate) fn keep_native_locals(
+        &mut self, program: &Program, function: &Function, own: Option<&calls::Body>, bodies: &[Option<calls::Body>],
+    ) {
         if function.verified_tags.is_empty() || function.is_generator
             || (self.suspends && function.suspensions.is_empty())
         {
@@ -2574,7 +2587,8 @@ impl Analysis {
         }
         let synchronous = !self.suspends && function.suspensions.is_empty();
         let mut eligible: Vec<_> = self.kinds.iter().enumerate()
-            .map(|(reg, kind)| reg >= function.arity && kind.native()).collect();
+            .map(|(reg, kind)| kind.native() && (reg >= function.arity
+                || own.is_some_and(|body| body.arrives(self, reg)))).collect();
         // The locals whose present writebacks already cover every suspension.
         let mut covered_by_plan = eligible.clone();
         for block in &function.blocks {
@@ -2631,7 +2645,12 @@ impl Analysis {
                 });
             }
         }
-        if spills::refine(function, self, &eligible) || synchronous {
+        let arrivals = (0..function.arity).filter(|&reg| eligible[reg]).collect();
+        let passed = function.blocks.iter().filter_map(|block| {
+            let native = calls::native_arguments(program, function, self, bodies, block.pc);
+            (!native.is_empty()).then_some((block.pc, native))
+        }).collect();
+        if spills::refine(function, self, &eligible, arrivals, &passed) || synchronous {
             return;
         }
         for (keep, safe) in eligible.iter_mut().zip(covered_by_plan) { *keep &= safe; }
@@ -2793,19 +2812,21 @@ impl Analysis {
     pub(crate) fn single_body(
         &self, program: &Program, function: &Function, kernels: &[Option<Kernel>],
     ) -> Option<Self> {
-        self.with_contracts(program, function, kernels, false)
+        self.with_contracts(program, function, kernels, false, Vec::new())
     }
 
     /// Reuse the normal proof, liveness, spill and bridge-size limits. A string
     /// result never introduces a speculative guard or a second execution body.
     pub(crate) fn native_strings(
         &mut self, program: &Program, function: &Function, kernels: &[Option<Kernel>],
+        bodies: &[Option<calls::Body>],
     ) {
+        let calls = calls::results(function, bodies);
         if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
-            && (states::present(function) || cells::present(function)
+            && (states::present(function) || cells::present(function) || calls.contains(&true)
                 || function.blocks.iter().any(|b| strings::read(function, b.operation).is_some()))
         {
-            if let Some(updated) = self.with_contracts(program, function, kernels, true) {
+            if let Some(updated) = self.with_contracts(program, function, kernels, true, calls) {
                 *self = updated;
             }
         }
@@ -2813,9 +2834,11 @@ impl Analysis {
 
     fn with_contracts(
         &self, program: &Program, function: &Function, kernels: &[Option<Kernel>], native_strings: bool,
+        calls: Vec<bool>,
     ) -> Option<Self> {
         let mut evidence = NumericEvidence::entry(&self.entry_checks).with_reads(&self.read_checks);
         evidence.native_strings = native_strings;
+        evidence.calls = calls;
         evidence.defaults.clone_from(&self.checked_defaults);
         evidence.contracts = Some(Contracts {
             inputs: self.entry_checks.iter().copied().collect(),
@@ -3089,6 +3112,7 @@ impl Analysis {
         let (resumes, suspends) = continuations(function);
         let properties = crate::property::kernels(program);
         let native_strings = evidence.native_strings;
+        let calls = evidence.calls.clone();
         let Inference {
             mut kinds,
             defaults,
@@ -3180,7 +3204,13 @@ impl Analysis {
         // Clocks can trap, so retain the original pre-call flush. Only a
         // successful sample defines a new scalar local on the normal edge.
         let mut deferred = property_reads.clone();
+        let native_results: Vec<_> = function.blocks.iter().map(|block| {
+            calls.get(block.pc) == Some(&true) && !pure[block.pc] && !property_reads[block.pc]
+                && matches!(block.operation, Operation::Call { destination, .. }
+                    if kinds[destination].native() && kinds[destination] != Kind::UInt32)
+        }).collect();
         for block in &function.blocks {
+            deferred[block.pc] |= native_results[block.pc];
             if let Operation::Value { opcode, a, .. } = block.operation {
                 deferred[block.pc] |= kinds[a] == clock_kind(function, opcode)
                     && function.clock_binding(block.operation).is_some();
@@ -3262,6 +3292,9 @@ impl Analysis {
         }
         Some(Self {
             native_strings,
+            native_results,
+            arrivals: Vec::new(),
+            late: BTreeMap::new(),
             kinds,
             entry_checks: Vec::new(),
             read_checks: BTreeMap::new(),
@@ -3308,6 +3341,9 @@ impl Analysis {
         let (resumes, suspends) = continuations(function);
         Self {
             native_strings: false,
+            native_results: Vec::new(),
+            arrivals: Vec::new(),
+            late: BTreeMap::new(),
             kinds: vec![Kind::Dynamic; function.registers],
             entry_checks: Vec::new(),
             read_checks: BTreeMap::new(),
@@ -4246,6 +4282,7 @@ pub(super) fn emit(
     definition: &str,
     loops: Option<&mut crate::loopemit::Request>,
     native_layout: Option<uvm_runtime::kernel::layout::Layout10>,
+    bodies: &[Option<calls::Body>],
 ) -> bool {
     let mut layout = crate::loopemit::Layout::default();
     let mut body = String::new();
@@ -4283,20 +4320,12 @@ pub(super) fn emit(
     };
     // A function without a result ends in one shared literal. The return
     // helper names that value, so the literal needs no managed register.
-    let void_return = |pc: usize| {
-        let Some(block) = function.blocks.get(pc) else { return false };
-        let Operation::Return { register } = block.operation else { return false };
-        single && !analysis.suspends && !function.is_async && !function.is_generator
-            && pc.checked_sub(1).is_some_and(|load| matches!(function.blocks[load].operation,
-                Operation::Value { opcode: 0, a, b, .. } if a == register
-                    && matches!(program.constants[b], Constant::Undefined)))
-            && !function.blocks.iter().any(|from| from.catch.is_some_and(|catch| catch.block == pc)
-                || match from.operation {
-                    Operation::Jump { target } => target == pc,
-                    Operation::Branch { when_false, .. } => when_false == pc,
-                    _ => false,
-                })
-    };
+    let void_return = |pc: usize| single && !analysis.suspends && !function.is_async && !function.is_generator
+        && calls::returns_nothing(program, function, pc);
+    // The native body of a function that direct calls enter, and the bodies
+    // that this function calls.
+    let own = bodies.get(id).and_then(Option::as_ref);
+    let entered = |pc: usize| native_layout.and_then(|layout| calls::at(function, analysis, bodies, pc).map(|body| (body, layout)));
     let byte_loops = if single && !mixed_reads && function.blocks.iter().any(|b|
         matches!(b.operation, Operation::Value { opcode: 54, b: 26 | 27 | 36..=55 | 57..=77, .. }
             | Operation::Value { opcode: 81..=84, .. })
@@ -4334,6 +4363,8 @@ pub(super) fn emit(
             // An inline range test or window access reads the local as well.
             for pc in byte_loops.consumers() { consumers[pc] = true; }
             for (pc, store) in direct_stores.iter().enumerate() { consumers[pc] |= store; }
+            // A native call takes its scalar arguments from their locals.
+            for (pc, native) in consumers.iter_mut().enumerate() { *native |= entered(pc).is_some(); }
             if !analysis.suspends {
                 for (pc, native) in consumers.iter_mut().enumerate() { *native |= scalar_return(pc).is_some(); }
                 return NativeUses::new(function, &consumers);
@@ -4391,7 +4422,8 @@ pub(super) fn emit(
     let exact_restore = |reg: usize, kind| verified_fixed && (single || verified_kind(function, reg) == Some(kind)
         || stable_inputs.as_ref().is_some_and(|proven| proven[reg]) || saved_scalars[reg].is_some());
     let literal = |reg: usize| matches!(saved_scalars[reg], Some(SavedScalar::Constant(_)));
-    writeln!(out, "\n; native lowering: unlimited budget, stored positions, deferred charges\ndefine {definition}(ptr %ctx) {{\nentry:\n  %pending = alloca i32\n  store i32 0, ptr %pending\n  %exit_status = alloca i32").unwrap();
+    writeln!(out, "\n; native lowering: unlimited budget, stored positions, deferred charges\ndefine {} {{\nentry:\n  %pending = alloca i32\n  store i32 0, ptr %pending\n  %exit_status = alloca i32",
+        own.map_or_else(|| format!("{definition}(ptr %ctx)"), |body| body.definition(id))).unwrap();
     let direct_strings = single && native_layout.is_some();
     debug_assert!(!analysis.native_strings || direct_strings);
     let switches = string_switch::Switches::plan(program, function, direct_strings);
@@ -4471,13 +4503,14 @@ pub(super) fn emit(
     // single compare. For more continuations batch only the common inputs.
     // Defaults and integer narrowing need more than a tag.
     let produces = |kind| verified_fixed && matches!(kind, Kind::Number | Kind::Bool | Kind::Primitive(_));
+    let passed = |reg: usize| own.and_then(|body| body.passed(reg)).filter(|&kind| kind == analysis.kinds[reg]);
     let mut inputs = analysis.checked_defaults.values().fold(0u32, |mask, d| mask | (1 << d.source));
     let mut resumes = [0u32; 2];
     for (reg, &kind) in analysis.kinds.iter().take(32).enumerate() {
         if !produces(kind) || analysis.defaults.iter().any(|default| default.register == reg) {
             continue;
         }
-        if reg < function.arity {
+        if reg < function.arity && passed(reg).is_none() {
             inputs |= 1 << reg;
         }
         if literal(reg) { continue; }
@@ -4536,15 +4569,25 @@ pub(super) fn emit(
         .and_then(|layout| checked::Plan::new(function, analysis, layout));
     // A slot that only ever holds one scalar kind owns nothing. Fixed code
     // writes it in place. Any other destination needs the checked setter.
-    let publish = |out: &mut String, registers: &[usize], pc: usize| {
+    let publish = |out: &mut String, registers: &[usize], pc: &dyn std::fmt::Display| {
         let layout = native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly);
         let (direct, checked): (Vec<_>, Vec<_>) = registers.iter().copied()
-            .partition(|&r| layout.is_some() && spills::permanent(function, &analysis.kinds, r));
+            .partition(|&r| layout.is_some() && spills::permanent(function, &analysis.kinds, &analysis.arrivals, r));
         if let Some(layout) = layout {
-            spills::write_frame(out, function, &analysis.kinds, &direct, pc, layout);
+            spills::write_frame(out, function, &analysis.kinds, &analysis.arrivals, &direct, pc, layout);
         }
         if !checked.is_empty() || direct.is_empty() {
             flush(out, &analysis.kinds, &checked, pc);
+        }
+    };
+    // Merged calls read the parameters from the frame.
+    let merged_calls = |out: &mut String, budget: &mut usize| {
+        let mark = out.len();
+        let merged = aliases::terminal(out, program, function, analysis, &sites, own.zip(native_layout), budget);
+        if merged.is_some() && !analysis.arrivals.is_empty() {
+            let region = out.split_off(mark);
+            publish(out, &analysis.arrivals, &"arrivals");
+            out.push_str(&region);
         }
     };
     let unit_indices = if analysis.native_strings && single {
@@ -4604,6 +4647,7 @@ pub(super) fn emit(
     // can use the same scratch slot, even on the slow path through a getter.
     let mut scalar_output = analysis.property_reads.iter().any(|&read| read)
         || single && function.blocks.iter().any(|block| function.clock_binding(block.operation).is_some())
+        || (0..function.blocks.len()).any(|pc| entered(pc).is_some_and(|(body, _)| body.stores()))
         || function.blocks.iter().any(|block| match block.operation {
             Operation::Value { opcode: 54, a, b, .. } =>
                 matches!((b, analysis.kinds[a]), (3, Kind::UInt32) | (26, Kind::Number)),
@@ -4707,7 +4751,14 @@ pub(super) fn emit(
         resume_slots::Plan::prove(native_layout, function, analysis, native_uses.as_ref(),
             restore.as_deref(), (0..function.registers).filter(|&r| from_frame(r)))
     } else { None };
-    if direct_resume.is_some() {
+    if let Some((body, layout)) = own.zip(native_layout) {
+        // The caller has opened this frame and passes its position record.
+        debug_assert!(!sparse && !analysis.suspends);
+        body.receive(out, analysis, layout);
+        if count > 0 {
+            writeln!(out, "  %input_bits = alloca i64, i32 {count}, align 8\n  %input_tags = alloca i8, i32 {count}\n  call void @uvm_aot_read_scalars(ptr %ctx, i32 {inputs}, ptr %input_bits, ptr %input_tags)").unwrap();
+        }
+    } else if direct_resume.is_some() {
         writeln!(out, "  %position = call ptr @uvm_aot_enter(ptr %ctx, i32 {id}, i32 %resume_pc)").unwrap();
     } else if sparse {
         let mut table = |name: &str, slots: &[usize]| {
@@ -4758,7 +4809,10 @@ pub(super) fn emit(
         let entry_pc = if analysis.suspends { "%resume_pc" } else { "0" };
         writeln!(out, "  %position = call ptr @uvm_aot_enter(ptr %ctx, i32 {id}, i32 {entry_pc})").unwrap();
     }
-    out.push_str("  %entered = icmp ne ptr %position, null\n  br i1 %entered, label %enter_ok, label %enter_failed, !prof !3\nenter_failed:\n  ret i32 2\nenter_ok:\n  %position_pc = getelementptr inbounds i8, ptr %position, i32 4\n");
+    if own.is_none() {
+        out.push_str("  %entered = icmp ne ptr %position, null\n  br i1 %entered, label %enter_ok, label %enter_failed, !prof !3\nenter_failed:\n  ret i32 2\nenter_ok:\n");
+    }
+    out.push_str("  %position_pc = getelementptr inbounds i8, ptr %position, i32 4\n");
     if let Some(target) = native_layout { captured.entry(out, target); }
     if analysis.suspends {
         out.push_str("  br i1 %fresh, label %fresh_entry, label %restore_entry\nfresh_entry:\n");
@@ -4771,7 +4825,9 @@ pub(super) fn emit(
         .filter(|(_, kind)| kind.native())
     {
         let check = analysis.entry_checks.iter().position(|&(reg, _)| reg == register);
-        if (register < 32 && inputs & (1 << register) != 0) || (sparse && register >= 32) {
+        if passed(register).is_some() && check.is_none() {
+            // `receive` has stored it.
+        } else if (register < 32 && inputs & (1 << register) != 0) || (sparse && register >= 32) {
             // A direct, verified parameter already has its representation.
             // Only explicit UNBOX at opaque entry and v8 speculation test tags.
             let failure = match check {
@@ -4950,7 +5006,7 @@ pub(super) fn emit(
             // A Boolean input may be staged in the first native group.
             // Inspect the original roots before any staging instructions.
             if single && start == 0 {
-                let _ = aliases::terminal(out, program, function, analysis, &sites, &mut alias_budget);
+                merged_calls(out, &mut alias_budget);
             }
             if let Some(read) = [5, 6].into_iter().find_map(|offset|
                 analysis.optional_reads.get(&start.checked_sub(offset)?).filter(|r| r.unbox() == offset)) {
@@ -5231,7 +5287,7 @@ pub(super) fn emit(
             // Reacquire the frame after the probe. A possible managed owner
             // anywhere in the spill set keeps the original ordered writebacks.
             if !native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly)
-                .is_some_and(|layout| spills::write_frame(out, function, &analysis.kinds, &others, pc, layout))
+                .is_some_and(|layout| spills::write_frame(out, function, &analysis.kinds, &analysis.arrivals, &others, pc, layout))
             {
                 flush(out, &analysis.kinds, &others, pc);
             }
@@ -5254,9 +5310,9 @@ pub(super) fn emit(
                 .filter(|&r| Some(r) != direct_input && !insert.is_some_and(|site| site.argument(r))
                     && !constructors.temporary(pc, r)
                     && !indexed_read.is_some_and(|read| read.argument(r))).collect();
-            publish(out, &dirty, pc);
+            publish(out, &dirty, &pc);
         } else {
-            publish(out, &dirty_at[pc], pc);
+            publish(out, &dirty_at[pc], &pc);
         }
         let gc_hint = polls.hint(pc);
         strips.acquire(out, &strip_input, pc);
@@ -5276,7 +5332,7 @@ pub(super) fn emit(
         let block = &function.blocks[pc];
         let next = format!("pc_{}", pc + 1);
         if single && pc == 0 {
-            let _ = aliases::terminal(out, program, function, analysis, &sites, &mut alias_budget);
+            merged_calls(out, &mut alias_budget);
         }
         let optional = analysis.optional_reads.contains_key(&pc);
         let requested = |kind: Kind| kind.tag() | if optional { uvm_runtime::aot::SCALAR_OPTIONAL } else { 0 };
@@ -5673,6 +5729,8 @@ class_ready_{pc}:
                 }
                 writeln!(out, "  %condition_{pc} = call i32 @uvm_aot_condition(ptr %ctx, i32 {register})\n  switch i32 %condition_{pc}, label %condition_trap_{pc} [\n    i32 0, label %pc_{when_false}\n    i32 1, label %{next}\n  ]\ncondition_trap_{pc}:\n  store i32 2, ptr %exit_status\n  br label %exit").unwrap();
             }
+            Operation::Return { register } if own.zip(native_layout).is_some_and(|(body, layout)|
+                body.leave(out, analysis, pc, register, scalar_return(pc).is_some() || void_return(pc), layout)) => {}
             Operation::Return { .. } if void_return(pc) => writeln!(out, "  %charged_{pc} = load i32, ptr %pending\n  %return_{pc} = call i32 @uvm_aot_return_scalar_counted(ptr %ctx, i32 {}, i64 0, i32 %charged_{pc})\n  ret i32 %return_{pc}",
                 uvm_runtime::aot::RETURN_UNDEFINED).unwrap(),
             Operation::Return { register } if scalar_return(pc).is_some() => {
@@ -5689,6 +5747,20 @@ class_ready_{pc}:
                 unwind.status(out, pc, &format!("throw_{pc}"), block.catch, None);
             }
             Operation::Call { target, destination, arguments } => {
+                if let Some(late) = analysis.late.get(&pc) {
+                    // Every form but the native one finds its arguments in the
+                    // frame. Ask first whether this call gets such a form.
+                    let native = entered(pc).is_some() && property_kernels[target].is_none() && {
+                        let (mut probe, mut budget) = (String::new(), alias_budget);
+                        let projected = !analysis.kinds[destination].native() && (refs::projection(&mut probe, program,
+                            function, analysis, pc, target, destination, arguments, native_uses.as_ref()).is_some()
+                            || aliases::project(&mut probe, program, function, analysis, pc, target, destination, arguments,
+                                native_uses.as_ref(), None, &mut budget).is_some());
+                        !projected && aliases::read_call(&mut probe, program, function, analysis, pc, target,
+                            destination, arguments, native_uses.as_ref(), &mut budget, &next).is_none() && probe.is_empty()
+                    };
+                    if !native { publish(out, late, &format!("{pc}_late")); }
+                }
                 if single && !analysis.kinds[destination].native() {
                     let projection = refs::projection(out, program, function, analysis, pc, target, destination, arguments, native_uses.as_ref())
                         .map(|operand| (operand, 0, false))
@@ -5721,10 +5793,19 @@ class_ready_{pc}:
                     crate::property::emit_try(out, pc, target, destination, arguments, &next, true);
                 }
                 let arguments = program.prepared_window(function, target, arguments, pc, destination);
-                let arguments = if single { function.storage_window(arguments) } else { arguments };
-                writeln!(out, "  %prepare_{pc} = call i32 @uvm_aot_prepare_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments})").unwrap();
-                fast_status(out, &format!("prepare_{pc}"), &format!("prepare_{pc}"), &format!("call_{pc}"));
-                writeln!(out, "call_{pc}:\n  %callee_result_{pc} = call i32 @uvm_aot_fn_{target}(ptr %ctx)").unwrap();
+                if let Some((body, layout)) = entered(pc) {
+                    body.emit(out, program, function, analysis, pc, target, destination, arguments, &next, layout);
+                    if body.returned != calls::Returned::Managed {
+                        writeln!(out, "  %finish_{pc} = call i32 @uvm_aot_finish_call(ptr %ctx, i32 %callee_result_{pc})").unwrap();
+                        unwind.status(out, pc, &format!("finish_{pc}"), block.catch, None);
+                        continue;
+                    }
+                } else {
+                    let arguments = if single { function.storage_window(arguments) } else { arguments };
+                    writeln!(out, "  %prepare_{pc} = call i32 @uvm_aot_prepare_call(ptr %ctx, i32 {target}, i32 {destination}, i32 {arguments})").unwrap();
+                    fast_status(out, &format!("prepare_{pc}"), &format!("prepare_{pc}"), &format!("call_{pc}"));
+                    writeln!(out, "call_{pc}:\n  %callee_result_{pc} = call i32 @uvm_aot_fn_{target}(ptr %ctx)").unwrap();
+                }
                 // Preserve specialized property reload joins. A dedicated
                 // sink has no consumers on either normal or exceptional edges.
                 if function.bindings.discards(pc) && !analysis.property_reads[pc] {
@@ -6919,7 +7000,7 @@ mod tests {
         // Fixed-shape code refines the spill sites before analyzing loops.
         // Without that proof the length receiver still has a pending writeback.
         assert!(store(&p, &a).is_none());
-        a.keep_native_locals(&p.functions[0]);
+        a.keep_native_locals(&p, &p.functions[0], None, &[]);
         let mut code = String::new();
         let write = store(&p, &a).unwrap();
         write.emit(&mut code);
@@ -7938,7 +8019,7 @@ mod tests {
         let emit = |p: &Program, budget: &mut usize| {
             let f = &p.functions[0];
             let mut ir = String::new();
-            let _ = aliases::terminal(&mut ir, p, f, &Analysis::plain(f), &[None; 5], budget);
+            let _ = aliases::terminal(&mut ir, p, f, &Analysis::plain(f), &[None; 5], None, budget);
             ir
         };
         let mut remaining = 4;
@@ -8045,7 +8126,7 @@ mod tests {
             let mut facts = Analysis::plain(f);
             facts.kinds[0] = Kind::Bool;
             let mut budget = 256;
-            let _ = aliases::terminal(&mut ir, p, f, &facts, &[None; 8], &mut budget);
+            let _ = aliases::terminal(&mut ir, p, f, &facts, &[None; 8], None, &mut budget);
             ir
         };
         let fast = emit(&p);
@@ -8416,7 +8497,7 @@ mod tests {
             uvm_runtime::aot::SuspendMask { pc: 6, first: 0, dead: 0b11001 },
         ];
         let mut analysis = Analysis::with_kernels(&program, &program.functions[0], &[]).unwrap();
-        analysis.keep_native_locals(&program.functions[0]);
+        analysis.keep_native_locals(&program, &program.functions[0], None, &[]);
         assert_eq!(analysis.dirty_at[4], [0]);
         assert_eq!(analysis.dirty_at[5], [1, 2, 3]);
 
@@ -8429,7 +8510,7 @@ mod tests {
             let f = &program.functions[0];
             let mut analysis = Analysis::with_kernels(&program, f, &[]).unwrap();
             assert_eq!(analysis.dirty_at[4], [1, 2, 3]);
-            analysis.keep_native_locals(f);
+            analysis.keep_native_locals(&program, f, None, &[]);
             assert_eq!(analysis.dirty_at[4], if missing { vec![1, 2, 3] } else { vec![1] });
             if !missing { assert_eq!(analysis.dirty_at[5], [2, 3]); }
         }
@@ -8454,7 +8535,7 @@ mod tests {
             assert!(analysis.dirty_at[3].contains(&0));
             assert!(analysis.dirty_at[4].contains(&0));
             if !covered { analysis.dirty_at[4].retain(|&r| r != 0); }
-            analysis.keep_native_locals(f);
+            analysis.keep_native_locals(&program, f, None, &[]);
             assert!(!analysis.dirty_at[3].contains(&0));
             assert!(analysis.dirty_at[4].contains(&0));
         }
@@ -9754,7 +9835,7 @@ mod tests {
         assert!(analysis.buffer_reads[2]);
         assert!(analysis.dirty_at[2].contains(&2));
         let original = analysis.dirty_at.clone();
-        analysis.keep_native_locals(f);
+        analysis.keep_native_locals(&p, f, None, &[]);
         assert_eq!(analysis.dirty_at, original);
 
         let mut program = guard_program(vec![
@@ -9794,7 +9875,7 @@ mod tests {
         let mut a = Analysis::with_kernels(&p, f, &[]).unwrap();
         assert!(!a.suspends);
         assert!(a.dirty_at[1].contains(&1));
-        a.keep_native_locals(f);
+        a.keep_native_locals(&p, f, None, &[]);
         assert!(a.dirty_at[1].is_empty());
         assert_eq!(a.dirty_at[2], [1]);
 
@@ -9805,7 +9886,7 @@ mod tests {
         let mut a = Analysis::with_kernels(&p, f, &[]).unwrap();
         assert!(a.suspends);
         let original = a.dirty_at.clone();
-        a.keep_native_locals(f);
+        a.keep_native_locals(&p, f, None, &[]);
         assert_eq!(a.dirty_at, original);
     }
 
@@ -9818,7 +9899,7 @@ mod tests {
         let f = &p.functions[0];
         let mut a = Analysis::with_kernels(&p, f, &[]).unwrap();
         assert!(a.dirty_at[1].contains(&1));
-        a.keep_native_locals(f);
+        a.keep_native_locals(&p, f, None, &[]);
         assert_eq!(a.dirty_at, [vec![], vec![], vec![1], vec![], vec![]]);
         let ir = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
         assert!(ir.contains("%flushed_status_2_1 ="));
@@ -9835,7 +9916,7 @@ mod tests {
         p.functions[0].blocks[1].catch = Some(CatchTarget { block: 4, register: 3 });
         let f = &p.functions[0];
         let mut a = Analysis::with_kernels(&p, f, &[]).unwrap();
-        a.keep_native_locals(f);
+        a.keep_native_locals(&p, f, None, &[]);
         assert!(!a.dirty_at[1].contains(&1));
         assert!(a.dirty_at[3].contains(&1));
         assert!(a.dirty_at[5].contains(&1));
@@ -9851,7 +9932,7 @@ mod tests {
             p.functions[0].verified_tags = vec![None, Some(1), Some(1), None];
             let f = &p.functions[0];
             let mut a = Analysis::with_kernels(&p, f, &[]).unwrap();
-            a.keep_native_locals(f);
+            a.keep_native_locals(&p, f, None, &[]);
             assert!(a.dirty_at[2].is_empty(), "{operation:?}");
             assert_eq!(a.dirty_at[3], [1, 2], "{operation:?}");
         }
@@ -9868,7 +9949,7 @@ mod tests {
         let f = &program.functions[0];
         let mut analysis = Analysis::with_kernels(&program, f, &[]).unwrap();
         assert!(analysis.dirty_at[2].contains(&1));
-        analysis.keep_native_locals(f);
+        analysis.keep_native_locals(&program, f, None, &[]);
         assert!(!analysis.dirty_at[2].contains(&1));
         assert!(analysis.dirty_at[5].contains(&1));
         assert!(analysis.dirty_at[6].contains(&1));
@@ -9884,7 +9965,7 @@ mod tests {
         program.functions[0].blocks[1].catch = Some(CatchTarget { block: 2, register: 2 });
         let f = &program.functions[0];
         let mut analysis = Analysis::with_kernels(&program, f, &[]).unwrap();
-        analysis.keep_native_locals(f);
+        analysis.keep_native_locals(&program, f, None, &[]);
         assert!(analysis.dirty_at[1].contains(&1));
         assert!(!analysis.dirty_at[2].contains(&1));
     }

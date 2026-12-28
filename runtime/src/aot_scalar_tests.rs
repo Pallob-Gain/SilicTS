@@ -905,6 +905,220 @@ fn scalar_completion_publishes_bits_only_after_a_matching_successful_return() {
     }
 }
 
+/// Everything that a call can change and native code or a host can see.
+#[derive(Debug, PartialEq)]
+struct Observed {
+    registers: Vec<Option<Value>>,
+    strings: (usize, usize, Option<usize>),
+    /// The place of a frame in the arena is no part of the contract.
+    frames: (usize, usize),
+    position: Position,
+    instructions: u64,
+    error: Option<String>,
+}
+
+fn observe(machine: &Machine<'_>) -> Observed {
+    machine.assert_invocation();
+    Observed {
+        registers: machine.registers.to_vec(),
+        strings: (machine.invocation.register_strings, machine.suspended_strings, machine.retained_storage),
+        frames: (machine.function_id, machine.suspended.len()),
+        position: machine.invocation.position,
+        instructions: machine.metrics.instructions,
+        error: machine.error.as_ref().map(|error| match error {
+            ExecutionError::Trap(message) => message.to_string(),
+            _ => "thrown".into(),
+        }),
+    }
+}
+
+/// The operands of a native call for a window of the general call.
+struct NativeCall {
+    frame: u32,
+    texts: u32,
+    owned: u32,
+    /// The registers of the callee that can own something, after their count.
+    registers: Vec<u8>,
+}
+
+impl NativeCall {
+    fn new(window: usize, counted: bool) -> Self {
+        use crate::aot::{BORROW_SUFFIX, CALL_LENT_MASK, CALL_OWNER_MASK, CALL_OWNER_SHIFT, CALL_STORAGE_PROOF, CALL_TAKE_MIXED};
+        let first = window & if window & CALL_STORAGE_PROOF != 0 { 0xff } else { 0xffff };
+        let count = window >> 16 & 0x3f;
+        let all = (1u32 << count) - 1;
+        let owners = ((window & CALL_OWNER_MASK) >> CALL_OWNER_SHIFT) as u32;
+        let borrow = window & BORROW_SUFFIX != 0;
+        let mask = if borrow { all } else { owners };
+        let lent = if borrow && counted { count as u8 } else if mask != 0 { CALL_LENT_MASK | mask as u8 } else { 0 };
+        let owner = if borrow || window & CALL_TAKE_MIXED != 0 { owners as u8 } else { 0 };
+        let list: Vec<u8> = (0..5).filter(|&register| mask & 1 << register == 0).collect();
+        Self {
+            frame: crate::aot::open_frame(first as u8, lent, 1, owner),
+            texts: 0b110 & all,
+            owned: all & !mask,
+            registers: std::iter::once(list.len() as u8).chain(list).collect(),
+        }
+    }
+
+    unsafe fn open(&self, ctx: *mut Context) -> i32 {
+        let status = uvm_aot_open_call(ctx, 1, 5, self.frame, self.texts);
+        if status == OK { crate::aot::uvm_aot_own_arguments(ctx, self.owned); }
+        status
+    }
+}
+
+unsafe fn general_open(ctx: *mut Context, window: usize) -> i32 {
+    match uvm_aot_prepare_call(ctx, 1, 1, window as u32) {
+        OK if uvm_aot_enter(ctx, 1, 0).is_null() => uvm_aot_finish_call(ctx, TRAP),
+        status => status,
+    }
+}
+
+#[test]
+fn a_native_call_opens_and_closes_the_frame_of_the_general_call() {
+    use crate::aot::{BORROW_SUFFIX, CALL_OWNER_SHIFT, CALL_STORAGE_PROOF, CALL_STORAGE_SHIFT, CALL_TAKE_MIXED};
+    let functions = [
+        function(vec![instruction(16, 0, 0, 0)], 7),
+        function(vec![instruction(16, 0, 0, 0)], 5),
+    ];
+    let cell = crate::variable::CellRef::new(Value::Number(4.0));
+    let returned = crate::variable::CellRef::new(Value::Number(5.0));
+    let arguments = [Some(Value::Number(-0.0)), Some(Value::String("abcd".into())), Some(Value::Cell(cell.clone()))];
+    let window = |first: usize, count: usize| first | count << 16;
+    let marked = |mask: usize| CALL_STORAGE_PROOF | mask << CALL_STORAGE_SHIFT;
+    let mut lent = 0;
+    for (call, counted) in [
+        (window(0, 0), false),
+        (window(4, 3), false),
+        (window(4, 3) | marked(0b110), false),
+        (window(4, 1) | marked(0), false),
+        (window(4, 3) | BORROW_SUFFIX, false),
+        (window(4, 3) | BORROW_SUFFIX, true),
+        (window(4, 3) | marked(0b110) | BORROW_SUFFIX | 0b10 << CALL_OWNER_SHIFT, false),
+        (window(4, 3) | marked(0b110) | BORROW_SUFFIX | 0b10 << CALL_OWNER_SHIFT, true),
+        (window(4, 2) | BORROW_SUFFIX, false),
+        (window(4, 3) | marked(0b110) | 0b100 << CALL_OWNER_SHIFT, false),
+        (window(4, 3) | marked(0b110) | 0b110 << CALL_OWNER_SHIFT | CALL_TAKE_MIXED, false),
+    ] {
+        for (stop, depth, live) in [
+            (false, 0, 0), (true, 0, 0), (false, crate::MAX_CALL_DEPTH - 2, 0), (false, crate::MAX_CALL_DEPTH - 1, 0),
+            (false, 0, MAX_STRING_STORAGE_BYTES - 7),
+        ] {
+            // The callee ends without a result, with one of its registers, or with a trap.
+            for source in [None, Some(0), Some(1), Some(2), Some(3), Some(4), Some(usize::MAX)] {
+                let run = |native: bool| {
+                    let mut registers = vec![Some(Value::String("own".into())), None, None, Some(Value::Null)];
+                    registers.extend(arguments.iter().cloned());
+                    let mut steps = Vec::new();
+                    with_function_machine(&functions, registers, 0, None, |machine| unsafe {
+                        machine.base_depth = depth;
+                        *machine.live_strings = live;
+                        if stop { machine.native.system.control.cancel(); }
+                        let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+                        machine.invocation.position = Position::at(0, 6);
+                        let form = NativeCall::new(call, counted);
+                        let status = if native { form.open(ctx) } else { general_open(ctx, call) };
+                        steps.push((status, observe(machine)));
+                        if status != OK { return; }
+                        // A callee can write every register that is no argument.
+                        let count = call >> 16 & 0x3f;
+                        if count <= 3 { assert_eq!((*machine).assign(3, Value::Cell(returned.clone())), Ok(())); }
+                        if count <= 2 && live == 0 { assert_eq!((*machine).assign(2, Value::String("result".into())), Ok(())); }
+                        (*machine).invocation.position.pc = 3;
+                        let list = form.registers.as_ptr();
+                        let status = match (source, native) {
+                            (None, true) => { uvm_aot_close_call(ctx, 9, list); OK }
+                            (None, false) => {
+                                assert_eq!(uvm_aot_return_scalar_counted(ctx, crate::aot::RETURN_UNDEFINED, 0, 9), OK);
+                                crate::aot::uvm_aot_finish_call_discard(ctx, OK)
+                            }
+                            (Some(usize::MAX), _) => {
+                                crate::aot::uvm_aot_account(ctx, 9);
+                                machine.trap("broken");
+                                uvm_aot_finish_call(ctx, TRAP)
+                            }
+                            (Some(source), true) => crate::aot::uvm_aot_close_value(ctx, 9, list, source as u32, 1),
+                            (Some(source), false) => {
+                                let status = crate::aot::uvm_aot_return_counted(ctx, source as u32, 9);
+                                uvm_aot_finish_call(ctx, status)
+                            }
+                        };
+                        let mut after = observe(machine);
+                        // An empty register ends in the same trap. Its charges
+                        // are the only ones that the native form still settles.
+                        if after.error.as_deref() == Some(crate::typed::panic::UNASSIGNED_REGISTER) { after.instructions = 0; }
+                        steps.push((status, after));
+                    });
+                    steps
+                };
+                let (native, general) = (run(true), run(false));
+                assert_eq!(native, general, "window {call:#x}, stop {stop}, depth {depth}, live {live}, source {source:?}");
+                assert_ne!(general[0].1.error.as_deref(), Some(crate::typed::panic::BAD_CALL_WINDOW));
+                let last = &general.last().unwrap().1;
+                assert_eq!(last.registers.len(), 7);
+                for (index, argument) in arguments.iter().enumerate() {
+                    // Only a returned argument whose slot dies with the call moves on.
+                    if last.registers[4 + index].is_none() { lent += 1; } else { assert_eq!(&last.registers[4 + index], argument); }
+                }
+            }
+        }
+    }
+    assert!(lent > 0, "one form hands its owner on");
+    drop(arguments);
+    assert_eq!(crate::variable::CellRef::strong_count(&cell), 1);
+    assert_eq!(crate::variable::CellRef::strong_count(&returned), 1);
+}
+
+#[test]
+fn a_native_frame_may_hold_the_numbers_of_an_earlier_one() {
+    let functions = [
+        function(vec![instruction(16, 0, 0, 0)], 7),
+        function(vec![instruction(16, 0, 0, 0)], 5),
+    ];
+    let cell = crate::variable::CellRef::new(Value::Number(4.0));
+    with_function_machine(&functions, vec![Some(Value::Cell(cell.clone())); 7], 0, None, |machine| unsafe {
+        let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+        // The first frames make the storage grow while others are open.
+        for round in 0..3 {
+            for depth in 0..crate::MAX_CALL_DEPTH - 1 {
+                let first = if depth == 0 { 2 } else { 0 };
+                assert_eq!(uvm_aot_open_call(ctx, 1, 5, crate::aot::open_frame(first, crate::aot::CALL_LENT_MASK | 0b10, 0, 0), 0), OK);
+                crate::aot::uvm_aot_own_arguments(ctx, 1);
+                assert!(matches!(&(*machine).registers[1], Some(Value::Cell(_))));
+                for register in 2..5 {
+                    let left = &(*machine).registers[register];
+                    assert_eq!(left, &(round > 0).then_some(Value::Number(7.0)), "round {round}, depth {depth}");
+                    (*machine).registers[register] = Some(Value::Number(7.0));
+                }
+                assert_eq!(crate::variable::CellRef::strong_count(&cell), 9 + depth);
+            }
+            for _ in 0..crate::MAX_CALL_DEPTH - 1 { uvm_aot_close_call(ctx, 0, [1, 0].as_ptr()); }
+            assert_eq!(crate::variable::CellRef::strong_count(&cell), 8);
+        }
+        // The frame of a general call starts without them.
+        assert_eq!(general_open(ctx, 0), OK);
+        assert!((*machine).registers.iter().all(Option::is_none));
+        assert_eq!(uvm_aot_finish_call(ctx, machine.trap("end")), TRAP);
+    });
+    assert_eq!(crate::variable::CellRef::strong_count(&cell), 1);
+}
+
+#[test]
+fn a_native_body_reads_selected_scalars_without_a_second_entry() {
+    let registers = vec![Some(Value::Number(2.5)), Some(Value::Null), Some(Value::Bool(true)), None];
+    with_machine(registers, 0, |machine| unsafe {
+        let ctx = (machine as *mut Machine<'_>).cast::<Context>();
+        machine.invocation.position = Position::at(0, 5);
+        let (mut bits, mut tags) = ([7; 4], [9; 4]);
+        crate::aot::uvm_aot_read_scalars(ctx, 0b1111, bits.as_mut_ptr(), tags.as_mut_ptr());
+        let (mut expected, mut kinds) = ([7; 4], [9; 4]);
+        assert!(!uvm_aot_enter_scalars(ctx, 0, 0b1111, expected.as_mut_ptr(), kinds.as_mut_ptr()).is_null());
+        assert_eq!((bits, tags), (expected, kinds));
+        assert_eq!(bits[0], 2.5f64.to_bits());
+    });
+}
+
 #[test]
 fn scalar_at_preserves_relative_indices_holes_and_completed_nullish_values() {
     with_machine(vec![None; 3], 0, |machine| unsafe {

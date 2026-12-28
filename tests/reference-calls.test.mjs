@@ -5,6 +5,7 @@ import { sourceLocation } from '../tools/aot-debug.mjs';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import test from 'node:test';
 import { compareTyped } from './typed-executors.mjs';
+import { nativeFunctions } from './native-ir.mjs';
 import { borrowedSource, borrowedLogs } from './fixtures/borrowed-loads.mjs';
 
 test('native reference windows keep identity through aliases, retries and unwind', async t => {
@@ -75,8 +76,8 @@ test('native string joins reuse only unchanged inputs and output across loop edg
 	` }, ['first-long first-long winter', 'first-long second-long winter',
 		'0 prefix-suffix', 'first here', 'overwritten', 'more here', 'more here',
 		'more🎵', 'overwritten', 'more🎵', 'more🎵', 'more🎵🎵🎵'], ir => {
-		const bodies = [...ir.matchAll(/define i32 @uvm_aot_fn_\d+\([^]*?\n\}/g)];
-		assert.ok(bodies.some(([body]) =>
+		const bodies = [...nativeFunctions(ir).values()];
+		assert.ok(bodies.some(body =>
 			[...body.matchAll(/%joined_(\d+) = call i32 @uvm_str_add\(/g)].some(([, pc]) =>
 				body.includes('br i1 %already_' + pc + ', label %pc_' + (+pc + 1) + ', label %stage_' + pc))));
 	});
@@ -186,7 +187,7 @@ test('mutable and throwing arms do not become eager borrowed projections', async
 		const miss = ir.match(/alias_(\d+)_\d+:\r?\n  br label %ref_cold_\1\b/);
 		assert.ok(miss, 'the unprojected arm must enter the original function');
 		assert.ok(ir.includes('%forward_' + miss[1] + ' = call i32 @uvm_aot_forward_ref('));
-		assert.ok(ir.includes('%prepare_' + miss[1] + ' = call i32 @uvm_aot_prepare_call('));
+		assert.ok(ir.includes('%prepare_' + miss[1] + ' = call i32 @uvm_aot_open_call('));
 	});
 });
 
@@ -230,7 +231,7 @@ test('borrowed owners converge through distinct temporary slots but a changed ar
 	` }, ['true true 14 0'], ir => {
 		// Six assignments to item. The first join proves a redundant
 		// assignment. At the second join one arm has changed owners.
-		const body = ir.split('define i32 @uvm_aot_fn_').find(part =>
+		const body = [...nativeFunctions(ir).values()].find(part =>
 			part.match(/call i32 @uvm_aot_seq_set\(/g)?.length === 2);
 		assert.ok(body);
 		const writes = new Map();
@@ -473,18 +474,19 @@ test('nested length calls select caller roots and leave effectful wrappers on re
 		assert.match(ir, /%joined_slot_call_\d+_0 = select i1 %joined_flag_call_\d+_0, i32 %terminal_owner_\d+, i32 1/);
 		assert.match(ir, /%wrapper_work_\d+ = add i32 %selector_work_\d+, %joined_cost_call_/);
 		assert.match(ir, /br i1 %length_retry_\d+, label %length_slow_\d+, label %length_done_/);
-		assert.match(ir, /length_slow_\d+:\r?\n  %prepare_\d+ = call i32 @uvm_aot_prepare_call/);
+		assert.match(ir, /length_slow_\d+:\r?\n  %prepare_\d+ = call i32 @uvm_aot_open_call/);
 	});
 });
 
 test('successive selectors keep physical roots through argument permutations and a final native read', async t => {
 	await compareTyped(t, { expandCalls: false, source: borrowedSource }, borrowedLogs, ir => {
-		const chain = ir.split('define i32 @uvm_aot_fn_').find(body => body.includes('%terminal_status_1 ='));
+		const functions = [...nativeFunctions(ir).values()];
+		const chain = functions.find(body => body.includes('%terminal_status_1 ='));
 		assert.ok(chain, 'both selector calls should use SSA owners');
 		assert.match(chain, /%joined_slot = select i1 %joined_flag, i32 %terminal_owner_1, i32 %terminal_owner\b/);
 		assert.match(chain, /%joined_address = call ptr @uvm_aot_try_scalar_field\(ptr %ctx, i32 %joined_slot,/);
 		assert.equal(chain.match(/%terminal_retry = icmp/g)?.length, 1);
-		assert.doesNotMatch(chain.split('terminal_done:')[1].split('joined_load:')[0], /@uvm_aot_(?:move|prepare_call)\(/);
+		assert.doesNotMatch(chain.split('terminal_done:')[1].split('joined_load:')[0], /@uvm_aot_(?:move|prepare_call|open_call)\(/);
 		// UVM40 f64 fields use the native binary64 value tag (11).
 		assert.match(chain, /%joined_scalar = call i32 @uvm_aot_return_scalar_counted\(ptr %ctx, i32 11, i64 %joined_bits,/);
 		for (const [kind,width] of [[1,8],[7,64],[9,32],[11,64],[12,8]]) {
@@ -518,7 +520,7 @@ test('a later selector can retry only before the first call and preserves earlie
 		console.log(second(true,true,left,right)===right, second(false,true,left,right)===left);
 		try { second(true,false,left,right); } catch (e) { console.log('caught',left[0],right[0]); }
 	` }, ['a b a','true true','caught 1 3'], ir => {
-		const bodies = ir.split('define i32 @uvm_aot_fn_');
+		const bodies = [...nativeFunctions(ir).values()];
 		const three = bodies.find(body => body.includes('%terminal_status_2 ='));
 		assert.ok(three, 'a third selector may reuse either earlier SSA owner');
 		assert.match(three, /%joined_return = call i32 @uvm_aot_return_counted\(ptr %ctx, i32 %terminal_owner_2,/);
@@ -563,11 +565,11 @@ test('dual-entry methods keep the depth guard when invoked through a recursive c
 		console.log(descend(29, viaBoth));
 	` }, ['9 3 3'], ir => {
 		// At depth 28 leaf enters frame 32. One more recursive call puts both itself there.
-		const bodies = [...ir.matchAll(/define i32 @uvm_aot_fn_(\d+)\([^]*?\n\}/g)];
+		const bodies = [...nativeFunctions(ir)].map(([id, body]) => [body, String(id)]);
 		const closures = new Set([...ir.matchAll(/call i32 @uvm_aot_closure\(ptr %ctx, i32 \d+, i32 (\d+),/g)].map(m => m[1]));
 		const method = bodies.find(([body, id]) => closures.has(id) && body.includes('@uvm_aot_scalar_kernel_'));
 		assert.ok(method, 'a closure calls the scalar leaf');
-		assert.ok(bodies.some(([body]) => body.includes('call i32 @uvm_aot_fn_' + method[1] + '(') ||
+		assert.ok(bodies.some(([body]) => body.includes('call i32 @uvm_aot_fn_' + method[1] + '_body(') ||
 			body.includes('@uvm_aot_scalar_kernel_' + method[1] + '(')), 'the same method is called directly');
 		assert.match(method[0], /%depth_ok_\d+ = icmp ule i32 %call_depth, 31/);
 		const leaf = method[0].match(/@uvm_aot_scalar_kernel_\d+\(/)[0];
@@ -670,12 +672,13 @@ test('shared call arguments keep their owner across a thrown read and a retry', 
 		// Find the two argument copies by their source and window rather than
 		// fixing register IDs. A changed root invalidates both staged arguments.
 		const staged = [];
-		for (const body of ir.split('define i32 @uvm_aot_fn_').slice(1)) {
+		for (const body of nativeFunctions(ir).values()) {
 			const moves = new Map(Array.from(body.matchAll(/%value_(\d+) = call i32 @uvm_aot_move\(ptr %ctx, i32 (\d+), i32 (\d+), i32 0\)/g),
 				([, pc, slot, source]) => [Number(pc), { slot: Number(slot), source }]));
-			for (const [, pc, window] of body.matchAll(/%prepare_(\d+) = call i32 @uvm_aot_prepare_call\(ptr %ctx, i32 \d+, i32 \d+, i32 (\d+)\)/g)) {
+			// The low byte is the first argument and 0x83 lends both.
+			for (const [, pc, frame] of body.matchAll(/%prepare_(\d+) = call i32 @uvm_aot_open_call\(ptr %ctx, i32 \d+, i32 \d+, i32 (\d+), i32 \d+\)/g)) {
 				const a = moves.get(pc - 2), b = moves.get(pc - 1);
-				if (!a || !b || a.source !== b.source || b.slot !== a.slot + 1 || Number(window) !== 0x80020000 + a.slot) continue;
+				if (!a || !b || a.source !== b.source || b.slot !== a.slot + 1 || (frame & 0xffff) !== 0x8300 + a.slot) continue;
 				staged.push([pc - 2, pc - 1].filter(index => body.includes('%already_' + index + ' = load i1')).length);
 			}
 		}
@@ -714,7 +717,7 @@ test('selector wrappers read fields on caller roots and leave noisy selectors al
 		assert.equal(ir.match(/call i32 @uvm_aot_try_field_call\(/g)?.length, 5);
 		assert.match(ir, /alias_(\d+)_\d+:\r?\n  br label %field_slow_\1\b/);
 		assert.match(ir, /br i1 %field_retry_\d+, label %field_slow_\d+, label %field_done_/);
-		assert.match(ir, /field_slow_\d+:\r?\n  %prepare_\d+ = call i32 @uvm_aot_prepare_call/);
+		assert.match(ir, /field_slow_\d+:\r?\n  %prepare_\d+ = call i32 @uvm_aot_open_call/);
 	});
 });
 

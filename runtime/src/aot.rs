@@ -2201,6 +2201,89 @@ pub unsafe extern "C" fn uvm_aot_prepare_call(
     machine(ctx).prepare_call(callee as usize, destination as usize, window as usize)
 }
 
+/// The third operand of uvm_aot_open_call: the first argument register of the
+/// caller, the lent arguments, the destination and the lent arguments whose
+/// slot in the caller dies with the call. The lent arguments are a count, or
+/// CALL_LENT_MASK and a mask of the first CALL_OWNER_BITS arguments.
+pub const fn open_frame(first: u8, lent: u8, destination: u8, owner: u8) -> u32 {
+    u32::from_le_bytes([first, lent, destination, owner])
+}
+
+/// The status of a native body that ended well with a managed value in one of
+/// its registers. Its deferred charges are above the low byte.
+pub const RETURN_SLOT: u32 = 0x40;
+
+/// See `open_frame`.
+pub const CALL_LENT_MASK: u8 = crate::execution::CALL_LENT_MASK;
+
+/// Enter a callee whose internal body takes its scalar parameters as native
+/// arguments (`uvm_aot_fn_N_body`). This is `uvm_aot_prepare_call` followed by
+/// the entry check of `uvm_aot_enter`, with the same failures at the same
+/// positions. The frame of the callee has `size` registers and starts with
+/// the numbers of earlier frames. It gets copies of the lent arguments of
+/// `frame`, whose owners stay in the caller, and nothing else. `texts` marks
+/// the arguments that can hold text.
+/// # Safety
+/// As for uvm_aot_prepare_call. The host verified the callee and the operands.
+/// The body writes each of its other registers before it reads it, and never
+/// releases, replaces or takes a lent argument. After OK the caller calls
+/// uvm_aot_own_arguments for the remaining managed arguments. The body then
+/// runs once with this context, and exactly one uvm_aot_close_call,
+/// uvm_aot_close_value, uvm_aot_finish_call or variant of it ends the call.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_open_call(ctx: *mut Context, callee: u32, size: u32, frame: u32, texts: u32) -> i32 {
+    machine(ctx).open_call(callee as usize, size as usize, frame, texts)
+}
+
+/// Copy the marked arguments, which the caller does not lend, into the frame
+/// that uvm_aot_open_call has just opened. Each copy has an owner of its own.
+/// # Safety
+/// See uvm_aot_open_call.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_own_arguments(ctx: *mut Context, arguments: u32) {
+    machine(ctx).own_arguments(arguments);
+}
+
+/// Leave a body that returned OK and passed its scalar result, or none, to
+/// its caller in native code. `executed` holds its deferred charges. `owned`
+/// is the number of registers of the body that can own something, followed by
+/// these registers. A lent argument does not need to be among them.
+/// # Safety
+/// As for uvm_aot_finish_call. The host verified the list. The body wrote no
+/// managed result.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_close_call(ctx: *mut Context, executed: u32, owned: *const u8) {
+    machine(ctx).close_call(executed, owned);
+}
+
+/// Leave a body that returned OK with the managed value in its register
+/// `from`, and store that value in `destination`.
+/// # Safety
+/// As for uvm_aot_close_call. Both registers are verified.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_close_value(
+    ctx: *mut Context, executed: u32, owned: *const u8, from: u32, destination: u32,
+) -> i32 {
+    machine(ctx).close_value(executed, owned, from as usize, destination as usize)
+}
+
+/// Read selected scalars of the current frame as uvm_aot_enter_scalars does,
+/// without the entry check, which the caller of this body has done.
+/// # Safety
+/// As for uvm_aot_enter_scalars.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_read_scalars(ctx: *mut Context, mut mask: u32, bits: *mut u64, tags: *mut u8) {
+    let frame = machine(ctx);
+    let mut slot = 0;
+    while mask != 0 {
+        let (tag, value) = frame.input_scalar(mask.trailing_zeros() as usize);
+        tags.add(slot).write(tag);
+        bits.add(slot).write(value);
+        mask &= mask - 1;
+        slot += 1;
+    }
+}
+
 /// Fixed ABI 9 projection operand. Keep the compact direct-return fields.
 /// Longer paths carry the high two bits of the return PC above the scratch
 /// bound. Depth counts the instructions before RETURN on the selected path.

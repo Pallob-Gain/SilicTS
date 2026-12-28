@@ -19,6 +19,7 @@ impl Package {
 #[path = "frame_arena.rs"]
 mod frame_arena;
 pub(super) use frame_arena::Registers;
+pub(super) const CALL_LENT_MASK: u8 = frame_arena::MIXED;
 
 struct SuspendedFrame {
     function: usize,
@@ -41,6 +42,18 @@ const _: () = assert!(MAX_CALL_ARGUMENTS <= RETURN_TAKE as usize);
 /// Fixed ESP-IDF firmware runs only fast native code and has no explicit
 /// instruction budget: mount rejects one (`Runtime::mount`).
 pub(super) const FIXED_FIRMWARE: bool = cfg!(all(target_os = "espidf", feature = "fixed-aot"));
+
+/// The text bytes of an argument. Most arguments are captured variables,
+/// objects or lists, which hold none.
+#[inline(always)]
+fn string_storage(value: &Value) -> usize {
+    match value {
+        Value::Cell(_) | Value::Object(_) | Value::Array(_) => 0,
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        Value::Heap(_) => 0,
+        value => value.string_bytes(),
+    }
+}
 
 impl SuspendedFrame {
     #[inline]
@@ -648,24 +661,28 @@ impl Machine<'_> {
                 argument_strings += register(&self.registers, id)?.string_bytes();
             }
         }
-        if argument_strings > 0 {
-            let active = *self.live_strings
-                + self.suspended_strings
-                + self.invocation.register_strings
-                + argument_strings;
+        if argument_strings > 0 { self.admit_strings(argument_strings)?; }
+        Ok((range, argument_strings))
+    }
+
+    /// The texts among the arguments of a new frame count a second time.
+    fn admit_strings(&mut self, argument_strings: usize) -> Result<()> {
+        let active = *self.live_strings
+            + self.suspended_strings
+            + self.invocation.register_strings
+            + argument_strings;
+        let retained = self
+            .native
+            .retained_storage_bound(&mut self.retained_storage);
+        if active + retained > MAX_STRING_STORAGE_BYTES {
             let retained = self
                 .native
-                .retained_storage_bound(&mut self.retained_storage);
+                .refresh_retained_storage_bound(&mut self.retained_storage);
             if active + retained > MAX_STRING_STORAGE_BYTES {
-                let retained = self
-                    .native
-                    .refresh_retained_storage_bound(&mut self.retained_storage);
-                if active + retained > MAX_STRING_STORAGE_BYTES {
-                    return Err("live string storage exceeds 4 MiB".into());
-                }
+                return Err("live string storage exceeds 4 MiB".into());
             }
         }
-        Ok((range, argument_strings))
+        Ok(())
     }
 
     fn projection_fits(&mut self, bytes: usize, copies: usize, chain: bool) -> bool {
@@ -885,6 +902,154 @@ impl Machine<'_> {
             self.native.profiler.enter(callee, false, depth);
         }
         Ok(())
+    }
+
+    /// Enter a callee whose body takes its scalars as native arguments. The
+    /// checks, their order and their positions are those of `prepare_call`,
+    /// followed by the check at the entry of the callee. The host verified the
+    /// target, the size of its frame, the window and the proofs in `frame`
+    /// and `texts` (see `aot::open_frame`).
+    #[inline]
+    pub(super) fn open_call(&mut self, callee: usize, size: usize, frame: u32, mut texts: u32) -> i32 {
+        let depth = self.suspended.len();
+        if self.base_depth + depth + 1 >= MAX_CALL_DEPTH { return self.trap(typed::panic::CALL_DEPTH); }
+        debug_assert!(!FIXED_FIRMWARE || self.budget == 0);
+        debug_assert_eq!(size, self.functions[callee].registers);
+        debug_assert_eq!(self.registers.len(), self.functions[self.function_id].registers);
+        let [first, lent, destination, owner] = frame.to_le_bytes();
+        let mut strings = 0;
+        while texts != 0 {
+            let lowest = 31 - (texts & texts.wrapping_neg()).leading_zeros();
+            // SAFETY: the host verified this window.
+            let slot = unsafe { self.registers.slot(first as usize + lowest as usize) };
+            debug_assert!(slot.is_some());
+            strings += slot.as_ref().map_or(0, string_storage);
+            texts &= texts - 1;
+        }
+        if strings != 0 {
+            if let Err(error) = self.admit_strings(strings) { return self.trap(error); }
+        }
+        // SAFETY: the host verified the window and the body.
+        let base = match unsafe { self.registers.share(size, first, lent) } {
+            Some(base) if depth != self.suspended.capacity() => base,
+            opened => {
+                if let Some(base) = opened { unsafe { self.registers.leave_shared(base, [0].as_ptr()) }; }
+                if let Err(error) = self.reserve_frame(size) { return self.trap(error); }
+                match unsafe { self.registers.share(size, first, lent) } {
+                    Some(base) => base,
+                    None => return self.trap(typed::panic::BAD_CALL_WINDOW),
+                }
+            }
+        };
+        self.registers.publish(&mut self.invocation);
+        // SAFETY: the list has room for one more frame.
+        unsafe {
+            self.suspended.as_mut_ptr().add(depth).write(SuspendedFrame {
+                function: self.function_id,
+                base,
+                register_strings: self.invocation.register_strings,
+                destination,
+                owner,
+            });
+            self.suspended.set_len(depth + 1);
+        }
+        self.suspended_strings += self.invocation.register_strings;
+        self.invocation.register_strings = strings;
+        self.function_id = callee;
+        debug_assert!(self.returned.is_none());
+        self.resume = 0;
+        self.repeat_admitted = false;
+        #[cfg(feature = "profiling")]
+        self.native.profiler.enter(callee, false, self.base_depth + depth + 2);
+        self.set_failure(callee, 0);
+        // The callee observes a stop request at its first instruction, as
+        // `uvm_aot_enter` does.
+        // SAFETY: the word lives as long as the control of this owner.
+        if unsafe { (*self.invocation.control).load(std::sync::atomic::Ordering::Relaxed) } != 0 {
+            let status = self.checkpoint(callee, 0, 0);
+            if status != OK { return self.finish_call(status); }
+        }
+        OK
+    }
+
+    /// Room for one more frame, in the order of `push_frame`.
+    #[cold]
+    #[inline(never)]
+    fn reserve_frame(&mut self, size: usize) -> Result<()> {
+        self.suspended.try_reserve(1).map_err(|_| "call frame allocation failed")?;
+        self.registers.reserve(size)
+    }
+
+    /// The arguments of the frame that `open_call` has just opened and that
+    /// its caller does not lend.
+    pub(super) fn own_arguments(&mut self, mut arguments: u32) {
+        let Some(caller) = self.suspended.last() else { return };
+        while arguments != 0 {
+            // SAFETY: the host verified the window.
+            unsafe { self.registers.own_argument(caller.base, arguments.trailing_zeros() as usize); }
+            arguments &= arguments - 1;
+        }
+    }
+
+    /// Leave a callee that ended well and delivered its scalar, or nothing,
+    /// to the native code of its caller. `owned` counts and names the
+    /// registers of the callee that can own something.
+    pub(super) fn close_call(&mut self, executed: u32, owned: *const u8) {
+        self.leave_call(executed, owned);
+        self.reclaim_position();
+    }
+
+    #[inline(always)]
+    fn leave_call(&mut self, executed: u32, owned: *const u8) -> Option<SuspendedFrame> {
+        self.account(executed);
+        let Some(caller) = self.suspended.pop() else {
+            debug_assert!(false, "a closed call has a caller");
+            return None;
+        };
+        #[cfg(feature = "profiling")]
+        self.native.profiler.leave();
+        debug_assert!(self.returned.is_none());
+        self.suspended_strings -= caller.register_strings;
+        // SAFETY: the host verified the list.
+        unsafe { self.registers.leave_shared(caller.base, owned); }
+        self.registers.publish(&mut self.invocation);
+        self.invocation.register_strings = caller.register_strings;
+        self.function_id = caller.function;
+        Some(caller)
+    }
+
+    /// The same for a callee that ended well with the managed value in its
+    /// register `from`. The value moves straight to the caller.
+    #[inline]
+    pub(super) fn close_value(&mut self, executed: u32, owned: *const u8, from: usize, destination: usize) -> i32 {
+        // A lent argument still belongs to the caller. It is copied once the
+        // caller has its frame back.
+        let lent = self.borrowed_parameter(from);
+        let value = if lent { None } else { self.registers[from].take() };
+        let Some(caller) = self.leave_call(executed, owned) else { return self.trap(typed::panic::UNEXPECTED_RETURN) };
+        let published = match value {
+            Some(value) if string_storage(&value) == 0 => {
+                let slot = &mut self.registers[destination];
+                let previous = slot.as_ref().map_or(0, string_storage);
+                *slot = Some(value);
+                self.invocation.register_strings -= previous;
+                self.reclaim_position();
+                return OK;
+            }
+            Some(value) => self.assign(destination, value),
+            None if !lent => return self.trap(typed::panic::UNASSIGNED_REGISTER),
+            None => {
+                let take = from < aot::CALL_OWNER_BITS && caller.owner & (1 << from) != 0;
+                self.publish_argument(destination, caller.base.source(from), take)
+            }
+        };
+        match published {
+            Ok(()) => {
+                self.reclaim_position();
+                OK
+            }
+            Err(error) => self.trap(error),
+        }
     }
 
     // Read the produced value before finish_call moves it into the caller.

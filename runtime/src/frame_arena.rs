@@ -48,6 +48,29 @@ pub(super) fn copy_owner(value: &Value, old: Option<&Value>) -> Option<Value> {
     }
 }
 
+/// Whether a slot holds nothing or a scalar. Such a slot owns no storage:
+/// its bytes can be copied or forgotten without a look at the payload.
+#[inline(always)]
+fn owns_nothing(slot: &Option<Value>) -> bool {
+    matches!(slot, None | Some(Value::Number(_) | Value::Bool(_) | Value::Null | Value::Undefined
+        | Value::Primitive(..)))
+}
+
+/// The arguments that a caller lends: a count, or a mask above MIXED.
+#[inline(always)]
+fn each_lent(lent: u8, mut visit: impl FnMut(usize)) {
+    if lent & MIXED == 0 {
+        for index in 0..lent as usize { visit(index); }
+    } else {
+        let (mut mask, mut index) = (lent & !MIXED, 0);
+        while mask != 0 {
+            if mask & 1 != 0 { visit(index); }
+            mask >>= 1;
+            index += 1;
+        }
+    }
+}
+
 /// Frames grow in one owner-local vector. Each frame has a stable *index*,
 /// never a borrowed pointer across a call. Caller roots remain alive during
 /// a callee, including during callback re-entry and exception unwinding.
@@ -55,6 +78,11 @@ pub(super) fn copy_owner(value: &Value, old: Option<&Value>) -> Option<Value> {
 pub(crate) struct Registers {
     slots: Vec<Option<Value>>,
     base: usize,
+    /// The slots from the length up to here are initialized and own nothing.
+    /// They keep the numbers of earlier frames. A native body can take them
+    /// as its frame at once, because it writes every register before it
+    /// reads it.
+    clean: usize,
 }
 
 // At most 33 frames of 256 registers. Saved offsets plus two bytes
@@ -69,7 +97,12 @@ pub(super) struct Caller {
     borrowed: u8,
 }
 
-const MIXED: u8 = 1 << crate::aot::CALL_OWNER_BITS;
+pub(crate) const MIXED: u8 = 1 << crate::aot::CALL_OWNER_BITS;
+/// In `start`: the callee holds copies of its lent arguments, and the caller
+/// has kept the owners. Nothing returns to the caller, so leaving the frame
+/// forgets these slots.
+const SHARED: u16 = 1 << 15;
+const _: () = assert!((crate::MAX_CALL_DEPTH + 1) * 256 < SHARED as usize);
 const _: () = assert!(crate::MAX_CALL_ARGUMENTS < MIXED as usize);
 
 impl Caller {
@@ -87,11 +120,14 @@ impl Caller {
         debug_assert!(self.borrows(slot));
         self.first as usize + slot
     }
+
+    #[inline(always)]
+    fn base(self) -> usize { (self.start & !SHARED) as usize }
 }
 
 impl From<Vec<Option<Value>>> for Registers {
     fn from(slots: Vec<Option<Value>>) -> Self {
-        Self { slots, base: 0 }
+        Self { base: 0, clean: slots.len(), slots }
     }
 }
 
@@ -135,6 +171,19 @@ impl Registers {
     pub(super) fn enter_window(
         &mut self, args: std::ops::Range<usize>, size: usize, borrow: bool, selected: u8,
     ) -> Result<Caller> {
+        assert!(args.start <= args.end && args.end <= self.len() && args.len() <= size);
+        // SAFETY: just checked.
+        unsafe { self.open(args, size, borrow, selected) }
+    }
+
+    /// Reserve and fill the window of a callee.
+    /// # Safety
+    /// The arguments lie in the current frame and fit in the new one.
+    #[inline(always)]
+    pub(super) unsafe fn open(
+        &mut self, args: std::ops::Range<usize>, size: usize, borrow: bool, selected: u8,
+    ) -> Result<Caller> {
+        debug_assert!(args.start <= args.end && args.end <= self.len() && args.len() <= size);
         debug_assert!(selected == 0 || (!borrow && selected < MIXED));
         let end = self.slots.len();
         // A joined child restarts its depth when it takes over the turn of
@@ -146,36 +195,136 @@ impl Registers {
             first: args.start as u8,
             borrowed: if borrow { args.len() as u8 } else if selected != 0 { MIXED | selected } else { 0 },
         };
-        let overlap = if borrow && args.end == self.len() { args.len() } else { 0 };
+        let overlap = if borrow && args.end == end - self.base { args.len() } else { 0 };
         let next = end - overlap;
-        self.slots.try_reserve_exact(size - overlap).map_err(|_| "call frame allocation failed")?;
-        if overlap == 0 {
-            let source = self.base + args.start..self.base + args.end;
-            if borrow {
-                // Non-suffix arguments have other live caller slots after
-                // them. Lend the actual roots until leave(), with no retain,
-                // release or borrowed address across possible arena growth.
-                // Reservation above is the last fallible step.
-                for index in source {
-                    let value = self.slots[index].take();
-                    self.slots.push(value);
-                }
-            } else if selected != 0 {
-                for (slot, index) in source.enumerate() {
-                    let value = if caller.borrows(slot) {
-                        self.slots[index].take()
-                    } else {
-                        self.slots[index].clone()
-                    };
-                    self.slots.push(value);
-                }
-            } else {
-                self.slots.extend_from_within(source);
-            }
+        if self.slots.capacity() - end < size - overlap {
+            self.grow(size - overlap)?;
         }
-        self.slots.resize_with(next + size, || None);
+        // Reservation above is the last fallible step.
+        // SAFETY: the arena has room for every slot below next + size. The
+        // arguments lie in the initialized part, below the first new slot.
+        // Every new slot is written once before the length covers it.
+        unsafe {
+            let slots = self.slots.as_mut_ptr();
+            let mut slot = slots.add(end);
+            if overlap == 0 {
+                let source = slots.add(self.base + args.start);
+                for index in 0..args.len() {
+                    let argument = source.add(index);
+                    // Non-suffix arguments have other live caller slots after
+                    // them. Lend the actual roots until leave(), with no retain,
+                    // release or borrowed address across possible arena growth.
+                    slot.write(if borrow || selected != 0 && caller.borrows(index) {
+                        (*argument).take()
+                    } else if owns_nothing(&*argument) {
+                        std::ptr::read(argument)
+                    } else {
+                        (*argument).clone()
+                    });
+                    slot = slot.add(1);
+                }
+            }
+            let last = slots.add(next + size);
+            while slot != last {
+                slot.write(None);
+                slot = slot.add(1);
+            }
+            self.slots.set_len(next + size);
+        }
+        self.clean = self.clean.max(next + size);
         self.base = next;
         Ok(caller)
+    }
+
+    /// Take the next slots as the frame of a native body and copy the lent
+    /// arguments into it. Their owners stay in the caller, which cannot run
+    /// before the callee ends. None asks for `reserve` first.
+    /// # Safety
+    /// The host verified the window, the size of the frame and that the body
+    /// writes every other register before a read. The callee never releases,
+    /// replaces or takes a lent argument.
+    #[inline(always)]
+    pub(super) unsafe fn share(&mut self, size: usize, first: u8, lent: u8) -> Option<Caller> {
+        let end = self.slots.len();
+        if self.clean - end < size { return None; }
+        let caller = Caller { start: self.base as u16 | SHARED, end: end as u16, first, borrowed: lent };
+        // SAFETY: see above. The slots below `clean` are initialized.
+        unsafe {
+            let slots = self.slots.as_mut_ptr();
+            let source = slots.add(self.base + first as usize);
+            each_lent(lent, |index| std::ptr::copy_nonoverlapping(source.add(index), slots.add(end + index), 1));
+            self.slots.set_len(end + size);
+        }
+        self.base = end;
+        Some(caller)
+    }
+
+    /// Make room for a frame that `share` can take.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn reserve(&mut self, size: usize) -> Result<()> {
+        let end = self.slots.len();
+        if self.clean - end >= size { return Ok(()); }
+        if self.slots.capacity() - end < size { self.grow(size)?; }
+        for slot in &mut self.slots.spare_capacity_mut()[self.clean - end..size] { slot.write(None); }
+        self.clean = end + size;
+        Ok(())
+    }
+
+    /// An argument that the caller does not lend gets an owner of its own.
+    /// # Safety
+    /// As for `share`, which has just opened this frame.
+    pub(super) unsafe fn own_argument(&mut self, caller: Caller, index: usize) {
+        let value = self.slots[caller.base() + caller.first as usize + index].clone();
+        self.slots.as_mut_ptr().add(self.base + index).write(value);
+    }
+
+    /// Leave a frame of `share`. `owned` counts and then names the registers
+    /// of the callee that can own something, except for lent arguments.
+    /// # Safety
+    /// The host verified this list and that the frame is the current one.
+    #[inline(always)]
+    pub(super) unsafe fn leave_shared(&mut self, caller: Caller, owned: *const u8) {
+        debug_assert!(caller.start & SHARED != 0);
+        let end = caller.end as usize;
+        // SAFETY: see above. The shorter length comes first, so nothing can
+        // reach the slots a second time.
+        unsafe {
+            #[cfg(debug_assertions)]
+            let last = self.slots.len();
+            self.slots.set_len(end);
+            let frame = self.slots.as_mut_ptr().add(end);
+            each_lent(caller.borrowed, |index| frame.add(index).write(None));
+            for index in 1..=*owned as usize {
+                let slot = frame.add(*owned.add(index) as usize);
+                if !owns_nothing(&*slot) {
+                    std::ptr::drop_in_place(slot);
+                    slot.write(None);
+                }
+            }
+            #[cfg(debug_assertions)]
+            for index in 0..last - end {
+                assert!(owns_nothing(&*frame.add(index)), "register {index} still owns a value");
+            }
+        }
+        self.base = caller.base();
+    }
+
+    /// A slot of the current frame.
+    /// # Safety
+    /// The host verified that the frame has this slot.
+    #[inline(always)]
+    pub(super) unsafe fn slot(&self, index: usize) -> &Option<Value> {
+        debug_assert!(index < self.len());
+        &*self.slots.as_ptr().add(self.base + index)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, slots: usize) -> Result<()> {
+        // A new allocation takes only the slots of the present frames along.
+        self.clean = self.slots.len();
+        self.slots.try_reserve_exact(slots).map_err(|_| "call frame allocation failed".into())
     }
 
     /// A callback can combine captures, a receiver and a caller window.
@@ -186,13 +335,18 @@ impl Registers {
     ) -> Result<(Caller, &[Option<Value>], &mut [Option<Value>])> {
         let caller = self.enter(0..0, size, false)?;
         let (prefix, frame) = self.slots.split_at_mut(self.base);
-        Ok((caller, &prefix[caller.start as usize..], frame))
+        Ok((caller, &prefix[caller.base()..], frame))
     }
 
     /// Drop every local before writing the result into the restored caller.
     /// The backing allocation remains available to all subsequent calls.
     pub(super) fn leave(&mut self, caller: Caller) {
-        if caller.borrowed != 0 && self.base == caller.end as usize {
+        if caller.start & SHARED != 0 {
+            // SAFETY: only `share` sets this mark. The arguments are copies.
+            each_lent(caller.borrowed, |index| unsafe {
+                self.slots.as_mut_ptr().add(caller.end as usize + index).write(None);
+            });
+        } else if caller.borrowed != 0 && self.base == caller.end as usize {
             let first = caller.start as usize + caller.first as usize;
             let mut restore = |index: usize| {
                 debug_assert!(self.slots[first + index].is_none());
@@ -209,8 +363,24 @@ impl Registers {
                 }
             }
         }
-        self.slots.truncate(caller.end as usize);
-        self.base = caller.start as usize;
+        let (first, last) = (caller.end as usize, self.slots.len());
+        debug_assert!(first <= last);
+        if first < last {
+            // SAFETY: the slots of this frame are initialized. The shorter
+            // length comes first, so nothing can reach them a second time.
+            unsafe {
+                self.slots.set_len(first);
+                let slots = self.slots.as_mut_ptr();
+                for index in first..last {
+                    let slot = slots.add(index);
+                    if !owns_nothing(&*slot) {
+                        std::ptr::drop_in_place(slot);
+                        slot.write(None);
+                    }
+                }
+            }
+        }
+        self.base = caller.base();
     }
 
     /// Only a completed root can be reused by another event. Drop the
@@ -265,6 +435,7 @@ impl Registers {
     // to a ready child, without retaining a large synchronous high-water mark.
     pub(super) fn discard_packed(&mut self) {
         self.slots.truncate(self.base);
+        self.clean = self.base;
     }
 
     /// Most async callees complete on their initial call. They can share
@@ -272,11 +443,13 @@ impl Registers {
     /// At a true suspension only the active suffix belongs to the job.
     pub(super) fn detach_await(&mut self) -> Result<Vec<Option<Value>>> {
         if self.base == 0 {
+            self.clean = 0;
             return Ok(std::mem::take(&mut self.slots));
         }
         let mut frame = Vec::new();
         frame.try_reserve_exact(self.len()).map_err(|_| "await frame allocation failed")?;
         frame.extend(self.slots.drain(self.base..));
+        self.clean = self.base;
         Ok(frame)
     }
 

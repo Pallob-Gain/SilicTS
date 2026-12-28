@@ -744,7 +744,7 @@ fn machine_loops_use_direct_integer_arithmetic_and_preserve_explicit_f64() {
         "x86_64-unknown-linux-gnu"
     };
     let llvm = uvm_aot::emit_fixed_llvm(&program, host).unwrap();
-    assert!(!llvm.contains("ng1_pre_"));
+    assert_eq!(llvm.matches("\nng1_pre_").count(), 1);
     let directory = std::env::temp_dir().join(format!("uvm-aot-ng1-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let source = directory.join("benchmark.ll");

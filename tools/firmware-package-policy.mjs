@@ -170,7 +170,9 @@ export function firmwareAotHelpers(llvm, symbols) {
  * each exported `uvm_aot_fn_N` is its unlimited-budget body, with no
  * `uvm_aot_fast_enabled` budget dispatch and no per-instruction `uvm_aot_tick`.
  * Legacy ABI v8 allows an internal strict copy that the fast body actually
- * invokes. The fixed typed ABI requires one exported body per registered function.
+ * invokes. The fixed typed ABI requires one body per registered function. A
+ * function that direct calls enter has a private body `uvm_aot_fn_N_body`. Its
+ * exported entry only opens that body, and a direct-only function has no entry.
  * The registration declares `CompiledProgram::fast_only`, so
  * the runtime rejects mounting with an explicit instruction budget.
  */
@@ -206,20 +208,27 @@ export function validateFirmwareNativeDispatch(dispatch, mode, {
 	if (/@uvm_aot_(?:try_get_\w+|enter_strict)\b/.test(llvm) ||
 		/^\s*[0-9a-fA-F]+\s+[TtWw]\s+uvm_aot_(?:try_get_\w+|enter_strict|fn_\d+_(?:strict|fast|budgeted))\s*$/m.test(symbols))
 		throw new Error(`Fixed AOT ABI v${TYPED_AOT_ABI_VERSION} retained a speculative frame load or strict transfer`);
-	const exported = new Set();
+	const exported = new Map(), bodies = new Set();
 	for (const body of llvm.split(/^(?=define )/m)) {
-		const header = /^define (internal )?i32 @uvm_aot_fn_(\d+)(_strict|_fast|_budgeted)?\(/.exec(body);
+		const header = /^define (internal )?i32 @uvm_aot_fn_(\d+)(_strict|_fast|_budgeted|_body)?\(/.exec(body);
 		if (!header) continue;
-		const [, internal, id, suffix] = header;
-		if (suffix) throw new Error(`Fast-only firmware must not emit a ${suffix.slice(1)} body for function ${id}`);
-		if (exported.has(id)) throw new Error(`Duplicate fixed AOT body for function ${id}`);
-		exported.add(id);
-		if (internal || body.includes('call i32 @uvm_aot_tick('))
+		const [, internal, id, suffix] = header, own = suffix === '_body';
+		if (suffix && !own) throw new Error(`Fast-only firmware must not emit a ${suffix.slice(1)} body for function ${id}`);
+		if (own ? bodies.has(id) : exported.has(id)) throw new Error(`Duplicate fixed AOT body for function ${id}`);
+		if (own) bodies.add(id); else exported.set(id, body);
+		if (own !== Boolean(internal) || body.includes('call i32 @uvm_aot_tick('))
 			throw new Error(`Fast-only firmware function ${id} retained per-instruction ticks`);
 	}
 	if (!exported.size) throw new Error('Fast-only firmware has no native functions');
+	// The entry of a function with a private body does nothing but open it.
+	for (const id of bodies) {
+		const entry = exported.get(id);
+		if (entry !== undefined && (!entry.includes(` = call i32 @uvm_aot_fn_${id}_body(ptr %ctx, ptr %position`) || /^pc_\d+:/m.test(entry)))
+			throw new Error(`Duplicate fixed AOT body for function ${id}`);
+	}
 	const table = [...registration.matchAll(/^ {8}(?:uvm_aot_fn_(\d+),|uvm_direct_only, \/\/ fn (\d+))$/gm)];
-	if (table.length !== exported.size || table.some(([, body, slot], index) => (body ?? slot) !== String(index) || !exported.has(String(index))))
+	if (table.length !== new Set([...exported.keys(), ...bodies]).size || table.some(([, body, slot], index) =>
+		(body ?? slot) !== String(index) || !exported.has(String(index)) && (body !== undefined || !bodies.has(slot))))
 		throw new Error(`Fixed AOT ABI v${TYPED_AOT_ABI_VERSION} requires one native body per registered function`);
 	// A placeholder is legal only when the checked package proves
 	// every use is a direct call. Keep the full table in checked hosts.

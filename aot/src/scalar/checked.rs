@@ -100,7 +100,7 @@ impl Plan {
     pub(super) fn new(f: &Function, a: &Analysis, layout: Layout10) -> Option<Self> {
         if !f.blocks.iter().any(|block| Checked::of(a, block.pc, block.operation).is_some()) { return None; }
         let mut local: Vec<_> = a.kinds.iter().enumerate()
-            .map(|(r, kind)| r >= f.arity && kind.native()).collect();
+            .map(|(r, kind)| (r >= f.arity || a.arrivals.contains(&r)) && kind.native()).collect();
         for block in &f.blocks {
             if a.pure[block.pc] && a.omitted[block.pc].is_none() { continue; }
             for r in writes(block.operation).into_iter().flatten() { local[r] = false; }
@@ -114,13 +114,13 @@ impl Plan {
     pub(super) fn emit(&self, out: &mut String, f: &Function, a: &Analysis, pc: usize, restored: bool, next: &str) {
         let Some(checked) = Checked::of(a, pc, f.blocks[pc].operation) else { return };
         let needed = restored || self.frame.as_ref().is_none_or(|uses| uses.needs(pc + 1, checked.to));
-        if needed && !spills::permanent(f, &a.kinds, checked.to) { return; }
+        if needed && !spills::permanent(f, &a.kinds, &a.arrivals, checked.to) { return; }
         for (side, r) in checked.operands().enumerate().filter(|&(_, r)| !self.local[r]) {
             spills::load_result(out, a.kinds[r], r, format_args!("{pc}_{side}"), self.layout);
         }
         checked.hit(out, pc, needed);
         if needed {
-            let written = spills::write_frame(out, f, &a.kinds, &[checked.to], format_args!("checked_{pc}"), self.layout);
+            let written = spills::write_frame(out, f, &a.kinds, &a.arrivals, &[checked.to], format_args!("checked_{pc}"), self.layout);
             debug_assert!(written);
         }
         writeln!(out, "  br label %{next}\nbyte_checked_{pc}:").unwrap();

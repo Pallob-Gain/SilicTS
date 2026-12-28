@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { cases, finish, paritySource, protect } from './async-parity-fixtures.mjs';
+import { nativeFunctions } from './native-ir.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
 // The expected values come from Node.
@@ -15,15 +16,15 @@ const expected = [...Object.keys(cases).map(name => `${name} ${values[name]}`), 
 
 /** The runtime helpers that each function calls, by function name. */
 function helpers(source, ir) {
-	const { sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts' }), result = new Map();
+	const { sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts' }), result = new Map(), functions = nativeFunctions(ir);
 	for (const { id, name } of sourceMap.functions) {
-		const start = ir.search(new RegExp(`^define [^@\\n]*@uvm_aot_fn_${id}\\(`, 'm')), calls = new Map();
-		if (start < 0) continue;
-		for (const [, helper, list] of ir.slice(start, ir.indexOf('\n}\n', start)).matchAll(/call [^@\n]*@uvm_aot_(\w+)\(([^\n]*)\)/g)) {
+		const body = functions.get(id), calls = new Map();
+		if (!body) continue;
+		for (const [, helper, list] of body.matchAll(/call [^@\n]*@uvm_aot_(\w+)\(([^\n]*)\)/g)) {
 			// The last argument of an await selects its path. The two highest
 			// flags name the registers to clear, as a mask or as a list.
 			const mode = Number(list.split(' ').at(-1)), clears = mode >= 2 ** 31 || (mode & 1 << 29) !== 0;
-			const key = helper === 'await' ? `await ${clears ? 'and clear' : mode}` : helper.replace(/^(fn|scalar_kernel)_\d+$/, '$1');
+			const key = helper === 'await' ? `await ${clears ? 'and clear' : mode}` : helper.replace(/^(fn|scalar_kernel)_\d+(_body)?$/, '$1');
 			calls.set(key, (calls.get(key) ?? 0) + 1);
 		}
 		result.set(name, calls);
@@ -77,7 +78,7 @@ for (let k: i32 = 0; k < 4; k++) console.log(await filled(k), await keys(k, 'ab'
 test('a fast loop keeps its form behind a loop that waits', { timeout: 420000 }, t => compareTyped(t, loops, ['22 4 4', '27 14 16', '41 5 20', '48 22 40'], ir => {
 	const { sourceMap } = compileSourceArtifact(loops, { fileName: 'fixture.ts' });
 	for (const name of ['filled', 'keys']) {
-		const { id } = sourceMap.functions.find(fn => fn.name === name), start = ir.search(new RegExp(`^define [^@\\n]*@uvm_aot_fn_${id}\\(`, 'm'));
-		assert.match(ir.slice(start, ir.indexOf('\n}\n', start)), /^strip_start_\d+:/m, name);
+		const { id } = sourceMap.functions.find(fn => fn.name === name);
+		assert.match(nativeFunctions(ir).get(id), /^strip_start_\d+:/m, name);
 	}
 }));

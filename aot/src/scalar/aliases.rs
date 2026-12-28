@@ -3,9 +3,9 @@
 //! Use only argument numbers in LLVM, never managed addresses or guessed
 //! payload layouts. Each forward edge carries a complete alias environment
 //! and an executed instruction count. Only a live join needs a phi.
-use super::{Analysis, Function, Kind, NativeUses, Operation, Program};
+use super::{calls::{Body, Returned}, Analysis, Function, Kind, NativeUses, Operation, Program};
 use std::fmt::Write;
-use uvm_runtime::aot;
+use uvm_runtime::{aot, kernel::layout::Layout10};
 
 /// A value always denotes ONE original argument on the selected path.
 /// Track every possible origin as well, to prove branch operands Boolean.
@@ -558,7 +558,10 @@ struct Arm {
 }
 
 impl Arm {
-    fn emit(&self, out: &mut String) {
+    /// `body` is the native body that contains this region. It hands its
+    /// scalar result to its caller and not to the runtime.
+    fn emit(&self, out: &mut String, body: Option<(&Body, Layout10)>) {
+        let body = body.filter(|(body, _)| body.delivers());
         let Self { slot, rhs, pc, cost, read, .. } = self;
         writeln!(out, "  store i32 {pc}, ptr %position_pc, !alias.scope !2").unwrap();
         if let Some(Read { pc: read_pc, name, result, field }) = *read {
@@ -590,10 +593,14 @@ joined_load:
                 };
                 writeln!(out, "  ; silicts-pc {return_pc}
   store i32 {return_pc}, ptr %position_pc, !alias.scope !2
-  %joined_scalar_cost = add i32 {cost}, 1
-  %joined_scalar = call i32 @uvm_aot_return_scalar_counted(ptr %ctx, i32 {kind}, i64 {value}, i32 %joined_scalar_cost)
-  ret i32 %joined_scalar
-joined_checked:
+  %joined_scalar_cost = add i32 {cost}, 1").unwrap();
+                if body.is_some() {
+                    super::calls::deliver(out, "joined_scalar", value, "%joined_scalar_cost");
+                } else {
+                    writeln!(out, "  %joined_scalar = call i32 @uvm_aot_return_scalar_counted(ptr %ctx, i32 {kind}, i64 {value}, i32 %joined_scalar_cost)
+  ret i32 %joined_scalar").unwrap();
+                }
+                writeln!(out, "joined_checked:
   ; silicts-pc {read_pc}").unwrap();
             }
             writeln!(out, "  %joined_read = call i32 @uvm_aot_{name}(ptr %ctx, i32 {result}, i32 {slot}, i32 {rhs})").unwrap();
@@ -601,8 +608,13 @@ joined_checked:
             writeln!(out, "joined_done:
   ; silicts-pc {return_pc}
   store i32 {return_pc}, ptr %position_pc, !alias.scope !2
-  %joined_total = add i32 {cost}, 1
-  %joined_return = call i32 @uvm_aot_return_counted(ptr %ctx, i32 {result}, i32 %joined_total)").unwrap();
+  %joined_total = add i32 {cost}, 1").unwrap();
+            if let Some((Body { returned: Returned::Scalar(kind), .. }, layout)) = body {
+                let bits = super::spills::frame_bits(out, *kind, result, "joined_result", layout);
+                super::calls::deliver(out, "joined_return", &bits, "%joined_total");
+                return;
+            }
+            writeln!(out, "  %joined_return = call i32 @uvm_aot_return_counted(ptr %ctx, i32 {result}, i32 %joined_total)").unwrap();
         } else {
             writeln!(out, "  %joined_return = call i32 @uvm_aot_return_counted(ptr %ctx, i32 {slot}, i32 {cost})").unwrap();
         }
@@ -950,6 +962,7 @@ pub(super) fn terminal(
     f: &Function,
     analysis: &Analysis,
     sites: &[Option<usize>],
+    body: Option<(&Body, Layout10)>,
     budget: &mut usize,
 ) -> Option<()> {
     if sites.iter().skip(1).any(Option::is_some) { return None; }
@@ -1032,6 +1045,15 @@ pub(super) fn terminal(
         caller: None, f, analysis, last: Root::Returned(stages.len() - 1), branches: 0, ir: String::new(),
     };
     let exit = continuation.arm(roots, last + 1, last + 1)?;
+    match body.map(|(body, _)| body.returned) {
+        None | Some(Returned::Managed) => {}
+        // Only the read has a result that the body can deliver.
+        Some(Returned::Scalar(kind)) if exit.read.is_some_and(|read| {
+            super::verified_kind(f, read.result) == Some(kind)
+                && read.field.is_none_or(|field| u32::from(field) == kind.tag())
+        }) => {}
+        Some(_) => return None,
+    }
     copies += exit.copies;
     if copies > u8::MAX as usize { return None; }
     *budget = remaining;
@@ -1041,7 +1063,7 @@ pub(super) fn terminal(
         stage.emit(out, index, copies, cold);
     }
     out.push_str(&continuation.ir);
-    exit.emit(out);
+    exit.emit(out, body);
     writeln!(out, "{cold}:\n  ; silicts-pc 0\n  store i32 0, ptr %position_pc, !alias.scope !2").unwrap();
     Some(())
 }

@@ -154,28 +154,42 @@ function applicationFunctions(llvm, frames, mode) {
 	for (const match of llvm.matchAll(/^define\b[^\n]*@(uvm_aot_fn_\d+(?:_[A-Za-z0-9_]+)?)\(/gm)) {
 		if (!definitions.has(match[1])) throw new Error(`Unsupported generated application definition ${match[1]}`);
 	}
+	// A specialized copy of a private body keeps its name before a dot.
+	const copies = new Map();
+	for (const [symbol, size] of frames) {
+		const own = /^(uvm_aot_fn_\d+_body)\./.exec(symbol)?.[1];
+		if (own) copies.set(own, Math.max(copies.get(own) ?? 0, size));
+	}
+	const frameOf = symbol => Math.max(frames.get(symbol) ?? 0, copies.get(symbol) ?? 0);
 	const result = [];
-	const entries = [...definitions].filter(([name, { id }]) => name === `uvm_aot_fn_${id}`)
+	// A direct call enters the private body of its callee. The managed entry of
+	// that callee adds its own frame, and a direct-only function has none.
+	const isBody = symbol => symbol.endsWith('_body');
+	const entries = [...definitions].filter(([name, { id }]) => name === `uvm_aot_fn_${id}`
+		|| isBody(name) && !definitions.has(`uvm_aot_fn_${id}`))
 		.sort(([, left], [, right]) => left.id - right.id);
 	for (const [name, { id }] of entries) {
-		if (id !== result.length || !frames.has(name)) throw new Error(`Missing or unordered target stack frame for ${name}`);
+		// LLVM can inline a private body. Its frame is then part of the caller.
+		if (id !== result.length || !frames.has(name) && !isBody(name)) throw new Error(`Missing or unordered target stack frame for ${name}`);
 		const calls = new Set(); let indirect = false;
 		const visit = (symbol, active = new Set()) => {
 			if (active.has(symbol)) throw new Error('Recursive native scalar implementation helper');
 			const definition = definitions.get(symbol);
 			if (!definition || definition.id !== id) throw new Error(`Missing native scalar implementation ${symbol}`);
 			const body = definition.body, next = new Set([...active, symbol]);
-			for (const call of body.matchAll(/\bcall\s+i32\s+@uvm_aot_fn_(\d+)\(/g)) calls.add(Number(call[1]));
+			for (const call of body.matchAll(/\bcall\s+i32\s+@uvm_aot_fn_(\d+)(_body)?\(/g))
+				if (!call[2] || isBody(symbol) || Number(call[1]) !== id) calls.add(Number(call[1]));
 			// perform::<55> returns directly from json_schema or value_operation.
 			// Accessors and user callbacks have their own invoke edges. Only the
 			// interpreter needs the conservative graph for erased instructions.
 			indirect ||= /\bcall\s+i32\s+@uvm_aot_(?:invoke\w*|async_call|promise_new|promise_op|generator_call|generator_resume)\(/.test(body)
 				|| (mode === 'vm' && /\bcall\s+i32\s+@uvm_aot_value_op\(/.test(body));
-			const helpers = [...body.matchAll(/\bcall\s+i32\s+@(uvm_aot_fn_\d+_[A-Za-z0-9_]+)\(/g)].map(call => call[1]);
+			const helpers = [...body.matchAll(/\bcall\s+i32\s+@(uvm_aot_fn_\d+_[A-Za-z0-9_]+)\(/g)].map(call => call[1])
+				.filter(helper => !isBody(helper) || symbol === `uvm_aot_fn_${id}` && helper === symbol + '_body');
 			// At low optimization the wrapper and selected implementation both have
 			// frames. When LLVM inlines a helper, its frame is already in the caller.
 			// Always traverse its IR to retain the logical application's call edges.
-			return (frames.get(symbol) ?? 0) + Math.max(0, ...helpers.map(helper => visit(helper, next)));
+			return frameOf(symbol) + Math.max(0, ...helpers.map(helper => visit(helper, next)));
 		};
 		const frameBytes = visit(name);
 		// Indirect functions, methods, accessors and async callbacks can enter any
@@ -283,6 +297,11 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 		property_get_scalar: size('property_get') + Math.max(size('value_operation'), size('own_field'), size('commit_scalar') + assign),
 		property_set: size('property_set') + Math.max(size('value_operation'), size('store_own_field') + assign),
 		prepare_call: size('prepare_call') + size('push_frame') + Math.max(checks, size('enter_window')),
+		// The general form is only for the last level and a longer frame list.
+		open_call: size('open_call') + Math.max(size('admit_strings'), size('open') + size('grow'),
+			size('enter_opened_call') + Math.max(size('checkpoint'), finish),
+			size('open_checked_call') + Math.max(size('push_frame') + Math.max(checks, size('enter_window')), size('enter_opened_call'))),
+		close_call: size('close_call') + size('leave'),
 		finish_call: finish,
 		finish_call_discard: finish,
 		finish_call_scalar: size('finish_call_scalar') + finish,

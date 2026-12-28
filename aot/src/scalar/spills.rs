@@ -4,7 +4,7 @@
 // value of a managed destination when a helper throws before assigning it.
 use super::{Analysis, Function, Kind, Operation, MAX_BRIDGE_SLOTS};
 use crate::values::{reads, successors};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -69,8 +69,15 @@ fn classified(op: Operation, machine: bool) -> bool {
 // needs, and the resumed body starts with clean locals. One that is ready
 // goes on without a write. Its locals therefore stay possibly dirty.
 //
+// A native body receives the parameters in `arrivals` as native arguments,
+// so they start like a value that has just been computed. The call at the PC
+// of a row in `passed` takes those arguments from their locals. They reach
+// the frame only if the general form of the call needs them (`Analysis::late`).
+//
 // Returns whether the new plan is in place.
-pub(super) fn refine(f: &Function, a: &mut Analysis, eligible: &[bool]) -> bool {
+pub(super) fn refine(
+    f: &Function, a: &mut Analysis, eligible: &[bool], arrivals: Vec<usize>, passed: &BTreeMap<usize, Vec<usize>>,
+) -> bool {
     if f.registers > 256
         || f.blocks.is_empty()
         || !eligible.contains(&true)
@@ -80,7 +87,10 @@ pub(super) fn refine(f: &Function, a: &mut Analysis, eligible: &[bool]) -> bool 
     }
     let n = f.blocks.len();
     let mut incoming = vec![None; n];
-    incoming[0] = Some(Slots::default());
+    let mut entry = Slots::default();
+    for &r in &arrivals { entry.add(r); }
+    incoming[0] = Some(entry);
+    let mut late = BTreeMap::new();
     let mut queued = vec![false; n];
     let mut queue = VecDeque::from([0]);
     let mut spill = vec![Slots::default(); n];
@@ -98,8 +108,12 @@ pub(super) fn refine(f: &Function, a: &mut Analysis, eligible: &[bool]) -> bool 
             } else if matches!(op, Operation::Value { opcode: 42, .. }) {
                 f.frame_reads(pc, |r| if live.has(r) { spill[pc].add(r); });
             } else {
+                let native = passed.get(&pc);
                 reads(op, |r| {
-                    if live.has(r) {
+                    if !live.has(r) { return; }
+                    if native.is_some_and(|native| native.contains(&r)) {
+                        late.entry(pc).or_insert_with(Slots::default).add(r);
+                    } else {
                         spill[pc].add(r);
                         live.remove(r);
                     }
@@ -160,20 +174,26 @@ pub(super) fn refine(f: &Function, a: &mut Analysis, eligible: &[bool]) -> bool 
         }
         result.push(row);
     }
+    let late: BTreeMap<_, Vec<_>> = late.into_iter()
+        .map(|(pc, row)| (pc, (0..f.registers).filter(|&r| row.has(r)).collect())).collect();
+    if total + late.values().map(Vec::len).sum::<usize>() > MAX_BRIDGE_SLOTS { return false; }
     a.dirty_at = result;
+    a.arrivals = arrivals;
+    a.late = late;
     true
 }
 
 /// Whether every value that the slot of a native local ever holds is a
 /// scalar of its own kind. A private native kind alone cannot prove that. Use
 /// the verifier's whole-register fact, which includes earlier definitions,
-/// implicit writes and alternate entries. Exclude argument windows.
-pub(super) fn permanent(f: &Function, kinds: &[Kind], r: usize) -> bool {
+/// implicit writes and alternate entries. Exclude argument windows, except
+/// for the parameters that a native body has in a local (`arrivals`).
+pub(super) fn permanent(f: &Function, kinds: &[Kind], arrivals: &[usize], r: usize) -> bool {
     let kind = match kinds[r] {
         Kind::UInt32 => Kind::Number,
         kind => kind,
     };
-    r >= f.arity && kind.native() && super::verified_kind(f, r) == Some(kind)
+    (r >= f.arity || arrivals.contains(&r)) && kind.native() && super::verified_kind(f, r) == Some(kind)
 }
 
 /// The one tag of every value that the frame slot of `r` holds, if the slot
@@ -198,7 +218,14 @@ pub(super) fn copy_slot(
 pub(super) fn copy_scalar(
     out: &mut String, (to, from): (usize, usize), tag: u8, pc: usize, layout: uvm_runtime::kernel::layout::Layout10,
 ) {
-    let frame = super::strings::slot(out, &format!("copy_{pc}"), 0, layout.pointer_bytes == 4);
+    copy_between(out, &format!("copy_{pc}"), (to as isize, from as isize), tag, layout);
+}
+
+/// The same between any two slots, counted from the start of this frame.
+pub(super) fn copy_between(
+    out: &mut String, name: &str, (to, from): (isize, isize), tag: u8, layout: uvm_runtime::kernel::layout::Layout10,
+) {
+    let frame = super::strings::slot(out, name, 0, layout.pointer_bytes == 4);
     let (tag, fields) = match tag {
         1 => (layout.tag_number, vec![(layout.number_offset, "i64", 4)]),
         2 => (layout.tag_bool, vec![(layout.bool_offset, "i8", 1)]),
@@ -206,15 +233,15 @@ pub(super) fn copy_scalar(
         5 => (layout.tag_undefined, Vec::new()),
         _ => (layout.tag_primitive, vec![(layout.primitive_kind, "i8", 1), (layout.primitive_bits, "i64", 4)]),
     };
-    writeln!(out, "  %copy_{pc}_to = getelementptr %uvm_slot, ptr {frame}, i32 {to}
-  %copy_{pc}_from = getelementptr %uvm_slot, ptr {frame}, i32 {from}").unwrap();
+    writeln!(out, "  %{name}_to = getelementptr %uvm_slot, ptr {frame}, i32 {to}
+  %{name}_from = getelementptr %uvm_slot, ptr {frame}, i32 {from}").unwrap();
     for (offset, ty, align) in fields {
-        writeln!(out, "  %copy_{pc}_from_{offset} = getelementptr i8, ptr %copy_{pc}_from, i32 {offset}
-  %copy_{pc}_value_{offset} = load {ty}, ptr %copy_{pc}_from_{offset}, align {align}
-  %copy_{pc}_to_{offset} = getelementptr i8, ptr %copy_{pc}_to, i32 {offset}
-  store {ty} %copy_{pc}_value_{offset}, ptr %copy_{pc}_to_{offset}, align {align}").unwrap();
+        writeln!(out, "  %{name}_from_{offset} = getelementptr i8, ptr %{name}_from, i32 {offset}
+  %{name}_value_{offset} = load {ty}, ptr %{name}_from_{offset}, align {align}
+  %{name}_to_{offset} = getelementptr i8, ptr %{name}_to, i32 {offset}
+  store {ty} %{name}_value_{offset}, ptr %{name}_to_{offset}, align {align}").unwrap();
     }
-    writeln!(out, "  store i8 {tag}, ptr %copy_{pc}_to, align 4").unwrap();
+    writeln!(out, "  store i8 {tag}, ptr %{name}_to, align 4").unwrap();
 }
 
 /// The value of a Boolean slot of the frame as an i1.
@@ -227,6 +254,52 @@ pub(super) fn load_bool(
   %flag_{pc}_byte = load i8, ptr %flag_{pc}_at, align 1
   %flag_{pc} = icmp ne i8 %flag_{pc}_byte, 0", layout.bool_offset).unwrap();
     Some(format!("%flag_{pc}"))
+}
+
+/// Where the payload of a scalar kind lies in its slot.
+fn payload(kind: Kind, layout: uvm_runtime::kernel::layout::Layout10) -> (u32, &'static str, u32) {
+    match kind {
+        Kind::Number => (layout.number_offset, "i64", 4),
+        Kind::Bool => (layout.bool_offset, "i8", 1),
+        _ => (layout.primitive_bits, "i64", 4),
+    }
+}
+
+/// The canonical bits of a register whose slot holds a value of `kind`.
+pub(super) fn frame_bits(
+    out: &mut String, kind: Kind, r: usize, name: &str, layout: uvm_runtime::kernel::layout::Layout10,
+) -> String {
+    let (offset, ty, align) = payload(kind, layout);
+    let slot = super::strings::slot(out, name, r, layout.pointer_bytes == 4);
+    writeln!(out, "  %{name}_at = getelementptr i8, ptr {slot}, i32 {offset}
+  %{name}_payload = load {ty}, ptr %{name}_at, align {align}").unwrap();
+    if kind != Kind::Bool { return format!("%{name}_payload"); }
+    writeln!(out, "  %{name}_wide = zext i8 %{name}_payload to i64").unwrap();
+    format!("%{name}_wide")
+}
+
+/// Write canonical bits to a slot that only ever holds scalars.
+pub(super) fn store_frame_bits(
+    out: &mut String, kind: Kind, r: usize, bits: &str, name: &str, layout: uvm_runtime::kernel::layout::Layout10,
+) {
+    let (offset, ty, align) = payload(kind, layout);
+    let slot = super::strings::slot(out, name, r, layout.pointer_bytes == 4);
+    let tag = match kind {
+        Kind::Primitive(k) => {
+            writeln!(out, "  %{name}_kind = getelementptr i8, ptr {slot}, i32 {}
+  store i8 {k}, ptr %{name}_kind, align 1", layout.primitive_kind).unwrap();
+            layout.tag_primitive
+        }
+        Kind::Bool => layout.tag_bool,
+        _ => layout.tag_number,
+    };
+    let bits = if kind == Kind::Bool {
+        writeln!(out, "  %{name}_flag = trunc i64 {bits} to i8").unwrap();
+        format!("%{name}_flag")
+    } else { bits.to_owned() };
+    writeln!(out, "  %{name}_at = getelementptr i8, ptr {slot}, i32 {offset}
+  store {ty} {bits}, ptr %{name}_at, align {align}
+  store i8 {tag}, ptr {slot}, align 4").unwrap();
 }
 
 /// Copy a scalar that the runtime has just left in the frame to its local.
@@ -252,13 +325,14 @@ pub(super) fn write_frame(
     out: &mut String,
     f: &Function,
     kinds: &[Kind],
+    arrivals: &[usize],
     registers: &[usize],
     // One instruction can write back on its direct and on its general path.
     // Each of them needs its own names.
     site: impl std::fmt::Display,
     layout: uvm_runtime::kernel::layout::Layout10,
 ) -> bool {
-    if registers.is_empty() || !registers.iter().all(|&r| permanent(f, kinds, r)) {
+    if registers.is_empty() || !registers.iter().all(|&r| permanent(f, kinds, arrivals, r)) {
         return false;
     }
     // No calls or collection points during these writes. Fetch the
@@ -447,17 +521,21 @@ mod tests {
             Kind::Primitive(8), Kind::UInt32, Kind::Number,
         ];
         let mut ir = String::new();
-        assert!(!write_frame(&mut ir, f, &kinds, &[0, 1], 5, abi10(4, 0)));
+        assert!(!write_frame(&mut ir, f, &kinds, &[], &[0, 1], 5, abi10(4, 0)));
         assert!(ir.is_empty());
-        assert!(write_frame(&mut ir, f, &kinds, &[1, 2, 3, 4, 5], 5, abi10(4, 0)));
+        assert!(write_frame(&mut ir, f, &kinds, &[], &[1, 2, 3, 4, 5], 5, abi10(4, 0)));
         assert!(ir.contains("zext i8 %spill_5_1_value to i64"));
         assert!(ir.contains("bitcast float %spill_5_2_value to i32"));
         assert!(ir.contains("store i64 %spill_5_3_value, ptr %spill_5_3_payload, align 4"));
         assert!(ir.contains("uitofp i32 %spill_5_4_value to double"));
         assert!(ir.contains("store double %spill_5_5_value, ptr %spill_5_5_payload"));
         ir.clear();
+        // The slot of a parameter that arrived in a local is the body's own.
+        assert!(write_frame(&mut ir, f, &kinds, &[0], &[0, 1], 5, abi10(4, 0)));
+        assert!(ir.contains("%spill_5_0_slot = getelementptr %uvm_slot"));
+        ir.clear();
         f.verified_tags[3] = Some(12);
-        assert!(!write_frame(&mut ir, f, &kinds, &[1, 2, 3], 5, abi10(4, 0)));
+        assert!(!write_frame(&mut ir, f, &kinds, &[], &[1, 2, 3], 5, abi10(4, 0)));
         assert!(ir.is_empty());
     }
 

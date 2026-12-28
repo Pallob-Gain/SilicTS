@@ -53,6 +53,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
     let helpers = HELPERS.get_or_init(|| {
         let mut names = [
             "collect_if_due", "strings_grow", "tick", "condition", "return", "throw", "catch", "prepare_call", "finish_call", "finish_call_discard",
+            "open_call", "own_arguments", "close_call", "close_value", "read_scalars",
             "resume_pc", "register_initialized", "fast_enabled", "enter", "account", "release",
             "return_counted", "enter_strict", "try_get_number", "try_get_bool", "try_get_primitive",
             "checkpoint", "set_number", "set_bool", "is_undefined", "set_primitive", "call_depth",
@@ -1345,6 +1346,12 @@ fn emit_llvm_reporting(
     let kernels = scalar::kernels(program);
     scalar::emit_kernels(&mut out, program, &scalar::adapters(program, &kernels), optimize, limit)?;
     let kernel_mask: Vec<bool> = kernels.iter().map(Option::is_some).collect();
+    let bodies = if typed && optimize && dispatch == Dispatch::FastOnly && native_layout.is_some() {
+        out.push_str("declare i32 @uvm_aot_open_call(ptr, i32, i32, i32, i32)\ndeclare void @uvm_aot_own_arguments(ptr, i32)\ndeclare void @uvm_aot_close_call(ptr, i32, ptr)\ndeclare i32 @uvm_aot_close_value(ptr, i32, ptr, i32, i32)\ndeclare void @uvm_aot_read_scalars(ptr, i32, ptr, ptr)\n");
+        let bodies = scalar::calls::plan(program, &kernels);
+        scalar::calls::lists(&mut out, program, &bodies);
+        bodies
+    } else { Vec::new() };
     // Only a final, single-body lowering can discharge the package selectors.
     // A size fallback starts a fresh emission without this proof.
     let mut native_bitwise = typed && optimize && dispatch == Dispatch::FastOnly
@@ -1399,7 +1406,7 @@ fn emit_llvm_reporting(
                 };
                 if dual && !typed {
                     scalar::emit(&mut out, program, fast_function, id, &analysis, &kernels,
-                        &property_kernels, false, dispatch, false, &definition, None, None);
+                        &property_kernels, false, dispatch, false, &definition, None, None, &[]);
                     if out.len() > limit { return Err(LLVM_SIZE_ERROR.into()); }
                     continue;
                 }
@@ -1417,9 +1424,9 @@ fn emit_llvm_reporting(
                     }
                 }
                 if native_layout.is_some() && optimize {
-                    analysis.native_strings(program, fast_function, &kernels);
+                    analysis.native_strings(program, fast_function, &kernels, &bodies);
                 }
-                analysis.keep_native_locals(fast_function);
+                analysis.keep_native_locals(program, fast_function, bodies.get(id).and_then(Option::as_ref), &bodies);
                 if typed && dispatch == Dispatch::FastOnly {
                     // The audit derives a reason for each helper call from these facts.
                     writeln!(out, "\n; silicts-registers {} {}", function.register_facts(), analysis.native_locals(function.arity)).unwrap();
@@ -1439,6 +1446,7 @@ fn emit_llvm_reporting(
                     &definition,
                     Some(&mut request),
                     native_layout,
+                    &bodies,
                 );
                 if strict && typed {
                     // The speculative version needs a second body. Rebuild
@@ -1454,13 +1462,13 @@ fn emit_llvm_reporting(
                         }
                     };
                     if native_layout.is_some() && optimize {
-                        closed.native_strings(program, body, &kernels);
+                        closed.native_strings(program, body, &kernels, &bodies);
                     }
-                    closed.keep_native_locals(body);
+                    closed.keep_native_locals(program, body, bodies.get(id).and_then(Option::as_ref), &bodies);
                     native_bitwise = native_bitwise && scalar::bitwise::all_native(body, &closed);
                     if scalar::emit(&mut out, program, body, id, &closed, &kernels, &property_kernels,
                         !function.verified_tags.is_empty(), dispatch, triple.starts_with("xtensa-"), &definition,
-                        Some(&mut request), native_layout)
+                        Some(&mut request), native_layout, &bodies)
                     {
                         return Err(format!("typed function {id} still requires a strict continuation"));
                     }
@@ -1491,6 +1499,14 @@ fn emit_llvm_reporting(
         }
         if out.len() > limit {
             return Err(LLVM_SIZE_ERROR.into());
+        }
+    }
+    // A function that only direct calls reach needs no managed entry, unless
+    // one of them takes the general path.
+    for (id, body) in bodies.iter().enumerate() {
+        let (Some(body), Some(layout)) = (body, native_layout) else { continue };
+        if !program.functions[id].bindings.direct_only || out.contains(&format!("call i32 @uvm_aot_fn_{id}(")) {
+            body.entry(&mut out, id, layout);
         }
     }
     for (id, function) in program.functions.iter().enumerate() {
@@ -2212,7 +2228,7 @@ fn emit_registration_impl(
     // A direct LLVM call keeps its own body alive. Do not let the
     // registration table pin unused copies after scalar specialization,
     // inlining or reference forwarding. Preserve IDs for fault locations.
-    let direct = |id: usize| fixed.is_some()
+    let direct = |id: usize| dispatch == Dispatch::FastOnly
         && program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION
         && program.functions[id].bindings.direct_only;
     let kernels: Vec<_> = scalar::adapters(program, &scalar::kernels(program)).into_iter().enumerate()
