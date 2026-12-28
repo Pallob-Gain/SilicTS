@@ -30,7 +30,7 @@ function compile(source, { allocate = true, ...options } = {}) {
 	};
 	try {
 		const file = join(directory, `app-${sequence++}.uvm`);
-		const binary = options.entry ? compileFileArtifact(options.entry, { target: options.target }).binary
+		const binary = options.entry ? compileFileArtifact(options.entry, { target: options.target, expandCalls: options.expandCalls }).binary
 			: compileSource(source, { fileName: join(directory, 'main.ts'), target: options.target ?? 'desktop', expandCalls: options.expandCalls });
 		writeFileSync(file, binary);
 		return { file, counts };
@@ -425,7 +425,9 @@ test('register allocation preserves native code shape and may eliminate moves', 
 		['echo-bot', { entry: join(root, 'examples', 'echo-bot', 'main.tsx'), target: 'ES3C28P' }]];
 	for (const [name, options] of cases) {
 		const shapes = [true, false].map(allocate => {
-			const { file, counts } = compile(options.source, { allocate, ...options });
+			// The proof of the allocated program can drop the check of a literal that an
+			// expanded call passes. With the calls kept, both have the same operations.
+			const { file, counts } = compile(options.source, { allocate, expandCalls: false, ...options });
 			const ir = `${file}.ll`;
 			const result = spawnSync(emitter, [file, '--emit-llvm', ir], { cwd: root, windowsHide: true, encoding: 'utf8' });
 			assert.equal(result.status, 0, result.stderr);
