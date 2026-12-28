@@ -1,6 +1,7 @@
 // SilicTS direct fields of class instances across the program. Project license not selected.
 import ts from 'typescript';
 import { declaredClassMembers } from './direct-methods.mjs';
+import { joinedClasses } from './joined-classes.mjs';
 
 const K = ts.SyntaxKind;
 
@@ -14,13 +15,14 @@ const K = ts.SyntaxKind;
  * method can only run as a call on an instance. `this` in a method is then an
  * instance of its class or of a subclass. The same holds for a variable with a
  * class type that is never assigned: classes are nominal and only `instanceof`
- * narrows one. An assertion, an element that can change after its test and a
- * value from a script do not prove a class.
+ * narrows one. An assertion, an element that can change after its test, a class
+ * that TypeScript shows for another one (`joinedClasses`) and a value from a
+ * script do not prove a class.
  */
 export function instanceFields(compiler, sites, state) {
 	const { checker } = compiler, { classes, planFor, checkField, fields, constructors, inputs, methodSites, erased, reserve, keyOf, outer, unwrap, uses } = state;
 	const scripts = compiler.graph.files.some(file => file.flags & ts.NodeFlags.JavaScriptFile);
-	const families = new Map();
+	const families = new Map(), isJoined = joinedClasses(compiler);
 	// The class of a declaration with its base classes, or undefined.
 	function family(decl) {
 		if (families.has(decl)) return families.get(decl);
@@ -44,7 +46,8 @@ export function instanceFields(compiler, sites, state) {
 		const symbol = compiler.resolveSymbol(receiver), decl = symbol?.valueDeclaration;
 		if (!decl || !ts.isVariableDeclaration(decl) && !ts.isParameter(decl) ||
 			(uses.get(symbol) ?? []).some(use => ts.isAssignmentTarget(outer(use)))) return;
-		return classOf(receiver);
+		const own = classOf(receiver);
+		return own && !isJoined(own) ? own : undefined;
 	}
 	function classOf(receiver) {
 		const decl = checker.getNonNullableType(checker.getTypeAtLocation(receiver)).getSymbol()?.valueDeclaration;

@@ -2,6 +2,7 @@
 import ts from 'typescript';
 import { isSingle } from './direct-calls.mjs';
 import { declaredClassMembers } from './direct-methods.mjs';
+import { joinedClasses } from './joined-classes.mjs';
 import { inner, outer } from './object-calls.mjs';
 import { compiledNode } from './reachability.mjs';
 
@@ -15,13 +16,14 @@ const isAbstract = node => !!node.modifiers?.some(modifier => modifier.kind === 
  * classes that extend it into such a place, and nothing replaces a declared
  * method. So the method is known if all of these classes share it. A script can
  * give an object any type, so a program with one keeps the general calls.
- * `narrowing` knows the classes that TypeScript hides after an outdated test.
+ * `narrowing` knows the classes that TypeScript hides after an outdated test,
+ * and `joinedClasses` those whose type can also stand for another value.
  */
 export function classCalls(compiler, records, narrowing, taken) {
 	const { checker, graph } = compiler, sites = new Map();
 	if (!records.size || !narrowing || graph.files.some(file => file.flags & ts.NodeFlags.JavaScriptFile)) return sites;
 	const declarationOf = node => node && ts.isIdentifier(node) ? compiler.resolveSymbol(node)?.valueDeclaration : undefined;
-	const families = new Map(), derived = new Map();
+	const families = new Map(), derived = new Map(), isJoined = joinedClasses(compiler);
 	for (const { node, base } of records.values()) {
 		if (!base) continue;
 		const parent = declarationOf(base);
@@ -48,7 +50,7 @@ export function classCalls(compiler, records, narrowing, taken) {
 		let found;
 		while (open.length) {
 			const node = open.pop();
-			if (!node) return;
+			if (!node || isJoined(node)) return;
 			if (seen.has(node)) continue;
 			seen.add(node);
 			open.push(...derived.get(node) ?? []);
