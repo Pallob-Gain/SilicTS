@@ -100,8 +100,9 @@ export function validateLinkedAotReachability(llvm, registration, symbols) {
 	// by its class and record lowering. Other runtime helpers can have their
 	// own Rust callers. Inlining and elimination can remove a demanded symbol.
 	const body = /^uvm_aot_fn_\d+$/;
-	// The private body of a direct call. LLVM can add a number to a copy.
-	const inner = /^(uvm_aot_fn_\d+_body)(?:\.\d+)?$/;
+	// The private body of a direct call, or the entry of a function value.
+	// LLVM can add a number to a copy.
+	const inner = /^(uvm_aot_fn_\d+_(?:body|closure))(?:\.\d+)?$/;
 	const scalar = /^uvm_aot_scalar_(?:kernel|adapter)_\d+$/;
 	const record = /^uvm_aot_(?:class_id|class_tag|alloc_scalar|try_emplace_scalar|try_emplace_run|struct_new|json_literal|json_record|field_get|field_set|field_get_scalar|scalar_field_slot|try_scalar_field|record_view|try_property_call|try_property_scalar|property_get|property_get_scalar|property_set)$/;
 	const liveAddresses = new Set(), extra = [];

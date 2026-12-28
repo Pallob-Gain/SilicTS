@@ -54,6 +54,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
         let mut names = [
             "collect_if_due", "strings_grow", "tick", "condition", "return", "throw", "catch", "prepare_call", "finish_call", "finish_call_discard",
             "open_call", "own_arguments", "close_call", "close_value", "read_scalars",
+            "open_closure", "close_closure", "save_turn", "restore_turn",
             "resume_pc", "register_initialized", "fast_enabled", "enter", "account", "release",
             "return_counted", "enter_strict", "try_get_number", "try_get_bool", "try_get_primitive",
             "checkpoint", "set_number", "set_bool", "is_undefined", "set_primitive", "call_depth",
@@ -1349,6 +1350,7 @@ fn emit_llvm_reporting(
     let bodies = if typed && optimize && dispatch == Dispatch::FastOnly && native_layout.is_some() {
         out.push_str("declare i32 @uvm_aot_open_call(ptr, i32, i32, i32, i32)\ndeclare void @uvm_aot_own_arguments(ptr, i32)\ndeclare void @uvm_aot_close_call(ptr, i32, ptr)\ndeclare i32 @uvm_aot_close_value(ptr, i32, ptr, i32, i32)\ndeclare void @uvm_aot_read_scalars(ptr, i32, ptr, ptr)\n");
         let bodies = scalar::calls::plan(program, &kernels);
+        if scalar::calls::closures::exported(program) { scalar::calls::closures::declare(&mut out); }
         scalar::calls::lists(&mut out, program, &bodies);
         bodies
     } else { Vec::new() };
@@ -1509,6 +1511,8 @@ fn emit_llvm_reporting(
             body.entry(&mut out, id, layout);
         }
     }
+    let closures = dispatch == Dispatch::FastOnly && scalar::calls::closures::exported(program);
+    if closures { scalar::calls::closures::table(&mut out, program, &bodies, native_layout); }
     for (id, function) in program.functions.iter().enumerate() {
         for table in &function.bindings.tables {
             // A body without scalar lowering keeps the original instructions.
@@ -2273,6 +2277,9 @@ fn emit_registration_impl(
     if program.functions.iter().any(|f| !f.releases.is_empty()) {
         out.push_str("const _: unsafe extern \"C\" fn(*mut Context, u32, u32) = uvm_runtime::aot::uvm_aot_release;\n");
     }
+    let closures = if dispatch == Dispatch::FastOnly && scalar::calls::closures::exported(program) {
+        scalar::calls::closures::registration(&mut out)
+    } else { "" };
     bindings::registration(&mut out, program, registry_module.is_some())?;
     let typed_features = if program.abi_version == uvm_runtime::aot::TYPED_ABI_VERSION {
         for name in indexed_readers(program) {
@@ -2509,6 +2516,6 @@ fn emit_registration_impl(
         Dispatch::Dual => "",
         Dispatch::FastOnly => ".fast_only()",
     };
-    writeln!(out, "    ];\n    let compiled = unsafe {{ CompiledProgram::{constructor}({}u64, functions, scalar_kernels, property_kernels) }}{typed_features}{fast_only};\n    Ok((package, compiled))\n}}", program.fingerprint).unwrap();
+    writeln!(out, "    ];\n    let compiled = unsafe {{ CompiledProgram::{constructor}({}u64, functions, scalar_kernels, property_kernels) }}{typed_features}{fast_only};\n{closures}    Ok((package, compiled))\n}}", program.fingerprint).unwrap();
     Ok(out)
 }

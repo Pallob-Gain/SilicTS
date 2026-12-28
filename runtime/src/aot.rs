@@ -712,6 +712,85 @@ pub struct CompiledProgram {
     features: u32,
     // Native code without the explicit-budget strict path (fixed firmware).
     fast_only: bool,
+    pub(crate) closures: Closures,
+}
+
+/// The native body of a function that a closure names. It gets the open frame
+/// of the function, the position record of the running owner and eight bytes
+/// for a result. It returns a status with its deferred charges above the low
+/// byte (`ClosureEntry::result`).
+pub type ClosureBody = unsafe extern "C" fn(*mut Context, *mut Position, *mut u64) -> i32;
+
+/// What `uvm_aot_open_closure` and `uvm_aot_close_closure` need for such a
+/// function. The generated module has one per function, in read-only data.
+#[repr(C)]
+#[derive(Debug)]
+pub struct ClosureEntry {
+    pub(crate) body: ClosureBody,
+    /// The registers that can own something, as for uvm_aot_close_call.
+    pub(crate) owned: *const u8,
+    pub(crate) registers: u8,
+    pub(crate) captures: u8,
+    pub(crate) arity: u8,
+    /// Bits 0..6: the function only reads this parameter, so the caller can
+    /// keep its owner. A captured variable never has a bit. Bit 7: the
+    /// function reads `this`.
+    pub(crate) lend: u8,
+    /// A body that ended well returns OK and has written the canonical bits
+    /// of this scalar kind, or nothing for RETURN_UNDEFINED. Otherwise it
+    /// returns RETURN_SLOT, and the value is in its register `source`, or in
+    /// the register that it has written.
+    pub(crate) result: u8,
+    pub(crate) source: u8,
+}
+
+/// `ClosureEntry::result` of a value in one register.
+pub const CLOSURE_SOURCE: u8 = 14;
+/// `ClosureEntry::result` of a body that names the register of its value.
+pub const CLOSURE_REGISTER: u8 = 15;
+
+// SAFETY: an entry is immutable data of the program.
+unsafe impl Send for ClosureEntry {}
+unsafe impl Sync for ClosureEntry {}
+
+/// Bit 7 of `ClosureEntry::lend`.
+pub const CLOSURE_THIS: u8 = 1 << CALL_OWNER_BITS;
+
+impl ClosureEntry {
+    #[inline(always)]
+    pub(crate) fn receives_this(&self) -> bool { self.lend & CLOSURE_THIS != 0 }
+
+    #[inline(always)]
+    pub(crate) fn lent(&self) -> u8 { self.lend & !CLOSURE_THIS }
+}
+
+/// The exported table `uvm_aot_closures` of a generated module: the entries,
+/// and for each function id the index of its entry, or NO_CLOSURE. A missing
+/// suffix of the ids has no entries.
+#[repr(C)]
+pub struct ClosureTable {
+    entries: *const ClosureEntry,
+    index: *const u16,
+    entry_count: u32,
+    index_count: u32,
+}
+
+/// Never the index of an entry, because every entry has a function id.
+pub const NO_CLOSURE: u16 = u16::MAX;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Closures {
+    pub(crate) entries: &'static [ClosureEntry],
+    pub(crate) index: &'static [u16],
+}
+
+impl Closures {
+    const NONE: Self = Self { entries: &[], index: &[] };
+
+    #[inline(always)]
+    pub(crate) fn get(&self, function: usize) -> Option<&'static ClosureEntry> {
+        self.entries.get(usize::from(*self.index.get(function)?))
+    }
 }
 
 impl CompiledProgram {
@@ -750,6 +829,7 @@ impl CompiledProgram {
             functions: functions.into(),
             features: 0,
             fast_only: false,
+            closures: Closures::NONE,
         }
     }
 
@@ -772,6 +852,7 @@ impl CompiledProgram {
             scalar_kernels: ScalarAdapters::Owned(scalar_kernels),
             features: 0,
             fast_only: false,
+            closures: Closures::NONE,
         }
     }
 
@@ -796,6 +877,7 @@ impl CompiledProgram {
             property_kernels,
             features: 0,
             fast_only: false,
+            closures: Closures::NONE,
         }
     }
 
@@ -820,6 +902,7 @@ impl CompiledProgram {
             property_kernels,
             features: 0,
             fast_only: true,
+            closures: Closures::NONE,
         }
     }
 
@@ -848,6 +931,25 @@ impl CompiledProgram {
 
     pub fn is_fast_only(&self) -> bool {
         self.fast_only
+    }
+
+    /// Attach the native entries of the functions that closures name.
+    ///
+    /// # Safety
+    /// The table must come from the module that holds these native functions.
+    /// Each body must run its complete function on the frame that
+    /// uvm_aot_open_closure has opened. The body writes every register
+    /// except its parameters before it reads it, and never writes, releases
+    /// or takes a parameter that its entry lends.
+    pub unsafe fn with_closures(mut self, table: &'static ClosureTable) -> Self {
+        // A table without entries has null pointers.
+        if table.entry_count != 0 {
+            self.closures = Closures {
+                entries: std::slice::from_raw_parts(table.entries, table.entry_count as usize),
+                index: std::slice::from_raw_parts(table.index, table.index_count as usize),
+            };
+        }
+        self
     }
 
     pub(crate) fn property_kernel(&self, function: usize) -> Option<PropertyKernel> {
@@ -908,6 +1010,22 @@ impl CompiledProgram {
                 || function.handler_count() != 0
             {
                 return Err("invalid native scalar kernel metadata".into());
+            }
+        }
+        if self.closures.index.len() > package.functions.len() {
+            return Err("invalid native closure metadata".into());
+        }
+        for (id, function) in package.functions.iter().enumerate() {
+            let Some(entry) = self.closures.get(id) else { continue };
+            if entry.registers as usize != function.registers
+                || entry.arity as usize != function.arity
+                || entry.captures as usize != function.captures
+                || entry.receives_this() != function.receives_this
+                || function.is_async
+                || function.is_generator
+                || function.rest_index.is_some()
+            {
+                return Err("invalid native closure metadata".into());
             }
         }
         // This validates the trusted descriptor envelope, not arbitrary helper
@@ -2265,6 +2383,54 @@ pub unsafe extern "C" fn uvm_aot_close_value(
     ctx: *mut Context, executed: u32, owned: *const u8, from: u32, destination: u32,
 ) -> i32 {
     machine(ctx).close_value(executed, owned, from as usize, destination as usize)
+}
+
+/// In the destination of uvm_aot_open_closure: the window starts with the
+/// receiver, as for INVOKE_METHOD.
+pub const CLOSURE_METHOD: usize = 1 << 8;
+
+/// Open the frame of the function value in register `callable` and return its
+/// body. Null declines the call. Nothing has changed then, and the generated
+/// code makes the general call uvm_aot_invoke or uvm_aot_invoke_method.
+/// # Safety
+/// As for uvm_aot_open_call. The operands are those of a verified INVOKE or
+/// INVOKE_METHOD. The generated code then runs the body once with this
+/// context and exactly one uvm_aot_close_closure.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_open_closure(
+    ctx: *mut Context, callable: u32, window: u32, destination: u32,
+) -> Option<ClosureBody> {
+    machine(ctx).open_closure(callable as usize, window as usize, destination as usize)
+}
+
+/// Leave the body of a function value, whatever its end. `status` is what it
+/// returned, `result` is where it wrote, and `pc` is the instruction of the
+/// call. A result goes to the destination of the call. An exception names the
+/// position of the call again.
+/// # Safety
+/// See uvm_aot_open_closure.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_close_closure(ctx: *mut Context, status: u32, result: *const u64, pc: u32) -> i32 {
+    machine(ctx).close_closure(status, result, pc)
+}
+
+/// In the word of uvm_aot_save_turn: the site of the last await.
+pub const TURN_SITE: u32 = u32::MAX >> 1;
+
+/// What the scheduler has recorded about the last await of a body that can
+/// wait. Its caller restores it after the body of a function value.
+/// # Safety
+/// See the module's native execution contract.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_save_turn(ctx: *mut Context) -> u32 {
+    machine(ctx).save_turn()
+}
+
+/// # Safety
+/// See uvm_aot_save_turn.
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_restore_turn(ctx: *mut Context, turn: u32) {
+    machine(ctx).restore_turn(turn);
 }
 
 /// Read selected scalars of the current frame as uvm_aot_enter_scalars does,

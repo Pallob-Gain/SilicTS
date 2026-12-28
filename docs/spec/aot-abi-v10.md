@@ -1259,6 +1259,51 @@ it stands at depth 1, or at depth 2 during the turn of its caller. The host
 therefore bounds its depth by its direct callers, like that of an ordinary
 function. A body that a closure or a generator can enter has no bound.
 
+### Calls of function values
+
+`INVOKE` and `INVOKE_METHOD` do not name their target. The general helpers
+`uvm_aot_invoke` and `uvm_aot_invoke_method` run it in a child Machine. Fixed code
+first asks for the native body of the target and runs it in the frame arena of the
+caller, like the body of a direct call.
+
+A fixed module with a `CLOSURE` and one of these calls exports `uvm_aot_closures`, a
+`ClosureTable` in read-only data. It has one `ClosureEntry` for each function that a
+`CLOSURE` names, except async functions, generators, functions with a rest parameter and
+scalar kernels. The index gives the entry of a function id. `CompiledProgram::with_closures`
+attaches the table in the registration, and mounting compares the shape of each entry with
+the package. A module without entries has null pointers and no such call.
+
+A call has three steps:
+
+1. `uvm_aot_open_closure(ctx, callable, window, destination)` opens the frame and returns
+   the body. The destination has bit 8 (`CLOSURE_METHOD`) for `INVOKE_METHOD`. Null
+   declines the call. No register, frame, position or charge has changed then, and the
+   general helper follows with the same operands. The call declines an unknown target, an
+   explicit budget, a stop request, the depth limit, more than 32 values, an unset
+   argument and texts above the storage limit. So each of these errors has one place.
+2. The generated code calls the body with `(ctx, position, result)`. A function that only
+   function values enter reads its scalar parameters from the frame. Where a direct call
+   passes them as native arguments, a small function `uvm_aot_fn_N_closure` reads them
+   first.
+3. `uvm_aot_close_closure(ctx, status, result, pc)` ends the frame after every end of the
+   body. It stores the result, or gives an exception the position of the call. A trap keeps
+   the position of its own instruction.
+
+The frame holds the captured variables, then `this` if the function reads it, then the
+arguments. Missing arguments are `undefined`, and surplus ones are dropped. The captured
+variables get owners of their own. `ClosureEntry::lend` marks the first seven slots that
+the function only reads. The caller keeps the owner of such an argument, and the callee has
+a plain copy, also when it returns the argument. A captured variable has no register in the
+caller and never has this bit. The first argument can therefore belong to a register before
+the frame of the caller, and `Caller::source` counts in one byte.
+
+A direct call clears what the scheduler has recorded about the last await of its caller. A
+child Machine does not. If the caller can wait, `uvm_aot_save_turn` and
+`uvm_aot_restore_turn` keep this record around the body.
+
+The stack planner takes the larger of both forms for the space between two frames and
+requires the target frame of every `uvm_aot_fn_N_closure`.
+
 ### Async scalar entries
 
 Bit 8 of a scalar kernel version is `SCALAR_ASYNC`. The remaining bits

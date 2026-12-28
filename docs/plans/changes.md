@@ -1571,6 +1571,58 @@ also on a path that does not reach it. A method whose result has no proven type 
 called, not expanded. Containers that pass through `Promise.all` or `.then` keep the
 general form.
 
+### Calls of function values (2026-12-28)
+
+**Fields of the class.** A class lost its direct fields if the field and the parameter
+of the constructor both wrote out the same function or record type, because TypeScript
+makes one type object for each place. `constructorPlans` in `compiler/class-layouts.mjs`
+now asks whether the one type fits the other. A called field such as `this.onChange(v)` is
+read directly as well (`isCallee` in `compiler/typed-heap.mjs`) if the flow of the
+containers proves the record. The call still gets the record as `this`.
+
+**The call.** Fixed code entered a function value through a child Machine with a frame
+of its own. It now opens a frame in the arena of the caller and enters the native body
+directly ([rules](../spec/aot-abi-v10.md#calls-of-function-values)). A table in flash
+holds the shape and the body of each function that a `CLOSURE` names. The function only
+borrows an argument that it does not write, so the count of an object or text stays as it
+is. Its captured variables always get owners of their own, because the function value can
+be released during the call. The call keeps the general way for async functions,
+generators, rest parameters, scalar kernels, explicit budgets and every limit. The
+runtime decides that before it changes anything, so each error keeps its position. The
+interpreter, budgeted code and callbacks of the scheduler are unchanged.
+
+**The variable of a loop.** `for (const x of list)` read each element into a register and
+copied it into `x`. A constant that no function captures is now the register of the step
+(`enumerate` in `compiler/control-flow.mjs`). This also holds for texts, Map, Set,
+`entries()` and the names of a `[key, value]` pair. A `let` variable keeps the copy.
+
+On a loaded PC, one call took this time in release code. No board has measured it yet:
+
+| Call from a loop | Before | Now |
+|---|---:|---:|
+| two functions of a list, no result | 1.1 µs | 0.6 µs |
+| the same with an object as result | 1.1 µs | 0.7 µs |
+| the same with a text as result | 1.6 µs | 1.2 µs |
+| functions with three captured variables | 1.5 µs | 1.0 µs |
+| `button.press(v)`, which calls `this.onChange(v)` | 2.0 µs | 0.8 µs |
+
+**Size.** Each function that a `CLOSURE` names now has a body and an exported function
+for the general way. The native code of three examples grew by 2.6 to 4.6 percent, and the
+table takes 16 bytes for each of these functions on the ESP32-S3. A program without
+function values stays as it was.
+
+**Checks.** Node, the interpreter and native code agree on 24 written programs, 356
+random programs (60 of them in native code, 30 with a debug-assertion runtime) and the
+limits of depth and text storage (`tests/closure-calls-aot.test.mjs`,
+`tests/called-fields.test.mjs`, `tests/loop-variables.test.mjs`). Rust tests compare the
+general and the native call, the owner counts of lent arguments and each reason to
+decline (`runtime/src/closure_calls_tests.rs`), also under AddressSanitizer.
+`verify-firmware` compares the table with the bodies and the registration, and the stack
+planner counts the new helpers.
+
+**Limits.** A function with a written `this` parameter keeps the slow read of its field.
+No firmware image was built with this change.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and

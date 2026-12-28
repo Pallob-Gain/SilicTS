@@ -173,6 +173,9 @@ export function firmwareAotHelpers(llvm, symbols) {
  * invokes. The fixed typed ABI requires one body per registered function. A
  * function that direct calls enter has a private body `uvm_aot_fn_N_body`. Its
  * exported entry only opens that body, and a direct-only function has no entry.
+ * `uvm_aot_closures` names the bodies that a call of a function value enters.
+ * Where such a body takes native arguments, `uvm_aot_fn_N_closure` reads them
+ * from the frame and does nothing else.
  * The registration declares `CompiledProgram::fast_only`, so
  * the runtime rejects mounting with an explicit instruction budget.
  */
@@ -208,11 +211,18 @@ export function validateFirmwareNativeDispatch(dispatch, mode, {
 	if (/@uvm_aot_(?:try_get_\w+|enter_strict)\b/.test(llvm) ||
 		/^\s*[0-9a-fA-F]+\s+[TtWw]\s+uvm_aot_(?:try_get_\w+|enter_strict|fn_\d+_(?:strict|fast|budgeted))\s*$/m.test(symbols))
 		throw new Error(`Fixed AOT ABI v${TYPED_AOT_ABI_VERSION} retained a speculative frame load or strict transfer`);
-	const exported = new Map(), bodies = new Set();
+	const exported = new Map(), bodies = new Set(), closures = new Set();
 	for (const body of llvm.split(/^(?=define )/m)) {
-		const header = /^define (internal )?i32 @uvm_aot_fn_(\d+)(_strict|_fast|_budgeted|_body)?\(/.exec(body);
+		const header = /^define (internal )?i32 @uvm_aot_fn_(\d+)(_strict|_fast|_budgeted|_body|_closure)?\(/.exec(body);
 		if (!header) continue;
 		const [, internal, id, suffix] = header, own = suffix === '_body';
+		if (suffix === '_closure') {
+			const called = [...body.slice(0, body.search(/^\}/m)).matchAll(/@(uvm_\w+)/g)].map(match => match[1]).filter(name => name !== `uvm_aot_fn_${id}_closure`);
+			if (!internal || closures.has(id) || called.join() !== `uvm_aot_fn_${id}_body`)
+				throw new Error(`Invalid native closure entry for function ${id}`);
+			closures.add(id);
+			continue;
+		}
 		if (suffix && !own) throw new Error(`Fast-only firmware must not emit a ${suffix.slice(1)} body for function ${id}`);
 		if (own ? bodies.has(id) : exported.has(id)) throw new Error(`Duplicate fixed AOT body for function ${id}`);
 		if (own) bodies.add(id); else exported.set(id, body);
@@ -226,6 +236,14 @@ export function validateFirmwareNativeDispatch(dispatch, mode, {
 		if (entry !== undefined && (!entry.includes(` = call i32 @uvm_aot_fn_${id}_body(ptr %ctx, ptr %position`) || /^pc_\d+:/m.test(entry)))
 			throw new Error(`Duplicate fixed AOT body for function ${id}`);
 	}
+	// A closure entry needs its body, and a table needs its registration.
+	const named = /^@uvm_closure_entries = private unnamed_addr constant .*$/m.exec(llvm)?.[0] ?? '';
+	const entries = [...named.matchAll(/\{ ptr @uvm_aot_fn_(\d+)_(body|closure), ptr @uvm_owned_(\d+),/g)];
+	if (entries.some(([, id, kind, owned]) => id !== owned || !bodies.has(id) || closures.has(id) !== (kind === 'closure')) ||
+		new Set(entries.map(([, id]) => id)).size !== entries.length ||
+		[...closures].some(id => !entries.some(([, entry]) => entry === id)) ||
+		(entries.length !== 0 || /^@uvm_aot_closures = /m.test(llvm)) !== /^ {4}let compiled = unsafe \{ compiled\.with_closures\(&uvm_aot_closures\) \};$/m.test(registration))
+		throw new Error('Native closure entries disagree with their bodies or registration');
 	const table = [...registration.matchAll(/^ {8}(?:uvm_aot_fn_(\d+),|uvm_direct_only, \/\/ fn (\d+))$/gm)];
 	if (table.length !== new Set([...exported.keys(), ...bodies]).size || table.some(([, body, slot], index) =>
 		(body ?? slot) !== String(index) || !exported.has(String(index)) && (body !== undefined || !bodies.has(slot))))

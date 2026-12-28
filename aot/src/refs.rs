@@ -99,6 +99,34 @@ struct ReturnTrace {
     blocks: usize,
 }
 
+impl Function {
+    /// The first `count` parameters that this function only reads, one bit
+    /// each. A caller can keep their owners. Include exceptional bindings
+    /// and implicit writes even on cold paths. Parameter slots fit one
+    /// release word.
+    pub(crate) fn lendable(&self, count: usize) -> u32 {
+        if count == 0 { return 0; }
+        let mut lend = u32::MAX >> (32 - count);
+        for row in &self.releases {
+            if (row.first as usize) < count { lend &= !(row.dead << row.first); }
+        }
+        for block in &self.blocks {
+            let mut exclude = |slot: usize| {
+                if slot < count { lend &= !(1 << slot); }
+            };
+            if let Some(catch) = block.catch { exclude(catch.register); }
+            for slot in writes(block.operation).into_iter().flatten() { exclude(slot); }
+            if let Operation::Value { opcode: 3, b, c, .. } = block.operation {
+                if !matches!(c, 0 | aot::MOVE_LAST_STRING | aot::MOVE_LAST_LEAF) {
+                    exclude(b);
+                }
+            }
+            if lend == 0 { break; }
+        }
+        lend
+    }
+}
+
 impl Program {
     /// Only verified calls that complete in their own frame establish a
     /// one-to-one mapping from the input window to frame slots, before any
@@ -137,27 +165,10 @@ impl Program {
         let count = args >> 16;
         let first = args & 0xffff;
 
-        // Parameter slots fit one release word. Include exceptional
-        // bindings and implicit writes even on cold paths. Optional
-        // last-use hints copy when a parent is still owed the source.
+        // Optional last-use hints copy when a parent is still owed the source.
         let all = u32::MAX >> (32 - count);
-        let mut lend = all;
-        for row in &callee.releases {
-            if (row.first as usize) < count { lend &= !(row.dead << row.first); }
-        }
-        for block in &callee.blocks {
-            let mut exclude = |slot: usize| {
-                if slot < count { lend &= !(1 << slot); }
-            };
-            if let Some(catch) = block.catch { exclude(catch.register); }
-            for slot in writes(block.operation).into_iter().flatten() { exclude(slot); }
-            if let Operation::Value { opcode: 3, b, c, .. } = block.operation {
-                if !matches!(c, 0 | aot::MOVE_LAST_STRING | aot::MOVE_LAST_LEAF) {
-                    exclude(b);
-                }
-            }
-            if lend == 0 { return args; }
-        }
+        let lend = callee.lendable(count);
+        if lend == 0 { return args; }
         if lend == all { return args | BORROW_SUFFIX; }
         // Copy scalars on mixed calls. They have no ownership traffic.
         let mut selected = 0;

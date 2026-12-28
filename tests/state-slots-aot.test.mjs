@@ -180,3 +180,30 @@ test('managed states and typed event arguments keep the checked helper', { skip 
 	// of the switch. The i64 state needs no helper.
 	assert.deepEqual([calls(ir, 'load_state'), calls(ir, 'store_state')], [3, 3], ir);
 });
+
+test('function values that an event calls change the states of the event', { skip }, async () => {
+	const { frames, ir } = await compare(`import {state,render,View,Text,Button} from '@silicts/ui';
+		import {createDisplay} from '@silicts/display';
+		type Act=(by:i32,name:string)=>i32;
+		const acts:Act[]=[];
+		let calls=0;
+		function all(by:i32,name:string):i32{let sum=0;for(const act of acts)sum+=act(by,name);return sum;}
+		const display=createDisplay();render(App,{display});
+		function App(){
+			const count=state(0);const last=state('none');const sum=state(0);
+			return <View>
+				<Text>{count.value}</Text><Text>{last.value}</Text><Text>{sum.value}</Text>
+				<Button onClick={()=>{acts.push((by,name)=>{count.value+=by;last.value=name+count.value;calls++;return count.value;});
+					acts.push((by,name)=>{if(count.value>by*4)throw new Error(name);return calls;});}}>Add</Button>
+				<Button onClick={()=>{try{sum.value=all(2,'b');}catch(error){last.value='!'+error.message;}}}>Run</Button>
+				<Button onClick={()=>{sum.value=all(-3,'c');}}>Back</Button>
+			</View>;}`,
+	['click 4', 'click 5', 'click 5', 'click 5', 'click 5', 'click 5', 'click 6', 'reset', 'click 4', 'click 5']);
+	const texts = at => frames[at].widgets.slice(1, 4).map(widget => widget.text);
+	assert.ok(ir.includes('call ptr @uvm_aot_open_closure('), ir);
+	assert.deepEqual([1, 2, 3, 5, 6].map(at => texts(at)), [['0', 'none', '0'], ['2', 'b2', '3'], ['4', 'b4', '6'], ['8', 'b8', '12'], ['10', '!b', '12']]);
+	// An error that nothing catches stops the program after the same changes.
+	assert.equal(frames[7].faulted, true);
+	assert.deepEqual(texts(8), ['0', 'none', '0']);
+	assert.deepEqual(texts(10), ['2', 'b2', '3']);
+});

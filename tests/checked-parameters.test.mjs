@@ -137,7 +137,8 @@ test('typed parameters keep results, charges and the position of a failed check'
 	const fixed = await buildAot({ input, output, emitIr, clang, fixedShape: true }, { quiet: true });
 	const ir = readFileSync(emitIr, 'utf8');
 	const native = nativeFunctions(ir).get(program.id('loop'));
-	assert.match(native, /@uvm_aot_enter_scalars\(/);
+	// A native body finds its frame open and only reads the parameters.
+	assert.match(native, /@uvm_aot_(?:enter|read)_scalars\(/);
 	assert.doesNotMatch(native, /@uvm_aot_(?:primitive_scalar|try_get_\w+|condition)\(/);
 	assert.match(native, / fadd double /);
 	const compare = (package_, executable, args = []) => {

@@ -45,7 +45,8 @@ const readsText = new Set([66, 69, 70, 71, 72, 236]);
 // Each rule names the reason, the operands whose kind must be proven before it
 // applies (`kinds`) and the receivers whose layout generated code would need
 // (`layout`). A `value` that owns storage gives `ownership` and a proven scalar
-// gives `frame`, except when both sides of a copy are proven scalars. With a
+// gives `frame`, except when both sides of a copy are proven scalars. The managed
+// entry of a native body has no register facts and only leaves its frame (`entry`). With a
 // `layout` the value is the one that a record access reads or stores.
 const rules = [
 	[/^(?:checkpoint|tick|account|call_depth|collect_if_due|list_pair_room2)$/, () => ({ reason: 'polls' })],
@@ -53,10 +54,10 @@ const rules = [
 	[/^(?:abi2_\d+|gpio_\w+|serial_\w+|clock_i64|monotonic_us|date_now|log(?:_error)?|native_call)$/, () => ({ reason: 'native-import' })],
 	[/^(?:move)$/, (dst, src) => ({ value: [src], target: dst })],
 	[/^(?:const|set_primitive|set_number|set_bool)$/, dst => ({ value: [dst] })],
-	[/^(?:return_counted|return)$/, value => ({ value: [value] })],
+	[/^(?:return_counted|return)$/, value => ({ value: [value], entry: true })],
 	[/^release$/, (start, mask) => ({ value: released(start, mask), reason: 'ownership' })],
 	[/^forward_ref$/, () => ({ reason: 'ownership' })],
-	[/^(?:enter(?:_slots|_scalars)?|read_scalars|prepare_call|open_call|own_arguments|close_call|close_value|finish_call\w*|return_scalar_counted)$/, () => ({ reason: 'frame' })],
+	[/^(?:enter(?:_slots|_scalars)?|read_scalars|prepare_call|open_call|own_arguments|close_call|close_value|open_closure|close_closure|save_turn|restore_turn|finish_call\w*|return_scalar_counted)$/, () => ({ reason: 'frame' })],
 	[/^cell$/, () => ({ reason: 'allocates' })],
 	[/^cell_get$/, dst => ({ kinds: [dst], reason: 'shared-state' })],
 	[/^cell_set$/, (cell, src) => ({ kinds: [src], reason: 'shared-state' })],
@@ -117,7 +118,7 @@ export function gapReason(name, args, facts = '', locals = '', label = '') {
 	if (!op) return native.find(([pattern]) => pattern.test(name))?.[1];
 	const rule = rules.find(([pattern]) => pattern.test(op));
 	if (!rule) return;
-	const { value, target, kinds = [], layout, read, text, reason, checks } = rule[1](...args.map(arg => arg ?? NaN));
+	const { value, target, kinds = [], layout, read, text, reason, checks, entry } = rule[1](...args.map(arg => arg ?? NaN));
 	const fact = register => facts[register];
 	const missing = (code, registers) => code + [...new Set(registers)].map(register => ' r' + register).join('');
 	if (layout) {
@@ -128,6 +129,7 @@ export function gapReason(name, args, facts = '', locals = '', label = '') {
 		if (!value) return reason;
 		if (/^(?:view_checked|first_field)_\d+$/.test(label)) return 'checked-access';
 	}
+	if (entry && !facts) return 'frame';
 	if (value) {
 		const open = value.filter(register => fact(register) === '.');
 		if (open.length) return missing('unproven-kind', open);
