@@ -4478,7 +4478,7 @@ pub(super) fn emit(
     staged.entry(out);
     constructors.plan_runs(program, function, analysis, &sites, dirty_at, &arithmetic, (&captured, native_layout));
     // Bound expansion across repeated call sites as well as per projection.
-    let mut alias_budget = 256;
+    let mut alias_budget = function.share(256);
     let needs_depth = function.blocks.iter().enumerate().any(|(pc, block)| {
         analysis.pure[pc] && matches!(block.operation,
             Operation::Call { target, .. } if !fits_depth(kernels[target].as_ref().unwrap()))
@@ -4600,7 +4600,7 @@ pub(super) fn emit(
     dense_lookups.entry(out);
     let public_windows = cursor_window::Windows::plan(program, function, analysis, single && !mixed_reads && verified_fixed);
     public_windows.entry(out);
-    let insertion_runs: BTreeMap<_, _> = insertions.keys().take(8).filter_map(|&pc| {
+    let insertion_runs: BTreeMap<_, _> = insertions.keys().take(function.share(8)).filter_map(|&pc| {
         insert_run::prove(program, function, analysis, pc).map(|run| (pc, run))
     }).collect();
     for pc in insertion_runs.keys() {

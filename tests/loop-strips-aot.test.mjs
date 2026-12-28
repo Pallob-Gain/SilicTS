@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
+import { nativeFunctions } from './native-ir.mjs';
 import { compareCountdown, compareTyped } from './typed-executors.mjs';
 
 // A strip is the text from its gate to its final charge. Nothing in it may
@@ -29,8 +30,9 @@ function model(source) {
 	return logs;
 }
 
+// Each loop is counted once, in the function that contains it.
 function run(t, source, count, trap, logs = model(source)) {
-	return compareTyped(t, source, logs, ir => {
+	return compareTyped(t, { source, expandCalls: false }, logs, ir => {
 		const found = strips(ir);
 		assert.equal(found.length, count, found.join());
 	}, trap, async app => {
@@ -285,3 +287,33 @@ test('calls, growth and shared stores keep the ordinary loop', { timeout: 600000
 	console.log(caught(list, 60), shrunk(list, list, 60), list.length);
 	console.log(grown(list, 300), list.length);
 `, 0));
+
+// Nine short functions with a loop each stand in the loop of one long function.
+// The first loops must not use up what the last ones need to be fast.
+test('a function that contains the bodies of others has a strip for each loop', { timeout: 600000 }, t => {
+	const kinds = [['Uint8Array', 'u8'], ['Int16Array', 'i16'], ['Int32Array', 'i32'], ['Uint16Array', 'u16']];
+	const each = make => Array.from({ length: 9 }, (_, k) => make(k, ...kinds[k & 3])).join('\n');
+	const source = `
+		${each((k, list, kind) => `const data${k} = new ${list}(64); for (let i = 0; i < 64; i++) data${k}[i] = ${kind}(i * ${k + 3} % 100);`)}
+		${each((k, list) => `function sum${k}(data: ${list}, from: i32, n: i32): i32 {
+			let total: i32 = ${k};
+			for (let i = from; i < n; i++) total = (total ^ data[i]) + data[i & 7];
+			return total;
+		}`)}
+		function run(count: i32): i32 {
+			let all: i32 = 0;
+			for (let round = 0; round < count; round++) { ${each(k => `all += sum${k}(data${k}, round & 3, 64);`)} }
+			return all;
+		}
+		console.log(run(1), run(30));`;
+	const logs = [];
+	runInNewContext(ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ESNext } }).outputText,
+		{ console: { log: (...values) => logs.push(values.join(' ')) }, u8: Number, i16: Number, i32: Number, u16: Number });
+	return compareTyped(t, source, logs, ir => {
+		const functions = nativeFunctions(ir), run = functions.get(1);
+		assert.equal(functions.size, 2, 'startup and run');
+		assert.equal(strips(run).length, 9);
+		// One window for each array, so the checked read is only the cold path of an access.
+		assert.equal(run.match(/^  %byte_base_\d+ = alloca ptr/gm)?.length, 9);
+	});
+});

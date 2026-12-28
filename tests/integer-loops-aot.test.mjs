@@ -82,7 +82,8 @@ async function build(t, name, source, options) {
 	const dir = await mkdtemp(resolve('out', `integer-loops-${name}-`));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const input = join(dir, 'app.uvm');
-	await writeFile(input, compileSource(source, { fileName: join(dir, name + options.extension), packageVersion: 40, ...options.compile }));
+	// Each nest is reported for the function that contains it, so the calls stay.
+	await writeFile(input, compileSource(source, { fileName: join(dir, name + options.extension), packageVersion: 40, expandCalls: false, ...options.compile }));
 	const output = join(dir, 'fast' + (executable || '.native'));
 	const ir = join(dir, 'fast.ll'), loops = join(dir, 'fast.loops.json');
 	const fast = await buildAot({ input, output, clang, emitIr: ir, loopReport: loops, fixedShape: true, integerLoops: true },
@@ -185,7 +186,23 @@ test('integer loop versions keep Node values, interpreter instruction counts and
 	assert.ok(checks.length > 20 && checks.every(line => line.includes('!prof !{!"branch_weights", i32 1, i32 64}')), checks.slice(0, 3).join('\n'));
 	assert.ok(checks.some(line => line.includes('.i,')) && checks.some(line => !line.includes('.i,')));
 	checkIr(app);
+	await checkExpanded(app, expected);
 });
+
+// One function then holds the nests of many. None of them may lose its version
+// because the others have used up a limit of the function.
+async function checkExpanded(app, expected) {
+	const base = join(dirname(app.input), 'expanded'), input = `${base}.uvm`, output = base + (executable || '.native');
+	await writeFile(input, compileSource(valueFixture, { fileName: `${base}.ts`, packageVersion: 40 }));
+	const ir = `${base}.ll`, loops = `${base}.loops.json`;
+	await buildAot({ input, output, clang: findClang(), emitIr: ir, loopReport: loops, fixedShape: true, integerLoops: true }, { quiet: true, build: false });
+	const report = readLoopReport(await readFile(loops, 'utf8'), { llvm: await readFile(ir, 'utf8'), enabled: true });
+	assert.ok(report.functions.length < app.report.functions.length);
+	assert.deepEqual(report.functions.flatMap(fn => fn.nests).filter(nest => nest.reason === 'byte-cap'), []);
+	const interpreter = observed(frames(app.runtime, [input], 'reset\nquit\n'));
+	for (const frame of interpreter) assert.deepEqual(frame.logs, expected);
+	assert.deepEqual(observed(frames(output, [], 'reset\nquit\n')), interpreter);
+}
 
 test('traps, panics and watchdog cancellation inside integer nests keep their PCs, charges and handler bypass', { timeout: 900000 }, async t => {
 	const app = await build(t, 'traps', trapFixture, { extension: '.tsx', compile: { target: 'desktop' } });

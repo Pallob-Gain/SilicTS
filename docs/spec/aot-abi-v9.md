@@ -975,7 +975,8 @@ them. LLVM may still outline a version into an internal function of the
 same body. Such a function is never exported or registered, and only its
 registered body calls it. Guarded nests are limited to 512 instructions,
 and each function to 1,024 duplicated instructions and 24 KiB of
-duplicated IR text (`byte-cap`). If the module still exceeds the emitter's
+duplicated IR text (`byte-cap`) for each full 128 of its instructions, at
+least once. If the module still exceeds the emitter's
 size limit, it is emitted again without integer versions.
 
 `uvm-aot --no-integer-loops` emits only the binary64 lowering (the board

@@ -35,8 +35,8 @@ use crate::intloop::{
 };
 use crate::ir::Operation;
 
-/// Integer copies of one function's guarded nests add at most this much IR
-/// text. Later guarded nests keep only their binary64 lowering.
+/// Integer copies of guarded nests add at most this much IR text to one part
+/// of a function. Later guarded nests keep only their binary64 lowering.
 pub(crate) const MAX_FUNCTION_COPY_BYTES: usize = 24 * 1024;
 
 /// Text offsets that `scalar::emit` records while it writes one body.
@@ -1386,7 +1386,7 @@ pub(crate) fn apply(
     let outcomes = analyze_with(input, options, |version| {
         let plan = plan(body, layout, input, version)?;
         if plan.class == Class::Guarded {
-            if copied + plan.text.len() > MAX_FUNCTION_COPY_BYTES {
+            if copied + plan.text.len() > input.function.share(MAX_FUNCTION_COPY_BYTES) {
                 return Err(Reason::ByteCap);
             }
             copied += plan.text.len();

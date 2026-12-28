@@ -497,7 +497,7 @@ impl Staged {
                     let map = if on_write { &mut staged.on_write } else { &mut staged.invalidate };
                     map.entry(at).or_default().push(pc);
                 }
-                if staged.slots.len() == 24 {
+                if staged.slots.len() == f.share(24) {
                     break;
                 }
             }

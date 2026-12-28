@@ -142,7 +142,17 @@ pub struct Function {
     pub handlers: Vec<aot::Handler>,
 }
 
+/// Instructions that one limit on added code or native locals covers.
+const LIMITED_PART: usize = 128;
+
 impl Function {
+    /// How many of something this function can have if each part of it can
+    /// have `each`. A long function often holds the loops of many short ones,
+    /// and none of them may lose its fast form because of the others.
+    pub(crate) fn share(&self, each: usize) -> usize {
+        each * (self.blocks.len() / LIMITED_PART).max(1)
+    }
+
     /// The innermost handler whose range holds this instruction. The catch
     /// edge of a block exists only if the instruction can also throw.
     pub(crate) fn protection(&self, pc: usize) -> Option<usize> {

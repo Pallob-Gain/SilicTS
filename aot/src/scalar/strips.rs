@@ -35,7 +35,7 @@ use std::fmt::Write;
 use uvm_runtime::aot::Constant;
 
 const MAX_GROUPS: usize = 32;
-/// Strip text added to one function, in lines of IR. A length in bytes would
+/// Strip text added to one part of a function, in lines of IR. A length in bytes would
 /// depend on the digits of its PCs.
 const MAX_LINES: usize = 720;
 /// A shorter strip does not repay its gate.
@@ -1171,7 +1171,7 @@ impl Strips {
     }
 
     pub(super) fn emit(&self, out: &mut String, ctx: &Context) {
-        let mut budget = MAX_LINES;
+        let mut budget = ctx.function.share(MAX_LINES);
         for (h, strip) in &self.strips {
             let mut text = String::new();
             let done = strip.emit(&mut text, ctx, out, &self.texts);

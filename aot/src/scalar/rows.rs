@@ -13,7 +13,7 @@ use super::{verified_kind, Analysis, BTreeMap, Function, Kind, Operation};
 use crate::values::{reads, successors, writes};
 use std::fmt::Write;
 
-/// Borrowed traversals per function. Each one emits a second copy of its body.
+/// Borrowed traversals in one part of a function. Each one emits a second copy of its body.
 const MAX_LOOPS: usize = 8;
 
 /// Lane of a column that the loop reads as an ordinary value, such as text or
@@ -76,7 +76,7 @@ pub(super) fn plan(
     for block in f.blocks.iter().skip(2) {
         if !matches!(block.operation, Operation::Value { opcode: 55, b: 214 | 216, .. }) { continue; }
         if let Some(rows) = prove(f, analysis, sites, block.pc) {
-            let lent = !rows.owned && loops[0].len() < MAX_LOOPS;
+            let lent = !rows.owned && loops[0].len() < f.share(MAX_LOOPS);
             if lent || rows.fused.is_some() { loops[usize::from(!lent)].insert(block.pc - 1, rows); }
         }
     }

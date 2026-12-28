@@ -17,7 +17,7 @@ impl Windows {
         if !fixed || !f.bindings.machine_numbers || f.verified_tags.is_empty()
             || f.is_generator || a.optional_reads.is_empty()
         { return result; }
-        for (&pc, read) in a.optional_reads.iter().filter(|(_, r)| r.tag == 11 && r.staged).take(8) {
+        for (&pc, read) in a.optional_reads.iter().filter(|(_, r)| r.tag == 11 && r.staged).take(f.share(8)) {
             if let Some(site) = prove(p, f, a, pc, read.source) {
                 result.sites.insert(pc, site);
                 // The old slot of a copied iterator is often its only

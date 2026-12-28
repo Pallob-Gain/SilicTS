@@ -203,7 +203,7 @@ impl Dense {
         let mut plan = Self::default();
         if keys.is_empty() { return plan; }
         // Limit both host proof work and the number of live native windows.
-        for (&pc, &key) in keys.iter().take(8) {
+        for (&pc, &key) in keys.iter().take(f.share(8)) {
             if let Some(exit) = prove(p, f, analysis, pc, key) {
                 plan.sites.insert(pc, exit);
                 plan.exits.insert(exit, pc);

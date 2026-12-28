@@ -1564,6 +1564,16 @@ five points were correct. The first three were already in the version of 2026-12
   now measures the linker map and compares the figures. It also compares the end of
   static data, all internal RAM sections of the map and their measured sum with the ELF.
 
+**Long functions keep their fast loops.** The native compiler limits the code that it
+adds to one function: the text of loop strips, the windows, the borrowed traversals and
+the integer versions. Many small functions can now stand in the loop that calls them, and
+together they used up these limits. A program with 12 functions, each with a loop over
+its own typed array, took 250 ms on the desktop with its calls and 1,648 ms without them.
+It now takes 242 ms. Each limit holds for a full 128 instructions of the function, at
+least once (`Function::share` in `aot/src/ir.rs`), so short functions stay as they were.
+A function that needs more registers than it has still loses some strips, because a
+register that also holds texts or records must be written back in the loop.
+
 **Checks.** The full test run of the last commit is still open.
 
 **Limits.** A called function that contains an `await` always gets a frame of its own,

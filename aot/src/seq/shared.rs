@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use uvm_runtime::aot::{Constant, OPEN_LANES, OPEN_OPTIONAL, OPEN_UNSIGNED, TRANSFORM_NUMERIC};
 
-/// Limits on the code and native locals added to one function.
+/// Limits on the code and native locals added to one part of a function.
 const MAX_SITES: usize = 24;
 const MAX_WINDOWS: usize = 8;
 /// Accesses outside loops that repay one acquisition.
@@ -627,7 +627,7 @@ impl Windows {
             .filter(|&pc| !analysis.pure[pc] && !plan.taken[pc])
             .filter_map(|pc| Some((pc, plan.access(pc)?))).collect();
         for pc in (0..function.blocks.len()).filter(|&pc| !analysis.pure[pc] && !plan.taken[pc]) {
-            if result.casts.len() == MAX_SITES { break; }
+            if result.casts.len() == function.share(MAX_SITES) { break; }
             if let Some((cast, spills)) = plan.cast(pc) {
                 result.casts.insert(pc, cast);
                 result.spills.extend(spills);
@@ -681,11 +681,11 @@ impl Windows {
             found.retain(|&pc, site| !of(site) || if sequence { innermost(pc).is_none() } else { open(pc) });
         }
         for (pc, site) in found {
-            if result.sites.len() == MAX_SITES { break; }
+            if result.sites.len() == function.share(MAX_SITES) { break; }
             let window = result.windows.iter().position(|w| (w.owner, w.class) == (site.owner, site.class));
             let window = match window {
                 Some(window) => window,
-                None if result.windows.len() == MAX_WINDOWS => continue,
+                None if result.windows.len() == function.share(MAX_WINDOWS) => continue,
                 None => {
                     result.windows.push(Window { owner: site.owner, class: site.class, name: pc, limits: Vec::new() });
                     result.windows.len() - 1

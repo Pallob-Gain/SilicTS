@@ -573,7 +573,11 @@ accesses of a body, except generators. A window belongs to one
 register that holds a view, buffer or list. The first successful checked
 access opens it. All later accesses to that value use it, in the same loop, in
 later loops and after calls. Copies that only stage a receiver count as their
-source register. One function has at most 24 such sites and 8 windows.
+source register. A function has at most 24 such sites and 8 windows for each
+full 128 of its instructions, at least once. The other limits on fast forms,
+such as the text of loop strips, grow with the function in the same way
+(`Function::share`). A function that contains the bodies of its callees so
+keeps their fast loops.
 
 | Window | Serves | Helper |
 | --- | --- | --- |

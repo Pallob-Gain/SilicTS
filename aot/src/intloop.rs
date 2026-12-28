@@ -99,7 +99,7 @@ pub(crate) struct Options {
     pub(crate) policy: Policy,
     /// Largest guarded nest (instructions duplicated for its integer copy).
     pub(crate) max_nest_instructions: usize,
-    /// Largest total of duplicated instructions in one function.
+    /// Largest total of duplicated instructions in one part of a function.
     pub(crate) max_function_duplicate: usize,
 }
 
@@ -4046,7 +4046,7 @@ pub(crate) fn analyze_with(
         (!usual[header], blocks.iter().any(|block| block.catch.is_some()))
     });
     let mut queue = std::collections::VecDeque::from(roots);
-    let mut budget = options.max_function_duplicate;
+    let mut budget = input.function.share(options.max_function_duplicate);
     while let Some(root) = queue.pop_front() {
         let l = &ctx.loops[root];
         let result = if !options.enabled {
