@@ -356,6 +356,8 @@ export class LibraryLanguage {
 		const object = local && local.mutable === false && !local.cell ? local.register : fn.expression(receiver);
 		const descriptor = (field.kind << 16) | this.compiler.constant(field.key, node);
 		return {
+			// The receiver of a call of the field.
+			object,
 			get: () => {
 				const result = fn.register(node);
 				fn.emit(OP.FIELD_GET, result, object, descriptor, node);
@@ -1255,6 +1257,8 @@ export class LibraryLanguage {
 		}
 		if(this.object(type)&&this.compiler.asyncLanguage.isCallable(this.compiler.checker.getTypeAtLocation(expression))) {
 			this.checkMethodOwner(fn, expression);
+			const field = this.fieldReference(fn, expression);
+			if (field?.object !== undefined) return this.invoke(fn, field.get(), args, node, field.object);
 			const object=fn.expression(receiver);
 			return this.invoke(fn,this.get(fn,object,this.key(fn,expression.name),node),args,node,object);
 		}

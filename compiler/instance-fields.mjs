@@ -102,7 +102,7 @@ export function instanceFields(compiler, sites, state) {
 				slots.add(kind ? undefined : slot);
 			}
 			const [kind] = kinds;
-			if (kind && kinds.size === 1 && checkField(access, key, kind)) direct.set(access, { key, kind });
+			if (kind && kinds.size === 1 && checkField(access, key, kind, true)) direct.set(access, { key, kind });
 			// A direct store checks the layout. It never adds a property.
 			else if (narrowed && write && kind) return;
 			// Every receiver runs the same method or accessor.

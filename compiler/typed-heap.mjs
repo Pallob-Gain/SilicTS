@@ -46,6 +46,12 @@ function keyOf(node) {
 }
 const validKey = key => key && key !== '__proto__' && key.isWellFormed() && Buffer.byteLength(key, 'utf8') <= 4096;
 
+// o.f in o.f(v), o.f!(v) and o.f?.(v).
+function isCallee(node) {
+	while (wrapped(node.parent) || ts.isNonNullExpression(node.parent)) node = node.parent;
+	return ts.isCallExpression(node.parent) && node.parent.expression === node;
+}
+
 // Keep the entire unparenthesized receiver path of a chain on the property
 // table. In p.x?.slice(1) only the outer step has a ?. token.
 function chainRead(node) {
@@ -587,7 +593,13 @@ export function machineRecordSites(compiler, classes) {
 		return declaredClassMembers(decl, base);
 	}
 
-	function checkField(access, key, kind) {
+	/**
+	 * Whether this access can use the field in its place. The function of o.f(v)
+	 * gets o as its this. Only a proof that follows each this asks with
+	 * `called`, and only a managed field can hold a function.
+	 */
+	function checkField(access, key, kind, called = false) {
+		if (called && kind === 13 && isCallee(access)) return !ts.isOptionalChain(access);
 		if (!kind || chainRead(access)) return false;
 		const prop = outer(access), parent = prop.parent;
 		if (asserted(parent) || ts.isDeleteExpression(parent) ||
@@ -1018,7 +1030,7 @@ export function machineRecordSites(compiler, classes) {
 		const shapes = literals.map(node => recordFields(compiler, node, true, true));
 		if (!shapes[0] || shapes.some(shape => shape?.length !== shapes[0].length ||
 			shape.some(([key, kind], i) => key !== shapes[0][i][0] || kind !== shapes[0][i][1]))) continue;
-		const own = new Map(shapes[0]), direct = accesses.filter(access => checkField(access, keyOf(access), own.get(keyOf(access))));
+		const own = new Map(shapes[0]), direct = accesses.filter(access => checkField(access, keyOf(access), own.get(keyOf(access)), true));
 		// A store of another kind changes the layout of the object.
 		if (accesses.some(access => ts.isAssignmentTarget(outer(access)) && !direct.includes(access))) continue;
 		const layout = reserveLayout(compiler, shapes[0]);
