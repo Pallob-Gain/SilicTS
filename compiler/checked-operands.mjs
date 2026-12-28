@@ -3,6 +3,7 @@ import { OP, REP, writes } from './opcodes.mjs';
 import { reads } from './operands.mjs';
 import { fixedStorage, MACHINE_OP as M, scalarRep, unaryMachineOp } from './numeric-bytecode.mjs';
 import { constantRep, programTypes } from './types.mjs';
+import { resultsKey } from './crowded-records.mjs';
 
 const REGISTER_LIMIT = 4096, PATH_LIMIT = 16;
 const numberMask = Array.from({ length: 10 }, (_, kind) => 1 << scalarRep(kind)).reduce((a, b) => a | b);
@@ -176,8 +177,8 @@ const isScalar = rep => rep === REP.BOOL || rep === REP.NUMBER || rep >= REP.U8 
 
 /** The registers of a function without a type that hold only values of one kind and results of calls. */
 class OpenResults {
-	constructor(fn, reps, arity, handlers) {
-		Object.assign(this, { fn, reps, arity, code: fn.instructions, caught: new Set(handlers.map(handler => handler.catchRegister)) });
+	constructor(fn, reps, arity, handlers, isClosed) {
+		Object.assign(this, { reps, arity, isClosed, code: fn.instructions, caught: new Set(handlers.map(handler => handler.catchRegister)) });
 		this.writers = Array.from({ length: fn.registers }, () => []);
 		for (const [pc, instruction] of this.code.entries()) for (const register of writes(instruction)) this.writers[register].push(pc);
 	}
@@ -188,7 +189,7 @@ class OpenResults {
 
 	isResult(register, kind, seen = new Set()) {
 		if (this.reps[register] === kind || seen.has(register)) return true;
-		if (!this.isOpen(register)) return false;
+		if (this.isClosed || !this.isOpen(register)) return false;
 		seen.add(register);
 		return this.writers[register].every(pc => RESULTS.has(this.code[pc][0]) ||
 			this.code[pc][0] === OP.MOVE && this.isResult(this.code[pc][2], kind, seen));
@@ -207,7 +208,7 @@ function resultStores(compiler, { registers, cells }, info) {
 	for (const fn of compiler.functions) {
 		const { instructions: code, id } = fn, of = cells?.of[id];
 		if (!code.some(([op]) => RESULTS.has(op)) && !of?.some((cell, register) => register >= 0 && cell >= 0 && cells.kinds[cell] === REP.DYN)) continue;
-		const flow = new OpenResults(fn, registers[id], info.arity.get(id) ?? 0, info.handlers.get(id) ?? []);
+		const flow = new OpenResults(fn, registers[id], info.arity.get(id) ?? 0, info.handlers.get(id) ?? [], !!compiler.closedHelpers?.has(resultsKey(compiler, fn)));
 		const collect = (values, stores) => {
 			const kind = resultKind(values);
 			if (kind !== undefined) for (const [i, { register }] of values.entries())
@@ -240,6 +241,8 @@ function resultStores(compiler, { registers, cells }, info) {
  * names the parameters that a function checks before anything else.
  */
 export function checkResults(compiler, proof, info, checked, boundaries) {
+	// The new types take registers from each other in a function near the limit.
+	if (compiler.closedHelpers?.has(resultsKey(compiler))) return false;
 	// The proof treats these stores as if their checks were there already.
 	const checks = new Set(), stored = new Map();
 	const types = () => {
@@ -276,6 +279,7 @@ export function checkResults(compiler, proof, info, checked, boundaries) {
 		start[fn.instructions.length] = next.length;
 		if (next.length > fn.instructions.length) replaceCode(compiler, fn, next, start, info.handlers.get(fn.id) ?? [], boundaries[fn.id]);
 	}
+	for (const { id } of checks) compiler.functions[id].checksResults = true;
 	return checks.size > 0;
 }
 

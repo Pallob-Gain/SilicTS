@@ -23,3 +23,22 @@ test('a variable that takes the result of a call keeps one check for each call',
 	assert.equal(checks[0][3], REP.I32);
 	assert.equal(types[checks[0][1]], REP.I32);
 });
+
+test('a function near the register limit gives up the checks of its call results', () => {
+	const values = Array.from({ length: 236 }, (_, i) => i);
+	const [{ registers }] = functionCode(`let level: i32 = 1;
+		class Ring { readonly data = new Int32Array(8); readonly other = new Float64Array(8); }
+		const ring = new Ring();
+		function clamp(v: i32, high: i32): i32 { return v > high ? high : v; }
+		function run(n: i32, ring: Ring): string {
+			${values.map(i => `let v${i}: i32 = n + ${i};`).join(' ')}
+			let r: i32 = 0;
+			for (let i: i32 = 0; i < n; i++) {
+				ring.data[i & 7] = r + i; r = r ^ ring.data[i * 3 & 7]; r = clamp(r, 900); ring.other[i & 7] = r;
+				level = level + i; level = clamp(level, 70); v118 = v1 + r;
+			}
+			return r + ':' + level + ':' + (${values.map(i => 'v' + i).join(' + ')});
+		}
+		console.log(run(20, ring), run(0, ring));`).filter(({ name }) => name === 'run');
+	assert(registers <= 256);
+});

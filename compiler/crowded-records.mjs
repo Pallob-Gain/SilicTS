@@ -14,6 +14,8 @@ export const cleanupKey = (compiler, fn) => 'cleanups ' + functionKey(compiler, 
 export const expansionKey = (compiler, fn) => 'expansions ' + functionKey(compiler, fn);
 /** The choice to load only those fields before a loop whose registers fit without sharing. */
 export const loadsKey = (compiler, fn) => 'loads ' + functionKey(compiler, fn);
+/** The choice to place no check of a call result in the function. Without a function, no other one has such a check either. */
+export const resultsKey = (compiler, fn) => fn ? 'results ' + functionKey(compiler, fn) : 'all results';
 
 /** Whether a record stays on the heap because its function found no room for it. */
 export const refusedRecord = (compiler, root) => !!compiler.closedHelpers?.has(recordKey(root));
@@ -129,9 +131,9 @@ export class Crowding {
 		state.next = [];
 		while (!fresh(trial) && state.trials < TRIALS) {
 			trial = offers.filter(({ key, size }) => !size && !tried.has(key) && !kept.has(key)).map(({ key }) => [key]);
-			// A load in the loop costs less than a call, and a call less than what
-			// the other choices give up.
-			for (const kind of ['loads ', 'expansions ']) {
+			// A load in the loop or a check at each use costs less than a call, and
+			// a call less than what the other choices give up.
+			for (const kind of ['loads ', 'results ', 'expansions ']) {
 				const chosen = trial.filter(([key]) => key.startsWith(kind));
 				if (chosen.length) { trial = chosen; break; }
 			}

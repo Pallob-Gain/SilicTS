@@ -33,7 +33,7 @@ import { cellView } from './cells.mjs';
 import { checkOperands, checkResults } from './checked-operands.mjs';
 import { provenTypes } from './absent-operands.mjs';
 import { dropUnreadStarts } from './unread-starts.mjs';
-import { cleanupKey, expansionKey, functionKey, loadsKey, recordsInRegisters } from './crowded-records.mjs';
+import { cleanupKey, expansionKey, functionKey, loadsKey, recordsInRegisters, resultsKey } from './crowded-records.mjs';
 import { scalarRoles } from './scalar-roles.mjs';
 
 export const MAX_REGISTERS = 256;
@@ -1144,7 +1144,8 @@ function crowdedFunction(compiler, fn, allocated) {
 		compiler.fail(declaration ?? fn.sourceNode ?? compiler.sourceFile, `Function ${typeof name === 'string' && name ? `'${name}' ` : ''}needs ${fn.registers} registers${allocated ? ' after register allocation' : ''}; the limit is ${MAX_REGISTERS}. Split it into smaller functions.`);
 	} catch (error) {
 		return { key: functionKey(compiler, fn), excess: fn.registers - MAX_REGISTERS, error,
-			helpers: [...fn.directHelpers ?? [], ...fn.copiedCleanups ? [cleanupKey(compiler, fn)] : [], ...fn.sharesExpansions ? [expansionKey(compiler, fn)] : [], ...fn.holdsLoads ? [loadsKey(compiler, fn)] : []], records: recordsInRegisters(compiler, fn) };
+			helpers: [...fn.directHelpers ?? [], ...fn.copiedCleanups ? [cleanupKey(compiler, fn)] : [], ...fn.sharesExpansions ? [expansionKey(compiler, fn)] : [], ...fn.holdsLoads ? [loadsKey(compiler, fn)] : [],
+				...fn.checksResults ? [resultsKey(compiler, fn)] : [], ...compiler.functions.some(each => each.checksResults) ? [resultsKey(compiler)] : []], records: recordsInRegisters(compiler, fn) };
 	}
 }
 
