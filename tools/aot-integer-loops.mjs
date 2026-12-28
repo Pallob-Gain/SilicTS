@@ -285,15 +285,8 @@ function binary64Kind(line) {
 	return undefined;
 }
 
-// Basic blocks with their successors, and the blocks that lie on a cycle.
-function cyclicBlocks(lines) {
-	const successors = new Map([['', new Set()]]);
-	let block = '';
-	for (const line of lines) {
-		const label = /^([\w.$-]+):/.exec(line);
-		if (label) { block = label[1]; successors.set(block, new Set()); continue; }
-		for (const [, target] of line.matchAll(/\blabel %([\w.$-]+)/g)) successors.get(block).add(target);
-	}
+// The blocks that lie on a cycle, from the successors of each block.
+function cyclicBlocks(successors) {
 	// Iterative Tarjan: native bodies can hold thousands of blocks.
 	const index = new Map(), low = new Map(), stack = [], onStack = new Set(), cyclic = new Set();
 	let next = 0;
@@ -325,20 +318,36 @@ function cyclicBlocks(lines) {
 }
 
 // Per-iteration binary64 operations: helper name and source PC, located like
-// tools/aot-debug.mjs does, for instructions in blocks that lie on a cycle.
-function loopBinary64(text) {
-	const lines = text.split('\n'), cyclic = cyclicBlocks(lines), result = [];
+// tools/aot-debug.mjs does, for instructions in blocks that lie on a cycle
+// inside one of the nests. The way out of a nest runs once for each run of the
+// nest, also when another loop contains the nest.
+function loopBinary64(text, ranges) {
+	const successors = new Map([['', new Set()]]), pcs = new Map([['', new Set()]]), operations = [];
 	let pc, block = '';
-	for (const line of lines) {
+	for (const line of text.split('\n')) {
 		const label = /^([\w.$-]+):/.exec(line);
-		if (label) { block = label[1]; const numbered = PC_LABEL.exec(line); if (numbered) pc = Number(numbered[1]); continue; }
+		if (label) {
+			block = label[1];
+			successors.set(block, new Set());
+			pcs.set(block, new Set());
+			const numbered = PC_LABEL.exec(line);
+			if (numbered) pc = Number(numbered[1]);
+			continue;
+		}
 		const marker = /^\s*; silicts-pc (\d+)\s*$/.exec(line);
 		if (marker) pc = Number(marker[1]);
 		if (/^\s*; silicts-internal\s*$/.test(line)) pc = undefined;
-		const kind = cyclic.has(block) && binary64Kind(line);
-		if (kind) result.push({ kind, pc });
+		if (pc !== undefined) pcs.get(block).add(pc);
+		for (const [, target] of line.matchAll(/\blabel %([\w.$-]+)/g)) successors.get(block).add(target);
+		const kind = binary64Kind(line);
+		if (kind && pc !== undefined) operations.push({ kind, pc, block });
 	}
-	return result;
+	return ranges.flatMap(([from, to]) => {
+		const inside = at => at >= from && at <= to;
+		// A block without a PC, such as the entry of a handler, belongs to every nest.
+		const cyclic = cyclicBlocks(new Map([...successors].filter(([name]) => !pcs.get(name).size || [...pcs.get(name)].some(inside))));
+		return operations.filter(item => inside(item.pc) && cyclic.has(item.block));
+	});
 }
 // A source PC block label, with or without a per-version suffix (pc_12_int).
 const PC_LABEL = /^pc_(\d+)(?:[._][\w.$-]*)?:/;
@@ -380,9 +389,9 @@ const tally = (operations, ranges, filter = () => true) => operations.filter(({ 
  * - every checkpoint and position store of a guarded nest appears once per
  *   version with its original function id and PC, and none appears elsewhere;
  * - each version of a nest charges the same instructions at the same PCs;
- * - per iteration, the integer versions use no binary64 add, subtract or
- *   ordered comparison (__adddf3, __subdf3, __ltdf2, __ledf2, __gtdf2,
- *   __gedf2 on Xtensa), convert to binary64 (__floatsidf) only for the
+ * - per iteration, that is on a cycle inside the nest, the integer versions
+ *   use no binary64 add, subtract or ordered comparison (__adddf3, __subdf3,
+ *   __ltdf2, __ledf2, __gtdf2, __gedf2 on Xtensa), convert to binary64 (__floatsidf) only for the
  *   report's `conversions`, and hold fewer binary64 operations in all than
  *   the binary64 loops they replace.
  * An optional internal `uvm_aot_intloop_<function>_<header>` definition is
@@ -467,7 +476,7 @@ export function validateIntegerLoopIr({ llvm, control, report }) {
 			if (sum(recharged) !== expected)
 				throw new Error(`Integer loop version of ${owner.name} (fn ${id}) charges ${sum(recharged)} instructions in nest ${nest.header}-${nest.end} instead of ${expected}`);
 		}
-		const control64 = loopBinary64(definition.text), current64 = parts.flatMap(loopBinary64);
+		const control64 = loopBinary64(definition.text, ranges), current64 = parts.flatMap(part => loopBinary64(part, ranges));
 		// The integer copies: everything in a nest beyond its unchanged fallback.
 		const integer = filter => tally(current64, ranges, filter) - tally(control64, guarded, filter);
 		for (const helper of excluded) {

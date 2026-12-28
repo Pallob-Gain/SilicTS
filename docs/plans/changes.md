@@ -1574,6 +1574,12 @@ least once (`Function::share` in `aot/src/ir.rs`), so short functions stay as th
 A function that needs more registers than it has still loses some strips, because a
 register that also holds texts or records must be written back in the loop.
 
+An `f64` loop also lost its integer version when the code that leaves it calculated with
+the counter or the sum, as in `return i * 0.5` or a `throw` in a `try` block whose handler
+reads the sum. Expanded functions bring such code into many loops. Only the instructions
+on a cycle inside the loop count now (`repeated` in `aot/src/intloop.rs`), and
+`verify-firmware` counts in the same way (`loopBinary64` in `tools/aot-integer-loops.mjs`).
+
 **Checks.** The full test run of the last commit is still open.
 
 **Limits.** A called function that contains an `await` always gets a frame of its own,

@@ -1348,12 +1348,60 @@ pub(crate) struct Version {
     pub(crate) guard: Guard,
     pub(crate) ops: Vec<(usize, IntOp)>,
     pub(crate) exits: Vec<Exit>,
-    /// Native reads of kept registers by unchanged operations (sitofp each).
+    /// Native reads of kept registers by unchanged operations (sitofp each)
+    /// that every iteration can run, and the values that a THROW writes back
+    /// for a handler of the nest.
     pub(crate) conversions: usize,
+    /// Which instructions from the header on every iteration can run.
+    pub(crate) repeated: Vec<bool>,
     /// Instructions duplicated for the integer copy (0 when static).
     pub(crate) duplicated: usize,
     /// Also eligible under `Policy::Kernels`.
     pub(crate) kernels_only: bool,
+}
+
+/// Which instructions of `first..=last` lie on a cycle that stays between
+/// these two. The way out of a loop runs once, so its cost does not count.
+fn repeated(function: &Function, first: usize, last: usize) -> Vec<bool> {
+    let count = last + 1 - first;
+    let (mut next, mut previous) = (vec![Vec::new(); count], vec![Vec::new(); count]);
+    let mut heads = std::collections::BTreeSet::new();
+    for pc in first..=last {
+        let mut edge = |target: usize| {
+            if (first..=last).contains(&target) {
+                next[pc - first].push(target - first);
+                previous[target - first].push(pc - first);
+                if target <= pc {
+                    heads.insert(target - first);
+                }
+            }
+        };
+        successors(function, pc, &mut edge);
+        if let Some(catch) = function.blocks[pc].catch {
+            edge(catch.block);
+        }
+    }
+    let reach = |from: usize, edges: &[Vec<usize>]| {
+        let mut seen = vec![false; count];
+        let mut work = vec![from];
+        while let Some(at) = work.pop() {
+            for &to in &edges[at] {
+                if !std::mem::replace(&mut seen[to], true) {
+                    work.push(to);
+                }
+            }
+        }
+        seen
+    };
+    let mut result = vec![false; count];
+    // Every cycle has an edge that leads back and so passes its target.
+    for head in heads {
+        let (after, before) = (reach(head, &next), reach(head, &previous));
+        for (at, on) in result.iter_mut().enumerate() {
+            *on |= after[at] && before[at];
+        }
+    }
+    result
 }
 
 #[derive(Clone, Debug)]
@@ -3902,6 +3950,7 @@ impl<'c, 'a> Nest<'c, 'a> {
         let mut conversions = 0;
         let function = self.ctx.function;
         let is_kept = |r: usize| shadows.get(r).copied().flatten().is_some();
+        let repeated = repeated(function, self.h, self.e);
         for pc in self.h..=self.e {
             let operation = number_operation(function.blocks[pc].operation);
             let mut targets = Vec::new();
@@ -3923,8 +3972,14 @@ impl<'c, 'a> Nest<'c, 'a> {
                     materialize,
                 });
             }
-            if ops.iter().any(|(at, _)| *at == pc) {
+            if !repeated[pc - self.h] || ops.iter().any(|(at, _)| *at == pc) {
                 continue;
+            }
+            if let (Operation::Throw { .. }, Some(catch)) = (operation, function.blocks[pc].catch) {
+                conversions += kept
+                    .iter()
+                    .filter(|&&(r, _)| has(&self.ctx.live[catch.block], r) && r != catch.register)
+                    .count();
             }
             reads(operation, |r| {
                 if is_kept(r) && !matches!(operation, Operation::Branch { .. }) {
@@ -3969,6 +4024,7 @@ impl<'c, 'a> Nest<'c, 'a> {
             ops,
             exits,
             conversions,
+            repeated,
             duplicated,
             kernels_only,
         })

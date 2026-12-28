@@ -964,9 +964,13 @@ the guard proved) is converted with `fptosi`, which is exact for the same
 reason. An error that leaves the nest for a handler is such an exit too. Its
 kept values are those from before the instruction that failed. A handler inside
 the nest belongs to the version. A version is rejected (`binary64-remains`) when any binary64
-addition, subtraction or comparison, `===` included, would remain in it,
-when it would convert more values than its `conversions`, or when its
-other binary64 work would not be smaller than the loop's.
+addition, subtraction or comparison, `===` included, would remain in an
+iteration, when an iteration would convert more values than the
+`conversions`, or when its other binary64 work would not be smaller than the
+loop's. An iteration consists of the instructions on a cycle inside the nest. The
+code of a `return`, `break` or `throw` that leaves the nest runs once and
+does not count. A `THROW` with a handler in the nest adds the kept values
+that this handler can read to the `conversions`.
 
 Integer versions apply only to the fast bodies of ABI v9. A body with a
 strict continuation is rejected (`strict-continuation`), and the strict

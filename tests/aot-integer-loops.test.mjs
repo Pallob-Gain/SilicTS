@@ -173,6 +173,12 @@ test('a guarded version keeps every checkpoint and position store once per versi
 	const exits = guarded(integer().replace('%live_out = sitofp i64', '%live_out = sitofp i32').replace('i64 %sum_12_int to', 'i32 %next_16_int to'))
 		.replace('  %guard = icmp', '  %range = fcmp olt double 1.0, 2147483648.0\n  %guard = icmp');
 	assert.equal(validateIntegerLoopIr({ llvm: exits, control, report: report() }).functions[0].conversions, 0);
+	// This also holds inside another loop. The way out may then calculate as well.
+	const nested = ir => ir.replace('  ret i32 %result\n}\n', '  %again = icmp eq i32 %result, 0\n  br i1 %again, label %pc_0, label %done\ndone:\n  ret i32 %result\n}\n');
+	const leaving = exits.replace('exit_int:\n', 'exit_int:\n  ; silicts-pc 9\n  %shown = fcmp olt double 1.0, 2.0\n');
+	assert.notEqual(leaving, exits);
+	assert.equal(validateIntegerLoopIr({ llvm: nested(leaving), control: nested(control), report: report() }).functions[0].conversions, 0);
+	assert.throws(() => validateIntegerLoopIr({ llvm: nested(partial), control: nested(control), report: report() }), /converts 1 values per iteration/);
 	for (const [llvm, message] of [
 		[guarded(integer().replace(/^ {2}%check_5_int = .*\n/m, '')), /checkpoint sites at pc 5: 1 instead of 2/],
 		[guarded(integer().replace('i32 1, i32 5, i32 0)', 'i32 1, i32 6, i32 0)')), /checkpoint sites at pc [56]/],
