@@ -15,8 +15,9 @@ import { root } from './thread-fixtures.mjs';
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
 
-function compile(source, options = {}) {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'properties.ts', ...options });
+// A program that keeps its calls has each access in the function that wrote it.
+function compile(source, expandCalls = false) {
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'properties.ts', expandCalls });
 	const names = sourceMap.functions.map(fn => fn.name);
 	const code = name => {
 		const first = instructionOffset(binary, sourceMap.functions.find(fn => fn.name === name).id);
@@ -64,7 +65,7 @@ async function parity(t, name, { binary }, expected, budgets = []) {
 const options = { skip: missing && process.env.UVM_REQUIRE_LLVM !== '1' ? missing : false, timeout: 300000 };
 
 test('a program without accessors reads and writes every kind of value directly', options, async t => {
-	const app = compile(`
+	const source = `
 		interface Leaf { type:string; size:int; ready:boolean; }
 		interface Node { type:string; size:int; ratio?:f64; ready:boolean; child?:Leaf; label?:string; }
 		interface Task { name:string; work:(n:int)=>int; }
@@ -90,20 +91,21 @@ test('a program without accessors reads and writes every kind of value directly'
 		console.log(dynamic({fixed:'old',extra:'e'},'key'),dynamic({fixed:'old'},'fixed'));
 		const tasks:Task[]=[{name:'double',work:n=>n*2},{name:'next',work:n=>n+1}];
 		for (const task of tasks) console.log(invoke(task,20));
-	`);
+	`, app = compile(source), expected = [
+		'text:3:true:-1:leaf', 'image:4:false:0.5:none', 'text image',
+		'a much longer replacement type:6:false:-1:x a much longer replacement typea much longer replacement type',
+		'x:8:true:0.5:new xx', 'key! none3 set none1', '46', '25',
+	];
 	assert.ok(!app.names.includes('__get_property') && !app.names.includes('__set_property'));
 	assert.ok(app.access('describe')[0] >= 6);
 	assert.equal(app.access('change')[1], 5);
 	assert.equal(app.access('dynamic')[1], 2);
-	const { ir } = await parity(t, 'plain', app, [
-		'text:3:true:-1:leaf', 'image:4:false:0.5:none', 'text image',
-		'a much longer replacement type:6:false:-1:x a much longer replacement typea much longer replacement type',
-		'x:8:true:0.5:new xx', 'key! none3 set none1', '46', '25',
-	], [40, 97, 180, 251, 333]);
+	const { ir } = await parity(t, 'plain', app, expected, [40, 97, 180, 251, 333]);
 	assert.match(ir, /call i32 @uvm_aot_property_get\(ptr %ctx/);
 	assert.match(ir, /call i32 @uvm_aot_property_get_scalar\(ptr %ctx/);
 	assert.match(ir, /call i32 @uvm_aot_property_set\(ptr %ctx/);
 	assert.doesNotMatch(ir, /uvm_aot_try_property|call i32 @uvm_aot_value_op\(ptr %ctx, i32 \d+, i32 (?:1|2|18|19),/);
+	await parity(t, 'expanded', compile(source, true), expected);
 });
 
 test('dropping the access helpers keeps the constant of a string switch table', options, async t => {
@@ -122,11 +124,11 @@ test('dropping the access helpers keeps the constant of a string switch table', 
 		}
 		for (const word of ['alpha', 'zeta', 'other', holder.word]) { holder.word = word; holder.seen++; console.log(pick(holder.word)); }
 		console.log(holder.seen);
-	`);
+	`, true);
 	// Inlining the first function renumbers the constants, including the
-	// table. Dropping the access helpers does so again.
+	// table. Dropping the access helpers does so again. The switch stands in the loop.
 	for (const name of ['twice', '__get_property', '__set_property']) assert.ok(!app.names.includes(name), name);
-	assert.ok(app.count('pick', OP.VALUE_OP, 211) === 1);
+	assert.equal(app.names.reduce((sum, name) => sum + app.count(name, OP.VALUE_OP, 211), 0), 1);
 	await parity(t, 'switch', app, ['20', '1', '6', '-1', '3', '5']);
 });
 
@@ -178,7 +180,7 @@ test('an accessor under an unproven key keeps every probe', () => {
 });
 
 test('direct and probed keys keep getters, prototypes and thrown accessors in one program', options, async t => {
-	const app = compile(`
+	const source = `
 		class Meter {
 			reads=0; name:string;
 			constructor(name:string){this.name=name;}
@@ -199,10 +201,10 @@ test('direct and probed keys keep getters, prototypes and thrown accessors in on
 		for(const entry of entries)console.log(level(entry),entry.name);
 		try{console.log(level(meter));}catch(error){if(error instanceof Error)console.log(error.message,meter.reads);}
 		console.log(meter.title(),Object.keys(plain).join(','));
-	`);
+	`, app = compile(source), expected = ['flat plain', 'm1 m', 'z plain*', '<z>*2 <z>*', 'worn 3', 'meter <z>*! name,level'];
 	assert.ok(app.access('level')[2] === 1 && app.access('rename')[1] === 1 && app.access('assign')[3] === 1);
 	// Each budget boundary keeps the charge, position and completed getter count.
-	await parity(t, 'mixed', app,
-		['flat plain', 'm1 m', 'z plain*', '<z>*2 <z>*', 'worn 3', 'meter <z>*! name,level'],
-		Array.from({ length: 14 }, (_, i) => 11 + 37 * i));
+	const budgets = Array.from({ length: 14 }, (_, i) => 11 + 37 * i);
+	await parity(t, 'mixed', app, expected, budgets);
+	await parity(t, 'expanded', compile(source, true), expected, budgets);
 });
