@@ -175,7 +175,8 @@ test('loops over several buffers and lists keep one window per value', { timeout
 	assert.equal(count(ir, /call ptr @uvm_aot_byte_store_window\(/g), 7);
 }));
 
-test('windows close before the value or the list storage can change', { timeout: 600000 }, t => run(t, `
+test('windows close before the value or the list storage can change', { timeout: 1200000 }, async t => {
+	const source = `
 	function swap(a: Uint8Array, b: Uint8Array, n: i32): i32 {
 		let data = a, sum: i32 = 0;
 		for (let round = 0; round < 3; round++) {
@@ -251,7 +252,13 @@ test('windows close before the value or the list storage can change', { timeout:
 		console.log(n, swap(a, b, n), toggle(a, b, n), append(n, 0), append(n, n >> 1), pair(n));
 		console.log(called(a, n), calls, shared === undefined, nested(a, 2), overlap(a), a.join('/'));
 	}
-`, ir => assert.equal(count(ir, /^byte_resolve_\d+:/gm), 18)));
+`;
+	const windows = sites => ir => assert.equal(count(ir, /^byte_resolve_\d+:/gm), sites);
+	// poke is a call that closes the windows of its caller. The program itself
+	// contains its body, and then the stores to captured variables close them.
+	await run(t, { source, expandCalls: false, checkExpanded: false }, windows(18), undefined, model(source));
+	await run(t, source, windows(21));
+});
 
 test('list windows stay open across Map, Set and cell operations but not across a growth', { timeout: 600000 }, t => run(t, `
 	function counted(n: i32, rounds: i32): i32 {
@@ -323,7 +330,8 @@ test('list windows stay open across Map, Set and cell operations but not across 
 		console.log(n, counted(n, 3), held(n), grown(n), captured(n), appended(n));
 `, ir => {
 	const windows = count(ir, /^byte_resolve_\d+:/gm);
-	assert.equal(windows, 10);
+	// Two of them belong to the loop of captured, which contains the body of add.
+	assert.equal(windows, 12);
 }));
 
 test('the length of a list of records is kept until the list can change', { timeout: 600000 }, t => run(t, `
