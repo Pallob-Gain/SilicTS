@@ -204,11 +204,11 @@ fn a_repeated_cycle_through_any_kind_of_edge_keeps_the_collector() {
         let report = package(code.clone(), true).collector_report();
         assert!(!report.reasons.is_empty(), "{name}");
         assert!(report.reasons.iter().all(|reason| reason.ends_with("in a repeated cycle")), "{name}: {:?}", report.reasons);
-        // The same cycle made once can stay until the mount ends, unless it
-        // owns an array that the runtime fills with any number of elements.
+        // The same cycle made once can stay until the mount ends, unless one
+        // operation can put any number of elements or keys into its objects.
         let report = package(code.clone(), false).collector_report();
         let filled = ["slice", "concat", "flattened", "all", "all settled", "any", "rest array", "cursor result",
-            "spread method", "spread call"];
+            "spread method", "spread call", "assign"];
         if filled.contains(&name) {
             assert!(report.reasons.iter().all(|reason| reason.ends_with("whose contents have no size limit")), "{name}");
         }
@@ -290,6 +290,8 @@ fn a_site_runs_once_only_if_nothing_can_start_it_again() {
 fn a_cycle_made_once_can_keep_only_a_small_fixed_amount() {
     // After the constants of the package and two lengths.
     const KEYS: usize = CHILD + 3;
+    const LENGTH: usize = KEYS + 23;
+    const FOUR: usize = LENGTH + 1;
     // r0 is an object that owns itself, r1 an array and r2 a map. Both belong
     // to r0. The loop then changes what r0 owns for ever.
     let report = |before: &[Instruction], turn: &[Instruction]| {
@@ -305,6 +307,7 @@ fn a_cycle_made_once_can_keep_only_a_small_fixed_amount() {
         p.constants.extend([8192.0, 8193.0].map(Value::Number));
         p.constants.extend((0..20).map(|key| Value::String(format!("k{key}").into())));
         p.constants.extend([SMALL_TEXT, SMALL_TEXT + 1, TINY_TEXT].map(|length| Value::String("x".repeat(length).into())));
+        p.constants.extend([Value::String("length".into()), Value::Number(4.0)]);
         p.states.push(State { name: "long".into(), initial: Value::String("x".repeat(SMALL_TEXT + 1).into()) });
         p.collector_report()
     };
@@ -327,6 +330,7 @@ fn a_cycle_made_once_can_keep_only_a_small_fixed_amount() {
         ("a buffer of a constant length", join(&[&bytes(CHILD + 1), &set(1, 7)]), 0, 1),
         ("a closure over text", join(&[&[text, op(36, 7, CALLBACK, window(7, 1))], &set(1, 7)]), 1, 1),
         ("the first object again", set(1, 0).to_vec(), 0, 0),
+        ("the elements of a list", join(&[&[op(3, 8, 1, 0), op(0, 9, ONE, 0), op(55, 7, 173, window(8, 2))], &set(1, 7)]), 1, 0),
     ];
     for (name, turn, objects, texts) in fixed {
         let report = report(&[], &turn);
@@ -350,6 +354,9 @@ fn a_cycle_made_once_can_keep_only_a_small_fixed_amount() {
         ("a buffer of any length", join(&[&[op(0, 8, ONE, 0), op(3, 9, 10, 0), op(54, 7, 2, window(8, 4))], &set(1, 7)])),
         ("decoded data", join(&[&[op(55, 7, 129, window(10, 1))], &set(1, 7)])),
         ("a list of numbers", join(&[&[op(55, 7, 212, 0)], &set(1, 7)])),
+        ("the plan of a replacement", join(&[&[op(55, 7, 204, window(10, 2))], &set(1, 7)])),
+        ("the keys of a loop", join(&[&[op(3, 8, 0, 0), op(0, 9, FOUR, 0), op(55, 7, 173, window(8, 2))], &set(1, 7)])),
+        ("a loop of any kind", join(&[&[op(3, 8, 0, 0), op(3, 9, 10, 0), op(55, 7, 173, window(8, 2))], &set(1, 7)])),
         ("private brands", join(&[&object(4), &[op(3, 3, 0, 0), op(0, 5, ONE, 0), op(55, 6, 30, window(3, 3))]])),
         ("a key of any text", vec![number, op(3, 3, 0, 0), op(3, 4, 10, 0), op(3, 5, 7, 0), op(55, 6, 2, window(3, 3))]),
         ("a slice", join(&[&[op(3, 3, 1, 0), op(0, 4, ONE, 0), op(0, 5, ONE, 0), op(55, 7, 10, window(3, 3))], &set(1, 7)])),
@@ -360,6 +367,23 @@ fn a_cycle_made_once_can_keep_only_a_small_fixed_amount() {
         let report = report(&[], &turn);
         assert_eq!((report.reasons.len(), report.kept), (1, Kept::default()), "{name}: {:?}", report.reasons);
         assert!(report.reasons[0].ends_with("whose contents have no size limit"), "{name}: {:?}", report.reasons);
+    }
+    // One instruction can also add any number of elements. It counts as
+    // unlimited where it runs once.
+    let store = |key, value| vec![op(0, 7, ONE, 0), op(3, 3, 1, 0), key, value, op(55, 6, 2, window(3, 3))];
+    let literal = |register, constant| op(0, register, constant, 0);
+    for (name, code) in [
+        ("a length", store(literal(4, LENGTH), literal(5, CHILD + 1))),
+        ("a length of any kind", store(literal(4, LENGTH), op(3, 5, 10, 0))),
+        ("a far index", store(literal(4, CHILD + 1), literal(5, ONE))),
+        ("a key of any kind", store(op(3, 4, 10, 0), literal(5, ONE))),
+        ("a copied length", join(&[&object(8), &[op(3, 3, 8, 0), literal(4, LENGTH), literal(5, CHILD + 1), op(55, 6, 2, window(3, 3)),
+            op(3, 3, 1, 0), op(3, 4, 8, 0), op(55, 6, 17, window(3, 2))]])),
+        ("the indices of a text", vec![op(3, 3, 0, 0), literal(4, KEYS + 22), op(55, 6, 17, window(3, 2))]),
+        ("a joined list", join(&[&[op(55, 3, 5, 0), literal(4, ONE), op(55, 7, 16, window(3, 2))], &set(1, 7)])),
+    ] {
+        let reasons = report(&code, &[]).reasons;
+        assert!(reasons.len() == 1 && reasons[0].ends_with("whose contents have no size limit"), "{name}: {reasons:?}");
     }
     // Each named field keeps one object or text.
     let fill = |count: usize, value: &[Instruction]| report(&[], &(1..=count).flat_map(|key| join(&[value, &set(key, 7)])).collect::<Vec<_>>());
@@ -586,11 +610,14 @@ fn trace(native: &mut crate::NativeState, code: &[Instruction], constants: &[Val
 }
 
 #[test]
-fn every_value_operation_stores_and_returns_only_what_the_proof_expects() {
+fn every_value_operation_stores_returns_and_adds_only_what_the_proof_expects() {
     const ZERO: usize = 6;
     const SYMBOL: usize = 7;
     const LONG: usize = 8;
     const UNDEFINED: usize = 9;
+    const FAR: usize = 10;
+    const LENGTH: usize = 11;
+    const TINY: usize = 12;
     const RESULT: usize = 63;
     // Each operand owns the object in the register after it.
     let operand = |kind: usize, r: usize| {
@@ -615,6 +642,9 @@ fn every_value_operation_stores_and_returns_only_what_the_proof_expects() {
             14 => vec![inner, op(44, r, r + 1, 0)],
             15 => vec![inner, closure, op(3, r + 4, r, 0), op(55, r, 0, window(60, 1)), op(3, r + 2, r, 0),
                 op(0, r + 3, X, 0), op(0, r + 5, UNDEFINED, 0), op(55, 61, 20, window(r + 2, 4))],
+            // Operands that can make a list long.
+            16..=18 => vec![op(0, r, [FAR, LENGTH, TINY][kind - 16], 0)],
+            19 => property(LENGTH, 2),
             _ => return None,
         })
     };
@@ -626,9 +656,11 @@ fn every_value_operation_stores_and_returns_only_what_the_proof_expects() {
         for count in (0..=6).filter(|count| crate::valid_value_operation(selector, *count)) {
             let all = kinds.pow(count as u32);
             let mut runtime = Runtime::new(package(vec![op(16, 0, 0, 0)], false), 0).unwrap();
-            for sample in 0..all.min(300) {
+            // An assignment stores under any key, so try every group of operands.
+            let samples = if selector == 2 { 8000 } else { 300 };
+            for sample in 0..all.min(samples) {
                 let mut choice = sample;
-                if all > 300 {
+                if all > samples {
                     seed ^= seed << 13;
                     seed ^= seed >> 7;
                     seed ^= seed << 17;
@@ -639,7 +671,8 @@ fn every_value_operation_stores_and_returns_only_what_the_proof_expects() {
                 code.extend((0..count).map(|at| op(3, 50 + at, 1 + at * 6, 0)));
                 code.push(op(55, RESULT, selector, if count == 0 { 0 } else { window(50, count) }));
                 let mut p = package(vec![op(16, 0, 0, 0)], true);
-                p.constants.extend([Value::Number(0.0), Value::Symbol(1), Value::String("long ".repeat(50).into()), Value::Undefined]);
+                p.constants.extend([Value::Number(0.0), Value::Symbol(1), Value::String("long ".repeat(50).into()), Value::Undefined,
+                    Value::Number(40.0), Value::String("length".into()), Value::String("tiny".into())]);
                 let Some((registers, created, live)) = trace(&mut runtime.native, &code, &p.constants) else { continue };
                 executed.insert(selector);
                 code.push(op(16, RESULT, 0, 0));
@@ -660,7 +693,23 @@ fn every_value_operation_stores_and_returns_only_what_the_proof_expects() {
                 }
                 for owner in &live {
                     let pc = created[&owner.key()];
-                    let owned: BTreeSet<_> = (SHARED..proof.nodes.len()).filter(|node| proof.nodes[*node].0.1 == pc)
+                    let nodes = || (SHARED..proof.nodes.len()).filter(|node| proof.nodes[*node].0.1 == pc);
+                    let entries = match owner {
+                        Live::Object(object) => {
+                            let object = object.borrow();
+                            object.properties.iter().count() + object.symbols.as_ref().map_or(0, |symbols| symbols.len())
+                        }
+                        Live::Array(array) => array.borrow().items.len(),
+                        Live::Table(table) => table.borrow().rows().count(),
+                        _ => 0,
+                    };
+                    let counted: usize = nodes().map(|node| {
+                        let slots: BTreeSet<_> = proof.fields[node].iter().filter(|(slot, _)| !unnamed(*slot)
+                            && matches!(slot.0, Place::Field | Place::Getter | Place::Setter)).map(|(slot, _)| slot.1).collect();
+                        slots.len() + proof.entries_at.get(&node).map_or(0, BTreeSet::len)
+                    }).sum();
+                    check(entries <= counted || nodes().any(|node| proof.open.contains(&node)), "adds entries");
+                    let owned: BTreeSet<_> = nodes()
                         .flat_map(|node| &proof.fields[node]).flat_map(|(_, field)| sites(&proof.sets[*field])).collect();
                     let _ = owner.visit(|node| {
                         let part = matches!((owner, &node), (Live::Array(_), Live::Object(_))) && created[&node.key()] == pc;

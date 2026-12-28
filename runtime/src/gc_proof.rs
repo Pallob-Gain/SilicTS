@@ -204,6 +204,8 @@ enum Effect {
     Copy { to: Var, from: Var },
     Load { to: Var, owner: Var, place: Place, name: Name },
     Store { owner: Var, place: Place, name: Name, value: Var, fresh: bool },
+    /// Give an array any length, or an iterator any number of keys.
+    Resize { owner: Var },
     /// Add any number of elements to a sequence that nothing owns yet.
     Fill { to: Var, from: Var },
     /// Copy all fields, or all elements, of one object into another.
@@ -856,6 +858,13 @@ impl<'a> Proof<'a> {
                     self.link(node, slot, &value, fresh);
                 }
             }
+            // The store of an ordinary property, such as list.length = 60000 or
+            // list[60000] = 1, fills an array up to that place.
+            Effect::Resize { owner } => {
+                for node in self.only(&self.sets[owner], |kind| matches!(kind, Kind::Array | Kind::Iterator)).iter() {
+                    self.changed |= self.open.insert(node);
+                }
+            }
             Effect::Fill { to, from } => {
                 let value = self.sets[from].clone();
                 for node in self.sets[to].clone().iter() {
@@ -863,15 +872,12 @@ impl<'a> Proof<'a> {
                 }
             }
             Effect::Merge { to, from, fresh } => {
+                // The source can have any number of elements. A text brings
+                // its indices, and no node stands for a short text.
+                for node in self.owners(to, Place::Field).iter() {
+                    self.changed |= self.open.insert(node);
+                }
                 for source in self.sets[from].clone().iter() {
-                    // The indices of a sequence and computed keys are copied.
-                    if self.nodes[source].1 != Kind::Object || self.open.contains(&source)
-                        || self.entries_at.contains_key(&source)
-                    {
-                        for node in self.owners(to, Place::Field).iter() {
-                            self.changed |= self.open.insert(node);
-                        }
-                    }
                     for (slot, field) in self.fields[source].clone() {
                         if slot.0 != Place::Field { continue; }
                         let value = self.sets[field].clone();
@@ -882,6 +888,9 @@ impl<'a> Proof<'a> {
                 }
             }
             Effect::Concat { to, from } => {
+                for node in self.sets[to].clone().iter() {
+                    self.changed |= self.open.insert(node);
+                }
                 for source in self.sets[from].clone().iter() {
                     let mut value = Set::default();
                     if matches!(self.nodes[source].1, Kind::Array | Kind::Tree) {
@@ -1923,6 +1932,7 @@ impl<'p, 'a> Builder<'p, 'a> {
                 }
             }
             2 => {
+                self.effect(Effect::Resize { owner: values[0] });
                 self.store(values[0], Field, Name::Var(values[1]), values[2], false);
                 self.alias(a, to, values[2]);
             }
@@ -1930,16 +1940,16 @@ impl<'p, 'a> Builder<'p, 'a> {
             3 | 12 | 13 | 23 | 25 | 28 | 29 | 32 | 33 | 35 | 37..=44 | 46..=48 | 64 | 69..=72 | 96..=115
             | 130 | 134..=139 | 163..=166 | 169..=172 | 175..=177 | 193 | 201 | 211 | 213 | 215 | 218
             | 220 | 221 | 225..=236 => self.leaf(a, NONE),
-            // Text, errors, keys, expressions and replacement plans.
-            14 | 34 | 36 | 65..=68 | 73..=75 | 77..=79 | 128 | 133 | 192 | 202 | 204 | 206 | 207
+            // Text, errors, keys and expressions.
+            14 | 34 | 36 | 65..=68 | 73..=75 | 77..=79 | 128 | 133 | 192 | 202 | 206 | 207
             | 222 | 224 | 237 => self.leaf(a, TEXT),
             // A loose comparison converts only some operands to text.
             131 => {
                 self.copy(to, values[0]);
                 self.copy(to, TEXT);
             }
-            // Lists of numbers.
-            212 | 219 => self.leaf(a, BYTES),
+            // Lists of numbers, and the plan of a replacement with every match.
+            204 | 212 | 219 => self.leaf(a, BYTES),
             // Fresh arrays of text, symbols or numbers.
             4 | 76 | 194..=196 | 200 | 203 | 205 | 223 => {
                 array(self);
@@ -2008,7 +2018,13 @@ impl<'p, 'a> Builder<'p, 'a> {
                 if selector == 162 { self.put(values[0], (Value, ANY), values[2], false); }
                 self.alias(a, to, values[0]);
             }
-            173 => self.effect(Effect::Iterator { to, from: values[0] }),
+            173 => {
+                self.effect(Effect::Iterator { to, from: values[0] });
+                // A loop over the keys copies all of them.
+                if !matches!(self.number(base + 1), Some(mode) if mode != 4.0) {
+                    self.effect(Effect::Resize { owner: to });
+                }
+            }
             174 | 214 | 216 | 217 => self.effect(Effect::Step {
                 to, iterator: values[0], entries: matches!(selector, 174 | 214), record: selector == 174,
             }),
@@ -2026,7 +2042,7 @@ impl Effect {
         if open.is_empty() && !matches!(self, Self::New { .. }) { return false; }
         let mut used = self.clone();
         let mut receiver = NONE;
-        if let Self::Store { owner, .. } | Self::Merge { to: owner, .. } | Self::Fill { to: owner, .. } = &mut used {
+        if let Self::Store { owner, .. } | Self::Resize { owner } | Self::Merge { to: owner, .. } | Self::Fill { to: owner, .. } = &mut used {
             receiver = std::mem::replace(owner, NONE);
         }
         let seen = std::cell::RefCell::new(Vec::new());
@@ -2042,7 +2058,7 @@ impl Effect {
         let name = |name: &mut Name| if let Name::Var(var) = name { *var = resolve(*var); };
         let mut vars: Vec<&mut Var> = Vec::new();
         match self {
-            Self::New { to, .. } | Self::NativePromise { to } => vars.push(to),
+            Self::New { to, .. } | Self::NativePromise { to } | Self::Resize { owner: to } => vars.push(to),
             Self::Copy { to, from } | Self::Merge { to, from, .. } | Self::Fill { to, from } | Self::Concat { to, from }
             | Self::Iterator { to, from } | Self::Await { to, from } => vars.extend([to, from]),
             Self::Load { to, owner, name: key, .. } | Self::Method { to, owner, name: key, .. } => {

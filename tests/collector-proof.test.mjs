@@ -203,6 +203,28 @@ for (let turn = 0; turn < 3; turn++) console.log(table(1000));`);
 	assert.deepEqual(interpret(file), ['7', '1000', '1000', '1000']);
 });
 
+test('a store that can resize a list leaves a cycle without a fixed size', t => {
+	const compile = workspace(t);
+	const node = 'class Node { data: i32[] = [1, 2, 3]; next: Node | null = null; }\nfunction ring(): Node { const node = new Node(); node.next = node; return node; }';
+	// Twelve such calls would keep 240,000 elements.
+	assert.throws(() => compile('grow', `${node}
+function resize(data: i32[], key: 0 | 'length') { data[key] = 20000; }
+const node = ring(); resize(node.data, 'length'); console.log(node.data.length);`), /This key can be 'length', and an array length may only shrink/);
+	// These stores name the length as an ordinary property. The proof does not read the value.
+	for (const [name, declarations, store] of [['union', 'interface Bag { length: i32 }\nfunction clear(x: i32[] | Bag) { x.length = 0; }', 'clear(node.data);'],
+		['assign', '', 'Object.assign(node.data, { length: 0 });']]) {
+		const { file, policy } = compile(name, `${node}\n${declarations}\nconst node = ring(); ${store} console.log(node.data.length);`);
+		assert.equal(policy, 'retained', name);
+		assert.deepEqual(interpret(file), ['0']);
+	}
+	// The store of a list only shrinks it, or adds one element at its end.
+	const { file, policy } = compile('shrink', `${node}
+function clear(data: i32[], key: i32 | 'length') { data[key] = 0; }
+const node = ring(); clear(node.data, 'length'); console.log(node.data.length);`);
+	assert.equal(policy, 'omitted-acyclic-v1');
+	assert.deepEqual(interpret(file), ['0']);
+});
+
 test('the description names the store that repeats a cycle', t => {
 	const compile = workspace(t);
 	const describe = source => JSON.parse(run(join(tools, 'uvm-aot' + suffix), [compile('explain', source).file, '--describe-collector']));

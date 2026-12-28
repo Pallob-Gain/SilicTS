@@ -64,9 +64,15 @@ The host derives the size from the same graph:
   capture.
 - An array, Map, Set or object with computed keys has a fixed size only if each
   instruction that adds an entry runs once. This includes arrays of numbers.
-- A chain of any length, an array that the runtime fills (such as `slice`, a
-  rest parameter or `Promise.all`), decoded data and a buffer without a small
-  constant length have no fixed size.
+- One instruction can also add many elements. The store of an ordinary property
+  gives an array any length, as `x.length = 0` could for an `x` that is a list
+  or a record. The proof does not read the length, so such an array has no fixed
+  size. An ordinary store `list[i] = v` adds at most one element.
+- A chain of any length, an array that the runtime fills (such as `slice`,
+  `concat`, a rest parameter or `Promise.all`), an object that receives all
+  fields of another one, a loop over the keys of an object, the plan of a text
+  replacement, decoded data and a buffer without a small constant length have no
+  fixed size.
 
 A tree whose children name their root keeps the collector for this reason,
 even if the program builds it only once.

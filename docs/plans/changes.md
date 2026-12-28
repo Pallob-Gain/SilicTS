@@ -1587,6 +1587,10 @@ general form.
   violation", for example `data[key] + 1` and `data[key]--`. The key now selects between the
   two list operations (`mixedReference` in `compiler/sequence-at.mjs`). `x.length--` for a
   list or a record now gives the error of `x.length` instead of stopping the program.
+- In `runtime/src/gc_proof.rs` an ordinary property store leaves an array without a fixed
+  size (`Effect::Resize`). The same holds for a copy of all fields, a joined list, the keys of
+  a `for-in` loop and the plan of a text replacement. The collector decision of the 29
+  examples that were compared did not change.
 
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
