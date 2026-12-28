@@ -1567,6 +1567,9 @@ five points were correct. The first three were already in the version of 2026-12
   form was expanded. It is expanded as well now. A handler of its own rejects and waits,
   in front of the handler around the call or behind the function. So a loop holds the
   same operations as in the ordinary form, also for a body with a `throw`.
+- The result of an expanded `try` block passed one more managed copy than outside of
+  the block, and a new record passed one more than a text. `forwardOperands` in
+  `compiler/scalar-copies.mjs` follows the jump over the handlers and knows records.
 
 **Checks.** The full test run of the last commit is still open.
 

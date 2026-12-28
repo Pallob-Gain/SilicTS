@@ -1,7 +1,7 @@
 // SilicTS local scalar copies. Project license not selected.
 import { OP, REP, writes } from './opcodes.mjs';
 import { VALUE } from './library.mjs';
-import { unaryMachineOp } from './numeric-bytecode.mjs';
+import { RECORD_REP, unaryMachineOp } from './numeric-bytecode.mjs';
 
 // Run on typed virtual registers, before slot reuse. A promoted constructor
 // can have a snapshot per argument, per field and per read. Replace only
@@ -59,6 +59,7 @@ const OPERANDS = new Set([OP.MOVE, OP.ADD, OP.EQ, OP.TEXT, OP.CELL_SET, OP.TAG_T
 	OP.FIELD_GET, OP.FIELD_SET, OP.SEQ_GET, OP.SEQ_SET, OP.SEQ_AT, OP.SEQ_OP]);
 const readsOperand = ([op, , selector, last]) => op === OP.VALUE_OP ? selector === VALUE.TRUTHY || selector === VALUE.NULLISH : OPERANDS.has(op) && !(op === OP.MOVE && last);
 const SUSPENDS = new Set([OP.AWAIT, OP.GENERATOR_START, OP.GENERATOR_YIELD]);
+const LEAVES = new Set([OP.JUMP, OP.RETURN, OP.THROW, OP.PANIC]);
 const FORWARD_LIMIT = 48;
 
 // A managed value copied only for one later operand costs a retain and a
@@ -66,28 +67,46 @@ const FORWARD_LIMIT = 48;
 // instead when it still holds the same value: one definition and one use of
 // the copy, no other entry between them and no write to the source. An
 // argument slot stays separate, since a callee or a closure can own it.
+// The way from the end of a `try` block over its handlers has no other entry.
+// Copies at its end move in front of the jump, next to the source.
 export function forwardOperands(compiler, fn, reps, info, boundary, reads, rename) {
 	const code = fn.instructions;
 	if (fn.fixedRegisters || !code.some(([op]) => op === OP.MOVE)) return false;
 	const handlers = info.handlers.get(fn.id) ?? [];
 	const arity = info.arity.get(fn.id) ?? 0;
 	const defs = new Uint32Array(fn.registers), uses = new Uint32Array(fn.registers);
-	const split = new Set();
+	const split = new Set(), jumps = new Uint32Array(code.length + 1);
 	for (const h of handlers) {
 		split.add(h.end); split.add(h.catchPC);
+		jumps[h.catchPC]++;
 		defs[h.catchRegister]++;
 	}
 	for (const ins of code) {
-		if (ins[0] === OP.JUMP || ins[0] === OP.JUMP_FALSE) split.add(ins[3]);
+		if (ins[0] === OP.JUMP || ins[0] === OP.JUMP_FALSE) { split.add(ins[3]); jumps[ins[3]]++; }
 		for (const r of reads(ins)) uses[r]++;
 		for (const r of writes(ins)) defs[r]++;
 	}
 	const map = Array.from({ length: fn.registers }, (_, r) => r);
 	const remove = new Set();
-	for (const [pc, [op, copy, source, transfer]] of code.entries()) {
-		if (op !== OP.MOVE || transfer || copy === source || copy < arity || defs[copy] !== 1 || uses[copy] !== 1 ||
-			reps[copy] !== reps[source] || reps[copy] !== REP.STRING && reps[copy] !== REP.DYN) continue;
-		for (let at = pc + 1; at < code.length && at <= pc + FORWARD_LIMIT && !split.has(at); at++) {
+	for (let pc = 0; pc < code.length; pc++) {
+		const [op, copy, source, transfer] = code[pc];
+		if (op !== OP.MOVE || remove.has(pc) || transfer || copy === source || copy < arity || defs[copy] !== 1 || uses[copy] !== 1 ||
+			reps[copy] !== reps[source] || reps[copy] !== REP.STRING && reps[copy] !== REP.DYN && reps[copy] < RECORD_REP) continue;
+		for (let at = pc + 1, left = FORWARD_LIMIT; at < code.length && left > 0 && !split.has(at); at++, left--) {
+			if (code[at][0] === OP.JUMP) {
+				let to = code[at][3];
+				if (to <= at || jumps[to] !== 1 || !LEAVES.has(code[to - 1][0])) break;
+				while (remove.has(to) && !split.has(to + 1)) to++;
+				const [next, target, value, moves] = code[to];
+				if (at === pc + 1 && next === OP.MOVE && value === copy && target !== source && !moves && !remove.has(to)) {
+					code[pc][1] = target;
+					// The new copy can have a single use as well.
+					remove.add(to);
+					pc--;
+					break;
+				}
+				at = to;
+			}
 			const ins = code[at];
 			if (reads(ins).includes(copy)) {
 				if (!readsOperand(ins)) break;

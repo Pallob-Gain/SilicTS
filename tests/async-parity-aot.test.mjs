@@ -1,5 +1,9 @@
 // SilicTS equal results and equal native code of ordinary and async functions. Project license not selected.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { cases, finish, paritySource, protect } from './async-parity-fixtures.mjs';
@@ -15,8 +19,8 @@ const values = { mapParameter: 25728, textParameter: 1031, recordParameter: 860,
 const expected = [...Object.keys(cases).map(name => `${name} ${values[name]}`), 'done'];
 
 /** The runtime helpers that each function calls, by function name. */
-function helpers(source, ir) {
-	const { sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts' }), result = new Map(), functions = nativeFunctions(ir);
+function helpers(source, ir, options) {
+	const { sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts', ...options }), result = new Map(), functions = nativeFunctions(ir);
 	for (const { id, name } of sourceMap.functions) {
 		const body = functions.get(id), calls = new Map();
 		if (!body) continue;
@@ -34,6 +38,13 @@ function helpers(source, ir) {
 
 // Each handler takes the error, releases what the function still held and passes the error on.
 const HANDLER = /^(catch|const|throw\w*|return\w*|enter\w*|release\w*|account)$/;
+function sameHelpers(plain, guarded, names) {
+	for (const name of names) {
+		const before = plain.get(name), after = guarded.get(name), more = [];
+		for (const [helper, count] of after) if (!HANDLER.test(helper) && count > (before.get(helper) ?? 0) + (helper === 'move' ? after.get('catch') ?? 0 : 0)) more.push(`${helper} ${before.get(helper) ?? 0} > ${count}`);
+		assert.deepEqual(more, [], name);
+	}
+}
 for (const [title, form] of [['ordinary functions', 'plain'], ['async functions that never wait', 'async'], ['async functions that wait first', 'waits']]) {
 	let plain;
 	test(`${title} give the values of Node`, { timeout: 420000 }, t =>
@@ -41,13 +52,29 @@ for (const [title, form] of [['ordinary functions', 'plain'], ['async functions 
 	for (const [block, guard] of [['try blocks', protect], ['try blocks with a finally block', finish]]) test(`${title} give the same values in ${block} and call the same helpers`, { timeout: 420000 }, t => {
 		const source = guard(paritySource(form));
 		return compareTyped(t, source, expected, ir => {
-			const guarded = helpers(source, ir);
-			for (const name of Object.keys(cases).flatMap(name => [name, ...cases[name].also ?? []])) {
-				const before = plain.get(name), after = guarded.get(name), more = [];
-				for (const [helper, count] of after) if (!HANDLER.test(helper) && count > (before.get(helper) ?? 0) + (helper === 'move' ? after.get('catch') ?? 0 : 0)) more.push(`${helper} ${before.get(helper) ?? 0} > ${count}`);
-				assert.deepEqual(more, [], name);
-			}
+			// The helpers of `also` can be part of their callers here.
+			sameHelpers(plain, helpers(source, ir), Object.keys(cases));
 		});
+	});
+	// Each function then has its own code.
+	test(`${title} call the same helpers in try blocks with all calls`, { timeout: 420000 }, async t => {
+		const options = { expandCalls: false }, emitter = resolve(process.env.CARGO_TARGET_DIR || 'target', 'release', 'uvm-aot' + (process.platform === 'win32' ? '.exe' : ''));
+		if (!existsSync(emitter)) {
+			assert.notEqual(process.env.UVM_REQUIRE_LLVM, '1', `missing ${emitter}`);
+			return t.skip('uvm-aot is not built');
+		}
+		await mkdir('out', { recursive: true });
+		const dir = await mkdtemp(resolve('out', 'async-parity-')), file = name => join(dir, name);
+		t.after(() => rm(dir, { recursive: true, force: true }));
+		const compiled = async source => {
+			await writeFile(file('app.uvm'), compileSourceArtifact(source, { fileName: 'fixture.ts', ...options }).binary);
+			const run = spawnSync(emitter, [file('app.uvm'), '--emit-host', file('app.rs'), '--emit-llvm', file('app.ll'), '--emit-layout', file('app.h'),
+				'--fixed-shape', '--target-triple', 'x86_64-unknown-linux-gnu'], { encoding: 'utf8', windowsHide: true, timeout: 180000 });
+			assert.equal(run.status, 0, run.stderr);
+			return helpers(source, await readFile(file('app.ll'), 'utf8'), options);
+		};
+		const own = await compiled(paritySource(form)), names = Object.keys(cases).flatMap(name => [name, ...cases[name].also ?? []]);
+		for (const guard of [protect, finish]) sameHelpers(own, await compiled(guard(paritySource(form))), names);
 	});
 }
 
