@@ -19,9 +19,9 @@ for (const [name, source] of previewSdk().files) {
 	fs.mkdirSync(path.dirname(file), { recursive: true });
 	fs.writeFileSync(file, source);
 }
-function compile(source, fileName = path.join(root, 'main.ts')) {
+function compile(source, fileName = path.join(root, 'main.ts'), options = {}) {
 	const { binary, sourceMap } = compileSourceArtifact(source, {
-		fileName, sdkDirectory, target: 'desktop', numerics: 'machine', packageVersion: 40,
+		fileName, sdkDirectory, target: 'desktop', numerics: 'machine', packageVersion: 40, ...options,
 	});
 	assert.equal(binary.toString('ascii', 0, 4), 'UVMe');
 	assert.equal(binary.readUInt16LE(4), 40);
@@ -359,7 +359,7 @@ test('loop bounds require a scalar check and other inputs narrow only with a clo
 		const { parameters, code } = compile(
 			'function count(n:f64, logged:f64) { let a:f64=0; for(let i:f64=0; i<n; i++) a+=i; console.log(logged); return a; }' +
 			'function run() { const rows:f64[][]=' + rows + '; ' + before +
-			' for(const [n] of rows) console.log(count(n,n)); } run();')('count');
+			' for(const [n] of rows) console.log(count(n,n)); } run();', undefined, { expandCalls: false })('count');
 		assert.deepEqual(parameters, [REP.DYN, REP.DYN]);
 		const checks = code.filter(ins => ins.op === OP.UNBOX);
 		for (const [pc, ins] of checks.entries()) {

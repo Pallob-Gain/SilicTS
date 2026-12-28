@@ -8,7 +8,7 @@ const plain = ir => (ir.match(/%object_\d+ = call ptr @uvm_aot_alloc_scalar\(ptr
 const paged = ir => (ir.match(/%object_\d+ = call ptr @uvm_aot_alloc_scalar\(ptr %ctx, i32 (?:6553[6-9]|655[4-9]\d|65[6-9]\d\d),/g) ?? []).length;
 
 test('records pushed onto an array ask for a page and a local record does not', { timeout: 300000 }, async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 class Point { x: int; y: int; constructor(x: int, y: int) { this.x = x; this.y = y; } }
 class Tint { r: f32; on: boolean; constructor(r: f32, on: boolean) { this.r = r; this.on = on; } }
 function make(x: int): Point { const made = new Point(x, 6); if (x > 100) made.y += x; return made; }
@@ -28,7 +28,7 @@ function run(count: int): void {
 }
 run(40);
 run(9);
-`, ['40 40 782340 273 135 141 6 77', '9 9 36108 9 104 110 6 77'], ir => {
+` }, ['40 40 782340 273 135 141 6 77', '9 9 36108 9 104 110 6 77'], ir => {
 		assert.equal(paged(ir), 2, 'both pushed records');
 		assert.equal(plain(ir), 1, 'the returned record');
 	});
