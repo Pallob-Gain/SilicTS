@@ -8,6 +8,7 @@ import { compileSourceArtifact } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { root } from './thread-fixtures.mjs';
+import { nativeFunctions } from './native-ir.mjs';
 
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
@@ -58,11 +59,11 @@ test('equality of array elements matches the interpreter for every pair of kinds
 	const output = join(directory, process.platform === 'win32' ? 'app.exe' : 'app.native');
 	const positions = [];
 	for (const [index, [left, right]] of [[1, 4], [9, 0], [0, 9]].entries()) {
-		const { binary, sourceMap } = compileSourceArtifact(source.replace('LEFT', left).replace('RIGHT', right), { fileName: 'equality.ts' });
+		const { binary, sourceMap } = compileSourceArtifact(source.replace('LEFT', left).replace('RIGHT', right), { fileName: 'equality.ts', expandCalls: false });
 		writeFileSync(input, binary);
 		const app = await buildAot({ input, output, emitIr, clang, fixedShape: true }, { build: index === 0, quiet: true });
 		const id = sourceMap.functions.find(fn => fn.name === 'same').id;
-		const native = readFileSync(emitIr, 'utf8').split(`define i32 @uvm_aot_fn_${id}(ptr %ctx)`)[1].split('\n}')[0];
+		const native = nativeFunctions(readFileSync(emitIr, 'utf8')).get(id);
 		assert.match(native, /@uvm_str_eq\(/);
 		const compiled = run(output, []);
 		assert.deepEqual(compiled, run(app.runtime, [input]));

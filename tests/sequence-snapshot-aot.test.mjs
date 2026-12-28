@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compareTyped } from './typed-executors.mjs';
+import { nativeFunctions } from './native-ir.mjs';
 
 test('private sequence lengths keep counters native and dense map uses one window gate', { timeout: 300000 }, async t => {
 	await compareTyped(t, `
@@ -46,7 +47,7 @@ console.log(snapshot(bytes), snapshot(bytes.subarray(0, 0)), adjusted(bytes, tru
 console.log(primitiveSnapshot(bytes), primitiveSnapshot(bytes.subarray(0, 0)));
 console.log(transform(), fromList(), empty());
 `, ['7 0 6 7', '7 0', '-6 10 0'], ir => {
-		const functions = ir.split(/define i32 @uvm_aot_fn_\d+\(/).slice(1).map(text => text.split('\n}')[0]);
+		const functions = [...nativeFunctions(ir).values()];
 		const views = functions.filter(f => f.includes('call ptr @uvm_aot_machine_view_window('));
 		assert.equal(views.length, 3);
 		const snapshots = views.filter(f => f.includes('%byte_inside_') && !/%byte_inside_\d+ = icmp ult/.test(f));

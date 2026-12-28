@@ -4,12 +4,13 @@ import test from 'node:test';
 import { gapReasons } from '../tools/firmware-gap-reasons.mjs';
 import { firmwareNativeAudit } from '../tools/firmware-native-audit.mjs';
 import { compareTyped } from './typed-executors.mjs';
+import { nativeFunctions } from './native-ir.mjs';
 
 // Every emitted body becomes one linked function that calls each of its
 // helpers once, so the report covers the real module without an image.
 function audit(ir) {
-	const bodies = [...ir.matchAll(/^; silicts-registers (\S*) [na.]*\n[^}]*?^define i32 @(uvm_aot_fn_\d+)\(ptr %ctx\)[^\n]*\n([\s\S]*?)^}/gm)];
-	assert.equal(bodies.length, (ir.match(/^define i32 @uvm_aot_fn_\d+\(/gm) ?? []).length, 'every body has register facts');
+	const bodies = [...ir.matchAll(/^; silicts-registers (\S*) [na.]*\n[^}]*?^define (?:internal )?i32 @(uvm_aot_fn_\d+(?:_body)?)\(ptr %ctx[^\n]*\n([\s\S]*?)^}/gm)];
+	assert.equal(bodies.length, nativeFunctions(ir).size, 'every body has register facts');
 	const helpers = [...new Set(bodies.flatMap(([, , , text]) => [...text.matchAll(/@(uvm_\w+)\(/g)].map(match => match[1])))]
 		.filter(name => !/^uvm_aot_(?:fn|scalar_\w+)_\d/.test(name));
 	const at = new Map(helpers.map((name, i) => [name, 0x42100000 + 16 * i])), hex = value => value.toString(16);

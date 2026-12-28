@@ -245,7 +245,8 @@ mod tests {
         assert!(merged("%settled_joined_return").unwrap().ends_with("%cost, 1\n  ret i32 0\n}\n"));
         assert!(merged("%total").is_err());
         // The value of a scalar kernel is no charge.
-        assert!(lower("  %value = shl i32 %total, 8\n  ret i32 %value").is_ok_and(|out| out.contains("ret i32 %value")));
+        let kernel = "define internal i32 @kernel(i32 %total) {\n  %value = shl i32 %total, 8\n  ret i32 %value\n}";
+        assert!(lower(kernel).is_ok_and(|out| out.contains("ret i32 %value")));
     }
 
     #[test]

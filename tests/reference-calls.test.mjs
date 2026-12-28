@@ -474,7 +474,7 @@ test('nested length calls select caller roots and leave effectful wrappers on re
 		assert.match(ir, /%joined_slot_call_\d+_0 = select i1 %joined_flag_call_\d+_0, i32 %terminal_owner_\d+, i32 1/);
 		assert.match(ir, /%wrapper_work_\d+ = add i32 %selector_work_\d+, %joined_cost_call_/);
 		assert.match(ir, /br i1 %length_retry_\d+, label %length_slow_\d+, label %length_done_/);
-		assert.match(ir, /length_slow_\d+:\r?\n  %prepare_\d+ = call i32 @uvm_aot_open_call/);
+		assert.match(ir, /length_slow_(\d+):\r?\n(?:  %argument_\1_[^\n]*\n)*  %prepare_\1 = call i32 @uvm_aot_open_call/);
 	});
 });
 
@@ -488,10 +488,11 @@ test('successive selectors keep physical roots through argument permutations and
 		assert.equal(chain.match(/%terminal_retry = icmp/g)?.length, 1);
 		assert.doesNotMatch(chain.split('terminal_done:')[1].split('joined_load:')[0], /@uvm_aot_(?:move|prepare_call|open_call)\(/);
 		// UVM40 f64 fields use the native binary64 value tag (11).
-		assert.match(chain, /%joined_scalar = call i32 @uvm_aot_return_scalar_counted\(ptr %ctx, i32 11, i64 %joined_bits,/);
-		for (const [kind,width] of [[1,8],[7,64],[9,32],[11,64],[12,8]]) {
-			const body = ir.split('define i32 @uvm_aot_fn_').find(fn => fn.includes('@uvm_aot_return_scalar_counted(ptr %ctx, i32 ' + kind + ','));
-			assert.ok(body?.includes('%joined_bits = load i' + width + ', ptr %joined_address'), 'native field kind ' + kind);
+		// A function that a direct call enters hands the bits to its caller.
+		assert.match(chain, /  store i64 %joined_bits, ptr %returned/);
+		// The two byte kinds, the two wide kinds and the f32 read their exact width.
+		for (const [width, readers] of [[8, 2], [64, 2], [32, 1]]) {
+			assert.equal(functions.filter(body => body.includes('%joined_bits = load i' + width + ', ptr %joined_address')).length, readers, 'i' + width);
 		}
 	});
 });
@@ -717,7 +718,7 @@ test('selector wrappers read fields on caller roots and leave noisy selectors al
 		assert.equal(ir.match(/call i32 @uvm_aot_try_field_call\(/g)?.length, 5);
 		assert.match(ir, /alias_(\d+)_\d+:\r?\n  br label %field_slow_\1\b/);
 		assert.match(ir, /br i1 %field_retry_\d+, label %field_slow_\d+, label %field_done_/);
-		assert.match(ir, /field_slow_\d+:\r?\n  %prepare_\d+ = call i32 @uvm_aot_open_call/);
+		assert.match(ir, /field_slow_(\d+):\r?\n(?:  %argument_\1_[^\n]*\n)*  %prepare_\1 = call i32 @uvm_aot_open_call/);
 	});
 });
 

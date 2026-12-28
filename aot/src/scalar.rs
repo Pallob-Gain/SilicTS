@@ -9835,7 +9835,7 @@ mod tests {
         assert!(analysis.buffer_reads[2]);
         assert!(analysis.dirty_at[2].contains(&2));
         let original = analysis.dirty_at.clone();
-        analysis.keep_native_locals(&p, f, None, &[]);
+        analysis.keep_native_locals(&program, f, None, &[]);
         assert_eq!(analysis.dirty_at, original);
 
         let mut program = guard_program(vec![

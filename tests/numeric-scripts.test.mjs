@@ -7,6 +7,7 @@ import test from 'node:test';
 import ts from 'typescript';
 import { compileSource } from '../compiler/index.mjs';
 import { compareTyped } from './typed-executors.mjs';
+import { nativeFunctions } from './native-ir.mjs';
 
 // JavaScript has one numeric type. The same module must give the same text
 // in Node, although every length, index and stored element is a machine
@@ -627,7 +628,7 @@ test('a JavaScript loop over bytes reads them with a native index', t => compare
 	source: "import { f } from './sum.js'; console.log(String(f(new Uint8Array([9, 250, 3]))));",
 	files: { 'sum.js': '/** @param {Uint8Array} b */ export function f(b) { let t = 0; for (let i = 0, n = b.length; i < n; i++) t = (t + b[i]) | 0; return t; }' },
 }, ['262'], ir => {
-	const [body] = ir.match(/^define i32 @uvm_aot_fn_1\([\s\S]*?^}/m);
+	const body = nativeFunctions(ir).get(1);
 	assert.match(body, /^strip_\d+:/m);
 	assert.doesNotMatch(body, /fcmp o?[lg][te] double/);
 }));

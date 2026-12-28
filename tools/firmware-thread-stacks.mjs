@@ -297,11 +297,13 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 		property_get_scalar: size('property_get') + Math.max(size('value_operation'), size('own_field'), size('commit_scalar') + assign),
 		property_set: size('property_set') + Math.max(size('value_operation'), size('store_own_field') + assign),
 		prepare_call: size('prepare_call') + size('push_frame') + Math.max(checks, size('enter_window')),
-		// The general form is only for the last level and a longer frame list.
-		open_call: size('open_call') + Math.max(size('admit_strings'), size('open') + size('grow'),
-			size('enter_opened_call') + Math.max(size('checkpoint'), finish),
-			size('open_checked_call') + Math.max(size('push_frame') + Math.max(checks, size('enter_window')), size('enter_opened_call'))),
-		close_call: size('close_call') + size('leave'),
+		// Longer storage, the text quota and a stop request are alternatives.
+		open_call: size('open_call') + Math.max(size('admit_strings'), size('leave_shared'),
+			size('reserve_frame') + size('reserve') + size('grow'), size('checkpoint'), finish),
+		own_arguments: size('own_arguments') + size('own_argument'),
+		close_call: size('close_call') + size('leave_call') + size('leave_shared'),
+		// The callee has left its frame before the caller stores the result.
+		close_value: size('close_value') + Math.max(size('leave_call') + size('leave_shared'), assign, publish),
 		finish_call: finish,
 		finish_call_discard: finish,
 		finish_call_scalar: size('finish_call_scalar') + finish,

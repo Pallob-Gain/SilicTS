@@ -7,6 +7,7 @@ import { VALUE } from '../compiler/library.mjs';
 import { instructionOffset } from './package-sections.mjs';
 import { callbackProgram, listProgram, nodeLogs, recordProgram } from './list-programs.mjs';
 import { compareTyped } from './typed-executors.mjs';
+import { nativeFunctions } from './native-ir.mjs';
 
 const fixture = `
 interface Point { x: f32; y: f32; }
@@ -329,7 +330,7 @@ test('element loops ask the runtime at most once per step', { timeout: 300_000 }
 	await compareTyped(t, native, nodeLogs(checked), ir => {
 		const body = name => {
 			const { id } = functions.find(f => f.name === name);
-			return ir.split(new RegExp(`^define [^\\n]*@uvm_aot_fn_${id}\\(`, 'm'))[1].split(/^}/m)[0];
+			return nativeFunctions(ir).get(id);
 		};
 		const calls = (name, helper) => body(name).split(` @uvm_aot_${helper}(`).length - 1;
 		// Windows serve the length, the three reads and the two writes of the sort.

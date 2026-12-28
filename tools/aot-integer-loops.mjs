@@ -402,6 +402,8 @@ export function validateIntegerLoopIr({ llvm, control, report }) {
 	for (const name of declarations(llvm))
 		if (!name.startsWith('llvm.') && !helpers.has(name) && !(name === GUARD_QUERY && queried))
 			throw new Error(`Integer loop versions declared a new helper ${name}`);
+	// A function that a direct call enters runs in its private body.
+	const running = id => controlDefs.has(`uvm_aot_fn_${id}_body`) ? `uvm_aot_fn_${id}_body` : `uvm_aot_fn_${id}`;
 	const outlined = new Map();
 	for (const [name, definition] of versionedDefs) {
 		if (controlDefs.has(name)) continue;
@@ -411,9 +413,9 @@ export function validateIntegerLoopIr({ llvm, control, report }) {
 			throw new Error(`Unexpected LLVM function ${name} in an integer loop build`);
 		if (!/\b(?:internal|private)\b/.test(definition.linkage)) throw new Error(`Integer loop version ${name} must not be exported`);
 		for (const [caller, other] of versionedDefs)
-			if (caller !== name && caller !== `uvm_aot_fn_${match[1]}` && other.text.includes(`@${name}`))
+			if (caller !== name && caller !== running(match[1]) && other.text.includes(`@${name}`))
 				throw new Error(`Integer loop version ${name} is used outside its registered body`);
-		if (!versionedDefs.get(`uvm_aot_fn_${match[1]}`)?.text.includes(`@${name}(`))
+		if (!versionedDefs.get(running(match[1]))?.text.includes(`@${name}(`))
 			throw new Error(`Integer loop version ${name} is not called from its registered body`);
 		outlined.set(name, Number(match[1]));
 	}
@@ -421,8 +423,8 @@ export function validateIntegerLoopIr({ llvm, control, report }) {
 	for (const [name, definition] of controlDefs) {
 		const current = versionedDefs.get(name);
 		if (!current) throw new Error(`Integer loop build is missing LLVM function ${name}`);
-		const id = Number(/^uvm_aot_fn_(\d+)$/.exec(name)?.[1] ?? -1);
-		const owner = versioned.get(id);
+		const id = Number(/^uvm_aot_fn_(\d+)(?:_body)?$/.exec(name)?.[1] ?? -1);
+		const owner = name === running(id) ? versioned.get(id) : undefined;
 		if (!owner) {
 			if (current.text !== definition.text) throw new Error(`LLVM function ${name} has no integer loop version but differs from its control`);
 			continue;

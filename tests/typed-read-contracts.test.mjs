@@ -10,14 +10,16 @@ import { REP } from '../compiler/types.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { instructionOffset, packageSections, patchInstruction } from './package-sections.mjs';
+import { nativeFunctions } from './native-ir.mjs';
 
 const source = `
 	interface Reading { readonly amount: f64; }
+	interface Named { readonly label: string; }
 	class Gauge {
 		get amount(): f64 { console.log('numeric getter'); return 7; }
 		get label(): string { console.log('text getter'); return 'ok'; }
 	}
-	function title(g: Gauge) { return g.label; }
+	function title(g: Named) { return g.label; }
 	function sumField(r: Reading) {
 		let sum: f64 = 0;
 		for (let i = 0; i < 2; i++) sum += r.amount;
@@ -105,7 +107,7 @@ const source = `
 		}
 		return count;
 	}
-	function lastRead(r: Gauge) {
+	function lastRead(r: Reading) {
 		let sum: f64 = 0;
 		for (let i = 0; i < 1; i++) sum += r.amount;
 		return sum;
@@ -136,8 +138,9 @@ const source = `
 	console.log(lastRead(gauge));
 `;
 
-function compile(packageVersion) {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'read-contracts.ts', packageVersion });
+// Most tests look at the call of a getter, so the calls stay.
+function compile(packageVersion, expandCalls = false) {
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'read-contracts.ts', packageVersion, expandCalls });
 	const id = name => sourceMap.functions.find(fn => fn.name === name).id;
 	const body = name => {
 		const start = instructionOffset(binary, id(name));
@@ -232,7 +235,7 @@ test('UVM40 checks required reads and checks nullable scalar defaults only on th
 	assert.ok(!mixed.some(i => i.op === OP.UNBOX));
 	// In a loop the body of the getter stands at each read. It counts once per
 	// read, and only the first result reaches the test.
-	const loop = body('mixedLoop'), counts = loop.filter(i => i.op === OP.FIELD_SET);
+	const loop = compile(40, true).body('mixedLoop'), counts = loop.filter(i => i.op === OP.FIELD_SET);
 	assert.equal(counts.length, 2);
 	assert.ok(!loop.some(i => i.op === OP.CALL));
 	const tests = loop.filter(i => i.op === OP.TAG_TEST), texts = loop.filter(i => i.op === OP.TEXT);
@@ -294,7 +297,7 @@ test('checked and native loops evaluate getters once and trap at the consuming U
 		assert.ok(!ir.includes(`@uvm_aot_fn_${id(name)}_strict(`), name + ' should have only one fixed body');
 	}
 	function fixedBody(name) {
-		const body = ir.split(`define i32 @uvm_aot_fn_${id(name)}(ptr %ctx)`)[1]?.split('\n}')[0];
+		const body = nativeFunctions(ir).get(id(name));
 		assert.ok(body, 'the fixed program contains ' + name);
 		return body;
 	}
@@ -322,9 +325,9 @@ test('checked and native loops evaluate getters once and trap at the consuming U
 		const producer = { nullableAt: 'sequence_read', nullableFlag: 'property_get_scalar' }[name] ?? 'finish_call_scalar';
 		assert.ok(body.includes(`@uvm_aot_${producer}(`), name);
 	}
-	for (const [name, calls] of [['readMixed', 2], ['mixedLoop', 0]]) {
+	for (const name of ['readMixed', 'mixedLoop']) {
 		const mixed = fixedBody(name);
-		assert.equal(mixed.split(`call i32 @uvm_aot_fn_${varyingGetter}(ptr %ctx)`).length - 1, calls, name);
+		assert.equal(mixed.split(`call i32 @uvm_aot_fn_${varyingGetter}_body(`).length - 1, 2, name);
 		assert.match(mixed, /call i32 @uvm_aot_add\(/, name);
 		// Only the counter of the expanded getter has a check, on its cold path.
 		assert.doesNotMatch(mixed, /(?<!%read_error_\d+ = )call i32 @uvm_aot_unbox\(/, name);

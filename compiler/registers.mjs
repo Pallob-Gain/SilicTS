@@ -33,7 +33,7 @@ import { cellView } from './cells.mjs';
 import { checkOperands } from './checked-operands.mjs';
 import { provenTypes } from './absent-operands.mjs';
 import { dropUnreadStarts } from './unread-starts.mjs';
-import { cleanupKey, functionKey, recordsInRegisters } from './crowded-records.mjs';
+import { cleanupKey, expansionKey, functionKey, recordsInRegisters } from './crowded-records.mjs';
 
 export const MAX_REGISTERS = 256;
 export const MAX_VIRTUAL_REGISTERS = 65535;
@@ -165,6 +165,16 @@ function intervals(code, registers, handlerAt) {
 		for (const register of writes(instruction)) touch(register, pc);
 	});
 	return { first, last };
+}
+
+/** How many registers of the code hold a value at the same time. The allocation needs about as many slots. */
+export function registerPeak(code, registers, handlers) {
+	const { first, last } = intervals(code, registers, handlerTable(handlers, code.length));
+	const change = new Int32Array(code.length + 1);
+	for (let register = 0; register < registers; register++) if (first[register] >= 0) { change[first[register]]++; change[last[register] + 1]--; }
+	let peak = 0, held = 0;
+	for (const step of change) peak = Math.max(peak, held += step);
+	return peak;
 }
 
 function information(compiler) {
@@ -1103,7 +1113,7 @@ function crowdedFunction(compiler, fn, allocated) {
 		compiler.fail(declaration ?? fn.sourceNode ?? compiler.sourceFile, `Function ${typeof name === 'string' && name ? `'${name}' ` : ''}needs ${fn.registers} registers${allocated ? ' after register allocation' : ''}; the limit is ${MAX_REGISTERS}. Split it into smaller functions.`);
 	} catch (error) {
 		return { key: functionKey(compiler, fn), excess: fn.registers - MAX_REGISTERS, error,
-			helpers: [...fn.directHelpers ?? [], ...fn.copiedCleanups ? [cleanupKey(compiler, fn)] : []], records: recordsInRegisters(compiler, fn) };
+			helpers: [...fn.directHelpers ?? [], ...fn.copiedCleanups ? [cleanupKey(compiler, fn)] : [], ...fn.sharesExpansions ? [expansionKey(compiler, fn)] : []], records: recordsInRegisters(compiler, fn) };
 	}
 }
 

@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compareTyped } from './typed-executors.mjs';
+import { nativeFunctions } from './native-ir.mjs';
 
 const fixture = `
 function sum(input: PackedArray<f32>) {
@@ -50,8 +51,7 @@ test('fixed seeded reductions keep exact accumulators, offsets, order and fallba
 	], full => {
 		// UVM40 fixes the accumulator and indexing widths at compile time.
 		// Each eligible reducer acquires one window and guards its own load.
-		const loops = full.split(/define i32 @uvm_aot_fn_\d+\(ptr %ctx\)/)
-			.map(part => part.split('\n}')[0]).filter(body => body.includes('call ptr @uvm_aot_machine_view_window('));
+		const loops = [...nativeFunctions(full).values()].filter(body => body.includes('call ptr @uvm_aot_machine_view_window('));
 		// So do the mutating one, whose window shows its own writes, and the one
 		// in a try block that no error can leave.
 		assert.equal(loops.length, 6);

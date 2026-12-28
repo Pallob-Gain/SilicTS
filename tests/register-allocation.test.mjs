@@ -31,7 +31,7 @@ function compile(source, { allocate = true, ...options } = {}) {
 	try {
 		const file = join(directory, `app-${sequence++}.uvm`);
 		const binary = options.entry ? compileFileArtifact(options.entry, { target: options.target }).binary
-			: compileSource(source, { fileName: join(directory, 'main.ts'), target: options.target ?? 'desktop' });
+			: compileSource(source, { fileName: join(directory, 'main.ts'), target: options.target ?? 'desktop', expandCalls: options.expandCalls });
 		writeFileSync(file, binary);
 		return { file, counts };
 	} finally {
@@ -111,7 +111,8 @@ const mixedLogs = ['try n2n3n1', 'loop n0-n7n1-n7n2-n7n3-n7 n7', 'await n9~ n9~n
 	'generator gn0,gn0n1,gn0n1n2', 'window n1n2n3n4n5 an6cn7e', 'object n20 n20+ 3', 'done'];
 
 test('allocated and virtual registers execute identically across catch, loops, await, closures and generators', async () => {
-	const allocated = compile(mixed), virtual = compile(mixed, { allocate: false });
+	// Each function must exist to compare its counts.
+	const expandCalls = false, allocated = compile(mixed, { expandCalls }), virtual = compile(mixed, { allocate: false, expandCalls });
 	for (const name of ['catching', 'looping', 'awaiting', 'capturing', 'windows']) {
 		const counts = allocated.counts.find(item => item.name === name);
 		assert.ok(counts && counts.allocated < counts.virtual, JSON.stringify(counts));

@@ -12,6 +12,7 @@ import { decodeOutput } from '../tools/protocol.mjs';
 import { instructionOffset, packageSections, patchInstruction, withChecksum } from './package-sections.mjs';
 import { root } from './thread-fixtures.mjs';
 import { compareTyped } from './typed-executors.mjs';
+import { nativeFunctions } from './native-ir.mjs';
 
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
@@ -135,7 +136,7 @@ test('typed parameters keep results, charges and the position of a failed check'
 	writeFileSync(input, program.binary);
 	const fixed = await buildAot({ input, output, emitIr, clang, fixedShape: true }, { quiet: true });
 	const ir = readFileSync(emitIr, 'utf8');
-	const native = ir.split(`define i32 @uvm_aot_fn_${program.id('loop')}(ptr %ctx)`)[1].split('\n}')[0];
+	const native = nativeFunctions(ir).get(program.id('loop'));
 	assert.match(native, /@uvm_aot_enter_scalars\(/);
 	assert.doesNotMatch(native, /@uvm_aot_(?:primitive_scalar|try_get_\w+|condition)\(/);
 	assert.match(native, / fadd double /);

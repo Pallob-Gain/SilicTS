@@ -16,7 +16,11 @@ export const machineFixture = readFileSync(join(fixture, 'main.ts'), 'utf8')
 export function helperCensus(ir) {
 	const functions = {};
 	let total = 0;
-	for (const [, name, body] of ir.matchAll(/^define [^\n@]*@(uvm_aot_fn_\d+)\([^\n]*\{([\s\S]*?)^\}/gm)) {
+	// A function with a private body is counted there. Its entry only passes
+	// the parameters on.
+	const own = new Set([...ir.matchAll(/^define [^\n@]*@(uvm_aot_fn_\d+)_body\(/gm)].map(match => match[1]));
+	for (const [, name, inner, body] of ir.matchAll(/^define [^\n@]*@(uvm_aot_fn_\d+)(_body)?\([^\n]*\{([\s\S]*?)^\}/gm)) {
+		if (own.has(name) && !inner) continue;
 		const calls = {};
 		for (const [, helper] of body.matchAll(/\bcall\b[^\n@]*@(uvm_aot_\w+)\(/g)) {
 			calls[helper] = (calls[helper] ?? 0) + 1;

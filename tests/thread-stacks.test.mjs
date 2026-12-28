@@ -59,6 +59,37 @@ function arena(name, size) {
 	return [`_ZN11uvm_runtime9execution11frame_arena9Registers${name.length}${name}17hdeadbeefE`, size];
 }
 
+test('a native call charges its entry, its end and the frame of the private body once', () => {
+	const frames = [
+		['uvm_aot_open_call', 80], machine('reserve_frame', 48), arena('reserve', 64), arena('grow', 96), machine('admit_strings', 112),
+		['uvm_aot_own_arguments', 32], arena('own_argument', 40), ['uvm_aot_close_call', 80],
+		['uvm_aot_close_value', 144], machine('assign', 160), machine('assignment_slot', 80), machine('publish_argument', 288),
+	];
+	const { callPaths } = runtimePlan(['open_call', 'own_arguments', 'close_call', 'close_value'], frames);
+	// A stop request at the entry ends the frame like a failed call.
+	assert.deepEqual(callPaths, { open_call: 80 + 528, own_arguments: 72, close_call: 80, close_value: 672 });
+	// Startup enters function 1 through its body, which calls itself. LLVM can
+	// name a specialized copy after the body or inline it into its callers.
+	const llvm = `define i32 @uvm_aot_fn_0(ptr %ctx) {
+ %a = call i32 @uvm_aot_fn_1_body(ptr %ctx, ptr %position, i32 1)
+ ret i32 %a
+}
+define internal i32 @uvm_aot_fn_1_body(ptr %ctx, ptr %position, i32 %input_0) {
+ ret i32 0
+}
+define i32 @uvm_aot_fn_1(ptr %ctx) {
+ %a = call i32 @uvm_aot_fn_1_body(ptr %ctx, ptr %position, i32 1)
+ ret i32 %a
+}
+`;
+	const depth = (body, text = llvm) => plan([['uvm_aot_fn_0', 32], ['uvm_aot_fn_1', 48], ...body], text).maximumPathBytes;
+	const direct = depth([['uvm_aot_fn_1_body', 200]]);
+	assert.equal(depth([['uvm_aot_fn_1_body.1', 200]]), direct);
+	assert.equal(direct - depth([]), 200);
+	const recursive = llvm.replace(' ret i32 0\n', ' %b = call i32 @uvm_aot_fn_1_body(ptr %ctx, ptr %position, i32 1)\n ret i32 %b\n');
+	assert.ok(depth([['uvm_aot_fn_1_body', 200]], recursive) >= 31 * 200, 'recursion fills the call depth');
+});
+
 test('borrowed call preparation, unwind and returned owner publication charge only the largest live helper chain', () => {
 	const frames = [
 		['uvm_aot_prepare_call', 64], machine('prepare_call', 96), machine('push_frame', 128),

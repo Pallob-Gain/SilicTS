@@ -142,7 +142,7 @@ function probeLoans(ir, selections) {
 		const width = [0,8,8,16,16,32,32,64,64,32,64,64,8][kind];
 		assert.ok(width, site);
 		let hits = 0;
-		ir = ir.replace(/^define [^\n]*@uvm_aot_fn_(\d+)(?:_\w+)?\(ptr %ctx\)[^\n]*\{\n[\s\S]*?^\}/gm,
+		ir = ir.replace(/^define [^\n]*@uvm_aot_fn_(\d+)(?:_\w+)?\(ptr %ctx[^\n]*\{\n[\s\S]*?^\}/gm,
 			(fn, current) => current !== id ? fn : fn.replace(
 				/^[ \t]*%[\w.]+_(\d+) = call i32 @uvm_aot_field_get(?:_scalar)?\(ptr %ctx, i32 \d+, i32 (\d+), i32 (\d+)[^\n]*$/gm,
 				(line, at, receiver, desc) => {

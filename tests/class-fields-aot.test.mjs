@@ -117,7 +117,7 @@ test('a constructor computes fields from its parameters', { timeout: 600000 }, t
 		const bodies = functions(ir), keyed = bodies.filter(body => calls(body, 'property_get_scalar') + calls(body, 'property_set'));
 		assert.equal(keyed.length, 3);
 		for (const body of keyed) {
-			const name = /@uvm_aot_fn_\d+\(/.exec(body)[0];
+			const name = /@uvm_aot_fn_\d+(?:_body)?\(/.exec(body)[0];
 			assert(bodies.every(other => other === body || !other.includes(name)));
 		}
 	}, undefined, result => compareCountdown(result, model(source)));
