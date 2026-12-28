@@ -488,14 +488,14 @@ export class ControlFlowLanguage {
 		const fresh = fn.registers;
 		let source=fn.expression(direct?.receiver ?? table?.receiver ?? node.expression);
 		const element = indexed && dense === undefined && !retained && !protocol.protocols ? this.elementRead(node, type) : undefined;
-		let record,start,value,exits,tail,indexing,pair,scalarItem,reduce;
+		let record,start,value,exits,tail,indexing,pair,ownItem,reduce;
 		const range = !isIn && !direct && this.compiler.generatorLanguage.rangeLoop(fn, node, source);
 		const privateIterator = protocol.privateLoops.get(node);
 		if (range) {
 			({ record, start, value, exits, reduce } = range);
-			scalarItem = !awaiting;
+			ownItem = !awaiting;
 		} else if (privateIterator) {
-			({ record, start, value, exits, scalarItem, reduce } = protocol.privateLoop(fn, node, source, privateIterator));
+			({ record, start, value, exits, scalarItem: ownItem, reduce } = protocol.privateLoop(fn, node, source, privateIterator));
 		} else if (dense !== undefined || retained || element || indexed && this.compiler.typedHeap?.listLoops.has(node)) {
 			this.compiler.libraryLanguage.use(fn, node);
 			// The proof excludes custom iterators and sparse writes. Re-read the
@@ -519,17 +519,14 @@ export class ControlFlowLanguage {
 				fn.emit(element?.absent ? OP.SEQ_AT : OP.SEQ_GET, value, source, counter.index);
 				if (element) {
 					if (element.rep !== undefined) fn.recordScalarRead(value, element.rep);
-					scalarItem = true;
-				} else if (!retained) {
-					fn.emit(OP.UNBOX, value, value, counter.rep, node);
-					scalarItem = true;
-				}
+				} else if (!retained) fn.emit(OP.UNBOX, value, value, counter.rep, node);
 				if (direct?.key === 'entries') {
 					const key = fn.register(node);
 					fn.emit(OP.MOVE, key, counter.index);
 					pair = [key, value];
 				}
 			}
+			ownItem = true;
 			counter.advance();
 		} else if (!isIn && !awaiting && this.compiler.machine && this.compiler.libraryLanguage.string(type)) {
 			// Text never changes. The cursor is the byte offset of the next
@@ -548,7 +545,7 @@ export class ControlFlowLanguage {
 			fn.emit(OP.VALUE_OP, value, VALUE.TEXT_NEXT, 2 << 16 | text, node);
 			fn.emit(OP.VALUE_OP, width, VALUE.TEXT_BYTES, 1 << 16 | value, node);
 			fn.emit(OP.PRIMITIVE, offset, offset, (6 | M.ADD << 8 | width << 16) >>> 0, node);
-			scalarItem = true;
+			ownItem = true;
 		} else if (!isIn && this.plainGenerator(fn, node, source)) {
 			protocol.use(fn, node);
 			record = { iterator: source, builtin: false, awaiting, knownSync: true };
@@ -571,6 +568,7 @@ export class ControlFlowLanguage {
 				isIn?collection.next(fn,record.iterator,node):protocol.next(fn,record,node);
 			const enter=fn.emit(OP.JUMP_FALSE,step.done);exits=[fn.emit(OP.JUMP)];fn.patch(enter);
 			value=isIn?collection.value(fn,step.result,node):protocol.value(fn,step,node);
+			ownItem=cursor;
 			if(pattern)pair=pattern.elements.length<2?[value]:[value,collection.op(fn,COLLECTION.CURSOR_VALUE,[record.iterator],node)];
 			if (table && this.compiler.machine && ts.isVariableDeclarationList(node.initializer)) {
 				// Every write to this table was converted to its declared
@@ -588,6 +586,14 @@ export class ControlFlowLanguage {
 			}
 		}
 		const loop=this.loopScope(fn,node);fn.loops.push(loop);
+		// Bind one constant to the register of the step. The step has already
+		// made a value of its own for this trip, so only a capture needs more.
+		const bindOwn = (name, register) => {
+			const { asyncLanguage: { captured }, checker } = this.compiler;
+			if (!ownItem || !ts.isIdentifier(name) || captured.has(this.compiler.parameterSymbol(name) ?? checker.getSymbolAtLocation(name))) return false;
+			fn.bind(name, { register, cell: false, mutable: false });
+			return true;
+		};
 		const body=()=>{
 			const initializer=node.initializer;
 			if(ts.isVariableDeclarationList(initializer)){
@@ -599,15 +605,12 @@ export class ControlFlowLanguage {
 				const constant=!!(initializer.flags&ts.NodeFlags.Const);
 				if(pair){
 					declaration.name.elements.forEach((item,index)=>{
-						if(!ts.isOmittedExpression(item))this.compiler.libraryLanguage.bindPattern(fn,item.name,pair[index],constant,item);
+						if (ts.isOmittedExpression(item)) return;
+						if (constant && bindOwn(item.name, this.compiler.primitiveLanguage.boundary(fn, item.name, pair[index]))) return;
+						this.compiler.libraryLanguage.bindPattern(fn,item.name,pair[index],constant,item);
 					});
 				} else {
-					// An element load or private step already has a stable
-					// value for this trip. Only captures need a fresh cell.
-					if (scalarItem && constant && ts.isIdentifier(declaration.name) &&
-						!this.compiler.asyncLanguage.captured.has(this.compiler.parameterSymbol(declaration.name) ??
-							this.compiler.checker.getSymbolAtLocation(declaration.name))) {
-						fn.bind(declaration.name, { register: value, cell: false, mutable: false });
+					if (constant && bindOwn(declaration.name, value)) {
 						if (reduce?.()) return;
 					} else this.compiler.libraryLanguage.bindPattern(fn,declaration.name,value,constant,declaration);
 					if (retained && !fn.fixedRegisters && records.taggedItems.has(declaration)) {
