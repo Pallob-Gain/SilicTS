@@ -82,6 +82,7 @@ class TypeFlow {
 		this.sites = new Map();
 		this.callSites = new Map();
 		this.live = new Map();
+		this.privateOwners = new Map();
 		this.directFieldReads = new Set();
 		this.literalLayouts = new Map();
 		this.enumerations = new Set();
@@ -397,9 +398,17 @@ class TypeFlow {
 		});
 	}
 	// Classes.
+	/** Equal private names of two classes are different members. A value of a script has no type, so only the place of the name counts. */
+	privateName(name) {
+		const isOwner = node => ts.isClassLike(node) && node.members.some(member => member.name && ts.isPrivateIdentifier(member.name) && member.name.text === name.text);
+		const owner = ts.findAncestor(name, isOwner);
+		if (!this.privateOwners.has(owner)) this.privateOwners.set(owner, this.privateOwners.size);
+		return `${name.text}@${this.privateOwners.get(owner)}`;
+	}
 	memberName(name) {
 		if (!name) return;
-		if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isPrivateIdentifier(name) || ts.isNoSubstitutionTemplateLiteral(name)) return name.text;
+		if (ts.isPrivateIdentifier(name)) return this.privateName(name);
+		if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) return name.text;
 		if (ts.isNumericLiteral(name)) return String(Number(name.text));
 		if (ts.isComputedPropertyName(name)) {
 			const key = this.constantKey(name.expression);
@@ -1181,7 +1190,7 @@ class TypeFlow {
 			};
 		}
 		if (ts.isPropertyAccessExpression(node) && ts.isPrivateIdentifier(node.name)) {
-			const receiver = this.expression(node.expression, ctx), name = node.name.text;
+			const receiver = this.expression(node.expression, ctx), name = this.privateName(node.name);
 			return {
 				get: () => this.getProperty(receiver, name, this.node(), node, ctx),
 				set: value => this.setProperty(receiver, name, value, node, ctx),
@@ -1408,7 +1417,7 @@ class TypeFlow {
 			return this.join(this.expression(node.left, ctx), this.expression(node.right, ctx));
 		if (operator === ts.SyntaxKind.InKeyword) {
 			const receiver = this.expression(node.right, ctx);
-			if (ts.isPrivateIdentifier(node.left)) this.hasProperty(receiver, [node.left.text], ctx);
+			if (ts.isPrivateIdentifier(node.left)) this.hasProperty(receiver, [this.privateName(node.left)], ctx);
 			else { const key = this.constantKey(node.left); this.expression(node.left, ctx); this.hasProperty(receiver, key.names, ctx); }
 			return this.primitiveNode;
 		}
