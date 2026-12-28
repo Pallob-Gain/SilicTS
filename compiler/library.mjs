@@ -21,6 +21,7 @@ import { sequenceAt, sequenceReference } from './sequence-at.mjs';
 import { machineListSites } from './typed-heap.mjs';
 import { emitNumberCallback, listCounter } from './number-map.mjs';
 import { emitArrayCallback } from './array-callbacks.mjs';
+import { noteCallback } from './callback-targets.mjs';
 import { lowerChain } from './optional-chains.mjs';
 import { optionalRead } from './optional-types.mjs';
 
@@ -755,7 +756,9 @@ export class LibraryLanguage {
 			const result=fn.register(node);fn.emit(OP.INVOKE_ARRAY,result,callback,array);return result;
 		}
 		const args=arguments_.map(argument=>fn.expression(argument));
-		return fn.callValues(receiver===undefined?OP.INVOKE:OP.INVOKE_METHOD,callback,receiver===undefined?args:[receiver,...args],node);
+		const result=fn.callValues(receiver===undefined?OP.INVOKE:OP.INVOKE_METHOD,callback,receiver===undefined?args:[receiver,...args],node);
+		noteCallback(this.compiler, fn, node);
+		return result;
 	}
 	bindParameters(fn, parameters, values) {
 		for(let index=0;index<parameters.length;index++) {

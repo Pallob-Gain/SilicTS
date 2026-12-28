@@ -68,7 +68,7 @@ function returnsPlain(code, pc, reps, handlers) {
 }
 
 /** Registers of the loops of a function: every pc between a jump back and its target. */
-function loopPCs(code) {
+export function loopPCs(code) {
 	const inside = new Uint8Array(code.length);
 	for (const [pc, [op, , , target]] of code.entries()) if (jumps(op) && target <= pc) inside.fill(1, target, pc + 1);
 	return inside;

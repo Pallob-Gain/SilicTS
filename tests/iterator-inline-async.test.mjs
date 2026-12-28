@@ -134,7 +134,8 @@ async function consume() {
 await consume();
 `);
 	// The other use needs the object. The call by name still passes the variable.
-	assert.deepEqual(ops.filter(op => op === OP.ASYNC_CALL || op === OP.INVOKE), [OP.ASYNC_CALL, OP.INVOKE]);
+	// The call of the alias has a direct call for this function beside the general one.
+	assert.deepEqual(ops.filter(op => op === OP.ASYNC_CALL || op === OP.INVOKE), [OP.ASYNC_CALL, OP.ASYNC_CALL, OP.INVOKE]);
 	assert.ok(ops.includes(OP.CLOSURE));
 });
 
@@ -267,7 +268,8 @@ const job = consume();
 console.log('caller');
 await job;
 `);
-	assert.equal(ops.filter(op => op === OP.AWAIT).length, 7);
+	// The call of the shadowed resolve waits in its direct and in its general call.
+	assert.equal(ops.filter(op => op === OP.AWAIT).length, 8);
 	// The escaping value, a Promise operand and a quota-bearing string stay on
 	// the normal path. The shadowed resolve call must still run its own body.
 	assert.equal(ops.filter(op => op === OP.PROMISE_RESOLVE).length, 3);

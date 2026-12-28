@@ -768,7 +768,21 @@ export function containerFlow(compiler) {
 	}
 	// Only class instances keep their proof inside a Map or a Set. The code
 	// for lists and records does not read them from there.
+	const known = new Set([...functions.values()].map(site => site.find()).filter(site => !site.open));
 	for (const site of sites) if (site.stored && !site.instances) site.setOpen();
-	return { sites, value: node => values.get(node)?.find(), unwrap, outermost,
+	const members = new Map();
+	for (const [decl, own] of functions) {
+		if (!members.has(own.find())) members.set(own.find(), []);
+		members.get(own.find()).push(decl);
+	}
+	/**
+	 * The functions of the program that a value can be, and whether it can also
+	 * be one that no expression here shows.
+	 */
+	const targets = node => {
+		const site = values.get(node)?.find();
+		return site && { functions: members.get(site) ?? [], open: !known.has(site) };
+	};
+	return { sites, targets, value: node => values.get(node)?.find(), unwrap, outermost,
 		scalar: node => scalarType(typeOf(node)), array: node => !!arrayType(typeOf(node)) };
 }

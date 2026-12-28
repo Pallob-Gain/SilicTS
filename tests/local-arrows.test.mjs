@@ -172,7 +172,8 @@ test('reused local arrows lift immutable scalars and forward live cells to one c
 		}
 		console.log(late(), costly(), broad(), alias(), convert(), mixed(), shadow());`);
 	// A function in a record is still direct where the program calls it by its own name.
-	for (const [name, ops] of [['late', [OP.INVOKE]], ['alias', [OP.INVOKE_METHOD, OP.CALL]]]) {
+	// The call of a value also has a direct call for the function that it can be.
+	for (const [name, ops] of [['late', [OP.CALL, OP.INVOKE]], ['alias', [OP.CALL, OP.INVOKE_METHOD, OP.CALL]]]) {
 		assert.ok(body(name).some(i => i.op === OP.CLOSURE), name);
 		assert.deepEqual(body(name).map(i => i.op).filter(op => [OP.CALL, OP.INVOKE, OP.INVOKE_METHOD].includes(op)), ops, name);
 	}
@@ -212,11 +213,11 @@ test('direct cell prefixes preserve argument mutations, secondary observers and 
 	const code = body('owner');
 	assert.equal(code.filter(i => i.op === OP.CLOSURE).length, 1);
 	const calls = code.filter(i => i.op === OP.CALL);
-	assert.equal(calls.length, 3);
 	// Both variables change after the closures exist, so they stay in cells.
 	assert.equal(code.filter(i => i.op === OP.CELL).length, 2);
-	// The high bit marks the unused scalar result of the last call.
-	assert.ok(calls.every(i => (i.c >>> 16 & 0x7fff) === 3));
+	// The high bit marks the unused scalar result of add(-1). The last call is
+	// that of observe(), which passes the two captured variables.
+	assert.deepEqual(calls.map(i => i.c >>> 16 & 0x7fff), [3, 3, 3, 2]);
 	await check(t, binary, 'caught 6 12 12', '9');
 });
 
@@ -289,8 +290,9 @@ test('block-local direct calls share live outer cells with retained per-iteratio
 	const code = body('run');
 	assert.equal(code.filter(i => i.op === OP.CLOSURE).length, 1);
 	const calls = code.filter(i => i.op === OP.CALL);
-	assert.deepEqual(calls.map(i => (i.c & ~CALL_DISCARD) >>> 16), [4, 2]);
-	assert.deepEqual(calls.map(i => !!(i.c & CALL_DISCARD)), [true, false]);
+	// The calls of add() and take(), then those of the two readers from the list.
+	assert.deepEqual(calls.map(i => (i.c & ~CALL_DISCARD) >>> 16), [4, 2, 1, 1]);
+	assert.deepEqual(calls.map(i => !!(i.c & CALL_DISCARD)), [true, false, false, false]);
 	await check(t, binary, '4046');
 });
 

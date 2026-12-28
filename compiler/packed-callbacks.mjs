@@ -1,6 +1,7 @@
 // SilicTS compiled packed-array callbacks. Project license not selected.
 import ts from 'typescript';
 import { numericRepresentation } from './numeric-representation.mjs';
+import { noteCallback } from './callback-targets.mjs';
 import { OP } from './bytecode.mjs';
 import { listCounter } from './number-map.mjs';
 
@@ -191,7 +192,10 @@ export function packedCallback(language, fn, name, object, node, expression, vie
 			if (boundary.primitiveNumberReturn && compiler.primitiveLanguage.kind(inline.body)) fn.fail(inline.body, 'Use Number(value) explicitly when returning an ordinary number');
 			returned = compiler.primitiveLanguage.convert(fn, fn.expression(inline.body, boundary.primitiveReturnKind), boundary.primitiveReturnKind, literal);
 		} finally { fn.expressionValues = previous; fn.scopes.pop(); }
-	} else returned = fn.callValues(reduce ? OP.INVOKE : OP.INVOKE_METHOD, callback, reduce ? parameters : [extra, ...parameters], node);
+	} else {
+		returned = fn.callValues(reduce ? OP.INVOKE : OP.INVOKE_METHOD, callback, reduce ? parameters : [extra, ...parameters], node);
+		noteCallback(compiler, fn, node, node.arguments[0]);
+	}
 	const scripted = compiler.machine?.report.scriptCalls.get(node);
 	const convert = (item, from, to, mode) => scripted ? compiler.machine.coerce(fn, node, item, from, to, mode) : item;
 	const store = (at, item) => language.indexWrite(fn, ref(result, at), item, node);

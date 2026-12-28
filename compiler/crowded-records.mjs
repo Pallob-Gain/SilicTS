@@ -12,6 +12,8 @@ export const functionKey = (compiler, fn) => {
 export const cleanupKey = (compiler, fn) => 'cleanups ' + functionKey(compiler, fn);
 /** The choice to expand only the calls whose registers fit without sharing. */
 export const expansionKey = (compiler, fn) => 'expansions ' + functionKey(compiler, fn);
+/** The choice to call every callback of a function through its object. */
+export const callbacksKey = (compiler, fn) => 'callbacks ' + functionKey(compiler, fn);
 
 /** Whether a record stays on the heap because its function found no room for it. */
 export const refusedRecord = (compiler, root) => !!compiler.closedHelpers?.has(recordKey(root));
@@ -128,7 +130,7 @@ export class Crowding {
 		while (!fresh(trial) && state.trials < TRIALS) {
 			trial = offers.filter(({ key, size }) => !size && !tried.has(key) && !kept.has(key)).map(({ key }) => [key]);
 			// A call costs less than what the other choices give up.
-			const expansions = trial.filter(([key]) => key.startsWith('expansions '));
+			const expansions = trial.filter(([key]) => /^(expansions|callbacks) /.test(key));
 			if (expansions.length) trial = expansions;
 			if (!trial.length) trial = leastUseful(offers, tried, kept, state.excess);
 			if (!trial.length) break;

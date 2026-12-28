@@ -33,7 +33,7 @@ import { cellView } from './cells.mjs';
 import { checkOperands } from './checked-operands.mjs';
 import { provenTypes } from './absent-operands.mjs';
 import { dropUnreadStarts } from './unread-starts.mjs';
-import { cleanupKey, expansionKey, functionKey, recordsInRegisters } from './crowded-records.mjs';
+import { callbacksKey, cleanupKey, expansionKey, functionKey, recordsInRegisters } from './crowded-records.mjs';
 
 export const MAX_REGISTERS = 256;
 export const MAX_VIRTUAL_REGISTERS = 65535;
@@ -898,7 +898,7 @@ function splitLookupSum(fn, compiler, info, baseline, boundary) {
 		const split = { ...fn, registers: fn.registers + 1, instructions };
 		const splitReps = registerRepresentations(split, compiler.constants, arity, handlers,
 			info.parameters[fn.id], info.results, compiler.packageVersion, info.states, cellView(info, fn.id),
-			promisedResults(split, arity, handlers, info.delivered));
+			promisedResults(split, arity, handlers, info.delivered), info.parameters);
 		if (!numeric(splitReps[fn.registers])) continue;
 		// The proof of the prefix makes the check of such a copy needless.
 		for (const ins of instructions) {
@@ -1113,7 +1113,7 @@ function crowdedFunction(compiler, fn, allocated) {
 		compiler.fail(declaration ?? fn.sourceNode ?? compiler.sourceFile, `Function ${typeof name === 'string' && name ? `'${name}' ` : ''}needs ${fn.registers} registers${allocated ? ' after register allocation' : ''}; the limit is ${MAX_REGISTERS}. Split it into smaller functions.`);
 	} catch (error) {
 		return { key: functionKey(compiler, fn), excess: fn.registers - MAX_REGISTERS, error,
-			helpers: [...fn.directHelpers ?? [], ...fn.copiedCleanups ? [cleanupKey(compiler, fn)] : [], ...fn.sharesExpansions ? [expansionKey(compiler, fn)] : []], records: recordsInRegisters(compiler, fn) };
+			helpers: [...fn.directHelpers ?? [], ...fn.copiedCleanups ? [cleanupKey(compiler, fn)] : [], ...fn.sharesExpansions ? [expansionKey(compiler, fn)] : [], ...fn.callbackCalls ? [callbacksKey(compiler, fn)] : []], records: recordsInRegisters(compiler, fn) };
 	}
 }
 
