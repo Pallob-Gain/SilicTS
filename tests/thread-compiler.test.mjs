@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compileSource } from '../compiler/index.mjs';
 
-const compile = source => compileSource(source, { fileName: 'out/thread-compiler/main.ts' });
+const compile = (source, files) => compileSource(source, { fileName: 'out/thread-compiler/main.ts', files });
 const imports = binary => [...binary.toString('utf8').matchAll(/silicts\.thread\.[a-zA-Z.]+/g)].map(match => match[0]);
 
 test('unused thread classes do not initialize or link the threading SDK', () => {
@@ -45,6 +45,62 @@ test('thread helpers can use ordinary locals and immutable scalar snapshots', ()
 	assert.doesNotThrow(() => compile(`import {Thread} from '@silicts/thread';const limit=3;
 		function compute(){let sum=0;for(let i=0;i<limit;i++)sum+=i;return sum;}
 		console.log(await Thread.spawn(()=>compute()).join());`));
+});
+
+test('a worker reaches the same variables through a module as through imported names', () => {
+	const lib = `import { Shared } from '@silicts/thread';
+		export let count = 0; export const LIMIT = 7, list: i32[] = [1, 2]; const table = new Map<string, i32>([['a', 1]]);
+		export const bump = (): i32 => ++count; export function bumped(): i32 { return ++count; }
+		export const twice = (f: () => i32): i32 => f() + f(); export const look = (): i32 => table.get('a') ?? 0;
+		export class Counter { static n: i32 = 0; static next(): i32 { return ++Counter.n; } }
+		export const total = new Shared<i32>(4); export const add = (n: i32, by: i32 = LIMIT): void => { total.value += n * by; };
+		export const size = (n: i32): i32 => n * 2 + LIMIT;`;
+	const files = { 'lib.ts': lib, 'all.ts': `export * from './lib';`, 'some.ts': `export { bump as up, count as n, size, add } from './lib';` };
+	const spawn = (from, body) => compile(`import { Thread } from '@silicts/thread'; import * as lib from './${from}';
+		function go(): i32 { return lib.size(1); } ${body}`, files);
+	const variables = /ordinary mutable variables and objects are not shared/, classes = /cannot capture an ordinary class constructor/;
+	for (const [from, body, error] of [
+		['lib', 'Thread.spawn(() => { lib.bump(); return lib.bump(); });', variables],
+		['lib', 'function next(): i32 { return lib.bump() + 1; } Thread.spawn(() => next());', variables],
+		['lib', 'const next = (): i32 => lib.bump() + 1; Thread.spawn(() => next());', variables],
+		['lib', 'Thread.spawn(() => { const f = lib.bump; return f(); });', variables],
+		['lib', 'Thread.spawn(() => lib.twice(lib.bump));', variables],
+		['lib', 'Thread.spawn(() => lib.bumped());', variables],
+		['lib', 'Thread.spawn(lib.bump);', variables],
+		['lib', 'Thread.spawn(() => lib.look());', variables],
+		['lib', 'Thread.spawn(() => lib.count + 1);', variables],
+		['lib', 'Thread.spawn(() => lib.list[0]);', variables],
+		['lib', 'Thread.spawn(() => lib.Counter.next());', classes],
+		['all', 'Thread.spawn(() => lib.bump());', variables],
+		['all', 'Thread.spawn(() => lib.count + 1);', variables],
+		['all', 'Thread.spawn(() => lib.Counter.next());', classes],
+		['some', 'Thread.spawn(() => lib.up());', variables],
+		['some', 'Thread.spawn(() => lib.n + 1);', variables],
+	]) assert.throws(() => spawn(from, body), error, `${from}: ${body}`);
+	for (const [from, body] of [
+		['lib', 'Thread.spawn(() => go() + lib.LIMIT);'],
+		['lib', 'Thread.spawn(() => { lib.add(2); lib.total.value++; return lib.twice(() => lib.size(2)); });'],
+		['all', 'Thread.spawn(() => { lib.add(2, 3); return lib.size(2); });'],
+		['some', 'Thread.spawn(() => { lib.add(2); return lib.size(2); });'],
+	]) assert.doesNotThrow(() => spawn(from, body), `${from}: ${body}`);
+});
+
+test('the default value of a parameter belongs to the worker', () => {
+	const spawn = body => compile(`import { Thread } from '@silicts/thread'; ${body}`);
+	for (const body of [
+		'let scale = 2; function times(n: i32 = scale): i32 { return n * 3; } Thread.spawn(() => times()); scale = 5;',
+		'let scale = 2; const times = (n: i32 = scale): i32 => n * 3; Thread.spawn(() => times()); scale = 5;',
+		'let count = 0; const next = (): i32 => ++count; const times = (n: i32 = next()): i32 => n * 3; Thread.spawn(() => times());',
+	]) assert.throws(() => spawn(body), /ordinary mutable variables and objects are not shared/, body);
+	assert.doesNotThrow(() => spawn('const scale = 2; const times = (n: i32 = scale, m = n + scale): i32 => n * m; Thread.spawn(() => times());'));
+});
+
+test('a worker can call a function with overloads', () => {
+	const spawn = body => compile(`import { Thread } from '@silicts/thread'; let count: i32 = 0;
+		function size(value: i32): i32; function size(value: string): i32;
+		function size(value: i32 | string): i32 { ${body} } Thread.spawn(() => size(1) + size('abc'));`);
+	assert.doesNotThrow(() => spawn(`return typeof value === 'string' ? value.length : value;`));
+	assert.throws(() => spawn(`count++; return typeof value === 'string' ? value.length : value;`), /ordinary mutable variables and objects are not shared/);
 });
 
 test('static namespace calls validate their helpers without capturing the namespace object', () => {

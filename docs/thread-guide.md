@@ -53,7 +53,8 @@ through the synchronization primitives.
 Pass an identifiable arrow, function declaration or constant function alias to
 `spawn()`. Dynamically supplied callback parameters are currently rejected.
 Immutable scalar captures and explicit synchronization wrappers are supported;
-ordinary mutable captures, including those hidden in called helpers, are rejected.
+ordinary mutable captures, including those hidden in called helpers, in the default
+values of their parameters and behind `import * as lib`, are rejected.
 Return only shared data (or `void`), optionally through a Promise; returned arrays and objects reach the joining owner frozen.
 
 `core` defaults to `'auto'`; explicit `0`/`1` selects a CPU and `priority` defaults
