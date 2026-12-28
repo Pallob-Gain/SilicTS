@@ -26,7 +26,7 @@ import { discardableResult, indirectEntries, markBoundaries, markBoxes, promised
 import { MACHINE_OP, MACHINE_PACKAGE_VERSION, RECORD_REP, checkMachineOperands, unaryMachineOp } from './numeric-bytecode.mjs';
 import { holdLoopFields } from './loop-fields.mjs';
 import { insertPolls } from './polls.mjs';
-import { fuseStringJoins } from './string-joins.mjs';
+import { fuseStringJoins, joinNumbers } from './string-joins.mjs';
 import { foldRecordCopies, forwardOperands } from './scalar-copies.mjs';
 import { argumentSources, checkCopies, shareArgumentWindows } from './collection-keys.mjs';
 import { cellView } from './cells.mjs';
@@ -1190,8 +1190,9 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 		for (const fn of compiler.functions) held = holdLoopFields(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id]) || held;
 		if (held) reproof();
 		let joins = false;
+		const converted = joinNumbers(compiler, proof, info, reads, () => programTypes(compiler, { lowerOrdering }));
 		for (const fn of compiler.functions) {
-			if (fuseStringJoins(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id], reads)) joins = true;
+			if (fuseStringJoins(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id], reads, converted)) joins = true;
 		}
 		if (joins) reproof();
 		info.machineReps = proof.registers;
