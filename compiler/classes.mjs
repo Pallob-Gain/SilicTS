@@ -85,7 +85,8 @@ export class ClassLanguage {
 						child = compiledNode(this.compiler, child);
 						if (!child) return;
 						if (ts.isExpressionWithTypeArguments(child)) return capture(child.expression);
-						if (ts.isTypeNode(child) || ts.isInterfaceDeclaration(child) || ts.isTypeAliasDeclaration(child)) return;
+						if (ts.isTypeNode(child) || ts.isInterfaceDeclaration(child) || ts.isTypeAliasDeclaration(child) ||
+							ts.isHeritageClause(child) && child.token === ts.SyntaxKind.ImplementsKeyword) return;
 						if (ts.isIdentifier(child)) {
 							const symbol = this.compiler.resolveSymbol(child), declaration = symbol?.valueDeclaration;
 							// A field initializer runs in the constructor. The class that
@@ -97,7 +98,9 @@ export class ClassLanguage {
 						}
 						ts.forEachChild(child, capture);
 					};
-					for (const member of node.members) capture(member);
+					// The definition is a function too. It reads the base class, the
+					// decorators and the computed names.
+					ts.forEachChild(node, capture);
 				}
 				ts.forEachChild(node, visit);
 			};

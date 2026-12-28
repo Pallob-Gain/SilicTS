@@ -1571,6 +1571,11 @@ also on a path that does not reach it. A method whose result has no proven type 
 called, not expanded. Containers that pass through `Promise.all` or `.then` keep the
 general form.
 
+## Captured variables of direct calls (2026-12-28)
+
+- The base class and the decorators of a class in a branch stopped the program with
+  "uninitialized register" when the branch did not run. Every version had this fault.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and
