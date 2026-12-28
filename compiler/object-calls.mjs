@@ -1,5 +1,6 @@
 // SilicTS calls of static methods and of functions in one object. Project license not selected.
 import ts from 'typescript';
+import { namedClass } from './class-families.mjs';
 import { isSingle } from './direct-calls.mjs';
 import { compiledNode } from './reachability.mjs';
 
@@ -43,21 +44,20 @@ function literalMembers(literal) {
  * as `Config.load()` or `store.add(1)`. Each one always runs the same function,
  * because nothing in the program stores another member under its name.
  */
-export function objectCalls(compiler, records) {
+export function objectCalls(compiler, records, { derived }) {
 	const { graph } = compiler, owners = new Map(), sites = new Map(), accesses = [], written = new Set(), taken = new Set(), kept = new Set(), copied = new Set();
 	let isOpen = false;
 	const declarationOf = id => {
 		const symbol = compiler.resolveSymbol(id);
 		return symbol?.declarations?.length === 1 ? symbol.valueDeclaration : undefined;
 	};
-	function classMembers(node, seen = new Set()) {
+	function classMembers(node) {
 		const record = records.get(node);
-		if (!record?.plain || !ts.isClassDeclaration(node) || !isSingle(node) || seen.has(node)) return;
-		seen.add(node);
+		if (!record?.plain || !isSingle(node)) return;
 		let members = new Map();
 		if (record.base) {
-			const base = ts.isIdentifier(record.base) && declarationOf(record.base);
-			members = base && ts.isClassDeclaration(base) && classMembers(base, seen);
+			const base = namedClass(compiler, record.base);
+			members = base && membersOf(base);
 			if (!members) return;
 			members = new Map(members);
 		}
@@ -75,7 +75,11 @@ export function objectCalls(compiler, records) {
 		return members;
 	}
 	function membersOf(object) {
-		if (!owners.has(object)) owners.set(object, ts.isClassDeclaration(object) ? classMembers(object) : literalMembers(object));
+		if (!owners.has(object)) {
+			// A class that extends itself has no members.
+			owners.set(object, undefined);
+			owners.set(object, ts.isClassLike(object) ? classMembers(object) : literalMembers(object));
+		}
 		return owners.get(object);
 	}
 	// The field of a literal that gives another literal, as in `{ log: { put() {} } }`.
@@ -87,6 +91,8 @@ export function objectCalls(compiler, records) {
 	/** The one class or literal that this expression always names. No store may change one of the fields in `via`. */
 	function objectOf(expression, seen = new Set()) {
 		expression = inner(expression);
+		const named = namedClass(compiler, expression);
+		if (named) return { object: named, via: [] };
 		if (ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.name) && !ts.isOptionalChain(expression)) {
 			const owner = objectOf(expression.expression, seen), { text } = expression.name;
 			const object = owner && ts.isObjectLiteralExpression(owner.object) && membersOf(owner.object) ? nestedIn(owner.object, text) : undefined;
@@ -95,11 +101,15 @@ export function objectCalls(compiler, records) {
 		const declaration = ts.isIdentifier(expression) ? declarationOf(expression) : undefined;
 		if (!declaration || seen.has(declaration)) return;
 		seen.add(declaration);
-		if (ts.isClassDeclaration(declaration)) return { object: declaration, via: [] };
 		if (!ts.isVariableDeclaration(declaration) || !ts.isIdentifier(declaration.name) || !declaration.initializer || !ts.isVariableDeclarationList(declaration.parent) ||
 			!(declaration.parent.flags & ts.NodeFlags.Const) || !isSingle(declaration) || graph.namespaces.has(declaration)) return;
 		const value = inner(declaration.initializer);
 		return ts.isObjectLiteralExpression(value) ? { object: value, via: [] } : objectOf(value, seen);
+	}
+	// The members that a class and the classes below it share. In a static method, `this` can be each of them.
+	function sharedMember(node, name) {
+		const slot = membersOf(node)?.get(name);
+		return slot && (derived.get(node) ?? []).every(child => sharedMember(child, name) === slot) ? slot : undefined;
 	}
 	// The object around `this`, if a call gives this function no other one.
 	// `copied` and `kept` tell whether another use can copy its functions.
@@ -111,8 +121,7 @@ export function objectCalls(compiler, records) {
 		}
 		if (!member || !ts.isMethodDeclaration(member) || !member.name || !ts.isIdentifier(member.name)) return;
 		const object = member.parent, name = member.name.text;
-		if (ts.isClassLike(object)) return !has(member, K.StaticKeyword) || [...records.values()].some(({ base }) => base && (!ts.isIdentifier(base) || declarationOf(base) === object)) ? undefined
-			: { object, name, via: [] };
+		if (ts.isClassLike(object)) return derived && has(member, K.StaticKeyword) ? { object, name, via: [] } : undefined;
 		const via = [];
 		for (let literal = object; ;) {
 			const { parent } = outer(literal);
@@ -137,7 +146,8 @@ export function objectCalls(compiler, records) {
 				if (!isCall) taken.add(name);
 				if (!isCall && !(ts.isPropertyAccessExpression(parent) && parent.expression === target)) copied.add(name);
 				const { expression } = node, own = expression.kind === K.ThisKeyword ? ownerOf(expression) : undefined;
-				const owner = ts.isOptionalChain(node) ? undefined : own ?? objectOf(expression), slot = owner && membersOf(owner.object)?.get(name);
+				const owner = ts.isOptionalChain(node) ? undefined : own ?? objectOf(expression);
+				const slot = own && ts.isClassLike(own.object) ? !ts.isOptionalChain(node) && sharedMember(own.object, name) : owner && membersOf(owner.object)?.get(name);
 				if (slot && (slot.method || slot.arrow ? isCall && !ts.isOptionalChain(parent) : !isCall && (isStore ? slot.set && (slot.get || ts.isBinaryExpression(parent) && parent.operatorToken.kind === K.EqualsToken) : slot.get)))
 					accesses.push({ node, name, slot, own, via: owner.via });
 				else if (isStore) written.add(name);

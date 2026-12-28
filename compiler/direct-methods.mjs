@@ -2,6 +2,7 @@
 import ts from 'typescript';
 import { compiledNode } from './reachability.mjs';
 import { closedCalls } from './closed-calls.mjs';
+import { namedClass } from './class-families.mjs';
 import { assignedReceiver, receiverChoice, MAX_RECEIVER_TABLES } from './class-choices.mjs';
 import { parameterChoices, reserveClassDispatch } from './receiver-tables.mjs';
 import { classTags } from './class-tags.mjs';
@@ -200,7 +201,7 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 		layouts.set(node, undefined);
 		const record = records.get(node);
 		if (!record.plain || !ts.isClassDeclaration(node) || !ts.isSourceFile(node.parent)) return;
-		const base = record.base && layout(declaration(record.base));
+		const base = record.base && layout(namedClass(compiler, record.base));
 		if (record.base && !base) return;
 		const result = declaredClassMembers(node, base);
 		if (!result) return;
@@ -373,7 +374,7 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 			!(ts.isMethodDeclaration(owner) || ts.isGetAccessorDeclaration(owner) || ts.isSetAccessorDeclaration(owner))) return;
 		const record = records.get(owner.parent);
 		if (!record?.base || !layout(record.node)) return;
-		return layout(declaration(record.base))?.members;
+		return layout(namedClass(compiler, record.base))?.members;
 	}
 
 	// A type-erased view can hide a method behind a data field. Independently
@@ -443,7 +444,7 @@ export function directMethodSites(compiler, records, numericKeyProducer, retaine
 		literals.set(expr, ok);
 		return ok;
 	}
-	const ownMember = ownMethods(compiler, records, declaration, layout, numericKeyProducer);
+	const ownMember = ownMethods(compiler, records, layout, numericKeyProducer);
 	let arbitraryKeys = false, numericKeys = false;
 	function writeKey(key) {
 		// A selector's declared literal type can disagree with its value

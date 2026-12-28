@@ -15,7 +15,8 @@ const K = ts.SyntaxKind;
  * instance of its class or of a subclass. The same holds for a variable with a
  * class type that is never assigned: classes are nominal and only `instanceof`
  * narrows one. An assertion, an element that can change after its test and a
- * value from a script do not prove a class.
+ * value from a script do not prove a class. The type can also hide another
+ * class behind the shown one, so such a class counts as well.
  */
 export function instanceFields(compiler, sites, state) {
 	const { checker } = compiler, { classes, planFor, checkField, fields, constructors, inputs, methodSites, erased, reserve, keyOf, outer, unwrap, uses } = state;
@@ -89,7 +90,7 @@ export function instanceFields(compiler, sites, state) {
 			let narrowed = false;
 			for (const [own, shape] of receivers) {
 				const kind = shape.own.get(key), slot = own.info.members.get(key);
-				if (limit && !own.chain.has(limit) || !kind && !slot && expected && !own.chain.has(expected)) {
+				if (limit && !own.chain.has(limit) && (classes.families.isProven(access.expression, limit) || !classes.families.looksLike(own.decl, limit) && !classes.families.isMixed(limit)) || !kind && !slot && expected && !own.chain.has(expected)) {
 					narrowed = true;
 					if (!limit) slots.add(undefined);
 					continue;
