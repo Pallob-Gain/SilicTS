@@ -8,6 +8,7 @@ import test from 'node:test';
 import { compileSource } from '../compiler/index.mjs';
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
+import { nativeFunctions } from './native-ir.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
 const OWNERS = 2 ** 29;
@@ -132,7 +133,10 @@ main();`, { fileName: 'timer.ts' }));
 	}
 });
 
-for (const [name, text, minimum] of [['each await', source, 5], ['each await inside a try block', guarded, 30]])
+// The small async helpers run inside of their callers unless the program keeps its
+// calls. Without calls, the owners of the first program lie so close that masks name them.
+for (const [name, text, minimum, options] of [['each await', source, 5, { expandCalls: false }], ['each await inside a try block', guarded, 30, { expandCalls: false }],
+	['each await of expanded calls inside a try block', guarded, 30]])
 test(name + ' selects dead slots of its own function', { timeout: 360000 }, async t => {
 	const emitter = resolve(process.env.CARGO_TARGET_DIR || 'target', 'release', 'uvm-aot' + (process.platform === 'win32' ? '.exe' : ''));
 	if (!existsSync(emitter)) {
@@ -143,7 +147,7 @@ test(name + ' selects dead slots of its own function', { timeout: 360000 }, asyn
 	const dir = await mkdtemp(resolve('out', 'await-owners-'));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const file = name => join(dir, name);
-	await writeFile(file('app.uvm'), compileSource(text, { fileName: file('app.ts') }));
+	await writeFile(file('app.uvm'), compileSource(text, { fileName: file('app.ts'), ...options }));
 	const run = spawnSync(emitter, [file('app.uvm'), '--emit-llvm', file('app.ll'), '--emit-registration', file('app.rs'), '--emit-layout', file('app.h'),
 		'--fixed-firmware', '--target-triple', 'xtensa-esp-elf'], { encoding: 'utf8', windowsHide: true, timeout: 180000 });
 	assert.equal(run.status, 0, run.stderr);
@@ -152,10 +156,10 @@ test(name + ' selects dead slots of its own function', { timeout: 360000 }, asyn
 		rows: [...match[0].matchAll(/SuspendMask \{ pc: (\d+), first: (\d+), dead: (\d+) \}/g)].map(row => row.slice(1).map(Number)),
 	}));
 	// A call in a try block needs no Promise object when an await follows it.
-	const calls = [...(await readFile(file('app.ll'), 'utf8')).matchAll(/@uvm_aot_async_call\(ptr %ctx, i32 \d+, i32 (\d+),/g)];
-	assert.ok(calls.length > 5 && calls.every(([, flags]) => flags >= 2 ** 31));
+	const ir = await readFile(file('app.ll'), 'utf8'), calls = [...ir.matchAll(/@uvm_aot_async_call\(ptr %ctx, i32 \d+, i32 (\d+),/g)];
+	assert.ok(calls.length > (options ? 5 : 0) && calls.every(([, flags]) => flags >= 2 ** 31));
 	let lists = 0, saved = 0;
-	for (const [, id, body] of (await readFile(file('app.ll'), 'utf8')).matchAll(/^define [^@]*@uvm_aot_fn_(\d+)\([\s\S]*?\{\n([\s\S]*?)^\}/gm)) {
+	for (const [id, body] of nativeFunctions(ir)) {
 		const { owners, rows } = functions[id];
 		for (const [, pc, b, c] of body.matchAll(/%(?:value|ready)_(\d+) = call i32 @uvm_aot_await\(ptr %ctx, i32 \d+, i32 (\d+), i32 (\d+)\)/g)) {
 			// A probe that may decline (1 and 3) names the list in its operand.

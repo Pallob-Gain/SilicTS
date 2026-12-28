@@ -1246,13 +1246,14 @@ the same, because the caller's `AWAIT` still takes its turn. A body with an `AWA
 arguments, since it can outlive the call. If the frame or its texts do not fit,
 nothing has moved, and the call fails as in the interpreter.
 
-`compiler/method-inlining.mjs` also expands a small async method in a loop. The
-next instruction must await the call and be the only reader of its Promise. The
-body must hold no `AWAIT` and, apart from `THROW`, no instruction that a handler
-can catch. Its result must never be a Promise. The `AWAIT` stays, now with the
-plain result as its operand, and takes the same turn. A `THROW` of the body
-becomes the `AWAIT` of a rejected Promise, which reaches the same handler after
-the same turn.
+`compiler/method-inlining.mjs` also expands a small async function in its caller.
+The next instruction must await the call and be the only reader of its Promise. The
+body must hold no `AWAIT`, and its result must never be a Promise. The `AWAIT` stays,
+now with the plain result as its operand, and takes the same turn. An error that
+leaves the body enters a handler of its own: `PROMISE_REJECT`, `AWAIT`, `THROW`. The
+error then reaches the handler around the call after the same turn. These steps
+stand in front of that handler or behind the function, so the normal code does not
+pass them.
 
 An async body starts one frame below its caller. When it continues after a wait,
 it stands at depth 1, or at depth 2 during the turn of its caller. The host

@@ -1563,6 +1563,10 @@ five points were correct. The first three were already in the version of 2026-12
 - `verify-firmware` checked the internal RAM with the figures in `firmware.json`. It
   now measures the linker map and compares the figures. It also compares the end of
   static data, all internal RAM sections of the map and their measured sum with the ELF.
+- An async body that can fail in a call or a callback was called where the ordinary
+  form was expanded. It is expanded as well now. A handler of its own rejects and waits,
+  in front of the handler around the call or behind the function. So a loop holds the
+  same operations as in the ordinary form, also for a body with a `throw`.
 
 **Checks.** The full test run of the last commit is still open.
 

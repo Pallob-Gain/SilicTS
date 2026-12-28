@@ -204,7 +204,7 @@ main();
 	assert.ok(views.filter(([, layout]) => layout & 1 << 24).length >= 5);
 }));
 
-test('an async function with scalar work only runs like an ordinary scalar function', { timeout: 420000 }, t => compareTyped(t, `
+test('an async function with scalar work only runs like an ordinary scalar function', { timeout: 420000 }, t => compareTyped(t, { expandCalls: false, source: `
 let calls = 0;
 function clamp(x: i32, hi: i32): i32 { if (x < 0) return 0; return x > hi ? hi : x; }
 function twice(x: i32): i32 { return clamp(x * 2, 40); }
@@ -232,7 +232,7 @@ async function main(): Promise<void> {
 	await other;
 	console.log(s, r, b, calls, order.join());
 }
-await main();`, ['574 22.47703227206747 741 9 w0,w1,w2,w3,m0,m1'], ir => {
+await main();` }, ['574 22.47703227206747 741 9 w0,w1,w2,w3,m0,m1'], ir => {
 	// Only the calls with an effect and the recursion keep the async form.
 	const targets = new Set([...ir.matchAll(/@uvm_aot_async_call\(ptr %ctx, i32 \d+, i32 (\d+),/g)].map(match => match[1] % 2 ** 30));
 	assert.equal(targets.size, 4);
@@ -308,6 +308,46 @@ await w; console.log(order.join(' '));
 	assert.match(ir, /@uvm_aot_async_call/);
 	const calls = [...ir.matchAll(/@uvm_aot_async_call\(ptr %ctx, i32 \d+, i32 (\d+),/g)].map(match => match[1] % 2 ** 30);
 	assert.equal(new Set(calls).size, 3);
+}));
+
+// The body can also fail in a call or a callback. It then needs a handler that takes the turn.
+const failing = `
+const order: string[] = [];
+async function watch(): Promise<void> { for (let i = 0; i < 40; i++) { order.push('w' + i); await 0; } }
+function risky(n: i32): i32 { if (n % 4 === 3) throw new Error('n' + n); let s = 1; for (let i = 0; i < n; i++) s = s * 2 + i; return s; }
+async function call(n: i32): Promise<i32> { order.push('in' + n); const r = risky(n); order.push('out' + n); return r + 1; }
+async function own(n: i32): Promise<i32> {
+	let r = 0;
+	try { r = risky(n); } catch (e) { order.push('own ' + e.message); r = 1; } finally { order.push('fin' + n); }
+	if (n === 6) throw new Error('six');
+	return r + risky(n + 2);
+}
+async function run(f: (n: i32) => i32, n: i32): Promise<i32> { return f(n) * 2; }
+async function text(n: i32): Promise<string> { switch (n % 3) { case 0: return 'zero'; case 1: throw new Error('one'); default: return 't' + risky(n); } }
+class Meter { total: i32 = 0;
+	check(n: i32): i32 { if (n > 5) throw new Error('over ' + n); this.total += n; let k = 0; for (let i = 0; i < 3; i++) k += i * n; return k; }
+	async add(n: i32): Promise<i32> { this.total++; const v = this.check(n); this.total++; return v + this.total; } }
+async function lost(m: Meter): Promise<i32> { let s = 0; for (let i = 0; i < 9; i++) { s += await call(i); s += await m.add(i); order.push('l' + s); } return s; }
+async function all(m: Meter, f: (n: i32) => i32): Promise<string> {
+	let s = 0, out = '';
+	for (let i = 0; i < 8; i++) {
+		try { s += await own(i); s += await call(i); } catch (e) { order.push('c ' + e.message); s++; } finally { order.push('f' + i); }
+		try { try { s += await run(f, i); } finally { order.push('in' + i); } out += await text(i); } catch (e) { order.push('out ' + e.message); }
+		if (i === 3) continue;
+		try { s += await m.add(i); } catch (e) { order.push(e.message); if (i > 6) break; }
+	}
+	return s + out + m.total;
+}
+const w = watch();
+lost(new Meter()).then(v => order.push('done ' + v), (e: Error) => order.push('lost ' + e.message));
+order.push(await all(new Meter(), n => { if (n === 2 || n > 6) throw new Error('f' + n); return n + 1; }));
+await w; console.log(order.join(' '));
+`;
+test('an async body that fails in a call is expanded and keeps the task order', { timeout: 420000 }, t => compareTyped(t, failing, [
+	'w0 in0 out0 fin0 w1 in0 out0 w2 l4 in1 out1 f0 w3 in0 w4 l15 in2 out2 w5 fin1 w6 l36 in3 c n3 f1 w7 in1 w8 lost n3 out one w9 fin2 w10 in2 out2 w11 f2 w12 in2 out f2 w13 own n3 fin3 w14 in3 w15 c n3 f3 w16 in3 w17 fin4 w18 in4 out4 w19 f4 w20 in4 w21 out one w22 fin5 w23 c n7 f5 w24 in5 w25 w26 fin6 w27 c six f6 w28 in6 w29 w30 over 6 own n7 fin7 w31 in7 w32 c n7 f7 w33 in7 out f7 w34 over 7 w35 1440zerozerot58zero24 w36 w37 w38 w39',
+], ir => {
+	const calls = [...ir.matchAll(/@uvm_aot_async_call\(ptr %ctx, i32 \d+, i32 (\d+),/g)].map(match => match[1] % 2 ** 30);
+	assert.equal(new Set(calls).size, 3, 'only watch, lost and all are called');
 }));
 
 // A body without an await runs in the frame of its caller. Its own Promise is

@@ -5,6 +5,7 @@ import { followTable } from './reachability.mjs';
 import { REP } from './types.mjs';
 import { provenTypes } from './absent-operands.mjs';
 import { registerPeak, scalarBodies } from './registers.mjs';
+import { around, failingFunctions } from './idle-handlers.mjs';
 import { expansionKey } from './crowded-records.mjs';
 
 const BODY_LIMIT = 80, GROWTH_LIMIT = 600, REGISTER_LIMIT = 224, DEPTH_LIMIT = 4;
@@ -17,13 +18,15 @@ const HANDLER_LIMIT = 4096, NESTED_HANDLERS = 32;
 const ACTIVATION = new Set([OP.AWAIT, OP.GENERATOR_START, OP.GENERATOR_YIELD]);
 
 const jumps = op => op === OP.JUMP || op === OP.JUMP_FALSE;
+const ENDS = new Set([OP.JUMP, OP.RETURN, OP.THROW, OP.PANIC]);
 
-function describe(fn, arity, handlers) {
+function describe(fn, arity, handlers, fails) {
 	if (arity === undefined || fn.generator || fn.fixedRegisters || (fn.restIndex ?? 255) !== 255 ||
 		fn.instructions.length > BODY_LIMIT || fn.instructions.some(([op]) => ACTIVATION.has(op))) return;
-	// An error of an async body reaches the handler at an AWAIT, after a turn.
-	// Only a THROW can be replaced by one. The body handles its own errors at once.
-	if (fn.async && fn.instructions.some((instruction, pc) => catchable(instruction) && !handled(handlers, pc))) return;
+	// An error that leaves an async body reaches the handler at an AWAIT, after a
+	// turn. The body handles its own errors at once.
+	const rejects = !!fn.async && fn.instructions.some((instruction, pc) =>
+		(instruction[0] === OP.CALL ? fails()[instruction[2]] : instruction[0] === OP.THROW || catchable(instruction)) && !handled(handlers, pc));
 	const written = new Set(handlers.map(handler => handler.catchRegister)), windowed = new Set();
 	for (const instruction of fn.instructions) {
 		for (const register of writes(instruction)) written.add(register);
@@ -34,7 +37,7 @@ function describe(fn, arity, handlers) {
 	// The entry checks of the parameters. A call site can use the proof of
 	// its own argument instead.
 	const checks = new Map((fn.scalarInputs ?? []).map(({ register, rep }) => [register, rep]));
-	return { fn, arity, checks, windowed, written, handlers: handlers.map(handler => ({ ...handler })) };
+	return { fn, arity, checks, windowed, written, rejects, handlers: handlers.map(handler => ({ ...handler })) };
 }
 
 /** The number of handlers around an instruction. */
@@ -95,8 +98,8 @@ function countUses(functions) {
  * source position stays that of the function. The caller may suspend: its
  * registers then keep the expanded values.
  * A call of an async function is expanded if the next instruction awaits it and
- * its result cannot be a Promise. The AWAIT stays and takes the same turn. A
- * THROW that leaves the body becomes the AWAIT of a rejected Promise.
+ * its result cannot be a Promise. The AWAIT stays and takes the same turn. An
+ * error that leaves the body becomes the AWAIT of a rejected Promise.
  * Returns whether any call was expanded.
  */
 export function inlineCalls(compiler) {
@@ -108,8 +111,11 @@ export function inlineCalls(compiler) {
 		handlers.get(handler.function).push(handler);
 	}
 	const scalar = scalarBodies(compiler), returning = recursive(functions);
-	const own = id => handlers.get(id) ?? [], describeAll = () => functions.map((fn, id) =>
-		fn.receivesThis || !scalar[id] && !returning.has(id) ? describe(fn, arity.get(fn.id), own(fn.id)) : undefined);
+	const own = id => handlers.get(id) ?? [], describeAll = () => {
+		let failing;
+		const fails = () => failing ??= failingFunctions(functions, functions.map(fn => own(fn.id)));
+		return functions.map((fn, id) => fn.receivesThis || !scalar[id] && !returning.has(id) ? describe(fn, arity.get(fn.id), own(fn.id), fails) : undefined);
+	};
 	let bodies = describeAll();
 	if (!bodies.some(Boolean)) return false;
 	let expanded = false;
@@ -146,8 +152,8 @@ export function inlineCalls(compiler) {
 			const inside = loopPCs(fn.instructions);
 			const find = accepts => fn.instructions.findIndex(([op, , target], at) => (op === OP.CALL || op === OP.ASYNC_CALL) && originals[target] && accepts(target, at) &&
 				target !== fn.id && (op === OP.CALL || awaitedOnce(fn.instructions, own, at)) && origin[at].length < DEPTH_LIMIT && !origin[at].includes(target) &&
-				(!originals[target].handlers.length || compiler.handlers.length + originals[target].handlers.length <= HANDLER_LIMIT &&
-					handled(own, at) + originals[target].handlers.length <= NESTED_HANDLERS) &&
+				(!originals[target].handlers.length && !originals[target].rejects || compiler.handlers.length + originals[target].handlers.length + 2 <= HANDLER_LIMIT &&
+					handled(own, at) + originals[target].handlers.length + 1 <= NESTED_HANDLERS) &&
 				fits(target));
 			let pc = find((target, at) => inside[at] && growth + originals[target].code.length <= GROWTH_LIMIT);
 			const isLoop = pc >= 0;
@@ -187,9 +193,8 @@ function expand(compiler, fn, call, body, handlers, origin) {
 	const entries = new Set(handlers.flatMap(handler => [handler.start, handler.end, handler.catchPC]));
 	for (const [op, , , to] of code) if (jumps(op)) entries.add(to);
 	const map = Array.from({ length: body.registers }, (_, register) => base + register), prefix = [], passed = new Set();
-	const leaves = ([op], pc) => op === OP.THROW && !handled(body.handlers, pc);
-	const rejects = !!body.fn.async && body.code.some(leaves), rejected = base + body.registers + 1;
-	fn.registers += body.registers + 1 + Number(rejects);
+	const joined = base + body.registers, rejected = joined + 1, error = joined + 2;
+	fn.registers += body.registers + (body.rejects ? 3 : 1);
 	for (let i = 0; i < body.arity; i++) {
 		const register = args.base + i, source = sourceOf(code, entries, call, register, passed), check = body.checks.get(i);
 		const kept = body.windowed.has(i) || body.written.has(i) && check === undefined;
@@ -201,14 +206,14 @@ function expand(compiler, fn, call, body, handlers, origin) {
 		else map[i] = source;
 	}
 	const used = code.some((instruction, pc) => pc !== call && reads(instruction).includes(result));
-	const joined = base + body.registers, inlined = [], from = [], reached = [];
+	const inlined = [], from = [], reached = [];
 	const first = call + prefix.length;
 	// A return leaves the body. Its last one simply continues.
 	const start = [];
 	let size = 0;
 	for (const [pc, instruction] of body.code.entries()) {
 		start.push(size);
-		size += instruction[0] === OP.RETURN ? Number(used) + Number(pc !== body.code.length - 1) : rejects && leaves(instruction, pc) ? 3 : 1;
+		size += instruction[0] === OP.RETURN ? Number(used) + Number(pc !== body.code.length - 1) : 1;
 	}
 	start.push(size);
 	const end = first + size;
@@ -221,11 +226,6 @@ function expand(compiler, fn, call, body, handlers, origin) {
 			continue;
 		}
 		const next = followTable(compiler, instruction, rename(instruction, map));
-		if (rejects && leaves(instruction, pc)) {
-			// The AWAIT always throws. The THROW only ends the block.
-			emit([OP.PROMISE_REJECT, rejected, next[1], 0]);
-			emit([OP.AWAIT, rejected, rejected, 0]);
-		}
 		if (jumps(op)) next[3] = first + start[instruction[3]];
 		if (body.argumentChecks.has(pc)) (fn.inlineArgumentChecks ??= new Set()).add(next);
 		reached.push([pc, next]);
@@ -240,11 +240,15 @@ function expand(compiler, fn, call, body, handlers, origin) {
 		handler.end = position(handler.end);
 		handler.catchPC = position(handler.catchPC);
 	}
-	for (const { start: from, end: to, catchPC, catchRegister } of body.handlers) {
-		const handler = { function: fn.id, start: first + start[from], end: first + start[to], catchPC: first + start[catchPC], catchRegister: map[catchRegister] };
+	const protect = (start, end, catchPC, catchRegister) => {
+		const handler = { function: fn.id, start, end, catchPC, catchRegister };
 		handlers.push(handler);
 		compiler.handlers.push(handler);
-	}
+	};
+	const outer = body.rejects ? around(handlers, first) : undefined, site = compiler.sourceMap?.positions.get(fn.id)?.find(entry => entry.pc === call);
+	moveSources(compiler, fn, call, shift, prefix.length, from, body.positions, tail.length);
+	for (const { start: from, end: to, catchPC, catchRegister } of body.handlers)
+		protect(first + start[from], first + start[to], first + start[catchPC], map[catchRegister]);
 	const reading = (fn.scalarReads ?? []).filter(({ pc, op }) => code[pc] === op).map(read => read.pc === call
 		? tail.length ? { ...read, pc: call + shift, op: tail[0] } : undefined : { ...read, pc: position(read.pc) }).filter(Boolean);
 	const copies = new Map(reached);
@@ -252,11 +256,38 @@ function expand(compiler, fn, call, body, handlers, origin) {
 		if (copies.has(read.pc)) reading.push({ ...read, pc: first + start[read.pc], op: copies.get(read.pc), value: map[read.value] });
 	fn.scalarReads = reading.length ? reading : undefined;
 	fn.implicitReturns = fn.implicitReturns?.map(position);
-	moveSources(compiler, fn, call, shift, prefix.length, from, body.positions, tail.length);
 	fn.instructions = [...code.slice(0, call), ...added, ...code.slice(call + 1)];
-	const chain = [...origin[call], target];
-	return dropUnused(compiler, fn, handlers, register => register >= base || passed.has(register),
-		[...origin.slice(0, call), ...added.map(() => chain), ...origin.slice(call + 1)]);
+	const chain = [...origin[call], target], origins = [...origin.slice(0, call), ...added.map(() => chain), ...origin.slice(call + 1)];
+	if (body.rejects) {
+		const at = outer && ENDS.has(fn.instructions[outer.catchPC - 1][0]) ? outer.catchPC : fn.instructions.length;
+		// The AWAIT of a rejected Promise always throws. The THROW only ends the block.
+		const steps = [[OP.PROMISE_REJECT, rejected, error, 0], [OP.AWAIT, rejected, rejected, 0], [OP.THROW, error, 0, 0]];
+		insert(compiler, fn, handlers, at, steps, site);
+		if (outer) protect(at, at + steps.length, outer.catchPC, outer.catchRegister);
+		protect(first, end, at, error);
+		origins.splice(at, 0, ...steps.map(() => chain));
+	}
+	return dropUnused(compiler, fn, handlers, register => register >= base || passed.has(register), origins);
+}
+
+/**
+ * Put steps for an error into a function where the normal code does not pass:
+ * in front of the handler that receives the error, or behind the function.
+ */
+function insert(compiler, fn, handlers, at, steps, site) {
+	const move = pc => pc < at ? pc : pc + steps.length;
+	for (const instruction of fn.instructions) if (jumps(instruction[0])) instruction[3] = move(instruction[3]);
+	for (const handler of handlers) {
+		handler.start = move(handler.start);
+		handler.end = move(handler.end - 1) + 1;
+		handler.catchPC = move(handler.catchPC);
+	}
+	fn.instructions.splice(at, 0, ...steps);
+	fn.implicitReturns = fn.implicitReturns?.map(move);
+	fn.scalarReads = fn.scalarReads?.map(read => ({ ...read, pc: move(read.pc) }));
+	const entries = compiler.sourceMap?.positions.get(fn.id);
+	if (entries) compiler.sourceMap.positions.set(fn.id, [...entries.filter(entry => entry.pc < at),
+		...site ? steps.map((_, i) => ({ ...site, pc: at + i })) : [], ...entries.filter(entry => entry.pc >= at).map(entry => ({ ...entry, pc: move(entry.pc) }))]);
 }
 
 /** Give each expanded instruction the position of its original. */
