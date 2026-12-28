@@ -851,12 +851,12 @@ render(App, { display: createDisplay() });
 // stays within compareTyped's budget of 100,000 instructions. Values stay
 // below 1e21 and away from tiny fractions, where String() differs from Node.
 const BOUNDARY = {
-	start: ['0', '-0', '1', '-1', '0.5', '-0.5', '7', '2147483640', '2147483646', '2147483647', '-2147483648', '-2147483647',
+	start: ['0', '-0.0', '1', '-1', '0.5', '-0.5', '7', '2147483640', '2147483646', '2147483647', '-2147483648', '-2147483647',
 		'9007199254740980', '-9007199254740980', '4294967290'],
-	bound: ['0', '-0', '1', '-1', '0.5', '2.5', '-1.5', '10', '17', 'NaN', 'Infinity', '-Infinity', '2147483647',
+	bound: ['0', '-0.0', '1', '-1', '0.5', '2.5', '-1.5', '10', '17', 'NaN', 'Infinity', '-Infinity', '2147483647',
 		'2147483648', '2147483647.5', '-2147483648', '-2147483649', '9007199254740992', '9007199254740995', '4294967296'],
-	step: ['1', '2', '3', '7', '0.5', '0', '-1', '-0', 'NaN', '2147483647', '1.5'],
-	initial: ['0', '-0', '0.5', '-3', '9007199254740900'],
+	step: ['1', '2', '3', '7', '0.5', '0', '-1', '-0.0', 'NaN', '2147483647', '1.5'],
+	initial: ['0', '-0.0', '0.5', '-3', '9007199254740900'],
 };
 const ASCENDING = [['<', '++'], ['<=', '++'], ['<', '+= step'], ['<=', '+= step'], ['!==', '++'], ['!==', '+= 2'], ['<', '+= 3']];
 const DESCENDING = [['>', '--'], ['>=', '--'], ['>', '-= step'], ['>=', '-= step'], ['!==', '--'], ['>=', '-= 3']];
@@ -866,9 +866,10 @@ const BODIES = [
 	'sum += i * K;',
 	'sum = i * K;',
 	'sum = -i;',
-	'sum += BYTES[i & 63];',
-	'sum += SAMPLES.readInt16LE((i & 31) * 2);',
-	'if ((i & 3) === 1) continue;\n\t\tsum += i;',
+	// Any other index is an error.
+	'if (i >= 0 && i < 64 && i % 1 === 0) sum += BYTES[i];',
+	'if (i >= 0 && i < 32 && i % 1 === 0) sum += SAMPLES.readInt16LE(i * 2);',
+	'if (i % 4 === 1) continue;\n\t\tsum += i;',
 	'if (i === T) break;\n\t\tsum += i + 1;',
 	'for (let j = 0; j < M; j++) sum += i + j;',
 	// Writes of the counter inside its own loop: on exit paths, temporarily
@@ -878,6 +879,10 @@ const BODIES = [
 	'if (i === T) { i = W; return show(sum) + \' \' + show(i) + \' returned\'; }\n\t\tsum += i;',
 	'const t = i;\n\t\ti = W;\n\t\tsum += i;\n\t\ti = t;',
 	'let c = 0;\n\t\tfor (c = 0; c < 3; c++) {\n\t\t\tif (c === M) { c = W; break; }\n\t\t}\n\t\tsum += c;',
+	// Calculations and errors that leave the loop or an iteration.
+	'if (i === T) return show(sum * 0.5 - i) + \' \' + show(-sum) + \' left\';\n\t\tsum += i;',
+	'try { if (i === T) throw new Error(show(i)); sum += i; } catch (error) { sum += i * K; }',
+	'try { if (runs > M) throw new Error(show(sum)); sum += i; } catch (error) { sum = sum - i; break; }',
 ];
 
 /** A seeded program of integer loop shapes for tools/typed-fuzz.mjs. */
@@ -894,7 +899,7 @@ export function loopFixture(initial) {
 		// Exercise local and captured buffer receivers independently.
 		const local = pick(4) !== 0;
 		// Whole-word placeholders: BYTES and SAMPLES contain T and M.
-		const body = choose(BODIES).replace(/\bK\b/, choose(['2', '-1', '-0', '3', '0.5'])).replace(/\bT\b/, choose(['3', '-2', '7', '2147483647']))
+		const body = choose(BODIES).replace(/\bK\b/, choose(['2', '-1', '-0.0', '3', '0.5'])).replace(/\bT\b/, choose(['3', '-2', '7', '2147483647']))
 			.replace(/\bM\b/, String(1 + pick(3))).replace(/\bW\b/, choose(['5000000000', '-3000000000', '2147483648', '-2147483649', '4294967296', '7']))
 			.replace('BYTES', local ? 'data' : 'bytes').replace('SAMPLES', local ? 'pcm' : 'samples');
 		// The update runs before the test (and so also before the test that
