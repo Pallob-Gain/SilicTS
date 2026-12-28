@@ -6,9 +6,10 @@ import { compareCountdown, compareTyped } from './typed-executors.mjs';
 const message = 'call stack depth exceeds 32 frames';
 
 // A kernel deeper than one frame calls its ordinary function at the limit.
-// The poll before it is no source of the trap's position.
+// The poll before it is no source of the trap's position. A function that
+// stands in its caller needs no frame, so the program itself gets further.
 function limit(t, source, logs, owner) {
-	return compareTyped(t, source, logs, (ir, failure) => {
+	return compareTyped(t, { source, expandCalls: false, checkExpanded: false }, logs, (ir, failure) => {
 		assert.equal(failure.function, owner);
 		assert.ok(failure.pc > 0);
 	}, message, async app => {
