@@ -72,6 +72,22 @@ test('a registered callback can reach a recursive chain even if one callee disap
 	});
 });
 
+test('a specialized copy counts like the function that it comes from', () => {
+	const dead = `define internal i32 @uvm_aot_fn_1_body(ptr %ctx, ptr %position) {
+  ret i32 1
+}
+`;
+	const live = llvm.replace('  ret i32 3', '  %n = call i32 @uvm_aot_fn_1_body(ptr %ctx, ptr %position)\n  ret i32 %n');
+	for (const copy of ['uvm_aot_fn_1_body', 'uvm_aot_fn_1_body.4', 'uvm_aot_fn_1_body.specialized.1']) {
+		const symbols = linked + '40000300 t ' + copy + '\n';
+		assert.equal(validateLinkedAotReachability(live + dead, registration, symbols).foldedAliases, 0);
+		assert.throws(() => validateLinkedAotReachability(llvm + dead, registration, symbols), /unreachable linked symbol uvm_aot_fn_1_body/);
+	}
+	const kernel = linked + '40000300 t uvm_aot_scalar_kernel_3.specialized.2\n';
+	assert.equal(validateLinkedAotReachability(llvm, registration, kernel).foldedAliases, 0);
+	assert.throws(() => validateLinkedAotReachability(llvm, registration.replace(/.*invoke:.*\n/, ''), kernel), /unreachable linked symbol uvm_aot_scalar_kernel_3/);
+});
+
 test('an emitted adapter needs a registration or another reachable reference', () => {
 	const absent = registration.replace(/.*invoke:.*\n/, '');
 	for (const name of ['scalar_adapter_3', 'scalar_kernel_3', 'fn_99'])

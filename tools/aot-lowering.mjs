@@ -4,6 +4,13 @@ import { CURRENT_PACKAGE_MAGIC, CURRENT_PACKAGE_VERSION } from '../compiler/opco
 
 export const TYPED_AOT_ABI_VERSION = 10;
 
+/**
+ * The emitted function behind a symbol of the target object. LLVM can
+ * specialize an internal function for some of its calls and adds a number to
+ * the name of each copy. An original that nothing calls any more disappears.
+ */
+export const emittedFunction = symbol => symbol.replace(/(?:(?:\.specialized)?\.\d+)+$/, '');
+
 // Fail before toolchain setup or output creation. The Rust verifier still
 // validates the complete package before it is used.
 export function requireCurrentPackage(binary) {

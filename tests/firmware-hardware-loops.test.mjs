@@ -325,6 +325,26 @@ test('a function whose loop count is overwritten keeps ordinary loops', xtensa, 
 	assert.equal(existsSync(assembly + '.ll'), false);
 });
 
+test('a specialized copy keeps the loops of its function ordinary', xtensa, async t => {
+	const p = Array.from({ length: 13 }, (_, i) => 'p' + i);
+	const options = application(t, `static __attribute__((noinline)) unsigned mix(unsigned *a, unsigned n, unsigned m, unsigned k) {
+		unsigned ${p.map((name, i) => `${name} = a[${i + 16}]`).join(', ')};
+		for (unsigned j = 0; j < m; j++) for (unsigned i = 0; i < n; i++) {
+			${p.map((name, i) => i % 3 ? `${name} ^= p${i - 1};` : `${name} += a[${i}] ^ (i * k);`).join(' ')}
+			a[i & 15] = p2;
+		}
+		return ${p.join(' + ')};
+	}
+	unsigned first(unsigned *a, unsigned n) { return mix(a, n, 7, 3) + 1; }
+	unsigned second(unsigned *a, unsigned n) { return mix(a, n, n, 5) ^ 2; }
+	`);
+	options.flags.push('-mllvm', '-force-specialization');
+	assert.deepEqual((await compileHardwareLoops(options)).ordinary, ['mix']);
+	const names = [...options.disassemble(options.object).matchAll(/^[\da-f]+ <(.+)>:$/gm)].map(match => match[1]);
+	assert.ok(names.some(name => /^mix\.specialized\.\d+$/.test(name)), names.join(' '));
+	assert.deepEqual(hardwareLoopFunctions(options.disassemble(options.object)), []);
+});
+
 test('a function behind a jump table keeps its literals in reach', xtensa, async t => {
 	const cases = [...'efghij'];
 	const options = application(t, `void ${cases.map(name => name + '(void)').join(', ')};

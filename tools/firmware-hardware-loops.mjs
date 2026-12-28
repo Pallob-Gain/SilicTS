@@ -5,6 +5,7 @@
 // and LCOUNT only in interrupt frames. A voluntary task switch does not, but it
 // starts with a call, and the checks reject a loop that can reach one.
 import { readFile, rm, writeFile } from 'node:fs/promises';
+import { emittedFunction } from './aot-lowering.mjs';
 import { layoutHardwareLoops } from './firmware-loop-layout.mjs';
 import { checkHardwareLoops, losesLoopCount } from './firmware-xtensa-transfers.mjs';
 
@@ -70,11 +71,12 @@ export async function compileHardwareLoops({ ir, ...options }) {
 			const { unfit, joined, skipped } = await assembleLoops({ ...options, ir: ordinary.size ? copy : ir });
 			const names = unfit.length ? unfit : functions(options.disassemble(options.object)).filter(({ lines }) => losesLoopCount(lines)).map(({ name }) => name);
 			if (!names.length) return { joined, skipped, ordinary: [...ordinary].sort() };
-			for (const name of names) {
+			const module = await readFile(ir, 'utf8');
+			for (const name of new Set(names.map(symbol => module.includes(`@${symbol}(`) ? symbol : emittedFunction(symbol)))) {
 				if (ordinary.has(name)) throw new Error(`LLVM ignores the loop setting of ${name}`);
 				ordinary.add(name);
 			}
-			await writeFile(copy, withoutLoops(await readFile(ir, 'utf8'), ordinary));
+			await writeFile(copy, withoutLoops(module, ordinary));
 		}
 	} finally {
 		await rm(copy, { force: true });

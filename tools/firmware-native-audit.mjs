@@ -1,6 +1,7 @@
 // SilicTS host-side native helper audit. Project license not selected.
 // The IR identifies sites. The ELF independently identifies retained functions
 // and direct call edges after inlining. Neither set measures execution frequency.
+import { emittedFunction } from './aot-lowering.mjs';
 import { gapReason, gapReasons } from './firmware-gap-reasons.mjs';
 import { linkedHardwareLoops } from './firmware-hardware-loops.mjs';
 import { checkHardwareLoops, collectTransfers } from './firmware-xtensa-transfers.mjs';
@@ -12,7 +13,7 @@ import { isDeepStrictEqual } from 'node:util';
 
 export const helperReportFile = 'application.helpers.json';
 const generated = /^uvm_aot_(fn|scalar_adapter|scalar_kernel)_(\d+)(?:_\w+)?$/;
-const helper = name => /^uvm_(?:aot_|machine_|kernel_|str_|sref_|sview_|fnv1a)/.test(name) && !generated.test(name);
+const helper = name => /^uvm_(?:aot_|machine_|kernel_|str_|sref_|sview_|fnv1a)/.test(name) && !generated.test(emittedFunction(name));
 
 // These are the obligations at a boundary, not proof that the compiler
 // cannot discharge them. Leave unclassified Value operations visible.
@@ -154,7 +155,7 @@ function inspectCalls(owners, targets, dump, linked, loopFunctions) {
 			lines.get(index).push(line);
 		}
 		for (let j = i; j < next; j++) {
-			const range = ranges[j], [{ symbol }] = range.bodies;
+			const range = ranges[j], { symbol } = range;
 			if (!loopFunctions.has(symbol) && checkHardwareLoops(lines.get(j) ?? [], symbol))
 				throw new Error('Unrecorded hardware loop in ' + symbol);
 			for (const { at, dest } of collectTransfers(lines.get(j) ?? [], range.start, range.stop)) {
@@ -179,7 +180,7 @@ function inspectCalls(owners, targets, dump, linked, loopFunctions) {
 // `loopFunctions` names the functions built with hardware loops, if any.
 export function firmwareNativeAudit(llvm, symbols, dump, loopFunctions) {
 	const { bodies, helpers, linked } = collectIr(llvm);
-	const owners = new Map(), targets = new Map(), runtime = [], retained = [];
+	const owners = new Map(), targets = new Map(), runtime = [], retained = [], placed = new Set();
 	for (const line of symbols.split(/\r?\n/)) {
 		const entry = /^\s*([\da-f]+)\s+(?:([\da-f]+)\s+)?[TtWw]\s+(.+?)\s*$/i.exec(line);
 		if (!entry) continue;
@@ -192,15 +193,18 @@ export function firmwareNativeAudit(llvm, symbols, dump, loopFunctions) {
 			retained.push({ start, stop });
 			(helpers[name] ??= describe(name)).linkedBytes = bytes;
 		}
-		if (!generated.test(name)) continue;
-		const body = bodies[name];
-		if (!body || !bytes || bytes > 16 * 1024 * 1024 || body.linkedBytes !== null)
+		// Each specialized copy belongs to the body that it comes from.
+		const source = emittedFunction(name);
+		if (!generated.test(source)) continue;
+		const body = bodies[source];
+		if (!body || !bytes || bytes > 16 * 1024 * 1024 || placed.has(name))
 			throw new Error('Missing, ambiguous or invalid generated body ' + name);
-		body.linkedBytes = bytes;
-		if (!owners.has(start)) owners.set(start, { start, stop, bodies: [] });
+		placed.add(name);
+		body.linkedBytes = (body.linkedBytes ?? 0) + bytes;
+		if (!owners.has(start)) owners.set(start, { symbol: name, start, stop, bodies: [] });
 		const owner = owners.get(start);
 		owner.stop = Math.max(owner.stop, stop);
-		owner.bodies.push(body);
+		if (!owner.bodies.includes(body)) owner.bodies.push(body);
 	}
 	if (!owners.size) throw new Error('No linked AOT bodies for native helper audit');
 	inspectCalls(owners, targets, dump, linked, new Set(loopFunctions));
@@ -220,7 +224,7 @@ export function firmwareNativeAudit(llvm, symbols, dump, loopFunctions) {
 		}
 	}
 	// A folded alias shares exactly one set of physical transfers.
-	for (const { bodies: [body] } of owners.values()) {
+	for (const body of new Set([...owners.values()].map(owner => owner.bodies[0]))) {
 		totals.unresolvedTransfers += body.unresolvedTransfers;
 		for (const [name, refs] of Object.entries(body.calls)) {
 			const count = refs.linkedOffsets.length;

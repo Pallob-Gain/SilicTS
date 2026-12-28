@@ -116,6 +116,28 @@ test('site report separates emitted PCs, eliminated symbols, direct and unresolv
 	assert.throws(() => validateNativeAudit(summary, report, saved.replace('NG7', 'NG6')), /differs/);
 });
 
+test('specialized copies belong to the body that they come from', () => {
+	// A private body takes the place of the scalar adapter and calls a map helper.
+	const rename = text => text.replaceAll('uvm_aot_scalar_adapter_3', 'uvm_aot_fn_3_body').replace('call0 42001050 <uvm_machine_sin_f32>', 'call0 42001010 <uvm_aot_map_get_word>');
+	const module = rename(ir), code = rename(disassembly);
+	const original = firmwareNativeAudit(module, rename(symbols), () => code);
+	const copied = firmwareNativeAudit(module, rename(symbols).replace('T uvm_aot_fn_3_body', 't uvm_aot_fn_3_body.specialized.1'), () => code);
+	assert.deepEqual(copied, original);
+	assert.equal(copied.helpers['uvm_aot_fn_3_body.specialized.1'], undefined);
+
+	// Two copies are two ranges of the same body.
+	const pair = firmwareNativeAudit(module, rename(symbols).replace('00000008 T uvm_aot_fn_3_body', '00000003 t uvm_aot_fn_3_body.specialized.1')
+		+ '\r\n42000020 00000004 t uvm_aot_fn_3_body.specialized.2', () => code + '\r\n42000020:  call0 42001010 <uvm_aot_map_get_word>');
+	const body = pair.bodies.uvm_aot_fn_3_body;
+	assert.equal(body.linkedBytes, 7);
+	assert.equal(body.calls.uvm_aot_map_get_word.linkedOffsets.length, 2);
+	assert.equal(pair.totals.generatedBytes, 24 + 7);
+	assert.equal(pair.totals.helperBytes, original.totals.helperBytes);
+	assert.equal(pair.totals.linkedGapSites, original.totals.linkedGapSites + 1);
+	assert.throws(() => firmwareNativeAudit(module, rename(symbols) + '\r\n42000030 00000004 t uvm_aot_fn_8_body.specialized.1', () => code),
+		/invalid generated body uvm_aot_fn_8_body.specialized.1/);
+});
+
 test('a remaining helper call is explained by proven register facts, never by its name alone', () => {
 	// r0 i32, r1 string, r2 record, r3 without a proof, r4 boolean.
 	const facts = 'b' + '3' + 'r' + '.' + '2';
