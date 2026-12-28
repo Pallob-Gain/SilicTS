@@ -450,7 +450,7 @@ function copiedScalarCaptures(compiler, uses, scalar) {
 	// captures, class environments and TDZ reads keep the shared cell.
 	// Only copy exact scalar producers into escaping closures. The separate
 	// module proof may also forward a non-escaping instance reference.
-	const copiedCaptures = new Set();
+	const copiedCaptures = new Set(), { callers } = compiler.asyncLanguage.directCalls;
 	for (const symbol of compiler.asyncLanguage.captured) {
 		const decl = symbol.valueDeclaration, reads = uses.get(symbol);
 		if (!decl || !binding(decl) || !(decl.parent.flags & ts.NodeFlags.Const) ||
@@ -459,8 +459,10 @@ function copiedScalarCaptures(compiler, uses, scalar) {
 		if (!ts.isVariableStatement(statement) || !ts.isBlock(block)) continue;
 		const owner = ts.findAncestor(block, ts.isFunctionLike);
 		if (!owner || ts.isClassElement(owner)) continue;
-		if (reads.every(read => {
-			if (read.pos < statement.end || ts.isAssignmentTarget(outer(read))) return false;
+		// The direct call of a constant function reads its variables as well.
+		const passed = new Set();
+		const isCopy = read => {
+			if (read.pos < statement.end) return false;
 			let nested = false;
 			for (let node = read.parent; node; node = node.parent) {
 				if (node === block) return true;
@@ -469,9 +471,14 @@ function copiedScalarCaptures(compiler, uses, scalar) {
 				if (nested || node.pos < statement.end ||
 					!(ts.isArrowFunction(node) || ts.isFunctionExpression(node))) return false;
 				nested = true;
+				for (const call of callers.get(node) ?? []) if (!passed.has(call)) {
+					passed.add(call);
+					if (!isCopy(call)) return false;
+				}
 			}
 			return false;
-		})) copiedCaptures.add(symbol);
+		};
+		if (reads.every(read => !ts.isAssignmentTarget(outer(read)) && isCopy(read))) copiedCaptures.add(symbol);
 	}
 	return copiedCaptures;
 }

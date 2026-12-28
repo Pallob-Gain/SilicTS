@@ -95,12 +95,6 @@ export class NumericAdapters {
 			startup.scopes[0].set(cell, { register, cell: true, mutable: false });
 		}
 	}
-	capture(fn, node, captures) {
-		const cell = this.nodes.get(node)?.cell;
-		if (!cell) return;
-		const local = fn.localSymbol(cell) ?? this.compiler.asyncLanguage.startup?.localSymbol(cell);
-		if (local) captures.set(cell, local);
-	}
 	directTarget(fn, node, plan) {
 		const ref = ts.skipParentheses(node);
 		if (!plan.stable || !ts.isFunctionDeclaration(plan.declaration) || fn.componentContext ||

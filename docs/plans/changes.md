@@ -1573,8 +1573,42 @@ general form.
 
 ## Captured variables of direct calls (2026-12-28)
 
+A direct call of a function, method or accessor passes the captured variables of its
+callee as leading arguments. The caller therefore captures them too. Several walks through
+the source found these variables, and they did not agree. Programs were refused, stopped or,
+in one case, printed a wrong number.
+
+- `compiler/captured-variables.mjs` now finds the variables of all functions, classes and
+  constructors together, before any code is emitted. The caller, the callee and the function
+  that creates the closure ask the same table.
+- A method that calls the function around it again no longer takes the variables of that
+  function. In `const f = (n: i32): i32 => { let c = 0; do { c++; const o = { go() { return f(n - 1); } }; ... } }`
+  the writes after the first round got lost.
+- Functions, members and classes that nothing uses have no captured variables.
+- A constant that is passed as a plain value (`copiedScalarCaptures`, `moduleOwner`) gets a
+  cell if a method or class reads it through a direct call.
+- Inside of a class its name is another variable than outside. Calls in both directions now
+  use the right one.
+- A call that cannot name a variable of its callee, such as one of a class in a block, uses
+  the object of the function.
+- The defaults of parameters and patterns belong to the function, also for `this`, for click
+  handlers and for the entry function of a thread.
 - The base class and the decorators of a class in a branch stopped the program with
   "uninitialized register" when the branch did not run. Every version had this fault.
+- One pass finds all calls that have no room for their variables. Before, each of them
+  started the compiler again. A chain of 8 classes with 20 counters each compiled seven more
+  times. It now compiles once, like the programs of 16 functions that each call two methods.
+  Compared with the compiler before direct calls, eight such programs take 0.8 to 1.2
+  times the CPU time.
+- Startup of a program with many classes keeps the variables that its classes only pass on.
+  If they do not fit, these classes call each other through the object. In a chain of classes
+  with four counters each, 56 compile and 62 need too many registers, as before direct calls.
+
+`tests/captured-calls.test.mjs` compares 77 programs in the interpreter and native code. The
+expected values come from Node. In about 800 random programs with classes, objects, blocks,
+defaults and calls back into the function around them, the interpreter printed the same as Node,
+except where an `i32` wraps. The compiler refuses about 45 of them as before, and about 20
+reach the limit of 32 calls.
 
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 

@@ -49,6 +49,8 @@ export class CallbackContracts {
 	captures(root, contract) {
 		const compiler = this.compiler, visited = new Set([root]);
 		const scalarFlags = ts.TypeFlags.BooleanLike | ts.TypeFlags.StringLike | ts.TypeFlags.Null | ts.TypeFlags.Undefined;
+		// The code of a function includes the defaults of its parameters.
+		const enter = fn => { fn.parameters.forEach(visit); visit(fn.body); };
 		const visit = node => {
 			if (ts.isTypeNode(node)) return;
 			// Static function namespaces lower to direct calls, without reading or
@@ -58,7 +60,7 @@ export class CallbackContracts {
 				&& node.parent.expression === node && !node.parent.questionDotToken) {
 				const target = compiler.graph.functionDeclaration(node);
 				if (target) {
-					if (target.body && !visited.has(target)) { visited.add(target); visit(target.body); }
+					if (target.body && !visited.has(target)) { visited.add(target); enter(target); }
 					return;
 				}
 			}
@@ -74,7 +76,7 @@ export class CallbackContracts {
 				const symbol = compiler.resolveSymbol(node), declaration = symbol?.valueDeclaration;
 				if (declaration && ![...visited].some(scope => contains(scope, declaration)) && !declaration.getSourceFile().isDeclarationFile) {
 					if (ts.isFunctionDeclaration(declaration)) {
-						if (!visited.has(declaration)) { visited.add(declaration); visit(declaration.body); }
+						if (!visited.has(declaration)) { visited.add(declaration); enter(declaration); }
 					} else if (ts.isClassDeclaration(declaration)) {
 						if (!contract.transferable.has(declaration)) compiler.fail(node, 'An isolated thread cannot capture an ordinary class constructor');
 					} else if (ts.isVariableDeclaration(declaration) || ts.isParameter(declaration) || ts.isBindingElement(declaration)) {
@@ -85,7 +87,7 @@ export class CallbackContracts {
 						if (!shared) {
 							const callable = this.callback(node);
 							if (callable) {
-								if (!visited.has(callable)) { visited.add(callable); visit(callable.body); }
+								if (!visited.has(callable)) { visited.add(callable); enter(callable); }
 							} else {
 								const immutable = ts.isVariableDeclaration(declaration) && ts.isVariableDeclarationList(declaration.parent)
 									&& !!(declaration.parent.flags & ts.NodeFlags.Const);
@@ -98,6 +100,6 @@ export class CallbackContracts {
 			}
 			ts.forEachChild(node, visit);
 		};
-		visit(root.body);
+		enter(root);
 	}
 }

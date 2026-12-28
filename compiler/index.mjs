@@ -47,6 +47,7 @@ import { isHtmlSource, lowerHtmlSource } from './ssr.mjs';
 import { publicResources } from './resources.mjs';
 import { BindingRegistry } from './bindings.mjs';
 import { CallbackContracts } from './callback-contracts.mjs';
+import { Captures } from './captured-variables.mjs';
 import { ImageAssets, assetMode } from './assets.mjs';
 import { FontAssets, fontSourceBrand } from './fonts.mjs';
 import { compilerLibraries, machineLibraryFiles } from './libraries.mjs';
@@ -103,9 +104,11 @@ export function compileSourceArtifact(source, options) {
 	// without some of them.
 	const crowding = new Crowding(), closedCalls = new Set();
 	for (let copyCleanups = true, dropHandlers = true;;) {
+		const { size } = closedCalls;
 		try { return compileProgram(source, { ...options, copyCleanups, dropHandlers }, crowding.refused, closedCalls); }
 		catch (error) {
-			if (error.closedCalls) continue;
+			// Each of these attempts closes at least one more call, so they end.
+			if (error.closedCalls && closedCalls.size > size) continue;
 			if (error.copiedCleanups && copyCleanups) copyCleanups = false;
 			else if (error.droppedHandlers && dropHandlers) dropHandlers = false;
 			else if (!crowding.retry(error)) throw crowding.error ?? error;
@@ -768,22 +771,7 @@ class BootstrapCompiler extends Compiler {
 		this.sdk = new BindingRegistry(program, checker, catalog);
 		this.callbackContracts = new CallbackContracts(this, catalog.contracts);
 	}
-	compile() {
-		this.presentSteps.missing = findMissingReads(this.program, this.program.getTypeChecker(), call => !!this.consoleKind(call));
-		this.graph = new SourceGraph(this.checker, (node, message) => this.fail(node, message), {
-			sourceModules: new Set(Object.keys(this.sourceModules)),
-			nativeSources: this.sdk.nativeSources,
-		});
-		this.graph.visit(this.sourceFile, true);
-		this.graph.finalize();
-		// Whole-program type flow: reachability, class sets and dead class/member
-		// pruning (disabled by --no-prune; the analysis results stay available).
-		this.typeFlow = analyzeTypeFlow({ checker: this.checker, graph: this.graph, inertValues: inertModuleValues(this),
-			projectedMethod: expression => this.sdk.nativeMethods.get(this.checker.getSymbolAtLocation(expression.name)) }, { prune: this.prune !== false });
-		this.unusedClassMembers = this.typeFlow.unusedMembers;
-		const unusedClasses = this.unusedClasses = this.typeFlow.unusedClasses;
-		this.unusedModuleValues = this.typeFlow.unusedValues;
-		this.apiSymbols = this.graph.apiSymbols;
+	planCalls() {
 		this.asyncLanguage = new AsyncLanguage(this);
 		this.bufferLanguage = new BufferLanguage(this);
 		this.libraryLanguage = new LibraryLanguage(this);
@@ -800,6 +788,32 @@ class BootstrapCompiler extends Compiler {
 			this.modulePropertyReads = reads;
 			for (const symbol of values.keys()) this.asyncLanguage.captured.delete(symbol);
 			for (const symbol of objects) this.asyncLanguage.captured.delete(symbol);
+		}
+		this.captures = new Captures(this);
+		this.captures.solve();
+	}
+	compile() {
+		this.presentSteps.missing = findMissingReads(this.program, this.program.getTypeChecker(), call => !!this.consoleKind(call));
+		this.graph = new SourceGraph(this.checker, (node, message) => this.fail(node, message), {
+			sourceModules: new Set(Object.keys(this.sourceModules)),
+			nativeSources: this.sdk.nativeSources,
+		});
+		this.graph.visit(this.sourceFile, true);
+		this.graph.finalize();
+		// Whole-program type flow: reachability, class sets and dead class/member
+		// pruning (disabled by --no-prune; the analysis results stay available).
+		this.typeFlow = analyzeTypeFlow({ checker: this.checker, graph: this.graph, inertValues: inertModuleValues(this),
+			projectedMethod: expression => this.sdk.nativeMethods.get(this.checker.getSymbolAtLocation(expression.name)) }, { prune: this.prune !== false });
+		this.unusedClassMembers = this.typeFlow.unusedMembers;
+		const unusedClasses = this.unusedClasses = this.typeFlow.unusedClasses;
+		this.unusedModuleValues = this.typeFlow.unusedValues;
+		this.apiSymbols = this.graph.apiSymbols;
+		// A constant function without room for its variables needs an object.
+		// Only the plans that depend on the direct calls start again.
+		for (;;) {
+			const { size } = this.closedCalls;
+			try { this.planCalls(); break; }
+			catch (error) { if (!error.closedCalls || this.closedCalls.size === size) throw error; }
 		}
 		const startup = new FunctionCompiler(this, 'startup', false);
 		this.asyncLanguage.startup = startup;

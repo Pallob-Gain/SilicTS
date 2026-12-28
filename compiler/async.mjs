@@ -7,9 +7,8 @@ import { callbackPlans, privateCallback } from './private-callbacks.mjs';
 import { localArrow, localArrowCell, callLocalArrow } from './local-arrows.mjs';
 import { namedPackedCallback } from './packed-callbacks.mjs';
 import { inlineCallback } from './array-callbacks.mjs';
-import { innerConstructions } from './class-layouts.mjs';
 import { helperKey } from './module-owners.mjs';
-import { CALL_SLOTS, DirectCalls, compileAgain, fitCaptures, selectorKey } from './direct-calls.mjs';
+import { CALL_SLOTS, DirectCalls, compileAgain, selectorKey } from './direct-calls.mjs';
 
 const asyncModifier = node => node.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AsyncKeyword) ?? false;
 const isFunction = node => ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node) ||
@@ -112,7 +111,7 @@ export class AsyncLanguage {
 				const fn = this.compiler.graph.functionDeclaration(node);
 				if(fn&&this.compiler.graph.functions.has(fn)&&!this.directCalls.functions.has(fn)&&(!ts.isSourceFile(fn.parent)||this.isFunctionValue(node)))this.namedValues.set(fn,this.compiler.bindingSymbol(node));
 				if (fn && this.compiler.graph.functions.has(fn) && !reachable.has(fn)) {
-					reachable.add(fn);this.reachableFunctions.add(fn);for(const parameter of fn.parameters)if(parameter.initializer)visit(parameter.initializer);visit(fn.body);
+					reachable.add(fn);this.reachableFunctions.add(fn);fn.parameters.forEach(visit);visit(fn.body);
 				}
 			}
 			if (ts.isIdentifier(node)) {
@@ -195,70 +194,16 @@ export class AsyncLanguage {
 			if (item.kind === ts.SyntaxKind.ThisKeyword || item.kind === ts.SyntaxKind.SuperKeyword) thisUsed = true;
 			ts.forEachChild(item, scanThis);
 		};
+		parameters.forEach(scanThis);
 		scanThis(declaration.body);
 		const captureThis=ts.isArrowFunction(declaration)&&thisUsed&&fn.thisRegister!==undefined;
 		const receivesThis=!ts.isArrowFunction(declaration)&&(thisUsed||declaration.parameters.some(parameter=>parameter.name?.text==='this'));
 		const lexicalClass=fn.classContext&&ancestor(declaration,fn.classContext.node)?fn.classContext:undefined;
 		const slots = Number(captureThis) + Number(receivesThis) + parameters.length;
-		const captures = fitCaptures(compiler, declaration, CALL_SLOTS - slots, pairs => {
-			const captures = new Map(), visitedFunctions = new Set([declaration]);
-			// A direct call of a named function needs the variables that the callee
-			// reads from outside. A chain of calls that enters the function that owns
-			// the variable creates a new one there.
-			const reads = [], callers = new Map(), entered = [];
-			let reader = declaration;
-			const isFree = (target, at, seen = new Set()) => {
-				if (seen.has(at) || ancestor(target, at)) return false;
-				seen.add(at);
-				return at === declaration || [...callers.get(at)].some(caller => isFree(target, caller, seen));
-			};
-			if(lexicalClass&&compiler.classes.needsEnvironment(lexicalClass,declaration)){const local=fn.localSymbol(lexicalClass.token);if(local)captures.set(lexicalClass.token,local);}
-			const enter = called => {
-				const at = reader;
-				if (!callers.has(called)) callers.set(called, new Set());
-				callers.get(called).add(at);
-				if (visitedFunctions.has(called)) return;
-				visitedFunctions.add(called);
-				reader = called;
-				for (const parameter of called.parameters) if (parameter.initializer) visit(parameter.initializer);
-				visit(called.body);
-				reader = at;
-			};
-			const visit = item => {
-				item = compiledNode(compiler, item);
-				if (!item) return;
-				// Match scanCaptures: a decorator's nested this: Class annotation
-				// names a type only. Its closure never reads the class cell.
-				if (ts.isExpressionWithTypeArguments(item)) return visit(item.expression);
-				if (ts.isTypeNode(item) || ts.isInterfaceDeclaration(item) || ts.isTypeAliasDeclaration(item)) return;
-				// A proven class test consumes the receiver's selector or tag.
-				// No constructor reference crosses this call boundary.
-				if (compiler.classGuards?.has(item)) { visit(item.left); return; }
-				if (compiler.numericAdapters) reads.push(() => compiler.numericAdapters.capture(fn, item, captures));
-				innerConstructions(compiler, item).forEach(visit);
-				const prop = compiler.components?.prop(item, fn.componentContext);
-				if (prop?.kind === 'ref') visit(prop.node);
-				if (ts.isIdentifier(item)||ts.isPropertyAccessExpression(item)) {
-					const valueSymbol=this.valueSymbol(item),symbol = valueSymbol??compiler.resolveSymbol(item);
-					const target=valueSymbol?compiler.graph.functionDeclaration(item):symbol?.valueDeclaration;
-					const at = reader, pending = entered.length ? [...entered] : entered;
-					if (target) reads.push(() => {
-						if (!isFree(valueSymbol && ts.isFunctionDeclaration(target) ? target.parent : target, at)) return;
-						const key = compiler.classes.captureKey(symbol, declaration, item);
-						const local = fn.localSymbol(compiler.classes.captureKey(key, node, declaration)) ?? this.startup?.localSymbol(symbol);
-						if (local && (!ts.isFunctionDeclaration(target) || valueSymbol)) { captures.set(key, local); for (const { symbols } of pending) symbols.add(key); }
-					});
-					const called = this.directCalls.called(item, symbol) ?? target;
-					if (called && (called !== target || ts.isFunctionDeclaration(target) && compiler.graph.functions.has(target))) enter(called);
-				}
-				compiler.classes.enterMethods(item, pairs, entered, enter);
-				ts.forEachChild(item, visit);
-			};
-			for(const parameter of declaration.parameters)if(parameter.initializer)visit(parameter.initializer);
-			visit(declaration.body);
-			for (const read of reads) read();
-			return captures;
-		});
+		const captures = new Map(), token = lexicalClass && compiler.classes.needsEnvironment(lexicalClass, declaration) && fn.localSymbol(lexicalClass.token);
+		if (token) captures.set(lexicalClass.token, token);
+		for (const [symbol, local] of compiler.captures.of(declaration, fn, node)) captures.set(symbol, local);
+		if (captures.size + slots > CALL_SLOTS) compiler.captures.release(declaration);
 		if (captures.size + slots > CALL_SLOTS) try {
 			fn.fail(node, 'Functions support at most 32 parameters and captured variables combined');
 		} catch (error) {
@@ -285,6 +230,7 @@ export class AsyncLanguage {
 			callee.captureCount + parameters.length + callee.parameterDispatch.length > CALL_SLOTS)) {
 			// An object of this function takes no selector. The class ID of the argument selects instead.
 			compiler.closedCalls.add(selectorKey(declaration));
+			compiler.captures.releaseSelectors();
 			throw compileAgain(compiler, 'A function with captured variables takes no selector');
 		}
 		const inputs = heap?.moduleViewPlans?.get(declaration)?.inputs;
@@ -345,17 +291,19 @@ export class AsyncLanguage {
 	}
 	capturePrefix(fn, callee, declaration, node) {
 		return (callee.captureSymbols ?? []).map(symbol => {
-			const local = fn.localSymbol(this.compiler.classes.captureKey(symbol, node, declaration));
+			const local = fn.localSymbol(this.compiler.captures.rename(symbol, declaration, node));
 			const copied = this.copiedCaptures?.has(symbol);
-			if (!local || (copied ? local.cell || local.mutable : !local.cell))
+			if (!local || (copied ? local.cell || local.mutable : !local.cell)) {
+				this.compiler.captures.release(declaration, symbol, node.parent);
 				fn.fail(node, 'A callback capture must reference a lexical variable in the enclosing scope');
+			}
 			return local.register;
 		});
 	}
 	/** The same arguments, or undefined if this function cannot name one of the variables. */
 	findPrefix(fn, callee, declaration, node) {
 		const isNamed = callee.captureSymbols.every(symbol => {
-			const local = fn.localSymbol(this.compiler.classes.captureKey(symbol, node, declaration));
+			const local = fn.localSymbol(this.compiler.captures.rename(symbol, declaration, node));
 			return local && (this.copiedCaptures?.has(symbol) ? !local.cell && !local.mutable : local.cell);
 		});
 		return isNamed ? this.capturePrefix(fn, callee, declaration, node) : undefined;

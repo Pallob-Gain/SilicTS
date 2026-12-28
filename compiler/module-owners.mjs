@@ -37,11 +37,19 @@ function onlyReturn(fn) {
 // use of its binding back to startup, including uses as values.
 export function moduleConsumers(compiler, root, reads, uses, chainRead, importers = false) {
 	const source = root.getSourceFile(), consumers = new Set(), direct = new Set();
+	const { callers } = compiler.asyncLanguage.directCalls, passed = new Set();
 	let startup = false;
 	function reachedAfterInit(node) {
-		if (node.getSourceFile() !== source) return false;
+		const isOther = node.getSourceFile() !== source;
+		if (isOther && !passed.has(node)) return false;
 		for (let scope = owner(node); scope; scope = owner(scope)) {
 			if (ts.isArrowFunction(scope) || ts.isFunctionExpression(scope)) {
+				// The callers of this constant need the reference as well.
+				for (const call of callers.get(scope) ?? []) {
+					if (passed.has(call)) continue;
+					passed.add(call);
+					if (!reachedAfterInit(call)) return false;
+				}
 				// Static resource callbacks have no lexical capture window.
 				const call = scope.parent;
 				if (ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression) &&
@@ -49,6 +57,7 @@ export function moduleConsumers(compiler, root, reads, uses, chainRead, importer
 				node = scope;
 				continue;
 			}
+			if (isOther) return false;
 			// Class environments and nested hoisted declarations can create
 			// cells before the first textual use. Preserve that environment.
 			if (!ts.isFunctionDeclaration(scope) || scope.parent !== source || !scope.name || !scope.body ||
@@ -60,7 +69,8 @@ export function moduleConsumers(compiler, root, reads, uses, chainRead, importer
 			consumers.add(scope);
 			return true;
 		}
-		if (node.pos < root.end) return false;
+		// Every module that calls into this one starts after it.
+		if (!isOther && node.pos < root.end) return false;
 		startup = true;
 		return true;
 	}
@@ -90,6 +100,20 @@ export function moduleConsumers(compiler, root, reads, uses, chainRead, importer
 		if (onlyCalls) direct.add(fn);
 	}
 	if (startup) return direct;
+}
+
+// Whether each function around this read, and around the direct calls that
+// pass the variable to it, exists only after the given position.
+function isReadAfter(compiler, read, fn, end, seen = new Set()) {
+	if (seen.has(read)) return true;
+	seen.add(read);
+	let point = read;
+	for (let scope = owner(read); scope !== fn; scope = owner(scope)) {
+		if (!scope || !(ts.isArrowFunction(scope) || ts.isFunctionExpression(scope))) return false;
+		if (!(compiler.asyncLanguage.directCalls.callers.get(scope) ?? []).every(call => isReadAfter(compiler, call, fn, end, seen))) return false;
+		point = scope;
+	}
+	return point.pos >= end;
 }
 
 // Prove every alias independently. An alias captured by a later arrow
@@ -125,12 +149,7 @@ export function moduleOwner(compiler, root, pending, sites, uses, { inner, outer
 				if (carried?.get(alias)?.replacements?.has(outer(read).parent)) continue;
 				return;
 			}
-			let point = read;
-			for (let scope = owner(read); scope !== fn; scope = owner(scope)) {
-				if (!scope || !(ts.isArrowFunction(scope) || ts.isFunctionExpression(scope))) return;
-				point = scope;
-			}
-			if (point.pos < alias.end) return;
+			if (!isReadAfter(compiler, read, fn, alias.end)) return;
 			reads.push(read);
 		}
 		aliases.set(local, fn);
