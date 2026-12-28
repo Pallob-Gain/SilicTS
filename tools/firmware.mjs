@@ -390,7 +390,7 @@ export async function buildFirmware(options) {
 	});
 	let threadStacks;
 	if(features.threading) {
-		threadStacks=firmwareThreadStacks({llvm:await readFile(ir,'utf8'),object:await readFile(object),runtimeArchive:await readFile(rustLibrary),mode});
+		threadStacks=firmwareThreadStacks({llvm:await readFile(ir,'utf8'),object:await readFile(object),runtimeArchive:await readFile(rustLibrary),startup:description.startup,mode});
 		await writeFile(join(directory,'thread-stacks.json'),JSON.stringify(threadStacks,null,'\t')+'\n');
 	}
 	const project=await generateProject(directory,tools,native,rustLibrary,mode==='aot'?object:null,features,board,consoleConfig,buildOptions,usbDfu,storage,guiWidgets,threadStacks,projectRoot,driverPolicies,description.application?.audio,audioCodec,audioDecoders,decoderDependency,videoDecoder,videoDependency,touchProfileSources,consoleInput,diagnosticFeatures,description.nativeImports??[],pathPrefixes,asyncHot);

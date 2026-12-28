@@ -1724,6 +1724,8 @@ fn run_worker(program: Arc<Program>, graph: Graph, worker: Arc<Worker>, group: A
             // Borrowed tables in fixed firmware, vectors in host builds.
             bindings: Default::default(),
             events: Default::default(),
+            // Only the host runs startup, once per mount. The size of a worker
+            // stack (tools/firmware-thread-stacks.mjs) relies on it.
             startup: None,
             hardware: None,
             assets,

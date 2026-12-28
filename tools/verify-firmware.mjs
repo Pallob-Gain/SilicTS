@@ -363,7 +363,7 @@ export async function verifyFirmware(directory,tools) {
 	const threadingLinked=symbols.includes(' T uvm_thread_prepare');
 	check(threadingLinked===features.threading,'Linked application threading disagrees with package features');
 	if(features.threading) {
-		const stackPlan=firmwareThreadStacks({llvm:await readFile(join(directory,'application.ll'),'utf8'),object:await readFile(join(directory,'application.o')),runtimeArchive:await readFile(join(directory,'libuvm_esp32s3.a')),mode:manifest.mode});
+		const stackPlan=firmwareThreadStacks({llvm:await readFile(join(directory,'application.ll'),'utf8'),object:await readFile(join(directory,'application.o')),runtimeArchive:await readFile(join(directory,'libuvm_esp32s3.a')),startup:description.startup,mode:manifest.mode});
 		check(JSON.stringify(stackPlan)===JSON.stringify(manifest.threadStacks),'Automatic thread stack plan disagrees with target metadata');
 		check((await readFile(join(directory,'project/main/uvm_thread_config.h'),'utf8'))===firmwareThreadStackHeader(stackPlan),'Generated thread stack allocations changed');
 		check(resolvedConfig.FREERTOS_CHECK_STACKOVERFLOW_CANARY&&resolvedConfig.FREERTOS_WATCHPOINT_END_OF_STACK,'Thread firmware must retain stack-overflow protection');

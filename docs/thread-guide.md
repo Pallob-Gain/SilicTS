@@ -298,7 +298,11 @@ The analysis follows the calls between the generated functions. A function has
 an entry for the host, for callbacks and for general calls. A direct call enters
 the private body of the function and leaves the entry out, so a recursion of
 direct calls pays only for the frame of the body at each level. A callback can
-reach every function with an entry. Separately emitted fast/strict
+reach every function with an entry except startup. Only the owner of the
+application runs startup, and the package loader refuses code that names it. The
+builder takes the number of startup from the verified package and stops without
+it. If the generated code still names startup, it counts like any other function
+(`startupCallable` in the report). Separately emitted fast/strict
 implementations, including guard fallback, count for the same call as their
 entry. Inlined functions are already included in their caller's target frame;
 their logical call edges still participate in the bounded path calculation. If

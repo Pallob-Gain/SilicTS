@@ -985,6 +985,10 @@ impl Package {
                     function.code.iter().any(|op| op.opcode == code)
                 });
                 let _ = write!(output, ",\"ownerJobs\":{{\"timers\":{},\"reactions\":{}}}", uses(46), uses(59));
+                // The stack planner leaves it out of the entries of a worker.
+                if let Some(startup) = self.startup {
+                    let _ = write!(output, ",\"startup\":{startup}");
+                }
                 // Every owner turn polls asynchronous completions and flushes
                 // reactive bindings, and every external callback enters through
                 // one event path. Fixed firmware omits each when its count is 0.

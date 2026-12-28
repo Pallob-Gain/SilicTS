@@ -1607,9 +1607,28 @@ archive, before and after: Thread example 101,888 and 104,192, the program of
 missing. In each of them the longest path is a chain of callbacks through entries,
 which costs the same as before the direct calls.
 
-**Open.** That chain counts startup as a possible callback, although a worker has no
-startup function and the loader accepts no call of it. Without it the third program
-needs 47,104 B. No firmware image was built and no board was measured.
+**Startup.** The planner counted startup as a possible callback of a worker. A worker
+cannot run it:
+
+- Only a mount of the application enters startup by its number. The package of a worker
+  has no startup, events, bindings or hardware (`run_worker`).
+- Every other call needs an instruction with the number of the function (33, 36, 41 or
+  61) or a value that such an instruction made. The loader accepts only callable
+  functions there and refuses startup as one.
+- The suspended frame of startup stays in the scheduler of its owner. No Promise and no
+  frame crosses to another thread.
+
+`uvm-aot --describe` now gives the number of startup, and the planner leaves this
+function out of the callbacks of a worker. It stops without a valid number. If the
+generated code names startup or has an operand that the planner cannot read, startup
+counts again. The worker with recursive direct calls falls from 100,096 to 47,104 B and
+the program of `tests/threads-aot.test.mjs` from 109,568 to 106,496 B. The Thread example
+stays at 104,192 B, because another function has the longest chain there.
+
+**Open.** Functions that only the host calls, such as UI events, still count as callbacks
+of a worker. The planner matches the frames of the runtime by a part of their name, so
+the chain of a callback also contains iterators that have `perform` in their type. No
+firmware image was built and no board was measured.
 
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 

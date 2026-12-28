@@ -238,14 +238,34 @@ function applicationGraph(llvm, frames, mode) {
 	return { nodes, functions: functions.map(fn => ({ ...fn, ...measured.get(fn.symbol) })) };
 }
 
-/** The deepest native stack below one managed entry with at most `callDepth` active calls. */
-function applicationStackBytes({ nodes, functions }, callDepth, transitionReserveBytes) {
-	const entries = functions.filter(fn => fn.managed).map(fn => fn.symbol);
+/**
+ * Whether anything but the host can enter the startup function. The package
+ * loader refuses each instruction that names it, and a worker has no startup of
+ * its own, so normally only the owner of the application runs it. One name in
+ * the code, or an operand that this cannot read, counts it like any function.
+ */
+function startupIsCallable(llvm, { nodes }, startup) {
+	const symbols = ['', '_body'].map(suffix => `uvm_aot_fn_${startup}${suffix}`);
+	if ([...nodes.values()].some(({ calls }) => symbols.some(symbol => calls.has(symbol)))) return true;
+	for (const [, operands] of llvm.matchAll(/\bcall\s+i32\s+@uvm_aot_(?:closure|async_call|generator_call)\w*\(([^\n]*)/g)) {
+		// The two highest bits of an async call select how the callee starts.
+		const target = /^ptr %\w+, i32 \d+, i32 (\d+), i32 \d+\)/.exec(operands);
+		if (!target || Number(target[1]) % 2 ** 30 === startup) return true;
+	}
+	return false;
+}
+
+/**
+ * The deepest native stack of a worker below one managed entry with at most
+ * `callDepth` active calls. `entries` are the functions that a worker can enter
+ * without a direct call.
+ */
+function applicationStackBytes({ nodes }, entries, callDepth, transitionReserveBytes) {
 	let below = new Map();
 	for (let depth = 0; depth < callDepth; depth++) {
 		const costs = new Map();
 		// Indirect functions, methods, accessors and async callbacks can enter any
-		// function with an entry. A conservative candidate set never misses captures.
+		// of them. A conservative candidate set never misses captures.
 		const callback = depth ? transitionReserveBytes + entries.reduce((most, symbol) => Math.max(most, below.get(symbol)), 0) : 0;
 		const cost = symbol => {
 			if (costs.has(symbol)) return costs.get(symbol);
@@ -410,8 +430,10 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
  * runtime reserve covers its native helpers, scheduler and pthread entry;
  * managed call transitions have a separate per-depth reserve. Unknown external
  * native bindings must not be enabled for workers without a stack contract.
+ *
+ * `startup` is the number of the startup function in the verified package.
  */
-export function firmwareThreadStacks({ llvm, object, runtimeArchive, mode = 'aot' }) {
+export function firmwareThreadStacks({ llvm, object, runtimeArchive, startup, mode = 'aot' }) {
 	if (!['aot', 'vm'].includes(mode)) throw new Error('Invalid thread stack execution mode');
 	// Each copy of a function runs instead of the original, so the largest counts.
 	const frames = new Map();
@@ -420,6 +442,8 @@ export function firmwareThreadStacks({ llvm, object, runtimeArchive, mode = 'aot
 		frames.set(source, Math.max(frames.get(source) ?? 0, bytes));
 	}
 	const graph = applicationGraph(llvm, frames, mode), { functions } = graph;
+	if (!Number.isSafeInteger(startup) || !functions[startup]?.managed) throw new Error('Thread stack analysis requires the startup function of the verified package');
+	const startupCallable = startupIsCallable(llvm, graph, startup);
 	const runtimeFrames = archiveStackFrames(runtimeArchive);
 	if (!runtimeFrames.size) throw new Error('Rust target stack metadata is missing; thread firmware requires -Z emit-stack-sizes');
 	const runtimeFrameMaximum = [...runtimeFrames.values()].reduce((maximum, bytes) => Math.max(maximum, bytes), 0);
@@ -463,7 +487,8 @@ export function firmwareThreadStacks({ llvm, object, runtimeArchive, mode = 'aot
 		const edge = indirect ? Math.max(frame, transitionReserveBytes) : frame;
 		applicationBytes = frame + (callDepth - 1) * edge;
 	} else {
-		applicationBytes = applicationStackBytes(graph, callDepth, transitionReserveBytes);
+		const entries = functions.filter(fn => fn.managed && (startupCallable || fn.id !== startup)).map(fn => fn.symbol);
+		applicationBytes = applicationStackBytes(graph, entries, callDepth, transitionReserveBytes);
 	}
 	// At thread entry async jobs may resume functions outside the entry's direct
 	// call graph. Reserve the maximum candidate path for every worker context.
@@ -473,7 +498,7 @@ export function firmwareThreadStacks({ llvm, object, runtimeArchive, mode = 'aot
 	if (allocationBytes > MAX_STACK_BYTES) throw new Error(`Automatically calculated thread stack ${allocationBytes} exceeds the ${MAX_STACK_BYTES}-byte per-thread limit`);
 	return {
 		format: 'silicts-thread-stacks-v1', mode, analysis: 'target-frames-with-bounded-calls-and-runtime-reserve',
-		maxCallDepth: callDepth, transitionReserveBytes, transitionFrames, abiFrame, runtimeReserveBytes, runtimeFrameMaximum, callPaths,
+		startup, startupCallable, maxCallDepth: callDepth, transitionReserveBytes, transitionFrames, abiFrame, runtimeReserveBytes, runtimeFrameMaximum, callPaths,
 		runtimeMetadataFunctions: runtimeFrames.size, maximumPathBytes, scalarPathBytes, marginPercent: 12.5,
 		allocationBytes, maxStackBytes: MAX_STACK_BYTES, memory: 'internal',
 		functions: functions.map(fn => ({ id: fn.id, frameBytes: fn.frameBytes, indirect: fn.indirect, stackBytes: allocationBytes })),

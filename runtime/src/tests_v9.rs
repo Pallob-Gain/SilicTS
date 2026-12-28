@@ -221,6 +221,48 @@ fn call_exception_edges_do_not_initialize_destinations_and_all_operands_are_veri
     assert!(Package::from_bytes(&encode(&no_args)).is_ok());
 }
 
+// A worker enters functions only through a value or a call that names them. The
+// stack planner leaves startup out for a worker because no code can name it.
+#[test]
+fn no_instruction_can_name_startup() {
+    // CALL, CLOSURE, ASYNC_CALL and GENERATOR.
+    for opcode in [33, 36, 41, 61] {
+        for (startup, accepted) in [(0, true), (2, false)] {
+            let mut package = package(
+                vec![instruction(0, 0, 1, 0), instruction(16, 0, 0, 0)],
+                1,
+                vec![(
+                    vec![instruction(opcode, 0, 2, 0), instruction(16, 0, 0, 0)],
+                    1,
+                    0,
+                )],
+            );
+            package.functions.push(package.functions[0].clone());
+            package.functions[2].is_async = opcode == 41;
+            package.functions[2].is_generator = opcode == 61;
+            package
+                .callables
+                .as_mut()
+                .unwrap()
+                .push(accepted.then_some(0));
+            package.startup = Some(startup);
+            let loaded = Package::from_bytes(&encode(&package));
+            assert_eq!(loaded.is_ok(), accepted, "{opcode} {:?}", loaded.err());
+            if let Ok(package) = loaded {
+                assert!(package
+                    .description_json()
+                    .contains(&format!(",\"startup\":{startup},")));
+                continue;
+            }
+            // Declaring it callable does not help.
+            package.callables.as_mut().unwrap()[2] = Some(0);
+            assert!(Package::from_bytes(&encode(&package))
+                .unwrap_err()
+                .contains("application callback or startup"));
+        }
+    }
+}
+
 #[test]
 fn recursive_frames_and_storage_use_shared_bounds_and_fatal_errors_bypass_handlers() {
     let mut countdown = package(
