@@ -13,6 +13,8 @@ function elf(functions) {
 	const symbols = Buffer.alloc((functions.length + 1) * 16), sizes = [], relocationRecords = [];
 	for (const [index, [name, frame]] of functions.entries()) {
 		symbols.writeUInt32LE(offsets.get(name), (index + 1) * 16); symbols[(index + 1) * 16 + 12] = 0x12;
+		// A function without a frame size is defined in some section.
+		if (frame === undefined) { symbols.writeUInt16LE(1, (index + 1) * 16 + 14); continue; }
 		const record = Buffer.alloc(12); record.writeUInt32LE(sizes.length, 0); record.writeUInt32LE(((index + 1) << 8) | 1, 4); relocationRecords.push(record);
 		sizes.push(0, 0, 0, 0); let value = frame;
 		do { const byte = value & 127; value = Math.floor(value / 128); sizes.push(byte | (value ? 128 : 0)); } while (value);
@@ -84,10 +86,79 @@ define i32 @uvm_aot_fn_1(ptr %ctx) {
 `;
 	const depth = (body, text = llvm) => plan([['uvm_aot_fn_0', 32], ['uvm_aot_fn_1', 48], ...body], text).maximumPathBytes;
 	const direct = depth([['uvm_aot_fn_1_body', 200]]);
+	assert.equal(direct, 48 + 200, 'the host can enter the wrapper of function 1');
 	assert.equal(depth([['uvm_aot_fn_1_body.1', 200]]), direct);
 	assert.equal(direct - depth([]), 200);
 	const recursive = llvm.replace(' ret i32 0\n', ' %b = call i32 @uvm_aot_fn_1_body(ptr %ctx, ptr %position, i32 1)\n ret i32 %b\n');
-	assert.ok(depth([['uvm_aot_fn_1_body', 200]], recursive) >= 31 * 200, 'recursion fills the call depth');
+	assert.equal(depth([['uvm_aot_fn_1_body', 200]], recursive), 48 + 32 * 200, 'recursion fills the call depth without the entry');
+	for (const copies of [['uvm_aot_fn_1_body.specialized.1', 200], ['uvm_aot_fn_1_body.1.specialized.12', 200]])
+		assert.equal(depth([['uvm_aot_fn_1_body.specialized.2', 96], copies], recursive), 48 + 32 * 200, 'the largest copy counts');
+	assert.equal(depth([['uvm_aot_fn_1_body', 200], ['uvm_aot_fn_1_body.specialized.1', 96]], recursive), 48 + 32 * 200);
+});
+
+test('direct calls enter bodies and every other call enters an entry', () => {
+	const entry = (id, code) => `define i32 @uvm_aot_fn_${id}(ptr %ctx) {
+${code.map(line => ' ' + line).join('\n')}
+ ret i32 0
+}
+`;
+	const body = (id, code) => entry(id, code).replace(`define i32 @uvm_aot_fn_${id}(ptr %ctx)`, `define internal i32 @uvm_aot_fn_${id}_body(ptr %ctx, ptr %position, ptr %returned)`);
+	const enter = id => `%s${id} = call i32 @uvm_aot_fn_${id}_body(ptr %ctx, ptr %position, ptr %value)`;
+	const general = id => `%g${id} = call i32 @uvm_aot_fn_${id}(ptr %ctx)`;
+	const invoke = '%i = call i32 @uvm_aot_invoke(ptr %ctx, i32 1, i32 0, i32 0)';
+	const frames = { uvm_aot_fn_0: 32, uvm_aot_fn_1: 64, uvm_aot_fn_1_body: 128, uvm_aot_fn_2_body: 512, uvm_aot_fn_3: 48 };
+	const measure = (...code) => plan(Object.entries(frames).filter(([name]) => new RegExp(`^define .*@${name}\\(`, 'm').test(code.join(''))), code.join(''));
+
+	// Two functions without an entry call each other. The deepest path starts
+	// with the smaller one, because only startup can reach them.
+	const pair = measure(entry(0, [enter(1)]), body(1, [enter(2)]), body(2, [enter(1)]));
+	assert.equal(pair.maximumPathBytes, 32 + 16 * 128 + 15 * 512);
+	assert.deepEqual(pair.functions.map(fn => fn.frameBytes), [32, 128, 512]);
+	// A general call of the same function keeps its entry on each level.
+	assert.equal(measure(entry(0, [general(1)]), entry(1, [enter(1)]), body(1, [general(1)])).maximumPathBytes, 32 * (64 + 128));
+
+	// A callback reaches entries only. The large body without one still counts
+	// where a direct call reaches it below the last callback.
+	const callbacks = (...code) => {
+		const result = measure(...code), step = result.transitionReserveBytes;
+		return { ...result, path: result.maximumPathBytes, step };
+	};
+	const away = callbacks(entry(0, [enter(2)]), entry(1, [enter(1)]), body(1, [invoke]), body(2, []));
+	assert.equal(away.path, 32 * (64 + 128) + 31 * away.step, 'nothing calls back into the body of function 2');
+	assert.deepEqual(away.functions.map(fn => fn.indirect), [false, true, false]);
+	frames.uvm_aot_fn_2_body = 4096;
+	const below = callbacks(entry(0, []), entry(1, [enter(1)]), body(1, [invoke, enter(2)]), body(2, []));
+	assert.equal(below.path, 31 * (64 + 128) + 30 * below.step + 4096, 'the last level can be a direct call');
+	frames.uvm_aot_fn_2_body = 512;
+	const nested = callbacks(entry(0, []), entry(1, [enter(1)]), body(1, [enter(2)]), body(2, [invoke]));
+	assert.equal(nested.path, 16 * (64 + 128 + 512) + 15 * nested.step, 'a body without an entry can call back');
+
+	// Whatever the graph cannot place stops the build.
+	const start = entry(0, [enter(1)]);
+	assert.throws(() => measure(start), /Missing native implementation uvm_aot_fn_1_body for uvm_aot_fn_0/);
+	assert.throws(() => measure(start, entry(1, [])), /Missing native implementation uvm_aot_fn_1_body/);
+	assert.throws(() => measure(start, body(1, ['%s = call i32 @uvm_aot_fn_0_fast(ptr %ctx)'])), /Missing native implementation uvm_aot_fn_0_fast/);
+	assert.throws(() => measure(start, body(1, ['store ptr @uvm_aot_fn_1_body, ptr %callback, align 8'])), /Unsupported use of uvm_aot_fn_1_body/);
+	assert.throws(() => measure(start, body(1, []), 'define internal i64 @uvm_aot_intloop_1_4(ptr %ctx) {\n ret i64 0\n}\n'), /Unsupported generated application definition uvm_aot_intloop_1_4/);
+	assert.throws(() => measure(body(0, []), body(1, [enter(0)])), /Invalid generated application call graph/);
+	assert.throws(() => plan([['uvm_aot_fn_0', 32], ['uvm_aot_fn_1_body.cold', 16]], start + body(1, [])), /Unknown generated application function uvm_aot_fn_1_body.cold/);
+	// A comment and a debug name are no calls.
+	assert.equal(measure(entry(0, ['; @uvm_aot_fn_7 is gone'])).maximumPathBytes, 32);
+});
+
+test('a surviving function without a frame size stops the build', () => {
+	const llvm = `define i32 @uvm_aot_fn_0(ptr %ctx) {
+ %a = call i32 @uvm_aot_fn_1_body(ptr %ctx, ptr %position)
+ ret i32 %a
+}
+define internal i32 @uvm_aot_fn_1_body(ptr %ctx, ptr %position) {
+ ret i32 0
+}
+`;
+	assert.equal(plan([['uvm_aot_fn_0', 32]], llvm).maximumPathBytes, 32, 'an inlined body has no symbol');
+	for (const name of ['uvm_aot_fn_1_body', 'uvm_aot_fn_1_body.specialized.1', 'uvm_aot_scalar_kernel_1'])
+		assert.throws(() => plan([['uvm_aot_fn_0', 32], [name]], llvm), new RegExp('Missing target stack frame for ' + name));
+	assert.equal(plan([['uvm_aot_fn_0', 32], ['uvm_aot_open_call_slow']], llvm).maximumPathBytes, 32);
 });
 
 test('borrowed call preparation, unwind and returned owner publication charge only the largest live helper chain', () => {
@@ -102,6 +173,10 @@ test('borrowed call preparation, unwind and returned owner publication charge on
 	const calls = ['prepare_call', 'fn_0', 'finish_call', 'finish_call_scalar', 'release', 'release'];
 	const result = runtimePlan(calls, frames);
 	assert.deepEqual(result.callPaths, { prepare_call: 560, finish_call: 864, finish_call_scalar: 944, release: 320 });
+	const extended = runtimePlan(calls, [...frames, arena('grow', 144), machine('admit_strings', 112)]);
+	assert.equal(extended.callPaths.prepare_call, 64 + 96 + 128 + 272 + 144, 'a deeper window can need longer storage');
+	const texts = runtimePlan(calls, [...frames, machine('admit_strings', 400)]);
+	assert.equal(texts.callPaths.prepare_call, 64 + 96 + 128 + 80 + 80 + 400, 'the text quota is checked below the roots');
 	assert.equal(result.runtimeFrameMaximum, 304);
 	assert.equal(result.runtimeReserveBytes, 24576 + 1024);
 	assert.equal(result.maximumPathBytes, 32 * 32, 'no borrowing helper stays on the stack during direct recursion');
@@ -120,6 +195,7 @@ test('forwarded references and selected field reads use a temporary stack path w
 	];
 	const result = runtimePlan(['forward_ref', 'forward_ref', 'try_field_call', 'try_length_call'], frames);
 	assert.deepEqual(result.callPaths, { forward_ref: 464, try_field_call: 1040, try_length_call: 752 });
+	assert.equal(runtimePlan(['forward_ref'], [...frames, machine('admit_strings', 112)]).callPaths.forward_ref, 464 + 112);
 	assert.equal(result.runtimeReserveBytes, 24576 + 1280);
 	assert.equal(result.maximumPathBytes, 32);
 });
@@ -190,6 +266,7 @@ test('callback input and generator frames stay live while temporary argument win
 	assert.equal(result.transitionReserveBytes, 1392);
 	assert.equal(result.maximumPathBytes, 32 * 32 + 31 * 1392);
 	assert.equal(result.callPaths.callback, 896, 'borrowed window and separate register allocation are alternatives');
+	assert.equal(runtimePlan(['invoke'], [arena('enter_callback', 256), arena('enter', 128), arena('enter_window', 512), arena('grow', 96)]).callPaths.callback, 992);
 	assert.equal(result.runtimeReserveBytes, 24576 + 1024);
 	assert.equal(runtimePlan(['invoke'], [machine('call_inputs', 128)]).transitionReserveBytes, 2048,
 		'unknown trampoline shapes retain the conservative fallback');
@@ -505,5 +582,8 @@ define internal fastcc double @uvm_aot_scalar_kernel_3() strictfp {
 	const frames = [['uvm_aot_fn_0', 32], ['uvm_aot_scalar_adapter_1', 48], ['uvm_aot_scalar_kernel_1', 64], ['uvm_aot_scalar_kernel_3', 96]];
 	assert.equal(plan(frames, llvm).maximumPathBytes, 32 + 48 + 64 + 96);
 	assert.equal(plan(frames.slice(0, 2), llvm).maximumPathBytes, 32 + 48);
+	const copied = frames.map(([name, bytes]) => [name.replace('kernel_3', 'kernel_3.specialized.1'), bytes]);
+	assert.equal(plan([...copied, ['uvm_aot_scalar_kernel_3', 16]], llvm).maximumPathBytes, 32 + 48 + 64 + 96, 'a copy counts like its kernel');
+	assert.throws(() => plan([...frames, ['uvm_aot_scalar_kernel_4', 16]], llvm), /Unknown generated scalar function uvm_aot_scalar_kernel_4/);
 	assert.throws(() => plan(frames, llvm.replace('%leaf = call fastcc double @uvm_aot_scalar_kernel_3', '%leaf = call fastcc double @uvm_aot_scalar_kernel_1')), /Invalid generated scalar stack path/);
 });

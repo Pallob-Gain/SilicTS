@@ -1,6 +1,8 @@
 // SilicTS automatic ESP32 application-thread stack allocation. Project license not selected.
 // Native stack frames come from the optimized target object, never TS local counts.
 
+import { emittedFunction } from './aot-lowering.mjs';
+
 const MAX_CALL_DEPTH = 32;
 // Bit 31 of the opcode 41 operand marks a joined child. It can take over its
 // caller's turn and restart the logical depth above the caller's native frame.
@@ -9,6 +11,7 @@ const joinsChild = llvm => [...llvm.matchAll(joinedCall)].some(match => Number(m
 // Bit 30 marks a callee without an await. It uses the frame of a direct call.
 const callsPlainBody = llvm => [...llvm.matchAll(joinedCall)].some(match => Number(match[1]) & 2 ** 30);
 const MAX_STACK_BYTES = 128 * 1024;
+const generated = /^uvm_aot_(?:fn|scalar_adapter|scalar_kernel)_\d/;
 const align = (value, boundary = 256) => Math.ceil(value / boundary) * boundary;
 
 function range(bytes, offset, length, label) {
@@ -84,6 +87,16 @@ export function elfStackFrames(input) {
 			offset = decoded.offset;
 		}
 	}
+	// LLVM records no size for a frame that grows at run time. A missing size
+	// must not look like a function that was inlined into its callers.
+	for (const table of sections.filter(section => section.type === 2)) {
+		for (let index = 1; index < table.size / 16; index++) {
+			const record = range(sectionData(table), index * 16, 16, 'symbol');
+			if ((record[12] & 15) !== 2 || !record.readUInt16LE(14)) continue;
+			const name = symbol(table.index, index);
+			if (generated.test(name) && !result.has(name)) throw new Error(`Missing target stack frame for ${name}`);
+		}
+	}
 	return result;
 }
 
@@ -123,6 +136,8 @@ function scalarStackBytes(llvm, frames) {
 	const bodies = new Map(), costs = new Map(), visiting = new Set();
 	for (const [, symbol, body] of llvm.matchAll(/^define\b[^\n]*?@(uvm_aot_scalar_(?:adapter|kernel)_\d+)\([^\n]*\)[^\n{]*\{([\s\S]*?)^\}/gm))
 		bodies.set(symbol, body);
+	for (const symbol of frames.keys())
+		if (/^uvm_aot_scalar_(?:adapter|kernel)_\d/.test(symbol) && !bodies.has(symbol)) throw new Error(`Unknown generated scalar function ${symbol} in the target object`);
 	function cost(symbol) {
 		if (costs.has(symbol)) return costs.get(symbol);
 		if (visiting.has(symbol) || !bodies.has(symbol) || visiting.size > 8)
@@ -140,64 +155,92 @@ function scalarStackBytes(llvm, frames) {
 	return maximum;
 }
 
-function applicationFunctions(llvm, frames, mode) {
+/**
+ * The physical calls between the emitted functions. A direct call enters the
+ * private body `uvm_aot_fn_N_body` of its callee and leaves the managed entry
+ * `uvm_aot_fn_N` out, so each of the two is a node of its own. The host,
+ * callbacks and general calls know only the entries: the registration has a
+ * placeholder that traps for a function without one, and nothing takes the
+ * address of a body.
+ */
+function applicationGraph(llvm, frames, mode) {
 	// Source maps and strict floating-point lowering append !dbg/strictfp (and
 	// LLVM attribute groups) between the parameter list and opening brace. They
 	// do not change frame identity; omitting those definitions loses call edges.
-	const definitions = new Map();
+	const nodes = new Map();
 	for (const match of llvm.matchAll(/^define[ \t]+(?:internal[ \t]+)?i32[ \t]+@(uvm_aot_fn_(\d+)(?:_[A-Za-z0-9_]+)?)\([^\n]*\)[^\n{]*\{([\s\S]*?)^\}/gm)) {
-		if (definitions.has(match[1])) throw new Error(`Duplicate generated application function ${match[1]}`);
-		definitions.set(match[1], { id: Number(match[2]), body: match[3] });
+		if (nodes.has(match[1])) throw new Error(`Duplicate generated application function ${match[1]}`);
+		nodes.set(match[1], { id: Number(match[2]), body: match[3] });
 	}
 	// Fail closed if a future emitter uses a signature this bounded parser does
 	// not understand, rather than silently leaving it out of the stack graph.
-	for (const match of llvm.matchAll(/^define\b[^\n]*@(uvm_aot_fn_\d+(?:_[A-Za-z0-9_]+)?)\(/gm)) {
-		if (!definitions.has(match[1])) throw new Error(`Unsupported generated application definition ${match[1]}`);
+	for (const match of llvm.matchAll(/^define\b[^\n]*@(uvm_aot_(?:fn|intloop)_\d+(?:_[A-Za-z0-9_]+)?)\(/gm)) {
+		if (!nodes.has(match[1])) throw new Error(`Unsupported generated application definition ${match[1]}`);
 	}
-	// A specialized copy of a private body keeps its name before a dot.
-	const copies = new Map();
-	for (const [symbol, size] of frames) {
-		const own = /^(uvm_aot_fn_\d+_body)\./.exec(symbol)?.[1];
-		if (own) copies.set(own, Math.max(copies.get(own) ?? 0, size));
-	}
-	const frameOf = symbol => Math.max(frames.get(symbol) ?? 0, copies.get(symbol) ?? 0);
-	const result = [];
-	// A direct call enters the private body of its callee. The managed entry of
-	// that callee adds its own frame, and a direct-only function has none.
-	const isBody = symbol => symbol.endsWith('_body');
-	const entries = [...definitions].filter(([name, { id }]) => name === `uvm_aot_fn_${id}`
-		|| isBody(name) && !definitions.has(`uvm_aot_fn_${id}`))
-		.sort(([, left], [, right]) => left.id - right.id);
-	for (const [name, { id }] of entries) {
+	const ids = [...new Set([...nodes.values()].map(node => node.id))].sort((left, right) => left - right);
+	const functions = ids.map((id, index) => {
+		const entry = `uvm_aot_fn_${id}`, managed = nodes.has(entry), symbol = managed ? entry : entry + '_body';
 		// LLVM can inline a private body. Its frame is then part of the caller.
-		if (id !== result.length || !frames.has(name) && !isBody(name)) throw new Error(`Missing or unordered target stack frame for ${name}`);
-		const calls = new Set(); let indirect = false;
-		const visit = (symbol, active = new Set()) => {
-			if (active.has(symbol)) throw new Error('Recursive native scalar implementation helper');
-			const definition = definitions.get(symbol);
-			if (!definition || definition.id !== id) throw new Error(`Missing native scalar implementation ${symbol}`);
-			const body = definition.body, next = new Set([...active, symbol]);
-			for (const call of body.matchAll(/\bcall\s+i32\s+@uvm_aot_fn_(\d+)(_body)?\(/g))
-				if (!call[2] || isBody(symbol) || Number(call[1]) !== id) calls.add(Number(call[1]));
-			// perform::<55> returns directly from json_schema or value_operation.
-			// Accessors and user callbacks have their own invoke edges. Only the
-			// interpreter needs the conservative graph for erased instructions.
-			indirect ||= /\bcall\s+i32\s+@uvm_aot_(?:invoke\w*|async_call|promise_new|promise_op|generator_call|generator_resume)\(/.test(body)
-				|| (mode === 'vm' && /\bcall\s+i32\s+@uvm_aot_value_op\(/.test(body));
-			const helpers = [...body.matchAll(/\bcall\s+i32\s+@(uvm_aot_fn_\d+_[A-Za-z0-9_]+)\(/g)].map(call => call[1])
-				.filter(helper => !isBody(helper) || symbol === `uvm_aot_fn_${id}` && helper === symbol + '_body');
-			// At low optimization the wrapper and selected implementation both have
-			// frames. When LLVM inlines a helper, its frame is already in the caller.
-			// Always traverse its IR to retain the logical application's call edges.
-			return frameOf(symbol) + Math.max(0, ...helpers.map(helper => visit(helper, next)));
-		};
-		const frameBytes = visit(name);
-		// Indirect functions, methods, accessors and async callbacks can enter any
-		// verified function. A conservative candidate set never misses captures.
-		result.push({ id, frameBytes, calls: [...calls], indirect });
+		if (id !== index || !nodes.has(symbol) || managed && !frames.has(symbol)) throw new Error(`Missing or unordered target stack frame for ${symbol}`);
+		return { id, symbol, managed };
+	});
+	if (!functions.length || functions.length > 65535 || !functions.some(fn => fn.managed)) throw new Error('Invalid generated application call graph for stack analysis');
+	for (const symbol of frames.keys()) {
+		if (/^uvm_aot_fn_\d/.test(symbol) && !nodes.has(symbol)) throw new Error(`Unknown generated application function ${symbol} in the target object`);
 	}
-	if (!result.length || result.length > 65535 || result.some(fn => fn.calls.some(id => id >= result.length))) throw new Error('Invalid generated application call graph for stack analysis');
-	return result;
+	for (const [symbol, node] of nodes) {
+		// `parts` run for the same managed call as this function, and `calls`
+		// open the frame of another one.
+		const parts = new Set(), calls = new Set();
+		for (const [, before, callee, id, suffix] of node.body.matchAll(/^([^;\n]*)@(uvm_aot_fn_(\d+)(_\w+)?)/gm)) {
+			if (!/\bcall\s+i32\s+$/.test(before)) throw new Error(`Unsupported use of ${callee} in ${symbol}`);
+			const inside = suffix && (suffix !== '_body' || symbol + suffix === callee);
+			if (!nodes.has(callee) || inside && Number(id) !== node.id) throw new Error(`Missing native implementation ${callee} for ${symbol}`);
+			(inside ? parts : calls).add(callee);
+		}
+		// perform::<55> returns directly from json_schema or value_operation.
+		// Accessors and user callbacks have their own invoke edges. Only the
+		// interpreter needs the conservative graph for erased instructions.
+		const indirect = /\bcall\s+i32\s+@uvm_aot_(?:invoke\w*|async_call|promise_new|promise_op|generator_call|generator_resume)\(/.test(node.body)
+			|| (mode === 'vm' && /\bcall\s+i32\s+@uvm_aot_value_op\(/.test(node.body));
+		// At low optimization the wrapper and selected implementation both have
+		// frames. When LLVM inlines a function, its frame is already in the caller.
+		// Always keep its IR to retain the logical application's call edges.
+		nodes.set(symbol, { frame: frames.get(symbol) ?? 0, parts, calls, indirect });
+	}
+	// One managed call of a function: its frame with the deepest of its parts.
+	const whole = (symbol, active = []) => {
+		if (active.includes(symbol)) throw new Error('Recursive native scalar implementation helper');
+		const { frame, parts, indirect } = nodes.get(symbol);
+		const inner = [...parts].map(part => whole(part, [...active, symbol]));
+		return { frameBytes: frame + Math.max(0, ...inner.map(part => part.frameBytes)), indirect: indirect || inner.some(part => part.indirect) };
+	};
+	const measured = new Map([...nodes.keys()].map(symbol => [symbol, whole(symbol)]));
+	return { nodes, functions: functions.map(fn => ({ ...fn, ...measured.get(fn.symbol) })) };
+}
+
+/** The deepest native stack below one managed entry with at most `callDepth` active calls. */
+function applicationStackBytes({ nodes, functions }, callDepth, transitionReserveBytes) {
+	const entries = functions.filter(fn => fn.managed).map(fn => fn.symbol);
+	let below = new Map();
+	for (let depth = 0; depth < callDepth; depth++) {
+		const costs = new Map();
+		// Indirect functions, methods, accessors and async callbacks can enter any
+		// function with an entry. A conservative candidate set never misses captures.
+		const callback = depth ? transitionReserveBytes + entries.reduce((most, symbol) => Math.max(most, below.get(symbol)), 0) : 0;
+		const cost = symbol => {
+			if (costs.has(symbol)) return costs.get(symbol);
+			const { frame, parts, calls, indirect } = nodes.get(symbol);
+			let deepest = indirect ? callback : 0;
+			for (const part of parts) deepest = Math.max(deepest, cost(part));
+			if (depth) for (const callee of calls) deepest = Math.max(deepest, below.get(callee));
+			costs.set(symbol, frame + deepest);
+			return frame + deepest;
+		};
+		for (const symbol of nodes.keys()) cost(symbol);
+		below = costs;
+	}
+	return entries.reduce((most, symbol) => Math.max(most, below.get(symbol)), 0);
 }
 
 // Only count methods on the audited owners. In particular, words(), room()
@@ -253,7 +296,10 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 		for (const name of symbol.match(/[a-z_]+/g)) frames.set(name, Math.max(frames.get(name) ?? 0, bytes));
 	}
 	const size = name => frames.get(name) ?? 0;
-	const checks = size('checked_arguments') + size('checked_roots');
+	const roots = size('checked_roots') + size('admit_strings');
+	const checks = size('checked_arguments') + roots;
+	// A frame above the highest one so far needs longer storage.
+	const window = size('enter_window') + size('grow');
 	const assign = size('assign') + size('assignment_slot');
 	const publish = size('publish_argument') + Math.max(size('transfer_value') + size('assignment_slot'), size('copy_owner'), assign);
 	const finish = size('finish_call') + size('complete_frame') + Math.max(size('leave'), publish);
@@ -296,7 +342,7 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 		property_get: size('property_get') + Math.max(size('value_operation'), size('own_field'), size('commit_scalar') + assign),
 		property_get_scalar: size('property_get') + Math.max(size('value_operation'), size('own_field'), size('commit_scalar') + assign),
 		property_set: size('property_set') + Math.max(size('value_operation'), size('store_own_field') + assign),
-		prepare_call: size('prepare_call') + size('push_frame') + Math.max(checks, size('enter_window')),
+		prepare_call: size('prepare_call') + size('push_frame') + Math.max(checks, window),
 		// Longer storage, the text quota and a stop request are alternatives.
 		open_call: size('open_call') + Math.max(size('admit_strings'), size('leave_shared'),
 			size('reserve_frame') + size('reserve') + size('grow'), size('checkpoint'), finish),
@@ -308,7 +354,7 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 		finish_call_discard: finish,
 		finish_call_scalar: size('finish_call_scalar') + finish,
 		release: size('release_slots'),
-		forward_ref: size('forward_ref') + Math.max(size('checked_roots'), size('projection_fits'), publish),
+		forward_ref: size('forward_ref') + Math.max(roots, size('projection_fits'), publish),
 		try_length_call: size('try_length_call') + read('length'),
 		try_field_call: size('try_field_call') + read('checked_field'),
 	};
@@ -332,7 +378,7 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 	if (indirect) {
 		// call_inputs itself stays live across the child. Only the temporary
 		// argument setup, scalar attempt and register restoration go here.
-		paths.callback = Math.max(size('enter_callback') + size('enter') + size('enter_window'),
+		paths.callback = Math.max(size('enter_callback') + size('enter') + window,
 			size('call_registers') + size('fill_call_registers'), size('leave'),
 			size('try_scalar_inputs') + size('try_large_scalar_call') + size('invoke_scalar_kernel'));
 	}
@@ -348,7 +394,13 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
  */
 export function firmwareThreadStacks({ llvm, object, runtimeArchive, mode = 'aot' }) {
 	if (!['aot', 'vm'].includes(mode)) throw new Error('Invalid thread stack execution mode');
-	const frames = elfStackFrames(object), functions = applicationFunctions(llvm, frames, mode);
+	// Each copy of a function runs instead of the original, so the largest counts.
+	const frames = new Map();
+	for (const [symbol, bytes] of elfStackFrames(object)) {
+		const source = emittedFunction(symbol);
+		frames.set(source, Math.max(frames.get(source) ?? 0, bytes));
+	}
+	const graph = applicationGraph(llvm, frames, mode), { functions } = graph;
 	const runtimeFrames = archiveStackFrames(runtimeArchive);
 	if (!runtimeFrames.size) throw new Error('Rust target stack metadata is missing; thread firmware requires -Z emit-stack-sizes');
 	const runtimeFrameMaximum = [...runtimeFrames.values()].reduce((maximum, bytes) => Math.max(maximum, bytes), 0);
@@ -392,14 +444,7 @@ export function firmwareThreadStacks({ llvm, object, runtimeArchive, mode = 'aot
 		const edge = indirect ? Math.max(frame, transitionReserveBytes) : frame;
 		applicationBytes = frame + (callDepth - 1) * edge;
 	} else {
-		let costs = functions.map(fn => fn.frameBytes);
-		for (let depth = 1; depth < callDepth; depth++) {
-			const largest = Math.max(...costs);
-			costs = functions.map(fn => fn.frameBytes + (fn.indirect
-				? largest + transitionReserveBytes
-				: fn.calls.length ? Math.max(...fn.calls.map(id => costs[id])) : 0));
-		}
-		applicationBytes = Math.max(...costs);
+		applicationBytes = applicationStackBytes(graph, callDepth, transitionReserveBytes);
 	}
 	// At thread entry async jobs may resume functions outside the entry's direct
 	// call graph. Reserve the maximum candidate path for every worker context.

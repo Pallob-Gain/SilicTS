@@ -294,10 +294,17 @@ LLVM/Xtensa function-frame metadata, a maximum managed call depth of 32, and
 runtime/platform reserves plus a safety margin. Internal RAM holds these stacks.
 An awaited async child can continue in its caller's turn with a fresh depth.
 Programs with such a call get one more native level for the waiting caller.
-The analysis includes both the public generated function and any separately
-emitted fast/strict implementations, including guard fallback. Inlined helpers
-are already included in their caller's target frame; their logical call edges
-still participate in the bounded path calculation.
+The analysis follows the calls between the generated functions. A function has
+an entry for the host, for callbacks and for general calls. A direct call enters
+the private body of the function and leaves the entry out, so a recursion of
+direct calls pays only for the frame of the body at each level. A callback can
+reach every function with an entry. Separately emitted fast/strict
+implementations, including guard fallback, count for the same call as their
+entry. Inlined functions are already included in their caller's target frame;
+their logical call edges still participate in the bounded path calculation. If
+LLVM makes several copies of a function, the largest frame counts. The build
+stops if a surviving function has no frame size or if a function reference is
+not a call that the analysis knows.
 
 The `callPaths` entries report the largest temporary stack costs in bytes
 for argument setup, projected reads, return, callback setup and release.

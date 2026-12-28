@@ -1571,6 +1571,36 @@ also on a path that does not reach it. A method whose result has no proven type 
 called, not expanded. Containers that pass through `Promise.all` or `.then` keep the
 general form.
 
+### Worker stacks with direct calls (2026-12-28)
+
+A direct call enters the private body `uvm_aot_fn_N_body`. The planner in
+`tools/firmware-thread-stacks.mjs` charged the entry `uvm_aot_fn_N` as well, at every
+level of the call.
+
+- The stack graph has one node for each entry and one for each body, and its edges are
+  the symbols that the IR calls. Callbacks reach entries only. In the recursion of the
+  test, 32 levels need 6,448 B instead of 7,936 B.
+- LLVM names a copy of a function `uvm_aot_fn_7_body.specialized.1`. The planner left
+  the copy of a scalar kernel out, so a stack could be too small. The linked audit
+  counted a copy as a runtime helper, the reachability check ignored it, and a build
+  with hardware loops stopped if the copy needed ordinary loops. All four now ask
+  `emittedFunction` in `tools/aot-lowering.mjs`. The audit of two finished images is
+  unchanged.
+- The build stops for a surviving function without a frame size, an unknown generated
+  symbol, or a use of a generated function that is not a call.
+- `callPaths` includes `grow` below `enter_window` and `admit_strings` below
+  `checked_roots`. Both are functions of their own since the direct calls.
+
+**Figures.** Bytes per thread with frames of the Xtensa compiler and an older runtime
+archive, before and after: Thread example 101,888 and 101,888, the program of
+`tests/threads-aot.test.mjs` 107,264 and 107,264, a worker with recursive direct calls
+97,792 and 97,792. In each of them the longest path is a chain of callbacks through
+entries, which costs the same as before.
+
+**Open.** That chain counts startup as a possible callback, although a worker has no
+startup function and the loader accepts no call of it. Without it the third program
+needs 47,104 B. No firmware image was built and no board was measured.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and
