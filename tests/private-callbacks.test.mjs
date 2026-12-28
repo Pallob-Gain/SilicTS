@@ -6,8 +6,9 @@ import { OP } from '../compiler/opcodes.mjs';
 import { instructionOffset } from './package-sections.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
+// These functions are small enough to disappear in their callers. The checks of their code keep the calls.
 function inspect(source) {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts' });
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts', expandCalls: false });
 	const code = new Map();
 	for (const { id, name } of sourceMap.functions) {
 		const start = instructionOffset(binary, id);
@@ -91,10 +92,12 @@ test('repeated inherited arithmetic shares one scalar body and private callbacks
 	]) assert.ok(!ops.includes(op), name+' opcode '+op);
 });
 
-test('alias writes precede field snapshots and typed callbacks run through LLVM', t =>
-	compareTyped(t, direct, ['34 32 29 24 255'], ir => {
+test('alias writes precede field snapshots and typed callbacks run through LLVM', async t => {
+	await compareTyped(t, direct, ['34 32 29 24 255'], () => {});
+	await compareTyped(t, { source: direct, expandCalls: false }, ['34 32 29 24 255'], ir => {
 		assert.match(ir, /call (?:fastcc )?i32 @uvm_aot_scalar_kernel_\d+\(i32 [^,]+, i32 [^,]+, i32 [^,]+, ptr %pending\)/);
-	}));
+	});
+});
 
 const updates = `
 interface Pair { x:i32; y:i32; }

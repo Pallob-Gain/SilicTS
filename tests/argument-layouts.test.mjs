@@ -14,11 +14,11 @@ function instructions({ binary, sourceMap }, name) {
 		return { op: binary[at], c: binary.readUInt32LE(at + 4) };
 	});
 }
-const compile = source => compileSourceArtifact(source, { fileName: 'fixture.ts', packageVersion: 40 });
+const compile = source => compileSourceArtifact(source, { fileName: 'fixture.ts', packageVersion: 40, expandCalls: false });
 const native = op => [OP.FIELD_GET, OP.FIELD_SET, OP.STRUCT_NEW, OP.VALUE_OP].includes(op);
 
 test('f32 record arguments become scalar function inputs with no materialized receiver', () => {
-	const app = compileFileArtifact('tests/fixtures/argument-layouts.ts', { packageVersion: 40 });
+	const app = compileFileArtifact('tests/fixtures/argument-layouts.ts', { packageVersion: 40, expandCalls: false });
 	const measure = instructions(app, 'measure');
 	const multiplyF32 = 9 | (3 << 8), addF32 = 9 | (1 << 8);
 	// The single expression in calculate now inlines. The larger helper
@@ -52,7 +52,7 @@ const arithmetic = `
 test('multiple receivers, repeated aliases and reordered keys keep one scalar implementation', async t => {
 	const app = compile(arithmetic);
 	for (const name of ['test', 'weighted']) assert.ok(!instructions(app, name).some(i => native(i.op)));
-	await compareTyped(t, arithmetic, ['80'], ir => {
+	await compareTyped(t, { expandCalls: false, source: arithmetic }, ['80'], ir => {
 		assert.match(ir, /call double @uvm_aot_scalar_kernel_\d+\(double [^)]*, double [^)]*, double [^)]*, double [^)]*, double /);
 	});
 });
@@ -85,7 +85,7 @@ test('reassignment and later argument effects observe original receiver and fina
 			console.log(calc(p, (p={x:3,y:7})['x']), p.y);
 		}
 		run();`;
-	await compareTyped(t, source, ['18 46 4 11', '53 7'], () => {});
+	await compareTyped(t, { expandCalls: false, source }, ['18 46 4 11', '53 7'], () => {});
 });
 
 test('returns, private calls and caught failures propagate real owners', async t => {
@@ -107,7 +107,7 @@ test('returns, private calls and caught failures propagate real owners', async t
 		run({n:2}, {n:4});`;
 	const code = instructions(compile(source), 'increment');
 	assert.ok(code.some(i => i.op === OP.FIELD_GET) && code.some(i => i.op === OP.FIELD_SET));
-	await compareTyped(t, source, ['caught true 5', 'true 3 5'], () => {});
+	await compareTyped(t, { expandCalls: false, source }, ['caught true 5', 'true 3 5'], () => {});
 });
 
 test('hot owned fields survive throw, alias writes, and a second direct observer', async t => {
@@ -131,7 +131,7 @@ test('hot owned fields survive throw, alias writes, and a second direct observer
 	const body = instructions(compile(source), 'loop');
 	assert.equal(body.filter(i => i.op === OP.FIELD_GET).length, 1);
 	assert.ok(body.findIndex(i => i.op === OP.FIELD_GET) < body.findIndex(i => i.op === OP.POLL));
-	await compareTyped(t, source, ['visible 5','true 5'], () => {});
+	await compareTyped(t, { expandCalls: false, source }, ['visible 5','true 5'], () => {});
 });
 
 test('an open edge, accessor, dynamic key or leaked alias invalidates the whole proof', async t => {
@@ -151,7 +151,7 @@ test('an open edge, accessor, dynamic key or leaked alias invalidates the whole 
 	checked(source.replace('square(b)', 'square(a)').replace('const a={x:f64(2)};', 'const a={x:f64(2)}; const escaped=JSON.stringify([a]);'));
 	checked(source.replace('square(b)', 'square(a)').replace('const a={x:f64(2)};',
 		"const a:{x:f64;[k:string]:f64}={x:2}; const key:string='x'; a[key]=7;"));
-	await compareTyped(t, source, ['getter','4 16'], () => {});
+	await compareTyped(t, { expandCalls: false, source }, ['getter','4 16'], () => {});
 });
 
 test('private class formulas and helper aliases pass only the fields their bodies read', async t => {
@@ -181,13 +181,13 @@ test('private class formulas and helper aliases pass only the fields their bodie
 		assert.ok(!code.some(i => native(i.op) || i.op === OP.INVOKE_METHOD));
 	}
 	assert.equal(instructions(app, 'relay').find(i => i.op === OP.CALL).c >>> 16, 3);
-	await compareTyped(t, source, ['14'], () => {});
+	await compareTyped(t, { expandCalls: false, source }, ['14'], () => {});
 });
 
 test('wide owned records retain the same managed payload through borrowed return edges', async t => {
 	const source = readFileSync(new URL('./fixtures/native-record-owners.ts', import.meta.url), 'utf8');
 	assert.ok(instructions(compile(source), 'startup').some(i => i.op === OP.STRUCT_NEW));
-	await compareTyped(t, source, ['RECORDS_OK 2 F 10'], () => {});
+	await compareTyped(t, { expandCalls: false, source }, ['RECORDS_OK 2 F 10'], () => {});
 });
 
 test('recursive activations at the same allocation site keep separate owners', async t => {
@@ -201,7 +201,7 @@ test('recursive activations at the same allocation site keep separate owners', a
 			return p;
 		}
 		inner({x:1},1);`;
-	await compareTyped(t, source, ['5','6','outer 1'], () => {});
+	await compareTyped(t, { expandCalls: false, source }, ['5','6','outer 1'], () => {});
 });
 
 test('a factory returns distinct fixed layouts without retaining a constructor prototype', async t => {
@@ -216,7 +216,7 @@ test('a factory returns distinct fixed layouts without retaining a constructor p
 	assert.equal(instructions(app, 'factory').filter(i => i.op === OP.STRUCT_NEW).length, 1);
 	assert.ok(instructions(app, 'startup').some(i => i.op === OP.FIELD_SET));
 	assert.ok(!app.sourceMap.functions.some(fn => /Point_constructor|_definition_/.test(fn.name)));
-	await compareTyped(t, source, ['3 2'], () => {});
+	await compareTyped(t, { expandCalls: false, source }, ['3 2'], () => {});
 });
 
 test('a late read-only mixed owner folds across aliases without folding an observable write', async t => {
@@ -230,7 +230,7 @@ test('a late read-only mixed owner folds across aliases without folding an obser
 	const app = compile(source);
 	assert.ok(!instructions(app, 'read').some(i => native(i.op) || i.op === OP.CELL_GET));
 	assert.deepEqual(instructions(app, 'change').filter(i => native(i.op)).map(i => i.op), [OP.FIELD_SET, OP.FIELD_GET]); // mutable text retains a traced slot
-	await compareTyped(t, source, ['before','lamp:7 changed lamp:7'], () => {});
+	await compareTyped(t, { expandCalls: false, source }, ['before','lamp:7 changed lamp:7'], () => {});
 });
 
 test('a closure made before the initializer of an alias reads its cell', async t => {
@@ -248,7 +248,7 @@ test('a closure made before the initializer of an alias reads its cell', async t
 	assert.ok(instructions(app, 'use').some(i => i.op === OP.CELL));
 	assert.ok(instructions(app, app.sourceMap.functions.find(fn => fn.name.startsWith('callback_')).name)
 		.some(i => i.op === OP.CELL_GET));
-	await compareTyped(t, source, ['start', 'x1 skipped'], () => {});
+	await compareTyped(t, { expandCalls: false, source }, ['start', 'x1 skipped'], () => {});
 	// Another branch of a switch could skip the initializer.
 	assert.throws(() => compile(`
 		const data = {name: 'x', n: 1};
@@ -297,5 +297,5 @@ test('flat literal assignments reuse only private identical records and preserve
 	assert.ok(instructions(app, 'cached').some(i => i.op === OP.TAG_TEST));
 	assert.equal(builds('live'), 2);
 	assert.equal(builds('changed'), 2);
-	await compareTyped(t, source, ['ok:- ok:- ok:7 7 2', 'true 7 7', 'false 7 8'], () => {});
+	await compareTyped(t, { expandCalls: false, source }, ['ok:- ok:- ok:7 7 2', 'true 7 7', 'false 7 8'], () => {});
 });

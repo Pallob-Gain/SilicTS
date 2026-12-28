@@ -948,11 +948,7 @@ impl Program {
                             if opcode == 36 && count != callee.captures {
                                 return Err("AOT closure capture count mismatch".into());
                             }
-                            if opcode == 41
-                                && (!callee.is_async
-                                    || callee.captures != 0
-                                    || count != callee.arity)
-                            {
+                            if opcode == 41 && (!callee.is_async || count != callee.arity) {
                                 return Err("invalid AOT async call target or arguments".into());
                             }
                         }
@@ -1122,7 +1118,7 @@ impl Program {
                             .ok_or("invalid AOT call target")?;
                         register(destination)?;
                         let count = argument_window(arguments, function.registers)?;
-                        if callee.is_async || callee.is_generator || callee.captures != 0 || count != callee.arity {
+                        if callee.is_async || callee.is_generator || count != callee.arity {
                             return Err("invalid AOT call target or arguments".into());
                         }
                     }

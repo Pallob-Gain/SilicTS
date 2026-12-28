@@ -303,8 +303,8 @@ export function programTypes(program, { lowerOrdering } = {}) {
 			const reps = current.registers[id];
 			for (const [op, a, b, c] of fn.instructions) {
 				if (op === OP.RETURN) outputs[id] = mergeRep(outputs[id], reps[a]);
-				// CLOSURE supplies the verified capture prefix. Its callers
-				// cannot choose the captures, only the arguments that follow.
+				// CLOSURE and direct calls supply the captures. An unknown
+				// caller can only choose the arguments that follow.
 				if (op !== OP.CALL && op !== OP.ASYNC_CALL && op !== OP.CLOSURE) continue;
 				const args = op === OP.CALL && packageVersion === MACHINE_PACKAGE_VERSION ? c & ~CALL_DISCARD : c;
 				const base = args & 0xffff, target = inputs[b], count = args >>> 16;

@@ -7,8 +7,8 @@ import { validateSourceMap } from '../tools/aot-debug.mjs';
 import { packageSections } from './package-sections.mjs';
 
 /** The instructions and signature flags of each named function. */
-function compile(source, files = {}) {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'app.ts', files }), map = validateSourceMap(sourceMap, binary);
+function compile(source, options = {}) {
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'app.ts', ...options }), map = validateSourceMap(sourceMap, binary);
 	const { functions, signatures } = packageSections(binary), found = [];
 	let at = functions + 2, signature = signatures;
 	for (let id = 0; id < binary.readUInt16LE(functions); id++) {
@@ -40,7 +40,13 @@ test('a small method is expanded at a direct call in a loop', () => {
 	// Bit 3 marks the caller, which now has to release what the method held.
 	const store = 'data = new Uint8Array(4); add(by: i32): i32 { this.data[by & 3] = 1; this.count += by; return this.count; }';
 	assert.equal(counter(store, loop('all += counter.add(i);')).flags, 12);
-	assert.equal(counter(store, 'function run(n: i32): i32 { return counter.add(n); }').flags, 4);
+	// A few instructions need no call outside of a loop either.
+	const once = counter(store, 'function run(n: i32): i32 { return counter.add(n); }');
+	assert.deepEqual([once.flags, count(once, OP.CALL)], [12, 0]);
+	// Code that runs once at startup keeps the call.
+	const start = compile(`let count: i32 = 0; function add(by: i32): i32 { count += by; return count; }
+		console.log(add(2)); for (let i = 0; i < 3; i++) add(i); console.log(count);`)('startup');
+	assert.equal(count(start, OP.CALL), 1);
 });
 
 test('other methods keep their own frame', () => {
@@ -62,19 +68,19 @@ test('a method calls another one on the same object directly', () => {
 		${extra}
 		const counter = new Counter();
 		function run(n: i32): i32 { let all = 0; for (let i = 0; i < n; i++) all += counter.step(i); return all; }
-		console.log(run(5));`);
+		console.log(run(5));`, { expandCalls: false });
 	const own = find(step);
 	assert.equal(count(own('Counter_step'), OP.CALL), 2);
 	assert.equal(count(own('Counter_step'), OP.INVOKE_METHOD), 0);
 	// The calls no longer hide the form of the object, so the loop needs none.
 	assert(count(own('Counter_add'), OP.FIELD_SET) > 0);
-	assert.equal(count(own('run'), OP.CALL) + count(own('run'), OP.INVOKE_METHOD), 0);
+	assert.deepEqual([count(own('run'), OP.CALL), count(own('run'), OP.INVOKE_METHOD)], [1, 0]);
 	const direct = (members, extra) => count(find(members, extra)('Counter_step'), OP.INVOKE_METHOD) === 0;
 	// A derived class which keeps the method agrees. One which replaces it does not.
 	assert(direct(step, 'class More extends Counter { more: i32 = 1; } console.log(new More().step(2));'));
 	assert(!direct(step, 'class More extends Counter { override add(v: i32): i32 { return -v; } } console.log(new More().step(2));'));
-	// Reflection could give the method another receiver.
-	assert(!direct(step, 'console.log(Object.getPrototypeOf(new Counter()) === null);'));
+	// Reflection gives no program another function for a declared method.
+	assert(direct(step, 'console.log(Object.getPrototypeOf(new Counter()) === null);'));
 });
 
 test('expanded instructions keep the position of the method', () => {
@@ -165,7 +171,7 @@ test('a constructor that only computes its fields keeps fixed slots', () => {
 
 test('a class keeps fixed slots across modules', () => {
 	const files = { 'sampler.ts': `export ${sampler('constructor(n: i32) { this.limit = n * 2; }')}` };
-	const fixed = (source, more = {}) => count(compile(source, { ...files, ...more })('run'), OP.FIELD_SET) > 0;
+	const fixed = (source, more = {}) => count(compile(source, { files: { ...files, ...more } })('run'), OP.FIELD_SET) > 0;
 	assert(fixed(`import { Sampler } from './sampler'; ${sampling}`));
 	assert(fixed(`import { Sampler as Other } from './sampler'; ${sampling.replace('new Sampler', 'new Other')}`));
 	assert(fixed(`import { Sampler } from './all'; ${sampling}`, { 'all.ts': `export { Sampler } from './sampler';` }));

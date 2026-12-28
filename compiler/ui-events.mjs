@@ -17,6 +17,8 @@ export function capturedWidgetEvent(compiler, arrow, widget, arity) {
 			if (local && (local.cell || compiler.asyncLanguage.copiedCaptures?.has(symbol))) captured = true;
 			const helper = compiler.graph.functionDeclaration(node);
 			if (helper && compiler.graph.functions.has(helper)) scan(helper.body);
+			const constant = compiler.asyncLanguage.directCalls.called(node, symbol);
+			if (constant) scan(constant.body);
 		}
 		ts.forEachChild(node, scan);
 	};

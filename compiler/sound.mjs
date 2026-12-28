@@ -58,6 +58,7 @@ const walk = (node, callback) => { callback(node); ts.forEachChild(node, child =
 export function validateSoundTypes(program, options = {}) {
 	const validator = new SoundValidator(program, options), diagnostics = validator.run();
 	for (const [node, read] of validator.narrowing.retested) options.guards?.set(node, read);
+	if (options.facts) options.facts.narrowing = validator.narrowing;
 	return diagnostics;
 }
 
@@ -132,6 +133,13 @@ class SoundValidator {
 	// TypeScript has compared the values of a script, and each read converts their storage.
 	fitsInScript(node, source, target) {
 		return this.options.machineReport?.shares && ts.isInJSFile(node) && !this.types.inScript(() => this.types.assignable(source, target));
+	}
+	// TypeScript takes the T of call<T>(record: T) from the { n: 5 } of a script itself. checkCall compares such a record with the parameter.
+	isIndirect(node) {
+		if (!ts.isInJSFile(node)) return false;
+		while (ts.isParenthesizedExpression(node.parent) || ts.isObjectLiteralExpression(node.parent) || ts.isArrayLiteralExpression(node.parent) || ts.isPropertyAssignment(node.parent)) node = node.parent;
+		const indirect = this.options.machineReport?.indirectArguments?.get(node.parent);
+		return !!indirect && !indirect.isGeneric && indirect.some(item => item.value === node);
 	}
 	// The numeric checker names the joined value that has another number type.
 	// Its error stops the build. Do not repeat it for the expression around it.
@@ -379,8 +387,8 @@ class SoundValidator {
 		if(ts.isBindingElement(node)&&node.dotDotDotToken&&ts.isObjectBindingPattern(node.parent)&&(!node.parent.parent.initializer||!this.plainRecord(node.parent.parent.initializer)))this.error(node,SOUND_CODES.unsupported,'Object rest needs a proven plain-record source; copy explicit fields for prototype-bearing values');
 		if (ts.isBindingElement(node) && node.initializer) {
 			// A numeric binding is a slot of its own. The numeric pass joins the
-			// width of the item with the width of its default.
-			const scalar = type => ['native', 'number', 'undefined'].includes(type.kind) || type.kind === 'union' && type.items.every(scalar);
+			// width of the item with the width of its default. It can also hold the null of the item.
+			const scalar = type => ['native', 'number', 'undefined', 'null'].includes(type.kind) || type.kind === 'union' && type.items.every(scalar);
 			const target = this.typeAt(node.name);
 			if (!this.options.machineReport?.bindings?.has(node) || !scalar(target) || !scalar(this.types.expression(node.initializer)))
 				this.compare(node.initializer, target, node.initializer, 'Destructuring default');
@@ -408,7 +416,7 @@ class SoundValidator {
 				!this.options.machineReport?.patternLiterals?.has(node) &&
 				// The SDK's generic A is inferred from the caller. Compare a fresh
 				// Function.apply list with each actual callee slot in checkCall.
-				!this.options.machineReport?.appliedLists?.has(node)) {
+				!this.options.machineReport?.appliedLists?.has(node) && !this.isIndirect(node)) {
 				const owner = ts.isReturnStatement(node.parent) ? functionOwner(node.parent) : node.parent;
 				const worker = ts.isObjectLiteralExpression(node) && this.types.inferredWorker(owner);
 				const exact = worker && worker.target.type === contextual ? worker.value :
@@ -1221,7 +1229,7 @@ class SoundValidator {
 					});
 					else if (!declaration?.dotDotDotToken) this.error(argument, SOUND_CODES.unsupported, 'A spread call needs a tuple or a matching rest parameter');
 					else { const item = this.types.spreadItem(argument, this.types.element(source)), issue = this.types.assignable(item, target); if (issue && !this.fitsInScript(argument, item, target)) this.error(argument, SOUND_CODES.assignment, 'Spread argument: ' + issue); }
-				} else if (!this.options.machineReport?.adapters?.has(ts.skipParentheses(argument)) &&
+				} else if (!this.options.machineReport?.adapters?.has(ts.skipParentheses(argument)) && !this.isIndirect(argument) &&
 					// The numeric pass converts the binary64 slots of this callback or copy.
 					!(index === 0 && (this.options.machineReport?.scriptCalls?.has(node) || this.options.machineReport?.scriptCopies?.has(node)))) {
 					// The 0.5 of [0.5, 1] as const is compared with every slot and never stored.

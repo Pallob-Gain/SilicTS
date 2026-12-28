@@ -6,6 +6,14 @@ import ts from 'typescript';
  * argument such as list.push([1, 2]). Read the declared element instead. */
 export function contextualType(checker, node) {
 	const shown = checker.getContextualType(node), { parent } = node;
+	if (isTypedDefault(node)) {
+		if (ts.isBindingElement(parent)) return checker.getTypeAtLocation(parent.name);
+		if (ts.isParenthesizedExpression(parent) || ts.isConditionalExpression(parent)) return contextualType(checker, parent);
+		const holder = ts.isArrayLiteralExpression(parent) ? parent : parent.parent, place = contextualType(checker, holder);
+		if (ts.isArrayLiteralExpression(parent)) return slot(checker, place, parent.elements.indexOf(node));
+		const field = place && ts.isObjectLiteralExpression(holder) && propertyType(checker, chosenMember(checker, place, holder), parent.name);
+		return field || undefined;
+	}
 	// After list = undefined, TypeScript knows only undefined for list ??= [1].
 	const type = shown && shown.flags & ts.TypeFlags.Nullable ? undefined : shown;
 	if (!type && ts.isBinaryExpression(parent) && parent.right === node && isLogicalAssignment(parent)) return targetType(checker, parent.left);
@@ -16,21 +24,56 @@ export function contextualType(checker, node) {
 	// [count, list] = [1, [2, 3]] converts the number, but list declares its elements.
 	if (pattern && (ts.isObjectBindingPattern(pattern) || ts.isArrayBindingPattern(pattern) || !type || type.pattern ||
 		checker.isTypeAssignableTo(checker.getNonNullableType(type), checker.getNumberType()))) return;
+	// Nor does the 9 of const [{ c = 1 } = { c: 9 }] = on ? [{ c: 0.75 }] : [], but TypeScript shows it as the place of the 0.75.
+	if (type && holder && isPatternSource(checker, holder)) return;
 	if (type && !(type.flags & ts.TypeFlags.Any)) return type;
 	if (ts.isParenthesizedExpression(parent) || ts.isConditionalExpression(parent) && parent.condition !== node)
 		return contextualType(checker, parent);
 	if (ts.isArrayLiteralExpression(parent)) return slot(checker, contextualType(checker, parent), parent.elements.indexOf(node)) ?? type;
-	if (ts.isPropertyAssignment(parent)) {
-		const place = contextualType(checker, parent.parent), owner = place && chosenMember(checker, place, parent.parent), name = parent.name;
-		const field = owner && (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) &&
-			checker.getPropertyOfType(checker.getNonNullableType(owner), name.text);
-		return field ? checker.getTypeOfSymbol(field) : type;
+	if (ts.isPropertyAssignment(parent) || ts.isShorthandPropertyAssignment(parent) && parent.name === node) {
+		const place = contextualType(checker, parent.parent);
+		return place && propertyType(checker, chosenMember(checker, place, parent.parent), parent.name) || type;
 	}
 	if (!ts.isCallExpression(parent) && !ts.isNewExpression(parent)) return type;
 	const index = parent.arguments?.indexOf(node) ?? -1, parameters = checker.getResolvedSignature(parent)?.parameters ?? [];
 	const rest = parameters.at(-1), declaration = rest?.valueDeclaration;
 	if (index < parameters.length - 1 || !declaration || !ts.isParameter(declaration) || !declaration.dotDotDotToken) return type;
 	return slot(checker, checker.getTypeOfSymbolAtLocation(rest, parent), index - parameters.length + 1) ?? type;
+}
+
+function propertyType(checker, owner, name) {
+	const field = (ts.isIdentifier(name) || ts.isStringLiteralLike(name)) && checker.getPropertyOfType(checker.getNonNullableType(owner), name.text);
+	return field ? checker.getTypeOfSymbol(field) : undefined;
+}
+
+/** Whether this value belongs to the default of a pattern with a written type, such as the 9 of const [{ a } = { a: 9 }]: Row[] = rows.
+ * TypeScript names only the pattern { a } as its place. */
+function isTypedDefault(node) {
+	for (let at = node; ; at = at.parent) {
+		const { parent } = at;
+		if (ts.isBindingElement(parent)) {
+			let root = parent;
+			while (ts.isBindingElement(root)) root = root.parent.parent;
+			return parent.initializer === at && !!root.type;
+		}
+		if (!(ts.isPropertyAssignment(parent) ? parent.initializer === at : ts.isShorthandPropertyAssignment(parent) || ts.isObjectLiteralExpression(parent) || ts.isArrayLiteralExpression(parent) ||
+			ts.isParenthesizedExpression(parent) || ts.isConditionalExpression(parent) && parent.condition !== at)) return false;
+	}
+}
+
+/** Whether only a pattern reads this new list or record. */
+function isPatternSource(checker, literal) {
+	for (let at = literal; ; at = at.parent) {
+		const { parent } = at;
+		if (ts.isVariableDeclaration(parent) || ts.isBindingElement(parent)) return parent.initializer === at && ts.isBindingPattern(parent.name) && !parent.type && !!checker.getContextualType(at)?.pattern;
+		if (!(ts.isPropertyAssignment(parent) || ts.isObjectLiteralExpression(parent) || ts.isArrayLiteralExpression(parent) || ts.isParenthesizedExpression(parent) || ts.isConditionalExpression(parent) && parent.condition !== at)) return false;
+	}
+}
+
+/** The place of a new record. The callback of then() can also give a Promise of it, which has no field of the record. */
+export function recordPlace(checker, type) {
+	const place = checker.getNonNullableType(type), own = place.isUnion() ? place.types.filter(part => !['Promise', 'PromiseLike'].includes(part.symbol?.name)) : [];
+	return own.length === 1 ? own[0] : place;
 }
 
 /** The one member of { k: 'a'; n: i32 } | { k: 'b'; s: string } that a new record can be. */

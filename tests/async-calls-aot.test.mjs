@@ -334,15 +334,16 @@ async function execute(n: i32): Promise<i32> { console.log('in'); return n; }
 for (let i = 0; i < 600; i++) { try { await fail(i % 2); } catch (e) { if (i === 599) console.log(e.message); } }`,
 		['high', 'full 253', 'in', '3', '253'], undefined],
 	// The interpreter still holds the Promise of the last call here. Native code
-	// makes none for an awaited call, except close to the limit.
+	// makes none for an awaited call, except close to the limit. A body that runs
+	// inside of its caller needs none at all, so this program keeps its calls.
 	['awaited calls', 254, `let sum: i32 = 0;
 async function execute(n: i32): Promise<i32> { console.log('in', n); return n + 1; }`, ['full 254', 'in 0', 'out 1'], full,
-		`for (let i: i32 = 0; i < 3; i++) { sum += await execute(i); console.log('out', sum); }`],
+		`for (let i: i32 = 0; i < 3; i++) { sum += await execute(i); console.log('out', sum); }`, { expandCalls: false, checkExpanded: false }],
 	['Promises in a list of the body', 253, `const nap = (v: i32): Promise<i32> => Promise.resolve(v);
 async function execute(n: i32): Promise<i32> { const own: Promise<i32>[] = []; for (let i = 0; i < n; i++) { own.push(nap(i)); console.log('nap', i); } return own.length; }`,
 		['full 253', 'nap 0', '1'], full, `console.log(await execute(1)); console.log(await execute(2));`],
 ];
-for (const [name, count, code, logs, trap, body] of limits) {
+for (const [name, count, code, logs, trap, body, options] of limits) {
 	test(`the Promise limit stops ${name} in an async function at the same place`, { timeout: 420000 }, t =>
-		compareTyped(t, crowded(count, code, body), logs, ir => assert.match(ir, body ? plain : observed), trap));
+		compareTyped(t, { source: crowded(count, code, body), ...options }, logs, ir => assert.match(ir, body ? plain : observed), trap));
 }

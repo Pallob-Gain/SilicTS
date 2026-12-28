@@ -15,7 +15,7 @@ import { machineFieldKind } from './records.mjs';
 import { callWithCallback } from './private-callbacks.mjs';
 import { captureValues } from './captures.mjs';
 import { dropIdleHandlers } from './idle-handlers.mjs';
-import { inlineMethods } from './method-inlining.mjs';
+import { inlineCalls } from './method-inlining.mjs';
 import { reads, rename } from './operands.mjs';
 import { allocateRegisters, MAX_VIRTUAL_REGISTERS } from './registers.mjs';
 import { followTable, pruneLoweredProgram } from './reachability.mjs';
@@ -101,10 +101,11 @@ export function compileSourceArtifact(source, options) {
 	// A record in registers and captures passed as leading arguments need more
 	// registers. When a function no longer fits its frame, compile again
 	// without some of them.
-	const crowding = new Crowding();
+	const crowding = new Crowding(), closedCalls = new Set();
 	for (let copyCleanups = true, dropHandlers = true;;) {
-		try { return compileProgram(source, { ...options, copyCleanups, dropHandlers }, crowding.refused); }
+		try { return compileProgram(source, { ...options, copyCleanups, dropHandlers }, crowding.refused, closedCalls); }
 		catch (error) {
+			if (error.closedCalls) continue;
 			if (error.copiedCleanups && copyCleanups) copyCleanups = false;
 			else if (error.droppedHandlers && dropHandlers) dropHandlers = false;
 			else if (!crowding.retry(error)) throw crowding.error ?? error;
@@ -113,7 +114,7 @@ export function compileSourceArtifact(source, options) {
 }
 
 function compileProgram(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion = MACHINE_PACKAGE_VERSION, numerics = 'machine', sdkDirectory: directory,
-	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true } = {}, closedHelpers) {
+	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true, expandCalls = true } = {}, closedHelpers, closedCalls = new Set()) {
 	if (packageVersion !== MACHINE_PACKAGE_VERSION)
 		throw new Error(`Package version must be ${MACHINE_PACKAGE_VERSION}. Rebuild from source with the current compiler.`);
 	assets = assetMode(assets);
@@ -202,7 +203,7 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 		throw new Error('UVM40 requires the SilicTS numeric declarations');
 	}
 	const soundDiagnostics = diagnostics.length ? diagnostics : validateSoundTypes(program, {
-		numerics, machineReport: report, guards: compiler.presentSteps.guards,
+		numerics, machineReport: report, guards: compiler.presentSteps.guards, facts: compiler.sourceFacts,
 		primitiveFile: path.join(sdkDirectory, 'primitives.d.ts'), trustedIntrinsics: compiler.builtins.intrinsics,
 	});
 	report.release?.();
@@ -215,8 +216,10 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 	compiler.prune = prune !== false;
 	compiler.packageVersion = packageVersion;
 	compiler.closedHelpers = closedHelpers;
+	compiler.closedCalls = closedCalls;
 	compiler.copyCleanups = copyCleanups;
 	compiler.dropHandlers = dropHandlers;
+	compiler.expandCalls = expandCalls;
 	compiler.resources = publicResources(publicDir, assets);
 	const binary = compiler.compile();
 	const warnings = [...referenceCycleWarnings(compiler, sdkDirectory), ...promiseWarnings(compiler, sdkDirectory)];
@@ -234,6 +237,8 @@ class Compiler {
 	states = [];
 	stateIds = new Map();
 	stateSymbols = new Map();
+	/** What the source check found out about the program. */
+	sourceFacts = {};
 	functions = [];
 	widgets = [];
 	bindings = [];
@@ -960,8 +965,8 @@ class BootstrapCompiler extends Compiler {
 		if (directProperties(this)) pruneLoweredProgram(this);
 		captureValues(this);
 		try {
-			// An expanded method can lose its last call.
-			if (inlineMethods(this)) pruneLoweredProgram(this);
+			// An expanded function can lose its last call.
+			if (this.expandCalls && inlineCalls(this)) pruneLoweredProgram(this);
 			allocateRegisters(this);
 		} catch (error) {
 			// The proof found a width that the source rules did not. The only
@@ -1002,9 +1007,12 @@ class BootstrapCompiler extends Compiler {
 		const declaration = this.graph.functionDeclaration(node);
 		return declaration?.name ? this.checker.getSymbolAtLocation(declaration.name) : this.resolveSymbol(node);
 	}
-	userCall(fn, node) {
-		const declaration = this.graph.functionDeclaration(unwrap(node.expression));
-		if (!declaration || !this.graph.functions.has(declaration)) return;
+	/** Calls a known function. With `hasObject`, only without the object, which the function also has. */
+	userCall(fn, node, hasObject = false) {
+		const { directCalls } = this.asyncLanguage, target = unwrap(node.expression);
+		const declaration = this.graph.functionDeclaration(target) ?? directCalls.arrow(target);
+		const isOnlyCalled = !!declaration && directCalls.has(declaration), isDirect = directCalls.calls.has(node);
+		if (!declaration || !this.graph.functions.has(declaration) && !isOnlyCalled && !isDirect) return;
 		for (const argument of node.arguments) this.assertRuntimeValue(ts.isSpreadElement(argument)?argument.expression:argument);
 		this.libraryLanguage.checkArguments(node);
 		const projection = (this.machineFields ?? this.typedHeap)?.fieldCalls.get(node);
@@ -1020,20 +1028,25 @@ class BootstrapCompiler extends Compiler {
 		const receivers = heap?.moduleReceivers.get(declaration);
 		// Pass whatever a closure would capture at this point. An async callee
 		// can outlive the call, and its frame then owns the same handles.
-		const cells = heap?.directCalls?.has(declaration) && !callee.captureThis && !callee.recordSignature;
-		if (!callee.receivesThis && callee.captureSymbols?.length &&
-			(cells || receivers && callee.captureSymbols.every(symbol => receivers.has(symbol)))) {
+		const cells = isOnlyCalled && !callee.captureThis && !callee.recordSignature;
+		const closed = cells || !!receivers && !!callee.captureSymbols?.every(symbol => receivers.has(symbol));
+		// Another use of the function needs its object. This call does not.
+		const passed = !closed && isDirect && !callee.captureThis && !callee.recordSignature && !callee.receivesThis && callee.captureSymbols?.length
+			? this.asyncLanguage.findPrefix(fn, callee, declaration, node.expression) : undefined;
+		if (hasObject && callee.captureSymbols?.length && !closed && !passed) return;
+		if (!callee.receivesThis && callee.captureSymbols?.length && (closed || passed)) {
 			// The queued body already reserves the leading argument slots.
 			// Pass handles, never their contents: argument evaluation and
 			// another job during suspension may update the same lexical cell.
-			const prefix = cells ? this.asyncLanguage.capturePrefix(fn, callee, declaration, node.expression)
-				: callee.captureSymbols.map(symbol => fn.localSymbol(symbol).register);
+			const prefix = passed ?? (cells ? this.asyncLanguage.capturePrefix(fn, callee, declaration, node.expression)
+				: callee.captureSymbols.map(symbol => fn.localSymbol(symbol).register));
 			if (callee.moduleInputs) for (const slot of callee.moduleInputs) prefix.push(fn.viewArgument(slot, node));
-			callee.captureCount = 0;
-			if (cells) (fn.directHelpers ??= new Set()).add(helperKey(declaration));
+			if (closed) callee.captureCount = 0;
+			if (cells || passed) (fn.directHelpers ??= new Set()).add(helperKey(declaration));
 			const args = callee.recordSignature
 				? this.libraryLanguage.recordArguments(fn, node, callee.recordSignature)
 				: this.libraryLanguage.arguments(fn, node.arguments, declaration, node);
+			for (const dispatch of callee.parameterDispatch ?? []) args.push(this.classes.argumentSelector(fn, dispatch, node));
 			return fn.callValues(callOp(callee), callee.id, [...prefix, ...args], node);
 		}
 		if (callee.captureCount || node.arguments.some(ts.isSpreadElement)) {
@@ -1111,7 +1124,7 @@ class BootstrapCompiler extends Compiler {
 		if (!(statement.declarationList.flags & (ts.NodeFlags.Const | ts.NodeFlags.Let))) this.fail(statement, 'Use let or const for startup variables');
 		const declarations = statement.declarationList.declarations;
 		for (const declaration of declarations) {
-			if(this.graph.namespaces.has(declaration) || this.unusedModuleValues.has(declaration))continue;
+			if (this.graph.namespaces.has(declaration) || this.unusedModuleValues.has(declaration) || this.asyncLanguage.directCalls.arrows.has(this.resolveSymbol(declaration.name))) continue;
 			if (!ts.isIdentifier(declaration.name) || !declaration.initializer) { startup.variable(declaration,!!(statement.declarationList.flags & ts.NodeFlags.Const)); continue; }
 			this.libraryLanguage.checkAssertion(declaration.initializer);
 			if (this.moduleLiterals) {

@@ -114,7 +114,7 @@ function explain(code, from, to, pointer) {
 const quotientLoss = ({ op, a, b, result }) => op === '/' && !isFloat(result.kind)
 	&& !(b.lo === b.hi && b.lo !== 0n && a.factor % b.lo === 0n);
 
-export function numericDiagnostics(file, { pointer = 32, constant, conversions, adapters, patternStores, softwareDouble,
+export function numericDiagnostics(file, { checker, pointer = 32, constant, conversions, adapters, patternStores, softwareDouble,
 	numericWarnings, warningsAsErrors }, { facts, operations, proofs, origins }) {
 	const setting = warningSettings(numericWarnings, warningsAsErrors);
 	const library = /(^|[\\/])node_modules[\\/]/.test(file.fileName);
@@ -245,7 +245,13 @@ export function numericDiagnostics(file, { pointer = 32, constant, conversions, 
 			warn(node, 98111, `This '${kind}' operation always wraps.${detail} Widen an operand before evaluating it.`);
 		}
 	}
+	// A script stores its 1 | 5 as an f64, but the value has no fraction.
+	function showsWhole(node, to) {
+		const type = checker?.getTypeAtLocation(node), k = layout(to, pointer);
+		return !!type && (type.isUnion() ? type.types : [type]).every(part => part.flags & ts.TypeFlags.NumberLiteral && Number.isInteger(part.value) && part.value >= k.lo && part.value <= k.hi);
+	}
 	function conversionDiagnostic(node, code, from, to, c) {
+		if (!c && code === 98106 && !isFloat(to) && showsWhole(node, to)) return;
 		if (c && [98102, 98106, 98108, 98110].includes(code)) {
 			const { value } = convertConstant(c, to, pointer);
 			const effect = code === 98106 ? 'is truncated or limited in' : code === 98108 ? 'is rounded in' : 'does not fit';

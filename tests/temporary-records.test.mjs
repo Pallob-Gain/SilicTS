@@ -22,7 +22,7 @@ console.log(mixed);
 `;
 
 function emitted(text) {
-	const { binary, sourceMap } = compileSourceArtifact(text, { fileName: 'temporary.ts', packageVersion: 40 });
+	const { binary, sourceMap } = compileSourceArtifact(text, { fileName: 'temporary.ts', packageVersion: 40, expandCalls: false });
 	const code = sourceMap.functions.flatMap(f => {
 		const start = instructionOffset(binary, f.id);
 		return Array.from({ length: binary.readUInt32LE(start - 4) }, (_, i) => binary[start + 8 * i]);
@@ -80,7 +80,7 @@ test('scalar erasure preserves evaluation, overwritten values and UTF-16 on both
 		for (let i = 254; i < 256; ++i) console.log(consumeNarrow(new Narrow(u8(i), 'a')));
 	`;
 	assert.deepEqual(emitted(narrow).names, ['startup']);
-	return compareTyped(t, dynamic + effects + narrow,
+	return compareTyped(t, { expandCalls: false, source: dynamic + effects + narrow },
 		['608', 'next 0', 'name 0', '1', 'next 1', 'name 1', '3', '25401', '25511'], () => {});
 });
 
@@ -151,15 +151,15 @@ test('repeated, captured and mutable aliases keep the original owner', () => {
 test('deferred mixed values preserve effects, UTF-16 lengths and repeated mutation', async t => {
 	const expected = ['input 0','before 0 2','out 233','input 1','before 1 3','out 143',
 		'input 2','before 2 4','out 253','629'];
-	await compareTyped(t, staged + repeated, [...expected, '16'], () => {});
-	await compareTyped(t, literal, expected, () => {});
+	await compareTyped(t, { expandCalls: false, source: staged + repeated }, [...expected, '16'], () => {});
+	await compareTyped(t, { expandCalls: false, source: literal }, expected, () => {});
 });
 
 test('a factory entered before its class keeps the original initialization error', t => {
 	const entry = source.slice(source.indexOf('class Entry'), source.indexOf('function entry'));
 	const hoisted = source.replace(entry, '') + entry;
 	assert.ok(emitted(hoisted).code.includes(OP.CELL_GET));
-	return compareTyped(t, hoisted, [], () => {}, 'Cannot access lexical variable before initialization');
+	return compareTyped(t, { expandCalls: false, source: hoisted }, [], () => {}, 'Cannot access lexical variable before initialization');
 });
 
 test('a later factory argument cannot change the earlier value snapshot', t => {
@@ -168,7 +168,7 @@ test('a later factory argument cannot change the earlier value snapshot', t => {
 		.replace('let mixed = 0;', 'let mixed = 0; let cursor = 0;')
 		.replace('entry(j)', "entry(cursor, (++cursor & 1) === 0 ? 'a' : 'bc')");
 	assert.deepEqual(emitted(text).names, ['startup']);
-	return compareTyped(t, text, ['608'], () => {});
+	return compareTyped(t, { expandCalls: false, source: text }, ['608'], () => {});
 });
 
 const weighted = `
@@ -201,7 +201,7 @@ test('a private receiver between scalar arguments stays in slots across calls', 
 	}
 	// Inline scale is read before the producer. A deferred scale sees the
 	// increment after the declaration. The following argument wraps to u8.
-	return compareTyped(t, weighted, ['209', '238', '264', '323'], () => {});
+	return compareTyped(t, { expandCalls: false, source: weighted }, ['209', '238', '264', '323'], () => {});
 });
 
 test('a second owner, mutable alias, default or branching consumer keeps the call', () => {

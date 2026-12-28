@@ -15,8 +15,9 @@ import { root } from './thread-fixtures.mjs';
 let clang, missing;
 try { clang = findClang(); } catch (error) { missing = error.message; }
 
-function compile(source, options = {}) {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'private.ts', ...options });
+/** The checks of the code keep the calls of small functions. */
+function compile(source, expandCalls = false) {
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'private.ts', expandCalls });
 	const id = name => sourceMap.functions.find(fn => fn.name === name).id;
 	const body = name => {
 		const first = instructionOffset(binary, id(name));
@@ -32,10 +33,10 @@ function compile(source, options = {}) {
 	};
 	// Every way one function reaches another: direct calls and closures of it.
 	const uses = (target, op) => sourceMap.functions.flatMap(fn => body(fn.name)).filter(i => i.op === op && i.b === id(target)).length;
-	return { binary, id, body, parameters, uses };
+	return { binary, id, body, parameters, uses, names: sourceMap.functions.map(fn => fn.name) };
 }
 
-test('only functions called directly at every reference take their captures as arguments', () => {
+test('a call by the name of a function passes its captures as arguments', () => {
 	const program = compile(`
 		let count = 0;
 		const names: string[] = ['a', 'b'];
@@ -61,9 +62,15 @@ test('only functions called directly at every reference take their captures as a
 		assert.equal(program.uses(name, OP.CLOSURE), 0, name);
 		assert.equal(program.uses(name, OP.CALL), calls, name);
 	}
-	for (const name of ['saved', 'passed', 'compared', 'rest', 'exported']) {
+	// A function that is a value as well has a closure for that value. Its calls stay direct.
+	for (const name of ['saved', 'passed', 'compared']) {
 		assert.ok(program.uses(name, OP.CLOSURE) > 0, name);
-		assert.equal(program.uses(name, OP.CALL), 0, name);
+		assert.equal(program.uses(name, OP.CALL), 1, name);
+	}
+	// An export alone needs no closure.
+	for (const name of ['rest', 'exported']) {
+		assert.equal(program.uses(name, OP.CLOSURE), 0, name);
+		assert.equal(program.uses(name, OP.CALL), 1, name);
 	}
 	assert.equal(program.uses('generated', OP.GENERATOR_CALL), 0);
 	// The hidden cell stays opaque and the visible arguments get their type.
@@ -71,10 +78,12 @@ test('only functions called directly at every reference take their captures as a
 	assert.deepEqual(program.parameters('nested'), [REP.DYN, REP.I32, REP.I32]);
 	assert.ok(!program.body('nested').some(i => i.op === OP.UNBOX && i.a === i.b && i.b < 3));
 	assert.equal(program.parameters('saved').at(-1), REP.DYN);
-	// `export { name }` can hand the function to another module.
 	const listed = compile('let count = 1; function read(): i32 { return count; } console.log(read()); export { read };');
-	assert.ok(listed.uses('read', OP.CLOSURE) > 0);
-	assert.equal(listed.uses('read', OP.CALL), 0);
+	assert.equal(listed.uses('read', OP.CLOSURE), 0);
+	assert.equal(listed.uses('read', OP.CALL), 1);
+	// Without a request to keep them, the calls of these small functions disappear.
+	const expanded = compile('let count = 1; function read(): i32 { return count; } function twice() { return read() + read(); } console.log(twice());', true);
+	assert.ok(!expanded.names.includes('read'));
 });
 
 test('captures and arguments share the limit of 32 slots', () => {
@@ -144,8 +153,8 @@ test('direct calls read each captured variable like the closure did', async t =>
 	const input = join(directory, 'app.uvm');
 	const output = join(directory, process.platform === 'win32' ? 'app.exe' : 'app.native');
 	let built = false;
-	const compare = async (source, options = {}, budgets = []) => {
-		writeFileSync(input, compile(source).binary);
+	const compare = async (source, options = {}, budgets = [], expandCalls = true) => {
+		writeFileSync(input, compile(source, expandCalls).binary);
 		const app = await buildAot({ input, output, clang, ...options }, { build: !built, quiet: true });
 		built = true;
 		const interpreted = run(app.runtime, [input]);
@@ -181,8 +190,8 @@ test('direct calls read each captured variable like the closure did', async t =>
 		console.log(depth(5), fail(1), fail(2), text, count);
 		for (let i = 0; i < 3; i++) console.log(add(i), show(i, i));
 	`;
-	for (const options of [{ fixedShape: true }, { opt: '2' }]) {
-		const replies = await compare(program, options, options.opt ? [60, 100, 151, 100000] : []);
+	for (const [options, expandCalls] of [[{ fixedShape: true }, true], [{ fixedShape: true }, false], [{ opt: '2' }, true], [{ opt: '2' }, false]]) {
+		const replies = await compare(program, options, options.opt ? [60, 100, 151, 100000] : [], expandCalls);
 		assert.ok(replies.every(state => !state.faulted), JSON.stringify(replies.at(-1).failure));
 		assert.deepEqual(replies.flatMap(state => state.logs), ['y1,7,7', 'z8,8,9 y,z', '20 16 -1 z2 216',
 			'216 z20,0,216', '217 z21,1,217', '219 z22,2,219', 'later 220 z2']);
@@ -236,7 +245,8 @@ test('direct calls read each captured variable like the closure did', async t =>
 	const closures = await compare(crowded(27));
 	assert.deepEqual(closures.flatMap(state => state.logs), crowdedLogs(27));
 	// A call that runs before the declaration still fails at the callee's
-	// first read, with the same report as through a closure.
+	// first read, with the same report as through a closure. An expanded
+	// function reports its caller.
 	const early = keep => `
 		function read(n: i32): i32 { console.log('read', n); return count + n; }
 		${keep}
@@ -244,14 +254,17 @@ test('direct calls read each captured variable like the closure did', async t =>
 		let count = 1;
 		console.log(count);
 	`;
-	const failures = [];
-	for (const keep of ['', 'const kept = read;']) {
-		const [state] = await compare(early(keep));
-		assert.equal(state.faulted, true);
-		assert.deepEqual(state.logs.slice(0, 1), ['read 1']);
-		failures.push(state.failure);
+	for (const [name, expandCalls] of [['read', false], ['startup', true]]) {
+		const failures = [];
+		for (const keep of ['', 'const kept = read;']) {
+			const [state] = await compare(early(keep), {}, [], expandCalls);
+			assert.equal(state.faulted, true);
+			assert.deepEqual(state.logs.slice(0, 1), ['read 1']);
+			failures.push(state.failure);
+		}
+		assert.equal(failures[0].function, name);
+		assert.match(failures[0].message, /before initialization/);
+		assert.equal(failures[0].message, failures[1].message);
+		if (!expandCalls) assert.deepEqual(failures[0], failures[1]);
 	}
-	assert.equal(failures[0].function, 'read');
-	assert.match(failures[0].message, /before initialization/);
-	assert.deepEqual(failures[0], failures[1]);
 });

@@ -1,11 +1,14 @@
-// SilicTS inline expansion of direct method calls. Project license not selected.
+// SilicTS inline expansion of direct calls. Project license not selected.
 import { OP, writes } from './opcodes.mjs';
 import { WINDOWS, awaitedOnce, catchable, reads, rename, window } from './operands.mjs';
 import { followTable } from './reachability.mjs';
 import { REP } from './types.mjs';
 import { provenTypes } from './absent-operands.mjs';
+import { scalarBodies } from './registers.mjs';
 
 const BODY_LIMIT = 80, GROWTH_LIMIT = 600, REGISTER_LIMIT = 224, DEPTH_LIMIT = 4;
+// Outside of a loop, a body of this size is about as long as its call. A body with one call moves as a whole.
+const SMALL_LIMIT = 24, SMALL_GROWTH_LIMIT = 300;
 const HANDLER_LIMIT = 4096, NESTED_HANDLERS = 32;
 // These operations belong to the activation they run in.
 const ACTIVATION = new Set([OP.AWAIT, OP.GENERATOR_START, OP.GENERATOR_YIELD]);
@@ -13,8 +16,8 @@ const ACTIVATION = new Set([OP.AWAIT, OP.GENERATOR_START, OP.GENERATOR_YIELD]);
 const jumps = op => op === OP.JUMP || op === OP.JUMP_FALSE;
 
 function describe(fn, arity, handlers) {
-	if (!fn.receivesThis || fn.generator || fn.fixedRegisters || (fn.restIndex ?? 255) !== 255 ||
-		fn.captureCount || !arity || fn.instructions.length > BODY_LIMIT || fn.instructions.some(([op]) => ACTIVATION.has(op))) return;
+	if (arity === undefined || fn.generator || fn.fixedRegisters || (fn.restIndex ?? 255) !== 255 ||
+		fn.instructions.length > BODY_LIMIT || fn.instructions.some(([op]) => ACTIVATION.has(op))) return;
 	// An error of an async body reaches the handler at an AWAIT, after a turn.
 	// Only a THROW can be replaced by one. The body handles its own errors at once.
 	if (fn.async && fn.instructions.some((instruction, pc) => catchable(instruction) && !handled(handlers, pc))) return;
@@ -33,6 +36,16 @@ function describe(fn, arity, handlers) {
 
 /** The number of handlers around an instruction. */
 const handled = (handlers, pc) => handlers.filter(handler => pc >= handler.start && pc < handler.end).length;
+
+/** The functions that direct calls can lead back to themselves. */
+function recursive(functions) {
+	const targets = functions.map(fn => new Set(fn.instructions.filter(([op]) => op === OP.CALL || op === OP.ASYNC_CALL).map(([, , target]) => target)));
+	return new Set(targets.flatMap((_, id) => {
+		const seen = new Set(targets[id]);
+		for (const next of seen) for (const target of targets[next] ?? []) seen.add(target);
+		return seen.has(id) ? [id] : [];
+	}));
+}
 
 // The result of these operations is a text, a number, a Boolean or a new record.
 const PLAIN = new Set([OP.CONST, OP.TEXT, OP.ADD, OP.STRUCT_NEW, OP.UNBOX]);
@@ -58,20 +71,32 @@ function loopPCs(code) {
 	return inside;
 }
 
+/** How many places of the program name each function. */
+function countUses(functions) {
+	const uses = new Uint32Array(functions.length);
+	for (const { instructions } of functions) for (const [op, , target] of instructions) if (op === OP.CALL || op === OP.ASYNC_CALL || op === OP.CLOSURE) uses[target]++;
+	return uses;
+}
+
 /**
- * Expand small methods at their direct calls in loops. The body then works on
- * the caller's registers: arguments and the result keep their types, and field
- * accesses of one receiver share their checks. All effects keep their order.
+ * Expand small functions and methods at their direct calls in loops, and the
+ * smallest ones also at other calls. Code that runs once at startup keeps the
+ * calls outside of its loops. The body
+ * then works on the caller's registers: arguments and the result keep their
+ * types, and field accesses of one receiver share their checks. All effects
+ * keep their order. The variables that a function captures are arguments of a
+ * direct call, so the body uses the same cells. A function that native code
+ * calls without a frame keeps its call, and so does a recursive one.
  * Only a body that cannot suspend is expanded. The handlers of the body move
  * with it, and any other failure reaches the handler around the call. Its
- * source position stays that of the method. The caller may suspend: its
+ * source position stays that of the function. The caller may suspend: its
  * registers then keep the expanded values.
- * A call of an async method is expanded if the next instruction awaits it and
+ * A call of an async function is expanded if the next instruction awaits it and
  * its result cannot be a Promise. The AWAIT stays and takes the same turn. A
  * THROW that leaves the body becomes the AWAIT of a rejected Promise.
  * Returns whether any call was expanded.
  */
-export function inlineMethods(compiler) {
+export function inlineCalls(compiler) {
 	const { functions } = compiler;
 	const arity = new Map((compiler.callables ?? []).map(item => [item.fn, item.arity]));
 	const handlers = new Map();
@@ -79,7 +104,9 @@ export function inlineMethods(compiler) {
 		if (!handlers.has(handler.function)) handlers.set(handler.function, []);
 		handlers.get(handler.function).push(handler);
 	}
-	const own = id => handlers.get(id) ?? [], describeAll = () => functions.map(fn => describe(fn, arity.get(fn.id) ?? 0, own(fn.id)));
+	const scalar = scalarBodies(compiler), returning = recursive(functions);
+	const own = id => handlers.get(id) ?? [], describeAll = () => functions.map((fn, id) =>
+		fn.receivesThis || !scalar[id] && !returning.has(id) ? describe(fn, arity.get(fn.id), own(fn.id)) : undefined);
 	let bodies = describeAll();
 	if (!bodies.some(Boolean)) return false;
 	let expanded = false;
@@ -87,31 +114,38 @@ export function inlineMethods(compiler) {
 	const { registers: reps } = waits ? provenTypes(compiler, {}, { handlers: own, edited() { bodies = describeAll(); } }) : {};
 	for (const [id, body] of bodies.entries())
 		if (body?.fn.async && !(waits && body.fn.instructions.every(([op], pc) => op !== OP.RETURN || returnsPlain(body.fn.instructions, pc, reps[id], body.handlers)))) bodies[id] = undefined;
-	// Expand from the original bodies, whatever happens to a method itself.
+	// Expand from the original bodies, whatever happens to a function itself.
 	const originals = bodies.map((body, id) => body && {
-		...body, code: functions[id].instructions.map(instruction => followTable(compiler, instruction, [...instruction])), registers: functions[id].registers,
+		...body, foldsCopies: !!functions[id].recordSlots?.size, code: functions[id].instructions.map(instruction => followTable(compiler, instruction, [...instruction])), registers: functions[id].registers,
 		scalarReads: (functions[id].scalarReads ?? []).filter(({ pc, op }) => functions[id].instructions[pc] === op),
 		argumentChecks: new Set([...functions[id].instructions.entries()].filter(([, ins]) => functions[id].inlineArgumentChecks?.has(ins)).map(([pc]) => pc)),
 		positions: compiler.sourceMap?.positions.get(id),
 	});
+	const uses = countUses(functions), isSmall = target => originals[target].code.length <= (uses[target] === 1 ? BODY_LIMIT : SMALL_LIMIT);
 	for (const fn of functions) {
 		if (fn.generator || fn.fixedRegisters) continue;
 		if (!handlers.has(fn.id)) handlers.set(fn.id, []);
 		const own = handlers.get(fn.id);
-		let growth = 0;
-		// The methods an instruction came from. A method never enters itself.
+		const isRepeated = fn !== compiler.asyncLanguage?.startup;
+		let growth = 0, smallGrowth = 0;
+		// The functions an instruction came from. A body never enters itself.
 		let origin = fn.instructions.map(() => []);
 		for (;;) {
 			const inside = loopPCs(fn.instructions);
-			const pc = fn.instructions.findIndex(([op, , target], at) => (op === OP.CALL || op === OP.ASYNC_CALL) && inside[at] && originals[target] &&
+			const find = accepts => fn.instructions.findIndex(([op, , target], at) => (op === OP.CALL || op === OP.ASYNC_CALL) && originals[target] && accepts(target, at) &&
 				target !== fn.id && (op === OP.CALL || awaitedOnce(fn.instructions, own, at)) && origin[at].length < DEPTH_LIMIT && !origin[at].includes(target) &&
-				growth + originals[target].code.length <= GROWTH_LIMIT &&
 				(!originals[target].handlers.length || compiler.handlers.length + originals[target].handlers.length <= HANDLER_LIMIT &&
 					handled(own, at) + originals[target].handlers.length <= NESTED_HANDLERS) &&
 				fn.registers + originals[target].registers + 2 <= REGISTER_LIMIT);
+			let pc = find((target, at) => inside[at] && growth + originals[target].code.length <= GROWTH_LIMIT);
+			const isLoop = pc >= 0;
+			if (!isLoop && isRepeated) pc = find((target, at) => !inside[at] && isSmall(target) && smallGrowth + originals[target].code.length <= SMALL_GROWTH_LIMIT);
 			if (pc < 0) break;
 			const body = originals[fn.instructions[pc][2]];
-			growth += body.code.length;
+			if (isLoop) growth += body.code.length;
+			else smallGrowth += body.code.length;
+			// The copies of record fields can go here as well.
+			fn.foldsCopies ||= body.foldsCopies;
 			// The references of the body now end in this function.
 			expanded = fn.expanded = true;
 			origin = expand(compiler, fn, pc, body, own, origin);
@@ -140,7 +174,7 @@ function expand(compiler, fn, call, body, handlers, origin) {
 	for (const [op, , , to] of code) if (jumps(op)) entries.add(to);
 	const map = Array.from({ length: body.registers }, (_, register) => base + register), prefix = [], passed = new Set();
 	const leaves = ([op], pc) => op === OP.THROW && !handled(body.handlers, pc);
-	const rejects = body.fn.async && body.code.some(leaves), rejected = base + body.registers + 1;
+	const rejects = !!body.fn.async && body.code.some(leaves), rejected = base + body.registers + 1;
 	fn.registers += body.registers + 1 + Number(rejects);
 	for (let i = 0; i < body.arity; i++) {
 		const register = args.base + i, source = sourceOf(code, entries, call, register, passed), check = body.checks.get(i);

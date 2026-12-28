@@ -55,9 +55,10 @@ test('a constant capture passes its value and leaves no cell', () => {
 		for (const call of make(4)) console.log(call());`), 0);
 	// The closure can run before the assignment, or see a second one.
 	assert.equal(cells(`const show = () => console.log(late); let late = 1; show(); late = 2; show();`), 1);
+	// Functions that are only called need no variable.
 	assert.equal(cells(`const first = (n: i32): i32 => n > 0 ? second(n - 1) : 0;
 		const second = (n: i32): i32 => n > 0 ? first(n - 1) : 1;
-		console.log(first(4));`), 1);
+		console.log(first(4));`), 0);
 });
 
 test('an unassigned captured variable still traps in every executor', { timeout: 600000 }, t => compareTyped(t, `

@@ -32,13 +32,35 @@ export function alternatives(node) {
 	return (node.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken ? [node.right] : [node.left, node.right]).flatMap(alternatives);
 }
 
-/** The static name of a property or of a pattern element. */
-const nameOf = name => ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name) ? name.text : undefined;
-const keyOf = node => ts.isArrayBindingPattern(node.parent) ? String(node.parent.elements.indexOf(node)) : nameOf(node.propertyName ?? node.name);
+/** The constant name of a property or of a pattern element. The type of the KEY in { [KEY]: 1 } shows its text. */
+export const nameOf = (checker, name) => ts.isComputedPropertyName(name) ? (type => type.flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral) ? String(type.value) : undefined)(checker.getTypeAtLocation(name.expression)) : ts.isIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name) ? name.text : undefined;
+const keyOf = (checker, node) => ts.isArrayBindingPattern(node.parent) ? String(node.parent.elements.indexOf(node)) : nameOf(checker, node.propertyName ?? node.name);
 const parts = (checker, type) => !type ? [] : (type = checker.getNonNullableType(type)).isUnion() ? type.types : [type];
 /** Whether a type is a number, perhaps beside null or undefined. */
 export const isNumber = (checker, type) => !((type = checker.getNonNullableType(type)).flags & ts.TypeFlags.Never) &&
 	checker.isTypeAssignableTo(type, checker.getNumberType());
+
+// The values that a pattern reads. A value without a known source has the
+// type that the pattern shows.
+function patternSources(checker, pattern, rows, hidden) {
+	const { parent } = pattern;
+	if (ts.isVariableDeclaration(parent)) return parent.initializer && !parent.type ? alternatives(parent.initializer) : rows;
+	return ts.isBindingElement(parent) ? [...readValues(checker, parent, rows, hidden), ...parent.initializer ? alternatives(parent.initializer) : []] : [];
+}
+/** The values in new literals that an element of a pattern reads. Its default is not one of them. A loop reads its rows. */
+export function readValues(checker, node, rows = [], hidden = []) {
+	const { parent } = node, key = keyOf(checker, node);
+	return patternSources(checker, parent, rows, hidden).flatMap(value => {
+		if (!isLiteral(value) || value.elements?.some(ts.isSpreadElement) || value.properties?.some(ts.isSpreadAssignment)) {
+			hidden.push(value);
+			return [];
+		}
+		const slot = ts.isArrayLiteralExpression(value) ? value.elements[key] : value.properties.find(item => item.name && nameOf(checker, item.name) === key);
+		return !slot ? [] : ts.isObjectLiteralElement(slot) ? slot.initializer ?? slot.name : slot;
+	});
+}
+/** The element of a pattern that reads this key. */
+export const elementOf = (checker, pattern, key) => pattern.elements.find(node => ts.isBindingElement(node) && !node.dotDotDotToken && keyOf(checker, node) === String(key));
 
 /**
  * yes ? pair : [n, n], [record, { x: 1 }] and let { size = { x: 1 } } = options
@@ -65,25 +87,10 @@ export function pairLiterals(node, checker, found) {
 			const slots = new Map(), add = (key, value) => slots.set(key, [...slots.get(key) ?? [], value]);
 			for (const literal of literals) {
 				if (ts.isArrayLiteralExpression(literal)) literal.elements.forEach((item, i) => add(checker.isTupleType(typeAt(literal)) ? i : '*', item));
-				else for (const field of literal.properties) if (ts.isPropertyAssignment(field)) add('.' + nameOf(field.name), field.initializer);
+				else for (const field of literal.properties) if (ts.isPropertyAssignment(field)) add('.' + nameOf(checker, field.name), field.initializer);
 			}
 			for (const items of slots.values()) pair(items);
 		}
-	}
-	// The values that a pattern reads. A value without a known source has the
-	// type that the pattern shows.
-	function sources(pattern) {
-		const { parent } = pattern;
-		if (ts.isVariableDeclaration(parent)) return parent.initializer && !parent.type ? alternatives(parent.initializer) : [];
-		return ts.isBindingElement(parent) ? [...read(parent), ...parent.initializer ? alternatives(parent.initializer) : []] : [];
-	}
-	function read(node) {
-		const { parent } = node, key = keyOf(node);
-		return sources(parent).flatMap(value => {
-			if (!isLiteral(value) || value.elements?.some(ts.isSpreadElement) || value.properties?.some(ts.isSpreadAssignment)) return [];
-			const slot = ts.isArrayLiteralExpression(value) ? value.elements[key] : value.properties.find(item => item.name && nameOf(item.name) === key);
-			return !slot ? [] : ts.isObjectLiteralElement(slot) ? slot.initializer ?? slot.name : slot;
-		});
 	}
 	// new Map([...groups, [key, [1]]]) in a script stores the values of its
 	// entries in one slot. A number in a slot converts and needs no neighbour.
@@ -108,7 +115,7 @@ export function pairLiterals(node, checker, found) {
 	else if (ts.isArrayLiteralExpression(node)) { if (node.elements.length > 1 && !isTarget(node)) pair([...node.elements]); }
 	else if (ts.isBindingElement(node)) {
 		if (!node.initializer || !alternatives(node.initializer).some(isLiteral)) return;
-		const { parent } = node, values = read(node), key = keyOf(node);
+		const { parent } = node, values = readValues(checker, node), key = keyOf(checker, node);
 		if (values.length) return pair([node.initializer, ...values]);
 		const owner = checker.getNonNullableType(typeAt(parent)), field = key !== undefined && checker.getPropertyOfType(owner, key);
 		const type = field ? checker.getTypeOfSymbol(field) : checker.isArrayType(owner) && !node.dotDotDotToken ? checker.getTypeArguments(owner)[0] : undefined;
@@ -124,7 +131,7 @@ export function eachValue(value, type, checker, visit) {
 		if (found) return found;
 		if (!isLiteral(item) || !(part.flags & ts.TypeFlags.Object)) continue;
 		if (ts.isObjectLiteralExpression(item)) for (const field of item.properties) {
-			const key = (ts.isPropertyAssignment(field) || ts.isShorthandPropertyAssignment(field)) && nameOf(field.name);
+			const key = (ts.isPropertyAssignment(field) || ts.isShorthandPropertyAssignment(field)) && nameOf(checker, field.name);
 			const slot = key && checker.getPropertyOfType(part, key);
 			if (found = slot && eachValue(field.initializer ?? field.name, checker.getTypeOfSymbol(slot), checker, visit)) return found;
 		}
@@ -157,7 +164,7 @@ export function fits(value, type, checker) {
 			const given = new Set();
 			return item.properties.every(field => {
 				if (!ts.isPropertyAssignment(field) && !ts.isShorthandPropertyAssignment(field)) return false;
-				const key = nameOf(field.name), slot = key !== undefined && checker.getPropertyOfType(part, key);
+				const key = nameOf(checker, field.name), slot = key !== undefined && checker.getPropertyOfType(part, key);
 				given.add(key);
 				return slot && fits(field.initializer ?? field.name, checker.getTypeOfSymbol(slot), checker);
 			}) && part.getProperties().every(field => given.has(field.name) || field.flags & ts.SymbolFlags.Optional);

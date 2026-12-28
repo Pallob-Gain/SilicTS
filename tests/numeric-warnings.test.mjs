@@ -92,12 +92,33 @@ test('the default of a pattern warns like any other stored value', () => {
 		'function f(r:{x?:i32}):i32 {let x:i32=1;({x=0.5}=r);return x;}',
 		'function f(l:{x?:i32}[]) {for(const {x=0.5} of l)f([{x}]);}',
 		'function f(r:{o?:{x?:i32}}):i32 {const {o:{x=0.5}={}}=r;return x;}',
-		'function f(on:boolean,w:i32):i32 {const {o={x:0.5}}=on?{o:{x:w}}:{};return o.x;}',
+		'function f(on:boolean,w:i32):i32 {const [x=0.5]=on?[w]:[];return x;}',
 	];
 	for (const source of lost) assert.deepEqual(diagnostics(source), [[98106, '0.5']], source);
 	assert.deepEqual(diagnostics('function f(r:{x?:u8}):u8 {const {x=600}=r;return x;}'), [[98102, '600']]);
 	for (const source of ['function f(r:{x?:f32}):f32 {const {x=0.5}=r;return x;}', 'function f({x=5}:{x?:i32}):i32 {return x;}',
-		'function f(r:{x?:i32},w:f32):i32 {const {x=i32.trunc(w)}=r;return x;}']) assert.deepEqual(diagnostics(source), [], source);
+		'function f(r:{x?:i32},w:f32):i32 {const {x=i32.trunc(w)}=r;return x;}', 'function f(on:boolean):f32 {const {o={x:0.5}}=on?{o:{x:3}}:{};return o.x;}']) assert.deepEqual(diagnostics(source), [], source);
+	// Two new records of one expression store a type that holds both numbers.
+	assert.deepEqual(diagnostics('function f(on:boolean,w:i32):f32 {const {o={x:0.5}}=on?{o:{x:w}}:{};return o.x;}'), [[98123, 'w']]);
+});
+
+test('the default of a pattern knows the facts at its declaration and changes them like any other code', () => {
+	const inside = body => `function f(r:{x?:u8},w:i32) {if(w>=0&&w<100)${body}}`;
+	for (const source of [inside('{const {x=w}=r;}'), inside('for(let i=0;i<3;i++){const {x=w}=r;}'), inside('while(true){const {x=w}=r;break;}'),
+		'function f(r:{x?:u8},v:i32) {const w=v&255;const {x=w}=r;}', 'function f(r:u8[],w:i32) {if(w>=0&&w<100){const [x=w]=r;}}',
+		'function f(r:{x?:u8}[],w:i32) {if(w>=0&&w<100)for(const {x=w} of r)f([{x}],w);}']) assert.deepEqual(diagnostics(source), [], source);
+	assert.deepEqual(diagnostics('function f(r:{x?:u8},w:i32) {const {x=w}=r;}'), [[98101, 'w']]);
+	// The default writes w, or a function or getter does so before the next use.
+	for (const [source, text] of [
+		['function f(r:{x?:i32},w:i32) {if(w>=0&&w<100){const {x=(w=1000)}=r;const y:u8=w;}}', 'w'],
+		['function f(r:{x?:i32},w:i32) {const set=()=>{w=1000;return 1;};if(w>=0&&w<100){const {x=set()}=r;const y:u8=w;}}', 'w'],
+		['class K {n=5;get x():i32|undefined {this.n=1000;return undefined;} go() {if(this.n>=0&&this.n<100){const {x=1}=this;const y:u8=this.n;}}}', 'this.n'],
+	]) assert.deepEqual(diagnostics(source), [[98101, text]], source);
+});
+
+test('a value that shows only whole numbers loses no fraction', () => {
+	assert.deepEqual(diagnostics('function f(x:0.5|5) {let y:i32=0;if(x===5)y=x;}'), []);
+	for (const source of ['function f(x:0.5|5) {let y:i32=0;y=x;}', 'function f(x:f32) {let y:i32=0;y=x;}']) assert.deepEqual(diagnostics(source), [[98106, 'x']], source);
 });
 
 test('search compares the original key and JavaScript sources keep their ECMAScript semantics', () => {

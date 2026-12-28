@@ -1,6 +1,7 @@
 // SilicTS closed parameter and selector table planning. Project license not selected.
 import ts from 'typescript';
 import { receiverOrigins, MAX_RECEIVER_TABLES } from './class-choices.mjs';
+import { selectorKey } from './direct-calls.mjs';
 
 function parameterOf(site, value, { declaration, written, lexical, returned }) {
 	const owner = ts.findAncestor(site, ts.isFunctionLike);
@@ -49,7 +50,7 @@ function closedRelay(compiler, fn) {
 		}
 		return ts.forEachChild(node, external);
 	}
-	return fn.parameters.length <= 16 && !captures(fn);
+	return fn.parameters.length <= 16 && !compiler.closedCalls.has(selectorKey(fn)) && !captures(fn);
 }
 
 // Trace the closed producer graph backwards, retaining each parameter as

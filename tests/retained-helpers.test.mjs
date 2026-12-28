@@ -11,17 +11,18 @@ import { OP } from '../compiler/opcodes.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { instructionOffset, patchInstruction } from './package-sections.mjs';
 
-// Compare unpruned and production builds on the same input and reset.
-async function compare(t, source, expected) {
+// Compare unpruned and production builds on the same input and reset. The
+// checks of the code keep the calls of small functions, unless a test asks.
+async function compare(t, source, expected, expandCalls = false) {
 	const runtime = process.env.UVM_RUNTIME ?? resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'debug',
 		process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
 	await mkdir(resolve('out'), { recursive: true });
 	const dir = await mkdtemp(resolve('out', 'retained-helpers-'));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const input = join(dir, 'app.uvm');
-	for (const prune of [false, true]) {
+	for (const options of [{ prune: false }, { expandCalls: !expandCalls }, { expandCalls }]) {
 		const { binary, sourceMap: { functions } } = compileSourceArtifact(source, {
-			fileName: 'retained-helpers.ts', prune,
+			fileName: 'retained-helpers.ts', ...options,
 		});
 		await writeFile(input, binary);
 		const run = spawnSync(runtime, [input, '--typed-debug'], { input: 'reset\nquit\n', encoding: 'latin1', timeout: 10000, windowsHide: true });
@@ -31,9 +32,9 @@ async function compare(t, source, expected) {
 		assert.equal(frames.length, 2);
 		for (const frame of frames) {
 			assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
-			assert.deepEqual(frame.logs, expected, prune ? 'pruned' : 'unpruned');
+			assert.deepEqual(frame.logs, expected, JSON.stringify(options));
 		}
-		if (!prune) continue;
+		if (options.expandCalls !== expandCalls) continue;
 		function count(name, op, operand) {
 			const start = instructionOffset(binary, functions.find(f => f.name === name).id);
 			let total = 0;
@@ -240,7 +241,7 @@ test('an own data field on one root cannot substitute for a getter on another ro
 		console.log(sum);
 	}
 	run();
-	`, ['get','115']);
+	`, ['get','115'], true);
 	assert.ok(names.some(name => name.startsWith('Hidden_extra_')));
 	// The loop tests the class for the call and for instanceof, and holds both
 	// bodies. One reads the field and the other contains the getter with its log.

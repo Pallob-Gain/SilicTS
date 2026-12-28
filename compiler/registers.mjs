@@ -200,6 +200,16 @@ function information(compiler) {
 	return { arity, handlers, kernel, property, states: stateRepresentations(compiler) };
 }
 
+/**
+ * The functions that the AOT calls without a frame. Their arguments are all
+ * scalars with an entry check, because a copy of a managed value has the same
+ * shape as one of a number.
+ */
+export function scalarBodies(compiler) {
+	const { arity, kernel } = information(compiler);
+	return compiler.functions.map((fn, id) => kernel[id] && (fn.scalarInputs?.length ?? 0) === (arity.get(id) ?? 0));
+}
+
 /** A constant the AOT types as Number, Bool or a native primitive (constant_kind). */
 const scalarConstant = value => typeof value === 'number' || typeof value === 'boolean' ||
 	(value !== null && typeof value === 'object' && Number.isInteger(value.primitive) && typeof value.bits === 'string');

@@ -13,6 +13,10 @@ import { selectorArms } from './field-dispatch.mjs';
 import { machineRecordSites } from './typed-heap.mjs';
 import { machineFieldKind, reserveLayout } from './records.mjs';
 import { refusedRecord } from './crowded-records.mjs';
+import { helperKey } from './module-owners.mjs';
+import { CALL_SLOTS, fitCaptures, isSingle } from './direct-calls.mjs';
+import { classCalls } from './class-calls.mjs';
+import { objectCalls } from './object-calls.mjs';
 
 const isStatic = node => ts.isClassStaticBlockDeclaration(node) || (node.modifiers?.some(item => item.kind === ts.SyntaxKind.StaticKeyword) ?? false);
 const decorators = node => ts.canHaveDecorators(node) ? ts.getDecorators(node) ?? [] : [];
@@ -22,6 +26,11 @@ const inside = (node, parent) => { for (let current = node; current; current = c
 const omitted = member => ts.isConstructorDeclaration(member) || ts.isSemicolonClassElement(member) || ts.isClassStaticBlockDeclaration(member) ||
 	(member.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.DeclareKeyword || modifier.kind === ts.SyntaxKind.AbstractKeyword) ?? false);
 const dataField = member => ts.isPropertyDeclaration(member) && !isAutoAccessor(member);
+/** An expression that runs no code of the program and reads no variable. */
+const isConstant = node => ts.isNumericLiteral(node) || ts.isStringLiteralLike(node) || node.kind === ts.SyntaxKind.NullKeyword ||
+	node.kind === ts.SyntaxKind.TrueKeyword || node.kind === ts.SyntaxKind.FalseKeyword || ts.isPrefixUnaryExpression(node) && isConstant(node.operand) ||
+	ts.isArrayLiteralExpression(node) && node.elements.every(isConstant) ||
+	ts.isObjectLiteralExpression(node) && node.properties.every(property => ts.isPropertyAssignment(property) && !ts.isComputedPropertyName(property.name) && isConstant(property.initializer));
 const privateGroup = member => `${isStatic(member)}:${member.name.text}`;
 // Whether a subtree reads a class's hidden values: a private name or super.
 const usesHidden = (node, directSuper) => {
@@ -40,6 +49,8 @@ function usesReceiver(node) {
 	return node.kind === ts.SyntaxKind.ThisKeyword || node.kind === ts.SyntaxKind.SuperKeyword ||
 		ts.isPrivateIdentifier(node) || ts.forEachChild(node, usesReceiver);
 }
+
+const isSingleSymbol = symbol => isSingle(symbol?.valueDeclaration);
 
 export class ClassLanguage {
 	constructor(compiler) { this.compiler = compiler; this.records = new Map(); this.sequence = 0; }
@@ -144,8 +155,17 @@ export class ClassLanguage {
 				else this.directOwners.add(method.parent);
 			}
 			this.directTargets = new Map();
+			this.objectSites = objectCalls(this.compiler, this.records);
+			const isDirect = node => this.directSites.has(node) || this.objectSites.has(node) || this.compiler.methodChoices?.has(node) || this.compiler.receiverWrappers?.has(node);
+			for (const [node, slot] of classCalls(this.compiler, this.records, this.compiler.sourceFacts.narrowing, isDirect)) this.objectSites.set(node, slot);
+			for (const { method, get, set } of this.objectSites.values()) {
+				const owner = (method ?? get ?? set)?.parent;
+				if (owner && ts.isClassLike(owner)) this.directOwners.add(owner);
+			}
 		}
 	}
+	/** The member that this access always reaches. */
+	directSlot(node) { return this.directSites?.get(node) ?? this.objectSites?.get(node); }
 	record(node) {
 		if (this.records.has(node)) return this.records.get(node);
 		for (const member of node.members) if (ts.isIndexSignatureDeclaration(member))
@@ -202,15 +222,61 @@ export class ClassLanguage {
 		record.table = slots.size > 0;
 	}
 	/** Whether a callable in a class body captures the class environment. */
-	needsEnvironment(record, node) {
+	needsEnvironment(record, node, captured) {
 		// A direct super call uses the current receiver and a known function
 		// ID. Keep the hidden table for any other use, including spread calls
-		// and a base method whose captures require the original closure.
+		// and a base method whose captured variables are not at hand.
+		const isPassed = keyword => target => !target?.captureSymbols?.length ||
+			!!captured && ts.findAncestor(keyword, ts.isFunctionLike) === node && target.captureSymbols.every(symbol => captured.has(symbol));
 		return !record.plain || (record.table && usesHidden(node, keyword => {
-			const call = keyword.parent.parent;
-			return !!this.directAccessor(keyword.parent) ||
-				ts.isCallExpression(call) && call.expression === keyword.parent && !!this.directMethod(call);
+			const call = keyword.parent.parent, accessor = this.directAccessor(keyword.parent);
+			if (accessor) return [accessor.getter, accessor.setter].every(isPassed(keyword));
+			const direct = ts.isCallExpression(call) && call.expression === keyword.parent && this.directMethod(call);
+			return !!direct && isPassed(keyword)(direct.target);
 		}));
+	}
+	/**
+	 * Visits the methods and accessors that this access runs directly. Its
+	 * function passes the variables that they capture, so it has to capture
+	 * them as well. `entered` lists the methods around the visited code.
+	 */
+	enterMethods(node, pairs, entered, enter) {
+		const slot = this.directSlot(node), wrapper = this.compiler.receiverWrappers?.get(node);
+		if (!slot && !wrapper) return;
+		const caller = ts.findAncestor(node, ts.isFunctionLike), { closedCalls, closedHelpers } = this.compiler;
+		for (const method of [slot?.method, slot?.arrow, slot?.get, slot?.set, wrapper]) {
+			if (!method?.body || method.asteriskToken || closedHelpers?.has(helperKey(method))) continue;
+			const key = (caller ? helperKey(caller) : '') + '>' + helperKey(method);
+			if (closedCalls.has(key)) continue;
+			if (!pairs.has(key)) pairs.set(key, { caller, symbols: new Set() });
+			entered.push(pairs.get(key));
+			enter(method);
+			entered.pop();
+		}
+	}
+	/**
+	 * The captured variables of a direct target as the leading arguments of
+	 * its call, or undefined if this function cannot name one of them.
+	 */
+	capturePrefix(fn, target, member, node) {
+		const prefix = [];
+		for (const symbol of target.captureSymbols) {
+			let key = this.captureKey(symbol, node, member);
+			const outer = this.outerNames?.get(key);
+			if (outer && !inside(node, outer.valueDeclaration)) key = outer;
+			const local = fn.localSymbol(key);
+			if (!local?.cell) return;
+			prefix.push(local.register);
+		}
+		if (prefix.length) (fn.directHelpers ??= new Set()).add(helperKey(member));
+		return prefix;
+	}
+	// The name of a class inside its own body has a variable of its own. It has
+	// its value before the outer one, while the static members still start.
+	isSettled(node, symbols) {
+		if (!symbols.every(symbol => isSingle((this.outerNames?.get(symbol) ?? symbol)?.valueDeclaration))) return false;
+		return !node || !symbols.some(symbol => symbol?.valueDeclaration === node) || !node.members.some(member =>
+			ts.isClassStaticBlockDeclaration(member) || isStatic(member) && ts.isPropertyDeclaration(member) && member.initializer && !isConstant(member.initializer));
 	}
 	/** Reads one hidden slot of a plain class. */
 	hidden(fn, record, name, node, environment = this.environment(fn, record, node)) {
@@ -323,13 +389,26 @@ export class ClassLanguage {
 		const target = symbol?.valueDeclaration;
 		if (target && ts.isClassDeclaration(target) && inside(scope, target) && !inside(reference, target)) {
 			const record = this.records.get(target);
-			if (record) return record.outerName ??= Symbol('outer class name');
+			if (record && !record.outerName) (this.outerNames ??= new Map()).set(record.outerName = Symbol('outer class name'), symbol);
+			if (record) return record.outerName;
 		}
 		return symbol;
 	}
-	captures(fn, node, record, instance = false) {
-		const result = new Map();
-		const visitedFunctions=new Set();
+	captures(fn, node, record, room, instance = false) {
+		const captures = fitCaptures(this.compiler, node, room, pairs => this.outerVariables(fn, node, record, instance, pairs));
+		for (const local of captures.values()) this.cell(fn, local, node);
+		return captures;
+	}
+	outerVariables(fn, node, record, instance, pairs) {
+		const result = new Map(), entered = [];
+		const visitedFunctions=new Set([node]);
+		const add = (key, local) => { result.set(key, local); for (const { symbols } of entered) symbols.add(key); };
+		const enter = called => {
+			if (visitedFunctions.has(called)) return;
+			visitedFunctions.add(called);
+			for (const parameter of called.parameters) if (parameter.initializer) visit(parameter.initializer);
+			visit(called.body);
+		};
 		if (record) {
 			const local = fn.localSymbol(record.token);
 			if (!local) fn.fail(node, 'Class environment is unavailable in this scope');
@@ -359,18 +438,18 @@ export class ClassLanguage {
 						fn.emit(OP.CELL, register, 65535);
 						fn.scopes.at(-1).set(symbol, { register, cell: true, mutable: false });
 					}
-					result.set(symbol, fn.localSymbol(symbol));
+					add(symbol, fn.localSymbol(symbol));
 				} else if (declaration && (key !== symbol || !inside(declaration, node))) {
 					const local = fn.localSymbol(key) ?? fn.localSymbol(symbol) ?? this.compiler.asyncLanguage.startup?.localSymbol(symbol);
-					if (local && (!ts.isFunctionDeclaration(declaration) || valueSymbol)) result.set(key, local);
+					if (local && (!ts.isFunctionDeclaration(declaration) || valueSymbol)) add(key, local);
 				}
 				// Direct imported helpers can themselves capture module variables or
 				// classes. A method needs those cells when it creates the helper's
 				// closure, just as an ordinary nested function does.
-				if(declaration&&ts.isFunctionDeclaration(declaration)&&this.compiler.graph.functions.has(declaration)&&!visitedFunctions.has(declaration)) {
-					visitedFunctions.add(declaration);for(const parameter of declaration.parameters)if(parameter.initializer)visit(parameter.initializer);visit(declaration.body);
-				}
+				const called = this.compiler.asyncLanguage.directCalls.called(child, symbol) ?? (declaration && ts.isFunctionDeclaration(declaration) && this.compiler.graph.functions.has(declaration) ? declaration : undefined);
+				if (called) enter(called);
 			}
+			this.enterMethods(child, pairs, entered, enter);
 			ts.forEachChild(child, visit);
 		};
 		if (instance) {
@@ -381,17 +460,24 @@ export class ClassLanguage {
 					member.initializer && !this.compiler.unusedClassMembers?.has(member)) visit(member.initializer);
 			}
 		} else visit(node);
-		for (const local of result.values()) this.cell(fn, local, node);
 		return result;
 	}
 	callable(owner, node, record, parameters, receivesThis, compile, label = 'member', prepareDefinition = false) {
 		// A plain class's members capture its hidden values only when they use
 		// a private name or super; decorated classes always capture their environment.
-		const environment = !!record && this.needsEnvironment(record, node);
-		const compiler = this.compiler, captured = this.captures(owner, node, environment ? record : undefined);
+		let environment = !!record && this.needsEnvironment(record, node);
+		const compiler = this.compiler;
+		const room = CALL_SLOTS - Number(receivesThis) - parameters.filter(parameter => parameter.name?.text !== 'this').length;
+		let captured;
+		if (environment && record.plain) {
+			// A super call that passes the variables of its method needs no table.
+			captured = this.captures(owner, node, undefined, room);
+			environment = this.needsEnvironment(record, node, captured);
+		}
+		if (environment || !captured) captured = this.captures(owner, node, environment ? record : undefined, room);
 		const fn = compiler.makeFunction(`${record?.name ?? 'Object'}_${label}_${compiler.functions.length}`);
 		if (receivesThis && record?.plain && ts.isMethodDeclaration(node) &&
-			!environment && !captured.size && !node.asteriskToken && !node.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) &&
+			!environment && !node.asteriskToken && !node.modifiers?.some(m => m.kind === ts.SyntaxKind.AsyncKeyword) &&
 			parameters.length < 32 && parameters.every(p => !p.dotDotDotToken && p.name.text !== 'this') && !usesReceiver(node)) {
 			// No receiver slot means an otherwise pure numeric method can use
 			// the same guarded AOT scalar kernel as a standalone function.
@@ -402,7 +488,7 @@ export class ClassLanguage {
 					fn.constantResult = compiler.machine.stateLiteral(only.expression);
 			}
 		}
-		fn.captureCount = captured.size; fn.receivesThis = receivesThis;
+		fn.captureCount = captured.size; fn.captureSymbols = [...captured.keys()]; fn.receivesThis = receivesThis;
 		fn.async = node.modifiers?.some(item => item.kind === ts.SyntaxKind.AsyncKeyword) ?? false;
 		fn.generator = !!node.asteriskToken;
 		if (fn.generator) { if (fn.async) owner.fail(node, 'Async generators are not supported yet'); }
@@ -411,9 +497,9 @@ export class ClassLanguage {
 		if (arity > 32) owner.fail(node, 'Class callable exceeds 32 parameters and captures');
 		compiler.callables.push({ fn: fn.id, arity });
 		if (ordinary.at(-1)?.dotDotDotToken) fn.restIndex = arity - 1;
-		if (this.directTargets && record?.plain &&
+		if (this.directTargets && (record ? record.plain : ts.isObjectLiteralExpression(node.parent) && isSingle(node.parent)) &&
 			(ts.isMethodDeclaration(node) || ts.isGetAccessorDeclaration(node) || ts.isSetAccessorDeclaration(node)) &&
-			!captured.size && !fn.generator && !ordinary.at(-1)?.dotDotDotToken &&
+			!environment && !fn.generator && !compiler.closedHelpers?.has(helperKey(node)) && this.isSettled(record?.node, fn.captureSymbols) &&
 			ordinary.length === parameters.length) this.directTargets.set(node, fn);
 		const lower = child => {
 			for (const [symbol, local] of captured) child.scopes[0].set(symbol, { register: child.register(node), cell: true, mutable: local.mutable });
@@ -575,7 +661,7 @@ export class ClassLanguage {
 		// at its declaration, and all method bodies remain on the normal queue.
 		const prepare = this.directOwners?.has(node) && !node.members.some(member =>
 			ts.isClassStaticBlockDeclaration(member) || member.name && ts.isComputedPropertyName(member.name) ||
-			isStatic(member) && ts.isPropertyDeclaration(member));
+			isStatic(member) && ts.isPropertyDeclaration(member) && member.initializer && !isConstant(member.initializer));
 		const definition = this.callable(owner, node, undefined, [], false,
 			child => child.returnValue(this.definition(child, node)), 'definition', prepare);
 		const value = owner.callValues(OP.INVOKE, definition, [], node);
@@ -861,7 +947,7 @@ export class ClassLanguage {
 			return owner.loadConstant(null, record.node);
 		const node = record.constructor ?? record.node, environment = !record.plain || record.table;
 		// Two explicit internal parameters: allocated receiver and original argument array.
-		const captured = this.captures(owner, record.node, environment ? record : undefined, true), fn = this.compiler.makeFunction(`${record.name}_constructor`);
+		const captured = this.captures(owner, record.node, environment ? record : undefined, CALL_SLOTS - 2, true), fn = this.compiler.makeFunction(`${record.name}_constructor`);
 		fn.captureCount = captured.size;
 		const copies = !captured.size && this.initialFieldCopies(record);
 		if (copies && copies.length <= 4 && copies.length === record.constructor.parameters.length &&
@@ -1072,7 +1158,7 @@ export class ClassLanguage {
 	choiceTargets(choice, slot) {
 		if (!choice || choice.disabled) return;
 		const targets = choice.arms.map(arm => this.directTargets.get(arm[slot]));
-		if (targets.every(Boolean)) return targets;
+		if (targets.every(target => target && !target.captureSymbols.length && (target.restIndex ?? 255) === 255)) return targets;
 	}
 	expression(fn, node) {
 		const plans = this.selectors?.get(node);
@@ -1161,10 +1247,15 @@ export class ClassLanguage {
 		const base = this.entry(fn, fn.classContext, 'base', node);
 		return fn.classStatic ? base : this.get(fn, base, 'prototype', node);
 	}
-	directAccessor(node) {
-		const slot = this.directSites?.get(node);
-		if (!slot || slot.method) return;
-		const getter = this.directTargets.get(slot.get), setter = this.directTargets.get(slot.set);
+	/** The accessors of a direct site. With `fn`, only the ones whose captured variables this function can pass. */
+	directAccessor(node, fn) {
+		const slot = this.directSlot(node);
+		if (!slot || slot.method || slot.arrow) return;
+		const target = member => {
+			const target = this.directTargets.get(member);
+			return target && (!fn || this.capturePrefix(fn, target, member, node)) ? target : undefined;
+		};
+		const getter = target(slot.get), setter = target(slot.set);
 		if (!getter && !setter) return;
 		const base = node.expression.kind === ts.SyntaxKind.SuperKeyword;
 		// Either half could close over the class environment. Never fall
@@ -1252,29 +1343,29 @@ export class ClassLanguage {
 		if (projection?.receiver) return { get: () => this.lib.inlineFieldCall(fn, node, projection) };
 		const choice = this.compiler.methodChoices?.get(node);
 		if (choice) return this.choiceReference(fn, node, choice);
-		const direct = this.directAccessor(node);
+		const direct = this.directAccessor(node, fn);
 		if (!direct) return;
 		const { getter, setter, base, slot } = direct;
 		this.lib.use(fn, node);
 		// Snapshot the receiver before evaluating the RHS, including for a
-		// compound assignment. Accessors with captures keep their own path.
+		// compound assignment.
 		if (base) this.assertThis(fn, node);
 		const object = base ? fn.thisRegister : fn.expression(node.expression), key = (slot.get ?? slot.set).name.text;
-		const call = (target, args) => {
+		const call = (target, member, args) => {
 			fn.calls.add(target.id);
 			fn.callSites.push({ function: target.id, node });
-			return fn.callValues(OP.CALL, target.id, args, node);
+			return fn.callValues(OP.CALL, target.id, [...this.capturePrefix(fn, target, member, node), ...args], node);
 		};
 		return {
 			object,
 			get: () => {
 				const type = this.compiler.checker.getTypeAtLocation(node.expression);
 				if (!getter) return this.lib.readMember(fn, node, type, object, fn.loadConstant(key, node));
-				const value = call(getter, [object]);
+				const value = call(getter, slot.get, [object]);
 				return value;
 			},
 			set: value => {
-				if (setter) call(setter, [object, value]);
+				if (setter) call(setter, slot.set, [object, value]);
 				else this.set(fn, object, key, value, node);
 				return value;
 			},
@@ -1374,7 +1465,8 @@ export class ClassLanguage {
 	forwardMethod(fn, node, declaration) {
 		const plan = this.compiler.methodForwarders?.get(node);
 		if (!plan || plan.fn !== declaration || plan.hotOnly && !fn.loops.length) return;
-		const target = this.directTargets.get(plan.method);
+		let target = this.directTargets.get(plan.method);
+		if (target?.captureSymbols.length || (target?.restIndex ?? 255) !== 255) target = undefined;
 		const dispatch = this.choiceTargets(plan.choice, 'method');
 		if (!target && (!dispatch || !this.canDispatch(fn, node.arguments[0], plan.choice))) return;
 		this.lib.use(fn, node);
@@ -1407,15 +1499,25 @@ export class ClassLanguage {
 		// An earlier alias must already have emitted it in this very frame.
 		return !!choice.thresholds || fn.receiverTags?.has(choice.selector) || inside(choice.selector, receiver);
 	}
-	directMethod(node) {
-		let method = this.directSites?.get(node.expression)?.method;
+	directMethod(node, fn) {
 		// An inner override may need a closure environment, or its selector
 		// may exceed the caller's budget. The outer slot is still exact.
-		if (!method || !this.directTargets.has(method))
-			method = this.compiler.receiverWrappers?.get(node.expression);
-		const target = method && this.directTargets.get(method);
-		if (target && node.arguments.length === method.parameters.length && !node.arguments.some(ts.isSpreadElement))
-			return { method, target };
+		const slot = this.directSlot(node.expression), { length } = node.arguments;
+		for (const method of [slot?.method, slot?.arrow, this.compiler.receiverWrappers?.get(node.expression)]) {
+			const target = method && (method === slot?.arrow ? fn && this.arrowTarget(fn, method, node) : this.directTargets.get(method));
+			if (!target || node.arguments.some(ts.isSpreadElement) || length > method.parameters.length && !method.parameters.at(-1)?.dotDotDotToken ||
+				!method.parameters.slice(length).every(p => p.questionToken || p.initializer || p.dotDotDotToken)) continue;
+			const prefix = !fn ? [] : method === slot?.arrow ? this.compiler.asyncLanguage.findPrefix(fn, target, method, node.expression)
+				: this.capturePrefix(fn, target, method, node);
+			if (prefix) return { method, target, prefix };
+		}
+	}
+	/** The function in a field of an object that exists once. */
+	arrowTarget(fn, arrow, node) {
+		if (arrow.asteriskToken || this.compiler.closedHelpers?.has(helperKey(arrow)) || this.compiler.numericAdapters?.nodes.has(arrow)) return;
+		const target = this.compiler.asyncLanguage.function(fn, arrow, node);
+		if (target.captureThis || target.generator || target.moduleInputs || target.recordSignature || target.privateCallback || target.parameterDispatch?.length) return;
+		if (target.captureSymbols.every(isSingleSymbol)) return target;
 	}
 	call(fn, node) {
 		const scalar = fn.scalarMethods?.get(node);
@@ -1446,9 +1548,9 @@ export class ClassLanguage {
 			const args = node.arguments.map(arg => fn.expression(arg));
 			return dispatchChoice(fn, node, tag, targets, receiver, args, choice.thresholds);
 		}
-		const direct = this.directMethod(node);
+		const direct = this.directMethod(node, fn);
 		if (direct) {
-			const { method, target } = direct;
+			const { method, target, prefix } = direct;
 			this.lib.use(fn, node);
 			this.lib.checkArguments(node);
 			// Preserve cell reads (including temporal-dead-zone errors) before
@@ -1463,12 +1565,12 @@ export class ClassLanguage {
 				const value = fn.expression(receiver);
 				if (target.receivesThis) args.push(value);
 			}
-			for (const arg of node.arguments) args.push(fn.expression(arg));
+			args.push(...this.lib.arguments(fn, node.arguments, method, node));
 			if (fn.loops.length && !args.length && target.constantResult !== undefined)
 				return fn.loadConstant(target.constantResult, node);
 			fn.calls.add(target.id);
 			fn.callSites.push({ function: target.id, node });
-			return fn.inlineArithmetic(target, method, args, node) ?? fn.callValues(callOp(target), target.id, args, node);
+			return fn.inlineArithmetic(target, method, args, node) ?? fn.callValues(callOp(target), target.id, [...prefix, ...args], node);
 		}
 		const expression = unwrapValue(node.expression);
 		if (expression.kind === ts.SyntaxKind.SuperKeyword) return this.superCall(fn, this.argsArray(fn, node.arguments, node), node);

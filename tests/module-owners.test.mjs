@@ -11,10 +11,10 @@ import { decodeOutput } from '../tools/protocol.mjs';
 import { instructionOffset } from './package-sections.mjs';
 import { root, runtime } from './thread-fixtures.mjs';
 
+// The code checks keep the calls of small functions. The program runs with and without these calls.
 function check(t, source, expected, commands = [], files = {}) {
-	const { binary, sourceMap } = compileSourceArtifact(source, {
-		fileName: 'owner.tsx', target: 'desktop', packageVersion: 40, files,
-	});
+	const options = { fileName: 'owner.tsx', target: 'desktop', packageVersion: 40, files };
+	const { binary, sourceMap } = compileSourceArtifact(source, { ...options, expandCalls: false });
 	const code = new Map();
 	for (const { id, name } of sourceMap.functions) {
 		const start = instructionOffset(binary, id);
@@ -28,16 +28,18 @@ function check(t, source, expected, commands = [], files = {}) {
 	const dir = mkdtempSync(join(out, 'module-owner-'));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
 	const file = join(dir, 'owner.uvm');
-	writeFileSync(file, binary);
-	const result = spawnSync(runtime, [file], {
-		input: [...commands, 'reset', ...commands, 'quit', ''].join('\n'),
-		encoding: 'latin1', timeout: 10000, windowsHide: true,
-	});
-	assert.ifError(result.error);
-	assert.equal(result.status, 0, result.stderr);
-	const frames = decodeOutput(result.stdout);
-	for (const frame of frames) assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
-	assert.deepEqual(frames.flatMap(f => f.logs), [...expected, ...expected]);
+	for (const variant of [binary, compileSourceArtifact(source, options).binary]) {
+		writeFileSync(file, variant);
+		const result = spawnSync(runtime, [file], {
+			input: [...commands, 'reset', ...commands, 'quit', ''].join('\n'),
+			encoding: 'latin1', timeout: 10000, windowsHide: true,
+		});
+		assert.ifError(result.error);
+		assert.equal(result.status, 0, result.stderr);
+		const frames = decodeOutput(result.stdout);
+		for (const frame of frames) assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
+		assert.deepEqual(frames.flatMap(f => f.logs), [...expected, ...expected]);
+	}
 	return (op, name) => (name ? code.get(name) : [...code.values()].flat()).filter(i => i.op === op);
 }
 

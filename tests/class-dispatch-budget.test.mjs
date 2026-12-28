@@ -40,7 +40,7 @@ test('factory dispatch shares a budget across sites and keeps the outer call whe
 		console.log(independent(smaller(0)));
 	`;
 	const { binary, sourceMap: { functions } } = compileSourceArtifact(source, {
-		fileName: 'dispatch-budget.ts', packageVersion: 40,
+		fileName: 'dispatch-budget.ts', packageVersion: 40, expandCalls: false,
 	});
 	function calls(name) {
 		const start = instructionOffset(binary, functions.find(fn => fn.name === name).id);

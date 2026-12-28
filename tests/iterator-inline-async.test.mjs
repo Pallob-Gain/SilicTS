@@ -16,8 +16,8 @@ import { cases as labelledLoops } from './labelled-async-loops-fixtures.mjs';
 const runtime = process.env.UVM_RUNTIME ?? resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'debug',
 	process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
 
-async function check(t, source, functionName = 'consume') {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'inline.ts' });
+async function check(t, source, functionName = 'consume', options = {}) {
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'inline.ts', ...options });
 	const { id } = sourceMap.functions.find(fn => fn.name === functionName);
 	const base = instructionOffset(binary, id);
 	const ops = Array.from({ length: binary.readUInt32LE(base - 4) }, (_, pc) => binary[base + pc * 8]);
@@ -84,7 +84,7 @@ async function consume() {
 	console.log(await effect(2), await division(8), await mutable(5), await large(2));
 }
 await consume();
-`);
+`, 'consume', { expandCalls: false });
 	// The later register proof can still select synchronous native calls
 	// for the last three bodies. A division by zero is a trap in both forms.
 	// No body is duplicated into the caller.
@@ -133,8 +133,9 @@ async function consume() {
 }
 await consume();
 `);
-	assert.ok(ops.includes(OP.INVOKE));
-	assert.ok(!ops.includes(OP.ASYNC_CALL));
+	// The other use needs the object. The call by name still passes the variable.
+	assert.deepEqual(ops.filter(op => op === OP.ASYNC_CALL || op === OP.INVOKE), [OP.ASYNC_CALL, OP.INVOKE]);
+	assert.ok(ops.includes(OP.CLOSURE));
 });
 
 test('hoisted recursive helpers carry the same cell and retain the module TDZ check', async t => {
@@ -160,7 +161,7 @@ async function read(): Promise<int> { return x; }
 `, { fileName: 'inline.ts' }), /reads x before initialization/);
 });
 
-test('export lists, re-exports and indirect lexical uses exclude the whole async helper', () => {
+test('an async helper that a module also exports or names elsewhere is still called directly', () => {
 	const helper = 'let x = 3; async function read(): Promise<int> { return x; }';
 	for (const [source, files] of [
 		[helper + ' console.log(await read()); export { read };'],
@@ -173,8 +174,8 @@ test('export lists, re-exports and indirect lexical uses exclude the whole async
 		const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'inline.ts', files });
 		const base = instructionOffset(binary, sourceMap.functions.find(fn => fn.name === 'startup').id);
 		const ops = Array.from({ length: binary.readUInt32LE(base - 4) }, (_, pc) => binary[base + pc * 8]);
-		assert.ok(ops.includes(OP.CLOSURE) && ops.includes(OP.INVOKE));
-		assert.ok(!ops.includes(OP.ASYNC_CALL));
+		assert.equal(ops.filter(op => op === OP.CALL || op === OP.ASYNC_CALL).length, 1);
+		assert.ok(!ops.includes(OP.CLOSURE) && !ops.includes(OP.INVOKE));
 	}
 });
 

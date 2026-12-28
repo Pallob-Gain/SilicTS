@@ -28,7 +28,7 @@ function check(executable, args, expected, trap) {
 	return frames.map(({ metrics, failure }) => ({ instructions: metrics.instructions, failure }));
 }
 
-// `fixed` holds options of the fixed build, such as flashLists.
+// A fixture can hold compiler options, such as `files`. `fixed` holds options of the fixed build, such as flashLists.
 export async function compareTyped(t, fixture, expected, inspect, trap, afterBudgeted, fixed = {}) {
 	let clang;
 	try { clang = findClang(); } catch (error) {
@@ -40,11 +40,17 @@ export async function compareTyped(t, fixture, expected, inspect, trap, afterBud
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const input = join(dir, 'app.uvm'), emitIr = join(dir, 'app.ll');
 	const output = join(dir, process.platform === 'win32' ? 'app.exe' : 'app.native');
-	const { source, files } = typeof fixture === 'string' ? { source: fixture } : fixture;
-	await writeFile(input, compileSource(source, { fileName: 'fixture.ts', files }));
+	const { source, checkExpanded = true, ...options } = typeof fixture === 'string' ? { source: fixture } : fixture;
+	await writeFile(input, compileSource(source, { fileName: 'fixture.ts', ...options }));
 	const app = await buildAot({ input, output, clang, emitIr, fixedShape: true, ...fixed },
 		{ quiet: true, build: process.env.UVM_TEST_AOT_NO_BUILD !== '1' });
 	const interpreted = check(app.runtime, [input], expected, trap);
+	if (options.expandCalls === false && checkExpanded) {
+		// The program itself expands small functions. It prints the same.
+		const expanded = join(dir, 'expanded.uvm');
+		await writeFile(expanded, compileSource(source, { fileName: 'fixture.ts', ...options, expandCalls: true }));
+		check(app.runtime, [expanded], expected, trap);
+	}
 	assert.deepEqual(check(output, [], expected, trap), interpreted, 'fixed AOT vs interpreter');
 	const ir = await readFile(emitIr, 'utf8');
 	assert.deepEqual(unwrittenLocals(ir), []);

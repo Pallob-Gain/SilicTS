@@ -20,6 +20,25 @@ const isCondition = (node, parent) => (ts.isIfStatement(parent) || ts.isWhileSta
 	(ts.isForStatement(parent) || ts.isConditionalExpression(parent)) && parent.condition === node;
 const emptyFlags = ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void;
 const isEmpty = type => !!(type.flags & emptyFlags);
+/** The class of an instance type. */
+const classOf = type => (type.objectFlags | type.target?.objectFlags) & ts.ObjectFlags.Class ? type.symbol : undefined;
+const extendsClass = (checker, type, symbol) => type.symbol === symbol ||
+	(type.flags & ts.TypeFlags.Intersection ? type.types : type.flags & ts.TypeFlags.TypeParameter ? items(checker.getBaseConstraintOfType(type) ?? type).filter(item => item !== type) : checker.getBaseTypes(type.target ?? type))
+		.some(base => extendsClass(checker, base, symbol));
+/**
+ * Whether a value of a type fits another one. TypeScript compares the fields of
+ * two classes. Here a class takes only its own instances and those of the
+ * classes that extend it.
+ */
+function fits(checker, type, other) {
+	if (type === other) return true;
+	if (!checker.isTypeAssignableTo(type, other)) return false;
+	const parts = items(other), needsClass = part => part.flags & ts.TypeFlags.Intersection ? part.types.some(needsClass) : !!classOf(part);
+	if (!parts.some(needsClass)) return true;
+	const takes = (part, item) => part.flags & ts.TypeFlags.Intersection ? part.types.every(member => takes(member, item)) :
+		classOf(part) ? extendsClass(checker, item, classOf(part)) : checker.isTypeAssignableTo(item, part);
+	return items(type).every(item => parts.some(part => part === item || takes(part, item) && checker.isTypeAssignableTo(item, part)));
+}
 const literalOf = (checker, type) => type.flags & (ts.TypeFlags.StringLiteral | ts.TypeFlags.NumberLiteral) ? type.value :
 	type.flags & ts.TypeFlags.BooleanLiteral ? checker.typeToString(type) === 'true' : undefined;
 /** Whether a type passes a test: `??` asks for an empty value, the other tests for a true one. */
@@ -304,7 +323,7 @@ class Flow {
 	#held(source) {
 		if (!source) return this.all;
 		const { checker } = this, types = [...items(this.check.shown(source)), ...this.check.extras(source)], isNumber = type => !!(type.flags & ts.TypeFlags.NumberLike) || !!this.check.sound.types.nativeKind(type);
-		return new Set([...this.all].filter(own => types.some(type => isNumber(own) && isNumber(type) || checker.isTypeAssignableTo(type, own) || checker.isTypeAssignableTo(own, type))));
+		return new Set([...this.all].filter(own => types.some(type => isNumber(own) && isNumber(type) || fits(checker, type, own) || fits(checker, own, type))));
 	}
 
 	// Conditions. The two states follow a true and a false result.
@@ -635,7 +654,7 @@ export class NarrowingCheck {
 	}
 	/** Whether TypeScript's type includes this one. */
 	covers(shown, type) {
-		if (!this.checker.isTypeAssignableTo(type, shown)) return false;
+		if (!fits(this.checker, type, shown)) return false;
 		const kind = this.sound.types.nativeKind(type);
 		return !kind || items(shown).some(item => (this.sound.types.nativeKind(item) ?? kind) === kind);
 	}
@@ -684,12 +703,12 @@ export class NarrowingCheck {
 					if (known !== undefined) return known ? [type] : [];
 					const value = literalOf(checker, other), otherKind = this.#kind(other);
 					if (literal !== undefined && value !== undefined && literal !== value || kind && otherKind && kind !== otherKind) return [];
-					return checker.isTypeAssignableTo(other, type) ? [other] : [type];
+					return fits(checker, other, type) ? [other] : [type];
 				}))];
 			}
 			case 'is': {
-				if (!result) return checker.isTypeAssignableTo(type, test.type) ? [] : [type];
-				return [...new Set(items(test.type).flatMap(other => checker.isTypeAssignableTo(type, other) ? [type] : checker.isTypeAssignableTo(other, type) ? [other] :
+				if (!result) return fits(checker, type, test.type) ? [] : [type];
+				return [...new Set(items(test.type).flatMap(other => fits(checker, type, other) ? [type] : fits(checker, other, type) ? [other] :
 					kind && this.#kind(other) && kind !== this.#kind(other) ? [] : [type]))];
 			}
 			case 'in': {

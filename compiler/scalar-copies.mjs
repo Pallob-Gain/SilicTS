@@ -9,7 +9,7 @@ import { unaryMachineOp } from './numeric-bytecode.mjs';
 // the same straight-line interval. A mutation ends the source lifetime.
 export function foldRecordCopies(compiler, fn, reps, info, boundary, reads) {
 	const code = fn.instructions;
-	if (!fn.recordSlots?.size || fn.fixedRegisters || fn.generator) return false;
+	if (!fn.recordSlots?.size && !fn.foldsCopies || fn.fixedRegisters || fn.generator) return false;
 	const handlers = info.handlers.get(fn.id) ?? [];
 	const arity = info.arity.get(fn.id) ?? 0;
 	const defs = new Uint32Array(fn.registers), uses = new Uint32Array(fn.registers);

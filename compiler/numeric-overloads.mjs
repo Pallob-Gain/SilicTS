@@ -1,6 +1,7 @@
 // SilicTS numeric type arguments for an already resolved call. Project license not selected.
 import ts from 'typescript';
 import { isBigInt } from './bigint-comparisons.mjs';
+import { nameOf } from './literal-types.mjs';
 import { numericReturns } from './numeric-assignment.mjs';
 import { freshWidths, isFraction, isMixed, openValue, projectedArgument } from './numeric-constructors.mjs';
 import { commonType, constantType, holds, isFloat } from './numeric-rules.mjs';
@@ -588,7 +589,7 @@ function writtenBeside(node, tools) {
 			if (path.length && isStructure(arm)) {
 				const [key, ...rest] = path;
 				const slot = ts.isArrayLiteralExpression(arm) ? !arm.elements.some(ts.isSpreadElement) && arm.elements[key] :
-					arm.properties.find(item => ts.isPropertyAssignment(item) && item.name.text === key)?.initializer;
+					arm.properties.find(item => ts.isPropertyAssignment(item) && nameOf(checker, item.name) === key)?.initializer;
 				found = slot && find(slot, rest);
 			} else if (arm !== node && isWritten(arm, tools)) found = slotAt(checker.getTypeAtLocation(arm), JSON.stringify(path), checker);
 			if (found) return found;
@@ -602,10 +603,13 @@ function writtenBeside(node, tools) {
 		else if (ts.isArrayLiteralExpression(parent)) {
 			if (!checker.isTupleType(checker.getTypeAtLocation(parent))) values = parent.elements;
 			key = parent.elements.indexOf(at);
-		} else if (ts.isPropertyAssignment(parent)) key = parent.name.text;
+		} else if (ts.isPropertyAssignment(parent)) {
+			if ((key = nameOf(checker, parent.name)) === undefined) return;
+		}
 		// const { totals = new Map([['a', 1]]) } = options has a written slot.
 		else if (ts.isBindingElement(parent)) {
-			const slot = ts.isObjectBindingPattern(parent.parent) && checker.getPropertyOfType(nonNull(checker.getTypeAtLocation(parent.parent)), (parent.propertyName ?? parent.name).text);
+			const key = ts.isObjectBindingPattern(parent.parent) ? nameOf(checker, parent.propertyName ?? parent.name) : undefined;
+			const slot = key !== undefined && checker.getPropertyOfType(nonNull(checker.getTypeAtLocation(parent.parent)), key);
 			return slot?.valueDeclaration?.type && slotAt(checker.getTypeOfSymbol(slot), JSON.stringify(path), checker);
 		}
 		else if (ts.isReturnStatement(parent) || ts.isArrowFunction(parent)) {

@@ -2447,21 +2447,14 @@ impl Package {
             for function in &functions {
                 for instruction in &function.code {
                     match instruction.opcode {
+                        // A direct call passes the captures as its first arguments.
                         33 if functions[instruction.b].is_async
-                            || functions[instruction.b].is_generator
-                            || functions[instruction.b].captures != 0 =>
+                            || functions[instruction.b].is_generator =>
                         {
-                            return Err(
-                                "ordinary CALL requires a synchronous function without captures"
-                                    .into(),
-                            )
+                            return Err("ordinary CALL requires a synchronous function".into())
                         }
-                        41 if !functions[instruction.b].is_async
-                            || functions[instruction.b].captures != 0 =>
-                        {
-                            return Err(
-                                "ASYNC_CALL requires an async function without captures".into()
-                            )
+                        41 if !functions[instruction.b].is_async => {
+                            return Err("ASYNC_CALL requires an async function".into())
                         }
                         61 if !functions[instruction.b].is_generator
                             || functions[instruction.b].captures != 0 =>

@@ -14,8 +14,10 @@ import { instructionOffset } from './package-sections.mjs';
 const runtime = process.env.UVM_RUNTIME ?? resolve(process.env.CARGO_TARGET_DIR ?? 'target', 'debug',
 	process.platform === 'win32' ? 'uvm-runtime.exe' : 'uvm-runtime');
 
+// The code checks keep the calls of small functions. `check` runs the program with and without them.
 function compile(source, packageVersion = 40) {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'arrows.ts', packageVersion });
+	const options = { fileName: 'arrows.ts', packageVersion };
+	const { binary, sourceMap } = compileSourceArtifact(source, { ...options, expandCalls: false });
 	function body(name) {
 		const { id } = sourceMap.functions.find(fn => fn.name === name);
 		const first = instructionOffset(binary, id);
@@ -24,10 +26,12 @@ function compile(source, packageVersion = 40) {
 			return { op: binary[offset], c: binary.readUInt32LE(offset + 4) };
 		});
 	}
-	return { binary, body, functions: sourceMap.functions };
+	return { binary: [binary, compileSourceArtifact(source, options).binary], body, functions: sourceMap.functions };
 }
 
-async function check(t, binary, ...expected) {
+async function check(t, binaries, ...expected) {
+	const [binary, ...others] = [binaries].flat();
+	if (others.length) await check(t, others, ...expected);
 	await mkdir(resolve('out'), { recursive: true });
 	const dir = await mkdtemp(resolve('out', 'local-arrows-'));
 	t.after(() => rm(dir, { recursive: true, force: true }));
@@ -167,9 +171,10 @@ test('reused local arrows lift immutable scalars and forward live cells to one c
 			{ const scale = 11, offset = 9; return f(count++,++count) + scale + offset; }
 		}
 		console.log(late(), costly(), broad(), alias(), convert(), mixed(), shadow());`);
-	for (const name of ['late', 'alias']) {
+	// A function in a record is still direct where the program calls it by its own name.
+	for (const [name, ops] of [['late', [OP.INVOKE]], ['alias', [OP.INVOKE_METHOD, OP.CALL]]]) {
 		assert.ok(body(name).some(i => i.op === OP.CLOSURE), name);
-		assert.ok(body(name).some(i => i.op === OP.INVOKE), name);
+		assert.deepEqual(body(name).map(i => i.op).filter(op => [OP.CALL, OP.INVOKE, OP.INVOKE_METHOD].includes(op)), ops, name);
 	}
 	for (const [name, sites, arity] of [['mixed',3,3]]) {
 		assert.ok(body(name).some(i => i.op === OP.CELL), name);
@@ -414,7 +419,7 @@ test('local closure pruning follows shorthand uses, default arguments and observ
 		}
 		const table = setup(5);
 		console.log(table.observer(), table.observer(12), table.observer());`);
-	assert.ok(!binary.includes('EXTRA_CALLBACK'));
+	for (const variant of binary) assert.ok(!variant.includes('EXTRA_CALLBACK'));
 	await check(t, binary, 'factory', '5 12 6');
 });
 

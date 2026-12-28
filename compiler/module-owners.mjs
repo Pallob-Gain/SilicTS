@@ -212,30 +212,7 @@ export function machineModuleOwners(compiler, uses, copiedCaptures, { inner, out
 			}
 		}
 	}
-	// A private helper called directly at every reference can receive its
-	// captures as hidden parameters. Each call site would otherwise create a
-	// closure over the same handles just to invoke it once. Value references
-	// must keep the original closure arity, identity and invocation convention.
-	const directCalls = new Set();
-	for (const [symbol, refs] of uses) {
-		const fn = symbol.valueDeclaration;
-		if (!fn || !ts.isFunctionDeclaration(fn) || !ts.isSourceFile(fn.parent) || !fn.body ||
-			!fn.name || fn.asteriskToken || fn.typeParameters || symbol.declarations?.length !== 1 ||
-			fn.modifiers?.some(modifier => modifier.kind !== K.AsyncKeyword) ||
-			compiler.asyncLanguage.namedValues.has(fn) || compiler.closedHelpers.has(helperKey(fn)) ||
-			fn.parent.statements.some(item => ts.isExportDeclaration(item) || ts.isExportAssignment(item)) ||
-			fn.parameters.some(p => !ts.isIdentifier(p.name) || p.name.text === 'this' || p.dotDotDotToken)) continue;
-		// The call supplies undefined or the constant default for each
-		// omitted argument, as for a helper without captures.
-		if (refs.length && refs.every(id => {
-			const call = id.parent;
-			return id.getSourceFile() === fn.parent && ts.isCallExpression(call) && call.expression === id &&
-				!chainRead(call) && !call.typeArguments && call.arguments.length <= fn.parameters.length &&
-				fn.parameters.slice(call.arguments.length).every(p => p.initializer || p.questionToken) &&
-				!call.arguments.some(ts.isSpreadElement) && compiler.graph.functionDeclaration(id) === fn;
-		})) directCalls.add(fn);
-	}
-	return { stableRoot, plan, share, bindings: { moduleFields, moduleAliases, moduleReceivers, literalOwners, moduleViews: views, directCalls } };
+	return { stableRoot, plan, share, bindings: { moduleFields, moduleAliases, moduleReceivers, literalOwners, moduleViews: views } };
 }
 
 // Fixed-width arithmetic emits an exact primitive or throws. Follow only

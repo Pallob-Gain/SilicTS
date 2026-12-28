@@ -33,7 +33,7 @@ function inspect(binary) {
 	assert.equal(result.error, undefined, result.error?.message);
 	return result;
 }
-function rejects(program, message = /invalid|uninitialized|binding|capture|async/i) {
+function rejects(program, message = /invalid|uninitialized|binding|capture|async|synchronous/i) {
 	const result = inspect(encodeFixture(program));
 	assert.notEqual(result.status, 0, result.stdout);
 	assert.match(result.stderr, message);
@@ -60,7 +60,7 @@ test('UVM40 call kinds and capture windows must match the declared target', () =
 		program => { program.callables[0].arity = 1; program.functions[1].captureCount = 1; program.functions[0].instructions.unshift([OP.CLOSURE, 0, 1, 0]); },
 		program => { program.functions[0].instructions.unshift([OP.ASYNC_CALL, 0, 1, 0]); },
 		program => { program.functions[1].async = true; program.functions[0].instructions.unshift([OP.CALL, 0, 1, 0]); },
-		program => { program.callables[0].arity = 1; program.functions[1].captureCount = 1; program.functions[0].instructions.splice(1, 0, [OP.CALL, 1, 1, 1 << 16]); },
+		program => { program.callables[0].arity = 1; program.functions[1].captureCount = 1; program.functions[0].instructions.splice(1, 0, [OP.CALL, 1, 1, 0]); },
 	]) { const program = fixture(); mutate(program); rejects(program); }
 });
 

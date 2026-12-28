@@ -559,15 +559,15 @@ fn derive(
             let reps = &round[id];
             for op in &function.code {
                 match op.opcode {
-                    33 | 41 if !opaque[op.b] => {
+                    // Only CLOSURE and direct calls supply the captures. An
+                    // unknown caller can choose the arguments that follow.
+                    33 | 41 => {
                         let args = arguments(op.window_operand(), function.registers).unwrap();
-                        for (slot, arg) in next[op.b].inputs.iter_mut().zip(args) {
+                        let known = if opaque[op.b] { functions[op.b].captures } else { args.len() };
+                        for (slot, arg) in next[op.b].inputs.iter_mut().zip(args).take(known) {
                             observe(slot, reps[arg]);
                         }
                     }
-                    // The verifier checked that CLOSURE supplies exactly
-                    // the capture prefix and that no direct call can enter
-                    // this target. User argument slots remain opaque.
                     36 => {
                         let args = arguments(op.c, function.registers).unwrap();
                         for (slot, arg) in next[op.b].inputs.iter_mut().zip(args) {

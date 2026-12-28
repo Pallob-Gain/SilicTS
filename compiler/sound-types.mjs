@@ -1,6 +1,6 @@
 // SilicTS compile-time effective types and sound assignability. Project license not selected.
 import ts from 'typescript';
-import { contextualType, targetType } from './contextual-types.mjs';
+import { contextualType, recordPlace, targetType } from './contextual-types.mjs';
 import { numericRepresentation } from './numeric-representation.mjs';
 import { PrimitiveLanguage } from './primitives.mjs';
 import { isProjected, namesHidden } from './numeric-constructors.mjs';
@@ -22,6 +22,9 @@ const writtenType = declaration => declaration.type ?? (ts.isInJSFile(declaratio
 const isUntyped = declaration => !writtenType(declaration) || namesHidden(writtenType(declaration));
 // The machine type of a described number. An f64 is a plain TypeScript number.
 const storageOf = part => part.kind === 'native' ? part.name : 'f64';
+// The value of on ? 0 : 2 or on ? 2 : null, whose storage only the numeric pass knows.
+const isPlainNumber = value => value.kind === 'number' || value.kind === 'union' && value.items.some(part => part.kind === 'number') &&
+	value.items.every(part => part.kind === 'number' ? !part.enumeration : part.kind === 'null' || part.kind === 'undefined');
 const readonly = declaration => declaration?.modifiers?.some(item => item.kind === ts.SyntaxKind.ReadonlyKeyword) ?? false;
 /** The T of an Awaited<T> that TypeScript cannot resolve, also of the inner part of an Awaited<Promise<T>>. */
 export const awaitedOperand = (type, isOwn) => {
@@ -340,7 +343,7 @@ export class SoundTypes {
 			if (width && width !== 'f64' && value.kind === 'number') value = this.stored(value, width);
 			else {
 				const inferred = this.expression(declaration.initializer, this.ownerBindings(description, declaration));
-				if (this.containsNative(inferred)) value = this.alias(inferred);
+				if (this.containsNative(inferred)) value = this.alias(ts.isPropertyDeclaration(declaration) ? this.opened(inferred, shown) : inferred);
 			}
 		} else if (declaration && !declaration.type && ts.isPropertyDeclaration(declaration)) {
 			// The constructor gives this field its type.
@@ -360,13 +363,13 @@ export class SoundTypes {
 		}
 		// const level: 0.5 | 5 = 5 is an f32, also in the field of { level }, whose type is 5.
 		// A record with a function has no written machine types, so TypeScript shows only number for the 0 of a { hits: 0, run }.
-		if (declaration && (ts.isPropertyAssignment(declaration) || ts.isShorthandPropertyAssignment(declaration)) && value.kind === 'number') {
+		if (declaration && (ts.isPropertyAssignment(declaration) || ts.isShorthandPropertyAssignment(declaration)) && isPlainNumber(value)) {
 			const source = ts.isPropertyAssignment(declaration) ? declaration.initializer : this.checker.getShorthandAssignmentValueSymbol(declaration)?.valueDeclaration;
 			// The record in rows.map(i => ({ n: i * 2, run })) stores the f64 that TypeScript shows for its slot.
 			const step = source && this.machine?.conversions?.get(ts.isPropertyAssignment(declaration) ? source : declaration.name), converted = step && !step.mode && !step.writeBack ? step.to : undefined;
 			const storage = source && (converted ?? this.machine?.kinds.get(source) ?? this.machine?.bindings.get(source));
-			if (storage && value.literal !== undefined) value = { ...value, storage };
-			else if (storage && storage !== 'f64' && !ts.isInJSFile(declaration)) value = this.stored(value, storage);
+			const keeps = part => part.kind !== 'number' || !storage ? part : part.literal !== undefined ? { ...part, storage } : storage !== 'f64' && !ts.isInJSFile(declaration) ? this.stored(part, storage) : part;
+			value = value.kind === 'union' ? this.union(value.items.map(keeps)) : keeps(value);
 		}
 		// Nothing can have replaced the method of a new record.
 		if (description.fresh && declaration && ts.isMethodDeclaration(declaration) && ts.isObjectLiteralExpression(declaration.parent)) value = { ...value, isOnly: true };
@@ -623,7 +626,9 @@ export class SoundTypes {
 		// The new { top: x } of a callback can also hold the null of its start value { top: null as i32 | null },
 		// and that start value can also hold an i32. A null has no storage.
 		const isAbsent = item => item.kind === 'null' || item.kind === 'undefined';
-		const slot = (own, type, read) => {
+		// The f64 of a field such as v: f64 | null. Any other number can be one of TypeScript, which hides its type.
+		const namesNumber = node => !!node && (ts.isUnionTypeNode(node) ? node.types.some(namesNumber) : ts.isParenthesizedTypeNode(node) ? namesNumber(node.type) : ts.isTypeReferenceNode(node) && node.typeName.getText() === 'f64');
+		const slot = (own, type, read, place) => {
 			const besideSlot = test => isBeside(value => arms(value).some(part => { const found = read(part); return !!found && test(found); }));
 			// The [] as i32[] of a start value holds nothing yet. In [[1], []] TypeScript shows a number for the i32 of the other list.
 			if (type && type.kind !== 'any' && arms(own).every(item => item.kind === 'never')) {
@@ -634,7 +639,7 @@ export class SoundTypes {
 			const result = this.opened(own, type, seen, besideSlot);
 			if (!type) return result;
 			const has = arms(result), all = arms(type);
-			const others = has.every(isAbsent) && !all.some(item => item.kind === 'number') ? all : all.filter(isAbsent);
+			const others = has.every(isAbsent) && (!all.some(item => item.kind === 'number') || namesNumber(place?.valueDeclaration?.type)) ? all : all.filter(isAbsent);
 			return others.some(item => !has.some(part => part.kind === item.kind)) ? this.union([result, ...others]) : result;
 		};
 		if (value.kind === 'array') return { ...value, items: [slot(this.element(value), this.element(others[0]), part => part.kind === 'array' && this.element(part))] };
@@ -642,15 +647,19 @@ export class SoundTypes {
 		if (value.kind === 'tuple') return value.rest || others[0].rest || value.items.length !== others[0].items.length ? value :
 			{ ...value, items: value.items.map((item, i) => slot(item, others[0].items[i], part => part.kind === 'tuple' && part.items[i])) };
 		if (value.kind !== 'object' || !value.fields || value.nativeOrigin) return value;
+		// The field of a new record can store each function that TypeScript shows for it, also in place of a method.
+		const isFunction = item => item?.kind === 'object' && !item.nativeOrigin && !item.classType && item.type?.getCallSignatures().length > 0;
+		const isWider = (own, other) => isFunction(own?.value) && isFunction(other?.value) && own.value.type !== other.value.type && !fixedMember(other.symbol) && !this.assignable(own.value, other.value);
 		const fields = new Map([...value.fields].map(([name, field]) => {
 			const other = this.property(others[0], name);
 			const optional = field.optional || other?.optional;
-			return [name, { ...field, ...(optional ? { optional } : {}), value: slot(field.value, other?.value, part => part.kind === 'object' && this.property(part, name)?.value) }];
+			return [name, isWider(field, other) ? other : { ...field, ...(optional ? { optional } : {}), value: slot(field.value, other?.value, part => part.kind === 'object' && this.property(part, name)?.value, other?.symbol) }];
 		}));
-		// The new { id: 1 } as Todo can also get the optional field that it leaves out.
+		// The new { id: 1 } as Todo can also get the optional field that it leaves out. In [{ id: 1, hot: true }, { id: 2 }]
+		// TypeScript shows hot?: undefined for the second record.
 		if (![...fields.values()].some(field => field.copied)) for (const { name } of others[0].type?.getProperties() ?? []) {
 			const other = !fields.has(name) && this.property(others[0], name);
-			if (other?.optional && !arms(other.value).every(isAbsent)) fields.set(name, other);
+			if (other?.optional || other && isWider(this.property(value, name), other)) fields.set(name, other);
 		}
 		return { ...value, fields };
 	}
@@ -909,9 +918,14 @@ export class SoundTypes {
 						let value = this.expression(source, bindings, seen);
 						// A plain inferred field retains the machine width of the initial
 						// store even after TS widens its type through an object alias.
-						if (this.machine && !contextual && value.kind === 'number') {
-							const width = this.machine.bindings.get(property);
-							if (width && width !== 'f64') value = { kind: 'native', name: width };
+						// The n of [1].map(k => ({ ...lamp, n: 2 })) is a place that this 2 has made.
+						if (this.machine && isPlainNumber(value) && (!contextual || !ts.isInJSFile(node) && this.checker.getPropertyOfType(recordPlace(this.checker, contextual), name)?.valueDeclaration === property)) {
+							// Nothing may read the 0 of { hits: 0, run }. It is an i32 too, but the 0 of { hits: 0 } as const is always 0.
+							const shown = checked.type && this.checker.getTypeOfPropertyOfType(checked.type, name);
+							const step = this.machine.conversions?.get(source), converted = step && !step.mode && !step.writeBack ? step.to : undefined;
+							const width = this.machine.bindings.get(property) ?? (shown && this.checker.getNonNullableType(shown).flags & ts.TypeFlags.Number ? converted ?? this.machine.kinds.get(source) : undefined);
+							// The 0 and the 2 of { z: on ? 0 : 2, run } share one field.
+							if (width && width !== 'f64') value = this.union((value.kind === 'union' ? value.items : [value]).map(part => part.kind === 'number' ? { kind: 'native', name: width } : part));
 						}
 						fields.set(name, { value, readonly: false, optional: false });
 					}
@@ -1176,6 +1190,12 @@ export class SoundTypes {
 			if (present.length) source = this.union(present);
 		}
 		if(binding.dotDotDotToken && ts.isObjectBindingPattern(pattern)){const omitted=new Set(pattern.elements.filter(item=>item!==binding).map(item=>(item.propertyName ?? item.name).text)),fields=new Map();for(const symbol of source.type?.getProperties() ?? []){if(!omitted.has(symbol.name)){const field=this.property(source,symbol.name,binding);if(field)fields.set(symbol.name,field);}}for(const[name,field]of source.fields ?? [])if(!omitted.has(name))fields.set(name,field);return {...this.type(this.checker.getTypeAtLocation(binding.name),bindings),fields,fresh:true,nativeOrigin:null};}
+		if (binding.dotDotDotToken) {
+			// The rest of a list pattern is a new list.
+			const rest = this.type(this.checker.getTypeAtLocation(binding.name), bindings), first = pattern.elements.indexOf(binding);
+			if (rest.kind === 'array') return { ...rest, items: [source.kind === 'tuple' ? this.union(source.items.slice(first)) : this.element(source)], fresh: true, nativeOrigin: null };
+			return rest.kind === 'tuple' && source.kind === 'tuple' ? { ...rest, items: source.items.slice(first), fresh: true, nativeOrigin: null } : rest;
+		}
 		let value = ts.isArrayBindingPattern(pattern) ? this.element(source, pattern.elements.indexOf(binding)) : this.property(source, (binding.propertyName ?? binding.name).text, binding)?.value;
 		if (binding.initializer && value) value = this.union([...(value.kind === 'union' ? value.items : [value]).filter(item => item.kind !== 'undefined'), this.expression(binding.initializer, bindings, seen)]);
 		return value && this.containsNative(value) ? value : this.type(this.checker.getTypeAtLocation(binding.name), bindings);

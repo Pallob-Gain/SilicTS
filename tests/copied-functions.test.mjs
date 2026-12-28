@@ -717,6 +717,12 @@ test('a new number has the type of its slot in all records and lists that share 
 		const job = all.at(9) ?? { wait: 4, next() { return 4; } };
 		console.log(job.next() * 2);
 	`, '8'],
+	['pick beside the source', `
+		const lamps = [{ level: 1, on: () => true }, { level: 0.5, on: () => false }];
+		const dim = lamps.map(x => ({ level: x.level * 0.5, on: x.on }));
+		function pick(i: i32) { return dim.at(i) ?? lamps[1]!; }
+		console.log(pick(5).level * 2, pick(0).level, pick(1).level, pick(5).on(), pick(0).on());
+	`, '1 0.5 0.25 false true'],
 	['at next arrow', `
 		const jobs = [{ wait: 2, next: () => 1 }, { wait: 7.5, next: () => 2 }];
 		const list = [jobs[0]!, { wait: 2.5, next: () => 3 }];
@@ -1162,12 +1168,6 @@ test('a record never takes a function that reads one of its fields with another 
 		`],
 		['pick plain', `
 			const a = { n: 0.5 }; const b: { n: f64 } = { n: 1.5 }; function pick(on: boolean) { return on ? a : b; } console.log(pick(false).n * 2);
-		`],
-		['pick orig', `
-			const lamps = [{ level: 1, on: () => true }, { level: 0.5, on: () => false }];
-			const dim = lamps.map(x => ({ level: x.level * 0.5, on: x.on }));
-			function pick(i: i32) { return dim.at(i) ?? lamps[0]!; }
-			console.log(pick(5).level * 2);
 		`],
 		['two results', `
 			const wide: { t: f32; get: () => f64 } = { t: 0.5, get: () => 0.25 }; const b = { t: 1.5, get: () => 4 }; const c = wide.t > 3 ? wide : b; console.log(c.get() * 2);

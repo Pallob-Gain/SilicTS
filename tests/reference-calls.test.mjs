@@ -8,7 +8,7 @@ import { compareTyped } from './typed-executors.mjs';
 import { borrowedSource, borrowedLogs } from './fixtures/borrowed-loads.mjs';
 
 test('native reference windows keep identity through aliases, retries and unwind', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		function select(first: string, chosen: string, last: string) { return chosen; }
 		function repeat(first: string, chosen: string, last: string) {
 			let result = '';
@@ -28,7 +28,7 @@ test('native reference windows keep identity through aliases, retries and unwind
 			} catch (error) { console.log('retry'); }
 		}
 		console.log(repeat('left', 'second', 'right'), data[0]);
-	`, ['retry', 'retry', 'second 6'], ir => {
+	` }, ['retry', 'retry', 'second 6'], ir => {
 		assert.equal(ir.match(/call i32 @uvm_aot_catch\(/g)?.length, 1);
 		assert.match(ir, /call i32 @uvm_aot_forward_ref\(/);
 		assert.match(ir, /br i1 %already_\d+, label %pc_\d+, label %stage_\d+/);
@@ -36,7 +36,7 @@ test('native reference windows keep identity through aliases, retries and unwind
 });
 
 test('native string joins reuse only unchanged inputs and output across loop edges', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		function stable(left: string, right: string, count: int) {
 			let result = '';
 			for (let i = 0; i < count; i++) result = left + right;
@@ -72,7 +72,7 @@ test('native string joins reuse only unchanged inputs and output across loop edg
 		preserveAlias('first-long', '');
 		console.log(stable('prefix-', 'suffix', 0).length, stable('prefix-', 'suffix', 5));
 		console.log(changed('first', ' here'));
-	`, ['first-long first-long winter', 'first-long second-long winter',
+	` }, ['first-long first-long winter', 'first-long second-long winter',
 		'0 prefix-suffix', 'first here', 'overwritten', 'more here', 'more here',
 		'more🎵', 'overwritten', 'more🎵', 'more🎵', 'more🎵🎵🎵'], ir => {
 		const bodies = [...ir.matchAll(/define i32 @uvm_aot_fn_\d+\([^]*?\n\}/g)];
@@ -83,7 +83,7 @@ test('native string joins reuse only unchanged inputs and output across loop edg
 });
 
 test('native typed JSON stages invariant inputs without caching results or changed strings', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		interface Sample { count: int }
 		function read(source: string) {
 			let result = 0;
@@ -103,7 +103,7 @@ test('native typed JSON stages invariant inputs without caching results or chang
 			return result;
 		}
 		console.log(read('{"count":3}'), read('{"count":2}'), change('{"count":1}'));
-	`, ['15 10 9'], ir => {
+	` }, ['15 10 9'], ir => {
 		assert.match(ir, /br i1 %already_\d+, label %pc_\d+, label %stage_\d+/);
 	});
 });
@@ -117,7 +117,7 @@ function forwardArm(value) {
 }
 
 test('conditional reference results preserve aliases, side effects and selection across calls', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		function choose(flag:boolean, a:string, b:string){if(flag)return a;return b;}
 		function select(flag:boolean, a:int[], b:int[]){return flag?a:b;}
 		function observable(flag:boolean, a:int[], b:int[]){
@@ -129,7 +129,7 @@ test('conditional reference results preserve aliases, side effects and selection
 		selected[0]++;
 		console.log(choose(true,'left','right'),choose(false,'left','right'));
 		console.log(selected===right,select(true,left,right)===left,observable(true,left,right)[0],right[0]);
-	`, ['left right','true true 2 10'], ir => {
+	` }, ['left right','true true 2 10'], ir => {
 		const choices = [...ir.matchAll(/%ref_slot_(\d+) = select i1 %ref_test_\1, i32 (\d+), i32 (\d+)/g)];
 		// Both array calls and both string calls are pure. The fifth
 		// call mutates a value and cannot use the eager selector.
@@ -144,7 +144,7 @@ test('conditional reference results preserve aliases, side effects and selection
 });
 
 test('multi-branch reference calls keep alias identity on every path, including shared returns', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		function route(x:boolean,y:boolean,z:boolean,a:int[],b:int[],c:int[],d:int[]) {
 			return x ? (y ? a : b) : (z ? c : d);
 		}
@@ -160,7 +160,7 @@ test('multi-branch reference calls keep alias identity on every path, including 
 		}
 		console.log(a[0],b[0],c[0],d[0]);
 		console.log(chain(true,true,'a','b','c'),chain(false,true,'a','b','c'),chain(false,false,'a','b','c'));
-	`, ['13 23 33 43','a b c'], ir => {
+	` }, ['13 23 33 43','a b c'], ir => {
 		assert.match(ir, /%ref_slot_(\d+) = select i1 %ref_test_\1, i32 %ref_slot_\1_1, i32 %ref_slot_\1_4/);
 		const arms = [...ir.matchAll(/%ref_slot_(\d+_[14]) = select i1 %ref_test_\1, i32 (\d+), i32 (\d+)/g)];
 		assert.deepEqual(arms.flatMap(([, , yes, no]) => [forwardArm(yes), forwardArm(no)]),
@@ -171,7 +171,7 @@ test('multi-branch reference calls keep alias identity on every path, including 
 });
 
 test('mutable and throwing arms do not become eager borrowed projections', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		function mutate(first:boolean,second:boolean,a:int[],b:int[]) {
 			if (first) return a;
 			if (second) { b[0]++; return b; }
@@ -181,7 +181,7 @@ test('mutable and throwing arms do not become eager borrowed projections', async
 		console.log(mutate(true,true,a,b)[0],b[0]);
 		try { mutate(false,false,a,b); } catch (e) { console.log('caught',b[0]); }
 		console.log(mutate(false,true,a,b)===b,b[0]);
-	`, ['2 4','caught 4','true 5'], ir => {
+	` }, ['2 4','caught 4','true 5'], ir => {
 		assert.doesNotMatch(ir, /%ref_slot_\d+ = select/);
 		const miss = ir.match(/alias_(\d+)_\d+:\r?\n  br label %ref_cold_\1\b/);
 		assert.ok(miss, 'the unprojected arm must enter the original function');
@@ -191,7 +191,7 @@ test('mutable and throwing arms do not become eager borrowed projections', async
 });
 
 test('a shared suffix selects the original argument and charges the extra branch only on the longer edge', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		function select(x:boolean,y:boolean,z:boolean,a:int[],b:int[],c:int[]) {
 			if (x) {
 				if (y) return a;
@@ -205,7 +205,7 @@ test('a shared suffix selects the original argument and charges the extra branch
 			got[0]++;
 		}
 		console.log(a[0],b[0],c[0]);
-	`, ['3 5 6'], ir => {
+	` }, ['3 5 6'], ir => {
 		const path = ir.match(/%ref_path_(\d+)_1_3 = add i32 %ref_slot_\1_3, 16384/);
 		assert.ok(path, 'the longer edge carries a Boolean copy and its test');
 		assert.ok(ir.includes('%ref_slot_' + path[1] + ' = select i1 %ref_test_' + path[1] +
@@ -214,7 +214,7 @@ test('a shared suffix selects the original argument and charges the extra branch
 });
 
 test('borrowed owners converge through distinct temporary slots but a changed arm keeps the copy', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		function check(a: int[], other: int[], flag: boolean) {
 			let item = other;
 			if (flag) item = a; else item = a;
@@ -227,7 +227,7 @@ test('borrowed owners converge through distinct temporary slots but a changed ar
 		}
 		const data = [10], other = [0];
 		console.log(check(data, other, true), check(data, other, false), data[0], other[0]);
-	`, ['true true 14 0'], ir => {
+	` }, ['true true 14 0'], ir => {
 		// Six assignments to item. The first join proves a redundant
 		// assignment. At the second join one arm has changed owners.
 		const body = ir.split('define i32 @uvm_aot_fn_').find(part =>
@@ -243,19 +243,19 @@ test('borrowed owners converge through distinct temporary slots but a changed ar
 });
 
 test('conflicting origins in a short-circuit join cannot become a shared input slot', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		function select(x:boolean,y:boolean,a:string,b:string) {
 			if (x && y) return a;
 			return b;
 		}
 		console.log(select(false,true,'a','b'),select(true,true,'a','b'),select(true,false,'a','b'));
-	`, ['b a b'], ir => {
+	` }, ['b a b'], ir => {
 		assert.doesNotMatch(ir, /%ref_path_|%ref_slot_/);
 	});
 });
 
 test('multiple shared suffixes compose path costs without duplicating the tails', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		function route(x:boolean,y:boolean,z:boolean,u:boolean,v:boolean,a:int[],b:int[],c:int[],d:int[]) {
 			if (x) { if (y) return a; }
 			if (z) { if (u) return b; }
@@ -268,19 +268,19 @@ test('multiple shared suffixes compose path costs without duplicating the tails'
 			selected[0]++;
 		}
 		console.log(a[0],b[0],c[0],d[0]);
-	`, ['8 6 9 9'], ir => {
+	` }, ['8 6 9 9'], ir => {
 		assert.match(ir, /%ref_path_(\d+)_4_6 = add i32 %ref_slot_\1_6, 16384/);
 		assert.match(ir, /%ref_path_(\d+)_1_3 = add i32 %ref_slot_\1_3, 16384/);
 	});
 });
 
 test('borrowed terminal wrappers forward reordered and duplicate parameters without entering their copies', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		function choose(a:string,b:string) { return b; }
 		function swap(a:string,b:string) { return choose(b,a); }
 		function twice(a:string,b:string) { return choose(b,b); }
 		console.log(swap('A','B'), twice('A','B'));
-	`, ['A B'], ir => {
+	` }, ['A B'], ir => {
 		assert.equal(ir.match(/%terminal_status = call i32 @uvm_aot_forward_ref/g)?.length, 2);
 		assert.match(ir, /br i1 %terminal_retry, label %ref_cold_0, label %terminal_done/);
 		assert.match(ir, /terminal_done:\r?\n  store i32 5, ptr %pending/);
@@ -289,7 +289,7 @@ test('borrowed terminal wrappers forward reordered and duplicate parameters with
 });
 
 test('post-call reference joins select real owners and charge only the chosen path', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		function choose(flag:boolean, a:string, b:string) { if (flag) return a; return b; }
 		function select(flag:boolean, a:string, b:string) {
 			const reply = choose(flag,b,a);
@@ -304,7 +304,7 @@ test('post-call reference joins select real owners and charge only the chosen pa
 		}
 		console.log(select(true,'red','green'),select(false,'red','green'));
 		console.log(changed(true,'one','two'));
-	`, ['green red','changed','two'], ir => {
+	` }, ['green red','changed','two'], ir => {
 		assert.equal(ir.match(/%joined_return = call i32 @uvm_aot_return_counted/g)?.length, 1);
 		assert.match(ir, /%joined_slot = select i1 %joined_flag, i32 %terminal_owner, i32 \d+/);
 		const costs = ir.match(/%joined_cost = select i1 %joined_flag, i32 (\d+), i32 (\d+)/);
@@ -313,7 +313,7 @@ test('post-call reference joins select real owners and charge only the chosen pa
 });
 
 test('borrowed joins feed one checked scalar read, length or comparison without copying the result', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		function choose(flag:boolean, a:string, b:string){ if(flag) return a; return b; }
 		// Keep the caller window wider than the machine selector's nine
 		// registers. This exercises base trimming and alias slot rebasing.
@@ -343,7 +343,7 @@ test('borrowed joins feed one checked scalar read, length or comparison without 
 			const x = (i&1) === 1, y = (i&2) === 2;
 			console.log(length(y,x,'red','blue',x,y,x,y,x,y),check(x,'red','blue'),read(x,{count:11},{count:22}));
 		}
-	`, ['3 false 11','4 true 22','4 false 11','4 true 22'], ir => {
+	` }, ['3 false 11','4 true 22','4 false 11','4 true 22'], ir => {
 		assert.equal(ir.match(/%joined_read = call i32 @uvm_aot_/g)?.length, 3);
 		assert.match(ir, /%terminal_operand = sub i32 %alias_selected_0, 1/);
 		assert.match(ir, /%terminal_status = call i32 @uvm_aot_forward_ref\(ptr %ctx, i32 \d+, i32 %terminal_owner, i32 \d+, i32 %terminal_operand\)/);
@@ -356,7 +356,7 @@ test('borrowed joins feed one checked scalar read, length or comparison without 
 });
 
 test('private length selectors fold UTF-16 literals and evaluate the flag once on every branch', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		let calls = 0;
 		function condition() { return ++calls === 1; }
 		function pick(x: boolean, a: string, b: string) { return x ? b : a; }
@@ -368,13 +368,13 @@ test('private length selectors fold UTF-16 literals and evaluate the flag once o
 		}
 		for (let i = 0; i < 2; i++)
 			console.log(size(condition(), 'x', 'a🚀'), size(condition(), 'xy', '🚀'), calls);
-	`, ['3 2 2','1 2 4'], ir => {
+	` }, ['3 2 2','1 2 4'], ir => {
 		assert.doesNotMatch(ir, /call i32 @uvm_aot_try_length_call\(/);
 	});
 });
 
 test('direct reads borrow caller roots across joins and keep effectful calls on real frames', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		interface Reading { ticks: u64 }
 		function exact(x: boolean, a: Reading, b: Reading) {
 			let selected = b;
@@ -394,7 +394,7 @@ test('direct reads borrow caller roots across joins and keep effectful calls on 
 			console.log(exact(i === 0, a, b), size(i === 0, strings[0], strings[1]), observed(a));
 			a.ticks = u64(17);
 		}
-	`, ['read', '9 3 9', 'read', '23 2 17'], ir => {
+	` }, ['read', '9 3 9', 'read', '23 2 17'], ir => {
 		assert.equal(ir.match(/call i32 @uvm_aot_try_field_call\(/g)?.length, 1);
 		assert.match(ir, /call i32 @uvm_aot_try_field_call\(ptr %ctx, i32 (\d+), i32 \d+, i32 \d+, i32 \1, i32 64, i32 %joined_slot_call_/);
 		assert.match(ir, /call i32 @uvm_aot_try_length_call\(ptr %ctx, i32 (\d+), i32 \d+, i32 \d+, i32 \1, i32 64, i32 %joined_slot_call_/);
@@ -403,7 +403,7 @@ test('direct reads borrow caller roots across joins and keep effectful calls on 
 });
 
 test('separate borrowed read exits preserve the selected PC, field, work and cold effects', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		interface Entry { x: int; y: int }
 		function pick(f: boolean, a: Entry, b: Entry) { if (f) return b; return a; }
 		function nested(f: boolean, a: Entry, b: Entry) {
@@ -433,7 +433,7 @@ test('separate borrowed read exits preserve the selected PC, field, work and col
 				observed(f, g, strings[0], strings[1]));
 			b.x = b.x + 1;
 		}
-	`, ['56 2 2', '34 3 3', 'cold', '58 2 3', '34 3 3'], ir => {
+	` }, ['56 2 2', '34 3 3', 'cold', '58 2 3', '34 3 3'], ir => {
 		assert.match(ir, /call i32 @uvm_aot_try_field_call\([^\n]+i32 %joined_pc_call_(\d+)_0, i32 %wrapper_work_\1, i32 %joined_rhs_call_\1_0,/);
 		assert.match(ir, /call i32 @uvm_aot_try_length_call\([^\n]+i32 %joined_pc_call_(\d+)_0, i32 %joined_cost_call_\1_0\)/);
 		assert.match(ir, /%joined_hot_call_(\d+)_0 = select i1 %joined_flag_call_\1_0, i1 %joined_hot_call_\1_1, i1 true/);
@@ -442,7 +442,7 @@ test('separate borrowed read exits preserve the selected PC, field, work and col
 });
 
 test('nested length calls select caller roots and leave effectful wrappers on real frames', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		function select(x: boolean, a: string, b: string) { if (x) return a; return b; }
 		function size(x: boolean, a: string, b: string) {
 			const reply = select(x, b, a);
@@ -467,7 +467,7 @@ test('nested length calls select caller roots and leave effectful wrappers on re
 				retry(i === 0, strings[2], strings[1]));
 		}
 		console.log(observed(true, 'x', 'test'));
-	`, ['3 6 6', 'side', '1 0 3', 'test', '4'], ir => {
+	` }, ['3 6 6', 'side', '1 0 3', 'test', '4'], ir => {
 		assert.equal(ir.match(/call i32 @uvm_aot_try_length_call\(/g)?.length, 3);
 		assert.match(ir, /alias_(\d+)_\d+:\r?\n  br label %length_slow_\1\b/);
 		assert.match(ir, /%joined_slot_call_\d+_0 = select i1 %joined_flag_call_\d+_0, i32 %terminal_owner_\d+, i32 1/);
@@ -478,7 +478,7 @@ test('nested length calls select caller roots and leave effectful wrappers on re
 });
 
 test('successive selectors keep physical roots through argument permutations and a final native read', async t => {
-	await compareTyped(t, borrowedSource, borrowedLogs, ir => {
+	await compareTyped(t, { expandCalls: false, source: borrowedSource }, borrowedLogs, ir => {
 		const chain = ir.split('define i32 @uvm_aot_fn_').find(body => body.includes('%terminal_status_1 ='));
 		assert.ok(chain, 'both selector calls should use SSA owners');
 		assert.match(chain, /%joined_slot = select i1 %joined_flag, i32 %terminal_owner_1, i32 %terminal_owner\b/);
@@ -495,7 +495,7 @@ test('successive selectors keep physical roots through argument permutations and
 });
 
 test('a later selector can retry only before the first call and preserves earlier owners', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		function choose(flag:boolean, a:string, b:string) { if (flag) return a; return b; }
 		function reuse(x:boolean, y:boolean, z:boolean, a:string, b:string) {
 			const one = choose(x, a, b);
@@ -517,7 +517,7 @@ test('a later selector can retry only before the first call and preserves earlie
 		const left=[1], right=[2];
 		console.log(second(true,true,left,right)===right, second(false,true,left,right)===left);
 		try { second(true,false,left,right); } catch (e) { console.log('caught',left[0],right[0]); }
-	`, ['a b a','true true','caught 1 3'], ir => {
+	` }, ['a b a','true true','caught 1 3'], ir => {
 		const bodies = ir.split('define i32 @uvm_aot_fn_');
 		const three = bodies.find(body => body.includes('%terminal_status_2 ='));
 		assert.ok(three, 'a third selector may reuse either earlier SSA owner');
@@ -531,7 +531,7 @@ test('a later selector can retry only before the first call and preserves earlie
 });
 
 test('borrowed named returns skip the local copies on success and keep real continuation effects', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		function choose(a:string,b:string) { return b; }
 		function named(a:string,b:string) { const out = choose(b,a); return out; }
 		function observed(a:string,b:string) {
@@ -540,7 +540,7 @@ test('borrowed named returns skip the local copies on success and keep real cont
 			return out;
 		}
 		console.log(named('first','last'), observed('read','other'));
-	`, ['read','first read'], ir => {
+	` }, ['read','first read'], ir => {
 		assert.equal(ir.match(/%terminal_status = call i32 @uvm_aot_forward_ref/g)?.length, 1);
 		const success = ir.match(/terminal_done:\r?\n  store i32 (\d+), ptr %pending[^]*?%joined_return = call i32 @uvm_aot_return_counted\(ptr %ctx, i32 %terminal_owner, i32 (\d+)\)/);
 		assert.equal(+success[2] - +success[1], 2, 'one copy and return count only after success');
@@ -549,7 +549,7 @@ test('borrowed named returns skip the local copies on success and keep real cont
 });
 
 test('dual-entry methods keep the depth guard when invoked through a recursive callback', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		function leaf(n: int): int { return n + 1; }
 		class Ops { both(): int { return leaf(2); } }
 		function shallow(): int { return leaf(8); }
@@ -561,7 +561,7 @@ test('dual-entry methods keep the depth guard when invoked through a recursive c
 		const viaBoth = ops.both;
 		console.log(shallow(), ops.both(), descend(28, viaBoth));
 		console.log(descend(29, viaBoth));
-	`, ['9 3 3'], ir => {
+	` }, ['9 3 3'], ir => {
 		// At depth 28 leaf enters frame 32. One more recursive call puts both itself there.
 		const bodies = [...ir.matchAll(/define i32 @uvm_aot_fn_(\d+)\([^]*?\n\}/g)];
 		const closures = new Set([...ir.matchAll(/call i32 @uvm_aot_closure\(ptr %ctx, i32 \d+, i32 (\d+),/g)].map(m => m[1]));
@@ -577,11 +577,11 @@ test('dual-entry methods keep the depth guard when invoked through a recursive c
 });
 
 test('counted callbacks reuse native control flow and report actual branch work', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		const values = [-3,0,4,9];
 		const adjust = (x:int) => x < 3 ? x * 2 : x + 3;
 		console.log(values.map(adjust).join(','));
-	`, ['-6,0,7,12'], ir => {
+	` }, ['-6,0,7,12'], ir => {
 		const adapters = [...ir.matchAll(/define i32 @uvm_aot_scalar_adapter_(\d+)\([^]*?\n\}/g)];
 		const counted = adapters.find(([body]) => body.includes('%callback_work'));
 		assert.ok(counted, 'a single-return scalar callback has a counted adapter');
@@ -591,7 +591,7 @@ test('counted callbacks reuse native control flow and report actual branch work'
 });
 
 test('borrowed selector joins keep native Booleans and scan only the managed arguments', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		function pick(x:boolean,y:boolean,z:boolean,a:int[],b:int[]) {
 			let flag = y;
 			if (x) flag = z;
@@ -604,7 +604,7 @@ test('borrowed selector joins keep native Booleans and scan only the managed arg
 			selected[0] += i+1;
 		}
 		console.log(a[0],b[0]);
-	`, ['12 24'], ir => {
+	` }, ['12 24'], ir => {
 		const join = ir.match(/(%alias_(\d+)_\d+_bool\d+) = phi i1/);
 		assert.ok(join, 'the two possible flag registers supply a native predicate');
 		assert.ok(ir.includes('br i1 ' + join[1] + ','));
@@ -616,7 +616,7 @@ test('borrowed selector joins keep native Booleans and scan only the managed arg
 });
 
 test('borrowed aliases choose actual roots with partial overwrites at consecutive joins', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		function alias(x:boolean,y:boolean,a:int[],b:int[],c:int[]) {
 			let selected=a;
 			if (x) selected=b;
@@ -629,7 +629,7 @@ test('borrowed aliases choose actual roots with partial overwrites at consecutiv
 			selected[0]++;
 		}
 		console.log(a[0],b[0],c[0]);
-	`, ['1 1 2'], ir => {
+	` }, ['1 1 2'], ir => {
 		assert.match(ir, /%alias_\d+_\d+_r\d+ = phi i32/);
 		assert.match(ir, /%alias_\d+_\d+_work = phi i32/);
 		assert.match(ir, /call i32 @uvm_aot_forward_ref\(ptr %ctx,[^\n]*%alias_(?:selected|quota)_\d+\)/);
@@ -637,7 +637,7 @@ test('borrowed aliases choose actual roots with partial overwrites at consecutiv
 });
 
 test('shared call arguments keep their owner across a thrown read and a retry', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		interface Box { count: int }
 		// Keep this a real call so both shared-window paths stay under test.
 		// The fully inlined variant is covered by guarded-references.test.mjs.
@@ -666,7 +666,7 @@ test('shared call arguments keep their owner across a thrown read and a retry', 
 		}
 		repeat({ count: 0 });
 		change({ count: 0 }, { count: 10 });
-	`, ['caught true', 'true 5', 'true 14'], ir => {
+	` }, ['caught true', 'true 5', 'true 14'], ir => {
 		// Find the two argument copies by their source and window rather than
 		// fixing register IDs. A changed root invalidates both staged arguments.
 		const staged = [];
@@ -684,7 +684,7 @@ test('shared call arguments keep their owner across a thrown read and a retry', 
 });
 
 test('selector wrappers read fields on caller roots and leave noisy selectors alone', async t => {
-	await compareTyped(t, `
+	await compareTyped(t, { expandCalls: false, source: `
 		interface Reading { count: int; ok: boolean; ticks: u64 }
 		function choose(x: boolean, a: Reading, b: Reading) { if (x) return b; return a; }
 		function count(x: boolean, a: Reading, b: Reading) {
@@ -710,7 +710,7 @@ test('selector wrappers read fields on caller roots and leave noisy selectors al
 			console.log(count(on, a, b) + 1, exact(on, a, b), enabled(on, a, b), count(on, a, a), read(on, a, b) + 1);
 		}
 		console.log(observed(true, b, a));
-	`, ['4 9 true 3 4', 'fallback', '9 21 false 3 9', 'choose', '8'], ir => {
+	` }, ['4 9 true 3 4', 'fallback', '9 21 false 3 9', 'choose', '8'], ir => {
 		assert.equal(ir.match(/call i32 @uvm_aot_try_field_call\(/g)?.length, 5);
 		assert.match(ir, /alias_(\d+)_\d+:\r?\n  br label %field_slow_\1\b/);
 		assert.match(ir, /br i1 %field_retry_\d+, label %field_slow_\d+, label %field_done_/);
@@ -729,8 +729,8 @@ for (const [name, expected, trap, line] of [
 ]) {
 	test('escaping record quota parity for ' + name, async t => {
 		const source = escaped + '\ntry { ' + name + "(); } finally { console.log('finally must not run'); }";
-		const { sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts' });
-		await compareTyped(t, source, expected, (_, failure) => {
+		const { sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts', expandCalls: false });
+		await compareTyped(t, { expandCalls: false, source }, expected, (_, failure) => {
 			const location = sourceLocation(sourceMap, failure.function, failure.pc);
 			assert.ok(source.split('\n')[location.line - 1].includes(line), JSON.stringify(location));
 		}, trap);
@@ -738,5 +738,5 @@ for (const [name, expected, trap, line] of [
 }
 
 test('escaping record aliases release in time for two thousand replacements', async t => {
-	await compareTyped(t, escaped + '\nreleased();', ['1999 2000'], () => {});
+	await compareTyped(t, { expandCalls: false, source: escaped + '\nreleased();' }, ['1999 2000'], () => {});
 });

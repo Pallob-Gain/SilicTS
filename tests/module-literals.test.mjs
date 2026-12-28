@@ -8,17 +8,20 @@ import { OP } from '../compiler/opcodes.mjs';
 import { instructionOffset } from './package-sections.mjs';
 import { root, runtime, execute } from './thread-fixtures.mjs';
 
+// The code checks keep the calls of small functions. `check` runs the program with and without them.
 function compile(source, files = {}, target = 'desktop') {
-	const { binary, sourceMap } = compileSourceArtifact(source, { files, target, fileName: 'literals.ts', packageVersion: 40 });
+	const options = { files, target, fileName: 'literals.ts', packageVersion: 40 };
+	const { binary, sourceMap } = compileSourceArtifact(source, { ...options, expandCalls: false });
 	const body = name => {
 		const { id } = sourceMap.functions.find(fn => fn.name === name);
 		const start = instructionOffset(binary, id);
 		return Array.from({ length: binary.readUInt32LE(start - 4) }, (_, i) => binary[start + i * 8]);
 	};
-	return { binary, body };
+	return { binary: [binary, compileSourceArtifact(source, options).binary], body };
 }
 
-async function check(t, binary, expected, fault = false) {
+async function check(t, [binary, ...others], expected, fault = false) {
+	if (others.length) await check(t, others, expected, fault);
 	const out = join(root, 'out');
 	await mkdir(out, { recursive: true });
 	const dir = await mkdtemp(join(out, 'module-literals-'));
@@ -89,7 +92,7 @@ test('constant string chains and immutable table projections need no cells or un
 	`, { 'labels.ts': "export const label='ready'+'!', column='key', index:i8=1;" });
 	for (const name of ['row','title']) assert.deepEqual(body(name), [OP.CONST, OP.RETURN]);
 	assert.ok(!body('startup').some(op => [OP.CELL, OP.CLOSURE, OP.INVOKE, OP.VALUE_OP].includes(op)));
-	assert.ok(!binary.includes(Buffer.from('dead-label-sentinel')));
+	for (const variant of binary) assert.ok(!variant.includes(Buffer.from('dead-label-sentinel')));
 	await check(t, binary, ['active [ready!]🎵']);
 });
 

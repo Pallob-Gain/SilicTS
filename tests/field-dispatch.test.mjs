@@ -31,10 +31,10 @@ function family(count, formula, body, order) {
 		${input}`;
 }
 
+// The code checks keep the calls of small functions. The program runs with and without these calls.
 async function check(t, source, expected, projected = true) {
-	const { binary, sourceMap: { functions } } = compileSourceArtifact(source, {
-		fileName: 'field-dispatch.ts', packageVersion: 40,
-	});
+	const options = { fileName: 'field-dispatch.ts', packageVersion: 40 };
+	const { binary, sourceMap: { functions } } = compileSourceArtifact(source, { ...options, expandCalls: false });
 	const first = instructionOffset(binary, functions.find(f => f.name === 'score').id);
 	const code = Array.from({ length: binary.readUInt32LE(first - 4) }, (_, pc) => {
 		const at = first + pc * 8;
@@ -53,15 +53,17 @@ async function check(t, source, expected, projected = true) {
 	const dir = await mkdtemp(resolve('out', 'field-dispatch-'));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const input = join(dir, 'app.uvm');
-	await writeFile(input, binary);
-	const run = spawnSync(runtime, [input], { input: 'reset\nquit\n', encoding: 'latin1', windowsHide: true, timeout: 10000 });
-	assert.ifError(run.error);
-	assert.equal(run.status, 0, run.stderr);
-	const frames = decodeOutput(run.stdout);
-	assert.equal(frames.length, 2);
-	for (const frame of frames) {
-		assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
-		assert.deepEqual(frame.logs, expected.map(String));
+	for (const variant of [binary, compileSourceArtifact(source, options).binary]) {
+		await writeFile(input, variant);
+		const run = spawnSync(runtime, [input], { input: 'reset\nquit\n', encoding: 'latin1', windowsHide: true, timeout: 10000 });
+		assert.ifError(run.error);
+		assert.equal(run.status, 0, run.stderr);
+		const frames = decodeOutput(run.stdout);
+		assert.equal(frames.length, 2);
+		for (const frame of frames) {
+			assert.equal(frame.faulted, false, JSON.stringify(frame.failure));
+			assert.deepEqual(frame.logs, expected.map(String));
+		}
 	}
 	return count;
 }
