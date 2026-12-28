@@ -1,9 +1,12 @@
 // SilicTS nonescaping machine records. Project license not selected.
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { compileSourceArtifact } from '../compiler/index.mjs';
 import { CALL_DISCARD, OP, REP } from '../compiler/opcodes.mjs';
+import { buildAot } from '../tools/aot.mjs';
 import { machineFixture } from '../tools/escaping-record-baseline.mjs';
+import { nativeFunctions } from './native-ir.mjs';
 import { instructionOffset } from './package-sections.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
@@ -34,8 +37,9 @@ function mutable(x:i32) {
 mutable(511);
 `;
 
+// The code of each function, with its calls.
 function instructions(source) {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts' });
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts', expandCalls: false });
 	return (name, op) => {
 		const { id } = sourceMap.functions.find(fn => fn.name === name);
 		const start = instructionOffset(binary, id), values = [];
@@ -290,8 +294,18 @@ test('only isolated immediate call destinations use the discard flag', () => {
 });
 
 test('discarded calls still run effects and enter catch before unwinding', t =>
-	compareTyped(t, sink, ['1', '2', '-1', 'caught', '7', '8'], ir => {
-		assert.match(ir, /call i32 @uvm_aot_finish_call_discard\(/);
+	compareTyped(t, { source: sink, expandCalls: false }, ['1', '2', '-1', 'caught', '7', '8'], ir => {
+		const functions = nativeFunctions(ir), bridge = functions.get(1);
+		assert.equal(bridge.match(/call i32 @uvm_aot_fn_3_body\(/g).length, 3);
+		// The callee stores its result for the caller, which reads it only in used.
+		const result = /load i64, ptr %produced_bits|@uvm_aot_finish_call_scalar\(/;
+		assert.doesNotMatch(bridge, result);
+		assert.match(functions.get(2), result);
+	}, undefined, async ({ input, output, clang }) => {
+		// A build that accepts a budget has a general call. Its end drops the result.
+		const emitIr = `${output}.ll`;
+		await buildAot({ input, output, clang, emitIr }, { quiet: true, build: false });
+		assert.match(await readFile(emitIr, 'utf8'), /call i32 @uvm_aot_finish_call_discard\(/);
 	}));
 
 const nativeRecordCalls = `
