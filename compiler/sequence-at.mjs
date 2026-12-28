@@ -18,19 +18,22 @@ export function sequenceReference(library, fn, node, type) {
 	const argument = ts.isElementAccessExpression(node) ? node.argumentExpression : undefined;
 	const key = argument && compiler.checker.getTypeAtLocation(argument);
 	const optional = optionalRead(node);
-	const length = key ? key.isStringLiteral() && key.value === 'length'
+	const keys = key?.isUnion() ? key.types : [key], isLength = item => item.isStringLiteral() && item.value === 'length';
+	const length = key ? keys.every(isLength)
 		: ts.isPropertyAccessExpression(node) && node.name.text === 'length';
+	const isMixed = !length && !!key && keys.some(isLength);
 	// T extends i32[] has the length operation of its constraint.
-	if (length) type = compiler.checker.getBaseConstraintOfType(type) ?? type;
+	if (length || isMixed) type = compiler.checker.getBaseConstraintOfType(type) ?? type;
 	const string = library.string(type);
 	if (!sequences(library, type)) return;
 	if (!length) {
 		// Array elements can be absent inside the length as well.
-		if (!key || optional && !(string && compiler.machine?.integerIndex(argument))) return;
-		const numeric = (key.isUnion() ? key.types : [key]).every(item =>
+		if (!key || !isMixed && optional && !(string && compiler.machine?.integerIndex(argument))) return;
+		const numeric = keys.every(item => isLength(item) ||
 			numericRepresentation(item).like || compiler.primitiveLanguage.typeKind(item) ||
 			(item.isStringLiteral() && /^(0|[1-9][0-9]*)$/.test(item.value)));
 		if (!numeric) return;
+		if (isMixed) return compiler.machine && mixedReference(library, fn, node, type, optional);
 	}
 	library.use(fn, node, !string);
 	// Capture the receiver and index only once, before a right-hand side
@@ -70,6 +73,50 @@ export function sequenceReference(library, fn, node, type) {
 			if (string) fn.fail(node, 'Strings are read-only');
 			if (length) fn.emit(OP.SEQ_OP, fn.register(node), object, value + 1);
 			else fn.emit(OP.SEQ_SET, object, index, value);
+		},
+	};
+}
+
+// An element or the length: list[key] with a key of the type 0 | 'length'.
+// An ordinary property store would add holes in front of a far index, or grow
+// the list to any length.
+function mixedReference(library, fn, node, type, optional) {
+	const { machine } = fn.compiler, argument = node.argumentExpression;
+	library.use(fn, node, !library.string(type));
+	const object = fn.expression(node.expression), key = fn.expression(argument);
+	function choose(atLength, atIndex) {
+		const named = fn.register(argument);
+		fn.emit(OP.EQ, named, key, fn.loadConstant('length', argument), argument);
+		const other = fn.emit(OP.JUMP_FALSE, named);
+		atLength();
+		const done = fn.emit(OP.JUMP);
+		fn.patch(other);
+		atIndex();
+		fn.patch(done);
+	}
+	return {
+		object, key,
+		get() {
+			const result = fn.register(node);
+			choose(() => {
+				const count = fn.register(node), kind = machine.report.kinds.get(node) ?? 'i32';
+				fn.emit(OP.SEQ_OP, count, object, 0);
+				// No i8, u8, i16 or u16 holds every length. The reader converts it.
+				const isWide = !ts.isInJSFile(node) && !['i8', 'u8', 'i16', 'u16'].includes(kind);
+				fn.emit(OP.MOVE, result, machine.coerce(fn, node, count, 'i32', isWide ? kind : 'f64'));
+			}, () => {
+				let value;
+				if (optional) value = library.readMember(fn, node, type, object, key);
+				else {
+					fn.emit(OP.SEQ_GET, value = fn.register(node), object, key);
+					fn.checkScalarRead(node, value, type, true);
+				}
+				fn.emit(OP.MOVE, result, value);
+			});
+			return result;
+		},
+		set(value) {
+			choose(() => fn.emit(OP.SEQ_OP, fn.register(node), object, value + 1), () => fn.emit(OP.SEQ_SET, object, key, value));
 		},
 	};
 }

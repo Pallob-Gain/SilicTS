@@ -389,7 +389,9 @@ export class LibraryLanguage {
 		const field = this.fieldReference(fn, node);
 		if (field) return field;
 		const object = fn.expression(node.expression), key = ts.isPropertyAccessExpression(node) ? this.key(fn, node.name) : fn.expression(node.argumentExpression);
-		return { get: () => this.readMember(fn, node, this.compiler.checker.getTypeAtLocation(node.expression), object, key), set: value => this.set(fn, object, key, value, node), object, key };
+		// The d.length-- of a list or record reads d.length like any other expression.
+		const get = () => { this.checkMember(fn, node); return this.readMember(fn, node, this.compiler.checker.getTypeAtLocation(node.expression), object, key); };
+		return { get, set: value => this.set(fn, object, key, value, node), object, key };
 	}
 	property(fn, node) {
 		const regexp = this.regexp.property(fn, node); if (regexp !== undefined) return regexp;

@@ -1571,6 +1571,23 @@ also on a path that does not reach it. A method whose result has no proven type 
 called, not expanded. Containers that pass through `Promise.all` or `.then` keep the
 general form.
 
+### Stores that resize a list (2026-12-28)
+
+- `function resize(data: i32[], key: 0 | 'length') { data[key] = 20000; }` made a list
+  longer without elements, although `list.length = 20000` was an error. The proof that omits
+  the cycle collector counted this store as one entry. Twelve such functions, each called
+  once with the list of a cycle, passed the proof and stopped at the limit of 4 MiB.
+- The rule "an array length may only shrink" now covers every form of a store
+  (`checkLengthStore` in `compiler/sound.mjs`): `list['length']`, constant, enumeration and
+  union keys, `++` and compound assignments, patterns, loop targets, lists behind `null`, `!`,
+  a union or a type parameter, `Object.assign` and scripts. Many of these stopped the program
+  before. `list.length -= 2` is new and valid. `list.length = list.length - 0.5` is an error
+  now.
+- Correct programs that read or decremented an element through such a key stopped with "typed
+  violation", for example `data[key] + 1` and `data[key]--`. The key now selects between the
+  two list operations (`mixedReference` in `compiler/sequence-at.mjs`). `x.length--` for a
+  list or a record now gives the error of `x.length` instead of stopping the program.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and
