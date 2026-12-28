@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import ts from 'typescript';
 import { checkProject } from '../compiler/source-check.mjs';
 
 function check(source, options = {}, extension = 'ts') {
@@ -36,6 +37,14 @@ test('project checker shares concrete catch typing in TS and JS', () => {
 	 assert.deepEqual(check('let message = ""; try { throw new Error("x"); } catch (error) { message = error.message; }', {}, extension), []);
 	 assert.ok(check('try { throw 123; } catch (error) {}', {}, extension).some(d => d.code === 98015));
 	}
+});
+test('project checker accepts threads with different numbers in one list like the compiler', () => {
+	const file = path.resolve('examples/threads.ts'), messages = last => checkProject('tsconfig.json', { entryFile: file, virtualFiles: new Map([[file, `import { Thread } from '@silicts/thread';
+		const size = (x: i32): i32 => x + 1, half = (x: f64): f64 => x / 2;
+		const list = [Thread.spawn(() => size(1) + size(2)), Thread.spawn(() => half(1))]; for (const item of list) console.log(await item.join());
+		${last}`]]) }).filter(d => d.category === ts.DiagnosticCategory.Error).map(d => d.messageText);
+	assert.deepEqual(messages(''), []);
+	assert.ok(messages('const values: i32[] = [1]; const wrong: f64[] = values; console.log(wrong.length);').length > 0);
 });
 test('project checker accepts the tags of a web page in JavaScript', () => {
 	const file = path.resolve('examples/tags.jsx'), source = `/** @jsxImportSource @silicts/ssr */

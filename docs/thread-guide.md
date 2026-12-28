@@ -64,6 +64,10 @@ CPUs or insufficient permission produce an error rather than being ignored.
 On Linux, normal priority preserves inherited niceness; raising priority can
 require additional host permission.
 Other desktop platforms currently require automatic affinity and normal priority.
+`join()` delivers the number type that the entry returns, also without a written type:
+`Thread.spawn(() => size(1) + size(2))` delivers an `i32` for two `i32` values. If a
+list, a variable or a choice holds such threads with different number types, they
+deliver an `f64`. A 64-bit integer keeps its type, so write the result types there.
 The worker's async event loop lasts until its entry finishes. Await work that must
 finish; outstanding timers are not a way to keep a completed entry alive.
 

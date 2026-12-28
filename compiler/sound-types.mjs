@@ -1041,6 +1041,9 @@ export class SoundTypes {
 					if (frozen) result = { ...checked, args: [frozen] };
 				}
 			}
+			// The Awaited<T> of spawn() and the Frozen<T> of join() are the text or machine number that TypeScript shows for them.
+			if (['thread-spawn', 'thread-join'].includes(intrinsic?.kind) && result.args?.[0]?.kind === 'unresolved' &&
+				['native', 'string', 'boolean'].includes(checked.args?.[0]?.kind)) result = checked;
 		}
 		// TypeScript shows a Stack<never> for the new Stack([]) of a Stack<i32>. The empty list holds nothing yet.
 		if (this.machine && ts.isNewExpression(node) && !node.typeArguments && result.args?.some(item => item.kind === 'never')) {

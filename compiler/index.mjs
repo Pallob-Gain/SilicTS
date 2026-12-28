@@ -88,13 +88,14 @@ export function compileFileArtifact(fileName, options = {}) {
 	return compileSourceArtifact(fs.readFileSync(fileName, 'utf8'), { ...options, fileName });
 }
 
-function throwSourceDiagnostics(diagnostics) {
-	throw new Error(diagnostics.map(diagnostic => {
+function throwSourceDiagnostics(diagnostics, exactThreads) {
+	const error = new Error(diagnostics.map(diagnostic => {
 		const message = ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n');
 		if (!diagnostic.file || diagnostic.start === undefined) return message;
 		const { line, character } = diagnostic.file.getLineAndCharacterOfPosition(diagnostic.start);
 		return diagnostic.file.fileName + ':' + (line + 1) + ':' + (character + 1) + ': ' + message;
 	}).join('\n'));
+	throw Object.assign(error, { isSource: true, exactThreads });
 }
 
 export function compileSourceArtifact(source, options) {
@@ -102,9 +103,13 @@ export function compileSourceArtifact(source, options) {
 	// registers. When a function no longer fits its frame, compile again
 	// without some of them.
 	const crowding = new Crowding(), closedCalls = new Set();
+	// A list can hold a thread with an i32 and one with an f64. Then both deliver an f64.
+	let mixedThreads;
 	for (let copyCleanups = true, dropHandlers = true, expandCalls = options?.expandCalls ?? true;;) {
-		try { return compileProgram(source, { ...options, copyCleanups, dropHandlers, expandCalls }, crowding.refused, closedCalls); }
+		try { return compileProgram(source, { ...options, copyCleanups, dropHandlers, expandCalls, exactThreads: !mixedThreads }, crowding.refused, closedCalls); }
 		catch (error) {
+			if (mixedThreads && error.isSource) throw mixedThreads;
+			if (error.exactThreads) { mixedThreads = error; continue; }
 			if (error.closedCalls) continue;
 			if (error.copiedCleanups && copyCleanups) copyCleanups = false;
 			else if (error.droppedHandlers && dropHandlers) dropHandlers = false;
@@ -115,7 +120,7 @@ export function compileSourceArtifact(source, options) {
 }
 
 function compileProgram(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion = MACHINE_PACKAGE_VERSION, numerics = 'machine', sdkDirectory: directory,
-	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true, expandCalls = true } = {}, closedHelpers, closedCalls = new Set()) {
+	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true, expandCalls = true, exactThreads = true } = {}, closedHelpers, closedCalls = new Set()) {
 	if (packageVersion !== MACHINE_PACKAGE_VERSION)
 		throw new Error(`Package version must be ${MACHINE_PACKAGE_VERSION}. Rebuild from source with the current compiler.`);
 	assets = assetMode(assets);
@@ -193,7 +198,7 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 	compiler.builtins = createBuiltinRegistry(program, { sdk: sdkDirectory, numerics, nativeSymbols, nativeTypes: compiler.sdk.nativeTypes });
 	const pointer = compiler.profile.chip === 'desktop' ? hostWordBits() : 32;
 	const report = machineReport(program, catalog, compiler.builtins, fileName, {
-		projectRoot, pointer,
+		projectRoot, pointer, exactThreads,
 		softwareDouble: compiler.profile.chip !== 'desktop',
 		...(numericWarnings !== undefined ? { numericWarnings } : {}),
 		...(warningsAsErrors !== undefined ? { warningsAsErrors } : {}),
@@ -210,7 +215,7 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 	report.release?.();
 	for (const diagnostic of numeric)
 		if (diagnostic.category === ts.DiagnosticCategory.Error) soundDiagnostics.push(diagnostic);
-	if (soundDiagnostics.length) throwSourceDiagnostics(soundDiagnostics);
+	if (soundDiagnostics.length) throwSourceDiagnostics(soundDiagnostics, !diagnostics.length && exactThreads && report.exactThreads);
 	compiler.machine = new NumericEmission(report, pointer);
 	if (report.adapters.size) compiler.numericAdapters = new NumericAdapters(compiler, report.adapters);
 	compiler.sourceMap = new SourceMapCollector(lowered.keys());
