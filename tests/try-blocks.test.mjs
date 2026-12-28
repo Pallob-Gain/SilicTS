@@ -5,9 +5,9 @@ import { compileSourceArtifact } from '../compiler/index.mjs';
 import { OP } from '../compiler/opcodes.mjs';
 import { instructionOffset } from './package-sections.mjs';
 
-/** The instructions of a function, by name: operation, a, b and c. */
-function instructions(source) {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts' });
+/** The instructions of a function, by name: operation, a, b and c. Its calls stay calls unless `expandCalls` is set. */
+function instructions(source, expandCalls = false) {
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts', expandCalls });
 	return name => {
 		const { id } = sourceMap.functions.find(fn => fn.name === name), start = instructionOffset(binary, id);
 		return Array.from({ length: binary.readUInt32LE(start - 4) }, (_, pc) => {
@@ -17,7 +17,7 @@ function instructions(source) {
 	};
 }
 /** The operations of a function, by name. */
-const program = source => { const read = instructions(source); return name => read(name).map(([op]) => op); };
+const program = (source, expandCalls) => { const read = instructions(source, expandCalls); return name => read(name).map(([op]) => op); };
 const count = (code, op) => code.filter(found => found === op).length;
 
 test('a handler that no error can reach leaves no trace', () => {
@@ -172,7 +172,7 @@ test('a method with its own handlers is expanded in a loop', () => {
 		const code = program(`class Unit { sum: i32 = 0; ${method} }
 			const unit = new Unit();
 			${word}function run(n: i32) { let all = 0; for (let i = 0; i < n; i++) { ${loop} } return all; }
-			${word ? 'run(9).then(all => console.log(all));' : 'console.log(run(9));'}`)('run');
+			${word ? 'run(9).then(all => console.log(all));' : 'console.log(run(9));'}`, true)('run');
 		return count(code, OP.CALL) + count(code, OP.INVOKE_METHOD) + count(code, OP.ASYNC_CALL);
 	};
 	const guarded = "try { if (by === 3) throw new Error('three'); this.sum += by; } catch (error) { this.sum = 0; }";

@@ -126,9 +126,9 @@ test('observable identity, captures, writes, dynamic keys and foreign calls keep
 	for (const [i, use] of unsafe.entries()) assert.deepEqual(plans['unsafe' + i], [undefined], use);
 });
 
-// Read the actual schema constants and opcodes emitted for each fixture.
+// Read the actual schema constants and opcodes emitted for each fixture. Its calls stay calls.
 function emitted(source) {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'projection.ts', packageVersion: 40 });
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'projection.ts', packageVersion: 40, expandCalls: false });
 	const schemas = [];
 	let at = 18;
 	for (let i = binary.readUInt16LE(16); i; i--) {

@@ -11,10 +11,22 @@ import { instructionOffset } from './package-sections.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { root, runtime } from './thread-fixtures.mjs';
 
-const compile = source => compileSourceArtifact(source, { fileName:'main.ts', target:'desktop' });
+const compile = (source, expandCalls) => compileSourceArtifact(source, { fileName:'main.ts', target:'desktop', expandCalls });
 
+/** Run the program with and without its calls. The result reads the code with calls. */
 function check(source, expected) {
-	const { binary, sourceMap } = compile(source);
+	execute(compile(source, true).binary, expected);
+	const { binary, sourceMap } = compile(source, false);
+	execute(binary, expected);
+	function ops(name, project = offset => binary[offset]) {
+		const { id } = sourceMap.functions.find(fn => fn.name === name);
+		const first = instructionOffset(binary, id);
+		return Array.from({ length: binary.readUInt32LE(first - 4) }, (_, pc) => project(first + pc * 8));
+	}
+	return { binary, ops };
+}
+
+function execute(binary, expected) {
 	mkdirSync(join(root, 'out'), { recursive: true });
 	const dir = mkdtempSync(join(root, 'out', 'switch-choice-')), file = join(dir, 'main.uvm');
 	writeFileSync(file, binary);
@@ -29,12 +41,6 @@ function check(source, expected) {
 		unlinkSync(file);
 		rmdirSync(dir);
 	}
-	function ops(name, project = offset => binary[offset]) {
-		const { id } = sourceMap.functions.find(fn => fn.name === name);
-		const first = instructionOffset(binary, id);
-		return Array.from({ length: binary.readUInt32LE(first - 4) }, (_, pc) => project(first + pc * 8));
-	}
-	return { binary, ops };
 }
 
 test('inline string choices branch at their leaves, including default fallthrough and unmatched exits', () => {
