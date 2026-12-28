@@ -40,7 +40,7 @@ async function compare(t, source, expected, panic) {
 			const start = instructionOffset(binary, functions.find(f => f.name === name).id);
 			return Array.from({ length: binary.readUInt32LE(start - 4) }, (_, pc) => {
 				const offset = start + pc * 8;
-				return { op: binary[offset], selector: binary.readUInt16LE(offset + 4) };
+				return { op: binary[offset], b: binary.readUInt16LE(offset + 2), selector: binary.readUInt16LE(offset + 4) };
 			});
 		};
 		results.push({ binary, body, names: functions.map(f => f.name) });
@@ -254,8 +254,11 @@ test('an active static initializer keeps the base identity, dynamic writes and c
 	function score() { const x=new Counter(10); const alias = x.fixed; const same = alias === x.fixed; return (same ? 100:0) + x.read(); }
 	console.log(score());
 	`, ['live 5', '130']);
-	assert.ok(live.body('score').some(i => i.op === OP.INVOKE_METHOD));
-	assert.ok(live.names.some(name => name.startsWith('Counter_fixed')));
+	// The type of x selects read, so the method lookup is gone. Both members stay on the class.
+	assert.ok(!live.body('score').some(i => i.op === OP.INVOKE_METHOD));
+	const members = live.body(live.names.find(name => name.startsWith('Object_definition')))
+		.filter(i => i.op === OP.CLOSURE).map(i => live.names[i.b].replace(/_\d+$/, ''));
+	assert.deepEqual(members, ['Counter_constructor', 'Counter_read', 'Counter_fixed']);
 });
 
 const uninitialized = 'Cannot access lexical variable before initialization';
