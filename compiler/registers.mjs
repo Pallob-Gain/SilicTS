@@ -24,7 +24,7 @@ import { CALL_DISCARD, OP, writes, writesA } from './opcodes.mjs';
 import { KNOWN, WINDOWS, awaitedOnce, catchable, reads, rename, window } from './operands.mjs';
 import { discardableResult, indirectEntries, markBoundaries, markBoxes, promisedResults, registerRepresentations, programTypes, stateRepresentations, REP } from './types.mjs';
 import { MACHINE_OP, MACHINE_PACKAGE_VERSION, RECORD_REP, checkMachineOperands, unaryMachineOp } from './numeric-bytecode.mjs';
-import { holdLoopFields } from './loop-fields.mjs';
+import { fieldWriters, holdLoopFields } from './loop-fields.mjs';
 import { insertPolls } from './polls.mjs';
 import { fuseStringJoins } from './string-joins.mjs';
 import { foldRecordCopies, forwardOperands } from './scalar-copies.mjs';
@@ -33,7 +33,7 @@ import { cellView } from './cells.mjs';
 import { checkOperands } from './checked-operands.mjs';
 import { provenTypes } from './absent-operands.mjs';
 import { dropUnreadStarts } from './unread-starts.mjs';
-import { cleanupKey, expansionKey, functionKey, recordsInRegisters } from './crowded-records.mjs';
+import { cleanupKey, expansionKey, functionKey, loadsKey, recordsInRegisters } from './crowded-records.mjs';
 import { scalarRoles } from './scalar-roles.mjs';
 
 export const MAX_REGISTERS = 256;
@@ -1133,7 +1133,7 @@ function crowdedFunction(compiler, fn, allocated) {
 		compiler.fail(declaration ?? fn.sourceNode ?? compiler.sourceFile, `Function ${typeof name === 'string' && name ? `'${name}' ` : ''}needs ${fn.registers} registers${allocated ? ' after register allocation' : ''}; the limit is ${MAX_REGISTERS}. Split it into smaller functions.`);
 	} catch (error) {
 		return { key: functionKey(compiler, fn), excess: fn.registers - MAX_REGISTERS, error,
-			helpers: [...fn.directHelpers ?? [], ...fn.copiedCleanups ? [cleanupKey(compiler, fn)] : [], ...fn.sharesExpansions ? [expansionKey(compiler, fn)] : []], records: recordsInRegisters(compiler, fn) };
+			helpers: [...fn.directHelpers ?? [], ...fn.copiedCleanups ? [cleanupKey(compiler, fn)] : [], ...fn.sharesExpansions ? [expansionKey(compiler, fn)] : [], ...fn.holdsLoads ? [loadsKey(compiler, fn)] : []], records: recordsInRegisters(compiler, fn) };
 	}
 }
 
@@ -1195,7 +1195,8 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 		if (lowerPrivateCompletions(compiler, proof, info)) reproof();
 		if (checkAll(proof)) reproof();
 		let held = false;
-		for (const fn of compiler.functions) held = holdLoopFields(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id]) || held;
+		const leaves = fieldWriters(compiler.functions);
+		for (const fn of compiler.functions) held = holdLoopFields(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id], leaves) || held;
 		if (held) reproof();
 		let joins = false;
 		for (const fn of compiler.functions) {

@@ -60,8 +60,9 @@ capture nothing. It can contain `try` blocks. An async method must also contain 
 `await`, and the caller must await its result at once. Scalar arguments and
 the result then stay native, and all accesses to one receiver share one check. A
 failure keeps the source position of the method and reaches the nearest handler,
-in the method or in the caller. A field that holds a reference is loaded once before a loop when no
-operation in the loop can write that field or run other application code. An
+in the method or in the caller. A field that holds a reference is loaded once before a loop when the
+loop always reads it from the same object and nothing in the loop can write that
+field. The loop can call functions if the compiler knows all their stores. An
 object, buffer or string that only the method still holds is released before the
 next instruction that needs memory, just as if the method had returned.
 

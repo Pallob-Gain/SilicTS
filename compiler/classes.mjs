@@ -17,6 +17,7 @@ import { helperKey } from './module-owners.mjs';
 import { CALL_SLOTS, fitCaptures, isSingle } from './direct-calls.mjs';
 import { classCalls } from './class-calls.mjs';
 import { objectCalls } from './object-calls.mjs';
+import { markInstance } from './present-values.mjs';
 
 const isStatic = node => ts.isClassStaticBlockDeclaration(node) || (node.modifiers?.some(item => item.kind === ts.SyntaxKind.StaticKeyword) ?? false);
 const decorators = node => ts.canHaveDecorators(node) ? ts.getDecorators(node) ?? [] : [];
@@ -504,6 +505,7 @@ export class ClassLanguage {
 		const lower = child => {
 			for (const [symbol, local] of captured) child.scopes[0].set(symbol, { register: child.register(node), cell: true, mutable: local.mutable });
 			if (receivesThis) child.thisRegister = child.register(node);
+			if (receivesThis && record && !isStatic(node)) markInstance(compiler, child, record.node);
 			const values = ordinary.map(parameter => child.register(parameter));
 			if (ts.isMethodDeclaration(node) || ts.isSetAccessorDeclaration(node))
 				compiler.machine?.parameterChecks(child, ordinary.map((parameter, i) => ({ parameter, register: values[i] })));

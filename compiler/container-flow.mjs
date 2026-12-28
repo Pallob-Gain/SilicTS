@@ -50,6 +50,7 @@ const literalName = name => ts.isIdentifier(name) || ts.isPrivateIdentifier(name
  * one. Everything reachable from it is open too.
  * `general`: some use needs an ordinary Array or a property table.
  * `stored`: a Map or a Set can hold the value.
+ * `late`: a read can find undefined although no type says so.
  */
 class Site {
 	find() {
@@ -80,6 +81,7 @@ class Site {
 	argument(index) { return this.child(`(${index}`); }
 	member(name) { return this.child(`.${name}`); }
 	setGeneral() { this.find().general = true; }
+	setLate() { this.find().late = true; }
 	/** The keys or the values of a Map. A Set only has keys. */
 	collected(name) {
 		const child = this.child(`<${name}`);
@@ -107,6 +109,7 @@ function join(first, second) {
 		b.link = a;
 		a.general ||= b.general;
 		a.stored ||= b.stored;
+		a.late ||= b.late;
 		for (const name of lists) if (b[name]) a[name] = a[name] ? a[name].concat(b[name]) : b[name];
 		for (const [key, child] of b.children ?? []) {
 			const own = (a.children ??= new Map()).get(key);
@@ -453,6 +456,8 @@ export function containerFlow(compiler) {
 			let child;
 			if (!site || item.dotDotDotToken || !items && (ts.isArrayBindingPattern(name) || arrayType(type) || text === undefined)) site?.setOpen();
 			else child = items ? site.element : site.member(text);
+			// A list can be too short, and a table can lack the key.
+			if (items || text === undefined || !checker.getPropertyOfType(type, text)) child?.setLate();
 			if (item.initializer) {
 				const initial = value(item.initializer);
 				if (initial) child ? join(child, initial) : initial.setOpen();
@@ -523,6 +528,9 @@ export function containerFlow(compiler) {
 			if (ts.isConstructorDeclaration(item) || ts.isSemicolonClassElement(item) || ts.isClassStaticBlockDeclaration(item)) continue;
 			if (decorated(item)) site.setOpen();
 			visitMember(isStatic(item) ? site : instance, item);
+			// Another initializer can call a method that reads the field too early.
+			if (isStatic(item) && ts.isPropertyDeclaration(item) && literalName(item.name) !== undefined && !scalarType(typeOf(item.name)))
+				site.member(literalName(item.name)).setLate();
 			if (carried && isStatic(item) && ts.isPropertyDeclaration(item) && item.initializer) open(item.initializer);
 		}
 	}
@@ -693,7 +701,12 @@ export function containerFlow(compiler) {
 				if (!site && ts.isIdentifier(node.name)) (site = fresh()).setGeneral();
 				bind(node.name, site);
 			}
-			else if (ts.isIdentifier(node.name)) value(node.name);
+			else if (ts.isIdentifier(node.name)) {
+				const site = value(node.name), type = typeOf(node.name), owner = node.parent.parent;
+				// TypeScript does not see that a function reads the variable before the first store.
+				if (!ts.isForInStatement(owner) && !ts.isForOfStatement(owner) && !(type.isUnion() ? type.types : [type]).some(({ flags }) => flags & ts.TypeFlags.Undefined) &&
+					compiler.asyncLanguage.captured.has(compiler.resolveSymbol(node.name))) site?.setLate();
+			}
 		} else if (ts.isFunctionLike(node)) visitFunction(node);
 		else if (ts.isClassLike(node)) visitClass(node);
 		else if (ts.isObjectLiteralExpression(node)) {

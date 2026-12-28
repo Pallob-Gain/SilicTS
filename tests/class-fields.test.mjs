@@ -123,7 +123,7 @@ test('a reference field is loaded before a loop that cannot write it', () => {
 	assert.equal(loads(build('ring.data[i % 8] = i; other.spare = ring.spare;')), 1);
 	// Another object of this class can be the same one.
 	assert(loads(build('all += ring.data[i % 8]; other.data = ring.spare;')) > 0);
-	assert(loads(build('all += ring.data[i % 8]; if (i === 2) console.log(all);')) > 0);
+	assert.equal(loads(build('all += ring.data[i % 8]; if (i === 2) console.log(all);')), 0);
 });
 
 test('a converted read keeps the fixed slots of a class', () => {

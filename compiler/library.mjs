@@ -23,6 +23,7 @@ import { emitNumberCallback, listCounter } from './number-map.mjs';
 import { emitArrayCallback } from './array-callbacks.mjs';
 import { lowerChain } from './optional-chains.mjs';
 import { optionalRead } from './optional-types.mjs';
+import { markField, markVariable } from './present-values.mjs';
 
 export const VALUE = Object.freeze({ OBJECT: 0, GET: 1, SET: 2, HAS: 3, KEYS: 4,
 	ARRAY: 5, PUSH: 6, POP: 7, SHIFT: 8, UNSHIFT: 9, SLICE: 10, SPLICE: 11,
@@ -359,6 +360,7 @@ export class LibraryLanguage {
 			get: () => {
 				const result = fn.register(node);
 				fn.emit(OP.FIELD_GET, result, object, descriptor, node);
+				markField(this.compiler, fn, node);
 				return result;
 			},
 			set: value => fn.emit(OP.FIELD_SET, value, object, descriptor, node),
@@ -861,7 +863,7 @@ export class LibraryLanguage {
 			const existing=fn.local(name), captured=this.compiler.asyncLanguage.captured.has(this.compiler.parameterSymbol(name)??this.compiler.checker.getSymbolAtLocation(name));
             if(existing?.patternPrebound){fn.emit(existing.cell?OP.CELL_SET:OP.MOVE,existing.register,value);existing.patternPrebound=false;return;}
 			if(existing?.cell) { fn.emit(OP.CELL_SET,existing.register,value); return; }
-			const register=fn.register(node); fn.emit(captured?OP.CELL:OP.MOVE,register,value);
+			const register=fn.register(node); fn.emit(captured?OP.CELL:OP.MOVE,register,value);markVariable(this.compiler,fn,name);
 			fn.bind(name,{register,cell:captured,mutable:!constant}); return;
 		}
 		if(!ts.isObjectBindingPattern(name)&&!ts.isArrayBindingPattern(name)) fn.fail(name,'Unsupported binding pattern');

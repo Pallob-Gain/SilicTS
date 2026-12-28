@@ -66,6 +66,7 @@ import { fixedStorage } from './numeric-bytecode.mjs';
 import { MACHINE_PACKAGE_VERSION } from './numeric-bytecode.mjs';
 import { validateSoundTypes } from './sound.mjs';
 import { awaitedOperand } from './sound-types.mjs';
+import { markField, markVariable } from './present-values.mjs';
 
 // Control never continues after these operations.
 const ENDS = new Set([OP.RETURN, OP.THROW, OP.JUMP, OP.PANIC]);
@@ -2111,6 +2112,7 @@ class FunctionCompiler {
 			this.compiler.libraryLanguage.use(this, node);
 			const result = this.register(node);
 			this.emit(OP.FIELD_GET, result, object, (field.kind << 16) | this.compiler.constant(field.key, node), node);
+			markField(this.compiler, this, slot.site);
 			return result;
 		}
 		return this.compiler.classes.windowOp(this, VALUE.GET, [object, { constant: slot.key }], node);
@@ -2421,6 +2423,7 @@ class FunctionCompiler {
 		const value = this.expression(declaration.initializer, kind), local = this.local(declaration.name);
 		if (local?.cell) { this.emit(OP.CELL_SET, local.register, value); return; }
 		const register = this.register(declaration); this.emit(OP.MOVE, register, value);
+		markVariable(this.compiler, this, declaration.name);
 		const binding = { register, mutable: !constant };
 		this.bind(declaration.name, binding);
 		if (!this.fixedRegisters && this.compiler.localClassTags?.has(declaration))
