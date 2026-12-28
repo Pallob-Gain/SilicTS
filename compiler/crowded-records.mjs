@@ -63,6 +63,8 @@ export function recordsInRegisters(compiler, fn) {
 const TRIALS = 8, LIMIT = 10;
 
 const known = keys => [...keys].sort().join('\n');
+/** Whether an attempt only gives up the expanded calls of a function. */
+const isExpansion = trial => trial.length === 1 && trial[0][0].startsWith('expansions ');
 
 /**
  * Finds what a program must give up so that every function fits its registers.
@@ -70,8 +72,10 @@ const known = keys => [...keys].sort().join('\n');
  * closure, functions that share the code of each `finally` block and records
  * that stay on the heap for the next attempt. A choice remains only if the
  * function then needs fewer registers, because the construction of a record
- * on the heap also needs some. The last attempt gives up everything. That is
- * the ordinary form of the function.
+ * on the heap also needs some. Expanded calls are the first choice and never
+ * come back, so the attempts that follow are those of a program without them.
+ * The last attempt gives up everything. That is the ordinary form of the
+ * function.
  */
 export class Crowding {
 	refused = new Set();
@@ -86,7 +90,7 @@ export class Crowding {
 		const reports = new Map(crowded?.map(report => [report.key, report]));
 		for (const [key, state] of crowded ? states : []) {
 			const report = reports.get(key), excess = report?.excess ?? 0;
-			if (excess < state.excess || !state.trial.length) {
+			if (excess < state.excess || !state.trial.length || isExpansion(state.trial)) {
 				state.kept.push(...state.trial.flat());
 				Object.assign(state, { excess, error: report?.error, trial: [] });
 			}
@@ -128,7 +132,7 @@ export class Crowding {
 		while (!fresh(trial) && state.trials < TRIALS) {
 			trial = offers.filter(({ key, size }) => !size && !tried.has(key) && !kept.has(key)).map(({ key }) => [key]);
 			// A call costs less than what the other choices give up.
-			const expansions = trial.filter(([key]) => key.startsWith('expansions '));
+			const expansions = trial.filter(group => isExpansion([group]));
 			if (expansions.length) trial = expansions;
 			if (!trial.length) trial = leastUseful(offers, tried, kept, state.excess);
 			if (!trial.length) break;
@@ -140,7 +144,7 @@ export class Crowding {
 			if (!fresh(trial) || state.trials >= LIMIT) return false;
 		}
 		seen.add(known([...kept, ...trial.flat()]));
-		state.trials++;
+		if (!isExpansion(trial)) state.trials++;
 		state.trial = trial;
 		return true;
 	}

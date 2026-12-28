@@ -167,14 +167,26 @@ function intervals(code, registers, handlerAt) {
 	return { first, last };
 }
 
-/** How many registers of the code hold a value at the same time. The allocation needs about as many slots. */
-export function registerPeak(code, registers, handlers) {
+/**
+ * How many registers of the code hold a value at the same time, and how many
+ * slots the allocation needs at least. Values of different types never share a
+ * slot, so each type needs as many as it has values at one time.
+ */
+export function registerPeak(code, registers, handlers, types) {
 	const { first, last } = intervals(code, registers, handlerTable(handlers, code.length));
-	const change = new Int32Array(code.length + 1);
-	for (let register = 0; register < registers; register++) if (first[register] >= 0) { change[first[register]]++; change[last[register] + 1]--; }
-	let peak = 0, held = 0;
-	for (const step of change) peak = Math.max(peak, held += step);
-	return peak;
+	const changes = new Map(), all = new Int32Array(code.length + 1);
+	for (let register = 0; register < registers; register++) {
+		if (first[register] < 0) continue;
+		const type = types[register];
+		if (!changes.has(type)) changes.set(type, new Int32Array(code.length + 1));
+		for (const change of [all, changes.get(type)]) { change[first[register]]++; change[last[register] + 1]--; }
+	}
+	const most = change => {
+		let peak = 0, held = 0;
+		for (const step of change) peak = Math.max(peak, held += step);
+		return peak;
+	};
+	return { values: most(all), slots: [...changes.values()].reduce((sum, change) => sum + most(change), 0) };
 }
 
 function information(compiler) {
