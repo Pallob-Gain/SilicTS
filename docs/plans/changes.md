@@ -1571,6 +1571,31 @@ also on a path that does not reach it. A method whose result has no proven type 
 called, not expanded. Containers that pass through `Promise.all` or `.then` keep the
 general form.
 
+### Limits of expanded calls and results of threads (2026-12-28)
+
+- Calls that run in place could make a function longer than the package allows
+  (65,536 instructions). The compiler now stops before that. A function that is still too
+  long, or that needs too many registers, compiles again with calls, once for the whole
+  program and not step by step. The rule for registers counts each type on its own.
+- `fuseStringJoins` and the pass that drops the checks of expanded arguments removed a
+  conversion or check that gave a value its type in another function. The program then
+  stopped at the load. Both passes now keep it (`sharedTypes` in `compiler/string-joins.mjs`).
+- The check of what a thread captures did not look through `import * as name`, at the
+  defaults of parameters, at the constructor of a class behind such a name or at the body of
+  a function with overloads. It now refuses mutable module variables there as well.
+- A number exactly between two shortest texts takes the even last digit, as in Node.
+  A comparison of 3,743,568 `f64` values with Node and of 2,304,432 `f32` values with an
+  exact reference found no difference.
+- A recursive call may come before a captured variable of the same function. The call has
+  variables of its own.
+- `await Thread.spawn(() => size(1) + size(2)).join()` stopped the program. The thread
+  delivered an `f64`, because TypeScript shows `number`, and the reader expected the `i32` of
+  the sum. The thread now delivers the `i32`, as with a written result type. A list, a
+  variable or a choice can hold such threads with different number types. Then the check runs
+  a second time and they deliver an `f64` (`exactThreads`). A 64-bit integer never does.
+- `list.map(() => Thread.spawn(...).join())` was an error for a text or a number type such
+  as `i32`.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and
