@@ -28,6 +28,7 @@ import { holdLoopFields } from './loop-fields.mjs';
 import { insertPolls } from './polls.mjs';
 import { fuseStringJoins } from './string-joins.mjs';
 import { foldRecordCopies, forwardOperands } from './scalar-copies.mjs';
+import { aimResults } from './aimed-results.mjs';
 import { argumentSources, checkCopies, shareArgumentWindows } from './collection-keys.mjs';
 import { cellView } from './cells.mjs';
 import { checkOperands } from './checked-operands.mjs';
@@ -1197,6 +1198,7 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 				}
 			}
 			const before = fn.instructions;
+			aimResults(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id]);
 			foldRecordCopies(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id], reads);
 			forwardOperands(compiler, fn, proof.registers[fn.id], info, boundaries[fn.id], reads, rename);
 			simplifyLeaf(fn, compiler, info);

@@ -81,10 +81,10 @@ test('loop sums stay numeric after proving direct parameters and call results be
 		assert.ok(!body(name).some(i => i.op === OP.BOX));
 		assert.ok(body(name).some(i => i.op === OP.POLL));
 	}
-	// The mixed join must remain dynamic. Keep the original string BOX,
-	// without adding a second one for the newly proven call result.
+	// The mixed join must remain dynamic. The text and the result of the call
+	// go straight into it, so neither needs a BOX.
 	assert.equal(result('mixed'), REP.DYN);
-	assert.equal(body('mixed').filter(i => i.op === OP.BOX).length, 1);
+	assert.equal(body('mixed').filter(i => i.op === OP.BOX).length, 0);
 });
 
 test('closure producers prove only the immutable scalar prefix, independently of argument types', () => {

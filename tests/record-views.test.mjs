@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { compareTyped } from './typed-executors.mjs';
 
 const views = ir => (ir.match(/call ptr @uvm_aot_record_view\(/g) ?? []).length;
+// A list read can check the layout of its record and open the view itself.
+const opened = ir => (ir.match(/call i32 @uvm_aot_seq_get_open\(ptr %ctx, i32 \d+, i32 \d+, i32 %\w+, i32 [1-9]/g) ?? []).length;
 const checkedStores = ir => (ir.match(/call i32 @uvm_aot_field_set\(/g) ?? []).length;
 const direct = ir => (ir.match(/^view_fast_\d+:/gm) ?? []).length;
 
@@ -43,7 +45,7 @@ run(4);
 		'1064883 4611686022722145197 -0.375 18446744073709551613 true -0.75 -3',
 	], ir => {
 		assert.ok(direct(ir) >= 9, 'read the fields directly');
-		assert.equal(views(ir), 2, 'check each layout once per iteration');
+		assert.equal(views(ir) + opened(ir), 2, 'check each layout once per iteration');
 		assert.match(ir, /%view_value_\d+ = load i64, ptr %view_field_\d+, align 4/);
 		assert.match(ir, /%view_value_\d+ = load i8, ptr %view_field_\d+, align 1/);
 	});
@@ -240,8 +242,8 @@ test('a suspended function stores a view read into a record with a string', { ti
 	await compareTyped(t, `
 class Point { x: int; constructor(x: int) { this.x = x; } }
 class Last { name: string; at: int; constructor(name: string) { this.name = name; this.at = -1; } }
+const kept = [new Last('last')];
 async function run(count: int): Promise<void> {
-	const kept = [new Last('last')];
 	const last = kept[0];
 	const list: Point[] = [];
 	for (let i = 0; i < count; i++) list.push(new Point(i + 40));

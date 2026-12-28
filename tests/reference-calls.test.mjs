@@ -533,7 +533,7 @@ test('a later selector can retry only before the first call and preserves earlie
 	});
 });
 
-test('borrowed named returns skip the local copies on success and keep real continuation effects', async t => {
+test('borrowed named returns need no local copy and keep real continuation effects', async t => {
 	await compareTyped(t, { expandCalls: false, source: `
 		function choose(a:string,b:string) { return b; }
 		function named(a:string,b:string) { const out = choose(b,a); return out; }
@@ -546,7 +546,7 @@ test('borrowed named returns skip the local copies on success and keep real cont
 	` }, ['read','first read'], ir => {
 		assert.equal(ir.match(/%terminal_status = call i32 @uvm_aot_forward_ref/g)?.length, 1);
 		const success = ir.match(/terminal_done:\r?\n  store i32 (\d+), ptr %pending[^]*?%joined_return = call i32 @uvm_aot_return_counted\(ptr %ctx, i32 %terminal_owner, i32 (\d+)\)/);
-		assert.equal(+success[2] - +success[1], 2, 'one copy and return count only after success');
+		assert.equal(+success[2] - +success[1], 1, 'the call names its result, and the return counts only after success');
 		assert.match(ir, /br i1 %terminal_retry, label %ref_cold_0, label %terminal_done/);
 	});
 });
