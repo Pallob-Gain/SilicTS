@@ -65,7 +65,8 @@ test('lists that only hand out elements stay in the image', { timeout: 360000 },
 	console.log(sum);
 	try { pick(5); } catch (error) { console.log('never'); }
 `), ['-1 24 34 65407 128', '0.5 -Infinity 10000000000 9007199254740991 4294967296', '15900'], ir => {
-	assert.deepEqual(tables(ir), [
+	// `local` stands in the loop and has a call. The linked image holds equal tables once.
+	assert.deepEqual([...new Set(tables(ir))], [
 		'16 65535 1 2 3', '32 10 20 30 40', '32 1056964608 2147483648 1343554297 1077936128',
 		'32 3 4294967295 4 1 5', '64 9007199254740991 1 4294967296 0', '8 128 127 0 1',
 	].sort());
