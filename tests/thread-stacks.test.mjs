@@ -1,39 +1,57 @@
 // SilicTS target stack metadata and automatic allocation checks. No project license selected.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { elfStackFrames, archiveStackFrames, firmwareThreadStacks, firmwareThreadStackHeader } from '../tools/firmware-thread-stacks.mjs';
 import { firmwareFeatures, firmwareComponents, validateFirmwareFeatures } from '../tools/firmware-features.mjs';
 
+// [name, frame, section, offset]: the frame record of a function with a section
+// names that section and the offset, like the records of LLVM. Any other record
+// names the function. A function without a frame has no record.
 function elf(functions) {
+	const placed = [...new Set(functions.map(([, , section]) => section).filter(Boolean))];
+	const sections = ['', '.strtab', '.symtab', '.stack_sizes', '.rela.stack_sizes', ...placed];
 	// A leading NUL and each subsequent string's NUL belong to the table.
-	const offsets = new Map(); let stringBytes = Buffer.from([0]);
-	for (const name of ['.strtab', '.symtab', '.stack_sizes', '.rela.stack_sizes', ...functions.map(([name]) => name)]) {
+	const offsets = new Map([['', 0]]); let stringBytes = Buffer.from([0]);
+	for (const name of [...sections, ...functions.map(([name]) => name)]) {
+		if (offsets.has(name)) continue;
 		offsets.set(name, stringBytes.length); stringBytes = Buffer.concat([stringBytes, Buffer.from(name + '\0')]);
 	}
-	const symbols = Buffer.alloc((functions.length + 1) * 16), sizes = [], relocationRecords = [];
-	for (const [index, [name, frame]] of functions.entries()) {
-		symbols.writeUInt32LE(offsets.get(name), (index + 1) * 16); symbols[(index + 1) * 16 + 12] = 0x12;
-		// A function without a frame size is defined in some section.
-		if (frame === undefined) { symbols.writeUInt16LE(1, (index + 1) * 16 + 14); continue; }
-		const record = Buffer.alloc(12); record.writeUInt32LE(sizes.length, 0); record.writeUInt32LE(((index + 1) << 8) | 1, 4); relocationRecords.push(record);
+	const sectionIndex = section => placed.indexOf(section) + 5;
+	const table = [{}, ...functions.map(([name, frame, section, offset = 0]) => ({ name, type: 0x12, value: offset, section: section ? sectionIndex(section) : Number(frame === undefined) })),
+		...placed.map(section => ({ type: 3, section: sectionIndex(section) }))];
+	const symbols = Buffer.concat(table.map(({ name = '', type = 0, value = 0, section = 0 }) => {
+		const record = Buffer.alloc(16);
+		record.writeUInt32LE(offsets.get(name), 0); record.writeUInt32LE(value, 4); record[12] = type; record.writeUInt16LE(section, 14);
+		return record;
+	}));
+	const sizes = [], relocationRecords = [], recorded = new Set();
+	for (const [index, [, frame, section, offset = 0]] of functions.entries()) {
+		// Two functions with one body have one record.
+		if (frame === undefined || section && recorded.has(`${section}+${offset}`)) continue;
+		recorded.add(`${section}+${offset}`);
+		const record = Buffer.alloc(12), symbol = section ? 1 + functions.length + placed.indexOf(section) : index + 1;
+		record.writeUInt32LE(sizes.length, 0); record.writeUInt32LE((symbol << 8) | 1, 4); record.writeUInt32LE(section ? offset : 0, 8); relocationRecords.push(record);
 		sizes.push(0, 0, 0, 0); let value = frame;
 		do { const byte = value & 127; value = Math.floor(value / 128); sizes.push(byte | (value ? 128 : 0)); } while (value);
 	}
-	const parts = [Buffer.alloc(0), stringBytes, symbols, Buffer.from(sizes), Buffer.concat(relocationRecords)];
+	const parts = [Buffer.alloc(0), stringBytes, symbols, Buffer.from(sizes), Buffer.concat(relocationRecords), ...placed.map(() => Buffer.alloc(0))];
 	const header = Buffer.alloc(52); header.writeUInt32LE(0x464c457f); header[4] = 1; header[5] = 1; header[6] = 1;
 	header.writeUInt16LE(1, 16); header.writeUInt16LE(94, 18); header.writeUInt32LE(1, 20);
-	const sectionTable = Buffer.alloc(5 * 40); let cursor = 52;
+	const sectionTable = Buffer.alloc(sections.length * 40); let cursor = 52;
 	for (let index = 1; index < parts.length; index++) {
 		const base = index * 40;
-		sectionTable.writeUInt32LE(offsets.get(['', '.strtab', '.symtab', '.stack_sizes', '.rela.stack_sizes'][index]), base);
-		sectionTable.writeUInt32LE([0, 3, 2, 1, 4][index], base + 4);
+		sectionTable.writeUInt32LE(offsets.get(sections[index]), base);
+		sectionTable.writeUInt32LE([0, 3, 2, 1, 4][index] ?? 1, base + 4);
 		sectionTable.writeUInt32LE(cursor, base + 16); sectionTable.writeUInt32LE(parts[index].length, base + 20);
 		sectionTable.writeUInt32LE(index === 2 ? 1 : index === 4 ? 2 : 0, base + 24);
 		sectionTable.writeUInt32LE(index === 4 ? 3 : 0, base + 28);
 		sectionTable.writeUInt32LE(index === 2 ? 16 : index === 4 ? 12 : 0, base + 36);
 		cursor += parts[index].length;
 	}
-	header.writeUInt32LE(cursor, 32); header.writeUInt16LE(52, 40); header.writeUInt16LE(40, 46); header.writeUInt16LE(5, 48); header.writeUInt16LE(1, 50);
+	header.writeUInt32LE(cursor, 32); header.writeUInt16LE(52, 40); header.writeUInt16LE(40, 46); header.writeUInt16LE(sections.length, 48); header.writeUInt16LE(1, 50);
 	return Buffer.concat([header, ...parts, sectionTable]);
 }
 function archive(object) {
@@ -281,6 +299,80 @@ test('optimized ELF frame records resolve function relocations and static archiv
 	const bad = Buffer.from(input); bad[5] = 2;
 	assert.throws(() => elfStackFrames(bad), /little-endian/);
 	assert.throws(() => archiveStackFrames(archive(input).subarray(0, 20)), /archive header/);
+});
+
+test('a frame record finds its function in any section', () => {
+	const frames = elfStackFrames(elf([
+		['uvm_aot_fn_0', 32, '.text.uvm_aot_fn_0'], ['uvm_aot_fn_1_body', 208, '.text.unlikely.uvm_aot_fn_1_body'],
+		['first', 48, '.text'], ['second', 64, '.text', 24], ['uvm_aot_await', 80, '.uvm_async_hot.await'],
+		['equal', 96, '.text..Lanon.1'], ['same', 96, '.text..Lanon.1'], ['placed_by_name', 112],
+	]));
+	assert.deepEqual(Object.fromEntries(frames), { uvm_aot_fn_0: 32, uvm_aot_fn_1_body: 208, first: 48, second: 64, uvm_aot_await: 80, equal: 96, same: 96, placed_by_name: 112 });
+	assert.throws(() => elfStackFrames(elf([['uvm_aot_fn_0', 32, '.text'], ['uvm_aot_fn_1', undefined, '.text', 24]])), /Missing target stack frame for uvm_aot_fn_1/);
+
+	// Every path of this body ends in a panic, so LLVM treats it as cold.
+	const llvm = `define i32 @uvm_aot_fn_0(ptr %ctx) {
+ %a = call i32 @uvm_aot_fn_1_body(ptr %ctx, ptr %position)
+ ret i32 %a
+}
+define internal i32 @uvm_aot_fn_1_body(ptr %ctx, ptr %position) {
+ %s = call double @uvm_aot_scale_slow_mul(double 0.0, double 2.0)
+ ret i32 0
+}
+`;
+	const cold = name => ['.text.uvm_', '.text.unlikely.uvm_', '.text.hot.uvm_', '.elsewhere.uvm_'].map(prefix => [name, prefix + name.slice(4)]);
+	for (const [index, [body, section]] of cold('uvm_aot_fn_1_body').entries()) {
+		const [scale, where] = cold('uvm_aot_scale_slow_mul')[index];
+		const result = plan([['uvm_aot_fn_0', 32, '.text.uvm_aot_fn_0'], [body, 208, section], [scale, 48, where]], llvm);
+		assert.equal(result.maximumPathBytes, 32 + 208 + 48, section);
+		assert.equal(result.scalarPathBytes, 48, where);
+	}
+	// The runtime chooses the sections of its await path. Its cold functions and
+	// those that share one body with others do not have sections of their name.
+	const runtime = [['uvm_aot_await', 48, '.uvm_async_hot.await'], ['uvm_aot_invoke', 304, '.text.another_function'], ['another_function', 304, '.text.another_function'],
+		['uvm_aot_alloc_scalar', 64, '.text.unlikely.uvm_aot_alloc_scalar'], [...machine('alloc_scalar', 112), '.text.unlikely.' + machine('alloc_scalar')[0]], [...machine('assign', 96), '.text..Lanon.7']];
+	const calls = 'define i32 @uvm_aot_fn_0(ptr %ctx) {\n %p = call ptr @uvm_aot_alloc_scalar(ptr %ctx, i32 4, i32 0)\n %a = call i32 @uvm_aot_await(ptr %ctx)\n %b = call i32 @uvm_aot_invoke(ptr %ctx)\n ret i32 0\n}\n';
+	const measure = frames => firmwareThreadStacks({ llvm: calls, object: elf([['uvm_aot_fn_0', 32]]), runtimeArchive: archive(elf(frames)) });
+	const result = measure(runtime);
+	assert.deepEqual(result.callPaths, { alloc_scalar: 64 + 112 + 96, await: 48, callback: 0 });
+	assert.equal(result.abiFrame, 304);
+	assert.deepEqual(result, measure(runtime.map(([name, bytes]) => [name, bytes])));
+});
+
+const espClang = process.env.UVM_ESP_CLANG || resolve('.cache/llvm/esp/esp-clang/bin/clang' + (process.platform === 'win32' ? '.exe' : ''));
+test('the frames of an Xtensa object belong to its functions', {
+	skip: !existsSync(espClang) && process.env.UVM_REQUIRE_ESP_CLANG !== '1' && 'Xtensa clang is not installed',
+}, t => {
+	mkdirSync(resolve('out'), { recursive: true });
+	const directory = mkdtempSync(resolve('out', 'thread-stacks-')), ir = join(directory, 'app.ll'), object = join(directory, 'app.o');
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const llvm = `declare i32 @uvm_aot_panic(ptr, i32, i32, i32) cold
+define internal i32 @uvm_aot_fn_1_body(ptr %ctx, ptr %position) noinline {
+ %values = alloca [40 x i32]
+ %status = call i32 @uvm_aot_panic(ptr %values, i32 0, i32 0, i32 0) cold
+ ret i32 %status
+}
+define i32 @uvm_aot_fn_0(ptr %ctx) {
+ %given = icmp eq ptr %ctx, null
+ br i1 %given, label %call, label %done
+call:
+ %status = call i32 @uvm_aot_fn_1_body(ptr %ctx, ptr %ctx)
+ ret i32 %status
+done:
+ ret i32 0
+}
+`;
+	writeFileSync(ir, llvm);
+	for (const sections of ['-ffunction-sections', '-fno-function-sections']) {
+		const result = spawnSync(espClang, ['--target=xtensa-esp-elf', '-mcpu=esp32s3', '-O2', '-Wno-override-module', sections, '-fstack-size-section', '-c', ir, '-o', object], { encoding: 'utf8', windowsHide: true });
+		assert.equal(result.status, 0, result.stderr || String(result.error));
+		const input = readFileSync(object), frames = elfStackFrames(input);
+		assert.ok(input.includes('.text.unlikely.'), 'LLVM treats the body as cold');
+		assert.deepEqual([...frames.keys()].sort(), ['uvm_aot_fn_0', 'uvm_aot_fn_1_body']);
+		assert.ok(frames.get('uvm_aot_fn_1_body') >= 160 && frames.get('uvm_aot_fn_0') < 160);
+		const stack = firmwareThreadStacks({ llvm, object: input, runtimeArchive: archive(elf([['runtime_fixture', 384]])) });
+		assert.equal(stack.maximumPathBytes, frames.get('uvm_aot_fn_0') + frames.get('uvm_aot_fn_1_body'));
+	}
 });
 
 test('automatic stack allocation covers bounded recursion and deferred indirect calls', () => {

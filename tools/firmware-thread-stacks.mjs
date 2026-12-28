@@ -53,15 +53,37 @@ export function elfStackFrames(input) {
 	};
 	const names = sectionData(sections[namesIndex]);
 	for (const section of sections) section.name = stringAt(names, section.nameOffset);
-	const symbol = (tableIndex, index) => {
-		const tableSection = sections[tableIndex];
-		if (tableSection?.type !== 2 || tableSection.stride !== 16 || tableSection.size % 16 || index >= tableSection.size / 16) throw new Error('Invalid stack metadata symbol');
-		const record = range(sectionData(tableSection), index * 16, 16, 'symbol');
-		const symbolName = stringAt(sectionData(sections[tableSection.link]), record.readUInt32LE(0));
-		const sectionIndex = record.readUInt16LE(14);
-		if (symbolName) return symbolName;
-		if ((record[12] & 15) === 3 && sections[sectionIndex]) return sections[sectionIndex].name.replace(/^\.text\./, '');
-		throw new Error('Stack metadata has no function identity');
+	const tables = new Map();
+	const symbolTable = index => {
+		if (tables.has(index)) return tables.get(index);
+		const section = sections[index];
+		if (section?.type !== 2 || section.stride !== 16 || section.size % 16) throw new Error('Invalid stack metadata symbol');
+		const data = sectionData(section), strings = sectionData(sections[section.link]), functions = new Map();
+		const symbols = Array.from({ length: section.size / 16 }, (_, at) => {
+			const record = range(data, at * 16, 16, 'symbol');
+			return { name: stringAt(strings, record.readUInt32LE(0)), value: record.readUInt32LE(4), type: record[12] & 15, section: record.readUInt16LE(14) };
+		});
+		for (const { name, value, type, section } of symbols) {
+			if (type !== 2 || !section || !name) continue;
+			const place = `${section}:${value}`;
+			functions.set(place, [...(functions.get(place) ?? []), name]);
+		}
+		tables.set(index, { symbols, functions });
+		return tables.get(index);
+	};
+	// LLVM names the section and the offset of a function, not the function. The
+	// name of a section can differ: a cold function gets `.text.unlikely.NAME`,
+	// and the source can choose any other name. Several functions with the same
+	// code share one place.
+	const functionNames = (tableIndex, index, offset) => {
+		const { symbols, functions } = symbolTable(tableIndex), symbol = symbols[index];
+		if (!symbol) throw new Error('Invalid stack metadata symbol');
+		const names = functions.get(`${symbol.section}:${symbol.value + offset}`);
+		if (names) return names;
+		if (symbol.name) return [symbol.name];
+		if (symbol.type !== 3 || !sections[symbol.section]) throw new Error('Stack metadata has no function identity');
+		// A private function has no symbol. Its frame still counts as one of the module.
+		return [sections[symbol.section].name];
 	};
 	const result = new Map();
 	for (const stack of sections.filter(section => section.name === '.stack_sizes')) {
@@ -73,29 +95,26 @@ export function elfStackFrames(input) {
 			for (let offset = 0; offset < data.length; offset += stride) {
 				const at = data.readUInt32LE(offset), info = data.readUInt32LE(offset + 4);
 				if ((info & 255) !== 1 || relocations.has(at)) throw new Error('Unsupported stack metadata relocation');
-				relocations.set(at, symbol(relocation.link, info >>> 8));
+				const addend = relocation.type === 4 ? data.readUInt32LE(offset + 8) : range(sectionData(stack), at, 4, 'function address').readUInt32LE(0);
+				relocations.set(at, functionNames(relocation.link, info >>> 8, addend));
 			}
 		}
 		const data = sectionData(stack);
 		for (let offset = 0; offset < data.length;) {
-			const name = relocations.get(offset);
-			if (!name) throw new Error('Stack metadata is missing a function relocation');
+			const names = relocations.get(offset);
+			if (!names) throw new Error('Stack metadata is missing a function relocation');
 			range(data, offset, 4, 'function address');
 			const decoded = uleb(data, offset + 4);
-			if (decoded.value > MAX_STACK_BYTES) throw new Error(`Native frame is too large for an application thread: ${name}`);
-			result.set(name, Math.max(result.get(name) ?? 0, decoded.value));
+			if (decoded.value > MAX_STACK_BYTES) throw new Error(`Native frame is too large for an application thread: ${names[0]}`);
+			for (const name of names) result.set(name, Math.max(result.get(name) ?? 0, decoded.value));
 			offset = decoded.offset;
 		}
 	}
 	// LLVM records no size for a frame that grows at run time. A missing size
 	// must not look like a function that was inlined into its callers.
 	for (const table of sections.filter(section => section.type === 2)) {
-		for (let index = 1; index < table.size / 16; index++) {
-			const record = range(sectionData(table), index * 16, 16, 'symbol');
-			if ((record[12] & 15) !== 2 || !record.readUInt16LE(14)) continue;
-			const name = symbol(table.index, index);
+		for (const name of [...symbolTable(table.index).functions.values()].flat())
 			if (generated.test(name) && !result.has(name)) throw new Error(`Missing target stack frame for ${name}`);
-		}
 	}
 	return result;
 }

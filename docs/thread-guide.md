@@ -302,9 +302,11 @@ reach every function with an entry. Separately emitted fast/strict
 implementations, including guard fallback, count for the same call as their
 entry. Inlined functions are already included in their caller's target frame;
 their logical call edges still participate in the bounded path calculation. If
-LLVM makes several copies of a function, the largest frame counts. The build
-stops if a surviving function has no frame size or if a function reference is
-not a call that the analysis knows.
+LLVM makes several copies of a function, the largest frame counts. The planner
+finds the function of a frame by its symbol, because a cold function or one with
+a chosen section does not have a section of its own name. The build stops if a
+surviving function has no frame size or if a function reference is not a call
+that the analysis knows.
 
 The `callPaths` entries report the largest temporary stack costs in bytes
 for argument setup, projected reads, return, callback setup and release.

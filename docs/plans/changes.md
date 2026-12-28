@@ -1590,12 +1590,22 @@ level of the call.
   symbol, or a use of a generated function that is not a call.
 - `callPaths` includes `grow` below `enter_window` and `admit_strings` below
   `checked_roots`. Both are functions of their own since the direct calls.
+- LLVM names the section of a frame and not its function. The planner took the name
+  of the section for that of the function, so it lost every function that LLVM treats
+  as cold (`.text.unlikely.uvm_aot_scale_slow_mul`), the await path of the runtime
+  (`.uvm_async_hot.await`) and all but one of the functions that share one body. In
+  the runtime archive these were 3,133 of 10,419 names. A cold body of the application
+  stopped the build. The planner now asks the symbol table. The await path of the
+  Thread example costs 1,024 B instead of 848 B. Each level of a callback costs 64 B
+  more, because the name of an iterator inside of `perform` now counts for `perform`
+  as well.
 
 **Figures.** Bytes per thread with frames of the Xtensa compiler and an older runtime
-archive, before and after: Thread example 101,888 and 101,888, the program of
-`tests/threads-aot.test.mjs` 107,264 and 107,264, a worker with recursive direct calls
-97,792 and 97,792. In each of them the longest path is a chain of callbacks through
-entries, which costs the same as before.
+archive, before and after: Thread example 101,888 and 104,192, the program of
+`tests/threads-aot.test.mjs` 107,264 and 109,568, a worker with recursive direct calls
+97,792 and 100,096. The difference comes from the frames of the runtime that were
+missing. In each of them the longest path is a chain of callbacks through entries,
+which costs the same as before the direct calls.
 
 **Open.** That chain counts startup as a possible callback, although a worker has no
 startup function and the loader accepts no call of it. Without it the third program
