@@ -102,12 +102,13 @@ export function compileSourceArtifact(source, options) {
 	// registers. When a function no longer fits its frame, compile again
 	// without some of them.
 	const crowding = new Crowding(), closedCalls = new Set();
-	for (let copyCleanups = true, dropHandlers = true;;) {
-		try { return compileProgram(source, { ...options, copyCleanups, dropHandlers }, crowding.refused, closedCalls); }
+	for (let copyCleanups = true, dropHandlers = true, expandCalls = options?.expandCalls ?? true;;) {
+		try { return compileProgram(source, { ...options, copyCleanups, dropHandlers, expandCalls }, crowding.refused, closedCalls); }
 		catch (error) {
 			if (error.closedCalls) continue;
 			if (error.copiedCleanups && copyCleanups) copyCleanups = false;
 			else if (error.droppedHandlers && dropHandlers) dropHandlers = false;
+			else if (error.expandedCalls && expandCalls) expandCalls = false;
 			else if (!crowding.retry(error)) throw crowding.error ?? error;
 		}
 	}
@@ -285,10 +286,10 @@ class Compiler {
 		const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
 		throw new Error(`${sourceFile.fileName}:${line + 1}:${character + 1}: ${message}`);
 	}
-	/** A limit is reached. The copies of `finally` blocks can be the reason. */
+	/** A limit is reached. The copies of `finally` blocks or the expanded calls can be the reason. */
 	full(node, message) {
 		try { this.fail(node, message); }
-		catch (error) { throw Object.assign(error, { copiedCleanups: this.copiedCleanups }); }
+		catch (error) { throw Object.assign(error, { copiedCleanups: this.copiedCleanups, expandedCalls: this.expandedCalls }); }
 	}
 	api(node) { return this.apiSymbols.get(this.checker.getSymbolAtLocation(node)); }
 	checkBindingCount(node) {
@@ -966,12 +967,14 @@ class BootstrapCompiler extends Compiler {
 		captureValues(this);
 		try {
 			// An expanded function can lose its last call.
-			if (this.expandCalls && inlineCalls(this)) pruneLoweredProgram(this);
+			if (this.expandCalls && inlineCalls(this)) { this.expandedCalls = true; pruneLoweredProgram(this); }
 			allocateRegisters(this);
 		} catch (error) {
 			// The proof found a width that the source rules did not. The only
-			// store of the right type can lie in a handler that is gone.
-			if (error.operand && this.droppedHandlers) throw Object.assign(error, { droppedHandlers: true });
+			// store of the right type can lie in a handler that is gone. An
+			// expanded call has no signature that could help the proof.
+			if (error.operand && (this.droppedHandlers || this.expandedCalls))
+				throw Object.assign(error, { droppedHandlers: this.droppedHandlers, expandedCalls: this.expandedCalls });
 			// Name the expression instead of the instruction.
 			const at = error.operand && this.sourceMap?.nearest(error.operand.id, error.operand.pc);
 			if (!at) throw error;

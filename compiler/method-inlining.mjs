@@ -13,6 +13,8 @@ const SMALL_LIMIT = 24, SMALL_GROWTH_LIMIT = 300;
 // The allocation can share registers. Then only those that hold a value at the same time count.
 const PEAK_LIMIT = 144;
 const HANDLER_LIMIT = 4096, NESTED_HANDLERS = 32;
+// A function can have 65,536 instructions and 65,535 virtual registers. The passes after this one add polls and checks.
+const CODE_LIMIT = 60000;
 // These operations belong to the activation they run in.
 const ACTIVATION = new Set([OP.AWAIT, OP.GENERATOR_START, OP.GENERATOR_YIELD]);
 
@@ -139,7 +141,7 @@ export function inlineCalls(compiler) {
 		const isNarrow = !shares || !!compiler.closedHelpers?.has(expansionKey(compiler, fn));
 		let peak;
 		const fits = target => fn.registers + originals[target].registers + 2 <= REGISTER_LIMIT ||
-			!isNarrow && (peak ??= registerPeak(fn.instructions, fn.registers, own)) + bodyPeak(target) + 2 <= PEAK_LIMIT;
+			!isNarrow && fn.registers + originals[target].registers <= CODE_LIMIT && (peak ??= registerPeak(fn.instructions, fn.registers, own)) + bodyPeak(target) + 2 <= PEAK_LIMIT;
 		// The functions an instruction came from. A body never enters itself.
 		let origin = fn.instructions.map(() => []);
 		for (;;) {
@@ -148,7 +150,7 @@ export function inlineCalls(compiler) {
 				target !== fn.id && (op === OP.CALL || awaitedOnce(fn.instructions, own, at)) && origin[at].length < DEPTH_LIMIT && !origin[at].includes(target) &&
 				(!originals[target].handlers.length || compiler.handlers.length + originals[target].handlers.length <= HANDLER_LIMIT &&
 					handled(own, at) + originals[target].handlers.length <= NESTED_HANDLERS) &&
-				fits(target));
+				fn.instructions.length + originals[target].code.length <= CODE_LIMIT && fits(target));
 			let pc = find((target, at) => inside[at] && growth + originals[target].code.length <= GROWTH_LIMIT);
 			const isLoop = pc >= 0;
 			if (!isLoop && isRepeated) pc = find((target, at) => !inside[at] && isSmall(target) && smallGrowth + originals[target].code.length <= SMALL_GROWTH_LIMIT);

@@ -38,8 +38,10 @@ function insertFunctionPolls(compiler, fn, handlers) {
 		if (op !== OP.JUMP) distance[pc + 1] = Math.max(distance[pc + 1], next);
 	}
 	if (!added) return;
-	if (code.length + added > 65536)
-		compiler.full(fn.sourceNode ?? compiler.sourceFile, 'Function exceeds 65536 instructions after inserting checkpoint polls');
+	if (code.length + added > 65536) {
+		const declaration = compiler.callableQueue?.find(entry => entry.fn === fn)?.declaration, name = compiler.constants?.[fn.name];
+		compiler.full(declaration ?? fn.sourceNode ?? compiler.sourceFile, `Function ${name ? `'${name}' ` : ''}exceeds 65536 instructions after inserting checkpoint polls`);
+	}
 
 	// Branches and handler boundaries point to the poll, if present. Metadata
 	// identifying an actual opcode points to the end of its span minus one.
