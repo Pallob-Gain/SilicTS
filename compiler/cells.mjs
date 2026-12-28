@@ -54,9 +54,10 @@ export function capturedCells(functions, arity, handlers, external) {
 	const loads = [], stores = [];
 	for (const [id, fn] of functions.entries()) {
 		const slots = of[id], load = new Set(), store = [];
-		for (const [op, a, b] of fn.instructions) {
+		for (const instruction of fn.instructions) {
+			const [op, a, b] = instruction;
 			if (op === OP.CELL_GET && slots[b] >= 0) load.add(slots[b]);
-			else if ((op === OP.CELL && b !== 65535 || op === OP.CELL_SET) && slots[a] >= 0) store.push([slots[a], b]);
+			else if ((op === OP.CELL && b !== 65535 || op === OP.CELL_SET) && slots[a] >= 0) store.push([slots[a], b, instruction]);
 		}
 		loads.push(load);
 		stores.push(store);
@@ -69,8 +70,9 @@ export function capturedCells(functions, arity, handlers, external) {
  * a class is the join of everything stored in its cells. This is a least fixed
  * point: a value computed from a variable is no evidence against the type of
  * the other values in it. A nullish variable stays opaque, like a state.
+ * `stored` names stores whose value counts as one kind (`checkResults`).
  */
-export function solveCells(functions, cells, unseen, analyze) {
+export function solveCells(functions, cells, unseen, analyze, stored) {
 	const registers = functions.map(() => undefined);
 	const kinds = new Uint16Array(cells?.count ?? 0).fill(unseen);
 	if (kinds.length) for (const final of [false, true]) {
@@ -81,8 +83,8 @@ export function solveCells(functions, cells, unseen, analyze) {
 			const changed = new Set();
 			for (const id of pending) {
 				const reps = registers[id] = analyze(id, { of: cells.of[id], kinds, final });
-				for (const [cell, value] of cells.stores[id]) {
-					const rep = reps[value] === REP.NULL || reps[value] === REP.UNDEFINED ? REP.DYN : reps[value];
+				for (const [cell, value, instruction] of cells.stores[id]) {
+					const rep = stored?.get(instruction) ?? (reps[value] === REP.NULL || reps[value] === REP.UNDEFINED ? REP.DYN : reps[value]);
 					if (rep === unseen || rep === kinds[cell] || kinds[cell] === REP.DYN) continue;
 					kinds[cell] = kinds[cell] === unseen ? rep : REP.DYN;
 					changed.add(cell);

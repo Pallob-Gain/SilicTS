@@ -30,7 +30,7 @@ import { fuseStringJoins } from './string-joins.mjs';
 import { foldRecordCopies, forwardOperands } from './scalar-copies.mjs';
 import { argumentSources, checkCopies, shareArgumentWindows } from './collection-keys.mjs';
 import { cellView } from './cells.mjs';
-import { checkOperands } from './checked-operands.mjs';
+import { checkOperands, checkResults } from './checked-operands.mjs';
 import { provenTypes } from './absent-operands.mjs';
 import { dropUnreadStarts } from './unread-starts.mjs';
 import { cleanupKey, expansionKey, functionKey, loadsKey, recordsInRegisters } from './crowded-records.mjs';
@@ -1069,7 +1069,7 @@ function protectKernelBudgets(functions, kernel) {
 		count(root, 1);
 		if (cost > KERNEL_INSTRUCTIONS) continue;
 		for (const [fn, checks] of extra) {
-			if (cost + checks > KERNEL_INSTRUCTIONS) fn.entryChecks = [];
+			if (cost + checks > KERNEL_INSTRUCTIONS && !fn.keepsInputs) fn.entryChecks = [];
 			else cost += checks;
 		}
 	}
@@ -1097,6 +1097,17 @@ function checkedBindings(compiler, info, parameters) {
 		}
 	}
 	return found;
+}
+
+/** The types of the parameters that each function checks at its start, unless the proof already knows them. */
+function checkedInputs(compiler, info) {
+	return compiler.functions.map(fn => {
+		if (!fn.scalarInputs?.length || fn.generator || info.kernel[fn.id]) return;
+		const required = requiredRegisters(fn.instructions, fn.registers, info.kernel), inputs = new Uint16Array(info.arity.get(fn.id) ?? 0);
+		// A check stops the program. A parameter that no number operation reads has none.
+		for (const { register, rep } of fn.scalarInputs) if (required[register]) inputs[register] = rep;
+		return inputs;
+	});
 }
 
 /**
@@ -1193,6 +1204,11 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 			proof = programTypes(compiler, { lowerOrdering });
 		};
 		if (lowerPrivateCompletions(compiler, proof, info)) reproof();
+		const inputs = checkedInputs(compiler, info);
+		if (checkResults(compiler, proof, info, inputs, boundaries)) {
+			for (const fn of compiler.functions) fn.keepsInputs = inputs[fn.id];
+			reproof();
+		}
 		if (checkAll(proof)) reproof();
 		let held = false;
 		const leaves = fieldWriters(compiler.functions);
@@ -1258,7 +1274,7 @@ export function allocateRegisters(compiler, { enabled = process.env.SILICTS_REGI
 					checked.add(source);
 				}
 				fn.entryChecks = fn.scalarInputs?.filter(({ register }) =>
-					required[register] && !checked.has(register) && info.parameters[fn.id][register] === REP.DYN);
+					(required[register] || fn.keepsInputs?.[register]) && !checked.has(register) && info.parameters[fn.id][register] === REP.DYN);
 				for (const { pc, op, value, rep } of fn.scalarReads ?? []) {
 					if (fn.instructions[pc] !== op || !required[value] && !keys?.[value] || info.machineReps[fn.id][value] !== REP.DYN) continue;
 					if (fn.instructions[pc + 1]?.[0] !== OP.UNBOX || fn.instructions[pc + 1][2] !== value)
