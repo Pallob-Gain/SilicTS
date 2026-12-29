@@ -36,7 +36,7 @@ const isScript = node => (node.flags & ts.NodeFlags.JavaScriptFile) !== 0;
  * is undefined if the layout has exactly the properties. `loose` gets the
  * fields of a literal that have a slot for any value but hold no reference.
  */
-export function literalRecords(compiler, sites, { fields, slots: patternReads, loose, layouts, orders, sealed, isTaken, checkField, reserve, keyOf, outer }) {
+export function literalRecords(compiler, sites, { fields, slots: patternReads, loose, layouts, orders, sealed, isTaken, checkField, checkSlot, reserve, keyOf, outer }) {
 	for (const site of sites) {
 		const { records, accesses = [] } = site;
 		if (!records || site.open || site.instances || site.literals || site.results || site.typed || isTaken(records, accesses) ||
@@ -95,7 +95,7 @@ export function literalRecords(compiler, sites, { fields, slots: patternReads, l
 		const taken = (site.patterns ?? []).flatMap(patternSlots);
 		if (!site.isMixed) for (const [slot, key] of taken) {
 			const kind = kinds.get(key);
-			if (kind && !missing.has(key) && (kind !== REFERENCE || isStable)) patternReads.set(slot, { key, kind, isMixed: isMixed(key, kind) });
+			if (kind && !missing.has(key) && (kind !== REFERENCE || isStable) && checkSlot(slot, kind)) patternReads.set(slot, { key, kind, isMixed: isMixed(key, kind) });
 		}
 		let count = 0;
 		for (const [key, found] of direct) for (const access of found) {

@@ -39,7 +39,7 @@ export function machineExpressions(validator, declarations, options) {
 	const { pointer = 32, builtins } = options;
 	const constant = createNumericConstantResolver(checker, { builtins });
 	const kinds = new Map(), conversions = new Map(), casts = new Map(), operations = new Map(), adapters = new Map();
-	const patternStores = new Map(), patternLiterals = new Set(), patternTargets = new Set();
+	const patternStores = new Map(), patternLiterals = new Set(), patternTargets = new Set(), assignedSlots = new Map();
 	const callbacks = new Set(), callbackReceivers = new Map(), scalarIntrinsics = new WeakSet(), inferredSets = new Map();
 	const appliedLists = new Set(), delegated = new Map(), indirectArguments = new Map(), scriptValues = new Set(), scriptUpdates = new Map();
 	const scriptCalls = new Map(), scriptCopies = new Map(), searches = new Set();
@@ -1739,6 +1739,7 @@ export function machineExpressions(validator, declarations, options) {
 			const to = ts.isShorthandPropertyAssignment(slot)
 				? binding(checker.getShorthandAssignmentValueSymbol(slot)?.valueDeclaration) ?? expression(leaf)
 				: setterWidth(leaf) ?? expression(leaf);
+			if (js(leaf) && !array) assignedSlots.set(slot, { member, to });
 			if (!to) {
 				// Another value is copied unchanged. The soundness checker still
 				// compares the storage of a container with that of its target.
@@ -5083,6 +5084,13 @@ export function machineExpressions(validator, declarations, options) {
 		const isShort = ts.isIdentifier(node) && ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node;
 		const source = !js(node) && ts.isIdentifier(node) && (isShort || ts.isExpressionNode(node) && isValueRead(node)) && isSharing() ? (isShort ? checker.getShorthandAssignmentValueSymbol(node.parent) : symbolOf(node))?.valueDeclaration : undefined;
 		if (source && (ts.isBindingElement(source) || ts.isVariableDeclaration(source) && ts.isForOfStatement(source.parent.parent))) accept(node, typeAt(node), kinds.get(node));
+		// The m of a script pattern gets its f64 here. A record, a list and a result take it as it is.
+		if (js(node) && ts.isBindingElement(node) && isSharing() && ts.isObjectBindingPattern(node.parent) && !node.dotDotDotToken && ts.isIdentifier(node.name)) {
+			const row = checker.getNonNullableType(typeAt(node.parent)), field = checker.getPropertyOfType(row, patternKey(node.propertyName ?? node.name) ?? '');
+			accept(node, field ? checker.getTypeOfSymbolAtLocation(field, node) : typeAt(node.name), slotKind(node));
+		}
+		const assigned = assignedSlots.get(node);
+		if (assigned?.member && isSharing()) accept(node, assigned.member, slotKind(node) ?? assigned.to);
 		if (ts.isAwaitExpression(node) && kinds.has(node)) either.set(node, kinds.get(node));
 		else if (ts.isAwaitExpression(node)) accept(node, typeAt(node));
 		const { expression, arguments: handlers } = ts.isCallExpression(node) ? node : {};
@@ -5112,6 +5120,13 @@ export function machineExpressions(validator, declarations, options) {
 		ts.forEachChild(node, acceptLength);
 	}
 	if (!isOpen) for (const file of ownFiles) guarded(file, () => acceptLength(file));
+	/** The number type that the program expects from a slot of an object pattern. */
+	function slotKind(slot) {
+		if (ts.isBindingElement(slot)) return ts.isIdentifier(slot.name) ? guarded(slot, () => infer(slot.name)) : undefined;
+		let target = unwrap(ts.isPropertyAssignment(slot) ? slot.initializer : slot.name);
+		if (ts.isBinaryExpression(target)) target = unwrap(target.left);
+		return patternStores.get(target)?.from;
+	}
 	const outdated = isOpen ? [] : outdatedValues();
-	return { outdated, either, lengthReads, openOperations, shares: !isOpen && isSharing(), literalKind, searches, delegated, exactCalls, structuredCalls, inferredCallbackResults, appliedLists, indirectArguments, scriptValues, scriptUpdates, scriptCalls, scriptCopies, bindings, kinds, conversions, casts, operations, adapters, patternStores, patternLiterals, projected, callbacks, callbackReceivers, inferredSets, scalarIntrinsics, facts, constant, enumWidth, elementWidth: storedElement, mixed: [...conflicts.values()].flat().map(item => item.node), diagnostics: validator.diagnostics };
+	return { outdated, either, lengthReads, openOperations, shares: !isOpen && isSharing(), literalKind, slotKind, searches, delegated, exactCalls, structuredCalls, inferredCallbackResults, appliedLists, indirectArguments, scriptValues, scriptUpdates, scriptCalls, scriptCopies, bindings, kinds, conversions, casts, operations, adapters, patternStores, patternLiterals, projected, callbacks, callbackReceivers, inferredSets, scalarIntrinsics, facts, constant, enumWidth, elementWidth: storedElement, mixed: [...conflicts.values()].flat().map(item => item.node), diagnostics: validator.diagnostics };
 }

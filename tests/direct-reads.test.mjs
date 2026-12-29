@@ -10,8 +10,8 @@ import { packageSections } from './package-sections.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
 /** Counts the general reads by name, the direct reads and the checks for a missing value in one function. */
-function reads(source, name) {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'app.ts', expandCalls: false });
+function reads(source, name, files) {
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'app.ts', files, expandCalls: false });
 	const counts = { named: 0, direct: 0, checks: 0 };
 	let at = packageSections(binary).functions + 2, found = false;
 	for (const fn of validateSourceMap(sourceMap, binary).functions) {
@@ -163,6 +163,9 @@ test('an object pattern reads direct fields', () => {
 	assert.deepEqual(pattern('let v: i32 = 0, w = ""; for (const row of list) { ({ v, w } = row); sum += v + w.length; }'), direct(2));
 	assert.deepEqual(pattern('let v: i32 = 0, k: i32 = 0; for ({ v, n: { k } } of list) sum += v + k;'), direct(3));
 	assert.deepEqual(pattern('[list[0], list[1]] = [list[1], list[0]]; sum = list[0].v;'), direct(1));
+	// A T names no number type.
+	assert.deepEqual(reads(`interface V<T> { v: T; w: string } function get<T>({ v }: V<T>): T { return v; }
+		const l: V<i32>[] = [{ v: 1, w: 'a' }, { v: 5, w: 'b' }]; console.log(get(l[0]) + 1, get(l[1]));`, 'get'), direct(1));
 	// A key that is computed late, and a list pattern that is too short.
 	assert.equal(pattern('let key: "v" | "o" = "v"; if (list.length > 9) key = "o"; const { [key]: x } = list[0]; sum = x ?? 0;').direct, 0);
 	assert.equal(reads(`const l = [{ v: 1 }]; function g([a, b]: { v: i32 }[]): i32 { const { v } = b; return v + a.v; }
@@ -201,6 +204,79 @@ test('object patterns keep their results in native code', t => compareAll(t, [
 		for (const { a = set(), b } of o) console.log(a, b);
 		class A { n: A | null = null; k = 1; f(c: i32) { let s = 0; for (let i = 0; i < c; i++) { const { n, k } = this; s += k; if (n) { const { k: z } = n; s += z; } if (i === 1) this.n = null; } return s; } }
 		const a = new A(); a.n = new A(); a.n.k = 10; console.log(a.f(4), a.f(0), a.n === null);`, '4 9', '2 3', '24 0 true'],
+]));
+
+test('a pattern in a script reads a direct field of a typed module and converts its fixed number', () => {
+	// The only general read is the probe for a missing record.
+	const pattern = (body, source = 'type R = { m: 1 | 5; s: f64 }; const all: R[] = [{ m: 1, s: 5.5 }, { m: 5, s: 7.5 }];') =>
+		assert.deepEqual(reads(`import { f } from './lib.js'; ${source} console.log(f(all[0]), f(all[1]));`, 'f',
+			{ 'lib.js': `/** @param {{ m: 1 | 5, s: number }} row */\nexport ${body}` }), { named: 1, direct: 2, checks: 0 }, body);
+	const instances = 'class A { m: 1 | 5; s: f64 = 1.5; constructor(m: 1 | 5) { this.m = m; } } const all = [new A(1), new A(5)];';
+	for (const source of [undefined, instances]) {
+		pattern('function f({ m, s }) { return m / 2 + s; }', source);
+		pattern('function f({ m: k = 5, s: t }) { return k / 2 + t; }', source);
+		pattern('function f(row) { const { m, s } = row; return [m, s]; }', source);
+		pattern('function f(row) { let m = 0, s = 0; ({ m, s } = row); return m / 2 + s; }', source);
+	}
+});
+
+test('a pattern in a script gives each place the number that a script stores', t => compareAll(t, [
+	['arithmetic', {
+		main: `import { f, g } from './lib.js'; type R = { m: 1 | 5; g: 0.5 | 2 }; const l: R[] = [{ m: 1, g: 0.5 }, { m: 5, g: 2 }];
+			class A { m: 1 | 5; g: 0.5 | 2 = 2; k: i32 = 3; constructor(m: 1 | 5) { this.m = m; } }
+			for (const r of l) console.log(f(r)); console.log(f(new A(1)), f(new A(5)), g(l));`,
+		lib: `/** @param {{ m: 1 | 5, g: 0.5 | 2 }} r */
+			export const f = ({ m, g }) => [m / 2, -m / 4, m + g, Math.max(m, 2) / 4, (m | 2) + g, m > 1 ? 'x' + m : 'y'].join(' ');
+			/** @param {{ m: 1 | 5, g: 0.5 | 2 }[]} l */
+			export const g = l => { let t = 0; for (const { m, g: h } of l) t += m / 2 + h / 4; l.forEach(({ m: k }, i) => { t += k / 8 + i; });
+				return l.map(({ m }) => m / 2).join() + l.reduce((s, { m }) => s + m / 4, t); };`,
+	}, '0.5 -0.25 1.5 0.5 3.5 y', '2.5 -1.25 7 1.25 9 x5', '0.5 -0.25 3 0.5 5 y 2.5 -1.25 7 1.25 9 x5 0.5,2.56.875'],
+	['records, lists, results and classes', {
+		main: `import { f, g, own } from './lib.js'; type R = { m: 1 | 5; s: string }; const l: R[] = [{ m: 1, s: 'a' }, { m: 5, s: 'b' }];
+			for (const r of l) { const o = f(r); console.log(o.m / 2, o.h, g(r)); } const a = own(l[0]), b: 1 | 5 = own(l[1]); console.log(a + 2, b + 2, own({ m: 5, s: 'c' }));`,
+		lib: `/** @param {{ m: 1 | 5, s: string }} r */
+			export const f = ({ m, s }) => { const o = { m, h: m / 2, s }; const { m: a, h } = o; return { m: a / 4, h: h + a }; };
+			class A {
+				/** @param {number} v */
+				constructor(v) { this.v = v; this.k = 2; }
+				get half() { return this.v / this.k; }
+			}
+			/** @param {{ m: 1 | 5, s: string }} r */
+			export const g = ({ m, s }) => { const l = [m, m / 2, 3], a = new A(m); let t = 0; for (const x of l) t += x / 4; return s + (t + l[0] / 8 + a.half); };
+			/** @param {{ m: 1 | 5, s: string }} r @returns {1 | 5} */
+			export const own = ({ m }) => m;`,
+	}, '0.125 1.5 a1.75', '0.625 7.5 b5.75', '3 7 5'],
+	['assignments', {
+		main: `import { f, g } from './lib.js'; type R = { m: 1 | 5; s: string }; const l: R[] = [{ m: 1, s: 'a' }, { m: 5, s: 'b' }];
+			console.log(f(l), g(l[1], l[0]), l[0].m + 1);`,
+		lib: `/** @param {{ m: 1 | 5, s: string }[]} l */
+			export const f = l => { let m = 0, t = 0; for ({ m } of l) { const o = { m, s: 'x' }; t += o.m / 4; } ({ m = 3 } = l[0]); const o = { m, h: 0.5 }; ({ m: o.h } = l[1]); return t + o.m / 8 + o.h / 2; };
+			/** @param {{ m: 1 | 5, s: string }} r @param {{ m: 1 | 5, s: string }} q */
+			export const g = (r, q) => { ({ m: q.m } = r); const { m } = q, o = { m }; return o.m / 2; };`,
+	}, '4.125 2.5 6'],
+	['missing values and other types', {
+		main: `import { f } from './lib.js'; type R = { m?: 1 | 5; n: 2 | 4 | null; t: 3 | 7 | 'auto' };
+			const l: R[] = [{ m: 1, n: 2, t: 3 }, { m: 5, n: null, t: 'auto' }, { n: 4, t: 7 }]; console.log(l.map(r => f(r)).join());`,
+		lib: `/** @param {{ m?: 1 | 5, n: 2 | 4 | null, t: 3 | 7 | 'auto' }} r */
+			export const f = ({ m, m: k = 5, n, t }) => { const o = { m, k, n, t };
+				return (o.m ?? 9) / 2 + k / 4 + (o.n === null ? 100 : o.n / 8) + ':' + (typeof t === 'number' ? t / 2 : t); };`,
+	}, '1:1.5,103.75:auto,6.25:3.5'],
+	['machine types and enums of a typed module', {
+		main: `import { f } from './lib.js'; import { Mode, type M } from './dev.js';
+			const l: M[] = [{ k: 3, g: 0.5, i: 7, x: 7, m: Mode.Slow }, { k: 200, g: 1.5, i: 9, x: 9, m: Mode.Fast }]; for (const r of l) console.log(f(r));`,
+		dev: `export enum Mode { Slow = 1, Fast = 5 } export interface M { k: u8; g: f32; i: i32; x: f64; m: Mode }`,
+		lib: `/** @param {import('./dev.js').M} r */
+			export const f = ({ k, g, i, x, m }) => { const o = { k, g, i, x, m }; return [k / 2, o.g / 2, i / 4 + o.i, x / 2, m / 2, o.m / 4].join(' '); };`,
+	}, '1.5 0.25 8.75 3.5 0.5 0.25', '100 0.75 11.25 4.5 2.5 1.25'],
+	['typed code reads the records of a script', {
+		main: `import { made, half } from './lib.js'; type R = { m: 1 | 5; n: { k: 2 | 4 } }; const l: R[] = [{ m: 5, n: { k: 4 } }, ...made()];
+			let t = 0.5; for (const { m, n: { k } } of l) { const o = { m, k }; t += o.m + o.k; } const { m: x } = made()[0];
+			const own = ({ m }: R): 1 | 5 => m; console.log(t, x + 1, l.map(own).join(), l.map(half).join());`,
+		lib: `/** @returns {{ m: 1 | 5, n: { k: 2 | 4 } }[]} */
+			export const made = () => [{ m: 5, n: { k: 2 } }, { m: 1, n: { k: 4 } }];
+			/** @param {{ m: 1 | 5, n: { k: 2 | 4 } }} r */
+			export const half = ({ m, n: { k } }) => { const o = { m, k }; return o.m / 2 + k / 8; };`,
+	}, '21.5 6 5,5,1 3,2.75,1'],
 ]));
 
 for (const [name, source, output] of [

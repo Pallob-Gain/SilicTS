@@ -641,6 +641,19 @@ export function machineRecordSites(compiler, classes) {
 		return true;
 	}
 
+	/**
+	 * Whether this slot of an object pattern can take the field in its place.
+	 * The slot converts a number of another type only if the rules for shared
+	 * numbers ask for it (`either`). Otherwise it needs the type that its uses
+	 * expect. The T of a generic function names none.
+	 */
+	function checkSlot(slot, kind) {
+		const { either, shares, slotKind } = machine.report;
+		if (kind >= 12 || either.has(slot)) return true;
+		const type = slotKind(slot);
+		return type ? (machine.kind(type) || 10) === kind : !shares;
+	}
+
 	function prove(group, factory) {
 		const literal = factory ?? inner(group[0].initializer);
 		const plans = new Map();
@@ -1035,12 +1048,12 @@ export function machineRecordSites(compiler, classes) {
 	const { flow } = compiler.libraryLanguage.machineLists, orders = new Map();
 	// The slots of object patterns that read a direct field, and the fields of a record that can hold no object.
 	const slots = new Map(), loose = new Map();
-	if (flow) literalRecords(compiler, flow.sites, { fields, slots, loose, layouts, orders, sealed, checkField, keyOf, outer,
+	if (flow) literalRecords(compiler, flow.sites, { fields, slots, loose, layouts, orders, sealed, checkField, checkSlot, keyOf, outer,
 		reserve: shape => reserveLayout(compiler, shape),
 		isTaken: (records, accesses) => accesses.some(access => fields.has(access) || immediateReads.has(access)) ||
 			records.some(node => layouts.has(node) || compiler.collectionLanguage?.protocol.inlineSources.has(node) ||
 				roots.get(node)?.some(decl => localRecords.has(decl))) });
-	if (flow) instanceFields(compiler, flow.sites, { classes, planFor, checkField, fields, slots, constructors, inputs, methodSites, erased, unrun, starts, running, discarded,
+	if (flow) instanceFields(compiler, flow.sites, { classes, planFor, checkField, checkSlot, fields, slots, constructors, inputs, methodSites, erased, unrun, starts, running, discarded,
 		runs: new ConstructorRuns(compiler, { records: classes.records, classUses, families: classes.families, kindOf, scalar, validKey, keyOf }),
 		reserve: shape => reserveLayout(compiler, shape), keyOf, outer, unwrap: flow.unwrap, uses });
 	// The record of these patterns cannot be missing, so nothing tests it first.
