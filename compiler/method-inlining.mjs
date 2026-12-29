@@ -15,7 +15,7 @@ const SMALL_LIMIT = 24, SMALL_GROWTH_LIMIT = 300;
 // The allocation can share registers. Then only those that hold a value at the same time count.
 // Values of different types need different slots. There the rest of the frame holds windows and checks.
 export const PEAK_LIMIT = 144;
-const SLOT_LIMIT = 208;
+export const SLOT_LIMIT = 208;
 const HANDLER_LIMIT = 4096, NESTED_HANDLERS = 32;
 // A function can have 65,536 instructions and 65,535 virtual registers. The passes after this one add polls and checks.
 const CODE_LIMIT = 60000;

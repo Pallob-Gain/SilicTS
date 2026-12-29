@@ -3,7 +3,7 @@ import { OP, writes } from './opcodes.mjs';
 import { RECORD_REP } from './numeric-bytecode.mjs';
 import { VALUE_READS, catchable } from './operands.mjs';
 import { registerPeak } from './registers.mjs';
-import { PEAK_LIMIT, REGISTER_LIMIT } from './method-inlining.mjs';
+import { PEAK_LIMIT, REGISTER_LIMIT, SLOT_LIMIT } from './method-inlining.mjs';
 import { loadsKey } from './crowded-records.mjs';
 import { followTable } from './reachability.mjs';
 import { isInstance } from './present-values.mjs';
@@ -154,8 +154,12 @@ function holdFields(compiler, fn, reps, info, boundary, leaves, loads) {
 	// them, so a large function needs room only for the values that it holds
 	// at the same time. One that did not fit has no such loads.
 	let room;
-	const fits = () => held.size < (room ??= Math.max(REGISTER_LIMIT - fn.registers,
-		compiler.closedHelpers?.has(loadsKey(compiler, fn)) ? 0 : PEAK_LIMIT - registerPeak(code, fn.registers, handlers)));
+	const shared = () => {
+		if (compiler.closedHelpers?.has(loadsKey(compiler, fn))) return 0;
+		const { values, slots } = registerPeak(code, fn.registers, handlers, reps);
+		return Math.min(PEAK_LIMIT - values, SLOT_LIMIT - slots);
+	};
+	const fits = () => held.size < (room ??= Math.max(REGISTER_LIMIT - fn.registers, shared()));
 	for (const [pc, instruction] of code.entries()) {
 		const [op, , receiver, operand] = instruction;
 		if (op !== OP.FIELD_GET || kind(operand) !== REFERENCE || !(reps[receiver] & RECORD_REP) && !compiler.commonLoads?.has(instruction)) continue;
