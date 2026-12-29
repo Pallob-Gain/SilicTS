@@ -919,6 +919,15 @@ writes its slot first.
 The expected layout comes from the constants which declare every accessed
 field. It is a hint. Only the runtime comparison permits an access.
 
+Accesses that can share a pointer normally expect one layout. Code can also
+read a field of every class and then, behind a class test, the fields of one
+class. No single layout has them all. The emitter then divides the accesses.
+Those in one straight run of code expect one layout, and runs with the same
+expectation share a pointer. Every pointer of a register ends together with
+the others, because one slot owns the record. For such a register, the choice
+between a sealed and an ordinary record belongs to each group of accesses.
+All of its views end like open ones.
+
 ### Record pages
 
 Bit 16 of the destination of `uvm_aot_alloc_scalar` (`ARRAY_CONSTRUCTION`)

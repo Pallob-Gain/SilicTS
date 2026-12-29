@@ -34,6 +34,8 @@ enum Held {
 #[derive(Clone, Copy, Debug)]
 struct Access {
     receiver: usize,
+    /// The local that holds the pointer. See `Split`.
+    view: usize,
     value: usize,
     kind: u8,
     store: bool,
@@ -50,7 +52,7 @@ struct Access {
 #[derive(Default)]
 pub(super) struct Views {
     sites: BTreeMap<usize, Access>,
-    receivers: Vec<usize>,
+    split: Split,
     resets: BTreeMap<usize, Vec<usize>>,
     /// The layout to ask for at an element read.
     opens: BTreeMap<usize, usize>,
@@ -129,7 +131,7 @@ pub(super) fn keeps_bodies(p: &Program, operation: Operation) -> bool {
 /// Registers whose slot can stop owning its record at this instruction.
 /// Field accesses and plain copies only borrow the slot. A staged load clears
 /// the pointer itself, if it does replace the record.
-fn kills(p: &Program, f: &Function, a: &Analysis, staged: &Staged, open: &BTreeSet<usize>, pc: usize, mut visit: impl FnMut(usize)) {
+fn kills(p: &Program, f: &Function, a: &Analysis, staged: &Staged, open: &BTreeMap<usize, Form>, pc: usize, mut visit: impl FnMut(usize)) {
     for row in f.releases_at(pc) {
         let mut bits = row.dead;
         while bits != 0 {
@@ -145,23 +147,69 @@ fn kills(p: &Program, f: &Function, a: &Analysis, staged: &Staged, open: &BTreeS
         for r in writes(operation).into_iter().flatten() { visit(r); }
     }
     if let Some(catch) = f.blocks[pc].catch { visit(catch.register); }
-    if !open.is_empty() && !a.pure[pc] && !keeps_bodies(p, operation) { open.iter().copied().for_each(visit); }
+    if !open.is_empty() && !a.pure[pc] && !keeps_bodies(p, operation) { open.keys().copied().for_each(visit); }
 }
 
-/// Receivers whose record can be an ordinary object. The choice only decides
-/// which records a view admits. The runtime checks each one.
-fn open_receivers(p: &Program, f: &Function, sites: &BTreeMap<usize, Site>) -> BTreeSet<usize> {
+/// The pointers of one register. Code that reads a field of every class and
+/// then, behind a test, those of one class expects different layouts of one
+/// record. Each expectation then has a pointer of its own. The first one has
+/// the number of the register, and the others follow the registers. All of
+/// them end together, because one slot owns the record.
+#[derive(Default)]
+struct Split {
+    registers: usize,
+    /// The register of each further pointer.
+    owners: Vec<usize>,
+    /// The pointer of an access, if that is not the first one.
+    views: BTreeMap<usize, usize>,
+    used: Vec<usize>,
+}
+
+impl Split {
+    fn view(&self, pc: usize, receiver: usize) -> usize { self.views.get(&pc).copied().unwrap_or(receiver) }
+
+    fn each(&self, register: usize, mut visit: impl FnMut(usize)) {
+        if register < self.registers { visit(register); }
+        for (i, _) in self.owners.iter().enumerate().filter(|(_, &owner)| owner == register) { visit(self.registers + i); }
+    }
+
+    /// Another pointer for the record in `register`, while the set of all
+    /// pointers has room.
+    fn add(&mut self, register: usize) -> Option<usize> {
+        let view = self.registers + self.owners.len();
+        (view < 256).then(|| { self.owners.push(register); view })
+    }
+}
+
+/// Which records the views of a register admit. The choice is only a hint for
+/// the accesses. The runtime checks each record.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// Ordinary objects. The proof can name their layout.
+    Open(Option<usize>),
+    /// Code behind a class test. Its accesses choose the layout, so the arms
+    /// of one test can expect records of different forms.
+    Either,
+}
+
+/// Registers whose record can be an ordinary object. Each view of them ends
+/// where an object can change its form.
+fn open_receivers(p: &Program, f: &Function, sites: &BTreeMap<usize, Site>) -> BTreeMap<usize, Form> {
     let open = &f.bindings.open_layouts;
-    if open.is_empty() { return BTreeSet::new(); }
+    if open.is_empty() { return BTreeMap::new(); }
     let mut accesses: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (&pc, &(_, receiver, ..)) in sites { accesses.entry(receiver).or_default().push(pc); }
-    accesses.into_iter().filter(|(receiver, members)| match f.bindings.record_layouts.get(*receiver) {
-        Some(&Some(layout)) => open.contains(&layout),
+    accesses.into_iter().filter_map(|(receiver, members)| {
+        if let Some(&Some(layout)) = f.bindings.record_layouts.get(receiver) {
+            return open.contains(&layout).then_some((receiver, Form::Open(Some(layout))));
+        }
         // An unknown record, such as the result of an await, keeps the longer
         // view if a sealed one can match. An open view admits both forms.
-        _ => witness(p, sites, members, |id, fields| scalar_only(fields) && !open.contains(&id)).is_none()
-            && witness(p, sites, members, |id, _| open.contains(&id)).is_some(),
-    }).map(|(receiver, _)| receiver).collect()
+        if witness(p, sites, &members, |id, fields| scalar_only(fields) && !open.contains(&id)).is_some() { return None; }
+        let ordinary = |members: &[usize]| witness(p, sites, members, |id, _| open.contains(&id)).is_some();
+        if ordinary(&members) { return Some((receiver, Form::Open(None))); }
+        members.iter().any(|&pc| ordinary(&[pc])).then_some((receiver, Form::Either))
+    }).collect()
 }
 
 fn scalar_only(fields: &[(String, u8)]) -> bool {
@@ -211,68 +259,88 @@ impl Views {
 
         let open = open_receivers(p, f, &sites);
         // One layout for all accesses which can share a pointer.
-        let find = |members: &[usize]| {
+        let find = |sites: &BTreeMap<usize, Site>, members: &[usize]| {
             let accesses: Vec<_> = members.iter().copied().filter(|pc| sites.contains_key(pc)).collect();
             let receiver = sites[accesses.first()?].1;
-            if !open.contains(&receiver) {
-                return witness(p, &sites, &accesses, |_, fields| scalar_only(fields));
-            }
-            let known = f.bindings.record_layouts.get(receiver).copied().flatten();
-            witness(p, &sites, &accesses, |id, _| known.map_or(f.bindings.open_layouts.contains(&id), |own| own == id))
+            let sealed = || witness(p, sites, &accesses, |_, fields| scalar_only(fields));
+            let known = match open.get(&receiver) {
+                None => return sealed(),
+                Some(&Form::Open(known)) => known,
+                Some(Form::Either) => None,
+            };
+            witness(p, sites, &accesses, |id, _| known.map_or(f.bindings.open_layouts.contains(&id), |own| own == id))
                 .map(|(layout, offsets)| (layout | RECORD_VIEW_OPEN as usize, offsets))
+                .or_else(|| sealed().filter(|_| open[&receiver] == Form::Either))
         };
         // An element read serves all accesses it reaches, or none.
         let mut opens = context.opens.clone();
+        let mut split = Split { registers: f.registers, ..Split::default() };
+        let runs = straight_runs(f);
         let (incoming, webs) = loop {
-            let incoming = flow(p, f, a, context.staged, &open, &sites, &opens)?;
-            let webs = webs(f, context.staged, &sites, &opens, &incoming)?;
-            let before = opens.len();
-            for members in webs.values() {
-                if members.iter().any(|pc| opens.contains_key(pc)) && find(members).is_none() {
-                    opens.retain(|pc, _| !members.contains(pc));
+            let incoming = flow(p, f, a, context.staged, &open, &sites, &opens, &split)?;
+            let webs = webs(f, context.staged, &sites, &opens, &incoming, &split)?;
+            let failed: Vec<_> = webs.values().filter(|members| find(&sites, members).is_none()).collect();
+            if failed.is_empty() { break (incoming, webs); }
+            for members in failed {
+                let groups = divide(members, &sites, &runs, &find);
+                let supplied = groups.iter().position(|group| members.iter().all(|pc| !opens.contains_key(pc)
+                    || group.iter().any(|site| site > pc && runs[*site] == runs[*pc])));
+                if supplied.is_none() || groups.is_empty() { opens.retain(|pc, _| !members.contains(pc)); }
+                let first = supplied.unwrap_or(0);
+                for &pc in members {
+                    let Some(&(_, receiver, ..)) = sites.get(&pc) else { continue };
+                    if !groups.iter().any(|group| group.contains(&pc)) { sites.remove(&pc); }
+                    else if groups[first].contains(&pc) { split.views.insert(pc, receiver); }
+                }
+                for group in groups.iter().enumerate().filter(|&(i, _)| i != first).map(|(_, group)| group) {
+                    let view = split.add(sites[&group[0]].1);
+                    for &pc in group {
+                        match view { Some(view) => { split.views.insert(pc, view); } None => { sites.remove(&pc); } }
+                    }
                 }
             }
-            if opens.len() == before { break (incoming, webs); }
         };
         for (leader, members) in webs {
-            let Some((layout, offsets)) = find(&members) else { continue };
+            let Some((layout, offsets)) = find(&sites, &members) else { continue };
             debug_assert!(members.contains(&leader));
             for &pc in members.iter().filter(|pc| opens.contains_key(pc)) { result.opens.insert(pc, layout); }
             for (&pc, offset) in members.iter().filter(|pc| sites.contains_key(pc)).zip(offsets) {
                 let (value, receiver, c, store) = sites[&pc];
-                let held = match incoming[pc].unwrap_or_default().held(receiver) {
+                let view = split.view(pc, receiver);
+                let held = match incoming[pc].unwrap_or_default().held(view) {
                     Held::Maybe if context.fused => Held::No,
                     held => held,
                 };
                 result.sites.insert(pc, Access {
-                    receiver, value, kind: (c >> 16) as u8, store, offset, layout, held,
+                    receiver, view, value, kind: (c >> 16) as u8, store, offset, layout, held,
                     publish: publish(pc, value),
                     dirty: !store && boxed.needs(pc + 1, value),
                 });
             }
         }
-        result.receivers = result.sites.values().map(|site| site.receiver).collect();
-        result.receivers.sort_unstable();
-        result.receivers.dedup();
+        split.used = result.sites.values().map(|site| site.view).collect();
+        split.used.sort_unstable();
+        split.used.dedup();
         // Only a conditional view reads a pointer it may not have set. Clear
         // the pointer at a kill and wherever no path holds a view.
         let mut conditional: Vec<_> = result.sites.values().filter(|site| site.held == Held::Maybe)
-            .map(|site| site.receiver).collect();
+            .map(|site| site.view).collect();
         conditional.sort_unstable();
         conditional.dedup();
         for &(start, end) in &a.groups {
             let mut killed = Slots::default();
-            for pc in start..end { kills(p, f, a, context.staged, &open, pc, |r| if r < f.registers { add(&mut killed, r) }); }
+            for pc in start..end { kills(p, f, a, context.staged, &open, pc, |r| split.each(r, |view| add(&mut killed, view))); }
             let state = incoming[start].unwrap_or_default();
             let row: Vec<_> = conditional.iter().copied()
                 .filter(|&r| has(&killed, r) || state.held(r) == Held::No).collect();
             if !row.is_empty() { result.resets.insert(start, row); }
         }
+        result.split = split;
         Some(result)
     }
 
     pub(super) fn entry(&self, out: &mut String) {
-        for r in &self.receivers {
+        for r in &self.split.used {
             writeln!(out, "  %view_{r} = alloca ptr\n  store ptr null, ptr %view_{r}").unwrap();
         }
     }
@@ -290,9 +358,9 @@ impl Views {
 
     /// The staged load of register `r` really runs.
     pub(super) fn replace(&self, out: &mut String, r: usize) {
-        if self.receivers.binary_search(&r).is_ok() {
-            writeln!(out, "  store ptr null, ptr %view_{r}").unwrap();
-        }
+        self.split.each(r, |view| if self.split.used.binary_search(&view).is_ok() {
+            writeln!(out, "  store ptr null, ptr %view_{view}").unwrap();
+        });
     }
 
     /// The fast path of a store reads the native local. If no managed
@@ -304,15 +372,15 @@ impl Views {
     /// Emit the direct access and leave the builder in the checked fallback.
     pub(super) fn emit(&self, out: &mut String, f: &Function, a: &Analysis, pc: usize, native: Option<Layout10>) {
         let Some(site) = self.sites.get(&pc) else { return };
-        let Access { receiver, value, layout, .. } = *site;
+        let Access { receiver, view, value, layout, .. } = *site;
         let open = |out: &mut String| writeln!(out,
             "  %view_new_{pc} = call ptr @uvm_aot_record_view(ptr %ctx, i32 {receiver}, i32 {layout})
-  store ptr %view_new_{pc}, ptr %view_{receiver}").unwrap();
+  store ptr %view_new_{pc}, ptr %view_{view}").unwrap();
         match site.held {
             Held::No => open(out),
             Held::Yes => {}
             Held::Maybe => {
-                writeln!(out, "  %view_old_{pc} = load ptr, ptr %view_{receiver}
+                writeln!(out, "  %view_old_{pc} = load ptr, ptr %view_{view}
   %view_missing_{pc} = icmp eq ptr %view_old_{pc}, null
   br i1 %view_missing_{pc}, label %view_open_{pc}, label %view_ready_{pc}
 view_open_{pc}:").unwrap();
@@ -320,7 +388,7 @@ view_open_{pc}:").unwrap();
                 writeln!(out, "  br label %view_ready_{pc}\nview_ready_{pc}:").unwrap();
             }
         }
-        writeln!(out, "  %view_base_{pc} = load ptr, ptr %view_{receiver}
+        writeln!(out, "  %view_base_{pc} = load ptr, ptr %view_{view}
   %view_ok_{pc} = icmp ne ptr %view_base_{pc}, null
   br i1 %view_ok_{pc}, label %view_fast_{pc}, label %view_checked_{pc}, !prof !3
 view_fast_{pc}:
@@ -369,9 +437,39 @@ view_fast_{pc}:
 
 type Site = (usize, usize, usize, bool);
 
+/// The number of the straight run of code around each instruction.
+fn straight_runs(f: &Function) -> Vec<usize> {
+    let entry = crate::bindings::jump_targets(f);
+    let mut run = 0;
+    f.blocks.iter().map(|block| {
+        run += usize::from(entry[block.pc]);
+        let here = run;
+        run += usize::from(matches!(block.operation, Operation::Jump { .. } | Operation::Branch { .. }));
+        here
+    }).collect()
+}
+
+/// Accesses of one record that no single layout has. Those in one straight
+/// run of code belong together. Runs that expect the same view share it. A
+/// larger group could ask for a field that only some of the records have.
+fn divide(
+    members: &[usize], sites: &BTreeMap<usize, Site>, runs: &[usize],
+    find: impl Fn(&BTreeMap<usize, Site>, &[usize]) -> Option<(usize, Vec<u16>)>,
+) -> Vec<Vec<usize>> {
+    let mut straight: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &pc in members.iter().filter(|pc| sites.contains_key(pc)) { straight.entry(runs[pc]).or_default().push(pc); }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for run in straight.into_values() {
+        if let Some((layout, _)) = find(sites, &run) { groups.entry(layout).or_default().extend(run); }
+    }
+    let mut groups: Vec<_> = groups.into_values().collect();
+    groups.sort_unstable();
+    groups
+}
+
 fn flow(
-    p: &Program, f: &Function, a: &Analysis, staged: &Staged, open: &BTreeSet<usize>, sites: &BTreeMap<usize, Site>,
-    opens: &BTreeMap<usize, usize>,
+    p: &Program, f: &Function, a: &Analysis, staged: &Staged, open: &BTreeMap<usize, Form>, sites: &BTreeMap<usize, Site>,
+    opens: &BTreeMap<usize, usize>, split: &Split,
 ) -> Option<Vec<Option<State>>> {
     let n = f.blocks.len();
     // A skipped load has the view of its last run, unless that ended since.
@@ -393,16 +491,18 @@ fn flow(
         queued[pc] = false;
         budget = budget.checked_sub(1)?;
         let mut state = incoming[pc].unwrap();
-        kills(p, f, a, staged, open, pc, |r| if r < f.registers { state.kill(r) });
+        kills(p, f, a, staged, open, pc, |r| split.each(r, |view| state.kill(view)));
         // A resumed invocation starts with empty native locals.
         if matches!(f.blocks[pc].operation, Operation::Value { opcode: 42 | 62..=64, .. }) {
             state = State::default();
         }
         let before = state;
-        if let Some(r) = staged.load(pc).filter(|_| !opens.contains_key(&pc)) { remove(&mut state.all, r); }
-        if let Some(receiver) = sites.get(&pc).map(|site| site.1).or_else(|| opens.get(&pc).copied()) {
-            add(&mut state.any, receiver);
-            if !ended.contains(&pc) { add(&mut state.all, receiver); }
+        // Only the pointer that the load itself supplies outlives its real run.
+        let supplied = opens.get(&pc);
+        if let Some(r) = staged.load(pc) { split.each(r, |view| if supplied != Some(&view) { remove(&mut state.all, view); }); }
+        if let Some(view) = sites.get(&pc).map(|site| split.view(pc, site.1)).or_else(|| supplied.copied()) {
+            add(&mut state.any, view);
+            if !ended.contains(&pc) { add(&mut state.all, view); }
         }
         let mut join = |next: usize, state: State| {
             let merged = incoming[next].map_or(state, |old| State {
@@ -424,6 +524,7 @@ fn flow(
 /// must the element read that supplies it.
 fn webs(
     f: &Function, staged: &Staged, sites: &BTreeMap<usize, Site>, opens: &BTreeMap<usize, usize>, incoming: &[Option<State>],
+    split: &Split,
 ) -> Option<BTreeMap<usize, Vec<usize>>> {
     let mut parent: BTreeMap<usize, usize> = sites.keys().chain(opens.keys()).map(|&pc| (pc, pc)).collect();
     fn root(parent: &BTreeMap<usize, usize>, mut pc: usize) -> usize {
@@ -432,17 +533,17 @@ fn webs(
     }
     let mut budget = 64 * f.blocks.len() + 1024;
     let mut seen = vec![usize::MAX; f.blocks.len()];
-    for (site, receiver) in sites.iter().map(|(&pc, site)| (pc, site.1)).chain(opens.iter().map(|(&pc, &r)| (pc, r))) {
+    for (site, view) in sites.iter().map(|(&pc, site)| (pc, split.view(pc, site.1))).chain(opens.iter().map(|(&pc, &r)| (pc, r))) {
         let mut work = vec![site];
         while let Some(pc) = work.pop() {
             budget = budget.checked_sub(1)?;
             let mut visit = |next: usize| {
-                if seen[next] == site || !incoming[next].is_some_and(|state| has(&state.any, receiver)) { return; }
+                if seen[next] == site || !incoming[next].is_some_and(|state| has(&state.any, view)) { return; }
                 seen[next] = site;
                 // This read replaces the record, unless it is skipped.
-                let opened = opens.get(&next) == Some(&receiver);
+                let opened = opens.get(&next) == Some(&view);
                 if opened && staged.load(next).is_none() { return; }
-                let access = sites.get(&next).is_some_and(|&(_, r, ..)| r == receiver);
+                let access = sites.get(&next).is_some_and(|&(_, r, ..)| split.view(next, r) == view);
                 if opened || access {
                     let (from, to) = (root(&parent, site), root(&parent, next));
                     parent.insert(from.max(to), from.min(to));

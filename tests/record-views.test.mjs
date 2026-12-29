@@ -266,3 +266,78 @@ await run(3);
 		assert.ok(checkedStores(ir) >= 3);
 	});
 });
+
+const checkedReads = ir => (ir.match(/call i32 @uvm_aot_field_get_scalar\(/g) ?? []).length;
+// The field reads which generated code does itself, except where a view is null.
+const uncheckedReads = ir => direct(ir) - checkedStores(ir) - checkedReads(ir);
+const OPEN = 1 << 24;
+const masks = ir => [...ir.matchAll(/call ptr @uvm_aot_record_view\(ptr %ctx, i32 \d+, i32 (\d+)\)/g)].map(([, mask]) => Number(mask));
+
+test('each class behind an interface has a view of its own', { timeout: 300000 }, async t => {
+	await compareTyped(t, `
+interface Shape { area(): i32; }
+class Square implements Shape { constructor(readonly side: i32) {} area(): i32 { return this.side * this.side; } }
+class Strip implements Shape { constructor(readonly length: i32) {} area(): i32 { return this.length * 2; } }
+class Ring implements Shape {
+	constructor(readonly outer: i32, readonly inner: i32) {}
+	area(): i32 { return 3 * (this.outer * this.outer - this.inner * this.inner); }
+}
+const shapes: Shape[] = [];
+for (let i = 0; i < 16; i++) shapes.push(i % 3 === 0 ? new Square(i) : i % 3 === 1 ? new Strip(i) : new Ring(i, i - 1));
+function total(count: i32): i32 {
+	let sum = 0;
+	for (let i = 0; i < count; i++) sum += shapes[i & 15].area();
+	return sum;
+}
+console.log(total(16), total(40));
+`, ['790 1685'], ir => {
+		assert.ok(masks(ir).length >= 6);
+		// An instance is an ordinary object, so its view has to admit one.
+		assert.ok(masks(ir).every(mask => mask & OPEN), String(masks(ir)));
+		assert.equal(uncheckedReads(ir), 0);
+	});
+});
+
+test('fields of all classes and of one class have separate views', { timeout: 300000 }, async t => {
+	await compareTyped(t, `
+class Item { constructor(public x: i32, public y: i32) {} }
+class Box extends Item { constructor(x: i32, y: i32, public w: i32, public h: i32) { super(x, y); } }
+class Dot extends Item { constructor(x: i32, y: i32, public r: f64) { super(x, y); } }
+class Tag extends Item { on = true; constructor(x: i32, y: i32, public text: string) { super(x, y); } }
+const items: Item[] = [new Box(1, 2, 3, 4), new Dot(5, 6, 0.5), new Tag(7, 8, 'nine'), new Item(10, 11)];
+function run(count: i32): f64 {
+	let total = 0.0;
+	for (let i = 0; i < count; i++) {
+		const item = items[i & 3];
+		total += item.x * item.y;
+		if (item instanceof Box) { total += item.w * item.h; item.w++; }
+		else if (item instanceof Dot) total += item.r * item.r;
+		else if (item instanceof Tag) { total += item.text.length; item.on = !item.on; if (item.on) item.y++; }
+		item.x++;
+		total -= item.x;
+	}
+	return total;
+}
+console.log(run(4), run(41), items.map(item => item.x + ':' + item.y).join(' '));
+`, ['187.25 3779.5 13:2 16:6 18:13 21:11'], ir => assert.ok(masks(ir).length >= 4 && direct(ir) >= 10, String(direct(ir))));
+});
+
+test('a class test does not keep a view of a changed object', { timeout: 300000 }, async t => {
+	await compareTyped(t, `
+abstract class Part { opt?: i32; abstract get(): i32; }
+class Left extends Part { constructor(public v: i32) { super(); } override get(): i32 { this.v++; return this.v + (this.opt ?? 1000); } }
+class Right extends Part {
+	constructor(public w: i32, public v: i32) { super(); }
+	override get(): i32 { this.w--; if (this.w % 2 === 0) this.opt = this.w; else delete this.opt; return this.v * this.w; }
+}
+const parts: Part[] = [new Left(1), new Right(5, 6)];
+const log: string[] = [];
+for (let i = 0; i < 9; i++) {
+	const part = parts[i % 2], got = part.get();
+	if (i % 4 === 0) delete part.opt; else if (i % 4 === 2) part.opt = i;
+	log.push(got + ':' + (part.opt ?? -1));
+}
+console.log(log.join());
+`, ['1002:-1,24:4,1003:2,18:-1,6:-1,12:2,1005:6,6:-1,12:-1'],
+		ir => assert.equal(masks(ir).length, 0, 'an object whose fields come and go has no view'));
+});
