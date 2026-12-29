@@ -1830,6 +1830,38 @@ impl Machine<'_> {
         }
     }
 
+    /// STRUCT_NEW with a prototype, in the memory of the record that it
+    /// replaces in the variable or field of place_scalar(). Native code then
+    /// writes every field. None has no visible effect.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    pub(super) fn place_fields(
+        &mut self, dst: usize, layout_id: usize, prototype: usize, owner: usize, field: usize,
+    ) -> Option<*mut u8> {
+        if !self.native.gc_quiet() { return None; }
+        let Value::RecordLayout(layout) = self.constants.get(layout_id)? else { return None };
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
+        let used = active.saturating_add(self.native.retained_storage_bound(&mut self.retained_storage));
+        // STRUCT_NEW overwrites the temporary. It often holds the old record too.
+        match self.registers.get_mut(dst)? {
+            None => {}
+            slot @ Some(Value::Object(_) | Value::Heap(_)) => drop(slot.take()),
+            _ => return None,
+        }
+        let prototype = if prototype == aot::NO_PROTOTYPE { &Value::Undefined } else { self.registers.get(prototype)?.as_ref()? };
+        let holder = self.registers.get(owner)?.as_ref()?;
+        let values = &mut self.native.values;
+        Self::in_place(self.constants, holder, field, |held| values.renewable_record(held, layout, prototype, used))?
+    }
+
+    /// The fields of the record in a captured variable, without another owner.
+    /// See uvm_aot_cell_view.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    pub(super) fn cell_view(&self, cell: usize, want: u32) -> Option<*mut u8> {
+        let Value::Cell(cell) = self.registers.get(cell)?.as_ref()? else { return None };
+        let held = cell.try_borrow().ok()?;
+        Self::record_body(self.constants, &held, want)
+    }
+
     /// STRUCT_NEW with scalar fields from the frame, in the memory of the
     /// record that it replaces: in the variable or field of place_scalar(), or
     /// in the destination itself. False has no visible effect.

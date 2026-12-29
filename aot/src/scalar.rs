@@ -22,6 +22,7 @@ mod polls;
 mod resume_slots;
 mod spills;
 mod cells;
+mod variable_records;
 pub(crate) mod calls;
 pub(crate) mod bare;
 pub(crate) use cells::empty as empty_variable;
@@ -4677,20 +4678,33 @@ pub(super) fn emit(
                 kernels[target].as_ref().is_some_and(|k| k.branching && k.depth > 1),
             _ => false,
         });
-    let views = if single && !mixed_reads {
+    let mut loans = if single && !mixed_reads && dispatch == crate::Dispatch::FastOnly {
+        variable_records::Loans::candidates(function, analysis, &staged)
+    } else {
+        variable_records::Loans::default()
+    };
+    let views = |loans: &variable_records::Loans| if single && !mixed_reads {
         views::Views::plan(program, function, analysis, views::Context {
             taken: &|pc| field_loops.at(pc).is_some() || constructors.forwards(pc),
             restored: &restored,
             fused: stack_pairs.any() || !cursor_steps.is_empty() || !insertion_runs.is_empty()
                 || public_windows.any() || constructors.has_runs(),
             layout: native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly),
-            opens: byte_loops.records().into_iter().filter(|&(pc, _)| !constructors.forwards(pc)).collect(),
+            opens: byte_loops.records().into_iter().filter(|&(pc, _)| !constructors.forwards(pc)).chain(loans.opens()).collect(),
             staged: &staged,
         })
     } else {
         views::Views::default()
     };
+    let views = loop {
+        let views = views(&loans);
+        if loans.is_empty() || loans.settle(function, &views) { break views; }
+    };
+    constructors.keep(program, function, analysis, &loans);
+    let constructors = constructors;
     views.entry(out);
+    loans.entry(out);
+    constructors.entry(out);
     // What a load that another lowering replaces leaves behind.
     let forget = |out: &mut String, pc: usize| if let Some(register) = staged.load(pc) {
         staged.forget(out, pc);
@@ -4704,6 +4718,7 @@ pub(super) fn emit(
         byte_loops.reset(out, start);
         staged.invalidate(out, start, end);
         views.reset(out, start);
+        constructors.forget(out);
         for pc in start..end { forget(out, pc); }
     };
     // One word for each await that is reached again both directly and after
@@ -5008,6 +5023,7 @@ pub(super) fn emit(
         }
         let mut plain = out.len() == prologue;
         staged.invalidate(out, start, end);
+        constructors.leave(out, start);
         // A strip may leave this out. It replaces no record: the managed copies
         // in it are the ones already done, so each view pointer stays exact.
         views.reset(out, start);
@@ -5026,7 +5042,7 @@ pub(super) fn emit(
         let mut prologue = out.len();
         // A merged MOVE already replaced the only value released here.
         if start == 0 || merged_move(start - 1).is_none() {
-            constructors.releases(out, function, start);
+            constructors.releases(out, function, start, &loans);
         }
         stack_pairs.emit(out, start, &analysis.kinds);
         if dispatch == crate::Dispatch::FastOnly {
@@ -5065,7 +5081,9 @@ pub(super) fn emit(
                 _ => group_cost(function, analysis, kernels, (start, end)),
             };
             for block in &function.blocks[start..end] {
-                if block.pc != start { crate::emit_releases(out, function, block.pc); }
+                if block.pc != start {
+                    for row in function.releases_at(block.pc) { loans.release(out, block.pc, row.first as usize, row.dead); }
+                }
                 if let Some(d) = analysis.checked_defaults.get(&block.pc) {
                     let Operation::Value { a: flag, .. } = block.operation else { unreachable!() };
                     let pc = block.pc;
@@ -5243,6 +5261,10 @@ pub(super) fn emit(
             writeln!(out, "  store i32 {pc}, ptr %position_pc, !alias.scope !2").unwrap();
         }
         byte_loops.reuse_number(out, pc);
+        constructors.place_fields(out, pc, |out, done| {
+            let dirty: Vec<_> = dirty_at[pc].iter().copied().filter(|&r| !done(r)).collect();
+            publish(out, &dirty, &format_args!("leaf_{pc}"));
+        });
         let direct_store = match field_loops.at(pc) {
             Some(crate::heap::Access::ScalarStore) => Some(pc),
             Some(crate::heap::Access::SharedStore(slot)) => Some(slot),
@@ -5394,6 +5416,7 @@ pub(super) fn emit(
                 }
                 let next = constructors.skip_placed(out, pc, next);
                 if opcode == 72 { constructors.place_record(out, pc, (b, c), &next); }
+                if opcode == 38 { loans.emit(out, pc, &views, &constructors, &next); }
                 if let Some((index, source)) = constructors.indexed_store(pc) {
                     if constructors.emplaced(pc) {
                         writeln!(out, "  br i1 %placed_{}, label %{next}, label %fallback_store_{pc}\nfallback_store_{pc}:", pc - 1).unwrap();

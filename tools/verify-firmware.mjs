@@ -103,7 +103,7 @@ export function validateLinkedAotReachability(llvm, registration, symbols) {
 	// The private forms for a direct call, or the entry of a function value.
 	const inner = /^uvm_aot_fn_\d+_(?:body|bare|closure)$/;
 	const scalar = /^uvm_aot_scalar_(?:kernel|adapter)_\d+$/;
-	const record = /^uvm_aot_(?:class_id|class_tag|alloc_scalar|place_scalar|place_record|try_emplace_scalar|try_emplace_run|struct_new|json_literal|json_record|field_get|field_set|field_get_scalar|field_get_open|scalar_field_slot|try_scalar_field|record_view|try_property_call|try_property_scalar|property_get|property_get_scalar|property_set)$/;
+	const record = /^uvm_aot_(?:class_id|class_tag|alloc_scalar|place_scalar|place_record|place_fields|try_emplace_scalar|try_emplace_run|struct_new|json_literal|json_record|field_get|field_set|field_get_scalar|field_get_open|scalar_field_slot|try_scalar_field|record_view|cell_view|try_property_call|try_property_scalar|property_get|property_get_scalar|property_set)$/;
 	const liveAddresses = new Set(), extra = [];
 	let linkedBodies = 0;
 	for (const [, address, name] of symbols.matchAll(/^[ \t]*([\da-fA-F]+)[ \t]+[TtWw][ \t]+(uvm_aot_[\w.]+)[ \t]*\r?$/gm)) {

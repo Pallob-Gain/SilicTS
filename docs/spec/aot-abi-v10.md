@@ -184,6 +184,11 @@ replaces it. The runtime alone decides this, from the reference count:
   for a class instance with a prototype, and for a record whose fields are
   in the frame. It writes the scalar fields itself and returns one.
   `uvm_aot_struct_new` reuses the record in its own destination.
+- `uvm_aot_place_fields(ctx, dst, layout, prototype, owner, field)` does
+  it if all fields are in native locals. `prototype` is the first input of
+  the `STRUCT_NEW`, or `NO_PROTOTYPE` (all bits set) for the literal undefined.
+  It returns the address of the fields, and native code writes each of them
+  directly behind the call.
 
 The old record needs a count of exactly one and the same layout. An
 instance also needs the same prototype, only the weak reference of the
@@ -214,6 +219,20 @@ The emitter pairs the two instructions only if
 A destination that is written is never a lent argument, so its count is
 complete. The address of `uvm_aot_place_scalar` has the rules of
 `uvm_aot_try_emplace_scalar`.
+
+A loop can keep the address of `uvm_aot_place_fields` and write the next record
+without a call. The answer of the runtime depends on the owners of the record,
+its layout and prototype, the storage in use and a requested collection. The
+emitter keeps the address (`Constructors::keep` in
+`aot/src/scalar/construct.rs`) only if no instruction of the loop can change
+one of them. So the loop has nothing but native scalar work, jumps, `POLL`,
+scalar field accesses, copies of null and undefined, such replacements, and
+[records of captured variables](#records-of-captured-variables) without an
+owner of their own. The prototype must be the literal null or undefined, because
+an instance also counts as an allocation of the collector. A checkpoint only
+charges instructions and looks for a stop request, so it changes nothing here
+either. The address ends where one of the replacements or loans needs its
+general form, and at each instruction outside of the loop.
 
 ### Adjacent scalar stores
 
@@ -927,6 +946,34 @@ expectation share a pointer. Every pointer of a register ends together with
 the others, because one slot owns the record. For such a register, the choice
 between a sealed and an ordinary record belongs to each group of accesses.
 All of its views end like open ones.
+
+### Records of captured variables
+
+```c
+uint8_t *uvm_aot_cell_view(Context *ctx, uint32_t cell, uint32_t layout);
+```
+
+This is `uvm_aot_record_view` for the record in a captured variable. A
+`CELL_GET` normally makes its register another owner of the record. Fixed code
+leaves this out if only the scalar field accesses directly behind the `CELL_GET`
+use the register ([variable_records.rs](../../aot/src/scalar/variable_records.rs)):
+
+- Only such `CELL_GET`s write the register, and each read of it is the receiver
+  of an access behind one of them. The accesses behind one `CELL_GET` share its
+  view.
+- Only one way leads from a `CELL_GET` to its last access, without a jump
+  target or a suspension.
+- Only native scalar work, constants, copies, other reads of captured variables
+  and scalar field accesses lie on this way. None of them stores in a variable
+  that holds references, runs application code or changes the form of a record.
+  The register of the variable stays the same and is not released.
+
+So the variable owns the record for the whole time. After null the `CELL_GET`
+runs as usual, and the register owns the record. A flag in the native frame
+tells the later release of the register which of both happened. If a `CELL_GET`
+can follow another one without a release of the register, a second flag says that
+the register can still own the earlier record. The later `CELL_GET` releases that
+one first.
 
 ### Record pages
 

@@ -1,7 +1,7 @@
 // SilicTS fixed AOT record initialization. Project license not selected.
 //! Bind the layout to the allocation site. The MCU reserves the object and
 //! charges its quota, but never walks the field descriptors to construct it.
-use super::{arithmetic, Analysis, Constant, Function, Kind, Operation, Program};
+use super::{arithmetic, variable_records::{self, Loans}, Analysis, Constant, Function, Kind, Operation, Program};
 use crate::values::{reads, successors, writes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -10,6 +10,7 @@ use uvm_runtime::aot::{FixedLayout, TRAP};
 mod forwards;
 mod runs;
 
+#[derive(Clone, Copy)]
 struct Store {
     offset: u16,
     register: usize,
@@ -34,8 +35,22 @@ pub(super) struct Constructors {
     placed: BTreeMap<usize, Place>,
     // STRUCT_NEW PCs of placed records whose scalar fields a helper reads from the frame.
     framed: BTreeSet<usize>,
+    // Those of them whose fields are all in native locals, and the records of
+    // `sites` whose address a loop keeps.
+    leaves: BTreeMap<usize, Leaf>,
     runs: BTreeMap<usize, runs::Run>,
     forwarded: BTreeMap<usize, forwards::Read>,
+}
+
+/// A record that native code writes in the memory of the one that it replaces.
+/// `%leaf_N` holds the address after a successful request.
+struct Leaf {
+    stores: Vec<Store>,
+    // The register of the prototype. A record of `sites` has none.
+    prototype: Option<usize>,
+    layout: usize,
+    // The first and last PC of a loop that keeps the address. See keep().
+    kept: Option<(usize, usize)>,
 }
 
 /// The captured variable or managed field that a new record goes to.
@@ -183,7 +198,7 @@ impl Constructors {
             {
                 let base = c & 0xffff;
                 let place = place_of(f, &join, pc, dst);
-                let build = || {
+                let build = |sealed: bool| {
                     let Constant::RecordLayout(fields, _) = program.constants.get(layout)? else {
                         return None;
                     };
@@ -192,7 +207,7 @@ impl Constructors {
                         return None;
                     }
                     // Null and class prototypes have observable identity.
-                    if !undefined[base] {
+                    if undefined[base] != sealed {
                         return None;
                     }
                     let offsets = FixedLayout::offsets(fields).ok()?;
@@ -221,7 +236,7 @@ impl Constructors {
                     }
                     Some((marker, stores))
                 };
-                if let Some((marker, stores)) = build() {
+                if let Some((marker, stores)) = build(true) {
                     // The inline construction never reads the marker. A copy
                     // can have a shared source, which must stay live.
                     if private(base) && !(marker..pc).any(mixed) {
@@ -276,6 +291,9 @@ impl Constructors {
                 }) {
                     result.framed.insert(pc);
                     result.placed.insert(pc + 1, place);
+                    if let Some((_, stores)) = build(false) {
+                        result.leaves.insert(pc, Leaf { stores, prototype: Some(base), layout, kept: None });
+                    }
                 }
             }
             // Read the old fact before updating any destination. A target
@@ -322,14 +340,112 @@ impl Constructors {
             if is_placed && place.retires { self.retired.insert(end + 1, place.record); }
             is_placed
         });
+        self.leaves.retain(|pc, _| placed.contains(&(pc + 1)));
+    }
+
+    /// Find the loops in which the address of a replaced record stays valid.
+    /// Each instruction of such a loop works on scalars, on fields of records
+    /// that exist, or is one of these replacements. None of them makes another
+    /// owner, uses more storage, changes a prototype or asks for a collection.
+    /// So the runtime would give the same answer in each round.
+    pub(super) fn keep(&mut self, program: &Program, f: &Function, a: &Analysis, loans: &Loans) {
+        // The other form of a scalar record has no prototype. It takes this
+        // way only in a loop that keeps the address.
+        let sealed: Vec<_> = self.sites.iter().filter(|&(&pc, _)| self.placed.contains_key(&(pc + 1)) && !self.forwards_from(pc))
+            .filter_map(|(&pc, stores)| match f.blocks[pc].operation {
+                Operation::Value { b: layout, .. } => Some((pc, Leaf { stores: stores.clone(), prototype: None, layout, kept: None })),
+                _ => None,
+            }).collect();
+        self.leaves.extend(sealed);
+        if self.leaves.is_empty() { return; }
+        let nothing = |r: usize| matches!(f.verified_tags[r], Some(4 | 5));
+        let is_quiet = |pc: usize| {
+            let retired = self.retired.get(&pc).copied();
+            loans.covers(f, pc, retired) && (a.pure[pc] || loans.contains(pc) || self.leaves.contains_key(&pc)
+                || pc > 0 && self.leaves.contains_key(&(pc - 1))
+                || match f.blocks[pc].operation {
+                    Operation::Branch { .. } | Operation::Jump { .. } | Operation::Poll => true,
+                    Operation::Value { opcode: 0, a, .. } => nothing(a),
+                    Operation::Value { opcode: 3, a, b, c: 0 } => nothing(a) && nothing(b),
+                    Operation::Value { opcode: 73 | 74, c, .. } => variable_records::is_scalar(c),
+                    _ => false,
+                })
+        };
+        let loops: Vec<_> = f.blocks.iter().filter_map(|block| match block.operation {
+            Operation::Jump { target } | Operation::Branch { when_false: target, .. } if target <= block.pc => Some((target, block.pc)),
+            _ => None,
+        }).filter(|&(start, end)| (start..=end).all(is_quiet)).collect();
+        let is_literal = |leaf: &Leaf| leaf.prototype.is_none_or(|register| f.verified_tags[register] == Some(4));
+        for (pc, leaf) in self.leaves.iter_mut().filter(|(_, leaf)| is_literal(leaf)) {
+            debug_assert!(matches!(program.constants.get(leaf.layout), Some(Constant::RecordLayout(..))));
+            leaf.kept = loops.iter().copied().filter(|&(start, end)| (start..=end).contains(pc)).max_by_key(|&(start, end)| end - start);
+        }
+        self.leaves.retain(|_, leaf| leaf.prototype.is_some() || leaf.kept.is_some());
+    }
+
+    pub(super) fn entry(&self, out: &mut String) {
+        for pc in self.leaves.keys() { writeln!(out, "  %leaf_{pc} = alloca ptr\n  store ptr null, ptr %leaf_{pc}").unwrap(); }
+    }
+
+    /// Forget all kept addresses.
+    pub(super) fn forget(&self, out: &mut String) {
+        for (pc, _) in self.leaves.iter().filter(|(_, leaf)| leaf.kept.is_some()) {
+            writeln!(out, "  store ptr null, ptr %leaf_{pc}").unwrap();
+        }
+    }
+
+    /// Code outside of a loop forgets the addresses that the loop keeps.
+    pub(super) fn leave(&self, out: &mut String, start: usize) {
+        for (pc, leaf) in &self.leaves {
+            if leaf.kept.is_some_and(|(first, last)| !(first..=last).contains(&start)) {
+                writeln!(out, "  store ptr null, ptr %leaf_{pc}").unwrap();
+            }
+        }
+    }
+
+    /// The local with the address of the record in this variable, if a view
+    /// with this layout can use it.
+    pub(super) fn kept(&self, cell: usize, view: usize) -> Option<String> {
+        self.leaves.iter().find(|(pc, leaf)| leaf.kept.is_some() && leaf.layout == view & 0xffff
+            && self.placed.get(&(*pc + 1)).is_some_and(|place| place.owner == cell && place.field.is_none()))
+            .map(|(pc, _)| format!("leaf_{pc}"))
+    }
+
+    /// Write a new record over the one that it replaces, if the runtime allows
+    /// it. The builder ends in the general construction. `publish` writes back
+    /// the native locals that other code still reads from the frame.
+    pub(super) fn place_fields(&self, out: &mut String, pc: usize, publish: impl FnOnce(&mut String, &dyn Fn(usize) -> bool)) {
+        let (Some(leaf), Some(place)) = (self.leaves.get(&pc), self.placed.get(&(pc + 1))) else { return };
+        if leaf.kept.is_some() {
+            writeln!(out, "  %leaf_held_{pc} = load ptr, ptr %leaf_{pc}
+  %leaf_known_{pc} = icmp ne ptr %leaf_held_{pc}, null
+  br i1 %leaf_known_{pc}, label %renew_{pc}, label %ask_{pc}
+ask_{pc}:").unwrap();
+        }
+        writeln!(out, "  %leaf_new_{pc} = call ptr @uvm_aot_place_fields(ptr %ctx, i32 {}, i32 {}, i32 {}, i32 {}, i32 {})
+  store ptr %leaf_new_{pc}, ptr %leaf_{pc}
+  %leaf_placed_{pc} = icmp ne ptr %leaf_new_{pc}, null
+  br i1 %leaf_placed_{pc}, label %renew_{pc}, label %build_{pc}, !prof !3
+renew_{pc}:
+  %object_leaf_{pc} = load ptr, ptr %leaf_{pc}", place.record, leaf.layout, operand(leaf.prototype), place.owner,
+            operand(place.field)).unwrap();
+        init_fields(out, &format!("leaf_{pc}"), &leaf.stores);
+        publish(out, &|r| leaf.stores.iter().any(|store| store.register == r && store.temporary));
+        writeln!(out, "  %leaf_count_{pc} = load i32, ptr %pending
+  %leaf_counted_{pc} = add i32 %leaf_count_{pc}, 1
+  store i32 %leaf_counted_{pc}, ptr %pending
+  br label %pc_{}
+build_{pc}:", pc + 1).unwrap();
+        self.forget(out);
     }
 
     /// Construct a record from the frame in its place, if the helper finds one to replace there.
     pub(super) fn place_record(&self, out: &mut String, pc: usize, inputs: (usize, usize), next: &str) {
+        if self.leaves.contains_key(&pc) { return; }
         let Some(Place { record, owner, field, .. }) = self.placed.get(&(pc + 1)).filter(|_| self.framed.contains(&pc)) else {
             return;
         };
-        let field = field.map_or("-1".into(), |field| field.to_string());
+        let field = operand(*field);
         let (layout, inputs) = inputs;
         writeln!(out, "  %renewed_{pc} = call i32 @uvm_aot_place_record(ptr %ctx, i32 {record}, i32 {layout}, i32 {inputs}, i32 {owner}, i32 {field})
   %placed_{pc} = icmp ne i32 %renewed_{pc}, 0
@@ -348,6 +464,9 @@ construct_{pc}:").unwrap();
     pub(super) fn skip_placed(&self, out: &mut String, pc: usize, next: String) -> String {
         let Some(place) = self.placed.get(&pc) else { return next };
         let site = pc - 1;
+        if self.leaves.contains_key(&site) {
+            writeln!(out, "  %leaf_done_{site} = load ptr, ptr %leaf_{site}\n  %placed_{site} = icmp ne ptr %leaf_done_{site}, null").unwrap();
+        }
         if !place.retires {
             writeln!(out, "  br i1 %placed_{site}, label %{next}, label %fallback_store_{pc}\nfallback_store_{pc}:").unwrap();
             return next;
@@ -377,18 +496,12 @@ fallback_store_{pc}:", place.record).unwrap();
         self.indexed_stores.get(&pc).copied()
     }
 
-    pub(super) fn releases(&self, out: &mut String, f: &Function, pc: usize) {
+    pub(super) fn releases(&self, out: &mut String, f: &Function, pc: usize, loans: &Loans) {
         let owners = [self.retired.get(&pc).copied(), self.takes_release(f, pc)];
-        if owners == [None; 2] {
-            return crate::emit_releases(out, f, pc);
-        }
         for row in f.releases_at(pc) {
             let moved = owners.into_iter().flatten().filter_map(|owner| owner.checked_sub(row.first as usize))
                 .filter_map(|bit| 1u32.checked_shl(bit as u32)).fold(0, |mask, bit| mask | bit);
-            let dead = row.dead & !moved;
-            if dead != 0 {
-                writeln!(out, "  call void @uvm_aot_release(ptr %ctx, i32 {}, i32 {dead})", row.first).unwrap();
-            }
+            loans.release(out, pc, row.first as usize, row.dead & !moved);
         }
     }
 
@@ -416,10 +529,11 @@ fallback_store_{pc}:", place.record).unwrap();
         let Some(fields) = self.sites.get(&pc) else {
             return false;
         };
-        let place = self.placed.get(&(pc + 1));
+        // place_fields() has already asked for that address.
+        let place = self.placed.get(&(pc + 1)).filter(|_| !self.leaves.contains_key(&pc));
         let is_direct = place.is_some() || self.emplaced.contains_key(&(pc + 1));
         if let Some(Place { owner, field, .. }) = place {
-            let field = field.map_or("-1".into(), |field| field.to_string());
+            let field = operand(*field);
             writeln!(out, "  %direct_{pc} = call ptr @uvm_aot_place_scalar(ptr %ctx, i32 {dst}, i32 {layout}, i32 {owner}, i32 {field})
   %placed_{pc} = icmp ne ptr %direct_{pc}, null
   br i1 %placed_{pc}, label %placed_ok_{pc}, label %reserve_{pc}, !prof !3
@@ -458,50 +572,58 @@ init_{pc}:"
         if is_direct {
             writeln!(out, "  %object_{pc} = phi ptr [ %direct_{pc}, %placed_ok_{pc} ], [ %fallback_{pc}, %reserve_{pc} ]").unwrap();
         }
-        // The returned address has a single owner until the next boundary.
-        // No calls, re-entry or trapping operations are allowed in the stores.
-        for &Store {
-            offset,
-            register: r,
-            kind,
-            temporary,
-        } in fields
-        {
-            let native = kind.llvm();
-            let id = format!("{pc}_{r}");
-            writeln!(out, "  %init_src_{id} = load {native}, ptr %r{r}").unwrap();
-            let (ty, value) = match kind {
-                Kind::Bool => {
-                    writeln!(out, "  %init_bit_{id} = zext i1 %init_src_{id} to i8").unwrap();
-                    ("i8", format!("%init_bit_{id}"))
-                }
-                Kind::UInt32 => {
-                    writeln!(
-                        out,
-                        "  %init_num_{id} = uitofp i32 %init_src_{id} to double"
-                    )
-                    .unwrap();
-                    ("double", format!("%init_num_{id}"))
-                }
-                _ => (native, format!("%init_src_{id}")),
-            };
-            let align = match ty {
-                "i8" => 1,
-                "i16" => 2,
-                _ => 4,
-            };
-            writeln!(
-                out,
-                "  %init_ptr_{id} = getelementptr i8, ptr %object_{pc}, i32 {offset}
-  store {ty} {value}, ptr %init_ptr_{id}, align {align}, !noalias !2"
-            )
-            .unwrap();
-            if temporary {
-                writeln!(out, "  store i1 false, ptr %dirty_{r}").unwrap();
-            }
-        }
+        init_fields(out, &pc.to_string(), fields);
         writeln!(out, "  br label %{next}").unwrap();
         true
+    }
+}
+
+/// The register or field operand of a helper that takes `u32::MAX` for none.
+fn operand(value: Option<usize>) -> String { value.map_or("-1".into(), |value| value.to_string()) }
+
+/// Write the fields of the record at `%object_{site}`. The address has a single
+/// owner until the next boundary. No calls, re-entry or trapping operations
+/// are allowed in the stores.
+fn init_fields(out: &mut String, site: &str, fields: &[Store]) {
+    for &Store {
+        offset,
+        register: r,
+        kind,
+        temporary,
+    } in fields
+    {
+        let native = kind.llvm();
+        let id = format!("{site}_{r}");
+        writeln!(out, "  %init_src_{id} = load {native}, ptr %r{r}").unwrap();
+        let (ty, value) = match kind {
+            Kind::Bool => {
+                writeln!(out, "  %init_bit_{id} = zext i1 %init_src_{id} to i8").unwrap();
+                ("i8", format!("%init_bit_{id}"))
+            }
+            Kind::UInt32 => {
+                writeln!(
+                    out,
+                    "  %init_num_{id} = uitofp i32 %init_src_{id} to double"
+                )
+                .unwrap();
+                ("double", format!("%init_num_{id}"))
+            }
+            _ => (native, format!("%init_src_{id}")),
+        };
+        let align = match ty {
+            "i8" => 1,
+            "i16" => 2,
+            _ => 4,
+        };
+        writeln!(
+            out,
+            "  %init_ptr_{id} = getelementptr i8, ptr %object_{site}, i32 {offset}
+  store {ty} {value}, ptr %init_ptr_{id}, align {align}, !noalias !2"
+        )
+        .unwrap();
+        if temporary {
+            writeln!(out, "  store i1 false, ptr %dirty_{r}").unwrap();
+        }
     }
 }
 

@@ -67,8 +67,8 @@ pub(super) struct Context<'a> {
     /// Another lowering can step over the labels which clear a pointer.
     pub fused: bool,
     pub layout: Option<Layout10>,
-    /// Element reads which can return the view of the record they store, and
-    /// the register that receives it.
+    /// Reads of a list or variable which can return the view of the record
+    /// they store, and the register that receives it.
     pub opens: BTreeMap<usize, usize>,
     /// Loads which leave their register alone while it has the same record.
     pub staged: &'a Staged,
@@ -83,6 +83,9 @@ fn access(f: &Function, a: &Analysis, pc: usize) -> Option<(usize, usize, usize,
     let same = kind == field || opcode == 74 && kind == Kind::UInt32 && field == Kind::Number;
     same.then_some((value, receiver, c, opcode == 74))
 }
+
+/// The record of a scalar field access that a view can serve.
+pub(super) fn receiver(f: &Function, a: &Analysis, pc: usize) -> Option<usize> { access(f, a, pc).map(|(_, receiver, ..)| receiver) }
 
 /// Stores which may consume the native local. Its producers must keep one.
 /// `Views::plan` decides which of them really do.
@@ -348,6 +351,12 @@ impl Views {
     /// The layout which the element read at `pc` looks for.
     pub(super) fn opens(&self, pc: usize) -> Option<usize> {
         self.opens.get(&pc).copied()
+    }
+
+    /// Whether the access at `pc` uses the pointer that such a read stored in
+    /// the local of `register`, on every path.
+    pub(super) fn supplied(&self, pc: usize, register: usize) -> bool {
+        self.sites.get(&pc).is_some_and(|site| site.receiver == register && site.view == register && site.held == Held::Yes)
     }
 
     pub(super) fn reset(&self, out: &mut String, start: usize) {

@@ -4,14 +4,14 @@ import assert from 'node:assert/strict';
 import { compareTyped } from './typed-executors.mjs';
 
 // The field operand of each record that goes straight to its place. Generated code or the helper writes the fields.
-const places = ir => [...ir.matchAll(/call (?:ptr @uvm_aot_place_scalar|i32 @uvm_aot_place_record)\(ptr %ctx,.*, i32 (-?\d+)\)/g)];
+const places = ir => [...ir.matchAll(/call (?:ptr @uvm_aot_place_(?:scalar|fields)|i32 @uvm_aot_place_record)\(ptr %ctx,.*, i32 (-?\d+)\)/g)];
 const variables = ir => places(ir).filter(([, field]) => field === '-1').length;
 const fields = ir => places(ir).length - variables(ir);
 
-const instances = ir => [...ir.matchAll(/call i32 @uvm_aot_place_record\(ptr %ctx/g)].length;
+const instances = ir => [...ir.matchAll(/call (?:ptr @uvm_aot_place_fields|i32 @uvm_aot_place_record)\(ptr %ctx/g)].length;
 // Places whose old record first leaves the dead registers that read it.
 const freed = ir => ir.split(/^pc_\d+:$/m)
-	.filter(block => /@uvm_aot_release\(ptr[^]*@uvm_aot_place_(?:scalar|record)\(ptr/.test(block)).length;
+	.filter(block => /@uvm_aot_release\(ptr[^]*@uvm_aot_place_(?:scalar|fields|record)\(ptr/.test(block)).length;
 
 const POINT = `interface Point { x: i32; y: f64; }
 function point(n: i32): Point { return { x: n, y: n * 0.5 }; }

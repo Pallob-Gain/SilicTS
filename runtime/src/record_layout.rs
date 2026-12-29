@@ -435,6 +435,12 @@ impl Packed {
         }
         true
     }
+    /// The words of a complete body with this layout. Its fields can become
+    /// those of a new record.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    pub(crate) fn renewable(&mut self, layout: &LayoutRef) -> Option<*mut u8> {
+        (self.layout.same(layout) && self.len() == self.layout.fields.len()).then(|| self.words.as_mut_ptr().cast())
+    }
     /// The scalar words, if the leading fields are initialized and in place.
     pub(crate) fn view(&mut self, expected: &Layout, fields: usize) -> Option<*mut u8> {
         (fields <= self.len() && self.layout.starts_like(expected, fields)).then(|| self.words.as_mut_ptr().cast())

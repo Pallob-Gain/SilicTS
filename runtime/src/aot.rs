@@ -3479,6 +3479,8 @@ pub const ARRAY_CONSTRUCTION: u32 = 1 << 16;
 pub const RETIRED_DESTINATION: u32 = 1 << 17;
 /// The owner of `uvm_aot_place_scalar` is a captured variable, not a field.
 pub const PLACE_IN_VARIABLE: usize = u32::MAX as usize;
+/// The record of `uvm_aot_place_fields` has no prototype.
+pub const NO_PROTOTYPE: usize = u32::MAX as usize;
 /// A fixed SEQ_SET whose freshly constructed source dies at the next PC.
 pub const ARRAY_MOVE_SOURCE: u32 = 1 << 16;
 /// Fixed SEQ_SET passes a native i32 index. Consume the fresh source on
@@ -3536,6 +3538,33 @@ pub unsafe extern "C" fn uvm_aot_place_record(
 ) -> i32 {
     machine(ctx).renew_record(dst as usize, layout as usize, inputs as usize, Some((owner as usize, field as usize)))
         .into()
+}
+
+/// `uvm_aot_place_record` for a caller that has all scalar fields in native
+/// locals. It writes each of them right after this call, at the offsets of the
+/// layout. Null changes nothing that the program can see and requires both
+/// instructions. The address stays valid like that of an open record view.
+/// # Safety
+/// As for `uvm_aot_place_scalar`. `prototype` is the first input of the STRUCT_NEW,
+/// or `NO_PROTOTYPE` for the literal undefined.
+#[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_place_fields(
+    ctx: *mut Context, dst: u32, layout: u32, prototype: u32, owner: u32, field: u32,
+) -> *mut u8 {
+    machine(ctx).place_fields(dst as usize, layout as usize, prototype as usize, owner as usize, field as usize)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// `uvm_aot_record_view` of the record in the captured variable `cell`. The
+/// variable stays its only owner here, so nothing has to be released.
+/// # Safety
+/// The caller ends its use of the address before any instruction that can
+/// store in a variable that holds references, or run application code.
+#[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_cell_view(ctx: *mut Context, cell: u32, want: u32) -> *mut u8 {
+    machine(ctx).cell_view(cell as usize, want).unwrap_or(std::ptr::null_mut())
 }
 
 /// Attempt array-local construction. Null leaves the old element intact
