@@ -329,6 +329,12 @@ define i32 @uvm_aot_fn_1(ptr %ctx) {
 		[...frames, ['uvm_aot_try_emplace_scalar', 96], machine('try_emplace_scalar', 192)]);
 	assert.equal(placed.callPaths.try_emplace_scalar, 96 + 192 + 160 + 144 + 48 + 64 + 144);
 	assert.equal(placed.runtimeReserveBytes, 24576 + 1024); // Rounded up to the next 256-byte boundary.
+	const stored = measure(llvm.replace('%second =', '%stored = call ptr @uvm_aot_place_scalar(ptr %ctx, i32 5, i32 0, i32 1, i32 -1)\n %second ='),
+		[...frames, ['uvm_aot_place_scalar', 96], machine('place_scalar', 192),
+			['_ZN11uvm_runtime6values8Registry12known_charge17hdeadbeefE', 32],
+			['_ZN11uvm_runtime6values8Registry10take_known17hdeadbeefE', 32],
+			['_ZN11uvm_runtime5typed4heap4Heap6single17hdeadbeefE', 64]]);
+	assert.equal(stored.callPaths.place_scalar, 96 + 192 + 32 + 64 + 144);
 	const grouped = measure(llvm.replace('%second =', '%run = call ptr @uvm_aot_try_emplace_run(ptr %ctx, i32 5, i32 0, i32 1, i32 0, i32 16)\n %second ='),
 		[...frames, ['uvm_aot_try_emplace_run', 96], machine('try_emplace_run', 192),
 			['_ZN11uvm_runtime6values8Registry15try_emplace_run17hdeadbeefE', 64],

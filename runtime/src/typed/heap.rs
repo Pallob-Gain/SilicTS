@@ -107,9 +107,20 @@ impl super::reuse::Block for Raw {
 struct Descriptor {
     layout: LayoutRef,
     totals: Rc<Totals>,
+    // The layout constant of the native constructions, or NO_CONSTANT.
+    // Constants never change, so it stands for a comparison of the layouts.
+    constant: Cell<u16>,
     // Final release need not dereference LayoutRef.
     #[cfg(feature = "scalar-pages")]
     bytes: u16,
+}
+
+const NO_CONSTANT: u16 = u16::MAX;
+
+/// The short form of a layout constant. The last number never matches.
+#[inline]
+fn short(constant: usize) -> Option<u16> {
+    u16::try_from(constant).ok().filter(|&constant| constant != NO_CONSTANT)
 }
 
 // For dense stores, amortize a system heap allocation across eight bodies.
@@ -369,6 +380,40 @@ impl Heap {
         self.2.as_ref().is_some_and(|batch| batch.descriptor.layout.same(layout))
     }
 
+    /// The charge of a record with this layout constant, if one of the last
+    /// descriptors belongs to it. take_known() then needs no layout.
+    #[inline]
+    pub(crate) fn known_charge(&mut self, constant: usize) -> Option<usize> {
+        let constant = short(constant)?;
+        let matches = |known: &Option<Rc<Descriptor>>| known.as_ref().is_some_and(|d| d.constant.get() == constant);
+        if !matches(&self.0) {
+            #[cfg(feature = "scalar-pages")]
+            if matches(&self.1) { std::mem::swap(&mut self.0, &mut self.1); } else { return None; }
+            #[cfg(not(feature = "scalar-pages"))]
+            return None;
+        }
+        self.0.as_ref().map(|d| d.charge())
+    }
+
+    /// A single record for the constant that known_charge() has just found.
+    #[inline]
+    pub(crate) fn take_known(&self) -> Option<ObjRef> {
+        self.0.as_ref().map(Self::single)
+    }
+
+    fn single(descriptor: &Rc<Descriptor>) -> ObjRef {
+        let totals = &descriptor.totals;
+        let words = descriptor.byte_len() / 8;
+        let block = totals.block(words).publish(descriptor, 1);
+        totals.bytes.set(totals.bytes.get() + descriptor.charge());
+        totals.live.set(totals.live.get() + 1);
+        // SAFETY: The block has a header and `words` body words after it.
+        unsafe {
+            let count = NonNull::new_unchecked(&raw mut (*block.as_ptr()).live);
+            ObjRef { body: block.add(1).cast(), count, block }
+        }
+    }
+
     /// `batch` names the layout constant of a record that joins an array.
     pub(crate) fn reserve_for(&mut self, layout: &LayoutRef, batch: Option<usize>) -> ObjRef {
         // A grouped page owns its descriptors. Take the common path before
@@ -399,31 +444,22 @@ impl Heap {
                 let totals = previous.as_ref().map(|d| d.totals.clone()).unwrap_or_default();
                 self.0 = Some(Rc::new(Descriptor {
                     layout: layout.clone(), totals,
+                    constant: Cell::new(NO_CONSTANT),
                     #[cfg(feature = "scalar-pages")]
                     bytes: layout.byte_len() as u16,
                 }));
             }
         }
         let descriptor = self.0.as_ref().unwrap();
-        let totals = &descriptor.totals;
-        let size = descriptor.charge();
-        let count = descriptor.byte_len() / 8;
         #[cfg(feature = "scalar-pages")]
-        if start_batch && count <= MAX_BATCH_WORDS && totals.live.get() >= WARM_LIVE {
+        if start_batch && descriptor.byte_len() / 8 <= MAX_BATCH_WORDS && descriptor.totals.live.get() >= WARM_LIVE {
             let mut open = Batch { descriptor: descriptor.clone(), next: GROUP, constant: batch };
             if let Some(record) = open.take() {
                 self.2 = Some(open);
                 return record;
             }
         }
-        let block = totals.block(count).publish(descriptor, 1);
-        totals.bytes.set(totals.bytes.get() + size);
-        totals.live.set(totals.live.get() + 1);
-        // SAFETY: The block has a header and `count` body words after it.
-        unsafe {
-            let count = NonNull::new_unchecked(&raw mut (*block.as_ptr()).live);
-            ObjRef { body: block.add(1).cast(), count, block }
-        }
+        Self::single(descriptor)
     }
 }
 
@@ -512,6 +548,44 @@ impl ObjRef {
     #[inline]
     pub(crate) fn class_id(&self) -> u16 {
         self.descriptor().layout.class_id
+    }
+
+    /// Name the layout constant of this record for later constructions.
+    #[inline]
+    pub(crate) fn name(&self, constant: usize) {
+        if let Some(constant) = short(constant) { self.descriptor().constant.set(constant); }
+    }
+
+    /// The charge of a record that nothing else owns, if it has the layout of
+    /// this constant. A new record can then use its memory.
+    #[inline]
+    pub(crate) fn renewable(&self, constant: usize) -> Option<usize> {
+        // SAFETY: This owner keeps its record alive.
+        if unsafe { self.count.as_ref() }.get() != 1 { return None; }
+        let descriptor = self.descriptor();
+        (Some(descriptor.constant.get()) == short(constant)).then(|| descriptor.charge())
+    }
+
+    /// The same for a layout that has no number.
+    pub(crate) fn renewable_as(&self, layout: &LayoutRef) -> Option<usize> {
+        let descriptor = self.descriptor();
+        // SAFETY: This owner keeps its record alive.
+        let is_only = unsafe { self.count.as_ref() }.get() == 1;
+        (is_only && descriptor.layout.same(layout)).then(|| descriptor.charge())
+    }
+
+    /// Give the record the fields of a new one. False changes nothing.
+    pub(crate) fn renew(&self, fields: &[Option<Value>]) -> bool {
+        let own = self.descriptor().layout.fields();
+        let bits = |field: &Field, value: &Option<Value>| value.as_ref()
+            .and_then(|value| aot::scalar_bits(value, field.kind.into()));
+        if own.len() != fields.len() || own.iter().zip(fields).any(|(field, value)| bits(field, value).is_none()) {
+            return false;
+        }
+        for (field, value) in own.iter().zip(fields) {
+            if let Some(bits) = bits(field, value) { self.write(field, bits); }
+        }
+        true
     }
 
     pub(crate) fn init_address(&self) -> *mut u8 {

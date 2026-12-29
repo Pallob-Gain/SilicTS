@@ -82,7 +82,7 @@ fn constructing_on_an_open_page_keeps_quota_collection_and_failure_order() {
                 paged += usize::from(m.native.values.record_page_open(id));
                 if i == 20 { m.retained_storage = None; }
                 if i == 25 { m.native.values.request_collection(); }
-                let address = m.alloc_scalar(i, id, hint).unwrap();
+                let address = m.alloc_scalar(i, id, hint, false).unwrap();
                 unsafe { address.cast::<crate::primitives::Bits>().write(crate::primitives::Bits(i as u64)) };
                 trace.push((m.retained_storage, m.native.values.container_slots(), None));
             }
@@ -90,20 +90,20 @@ fn constructing_on_an_open_page_keeps_quota_collection_and_failure_order() {
             // An occupied destination releases its old value after admission.
             m.registers[36] = Some(Value::String("some text which is long".into()));
             m.invocation.register_strings = 23;
-            m.alloc_scalar(36, 0, hint).unwrap();
+            m.alloc_scalar(36, 0, hint, false).unwrap();
             trace.push((m.retained_storage, m.invocation.register_strings, None));
-            m.alloc_scalar(36, 0, hint).unwrap();
+            m.alloc_scalar(36, 0, hint, false).unwrap();
             assert_eq!(m.native.values.container_slots(), 37);
             // Constants which are not layouts, and registers out of range.
-            let wrong = m.alloc_scalar(37, 2, hint).unwrap_err();
-            let missing = m.alloc_scalar(37, 9, hint).unwrap_err();
-            let outside = m.alloc_scalar(99, 0, hint).unwrap_err();
+            let wrong = m.alloc_scalar(37, 2, hint, false).unwrap_err();
+            let missing = m.alloc_scalar(37, 9, hint, false).unwrap_err();
+            let outside = m.alloc_scalar(99, 0, hint, false).unwrap_err();
             trace.push((None, 0, Some([wrong, missing, outside].join("/"))));
             // The last byte fits. The next record fails and leaves its slot.
             let used = m.native.retained_storage_bytes();
             *m.live_strings = MAX_STRING_STORAGE_BYTES - used - 16;
-            m.alloc_scalar(38, 0, hint).unwrap();
-            let error = m.alloc_scalar(39, 0, hint).unwrap_err();
+            m.alloc_scalar(38, 0, hint, false).unwrap();
+            let error = m.alloc_scalar(39, 0, hint, false).unwrap_err();
             assert!(m.registers[39].is_none());
             trace.push((None, m.native.retained_storage_bytes(), Some(error)));
             *m.live_strings = 0;

@@ -1299,6 +1299,13 @@ impl Machine<'_> {
                         video::Operation::FindMarker | video::Operation::Mounted
                     ))
                 ));
+        #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+        if OPCODE == 72 && (cfg!(target_os = "espidf") || self.compiled.is_some())
+            && matches!(self.registers.get(a), Some(Some(Value::Object(_) | Value::Heap(_))))
+            && self.renew_record(a, b, c, None)
+        {
+            return OK;
+        }
         // This is shared by the interpreter and every AOT opcode helper. Only
         // operations already classified as unable to grow retained storage can
         // keep the cached bound. Calls/async/native operations default to dirty.
@@ -1672,37 +1679,155 @@ impl Machine<'_> {
     // checks, exactly as it does for the interpreter's STRUCT_NEW.
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     #[inline(always)]
-    pub(super) fn alloc_scalar(&mut self, dst: usize, layout_id: usize, batch: bool) -> Result<*mut u8> {
-        #[cfg(feature = "reuse-scalar-block")]
-        if batch {
-            if let Some(address) = self.open_scalar(dst, layout_id) { return Ok(address); }
-        }
+    pub(super) fn alloc_scalar(&mut self, dst: usize, layout_id: usize, batch: bool, retired: bool) -> Result<*mut u8> {
+        if let Some(address) = self.quick_scalar(dst, layout_id, batch) { return Ok(address); }
+        // Near a limit the old value must be gone before the first check.
+        if retired { self.release_slots(dst, 1); }
         self.admit_scalar(dst, layout_id, batch.then_some(layout_id))
     }
 
-    // Records that join an array usually find a page with free slots. Decline
-    // before any effect if a collection, a scan or the old destination value
-    // needs attention. The checked path below then decides everything again.
-    #[cfg(feature = "reuse-scalar-block")]
+    /// The owner bound and all bytes in use, if no collection is due.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
     #[inline(always)]
-    fn open_scalar(&mut self, dst: usize, layout_id: usize) -> Option<*mut u8> {
-        if !matches!(self.registers.get(dst), Some(None)) || !self.native.gc_quiet() { return None; }
+    fn quiet_storage(&self) -> Option<(usize, usize)> {
+        if !self.native.gc_quiet() { return None; }
         let bound = self.retained_storage?;
         let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
-        let used = active.saturating_add(bound + self.native.external_retained_storage_bytes());
-        #[cfg(debug_assertions)]
-        if self.native.values.record_page_open(layout_id) {
-            let Some(Value::RecordLayout(layout)) = self.constants.get(layout_id) else { return None };
-            debug_assert!(self.native.values.record_page_serves(layout));
+        Some((bound, active.saturating_add(bound + self.native.external_retained_storage_bytes())))
+    }
+
+    /// STRUCT_NEW without a layout, a scan or a text charge. Decline before
+    /// any effect if a collection, a limit or the old destination value needs
+    /// attention. The checked path then decides everything again.
+    ///
+    /// The slot can hold the last owner of a record with the same layout. No
+    /// code can still reach that one, so the new record takes its memory. This
+    /// needs the room for both records, as the checked path does.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    #[inline(always)]
+    fn quick_scalar(&mut self, dst: usize, layout_id: usize, batch: bool) -> Option<*mut u8> {
+        let (bound, used) = self.quiet_storage()?;
+        let values = &mut self.native.values;
+        match self.registers.get(dst)? {
+            Some(Value::Heap(old)) => if let Some(charge) = old.renewable(layout_id) {
+                return values.admits_scalar(used, charge).then(|| old.init_address());
+            },
+            None => {}
+            _ => return None,
         }
-        let (record, charge) = self.native.values.try_open_slot(layout_id, used)?;
+        #[cfg(feature = "reuse-scalar-block")]
+        #[cfg(debug_assertions)]
+        if values.record_page_open(layout_id) {
+            let Some(Value::RecordLayout(layout)) = self.constants.get(layout_id) else { return None };
+            debug_assert!(values.record_page_serves(layout));
+        }
+        // Records that join an array usually find a page with free slots.
+        #[cfg(feature = "reuse-scalar-block")]
+        let paged = if batch { Some(values.try_open_slot(layout_id, used)?) } else { None };
+        #[cfg(not(feature = "reuse-scalar-block"))]
+        let (paged, _) = (None, batch);
+        let (record, charge) = match paged {
+            Some(record) => record,
+            None => {
+                let charge = values.known_charge(layout_id)?;
+                if !values.admits_scalar(used, charge) { return None; }
+                (values.take_known(charge)?, charge)
+            }
+        };
         self.retained_storage = Some(bound + charge);
         let address = record.init_address();
-        // An empty slot has no text charge and nothing to release.
-        let old = self.registers[dst].replace(Value::Heap(record));
-        debug_assert!(old.is_none());
-        std::mem::forget(old);
+        match &mut self.registers[dst] {
+            Some(Value::Heap(old)) => *old = record,
+            // An empty slot has no text charge and nothing to release.
+            empty => std::mem::forget(empty.replace(Value::Heap(record))),
+        }
         Some(address)
+    }
+
+    /// STRUCT_NEW and the store of its only copy in a captured variable
+    /// (`field` is `PLACE_IN_VARIABLE`) or a managed field, if that place
+    /// holds a scalar record. The new record takes the memory of the old one
+    /// if nothing else owns it. None has no visible effect. Both instructions
+    /// then run on their own.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    pub(super) fn place_scalar(
+        &mut self, dst: usize, layout_id: usize, owner: usize, field: usize,
+    ) -> Option<*mut u8> {
+        let (bound, used) = self.quiet_storage()?;
+        if !matches!(self.registers.get(dst)?, None | Some(Value::Heap(_))) { return None; }
+        let charge = self.native.values.known_charge(layout_id)?;
+        if !self.native.values.admits_scalar(used, charge) { return None; }
+        // STRUCT_NEW overwrites the temporary. It often holds the old record
+        // too. After the check above, no order of these releases can fail.
+        drop(self.registers[dst].take());
+        let values = &mut self.native.values;
+        let mut place = |held: &mut Value| {
+            let Value::Heap(old) = held else { return None };
+            if old.renewable(layout_id).is_some() { return Some((old.init_address(), 0)); }
+            let record = values.take_known(charge)?;
+            let address = record.init_address();
+            *old = record;
+            Some((address, charge))
+        };
+        let holder = self.registers.get(owner)?.as_ref()?;
+        let (address, growth) = Self::in_place(self.constants, holder, field, &mut place)??;
+        self.retained_storage = Some(bound + growth);
+        Some(address)
+    }
+
+    /// Run `action` on the value of a captured variable or a managed field.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    #[inline(always)]
+    fn in_place<T>(
+        _constants: &[Value], holder: &Value, field: usize, action: impl FnOnce(&mut Value) -> T,
+    ) -> Option<T> {
+        match holder {
+            Value::Cell(cell) if field == aot::PLACE_IN_VARIABLE => Some(action(&mut *cell.try_borrow_mut().ok()?)),
+            #[cfg(any(not(target_os = "espidf"), feature = "rooted-fields"))]
+            Value::Object(object) if field != aot::PLACE_IN_VARIABLE => {
+                let Some(Value::String(key)) = _constants.get(field & 0xffff) else { return None };
+                let mut object = object.try_borrow_mut().ok()?;
+                let crate::object_shapes::Properties::Mixed(body) = &mut object.properties else { return None };
+                let index = body.root_index(key, field >> 24)?;
+                Some(action(body.root_mut(index)?))
+            }
+            _ => None,
+        }
+    }
+
+    /// STRUCT_NEW with scalar fields from the frame, in the memory of the
+    /// record that it replaces: in the variable or field of place_scalar(), or
+    /// in the destination itself. False has no visible effect.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    pub(super) fn renew_record(
+        &mut self, dst: usize, layout_id: usize, inputs: usize, place: Option<(usize, usize)>,
+    ) -> bool {
+        if !self.native.gc_quiet() { return false; }
+        let Some(Value::RecordLayout(layout)) = self.constants.get(layout_id) else { return false };
+        let Some(inputs) = struct_inputs(inputs, self.registers.len()).filter(|inputs| !inputs.contains(&dst)) else {
+            return false;
+        };
+        let active = *self.live_strings + self.invocation.register_strings + self.suspended_strings;
+        let used = active.saturating_add(self.native.retained_storage_bound(&mut self.retained_storage));
+        // STRUCT_NEW overwrites the temporary. It often holds the old record too.
+        if place.is_some() {
+            match self.registers.get_mut(dst) {
+                Some(slot @ (None | Some(Value::Object(_) | Value::Heap(_)))) => drop(slot.take()),
+                _ => return false,
+            }
+        }
+        let Some(Some(prototype)) = self.registers.get(inputs.start) else { return false };
+        let fields = &self.registers[inputs.start + 1..inputs.end];
+        let values = &mut self.native.values;
+        let renew = |held: &mut Value| values.renew_record(held, layout, prototype, fields, used);
+        match place {
+            Some((owner, field)) => {
+                let Some(Some(holder)) = self.registers.get(owner) else { return false };
+                Self::in_place(self.constants, holder, field, renew).unwrap_or(false)
+            }
+            None => matches!(self.registers.get(dst), Some(Some(old))
+                if values.renew_record(old, layout, prototype, fields, used)),
+        }
     }
 
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
@@ -1727,6 +1852,7 @@ impl Machine<'_> {
             let other = active.saturating_add(self.native.non_value_storage_bytes());
             self.native.values.reserve_native_struct(layout, other, batch)?
         };
+        record.name(layout_id);
         let address = record.init_address();
         self.assign(dst, Value::Heap(record))?;
         Ok(address)
@@ -4740,6 +4866,9 @@ mod aot_refs_tests;
 #[cfg(test)]
 #[path = "closure_calls_tests.rs"]
 mod closure_calls_tests;
+#[cfg(test)]
+#[path = "aot_reuse_tests.rs"]
+mod aot_reuse_tests;
 
 #[cfg(test)]
 mod accounting_tests {

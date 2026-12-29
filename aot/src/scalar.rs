@@ -5355,9 +5355,11 @@ pub(super) fn emit(
                     writeln!(out, "  br label %{next}").unwrap();
                     continue;
                 }
-                if matches!(opcode, 0 | 3 | 72) && constructors.emit(out, pc, a, b, &next) {
+                if matches!(opcode, 0 | 3 | 72) && constructors.emit(out, function, pc, a, b, &next) {
                     continue;
                 }
+                let next = constructors.skip_placed(out, pc, next);
+                if opcode == 72 { constructors.place_record(out, pc, (b, c), &next); }
                 if let Some((index, source)) = constructors.indexed_store(pc) {
                     if constructors.emplaced(pc) {
                         writeln!(out, "  br i1 %placed_{}, label %{next}, label %fallback_store_{pc}\nfallback_store_{pc}:", pc - 1).unwrap();

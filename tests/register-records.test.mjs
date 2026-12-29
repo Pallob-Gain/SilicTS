@@ -2,7 +2,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { compileSourceArtifact } from '../compiler/index.mjs';
-import { OP } from '../compiler/opcodes.mjs';
+import { OP, REP } from '../compiler/opcodes.mjs';
+import { registerRecords } from '../compiler/register-records.mjs';
 import { compareAll } from './compare-programs.mjs';
 import { compareTyped } from './typed-executors.mjs';
 import { nativeFunctions } from './native-ir.mjs';
@@ -120,6 +121,27 @@ function run(count: i32): void { let last: Name | null = null; for (let i = 0; i
 run(5); console.log(text);`, '-a1a1a3a3'],
 	['a boolean of the test', FIND + loop('const p = find(i), known = p !== null; if (known) sum += 1; if (p !== null && known) sum += p.x;'), '33'],
 ]));
+
+// The source always compares copies of its variables. A later pass could compare the variables themselves.
+test('a comparison with a variable that is null for now tests the other side', () => {
+	const constants = [undefined, null, { recordLayout: [['x', 6]] }, { primitive: 6, bits: '7' }], layout = 2 << 16 | 3;
+	const constant = value => {
+		const text = JSON.stringify(value), at = constants.findIndex(other => other === value || !!value && JSON.stringify(other) === text);
+		return at < 0 ? constants.push(value) - 1 : at;
+	};
+	for (const sides of [[5, 2], [2, 5]]) {
+		const instructions = [
+			[OP.CONST, 2, 1, 0], [OP.CONST, 3, 0, 0], [OP.CONST, 4, 3, 0], [OP.STRUCT_NEW, 5, 2, layout],
+			[OP.EQ, 6, ...sides], [OP.JUMP_FALSE, 1, 0, 7],
+			[OP.STRUCT_NEW, 2, 2, layout], [OP.TAG_TEST, 7, 2, 1 << REP.NULL], [OP.JUMP_FALSE, 7, 0, 10],
+			[OP.RETURN, 7, 0, 0], [OP.RETURN, 6, 0, 0]];
+		const fn = { id: 0, name: 'run', instructions, registers: 8, positions: instructions.map(() => 0) };
+		assert.ok(registerRecords({ constants, constant, functions: [fn], callables: [{ fn: 0, arity: 2 }], handlers: [], states: [] }));
+		const written = fn.instructions.find(([, register]) => register === 6);
+		assert.deepEqual([written[0], constants[written[2]]], [OP.CONST, false], sides.join());
+		assert.ok(!fn.instructions.some(([op]) => op === OP.STRUCT_NEW || op === OP.EQ));
+	}
+});
 
 test('an assertion about an absent object still stops the program', async t => {
 	for (const [title, body, lines] of [['some', 'const p = find(i + 1)!; console.log(p.x);', ['1', '2']], ['none', 'let p: Point | null = null; if (i > 5) p = find(i); console.log(i); console.log(p!.x);', ['0']]]) await t.test(title, t => {

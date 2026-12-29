@@ -381,12 +381,13 @@ function executed(source) {
 test('undecorated class construction runs no decorator bookkeeping', () => {
 	// A plain class constructs with operations 27 and OBJECT and one INVOKE of a
 	// constructor that defines its fields directly: 90 instructions per new Point
-	// when this was written, against 435 with the decorator lowering.
+	// when this was written, against 435 with the decorator lowering. The list
+	// keeps each object. Registers would hold the fields of one that nobody else sees.
 	const point = count => executed(`
 		class Point {x:int;y:int;z:int;constructor(x:int,y:int,z:int){this.x=x;this.y=y;this.z=z;}}
-		let latest=new Point(0,0,0);for(let i=0;i<${count};i++)latest=new Point(i,1,2);console.log(latest.x);
+		const all=[new Point(0,0,0)];for(let i=0;i<${count};i++)all.push(new Point(i,1,2));console.log(all.length);
 	`);
-	const loop = count => executed(`let latest=0;for(let i=0;i<${count};i++)latest=i;console.log(latest);`);
+	const loop = count => executed(`const all=[0];for(let i=0;i<${count};i++)all.push(i);console.log(all.length);`);
 	const perConstruction = (point(10) - point(0) - (loop(10) - loop(0))) / 10;
 	assert.ok(perConstruction > 0 && perConstruction <= 100, `new Point executed ${perConstruction} instructions`);
 });

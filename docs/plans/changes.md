@@ -887,6 +887,13 @@ allocation either. Its calls belong to the `await`.
   function that returns a record to the heap gives them up too.
 - `[a, b] = [b, a]` still creates its list, because the pattern of an assignment uses
   an iterator. An instance stays in memory if one of its methods keeps its own call.
+- A record that stays in memory costs less. The native construction finds its layout
+  by the number of the constant and tests all limits at once. Near a limit it runs the
+  old path, so a quota stops the same record as before.
+- `last = point(i)` and `this.pos = this.pos.plus(v)` write the new record into the
+  memory of the old one, if no other name has it
+  ([rules](../spec/aot-abi-v10.md#memory-of-a-replaced-record)). Such a loop needs
+  no allocation. For an instance this saves two blocks and a scan of the registry.
 
 No board or simulator timing exists yet for this change.
 
