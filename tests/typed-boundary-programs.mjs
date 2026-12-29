@@ -3,8 +3,8 @@ import { compileSourceArtifact } from '../compiler/index.mjs';
 import { CURRENT_PACKAGE_VERSION } from '../compiler/opcodes.mjs';
 import { instructionOffset, packageSections } from './package-sections.mjs';
 
-export function compile(source, packageVersion = CURRENT_PACKAGE_VERSION) {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'app.ts', packageVersion });
+export function compile(source, packageVersion = CURRENT_PACKAGE_VERSION, options = {}) {
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'app.ts', packageVersion, ...options });
 	let signature = packageSections(binary).signatures;
 	const functions = sourceMap.functions.map(({ name, id }) => {
 		const first = instructionOffset(binary, id), start = signature;

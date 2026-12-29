@@ -8,6 +8,9 @@ import { MACHINE_OP } from '../compiler/numeric-bytecode.mjs';
 import { REP, markBoundaries } from '../compiler/types.mjs';
 import { compile, source } from './typed-boundary-programs.mjs';
 
+// Every call stays a call, so its target and its arguments can be read.
+const compileCalls = program => compile(program, undefined, { expandCalls: false });
+
 function rejectsLegacy(program) {
 	assert.throws(() => compile(program, 37), new RegExp(`Package version must be ${CURRENT_PACKAGE_VERSION}`));
 }
@@ -35,9 +38,12 @@ test('direct signatures propagate independently and typeof only unboxes exact si
 		assert.ok(!instructions.some(i => i.op === OP.VALUE_OP && [VALUE.ARRAY, VALUE.DEFINE].includes(i.b)));
 	}
 	// Both arguments still run, each with the counter's cell.
-	const mark = functions.findIndex(f => f.name === 'mark');
-	for (const loop of ['copyLoop', 'beforeMutation'])
-		assert.equal(body(loop).filter(i => i.op === OP.CALL && i.b === mark && (i.c >>> 16) === 1).length, 2);
+	const calls = compileCalls(source), mark = calls.functions.findIndex(f => f.name === 'mark');
+	for (const loop of ['copyLoop', 'beforeMutation']) {
+		assert.equal(calls.body(loop).filter(i => i.op === OP.CALL && i.b === mark && (i.c >>> 16) === 1).length, 2);
+		assert.ok(!body(loop).some(i => i.op === OP.CALL));
+		assert.equal(body(loop).filter(i => i.op === OP.CELL_SET).length, 2);
+	}
 	assert.equal(body('applyLoop').filter(i => i.op === OP.INVOKE && (i.c >>> 16) === 2).length, 1);
 	// Each check loads the argument into its typed local.
 	assert.deepEqual(body('accumulate').slice(0, 2).map(i => [i.op, i.a, i.b, i.c]),
@@ -257,7 +263,7 @@ test('UVM40 checks setter inputs and private decorator and spread state only', (
 });
 
 test('loop inlining caps expansion and evaluates each argument once, even with two uses', () => {
-	const { body, functions } = compile(`
+	const program = `
 		let calls = 0;
 		function next() { return ++calls; }
 		function twice(x: f64) { return x + x; }
@@ -271,12 +277,16 @@ test('loop inlining caps expansion and evaluates each argument once, even with t
 			return result;
 		}
 		console.log(hot(), calls);
-	`);
-	const twice = functions.find(f => f.name === 'twice');
-	const code = body('hot');
-	assert.equal(code.filter(ins => ins.op === OP.CALL && ins.b === twice.id).length, 1);
-	assert.equal(code.filter(ins => binary64(ins, MACHINE_OP.ADD) && ins.b === (ins.c >>> 16)).length, 2);
-	assert.equal(code.filter(ins => ins.op === OP.INVOKE || ins.op === OP.CALL && ins.b !== twice.id).length, 1);
+	`;
+	for (const [{ body, functions }, others] of [[compile(program), 0], [compileCalls(program), 1]]) {
+		const twice = functions.find(f => f.name === 'twice');
+		const code = body('hot');
+		assert.equal(code.filter(ins => ins.op === OP.CALL && ins.b === twice.id).length, 1);
+		assert.equal(code.filter(ins => binary64(ins, MACHINE_OP.ADD) && ins.b === (ins.c >>> 16)).length, 2);
+		// The program itself contains the body of next.
+		assert.equal(code.filter(ins => ins.op === OP.INVOKE || ins.op === OP.CALL && ins.b !== twice.id).length, others);
+		assert.equal(code.filter(ins => ins.op === OP.CELL_SET).length, 1 - others);
+	}
 });
 
 test('a competing entry or an overwritten source prevents branch narrowing', () => {
@@ -309,7 +319,7 @@ test('method replacement is rejected, but a callable data field stays writable',
 });
 
 test('direct targets follow construction and keep polymorphism when an override is possible', () => {
-	const { body, functions } = compile(source);
+	const { body, functions } = compileCalls(source);
 	const method = name => functions.find(f => f.name.startsWith(name + '_run_')).id;
 	const base = method('Base'), child = method('Child');
 	const direct = name => body(name).filter(i => i.op === OP.CALL && (i.b === base || i.b === child)).map(i => i.b);

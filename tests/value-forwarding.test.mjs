@@ -98,8 +98,8 @@ const source = `
 	console.log(mixed('text'), mixed(4));
 `;
 
-function compile() {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'forwarding.ts' });
+function compile(expandCalls) {
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'forwarding.ts', expandCalls });
 	const body = name => {
 		const first = instructionOffset(binary, sourceMap.functions.find(fn => fn.name === name).id);
 		return Array.from({ length: binary.readUInt32LE(first - 4) }, (_, pc) => {
@@ -111,7 +111,7 @@ function compile() {
 }
 
 test('operands read the original value unless it can change first', () => {
-	const { body } = compile();
+	const { body } = compile(false);
 	// The builder keeps one owner, so its append can extend the storage.
 	const build = body('build');
 	const append = build.find(i => i.op === OP.ADD), length = build.find(i => i.op === OP.SEQ_OP);
@@ -210,7 +210,7 @@ test('forwarded operands keep every value, charge and exception', async t => {
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
 	const input = join(directory, 'app.uvm');
 	const output = join(directory, process.platform === 'win32' ? 'app.exe' : 'app.native');
-	writeFileSync(input, compile().binary);
+	writeFileSync(input, compile(true).binary);
 	for (const [index, options] of [{ fixedShape: true }, { opt: '2' }].entries()) {
 		const app = await buildAot({ input, output, clang, ...options }, { build: index === 0, quiet: true });
 		const interpreted = run(app.runtime, [input]), native = run(output, []);

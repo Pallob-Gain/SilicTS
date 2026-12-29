@@ -1,6 +1,7 @@
 // SilicTS values and native code of try blocks. Project license not selected.
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { nativeFunctions } from './native-ir.mjs';
 import { compareTyped } from './typed-executors.mjs';
 
 // `fail` throws at another place in each round.
@@ -9,14 +10,16 @@ const seen: f64[] = [];
 let limit: i32 = 0;
 function fail(v: f64): void { seen.push(v); if (seen.length > 6) seen.length = 0; if (seen.length === limit) throw new Error('stop ' + v); }
 `;
+// A program that keeps its calls, so each loop stands in the function that wrote it.
+const kept = source => ({ source, expandCalls: false });
 const report = calls => `
 for (limit = 0; limit < 8; limit++) { seen.length = 0; console.log([${calls.map(call => `String(${call})`).join(', ')}].join(' ')); }
 `;
 
-test('a counted loop keeps its integer version when an error leaves it', { timeout: 420000 }, t => compareTyped(t, `${failing}
+test('a counted loop keeps its integer version when an error leaves it', { timeout: 420000 }, t => compareTyped(t, kept(`${failing}
 function leave(n: f64): string { let sum: f64 = 0, i: f64 = 0; try { for (; i < n; i++) { sum += i; fail(i); } } catch (e) { return 'left ' + i + ' ' + sum; } return 'done ' + i + ' ' + sum; }
 function fixed(): f64 { let sum: f64 = 0; try { for (let i: f64 = 0; i < 20; i++) { fail(i); sum += i; } } catch (e) { return sum * 3; } return sum; }
-${report(['leave(3)', 'leave(16)', 'fixed()'])}`, [
+${report(['leave(3)', 'leave(16)', 'fixed()'])}`), [
 	'done 3 3 left 3 6 45',
 	'left 0 0 left 6 21 45',
 	'left 1 1 left 6 21 45',
@@ -30,11 +33,25 @@ ${report(['leave(3)', 'leave(16)', 'fixed()'])}`, [
 	assert.equal(ir.match(/^ng1_x\d+_catch_\d+_\d+:/gm)?.length, 2);
 }));
 
-test('a handler inside a counted loop belongs to its integer version', { timeout: 420000 }, t => compareTyped(t, `${failing}
+test('a loop converts what the handler of a throw reads only for the error', { timeout: 420000 }, t => compareTyped(t, `
+let limit: i32 = 0, seen: i32 = 0;
+function fail(v: f64): void { if (++seen === limit) throw new Error('stop ' + v); }
+function leave(): string { let sum: f64 = 0, i: f64 = 0; try { for (; i < 9; i++) { fail(i); sum += i; } } catch (e) { return 'left ' + i + ' ' + sum; } return 'done ' + sum; }
+function keep(): string { let sum: f64 = 0, bad: f64 = 0; for (let i: f64 = 0; i < 9; i++) { try { fail(i); sum += i; } catch (e) { bad += i; } } return sum + '/' + bad; }
+for (limit = 0; limit < 12; limit += 3) { seen = 0; const text = leave(); seen = 0; console.log(text, keep()); }`, [
+	'done 36 36/0', 'left 2 1 34/2', 'left 5 10 31/5', 'left 8 28 28/8',
+], ir => {
+	// The bodies of all functions stand in one. No loop there adds or compares in binary64.
+	assert.equal(nativeFunctions(ir).size, 1);
+	assert.match(ir, /%spill_\d+_\d+_value = sitofp i32/);
+	assert.doesNotMatch(ir, / = f(?:add|sub|cmp) /);
+}));
+
+test('a handler inside a counted loop belongs to its integer version', { timeout: 420000 }, t => compareTyped(t, kept(`${failing}
 function keep(n: f64): string { let sum: f64 = 0, bad: f64 = 0; for (let i: f64 = 0; i < n; i++) { try { fail(i); sum += i; } catch (e) { bad += i; } } return sum + '/' + bad; }
 function nest(): string { let sum: f64 = 0, bad: f64 = 0; for (let i: f64 = 0; i < 9; i++) { try { for (let j: f64 = 0; j < 5; j++) { sum += j; fail(j); } sum += 100; } catch (e) { bad += i; } } return sum + '/' + bad; }
 function stop(n: f64): string { let sum: f64 = 0, i: f64 = 0; for (; i < n; i++) { try { fail(i); sum += i; } catch (e) { break; } } return sum + '/' + i; }
-${report(['keep(3)', 'keep(30)', 'nest()', 'stop(20)'])}`, [
+${report(['keep(3)', 'keep(30)', 'nest()', 'stop(20)'])}`), [
 	'3/0 381/54 445/20 15/6',
 	'3/0 377/58 447/20 15/6',
 	'2/1 373/62 450/20 15/6',
@@ -47,7 +64,7 @@ ${report(['keep(3)', 'keep(30)', 'nest()', 'stop(20)'])}`, [
 	assert.ok(ir.match(/^catch_\d+_\d+\.i:/gm)?.length >= 2);
 }));
 
-test('a loop outside of a try block keeps its integer version beside a loop with one', { timeout: 420000 }, t => compareTyped(t, `
+test('loops with and without a try block have their integer versions in one function', { timeout: 420000 }, t => compareTyped(t, kept(`
 let ticks: i32 = 0;
 function tick(a: f64): f64 { if (++ticks % 7 === 0) throw new Error('t' + a); return a; }
 function outside(n: f64, m: f64): f64 {
@@ -63,7 +80,7 @@ function two(n: f64, m: f64): f64 {
 }
 console.log(outside(6, 10), outside(5, 20)); ticks = 0; console.log(outside(5, 9));
 try { console.log(two(6, 10)); } catch (e) { console.log(e.message); }
-for (let m: f64 = 0; m < 4; m++) { ticks = 0; try { console.log(two(6, m), ticks); } catch (e) { console.log(e.message, ticks); } }`, [
+for (let m: f64 = 0; m < 4; m++) { ticks = 0; try { console.log(two(6, m), ticks); } catch (e) { console.log(e.message, ticks); } }`), [
 	'265.7890625 1068.8125',
 	'209.265625',
 	't2',
@@ -72,14 +89,13 @@ for (let m: f64 = 0; m < 4; m++) { ticks = 0; try { console.log(two(6, m), ticks
 	'3 27',
 	't2 28',
 ], ir => {
-	// The outer loop of `outside` calculates in floats, and both loops of
-	// `two` together exceed the size of all copies in one function.
-	// Neither has a copy with a handler. The third loop is the last one above.
-	assert.equal(ir.match(/^ng1_pre_\d+:/gm)?.length, 3);
-	assert.doesNotMatch(ir, /^catch_\d+_\d+\.i:/m);
+	// The outer loop of `outside` calculates in floats. Both loops of `two`
+	// have a copy, and the first one has its handler in it.
+	assert.equal(ir.match(/^ng1_pre_\d+:/gm)?.length, 4);
+	assert.match(ir, /^catch_\d+_\d+\.i:/m);
 }));
 
-test('a loop that only an error can enter leaves the size of all copies to the others', { timeout: 420000 }, t => compareTyped(t, `
+test('a loop in a handler has an integer version beside the ordinary loop', { timeout: 420000 }, t => compareTyped(t, `
 const bytes = Buffer.alloc(20);
 for (let i: i32 = 0; i < 20; i++) bytes[i] = i * 3;
 function check(value: f64): void { if (value > 9) throw new Error('large'); }
@@ -92,8 +108,8 @@ function sum(m: f64): f64 {
 console.log(sum(3), sum(12), sum(16));`, [
 	'-36 270 456',
 ], ir => {
-	// The copies of both loops together are too large. The loop in the handler comes first in the code and ends before instruction 40.
-	assert.deepEqual([...ir.matchAll(/^ng1_pre_(\d+):/gm)].map(([, pc]) => Number(pc) > 39), [true]);
+	// The loop in the handler comes first in the code and ends before instruction 40.
+	assert.deepEqual([...ir.matchAll(/^ng1_pre_(\d+):/gm)].map(([, pc]) => Number(pc) > 39), [false, true]);
 }));
 
 test('expanded methods keep their own handlers and the order of effects', { timeout: 420000 }, t => compareTyped(t, `

@@ -97,6 +97,30 @@ fn anything_the_gate_cannot_prove_keeps_the_ordinary_loop() {
 }
 
 #[test]
+fn a_value_of_other_code_is_written_back_before_the_first_strip() {
+    // Register 14 crosses the loop, and the runtime reads it from the frame.
+    // A checked read fills it later, so the loop is the place that writes it back.
+    let mut p = walk();
+    let f = &mut p.functions[0];
+    f.registers = 16;
+    f.verified_tags.extend([Some(11), None]);
+    f.blocks[0].operation = op(0, 14, 1, 0);
+    f.blocks[8].operation = op(3, 9, 0, 0);
+    f.blocks[17].operation = op(55, 15, 6, 1 << 16 | 14);
+    for operation in [op(81, 14, 0, 4), op(70, 14, 14, 11), Operation::Return { register: 14 }] {
+        f.blocks.push(crate::ir::Block { pc: f.blocks.len(), operation, catch: None });
+    }
+    assert!(strip(&p).is_some());
+    let gate = gate(&p);
+    assert!(gate.contains("%strip_dirty_3_0 = load i1, ptr %dirty_14") && !gate.contains("%strip_dirty_3_1"), "{gate}");
+    let ordinary = crate::emit_fixed_llvm(&p, "xtensa-esp-elf").unwrap();
+    assert!(ordinary.contains("flush_8_14:"), "{ordinary}");
+    // The loop itself uses the value. Its strip would need the writeback.
+    p.functions[0].blocks[12].operation = i32_op(1, 4, 11, 14);
+    assert!(strip(&p).is_none());
+}
+
+#[test]
 fn a_counter_that_never_moves_keeps_its_exit_test() {
     // i = i * i stays 0. The access is still proven once for the strip.
     let mut p = walk();

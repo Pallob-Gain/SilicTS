@@ -35,8 +35,8 @@ use crate::intloop::{
 };
 use crate::ir::Operation;
 
-/// Integer copies of one function's guarded nests add at most this much IR
-/// text. Later guarded nests keep only their binary64 lowering.
+/// One share of the IR text that the integer copies of guarded nests can add
+/// to a function. Later guarded nests keep only their binary64 lowering.
 pub(crate) const MAX_FUNCTION_COPY_BYTES: usize = 24 * 1024;
 
 /// Text offsets that `scalar::emit` records while it writes one body.
@@ -474,10 +474,23 @@ fn drop_dead(text: String) -> String {
 
 /// Binary64 adds, subtracts and compares, other binary64 arithmetic, and
 /// conversions of integer shadows to binary64 (the rewrite's `.iv` reads),
-/// in IR text (constrained intrinsics included).
-fn binary64_work(text: &str) -> (usize, usize, usize) {
+/// in the IR text of a nest (constrained intrinsics included). Only the
+/// instructions count that every iteration can run.
+fn binary64_work(text: &str, version: &Version) -> (usize, usize, usize) {
     let (mut add_compare, mut other, mut conversions) = (0, 0, 0);
+    let mut counted = true;
     for line in text.lines() {
+        let label = line
+            .strip_prefix("pc_")
+            .and_then(|rest| rest.split(':').next());
+        let place = label.or_else(|| line.strip_prefix("  ; silicts-pc "));
+        if let Some(pc) = place.and_then(|pc| pc.trim().parse::<usize>().ok()) {
+            let at = pc.checked_sub(version.header);
+            counted = at.and_then(|at| version.repeated.get(at)) != Some(&false);
+        }
+        if !counted {
+            continue;
+        }
         let code = split_comment(line).0;
         let Some((_, value)) = code.split_once(" = ") else {
             continue;
@@ -1208,11 +1221,11 @@ fn plan(body: &str, layout: &Layout, input: &Input, version: &Version) -> Result
     text.push_str(&body[cursor..end]);
     // 2. Every other native use of a kept register.
     let text = drop_dead(rewrite_native(&text, h, &widths)?);
-    // An integer version adds, subtracts and compares only in integers,
-    // converts only the counted unchanged reads, and leaves less binary64
-    // work than the loop it replaces.
-    let (add_compare, other, conversions) = binary64_work(&text);
-    let (before_add, before_other, _) = binary64_work(original);
+    // An iteration of an integer version adds, subtracts and compares only in
+    // integers, converts only the counted unchanged reads, and leaves less
+    // binary64 work than the loop it replaces.
+    let (add_compare, other, conversions) = binary64_work(&text, version);
+    let (before_add, before_other, _) = binary64_work(original, version);
     if add_compare > 0
         || conversions > version.conversions
         || (other > 0 && other >= before_add + before_other)
@@ -1386,7 +1399,7 @@ pub(crate) fn apply(
     let outcomes = analyze_with(input, options, |version| {
         let plan = plan(body, layout, input, version)?;
         if plan.class == Class::Guarded {
-            if copied + plan.text.len() > MAX_FUNCTION_COPY_BYTES {
+            if copied + plan.text.len() > input.function.share(MAX_FUNCTION_COPY_BYTES) {
                 return Err(Reason::ByteCap);
             }
             copied += plan.text.len();

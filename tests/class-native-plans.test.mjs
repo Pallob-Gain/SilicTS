@@ -11,9 +11,10 @@ import { compareTyped } from './typed-executors.mjs';
 
 const intOp = op => i => i.op === OP.PRIMITIVE && i.start === (op << 8 | 6);
 
-function inspect(source) {
+// Without expansion, the calls show which function each receiver selects.
+function inspect(source, expandCalls = false) {
 	const { binary, sourceMap: { functions } } = compileSourceArtifact(source, {
-		fileName: 'class-native.ts', packageVersion: 40,
+		fileName: 'class-native.ts', packageVersion: 40, expandCalls,
 	});
 	const body = name => {
 		const start = instructionOffset(binary, functions.find(f => f.name === name).id);
@@ -453,15 +454,22 @@ test('a proven primitive index does not invalidate unrelated guarded method call
 });
 
 test('numeric property names remain checked through forwarding helpers', () => {
-	const { body } = inspect(`
+	const source = `
 		class Reading { NaN() { return 3; } }
+		class Other extends Reading { override NaN() { return 4; } }
 		function invoke(value: Reading) { return value.NaN(); }
 		const output = new PackedArray<u8>(1);
 		const index = u32(0);
 		output[index] = u8(5);
-		console.log(invoke(new Reading()), output[0]);
-	`);
-	assert.ok(body('invoke').some(i => i.op === OP.INVOKE_METHOD));
+		console.log(invoke(new Reading()), invoke(new Other()), output[0]);
+	`;
+	assert.ok(inspect(source).body('invoke').some(i => i.op === OP.INVOKE_METHOD));
+	const named = inspect(source.replaceAll('NaN', 'read'));
+	assert.deepEqual(named.targets('startup').filter(name => name.endsWith('_read')), ['Reading_read', 'Other_read']);
+	// The type of the receiver allows only one method here.
+	const single = inspect(source.replace(/class Other.*/, '').replace('invoke(new Other())', '0'));
+	assert.ok(single.targets('invoke').includes('Reading_NaN'));
+	assert.ok(!single.functions.some(f => single.body(f.name).some(i => i.op === OP.INVOKE_METHOD)));
 });
 
 const mixed = `
@@ -831,13 +839,14 @@ test('one selector serves direct calls and private helpers with different receiv
 });
 
 function checkProjected(fixture) {
-	const { body } = inspect(fixture);
+	const { body } = inspect(fixture, true);
 	const code = body('measure');
 	assert.ok(!code.some(i => [OP.CALL, OP.INVOKE_METHOD, OP.STRUCT_NEW, OP.FIELD_GET].includes(i.op)));
 	assert.ok(code.some(intOp(MACHINE_OP.ADD)));
 	// Retain the observable identity in a separate copy of the fixture.
 	// It must still use the proven receiver selector and retain its data.
-	return inspect(fixture.replace('let sum = 0;', 'console.log(item === item); let sum = 0;'));
+	const observed = fixture.replace('let sum = 0;', 'console.log(item === item); let sum = 0;');
+	return { calls: inspect(observed), ...inspect(observed, true) };
 }
 
 test('twelve assigned classes share data across methods and getters or use three tables if observed', () => {
@@ -850,16 +859,16 @@ test('twelve assigned classes share data across methods and getters or use three
 
 test('twelve distinct assigned overrides project once or share a window when identity escapes', () => {
 	const fixture = readFileSync(new URL('./fixtures/receiver-distinct.ts', import.meta.url), 'utf8');
-	const { body, targets, expanded } = checkProjected(fixture);
-	const code = body('measure'), calls = code.filter(i => i.op === OP.CALL);
-	// The growth limit stops the expansion before the last override.
-	const bodies = expanded('measure').filter(n => n.endsWith('_read'));
-	assert.ok(bodies.length && calls.length);
-	assert.equal(calls.length + bodies.length, 12);
-	assert.equal(new Set([...targets('measure'), ...bodies]).size, 12);
+	const { body, targets, expanded, calls: plain } = checkProjected(fixture);
+	const calls = plain.body('measure').filter(i => i.op === OP.CALL);
+	assert.equal(calls.length, 12);
+	assert.equal(new Set(plain.targets('measure')).size, 12);
 	assert.equal(new Set(calls.map(i => i.start)).size, 1);
 	assert.equal(new Set(calls.map(i => i.dest)).size, 1);
-	assert.ok(!code.some(i => i.op === OP.INVOKE_METHOD));
+	// The loop has room for all of these bodies.
+	assert.deepEqual(targets('measure'), []);
+	assert.equal(expanded('measure').filter(n => n.endsWith('_read')).length, 12);
+	for (const code of [body('measure'), plain.body('measure')]) assert.ok(!code.some(i => i.op === OP.INVOKE_METHOD));
 });
 
 const replacement = `
@@ -1357,7 +1366,7 @@ for (let i = 0; i < 5; ++i) console.log(viaID(i), again(i));
 	await compareTyped(t, fixture, ['21 31', '22 32', '23 33', '24 34', '25 35'], () => {});
 });
 
-test('a captured inner method keeps the direct outer call, while native reference forwarding preserves identity', async t => {
+test('a captured inner method takes the captured variable where one class is possible, while native reference forwarding preserves identity', async t => {
 	const source = `
 		let bias = 2;
 		class Input {
@@ -1387,10 +1396,11 @@ test('a captured inner method keeps the direct outer call, while native referenc
 		console.log(use(new Selector(), left, right), use(new Last(), left, right), left.n, right.n);
 	`;
 	const { targets, body } = inspect(source);
-	for (const name of ['one', 'both']) {
-		assert.deepEqual(targets(name), ['Input_read']);
-		assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD));
-	}
+	// The call skips the wrapper and passes the captured variable and the number.
+	assert.deepEqual(targets('one'), ['Input_apply']);
+	assert.equal(body('one').find(i => i.op === OP.CALL).argc, 2);
+	assert.deepEqual(targets('both'), ['Input_read']);
+	for (const name of ['one', 'both']) assert.ok(!body(name).some(i => i.op === OP.INVOKE_METHOD));
 	assert.deepEqual(targets('use').filter(n => n.endsWith('_select')).sort(), ['Last_select', 'Selector_select']);
 	await compareTyped(t, source, ['6 5 6', '9', 'false true 2 3'], () => {});
 });
@@ -1857,14 +1867,18 @@ console.log(retained(0),retained(1));
 `;
 
 test('retained machine classes preserve indexed reads and current override targets', () => {
-	const { body, targets, expanded } = inspect(machineRetained);
-	assert.ok(body('retained').some(i => i.op === OP.SEQ_GET));
-	assert.ok(body('retained').some(i => i.op === OP.SEQ_SET));
-	assert.ok(body('retained').some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
-	assert.ok(!body('retained').some(i => i.op === OP.INVOKE_METHOD));
-	// The read before the loop is a call. The loop contains both bodies.
-	assert.deepEqual(targets('retained').filter(n => n.endsWith('_read')).sort(), ['Measure_read','ScaledMeasure_read']);
-	assert.deepEqual(expanded('retained').filter(n => n.endsWith('_read')).sort(), ['Measure_read','ScaledMeasure_read']);
+	const plain = inspect(machineRetained), app = inspect(machineRetained, true);
+	for (const { body } of [plain, app]) {
+		assert.ok(body('retained').some(i => i.op === OP.SEQ_GET));
+		assert.ok(body('retained').some(i => i.op === OP.SEQ_SET));
+		assert.ok(body('retained').some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
+		assert.ok(!body('retained').some(i => i.op === OP.INVOKE_METHOD));
+	}
+	// The read before the loop and the one in the loop each choose between both methods.
+	assert.deepEqual(plain.targets('retained').filter(n => n.endsWith('_read')).sort(),
+		['Measure_read','Measure_read','ScaledMeasure_read','ScaledMeasure_read']);
+	assert.deepEqual(app.targets('retained'), []);
+	assert.deepEqual(app.expanded('retained').filter(n => n.endsWith('_read')).sort(), ['Measure_read','ScaledMeasure_read']);
 });
 
 test('a retained alias still points at its original object after replacement', t =>

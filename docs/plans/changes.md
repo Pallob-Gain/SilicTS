@@ -1622,6 +1622,59 @@ loops over callbacks took between a seventh (texts, called from a list) and a ha
 values, fields) of their earlier time. No board timing yet. Native code still asks the runtime for the function
 of an object. An inline test would need the layout of the three kinds of closures.
 
+**Long functions keep their fast loops.** The native compiler limits the code that it
+adds to one function: the text of loop strips, the windows, the borrowed traversals and
+the integer versions. Many small functions can now stand in the loop that calls them, and
+together they used up these limits. Each limit is now a number of shares
+(`Function::share` in `aot/src/ir.rs`): one for each function and one more for each full
+32 of its instructions. A loop with two windows has about 30 instructions, so each body
+brings the room for its own loops. At most 64 shares keep a firm bound for very long
+functions. The private windows and the runs of record constructors had fixed limits and
+now follow the same rule. In 32 examples only the benchmark program has other loop forms
+than before. It has 24 strips instead of 22, and its code grows from 55,564 to 56,062
+bytes. A generated program with 80 KB of code, with loops of many kinds in long
+functions, is 1 to 2 percent larger than without shares.
+
+Registers were a second reason. A function with more than 256 values shares its
+registers, and three things then took strips away:
+
+- A value that waits for its writeback, or that the runtime reads later, blocked each
+  loop between. The gate of a strip now tests that such a register is written back. The
+  first ordinary iteration does it. This holds only for registers that the loop itself
+  does not use (`idle` in `aot/src/scalar/strips.rs`).
+- A register held a short copy in one loop and the owner of a window in a later one. The
+  copy closed that window, and no strip may contain a group that closes one. Now only the
+  last change before an access closes a window (`needed` in `aot/src/seq/shared.rs`). The
+  expanded benchmark program had lost the strip of a loop in this way.
+- The registers of the loop itself were shared. The allocation now takes them last. If
+  they would not suffice, the compiler keeps the calls (`LOOPED_LIMIT` in
+  `compiler/method-inlining.mjs`).
+
+In 129 generated programs no expanded form has fewer strips than the form with calls.
+These desktop times are for functions with one short loop each and one caller. The third
+column has the same bytecode, but the native compiler from before this change:
+
+| Functions | With calls | Expanded, before | Expanded, now |
+| --- | ---: | ---: | ---: |
+| 5, typed arrays | 420 ms | 3,219 ms | 372 ms |
+| 9, typed arrays | 353 ms | 5,842 ms | 361 ms |
+| 12, typed arrays | 465 ms | 5,968 ms | 542 ms |
+| 5, lists | 565 ms | 3,445 ms | 496 ms |
+| 12, lists | 711 ms | 5,058 ms | 653 ms |
+
+An `f64` loop also lost its integer version when the code that leaves it calculated with
+the counter or the sum, as in `return i * 0.5` or a `throw` in a `try` block whose handler
+reads the sum. Expanded functions bring such code into many loops. Only the instructions
+on a cycle inside the loop count now (`repeated` in `aot/src/intloop.rs`), and
+`verify-firmware` counts in the same way (`loopBinary64` in `tools/aot-integer-loops.mjs`).
+
+**A text from a copied loop.** Firmware without an instruction count did not build if a
+function returned a text, a list or a record from inside an integer version of a loop,
+such as `if (i === 3) return 'at ' + i`. The copy adds `.i` to each name, and
+`aot/src/countdown.rs` did not know the name of the returned status. The audit of the
+native code had the same gap for the checked labels in such a copy
+(`tools/firmware-gap-reasons.mjs`).
+
 **Checks.** The full test run of the last commit is still open.
 
 **Limits.** A called function that contains an `await` always gets a frame of its own,

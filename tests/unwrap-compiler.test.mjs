@@ -7,8 +7,8 @@ import { allocateFunction } from '../compiler/registers.mjs';
 import { REP, registerRepresentations } from '../compiler/types.mjs';
 import { instructionOffset } from './package-sections.mjs';
 
-function compile(source, packageVersion = 40) {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'app.ts', packageVersion });
+function compile(source, options = {}) {
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'app.ts', packageVersion: 40, ...options });
 	return name => {
 		const fn = sourceMap.functions.find(f => f.name === name);
 		assert.ok(fn, name);
@@ -29,7 +29,7 @@ function read() {
 	return (next()! as int);
 }
 console.log(read());`;
-	const body = compile(input)('read');
+	const body = compile(input, { expandCalls: false })('read');
 	assert.equal(body.filter(i => i.op === OP.CALL).length, 1);
 	const call = body.find(i => i.op === OP.CALL), [guard] = checks(body);
 	assert.equal(checks(body).length, 1);
@@ -37,9 +37,12 @@ console.log(read());`;
 	assert.equal(guard.b, 0);
 	assert.equal(guard.c, 0);
 	assert.equal(body.find(i => i.op === OP.RETURN).a, guard.a);
-	assert.equal(guard.source.line, 3);
-	assert.equal(guard.source.column, 10);
-	assert.throws(() => compile(input, 38), /Package version/);
+	// The check keeps its place when the body of next replaces the call.
+	const expanded = compile(input)('read');
+	assert.ok(!expanded.some(i => i.op === OP.CALL));
+	assert.equal(checks(expanded).length, 1);
+	for (const { source } of [guard, ...checks(expanded)]) assert.deepEqual([source.line, source.column], [3, 10]);
+	assert.throws(() => compile(input, { packageVersion: 38 }), /Package version/);
 });
 
 test('discarding values, folding startup constants and lowering primitive operations preserve checks', () => {

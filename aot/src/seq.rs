@@ -1248,6 +1248,10 @@ pub(super) enum Reuse {
     Flag(String),
 }
 
+/// One share of the accesses with a private window in a function. It bounds
+/// the fallback code and the stack slots.
+const MAX_PINS: usize = 4;
+
 // A window miss leaves the loop's fast path at most once per acquisition.
 const LIKELY: &str = r#", !prof !{!"branch_weights", i32 64, i32 1}"#;
 
@@ -1279,9 +1283,10 @@ impl Loops {
             }
         }
         let mut result = Self::default();
+        let room = function.share(MAX_PINS);
         for (start, end) in regions {
-            // Bound emitted fallback code and stack slots per function.
-            if result.indexed.len() + result.fixed.len() == 4 {
+            let available = room.saturating_sub(result.indexed.len() + result.fixed.len());
+            if available == 0 {
                 break;
             }
             if end - start >= 128 || function.pauses_in(start, end) {
@@ -1294,7 +1299,7 @@ impl Loops {
             {
                 continue;
             }
-            if result.indexed.len() + result.fixed.len() <= 2 {
+            if available >= 2 {
                 if let Some(map) = ViewMap::recognize(program, function, start, end) {
                     if let Some(pair) = map.windows(analysis) {
                         result.indexed.extend(pair);
@@ -1331,7 +1336,6 @@ impl Loops {
                     }
                 }
             }
-            let available = 4 - result.indexed.len() - result.fixed.len();
             if function.bindings.machine_numbers {
                 if let Some(access) = Read::machine_dense(program, function, analysis, start, end, &effects, available) {
                     result.indexed.extend(access);
@@ -1395,7 +1399,7 @@ impl Loops {
                 }
             }
             if let [first, access] = effects.as_slice() {
-                if result.indexed.len() + result.fixed.len() <= 2 {
+                if available >= 2 {
                     if let Some(pair) =
                         Read::map_pair(function, analysis, start, end, first.pc, access.pc)
                     {
@@ -1638,7 +1642,7 @@ impl Loops {
     fn short_circuit_scans(&mut self, p: &Program, f: &Function, a: &Analysis) {
         use Operation::{Jump, Poll, Value as V};
         for latch in &f.blocks {
-            if self.indexed.len() + self.fixed.len() >= 4 { break; }
+            if self.indexed.len() + self.fixed.len() >= f.share(MAX_PINS) { break; }
             let Jump { target: head } = latch.operation else { continue };
             let tail = latch.pc;
             if head >= tail || tail - head >= 128 || tail + 1 >= f.blocks.len()

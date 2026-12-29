@@ -283,8 +283,8 @@ impl Body {
                 if self.source.is_none() { writeln!(out, "  store i64 {register}, ptr %returned, align 8").unwrap(); }
                 writeln!(out, "  %charged_{pc} = load i32, ptr %pending
   %settled_{pc} = shl i32 %charged_{pc}, {STATUS_BITS}
-  %settled_{pc}_slot = or i32 %settled_{pc}, {}
-  ret i32 %settled_{pc}_slot", aot::RETURN_SLOT).unwrap();
+  %slot_settled_{pc} = or i32 %settled_{pc}, {}
+  ret i32 %slot_settled_{pc}", aot::RETURN_SLOT).unwrap();
                 return true;
             }
             Returned::Nothing => {}

@@ -37,7 +37,7 @@ impl Pairs {
         if !enabled || f.is_generator { return plans; }
         for b in f.blocks.iter().filter(|b|
             matches!(b.operation, Operation::Value { opcode: 84, c, .. } if c >> 16 == 1)
-        ).take(16) {
+        ).take(f.share(16)) {
             let Some((pair, header, exit)) = prove(f, analysis, sites, b.pc) else { continue };
             let first = b.pc;
             let group = analysis.groups.partition_point(|&(pc, _)| pc < header);

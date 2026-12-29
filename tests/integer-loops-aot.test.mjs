@@ -11,6 +11,7 @@ import { readLoopReport, stripLlvmDebug, validateIntegerLoopIr } from '../tools/
 import { buildAot, findClang } from '../tools/aot.mjs';
 import { decodeOutput } from '../tools/protocol.mjs';
 import { trapCases, trapFixture, valueFixture } from './integer-loop-fixtures.mjs';
+import { compareTyped } from './typed-executors.mjs';
 
 const executable = process.platform === 'win32' ? '.exe' : '';
 
@@ -82,7 +83,8 @@ async function build(t, name, source, options) {
 	const dir = await mkdtemp(resolve('out', `integer-loops-${name}-`));
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const input = join(dir, 'app.uvm');
-	await writeFile(input, compileSource(source, { fileName: join(dir, name + options.extension), packageVersion: 40, ...options.compile }));
+	// Each nest is reported for the function that contains it, so the calls stay.
+	await writeFile(input, compileSource(source, { fileName: join(dir, name + options.extension), packageVersion: 40, expandCalls: false, ...options.compile }));
 	const output = join(dir, 'fast' + (executable || '.native'));
 	const ir = join(dir, 'fast.ll'), loops = join(dir, 'fast.loops.json');
 	const fast = await buildAot({ input, output, clang, emitIr: ir, loopReport: loops, fixedShape: true, integerLoops: true },
@@ -185,6 +187,94 @@ test('integer loop versions keep Node values, interpreter instruction counts and
 	assert.ok(checks.length > 20 && checks.every(line => line.includes('!prof !{!"branch_weights", i32 1, i32 64}')), checks.slice(0, 3).join('\n'));
 	assert.ok(checks.some(line => line.includes('.i,')) && checks.some(line => !line.includes('.i,')));
 	checkIr(app);
+	await checkExpanded(t, app, expected);
+});
+
+// One function then holds the nests of many. None of them may lose its version
+// because the others have used up a limit of the function, or because the code
+// that leaves the loop calculates in binary64.
+async function checkExpanded(t, plain, expected) {
+	const app = await build(t, 'expanded', valueFixture, { extension: '.ts', compile: { expandCalls: true } });
+	const versions = ({ summary }) => summary.static + summary.guarded;
+	assert.ok(app.report.functions.length < plain.report.functions.length);
+	assert.ok(versions(app.report) >= versions(plain.report), JSON.stringify([app.report.summary, plain.report.summary]));
+	const interpreter = observed(frames(app.runtime, [app.input], 'reset\nquit\n'));
+	for (const frame of interpreter) assert.deepEqual(frame.logs, expected);
+	assert.deepEqual(observed(frames(app.output, [], 'reset\nquit\n')), interpreter);
+	checkIr(app);
+}
+
+// The copies of short loops need much text for few instructions. All of them
+// fit into the function that contains the loops, however many they are.
+test('short loops of many functions keep their integer versions in one caller', { timeout: 900000 }, async t => {
+	for (const count of [5, 12]) {
+		const each = make => Array.from({ length: count }, (_, k) => make(k)).join('\n');
+		const source = `
+			${each(k => `function sum${k}(n: f64): f64 { let sum: f64 = ${k}; for (let i: f64 = 0; i < n; i++) sum += i; return sum; }`)}
+			function run(count: i32, limit: f64): f64 {
+				let all: f64 = 0;
+				for (let round = 0; round < count; round++) { ${each(k => `all += sum${k}(limit);`)} }
+				return all % 1000;
+			}
+			console.log(run(2, 10), run(9, 1000), run(3, 2.5), run(1, NaN));`;
+		const app = await build(t, 'many', source, { extension: '.ts', compile: { expandCalls: true } });
+		if (!app) return;
+		assert.deepEqual(nests(app.report, 'run').filter(nest => nest.class !== 'guarded').map(nest => nest.reason), ['no-counted-test']);
+		assert.equal(app.report.summary.guarded, count);
+		const interpreter = observed(frames(app.runtime, [app.input], 'reset\nquit\n'));
+		for (const frame of interpreter) assert.deepEqual(frame.logs, nodeLogs(source.replace(/: [if]\d+/g, '')));
+		assert.deepEqual(observed(frames(app.output, [], 'reset\nquit\n')), interpreter);
+		checkIr(app);
+	}
+});
+
+// The entry of a direct call returns a status that also holds the charge, and
+// one more bit if the result is no scalar. The copy of a loop has the same
+// return with other names. compareTyped also builds the form without a count.
+test('every kind of result can leave an integer version', { timeout: 900000 }, async t => {
+	const results = `
+		function scalar(n: f64): f64 { for (let i: f64 = 0; i < n; i++) if (i === 3) return i + 0.5; return -1; }
+		function text(n: f64): string { for (let i: f64 = 0; i < n; i++) if (i === 3) return 'at ' + (i + 0.5); return 'none'; }
+		function list(n: f64): f64[] {
+			let sum: f64 = 0;
+			for (let i: f64 = 0; i < n; i++) { if (i === 3) return [i * 0.5, sum]; sum += i; }
+			return [];
+		}
+		function record(n: f64): { at: f64, sum: f64 } {
+			let sum: f64 = 0;
+			for (let i: f64 = 0; i < n; i++) { if (i === 3) return { at: i * 0.5, sum }; sum += i; }
+			return { at: -1, sum };
+		}
+		function nothing(n: f64, seen: f64[]): void {
+			let sum: f64 = 0;
+			for (let i: f64 = 0; i < n; i++) { if (i === 3) { seen.push(sum * 0.5); return; } sum += i; }
+			seen.push(-1);
+		}
+		function missing(n: f64): string | undefined { for (let i: f64 = 0; i < n; i++) if (i === 3) return undefined; return 'none'; }
+		function caught(n: f64): string {
+			let sum: f64 = 0;
+			for (let i: f64 = 0; i < n; i++) {
+				try { if (i === 3) throw new Error('three'); sum += i; }
+				catch (error) { return 'at ' + (sum - 1); }
+			}
+			return 'none';
+		}
+		const seen: f64[] = [];
+		for (const n of [2, 9] as f64[]) {
+			const found = record(n);
+			nothing(n, seen);
+			console.log(scalar(n), text(n), list(n).join(), found.at, found.sum, seen.join(), missing(n) === undefined, caught(n));
+		}`;
+	const logs = ['-1 none  -1 1 -1 false none', '3.5 at 3.5 1.5,3 1.5 3 -1,1.5 true at 2'];
+	for (const expandCalls of [false, true]) {
+		await compareTyped(t, { source: results, expandCalls, checkExpanded: false }, logs, ir => {
+			if (expandCalls) return;
+			const returns = name => ir.match(new RegExp(`^  ret i32 %${name}_\\d+\\.i$`, 'gm'))?.length;
+			assert.equal(returns('slot_settled'), 4, 'text, list, record and caught');
+			assert.equal(returns('settled'), 2, 'scalar and nothing');
+			assert.equal(returns('return'), 1, 'missing');
+		});
+	}
 });
 
 test('traps, panics and watchdog cancellation inside integer nests keep their PCs, charges and handler bypass', { timeout: 900000 }, async t => {

@@ -36,8 +36,9 @@ const fixture = `
 	snapshot({ count: 0 }, { count: 5 });
 `;
 
+// Without the expansion of whole calls, only the guard of a callee can move.
 function opcodes(source, name) {
-	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts', packageVersion: 40 });
+	const { binary, sourceMap } = compileSourceArtifact(source, { fileName: 'fixture.ts', packageVersion: 40, expandCalls: false });
 	const start = instructionOffset(binary, sourceMap.functions.find(fn => fn.name === name).id);
 	return Array.from({ length: binary.readUInt32LE(start - 4) }, (_, pc) => binary[start + 8 * pc]);
 }

@@ -12,6 +12,9 @@ use std::fmt::Write;
 
 use uvm_runtime::{aot::SCALAR_RUN_LENGTH as LANES, kernel::layout::Layout10};
 
+/// One share of the runs of a function. Each one adds the code of all lanes.
+const MAX_RUNS: usize = 4;
+
 pub(super) struct Run {
     limit: usize,
     stride: usize,
@@ -214,9 +217,8 @@ impl Constructors {
                 targets.insert(c.block);
             }
         }
-        // Keep the optional code-size expansion bounded per native body.
         for (&set, &array) in &self.emplaced {
-            if self.runs.len() == 4 {
+            if self.runs.len() == f.share(MAX_RUNS) {
                 break;
             }
             let run = self.plan_run(p, f, a, checks, dirty, plans, cells, &targets, set, array);

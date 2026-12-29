@@ -40,7 +40,7 @@ function lent(ir) {
 	return loops;
 }
 
-const compare = (t, source, count) => compareTyped(t, source, model(source), ir => {
+const compare = (t, source, count, options = {}) => compareTyped(t, { source, ...options }, model(source), ir => {
 	const loops = lent(ir);
 	assert.equal(loops.length, count, loops.join());
 });
@@ -175,7 +175,8 @@ test('nested traversals, kernels and later reads see the same values and state',
 	console.log(keep.length, keep[1017].size);
 	`, 3));
 
-test('a body that can change, leak or observe the traversal keeps its iterator', { timeout: 360000 }, t => compare(t, `
+test('a body that can change, leak or observe the traversal keeps its iterator', { timeout: 720000 }, async t => {
+	const source = `
 	function changes(set: Set<int>, map: Map<int, int>) {
 		let total: int = 0;
 		for (const key of set) { total += key; if (key === 3) set.delete(3); if (key === 5) set.delete(6); if (key === 7) set.delete(1); }
@@ -213,7 +214,12 @@ test('a body that can change, leak or observe the traversal keeps its iterator',
 	console.log(shared(set), names(counts, list), caught(set));
 	// The proof cannot see that the source of shared() is an iterator and that
 	// the rows of names() own text. The helper refuses both.
-	`, 2));
+	`;
+	await compare(t, source, 2, { expandCalls: false, checkExpanded: false });
+	// The body of note only reads and writes a number. Without its call, the
+	// loops of calls() and caught() need no iterator.
+	await compare(t, source, 4);
+});
 
 test('a handler that no error can reach does not change the traversal', { timeout: 360000 }, t => compare(t, `
 	function caught(set: Set<int>) {
@@ -287,7 +293,7 @@ test('an effectful body advances its iterator in one call and sees every change 
 	`, 0));
 
 // Text and objects move to their slots in the same call as the numbers.
-test('rows with text and objects take one call and give every owner back', { timeout: 360000 }, t => {
+test('rows with text and objects take one call and give every owner back', { timeout: 720000 }, async t => {
 	const source = `
 	class Item { name: string; n: int; constructor(name: string, n: int) { this.name = name; this.n = n; } }
 	function lengths(map: Map<string, int>) {
@@ -353,11 +359,12 @@ test('rows with text and objects take one call and give every owner back', { tim
 	names.clear();
 	console.log(last(names, ''), items.size, named.size);
 	`;
-	return compareTyped(t, source, model(source), ir => {
+	// One step per loop. Every loop keeps its separate operations as well. The
+	// program itself has another copy of two loops that run in each pass. It
+	// calls the other functions, because it has no registers left for their loops.
+	for (const [expandCalls, count] of [[false, 10], [true, 12]]) await compareTyped(t, { source, expandCalls, checkExpanded: false }, model(source), ir => {
 		assert.equal(lent(ir).length, 0);
-		const steps = [...ir.matchAll(/call i32 @uvm_aot_cursor_row\(/g)].length;
-		// One per loop. Every loop keeps its separate operations as well.
-		assert.equal(steps, 10);
+		assert.equal([...ir.matchAll(/call i32 @uvm_aot_cursor_row\(/g)].length, count);
 	});
 });
 
@@ -392,9 +399,12 @@ for (const [kind, source, logs] of [
 	console.log('ready');
 	console.log(walk(map, out, 't'.repeat(1000)));
 	`, ['ready']],
-]) test(`an unread key that holds ${kind} reaches the storage limit like the ordinary step`, { timeout: 360000 }, t => compareTyped(t, source, logs, ir => {
-	assert.equal([...ir.matchAll(/call i32 @uvm_aot_cursor_row\(/g)].length, 1);
-}, 'managed value storage exceeds 4 MiB'));
+]) test(`an unread key that holds ${kind} reaches the storage limit like the ordinary step`, { timeout: 720000 }, async t => {
+	const oneStep = ir => assert.equal([...ir.matchAll(/call i32 @uvm_aot_cursor_row\(/g)].length, 1);
+	await compareTyped(t, { source, expandCalls: false, checkExpanded: false }, logs, oneStep, 'managed value storage exceeds 4 MiB');
+	// A function that contains the body of another one releases a dead key before the body of the loop needs the room.
+	if (kind === 'an object') await compareTyped(t, source, [...logs, '6'], oneStep);
+});
 
 test('a row with text requests a collection before the body needs the room', { timeout: 360000 }, t => {
 	const source = `

@@ -27,9 +27,9 @@ function workspace(t) {
 	mkdirSync(join(root, 'out'), { recursive: true });
 	const directory = mkdtempSync(join(root, 'out', 'collector-proof-'));
 	t.after(() => rmSync(directory, { recursive: true, force: true }));
-	return (name, source, target = 'desktop', prune = true) => {
+	return (name, source, target = 'desktop', prune = true, expandCalls = true) => {
 		const file = join(directory, name + '.uvm');
-		writeFileSync(file, compileSource(source, { fileName: join(directory, name + '.ts'), target, prune }));
+		writeFileSync(file, compileSource(source, { fileName: join(directory, name + '.ts'), target, prune, expandCalls }));
 		const description = JSON.parse(run(join(tools, 'uvm-aot' + suffix), [file, '--describe']));
 		return { file, policy: firmwareCycleCollector({ aotAbiVersion: 10 }, description, []),
 			imports: description.nativeImports.map(item => item.name) };
@@ -105,12 +105,16 @@ test('accepted programs release everything for 10,000 turns', { timeout: 180000 
 	const compile = workspace(t);
 	for (const [name, [declarations, body]] of Object.entries(turns)) await t.test(name, () => {
 		const count = name === 'timers' ? 1000 : 10000;
-		const { file, policy } = compile(name, `${declarations}
+		for (const expandCalls of [false, true]) {
+			const { file, policy } = compile(name, `${declarations}
 async function step(i: int): Promise<void> { ${body} }
 for (let i = 0; i < ${count}; i++) await step(i);
-console.log('done');`);
-		assert.equal(policy, 'omitted-acyclic-promises-v1');
-		assert.deepEqual(interpret(file), ['done']);
+console.log('done');`, 'desktop', true, expandCalls);
+			// The body of step can stand in the loop. A program that then makes no promise needs less.
+			if (expandCalls) assert.match(policy, /^omitted-acyclic-(promises-)?v1$/);
+			else assert.equal(policy, 'omitted-acyclic-promises-v1');
+			assert.deepEqual(interpret(file), ['done']);
+		}
 	});
 });
 
@@ -222,7 +226,7 @@ console.log(total);`;
 
 test('the description names the store that repeats a cycle', t => {
 	const compile = workspace(t);
-	const describe = source => JSON.parse(run(join(tools, 'uvm-aot' + suffix), [compile('explain', source).file, '--describe-collector']));
+	const describe = source => JSON.parse(run(join(tools, 'uvm-aot' + suffix), [compile('explain', source, 'desktop', true, false).file, '--describe-collector']));
 	const kept = describe(`interface Node { next: Node | null }
 function ring(): Node { const first: Node = { next: null }; first.next = { next: first }; return first; }
 for (let i = 0; i < 3; i++) ring();`);

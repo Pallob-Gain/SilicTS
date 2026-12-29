@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
+import { nativeFunctions } from './native-ir.mjs';
 import { compareCountdown, compareTyped } from './typed-executors.mjs';
 
 // A strip is the text from its gate to its final charge. Nothing in it may
@@ -24,13 +25,14 @@ function model(source) {
 	const { outputText } = ts.transpileModule(source.replace('i += step)', 'i = i + step | 0)'),
 		{ compilerOptions: { target: ts.ScriptTarget.ESNext } });
 	runInNewContext(outputText, {
-		console: { log: (...values) => logs.push(values.join(' ')) }, u8: value => value & 255, f32: Math.fround,
+		console: { log: (...values) => logs.push(values.join(' ')) }, u8: value => value & 255, i16: value => value << 16 >> 16, f32: Math.fround, f64: Number,
 	});
 	return logs;
 }
 
+// Each loop is counted once, in the function that contains it.
 function run(t, source, count, trap, logs = model(source)) {
-	return compareTyped(t, source, logs, ir => {
+	return compareTyped(t, { source, expandCalls: false }, logs, ir => {
 		const found = strips(ir);
 		assert.equal(found.length, count, found.join());
 	}, trap, async app => {
@@ -285,3 +287,160 @@ test('calls, growth and shared stores keep the ordinary loop', { timeout: 600000
 	console.log(caught(list, 60), shrunk(list, list, 60), list.length);
 	console.log(grown(list, 300), list.length);
 `, 0));
+
+// Short functions with a loop each stand in the loop of one long function. The
+// first loops must not use up what the last ones need to be fast. A loop up to
+// the length needs two windows for each value, one with a fixed bound needs one.
+const forms = {
+	bound: { total: k => k, bound: 'n', step: 'total = (total ^ data[i]) + data[i & 7];', windows: 1 },
+	length: { total: () => 0, bound: 'data.length', step: 'total += data[i];', windows: 2 },
+	largest: { total: () => -1, bound: 'data.length', step: 'if (data[i] > total) total = data[i];', windows: 2, isList: true },
+};
+// A loop with a register for each value costs less than one that shares them, so
+// a function that would need too many keeps the last calls.
+for (const [name, count] of [['bound', 9], ['length', 5], ['largest', 12], ['length', 24]])
+test(`the loops of ${count} functions with one caller all run in strips (${name})`, { timeout: 600000 }, t => {
+	const { total, bound, step, windows, isList } = forms[name];
+	const kinds = isList ? [['i32[]', 'i32']] : [['Uint8Array', 'u8'], ['Int16Array', 'i16'], ['Int32Array', 'i32'], ['Uint16Array', 'u16']];
+	const each = make => Array.from({ length: count }, (_, k) => make(k, ...kinds[k % kinds.length])).join('\n');
+	const source = `
+		${each((k, list, kind) => isList
+			? `const data${k}: ${list} = []; for (let i = 0; i < 64; i++) data${k}.push(i * ${k + 3} % 100);`
+			: `const data${k} = new ${list}(64); for (let i = 0; i < 64; i++) data${k}[i] = ${kind}(i * ${k + 3} % 100);`)}
+		${each((k, list) => `function sum${k}(data: ${list}, from: i32, n: i32): i32 {
+			let total: i32 = ${total(k)};
+			for (let i = from; i < ${bound}; i++) ${step}
+			return total;
+		}`)}
+		function run(count: i32): i32 {
+			let all: i32 = 0;
+			for (let round = 0; round < count; round++) { ${each(k => `all += sum${k}(data${k}, round & 3, 64);`)} }
+			return all;
+		}
+		console.log(run(1), run(30));`;
+	const logs = [];
+	runInNewContext(ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ESNext } }).outputText,
+		{ console: { log: (...values) => logs.push(values.join(' ')) }, u8: Number, i16: Number, i32: Number, u16: Number });
+	return compareTyped(t, source, logs, ir => {
+		const [, run, ...others] = nativeFunctions(ir).values(), kept = others.length;
+		assert.ok(count > 12 ? kept > 0 && kept < count : count > 5 ? kept < count / 2 : !kept, `${kept} functions remain`);
+		assert.equal(strips(run).length, count - kept);
+		for (const other of others) assert.equal(strips(other).length, 1);
+		// The checked read is only the cold path of an access with a window.
+		assert.equal(run.match(/^  %byte_base_\d+ = alloca ptr/gm)?.length, (count - kept) * windows);
+	});
+});
+
+// A copy of the buffer for its length takes a register that owns the windows of
+// a later loop. The later loop never sees that copy, so both stay fast.
+const filled = `
+	function filled(step: i32): Buffer {
+		const data = Buffer.alloc(320);
+		for (let i: i32 = 0; i + 1 < data.length; i += 2) data.writeInt16LE(((i * step) & 0x7fff) - 16384, i);
+		return data;
+	}
+	function plain(count: i32): i32 {
+		const data = filled(977);
+		let sum: i32 = 0;
+		for (let i: i32 = 0; i < count; i++) sum += data.readInt16LE(i * 2);
+		return sum;
+	}
+	function mixed(count: i32): i32 {
+		const data = filled(331);
+		let sum: i32 = 0;
+		for (let i: i32 = 0; i < count; i++) { data.writeInt16LE(i, i * 2); sum += data[i]; }
+		return sum;
+	}
+	function run(rounds: i32): i32 {
+		let all: i32 = 0;
+		for (let k: i32 = 0; k < rounds; k++) all = (all + (k % 2 === 0 ? plain(40 + k) : mixed(40 + k))) & 0xffff;
+		return all;
+	}
+	console.log(run(1), run(2), run(7), run(60));
+`;
+for (const expandCalls of [false, true])
+test(`a short copy in one loop never slows it down for another loop (${expandCalls ? 'one function' : 'calls'})`, { timeout: 600000 }, t => {
+	const logs = [];
+	runInNewContext(ts.transpileModule(filled, { compilerOptions: { target: ts.ScriptTarget.ESNext } }).outputText,
+		{ console: { log: (...values) => logs.push(values.join(' ')) }, Buffer });
+	return compareTyped(t, { source: filled, expandCalls }, logs, ir => {
+		const functions = nativeFunctions(ir);
+		assert.equal(functions.size, expandCalls ? 2 : 5);
+		assert.equal(strips(ir).length, expandCalls ? 4 : 3);
+	});
+});
+
+// The function needs far more than 256 registers, so its values share them. A
+// value that the runtime reads only after a loop is written back before the
+// strips of that loop, and stays right in every round. Only the last loops,
+// whose own registers are shared too, are ordinary ones.
+const parts = Array.from({ length: 16 }, (_, k) => `
+	const v${k}: ${k % 3 ? 'i32' : 'f64'} = ${k % 3 ? `(all * 3 + r + ${k}) & 255` : `f64((all + ${k}) & 63) * 0.25`};
+	for (let i: i32 = 0; i < ${['data.length', 'limit', '50'][k % 3]}; i++) all = (all + data[i] + ${k}) & 0xffff;
+	${k > 1 ? `log += v${k - 2} + ',';` : ''}`).join('');
+test('a long function whose values share registers keeps its strips', { timeout: 600000 }, t => {
+	const source = `
+	const data = new Int16Array(60);
+	for (let i: i32 = 0; i < 60; i++) data[i] = i16(i * 7 % 50);
+	let log: string = '';
+	function run(count: i32, limit: i32): i32 {
+		let all: i32 = 0;
+		for (let r: i32 = 0; r < count; r++) {${parts}
+		}
+		return all;
+	}
+	console.log(run(1, 9), log);
+	console.log(run(3, 60), log);
+	`;
+	return compareTyped(t, source, model(source), ir => assert.ok(strips(ir).length > 12, strips(ir).join()));
+});
+
+// The calls of a short helper stay if its body would take the registers of the loops.
+test('expanded helpers leave the strips of their caller alone', { timeout: 600000 }, t => {
+	const source = `
+		class Item { v: i32; constructor(v: i32) { this.v = v; } }
+		const items: Item[] = [], data = new Int16Array(256);
+		for (let i: i32 = 0; i < 16; i++) items.push(new Item(i));
+		for (let i: i32 = 0; i < 256; i++) data[i] = i16(i % 50);
+		function mix(item: Item, k: i32): i32 {
+			const a = item.v * k, b = a + item.v, c = b ^ k;
+			if (c > 40) return a - c;
+			if (c < 3) item.v = c;
+			return b + (c & 7) * (a & 3);
+		}
+		function run(count: i32): i32 {
+			let all: i32 = 0;
+			for (let r: i32 = 0; r < count; r++) {
+				${Array.from({ length: 14 }, (_, k) => `for (let i: i32 = 0; i < data.length; i++) all = (all + data[i] + ${k}) & 0xffff;`).join('\n')}
+				${Array.from({ length: 14 }, (_, k) => `for (let i: i32 = 0; i < 16; i++) all = (all + mix(items[i], ${k})) & 0xffff;`).join('\n')}
+			}
+			return all;
+		}
+		console.log(run(1), run(6));
+	`;
+	return compareTyped(t, source, model(source), ir => assert.equal(strips(ir).length, 15));
+});
+
+// The owner of the windows changes in the loops around, between and after.
+test('a window never outlives the last change of its owner before an access', { timeout: 600000 }, t => run(t, `
+	function sum(data: Int16Array): i32 {
+		let total: i32 = 0;
+		for (let i: i32 = 0; i < data.length; i++) total += data[i];
+		return total;
+	}
+	function run(rounds: i32): i32 {
+		let a = new Int16Array(20), b = new Int16Array(31), total: i32 = 0;
+		for (let r: i32 = 0; r < rounds; r++) {
+			const keep = a;
+			for (let i: i32 = 0; i < keep.length; i++) keep[i] = i16(i + r);
+			for (let i: i32 = 0; i < a.length; i++) { if (i === 5) a = b; total += a[i]; }
+			b = keep;
+			try {
+				for (let i: i32 = 0; i < 40; i++) { if (i === 33) throw new Error('far'); total += i < a.length ? a[i] : 2; }
+			} catch (error) { a = r % 3 === 1 ? new Int16Array(r + 7) : a; }
+			total = (total + sum(a) + sum(b)) & 0xffffff;
+		}
+		return total;
+	}
+	console.log(run(1), run(2), run(9), run(40));
+`, 3));

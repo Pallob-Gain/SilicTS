@@ -120,6 +120,28 @@ fn an_owner_closes_its_window_when_it_changes() {
 }
 
 #[test]
+fn only_a_change_that_an_access_can_follow_closes_a_window() {
+    // The owner changes after the loop. The second program comes back to the loop then.
+    for back in [false, true] {
+        let mut p = lists();
+        let f = &mut p.functions[0];
+        let end = f.blocks.pop().unwrap();
+        let mut add = |operation| {
+            let pc = f.blocks.len();
+            f.blocks.push(crate::ir::Block { pc, operation, catch: None });
+        };
+        add(op(3, 3, 1, 0));
+        if back { add(Operation::Branch { register: 9, when_false: 4 }); }
+        add(end.operation);
+        let text = body(&p);
+        assert_eq!(windows(&p), [10, 13]);
+        let group = text.split("\npc_21:").nth(1).unwrap().split("\npc_").next().unwrap();
+        assert_eq!(group.contains("store i32 0, ptr %byte_len_10"), back, "{group}");
+        assert!(!group.contains("%byte_len_13"), "{group}");
+    }
+}
+
+#[test]
 fn list_windows_close_at_anything_that_may_move_a_list() {
     for (name, change) in [
         ("push", op(84, 14, 16, 1 << 16 | 6)),

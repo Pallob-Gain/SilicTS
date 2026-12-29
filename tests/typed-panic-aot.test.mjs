@@ -132,11 +132,10 @@ test('UVM40 failure positions, handler bypass, success paths and resets agree ac
 	t.after(() => rm(dir, { recursive: true, force: true }));
 	const file = resolve('tests/fixtures/typed-panic.tsx');
 	const lines = (await readFile(file, 'utf8')).split(/\r?\n/);
-	const { binary, sourceMap } = compileFileArtifact(file, { target: 'ES3C28P' });
 	const input = join(dir, 'app.uvm');
-	await writeFile(input, binary);
 	const commands = cases.map((_, i) => 'click ' + (i + 1) + '\nreset\n').join('') + 'quit\n';
-	function run(file, args) {
+	// A function that stands in its caller has the name of the caller. The line is that of the source either way.
+	function run(file, args, { sourceMap, expandCalls }) {
 		const run = spawnSync(file, args, { input: commands, encoding: 'latin1', windowsHide: true, timeout: 15000 });
 		assert.ifError(run.error);
 		assert.equal(run.status, 0, run.stderr);
@@ -149,9 +148,10 @@ test('UVM40 failure positions, handler bypass, success paths and resets agree ac
 			assert.equal(fault.disposed, true);
 			assert.deepEqual(fault.logs, [], 'a panic bypasses catch and finally');
 			assert.equal(fault.failure.kind, 'runtime');
-			assert.equal(fault.failure.function, name);
+			const owner = fault.failure.function;
+			if (!expandCalls) assert.equal(owner, name);
 			assert.equal(fault.failure.message, 'panic: ' + reason);
-			const source = sourceLocation(sourceMap, name, fault.failure.pc);
+			const source = sourceLocation(sourceMap, owner, fault.failure.pc);
 			assert.ok(lines[source.line - 1].includes(expression), JSON.stringify(source));
 			assert.equal(reset.faulted, false);
 			assert.deepEqual(reset.logs, frames[0].logs);
@@ -159,10 +159,14 @@ test('UVM40 failure positions, handler bypass, success paths and resets agree ac
 		});
 	}
 	const output = join(dir, process.platform === 'win32' ? 'app.exe' : 'app.native');
-	const native = await buildAot({ input, output, clang, fixedShape: true }, { quiet: true });
-	const expected = run(native.runtime, [input]);
-	await checkBinaryIndices(native.runtime, dir);
-	assert.deepEqual(run(output, []), expected);
-	await buildAot({ input, output, clang }, { quiet: true, build: false });
-	assert.deepEqual(run(output, ['--budget', '100000']), expected);
+	for (const expandCalls of [true, false]) {
+		const { binary, sourceMap } = compileFileArtifact(file, { target: 'ES3C28P', expandCalls }), app = { sourceMap, expandCalls };
+		await writeFile(input, binary);
+		const native = await buildAot({ input, output, clang, fixedShape: true }, { quiet: true, build: expandCalls });
+		const expected = run(native.runtime, [input], app);
+		if (expandCalls) await checkBinaryIndices(native.runtime, dir);
+		assert.deepEqual(run(output, [], app), expected);
+		await buildAot({ input, output, clang }, { quiet: true, build: false });
+		assert.deepEqual(run(output, ['--budget', '100000'], app), expected);
+	}
 });

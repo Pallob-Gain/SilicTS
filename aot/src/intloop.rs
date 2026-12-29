@@ -99,7 +99,7 @@ pub(crate) struct Options {
     pub(crate) policy: Policy,
     /// Largest guarded nest (instructions duplicated for its integer copy).
     pub(crate) max_nest_instructions: usize,
-    /// Largest total of duplicated instructions in one function.
+    /// One share of the duplicated instructions of a function.
     pub(crate) max_function_duplicate: usize,
 }
 
@@ -1348,12 +1348,60 @@ pub(crate) struct Version {
     pub(crate) guard: Guard,
     pub(crate) ops: Vec<(usize, IntOp)>,
     pub(crate) exits: Vec<Exit>,
-    /// Native reads of kept registers by unchanged operations (sitofp each).
+    /// Native reads of kept registers by unchanged operations (sitofp each)
+    /// that every iteration can run, and the values that a THROW writes back
+    /// for a handler of the nest.
     pub(crate) conversions: usize,
+    /// Which instructions from the header on every iteration can run.
+    pub(crate) repeated: Vec<bool>,
     /// Instructions duplicated for the integer copy (0 when static).
     pub(crate) duplicated: usize,
     /// Also eligible under `Policy::Kernels`.
     pub(crate) kernels_only: bool,
+}
+
+/// Which instructions of `first..=last` lie on a cycle that stays between
+/// these two. The way out of a loop runs once, so its cost does not count.
+fn repeated(function: &Function, first: usize, last: usize) -> Vec<bool> {
+    let count = last + 1 - first;
+    let (mut next, mut previous) = (vec![Vec::new(); count], vec![Vec::new(); count]);
+    let mut heads = std::collections::BTreeSet::new();
+    for pc in first..=last {
+        let mut edge = |target: usize| {
+            if (first..=last).contains(&target) {
+                next[pc - first].push(target - first);
+                previous[target - first].push(pc - first);
+                if target <= pc {
+                    heads.insert(target - first);
+                }
+            }
+        };
+        successors(function, pc, &mut edge);
+        if let Some(catch) = function.blocks[pc].catch {
+            edge(catch.block);
+        }
+    }
+    let reach = |from: usize, edges: &[Vec<usize>]| {
+        let mut seen = vec![false; count];
+        let mut work = vec![from];
+        while let Some(at) = work.pop() {
+            for &to in &edges[at] {
+                if !std::mem::replace(&mut seen[to], true) {
+                    work.push(to);
+                }
+            }
+        }
+        seen
+    };
+    let mut result = vec![false; count];
+    // Every cycle has an edge that leads back and so passes its target.
+    for head in heads {
+        let (after, before) = (reach(head, &next), reach(head, &previous));
+        for (at, on) in result.iter_mut().enumerate() {
+            *on |= after[at] && before[at];
+        }
+    }
+    result
 }
 
 #[derive(Clone, Debug)]
@@ -3902,6 +3950,7 @@ impl<'c, 'a> Nest<'c, 'a> {
         let mut conversions = 0;
         let function = self.ctx.function;
         let is_kept = |r: usize| shadows.get(r).copied().flatten().is_some();
+        let repeated = repeated(function, self.h, self.e);
         for pc in self.h..=self.e {
             let operation = number_operation(function.blocks[pc].operation);
             let mut targets = Vec::new();
@@ -3923,8 +3972,14 @@ impl<'c, 'a> Nest<'c, 'a> {
                     materialize,
                 });
             }
-            if ops.iter().any(|(at, _)| *at == pc) {
+            if !repeated[pc - self.h] || ops.iter().any(|(at, _)| *at == pc) {
                 continue;
+            }
+            if let (Operation::Throw { .. }, Some(catch)) = (operation, function.blocks[pc].catch) {
+                conversions += kept
+                    .iter()
+                    .filter(|&&(r, _)| has(&self.ctx.live[catch.block], r) && r != catch.register)
+                    .count();
             }
             reads(operation, |r| {
                 if is_kept(r) && !matches!(operation, Operation::Branch { .. }) {
@@ -3969,6 +4024,7 @@ impl<'c, 'a> Nest<'c, 'a> {
             ops,
             exits,
             conversions,
+            repeated,
             duplicated,
             kernels_only,
         })
@@ -4046,7 +4102,7 @@ pub(crate) fn analyze_with(
         (!usual[header], blocks.iter().any(|block| block.catch.is_some()))
     });
     let mut queue = std::collections::VecDeque::from(roots);
-    let mut budget = options.max_function_duplicate;
+    let mut budget = input.function.share(options.max_function_duplicate);
     while let Some(root) = queue.pop_front() {
         let l = &ctx.loops[root];
         let result = if !options.enabled {
@@ -5614,6 +5670,34 @@ mod tests {
             outcome.version().map(|v| (v.class, v.duplicated)),
             Some((Class::Static, 0))
         );
+    }
+
+    #[test]
+    fn the_last_copies_of_a_full_function_belong_to_the_loops_that_seldom_run() {
+        let one = counted(0.0, None, Test::Lt, 1.0);
+        let moved = |by: usize| one.functions[0].blocks.iter().map(move |block| match block.operation {
+            Operation::Jump { target } => jump(target + by),
+            Operation::Branch { register, when_false } => br(register, when_false + by),
+            operation => operation,
+        });
+        // Only an error at the start leads to the first loop.
+        let mut operations = vec![v(55, 5, 0, 0), jump(14)];
+        operations.extend(moved(2));
+        operations.extend(moved(14));
+        let mut p = program(Pool(one.constants.clone()), operations, 8, 1);
+        p.functions[0].blocks[0].catch = Some(crate::ir::CatchTarget { block: 2, register: 7 });
+        let versions = |p: &Program, max_function_duplicate| {
+            let options = Options { max_function_duplicate, ..Options::default() };
+            run_with(p, &reps(p), options, false).iter().map(|outcome| outcome.version().is_some()).collect::<Vec<_>>()
+        };
+        assert_eq!(versions(&p, 1024), [true, true]);
+        assert_eq!(versions(&p, 12), [false, true]);
+        // The first loop runs as often as the second one.
+        p.functions[0].blocks[0].operation = br(4, 2);
+        assert_eq!(versions(&p, 12), [true, false]);
+        // A loop that an error can leave comes last.
+        p.functions[0].blocks[8].catch = Some(crate::ir::CatchTarget { block: 13, register: 7 });
+        assert_eq!(versions(&p, 12), [false, true]);
     }
 
     #[test]

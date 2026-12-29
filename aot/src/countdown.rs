@@ -48,15 +48,14 @@ fn terminal(out: &mut String, line: &str, polled: bool) -> Result<(), String> {
 fn settled<'a>(out: &mut String, line: &str, mut next: impl FnMut() -> Option<&'a str>) -> Result<(), String> {
     let (result, charge) = line.trim_start().split_once(" = shl i32 ").ok_or(UNKNOWN)?;
     if !charge.ends_with(", 8") { return Err(UNKNOWN.into()); }
-    let mut result = result.to_owned();
-    let mut status = 0;
+    let name = result.strip_prefix('%').ok_or(UNKNOWN)?;
+    // A managed result stays in its register. The status says so. A copied
+    // loop has its suffix behind both names.
+    let marked = format!("%slot_{name}");
     let mut end = next();
-    // A managed result stays in its register. The status says so.
-    if end.is_some_and(|line| line == format!("  {result}_slot = or i32 {result}, {}", uvm_runtime::aot::RETURN_SLOT)) {
-        result.push_str("_slot");
-        status = uvm_runtime::aot::RETURN_SLOT;
-        end = next();
-    }
+    let slot = end.is_some_and(|line| line == format!("  {marked} = or i32 {result}, {}", uvm_runtime::aot::RETURN_SLOT));
+    if slot { end = next(); }
+    let (result, status) = if slot { (marked.as_str(), uvm_runtime::aot::RETURN_SLOT) } else { (result, 0) };
     if end != Some(&format!("  ret i32 {result}")) { return Err(UNKNOWN.into()); }
     writeln!(out, "  ret i32 {status}").unwrap();
     Ok(())
@@ -228,14 +227,21 @@ mod tests {
         for (shift, ret) in [("7", "%settled_4"), ("8", "%charged_4"), ("8", "0")] {
             assert!(lower(&body(shift, ret)).is_err());
         }
-        let slot = |status: &str, ret: &str| lower(&format!("define internal i32 @fn(ptr %ctx) {{
-  %charged_4 = load i32, ptr %pending
-  %settled_4 = shl i32 %charged_4, 8
-  %settled_4_slot = or i32 %settled_4, {status}
-  ret i32 {ret}
+        // The copy of a loop adds the same suffix to every name.
+        for copy in ["", ".i"] {
+            let slot = |name: &str, status: &str, ret: &str| lower(&format!("define internal i32 @fn(ptr %ctx) {{
+  %charged_4{copy} = load i32, ptr %pending
+  %settled_4{copy} = shl i32 %charged_4{copy}, 8
+  %{name} = or i32 %settled_4{copy}, {status}
+  ret i32 %{ret}
 }}"));
-        assert!(slot("64", "%settled_4_slot").unwrap().contains("(ptr %ctx) {\n  ret i32 64\n}"));
-        assert!(slot("65", "%settled_4_slot").is_err() && slot("64", "%settled_4").is_err());
+            let name = format!("slot_settled_4{copy}");
+            assert!(slot(&name, "64", &name).unwrap().contains("(ptr %ctx) {\n  ret i32 64\n}"));
+            assert!(slot(&name, "65", &name).is_err() && slot(&name, "64", &format!("settled_4{copy}")).is_err());
+            for other in ["slot_settled_4.s", "slot_settled_5", "other"] {
+                assert!(slot(other, "64", other).is_err());
+            }
+        }
         // A region of merged calls knows its charge without the counter.
         let merged = |ret: &str| lower(&format!("define internal i32 @fn(ptr %ctx) {{
   %total = add i32 %cost, 1

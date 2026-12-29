@@ -29,20 +29,22 @@ use crate::heap::{self, Access};
 use crate::ir::{Function, Operation, Program};
 use crate::loopemit::{definitions, map_names};
 use crate::primitive::decode;
-use crate::values::writes;
+use crate::values::{reads, writes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use uvm_runtime::aot::Constant;
 
 const MAX_GROUPS: usize = 32;
-/// Strip text added to one function, in lines of IR. A length in bytes would
-/// depend on the digits of its PCs.
+/// One share of the strip text of a function, in lines of IR. A length in
+/// bytes would depend on the digits of its PCs.
 const MAX_LINES: usize = 720;
 /// A shorter strip does not repay its gate.
 const MIN_ITERATIONS: usize = 4;
 /// Larger steps gain nothing and would complicate the exact division.
 const MAX_STEP: u32 = 1 << 16;
 const MAX_TERMS: usize = 4;
+/// Registers of other code that the gate of one strip may test.
+const MAX_IDLE: usize = 32;
 /// Terms from here on name the slot of a length that a window holds. It
 /// cannot change while the window stays open, so not within a strip.
 const HELD: usize = 1 << 24;
@@ -217,6 +219,10 @@ struct Strip {
     /// i32 slots that must be greater than zero.
     positive: BTreeSet<String>,
     pointers: BTreeSet<String>,
+    /// Registers that no instruction of the loop names, but that an earlier
+    /// value can still leave dirty at a group without a writeback here. Once
+    /// the ordinary loop has written one back, it stays clean in the loop.
+    idle: BTreeSet<usize>,
     limits: Vec<Limit>,
     /// Accesses whose bound the gate has proven.
     proven: BTreeSet<usize>,
@@ -466,6 +472,7 @@ impl Strip {
             nonzero: BTreeSet::new(),
             positive: BTreeSet::new(),
             pointers: BTreeSet::new(),
+            idle: BTreeSet::new(),
             limits: Vec::new(),
             proven: BTreeSet::new(),
             aligned: BTreeMap::new(),
@@ -475,10 +482,16 @@ impl Strip {
             cost: 0,
             most: 0,
         };
+        let mut named = vec![false; function.registers];
+        for pc in (head..=last).filter(|&g| inside[g]).flat_map(|g| groups[g].0..groups[g].1) {
+            reads(function.blocks[pc].operation, |r| named[r] = true);
+            for r in function.blocks[pc].defines() { named[r] = true; }
+        }
         let mut works = BTreeMap::new();
         for g in (head..=last).filter(|&g| inside[g]) {
-            works.insert(g, strip.classify(ctx, groups[g])?);
+            works.insert(g, strip.classify(ctx, groups[g], &named)?);
         }
+        if strip.idle.len() > MAX_IDLE { return None; }
         let member = |pc| works.keys().any(|&g| (groups[g].0..groups[g].1).contains(&pc));
         for (&g, work) in &works {
             // A copy skipped by its flag must keep that flag in every iteration.
@@ -505,7 +518,16 @@ impl Strip {
         Some(strip)
     }
 
-    fn classify(&mut self, ctx: &Context, (start, end): (usize, usize)) -> Option<Work> {
+    /// The group writes no register back that the loop uses, except this one.
+    /// The gate makes sure that it writes no other one back either.
+    fn clean(&mut self, ctx: &Context, start: usize, named: &[bool], except: Option<usize>) -> bool {
+        let mut dirty = ctx.dirty[start].iter().copied().filter(|&r| Some(r) != except);
+        if dirty.clone().any(|r| named[r]) { return false; }
+        self.idle.extend(&mut dirty);
+        true
+    }
+
+    fn classify(&mut self, ctx: &Context, (start, end): (usize, usize), named: &[bool]) -> Option<Work> {
         use Operation::Value as V;
         let rows = ctx.rows.get(&self.head);
         if let Some(step) = rows.and_then(|rows| rows.step(start)) {
@@ -523,15 +545,14 @@ impl Strip {
             // No earlier ordinary pass can have staged or pinned anything.
             return ctx.staged.redundant(start).then_some(Work::Skip);
         }
-        let clean = |except: Option<usize>| ctx.dirty[start].iter().all(|&r| Some(r) == except);
         // The first ordinary pass pins the table and keeps its receiver copy.
         // A negative length means that no table is pinned.
         if let Some(key) = ctx.lookups.counted_key(start) {
             self.positive.insert(format!("dense_len_{start}"));
-            return clean(Some(key)).then_some(Work::Lookup { key });
+            return self.clean(ctx, start, named, Some(key)).then_some(Work::Lookup { key });
         }
         if ctx.lookups.receiver_copy(start) {
-            return clean(None).then_some(Work::Skip);
+            return self.clean(ctx, start, named, None).then_some(Work::Skip);
         }
         if let Some(bound) = ctx.windows.bound(start) {
             match bound {
@@ -558,25 +579,25 @@ impl Strip {
             None => {}
         }
         match (ctx.function.blocks[start].operation, ctx.fields.at(start)) {
-            (V { opcode: 73, .. }, Some(Access::ReuseRead)) if clean(None) => {
+            (V { opcode: 73, .. }, Some(Access::ReuseRead)) if self.clean(ctx, start, named, None) => {
                 self.flags.insert(format!("field_loaded_{start}"));
                 return Some(Work::Skip);
             }
-            (V { opcode: 73, .. }, Some(Access::ReloadAfterStore(slot))) if clean(None) => {
+            (V { opcode: 73, .. }, Some(Access::ReloadAfterStore(slot))) if self.clean(ctx, start, named, None) => {
                 self.pointers.insert(format!("field_ptr_{slot}"));
                 return Some(Work::ReadField(slot));
             }
-            (V { opcode: 74, a, .. }, Some(Access::ScalarStore)) if clean(Some(a)) => {
+            (V { opcode: 74, a, .. }, Some(Access::ScalarStore)) if self.clean(ctx, start, named, Some(a)) => {
                 self.pointers.insert(format!("field_ptr_{start}"));
                 return Some(Work::StoreField(start));
             }
-            (V { opcode: 74, a, .. }, Some(Access::SharedStore(slot))) if clean(Some(a)) => {
+            (V { opcode: 74, a, .. }, Some(Access::SharedStore(slot))) if self.clean(ctx, start, named, Some(a)) => {
                 self.pointers.insert(format!("field_ptr_{slot}"));
                 return Some(Work::StoreField(slot));
             }
             _ => {}
         }
-        if !clean(None) {
+        if !self.clean(ctx, start, named, None) {
             return None;
         }
         if let Some(flag) = ctx.windows.cached(start) {
@@ -812,6 +833,10 @@ impl Strip {
         for (i, slot) in self.pointers.iter().enumerate() {
             writeln!(out, "  %strip_ptr_{h}_{i} = load ptr, ptr %{slot}\n  %strip_held_{h}_{i} = icmp ne ptr %strip_ptr_{h}_{i}, null").unwrap();
             ready.push(format!("%strip_held_{h}_{i}"));
+        }
+        for (i, register) in self.idle.iter().enumerate() {
+            writeln!(out, "  %strip_dirty_{h}_{i} = load i1, ptr %dirty_{register}\n  %strip_clean_{h}_{i} = xor i1 %strip_dirty_{h}_{i}, true").unwrap();
+            ready.push(format!("%strip_clean_{h}_{i}"));
         }
         // One element's alignment holds for the whole strip.
         let mut aligned: Vec<_> = self.aligned.values().collect();
@@ -1171,7 +1196,7 @@ impl Strips {
     }
 
     pub(super) fn emit(&self, out: &mut String, ctx: &Context) {
-        let mut budget = MAX_LINES;
+        let mut budget = ctx.function.share(MAX_LINES);
         for (h, strip) in &self.strips {
             let mut text = String::new();
             let done = strip.emit(&mut text, ctx, out, &self.texts);

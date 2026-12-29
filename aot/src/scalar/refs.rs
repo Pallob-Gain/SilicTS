@@ -32,7 +32,7 @@ pub(super) fn native_boolean(
     }
     if uses.is_none_or(|live| live.needs(pc, reg)) { return true; }
     if analysis.suspends || f.pauses()
-        || !analysis.optional_reads.is_empty() || f.blocks.len() > 256
+        || !analysis.optional_reads.is_empty() || f.blocks.len() > 4096
     {
         return false;
     }
@@ -497,7 +497,7 @@ impl Staged {
                     let map = if on_write { &mut staged.on_write } else { &mut staged.invalidate };
                     map.entry(at).or_default().push(pc);
                 }
-                if staged.slots.len() == 24 {
+                if staged.slots.len() == f.share(24) {
                     break;
                 }
             }

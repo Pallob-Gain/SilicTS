@@ -179,7 +179,7 @@ export class Crowding {
 			}
 		}
 		for (const state of trying) if (state.trial.length) this.#reject(state, error.helper);
-		for (const { key, excess, error, helpers, records, windows } of reports.values()) {
+		for (const { key, excess, error, helpers, records, windows = [] } of reports.values()) {
 			if (!states.has(key)) states.set(key, { excess, error, kept: [], trial: [], next: [], tried: new Set(), seen: new Set(), impossible: new Set(), trials: 0, offers: new Map(), windows: new Map() });
 			const { offers, windows: widths } = states.get(key);
 			for (const [name, width] of windows) widths.set(name, width);
