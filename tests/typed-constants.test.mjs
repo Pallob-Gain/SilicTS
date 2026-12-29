@@ -51,6 +51,19 @@ test('a table, a label and a default take the constant', () => {
 	assert.deepEqual(form('A', 'B'), form('7', '9'));
 });
 
+test('a field starts with a constant like with the literal', t => {
+	const form = (a, size, mode, name) => `const A: i32 = 7, SIZE: u16 = 16, NAME = 'n', LATER: i32 = 9; enum Mode { Off = 'off', On = 'on' }
+		class Base { step: i32 = ${a}; mode: string = ${mode}; constructor(readonly id: i32) {} }
+		class Pump extends Base { level: f32 = ${a}; name: string = ${name}; buffer = new Uint8Array(${size}); steps: i32[] = [${a}, ${a} + 1];
+			run(): f32 { this.level += this.step + this.steps[1]; this.buffer[1] = this.id; return this.level + this.buffer[1] + this.buffer.length; } }
+		class Timer { left: i32; mode: string; constructor(extra: i32) { this.left = ${a} * 2 + extra; this.mode = ${mode}; } }
+		const pump = new Pump(3), timer = new Timer(4); console.log(pump.run(), pump.mode, pump.name, timer.left, timer.mode);`;
+	const named = form('A', 'SIZE', 'Mode.On', 'NAME');
+	assert.deepEqual(operations(named), operations(form('7', '16', "'on'", "'n'")));
+	return compareAll(t, [['the fields of two instances', named, '41 on n 18 on'],
+		['an infinite number', 'const NONE: f64 = 1.0 / 0.0; class A { v: f64 = NONE; } const a = new A(), b = new A(); a.v = 2; console.log(a.v, b.v);', '2 Infinity']]);
+});
+
 test('a value that the program changes, calculates or cannot store stays a variable', () => {
 	const program = operations(`const TIME: i32 = clock(), NONE: f64 = NaN; let count: i32 = 5; count++;
 		function clock(): i32 { console.log('clock'); return 3; }

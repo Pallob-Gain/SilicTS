@@ -29,7 +29,7 @@ import { inlineGuardedReference } from './guarded-references.mjs';
 import { inlineLiteralLength } from './literal-length.mjs';
 import { bindTemporary, inlineTemporary } from './temporary-records.mjs';
 import { PrimitiveLanguage, isPrimitiveConstant } from './primitives.mjs';
-import { constantText, moduleLiterals, moduleReference, readsModuleLiteral, inertModuleValues } from './module-literals.mjs';
+import { constantText, moduleConstants, moduleTables, moduleReference, readsModuleLiteral, inertModuleValues } from './module-literals.mjs';
 import { SourceGraph, canonicalSdkModule } from './modules.mjs';
 import { AsyncLanguage } from './async.mjs';
 import { BufferLanguage } from './buffers.mjs';
@@ -806,6 +806,8 @@ class BootstrapCompiler extends Compiler {
 		this.collectionLanguage = new CollectionLanguage(this);
 		this.classes = new ClassLanguage(this);
 		this.generatorLanguage = new GeneratorLanguage(this);
+		const constants = moduleConstants(this), { values } = constants;
+		this.moduleLiterals = values;
 		this.classes.prepare?.();
 		{
 			for (const symbol of this.asyncLanguage.copiedCaptures ?? []) this.asyncLanguage.captured.delete(symbol);
@@ -813,8 +815,7 @@ class BootstrapCompiler extends Compiler {
 				const declaration = symbol.declarations?.find(ts.isEnumDeclaration);
 				if (declaration && !this.enumLanguage.hasObject(declaration)) this.asyncLanguage.captured.delete(symbol);
 			}
-			const { values, objects, reads } = moduleLiterals(this), { copiedCaptures } = this.asyncLanguage;
-			this.moduleLiterals = values;
+			const { objects, reads } = moduleTables(this, constants), { copiedCaptures } = this.asyncLanguage;
 			this.moduleObjects = objects;
 			this.modulePropertyReads = reads;
 			for (const symbol of values.keys()) for (const captures of [this.asyncLanguage.captured, copiedCaptures]) captures?.delete(symbol);

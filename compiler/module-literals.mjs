@@ -312,7 +312,18 @@ export function constantText(compiler, node, values = compiler.moduleLiterals, d
 	}
 }
 
-export function moduleLiterals(compiler) {
+/** Whether every function can load the value of an expression without a variable. */
+export function isConstantRead(compiler, node) {
+	const { machine } = compiler, kind = machine.report.kinds.get(node);
+	if (kind) {
+		const known = machine.report.constant(node) ? machine.known(node, kind) : machine.typed.converted(node);
+		return !!known && machine.isLoadable(known);
+	}
+	return !!compiler.enumLanguage.constantValue(node) || ['string', 'boolean'].includes(typeof compiler.moduleLiterals?.get(moduleReference(compiler, unparen(node))));
+}
+
+/** The scalar constants of the program, and the tables that can hold other ones. */
+export function moduleConstants(compiler) {
 	const values = machineLiterals(compiler);
 	const candidates = new Map(), initialized = new Set();
 	const collect = decl => {
@@ -350,6 +361,10 @@ export function moduleLiterals(compiler) {
 				!statement.declarationList.declarations.every(collect)) break;
 		}
 	}
+	return { values, candidates, initialized };
+}
+
+export function moduleTables(compiler, { values, candidates, initialized }) {
 	const { objects, reads } = closedReads(compiler, candidates, initialized, values);
 	// Later module objects can still be removed when every consumer is
 	// proved to run after initialization. Elide the whole immutable chain
@@ -360,5 +375,5 @@ export function moduleLiterals(compiler) {
 		for (const decl of pending) objects.add(compiler.resolveSymbol(decl.name));
 		for (const [site, field] of sites) reads.set(site, data.get(field.key));
 	}
-	return { values, objects, reads };
+	return { objects, reads };
 }

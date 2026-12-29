@@ -2164,6 +2164,14 @@ names a constant gets the direct form of a literal. A layout constant such as
 there as well. A callback that reads such a constant before its declaration has run gets
 the value, as it does without the written type.
 
+**Fields that start with a constant.** One field such as `step: i32 = STEP` or
+`mode: Mode = Mode.Heat` made the whole class ordinary: each `new` ran the constructor, and
+each method looked its fields up by name. A construction plan (`compiler/class-layouts.mjs`)
+now accepts every constant (`isConstantRead`), also in a buffer size, a new list, `this.n = STEP`
+and an argument of a planned construction. The program is the same as with the literal. A text
+that is declared behind the first statement with an effect stays a variable and keeps the
+constructor.
+
 ## Timing coverage and compiler follow-up (2026-12-21 UTC)
 
 - See the [historical review](ng-measurement-review.md) and
