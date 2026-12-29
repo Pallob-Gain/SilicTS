@@ -118,7 +118,7 @@ export function lowerChain(library, fn, node) {
 			receiver = value;
 			const next = steps[index + 1];
 			if (ts.isPropertyAccessExpression(step) && next && ts.isCallExpression(next) &&
-				(builtinMethod(compiler, step) || !next.questionDotToken && compiler.classes?.directMethod(next, fn))) method = step;
+				(builtinMethod(compiler, step) || !next.questionDotToken && compiler.classes?.callsKnown(next, fn))) method = step;
 			else {
 				if (ts.isPropertyAccessExpression(step) && next && ts.isCallExpression(next)) library.checkMethodOwner(fn, step);
 				value = presentSteps.lower(fn, step, step, receiver);

@@ -59,7 +59,7 @@ export function classTags(records, layout, choices, facts, inputs, parameterChoi
 		const target = layout(facts.declaration(node.right));
 		if (!target) return;
 		const members = facts.origin(node.left), rows = choices.get(members);
-		if (!rows?.length || rows.some(row => row.depth > 64)) return;
+		if (!rows?.length || rows.some(row => row.depth > 64) || !facts.isObject(node.left)) return;
 		const key = keyFor(target), fixed = key(members);
 		const ready = initialized(node, target.record.node);
 		if (!ready) return;
@@ -93,11 +93,19 @@ export function classTags(records, layout, choices, facts, inputs, parameterChoi
 		// Its object still carries the same immutable tag via the prototype.
 		return choice;
 	}
-	function virtual(members, key) {
+	// `slots` names what an access runs: a method, a getter or a setter. No
+	// access of the program runs an unused one, so this one never meets its row.
+	const used = (rows, key, slots) => rows.filter(({ members }) => !slots.some(slot => facts.isUnused(members.get(key)?.[slot])));
+	/** The member of all rows that an access can meet, if it is the same one. */
+	function shared(members, key, slots) {
+		const [first, ...others] = used(choices.get(members) ?? [], key, slots), slot = first?.members.get(key);
+		return others.every(row => row.members.get(key) === slot) ? slot : undefined;
+	}
+	function virtual(members, key, slots) {
 		const variants = choices.get(members);
 		if (!variants || variants.length < 2 || variants.length > MAX_RECEIVER_TABLES ||
 			variants.some(row => row.depth > 64)) return;
-		const rows = [...variants].sort((a, b) => a.id - b.id);
+		const rows = used(variants, key, slots).sort((a, b) => a.id - b.id);
 		const arms = rows.map(row => row.members.get(key));
 		if (arms.every(Boolean) && new Set(arms).size > 1)
 			return { rows, arms, key, thresholds: rows.map(row => row.id) };
@@ -107,11 +115,13 @@ export function classTags(records, layout, choices, facts, inputs, parameterChoi
 		compiler.localClassTags = new Set();
 		compiler.classTagAliases = new Set();
 		const reads = new Set();
+		const isItem = binding => ts.isVariableDeclarationList(binding.parent) && !!(binding.parent.flags & ts.NodeFlags.Const) &&
+			ts.isForOfStatement(binding.parent.parent);
 		function stable(binding, before) {
 			return binding?.name && ts.isIdentifier(binding.name) && !facts.written.has(binding) &&
 				binding.end <= before.pos &&
 				ts.findAncestor(binding, ts.isFunctionLike) === ts.findAncestor(before, ts.isFunctionLike) &&
-				(ts.isParameter(binding) || facts.lexical(binding) && binding.initializer &&
+				(ts.isParameter(binding) || isItem(binding) || facts.lexical(binding) && binding.initializer &&
 					ts.isVariableStatement(binding.parent.parent));
 		}
 		for (const [site, plan] of [...guards, ...branches]) {
@@ -121,12 +131,14 @@ export function classTags(records, layout, choices, facts, inputs, parameterChoi
 			if (!stable(binding, site)) continue;
 			// Count immutable copies with their source. Every step moves
 			// strictly earlier in the same activation, so cycles cannot join.
-			while (ts.isVariableDeclaration(binding) && ts.isIdentifier(binding.initializer)) {
+			while (ts.isVariableDeclaration(binding) && binding.initializer && ts.isIdentifier(binding.initializer)) {
 				const source = facts.declaration(binding.initializer);
 				if (!stable(source, binding)) break;
 				compiler.classTagAliases.add(binding);
 				binding = source;
 			}
+			// A variable that can be empty has no class to read here.
+			if (!facts.isObject(binding.name, value) || ts.isVariableDeclaration(binding) && binding.initializer && !facts.isObject(binding.initializer)) continue;
 			// A dominating immutable local can retain its tag once. Never
 			// cache by source spelling across a store, closure or loop edge.
 			// One syntactic read can execute on every trip. Cache at the
@@ -136,7 +148,7 @@ export function classTags(records, layout, choices, facts, inputs, parameterChoi
 			reads.add(binding);
 		}
 	}
-	return { guard, guards, resolve, virtual, publish };
+	return { guard, guards, resolve, shared, virtual, publish };
 }
 
 // A two-way selector is already a boolean. For larger tables derive a

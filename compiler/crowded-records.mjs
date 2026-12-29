@@ -13,6 +13,14 @@ export const cleanupKey = (compiler, fn) => 'cleanups ' + functionKey(compiler, 
 /** The choice to expand only the calls whose registers fit without sharing. */
 export const expansionKey = (compiler, fn) => 'expansions ' + functionKey(compiler, fn);
 
+/** The choice to ignore the classes that the container flow finds in this function, or in the code outside of all functions. */
+export const classesKey = declaration => 'classes ' + (declaration ? helperKey(declaration) : '');
+export function followedClasses(compiler, declaration) {
+	// The code of field initializers belongs to no function of the source.
+	const isFunction = !!declaration && ts.isFunctionLike(declaration) && !ts.isConstructorDeclaration(declaration);
+	return [classesKey(declaration), ...isFunction ? [] : [classesKey()]].filter(key => compiler.followedClasses?.has(key));
+}
+
 /** Whether a record stays on the heap because its function found no room for it. */
 export const refusedRecord = (compiler, root) => !!compiler.closedHelpers?.has(recordKey(root));
 
@@ -129,7 +137,8 @@ export class Crowding {
 			trial = offers.filter(({ key, size }) => !size && !tried.has(key) && !kept.has(key)).map(({ key }) => [key]);
 			// A call costs less than what the other choices give up.
 			const expansions = trial.filter(([key]) => key.startsWith('expansions '));
-			if (expansions.length) trial = expansions;
+			const classes = trial.filter(([key]) => key.startsWith('classes '));
+			if (expansions.length || classes.length) trial = expansions.length ? expansions : classes;
 			if (!trial.length) trial = leastUseful(offers, tried, kept, state.excess);
 			if (!trial.length) break;
 			// Such a set failed before, with another part of it on trial.

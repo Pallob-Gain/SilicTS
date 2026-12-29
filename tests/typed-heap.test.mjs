@@ -739,7 +739,7 @@ test('lexical base getters and setters preserve derived compound order across a 
 	await checkOutput(t, result.binary, ['13 12']);
 });
 
-test('closed override forwarders specialize while changed parameters, escapes, decorators and optional calls retain dynamic dispatch', async t => {
+test('closed override forwarders specialize while changed parameters, escapes and decorators retain dynamic dispatch', async t => {
 	const result = compile(`
 		class Base { read(){return 1;} }
 		class Child extends Base { override read(){return 2;} }
@@ -758,8 +758,10 @@ test('closed override forwarders specialize while changed parameters, escapes, d
 	`);
 	assert.deepEqual(directNames(result).filter(n => n.endsWith('_read')), ['Base_read','Child_read']);
 	assert.ok(!result.names.includes('mixed'));
-	for (const name of ['write','escaped','optional','decorated'])
+	for (const name of ['write','escaped','decorated'])
 		assert.ok(result.body(name).some(i => i.op === OP.INVOKE_METHOD), name);
+	// The question mark tests the receiver. The call behind it has one target.
+	assert.ok(!result.body('optional').some(i => i.op === OP.INVOKE_METHOD));
 	await checkOutput(t, result.binary, ['1 2 2','1 2 1 13']);
 });
 
@@ -823,7 +825,8 @@ test('a captured base method retains its environment and a virtual this call sti
 	`);
 	for (const prefix of ['Base_read_', 'Child_read_']) {
 		const name = result.names.find(n => n.startsWith(prefix));
-		assert.ok(result.body(name).some(i => i.op === OP.INVOKE_METHOD));
+		// Every object here is a Child, so each call has one target.
+		assert.ok(!result.body(name).some(i => i.op === OP.INVOKE_METHOD));
 	}
 	await checkOutput(t, result.binary, ['15 1']);
 });
@@ -904,7 +907,9 @@ test('open, reassigned, captured and mutable callable receivers cannot use stale
 	// after the store, never the stale selector of the initial expression.
 	assert.ok(result.body('assign').some(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG));
 	assert.ok(!result.body('assign').some(i => i.op === OP.INVOKE_METHOD));
-	for (const fn of ['field','capture']) assert.ok(result.body(fn).some(i => i.op === OP.INVOKE_METHOD), fn);
+	assert.ok(result.body('field').some(i => i.op === OP.INVOKE_METHOD));
+	// The call passes the variable of the method that needs one.
+	assert.ok(!result.body('capture').some(i => i.op === OP.INVOKE_METHOD));
 	await checkOutput(t, result.binary, ['2 3 8 2']);
 });
 

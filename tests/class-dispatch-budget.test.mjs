@@ -8,6 +8,7 @@ import { instructionOffset } from './package-sections.mjs';
 test('factory dispatch shares a budget across sites and keeps the outer call when full', () => {
 	// Seven alternating runs with four bodies cost 28 instructions each.
 	// The first 36 sites fit, leaving too little for another complete tree.
+	// The call in read() is the first one of them.
 	const source = `
 		class Base { id(){return 1;} read(){return this.id();} }
 		class A extends Base { override id(){return 2;} }
@@ -52,8 +53,9 @@ test('factory dispatch shares a budget across sites and keeps the outer call whe
 		}
 		return result.filter(name => !name.startsWith('__')).map(name => name.replace(/_\d+$/, ''));
 	}
+	assert.equal(calls(functions.find(fn => fn.name.startsWith('Base_read')).name).filter(name => name.endsWith('_id')).length, 4);
 	for (let i = 0; i < 4; i++)
-		assert.equal(calls('group' + i).filter(name => name.endsWith('_id')).length, 36);
+		assert.equal(calls('group' + i).filter(name => name.endsWith('_id')).length, i < 3 ? 36 : 32);
 	assert.deepEqual(calls('overflow'), ['dynamic', 'Base_read']);
 	assert.deepEqual(calls('independent'), ['A_id', 'C_id']);
 });

@@ -39,6 +39,16 @@ export const cases = {
 		params: 'c: Plain, d: Plain', args: 'new Plain(), new Twice()', type: 'i32',
 		body: 'for (let i = 0; i < 20; i++) out += c.step(i) - d.step(1);',
 	},
+	mixedReceivers: {
+		data: 'let turns: i32 = 0;\ninterface Part { step(n: i32, by?: i32): i32; }\nclass Slow implements Part { sum: i32 = 0; step(n: i32): i32 { this.sum += n; turns++; return this.sum; } }\nclass Fast implements Part { sum: i32 = 0; step(n: i32, by: i32 = 2): i32 { this.sum += n * by; turns += 2; return this.sum; } }\nclass Host { parts: Part[] = [new Slow(), new Fast()]; }\nconst host = new Host();',
+		params: 'h: Host', args: 'host', type: 'i32',
+		body: 'for (let i = 0; i < 12; i++) out += h.parts[i & 1].step(i);\nfor (const part of h.parts) { if (part instanceof Fast) out++; out += part.step(2); }\nout += turns;\nturns = 0;',
+	},
+	mixedAccessors: {
+		data: 'let changes: i32 = 0;\ninterface Dial { level: i32; turn(n: i32): i32; }\nclass Lamp implements Dial { sum: i32 = 0; get level(): i32 { return this.sum; } set level(n: i32) { this.sum = n; changes++; } turn(n: i32): i32 { changes += 3; return this.sum + n; } }\nclass Fan implements Dial { sum: i32 = 0; get level(): i32 { return this.sum * 2; } set level(n: i32) { this.sum = n; } turn(n: i32): i32 { return this.sum - n; } }\nclass Panel { dials: Dial[] = [new Lamp(), new Fan()]; spare: Dial | null = null; }\nconst panel = new Panel(), full = new Panel();\nfull.spare = new Fan();\npanel.dials[0].level = 1;',
+		params: 'p: Panel, other: Panel', args: 'panel, full', type: 'i32',
+		body: 'for (const dial of p.dials) dial.level = 1;\nfor (let i = 0; i < 6; i++) p.dials[i & 1].level += 3;\nfor (let i = 0; i < 4; i++) out += (p.spare?.turn(i) ?? 9) + (other.spare?.turn(i) ?? 7) + p.dials[i & 1].level;\nout += changes;\nchanges = 0;',
+	},
 	derivedLocal: {
 		data: 'class Base { x: i32 = 0; constructor(public w: i32) {} area(): i32 { return this.x * this.w; } }\nclass Child extends Base { constructor() { super(4); } }',
 		params: 'rounds: i32', args: '15', type: 'i32',

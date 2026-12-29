@@ -30,6 +30,12 @@ first async rounds because parallel builds delayed the port open on
 the host. Keep the host responsive while a session runs.
 
 **Landed**
+- Calls of overridden methods. A method, getter or setter of a receiver in a parameter,
+  field, list, collection or `this` is a direct call for each class that can arrive there
+  (`compiler/class-sets.mjs`). The methods can use captured variables and leave out optional
+  parameters, and `x?.run()` works as well. A receiver in a local needs no copy.
+  A function or program without room for these calls keeps the general ones.
+- A program did not compile if a class had a setter with a captured variable that nothing used.
 - A caught error in a field or list of an interface type stopped the program, and so did a
   class value beside an instance. Neither of them has direct fields now.
 - NG5. Owned strings request the alignment of their header, 4 bytes on

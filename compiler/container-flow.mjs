@@ -53,6 +53,8 @@ const literalName = name => ts.isIdentifier(name) || ts.isPrivateIdentifier(name
  * `stored`: a Map or a Set can hold the value.
  * `isMixed`: a function, a class or a collection of its own is among the
  * values. No other list of producers names one.
+ * `isLate`: a variable among the names can be read before it has a value,
+ * although its type does not show that.
  */
 class Site {
 	find() {
@@ -111,6 +113,7 @@ function join(first, second) {
 		a.general ||= b.general;
 		a.stored ||= b.stored;
 		a.isMixed ||= b.isMixed;
+		a.isLate ||= b.isLate;
 		for (const name of lists) if (b[name]) a[name] = a[name] ? a[name].concat(b[name]) : b[name];
 		for (const [key, child] of b.children ?? []) {
 			const own = (a.children ??= new Map()).get(key);
@@ -231,6 +234,17 @@ export function containerFlow(compiler) {
 		}
 		return site;
 	}
+	const container = node => ts.findAncestor(node, n => ts.isFunctionLike(n) || ts.isPropertyDeclaration(n) ||
+		ts.isClassStaticBlockDeclaration(n) || ts.isSourceFile(n));
+	const hasUndefined = type => type.isUnion() ? type.types.some(hasUndefined) : !!(type.flags & ts.TypeFlags.Undefined);
+	/** The site of a name in an expression. */
+	function readName(node) {
+		const symbol = compiler.resolveSymbol(node), site = nameSite(symbol), decl = symbol?.valueDeclaration;
+		// TypeScript finds a read without a value only in the function of the variable.
+		if (decl && ts.isVariableDeclaration(decl) && !decl.initializer && !ts.isForOfStatement(decl.parent.parent) &&
+			container(decl) !== container(node) && !hasUndefined(typeOf(decl.name))) site.find().isLate = true;
+		return site;
+	}
 	function thisSite(node) {
 		for (let at = node.parent; at; at = at.parent) {
 			if (ts.isArrowFunction(at)) continue;
@@ -276,7 +290,7 @@ export function containerFlow(compiler) {
 		return site;
 	}
 	function evaluate(node) {
-		if (ts.isIdentifier(node)) return nameSite(compiler.resolveSymbol(node));
+		if (ts.isIdentifier(node)) return readName(node);
 		if (node.kind === K.ThisKeyword || node.kind === K.SuperKeyword) return thisSite(node);
 		if (ts.isPropertyAccessExpression(node)) return member(node, node.name.text) ?? opened();
 		if (ts.isElementAccessExpression(node)) {
@@ -516,10 +530,12 @@ export function containerFlow(compiler) {
 		} else {
 			const input = ts.isShorthandPropertyAssignment(node) ? shorthand(node) : node.initializer && value(node.initializer);
 			if (input) join(field, input);
+			// A static member can run before the static fields have a value.
+			if (ts.isPropertyDeclaration(node) && isStatic(node)) field.find().isLate = true;
 		}
 	}
 	function shorthand(node) {
-		return scalarType(typeOf(node.name)) ? undefined : nameSite(compiler.resolveSymbol(node.name));
+		return scalarType(typeOf(node.name)) ? undefined : readName(node.name);
 	}
 	function visitClass(node) {
 		const site = classSite(node), instance = site.member('prototype');

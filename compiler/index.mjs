@@ -101,20 +101,28 @@ export function compileSourceArtifact(source, options) {
 	// A record in registers and captures passed as leading arguments need more
 	// registers. When a function no longer fits its frame, compile again
 	// without some of them.
-	const crowding = new Crowding(), closedCalls = new Set();
+	let crowding = new Crowding(), closedCalls = new Set(), followClasses = true;
 	for (let copyCleanups = true, dropHandlers = true;;) {
-		try { return compileProgram(source, { ...options, copyCleanups, dropHandlers }, crowding.refused, closedCalls); }
+		try { return compileProgram(source, { ...options, copyCleanups, dropHandlers, followClasses }, crowding.refused, closedCalls); }
 		catch (error) {
 			if (error.closedCalls) continue;
 			if (error.copiedCleanups && copyCleanups) copyCleanups = false;
 			else if (error.droppedHandlers && dropHandlers) dropHandlers = false;
-			else if (!crowding.retry(error)) throw crowding.error ?? error;
+			else if (!crowding.retry(error)) {
+				if (!error.followedClasses) throw crowding.error ?? error;
+				// A call for each class of a receiver needs more code than one
+				// general call. Start again without these classes.
+				followClasses = false;
+				copyCleanups = dropHandlers = true;
+				crowding = new Crowding();
+				closedCalls = new Set();
+			}
 		}
 	}
 }
 
 function compileProgram(source, { fileName = 'app.tsx', files = {}, target, assets = 'embedded', publicDir, prune = true, packageVersion = MACHINE_PACKAGE_VERSION, numerics = 'machine', sdkDirectory: directory,
-	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true, expandCalls = true } = {}, closedHelpers, closedCalls = new Set()) {
+	projectRoot, numericWarnings, warningsAsErrors, copyCleanups, dropHandlers = true, followClasses = true, expandCalls = true } = {}, closedHelpers, closedCalls = new Set()) {
 	if (packageVersion !== MACHINE_PACKAGE_VERSION)
 		throw new Error(`Package version must be ${MACHINE_PACKAGE_VERSION}. Rebuild from source with the current compiler.`);
 	assets = assetMode(assets);
@@ -218,6 +226,7 @@ function compileProgram(source, { fileName = 'app.tsx', files = {}, target, asse
 	compiler.closedHelpers = closedHelpers;
 	compiler.closedCalls = closedCalls;
 	compiler.copyCleanups = copyCleanups;
+	compiler.followClasses = followClasses;
 	compiler.dropHandlers = dropHandlers;
 	compiler.expandCalls = expandCalls;
 	compiler.resources = publicResources(publicDir, assets);
@@ -288,7 +297,7 @@ class Compiler {
 	/** A limit is reached. The copies of `finally` blocks can be the reason. */
 	full(node, message) {
 		try { this.fail(node, message); }
-		catch (error) { throw Object.assign(error, { copiedCleanups: this.copiedCleanups }); }
+		catch (error) { throw Object.assign(error, { copiedCleanups: this.copiedCleanups, followedClasses: !!this.followedClasses?.size }); }
 	}
 	api(node) { return this.apiSymbols.get(this.checker.getSymbolAtLocation(node)); }
 	checkBindingCount(node) {

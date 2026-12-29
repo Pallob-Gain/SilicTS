@@ -112,9 +112,10 @@ const source = `
 		for (let i = 0; i < 1; i++) sum += r.amount;
 		return sum;
 	}
-	// Read through a collection so the compiler cannot bind the getters
-	// directly. The parity checks redirect a dynamic key, keeping its tag.
-	const gauge = [new Gauge()][0];
+	// A plain record beside the instance keeps the compiler from binding the
+	// getters directly. The parity checks redirect a dynamic key, keeping its tag.
+	const gauges: (Reading & Named)[] = [new Gauge(), { amount: 1, label: 'plain' }];
+	const gauge = gauges[0];
 	const list: f64[] = [12, 30];
 	const bytes = new Uint8Array(2);
 	bytes[0] = 250;

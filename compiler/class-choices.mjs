@@ -140,12 +140,19 @@ export function emitReceiverChoice(fn, root, plans) {
 // The ordinal indexes a compile-time table. Balance its runs, not the
 // number of concrete classes, and share a single call for each target.
 // Every edge goes forward, including repeated non-adjacent implementations.
-export function dispatchChoice(fn, node, tag, targets, receiver, args, thresholds) {
+// `inputs` names the captured variables of a target and its own number of
+// parameters. One without an entry takes exactly these arguments.
+export function dispatchChoice(fn, node, tag, targets, receiver, args, thresholds, inputs) {
+	const countOf = target => inputs?.get(target)?.count ?? args.length, prefixOf = target => inputs?.get(target)?.prefix ?? [];
+	// A missing argument is undefined, and the target applies its default.
+	const values = [...args];
+	for (const target of targets) while (values.length < countOf(target)) values.push(fn.compiler.libraryLanguage.undefined(fn, node));
 	// Receiver and arguments are already evaluated in source order. Lay
 	// them out once, so all branches use the same snapshots. A method
 	// that ignores this takes just the suffix containing its arguments.
-	const needsThis = targets.some(t => t.receivesThis);
-	const base = fn.argumentWindow(needsThis ? [receiver, ...args] : args, node);
+	// Captured variables come first, so then each branch has its own window.
+	const needsThis = targets.some(t => t.receivesThis), isShared = !targets.some(target => prefixOf(target).length);
+	const base = isShared ? fn.argumentWindow(needsThis ? [receiver, ...values] : values, node) : 0;
 	return dispatchBranches(fn, node, tag, targets, thresholds, (target, result) => {
 	if (fn.loops.length && target.constantResult !== undefined && !args.length) {
 		// Replacing a call with one CONST never grows the branch.
@@ -153,8 +160,8 @@ export function dispatchChoice(fn, node, tag, targets, receiver, args, threshold
 	} else {
 		fn.calls.add(target.id);
 		fn.callSites.push({ function: target.id, node });
-		const argc = args.length + Number(target.receivesThis);
-		const start = argc === 0 ? 0 : base + Number(needsThis && !target.receivesThis);
+		const own = [...prefixOf(target), ...target.receivesThis ? [receiver] : [], ...values.slice(0, countOf(target))], argc = own.length;
+		const start = argc === 0 ? 0 : isShared ? base + Number(needsThis && !target.receivesThis) : fn.argumentWindow(own, node);
 		fn.emit(callOp(target), result, target.id, (argc << 16) | start);
 	}
 	});
