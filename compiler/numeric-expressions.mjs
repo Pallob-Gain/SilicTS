@@ -5076,10 +5076,9 @@ export function machineExpressions(validator, declarations, options) {
 	// result of match(). The length is an f64 behind such a type.
 	const matches = !isOpen && ownFiles.some(file => /\b(match|exec)\b/.test(file.text)) ? ['RegExpMatchArray', 'RegExpExecArray'].map(name => checker.resolveName(name, undefined, ts.SymbolFlags.Type, false)).filter(Boolean).map(symbol => checker.getDeclaredTypeOfSymbol(symbol)) : [];
 	function holdsList(type) {
-		const isBuiltin = type.flags & ts.TypeFlags.StringLike || type.isClass() || isList(checker, type) || type.symbol?.declarations?.some(item => ts.isInterfaceDeclaration(item) && builtins?.isOwnedSource(item.getSourceFile()));
-		const field = !isBuiltin && checker.getPropertyOfType(type, 'length');
+		const field = !(type.flags & ts.TypeFlags.StringLike) && !type.isClass() && !isList(checker, type) && checker.getPropertyOfType(type, 'length');
 		return !!field && annotated(checker.getNonNullableType(checker.getTypeOfSymbol(field))) === 'i32' &&
-			(checker.getIndexInfosOfType(type).some(info => !(info.keyType.flags & ts.TypeFlags.String)) || matches.some(item => checker.isTypeAssignableTo(item, type)));
+			(checker.getIndexInfosOfType(type).some(info => !(info.keyType.flags & ts.TypeFlags.String)) && checker.getPropertiesOfType(type).length === 1 || matches.some(item => checker.isTypeAssignableTo(item, type)));
 	}
 	function acceptLength(node) {
 		const isAccess = ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node);
