@@ -65,6 +65,20 @@ test('a generic class keeps direct fields for each type', () => {
 	assert.deepEqual([named, direct > 4], [0, true]);
 });
 
+test('a function that computes the fields of an object keeps its direct calls', () => {
+	const body = 'let q: f64 = 0; for (let i: i32 = 0; i < a; i++) q += i; made++; return new V(q, 1);';
+	for (const [target, call] of [
+		[`class W { n: i32 = 1; make(a: i32): V { ${body} } } const w = new W();`, 'w.make(i)'],
+		[`class W { static make(a: i32): V { ${body} } }`, 'W.make(i)'],
+		[`const lib = { make(a: i32): V { ${body} } };`, 'lib.make(i)'],
+		[`class W { make(a: i32): V { ${body} } } class X extends W { override make(a: i32): V { made++; return new V(a, 2); } } const all: W[] = [new W(), new X()];`, 'all[i % 2].make(i)'],
+	]) {
+		const { named } = operations(`let made: i32 = 0; class V { x: f64; y: f64; constructor(x: f64, y: f64 = x) { this.x = x * 0.5; this.y = y + 1; } } ${target}
+			function run(count: i32): f64 { let sum: f64 = 0; for (let i: i32 = 0; i < count; i++) { const v = ${call}; sum += v.x + v.y; } return sum; } console.log(run(5), made);`, 'run');
+		assert.equal(named, 0, call);
+	}
+});
+
 test('many constructions do not copy a large constructor', () => {
 	const fields = Array.from({ length: 12 }, (_, i) => i), program = count => `class Row { ${fields.map(i => `t${i}: string;`).join(' ')} constructor(name: string, n: i32) { ${fields.map(i => `this.t${i} = name + ':' + (n + ${i});`).join(' ')} } }
 		const rows: Row[] = [${Array.from({ length: count }, (_, i) => `new Row('r', ${i})`).join(', ')}]; console.log(rows.length, rows[0].t3);`;

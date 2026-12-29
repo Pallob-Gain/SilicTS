@@ -61,6 +61,12 @@ test('statements in a constructor leave the direct fields', () => {
 	const box = operations(`class Box<T> { reads: i32 = 0; value: T; constructor(value: T, times: i32) { for (let i: i32 = 0; i < times; i++) this.reads++; this.value = value; } get(): T { this.reads++; return this.value; } }
 		const items = [new Box<f64>(2.5, 1), new Box<f64>(1, 2)]; function run(count: i32): f64 { let all: f64 = 0; for (let i: i32 = 0; i < count; i++) for (const item of items) all += item.get(); return all; } console.log(run(5), new Box("a", 1).get());`, 'run');
 	assert.deepEqual([box.named, box.direct > 2], [0, true]);
+	// The planned code of `new V` stands in the constructor of Item, but the parameters of V are no variables of it.
+	const nested = operations(`let made: i32 = 0; class V { x: f64; y: f64; constructor(x: f64, y: f64) { this.x = x * 0.5; this.y = y * 0.5; } }
+		class Item { at: V = new V(2, 4); by: V; n: i32; constructor(n: i32) { if (n > 9) n = 9; made++; this.n = n; this.by = new V(n, 1); } step(): void { this.at.x += this.by.x; this.at.y += this.by.y; } }
+		const items: Item[] = []; function add(n: i32): void { items.push(new Item(n)); } for (let i: i32 = 0; i < 4; i++) add(i);
+		function run(count: i32): f64 { let all: f64 = 0; for (let i: i32 = 0; i < count; i++) for (const item of items) { item.step(); all += item.at.x * item.n; } return all; } console.log(run(5), made);`, 'run');
+	assert.deepEqual([nested.named, nested.direct > 4], [0, true]);
 });
 
 test('an object whose keys the program lists stays ordinary', () => {
