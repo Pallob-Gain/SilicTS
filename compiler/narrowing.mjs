@@ -615,11 +615,13 @@ export class NarrowingCheck {
 	retested = new Map();
 	#flows = new Map(); #variables = new Map(); #references = new WeakMap(); #shown = new Map(); #read = new Map(); #others;
 	#queue = new Set(); #unit; #comparisons = [];
+	/** Whether the source check has already accepted the program. */
+	isChecked = false;
 	constructor(sound) { this.sound = sound; this.checker = sound.checker; this.effects = new Effects(sound); }
-	/** The same check for another checker of the same program. */
+	/** The same check for another checker of the same program. What a call or store changes is already known. */
 	through(checker) {
 		const own = { checker: { value: checker } }, types = Object.create(this.sound.types, own);
-		return new NarrowingCheck(Object.create(this.sound, { ...own, types: { value: types } }));
+		return Object.assign(new NarrowingCheck(Object.create(this.sound, { ...own, types: { value: types } })), { effects: this.effects, isChecked: true });
 	}
 
 	// A flow and a variable are units that ask each other for states. A unit
@@ -695,9 +697,19 @@ export class NarrowingCheck {
 	}
 	/** Whether TypeScript's type includes this one. */
 	covers(shown, type) {
-		if (!fits(this.checker, type, shown)) return false;
+		// TypeScript joins a record with a class that has the same members, as in `find() ?? { id: 1 }`.
+		const isInstance = item => !!classOf(item) || !!(item.flags & (ts.TypeFlags.Intersection | ts.TypeFlags.Instantiable));
+		if (!fits(this.checker, type, shown) && (items(type).some(isInstance) || !this.checker.isTypeAssignableTo(type, shown) || !this.isChecked && !this.#storesLike(type, shown))) return false;
 		const kind = this.sound.types.nativeKind(type);
 		return !kind || items(shown).some(item => (this.sound.types.nativeKind(item) ?? kind) === kind);
+	}
+	// Nothing converts the numbers of a record that TypeScript shows as an instance of a class.
+	#storesLike(type, shown) {
+		const { types } = this.sound, of = item => types.type(item), same = (a, b) => !types.assignable(a, b, new Set(['existing record']), '', false);
+		return items(shown).some(part => this.checker.isTypeAssignableTo(type, part) && (!classOf(part) || part.getProperties().every(field => {
+			const [a, b] = [type, part].map(owner => types.property(of(owner), field.name)?.value);
+			return !a || !b || same(a, b) && (a.kind !== 'number' && a.kind !== 'native' || same(b, a));
+		})));
 	}
 	/** The types of a state that TypeScript does not show. */
 	beyond(shown, state) {
@@ -921,6 +933,12 @@ export class NarrowingCheck {
 		try { return this.#solve(() => this.ask(this.flow(node, reference, declared, 'view'), key)); }
 		finally { this.#queue = queue; this.#unit = unit; }
 	}
+	/** The types that a read can have because a call, a store or an await behind a test has changed the value. */
+	returning(node, { reference = this.reference(node), declared = this.declared(node), key = node } = {}) {
+		return reference ? this.#solve(() => this.ask(this.flow(node, reference, declared), key)) : clean;
+	}
+	/** Whether something can change the value of a reference. */
+	changes({ root, steps }) { return steps.length > 0 || !!this.sound.assignments.get(root)?.length; }
 	/** The types of a parameter for which a function returns true. */
 	passing(owner, { name }) { return this.view(name, { declared: items(this.shown(name)), key: owner }); }
 	/** The types of a state without those that TypeScript shows as another type. Behind `if (i instanceof A) log();` every i of the shape of A is an A, so a call changes nothing there. */

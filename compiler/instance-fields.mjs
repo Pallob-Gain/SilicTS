@@ -1,7 +1,6 @@
 // SilicTS direct fields of class instances across the program. Project license not selected.
 import ts from 'typescript';
 import { declaredClassMembers } from './direct-methods.mjs';
-import { joinedClasses } from './joined-classes.mjs';
 
 const K = ts.SyntaxKind;
 
@@ -15,14 +14,14 @@ const K = ts.SyntaxKind;
  * method can only run as a call on an instance. `this` in a method is then an
  * instance of its class or of a subclass. The same holds for a variable with a
  * class type that is never assigned: classes are nominal and only `instanceof`
- * narrows one. An assertion, an element that can change after its test, a class
- * that TypeScript shows for another one (`joinedClasses`) and a value from a
- * script do not prove a class.
+ * narrows one. An assertion, an element that can change after its test and a
+ * value from a script do not prove a class. The type can also hide another
+ * class behind the shown one, so such a class counts as well.
  */
 export function instanceFields(compiler, sites, state) {
 	const { checker } = compiler, { classes, planFor, checkField, fields, constructors, inputs, methodSites, erased, reserve, keyOf, outer, unwrap, uses } = state;
 	const scripts = compiler.graph.files.some(file => file.flags & ts.NodeFlags.JavaScriptFile);
-	const families = new Map(), isJoined = joinedClasses(compiler);
+	const families = new Map();
 	// The class of a declaration with its base classes, or undefined.
 	function family(decl) {
 		if (families.has(decl)) return families.get(decl);
@@ -46,8 +45,7 @@ export function instanceFields(compiler, sites, state) {
 		const symbol = compiler.resolveSymbol(receiver), decl = symbol?.valueDeclaration;
 		if (!decl || !ts.isVariableDeclaration(decl) && !ts.isParameter(decl) ||
 			(uses.get(symbol) ?? []).some(use => ts.isAssignmentTarget(outer(use)))) return;
-		const own = classOf(receiver);
-		return own && !isJoined(own) ? own : undefined;
+		return classOf(receiver);
 	}
 	function classOf(receiver) {
 		const decl = checker.getNonNullableType(checker.getTypeAtLocation(receiver)).getSymbol()?.valueDeclaration;
@@ -92,7 +90,7 @@ export function instanceFields(compiler, sites, state) {
 			let narrowed = false;
 			for (const [own, shape] of receivers) {
 				const kind = shape.own.get(key), slot = own.info.members.get(key);
-				if (limit && !own.chain.has(limit) || !kind && !slot && expected && !own.chain.has(expected)) {
+				if (limit && !own.chain.has(limit) && (classes.families.isProven(access.expression, limit) || !classes.families.looksLike(own.decl, limit)) || !kind && !slot && expected && !own.chain.has(expected)) {
 					narrowed = true;
 					if (!limit) slots.add(undefined);
 					continue;

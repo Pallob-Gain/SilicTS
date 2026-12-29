@@ -1,5 +1,6 @@
 // SilicTS calls of a method on its own receiver. Project license not selected.
 import ts from 'typescript';
+import { namedClass } from './class-families.mjs';
 import { compiledNode } from './reachability.mjs';
 
 const K = ts.SyntaxKind;
@@ -17,14 +18,14 @@ const REFLECTION = new Set(['prototype', '__proto__', 'constructor', 'getPrototy
  * agree on the member. A declaration never supplies this fact: all reads of a
  * method name without a call count, whatever the type of their receiver.
  */
-export function ownMethods(compiler, records, declaration, layout, numericKey) {
+export function ownMethods(compiler, records, layout, numericKey) {
 	const taken = new Set(), derived = new Map();
 	let open = false;
 	for (const node of records.keys()) {
 		const seen = new Set();
 		for (let current = records.get(node); current?.base;) {
-			const base = declaration(current.base);
-			if (!base || !ts.isClassDeclaration(base)) {
+			const base = namedClass(compiler, current.base);
+			if (!base) {
 				// A builtin base has no methods of the program.
 				open ||= !ts.isIdentifier(current.base) || !compiler.builtins.isGlobal(current.base, current.base.text);
 				break;

@@ -16,6 +16,7 @@ import { refusedRecord } from './crowded-records.mjs';
 import { helperKey } from './module-owners.mjs';
 import { CALL_SLOTS, fitCaptures, isSingle } from './direct-calls.mjs';
 import { classCalls } from './class-calls.mjs';
+import { ClassFamilies } from './class-families.mjs';
 import { objectCalls } from './object-calls.mjs';
 
 const isStatic = node => ts.isClassStaticBlockDeclaration(node) || (node.modifiers?.some(item => item.kind === ts.SyntaxKind.StaticKeyword) ?? false);
@@ -104,6 +105,7 @@ export class ClassLanguage {
 			visit(source);
 		}
 		if (this.compiler.machine) {
+			this.families = new ClassFamilies(this.compiler, this.records);
 			this.compiler.machineFields = machineRecordSites(this.compiler, this);
 			// A planned construction in a function creates these there too.
 			for (const node of this.compiler.machineFields.inputs.keys())
@@ -155,9 +157,9 @@ export class ClassLanguage {
 				else this.directOwners.add(method.parent);
 			}
 			this.directTargets = new Map();
-			this.objectSites = objectCalls(this.compiler, this.records);
+			this.objectSites = objectCalls(this.compiler, this.records, this.families);
 			const isDirect = node => this.directSites.has(node) || this.objectSites.has(node) || this.compiler.methodChoices?.has(node) || this.compiler.receiverWrappers?.has(node);
-			for (const [node, slot] of classCalls(this.compiler, this.records, this.compiler.sourceFacts.narrowing, isDirect)) this.objectSites.set(node, slot);
+			for (const [node, slot] of classCalls(this.compiler, this.records, this.families, this.compiler.sourceFacts.narrowing, isDirect)) this.objectSites.set(node, slot);
 			for (const { method, get, set } of this.objectSites.values()) {
 				const owner = (method ?? get ?? set)?.parent;
 				if (owner && ts.isClassLike(owner)) this.directOwners.add(owner);

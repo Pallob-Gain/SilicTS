@@ -340,5 +340,8 @@ test('a test hides a class only where a read shows it for another value', () => 
 		'function f(x: I): i32 { if (x instanceof A) return x.m() * 3; return x.m(); }',
 		'function f(x: I): i32 { return [x].filter(x => x instanceof A).length; }',
 	]) assert.equal(find(text + ' console.log(f(new A()), f(new B()));'), 0, text);
-	assert(find("function f(x: I): i32 { if (x instanceof A) console.log('a'); return x.m(); } console.log(f(new A()), f(new B()));") > 0);
+	// Both ways meet here, so the x of f can be a B. No B arrives in read.
+	const text = "function f(x: I): i32 { if (x instanceof A) console.log('a'); return x.m(); } console.log(f(new A()), f(new B()));";
+	assert(searches(classes + text, 'f') > 0);
+	assert.equal(find(text), 0);
 });

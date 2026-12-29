@@ -2,76 +2,139 @@
 import ts from 'typescript';
 import { contextualType } from './contextual-types.mjs';
 import { isAccess, isFunction, items } from './effects.mjs';
-import { compiledNode } from './reachability.mjs';
 
 const K = ts.SyntaxKind, F = ts.TypeFlags;
 const unparen = node => { while (ts.isParenthesizedExpression(node) || ts.isNonNullExpression(node)) node = node.expression; return node; };
 const choices = new Set([K.BarBarToken, K.BarBarEqualsToken, K.QuestionQuestionToken, K.QuestionQuestionEqualsToken]);
 const equality = new Set([K.EqualsEqualsEqualsToken, K.ExclamationEqualsEqualsToken, K.EqualsEqualsToken, K.ExclamationEqualsToken]);
+const EMPTY = F.Undefined | F.Null | F.Void | F.Never;
+// A method can get another object as its receiver through these.
+const LENDING = new Set(['call', 'apply', 'bind']);
 // Programs stay far below both limits. A type that holds itself with other type arguments has no end.
 const MAX_PAIRS = 200000, MAX_DEPTH = 64;
-const known = new WeakMap();
 
 /**
- * Tells of the declaration of a class whether its type can stand for a value of
- * another class. A place with a written type takes only values that belong
- * there, because the source check compares classes by name. TypeScript compares
- * them by shape. Where it joins several types, as in a list, a `?:` or two
- * `return` statements, it drops each one that fits another one. Then
+ * Tells which values TypeScript can show as an instance of a class although they
+ * are none. A place with a written type takes only values that belong there,
+ * because the source check compares classes by name. TypeScript compares them
+ * by shape. Where it joins several types, as in a list, a `?:` or two `return`
+ * statements, it drops each one that fits another one. Then
  * `[{ u: new A() }, { u: new B() }]` is a list of `{ u: A }`, and a B can also
  * reach every other place for an A. A test such as `x === y` or
- * `x instanceof A` can drop the type of a value in the same way. So a rule that
- * takes the class of a value from its type has to ask here first.
+ * `x instanceof A` can drop the type of a value in the same way, and a call
+ * behind the test can store another value. So a rule that takes the class of a
+ * value from its type has to ask here first.
  */
-export function joinedClasses(compiler) {
-	return ask(compiler, () => new Joins(compiler.sourceFacts.narrowing.through(compiler.checker), compiler.graph.files, node => compiledNode(compiler, node)));
-}
-/** The same for the source check. It also counts code that the program never runs. */
-export function joinedSourceClasses(sound) {
-	return ask(sound, () => new Joins(sound.narrowing, sound.files.filter(file => !file.isDeclarationFile), node => node));
-}
-function ask(owner, find) {
-	return declaration => {
-		if (!known.has(owner)) {
-			// Nothing in the search may ask for its result.
-			known.set(owner, { isOpen: true });
-			known.set(owner, find());
-		}
-		const { classes, isOpen } = known.get(owner);
-		return isOpen || classes.has(declaration);
-	};
+export class Lookalikes {
+	#find; #joins; #isLending; #known = new Map();
+	/** `files` holds the modules of the program, and `find` makes the search in them. */
+	constructor(files, find) { this.files = files.filter(file => !file.isDeclarationFile); this.#find = find; }
+	/** What the types of the whole source hide. It also counts code that the program never runs. */
+	static inSource(sound) { return new Lookalikes(sound.files, files => new Joins(sound.narrowing, files)); }
+
+	// The search itself may not ask for its result. Then every answer has to count all values.
+	get #found() {
+		if (!this.#joins) { this.#joins = { isOpen: true }; this.#joins = this.#find(this.files); }
+		return this.#joins;
+	}
+	#strangers(shown) {
+		if (!this.#known.has(shown)) this.#known.set(shown, this.#found.strangers(shown));
+		return this.#known.get(shown);
+	}
+	/** Whether an instance of a class or the record of a literal can be shown as an instance of `shown`, which it does not extend. With `isStatic` it is the class itself. */
+	looksLike(node, shown, isStatic = false) {
+		const found = this.#found;
+		return found.isOpen || this.#strangers(shown).some(type => found.belongs(found.typeOf(node, isStatic), type));
+	}
+	/** Whether a value that is no instance of a class can be shown as one of `shown`, such as a record or a text. `accepts` selects the types of such values. */
+	hidesOthers(shown, accepts = () => true) {
+		const found = this.#found;
+		return found.isOpen || this.#strangers(shown).some(type => !found.classOf(type) && accepts(type));
+	}
+	/** The members with this name in values of the SDK that can be shown as an instance of `shown`, or undefined if they are not known. */
+	builtins(shown, name) {
+		const found = this.#found;
+		return found.isOpen ? undefined : this.#strangers(shown).filter(type => !found.classOf(type))
+			.flatMap(type => found.checker.getPropertyOfType(found.checker.getApparentType(type), name)?.declarations ?? []).filter(node => node.getSourceFile().isDeclarationFile);
+	}
+	/** Whether the program can hand another receiver to a method. */
+	lends() {
+		const visit = node => (ts.isIdentifier(node) || ts.isStringLiteralLike(node)) && LENDING.has(node.text) || !!ts.forEachChild(node, visit);
+		return this.#isLending ??= this.files.some(visit);
+	}
 }
 
-class Joins {
-	/** The declarations of the classes. */
-	classes = new Set();
+export class Joins {
+	/** The types whose values can be shown as an instance of a class that they do not belong to. */
+	hidden = new Map();
 	/** Whether some type has no end. Then every class counts. */
 	isOpen = false;
+	#classes = []; #found = { add: (node, type) => { if (!this.hidden.has(node)) this.hidden.set(node, new Set()); this.hidden.get(node).add(type); } };
 	#seen = new Set(); #plain = new Map(); #count = 0; #depth = 0; #function; #tests = new Set(); #reads = [];
-	constructor(narrowing, files, compiled) {
+	/** `compiled` gives the node that the program runs for a source node. */
+	constructor(narrowing, files, compiled = node => node) {
 		this.narrowing = narrowing;
 		this.checker = narrowing.checker;
 		this.compiled = compiled;
+		const collect = node => { if (ts.isClassLike(node)) this.#classes.push(node); ts.forEachChild(node, collect); };
+		for (const file of files) collect(file);
+		if (!this.#classes.length) return;
 		for (const file of files) this.#visit(file);
-		if (this.#tests.size) for (const node of this.#reads) this.#read(node);
+		for (const node of this.#reads) this.#read(node);
+	}
+	/** The types that can stand behind a class. A value in a place for another class goes on with the instances of that class. */
+	strangers(shown) {
+		const result = new Set(), open = new Set([shown]);
+		for (const node of open) for (const type of this.hidden.get(node) ?? []) if (!result.has(type)) {
+			result.add(type);
+			for (const other of this.hidden.keys()) if (this.belongs(this.typeOf(other), type)) open.add(other);
+		}
+		return [...result];
+	}
+	/** The type of an instance, of a class itself or of a new record. */
+	typeOf(node, isStatic = false) {
+		if (!ts.isClassLike(node)) return this.#typeAt(node);
+		const symbol = this.#typeAt(node).symbol;
+		return isStatic ? this.checker.getTypeOfSymbolAtLocation(symbol, node) : this.checker.getDeclaredTypeOfSymbol(symbol);
+	}
+	/** Whether a value can be one of `type`. A class takes only its own instances. For other types the names of the members are enough. */
+	belongs(own, type) {
+		const { checker } = this;
+		if (own === type) return true;
+		if (type.isUnionOrIntersection()) return type.types[type.isUnion() ? 'some' : 'every'](part => this.belongs(own, part));
+		if (type.flags & F.Instantiable) { const bound = checker.getBaseConstraintOfType(type); return !bound || bound === type || this.belongs(own, bound); }
+		if (type.flags & (F.Primitive | F.Void)) return false;
+		if (this.classOf(type)) return this.#isInstance(own, this.classOf(type));
+		if (type.getCallSignatures().length && !own.getCallSignatures().length || type.getConstructSignatures().length && !own.getConstructSignatures().length) return false;
+		return type.getProperties().every(field => field.flags & ts.SymbolFlags.Optional || checker.getPropertyOfType(own, field.name));
 	}
 
 	// Types.
 	#typeAt(node) { return this.checker.getTypeAtLocation(node); }
-	#classOf(type) { return (type.objectFlags | type.target?.objectFlags) & ts.ObjectFlags.Class ? type.symbol : undefined; }
+	/** The class whose instances a type describes. */
+	classOf(type) { return (type.objectFlags | type.target?.objectFlags) & ts.ObjectFlags.Class ? type.symbol : undefined; }
 	#basesOf(type) { return type.isClassOrInterface() || type.target?.isClassOrInterface() ? this.checker.getBaseTypes(type.target ?? type) : []; }
 	/** Whether every value of a type is an instance of the class. An interface that extends the class describes other objects too. */
 	#isInstance(type, symbol) {
 		if (type.isIntersection()) return type.types.some(part => this.#isInstance(part, symbol));
-		const own = this.#classOf(type);
+		const own = this.classOf(type);
 		return !!own && (own === symbol || this.#basesOf(type).some(base => this.#isInstance(base, symbol)));
 	}
-	/** Adds a class and its base classes, except for those that the value belongs to. */
-	#hide(from, type, classes) {
-		const own = this.#classOf(type);
+	/** Notes the value for a class and its base classes, except for those that it belongs to. */
+	#hide(from, type, found) {
+		const own = this.classOf(type);
 		if (!own || this.#isInstance(from, own)) return;
-		for (const declaration of own.declarations ?? []) classes.add(declaration);
-		for (const base of this.#basesOf(type)) for (const part of base.isIntersection() ? base.types : [base]) this.#hide(from, part, classes);
+		for (const declaration of own.declarations ?? []) if (ts.isClassLike(declaration)) found.add(declaration, from);
+		for (const base of this.#basesOf(type)) for (const part of base.isIntersection() ? base.types : [base]) this.#hide(from, part, found);
+	}
+	// Any class within the limit of a type parameter can stand for it.
+	#hideAll(from, parameter, found) {
+		const limit = this.checker.getBaseConstraintOfType(parameter);
+		if (parameter.isThisType) return limit && this.#hide(from, limit, found);
+		for (const node of this.#classes) {
+			const own = this.typeOf(node);
+			if (!limit || limit === parameter || limit.flags & F.Unknown || own.typeParameters || this.checker.isTypeAssignableTo(own, limit)) this.#hide(from, own, found);
+		}
 	}
 	/** Whether a type holds only scalars, also in its fields and elements. Then a join hides no class. */
 	#isPlain(type) {
@@ -81,7 +144,7 @@ class Joins {
 		this.#plain.set(type, false);
 		const { checker } = this, all = types => types.every(part => this.#isPlain(part));
 		const result = type.isUnion() ? all(type.types) : this.#isList(type) ? all(checker.getTypeArguments(type)) :
-			!!(type.flags & F.Object) && !this.#classOf(type) && !type.getCallSignatures().length && !type.getConstructSignatures().length &&
+			!!(type.flags & F.Object) && !this.classOf(type) && !type.getCallSignatures().length && !type.getConstructSignatures().length &&
 			!checker.getIndexInfosOfType(type).length && all(type.getProperties().map(field => checker.getTypeOfSymbol(field)));
 		this.#plain.set(type, result);
 		return result;
@@ -110,45 +173,48 @@ class Joins {
 
 	/**
 	 * Follows a value of the type `from` into a place that shows the type `to`
-	 * and adds each class that the value does not belong to, at every depth. A
+	 * and notes it for each class that it does not belong to, at every depth. A
 	 * place inside of an existing object can also store, so there the value of
 	 * the place has to belong to `from` as well. `literal` is the new object
 	 * that the value is. Nobody else reads its fields.
 	 */
-	#compare(from, to, literal, classes = this.classes, seen = [this.#seen]) {
-		if (from === to || this.isOpen || to.flags & (F.Any | F.Unknown | F.Instantiable) || !(from.flags & F.StructuredOrInstantiable)) return;
-		if (from.isUnion()) return from.types.forEach(part => this.#compare(part, to, literal, classes, seen));
-		if (from.flags & F.Instantiable) {
-			const bound = this.checker.getBaseConstraintOfType(from);
-			return bound && this.#compare(bound, to, literal, classes, seen);
-		}
-		if (to.isUnion()) return this.#choose(from, to, literal, classes, seen);
-		if (to.isIntersection()) return to.types.forEach(part => this.#compare(from, part, literal, classes, seen));
+	#compare(from, to, literal, found = this.#found, seen = [this.#seen]) {
+		if (from === to || this.isOpen || to.flags & (F.Any | F.Unknown) || from.flags & (EMPTY | F.Any)) return;
+		if (from.isUnion()) return from.types.forEach(part => this.#compare(part, to, literal, found, seen));
+		if (to.isUnion()) return this.#choose(from, to, literal, found, seen);
+		if (to.flags & F.TypeParameter) return this.#hideAll(from, to, found);
+		const bound = from.flags & F.Instantiable ? this.checker.getBaseConstraintOfType(from) : undefined;
+		if (bound && bound !== from && !(bound.flags & F.Unknown)) return this.#compare(bound, to, literal, found, seen);
+		if (to.isIntersection()) return to.types.forEach(part => this.#compare(from, part, literal, found, seen));
+		if (!(to.flags & F.Object)) return;
+		// A text or a type parameter without a limit has no members to compare.
+		if (!(from.flags & F.StructuredType)) return this.#hide(from, to, found);
 		const key = from.id + ' ' + to.id;
-		if (!(to.flags & F.Object) || !literal && seen.some(list => list.has(key))) return;
+		if (!literal && seen.some(list => list.has(key))) return;
 		if (++this.#count > MAX_PAIRS || this.#depth > MAX_DEPTH) { this.isOpen = true; return; }
 		if (!literal) seen.at(-1).add(key);
 		this.#depth++;
-		const read = (a, b, inner) => this.#compare(a, b, inner, classes, seen);
-		this.#hide(from, to, classes);
+		const read = (a, b, inner) => this.#compare(a, b, inner, found, seen);
+		this.#hide(from, to, found);
 		this.#members(from, to, literal, read, (a, b, inner) => {
 			read(a, b, inner);
 			if (!literal) read(b, a);
 		});
 		this.#depth--;
 	}
-	/** The value belongs to one part of a union. A part that hides no class is the right one. */
-	#choose(from, to, literal, classes, seen) {
+	/** The value belongs to one part of a union. A part that hides nothing is the right one. */
+	#choose(from, to, literal, found, seen) {
 		if (to.types.includes(from)) return;
 		const parts = to.types.filter(part => part.flags & F.StructuredOrInstantiable), fitting = parts.filter(part => this.checker.isTypeAssignableTo(from, part));
-		const hidden = new Set();
+		const hidden = [];
+		if (!(from.flags & F.StructuredOrInstantiable) && to.types.some(part => !(part.flags & F.StructuredOrInstantiable) && this.checker.isTypeAssignableTo(from, part))) return;
 		for (const part of fitting.length ? fitting : parts) {
-			const own = new Set(), pairs = new Set();
-			this.#compare(from, part, literal, own, [...seen, pairs]);
-			if (!own.size) { for (const pair of pairs) seen.at(-1).add(pair); return; }
-			for (const node of own) hidden.add(node);
+			const own = [], pairs = new Set();
+			this.#compare(from, part, literal, { add: (node, type) => own.push([node, type]) }, [...seen, pairs]);
+			if (!own.length) { for (const pair of pairs) seen.at(-1).add(pair); return; }
+			hidden.push(...own);
 		}
-		for (const node of hidden) classes.add(node);
+		for (const [node, type] of hidden) found.add(node, type);
 	}
 	#members(from, to, literal, read, both) {
 		const { checker } = this, args = type => checker.getTypeArguments(type);
@@ -304,16 +370,22 @@ class Joins {
 	}
 	#read(node) {
 		const isPattern = ts.isBindingElement(node), read = isPattern ? this.narrowing.patternRead(node) : { reference: this.narrowing.reference(node) };
-		if (this.isOpen || !read || !this.#tests.has(this.#text(read.reference))) return;
-		const shown = this.#typeAt(isPattern ? node.name : node), declared = read.declared ?? this.narrowing.declared(node);
-		if (declared.some(part => !items(shown).includes(part) && !this.#isPlain(part) && this.#hidden(part, shown).size))
-			for (const type of this.narrowing.view(read.node ?? node, isPattern ? read : undefined)) this.#compare(type, shown);
+		if (this.isOpen || !read?.reference) return;
+		const shown = this.#typeAt(isPattern ? node.name : node);
+		if (this.#isPlain(shown)) return;
+		const declared = read.declared ?? this.narrowing.declared(node), parts = items(shown);
+		const dropped = declared.filter(part => !parts.includes(part) && !(part.flags & EMPTY) && this.#hides(part, shown));
+		if (!dropped.length) return;
+		if (this.#tests.has(this.#text(read.reference))) for (const type of this.narrowing.view(read.node ?? node, isPattern ? read : undefined)) this.#compare(type, shown);
+		// The source check refuses another class behind an outdated test, but it accepts a record.
+		for (const type of this.narrowing.isChecked ? this.narrowing.returning(read.node ?? node, isPattern ? read : undefined) : this.narrowing.changes(read.reference) ? dropped : [])
+			if (!this.classOf(type) && this.narrowing.covers(shown, type)) this.#compare(type, shown);
 	}
-	/** The classes that a value of the type `from` does not belong to in a place of the type `to`. */
-	#hidden(from, to) {
-		const classes = new Set();
-		this.#compare(from, to, undefined, classes, [new Set()]);
-		return classes;
+	/** Whether a place of the type `to` shows a class for a value of the type `from` that does not belong to it. */
+	#hides(from, to) {
+		let hides = false;
+		this.#compare(from, to, undefined, { add: () => { hides = true; } }, [new Set()]);
+		return hides;
 	}
 
 	#visit(node) {
