@@ -5441,7 +5441,7 @@ pub(super) fn emit(
                         continue;
                     }
                     if let Some(read) = strings::read(function, block.operation) {
-                        read.emit(out, pc, a, analysis.kinds[a], gc_hint, xtensa, &next);
+                        read.at(function, pc).emit(out, pc, a, analysis.kinds[a], gc_hint, xtensa, &next);
                         continue;
                     }
                 }

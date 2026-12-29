@@ -2121,13 +2121,14 @@ pub unsafe extern "C" fn uvm_aot_is_undefined(ctx: *mut Context, register: u32) 
     i32::from(machine(ctx).is_undefined(register as usize))
 }
 
-/// Whether a register holds a closure of one function: 1 or 0. It changes no
-/// runtime state, so the caller keeps the answer in a native Boolean.
+/// The function whose closure a register holds, or u32::MAX for any other
+/// value. It changes no runtime state, so the caller can compare one answer
+/// with several functions.
 /// # Safety
 /// See the module's native execution contract.
 #[no_mangle]
-pub unsafe extern "C" fn uvm_aot_is_closure(ctx: *mut Context, register: u32, function: u32) -> i32 {
-    i32::from(machine(ctx).is_closure(register as usize, function as usize))
+pub unsafe extern "C" fn uvm_aot_closure_function(ctx: *mut Context, register: u32) -> u32 {
+    machine(ctx).closure_function(register as usize).map_or(u32::MAX, |function| function as u32)
 }
 
 /// Nontrapping scalar specialization guard: 1=number copied, 0=not a number.

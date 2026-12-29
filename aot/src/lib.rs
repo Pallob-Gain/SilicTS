@@ -57,7 +57,7 @@ pub fn helper_effects(name: &str) -> Option<(PositionEffect, StorageEffect)> {
             "open_closure", "close_closure", "save_turn", "restore_turn",
             "resume_pc", "register_initialized", "fast_enabled", "enter", "account", "release",
             "return_counted", "enter_strict", "try_get_number", "try_get_bool", "try_get_primitive",
-            "checkpoint", "set_number", "set_bool", "is_undefined", "is_closure", "set_primitive", "call_depth",
+            "checkpoint", "set_number", "set_bool", "is_undefined", "closure_function", "set_primitive", "call_depth",
             "call_depth_trap", "try_property_call", "try_property_scalar", "forward_ref",
             "try_length_call", "try_field_call", "clock_i64", "byte_window", "byte_store_window",
             "packed_window", "numeric_window", "packed_windows", "packed_mix", "number_window",
@@ -1245,7 +1245,7 @@ fn emit_llvm_reporting(
     if reloads {
         RELOAD_HELPERS.iter().for_each(|(_, declaration)| out.push_str(declaration));
     }
-    out.push_str("declare i32 @uvm_aot_checkpoint(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_set_number(ptr, i32, double)\ndeclare i32 @uvm_aot_set_bool(ptr, i32, i32)\ndeclare i32 @uvm_aot_is_undefined(ptr, i32)\ndeclare i32 @uvm_aot_is_closure(ptr, i32, i32)\ndeclare i32 @uvm_aot_set_primitive(ptr, i32, i32, i64)\n");
+    out.push_str("declare i32 @uvm_aot_checkpoint(ptr, i32, i32, i32)\ndeclare i32 @uvm_aot_set_number(ptr, i32, double)\ndeclare i32 @uvm_aot_set_bool(ptr, i32, i32)\ndeclare i32 @uvm_aot_is_undefined(ptr, i32)\ndeclare i32 @uvm_aot_closure_function(ptr, i32)\ndeclare i32 @uvm_aot_set_primitive(ptr, i32, i32, i64)\n");
     out.push_str("declare i32 @uvm_aot_call_depth(ptr)\ndeclare i32 @uvm_aot_call_depth_trap(ptr, i32, i32)\n");
     let mut property_kernels = property::kernels(program);
     if !optimize {

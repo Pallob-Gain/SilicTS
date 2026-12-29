@@ -114,7 +114,7 @@ fn mask_words(mask: &mut [u64]) -> *mut u64 {
 macro_rules! replace_owner {
     ($slots:ident, $destination:ident, $item:ident) => {
         replace_owner!($slots, $destination, $item;
-            Object Rc::ptr_eq, Array Rc::ptr_eq, ByteView Rc::ptr_eq,
+            Object Rc::ptr_eq, Array Rc::ptr_eq, ByteView Rc::ptr_eq, Callable Rc::ptr_eq,
             #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))] List Rc::ptr_eq,
             #[cfg(any(not(target_os = "espidf"), feature = "number-lists"))] PrimitiveList typed::list::PrimitiveList::same,
             #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))] Heap typed::heap::ObjRef::same
@@ -348,11 +348,11 @@ impl Machine<'_> {
         )
     }
 
-    pub(super) fn is_closure(&self, register_id: usize, function: usize) -> bool {
-        matches!(
-            self.registers.get(register_id),
-            Some(Some(Value::Callable(callable))) if callable.is_closure_of(function)
-        )
+    pub(super) fn closure_function(&self, register_id: usize) -> Option<usize> {
+        match self.registers.get(register_id)? {
+            Some(Value::Callable(callable)) => callable.closed_function(),
+            _ => None,
+        }
     }
 
     #[inline]

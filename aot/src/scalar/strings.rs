@@ -37,8 +37,9 @@ pub(super) enum Read {
     /// Test the live tag of a slot. Bit n of the mask accepts representation
     /// n, and bit 0 every value without a scalar representation.
     Kind { input: usize, mask: usize },
-    /// Test whether a slot holds a closure of one function.
-    Function { input: usize, function: usize },
+    /// Test whether a slot holds a closure of one function. An earlier test
+    /// of the same value can already know the function that it holds.
+    Function { input: usize, function: usize, known: Option<usize> },
     /// The helper decides. Its verified scalar is read back from the slot.
     Checked { name: &'static str, b: usize, c: usize },
     /// The UTF-16 unit of a string at an i32 index.
@@ -89,7 +90,7 @@ pub(super) fn read(function: &Function, op: Operation) -> Option<Read> {
         Operation::Value { opcode: 68, a, b, c } if machine && tag(a) == Some(2) && tag(b).is_none() =>
             Some(Read::Kind { input: b, mask: c }),
         Operation::Value { opcode: 85, a, b, c } if machine && tag(a) == Some(2) =>
-            Some(Read::Function { input: b, function: c }),
+            Some(Read::Function { input: b, function: c, known: None }),
         Operation::Value { opcode: 86, a, b, c } if machine && matches!(tag(a), Some(1 | 2 | 6..=15)) =>
             Some(Read::Checked { name: "closure_capture", b, c }),
         Operation::Value { opcode: 55, a, b: 66, c } if machine && c >> 16 == 2 && tag(a) == Some(8)
@@ -109,6 +110,36 @@ pub(super) fn read(function: &Function, op: Operation) -> Option<Read> {
             Some(Read::Length { input: b, poll: false, machine, bytes: false }),
         _ => None,
     }
+}
+
+/// The first of several tests which compare one value with one function after
+/// the other. A failed test is the only way to the next one, and nothing runs
+/// between them. The register therefore still holds the value of the first.
+fn first_test(function: &Function, pc: usize) -> Option<usize> {
+    let test = |pc: usize| match function.blocks[pc].operation {
+        Operation::Value { opcode: 85, a, b, .. } if a != b => Some((a, b)),
+        _ => None,
+    };
+    let (_, input) = test(pc)?;
+    let mut entries = vec![0usize; function.blocks.len()];
+    let mut from = vec![0; function.blocks.len()];
+    for block in &function.blocks {
+        if let Operation::Jump { target } | Operation::Branch { when_false: target, .. } = block.operation {
+            entries[target] += 1;
+            from[target] = block.pc;
+        }
+        if let Some(catch) = block.catch { entries[catch.block] += 2; }
+    }
+    let mut first = pc;
+    loop {
+        let falls = first == 0 || !matches!(function.blocks[first - 1].operation, Operation::Jump { .. } | Operation::Return { .. });
+        let branch = from[first];
+        if falls || entries[first] != 1 || branch == 0 || branch > first || entries[branch] != 0 { break; }
+        let Operation::Branch { register, .. } = function.blocks[branch].operation else { break };
+        if test(branch - 1) != Some((register, input)) { break; }
+        first = branch - 1;
+    }
+    (first != pc).then_some(first)
 }
 
 /// A successful helper left a verified scalar in the destination slot.
@@ -210,6 +241,14 @@ unit_slow_{pc}:").unwrap();
 }
 
 impl Read {
+    /// The read at `pc`, with what an earlier one has found.
+    pub(super) fn at(self, f: &Function, pc: usize) -> Self {
+        match self {
+            Self::Function { input, function, .. } => Self::Function { input, function, known: first_test(f, pc) },
+            read => read,
+        }
+    }
+
     /// The native result still has to reach the frame before a managed reader.
     pub(super) fn defers(self) -> bool {
         !matches!(self, Self::Checked { .. })
@@ -306,17 +345,20 @@ eq_other_{pc}:
                 }
                 writeln!(out, "  store i1 %kind_test_{pc}, ptr %r{dst}").unwrap();
             }
-            Self::Function { input, function } => {
-                writeln!(out, "  %closure_{pc} = call i32 @uvm_aot_is_closure(ptr %ctx, i32 {input}, i32 {function})").unwrap();
+            Self::Function { input, function, known } => {
+                if known.is_none() {
+                    writeln!(out, "  %closure_{pc} = call i32 @uvm_aot_closure_function(ptr %ctx, i32 {input})").unwrap();
+                }
+                writeln!(out, "  %closure_test_{pc} = icmp eq i32 %closure_{}, {function}", known.unwrap_or(pc)).unwrap();
                 if kind != Kind::Bool {
                     debug_assert!(!kind.native());
                     let status = format!("closure_result_{pc}");
-                    writeln!(out, "  %{status} = call i32 @uvm_aot_set_bool(ptr %ctx, i32 {dst}, i32 %closure_{pc})").unwrap();
+                    writeln!(out, "  %closure_flag_{pc} = zext i1 %closure_test_{pc} to i32
+  %{status} = call i32 @uvm_aot_set_bool(ptr %ctx, i32 {dst}, i32 %closure_flag_{pc})").unwrap();
                     fast_status(out, &status, &status, next);
                     return;
                 }
-                writeln!(out, "  %closure_test_{pc} = icmp ne i32 %closure_{pc}, 0
-  store i1 %closure_test_{pc}, ptr %r{dst}").unwrap();
+                writeln!(out, "  store i1 %closure_test_{pc}, ptr %r{dst}").unwrap();
             }
             Self::Checked { name, b, c } => {
                 let status = format!("checked_{pc}");

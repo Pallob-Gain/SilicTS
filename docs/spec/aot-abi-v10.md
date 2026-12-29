@@ -1470,14 +1470,16 @@ them in `Analysis::late`.
 have these helpers:
 
 ```c
-int32_t uvm_aot_is_closure(Context *ctx, uint32_t value, uint32_t function);
+uint32_t uvm_aot_closure_function(Context *ctx, uint32_t value);
 int32_t uvm_aot_function_test(Context *ctx, uint32_t destination, uint32_t value, uint32_t function);
 int32_t uvm_aot_closure_capture(Context *ctx, uint32_t destination, uint32_t value, uint32_t capture);
 ```
 
-`uvm_aot_is_closure` returns 1 if the slot holds a closure of the function and 0 for
-every other value. It changes nothing and cannot fail. A verified body keeps the
-answer in a native Boolean and branches on it. `uvm_aot_function_test` stores the same
+`uvm_aot_closure_function` returns the function whose closure the slot holds, and
+0xFFFFFFFF for every other value. It changes nothing and cannot fail. A verified body
+compares the answer with the function and branches on it. The next test of the same
+value uses the same answer if a failed test is the only way to it, because nothing
+runs between the two. `uvm_aot_function_test` stores the same
 answer in the frame for a body without native registers. `uvm_aot_closure_capture`
 stores the captured value or cell as an owned value in the destination slot. Bits 16
 to 31 of its last operand hold the index and bits 0 to 15 the function. It traps for a

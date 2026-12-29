@@ -145,11 +145,17 @@ impl Callable {
         }
     }
 
-    /// Whether this is a closure of the function. Built-in callables and
-    /// Promise resolvers belong to no function of the package.
-    pub fn is_closure_of(&self, id: usize) -> bool {
-        self.signature().is_some_and(|(function, _)| function == id)
+    /// The function of a closure. Built-in callables and Promise resolvers
+    /// belong to no function of the package.
+    pub fn closed_function(&self) -> Option<usize> {
+        match self {
+            Self::Function { function, .. } | Self::Scalar { function, .. } | Self::Cells { function, .. } => Some(*function),
+            _ => None,
+        }
     }
+
+    /// Whether this is a closure of the function.
+    pub fn is_closure_of(&self, id: usize) -> bool { self.closed_function() == Some(id) }
 
     /// One captured value of a closure of the function, as its entry gets it.
     pub fn capture(&self, id: usize, index: usize) -> Option<Value> {
