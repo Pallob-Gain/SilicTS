@@ -784,12 +784,16 @@ export class NewValues {
 		// run(() => [1]) calls the function of its argument.
 		const isCalled = use => ts.isCallExpression(use.parent) && use.parent.expression === use;
 		const fn = own ? this.#otherUses(callee, this.types.symbol(callee).valueDeclaration).every(isCalled) && this.functionOf(own) :
-			declaration?.body && this.types.isOnlyBody(declaration, callee) && declaration;
-		if (fn) {
+			declaration?.body && declaration, others = own ? [] : fn && this.types.otherBodies(fn, callee);
+		// Behind the shown class can be another one. Then each of the methods has to make a new value.
+		// A method can read a list that another one has returned before, so only a new argument counts there.
+		const hasNames = item => ts.isIdentifier(item) ? item.parent.name !== item : item.kind === ts.SyntaxKind.ThisKeyword || !!ts.forEachChild(item, hasNames);
+		const isFollowed = item => !others.length || (ts.isArrayLiteralExpression(unwrap(item)) || ts.isObjectLiteralExpression(unwrap(item))) && !hasNames(item);
+		if (fn && others) return Math.min(...[fn, ...others].map(fn => {
 			const args = new Map(), last = node.arguments.findIndex(ts.isSpreadElement), parameters = this.#parameters(fn);
-			for (const [i, item] of node.arguments.entries()) if ((last < 0 || i < last) && parameters[i]) args.set(parameters[i], item);
+			for (const [i, item] of node.arguments.entries()) if ((last < 0 || i < last) && parameters[i] && isFollowed(item)) args.set(parameters[i], item);
 			return this.#results(fn, made, depth, { fn, args, parent: frame });
-		}
+		}));
 		const method = this.listMethod(node), promised = method ? undefined : this.#promiseMethod(node);
 		if (promised) {
 			const source = () => this.#levels(node.expression.expression, made, depth, frame), [first, second] = node.arguments, isGiven = item => item && !(ts.isIdentifier(item) && item.text === 'undefined');

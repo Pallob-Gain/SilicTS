@@ -1115,7 +1115,15 @@ export class SoundTypes {
 	// Whether this name always runs this body. A variable, field or parameter can
 	// hold another function of the same type, and a subclass can override a method.
 	// A decorator can put another function in the place of a method.
-	isOnlyBody(body, callee) {
+	isOnlyBody(body, callee) { return this.otherBodies(body, callee)?.length === 0; }
+	/** The functions that can also run where a call or read names this one, or undefined if they are not known. */
+	otherBodies(body, callee) {
+		if (!this.#isNamed(body, callee)) return;
+		if (callee === body || !ts.isClassLike(body.parent) || ts.isPrivateIdentifier(body.name) || !ts.isPropertyAccessExpression(callee) || this.#isInstance(callee.expression)) return [];
+		const { effects } = this.narrowing;
+		return effects.returning(callee.expression, body.name.text).length ? undefined : effects.hiddenBodies(body);
+	}
+	#isNamed(body, callee) {
 		if (callee === body) return true;
 		if ([body, body.parent].some(item => item?.modifiers?.some(ts.isDecorator))) return false;
 		const symbol = this.symbol(ts.isPropertyAccessExpression(callee) ? callee.name : callee), holder = symbol?.valueDeclaration;
@@ -1141,8 +1149,7 @@ export class SoundTypes {
 			visit(file);
 			return names;
 		}));
-		return holder === body && ts.isIdentifier(body.name) && !this.overrides.has(body.name.text) && !this.overrides.has('*') &&
-			(!ts.isPropertyAccessExpression(callee) || this.#isInstance(callee.expression) || !this.narrowing.effects.isHidden(body) && !this.narrowing.effects.returning(callee.expression, body.name.text).length);
+		return holder === body && ts.isIdentifier(body.name) && !this.overrides.has(body.name.text) && !this.overrides.has('*');
 	}
 	// Whether this value is a class or an instance for sure. TypeScript can show other values as an instance as well.
 	#isInstance(node) {

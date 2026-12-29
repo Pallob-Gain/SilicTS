@@ -105,11 +105,16 @@ export class Effects {
 				else if (ts.isMethodDeclaration(node) || conversions.has(text)) put(methods, text, node);
 				if (!ts.isMethodDeclaration(node)) put(fields, text, node);
 			} else if (ts.isParameter(node) && ts.isParameterPropertyDeclaration(node, node.parent)) put(fields, node.name.text, node);
-			else if (isAccess(node) && (isTarget(node) || isWrite(node.parent) && node.parent.left === node)) stored.add(ts.isPropertyAccessExpression(node) ? node.name.text : '*');
+			else if (isAccess(node) && (isTarget(node) || isWrite(node.parent) && node.parent.left === node)) for (const name of this.names(node) ?? [this.numericKey(node) ? '0' : '*']) stored.add(name);
 			ts.forEachChild(node, visit);
 		};
 		for (const file of this.sound.program.getSourceFiles()) if (!file.isDeclarationFile) visit(file);
 		return this.#members = { accessors, methods, fields, stored, literals, classes };
+	}
+	/** Whether an assignment can give a member of this name another value. Any number can be the key of an element. */
+	#isStored(name) {
+		const { stored } = this.members();
+		return stored.has(name) || stored.has('*') || stored.has('0') && String(Number(name)) === name;
 	}
 	/** The accessors that a read or store of this member can run. */
 	accessors(receiver, name, symbol) {
@@ -141,23 +146,35 @@ export class Effects {
 			.flatMap(item => { const base = this.checker.getBaseConstraintOfType(item) ?? item; return base.isIntersection() ? base.types : [base]; })
 			.map(item => item.getSymbol()?.valueDeclaration).filter(node => node && ts.isClassLike(node) && !node.getSourceFile().isDeclarationFile);
 	}
-	/** Whether a call of this method can run the member of a record or of another class, because both have the same members. */
-	isHidden(method) {
-		const { methods, fields } = this.members(), name = this.#memberName(method.name), shown = method.parent;
-		return [...methods.get(name) ?? [], ...fields.get(name) ?? [], ...fields.get('*') ?? []].some(item => this.#ownerOf(item) !== shown && this.lookalikes.looksLike(this.#ownerOf(item), shown, has(item, K.StaticKeyword))) ||
-			this.lookalikes.builtins(shown, name)?.length !== 0;
+	/**
+	 * The functions of records and other classes that a call of this method can
+	 * run, because they have the same members, or undefined if one is not known.
+	 */
+	hiddenBodies(method) {
+		const { methods, fields, literals } = this.members(), name = this.#memberName(method.name), shown = method.parent, found = [];
+		const isHere = (node, isStatic) => node !== shown && this.lookalikes.looksLike(node, shown, isStatic);
+		if (this.lookalikes.builtins(shown, name)?.length !== 0) return;
+		for (const item of new Set([...methods.get(name) ?? [], ...fields.get(name) ?? [], ...fields.get('*') ?? []])) {
+			if (!isHere(this.#ownerOf(item), has(item, K.StaticKeyword))) continue;
+			const value = ts.isMethodDeclaration(item) ? item : item.initializer && bare(item.initializer);
+			if (!value || value !== item && (!isLiteralFunction(value) || this.#isStored(name))) return;
+			// The classes that extend an abstract one have methods of their own.
+			if (value.body) found.push(value);
+		}
+		// The member of { ...other } is not known.
+		return literals.some(literal => !literal.properties.some(item => item.name && this.#memberName(item.name) === name) && isHere(literal)) ? undefined : found;
 	}
 	#ownerOf(member) { return ts.isParameter(member) ? member.parent.parent : member.parent; }
 	// A record, a value of the SDK or a field of another class can hold the function that a class shows as its method.
 	#runHidden(step, callee, name, call) {
-		const { methods, fields, stored, literals } = this.members(), shown = this.#shownClasses(presentType(this.checker, callee.expression)), returning = this.returning(callee.expression, name);
+		const { methods, fields, literals } = this.members(), shown = this.#shownClasses(presentType(this.checker, callee.expression)), returning = this.returning(callee.expression, name);
 		if (!shown.length && !returning.length) return;
 		const isHere = (node, isStatic) => shown.some(own => own !== node && this.lookalikes.looksLike(node, own, isStatic)) || returning.some(type => this.lookalikes.belongs(node, type, isStatic));
 		for (const item of [...methods.get(name) ?? [], ...fields.get(name) ?? [], ...fields.get('*') ?? []]) {
 			const owner = this.#ownerOf(item), value = item.initializer && bare(item.initializer);
 			// The methods of all classes with this name already count.
 			if (ts.isMethodDeclaration(item) && ts.isClassLike(owner) || !isHere(owner, has(item, K.StaticKeyword))) continue;
-			this.#run(step, value && isLiteralFunction(value) && !stored.has(name) && !stored.has('*') ? value : item);
+			this.#run(step, value && isLiteralFunction(value) && !this.#isStored(name) ? value : item);
 			// The function that a getter returns is not known.
 			step.open ||= ts.isAccessor(item);
 		}
