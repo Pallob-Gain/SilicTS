@@ -303,6 +303,28 @@ test('a value of another class can change what a read or call does', () => {
 	refused(`class A { forEach(f: (v: i32, k: string) => void): void { } get size(): i32 { return 0; } } const map = new Map<string, i32>([['a', 1]]);`, '{ u: map }', "u.forEach(() => { word(); });");
 });
 
+// A list may change its element type only if nobody else has it.
+const Make = 'class A { make(l: i32[]): i32[] { return [1, 2, ...l]; } }', fill = (list = '[5]') => `const f = (x: A): i32 => { const l: (i32 | null)[] = x.make(${list}); l[0] = null; l.push(null); return l.length; };
+for (const r of rows) console.log(f(r.v));`;
+test('a method makes a new value if the methods of the other classes do so too', t => compareAll(t, [
+	['methods and functions', `${Make} class B { make: (l: i32[]) => i32[] = () => [3]; } class C { make(l: i32[]): i32[] { return l; } }
+const rows = [{ v: new A() }, { v: new B() }, { v: new C() }, { v: { make: (l: i32[]): i32[] => [7, 8] } }]; ${fill()}`, '4', '2', '2', '3'],
+	['records', `class A { make(): { n: i32 } { return { n: 1 }; } } class B { make(): { n: i32 } { return { n: 2 }; } }
+const rows = [{ v: new A() }, { v: new B() }], f = (x: A): i32 => { const r: { n: i32 | null } = x.make(), old = r.n; r.n = null; return old ?? -1; };
+for (const r of rows) console.log(f(r.v), r.v.make().n);`, '1 1', '2 2'],
+]));
+
+test('a value that a method of another class keeps is not new', () => {
+	const refused = (other, value, list) => assert.throws(() => compileSourceArtifact(`const kept = [9]; ${Make} ${other}
+		const rows = [{ v: new A() }, { v: ${value} }]; ${fill(list)}`, { fileName: 'app.ts' }), /mutable element is invariant/, value);
+	refused('class B { make(l: i32[]): i32[] { return kept; } }', 'new B()');
+	refused('class B { make(l: i32[]): i32[] { return l; } }', 'new B()', 'kept');
+	refused('class B { make: (l: i32[]) => i32[] = () => [3]; } const b = new B(); b.make = () => kept;', 'b');
+	refused('', '{ make: (l: i32[]): i32[] => kept }');
+	refused('const base = { make: (l: i32[]): i32[] => kept };', '{ ...base }');
+	refused('function make(l: i32[]): i32[] { return kept; }', '{ make }');
+});
+
 test('a value that is always of its class changes nothing else', t => compareAll(t, [
 	['a field and a method', `
 let state: i32 | string = 5;
