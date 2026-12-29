@@ -4328,7 +4328,7 @@ pub(super) fn emit(
     let entered = |pc: usize| native_layout.and_then(|layout| calls::at(function, analysis, bodies, pc).map(|body| (body, layout)));
     let byte_loops = if single && !mixed_reads && function.blocks.iter().any(|b|
         matches!(b.operation, Operation::Value { opcode: 54, b: 26 | 27 | 36..=55 | 57..=77, .. }
-            | Operation::Value { opcode: 81..=84, .. })
+            | Operation::Value { opcode: 73 | 81..=84, .. })
             || !analysis.pure[b.pc] && matches!(b.operation, Operation::Value { opcode: 60, .. }))
     {
         seq::Loops::analyze(program, function, analysis)
@@ -4663,7 +4663,7 @@ pub(super) fn emit(
             fused: stack_pairs.any() || !cursor_steps.is_empty() || !insertion_runs.is_empty()
                 || public_windows.any() || constructors.has_runs(),
             layout: native_layout.filter(|_| dispatch == crate::Dispatch::FastOnly),
-            opens: byte_loops.records(),
+            opens: byte_loops.records().into_iter().filter(|&(pc, _)| !constructors.forwards(pc)).collect(),
         })
     } else {
         views::Views::default()
@@ -5346,7 +5346,7 @@ pub(super) fn emit(
             Operation::Value { opcode, a, b, c } => {
                 // Keep the original PC, checkpoint and charge. Only the
                 // redundant owner assignment itself can disappear.
-                if staged.redundant(pc) || pc != 0 && merged_move(pc - 1).is_some() || void_return(pc + 1) {
+                if staged.redundant(pc) || byte_loops.copies(pc) || pc != 0 && merged_move(pc - 1).is_some() || void_return(pc + 1) {
                     writeln!(out, "  br label %{next}").unwrap();
                     continue;
                 }
@@ -5504,7 +5504,8 @@ pub(super) fn emit(
                     crate::heap::scalar_store(out, pc, slot, a, b, c, analysis.kinds[a] == Kind::UInt32);
                     continue;
                 }
-                if opcode == 73 && !mixed_reads && constructors.forward(out, pc, a, &next) {
+                if opcode == 73 && (!mixed_reads && constructors.forward(out, pc, a, &next)
+                    || byte_loops.read_element(out, pc, views.opens(pc))) {
                     continue;
                 }
                 if let Some(crate::heap::Access::ReloadAfterStore(store)) = field_loops.at(pc) {

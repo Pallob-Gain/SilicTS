@@ -1524,12 +1524,13 @@ pub unsafe extern "C" fn uvm_aot_lane_list_window(
     words
 }
 
-/// What `uvm_aot_seq_get_open` found in the element that it stored.
+/// What `uvm_aot_seq_get_open` or `uvm_aot_field_get_open` found in the value
+/// that it stored.
 #[repr(C)]
 pub struct OpenElement {
-    /// The body of a record or the lanes of a list. Null without a match.
+    /// The body of a record, or the elements of a list or view. Null without a match.
     pub address: *mut u8,
-    /// The number of lanes. Zero without a match and for a record.
+    /// The number of elements. Zero without a match and for a record.
     pub length: u32,
 }
 impl OpenElement {
@@ -1537,6 +1538,11 @@ impl OpenElement {
 }
 /// Asks for a list of the lane kind in the low byte instead of a layout.
 pub const OPEN_LANES: u32 = 1 << 31;
+/// Asks for a byte view instead: a window as `uvm_aot_machine_view_window`
+/// gives for the element kind in the low byte, or with `OPEN_WRITE` one as
+/// `uvm_aot_numeric_window` gives for the view kind there.
+pub const OPEN_VIEW: u32 = 1 << 30;
+pub const OPEN_WRITE: u32 = 1 << 8;
 /// Marks a destination whose index is a u32 and not an i32.
 pub const OPEN_UNSIGNED: u32 = 1 << 31;
 /// Marks a destination of SEQ_AT, which counts a negative index from the end
@@ -1560,6 +1566,18 @@ pub unsafe extern "C" fn uvm_aot_seq_get_open(
     ctx: *mut Context, destination: u32, receiver: u32, index: u32, want: u32, out: *mut OpenElement,
 ) -> i32 {
     machine(ctx).open_element(destination, receiver as usize, index, want, &mut *out)
+}
+
+/// FIELD_GET of a reference, which also opens what `want` asks for in it as
+/// `uvm_aot_seq_get_open` does.
+/// # Safety
+/// The rules of `uvm_aot_seq_get_open` apply.
+#[cfg(any(not(target_os = "espidf"), feature = "rooted-fields"))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_field_get_open(
+    ctx: *mut Context, destination: u32, receiver: u32, operand: u32, want: u32, out: *mut OpenElement,
+) -> i32 {
+    machine(ctx).open_field(destination as usize, receiver as usize, operand as usize, want, &mut *out)
 }
 
 /// SEQ_OP push of a native value whose result is never read. `bits` has the

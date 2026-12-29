@@ -632,6 +632,8 @@ stored or pushed value may come from a checked element read, as in
 typedef struct { uint8_t *address; uint32_t length; } OpenElement;
 int32_t uvm_aot_seq_get_open(Context *ctx, uint32_t destination, uint32_t receiver,
                              uint32_t index, uint32_t want, OpenElement *out);
+int32_t uvm_aot_field_get_open(Context *ctx, uint32_t destination, uint32_t receiver,
+                               uint32_t operand, uint32_t want, OpenElement *out);
 ```
 
 A `SEQ_GET` or `SEQ_AT` whose result is managed uses this helper if its index is a
@@ -646,13 +648,27 @@ changes the string charge of the frame. A scalar over a scalar changes neither.
 - zero for nothing;
 - bit 31 and a lane kind for the window of a compact list, as in `a[i][j]`. The
   window belongs to the destination register, and its rules are the ones above;
+- bit 30 and an element kind for the window of a byte view that is only read, or
+  bits 30 and 8 and a view kind for one that is also written. These are the
+  windows of `uvm_aot_machine_view_window` and `uvm_aot_numeric_window`;
 - otherwise a layout and field count as for a [record view](#record-views), as in
   `v[i].x`.
 
 `out` holds a null address and zero length if the element does not match. The
-later accesses then run their checked operations. A loop that replaces the owner
-of a list window only by such reads may keep the window, because each read opens
-it again without another call.
+later accesses then run their checked operations. A `FIELD_GET` of a reference
+that is no text uses `uvm_aot_field_get_open` in the same way, with its
+unchanged `operand`, if `want` is not zero. This serves `row.view[i]` where the
+field cannot be read in front of the loop.
+
+A loop that replaces the owner of a window only by such reads may keep the
+window, because each read opens it again without another call. An access also
+uses the window if every path to it opens the window and nothing closes it on
+the way. One read opens at most one window with elements, and the window that can
+write comes first. It also serves the reads of the same element kind.
+
+An access to a view often reads it from an argument slot that only this access
+uses. The copy into this slot then belongs to the checked operation, and a hit
+leaves it out.
 
 ### Pushes of native values
 

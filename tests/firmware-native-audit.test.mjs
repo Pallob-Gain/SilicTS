@@ -190,6 +190,8 @@ test('a remaining helper call is explained by proven register facts, never by it
 	assert.equal(why('value_op', 0, 1, 1 << 16 | 1), undefined);
 	assert.equal(why('seq_get', 1, 1, 0), 'text');
 	assert.equal(why('seq_set', 1, 0, 1), undefined);
+	assert.equal(why('field_get_open', 2, 2, 4), 'ownership');
+	assert.equal(why('field_get_open', 2, 3, 4), 'unproven-layout r3');
 	assert.equal(why('invoke', 3, 2, 0), 'open-target');
 	assert.equal(why('unheard_of', 3), undefined);
 	// A checked access needs its inline access in front of it.

@@ -13,6 +13,10 @@ use uvm_runtime::aot::{TRANSFORM_BYTE, TRANSFORM_MACHINE, TRANSFORM_NUMERIC};
 #[path = "seq/shared.rs"]
 mod shared;
 
+/// The element kind of each view kind that a typed array store names. A
+/// DataView has none.
+const VIEW_ELEMENTS: [u8; 11] = [2, 1, 1, 4, 3, 6, 5, 9, 10, 0, 1];
+
 fn target(operation: Operation) -> Option<usize> {
     match operation {
         Operation::Jump { target }
@@ -1197,8 +1201,7 @@ impl Transform {
             49 => Some(TRANSFORM_NUMERIC | 2),
             47..=55 | 57 => {
                 let view = code - 47;
-                let expected = [2, 1, 1, 4, 3, 6, 5, 9, 10, 0, 1][view];
-                (expected == tag).then_some(TRANSFORM_NUMERIC | view as u8)
+                (VIEW_ELEMENTS[view] == tag).then_some(TRANSFORM_NUMERIC | view as u8)
             }
             _ => None,
         }
@@ -1829,12 +1832,16 @@ impl Loops {
     pub(super) fn push(&self, out: &mut String, pc: usize, kinds: &[Kind]) -> bool {
         self.shared.push(out, pc, kinds)
     }
-    /// Element reads that can open the record they store in this register.
+    /// Element and field reads that can open the record they store in this register.
     pub(super) fn records(&self) -> BTreeMap<usize, usize> {
         self.shared.records()
     }
     pub(super) fn read_element(&self, out: &mut String, pc: usize, layout: Option<usize>) -> bool {
         self.shared.read_element(out, pc, layout)
+    }
+    /// The next access through this copy of a view makes it only if it misses.
+    pub(super) fn copies(&self, pc: usize) -> bool {
+        self.shared.copies(pc)
     }
     /// The operation at `pc` has its own native form before this one.
     pub(super) fn casts(&self, pc: usize) -> bool {

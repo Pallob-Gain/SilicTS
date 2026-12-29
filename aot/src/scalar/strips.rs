@@ -583,7 +583,7 @@ impl Strip {
             self.flags.insert(flag);
             return Some(Work::Skip);
         }
-        if ctx.staged.redundant(start) {
+        if ctx.staged.redundant(start) || ctx.windows.copies(start) {
             return Some(Work::Skip);
         }
         if ctx.staged.staged_copy(start) {

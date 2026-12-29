@@ -477,6 +477,80 @@ test('byte offset writes share a window only for values of the stored kind', { t
 }));
 
 // In range, so Node's wrapping model converts to the same values.
+test('a read of a field or element opens the window of the view that it stores', { timeout: 600000 }, t => run(t, `
+	class Track {
+		readonly name: string;
+		seen: Int32Array;
+		constructor(name: string, size: i32) { this.name = name; this.seen = new Int32Array(size); }
+		mark(n: i32) { this.seen[n & 7] = this.seen[n & 7] + n; }
+		swap(other: Track) { const mine = this.seen; this.seen = other.seen; other.seen = mine; }
+	}
+	interface Frame { id: i32; bytes: Uint8Array; gains: Float32Array }
+	function fill(tracks: Track[], n: i32): i32 {
+		let sum: i32 = 0;
+		for (let i = 0; i < n; i++) {
+			const t = tracks[i % tracks.length];
+			t.seen[i & 7] = i;
+			sum += t.seen[(i + 1) & 7];
+			if (i % 5 === 0) t.swap(tracks[(i + 1) % tracks.length]);
+		}
+		return sum;
+	}
+	function paint(frames: Frame[], n: i32): f64 {
+		let sum: f64 = 0;
+		for (let i = 0; i < n; i++) {
+			const f = frames[i % frames.length];
+			for (let k = 0; k < f.bytes.length; k++) { f.bytes[k] = i * 40 + k & 255; sum += f.bytes[k]; }
+			for (let k = 0; k < f.gains.length; k++) sum += f.gains[k] * f.id;
+		}
+		return sum;
+	}
+	function clip(frames: { pixels: Uint8ClampedArray }[], n: i32): i32 {
+		let sum: i32 = 0;
+		for (let i = 0; i < n; i++) { const f = frames[i % frames.length]; f.pixels[i % f.pixels.length] = i * 60 - 100; sum += f.pixels[0]; }
+		return sum;
+	}
+	function planes(rows: Float64Array[], n: i32): f64 {
+		let sum: f64 = 0;
+		for (let i = 0; i < n; i++) for (let r = 0; r < rows.length; r++) {
+			if (rows[r].length > i) { rows[r][i] = rows[r][i] + r * 0.5; sum += rows[r][i]; }
+		}
+		return sum;
+	}
+	function packets(list: Buffer[]): i32 {
+		let sum: i32 = 0;
+		for (const packet of list) for (let i = 0; i < packet.length; i++) { sum = (sum * 31 + packet[i]) % 65521; packet[i] = packet[i] ^ 85; }
+		return sum;
+	}
+	const tracks = [new Track('a', 8), new Track('b', 8), new Track('c', 16)];
+	for (let round = 0; round < 3; round++) console.log(fill(tracks, 40 + round));
+	for (const t of tracks) { t.mark(11); console.log(t.name, t.seen.length, t.seen[3], t.seen[0]); }
+	const shared = new Uint8Array([1, 2, 3, 4]);
+	const frames: Frame[] = [{ id: 1, bytes: new Uint8Array(5), gains: new Float32Array([0.5, 1.5]) },
+		{ id: 2, bytes: new Uint8Array(3), gains: new Float32Array(0) },
+		{ id: 3, bytes: shared, gains: new Float32Array([2]) }, { id: 4, bytes: shared.subarray(1, 3), gains: new Float32Array([4]) }];
+	console.log(paint(frames, 23), shared[1], frames[1].bytes[2]);
+	console.log(clip([{ pixels: new Uint8ClampedArray(2) }, { pixels: new Uint8ClampedArray(3) }], 9));
+	console.log(planes([new Float64Array(3), new Float64Array(0), new Float64Array(6)], 6));
+	const packetsOf = [Buffer.from([1, 2, 3]), Buffer.from([]), Buffer.from('text')];
+	console.log(packets(packetsOf), packets(packetsOf), packetsOf[2][0]);`, ir => {
+	const VIEW = 1 << 30, WRITE = 1 << 8;
+	const opened = (read, want) => count(ir, new RegExp(`call i32 @uvm_aot_${read}_get_open\\([^\\n]*, i32 ${want}, ptr %element\\)`, 'g'));
+	assert.ok(opened('field', VIEW | WRITE | 5) >= 2, 'an Int32Array that is read and written');
+	assert.ok(opened('field', VIEW | WRITE | 2) >= 1, 'a clamped view that is written');
+	assert.ok(opened('field', VIEW | 9) >= 1, 'a Float32Array that is only read');
+	assert.ok(opened('seq', VIEW | WRITE | 8) >= 2, 'a row of Float64Array values');
+	assert.ok(opened('seq', VIEW | WRITE | 10) >= 1, 'a Buffer in a list');
+}));
+
+test('an index past the end of an opened view stops at its own access', { timeout: 600000 }, t => run(t, `
+	interface Row { cells: Int32Array }
+	const rows: Row[] = [{ cells: new Int32Array(4) }, { cells: new Int32Array(3) }];
+	let sum: i32 = 0;
+	for (let i = 0; i < 4; i++) for (const row of rows) { console.log(i); sum += row.cells[i]; row.cells[i] = i; }
+	console.log(sum);`, ir => assert.match(ir, /call i32 @uvm_aot_field_get_open\(/), 'panic: index 3 outside sequence of length 3',
+	['0', '0', '1', '1', '2', '2', '3', '3']));
+
 test('checked conversions in range stay native and any other value traps in place', { timeout: 600000 }, async t => {
 	const source = last => `
 		function narrow(input: Int32Array, out: Uint8Array): i32 {

@@ -16,13 +16,13 @@
 //!
 //! A checked integer conversion has no window, but the same form: one range
 //! test, a native result, and the unchanged operation for any other value.
-use super::{eligible, target, Mode, Read, Transform};
+use super::{eligible, target, Mode, Read, Transform, VIEW_ELEMENTS};
 use crate::ir::{Function, Operation, Program};
 use crate::scalar::{checked::Checked, machine_read_kind, rep_kind, Analysis, Kind};
 use crate::values::{reads, writes};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-use uvm_runtime::aot::{Constant, OPEN_LANES, OPEN_OPTIONAL, OPEN_UNSIGNED, TRANSFORM_NUMERIC};
+use uvm_runtime::aot::{Constant, OPEN_LANES, OPEN_OPTIONAL, OPEN_UNSIGNED, OPEN_VIEW, OPEN_WRITE, TRANSFORM_NUMERIC};
 
 /// Limits on the code and native locals added to one function.
 const MAX_SITES: usize = 24;
@@ -50,6 +50,26 @@ impl Class {
     fn list(self) -> bool {
         matches!(self, Self::List(_) | Self::Length(84))
     }
+
+    /// The view kind of a store window.
+    fn view(tag: u8) -> u8 {
+        if tag & TRANSFORM_NUMERIC != 0 { tag & !TRANSFORM_NUMERIC } else { 10 + tag }
+    }
+
+    /// How the operation that stores the owner asks for this window.
+    fn want(self) -> Option<u32> {
+        match self {
+            Self::List(kind) => Some(OPEN_LANES | u32::from(kind)),
+            Self::View(kind) => Some(OPEN_VIEW | u32::from(kind)),
+            Self::Store(tag) => Some(OPEN_VIEW | OPEN_WRITE | u32::from(Self::view(tag))),
+            _ => None,
+        }
+    }
+
+    /// The length that this window knows too.
+    fn length(self) -> Self {
+        Self::Length(if self.list() { 84 } else { 3 })
+    }
 }
 
 struct Window {
@@ -67,6 +87,19 @@ struct Site {
     limit: usize,
     /// Native operands that another checked operation still reads from the frame.
     keep: Vec<usize>,
+    copy: Option<StagedView>,
+    /// Every path opens the window before this access. A checked success does
+    /// not have to.
+    open: bool,
+}
+
+/// A copy of the view into the argument slot of one access, which alone reads
+/// it. A hit does not need it, so only the checked operation makes it.
+#[derive(Clone, Copy)]
+struct StagedView {
+    pc: usize,
+    slot: usize,
+    source: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -132,18 +165,45 @@ impl Access {
     }
 }
 
-/// SEQ_GET of a managed element with a native index. One call stores the
-/// element and opens what follows on it.
+/// SEQ_GET of a managed element with a native index, or FIELD_GET of a
+/// reference. One call stores the value and opens what follows on it.
 #[derive(Clone, Copy)]
 struct Element {
     destination: usize,
     receiver: usize,
-    index: usize,
-    unsigned: bool,
+    place: Place,
     /// SEQ_AT. The result can be undefined, so it opens neither a record nor a window.
     optional: bool,
-    /// The list window on the element with its lane kind, and the length window.
-    lanes: Option<(usize, u8, Option<usize>)>,
+    opened: Option<Opened>,
+}
+
+#[derive(Clone, Copy)]
+enum Place {
+    Index { register: usize, unsigned: bool },
+    /// The operand of FIELD_GET.
+    Field(usize),
+}
+
+/// The window on the stored value, how to ask for it, and its length window.
+#[derive(Clone, Copy)]
+struct Opened {
+    window: usize,
+    want: u32,
+    length: Option<usize>,
+}
+
+impl Element {
+    /// Leaves a window or a view of a record on this register.
+    fn opens(&self, owner: usize) -> bool {
+        !self.optional && self.destination == owner
+    }
+
+    fn index(&self) -> Option<usize> {
+        match self.place {
+            Place::Index { register, .. } => Some(register),
+            Place::Field(_) => None,
+        }
+    }
 }
 
 /// SEQ_OP push of a native value whose result is never read.
@@ -163,6 +223,8 @@ pub(super) struct Windows {
     /// Registers that a checked operation must also write back, because the
     /// hit of an earlier access no longer does.
     spills: BTreeSet<(usize, usize)>,
+    /// Copies of a view that the access after them makes itself.
+    copies: BTreeSet<usize>,
     /// Windows to close at the start of each group.
     closes: BTreeMap<usize, BTreeSet<usize>>,
 }
@@ -174,6 +236,7 @@ struct Candidate {
     tail: u32,
     keep: Vec<usize>,
     spills: Vec<(usize, usize)>,
+    copy: Option<StagedView>,
 }
 
 /// The lists that a function makes itself. A register can hold the result of
@@ -291,7 +354,15 @@ impl<'a> Plan<'a> {
     /// The register whose value the receiver slot holds at `pc`. Follow
     /// staging copies back through code that always runs before the access.
     fn owner(&self, pc: usize, mut slot: usize) -> usize {
-        let mut at = pc;
+        let mut from = pc;
+        while let Some((at, source)) = self.staging(pc, from, slot) { (from, slot) = (at, source); }
+        slot
+    }
+
+    /// The copy before `from` that gives the slot its value at `pc`, and its
+    /// source, if that still holds the same value there.
+    fn staging(&self, pc: usize, from: usize, slot: usize) -> Option<(usize, usize)> {
+        let mut at = from;
         while at > 0 && !self.joins[at] {
             at -= 1;
             let op = self.operation(at);
@@ -302,10 +373,25 @@ impl<'a> Plan<'a> {
             let Operation::Value { opcode: 3, b, c: 0, .. } = op else { break };
             let changed = (at + 1..pc).any(|between| writes(self.operation(between)).contains(&Some(b)))
                 || (at..=pc).any(|between| self.released(between, b) || self.moved(between, b));
-            if b == slot || self.analysis.kinds[b].native() || changed { break; }
-            slot = b;
+            return (b != slot && !self.analysis.kinds[b].native() && !changed).then_some((at, b));
         }
-        slot
+        None
+    }
+
+    /// The copy of the view that only the checked form of the access at `pc`
+    /// needs. Nothing between the two can fail, wait or continue in the
+    /// strict body, which reads the slot from the frame.
+    fn staged_view(&self, pc: usize, slot: usize) -> Option<StagedView> {
+        let (at, source) = self.staging(pc, pc, slot)?;
+        let quiet = |pc: usize| self.analysis.pure[pc] && !matches!(self.operation(pc), Operation::Call { .. });
+        let alone = !cfg!(feature = "ownership-elision") && slot >= self.function.arity && !self.taken[at]
+            && (at + 1..pc).all(quiet) && self.managed[slot] == [pc]
+            && self.function.blocks.iter().all(|block| {
+                let mut read = false;
+                reads(block.operation, |r| read |= r == slot);
+                (!read || block.pc == pc) && (block.pc == at || !block.changes(slot))
+            });
+        alone.then_some(StagedView { pc: at, slot, source })
     }
 
     /// An ownership-taking move leaves its source empty.
@@ -414,7 +500,7 @@ impl<'a> Plan<'a> {
         let mask = natives.iter().fold(0, |mask, r| mask | 1 << (r - base));
         let mut site = Candidate {
             access: Access::Write(Writer { base, tag, little, natives: mask }), owner: self.owner(pc, base), class: Class::Writer,
-            tail: crate::primitive::width(tag) / 8 - 1, keep: Vec::new(), spills: Vec::new(),
+            tail: crate::primitive::width(tag) / 8 - 1, keep: Vec::new(), spills: Vec::new(), copy: self.staged_view(pc, base),
         };
         natives.iter().all(|&r| self.operand(pc, r, &mut site)).then_some(site)
     }
@@ -520,6 +606,7 @@ impl<'a> Plan<'a> {
         let mut site = Candidate {
             access: Access::Element(read), owner: self.owner(pc, receiver), class, tail,
             keep: Vec::new(), spills: Vec::new(),
+            copy: if class.list() { None } else { self.staged_view(pc, receiver) },
         };
         ((store || self.converted(pc, destination, &mut site))
             && natives.iter().all(|&r| self.operand(pc, r, &mut site))).then_some(site)
@@ -538,7 +625,7 @@ impl<'a> Plan<'a> {
         { return None; }
         Some(Candidate {
             access: Access::Length(destination), owner: self.owner(pc, receiver), class: Class::Length(selector),
-            tail: 0, keep: Vec::new(), spills: Vec::new(),
+            tail: 0, keep: Vec::new(), spills: Vec::new(), copy: None,
         })
     }
 
@@ -555,7 +642,19 @@ impl<'a> Plan<'a> {
         let (mut keep, mut written) = (Vec::new(), Vec::new());
         if !self.written_back(pc, index, &mut keep, &mut written) { return None; }
         spills.extend(written);
-        Some(Element { destination, receiver, index, unsigned, optional: opcode == 83, lanes: None })
+        let place = Place::Index { register: index, unsigned };
+        Some(Element { destination, receiver, place, optional: opcode == 83, opened: None })
+    }
+
+    /// FIELD_GET of a reference. A text has its own form.
+    fn managed_field(&self, pc: usize) -> Option<Element> {
+        let Operation::Value { opcode: 73, a: destination, b: receiver, c } = self.operation(pc) else { return None };
+        let a = self.analysis;
+        if c >> 16 & 255 != 13 || a.kinds[destination].native() || a.kinds[receiver].native()
+            || self.function.verified_tags[destination] == Some(3)
+            || a.buffer_reads[pc] || a.property_reads[pc] || !a.dirty_at[pc].is_empty()
+        { return None; }
+        Some(Element { destination, receiver, place: Place::Field(c), optional: false, opened: None })
     }
 
     fn push(&self, pc: usize, spills: &mut BTreeSet<(usize, usize)>) -> Option<Push> {
@@ -581,6 +680,30 @@ impl<'a> Plan<'a> {
     /// A push or length write that cannot change the list of this owner.
     fn resizes_another(&self, operation: Operation, owner: usize) -> bool {
         matches!(operation, Operation::Value { opcode: 84, b, c, .. } if c != 0 && self.made.distinct(b, owner))
+    }
+
+    /// Before which instructions a window is open on every path, given those
+    /// that close it and those that open it again when they succeed.
+    fn open(&self, closing: &BTreeSet<usize>, opens: impl Fn(usize) -> bool) -> Vec<bool> {
+        let blocks = &self.function.blocks;
+        let mut before = vec![None; blocks.len()];
+        let mut work = Vec::new();
+        let mut join = |work: &mut Vec<usize>, pc: usize, open: bool| {
+            let merged = before[pc].map_or(open, |old| old && open);
+            if before[pc] != Some(merged) {
+                before[pc] = Some(merged);
+                work.push(pc);
+            }
+            merged
+        };
+        for &pc in std::iter::once(&0).chain(&self.analysis.resumes) { join(&mut work, pc, false); }
+        while let Some(pc) = work.pop() {
+            let kept = join(&mut work, pc, true) && !closing.contains(&pc);
+            if let Some(catch) = blocks[pc].catch { join(&mut work, catch.block, kept); }
+            let kept = kept || opens(pc);
+            crate::values::successors(self.function, pc, |next| { join(&mut work, next, kept); });
+        }
+        before.into_iter().map(|open| open == Some(true)).collect()
     }
 
     /// PCs before which a window on this owner must be closed. An AWAIT can
@@ -634,7 +757,8 @@ impl Windows {
             }
         }
         for pc in (0..function.blocks.len()).filter(|&pc| !analysis.pure[pc] && !plan.taken[pc]) {
-            if let Some(element) = plan.managed_element(pc, &mut result.spills) { result.elements.insert(pc, element); }
+            let element = plan.managed_element(pc, &mut result.spills).or_else(|| plan.managed_field(pc));
+            if let Some(element) = element { result.elements.insert(pc, element); }
         }
         if plan.pushes {
             for pc in (0..function.blocks.len()).filter(|&pc| !analysis.pure[pc] && !plan.taken[pc]) {
@@ -642,6 +766,16 @@ impl Windows {
             }
         }
         if found.is_empty() { return result; }
+        // One window serves the reads and writes of a view. An ordinary and a
+        // clamped byte array read alike, so their reads keep a window of their own.
+        let written: BTreeMap<usize, u8> = found.values().filter_map(|site| match site.class {
+            Class::Store(tag) if tag & TRANSFORM_NUMERIC != 0 => Some((site.owner, tag)),
+            _ => None,
+        }).collect();
+        for site in found.values_mut() {
+            let (Class::View(kind @ 2..), Some(&tag)) = (site.class, written.get(&site.owner)) else { continue };
+            if VIEW_ELEMENTS[usize::from(Class::view(tag))] == kind { site.class = Class::Store(tag); }
+        }
 
         let mut loops: Vec<(usize, usize)> = function.blocks.iter()
             .flat_map(|b| target(b.operation).into_iter().chain(b.catch.map(|catch| catch.block))
@@ -659,18 +793,26 @@ impl Windows {
             keys
         };
         // An access repays its window in a loop that never closes it, or in
-        // a long straight sequence. An element read that replaces the owner
-        // opens a list window without another call.
+        // a long straight sequence. The operation that stores the owner opens
+        // one window on it without another call, which any access repays.
         let all = stores(&found);
         let keyed = keys(&found);
+        let first = |owner: usize| keyed.iter().filter(|key| key.0 == owner && key.1.want().is_some())
+            .map(|key| key.1).max_by_key(|class| matches!(class, Class::Store(_)));
+        let mut reached = BTreeSet::new();
         for &(owner, class) in &keyed {
             let closing = plan.closing(owner, class, &all);
-            let opened = matches!(class, Class::List(_)) || class == Class::Length(84)
-                && keyed.iter().any(|&(other, class)| other == owner && matches!(class, Class::List(_)));
+            let first = first(owner);
+            let opened = Some(class) == first || first.is_some_and(|first| first.length() == class);
             let elements = &result.elements;
-            let open = |pc: usize| innermost(pc).is_some_and(|(head, latch)| closing.range(head..=latch)
-                .all(|at| opened && elements.get(at).is_some_and(|element| !element.optional && element.destination == owner)));
+            let opens = |pc: usize| opened && elements.get(&pc).is_some_and(|element| element.opens(owner));
             let of = |site: &Candidate| (site.owner, site.class) == (owner, class);
+            if opened && elements.values().any(|element| element.opens(owner)) {
+                let open = plan.open(&closing, opens);
+                reached.extend(found.iter().filter(|(&pc, site)| of(site) && open[pc]).map(|(&pc, _)| pc));
+            }
+            let open = |pc: usize| reached.contains(&pc) || innermost(pc)
+                .is_some_and(|(head, latch)| closing.range(head..=latch).all(|&at| opens(at)));
             let mut hot = 0;
             let mut straight = 0;
             for (&pc, _) in found.iter().filter(|(_, site)| of(site)) {
@@ -680,8 +822,16 @@ impl Windows {
             let sequence = hot == 0 && straight >= MIN_STRAIGHT;
             found.retain(|&pc, site| !of(site) || if sequence { innermost(pc).is_none() } else { open(pc) });
         }
-        for (pc, site) in found {
+        // The deepest loops come first if there is no room for all of them.
+        let mut order: Vec<usize> = found.keys().copied().collect();
+        if found.len() > MAX_SITES || keys(&found).len() > MAX_WINDOWS {
+            let depth = |pc: usize| loops.iter().filter(|&&(head, latch)| (head..=latch).contains(&pc))
+                .map(|&(head, _)| head).collect::<BTreeSet<_>>().len();
+            order.sort_by_key(|&pc| std::cmp::Reverse(depth(pc)));
+        }
+        for pc in order {
             if result.sites.len() == MAX_SITES { break; }
+            let site = found.remove(&pc).expect("a planned access");
             let window = result.windows.iter().position(|w| (w.owner, w.class) == (site.owner, site.class));
             let window = match window {
                 Some(window) => window,
@@ -692,7 +842,10 @@ impl Windows {
                 }
             };
             let limit = result.windows[window].limit(site.tail, pc);
-            result.sites.insert(pc, Site { access: site.access, window, limit, keep: site.keep });
+            // Another list window can close at a checked store that misses.
+            let open = reached.contains(&pc) && !site.class.list();
+            if let Some(copy) = site.copy { result.copies.insert(copy.pc); }
+            result.sites.insert(pc, Site { access: site.access, window, limit, keep: site.keep, copy: site.copy, open });
             result.spills.extend(site.spills);
         }
         // Close every window at the exact set of accesses that remain.
@@ -704,12 +857,14 @@ impl Windows {
                 result.closes.entry(analysis.groups[group].0).or_default().insert(index);
             }
         }
-        for element in result.elements.values_mut().filter(|element| !element.optional) {
-            let on = |wanted: fn(Class) -> bool| result.windows.iter()
-                .position(|window| window.owner == element.destination && wanted(window.class));
-            let Some(list) = on(|class| matches!(class, Class::List(_))) else { continue };
-            let Class::List(kind) = result.windows[list].class else { unreachable!() };
-            element.lanes = Some((list, kind, on(|class| class == Class::Length(84))));
+        for element in result.elements.values_mut() {
+            let of = |window: &&Window| element.opens(window.owner) && window.class.want().is_some();
+            let class = result.windows.iter().filter(of).map(|window| window.class)
+                .max_by_key(|class| matches!(class, Class::Store(_)));
+            let Some(class) = class else { continue };
+            let on = |class: Class| result.windows.iter()
+                .position(|window| (window.owner, window.class) == (element.destination, class));
+            element.opened = Some(Opened { window: on(class).unwrap(), want: class.want().unwrap(), length: on(class.length()) });
         }
         result
     }
@@ -724,7 +879,12 @@ impl Windows {
 
     /// Checked operations whose native form reads its operands from locals.
     pub(super) fn consumers(&self) -> impl Iterator<Item = usize> + '_ {
-        self.casts.keys().chain(self.sites.keys()).chain(self.elements.keys()).chain(self.pushes.keys()).copied()
+        self.casts.keys().chain(self.sites.keys()).chain(self.pushes.keys()).copied()
+            .chain(self.elements.iter().filter(|(_, element)| element.index().is_some()).map(|(&pc, _)| pc))
+    }
+
+    pub(super) fn copies(&self, pc: usize) -> bool {
+        self.copies.contains(&pc)
     }
 
     pub(super) fn casts(&self, pc: usize) -> bool {
@@ -757,7 +917,7 @@ impl Windows {
 
     /// The native operand that a helper takes by value and not from the frame.
     pub(super) fn argument(&self, pc: usize) -> Option<usize> {
-        self.elements.get(&pc).map(|element| element.index).or_else(|| self.pushes.get(&pc).map(|push| push.value))
+        self.elements.get(&pc).and_then(Element::index).or_else(|| self.pushes.get(&pc).map(|push| push.value))
     }
 
     /// The checked push at `pc`. A success continues at the next PC.
@@ -775,25 +935,33 @@ impl Windows {
         true
     }
 
-    /// Element reads that can also open a record, with its register.
+    /// Element and field reads that can also open a record, with its register.
     pub(super) fn records(&self) -> BTreeMap<usize, usize> {
-        self.elements.iter().filter(|(_, element)| element.lanes.is_none() && !element.optional)
+        self.elements.iter().filter(|(_, element)| element.opened.is_none() && !element.optional)
             .map(|(&pc, element)| (pc, element.destination)).collect()
     }
 
-    /// The checked element read at `pc`. A success continues at the next PC.
+    /// The checked element or field read at `pc`. A success continues at the
+    /// next PC. A field without anything to open keeps its ordinary form.
     pub(super) fn read_element(&self, out: &mut String, pc: usize, layout: Option<usize>) -> bool {
-        let Some(&Element { destination, receiver, index, unsigned, optional, lanes }) = self.elements.get(&pc) else { return false };
-        let want = lanes.map_or(layout.unwrap_or(0) as u32, |(_, kind, _)| OPEN_LANES | u32::from(kind));
-        let target = destination as u32 | if unsigned { OPEN_UNSIGNED } else { 0 } | if optional { OPEN_OPTIONAL } else { 0 };
+        let Some(&Element { destination, receiver, place, optional, opened }) = self.elements.get(&pc) else { return false };
+        let want = opened.map_or(layout.unwrap_or(0) as u32, |opened| opened.want);
         let next = if want == 0 { format!("pc_{}", pc + 1) } else { format!("element_open_{pc}") };
-        writeln!(out, "  %element_at_{pc} = load i32, ptr %r{index}
+        match place {
+            Place::Field(_) if want == 0 => return false,
+            Place::Field(operand) => writeln!(out,
+                "  %element_{pc} = call i32 @uvm_aot_field_get_open(ptr %ctx, i32 {destination}, i32 {receiver}, i32 {operand}, i32 {want}, ptr %element)").unwrap(),
+            Place::Index { register, unsigned } => {
+                let target = destination as u32 | if unsigned { OPEN_UNSIGNED } else { 0 } | if optional { OPEN_OPTIONAL } else { 0 };
+                writeln!(out, "  %element_at_{pc} = load i32, ptr %r{register}
   %element_{pc} = call i32 @uvm_aot_seq_get_open(ptr %ctx, i32 {target}, i32 {receiver}, i32 %element_at_{pc}, i32 {want}, ptr %element)").unwrap();
+            }
+        }
         crate::scalar::fast_status(out, &format!("element_{pc}"), &format!("element_{pc}"), &next);
         if want == 0 { return true; }
         writeln!(out, "element_open_{pc}:\n  %element_base_{pc} = load ptr, ptr %element").unwrap();
-        if let Some((list, _, length)) = lanes {
-            let window = &self.windows[list];
+        if let Some(Opened { window, length, .. }) = opened {
+            let window = &self.windows[window];
             writeln!(out, "  %element_end_{pc} = getelementptr {{ ptr, i32 }}, ptr %element, i32 0, i32 1
   %element_length_{pc} = load i32, ptr %element_end_{pc}
   store ptr %element_base_{pc}, ptr %byte_base_{name}
@@ -920,6 +1088,13 @@ byte_load_{pc}:", super::LIKELY).unwrap();
   store i32 %byte_count_{pc}, ptr %pending
   br label %pc_{}
 byte_checked_{pc}:", pc + 1).unwrap();
+        if let Some(StagedView { slot, source, .. }) = self.sites.get(&pc).and_then(|site| site.copy) {
+            let status = format!("byte_owner_{pc}");
+            writeln!(out, "  store i32 {pc}, ptr %position_pc, !alias.scope !2
+  %{status} = call i32 @uvm_aot_move(ptr %ctx, i32 {slot}, i32 {source}, i32 0)").unwrap();
+            crate::scalar::fast_status(out, &status, &status, &format!("byte_owned_{pc}"));
+            writeln!(out, "byte_owned_{pc}:").unwrap();
+        }
         if self.sites.get(&pc).is_some_and(|site| site.access.list_store()) {
             // The checked store can append and move this list. Another owner
             // may hold the same one.
@@ -933,6 +1108,10 @@ byte_checked_{pc}:", pc + 1).unwrap();
     /// Open the window once after a successful checked access.
     pub(super) fn pin(&self, out: &mut String, pc: usize) -> bool {
         let Some(site) = self.sites.get(&pc) else { return false };
+        if site.open {
+            writeln!(out, "byte_pin_{pc}:\n  br label %pc_{}", pc + 1).unwrap();
+            return true;
+        }
         let window = &self.windows[site.window];
         let name = window.name;
         let receiver = match site.access {
@@ -953,10 +1132,7 @@ byte_checked_{pc}:", pc + 1).unwrap();
             Class::List(10) => ("number", String::new()),
             Class::List(tag) => ("lane_list", format!("i32 {tag}, ")),
             Class::Length(_) => unreachable!("no element window"),
-            Class::Store(tag) => {
-                let view = if tag & TRANSFORM_NUMERIC != 0 { tag & !TRANSFORM_NUMERIC } else { 10 + tag };
-                ("numeric", format!("i32 {view}, "))
-            }
+            Class::Store(tag) => ("numeric", format!("i32 {}, ", Class::view(tag))),
         };
         writeln!(out, "byte_pin_{pc}:
   %byte_known_{pc} = load i1, ptr %byte_seen_{name}
