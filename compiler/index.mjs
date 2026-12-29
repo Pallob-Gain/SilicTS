@@ -67,6 +67,7 @@ import { createBuiltinRegistry, rejectTrustedOverrides } from './builtins.mjs';
 import { machineReport } from './source-check.mjs';
 import { NumericAdapters } from './numeric-adapters.mjs';
 import { NumericEmission } from './numeric-emission.mjs';
+import { openKey } from './length-keys.mjs';
 import { fixedStorage } from './numeric-bytecode.mjs';
 import { MACHINE_PACKAGE_VERSION } from './numeric-bytecode.mjs';
 import { validateSoundTypes } from './sound.mjs';
@@ -1028,7 +1029,8 @@ class BootstrapCompiler extends Compiler {
 			// Name the expression instead of the instruction.
 			const at = error.operand && this.sourceMap?.nearest(error.operand.id, error.operand.pc);
 			if (!at) throw error;
-			throw new Error(`${at.path}:${at.line}:${at.column}: The numeric type of an operand is not known here. Declare the type of the variable, record or callback that supplies it, or convert the value first`, { cause: error });
+			const isKey = [...this.machine?.report.openOperations ?? []].map(node => this.sourceMap.location(node)).some(own => own?.file === at.file && own.line === at.line && own.column === at.column);
+			throw new Error(`${at.path}:${at.line}:${at.column}: ${isKey ? openKey : 'The numeric type of an operand is not known here. Declare the type of the variable, record or callback that supplies it, or convert the value first'}`, { cause: error });
 		}
 		return encodePackage(this);
 	}

@@ -1,6 +1,9 @@
 // SilicTS keys that can name the length of a list. Project license not selected.
 import ts from 'typescript';
 
+/** The error for a read through 0 | 'length' that needs one number type and has none. */
+export const openKey = "This key can be 'length', and no known number type holds every element and the length. Test the key first, for example with key !== 'length'";
+
 /** The types of a key, also behind a K extends 0 | 'length'. */
 export function keyTypes(checker, type) {
 	type = checker.getBaseConstraintOfType(type) ?? type;

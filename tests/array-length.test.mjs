@@ -191,6 +191,50 @@ const joined = [
 
 test('an element and a length have one number type in Node, the interpreter and native code', { timeout: 300000 }, t => compareAll(t, joined));
 
+// The T of a generic function hides the storage of the elements. The read keeps the element and the length as they are.
+const generic = [
+	['a generic list of fractions and large numbers', `function get<T>(list: T[], ${key}) { return list[key]; } const a: f64[] = [2.5], b: i64[] = [9007199254740000], c: u32[] = [4000000000], d: (0.5 | 5)[] = [0.5, 5]; enum Rate { Slow = 0.5, Fast = 2 }
+		console.log(get(a, 0), get(a, 'length'), get([2.5], 0), get(b, 0), get(b, 'length'), get(c, 0), get(c, 'length'), get(d, 0), get(d, 'length'), get([Rate.Slow, Rate.Fast], 0), get([Rate.Slow, Rate.Fast], 'length'));`, '2.5 1 2.5 9007199254740000 1 4000000000 1 0.5 2 0.5 2'],
+	['generic lists of texts and records', `function get<T>(list: T[], ${key}) { return list[key]; } function kind<T>(list: T[], ${key}) { const v = list[key]; return typeof v === 'number' ? 'n' : 't'; } const mixed: (string | f64)[] = [2.5, 'a'], rows: { x: f64 }[] = [{ x: 2.5 }];
+		console.log(get(['a'], 0), get(['a', 'b'], 'length'), get(mixed, 0), get(mixed, 'length'), typeof get(rows, 0), get(rows, 'length'), kind(mixed, 0), kind(['a'], 0), kind(['a'], 'length'));`, 'a 2 2.5 2 object 1 n t n'],
+	['a generic class', "class Stack<T> { #list: T[] = []; push(v: T) { this.#list.push(v); } get(key: i32 | 'length'): T | i32 { return this.#list[key]; } } const s = new Stack<f64>(); s.push(2.5); s.push(3.5); console.log(s.get(0), s.get(1), s.get('length'));", '2.5 3.5 2'],
+	['other generic lists', `interface Box<T> { list: T[] } function a<T>(l: readonly T[], ${key}) { return l[key]; } function b<T>(l: T[][], ${key}) { return l[0][key]; } function c<T>(box: Box<T>, ${key}) { return box.list[key]; } function d<T>(l: (T | string)[], key: 0 | 1 | 'length') { return l[key]; }
+		function e<T extends f64>(l: T[], ${key}) { return l[key]; } function f<T, U>(l: [T, U], key: 0 | 1 | 'length') { return l[key]; } function g<T>(l: T[], ${key}, v: T): T | i32 { if (key !== 'length') l[key] = v; return l[key]; } const own: f64[] = [2.5], pair: [f64, string] = [2.5, 'b'], box: Box<f64> = { list: own };
+		console.log(a(own, 0), a(own, 'length'), b([own], 0), b([own], 'length'), c(box, 0), c(box, 'length'), d<f64>([2.5, 'q'], 0), d<f64>([2.5, 'q'], 'length'), e(own, 0), e(own, 'length'), f(pair, 0), f(pair, 1), f(pair, 'length'), g(own, 0, 4.5), g(own, 'length', 1.5));`,
+	'2.5 1 2.5 1 2.5 1 2.5 2 2.5 1 2.5 b 2 4.5 1'],
+	['patterns and callbacks of a generic list', `function a<T>(l: T[], ${key}) { const { [key]: v } = l; return v; } function b<T>(l: (T | undefined)[], ${key}, d: T) { const { [key]: v = d } = l; return v; } function c<T>(l: T[]) { return ([0, 'length'] as const).map(key => l[key]); } function d<T>(l: T[], ${key}) { return \`\${l[key]}\`; }
+		const own: f64[] = [2.5], some: (f64 | undefined)[] = [undefined, 3.5]; console.log(a(own, 0), a(own, 'length'), b<f64>(some, 0, 1.5), b<f64>(some, 'length', 1.5), c(own).join(), d(own, 0), d(own, 'length'));`, '2.5 1 1.5 2 2.5,1 2.5 1'],
+];
+
+test('a generic function reads an element or a length of each list', { timeout: 300000 }, t => compareAll(t, generic));
+
+test('a number of a generic list or its length needs a test before a calculation', () => {
+	const get = `function get<T>(list: T[], ${key}) { return list[key]; }`;
+	refuse(`${get} const list: f64[] = [3]; const v = get(list, 0); console.log(v / 2);`, /The numeric type of an operand is not known here/);
+});
+
+// The storage of a constant tuple follows from its values.
+const constants = [
+	['whole numbers and fractions', `const sizes = [8, 12.5, 16] as const, low = [16777217, 0.5] as const, exact = [5, 0.1] as const; function a(key: 0 | 1 | 2 | 'length') { return sizes[key]; } function b(key: 0 | 1 | 'length') { return low[key]; } function c(key: 0 | 1 | 'length') { return exact[key]; }
+		console.log(a(0), a(1), a(2), a('length'), a(0) / 16, b(0), b(1), b('length'), c(0), c(1), c('length'));`, '8 12.5 16 3 0.5 16777217 0.5 2 5 0.1 2'],
+	['patterns, loops and callbacks', `const sizes = [8, 12.5, 16] as const; function a(key: 0 | 1 | 'length') { const { [key]: v } = sizes; return v / 16; } let sum: f64 = 0; for (const key of [0, 1, 'length'] as const) sum += sizes[key];
+		console.log(a(0), a(1), a('length'), sum, ([1, 'length'] as const).map(key => sizes[key] + 1).join());`, '0.5 0.78125 0.1875 23.5 13.5,4'],
+	['texts between the numbers', `const all = ['a', 1, 2.5, null] as const; function a(key: 0 | 1 | 2 | 3 | 'length') { const v = all[key]; return typeof v === 'number' ? v / 4 : v; } console.log(a(0), a(1), a(2), a(3), a('length'));`, 'a 0.25 0.625 null 1'],
+	['values of variables', `const a: u8 = 7, b: i64 = 9, n: f32 = 1.5, x = [a, 0.5] as const, y = [n, 1] as const, z = [b, 3] as const; const all = [0, 1, 'length'] as const; console.log(all.map(key => x[key]).join(), all.map(key => y[key] / 2).join(), all.map(key => z[key] + 1).join());`, '7,0.5,2 0.75,0.5,1 10,4,3'],
+	['a key that is any index', "const sizes = [8, 12.5, 16] as const, pair: [i32, f64] = [5, 2.5]; function a(key: i32 | 'length') { return sizes[key]; } function b(key: i32 | 'length') { return pair[key]; } console.log(a(0), a(1), a('length'), b(0), b(1), b('length'));", '8 12.5 3 5 2.5 2'],
+];
+
+test('a key reads each number of a constant tuple and its length', { timeout: 300000 }, t => compareAll(t, constants));
+
+test('a read without a common number type asks for a test of the key', () => {
+	const TEST = /This key can be 'length', and no known number type holds every element and the length\. Test the key first, for example with key !== 'length'/;
+	const k = "k: 0 | 1 | 'length'", get = `(list: [i64, u64], ${k})`;
+	for (const source of [`function f${get} { return list[k] + 1; }`, `function f${get} { return list[k] / 2; }`, `function f${get} { const v = list[k]; return v * 2; }`, `function f${get} { const { [k]: v } = list; return v + 1; }`, `function f${get} { return 2 - list[k]; }`,
+		`function f${get}: f64 { return list[k]; }`]) refuse(source + ' f([1, 2], 0);', TEST);
+	// The program runs after a test, and a read that needs no number type never has to be tested.
+	for (const source of [`function f${get} { if (k === 'length') return 0; const v = list[k]; return k === 0 ? list[k] + 1 : 2; }`, `function f${get} { return \`\${list[k]}\`; }`, `function f${get} { return list[k]; }`]) compile(source + ' f([1, 2], 0);');
+});
+
 test('an async function delivers an element or a length', { timeout: 300000 }, t => compareAll(t, [['async functions', `async function a(list: u8[], ${key}) { const v = list[key]; await Promise.resolve(); return v === list[key] ? v + 1 : -1; }
 	async function b(list: string[], ${key}): Promise<string | f64> { await Promise.resolve(); return list[key]; }
 	async function main() { console.log(await a([7, 8], 0), await a([7, 8], 'length')); const v = await b(['x'], 'length'); console.log(await b(['x'], 0), typeof v === 'number' ? v / 4 : v); } main();`, '8 3', 'x 0.25']]));

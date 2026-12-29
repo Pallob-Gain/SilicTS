@@ -12,7 +12,7 @@ import { alternatives, assigns, eachValue, elementOf, fits, isFresh, isLiteral, 
 import { freshWidths, isMixed, isProjected, isWidened, joinWidths, projectedArgument } from './numeric-constructors.mjs';
 import { commonType, constantType, defaultType, holds, isFloat, resultType, sharedType, underlyingType } from './numeric-rules.mjs';
 import { chosenMember, contextualType, placeCalls, recordPlace, targetType } from './contextual-types.mjs';
-import { isLengthKey, isList, keyTypes, readsLength } from './length-keys.mjs';
+import { isLengthKey, isList, keyTypes, openKey, readsLength } from './length-keys.mjs';
 import { presentType } from './optional-types.mjs';
 import { elementType, indexedType, isInferredField, patternTypes } from './pattern-members.mjs';
 import { isCounting, isScriptRead, isTarget, scriptProblems } from './script-numbers.mjs';
@@ -171,7 +171,7 @@ export function machineExpressions(validator, declarations, options) {
 		return !!type && !annotated(type) && numbersOf(type).some(part => part.flags & ts.TypeFlags.NumberLiteral);
 	}
 	const fixedWidth = (kind, values) => kind === 'f32' && values.flatMap(alternatives).some(item => constant(item)?.family === 'floating' && isFixedPlace(item)) ? 'f64' : kind;
-	const enumTypes = new Map(), mixedReads = new Map(), lengthReads = new Map();
+	const enumTypes = new Map(), mixedReads = new Map(), lengthReads = new Map(), openOperations = new Set();
 	function enumKind(decl) {
 		const symbol = symbolOf(decl.name);
 		if (!enumTypes.has(symbol)) {
@@ -390,7 +390,7 @@ export function machineExpressions(validator, declarations, options) {
 		if (from) conversions.set(node, { to, ...extra, ...isFixed && { exact: true } });
 		// Without a known source there is no conversion, and the value would
 		// keep a type that its new place may not have.
-		else if (!js(node) && (!extra?.mode || extra.mode === 'common') && holdsNumber(typeAt(node))) report(node, 98019, unknownNumber);
+		else if (!js(node) && (!extra?.mode || extra.mode === 'common') && holdsNumber(typeAt(node))) reportUnknown(node);
 	}
 	// 0.1 in low ? 0.1 : 5 takes the type of its place, and so does low * 0.1
 	// if the place is not only another branch. An earlier read without a
@@ -806,33 +806,48 @@ export function machineExpressions(validator, declarations, options) {
 	 * The number type of such a read: that of the elements, or i32 if they are
 	 * no numbers or too small for a length. A length fits each larger type.
 	 * TypeScript shows u8 | i32 for a u8[], and the read converts both numbers.
-	 * The [i32, u32] of a tuple gives an i64, and so does the default of a
-	 * pattern that no i32 stores. If no type stores all these numbers without a
-	 * change, the result is undefined, and the numbers stay as they are. The
+	 * The [i32, u32] of a tuple gives an i64, the [8, 12.5] of a constant one an
+	 * f32, and the default of a pattern counts like a slot. If no type stores
+	 * all these numbers without a change, or if the elements are a T that can be
+	 * any number, the result is undefined, and the numbers stay as they are. The
 	 * program must then test the key. A store needs the type of the elements.
 	 */
 	function elementOrLength(node) {
 		const isAccess = ts.isElementAccessExpression(node), holder = isAccess ? node.expression : node.parent, source = isAccess ? holder : holder.parent.initializer ?? holder;
 		const present = checker.getNonNullableType(typeAt(holder)), owner = checker.getBaseConstraintOfType(present) ?? present;
 		const key = isAccess ? node.argumentExpression : node.propertyName.expression, parts = owner.isUnion() ? owner.types : [owner];
-		const slots = keyTypes(checker, typeAt(key)).filter(item => !isLengthKey(item)).map(item => {
+		const slotAt = (name, type) => ({ types: [type], width: memberWidth(source, holder, name, isAccess ? node : node.name) });
+		const slots = keyTypes(checker, typeAt(key)).filter(item => !isLengthKey(item)).flatMap(item => {
 			const name = item.isStringLiteral() || item.isNumberLiteral() ? String(item.value) : undefined, field = name !== undefined && checker.getPropertyOfType(owner, name);
-			return field ? { types: [checker.getTypeOfSymbol(field)], width: memberWidth(source, holder, name, isAccess ? node : node.name) } :
-				{ types: parts.map(indexType), width: !js(node) && mixesElements(owner) ? undefined : elementWidth(source) };
+			if (field) return [slotAt(name, checker.getTypeOfSymbol(field))];
+			// An i32 key reads every slot of a tuple.
+			if (checker.isTupleType(owner)) return typeArguments(owner).map((type, i) => slotAt(String(i), type));
+			return [{ types: parts.map(indexType), width: !js(node) && mixesElements(owner) ? undefined : elementWidth(source) }];
 		});
-		if (slots.some(slot => !slot.width && slot.types.some(type => type && holdsPlain(type)))) return;
-		const widths = slots.map(slot => slot.width).filter(Boolean);
+		const isOpen = type => (type.isUnion() ? type.types : [type]).some(numericParameter);
+		if (slots.some(slot => !slot.width && slot.types.some(type => type && (holdsPlain(type) || isOpen(type))))) return;
+		const widths = slots.filter(slot => slot.width).flatMap(slotNumbersOf), kinds = widths.map(item => item.kind ?? item);
 		// The length is the only number of texts[key] as string | f64, so the assertion can name its type.
 		let place = node.parent;
 		while (ts.isParenthesizedExpression(place) || ts.isNonNullExpression(place)) place = place.parent;
 		const written = !widths.length && (ts.isAssertionExpression(place) || ts.isSatisfiesExpression(place)) && declared(place);
 		if (written && commonType([written, 'i32'], { pointer }) === written) return { kind: written };
-		const kind = sharedType(widths.length ? widths : ['i32'], pointer);
-		return { kind: !isAccess && node.initializer ? besideDefault(node.initializer, widths, kind) : kind, element: widths.every(item => item === widths[0]) ? widths[0] : undefined };
+		const kind = sharedType(widths.length ? widths : ['i32'], pointer) ?? usualType(isAccess ? node : node.name, kinds);
+		return { kind: !isAccess && node.initializer ? besideDefault(node.initializer, widths, kind) : kind, element: kinds.every(item => item === kinds[0]) ? kinds[0] : undefined };
+	}
+	// The slots that sharedType() compares: the values of a constant slot, or else its type.
+	function slotNumbersOf({ types: [type], width }) {
+		const own = numbersOf(type), isConstant = own.length && own.every(part => part.flags & ts.TypeFlags.NumberLiteral && !(part.flags & ts.TypeFlags.EnumLike)) && !annotated(type);
+		return isConstant ? own.map(part => ({ kind: width, value: part.value })) : [width];
+	}
+	// An ordinary key reads the [count, 0.1] as const of an i32 as an f32, like count + 0.1.
+	function usualType(node, kinds) {
+		const kind = literalKind(typeAt(node));
+		return isFloat(kind) && kinds.every(item => item === kind || !isFloat(item)) ? kind : undefined;
 	}
 	function besideDefault(node, widths, kind) {
 		const value = constant(node) ?? (solved ? expression(node) : leaf(node));
-		if (!value) return holdsNumber(typeAt(node)) ? undefined : kind;
+		if (!value) return holdsNumber(typeAt(node)) || parameterValue(node) ? undefined : kind;
 		if (typeof value === 'string') return sharedType([...widths, value], pointer);
 		return kind && canHold(kind, value) ? kind : sharedType([...widths, value.family === 'floating' ? 'f64' : defaultType(value)], pointer);
 	}
@@ -846,6 +861,15 @@ export function machineExpressions(validator, declarations, options) {
 		if (kind) lengthReads.set(node, kind);
 		return kind;
 	}
+	// Whether a value comes from such a read, also through a constant.
+	function isMixedRead(node, passed = new Set()) {
+		node = unwrap(node);
+		const decl = ts.isIdentifier(node) ? symbolOf(node)?.valueDeclaration : undefined;
+		if (!decl || passed.has(decl)) return isLengthRead(node);
+		passed.add(decl);
+		return isLengthRead(decl) || ts.isVariableDeclaration(decl) && !decl.type && !!decl.initializer && !!(decl.parent.flags & ts.NodeFlags.Const) && isMixedRead(decl.initializer, passed);
+	}
+	const reportUnknown = node => report(node, 98019, isMixedRead(node) ? openKey : unknownNumber);
 	// number, or constants such as 5 | 6. Neither names a machine type.
 	function isPlainNumber(type) {
 		return !!type && (type.flags === ts.TypeFlags.Number || !annotated(type) && checker.isTypeAssignableTo(type, checker.getNumberType()));
@@ -1007,7 +1031,7 @@ export function machineExpressions(validator, declarations, options) {
 		const method = ts.isPropertyAccessExpression(node) && node.name.text;
 		// slice() makes a list, whose readers expect one type.
 		if (method ? copies && method === 'slice' || hidden && !['entries', 'length', 'join', 'includes', 'indexOf', 'lastIndexOf', 'keys'].includes(method) :
-			list || hidden && !(ts.isElementAccessExpression(node) && expression(node))) report(node.expression, 98019, mixedSlots);
+			list || hidden && !(ts.isElementAccessExpression(node) && expression(node))) report(node.expression, 98019, isLengthRead(node) ? openKey : mixedSlots);
 	}
 	// Each value of a loop or a spread. Only a declaration can name the
 	// element type of a generator or of another iterator protocol.
@@ -1402,12 +1426,12 @@ export function machineExpressions(validator, declarations, options) {
 		const terms = nodes.map(n => term(n, destination));
 		roundStored(nodes, terms, op === 'min' || op === 'max');
 		const split = nodes.find((n, i) => !terms[i] && isSplit(typeAt(n)));
-		if (split) return report(split, 98019, 'This value can have different numeric types. Narrow it first or give each of its sources the same type.');
+		if (split) return report(split, 98019, isMixedRead(split) ? openKey : 'This value can have different numeric types. Narrow it first or give each of its sources the same type.');
 		const arms = terms.filter(Boolean);
 		if (!arms.length) return;
 		// The other operands would convert to a type that this one may not have.
 		const open = nodes.find((n, i) => !terms[i] && !js(n) && holdsNumber(typeAt(n)));
-		if (open) return report(open, 98019, unknownNumber);
+		if (open) return reportUnknown(open);
 		const common = commonType(arms, { destination, pointer, op }), result = destination ? common : fixedWidth(common, nodes);
 		for (const node of nodes) convert(node, result, { mode: 'common' });
 		return result;
@@ -1462,6 +1486,8 @@ export function machineExpressions(validator, declarations, options) {
 		const x = term(left, literal === left ? context : destination), y = right && term(right, literal === right ? context : destination);
 		if (!x || (right && !y)) {
 			if (right && (eq || op === '==' || op === '!=')) literalWidth(x ? right : left, x ?? y);
+			// The verifier decides whether the operation works without a type.
+			if (operands.some((n, i) => !(i ? y : x) && isMixedRead(n))) openOperations.add(node);
 			return;
 		}
 		const args = { pointer, destination, op };
@@ -2368,7 +2394,7 @@ export function machineExpressions(validator, declarations, options) {
 		}
 		// Without the type of every Promise the number beside them could get another one.
 		if (terms.length && !kind && !destination && !js(join) && found.some(item => !item)) {
-			report(held[found.indexOf(undefined)], 98019, unknownNumber);
+			reportUnknown(held[found.indexOf(undefined)]);
 			return {};
 		}
 		const own = destination ?? kind ?? (widths.length ? commonType(widths, { pointer }) : undefined);
@@ -5087,5 +5113,5 @@ export function machineExpressions(validator, declarations, options) {
 	}
 	if (!isOpen) for (const file of ownFiles) guarded(file, () => acceptLength(file));
 	const outdated = isOpen ? [] : outdatedValues();
-	return { outdated, either, lengthReads, shares: !isOpen && isSharing(), literalKind, searches, delegated, exactCalls, structuredCalls, inferredCallbackResults, appliedLists, indirectArguments, scriptValues, scriptUpdates, scriptCalls, scriptCopies, bindings, kinds, conversions, casts, operations, adapters, patternStores, patternLiterals, projected, callbacks, callbackReceivers, inferredSets, scalarIntrinsics, facts, constant, enumWidth, elementWidth: storedElement, mixed: [...conflicts.values()].flat().map(item => item.node), diagnostics: validator.diagnostics };
+	return { outdated, either, lengthReads, openOperations, shares: !isOpen && isSharing(), literalKind, searches, delegated, exactCalls, structuredCalls, inferredCallbackResults, appliedLists, indirectArguments, scriptValues, scriptUpdates, scriptCalls, scriptCopies, bindings, kinds, conversions, casts, operations, adapters, patternStores, patternLiterals, projected, callbacks, callbackReceivers, inferredSets, scalarIntrinsics, facts, constant, enumWidth, elementWidth: storedElement, mixed: [...conflicts.values()].flat().map(item => item.node), diagnostics: validator.diagnostics };
 }

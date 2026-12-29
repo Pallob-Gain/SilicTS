@@ -66,15 +66,21 @@ export function usual(left, right, pointer = 32) {
 }
 
 /**
- * The type that stores the numbers of all these types without a change, at
- * least an i32. An f32 of 0.1 shows other digits as an f64, so it shares a type
- * with small integers only. The result is undefined if no type fits.
+ * The type that stores the numbers of all these slots without a change, at
+ * least an i32. A slot is a type, or a constant with the type that stores it,
+ * such as { kind: 'i32', value: 8 }. An f32 of 0.1 shows other digits as an
+ * f64, so it shares a type with small integers only. The result is undefined
+ * if no type fits.
  */
-export function sharedType(kinds, pointer) {
-	const [first, ...others] = kinds.map(promote);
-	if (others.every(kind => kind === first)) return first;
-	const stores = (type, kind) => type === kind || (isFloat(type) ? !isFloat(kind) && bits(kind, pointer) <= (type === 'f64' ? 32 : 16) : holds(type, kind, pointer));
-	return ['i32', 'u32', 'i64', 'u64', 'f32', 'f64'].find(type => kinds.every(kind => stores(type, kind)));
+export function sharedType(slots, pointer) {
+	const kinds = slots.map(slot => promote(slot.kind ?? slot)), [first] = kinds;
+	if (kinds.every(kind => kind === first)) return first;
+	const stores = (type, kind, value) => {
+		if (type === kind) return true;
+		if (value === undefined) return isFloat(type) ? !isFloat(kind) && bits(kind, pointer) <= (type === 'f64' ? 32 : 16) : holds(type, kind, pointer);
+		return isFloat(type) ? type === 'f64' && !isFloat(kind) || Math.fround(value) === value : !isFloat(kind) && holds(type, { value }, pointer);
+	};
+	return ['i32', 'u32', 'i64', 'u64', 'f32', 'f64'].find(type => slots.every(({ value }, i) => stores(type, kinds[i], value)));
 }
 
 const shifts = ['<<', '>>', '>>>'];
