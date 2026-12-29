@@ -819,7 +819,7 @@ test('source guards select distinct overrides without adding dispatch tests', as
 	await checkOutput(t, result, ['4 12 12 6 14','8 16 17']);
 });
 
-test('source guards retain dispatch for surviving overrides and open inputs and test the class of a changed receiver', async t => {
+test('source guards test the class for surviving overrides, changed receivers and inputs of a function in a constant', async t => {
 	const result = compile(`
 		class Base { v=1; read(){return this.v;} }
 		class Child extends Base { extra=2; override read(){return this.extra;} }
@@ -836,7 +836,9 @@ test('source guards retain dispatch for surviving overrides and open inputs and 
 	// The store can bring another class, so the call tests the class again.
 	assert.ok(directNames(result, 'changed').includes('Base_read'));
 	assert.ok(result.body('changed').filter(i => i.op === OP.VALUE_OP && i.b === VALUE.CLASS_TAG).length > 1);
-	assert.ok(result.body('open').some(i => i.op === OP.INVOKE_METHOD));
+	// The name callback stands for this function, so its inputs are known too.
+	for (const name of ['changed', 'open']) assert.ok(!result.body(name).some(i => i.op === OP.INVOKE_METHOD), name);
+	assert.ok(directNames(result, 'open').includes('Leaf_read'));
 	await checkOutput(t, result, ['0 2 3 1 3']);
 });
 
