@@ -3266,6 +3266,11 @@ operation!(uvm_aot_struct_new, 72);
 pub const SCALAR_RUN_LENGTH: usize = 8;
 /// Fixed-only allocation hint. Does not change the layout or object lifetime.
 pub const ARRAY_CONSTRUCTION: u32 = 1 << 16;
+/// The destination of `uvm_aot_alloc_scalar` holds a dead value. The call
+/// replaces the `uvm_aot_release` before it.
+pub const RETIRED_DESTINATION: u32 = 1 << 17;
+/// The owner of `uvm_aot_place_scalar` is a captured variable, not a field.
+pub const PLACE_IN_VARIABLE: usize = u32::MAX as usize;
 /// A fixed SEQ_SET whose freshly constructed source dies at the next PC.
 pub const ARRAY_MOVE_SOURCE: u32 = 1 << 16;
 /// Fixed SEQ_SET passes a native i32 index. Consume the fresh source on
@@ -3284,7 +3289,8 @@ pub unsafe extern "C" fn uvm_aot_alloc_scalar(
     ctx: *mut Context, dst: u32, layout: u32,
 ) -> *mut u8 {
     let mut owner = machine(ctx);
-    match owner.alloc_scalar((dst & !ARRAY_CONSTRUCTION) as usize, layout as usize, dst & ARRAY_CONSTRUCTION != 0) {
+    let register = (dst & !(ARRAY_CONSTRUCTION | RETIRED_DESTINATION)) as usize;
+    match owner.alloc_scalar(register, layout as usize, dst & ARRAY_CONSTRUCTION != 0, dst & RETIRED_DESTINATION != 0) {
         Ok(address) => address,
         Err(message) => {
             owner.scalar_trap(message);
@@ -3292,6 +3298,38 @@ pub unsafe extern "C" fn uvm_aot_alloc_scalar(
         }
     }
 }
+/// Construct a scalar record in the captured variable or managed field that the
+/// next instruction gives it to. Null changes nothing that the program can see
+/// and requires both instructions.
+/// # Safety
+/// Only for a verified scalar-only layout, an adjacent, unconditional
+/// CELL_SET or FIELD_SET of the record and a dead temporary after it. `field`
+/// is `PLACE_IN_VARIABLE` or the operand of the FIELD_SET.
+/// Fill every field immediately on success before any observable operation.
+#[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_place_scalar(
+    ctx: *mut Context, dst: u32, layout: u32, owner: u32, field: u32,
+) -> *mut u8 {
+    machine(ctx).place_scalar(dst as usize, layout as usize, owner as usize, field as usize)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// `uvm_aot_place_scalar` for a record whose scalar fields come from the
+/// frame, such as an instance of a class that is not sealed. One stands for
+/// both instructions. Zero changes nothing that the program can see and
+/// requires both.
+/// # Safety
+/// As for `uvm_aot_place_scalar`. `inputs` is the operand of the STRUCT_NEW.
+#[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+#[no_mangle]
+pub unsafe extern "C" fn uvm_aot_place_record(
+    ctx: *mut Context, dst: u32, layout: u32, inputs: u32, owner: u32, field: u32,
+) -> i32 {
+    machine(ctx).renew_record(dst as usize, layout as usize, inputs as usize, Some((owner as usize, field as usize)))
+        .into()
+}
+
 /// Attempt array-local construction. Null leaves the old element intact
 /// and requires the original checked allocation and sequence operation.
 /// # Safety

@@ -220,20 +220,26 @@ function scalarAllocationBytes(runtimeFrames, emplace = false) {
 	const raw = name => sizes.get('5typed4heap3Raw.' + name) ?? 0;
 	const block = Math.max((sizes.get('5typed4heap6Totals.block') ?? 0) + raw('new'), raw('publish'));
 	const page = batch('page') + block;
-	const reserve = (sizes.get('5typed4heap4Heap.reserve_for') ?? 0) +
-		Math.max(block, batch('take') + Math.max(page, batch('slot')));
+	const heap = name => sizes.get('5typed4heap4Heap.' + name) ?? 0;
+	const single = heap('single') + block;
+	const reserve = heap('reserve_for') + Math.max(single, batch('take') + Math.max(page, batch('slot')));
+	// A known layout needs no check of the quota. Reading its charge and
+	// taking its record never overlap.
+	const known = Math.max(registry('known_charge') + heap('known_charge'), registry('take_known') + heap('take_known') + single);
+	if (emplace === 'place') return (runtimeFrames.get('uvm_aot_place_scalar') ?? 0) + machine('place_scalar') + known;
 	// room can call check_growth, which can refresh the storage total.
 	// Quota checking finishes before the body is reserved. The first
 	// attempt, slow retry and final register assignment are alternatives.
 	const quota = registry('reserve_struct_quota') + registry('room') + registry('check_growth') +
 		registry('storage_bytes') + registry('scan_storage_bytes');
 	if (emplace === 'run') return (runtimeFrames.get('uvm_aot_try_emplace_run') ?? 0) + machine('try_emplace_run') +
-		registry('try_emplace_run') + (sizes.get('5typed4heap4Heap.try_emplace_run') ?? 0) + Math.max(page, batch('slot'));
+		registry('try_emplace_run') + heap('try_emplace_run') + Math.max(page, batch('slot'));
 	if (emplace) return (runtimeFrames.get('uvm_aot_try_emplace_scalar') ?? 0) + machine('try_emplace_scalar') +
 		registry('try_reserve_bounded_struct') + reserve;
 	return (runtimeFrames.get('uvm_aot_alloc_scalar') ?? 0) + machine('alloc_scalar') + Math.max(
 		registry('try_reserve_bounded_struct') + reserve,
 		registry('reserve_native_struct') + Math.max(quota, reserve),
+		known,
 		machine('assign') + machine('assignment_slot'));
 }
 
@@ -322,6 +328,8 @@ function callHelperPaths(llvm, runtimeFrames, mode, indirect) {
 			paths.try_emplace_scalar = scalarAllocationBytes(runtimeFrames, true);
 		if (/\bcall\s+ptr\s+@uvm_aot_try_emplace_run\(/.test(llvm))
 			paths.try_emplace_run = scalarAllocationBytes(runtimeFrames, 'run');
+		if (/\bcall\s+ptr\s+@uvm_aot_place_scalar\(/.test(llvm))
+			paths.place_scalar = scalarAllocationBytes(runtimeFrames, 'place');
 		for (const [, name] of llvm.matchAll(/\bcall\s+(?:void|i32)\s+@uvm_aot_(\w+)\(/g)) {
 			if (Object.hasOwn(helpers, name)) paths[name] = helpers[name] + (runtimeFrames.get('uvm_aot_' + name) ?? 0);
 		}

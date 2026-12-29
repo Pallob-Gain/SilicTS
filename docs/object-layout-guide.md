@@ -205,6 +205,17 @@ different objects and share one of them after a branch, a store through one of
 them keeps the objects in memory while the other is still in use. A function
 that would need more than 256 registers also keeps them there.
 
+### New objects that replace an old one
+
+`last = point(i)` and `this.pos = this.pos.plus(v)` store a new object over an
+old one. Native code writes the new fields into the memory of the old object if
+
+- the variable, captured variable or typed field is the only name of it, and
+- both have the same scalar fields, and the same class for an instance.
+
+Such a loop allocates only its first object. An object with a field that holds
+another object, a list or a text always gets its own memory.
+
 ### Auditing ownership elision
 
 The ordinary build leaves D7 elision disabled. On Windows x64 with MSVC,

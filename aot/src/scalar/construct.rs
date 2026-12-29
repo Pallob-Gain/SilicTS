@@ -30,8 +30,42 @@ pub(super) struct Constructors {
     retired: BTreeMap<usize, usize>,
     // SEQ_SET PC -> target array register.
     emplaced: BTreeMap<usize, usize>,
+    // CELL_SET or FIELD_SET that takes the new record of the previous PC.
+    placed: BTreeMap<usize, Place>,
+    // STRUCT_NEW PCs of placed records whose scalar fields a helper reads from the frame.
+    framed: BTreeSet<usize>,
     runs: BTreeMap<usize, runs::Run>,
     forwarded: BTreeMap<usize, forwards::Read>,
+}
+
+/// The captured variable or managed field that a new record goes to.
+struct Place {
+    // The temporary that holds the record between both instructions.
+    record: usize,
+    owner: usize,
+    // The operand of the FIELD_SET, or None for a captured variable.
+    field: Option<usize>,
+    // No other path leads to the instruction behind the store.
+    retires: bool,
+}
+
+/// Whether a value is dead before this instruction.
+fn is_released(f: &Function, pc: usize, register: usize) -> bool {
+    f.releases_at(pc).any(|row| {
+        register.checked_sub(row.first as usize).is_some_and(|bit| bit < 32 && row.dead & (1 << bit) != 0)
+    })
+}
+
+/// Where the next instruction puts the record of this STRUCT_NEW, if it is the
+/// only use of the record.
+fn place_of(f: &Function, join: &[bool], pc: usize, dst: usize) -> Option<Place> {
+    let (record, owner, field) = match f.blocks.get(pc + 1)?.operation {
+        Operation::Value { opcode: 39, a: owner, b: record, .. } => (record, owner, None),
+        Operation::Value { opcode: 74, a: record, b: owner, c } if (c >> 16) as u8 == 13 => (record, owner, Some(c)),
+        _ => return None,
+    };
+    let is_only = record == dst && owner != dst && !join[pc + 1] && is_released(f, pc + 2, dst);
+    is_only.then(|| Place { record, owner, field, retires: join.get(pc + 2) == Some(&false) })
 }
 
 // Whether a new record goes into an array later in the same straight run of
@@ -148,6 +182,7 @@ impl Constructors {
             } = b.operation
             {
                 let base = c & 0xffff;
+                let place = place_of(f, &join, pc, dst);
                 let build = || {
                     let Constant::RecordLayout(fields, _) = program.constants.get(layout)? else {
                         return None;
@@ -231,7 +266,16 @@ impl Constructors {
                     if joins_list(f, &join, pc, dst) {
                         result.paged.insert(pc);
                     }
+                    if let Some(place) = place { result.placed.insert(pc + 1, place); }
                     result.sites.insert(pc, stores);
+                } else if let Some(place) = place.filter(|_| {
+                    // The helper compares the prototypes.
+                    !(base..base + (c >> 16)).contains(&dst)
+                        && matches!(program.constants.get(layout), Some(Constant::RecordLayout(fields, _))
+                            if fields.iter().all(|(_, tag)| *tag != 13))
+                }) {
+                    result.framed.insert(pc);
+                    result.placed.insert(pc + 1, place);
                 }
             }
             // Read the old fact before updating any destination. A target
@@ -256,18 +300,65 @@ impl Constructors {
     pub(super) fn plan_emplacement(
         &mut self, f: &Function, a: &Analysis, checks: &[Option<usize>], dirty: &[Vec<usize>],
     ) {
+        let mut placed = BTreeSet::new();
         for (group, &(pc, end)) in a.groups.iter().enumerate() {
-            let Some(&(index, _)) = self.indexed_stores.get(&end) else { continue };
-            if end != pc + 1 || !self.sites.contains_key(&pc) || checks.get(group+1) != Some(&None)
-                || f.releases_at(end).next().is_some() || dirty[end].iter().any(|&r| r != index)
+            let index = self.indexed_stores.get(&end).map(|&(index, _)| index);
+            if index.is_none() && !self.placed.contains_key(&end) { continue; }
+            let is_site = self.sites.contains_key(&pc) || self.framed.contains(&pc);
+            if end != pc + 1 || !is_site || checks.get(group+1) != Some(&None)
+                || f.releases_at(end).next().is_some() || dirty[end].iter().any(|&r| Some(r) != index)
                 || a.read_checks.contains_key(&end)
             {
                 continue;
             }
-            if let Operation::Value { opcode: 82, a: array, .. } = f.blocks[end].operation {
-                self.emplaced.insert(end, array);
+            match f.blocks[end].operation {
+                Operation::Value { opcode: 82, a: array, .. } => { self.emplaced.insert(end, array); }
+                _ => { placed.insert(end); }
             }
         }
+        self.placed.retain(|end, place| {
+            let is_placed = placed.contains(end);
+            // The store itself then releases the temporary, on the path that has one.
+            if is_placed && place.retires { self.retired.insert(end + 1, place.record); }
+            is_placed
+        });
+    }
+
+    /// Construct a record from the frame in its place, if the helper finds one to replace there.
+    pub(super) fn place_record(&self, out: &mut String, pc: usize, inputs: (usize, usize), next: &str) {
+        let Some(Place { record, owner, field, .. }) = self.placed.get(&(pc + 1)).filter(|_| self.framed.contains(&pc)) else {
+            return;
+        };
+        let field = field.map_or("-1".into(), |field| field.to_string());
+        let (layout, inputs) = inputs;
+        writeln!(out, "  %renewed_{pc} = call i32 @uvm_aot_place_record(ptr %ctx, i32 {record}, i32 {layout}, i32 {inputs}, i32 {owner}, i32 {field})
+  %placed_{pc} = icmp ne i32 %renewed_{pc}, 0
+  br i1 %placed_{pc}, label %{next}, label %construct_{pc}, !prof !3
+construct_{pc}:").unwrap();
+    }
+
+    /// The construction replaces the release of its own dead destination.
+    fn takes_release(&self, f: &Function, pc: usize) -> Option<usize> {
+        if !self.sites.contains_key(&pc) || self.emplaced.contains_key(&(pc + 1)) { return None; }
+        let Operation::Value { opcode: 72, a: dst, .. } = f.blocks[pc].operation else { return None };
+        is_released(f, pc, dst).then_some(dst)
+    }
+
+    /// Skip a store that the construction before it has done. Returns where the store itself continues.
+    pub(super) fn skip_placed(&self, out: &mut String, pc: usize, next: String) -> String {
+        let Some(place) = self.placed.get(&pc) else { return next };
+        let site = pc - 1;
+        if !place.retires {
+            writeln!(out, "  br i1 %placed_{site}, label %{next}, label %fallback_store_{pc}\nfallback_store_{pc}:").unwrap();
+            return next;
+        }
+        writeln!(out, "  br i1 %placed_{site}, label %{next}, label %fallback_store_{pc}
+stored_{pc}:
+  ; silicts-internal
+  call void @uvm_aot_release(ptr %ctx, i32 {}, i32 1)
+  br label %{next}
+fallback_store_{pc}:", place.record).unwrap();
+        format!("stored_{pc}")
     }
 
     pub(super) fn emplaced(&self, pc: usize) -> bool {
@@ -287,12 +378,13 @@ impl Constructors {
     }
 
     pub(super) fn releases(&self, out: &mut String, f: &Function, pc: usize) {
-        let Some(&owner) = self.retired.get(&pc) else {
+        let owners = [self.retired.get(&pc).copied(), self.takes_release(f, pc)];
+        if owners == [None; 2] {
             return crate::emit_releases(out, f, pc);
-        };
+        }
         for row in f.releases_at(pc) {
-            let moved = owner.checked_sub(row.first as usize)
-                .and_then(|bit| 1u32.checked_shl(bit as u32)).unwrap_or(0);
+            let moved = owners.into_iter().flatten().filter_map(|owner| owner.checked_sub(row.first as usize))
+                .filter_map(|bit| 1u32.checked_shl(bit as u32)).fold(0, |mask, bit| mask | bit);
             let dead = row.dead & !moved;
             if dead != 0 {
                 writeln!(out, "  call void @uvm_aot_release(ptr %ctx, i32 {}, i32 {dead})", row.first).unwrap();
@@ -309,6 +401,7 @@ impl Constructors {
     pub(super) fn emit(
         &self,
         out: &mut String,
+        f: &Function,
         pc: usize,
         dst: usize,
         layout: usize,
@@ -322,8 +415,18 @@ impl Constructors {
         let Some(fields) = self.sites.get(&pc) else {
             return false;
         };
-        let direct = self.emplaced.get(&(pc + 1));
-        if let Some(array) = direct {
+        let place = self.placed.get(&(pc + 1));
+        let is_direct = place.is_some() || self.emplaced.contains_key(&(pc + 1));
+        if let Some(Place { owner, field, .. }) = place {
+            let field = field.map_or("-1".into(), |field| field.to_string());
+            writeln!(out, "  %direct_{pc} = call ptr @uvm_aot_place_scalar(ptr %ctx, i32 {dst}, i32 {layout}, i32 {owner}, i32 {field})
+  %placed_{pc} = icmp ne ptr %direct_{pc}, null
+  br i1 %placed_{pc}, label %placed_ok_{pc}, label %reserve_{pc}, !prof !3
+placed_ok_{pc}:
+  br label %init_{pc}
+reserve_{pc}:").unwrap();
+        }
+        if let Some(array) = self.emplaced.get(&(pc + 1)) {
             let (index, _) = self.indexed_stores[&(pc + 1)];
             if let Some(run) = self.runs.get(&pc) {
                 run.emit(out, pc, fields, dst, layout, *array, index);
@@ -336,10 +439,10 @@ placed_ok_{pc}:
   br label %init_{pc}
 reserve_{pc}:").unwrap();
         }
-        let allocated = if direct.is_some() { "fallback" } else { "object" };
-        let dst = if self.paged.contains(&pc) {
-            dst | uvm_runtime::aot::ARRAY_CONSTRUCTION as usize
-        } else { dst };
+        let allocated = if is_direct { "fallback" } else { "object" };
+        let dst = dst
+            | if self.paged.contains(&pc) { uvm_runtime::aot::ARRAY_CONSTRUCTION as usize } else { 0 }
+            | if self.takes_release(f, pc).is_some() { uvm_runtime::aot::RETIRED_DESTINATION as usize } else { 0 };
         writeln!(
             out,
             "  %{allocated}_{pc} = call ptr @uvm_aot_alloc_scalar(ptr %ctx, i32 {dst}, i32 {layout})
@@ -351,7 +454,7 @@ alloc_failed_{pc}:
 init_{pc}:"
         )
         .unwrap();
-        if direct.is_some() {
+        if is_direct {
             writeln!(out, "  %object_{pc} = phi ptr [ %direct_{pc}, %placed_ok_{pc} ], [ %fallback_{pc}, %reserve_{pc} ]").unwrap();
         }
         // The returned address has a single owner until the next boundary.

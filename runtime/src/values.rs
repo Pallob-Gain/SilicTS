@@ -1418,6 +1418,42 @@ impl Registry {
         Some(self.heap.reserve_for(layout, batch))
     }
 
+    /// Whether one more scalar record of `charge` bytes changes no admission
+    /// or collection decision. `used` holds every charge outside and inside
+    /// this registry. The checked path also requests a collection near the
+    /// container limit, so that limit counts here as well.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    #[inline(always)]
+    pub(super) fn admits_scalar(&self, used: usize, charge: usize) -> bool {
+        let limit = super::gc::CONTAINER_PRESSURE - 1;
+        let fits = used.saturating_add(charge) < MAX_STRING_STORAGE_BYTES * 3 / 4
+            && self.container_slots() < limit
+            && !self.exact_growth() && self.json_storage_bound.get().is_none();
+        debug_assert!(!fits || used >= self.scan_storage_bytes());
+        fits
+    }
+
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    #[inline(always)]
+    fn charge_scalar(&self, charge: usize) {
+        self.storage_bound.set(self.storage_bound.get().map(|n| n.saturating_add(charge)));
+        self.bound_growths.set(self.bound_growths.get().saturating_add(1));
+    }
+
+    /// The charge of a record whose layout constant the last constructions have used.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    #[inline]
+    pub(super) fn known_charge(&mut self, constant: usize) -> Option<usize> { self.heap.known_charge(constant) }
+
+    /// The record for known_charge(), after admits_scalar().
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    #[inline]
+    pub(super) fn take_known(&mut self, charge: usize) -> Option<super::typed::heap::ObjRef> {
+        let record = self.heap.take_known()?;
+        self.charge_scalar(charge);
+        Some(record)
+    }
+
     #[cfg(all(feature = "reuse-scalar-block", debug_assertions))]
     pub(super) fn record_page_open(&self, constant: usize) -> bool {
         self.heap.open_charge(constant).is_some()
@@ -1438,17 +1474,8 @@ impl Registry {
         &mut self, constant: usize, used: usize,
     ) -> Option<(super::typed::heap::ObjRef, usize)> {
         let charge = self.heap.open_charge(constant)?;
-        // The checked path also requests a collection near this limit.
-        let limit = super::gc::CONTAINER_PRESSURE - 1;
-        if used.saturating_add(charge) >= MAX_STRING_STORAGE_BYTES * 3 / 4
-            || self.container_slots() >= limit
-            || self.exact_growth() || self.json_storage_bound.get().is_some()
-        {
-            return None;
-        }
-        debug_assert!(used >= self.scan_storage_bytes());
-        self.storage_bound.set(self.storage_bound.get().map(|n| n.saturating_add(charge)));
-        self.bound_growths.set(self.bound_growths.get().saturating_add(1));
+        if !self.admits_scalar(used, charge) { return None; }
+        self.charge_scalar(charge);
         Some((self.heap.take_open()?, charge))
     }
 
@@ -1571,6 +1598,48 @@ impl Registry {
             self.put_data(receiver, &field.key, value.clone(), other)?;
         }
         Ok(result)
+    }
+
+    /// Construct a record with scalar fields in the memory of `old`, if the
+    /// caller drops that one and nothing else owns it. This needs the room of
+    /// both, as new_struct() does. False changes nothing.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    pub(super) fn renew_record(
+        &mut self,
+        old: &Value,
+        layout: &super::record_layout::LayoutRef,
+        prototype: &Value,
+        fields: &[Option<Value>],
+        used: usize,
+    ) -> bool {
+        let old = match old {
+            Value::Object(old) => old,
+            Value::Heap(old) => return matches!(prototype, Value::Undefined)
+                && old.renewable_as(layout).is_some_and(|charge| self.admits_scalar(used, charge))
+                && old.renew(fields),
+            _ => return false,
+        };
+        // The registry has one weak reference to every object.
+        if Rc::strong_count(old) != 1 || Rc::weak_count(old) != 1 { return false; }
+        let Ok(object) = old.try_borrow() else { return false };
+        let is_same = match (&object.prototype, prototype) {
+            (None, Value::Null) => true,
+            (Some(own), Value::Object(new)) => Rc::ptr_eq(own, new),
+            _ => false,
+        };
+        #[cfg(any(not(target_os = "espidf"), feature = "iterator-protocols"))]
+        let is_same = is_same && object.symbols.is_none();
+        if !is_same || object.constructor.is_some() || !object.private.is_empty() { return false; }
+        let is_leaf = object.prototype.is_none();
+        let Properties::Packed(body) = &object.properties else { return false };
+        if !self.admits_scalar(used, OBJECT_BYTES + body.storage_bytes()) { return false; }
+        drop(object);
+        let Ok(mut object) = old.try_borrow_mut() else { return false };
+        let Properties::Packed(body) = &mut object.properties else { return false };
+        if !body.renew(layout, fields) { return false; }
+        // The collector counts constructions, except those of plain leaves.
+        if !is_leaf { self.allocations = self.allocations.saturating_add(1); }
+        true
     }
 
     #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]

@@ -420,6 +420,21 @@ impl Packed {
         let offset = usize::from(self.layout.fields[index].offset);
         Some(self.words.as_mut_ptr().cast::<u8>().wrapping_add(offset))
     }
+    /// Give a complete body the fields of a new record. False changes nothing.
+    #[cfg(any(not(target_os = "espidf"), feature = "packed-records"))]
+    pub(crate) fn renew(&mut self, layout: &LayoutRef, fields: &[Option<Value>]) -> bool {
+        let own = &self.layout;
+        let bits = |field: &Field, value: &Option<Value>| value.as_ref().and_then(|value| value_bits(value, field.kind));
+        if !own.same(layout) || self.len() != own.fields.len() || fields.len() != self.len()
+            || own.fields.iter().zip(fields).any(|(field, value)| bits(field, value).is_none())
+        {
+            return false;
+        }
+        for (field, value) in own.fields.iter().zip(fields) {
+            if let Some(bits) = bits(field, value) { Self::write_field(&mut self.words, field, bits); }
+        }
+        true
+    }
     /// The scalar words, if the leading fields are initialized and in place.
     pub(crate) fn view(&mut self, expected: &Layout, fields: usize) -> Option<*mut u8> {
         (fields <= self.len() && self.layout.starts_like(expected, fields)).then(|| self.words.as_mut_ptr().cast())

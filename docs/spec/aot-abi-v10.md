@@ -156,6 +156,57 @@ field write before a call, trap, poll or other observable operation.
 The emitter skips the already performed transfer. This optimization
 uses ordinary reference counts and is independent of D7.
 
+### Construction without a scan
+
+`uvm_aot_alloc_scalar` compares the layout constant of the record with
+the constants of the last two descriptors. If one matches, it takes a
+body without reading the layout. The conditions are those of a
+[record page](#record-pages). In every other state the checked
+allocation runs, so a quota stops the same record as in the interpreter.
+
+Bit 17 of the destination (`RETIRED_DESTINATION`) says that the old value
+of the destination is dead. The call then replaces the
+`uvm_aot_release` before it. The checked allocation releases the old
+value before its first check, at the point where the interpreter does.
+
+### Memory of a replaced record
+
+A record that is overwritten can give its memory to the record that
+replaces it. The runtime alone decides this, from the reference count:
+
+- `uvm_aot_alloc_scalar` reuses the record in its own destination.
+- `uvm_aot_place_scalar(ctx, dst, layout, owner, field)` reuses the
+  record in a captured variable (`field` is `PLACE_IN_VARIABLE`) or in a
+  managed field (`field` is the operand of the `FIELD_SET`). It stands for
+  `STRUCT_NEW dst` and the store behind it. If the old record has another
+  owner, it puts a new record there.
+- `uvm_aot_place_record(ctx, dst, layout, inputs, owner, field)` does this
+  for a class instance with a prototype, and for a record whose fields are
+  in the frame. It writes the scalar fields itself and returns one.
+  `uvm_aot_struct_new` reuses the record in its own destination.
+
+The old record needs a count of exactly one and the same layout. An
+instance also needs the same prototype, only the weak reference of the
+registry, and no private, symbol or constructor data. Null or zero
+declines and changes nothing that the program can see. Both instructions
+then run on their own.
+
+The interpreter holds the old and the new record for a moment. A helper
+therefore declines unless there is room for both, by the conditions of a
+[record page](#record-pages). Charges, positions and the instruction that
+reaches a limit stay the same.
+
+The emitter pairs the two instructions only if
+
+- they are adjacent and no other path, release, checkpoint, read check or
+  scalar writeback lies between them,
+- the store takes the record from `dst` and `dst` is dead behind it, and
+- `dst` is not one of the inputs that `uvm_aot_place_record` reads.
+
+A destination that is written is never a lent argument, so its count is
+complete. The address of `uvm_aot_place_scalar` has the rules of
+`uvm_aot_try_emplace_scalar`.
+
 ### Adjacent scalar stores
 
 `uvm_aot_try_emplace_run(ctx, dst, layout, array, index, stride)` accepts
@@ -789,7 +840,7 @@ the container count and a due collection. It declines without an effect if
 * a collection is due, or this record would request one,
 * the record would reach three quarters of the storage quota,
 * a parser holds an exact storage bound, or
-* the destination register still owns a value.
+* the destination register holds a value that is not a scalar record.
 
 The checked allocation then makes the decision and reports the error.
 
